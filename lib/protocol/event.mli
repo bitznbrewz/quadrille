@@ -1,0 +1,144 @@
+open! Core
+
+(** Deterministic, append-only event log for replay, analytics, and expect tests. *)
+
+module Elimination_reason : sig
+  type t =
+    | Zero_life
+    | Commander_damage of { from_seat : Seat.t }
+    | Empty_library_draw
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+end
+
+module Game_outcome : sig
+  type t =
+    | Winner of Seat.t
+    | Draw_loop_detected of { state_hash : int }
+    | Draw_turn_limit of
+        { max_turns : int
+        ; surviving_seats : (Seat.t * int) list
+        }
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+end
+
+module Decision_source : sig
+  type t =
+    | Llm
+    | Heuristic
+    | Fallback_after_error of string
+    | Timeout_fallback
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+end
+
+module Payload : sig
+  type t =
+    | Game_started of
+        { game_id : Ids.Game_id.t
+        ; seed : int
+        ; decks : (Seat.t * string) list
+        }
+    | Decision_recorded of
+        { seat : Seat.t
+        ; decision_id : Ids.Decision_id.t
+        ; tier_label : string
+        ; num_choices : int
+        ; action_summary : string
+        ; source : Decision_source.t
+        ; finish_reason : string option
+        ; latency_ms : float
+        ; prompt_tokens : int
+        ; cached_tokens : int
+        ; completion_tokens : int
+        ; reasoning_tokens : int
+        }
+    | Turn_started of
+        { turn : int
+        ; active : Seat.t
+        }
+    | Phase_changed of
+        { turn : int
+        ; active : Seat.t
+        ; phase : Phase.t
+        }
+    | Card_drawn of
+        { seat : Seat.t
+        ; card_name_private : string
+        }
+    | Land_played of
+        { seat : Seat.t
+        ; card_id : Ids.Card_instance_id.t
+        ; card_name : string
+        }
+    | Spell_cast of
+        { seat : Seat.t
+        ; stack_id : Ids.Stack_item_id.t
+        ; card_name : string
+        ; from_command_zone : bool
+        ; target : Action.Target.t option
+        }
+    | Stack_resolved of
+        { stack_id : Ids.Stack_item_id.t
+        ; card_name : string
+        ; controller : Seat.t
+        ; effect_summary : string
+        }
+    | Stack_countered of
+        { stack_id : Ids.Stack_item_id.t
+        ; card_name : string
+        ; countered_by : Seat.t
+        }
+    | Combat_declared of
+        { attacker_seat : Seat.t
+        ; attacks : Action.Attack_assignment.t list
+        }
+    | Blockers_declared of
+        { defender_seat : Seat.t
+        ; blocks : Action.Block_assignment.t list
+        }
+    | Combat_damage_dealt of
+        { summary : string
+        ; commander_damage : (Seat.t * Seat.t * int) list
+        }
+    | Life_changed of
+        { seat : Seat.t
+        ; old_life : int
+        ; new_life : int
+        ; reason : string
+        }
+    | Permanent_destroyed of
+        { card_id : Ids.Card_instance_id.t
+        ; card_name : string
+        ; owner : Seat.t
+        ; returned_to_command_zone : bool
+        }
+    | Auto_pass_compressed of
+        { seat : Seat.t
+        ; phase : Phase.t
+        ; reason : string
+        }
+    | Illegal_action_rejected of
+        { seat : Seat.t
+        ; reason : string
+        }
+    | Talk_spoken of
+        { utterance : Table_talk.Public_utterance.t
+        ; private_plan_audit : string option
+        }
+    | Player_eliminated of
+        { seat : Seat.t
+        ; reason : Elimination_reason.t
+        }
+    | Game_ended of { outcome : Game_outcome.t }
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+end
+
+type t =
+  { seq : Ids.Event_seq.t
+  ; turn : int
+  ; payload : Payload.t
+  }
+[@@deriving sexp, bin_io, compare, equal, hash, yojson]
+
+(** Render a human-readable line for playgroup transcripts.
+    Hidden card draws and private deception plans are omitted unless [reveal_private] is true. *)
+val to_transcript_line : reveal_private:bool -> t -> string option

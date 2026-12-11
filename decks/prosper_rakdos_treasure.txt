@@ -1,0 +1,97 @@
+// Prosper, Tome-Bound — Rakdos Impulse & Treasure Value (100-card Commander deck)
+
+Commander:
+1 Prosper, Tome-Bound
+
+Deck:
+// Lands (36)
+1 Command Tower
+1 Exotic Orchard
+1 Blood Crypt
+1 Luxury Suite
+1 Dragonskull Summit
+1 Sulfurous Springs
+1 Haunted Ridge
+1 Blightstep Pathway
+1 Rakdos Carnarium
+1 Temple of Malice
+1 Bloodstained Mire
+1 Fabled Passage
+1 Evolving Wilds
+1 Reliquary Tower
+1 War Room
+11 Swamp
+10 Mountain
+
+// Mana Rocks & Treasure Producers (18)
+1 Sol Ring
+1 Arcane Signet
+1 Rakdos Signet
+1 Talisman of Indulgence
+1 Fellwar Stone
+1 Mind Stone
+1 Thought Vessel
+1 Liquimetal Torque
+1 Commander's Sphere
+1 Dark Ritual
+1 Strike It Rich
+1 Impulsive Pilferer
+1 Ragavan, Nimble Pilferer
+1 Kalain, Reclusive Painter
+1 Xorn
+1 Academy Manufactor
+1 Professional Face-Breaker
+1 Storm-Kiln Artist
+
+// Card Draw & Impulse Draw (16)
+1 Faithless Looting
+1 Night's Whisper
+1 Sign in Blood
+1 Deadly Dispute
+1 Reckless Impulse
+1 Wrenn's Resolve
+1 Light Up the Stage
+1 Read the Bones
+1 Jeska's Will
+1 Valakut Exploration
+1 Phyrexian Arena
+1 Laelia, the Blade Reforged
+1 Big Score
+1 Unexpected Windfall
+1 Gonti, Lord of Luxury
+1 Etali, Primal Storm
+
+// Tutors (4)
+1 Demonic Tutor
+1 Vampiric Tutor
+1 Diabolic Intent
+1 Grim Tutor
+
+// Interaction & Protection (11)
+1 Abrade
+1 Feed the Swarm
+1 Terminate
+1 Rakdos Charm
+1 Tibalt's Trickery
+1 Chaos Warp
+1 Bedevil
+1 Withering Torment
+1 Deflecting Swat
+1 Toxic Deluge
+1 Blasphemous Act
+
+// Payoffs & Threats (14)
+1 Skullclamp
+1 Lightning Greaves
+1 Swiftfoot Boots
+1 Reckless Fireweaver
+1 Ingenious Artillerist
+1 Mayhem Devil
+1 Nadier's Nightblade
+1 Birgi, God of Storytelling
+1 Mirkwood Bats
+1 Solemn Simulacrum
+1 Goldspan Dragon
+1 Revel in Riches
+1 Marionette Master
+1 Bolas's Citadel

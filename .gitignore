@@ -1,0 +1,12 @@
+_build/
+.DS_Store
+*.tmp
+__pycache__/
+*.pyc
+# Large Scryfall bulk dumps (regenerate locally; keep small playgroup_pod.json tracked)
+data/oracle-cards.jsonl.gz
+data/*.jsonl
+data/*.jsonl.gz
+# Ephemeral replay logs generated during local runs
+pilot_game_*.sexp
+*.replay.sexp

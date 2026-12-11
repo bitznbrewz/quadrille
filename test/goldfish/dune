@@ -1,0 +1,12 @@
+(library
+ (name quadrille_goldfish_test)
+ (inline_tests
+  (deps
+   (glob_files ../../decks/*.txt)))
+ (libraries
+  core
+  core_unix.sys_unix
+  expect_test_helpers_core
+  quadrille_goldfish)
+ (preprocess
+  (pps ppx_jane)))

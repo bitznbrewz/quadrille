@@ -1,0 +1,46 @@
+opam-version: "2.0"
+name: "quadrille"
+version: "0.1.0"
+synopsis: "Deterministic OCaml Commander (EDH) rules engine, Monte Carlo goldfish simulator, and 4-player multi-agent pod simulator"
+description: """
+Quadrille is an OCaml 5 / Jane Street Core & Async monorepo uniting:
+- quadrille.goldfish: fast multi-domain Monte Carlo goldfish simulator
+- quadrille.rules: authoritative Commander rules engine & Engine_intf.S
+- quadrille.protocol & quadrille.pod: Fourtop 4-player multi-agent pod simulator
+  with Async_rpc / NDJSON transport, hidden-information views, non-binding table
+  talk, and local/remote LLM piloting.
+"""
+maintainer: ["Aaron's EDH Playgroup"]
+authors: ["Aaron's EDH Playgroup"]
+license: "MIT"
+homepage: "https://github.com/bitznbrewz/quadrille"
+bug-reports: "https://github.com/bitznbrewz/quadrille/issues"
+dev-repo: "git+https://github.com/bitznbrewz/quadrille.git"
+depends: [
+  "ocaml" {>= "5.2"}
+  "dune" {>= "3.20"}
+  "async"
+  "async_rpc_kernel"
+  "bin_prot"
+  "core"
+  "core_unix"
+  "ppx_jane"
+  "ppx_yojson_conv"
+  "ppx_yojson_conv_lib"
+  "splittable_random"
+  "yojson"
+  "expect_test_helpers_core" {with-test}
+]
+build: [
+  ["dune" "subst"] {dev}
+  [
+    "dune"
+    "build"
+    "-p"
+    name
+    "-j"
+    jobs
+    "@install"
+    "@runtest" {with-test}
+  ]
+]

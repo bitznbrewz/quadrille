@@ -1,0 +1,348 @@
+open! Core
+open Async
+open Quadrille_protocol
+open Quadrille_rules
+open Quadrille_pod
+
+let default_personas =
+  [ Seat.Seat_0, Heuristic_agent.Persona.Politician
+  ; Seat.Seat_1, Heuristic_agent.Persona.Aggro_police
+  ; Seat.Seat_2, Heuristic_agent.Persona.Ramp_value
+  ; Seat.Seat_3, Heuristic_agent.Persona.Stack_watcher
+  ]
+;;
+
+let load_decks = function
+  | None -> Ok Sample_decks.default_pod
+  | Some path -> Deck.load_pod_json path
+;;
+
+let make_pod_agents ~spark_host ~spark_port ~model ~thinking_t1 ~thinking_t2 ~telemetry () =
+  List.map default_personas ~f:(fun (seat, persona) ->
+    let agent =
+      match spark_host with
+      | None -> Heuristic_agent.create ~persona ()
+      | Some host ->
+        let tier_1 =
+          Openai_agent.Endpoint_config.sparky_flare_default
+            ~host
+            ~port:spark_port
+            ~model
+            ~thinking_token_budget:thinking_t1
+            ~max_tokens:(thinking_t1 + 256)
+            ()
+        in
+        let tier_2 =
+          Openai_agent.Endpoint_config.sparky_flare_default
+            ~host
+            ~port:spark_port
+            ~model
+            ~thinking_token_budget:thinking_t2
+            ~max_tokens:(thinking_t2 + 320)
+            ()
+        in
+        Openai_agent.create ~persona ~tier_1 ~tier_2 ?telemetry ()
+    in
+    seat, agent)
+;;
+
+let sim_command =
+  Command.async
+    ~summary:"Run 1 or more 4-player Commander simulations (heuristic or Sparky Flare LLM)"
+    (let%map_open.Command num_games =
+       flag
+         "-n"
+         (optional_with_default 20 int)
+         ~doc:"INT number of games to simulate (default: 20)"
+     and seed =
+       flag "-seed" (optional_with_default 42 int) ~doc:"INT base RNG seed (default: 42)"
+     and concurrency =
+       flag
+         "-concurrency"
+         (optional_with_default 4 int)
+         ~doc:"INT parallel pods (default: 4)"
+     and max_turns =
+       flag
+         "-max-turns"
+         (optional_with_default 25 int)
+         ~doc:"INT max table turn cycles before draw (default: 25)"
+     and no_talk =
+       flag "-no-talk" no_arg ~doc:" disable turn-structured table talk windows"
+     and no_rotate =
+       flag "-no-rotate" no_arg ~doc:" disable seat-order rotation across batch games"
+     and pod_file =
+       flag
+         "-pod-file"
+         (optional string)
+         ~doc:"FILE path to 4-deck pod JSON (e.g., data/playgroup_pod.json)"
+     and spark_host =
+       flag
+         "-spark-host"
+         (optional string)
+         ~doc:"HOST LAN IP/hostname of Sparky Flare / llama-server (e.g., 192.168.1.179)"
+     and spark_port =
+       flag
+         "-spark-port"
+         (optional_with_default 8000 int)
+         ~doc:"PORT Flare / OpenAI HTTP port (default: 8000)"
+     and model =
+       flag
+         "-model"
+         (optional_with_default "inkling-2-mini" string)
+         ~doc:"NAME OpenAI model ID (default: inkling-2-mini)"
+     and thinking_t1 =
+       flag
+         "-thinking-t1"
+         (optional_with_default 96 int)
+         ~doc:"INT Flare thinking_token_budget for Tier-1 routine plays (default: 96)"
+     and thinking_t2 =
+       flag
+         "-thinking-t2"
+         (optional_with_default 256 int)
+         ~doc:"INT Flare thinking_token_budget for Tier-2 strategic/talk plays (default: 256)"
+     and print_transcript =
+       flag "-transcript" no_arg ~doc:" print human-readable transcript of game #1"
+     and reveal_private =
+       flag
+         "-reveal-private"
+         no_arg
+         ~doc:" include hidden draws & secret private bluff plans in transcript"
+     and live_log =
+       flag "-live" no_arg ~doc:" stream game #1 events and table talk live to stdout"
+     and save_replay =
+       flag
+         "-save-replay"
+         (optional string)
+         ~doc:"FILE save deterministic Sexp event log of game #1"
+     in
+     fun () ->
+       match load_decks pod_file with
+       | Error e ->
+         eprintf "Failed to load pod: %s\n%!" e;
+         exit 1
+       | Ok decks ->
+         let enable_talk = not no_talk in
+         let rotate_seats = not no_rotate in
+         let telemetry =
+           if Option.is_some spark_host
+           then Some (Openai_agent.Telemetry.create ())
+           else None
+         in
+         let make_agents =
+           make_pod_agents
+             ~spark_host
+             ~spark_port
+             ~model
+             ~thinking_t1
+             ~thinking_t2
+             ~telemetry
+         in
+         let decision_timeout =
+           if Option.is_some spark_host
+           then Time_ns.Span.of_sec 45.0
+           else Time_ns.Span.of_sec 15.0
+         in
+         match%bind
+           Match_runner.run_batch
+             ~num_games
+             ~base_seed:seed
+             ~max_concurrency:concurrency
+             ~max_turns
+             ~enable_talk
+             ~rotate_seats
+             ~decision_timeout
+             ~live_log
+             ~decks
+             ~make_agents
+             ()
+         with
+         | Error e ->
+           eprintf "Simulation failed: %s\n%!" e;
+           exit 1
+         | Ok (summary, matches) ->
+           printf "%s\n%!" (Match_runner.Batch_summary.to_pretty_string summary);
+           Option.iter telemetry ~f:(fun tel ->
+             printf "%s\n\n%!" (Openai_agent.Telemetry.summary_string tel));
+           (match matches with
+            | first :: _ ->
+              (match save_replay with
+               | None -> ()
+               | Some path ->
+                 let sexp = [%sexp_of: Event.t list] first.events in
+                 Out_channel.write_all path ~data:(Sexp.to_string_hum sexp ^ "\n");
+                 printf "Saved deterministic replay log to %s\n%!" path);
+              if print_transcript
+              then (
+                printf "\n--- TRANSCRIPT (Game #1, seed=%d) ---\n" first.seed;
+                List.iter first.events ~f:(fun ev ->
+                  Option.iter
+                    (Event.to_transcript_line ~reveal_private ev)
+                    ~f:(printf "%s\n")))
+            | [] -> ());
+           return ())
+;;
+
+let serve_command =
+  Command.async
+    ~summary:"Start authoritative OCaml Async_rpc + NDJSON Fourtop pod match server"
+    (let%map_open.Command rpc_port =
+       flag
+         "-rpc-port"
+         (optional_with_default 9000 int)
+         ~doc:"PORT Jane Street Async_rpc TCP port (default: 9000)"
+     and json_port =
+       flag
+         "-json-port"
+         (optional_with_default 9001 int)
+         ~doc:"PORT NDJSON JSON-RPC TCP port (default: 9001)"
+     and remote_seats =
+       flag
+         "-remote-seats"
+         (optional_with_default 4 int)
+         ~doc:"INT number of remote seat clients to wait for (0..4, default: 4)"
+     and pod_file =
+       flag
+         "-pod-file"
+         (optional string)
+         ~doc:"FILE path to 4-deck pod JSON (e.g., data/playgroup_pod.json)"
+     and seed = flag "-seed" (optional_with_default 42 int) ~doc:"INT RNG seed"
+     and max_turns =
+       flag "-max-turns" (optional_with_default 25 int) ~doc:"INT max turns"
+     and save_replay =
+       flag "-save-replay" (optional string) ~doc:"FILE save Sexp replay log"
+     in
+     fun () ->
+       match load_decks pod_file with
+       | Error e ->
+         eprintf "Failed to load pod: %s\n%!" e;
+         exit 1
+       | Ok decks ->
+         let%bind server =
+           Rpc_server.start_single_match_server
+             ~game_id:(Ids.Game_id.of_int 1)
+             ~seed
+             ~rpc_port
+             ~json_port
+             ~expected_remote_seats:remote_seats
+             ~max_turns
+             ~decks
+             ()
+         in
+         printf
+           "Quadrille authoritative pod server listening:\n  Async_rpc (Bin_prot): \
+            127.0.0.1:%d\n  NDJSON JSON-RPC:      127.0.0.1:%d\nWaiting for %d remote \
+            seat(s)...\n%!"
+           (Rpc_server.Running_server.rpc_port server)
+           (Rpc_server.Running_server.json_port server)
+           remote_seats;
+         let%bind result = Rpc_server.Running_server.wait_for_match_result server in
+         let%bind () = Rpc_server.Running_server.close server in
+         match result with
+         | Error e ->
+           eprintf "Match failed: %s\n%!" e;
+           exit 1
+         | Ok m ->
+           printf
+             "Match complete in %.1f ms | Outcome: %s | Turns: %d | Tier-0 compression: \
+              %.1f%%\n%!"
+             m.wall_clock_ms
+             (Sexp.to_string (Event.Game_outcome.sexp_of_t m.outcome))
+             m.stats.turns_elapsed
+             (Engine_intf.Engine_stats.compression_ratio m.stats *. 100.0);
+           Option.iter save_replay ~f:(fun path ->
+             Out_channel.write_all
+               path
+               ~data:(Sexp.to_string_hum ([%sexp_of: Event.t list] m.events) ^ "\n");
+             printf "Saved replay to %s\n%!" path);
+           return ())
+;;
+
+let agent_command =
+  Command.async
+    ~summary:"Connect one isolated seat agent to [quadrille pod serve] via Async_rpc"
+    (let%map_open.Command host =
+       flag
+         "-host"
+         (optional_with_default "127.0.0.1" string)
+         ~doc:"HOST server host (default: 127.0.0.1)"
+     and port =
+       flag "-port" (optional_with_default 9000 int) ~doc:"PORT server Async_rpc port"
+     and seat_int =
+       flag "-seat" (optional int) ~doc:"INT preferred seat 0..3 (optional)"
+     and persona_str =
+       flag
+         "-persona"
+         (optional_with_default "politician" string)
+         ~doc:"NAME politician | aggro | control | ramp"
+     and spark_host =
+       flag
+         "-spark-host"
+         (optional string)
+         ~doc:"HOST optional Sparky Flare LAN IP (e.g., 192.168.1.179)"
+     and spark_port =
+       flag
+         "-spark-port"
+         (optional_with_default 8000 int)
+         ~doc:"PORT Flare HTTP port (default: 8000)"
+     and model =
+       flag "-model" (optional_with_default "inkling-2-mini" string) ~doc:"NAME model ID"
+     in
+     fun () ->
+       let persona =
+         Heuristic_agent.Persona.of_string persona_str
+         |> Option.value ~default:Heuristic_agent.Persona.Politician
+       in
+       let preferred_seat = Option.bind seat_int ~f:Seat.of_int in
+       let agent =
+         match spark_host with
+         | None -> Heuristic_agent.create ~persona ()
+         | Some sh ->
+           let tier_1 =
+             Openai_agent.Endpoint_config.sparky_flare_default
+               ~host:sh
+               ~port:spark_port
+               ~model
+               ()
+           in
+           Openai_agent.create ~persona ~tier_1 ()
+       in
+       match%bind
+         Rpc_server.run_async_rpc_seat_client ~host ~port ?preferred_seat ~agent ()
+       with
+       | Error e ->
+         eprintf "Agent disconnected with error: %s\n%!" e;
+         exit 1
+       | Ok outcome ->
+         printf
+           "Agent %s finished cleanly. Outcome: %s\n%!"
+           agent.name
+           (Sexp.to_string (Event.Game_outcome.sexp_of_t outcome));
+         return ())
+;;
+
+let replay_command =
+  Command.basic
+    ~summary:"Render a saved Sexp event log into a readable playgroup transcript"
+    (let%map_open.Command file = anon ("REPLAY_FILE" %: string)
+     and reveal_private =
+       flag
+         "-reveal-private"
+         no_arg
+         ~doc:" reveal hidden card draws and secret bluff/private plans"
+     in
+     fun () ->
+       let sexp = Sexp.load_sexp file in
+       let events = [%of_sexp: Event.t list] sexp in
+       List.iter events ~f:(fun ev ->
+         Option.iter (Event.to_transcript_line ~reveal_private ev) ~f:(printf "%s\n")))
+;;
+
+let command =
+  Command.group
+    ~summary:"Fourtop 4-player multi-agent Commander pod simulator (OCaml / Async_rpc)"
+    [ "sim", sim_command
+    ; "serve", serve_command
+    ; "agent", agent_command
+    ; "replay", replay_command
+    ]
+;;

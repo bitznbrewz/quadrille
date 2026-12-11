@@ -1,0 +1,13 @@
+(library
+ (name quadrille_pod)
+ (public_name quadrille.pod)
+ (libraries
+  async
+  async_rpc_kernel
+  core
+  ppx_yojson_conv_lib
+  quadrille_protocol
+  quadrille_rules
+  yojson)
+ (preprocess
+  (pps ppx_jane ppx_yojson_conv)))

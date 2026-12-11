@@ -1,0 +1,98 @@
+// Aesi, Tyrant of Gyre Strait — Simic Landfall & Ramp (100-card Commander deck)
+
+Commander:
+1 Aesi, Tyrant of Gyre Strait
+
+Deck:
+// Lands (38)
+1 Command Tower
+1 Exotic Orchard
+1 Breeding Pool
+1 Rejuvenating Springs
+1 Hinterland Harbor
+1 Yavimaya Coast
+1 Dreamroot Cascade
+1 Vineglimmer Snarl
+1 Barkchannel Pathway
+1 Simic Growth Chamber
+1 Temple of Mystery
+1 Misty Rainforest
+1 Fabled Passage
+1 Evolving Wilds
+1 Terramorphic Expanse
+1 Reliquary Tower
+12 Forest
+10 Island
+
+// Ramp & Mana Acceleration (18)
+1 Sol Ring
+1 Arcane Signet
+1 Simic Signet
+1 Talisman of Curiosity
+1 Fellwar Stone
+1 Thought Vessel
+1 Llanowar Elves
+1 Elvish Mystic
+1 Birds of Paradise
+1 Rampant Growth
+1 Nature's Lore
+1 Three Visits
+1 Farseek
+1 Sakura-Tribe Elder
+1 Growth Spiral
+1 Explore
+1 Cultivate
+1 Kodama's Reach
+
+// Extra Land Drops & Big Ramp (10)
+1 Skyshroud Claim
+1 Harrow
+1 Migration Path
+1 Exploration
+1 Azusa, Lost but Seeking
+1 Oracle of Mul Daya
+1 Dryad of the Ilysian Grove
+1 Lotus Cobra
+1 Tireless Provisioner
+1 Uro, Titan of Nature's Wrath
+
+// Card Draw (11)
+1 Ponder
+1 Preordain
+1 Brainstorm
+1 Coiling Oracle
+1 Sylvan Library
+1 Rhystic Study
+1 Mystic Remora
+1 Fact or Fiction
+1 Harmonize
+1 Urban Evolution
+1 Tatyova, Benthic Druid
+
+// Tutors (4)
+1 Worldly Tutor
+1 Mystical Tutor
+1 Sylvan Scrying
+1 Crop Rotation
+
+// Interaction & Protection (10)
+1 Swan Song
+1 An Offer You Can't Refuse
+1 Counterspell
+1 Arcane Denial
+1 Negate
+1 Pongify
+1 Rapid Hybridization
+1 Beast Within
+1 Heroic Intervention
+1 Cyclonic Rift
+
+// Payoffs & Utility (8)
+1 Scute Swarm
+1 Eternal Witness
+1 Reclamation Sage
+1 Ramunap Excavator
+1 Rampaging Baloths
+1 Avenger of Zendikar
+1 Koma, Cosmos Serpent
+1 Craterhoof Behemoth

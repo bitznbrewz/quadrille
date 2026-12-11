@@ -1,0 +1,11 @@
+(library
+ (name quadrille_rules)
+ (public_name quadrille.rules)
+ (libraries
+  core
+  ppx_yojson_conv_lib
+  quadrille_protocol
+  splittable_random
+  yojson)
+ (preprocess
+  (pps ppx_jane ppx_yojson_conv)))

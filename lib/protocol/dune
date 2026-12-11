@@ -1,0 +1,11 @@
+(library
+ (name quadrille_protocol)
+ (public_name quadrille.protocol)
+ (libraries
+  async_rpc_kernel
+  bin_prot
+  core
+  ppx_yojson_conv_lib
+  yojson)
+ (preprocess
+  (pps ppx_jane ppx_yojson_conv)))

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#0f172a"/>
+  <!-- Subtle quadrille graph grid -->
+  <line x1="32" y1="8" x2="32" y2="56" stroke="#1e293b" stroke-width="1.5"/>
+  <line x1="8" y1="32" x2="56" y2="32" stroke="#1e293b" stroke-width="1.5"/>
+  <!-- Four seat quadrants (Seat 0 active player highlighted in gold) -->
+  <rect x="11" y="11" width="17" height="17" rx="4" fill="#f59e0b" fill-opacity="0.22" stroke="#f59e0b" stroke-width="2"/>
+  <rect x="36" y="11" width="17" height="17" rx="4" fill="#38bdf8" fill-opacity="0.16" stroke="#38bdf8" stroke-width="2"/>
+  <rect x="36" y="36" width="17" height="17" rx="4" fill="#38bdf8" fill-opacity="0.16" stroke="#38bdf8" stroke-width="2"/>
+  <rect x="11" y="36" width="17" height="17" rx="4" fill="#38bdf8" fill-opacity="0.16" stroke="#38bdf8" stroke-width="2"/>
+  <!-- Active-player pip in Seat 0 -->
+  <circle cx="19.5" cy="19.5" r="2.75" fill="#f59e0b"/>
+  <!-- Center 4-point compass diamond (the shared stack / table center) -->
+  <polygon points="32,22 42,32 32,42 22,32" fill="#0f172a" stroke="#e2e8f0" stroke-width="2" stroke-linejoin="round"/>
+  <polygon points="32,27 37,32 32,37 27,32" fill="#2dd4bf"/>
+</svg>

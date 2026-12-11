@@ -1,0 +1,15 @@
+(library
+ (name quadrille_goldfish)
+ (public_name quadrille.goldfish)
+ (libraries core splittable_random)
+ (preprocess
+  (pps ppx_jane))
+ (modules
+  mana
+  card
+  card_db
+  deck
+  game_state
+  strategy
+  stats
+  simulator))

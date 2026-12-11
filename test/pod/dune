@@ -1,0 +1,13 @@
+(library
+ (name quadrille_pod_test)
+ (inline_tests)
+ (libraries
+  async
+  core
+  expect_test_helpers_core
+  quadrille_pod
+  quadrille_protocol
+  quadrille_rules
+  yojson)
+ (preprocess
+  (pps ppx_jane)))

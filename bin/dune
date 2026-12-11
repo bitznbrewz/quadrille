@@ -1,0 +1,15 @@
+(executable
+ (name main)
+ (public_name quadrille)
+ (package quadrille)
+ (libraries
+  async
+  core
+  core_unix.command_unix
+  core_unix.filename_unix
+  quadrille_goldfish
+  quadrille_pod
+  quadrille_protocol
+  quadrille_rules)
+ (preprocess
+  (pps ppx_jane)))

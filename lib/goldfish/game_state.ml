@@ -1,0 +1,590 @@
+(** Multiplayer-ready game state for Commander (EDH) simulations, built with
+    Jane Street's [Core] and [Splittable_random]. *)
+
+open! Core
+
+module Player_id = Int
+
+module Phase = struct
+  type t =
+    | Untap
+    | Upkeep
+    | Draw
+    | Main1
+    | Combat
+    | Main2
+    | End
+  [@@deriving sexp, compare, equal]
+end
+
+module Permanent = struct
+  type t = {
+    instance_id : int;
+    card : Card.t;
+    tapped : bool;
+    summoning_sick : bool;
+    turn_entered : int;
+    controller : Player_id.t;
+    owner : Player_id.t;
+  }
+  [@@deriving sexp, compare, equal]
+end
+
+module Player = struct
+  type t = {
+    id : Player_id.t;
+    name : string;
+    commander_name : string;
+    library : Card.t list;
+    hand : Card.t list;
+    graveyard : Card.t list;
+    exile : Card.t list;
+    command_zone : Card.t list;
+    commander_tax : int;
+    commander_casts : int;
+    mana_pool : Mana.Pool.t;
+    life : int;
+    lands_played_this_turn : int;
+    mulligans_taken : int;
+  }
+  [@@deriving sexp, compare, equal]
+end
+
+type t = {
+  players : Player.t array;
+  active_player : Player_id.t;
+  turn_order : Player_id.t list;
+  battlefield : Permanent.t list;
+  turn_number : int;
+  phase : Phase.t;
+  rng_seed : int;
+  rng : (Splittable_random.t[@sexp.opaque]);
+  next_instance_id : int;
+  priority_tutor_targets : string list list;
+}
+[@@deriving sexp_of]
+
+let shuffle_list rng xs =
+  let arr = Array.of_list xs in
+  for i = Array.length arr - 1 downto 1 do
+    let j = Splittable_random.int rng ~lo:0 ~hi:i in
+    Array.swap arr i j
+  done;
+  Array.to_list arr
+
+let make_player ~id ~starting_life (deck : Deck.t) : Player.t =
+  {
+    id;
+    name = deck.name;
+    commander_name = deck.commander.name;
+    library = deck.mainboard;
+    hand = [];
+    graveyard = [];
+    exile = [];
+    command_zone = [ deck.commander ];
+    commander_tax = 0;
+    commander_casts = 0;
+    mana_pool = Mana.Pool.empty;
+    life = starting_life;
+    lands_played_this_turn = 0;
+    mulligans_taken = 0;
+  }
+
+let init_multiplayer ~seed ?(starting_life = 40) ?(priority_tutor_targets = []) decks =
+  if List.is_empty decks then
+    invalid_arg "Game_state.init_multiplayer: empty decks list";
+  let rng = Splittable_random.of_int seed in
+  let players =
+    List.mapi decks ~f:(fun id deck ->
+        let p = make_player ~id ~starting_life deck in
+        { p with library = shuffle_list rng p.library })
+    |> Array.of_list
+  in
+  let turn_order = List.init (Array.length players) ~f:Fn.id in
+  {
+    players;
+    active_player = 0;
+    turn_order;
+    battlefield = [];
+    turn_number = 0;
+    phase = Untap;
+    rng_seed = seed;
+    rng;
+    next_instance_id = 1;
+    priority_tutor_targets;
+  }
+
+let init_solitaire ~seed ?(starting_life = 40) ?(priority_tutor_targets = []) deck =
+  init_multiplayer ~seed ~starting_life ~priority_tutor_targets [ deck ]
+
+(* === Player / zone accessors === *)
+
+let player state pid = state.players.(pid)
+let active_player_state state = state.players.(state.active_player)
+
+let update_player state pid ~f =
+  let players = Array.copy state.players in
+  players.(pid) <- f players.(pid);
+  { state with players }
+
+let player_permanents state pid =
+  List.filter state.battlefield ~f:(fun perm -> Player_id.equal perm.controller pid)
+
+let player_lands state pid =
+  List.filter state.battlefield ~f:(fun perm ->
+      Player_id.equal perm.controller pid && Card.is_land perm.card)
+
+let max_lands_per_turn state pid =
+  let bonus =
+    List.sum (module Int) (player_permanents state pid) ~f:(fun perm ->
+        Card.extra_land_drops perm.card)
+  in
+  1 + bonus
+
+let can_play_land state pid =
+  let p = player state pid in
+  p.lands_played_this_turn < max_lands_per_turn state pid
+
+let commander_on_battlefield state pid =
+  let p = player state pid in
+  List.exists state.battlefield ~f:(fun perm ->
+      Player_id.equal perm.controller pid
+      && String.equal perm.card.name p.commander_name)
+
+(* === Library & hand operations === *)
+
+let shuffle_library state pid =
+  update_player state pid ~f:(fun p ->
+      { p with library = shuffle_list state.rng p.library })
+
+let draw_one state pid =
+  let p = player state pid in
+  match p.library with
+  | [] -> state
+  | top :: rest ->
+      update_player state pid ~f:(fun pl ->
+          { pl with library = rest; hand = pl.hand @ [ top ] })
+
+let draw_cards state pid n =
+  let rec loop st k =
+    if k <= 0 then st else loop (draw_one st pid) (k - 1)
+  in
+  loop state n
+
+let return_hand_to_library_and_shuffle state pid =
+  update_player state pid ~f:(fun p ->
+      let combined = p.hand @ p.library in
+      { p with hand = []; library = shuffle_list state.rng combined })
+
+let remove_indices indices xs =
+  let idx_set = Int.Set.of_list indices in
+  let kept, removed =
+    List.partitioni_tf xs ~f:(fun idx _ -> not (Set.mem idx_set idx))
+  in
+  (kept, removed)
+
+let put_hand_indices_on_bottom state pid indices =
+  update_player state pid ~f:(fun p ->
+      let kept, bottomed = remove_indices indices p.hand in
+      { p with hand = kept; library = p.library @ bottomed })
+
+(* === Mana source modeling === *)
+
+let permanent_can_tap_for_mana (perm : Permanent.t) =
+  (not perm.tapped)
+  && Card.is_mana_producer perm.card
+  && ((not (Card.is_creature perm.card))
+     || (not perm.summoning_sick)
+     || Card.has_haste perm.card)
+
+let untapped_mana_sources state pid =
+  player_permanents state pid |> List.filter ~f:permanent_can_tap_for_mana
+
+let mana_of_permanent (perm : Permanent.t) =
+  List.fold (Card.mana_productions perm.card) ~init:Mana.Pool.empty
+    ~f:(fun pool (produces, amount) -> Mana.Pool.add ~amount produces pool)
+
+let potential_mana_pool state pid =
+  let p = player state pid in
+  List.fold (untapped_mana_sources state pid) ~init:p.mana_pool
+    ~f:(fun pool perm -> Mana.Pool.merge pool (mana_of_permanent perm))
+
+let total_mana_capacity state pid =
+  let pool =
+    player_permanents state pid
+    |> List.filter ~f:(fun perm ->
+           Card.is_mana_producer perm.card
+           && ((not (Card.is_creature perm.card))
+              || (not perm.summoning_sick)
+              || Card.has_haste perm.card))
+    |> List.fold ~init:Mana.Pool.empty ~f:(fun pool perm ->
+           Mana.Pool.merge pool (mana_of_permanent perm))
+  in
+  Mana.Pool.total pool
+
+let source_flexibility_score ~spell_cmc (perm : Permanent.t) =
+  let flex =
+    List.sum (module Int) (Card.mana_productions perm.card) ~f:(fun (prod, amt) ->
+        let w =
+          match prod with
+          | Mana.Production.Colorless -> 1
+          | Fixed _ -> 10
+          | Choice cs -> 20 + List.length cs
+          | Any_color -> 40
+        in
+        w * amt)
+  in
+  let total_amt = Card.max_mana_produced perm.card in
+  let waste_penalty =
+    if total_amt > spell_cmc then (total_amt - spell_cmc) * 25 else 0
+  in
+  flex + waste_penalty
+
+let tap_permanent_id state instance_id =
+  let battlefield =
+    List.map state.battlefield ~f:(fun perm ->
+        if Int.equal perm.instance_id instance_id then { perm with tapped = true }
+        else perm)
+  in
+  { state with battlefield }
+
+let pay_cost state pid (cost : Mana.Cost.t) =
+  let p = player state pid in
+  match Mana.Pool.pay p.mana_pool cost with
+  | Some remaining ->
+      Some (update_player state pid ~f:(fun pl -> { pl with mana_pool = remaining }))
+  | None ->
+      let full_potential = potential_mana_pool state pid in
+      if not (Mana.Pool.can_pay full_potential cost) then None
+      else
+        let sources = untapped_mana_sources state pid in
+        let spell_cmc = Mana.Cost.cmc cost in
+        let needed_colors = Mana.Cost.colors cost in
+        let provides_needed (perm : Permanent.t) =
+          List.exists (Card.mana_productions perm.card) ~f:(fun (prod, _) ->
+              match prod with
+              | Mana.Production.Fixed c ->
+                  List.mem needed_colors c ~equal:Mana.Color.equal
+              | Choice cs ->
+                  List.exists cs ~f:(fun c ->
+                      List.mem needed_colors c ~equal:Mana.Color.equal)
+              | Any_color -> not (List.is_empty needed_colors)
+              | Colorless -> cost.colorless > 0)
+        in
+        let sorted =
+          List.sort sources ~compare:(fun a b ->
+              match (provides_needed a, provides_needed b) with
+              | true, false -> -1
+              | false, true -> 1
+              | _ ->
+                  Int.compare
+                    (source_flexibility_score ~spell_cmc a)
+                    (source_flexibility_score ~spell_cmc b))
+        in
+        let rec tap_until st pool = function
+          | [] -> None
+          | perm :: rest -> (
+              let next_pool = Mana.Pool.merge pool (mana_of_permanent perm) in
+              let next_st = tap_permanent_id st perm.instance_id in
+              match Mana.Pool.pay next_pool cost with
+              | Some remaining ->
+                  Some
+                    (update_player next_st pid ~f:(fun pl ->
+                         { pl with mana_pool = remaining }))
+              | None -> tap_until next_st next_pool rest)
+        in
+        tap_until state p.mana_pool sorted
+
+(* === Battlefield entry & Landfall triggers === *)
+
+let enter_battlefield ?tapped_override state pid (card : Card.t) =
+  let tapped = Option.value tapped_override ~default:(Card.enters_tapped card) in
+  let perm : Permanent.t =
+    {
+      instance_id = state.next_instance_id;
+      card;
+      tapped;
+      summoning_sick = Card.is_creature card;
+      turn_entered = state.turn_number;
+      controller = pid;
+      owner = pid;
+    }
+  in
+  let st =
+    {
+      state with
+      battlefield = state.battlefield @ [ perm ];
+      next_instance_id = state.next_instance_id + 1;
+    }
+  in
+  if Card.is_land card then
+    let draws =
+      List.sum (module Int) (player_permanents state pid) ~f:(fun p ->
+          Card.landfall_draws p.card)
+    in
+    draw_cards st pid draws
+  else st
+
+let play_land_from_hand state pid hand_idx =
+  if not (can_play_land state pid) then None
+  else
+    let p = player state pid in
+    match List.nth p.hand hand_idx with
+    | Some card when Card.is_land card ->
+        let kept, _ = remove_indices [ hand_idx ] p.hand in
+        let st =
+          update_player state pid ~f:(fun pl ->
+              {
+                pl with
+                hand = kept;
+                lands_played_this_turn = pl.lands_played_this_turn + 1;
+              })
+        in
+        Some (enter_battlefield st pid card)
+    | _ -> None
+
+(* === Ability resolution === *)
+
+let extract_first ~f xs =
+  let rec loop acc = function
+    | [] -> None
+    | x :: tl -> if f x then Some (x, List.rev_append acc tl) else loop (x :: acc) tl
+  in
+  loop [] xs
+
+let resolve_ramp state pid ~lands_fetched ~tapped ~basic_only ~to_hand =
+  let matches_land (c : Card.t) =
+    if basic_only then Card.is_basic_land c else Card.is_land c
+  in
+  let rec fetch_to_bf st k =
+    if k <= 0 then st
+    else
+      let p = player st pid in
+      match extract_first ~f:matches_land p.library with
+      | None -> st
+      | Some (land_card, rest_lib) ->
+          let st = update_player st pid ~f:(fun pl -> { pl with library = rest_lib }) in
+          let st = enter_battlefield ~tapped_override:tapped st pid land_card in
+          fetch_to_bf st (k - 1)
+  in
+  let rec fetch_to_hand st k =
+    if k <= 0 then st
+    else
+      let p = player st pid in
+      match extract_first ~f:matches_land p.library with
+      | None -> st
+      | Some (land_card, rest_lib) ->
+          let st =
+            update_player st pid ~f:(fun pl ->
+                { pl with library = rest_lib; hand = pl.hand @ [ land_card ] })
+          in
+          fetch_to_hand st (k - 1)
+  in
+  let st = fetch_to_bf state lands_fetched in
+  let st = fetch_to_hand st to_hand in
+  shuffle_library st pid
+
+let tutor_matches (target : Card.Tutor_target.t) (c : Card.t) =
+  match target with
+  | Any -> not (Card.is_land c)
+  | Land -> Card.is_land c
+  | Creature -> Card.is_creature c
+  | Artifact -> Card.is_artifact c
+  | Instant_or_sorcery -> Card.is_instant c || Card.is_sorcery c
+  | Mana_rock -> Card.is_mana_rock c
+
+let legal_for_tutor (target : Card.Tutor_target.t) (c : Card.t) =
+  match target with
+  | Any -> true
+  | _ -> tutor_matches target c
+
+let card_matches_slot slot (c : Card.t) =
+  List.exists slot ~f:(fun target -> Card.name_matches ~target c)
+
+let missing_combo_slots state pid slots =
+  let p = player state pid in
+  let bf_cards = List.map (player_permanents state pid) ~f:(fun perm -> perm.card) in
+  let rec loop available acc = function
+    | [] -> List.rev acc
+    | slot :: rest -> (
+        match extract_first ~f:(card_matches_slot slot) available with
+        | Some (_, remaining) -> loop remaining acc rest
+        | None -> loop available (slot :: acc) rest)
+  in
+  loop (p.hand @ bf_cards) [] slots
+
+let resolve_tutor ?priority_tutor_targets state pid ~target ~to_hand =
+  let p = player state pid in
+  let priority_targets =
+    Option.value priority_tutor_targets ~default:state.priority_tutor_targets
+  in
+  let combo_best =
+    if List.is_empty priority_targets then None
+    else
+      let missing = missing_combo_slots state pid priority_targets in
+      if List.is_empty missing then None
+      else
+        List.filter_mapi p.library ~f:(fun idx c ->
+            if not (legal_for_tutor target c) then None
+            else
+              List.findi missing ~f:(fun _ slot -> card_matches_slot slot c)
+              |> Option.map ~f:(fun (slot_idx, _) -> (idx, c, slot_idx)))
+        |> List.min_elt ~compare:(fun (i1, c1, s1) (i2, c2, s2) ->
+               match Int.compare c1.Card.cmc c2.Card.cmc with
+               | 0 -> (
+                   match Int.compare s1 s2 with
+                   | 0 -> Int.compare i1 i2
+                   | cmp -> cmp)
+               | cmp -> cmp)
+        |> Option.map ~f:(fun (idx, c, _) -> (idx, c))
+  in
+  let best =
+    match combo_best with
+    | Some _ as hit -> hit
+    | None ->
+        let land_count = List.length (player_lands state pid) in
+        let candidates =
+          List.filter_mapi p.library ~f:(fun idx c ->
+              let ok =
+                match target with
+                | Card.Tutor_target.Any
+                  when land_count < 3 && not (List.exists p.hand ~f:Card.is_land) ->
+                    Card.is_land c
+                | _ -> tutor_matches target c
+              in
+              Option.some_if ok (idx, c))
+        in
+        let score (c : Card.t) =
+          if Card.is_land c then 10 + if Card.enters_tapped c then 0 else 5
+          else if state.turn_number <= 3 && Card.is_ramp c && c.cmc <= 2 then
+            100 - c.cmc
+          else if Card.is_card_draw c then 60 - c.cmc
+          else 40 + c.cmc
+        in
+        List.max_elt candidates ~compare:(fun (_, a) (_, b) ->
+            Int.compare (score a) (score b))
+  in
+  match best with
+  | None -> shuffle_library state pid
+  | Some (idx, card) ->
+      let rest_lib, _ = remove_indices [ idx ] p.library in
+      if to_hand then
+        update_player state pid ~f:(fun pl ->
+            { pl with library = rest_lib; hand = pl.hand @ [ card ] })
+        |> Fn.flip shuffle_library pid
+      else
+        let st =
+          update_player state pid ~f:(fun pl -> { pl with library = rest_lib })
+          |> Fn.flip shuffle_library pid
+        in
+        update_player st pid ~f:(fun pl -> { pl with library = card :: pl.library })
+
+let resolve_spell_abilities state pid (card : Card.t) =
+  List.fold card.abilities ~init:state ~f:(fun st ability ->
+      match ability with
+      | Card.Ability.Ramp { lands_fetched; tapped; basic_only; to_hand } ->
+          resolve_ramp st pid ~lands_fetched ~tapped ~basic_only ~to_hand
+      | Card_draw n -> draw_cards st pid n
+      | Tutor { target; to_hand } -> resolve_tutor st pid ~target ~to_hand
+      | Mana_producer { produces; amount } when not (Card.is_permanent card) ->
+          update_player st pid ~f:(fun pl ->
+              { pl with mana_pool = Mana.Pool.add ~amount produces pl.mana_pool })
+      | Mana_producer _
+      | Interaction _
+      | Extra_land_drop _
+      | Landfall_draw _
+      | Enters_tapped
+      | Haste -> st)
+
+let cast_from_hand state pid hand_idx =
+  let open Option.Let_syntax in
+  let p = player state pid in
+  let%bind card = List.nth p.hand hand_idx in
+  if Card.is_land card then None
+  else
+    let%map st = pay_cost state pid card.mana_cost in
+    let kept, _ = remove_indices [ hand_idx ] (player st pid).hand in
+    let st = update_player st pid ~f:(fun pl -> { pl with hand = kept }) in
+    let st =
+      if Card.is_permanent card then enter_battlefield st pid card
+      else
+        update_player st pid ~f:(fun pl ->
+            { pl with graveyard = card :: pl.graveyard })
+    in
+    resolve_spell_abilities st pid card
+
+let cast_from_command_zone state pid cmd_idx =
+  let open Option.Let_syntax in
+  let p = player state pid in
+  let%bind card = List.nth p.command_zone cmd_idx in
+  let effective_cost =
+    Card.effective_cost_with_tax ~commander_tax:p.commander_tax card
+  in
+  let%map st = pay_cost state pid effective_cost in
+  let kept, _ = remove_indices [ cmd_idx ] (player st pid).command_zone in
+  let st =
+    update_player st pid ~f:(fun pl ->
+        {
+          pl with
+          command_zone = kept;
+          commander_tax = pl.commander_tax + 1;
+          commander_casts = pl.commander_casts + 1;
+        })
+  in
+  let st =
+    if Card.is_permanent card then enter_battlefield st pid card
+    else
+      update_player st pid ~f:(fun pl ->
+          { pl with command_zone = card :: pl.command_zone })
+  in
+  resolve_spell_abilities st pid card
+
+(* === Turn phase transitions === *)
+
+let start_turn state =
+  let pid = state.active_player in
+  let battlefield =
+    List.map state.battlefield ~f:(fun perm ->
+        if Player_id.equal perm.controller pid then
+          { perm with tapped = false; summoning_sick = false }
+        else perm)
+  in
+  let st =
+    { state with turn_number = state.turn_number + 1; phase = Untap; battlefield }
+  in
+  update_player st pid ~f:(fun pl ->
+      { pl with lands_played_this_turn = 0; mana_pool = Mana.Pool.empty })
+
+let cleanup_step state =
+  let pid = state.active_player in
+  let st = { state with phase = End } in
+  update_player st pid ~f:(fun pl ->
+      let hand, discarded =
+        if List.length pl.hand <= 7 then (pl.hand, [])
+        else
+          let excess = List.length pl.hand - 7 in
+          let disc_indices =
+            List.mapi pl.hand ~f:(fun i c -> (i, c))
+            |> List.sort ~compare:(fun (_, a) (_, b) -> Int.compare b.Card.cmc a.Card.cmc)
+            |> Fn.flip List.take excess
+            |> List.map ~f:fst
+          in
+          remove_indices disc_indices pl.hand
+      in
+      {
+        pl with
+        hand;
+        graveyard = discarded @ pl.graveyard;
+        mana_pool = Mana.Pool.empty;
+      })
+
+let advance_active_player state =
+  match state.turn_order with
+  | [] -> state
+  | first :: _ ->
+      let rec next = function
+        | [] | [ _ ] -> first
+        | cur :: nxt :: _ when Player_id.equal cur state.active_player -> nxt
+        | _ :: tl -> next tl
+      in
+      { state with active_player = next state.turn_order }
