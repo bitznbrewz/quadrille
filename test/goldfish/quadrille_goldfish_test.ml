@@ -769,3 +769,166 @@ let%expect_test "cumulative reached_by_turn calculation and format_summary table
       combo:Exquisite Blood+Sanguine Bond         |   0.0% |  25.0% |  75.0% |  75.0% |  75.0%
       combo-in-play:Exquisite Blood+Sanguine Bond |   0.0% |   0.0% |   0.0% |  25.0% |  50.0%
     |}]
+
+let%expect_test "loading, validating, and goldfishing all 4 Bracket 3 playgroup pod decks" =
+  let catalog =
+    Card_db.load_sexp_catalog "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
+  in
+  let pod_decks =
+    Deck.all_of_pod_file ~catalog "../../data/playgroup_pod.json" |> Or_error.ok_exn
+  in
+  (* Also verify seat & commander lookup helpers *)
+  let by_seat =
+    Deck.of_pod_file ~catalog ~seat:2 "../../data/playgroup_pod.json" |> Or_error.ok_exn
+  in
+  let by_cmdr =
+    Deck.of_pod_file ~catalog ~commander:"Ghyrson" "../../data/playgroup_pod.json"
+    |> Or_error.ok_exn
+  in
+  require_equal (module Deck) by_seat by_cmdr;
+  let cfg = { Simulator.default_config with turn_limit = 6 } in
+  List.iter pod_decks ~f:(fun (seat_name, deck) ->
+      let issues = Deck.validate deck in
+      let sum = Deck.summarize deck in
+      let rec_game =
+        Simulator.run_single_game (module Strategy.Greedy_curve) cfg deck ~seed:42
+      in
+      print_s
+        [%message
+          seat_name
+            ~deck:deck.name
+            ~commander:deck.commander.name
+            ~issues:(issues : Deck.Validation_issue.t list)
+            ~lands:(sum.lands : int)
+            ~ramp:(sum.ramp : int)
+            ~draw:(sum.card_draw : int)
+            ~interaction:(sum.interaction : int)
+            ~cmdr_cast_turn:(rec_game.commander_cast_turn : int option)
+            ~t5_mana:(rec_game.turns.(4).mana_available : int)]);
+  [%expect {|
+    (Seat_0
+      (deck      "Zedruu Group Hug & Politics")
+      (commander "Zedruu the Greathearted")
+      (issues ())
+      (lands       34)
+      (ramp        17)
+      (draw        24)
+      (interaction 18)
+      (cmdr_cast_turn ())
+      (t5_mana 5))
+    (Seat_1
+      (deck      "Liesa Orzhov Life Manipulation")
+      (commander "Liesa, Shroud of Dusk")
+      (issues ())
+      (lands       34)
+      (ramp        14)
+      (draw        15)
+      (interaction 19)
+      (cmdr_cast_turn (2))
+      (t5_mana 7))
+    (Seat_2
+      (deck      "Ghyrson Starn Izzet Pingers")
+      (commander "Ghyrson Starn, Kelermorph")
+      (issues ())
+      (lands       35)
+      (ramp        13)
+      (draw        22)
+      (interaction 17)
+      (cmdr_cast_turn (4))
+      (t5_mana 7))
+    (Seat_3
+      (deck      "Golbez Dimir Artifacts")
+      (commander "Golbez, Crystal Collector")
+      (issues ())
+      (lands       33)
+      (ramp        15)
+      (draw        19)
+      (interaction 23)
+      (cmdr_cast_turn (2))
+      (t5_mana 5))
+    |}]
+
+let%expect_test "regressions: partner surplus to mainboard, tight Creature-Elf inline spec, inferred pod warning, and multi-color hold-interaction" =
+  (* 1. Partner / multi-commander keeps first commander and moves surplus to mainboard *)
+  let partner_raw =
+    {|
+      Commander:
+      1 Aesi, Tyrant of Gyre Strait
+      1 Sol Ring
+
+      Deck:
+      98 Forest
+    |}
+  in
+  let partner_deck = Deck.of_string ~name:"PartnerSurplus" partner_raw |> Or_error.ok_exn in
+  let has_sol_ring_in_main =
+    List.exists partner_deck.mainboard ~f:(fun c -> String.equal c.name "Sol Ring")
+  in
+  (* 2. Tight hyphen inline spec: Creature-Elf parses as Creature with subtype Elf *)
+  let tight_raw =
+    {|
+      Commander: Aesi, Tyrant of Gyre Strait
+      1 Tight Elf # {G} | Creature-Elf | mana:G
+      98 Forest
+    |}
+  in
+  let tight_deck = Deck.of_string ~name:"TightInline" tight_raw |> Or_error.ok_exn in
+  let tight_elf =
+    List.find_exn tight_deck.mainboard ~f:(fun c -> String.equal c.name "Tight Elf")
+  in
+  (* 3. Loading pod deck without --catalog warns with inferred card count *)
+  let pod_no_cat =
+    Deck.of_pod_file ~seat:0 "../../data/playgroup_pod.json" |> Or_error.ok_exn
+  in
+  let has_inferred_warning =
+    List.exists pod_no_cat.warnings ~f:(fun w ->
+        String.is_substring w ~substring:"not found in catalog")
+  in
+  (* 4. Multi-color hold-interaction pins Choice-before-Any pool preservation *)
+  let catalog =
+    Card_db.load_sexp_catalog "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
+  in
+  let zedruu =
+    Deck.of_pod_file ~catalog ~commander:"Zedruu" "../../data/playgroup_pod.json"
+    |> Or_error.ok_exn
+  in
+  let cfg =
+    {
+      Simulator.default_config with
+      num_games = 300;
+      turn_limit = 8;
+      base_seed = 42;
+      goals = [ Simulator.goal_commander_cast ];
+    }
+  in
+  let zedruu_hold =
+    Simulator.simulate ~strategy:(module Strategy.Hold_interaction) ~config:cfg zedruu
+  in
+  print_s
+    [%message
+      "goldfish regressions"
+        ~partner_total:(Deck.total_cards partner_deck : int)
+        ~partner_cmdr:partner_deck.commander.name
+        (has_sol_ring_in_main : bool)
+        ~partner_warnings:(List.length partner_deck.warnings : int)
+        ~tight_elf_is_creature:(Card.is_creature tight_elf : bool)
+        ~tight_elf_subtypes:(tight_elf.subtypes : string list)
+        ~tight_elf_ramp:(Card.is_ramp tight_elf : bool)
+        (has_inferred_warning : bool)
+        ~zedruu_hold_cmdr_rate:(Float.round_decimal ~decimal_digits:4 zedruu_hold.commander_cast_rate : float)
+        ~zedruu_hold_t5_cmdr_out:(Float.round_decimal ~decimal_digits:4 zedruu_hold.by_turn.(4).commander_out_rate : float)
+        ~zedruu_hold_t5_inter_up:(Float.round_decimal ~decimal_digits:4 zedruu_hold.by_turn.(4).interaction_held_rate : float)];
+  [%expect {|
+    ("goldfish regressions"
+      (partner_total         100)
+      (partner_cmdr          "Aesi, Tyrant of Gyre Strait")
+      (has_sol_ring_in_main  true)
+      (partner_warnings      1)
+      (tight_elf_is_creature true)
+      (tight_elf_subtypes (Elf))
+      (tight_elf_ramp          true)
+      (has_inferred_warning    true)
+      (zedruu_hold_cmdr_rate   0.8667)
+      (zedruu_hold_t5_cmdr_out 0.5733)
+      (zedruu_hold_t5_inter_up 0.6033))
+    |}]

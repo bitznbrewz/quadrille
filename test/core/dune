@@ -1,0 +1,15 @@
+(library
+ (name quadrille_core_test)
+ (inline_tests
+  (deps
+   ../../catalogs/edh_staples.sexp
+   ../../data/playgroup_pod.json
+   (glob_files ../../decks/*.txt)))
+ (libraries
+  bin_prot
+  core
+  expect_test_helpers_core
+  quadrille_core
+  yojson)
+ (preprocess
+  (pps ppx_jane)))

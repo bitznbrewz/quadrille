@@ -4,6 +4,8 @@ version: "0.1.0"
 synopsis: "Deterministic OCaml Commander (EDH) rules engine, Monte Carlo goldfish simulator, and 4-player multi-agent pod simulator"
 description: """
 Quadrille is an OCaml 5 / Jane Street Core & Async monorepo uniting:
+- quadrille.core: shared canonical colors, mana cost parser & exact bipartite
+  pip solver, multi-face card metadata, unified decklist/pod loader, and 6k-card catalog
 - quadrille.goldfish: fast multi-domain Monte Carlo goldfish simulator
 - quadrille.rules: authoritative Commander rules engine & Engine_intf.S
 - quadrille.protocol & quadrille.pod: Fourtop 4-player multi-agent pod simulator
