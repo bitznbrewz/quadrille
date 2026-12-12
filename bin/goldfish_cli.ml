@@ -21,12 +21,43 @@ let goal_arg =
 
 let default_pod_catalog_path = "catalogs/edh_staples.sexp"
 
-let load_catalog ?(default_for_pod = false) = function
-  | Some path -> Some (Card_db.load_sexp_catalog path |> Or_error.ok_exn)
+let fail_cli msg =
+  eprintf "Error: %s\n" msg;
+  Stdlib.exit 1
+;;
+
+let load_catalog_or_die path =
+  match Card_db.load_sexp_catalog path with
+  | Ok cat -> cat
+  | Error err -> fail_cli (Error.to_string_hum err)
+;;
+
+let load_raw_catalog_or_die path =
+  match Quadrille_core.Catalog.load_sexp_file path with
+  | Ok cat -> cat
+  | Error err -> fail_cli (Error.to_string_hum err)
+;;
+
+(* Resolve explicit catalog (for .txt decks) and pod catalog (for --pod-file).
+   When --pod-file is used without --catalog or --no-catalog and
+   [catalogs/edh_staples.sexp] exists relative to CWD, load it for pod decks
+   only (never for positional .txt decks) and announce on stderr. *)
+let resolve_catalogs ~catalog_path ~no_catalog ~has_pod_file =
+  if no_catalog && Option.is_some catalog_path
+  then fail_cli "cannot specify both --catalog and --no-catalog";
+  match catalog_path with
+  | Some path ->
+    let cat = load_catalog_or_die path in
+    Some cat, Some cat
   | None ->
-    if default_for_pod && Stdlib.Sys.file_exists default_pod_catalog_path
-    then Some (Card_db.load_sexp_catalog default_pod_catalog_path |> Or_error.ok_exn)
-    else None
+    if (not no_catalog) && has_pod_file && Stdlib.Sys.file_exists default_pod_catalog_path
+    then (
+      let cat = load_catalog_or_die default_pod_catalog_path in
+      eprintf
+        "Note: loaded default pod catalog %s (pass --no-catalog to disable)\n"
+        default_pod_catalog_path;
+      None, Some cat)
+    else None, None
 ;;
 
 let print_deck_warnings ~source (deck : Deck.t) =
@@ -45,7 +76,7 @@ let load_pod_deck ?catalog ?seat ?commander pod_path =
   deck
 ;;
 
-let load_deck_source ?catalog ~deck_path ~pod_file ~seat ~commander () =
+let load_deck_source ~explicit_catalog ~pod_catalog ~deck_path ~pod_file ~seat ~commander () =
   match deck_path, pod_file with
   | Some _, Some _ ->
     failwith "Specify either a positional DECK_FILE or --pod-file, not both"
@@ -54,8 +85,8 @@ let load_deck_source ?catalog ~deck_path ~pod_file ~seat ~commander () =
   | Some path, None ->
     if Option.is_some seat || Option.is_some commander
     then failwith "--seat and --commander flags can only be used with --pod-file";
-    load_deck ?catalog path
-  | None, Some pod_path -> load_pod_deck ?catalog ?seat ?commander pod_path
+    load_deck ?catalog:explicit_catalog path
+  | None, Some pod_path -> load_pod_deck ?catalog:pod_catalog ?seat ?commander pod_path
 ;;
 
 let pod_selector_flags =
@@ -122,7 +153,16 @@ let common_sim_flags =
     flag
       "--catalog"
       (optional Filename_unix.arg_type)
-      ~doc:"FILE Optional sexp card catalog file to overlay onto built-in staples"
+      ~doc:
+        "FILE Optional sexp card catalog file to overlay onto built-in staples (in \
+         --pod-file mode, catalogs/edh_staples.sexp is loaded automatically if present \
+         unless --no-catalog is passed)"
+  and no_catalog =
+    flag
+      "--no-catalog"
+      no_arg
+      ~doc:
+        " Disable automatic loading of catalogs/edh_staples.sexp in --pod-file mode"
   in
   let config =
     { Simulator.default_config with
@@ -135,7 +175,7 @@ let common_sim_flags =
     ; draw_on_turn_one = not no_turn1_draw
     }
   in
-  config, catalog_path
+  config, catalog_path, no_catalog
 ;;
 
 let simulate_command =
@@ -154,10 +194,24 @@ let simulate_command =
          ~doc:"NAME Strategy (greedy-curve, ramp-first, hold-interaction)"
      and sexp_out =
        flag "--sexp" no_arg ~doc:" Print raw S-expression summary instead of ASCII table"
-     and config, catalog_path = common_sim_flags in
+     and config, catalog_path, no_catalog = common_sim_flags in
      fun () ->
-       let catalog = load_catalog ~default_for_pod:(Option.is_some pod_file) catalog_path in
-       let deck = load_deck_source ?catalog ~deck_path ~pod_file ~seat ~commander () in
+       let explicit_catalog, pod_catalog =
+         resolve_catalogs
+           ~catalog_path
+           ~no_catalog
+           ~has_pod_file:(Option.is_some pod_file)
+       in
+       let deck =
+         load_deck_source
+           ~explicit_catalog
+           ~pod_catalog
+           ~deck_path
+           ~pod_file
+           ~seat
+           ~commander
+           ()
+       in
        let summary = Simulator.simulate ~strategy ~config deck in
        if sexp_out
        then print_s [%sexp (summary : Stats.Simulation_summary.t)]
@@ -207,7 +261,7 @@ let compare_command =
          "--strategy-b"
          (optional strategy_arg)
          ~doc:"NAME Strategy for Run B (default: strategy-a)"
-     and config, catalog_path = common_sim_flags in
+     and config, catalog_path, no_catalog = common_sim_flags in
      fun () ->
        let default_strat : (module Strategy.STRATEGY) = (module Strategy.Greedy_curve) in
        let strat_a =
@@ -216,7 +270,12 @@ let compare_command =
        let strat_b =
          Option.first_some strategy_b strategy_both |> Option.value ~default:strat_a
        in
-       let catalog = load_catalog ~default_for_pod:(Option.is_some pod_file) catalog_path in
+       let explicit_catalog, pod_catalog =
+         resolve_catalogs
+           ~catalog_path
+           ~no_catalog
+           ~has_pod_file:(Option.is_some pod_file)
+       in
        let pos_a, pos_b =
          match pos_decks with
          | [] -> None, None
@@ -247,8 +306,12 @@ let compare_command =
                failwith "compare requires DECK_A (positional, --deck-a, or --pod-file)"
            in
            let path_b = Option.value file_b ~default:path_a in
-           let da = load_deck ?catalog path_a in
-           let db = if String.equal path_a path_b then da else load_deck ?catalog path_b in
+           let da = load_deck ?catalog:explicit_catalog path_a in
+           let db =
+             if String.equal path_a path_b
+             then da
+             else load_deck ?catalog:explicit_catalog path_b
+           in
            da, db
          | Some pod_path ->
            if Option.is_some file_a && has_pod_a
@@ -265,28 +328,41 @@ let compare_command =
                "Cannot pass --pod-file when both Run A and Run B are deck files";
            (match file_a, file_b with
             | Some path_a, None ->
-              (* Run A is a .txt deck; Run B is selected from --pod-file *)
-              let sb = Option.first_some seat_b seat_shared in
-              let cb = Option.first_some commander_b commander_shared in
-              let da = load_deck ?catalog path_a in
-              let db = load_pod_deck ?catalog ?seat:sb ?commander:cb pod_path in
+              (* Run A is a .txt deck (uses explicit catalog only); Run B is from --pod-file *)
+              let sb, cb =
+                if has_pod_b then seat_b, commander_b else seat_shared, commander_shared
+              in
+              let da = load_deck ?catalog:explicit_catalog path_a in
+              let db = load_pod_deck ?catalog:pod_catalog ?seat:sb ?commander:cb pod_path in
               da, db
             | None, Some path_b ->
-              (* Run A is selected from --pod-file; Run B is a .txt deck *)
-              let sa = Option.first_some seat_a seat_shared in
-              let ca = Option.first_some commander_a commander_shared in
-              let da = load_pod_deck ?catalog ?seat:sa ?commander:ca pod_path in
-              let db = load_deck ?catalog path_b in
+              (* Run A is from --pod-file; Run B is a .txt deck (uses explicit catalog only) *)
+              let sa, ca =
+                if has_pod_a then seat_a, commander_a else seat_shared, commander_shared
+              in
+              let da = load_pod_deck ?catalog:pod_catalog ?seat:sa ?commander:ca pod_path in
+              let db = load_deck ?catalog:explicit_catalog path_b in
               da, db
             | None, None ->
-              (* Both runs come from --pod-file with independent A and B selectors *)
-              let sa = Option.first_some seat_a seat_shared in
-              let ca = Option.first_some commander_a commander_shared in
-              let da = load_pod_deck ?catalog ?seat:sa ?commander:ca pod_path in
-              let db =
+              (* Both runs come from --pod-file; resolve A and B selector pairs independently,
+                 falling back to shared (--seat/--commander) for whichever side omitted its own. *)
+              let sa, ca =
+                if has_pod_a then seat_a, commander_a else seat_shared, commander_shared
+              in
+              let sb, cb =
                 if has_pod_b
-                then load_pod_deck ?catalog ?seat:seat_b ?commander:commander_b pod_path
-                else da
+                then seat_b, commander_b
+                else if has_pod_shared
+                then seat_shared, commander_shared
+                else sa, ca
+              in
+              let da = load_pod_deck ?catalog:pod_catalog ?seat:sa ?commander:ca pod_path in
+              let db =
+                if
+                  Option.equal Int.equal sa sb
+                  && Option.equal String.equal ca cb
+                then da
+                else load_pod_deck ?catalog:pod_catalog ?seat:sb ?commander:cb pod_path
               in
               da, db
             | Some _, Some _ -> assert false)
@@ -306,11 +382,37 @@ let inspect_command =
        flag
          "--catalog"
          (optional Filename_unix.arg_type)
-         ~doc:"FILE Optional sexp card catalog file"
+         ~doc:
+           "FILE Optional sexp card catalog file (in --pod-file mode, \
+            catalogs/edh_staples.sexp is loaded automatically if present unless \
+            --no-catalog is passed)"
+     and no_catalog =
+       flag
+         "--no-catalog"
+         no_arg
+         ~doc:
+           " Disable automatic loading of catalogs/edh_staples.sexp in --pod-file mode"
      in
      fun () ->
-       let catalog = load_catalog ~default_for_pod:(Option.is_some pod_file) catalog_path in
-       let deck = load_deck_source ?catalog ~deck_path ~pod_file ~seat ~commander () in
+       let explicit_catalog, pod_catalog =
+         resolve_catalogs
+           ~catalog_path
+           ~no_catalog
+           ~has_pod_file:(Option.is_some pod_file)
+       in
+       let active_catalog =
+         if Option.is_some pod_file then pod_catalog else explicit_catalog
+       in
+       let deck =
+         load_deck_source
+           ~explicit_catalog
+           ~pod_catalog
+           ~deck_path
+           ~pod_file
+           ~seat
+           ~commander
+           ()
+       in
        let issues = Deck.validate deck in
        let sum = Deck.summarize deck in
        printf "Deck: %s (%d cards)\n" deck.name sum.total;
@@ -322,7 +424,7 @@ let inspect_command =
            List.map cs ~f:(fun c -> Char.to_string (Mana.Color.to_char c)) |> String.concat
        in
        printf "Color Identity: %s\n" id_str;
-       (match catalog with
+       (match active_catalog with
         | None -> ()
         | Some cat ->
           let names = deck.commander.name :: List.map deck.mainboard ~f:(fun c -> c.name) in
@@ -409,7 +511,7 @@ let audit_pod_command =
          ~doc:"NAME Strategy when --simulate is set (default: greedy-curve)"
      in
      fun () ->
-       let sim_catalog = Card_db.load_sexp_catalog catalog_path |> Or_error.ok_exn in
+       let sim_catalog = load_catalog_or_die catalog_path in
        let pod = Quadrille_core.Decklist.Pod.of_file pod_path |> Or_error.ok_exn in
        let audit = Quadrille_core.Catalog.audit_pod sim_catalog pod in
        print_string (Quadrille_core.Catalog.Pod_audit_report.to_string audit);
@@ -511,9 +613,7 @@ let validate_catalog_command =
          ~doc:"FILE Optional plain-text decklist to audit for catalog coverage"
      in
      fun () ->
-       let raw_catalog =
-         Quadrille_core.Catalog.load_sexp_file catalog_path |> Or_error.ok_exn
-       in
+       let raw_catalog = load_raw_catalog_or_die catalog_path in
        printf
          "OK: loaded and validated %d cards from %s\n"
          (Quadrille_core.Catalog.size raw_catalog)

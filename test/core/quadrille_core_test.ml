@@ -1052,3 +1052,429 @@ let%expect_test "Catalog.infer_abilities_from_metadata and one-per-line Audit_re
         - Astarion, the Decadent
     |}]
 ;;
+
+let%expect_test "Decklist review2 regressions: free-text comment notes, sideboard scoping, and bracket-only headers" =
+  let check ~name raw =
+    let dl = Decklist.of_string ~name raw |> Or_error.ok_exn in
+    let cmdr = Option.value_map (Decklist.commander dl) ~default:"NONE" ~f:(fun c -> c.name) in
+    let side_cnt = List.sum (module Int) dl.sideboard ~f:(fun e -> e.quantity) in
+    print_s
+      [%message
+        name
+          (cmdr : string)
+          ~total:(Decklist.total_cards dl : int)
+          ~sideboard:(side_cnt : int)]
+  in
+  (* 1. '# Sideboard: none yet' must NOT open sideboard *)
+  check
+    ~name:"p16_sb_note_top"
+    {|
+# My deck
+# Sideboard: none yet
+1 Aesi, Tyrant of Gyre Strait *CMDR*
+99 Forest
+|};
+  (* 1b. '// Maybeboard: Negate' must NOT open sideboard *)
+  check
+    ~name:"p22_maybe_note_cmdr_marker"
+    {|
+// Commander: Aesi, Tyrant of Gyre Strait
+// Maybeboard: Negate
+1 Aesi, Tyrant of Gyre Strait *CMDR*
+99 Forest
+|};
+  (* 2. Mid-file '// Sideboard: see below' must NOT swallow remaining cards *)
+  check
+    ~name:"p23_sb_note_mid"
+    {|
+Commander:
+1 Aesi, Tyrant of Gyre Strait
+
+Deck:
+// Lands (38)
+38 Forest
+// Sideboard: see below
+61 Island
+|};
+  (* 2b. '// Considering: ...' free-text note before headers *)
+  check
+    ~name:"p21_considering_note_then_headers"
+    {|
+// Aesi ramp
+// Considering: Rhystic Study, Mystic Remora
+
+Commander:
+1 Aesi, Tyrant of Gyre Strait
+
+Deck:
+99 Forest
+|};
+  (* 3a. Plain Sideboard: header followed by counted comment stays in sideboard *)
+  check
+    ~name:"p1_sb_plain_category"
+    {|
+Commander:
+1 Aesi, Tyrant of Gyre Strait
+
+Deck:
+99 Forest
+
+Sideboard:
+// Counterspells (2)
+1 Counterspell
+1 Negate
+|};
+  (* 3b. Comment sideboard followed by free-text comment stays in sideboard *)
+  check
+    ~name:"p2_sb_comment_note"
+    {|
+// Commander (1)
+1 Aesi, Tyrant of Gyre Strait
+// Lands (99)
+99 Island
+// Sideboard (2)
+// swap in vs. combo
+1 Negate
+1 Counterspell
+|};
+  (* 3c. Comment sideboard followed by counted category comment resumes mainboard *)
+  check
+    ~name:"p18_considering_blank"
+    {|
+Commander:
+1 Aesi, Tyrant of Gyre Strait
+// Lands (38)
+38 Forest
+// Considering (2)
+1 Negate
+1 Counterspell
+
+// Ramp (61)
+61 Island
+|};
+  (* 4. Bracket-only lines act as category/section headers, never 'Empty line' errors *)
+  check
+    ~name:"p4_bracket_header"
+    {|
+Commander: Aesi, Tyrant of Gyre Strait
+[Lands]
+99 Forest
+|};
+  check
+    ~name:"bracket_section_switches"
+    {|
+[Commander]
+1 Aesi, Tyrant of Gyre Strait
+[Sideboard]
+1 Negate
+[Mainboard]
+[Ramp]
+99 Forest
+|};
+  [%expect {|
+    (p16_sb_note_top
+      (cmdr      "Aesi, Tyrant of Gyre Strait")
+      (total     100)
+      (sideboard 0))
+    (p22_maybe_note_cmdr_marker
+      (cmdr      "Aesi, Tyrant of Gyre Strait")
+      (total     100)
+      (sideboard 0))
+    (p23_sb_note_mid
+      (cmdr      "Aesi, Tyrant of Gyre Strait")
+      (total     100)
+      (sideboard 0))
+    (p21_considering_note_then_headers
+      (cmdr      "Aesi, Tyrant of Gyre Strait")
+      (total     100)
+      (sideboard 0))
+    (p1_sb_plain_category
+      (cmdr      "Aesi, Tyrant of Gyre Strait")
+      (total     100)
+      (sideboard 2))
+    (p2_sb_comment_note
+      (cmdr      "Aesi, Tyrant of Gyre Strait")
+      (total     100)
+      (sideboard 2))
+    (p18_considering_blank
+      (cmdr      "Aesi, Tyrant of Gyre Strait")
+      (total     100)
+      (sideboard 2))
+    (p4_bracket_header
+      (cmdr      "Aesi, Tyrant of Gyre Strait")
+      (total     100)
+      (sideboard 0))
+    (bracket_section_switches
+      (cmdr      "Aesi, Tyrant of Gyre Strait")
+      (total     100)
+      (sideboard 1))
+    |}]
+;;
+
+let%expect_test "Mana review2 regressions: Choice normalization, parser nits, and expanded property/differential tests" =
+  let open Mana in
+  (* 1. Exact duplicate-colour Choice counterexample from review *)
+  let review_pool =
+    Pool.empty
+    |> Pool.add (Fixed Black)
+    |> Pool.add (Choice [ Red; White ])
+    |> Pool.add (Choice [ Green; White ])
+    |> Pool.add (Choice [ Green; Green ])
+    |> Pool.add (Choice [ Red; Black ])
+    |> Pool.add (Choice [ Blue; Black ])
+    |> Pool.add (Choice [ Blue; White; Green ])
+    |> Pool.add (Choice [ Blue; Blue; Blue; Red ])
+    |> Pool.add (Choice [ Black; Green ])
+  in
+  let review_cost = Cost.of_string_exn "{W}{U}{U}{U}{B}{R}{R}{G}" in
+  let fast_rev = Pool.pay_detailed review_pool review_cost in
+  let full_rev = Pool.pay_detailed_full review_pool review_cost in
+  require_equal
+    (module struct
+      type t = Pool.Payment_result.t option [@@deriving sexp_of, equal]
+    end)
+    fast_rev
+    full_rev;
+  (* 2. Hand-built Hybrid (G, G) and Hybrid_phyrexian (G, G) round-trip cleanly *)
+  let hh_str = Special_pip.to_string (Hybrid (Green, Green)) in
+  let hhp_str = Special_pip.to_string (Hybrid_phyrexian (Green, Green)) in
+  let hh_ok = Or_error.is_ok (Cost.of_string hh_str) in
+  let hhp_ok = Or_error.is_ok (Cost.of_string hhp_str) in
+  (* 3. Unbraced invalid numeric/hex/binary/mixed forms rejected *)
+  let bad_unbraced = [ "0x10"; "0b11"; "1_0"; "2G1"; "1X"; "+1" ] in
+  let bad_unbraced_all_err =
+    List.for_all bad_unbraced ~f:(fun s -> Or_error.is_error (Cost.of_string s))
+  in
+  let valid_unbraced = [ "2UG"; "XRR"; "XX2G"; "0"; "WUBRG"; "3CC" ] in
+  let valid_unbraced_all_ok =
+    List.for_all valid_unbraced ~f:(fun s -> Or_error.is_ok (Cost.of_string s))
+  in
+  (* 4. Expanded fast-vs-full differential test: 10,000 cases, up to 14 units,
+        including duplicate-colour choices, X values, and max_x agreement *)
+  let rng = Random.State.make [| 99991; 271828; 314159 |] in
+  let colors_arr = Array.of_list Color.all in
+  let rand_color () = colors_arr.(Random.State.int rng 5) in
+  let rand_raw_choice () =
+    let len = Random.State.int rng 5 in
+    List.init len ~f:(fun _ -> rand_color ())
+  in
+  let rand_distinct_pair () =
+    let a = rand_color () in
+    let rec pick () =
+      let b = rand_color () in
+      if Color.equal a b then pick () else a, b
+    in
+    pick ()
+  in
+  let diff_mismatches = ref 0 in
+  let max_x_mismatches = ref 0 in
+  for _ = 1 to 10_000 do
+    let pool = ref Pool.empty in
+    let n_units = Random.State.int rng 15 in
+    for _ = 1 to n_units do
+      let prod =
+        match Random.State.int rng 5 with
+        | 0 -> Production.Colorless
+        | 1 | 2 -> Fixed (rand_color ())
+        | 3 -> Choice (rand_raw_choice ())
+        | _ -> Any_color
+      in
+      pool := Pool.add prod !pool
+    done;
+    let x_count = Random.State.int rng 3 in
+    let cost =
+      Cost.make
+        ~generic:(Random.State.int rng 5)
+        ~white:(Random.State.int rng 3)
+        ~blue:(Random.State.int rng 3)
+        ~black:(Random.State.int rng 3)
+        ~red:(Random.State.int rng 3)
+        ~green:(Random.State.int rng 3)
+        ~colorless:(Random.State.int rng 2)
+        ~x_count
+        ()
+    in
+    let x = Random.State.int rng 5 in
+    let fast = Pool.pay_detailed ~x !pool cost in
+    let full = Pool.pay_detailed_full ~x !pool cost in
+    let fast_can = Pool.can_pay ~x !pool cost in
+    if
+      (not ([%equal: Pool.Payment_result.t option] fast full))
+      || not (Bool.equal fast_can (Option.is_some full))
+    then Int.incr diff_mismatches;
+    let mx = Pool.max_x !pool cost in
+    let expected_mx =
+      if Option.is_none (Pool.pay_detailed_full ~x:0 !pool cost)
+      then None
+      else if x_count = 0
+      then Some 0
+      else (
+        let rec find_hi cur =
+          if Option.is_some (Pool.pay_detailed_full ~x:(cur + 1) !pool cost)
+          then find_hi (cur + 1)
+          else cur
+        in
+        Some (find_hi 0))
+    in
+    if not ([%equal: int option] mx expected_mx) then Int.incr max_x_mismatches
+  done;
+  (* 5. Expanded brute-force property test: 2,500 cases, up to 7 units,
+        duplicate-colour choices, snow, all special pips, and X *)
+  let brute_best ~x ~life_budget (units : (Production.t * bool) array) (cost : Cost.t) =
+    let n = Array.length units in
+    let used = Array.create ~len:n false in
+    let base_gen = cost.generic + (x * cost.x_count) in
+    let can_pay_color (prod, _) c = Production.can_produce_color prod c in
+    let can_pay_colorless (prod, _) =
+      match prod with
+      | Production.Colorless -> true
+      | _ -> false
+    in
+    let fixed_pips =
+      List.concat
+        [ List.init cost.colorless ~f:(fun _ -> `Colorless)
+        ; List.init cost.snow ~f:(fun _ -> `Snow)
+        ; List.init cost.white ~f:(fun _ -> `Color Color.White)
+        ; List.init cost.blue ~f:(fun _ -> `Color Color.Blue)
+        ; List.init cost.black ~f:(fun _ -> `Color Color.Black)
+        ; List.init cost.red ~f:(fun _ -> `Color Color.Red)
+        ; List.init cost.green ~f:(fun _ -> `Color Color.Green)
+        ; List.map cost.special_pips ~f:(function
+            | Special_pip.Hybrid (a, b) -> `Hybrid (a, b)
+            | Colorless_hybrid c -> `Colorless_hybrid c
+            | Two_brid c -> `Two_brid c
+            | Phyrexian c -> `Phyrexian c
+            | Hybrid_phyrexian (a, b) -> `Hybrid_phyrexian (a, b))
+        ]
+    in
+    let best = ref None in
+    let consider life_paid rem_total =
+      match !best with
+      | None -> best := Some (life_paid, rem_total)
+      | Some (bl, br) ->
+        if life_paid < bl || (life_paid = bl && rem_total > br)
+        then best := Some (life_paid, rem_total)
+    in
+    let rec dfs pips used_cnt gen_extra life_paid =
+      if life_paid > life_budget || used_cnt + base_gen + gen_extra > n
+      then ()
+      else (
+        match pips with
+        | [] ->
+          let rem = n - used_cnt - base_gen - gen_extra in
+          consider life_paid rem
+        | pip :: rest ->
+          let try_units pred =
+            for i = 0 to n - 1 do
+              if (not used.(i)) && pred units.(i)
+              then (
+                used.(i) <- true;
+                dfs rest (used_cnt + 1) gen_extra life_paid;
+                used.(i) <- false)
+            done
+          in
+          (match pip with
+           | `Colorless -> try_units can_pay_colorless
+           | `Snow -> try_units snd
+           | `Color c -> try_units (fun u -> can_pay_color u c)
+           | `Hybrid (a, b) ->
+             try_units (fun u -> can_pay_color u a || can_pay_color u b)
+           | `Colorless_hybrid c ->
+             try_units (fun u -> can_pay_colorless u || can_pay_color u c)
+           | `Two_brid c ->
+             try_units (fun u -> can_pay_color u c);
+             dfs rest used_cnt (gen_extra + 2) life_paid
+           | `Phyrexian c ->
+             try_units (fun u -> can_pay_color u c);
+             if life_paid + 2 <= life_budget
+             then dfs rest used_cnt gen_extra (life_paid + 2)
+           | `Hybrid_phyrexian (a, b) ->
+             try_units (fun u -> can_pay_color u a || can_pay_color u b);
+             if life_paid + 2 <= life_budget
+             then dfs rest used_cnt gen_extra (life_paid + 2)))
+    in
+    dfs fixed_pips 0 0 0;
+    !best
+  in
+  let brute_mismatches = ref 0 in
+  for _ = 1 to 2_500 do
+    let n_units = Random.State.int rng 8 in
+    let unit_list =
+      List.init n_units ~f:(fun _ ->
+        let raw_prod =
+          match Random.State.int rng 5 with
+          | 0 -> Production.Colorless
+          | 1 | 2 -> Fixed (rand_color ())
+          | 3 -> Choice (rand_raw_choice ())
+          | _ -> Any_color
+        in
+        let is_snow = Random.State.int rng 4 = 0 in
+        Production.normalize raw_prod, is_snow)
+    in
+    let pool =
+      List.fold unit_list ~init:Pool.empty ~f:(fun acc (prod, snow) ->
+        Pool.add ~snow prod acc)
+    in
+    let n_special = Random.State.int rng 4 in
+    let special_pips =
+      List.init n_special ~f:(fun _ ->
+        match Random.State.int rng 5 with
+        | 0 ->
+          let a, b = rand_distinct_pair () in
+          Special_pip.Hybrid (a, b)
+        | 1 -> Two_brid (rand_color ())
+        | 2 -> Colorless_hybrid (rand_color ())
+        | 3 -> Phyrexian (rand_color ())
+        | _ ->
+          let a, b = rand_distinct_pair () in
+          Hybrid_phyrexian (a, b))
+    in
+    let x_count = Random.State.int rng 3 in
+    let x = Random.State.int rng 3 in
+    let cost =
+      Cost.make
+        ~generic:(Random.State.int rng 3)
+        ~white:(Random.State.int rng 2)
+        ~blue:(Random.State.int rng 2)
+        ~colorless:(Random.State.int rng 2)
+        ~snow:(Random.State.int rng 2)
+        ~x_count
+        ~special_pips
+        ()
+    in
+    let life_budget = Random.State.int rng 4 * 2 in
+    let solver_res =
+      Pool.pay_detailed ~x ~life_budget pool cost
+      |> Option.map ~f:(fun r -> r.life_paid, Pool.total r.remaining)
+    in
+    let brute_res = brute_best ~x ~life_budget (Array.of_list unit_list) cost in
+    if not ([%equal: (int * int) option] solver_res brute_res)
+    then Int.incr brute_mismatches
+  done;
+  print_s
+    [%message
+      "mana review2 regressions"
+        ~review_pool_green:(review_pool.green : int)
+        (hh_str : string)
+        (hhp_str : string)
+        (hh_ok : bool)
+        (hhp_ok : bool)
+        (bad_unbraced_all_err : bool)
+        (valid_unbraced_all_ok : bool)
+        ~diff_10k_mismatches:(!diff_mismatches : int)
+        ~max_x_10k_mismatches:(!max_x_mismatches : int)
+        ~brute_2500_mismatches:(!brute_mismatches : int)];
+  [%expect {|
+    ("mana review2 regressions"
+      (review_pool_green     1)
+      (hh_str                {G})
+      (hhp_str               {G/P})
+      (hh_ok                 true)
+      (hhp_ok                true)
+      (bad_unbraced_all_err  true)
+      (valid_unbraced_all_ok true)
+      (diff_10k_mismatches   0)
+      (max_x_10k_mismatches  0)
+      (brute_2500_mismatches 0))
+    |}]
+;;

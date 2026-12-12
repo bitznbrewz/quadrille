@@ -73,6 +73,7 @@ opam exec --switch=oxcaml -- dune exec quadrille -- goldfish compare decks/aesi_
   --strategy-a greedy-curve --strategy-b hold-interaction -n 2000 -t 8
 
 # Inspect, simulate, or audit decks directly from data/playgroup_pod.json
+# (loads catalogs/edh_staples.sexp automatically when present; pass --no-catalog to disable)
 opam exec --switch=oxcaml -- dune exec quadrille -- goldfish inspect \
   --pod-file data/playgroup_pod.json --commander Zedruu
 opam exec --switch=oxcaml -- dune exec quadrille -- goldfish simulate \
