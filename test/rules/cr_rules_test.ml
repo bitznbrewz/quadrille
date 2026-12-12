@@ -664,6 +664,316 @@ let%expect_test "Exact bipartite mana solver handles dual traps, leave_open, Sig
     |}]
 ;;
 
+let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agreement, CR 119.4 life rules, leave_open, and timing guard" =
+  let id n = Ids.Card_instance_id.of_int n in
+  let solve ?(life = 40) ?(leave_open = []) cost sources =
+    Option.is_some
+      (Cr_mana.solve_payment
+         ~pool:(Mana_pool.empty ())
+         ~sources
+         ~cost
+         ~life_available:life
+         ~leave_open
+         ())
+  in
+  (* 1. Uncapped Signets (5 Signets + 1 Plains pays {6}) and uncapped multi-mana (5 Sol Rings pays {10}) *)
+  let plains = Cr_mana.Mana_source.simple_land (id 1) ~name:"Plains" [ W ] in
+  let five_signets =
+    [ Cr_mana.Mana_source.signet_source (id 10) ~name:"S1" W B
+    ; Cr_mana.Mana_source.signet_source (id 11) ~name:"S2" U B
+    ; Cr_mana.Mana_source.signet_source (id 12) ~name:"S3" U R
+    ; Cr_mana.Mana_source.signet_source (id 13) ~name:"S4" R W
+    ; Cr_mana.Mana_source.signet_source (id 14) ~name:"S5" W U
+    ]
+  in
+  let five_sol_rings =
+    List.init 5 ~f:(fun i ->
+      Cr_mana.Mana_source.colorless_source (id (20 + i)) ~name:"Sol Ring" ~amount:2 ())
+  in
+  let pay_6_with_5_signets = solve (Cr_mana_cost.make ~generic:6 []) (plains :: five_signets) in
+  let pay_7_with_5_signets = solve (Cr_mana_cost.make ~generic:7 []) (plains :: five_signets) in
+  let pay_10_with_5_sol_rings = solve (Cr_mana_cost.make ~generic:10 []) five_sol_rings in
+  let pay_11_with_5_sol_rings = solve (Cr_mana_cost.make ~generic:11 []) five_sol_rings in
+  (* 2. CR 119.4: Phyrexian mana IS payable at exactly 2 life; Ancient Tomb IS tappable at 2 and 1 life *)
+  let phy_u = Cr_mana_cost.make ~phyrexian:[ U ] [] in
+  let tomb = Cr_mana.Mana_source.colorless_source (id 30) ~name:"Ancient Tomb" ~amount:2 ~self_damage:2 () in
+  let phy_at_2 = solve ~life:2 phy_u [] in
+  let phy_at_1 = solve ~life:1 phy_u [] in
+  let tomb_at_2 = solve ~life:2 (Cr_mana_cost.make ~generic:2 []) [ tomb ] in
+  let tomb_at_1 = solve ~life:1 (Cr_mana_cost.make ~generic:2 []) [ tomb ] in
+  (* 3. leave_open does NOT count an unpowered Signet as an open color source *)
+  let orzhov = Cr_mana.Mana_source.signet_source (id 40) ~name:"Orzhov Signet" W B in
+  let lo_unpowered_signet =
+    solve ~leave_open:[ W ] (Cr_mana_cost.make [ W ]) [ plains; orzhov ]
+  in
+  let lo_two_plains =
+    solve
+      ~leave_open:[ W ]
+      (Cr_mana_cost.make [ W ])
+      [ plains; Cr_mana.Mana_source.simple_land (id 41) ~name:"Plains 2" [ W ] ]
+  in
+  (* 4. Brute-force reference oracle on 250 small random pools with lands, Sol Ring, Ancient Tomb,
+     Signets, Filter lands, Hybrid, Phyrexian, and low life *)
+  let brute_force_can_pay ~sources ~(cost : Cr_mana_cost.t) ~life_available =
+    let sym_to_i = function
+      | Mana_symbol.Color W -> 0
+      | Color U -> 1
+      | Color B -> 2
+      | Color R -> 3
+      | Color G -> 4
+      | Colorless -> 5
+    in
+    let col_to_i = function
+      | Card.Color.W -> 0
+      | U -> 1
+      | B -> 2
+      | R -> 3
+      | G -> 4
+    in
+    let can_pay_from_pool (p : int array) ~life_left =
+      (* Check colored + colorless, then hybrid, then phyrexian, then generic *)
+      let p = Array.copy p in
+      let ok = ref true in
+      List.iter cost.colored ~f:(fun c ->
+        let i = col_to_i c in
+        if p.(i) > 0 then p.(i) <- p.(i) - 1 else ok := false);
+      if cost.colorless > 0
+      then
+        if p.(5) >= cost.colorless
+        then p.(5) <- p.(5) - cost.colorless
+        else ok := false;
+      if not !ok
+      then false
+      else (
+        let rec try_hybrid p hybs =
+          match hybs with
+          | [] ->
+            let rec try_phy p life phys =
+              match phys with
+              | [] -> Array.fold p ~init:0 ~f:( + ) >= cost.generic
+              | c :: tl ->
+                let ci = col_to_i c in
+                let by_mana =
+                  if p.(ci) > 0
+                  then (
+                    let p2 = Array.copy p in
+                    p2.(ci) <- p2.(ci) - 1;
+                    try_phy p2 life tl)
+                  else false
+                in
+                by_mana || (life >= 2 && try_phy p (life - 2) tl)
+            in
+            try_phy p life_left cost.phyrexian
+          | (c1, c2) :: tl ->
+            let i1 = col_to_i c1 in
+            let i2 = col_to_i c2 in
+            let b1 =
+              if p.(i1) > 0
+              then (
+                let p2 = Array.copy p in
+                p2.(i1) <- p2.(i1) - 1;
+                try_hybrid p2 tl)
+              else false
+            in
+            b1
+            || (i1 <> i2
+                && p.(i2) > 0
+                &&
+                let p2 = Array.copy p in
+                p2.(i2) <- p2.(i2) - 1;
+                try_hybrid p2 tl)
+        in
+        try_hybrid p cost.hybrid)
+    in
+    (* Exhaustive causal DFS: tap unused sources in any valid order (using a memo table on
+       (mask, pool_tuple, life_left)) to find whether any legal activation sequence pays [cost]. *)
+    let src_arr = Array.of_list sources in
+    let n = Array.length src_arr in
+    let seen = Hash_set.create (module String) in
+    let rec dfs mask (p : int array) life_left =
+      if can_pay_from_pool p ~life_left
+      then true
+      else (
+        let key =
+          sprintf "%d:%d,%d,%d,%d,%d,%d:%d" mask p.(0) p.(1) p.(2) p.(3) p.(4) p.(5) life_left
+        in
+        if Hash_set.mem seen key
+        then false
+        else (
+          Hash_set.add seen key;
+          let found = ref false in
+          let i = ref 0 in
+          while !i < n && not !found do
+            if mask land (1 lsl !i) = 0
+            then (
+              let nmask = mask lor (1 lsl !i) in
+              let s = src_arr.(!i) in
+              List.iter s.Cr_mana.Mana_source.modes ~f:(fun mode ->
+                if not !found
+                then (
+                  match mode with
+                  | Produce_choice { options; amount; life_cost; _ } ->
+                    if life_left >= life_cost
+                    then
+                      List.iter options ~f:(fun sym ->
+                        if not !found
+                        then (
+                          let p2 = Array.copy p in
+                          let si = sym_to_i sym in
+                          p2.(si) <- p2.(si) + amount;
+                          if dfs nmask p2 (life_left - life_cost) then found := true))
+                  | Produce_pair { first; second; activation_generic; _ } ->
+                    if activation_generic = 1
+                    then
+                      for pay_s = 0 to 5 do
+                        if (not !found) && p.(pay_s) > 0
+                        then (
+                          let p2 = Array.copy p in
+                          p2.(pay_s) <- p2.(pay_s) - 1;
+                          p2.(col_to_i first) <- p2.(col_to_i first) + 1;
+                          p2.(col_to_i second) <- p2.(col_to_i second) + 1;
+                          if dfs nmask p2 life_left then found := true)
+                      done
+                  | Filter_pair { color_a; color_b; _ } ->
+                    let ia = col_to_i color_a in
+                    let ib = col_to_i color_b in
+                    let in_cols = if ia = ib then [ ia ] else [ ia; ib ] in
+                    let out_pairs =
+                      if ia = ib then [ ia, ia ] else [ ia, ia; ia, ib; ib, ib ]
+                    in
+                    List.iter in_cols ~f:(fun inc ->
+                      if (not !found) && p.(inc) > 0
+                      then
+                        List.iter out_pairs ~f:(fun (o1, o2) ->
+                          if not !found
+                          then (
+                            let p2 = Array.copy p in
+                            p2.(inc) <- p2.(inc) - 1;
+                            p2.(o1) <- p2.(o1) + 1;
+                            p2.(o2) <- p2.(o2) + 1;
+                            if dfs nmask p2 life_left then found := true))))));
+            incr i
+          done;
+          !found))
+    in
+    dfs 0 (Array.create ~len:6 0) life_available
+  in
+  let rng = Splittable_random.of_int 202604 in
+  let colors4 = [| Card.Color.W; U; B; R |] in
+  let pick_col () = colors4.(Splittable_random.int rng ~lo:0 ~hi:3) in
+  let mismatches = ref 0 in
+  for tc = 1 to 250 do
+    let num_srcs = Splittable_random.int rng ~lo:1 ~hi:5 in
+    let srcs =
+      List.init num_srcs ~f:(fun k ->
+        let sid = id (1000 + (tc * 10) + k) in
+        match Splittable_random.int rng ~lo:0 ~hi:6 with
+        | 0 -> Cr_mana.Mana_source.simple_land sid ~name:"Basic" [ pick_col () ]
+        | 1 ->
+          let c1 = pick_col () in
+          let c2 = pick_col () in
+          Cr_mana.Mana_source.simple_land sid ~name:"Dual" [ c1; c2 ]
+        | 2 -> Cr_mana.Mana_source.pain_source sid ~name:"Pain" [ pick_col (); pick_col () ]
+        | 3 -> Cr_mana.Mana_source.colorless_source sid ~name:"Sol" ~amount:2 ()
+        | 4 -> Cr_mana.Mana_source.colorless_source sid ~name:"Tomb" ~amount:2 ~self_damage:2 ()
+        | 5 -> Cr_mana.Mana_source.signet_source sid ~name:"Sig" (pick_col ()) (pick_col ())
+        | _ -> Cr_mana.Mana_source.filter_land_source sid ~name:"Flt" (pick_col ()) (pick_col ()))
+    in
+    let n_col = Splittable_random.int rng ~lo:0 ~hi:3 in
+    let n_gen = Splittable_random.int rng ~lo:0 ~hi:4 in
+    let n_hyb = Splittable_random.int rng ~lo:0 ~hi:1 in
+    let n_phy = Splittable_random.int rng ~lo:0 ~hi:1 in
+    let cost =
+      Cr_mana_cost.make
+        ~generic:n_gen
+        ~hybrid:(List.init n_hyb ~f:(fun _ -> pick_col (), pick_col ()))
+        ~phyrexian:(List.init n_phy ~f:(fun _ -> pick_col ()))
+        (List.init n_col ~f:(fun _ -> pick_col ()))
+    in
+    let life_available = if tc % 5 = 0 then 2 else 10 in
+    let solver_ans = solve ~life:life_available cost srcs in
+    let oracle_ans = brute_force_can_pay ~sources:srcs ~cost ~life_available in
+    if Bool.(solver_ans <> oracle_ans)
+    then (
+      incr mismatches;
+      printf
+        "MISMATCH tc=%d solver=%b oracle=%b life=%d cost=%s\n"
+        tc
+        solver_ans
+        oracle_ans
+        life_available
+        (Cr_mana_cost.to_string cost))
+  done;
+  (* 5. Timing stress guard: 12 lands + 8 Signets + 4 Filters + 3 Sol Rings,
+     unpayable Hybrid+Phyrexian cost + max_affordable_x MUST complete well under 0.5 s! *)
+  let stress_sources =
+    List.init 12 ~f:(fun i ->
+      Cr_mana.Mana_source.simple_land
+        (id (500 + i))
+        ~name:"Dual"
+        [ colors4.(i % 4); colors4.((i + 1) % 4) ])
+    @ List.init 8 ~f:(fun i ->
+        Cr_mana.Mana_source.signet_source
+          (id (520 + i))
+          ~name:"Signet"
+          colors4.(i % 4)
+          colors4.((i + 1) % 4))
+    @ [ Cr_mana.Mana_source.filter_land_source (id 540) ~name:"Mystic Gate" W U
+      ; Cr_mana.Mana_source.filter_land_source (id 541) ~name:"Sunken Ruins" U B
+      ; Cr_mana.Mana_source.filter_land_source (id 542) ~name:"Cascade Bluffs" U R
+      ; Cr_mana.Mana_source.filter_land_source (id 543) ~name:"Fetid Heath" W B
+      ]
+    @ List.init 3 ~f:(fun i ->
+        Cr_mana.Mana_source.colorless_source (id (550 + i)) ~name:"Sol Ring" ~amount:2 ())
+  in
+  let unpayable_hyb_phy =
+    Cr_mana_cost.make
+      ~generic:5
+      ~hybrid:[ G, G; W, U; B, R; U, B ]
+      ~phyrexian:[ G; G; G ]
+      [ G; G ]
+  in
+  let x_cost = Cr_mana_cost.make ~x_count:1 [ W; U; B; R ] in
+  let t0 = Time_float.now () in
+  let unpayable_ans = solve ~life:4 unpayable_hyb_phy stress_sources in
+  let max_x =
+    Cr_mana.max_affordable_x ~pool:(Mana_pool.empty ()) ~sources:stress_sources ~cost:x_cost ()
+  in
+  let elapsed_ms = Time_float.Span.to_ms (Time_float.diff (Time_float.now ()) t0) in
+  printf
+    "Uncapped: 5_signets+plains {6}=%b {7}=%b | 5_sol_rings {10}=%b {11}=%b\n"
+    pay_6_with_5_signets
+    pay_7_with_5_signets
+    pay_10_with_5_sol_rings
+    pay_11_with_5_sol_rings;
+  printf
+    "CR 119.4 life: phy@2=%b phy@1=%b | tomb@2=%b tomb@1=%b\n"
+    phy_at_2
+    phy_at_1
+    tomb_at_2
+    tomb_at_1;
+  printf
+    "leave_open: unpowered_signet=%b two_plains=%b\n"
+    lo_unpowered_signet
+    lo_two_plains;
+  printf
+    "Brute-force oracle (250 random pools): mismatches=%d\n"
+    !mismatches;
+  printf
+    "Stress (12 duals + 8 signets + 4 filters + 3 sol rings): unpayable=%b max_x=%d under_500ms=%b\n"
+    unpayable_ans
+    max_x
+    Float.(elapsed_ms < 500.0);
+  [%expect
+    {|
+    Uncapped: 5_signets+plains {6}=true {7}=false | 5_sol_rings {10}=true {11}=false
+    CR 119.4 life: phy@2=true phy@1=false | tomb@2=true tomb@1=true
+    leave_open: unpowered_signet=false two_plains=true
+    Brute-force oracle (250 random pools): mismatches=0
+    Stress (12 duals + 8 signets + 4 filters + 3 sol rings): unpayable=false max_x=26 under_500ms=true
+    |}]
+;;
+
 (* ========================================================================= *)
 (*  7. Noncreature-Only Counterspells, Swan Song, Fierce Guardianship, Ward  *)
 (* ========================================================================= *)
@@ -1605,9 +1915,9 @@ let%expect_test "Headless 4-player Commander game on data/playgroup_pod.json wit
     Deterministic replay matches bit-for-bit: true
     Game 1001: outcome=(Winner Seat_1) | has_winner=true | turns=15 | elims=[Seat_0 -> Seat_3 -> Seat_2]
     Batch games played=4 failed=0 finished_with_winner=4
-      Batch[0]: (Winner Seat_1) in 17 turns | elims=[Seat_0 -> Seat_2 -> Seat_3]
+      Batch[0]: (Winner Seat_3) in 11 turns | elims=[Seat_0 -> Seat_2 -> Seat_1]
       Batch[1]: (Winner Seat_2) in 10 turns | elims=[Seat_3 -> Seat_0 -> Seat_1]
-      Batch[2]: (Winner Seat_2) in 11 turns | elims=[Seat_1 -> Seat_0 -> Seat_3]
+      Batch[2]: (Winner Seat_3) in 11 turns | elims=[Seat_0 -> Seat_1 -> Seat_2]
       Batch[3]: (Winner Seat_1) in 23 turns | elims=[Seat_0 -> Seat_2 -> Seat_3]
     |}]
 ;;
