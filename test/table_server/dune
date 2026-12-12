@@ -1,0 +1,16 @@
+(library
+ (name quadrille_table_server_test)
+ (inline_tests)
+ (libraries
+  async
+  async_websocket
+  cohttp
+  cohttp-async
+  cohttp_async_websocket
+  core
+  expect_test_helpers_core
+  quadrille_table_server
+  uri
+  yojson)
+ (preprocess
+  (pps ppx_jane)))

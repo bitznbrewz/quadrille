@@ -1,0 +1,18 @@
+(library
+ (name quadrille_table_server)
+ (public_name quadrille.table_server)
+ (libraries
+  async
+  async_ssl
+  async_websocket
+  cohttp
+  cohttp-async
+  cohttp_async_websocket
+  core
+  core_unix.sys_unix
+  ppx_yojson_conv_lib
+  quadrille_core
+  uri
+  yojson)
+ (preprocess
+  (pps ppx_jane ppx_yojson_conv)))
