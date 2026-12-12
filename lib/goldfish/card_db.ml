@@ -563,46 +563,23 @@ let builtin_cards : Card.t list =
       ~card_types:[ Instant ] ~abilities:[ Interaction Removal ] ();
   ]
 
-type t = Card.t String.Caseless.Table.t
+type t = Quadrille_core.Catalog.t
 
-let default_catalog : t =
-  let tbl = String.Caseless.Table.create ~size:256 () in
-  List.iter builtin_cards ~f:(fun card ->
-      Hashtbl.set tbl ~key:(String.strip card.name) ~data:card);
-  tbl
+let default_catalog : t = Quadrille_core.Catalog.of_entries builtin_cards
 
-let find ?(catalog = default_catalog) name =
-  let key = String.strip name in
-  match Hashtbl.find catalog key with
-  | Some _ as hit -> hit
-  | None -> (
-      match String.substr_index key ~pattern:"//" with
-      | None -> None
-      | Some idx -> Hashtbl.find catalog (String.strip (String.prefix key idx)))
+let find ?(catalog = default_catalog) name = Quadrille_core.Catalog.find catalog name
 
 let load_sexp_catalog path =
-  Or_error.try_with (fun () ->
-      let cards = Sexp.load_sexps_conv_exn path Card.t_of_sexp in
-      let tbl = Hashtbl.copy default_catalog in
-      List.iter cards ~f:(fun card ->
-          Hashtbl.set tbl ~key:(String.strip card.name) ~data:card);
-      tbl)
+  Quadrille_core.Catalog.load_sexp_file ~base:default_catalog path
+;;
+
+let resolve_metadata ?(catalog = default_catalog) meta =
+  Quadrille_core.Catalog.resolve_metadata catalog meta
+;;
 
 let parse_production_token s : Mana.Production.t option =
-  match String.uppercase (String.strip s) with
-  | "ANY" -> Some Any_color
-  | "C" -> Some Colorless
-  | tok -> (
-      let cols =
-        String.split tok ~on:'/'
-        |> List.filter_map ~f:(fun part ->
-               if Int.equal (String.length part) 1 then Mana.Color.of_char part.[0]
-               else None)
-      in
-      match cols with
-      | [] -> None
-      | [ c ] -> Some (Fixed c)
-      | cs -> Some (Choice cs))
+  Mana.Production.of_string_opt s
+;;
 
 let parse_ability_tag raw : Card.Ability.t option =
   let open Option.Let_syntax in
@@ -618,93 +595,92 @@ let parse_ability_tag raw : Card.Ability.t option =
   | "removal" -> Some (Interaction Removal)
   | "wipe" | "board_wipe" -> Some (Interaction Board_wipe)
   | "protection" -> Some (Interaction Protection)
-  | _ -> (
-      match String.split lower ~on:':' with
-      | [ "mana"; prod_spec ] -> (
-          match String.split prod_spec ~on:'*' with
-          | [ p; amt_s ] ->
-              let%bind produces = parse_production_token p in
-              let%map amount = Int.of_string_opt amt_s in
-              Mana_producer { produces; amount }
-          | [ p ] ->
-              let%map produces = parse_production_token p in
-              Mana_producer { produces; amount = 1 }
-          | _ -> None)
-      | [ "draw"; n_s ] ->
-          let%map n = Int.of_string_opt n_s in
-          Card_draw n
-      | [ "ramp"; spec ] ->
-          let parts = String.split spec ~on:',' in
-          let lands_fetched =
-            match parts with
-            | n_s :: _ -> Option.value (Int.of_string_opt n_s) ~default:1
-            | [] -> 1
-          in
-          let tapped = not (List.mem parts "untapped" ~equal:String.equal) in
-          let basic_only = not (List.mem parts "any" ~equal:String.equal) in
-          let to_hand = if List.mem parts "hand" ~equal:String.equal then 1 else 0 in
-          Some (Ramp { lands_fetched; tapped; basic_only; to_hand })
-      | [ "tutor"; tgt ] ->
-          let target =
-            match tgt with
-            | "land" -> Land
-            | "creature" -> Creature
-            | "artifact" -> Artifact
-            | "instant" | "sorcery" | "spell" -> Instant_or_sorcery
-            | "rock" | "mana_rock" -> Mana_rock
-            | _ -> Any
-          in
-          Some (Tutor { target; to_hand = true })
-      | [ "extra_land"; n_s ] ->
-          let%map n = Int.of_string_opt n_s in
-          Extra_land_drop n
-      | [ "landfall_draw"; n_s ] ->
-          let%map n = Int.of_string_opt n_s in
-          Landfall_draw n
-      | _ -> None)
+  | _ ->
+    (match String.split lower ~on:':' with
+     | [ "mana"; prod_spec ] ->
+       (match String.split prod_spec ~on:'*' with
+        | [ p; amt_s ] ->
+          let%bind produces = parse_production_token p in
+          let%map amount = Int.of_string_opt amt_s in
+          Mana_producer { produces; amount }
+        | [ p ] ->
+          let%map produces = parse_production_token p in
+          Mana_producer { produces; amount = 1 }
+        | _ -> None)
+     | [ "draw"; n_s ] ->
+       let%map n = Int.of_string_opt n_s in
+       Card_draw n
+     | [ "ramp"; spec ] ->
+       let parts = String.split spec ~on:',' in
+       let lands_fetched =
+         match parts with
+         | n_s :: _ -> Option.value (Int.of_string_opt n_s) ~default:1
+         | [] -> 1
+       in
+       let tapped = not (List.mem parts "untapped" ~equal:String.equal) in
+       let basic_only = not (List.mem parts "any" ~equal:String.equal) in
+       let to_hand = if List.mem parts "hand" ~equal:String.equal then 1 else 0 in
+       Some (Ramp { lands_fetched; tapped; basic_only; to_hand })
+     | [ "tutor"; tgt ] ->
+       let target =
+         match tgt with
+         | "land" -> Land
+         | "creature" -> Creature
+         | "artifact" -> Artifact
+         | "instant" | "sorcery" | "spell" -> Instant_or_sorcery
+         | "rock" | "mana_rock" -> Mana_rock
+         | _ -> Any
+       in
+       Some (Tutor { target; to_hand = true })
+     | [ "extra_land"; n_s ] ->
+       let%map n = Int.of_string_opt n_s in
+       Extra_land_drop n
+     | [ "landfall_draw"; n_s ] ->
+       let%map n = Int.of_string_opt n_s in
+       Landfall_draw n
+     | _ -> None)
+;;
 
 let parse_inline_spec ~name spec =
   let open Or_error.Let_syntax in
   let parts = String.split spec ~on:'|' |> List.map ~f:String.strip in
   match parts with
   | cost_str :: type_str :: rest ->
-      let%map mana_cost = Mana.Cost.of_string cost_str in
-      let left, subtypes =
-        match String.lsplit2 type_str ~on:'-' with
-        | None -> (String.strip type_str, [])
-        | Some (l, r) ->
-            let subs =
-              String.split r ~on:' '
-              |> List.map ~f:String.strip
-              |> List.filter ~f:(Fn.non String.is_empty)
-            in
-            (String.strip l, subs)
-      in
-      let words =
-        String.split left ~on:' '
-        |> List.map ~f:String.strip
-        |> List.filter ~f:(Fn.non String.is_empty)
-      in
-      let supertypes = List.filter_map words ~f:Card.Supertype.of_string_opt in
-      let card_types =
-        match List.filter_map words ~f:Card.Card_type.of_string_opt with
-        | [] -> [ Card.Card_type.Sorcery ]
-        | ts -> ts
-      in
-      let abilities =
-        match rest with
-        | [] -> []
-        | ab_str :: _ ->
-            String.split ab_str ~on:',' |> List.filter_map ~f:parse_ability_tag
-      in
-      Card.make ~name ~mana_cost ~supertypes ~card_types ~subtypes ~abilities ()
+    let%map mana_cost = Mana.Cost.of_string cost_str in
+    let tl = Quadrille_core.Card_metadata.Type_line.parse type_str in
+    let card_types =
+      match tl.card_types with
+      | [] -> [ Card.Card_type.Sorcery ]
+      | ts -> ts
+    in
+    let abilities =
+      match rest with
+      | [] -> []
+      | ab_str :: _ ->
+        String.split ab_str ~on:',' |> List.filter_map ~f:parse_ability_tag
+    in
+    Card.make
+      ~name
+      ~mana_cost
+      ~supertypes:tl.supertypes
+      ~card_types
+      ~subtypes:tl.subtypes
+      ~abilities
+      ()
   | _ ->
-      Or_error.error_s
-        [%message
-          "Inline card spec must look like: {cost} | Type - Subtype | ability1, ability2"
-            (name : string)
-            (spec : string)]
+    Or_error.error_s
+      [%message
+        "Inline card spec must look like: {cost} | Type - Subtype | ability1, ability2"
+          (name : string)
+          (spec : string)]
+;;
 
 let fallback_card name =
-  Card.make ~name ~mana_cost:(cost "{3}") ~card_types:[ Card.Card_type.Creature ]
-    ~power:3 ~toughness:3 ()
+  Card.make
+    ~name
+    ~mana_cost:(cost "{3}")
+    ~card_types:[ Card.Card_type.Creature ]
+    ~power:3
+    ~toughness:3
+    ()
+;;

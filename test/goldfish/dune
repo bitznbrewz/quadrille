@@ -2,6 +2,8 @@
  (name quadrille_goldfish_test)
  (inline_tests
   (deps
+   ../../catalogs/edh_staples.sexp
+   ../../data/playgroup_pod.json
    (glob_files ../../decks/*.txt)))
  (libraries
   core

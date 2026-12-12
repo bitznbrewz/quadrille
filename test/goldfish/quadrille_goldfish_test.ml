@@ -769,3 +769,81 @@ let%expect_test "cumulative reached_by_turn calculation and format_summary table
       combo:Exquisite Blood+Sanguine Bond         |   0.0% |  25.0% |  75.0% |  75.0% |  75.0%
       combo-in-play:Exquisite Blood+Sanguine Bond |   0.0% |   0.0% |   0.0% |  25.0% |  50.0%
     |}]
+
+let%expect_test "loading, validating, and goldfishing all 4 Bracket 3 playgroup pod decks" =
+  let catalog =
+    Card_db.load_sexp_catalog "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
+  in
+  let pod_decks =
+    Deck.all_of_pod_file ~catalog "../../data/playgroup_pod.json" |> Or_error.ok_exn
+  in
+  (* Also verify seat & commander lookup helpers *)
+  let by_seat =
+    Deck.of_pod_file ~catalog ~seat:2 "../../data/playgroup_pod.json" |> Or_error.ok_exn
+  in
+  let by_cmdr =
+    Deck.of_pod_file ~catalog ~commander:"Ghyrson" "../../data/playgroup_pod.json"
+    |> Or_error.ok_exn
+  in
+  require_equal (module Deck) by_seat by_cmdr;
+  let cfg = { Simulator.default_config with turn_limit = 6 } in
+  List.iter pod_decks ~f:(fun (seat_name, deck) ->
+      let issues = Deck.validate deck in
+      let sum = Deck.summarize deck in
+      let rec_game =
+        Simulator.run_single_game (module Strategy.Greedy_curve) cfg deck ~seed:42
+      in
+      print_s
+        [%message
+          seat_name
+            ~deck:deck.name
+            ~commander:deck.commander.name
+            ~issues:(issues : Deck.Validation_issue.t list)
+            ~lands:(sum.lands : int)
+            ~ramp:(sum.ramp : int)
+            ~draw:(sum.card_draw : int)
+            ~interaction:(sum.interaction : int)
+            ~cmdr_cast_turn:(rec_game.commander_cast_turn : int option)
+            ~t5_mana:(rec_game.turns.(4).mana_available : int)]);
+  [%expect {|
+    (Seat_0
+      (deck      "Zedruu Group Hug & Politics")
+      (commander "Zedruu the Greathearted")
+      (issues ())
+      (lands       34)
+      (ramp        17)
+      (draw        24)
+      (interaction 18)
+      (cmdr_cast_turn ())
+      (t5_mana 5))
+    (Seat_1
+      (deck      "Liesa Orzhov Life Manipulation")
+      (commander "Liesa, Shroud of Dusk")
+      (issues ())
+      (lands       34)
+      (ramp        14)
+      (draw        15)
+      (interaction 19)
+      (cmdr_cast_turn (2))
+      (t5_mana 7))
+    (Seat_2
+      (deck      "Ghyrson Starn Izzet Pingers")
+      (commander "Ghyrson Starn, Kelermorph")
+      (issues ())
+      (lands       35)
+      (ramp        13)
+      (draw        22)
+      (interaction 17)
+      (cmdr_cast_turn (4))
+      (t5_mana 7))
+    (Seat_3
+      (deck      "Golbez Dimir Artifacts")
+      (commander "Golbez, Crystal Collector")
+      (issues ())
+      (lands       33)
+      (ramp        15)
+      (draw        19)
+      (interaction 23)
+      (cmdr_cast_turn (2))
+      (t5_mana 5))
+    |}]

@@ -1,0 +1,152 @@
+(** Canonical MTG mana production, mana costs (generic, WUBRG, colorless [{C}],
+    snow [{S}], variable [{X}], hybrid, twobrid, colorless-hybrid, and Phyrexian),
+    and an exact min-cost bipartite pip solver for mana pools. *)
+
+open! Core
+
+module Production : sig
+  type t =
+    | Fixed of Color.t
+    | Colorless
+    | Any_color
+    | Choice of Color.t list
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+
+  val normalize : t -> t
+  val colors : t -> Color.t list
+  val can_produce_color : t -> Color.t -> bool
+  val to_string : t -> string
+  val of_string_opt : string -> t option
+end
+
+module Special_pip : sig
+  type t =
+    | Hybrid of Color.t * Color.t
+    | Two_brid of Color.t
+    | Colorless_hybrid of Color.t
+    | Phyrexian of Color.t
+    | Hybrid_phyrexian of Color.t * Color.t
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+
+  val cmc : t -> int
+  val colors : t -> Color.t list
+  val is_phyrexian : t -> bool
+  val to_string : t -> string
+end
+
+module Cost : sig
+  type t =
+    { generic : int
+    ; white : int
+    ; blue : int
+    ; black : int
+    ; red : int
+    ; green : int
+    ; colorless : int
+    ; snow : int
+    ; x_count : int
+    ; special_pips : Special_pip.t list
+    }
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+
+  val zero : t
+
+  val make
+    :  ?generic:int
+    -> ?white:int
+    -> ?blue:int
+    -> ?black:int
+    -> ?red:int
+    -> ?green:int
+    -> ?colorless:int
+    -> ?snow:int
+    -> ?x_count:int
+    -> ?special_pips:Special_pip.t list
+    -> unit
+    -> t
+
+  val of_generic_and_colors : generic:int -> colored:Color.t list -> t
+  val add_generic : t -> int -> t
+
+  (** Base mana value (CMC) with [X = 0], per CR 202.3e. *)
+  val cmc : t -> int
+
+  (** Mana value with an explicit value of [X] (defaults to [0]). *)
+  val mana_value : ?x:int -> t -> int
+
+  val has_x : t -> bool
+  val has_phyrexian : t -> bool
+  val phyrexian_count : t -> int
+
+  (** Distinct colors present in this cost in canonical WUBRG order. *)
+  val colors : t -> Color.t list
+
+  val color_identity : t -> Color_identity.t
+  val to_string : t -> string
+
+  (** Parse both braced MTG costs (e.g. ["{2}{W/U}{B/P}{C}{S}{X}"]) and compact
+      unbraced costs (e.g. ["2UG"]). *)
+  val of_string : string -> t Or_error.t
+
+  val of_string_exn : string -> t
+end
+
+module Pool : sig
+  type t =
+    { white : int
+    ; blue : int
+    ; black : int
+    ; red : int
+    ; green : int
+    ; colorless : int
+    ; any : int
+    ; choices : Color.t list list
+    ; snow_units : Production.t list
+    }
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+
+  module Payment_result : sig
+    type pool := t
+
+    type t =
+      { remaining : pool
+      ; life_paid : int
+      ; x_value : int
+      }
+    [@@deriving sexp, bin_io, compare, equal, yojson]
+  end
+
+  val empty : t
+  val total : t -> int
+  val snow_count : t -> int
+
+  (** Add [amount] (default 1) units of mana to the pool. Set [~snow:true] for
+      mana produced by a snow permanent (which can pay [{S}] as well as its
+      regular color/colorless/generic requirements). *)
+  val add : ?amount:int -> ?snow:bool -> Production.t -> t -> t
+
+  val merge : t -> t -> t
+
+  (** Exact bipartite pip solver (min-cost max-flow over specific pips, then
+      generic mana consumption).
+
+      - Handles generic, colored, colorless [{C}], snow [{S}], hybrid [{W/U}],
+        twobrid [{2/W}], colorless-hybrid [{C/W}], Phyrexian [{W/P}], hybrid
+        Phyrexian [{G/W/P}], and [{X}] without greedy failure cases.
+      - [life_budget] defaults to [0] (mana-only); pass [~life_budget:n] to
+        allow paying up to [n] life for Phyrexian pips (minimizing life spent).
+      - [x] defaults to [0]. *)
+  val pay_detailed : ?x:int -> ?life_budget:int -> t -> Cost.t -> Payment_result.t option
+
+  (** Convenience wrapper returning only the remaining mana pool. *)
+  val pay : ?x:int -> ?life_budget:int -> t -> Cost.t -> t option
+
+  val can_pay : ?x:int -> ?life_budget:int -> t -> Cost.t -> bool
+
+  (** Return the largest non-negative [X] that can be paid for a cost containing
+      [{X}] (or [Some 0] if the cost has no [{X}] and is payable), or [None] if
+      unpayable even at [X = 0]. *)
+  val max_x : ?life_budget:int -> t -> Cost.t -> int option
+
+  val to_string : t -> string
+end

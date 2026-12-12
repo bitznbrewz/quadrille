@@ -24,10 +24,53 @@ let load_catalog = function
   | Some path -> Some (Card_db.load_sexp_catalog path |> Or_error.ok_exn)
 ;;
 
+let print_deck_warnings ~source (deck : Deck.t) =
+  List.iter deck.warnings ~f:(fun w -> eprintf "Warning (%s): %s\n" source w)
+;;
+
 let load_deck ?catalog path =
   let deck = Deck.of_file ?catalog path |> Or_error.ok_exn in
-  List.iter deck.warnings ~f:(fun w -> eprintf "Warning (%s): %s\n" path w);
+  print_deck_warnings ~source:path deck;
   deck
+;;
+
+let load_pod_deck ?catalog ?seat ?commander pod_path =
+  let deck = Deck.of_pod_file ?catalog ?seat ?commander pod_path |> Or_error.ok_exn in
+  print_deck_warnings ~source:pod_path deck;
+  deck
+;;
+
+let load_deck_source ?catalog ~deck_path ~pod_file ~seat ~commander () =
+  match deck_path, pod_file with
+  | Some _, Some _ ->
+    failwith "Specify either a positional DECK_FILE or --pod-file, not both"
+  | None, None ->
+    failwith "Must specify either a positional DECK_FILE or --pod-file FILE"
+  | Some path, None -> load_deck ?catalog path
+  | None, Some pod_path -> load_pod_deck ?catalog ?seat ?commander pod_path
+;;
+
+let pod_selector_flags =
+  let%map_open.Command pod_file =
+    flag
+      "--pod-file"
+      (optional Filename_unix.arg_type)
+      ~aliases:[ "-pod-file" ]
+      ~doc:"FILE Load deck directly from a multi-seat pod JSON (e.g. data/playgroup_pod.json)"
+  and seat =
+    flag
+      "--seat"
+      (optional int)
+      ~aliases:[ "-seat" ]
+      ~doc:"INT Seat index (0..3) to select from --pod-file"
+  and commander =
+    flag
+      "--commander"
+      (optional string)
+      ~aliases:[ "-commander" ]
+      ~doc:"NAME Commander name (or substring) to select from --pod-file"
+  in
+  pod_file, seat, commander
 ;;
 
 let common_sim_flags =
@@ -89,8 +132,10 @@ let common_sim_flags =
 
 let simulate_command =
   Command.basic
-    ~summary:"Run N seeded Monte Carlo games for a Commander deck"
-    (let%map_open.Command deck_path = anon ("DECK_FILE" %: Filename_unix.arg_type)
+    ~summary:"Run N seeded Monte Carlo games for a Commander deck (.txt or --pod-file)"
+    (let%map_open.Command deck_path =
+       anon (maybe ("DECK_FILE" %: Filename_unix.arg_type))
+     and pod_file, seat, commander = pod_selector_flags
      and strategy =
        flag
          "-s"
@@ -104,7 +149,7 @@ let simulate_command =
      and config, catalog_path = common_sim_flags in
      fun () ->
        let catalog = load_catalog catalog_path in
-       let deck = load_deck ?catalog deck_path in
+       let deck = load_deck_source ?catalog ~deck_path ~pod_file ~seat ~commander () in
        let summary = Simulator.simulate ~strategy ~config deck in
        if sexp_out
        then print_s [%sexp (summary : Stats.Simulation_summary.t)]
@@ -122,6 +167,22 @@ let compare_command =
          "--deck-b"
          (optional Filename_unix.arg_type)
          ~doc:"FILE Decklist path for Run B (defaults to Deck A)"
+     and pod_file =
+       flag
+         "--pod-file"
+         (optional Filename_unix.arg_type)
+         ~aliases:[ "-pod-file" ]
+         ~doc:"FILE Load deck(s) from a multi-seat pod JSON"
+     and seat_shared =
+       flag "--seat" (optional int) ~doc:"INT Shared pod seat for both runs"
+     and commander_shared =
+       flag "--commander" (optional string) ~doc:"NAME Shared pod commander for both runs"
+     and seat_a = flag "--seat-a" (optional int) ~doc:"INT Pod seat index for Run A"
+     and seat_b = flag "--seat-b" (optional int) ~doc:"INT Pod seat index for Run B"
+     and commander_a =
+       flag "--commander-a" (optional string) ~doc:"NAME Pod commander query for Run A"
+     and commander_b =
+       flag "--commander-b" (optional string) ~doc:"NAME Pod commander query for Run B"
      and strategy_both =
        flag
          "-s"
@@ -140,19 +201,6 @@ let compare_command =
          ~doc:"NAME Strategy for Run B (default: strategy-a)"
      and config, catalog_path = common_sim_flags in
      fun () ->
-       let pos_a, pos_b =
-         match pos_decks with
-         | [] -> None, None
-         | [ a ] -> Some a, None
-         | [ a; b ] -> Some a, Some b
-         | _ -> failwith "compare accepts at most 2 positional deck files"
-       in
-       let path_a =
-         match Option.first_some flag_deck_a pos_a with
-         | Some p -> p
-         | None -> failwith "compare requires DECK_A (positional or --deck-a)"
-       in
-       let path_b = Option.first_some flag_deck_b pos_b |> Option.value ~default:path_a in
        let default_strat : (module Strategy.STRATEGY) = (module Strategy.Greedy_curve) in
        let strat_a =
          Option.first_some strategy_a strategy_both |> Option.value ~default:default_strat
@@ -161,9 +209,38 @@ let compare_command =
          Option.first_some strategy_b strategy_both |> Option.value ~default:strat_a
        in
        let catalog = load_catalog catalog_path in
-       let deck_a = load_deck ?catalog path_a in
-       let deck_b =
-         if String.equal path_a path_b then deck_a else load_deck ?catalog path_b
+       let deck_a, deck_b =
+         match pod_file with
+         | Some pod_path ->
+           let sa = Option.first_some seat_a seat_shared in
+           let ca = Option.first_some commander_a commander_shared in
+           let sb = Option.first_some seat_b sa in
+           let cb = Option.first_some commander_b ca in
+           let da = load_pod_deck ?catalog ?seat:sa ?commander:ca pod_path in
+           let db =
+             if Option.equal Int.equal sa sb && Option.equal String.equal ca cb
+             then da
+             else load_pod_deck ?catalog ?seat:sb ?commander:cb pod_path
+           in
+           da, db
+         | None ->
+           let pos_a, pos_b =
+             match pos_decks with
+             | [] -> None, None
+             | [ a ] -> Some a, None
+             | [ a; b ] -> Some a, Some b
+             | _ -> failwith "compare accepts at most 2 positional deck files"
+           in
+           let path_a =
+             match Option.first_some flag_deck_a pos_a with
+             | Some p -> p
+             | None ->
+               failwith "compare requires DECK_A (positional, --deck-a, or --pod-file)"
+           in
+           let path_b = Option.first_some flag_deck_b pos_b |> Option.value ~default:path_a in
+           let da = load_deck ?catalog path_a in
+           let db = if String.equal path_a path_b then da else load_deck ?catalog path_b in
+           da, db
        in
        let sum_a = Simulator.simulate ~strategy:strat_a ~config deck_a in
        let sum_b = Simulator.simulate ~strategy:strat_b ~config deck_b in
@@ -172,8 +249,10 @@ let compare_command =
 
 let inspect_command =
   Command.basic
-    ~summary:"Parse, validate, and summarize a Commander decklist"
-    (let%map_open.Command deck_path = anon ("DECK_FILE" %: Filename_unix.arg_type)
+    ~summary:"Parse, validate, and summarize a Commander decklist (.txt or --pod-file)"
+    (let%map_open.Command deck_path =
+       anon (maybe ("DECK_FILE" %: Filename_unix.arg_type))
+     and pod_file, seat, commander = pod_selector_flags
      and catalog_path =
        flag
          "--catalog"
@@ -182,7 +261,7 @@ let inspect_command =
      in
      fun () ->
        let catalog = load_catalog catalog_path in
-       let deck = load_deck ?catalog deck_path in
+       let deck = load_deck_source ?catalog ~deck_path ~pod_file ~seat ~commander () in
        let issues = Deck.validate deck in
        let sum = Deck.summarize deck in
        printf "Deck: %s (%d cards)\n" deck.name sum.total;
@@ -193,8 +272,20 @@ let inspect_command =
          | cs ->
            List.map cs ~f:(fun c -> Char.to_string (Mana.Color.to_char c)) |> String.concat
        in
-       printf "Color Identity: %s\n\n" id_str;
-       printf "Breakdown:\n";
+       printf "Color Identity: %s\n" id_str;
+       (match catalog with
+        | None -> ()
+        | Some cat ->
+          let names = deck.commander.name :: List.map deck.mainboard ~f:(fun c -> c.name) in
+          let report = Quadrille_core.Catalog.audit_names ~deck_name:deck.name cat names in
+          printf
+            "Catalog Coverage: %d/%d (%.1f%%, missing=%d, unclassified=%d)\n"
+            report.catalog_hits
+            report.total_cards
+            (report.coverage_rate *. 100.0)
+            (List.length report.missing_cards)
+            (List.length report.unclassified_cards));
+       printf "\nBreakdown:\n";
        printf "  Lands:              %2d\n" sum.lands;
        printf "  Ramp / Mana Accel:  %2d\n" sum.ramp;
        printf "  Card Draw:          %2d\n" sum.card_draw;
@@ -217,6 +308,136 @@ let inspect_command =
            printf "  - %s\n" (Deck.Validation_issue.to_string issue))))
 ;;
 
+let audit_pod_command =
+  Command.basic
+    ~summary:
+      "Audit catalog coverage, deck legality, and optional Monte Carlo goldfish curve stats \
+       across all seats in a pod JSON"
+    (let%map_open.Command pod_path =
+       anon
+         (maybe_with_default
+            "data/playgroup_pod.json"
+            ("POD_JSON" %: Filename_unix.arg_type))
+     and catalog_path =
+       flag
+         "--catalog"
+         (optional_with_default "catalogs/edh_staples.sexp" Filename_unix.arg_type)
+         ~doc:"FILE Sexp card catalog to audit against (default: catalogs/edh_staples.sexp)"
+     and run_sim =
+       flag
+         "--simulate"
+         no_arg
+         ~doc:" Also run a Monte Carlo goldfish pass across every seat in the pod"
+     and num_games =
+       flag
+         "-n"
+         (optional_with_default 500 int)
+         ~aliases:[ "--games" ]
+         ~doc:"INT Games per seat when --simulate is set (default: 500)"
+     and turn_limit =
+       flag
+         "-t"
+         (optional_with_default 8 int)
+         ~aliases:[ "--turns" ]
+         ~doc:"INT Turns per game when --simulate is set (default: 8)"
+     and base_seed =
+       flag
+         "--seed"
+         (optional_with_default 42 int)
+         ~doc:"INT Base RNG seed when --simulate is set (default: 42)"
+     and domains =
+       flag
+         "--domains"
+         (optional_with_default 1 int)
+         ~doc:"INT OCaml 5 domains when --simulate is set (default: 1)"
+     and strategy =
+       flag
+         "-s"
+         (optional_with_default
+            (module Strategy.Greedy_curve : Strategy.STRATEGY)
+            strategy_arg)
+         ~aliases:[ "--strategy" ]
+         ~doc:"NAME Strategy when --simulate is set (default: greedy-curve)"
+     in
+     fun () ->
+       let raw_catalog =
+         Quadrille_core.Catalog.load_sexp_file catalog_path |> Or_error.ok_exn
+       in
+       let pod = Quadrille_core.Decklist.Pod.of_file pod_path |> Or_error.ok_exn in
+       let audit = Quadrille_core.Catalog.audit_pod raw_catalog pod in
+       print_string (Quadrille_core.Catalog.Pod_audit_report.to_string audit);
+       let sim_catalog = Card_db.load_sexp_catalog catalog_path |> Or_error.ok_exn in
+       let decks = Deck.all_of_pod_file ~catalog:sim_catalog pod_path |> Or_error.ok_exn in
+       print_endline "Deck Curve & Commander Legality Summary";
+       print_endline
+         "  Seat   | Deck                             | Lands | Ramp | Draw | Inter | AvgCMC | Legality";
+       print_endline
+         "  -------+----------------------------------+-------+------+------+-------+--------+---------";
+       List.iter decks ~f:(fun (seat_name, deck) ->
+         let sum = Deck.summarize deck in
+         let issues = Deck.validate deck in
+         let status =
+           if List.is_empty issues
+           then "OK"
+           else sprintf "%d issue(s)" (List.length issues)
+         in
+         printf
+           "  %-6s | %-32s | %5d | %4d | %4d | %5d | %6.2f | %s\n"
+           seat_name
+           (String.prefix deck.name 32)
+           sum.lands
+           sum.ramp
+           sum.card_draw
+           sum.interaction
+           sum.avg_cmc_nonland
+           status;
+         List.iter issues ~f:(fun issue ->
+           printf "           ! %s\n" (Deck.Validation_issue.to_string issue)));
+       if run_sim
+       then (
+         let config =
+           { Simulator.default_config with num_games; turn_limit; base_seed; domains }
+         in
+         let (module S : Strategy.STRATEGY) = strategy in
+         printf
+           "\nMonte Carlo Goldfish Audit (%d games/seat | %d turns | strategy: %s | seed %d)\n"
+           num_games
+           turn_limit
+           S.name
+           base_seed;
+         print_endline
+           "  Seat   | Commander                   | Keep7 | Mlls | CmdrRate | CmdrTurn | T3 Mana | T5 Mana | T5 Hand";
+         print_endline
+           "  -------+-----------------------------+-------+------+----------+----------+---------+---------+--------";
+         List.iter decks ~f:(fun (seat_name, deck) ->
+           let s = Simulator.simulate ~strategy ~config deck in
+           let t3_mana =
+             if Array.length s.by_turn >= 3 then s.by_turn.(2).mana_available.mean else 0.0
+           in
+           let t5_mana =
+             if Array.length s.by_turn >= 5 then s.by_turn.(4).mana_available.mean else 0.0
+           in
+           let t5_hand =
+             if Array.length s.by_turn >= 5 then s.by_turn.(4).cards_in_hand.mean else 0.0
+           in
+           let cmdr_turn =
+             if s.commander_cast_count = 0
+             then "n/a"
+             else sprintf "%.2f" s.commander_cast_turn.mean
+           in
+           printf
+             "  %-6s | %-27s | %4.1f%% | %4.2f | %7.1f%% | %8s | %7.2f | %7.2f | %7.2f\n"
+             seat_name
+             (String.prefix s.commander_name 27)
+             (s.keep_opening_seven_rate *. 100.0)
+             s.mulligans.mean
+             (s.commander_cast_rate *. 100.0)
+             cmdr_turn
+             t3_mana
+             t5_mana
+             t5_hand)))
+;;
+
 let strategies_command =
   Command.basic
     ~summary:"List available pluggable goldfishing strategies"
@@ -228,11 +449,37 @@ let strategies_command =
 
 let validate_catalog_command =
   Command.basic
-    ~summary:"Validate an external sexp card catalog file against Card.t_of_sexp"
-    (let%map_open.Command catalog_path = anon ("CATALOG_SEXP" %: Filename_unix.arg_type) in
+    ~summary:
+      "Validate an external sexp card catalog file and optionally audit coverage against a \
+       decklist or pod JSON"
+    (let%map_open.Command catalog_path = anon ("CATALOG_SEXP" %: Filename_unix.arg_type)
+     and pod_file =
+       flag
+         "--pod-file"
+         (optional Filename_unix.arg_type)
+         ~doc:"FILE Optional pod JSON to audit for catalog coverage"
+     and deck_file =
+       flag
+         "--deck"
+         (optional Filename_unix.arg_type)
+         ~doc:"FILE Optional plain-text decklist to audit for catalog coverage"
+     in
      fun () ->
-       let cards = Sexp.load_sexps_conv_exn catalog_path Card.t_of_sexp in
-       printf "OK: loaded and validated %d cards from %s\n" (List.length cards) catalog_path)
+       let catalog =
+         Quadrille_core.Catalog.load_sexp_file catalog_path |> Or_error.ok_exn
+       in
+       printf
+         "OK: loaded and validated %d cards from %s\n"
+         (Quadrille_core.Catalog.size catalog)
+         catalog_path;
+       Option.iter deck_file ~f:(fun path ->
+         let dl = Quadrille_core.Decklist.of_file path |> Or_error.ok_exn in
+         let report = Quadrille_core.Catalog.audit_decklist catalog dl in
+         print_string ("\n" ^ Quadrille_core.Catalog.Audit_report.to_string report));
+       Option.iter pod_file ~f:(fun path ->
+         let pod = Quadrille_core.Decklist.Pod.of_file path |> Or_error.ok_exn in
+         let report = Quadrille_core.Catalog.audit_pod catalog pod in
+         print_string ("\n" ^ Quadrille_core.Catalog.Pod_audit_report.to_string report)))
 ;;
 
 let command =
@@ -241,6 +488,7 @@ let command =
     [ "simulate", simulate_command
     ; "compare", compare_command
     ; "inspect", inspect_command
+    ; "audit-pod", audit_pod_command
     ; "strategies", strategies_command
     ; "validate-catalog", validate_catalog_command
     ]

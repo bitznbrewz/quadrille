@@ -1,7 +1,7 @@
 (library
  (name quadrille_goldfish)
  (public_name quadrille.goldfish)
- (libraries core splittable_random)
+ (libraries core quadrille_core splittable_random)
  (preprocess
   (pps ppx_jane))
  (modules

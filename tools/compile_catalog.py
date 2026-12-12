@@ -13,7 +13,7 @@ Key design:
      Ability DSL, returning strict JSON (`response_format: json_object`) with a
      constant system prompt to maximize Flare's built-in prefix caching.
   3. Emits canonical S-expressions parseable directly by OCaml's Card.t_of_sexp
-     and verifiable with `dune exec edh-sim -- validate-catalog <out.sexp>`.
+     and verifiable with `dune exec quadrille -- goldfish validate-catalog <out.sexp>`.
 
 Examples:
   # 1. Benchmark inkling-2-mini on sparky across 12 Commander cards
@@ -572,6 +572,20 @@ def parse_decklist_names(path: Path) -> list[str]:
     return names
 
 
+def parse_pod_json_names(path: Path) -> list[str]:
+    pod = json.loads(path.read_text(encoding="utf-8"))
+    names: list[str] = []
+    seen: set[str] = set()
+    for _seat, deck in pod:
+        for card in [deck["commander"]] + deck["mainboard"]:
+            name = str(card["name"]).strip()
+            key = name.split("//")[0].strip().lower()
+            if name and key not in seen:
+                seen.add(key)
+                names.append(name)
+    return names
+
+
 def normalize_scryfall_card(card_json: dict[str, Any]) -> dict[str, Any]:
     """Normalize DFC / MDFC / Adventure Scryfall records so front-face fields are populated."""
     faces = card_json.get("card_faces")
@@ -726,6 +740,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Compile Scryfall cards into edh-sim Card.t sexps")
     parser.add_argument("--benchmark", action="store_true", help="Run built-in 12-card Commander benchmark")
     parser.add_argument("--deck", type=Path, action="append", help="Compile all cards from one or more plain-text decklists (uses --scryfall-bulk if provided, else Scryfall API)")
+    parser.add_argument("--pod", type=Path, action="append", help="Compile all cards from one or more Quadrille pod JSON files (e.g. data/playgroup_pod.json)")
     parser.add_argument("--scryfall-bulk", type=Path, help="Compile cards from a Scryfall oracle-cards.json bulk file")
     parser.add_argument("--limit", type=int, default=500, help="Max cards to compile from bulk file (default: 500; 0 = all)")
     parser.add_argument("--resume", action="store_true", help="Resume into an existing --out .sexp file, skipping already compiled cards")
@@ -775,21 +790,28 @@ def main() -> int:
         return run_benchmark(args)
 
     cards_json: list[dict[str, Any]] = []
-    if args.deck:
+    if args.deck or args.pod:
         names: list[str] = []
         seen_deck_names: set[str] = set()
-        for deck_path in args.deck:
+        for deck_path in args.deck or []:
             for n in parse_decklist_names(deck_path):
                 key = n.split("//")[0].strip().lower()
                 if key not in seen_deck_names:
                     seen_deck_names.add(key)
                     names.append(n)
+        for pod_path in args.pod or []:
+            for n in parse_pod_json_names(pod_path):
+                key = n.split("//")[0].strip().lower()
+                if key not in seen_deck_names:
+                    seen_deck_names.add(key)
+                    names.append(n)
+        source_count = len(args.deck or []) + len(args.pod or [])
         if args.resume and args.out:
             existing = existing_names_in_sexp(args.out)
             before = len(names)
             names = [n for n in names if n.split("//")[0].strip().lower() not in existing]
             print(
-                f"Deck mode: {before} unique cards across {len(args.deck)} deck(s), "
+                f"Deck/Pod mode: {before} unique cards across {source_count} source(s), "
                 f"{before - len(names)} already in {args.out}, {len(names)} missing.",
                 file=sys.stderr,
                 flush=True,
