@@ -525,15 +525,25 @@ module Manager = struct
        with
        | Ok room -> return (Some room)
        | Error exn ->
-         let corrupt_path = snap_path ^ ".corrupt" in
-         let%map () =
-           Monitor.try_with (fun () -> Unix.rename ~src:snap_path ~dst:corrupt_path)
+         let corrupt_snap = snap_path ^ ".corrupt" in
+         let%bind () =
+           Monitor.try_with (fun () -> Unix.rename ~src:snap_path ~dst:corrupt_snap)
            >>| ignore
+         in
+         let events_path = events_file_path t code in
+         let corrupt_events = events_path ^ ".corrupt" in
+         let%map () =
+           match%bind Sys.file_exists events_path with
+           | `Yes ->
+             Monitor.try_with (fun () ->
+               Unix.rename ~src:events_path ~dst:corrupt_events)
+             >>| ignore
+           | `No | `Unknown -> return ()
          in
          Log.Global.error
            "Failed to load room snapshot %s (quarantined to %s): %s"
            snap_path
-           corrupt_path
+           corrupt_snap
            (Exn.to_string exn);
          None)
   ;;
@@ -558,7 +568,9 @@ module Manager = struct
       if is_room_idle room
       then (
         close_room room;
-        Hashtbl.remove t.rooms code;
+        (match Hashtbl.find t.rooms code with
+         | Some cur when phys_equal cur room -> Hashtbl.remove t.rooms code
+         | _ -> ());
         true)
       else false
   ;;
@@ -566,59 +578,58 @@ module Manager = struct
   let with_or_create_room t ~room_code ~max_seats ~f =
     Throttle.enqueue t.room_op_sequencer (fun () ->
       let code = sanitize_room_code room_code in
-      let%map room_res =
-        match Hashtbl.find t.rooms code with
-        | Some room when not room.closed -> return (Ok room)
-        | _ ->
-          let%bind can_add =
-            if Hashtbl.length t.rooms < t.max_rooms
-            then return true
-            else maybe_evict_idle_room t
-          in
-          if not can_add
-          then
-            return
-              (Or_error.errorf
-                 "Server room capacity reached (maximum %d active rooms)"
-                 t.max_rooms)
-          else (
-            match%map try_load_room t code with
-            | Some loaded ->
-              Hashtbl.set t.rooms ~key:code ~data:loaded;
-              Ok loaded
-            | None ->
-              let clamped_seats =
-                Option.value max_seats ~default:4
-                |> Int.clamp_exn ~min:Seat.min_seats ~max:Seat.max_seats
-              in
-              let init_state = State.create_empty ~seed:(generate_seed ()) in
-              (* Note: Do NOT write anything to disk here; wait until a valid seat joins. *)
-              let room =
-                { room_code = code
-                ; max_seats = clamped_seats
-                ; seat_tokens = []
-                ; history = History.create init_state
-                ; clients = Int.Table.create ()
-                ; local_seats = Int.Table.create ()
-                ; save_sequencer = Throttle.Sequencer.create ~continue_on_error:true ()
-                ; persisted_initialized = false
-                ; next_event_seq = 1
-                ; events_since_snapshot = 0
-                ; debounce_gen = 0
-                ; closed = false
-                }
-              in
-              Hashtbl.set t.rooms ~key:code ~data:room;
-              Ok room)
-      in
-      Result.bind room_res ~f)
+      match Hashtbl.find t.rooms code with
+      | Some room when not room.closed -> return (f room)
+      | _ ->
+        let%bind can_add =
+          if Hashtbl.length t.rooms < t.max_rooms
+          then return true
+          else maybe_evict_idle_room t
+        in
+        if not can_add
+        then
+          return
+            (Or_error.errorf
+               "Server room capacity reached (maximum %d active rooms)"
+               t.max_rooms)
+        else (
+          match%map try_load_room t code with
+          | Some loaded ->
+            Hashtbl.set t.rooms ~key:code ~data:loaded;
+            f loaded
+          | None ->
+            let clamped_seats =
+              Option.value max_seats ~default:4
+              |> Int.clamp_exn ~min:Seat.min_seats ~max:Seat.max_seats
+            in
+            let init_state = State.create_empty ~seed:(generate_seed ()) in
+            (* Note: Do NOT write anything to disk here; wait until a valid seat joins. *)
+            let room =
+              { room_code = code
+              ; max_seats = clamped_seats
+              ; seat_tokens = []
+              ; history = History.create init_state
+              ; clients = Int.Table.create ()
+              ; local_seats = Int.Table.create ()
+              ; save_sequencer = Throttle.Sequencer.create ~continue_on_error:true ()
+              ; persisted_initialized = false
+              ; next_event_seq = 1
+              ; events_since_snapshot = 0
+              ; debounce_gen = 0
+              ; closed = false
+              }
+            in
+            Hashtbl.set t.rooms ~key:code ~data:room;
+            f room))
   ;;
 
   let cleanup_room_if_unused t (room : room) =
     if is_room_idle room && not room.persisted_initialized
     then (
       close_room room;
-      Hashtbl.remove t.rooms room.room_code)
+      match Hashtbl.find t.rooms room.room_code with
+      | Some cur when phys_equal cur room -> Hashtbl.remove t.rooms room.room_code
+      | _ -> ())
   ;;
 
   let join_room t ~room ~conn_id ~writer ~name ~token ~as_spectator =
@@ -982,10 +993,7 @@ module Manager = struct
   let flush_all t =
     let rooms = Hashtbl.data t.rooms in
     List.iter rooms ~f:(fun room -> room.debounce_gen <- room.debounce_gen + 1);
-    let%map () =
-      Deferred.List.iter ~how:`Parallel rooms ~f:(fun room ->
-        Throttle.enqueue room.save_sequencer (fun () -> return ()))
-    in
-    List.iter rooms ~f:close_room
+    Deferred.List.iter ~how:`Parallel rooms ~f:(fun room ->
+      Throttle.enqueue room.save_sequencer (fun () -> return ()))
   ;;
 end

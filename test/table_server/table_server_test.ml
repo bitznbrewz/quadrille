@@ -1342,3 +1342,116 @@ let%expect_test "regression H6: evicted room debounced snapshot timer does NOT o
     return ());
   [%expect {| after_evict_timer: life=99 |}]
 ;;
+
+let%expect_test "regression R1-M1: flush_all keeps live connected rooms operational, persistent, and free of split-brain" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_table_r1m1_" "" in
+    let scryfall = Scryfall.create ~cache_dir:(Filename.concat data_dir "cache") () in
+    let mgr1 = Room.Manager.create ~snapshot_interval:50 ~data_dir ~scryfall () in
+    let%bind alice =
+      Room.Manager.attach_local_seat mgr1 ~room:"live-flush" ~name:"Alice" ~max_seats:2 ()
+      >>| Or_error.ok_exn
+    in
+    let alice_tok = Room.Local_seat.token alice in
+    let%bind () =
+      Room.Local_seat.send_command alice (Quadrille_table.Command.Set_life { seat = 0; life = 35 })
+      >>| Or_error.ok_exn
+    in
+    (* Mid-game flush_all while Alice is still connected! *)
+    let%bind () = Room.Manager.flush_all mgr1 in
+    (* Bob joins the same room after flush_all -> must join the SAME live room instance (seat 1) *)
+    let%bind bob =
+      Room.Manager.attach_local_seat mgr1 ~room:"live-flush" ~name:"Bob" ()
+      >>| Or_error.ok_exn
+    in
+    let bob_seat = Room.Local_seat.seat bob in
+    (* Alice executes another command AFTER flush_all -> must broadcast to Bob AND persist to disk! *)
+    let%bind () =
+      Room.Local_seat.send_command alice (Quadrille_table.Command.Set_life { seat = 0; life = 22 })
+      >>| Or_error.ok_exn
+    in
+    let rec wait_bob_sees_22 () =
+      match%bind Pipe.read (Room.Local_seat.updates bob) with
+      | `Ok u when (List.nth_exn u.view.players 0).life = 22 -> return true
+      | `Ok _ -> wait_bob_sees_22 ()
+      | `Eof -> return false
+    in
+    let%bind bob_saw_live = wait_bob_sees_22 () in
+    Room.Local_seat.detach alice;
+    Room.Local_seat.detach bob;
+    let%bind () = Room.Manager.flush_all mgr1 in
+    (* Reload in fresh Manager -> Alice's post-flush command (life=22) AND Bob must both be persisted! *)
+    let mgr2 = Room.Manager.create ~snapshot_interval:50 ~data_dir ~scryfall () in
+    let%bind alice2 =
+      Room.Manager.attach_local_seat mgr2 ~room:"live-flush" ~name:"Alice" ~token:alice_tok ()
+      >>| Or_error.ok_exn
+    in
+    let%bind u =
+      match%map Pipe.read (Room.Local_seat.updates alice2) with
+      | `Ok u -> u
+      | `Eof -> failwith "unexpected eof"
+    in
+    Room.Local_seat.detach alice2;
+    printf
+      "flush_live: bob_seat=%d bob_saw_live=%b reloaded_players=%d reloaded_alice_life=%d\n"
+      bob_seat
+      bob_saw_live
+      (List.length u.view.players)
+      (List.nth_exn u.view.players 0).life;
+    return ());
+  [%expect {| flush_live: bob_seat=1 bob_saw_live=true reloaded_players=2 reloaded_alice_life=22 |}]
+;;
+
+let%expect_test "regression R1-M3: corrupt snapshot quarantines both snapshot.json and stale events.jsonl without replaying stale WAL" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_table_r1m3_" "" in
+    let scryfall = Scryfall.create ~cache_dir:(Filename.concat data_dir "cache") () in
+    let mgr1 = Room.Manager.create ~snapshot_interval:50 ~data_dir ~scryfall () in
+    let%bind seat0 =
+      Room.Manager.attach_local_seat mgr1 ~room:"corrupt-wal" ~name:"OldAlice" ~max_seats:2 ()
+      >>| Or_error.ok_exn
+    in
+    let%bind () =
+      Room.Local_seat.send_command seat0 (Quadrille_table.Command.Set_life { seat = 0; life = 11 })
+      >>| Or_error.ok_exn
+    in
+    Room.Local_seat.detach seat0;
+    let%bind () = Room.Manager.flush_all mgr1 in
+    let rooms_dir = Filename.concat data_dir "rooms" in
+    let snap_path = Filename.concat rooms_dir "corrupt-wal.snapshot.json" in
+    let events_path = Filename.concat rooms_dir "corrupt-wal.events.jsonl" in
+    (* Corrupt snapshot.json while leaving non-empty stale events.jsonl intact *)
+    let%bind () = Writer.save snap_path ~contents:"{ not valid json" in
+    let%bind events_before = Sys.file_exists events_path in
+    (* Fresh manager loads "corrupt-wal": must quarantine BOTH files and start a clean fresh room *)
+    let mgr2 = Room.Manager.create ~snapshot_interval:50 ~data_dir ~scryfall () in
+    let%bind fresh =
+      Room.Manager.attach_local_seat mgr2 ~room:"corrupt-wal" ~name:"NewAlice" ~max_seats:2 ()
+      >>| Or_error.ok_exn
+    in
+    let%bind u =
+      match%map Pipe.read (Room.Local_seat.updates fresh) with
+      | `Ok u -> u
+      | `Eof -> failwith "unexpected eof"
+    in
+    Room.Local_seat.detach fresh;
+    let%bind () = Room.Manager.flush_all mgr2 in
+    let%bind snap_corrupt = Sys.file_exists (snap_path ^ ".corrupt") in
+    let%bind events_corrupt = Sys.file_exists (events_path ^ ".corrupt") in
+    let p0 = List.nth_exn u.view.players 0 in
+    printf
+      "corrupt_quarantine: had_wal=%b snap_q=%b wal_q=%b fresh_name=%s fresh_life=%d players=%d\n"
+      (Poly.equal events_before `Yes)
+      (Poly.equal snap_corrupt `Yes)
+      (Poly.equal events_corrupt `Yes)
+      p0.name
+      p0.life
+      (List.length u.view.players);
+    return ());
+  [%expect
+    {| corrupt_quarantine: had_wal=true snap_q=true wal_q=true fresh_name=NewAlice fresh_life=40 players=1 |}]
+;;

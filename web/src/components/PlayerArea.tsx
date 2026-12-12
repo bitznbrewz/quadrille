@@ -381,7 +381,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                         cmdClickTimerRef.current = window.setTimeout(() => {
                           cmdClickTimerRef.current = null;
                           onOpenPile(player.seat, 'command');
-                        }, 260);
+                        }, 320);
                       },
                       onDoubleClick: () => {
                         if (cmdClickTimerRef.current !== null) {

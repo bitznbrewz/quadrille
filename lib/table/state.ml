@@ -658,18 +658,27 @@ and resolve_top_stack_internal ~auto_depth t logs events =
            , log
            , [ Table_event.Stack_resolved { stack_item_id = top.id; label = "spell" } ] )
          | Some obj ->
-           let dest, dest_desc =
-             if obj.card.is_permanent
+           let dest, dest_desc, resolve_face_down =
+             if obj.face_down
              then
                ( Zone_destination.Battlefield { seat = top.controller; position = None }
-               , sprintf "%s's battlefield" (player_name t top.controller) )
+               , sprintf "%s's battlefield" (player_name t top.controller)
+               , Some true )
+             else if obj.card.is_permanent
+             then
+               ( Zone_destination.Battlefield { seat = top.controller; position = None }
+               , sprintf "%s's battlefield" (player_name t top.controller)
+               , None )
              else
                ( Zone_destination.Graveyard obj.owner
-               , sprintf "%s's graveyard" (player_name t obj.owner) )
+               , sprintf "%s's graveyard" (player_name t obj.owner)
+               , None )
            in
-           let t, moved = move_object_internal t obj ~dest ~face_down:None in
+           let t, moved = move_object_internal t obj ~dest ~face_down:resolve_face_down in
            let label =
-             if moved.face_down then "a face-down spell" else moved.card.name
+             if obj.face_down || moved.face_down
+             then "a face-down spell"
+             else moved.card.name
            in
            let t, log =
              add_log
@@ -2124,6 +2133,13 @@ let apply_with_events t ~actor (cmd : Command.t) =
     in
     let%bind () = check_object_accessible ~actor obj in
     let%bind () =
+      if obj.face_down && obj.controller <> actor && obj.owner <> actor
+      then
+        Or_error.error_string
+          "Cannot remove another player's face-down object without their action"
+      else Ok ()
+    in
+    let%bind () =
       if not obj.card.is_token
       then Or_error.error_string "Only tokens can be removed from the game entirely"
       else Ok ()
@@ -2145,7 +2161,7 @@ let apply_with_events t ~actor (cmd : Command.t) =
         (sprintf
            "%s removes token %s%s."
            (player_name t actor)
-           obj.card.name
+           (public_object_label obj)
            (owner_prefix t ~actor ~subject_seat:obj.controller))
     in
     Ok (t, [ log ], [])

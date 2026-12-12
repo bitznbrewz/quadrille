@@ -1381,3 +1381,112 @@ let%expect_test "regression M9: Move_from_library to Stack creates a real Stack_
   [%expect
     {| lib_to_stack: stack_len=1 item_matches=true spell_cast_ev=true after_resolve_stack=0 gy=Lightning Bolt |}]
 ;;
+
+let%expect_test "regression R1-M4: Resolve_top_of_stack on face-down non-permanent spell stays face-down on battlefield with zero name/type leak" =
+  let s = State.create ~seed:91 ~player_names:[ "Alice"; "Bob" ] |> Or_error.ok_exn in
+  let instant = make_card ~type_line:"Instant" ~mana_cost:"{U}" "Secret Counterspell" in
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Load_deck
+         { commanders = []; mainboard = [ instant ]; shuffle_and_draw_opening = false })
+  in
+  let s, _ = apply_exn s ~actor:0 (Command.Draw { seat = 0; count = 1 }) in
+  let hand_id = (State.objects_in_zone s (Zone.Hand 0) |> List.hd_exn).id in
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Move_object
+         { object_id = hand_id
+         ; destination = Zone_destination.Stack
+         ; face_down = Some true
+         })
+  in
+  let s_res, res_logs, res_events =
+    State.apply_with_events s ~actor:0 Command.Resolve_top_of_stack |> Or_error.ok_exn
+  in
+  let bf = State.objects_in_zone s_res (Zone.Battlefield 0) in
+  let gy = State.objects_in_zone s_res (Zone.Graveyard 0) in
+  let resolved_obj = List.hd_exn bf in
+  let log_text = (List.hd_exn res_logs).public_text in
+  let bob_view_json = View.for_viewer s_res (Viewer.Seat 1) |> View.yojson_of_t |> Yojson.Safe.to_string in
+  let events_json =
+    `List
+      (List.map res_events ~f:(fun ev ->
+         Table_event.for_viewer ev (Viewer.Seat 1) |> Table_event.yojson_of_t))
+    |> Yojson.Safe.to_string
+  in
+  printf
+    "fd_resolve: bf=%d gy=%d face_down=%b log=%s bob_leaked=%b ev_leaked=%b\n"
+    (List.length bf)
+    (List.length gy)
+    resolved_obj.face_down
+    log_text
+    (String.is_substring bob_view_json ~substring:"Secret Counterspell")
+    (String.is_substring events_json ~substring:"Secret Counterspell");
+  [%expect
+    {| fd_resolve: bf=1 gy=0 face_down=true log=Stack: a face-down spell resolves to Alice's battlefield. bob_leaked=false ev_leaked=false |}]
+;;
+
+let%expect_test "regression R1-L1: Remove_token rejects opponent face-down token and non-token identically (no is_token oracle) and hides face-down name in log" =
+  let s = State.create ~seed:92 ~player_names:[ "Alice"; "Bob" ] |> Or_error.ok_exn in
+  let real_card = make_card ~type_line:"Creature — Wizard" "Secret Real Card" in
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Load_deck
+         { commanders = []; mainboard = [ real_card ]; shuffle_and_draw_opening = false })
+  in
+  let s, _ = apply_exn s ~actor:0 (Command.Draw { seat = 0; count = 1 }) in
+  let real_hand_id = (State.objects_in_zone s (Zone.Hand 0) |> List.hd_exn).id in
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Move_object
+         { object_id = real_hand_id
+         ; destination = Zone_destination.Battlefield { seat = 0; position = None }
+         ; face_down = Some true
+         })
+  in
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Create_token
+         { card = Card_ref.token ~name:"Secret Token" (); count = 1; position = None })
+  in
+  let bf = State.objects_in_zone s (Zone.Battlefield 0) in
+  let real_bf = List.find_exn bf ~f:(fun o -> not o.card.is_token) in
+  let tok_bf = List.find_exn bf ~f:(fun o -> o.card.is_token) in
+  let s, _ =
+    apply_exn s ~actor:0 (Command.Set_face_down { object_id = tok_bf.id; face_down = true })
+  in
+  (* Bob tries Remove_token on both -> MUST get identical error (no is_token oracle) *)
+  let err_real =
+    State.apply s ~actor:1 (Command.Remove_token { object_id = real_bf.id })
+    |> Result.error
+    |> Option.value_map ~default:"OK" ~f:Error.to_string_hum
+  in
+  let err_tok =
+    State.apply s ~actor:1 (Command.Remove_token { object_id = tok_bf.id })
+    |> Result.error
+    |> Option.value_map ~default:"OK" ~f:Error.to_string_hum
+  in
+  (* Alice removes her own face-down token -> public log must NOT leak "Secret Token" *)
+  let _s_after, rem_logs =
+    apply_exn s ~actor:0 (Command.Remove_token { object_id = tok_bf.id })
+  in
+  let rem_log = (List.hd_exn rem_logs).public_text in
+  printf
+    "remove_fd: same_err=%b err=%s owner_log=%s leaked=%b\n"
+    (String.equal err_real err_tok)
+    err_tok
+    rem_log
+    (String.is_substring rem_log ~substring:"Secret Token");
+  [%expect
+    {| remove_fd: same_err=true err=Cannot remove another player's face-down object without their action owner_log=Alice removes token a face-down card. leaked=false |}]
+;;
