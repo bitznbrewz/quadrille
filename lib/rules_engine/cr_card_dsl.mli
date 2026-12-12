@@ -9,10 +9,13 @@ open Cr_types
 module Coverage_tier : sig
   type t =
     | Full
-    | Partial
+    | Partial of string
     | Fallback
   [@@deriving sexp, compare, equal]
 
+  val is_full : t -> bool
+  val is_partial : t -> bool
+  val is_fallback : t -> bool
   val to_string : t -> string
 end
 
@@ -107,10 +110,12 @@ module Effect : sig
     | Each_player_draws_x
     | Gain_life of int
     | Lose_life of int
+    | Target_player_loses_life of int
     | Target_opp_loses_life of int
     | Each_opp_loses_life of int
     | Each_player_takes_damage of int
     | Drain_each_opponent of int
+    | Drain_affected_player of int
     | Deal_damage_to_target of int
     | Deal_damage_each_opponent of int
     | Deal_damage_each_opp_and_creatures of int
@@ -128,6 +133,7 @@ module Effect : sig
         ; nonartifact_only : bool
         ; exile : bool
         }
+    | Board_exile_by_type of Card.Card_type.t
     | Board_bounce_nonland of { opp_only : bool; nonhistoric_only : bool }
     | Counter_target_spell of
         { unless_pay : int option
@@ -174,7 +180,11 @@ module Effect : sig
     | Exchange_control_targets
     | Reclaim_owned_permanent
     | Reins_of_power
-    | Search_basic_to_battlefield_tapped of Basic_land_type.t list option
+    | Search_land_to_battlefield of
+        { basic_only : bool
+        ; subtypes : Basic_land_type.t list option
+        ; tapped : bool
+        }
     | Search_basic_to_hand of Basic_land_type.t * int
     | Search_artifact_to_hand of { max_mv : int; exact_mv : bool }
     | Search_nonlegendary_to_gy
@@ -303,6 +313,22 @@ module Trigger_event : sig
   [@@deriving sexp, compare, equal]
 end
 
+module Trigger_payment : sig
+  type t =
+    | Affected_player_may_pay_to_prevent of int
+    | Controller_may_pay_to_resolve of int
+    | Controller_may_pay_hybrid_to_resolve of Card.Color.t * Card.Color.t
+  [@@deriving sexp, compare, equal]
+end
+
+module Trigger_condition : sig
+  type t =
+    | Always
+    | Opp_lost_at_least_2_life_this_turn
+    | Self_has_at_least_counters of Counter_kind.t * int
+  [@@deriving sexp, compare, equal]
+end
+
 module Trigger_def : sig
   type t =
     { event : Trigger_event.t
@@ -311,7 +337,8 @@ module Trigger_def : sig
     ; eff : Effect.t
     ; once_per_turn : bool
     ; requires_untapped : bool
-    ; optional_pay_tax : int option (** Smothering Tithe: opp may pay 2 *)
+    ; condition : Trigger_condition.t
+    ; optional_payment : Trigger_payment.t option
     }
   [@@deriving sexp, compare, equal]
 end
@@ -415,6 +442,7 @@ module Card_def : sig
   type t =
     { name : string
     ; coverage : Coverage_tier.t
+    ; is_planeswalker : bool
     ; mana_cost_override : Cr_mana_cost.t option
     ; extra_keywords : Cr_keyword.t list
     ; subtypes : Subtype.t list
@@ -452,6 +480,7 @@ module Coverage_report : sig
     ; unique_full : int
     ; unique_partial : int
     ; unique_fallback : int
+    ; partial_entries : (string * string) list
     ; fallback_names : string list
     }
   [@@deriving sexp]

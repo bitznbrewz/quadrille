@@ -5,13 +5,28 @@ open Cr_types
 module Coverage_tier = struct
   type t =
     | Full
-    | Partial
+    | Partial of string
     | Fallback
   [@@deriving sexp, compare, equal]
 
+  let is_full = function
+    | Full -> true
+    | _ -> false
+  ;;
+
+  let is_partial = function
+    | Partial _ -> true
+    | _ -> false
+  ;;
+
+  let is_fallback = function
+    | Fallback -> true
+    | _ -> false
+  ;;
+
   let to_string = function
     | Full -> "Full"
-    | Partial -> "Partial"
+    | Partial note -> sprintf "Partial (%s)" note
     | Fallback -> "Fallback"
   ;;
 end
@@ -322,10 +337,12 @@ module Effect = struct
     | Each_player_draws_x
     | Gain_life of int
     | Lose_life of int
+    | Target_player_loses_life of int
     | Target_opp_loses_life of int
     | Each_opp_loses_life of int
     | Each_player_takes_damage of int
     | Drain_each_opponent of int
+    | Drain_affected_player of int
     | Deal_damage_to_target of int
     | Deal_damage_each_opponent of int
     | Deal_damage_each_opp_and_creatures of int
@@ -343,6 +360,7 @@ module Effect = struct
         ; nonartifact_only : bool
         ; exile : bool
         }
+    | Board_exile_by_type of Card.Card_type.t
     | Board_bounce_nonland of
         { opp_only : bool
         ; nonhistoric_only : bool
@@ -392,7 +410,11 @@ module Effect = struct
     | Exchange_control_targets
     | Reclaim_owned_permanent
     | Reins_of_power
-    | Search_basic_to_battlefield_tapped of Basic_land_type.t list option
+    | Search_land_to_battlefield of
+        { basic_only : bool
+        ; subtypes : Basic_land_type.t list option
+        ; tapped : bool
+        }
     | Search_basic_to_hand of Basic_land_type.t * int
     | Search_artifact_to_hand of
         { max_mv : int
@@ -527,6 +549,22 @@ module Trigger_event = struct
   [@@deriving sexp, compare, equal]
 end
 
+module Trigger_payment = struct
+  type t =
+    | Affected_player_may_pay_to_prevent of int
+    | Controller_may_pay_to_resolve of int
+    | Controller_may_pay_hybrid_to_resolve of Card.Color.t * Card.Color.t
+  [@@deriving sexp, compare, equal]
+end
+
+module Trigger_condition = struct
+  type t =
+    | Always
+    | Opp_lost_at_least_2_life_this_turn
+    | Self_has_at_least_counters of Counter_kind.t * int
+  [@@deriving sexp, compare, equal]
+end
+
 module Trigger_def = struct
   type t =
     { event : Trigger_event.t
@@ -535,7 +573,8 @@ module Trigger_def = struct
     ; eff : Effect.t
     ; once_per_turn : bool
     ; requires_untapped : bool
-    ; optional_pay_tax : int option
+    ; condition : Trigger_condition.t
+    ; optional_payment : Trigger_payment.t option
     }
   [@@deriving sexp, compare, equal]
 end
@@ -652,6 +691,7 @@ module Card_def = struct
   type t =
     { name : string
     ; coverage : Coverage_tier.t
+    ; is_planeswalker : bool
     ; mana_cost_override : Cr_mana_cost.t option
     ; extra_keywords : Cr_keyword.t list
     ; subtypes : Subtype.t list
@@ -677,6 +717,7 @@ end
 
 let base_def
   ?(coverage = Coverage_tier.Full)
+  ?(is_planeswalker = false)
   ?mana_cost_override
   ?(extra_keywords = [])
   ?(subtypes = [])
@@ -701,6 +742,7 @@ let base_def
   =
   { name
   ; coverage
+  ; is_planeswalker
   ; mana_cost_override
   ; extra_keywords
   ; subtypes
@@ -727,13 +769,14 @@ let trig
   ?(target = Target_spec.No_target)
   ?(once_per_turn = false)
   ?(requires_untapped = false)
-  ?optional_pay_tax
+  ?(condition = Trigger_condition.Always)
+  ?optional_payment
   ~label
   event
   eff
   : Trigger_def.t
   =
-  { event; label; target; eff; once_per_turn; requires_untapped; optional_pay_tax }
+  { event; label; target; eff; once_per_turn; requires_untapped; condition; optional_payment }
 ;;
 
 let act
@@ -940,8 +983,7 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Draw a card and lose life = hand size"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:1 [ B; B ]; tap_self = true }
-            ~once_per_turn:true
-            (Sequence [ Draw 1; Lose_life 2 ])
+            (Sequence [ Draw 1; Lose_life (-2) ])
         ]
   ; base_def
       "Darksteel Citadel"
@@ -1018,7 +1060,8 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Fetch Island or Mountain"
             ~cost:{ Activation_cost.empty with tap_self = true; pay_life = 1; sacrifice_self = true }
-            (Search_basic_to_battlefield_tapped (Some [ Island; Mountain ]))
+            (Search_land_to_battlefield
+               { basic_only = false; subtypes = Some [ Island; Mountain ]; tapped = false })
         ]
   ; base_def "Spire of Industry" ~mana_abilities:[ Spire_of_industry ]
   ; base_def
@@ -1028,7 +1071,6 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Grant deathtouch and lifelink"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:2 [ W; B ]; tap_self = true }
-            ~once_per_turn:true
             (Grant_keywords_own_creatures_eot [ Deathtouch; Lifelink ])
         ]
   ; base_def
@@ -1077,7 +1119,6 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Make permanent an artifact"
             ~cost:{ Activation_cost.empty with tap_self = true }
-            ~once_per_turn:true
             ~target:Target_nonland_permanent
             Make_target_artifact_eot
         ]
@@ -1098,7 +1139,6 @@ let all_card_defs : Card_def.t list =
             ~label:"Equip {2}"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:2 [] }
             ~timing:Sorcery_speed
-            ~once_per_turn:true
             ~target:Target_own_creature
             Equip_self_to_target
         ]
@@ -1111,7 +1151,6 @@ let all_card_defs : Card_def.t list =
             ~label:"Equip {2}"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:2 [] }
             ~timing:Sorcery_speed
-            ~once_per_turn:true
             ~target:Target_own_creature
             Equip_self_to_target
         ]
@@ -1124,7 +1163,6 @@ let all_card_defs : Card_def.t list =
             ~label:"Equip {1}"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:1 [] }
             ~timing:Sorcery_speed
-            ~once_per_turn:true
             ~target:Target_own_creature
             Equip_self_to_target
         ]
@@ -1171,7 +1209,6 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Roll d4 for Treasures and pass right"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:1 []; tap_self = true }
-            ~once_per_turn:true
             Donate_self_to_right_and_roll_d4_treasures
         ]
   ; base_def
@@ -1214,7 +1251,6 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Each player draws X"
             ~cost:{ Activation_cost.empty with mana = mc ~x_count:2 []; tap_self = true }
-            ~once_per_turn:true
             Each_player_draws_x
         ; act
             ~label:"Each opponent mills hand size"
@@ -1237,7 +1273,12 @@ let all_card_defs : Card_def.t list =
   ; base_def
       "Key to the City"
       ~triggers:
-        [ trig ~label:"Key to the City untap draw" ~optional_pay_tax:2 On_self_untaps (Draw 1) ]
+        [ trig
+            ~label:"Key to the City untap draw"
+            ~optional_payment:(Controller_may_pay_to_resolve 2)
+            On_self_untaps
+            (Draw 1)
+        ]
       ~activated:
         [ act
             ~label:"Make creature unblockable"
@@ -1260,7 +1301,6 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Exile top card"
             ~cost:{ Activation_cost.empty with tap_self = true; pay_life = 1 }
-            ~once_per_turn:true
             Mystic_forge_exile_top
         ]
   ; base_def
@@ -1314,7 +1354,6 @@ let all_card_defs : Card_def.t list =
         ; act
             ~label:"Untap Foundry"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:3 [] }
-            ~once_per_turn:true
             Untap_self
         ]
   ; base_def
@@ -1323,7 +1362,6 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Look at top 3"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:1 [] }
-            ~once_per_turn:true
             Top_reorder
         ; act
             ~label:"Draw and put Top on library"
@@ -1361,6 +1399,7 @@ let all_card_defs : Card_def.t list =
         ]
   ; base_def
       "Tezzeret, Master of the Bridge"
+      ~is_planeswalker:true
       ~statics:[ Grant_affinity_to_creatures; Enters_with_counters (Loyalty, 5) ]
       ~activated:
         [ act
@@ -1383,7 +1422,6 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Grant flying and lifelink"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:4 [ W; W ]; tap_self = true }
-            ~once_per_turn:true
             (Grant_keywords_own_creatures_eot [ Flying; Lifelink ])
         ]
   ; base_def "Unwinding Clock" ~statics:[ Unwinding_clock ]
@@ -1393,7 +1431,7 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Search basic land tapped"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:2 []; tap_self = true; sacrifice_self = true }
-            (Search_basic_to_battlefield_tapped None)
+            (Search_land_to_battlefield { basic_only = true; subtypes = None; tapped = true })
         ]
   ; base_def
       "Wedding Ring"
@@ -1414,8 +1452,16 @@ let all_card_defs : Card_def.t list =
   ; base_def
       "Bloodchief Ascension"
       ~triggers:
-        [ trig ~label:"Bloodchief quest counter" On_each_end_step (Add_counters_self (Quest, 1))
-        ; trig ~label:"Bloodchief drain 2" On_card_put_into_opp_gy (Drain_each_opponent 2)
+        [ trig
+            ~label:"Bloodchief quest counter"
+            ~condition:Opp_lost_at_least_2_life_this_turn
+            On_each_end_step
+            (Add_counters_self (Quest, 1))
+        ; trig
+            ~label:"Bloodchief drain 2"
+            ~condition:(Self_has_at_least_counters (Quest, 3))
+            On_card_put_into_opp_gy
+            (Drain_affected_player 2)
         ]
   ; base_def
       "Curiosity"
@@ -1461,13 +1507,12 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Pay B + 2 life: Draw"
             ~cost:{ Activation_cost.empty with mana = mc [ B ]; pay_life = 2 }
-            ~once_per_turn:true
             (Draw 1)
         ]
   ; base_def
       "Imprisoned in the Moon"
       ~subtypes:[ Aura ]
-      ~aura_target:Target_opponent_creature
+      ~aura_target:Target_creature_land_or_planeswalker
       ~statics:[ Imprisoned_in_the_moon_aura ]
   ; base_def
       "Lunar Convocation"
@@ -1476,7 +1521,6 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Pay 1B + 2 life: Draw"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:1 [ B ]; pay_life = 2 }
-            ~once_per_turn:true
             (Draw 1)
         ]
   ; base_def
@@ -1485,7 +1529,7 @@ let all_card_defs : Card_def.t list =
         [ trig
             ~label:"Oath of Lieges land fetch"
             On_each_upkeep
-            (Search_basic_to_battlefield_tapped None)
+            (Search_land_to_battlefield { basic_only = true; subtypes = None; tapped = false })
         ]
   ; base_def
       "Ophidian Eye"
@@ -1499,13 +1543,12 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Return creature from GY"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:1 [ B ]; pay_life = 2 }
-            ~once_per_turn:true
             ~target:Target_own_gy_creature
             (Return_gy_card_to_hand Target_own_gy_creature)
         ]
   ; base_def
       "Polluted Bonds"
-      ~triggers:[ trig ~label:"Polluted Bonds drain 2" On_etb_opp_land (Drain_each_opponent 2) ]
+      ~triggers:[ trig ~label:"Polluted Bonds drain 2" On_etb_opp_land (Drain_affected_player 2) ]
   ; base_def "Propaganda" ~statics:[ Attack_tax_fixed 2 ]
   ; base_def
       "Repercussion"
@@ -1530,7 +1573,7 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Smothering Tithe"
-            ~optional_pay_tax:2
+            ~optional_payment:(Affected_player_may_pay_to_prevent 2)
             On_opp_draws
             (Create_tokens { token = Token_spec.treasure; count = 1; for_opponent = false })
         ]
@@ -1681,7 +1724,6 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Each player draws"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:3 [ U ] }
-            ~once_per_turn:true
             (Each_player_draws 1)
         ]
   ; base_def
@@ -1759,7 +1801,7 @@ let all_card_defs : Card_def.t list =
       ~triggers:[ trig ~label:"K'rrik +1/+1" On_you_cast_black_spell (Add_counters_self (Plus_one, 1)) ]
   ; base_def
       "Kambal, Consul of Allocation"
-      ~triggers:[ trig ~label:"Kambal drain 2" On_opp_casts_noncreature (Drain_each_opponent 2) ]
+      ~triggers:[ trig ~label:"Kambal drain 2" On_opp_casts_noncreature (Drain_affected_player 2) ]
   ; base_def
       "Kami of the Crescent Moon"
       ~triggers:[ trig ~label:"Kami draw" On_each_draw_step (Target_player_draws 1) ]
@@ -1862,9 +1904,9 @@ let all_card_defs : Card_def.t list =
       ~triggers:[ trig ~label:"Niv-Mizzet life-to-cards" On_you_gain_life Niv_mizzet_pay_life_draw ]
       ~activated:
         [ act
-            ~label:"Drain 1 each opponent"
+            ~label:"Each opponent loses 1, you gain 1"
             ~cost:{ Activation_cost.empty with tap_self = true }
-            (Drain_each_opponent 1)
+            (Sequence [ Each_opp_loses_life 1; Gain_life 1 ])
         ]
   ; base_def
       "Pinnacle Monk"
@@ -1884,12 +1926,10 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Discard: +1/+1 counter"
             ~cost:{ Activation_cost.empty with discard_card = true }
-            ~once_per_turn:true
             (Add_counters_self (Plus_one, 1))
         ; act
             ~label:"Exile 3 GY cards: Flying"
             ~cost:{ Activation_cost.empty with exile_gy_cards = 3 }
-            ~once_per_turn:true
             (Grant_self_keyword_eot Flying)
         ]
   ; base_def
@@ -1987,7 +2027,6 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Loot"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:2 [ U; R ] }
-            ~once_per_turn:true
             (Loot { draw = 1; discard = 1 })
         ]
   ; base_def
@@ -1999,7 +2038,6 @@ let all_card_defs : Card_def.t list =
             ~label:"Reconfigure {2}{U}"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:2 [ U ] }
             ~timing:Sorcery_speed
-            ~once_per_turn:true
             ~target:Target_own_creature
             Reconfigure_toggle
         ]
@@ -2068,7 +2106,6 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Exile and play top card"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:5 [] }
-            ~once_per_turn:true
             Urza_spin
         ]
   ; base_def
@@ -2079,8 +2116,7 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Give creature -1/-1"
             ~cost:{ Activation_cost.empty with mana = mc [ B ]; pay_life = 2 }
-            ~once_per_turn:true
-            ~target:Target_opponent_creature
+            ~target:Target_creature
             (Pump_target_eot (-1, -1))
         ]
   ; base_def
@@ -2132,7 +2168,6 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Donate target permanent to opponent"
             ~cost:{ Activation_cost.empty with mana = mc [ U; R; W ] }
-            ~once_per_turn:true
             ~target:Target_own_permanent
             Donate_target_to_opponent
         ]
@@ -2352,8 +2387,8 @@ let all_card_defs : Card_def.t list =
                  , No_target
                  , Board_wipe_creatures { gain_life_per_destroyed = false; nonartifact_only = false; exile = true } )
                ; "Exile all graveyards", No_target, Exile_each_opp_gy
-               ; "Exile all artifacts", No_target, Nop
-               ; "Exile all enchantments", No_target, Nop
+               ; "Exile all artifacts", No_target, Board_exile_by_type Artifact
+               ; "Exile all enchantments", No_target, Board_exile_by_type Enchantment
                ]
            })
   ; base_def
@@ -2412,7 +2447,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       "Sign in Blood"
       ~spell_target:Any_player
-      ~spell_effect:(Sequence [ Target_player_draws 2; Lose_life 2 ])
+      ~spell_effect:(Sequence [ Target_player_draws 2; Target_player_loses_life 2 ])
   ; base_def
       "Smash to Dust"
       ~spell_effect:
@@ -2552,6 +2587,7 @@ module Coverage_report = struct
     ; unique_full : int
     ; unique_partial : int
     ; unique_fallback : int
+    ; partial_entries : (string * string) list
     ; fallback_names : string list
     }
   [@@deriving sexp]
@@ -2569,17 +2605,20 @@ module Coverage_report = struct
       let def = lookup oracle in
       (match def.coverage with
        | Full -> incr full_cards
-       | Partial -> incr partial_cards
+       | Partial _ -> incr partial_cards
        | Fallback -> incr fallback_cards);
       ignore (Hashtbl.add unique_tbl ~key:oracle.name ~data:def.coverage : [ `Duplicate | `Ok ]));
     let unique_full = ref 0 in
     let unique_partial = ref 0 in
     let unique_fallback = ref 0 in
+    let partial_entries = ref [] in
     let fallback_names = ref [] in
     Hashtbl.iteri unique_tbl ~f:(fun ~key:name ~data:tier ->
       match tier with
       | Full -> incr unique_full
-      | Partial -> incr unique_partial
+      | Partial note ->
+        incr unique_partial;
+        partial_entries := (name, note) :: !partial_entries
       | Fallback ->
         incr unique_fallback;
         fallback_names := name :: !fallback_names);
@@ -2591,6 +2630,8 @@ module Coverage_report = struct
     ; unique_full = !unique_full
     ; unique_partial = !unique_partial
     ; unique_fallback = !unique_fallback
+    ; partial_entries =
+        List.sort !partial_entries ~compare:(fun (a, _) (b, _) -> String.compare a b)
     ; fallback_names = List.sort !fallback_names ~compare:String.compare
     }
   ;;
@@ -2600,16 +2641,18 @@ module Coverage_report = struct
       if denom = 0 then 0.0 else Float.of_int num /. Float.of_int denom *. 100.0
     in
     sprintf
-      "Total cards: %d (Full: %d [%.1f%%], Partial: %d, Fallback: %d) | Unique: %d (Full: %d [%.1f%%], Partial: %d, Fallback: %d)"
+      "Total cards: %d (Full: %d [%.1f%%], Partial: %d [%.1f%%], Fallback: %d) | Unique: %d (Full: %d [%.1f%%], Partial: %d [%.1f%%], Fallback: %d)"
       t.total_cards
       t.full_cards
       (pct t.full_cards t.total_cards)
       t.partial_cards
+      (pct t.partial_cards t.total_cards)
       t.fallback_cards
       t.unique_cards
       t.unique_full
       (pct t.unique_full t.unique_cards)
       t.unique_partial
+      (pct t.unique_partial t.unique_cards)
       t.unique_fallback
   ;;
 end

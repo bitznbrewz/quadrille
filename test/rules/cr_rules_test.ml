@@ -67,7 +67,7 @@ let%expect_test "playgroup_pod.json 400-card / 301-unique-card DSL coverage audi
   printf "Fallback cards: %d\n" (List.length report.fallback_names);
   [%expect
     {|
-    Total cards: 400 (Full: 400 [100.0%], Partial: 0, Fallback: 0) | Unique: 301 (Full: 301 [100.0%], Partial: 0, Fallback: 0)
+    Total cards: 400 (Full: 400 [100.0%], Partial: 0 [0.0%], Fallback: 0) | Unique: 301 (Full: 301 [100.0%], Partial: 0 [0.0%], Fallback: 0)
     Fallback cards: 0
     |}]
 ;;
@@ -184,7 +184,7 @@ let%expect_test "CR 613 Layers 4-7: Darksteel Mutation, Imprisoned in the Moon, 
     (Evaluated_characteristics.has_keyword s_hum Flying);
   [%expect
     {|
-    Mutated Liesa: 0/1 artifact=true indestructible=true flying=false abilities_removed=true colors=0
+    Mutated Liesa: 0/1 artifact=true indestructible=true flying=false abilities_removed=true colors=2
     Imprisoned Ghyrson: is_land=true is_creature=false tap_C=true abilities_removed=true
     Master of Etherium (3 artifacts): 3/3 | Strix with lord: 2/2
     Strix with Humility + one +1/+1 counter: 2/2 flying=false
@@ -772,7 +772,12 @@ let%expect_test "Zedruu activates {U}{R}{W} to transfer control (Layer 2) and tr
      in
      Cr_engine.apply_action eng Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
      |> Result.ok_or_failwith;
-     Cr_engine.Inspect.resolve_all_stack eng
+     Cr_engine.Inspect.resolve_all_stack eng;
+     (match Cr_engine.advance eng with
+      | Needs_decision { seat = Seat_0; prompt = Choose_options _; _ } ->
+        Cr_engine.apply_action eng Seat_0 (Choose_option_indices [ 0 ])
+        |> Result.ok_or_failwith
+      | _ -> assert false)
    | _ -> assert false);
   let gift_ev = Cr_engine.Inspect.evaluated_object eng gift.id |> Option.value_exn in
   printf
