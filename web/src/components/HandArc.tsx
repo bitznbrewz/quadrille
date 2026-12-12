@@ -51,7 +51,7 @@ function computeArcPose(
 
   // Dynamically tighten spacing & arc as hand grows from 1 -> 15+ cards
   const usableW = Math.max(240, containerWidth - cardW - 44);
-  const idealStep = total <= 5 ? cardW * 0.92 : total <= 9 ? cardW * 0.72 : cardW * 0.54;
+  const idealStep = total <= 5 ? cardW * 0.96 : total <= 9 ? cardW * 0.78 : cardW * 0.56;
   const step = total <= 1 ? 0 : Math.min(idealStep, usableW / Math.max(1, total - 1));
 
   // Total angular fan stays pleasant (~24 deg max total spread) even with 18 cards
@@ -60,16 +60,16 @@ function computeArcPose(
   const dipFactor = total <= 6 ? 3.2 : Math.max(0.8, 18 / Math.max(1, mid * mid));
 
   let x = rel * step - cardW * 0.5;
-  let y = rel * rel * dipFactor + 12;
+  let y = rel * rel * dipFactor + 14;
   let rot = rel * rotPerStep;
   let scale = total > 11 ? 0.92 : 1;
   let zIndex = 30 + idx;
 
   if (hoverIdx >= 0 && hoverIdx < total) {
     if (idx === hoverIdx) {
-      y = -32;
+      y = 1;
       rot = 0;
-      scale = 1.12;
+      scale = 1.04;
       zIndex = 95;
     } else {
       const dist = Math.abs(idx - hoverIdx);
@@ -96,7 +96,7 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
     const slotRefs = useRef(new Map<number, HTMLDivElement>());
     const prevIdsRef = useRef<Set<number>>(new Set());
     const hoverIdxRef = useRef<number>(-1);
-    const [arcWidth, setArcWidth] = useState(720);
+    const [arcSize, setArcSize] = useState({ w: 720, h: 150 });
     const drag = useDragMeta();
 
     const orderedHand = useMemo<VisibleObject[]>(() => {
@@ -110,15 +110,24 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
 
     const handOrderIds = useMemo(() => orderedHand.map((o) => o.id), [orderedHand]);
 
-    const cardW = orderedHand.length > 12 ? 90 : 102;
+    // Scale card size cleanly with stage height so hover + CAST tab always stay below .hand-toolbar
+    const maxCardH = Math.max(96, Math.min(134, Math.floor(arcSize.h - 16)));
+    const baseCardW = orderedHand.length > 12 ? 86 : 96;
+    const cardW = Math.min(baseCardW, Math.round(maxCardH * (63 / 88)));
     const cardH = Math.round(cardW * (88 / 63));
 
     useEffect(() => {
       const el = arcRef.current;
       if (!el) return;
       const update = () => {
-        const w = el.getBoundingClientRect().width;
-        if (w > 100) setArcWidth(w);
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 100 && rect.height > 80) {
+          setArcSize((prev) =>
+            Math.abs(prev.w - rect.width) < 1 && Math.abs(prev.h - rect.height) < 1
+              ? prev
+              : { w: rect.width, h: rect.height },
+          );
+        }
       };
       update();
       const ro = new ResizeObserver(update);
@@ -134,7 +143,7 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
         for (let i = 0; i < n; i++) {
           const obj = orderedHand[i];
           const el = slotRefs.current.get(obj.id) ?? null;
-          const pose = computeArcPose(i, n, hoverIdx, arcWidth, cardW);
+          const pose = computeArcPose(i, n, hoverIdx, arcSize.w, cardW);
           const key = `hand:${obj.id}`;
           if (el) {
             el.style.zIndex = String(pose.zIndex);
@@ -148,7 +157,7 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
           }
         }
       },
-      [orderedHand, arcWidth, cardW],
+      [orderedHand, arcSize.w, cardW],
     );
 
     useEffect(() => {
@@ -213,6 +222,11 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
       [onOpenContextMenu],
     );
 
+    const castableInHandCount = useMemo(
+      () => orderedHand.filter((o) => castableIds.has(o.id)).length,
+      [orderedHand, castableIds],
+    );
+
     const isHandDropActive = drag?.activeDropZone === `hand:${player.seat}`;
     const reorderTargetIdx =
       drag?.sourceKind === 'hand' && drag.activeDropZone === `hand:${player.seat}`
@@ -230,6 +244,9 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
       >
         <div className="hand-toolbar">
           <strong className="hand-title">Hand ({orderedHand.length})</strong>
+          {castableInHandCount > 0 && (
+            <span className="hand-cast-pill">{castableInHandCount} castable</span>
+          )}
           <button onClick={() => { sfx.draw(); onCommand(cmd.draw(player.seat, 1)); }} title="Shortcut: D">
             Draw
           </button>
@@ -280,7 +297,7 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
                   ref={(el) => {
                     if (el) {
                       slotRefs.current.set(obj.id, el);
-                      const pose = computeArcPose(idx, orderedHand.length, hoverIdxRef.current, arcWidth, cardW);
+                      const pose = computeArcPose(idx, orderedHand.length, hoverIdxRef.current, arcSize.w, cardW);
                       springEngine.attach(`hand:${obj.id}`, el, pose, { stiffness: 320, damping: 24 });
                     } else {
                       slotRefs.current.delete(obj.id);

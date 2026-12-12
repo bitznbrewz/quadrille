@@ -57,7 +57,7 @@ export const DeckImportModal: React.FC<DeckImportModalProps> = ({
             Shuffle library and draw opening hand of 7
           </label>
           {importStatus.importedCards !== undefined && (
-            <div style={{ marginTop: 10, color: '#86efac', fontWeight: 600 }}>
+            <div style={{ marginTop: 10, color: 'var(--sig-celadon-ink)', fontWeight: 700 }}>
               Loaded {importStatus.importedCards} cards into your seat!
             </div>
           )}
@@ -121,7 +121,7 @@ export const TokenCreatorModal: React.FC<TokenCreatorModalProps> = ({ onClose, o
           <button onClick={onClose}>✕</button>
         </div>
         <div className="modal-body">
-          <div style={{ fontSize: 12, color: '#93a1b8', marginBottom: 6 }}>Quick Presets:</div>
+          <div className="modal-muted-note" style={{ marginBottom: 6 }}>Quick Presets:</div>
           <div className="preset-row">
             {TOKEN_PRESETS.map((p) => (
               <button
@@ -301,7 +301,7 @@ export const PileViewerModal: React.FC<PileViewerModalProps> = ({
             />
           </div>
           {filtered.length === 0 ? (
-            <div style={{ color: '#93a1b8', padding: 16 }}>No cards here.</div>
+            <div className="modal-muted-note" style={{ padding: 16 }}>No cards here.</div>
           ) : (
             <div className="pile-grid">
               {filtered.map((obj) => {
@@ -426,12 +426,12 @@ export const LibraryViewerModal: React.FC<LibraryViewerModalProps> = ({
             />
           </div>
           {filtered.length === 0 ? (
-            <div style={{ color: '#93a1b8', padding: 16 }}>No matching cards in library view.</div>
+            <div className="modal-muted-note" style={{ padding: 16 }}>No matching cards in library view.</div>
           ) : (
             <div className="pile-grid">
               {filtered.map((entry) => (
                 <div key={`${entry.index}-${entry.card.name}`} className="pile-card-item">
-                  <div style={{ fontSize: 10, color: '#93a1b8' }}>#{entry.index + 1} from top</div>
+                  <div style={{ fontSize: 10, color: 'var(--ink-muted)' }}>#{entry.index + 1} from top</div>
                   <CardTile card={entry.card} size="normal" enableSpringTap={false} />
                   <div style={{ fontSize: 11, fontWeight: 600, textAlign: 'center' }}>
                     {entry.card.name}
@@ -548,10 +548,7 @@ export const PlayerDetailsModal: React.FC<PlayerDetailsModalProps> = ({
             {allCounterNames.map((cname) => {
               const val = player.counters[cname] ?? 0;
               return (
-                <div
-                  key={cname}
-                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '4px 8px', background: '#101622', borderRadius: 6 }}
-                >
+                <div key={cname} className="modal-list-row">
                   <span style={{ textTransform: 'capitalize', fontWeight: 600 }}>{cname}</span>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     {canEdit && (
@@ -572,7 +569,13 @@ export const PlayerDetailsModal: React.FC<PlayerDetailsModalProps> = ({
             {canEdit && (
               <div className="form-row" style={{ marginTop: 4 }}>
                 <input
-                  style={{ flex: 1, background: '#0d121a', border: '1px solid #2a3548', borderRadius: 6, padding: '5px 8px' }}
+                  style={{
+                    flex: 1,
+                    background: 'var(--bg-input)',
+                    border: '1px solid var(--hairline)',
+                    borderRadius: 6,
+                    padding: '5px 8px',
+                  }}
                   value={customCounter}
                   onChange={(e) => setCustomCounter(e.target.value)}
                   placeholder="Add custom counter (e.g. rad, ticket, monarch)…"
@@ -600,7 +603,7 @@ export const PlayerDetailsModal: React.FC<PlayerDetailsModalProps> = ({
             Also adjust life total when changing commander damage
           </label>
           {opposingCommanders.length === 0 ? (
-            <div style={{ color: '#93a1b8', fontSize: 12 }}>No other players at the table yet.</div>
+            <div className="modal-muted-note">No other players at the table yet.</div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {opposingCommanders.map((item) => {
@@ -611,19 +614,11 @@ export const PlayerDetailsModal: React.FC<PlayerDetailsModalProps> = ({
                 return (
                   <div
                     key={`${item.seat}-${item.commanderName}`}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      padding: '5px 8px',
-                      background: dmg >= 21 ? 'rgba(239, 68, 68, 0.2)' : '#101622',
-                      border: dmg >= 21 ? '1px solid #ef4444' : '1px solid #2a3548',
-                      borderRadius: 6,
-                    }}
+                    className={`modal-list-row ${dmg >= 21 ? 'is-lethal' : ''}`}
                   >
                     <div>
                       <strong>{item.commanderName}</strong>{' '}
-                      <span style={{ color: '#93a1b8', fontSize: 11 }}>({item.playerName})</span>
+                      <span style={{ color: 'var(--ink-muted)', fontSize: 11 }}>({item.playerName})</span>
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                       {canEdit && (
@@ -643,7 +638,13 @@ export const PlayerDetailsModal: React.FC<PlayerDetailsModalProps> = ({
                           -1
                         </button>
                       )}
-                      <strong style={{ minWidth: 32, textAlign: 'center', color: dmg >= 21 ? '#fca5a5' : '#fde68a' }}>
+                      <strong
+                        style={{
+                          minWidth: 32,
+                          textAlign: 'center',
+                          color: dmg >= 21 ? 'var(--sig-vermilion-ink)' : 'var(--sig-brass-ink)',
+                        }}
+                      >
                         {dmg}
                       </strong>
                       {canEdit && (
@@ -719,7 +720,7 @@ export const CheatSheetModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
             <tr><td><kbd>?</kbd></td><td>Toggle this cheat sheet</td></tr>
           </tbody>
         </table>
-        <div style={{ marginTop: 12, fontSize: 12, color: '#93a1b8', lineHeight: 1.48 }}>
+        <div className="modal-muted-note" style={{ marginTop: 12, lineHeight: 1.48 }}>
           <strong>Mouse &amp; Pointer:</strong> Left-click selects (Shift-click or drag empty felt for multi-select marquee). Double-click taps/untaps on the battlefield or plays/casts from hand. Drag cards smoothly anywhere — drag upward from hand to cast, drag within hand to reorder, or drag multi-selected groups together. Right-click any card, pile, or stack item for full actions.
         </div>
       </div>
@@ -869,7 +870,7 @@ export const AddBotModal: React.FC<AddBotModalProps> = ({
                   placeholder={sparkyDefaultHost}
                 />
               ) : (
-                <div style={{ fontSize: 12, color: '#93a1b8', padding: '6px 2px' }}>
+                <div className="modal-muted-note" style={{ padding: '6px 2px' }}>
                   Server default (Sparky Flare) — using server&apos;s configured Sparky Flare endpoint
                 </div>
               )}

@@ -48,7 +48,13 @@ export const DragGhost: React.FC = () => {
       >
         {drag.faceDown ? (
           <div className="card-back">
-            <div className="card-back-emblem">Q</div>
+            <svg className="card-back-svg" viewBox="0 0 64 88" fill="none" aria-hidden="true">
+              <rect x="4" y="4" width="56" height="80" rx="4" stroke="#d4a64e" strokeWidth="1.2" strokeOpacity="0.65" />
+              <rect x="9" y="9" width="46" height="70" rx="2" stroke="#d4a64e" strokeWidth="0.8" strokeOpacity="0.35" />
+              <polygon points="32,20 48,44 32,68 16,44" stroke="#d4a64e" strokeWidth="1.3" fill="rgba(212,166,78,0.08)" />
+              <path d="M32 25L35.8 40.2L51 44L35.8 47.8L32 63L28.2 47.8L13 44L28.2 40.2Z" fill="#d4a64e" />
+              <circle cx="32" cy="44" r="3" fill="#141311" stroke="#4ec29b" strokeWidth="1.2" />
+            </svg>
           </div>
         ) : imgUrl ? (
           <img

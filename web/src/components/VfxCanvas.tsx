@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import { Arrow, ArrowSource, TableEvent, Target } from '../protocol';
-import { tableStore } from '../store/tableStore';
+import { AtelierTheme, tableStore } from '../store/tableStore';
 import { sfx } from '../engine/sfx';
 
 interface Particle {
@@ -42,12 +42,99 @@ function targetKey(target: Target): string {
 
 function anchorCenter(key: string): { x: number; y: number } | null {
   const el =
-    document.querySelector(`[data-arrow-anchor="drawer:${key}"]`) ??
-    document.querySelector(`[data-arrow-anchor="${key}"]`);
+    document.querySelector(`[data-arrow-anchor~="drawer:${key}"]`) ??
+    document.querySelector(`[data-arrow-anchor~="${key}"]`);
   if (!el) return null;
   const r = el.getBoundingClientRect();
   if (r.width === 0 && r.height === 0) return null;
   return { x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
+}
+
+interface VfxPalette {
+  stackOuter: string;
+  stackCore: string;
+  stackHead: string;
+  boardOuter: string;
+  boardCore: string;
+  boardHead: string;
+  moteFill: string;
+  moteStroke: string | null;
+  tapWave: string;
+  tapBurst: string;
+  untapWave: string;
+  untapBurst: string;
+  castWave: string;
+  castBurst: string;
+  resolveWave: string;
+  resolveBurst: string;
+  counterWave: string;
+  counterBurst: string;
+  healBurst: string;
+  dmgBurst: string;
+  priorityWave: string;
+  tokenBurst: string;
+  attackWave: string;
+  attackBurst: string;
+  chaos: string[];
+}
+
+function getVfxPalette(theme: AtelierTheme): VfxPalette {
+  if (theme === 'paper') {
+    return {
+      stackOuter: 'rgba(29, 86, 165, 0.24)',
+      stackCore: 'rgba(29, 86, 165, 0.96)',
+      stackHead: '#1d56a5',
+      boardOuter: 'rgba(140, 96, 15, 0.24)',
+      boardCore: 'rgba(140, 96, 15, 0.96)',
+      boardHead: '#8c600f',
+      moteFill: '#faf8f3',
+      moteStroke: '#151514',
+      tapWave: '#8c600f',
+      tapBurst: '#a3741c',
+      untapWave: '#167958',
+      untapBurst: '#1c8c68',
+      castWave: '#1d56a5',
+      castBurst: '#245cad',
+      resolveWave: '#8c600f',
+      resolveBurst: '#a3741c',
+      counterWave: '#b82b1e',
+      counterBurst: '#c63729',
+      healBurst: '#167958',
+      dmgBurst: '#b82b1e',
+      priorityWave: '#b82b1e',
+      tokenBurst: '#8c600f',
+      attackWave: '#b82b1e',
+      attackBurst: '#8c600f',
+      chaos: ['#1d56a5', '#8c600f', '#167958', '#b82b1e', '#3b3833'],
+    };
+  }
+  return {
+    stackOuter: 'rgba(79, 141, 224, 0.28)',
+    stackCore: 'rgba(79, 141, 224, 0.94)',
+    stackHead: '#6aa3f0',
+    boardOuter: 'rgba(212, 166, 78, 0.28)',
+    boardCore: 'rgba(212, 166, 78, 0.94)',
+    boardHead: '#e2bc6b',
+    moteFill: '#ffffff',
+    moteStroke: null,
+    tapWave: '#d4a64e',
+    tapBurst: '#e5c16c',
+    untapWave: '#4ec29b',
+    untapBurst: '#7ad6b6',
+    castWave: '#4f8de0',
+    castBurst: '#8bb8f4',
+    resolveWave: '#d4a64e',
+    resolveBurst: '#edd08c',
+    counterWave: '#d64536',
+    counterBurst: '#eb7a6e',
+    healBurst: '#4ec29b',
+    dmgBurst: '#d64536',
+    priorityWave: '#d64536',
+    tokenBurst: '#d4a64e',
+    attackWave: '#d64536',
+    attackBurst: '#d4a64e',
+    chaos: ['#4f8de0', '#d4a64e', '#4ec29b', '#d64536', '#c6bfb1'],
+  };
 }
 
 // Imperative VFX stats & burst trigger for stress harness telemetry
@@ -198,6 +285,7 @@ export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version
 
       const tSec = now * 0.001;
       const lines = cachedLinesRef.current;
+      const pal = getVfxPalette(tableStore.getUiSnap().theme);
 
       // 1. Draw luminous curved targeting beams + flowing energy motes
       for (let i = 0; i < lines.length; i++) {
@@ -209,9 +297,9 @@ export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version
         const cx = (l.x1 + l.x2) * 0.5;
         const cy = (l.y1 + l.y2) * 0.5 - lift;
 
-        const outerColor = l.isStack ? 'rgba(139, 92, 246, 0.28)' : 'rgba(249, 115, 22, 0.28)';
-        const coreColor = l.isStack ? 'rgba(125, 211, 252, 0.92)' : 'rgba(251, 191, 36, 0.92)';
-        const headColor = l.isStack ? '#93c5fd' : '#fbbf24';
+        const outerColor = l.isStack ? pal.stackOuter : pal.boardOuter;
+        const coreColor = l.isStack ? pal.stackCore : pal.boardCore;
+        const headColor = l.isStack ? pal.stackHead : pal.boardHead;
 
         // Outer soft bloom
         ctx.save();
@@ -240,8 +328,13 @@ export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version
           const my = inv * inv * l.y1 + 2 * inv * u * cy + u * u * l.y2;
           ctx.beginPath();
           ctx.arc(mx, my, 3.2, 0, Math.PI * 2);
-          ctx.fillStyle = '#ffffff';
+          ctx.fillStyle = pal.moteFill;
           ctx.fill();
+          if (pal.moteStroke) {
+            ctx.strokeStyle = pal.moteStroke;
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+          }
         }
 
         // Crisp arrowhead aligned to end tangent
@@ -330,14 +423,15 @@ export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version
 
     // React to TableEvents from server or local stress simulation
     const unsubEvents = tableStore.onTableEvents((events: TableEvent[], _view, mySeat) => {
+      const pal = getVfxPalette(tableStore.getUiSnap().theme);
       for (const ev of events) {
         const kind = ev[0];
         if (kind === 'Tapped') {
           const d = ev[1];
           const pos = d.object_id !== undefined ? anchorCenter(`obj:${d.object_id}`) : null;
           if (pos) {
-            spawnShockwave(pos.x, pos.y, d.tapped ? '#38bdf8' : '#5eead4', 44);
-            spawnBurst(pos.x, pos.y, d.tapped ? '#7dd3fc' : '#6ee7b7', 10);
+            spawnShockwave(pos.x, pos.y, d.tapped ? pal.tapWave : pal.untapWave, 44);
+            spawnBurst(pos.x, pos.y, d.tapped ? pal.tapBurst : pal.untapBurst, 10);
           }
           if (d.seat === undefined || d.seat !== mySeat) {
             sfx.tap(Boolean(d.tapped));
@@ -348,8 +442,8 @@ export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version
             anchorCenter(`stack:${d.stack_item_id}`) ??
             (d.object_id !== undefined && d.object_id !== null ? anchorCenter(`obj:${d.object_id}`) : null) ??
             { x: width * 0.5, y: height * 0.44 };
-          spawnShockwave(pos.x, pos.y, '#c084fc', 68);
-          spawnBurst(pos.x, pos.y, '#7dd3fc', 20);
+          spawnShockwave(pos.x, pos.y, pal.castWave, 68);
+          spawnBurst(pos.x, pos.y, pal.castBurst, 20);
           if (d.seat !== mySeat) {
             sfx.cast();
           }
@@ -358,16 +452,16 @@ export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version
           const pos =
             anchorCenter(`stack:${d.stack_item_id}`) ??
             { x: width * 0.5, y: height * 0.44 };
-          spawnShockwave(pos.x, pos.y, '#fcd34d', 62);
-          spawnBurst(pos.x, pos.y, '#fde68a', 16);
+          spawnShockwave(pos.x, pos.y, pal.resolveWave, 62);
+          spawnBurst(pos.x, pos.y, pal.resolveBurst, 16);
           sfx.resolve();
         } else if (kind === 'Stack_countered') {
           const d = ev[1];
           const pos =
             anchorCenter(`stack:${d.stack_item_id}`) ??
             { x: width * 0.5, y: height * 0.44 };
-          spawnShockwave(pos.x, pos.y, '#f87171', 64);
-          spawnBurst(pos.x, pos.y, '#fb7185', 22);
+          spawnShockwave(pos.x, pos.y, pal.counterWave, 64);
+          spawnBurst(pos.x, pos.y, pal.counterBurst, 22);
           sfx.counter();
         } else if (kind === 'Life_changed') {
           const d = ev[1];
@@ -375,7 +469,7 @@ export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version
           if (delta !== 0) {
             const pos = anchorCenter(`player:${d.seat}`);
             if (pos) {
-              spawnBurst(pos.x, pos.y, delta > 0 ? '#6ee7b7' : '#fb7185', 12);
+              spawnBurst(pos.x, pos.y, delta > 0 ? pal.healBurst : pal.dmgBurst, 12);
             }
             sfx.lifeChange(delta);
           }
@@ -383,7 +477,7 @@ export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version
           const prioSeat = ev[1].priority;
           if (mySeat !== null && prioSeat === mySeat) {
             const pos = anchorCenter(`player:${mySeat}`) ?? { x: width * 0.5, y: height * 0.46 };
-            spawnShockwave(pos.x, pos.y, '#34d399', 82);
+            spawnShockwave(pos.x, pos.y, pal.priorityWave, 82);
             sfx.priority();
           }
         } else if (kind === 'Token_created') {
@@ -393,15 +487,15 @@ export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version
             (firstId !== undefined ? anchorCenter(`obj:${firstId}`) : null) ??
             anchorCenter(`player:${d.seat}`);
           if (pos) {
-            spawnBurst(pos.x, pos.y, '#facc15', 16);
+            spawnBurst(pos.x, pos.y, pal.tokenBurst, 16);
           }
         } else if (kind === 'Attackers_declared') {
           const d = ev[1];
           for (const aid of d.attacker_ids ?? []) {
             const pos = anchorCenter(`obj:${aid}`);
             if (pos) {
-              spawnShockwave(pos.x, pos.y, '#f97316', 54);
-              spawnBurst(pos.x, pos.y, '#fb923c', 10);
+              spawnShockwave(pos.x, pos.y, pal.attackWave, 54);
+              spawnBurst(pos.x, pos.y, pal.attackBurst, 10);
             }
           }
           sfx.attack();
@@ -418,11 +512,11 @@ export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version
     });
 
     externalBurstTrigger = (count = 5) => {
+      const pal = getVfxPalette(tableStore.getUiSnap().theme);
       for (let i = 0; i < count; i++) {
         const rx = width * (0.15 + Math.random() * 0.7);
         const ry = height * (0.18 + Math.random() * 0.62);
-        const colors = ['#38bdf8', '#c084fc', '#fbbf24', '#34d399', '#fb7185'];
-        const c = colors[i % colors.length];
+        const c = pal.chaos[i % pal.chaos.length];
         spawnShockwave(rx, ry, c, 70);
         spawnBurst(rx, ry, c, 24);
       }

@@ -12,6 +12,30 @@ import {
   viewerSeat,
 } from '../protocol';
 
+export type AtelierTheme = 'nocturnal' | 'paper';
+
+const THEME_STORAGE_KEY = 'quadrille-table:theme';
+
+function readInitialTheme(): AtelierTheme {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === 'paper' || saved === 'nocturnal') {
+        return saved;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'nocturnal';
+}
+
+function syncDocumentTheme(theme: AtelierTheme): void {
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.dataset.theme = theme;
+  }
+}
+
 export interface HoverState {
   card: CardRef;
   activeFace: number;
@@ -107,6 +131,11 @@ class TableStore {
   private _expandedStacks = new Set<string>();
   private _chatDrawerOpen = true;
   private _stressMode = false;
+  private _theme: AtelierTheme = readInitialTheme();
+
+  constructor() {
+    syncDocumentTheme(this._theme);
+  }
 
   // Snapshot versions per channel for useSyncExternalStore referential stability
   private _viewSnap: {
@@ -129,12 +158,14 @@ class TableStore {
     expandedStacks: ReadonlySet<string>;
     chatDrawerOpen: boolean;
     stressMode: boolean;
+    theme: AtelierTheme;
   } = {
     focusedOpponentSeat: null,
     autoStackIdentical: true,
     expandedStacks: this._expandedStacks,
     chatDrawerOpen: true,
     stressMode: false,
+    theme: this._theme,
   };
 
   private _selectedSnap: ReadonlySet<number> = EMPTY_SET;
@@ -613,6 +644,25 @@ class TableStore {
     this._stressMode = on;
     this._uiSnap = { ...this._uiSnap, stressMode: on };
     this.emit('ui');
+  }
+
+  setTheme(theme: AtelierTheme): void {
+    if (this._theme === theme) return;
+    this._theme = theme;
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+      }
+    } catch {
+      // ignore storage errors
+    }
+    syncDocumentTheme(theme);
+    this._uiSnap = { ...this._uiSnap, theme };
+    this.emit('ui');
+  }
+
+  toggleTheme(): void {
+    this.setTheme(this._theme === 'nocturnal' ? 'paper' : 'nocturnal');
   }
 
   emitSyntheticEvents(events: TableEvent[]): void {

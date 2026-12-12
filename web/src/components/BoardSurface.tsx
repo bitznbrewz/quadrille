@@ -40,6 +40,7 @@ export interface BoardSurfaceProps {
   mySeat: Seat | null;
   imageTier: CardImageTier;
   arrowAnchorScope?: 'main' | 'drawer';
+  hiddenBasicLandIds?: ReadonlySet<number>;
   pendingPickMode: 'none' | 'attach' | 'arrow';
   onCommand: (c: Command) => number;
   onOpenContextMenu: (e: React.MouseEvent, target: ContextMenuTarget) => void;
@@ -90,8 +91,8 @@ function clampSlotPx(pos: Position, metrics: BoardMetrics): { leftPx: number; to
 }
 
 function computeBoardMetrics(width: number, height: number, isSelf: boolean): BoardMetrics {
-  const padX = isSelf ? 10 : 6;
-  const padY = isSelf ? 8 : 5;
+  const padX = isSelf ? 18 : 6;
+  const padY = isSelf ? 14 : 5;
   const innerW = Math.max(120, width - padX * 2);
   const innerH = Math.max(72, height - padY * 2);
 
@@ -118,6 +119,7 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
     mySeat,
     imageTier,
     arrowAnchorScope = 'main',
+    hiddenBasicLandIds,
     pendingPickMode,
     onCommand,
     onOpenContextMenu,
@@ -193,7 +195,12 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
       };
 
       const topLevel = objects
-        .filter((o) => (o.attached_to === null || !byId.has(o.attached_to)) && !hiddenByStack.has(o.id))
+        .filter(
+          (o) =>
+            (o.attached_to === null || !byId.has(o.attached_to)) &&
+            !hiddenByStack.has(o.id) &&
+            !(hiddenBasicLandIds?.has(o.id) ?? false),
+        )
         .sort((a, b) => (a.z_index ?? 0) - (b.z_index ?? 0) || a.id - b.id);
 
       const nodes: RenderNode[] = [];
@@ -236,7 +243,7 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
       }
 
       return nodes;
-    }, [objects, catalog, optimistic, isLegacy, seat, ui.autoStackIdentical, ui.expandedStacks]);
+    }, [objects, catalog, optimistic, isLegacy, seat, ui.autoStackIdentical, ui.expandedStacks, hiddenBasicLandIds]);
 
     const isDropActive = drag?.activeDropZone === `battlefield:${seat}`;
 
@@ -399,6 +406,22 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
         data-pad-y={metrics.padY}
         onPointerDown={handleFeltPointerDown}
       >
+        {/* Subtle 12×4 Quadrille Drafting Coordinates (Self Board) */}
+        {isSelf && (
+          <>
+            <div className="bf-coord-cols" aria-hidden="true">
+              {['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L'].map((col) => (
+                <span key={col}>{col}</span>
+              ))}
+            </div>
+            <div className="bf-lane-labels" aria-hidden="true">
+              <span className="bf-lane-label">L1</span>
+              <span className="bf-lane-label">L2</span>
+              <span className="bf-lane-label">L3</span>
+            </div>
+          </>
+        )}
+
         {/* Subtle lane guides (creatures / artifacts-enchantments / lands) */}
         <div className="bf-lane-guide" style={{ top: '34%' }} />
         <div className="bf-lane-guide lands-guide" style={{ top: '68%' }} />

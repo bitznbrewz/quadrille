@@ -75,7 +75,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     return (
       <div ref={ref} className="ctx-menu" style={{ left: clampedX, top: clampedY }}>
         <div className="ctx-title">Spectator Mode</div>
-        <div style={{ padding: '6px 8px', color: '#93a1b8', fontSize: 12 }}>
+        <div className="modal-muted-note" style={{ padding: '6px 8px' }}>
           Spectators have read-only access.
         </div>
       </div>
