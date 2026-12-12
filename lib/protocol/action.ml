@@ -145,22 +145,6 @@ module Turn_plan_step = struct
       in
       (match exact_matches with
        | index :: _ -> Some (Choose_legal_index { index; mana_constraint })
-       | [] ->
-         (* If no target was specified in the plan, allow casting ONLY when there is a
-            single unambiguous legal target choice for this card_id. *)
-         if Option.is_some target
-         then None
-         else (
-           let cast_matches =
-             List.filter_map indexed ~f:(fun (idx, choice) ->
-               match choice with
-               | Legal_choice.Cast_spell { card_id = cid; _ }
-                 when Ids.Card_instance_id.equal cid card_id ->
-                 Some idx
-               | _ -> None)
-           in
-           match cast_matches with
-           | [ index ] -> Some (Choose_legal_index { index; mana_constraint })
-           | _ -> None))
+       | [] -> None)
   ;;
 end

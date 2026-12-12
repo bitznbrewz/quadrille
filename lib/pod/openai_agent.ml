@@ -39,6 +39,7 @@ module Endpoint_config = struct
         ?(model = "inkling-2-mini")
         ?(thinking_token_budget = 48)
         ?(max_tokens = 384)
+        ?(use_json_object = false)
         ()
     =
     { host
@@ -48,7 +49,7 @@ module Endpoint_config = struct
     ; api_key = None
     ; reasoning_effort = None
     ; thinking_token_budget = Some thinking_token_budget
-    ; use_json_object = false
+    ; use_json_object
     ; temperature = 0.15
     ; talk_temperature = 0.65
     ; max_tokens
@@ -98,6 +99,8 @@ module Telemetry = struct
     then "timeout"
     else if String.is_substring s ~substring:"Null/empty message.content"
     then "empty_content_max_tokens"
+    else if String.is_substring s ~substring:"Out-of-range choice_index"
+    then "out_of_range_choice_index"
     else if String.is_substring s ~substring:"not valid JSON"
             || String.is_substring s ~substring:"Unexpected end of input"
     then "truncated_or_invalid_json"
@@ -588,6 +591,23 @@ let extract_json_from_content raw =
   | _ -> Error "Model output not valid JSON: missing braces"
 ;;
 
+type chat_error =
+  | Transport_or_http_error of
+      { err : string
+      ; latency_ms : float
+      }
+  | Empty_content of
+      { err : string
+      ; latency_ms : float
+      ; finish_reason : string option
+      }
+  | Invalid_json_content of
+      { err : string
+      ; latency_ms : float
+      ; finish_reason : string option
+      ; raw_content : string
+      }
+
 let call_structured_chat
       ~(cfg : Endpoint_config.t)
       ~temperature
@@ -641,13 +661,13 @@ let call_structured_chat
   match res with
   | Error e ->
     Option.iter telemetry ~f:(fun tel -> Telemetry.record_fallback tel ~latency_ms e);
-    Error (e, latency_ms, None)
+    Error (Transport_or_http_error { err = e; latency_ms })
   | Ok resp ->
     let usage = parse_usage resp in
     (match extract_assistant_content resp with
      | Error e ->
        Option.iter telemetry ~f:(fun tel -> Telemetry.record_fallback tel ~latency_ms e);
-       Error (e, latency_ms, usage.finish_reason)
+       Error (Empty_content { err = e; latency_ms; finish_reason = usage.finish_reason })
      | Ok raw_content ->
        (match extract_json_from_content raw_content with
         | Ok json ->
@@ -661,7 +681,14 @@ let call_structured_chat
               ~reasoning_tokens:usage.reasoning_tokens
               ());
           Ok (json, raw_content, usage, latency_ms)
-        | Error e -> Error (e, latency_ms, Some raw_content)))
+        | Error e ->
+          Error
+            (Invalid_json_content
+               { err = e
+               ; latency_ms
+               ; finish_reason = usage.finish_reason
+               ; raw_content
+               })))
 ;;
 
 let find_int_field json field_names =
@@ -897,6 +924,7 @@ let create
     := Option.map !ledger_ref ~f:(fun l ->
          let updated, _changes =
            Table_talk.Social_ledger.reconcile_with_public_log
+             ~active_seat:view.active_seat
              l
              ~self:view.for_seat
              ~current_turn:view.turn
@@ -937,6 +965,39 @@ let create
     ; queued_plan
     }
   in
+  let handle_decision_chat_error ~decision_id ~tier ~view ~prompt ~retry_error = function
+    | Transport_or_http_error { err; latency_ms } ->
+      make_fallback_decision
+        ~err
+        ~latency_ms
+        ~finish_reason:None
+        ~decision_id
+        ~tier
+        ~view
+        ~prompt
+        ~retry_error
+    | Empty_content { err; latency_ms; finish_reason } ->
+      make_fallback_decision
+        ~err
+        ~latency_ms
+        ~finish_reason
+        ~decision_id
+        ~tier
+        ~view
+        ~prompt
+        ~retry_error
+    | Invalid_json_content { err; latency_ms; finish_reason; raw_content = _ } ->
+      Option.iter telemetry ~f:(fun tel -> Telemetry.record_fallback tel ~latency_ms err);
+      make_fallback_decision
+        ~err
+        ~latency_ms
+        ~finish_reason
+        ~decision_id
+        ~tier
+        ~view
+        ~prompt
+        ~retry_error
+  in
   let decide ~decision_id ~tier ~view ~prompt ~retry_error =
     sync_ledger view;
     let cfg = endpoint_for_tier tier in
@@ -967,7 +1028,7 @@ let create
       then (
         Queue.clear priority_thread;
         priority_history_ref := View.Seat_view.Prompt_history.create ());
-      let board_text =
+      let board_text, pending_delta =
         View.Seat_view.to_delta_prompt_text
           ~include_verbatim_talk:false
           ?social_ledger:(social_ledger_str ())
@@ -1011,10 +1072,15 @@ let create
            ~schema_name:"commander_priority_action"
            ~schema:fixed_priority_schema
        with
-       | Error (err, latency_ms, finish_reason) ->
-         make_fallback_decision ~err ~latency_ms ~finish_reason ~decision_id ~tier ~view ~prompt ~retry_error
+       | Error chat_err ->
+         handle_decision_chat_error
+           ~decision_id
+           ~tier
+           ~view
+           ~prompt
+           ~retry_error
+           chat_err
        | Ok (json, raw_content, usage, latency_ms) ->
-         Queue.enqueue priority_thread (user_prompt, raw_content);
          (try
             let open Yojson.Safe.Util in
             let parsed_plan = if allow_plan then parse_turn_plan_json json else [] in
@@ -1036,7 +1102,10 @@ let create
                   [ "choice_index"; "index"; "action_index"; "choice"; "action" ]
               with
               | Some idx ->
-                let idx = if idx < 0 || idx > max_index then 0 else idx in
+                if idx < 0 || idx > max_index
+                then
+                  failwith
+                    (sprintf "Out-of-range choice_index %d (valid 0..%d)" idx max_index);
                 let act =
                   if idx = 0
                   then Action.Pass { standing_yield }
@@ -1064,6 +1133,9 @@ let create
                     | None -> failwith "Missing integer choice_index field")
                  | [] -> failwith "Missing integer choice_index field")
             in
+            (* Commit delta history and enqueue turn ONLY after full parse & validation succeed *)
+            View.Seat_view.Prompt_history.commit !priority_history_ref pending_delta;
+            Queue.enqueue priority_thread (user_prompt, raw_content);
             return (act, llm_meta ~queued_plan usage latency_ms)
           with
           | exn ->
@@ -1105,8 +1177,8 @@ let create
            ~schema_name:"commander_declare_attackers"
            ~schema:(attacks_schema ~eligible_ids ~defender_names)
        with
-       | Error (err, latency_ms, finish_reason) ->
-         make_fallback_decision ~err ~latency_ms ~finish_reason ~decision_id ~tier ~view ~prompt ~retry_error
+       | Error chat_err ->
+         handle_decision_chat_error ~decision_id ~tier ~view ~prompt ~retry_error chat_err
        | Ok (json, _raw, usage, latency_ms) ->
          (try
             let open Yojson.Safe.Util in
@@ -1164,8 +1236,8 @@ let create
            ~schema_name:"commander_declare_blockers"
            ~schema:(blocks_schema ~blocker_ids ~attacker_ids)
        with
-       | Error (err, latency_ms, finish_reason) ->
-         make_fallback_decision ~err ~latency_ms ~finish_reason ~decision_id ~tier ~view ~prompt ~retry_error
+       | Error chat_err ->
+         handle_decision_chat_error ~decision_id ~tier ~view ~prompt ~retry_error chat_err
        | Ok (json, _raw, usage, latency_ms) ->
          (try
             let open Yojson.Safe.Util in
@@ -1227,8 +1299,8 @@ let create
            ~schema_name:"commander_choose_options"
            ~schema:(choose_options_schema ~max_idx)
        with
-       | Error (err, latency_ms, finish_reason) ->
-         make_fallback_decision ~err ~latency_ms ~finish_reason ~decision_id ~tier ~view ~prompt ~retry_error
+       | Error chat_err ->
+         handle_decision_chat_error ~decision_id ~tier ~view ~prompt ~retry_error chat_err
        | Ok (json, _raw, usage, latency_ms) ->
          (try
             let open Yojson.Safe.Util in
@@ -1322,9 +1394,9 @@ let create
         ~schema_name:"commander_table_talk"
         ~schema:talk_schema
     with
-    | Error (_err, latency_ms, Some raw_partial) ->
+    | Error (Invalid_json_content { err; latency_ms; finish_reason = _; raw_content }) ->
       (* Salvage partial talk JSON if [speak] and [text] completed before max_tokens *)
-      (match salvage_talk_json raw_partial with
+      (match salvage_talk_json raw_content with
        | Some (false, _, _) ->
          Option.iter telemetry ~f:(fun tel ->
            Telemetry.record_ok
@@ -1356,10 +1428,11 @@ let create
          in
          return ({ Seat_agent.Speak_result.submission; intent } : Seat_agent.Speak_result.t)
        | None ->
-         Option.iter telemetry ~f:(fun tel ->
-           Telemetry.record_fallback tel ~latency_ms "truncated_or_invalid_json");
+         Option.iter telemetry ~f:(fun tel -> Telemetry.record_fallback tel ~latency_ms err);
          fallback.speak ~window_id ~trigger ~view ~max_chars)
-    | Error _ -> fallback.speak ~window_id ~trigger ~view ~max_chars
+    | Error (Transport_or_http_error _ | Empty_content _) ->
+      (* Telemetry already recorded once by [call_structured_chat] *)
+      fallback.speak ~window_id ~trigger ~view ~max_chars
     | Ok (json, _raw, _usage, latency_ms) ->
       (try
          let open Yojson.Safe.Util in

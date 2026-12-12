@@ -24,9 +24,9 @@ module Decision_source = struct
   type t =
     | Llm
     | Heuristic
-    | Planned_batch
     | Fallback_after_error of string
     | Timeout_fallback
+    | Planned_batch
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
@@ -124,17 +124,17 @@ module Payload = struct
         { utterance : Table_talk.Public_utterance.t
         ; private_plan_audit : string option
         }
+    | Player_eliminated of
+        { seat : Seat.t
+        ; reason : Elimination_reason.t
+        }
+    | Game_ended of { outcome : Game_outcome.t }
     | Deal_agreed of { deal : Table_talk.Deal_entry.t }
     | Deal_status_changed of
         { deal : Table_talk.Deal_entry.t
         ; culprit : Seat.t option
         ; reason : string
         }
-    | Player_eliminated of
-        { seat : Seat.t
-        ; reason : Elimination_reason.t
-        }
-    | Game_ended of { outcome : Game_outcome.t }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
@@ -313,4 +313,130 @@ let to_transcript_line ~reveal_private t =
          "%s === GAME OVER: %s ==="
          prefix
          (Sexp.to_string (Game_outcome.sexp_of_t outcome)))
+;;
+
+let seat_of_prefix s =
+  if String.is_prefix s ~prefix:"Seat_0"
+  then Some Seat.Seat_0
+  else if String.is_prefix s ~prefix:"Seat_1"
+  then Some Seat.Seat_1
+  else if String.is_prefix s ~prefix:"Seat_2"
+  then Some Seat.Seat_2
+  else if String.is_prefix s ~prefix:"Seat_3"
+  then Some Seat.Seat_3
+  else None
+;;
+
+let extract_public_deeds_since ~after_seq (events : t list) =
+  let max_seq = ref after_seq in
+  let current_attacker = ref None in
+  let in_combat_damage = ref false in
+  let stack_casters = Ids.Stack_item_id.Table.create () in
+  let pending_pre_resolve_destroys : (int * Seat.t * string) list ref = ref [] in
+  let last_burn_resolve : (Seat.t * string * int) option ref = ref None in
+  let deeds_rev = ref [] in
+  let emit_if_new seq (deed : Table_talk.Public_deed.t) =
+    if seq > after_seq then deeds_rev := deed :: !deeds_rev
+  in
+  List.iter events ~f:(fun ev ->
+    let seq = Ids.Event_seq.to_int ev.seq in
+    if seq > !max_seq then max_seq := seq;
+    match ev.payload with
+    | Turn_started _ ->
+      current_attacker := None;
+      in_combat_damage := false;
+      pending_pre_resolve_destroys := [];
+      last_burn_resolve := None
+    | Phase_changed { phase; _ } ->
+      pending_pre_resolve_destroys := [];
+      last_burn_resolve := None;
+      in_combat_damage := Phase.equal phase Combat_damage;
+      if not !in_combat_damage
+      then (
+        match phase with
+        | Declare_attackers | Declare_blockers -> ()
+        | _ -> current_attacker := None)
+    | Combat_declared { attacker_seat; _ } ->
+      current_attacker := Some attacker_seat;
+      pending_pre_resolve_destroys := [];
+      last_burn_resolve := None
+    | Life_changed { seat = victim; old_life; new_life; reason } ->
+      if new_life < old_life
+         && (String.is_prefix reason ~prefix:"combat ("
+             || String.is_prefix reason ~prefix:"trample (")
+      then (
+        match !current_attacker with
+        | Some attacker when not (Seat.equal attacker victim) ->
+          emit_if_new
+            seq
+            (Combat_damage { seq; attacker; victim; amount = old_life - new_life })
+        | _ -> ())
+    | Combat_damage_dealt _ ->
+      current_attacker := None;
+      in_combat_damage := false;
+      pending_pre_resolve_destroys := [];
+      last_burn_resolve := None
+    | Spell_cast { seat; stack_id; _ } ->
+      Hashtbl.set stack_casters ~key:stack_id ~data:seat;
+      pending_pre_resolve_destroys := [];
+      last_burn_resolve := None
+    | Stack_countered { stack_id; card_name; countered_by } ->
+      pending_pre_resolve_destroys := [];
+      last_burn_resolve := None;
+      (match Hashtbl.find stack_casters stack_id with
+       | Some victim when not (Seat.equal countered_by victim) ->
+         emit_if_new
+           seq
+           (Countered_spell { seq; actor = countered_by; victim; card_name })
+       | _ -> ())
+    | Permanent_destroyed { owner; card_name; _ } ->
+      (match !last_burn_resolve with
+       | Some (actor, spell_name, burn_seq) when seq - burn_seq <= 5 ->
+         if not (Seat.equal actor owner)
+         then
+           emit_if_new
+             seq
+             (Destroyed_permanent { seq; actor; victim = owner; card_name; spell_name })
+       | _ ->
+         if not !in_combat_damage
+         then pending_pre_resolve_destroys := (seq, owner, card_name) :: !pending_pre_resolve_destroys)
+    | Stack_resolved { controller = actor; card_name = spell_name; effect_summary; _ } ->
+      last_burn_resolve := None;
+      if String.is_substring effect_summary ~substring:"Destroyed "
+         || String.is_substring effect_summary ~substring:"destroyed "
+      then
+        List.iter (List.rev !pending_pre_resolve_destroys) ~f:(fun (dseq, victim, card_name) ->
+          if seq - dseq <= 20 && not (Seat.equal actor victim)
+          then
+            emit_if_new
+              seq
+              (Destroyed_permanent { seq; actor; victim; card_name; spell_name }));
+      pending_pre_resolve_destroys := [];
+      if String.is_prefix effect_summary ~prefix:"Dealt "
+      then (
+        let after = String.drop_prefix effect_summary 6 in
+        match String.substr_index after ~pattern:" damage to " with
+        | Some idx ->
+          let amt_s = String.prefix after idx |> String.strip in
+          let tgt_s = String.drop_prefix after (idx + 11) |> String.strip in
+          (match Int.of_string_opt amt_s, seat_of_prefix tgt_s with
+           | Some amount, Some victim when not (Seat.equal actor victim) ->
+             emit_if_new seq (Spell_damage { seq; actor; victim; amount; spell_name })
+           | Some _, None -> last_burn_resolve := Some (actor, spell_name, seq)
+           | _ -> ())
+        | None -> ())
+      else if String.is_prefix effect_summary ~prefix:"Entered battlefield and dealt "
+      then (
+        let after = String.drop_prefix effect_summary 30 in
+        match String.substr_index after ~pattern:" to each opponent" with
+        | Some idx ->
+          let amt_s = String.prefix after idx |> String.strip in
+          (match Int.of_string_opt amt_s with
+           | Some amount ->
+             List.iter (Seat.opponents actor) ~f:(fun victim ->
+               emit_if_new seq (Spell_damage { seq; actor; victim; amount; spell_name }))
+           | None -> ())
+        | None -> ())
+    | _ -> ());
+  !max_seq, List.rev !deeds_rev
 ;;

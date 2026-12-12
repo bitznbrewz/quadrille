@@ -17,7 +17,16 @@ let load_decks = function
   | Some path -> Deck.load_pod_json path
 ;;
 
-let make_pod_agents ~spark_host ~spark_port ~model ~thinking_t1 ~thinking_t2 ~telemetry () =
+let make_pod_agents
+      ~spark_host
+      ~spark_port
+      ~model
+      ~thinking_t1
+      ~thinking_t2
+      ~use_json_object
+      ~telemetry
+      ()
+  =
   List.map default_personas ~f:(fun (seat, persona) ->
     let agent =
       match spark_host with
@@ -30,6 +39,7 @@ let make_pod_agents ~spark_host ~spark_port ~model ~thinking_t1 ~thinking_t2 ~te
             ~model
             ~thinking_token_budget:thinking_t1
             ~max_tokens:(thinking_t1 + 320)
+            ~use_json_object
             ()
         in
         let tier_2 =
@@ -39,6 +49,7 @@ let make_pod_agents ~spark_host ~spark_port ~model ~thinking_t1 ~thinking_t2 ~te
             ~model
             ~thinking_token_budget:thinking_t2
             ~max_tokens:(thinking_t2 + 384)
+            ~use_json_object
             ()
         in
         Openai_agent.create ~persona ~tier_1 ~tier_2 ?telemetry ()
@@ -100,6 +111,11 @@ let sim_command =
          "-thinking-t2"
          (optional_with_default 128 int)
          ~doc:"INT Flare thinking_token_budget for Tier-2 strategic/talk plays (default: 128)"
+     and use_json_object =
+       flag
+         "-use-json-object"
+         no_arg
+         ~doc:" fall back to unconstrained json_object mode instead of strict json_schema"
      and print_transcript =
        flag "-transcript" no_arg ~doc:" print human-readable transcript of game #1"
      and reveal_private =
@@ -135,6 +151,7 @@ let sim_command =
              ~model
              ~thinking_t1
              ~thinking_t2
+             ~use_json_object
              ~telemetry
          in
          let decision_timeout =
@@ -286,6 +303,11 @@ let agent_command =
          ~doc:"PORT Flare HTTP port (default: 8000)"
      and model =
        flag "-model" (optional_with_default "inkling-2-mini" string) ~doc:"NAME model ID"
+     and use_json_object =
+       flag
+         "-use-json-object"
+         no_arg
+         ~doc:" fall back to unconstrained json_object mode instead of strict json_schema"
      in
      fun () ->
        let persona =
@@ -302,6 +324,7 @@ let agent_command =
                ~host:sh
                ~port:spark_port
                ~model
+               ~use_json_object
                ()
            in
            Openai_agent.create ~persona ~tier_1 ()

@@ -58,45 +58,36 @@ module Seat_view : sig
     }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 
-  (** Append-only per-seat prefix memory for KV-cache stability:
-      - Insertion-ordered card oracle glossary (never re-sorts or drops seen cards)
-      - Strictly append-only public action log (never slides/shifts old lines out) *)
+  (** Transactional per-seat delta tracker for multi-turn KV-cached conversations:
+      tracks which non-land oracle cards and public action log sequence numbers
+      have already been delivered in committed turns. *)
   module Prompt_history : sig
-    type view := t
     type t
 
+    module Pending_delta : sig
+      type t
+    end
+
     val create : unit -> t
-    val observe : t -> view -> unit
-    val observe_delta : t -> view -> (string * string) list * string list
-    val glossary_count : t -> int
-    val log_count : t -> int
+    val commit : t -> Pending_delta.t -> unit
   end
 
-  (** Split view into [(append_only_prefix, volatile_board)] so callers can maximize
-      LLM prefix KV-cache reuse while keeping volatile turn/hand/ledger state at the tail. *)
-  val to_prompt_parts
-    :  ?include_verbatim_talk:bool
-    -> ?social_ledger:string
-    -> ?history:Prompt_history.t
-    -> t
-    -> string * string
-
-  (** Delta prompt for multi-turn KV-cached conversations: emits only newly seen
-      glossary cards and newly arrived public log lines, plus the compact volatile board. *)
+  (** Build a delta prompt for multi-turn KV-cached conversations WITHOUT mutating
+      [history]. Call [Prompt_history.commit history delta] only after the LLM call
+      succeeds so failed calls never permanently drop glossary or action-log deltas. *)
   val to_delta_prompt_text
     :  ?include_verbatim_talk:bool
     -> ?social_ledger:string
     -> history:Prompt_history.t
     -> t
-    -> string
+    -> string * Prompt_history.Pending_delta.t
 
-  (** Stable-to-volatile board snapshot optimized for compact prompts & KV reuse:
-      append-only non-land glossary, append-only public action deeds, volatile social
-      ledger summary, collapsed land mana counts, stack targets, and private hand. *)
+  (** Stable-to-volatile board snapshot optimized for compact prompts:
+      non-land glossary, recent public action deeds, optional social ledger summary,
+      collapsed land mana counts, stack targets, and private hand. *)
   val to_prompt_text
     :  ?include_verbatim_talk:bool
     -> ?social_ledger:string
-    -> ?history:Prompt_history.t
     -> t
     -> string
 end

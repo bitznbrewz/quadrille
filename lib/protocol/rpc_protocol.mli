@@ -36,7 +36,8 @@ module Server_message : sig
         { game_id : Ids.Game_id.t
         ; outcome : Event.Game_outcome.t
         }
-  [@@deriving sexp, bin_io, compare, equal, yojson]
+    | Deal_agreed of { deal : Table_talk.Deal_entry.t }
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
 module Client_message : sig
@@ -54,7 +55,12 @@ module Client_message : sig
         ; submission : Table_talk.Submission.t
         }
     | Lookup_rules of { query : string }
-  [@@deriving sexp, bin_io, compare, equal, yojson]
+    | Speech_response_with_intent of
+        { window_id : Ids.Talk_window_id.t
+        ; submission : Table_talk.Submission.t
+        ; intent : Table_talk.Deal_intent.t option
+        }
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
 module Rules_hit : sig
@@ -63,10 +69,13 @@ module Rules_hit : sig
     ; title : string
     ; text : string
     }
-  [@@deriving sexp, bin_io, compare, equal, yojson]
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
-(** Jane Street [Async_rpc] typed RPC definitions (Bin_prot wire format). *)
+(** Jane Street [Async_rpc] typed RPC definitions (Bin_prot wire format).
+    [join_seat_rpc] and [submit_speech_rpc] are v2 (carry [Trigger.Deal_reply],
+    [Server_message.Deal_agreed], and structured [Table_talk.Deal_intent.t option])
+    so older v1 clients fail cleanly with an RPC version error. *)
 val join_seat_rpc
   : ( Seat.t option * string
     , Server_message.t
@@ -79,7 +88,7 @@ val submit_action_rpc
       Rpc.Rpc.t
 
 val submit_speech_rpc
-  : ( Seat.t * Ids.Talk_window_id.t * Table_talk.Submission.t
+  : ( Seat.t * Ids.Talk_window_id.t * Table_talk.Submission.t * Table_talk.Deal_intent.t option
     , (unit, string) Result.t )
       Rpc.Rpc.t
 

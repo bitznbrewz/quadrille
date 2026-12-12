@@ -282,6 +282,7 @@ let create ?name ~persona () : Seat_agent.t =
     := Option.map !ledger_ref ~f:(fun l ->
          let updated, _changes =
            Table_talk.Social_ledger.reconcile_with_public_log
+             ~active_seat:view.active_seat
              l
              ~self:view.for_seat
              ~current_turn:view.turn
@@ -331,7 +332,11 @@ let create ?name ~persona () : Seat_agent.t =
         if Float.(trust >= 0.35) && not is_top_threat
         then
           ( Table_talk.Submission.Speak
-              { text = sprintf "Deal, %s—I'll hold up my end this cycle." (Seat.to_string proposer)
+              { text =
+                  sprintf
+                    "Deal on T%d, %s—I'll hold up my end this cycle."
+                    view.turn
+                    (Seat.to_string proposer)
               ; private_plan = Some "Accepting non-binding truce while focusing on table leader."
               }
           , Some (Table_talk.Deal_intent.Accept { proposer }) )

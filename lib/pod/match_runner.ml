@@ -138,6 +138,7 @@ let event_interrupts_plan ~(plan_seat : Seat.t) (ev : Event.t) =
   | Permanent_destroyed { owner; _ } -> Seat.equal owner plan_seat
   | Player_eliminated _ -> true
   | Talk_spoken { utterance; _ } -> not (Seat.equal utterance.speaker plan_seat)
+  | Card_drawn { seat; _ } -> Seat.equal seat plan_seat
   | Phase_changed _ | Turn_started _ -> true
   | _ -> false
 ;;
@@ -198,22 +199,36 @@ module Make (E : Engine_intf.S) = struct
                   (Event.to_transcript_line ~reveal_private:true ev)
                   ~f:(fun line -> printf "%s\n%!" line)))
           in
+          let current_max_event_seq () =
+            match List.last (E.events engine) with
+            | Some ev -> Ids.Event_seq.to_int ev.seq
+            | None -> 0
+          in
           let reconcile_table_deals () =
-            if not (List.is_empty !table_deal_ledger.active_deals)
-            then (
-              let view = E.project_for_seat engine Seat_0 in
-              let updated, changes =
-                Table_talk.Social_ledger.reconcile_with_public_log
-                  !table_deal_ledger
-                  ~self:Seat_0
-                  ~current_turn:view.turn
-                  ~recent_public_log:view.recent_public_log
-              in
-              table_deal_ledger := updated;
-              List.iter changes ~f:(fun (deal, culprit, reason) ->
-                E.record_audit_event
-                  engine
-                  (Deal_status_changed { deal; culprit; reason })))
+            let all_events = E.events engine in
+            let max_seq, deeds =
+              Event.extract_public_deeds_since
+                ~after_seq:!table_deal_ledger.last_reconciled_seq
+                all_events
+            in
+            let current_turn =
+              match List.last all_events with
+              | Some ev -> ev.turn
+              | None -> 1
+            in
+            let updated, changes =
+              Table_talk.Social_ledger.reconcile_with_deeds
+                !table_deal_ledger
+                ~self:Seat_0
+                ~current_turn
+                ~max_seq
+                ~deeds
+            in
+            table_deal_ledger := updated;
+            List.iter changes ~f:(fun (deal, culprit, reason) ->
+              E.record_audit_event
+                engine
+                (Deal_status_changed { deal; culprit; reason }))
           in
           let broadcast_deal (deal : Table_talk.Deal_entry.t) =
             let already_active =
@@ -227,12 +242,25 @@ module Make (E : Engine_intf.S) = struct
             in
             if not already_active
             then (
-              table_deal_ledger
-              := Table_talk.Social_ledger.record_deal !table_deal_ledger deal;
-              E.record_audit_event engine (Deal_agreed { deal });
+              let stamped_deal = { deal with created_seq = current_max_event_seq () } in
+              let updated_ledger, evicted =
+                Table_talk.Social_ledger.record_deal_with_evicted
+                  !table_deal_ledger
+                  stamped_deal
+              in
+              table_deal_ledger := updated_ledger;
+              List.iter evicted ~f:(fun ev_deal ->
+                E.record_audit_event
+                  engine
+                  (Deal_status_changed
+                     { deal = ev_deal
+                     ; culprit = None
+                     ; reason = "Evicted by active-deal cap"
+                     }));
+              E.record_audit_event engine (Deal_agreed { deal = stamped_deal });
               List.iter Seat.all ~f:(fun s ->
                 let (agent : Seat_agent.t) = Map.find_exn agent_map s in
-                agent.on_deal_agreed ~deal))
+                agent.on_deal_agreed ~deal:stamped_deal))
           in
           let is_seat_alive view seat =
             List.exists view.View.Seat_view.players ~f:(fun p ->
@@ -254,25 +282,31 @@ module Make (E : Engine_intf.S) = struct
             in
             view, res
           in
-          let record_speaker_and_intent seat trigger (view : View.Seat_view.t) (res : Seat_agent.Speak_result.t) =
+          let record_speaker_and_intent
+                seat
+                trigger
+                (_view : View.Seat_view.t)
+                (res : Seat_agent.Speak_result.t)
+            =
             let sanitized = Table_talk.Submission.sanitize ~max_chars:180 res.submission in
-            let is_echo =
-              match sanitized with
-              | Silent -> false
-              | Speak { text; _ } ->
-                Table_talk.Submission.is_echo ~recent:view.recent_talk ~candidate:text
-            in
+            (* Measure ground-truth engine publication count instead of checking a stale
+               pre-reply view snapshot (eliminates parallel-responder echo race). *)
+            let utterances_before = (E.stats engine).utterances_spoken in
             E.record_speech engine seat trigger sanitized;
+            let published = (E.stats engine).utterances_spoken > utterances_before in
             match sanitized with
             | Silent -> None
-            | Speak _ when is_echo -> None
             | Speak { text; _ } ->
-              let intent =
-                match res.intent with
-                | Some i -> i
-                | None -> Table_talk.Deal_intent.infer_from_text ~speaker:seat ~trigger ~text
-              in
-              Some (text, intent)
+              (* Echo filtering suppresses repetitive public prose, NEVER a structured
+                 protocol move (Accept / Decline / Propose / Counteroffer). *)
+              (match res.intent with
+               | Some ((Accept _ | Decline _ | Propose _ | Counteroffer _) as structured) ->
+                 Some (text, structured)
+               | Some Banter -> if published then Some (text, Banter) else None
+               | None ->
+                 if published
+                 then Some (text, Table_talk.Deal_intent.infer_from_text ~speaker:seat ~trigger ~text)
+                 else None)
           in
           let make_deal_entry ~proposer ~counterparty ~kind ~summary ~duration_turns ~turn =
             let dur = Int.clamp_exn duration_turns ~min:1 ~max:3 in
@@ -283,6 +317,7 @@ module Make (E : Engine_intf.S) = struct
              ; turn_made = turn
              ; expires_turn = turn + dur
              ; status = Active
+             ; created_seq = current_max_event_seq ()
              }
              : Table_talk.Deal_entry.t)
           in

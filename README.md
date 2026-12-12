@@ -38,11 +38,18 @@ opam exec --switch=oxcaml -- dune exec quadrille -- --help
 opam exec --switch=oxcaml -- dune exec quadrille -- pod sim -n 20 -concurrency 4
 
 # Run a live 4-player Commander game with local LLM pilots (e.g., Sparky Flare)
+# Defaults: strict json_schema mode, -thinking-t1 48, -thinking-t2 128 (pass -use-json-object to opt out)
 opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
   -n 1 -seed 2026 -max-turns 14 \
   -pod-file data/playgroup_pod.json \
   -spark-host 192.168.1.179 -spark-port 8000 -model inkling-2-mini \
   -live -save-replay game.replay.sexp
+
+# Run 4 concurrent pods in parallel against Sparky Flare (max_concurrency: 16)
+opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
+  -n 4 -concurrency 4 -seed 2026 -max-turns 14 \
+  -pod-file data/playgroup_pod.json \
+  -spark-host 192.168.1.179 -spark-port 8000 -model inkling-2-mini
 
 # Replay a saved deterministic Sexp event log (with hidden draws & private bluff plans revealed)
 opam exec --switch=oxcaml -- dune exec quadrille -- pod replay game.replay.sexp -reveal-private

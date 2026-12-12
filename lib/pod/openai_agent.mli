@@ -21,13 +21,16 @@ module Endpoint_config : sig
   val rtx_spark_default : host:string -> ?port:int -> ?model:string -> unit -> t
 
   (** Preset targeting NVIDIA Flare v0.7.3 on Sparky ([192.168.1.179:8000],
-      model [inkling-2-mini], [json_object] mode + explicit [thinking_token_budget]). *)
+      model [inkling-2-mini], strict [json_schema] mode by default + explicit
+      [thinking_token_budget]; pass [~use_json_object:true] to fall back to
+      unconstrained [json_object] mode). *)
   val sparky_flare_default
     :  ?host:string
     -> ?port:int
     -> ?model:string
     -> ?thinking_token_budget:int
     -> ?max_tokens:int
+    -> ?use_json_object:bool
     -> unit
     -> t
 end

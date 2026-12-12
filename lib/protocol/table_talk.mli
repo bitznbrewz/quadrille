@@ -85,7 +85,10 @@ module Deal_intent : sig
         }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 
-  (** Fallback classifier for text-only agents that do not emit structured JSON intent. *)
+  (** Conservative fallback classifier for text-only agents that do not emit
+      structured JSON/RPC intent. Never invents proposals or counteroffers from
+      free text; only classifies unambiguous non-negated acceptances or declines
+      on [Deal_reply] triggers, defaulting to [Banter] otherwise. *)
   val infer_from_text
     :  speaker:Seat.t
     -> trigger:Trigger.t
@@ -111,8 +114,45 @@ module Deal_entry : sig
     ; turn_made : int
     ; expires_turn : int
     ; status : Deal_status.t
+    ; created_seq : int
     }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+end
+
+(** Structured public deed extracted either from authoritative [Event.t list]
+    or hardened [recent_public_log] parsing. *)
+module Public_deed : sig
+  type t =
+    | Combat_damage of
+        { seq : int
+        ; attacker : Seat.t
+        ; victim : Seat.t
+        ; amount : int
+        }
+    | Destroyed_permanent of
+        { seq : int
+        ; actor : Seat.t
+        ; victim : Seat.t
+        ; card_name : string
+        ; spell_name : string
+        }
+    | Countered_spell of
+        { seq : int
+        ; actor : Seat.t
+        ; victim : Seat.t
+        ; card_name : string
+        }
+    | Spell_damage of
+        { seq : int
+        ; actor : Seat.t
+        ; victim : Seat.t
+        ; amount : int
+        ; spell_name : string
+        }
+  [@@deriving sexp, compare, equal]
+
+  val seq : t -> int
+  val actor_victim_desc : t -> Seat.t * Seat.t * string
 end
 
 (** Private per-seat social/reputation ledger (never shared across seats). *)
@@ -131,13 +171,29 @@ module Social_ledger : sig
   val adjust_trust : t -> Seat.t -> delta:float -> t
   val add_grudge : t -> Seat.t -> reason:string -> t
   val record_deal : t -> Deal_entry.t -> t
+
+  (** Like [record_deal], also returning any older active deal evicted by the cap
+      (marked [Expired]) so the runner can emit a resolution audit event. *)
+  val record_deal_with_evicted : t -> Deal_entry.t -> t * Deal_entry.t list
+
   val trust_of : t -> Seat.t -> float
 
-  (** Reconcile active non-binding commitments against actual [recent_public_log] deeds
-      and turn expiration. Returns the updated ledger plus any newly Honored, Broken,
-      or Expired deals with optional culprit seat and explanation. *)
-  val reconcile_with_public_log
+  (** Reconcile active non-binding commitments against structured public deeds
+      (ignoring any deed with [seq <= deal.created_seq]) and turn expiration. *)
+  val reconcile_with_deeds
     :  t
+    -> self:Seat.t
+    -> current_turn:int
+    -> max_seq:int
+    -> deeds:Public_deed.t list
+    -> t * (Deal_entry.t * Seat.t option * string) list
+
+  (** Reconcile active non-binding commitments against [recent_public_log] deeds
+      and turn expiration. Optional [active_seat] allows combat attribution even if
+      a wide combat pushes the ["attacked with"] line out of the 20-line window. *)
+  val reconcile_with_public_log
+    :  ?active_seat:Seat.t
+    -> t
     -> self:Seat.t
     -> current_turn:int
     -> recent_public_log:string list

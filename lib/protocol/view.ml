@@ -61,18 +61,17 @@ module Seat_view = struct
 
     type t =
       { seen_cards : String.Hash_set.t
-      ; glossary_entries : (string * string) Queue.t
-      ; log_lines : string Queue.t
       ; mutable last_log_seq : int
       }
 
-    let create () =
-      { seen_cards = String.Hash_set.create ()
-      ; glossary_entries = Queue.create ()
-      ; log_lines = Queue.create ()
-      ; last_log_seq = 0
-      }
-    ;;
+    module Pending_delta = struct
+      type t =
+        { new_card_names : string list
+        ; new_last_log_seq : int
+        }
+    end
+
+    let create () = { seen_cards = String.Hash_set.create (); last_log_seq = 0 }
 
     let parse_seq line =
       if not (String.is_prefix line ~prefix:"[T")
@@ -87,15 +86,18 @@ module Seat_view = struct
            | None -> None))
     ;;
 
-    let observe_delta t (view : view) =
+    (** Pure inspection: computes unseen glossary cards and unseen log lines
+        WITHOUT mutating [t]. *)
+    let peek_delta t (view : view) =
+      let newly_seen = String.Hash_set.create () in
       let new_cards_rev = ref [] in
       let record_oracle (o : Card.Oracle_card.t) =
         if (not (Card.Oracle_card.is_land o))
            && (not (String.is_empty (String.strip o.oracle_text)))
-           && not (Hash_set.mem t.seen_cards o.name)
+           && (not (Hash_set.mem t.seen_cards o.name))
+           && not (Hash_set.mem newly_seen o.name)
         then (
-          Hash_set.add t.seen_cards o.name;
-          Queue.enqueue t.glossary_entries (o.name, o.oracle_text);
+          Hash_set.add newly_seen o.name;
           new_cards_rev := (o.name, o.oracle_text) :: !new_cards_rev)
       in
       (* Deterministic order: commanders (Seat_0..Seat_3) first, then battlefield, then hand *)
@@ -103,28 +105,28 @@ module Seat_view = struct
         List.iter p.command_zone ~f:(fun c -> record_oracle c.oracle));
       List.iter (List.rev view.battlefield) ~f:(fun p -> record_oracle p.oracle);
       List.iter (List.rev view.my_hand) ~f:(fun c -> record_oracle c.oracle);
-      (* Strictly append-only public action log (bounded only at a very high ceiling) *)
       let new_logs_rev = ref [] in
+      let next_seq = ref t.last_log_seq in
       List.iter view.recent_public_log ~f:(fun line ->
         match parse_seq line with
         | Some seq ->
-          if seq > t.last_log_seq
+          if seq > !next_seq
           then (
-            t.last_log_seq <- seq;
-            if Queue.length t.log_lines < 160 then Queue.enqueue t.log_lines line;
+            next_seq := seq;
             new_logs_rev := line :: !new_logs_rev)
-        | None ->
-          if Queue.length t.log_lines < 160 then Queue.enqueue t.log_lines line;
-          new_logs_rev := line :: !new_logs_rev);
-      List.rev !new_cards_rev, List.rev !new_logs_rev
+        | None -> new_logs_rev := line :: !new_logs_rev);
+      let new_cards = List.rev !new_cards_rev in
+      let pending : Pending_delta.t =
+        { new_card_names = List.map new_cards ~f:fst; new_last_log_seq = !next_seq }
+      in
+      new_cards, List.rev !new_logs_rev, pending
     ;;
 
-    let observe t (view : view) =
-      ignore (observe_delta t view : (string * string) list * string list)
+    let commit t (delta : Pending_delta.t) =
+      List.iter delta.new_card_names ~f:(Hash_set.add t.seen_cards);
+      if delta.new_last_log_seq > t.last_log_seq
+      then t.last_log_seq <- delta.new_last_log_seq
     ;;
-
-    let glossary_count t = Queue.length t.glossary_entries
-    let log_count t = Queue.length t.log_lines
   end
 
   let target_to_string = function
@@ -134,44 +136,7 @@ module Seat_view = struct
     | Some (Stack_item id) -> sprintf " -> %s" (Ids.Stack_item_id.to_string id)
   ;;
 
-  let to_prompt_parts ?(include_verbatim_talk = false) ?social_ledger ?history t =
-    let stable_buf = Buffer.create 1024 in
-    let add_stable fmt = ksprintf (fun s -> Buffer.add_string stable_buf s) fmt in
-    (* 1. Append-only card oracle glossary (never re-sorted when history is supplied) *)
-    let glossary =
-      match history with
-      | Some h ->
-        Prompt_history.observe h t;
-        Queue.to_list h.glossary_entries
-      | None ->
-        let seen_nonlands = String.Table.create () in
-        let record_oracle (o : Card.Oracle_card.t) =
-          if (not (Card.Oracle_card.is_land o))
-             && not (String.is_empty (String.strip o.oracle_text))
-          then Hashtbl.set seen_nonlands ~key:o.name ~data:o.oracle_text
-        in
-        List.iter t.players ~f:(fun p ->
-          List.iter p.command_zone ~f:(fun c -> record_oracle c.oracle));
-        List.iter t.battlefield ~f:(fun p -> record_oracle p.oracle);
-        List.iter t.my_hand ~f:(fun c -> record_oracle c.oracle);
-        Hashtbl.to_alist seen_nonlands
-        |> List.sort ~compare:(fun (a, _) (b, _) -> String.compare a b)
-    in
-    if not (List.is_empty glossary)
-    then (
-      add_stable "CARD ORACLE GLOSSARY:\n";
-      List.iter glossary ~f:(fun (name, text) -> add_stable "  %s: %s\n" name text));
-    (* 2. Append-only public deed log (strictly grows at tail when history is supplied) *)
-    let log_lines =
-      match history with
-      | Some h -> Queue.to_list h.log_lines
-      | None -> List.take (List.rev t.recent_public_log) 10 |> List.rev
-    in
-    if not (List.is_empty log_lines)
-    then (
-      add_stable "RECENT PUBLIC ACTIONS:\n";
-      List.iter log_lines ~f:(fun line -> add_stable "  %s\n" line));
-    (* 3. Volatile suffix: social ledger, verbatim talk claims, board, stack, hand *)
+  let render_volatile_board ?(include_verbatim_talk = false) ?social_ledger t =
     let vol_buf = Buffer.create 1024 in
     let add fmt = ksprintf (fun s -> Buffer.add_string vol_buf s) fmt in
     Option.iter social_ledger ~f:(fun s -> add "YOUR SOCIAL LEDGER: %s\n" s);
@@ -217,7 +182,6 @@ module Seat_view = struct
         (p.commander_casts * 2)
         cz
         (if String.is_empty cmd_dmg then "" else sprintf " | CmdDmg=[%s]" cmd_dmg));
-    (* Compact battlefield: lands collapsed per seat, nonlands listed concisely *)
     add "BATTLEFIELD:\n";
     List.iter t.players ~f:(fun p ->
       let perms =
@@ -300,21 +264,42 @@ module Seat_view = struct
           (Seat.to_string owner)
           (Ids.Card_instance_id.to_string c.instance_id)
           c.oracle.name));
-    Buffer.contents stable_buf, Buffer.contents vol_buf
+    Buffer.contents vol_buf
   ;;
 
-  let to_prompt_text ?include_verbatim_talk ?social_ledger ?history t =
-    let stable, volatile =
-      to_prompt_parts ?include_verbatim_talk ?social_ledger ?history t
+  let to_prompt_text ?(include_verbatim_talk = false) ?social_ledger t =
+    let stable_buf = Buffer.create 1024 in
+    let add_stable fmt = ksprintf (fun s -> Buffer.add_string stable_buf s) fmt in
+    let seen_nonlands = String.Table.create () in
+    let record_oracle (o : Card.Oracle_card.t) =
+      if (not (Card.Oracle_card.is_land o))
+         && not (String.is_empty (String.strip o.oracle_text))
+      then Hashtbl.set seen_nonlands ~key:o.name ~data:o.oracle_text
     in
-    stable ^ volatile
+    List.iter t.players ~f:(fun p ->
+      List.iter p.command_zone ~f:(fun c -> record_oracle c.oracle));
+    List.iter t.battlefield ~f:(fun p -> record_oracle p.oracle);
+    List.iter t.my_hand ~f:(fun c -> record_oracle c.oracle);
+    let glossary =
+      Hashtbl.to_alist seen_nonlands
+      |> List.sort ~compare:(fun (a, _) (b, _) -> String.compare a b)
+    in
+    if not (List.is_empty glossary)
+    then (
+      add_stable "CARD ORACLE GLOSSARY:\n";
+      List.iter glossary ~f:(fun (name, text) -> add_stable "  %s: %s\n" name text));
+    let log_lines = List.take (List.rev t.recent_public_log) 10 |> List.rev in
+    if not (List.is_empty log_lines)
+    then (
+      add_stable "RECENT PUBLIC ACTIONS:\n";
+      List.iter log_lines ~f:(fun line -> add_stable "  %s\n" line));
+    let volatile = render_volatile_board ~include_verbatim_talk ?social_ledger t in
+    Buffer.contents stable_buf ^ volatile
   ;;
 
   let to_delta_prompt_text ?(include_verbatim_talk = false) ?social_ledger ~history t =
-    let new_cards, new_logs = Prompt_history.observe_delta history t in
-    let _, volatile =
-      to_prompt_parts ~include_verbatim_talk ?social_ledger t
-    in
+    let new_cards, new_logs, pending = Prompt_history.peek_delta history t in
+    let volatile = render_volatile_board ~include_verbatim_talk ?social_ledger t in
     let buf = Buffer.create (String.length volatile + 512) in
     let add fmt = ksprintf (fun s -> Buffer.add_string buf s) fmt in
     if not (List.is_empty new_cards)
@@ -326,6 +311,6 @@ module Seat_view = struct
       add "NEW PUBLIC ACTIONS:\n";
       List.iter new_logs ~f:(fun line -> add "  %s\n" line));
     Buffer.add_string buf volatile;
-    Buffer.contents buf
+    Buffer.contents buf, pending
   ;;
 end

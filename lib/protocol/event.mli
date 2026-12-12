@@ -25,9 +25,9 @@ module Decision_source : sig
   type t =
     | Llm
     | Heuristic
-    | Planned_batch
     | Fallback_after_error of string
     | Timeout_fallback
+    | Planned_batch
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
@@ -125,17 +125,17 @@ module Payload : sig
         { utterance : Table_talk.Public_utterance.t
         ; private_plan_audit : string option
         }
+    | Player_eliminated of
+        { seat : Seat.t
+        ; reason : Elimination_reason.t
+        }
+    | Game_ended of { outcome : Game_outcome.t }
     | Deal_agreed of { deal : Table_talk.Deal_entry.t }
     | Deal_status_changed of
         { deal : Table_talk.Deal_entry.t
         ; culprit : Seat.t option
         ; reason : string
         }
-    | Player_eliminated of
-        { seat : Seat.t
-        ; reason : Elimination_reason.t
-        }
-    | Game_ended of { outcome : Game_outcome.t }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
@@ -145,6 +145,14 @@ type t =
   ; payload : Payload.t
   }
 [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+
+(** Extract authoritative structured public deeds from engine events strictly after
+    [after_seq], returning [(max_seq_seen, deeds)]. Immune to 20-line log truncation,
+    burn-kill SBA ordering, and table-talk text spoofing. *)
+val extract_public_deeds_since
+  :  after_seq:int
+  -> t list
+  -> int * Table_talk.Public_deed.t list
 
 (** Render a human-readable line for playgroup transcripts.
     Hidden card draws and private deception plans are omitted unless [reveal_private] is true. *)

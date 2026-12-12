@@ -6,7 +6,7 @@ open Quadrille_rules
 type remote_seat_slot =
   { writer : Rpc_protocol.Server_message.t Pipe.Writer.t
   ; pending_decisions : Action.t Ivar.t Ids.Decision_id.Table.t
-  ; pending_speeches : Table_talk.Submission.t Ivar.t Ids.Talk_window_id.Table.t
+  ; pending_speeches : Seat_agent.Speak_result.t Ivar.t Ids.Talk_window_id.Table.t
   }
 
 let remote_slot_to_seat_agent ~agent_name (slot : remote_seat_slot) : Seat_agent.t =
@@ -42,10 +42,9 @@ let remote_slot_to_seat_agent ~agent_name (slot : remote_seat_slot) : Seat_agent
     let ivar = Ivar.create () in
     Hashtbl.set slot.pending_speeches ~key:window_id ~data:ivar;
     send (Talk_request { window_id; trigger; view; max_chars });
-    let%map submission = Ivar.read ivar in
-    Seat_agent.Speak_result.of_submission submission
+    Ivar.read ivar
   in
-  let on_deal_agreed ~deal:_ = () in
+  let on_deal_agreed ~deal = send (Deal_agreed { deal }) in
   let on_game_over ~game_id ~outcome =
     send (Game_over { game_id; outcome });
     Pipe.close slot.writer;
@@ -124,14 +123,14 @@ let start_single_match_server
          Ivar.fill_if_empty ivar action;
          Ok ())
   in
-  let handle_speech seat window_id submission =
+  let handle_speech seat window_id speak_result =
     match Hashtbl.find claimed_seats seat with
     | None -> Error "Seat not registered"
     | Some (slot, _) ->
       (match Hashtbl.find_and_remove slot.pending_speeches window_id with
        | None -> Error "Unknown or already-answered window_id"
        | Some ivar ->
-         Ivar.fill_if_empty ivar submission;
+         Ivar.fill_if_empty ivar speak_result;
          Ok ())
   in
   (* 1. Native Jane Street Async_rpc listener — each connection tracks its own bound seat *)
@@ -161,7 +160,7 @@ let start_single_match_server
               | Some bound -> return (handle_action bound decision_id action))
         ; Rpc.Rpc.implement
             Rpc_protocol.submit_speech_rpc
-            (fun conn_seat_ref (seat, window_id, submission) ->
+            (fun conn_seat_ref (seat, window_id, submission, intent) ->
               match !conn_seat_ref with
               | Some bound when not (Seat.equal bound seat) ->
                 return
@@ -171,7 +170,8 @@ let start_single_match_server
                         (Seat.to_string bound)
                         (Seat.to_string seat)))
               | None -> return (Error "Connection has not joined a seat")
-              | Some bound -> return (handle_speech bound window_id submission))
+              | Some bound ->
+                return (handle_speech bound window_id { Seat_agent.Speak_result.submission; intent }))
         ; Rpc.Rpc.implement Rpc_protocol.lookup_rules_rpc (fun _conn_seat_ref query ->
             return (Rules_lookup.search rules_index query))
         ]
@@ -244,7 +244,19 @@ let start_single_match_server
                 (match !my_seat with
                  | None -> Writer.write_line writer (json_error_line "Not registered")
                  | Some s ->
-                   (match handle_speech s window_id submission with
+                   (match
+                      handle_speech s window_id (Seat_agent.Speak_result.of_submission submission)
+                    with
+                    | Ok () -> ()
+                    | Error e -> Writer.write_line writer (json_error_line e)));
+                read_loop ()
+              | Ok (Speech_response_with_intent { window_id; submission; intent }) ->
+                (match !my_seat with
+                 | None -> Writer.write_line writer (json_error_line "Not registered")
+                 | Some s ->
+                   (match
+                      handle_speech s window_id { Seat_agent.Speak_result.submission; intent }
+                    with
                     | Ok () -> ()
                     | Error e -> Writer.write_line writer (json_error_line e)));
                 read_loop ()
@@ -336,7 +348,7 @@ let run_async_rpc_seat_client ~host ~port ?preferred_seat ~(agent : Seat_agent.t
               in
               ()
             | Talk_request { window_id; trigger; view; max_chars } ->
-              let%bind { submission; intent = _ } =
+              let%bind { submission; intent } =
                 agent.speak ~window_id ~trigger ~view ~max_chars
               in
               let seat = Option.value !assigned_seat ~default:view.for_seat in
@@ -344,9 +356,12 @@ let run_async_rpc_seat_client ~host ~port ?preferred_seat ~(agent : Seat_agent.t
                 Rpc.Rpc.dispatch
                   Rpc_protocol.submit_speech_rpc
                   conn
-                  (seat, window_id, submission)
+                  (seat, window_id, submission, intent)
               in
               ()
+            | Deal_agreed { deal } ->
+              agent.on_deal_agreed ~deal;
+              return ()
             | Game_over { game_id; outcome } ->
               final_outcome := Some outcome;
               agent.on_game_over ~game_id ~outcome)
