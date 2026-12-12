@@ -65,28 +65,54 @@ let print_deck_warnings ~source (deck : Deck.t) =
 ;;
 
 let load_deck ?catalog path =
-  let deck = Deck.of_file ?catalog path |> Or_error.ok_exn in
-  print_deck_warnings ~source:path deck;
-  deck
+  match Deck.of_file ?catalog path with
+  | Ok deck ->
+    print_deck_warnings ~source:path deck;
+    deck
+  | Error err -> fail_cli (Error.to_string_hum err)
 ;;
 
 let load_pod_deck ?catalog ?seat ?commander pod_path =
-  let deck = Deck.of_pod_file ?catalog ?seat ?commander pod_path |> Or_error.ok_exn in
-  print_deck_warnings ~source:pod_path deck;
-  deck
+  match Deck.of_pod_file ?catalog ?seat ?commander pod_path with
+  | Ok deck ->
+    print_deck_warnings ~source:pod_path deck;
+    deck
+  | Error err -> fail_cli (Error.to_string_hum err)
+;;
+
+let validate_single_deck_args ~deck_path ~pod_file ~seat ~commander =
+  match deck_path, pod_file with
+  | Some _, Some _ ->
+    fail_cli "Specify either a positional DECK_FILE or --pod-file, not both"
+  | None, None -> fail_cli "Must specify either a positional DECK_FILE or --pod-file FILE"
+  | Some _, None ->
+    if Option.is_some seat || Option.is_some commander
+    then fail_cli "--seat and --commander flags can only be used with --pod-file"
+  | None, Some _ -> ()
 ;;
 
 let load_deck_source ~explicit_catalog ~pod_catalog ~deck_path ~pod_file ~seat ~commander () =
   match deck_path, pod_file with
-  | Some _, Some _ ->
-    failwith "Specify either a positional DECK_FILE or --pod-file, not both"
-  | None, None ->
-    failwith "Must specify either a positional DECK_FILE or --pod-file FILE"
-  | Some path, None ->
-    if Option.is_some seat || Option.is_some commander
-    then failwith "--seat and --commander flags can only be used with --pod-file";
-    load_deck ?catalog:explicit_catalog path
+  | Some path, None -> load_deck ?catalog:explicit_catalog path
   | None, Some pod_path -> load_pod_deck ?catalog:pod_catalog ?seat ?commander pod_path
+  | Some _, Some _ | None, None ->
+    validate_single_deck_args ~deck_path ~pod_file ~seat ~commander;
+    assert false
+;;
+
+let min_simulation_library_size = 40
+
+let ensure_simulatable_library (deck : Deck.t) =
+  let lib_size = List.length deck.mainboard in
+  if lib_size < min_simulation_library_size
+  then
+    fail_cli
+      (sprintf
+         "Deck %S has only %d cards in library (minimum %d required for simulation; check \
+          decklist section headers)"
+         deck.name
+         lib_size
+         min_simulation_library_size)
 ;;
 
 let pod_selector_flags =
@@ -196,6 +222,7 @@ let simulate_command =
        flag "--sexp" no_arg ~doc:" Print raw S-expression summary instead of ASCII table"
      and config, catalog_path, no_catalog = common_sim_flags in
      fun () ->
+       validate_single_deck_args ~deck_path ~pod_file ~seat ~commander;
        let explicit_catalog, pod_catalog =
          resolve_catalogs
            ~catalog_path
@@ -212,6 +239,7 @@ let simulate_command =
            ~commander
            ()
        in
+       ensure_simulatable_library deck;
        let summary = Simulator.simulate ~strategy ~config deck in
        if sexp_out
        then print_s [%sexp (summary : Stats.Simulation_summary.t)]
@@ -270,41 +298,52 @@ let compare_command =
        let strat_b =
          Option.first_some strategy_b strategy_both |> Option.value ~default:strat_a
        in
+       let pos_a, pos_b =
+         match pos_decks with
+         | [] -> None, None
+         | [ a ] -> Some a, None
+         | [ a; b ] -> Some a, Some b
+         | _ -> fail_cli "compare accepts at most 2 positional deck files"
+       in
+       if Option.is_some flag_deck_a && Option.is_some pos_a
+       then fail_cli "Specify Run A with either a positional DECK or --deck-a, not both";
+       if Option.is_some flag_deck_b && Option.is_some pos_b
+       then fail_cli "Specify Run B with either a positional DECK or --deck-b, not both";
+       let file_a = Option.first_some flag_deck_a pos_a in
+       let file_b = Option.first_some flag_deck_b pos_b in
+       let has_pod_a = Option.is_some seat_a || Option.is_some commander_a in
+       let has_pod_b = Option.is_some seat_b || Option.is_some commander_b in
+       let has_pod_shared = Option.is_some seat_shared || Option.is_some commander_shared in
+       (match pod_file with
+        | None ->
+          if has_pod_a || has_pod_b || has_pod_shared
+          then
+            fail_cli
+              "--seat/--commander (and -a/-b variants) can only be used with --pod-file";
+          if Option.is_none file_a
+          then fail_cli "compare requires DECK_A (positional, --deck-a, or --pod-file)"
+        | Some _ ->
+          if Option.is_some file_a && has_pod_a
+          then
+            fail_cli
+              "Cannot specify both a deck file and --seat-a/--commander-a for Run A";
+          if Option.is_some file_b && has_pod_b
+          then
+            fail_cli
+              "Cannot specify both a deck file and --seat-b/--commander-b for Run B";
+          if Option.is_some file_a && Option.is_some file_b
+          then
+            fail_cli "Cannot pass --pod-file when both Run A and Run B are deck files");
        let explicit_catalog, pod_catalog =
          resolve_catalogs
            ~catalog_path
            ~no_catalog
            ~has_pod_file:(Option.is_some pod_file)
        in
-       let pos_a, pos_b =
-         match pos_decks with
-         | [] -> None, None
-         | [ a ] -> Some a, None
-         | [ a; b ] -> Some a, Some b
-         | _ -> failwith "compare accepts at most 2 positional deck files"
-       in
-       if Option.is_some flag_deck_a && Option.is_some pos_a
-       then failwith "Specify Run A with either a positional DECK or --deck-a, not both";
-       if Option.is_some flag_deck_b && Option.is_some pos_b
-       then failwith "Specify Run B with either a positional DECK or --deck-b, not both";
-       let file_a = Option.first_some flag_deck_a pos_a in
-       let file_b = Option.first_some flag_deck_b pos_b in
-       let has_pod_a = Option.is_some seat_a || Option.is_some commander_a in
-       let has_pod_b = Option.is_some seat_b || Option.is_some commander_b in
-       let has_pod_shared = Option.is_some seat_shared || Option.is_some commander_shared in
        let deck_a, deck_b =
          match pod_file with
          | None ->
-           if has_pod_a || has_pod_b || has_pod_shared
-           then
-             failwith
-               "--seat/--commander (and -a/-b variants) can only be used with --pod-file";
-           let path_a =
-             match file_a with
-             | Some p -> p
-             | None ->
-               failwith "compare requires DECK_A (positional, --deck-a, or --pod-file)"
-           in
+           let path_a = Option.value_exn file_a in
            let path_b = Option.value file_b ~default:path_a in
            let da = load_deck ?catalog:explicit_catalog path_a in
            let db =
@@ -314,18 +353,6 @@ let compare_command =
            in
            da, db
          | Some pod_path ->
-           if Option.is_some file_a && has_pod_a
-           then
-             failwith
-               "Cannot specify both a deck file and --seat-a/--commander-a for Run A";
-           if Option.is_some file_b && has_pod_b
-           then
-             failwith
-               "Cannot specify both a deck file and --seat-b/--commander-b for Run B";
-           if Option.is_some file_a && Option.is_some file_b
-           then
-             failwith
-               "Cannot pass --pod-file when both Run A and Run B are deck files";
            (match file_a, file_b with
             | Some path_a, None ->
               (* Run A is a .txt deck (uses explicit catalog only); Run B is from --pod-file *)
@@ -367,6 +394,8 @@ let compare_command =
               da, db
             | Some _, Some _ -> assert false)
        in
+       ensure_simulatable_library deck_a;
+       ensure_simulatable_library deck_b;
        let sum_a = Simulator.simulate ~strategy:strat_a ~config deck_a in
        let sum_b = Simulator.simulate ~strategy:strat_b ~config deck_b in
        print_string (Stats.format_comparison sum_a sum_b))
@@ -394,6 +423,7 @@ let inspect_command =
            " Disable automatic loading of catalogs/edh_staples.sexp in --pod-file mode"
      in
      fun () ->
+       validate_single_deck_args ~deck_path ~pod_file ~seat ~commander;
        let explicit_catalog, pod_catalog =
          resolve_catalogs
            ~catalog_path

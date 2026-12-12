@@ -66,7 +66,15 @@ let unique_names t =
   Queue.to_list out
 ;;
 
-(* === Plain-text parser helpers (Moxfield / Archidekt / MTGO / inline spec) === *)
+(* === Plain-text parser: unified keyword table, line classifier, and transition table === *)
+
+let utf8_bom = "\xef\xbb\xbf"
+
+let strip_utf8_bom s =
+  if String.is_prefix s ~prefix:utf8_bom
+  then String.drop_prefix s (String.length utf8_bom)
+  else s
+;;
 
 let normalize_apostrophes s =
   String.substr_replace_all s ~pattern:"\xe2\x80\x99" ~with_:"'"
@@ -110,36 +118,53 @@ let strip_substr_caseless s ~pattern =
   loop s upper
 ;;
 
-type bracket_tag_info =
-  { is_commander_tag : bool
-  ; is_sideboard_tag : bool
+type section_kind =
+  | Sk_commander
+  | Sk_mainboard
+  | Sk_sideboard
+
+(* One shared keyword table used across plain headers, comment headers, and bracket tags. *)
+let section_kind_of_keyword raw : section_kind option =
+  match String.lowercase (String.strip raw) with
+  | "commander" | "commanders" -> Some Sk_commander
+  | "deck" | "mainboard" | "maindeck" -> Some Sk_mainboard
+  | "sideboard" | "maybeboard" | "considering" -> Some Sk_sideboard
+  | _ -> None
+;;
+
+type bracket_tag =
+  { base : string
+  ; has_nodeck_modifier : bool
+  }
+
+type bracket_parse_result =
+  { tags : bracket_tag list
   ; cleaned : string
   }
 
 (* Extract and strip all [...] bracket tag groups (handling comma-separated lists
-   and {modifier} suffixes like [Commander{top}] or [Maybeboard{noDeck}{noPrice},Interaction]). *)
-let parse_and_strip_bracket_tags s =
+   and {modifier} suffixes like [Commander{top}], [Mainboard,Ramp], [Mainboard] [Ramp],
+   or [Maybeboard{noDeck}{noPrice},Interaction]). *)
+let parse_and_strip_bracket_tags s : bracket_parse_result =
   let len = String.length s in
   let buf = Buffer.create len in
-  let is_commander_tag = ref false in
-  let is_sideboard_tag = ref false in
+  let tags = Queue.create () in
   let parse_tag_group group =
     String.split group ~on:','
     |> List.iter ~f:(fun raw_item ->
       let item = String.strip raw_item |> String.lowercase in
-      let base, mods_str =
-        match String.lsplit2 item ~on:'{' with
-        | None -> item, ""
-        | Some (b, rest) -> String.strip b, "{" ^ rest
-      in
-      if String.equal base "commander" then is_commander_tag := true;
-      if
-        List.mem
-          [ "sideboard"; "maybeboard"; "considering" ]
-          base
-          ~equal:String.equal
-        || String.is_substring mods_str ~substring:"{nodeck}"
-      then is_sideboard_tag := true)
+      if not (String.is_empty item)
+      then (
+        let base, mods_str =
+          match String.lsplit2 item ~on:'{' with
+          | None -> item, ""
+          | Some (b, rest) -> String.strip b, "{" ^ rest
+        in
+        Queue.enqueue
+          tags
+          { base
+          ; has_nodeck_modifier = String.is_substring mods_str ~substring:"{nodeck}"
+          }))
   in
   let rec loop i =
     if i >= len
@@ -158,10 +183,23 @@ let parse_and_strip_bracket_tags s =
       loop (i + 1))
   in
   loop 0;
-  { is_commander_tag = !is_commander_tag
-  ; is_sideboard_tag = !is_sideboard_tag
-  ; cleaned = String.strip (Buffer.contents buf)
-  }
+  { tags = Queue.to_list tags; cleaned = String.strip (Buffer.contents buf) }
+;;
+
+let section_kind_of_bracket_tags (tags : bracket_tag list) : section_kind option =
+  let kinds =
+    List.filter_map tags ~f:(fun tag ->
+      match section_kind_of_keyword tag.base with
+      | Some _ as sk -> sk
+      | None -> if tag.has_nodeck_modifier then Some Sk_sideboard else None)
+  in
+  if List.exists kinds ~f:(Poly.equal Sk_commander)
+  then Some Sk_commander
+  else if List.exists kinds ~f:(Poly.equal Sk_sideboard)
+  then Some Sk_sideboard
+  else if List.exists kinds ~f:(Poly.equal Sk_mainboard)
+  then Some Sk_mainboard
+  else None
 ;;
 
 let has_cmdr_star_marker s =
@@ -259,274 +297,379 @@ let parse_qty_and_name line =
         | _ -> Or_error.error_s [%message "Invalid card quantity line" (line : string)])))
 ;;
 
+(* Parse a trailing "(N)" card count (0 <= N <= 250, rejecting 4-digit years
+   such as "(2025)" or prose notes with punctuation). Returns [Some (label, n)]. *)
+let parse_counted_label raw : (string * int) option =
+  let s = String.strip raw in
+  match String.rindex s '(' with
+  | None -> None
+  | Some idx when idx > 0 && String.is_suffix s ~suffix:")" ->
+    let label = String.strip (String.prefix s idx) in
+    let inside = String.sub s ~pos:(idx + 1) ~len:(String.length s - idx - 2) in
+    if
+      (not (String.is_empty label))
+      && (not (String.is_empty inside))
+      && String.for_all inside ~f:Char.is_digit
+      && not
+           (String.exists label ~f:(function
+             | ':' | '.' | ';' | '!' | '?' | '(' | ')' -> true
+             | _ -> false))
+    then (
+      match Int.of_string_opt inside with
+      | Some n when n >= 0 && n <= 250 -> Some (label, n)
+      | _ -> None)
+    else None
+  | Some _ -> None
+;;
+
+let is_short_category_label label =
+  let words =
+    String.split label ~on:' ' |> List.filter ~f:(Fn.non String.is_empty)
+  in
+  let count = List.length words in
+  count >= 1 && count <= 6
+;;
+
+(* Classify the trimmed body of a '//' or '#' comment line.
+   A comment is a section header ONLY as:
+   - bare keyword ("sideboard")
+   - keyword + empty colon ("sideboard:")
+   - keyword + whitespace + "(N)" ("sideboard  (2)")
+   Free text after a colon ("sideboard: none yet") is always [Free_comment]. *)
+type line_kind =
+  | Blank
+  | Plain_header of section_kind
+  | Comment_header of section_kind * int option
+  | Bracket_header of section_kind option
+  | Counted_category_comment
+  | Free_comment
+  | Inline_commander of
+      { card_part : string
+      ; inline_spec : string option
+      }
+  | Card_line of
+      { card_part : string
+      ; inline_spec : string option
+      }
+
+let classify_comment_body body : line_kind =
+  let s = String.strip body in
+  if String.is_empty s
+  then Free_comment
+  else (
+    let without_trailing_colon =
+      if String.is_suffix s ~suffix:":" then String.drop_suffix s 1 else s
+    in
+    match section_kind_of_keyword without_trailing_colon with
+    | Some sk -> Comment_header (sk, None)
+    | None ->
+      (match parse_counted_label s with
+       | Some (label, n) ->
+         (match section_kind_of_keyword label with
+          | Some sk -> Comment_header (sk, Some n)
+          | None ->
+            if is_short_category_label label
+            then Counted_category_comment
+            else Free_comment)
+       | None -> Free_comment))
+;;
+
+let classify_plain_header body : section_kind option =
+  let s = String.strip body in
+  if String.equal s "99:"
+  then Some Sk_mainboard
+  else (
+    let without_trailing_colon =
+      if String.is_suffix s ~suffix:":" then String.drop_suffix s 1 else s
+    in
+    section_kind_of_keyword without_trailing_colon)
+;;
+
+let classify_line raw_line : line_kind =
+  let line = String.strip raw_line in
+  if String.is_empty line
+  then Blank
+  else if String.is_prefix line ~prefix:"//"
+  then classify_comment_body (String.drop_prefix line 2)
+  else if String.is_prefix line ~prefix:"#"
+  then classify_comment_body (String.drop_prefix line 1)
+  else (
+    (* Strip trailing '# ...' inline spec or comment outside '^...^' before
+       classifying plain headers, bracket-only headers, or card entries. *)
+    let body, inline_spec = strip_inline_spec line in
+    if String.is_empty body
+    then Free_comment
+    else (
+      match classify_plain_header body with
+      | Some sk -> Plain_header sk
+      | None ->
+        let bracket_info = parse_and_strip_bracket_tags body in
+        if
+          (not (List.is_empty bracket_info.tags))
+          && String.is_empty bracket_info.cleaned
+        then Bracket_header (section_kind_of_bracket_tags bracket_info.tags)
+        else (
+          let lower = String.lowercase body in
+          if String.is_prefix lower ~prefix:"commander:"
+          then (
+            let card_part = String.strip (String.drop_prefix body 10) in
+            Inline_commander { card_part; inline_spec })
+          else Card_line { card_part = body; inline_spec })))
+;;
+
 type section =
   | Mainboard
-  | Commander
+  | Commander of
+      { has_entries : bool
+      ; saw_blank_after_entry : bool
+      ; expected_count : int option
+      }
   | Sideboard_plain
   | Sideboard_comment
 
-let is_plain_mainboard_header lower =
-  List.mem
-    [ "deck:"; "[deck]"; "mainboard:"; "[mainboard]"; "99:"; "maindeck:" ]
-    lower
-    ~equal:String.equal
+let section_of_kind ~from_comment ?expected_count = function
+  | Sk_commander ->
+    Commander { has_entries = false; saw_blank_after_entry = false; expected_count }
+  | Sk_mainboard -> Mainboard
+  | Sk_sideboard -> if from_comment then Sideboard_comment else Sideboard_plain
 ;;
 
-let is_counted_category_comment s =
-  let s = String.strip s in
-  match String.rindex s '(' with
-  | None -> false
-  | Some idx when idx > 0 ->
-    let prefix = String.strip (String.prefix s idx) in
-    (not (String.is_empty prefix))
-    && String.is_suffix s ~suffix:")"
-    &&
-    let inside = String.sub s ~pos:(idx + 1) ~len:(String.length s - idx - 2) in
-    not (String.is_empty inside) && String.for_all inside ~f:Char.is_digit
-  | Some _ -> false
+(* Single exhaustive transition function for all section state changes on
+   headers, comments, and blanks. *)
+let transition (sec : section) (kind : line_kind) : section =
+  match sec, kind with
+  (* Plain headers switch section from any state *)
+  | _, Plain_header sk -> section_of_kind ~from_comment:false sk
+  (* Inline "Commander: Name" records a commander and leaves section as Mainboard *)
+  | _, Inline_commander _ -> Mainboard
+  (* Bracket-only headers: explicit section tags switch section from any state;
+     category tags like [Lands] end an already-populated Commander section and
+     otherwise stay in the current section. *)
+  | _, Bracket_header (Some sk) -> section_of_kind ~from_comment:false sk
+  | Commander { has_entries = true; _ }, Bracket_header None -> Mainboard
+  | ( (Mainboard | Commander { has_entries = false; _ } | Sideboard_plain | Sideboard_comment)
+    , Bracket_header None ) -> sec
+  (* Inside a plain Sideboard:/Maybeboard:/Considering: section, EVERY comment
+     (including // Deck:, // Sideboard (2), // Counterspells (2)) is just a comment. *)
+  | Sideboard_plain, (Comment_header _ | Counted_category_comment | Free_comment) ->
+    Sideboard_plain
+  (* Comment headers outside a plain sideboard switch section *)
+  | _, Comment_header (sk, expected_count) ->
+    section_of_kind ~from_comment:true ?expected_count sk
+  (* Counted category comments ("// Lands (98)") end a comment-style sideboard or
+     a populated commander section, returning to Mainboard. *)
+  | Sideboard_comment, Counted_category_comment -> Mainboard
+  | Commander { has_entries = true; _ }, Counted_category_comment -> Mainboard
+  | (Mainboard | Commander { has_entries = false; _ }), Counted_category_comment -> sec
+  (* Free-text comments end a populated Commander section, never a sideboard *)
+  | Commander { has_entries = true; _ }, Free_comment -> Mainboard
+  | (Mainboard | Commander { has_entries = false; _ } | Sideboard_comment), Free_comment ->
+    sec
+  (* Blank lines mark a boundary after entries in a Commander section *)
+  | Commander ({ has_entries = true; _ } as c), Blank ->
+    Commander { c with saw_blank_after_entry = true }
+  | ( (Mainboard | Commander { has_entries = false; _ } | Sideboard_plain | Sideboard_comment)
+    , Blank ) -> sec
+  (* Card lines are handled separately with entry routing *)
+  | _, Card_line _ -> sec
 ;;
 
-(* A comment line matches a section keyword ONLY as:
-   - bare word ("sideboard")
-   - keyword followed by empty colon ("sideboard:")
-   - counted form ("sideboard (2)")
-   Free text after a colon ("sideboard: none yet", "maybeboard: Negate") is
-   treated as an ordinary comment, never as a section header. *)
-let matches_comment_section_keyword ~keyword s =
-  String.equal s keyword
-  || String.equal s (keyword ^ ":")
-  || (String.is_prefix s ~prefix:(keyword ^ " (")
-      && String.is_suffix s ~suffix:")"
-      &&
-      let prefix_len = String.length keyword + 2 in
-      let inside_len = String.length s - prefix_len - 1 in
-      inside_len > 0
-      && String.for_all (String.sub s ~pos:prefix_len ~len:inside_len) ~f:Char.is_digit)
-;;
-
-let classify_comment_section line =
-  let stripped =
-    if String.is_prefix line ~prefix:"//"
-    then Some (String.strip (String.drop_prefix line 2) |> String.lowercase)
-    else if String.is_prefix line ~prefix:"#"
-    then Some (String.strip (String.drop_prefix line 1) |> String.lowercase)
-    else None
-  in
-  match stripped with
-  | None -> None
-  | Some s ->
-    if
-      matches_comment_section_keyword ~keyword:"commander" s
-      || matches_comment_section_keyword ~keyword:"commanders" s
-    then Some Commander
-    else if
-      matches_comment_section_keyword ~keyword:"sideboard" s
-      || matches_comment_section_keyword ~keyword:"maybeboard" s
-      || matches_comment_section_keyword ~keyword:"considering" s
-    then Some Sideboard_comment
-    else if
-      matches_comment_section_keyword ~keyword:"deck" s
-      || matches_comment_section_keyword ~keyword:"mainboard" s
-      || matches_comment_section_keyword ~keyword:"maindeck" s
-    then Some Mainboard
-    else None
-;;
-
-let is_explicit_mainboard_header raw_line =
-  let line = String.strip raw_line in
-  is_plain_mainboard_header (String.lowercase line)
-  ||
-  match classify_comment_section line with
-  | Some Mainboard -> true
+let is_explicit_mainboard_header = function
+  | Plain_header Sk_mainboard
+  | Comment_header (Sk_mainboard, _)
+  | Bracket_header (Some Sk_mainboard) -> true
   | _ -> false
 ;;
 
-(* Classify a standalone bracket-only line such as "[Lands]", "[Sideboard]",
-   "[Commander]", "[Deck]", "[Mainboard]", or "[Maybeboard{noDeck}]". *)
-let classify_bracket_only_header line : [ `Not_bracket_only | `Switch of section | `Ignore ] =
-  if not (String.is_prefix line ~prefix:"[" && String.is_suffix line ~suffix:"]")
-  then `Not_bracket_only
+(* Look ahead from a Commander section after recording a card: return true iff a
+   second partner commander line is clearly delimited before the mainboard begins
+   (either by an explicit mainboard header later in the file, an explicit count
+   like "// Commander (2)", or at most 1 more card line before a blank line,
+   counted category comment, or bracket/section header). *)
+let commander_section_continues ~expected_count ~current_cmdrs_in_section rest_kinds =
+  let explicit_main_ahead = List.exists rest_kinds ~f:is_explicit_mainboard_header in
+  if explicit_main_ahead
+  then true
   else (
-    let tag_info = parse_and_strip_bracket_tags line in
-    if not (String.is_empty tag_info.cleaned)
-    then `Not_bracket_only
-    else if tag_info.is_commander_tag
-    then `Switch Commander
-    else if tag_info.is_sideboard_tag
-    then `Switch Sideboard_plain
-    else (
-      let inner =
-        String.sub line ~pos:1 ~len:(String.length line - 2)
-        |> String.strip
-        |> String.lowercase
+    match expected_count with
+    | Some n when current_cmdrs_in_section < n -> true
+    | Some _ -> false
+    | None ->
+      let rec scan_partner_window cards_seen = function
+        | [] -> false
+        | ( Blank
+          | Counted_category_comment
+          | Plain_header _
+          | Comment_header _
+          | Bracket_header _ )
+          :: _ -> cards_seen > 0
+        | Free_comment :: _ -> false
+        | Inline_commander _ :: _ -> false
+        | Card_line _ :: tl ->
+          if cards_seen >= 1 then false else scan_partner_window (cards_seen + 1) tl
       in
-      let base =
-        match String.lsplit2 inner ~on:'{' with
-        | None -> inner
-        | Some (b, _) -> String.strip b
-      in
-      if List.mem [ "deck"; "mainboard"; "maindeck" ] base ~equal:String.equal
-      then `Switch Mainboard
-      else `Ignore))
+      scan_partner_window 0 rest_kinds)
 ;;
 
 let of_string ?(name = "Unnamed Deck") content =
   let open Or_error.Let_syntax in
-  let lines = String.split_lines content in
-  let section = ref Mainboard in
+  let cleaned_content = strip_utf8_bom content in
+  let classified =
+    String.split_lines cleaned_content
+    |> List.mapi ~f:(fun idx raw_line -> idx + 1, classify_line raw_line)
+  in
   let commanders = Queue.create () in
   let mainboard = Queue.create () in
   let sideboard = Queue.create () in
   let warnings = Queue.create () in
-  let rec process line_no = function
-    | [] -> Ok ()
-    | raw_line :: rest ->
-      let line = String.strip raw_line in
-      if String.is_empty line
-      then process (line_no + 1) rest
-      else (
-        match classify_comment_section line with
-        | Some next_sec ->
-          section := next_sec;
-          process (line_no + 1) rest
-        | None ->
-          if String.is_prefix line ~prefix:"//" || String.is_prefix line ~prefix:"#"
-          then (
-            let comment_body =
-              if String.is_prefix line ~prefix:"//"
-              then String.strip (String.drop_prefix line 2)
-              else String.strip (String.drop_prefix line 1)
-            in
-            (match !section with
-             | Commander when not (Queue.is_empty commanders) -> section := Mainboard
-             | Sideboard_comment when is_counted_category_comment comment_body ->
-               (* Comment-style sideboard/considering headers end on a counted
-                  category comment like "// Lands (98)", not on free-text notes. *)
-               section := Mainboard
-             | Sideboard_plain ->
-               (* Plain Sideboard:/Maybeboard: headers are only ended by another
-                  plain section header (e.g. Deck:, Commander:). *)
-               ()
-             | _ -> ());
-            process (line_no + 1) rest)
-          else (
-            let lower = String.lowercase line in
-            if
-              List.mem
-                [ "commander:"; "[commander]"; "commander"; "commanders:" ]
-                lower
-                ~equal:String.equal
-            then (
-              section := Commander;
-              process (line_no + 1) rest)
-            else if is_plain_mainboard_header lower
-            then (
-              section := Mainboard;
-              process (line_no + 1) rest)
-            else if
-              List.mem
-                [ "sideboard:"
-                ; "[sideboard]"
-                ; "sideboard"
-                ; "maybeboard:"
-                ; "[maybeboard]"
-                ; "maybeboard"
-                ; "considering:"
-                ; "[considering]"
-                ]
-                lower
-                ~equal:String.equal
-            then (
-              section := Sideboard_plain;
-              process (line_no + 1) rest)
-            else (
-              match classify_bracket_only_header line with
-              | `Switch next_sec ->
-                section := next_sec;
-                process (line_no + 1) rest
-              | `Ignore -> process (line_no + 1) rest
-              | `Not_bracket_only ->
-                if String.is_prefix lower ~prefix:"commander:"
-                then (
-                  let rest_of_line = String.strip (String.drop_prefix line 10) in
-                  let card_part, inline_spec = strip_inline_spec rest_of_line in
-                  let tag_info = parse_and_strip_bracket_tags card_part in
-                  let card_name =
-                    strip_substr_caseless tag_info.cleaned ~pattern:"*CMDR*"
-                  in
-                  let%bind _qty, cname =
-                    parse_qty_and_name card_name
-                    |> Or_error.tag_s ~tag:[%message "at line" (line_no : int)]
-                  in
-                  Queue.enqueue
-                    commanders
-                    (Entry.make
-                       ~name:cname
-                       ~quantity:1
-                       ~is_commander:true
-                       ?inline_spec
-                       ~line_number:line_no
-                       ());
-                  process (line_no + 1) rest)
-                else (
-                  let card_part, inline_spec = strip_inline_spec line in
-                  let tag_info = parse_and_strip_bracket_tags card_part in
-                  let is_cmdr =
-                    Poly.equal !section Commander
-                    || has_cmdr_star_marker card_part
-                    || tag_info.is_commander_tag
-                  in
-                  let is_sb =
-                    (not is_cmdr)
-                    && (tag_info.is_sideboard_tag
-                        || Poly.equal !section Sideboard_plain
-                        || Poly.equal !section Sideboard_comment)
-                  in
-                  let cleaned =
-                    strip_substr_caseless tag_info.cleaned ~pattern:"*CMDR*"
-                  in
-                  let%bind qty, cname =
-                    parse_qty_and_name cleaned
-                    |> Or_error.tag_s ~tag:[%message "at line" (line_no : int)]
-                  in
-                  let entry =
-                    Entry.make
-                      ~name:cname
-                      ~quantity:(if is_cmdr then 1 else qty)
-                      ~is_commander:is_cmdr
-                      ?inline_spec
-                      ~line_number:line_no
-                      ()
-                  in
-                  if is_cmdr
-                  then (
-                    Queue.enqueue commanders entry;
-                    (* Only remain in the Commander section for multi-commander / partner
-                       headers when an explicit mainboard header appears later in the file. *)
-                    if
-                      Poly.equal !section Commander
-                      && not (List.exists rest ~f:is_explicit_mainboard_header)
-                    then section := Mainboard)
-                  else if is_sb
-                  then Queue.enqueue sideboard entry
-                  else Queue.enqueue mainboard entry;
-                  process (line_no + 1) rest))))
+  let parse_card_entry ~line_no ~card_part ~inline_spec ~force_commander ~default_section =
+    let tag_info = parse_and_strip_bracket_tags card_part in
+    let tag_section = section_kind_of_bracket_tags tag_info.tags in
+    let is_cmdr =
+      force_commander
+      || has_cmdr_star_marker card_part
+      || Poly.equal tag_section (Some Sk_commander)
+      ||
+      match default_section with
+      | Commander _ -> true
+      | Mainboard | Sideboard_plain | Sideboard_comment -> false
+    in
+    let is_sb =
+      (not is_cmdr)
+      && (Poly.equal tag_section (Some Sk_sideboard)
+          ||
+          match default_section with
+          | Sideboard_plain | Sideboard_comment -> true
+          | Mainboard | Commander _ -> false)
+    in
+    let cleaned = strip_substr_caseless tag_info.cleaned ~pattern:"*CMDR*" in
+    let%map qty, cname =
+      parse_qty_and_name cleaned
+      |> Or_error.tag_s ~tag:[%message "at line" (line_no : int)]
+    in
+    let entry =
+      Entry.make
+        ~name:cname
+        ~quantity:(if is_cmdr then 1 else qty)
+        ~is_commander:is_cmdr
+        ?inline_spec
+        ~line_number:line_no
+        ()
+    in
+    entry, is_cmdr, is_sb
   in
-  let%bind () = process 1 lines in
+  let rec process sec cmdrs_in_sec = function
+    | [] -> Ok ()
+    | (line_no, kind) :: rest ->
+      (match kind with
+       | Inline_commander { card_part; inline_spec } ->
+         let%bind entry, _, _ =
+           parse_card_entry
+             ~line_no
+             ~card_part
+             ~inline_spec
+             ~force_commander:true
+             ~default_section:Mainboard
+         in
+         Queue.enqueue commanders entry;
+         process (transition sec kind) 0 rest
+       | Card_line { card_part; inline_spec } ->
+         let rest_kinds = List.map rest ~f:snd in
+         let effective_sec =
+           match sec with
+           | Commander { has_entries = true; saw_blank_after_entry = true; _ }
+             when not (List.exists rest_kinds ~f:is_explicit_mainboard_header) ->
+             Mainboard
+           | other -> other
+         in
+         let%bind entry, is_cmdr, is_sb =
+           parse_card_entry
+             ~line_no
+             ~card_part
+             ~inline_spec
+             ~force_commander:false
+             ~default_section:effective_sec
+         in
+         if is_cmdr
+         then (
+           Queue.enqueue commanders entry;
+           let next_sec, next_cmdrs_in_sec =
+             match effective_sec with
+             | Commander c ->
+               let new_cnt = cmdrs_in_sec + 1 in
+               if
+                 commander_section_continues
+                   ~expected_count:c.expected_count
+                   ~current_cmdrs_in_section:new_cnt
+                   rest_kinds
+               then Commander { c with has_entries = true }, new_cnt
+               else Mainboard, 0
+             | other -> other, 0
+           in
+           process next_sec next_cmdrs_in_sec rest)
+         else (
+           if is_sb
+           then Queue.enqueue sideboard entry
+           else Queue.enqueue mainboard entry;
+           process effective_sec 0 rest)
+       | Blank
+       | Plain_header _
+       | Comment_header _
+       | Bracket_header _
+       | Counted_category_comment
+       | Free_comment ->
+         let next_sec = transition sec kind in
+         let next_cmdrs_in_sec =
+           match sec, next_sec with
+           | Commander _, Commander _ -> cmdrs_in_sec
+           | _ -> 0
+         in
+         process next_sec next_cmdrs_in_sec rest)
+  in
+  let%bind () = process Mainboard 0 classified in
   let commanders_list = Queue.to_list commanders in
+  let mainboard_list = Queue.to_list mainboard in
+  let sideboard_list = Queue.to_list sideboard in
   if List.is_empty commanders_list
   then
     Or_error.error_string
       "No commander found in decklist (use a 'Commander:' header, 'Commander: Name', or '*CMDR*' marker)"
-  else
+  else (
+    let mb_count =
+      List.sum (module Int) mainboard_list ~f:(fun (e : Entry.t) -> e.quantity)
+    in
+    let sb_count =
+      List.sum (module Int) sideboard_list ~f:(fun (e : Entry.t) -> e.quantity)
+    in
+    let cmdr_count = List.length commanders_list in
+    if mb_count = 0
+    then
+      Queue.enqueue
+        warnings
+        "Mainboard is empty (0 cards) — check section headers in decklist";
+    if sb_count > mb_count
+    then
+      Queue.enqueue
+        warnings
+        (sprintf
+           "Sideboard has more cards (%d) than mainboard (%d) — check section headers in decklist"
+           sb_count
+           mb_count);
+    if cmdr_count > 2
+    then
+      Queue.enqueue
+        warnings
+        (sprintf
+           "Found %d commanders (Commander allows at most 2 with Partner/Background) — check Commander section header"
+           cmdr_count);
     Ok
       { name
       ; commanders = commanders_list
-      ; mainboard = Queue.to_list mainboard
-      ; sideboard = Queue.to_list sideboard
+      ; mainboard = mainboard_list
+      ; sideboard = sideboard_list
       ; primer = None
       ; warnings = Queue.to_list warnings
-      }
+      })
 ;;
 
 let of_file path =

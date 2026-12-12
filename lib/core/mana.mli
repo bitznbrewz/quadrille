@@ -92,7 +92,10 @@ module Cost : sig
 end
 
 module Pool : sig
-  type t =
+  (** Mana pool state. Declared [private] so external callers construct pools
+      exclusively via [empty], [add], and [merge], guaranteeing normalized
+      [Choice] invariants between the fast path and full solver. *)
+  type t = private
     { white : int
     ; blue : int
     ; black : int
