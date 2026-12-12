@@ -9,15 +9,25 @@ module Production = struct
     | Choice of Color.t list
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 
+  let dedup_preserve_order colors =
+    let rec loop seen acc = function
+      | [] -> List.rev acc
+      | c :: rest ->
+        if List.mem seen c ~equal:Color.equal
+        then loop seen acc rest
+        else loop (c :: seen) (c :: acc) rest
+    in
+    loop [] [] colors
+  ;;
+
   let normalize = function
     | Choice [] -> Colorless
     | Choice [ c ] -> Fixed c
     | Choice cs ->
-      let unique = List.dedup_and_sort cs ~compare:Color.compare in
-      (match unique with
+      (match dedup_preserve_order cs with
        | [] -> Colorless
        | [ c ] -> Fixed c
-       | _ -> Choice cs)
+       | unique -> Choice unique)
     | other -> other
   ;;
 
@@ -86,12 +96,17 @@ module Special_pip = struct
   ;;
 
   let to_string = function
-    | Hybrid (a, b) -> sprintf "{%s/%s}" (Color.to_symbol a) (Color.to_symbol b)
+    | Hybrid (a, b) ->
+      if Color.equal a b
+      then sprintf "{%s}" (Color.to_symbol a)
+      else sprintf "{%s/%s}" (Color.to_symbol a) (Color.to_symbol b)
     | Two_brid c -> sprintf "{2/%s}" (Color.to_symbol c)
     | Colorless_hybrid c -> sprintf "{C/%s}" (Color.to_symbol c)
     | Phyrexian c -> sprintf "{%s/P}" (Color.to_symbol c)
     | Hybrid_phyrexian (a, b) ->
-      sprintf "{%s/%s/P}" (Color.to_symbol a) (Color.to_symbol b)
+      if Color.equal a b
+      then sprintf "{%s/P}" (Color.to_symbol a)
+      else sprintf "{%s/%s/P}" (Color.to_symbol a) (Color.to_symbol b)
   ;;
 end
 
@@ -320,28 +335,50 @@ module Cost = struct
       in
       loop 0 zero)
     else (
+      (* Compact unbraced syntax: optional leading X's, optional single decimal
+         generic count, followed by single-letter pips (W/U/B/R/G/C/S).
+         Rejects numeric-prefix literals like "0x10", "0b11", "1_0", or digits
+         after colored pips. *)
       let len = String.length s in
-      let rec loop i cost =
+      let rec loop i state cost =
         if i >= len
         then Ok cost
         else (
           let ch = s.[i] in
-          if Char.is_digit ch
+          if Char.is_whitespace ch
+          then loop (i + 1) state cost
+          else if Char.is_digit ch
           then (
-            let j = ref (i + 1) in
-            while !j < len && Char.is_digit s.[!j] do
-              Int.incr j
-            done;
-            let num = String.sub s ~pos:i ~len:(!j - i) in
-            Or_error.bind (add_symbol cost num) ~f:(fun next -> loop !j next))
-          else if Char.is_whitespace ch
-          then loop (i + 1) cost
-          else
-            Or_error.bind
-              (add_symbol cost (Char.to_string ch))
-              ~f:(fun next -> loop (i + 1) next))
+            match state with
+            | `Leading_x ->
+              let j = ref (i + 1) in
+              while !j < len && Char.is_digit s.[!j] do
+                Int.incr j
+              done;
+              let num = String.sub s ~pos:i ~len:(!j - i) in
+              Or_error.bind (add_symbol cost num) ~f:(fun next -> loop !j `Pips next)
+            | `Pips ->
+              Or_error.error_s
+                [%message
+                  "Unexpected digit in compact mana cost" ~char:(ch : char) (s : string)])
+          else (
+            match Char.uppercase ch with
+            | 'X' ->
+              (match state with
+               | `Leading_x ->
+                 Or_error.bind (add_symbol cost "X") ~f:(fun next ->
+                   loop (i + 1) `Leading_x next)
+               | `Pips ->
+                 Or_error.error_s
+                   [%message
+                     "Unexpected 'X' after generic or colored pips in compact mana cost"
+                       (s : string)])
+            | _ ->
+              Or_error.bind
+                (add_symbol cost (Char.to_string ch))
+                ~f:(fun next -> loop (i + 1) `Pips next)))
       in
-      loop 0 zero)
+      loop 0 `Leading_x zero)
   ;;
 
   let of_string_exn s = Or_error.ok_exn (of_string s)
@@ -403,29 +440,24 @@ module Pool = struct
   let add ?(amount = 1) ?(snow = false) (production : Production.t) t =
     if amount <= 0
     then t
-    else if snow
-    then (
-      let norm = Production.normalize production in
-      let added = List.init amount ~f:(fun _ -> norm) in
-      { t with snow_units = added @ t.snow_units })
     else (
-      match production with
-      | Fixed White -> { t with white = t.white + amount }
-      | Fixed Blue -> { t with blue = t.blue + amount }
-      | Fixed Black -> { t with black = t.black + amount }
-      | Fixed Red -> { t with red = t.red + amount }
-      | Fixed Green -> { t with green = t.green + amount }
-      | Colorless -> { t with colorless = t.colorless + amount }
-      | Any_color -> { t with any = t.any + amount }
-      | Choice [] -> { t with colorless = t.colorless + amount }
-      | Choice [ White ] -> { t with white = t.white + amount }
-      | Choice [ Blue ] -> { t with blue = t.blue + amount }
-      | Choice [ Black ] -> { t with black = t.black + amount }
-      | Choice [ Red ] -> { t with red = t.red + amount }
-      | Choice [ Green ] -> { t with green = t.green + amount }
-      | Choice cs ->
-        let added = List.init amount ~f:(fun _ -> cs) in
-        { t with choices = added @ t.choices })
+      let norm = Production.normalize production in
+      if snow
+      then (
+        let added = List.init amount ~f:(fun _ -> norm) in
+        { t with snow_units = added @ t.snow_units })
+      else (
+        match norm with
+        | Fixed White -> { t with white = t.white + amount }
+        | Fixed Blue -> { t with blue = t.blue + amount }
+        | Fixed Black -> { t with black = t.black + amount }
+        | Fixed Red -> { t with red = t.red + amount }
+        | Fixed Green -> { t with green = t.green + amount }
+        | Colorless -> { t with colorless = t.colorless + amount }
+        | Any_color -> { t with any = t.any + amount }
+        | Choice cs ->
+          let added = List.init amount ~f:(fun _ -> cs) in
+          { t with choices = added @ t.choices }))
   ;;
 
   let merge a b =

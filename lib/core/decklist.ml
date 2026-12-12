@@ -273,13 +273,35 @@ let is_plain_mainboard_header lower =
 ;;
 
 let is_counted_category_comment s =
+  let s = String.strip s in
   match String.rindex s '(' with
   | None -> false
-  | Some idx ->
-    String.is_suffix s ~suffix:")"
+  | Some idx when idx > 0 ->
+    let prefix = String.strip (String.prefix s idx) in
+    (not (String.is_empty prefix))
+    && String.is_suffix s ~suffix:")"
     &&
     let inside = String.sub s ~pos:(idx + 1) ~len:(String.length s - idx - 2) in
     not (String.is_empty inside) && String.for_all inside ~f:Char.is_digit
+  | Some _ -> false
+;;
+
+(* A comment line matches a section keyword ONLY as:
+   - bare word ("sideboard")
+   - keyword followed by empty colon ("sideboard:")
+   - counted form ("sideboard (2)")
+   Free text after a colon ("sideboard: none yet", "maybeboard: Negate") is
+   treated as an ordinary comment, never as a section header. *)
+let matches_comment_section_keyword ~keyword s =
+  String.equal s keyword
+  || String.equal s (keyword ^ ":")
+  || (String.is_prefix s ~prefix:(keyword ^ " (")
+      && String.is_suffix s ~suffix:")"
+      &&
+      let prefix_len = String.length keyword + 2 in
+      let inside_len = String.length s - prefix_len - 1 in
+      inside_len > 0
+      && String.for_all (String.sub s ~pos:prefix_len ~len:inside_len) ~f:Char.is_digit)
 ;;
 
 let classify_comment_section line =
@@ -294,28 +316,18 @@ let classify_comment_section line =
   | None -> None
   | Some s ->
     if
-      String.equal s "commander"
-      || String.is_prefix s ~prefix:"commander ("
-      || String.is_prefix s ~prefix:"commander:"
+      matches_comment_section_keyword ~keyword:"commander" s
+      || matches_comment_section_keyword ~keyword:"commanders" s
     then Some Commander
     else if
-      String.equal s "sideboard"
-      || String.is_prefix s ~prefix:"sideboard ("
-      || String.is_prefix s ~prefix:"sideboard:"
-      || String.equal s "maybeboard"
-      || String.is_prefix s ~prefix:"maybeboard ("
-      || String.is_prefix s ~prefix:"maybeboard:"
-      || String.equal s "considering"
-      || String.is_prefix s ~prefix:"considering ("
-      || String.is_prefix s ~prefix:"considering:"
+      matches_comment_section_keyword ~keyword:"sideboard" s
+      || matches_comment_section_keyword ~keyword:"maybeboard" s
+      || matches_comment_section_keyword ~keyword:"considering" s
     then Some Sideboard_comment
     else if
-      String.equal s "deck"
-      || String.equal s "deck:"
-      || String.is_prefix s ~prefix:"deck ("
-      || String.equal s "mainboard"
-      || String.equal s "mainboard:"
-      || String.is_prefix s ~prefix:"mainboard ("
+      matches_comment_section_keyword ~keyword:"deck" s
+      || matches_comment_section_keyword ~keyword:"mainboard" s
+      || matches_comment_section_keyword ~keyword:"maindeck" s
     then Some Mainboard
     else None
 ;;
@@ -327,6 +339,35 @@ let is_explicit_mainboard_header raw_line =
   match classify_comment_section line with
   | Some Mainboard -> true
   | _ -> false
+;;
+
+(* Classify a standalone bracket-only line such as "[Lands]", "[Sideboard]",
+   "[Commander]", "[Deck]", "[Mainboard]", or "[Maybeboard{noDeck}]". *)
+let classify_bracket_only_header line : [ `Not_bracket_only | `Switch of section | `Ignore ] =
+  if not (String.is_prefix line ~prefix:"[" && String.is_suffix line ~suffix:"]")
+  then `Not_bracket_only
+  else (
+    let tag_info = parse_and_strip_bracket_tags line in
+    if not (String.is_empty tag_info.cleaned)
+    then `Not_bracket_only
+    else if tag_info.is_commander_tag
+    then `Switch Commander
+    else if tag_info.is_sideboard_tag
+    then `Switch Sideboard_plain
+    else (
+      let inner =
+        String.sub line ~pos:1 ~len:(String.length line - 2)
+        |> String.strip
+        |> String.lowercase
+      in
+      let base =
+        match String.lsplit2 inner ~on:'{' with
+        | None -> inner
+        | Some (b, _) -> String.strip b
+      in
+      if List.mem [ "deck"; "mainboard"; "maindeck" ] base ~equal:String.equal
+      then `Switch Mainboard
+      else `Ignore))
 ;;
 
 let of_string ?(name = "Unnamed Deck") content =
@@ -358,12 +399,14 @@ let of_string ?(name = "Unnamed Deck") content =
             in
             (match !section with
              | Commander when not (Queue.is_empty commanders) -> section := Mainboard
-             | Sideboard_comment ->
-               (* In comment-delimited decklists (e.g. // Considering (1) followed by
-                  // Lands (98)), a new non-sideboard category comment resumes Mainboard. *)
+             | Sideboard_comment when is_counted_category_comment comment_body ->
+               (* Comment-style sideboard/considering headers end on a counted
+                  category comment like "// Lands (98)", not on free-text notes. *)
                section := Mainboard
-             | Sideboard_plain when is_counted_category_comment comment_body ->
-               section := Mainboard
+             | Sideboard_plain ->
+               (* Plain Sideboard:/Maybeboard: headers are only ended by another
+                  plain section header (e.g. Deck:, Commander:). *)
+               ()
              | _ -> ());
             process (line_no + 1) rest)
           else (
@@ -389,73 +432,85 @@ let of_string ?(name = "Unnamed Deck") content =
                 ; "[maybeboard]"
                 ; "maybeboard"
                 ; "considering:"
+                ; "[considering]"
                 ]
                 lower
                 ~equal:String.equal
             then (
               section := Sideboard_plain;
               process (line_no + 1) rest)
-            else if String.is_prefix lower ~prefix:"commander:"
-            then (
-              let rest_of_line = String.strip (String.drop_prefix line 10) in
-              let card_part, inline_spec = strip_inline_spec rest_of_line in
-              let tag_info = parse_and_strip_bracket_tags card_part in
-              let card_name = strip_substr_caseless tag_info.cleaned ~pattern:"*CMDR*" in
-              let%bind _qty, cname =
-                parse_qty_and_name card_name
-                |> Or_error.tag_s ~tag:[%message "at line" (line_no : int)]
-              in
-              Queue.enqueue
-                commanders
-                (Entry.make
-                   ~name:cname
-                   ~quantity:1
-                   ~is_commander:true
-                   ?inline_spec
-                   ~line_number:line_no
-                   ());
-              process (line_no + 1) rest)
             else (
-              let card_part, inline_spec = strip_inline_spec line in
-              let tag_info = parse_and_strip_bracket_tags card_part in
-              let is_cmdr =
-                Poly.equal !section Commander
-                || has_cmdr_star_marker card_part
-                || tag_info.is_commander_tag
-              in
-              let is_sb =
-                (not is_cmdr)
-                && (tag_info.is_sideboard_tag
-                    || Poly.equal !section Sideboard_plain
-                    || Poly.equal !section Sideboard_comment)
-              in
-              let cleaned = strip_substr_caseless tag_info.cleaned ~pattern:"*CMDR*" in
-              let%bind qty, cname =
-                parse_qty_and_name cleaned
-                |> Or_error.tag_s ~tag:[%message "at line" (line_no : int)]
-              in
-              let entry =
-                Entry.make
-                  ~name:cname
-                  ~quantity:(if is_cmdr then 1 else qty)
-                  ~is_commander:is_cmdr
-                  ?inline_spec
-                  ~line_number:line_no
-                  ()
-              in
-              if is_cmdr
-              then (
-                Queue.enqueue commanders entry;
-                (* Only remain in the Commander section for multi-commander / partner
-                   headers when an explicit mainboard header appears later in the file. *)
-                if
-                  Poly.equal !section Commander
-                  && not (List.exists rest ~f:is_explicit_mainboard_header)
-                then section := Mainboard)
-              else if is_sb
-              then Queue.enqueue sideboard entry
-              else Queue.enqueue mainboard entry;
-              process (line_no + 1) rest)))
+              match classify_bracket_only_header line with
+              | `Switch next_sec ->
+                section := next_sec;
+                process (line_no + 1) rest
+              | `Ignore -> process (line_no + 1) rest
+              | `Not_bracket_only ->
+                if String.is_prefix lower ~prefix:"commander:"
+                then (
+                  let rest_of_line = String.strip (String.drop_prefix line 10) in
+                  let card_part, inline_spec = strip_inline_spec rest_of_line in
+                  let tag_info = parse_and_strip_bracket_tags card_part in
+                  let card_name =
+                    strip_substr_caseless tag_info.cleaned ~pattern:"*CMDR*"
+                  in
+                  let%bind _qty, cname =
+                    parse_qty_and_name card_name
+                    |> Or_error.tag_s ~tag:[%message "at line" (line_no : int)]
+                  in
+                  Queue.enqueue
+                    commanders
+                    (Entry.make
+                       ~name:cname
+                       ~quantity:1
+                       ~is_commander:true
+                       ?inline_spec
+                       ~line_number:line_no
+                       ());
+                  process (line_no + 1) rest)
+                else (
+                  let card_part, inline_spec = strip_inline_spec line in
+                  let tag_info = parse_and_strip_bracket_tags card_part in
+                  let is_cmdr =
+                    Poly.equal !section Commander
+                    || has_cmdr_star_marker card_part
+                    || tag_info.is_commander_tag
+                  in
+                  let is_sb =
+                    (not is_cmdr)
+                    && (tag_info.is_sideboard_tag
+                        || Poly.equal !section Sideboard_plain
+                        || Poly.equal !section Sideboard_comment)
+                  in
+                  let cleaned =
+                    strip_substr_caseless tag_info.cleaned ~pattern:"*CMDR*"
+                  in
+                  let%bind qty, cname =
+                    parse_qty_and_name cleaned
+                    |> Or_error.tag_s ~tag:[%message "at line" (line_no : int)]
+                  in
+                  let entry =
+                    Entry.make
+                      ~name:cname
+                      ~quantity:(if is_cmdr then 1 else qty)
+                      ~is_commander:is_cmdr
+                      ?inline_spec
+                      ~line_number:line_no
+                      ()
+                  in
+                  if is_cmdr
+                  then (
+                    Queue.enqueue commanders entry;
+                    (* Only remain in the Commander section for multi-commander / partner
+                       headers when an explicit mainboard header appears later in the file. *)
+                    if
+                      Poly.equal !section Commander
+                      && not (List.exists rest ~f:is_explicit_mainboard_header)
+                    then section := Mainboard)
+                  else if is_sb
+                  then Queue.enqueue sideboard entry
+                  else Queue.enqueue mainboard entry;
+                  process (line_no + 1) rest))))
   in
   let%bind () = process 1 lines in
   let commanders_list = Queue.to_list commanders in
