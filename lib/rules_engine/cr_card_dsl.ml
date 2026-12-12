@@ -803,6 +803,7 @@ let basic_land name blt =
 
 let shock_land name b1 b2 =
   base_def
+    ~coverage:(Partial "shock payment auto-decided (pays 2 life if life > 6) instead of player-chosen")
     name
     ~subtypes:[ Basic b1; Basic b2 ]
     ~land_etb:Shock_pay_2_life
@@ -863,6 +864,7 @@ let horizon_land name c1 c2 =
 
 let surveil_land name b1 b2 =
   base_def
+    ~coverage:(Partial "surveil 1 uses heuristic instead of player choice")
     name
     ~subtypes:[ Basic b1; Basic b2 ]
     ~land_etb:Always_tapped
@@ -946,11 +948,18 @@ let all_card_defs : Card_def.t list =
   ; base_def
       "Tainted Isle"
       ~mana_abilities:[ Tainted { colors = [ U; B ]; requires = Swamp } ]
-  ; base_def "Brightclimb Pathway" ~mana_abilities:[ Simple_colors [ W; B ] ]
-  ; base_def "Riverglide Pathway" ~mana_abilities:[ Simple_colors [ U; R ] ]
+  ; base_def
+      ~coverage:(Partial "modeled as dual land instead of choosing MDFC front/back face on play")
+      "Brightclimb Pathway"
+      ~mana_abilities:[ Simple_colors [ W; B ] ]
+  ; base_def
+      ~coverage:(Partial "modeled as dual land instead of choosing MDFC front/back face on play")
+      "Riverglide Pathway"
+      ~mana_abilities:[ Simple_colors [ U; R ] ]
   ; base_def "Command Tower" ~mana_abilities:[ Command_tower ]
   ; base_def "Exotic Orchard" ~mana_abilities:[ Exotic_orchard ]
   ; base_def
+      ~coverage:(Partial "Spirit trigger does not fire when tapped via mana solver and picks first opponent")
       "Forbidden Orchard"
       ~mana_abilities:[ Forbidden_orchard ]
       ~triggers:
@@ -961,11 +970,13 @@ let all_card_defs : Card_def.t list =
         ]
   ; base_def "Ancient Tomb" ~mana_abilities:[ Colorless { amount = 2; self_damage = 2 } ]
   ; base_def
+      ~coverage:(Partial "target player restricted to opponents (cannot target self)")
       "Bojuka Bog"
       ~land_etb:Always_tapped
       ~mana_abilities:[ Simple_colors [ B ] ]
       ~triggers:[ trig ~label:"Bojuka Bog exile GY" ~target:Opponent_player On_etb_self Exile_target_gy ]
   ; base_def
+      ~coverage:(Partial "auto-picks first artifact in graveyard instead of player-chosen target")
       "Buried Ruin"
       ~mana_abilities:[ Colorless { amount = 1; self_damage = 0 } ]
       ~activated:
@@ -997,6 +1008,7 @@ let all_card_defs : Card_def.t list =
   ; base_def "Seat of the Synod" ~mana_abilities:[ Simple_colors [ U ] ]
   ; base_def "Vault of Whispers" ~mana_abilities:[ Simple_colors [ B ] ]
   ; base_def
+      ~coverage:(Partial "omits tap-creature-for-any-color mana ability")
       "Scene of the Crime"
       ~land_etb:Always_tapped
       ~mana_abilities:[ Colorless { amount = 1; self_damage = 0 } ]
@@ -1016,6 +1028,7 @@ let all_card_defs : Card_def.t list =
             (Create_x_tokens Token_spec.treasure)
         ]
   ; base_def
+      ~coverage:(Partial "opponents do not discard and controller discard is engine-chosen")
       "Geier Reach Sanitarium"
       ~mana_abilities:[ Colorless { amount = 1; self_damage = 0 } ]
       ~activated:
@@ -1034,6 +1047,7 @@ let all_card_defs : Card_def.t list =
             (Each_player_draws 1)
         ]
   ; base_def
+      ~coverage:(Partial "auto-picks first instant/sorcery in graveyard instead of player-chosen may trigger")
       "Mystic Sanctuary"
       ~subtypes:[ Basic Island ]
       ~land_etb:Untapped_if_three_or_more_other_islands
@@ -1046,6 +1060,7 @@ let all_card_defs : Card_def.t list =
             Return_gy_instant_or_sorcery_to_top
         ]
   ; base_def
+      ~coverage:(Partial "channel target restricted to opponent nonland permanents")
       "Otawara, Soaring City"
       ~mana_abilities:[ Simple_colors [ U ] ]
       ~channel:(mc ~generic:3 [ U ], Target_opponent_nonland_permanent, Bounce_target)
@@ -1055,6 +1070,7 @@ let all_card_defs : Card_def.t list =
       ~statics:[ No_max_hand_size ]
   ; base_def "River of Tears" ~mana_abilities:[ River_of_tears ]
   ; base_def
+      ~coverage:(Partial "auto-picks first Island/Mountain in library instead of player-chosen search")
       "Scalding Tarn"
       ~activated:
         [ act
@@ -1123,10 +1139,12 @@ let all_card_defs : Card_def.t list =
             Make_target_artifact_eot
         ]
   ; base_def
+      ~coverage:(Partial "channel always bottoms without owner's top/bottom choice")
       "Moonsnare Prototype"
       ~mana_abilities:[ Moonsnare_tap_other ]
       ~channel:(mc ~generic:4 [ U ], Target_opponent_nonland_permanent, Tuck_target_to_library)
   ; base_def
+      ~coverage:(Partial "always adds {C} to controller instead of player of your choice")
       "Victory Chimes"
       ~mana_abilities:[ Colorless { amount = 1; self_damage = 0 } ]
       ~statics:[ Victory_chimes_untap ]
@@ -1167,6 +1185,7 @@ let all_card_defs : Card_def.t list =
             Equip_self_to_target
         ]
   ; base_def
+      ~coverage:(Partial "bounce target restricted to opponent creatures")
       "Aether Spellbomb"
       ~activated:
         [ act
@@ -1180,6 +1199,7 @@ let all_card_defs : Card_def.t list =
             (Draw 1)
         ]
   ; base_def
+      ~coverage:(Partial "50-damage beam targets only opponents instead of any target")
       "Aetherflux Reservoir"
       ~triggers:
         [ trig ~label:"Aetherflux storm life" On_you_cast_any_spell (Gain_life (-1)) ]
@@ -1191,10 +1211,12 @@ let all_card_defs : Card_def.t list =
             Aetherflux_beam
         ]
   ; base_def
+      ~coverage:(Partial "omits opponent-land-ETB land-drop trigger and auto-picks Plains")
       "Archaeomancer's Map"
       ~triggers:
         [ trig ~label:"Archaeomancer's Map search Plains" On_etb_self (Search_basic_to_hand (Plains, 2)) ]
   ; base_def
+      ~coverage:(Partial "sacrifice-10-nonlands ability auto-picks permanents and top peek not in Seat_view")
       "Bolas's Citadel"
       ~statics:[ Play_from_top_life ]
       ~activated:
@@ -1212,6 +1234,7 @@ let all_card_defs : Card_def.t list =
             Donate_self_to_right_and_roll_d4_treasures
         ]
   ; base_def
+      ~coverage:(Partial "loot discard is engine-chosen instead of player-chosen")
       "Collector's Vault"
       ~activated:
         [ act
@@ -1271,6 +1294,7 @@ let all_card_defs : Card_def.t list =
         ]
   ; base_def "Inspiring Statuary" ~statics:[ Grant_improvise_to_nonartifacts ]
   ; base_def
+      ~coverage:(Partial "discard cost is engine-chosen and unblockable target restricted to own creatures")
       "Key to the City"
       ~triggers:
         [ trig
@@ -1287,6 +1311,7 @@ let all_card_defs : Card_def.t list =
             Target_cant_be_blocked_eot
         ]
   ; base_def
+      ~coverage:(Partial "draws immediately instead of next upkeep and omits library peek")
       "Mishra's Bauble"
       ~activated:
         [ act
@@ -1295,6 +1320,7 @@ let all_card_defs : Card_def.t list =
             (Draw 1)
         ]
   ; base_def
+      ~coverage:(Partial "top-of-library peek is not exposed in Seat_view")
       "Mystic Forge"
       ~statics:[ Play_artifacts_colorless_from_top ]
       ~activated:
@@ -1304,6 +1330,7 @@ let all_card_defs : Card_def.t list =
             Mystic_forge_exile_top
         ]
   ; base_def
+      ~coverage:(Partial "opponent on ETB is not player-chosen and omits optional land drops from hand")
       "Pendant of Prosperity"
       ~statics:[ Enters_under_opp_control ]
       ~activated:
@@ -1313,6 +1340,7 @@ let all_card_defs : Card_def.t list =
             Pendant_of_prosperity_activate
         ]
   ; base_def
+      ~coverage:(Partial "Vehicle Crew 3 ability not implemented")
       "Reckoner Bankbuster"
       ~subtypes:[ Vehicle ]
       ~statics:[ Enters_with_counters (Charge, 3) ]
@@ -1357,6 +1385,7 @@ let all_card_defs : Card_def.t list =
             Untap_self
         ]
   ; base_def
+      ~coverage:(Partial "{1} top-3 library reorder is a no-op (no reorder choice in Engine_intf)")
       "Sensei's Divining Top"
       ~activated:
         [ act
@@ -1369,6 +1398,7 @@ let all_card_defs : Card_def.t list =
             Top_draw_and_tuck
         ]
   ; base_def
+      ~coverage:(Partial "ETB graveyard exile auto-picks first graveyard card instead of player-chosen target")
       "Soul-Guide Lantern"
       ~triggers:[ trig ~label:"Soul-Guide Lantern ETB" ~target:Target_gy_card On_etb_self Exile_target_gy_card ]
       ~activated:
@@ -1398,6 +1428,7 @@ let all_card_defs : Card_def.t list =
             (Each_player_draws 1)
         ]
   ; base_def
+      ~coverage:(Partial "omits -8 ultimate, planeswalkers cannot be attacked in combat, and -3 auto-picks GY artifact")
       "Tezzeret, Master of the Bridge"
       ~is_planeswalker:true
       ~statics:[ Grant_affinity_to_creatures; Enters_with_counters (Loyalty, 5) ]
@@ -1426,6 +1457,7 @@ let all_card_defs : Card_def.t list =
         ]
   ; base_def "Unwinding Clock" ~statics:[ Unwinding_clock ]
   ; base_def
+      ~coverage:(Partial "auto-picks first basic land in library instead of player-chosen search")
       "Wayfarer's Bauble"
       ~activated:
         [ act
@@ -1434,6 +1466,7 @@ let all_card_defs : Card_def.t list =
             (Search_land_to_battlefield { basic_only = true; subtypes = None; tapped = true })
         ]
   ; base_def
+      ~coverage:(Partial "omits opponent Wedding Ring mirror draw and life-gain triggers")
       "Wedding Ring"
       ~triggers:[ trig ~label:"Wedding Ring copy" ~target:Opponent_player On_etb_self Wedding_ring_etb ]
 
@@ -1443,6 +1476,7 @@ let all_card_defs : Card_def.t list =
       ~statics:[ Opps_creatures_enter_tapped ]
       ~triggers:[ trig ~label:"Authority of the Consuls gain 1" On_etb_opp_creature (Gain_life 1) ]
   ; base_def
+      ~coverage:(Partial "engine-fixed mode selection; omits Hire a Mercenary 3/2 Shapeshifter mode")
       "Black Market Connections"
       ~triggers:[ trig ~label:"Black Market Connections" On_your_first_main Black_market_connections ]
   ; base_def
@@ -1450,6 +1484,7 @@ let all_card_defs : Card_def.t list =
       ~extra_keywords:[ Extort ]
       ~statics:[ Opps_artifacts_creatures_enter_tapped ]
   ; base_def
+      ~coverage:(Partial "optional 'may' on both triggers is auto-accepted")
       "Bloodchief Ascension"
       ~triggers:
         [ trig
@@ -1464,11 +1499,13 @@ let all_card_defs : Card_def.t list =
             (Drain_affected_player 2)
         ]
   ; base_def
+      ~coverage:(Partial "enchant target restricted to own creatures and 'may draw' auto-accepted")
       "Curiosity"
       ~subtypes:[ Aura ]
       ~aura_target:Target_own_creature
       ~triggers:[ trig ~label:"Curiosity draw" On_enchanted_deals_damage_to_opp (Draw 1) ]
   ; base_def
+      ~coverage:(Partial "enchant target restricted to opponent creatures")
       "Darksteel Mutation"
       ~subtypes:[ Aura ]
       ~aura_target:Target_opponent_creature
@@ -1499,6 +1536,7 @@ let all_card_defs : Card_def.t list =
         ]
   ; base_def "Ghostly Prison" ~statics:[ Attack_tax_fixed 2 ]
   ; base_def
+      ~coverage:(Partial "ETB auto-picks one nonland per opponent instead of player-chosen targets")
       "Grasp of Fate"
       ~triggers:[ trig ~label:"Grasp of Fate ETB exile" On_etb_self Grasp_of_fate_etb ]
   ; base_def
@@ -1524,6 +1562,7 @@ let all_card_defs : Card_def.t list =
             (Draw 1)
         ]
   ; base_def
+      ~coverage:(Partial "omits fewer-lands condition, searches for controller instead of active player, and auto-picks basic")
       "Oath of Lieges"
       ~triggers:
         [ trig
@@ -1532,12 +1571,14 @@ let all_card_defs : Card_def.t list =
             (Search_land_to_battlefield { basic_only = true; subtypes = None; tapped = false })
         ]
   ; base_def
+      ~coverage:(Partial "enchant target restricted to own creatures and 'may draw' auto-accepted")
       "Ophidian Eye"
       ~extra_keywords:[ Flash ]
       ~subtypes:[ Aura ]
       ~aura_target:Target_own_creature
       ~triggers:[ trig ~label:"Ophidian Eye draw" On_enchanted_deals_damage_to_opp (Draw 1) ]
   ; base_def
+      ~coverage:(Partial "auto-picks first creature in graveyard instead of player-chosen target")
       "Phyrexian Reclamation"
       ~activated:
         [ act
@@ -1551,6 +1592,7 @@ let all_card_defs : Card_def.t list =
       ~triggers:[ trig ~label:"Polluted Bonds drain 2" On_etb_opp_land (Drain_affected_player 2) ]
   ; base_def "Propaganda" ~statics:[ Attack_tax_fixed 2 ]
   ; base_def
+      ~coverage:(Partial "approximates damage as life loss rather than damage dealt by Repercussion")
       "Repercussion"
       ~triggers:[ trig ~label:"Repercussion redirect" On_creature_dealt_damage (Lose_life (-1)) ]
   ; base_def
@@ -1558,6 +1600,7 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig ~label:"Sanguine Bond drain" ~target:Opponent_player On_you_gain_life (Target_opp_loses_life (-2)) ]
   ; base_def
+      ~coverage:(Partial "bounce target not restricted to the specific player dealt damage")
       "Sigil of Sleep"
       ~subtypes:[ Aura ]
       ~aura_target:Target_own_creature
@@ -1579,6 +1622,7 @@ let all_card_defs : Card_def.t list =
         ]
   ; base_def "Sphere of Safety" ~statics:[ Attack_tax_per_enchantment ]
   ; base_def
+      ~coverage:(Partial "always chooses Brotherhood (omits Enclave mode) and hardcodes Draw 2 instead of scaling with opponent draws")
       "Struggle for Project Purity"
       ~triggers:
         [ trig
@@ -1587,6 +1631,7 @@ let all_card_defs : Card_def.t list =
             (Sequence [ Each_player_draws 1; Draw 2 ])
         ]
   ; base_def
+      ~coverage:(Partial "extra-turn skip static has no extra-turn mechanic to interact with")
       "Trouble in Pairs"
       ~statics:[ Skip_opp_extra_turns ]
       ~triggers:
@@ -1621,9 +1666,11 @@ let all_card_defs : Card_def.t list =
                { token = Token_spec.construct_6_12_trample; count = 1; for_opponent = false })
         ]
   ; base_def
+      ~coverage:(Partial "triggers on casting instant/sorcery only; does not trigger on copies")
       "Archmage Emeritus"
       ~triggers:[ trig ~label:"Archmage Emeritus Magecraft" On_you_cast_instant_or_sorcery (Draw 1) ]
   ; base_def
+      ~coverage:(Partial "engine-fixed choice between Feed and Friends instead of player modal choice")
       "Astarion, the Decadent"
       ~extra_keywords:[ Deathtouch; Lifelink ]
       ~triggers:[ trig ~label:"Astarion end step" On_your_end_step Astarion_end_step ]
@@ -1632,6 +1679,7 @@ let all_card_defs : Card_def.t list =
       ~extra_keywords:[ Flying; Deathtouch ]
       ~triggers:[ trig ~label:"Baleful Strix ETB" On_etb_self (Draw 1) ]
   ; base_def
+      ~coverage:(Partial "recipient restricted to opponents and chosen on resolution instead of on activation")
       "Bazaar Trader"
       ~activated:
         [ act
@@ -1641,13 +1689,16 @@ let all_card_defs : Card_def.t list =
             Donate_target_to_opponent
         ]
   ; base_def
+      ~coverage:(Partial "omits Harnfel MDFC back face and boast-twice static ability")
       "Birgi, God of Storytelling"
       ~triggers:[ trig ~label:"Birgi red mana" On_you_cast_any_spell (Add_persistent_red 1) ]
   ; base_def
+      ~coverage:(Partial "MDFC shock payment auto-decided and ETB exile restricted to opponents")
       "Boggart Trawler"
       ~mdfc_land:{ name = "Boggart Bog"; colors = [ B ]; etb = Shock_pay_2_life }
       ~triggers:[ trig ~label:"Boggart Trawler exile GY" ~target:Opponent_player On_etb_self Exile_target_gy ]
   ; base_def
+      ~coverage:(Partial "burn trigger targets only opponent creatures (omits planeswalkers)")
       "Chandra's Incinerator"
       ~extra_keywords:[ Trample ]
       ~statics:[ Cost_reduction_opp_noncombat_damage ]
@@ -1667,14 +1718,17 @@ let all_card_defs : Card_def.t list =
             Children_of_korlis_gain
         ]
   ; base_def
+      ~coverage:(Partial "optional 'may draw two' trigger is auto-accepted")
       "Consecrated Sphinx"
       ~extra_keywords:[ Flying ]
       ~triggers:[ trig ~label:"Consecrated Sphinx draw 2" On_opp_draws (Draw 2) ]
   ; base_def
+      ~coverage:(Partial "Offspring {2} mechanic not implemented")
       "Coruscation Mage"
       ~triggers:
         [ trig ~label:"Coruscation Mage ping" On_you_cast_noncreature (Deal_damage_each_opponent 1) ]
   ; base_def
+      ~coverage:(Partial "Disguise {1}{U} and face-up mass-donation trigger not implemented")
       "Coveted Falcon"
       ~extra_keywords:[ Flying ]
       ~triggers:
@@ -1695,6 +1749,7 @@ let all_card_defs : Card_def.t list =
       ~extra_keywords:[ Lifelink; Hexproof_from_instants ]
       ~statics:[ Elenda_life_pt ]
   ; base_def
+      ~coverage:(Partial "activated ability auto-picks first artifact in graveyard instead of player-chosen target")
       "Emry, Lurker of the Loch"
       ~extra_keywords:[ Affinity_for_artifacts ]
       ~triggers:[ trig ~label:"Emry mill 4" On_etb_self (Mill_self 4) ]
@@ -1748,6 +1803,7 @@ let all_card_defs : Card_def.t list =
             (Deal_damage_to_target 1)
         ]
   ; base_def
+      ~coverage:(Partial "surveil 1 is heuristic and end-step return auto-picks first creature in graveyard")
       "Golbez, Crystal Collector"
       ~triggers:
         [ trig ~label:"Golbez surveil 1" On_etb_own_artifact (Surveil 1)
@@ -1757,12 +1813,14 @@ let all_card_defs : Card_def.t list =
       "Gray Merchant of Asphodel"
       ~triggers:[ trig ~label:"Gray Merchant devotion drain" On_etb_self Gray_merchant_drain ]
   ; base_def
+      ~coverage:(Partial "Warp {W} alternative casting/exile mechanic not implemented")
       "Haliya, Guided by Light"
       ~triggers:
         [ trig ~label:"Haliya gain 1 life" On_etb_own_creature_or_artifact (Gain_life 1)
         ; trig ~label:"Haliya end step draw" On_your_end_step Haliya_end_step
         ]
   ; base_def
+      ~coverage:(Partial "Transform ability and back face not implemented; ETB auto-picks graveyard enchantment")
       "Heliod, the Radiant Dawn"
       ~triggers:
         [ trig
@@ -1772,6 +1830,7 @@ let all_card_defs : Card_def.t list =
             (Return_gy_card_to_hand Target_own_gy_enchantment)
         ]
   ; base_def
+      ~coverage:(Partial "donation recipient chosen on resolution instead of as activation target")
       "Humble Defector"
       ~activated:
         [ act
@@ -1781,6 +1840,7 @@ let all_card_defs : Card_def.t list =
             (Sequence [ Draw 2; Donate_self_to_opponent ])
         ]
   ; base_def
+      ~coverage:(Partial "Grand Strategist omits granting menace and targets any own creature instead of another artifact creature")
       "Imotekh the Stormlord"
       ~triggers:
         [ trig
@@ -1806,6 +1866,7 @@ let all_card_defs : Card_def.t list =
       "Kami of the Crescent Moon"
       ~triggers:[ trig ~label:"Kami draw" On_each_draw_step (Target_player_draws 1) ]
   ; base_def
+      ~coverage:(Partial "exile ability target restricted to opponent creatures")
       "Karlov of the Ghost Council"
       ~triggers:[ trig ~label:"Karlov +2/+2 counters" On_you_gain_life (Add_counters_self (Plus_one, 2)) ]
       ~activated:
@@ -1824,9 +1885,11 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig ~label:"Kessig Flamebreather ping" On_you_cast_noncreature (Deal_damage_each_opponent 1) ]
   ; base_def
+      ~coverage:(Partial "Berzerker forced combat omitted and damage-prevention transfer picks first opponent")
       "Khârn the Betrayer"
       ~triggers:[ trig ~label:"Khârn Sigil of Corruption" On_lose_control_of_self (Draw 2) ]
   ; base_def
+      ~coverage:(Partial "optional 'may draw' for each player is auto-accepted")
       "Kwain, Itinerant Meddler"
       ~activated:
         [ act
@@ -1835,6 +1898,7 @@ let all_card_defs : Card_def.t list =
             Kwain_activate
         ]
   ; base_def
+      ~coverage:(Partial "grow trigger omits mana-spent > power condition")
       "Liberator, Urza's Battlethopter"
       ~extra_keywords:[ Flash; Flying ]
       ~statics:[ Grant_flash_to_artifacts_colorless ]
@@ -1845,6 +1909,7 @@ let all_card_defs : Card_def.t list =
       ~statics:[ Liesa_commander_life_tax ]
       ~triggers:[ trig ~label:"Liesa spell tax" On_any_player_casts_spell (Lose_life 2) ]
   ; base_def
+      ~coverage:(Partial "ETB destroy restricted to opponent artifacts/enchantments")
       "Loran of the Third Path"
       ~extra_keywords:[ Vigilance ]
       ~triggers:
@@ -1874,6 +1939,7 @@ let all_card_defs : Card_def.t list =
         ]
   ; base_def "Master of Etherium" ~statics:[ Master_of_etherium_cda_and_lord ]
   ; base_def
+      ~coverage:(Partial "sacrifice-2-artifacts cost auto-picks artifacts instead of player choice")
       "Metalwork Colossus"
       ~statics:[ Cost_reduction_noncreature_artifacts_mv ]
       ~activated:
@@ -1884,6 +1950,7 @@ let all_card_defs : Card_def.t list =
             Return_self_from_gy_to_hand
         ]
   ; base_def
+      ~coverage:(Partial "mill 3 always targets controller instead of target player")
       "Necron Deathmark"
       ~extra_keywords:[ Flash ]
       ~triggers:
@@ -1894,11 +1961,13 @@ let all_card_defs : Card_def.t list =
             (Sequence [ Destroy_target { cant_regenerate = false }; Mill_self 3 ])
         ]
   ; base_def
+      ~coverage:(Partial "goads only target instead of all suspected creatures and omits opponent-combat-damage draw trigger")
       "Nelly Borca, Impulsive Accuser"
       ~extra_keywords:[ Vigilance ]
       ~triggers:
         [ trig ~label:"Nelly Borca suspect & goad" ~target:Target_opponent_creature On_self_attacks Nelly_borca_attack ]
   ; base_def
+      ~coverage:(Partial "life-gain trigger auto-pays capped at 3 life instead of optional full payment")
       "Niv-Mizzet, Ghost Counsel"
       ~extra_keywords:[ Flying ]
       ~triggers:[ trig ~label:"Niv-Mizzet life-to-cards" On_you_gain_life Niv_mizzet_pay_life_draw ]
@@ -1909,6 +1978,7 @@ let all_card_defs : Card_def.t list =
             (Sequence [ Each_opp_loses_life 1; Gain_life 1 ])
         ]
   ; base_def
+      ~coverage:(Partial "MDFC shock payment auto-decided and ETB auto-picks graveyard instant/sorcery")
       "Pinnacle Monk"
       ~extra_keywords:[ Prowess ]
       ~mdfc_land:{ name = "Mystic Peak"; colors = [ R ]; etb = Shock_pay_2_life }
@@ -1920,6 +1990,7 @@ let all_card_defs : Card_def.t list =
             (Return_gy_card_to_hand Target_own_gy_instant_or_sorcery)
         ]
   ; base_def
+      ~coverage:(Partial "discard and graveyard-exile costs are engine-chosen instead of player-chosen")
       "Psychic Frog"
       ~triggers:[ trig ~label:"Psychic Frog draw" On_self_combat_damage_to_player (Draw 1) ]
       ~activated:
@@ -1941,6 +2012,7 @@ let all_card_defs : Card_def.t list =
       ~statics:[ Razorkin_first_strike_your_turn ]
       ~triggers:[ trig ~label:"Razorkin Needlehead ping" On_opp_draws (Deal_damage_to_target 1) ]
   ; base_def
+      ~coverage:(Partial "sacrifice-2-artifacts cost auto-picks artifacts instead of player choice")
       "Sai, Master Thopterist"
       ~triggers:
         [ trig
@@ -1961,6 +2033,7 @@ let all_card_defs : Card_def.t list =
         ; trig ~label:"Scrawling Crawler draw ping" On_opp_draws (Target_opp_loses_life 1)
         ]
   ; base_def
+      ~coverage:(Partial "Sokratic Dialogue target restricted to opponent creatures")
       "Sokrates, Athenian Teacher"
       ~extra_keywords:[ Defender ]
       ~statics:[ Sokrates_hexproof_untapped ]
@@ -1971,11 +2044,15 @@ let all_card_defs : Card_def.t list =
             ~target:Target_opponent_creature
             Sokrates_activate
         ]
-  ; base_def "Sorin of House Markov" ~extra_keywords:[ Lifelink; Extort ]
+  ; base_def
+      ~coverage:(Partial "Transform into Sorin, Ravenous Neonate planeswalker back face not implemented")
+      "Sorin of House Markov"
+      ~extra_keywords:[ Lifelink; Extort ]
   ; base_def
       "Soul Warden"
       ~triggers:[ trig ~label:"Soul Warden gain 1" On_etb_other_creature (Gain_life 1) ]
   ; base_def
+      ~coverage:(Partial "donation recipient chosen on resolution instead of on activation")
       "Stiltzkin, Moogle Merchant"
       ~extra_keywords:[ Lifelink ]
       ~activated:
@@ -1986,6 +2063,7 @@ let all_card_defs : Card_def.t list =
             (Sequence [ Donate_target_to_opponent; Draw 1 ])
         ]
   ; base_def
+      ~coverage:(Partial "Magecraft triggers on casting instant/sorcery only; does not trigger on copies")
       "Storm-Kiln Artist"
       ~statics:[ Storm_kiln_artist_power ]
       ~triggers:
@@ -1995,12 +2073,14 @@ let all_card_defs : Card_def.t list =
             (Create_tokens { token = Token_spec.treasure; count = 1; for_opponent = false })
         ]
   ; base_def
+      ~coverage:(Partial "gain-1 trigger also fires on own artifacts and omits optional 'may' choice")
       "Suture Priest"
       ~triggers:
         [ trig ~label:"Suture Priest gain 1" On_etb_own_creature_or_artifact (Gain_life 1)
         ; trig ~label:"Suture Priest opp loses 1" On_etb_opp_creature (Target_opp_loses_life 1)
         ]
   ; base_def
+      ~coverage:(Partial "Soulbond pairing mechanic not implemented")
       "Tandem Lookout"
       ~extra_keywords:[ Soulbond ]
       ~triggers:[ trig ~label:"Tandem Lookout draw" On_enchanted_deals_damage_to_opp (Draw 1) ]
@@ -2014,6 +2094,7 @@ let all_card_defs : Card_def.t list =
             (Create_tokens { token = Token_spec.knight_2_2; count = 1; for_opponent = false })
         ]
   ; base_def
+      ~coverage:(Partial "loot discard is engine-chosen and dies trigger returns immediately instead of next end step")
       "The Locust God"
       ~extra_keywords:[ Flying ]
       ~triggers:
@@ -2030,6 +2111,7 @@ let all_card_defs : Card_def.t list =
             (Loot { draw = 1; discard = 1 })
         ]
   ; base_def
+      ~coverage:(Partial "top-of-library peek not exposed in Seat_view and standalone unattach not offered")
       "The Reality Chip"
       ~subtypes:[ Equipment ]
       ~statics:[ Play_from_top_when_attached ]
@@ -2052,18 +2134,22 @@ let all_card_defs : Card_def.t list =
             (Deal_damage_each_opponent 1)
         ]
   ; base_def
+      ~coverage:(Partial "ETB auto-picks first graveyard instant and resolves directly instead of casting on stack")
       "Torrential Gearhulk"
       ~extra_keywords:[ Flash ]
       ~triggers:[ trig ~label:"Torrential Gearhulk cast instant" On_etb_self Torrential_gearhulk_etb ]
   ; base_def
+      ~coverage:(Partial "auto-picks first matching artifact in library instead of player-chosen search")
       "Tribute Mage"
       ~triggers:
         [ trig ~label:"Tribute Mage tutor MV 2 artifact" On_etb_self (Search_artifact_to_hand { max_mv = 2; exact_mv = true }) ]
   ; base_def
+      ~coverage:(Partial "auto-picks first matching artifact in library instead of player-chosen search")
       "Trinket Mage"
       ~triggers:
         [ trig ~label:"Trinket Mage tutor MV <= 1 artifact" On_etb_self (Search_artifact_to_hand { max_mv = 1; exact_mv = false }) ]
   ; base_def
+      ~coverage:(Partial "attack win condition executes inline during Declare_attackers instead of via stack trigger")
       "Twenty-Toed Toad"
       ~statics:[ Max_hand_size_twenty ]
       ~triggers:
@@ -2084,6 +2170,7 @@ let all_card_defs : Card_def.t list =
             (Deal_damage_each_opponent 1)
         ]
   ; base_def
+      ~coverage:(Partial "Transform into The Great Work Saga back face not implemented")
       "Urabrask"
       ~extra_keywords:[ First_strike ]
       ~triggers:
@@ -2094,6 +2181,7 @@ let all_card_defs : Card_def.t list =
             (Sequence [ Deal_damage_to_target 1; Add_mana (Color R, 1) ])
         ]
   ; base_def
+      ~coverage:(Partial "activated {5} spin requires paying exiled card's mana cost instead of casting for free")
       "Urza, Lord High Artificer"
       ~statics:[ Urza_artifacts_tap_for_blue ]
       ~triggers:
@@ -2120,6 +2208,7 @@ let all_card_defs : Card_def.t list =
             (Pump_target_eot (-1, -1))
         ]
   ; base_def
+      ~coverage:(Partial "power-based mana ability not restricted to once per turn during your turn")
       "Vivi Ornitier"
       ~mana_abilities:[ Vivi_power_mana ]
       ~triggers:
@@ -2129,10 +2218,12 @@ let all_card_defs : Card_def.t list =
             (Sequence [ Add_counters_self (Plus_one, 1); Deal_damage_each_opponent 1 ])
         ]
   ; base_def
+      ~coverage:(Partial "channel approximates look-2-pick-1 as heuristic surveil 1 + draw 1")
       "Waker of Waves"
       ~statics:[ Waker_of_waves_debuff ]
       ~channel:(mc ~generic:1 [ U ], No_target, Sequence [ Surveil 1; Draw 1 ])
   ; base_def
+      ~coverage:(Partial "MDFC shock payment auto-decided instead of player-chosen")
       "Witch Enchanter"
       ~mdfc_land:{ name = "Witch-Blessed Meadow"; colors = [ W ]; etb = Shock_pay_2_life }
       ~triggers:
@@ -2143,10 +2234,12 @@ let all_card_defs : Card_def.t list =
             (Destroy_target { cant_regenerate = false })
         ]
   ; base_def
+      ~coverage:(Partial "opponent sacrifices and controller graveyard return are engine-chosen")
       "Witch of the Moors"
       ~extra_keywords:[ Deathtouch ]
       ~triggers:[ trig ~label:"Witch of the Moors end step" On_your_end_step Witch_of_the_moors_end_step ]
   ; base_def
+      ~coverage:(Partial "LTB creates fixed 2 Soldiers instead of scaling with quest counters")
       "Yes Man, Personal Securitron"
       ~triggers:
         [ trig
@@ -2162,6 +2255,7 @@ let all_card_defs : Card_def.t list =
             (Sequence [ Add_counters_self (Quest, 1); Draw 2; Donate_self_to_opponent ])
         ]
   ; base_def
+      ~coverage:(Partial "donation recipient chosen on resolution instead of as activation target")
       "Zedruu the Greathearted"
       ~triggers:[ trig ~label:"Zedruu upkeep" On_your_upkeep Zedruu_upkeep ]
       ~activated:
@@ -2183,6 +2277,7 @@ let all_card_defs : Card_def.t list =
            ; arcane_denial = false
            })
   ; base_def
+      ~coverage:(Partial "target restricted to opponent nonland permanents")
       "Anguished Unmaking"
       ~spell_target:Target_opponent_nonland_permanent
       ~spell_effect:(Sequence [ Exile_target; Lose_life 3 ])
@@ -2196,14 +2291,29 @@ let all_card_defs : Card_def.t list =
       ~mana_cost_override:(mc ~generic:1 ~hybrid:[ W, B ] [])
       ~spell_effect:Batwing_brume
   ; base_def
+      ~coverage:(Partial "always pays 3 life (omits discard option) and targets only opponent creatures")
       "Bitter Triumph"
       ~additional_life_or_discard:3
       ~spell_target:Target_opponent_creature
       ~spell_effect:(Destroy_target { cant_regenerate = false })
-  ; base_def "Brainstorm" ~spell_effect:Brainstorm
-  ; base_def "Chaos Warp" ~spell_target:Target_opponent_nonland_permanent ~spell_effect:Chaos_warp
-  ; base_def "Clever Concealment" ~extra_keywords:[ Convoke ] ~spell_effect:Clever_concealment
-  ; base_def "Consider" ~spell_effect:(Sequence [ Surveil 1; Draw 1 ])
+  ; base_def
+      ~coverage:(Partial "put-back cards and order are engine-chosen instead of player-chosen")
+      "Brainstorm"
+      ~spell_effect:Brainstorm
+  ; base_def
+      ~coverage:(Partial "target restricted to opponent nonland permanents instead of any permanent")
+      "Chaos Warp"
+      ~spell_target:Target_opponent_nonland_permanent
+      ~spell_effect:Chaos_warp
+  ; base_def
+      ~coverage:(Partial "phases out all own nonlands instead of player-chosen subset")
+      "Clever Concealment"
+      ~extra_keywords:[ Convoke ]
+      ~spell_effect:Clever_concealment
+  ; base_def
+      ~coverage:(Partial "surveil 1 uses heuristic instead of player choice")
+      "Consider"
+      ~spell_effect:(Sequence [ Surveil 1; Draw 1 ])
   ; base_def
       "Counterspell"
       ~spell_target:Target_spell
@@ -2214,13 +2324,21 @@ let all_card_defs : Card_def.t list =
       ~spell_target:Target_opponent_nonland_permanent
       ~spell_effect:Bounce_target
       ~overload:(mc ~generic:6 [ U ], Board_bounce_nonland { opp_only = true; nonhistoric_only = false })
-  ; base_def "Dawn's Truce" ~spell_effect:Dawns_truce
+  ; base_def
+      ~coverage:(Partial "always gifts first opponent (no gift choice) and omits player hexproof")
+      "Dawn's Truce"
+      ~spell_effect:Dawns_truce
   ; base_def "Despark" ~spell_target:Target_permanent_mv_ge_4 ~spell_effect:Exile_target
   ; base_def
       "Desynchronization"
       ~spell_effect:(Board_bounce_nonland { opp_only = false; nonhistoric_only = true })
-  ; base_def "Dig Through Time" ~extra_keywords:[ Delve ] ~spell_effect:Dig_through_time
   ; base_def
+      ~coverage:(Partial "takes top 2 of 7 instead of player-chosen 2 cards and bottom order")
+      "Dig Through Time"
+      ~extra_keywords:[ Delve ]
+      ~spell_effect:Dig_through_time
+  ; base_def
+      ~coverage:(Partial "target for chosen mode is auto-selected instead of player-chosen")
       "Drown in the Loch"
       ~spell_effect:
         (Modal
@@ -2242,6 +2360,7 @@ let all_card_defs : Card_def.t list =
       ~spell_effect:(Deal_damage_to_target 1)
       ~overload:(mc ~generic:1 [ R ], Deal_damage_each_opp_creature 1)
   ; base_def
+      ~coverage:(Partial "MDFC shock auto-decided and targets only opponent creatures (omits planeswalkers)")
       "Fell the Profane"
       ~mdfc_land:{ name = "Fell Mire"; colors = [ B ]; etb = Shock_pay_2_life }
       ~spell_target:Target_opponent_creature
@@ -2253,22 +2372,29 @@ let all_card_defs : Card_def.t list =
       ~spell_effect:
         (Counter_target_spell { unless_pay = None; give_tokens = None; arcane_denial = false })
   ; base_def
+      ~coverage:(Partial "discard 2 and untap 3 lands are engine-chosen instead of player-chosen")
       "Frantic Search"
       ~spell_effect:(Sequence [ Loot { draw = 2; discard = 2 }; Untap_lands 3 ])
   ; base_def
+      ~coverage:(Partial "target restricted to opponent nonland permanents instead of any permanent")
       "Generous Gift"
       ~spell_target:Target_opponent_nonland_permanent
       ~spell_effect:(Destroy_target_and_give_token Token_spec.elephant_3_3)
-  ; base_def "Gifts Ungiven" ~spell_effect:Gifts_ungiven
+  ; base_def
+      ~coverage:(Partial "takes top 4 cards and splits 2/2 automatically without search or opponent choice")
+      "Gifts Ungiven"
+      ~spell_effect:Gifts_ungiven
   ; base_def
       "Go for the Throat"
       ~spell_target:Target_nonartifact_creature
       ~spell_effect:(Destroy_target { cant_regenerate = false })
   ; base_def
+      ~coverage:(Partial "target restricted to opponent creatures")
       "Infernal Grasp"
       ~spell_target:Target_opponent_creature
       ~spell_effect:(Sequence [ Destroy_target { cant_regenerate = false }; Lose_life 2 ])
   ; base_def
+      ~coverage:(Partial "opponent's optional {3} payment is auto-paid if affordable")
       "Metallic Rebuke"
       ~extra_keywords:[ Improvise ]
       ~spell_target:Target_spell
@@ -2283,9 +2409,17 @@ let all_card_defs : Card_def.t list =
       ~spell_target:Target_noncreature_spell
       ~spell_effect:
         (Counter_target_spell { unless_pay = None; give_tokens = None; arcane_denial = false })
-  ; base_def "Opt" ~spell_effect:(Sequence [ Scry 1; Draw 1 ])
-  ; base_def "Path to Exile" ~spell_target:Target_opponent_creature ~spell_effect:Exile_target_and_fetch_basic
   ; base_def
+      ~coverage:(Partial "scry 1 uses heuristic instead of player choice")
+      "Opt"
+      ~spell_effect:(Sequence [ Scry 1; Draw 1 ])
+  ; base_def
+      ~coverage:(Partial "auto-picks first basic land without optional 'may' choice; target restricted to opponent creatures")
+      "Path to Exile"
+      ~spell_target:Target_opponent_creature
+      ~spell_effect:Exile_target_and_fetch_basic
+  ; base_def
+      ~coverage:(Partial "target restricted to opponent creatures")
       "Pongify"
       ~spell_target:Target_opponent_creature
       ~spell_effect:(Destroy_target_and_give_token Token_spec.ape_3_3)
@@ -2295,6 +2429,7 @@ let all_card_defs : Card_def.t list =
       ~spell_target:Target_artifact_or_creature
       ~spell_effect:(Exile_target_and_give_token Token_spec.elemental_4_4)
   ; base_def
+      ~coverage:(Partial "planeswalker sacrifice mode is Nop and creature sacrifices are engine-chosen")
       "Sheoldred's Edict"
       ~spell_effect:
         (Modal
@@ -2314,6 +2449,7 @@ let all_card_defs : Card_def.t list =
                ]
            })
   ; base_def
+      ~coverage:(Partial "MDFC shock payment auto-decided instead of player-chosen")
       "Sink into Stupor"
       ~mdfc_land:{ name = "Soporific Springs"; colors = [ U ]; etb = Shock_pay_2_life }
       ~spell_target:Target_spell_or_opponent_nonland
@@ -2328,12 +2464,20 @@ let all_card_defs : Card_def.t list =
            ; arcane_denial = false
            })
   ; base_def
+      ~coverage:(Partial "target restricted to opponent creatures")
       "Swords to Plowshares"
       ~spell_target:Target_opponent_creature
       ~spell_effect:Exile_target_and_gain_power_life
-  ; base_def "Teferi's Protection" ~spell_effect:Teferis_protection
-  ; base_def "Thirst for Knowledge" ~spell_effect:Thirst_for_knowledge
   ; base_def
+      ~coverage:(Partial "omits protection-from-everything targeting immunity and attached-aura phasing details")
+      "Teferi's Protection"
+      ~spell_effect:Teferis_protection
+  ; base_def
+      ~coverage:(Partial "artifact-vs-two-card discard choice is engine-chosen")
+      "Thirst for Knowledge"
+      ~spell_effect:Thirst_for_knowledge
+  ; base_def
+      ~coverage:(Partial "redirect mode is Nop, can't-block targets 1 creature instead of 1-2, and modal targets are auto-selected")
       "Untimely Malfunction"
       ~spell_effect:
         (Modal
@@ -2347,6 +2491,7 @@ let all_card_defs : Card_def.t list =
                ]
            })
   ; base_def
+      ~coverage:(Partial "bottoms fixed half of hand instead of player-chosen cards")
       "Valakut Awakening"
       ~mdfc_land:{ name = "Valakut Stoneforge"; colors = [ R ]; etb = Always_tapped }
       ~spell_effect:Valakut_awakening
@@ -2359,6 +2504,7 @@ let all_card_defs : Card_def.t list =
   (* ==================== 34 SORCERIES ==================== *)
   ; base_def "Approach of the Second Sun" ~spell_effect:Approach_of_the_second_sun
   ; base_def
+      ~coverage:(Partial "non-overload target restricted to opponent creatures")
       "Damn"
       ~spell_target:Target_opponent_creature
       ~spell_effect:(Destroy_target { cant_regenerate = true })
@@ -2369,13 +2515,21 @@ let all_card_defs : Card_def.t list =
       "Debt to the Deathless"
       ~mana_cost_override:(mc ~x_count:1 [ W; W; B; B ])
       ~spell_effect:Debt_to_the_deathless
-  ; base_def "End the Festivities" ~spell_effect:(Deal_damage_each_opp_and_creatures 1)
-  ; base_def "Expressive Iteration" ~spell_effect:Expressive_iteration
   ; base_def
+      ~coverage:(Partial "omits 1 damage to opponents' planeswalkers")
+      "End the Festivities"
+      ~spell_effect:(Deal_damage_each_opp_and_creatures 1)
+  ; base_def
+      ~coverage:(Partial "top-3 assignment (hand/exile/bottom) is engine-fixed instead of player-chosen")
+      "Expressive Iteration"
+      ~spell_effect:Expressive_iteration
+  ; base_def
+      ~coverage:(Partial "discard 2 is engine-chosen instead of player-chosen")
       "Faithless Looting"
       ~flashback:(mc ~generic:2 [ R ])
       ~spell_effect:(Loot { draw = 2; discard = 2 })
   ; base_def
+      ~coverage:(Partial "exile-graveyards mode exiles opponents' graveyards only instead of all graveyards")
       "Farewell"
       ~spell_effect:
         (Modal
@@ -2392,27 +2546,39 @@ let all_card_defs : Card_def.t list =
                ]
            })
   ; base_def
+      ~coverage:(Partial "Retrace casting from graveyard not implemented")
       "Flame Jab"
       ~extra_keywords:[ Retrace ]
       ~spell_target:Any_target
       ~spell_effect:(Deal_damage_to_target 1)
-  ; base_def "Forked Bolt" ~spell_target:Any_target ~spell_effect:(Deal_damage_to_target 2)
+  ; base_def
+      ~coverage:(Partial "always deals 2 to one target; cannot divide 1+1 among two targets")
+      "Forked Bolt"
+      ~spell_target:Any_target
+      ~spell_effect:(Deal_damage_to_target 2)
   ; base_def
       "Fumigate"
       ~spell_effect:
         (Board_wipe_creatures { gain_life_per_destroyed = true; nonartifact_only = false; exile = false })
   ; base_def
+      ~coverage:(Partial "omits revealing target player's hand to caster")
       "Gitaxian Probe"
       ~mana_cost_override:(mc ~phyrexian:[ U ] [])
       ~spell_target:Opponent_player
       ~spell_effect:(Draw 1)
   ; base_def
+      ~coverage:(Partial "Storm copies reuse original target instead of allowing new targets per copy")
       "Grapeshot"
       ~extra_keywords:[ Storm ]
       ~spell_target:Any_target
       ~spell_effect:(Deal_damage_to_target 1)
-  ; base_def "Harmless Offering" ~spell_target:Target_own_permanent ~spell_effect:Donate_target_to_opponent
   ; base_def
+      ~coverage:(Partial "donation recipient chosen on resolution instead of on cast")
+      "Harmless Offering"
+      ~spell_target:Target_own_permanent
+      ~spell_effect:Donate_target_to_opponent
+  ; base_def
+      ~coverage:(Partial "mana mode hardcodes 4 {R} instead of opponent hand size and dual-mode not gated by commander")
       "Jeska's Will"
       ~spell_effect:
         (Modal
@@ -2424,23 +2590,43 @@ let all_card_defs : Card_def.t list =
                ; "Add {R} per card in opponent's hand", Opponent_player, Add_mana (Color R, 4)
                ]
            })
-  ; base_def "Minds Aglow" ~spell_effect:Minds_aglow
+  ; base_def
+      ~coverage:(Partial "Join Forces opponent payments not implemented and mana cost omits X scaling")
+      "Minds Aglow"
+      ~spell_effect:Minds_aglow
   ; base_def "Night's Whisper" ~spell_effect:(Sequence [ Draw 2; Lose_life 2 ])
   ; base_def
       "Playful Shove"
       ~spell_target:Any_target
       ~spell_effect:(Sequence [ Deal_damage_to_target 1; Draw 1 ])
-  ; base_def "Ponder" ~spell_effect:Ponder
-  ; base_def "Preordain" ~spell_effect:(Sequence [ Scry 2; Draw 1 ])
-  ; base_def "Promise of Loyalty" ~spell_effect:Promise_of_loyalty
+  ; base_def
+      ~coverage:(Partial "omits top-3 reorder and optional shuffle (draws 1 directly)")
+      "Ponder"
+      ~spell_effect:Ponder
+  ; base_def
+      ~coverage:(Partial "scry 2 uses heuristic instead of player choice")
+      "Preordain"
+      ~spell_effect:(Sequence [ Scry 2; Draw 1 ])
+  ; base_def
+      ~coverage:(Partial "kept creature per player is engine-chosen instead of chosen by each player")
+      "Promise of Loyalty"
+      ~spell_effect:Promise_of_loyalty
   ; base_def
       "Prosperity"
       ~mana_cost_override:(mc ~x_count:1 [ U ])
       ~spell_effect:Each_player_draws_x
   ; base_def "Reckless Impulse" ~spell_effect:(Impulse_exile { count = 2; until_next_turn = true })
-  ; base_def "Revival" ~spell_effect:Revival_revenge
-  ; base_def "Role Reversal" ~spell_target:Target_own_permanent ~spell_effect:Exchange_control_targets
   ; base_def
+      ~coverage:(Partial "omits Revenge split half and auto-picks graveyard creature for Revival")
+      "Revival"
+      ~spell_effect:Revival_revenge
+  ; base_def
+      ~coverage:(Partial "opponent permanent to exchange is auto-selected instead of player-chosen")
+      "Role Reversal"
+      ~spell_target:Target_own_permanent
+      ~spell_effect:Exchange_control_targets
+  ; base_def
+      ~coverage:(Partial "MDFC shock payment auto-decided instead of player-chosen")
       "Sea Gate Restoration"
       ~mdfc_land:{ name = "Sea Gate, Reborn"; colors = [ U ]; etb = Shock_pay_2_life }
       ~spell_effect:Sea_gate_restoration
@@ -2449,6 +2635,7 @@ let all_card_defs : Card_def.t list =
       ~spell_target:Any_player
       ~spell_effect:(Sequence [ Target_player_draws 2; Target_player_loses_life 2 ])
   ; base_def
+      ~coverage:(Partial "target for chosen mode is auto-selected instead of player-chosen")
       "Smash to Dust"
       ~spell_effect:
         (Modal
@@ -2461,7 +2648,10 @@ let all_card_defs : Card_def.t list =
                ; "Destroy target creature with defender", Target_creature_with_defender, Destroy_target { cant_regenerate = false }
                ]
            })
-  ; base_def "Starfall Invocation" ~spell_effect:Starfall_invocation
+  ; base_def
+      ~coverage:(Partial "Gift a card choice and creature reanimation not implemented")
+      "Starfall Invocation"
+      ~spell_effect:Starfall_invocation
   ; base_def "Tectonic Hazard" ~spell_effect:(Deal_damage_each_opp_and_creatures 1)
   ; base_def
       "Their Name Is Death"
@@ -2469,7 +2659,10 @@ let all_card_defs : Card_def.t list =
         (Board_wipe_creatures { gain_life_per_destroyed = false; nonartifact_only = true; exile = false })
   ; base_def "Toxic Deluge" ~additional_pay_x_life:true ~spell_effect:Toxic_deluge
   ; base_def "Treasure Cruise" ~extra_keywords:[ Delve ] ~spell_effect:(Draw 3)
-  ; base_def "Unmarked Grave" ~spell_effect:Search_nonlegendary_to_gy
+  ; base_def
+      ~coverage:(Partial "auto-picks first nonlegendary nonland in library instead of player-chosen search")
+      "Unmarked Grave"
+      ~spell_effect:Search_nonlegendary_to_gy
   ; base_def "Wrenn's Resolve" ~spell_effect:(Impulse_exile { count = 2; until_next_turn = true })
   ]
 ;;

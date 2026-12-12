@@ -3902,13 +3902,15 @@ let rec resolve_effect
      | None -> ());
     "Dawn's Truce: permanents gained hexproof and indestructible until EOT"
   | Toxic_deluge ->
-    let x = Int.max 1 x_value in
-    add_eot_effect
-      t
-      ~source_id:(Some source_id)
-      ~source_controller:controller
-      ~filter:All_creatures
-      ~modification:(Modify_pt (-x, -x));
+    let x = Int.max 0 x_value in
+    if x > 0
+    then
+      add_eot_effect
+        t
+        ~source_id:(Some source_id)
+        ~source_controller:controller
+        ~filter:All_creatures
+        ~modification:(Modify_pt (-x, -x));
     sprintf "Toxic Deluge: all creatures get -%d/-%d until EOT" x x
   | Debt_to_the_deathless ->
     let drain = Int.max 0 x_value * 2 in

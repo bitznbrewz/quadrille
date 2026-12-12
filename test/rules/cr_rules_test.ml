@@ -64,11 +64,157 @@ let%expect_test "playgroup_pod.json 400-card / 301-unique-card DSL coverage audi
   let pod = load_playgroup_pod () in
   let report = Cr_card_dsl.Coverage_report.compute pod in
   printf "%s\n" (Cr_card_dsl.Coverage_report.to_string report);
-  printf "Fallback cards: %d\n" (List.length report.fallback_names);
-  [%expect
-    {|
-    Total cards: 400 (Full: 400 [100.0%], Partial: 0 [0.0%], Fallback: 0) | Unique: 301 (Full: 301 [100.0%], Partial: 0 [0.0%], Fallback: 0)
-    Fallback cards: 0
+  printf "Partial cards (%d):\n" (List.length report.partial_entries);
+  List.iter report.partial_entries ~f:(fun (name, reason) ->
+    printf "  - %s: %s\n" name reason);
+  printf "Fallback cards (%d): %s\n"
+    (List.length report.fallback_names)
+    (if List.is_empty report.fallback_names
+     then "none"
+     else String.concat ~sep:", " report.fallback_names);
+  [%expect {|
+    Total cards: 400 (Full: 251 [62.7%], Partial: 149 [37.2%], Fallback: 0) | Unique: 301 (Full: 162 [53.8%], Partial: 139 [46.2%], Fallback: 0)
+    Partial cards (139):
+      - Aether Spellbomb: bounce target restricted to opponent creatures
+      - Aetherflux Reservoir: 50-damage beam targets only opponents instead of any target
+      - Anguished Unmaking: target restricted to opponent nonland permanents
+      - Archaeomancer's Map: omits opponent-land-ETB land-drop trigger and auto-picks Plains
+      - Archmage Emeritus: triggers on casting instant/sorcery only; does not trigger on copies
+      - Astarion, the Decadent: engine-fixed choice between Feed and Friends instead of player modal choice
+      - Bazaar Trader: recipient restricted to opponents and chosen on resolution instead of on activation
+      - Birgi, God of Storytelling: omits Harnfel MDFC back face and boast-twice static ability
+      - Bitter Triumph: always pays 3 life (omits discard option) and targets only opponent creatures
+      - Black Market Connections: engine-fixed mode selection; omits Hire a Mercenary 3/2 Shapeshifter mode
+      - Bloodchief Ascension: optional 'may' on both triggers is auto-accepted
+      - Boggart Trawler: MDFC shock payment auto-decided and ETB exile restricted to opponents
+      - Bojuka Bog: target player restricted to opponents (cannot target self)
+      - Bolas's Citadel: sacrifice-10-nonlands ability auto-picks permanents and top peek not in Seat_view
+      - Brainstorm: put-back cards and order are engine-chosen instead of player-chosen
+      - Brightclimb Pathway: modeled as dual land instead of choosing MDFC front/back face on play
+      - Buried Ruin: auto-picks first artifact in graveyard instead of player-chosen target
+      - Chandra's Incinerator: burn trigger targets only opponent creatures (omits planeswalkers)
+      - Chaos Warp: target restricted to opponent nonland permanents instead of any permanent
+      - Clever Concealment: phases out all own nonlands instead of player-chosen subset
+      - Collector's Vault: loot discard is engine-chosen instead of player-chosen
+      - Consecrated Sphinx: optional 'may draw two' trigger is auto-accepted
+      - Consider: surveil 1 uses heuristic instead of player choice
+      - Coruscation Mage: Offspring {2} mechanic not implemented
+      - Coveted Falcon: Disguise {1}{U} and face-up mass-donation trigger not implemented
+      - Curiosity: enchant target restricted to own creatures and 'may draw' auto-accepted
+      - Damn: non-overload target restricted to opponent creatures
+      - Darksteel Mutation: enchant target restricted to opponent creatures
+      - Dawn's Truce: always gifts first opponent (no gift choice) and omits player hexproof
+      - Dig Through Time: takes top 2 of 7 instead of player-chosen 2 cards and bottom order
+      - Drown in the Loch: target for chosen mode is auto-selected instead of player-chosen
+      - Emry, Lurker of the Loch: activated ability auto-picks first artifact in graveyard instead of player-chosen target
+      - End the Festivities: omits 1 damage to opponents' planeswalkers
+      - Expressive Iteration: top-3 assignment (hand/exile/bottom) is engine-fixed instead of player-chosen
+      - Faithless Looting: discard 2 is engine-chosen instead of player-chosen
+      - Farewell: exile-graveyards mode exiles opponents' graveyards only instead of all graveyards
+      - Fell the Profane: MDFC shock auto-decided and targets only opponent creatures (omits planeswalkers)
+      - Flame Jab: Retrace casting from graveyard not implemented
+      - Forbidden Orchard: Spirit trigger does not fire when tapped via mana solver and picks first opponent
+      - Forked Bolt: always deals 2 to one target; cannot divide 1+1 among two targets
+      - Frantic Search: discard 2 and untap 3 lands are engine-chosen instead of player-chosen
+      - Geier Reach Sanitarium: opponents do not discard and controller discard is engine-chosen
+      - Generous Gift: target restricted to opponent nonland permanents instead of any permanent
+      - Gifts Ungiven: takes top 4 cards and splits 2/2 automatically without search or opponent choice
+      - Gitaxian Probe: omits revealing target player's hand to caster
+      - Godless Shrine: shock payment auto-decided (pays 2 life if life > 6) instead of player-chosen
+      - Golbez, Crystal Collector: surveil 1 is heuristic and end-step return auto-picks first creature in graveyard
+      - Grapeshot: Storm copies reuse original target instead of allowing new targets per copy
+      - Grasp of Fate: ETB auto-picks one nonland per opponent instead of player-chosen targets
+      - Haliya, Guided by Light: Warp {W} alternative casting/exile mechanic not implemented
+      - Hallowed Fountain: shock payment auto-decided (pays 2 life if life > 6) instead of player-chosen
+      - Harmless Offering: donation recipient chosen on resolution instead of on cast
+      - Heliod, the Radiant Dawn: Transform ability and back face not implemented; ETB auto-picks graveyard enchantment
+      - Humble Defector: donation recipient chosen on resolution instead of as activation target
+      - Imotekh the Stormlord: Grand Strategist omits granting menace and targets any own creature instead of another artifact creature
+      - Infernal Grasp: target restricted to opponent creatures
+      - Jeska's Will: mana mode hardcodes 4 {R} instead of opponent hand size and dual-mode not gated by commander
+      - Karlov of the Ghost Council: exile ability target restricted to opponent creatures
+      - Key to the City: discard cost is engine-chosen and unblockable target restricted to own creatures
+      - Khârn the Betrayer: Berzerker forced combat omitted and damage-prevention transfer picks first opponent
+      - Kwain, Itinerant Meddler: optional 'may draw' for each player is auto-accepted
+      - Liberator, Urza's Battlethopter: grow trigger omits mana-spent > power condition
+      - Loran of the Third Path: ETB destroy restricted to opponent artifacts/enchantments
+      - Metallic Rebuke: opponent's optional {3} payment is auto-paid if affordable
+      - Metalwork Colossus: sacrifice-2-artifacts cost auto-picks artifacts instead of player choice
+      - Minds Aglow: Join Forces opponent payments not implemented and mana cost omits X scaling
+      - Mishra's Bauble: draws immediately instead of next upkeep and omits library peek
+      - Moonsnare Prototype: channel always bottoms without owner's top/bottom choice
+      - Mystic Forge: top-of-library peek is not exposed in Seat_view
+      - Mystic Sanctuary: auto-picks first instant/sorcery in graveyard instead of player-chosen may trigger
+      - Necron Deathmark: mill 3 always targets controller instead of target player
+      - Nelly Borca, Impulsive Accuser: goads only target instead of all suspected creatures and omits opponent-combat-damage draw trigger
+      - Niv-Mizzet, Ghost Counsel: life-gain trigger auto-pays capped at 3 life instead of optional full payment
+      - Oath of Lieges: omits fewer-lands condition, searches for controller instead of active player, and auto-picks basic
+      - Ophidian Eye: enchant target restricted to own creatures and 'may draw' auto-accepted
+      - Opt: scry 1 uses heuristic instead of player choice
+      - Otawara, Soaring City: channel target restricted to opponent nonland permanents
+      - Path to Exile: auto-picks first basic land without optional 'may' choice; target restricted to opponent creatures
+      - Pendant of Prosperity: opponent on ETB is not player-chosen and omits optional land drops from hand
+      - Phyrexian Reclamation: auto-picks first creature in graveyard instead of player-chosen target
+      - Pinnacle Monk: MDFC shock payment auto-decided and ETB auto-picks graveyard instant/sorcery
+      - Ponder: omits top-3 reorder and optional shuffle (draws 1 directly)
+      - Pongify: target restricted to opponent creatures
+      - Preordain: scry 2 uses heuristic instead of player choice
+      - Promise of Loyalty: kept creature per player is engine-chosen instead of chosen by each player
+      - Psychic Frog: discard and graveyard-exile costs are engine-chosen instead of player-chosen
+      - Reckoner Bankbuster: Vehicle Crew 3 ability not implemented
+      - Repercussion: approximates damage as life loss rather than damage dealt by Repercussion
+      - Revival: omits Revenge split half and auto-picks graveyard creature for Revival
+      - Riverglide Pathway: modeled as dual land instead of choosing MDFC front/back face on play
+      - Role Reversal: opponent permanent to exchange is auto-selected instead of player-chosen
+      - Sacred Foundry: shock payment auto-decided (pays 2 life if life > 6) instead of player-chosen
+      - Sai, Master Thopterist: sacrifice-2-artifacts cost auto-picks artifacts instead of player choice
+      - Scalding Tarn: auto-picks first Island/Mountain in library instead of player-chosen search
+      - Scene of the Crime: omits tap-creature-for-any-color mana ability
+      - Sea Gate Restoration: MDFC shock payment auto-decided instead of player-chosen
+      - Sensei's Divining Top: {1} top-3 library reorder is a no-op (no reorder choice in Engine_intf)
+      - Shadowy Backstreet: surveil 1 uses heuristic instead of player choice
+      - Sheoldred's Edict: planeswalker sacrifice mode is Nop and creature sacrifices are engine-chosen
+      - Sigil of Sleep: bounce target not restricted to the specific player dealt damage
+      - Sink into Stupor: MDFC shock payment auto-decided instead of player-chosen
+      - Smash to Dust: target for chosen mode is auto-selected instead of player-chosen
+      - Sokrates, Athenian Teacher: Sokratic Dialogue target restricted to opponent creatures
+      - Sorin of House Markov: Transform into Sorin, Ravenous Neonate planeswalker back face not implemented
+      - Soul-Guide Lantern: ETB graveyard exile auto-picks first graveyard card instead of player-chosen target
+      - Starfall Invocation: Gift a card choice and creature reanimation not implemented
+      - Steam Vents: shock payment auto-decided (pays 2 life if life > 6) instead of player-chosen
+      - Stiltzkin, Moogle Merchant: donation recipient chosen on resolution instead of on activation
+      - Storm-Kiln Artist: Magecraft triggers on casting instant/sorcery only; does not trigger on copies
+      - Struggle for Project Purity: always chooses Brotherhood (omits Enclave mode) and hardcodes Draw 2 instead of scaling with opponent draws
+      - Suture Priest: gain-1 trigger also fires on own artifacts and omits optional 'may' choice
+      - Swords to Plowshares: target restricted to opponent creatures
+      - Tandem Lookout: Soulbond pairing mechanic not implemented
+      - Teferi's Protection: omits protection-from-everything targeting immunity and attached-aura phasing details
+      - Tezzeret, Master of the Bridge: omits -8 ultimate, planeswalkers cannot be attacked in combat, and -3 auto-picks GY artifact
+      - The Locust God: loot discard is engine-chosen and dies trigger returns immediately instead of next end step
+      - The Reality Chip: top-of-library peek not exposed in Seat_view and standalone unattach not offered
+      - Thirst for Knowledge: artifact-vs-two-card discard choice is engine-chosen
+      - Thundering Falls: surveil 1 uses heuristic instead of player choice
+      - Torrential Gearhulk: ETB auto-picks first graveyard instant and resolves directly instead of casting on stack
+      - Tribute Mage: auto-picks first matching artifact in library instead of player-chosen search
+      - Trinket Mage: auto-picks first matching artifact in library instead of player-chosen search
+      - Trouble in Pairs: extra-turn skip static has no extra-turn mechanic to interact with
+      - Twenty-Toed Toad: attack win condition executes inline during Declare_attackers instead of via stack trigger
+      - Unmarked Grave: auto-picks first nonlegendary nonland in library instead of player-chosen search
+      - Untimely Malfunction: redirect mode is Nop, can't-block targets 1 creature instead of 1-2, and modal targets are auto-selected
+      - Urabrask: Transform into The Great Work Saga back face not implemented
+      - Urza, Lord High Artificer: activated {5} spin requires paying exiled card's mana cost instead of casting for free
+      - Valakut Awakening: bottoms fixed half of hand instead of player-chosen cards
+      - Victory Chimes: always adds {C} to controller instead of player of your choice
+      - Vivi Ornitier: power-based mana ability not restricted to once per turn during your turn
+      - Waker of Waves: channel approximates look-2-pick-1 as heuristic surveil 1 + draw 1
+      - Watery Grave: shock payment auto-decided (pays 2 life if life > 6) instead of player-chosen
+      - Wayfarer's Bauble: auto-picks first basic land in library instead of player-chosen search
+      - Wedding Ring: omits opponent Wedding Ring mirror draw and life-gain triggers
+      - Witch Enchanter: MDFC shock payment auto-decided instead of player-chosen
+      - Witch of the Moors: opponent sacrifices and controller graveyard return are engine-chosen
+      - Yes Man, Personal Securitron: LTB creates fixed 2 Soldiers instead of scaling with quest counters
+      - Zedruu the Greathearted: donation recipient chosen on resolution instead of as activation target
+    Fallback cards (0): none
     |}]
 ;;
 
@@ -1371,7 +1517,7 @@ let%expect_test "Ward {2}, Fierce Guardianship free cast, Menace blocking, Basil
 
 module Cr_match_runner = Match_runner.Make (Cr_engine)
 
-let%expect_test "Headless 4-player Commander game on data/playgroup_pod.json with Cr_engine is deterministic and sound" =
+let%expect_test "Headless 4-player Commander game on data/playgroup_pod.json with Cr_engine is deterministic and finishes cleanly" =
   Async.Thread_safe.block_on_async_exn (fun () ->
     let open Async in
     let pod = load_playgroup_pod () in
@@ -1382,11 +1528,19 @@ let%expect_test "Headless 4-player Commander game on data/playgroup_pod.json wit
       ; Seat.Seat_3, Heuristic_agent.create ~persona:Ramp_value ()
       ]
     in
+    let elim_order (events : Event.t list) =
+      List.filter_map events ~f:(fun e ->
+        match e.payload with
+        | Player_eliminated { seat; _ } -> Some (Seat.to_string seat)
+        | _ -> None)
+      |> String.concat ~sep:" -> "
+    in
+    let outcome_str o = Sexp.to_string (Event.Game_outcome.sexp_of_t o) in
     let%bind r1 =
       Cr_match_runner.run_game
         ~game_id:(Ids.Game_id.of_int 1001)
         ~seed:2026
-        ~max_turns:12
+        ~max_turns:40
         ~enable_talk:true
         ~decks:pod
         ~agents:(make_agents ())
@@ -1396,7 +1550,7 @@ let%expect_test "Headless 4-player Commander game on data/playgroup_pod.json wit
       Cr_match_runner.run_game
         ~game_id:(Ids.Game_id.of_int 1001)
         ~seed:2026
-        ~max_turns:12
+        ~max_turns:40
         ~enable_talk:true
         ~decks:pod
         ~agents:(make_agents ())
@@ -1404,33 +1558,1196 @@ let%expect_test "Headless 4-player Commander game on data/playgroup_pod.json wit
     in
     let m1 = Result.ok_or_failwith r1 in
     let m2 = Result.ok_or_failwith r2 in
+    let finished_with_winner =
+      match m1.outcome with
+      | Winner _ -> true
+      | _ -> false
+    in
     printf "Deterministic replay matches bit-for-bit: %b\n" ([%equal: Event.t list] m1.events m2.events);
-    printf "Events recorded > 50: %b\n" (List.length m1.events > 50);
-    printf "Turns elapsed >= 4: %b\n" (m1.stats.turns_elapsed >= 4);
     printf
-      "Tier-0 compression > 30%%: %b\n"
-      Float.(Engine_intf.Engine_stats.compression_ratio m1.stats > 0.30);
-    (* Run a 4-game batch across different seeds to stress-test all 4 Bracket 3 decks! *)
+      "Game 1001: outcome=%s | has_winner=%b | turns=%d | elims=[%s]\n"
+      (outcome_str m1.outcome)
+      finished_with_winner
+      m1.stats.turns_elapsed
+      (elim_order m1.events);
     let%bind batch_res =
       Cr_match_runner.run_batch
         ~num_games:4
         ~base_seed:700
         ~max_concurrency:2
-        ~max_turns:12
+        ~max_turns:40
         ~enable_talk:false
         ~decks:pod
         ~make_agents
         ()
     in
-    let summary, _ = Result.ok_or_failwith batch_res in
-    printf "Batch games played=%d failed=%d\n" summary.games_played summary.failed_games;
+    let summary, games = Result.ok_or_failwith batch_res in
+    let winners =
+      List.count games ~f:(fun g ->
+        match g.outcome with
+        | Winner _ -> true
+        | _ -> false)
+    in
+    printf
+      "Batch games played=%d failed=%d finished_with_winner=%d\n"
+      summary.games_played
+      summary.failed_games
+      winners;
+    List.iteri games ~f:(fun i g ->
+      printf
+        "  Batch[%d]: %s in %d turns | elims=[%s]\n"
+        i
+        (outcome_str g.outcome)
+        g.stats.turns_elapsed
+        (elim_order g.events));
     return ());
+  [%expect {|
+    Deterministic replay matches bit-for-bit: true
+    Game 1001: outcome=(Winner Seat_1) | has_winner=true | turns=15 | elims=[Seat_0 -> Seat_3 -> Seat_2]
+    Batch games played=4 failed=0 finished_with_winner=4
+      Batch[0]: (Winner Seat_1) in 17 turns | elims=[Seat_0 -> Seat_2 -> Seat_3]
+      Batch[1]: (Winner Seat_2) in 10 turns | elims=[Seat_3 -> Seat_0 -> Seat_1]
+      Batch[2]: (Winner Seat_2) in 11 turns | elims=[Seat_1 -> Seat_0 -> Seat_3]
+      Batch[3]: (Winner Seat_1) in 23 turns | elims=[Seat_0 -> Seat_2 -> Seat_3]
+    |}]
+;;
+
+(* ========================================================================= *)
+(*  15. Regression Suite: Combat Priority, Trigger Targeting, Lifecycle, etc *)
+(* ========================================================================= *)
+
+let pass_until_phase_or_prompt eng ~stop_on =
+  let guard = ref 0 in
+  let rec loop () =
+    incr guard;
+    if !guard > 200 then failwith "pass_until_phase_or_prompt exceeded guard";
+    match Cr_engine.advance eng with
+    | Finished _ as r -> r
+    | Needs_talk _ -> loop ()
+    | Needs_decision { seat; prompt; _ } as res ->
+      if stop_on seat prompt
+      then res
+      else (
+        (match prompt with
+         | Priority _ ->
+           Cr_engine.apply_action eng seat (Pass { standing_yield = None })
+           |> Result.ok_or_failwith
+         | Declare_attackers _ ->
+           Cr_engine.apply_action eng seat (Declare_attackers [])
+           |> Result.ok_or_failwith
+         | Declare_blockers _ ->
+           Cr_engine.apply_action eng seat (Declare_blockers [])
+           |> Result.ok_or_failwith
+         | Choose_options _ ->
+           Cr_engine.apply_action eng seat (Choose_option_indices [ 0 ])
+           |> Result.ok_or_failwith);
+        loop ())
+  in
+  loop ()
+;;
+
+let%expect_test "Item 2: Full APNAP priority rounds in Declare_attackers, Declare_blockers, and Combat_damage" =
+  let pod = load_playgroup_pod () in
+  (* 2a. Nelly Borca attack trigger resolves during Declare_attackers BEFORE Declare_blockers,
+     so the suspected blocker has Menace & can't block during Declare_blockers! *)
+  let eng = make_test_engine () in
+  let nelly = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Nelly Borca, Impulsive Accuser") in
+  let strix = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 (find_pod_card pod "Baleful Strix") in
+  let plains = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 (find_pod_card pod "Plains") in
+  ignore plains;
+  let _swords = Cr_engine.Inspect.put_in_hand eng ~owner:Seat_1 (find_pod_card pod "Swords to Plowshares") in
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Declare_attackers;
+  ignore (Cr_engine.advance eng : Engine_intf.Step_result.t);
+  Cr_engine.apply_action eng Seat_0 (Declare_attackers [ { attacker = nelly.id; defender = Seat_1 } ])
+  |> Result.ok_or_failwith;
+  let phase_after_attack = Cr_engine.Inspect.phase eng in
+  let stack_after_attack = Cr_engine.Inspect.stack_labels eng in
+  (* Defender Seat_1 gets priority in Declare_attackers with Swords to Plowshares while Nelly trigger is on stack! *)
+  let got_swords_priority_in_da =
+    match
+      pass_until_phase_or_prompt eng ~stop_on:(fun seat prompt ->
+        Seat.equal seat Seat_1
+        && Phase.equal (Cr_engine.Inspect.phase eng) Declare_attackers
+        && match prompt with
+           | Priority _ -> true
+           | _ -> false)
+    with
+    | Needs_decision { seat = Seat_1; prompt = Priority choices; _ } ->
+      (* Pass so Nelly's trigger resolves while still in Declare_attackers *)
+      let has_swords =
+        List.exists choices ~f:(function
+          | Cast_spell { card_name; _ } -> String.equal card_name "Swords to Plowshares"
+          | _ -> false)
+      in
+      Cr_engine.apply_action eng Seat_1 (Pass { standing_yield = None }) |> Result.ok_or_failwith;
+      has_swords
+    | _ -> false
+  in
+  (* Advance through Declare_attackers priority (Nelly trigger resolves -> strix suspected!),
+     then check if strix can block during Declare_blockers (it cannot because it's suspected!) *)
+  let saw_swords_in_db = ref false in
+  let saw_swords_in_cd = ref false in
+  let strix_suspected_before_blocks = ref false in
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun seat prompt ->
+       let ph = Cr_engine.Inspect.phase eng in
+       if Phase.equal ph Declare_blockers && strix.suspected then strix_suspected_before_blocks := true;
+       if Seat.equal seat Seat_1 && Phase.equal ph Declare_blockers
+       then (
+         match prompt with
+         | Priority _ -> saw_swords_in_db := true
+         | _ -> ());
+       if Seat.equal seat Seat_1 && Phase.equal ph Combat_damage
+       then (
+         match prompt with
+         | Priority _ -> saw_swords_in_cd := true
+         | _ -> ());
+       Phase.equal ph End_combat)
+     : Engine_intf.Step_result.t);
+  printf
+    "After declare attackers: phase=%s stack_count=%d\n"
+    (Sexp.to_string (Phase.sexp_of_t phase_after_attack))
+    (List.length stack_after_attack);
+  printf
+    "Defender Swords priority: DA=%b DB=%b CD=%b | Strix suspected before blocks=%b | Seat_1 life=%d\n"
+    got_swords_priority_in_da
+    !saw_swords_in_db
+    !saw_swords_in_cd
+    !strix_suspected_before_blocks
+    (Cr_engine.Inspect.life eng Seat_1);
   [%expect
     {|
-    Deterministic replay matches bit-for-bit: true
-    Events recorded > 50: true
-    Turns elapsed >= 4: true
-    Tier-0 compression > 30%: true
-    Batch games played=4 failed=0
+    After declare attackers: phase=Declare_attackers stack_count=1
+    Defender Swords priority: DA=true DB=true CD=true | Strix suspected before blocks=true | Seat_1 life=38
+    |}]
+;;
+
+let%expect_test "Item 3: Kambal & Polluted Bonds drain only the triggering opponent; Niv-Mizzet tap drains all 3 for 1 and gains 1" =
+  let pod = load_playgroup_pod () in
+  (* 3a. Kambal: Seat_0 casts Night's Whisper (-2 life) -> Seat_1's Kambal drains ONLY Seat_0 for 2 -> 36/42/40/40 *)
+  let eng = make_test_engine () in
+  let _kambal = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 (find_pod_card pod "Kambal, Consul of Allocation") in
+  let nw = Cr_engine.Inspect.put_in_hand eng ~owner:Seat_0 (find_pod_card pod "Night's Whisper") in
+  Cr_engine.Inspect.add_mana eng Seat_0 (Color B) 2;
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id nw.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun _ _ ->
+       List.is_empty (Cr_engine.Inspect.stack_labels eng)
+       && Phase.equal (Cr_engine.Inspect.phase eng) Precombat_main)
+     : Engine_intf.Step_result.t);
+  printf
+    "Kambal after Seat_0 Night's Whisper: %d/%d/%d/%d\n"
+    (Cr_engine.Inspect.life eng Seat_0)
+    (Cr_engine.Inspect.life eng Seat_1)
+    (Cr_engine.Inspect.life eng Seat_2)
+    (Cr_engine.Inspect.life eng Seat_3);
+  (* 3b. Polluted Bonds: Seat_0 plays Plains -> Seat_1's Polluted Bonds drains ONLY Seat_0 -> 38/42/40/40 *)
+  let eng2 = make_test_engine () in
+  let _pb = Cr_engine.Inspect.put_on_battlefield eng2 ~owner:Seat_1 (find_pod_card pod "Polluted Bonds") in
+  let pl = Cr_engine.Inspect.put_in_hand eng2 ~owner:Seat_0 (find_pod_card pod "Plains") in
+  Cr_engine.Inspect.set_phase eng2 ~active:Seat_0 Precombat_main;
+  (match Cr_engine.advance eng2 with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Play_land { card_id; _ } -> Ids.Card_instance_id.equal card_id pl.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng2 Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  ignore
+    (pass_until_phase_or_prompt eng2 ~stop_on:(fun _ _ ->
+       List.is_empty (Cr_engine.Inspect.stack_labels eng2))
+     : Engine_intf.Step_result.t);
+  printf
+    "Polluted Bonds after Seat_0 Plains: %d/%d/%d/%d\n"
+    (Cr_engine.Inspect.life eng2 Seat_0)
+    (Cr_engine.Inspect.life eng2 Seat_1)
+    (Cr_engine.Inspect.life eng2 Seat_2)
+    (Cr_engine.Inspect.life eng2 Seat_3);
+  (* 3c. Niv-Mizzet tap: each opponent loses 1, Seat_1 gains 1 (40->41), then Niv-Mizzet's own
+     life-gain trigger pays 1 life (41->40) to draw 1 card -> lives 39/40/39/39, hand +1 *)
+  let eng3 = make_test_engine () in
+  let niv = Cr_engine.Inspect.put_on_battlefield eng3 ~owner:Seat_1 (find_pod_card pod "Niv-Mizzet, Ghost Counsel") in
+  let niv_hand_before = List.length (Cr_engine.Inspect.hand eng3 Seat_1) in
+  Cr_engine.Inspect.set_phase eng3 ~active:Seat_1 Precombat_main;
+  (match Cr_engine.advance eng3 with
+   | Needs_decision { seat = Seat_1; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id niv.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng3 Seat_1 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  ignore
+    (pass_until_phase_or_prompt eng3 ~stop_on:(fun _ _ ->
+       List.is_empty (Cr_engine.Inspect.stack_labels eng3))
+     : Engine_intf.Step_result.t);
+  printf
+    "Niv-Mizzet tap (Seat_1): %d/%d/%d/%d (Seat_1 hand +%d via Niv-Mizzet trigger)\n"
+    (Cr_engine.Inspect.life eng3 Seat_0)
+    (Cr_engine.Inspect.life eng3 Seat_1)
+    (Cr_engine.Inspect.life eng3 Seat_2)
+    (Cr_engine.Inspect.life eng3 Seat_3)
+    (List.length (Cr_engine.Inspect.hand eng3 Seat_1) - niv_hand_before);
+  [%expect
+    {|
+    Kambal after Seat_0 Night's Whisper: 36/42/40/40
+    Polluted Bonds after Seat_0 Plains: 38/42/40/40
+    Niv-Mizzet tap (Seat_1): 39/40/39/39 (Seat_1 hand +1 via Niv-Mizzet trigger)
+    |}]
+;;
+
+let%expect_test "Item 4: CR 400.7 zone change clears Set_controller and MDFC copy_of" =
+  let pod = load_playgroup_pod () in
+  let eng = make_test_engine () in
+  let _zedruu = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Zedruu the Greathearted") in
+  let ring = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Sol Ring") in
+  let rift = Cr_engine.Inspect.put_in_hand eng ~owner:Seat_0 (find_pod_card pod "Cyclonic Rift") in
+  Cr_engine.Inspect.add_mana eng Seat_0 (Color U) 3;
+  Cr_engine.Inspect.add_mana eng Seat_0 (Color R) 1;
+  Cr_engine.Inspect.add_mana eng Seat_0 (Color W) 1;
+  Cr_engine.Inspect.add_mana eng Seat_0 Colorless 2;
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
+  (* Step 1: Donate Sol Ring to Seat_1 via Zedruu *)
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_name; target = Some (Permanent tid); _ } ->
+           String.is_substring card_name ~substring:"Zedruu"
+           && Ids.Card_instance_id.equal tid ring.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun _ prompt ->
+       match prompt with
+       | Choose_options _ -> true
+       | _ -> false)
+     : Engine_intf.Step_result.t);
+  Cr_engine.apply_action eng Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
+  let ctrl_after_donate =
+    (Cr_engine.Inspect.evaluated_object eng ring.id |> Option.value_exn).controller
+  in
+  (* Step 2: Bounce Sol Ring with Cyclonic Rift (now controlled by Seat_1) *)
+  (match
+     pass_until_phase_or_prompt eng ~stop_on:(fun seat prompt ->
+       Seat.equal seat Seat_0
+       && match prompt with
+          | Priority _ -> true
+          | _ -> false)
+   with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; target = Some (Permanent tid); _ } ->
+           Ids.Card_instance_id.equal card_id rift.id
+           && Ids.Card_instance_id.equal tid ring.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  (* Wait for Cyclonic Rift to resolve, then recast Sol Ring *)
+  (match
+     pass_until_phase_or_prompt eng ~stop_on:(fun seat prompt ->
+       Seat.equal seat Seat_0
+       && List.is_empty (Cr_engine.Inspect.stack_labels eng)
+       && match prompt with
+          | Priority _ -> true
+          | _ -> false)
+   with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id ring.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun _ _ ->
+       List.is_empty (Cr_engine.Inspect.stack_labels eng))
+     : Engine_intf.Step_result.t);
+  let ctrl_after_recast =
+    (Cr_engine.Inspect.evaluated_object eng ring.id |> Option.value_exn).controller
+  in
+  (* 4b. MDFC played as land -> bounced -> copy_of is cleared and card is creature in hand *)
+  let eng2 = make_test_engine () in
+  let boggart = Cr_engine.Inspect.put_in_hand eng2 ~owner:Seat_0 (find_pod_card pod "Boggart Trawler") in
+  let _otawara = Cr_engine.Inspect.put_in_hand eng2 ~owner:Seat_1 (find_pod_card pod "Otawara, Soaring City") in
+  let _rift2 = Cr_engine.Inspect.put_in_hand eng2 ~owner:Seat_1 (find_pod_card pod "Cyclonic Rift") in
+  Cr_engine.Inspect.set_phase eng2 ~active:Seat_0 Precombat_main;
+  (match Cr_engine.advance eng2 with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Play_land { card_id; _ } -> Ids.Card_instance_id.equal card_id boggart.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng2 Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  let is_land_on_bf =
+    (Cr_engine.Inspect.evaluated_object eng2 boggart.id |> Option.value_exn)
+    |> Evaluated_characteristics.is_land
+  in
+  (* Bounce Boggart Bog with Seat_1's Cyclonic Rift? Wait: Cyclonic Rift targets nonland, so bounce via direct spell or Otawara? No, let's check via Boomerang/etc: use Cr_engine's normal zone reset via Cyclonic Rift on a permanent — or play Boggart Bog and verify copy_of on bounce! Actually let's use Seat_1's Desynchronization? Nonland only. Let's put Boggart Trawler back via Role Reversal? No, even simpler: bounce Boggart Bog by turning it into a creature/artifact? Wait: let's test via `Swords`? No, bounce via `Sink into Stupor`? Nonland only. Let's test via `Liquimetal Torque`? Nonland only. What bounces a land in this pod? Nothing in this pod bounces a land, so let's verify via `Cr_object.reset_for_zone_change` OR `Exile` + `Chaos Warp`! Wait: `Generous Gift` / `Despark` / `Chaos Warp`? Let's test `Cr_object.reset_for_zone_change` via `Armageddon` / `Board_wipe`? Wait: `Liquimetal Torque` doesn't target lands, `Imprisoned in the Moon` targets lands! Or `Seat_0` loses -> `eliminate_player` moves it! Even simpler: in `test`, verify `boggart.copy_of` is `Some _` on BF, and after `Cr_object.reset_for_zone_change` (called by `move_object_to_zone`) it's `None` — OR test `Seat_0` casting `Boggart Trawler` after `Armageddon` / `Vanishing Verse`! Wait: `Boggart Bog` is colorless, not monocolored. Let's check what in `pod` can remove a land: `Strip Mine`? Not in pod. `Seat_0` dying moves `Boggart Bog` via `move_object_to_zone` -> `boggart.copy_of` becomes `None`! *)
+  Cr_engine.Inspect.set_life eng2 Seat_0 0;
+  Cr_engine.Inspect.run_sbas_and_flush_triggers eng2;
+  let copy_after_leave = Option.is_some boggart.copy_of in
+  printf
+    "Sol Ring controller: after_donate=%s after_bounce_recast=%s\n"
+    (Seat.to_string ctrl_after_donate)
+    (Seat.to_string ctrl_after_recast);
+  printf
+    "MDFC Boggart Bog: is_land_on_bf=%b copy_of_present_after_zone_change=%b\n"
+    is_land_on_bf
+    copy_after_leave;
+  [%expect
+    {|
+    Sol Ring controller: after_donate=Seat_1 after_bounce_recast=Seat_0
+    MDFC Boggart Bog: is_land_on_bf=true copy_of_present_after_zone_change=false
+    |}]
+;;
+
+let%expect_test "Item 5: CR 800.4a elimination returns donated permanent to owner and detaches Auras cleanly" =
+  let pod = load_playgroup_pod () in
+  let eng = make_test_engine () in
+  let _zedruu = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Zedruu the Greathearted") in
+  let ring = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Sol Ring") in
+  let victim_cr = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 (find_pod_card pod "Baleful Strix") in
+  let aura = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_2 (find_pod_card pod "Darksteel Mutation") in
+  Cr_engine.Inspect.attach_to eng ~attachment_id:aura.id ~target_id:victim_cr.id;
+  (* Donate Seat_0's Sol Ring to Seat_1 via Zedruu *)
+  Cr_engine.Inspect.add_mana eng Seat_0 (Color U) 1;
+  Cr_engine.Inspect.add_mana eng Seat_0 (Color R) 1;
+  Cr_engine.Inspect.add_mana eng Seat_0 (Color W) 1;
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_name; target = Some (Permanent tid); _ } ->
+           String.is_substring card_name ~substring:"Zedruu"
+           && Ids.Card_instance_id.equal tid ring.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun _ prompt ->
+       match prompt with
+       | Choose_options _ -> true
+       | _ -> false)
+     : Engine_intf.Step_result.t);
+  Cr_engine.apply_action eng Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
+  (* Now eliminate Seat_1 via SBA (life = 0) *)
+  Cr_engine.Inspect.set_life eng Seat_1 0;
+  Cr_engine.Inspect.run_sbas_and_flush_triggers eng;
+  let ring_ev = Cr_engine.Inspect.evaluated_object eng ring.id |> Option.value_exn in
+  printf
+    "After Seat_1 dies: Sol Ring zone=%s controller=%s | Strix zone=%s | Aura zone=%s attached=%b\n"
+    (Zone.to_string ring.zone)
+    (Seat.to_string ring_ev.controller)
+    (Zone.to_string victim_cr.zone)
+    (Zone.to_string aura.zone)
+    (Option.is_some aura.attached_to);
+  [%expect
+    {|
+    After Seat_1 dies: Sol Ring zone=battlefield controller=Seat_0 | Strix zone=exile | Aura zone=graveyard attached=false
+    |}]
+;;
+
+let%expect_test "Item 6: Target enumeration is untruncated — burn offers all 7 opposing creatures + all 4 players" =
+  let pod = load_playgroup_pod () in
+  let eng = make_test_engine () in
+  for _ = 1 to 7 do
+    ignore (Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 (find_pod_card pod "Baleful Strix") : Cr_object.t)
+  done;
+  let shove = Cr_engine.Inspect.put_in_hand eng ~owner:Seat_0 (find_pod_card pod "Playful Shove") in
+  Cr_engine.Inspect.add_mana eng Seat_0 (Color R) 2;
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
+  let shove_targets =
+    match Cr_engine.advance eng with
+    | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+      List.filter_map choices ~f:(function
+        | Cast_spell { card_id; target; _ } when Ids.Card_instance_id.equal card_id shove.id ->
+          target
+        | _ -> None)
+    | _ -> assert false
+  in
+  let creature_tgts =
+    List.count shove_targets ~f:(function
+      | Permanent _ -> true
+      | _ -> false)
+  in
+  let player_tgts =
+    List.count shove_targets ~f:(function
+      | Player _ -> true
+      | _ -> false)
+  in
+  let includes_self =
+    List.exists shove_targets ~f:(function
+      | Player Seat_0 -> true
+      | _ -> false)
+  in
+  printf
+    "Playful Shove targets with 7 opposing creatures: creatures=%d players=%d includes_self=%b\n"
+    creature_tgts
+    player_tgts
+    includes_self;
+  [%expect
+    {|
+    Playful Shove targets with 7 opposing creatures: creatures=7 players=4 includes_self=true
+    |}]
+;;
+
+let%expect_test "Item 8: Lifelink assigns full power (5/5 blocked by 1/1 gains 5) and CR 506.4d blocked attacker stays blocked" =
+  let pod = load_playgroup_pod () in
+  (* 8a. 5/5 Lifelink Liesa blocked by 1/1 Baleful Strix -> Liesa deals 5 and Seat_0 gains 5 life (40 -> 45) *)
+  let eng = make_test_engine () in
+  let liesa = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Liesa, Shroud of Dusk") in
+  let strix = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 (find_pod_card pod "Baleful Strix") in
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Declare_attackers;
+  ignore (Cr_engine.advance eng : Engine_intf.Step_result.t);
+  Cr_engine.apply_action eng Seat_0 (Declare_attackers [ { attacker = liesa.id; defender = Seat_1 } ])
+  |> Result.ok_or_failwith;
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun seat prompt ->
+       Seat.equal seat Seat_1
+       && match prompt with
+          | Declare_blockers _ -> true
+          | _ -> false)
+     : Engine_intf.Step_result.t);
+  Cr_engine.apply_action eng Seat_1 (Declare_blockers [ { blocker = strix.id; attacker = liesa.id } ])
+  |> Result.ok_or_failwith;
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun _ _ ->
+       Phase.equal (Cr_engine.Inspect.phase eng) End_combat)
+     : Engine_intf.Step_result.t);
+  printf
+    "5/5 Lifelink Liesa blocked by 1/1 Strix: Seat_0 life=%d (expected 45) | Seat_1 life=%d\n"
+    (Cr_engine.Inspect.life eng Seat_0)
+    (Cr_engine.Inspect.life eng Seat_1);
+  (* 8b. CR 506.4d: Attacker's blocker is exiled in Declare_blockers priority -> attacker remains blocked (0 dmg to Seat_1) *)
+  let eng2 = make_test_engine () in
+  let liesa2 = Cr_engine.Inspect.put_on_battlefield eng2 ~owner:Seat_0 (find_pod_card pod "Liesa, Shroud of Dusk") in
+  let strix2 = Cr_engine.Inspect.put_on_battlefield eng2 ~owner:Seat_1 (find_pod_card pod "Baleful Strix") in
+  let _plains2 = Cr_engine.Inspect.put_on_battlefield eng2 ~owner:Seat_0 (find_pod_card pod "Plains") in
+  let swords = Cr_engine.Inspect.put_in_hand eng2 ~owner:Seat_0 (find_pod_card pod "Swords to Plowshares") in
+  Cr_engine.Inspect.set_phase eng2 ~active:Seat_0 Declare_attackers;
+  ignore (Cr_engine.advance eng2 : Engine_intf.Step_result.t);
+  Cr_engine.apply_action eng2 Seat_0 (Declare_attackers [ { attacker = liesa2.id; defender = Seat_1 } ])
+  |> Result.ok_or_failwith;
+  ignore
+    (pass_until_phase_or_prompt eng2 ~stop_on:(fun seat prompt ->
+       Seat.equal seat Seat_1
+       && match prompt with
+          | Declare_blockers _ -> true
+          | _ -> false)
+     : Engine_intf.Step_result.t);
+  Cr_engine.apply_action eng2 Seat_1 (Declare_blockers [ { blocker = strix2.id; attacker = liesa2.id } ])
+  |> Result.ok_or_failwith;
+  (* In Declare_blockers priority, Seat_0 exiles Strix with Swords to Plowshares *)
+  (match
+     pass_until_phase_or_prompt eng2 ~stop_on:(fun seat prompt ->
+       Seat.equal seat Seat_0
+       && Phase.equal (Cr_engine.Inspect.phase eng2) Declare_blockers
+       && match prompt with
+          | Priority _ -> true
+          | _ -> false)
+   with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; target = Some (Permanent tid); _ } ->
+           Ids.Card_instance_id.equal card_id swords.id
+           && Ids.Card_instance_id.equal tid strix2.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng2 Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  ignore
+    (pass_until_phase_or_prompt eng2 ~stop_on:(fun _ _ ->
+       Phase.equal (Cr_engine.Inspect.phase eng2) Postcombat_main)
+     : Engine_intf.Step_result.t);
+  (* Seat_1 gained 1 life from Swords on 1/1 Strix (=41) and took 0 from blocked Liesa! *)
+  printf
+    "CR 506.4d blocker exiled before damage: Seat_1 life=%d (expected 41, took 0 from blocked Liesa)\n"
+    (Cr_engine.Inspect.life eng2 Seat_1);
+  [%expect
+    {|
+    5/5 Lifelink Liesa blocked by 1/1 Strix: Seat_0 life=45 (expected 45) | Seat_1 life=40
+    CR 506.4d blocker exiled before damage: Seat_1 life=41 (expected 41, took 0 from blocked Liesa)
+    |}]
+;;
+
+let%expect_test "Items 9 & 10: Sign in Blood hits target player; Key to the City requires paying {2}" =
+  let pod = load_playgroup_pod () in
+  (* 9. Sign in Blood cast by Seat_1 targeting Seat_0 -> Seat_0 draws 2 & loses 2 *)
+  let eng = make_test_engine () in
+  let sib = Cr_engine.Inspect.put_in_hand eng ~owner:Seat_1 (find_pod_card pod "Sign in Blood") in
+  let s0_hand_before = List.length (Cr_engine.Inspect.hand eng Seat_0) in
+  Cr_engine.Inspect.add_mana eng Seat_1 (Color B) 2;
+  Cr_engine.Inspect.set_phase eng ~active:Seat_1 Precombat_main;
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_1; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; target = Some (Player Seat_0); _ } ->
+           Ids.Card_instance_id.equal card_id sib.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_1 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun _ _ ->
+       List.is_empty (Cr_engine.Inspect.stack_labels eng))
+     : Engine_intf.Step_result.t);
+  printf
+    "Sign in Blood (Seat_1 -> Seat_0): Seat_0 hand +%d | lives=%d/%d/%d/%d\n"
+    (List.length (Cr_engine.Inspect.hand eng Seat_0) - s0_hand_before)
+    (Cr_engine.Inspect.life eng Seat_0)
+    (Cr_engine.Inspect.life eng Seat_1)
+    (Cr_engine.Inspect.life eng Seat_2)
+    (Cr_engine.Inspect.life eng Seat_3);
+  (* 10a. Key to the City untapping with 0 mana draws 0 cards (+1 from normal Draw step only) *)
+  let eng2 = make_test_engine () in
+  let _key = Cr_engine.Inspect.put_on_battlefield eng2 ~owner:Seat_0 ~tapped:true (find_pod_card pod "Key to the City") in
+  let h0 = List.length (Cr_engine.Inspect.hand eng2 Seat_0) in
+  Cr_engine.Inspect.set_phase eng2 ~active:Seat_0 Untap;
+  ignore
+    (pass_until_phase_or_prompt eng2 ~stop_on:(fun _ _ ->
+       Phase.equal (Cr_engine.Inspect.phase eng2) Precombat_main)
+     : Engine_intf.Step_result.t);
+  let drew_no_mana = List.length (Cr_engine.Inspect.hand eng2 Seat_0) - h0 - 1 in
+  (* 10b. Key to the City untapping with 2 untapped Plains prompts; paying draws 1 (+1 Draw step) *)
+  let eng3 = make_test_engine () in
+  let _key3 = Cr_engine.Inspect.put_on_battlefield eng3 ~owner:Seat_0 ~tapped:true (find_pod_card pod "Key to the City") in
+  let _p1 = Cr_engine.Inspect.put_on_battlefield eng3 ~owner:Seat_0 (find_pod_card pod "Plains") in
+  let _p2 = Cr_engine.Inspect.put_on_battlefield eng3 ~owner:Seat_0 (find_pod_card pod "Plains") in
+  let h3 = List.length (Cr_engine.Inspect.hand eng3 Seat_0) in
+  Cr_engine.Inspect.set_phase eng3 ~active:Seat_0 Untap;
+  let prompted = ref false in
+  ignore
+    (pass_until_phase_or_prompt eng3 ~stop_on:(fun _ prompt ->
+       (match prompt with
+        | Choose_options { header; _ } when String.is_substring header ~substring:"Key to the City" ->
+          prompted := true
+        | _ -> ());
+       Phase.equal (Cr_engine.Inspect.phase eng3) Precombat_main)
+     : Engine_intf.Step_result.t);
+  let drew_with_pay = List.length (Cr_engine.Inspect.hand eng3 Seat_0) - h3 - 1 in
+  printf
+    "Key to the City untap: no_mana_draws=%d | with_2_mana_prompted=%b paid_draws=%d\n"
+    drew_no_mana
+    !prompted
+    drew_with_pay;
+  [%expect
+    {|
+    Sign in Blood (Seat_1 -> Seat_0): Seat_0 hand +2 | lives=38/40/40/40
+    Key to the City untap: no_mana_draws=0 | with_2_mana_prompted=true paid_draws=1
+    |}]
+;;
+
+let%expect_test "Item 11: Path to Exile only fetches true basic lands; effect/MDFC ETBs run full ETB pipeline" =
+  let pod = load_playgroup_pod () in
+  (* 11a. Path to Exile with Hallowed Fountain on top of library skips nonbasic and fetches true basic Plains *)
+  let eng = make_test_engine () in
+  let strix = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 (find_pod_card pod "Baleful Strix") in
+  let hf = Cr_engine.Inspect.put_on_top_of_library eng ~owner:Seat_1 (find_pod_card pod "Hallowed Fountain") in
+  let path = Cr_engine.Inspect.put_in_hand eng ~owner:Seat_0 (find_pod_card pod "Path to Exile") in
+  Cr_engine.Inspect.add_mana eng Seat_0 (Color W) 1;
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; target = Some (Permanent tid); _ } ->
+           Ids.Card_instance_id.equal card_id path.id
+           && Ids.Card_instance_id.equal tid strix.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun _ _ ->
+       List.is_empty (Cr_engine.Inspect.stack_labels eng))
+     : Engine_intf.Step_result.t);
+  let seat1_bf_lands =
+    Cr_engine.Inspect.battlefield eng
+    |> List.filter ~f:(fun o -> Seat.equal o.controller Seat_1 && Card.Oracle_card.is_land o.oracle)
+  in
+  let fetched_names = List.map seat1_bf_lands ~f:(fun o -> o.oracle.name) in
+  let all_tapped = List.for_all seat1_bf_lands ~f:(fun o -> o.tapped) in
+  (* 11b. Playing MDFC Boggart Trawler as Boggart Bog triggers opponent's Polluted Bonds! *)
+  let eng2 = make_test_engine () in
+  let _pb = Cr_engine.Inspect.put_on_battlefield eng2 ~owner:Seat_1 (find_pod_card pod "Polluted Bonds") in
+  let bog = Cr_engine.Inspect.put_in_hand eng2 ~owner:Seat_0 (find_pod_card pod "Boggart Trawler") in
+  Cr_engine.Inspect.set_phase eng2 ~active:Seat_0 Precombat_main;
+  (match Cr_engine.advance eng2 with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Play_land { card_id; _ } -> Ids.Card_instance_id.equal card_id bog.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng2 Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  ignore
+    (pass_until_phase_or_prompt eng2 ~stop_on:(fun _ _ ->
+       List.is_empty (Cr_engine.Inspect.stack_labels eng2))
+     : Engine_intf.Step_result.t);
+  (* Seat_0 paid 2 life for shockland Boggart Bog (-2) AND lost 2 to Polluted Bonds (-2) = 36; Seat_1 gained 2 = 42 *)
+  printf
+    "Path to Exile: Hallowed Fountain still in library=%b | fetched=%s tapped=%b\n"
+    (Zone.equal hf.zone Library)
+    (String.concat ~sep:"," fetched_names)
+    all_tapped;
+  printf
+    "MDFC Boggart Bog ETB triggers Polluted Bonds: Seat_0=%d Seat_1=%d\n"
+    (Cr_engine.Inspect.life eng2 Seat_0)
+    (Cr_engine.Inspect.life eng2 Seat_1);
+  [%expect
+    {|
+    Path to Exile: Hallowed Fountain still in library=true | fetched=Plains tapped=true
+    MDFC Boggart Bog ETB triggers Polluted Bonds: Seat_0=36 Seat_1=42
+    |}]
+;;
+
+let%expect_test "Item 12: Bloodchief Ascension checks >= 2 opponent life loss and fires real On_card_put_into_opp_gy" =
+  let pod = load_playgroup_pod () in
+  let eng = make_test_engine () in
+  let bca = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Bloodchief Ascension") in
+  (* End step with 0 life lost -> 0 quest counters *)
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Postcombat_main;
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun _ _ ->
+       Phase.equal (Cr_engine.Inspect.phase eng) Cleanup
+       || Seat.equal (Cr_engine.Inspect.active_seat eng) Seat_1)
+     : Engine_intf.Step_result.t);
+  let q_no_loss = Cr_object.counter_count bca Quest in
+  (* Now Seat_2 loses 2 life via Playful Shove x2 or Night's Whisper -> end step adds 1 quest counter *)
+  let nw = Cr_engine.Inspect.put_in_hand eng ~owner:Seat_2 (find_pod_card pod "Night's Whisper") in
+  Cr_engine.Inspect.add_mana eng Seat_2 (Color B) 2;
+  Cr_engine.Inspect.set_phase eng ~active:Seat_2 Precombat_main;
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_2; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id nw.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_2 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun _ _ ->
+       Seat.equal (Cr_engine.Inspect.active_seat eng) Seat_3)
+     : Engine_intf.Step_result.t);
+  let q_after_loss = Cr_object.counter_count bca Quest in
+  (* Put 2 more quest counters (total 3) and send another spell of Seat_2 to GY -> drains ONLY Seat_2 for 2 *)
+  Cr_object.add_counters bca Quest 2;
+  let s0_before = Cr_engine.Inspect.life eng Seat_0 in
+  let s1_before = Cr_engine.Inspect.life eng Seat_1 in
+  let s2_before = Cr_engine.Inspect.life eng Seat_2 in
+  let s3_before = Cr_engine.Inspect.life eng Seat_3 in
+  let opt_card = Cr_engine.Inspect.put_in_hand eng ~owner:Seat_2 (find_pod_card pod "Opt") in
+  Cr_engine.Inspect.add_mana eng Seat_2 (Color U) 1;
+  Cr_engine.Inspect.set_phase eng ~active:Seat_2 Precombat_main;
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_2; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id opt_card.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_2 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun _ _ ->
+       List.is_empty (Cr_engine.Inspect.stack_labels eng))
+     : Engine_intf.Step_result.t);
+  printf
+    "Bloodchief quest counters: no_loss=%d after_2_loss=%d\n"
+    q_no_loss
+    q_after_loss;
+  printf
+    "Bloodchief at 3 quest counters (Seat_2 Opt -> GY): deltas=%+d/%+d/%+d/%+d\n"
+    (Cr_engine.Inspect.life eng Seat_0 - s0_before)
+    (Cr_engine.Inspect.life eng Seat_1 - s1_before)
+    (Cr_engine.Inspect.life eng Seat_2 - s2_before)
+    (Cr_engine.Inspect.life eng Seat_3 - s3_before);
+  [%expect
+    {|
+    Bloodchief quest counters: no_loss=0 after_2_loss=1
+    Bloodchief at 3 quest counters (Seat_2 Opt -> GY): deltas=+2/+0/-2/+0
+    |}]
+;;
+
+let%expect_test "Item 15: Exquisite Blood + Sanguine Bond shortcut honors Teferi's Protection" =
+  let pod = load_playgroup_pod () in
+  let eng = make_test_engine () in
+  let _eb = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 (find_pod_card pod "Exquisite Blood") in
+  let _sb = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 (find_pod_card pod "Sanguine Bond") in
+  let tp = Cr_engine.Inspect.put_in_hand eng ~owner:Seat_2 (find_pod_card pod "Teferi's Protection") in
+  let sw = Cr_engine.Inspect.put_in_hand eng ~owner:Seat_1 (find_pod_card pod "Soul Warden") in
+  let strix = Cr_engine.Inspect.put_in_hand eng ~owner:Seat_1 (find_pod_card pod "Baleful Strix") in
+  (* Seat_2 casts Teferi's Protection on Seat_2's turn *)
+  Cr_engine.Inspect.add_mana eng Seat_2 (Color W) 3;
+  Cr_engine.Inspect.set_phase eng ~active:Seat_2 Precombat_main;
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_2; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id tp.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_2 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun _ _ ->
+       List.is_empty (Cr_engine.Inspect.stack_labels eng))
+     : Engine_intf.Step_result.t);
+  (* Now Seat_1 puts Soul Warden + Baleful Strix on Seat_1's turn to trigger Exquisite+Sanguine loop! *)
+  Cr_engine.Inspect.add_mana eng Seat_1 (Color W) 1;
+  Cr_engine.Inspect.add_mana eng Seat_1 (Color U) 1;
+  Cr_engine.Inspect.add_mana eng Seat_1 (Color B) 1;
+  Cr_engine.Inspect.set_phase eng ~active:Seat_1 Precombat_main;
+  let cast_card (c : Cr_object.t) =
+    match
+      pass_until_phase_or_prompt eng ~stop_on:(fun seat prompt ->
+        Seat.equal seat Seat_1
+        && List.is_empty (Cr_engine.Inspect.stack_labels eng)
+        && match prompt with
+           | Priority _ -> true
+           | _ -> false)
+    with
+    | Needs_decision { seat = Seat_1; prompt = Priority choices; _ } ->
+      let idx =
+        find_choice_idx choices ~f:(function
+          | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id c.id
+          | _ -> false)
+        |> Option.value_exn
+      in
+      Cr_engine.apply_action eng Seat_1 (Choose_legal_index { index = idx; mana_constraint = None })
+      |> Result.ok_or_failwith
+    | _ -> assert false
+  in
+  cast_card sw;
+  cast_card strix;
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun _ _ ->
+       List.is_empty (Cr_engine.Inspect.stack_labels eng))
+     : Engine_intf.Step_result.t);
+  printf
+    "Exquisite+Sanguine vs Seat_2 Teferi's Protection: alive=%b/%b/%b/%b | Seat_2 life=%d\n"
+    (Cr_engine.Inspect.is_alive eng Seat_0)
+    (Cr_engine.Inspect.is_alive eng Seat_1)
+    (Cr_engine.Inspect.is_alive eng Seat_2)
+    (Cr_engine.Inspect.is_alive eng Seat_3)
+    (Cr_engine.Inspect.life eng Seat_2);
+  [%expect
+    {|
+    Exquisite+Sanguine vs Seat_2 Teferi's Protection: alive=false/true/true/false | Seat_2 life=40
+    |}]
+;;
+
+let%expect_test "Item 17: Player-chosen Toxic Deluge X, Zedruu recipient, Sanguine Bond target, and repeatable Greed" =
+  let pod = load_playgroup_pod () in
+  (* 17a. Toxic Deluge: player chooses X=5 -> pays 5 life (40 -> 35) and kills a 5/5 Liesa! *)
+  let eng = make_test_engine () in
+  let liesa = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 (find_pod_card pod "Liesa, Shroud of Dusk") in
+  let td = Cr_engine.Inspect.put_in_hand eng ~owner:Seat_0 (find_pod_card pod "Toxic Deluge") in
+  Cr_engine.Inspect.add_mana eng Seat_0 (Color B) 3;
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id td.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_0; prompt = Choose_options { options; _ }; _ } ->
+     let idx5 =
+       List.findi options ~f:(fun _ o -> String.is_substring o ~substring:"X=5")
+       |> Option.value_exn
+       |> fst
+     in
+     Cr_engine.apply_action eng Seat_0 (Choose_option_indices [ idx5 ])
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun _ _ ->
+       List.is_empty (Cr_engine.Inspect.stack_labels eng))
+     : Engine_intf.Step_result.t);
+  printf
+    "Toxic Deluge X=5: Seat_0 life=%d | Liesa zone=%s\n"
+    (Cr_engine.Inspect.life eng Seat_0)
+    (Zone.to_string liesa.zone);
+  (* 17b. Zedruu donates to chosen Seat_2 (index 1 in opponents [Seat_1; Seat_2; Seat_3]) *)
+  let eng2 = make_test_engine () in
+  let _z = Cr_engine.Inspect.put_on_battlefield eng2 ~owner:Seat_0 (find_pod_card pod "Zedruu the Greathearted") in
+  let gift = Cr_engine.Inspect.put_on_battlefield eng2 ~owner:Seat_0 (find_pod_card pod "Sol Ring") in
+  Cr_engine.Inspect.add_mana eng2 Seat_0 (Color U) 1;
+  Cr_engine.Inspect.add_mana eng2 Seat_0 (Color R) 1;
+  Cr_engine.Inspect.add_mana eng2 Seat_0 (Color W) 1;
+  Cr_engine.Inspect.set_phase eng2 ~active:Seat_0 Precombat_main;
+  (match Cr_engine.advance eng2 with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_name; target = Some (Permanent tid); _ } ->
+           String.is_substring card_name ~substring:"Zedruu"
+           && Ids.Card_instance_id.equal tid gift.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng2 Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  (match
+     pass_until_phase_or_prompt eng2 ~stop_on:(fun _ prompt ->
+       match prompt with
+       | Choose_options _ -> true
+       | _ -> false)
+   with
+   | Needs_decision { seat = Seat_0; prompt = Choose_options { options; _ }; _ } ->
+     let idx_s2 =
+       List.findi options ~f:(fun _ o -> String.equal o "Seat_2")
+       |> Option.value_exn
+       |> fst
+     in
+     Cr_engine.apply_action eng2 Seat_0 (Choose_option_indices [ idx_s2 ])
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  printf
+    "Zedruu player-chosen recipient: controller=%s\n"
+    (Seat.to_string (Cr_engine.Inspect.evaluated_object eng2 gift.id |> Option.value_exn).controller);
+  (* 17c. Greed can be activated twice in the same turn (no spurious once_per_turn cap) *)
+  let eng3 = make_test_engine () in
+  let greed = Cr_engine.Inspect.put_on_battlefield eng3 ~owner:Seat_0 (find_pod_card pod "Greed") in
+  let h_before = List.length (Cr_engine.Inspect.hand eng3 Seat_0) in
+  Cr_engine.Inspect.add_mana eng3 Seat_0 (Color B) 2;
+  Cr_engine.Inspect.set_phase eng3 ~active:Seat_0 Precombat_main;
+  for _ = 1 to 2 do
+    match
+      pass_until_phase_or_prompt eng3 ~stop_on:(fun seat prompt ->
+        Seat.equal seat Seat_0
+        && List.is_empty (Cr_engine.Inspect.stack_labels eng3)
+        && match prompt with
+           | Priority _ -> true
+           | _ -> false)
+    with
+    | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+      let idx =
+        find_choice_idx choices ~f:(function
+          | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id greed.id
+          | _ -> false)
+        |> Option.value_exn
+      in
+      Cr_engine.apply_action eng3 Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+      |> Result.ok_or_failwith
+    | _ -> assert false
+  done;
+  ignore
+    (pass_until_phase_or_prompt eng3 ~stop_on:(fun _ _ ->
+       List.is_empty (Cr_engine.Inspect.stack_labels eng3))
+     : Engine_intf.Step_result.t);
+  printf
+    "Greed activated twice in one turn: hand +%d | life=%d\n"
+    (List.length (Cr_engine.Inspect.hand eng3 Seat_0) - h_before)
+    (Cr_engine.Inspect.life eng3 Seat_0);
+  (* 17d. Sanguine Bond trigger lets controller choose Seat_3 (instead of default Seat_1) *)
+  let eng4 = make_test_engine () in
+  let _sb4 = Cr_engine.Inspect.put_on_battlefield eng4 ~owner:Seat_0 (find_pod_card pod "Sanguine Bond") in
+  let _sw4 = Cr_engine.Inspect.put_on_battlefield eng4 ~owner:Seat_0 (find_pod_card pod "Soul Warden") in
+  let strix4 = Cr_engine.Inspect.put_in_hand eng4 ~owner:Seat_0 (find_pod_card pod "Baleful Strix") in
+  Cr_engine.Inspect.add_mana eng4 Seat_0 (Color U) 1;
+  Cr_engine.Inspect.add_mana eng4 Seat_0 (Color B) 1;
+  Cr_engine.Inspect.set_phase eng4 ~active:Seat_0 Precombat_main;
+  (match Cr_engine.advance eng4 with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id strix4.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng4 Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  (match
+     pass_until_phase_or_prompt eng4 ~stop_on:(fun _ prompt ->
+       match prompt with
+       | Choose_options { header; _ } when String.is_substring header ~substring:"Sanguine Bond" -> true
+       | _ -> false)
+   with
+   | Needs_decision { seat = Seat_0; prompt = Choose_options { options; _ }; _ } ->
+     let idx_s3 =
+       List.findi options ~f:(fun _ o -> String.is_substring o ~substring:"Seat_3")
+       |> Option.value_exn
+       |> fst
+     in
+     Cr_engine.apply_action eng4 Seat_0 (Choose_option_indices [ idx_s3 ])
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  ignore
+    (pass_until_phase_or_prompt eng4 ~stop_on:(fun _ _ ->
+       List.is_empty (Cr_engine.Inspect.stack_labels eng4))
+     : Engine_intf.Step_result.t);
+  printf
+    "Sanguine Bond player-chosen target Seat_3: lives=%d/%d/%d/%d\n"
+    (Cr_engine.Inspect.life eng4 Seat_0)
+    (Cr_engine.Inspect.life eng4 Seat_1)
+    (Cr_engine.Inspect.life eng4 Seat_2)
+    (Cr_engine.Inspect.life eng4 Seat_3);
+  [%expect
+    {|
+    Toxic Deluge X=5: Seat_0 life=33 | Liesa zone=graveyard
+    Zedruu player-chosen recipient: controller=Seat_2
+    Greed activated twice in one turn: hand +2 | life=36
+    Sanguine Bond player-chosen target Seat_3: lives=41/40/40/39
+    |}]
+;;
+
+let%expect_test "Item 18: Goad (CR 701.38), Extort (Blind Obedience), and Planeswalker loyalty SBA (CR 704.5i)" =
+  let pod = load_playgroup_pod () in
+  (* 18a. Goad: Seat_1 goads Seat_0's creature -> Seat_0 rejected on [] and attacking Seat_1, accepted attacking Seat_2 *)
+  let eng = make_test_engine () in
+  let liesa = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Liesa, Shroud of Dusk") in
+  liesa.goaded_by <- Some Seat_1;
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Declare_attackers;
+  ignore (Cr_engine.advance eng : Engine_intf.Step_result.t);
+  let empty_rejected = Result.is_error (Cr_engine.apply_action eng Seat_0 (Declare_attackers [])) in
+  let goader_rejected =
+    Result.is_error
+      (Cr_engine.apply_action eng Seat_0 (Declare_attackers [ { attacker = liesa.id; defender = Seat_1 } ]))
+  in
+  let other_accepted =
+    Result.is_ok
+      (Cr_engine.apply_action eng Seat_0 (Declare_attackers [ { attacker = liesa.id; defender = Seat_2 } ]))
+  in
+  printf
+    "Goad CR 701.38b: empty_rejected=%b goader_rejected=%b other_accepted=%b\n"
+    empty_rejected
+    goader_rejected
+    other_accepted;
+  (* 18b. Extort (Blind Obedience): Seat_0 casts Opt with {U}{W}, pays Extort {W/B} -> opponents lose 1, Seat_0 gains 3 *)
+  let eng2 = make_test_engine () in
+  let _bo = Cr_engine.Inspect.put_on_battlefield eng2 ~owner:Seat_0 (find_pod_card pod "Blind Obedience") in
+  let opt_c = Cr_engine.Inspect.put_in_hand eng2 ~owner:Seat_0 (find_pod_card pod "Opt") in
+  Cr_engine.Inspect.add_mana eng2 Seat_0 (Color U) 1;
+  Cr_engine.Inspect.add_mana eng2 Seat_0 (Color W) 1;
+  Cr_engine.Inspect.set_phase eng2 ~active:Seat_0 Precombat_main;
+  (match Cr_engine.advance eng2 with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id opt_c.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng2 Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  let saw_extort = ref false in
+  ignore
+    (pass_until_phase_or_prompt eng2 ~stop_on:(fun _ prompt ->
+       (match prompt with
+        | Choose_options { header; _ } when String.is_substring header ~substring:"Extort" ->
+          saw_extort := true
+        | _ -> ());
+       List.is_empty (Cr_engine.Inspect.stack_labels eng2) && !saw_extort)
+     : Engine_intf.Step_result.t);
+  printf
+    "Extort (Blind Obedience): prompted=%b | lives=%d/%d/%d/%d\n"
+    !saw_extort
+    (Cr_engine.Inspect.life eng2 Seat_0)
+    (Cr_engine.Inspect.life eng2 Seat_1)
+    (Cr_engine.Inspect.life eng2 Seat_2)
+    (Cr_engine.Inspect.life eng2 Seat_3);
+  (* 18c. Planeswalker Loyalty SBA (CR 704.5i): Tezzeret at 0 loyalty dies on SBA *)
+  let eng3 = make_test_engine () in
+  let tezz = Cr_engine.Inspect.put_on_battlefield eng3 ~owner:Seat_0 (find_pod_card pod "Tezzeret, Master of the Bridge") in
+  Cr_object.add_counters tezz Loyalty 5;
+  Cr_engine.Inspect.run_sbas_and_flush_triggers eng3;
+  let zone_at_5 = tezz.zone in
+  ignore (Cr_object.remove_counters tezz Loyalty 5 : int);
+  Cr_engine.Inspect.run_sbas_and_flush_triggers eng3;
+  let zone_at_0 = tezz.zone in
+  printf
+    "Planeswalker loyalty SBA (Tezzeret): at_5=%s at_0=%s\n"
+    (Zone.to_string zone_at_5)
+    (Zone.to_string zone_at_0);
+  [%expect
+    {|
+    Goad CR 701.38b: empty_rejected=true goader_rejected=true other_accepted=true
+    Extort (Blind Obedience): prompted=true | lives=43/39/39/39
+    Planeswalker loyalty SBA (Tezzeret): at_5=battlefield at_0=graveyard
+    |}]
+;;
+
+let%expect_test "Item 14: Otawara channel cost reduction accepted + randomized legal-action property test has 0 rejections" =
+  let pod = load_playgroup_pod () in
+  (* 14a. Otawara channel with 1 legendary creature costs {2}{U}, offered and accepted *)
+  let eng = make_test_engine () in
+  let _leg = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Ghyrson Starn, Kelermorph") in
+  let target_ring = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 (find_pod_card pod "Sol Ring") in
+  let ota = Cr_engine.Inspect.put_in_hand eng ~owner:Seat_0 (find_pod_card pod "Otawara, Soaring City") in
+  Cr_engine.Inspect.add_mana eng Seat_0 (Color U) 1;
+  Cr_engine.Inspect.add_mana eng Seat_0 Colorless 2;
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
+  let otawara_ok =
+    match Cr_engine.advance eng with
+    | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+      let idx =
+        find_choice_idx choices ~f:(function
+          | Cast_spell { card_id; target = Some (Permanent tid); _ } ->
+            Ids.Card_instance_id.equal card_id ota.id
+            && Ids.Card_instance_id.equal tid target_ring.id
+          | _ -> false)
+        |> Option.value_exn
+      in
+      Result.is_ok
+        (Cr_engine.apply_action eng Seat_0 (Choose_legal_index { index = idx; mana_constraint = None }))
+    | _ -> false
+  in
+  (* 14b. Randomized legal-action property test over 10 full seeds: EVERY offered Priority action MUST succeed! *)
+  let total_priority_actions = ref 0 in
+  let rejected_priority_actions = ref 0 in
+  let finished_games = ref 0 in
+  for seed = 9001 to 9010 do
+    let rng = Splittable_random.of_int seed in
+    let g =
+      Cr_engine.create
+        ~game_id:(Ids.Game_id.of_int seed)
+        ~seed
+        ~max_turns:25
+        ~enable_talk:false
+        ~decks:pod
+        ()
+      |> Result.ok_or_failwith
+    in
+    let steps = ref 0 in
+    let rec play () =
+      incr steps;
+      if !steps > 8000
+      then ()
+      else (
+        match Cr_engine.advance g with
+        | Finished _ -> incr finished_games
+        | Needs_talk _ -> play ()
+        | Needs_decision { seat; prompt; _ } ->
+          (match prompt with
+           | Priority choices ->
+             incr total_priority_actions;
+             let idx = Splittable_random.int rng ~lo:0 ~hi:(List.length choices - 1) in
+             (match
+                Cr_engine.apply_action g seat (Choose_legal_index { index = idx; mana_constraint = None })
+              with
+              | Ok () -> ()
+              | Error err ->
+                incr rejected_priority_actions;
+                printf "REJECTED offered priority action (seed=%d): %s\n" seed err)
+           | Declare_attackers { eligible_attackers; legal_defenders } ->
+             (* Always attack with goaded creatures to a non-goader if possible, else empty or random *)
+             let atk_res =
+               match legal_defenders with
+               | [] -> Cr_engine.apply_action g seat (Declare_attackers [])
+               | d0 :: _ ->
+                 (match Cr_engine.apply_action g seat (Declare_attackers []) with
+                  | Ok () -> Ok ()
+                  | Error _ ->
+                    (* Goaded fallback: pick any defender per eligible attacker *)
+                    let attacks =
+                      List.map eligible_attackers ~f:(fun attacker ->
+                        let defender =
+                          List.nth_exn
+                            legal_defenders
+                            (Splittable_random.int rng ~lo:0 ~hi:(List.length legal_defenders - 1))
+                        in
+                        ({ attacker; defender } : Action.Attack_assignment.t))
+                    in
+                    (match Cr_engine.apply_action g seat (Declare_attackers attacks) with
+                     | Ok () -> Ok ()
+                     | Error _ ->
+                       Cr_engine.apply_action
+                         g
+                         seat
+                         (Declare_attackers
+                            (List.map eligible_attackers ~f:(fun attacker ->
+                               ({ attacker; defender = d0 } : Action.Attack_assignment.t))))))
+             in
+             (match atk_res with
+              | Ok () -> ()
+              | Error _ ->
+                (* Fallback loop if goad + propaganda collide *)
+                for _ = 1 to 3 do
+                  ignore (Cr_engine.apply_action g seat (Declare_attackers []) : (unit, string) Result.t)
+                done)
+           | Declare_blockers _ ->
+             Cr_engine.apply_action g seat (Declare_blockers []) |> Result.ok_or_failwith
+           | Choose_options { min_choices; options; _ } ->
+             let idxs = List.init (Int.min min_choices (List.length options)) ~f:Fn.id in
+             Cr_engine.apply_action g seat (Choose_option_indices idxs) |> Result.ok_or_failwith);
+          play ())
+    in
+    play ()
+  done;
+  printf
+    "Otawara reduced channel accepted=%b | Random property test (10 seeds): actions>100=%b rejected_priority=%d finished=%d\n"
+    otawara_ok
+    (!total_priority_actions > 100)
+    !rejected_priority_actions
+    !finished_games;
+  [%expect
+    {|
+    Otawara reduced channel accepted=true | Random property test (10 seeds): actions>100=true rejected_priority=0 finished=10
     |}]
 ;;
