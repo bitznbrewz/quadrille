@@ -316,70 +316,86 @@ let extract_assistant_content (json : Yojson.Safe.t) : (string, string) Result.t
   | exn -> Error (sprintf "Unexpected OpenAI response shape: %s" (Exn.to_string exn))
 ;;
 
+let salvage_json_bool raw key =
+  let pat = sprintf "\"%s\"" key in
+  match String.substr_index raw ~pattern:pat with
+  | None -> None
+  | Some idx ->
+    let rest = String.drop_prefix raw (idx + String.length pat) in
+    (match String.substr_index rest ~pattern:":" with
+     | None -> None
+     | Some c ->
+       let after = String.strip (String.drop_prefix rest (c + 1)) in
+       if String.is_prefix after ~prefix:"true"
+       then Some true
+       else if String.is_prefix after ~prefix:"false"
+       then Some false
+       else None)
+;;
+
+let salvage_json_string raw key =
+  let pat = sprintf "\"%s\"" key in
+  match String.substr_index raw ~pattern:pat with
+  | None -> None
+  | Some idx ->
+    let rest = String.drop_prefix raw (idx + String.length pat) in
+    (match String.substr_index rest ~pattern:":" with
+     | None -> None
+     | Some c ->
+       let after = String.strip (String.drop_prefix rest (c + 1)) in
+       if not (String.is_prefix after ~prefix:"\"")
+       then None
+       else (
+         let buf = Buffer.create 128 in
+         let len = String.length after in
+         let rec scan i escaped =
+           if i >= len
+           then None
+           else if escaped
+           then (
+             let ch =
+               match after.[i] with
+               | 'n' -> ' '
+               | 't' -> ' '
+               | c -> c
+             in
+             Buffer.add_char buf ch;
+             scan (i + 1) false)
+           else if Char.equal after.[i] '\\'
+           then scan (i + 1) true
+           else if Char.equal after.[i] '"'
+           then Some (Buffer.contents buf)
+           else (
+             Buffer.add_char buf after.[i];
+             scan (i + 1) false)
+         in
+         scan 1 false))
+;;
+
+let salvage_json_int raw key =
+  let pat = sprintf "\"%s\"" key in
+  match String.substr_index raw ~pattern:pat with
+  | None -> None
+  | Some idx ->
+    let rest = String.drop_prefix raw (idx + String.length pat) in
+    (match String.substr_index rest ~pattern:":" with
+     | None -> None
+     | Some c ->
+       let after = String.strip (String.drop_prefix rest (c + 1)) in
+       let digits = String.take_while after ~f:(fun ch -> Char.is_digit ch || Char.equal ch '-') in
+       Int.of_string_opt digits)
+;;
+
 (** Salvage ["speak"] and ["text"] from a truncated JSON string if the model
     ran out of tokens while writing ["private_plan"]. *)
 let salvage_talk_json raw =
-  let find_bool key =
-    let pat = sprintf "\"%s\"" key in
-    match String.substr_index raw ~pattern:pat with
-    | None -> None
-    | Some idx ->
-      let rest = String.drop_prefix raw (idx + String.length pat) in
-      (match String.substr_index rest ~pattern:":" with
-       | None -> None
-       | Some c ->
-         let after = String.strip (String.drop_prefix rest (c + 1)) in
-         if String.is_prefix after ~prefix:"true"
-         then Some true
-         else if String.is_prefix after ~prefix:"false"
-         then Some false
-         else None)
-  in
-  let find_string key =
-    let pat = sprintf "\"%s\"" key in
-    match String.substr_index raw ~pattern:pat with
-    | None -> None
-    | Some idx ->
-      let rest = String.drop_prefix raw (idx + String.length pat) in
-      (match String.substr_index rest ~pattern:":" with
-       | None -> None
-       | Some c ->
-         let after = String.strip (String.drop_prefix rest (c + 1)) in
-         if not (String.is_prefix after ~prefix:"\"")
-         then None
-         else (
-           let buf = Buffer.create 128 in
-           let len = String.length after in
-           let rec scan i escaped =
-             if i >= len
-             then None
-             else if escaped
-             then (
-               let ch =
-                 match after.[i] with
-                 | 'n' -> ' '
-                 | 't' -> ' '
-                 | c -> c
-               in
-               Buffer.add_char buf ch;
-               scan (i + 1) false)
-             else if Char.equal after.[i] '\\'
-             then scan (i + 1) true
-             else if Char.equal after.[i] '"'
-             then Some (Buffer.contents buf)
-             else (
-               Buffer.add_char buf after.[i];
-               scan (i + 1) false)
-           in
-           scan 1 false))
-  in
-  match find_bool "speak" with
+  match salvage_json_bool raw "speak" with
   | None -> None
   | Some false -> Some (false, "", None)
   | Some true ->
-    (match find_string "text" with
+    (match salvage_json_string raw "text" with
      | None -> None
-     | Some text -> Some (true, text, find_string "private_plan"))
+     | Some text -> Some (true, text, salvage_json_string raw "private_plan"))
 ;;
 
 let json_schema_wrapper ~name ~schema : Yojson.Safe.t =
@@ -837,7 +853,7 @@ let parse_deal_intent
   | Some ("accept" | "accepted" | "agree" | "deal") ->
     (match default_proposer with
      | Some proposer -> Table_talk.Deal_intent.Accept { proposer }
-     | None -> Table_talk.Deal_intent.infer_from_text ~speaker ~trigger ~text)
+     | None -> Table_talk.Deal_intent.Banter)
   | Some ("decline" | "declined" | "reject" | "refuse") ->
     (match default_proposer with
      | Some proposer -> Table_talk.Deal_intent.Decline { proposer }
@@ -858,7 +874,24 @@ let parse_deal_intent
     Table_talk.Deal_intent.Propose
       { to_seat = target_seat; kind; summary; duration_turns }
   | Some ("banter" | "callout" | "comment" | "none") -> Table_talk.Deal_intent.Banter
-  | _ -> Table_talk.Deal_intent.infer_from_text ~speaker ~trigger ~text
+  | _ -> Table_talk.Deal_intent.infer_from_text ~trigger ~text
+;;
+
+(** Recover structured intent from a truncated JSON talk prefix when present;
+    never invents [Accept]/[Propose] from free text if ["intent"] was not present. *)
+let salvage_deal_intent ~speaker ~trigger ~text raw =
+  let fields =
+    List.filter_opt
+      [ Option.map (salvage_json_string raw "intent") ~f:(fun s -> "intent", `String s)
+      ; Option.map (salvage_json_string raw "target") ~f:(fun s -> "target", `String s)
+      ; Option.map (salvage_json_string raw "deal_kind") ~f:(fun s -> "deal_kind", `String s)
+      ; Option.map (salvage_json_string raw "focus_seat") ~f:(fun s -> "focus_seat", `String s)
+      ; Option.map (salvage_json_int raw "duration") ~f:(fun n -> "duration", `Int n)
+      ]
+  in
+  if List.exists fields ~f:(fun (k, _) -> String.equal k "intent")
+  then parse_deal_intent ~speaker ~trigger ~text (`Assoc fields)
+  else Table_talk.Deal_intent.Banter
 ;;
 
 (** Shared static prefix identical across all 4 seats and all concurrent pods
@@ -897,10 +930,12 @@ let create
   in
   let fallback = Heuristic_agent.create ~name:(agent_name ^ ":fallback") ~persona () in
   let system_prefix_ref = ref shared_rules_prefix in
+  let my_seat_ref = ref Seat.Seat_0 in
   let ledger_ref = ref None in
   let priority_history_ref = ref (View.Seat_view.Prompt_history.create ()) in
   let priority_thread : (string * string) Queue.t = Queue.create () in
   let on_seat_assigned ~game_id ~seat ~deck_name ~deck_primer =
+    my_seat_ref := seat;
     ledger_ref := Some (Table_talk.Social_ledger.empty ~self:seat);
     priority_history_ref := View.Seat_view.Prompt_history.create ();
     Queue.clear priority_thread;
@@ -919,18 +954,16 @@ let create
     := Option.map !ledger_ref ~f:(fun l -> Table_talk.Social_ledger.record_deal l deal);
     fallback.on_deal_agreed ~deal
   in
-  let sync_ledger (view : View.Seat_view.t) =
+  let on_deal_status_changed ~deal ~culprit ~reason =
     ledger_ref
     := Option.map !ledger_ref ~f:(fun l ->
-         let updated, _changes =
-           Table_talk.Social_ledger.reconcile_with_public_log
-             ~active_seat:view.active_seat
-             l
-             ~self:view.for_seat
-             ~current_turn:view.turn
-             ~recent_public_log:view.recent_public_log
-         in
-         updated)
+         Table_talk.Social_ledger.apply_deal_verdict
+           l
+           ~self:!my_seat_ref
+           ~deal
+           ~culprit
+           ~reason);
+    fallback.on_deal_status_changed ~deal ~culprit ~reason
   in
   let endpoint_for_tier = function
     | Rpc_protocol.Decision_tier.Tier_1_routine -> tier_1
@@ -999,7 +1032,6 @@ let create
         ~retry_error
   in
   let decide ~decision_id ~tier ~view ~prompt ~retry_error =
-    sync_ledger view;
     let cfg = endpoint_for_tier tier in
     let retry_note =
       match retry_error with
@@ -1326,7 +1358,6 @@ let create
               ~retry_error))
   in
   let speak ~window_id ~trigger ~view ~max_chars =
-    sync_ledger view;
     let base_cfg = endpoint_for_tier Tier_2_strategic in
     (* Keep table-talk snappy: cap thinking budget at 48 tokens and use compact stateless board *)
     let cfg =
@@ -1424,7 +1455,8 @@ let create
            Table_talk.Submission.sanitize ~max_chars (Speak { text; private_plan })
          in
          let intent =
-           Some (Table_talk.Deal_intent.infer_from_text ~speaker:view.for_seat ~trigger ~text)
+           Some
+             (salvage_deal_intent ~speaker:view.for_seat ~trigger ~text raw_content)
          in
          return ({ Seat_agent.Speak_result.submission; intent } : Seat_agent.Speak_result.t)
        | None ->
@@ -1477,5 +1509,12 @@ let create
          fallback.speak ~window_id ~trigger ~view ~max_chars)
   in
   let on_game_over ~game_id ~outcome = fallback.on_game_over ~game_id ~outcome in
-  { name = agent_name; on_seat_assigned; decide; speak; on_deal_agreed; on_game_over }
+  { name = agent_name
+  ; on_seat_assigned
+  ; decide
+  ; speak
+  ; on_deal_agreed
+  ; on_deal_status_changed
+  ; on_game_over
+  }
 ;;

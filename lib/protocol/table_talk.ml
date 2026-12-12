@@ -164,7 +164,6 @@ module Deal_intent = struct
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 
   let tokenize_words s =
-    (* Normalize UTF-8 em-dash / curly apostrophe before splitting on word boundaries *)
     let normalized =
       String.lowercase s
       |> String.substr_replace_all ~pattern:"\xe2\x80\x94" ~with_:" "
@@ -197,77 +196,26 @@ module Deal_intent = struct
         | _ :: tl -> has_phrase tl phrase)
   ;;
 
-  let negation_or_refusal_words =
-    String.Set.of_list
-      [ "no"
-      ; "not"
-      ; "nope"
-      ; "never"
-      ; "don't"
-      ; "dont"
-      ; "won't"
-      ; "wont"
-      ; "can't"
-      ; "cant"
-      ; "cannot"
-      ; "decline"
-      ; "declined"
-      ; "refuse"
-      ; "reject"
-      ; "rejected"
-      ; "disagree"
-      ; "terrible"
-      ; "bad"
-      ; "awful"
-      ; "rather"
-      ]
-  ;;
-
-  let infer_from_text ~speaker:_ ~(trigger : Trigger.t) ~text =
+  (** Free text must never form a deal ([Accept], [Propose], or [Counteroffer]).
+      Only structured JSON/RPC intent can create or accept commitments; text-only
+      fallback returns [Decline] on explicit refusal in a [Deal_reply] window and
+      [Banter] everywhere else. *)
+  let infer_from_text ~(trigger : Trigger.t) ~text =
     match trigger with
-    | Start_of_turn _ | Attack_bargaining _ | High_leverage_stack _ ->
-      (* Never manufacture a deal proposal from unparsed free text. *)
-      Banter
+    | Start_of_turn _ | Attack_bargaining _ | High_leverage_stack _ -> Banter
     | Deal_reply { proposer; _ } ->
       let words = tokenize_words text in
-      let has_negation = List.exists words ~f:(Set.mem negation_or_refusal_words) in
-      let has_pass_on = has_phrase words [ "pass"; "on" ] in
-      if has_negation || has_pass_on
-      then (
-        let explicit_decline =
-          has_word words "decline"
-          || has_word words "declined"
-          || has_word words "refuse"
-          || has_word words "reject"
-          || has_word words "disagree"
-          || has_word words "nope"
-          || has_word words "never"
-          || has_phrase words [ "no"; "deal" ]
-          || has_phrase words [ "not"; "a"; "deal" ]
-          || has_phrase words [ "terrible"; "deal" ]
-          || has_phrase words [ "bad"; "deal" ]
-          || has_phrase words [ "don't"; "agree" ]
-          || has_phrase words [ "dont"; "agree" ]
-          || has_phrase words [ "can't"; "accept" ]
-          || has_phrase words [ "cant"; "accept" ]
-          || has_phrase words [ "cannot"; "accept" ]
-          || has_pass_on
-        in
-        if explicit_decline then Decline { proposer } else Banter)
-      else (
-        let unambiguous_accept =
-          (match words with
-           | "deal" :: _ | "accepted" :: _ | "agreed" :: _ -> true
-           | _ -> false)
-          || has_phrase words [ "i"; "accept" ]
-          || has_phrase words [ "i"; "agree" ]
-          || has_phrase words [ "i"; "take"; "your"; "deal" ]
-          || has_phrase words [ "you"; "have"; "a"; "deal" ]
-          || has_phrase words [ "you"; "got"; "a"; "deal" ]
-          || has_phrase words [ "sounds"; "good" ]
-          || has_phrase words [ "pact"; "stands" ]
-        in
-        if unambiguous_accept then Accept { proposer } else Banter)
+      let explicit_decline =
+        has_word words "decline"
+        || has_word words "declined"
+        || has_word words "refuse"
+        || has_word words "reject"
+        || has_word words "rejected"
+        || has_word words "disagree"
+        || has_word words "nope"
+        || has_phrase words [ "no"; "deal" ]
+      in
+      if explicit_decline then Decline { proposer } else Banter
   ;;
 end
 
@@ -289,7 +237,7 @@ module Deal_entry = struct
     ; turn_made : int
     ; expires_turn : int
     ; status : Deal_status.t
-    ; created_seq : int
+    ; created_seq : int [@sexp.default 0] [@yojson.default 0]
     }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
@@ -329,18 +277,6 @@ module Public_deed = struct
     | Destroyed_permanent { seq; _ }
     | Countered_spell { seq; _ }
     | Spell_damage { seq; _ } -> seq
-  ;;
-
-  let seat_of_prefix s =
-    if String.is_prefix s ~prefix:"Seat_0"
-    then Some Seat.Seat_0
-    else if String.is_prefix s ~prefix:"Seat_1"
-    then Some Seat.Seat_1
-    else if String.is_prefix s ~prefix:"Seat_2"
-    then Some Seat.Seat_2
-    else if String.is_prefix s ~prefix:"Seat_3"
-    then Some Seat.Seat_3
-    else None
   ;;
 
   let seat_of_exact s =
@@ -383,14 +319,23 @@ module Public_deed = struct
   ;;
 
   let parse_deeds_since ?active_seat ~after_seq (lines : string list) : int * t list =
+    (* Find the seq of the last "--- Turn " header so ?active_seat fallback is ONLY
+       applied to a Combat: line from the current turn (never an earlier turn). *)
+    let last_turn_seq =
+      List.fold lines ~init:0 ~f:(fun acc line ->
+        match parse_log_header line with
+        | Some (_turn, seq, body) when String.is_prefix body ~prefix:"--- Turn " ->
+          Int.max acc seq
+        | _ -> acc)
+    in
     let max_seq = ref after_seq in
     let current_attacker = ref None in
     let last_caster_of_card = String.Table.create () in
     let pending_destroys : (int * Seat.t * string) list ref = ref [] in
-    let last_burn_resolve : (Seat.t * string * int) option ref = ref None in
+    let last_burn_resolve : (Seat.t * string * int * int) option ref = ref None in
     let deeds_rev = ref [] in
-    let emit_if_new seq deed =
-      if seq > after_seq then deeds_rev := deed :: !deeds_rev
+    let emit_if_new resolve_seq deed =
+      if resolve_seq > after_seq then deeds_rev := deed :: !deeds_rev
     in
     List.iter lines ~f:(fun line ->
       match parse_log_header line with
@@ -406,7 +351,7 @@ module Public_deed = struct
           last_burn_resolve := None)
         else if String.is_substring body ~substring:" attacked with "
         then (
-          current_attacker := seat_of_prefix body;
+          current_attacker := Seat.of_prefix body;
           pending_destroys := [];
           last_burn_resolve := None)
         else if String.is_prefix body ~prefix:"Combat: "
@@ -416,7 +361,7 @@ module Public_deed = struct
           let eff_attacker =
             match !current_attacker with
             | Some _ as a -> a
-            | None -> active_seat
+            | None -> if seq > last_turn_seq then active_seat else None
           in
           (match eff_attacker with
            | None -> ()
@@ -433,7 +378,7 @@ module Public_deed = struct
                   | Some to_idx ->
                     let amt_s = String.prefix after_dealt to_idx |> String.strip in
                     let seat_s = String.drop_prefix after_dealt (to_idx + 4) |> String.strip in
-                    (match Int.of_string_opt amt_s, seat_of_prefix seat_s with
+                    (match Int.of_string_opt amt_s, Seat.of_prefix seat_s with
                      | Some amount, Some victim when not (Seat.equal attacker victim) ->
                        emit_if_new seq (Combat_damage { seq; attacker; victim; amount })
                      | _ -> ()))));
@@ -442,7 +387,7 @@ module Public_deed = struct
         then (
           pending_destroys := [];
           last_burn_resolve := None;
-          match seat_of_prefix body, String.substr_index body ~pattern:" cast " with
+          match Seat.of_prefix body, String.substr_index body ~pattern:" cast " with
           | Some caster, Some idx ->
             let raw_card = String.drop_prefix body (idx + 6) in
             let card_name =
@@ -450,7 +395,7 @@ module Public_deed = struct
               |> Option.value ~default:raw_card
               |> String.strip
             in
-            Hashtbl.set last_caster_of_card ~key:card_name ~data:caster
+            Hashtbl.set last_caster_of_card ~key:card_name ~data:(caster, seq)
           | _ -> ())
         else if String.is_prefix body ~prefix:"COUNTERED "
         then (
@@ -462,27 +407,27 @@ module Public_deed = struct
           | Some by_idx ->
             let card_name = String.prefix rest by_idx |> String.strip in
             let actor_s = String.drop_prefix rest (by_idx + 4) in
-            (match seat_of_prefix actor_s, Hashtbl.find last_caster_of_card card_name with
-             | Some actor, Some victim when not (Seat.equal actor victim) ->
+            (match Seat.of_prefix actor_s, Hashtbl.find last_caster_of_card card_name with
+             | Some actor, Some (victim, _cast_seq) when not (Seat.equal actor victim) ->
                emit_if_new seq (Countered_spell { seq; actor; victim; card_name })
              | _ -> ()))
         else if String.is_substring body ~substring:"'s "
                 && String.is_substring body ~substring:" destroyed"
         then (
           match
-            ( seat_of_prefix body
+            ( Seat.of_prefix body
             , String.substr_index body ~pattern:"'s "
             , String.substr_index body ~pattern:" destroyed" )
           with
           | Some victim, Some s_idx, Some d_idx when d_idx > s_idx + 3 ->
             let card_name = String.sub body ~pos:(s_idx + 3) ~len:(d_idx - s_idx - 3) in
             (match !last_burn_resolve with
-             | Some (actor, spell_name, burn_seq) when seq - burn_seq <= 5 ->
+             | Some (actor, spell_name, burn_seq, deed_seq) when seq - burn_seq <= 5 ->
                if not (Seat.equal actor victim)
                then
                  emit_if_new
                    seq
-                   (Destroyed_permanent { seq; actor; victim; card_name; spell_name })
+                   (Destroyed_permanent { seq = deed_seq; actor; victim; card_name; spell_name })
              | _ -> pending_destroys := (seq, victim, card_name) :: !pending_destroys)
           | _ -> ())
         else if String.is_prefix body ~prefix:"Resolved "
@@ -506,6 +451,11 @@ module Public_deed = struct
             (match spell_and_actor with
              | None -> ()
              | Some (spell_name, actor) ->
+               let deed_seq =
+                 match Hashtbl.find last_caster_of_card spell_name with
+                 | Some (caster, cast_seq) when Seat.equal caster actor -> cast_seq
+                 | _ -> seq
+               in
                if String.is_substring summary ~substring:"Destroyed "
                   || String.is_substring summary ~substring:"destroyed "
                then
@@ -514,7 +464,8 @@ module Public_deed = struct
                    then
                      emit_if_new
                        seq
-                       (Destroyed_permanent { seq; actor; victim; card_name; spell_name }));
+                       (Destroyed_permanent
+                          { seq = deed_seq; actor; victim; card_name; spell_name }));
                if String.is_prefix summary ~prefix:"Dealt "
                then (
                  let after = String.drop_prefix summary 6 in
@@ -522,14 +473,14 @@ module Public_deed = struct
                  | Some idx ->
                    let amt_s = String.prefix after idx |> String.strip in
                    let tgt_s = String.drop_prefix after (idx + 11) |> String.strip in
-                   (match Int.of_string_opt amt_s, seat_of_prefix tgt_s with
+                   (match Int.of_string_opt amt_s, Seat.of_prefix tgt_s with
                     | Some amount, Some victim when not (Seat.equal actor victim) ->
                       emit_if_new
                         seq
-                        (Spell_damage { seq; actor; victim; amount; spell_name })
+                        (Spell_damage { seq = deed_seq; actor; victim; amount; spell_name })
                     | Some _, None ->
                       (* Creature burn: SBA Permanent_destroyed is logged immediately AFTER Resolved *)
-                      last_burn_resolve := Some (actor, spell_name, seq)
+                      last_burn_resolve := Some (actor, spell_name, seq, deed_seq)
                     | _ -> ())
                  | None -> ())
                else if String.is_prefix summary ~prefix:"Entered battlefield and dealt "
@@ -543,7 +494,7 @@ module Public_deed = struct
                       List.iter (Seat.opponents actor) ~f:(fun victim ->
                         emit_if_new
                           seq
-                          (Spell_damage { seq; actor; victim; amount; spell_name }))
+                          (Spell_damage { seq = deed_seq; actor; victim; amount; spell_name }))
                     | None -> ())
                  | None -> ()));
             pending_destroys := []));
@@ -641,8 +592,10 @@ module Social_ledger = struct
     let dropped = List.drop deduped (max_active_deals - 1) in
     let evicted = List.map dropped ~f:(fun d -> { d with status = Expired }) in
     let past_deals = evicted @ t.past_deals |> fun xs -> List.take xs 4 in
-    let last_reconciled_seq = Int.max t.last_reconciled_seq deal.created_seq in
-    { t with active_deals = deal :: kept; past_deals; last_reconciled_seq }, evicted
+    (* Never bump [last_reconciled_seq] here: other active deals may still have
+       unreconciled deeds <= [deal.created_seq], and [evaluate_deal] filters per deal
+       on [deed.seq > d.created_seq]. *)
+    { t with active_deals = deal :: kept; past_deals }, evicted
   ;;
 
   let record_deal t deal = fst (record_deal_with_evicted t deal)
@@ -654,6 +607,66 @@ module Social_ledger = struct
   let involves_pair (d : Deal_entry.t) a b =
     (Seat.equal a d.proposer && Seat.equal b d.counterparty)
     || (Seat.equal a d.counterparty && Seat.equal b d.proposer)
+  ;;
+
+  let apply_status_effects t ~self ~(deal : Deal_entry.t) ~culprit ~reason =
+    let past_deals = deal :: List.take t.past_deals 3 in
+    let ledger = ref { t with past_deals } in
+    let involves_self =
+      Seat.equal self deal.proposer || Seat.equal self deal.counterparty
+    in
+    let other_party =
+      if Seat.equal self deal.proposer then deal.counterparty else deal.proposer
+    in
+    (match deal.status with
+     | Broken ->
+       (match culprit with
+        | Some offender when not (Seat.equal offender self) ->
+          let delta = if involves_self then -0.35 else -0.15 in
+          let grudge_msg =
+            if involves_self
+            then sprintf "broke T%d deal (%s)" deal.turn_made reason
+            else
+              sprintf
+                "broke T%d deal with %s"
+                deal.turn_made
+                (Seat.to_string
+                   (if Seat.equal offender deal.proposer
+                    then deal.counterparty
+                    else deal.proposer))
+          in
+          ledger := adjust_trust !ledger offender ~delta;
+          ledger := add_grudge !ledger offender ~reason:grudge_msg
+        | _ -> ())
+     | Honored ->
+       if involves_self && not (Seat.equal other_party self)
+       then ledger := adjust_trust !ledger other_party ~delta:0.15
+       else if not (Seat.equal deal.counterparty self)
+       then ledger := adjust_trust !ledger deal.counterparty ~delta:0.05
+     | Expired ->
+       if involves_self && not (Seat.equal other_party self)
+       then (
+         match deal.kind with
+         | Attack_seat _ | Help_stop _ ->
+           ledger := adjust_trust !ledger other_party ~delta:(-0.08)
+         | _ -> ())
+     | Active -> ());
+    !ledger
+  ;;
+
+  let same_deal_identity (a : Deal_entry.t) (b : Deal_entry.t) =
+    Seat.equal a.proposer b.proposer
+    && Seat.equal a.counterparty b.counterparty
+    && Deal_kind.equal a.kind b.kind
+    && a.turn_made = b.turn_made
+    && a.created_seq = b.created_seq
+  ;;
+
+  let apply_deal_verdict t ~self ~(deal : Deal_entry.t) ~culprit ~reason =
+    let remaining_active =
+      List.filter t.active_deals ~f:(fun d -> not (same_deal_identity d deal))
+    in
+    apply_status_effects { t with active_deals = remaining_active } ~self ~deal ~culprit ~reason
   ;;
 
   let evaluate_deal (d : Deal_entry.t) ~current_turn ~(deeds : Public_deed.t list)
@@ -740,45 +753,7 @@ module Social_ledger = struct
         | Some (new_status, culprit, reason) ->
           let updated_deal = { d with status = new_status } in
           changes_rev := (updated_deal, culprit, reason) :: !changes_rev;
-          let past_deals = updated_deal :: List.take !ledger.past_deals 3 in
-          ledger := { !ledger with past_deals };
-          let involves_self =
-            Seat.equal self d.proposer || Seat.equal self d.counterparty
-          in
-          let other_party =
-            if Seat.equal self d.proposer then d.counterparty else d.proposer
-          in
-          match new_status with
-          | Broken ->
-            (match culprit with
-             | Some offender when not (Seat.equal offender self) ->
-               let delta = if involves_self then -0.35 else -0.15 in
-               let grudge_msg =
-                 if involves_self
-                 then sprintf "broke T%d deal (%s)" d.turn_made reason
-                 else
-                   sprintf
-                     "broke T%d deal with %s"
-                     d.turn_made
-                     (Seat.to_string
-                        (if Seat.equal offender d.proposer then d.counterparty else d.proposer))
-               in
-               ledger := adjust_trust !ledger offender ~delta;
-               ledger := add_grudge !ledger offender ~reason:grudge_msg
-             | _ -> ())
-          | Honored ->
-            if involves_self && not (Seat.equal other_party self)
-            then ledger := adjust_trust !ledger other_party ~delta:0.15
-            else if not (Seat.equal d.counterparty self)
-            then ledger := adjust_trust !ledger d.counterparty ~delta:0.05
-          | Expired ->
-            if involves_self && not (Seat.equal other_party self)
-            then (
-              match d.kind with
-              | Attack_seat _ | Help_stop _ ->
-                ledger := adjust_trust !ledger other_party ~delta:(-0.08)
-              | _ -> ())
-          | Active -> ()));
+          ledger := apply_status_effects !ledger ~self ~deal:updated_deal ~culprit ~reason));
     let final_ledger = { !ledger with active_deals = List.rev !still_active_rev } in
     final_ledger, List.rev !changes_rev
   ;;

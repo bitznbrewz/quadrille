@@ -35,6 +35,11 @@ module Server_message = struct
         ; outcome : Event.Game_outcome.t
         }
     | Deal_agreed of { deal : Table_talk.Deal_entry.t }
+    | Deal_status_changed of
+        { deal : Table_talk.Deal_entry.t
+        ; culprit : Seat.t option
+        ; reason : string
+        }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 

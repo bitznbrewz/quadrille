@@ -735,6 +735,7 @@ let%expect_test "turn-plan aborts on illegal step, targeted spells, opponent act
               else return (Action.Pass { standing_yield = None }, Seat_agent.Decision_meta.heuristic ()))
         ; speak = (fun ~window_id:_ ~trigger:_ ~view:_ ~max_chars:_ -> return Seat_agent.Speak_result.silent)
         ; on_deal_agreed = (fun ~deal:_ -> ())
+        ; on_deal_status_changed = (fun ~deal:_ ~culprit:_ ~reason:_ -> ())
         ; on_game_over = (fun ~game_id:_ ~outcome:_ -> return ())
         }
       in
@@ -966,8 +967,12 @@ let%expect_test "sequential bargaining, anti-echo structured Accept, and retroac
     let e2e_agreed = ref 0 in
     let e2e_honored = ref 0 in
     let e2e_real_broken = ref 0 in
+    let e2e_verdict_mismatches = ref 0 in
+    let e2e_unpub_deals = ref 0 in
+    let e2e_private_verdict_mismatches = ref 0 in
     let%bind () =
       Deferred.List.iter ~how:`Sequential [ 500; 501; 502; 503; 504; 505 ] ~f:(fun seed ->
+        let seat0_verdicts = ref [] in
         let wrap seat (base : Seat_agent.t) : Seat_agent.t =
           let speak ~window_id:_ ~(trigger : Table_talk.Trigger.t) ~(view : View.Seat_view.t) ~max_chars:_ =
             let res =
@@ -975,12 +980,13 @@ let%expect_test "sequential bargaining, anti-echo structured Accept, and retroac
               | Start_of_turn { active } when Seat.equal active seat ->
                 (match last_attacker_of_me view with
                  | Some target ->
+                   (* Deliberately repeat identical proposal prose to exercise canonical
+                      publication fallback on echo-filtered proposals too (Item 4). *)
                    { Seat_agent.Speak_result.submission =
                        Speak
                          { text =
                              sprintf
-                               "Peace offering %d to %s."
-                               ((view.turn * 10) + Seat.to_int seat)
+                               "Peace offering, truce with me for one turn, %s?"
                                (Seat.to_string target)
                          ; private_plan = None
                          }
@@ -995,8 +1001,8 @@ let%expect_test "sequential bargaining, anti-echo structured Accept, and retroac
                    }
                  | None -> Seat_agent.Speak_result.silent)
               | Deal_reply { proposer; _ } ->
-                (* Deliberately repeat the exact same prose to ALSO verify Item 5:
-                   anti-echo never swallows structured Accept intents! *)
+                (* Deliberately repeat the exact same prose to verify Item 4 & Item 5:
+                   canonical publication publishes an accept line AND Deal_agreed fires! *)
                 { Seat_agent.Speak_result.submission =
                     Speak
                       { text = "Deal, I'll hold up my end this cycle."
@@ -1008,7 +1014,12 @@ let%expect_test "sequential bargaining, anti-echo structured Accept, and retroac
             in
             return res
           in
-          { base with speak }
+          let on_deal_status_changed ~deal ~culprit ~reason =
+            if Seat.equal seat Seat_0
+            then seat0_verdicts := (deal, culprit) :: !seat0_verdicts;
+            base.on_deal_status_changed ~deal ~culprit ~reason
+          in
+          { base with speak; on_deal_status_changed }
         in
         let agents =
           [ Seat.Seat_0, wrap Seat_0 (Heuristic_agent.create ~persona:Politician ())
@@ -1028,11 +1039,35 @@ let%expect_test "sequential bargaining, anti-echo structured Accept, and retroac
             ()
         in
         let m = Result.ok_or_failwith r in
+        let table_verdicts =
+          List.filter_map m.events ~f:(fun ev ->
+            match ev.payload with
+            | Deal_status_changed { deal; culprit; _ } -> Some (deal, culprit)
+            | _ -> None)
+        in
+        if not
+             ([%equal: (Table_talk.Deal_entry.t * Seat.t option) list]
+                table_verdicts
+                (List.rev !seat0_verdicts))
+        then incr e2e_private_verdict_mismatches;
+        let _, all_deeds = Event.extract_public_deeds_since ~after_seq:0 m.events in
         let evs = Array.of_list m.events in
         Array.iteri evs ~f:(fun i ev ->
           match ev.payload with
           | Deal_agreed { deal } ->
             incr e2e_agreed;
+            (* Item 4: verify published Talk_spoken from BOTH proposer and counterparty precede Deal_agreed *)
+            let has_prior_talk speaker =
+              Array.existsi evs ~f:(fun k e ->
+                k < i
+                && k >= Int.max 0 (i - 8)
+                &&
+                match e.payload with
+                | Talk_spoken { utterance; _ } -> Seat.equal utterance.speaker speaker
+                | _ -> false)
+            in
+            if not (has_prior_talk deal.proposer && has_prior_talk deal.counterparty)
+            then incr e2e_unpub_deals;
             let status_ev =
               Array.findi evs ~f:(fun j e ->
                 j > i
@@ -1044,28 +1079,54 @@ let%expect_test "sequential bargaining, anti-echo structured Accept, and retroac
                   && d.created_seq = deal.created_seq
                 | _ -> false)
             in
+            (* Independently recount first violating deed strictly after created_seq *)
+            let first_violation =
+              List.find all_deeds ~f:(fun deed ->
+                let s = Table_talk.Public_deed.seq deed in
+                let actor, victim, _ = Table_talk.Public_deed.actor_victim_desc deed in
+                s > deal.created_seq
+                && ((Seat.equal actor deal.proposer && Seat.equal victim deal.counterparty)
+                    || (Seat.equal actor deal.counterparty && Seat.equal victim deal.proposer)))
+            in
             (match status_ev with
-             | Some (_, { payload = Deal_status_changed { deal = { status = Honored; _ }; _ }; _ }) ->
-               incr e2e_honored
-             | Some (j, { payload = Deal_status_changed { deal = { status = Broken; _ }; _ }; _ }) ->
-               let harmful_between =
-                 Array.existsi evs ~f:(fun k e ->
-                   k > i
-                   && k < j
-                   &&
-                   match e.payload with
-                   | Combat_damage_dealt _ | Stack_resolved _ | Life_changed _
-                   | Permanent_destroyed _ | Stack_countered _ -> true
-                   | _ -> false)
+             | Some (j, { payload = Deal_status_changed { deal = { status = Honored; _ }; _ }; _ }) ->
+               incr e2e_honored;
+               let violated_before_j =
+                 match first_violation with
+                 | Some d ->
+                   Table_talk.Public_deed.seq d < Ids.Event_seq.to_int evs.(j).seq
+                 | None -> false
                in
-               if harmful_between then incr e2e_real_broken else incr retro_breaks
+               if violated_before_j then incr e2e_verdict_mismatches
+             | Some
+                 ( j
+                 , { payload =
+                       Deal_status_changed { deal = { status = Broken; _ }; culprit; _ }
+                   ; _
+                   } ) ->
+               (match first_violation with
+                | None -> incr retro_breaks
+                | Some v_deed ->
+                  let expected_culprit, _, _ =
+                    Table_talk.Public_deed.actor_victim_desc v_deed
+                  in
+                  let v_seq = Table_talk.Public_deed.seq v_deed in
+                  if v_seq >= Ids.Event_seq.to_int evs.(j).seq
+                  then incr retro_breaks
+                  else (
+                    incr e2e_real_broken;
+                    if not ([%equal: Seat.t option] culprit (Some expected_culprit))
+                    then incr e2e_verdict_mismatches))
              | _ -> ())
           | _ -> ()))
     in
     printf
-      "E2E post-hit truce (6 seeds): agreed>0=%b retro_breaks=%d resolved_honored_or_broken=%b\n"
+      "E2E post-hit truce (6 seeds): agreed>0=%b retro_breaks=%d verdict_mismatches=%d private_mismatches=%d unpub_deals=%d resolved=%b\n"
       (!e2e_agreed > 0)
       !retro_breaks
+      !e2e_verdict_mismatches
+      !e2e_private_verdict_mismatches
+      !e2e_unpub_deals
       (!e2e_honored + !e2e_real_broken > 0);
     (* 3. Item 1 unit check + Item 10 symmetric Dont_attack_me + evicted active deals *)
     let l0 = Table_talk.Social_ledger.empty ~self:Seat_0 in
@@ -1159,59 +1220,220 @@ let%expect_test "sequential bargaining, anti-echo structured Accept, and retroac
   [%expect
     {|
     Match sequential counteroffer: agreed=1 seat0_notified=1 honored=1 broken=0
-    E2E post-hit truce (6 seeds): agreed>0=true retro_breaks=0 resolved_honored_or_broken=true
+    E2E post-hit truce (6 seeds): agreed>0=true retro_breaks=0 verdict_mismatches=0 private_mismatches=0 unpub_deals=0 resolved=true
     Unit pre-deal combat ignored: changes=0
     Symmetric Dont_attack_me broken by proposer: true
     Evicted deals on 7th active deal: 1
     |}]
 ;;
 
-let%expect_test "item 4 & item 6: conservative text intent, structured deeds, burn-kill & wide-combat hardening" =
-  (* 1. Item 4: refusals and damage remarks must NEVER classify as Accept or Propose *)
+let%expect_test "round-2 regressions: multi-deal seq isolation, pre-deal stack spell, sexp default, text intent, active_seat guard" =
+  (* 1. Round-2 Item 1: Recording Deal B while Deal A is active MUST NOT skip unreconciled deeds for Deal A *)
+  let l0 = Table_talk.Social_ledger.empty ~self:Seat_0 in
+  let deal_a : Table_talk.Deal_entry.t =
+    { proposer = Seat_1
+    ; counterparty = Seat_2
+    ; kind = Truce
+    ; summary = "truce A"
+    ; turn_made = 3
+    ; expires_turn = 4
+    ; status = Active
+    ; created_seq = 410
+    }
+  in
+  let deal_b : Table_talk.Deal_entry.t =
+    { proposer = Seat_0
+    ; counterparty = Seat_3
+    ; kind = Truce
+    ; summary = "truce B"
+    ; turn_made = 3
+    ; expires_turn = 4
+    ; status = Active
+    ; created_seq = 459
+    }
+  in
+  let l_both =
+    l0
+    |> Fn.flip Table_talk.Social_ledger.record_deal deal_a
+    |> Fn.flip Table_talk.Social_ledger.record_deal deal_b
+  in
+  let helix_events : Event.t list =
+    [ { seq = Ids.Event_seq.of_int 418
+      ; turn = 3
+      ; payload =
+          Spell_cast
+            { seat = Seat_1
+            ; stack_id = Ids.Stack_item_id.of_int 7
+            ; card_name = "Lightning Helix"
+            ; from_command_zone = false
+            ; target = Some (Player Seat_2)
+            }
+      }
+    ; { seq = Ids.Event_seq.of_int 420
+      ; turn = 3
+      ; payload =
+          Stack_resolved
+            { stack_id = Ids.Stack_item_id.of_int 7
+            ; card_name = "Lightning Helix"
+            ; controller = Seat_1
+            ; effect_summary = "Dealt 3 damage to Seat_2"
+            }
+      }
+    ]
+  in
+  let max_seq, deeds =
+    Event.extract_public_deeds_since ~after_seq:l_both.last_reconciled_seq helix_events
+  in
+  let l_after_helix, helix_ch =
+    Table_talk.Social_ledger.reconcile_with_deeds
+      l_both
+      ~self:Seat_0
+      ~current_turn:3
+      ~max_seq
+      ~deeds
+  in
+  printf
+    "Multi-deal seq isolation: deal_a_broken=%b deal_b_still_active=%d\n"
+    (match helix_ch with
+     | [ ({ proposer = Seat_1; counterparty = Seat_2; status = Broken; _ }, Some Seat_1, _) ] -> true
+     | _ -> false)
+    (List.length l_after_helix.active_deals);
+  (* 2. Round-2 Item 8: Spell cast BEFORE deal (High_leverage_stack) does NOT break that deal on resolution,
+     while an older deal made before the cast IS broken. *)
+  let old_deal : Table_talk.Deal_entry.t =
+    { proposer = Seat_0
+    ; counterparty = Seat_1
+    ; kind = Truce
+    ; summary = "older truce"
+    ; turn_made = 4
+    ; expires_turn = 6
+    ; status = Active
+    ; created_seq = 90
+    }
+  in
+  let stack_deal : Table_talk.Deal_entry.t =
+    { proposer = Seat_0
+    ; counterparty = Seat_1
+    ; kind = Spare_board
+    ; summary = "deal during stack window"
+    ; turn_made = 4
+    ; expires_turn = 6
+    ; status = Active
+    ; created_seq = 104
+    }
+  in
+  let stack_events : Event.t list =
+    [ { seq = Ids.Event_seq.of_int 100
+      ; turn = 4
+      ; payload =
+          Spell_cast
+            { seat = Seat_1
+            ; stack_id = Ids.Stack_item_id.of_int 12
+            ; card_name = "Supreme Verdict"
+            ; from_command_zone = false
+            ; target = None
+            }
+      }
+    ; { seq = Ids.Event_seq.of_int 107
+      ; turn = 4
+      ; payload =
+          Permanent_destroyed
+            { card_id = Ids.Card_instance_id.of_int 55
+            ; card_name = "Serra Angel"
+            ; owner = Seat_0
+            ; returned_to_command_zone = false
+            }
+      }
+    ; { seq = Ids.Event_seq.of_int 108
+      ; turn = 4
+      ; payload =
+          Stack_resolved
+            { stack_id = Ids.Stack_item_id.of_int 12
+            ; card_name = "Supreme Verdict"
+            ; controller = Seat_1
+            ; effect_summary = "Destroyed 1 creature(s)"
+            }
+      }
+    ]
+  in
+  let max_s, stack_deeds = Event.extract_public_deeds_since ~after_seq:104 stack_events in
+  let l_stack =
+    l0
+    |> Fn.flip Table_talk.Social_ledger.record_deal old_deal
+    |> Fn.flip Table_talk.Social_ledger.record_deal stack_deal
+  in
+  let l_stack_after, stack_ch =
+    Table_talk.Social_ledger.reconcile_with_deeds
+      l_stack
+      ~self:Seat_0
+      ~current_turn:4
+      ~max_seq:max_s
+      ~deeds:stack_deeds
+  in
+  printf
+    "Pre-deal stack spell: old_deal_broken=%b stack_deal_still_active=%b\n"
+    (match stack_ch with
+     | [ ({ kind = Truce; status = Broken; _ }, Some Seat_1, _) ] -> true
+     | _ -> false)
+    (List.exists l_stack_after.active_deals ~f:(fun d ->
+       Table_talk.Deal_kind.equal d.kind Spare_board));
+  (* 3. Round-2 Item 7: Sexp replay from 1537c98 without created_seq loads cleanly *)
+  let legacy_deal_sexp =
+    Sexp.of_string
+      "((proposer Seat_0)(counterparty Seat_1)(kind Truce)(summary \"truce\")(turn_made 3)(expires_turn 4)(status Active))"
+  in
+  let loaded_deal = Table_talk.Deal_entry.t_of_sexp legacy_deal_sexp in
+  printf "Legacy 1537c98 Deal_entry loaded with default created_seq=%d\n" loaded_deal.created_seq;
+  (* 4. Round-2 Item 3: Free text NEVER produces Accept, Propose, or Counteroffer *)
   let reply_trigger =
     Table_talk.Trigger.Deal_reply { proposer = Seat_0; offer_text = "truce?"; allow_counter = true }
   in
-  let bad_replies =
-    [ "That's a terrible deal, I'd rather swing at you."
-    ; "I don't agree."
-    ; "I can't accept that."
-    ; "Not a deal I would ever take."
-    ; "I disagree, you are the threat."
-    ; "Fine words from the player who wiped my board."
-    ; "Never. You are dealing 6 a turn to me."
+  let all_text_samples =
+    [ "I accept nothing from you"
+    ; "Deal? Over my dead body."
+    ; "I agree to nothing."
+    ; "You have a deal the day pigs fly."
+    ; "I agree Seat_2 is scary, but I am still attacking you."
+    ; "Deal, Seat_0—I'll spare you this cycle."
+    ; "You've got a deal."
     ]
   in
-  let any_false_accept =
-    List.exists bad_replies ~f:(fun text ->
-      match Table_talk.Deal_intent.infer_from_text ~speaker:Seat_1 ~trigger:reply_trigger ~text with
+  let any_deal_formed_from_text =
+    List.exists all_text_samples ~f:(fun text ->
+      match Table_talk.Deal_intent.infer_from_text ~trigger:reply_trigger ~text with
       | Accept _ | Propose _ | Counteroffer _ -> true
       | Decline _ | Banter -> false)
   in
-  let start_trigger = Table_talk.Trigger.Start_of_turn { active = Seat_1 } in
-  let any_false_propose =
-    List.exists
-      [ "Seat_2 has dealt 12 damage to me already."; "If you ask me, Seat_3 is the ideal target." ]
-      ~f:(fun text ->
-        match Table_talk.Deal_intent.infer_from_text ~speaker:Seat_1 ~trigger:start_trigger ~text with
-        | Banter -> false
-        | _ -> true)
+  printf "Text fallback ever produces Accept/Propose/Counter=%b\n" any_deal_formed_from_text;
+  (* 5. Round-2 Item 5: ?active_seat fallback must NOT blame a later turn's active_seat *)
+  let deal_s1_s2 : Table_talk.Deal_entry.t =
+    { proposer = Seat_1
+    ; counterparty = Seat_2
+    ; kind = Truce
+    ; summary = "s1 s2 truce"
+    ; turn_made = 4
+    ; expires_turn = 6
+    ; status = Active
+    ; created_seq = 700
+    }
   in
-  let good_accept =
-    match
-      Table_talk.Deal_intent.infer_from_text
-        ~speaker:Seat_1
-        ~trigger:reply_trigger
-        ~text:"Deal, Seat_0—I'll spare you this cycle."
-    with
-    | Accept { proposer = Seat_0 } -> true
-    | _ -> false
+  let l_t5 = Table_talk.Social_ledger.record_deal l0 deal_s1_s2 in
+  let cross_turn_log =
+    [ "[T04 #0715] Combat: Gruul Spellbreaker dealt 4 to Seat_1"
+    ; "[T05 #0800] --- Turn 5 (Seat_2) ---"
+    ; "[T05 #0850] Seat_2 played land Forest"
+    ]
   in
-  printf
-    "Text intent: false_accept=%b false_propose=%b good_accept=%b\n"
-    any_false_accept
-    any_false_propose
-    good_accept;
-  (* 2. Item 6A: Burn kill logged AFTER Resolved must NOT blame next destroy-spell caster *)
+  let _, cross_ch =
+    Table_talk.Social_ledger.reconcile_with_public_log
+      ~active_seat:Seat_2
+      l_t5
+      ~self:Seat_0
+      ~current_turn:5
+      ~recent_public_log:cross_turn_log
+  in
+  printf "Cross-turn active_seat fallback does not misblame Seat_2: changes=%d\n" (List.length cross_ch);
+  (* 6. Item 6A/6B/6C hardened text & structured checks *)
   let mk proposer counterparty kind : Table_talk.Deal_entry.t =
     { proposer
     ; counterparty
@@ -1245,8 +1467,6 @@ let%expect_test "item 4 & item 6: conservative text intent, structured deeds, bu
       ~recent_public_log:burn_log
   in
   printf "Burn-kill does not blame Seat_3: changes=%d\n" (List.length burn_ch);
-  (* 3. Item 6B: Wide combat pushing 'attacked with' out of 20-line window STILL caught
-     via structured Event.extract_public_deeds_since AND via ~active_seat on text path *)
   let l_wide =
     Table_talk.Social_ledger.record_deal
       (Table_talk.Social_ledger.empty ~self:Seat_0)
@@ -1277,33 +1497,6 @@ let%expect_test "item 4 & item 6: conservative text intent, structured deeds, bu
       ~current_turn:4
       ~recent_public_log:window_20
   in
-  let wide_events : Event.t list =
-    [ { seq = Ids.Event_seq.of_int 100
-      ; turn = 4
-      ; payload = Combat_declared { attacker_seat = Seat_1; attacks = [] }
-      }
-    ; { seq = Ids.Event_seq.of_int 101
-      ; turn = 4
-      ; payload =
-          Life_changed
-            { seat = Seat_0; old_life = 40; new_life = 39; reason = "combat (Soldier)" }
-      }
-    ]
-  in
-  let max_seq, struct_deeds = Event.extract_public_deeds_since ~after_seq:99 wide_events in
-  let _, wide_struct_ch =
-    Table_talk.Social_ledger.reconcile_with_deeds
-      l_wide
-      ~self:Seat_0
-      ~current_turn:4
-      ~max_seq
-      ~deeds:struct_deeds
-  in
-  printf
-    "Wide combat caught -> text_with_active_seat=%d structured_events=%d\n"
-    (List.length wide_text_ch)
-    (List.length wide_struct_ch);
-  (* 4. Item 6C: TALK line containing ' attacked with ' does NOT reset attacker *)
   let talk_spoof_log =
     [ "[T04 #0100] Seat_1 attacked with 1 creature(s)"
     ; "[T04 #0101] TALK Seat_1: \"Sorry, I attacked with the wrong creature.\""
@@ -1318,16 +1511,20 @@ let%expect_test "item 4 & item 6: conservative text intent, structured deeds, bu
       ~recent_public_log:talk_spoof_log
   in
   printf
-    "TALK spoof does not hide combat break: %b\n"
+    "Same-turn wide combat=%d | TALK spoof blocked=%b\n"
+    (List.length wide_text_ch)
     (match spoof_ch with
      | [ ({ status = Broken; _ }, Some Seat_1, _) ] -> true
      | _ -> false);
   [%expect
     {|
-    Text intent: false_accept=false false_propose=false good_accept=true
+    Multi-deal seq isolation: deal_a_broken=true deal_b_still_active=1
+    Pre-deal stack spell: old_deal_broken=true stack_deal_still_active=true
+    Legacy 1537c98 Deal_entry loaded with default created_seq=0
+    Text fallback ever produces Accept/Propose/Counter=false
+    Cross-turn active_seat fallback does not misblame Seat_2: changes=0
     Burn-kill does not blame Seat_3: changes=0
-    Wide combat caught -> text_with_active_seat=1 structured_events=1
-    TALK spoof does not hide combat break: true
+    Same-turn wide combat=1 | TALK spoof blocked=true
     |}]
 ;;
 
@@ -1459,7 +1656,7 @@ let%expect_test "Openai_agent mock server: out-of-range index, invalid JSON tele
     let call_num = ref 0 in
     let responses =
       [| {|{"choices":[{"finish_reason":"stop","message":{"content":"{\"choice_index\":1,\"standing_yield\":\"none\",\"plan\":[\"card_42\",\"pass\"]}"}}],"usage":{"prompt_tokens":800,"prompt_tokens_details":{"cached_tokens":600},"completion_tokens":24,"completion_tokens_details":{"reasoning_tokens":8}}}|}
-       ; {|{"choices":[{"finish_reason":"length","message":{"content":"{\"speak\":true,\"text\":\"Hold fire on me and I won't wipe.\",\"private_plan\":\"actually keeping"}}],"usage":{"prompt_tokens":900,"completion_tokens":64}}|}
+       ; {|{"choices":[{"finish_reason":"length","message":{"content":"{\"speak\":true,\"intent\":\"decline\",\"text\":\"Deal? Over my dead body.\",\"private_plan\":\"actually keeping"}}],"usage":{"prompt_tokens":900,"completion_tokens":64}}|}
        ; {|{"choices":[{"finish_reason":"stop","message":{"content":"{\"choice_index\":7,\"standing_yield\":\"until_my_turn\",\"plan\":[]}"}}],"usage":{"prompt_tokens":800,"completion_tokens":18}}|}
        ; {|{"choices":[{"finish_reason":"stop","message":{"content":"not valid json at all"}}],"usage":{"prompt_tokens":800,"completion_tokens":12}}|}
        ; {|{"choices":[{"finish_reason":"length","message":{"content":null}}],"usage":{"prompt_tokens":800,"completion_tokens":64}}|}
@@ -1546,11 +1743,11 @@ let%expect_test "Openai_agent mock server: out-of-range index, invalid JSON tele
         ~prompt
         ~retry_error:None
     in
-    (* Call 2: Salvaged truncated talk JSON *)
+    (* Call 2: Salvaged truncated talk JSON preserves its "intent":"decline" instead of misclassifying text *)
     let%bind talk2 =
       agent.speak
         ~window_id:(Ids.Talk_window_id.of_int 1)
-        ~trigger:(Attack_bargaining { attacker = Seat_1 })
+        ~trigger:(Deal_reply { proposer = Seat_1; offer_text = "truce?"; allow_counter = true })
         ~view
         ~max_chars:180
     in
@@ -1592,10 +1789,12 @@ let%expect_test "Openai_agent mock server: out-of-range index, invalid JSON tele
       (List.length meta1.queued_plan)
       meta1.cached_tokens;
     printf
-      "Call2_talk=%s\n"
+      "Call2_talk=%s intent=%s\n"
       (match talk2.submission with
        | Speak { text; _ } -> text
-       | Silent -> "SILENT");
+       | Silent -> "SILENT")
+      (Option.value_map talk2.intent ~default:"none" ~f:(fun i ->
+         Sexp.to_string (Table_talk.Deal_intent.sexp_of_t i)));
     printf
       "Call3_oor_fallback=%b honored_bad_yield=%b\n"
       (match meta3.source with Fallback_after_error _ -> true | _ -> false)
@@ -1623,7 +1822,7 @@ let%expect_test "Openai_agent mock server: out-of-range index, invalid JSON tele
   [%expect
     {|
     Call1=(Choose_legal_index(index 1)(mana_constraint())) plan_len=2 cached=600
-    Call2_talk=Hold fire on me and I won't wipe.
+    Call2_talk=Deal? Over my dead body. intent=(Decline(proposer Seat_1))
     Call3_oor_fallback=true honored_bad_yield=false
     Call4_invalid_json_fallback=true finish_reason=stop
     Telemetry: calls=5 ok=2 salvaged=1 fallbacks=3 invariant_ok=true
@@ -1631,20 +1830,59 @@ let%expect_test "Openai_agent mock server: out-of-range index, invalid JSON tele
     |}]
 ;;
 
-let%expect_test "item 4 & item 9: RPC v2 propagates structured Deal_intent, Deal_agreed, and preserves bin_io tags" =
+let%expect_test "RPC v2 intent & verdicts, v1 rejection, NDJSON structured intent, bin_io tags, Core_engine deed contract" =
   Async.Thread_safe.block_on_async_exn (fun () ->
     let open Async in
-    (* 1. Verify RPC versions bumped to v2 for join_seat and submit_speech *)
+    (* 1. Verify bin_io variant tags match main for existing constructors & append new ones at end *)
+    let first_byte writer v =
+      let s = Bin_prot.Writer.to_string writer v in
+      Char.to_int s.[0]
+    in
+    let ds_tags =
+      [ first_byte Event.Decision_source.bin_writer_t Llm
+      ; first_byte Event.Decision_source.bin_writer_t Heuristic
+      ; first_byte Event.Decision_source.bin_writer_t (Fallback_after_error "e")
+      ; first_byte Event.Decision_source.bin_writer_t Timeout_fallback
+      ; first_byte Event.Decision_source.bin_writer_t Planned_batch
+      ]
+    in
+    let dummy_deal : Table_talk.Deal_entry.t =
+      { proposer = Seat_0
+      ; counterparty = Seat_1
+      ; kind = Truce
+      ; summary = "s"
+      ; turn_made = 1
+      ; expires_turn = 2
+      ; status = Active
+      ; created_seq = 1
+      }
+    in
+    let payload_tags =
+      [ first_byte
+          Event.Payload.bin_writer_t
+          (Game_started { game_id = Ids.Game_id.of_int 1; seed = 1; decks = [] })
+      ; first_byte Event.Payload.bin_writer_t (Game_ended { outcome = Winner Seat_0 })
+      ; first_byte Event.Payload.bin_writer_t (Deal_agreed { deal = dummy_deal })
+      ; first_byte
+          Event.Payload.bin_writer_t
+          (Deal_status_changed { deal = dummy_deal; culprit = None; reason = "ok" })
+      ]
+    in
+    printf
+      "bin_io tags: Decision_source=%s Payload(start/end/agreed/status)=%s\n"
+      (List.map ds_tags ~f:Int.to_string |> String.concat ~sep:",")
+      (List.map payload_tags ~f:Int.to_string |> String.concat ~sep:",");
     printf
       "RPC versions: join_seat=%d submit_speech=%d\n"
       (Rpc.Pipe_rpc.version Rpc_protocol.join_seat_rpc)
       (Rpc.Rpc.version Rpc_protocol.submit_speech_rpc);
-    (* 2. Verify live Async_rpc v2 round-trip carries structured Propose/Accept AND delivers Deal_agreed *)
+    (* 2. Verify live Async_rpc v2 round-trip carries Propose/Accept, Deal_agreed, Deal_status_changed,
+       AND rejects an old v1 join_seat client cleanly! *)
     let%bind server =
       Rpc_server.start_single_match_server
         ~game_id:(Ids.Game_id.of_int 209)
         ~seed:77
-        ~max_turns:4
+        ~max_turns:5
         ~rpc_port:0
         ~json_port:0
         ~expected_remote_seats:4
@@ -1652,12 +1890,42 @@ let%expect_test "item 4 & item 9: RPC v2 propagates structured Deal_intent, Deal
         ()
     in
     let port = Rpc_server.Running_server.rpc_port server in
+    let jport = Rpc_server.Running_server.json_port server in
+    (* 2a. Probe v1 client rejection on the live RPC server *)
+    let v1_join_rpc =
+      Rpc.Pipe_rpc.create
+        ~name:"commander.join_seat"
+        ~version:1
+        ~bin_query:[%bin_type_class: Seat.t option * string]
+        ~bin_response:String.bin_t
+        ~bin_error:String.bin_t
+        ()
+    in
+    let%bind v1_rejected =
+      match%bind
+        Rpc.Connection.client
+          (Tcp.Where_to_connect.of_host_and_port
+             (Host_and_port.create ~host:"127.0.0.1" ~port))
+      with
+      | Error _ -> return false
+      | Ok conn ->
+        let%bind res = Rpc.Pipe_rpc.dispatch v1_join_rpc conn (None, "old-v1") in
+        let%map () = Rpc.Connection.close conn in
+        Result.is_error res
+    in
+    printf "Old v1 Async_rpc client rejected cleanly=%b\n" v1_rejected;
+    (* 2b. Connect 3 Async_rpc v2 seats + 1 NDJSON seat (Seat_1) sending Speech_response_with_intent! *)
     let remote_deals_received = ref 0 in
+    let remote_verdicts_received = ref 0 in
     let make_rpc_agent seat persona =
       let base = Heuristic_agent.create ~persona () in
       let on_deal_agreed ~deal =
         incr remote_deals_received;
         base.on_deal_agreed ~deal
+      in
+      let on_deal_status_changed ~deal ~culprit ~reason =
+        incr remote_verdicts_received;
+        base.on_deal_status_changed ~deal ~culprit ~reason
       in
       let speak ~window_id:_ ~(trigger : Table_talk.Trigger.t) ~(view : View.Seat_view.t) ~max_chars:_ =
         match seat, trigger with
@@ -1674,25 +1942,72 @@ let%expect_test "item 4 & item 9: RPC v2 propagates structured Deal_intent, Deal
                      ; duration_turns = 1
                      })
             }
-        | Seat.Seat_1, Deal_reply { proposer = Seat_0; _ } ->
-          return
-            { Seat_agent.Speak_result.submission =
-                Speak { text = "Acknowledged, Seat_0."; private_plan = None }
-            ; intent = Some (Table_talk.Deal_intent.Accept { proposer = Seat_0 })
-            }
         | _ -> return Seat_agent.Speak_result.silent
       in
-      { base with speak; on_deal_agreed }
+      { base with speak; on_deal_agreed; on_deal_status_changed }
     in
-    let seats =
+    let rpc_seats =
       [ Seat.Seat_0, Heuristic_agent.Persona.Politician
-      ; Seat.Seat_1, Heuristic_agent.Persona.Aggro_police
       ; Seat.Seat_2, Heuristic_agent.Persona.Ramp_value
       ; Seat.Seat_3, Heuristic_agent.Persona.Stack_watcher
       ]
     in
+    let ndjson_seat1_deals = ref 0 in
+    let ndjson_seat1_verdicts = ref 0 in
+    let ndjson_client_d =
+      Tcp.with_connection
+        (Tcp.Where_to_connect.of_host_and_port
+           (Host_and_port.create ~host:"127.0.0.1" ~port:jport))
+        (fun _sock reader writer ->
+          let h_agent = Heuristic_agent.create ~persona:Aggro_police () in
+          let send_msg (msg : Rpc_protocol.Client_message.t) =
+            Writer.write_line
+              writer
+              (Rpc_protocol.Client_message.yojson_of_t msg |> Yojson.Safe.to_string)
+          in
+          send_msg (Register_seat { preferred_seat = Some Seat_1; agent_name = "ndjson-seat1" });
+          let rec loop () =
+            match%bind Reader.read_line reader with
+            | `Eof -> return ()
+            | `Ok line ->
+              let msg =
+                Yojson.Safe.from_string line |> Rpc_protocol.Server_message.t_of_yojson
+              in
+              (match msg with
+               | Seat_assigned { game_id; seat; deck_name; deck_primer } ->
+                 let%bind () =
+                   h_agent.on_seat_assigned ~game_id ~seat ~deck_name ~deck_primer
+                 in
+                 loop ()
+               | Decision_request { decision_id; tier; view; prompt; retry_error } ->
+                 let%bind action, _ =
+                   h_agent.decide ~decision_id ~tier ~view ~prompt ~retry_error
+                 in
+                 send_msg (Action_response { decision_id; action });
+                 loop ()
+               | Talk_request { window_id; trigger; view = _; max_chars = _ } ->
+                 let submission, intent =
+                   match trigger with
+                   | Deal_reply { proposer = Seat_0; _ } ->
+                     ( Table_talk.Submission.Speak
+                         { text = "NDJSON copy that, Seat_0."; private_plan = None }
+                     , Some (Table_talk.Deal_intent.Accept { proposer = Seat_0 }) )
+                   | _ -> Table_talk.Submission.Silent, None
+                 in
+                 send_msg (Speech_response_with_intent { window_id; submission; intent });
+                 loop ()
+               | Deal_agreed _ ->
+                 incr ndjson_seat1_deals;
+                 loop ()
+               | Deal_status_changed _ ->
+                 incr ndjson_seat1_verdicts;
+                 loop ()
+               | Game_over _ -> return ())
+          in
+          loop ())
+    in
     let clients_d =
-      Deferred.List.map ~how:`Parallel seats ~f:(fun (seat, persona) ->
+      Deferred.List.map ~how:`Parallel rpc_seats ~f:(fun (seat, persona) ->
         let agent = make_rpc_agent seat persona in
         Rpc_server.run_async_rpc_seat_client
           ~host:"127.0.0.1"
@@ -1703,6 +2018,7 @@ let%expect_test "item 4 & item 9: RPC v2 propagates structured Deal_intent, Deal
     in
     let%bind server_res = Rpc_server.Running_server.wait_for_match_result server in
     let%bind _ = clients_d in
+    let%bind () = ndjson_client_d in
     let%bind () = Rpc_server.Running_server.close server in
     let m = Result.ok_or_failwith server_res in
     let agreed =
@@ -1711,13 +2027,58 @@ let%expect_test "item 4 & item 9: RPC v2 propagates structured Deal_intent, Deal
         | Deal_agreed _ -> true
         | _ -> false)
     in
-    (* Notice Seat_1's text "Acknowledged, Seat_0." would NOT infer Accept from text alone,
-       proving the structured intent travelled over Async_rpc v2! *)
-    printf "RPC v2 deal agreed=%d remote_seats_notified=%d\n" agreed !remote_deals_received;
+    printf
+      "RPC v2 + NDJSON deal: agreed=%d rpc_agreed=%d rpc_verdicts=%d ndjson_agreed=%d ndjson_verdicts=%d\n"
+      agreed
+      !remote_deals_received
+      !remote_verdicts_received
+      !ndjson_seat1_deals
+      !ndjson_seat1_verdicts;
+    (* 3. Round-2 Item 9: Guard Core_engine string contracts used by Event.extract_public_deeds_since *)
+    let seen_combat = ref false in
+    let seen_destroy = ref false in
+    let seen_spell_dmg = ref false in
+    let seen_counter = ref false in
+    let%bind () =
+      Deferred.List.iter ~how:`Sequential [ 1; 2; 3; 4; 5; 6; 7; 8; 9; 10 ] ~f:(fun seed ->
+        let agents =
+          [ Seat.Seat_0, Heuristic_agent.create ~persona:Stack_watcher ()
+          ; Seat.Seat_1, Heuristic_agent.create ~persona:Aggro_police ()
+          ; Seat.Seat_2, Heuristic_agent.create ~persona:Politician ()
+          ; Seat.Seat_3, Heuristic_agent.create ~persona:Ramp_value ()
+          ]
+        in
+        let%map r =
+          Match_runner.run_game
+            ~game_id:(Ids.Game_id.of_int seed)
+            ~seed
+            ~max_turns:12
+            ~enable_talk:false
+            ~decks:Sample_decks.default_pod
+            ~agents
+            ()
+        in
+        let m = Result.ok_or_failwith r in
+        let _, deeds = Event.extract_public_deeds_since ~after_seq:0 m.events in
+        List.iter deeds ~f:(function
+          | Combat_damage _ -> seen_combat := true
+          | Destroyed_permanent _ -> seen_destroy := true
+          | Spell_damage _ -> seen_spell_dmg := true
+          | Countered_spell _ -> seen_counter := true))
+    in
+    printf
+      "Core_engine deed contract: combat=%b destroy=%b spell_dmg=%b counter=%b\n"
+      !seen_combat
+      !seen_destroy
+      !seen_spell_dmg
+      !seen_counter;
     return ());
   [%expect
     {|
+    bin_io tags: Decision_source=0,1,2,3,4 Payload(start/end/agreed/status)=0,18,19,20
     RPC versions: join_seat=2 submit_speech=2
-    RPC v2 deal agreed=1 remote_seats_notified=4
+    Old v1 Async_rpc client rejected cleanly=true
+    RPC v2 + NDJSON deal: agreed=1 rpc_agreed=3 rpc_verdicts=3 ndjson_agreed=1 ndjson_verdicts=1
+    Core_engine deed contract: combat=true destroy=true spell_dmg=true counter=true
     |}]
 ;;

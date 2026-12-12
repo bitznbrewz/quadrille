@@ -58,10 +58,10 @@ val parse_turn_plan_json : Yojson.Safe.t -> Action.Turn_plan_step.t list
 
 (** Creates an OpenAI-compatible HTTP LLM seat agent with:
     - Tier-1 / Tier-2 endpoint routing (defaults Tier-2 to Tier-1 if unset)
-    - Flare [json_object] or llama.cpp full [json_schema] mode
+    - Flare / llama.cpp strict [json_schema] or optional [json_object] mode
     - Main-phase turn-plan batching, sequential offer->reply bargaining
-    - Append-only per-seat glossary/log prefix for KV cache hits
-    - Live per-seat [Social_ledger] deed reconciliation & anti-echo safeguards
+    - Transactional per-seat delta glossary/log prompts in a 12-turn KV-cached priority thread
+    - Live per-seat [Social_ledger] updated from authoritative runner verdicts
     - Honest per-decision [Decision_meta.t] telemetry & error histogram *)
 val create
   :  ?name:string

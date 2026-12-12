@@ -269,7 +269,9 @@ let create ?name ~persona () : Seat_agent.t =
     Option.value name ~default:(sprintf "heuristic:%s" (Persona.to_string persona))
   in
   let ledger_ref = ref None in
+  let my_seat_ref = ref Seat.Seat_0 in
   let on_seat_assigned ~game_id:_ ~seat ~deck_name:_ ~deck_primer:_ =
+    my_seat_ref := seat;
     ledger_ref := Some (Table_talk.Social_ledger.empty ~self:seat);
     return ()
   in
@@ -277,21 +279,17 @@ let create ?name ~persona () : Seat_agent.t =
     ledger_ref
     := Option.map !ledger_ref ~f:(fun l -> Table_talk.Social_ledger.record_deal l deal)
   in
-  let sync_ledger (view : View.Seat_view.t) =
+  let on_deal_status_changed ~deal ~culprit ~reason =
     ledger_ref
     := Option.map !ledger_ref ~f:(fun l ->
-         let updated, _changes =
-           Table_talk.Social_ledger.reconcile_with_public_log
-             ~active_seat:view.active_seat
-             l
-             ~self:view.for_seat
-             ~current_turn:view.turn
-             ~recent_public_log:view.recent_public_log
-         in
-         updated)
+         Table_talk.Social_ledger.apply_deal_verdict
+           l
+           ~self:!my_seat_ref
+           ~deal
+           ~culprit
+           ~reason)
   in
   let decide ~decision_id:_ ~tier:_ ~view ~(prompt : Action.Prompt_kind.t) ~retry_error =
-    sync_ledger view;
     let action =
       match prompt with
       | Priority choices ->
@@ -317,7 +315,6 @@ let create ?name ~persona () : Seat_agent.t =
     return (action, Seat_agent.Decision_meta.heuristic ())
   in
   let speak ~window_id:_ ~(trigger : Table_talk.Trigger.t) ~(view : View.Seat_view.t) ~max_chars =
-    sync_ledger view;
     let submission, intent =
       match trigger with
       | Deal_reply { proposer; allow_counter = _; offer_text = _ } ->
@@ -330,21 +327,26 @@ let create ?name ~persona () : Seat_agent.t =
           Option.value_map top_threat ~default:false ~f:(Seat.equal proposer)
         in
         if Float.(trust >= 0.35) && not is_top_threat
-        then
+        then (
+          let p_str = Seat.to_string proposer in
+          let text =
+            match (view.turn + Seat.to_int proposer + Seat.to_int view.for_seat) mod 4 with
+            | 0 -> sprintf "Agreed, %s—I'll honor this pact through T%d." p_str (view.turn + 1)
+            | 1 -> sprintf "You've got a T%d deal, %s." view.turn p_str
+            | 2 -> sprintf "Count me in, %s; truce stands until T%d." p_str (view.turn + 1)
+            | _ -> sprintf "Accepted, %s—hands off for turn %d." p_str view.turn
+          in
           ( Table_talk.Submission.Speak
-              { text =
-                  sprintf
-                    "Deal on T%d, %s—I'll hold up my end this cycle."
-                    view.turn
-                    (Seat.to_string proposer)
+              { text
               ; private_plan = Some "Accepting non-binding truce while focusing on table leader."
               }
-          , Some (Table_talk.Deal_intent.Accept { proposer }) )
+          , Some (Table_talk.Deal_intent.Accept { proposer }) ))
         else
           ( Table_talk.Submission.Speak
               { text =
                   sprintf
-                    "No deal, %s—your track record and board are too dangerous."
+                    "No deal on T%d, %s—your board and track record look too risky."
+                    view.turn
                     (Seat.to_string proposer)
               ; private_plan = Some "Declining deal due to threat/low trust."
               }
@@ -433,5 +435,12 @@ let create ?name ~persona () : Seat_agent.t =
     return ({ Seat_agent.Speak_result.submission; intent } : Seat_agent.Speak_result.t)
   in
   let on_game_over ~game_id:_ ~outcome:_ = return () in
-  { name = agent_name; on_seat_assigned; decide; speak; on_deal_agreed; on_game_over }
+  { name = agent_name
+  ; on_seat_assigned
+  ; decide
+  ; speak
+  ; on_deal_agreed
+  ; on_deal_status_changed
+  ; on_game_over
+  }
 ;;

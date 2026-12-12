@@ -14,6 +14,7 @@ include Hashable.S_binable with type t := t
 val to_int : t -> int
 val of_int : int -> t option
 val to_string : t -> string
+val of_prefix : string -> t option
 
 (** Next seat clockwise in turn / APNAP priority order. *)
 val next : t -> t

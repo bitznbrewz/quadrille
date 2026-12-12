@@ -45,12 +45,22 @@ let remote_slot_to_seat_agent ~agent_name (slot : remote_seat_slot) : Seat_agent
     Ivar.read ivar
   in
   let on_deal_agreed ~deal = send (Deal_agreed { deal }) in
+  let on_deal_status_changed ~deal ~culprit ~reason =
+    send (Deal_status_changed { deal; culprit; reason })
+  in
   let on_game_over ~game_id ~outcome =
     send (Game_over { game_id; outcome });
     Pipe.close slot.writer;
     return ()
   in
-  { name = agent_name; on_seat_assigned; decide; speak; on_deal_agreed; on_game_over }
+  { name = agent_name
+  ; on_seat_assigned
+  ; decide
+  ; speak
+  ; on_deal_agreed
+  ; on_deal_status_changed
+  ; on_game_over
+  }
 ;;
 
 module Running_server = struct
@@ -361,6 +371,9 @@ let run_async_rpc_seat_client ~host ~port ?preferred_seat ~(agent : Seat_agent.t
               ()
             | Deal_agreed { deal } ->
               agent.on_deal_agreed ~deal;
+              return ()
+            | Deal_status_changed { deal; culprit; reason } ->
+              agent.on_deal_status_changed ~deal ~culprit ~reason;
               return ()
             | Game_over { game_id; outcome } ->
               final_outcome := Some outcome;

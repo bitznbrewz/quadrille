@@ -188,6 +188,7 @@ module Make (E : Engine_intf.S) = struct
           let last_logged_ev = ref 0 in
           let active_plan : active_turn_plan option ref = ref None in
           let table_deal_ledger = ref (Table_talk.Social_ledger.empty ~self:Seat_0) in
+          let deed_tracker = Event.Deed_tracker.create () in
           let flush_live_log () =
             if live_log
             then (
@@ -199,50 +200,62 @@ module Make (E : Engine_intf.S) = struct
                   (Event.to_transcript_line ~reveal_private:true ev)
                   ~f:(fun line -> printf "%s\n%!" line)))
           in
-          let current_max_event_seq () =
-            match List.last (E.events engine) with
-            | Some ev -> Ids.Event_seq.to_int ev.seq
-            | None -> 0
+          let notify_deal_status_changed ~deal ~culprit ~reason =
+            E.record_audit_event
+              engine
+              (Deal_status_changed { deal; culprit; reason });
+            List.iter Seat.all ~f:(fun s ->
+              let (agent : Seat_agent.t) = Map.find_exn agent_map s in
+              agent.on_deal_status_changed ~deal ~culprit ~reason)
           in
           let reconcile_table_deals () =
-            let all_events = E.events engine in
-            let max_seq, deeds =
-              Event.extract_public_deeds_since
-                ~after_seq:!table_deal_ledger.last_reconciled_seq
-                all_events
-            in
-            let current_turn =
-              match List.last all_events with
-              | Some ev -> ev.turn
-              | None -> 1
-            in
-            let updated, changes =
-              Table_talk.Social_ledger.reconcile_with_deeds
-                !table_deal_ledger
-                ~self:Seat_0
-                ~current_turn
-                ~max_seq
-                ~deeds
-            in
-            table_deal_ledger := updated;
-            List.iter changes ~f:(fun (deal, culprit, reason) ->
-              E.record_audit_event
-                engine
-                (Deal_status_changed { deal; culprit; reason }))
+            if not (List.is_empty !table_deal_ledger.active_deals)
+            then (
+              let all_events = E.events engine in
+              let max_seq, deeds = Event.Deed_tracker.advance deed_tracker all_events in
+              let current_turn = (E.stats engine).turns_elapsed in
+              let updated, changes =
+                Table_talk.Social_ledger.reconcile_with_deeds
+                  !table_deal_ledger
+                  ~self:Seat_0
+                  ~current_turn
+                  ~max_seq
+                  ~deeds
+              in
+              table_deal_ledger := updated;
+              List.iter changes ~f:(fun (deal, culprit, reason) ->
+                notify_deal_status_changed ~deal ~culprit ~reason))
           in
-          let broadcast_deal (deal : Table_talk.Deal_entry.t) =
+          let broadcast_deal ~proposer ~counterparty ~kind ~summary ~duration_turns ~turn =
+            (* Reconcile existing active deals before adding the new one so any
+               already-violated deal is judged promptly before new commitments land. *)
+            reconcile_table_deals ();
             let already_active =
               List.exists !table_deal_ledger.active_deals ~f:(fun d ->
                 Table_talk.Deal_status.equal d.status Active
-                && Table_talk.Deal_kind.equal d.kind deal.kind
-                && ((Seat.equal d.proposer deal.proposer
-                     && Seat.equal d.counterparty deal.counterparty)
-                    || (Seat.equal d.proposer deal.counterparty
-                        && Seat.equal d.counterparty deal.proposer)))
+                && Table_talk.Deal_kind.equal d.kind kind
+                && ((Seat.equal d.proposer proposer
+                     && Seat.equal d.counterparty counterparty)
+                    || (Seat.equal d.proposer counterparty
+                        && Seat.equal d.counterparty proposer)))
             in
             if not already_active
             then (
-              let stamped_deal = { deal with created_seq = current_max_event_seq () } in
+              (* Advance incremental deed cursor once so stack_casters and max_seq are
+                 up to date, then stamp [created_seq] once on the new deal. *)
+              let created_seq, _ = Event.Deed_tracker.advance deed_tracker (E.events engine) in
+              let dur = Int.clamp_exn duration_turns ~min:1 ~max:3 in
+              let stamped_deal : Table_talk.Deal_entry.t =
+                { proposer
+                ; counterparty
+                ; kind
+                ; summary
+                ; turn_made = turn
+                ; expires_turn = turn + dur
+                ; status = Active
+                ; created_seq
+                }
+              in
               let updated_ledger, evicted =
                 Table_talk.Social_ledger.record_deal_with_evicted
                   !table_deal_ledger
@@ -250,13 +263,10 @@ module Make (E : Engine_intf.S) = struct
               in
               table_deal_ledger := updated_ledger;
               List.iter evicted ~f:(fun ev_deal ->
-                E.record_audit_event
-                  engine
-                  (Deal_status_changed
-                     { deal = ev_deal
-                     ; culprit = None
-                     ; reason = "Evicted by active-deal cap"
-                     }));
+                notify_deal_status_changed
+                  ~deal:ev_deal
+                  ~culprit:None
+                  ~reason:"Evicted by active-deal cap");
               E.record_audit_event engine (Deal_agreed { deal = stamped_deal });
               List.iter Seat.all ~f:(fun s ->
                 let (agent : Seat_agent.t) = Map.find_exn agent_map s in
@@ -280,12 +290,34 @@ module Make (E : Engine_intf.S) = struct
               | `Result s -> s
               | `Timeout -> Seat_agent.Speak_result.silent
             in
-            view, res
+            view.turn, res
+          in
+          let canonical_move_text ~seat (intent : Table_talk.Deal_intent.t) =
+            (* Keep canonical move lines to <= 4 words (< 3 trigrams) so
+               [Table_talk.Submission.is_echo] never drops repeated turn-over-turn
+               proposals or acceptances. *)
+            match intent with
+            | Propose { to_seat; kind; _ } ->
+              sprintf
+                "%s offers %s %s."
+                (Seat.to_string seat)
+                (Option.value_map to_seat ~default:"table" ~f:Seat.to_string)
+                (Table_talk.Deal_kind.to_short_string kind)
+            | Accept { proposer } ->
+              sprintf "%s accepts %s's deal." (Seat.to_string seat) (Seat.to_string proposer)
+            | Decline { proposer } ->
+              sprintf "%s declines %s's deal." (Seat.to_string seat) (Seat.to_string proposer)
+            | Counteroffer { to_seat; kind; _ } ->
+              sprintf
+                "%s counters %s %s."
+                (Seat.to_string seat)
+                (Seat.to_string to_seat)
+                (Table_talk.Deal_kind.to_short_string kind)
+            | Banter -> ""
           in
           let record_speaker_and_intent
-                seat
-                trigger
-                (_view : View.Seat_view.t)
+                ~seat
+                ~trigger
                 (res : Seat_agent.Speak_result.t)
             =
             let sanitized = Table_talk.Submission.sanitize ~max_chars:180 res.submission in
@@ -296,30 +328,29 @@ module Make (E : Engine_intf.S) = struct
             let published = (E.stats engine).utterances_spoken > utterances_before in
             match sanitized with
             | Silent -> None
-            | Speak { text; _ } ->
-              (* Echo filtering suppresses repetitive public prose, NEVER a structured
-                 protocol move (Accept / Decline / Propose / Counteroffer). *)
+            | Speak { text; private_plan } ->
               (match res.intent with
                | Some ((Accept _ | Decline _ | Propose _ | Counteroffer _) as structured) ->
-                 Some (text, structured)
+                 if published
+                 then Some (text, structured)
+                 else (
+                   (* Echo-filtered prose: publish a short canonical line so every
+                      structured proposal/acceptance has a visible public utterance. *)
+                   let canonical = canonical_move_text ~seat structured in
+                   let before2 = (E.stats engine).utterances_spoken in
+                   E.record_speech
+                     engine
+                     seat
+                     trigger
+                     (Speak { text = canonical; private_plan });
+                   if (E.stats engine).utterances_spoken > before2
+                   then Some (canonical, structured)
+                   else None)
                | Some Banter -> if published then Some (text, Banter) else None
                | None ->
                  if published
-                 then Some (text, Table_talk.Deal_intent.infer_from_text ~speaker:seat ~trigger ~text)
+                 then Some (text, Table_talk.Deal_intent.infer_from_text ~trigger ~text)
                  else None)
-          in
-          let make_deal_entry ~proposer ~counterparty ~kind ~summary ~duration_turns ~turn =
-            let dur = Int.clamp_exn duration_turns ~min:1 ~max:3 in
-            ({ Table_talk.Deal_entry.proposer
-             ; counterparty
-             ; kind
-             ; summary
-             ; turn_made = turn
-             ; expires_turn = turn + dur
-             ; status = Active
-             ; created_seq = current_max_event_seq ()
-             }
-             : Table_talk.Deal_entry.t)
           in
           let run_targeted_bargain
                 ~proposer
@@ -337,19 +368,18 @@ module Make (E : Engine_intf.S) = struct
               let reply_trigger =
                 Table_talk.Trigger.Deal_reply { proposer; offer_text; allow_counter = true }
               in
-              let%bind r_view, r_res = ask_one_speaker reply_trigger target in
-              match record_speaker_and_intent target reply_trigger r_view r_res with
+              let%bind _r_turn, r_res = ask_one_speaker reply_trigger target in
+              match
+                record_speaker_and_intent ~seat:target ~trigger:reply_trigger r_res
+              with
               | Some (_, Accept _) ->
-                let deal =
-                  make_deal_entry
-                    ~proposer
-                    ~counterparty:target
-                    ~kind
-                    ~summary
-                    ~duration_turns
-                    ~turn
-                in
-                broadcast_deal deal;
+                broadcast_deal
+                  ~proposer
+                  ~counterparty:target
+                  ~kind
+                  ~summary
+                  ~duration_turns
+                  ~turn;
                 return ()
               | Some
                   ( counter_text
@@ -370,19 +400,18 @@ module Make (E : Engine_intf.S) = struct
                   Table_talk.Trigger.Deal_reply
                     { proposer = target; offer_text = counter_text; allow_counter = false }
                 in
-                let%bind p_view, p_res = ask_one_speaker close_trigger proposer in
-                (match record_speaker_and_intent proposer close_trigger p_view p_res with
+                let%bind _p_turn, p_res = ask_one_speaker close_trigger proposer in
+                (match
+                   record_speaker_and_intent ~seat:proposer ~trigger:close_trigger p_res
+                 with
                  | Some (_, Accept _) ->
-                   let deal =
-                     make_deal_entry
-                       ~proposer:target
-                       ~counterparty:proposer
-                       ~kind:c_kind
-                       ~summary:c_summary
-                       ~duration_turns:c_dur
-                       ~turn
-                   in
-                   broadcast_deal deal;
+                   broadcast_deal
+                     ~proposer:target
+                     ~counterparty:proposer
+                     ~kind:c_kind
+                     ~summary:c_summary
+                     ~duration_turns:c_dur
+                     ~turn;
                    return ()
                  | _ -> return ())
               | _ -> return ())
@@ -507,8 +536,8 @@ module Make (E : Engine_intf.S) = struct
                 match seats_to_ask with
                 | [] -> return ()
                 | [ only_seat ] ->
-                  let%bind view, res = ask_one_speaker trigger only_seat in
-                  (match record_speaker_and_intent only_seat trigger view res with
+                  let%bind turn, res = ask_one_speaker trigger only_seat in
+                  (match record_speaker_and_intent ~seat:only_seat ~trigger res with
                    | Some
                        ( offer_text
                        , Propose { to_seat = Some target; kind; summary; duration_turns } )
@@ -520,11 +549,13 @@ module Make (E : Engine_intf.S) = struct
                        ~summary
                        ~duration_turns
                        ~offer_text
-                       ~turn:view.turn
+                       ~turn
                    | _ -> return ())
                 | proposer :: responders ->
-                  let%bind p_view, p_res = ask_one_speaker trigger proposer in
-                  let p_outcome = record_speaker_and_intent proposer trigger p_view p_res in
+                  let%bind p_turn, p_res = ask_one_speaker trigger proposer in
+                  let p_outcome =
+                    record_speaker_and_intent ~seat:proposer ~trigger p_res
+                  in
                   (match p_outcome with
                    | Some
                        ( offer_text
@@ -538,7 +569,7 @@ module Make (E : Engine_intf.S) = struct
                        ~summary
                        ~duration_turns
                        ~offer_text
-                       ~turn:p_view.turn
+                       ~turn:p_turn
                    | Some
                        ( offer_text
                        , Propose { to_seat = None; kind; summary; duration_turns } ) ->
@@ -549,12 +580,12 @@ module Make (E : Engine_intf.S) = struct
                      in
                      let%bind replies =
                        Deferred.List.map ~how:`Parallel responders ~f:(fun seat ->
-                         let%map v, r = ask_one_speaker reply_trigger seat in
-                         seat, v, r)
+                         let%map _turn, r = ask_one_speaker reply_trigger seat in
+                         seat, r)
                      in
                      let parsed_replies =
-                       List.map replies ~f:(fun (seat, v, r) ->
-                         seat, record_speaker_and_intent seat reply_trigger v r)
+                       List.map replies ~f:(fun (seat, r) ->
+                         seat, record_speaker_and_intent ~seat ~trigger:reply_trigger r)
                      in
                      let accepted =
                        List.find_map parsed_replies ~f:(fun (seat, opt) ->
@@ -564,16 +595,13 @@ module Make (E : Engine_intf.S) = struct
                      in
                      (match accepted with
                       | Some counterparty ->
-                        let deal =
-                          make_deal_entry
-                            ~proposer
-                            ~counterparty
-                            ~kind
-                            ~summary
-                            ~duration_turns
-                            ~turn:p_view.turn
-                        in
-                        broadcast_deal deal;
+                        broadcast_deal
+                          ~proposer
+                          ~counterparty
+                          ~kind
+                          ~summary
+                          ~duration_turns
+                          ~turn:p_turn;
                         return ()
                       | None ->
                         let counter =
@@ -599,19 +627,21 @@ module Make (E : Engine_intf.S) = struct
                                ; allow_counter = false
                                }
                            in
-                           let%bind cv, cr = ask_one_speaker close_trigger proposer in
-                           (match record_speaker_and_intent proposer close_trigger cv cr with
+                           let%bind _c_turn, cr = ask_one_speaker close_trigger proposer in
+                           (match
+                              record_speaker_and_intent
+                                ~seat:proposer
+                                ~trigger:close_trigger
+                                cr
+                            with
                             | Some (_, Accept _) ->
-                              let deal =
-                                make_deal_entry
-                                  ~proposer:counter_seat
-                                  ~counterparty:proposer
-                                  ~kind:ck
-                                  ~summary:cs
-                                  ~duration_turns:cd
-                                  ~turn:p_view.turn
-                              in
-                              broadcast_deal deal;
+                              broadcast_deal
+                                ~proposer:counter_seat
+                                ~counterparty:proposer
+                                ~kind:ck
+                                ~summary:cs
+                                ~duration_turns:cd
+                                ~turn:p_turn;
                               return ()
                             | _ -> return ())))
                    | None ->
@@ -625,23 +655,23 @@ module Make (E : Engine_intf.S) = struct
                      else (
                        let%bind replies =
                          Deferred.List.map ~how:`Parallel responders ~f:(fun seat ->
-                           let%map v, r = ask_one_speaker trigger seat in
-                           seat, v, r)
+                           let%map turn, r = ask_one_speaker trigger seat in
+                           seat, turn, r)
                        in
                        let parsed =
-                         List.map replies ~f:(fun (seat, v, r) ->
-                           seat, v, record_speaker_and_intent seat trigger v r)
+                         List.map replies ~f:(fun (seat, turn, r) ->
+                           seat, turn, record_speaker_and_intent ~seat ~trigger r)
                        in
                        (* If a responder proposed a concrete deal to another seat, let that seat reply *)
                        let proposal =
-                         List.find_map parsed ~f:(fun (seat, v, opt) ->
+                         List.find_map parsed ~f:(fun (seat, turn, opt) ->
                            match opt with
                            | Some
                                ( offer_text
                                , Propose
                                    { to_seat = Some target; kind; summary; duration_turns } )
                              when not (Seat.equal seat target) ->
-                             Some (seat, target, kind, summary, duration_turns, offer_text, v.turn)
+                             Some (seat, target, kind, summary, duration_turns, offer_text, turn)
                            | _ -> None)
                        in
                        match proposal with
@@ -659,15 +689,15 @@ module Make (E : Engine_intf.S) = struct
                      (* Proposer spoke banter; let responders chime in and optionally pitch a deal back *)
                      let%bind replies =
                        Deferred.List.map ~how:`Parallel responders ~f:(fun seat ->
-                         let%map v, r = ask_one_speaker trigger seat in
-                         seat, v, r)
+                         let%map turn, r = ask_one_speaker trigger seat in
+                         seat, turn, r)
                      in
                      let parsed =
-                       List.map replies ~f:(fun (seat, v, r) ->
-                         seat, v, record_speaker_and_intent seat trigger v r)
+                       List.map replies ~f:(fun (seat, turn, r) ->
+                         seat, turn, record_speaker_and_intent ~seat ~trigger r)
                      in
                      let pitch_to_proposer =
-                       List.find_map parsed ~f:(fun (seat, v, opt) ->
+                       List.find_map parsed ~f:(fun (seat, turn, opt) ->
                          match opt with
                          | Some
                              ( offer_text
@@ -675,7 +705,7 @@ module Make (E : Engine_intf.S) = struct
                            let tgt = Option.value to_seat ~default:proposer in
                            if Seat.equal tgt seat
                            then None
-                           else Some (seat, tgt, kind, summary, duration_turns, offer_text, v.turn)
+                           else Some (seat, tgt, kind, summary, duration_turns, offer_text, turn)
                          | _ -> None)
                      in
                      (match pitch_to_proposer with
@@ -684,19 +714,18 @@ module Make (E : Engine_intf.S) = struct
                           Table_talk.Trigger.Deal_reply
                             { proposer = prop_s; offer_text; allow_counter = false }
                         in
-                        let%bind tv, tr = ask_one_speaker close_trigger tgt_s in
-                        (match record_speaker_and_intent tgt_s close_trigger tv tr with
+                        let%bind _t_turn, tr = ask_one_speaker close_trigger tgt_s in
+                        (match
+                           record_speaker_and_intent ~seat:tgt_s ~trigger:close_trigger tr
+                         with
                          | Some (_, Accept _) ->
-                           let deal =
-                             make_deal_entry
-                               ~proposer:prop_s
-                               ~counterparty:tgt_s
-                               ~kind
-                               ~summary
-                               ~duration_turns
-                               ~turn
-                           in
-                           broadcast_deal deal;
+                           broadcast_deal
+                             ~proposer:prop_s
+                             ~counterparty:tgt_s
+                             ~kind
+                             ~summary
+                             ~duration_turns
+                             ~turn;
                            return ()
                          | _ -> return ())
                       | None -> return ()))

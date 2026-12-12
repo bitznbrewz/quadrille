@@ -85,15 +85,10 @@ module Deal_intent : sig
         }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 
-  (** Conservative fallback classifier for text-only agents that do not emit
-      structured JSON/RPC intent. Never invents proposals or counteroffers from
-      free text; only classifies unambiguous non-negated acceptances or declines
-      on [Deal_reply] triggers, defaulting to [Banter] otherwise. *)
-  val infer_from_text
-    :  speaker:Seat.t
-    -> trigger:Trigger.t
-    -> text:string
-    -> t
+  (** Conservative fallback for text-only seats without structured JSON/RPC intent.
+      Never produces [Accept], [Propose], or [Counteroffer] from free text; returns
+      [Decline] on explicit refusal in a [Deal_reply] window and [Banter] otherwise. *)
+  val infer_from_text : trigger:Trigger.t -> text:string -> t
 end
 
 module Deal_status : sig
@@ -176,6 +171,16 @@ module Social_ledger : sig
       (marked [Expired]) so the runner can emit a resolution audit event. *)
   val record_deal_with_evicted : t -> Deal_entry.t -> t * Deal_entry.t list
 
+  (** Apply an authoritative deal status verdict (delivered by [Match_runner] or RPC)
+      to a seat's private ledger without re-parsing text logs. *)
+  val apply_deal_verdict
+    :  t
+    -> self:Seat.t
+    -> deal:Deal_entry.t
+    -> culprit:Seat.t option
+    -> reason:string
+    -> t
+
   val trust_of : t -> Seat.t -> float
 
   (** Reconcile active non-binding commitments against structured public deeds
@@ -189,8 +194,8 @@ module Social_ledger : sig
     -> t * (Deal_entry.t * Seat.t option * string) list
 
   (** Reconcile active non-binding commitments against [recent_public_log] deeds
-      and turn expiration. Optional [active_seat] allows combat attribution even if
-      a wide combat pushes the ["attacked with"] line out of the 20-line window. *)
+      and turn expiration. Optional [active_seat] is used only when no subsequent
+      turn header follows the [Combat:] line in the window. *)
   val reconcile_with_public_log
     :  ?active_seat:Seat.t
     -> t

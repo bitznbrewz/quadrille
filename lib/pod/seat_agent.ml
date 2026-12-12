@@ -85,6 +85,8 @@ type t =
       -> max_chars:int
       -> Speak_result.t Deferred.t
   ; on_deal_agreed : deal:Table_talk.Deal_entry.t -> unit
+  ; on_deal_status_changed :
+      deal:Table_talk.Deal_entry.t -> culprit:Seat.t option -> reason:string -> unit
   ; on_game_over :
       game_id:Ids.Game_id.t
       -> outcome:Event.Game_outcome.t

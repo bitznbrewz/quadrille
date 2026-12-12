@@ -16,7 +16,7 @@ Running Flare natively on Windows avoids carving out RAM for WSL2 and uses Black
   - Built-in prefix caching (our constant `SYSTEM_PROMPT` hits the prefix cache across every card in a batch)
 - **Verified OpenAI API Behavior on Flare `v0.7.3`**:
   - `reasoning_effort: "low"`, `response_format: {"type": "json_object"}`, strict `response_format: {"type": "json_schema", ...}`, and `temperature: 0.0` all work cleanly
-  - `quadrille pod sim` / `quadrille pod agent` default to strict `json_schema` mode with `-thinking-t1 48` (Tier-1 routine plays) and `-thinking-t2 128` (Tier-2 strategic plays; table talk capped at 48), plus multi-turn per-seat priority threads for Flare KV-cache reuse; pass `-use-json-object` to fall back to unconstrained `json_object` mode
+  - `quadrille pod sim` defaults to strict `json_schema` mode with `-thinking-t1 48` (Tier-1 routine plays) and `-thinking-t2 128` (Tier-2 strategic plays; table talk capped at 48), plus multi-turn per-seat priority threads for Flare KV-cache reuse; both `pod sim` and `pod agent` accept `-use-json-object` to fall back to unconstrained `json_object` mode
   - Thinking tokens are returned in `choices[0].message.reasoning_content` and clean JSON in `choices[0].message.content`
   - Even at `reasoning_effort: "low"`, reasoning consumes ~85–110 tokens and counts toward `max_tokens`, so always set `--max-tokens >= 1024` (the script default)
 

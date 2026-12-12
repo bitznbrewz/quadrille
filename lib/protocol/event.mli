@@ -146,9 +146,22 @@ type t =
   }
 [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 
-(** Extract authoritative structured public deeds from engine events strictly after
-    [after_seq], returning [(max_seq_seen, deeds)]. Immune to 20-line log truncation,
-    burn-kill SBA ordering, and table-talk text spoofing. *)
+(** Incremental cursor over engine events so [Match_runner] processes each new
+    event at most once instead of rescanning the full game history.
+    Spell deeds are stamped with their [Spell_cast] sequence number (not resolution)
+    so spells already on the stack when a deal is struck do not break it on resolution. *)
+module Deed_tracker : sig
+  type event := t
+  type t
+
+  val create : unit -> t
+  val advance : t -> event list -> int * Table_talk.Public_deed.t list
+end
+
+(** Extract authoritative structured public deeds from engine events whose
+    resolution occurs strictly after [after_seq], returning [(max_seq_seen, deeds)].
+    Spell deeds carry their [Spell_cast] sequence number so pre-deal spells on the
+    stack do not violate deals agreed during [High_leverage_stack]. *)
 val extract_public_deeds_since
   :  after_seq:int
   -> t list
