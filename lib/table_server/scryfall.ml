@@ -371,25 +371,52 @@ let resolve_names t names =
     fetched_map, warnings @ missing_warnings
 ;;
 
+let max_decklist_cards = 250
+let max_decklist_unique_cards = 150
+
+let check_decklist_bounds (deck : Quadrille_core.Decklist.t) : unit Or_error.t =
+  let unique_count = List.length (Quadrille_core.Decklist.unique_names deck) in
+  if unique_count > max_decklist_unique_cards
+  then
+    Or_error.errorf
+      "Decklist exceeds maximum of %d unique cards (%d)"
+      max_decklist_unique_cards
+      unique_count
+  else (
+    let all_entries = deck.commanders @ deck.mainboard in
+    List.fold_result all_entries ~init:0 ~f:(fun acc (e : Quadrille_core.Decklist.Entry.t) ->
+      let q = Int.max 1 e.quantity in
+      if q > max_decklist_cards || acc > max_decklist_cards - q
+      then
+        Or_error.errorf
+          "Decklist exceeds maximum of %d total cards"
+          max_decklist_cards
+      else Ok (acc + q))
+    |> Or_error.ignore_m)
+;;
+
 let resolve_decklist t decklist_text =
   match Quadrille_core.Decklist.of_string decklist_text with
   | Error err -> Deferred.Or_error.fail err
   | Ok deck ->
-    let all_names = Quadrille_core.Decklist.unique_names deck in
-    let%map resolved_map, resolve_warnings = resolve_names t all_names in
-    let lookup name =
-      let k = cache_key name in
-      let front_k = cache_key (Quadrille_core.Card_metadata.front_face_name name) in
-      match Option.first_some (Map.find resolved_map k) (Map.find resolved_map front_k) with
-      | Some card -> card
-      | None -> Card_ref.simple name
-    in
-    let expand entries =
-      List.concat_map entries ~f:(fun (e : Quadrille_core.Decklist.Entry.t) ->
-        let card = lookup e.name in
-        List.init (Int.max 1 e.quantity) ~f:(fun _ -> card))
-    in
-    let commanders = expand deck.commanders in
-    let mainboard = expand deck.mainboard in
-    Ok (commanders, mainboard, deck.warnings @ resolve_warnings)
+    (match check_decklist_bounds deck with
+     | Error err -> Deferred.Or_error.fail err
+     | Ok () ->
+       let all_names = Quadrille_core.Decklist.unique_names deck in
+       let%map resolved_map, resolve_warnings = resolve_names t all_names in
+       let lookup name =
+         let k = cache_key name in
+         let front_k = cache_key (Quadrille_core.Card_metadata.front_face_name name) in
+         match Option.first_some (Map.find resolved_map k) (Map.find resolved_map front_k) with
+         | Some card -> card
+         | None -> Card_ref.simple name
+       in
+       let expand entries =
+         List.concat_map entries ~f:(fun (e : Quadrille_core.Decklist.Entry.t) ->
+           let card = lookup e.name in
+           List.init (Int.max 1 e.quantity) ~f:(fun _ -> card))
+       in
+       let commanders = expand deck.commanders in
+       let mainboard = expand deck.mainboard in
+       Ok (commanders, mainboard, deck.warnings @ resolve_warnings))
 ;;

@@ -26,6 +26,73 @@ module Sparky_config = struct
     =
     { host; port; model; http_timeout; cooldown }
   ;;
+
+  let is_ascii_alnum = function
+    | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' -> true
+    | _ -> false
+  ;;
+
+  let is_valid_ip s =
+    let is_ip_char = function
+      | '0' .. '9' | 'a' .. 'f' | 'A' .. 'F' | '.' | ':' -> true
+      | _ -> false
+    in
+    if not (String.for_all s ~f:is_ip_char)
+    then false
+    else (
+      try
+        let addr = Core_unix.Inet_addr.of_string s in
+        let canonical = Core_unix.Inet_addr.to_string addr in
+        Bool.equal (String.mem s ':') (String.mem canonical ':')
+      with
+      | _ -> false)
+  ;;
+
+  let is_valid_hostname s =
+    let len = String.length s in
+    if len = 0 || len > 253
+    then false
+    else if
+      Char.equal s.[0] '.'
+      || Char.equal s.[0] '-'
+      || Char.equal s.[len - 1] '.'
+      || Char.equal s.[len - 1] '-'
+    then false
+    else if
+      not
+        (String.for_all s ~f:(fun c ->
+           is_ascii_alnum c || Char.equal c '.' || Char.equal c '-'))
+    then false
+    else (
+      let labels = String.split s ~on:'.' in
+      List.for_all labels ~f:(fun lbl ->
+        let l = String.length lbl in
+        l >= 1
+        && l <= 63
+        && (not (Char.equal lbl.[0] '-'))
+        && not (Char.equal lbl.[l - 1] '-')))
+  ;;
+
+  let validate_host raw =
+    let len = String.length raw in
+    if len = 0
+    then Or_error.error_string "Invalid spark_host: host must not be empty"
+    else if len > 253
+    then Or_error.error_string "Invalid spark_host: exceeds maximum length of 253 characters"
+    else if
+      String.exists raw ~f:(fun c ->
+        let code = Char.to_int c in
+        code < 33 || code >= 127 || Char.equal c '/' || Char.equal c '@')
+    then
+      Or_error.error_string
+        "Invalid spark_host: contains disallowed whitespace, control, or URL characters"
+    else if is_valid_ip raw || is_valid_hostname raw
+    then Ok raw
+    else
+      Or_error.errorf
+        "Invalid spark_host '%s': must be a valid hostname or IP address without port or path"
+        raw
+  ;;
 end
 
 module Transport = struct
@@ -34,9 +101,13 @@ module Transport = struct
         { version : int
         ; view : View.t
         ; log : Visible_log_entry.t list
+        ; log_reset : bool
         ; events : Table_event.t list
         }
-    | Batch_acked of { batch_id : int }
+    | Batch_acked of
+        { batch_id : int
+        ; any_failed : bool
+        }
 
   type t =
     { seat : Seat.t
@@ -47,13 +118,16 @@ module Transport = struct
 
   let of_local_seat ~seat ~updates ~unpack ~send_command ~detach : t =
     let incoming_reader, incoming_writer = Pipe.create () in
+    let first_update = ref true in
     let forward u =
       if not (Pipe.is_closed incoming_writer)
       then (
         let version, view, log, events = unpack u in
+        let log_reset = !first_update in
+        first_update := false;
         Pipe.write_without_pushback
           incoming_writer
-          (View_update { version; view; log; events }))
+          (View_update { version; view; log; log_reset; events }))
     in
     let rec drain_now () =
       match Pipe.read_now updates with
@@ -62,23 +136,31 @@ module Transport = struct
         drain_now ()
       | `Nothing_available | `Eof -> ()
     in
-    don't_wait_for
-      (let%map () =
-         Pipe.iter updates ~f:(fun u ->
-           forward u;
-           return ())
-       in
-       Pipe.close incoming_writer);
+    let rec pump () =
+      match%bind Pipe.values_available updates with
+      | `Eof ->
+        drain_now ();
+        Pipe.close incoming_writer;
+        return ()
+      | `Ok ->
+        drain_now ();
+        pump ()
+    in
+    don't_wait_for (pump ());
     let send_batch ~batch_id cmds =
       don't_wait_for
-        (let%map () =
-           Deferred.List.iter ~how:`Sequential cmds ~f:(fun cmd ->
-             let%map _ = send_command cmd in
-             ())
+        (let%map any_failed =
+           Deferred.List.fold cmds ~init:false ~f:(fun failed cmd ->
+             match%map send_command cmd with
+             | Ok () -> failed
+             | Error _ -> true)
          in
          drain_now ();
          if not (Pipe.is_closed incoming_writer)
-         then Pipe.write_without_pushback incoming_writer (Batch_acked { batch_id }))
+         then
+           Pipe.write_without_pushback
+             incoming_writer
+             (Batch_acked { batch_id; any_failed }))
     in
     let close () =
       detach ();
@@ -144,6 +226,7 @@ module Transport = struct
         | Some _, _ | None, None -> s
         | None, Some cid -> { s with card = Hashtbl.find catalog cid }
       in
+      let current_batch_failed = ref false in
       don't_wait_for
         (let%map () =
            Pipe.iter s2c_reader ~f:(fun raw ->
@@ -152,7 +235,8 @@ module Transport = struct
                 match Protocol.decode_server_msg raw with
                 | Ok
                     (Protocol.Server_msg.View
-                      { version; catalog_reset; card_catalog; view; log; events; _ }) ->
+                      { version; catalog_reset; card_catalog; log_reset; view; log; events; _ })
+                  ->
                   if catalog_reset then Hashtbl.clear catalog;
                   List.iter card_catalog ~f:(fun (e : Card_catalog_entry.t) ->
                     Hashtbl.set catalog ~key:e.card_id ~data:e.card);
@@ -164,9 +248,15 @@ module Transport = struct
                   in
                   Pipe.write_without_pushback
                     incoming_writer
-                    (View_update { version; view = hydrated_view; log; events })
+                    (View_update { version; view = hydrated_view; log; log_reset; events })
+                | Ok (Protocol.Server_msg.Error _) ->
+                  current_batch_failed := true
                 | Ok (Protocol.Server_msg.Pong { ts }) ->
-                  Pipe.write_without_pushback incoming_writer (Batch_acked { batch_id = ts })
+                  let any_failed = !current_batch_failed in
+                  current_batch_failed := false;
+                  Pipe.write_without_pushback
+                    incoming_writer
+                    (Batch_acked { batch_id = ts; any_failed })
                 | _ -> ()));
              return ())
          in
@@ -196,13 +286,16 @@ type t =
   ; deck_name : string
   ; mutable paused : bool
   ; mutable stopped : bool
+  ; mutable on_stop_fired : bool
   ; mutable status : string
   ; transport : Transport.t
   ; wakeup : unit Ivar.t ref
   ; on_status_change : seat:Seat.t -> status:string -> paused:bool -> unit
+  ; on_stop : seat:Seat.t -> unit
   }
 
 let seat t = t.seat
+let is_stopped t = t.stopped
 
 let info t : Protocol.Bot_seat_info.t =
   { seat = t.seat
@@ -220,15 +313,22 @@ let wake t =
   if Ivar.is_empty iv then Ivar.fill_exn iv ()
 ;;
 
+let notify_stopped t =
+  if not t.on_stop_fired
+  then (
+    t.on_stop_fired <- true;
+    t.on_stop ~seat:t.seat)
+;;
+
 let set_status t new_status =
-  if not (String.equal t.status new_status)
+  if (not t.stopped) && (not t.paused) && not (String.equal t.status new_status)
   then (
     t.status <- new_status;
     t.on_status_change ~seat:t.seat ~status:t.status ~paused:t.paused)
 ;;
 
 let pause t =
-  if not t.paused
+  if (not t.stopped) && not t.paused
   then (
     t.paused <- true;
     t.status <- "Paused";
@@ -236,7 +336,7 @@ let pause t =
 ;;
 
 let resume t =
-  if t.paused
+  if (not t.stopped) && t.paused
   then (
     t.paused <- false;
     t.status <-
@@ -254,7 +354,8 @@ let stop t =
     t.paused <- true;
     t.status <- "Removed";
     t.transport.close ();
-    wake t)
+    wake t;
+    notify_stopped t)
 ;;
 
 let is_deal_message ~bot_name (text : string) =
@@ -277,6 +378,17 @@ let is_own_strategic_step = function
   | _ -> false
 ;;
 
+let reseq_deed ~seq = function
+  | P_talk.Public_deed.Combat_damage d -> P_talk.Public_deed.Combat_damage { d with seq }
+  | P_talk.Public_deed.Destroyed_permanent d ->
+    P_talk.Public_deed.Destroyed_permanent { d with seq }
+  | P_talk.Public_deed.Countered_spell d -> P_talk.Public_deed.Countered_spell { d with seq }
+  | P_talk.Public_deed.Spell_damage d -> P_talk.Public_deed.Spell_damage { d with seq }
+;;
+
+let max_recent_log = 64
+let max_pending_event_batches = 256
+
 let spawn_with_transport
       ~room_code
       ~name
@@ -290,12 +402,14 @@ let spawn_with_transport
       ?(think_delay = Time_ns.Span.of_ms 450.0)
       ~(transport : Transport.t)
       ~on_status_change
+      ?(on_stop = fun ~seat:_ -> ())
       ()
   : t Deferred.t
   =
   let my_seat = transport.seat in
   let next_batch_id = ref 1 in
   let in_flight_batch : int option ref = ref None in
+  let pending_failed_batch = ref false in
   let send_commands (cmds : Command.t list) =
     if not (List.is_empty cmds)
     then (
@@ -358,10 +472,12 @@ let spawn_with_transport
     ; deck_name
     ; paused = false
     ; stopped = false
+    ; on_stop_fired = false
     ; status = initial_status
     ; transport
     ; wakeup = ref (Ivar.create ())
     ; on_status_change
+    ; on_stop
     }
   in
   let game_id = P_ids.Game_id.of_int (Int.abs (String.hash room_code)) in
@@ -387,8 +503,10 @@ let spawn_with_transport
         ~deck_name
         ~deck_primer:full_primer
   in
-  let latest_state : (int * View.t * Visible_log_entry.t list) option ref = ref None in
-  let pending_events : (int * Table_event.t list) list ref = ref [] in
+  let latest_state : (int * View.t) option ref = ref None in
+  let recent_log : Visible_log_entry.t Queue.t = Queue.create () in
+  let recent_log_ids : Int.Hash_set.t = Int.Hash_set.create () in
+  let pending_events : (int * View.t * Table_event.t list) Queue.t = Queue.create () in
   let sparky_backoff_until : Time_ns.t option ref = ref None in
   let sparky_available () =
     match llm_agent_opt, !sparky_backoff_until with
@@ -434,30 +552,59 @@ let spawn_with_transport
       res
     | _ -> heuristic_agent.speak ~window_id ~trigger ~view:seat_view ~max_chars:160
   in
-  (* Background reader: stores newest View/log snapshot, buffers structured Table_events,
-     and tracks FIFO batch acks. *)
+  (* Background reader: stores newest View snapshot (monotonic version guard),
+     maintains rolling recent_log buffer, buffers bounded snapshotted Table_events,
+     and tracks FIFO batch acks & command failure signals. *)
   don't_wait_for
     (let%map () =
        Pipe.iter transport.incoming ~f:(fun ev ->
          (match ev with
-          | Transport.View_update { version; view; log; events } ->
-            latest_state := Some (version, view, log);
+          | Transport.View_update { version; view; log; log_reset; events } ->
+            let should_update =
+              match !latest_state with
+              | None -> true
+              | Some (prev_ver, _) -> version >= prev_ver
+            in
+            if should_update then latest_state := Some (version, view);
+            if log_reset
+            then (
+              Queue.clear recent_log;
+              Hash_set.clear recent_log_ids);
+            List.iter log ~f:(fun (e : Visible_log_entry.t) ->
+              if not (Hash_set.mem recent_log_ids e.id)
+              then (
+                Hash_set.add recent_log_ids e.id;
+                Queue.enqueue recent_log e;
+                while Queue.length recent_log > max_recent_log do
+                  match Queue.dequeue recent_log with
+                  | Some old -> Hash_set.remove recent_log_ids old.id
+                  | None -> ()
+                done));
             if not (List.is_empty events)
-            then pending_events := !pending_events @ [ version, events ];
+            then (
+              if Queue.length pending_events >= max_pending_event_batches
+              then ignore (Queue.dequeue pending_events);
+              Queue.enqueue pending_events (version, view, events));
             wake t
-          | Transport.Batch_acked { batch_id } ->
+          | Transport.Batch_acked { batch_id; any_failed } ->
             if Option.equal Int.equal !in_flight_batch (Some batch_id)
             then (
               in_flight_batch := None;
+              if any_failed then pending_failed_batch := true;
               wake t));
          return ())
      in
      t.stopped <- true;
-     wake t);
+     t.paused <- true;
+     t.status <- "Removed";
+     wake t;
+     notify_stopped t);
   (* Per-bot actor loop (coalesced, strictly driven by View.t) *)
   let decision_seq = ref 1 in
   let talk_seq = ref 1 in
+  let deed_seq = ref 0 in
   let last_acted_version = ref (-1) in
+  let last_fallback_pass_version = ref (-1) in
   let last_turn_key : (int * Seat.t) option ref = ref None in
   let land_played_this_turn = ref false in
   let attacked_this_turn = ref false in
@@ -466,47 +613,57 @@ let spawn_with_transport
   let seat_mapping_ref : Bot_bridge.Seat_mapping.t option ref = ref None in
   let social_ledger = ref (P_talk.Social_ledger.empty ~self:my_proto_seat) in
   let last_reconciled_log_id = ref 0 in
-  let last_replied_chat_id = ref 0 in
+  let last_replied_event_ver = ref 0 in
+  let last_replied_log_id = ref 0 in
   let talked_turn_key : (int * Seat.t) option ref = ref None in
   let talked_combat_key : (int * Seat.t) option ref = ref None in
   let talked_stack_ids = ref Int.Set.empty in
+  let is_superseded ~version =
+    match !latest_state with
+    | Some (v', _) -> v' <> version
+    | None -> true
+  in
+  let should_abort ~version = t.stopped || t.paused || is_superseded ~version in
   let wait_for_wakeup () =
     let iv = !(t.wakeup) in
     let%map () = Ivar.read iv in
     t.wakeup := Ivar.create ()
   in
-  let emit_talk ~mapping ~seat_view ~trigger ~(view : View.t) ~record_deal =
+  let emit_talk ~is_aborted ~mapping ~seat_view ~trigger ~(view : View.t) ~record_deal =
     let wid = P_ids.Talk_window_id.of_int !talk_seq in
     incr talk_seq;
     let%map res = run_speak ~window_id:wid ~trigger ~seat_view in
-    let sanitized = P_talk.Submission.sanitize ~max_chars:160 res.submission in
-    match sanitized with
-    | P_talk.Submission.Silent -> []
-    | P_talk.Submission.Speak { text; _ } ->
-      if (not (String.is_empty (String.strip text)))
-         && not (P_talk.Submission.is_echo ~recent:seat_view.recent_talk ~candidate:text)
-      then (
-        (if record_deal
-         then (
-           match res.intent, trigger with
-           | Some (P_talk.Deal_intent.Accept { proposer }), P_talk.Trigger.Deal_reply _ ->
-             let deal : P_talk.Deal_entry.t =
-               { proposer
-               ; counterparty = Bot_bridge.Seat_mapping.my_proto_seat mapping
-               ; kind = P_talk.Deal_kind.Truce
-               ; summary = text
-               ; turn_made = view.turn_number
-               ; expires_turn = view.turn_number + 2
-               ; status = P_talk.Deal_status.Active
-               ; created_seq = !last_reconciled_log_id
-               }
-             in
-             social_ledger := P_talk.Social_ledger.record_deal !social_ledger deal;
-             heuristic_agent.on_deal_agreed ~deal;
-             Option.iter llm_agent_opt ~f:(fun a -> a.on_deal_agreed ~deal)
-           | _ -> ()));
-        [ Bot_macros.Macro.Table_talk { message = text } ])
-      else []
+    if is_aborted ()
+    then []
+    else (
+      let sanitized = P_talk.Submission.sanitize ~max_chars:160 res.submission in
+      match sanitized with
+      | P_talk.Submission.Silent -> []
+      | P_talk.Submission.Speak { text; _ } ->
+        if (not (String.is_empty (String.strip text)))
+           && not (P_talk.Submission.is_echo ~recent:seat_view.recent_talk ~candidate:text)
+        then (
+          (if record_deal
+           then (
+             match res.intent, trigger with
+             | Some (P_talk.Deal_intent.Accept { proposer }), P_talk.Trigger.Deal_reply _ ->
+               let deal : P_talk.Deal_entry.t =
+                 { proposer
+                 ; counterparty = Bot_bridge.Seat_mapping.my_proto_seat mapping
+                 ; kind = P_talk.Deal_kind.Truce
+                 ; summary = text
+                 ; turn_made = view.turn_number
+                 ; expires_turn = view.turn_number + 2
+                 ; status = P_talk.Deal_status.Active
+                 ; created_seq = !deed_seq
+                 }
+               in
+               social_ledger := P_talk.Social_ledger.record_deal !social_ledger deal;
+               heuristic_agent.on_deal_agreed ~deal;
+               Option.iter llm_agent_opt ~f:(fun a -> a.on_deal_agreed ~deal)
+             | _ -> ()));
+          [ Bot_macros.Macro.Table_talk { message = text } ])
+        else [])
   in
   let rec actor_loop () =
     if t.stopped
@@ -520,7 +677,8 @@ let spawn_with_transport
       | None ->
         let%bind () = wait_for_wakeup () in
         actor_loop ()
-      | Some (version, view, log) ->
+      | Some (version, view) ->
+        let rolling_log = Queue.to_list recent_log in
         (* Update local battlefield / turn / summoning sickness tracking from View.t *)
         let turn_key = view.turn_number, view.active_player in
         (match !last_turn_key with
@@ -550,46 +708,54 @@ let spawn_with_transport
         in
         seat_mapping_ref := Some mapping;
         (* Reconcile public deeds with private Social_ledger directly from structured
-           redacted [Table_event.t list] (falling back to log entries only when no
-           structured events arrived). *)
-        let drained_event_batches = !pending_events in
-        pending_events := [];
-        let event_deeds, max_event_seq =
-          List.fold drained_event_batches ~init:([], !last_reconciled_log_id) ~f:(fun (acc, mseq) (ver, evs) ->
-            let ds = Bot_bridge.Deed_extractor.of_events ~mapping ~seq:ver ~view evs in
-            acc @ ds, Int.max mseq ver)
+           redacted [Table_event.t list] using each batch's snapshotted [View.t] and
+           a dedicated monotonic bot-local [deed_seq] counter (falling back to log
+           entries only when no structured event batches arrived). *)
+        let drained_event_batches = Queue.to_list pending_events in
+        Queue.clear pending_events;
+        let max_rolling_log_id =
+          List.fold rolling_log ~init:!last_reconciled_log_id ~f:(fun acc e ->
+            Int.max acc e.id)
         in
         let new_log_entries =
-          List.filter log ~f:(fun e -> e.id > !last_reconciled_log_id)
+          List.filter rolling_log ~f:(fun e -> e.id > !last_reconciled_log_id)
         in
-        let deeds, next_seq =
-          if not (List.is_empty event_deeds)
-          then event_deeds, max_event_seq
+        last_reconciled_log_id := max_rolling_log_id;
+        let deeds =
+          if not (List.is_empty drained_event_batches)
+          then
+            List.concat_map drained_event_batches ~f:(fun (_ev_ver, ev_view, evs) ->
+              let ds =
+                Bot_bridge.Deed_extractor.of_events
+                  ~mapping
+                  ~seq:(!deed_seq + 1)
+                  ~view:ev_view
+                  evs
+              in
+              if not (List.is_empty ds) then incr deed_seq;
+              ds)
           else if not (List.is_empty new_log_entries)
-          then (
-            let max_seq =
-              List.fold new_log_entries ~init:!last_reconciled_log_id ~f:(fun acc e ->
-                Int.max acc e.id)
-            in
-            ( Bot_bridge.Deed_extractor.of_visible_log
-                ~mapping
-                ~players:view.players
-                new_log_entries
-            , max_seq ))
-          else [], !last_reconciled_log_id
+          then
+            Bot_bridge.Deed_extractor.of_visible_log
+              ~mapping
+              ~players:view.players
+              new_log_entries
+            |> List.map ~f:(fun d ->
+              incr deed_seq;
+              reseq_deed ~seq:!deed_seq d)
+          else []
         in
-        if (not (List.is_empty deeds)) || next_seq > !last_reconciled_log_id
+        if (not (List.is_empty deeds)) || not (List.is_empty !social_ledger.active_deals)
         then (
           let ledger', verdicts =
             P_talk.Social_ledger.reconcile_with_deeds
               !social_ledger
               ~self:(Bot_bridge.Seat_mapping.my_proto_seat mapping)
               ~current_turn:view.turn_number
-              ~max_seq:next_seq
+              ~max_seq:!deed_seq
               ~deeds
           in
           social_ledger := ledger';
-          last_reconciled_log_id := next_seq;
           List.iter verdicts ~f:(fun (deal, culprit, reason) ->
             heuristic_agent.on_deal_status_changed ~deal ~culprit ~reason;
             Option.iter llm_agent_opt ~f:(fun a ->
@@ -604,42 +770,55 @@ let spawn_with_transport
         in
         let enough_players = List.length view.players >= 2 in
         (* Check for incoming deal/table-talk directed at this bot via structured
-           [Table_event.Chat_posted] (or log fallback), even while auto-passing. *)
+           [Table_event.Chat_posted] (or log fallback), with strictly separate
+           version vs log-id watermarks. *)
         let%bind () =
           if t.paused || (not deck_loaded) || not enough_players
           then return ()
           else (
             let event_deal =
               List.rev drained_event_batches
-              |> List.find_map ~f:(fun (ver, evs) ->
-                if ver <= !last_replied_chat_id
+              |> List.find_map ~f:(fun (ev_ver, _ev_view, evs) ->
+                if ev_ver <= !last_replied_event_ver
                 then None
                 else
                   List.rev evs
                   |> List.find_map ~f:(function
                     | Table_event.Chat_posted { seat = actor; message }
                       when actor <> my_seat && is_deal_message ~bot_name:name message ->
-                      Some (ver, actor, message)
+                      Some (`Event ev_ver, actor, message)
                     | _ -> None))
             in
             let incoming_deal =
               match event_deal with
               | Some _ as hit -> hit
               | None ->
-                List.rev log
-                |> List.find_map ~f:(fun e ->
-                  match e.kind, e.actor with
-                  | Log_kind.Chat, Some actor
-                    when e.id > !last_replied_chat_id
-                         && actor <> my_seat
-                         && is_deal_message ~bot_name:name e.text ->
-                    Some (e.id, actor, e.text)
-                  | _ -> None)
+                if not (List.is_empty drained_event_batches)
+                then (
+                  (* Structured events are active; advance log reply watermark past
+                     entries already covered by these updates so they don't re-trigger. *)
+                  last_replied_log_id := Int.max !last_replied_log_id max_rolling_log_id;
+                  None)
+                else
+                  List.rev rolling_log
+                  |> List.find_map ~f:(fun e ->
+                    match e.kind, e.actor with
+                    | Log_kind.Chat, Some actor
+                      when e.id > !last_replied_log_id
+                           && actor <> my_seat
+                           && is_deal_message ~bot_name:name e.text ->
+                      Some (`Log e.id, actor, e.text)
+                    | _ -> None)
             in
             match incoming_deal with
             | None -> return ()
-            | Some (chat_seq, actor_seat, offer_text) ->
-              last_replied_chat_id := Int.max !last_replied_chat_id chat_seq;
+            | Some (wm, actor_seat, offer_text) ->
+              (match wm with
+               | `Event ev_ver ->
+                 last_replied_event_ver := Int.max !last_replied_event_ver ev_ver;
+                 last_replied_log_id := Int.max !last_replied_log_id max_rolling_log_id
+               | `Log log_id ->
+                 last_replied_log_id := Int.max !last_replied_log_id log_id);
               let mapped_proposer = Bot_bridge.Seat_mapping.to_proto mapping actor_seat in
               let proposer, record_deal =
                 match mapped_proposer with
@@ -656,7 +835,7 @@ let spawn_with_transport
                   ~my_seat
                   ~deck_name
                   ~summoning_sick_ids:!summoning_sick_ids
-                  ~log
+                  ~log:rolling_log
                   view
               in
               let trigger =
@@ -664,33 +843,19 @@ let spawn_with_transport
                   { proposer; offer_text; allow_counter = false }
               in
               let%map talk_macros =
-                emit_talk ~mapping ~seat_view ~trigger ~view ~record_deal
+                emit_talk
+                  ~is_aborted:(fun () -> t.stopped || t.paused)
+                  ~mapping
+                  ~seat_view
+                  ~trigger
+                  ~view
+                  ~record_deal
               in
-              send_macros talk_macros)
+              if (not t.stopped) && not t.paused then send_macros talk_macros)
         in
         if Option.is_some !in_flight_batch
         then (
           let%bind () = wait_for_wakeup () in
-          actor_loop ())
-        else (
-        (* Smart default Auto_pass: whenever it's an opponent's turn with an empty stack
-           and our auto-pass is Off, immediately arm Until_my_next_turn so humans NEVER
-           wait on bot round-trips at trivial priority windows. (State.apply automatically
-           wakes us on opponent Cast / Add_stack_placeholder and resets at our Untap.) *)
-        let need_proactive_autopass =
-          (not t.paused)
-          && deck_loaded
-          && enough_players
-          && view.active_player <> my_seat
-          && List.is_empty view.stack
-          && Option.value_map my_player_opt ~default:false ~f:(fun me ->
-            Auto_pass.equal me.auto_pass Auto_pass.Off)
-        in
-        if need_proactive_autopass
-        then (
-          last_acted_version := version;
-          send_macros
-            [ Bot_macros.Macro.Set_auto_pass { mode = Auto_pass.Until_my_next_turn } ];
           actor_loop ())
         else (
           let has_priority =
@@ -698,315 +863,388 @@ let spawn_with_transport
             | Some s -> s = my_seat
             | None -> false
           in
-          if t.paused
-             || (not deck_loaded)
-             || (not enough_players)
-             || (not has_priority)
-             || version <= !last_acted_version
+          let had_failed_batch = !pending_failed_batch in
+          pending_failed_batch := false;
+          (* If the previous command batch failed and we STILL hold priority at the
+             same version, fall back to Pass_priority once so the table never deadlocks. *)
+          if had_failed_batch
+             && (not t.stopped)
+             && (not t.paused)
+             && deck_loaded
+             && enough_players
+             && has_priority
+             && version = !last_acted_version
+             && version > !last_fallback_pass_version
           then (
-            let%bind () = wait_for_wakeup () in
+            last_fallback_pass_version := version;
+            send_macros [ Bot_macros.Macro.Pass_priority ];
             actor_loop ())
           else (
-            (* Opponent's turn with priority (woken by a stack item):
-               Zero LLM latency unless we actually hold a castable instant/flash response! *)
-            if view.active_player <> my_seat
+            (* Smart default Auto_pass: whenever it's an opponent's turn with an empty stack
+               and our auto-pass is Off, immediately arm Until_my_next_turn so humans NEVER
+               wait on bot round-trips at trivial priority windows. (State.apply automatically
+               wakes us on opponent Cast / Add_stack_placeholder and resets at our Untap.) *)
+            let need_proactive_autopass =
+              (not t.paused)
+              && deck_loaded
+              && enough_players
+              && version > !last_acted_version
+              && view.active_player <> my_seat
+              && List.is_empty view.stack
+              && Option.value_map my_player_opt ~default:false ~f:(fun me ->
+                Auto_pass.equal me.auto_pass Auto_pass.Off)
+            in
+            if need_proactive_autopass
             then (
-              let can_respond =
-                (not (List.is_empty view.stack))
-                && Bot_bridge.has_castable_instant_response
-                     ~mapping
-                     ~my_seat
-                     ~summoning_sick_ids:!summoning_sick_ids
-                     view
-              in
-              if not can_respond
-              then (
-                last_acted_version := version;
-                send_macros
-                  [ Bot_macros.Macro.Set_auto_pass { mode = Auto_pass.Until_my_next_turn } ];
-                actor_loop ())
-              else (
-                let delay =
-                  if Time_ns.Span.(think_delay <= zero)
-                  then Time_ns.Span.zero
-                  else Time_ns.Span.min think_delay (Time_ns.Span.of_ms 140.0)
-                in
-                let%bind () =
-                  if Time_ns.Span.(delay > zero) then Clock_ns.after delay else return ()
-                in
-                let superseded =
-                  match !latest_state with
-                  | Some (v', _, _) -> v' > version
-                  | None -> false
-                in
-                if t.stopped || t.paused || superseded
-                then actor_loop ()
-                else (
-                  last_acted_version := version;
-                  let seat_view =
-                    Bot_bridge.build_seat_view
-                      ~game_id
-                      ~mapping
-                      ~my_seat
-                      ~deck_name
-                      ~summoning_sick_ids:!summoning_sick_ids
-                      ~log
-                      view
-                  in
-                  let%bind talk_macros =
-                    match view.stack with
-                    | top :: _
-                      when top.controller <> my_seat
-                           && (not (Set.mem !talked_stack_ids top.id))
-                           && Option.value_map top.card ~default:false ~f:(fun c ->
-                             c.cmc >= 5
-                             || String.is_substring
-                                  (String.lowercase c.oracle_text)
-                                  ~substring:"destroy all") ->
-                      talked_stack_ids := Set.add !talked_stack_ids top.id;
-                      let caster =
-                        Bot_bridge.Seat_mapping.to_proto mapping top.controller
-                        |> Option.value
-                             ~default:
-                               (Bot_bridge.Seat_mapping.fallback_opponent_proto_seat
-                                  mapping)
-                      in
-                      emit_talk
-                        ~mapping
-                        ~seat_view
-                        ~trigger:
-                          (P_talk.Trigger.High_leverage_stack
-                             { caster; spell_name = top.label })
-                        ~view
-                        ~record_deal:false
-                    | _ -> return []
-                  in
-                  let choices =
-                    Bot_bridge.legal_priority_choices
-                      ~mapping
-                      ~my_seat
-                      ~land_played_this_turn:true
-                      ~summoning_sick_ids:!summoning_sick_ids
-                      view
-                  in
-                  match choices with
-                  | [] | [ _ ] ->
-                    send_macros
-                      (talk_macros
-                       @ [ Bot_macros.Macro.Set_auto_pass
-                             { mode = Auto_pass.Until_my_next_turn }
-                         ]);
-                    actor_loop ()
-                  | _ ->
-                    let did = P_ids.Decision_id.of_int !decision_seq in
-                    incr decision_seq;
-                    let prompt =
-                      P_action.Prompt_kind.Priority (List.map choices ~f:fst)
-                    in
-                    let%bind action, _meta =
-                      run_decide
-                        ~decision_id:did
-                        ~tier:P_rpc.Decision_tier.Tier_2_strategic
-                        ~seat_view
-                        ~prompt
-                    in
-                    let chosen_macro =
-                      match action with
-                      | P_action.Choose_legal_index { index; _ } ->
-                        (match List.nth choices index with
-                         | Some (_, m) -> m
-                         | None -> Bot_macros.Macro.Pass_priority)
-                      | P_action.Pass _ | _ -> Bot_macros.Macro.Pass_priority
-                    in
-                    send_macros (talk_macros @ [ chosen_macro ]);
-                    actor_loop ())))
+              last_acted_version := version;
+              send_macros
+                [ Bot_macros.Macro.Set_auto_pass { mode = Auto_pass.Until_my_next_turn } ];
+              actor_loop ())
+            else if
+              t.paused
+              || (not deck_loaded)
+              || (not enough_players)
+              || (not has_priority)
+              || version <= !last_acted_version
+            then (
+              let%bind () = wait_for_wakeup () in
+              actor_loop ())
             else (
-              (* Bot's own turn *)
-              (* Tier-0 non-strategic steps (Upkeep, Draw, Begin_combat, Blockers, Damage,
-                 End_combat, End_step, Cleanup): pass immediately with zero LLM latency
-                 when stack is empty (or no instant response). On End_step with empty stack,
-                 arm Until_my_next_turn so all upcoming opponent turns auto-pass seamlessly. *)
-              let non_strategic_no_response =
-                (not (is_own_strategic_step view.step))
-                && (List.is_empty view.stack
-                    || not
-                         (Bot_bridge.has_castable_instant_response
-                            ~mapping
-                            ~my_seat
-                            ~summoning_sick_ids:!summoning_sick_ids
-                            view))
-              in
-              if non_strategic_no_response
+              (* Opponent's turn with priority (woken by a stack item):
+                 Zero LLM latency unless we actually hold a castable instant/flash response! *)
+              if view.active_player <> my_seat
               then (
-                last_acted_version := version;
-                let macro =
-                  if Step.equal view.step Step.End_step && List.is_empty view.stack
-                  then
-                    Bot_macros.Macro.Set_auto_pass
-                      { mode = Auto_pass.Until_my_next_turn }
-                  else Bot_macros.Macro.Pass_priority
+                let can_respond =
+                  (not (List.is_empty view.stack))
+                  && Bot_bridge.has_castable_instant_response
+                       ~mapping
+                       ~my_seat
+                       ~summoning_sick_ids:!summoning_sick_ids
+                       view
                 in
-                send_macros [ macro ];
-                actor_loop ())
-              else (
-                (* Pace strategic plays gently so humans can follow along on the tabletop *)
-                let%bind () =
-                  if Time_ns.Span.(think_delay > zero)
-                  then Clock_ns.after think_delay
-                  else return ()
-                in
-                let superseded =
-                  match !latest_state with
-                  | Some (v', _, _) -> v' > version
-                  | None -> false
-                in
-                if t.stopped || t.paused || superseded
-                then actor_loop ()
-                else (
+                if not can_respond
+                then (
                   last_acted_version := version;
-                  let seat_view =
-                    Bot_bridge.build_seat_view
-                      ~game_id
-                      ~mapping
-                      ~my_seat
-                      ~deck_name
-                      ~summoning_sick_ids:!summoning_sick_ids
-                      ~log
-                      view
+                  send_macros
+                    [ Bot_macros.Macro.Set_auto_pass { mode = Auto_pass.Until_my_next_turn } ];
+                  actor_loop ())
+                else (
+                  let delay =
+                    if Time_ns.Span.(think_delay <= zero)
+                    then Time_ns.Span.zero
+                    else Time_ns.Span.min think_delay (Time_ns.Span.of_ms 140.0)
                   in
                   let%bind () =
-                    (* Case 1: Declare Attackers step on bot's own turn *)
-                    if Step.equal view.step Step.Declare_attackers
-                       && List.is_empty view.stack
-                       && not !attacked_this_turn
-                    then (
-                      attacked_this_turn := true;
-                      let eligible_attackers, legal_defenders =
-                        Bot_bridge.eligible_attackers
+                    if Time_ns.Span.(delay > zero) then Clock_ns.after delay else return ()
+                  in
+                  if should_abort ~version
+                  then actor_loop ()
+                  else (
+                    let seat_view =
+                      Bot_bridge.build_seat_view
+                        ~game_id
+                        ~mapping
+                        ~my_seat
+                        ~deck_name
+                        ~summoning_sick_ids:!summoning_sick_ids
+                        ~log:rolling_log
+                        view
+                    in
+                    let stack_talk_id_opt =
+                      match view.stack with
+                      | top :: _
+                        when top.controller <> my_seat
+                             && (not (Set.mem !talked_stack_ids top.id))
+                             && Option.value_map top.card ~default:false ~f:(fun c ->
+                               c.cmc >= 5
+                               || String.is_substring
+                                    (String.lowercase c.oracle_text)
+                                    ~substring:"destroy all") -> Some top
+                      | _ -> None
+                    in
+                    let%bind talk_macros =
+                      match stack_talk_id_opt with
+                      | Some top ->
+                        let caster =
+                          Bot_bridge.Seat_mapping.to_proto mapping top.controller
+                          |> Option.value
+                               ~default:
+                                 (Bot_bridge.Seat_mapping.fallback_opponent_proto_seat
+                                    mapping)
+                        in
+                        emit_talk
+                          ~is_aborted:(fun () -> should_abort ~version)
+                          ~mapping
+                          ~seat_view
+                          ~trigger:
+                            (P_talk.Trigger.High_leverage_stack
+                               { caster; spell_name = top.label })
+                          ~view
+                          ~record_deal:false
+                      | None -> return []
+                    in
+                    if should_abort ~version
+                    then actor_loop ()
+                    else (
+                      let choices =
+                        Bot_bridge.legal_priority_choices
                           ~mapping
                           ~my_seat
+                          ~land_played_this_turn:true
                           ~summoning_sick_ids:!summoning_sick_ids
                           view
                       in
-                      if List.is_empty eligible_attackers || List.is_empty legal_defenders
-                      then (
-                        send_macros [ Bot_macros.Macro.Pass_priority ];
-                        return ())
-                      else (
-                        let%bind talk_macros =
-                          if Option.equal
-                               (Tuple2.equal ~eq1:Int.equal ~eq2:Int.equal)
-                               !talked_combat_key
-                               (Some turn_key)
-                          then return []
-                          else (
-                            talked_combat_key := Some turn_key;
-                            emit_talk
-                              ~mapping
-                              ~seat_view
-                              ~trigger:
-                                (P_talk.Trigger.Attack_bargaining
-                                   { attacker =
-                                       Bot_bridge.Seat_mapping.my_proto_seat mapping
-                                   })
-                              ~view
-                              ~record_deal:false)
-                        in
+                      match choices with
+                      | [] | [ _ ] ->
+                        Option.iter stack_talk_id_opt ~f:(fun top ->
+                          talked_stack_ids := Set.add !talked_stack_ids top.id);
+                        last_acted_version := version;
+                        send_macros
+                          (talk_macros
+                           @ [ Bot_macros.Macro.Set_auto_pass
+                                 { mode = Auto_pass.Until_my_next_turn }
+                             ]);
+                        actor_loop ()
+                      | _ ->
                         let did = P_ids.Decision_id.of_int !decision_seq in
                         incr decision_seq;
                         let prompt =
-                          P_action.Prompt_kind.Declare_attackers
-                            { eligible_attackers; legal_defenders }
+                          P_action.Prompt_kind.Priority (List.map choices ~f:fst)
                         in
-                        let%map action, _meta =
+                        let%bind action, _meta =
                           run_decide
                             ~decision_id:did
                             ~tier:P_rpc.Decision_tier.Tier_2_strategic
                             ~seat_view
                             ~prompt
                         in
-                        let atk_macros =
-                          match action with
-                          | P_action.Declare_attackers assignments ->
-                            (match
-                               Bot_bridge.attack_assignments_to_macro
-                                 ~mapping
-                                 ~my_seat
-                                 view
-                                 assignments
-                             with
-                             | Some m -> [ m; Bot_macros.Macro.Pass_priority ]
-                             | None -> [ Bot_macros.Macro.Pass_priority ])
-                          | _ -> [ Bot_macros.Macro.Pass_priority ]
-                        in
-                        send_macros (talk_macros @ atk_macros)))
-                    else (
-                      (* Case 2: Main phase or responding to a stack item on bot's own turn *)
-                      let%bind talk_macros =
-                        match view.stack with
-                        | []
-                          when Step.equal view.step Step.First_main
-                               && view.turn_number >= 2
-                               && not
-                                    (Option.equal
-                                       (Tuple2.equal ~eq1:Int.equal ~eq2:Int.equal)
-                                       !talked_turn_key
-                                       (Some turn_key)) ->
-                          talked_turn_key := Some turn_key;
-                          emit_talk
-                            ~mapping
-                            ~seat_view
-                            ~trigger:
-                              (P_talk.Trigger.Start_of_turn
-                                 { active = Bot_bridge.Seat_mapping.my_proto_seat mapping })
-                            ~view
-                            ~record_deal:false
-                        | _ -> return []
-                      in
-                      let choices =
-                        Bot_bridge.legal_priority_choices
-                          ~mapping
-                          ~my_seat
-                          ~land_played_this_turn:!land_played_this_turn
-                          ~summoning_sick_ids:!summoning_sick_ids
-                          view
-                      in
-                      match choices with
-                      | [] | [ _ ] ->
-                        send_macros (talk_macros @ [ Bot_macros.Macro.Pass_priority ]);
-                        return ()
-                      | [ _; (P_action.Legal_choice.Play_land _, land_macro) ] ->
-                        land_played_this_turn := true;
-                        send_macros (talk_macros @ [ land_macro ]);
-                        return ()
-                      | _ ->
-                        let did = P_ids.Decision_id.of_int !decision_seq in
-                        incr decision_seq;
-                        let tier =
-                          if not (List.is_empty view.stack)
-                          then P_rpc.Decision_tier.Tier_2_strategic
-                          else P_rpc.Decision_tier.Tier_1_routine
-                        in
-                        let prompt =
-                          P_action.Prompt_kind.Priority (List.map choices ~f:fst)
-                        in
-                        let%map action, _meta =
-                          run_decide ~decision_id:did ~tier ~seat_view ~prompt
-                        in
-                        let chosen_macro =
-                          match action with
-                          | P_action.Choose_legal_index { index; _ } ->
-                            (match List.nth choices index with
-                             | Some (_, m) -> m
-                             | None -> Bot_macros.Macro.Pass_priority)
-                          | P_action.Pass _ | _ -> Bot_macros.Macro.Pass_priority
-                        in
-                        (match chosen_macro with
-                         | Bot_macros.Macro.Play_land _ -> land_played_this_turn := true
-                         | _ -> ());
-                        send_macros (talk_macros @ [ chosen_macro ]))
+                        if should_abort ~version
+                        then actor_loop ()
+                        else (
+                          Option.iter stack_talk_id_opt ~f:(fun top ->
+                            talked_stack_ids := Set.add !talked_stack_ids top.id);
+                          let chosen_macro =
+                            match action with
+                            | P_action.Choose_legal_index { index; _ } ->
+                              (match List.nth choices index with
+                               | Some (_, m) -> m
+                               | None -> Bot_macros.Macro.Pass_priority)
+                            | P_action.Pass _ | _ -> Bot_macros.Macro.Pass_priority
+                          in
+                          last_acted_version := version;
+                          send_macros (talk_macros @ [ chosen_macro ]);
+                          actor_loop ())))))
+              else (
+                (* Bot's own turn *)
+                (* Tier-0 non-strategic steps (Upkeep, Draw, Begin_combat, Blockers, Damage,
+                   End_combat, End_step, Cleanup): pass immediately with zero LLM latency
+                   when stack is empty (or no instant response). On End_step with empty stack,
+                   arm Until_my_next_turn so all upcoming opponent turns auto-pass seamlessly. *)
+                let non_strategic_no_response =
+                  (not (is_own_strategic_step view.step))
+                  && (List.is_empty view.stack
+                      || not
+                           (Bot_bridge.has_castable_instant_response
+                              ~mapping
+                              ~my_seat
+                              ~summoning_sick_ids:!summoning_sick_ids
+                              view))
+                in
+                if non_strategic_no_response
+                then (
+                  last_acted_version := version;
+                  let macro =
+                    if Step.equal view.step Step.End_step && List.is_empty view.stack
+                    then
+                      Bot_macros.Macro.Set_auto_pass
+                        { mode = Auto_pass.Until_my_next_turn }
+                    else Bot_macros.Macro.Pass_priority
                   in
-                  actor_loop ())))))))
+                  send_macros [ macro ];
+                  actor_loop ())
+                else (
+                  (* Pace strategic plays gently so humans can follow along on the tabletop *)
+                  let%bind () =
+                    if Time_ns.Span.(think_delay > zero)
+                    then Clock_ns.after think_delay
+                    else return ()
+                  in
+                  if should_abort ~version
+                  then actor_loop ()
+                  else (
+                    let seat_view =
+                      Bot_bridge.build_seat_view
+                        ~game_id
+                        ~mapping
+                        ~my_seat
+                        ~deck_name
+                        ~summoning_sick_ids:!summoning_sick_ids
+                        ~log:rolling_log
+                        view
+                    in
+                    let%bind () =
+                      (* Case 1: Declare Attackers step on bot's own turn *)
+                      if Step.equal view.step Step.Declare_attackers
+                         && List.is_empty view.stack
+                         && not !attacked_this_turn
+                      then (
+                        let eligible_attackers, legal_defenders =
+                          Bot_bridge.eligible_attackers
+                            ~mapping
+                            ~my_seat
+                            ~summoning_sick_ids:!summoning_sick_ids
+                            view
+                        in
+                        if List.is_empty eligible_attackers || List.is_empty legal_defenders
+                        then (
+                          attacked_this_turn := true;
+                          last_acted_version := version;
+                          send_macros [ Bot_macros.Macro.Pass_priority ];
+                          return ())
+                        else (
+                          let should_talk_combat =
+                            not
+                              (Option.equal
+                                 (Tuple2.equal ~eq1:Int.equal ~eq2:Int.equal)
+                                 !talked_combat_key
+                                 (Some turn_key))
+                          in
+                          let%bind talk_macros =
+                            if not should_talk_combat
+                            then return []
+                            else
+                              emit_talk
+                                ~is_aborted:(fun () -> should_abort ~version)
+                                ~mapping
+                                ~seat_view
+                                ~trigger:
+                                  (P_talk.Trigger.Attack_bargaining
+                                     { attacker =
+                                         Bot_bridge.Seat_mapping.my_proto_seat mapping
+                                     })
+                                ~view
+                                ~record_deal:false
+                          in
+                          if should_abort ~version
+                          then return ()
+                          else (
+                            let did = P_ids.Decision_id.of_int !decision_seq in
+                            incr decision_seq;
+                            let prompt =
+                              P_action.Prompt_kind.Declare_attackers
+                                { eligible_attackers; legal_defenders }
+                            in
+                            let%map action, _meta =
+                              run_decide
+                                ~decision_id:did
+                                ~tier:P_rpc.Decision_tier.Tier_2_strategic
+                                ~seat_view
+                                ~prompt
+                            in
+                            if not (should_abort ~version)
+                            then (
+                              if should_talk_combat then talked_combat_key := Some turn_key;
+                              attacked_this_turn := true;
+                              last_acted_version := version;
+                              let atk_macros =
+                                match action with
+                                | P_action.Declare_attackers assignments ->
+                                  (match
+                                     Bot_bridge.attack_assignments_to_macro
+                                       ~mapping
+                                       ~my_seat
+                                       ~summoning_sick_ids:!summoning_sick_ids
+                                       view
+                                       assignments
+                                   with
+                                   | Some m -> [ m; Bot_macros.Macro.Pass_priority ]
+                                   | None -> [ Bot_macros.Macro.Pass_priority ])
+                                | _ -> [ Bot_macros.Macro.Pass_priority ]
+                              in
+                              send_macros (talk_macros @ atk_macros)))))
+                      else (
+                        (* Case 2: Main phase or responding to a stack item on bot's own turn *)
+                        let should_talk_turn =
+                          List.is_empty view.stack
+                          && Step.equal view.step Step.First_main
+                          && view.turn_number >= 2
+                          && not
+                               (Option.equal
+                                  (Tuple2.equal ~eq1:Int.equal ~eq2:Int.equal)
+                                  !talked_turn_key
+                                  (Some turn_key))
+                        in
+                        let%bind talk_macros =
+                          if not should_talk_turn
+                          then return []
+                          else
+                            emit_talk
+                              ~is_aborted:(fun () -> should_abort ~version)
+                              ~mapping
+                              ~seat_view
+                              ~trigger:
+                                (P_talk.Trigger.Start_of_turn
+                                   { active =
+                                       Bot_bridge.Seat_mapping.my_proto_seat mapping
+                                   })
+                              ~view
+                              ~record_deal:false
+                        in
+                        if should_abort ~version
+                        then return ()
+                        else (
+                          let choices =
+                            Bot_bridge.legal_priority_choices
+                              ~mapping
+                              ~my_seat
+                              ~land_played_this_turn:!land_played_this_turn
+                              ~summoning_sick_ids:!summoning_sick_ids
+                              view
+                          in
+                          match choices with
+                          | [] | [ _ ] ->
+                            if should_talk_turn then talked_turn_key := Some turn_key;
+                            last_acted_version := version;
+                            send_macros (talk_macros @ [ Bot_macros.Macro.Pass_priority ]);
+                            return ()
+                          | [ _; (P_action.Legal_choice.Play_land _, land_macro) ] ->
+                            if should_talk_turn then talked_turn_key := Some turn_key;
+                            land_played_this_turn := true;
+                            last_acted_version := version;
+                            send_macros (talk_macros @ [ land_macro ]);
+                            return ()
+                          | _ ->
+                            let did = P_ids.Decision_id.of_int !decision_seq in
+                            incr decision_seq;
+                            let tier =
+                              if not (List.is_empty view.stack)
+                              then P_rpc.Decision_tier.Tier_2_strategic
+                              else P_rpc.Decision_tier.Tier_1_routine
+                            in
+                            let prompt =
+                              P_action.Prompt_kind.Priority (List.map choices ~f:fst)
+                            in
+                            let%map action, _meta =
+                              run_decide ~decision_id:did ~tier ~seat_view ~prompt
+                            in
+                            if not (should_abort ~version)
+                            then (
+                              if should_talk_turn then talked_turn_key := Some turn_key;
+                              let chosen_macro =
+                                match action with
+                                | P_action.Choose_legal_index { index; _ } ->
+                                  (match List.nth choices index with
+                                   | Some (_, m) -> m
+                                   | None -> Bot_macros.Macro.Pass_priority)
+                                | P_action.Pass _ | _ -> Bot_macros.Macro.Pass_priority
+                              in
+                              (match chosen_macro with
+                               | Bot_macros.Macro.Play_land _ -> land_played_this_turn := true
+                               | _ -> ());
+                              last_acted_version := version;
+                              send_macros (talk_macros @ [ chosen_macro ]))))
+                    in
+                    actor_loop ())))))))
   in
   don't_wait_for (actor_loop ());
   return t
@@ -1025,6 +1263,7 @@ let spawn
       ?think_delay
       ~attach_connection
       ~on_status_change
+      ?on_stop
       ()
   : t Deferred.Or_error.t
   =
@@ -1045,6 +1284,7 @@ let spawn
         ?think_delay
         ~transport
         ~on_status_change
+        ?on_stop
         ()
     in
     Ok t

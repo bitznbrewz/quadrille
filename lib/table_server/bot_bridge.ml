@@ -864,10 +864,18 @@ let eligible_attackers ~mapping ~my_seat ~summoning_sick_ids (view : View.t) =
 let attack_assignments_to_macro
       ~mapping
       ~my_seat
+      ?(summoning_sick_ids = Int.Set.empty)
       (view : View.t)
       (assignments : P_action.Attack_assignment.t list)
   : Bot_macros.Macro.t option
   =
+  let eligible_ids, legal_defenders =
+    eligible_attackers ~mapping ~my_seat ~summoning_sick_ids view
+  in
+  let eligible_id_set =
+    List.map eligible_ids ~f:P_ids.Card_instance_id.to_int |> Int.Set.of_list
+  in
+  let legal_defender_set = P_seat.Set.of_list legal_defenders in
   let my_bf =
     List.find view.players ~f:(fun p -> p.seat = my_seat)
     |> Option.value_map ~default:[] ~f:(fun p -> p.battlefield)
@@ -876,26 +884,36 @@ let attack_assignments_to_macro
     List.find view.players ~f:(fun p -> p.seat = seat)
     |> Option.value_map ~default:(sprintf "Seat %d" (seat + 1)) ~f:(fun p -> p.name)
   in
+  let seen_attackers = Int.Hash_set.create () in
   let mapped =
     List.filter_map assignments ~f:(fun a ->
       let oid = P_ids.Card_instance_id.to_int a.attacker in
-      let open Option.Let_syntax in
-      let%bind defender_seat = Seat_mapping.of_proto mapping a.defender in
-      let%bind obj = List.find my_bf ~f:(fun o -> o.id = oid && not o.tapped) in
-      let%bind face = Bot_macros.active_face_opt obj in
-      let power, toughness = effective_pt obj face in
-      let vigilance =
-        String.is_substring (String.lowercase face.oracle_text) ~substring:"vigilance"
-      in
-      Some
-        { Bot_macros.Attack_assignment.object_id = oid
-        ; card_name = face.name
-        ; power
-        ; toughness
-        ; vigilance
-        ; defender_seat
-        ; defender_name = player_name defender_seat
-        })
+      if (not (Set.mem eligible_id_set oid))
+         || Hash_set.mem seen_attackers oid
+         || not (Set.mem legal_defender_set a.defender)
+      then None
+      else (
+        let open Option.Let_syntax in
+        let%bind defender_seat = Seat_mapping.of_proto mapping a.defender in
+        if defender_seat = my_seat
+        then None
+        else (
+          let%bind obj = List.find my_bf ~f:(fun o -> o.id = oid && not o.tapped) in
+          let%bind face = Bot_macros.active_face_opt obj in
+          let power, toughness = effective_pt obj face in
+          let vigilance =
+            String.is_substring (String.lowercase face.oracle_text) ~substring:"vigilance"
+          in
+          Hash_set.add seen_attackers oid;
+          Some
+            { Bot_macros.Attack_assignment.object_id = oid
+            ; card_name = face.name
+            ; power
+            ; toughness
+            ; vigilance
+            ; defender_seat
+            ; defender_name = player_name defender_seat
+            })))
   in
   if List.is_empty mapped
   then None
@@ -929,8 +947,28 @@ module Deed_extractor = struct
           if o.id = oid then Option.map o.card ~f:(fun c -> c.name) else None))
       |> Option.value ~default:"a permanent"
     in
+    let fallback_counter_move =
+      List.find_map events ~f:(function
+        | Table_event.Moved
+            { from_zone = Zone.Stack
+            ; to_zone = Zone.Graveyard owner
+            ; seat = actor
+            ; _
+            }
+          when actor <> owner -> Some (actor, owner)
+        | _ -> None)
+    in
+    let last_stack_to_gy = ref None in
     List.concat_map events ~f:(fun ev ->
       match ev with
+      | Table_event.Moved
+          { from_zone = Zone.Stack
+          ; to_zone = Zone.Graveyard owner
+          ; seat = actor
+          ; _
+          } ->
+        last_stack_to_gy := Some (actor, owner);
+        []
       | Table_event.Attackers_declared { seat; attacker_ids; target_seat } ->
         (match
            Seat_mapping.to_proto mapping seat, Seat_mapping.to_proto mapping target_seat
@@ -939,19 +977,6 @@ module Deed_extractor = struct
            let amount = Int.max 2 (List.length attacker_ids * 2) in
            [ P_talk.Public_deed.Combat_damage { seq; attacker; victim; amount } ]
          | _ -> [])
-      | Table_event.Life_changed { seat; delta; new_life = _ } ->
-        if delta < 0 && view.active_player <> seat
-        then (
-          match
-            Seat_mapping.to_proto mapping view.active_player
-          , Seat_mapping.to_proto mapping seat
-          with
-          | Some attacker, Some victim when not (P_seat.equal attacker victim) ->
-            [ P_talk.Public_deed.Combat_damage
-                { seq; attacker; victim; amount = Int.abs delta }
-            ]
-          | _ -> [])
-        else []
       | Table_event.Spell_cast { stack_item_id = _; object_id = _; seat; label; targets } ->
         (match Seat_mapping.to_proto mapping seat with
          | None -> []
@@ -975,14 +1000,26 @@ module Deed_extractor = struct
                 | _ -> None)
              | _ -> None))
       | Table_event.Stack_countered { stack_item_id = _; label } ->
-        (* Attribute counterspell deed when active player wasn't the caster *)
-        (match
-           Option.bind view.priority ~f:(Seat_mapping.to_proto mapping)
-         , Seat_mapping.to_proto mapping view.active_player
-         with
-         | Some actor, Some victim when not (P_seat.equal actor victim) ->
-           [ P_talk.Public_deed.Countered_spell { seq; actor; victim; card_name = label } ]
+        let attribution =
+          match !last_stack_to_gy with
+          | Some pair ->
+            last_stack_to_gy := None;
+            Some pair
+          | None -> fallback_counter_move
+        in
+        (match attribution with
+         | Some (actor_seat, owner_seat) when actor_seat <> owner_seat ->
+           (match
+              Seat_mapping.to_proto mapping actor_seat
+            , Seat_mapping.to_proto mapping owner_seat
+            with
+            | Some actor, Some victim when not (P_seat.equal actor victim) ->
+              [ P_talk.Public_deed.Countered_spell
+                  { seq; actor; victim; card_name = label }
+              ]
+            | _ -> [])
          | _ -> [])
+      | Table_event.Life_changed _
       | Table_event.Moved _
       | Table_event.Tapped _
       | Table_event.Stack_resolved _

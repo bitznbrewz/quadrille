@@ -190,11 +190,12 @@ let infer_mana_sources ~battlefield ~summoning_sick_ids : Mana_source.t list =
       match obj.card, active_face_opt obj with
       | Some card, Some face ->
         let tl = String.lowercase face.type_line in
+        let is_land = card.is_land || String.is_substring tl ~substring:"land" in
         let is_creature = String.is_substring tl ~substring:"creature" in
         if is_creature && Set.mem summoning_sick_ids obj.id && not (has_haste face)
         then None
         else (
-          let productions = infer_productions_for_face ~is_land:card.is_land face in
+          let productions = infer_productions_for_face ~is_land face in
           if List.is_empty productions
           then None
           else
@@ -202,10 +203,10 @@ let infer_mana_sources ~battlefield ~summoning_sick_ids : Mana_source.t list =
               { Mana_source.object_id = obj.id
               ; card_name = face.name
               ; productions
-              ; is_land = card.is_land
+              ; is_land
               ; is_creature
               ; keep_priority =
-                  source_keep_priority ~is_land:card.is_land ~is_creature productions
+                  source_keep_priority ~is_land ~is_creature productions
               })
       | _ -> None))
 ;;
@@ -220,15 +221,10 @@ let solve_mana_payment ~battlefield ~summoning_sick_ids ~mana_cost ~extra_generi
   : int list option
   =
   let clean_cost = String.strip mana_cost in
-  if String.is_empty clean_cost && extra_generic = 0
-  then Some []
+  if String.is_empty clean_cost
+  then None
   else (
-    let base_cost_res =
-      if String.is_empty clean_cost
-      then Ok Quadrille_core.Mana.Cost.zero
-      else Quadrille_core.Mana.Cost.of_string clean_cost
-    in
-    match base_cost_res with
+    match Quadrille_core.Mana.Cost.of_string clean_cost with
     | Error _ -> None
     | Ok base_cost ->
       let cost =
@@ -238,40 +234,43 @@ let solve_mana_payment ~battlefield ~summoning_sick_ids ~mana_cost ~extra_generi
       in
       let sources = infer_mana_sources ~battlefield ~summoning_sick_ids in
       let full_pool = pool_of_sources sources in
-      let x =
+      let x_opt =
         if Quadrille_core.Mana.Cost.has_x cost
         then (
           match Quadrille_core.Mana.Pool.max_x full_pool cost with
-          | None -> -1
-          | Some mx -> if mx >= 1 then Int.min mx 3 else 0)
-        else 0
+          | Some mx when mx >= 1 -> Some (Int.min mx 3)
+          | Some _ | None -> None)
+        else Some 0
       in
-      if x < 0 || not (Quadrille_core.Mana.Pool.can_pay ~x full_pool cost)
-      then None
-      else (
-        (* Order sources from highest keep-priority to lowest, then try dropping each
-           source from the selected tap set while preserving exact payment validity. *)
-        let ordered =
-          List.sort sources ~compare:(fun a b ->
-            let c = Int.compare b.keep_priority a.keep_priority in
-            if c <> 0 then c else Int.compare a.object_id b.object_id)
-        in
-        let rec prune remaining_to_try kept =
-          match remaining_to_try with
-          | [] -> kept
-          | src :: rest ->
-            let candidate =
-              List.filter kept ~f:(fun s ->
-                s.Mana_source.object_id <> src.Mana_source.object_id)
-            in
-            if Quadrille_core.Mana.Pool.can_pay ~x (pool_of_sources candidate) cost
-            then prune rest candidate
-            else prune rest kept
-        in
-        let minimal_sources = prune ordered ordered in
-        Some
-          (List.map minimal_sources ~f:(fun s -> s.object_id)
-           |> List.sort ~compare:Int.compare)))
+      match x_opt with
+      | None -> None
+      | Some x ->
+        if not (Quadrille_core.Mana.Pool.can_pay ~x full_pool cost)
+        then None
+        else (
+          (* Order sources from highest keep-priority to lowest, then try dropping each
+             source from the selected tap set while preserving exact payment validity. *)
+          let ordered =
+            List.sort sources ~compare:(fun a b ->
+              let c = Int.compare b.keep_priority a.keep_priority in
+              if c <> 0 then c else Int.compare a.object_id b.object_id)
+          in
+          let rec prune remaining_to_try kept =
+            match remaining_to_try with
+            | [] -> kept
+            | src :: rest ->
+              let candidate =
+                List.filter kept ~f:(fun s ->
+                  s.Mana_source.object_id <> src.Mana_source.object_id)
+              in
+              if Quadrille_core.Mana.Pool.can_pay ~x (pool_of_sources candidate) cost
+              then prune rest candidate
+              else prune rest kept
+          in
+          let minimal_sources = prune ordered ordered in
+          Some
+            (List.map minimal_sources ~f:(fun s -> s.object_id)
+             |> List.sort ~compare:Int.compare)))
 ;;
 
 let format_combat_summary (assignments : Attack_assignment.t list) =

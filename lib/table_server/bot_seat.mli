@@ -29,6 +29,10 @@ module Sparky_config : sig
     -> ?cooldown:Time_ns.Span.t
     -> unit
     -> t
+
+  (** Strictly validate a Sparky Flare host string (length <= 253, RFC 1123 hostname
+      or valid IPv4/IPv6; rejects CR/LF, whitespace, ports, paths, userinfo, etc.). *)
+  val validate_host : string -> string Or_error.t
 end
 
 (** Thin local room transport interface so [Bot_seat] stays completely agnostic to
@@ -40,9 +44,13 @@ module Transport : sig
         { version : int
         ; view : View.t
         ; log : Visible_log_entry.t list
+        ; log_reset : bool
         ; events : Table_event.t list
         }
-    | Batch_acked of { batch_id : int }
+    | Batch_acked of
+        { batch_id : int
+        ; any_failed : bool
+        }
 
   type t =
     { seat : Seat.t
@@ -76,6 +84,7 @@ type t
 
 val seat : t -> Seat.t
 val info : t -> Protocol.Bot_seat_info.t
+val is_stopped : t -> bool
 val pause : t -> unit
 val resume : t -> unit
 val stop : t -> unit
@@ -94,6 +103,7 @@ val spawn_with_transport
   -> ?think_delay:Time_ns.Span.t
   -> transport:Transport.t
   -> on_status_change:(seat:Seat.t -> status:string -> paused:bool -> unit)
+  -> ?on_stop:(seat:Seat.t -> unit)
   -> unit
   -> t Deferred.t
 
@@ -112,5 +122,6 @@ val spawn
   -> attach_connection:
        (reader:string Pipe.Reader.t -> writer:string Pipe.Writer.t -> unit Deferred.t)
   -> on_status_change:(seat:Seat.t -> status:string -> paused:bool -> unit)
+  -> ?on_stop:(seat:Seat.t -> unit)
   -> unit
   -> t Deferred.Or_error.t

@@ -220,6 +220,40 @@ let apply_with_events t ~actor cmd =
          }
        in
        Ok (t', new_logs, events))
+  | Command.Set_auto_pass _ ->
+    (* Proactive auto-pass toggling that does not immediately advance priority/steps/stack
+       does not pollute the game-state undo stack; if run_auto_pass caused state transitions
+       (non-empty events or revealed hidden info), push an undo frame as normal. *)
+    (match State.apply_with_events t.current ~actor cmd with
+     | Error _ as err -> err
+     | Ok (next_state, raw_logs, events) ->
+       let new_logs, next_log_id = renumber_logs ~start_id:t.next_log_id raw_logs in
+       let revealed_hidden_info_to =
+         List.concat_map new_logs ~f:(fun l -> l.revealed_hidden_info_to)
+         |> List.dedup_and_sort ~compare:Int.compare
+       in
+       let undo_stack =
+         if List.is_empty events && List.is_empty revealed_hidden_info_to
+         then t.undo_stack
+         else (
+           let frame : Undo_frame.t =
+             { previous_state = t.current
+             ; actor
+             ; command = cmd
+             ; revealed_hidden_info_to
+             }
+           in
+           List.take (frame :: t.undo_stack) max_undo_depth)
+       in
+       let t' =
+         { current = next_state
+         ; undo_stack
+         ; log = t.log @ new_logs
+         ; version = t.version + 1
+         ; next_log_id
+         }
+       in
+       Ok (t', new_logs, events))
   | _ ->
     (match State.apply_with_events t.current ~actor cmd with
      | Error _ as err -> err

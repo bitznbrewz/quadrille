@@ -77,10 +77,13 @@ val eligible_attackers
   -> View.t
   -> Quadrille_protocol.Ids.Card_instance_id.t list * Quadrille_protocol.Seat.t list
 
-(** Convert protocol attack assignments back into a [Bot_macros.Macro.Declare_attack]. *)
+(** Convert protocol attack assignments back into a [Bot_macros.Macro.Declare_attack],
+    strictly validating every attacker against [eligible_attackers] (respecting
+    [summoning_sick_ids]), validating defenders, and deduplicating attacker IDs. *)
 val attack_assignments_to_macro
   :  mapping:Seat_mapping.t
   -> my_seat:Seat.t
+  -> ?summoning_sick_ids:Int.Set.t
   -> View.t
   -> Quadrille_protocol.Action.Attack_assignment.t list
   -> Bot_macros.Macro.t option

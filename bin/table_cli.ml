@@ -79,12 +79,30 @@ let serve_command =
          "-model"
          (optional string)
          ~doc:"NAME default Sparky Flare model (default: $SPARK_MODEL or inkling-2-mini)"
+     and allow_spark_host_override =
+       flag
+         "-allow-spark-host-override"
+         no_arg
+         ~doc:
+           " Allow clients to override the Sparky Flare host when adding bots (default: \
+            false; disabled to prevent SSRF)"
      in
      fun () ->
        let data_dir = Option.value data_dir ~default:(default_data_dir ()) in
+       let raw_spark_host = Option.value spark_host ~default:(default_spark_host ()) in
+       let valid_spark_host =
+         match Quadrille_table_server.Bot_seat.Sparky_config.validate_host raw_spark_host with
+         | Ok h -> h
+         | Error err ->
+           failwithf
+             "Invalid -spark-host / SPARK_HOST (%s): %s"
+             raw_spark_host
+             (Error.to_string_hum err)
+             ()
+       in
        let sparky_config =
          Quadrille_table_server.Bot_seat.Sparky_config.default
-           ~host:(Option.value spark_host ~default:(default_spark_host ()))
+           ~host:valid_spark_host
            ~port:(Option.value spark_port ~default:(default_spark_port ()))
            ~model:(Option.value spark_model ~default:(default_spark_model ()))
            ()
@@ -97,6 +115,7 @@ let serve_command =
            ~data_dir
            ~allowed_origins
            ~sparky_config
+           ~allow_spark_host_override
            ()
        in
        let actual_port = Quadrille_table_server.listening_port server in

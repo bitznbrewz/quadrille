@@ -34,6 +34,7 @@ export interface PlayerAreaProps {
   mySeat: Seat | null;
   pendingPickMode: 'none' | 'attach' | 'arrow';
   onCommand: (c: Command) => number;
+  canControlBot?: boolean;
   onControlBot?: (seat: Seat, action: BotControlAction) => void;
   onOpenContextMenu: (e: React.MouseEvent, target: ContextMenuTarget) => void;
   onOpenPile: (seat: Seat, pile: 'graveyard' | 'exile' | 'command') => void;
@@ -54,6 +55,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
     mySeat,
     pendingPickMode,
     onCommand,
+    canControlBot = false,
     onControlBot,
     onOpenContextMenu,
     onOpenPile,
@@ -155,7 +157,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                   <span className="tag bot-fallback" title={botInfo.status}>Fallback</span>
                 )}
                 {botInfo.paused && <span className="tag bot-paused">Paused</span>}
-                {onControlBot && (
+                {canControlBot && onControlBot && (
                   <span className="bot-controls" onClick={(e) => e.stopPropagation()}>
                     <button
                       className="bot-ctrl-btn"

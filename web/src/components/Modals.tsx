@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   BotDeckSource,
   BotEngineName,
@@ -757,10 +757,27 @@ export const AddBotModal: React.FC<AddBotModalProps> = ({
   const [name, setName] = useState('');
   const [persona, setPersona] = useState<BotPersonaName>('Politician');
   const [engine, setEngine] = useState<BotEngineName>('Sparky_llm');
-  const [sparkHost, setSparkHost] = useState(sparkyDefaultHost || '192.168.1.179');
+  const [sparkHost, setSparkHost] = useState(sparkyDefaultHost);
+  const [sparkHostEdited, setSparkHostEdited] = useState(false);
   const [deckMode, setDeckMode] = useState<'preset' | 'custom'>(presets.length > 0 ? 'preset' : 'custom');
+  const [deckModeTouched, setDeckModeTouched] = useState(false);
   const [presetId, setPresetId] = useState(presets[0]?.id ?? '');
   const [customDeckText, setCustomDeckText] = useState('');
+
+  useEffect(() => {
+    if (presets.length > 0 && !deckModeTouched && deckMode === 'custom' && !customDeckText.trim()) {
+      setDeckMode('preset');
+    }
+    if (!presetId && presets.length > 0) {
+      setPresetId(presets[0].id);
+    }
+  }, [presets, deckMode, deckModeTouched, customDeckText, presetId]);
+
+  useEffect(() => {
+    if (!sparkHostEdited) {
+      setSparkHost(sparkyDefaultHost);
+    }
+  }, [sparkyDefaultHost, sparkHostEdited]);
 
   const effectivePresetId = presetId || presets[0]?.id || '';
   const selectedPreset = presets.find((p) => p.id === effectivePresetId);
@@ -785,7 +802,10 @@ export const AddBotModal: React.FC<AddBotModalProps> = ({
       engine,
       deck,
       deckLabel,
-      spark_host: engine === 'Sparky_llm' && sparkHost.trim() ? sparkHost.trim() : undefined,
+      spark_host:
+        engine === 'Sparky_llm' && sparkyDefaultHost && sparkHost.trim()
+          ? sparkHost.trim()
+          : undefined,
     });
   };
 
@@ -839,11 +859,20 @@ export const AddBotModal: React.FC<AddBotModalProps> = ({
           {engine === 'Sparky_llm' && (
             <div className="form-field">
               <label>Sparky Flare Host</label>
-              <input
-                value={sparkHost}
-                onChange={(e) => setSparkHost(e.target.value)}
-                placeholder="192.168.1.179"
-              />
+              {sparkyDefaultHost ? (
+                <input
+                  value={sparkHost}
+                  onChange={(e) => {
+                    setSparkHostEdited(true);
+                    setSparkHost(e.target.value);
+                  }}
+                  placeholder={sparkyDefaultHost}
+                />
+              ) : (
+                <div style={{ fontSize: 12, color: '#93a1b8', padding: '6px 2px' }}>
+                  Server default (Sparky Flare) — using server&apos;s configured Sparky Flare endpoint
+                </div>
+              )}
             </div>
           )}
 
@@ -854,14 +883,20 @@ export const AddBotModal: React.FC<AddBotModalProps> = ({
                 type="button"
                 className={deckMode === 'preset' ? 'primary' : ''}
                 disabled={presets.length === 0}
-                onClick={() => setDeckMode('preset')}
+                onClick={() => {
+                  setDeckModeTouched(true);
+                  setDeckMode('preset');
+                }}
               >
                 Playgroup &amp; Preset Decks ({presets.length})
               </button>
               <button
                 type="button"
                 className={deckMode === 'custom' ? 'primary' : ''}
-                onClick={() => setDeckMode('custom')}
+                onClick={() => {
+                  setDeckModeTouched(true);
+                  setDeckMode('custom');
+                }}
               >
                 Paste Moxfield / Decklist
               </button>

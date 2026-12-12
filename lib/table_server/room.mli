@@ -41,6 +41,7 @@ module Manager : sig
     -> data_dir:string
     -> scryfall:Scryfall.t
     -> ?sparky_config:Bot_seat.Sparky_config.t
+    -> ?allow_spark_host_override:bool
     -> ?bot_think_delay:Time_ns.Span.t
     -> ?presets:Bot_decks.Preset.t list
     -> unit

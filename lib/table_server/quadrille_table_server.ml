@@ -189,6 +189,7 @@ let start
       ?snapshot_interval
       ?scryfall_resolver
       ?sparky_config
+      ?(allow_spark_host_override = false)
       ?bot_think_delay
       ?presets
       ()
@@ -202,6 +203,7 @@ let start
       ~data_dir
       ~scryfall
       ?sparky_config
+      ~allow_spark_host_override
       ?bot_think_delay
       ?presets
       ()

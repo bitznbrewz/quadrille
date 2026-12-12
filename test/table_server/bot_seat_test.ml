@@ -923,7 +923,7 @@ let%expect_test "smart Auto_pass defaults (zero LLM calls on opponent turn) & 6-
     |}]
 ;;
 
-let%expect_test "Bot_bridge.Deed_extractor.of_events extracts combat, spell targeting, life loss, and counters from Table_event.t" =
+let%expect_test "Bot_bridge.Deed_extractor.of_events & Social_ledger truce reconciliation: monotonic deed_seq, no double-count, no false break on Life_changed, exact Stack_countered attribution" =
   let make_player seat bf : View.Player_view.t =
     { seat
     ; name = sprintf "P%d" seat
@@ -973,7 +973,16 @@ let%expect_test "Bot_bridge.Deed_extractor.of_events extracts combat, spell targ
         ; label = "Murder"
         ; targets = [ Target.Object 42 ]
         }
-    ; Table_event.Life_changed { seat = 0; delta = -4; new_life = 36 }
+    ; (* Arbitrary negative Life_changed (e.g. fetchland / shockland) must NOT emit Combat_damage *)
+      Table_event.Life_changed { seat = 0; delta = -4; new_life = 36 }
+    ; (* Companion Moved (Stack -> Graveyard owner) provides exact actor & victim for Stack_countered *)
+      Table_event.Moved
+        { object_id = Some 105
+        ; old_object_id = Some 99
+        ; from_zone = Zone.Stack
+        ; to_zone = Zone.Graveyard 2
+        ; seat = 1
+        }
     ; Table_event.Stack_countered { stack_item_id = 5; label = "Murder" }
     ]
   in
@@ -984,11 +993,1140 @@ let%expect_test "Bot_bridge.Deed_extractor.of_events extracts combat, spell targ
       (Quadrille_protocol.Seat.to_string actor)
       (Quadrille_protocol.Seat.to_string victim)
       desc);
+  (* Stack_countered without companion Moved or with self-counter (seat = owner) emits nothing *)
+  let orphan_counter =
+    Bot_bridge.Deed_extractor.of_events
+      ~mapping
+      ~seq:13
+      ~view
+      [ Table_event.Stack_countered { stack_item_id = 6; label = "Orphan" } ]
+  in
+  let self_counter =
+    Bot_bridge.Deed_extractor.of_events
+      ~mapping
+      ~seq:14
+      ~view
+      [ Table_event.Moved
+          { object_id = Some 106
+          ; old_object_id = Some 100
+          ; from_zone = Zone.Stack
+          ; to_zone = Zone.Graveyard 2
+          ; seat = 2
+          }
+      ; Table_event.Stack_countered { stack_item_id = 7; label = "SelfSpell" }
+      ]
+  in
+  printf
+    "orphan_counter=%d self_counter=%d\n"
+    (List.length orphan_counter)
+    (List.length self_counter);
+  (* Social_ledger truce reconciliation: non-combat Life_changed must NOT break a truce,
+     while a later Attackers_declared with monotonic deed_seq > created_seq breaks it once. *)
+  let module P_seat = Quadrille_protocol.Seat in
+  let module P_talk = Quadrille_protocol.Table_talk in
+  let deal : P_talk.Deal_entry.t =
+    { proposer = P_seat.Seat_2
+    ; counterparty = P_seat.Seat_1
+    ; kind = P_talk.Deal_kind.Truce
+    ; summary = "Two-turn peace"
+    ; turn_made = 3
+    ; expires_turn = 5
+    ; status = P_talk.Deal_status.Active
+    ; created_seq = 5
+    }
+  in
+  let ledger0 =
+    P_talk.Social_ledger.empty ~self:P_seat.Seat_1
+    |> fun l -> P_talk.Social_ledger.record_deal l deal
+  in
+  let shockland_deeds =
+    Bot_bridge.Deed_extractor.of_events
+      ~mapping
+      ~seq:6
+      ~view
+      [ Table_event.Life_changed { seat = 1; delta = -2; new_life = 38 } ]
+  in
+  let ledger1, verdicts1 =
+    P_talk.Social_ledger.reconcile_with_deeds
+      ledger0
+      ~self:P_seat.Seat_1
+      ~current_turn:3
+      ~max_seq:6
+      ~deeds:shockland_deeds
+  in
+  let betrayal_deeds =
+    Bot_bridge.Deed_extractor.of_events
+      ~mapping
+      ~seq:7
+      ~view
+      [ Table_event.Attackers_declared { seat = 2; attacker_ids = [ 10 ]; target_seat = 1 }
+      ; Table_event.Life_changed { seat = 1; delta = -3; new_life = 35 }
+      ]
+  in
+  let ledger2, verdicts2 =
+    P_talk.Social_ledger.reconcile_with_deeds
+      ledger1
+      ~self:P_seat.Seat_1
+      ~current_turn:3
+      ~max_seq:7
+      ~deeds:betrayal_deeds
+  in
+  printf
+    "truce_after_life_loss: active=%d verdicts=%d\n"
+    (List.length ledger1.active_deals)
+    (List.length verdicts1);
+  printf
+    "truce_after_attack: active=%d verdicts=%d culprit=%s betrayal_deeds=%d\n"
+    (List.length ledger2.active_deals)
+    (List.length verdicts2)
+    (match verdicts2 with
+     | (_, Some c, _) :: _ -> P_seat.to_string c
+     | _ -> "none")
+    (List.length betrayal_deeds);
   [%expect
     {|
     Seat_2 -> Seat_0: Seat_2 dealt 4 combat dmg to Seat_0
     Seat_2 -> Seat_0: Seat_2 destroyed Seat_0's Grizzly Bears (Murder)
-    Seat_2 -> Seat_0: Seat_2 dealt 4 combat dmg to Seat_0
     Seat_1 -> Seat_2: Seat_1 countered Seat_2's Murder
+    orphan_counter=0 self_counter=0
+    truce_after_life_loss: active=1 verdicts=0
+    truce_after_attack: active=0 verdicts=1 culprit=Seat_2 betrayal_deeds=1
+    |}]
+;;
+
+let%expect_test "Bot_macros.solve_mana_payment edge cases (empty vs {0}, X=0 vs X>=1, snow, hybrid, Phyrexian, face-down, MDFC land) & attack_assignments_to_macro validation" =
+  let forest = make_bf_obj ~id:1 ~name:"Forest" ~type_line:"Basic Land — Forest" ~is_land:true () in
+  let island = make_bf_obj ~id:2 ~name:"Island" ~type_line:"Basic Land — Island" ~is_land:true () in
+  let snow_forest =
+    make_bf_obj ~id:3 ~name:"Snow-Covered Forest" ~type_line:"Basic Snow Land — Forest" ~is_land:true ()
+  in
+  let face_down_forest =
+    { (make_bf_obj ~id:4 ~name:"Forest" ~type_line:"Basic Land — Forest" ~is_land:true ()) with
+      face_down = true
+    }
+  in
+  let mdfc_card : Card_ref.t =
+    { name = "Bala Ged Recovery // Bala Ged Sanctuary"
+    ; scryfall_id = None
+    ; faces =
+        [ { name = "Bala Ged Recovery"
+          ; image_uri = None
+          ; image_uri_small = None
+          ; image_uri_large = None
+          ; art_crop_uri = None
+          ; type_line = "Sorcery"
+          ; mana_cost = "{2}{G}"
+          ; oracle_text = "Return target card from your graveyard to your hand."
+          ; power = None
+          ; toughness = None
+          ; loyalty = None
+          }
+        ; { name = "Bala Ged Sanctuary"
+          ; image_uri = None
+          ; image_uri_small = None
+          ; image_uri_large = None
+          ; art_crop_uri = None
+          ; type_line = "Land"
+          ; mana_cost = ""
+          ; oracle_text = "{T}: Add {G}."
+          ; power = None
+          ; toughness = None
+          ; loyalty = None
+          }
+        ]
+    ; type_line = "Sorcery // Land"
+    ; mana_cost = "{2}{G}"
+    ; oracle_text = ""
+    ; power = None
+    ; toughness = None
+    ; loyalty = None
+    ; cmc = 3
+    ; is_land = false
+    ; is_permanent = false
+    ; is_token = false
+    ; layout = "modal_dfc"
+    }
+  in
+  let mdfc_back_land : View.Visible_object.t =
+    { (make_bf_obj ~id:5 ~name:"Bala Ged Sanctuary" ~type_line:"Land" ()) with
+      card = Some mdfc_card
+    ; active_face = 1
+    }
+  in
+  let solve bf cost extra =
+    Bot_macros.solve_mana_payment
+      ~battlefield:bf
+      ~summoning_sick_ids:Int.Set.empty
+      ~mana_cost:cost
+      ~extra_generic:extra
+    |> [%sexp_of: int list option]
+    |> Sexp.to_string
+  in
+  printf "empty_cost=%s\n" (solve [ forest ] "" 0);
+  printf "zero_cost=%s\n" (solve [ forest ] "{0}" 0);
+  printf "zero_cost_tax2=%s\n" (solve [ forest; island ] "{0}" 2);
+  printf "x_spell_mx0=%s\n" (solve [ forest ] "{X}{G}" 0);
+  printf "x_spell_mx1=%s\n" (solve [ forest; island ] "{X}{G}" 0);
+  printf "snow_without_snow=%s\n" (solve [ forest ] "{S}" 0);
+  printf "snow_with_snow=%s\n" (solve [ forest; snow_forest ] "{S}" 0);
+  printf "hybrid_wu_with_island=%s\n" (solve [ island ] "{W/U}" 0);
+  printf "phyrexian_gp_with_forest=%s\n" (solve [ forest ] "{G/P}" 0);
+  printf "phyrexian_gp_with_island=%s\n" (solve [ island ] "{G/P}" 0);
+  printf "face_down_ignored=%s\n" (solve [ face_down_forest ] "{G}" 0);
+  printf "mdfc_back_land=%s\n" (solve [ mdfc_back_land ] "{G}" 0);
+  (* Verify attack_assignments_to_macro rejects ineligible, duplicate, self, and dead defenders *)
+  let eligible_beast =
+    make_bf_obj ~id:10 ~name:"Beast" ~type_line:"Creature — Beast" ~power:(Some "3") ~toughness:(Some "3") ()
+  in
+  let wall =
+    make_bf_obj ~id:11 ~name:"Wall of Omens" ~type_line:"Creature — Wall" ~oracle_text:"Defender" ~power:(Some "0") ~toughness:(Some "4") ()
+  in
+  let sick_bear =
+    make_bf_obj ~id:12 ~name:"Sick Bear" ~type_line:"Creature — Bear" ~power:(Some "2") ~toughness:(Some "2") ()
+  in
+  let tapped_angel =
+    make_bf_obj ~id:13 ~name:"Tapped Angel" ~type_line:"Creature — Angel" ~power:(Some "4") ~toughness:(Some "4") ~tapped:true ()
+  in
+  let zero_power =
+    make_bf_obj ~id:14 ~name:"Zero Power" ~type_line:"Creature — Plant" ~power:(Some "0") ~toughness:(Some "3") ()
+  in
+  let make_player seat life bf : View.Player_view.t =
+    { seat
+    ; name = sprintf "P%d" seat
+    ; life
+    ; commander_damage = []
+    ; counters = Counter_map.empty
+    ; commander_casts = []
+    ; auto_pass = Auto_pass.Off
+    ; mulligan_count = 0
+    ; library_count = 50
+    ; hand_count = 0
+    ; hand = []
+    ; revealed_hand_cards = []
+    ; battlefield = bf
+    ; graveyard = []
+    ; exile = []
+    ; command = []
+    }
+  in
+  let players =
+    [ make_player 0 40 [ eligible_beast; forest; wall; sick_bear; tapped_angel; face_down_forest; zero_power ]
+    ; make_player 1 40 []
+    ; make_player 2 0 []
+    ]
+  in
+  let view : View.t =
+    { viewer = Viewer.Seat 0
+    ; turn_number = 4
+    ; active_player = 0
+    ; step = Step.Declare_attackers
+    ; priority = Some 0
+    ; passed_seats = []
+    ; can_reopen_priority = false
+    ; players
+    ; stack = []
+    ; arrows = []
+    ; library_view = None
+    ; castable_ids = []
+    ; alerts = []
+    }
+  in
+  let mapping = Bot_bridge.Seat_mapping.create ~my_seat:0 ~players () in
+  let module P_action = Quadrille_protocol.Action in
+  let module P_ids = Quadrille_protocol.Ids in
+  let module P_seat = Quadrille_protocol.Seat in
+  let mk_atk id def : P_action.Attack_assignment.t =
+    { attacker = P_ids.Card_instance_id.of_int id; defender = def }
+  in
+  let raw_assignments =
+    [ mk_atk 10 P_seat.Seat_1 (* valid *)
+    ; mk_atk 10 P_seat.Seat_1 (* duplicate attacker ID *)
+    ; mk_atk 1 P_seat.Seat_1  (* land, non-creature *)
+    ; mk_atk 11 P_seat.Seat_1 (* defender *)
+    ; mk_atk 12 P_seat.Seat_1 (* summoning sick *)
+    ; mk_atk 13 P_seat.Seat_1 (* tapped *)
+    ; mk_atk 4 P_seat.Seat_1  (* face-down *)
+    ; mk_atk 14 P_seat.Seat_1 (* 0 power *)
+    ; mk_atk 999 P_seat.Seat_1 (* nonexistent *)
+    ; mk_atk 10 P_seat.Seat_0 (* attacking self *)
+    ; mk_atk 10 P_seat.Seat_2 (* dead defender *)
+    ]
+  in
+  let atk_macro =
+    Bot_bridge.attack_assignments_to_macro
+      ~mapping
+      ~my_seat:0
+      ~summoning_sick_ids:(Int.Set.singleton 12)
+      view
+      raw_assignments
+  in
+  let accepted_ids =
+    match atk_macro with
+    | Some (Bot_macros.Macro.Declare_attack { assignments; _ }) ->
+      List.map assignments ~f:(fun a -> a.object_id, a.defender_seat)
+    | _ -> []
+  in
+  printf "accepted_attackers=%s\n"
+    (Sexp.to_string ([%sexp_of: (int * int) list] accepted_ids));
+  [%expect
+    {|
+    empty_cost=()
+    zero_cost=(())
+    zero_cost_tax2=((1 2))
+    x_spell_mx0=()
+    x_spell_mx1=((1 2))
+    snow_without_snow=()
+    snow_with_snow=((3))
+    hybrid_wu_with_island=((2))
+    phyrexian_gp_with_forest=((1))
+    phyrexian_gp_with_island=()
+    face_down_ignored=()
+    mdfc_back_land=((5))
+    accepted_attackers=((10 1))
+    |}]
+;;
+
+let%expect_test "security: spark_host validation & override gating, spectator Add_bot/Control_bot auth, and oversized Custom_decklist rejection" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    (* 1. Direct spark_host validator checks *)
+    let valid_hosts = [ "192.168.1.179"; "127.0.0.1"; "::1"; "sparky.local"; "my-spark-1.lan" ] in
+    let invalid_hosts =
+      [ ""
+      ; "127.0.0.1\r\nX-Injected: 1"
+      ; "127.0.0.1\nEvil"
+      ; "127.0.0.1:8000"
+      ; "http://127.0.0.1"
+      ; "user@127.0.0.1"
+      ; "bad host"
+      ; "-bad.com"
+      ; "bad..com"
+      ; String.make 254 'a'
+      ]
+    in
+    printf
+      "validate_host: all_valid_ok=%b all_invalid_err=%b\n"
+      (List.for_all valid_hosts ~f:(fun h -> Result.is_ok (Bot_seat.Sparky_config.validate_host h)))
+      (List.for_all invalid_hosts ~f:(fun h -> Result.is_error (Bot_seat.Sparky_config.validate_host h)));
+    let data_dir = Filename_unix.temp_dir "quadrille_bot_sec_" "" in
+    let resolver_calls = ref 0 in
+    let fixture_resolver names =
+      incr resolver_calls;
+      let resolved =
+        List.fold names ~init:String.Map.empty ~f:(fun m name ->
+          let lower = String.lowercase (String.strip name) in
+          let card =
+            Card_ref.simple
+              ~type_line:"Basic Land — Forest"
+              ~oracle_text:"({T}: Add {G}.)"
+              ~is_land:true
+              ~is_permanent:true
+              name
+          in
+          Map.set m ~key:lower ~data:card)
+      in
+      return (resolved, [])
+    in
+    let%bind server =
+      Quadrille_table_server.start
+        ~port:0
+        ~static_dir:"/nonexistent_static"
+        ~data_dir
+        ~scryfall_resolver:fixture_resolver
+        ~sparky_config:(Bot_seat.Sparky_config.default ~host:"10.20.30.40" ~port:1 ())
+        ~bot_think_delay:Time_ns.Span.zero
+        ()
+    in
+    Monitor.protect
+      ~finally:(fun () -> Quadrille_table_server.close server)
+      (fun () ->
+        let port = Quadrille_table_server.listening_port server in
+        (* Default server hides internal LAN IP from /api/bot-presets *)
+        let%bind _resp, body =
+          Cohttp_async.Client.get
+            (Uri.of_string (sprintf "http://127.0.0.1:%d/api/bot-presets" port))
+        in
+        let%bind body_str = Cohttp_async.Body.to_string body in
+        let presets_json = Yojson.Safe.from_string body_str in
+        let exposed_host =
+          Yojson.Safe.Util.(presets_json |> member "sparky_default_host" |> to_string)
+        in
+        printf "default_api_exposed_host=%S\n" exposed_host;
+        let connect () =
+          let%map _, ws =
+            Cohttp_async_websocket.Client.create
+              ~opcode:`Text
+              (Uri.of_string (sprintf "http://127.0.0.1:%d/ws" port))
+            >>| Or_error.ok_exn
+          in
+          Websocket.pipes ws
+        in
+        let send_client w (msg : Protocol.Client_msg.t) =
+          Pipe.write_without_pushback w (Protocol.encode_client_msg msg)
+        in
+        let rec wait_for r ~f =
+          match%bind Clock_ns.with_timeout (Time_ns.Span.of_sec 5.0) (Pipe.read r) with
+          | `Timeout -> failwith "timed out waiting for message in security test"
+          | `Result `Eof -> failwith "unexpected EOF in security test"
+          | `Result (`Ok raw) ->
+            let msg = Protocol.decode_server_msg raw |> Or_error.ok_exn in
+            (match f msg with
+             | Some x -> return x
+             | None -> wait_for r ~f)
+        in
+        let%bind r_alice, w_alice = connect () in
+        send_client
+          w_alice
+          (Protocol.Client_msg.Hello
+             { room = "sec-room"
+             ; name = "Alice"
+             ; token = None
+             ; max_seats = Some 4
+             ; as_spectator = None
+             });
+        let%bind bots_host_ws =
+          wait_for r_alice ~f:(function
+            | Protocol.Server_msg.Bots { sparky_default_host; _ } -> Some sparky_default_host
+            | _ -> None)
+        in
+        printf "default_ws_exposed_host=%S\n" bots_host_ws;
+        let small_deck = "Commander:\n1 Aesi\nDeck:\n10 Forest\n" in
+        (* 2. Client-supplied spark_host override & CRLF injection rejected *)
+        send_client
+          w_alice
+          (Protocol.Client_msg.Add_bot
+             { seq = 10
+             ; name = Some "BadOverride"
+             ; persona = Protocol.Bot_persona.Timmy
+             ; engine = Protocol.Bot_engine.Sparky_llm
+             ; deck = Protocol.Bot_deck_source.Custom_decklist { decklist_text = small_deck }
+             ; spark_host = Some "127.0.0.1"
+             });
+        let%bind err_override =
+          wait_for r_alice ~f:(function
+            | Protocol.Server_msg.Error { seq = Some 10; message } -> Some message
+            | _ -> None)
+        in
+        send_client
+          w_alice
+          (Protocol.Client_msg.Add_bot
+             { seq = 11
+             ; name = Some "BadCrlf"
+             ; persona = Protocol.Bot_persona.Timmy
+             ; engine = Protocol.Bot_engine.Sparky_llm
+             ; deck = Protocol.Bot_deck_source.Custom_decklist { decklist_text = small_deck }
+             ; spark_host = Some "127.0.0.1\r\nX-Evil: 1"
+             });
+        let%bind err_crlf =
+          wait_for r_alice ~f:(function
+            | Protocol.Server_msg.Error { seq = Some 11; message } -> Some message
+            | _ -> None)
+        in
+        (* 3. Oversized Custom_decklist (99999999 Forest) rejected BEFORE Scryfall call *)
+        let calls_before = !resolver_calls in
+        send_client
+          w_alice
+          (Protocol.Client_msg.Add_bot
+             { seq = 12
+             ; name = Some "HugeBot"
+             ; persona = Protocol.Bot_persona.Timmy
+             ; engine = Protocol.Bot_engine.Heuristic
+             ; deck =
+                 Protocol.Bot_deck_source.Custom_decklist
+                   { decklist_text = "Commander:\n1 Aesi\nDeck:\n99999999 Forest\n" }
+             ; spark_host = None
+             });
+        let%bind err_huge =
+          wait_for r_alice ~f:(function
+            | Protocol.Server_msg.Error { seq = Some 12; message } -> Some message
+            | _ -> None)
+        in
+        let calls_after_huge = !resolver_calls in
+        printf
+          "spark_override_rejected=%b crlf_rejected=%b huge_deck_rejected=%b scryfall_skipped=%b\n"
+          (String.is_substring err_override ~substring:"disabled")
+          (String.is_substring err_crlf ~substring:"Invalid spark_host")
+          (String.is_substring err_huge ~substring:"exceeds maximum")
+          (calls_before = calls_after_huge);
+        (* Alice adds a legitimate bot at Seat 1 *)
+        send_client
+          w_alice
+          (Protocol.Client_msg.Add_bot
+             { seq = 13
+             ; name = Some "GoodBot"
+             ; persona = Protocol.Bot_persona.Timmy
+             ; engine = Protocol.Bot_engine.Heuristic
+             ; deck = Protocol.Bot_deck_source.Custom_decklist { decklist_text = small_deck }
+             ; spark_host = None
+             });
+        let%bind () =
+          wait_for r_alice ~f:(function
+            | Protocol.Server_msg.Bots { bots; _ } when List.length bots = 1 -> Some ()
+            | _ -> None)
+        in
+        (* 4. Spectator joins sec-room (human Alice is seated) -> Add_bot & Control_bot REJECTED *)
+        let%bind r_spec, w_spec = connect () in
+        send_client
+          w_spec
+          (Protocol.Client_msg.Hello
+             { room = "sec-room"
+             ; name = "Watcher"
+             ; token = None
+             ; max_seats = None
+             ; as_spectator = Some true
+             });
+        let%bind () =
+          wait_for r_spec ~f:(function
+            | Protocol.Server_msg.Bots _ -> Some ()
+            | _ -> None)
+        in
+        send_client
+          w_spec
+          (Protocol.Client_msg.Add_bot
+             { seq = 20
+             ; name = Some "SpecBot"
+             ; persona = Protocol.Bot_persona.Control
+             ; engine = Protocol.Bot_engine.Heuristic
+             ; deck = Protocol.Bot_deck_source.Custom_decklist { decklist_text = small_deck }
+             ; spark_host = None
+             });
+        let%bind err_spec_add =
+          wait_for r_spec ~f:(function
+            | Protocol.Server_msg.Error { seq = Some 20; message } -> Some message
+            | _ -> None)
+        in
+        send_client
+          w_spec
+          (Protocol.Client_msg.Control_bot
+             { seq = 21; seat = 1; action = Protocol.Bot_control_action.Pause });
+        let%bind err_spec_ctrl =
+          wait_for r_spec ~f:(function
+            | Protocol.Server_msg.Error { seq = Some 21; message } -> Some message
+            | _ -> None)
+        in
+        printf
+          "spectator_blocked_when_human_seated: add=%b ctrl=%b\n"
+          (String.is_substring err_spec_add ~substring:"Spectators cannot add bots")
+          (String.is_substring err_spec_ctrl ~substring:"Spectators cannot control bots");
+        (* 5. Spectator-hosted all-bot room (0 humans) allows Add_bot & Control_bot until a human joins *)
+        let%bind r_host, w_host = connect () in
+        send_client
+          w_host
+          (Protocol.Client_msg.Hello
+             { room = "all-bot-room"
+             ; name = "HostSpec"
+             ; token = None
+             ; max_seats = Some 4
+             ; as_spectator = Some true
+             });
+        let%bind () =
+          wait_for r_host ~f:(function
+            | Protocol.Server_msg.Bots _ -> Some ()
+            | _ -> None)
+        in
+        send_client
+          w_host
+          (Protocol.Client_msg.Add_bot
+             { seq = 30
+             ; name = Some "SoloBot"
+             ; persona = Protocol.Bot_persona.Timmy
+             ; engine = Protocol.Bot_engine.Heuristic
+             ; deck = Protocol.Bot_deck_source.Custom_decklist { decklist_text = small_deck }
+             ; spark_host = None
+             });
+        let%bind () =
+          wait_for r_host ~f:(function
+            | Protocol.Server_msg.Bots { bots; _ } when List.length bots = 1 -> Some ()
+            | _ -> None)
+        in
+        send_client
+          w_host
+          (Protocol.Client_msg.Control_bot
+             { seq = 31; seat = 0; action = Protocol.Bot_control_action.Pause });
+        let%bind () =
+          wait_for r_host ~f:(function
+            | Protocol.Server_msg.Bots { bots; _ }
+              when List.exists bots ~f:(fun b -> b.seat = 0 && b.paused) -> Some ()
+            | _ -> None)
+        in
+        (* Now human Bob sits in all-bot-room -> spectator can no longer control bots *)
+        let%bind r_bob, w_bob = connect () in
+        send_client
+          w_bob
+          (Protocol.Client_msg.Hello
+             { room = "all-bot-room"
+             ; name = "Bob"
+             ; token = None
+             ; max_seats = None
+             ; as_spectator = None
+             });
+        let%bind () =
+          wait_for r_bob ~f:(function
+            | Protocol.Server_msg.Bots _ -> Some ()
+            | _ -> None)
+        in
+        send_client
+          w_host
+          (Protocol.Client_msg.Control_bot
+             { seq = 32; seat = 0; action = Protocol.Bot_control_action.Resume });
+        let%bind err_after_human =
+          wait_for r_host ~f:(function
+            | Protocol.Server_msg.Error { seq = Some 32; message } -> Some message
+            | _ -> None)
+        in
+        printf
+          "spectator_all_bot_allowed_then_locked_on_human=%b\n"
+          (String.is_substring err_after_human ~substring:"Spectators cannot control bots");
+        Pipe.close w_alice;
+        Pipe.close w_spec;
+        Pipe.close w_host;
+        Pipe.close w_bob;
+        return ()));
+  [%expect
+    {|
+    validate_host: all_valid_ok=true all_invalid_err=true
+    default_api_exposed_host=""
+    default_ws_exposed_host=""
+    spark_override_rejected=true crlf_rejected=true huge_deck_rejected=true scryfall_skipped=true
+    spectator_blocked_when_human_seated: add=true ctrl=true
+    spectator_all_bot_allowed_then_locked_on_human=true
+    |}]
+;;
+
+let%expect_test "bot lifecycle cleanup: auto-pause on last WS disconnect, idle room eviction stops bots, and on_stop fires on pipe EOF" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_bot_life_" "" in
+    let fixture_resolver names =
+      let resolved =
+        List.fold names ~init:String.Map.empty ~f:(fun m name ->
+          let lower = String.lowercase (String.strip name) in
+          let card =
+            Card_ref.simple
+              ~type_line:"Basic Land — Forest"
+              ~oracle_text:"({T}: Add {G}.)"
+              ~is_land:true
+              ~is_permanent:true
+              name
+          in
+          Map.set m ~key:lower ~data:card)
+      in
+      return (resolved, [])
+    in
+    let%bind server =
+      Quadrille_table_server.start
+        ~port:0
+        ~static_dir:"/nonexistent_static"
+        ~data_dir
+        ~max_rooms:1
+        ~scryfall_resolver:fixture_resolver
+        ~bot_think_delay:Time_ns.Span.zero
+        ()
+    in
+    Monitor.protect
+      ~finally:(fun () -> Quadrille_table_server.close server)
+      (fun () ->
+        let port = Quadrille_table_server.listening_port server in
+        let connect () =
+          let%map _, ws =
+            Cohttp_async_websocket.Client.create
+              ~opcode:`Text
+              (Uri.of_string (sprintf "http://127.0.0.1:%d/ws" port))
+            >>| Or_error.ok_exn
+          in
+          Websocket.pipes ws
+        in
+        let send_client w (msg : Protocol.Client_msg.t) =
+          Pipe.write_without_pushback w (Protocol.encode_client_msg msg)
+        in
+        let rec wait_for r ~f =
+          match%bind Clock_ns.with_timeout (Time_ns.Span.of_sec 5.0) (Pipe.read r) with
+          | `Timeout -> failwith "timed out in lifecycle test"
+          | `Result `Eof -> failwith "unexpected EOF in lifecycle test"
+          | `Result (`Ok raw) ->
+            let msg = Protocol.decode_server_msg raw |> Or_error.ok_exn in
+            (match f msg with
+             | Some x -> return x
+             | None -> wait_for r ~f)
+        in
+        (* 1. Alice joins room-a and seats a bot *)
+        let%bind r1, w1 = connect () in
+        send_client
+          w1
+          (Protocol.Client_msg.Hello
+             { room = "room-a"
+             ; name = "Alice"
+             ; token = None
+             ; max_seats = Some 4
+             ; as_spectator = None
+             });
+        let%bind alice_token =
+          wait_for r1 ~f:(function
+            | Protocol.Server_msg.Welcome { token; _ } -> Some token
+            | _ -> None)
+        in
+        send_client
+          w1
+          (Protocol.Client_msg.Add_bot
+             { seq = 1
+             ; name = Some "IdleBot"
+             ; persona = Protocol.Bot_persona.Timmy
+             ; engine = Protocol.Bot_engine.Heuristic
+             ; deck =
+                 Protocol.Bot_deck_source.Custom_decklist
+                   { decklist_text = "Commander:\n1 Aesi\nDeck:\n10 Forest\n" }
+             ; spark_host = None
+             });
+        let%bind () =
+          wait_for r1 ~f:(function
+            | Protocol.Server_msg.Bots { bots; _ }
+              when List.exists bots ~f:(fun b -> b.seat = 1 && not b.paused) -> Some ()
+            | _ -> None)
+        in
+        (* 2. Last WS client (Alice) disconnects -> bot auto-pauses *)
+        Pipe.close w1;
+        Pipe.close_read r1;
+        let%bind () = Clock_ns.after (Time_ns.Span.of_ms 50.0) in
+        let%bind r2, w2 = connect () in
+        send_client
+          w2
+          (Protocol.Client_msg.Hello
+             { room = "room-a"
+             ; name = "Alice"
+             ; token = alice_token
+             ; max_seats = None
+             ; as_spectator = None
+             });
+        let%bind paused_after_abandon =
+          wait_for r2 ~f:(function
+            | Protocol.Server_msg.Bots { bots; _ } ->
+              Some (List.exists bots ~f:(fun b -> b.seat = 1 && b.paused))
+            | _ -> None)
+        in
+        printf "auto_paused_on_last_disconnect=%b\n" paused_after_abandon;
+        (* 3. Disconnect again; room-a (only bot local_seat left) is idle & evictable when max_rooms=1 *)
+        Pipe.close w2;
+        Pipe.close_read r2;
+        let%bind () = Clock_ns.after (Time_ns.Span.of_ms 50.0) in
+        let%bind r_bob, w_bob = connect () in
+        send_client
+          w_bob
+          (Protocol.Client_msg.Hello
+             { room = "room-b"
+             ; name = "Bob"
+             ; token = None
+             ; max_seats = Some 2
+             ; as_spectator = None
+             });
+        let%bind evicted_and_joined_room_b =
+          wait_for r_bob ~f:(function
+            | Protocol.Server_msg.Welcome { room; _ } -> Some (String.equal room "room-b")
+            | Protocol.Server_msg.Error _ -> Some false
+            | _ -> None)
+        in
+        printf "bot_only_room_evictable=%b\n" evicted_and_joined_room_b;
+        Pipe.close w_bob;
+        Pipe.close_read r_bob;
+        (* 4. Direct Transport EOF invokes on_stop cleanly *)
+        let incoming_r, incoming_w = Pipe.create () in
+        let stop_called = Ivar.create () in
+        let transport : Bot_seat.Transport.t =
+          { seat = 1
+          ; send_batch = (fun ~batch_id:_ _ -> ())
+          ; incoming = incoming_r
+          ; close = (fun () -> Pipe.close_read incoming_r)
+          }
+        in
+        let%bind eof_bot =
+          Bot_seat.spawn_with_transport
+            ~room_code:"eof-room"
+            ~name:"EofBot"
+            ~persona:Protocol.Bot_persona.Timmy
+            ~engine:Protocol.Bot_engine.Heuristic
+            ~deck_name:"Test"
+            ~deck_primer:""
+            ~commanders:[]
+            ~mainboard:[]
+            ~sparky_config:(Bot_seat.Sparky_config.default ())
+            ~think_delay:Time_ns.Span.zero
+            ~transport
+            ~on_status_change:(fun ~seat:_ ~status:_ ~paused:_ -> ())
+            ~on_stop:(fun ~seat -> Ivar.fill_if_empty stop_called seat)
+            ()
+        in
+        Pipe.close incoming_w;
+        let%bind stopped_seat =
+          match%map Clock_ns.with_timeout (Time_ns.Span.of_sec 2.0) (Ivar.read stop_called) with
+          | `Result s -> s
+          | `Timeout -> failwith "on_stop was not called on pipe EOF"
+        in
+        printf "on_stop_on_eof: seat=%d is_stopped=%b\n" stopped_seat (Bot_seat.is_stopped eof_bot);
+        return ()));
+  [%expect
+    {|
+    auto_paused_on_last_disconnect=true
+    bot_only_room_evictable=true
+    on_stop_on_eof: seat=1 is_stopped=true
+    |}]
+;;
+
+let%expect_test "Bot_seat Pause/Stop during in-flight LLM decision does not clobber status or send stale commands, and failed batch falls back to Pass_priority once" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let forest_card =
+      Card_ref.simple
+        ~type_line:"Basic Land — Forest"
+        ~oracle_text:"({T}: Add {G}.)"
+        ~is_land:true
+        ~is_permanent:true
+        "Forest"
+    in
+    let bolt_card =
+      Card_ref.simple
+        ~type_line:"Creature — Bear"
+        ~mana_cost:"{G}"
+        ~oracle_text:"Haste"
+        ~power:"2"
+        ~toughness:"2"
+        ~cmc:1
+        ~is_land:false
+        ~is_permanent:true
+        "Bear"
+    in
+    let make_hand_obj id card : View.Visible_object.t =
+      { id
+      ; card_id = None
+      ; card = Some card
+      ; owner = 1
+      ; controller = 1
+      ; zone = Zone.Hand 1
+      ; tapped = false
+      ; does_not_untap = false
+      ; face_down = false
+      ; active_face = 0
+      ; flipped = false
+      ; counters = Counter_map.empty
+      ; attached_to = None
+      ; note = ""
+      ; position = Position.origin
+      ; z_index = 0
+      ; hand_index = Some 0
+      ; stack_count = 1
+      ; is_commander = false
+      ; revealed_to_all = false
+      ; revealed_to_seats = []
+      }
+    in
+    let make_view ~hand ~bf : View.t =
+      let p0 : View.Player_view.t =
+        { seat = 0
+        ; name = "Alice"
+        ; life = 40
+        ; commander_damage = []
+        ; counters = Counter_map.empty
+        ; commander_casts = []
+        ; auto_pass = Auto_pass.Off
+        ; mulligan_count = 0
+        ; library_count = 40
+        ; hand_count = 7
+        ; hand = []
+        ; revealed_hand_cards = []
+        ; battlefield = []
+        ; graveyard = []
+        ; exile = []
+        ; command = []
+        }
+      in
+      let p1 : View.Player_view.t =
+        { seat = 1
+        ; name = "TestBot"
+        ; life = 40
+        ; commander_damage = []
+        ; counters = Counter_map.empty
+        ; commander_casts = []
+        ; auto_pass = Auto_pass.Off
+        ; mulligan_count = 0
+        ; library_count = 40
+        ; hand_count = List.length hand
+        ; hand
+        ; revealed_hand_cards = []
+        ; battlefield = bf
+        ; graveyard = []
+        ; exile = []
+        ; command = []
+        }
+      in
+      { viewer = Viewer.Seat 1
+      ; turn_number = 2
+      ; active_player = 1
+      ; step = Step.First_main
+      ; priority = Some 1
+      ; passed_seats = []
+      ; can_reopen_priority = false
+      ; players = [ p0; p1 ]
+      ; stack = []
+      ; arrows = []
+      ; library_view = None
+      ; castable_ids = []
+      ; alerts = []
+      }
+    in
+    (* Part 1: Hold an LLM HTTP connection open so we deterministically pause mid-run_decide *)
+    let req_started = Ivar.create () in
+    let release_http = Ivar.create () in
+    let%bind stub_server =
+      Tcp.Server.create
+        ~on_handler_error:`Ignore
+        Tcp.Where_to_listen.of_port_chosen_by_os
+        (fun _addr _reader writer ->
+          Ivar.fill_if_empty req_started ();
+          let%bind () = Ivar.read release_http in
+          Writer.close writer)
+    in
+    let%bind () =
+      Monitor.protect
+        ~finally:(fun () -> Tcp.Server.close stub_server)
+        (fun () ->
+          let stub_port = Tcp.Server.listening_on stub_server in
+          let incoming_r, incoming_w = Pipe.create () in
+          let sent_batches = ref [] in
+          let transport : Bot_seat.Transport.t =
+            { seat = 1
+            ; send_batch =
+                (fun ~batch_id cmds ->
+                  sent_batches := !sent_batches @ [ cmds ];
+                  Pipe.write_without_pushback
+                    incoming_w
+                    (Bot_seat.Transport.Batch_acked { batch_id; any_failed = false }))
+            ; incoming = incoming_r
+            ; close = (fun () -> Pipe.close_read incoming_r)
+            }
+          in
+          let%bind bot =
+            Bot_seat.spawn_with_transport
+              ~room_code:"inflight-test"
+              ~name:"SparkyTest"
+              ~persona:Protocol.Bot_persona.Timmy
+              ~engine:Protocol.Bot_engine.Sparky_llm
+              ~deck_name:"Test"
+              ~deck_primer:""
+              ~commanders:[]
+              ~mainboard:[ forest_card ]
+              ~sparky_config:
+                (Bot_seat.Sparky_config.default
+                   ~host:"127.0.0.1"
+                   ~port:stub_port
+                   ~http_timeout:(Time_ns.Span.of_sec 5.0)
+                   ())
+              ~think_delay:Time_ns.Span.zero
+              ~transport
+              ~on_status_change:(fun ~seat:_ ~status:_ ~paused:_ -> ())
+              ()
+          in
+          let bf_forest =
+            { (make_bf_obj ~id:1 ~name:"Forest" ~type_line:"Basic Land — Forest" ~is_land:true ()) with
+              owner = 1
+            ; controller = 1
+            ; zone = Zone.Battlefield 1
+            }
+          in
+          (* Hand has both Forest and castable Bear so choices.length > 2 -> invokes run_decide (Sparky) *)
+          let view =
+            make_view
+              ~hand:[ make_hand_obj 2 forest_card; make_hand_obj 3 bolt_card ]
+              ~bf:[ bf_forest ]
+          in
+          Pipe.write_without_pushback
+            incoming_w
+            (Bot_seat.Transport.View_update
+               { version = 10; view; log = []; log_reset = true; events = [] });
+          let%bind () =
+            match%map Clock_ns.with_timeout (Time_ns.Span.of_sec 3.0) (Ivar.read req_started) with
+            | `Result () -> ()
+            | `Timeout -> failwith "bot did not start in-flight Sparky decision"
+          in
+          let batches_before_pause = List.length !sent_batches in
+          Bot_seat.pause bot;
+          Ivar.fill_if_empty release_http ();
+          let%bind () = Clock_ns.after (Time_ns.Span.of_ms 80.0) in
+          let info_after = Bot_seat.info bot in
+          let batches_after_pause = List.length !sent_batches in
+          printf
+            "inflight_pause: paused=%b status=%S no_stale_cmds=%b\n"
+            info_after.paused
+            info_after.status
+            (batches_before_pause = batches_after_pause);
+          Bot_seat.stop bot;
+          Pipe.close incoming_w;
+          return ())
+    in
+    (* Part 1b: Stop during an in-flight LLM decision does not clobber status or send stale commands *)
+    let req_started_stop = Ivar.create () in
+    let release_http_stop = Ivar.create () in
+    let%bind stub_server_stop =
+      Tcp.Server.create
+        ~on_handler_error:`Ignore
+        Tcp.Where_to_listen.of_port_chosen_by_os
+        (fun _addr _reader writer ->
+          Ivar.fill_if_empty req_started_stop ();
+          let%bind () = Ivar.read release_http_stop in
+          Writer.close writer)
+    in
+    let%bind () =
+      Monitor.protect
+        ~finally:(fun () -> Tcp.Server.close stub_server_stop)
+        (fun () ->
+          let stub_port = Tcp.Server.listening_on stub_server_stop in
+          let incoming_r, incoming_w = Pipe.create () in
+          let sent_batches = ref [] in
+          let on_stop_count = ref 0 in
+          let transport : Bot_seat.Transport.t =
+            { seat = 1
+            ; send_batch =
+                (fun ~batch_id cmds ->
+                  sent_batches := !sent_batches @ [ cmds ];
+                  Pipe.write_without_pushback
+                    incoming_w
+                    (Bot_seat.Transport.Batch_acked { batch_id; any_failed = false }))
+            ; incoming = incoming_r
+            ; close = (fun () -> Pipe.close_read incoming_r)
+            }
+          in
+          let%bind bot =
+            Bot_seat.spawn_with_transport
+              ~room_code:"inflight-stop-test"
+              ~name:"SparkyStop"
+              ~persona:Protocol.Bot_persona.Timmy
+              ~engine:Protocol.Bot_engine.Sparky_llm
+              ~deck_name:"Test"
+              ~deck_primer:""
+              ~commanders:[]
+              ~mainboard:[ forest_card ]
+              ~sparky_config:
+                (Bot_seat.Sparky_config.default
+                   ~host:"127.0.0.1"
+                   ~port:stub_port
+                   ~http_timeout:(Time_ns.Span.of_sec 5.0)
+                   ())
+              ~think_delay:Time_ns.Span.zero
+              ~transport
+              ~on_status_change:(fun ~seat:_ ~status:_ ~paused:_ -> ())
+              ~on_stop:(fun ~seat:_ -> incr on_stop_count)
+              ()
+          in
+          let bf_forest =
+            { (make_bf_obj ~id:1 ~name:"Forest" ~type_line:"Basic Land — Forest" ~is_land:true ()) with
+              owner = 1
+            ; controller = 1
+            ; zone = Zone.Battlefield 1
+            }
+          in
+          let view =
+            make_view
+              ~hand:[ make_hand_obj 2 forest_card; make_hand_obj 3 bolt_card ]
+              ~bf:[ bf_forest ]
+          in
+          Pipe.write_without_pushback
+            incoming_w
+            (Bot_seat.Transport.View_update
+               { version = 10; view; log = []; log_reset = true; events = [] });
+          let%bind () =
+            match%map
+              Clock_ns.with_timeout (Time_ns.Span.of_sec 3.0) (Ivar.read req_started_stop)
+            with
+            | `Result () -> ()
+            | `Timeout -> failwith "bot did not start in-flight Sparky decision for stop test"
+          in
+          let batches_before_stop = List.length !sent_batches in
+          Bot_seat.stop bot;
+          Ivar.fill_if_empty release_http_stop ();
+          let%bind () = Clock_ns.after (Time_ns.Span.of_ms 80.0) in
+          let info_after = Bot_seat.info bot in
+          printf
+            "inflight_stop: stopped=%b status=%S on_stop_count=%d no_stale_cmds=%b\n"
+            (Bot_seat.is_stopped bot)
+            info_after.status
+            !on_stop_count
+            (batches_before_stop = List.length !sent_batches);
+          Pipe.close incoming_w;
+          return ())
+    in
+    (* Part 2: Command batch fails while bot still holds priority at same version -> falls back
+       to Pass_priority exactly ONCE instead of deadlocking or spinning. *)
+    let incoming_r2, incoming_w2 = Pipe.create () in
+    let recorded_cmds = ref [] in
+    let got_fallback_pass = Ivar.create () in
+    let transport2 : Bot_seat.Transport.t =
+      { seat = 1
+      ; send_batch =
+          (fun ~batch_id cmds ->
+            recorded_cmds := !recorded_cmds @ cmds;
+            let is_load =
+              List.exists cmds ~f:(function
+                | Quadrille_table.Command.Load_deck _ -> true
+                | _ -> false)
+            in
+            let is_pass =
+              List.exists cmds ~f:(function
+                | Quadrille_table.Command.Pass_priority -> true
+                | _ -> false)
+            in
+            if is_pass then Ivar.fill_if_empty got_fallback_pass ();
+            (* Fail all non-Load_deck commands without advancing version *)
+            Pipe.write_without_pushback
+              incoming_w2
+              (Bot_seat.Transport.Batch_acked { batch_id; any_failed = not is_load }))
+      ; incoming = incoming_r2
+      ; close = (fun () -> Pipe.close_read incoming_r2)
+      }
+    in
+    let%bind bot2 =
+      Bot_seat.spawn_with_transport
+        ~room_code:"fail-fallback"
+        ~name:"FallbackBot"
+        ~persona:Protocol.Bot_persona.Timmy
+        ~engine:Protocol.Bot_engine.Heuristic
+        ~deck_name:"Test"
+        ~deck_primer:""
+        ~commanders:[]
+        ~mainboard:[ forest_card ]
+        ~sparky_config:(Bot_seat.Sparky_config.default ())
+        ~think_delay:Time_ns.Span.zero
+        ~transport:transport2
+        ~on_status_change:(fun ~seat:_ ~status:_ ~paused:_ -> ())
+        ()
+    in
+    let view2 = make_view ~hand:[ make_hand_obj 2 forest_card ] ~bf:[] in
+    Pipe.write_without_pushback
+      incoming_w2
+      (Bot_seat.Transport.View_update
+         { version = 10; view = view2; log = []; log_reset = true; events = [] });
+    let%bind () =
+      match%map Clock_ns.with_timeout (Time_ns.Span.of_sec 3.0) (Ivar.read got_fallback_pass) with
+      | `Result () -> ()
+      | `Timeout -> failwith "bot deadlocked instead of falling back to Pass_priority"
+    in
+    let%bind () = Clock_ns.after (Time_ns.Span.of_ms 50.0) in
+    let pass_count =
+      List.count !recorded_cmds ~f:(function
+        | Quadrille_table.Command.Pass_priority -> true
+        | _ -> false)
+    in
+    let cmd_descs =
+      List.map !recorded_cmds ~f:Quadrille_table.Command.short_description
+      |> String.concat ~sep:" | "
+    in
+    printf "failed_batch_fallback: pass_count=%d cmds=%s\n" pass_count cmd_descs;
+    Bot_seat.stop bot2;
+    Pipe.close incoming_w2;
+    return ());
+  [%expect
+    {|
+    inflight_pause: paused=true status="Paused" no_stale_cmds=true
+    inflight_stop: stopped=true status="Removed" on_stop_count=1 no_stale_cmds=true
+    failed_batch_fallback: pass_count=1 cmds=load deck | move card | pass priority
     |}]
 ;;
