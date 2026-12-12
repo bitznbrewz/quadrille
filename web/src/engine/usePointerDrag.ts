@@ -133,6 +133,8 @@ export function startCardPointerGesture(params: StartCardDragParams): void {
     window.removeEventListener('pointermove', onMove);
     window.removeEventListener('pointerup', onUp);
     window.removeEventListener('pointercancel', onCancel);
+    window.removeEventListener('blur', onCancel);
+    window.removeEventListener('keydown', onKeyDown);
     try {
       if (targetEl.hasPointerCapture(pointerId)) {
         targetEl.releasePointerCapture(pointerId);
@@ -298,19 +300,39 @@ export function startCardPointerGesture(params: StartCardDragParams): void {
         } else {
           const seq = sendCommand(cmd.movePosition(obj.id, targetPos));
           tableStore.setOptimisticPositions([[obj.id, targetPos]], seq);
-          sendCommand(cmd.bringToFront(obj.id));
         }
         sfx.drop();
       } else {
         // Moving from Hand / Command / another player's Battlefield onto this Battlefield
-        if (sourceKind === 'hand' && !card?.is_land && ev.shiftKey) {
-          // Shift-drop from hand puts face down
-          sendCommand(cmd.moveObject(obj.id, ['Battlefield', { seat: targetSeat, position: targetPos }], true));
-        } else {
+        const faceDownArg =
+          sourceKind === 'battlefield'
+            ? null
+            : sourceKind === 'hand' && !card?.is_land && ev.shiftKey
+              ? true
+              : false;
+        const anchorStart = initialPositions[obj.id] ?? targetPos;
+        const deltaX = targetPos.x - anchorStart.x;
+        const deltaY = targetPos.y - anchorStart.y;
+        for (const id of objectIds) {
+          const destPos: Position =
+            sourceKind === 'battlefield' && objectIds.length > 1 && initialPositions[id]
+              ? {
+                  x:
+                    Math.round(
+                      Math.max(0, Math.min(BOARD_LOGICAL_COLS - 0.85, initialPositions[id].x + deltaX)) * 100,
+                    ) / 100,
+                  y:
+                    Math.round(
+                      Math.max(0, Math.min(BOARD_LOGICAL_ROWS - 0.85, initialPositions[id].y + deltaY)) * 100,
+                    ) / 100,
+                }
+              : targetPos;
           const seq = sendCommand(
-            cmd.moveObject(obj.id, ['Battlefield', { seat: targetSeat, position: targetPos }], false),
+            cmd.moveObject(id, ['Battlefield', { seat: targetSeat, position: destPos }], faceDownArg),
           );
-          tableStore.setOptimisticPositions([[obj.id, targetPos]], seq);
+          if (faceDownArg !== true) {
+            tableStore.setOptimisticPositions([[id, destPos]], seq);
+          }
         }
         sfx.drop();
       }
@@ -340,10 +362,21 @@ export function startCardPointerGesture(params: StartCardDragParams): void {
 
   const onCancel = () => {
     cleanup();
-    tableStore.setDrag(null);
+    if (dragging) {
+      dragging = false;
+      tableStore.setDrag(null);
+    }
+  };
+
+  const onKeyDown = (ev: KeyboardEvent) => {
+    if (ev.key === 'Escape') {
+      onCancel();
+    }
   };
 
   window.addEventListener('pointermove', onMove);
   window.addEventListener('pointerup', onUp);
   window.addEventListener('pointercancel', onCancel);
+  window.addEventListener('blur', onCancel);
+  window.addEventListener('keydown', onKeyDown);
 }

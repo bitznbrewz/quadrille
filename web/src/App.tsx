@@ -50,8 +50,17 @@ function getQueryParams(): { room: string; stress: string | null } {
   };
 }
 
+function sanitizeRoomCode(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '')
+    .slice(0, 48);
+  return cleaned || 'lobby';
+}
+
 function tokenStorageKey(room: string): string {
-  return `quadrille-table:token:${room.toLowerCase()}`;
+  return `quadrille-table:token:${sanitizeRoomCode(room)}`;
 }
 
 const ChatLogPanel: React.FC<{
@@ -236,7 +245,9 @@ export const App: React.FC = () => {
       stressCtrlRef.current = null;
       tableStore.setStressMode(false);
 
-      const cleanRoom = roomCode.trim().toLowerCase() || randomRoomCode();
+      const cleanRoom = roomCode.trim()
+        ? sanitizeRoomCode(roomCode)
+        : sanitizeRoomCode(randomRoomCode());
       const cleanName = displayName.trim() || 'Player';
       localStorage.setItem('quadrille-table:name', cleanName);
 
@@ -254,6 +265,7 @@ export const App: React.FC = () => {
 
         ws.onopen = () => {
           setConnected(true);
+          tableStore.clearAllOptimistic();
           const storedToken = localStorage.getItem(tokenStorageKey(cleanRoom)) ?? undefined;
           const hello: ClientMsg = [
             'Hello',
@@ -302,6 +314,9 @@ export const App: React.FC = () => {
               });
               showToast(`Imported ${msg[1].imported_cards} cards.`);
             } else if (msg[0] === 'Error') {
+              if (msg[1].seq !== null && msg[1].seq !== undefined) {
+                tableStore.clearOptimisticUpToSeq(msg[1].seq);
+              }
               setImportStatus((prev) => (prev.loading ? { ...prev, loading: false } : prev));
               showToast(`Server: ${msg[1].message}`);
             }
@@ -335,10 +350,11 @@ export const App: React.FC = () => {
     if (query.stress === '6p' || query.stress === '1' || query.stress === 'true') {
       startStressMode();
     } else if (query.room) {
-      const savedToken = localStorage.getItem(tokenStorageKey(query.room));
+      const cleanQueryRoom = sanitizeRoomCode(query.room);
+      const savedToken = localStorage.getItem(tokenStorageKey(cleanQueryRoom));
       const savedName = localStorage.getItem('quadrille-table:name');
       if (savedToken && savedName) {
-        connectToRoom(query.room, savedName, 4, false);
+        connectToRoom(cleanQueryRoom, savedName, 4, false);
       }
     }
     return () => {
@@ -846,7 +862,7 @@ export const App: React.FC = () => {
       </div>
 
       {/* Single lightweight <canvas> VFX overlay (luminous targeting beams + particles, sleeps at idle) */}
-      {view && <VfxCanvas arrows={view.arrows} version={version} />}
+      {view && <VfxCanvas arrows={view.arrows} version={version} focusKey={ui.focusedOpponentSeat} />}
 
       {/* Isolated 2.5D velocity-tilted drag ghost & hover zoom */}
       <DragGhost />

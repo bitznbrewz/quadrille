@@ -55,6 +55,69 @@ let update_state t new_state =
   }
 ;;
 
+let splice_player_into_state (st : State.t) (player : Player.t) : State.t =
+  if List.exists st.players ~f:(fun p -> p.seat = player.seat)
+  then st
+  else (
+    let players =
+      (st.players @ [ player ])
+      |> List.sort ~compare:(fun a b -> Int.compare a.seat b.seat)
+    in
+    let priority =
+      if Option.is_none st.priority && player.seat = 0 then Some 0 else st.priority
+    in
+    { st with players; priority })
+;;
+
+let rename_player_in_state (st : State.t) ~seat ~name : State.t =
+  match State.rename_player st ~seat ~name with
+  | Ok st' -> st'
+  | Error _ -> st
+;;
+
+let add_player t ~name =
+  match State.add_player t.current ~name with
+  | Error _ as err -> err
+  | Ok (st', seat) ->
+    let new_player = State.find_player st' seat |> Option.value_exn in
+    let undo_stack =
+      List.map t.undo_stack ~f:(fun frame ->
+        { frame with
+          previous_state = splice_player_into_state frame.previous_state new_player
+        })
+    in
+    let t' =
+      { t with
+        current = st'
+      ; undo_stack
+      ; version = t.version + 1
+      ; next_log_id = Int.max t.next_log_id st'.next_log_id
+      }
+    in
+    Ok (t', seat)
+;;
+
+let rename_player t ~seat ~name =
+  match State.rename_player t.current ~seat ~name with
+  | Error _ as err -> err
+  | Ok st' ->
+    let undo_stack =
+      List.map t.undo_stack ~f:(fun frame ->
+        { frame with
+          previous_state = rename_player_in_state frame.previous_state ~seat ~name
+        })
+    in
+    let t' =
+      { t with
+        current = st'
+      ; undo_stack
+      ; version = t.version + 1
+      ; next_log_id = Int.max t.next_log_id st'.next_log_id
+      }
+    in
+    Ok t'
+;;
+
 let player_name (state : State.t) seat =
   match State.find_player state seat with
   | Some p -> p.name

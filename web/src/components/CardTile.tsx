@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useId, useRef } from 'react';
 import {
   CardRef,
   VisibleObject,
@@ -27,9 +27,11 @@ export interface CardTileProps {
   arrowAnchorId?: string;
   enableSpringTap?: boolean;
   onPointerDown?: (e: React.PointerEvent) => void;
+  onPointerDownObj?: (e: React.PointerEvent, obj: VisibleObject, card: CardRef | null) => void;
   onClick?: (e: React.MouseEvent) => void;
   onDoubleClick?: (e: React.MouseEvent) => void;
   onContextMenu?: (e: React.MouseEvent) => void;
+  onContextMenuObj?: (e: React.MouseEvent, obj: VisibleObject) => void;
 }
 
 function getFrameToneClass(card: CardRef | null): string {
@@ -61,10 +63,13 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
     arrowAnchorId,
     enableSpringTap = true,
     onPointerDown,
+    onPointerDownObj,
     onClick,
     onDoubleClick,
     onContextMenu,
+    onContextMenuObj,
   }) => {
+    const uid = useId();
     const tileRef = useRef<HTMLDivElement | null>(null);
     const hasMountedRef = useRef(false);
 
@@ -87,7 +92,7 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
       if (!enableSpringTap || !obj) return;
       const el = tileRef.current;
       if (!el) return;
-      const key = `tile:${obj.id}`;
+      const key = `tile:${obj.id}:${uid}`;
       if (!hasMountedRef.current) {
         hasMountedRef.current = true;
         springEngine.attach(key, el, { rot: targetRot, scale: targetScale }, { stiffness: 360, damping: 22 });
@@ -95,16 +100,16 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
         springEngine.attach(key, el);
         springEngine.setTarget(key, { rot: targetRot, scale: targetScale }, { stiffness: 360, damping: 22 });
       }
-    }, [enableSpringTap, obj?.id, targetRot, targetScale]);
+    }, [enableSpringTap, obj?.id, uid, targetRot, targetScale]);
 
     useEffect(() => {
       if (!enableSpringTap || !obj) return;
-      const key = `tile:${obj.id}`;
+      const key = `tile:${obj.id}:${uid}`;
       const el = tileRef.current;
       return () => {
         springEngine.detach(key, el);
       };
-    }, [enableSpringTap, obj?.id]);
+    }, [enableSpringTap, obj?.id, uid]);
 
     const effectiveStackCount = stackCount ?? obj?.stack_count ?? 1;
     const counterEntries = obj ? Object.entries(obj.counters) : [];
@@ -141,16 +146,24 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
       }
     };
 
+    const handlePointerDown =
+      onPointerDown ??
+      (onPointerDownObj && obj ? (e: React.PointerEvent) => onPointerDownObj(e, obj, card) : undefined);
+
+    const handleContextMenu =
+      onContextMenu ??
+      (onContextMenuObj && obj ? (e: React.MouseEvent) => onContextMenuObj(e, obj) : undefined);
+
     return (
       <div
         ref={tileRef}
         className={classes.join(' ')}
         data-arrow-anchor={arrowAnchorId}
         data-object-id={obj?.id}
-        onPointerDown={onPointerDown}
+        onPointerDown={handlePointerDown}
         onClick={onClick}
         onDoubleClick={onDoubleClick}
-        onContextMenu={onContextMenu}
+        onContextMenu={handleContextMenu}
         onPointerEnter={handlePointerEnter}
         onPointerLeave={handlePointerLeave}
         title={faceDown && !card ? 'Face-down card' : face?.name ?? card?.name}

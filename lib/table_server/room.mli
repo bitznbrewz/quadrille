@@ -37,6 +37,7 @@ module Manager : sig
   val create
     :  ?max_rooms:int
     -> ?snapshot_interval:int
+    -> ?debounce_snapshot_delay:Time_ns.Span.t
     -> data_dir:string
     -> scryfall:Scryfall.t
     -> unit

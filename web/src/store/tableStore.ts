@@ -58,7 +58,26 @@ export interface DragSession {
   faceDown: boolean;
 }
 
-type Channel = 'view' | 'log' | 'hover' | 'selection' | 'optimistic' | 'drag' | 'popups' | 'ui';
+export interface DragMeta {
+  sourceKind: 'battlefield' | 'hand' | 'command';
+  sourceSeat: Seat;
+  primaryObjectId: number;
+  objectIds: readonly number[];
+  objectIdSet: ReadonlySet<number>;
+  activeDropZone: string | null;
+  handReorderIndex: number | null;
+}
+
+type Channel =
+  | 'view'
+  | 'log'
+  | 'hover'
+  | 'selection'
+  | 'optimistic'
+  | 'dragPos'
+  | 'dragMeta'
+  | 'popups'
+  | 'ui';
 type EventListener = (events: TableEvent[], view: TableView | null, mySeat: Seat | null) => void;
 
 const EMPTY_SET: ReadonlySet<number> = new Set();
@@ -78,6 +97,7 @@ class TableStore {
   private _selectedIds = new Set<number>();
   private _optimistic = new Map<number, OptimisticPosEntry>();
   private _drag: DragSession | null = null;
+  private _dragMeta: DragMeta | null = null;
   private _lifePopups: LifePopup[] = [];
   private _nextPopupId = 1;
 
@@ -126,7 +146,8 @@ class TableStore {
     hover: new Set(),
     selection: new Set(),
     optimistic: new Set(),
-    drag: new Set(),
+    dragPos: new Set(),
+    dragMeta: new Set(),
     popups: new Set(),
     ui: new Set(),
   };
@@ -158,6 +179,7 @@ class TableStore {
   getSelectedIds = () => this._selectedSnap;
   getOptimisticMap = () => this._optimisticSnap;
   getDrag = () => this._drag;
+  getDragMeta = () => this._dragMeta;
   getLifePopups = () => this._lifePopups;
   getUiSnap = () => this._uiSnap;
 
@@ -196,6 +218,7 @@ class TableStore {
     this._optimistic = new Map();
     this._optimisticSnap = new Map();
     this._drag = null;
+    this._dragMeta = null;
     this._lifePopups = [];
     this._focusedOpponentSeat = null;
     this._viewSnap = {
@@ -214,7 +237,8 @@ class TableStore {
     this.emit('hover');
     this.emit('selection');
     this.emit('optimistic');
-    this.emit('drag');
+    this.emit('dragPos');
+    this.emit('dragMeta');
     this.emit('popups');
     this.emit('ui');
   }
@@ -229,19 +253,25 @@ class TableStore {
     }
     const prevPriority = prevView?.priority ?? null;
 
-    // 1. Update card catalog
-    if (payload.catalog_reset) {
-      this._cardCatalog = new Map();
-    }
+    // 1. Update card catalog (clone Map on change so useSyncExternalStore snapshots stay immutable)
+    let nextCatalog = payload.catalog_reset ? new Map<number, CardRef>() : this._cardCatalog;
+    let catalogCloned = Boolean(payload.catalog_reset);
+    const setCatalogEntry = (id: number, card: CardRef) => {
+      if (!catalogCloned) {
+        nextCatalog = new Map(this._cardCatalog);
+        catalogCloned = true;
+      }
+      nextCatalog.set(id, card);
+    };
     if (payload.card_catalog && payload.card_catalog.length > 0) {
       for (const entry of payload.card_catalog) {
-        this._cardCatalog.set(entry.card_id, entry.card);
+        setCatalogEntry(entry.card_id, entry.card);
       }
     }
     // Also index any inline cards with card_id so catalog stays warm
     const indexObj = (o: VisibleObject) => {
       if (o.card && o.card_id !== undefined && o.card_id !== null) {
-        this._cardCatalog.set(o.card_id, o.card);
+        setCatalogEntry(o.card_id, o.card);
       }
     };
     for (const p of payload.view.players) {
@@ -253,9 +283,10 @@ class TableStore {
     }
     for (const st of payload.view.stack) {
       if (st.card && st.card_id !== undefined && st.card_id !== null) {
-        this._cardCatalog.set(st.card_id, st.card);
+        setCatalogEntry(st.card_id, st.card);
       }
     }
+    this._cardCatalog = nextCatalog;
 
     // 2. Update core view snapshot
     this._version = payload.version;
@@ -272,29 +303,34 @@ class TableStore {
       catalog: this._cardCatalog,
     };
 
-    // 3. Clear optimistic positions ONLY when ack_seq >= entry.seq
-    //    (or if ack_seq is omitted by an older backend, after a grace period or when no drag active)
+    // 3. Clear optimistic positions on catalog_reset (reconnect/initial sync) or when ack_seq >= entry.seq
     if (this._optimistic.size > 0) {
-      const ack = payload.ack_seq;
-      const now = performance.now();
-      let changed = false;
-      const nextOpt = new Map(this._optimistic);
-      for (const [oid, entry] of nextOpt.entries()) {
-        if (ack !== undefined && ack !== null) {
-          if (ack >= entry.seq) {
+      if (payload.catalog_reset) {
+        this._optimistic = new Map();
+        this._optimisticSnap = new Map();
+        this.emit('optimistic');
+      } else {
+        const ack = payload.ack_seq;
+        const now = performance.now();
+        let changed = false;
+        const nextOpt = new Map(this._optimistic);
+        for (const [oid, entry] of nextOpt.entries()) {
+          if (ack !== undefined && ack !== null) {
+            if (ack >= entry.seq) {
+              nextOpt.delete(oid);
+              changed = true;
+            }
+          } else if (now - entry.createdAt > 1800) {
+            // Legacy server fallback without ack_seq
             nextOpt.delete(oid);
             changed = true;
           }
-        } else if (now - entry.createdAt > 1800) {
-          // Legacy server fallback without ack_seq
-          nextOpt.delete(oid);
-          changed = true;
         }
-      }
-      if (changed) {
-        this._optimistic = nextOpt;
-        this._optimisticSnap = new Map(nextOpt);
-        this.emit('optimistic');
+        if (changed) {
+          this._optimistic = nextOpt;
+          this._optimisticSnap = new Map(nextOpt);
+          this.emit('optimistic');
+        }
       }
     }
 
@@ -468,16 +504,65 @@ class TableStore {
     this.emit('optimistic');
   }
 
-  // ---- Pointer Drag Session ----
+  clearOptimisticUpToSeq(seq: number): void {
+    if (this._optimistic.size === 0) return;
+    let changed = false;
+    const next = new Map(this._optimistic);
+    for (const [oid, entry] of next.entries()) {
+      if (entry.seq <= seq) {
+        next.delete(oid);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this._optimistic = next;
+      this._optimisticSnap = new Map(next);
+      this.emit('optimistic');
+    }
+  }
+
+  clearAllOptimistic(): void {
+    if (this._optimistic.size === 0) return;
+    this._optimistic = new Map();
+    this._optimisticSnap = new Map();
+    this.emit('optimistic');
+  }
+
+  // ---- Pointer Drag Session (split into high-freq dragPos & low-freq dragMeta) ----
   setDrag(session: DragSession | null): void {
     this._drag = session;
-    this.emit('drag');
+    this._dragMeta = session
+      ? {
+          sourceKind: session.sourceKind,
+          sourceSeat: session.sourceSeat,
+          primaryObjectId: session.primaryObjectId,
+          objectIds: session.objectIds,
+          objectIdSet: new Set(session.objectIds),
+          activeDropZone: session.activeDropZone,
+          handReorderIndex: session.handReorderIndex,
+        }
+      : null;
+    this.emit('dragPos');
+    this.emit('dragMeta');
   }
 
   updateDrag(patch: Partial<DragSession>): void {
     if (!this._drag) return;
+    const prevZone = this._drag.activeDropZone;
+    const prevReorder = this._drag.handReorderIndex;
     this._drag = { ...this._drag, ...patch };
-    this.emit('drag');
+    this.emit('dragPos');
+    if (
+      this._dragMeta &&
+      (this._drag.activeDropZone !== prevZone || this._drag.handReorderIndex !== prevReorder)
+    ) {
+      this._dragMeta = {
+        ...this._dragMeta,
+        activeDropZone: this._drag.activeDropZone,
+        handReorderIndex: this._drag.handReorderIndex,
+      };
+      this.emit('dragMeta');
+    }
   }
 
   // ---- Floating Life Popups ----
@@ -576,8 +661,15 @@ export function useOptimisticPositions() {
 
 export function useDragSession() {
   return useSyncExternalStore(
-    (cb) => tableStore.subscribe('drag', cb),
+    (cb) => tableStore.subscribe('dragPos', cb),
     tableStore.getDrag,
+  );
+}
+
+export function useDragMeta() {
+  return useSyncExternalStore(
+    (cb) => tableStore.subscribe('dragMeta', cb),
+    tableStore.getDragMeta,
   );
 }
 

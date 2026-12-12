@@ -977,3 +977,368 @@ let%expect_test "exact JSON wire format shapes for frontend cross-check" =
     Client_cmd: ["Command",{"seq":1,"command":["Declare_attackers",{"attacker_ids":[1,2],"target_seat":1}]}]
     |}]
 ;;
+
+let%expect_test "regression H2: per-client card_id catalogs are strictly independent across seats (zero cross-seat oracle)" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_table_h2_" "" in
+    let%bind server =
+      Quadrille_table_server.start
+        ~port:0
+        ~static_dir:"/nonexistent_static"
+        ~data_dir
+        ()
+    in
+    let port = Quadrille_table_server.listening_port server in
+    let ws_uri = Uri.of_string (sprintf "http://127.0.0.1:%d/ws" port) in
+    let send_client w (m : Protocol.Client_msg.t) =
+      Pipe.write_without_pushback w (Protocol.encode_client_msg m)
+    in
+    let read_server r =
+      match%map Pipe.read r with
+      | `Eof -> failwith "unexpected EOF"
+      | `Ok raw -> Protocol.decode_server_msg raw |> Or_error.ok_exn
+    in
+    let rec wait_view r (cs : client_state) ~pred =
+      match%bind read_server r with
+      | Protocol.Server_msg.View
+          { ack_seq; catalog_reset; card_catalog; log_reset; log; events; view; _ } ->
+        apply_view_update
+          cs
+          ~catalog_reset
+          ~card_catalog
+          ~log_reset
+          ~log
+          ~events
+          ~ack_seq;
+        if pred view then return view else wait_view r cs ~pred
+      | Protocol.Server_msg.Error { message; _ } ->
+        failwithf "unexpected error: %s" message ()
+      | _ -> wait_view r cs ~pred
+    in
+    Monitor.protect
+      ~finally:(fun () -> Quadrille_table_server.close server)
+      (fun () ->
+        let%bind _, ws0 = Cohttp_async_websocket.Client.create ~opcode:`Text ws_uri >>| Or_error.ok_exn in
+        let%bind _, ws1 = Cohttp_async_websocket.Client.create ~opcode:`Text ws_uri >>| Or_error.ok_exn in
+        let r0, w0 = Websocket.pipes ws0 in
+        let r1, w1 = Websocket.pipes ws1 in
+        let cs0 = create_client_state () in
+        let cs1 = create_client_state () in
+        send_client w0 (Protocol.Client_msg.Hello { room = "iso-cat"; name = "Alice"; token = None; max_seats = Some 2; as_spectator = None });
+        let%bind _ = wait_view r0 cs0 ~pred:(fun v -> List.length v.players = 1) in
+        send_client w1 (Protocol.Client_msg.Hello { room = "iso-cat"; name = "Bob"; token = None; max_seats = None; as_spectator = None });
+        let%bind _ = wait_view r1 cs1 ~pred:(fun v -> List.length v.players = 2) in
+        (* Both load decks with an IDENTICAL card ("Sol Ring") and unique secret cards *)
+        let sol = Card_ref.simple ~type_line:"Artifact" "Sol Ring" in
+        let alice_secret = Card_ref.simple ~type_line:"Instant" "Alice Secret" in
+        let bob_secret = Card_ref.simple ~type_line:"Instant" "Bob Secret" in
+        send_client
+          w0
+          (Protocol.Client_msg.Command
+             { seq = 1
+             ; command =
+                 Quadrille_table.Command.Load_deck
+                   { commanders = []; mainboard = [ alice_secret; sol ]; shuffle_and_draw_opening = false }
+             });
+        send_client
+          w1
+          (Protocol.Client_msg.Command
+             { seq = 1
+             ; command =
+                 Quadrille_table.Command.Load_deck
+                   { commanders = []; mainboard = [ bob_secret; sol ]; shuffle_and_draw_opening = false }
+             });
+        let%bind _ = wait_view r0 cs0 ~pred:(fun v -> (List.nth_exn v.players 1).library_count = 2) in
+        (* Alice draws BOTH cards first (interning 1, 2 in Alice's catalog) *)
+        send_client w0 (Protocol.Client_msg.Command { seq = 2; command = Quadrille_table.Command.Draw { seat = 0; count = 2 } });
+        let%bind v0 = wait_view r0 cs0 ~pred:(fun v -> List.length (List.nth_exn v.players 0).hand = 2) in
+        (* Bob now draws BOTH cards (including identical "Sol Ring") *)
+        send_client w1 (Protocol.Client_msg.Command { seq = 2; command = Quadrille_table.Command.Draw { seat = 1; count = 2 } });
+        let%bind v1 = wait_view r1 cs1 ~pred:(fun v -> List.length (List.nth_exn v.players 1).hand = 2) in
+        let alice_ids =
+          (List.nth_exn v0.players 0).hand
+          |> List.filter_map ~f:(fun o -> o.card_id)
+          |> List.sort ~compare:Int.compare
+        in
+        let bob_ids =
+          (List.nth_exn v1.players 1).hand
+          |> List.filter_map ~f:(fun o -> o.card_id)
+          |> List.sort ~compare:Int.compare
+        in
+        let alice_cat_keys = Hashtbl.keys cs0.catalog |> List.sort ~compare:Int.compare in
+        let bob_cat_keys = Hashtbl.keys cs1.catalog |> List.sort ~compare:Int.compare in
+        printf
+          "alice_ids=%s bob_ids=%s alice_cat=%s bob_cat=%s\n"
+          (List.map alice_ids ~f:Int.to_string |> String.concat ~sep:",")
+          (List.map bob_ids ~f:Int.to_string |> String.concat ~sep:",")
+          (List.map alice_cat_keys ~f:Int.to_string |> String.concat ~sep:",")
+          (List.map bob_cat_keys ~f:Int.to_string |> String.concat ~sep:",");
+        Pipe.close w0;
+        Pipe.close w1;
+        return ()));
+  [%expect {| alice_ids=1,2 bob_ids=1,2 alice_cat=1,2 bob_cat=1,2 |}]
+;;
+
+let%expect_test "regression H3: Undo after snapshot compaction + subsequent command reloads identically from disk" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_table_h3_" "" in
+    let scryfall = Scryfall.create ~cache_dir:(Filename.concat data_dir "cache") () in
+    let mgr1 = Room.Manager.create ~snapshot_interval:4 ~data_dir ~scryfall () in
+    let%bind bot1 =
+      Room.Manager.attach_local_seat mgr1 ~room:"undo-snap" ~name:"Alice" ~max_seats:2 ()
+      >>| Or_error.ok_exn
+    in
+    let tok = Room.Local_seat.token bot1 in
+    let latest = ref None in
+    let reader_done =
+      Pipe.iter (Room.Local_seat.updates bot1) ~f:(fun u ->
+        latest := Some u;
+        return ())
+    in
+    (* 5 commands -> triggers snapshot compaction at interval=4 (life: 40 -> 35) *)
+    let%bind () =
+      Deferred.List.iter (List.init 5 ~f:Fn.id) ~how:`Sequential ~f:(fun _ ->
+        Room.Local_seat.send_command bot1 (Quadrille_table.Command.Adjust_life { seat = 0; delta = -1 })
+        >>| Or_error.ok_exn)
+    in
+    (* Undo twice across the snapshot boundary (life: 35 -> 36 -> 37) *)
+    let%bind () = Room.Local_seat.send_command bot1 Quadrille_table.Command.Undo >>| Or_error.ok_exn in
+    let%bind () = Room.Local_seat.send_command bot1 Quadrille_table.Command.Undo >>| Or_error.ok_exn in
+    (* Further command after Undo (life: 37 -> 34) *)
+    let%bind () =
+      Room.Local_seat.send_command bot1 (Quadrille_table.Command.Adjust_life { seat = 0; delta = -3 })
+      >>| Or_error.ok_exn
+    in
+    Room.Local_seat.detach bot1;
+    let%bind () = reader_done in
+    let live_u = Option.value_exn !latest in
+    let live_life = (List.nth_exn live_u.view.players 0).life in
+    let live_ver = live_u.version in
+    let%bind () = Room.Manager.flush_all mgr1 in
+    (* Reload in fresh Manager *)
+    let mgr2 = Room.Manager.create ~snapshot_interval:4 ~data_dir ~scryfall () in
+    let%bind bot2 =
+      Room.Manager.attach_local_seat mgr2 ~room:"undo-snap" ~name:"Alice" ~token:tok ()
+      >>| Or_error.ok_exn
+    in
+    let%bind reload_u =
+      match%map Pipe.read (Room.Local_seat.updates bot2) with
+      | `Ok u -> u
+      | `Eof -> failwith "unexpected eof"
+    in
+    Room.Local_seat.detach bot2;
+    let reload_life = (List.nth_exn reload_u.view.players 0).life in
+    printf
+      "undo_snap: live_life=%d reload_life=%d ver_match=%b\n"
+      live_life
+      reload_life
+      (reload_u.version = live_ver);
+    return ());
+  [%expect {| undo_snap: live_life=34 reload_life=34 ver_match=true |}]
+;;
+
+let%expect_test "regression H4 server/WAL: Undo after Player_added preserves seat 1, allows commands, avoids seat-token collision, and replays cleanly" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_table_h4_" "" in
+    let scryfall = Scryfall.create ~cache_dir:(Filename.concat data_dir "cache") () in
+    let mgr1 = Room.Manager.create ~snapshot_interval:50 ~data_dir ~scryfall () in
+    let%bind alice =
+      Room.Manager.attach_local_seat mgr1 ~room:"join-undo" ~name:"Alice" ~max_seats:4 ()
+      >>| Or_error.ok_exn
+    in
+    let%bind () =
+      Room.Local_seat.send_command alice (Quadrille_table.Command.Adjust_life { seat = 0; delta = -5 })
+      >>| Or_error.ok_exn
+    in
+    let%bind bob =
+      Room.Manager.attach_local_seat mgr1 ~room:"join-undo" ~name:"Bob" ()
+      >>| Or_error.ok_exn
+    in
+    let bob_tok = Room.Local_seat.token bob in
+    let%bind () =
+      Room.Local_seat.send_command alice Quadrille_table.Command.Undo >>| Or_error.ok_exn
+    in
+    (* Bob MUST still exist and be able to issue commands after Undo *)
+    let%bind () =
+      Room.Local_seat.send_command bob (Quadrille_table.Command.Adjust_life { seat = 1; delta = -2 })
+      >>| Or_error.ok_exn
+    in
+    (* Carol MUST get seat 2, not collide with Bob's seat 1 *)
+    let%bind carol =
+      Room.Manager.attach_local_seat mgr1 ~room:"join-undo" ~name:"Carol" ()
+      >>| Or_error.ok_exn
+    in
+    let carol_seat = Room.Local_seat.seat carol in
+    Room.Local_seat.detach alice;
+    Room.Local_seat.detach bob;
+    Room.Local_seat.detach carol;
+    let%bind () = Room.Manager.flush_all mgr1 in
+    (* Reload in fresh Manager and verify Bob reconnects cleanly with his token and exact state *)
+    let mgr2 = Room.Manager.create ~snapshot_interval:50 ~data_dir ~scryfall () in
+    let%bind bob2 =
+      Room.Manager.attach_local_seat mgr2 ~room:"join-undo" ~name:"Bob" ~token:bob_tok ()
+      >>| Or_error.ok_exn
+    in
+    let%bind u =
+      match%map Pipe.read (Room.Local_seat.updates bob2) with
+      | `Ok u -> u
+      | `Eof -> failwith "unexpected eof"
+    in
+    let bob2_seat = Room.Local_seat.seat bob2 in
+    Room.Local_seat.detach bob2;
+    printf
+      "join_undo: carol_seat=%d players=%d alice_life=%d bob_seat=%d bob_life=%d\n"
+      carol_seat
+      (List.length u.view.players)
+      (List.nth_exn u.view.players 0).life
+      bob2_seat
+      (List.nth_exn u.view.players 1).life;
+    return ());
+  [%expect {| join_undo: carol_seat=2 players=3 alice_life=40 bob_seat=1 bob_life=38 |}]
+;;
+
+let%expect_test "regression H5: concurrent Hello calls to a cold room on disk join the exact same room instance" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_table_h5_" "" in
+    let send_client w (m : Protocol.Client_msg.t) =
+      Pipe.write_without_pushback w (Protocol.encode_client_msg m)
+    in
+    let read_server r =
+      match%map Pipe.read r with
+      | `Eof -> failwith "unexpected EOF"
+      | `Ok raw -> Protocol.decode_server_msg raw |> Or_error.ok_exn
+    in
+    (* Server #1 creates and persists "cold-race" with Alice, then shuts down *)
+    let%bind server1 =
+      Quadrille_table_server.start ~port:0 ~static_dir:"/nonexistent_static" ~data_dir ()
+    in
+    let ws_uri1 =
+      Uri.of_string (sprintf "http://127.0.0.1:%d/ws" (Quadrille_table_server.listening_port server1))
+    in
+    let%bind _, ws_init = Cohttp_async_websocket.Client.create ~opcode:`Text ws_uri1 >>| Or_error.ok_exn in
+    let r_init, w_init = Websocket.pipes ws_init in
+    send_client w_init (Protocol.Client_msg.Hello { room = "cold-race"; name = "Alice"; token = None; max_seats = Some 2; as_spectator = None });
+    let%bind alice_token =
+      match%map read_server r_init with
+      | Protocol.Server_msg.Welcome { viewer = Viewer.Seat 0; token = Some tok; _ } -> tok
+      | _ -> failwith "expected welcome"
+    in
+    let%bind _ = read_server r_init in
+    Pipe.close w_init;
+    let%bind () = Quadrille_table_server.close server1 in
+    (* Server #2 starts cold; two clients send Hello concurrently *)
+    let%bind server2 =
+      Quadrille_table_server.start ~port:0 ~static_dir:"/nonexistent_static" ~data_dir ()
+    in
+    let ws_uri2 =
+      Uri.of_string (sprintf "http://127.0.0.1:%d/ws" (Quadrille_table_server.listening_port server2))
+    in
+    Monitor.protect
+      ~finally:(fun () -> Quadrille_table_server.close server2)
+      (fun () ->
+        let%bind _, ws_a = Cohttp_async_websocket.Client.create ~opcode:`Text ws_uri2 >>| Or_error.ok_exn in
+        let%bind _, ws_b = Cohttp_async_websocket.Client.create ~opcode:`Text ws_uri2 >>| Or_error.ok_exn in
+        let r_a, w_a = Websocket.pipes ws_a in
+        let r_b, w_b = Websocket.pipes ws_b in
+        (* Fire both Hellos back-to-back before yielding *)
+        send_client w_a (Protocol.Client_msg.Hello { room = "cold-race"; name = "Alice"; token = Some alice_token; max_seats = None; as_spectator = None });
+        send_client w_b (Protocol.Client_msg.Hello { room = "cold-race"; name = "Bob"; token = None; max_seats = None; as_spectator = None });
+        let%bind wa, wb = Deferred.both (read_server r_a) (read_server r_b) in
+        let seat_a =
+          match wa with
+          | Protocol.Server_msg.Welcome { viewer = Viewer.Seat s; _ } -> s
+          | _ -> failwith "expected Alice welcome"
+        in
+        let seat_b =
+          match wb with
+          | Protocol.Server_msg.Welcome { viewer = Viewer.Seat s; _ } -> s
+          | _ -> failwith "expected Bob welcome"
+        in
+        (* Alice changes life to 27 -> Bob MUST receive live broadcast on the SAME room instance *)
+        send_client w_a (Protocol.Client_msg.Command { seq = 1; command = Quadrille_table.Command.Set_life { seat = 0; life = 27 } });
+        let rec wait_life r =
+          match%bind read_server r with
+          | Protocol.Server_msg.View { view; _ }
+            when List.length view.players = 2 && (List.nth_exn view.players 0).life = 27 ->
+            return true
+          | _ -> wait_life r
+        in
+        let%bind bob_saw_27 = wait_life r_b in
+        Pipe.close w_a;
+        Pipe.close w_b;
+        printf "cold_race: seat_a=%d seat_b=%d same_room_live=%b\n" seat_a seat_b bob_saw_27;
+        return ()));
+  [%expect {| cold_race: seat_a=0 seat_b=1 same_room_live=true |}]
+;;
+
+let%expect_test "regression H6: evicted room debounced snapshot timer does NOT overwrite reloaded room on disk" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_table_h6_" "" in
+    let scryfall = Scryfall.create ~cache_dir:(Filename.concat data_dir "cache") () in
+    (* max_rooms=1 forces eviction when joining a second room; 60ms debounce delay tests timer race *)
+    let mgr1 =
+      Room.Manager.create
+        ~max_rooms:1
+        ~snapshot_interval:40
+        ~debounce_snapshot_delay:(Time_ns.Span.of_ms 60.)
+        ~data_dir
+        ~scryfall
+        ()
+    in
+    let%bind seat_a1 =
+      Room.Manager.attach_local_seat mgr1 ~room:"evict-room" ~name:"Alice" ~max_seats:2 ()
+      >>| Or_error.ok_exn
+    in
+    let tok_a = Room.Local_seat.token seat_a1 in
+    (* 22 events >= 20 threshold -> arms the 60ms debounced snapshot timer, below snapshot_interval=40 *)
+    let%bind () =
+      Deferred.List.iter (List.init 22 ~f:Fn.id) ~how:`Sequential ~f:(fun _ ->
+        Room.Local_seat.send_command seat_a1 (Quadrille_table.Command.Adjust_life { seat = 0; delta = -1 })
+        >>| Or_error.ok_exn)
+    in
+    Room.Local_seat.detach seat_a1;
+    (* Join another room -> evicts "evict-room" from mgr1 while its 60ms debounce timer is pending *)
+    let%bind seat_b =
+      Room.Manager.attach_local_seat mgr1 ~room:"other-room" ~name:"Bob" ~max_seats:2 ()
+      >>| Or_error.ok_exn
+    in
+    Room.Local_seat.detach seat_b;
+    (* Re-join "evict-room" (reloads from disk into a fresh room instance) and set life = 99 *)
+    let%bind seat_a2 =
+      Room.Manager.attach_local_seat mgr1 ~room:"evict-room" ~name:"Alice" ~token:tok_a ()
+      >>| Or_error.ok_exn
+    in
+    let%bind () =
+      Room.Local_seat.send_command seat_a2 (Quadrille_table.Command.Set_life { seat = 0; life = 99 })
+      >>| Or_error.ok_exn
+    in
+    (* Wait well past the old evicted room's 60ms debounce window *)
+    let%bind () = Clock_ns.after (Time_ns.Span.of_ms 150.) in
+    Room.Local_seat.detach seat_a2;
+    let%bind () = Room.Manager.flush_all mgr1 in
+    (* Reload in fresh Manager -> life MUST still be 99, never overwritten by stale evicted timer! *)
+    let mgr2 = Room.Manager.create ~data_dir ~scryfall () in
+    let%bind seat_a3 =
+      Room.Manager.attach_local_seat mgr2 ~room:"evict-room" ~name:"Alice" ~token:tok_a ()
+      >>| Or_error.ok_exn
+    in
+    let%bind u =
+      match%map Pipe.read (Room.Local_seat.updates seat_a3) with
+      | `Ok u -> u
+      | `Eof -> failwith "unexpected eof"
+    in
+    Room.Local_seat.detach seat_a3;
+    printf "after_evict_timer: life=%d\n" (List.nth_exn u.view.players 0).life;
+    return ());
+  [%expect {| after_evict_timer: life=99 |}]
+;;

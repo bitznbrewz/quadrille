@@ -15,7 +15,7 @@ import {
   faceImageUrl,
   resolveCard,
 } from '../protocol';
-import { tableStore, useDragSession } from '../store/tableStore';
+import { tableStore, useDragMeta } from '../store/tableStore';
 import { ContextMenuTarget } from './ContextMenu';
 
 interface TurnSkeletonBarProps {
@@ -55,7 +55,7 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
     onOpenContextMenu,
     onStartArrow,
   }) => {
-    const drag = useDragSession();
+    const drag = useDragMeta();
     const canAct = mySeat !== null;
     const activePlayer = view.players.find((p) => p.seat === view.active_player);
     const priorityPlayer =

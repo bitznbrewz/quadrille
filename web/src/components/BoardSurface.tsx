@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BOARD_LOGICAL_COLS,
   BOARD_LOGICAL_ROWS,
@@ -15,11 +15,12 @@ import {
 } from '../protocol';
 import {
   tableStore,
-  useDragSession,
+  useDragMeta,
   useOptimisticPositions,
   useSelectedIds,
   useTableUi,
 } from '../store/tableStore';
+import { computeAutoStackGroups } from '../engine/autoLanes';
 import { startCardPointerGesture } from '../engine/usePointerDrag';
 import { sfx } from '../engine/sfx';
 import { CardImageTier, CardTile } from './CardTile';
@@ -38,6 +39,7 @@ export interface BoardSurfaceProps {
   canAct: boolean;
   mySeat: Seat | null;
   imageTier: CardImageTier;
+  arrowAnchorScope?: 'main' | 'drawer';
   pendingPickMode: 'none' | 'attach' | 'arrow';
   onCommand: (c: Command) => number;
   onOpenContextMenu: (e: React.MouseEvent, target: ContextMenuTarget) => void;
@@ -73,16 +75,18 @@ interface MarqueeBox {
 
 const MTG_ASPECT = 63 / 88; // ~0.716 width / height
 
-function isAutoStackable(obj: VisibleObject, card: CardRef | null, hasAttachments: boolean): boolean {
-  if (!card) return false;
-  if (obj.tapped || obj.face_down || obj.is_commander || obj.attached_to !== null) return false;
-  if (hasAttachments) return false;
-  if (obj.note.trim().length > 0) return false;
-  if (Object.keys(obj.counters).length > 0) return false;
-  if ((obj.stack_count ?? 1) > 1) return false;
-  if (card.is_token) return true;
-  const tl = card.type_line.toLowerCase();
-  return card.is_land && tl.includes('basic');
+const handleToggleStackExpand = (gKey: string) => tableStore.toggleStackExpanded(gKey);
+
+function clampSlotPx(pos: Position, metrics: BoardMetrics): { leftPx: number; topPx: number } {
+  const leftPx = Math.min(
+    Math.max(metrics.padX, metrics.padX + pos.x * metrics.unitW),
+    Math.max(metrics.padX, metrics.width - metrics.cardW - metrics.padX),
+  );
+  const topPx = Math.min(
+    Math.max(metrics.padY, metrics.padY + pos.y * metrics.unitH),
+    Math.max(metrics.padY, metrics.height - metrics.cardH - metrics.padY),
+  );
+  return { leftPx, topPx };
 }
 
 function computeBoardMetrics(width: number, height: number, isSelf: boolean): BoardMetrics {
@@ -113,20 +117,29 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
     canAct,
     mySeat,
     imageTier,
+    arrowAnchorScope = 'main',
     pendingPickMode,
     onCommand,
     onOpenContextMenu,
     onPickTargetObject,
   }) => {
     const containerRef = useRef<HTMLDivElement | null>(null);
+    const activeMarqueeCleanupRef = useRef<(() => void) | null>(null);
     const [size, setSize] = useState<{ w: number; h: number }>({ w: 680, h: isSelf ? 240 : 160 });
     const [marquee, setMarquee] = useState<MarqueeBox | null>(null);
     const [attackMenuOpen, setAttackMenuOpen] = useState(false);
 
     const selectedIds = useSelectedIds();
     const optimistic = useOptimisticPositions();
-    const drag = useDragSession();
+    const drag = useDragMeta();
     const ui = useTableUi();
+
+    useEffect(() => {
+      return () => {
+        activeMarqueeCleanupRef.current?.();
+        activeMarqueeCleanupRef.current = null;
+      };
+    }, []);
 
     useEffect(() => {
       const el = containerRef.current;
@@ -166,32 +179,13 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
       }
 
       // Auto-stack identical untapped tokens or basic lands
-      const hiddenByStack = new Set<number>();
-      const stackSizeForRep = new Map<number, { count: number; key: string }>();
-
-      if (ui.autoStackIdentical) {
-        const buckets = new Map<string, VisibleObject[]>();
-        for (const o of objects) {
-          const card = resolveCard(o, catalog);
-          const hasKids = (childrenByHost.get(o.id)?.length ?? 0) > 0;
-          if (isAutoStackable(o, card, hasKids)) {
-            const gKey = `${seat}:${card!.name}`;
-            const arr = buckets.get(gKey) ?? [];
-            arr.push(o);
-            buckets.set(gKey, arr);
-          }
-        }
-        buckets.forEach((group, gKey) => {
-          if (group.length > 1 && !ui.expandedStacks.has(gKey)) {
-            group.sort((a, b) => a.id - b.id);
-            const rep = group[0];
-            stackSizeForRep.set(rep.id, { count: group.length, key: gKey });
-            for (let i = 1; i < group.length; i++) {
-              hiddenByStack.add(group[i].id);
-            }
-          }
-        });
-      }
+      const { hiddenByStack, stackSizeForRep } = computeAutoStackGroups(
+        objects,
+        catalog,
+        seat,
+        ui.autoStackIdentical,
+        ui.expandedStacks,
+      );
 
       const resolvePos = (o: VisibleObject): Position => {
         const opt = optimistic.get(o.id);
@@ -264,6 +258,30 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
       const startX = e.clientX - rect.left;
       const startY = e.clientY - rect.top;
 
+      activeMarqueeCleanupRef.current?.();
+
+      const cleanupMarquee = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onCancel);
+        window.removeEventListener('blur', onCancel);
+        window.removeEventListener('keydown', onKeyDown);
+        if (activeMarqueeCleanupRef.current === cleanupMarquee) {
+          activeMarqueeCleanupRef.current = null;
+        }
+      };
+
+      const onCancel = () => {
+        cleanupMarquee();
+        setMarquee(null);
+      };
+
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key === 'Escape') {
+          onCancel();
+        }
+      };
+
       const onMove = (ev: PointerEvent) => {
         const curX = Math.max(0, Math.min(rect.width, ev.clientX - rect.left));
         const curY = Math.max(0, Math.min(rect.height, ev.clientY - rect.top));
@@ -272,8 +290,7 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
       };
 
       const onUp = (ev: PointerEvent) => {
-        window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', onUp);
+        cleanupMarquee();
         const curX = Math.max(0, Math.min(rect.width, ev.clientX - rect.left));
         const curY = Math.max(0, Math.min(rect.height, ev.clientY - rect.top));
         setMarquee(null);
@@ -286,8 +303,7 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
 
         const hits: number[] = [];
         for (const node of renderNodes) {
-          const cx = metrics.padX + node.pos.x * metrics.unitW;
-          const cy = metrics.padY + node.pos.y * metrics.unitH;
+          const { leftPx: cx, topPx: cy } = clampSlotPx(node.pos, metrics);
           const cr = cx + metrics.cardW;
           const cb = cy + metrics.cardH;
           if (cr >= left && cx <= right && cb >= top && cy <= bottom) {
@@ -299,9 +315,63 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
         }
       };
 
+      activeMarqueeCleanupRef.current = cleanupMarquee;
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onCancel);
+      window.addEventListener('blur', onCancel);
+      window.addEventListener('keydown', onKeyDown);
     };
+
+    const objectsRef = useRef<VisibleObject[]>(objects);
+    objectsRef.current = objects;
+
+    const handleCardPointerDown = useCallback(
+      (e: React.PointerEvent, obj: VisibleObject, card: CardRef | null) => {
+        e.stopPropagation();
+        if (pendingPickMode !== 'none') {
+          onPickTargetObject(obj.id);
+          return;
+        }
+        startCardPointerGesture({
+          e,
+          sourceKind: 'battlefield',
+          sourceSeat: seat,
+          obj,
+          card,
+          battlefieldObjects: objectsRef.current,
+          mySeat,
+          sendCommand: onCommand,
+          onQuickClick: (pe) => {
+            if (pe.shiftKey) {
+              tableStore.toggleSelected(obj.id);
+            } else {
+              tableStore.selectOnly(obj.id);
+              if (canAct && isSelf) {
+                onCommand(cmd.bringToFront(obj.id));
+              }
+            }
+          },
+          onDoubleClick: () => {
+            if (!canAct) return;
+            tableStore.selectOnly(obj.id);
+            const nextTapped = !obj.tapped;
+            sfx.tap(nextTapped);
+            onCommand(nextTapped ? cmd.tap(obj.id) : cmd.untap(obj.id));
+          },
+        });
+      },
+      [pendingPickMode, onPickTargetObject, seat, mySeat, onCommand, canAct, isSelf],
+    );
+
+    const handleCardContextMenu = useCallback(
+      (e: React.MouseEvent, obj: VisibleObject) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onOpenContextMenu(e, { kind: 'object', obj });
+      },
+      [onOpenContextMenu],
+    );
 
     // Selected permanents belonging to this seat (for Bulk Action Bar)
     const selectedOnThisBoard = useMemo(() => {
@@ -336,17 +406,11 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
         {renderNodes.map((node) => {
           const obj = node.obj;
           const card = resolveCard(obj, catalog);
-          const leftPx = Math.min(
-            Math.max(metrics.padX, metrics.padX + node.pos.x * metrics.unitW),
-            Math.max(metrics.padX, metrics.width - metrics.cardW - metrics.padX),
-          );
-          const topPx = Math.min(
-            Math.max(metrics.padY, metrics.padY + node.pos.y * metrics.unitH),
-            Math.max(metrics.padY, metrics.height - metrics.cardH - metrics.padY),
-          );
+          const { leftPx, topPx } = clampSlotPx(node.pos, metrics);
           const isSelected = selectedIds.has(obj.id);
           const isDraggingOut =
-            drag !== null && drag.sourceKind === 'battlefield' && drag.objectIds.includes(obj.id);
+            drag !== null && drag.sourceKind === 'battlefield' && drag.objectIdSet.has(obj.id);
+          const anchorId = arrowAnchorScope === 'drawer' ? `drawer:obj:${obj.id}` : `obj:${obj.id}`;
 
           return (
             <div
@@ -370,47 +434,10 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
                 isAttachedChild={node.isAttached}
                 stackCount={node.stackCount}
                 stackGroupKey={node.stackGroupKey}
-                onToggleStackExpand={(gKey) => tableStore.toggleStackExpanded(gKey)}
-                arrowAnchorId={`obj:${obj.id}`}
-                onPointerDown={(e) => {
-                  e.stopPropagation();
-                  if (pendingPickMode !== 'none') {
-                    onPickTargetObject(obj.id);
-                    return;
-                  }
-                  startCardPointerGesture({
-                    e,
-                    sourceKind: 'battlefield',
-                    sourceSeat: seat,
-                    obj,
-                    card,
-                    battlefieldObjects: objects,
-                    mySeat,
-                    sendCommand: onCommand,
-                    onQuickClick: (pe) => {
-                      if (pe.shiftKey) {
-                        tableStore.toggleSelected(obj.id);
-                      } else {
-                        tableStore.selectOnly(obj.id);
-                        if (canAct && isSelf) {
-                          onCommand(cmd.bringToFront(obj.id));
-                        }
-                      }
-                    },
-                    onDoubleClick: () => {
-                      if (!canAct) return;
-                      tableStore.selectOnly(obj.id);
-                      const nextTapped = !obj.tapped;
-                      sfx.tap(nextTapped);
-                      onCommand(nextTapped ? cmd.tap(obj.id) : cmd.untap(obj.id));
-                    },
-                  });
-                }}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onOpenContextMenu(e, { kind: 'object', obj });
-                }}
+                onToggleStackExpand={handleToggleStackExpand}
+                arrowAnchorId={anchorId}
+                onPointerDownObj={handleCardPointerDown}
+                onContextMenuObj={handleCardContextMenu}
               />
             </div>
           );

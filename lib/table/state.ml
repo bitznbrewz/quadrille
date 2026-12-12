@@ -323,7 +323,10 @@ let move_object_internal t (obj : Table_object.t) ~(dest : Zone_destination.t) ~
     | _ ->
       (match face_down with
        | Some fd -> fd
-       | None -> if Zone.equal old_zone new_zone then obj.face_down else false)
+       | None ->
+         (match old_zone, new_zone with
+          | Zone.Battlefield _, Zone.Battlefield _ -> obj.face_down
+          | _ -> if Zone.equal old_zone new_zone then obj.face_down else false))
   in
   (* CRITICAL HIDDEN-INFO INVARIANT:
      Always mint a fresh monotonic ID whenever entering a hidden zone (Hand or Library),
@@ -834,6 +837,39 @@ let check_arrow_source_not_hidden t (source : Arrow_source.t) =
      | _ -> Ok ())
 ;;
 
+let push_moved_card_to_stack_if_needed t ~actor ~dest_zone (moved : Table_object.t) =
+  if Zone.equal dest_zone Zone.Stack
+  then (
+    let sid, t = alloc_stack_item_id t in
+    let item : Stack_item.t =
+      { id = sid
+      ; controller = actor
+      ; kind = Stack_item_kind.Card moved.id
+      ; targets = []
+      }
+    in
+    let t = stop_opponent_autopass t ~actor in
+    let t =
+      { t with
+        stack = item :: t.stack
+      ; priority = Some actor
+      ; passed_seats = []
+      }
+    in
+    let label = if moved.face_down then "Face-down spell" else moved.card.name in
+    ( t
+    , [ Table_event.Spell_cast
+          { stack_item_id = sid
+          ; object_id = Some moved.id
+          ; seat = actor
+          ; label
+          ; targets = []
+          }
+      ; Table_event.Priority_changed { priority = Some actor }
+      ] ))
+  else t, []
+;;
+
 let apply_with_events t ~actor (cmd : Command.t) =
   let open Result.Let_syntax in
   let%bind () = check_actor t actor in
@@ -934,21 +970,32 @@ let apply_with_events t ~actor (cmd : Command.t) =
       | Some s -> check_seat t s
       | None -> Ok ()
     in
-    (* Do not allow someone else to expose a face-down object they do not control/own *)
+    (* Do not allow someone else to expose or take control of a face-down object
+       they do not control/own *)
     let%bind () =
       if obj.face_down && obj.controller <> actor && obj.owner <> actor
       then (
-        let would_expose =
-          match dest_zone, face_down with
-          | (Zone.Hand _ | Zone.Library _), _ -> false
-          | _, Some true -> false
-          | _, Some false -> true
-          | _, None -> not (Zone.equal obj.zone dest_zone)
+        let allowed =
+          match destination with
+          | Zone_destination.Hand s -> s = obj.owner
+          | Zone_destination.Library_top s -> s = obj.owner
+          | Zone_destination.Library_bottom s -> s = obj.owner
+          | Zone_destination.Library_index { seat = s; _ } -> s = obj.owner
+          | Zone_destination.Battlefield { seat = s; _ } when s = obj.controller ->
+            (match face_down with
+             | Some true -> true
+             | Some false -> false
+             | None -> Zone.equal obj.zone (Zone.Battlefield obj.controller))
+          | Zone_destination.Battlefield _
+          | Zone_destination.Graveyard _
+          | Zone_destination.Exile _
+          | Zone_destination.Command _
+          | Zone_destination.Stack -> false
         in
-        if would_expose
+        if not allowed
         then
           Or_error.error_string
-            "Cannot expose another player's face-down card without their action"
+            "Cannot expose or take control of another player's face-down card without their action"
         else Ok ())
       else Ok ()
     in
@@ -964,40 +1011,7 @@ let apply_with_events t ~actor (cmd : Command.t) =
         ; seat = actor
         }
     in
-    let t, stack_events =
-      if Zone.equal dest_zone Zone.Stack
-      then (
-        let sid, t = alloc_stack_item_id t in
-        let item : Stack_item.t =
-          { id = sid
-          ; controller = actor
-          ; kind = Stack_item_kind.Card moved.id
-          ; targets = []
-          }
-        in
-        let t = stop_opponent_autopass t ~actor in
-        let t =
-          { t with
-            stack = item :: t.stack
-          ; priority = Some actor
-          ; passed_seats = []
-          }
-        in
-        let label =
-          if moved.face_down then "Face-down spell" else moved.card.name
-        in
-        ( t
-        , [ Table_event.Spell_cast
-              { stack_item_id = sid
-              ; object_id = Some moved.id
-              ; seat = actor
-              ; label
-              ; targets = []
-              }
-          ; Table_event.Priority_changed { priority = Some actor }
-          ] ))
-      else t, []
-    in
+    let t, stack_events = push_moved_card_to_stack_if_needed t ~actor ~dest_zone moved in
     let dest_label =
       match destination with
       | Library_top s -> sprintf "top of %s's library" (player_name t s)
@@ -1044,10 +1058,25 @@ let apply_with_events t ~actor (cmd : Command.t) =
             dest_label
             (if moved.face_down then " (face-down)" else "")
         in
-        let recipients =
-          List.dedup_and_sort ~compare:Int.compare [ actor; obj.owner; moved.controller ]
-          |> List.filter ~f:(fun s -> s = actor || s = obj.owner)
+        let can_see_before s =
+          if obj.face_down
+          then
+            s = obj.owner
+            || s = obj.controller
+            || Table_object.is_revealed_to obj (Viewer.Seat s)
+          else (
+            match obj.zone with
+            | Zone.Hand owner ->
+              s = owner || Table_object.is_revealed_to obj (Viewer.Seat s)
+            | Zone.Library _ -> false
+            | _ -> true)
         in
+        let candidates =
+          List.dedup_and_sort
+            ~compare:Int.compare
+            (actor :: obj.owner :: obj.controller :: moved.controller :: obj.revealed_to_seats)
+        in
+        let recipients = List.filter candidates ~f:can_see_before in
         List.map recipients ~f:(fun s -> s, priv))
     in
     let t, log = add_log t ~actor ~kind:Log_kind.Action ~private_texts public_text in
@@ -1073,6 +1102,7 @@ let apply_with_events t ~actor (cmd : Command.t) =
       | None -> Ok ()
     in
     let t, moved = move_object_internal t obj ~dest:destination ~face_down in
+    let t, stack_events = push_moved_card_to_stack_if_needed t ~actor ~dest_zone moved in
     let is_now_hidden = Zone.is_hidden moved.zone || moved.face_down in
     let dest_label =
       match destination with
@@ -1127,7 +1157,7 @@ let apply_with_events t ~actor (cmd : Command.t) =
         ; seat = actor
         }
     in
-    Ok (t, [ log ], [ move_ev ])
+    Ok (t, [ log ], move_ev :: stack_events)
   | Command.Reorder_library_top { seat; new_order } ->
     let t = clear_reopen t in
     let%bind () = check_seat t seat in

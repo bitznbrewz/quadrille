@@ -89,6 +89,7 @@ export const OpponentFocusDrawer: React.FC<OpponentFocusDrawerProps> = ({
           canAct={canAct}
           mySeat={mySeat}
           imageTier="normal"
+          arrowAnchorScope="drawer"
           pendingPickMode={pendingPickMode}
           onCommand={onCommand}
           onOpenContextMenu={onOpenContextMenu}

@@ -1187,3 +1187,197 @@ let%expect_test "Phase 2 board geometry, z_index, hand_index, Reorder_hand, Set_
     attack_events=Tapped(6,true),Arrow_added,Arrow_added,Attackers_declared(s=0,n=2,tgt=1)
     |}]
 ;;
+
+let%expect_test "regression H1: non-controller Move_object on opponent face-down permanent blocks all theft/exposure vectors and leaks zero private logs" =
+  let s = State.create ~seed:77 ~player_names:[ "Alice"; "Bob"; "Cara" ] |> Or_error.ok_exn in
+  let secret = make_card ~type_line:"Creature — Shapeshifter" "Secret Morph" in
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Load_deck
+         { commanders = []
+         ; mainboard = [ secret; make_card "Extra Card" ]
+         ; shuffle_and_draw_opening = false
+         })
+  in
+  let s, _ = apply_exn s ~actor:0 (Command.Draw { seat = 0; count = 1 }) in
+  let hand_id = (State.objects_in_zone s (Zone.Hand 0) |> List.hd_exn).id in
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Move_object
+         { object_id = hand_id
+         ; destination = Zone_destination.Battlefield { seat = 0; position = Some { x = 1.0; y = 1.0 } }
+         ; face_down = Some true
+         })
+  in
+  let morph = State.objects_in_zone s (Zone.Battlefield 0) |> List.hd_exn in
+  (* Blocked attack vectors by non-controller/non-owner Bob (actor=1): *)
+  let try_bob dest face_down =
+    Result.is_error
+      (State.apply
+         s
+         ~actor:1
+         (Command.Move_object { object_id = morph.id; destination = dest; face_down }))
+  in
+  let err_steal_hand = try_bob (Zone_destination.Hand 1) None in
+  let err_steal_lib = try_bob (Zone_destination.Library_top 1) None in
+  let err_steal_bf_fd =
+    try_bob (Zone_destination.Battlefield { seat = 1; position = None }) (Some true)
+  in
+  let err_flip_owner_bf =
+    try_bob (Zone_destination.Battlefield { seat = 0; position = None }) (Some false)
+  in
+  let err_gy_fd = try_bob (Zone_destination.Graveyard 0) (Some true) in
+  let err_exile_fd = try_bob (Zone_destination.Exile 0) (Some true) in
+  let err_cmd_fd = try_bob (Zone_destination.Command 0) (Some true) in
+  let err_stack_fd = try_bob Zone_destination.Stack (Some true) in
+  printf
+    "blocked: hand=%b lib=%b bf_steal=%b bf_flip=%b gy=%b exile=%b cmd=%b stack=%b\n"
+    err_steal_hand
+    err_steal_lib
+    err_steal_bf_fd
+    err_flip_owner_bf
+    err_gy_fd
+    err_exile_fd
+    err_cmd_fd
+    err_stack_fd;
+  (* Allowed safe move 1: reposition on controller's battlefield staying face-down *)
+  let s_reposed, repos_logs =
+    apply_exn
+      s
+      ~actor:1
+      (Command.Move_object
+         { object_id = morph.id
+         ; destination =
+             Zone_destination.Battlefield { seat = 0; position = Some { x = 3.0; y = 1.0 } }
+         ; face_down = Some true
+         })
+  in
+  let morph_reposed = State.find_object s_reposed morph.id |> Option.value_exn in
+  let bob_repos_log = (Log_entry.for_viewer (List.hd_exn repos_logs) (Viewer.Seat 1)).text in
+  let alice_repos_log = (Log_entry.for_viewer (List.hd_exn repos_logs) (Viewer.Seat 0)).text in
+  printf
+    "reposed: still_fd=%b bob_leaked=%b alice_sees=%b\n"
+    morph_reposed.face_down
+    (String.is_substring bob_repos_log ~substring:"Secret Morph")
+    (String.is_substring alice_repos_log ~substring:"Secret Morph");
+  (* Allowed safe move 2: bounce to owner's hand -> Bob must NOT get card name in private log! *)
+  let s_bounced, bounce_logs =
+    apply_exn
+      s_reposed
+      ~actor:1
+      (Command.Move_object
+         { object_id = morph.id
+         ; destination = Zone_destination.Hand 0
+         ; face_down = None
+         })
+  in
+  let bounce_entry = List.hd_exn bounce_logs in
+  let alice_bounce = (Log_entry.for_viewer bounce_entry (Viewer.Seat 0)).text in
+  let bob_bounce = (Log_entry.for_viewer bounce_entry (Viewer.Seat 1)).text in
+  let cara_bounce = (Log_entry.for_viewer bounce_entry (Viewer.Seat 2)).text in
+  let spec_bounce = (Log_entry.for_viewer bounce_entry Viewer.Spectator).text in
+  printf
+    "bounced: alice_hand=%d alice_sees=%b bob_leaked=%b cara_leaked=%b spec_leaked=%b\n"
+    (List.length (State.objects_in_zone s_bounced (Zone.Hand 0)))
+    (String.is_substring alice_bounce ~substring:"Secret Morph")
+    (String.is_substring bob_bounce ~substring:"Secret Morph")
+    (String.is_substring cara_bounce ~substring:"Secret Morph")
+    (String.is_substring spec_bounce ~substring:"Secret Morph");
+  (* Allowed safe move 3: tuck to owner's library top -> zero leak to Bob *)
+  let s_lib_setup = s in
+  let s_tucked, tuck_logs =
+    apply_exn
+      s_lib_setup
+      ~actor:1
+      (Command.Move_object
+         { object_id = morph.id
+         ; destination = Zone_destination.Library_top 0
+         ; face_down = None
+         })
+  in
+  let bob_tuck = (Log_entry.for_viewer (List.hd_exn tuck_logs) (Viewer.Seat 1)).text in
+  printf
+    "tucked: alice_lib=%d bob_leaked=%b\n"
+    (List.length (State.objects_in_zone s_tucked (Zone.Library 0)))
+    (String.is_substring bob_tuck ~substring:"Secret Morph");
+  [%expect
+    {|
+    blocked: hand=true lib=true bf_steal=true bf_flip=true gy=true exile=true cmd=true stack=true
+    reposed: still_fd=true bob_leaked=false alice_sees=true
+    bounced: alice_hand=1 alice_sees=true bob_leaked=false cara_leaked=false spec_leaked=false
+    tucked: alice_lib=2 bob_leaked=false
+    |}]
+;;
+
+let%expect_test "regression H4: History.add_player and rename_player survive Undo across undo_stack frames" =
+  let h = History.create (State.create_empty ~seed:33) in
+  let h, s0 = History.add_player h ~name:"Alice" |> Or_error.ok_exn in
+  let h, _ = hist_apply_exn h ~actor:s0 (Command.Adjust_life { seat = s0; delta = -5 }) in
+  let h, s1 = History.add_player h ~name:"Bob" |> Or_error.ok_exn in
+  let h = History.rename_player h ~seat:s1 ~name:"Bobby" |> Or_error.ok_exn in
+  let h, _ = hist_apply_exn h ~actor:s0 Command.Undo in
+  let st = History.state h in
+  let alice = State.find_player st 0 |> Option.value_exn in
+  let bob = State.find_player st 1 |> Option.value_exn in
+  let h, _ = hist_apply_exn h ~actor:s1 (Command.Adjust_life { seat = s1; delta = -2 }) in
+  let h, s2 = History.add_player h ~name:"Carol" |> Or_error.ok_exn in
+  let bob_after = State.find_player (History.state h) 1 |> Option.value_exn in
+  printf
+    "after_undo: players=%d alice_life=%d bob_name=%s bob_life_after_cmd=%d carol_seat=%d\n"
+    (State.player_count st)
+    alice.life
+    bob.name
+    bob_after.life
+    s2;
+  [%expect {| after_undo: players=2 alice_life=40 bob_name=Bobby bob_life_after_cmd=38 carol_seat=2 |}]
+;;
+
+let%expect_test "regression M9: Move_from_library to Stack creates a real Stack_item and resolves cleanly" =
+  let s = State.create ~seed:88 ~player_names:[ "Alice"; "Bob" ] |> Or_error.ok_exn in
+  let bolt = make_card ~type_line:"Instant" ~mana_cost:"{R}" "Lightning Bolt" in
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Load_deck
+         { commanders = []; mainboard = [ bolt ]; shuffle_and_draw_opening = false })
+  in
+  let s, _logs, events =
+    State.apply_with_events
+      s
+      ~actor:0
+      (Command.Move_from_library
+         { seat = 0; index = 0; destination = Zone_destination.Stack; face_down = None })
+    |> Or_error.ok_exn
+  in
+  let has_spell_cast =
+    List.exists events ~f:(function
+      | Table_event.Spell_cast { label = "Lightning Bolt"; _ } -> true
+      | _ -> false)
+  in
+  let stack_item_matches =
+    match s.stack with
+    | [ { kind = Stack_item_kind.Card oid; controller = 0; _ } ] ->
+      (match State.find_object s oid with
+       | Some o -> Zone.equal o.zone Zone.Stack && String.equal o.card.name "Lightning Bolt"
+       | None -> false)
+    | _ -> false
+  in
+  let s_res, _ = apply_exn s ~actor:0 Command.Resolve_top_of_stack in
+  let gy_names =
+    State.objects_in_zone s_res (Zone.Graveyard 0) |> List.map ~f:(fun o -> o.card.name)
+  in
+  printf
+    "lib_to_stack: stack_len=%d item_matches=%b spell_cast_ev=%b after_resolve_stack=%d gy=%s\n"
+    (List.length s.stack)
+    stack_item_matches
+    has_spell_cast
+    (List.length s_res.stack)
+    (String.concat ~sep:"," gy_names);
+  [%expect
+    {| lib_to_stack: stack_len=1 item_matches=true spell_cast_ev=true after_resolve_stack=0 gy=Lightning Bolt |}]
+;;

@@ -3,9 +3,72 @@ import {
   BOARD_LOGICAL_ROWS,
   CardRef,
   Position,
+  Seat,
   VisibleObject,
   resolveCard,
 } from '../protocol';
+
+export function isAutoStackable(
+  obj: VisibleObject,
+  card: CardRef | null,
+  hasAttachments: boolean,
+): boolean {
+  if (!card) return false;
+  if (obj.tapped || obj.face_down || obj.is_commander || obj.attached_to !== null) return false;
+  if (hasAttachments) return false;
+  if (obj.note.trim().length > 0) return false;
+  if (Object.keys(obj.counters).length > 0) return false;
+  if ((obj.stack_count ?? 1) > 1) return false;
+  if (card.is_token) return true;
+  const tl = card.type_line.toLowerCase();
+  return card.is_land && tl.includes('basic');
+}
+
+export function computeAutoStackGroups(
+  objects: VisibleObject[],
+  catalog: ReadonlyMap<number, CardRef>,
+  seat: Seat,
+  autoStackIdentical: boolean,
+  expandedStacks: ReadonlySet<string>,
+): {
+  hiddenByStack: Set<number>;
+  stackSizeForRep: Map<number, { count: number; key: string }>;
+} {
+  const hiddenByStack = new Set<number>();
+  const stackSizeForRep = new Map<number, { count: number; key: string }>();
+  if (!autoStackIdentical) return { hiddenByStack, stackSizeForRep };
+
+  const byId = new Set<number>();
+  const hostsWithKids = new Set<number>();
+  for (const o of objects) byId.add(o.id);
+  for (const o of objects) {
+    if (o.attached_to !== null && byId.has(o.attached_to)) {
+      hostsWithKids.add(o.attached_to);
+    }
+  }
+
+  const buckets = new Map<string, VisibleObject[]>();
+  for (const o of objects) {
+    const card = resolveCard(o, catalog);
+    if (isAutoStackable(o, card, hostsWithKids.has(o.id))) {
+      const gKey = `${seat}:${card!.name}`;
+      const arr = buckets.get(gKey) ?? [];
+      arr.push(o);
+      buckets.set(gKey, arr);
+    }
+  }
+  buckets.forEach((group, gKey) => {
+    if (group.length > 1 && !expandedStacks.has(gKey)) {
+      group.sort((a, b) => a.id - b.id);
+      const rep = group[0];
+      stackSizeForRep.set(rep.id, { count: group.length, key: gKey });
+      for (let i = 1; i < group.length; i++) {
+        hiddenByStack.add(group[i].id);
+      }
+    }
+  });
+  return { hiddenByStack, stackSizeForRep };
+}
 
 type Lane = 'creatures' | 'artifacts_enchantments' | 'lands';
 

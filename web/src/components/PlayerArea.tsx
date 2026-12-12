@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import {
   CardRef,
   Command,
@@ -9,11 +9,11 @@ import {
 } from '../protocol';
 import {
   tableStore,
-  useDragSession,
+  useDragMeta,
   useLifePopups,
   useTableUi,
 } from '../store/tableStore';
-import { computeAutoLaneMoves } from '../engine/autoLanes';
+import { computeAutoLaneMoves, computeAutoStackGroups } from '../engine/autoLanes';
 import { startCardPointerGesture } from '../engine/usePointerDrag';
 import { sfx } from '../engine/sfx';
 import { BoardSurface } from './BoardSurface';
@@ -56,9 +56,19 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
     onPickTargetPlayer,
   }) => {
     const canAct = mySeat !== null;
-    const drag = useDragSession();
+    const drag = useDragMeta();
     const popups = useLifePopups();
     const ui = useTableUi();
+    const cmdClickTimerRef = useRef<number | null>(null);
+
+    useEffect(() => {
+      return () => {
+        if (cmdClickTimerRef.current !== null) {
+          clearTimeout(cmdClickTimerRef.current);
+          cmdClickTimerRef.current = null;
+        }
+      };
+    }, []);
 
     const seatPopups = useMemo(
       () => popups.filter((p) => p.seat === player.seat),
@@ -92,7 +102,16 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
 
     const handleTidyBoard = () => {
       if (!canAct || player.battlefield.length === 0) return;
-      const moves = computeAutoLaneMoves(player.battlefield, catalog);
+      const { hiddenByStack } = computeAutoStackGroups(
+        player.battlefield,
+        catalog,
+        player.seat,
+        ui.autoStackIdentical,
+        ui.expandedStacks,
+      );
+      const moves = computeAutoLaneMoves(player.battlefield, catalog, {
+        stackedHiddenIds: hiddenByStack,
+      });
       if (moves.length === 0) return;
       const seq = onCommand(cmd.movePositions(moves));
       tableStore.setOptimisticPositions(moves, seq);
@@ -326,7 +345,13 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
               {firstCmdr && (
                 <div
                   className="zone-pile-sub cmd-drag-handle"
-                  title="Drag commander to stack or battlefield • Right-click for actions"
+                  title="Drag to stack/battlefield • Double-click to cast • Click to open pile • Right-click for actions"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!canAct) {
+                      onOpenPile(player.seat, 'command');
+                    }
+                  }}
                   onPointerEnter={(e) => {
                     if (firstCmdrCard) {
                       tableStore.setHovered({
@@ -349,8 +374,20 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                       card: firstCmdrCard,
                       mySeat,
                       sendCommand: onCommand,
-                      onQuickClick: () => onOpenPile(player.seat, 'command'),
+                      onQuickClick: () => {
+                        if (cmdClickTimerRef.current !== null) {
+                          clearTimeout(cmdClickTimerRef.current);
+                        }
+                        cmdClickTimerRef.current = window.setTimeout(() => {
+                          cmdClickTimerRef.current = null;
+                          onOpenPile(player.seat, 'command');
+                        }, 260);
+                      },
                       onDoubleClick: () => {
+                        if (cmdClickTimerRef.current !== null) {
+                          clearTimeout(cmdClickTimerRef.current);
+                          cmdClickTimerRef.current = null;
+                        }
                         sfx.cast();
                         onCommand(cmd.cast(firstCmdr.id));
                       },

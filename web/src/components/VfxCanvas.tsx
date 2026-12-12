@@ -41,7 +41,9 @@ function targetKey(target: Target): string {
 }
 
 function anchorCenter(key: string): { x: number; y: number } | null {
-  const el = document.querySelector(`[data-arrow-anchor="${key}"]`);
+  const el =
+    document.querySelector(`[data-arrow-anchor="drawer:${key}"]`) ??
+    document.querySelector(`[data-arrow-anchor="${key}"]`);
   if (!el) return null;
   const r = el.getBoundingClientRect();
   if (r.width === 0 && r.height === 0) return null;
@@ -64,6 +66,7 @@ export function triggerVfxChaosBurst(count = 4): void {
 interface VfxCanvasProps {
   arrows: Arrow[];
   version: number;
+  focusKey?: number | null;
 }
 
 /**
@@ -73,7 +76,7 @@ interface VfxCanvasProps {
  *
  * Automatically stops its requestAnimationFrame loop when completely idle!
  */
-export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version }) => {
+export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version, focusKey = null }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const arrowsRef = useRef<Arrow[]>(arrows);
   const particlesRef = useRef<Particle[]>([]);
@@ -82,6 +85,7 @@ export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version
   const lastTsRef = useRef<number>(0);
   const cachedLinesRef = useRef<ResolvedArrow[]>([]);
   const lastAnchorScanRef = useRef<number>(0);
+  const ensureRunningRef = useRef<(() => void) | null>(null);
 
   arrowsRef.current = arrows;
 
@@ -322,6 +326,7 @@ export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version
       lastTsRef.current = performance.now();
       rafRef.current = requestAnimationFrame(tick);
     };
+    ensureRunningRef.current = ensureRunning;
 
     // React to TableEvents from server or local stress simulation
     const unsubEvents = tableStore.onTableEvents((events: TableEvent[], _view, mySeat) => {
@@ -400,6 +405,9 @@ export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version
             }
           }
           sfx.attack();
+        } else if (kind === 'Arrow_added') {
+          lastAnchorScanRef.current = 0;
+          ensureRunning();
         } else if (kind === 'Moved') {
           const d = ev[1];
           if (d.from_zone?.[0] === 'Library' && d.to_zone?.[0] === 'Hand' && d.to_zone[1] === mySeat) {
@@ -421,7 +429,12 @@ export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version
     };
 
     const onVisibility = () => {
-      if (!document.hidden && (arrowsRef.current.length > 0 || particlesRef.current.length > 0)) {
+      if (
+        !document.hidden &&
+        (arrowsRef.current.length > 0 ||
+          particlesRef.current.length > 0 ||
+          shockwavesRef.current.length > 0)
+      ) {
         lastAnchorScanRef.current = 0;
         ensureRunning();
       }
@@ -437,6 +450,7 @@ export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version
     }
 
     return () => {
+      ensureRunningRef.current = null;
       stopLoop();
       unsubEvents();
       externalBurstTrigger = null;
@@ -445,17 +459,13 @@ export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version
     };
   }, []);
 
-  // Re-scan anchors whenever arrows array or view version updates
+  // Re-scan anchors whenever arrows array, view version, or opponent focus drawer changes
   useEffect(() => {
     lastAnchorScanRef.current = 0;
-    if (arrows.length > 0 && rafRef.current === null && !document.hidden) {
-      const canvas = canvasRef.current;
-      if (canvas) {
-        // Trigger a resize-safe nudge via synthetic custom event or direct check
-        window.dispatchEvent(new Event('resize'));
-      }
+    if (arrows.length > 0 && !document.hidden) {
+      ensureRunningRef.current?.();
     }
-  }, [arrows, version]);
+  }, [arrows, version, focusKey]);
 
   return <canvas ref={canvasRef} className="vfx-canvas" />;
 });

@@ -8,7 +8,7 @@ import {
   cmd,
   resolveCard,
 } from '../protocol';
-import { tableStore, useDragSession } from '../store/tableStore';
+import { tableStore, useDragMeta } from '../store/tableStore';
 import { springEngine } from '../engine/springs';
 import { startCardPointerGesture } from '../engine/usePointerDrag';
 import { sfx } from '../engine/sfx';
@@ -94,9 +94,10 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
   }) => {
     const arcRef = useRef<HTMLDivElement | null>(null);
     const slotRefs = useRef(new Map<number, HTMLDivElement>());
+    const prevIdsRef = useRef<Set<number>>(new Set());
     const hoverIdxRef = useRef<number>(-1);
     const [arcWidth, setArcWidth] = useState(720);
-    const drag = useDragSession();
+    const drag = useDragMeta();
 
     const orderedHand = useMemo<VisibleObject[]>(() => {
       const list = [...player.hand];
@@ -156,10 +157,61 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
 
     useEffect(() => {
       const currentIds = new Set(orderedHand.map((o) => o.id));
-      return () => {
-        currentIds.forEach((id) => springEngine.detach(`hand:${id}`));
-      };
+      prevIdsRef.current.forEach((id) => {
+        if (!currentIds.has(id)) {
+          springEngine.detach(`hand:${id}`);
+        }
+      });
+      prevIdsRef.current = currentIds;
     }, [orderedHand]);
+
+    useEffect(() => {
+      return () => {
+        prevIdsRef.current.forEach((id) => springEngine.detach(`hand:${id}`));
+        prevIdsRef.current = new Set();
+      };
+    }, []);
+
+    const handOrderIdsRef = useRef<number[]>(handOrderIds);
+    handOrderIdsRef.current = handOrderIds;
+
+    const handleCardPointerDown = useCallback(
+      (e: React.PointerEvent, obj: VisibleObject, card: CardRef | null) => {
+        e.stopPropagation();
+        startCardPointerGesture({
+          e,
+          sourceKind: 'hand',
+          sourceSeat: player.seat,
+          obj,
+          card,
+          handOrder: handOrderIdsRef.current,
+          mySeat,
+          sendCommand: onCommand,
+          onDoubleClick: () => {
+            if (mySeat === null) return;
+            if (card?.is_land) {
+              sfx.drop();
+              onCommand(
+                cmd.moveObject(obj.id, ['Battlefield', { seat: player.seat, position: null }], false),
+              );
+            } else {
+              sfx.cast();
+              onCommand(cmd.cast(obj.id));
+            }
+          },
+        });
+      },
+      [player.seat, mySeat, onCommand],
+    );
+
+    const handleCardContextMenu = useCallback(
+      (e: React.MouseEvent, obj: VisibleObject) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onOpenContextMenu(e, { kind: 'object', obj });
+      },
+      [onOpenContextMenu],
+    );
 
     const isHandDropActive = drag?.activeDropZone === `hand:${player.seat}`;
     const reorderTargetIdx =
@@ -258,36 +310,8 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
                     castableHint={isCastable}
                     isDraggingOut={isDraggingOut}
                     enableSpringTap={false}
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      startCardPointerGesture({
-                        e,
-                        sourceKind: 'hand',
-                        sourceSeat: player.seat,
-                        obj,
-                        card,
-                        handOrder: handOrderIds,
-                        mySeat,
-                        sendCommand: onCommand,
-                        onDoubleClick: () => {
-                          if (mySeat === null) return;
-                          if (card?.is_land) {
-                            sfx.drop();
-                            onCommand(
-                              cmd.moveObject(obj.id, ['Battlefield', { seat: player.seat, position: null }], false),
-                            );
-                          } else {
-                            sfx.cast();
-                            onCommand(cmd.cast(obj.id));
-                          }
-                        },
-                      });
-                    }}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      onOpenContextMenu(e, { kind: 'object', obj });
-                    }}
+                    onPointerDownObj={handleCardPointerDown}
+                    onContextMenuObj={handleCardContextMenu}
                   />
                 </div>
               );

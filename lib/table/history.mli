@@ -62,5 +62,13 @@ val undo_with_events : t -> actor:Seat.t -> (t * Log_entry.t list * Table_event.
 (** Replace current state directly for seat registration / room setup (clears no log). *)
 val update_state : t -> State.t -> t
 
+(** Register a new player and splice them into every [undo_stack] frame so Undo never
+    deletes newly joined players or creates seat-token collisions. *)
+val add_player : t -> name:string -> (t * Seat.t, Error.t) Result.t
+
+(** Rename a player in current state and across every [undo_stack] frame so Undo
+    preserves player display names consistently. *)
+val rename_player : t -> seat:Seat.t -> name:string -> (t, Error.t) Result.t
+
 val view_for_viewer : t -> Viewer.t -> View.t
 val log_for_viewer : t -> Viewer.t -> Visible_log_entry.t list
