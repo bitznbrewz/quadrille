@@ -1,6 +1,6 @@
 (** Room management, seat token authentication, per-viewer WebSocket broadcasting,
-    append-only WAL + current-state snapshot persistence, and typed local-seat hooks
-    for Quadrille Table. *)
+    append-only WAL + current-state snapshot persistence, in-process Fourtop AI bot
+    management, and typed local-seat hooks for Quadrille Table. *)
 
 open! Core
 open Async
@@ -40,8 +40,18 @@ module Manager : sig
     -> ?debounce_snapshot_delay:Time_ns.Span.t
     -> data_dir:string
     -> scryfall:Scryfall.t
+    -> ?sparky_config:Bot_seat.Sparky_config.t
+    -> ?allow_spark_host_override:bool
+    -> ?bot_think_delay:Time_ns.Span.t
+    -> ?presets:Bot_decks.Preset.t list
     -> unit
     -> t
+
+  val preset_summaries : t -> Protocol.Bot_preset_deck.t list
+  val sparky_default_host : t -> string
+
+  (** Stop all running in-process bot seats across all rooms (e.g. on server shutdown). *)
+  val close_all_bots : t -> unit
 
   (** Handle a single WebSocket client lifecycle until disconnect. *)
   val handle_connection

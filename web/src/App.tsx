@@ -1,8 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   ArrowSource,
+  BotControlAction,
+  BotPresetDeck,
+  BotSeatInfo,
   ClientMsg,
   Command,
+  QueuedBotConfig,
   Seat,
   ServerMsg,
   cmd,
@@ -21,6 +25,7 @@ import { ContextMenu, ContextMenuTarget } from './components/ContextMenu';
 import { DragGhost } from './components/DragGhost';
 import { HandArc } from './components/HandArc';
 import {
+  AddBotModal,
   CheatSheetModal,
   DeckImportModal,
   LibraryViewerModal,
@@ -141,12 +146,21 @@ export const App: React.FC = () => {
 
   const [joinedRoom, setJoinedRoom] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
-
   // Store subscriptions — NOTE: App does NOT subscribe to hover, drag, selection, or optimistic positions!
   const { viewer, view, version, canUndo, catalog } = useTableView();
   const ui = useTableUi();
   const sfxEnabled = useSyncExternalStore(sfx.subscribe, sfx.isEnabled);
 
+  const [maxSeats, setMaxSeats] = useState(4);
+  const [botSeats, setBotSeats] = useState<BotSeatInfo[]>([]);
+  const [hasHumanPlayers, setHasHumanPlayers] = useState(false);
+  const [botPresets, setBotPresets] = useState<BotPresetDeck[]>([]);
+  const [sparkyDefaultHost, setSparkyDefaultHost] = useState('');
+  const [lobbyBots, setLobbyBots] = useState<Record<number, QueuedBotConfig>>({});
+  const [addBotModalTarget, setAddBotModalTarget] = useState<
+    null | { mode: 'lobby'; slotIndex: number } | { mode: 'table'; seatNumber: number }
+  >(null);
+  const [addingBot, setAddingBot] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; target: ContextMenuTarget } | null>(null);
   const [showDeckImport, setShowDeckImport] = useState(false);
   const [importStatus, setImportStatus] = useState<{ loading: boolean; importedCards?: number; warnings?: string[] }>({
@@ -170,6 +184,24 @@ export const App: React.FC = () => {
   const seqRef = useRef(1);
   const reconnectTimerRef = useRef<number | null>(null);
   const keepaliveTimerRef = useRef<number | null>(null);
+  const pendingLobbyBotsRef = useRef<QueuedBotConfig[]>([]);
+  const pendingAddBotRef = useRef<{ seq: number; prevBotCount: number } | null>(null);
+  const botSeatsCountRef = useRef(0);
+
+  useEffect(() => {
+    fetch('/api/bot-presets')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { sparky_default_host?: string; presets?: BotPresetDeck[] } | null) => {
+        if (!data) return;
+        if (typeof data.sparky_default_host === 'string') {
+          setSparkyDefaultHost(data.sparky_default_host);
+        }
+        if (Array.isArray(data.presets)) setBotPresets(data.presets);
+      })
+      .catch(() => {
+        // presets will also arrive over WebSocket once joined
+      });
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -218,11 +250,17 @@ export const App: React.FC = () => {
   const startStressMode = useCallback(() => {
     stopNetwork();
     tableStore.resetSession();
+    botSeatsCountRef.current = 0;
+    pendingAddBotRef.current = null;
+    setAddingBot(false);
+    setHasHumanPlayers(false);
+    setBotSeats([]);
     const ctrl = createStressController();
     stressCtrlRef.current = ctrl;
     tableStore.setStressMode(true);
     tableStore.setChatDrawerOpen(false);
     tableStore.setViewer(['Seat', 0]);
+    setMaxSeats(6);
     setJoinedRoom('stress-6p');
     setConnected(true);
     tableStore.applyServerView(ctrl.initialPayload());
@@ -240,6 +278,43 @@ export const App: React.FC = () => {
     window.history.replaceState({}, '', url.toString());
   }, []);
 
+  const sendAddBot = useCallback(
+    (cfg: QueuedBotConfig) => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        pendingAddBotRef.current = null;
+        setAddingBot(false);
+        showToast('Cannot add bot: not connected to server.');
+        return;
+      }
+      const seq = seqRef.current++;
+      pendingAddBotRef.current = { seq, prevBotCount: botSeatsCountRef.current };
+      setAddingBot(true);
+      ws.send(
+        JSON.stringify([
+          'Add_bot',
+          {
+            seq,
+            name: cfg.name,
+            persona: [cfg.persona],
+            engine: [cfg.engine],
+            deck: cfg.deck,
+            spark_host: cfg.spark_host,
+          },
+        ] as ClientMsg),
+      );
+    },
+    [showToast],
+  );
+
+  const sendControlBot = useCallback(
+    (seat: Seat, action: BotControlAction) => {
+      const seq = seqRef.current++;
+      sendMsg(['Control_bot', { seq, seat, action }]);
+    },
+    [sendMsg],
+  );
+
   const connectToRoom = useCallback(
     (roomCode: string, displayName: string, maxSeats: number, asSpectator: boolean) => {
       stressCtrlRef.current = null;
@@ -256,6 +331,11 @@ export const App: React.FC = () => {
       url.searchParams.delete('stress');
       window.history.replaceState({}, '', url.toString());
 
+      botSeatsCountRef.current = 0;
+      pendingAddBotRef.current = null;
+      setAddingBot(false);
+      setHasHumanPlayers(false);
+      setBotSeats([]);
       setJoinedRoom(cleanRoom);
 
       const openWs = () => {
@@ -295,8 +375,48 @@ export const App: React.FC = () => {
             if (msg[0] === 'Welcome') {
               const w = msg[1];
               tableStore.setViewer(w.viewer);
+              setMaxSeats(w.max_seats);
               if (w.token) {
                 localStorage.setItem(tokenStorageKey(w.room), w.token);
+              }
+              if (pendingLobbyBotsRef.current.length > 0) {
+                const queued = [...pendingLobbyBotsRef.current];
+                pendingLobbyBotsRef.current = [];
+                for (const botCfg of queued) {
+                  const seq = seqRef.current++;
+                  ws.send(
+                    JSON.stringify([
+                      'Add_bot',
+                      {
+                        seq,
+                        name: botCfg.name,
+                        persona: [botCfg.persona],
+                        engine: [botCfg.engine],
+                        deck: botCfg.deck,
+                        spark_host: botCfg.spark_host,
+                      },
+                    ] as ClientMsg),
+                  );
+                }
+              }
+            } else if (msg[0] === 'Bots') {
+              const b = msg[1];
+              botSeatsCountRef.current = b.bots.length;
+              setBotSeats(b.bots);
+              setHasHumanPlayers(Boolean(b.has_human_players));
+              setMaxSeats(b.max_seats);
+              setBotPresets(b.presets);
+              setSparkyDefaultHost(b.sparky_default_host);
+              if (pendingAddBotRef.current !== null) {
+                if (b.bots.length > pendingAddBotRef.current.prevBotCount) {
+                  pendingAddBotRef.current = null;
+                  setAddingBot(false);
+                } else if (b.bots.length < pendingAddBotRef.current.prevBotCount) {
+                  pendingAddBotRef.current = {
+                    ...pendingAddBotRef.current,
+                    prevBotCount: b.bots.length,
+                  };
+                }
               }
             } else if (msg[0] === 'View') {
               const payload = msg[1];
@@ -316,6 +436,13 @@ export const App: React.FC = () => {
             } else if (msg[0] === 'Error') {
               if (msg[1].seq !== null && msg[1].seq !== undefined) {
                 tableStore.clearOptimisticUpToSeq(msg[1].seq);
+                if (pendingAddBotRef.current && pendingAddBotRef.current.seq === msg[1].seq) {
+                  pendingAddBotRef.current = null;
+                  setAddingBot(false);
+                }
+              } else if (pendingAddBotRef.current) {
+                pendingAddBotRef.current = null;
+                setAddingBot(false);
               }
               setImportStatus((prev) => (prev.loading ? { ...prev, loading: false } : prev));
               showToast(`Server: ${msg[1].message}`);
@@ -327,6 +454,8 @@ export const App: React.FC = () => {
 
         ws.onclose = () => {
           setConnected(false);
+          pendingAddBotRef.current = null;
+          setAddingBot(false);
           if (keepaliveTimerRef.current !== null) {
             clearInterval(keepaliveTimerRef.current);
             keepaliveTimerRef.current = null;
@@ -551,6 +680,14 @@ export const App: React.FC = () => {
           className="lobby-card"
           onSubmit={(e) => {
             e.preventDefault();
+            const queued = Object.entries(lobbyBots)
+              .filter(([slotStr]) => {
+                const slot = parseInt(slotStr, 10);
+                return slot < maxSeatsInput && (joinAsSpectator || slot > 0);
+              })
+              .sort(([a], [b]) => parseInt(a, 10) - parseInt(b, 10))
+              .map(([, cfg]) => cfg);
+            pendingLobbyBotsRef.current = queued;
             connectToRoom(roomInput, nameInput, maxSeatsInput, joinAsSpectator);
           }}
         >
@@ -604,6 +741,55 @@ export const App: React.FC = () => {
               Spectate
             </label>
           </div>
+
+          <div className="lobby-seats-box">
+            <div className="lobby-seats-title">Seats ({maxSeatsInput})</div>
+            {Array.from({ length: maxSeatsInput }, (_, idx) => {
+              const isYouSlot = !joinAsSpectator && idx === 0;
+              const queuedBot = lobbyBots[idx];
+              return (
+                <div key={idx} className="lobby-seat-row">
+                  <span className="lobby-seat-label">Seat {idx + 1}</span>
+                  {isYouSlot ? (
+                    <span className="lobby-seat-you">{nameInput.trim() || 'You'}</span>
+                  ) : queuedBot ? (
+                    <div className="lobby-seat-bot">
+                      <span>
+                        <strong>{queuedBot.name || queuedBot.deckLabel}</strong>{' '}
+                        <span className="lobby-seat-meta">
+                          ({queuedBot.persona} · {queuedBot.engine === 'Sparky_llm' ? 'Sparky' : 'Heuristic'})
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        className="bot-ctrl-btn danger"
+                        onClick={() =>
+                          setLobbyBots((prev) => {
+                            const next = { ...prev };
+                            delete next[idx];
+                            return next;
+                          })
+                        }
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="lobby-seat-empty">
+                      <span>Open seat</span>
+                      <button
+                        type="button"
+                        onClick={() => setAddBotModalTarget({ mode: 'lobby', slotIndex: idx })}
+                      >
+                        + Add Bot
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
           <button type="submit" className="primary" style={{ width: '100%', padding: '10px 14px' }}>
             Join Table
           </button>
@@ -616,6 +802,18 @@ export const App: React.FC = () => {
             ⚡ Launch Offline 6-Player × 40-Card Stress Test (?stress=6p)
           </button>
         </form>
+        {addBotModalTarget?.mode === 'lobby' && (
+          <AddBotModal
+            seatLabel={`Seat ${addBotModalTarget.slotIndex + 1}`}
+            presets={botPresets}
+            sparkyDefaultHost={sparkyDefaultHost}
+            onClose={() => setAddBotModalTarget(null)}
+            onAdd={(cfg) => {
+              setLobbyBots((prev) => ({ ...prev, [addBotModalTarget.slotIndex]: cfg }));
+              setAddBotModalTarget(null);
+            }}
+          />
+        )}
       </div>
     );
   }
@@ -634,6 +832,11 @@ export const App: React.FC = () => {
 
   const detailsPlayer =
     detailsSeat !== null && view ? view.players.find((p) => p.seat === detailsSeat) ?? null : null;
+
+  const botBySeat = new Map<Seat, BotSeatInfo>(botSeats.map((b) => [b.seat, b]));
+  const canManageBots = !ui.stressMode && (mySeat !== null || !hasHumanPlayers);
+  const emptySeatCount = view && !ui.stressMode ? Math.max(0, maxSeats - view.players.length) : 0;
+  const totalOpponentSlots = opponents.length + emptySeatCount;
 
   return (
     <div className="table-shell">
@@ -701,6 +904,17 @@ export const App: React.FC = () => {
         <div className="topbar-spacer" />
 
         <div className="topbar-group">
+          {view && canManageBots && emptySeatCount > 0 && (
+            <button
+              className="bot-add-topbar"
+              disabled={addingBot}
+              onClick={() =>
+                setAddBotModalTarget({ mode: 'table', seatNumber: view.players.length + 1 })
+              }
+            >
+              + Add Bot ({emptySeatCount} open)
+            </button>
+          )}
           {viewer && (
             <span className="room-badge">
               {viewer[0] === 'Spectator' ? 'Spectator' : `Seat ${viewer[1] + 1}`}
@@ -771,20 +985,23 @@ export const App: React.FC = () => {
             <div style={{ padding: 32, color: '#94a3b8' }}>Connecting to room {joinedRoom}…</div>
           ) : (
             <>
-              {opponents.length > 0 && (
-                <div className={`opponents-grid count-${Math.min(5, opponents.length)}`}>
+              {totalOpponentSlots > 0 && (
+                <div className={`opponents-grid count-${Math.min(5, totalOpponentSlots)}`}>
                   {opponents.map((opp) => (
                     <PlayerArea
                       key={opp.seat}
                       player={opp}
                       allPlayers={view.players}
                       catalog={catalog}
+                      botInfo={botBySeat.get(opp.seat)}
                       isSelf={false}
                       isActiveTurn={view.active_player === opp.seat}
                       hasPriority={view.priority === opp.seat}
                       mySeat={mySeat}
                       pendingPickMode={pendingPickMode}
                       onCommand={sendCommand}
+                      canControlBot={canManageBots}
+                      onControlBot={canManageBots ? sendControlBot : undefined}
                       onOpenContextMenu={handleOpenContextMenu}
                       onOpenPile={handleOpenPile}
                       onOpenPlayerDetails={setDetailsSeat}
@@ -792,6 +1009,30 @@ export const App: React.FC = () => {
                       onPickTargetPlayer={handlePickTargetPlayer}
                     />
                   ))}
+                  {Array.from({ length: emptySeatCount }, (_, idx) => {
+                    const seatNum = view.players.length + idx + 1;
+                    return (
+                      <div key={`empty-${seatNum}`} className="empty-seat-card">
+                        <div className="empty-seat-title">Seat {seatNum} — Open Seat</div>
+                        <p className="empty-seat-sub">
+                          {canManageBots
+                            ? 'Invite a friend with the room link, or seat an AI Commander bot powered by Fourtop.'
+                            : 'Invite a friend with the room link.'}
+                        </p>
+                        {canManageBots && (
+                          <button
+                            className="primary"
+                            disabled={addingBot}
+                            onClick={() =>
+                              setAddBotModalTarget({ mode: 'table', seatNumber: seatNum })
+                            }
+                          >
+                            {addingBot ? 'Seating Bot…' : '+ Add Bot'}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
 
@@ -943,6 +1184,20 @@ export const App: React.FC = () => {
       )}
 
       {showCheatSheet && <CheatSheetModal onClose={() => setShowCheatSheet(false)} />}
+
+      {addBotModalTarget?.mode === 'table' && canManageBots && (
+        <AddBotModal
+          seatLabel={`Seat ${addBotModalTarget.seatNumber}`}
+          presets={botPresets}
+          sparkyDefaultHost={sparkyDefaultHost}
+          submitting={addingBot}
+          onClose={() => setAddBotModalTarget(null)}
+          onAdd={(cfg) => {
+            sendAddBot(cfg);
+            setAddBotModalTarget(null);
+          }}
+        />
+      )}
 
       {toast && <div className="toast-bar">{toast}</div>}
     </div>

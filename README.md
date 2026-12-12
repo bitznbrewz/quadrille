@@ -97,11 +97,13 @@ A browser-based, manual-first virtual tabletop for 2–6 players with turn struc
 # 1. Build the browser frontend (once, or after web/ changes)
 cd web && npm install && npm run build && cd ..
 
-# 2. Start the local Quadrille Table server
-opam exec --switch=oxcaml -- dune exec quadrille -- table serve -port 8080
+# 2. Start the local Quadrille Table server (optional Sparky Flare flags for AI bots)
+opam exec --switch=oxcaml -- dune exec quadrille -- table serve -port 8080 -spark-host 192.168.1.179 -spark-port 8000 -model inkling-2-mini
 ```
 
 Open `http://localhost:8080/` in your browser, pick a room code, and share the link. Room state and the Scryfall card cache are stored outside the repository under `~/.local/share/quadrille-table` by default (override with `-data-dir`).
+
+**Fourtop AI Bot Seats:** Click **+ Add Bot** on any open seat in the lobby or at the table to seat an in-process OCaml bot over an in-memory `Async.Pipe` (sharing the exact same `View.for_viewer` hidden-information firewall as human players). Choose any preset deck (`data/playgroup_pod.json`, `decks/*.txt`, or built-in samples) or paste any Moxfield/plain-text decklist, pick a persona (`Politician`, `Archenemy`, `Timmy`, or `Control`), and select **Sparky LLM** (`inkling-2-mini` + `Social_ledger` table talk with automatic fast **Heuristic** fallback if Sparky is asleep) or **Fast Heuristic**. Pause/Resume or Undo anytime to fix triggers or take over a seat.
 
 **Exposing to remote players via a tunnel:** Run the server locally on port `8080` and publish it through a tunnel (neither tool is installed or configured automatically):
 
@@ -123,7 +125,7 @@ Share the resulting `https://.../?room=<your-room>` link with your playgroup.
 | `lib/pod/` | `quadrille.pod` — Functorized `Match_runner.Make`, `Rpc_server`, `Seat_agent`, `Openai_agent` (Sparky Flare / `llama.cpp` telemetry & JSON salvage), and `Heuristic_agent` |
 | `lib/goldfish/` | `quadrille.goldfish` — `Mana`, `Card`, `Card_db`, `Deck`, `Game_state`, `Strategy`, `Stats`, and multi-domain `Simulator` |
 | `lib/table/` | `quadrille.table` — Pure immutable tabletop core (`State`, `View`, `History`, `Rng`, turn/priority skeleton, hidden-info firewall) |
-| `lib/table_server/` | `quadrille.table_server` — `cohttp-async` + `cohttp_async_websocket` server, room persistence, seat tokens, Scryfall bulk deck importer |
+| `lib/table_server/` | `quadrille.table_server` — `cohttp-async` + `cohttp_async_websocket` server, room persistence, seat tokens, Scryfall bulk deck importer, and in-process Fourtop AI bots (`Bot_macros`, `Bot_decks`, `Bot_bridge`, `Bot_seat`) |
 | `web/` | TypeScript / React / Vite browser frontend for Quadrille Table (builds to gitignored `web/dist/`) |
 | `test/core/` | `ppx_expect` suite for `quadrille.core` mana parsing, exact bipartite solver property/differential tests, multi-face metadata, decklists, and 6k catalog auditing |
 | `test/pod/` | `ppx_expect` suite for protocol, hidden-info invariants, RPC round-trip, and LLM request shaping |

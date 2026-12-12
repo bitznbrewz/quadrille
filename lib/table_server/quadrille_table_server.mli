@@ -5,6 +5,10 @@ open Async
 
 module Protocol = Protocol
 module Scryfall = Scryfall
+module Bot_macros = Bot_macros
+module Bot_decks = Bot_decks
+module Bot_bridge = Bot_bridge
+module Bot_seat = Bot_seat
 module Room = Room
 
 type t
@@ -23,6 +27,10 @@ val start
   -> ?max_rooms:int
   -> ?snapshot_interval:int
   -> ?scryfall_resolver:Scryfall.resolver
+  -> ?sparky_config:Bot_seat.Sparky_config.t
+  -> ?allow_spark_host_override:bool
+  -> ?bot_think_delay:Time_ns.Span.t
+  -> ?presets:Bot_decks.Preset.t list
   -> unit
   -> t Deferred.t
 
