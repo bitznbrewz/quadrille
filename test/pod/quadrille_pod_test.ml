@@ -1050,8 +1050,109 @@ let%expect_test "sequential bargaining, anti-echo structured Accept, and retroac
                 table_verdicts
                 (List.rev !seat0_verdicts))
         then incr e2e_private_verdict_mismatches;
-        let _, all_deeds = Event.extract_public_deeds_since ~after_seq:0 m.events in
         let evs = Array.of_list m.events in
+        (* Item 6: Independent raw-event recount of hostile deeds (does NOT call
+           Event.extract_public_deeds_since). Returns (deed_seq, resolve_seq, actor, victim). *)
+        let raw_hostile_deeds =
+          let attacker = ref None in
+          let in_combat = ref false in
+          let cast_info = Ids.Stack_item_id.Table.create () in
+          let counter_targets = Ids.Stack_item_id.Table.create () in
+          let pre_destroys = ref [] in
+          let burn_creature_ctx = ref None in
+          let out = ref [] in
+          Array.iter evs ~f:(fun ev ->
+            let seq = Ids.Event_seq.to_int ev.seq in
+            match ev.payload with
+            | Turn_started _ | Combat_damage_dealt _ ->
+              attacker := None;
+              in_combat := false;
+              pre_destroys := [];
+              burn_creature_ctx := None
+            | Phase_changed { phase; _ } ->
+              pre_destroys := [];
+              burn_creature_ctx := None;
+              in_combat := Phase.equal phase Combat_damage;
+              (match phase with
+               | Declare_attackers | Declare_blockers | Combat_damage -> ()
+               | _ -> attacker := None)
+            | Combat_declared { attacker_seat; _ } ->
+              attacker := Some attacker_seat;
+              pre_destroys := [];
+              burn_creature_ctx := None
+            | Life_changed { seat = victim; old_life; new_life; reason } ->
+              if new_life < old_life
+                 && (String.is_prefix reason ~prefix:"combat ("
+                     || String.is_prefix reason ~prefix:"trample (")
+              then (
+                match !attacker with
+                | Some atk when not (Seat.equal atk victim) ->
+                  out := (seq, seq, atk, victim) :: !out
+                | _ -> ())
+            | Spell_cast { seat; stack_id; target; _ } ->
+              Hashtbl.set cast_info ~key:stack_id ~data:(seat, seq);
+              (match target with
+               | Some (Action.Target.Stack_item tid) ->
+                 Hashtbl.add_multi counter_targets ~key:tid ~data:(seat, seq)
+               | _ -> ());
+              pre_destroys := [];
+              burn_creature_ctx := None
+            | Stack_countered { stack_id; countered_by; _ } ->
+              pre_destroys := [];
+              burn_creature_ctx := None;
+              (match Hashtbl.find cast_info stack_id with
+               | Some (victim, _) when not (Seat.equal countered_by victim) ->
+                 let c_seq =
+                   Hashtbl.find_multi counter_targets stack_id
+                   |> List.find_map ~f:(fun (c, s) ->
+                     if Seat.equal c countered_by then Some s else None)
+                   |> Option.value ~default:seq
+                 in
+                 out := (c_seq, seq, countered_by, victim) :: !out
+               | _ -> ())
+            | Permanent_destroyed { owner; _ } ->
+              (match !burn_creature_ctx with
+               | Some (actor, res_seq, c_seq) when seq - res_seq <= 5 ->
+                 if not (Seat.equal actor owner)
+                 then out := (c_seq, seq, actor, owner) :: !out
+               | _ ->
+                 if not !in_combat
+                 then pre_destroys := (seq, owner) :: !pre_destroys)
+            | Stack_resolved { stack_id; controller = actor; effect_summary; _ } ->
+              burn_creature_ctx := None;
+              let c_seq =
+                match Hashtbl.find cast_info stack_id with
+                | Some (_, cs) -> cs
+                | None -> seq
+              in
+              if String.is_substring effect_summary ~substring:"Destroyed "
+                 || String.is_substring effect_summary ~substring:"destroyed "
+              then
+                List.iter (List.rev !pre_destroys) ~f:(fun (dseq, victim) ->
+                  if seq - dseq <= 20 && not (Seat.equal actor victim)
+                  then out := (c_seq, seq, actor, victim) :: !out);
+              pre_destroys := [];
+              if String.is_prefix effect_summary ~prefix:"Dealt "
+              then (
+                let after = String.drop_prefix effect_summary 6 in
+                match String.substr_index after ~pattern:" damage to " with
+                | Some idx ->
+                  let tgt = String.drop_prefix after (idx + 11) |> String.strip in
+                  (match Seat.of_prefix tgt with
+                   | Some victim when not (Seat.equal actor victim) ->
+                     out := (c_seq, seq, actor, victim) :: !out
+                   | Some _ -> ()
+                   | None -> burn_creature_ctx := Some (actor, seq, c_seq))
+                | None -> ())
+              else if String.is_prefix
+                        effect_summary
+                        ~prefix:"Entered battlefield and dealt "
+              then
+                List.iter (Seat.opponents actor) ~f:(fun victim ->
+                  out := (c_seq, seq, actor, victim) :: !out)
+            | _ -> ());
+          List.rev !out
+        in
         Array.iteri evs ~f:(fun i ev ->
           match ev.payload with
           | Deal_agreed { deal } ->
@@ -1079,12 +1180,10 @@ let%expect_test "sequential bargaining, anti-echo structured Accept, and retroac
                   && d.created_seq = deal.created_seq
                 | _ -> false)
             in
-            (* Independently recount first violating deed strictly after created_seq *)
+            (* Independently recount first violating raw deed strictly after created_seq *)
             let first_violation =
-              List.find all_deeds ~f:(fun deed ->
-                let s = Table_talk.Public_deed.seq deed in
-                let actor, victim, _ = Table_talk.Public_deed.actor_victim_desc deed in
-                s > deal.created_seq
+              List.find raw_hostile_deeds ~f:(fun (deed_seq, _res_seq, actor, victim) ->
+                deed_seq > deal.created_seq
                 && ((Seat.equal actor deal.proposer && Seat.equal victim deal.counterparty)
                     || (Seat.equal actor deal.counterparty && Seat.equal victim deal.proposer)))
             in
@@ -1093,8 +1192,8 @@ let%expect_test "sequential bargaining, anti-echo structured Accept, and retroac
                incr e2e_honored;
                let violated_before_j =
                  match first_violation with
-                 | Some d ->
-                   Table_talk.Public_deed.seq d < Ids.Event_seq.to_int evs.(j).seq
+                 | Some (_deed_seq, res_seq, _, _) ->
+                   res_seq < Ids.Event_seq.to_int evs.(j).seq
                  | None -> false
                in
                if violated_before_j then incr e2e_verdict_mismatches
@@ -1106,12 +1205,8 @@ let%expect_test "sequential bargaining, anti-echo structured Accept, and retroac
                    } ) ->
                (match first_violation with
                 | None -> incr retro_breaks
-                | Some v_deed ->
-                  let expected_culprit, _, _ =
-                    Table_talk.Public_deed.actor_victim_desc v_deed
-                  in
-                  let v_seq = Table_talk.Public_deed.seq v_deed in
-                  if v_seq >= Ids.Event_seq.to_int evs.(j).seq
+                | Some (_deed_seq, res_seq, expected_culprit, _) ->
+                  if res_seq >= Ids.Event_seq.to_int evs.(j).seq
                   then incr retro_breaks
                   else (
                     incr e2e_real_broken;
@@ -1142,18 +1237,18 @@ let%expect_test "sequential bargaining, anti-echo structured Accept, and retroac
       }
     in
     let l_after = Table_talk.Social_ledger.record_deal l0 deal_after_combat in
-    let pre_deal_log =
-      [ "[T03 #0050] Seat_1 attacked with 1 creature(s)"
-      ; "[T03 #0052] Combat: Goblin Guide dealt 2 to Seat_0"
-      ; "[T03 #0060] DEAL AGREED (Seat_0 <-> Seat_1, truce until T4): \"truce\""
+    let pre_deal_deeds =
+      [ Table_talk.Public_deed.Combat_damage
+          { seq = 52; attacker = Seat_1; victim = Seat_0; amount = 2 }
       ]
     in
     let _, retro_changes =
-      Table_talk.Social_ledger.reconcile_with_public_log
+      Table_talk.Social_ledger.reconcile_with_deeds
         l_after
         ~self:Seat_0
         ~current_turn:3
-        ~recent_public_log:pre_deal_log
+        ~max_seq:60
+        ~deeds:pre_deal_deeds
     in
     printf "Unit pre-deal combat ignored: changes=%d\n" (List.length retro_changes);
     (* Symmetric Dont_attack_me: proposer attacking counterparty also breaks it *)
@@ -1169,17 +1264,18 @@ let%expect_test "sequential bargaining, anti-echo structured Accept, and retroac
       }
     in
     let l_sym = Table_talk.Social_ledger.record_deal l0 sym_deal in
-    let proposer_attacks_log =
-      [ "[T04 #0050] Seat_0 attacked with 1 creature(s)"
-      ; "[T04 #0052] Combat: Serra Angel dealt 4 to Seat_2"
+    let proposer_attacks_deeds =
+      [ Table_talk.Public_deed.Combat_damage
+          { seq = 52; attacker = Seat_0; victim = Seat_2; amount = 4 }
       ]
     in
     let _, sym_changes =
-      Table_talk.Social_ledger.reconcile_with_public_log
+      Table_talk.Social_ledger.reconcile_with_deeds
         l_sym
         ~self:Seat_0
         ~current_turn:4
-        ~recent_public_log:proposer_attacks_log
+        ~max_seq:52
+        ~deeds:proposer_attacks_deeds
     in
     printf
       "Symmetric Dont_attack_me broken by proposer: %b\n"
@@ -1227,7 +1323,7 @@ let%expect_test "sequential bargaining, anti-echo structured Accept, and retroac
     |}]
 ;;
 
-let%expect_test "round-2 regressions: multi-deal seq isolation, pre-deal stack spell, sexp default, text intent, active_seat guard" =
+let%expect_test "round-2/3 regressions: multi-deal seq isolation, pre-deal stack spell, sexp default, text intent, counterspell+opt, canonical echo" =
   (* 1. Round-2 Item 1: Recording Deal B while Deal A is active MUST NOT skip unreconciled deeds for Deal A *)
   let l0 = Table_talk.Social_ledger.empty ~self:Seat_0 in
   let deal_a : Table_talk.Deal_entry.t =
@@ -1405,126 +1501,147 @@ let%expect_test "round-2 regressions: multi-deal seq isolation, pre-deal stack s
       | Decline _ | Banter -> false)
   in
   printf "Text fallback ever produces Accept/Propose/Counter=%b\n" any_deal_formed_from_text;
-  (* 5. Round-2 Item 5: ?active_seat fallback must NOT blame a later turn's active_seat *)
-  let deal_s1_s2 : Table_talk.Deal_entry.t =
-    { proposer = Seat_1
-    ; counterparty = Seat_2
+  (* 5. Round-3 Item 1: Counterspell cast before deal followed by later cast (Opt) MUST NOT break deal;
+     mirror case (counterspell cast after deal) MUST break with right culprit. *)
+  let sol_ring_id = Ids.Stack_item_id.of_int 101 in
+  let counter_id = Ids.Stack_item_id.of_int 102 in
+  let opt_id = Ids.Stack_item_id.of_int 103 in
+  let cs_opt_events : Event.t list =
+    [ { seq = Ids.Event_seq.of_int 100
+      ; turn = 4
+      ; payload =
+          Spell_cast
+            { seat = Seat_0
+            ; stack_id = sol_ring_id
+            ; card_name = "Sol Ring"
+            ; from_command_zone = false
+            ; target = None
+            }
+      }
+    ; { seq = Ids.Event_seq.of_int 102
+      ; turn = 4
+      ; payload =
+          Spell_cast
+            { seat = Seat_1
+            ; stack_id = counter_id
+            ; card_name = "Counterspell"
+            ; from_command_zone = false
+            ; target = Some (Stack_item sol_ring_id)
+            }
+      }
+    ; { seq = Ids.Event_seq.of_int 106
+      ; turn = 4
+      ; payload =
+          Spell_cast
+            { seat = Seat_1
+            ; stack_id = opt_id
+            ; card_name = "Opt"
+            ; from_command_zone = false
+            ; target = None
+            }
+      }
+    ; { seq = Ids.Event_seq.of_int 107
+      ; turn = 4
+      ; payload =
+          Stack_resolved
+            { stack_id = opt_id
+            ; card_name = "Opt"
+            ; controller = Seat_1
+            ; effect_summary = "Drew 1 card(s)"
+            }
+      }
+    ; { seq = Ids.Event_seq.of_int 109
+      ; turn = 4
+      ; payload =
+          Stack_countered
+            { stack_id = sol_ring_id
+            ; card_name = "Sol Ring"
+            ; countered_by = Seat_1
+            }
+      }
+    ]
+  in
+  let cs_max_seq, cs_deeds = Event.extract_public_deeds_since ~after_seq:105 cs_opt_events in
+  let pre_cs_truce : Table_talk.Deal_entry.t =
+    { proposer = Seat_0
+    ; counterparty = Seat_1
     ; kind = Truce
-    ; summary = "s1 s2 truce"
+    ; summary = "truce after counterspell cast"
     ; turn_made = 4
     ; expires_turn = 6
     ; status = Active
-    ; created_seq = 700
+    ; created_seq = 105
     }
   in
-  let l_t5 = Table_talk.Social_ledger.record_deal l0 deal_s1_s2 in
-  let cross_turn_log =
-    [ "[T04 #0715] Combat: Gruul Spellbreaker dealt 4 to Seat_1"
-    ; "[T05 #0800] --- Turn 5 (Seat_2) ---"
-    ; "[T05 #0850] Seat_2 played land Forest"
-    ]
-  in
-  let _, cross_ch =
-    Table_talk.Social_ledger.reconcile_with_public_log
-      ~active_seat:Seat_2
-      l_t5
-      ~self:Seat_0
-      ~current_turn:5
-      ~recent_public_log:cross_turn_log
-  in
-  printf "Cross-turn active_seat fallback does not misblame Seat_2: changes=%d\n" (List.length cross_ch);
-  (* 6. Item 6A/6B/6C hardened text & structured checks *)
-  let mk proposer counterparty kind : Table_talk.Deal_entry.t =
-    { proposer
-    ; counterparty
-    ; kind
-    ; summary = "s"
-    ; turn_made = 4
-    ; expires_turn = 5
-    ; status = Active
-    ; created_seq = 99
-    }
-  in
-  let l_burn =
-    Table_talk.Social_ledger.record_deal
-      (Table_talk.Social_ledger.empty ~self:Seat_0)
-      (mk Seat_2 Seat_3 Spare_board)
-  in
-  let burn_log =
-    [ "[T04 #0100] Seat_1 cast Lightning Bolt"
-    ; "[T04 #0101] Resolved Lightning Bolt (Seat_1): Dealt 3 damage to Grizzly Bears"
-    ; "[T04 #0102] Seat_2's Grizzly Bears destroyed -> Graveyard"
-    ; "[T04 #0105] Seat_3 cast Murder"
-    ; "[T04 #0106] Seat_0's Serra Angel destroyed -> Graveyard"
-    ; "[T04 #0107] Resolved Murder (Seat_3): Destroyed Serra Angel"
-    ]
-  in
-  let _, burn_ch =
-    Table_talk.Social_ledger.reconcile_with_public_log
-      l_burn
+  let _, pre_cs_ch =
+    Table_talk.Social_ledger.reconcile_with_deeds
+      (Table_talk.Social_ledger.record_deal l0 pre_cs_truce)
       ~self:Seat_0
       ~current_turn:4
-      ~recent_public_log:burn_log
+      ~max_seq:cs_max_seq
+      ~deeds:cs_deeds
   in
-  printf "Burn-kill does not blame Seat_3: changes=%d\n" (List.length burn_ch);
-  let l_wide =
-    Table_talk.Social_ledger.record_deal
-      (Table_talk.Social_ledger.empty ~self:Seat_0)
-      (mk Seat_0 Seat_1 Truce)
-  in
-  let wide_full =
-    [ "[T04 #0100] Seat_1 attacked with 10 creature(s)" ]
-    @ List.init 10 ~f:(fun i ->
-        sprintf
-          "[T04 #%04d] Seat_0 life %d -> %d (combat (Soldier))"
-          (101 + (2 * i))
-          (40 - i)
-          (39 - i))
-    @ List.init 10 ~f:(fun i ->
-        sprintf
-          "[T04 #%04d] Seat_1 life %d -> %d (Soldier lifelink)"
-          (102 + (2 * i))
-          (40 + i)
-          (41 + i))
-    @ [ "[T04 #0125] Combat: Soldier dealt 1 to Seat_0; Soldier dealt 1 to Seat_0" ]
-  in
-  let window_20 = List.rev (List.take (List.rev wide_full) 20) in
-  let _, wide_text_ch =
-    Table_talk.Social_ledger.reconcile_with_public_log
-      ~active_seat:Seat_1
-      l_wide
+  let post_cs_truce = { pre_cs_truce with created_seq = 101 } in
+  let _, post_cs_ch =
+    Table_talk.Social_ledger.reconcile_with_deeds
+      (Table_talk.Social_ledger.record_deal l0 post_cs_truce)
       ~self:Seat_0
       ~current_turn:4
-      ~recent_public_log:window_20
-  in
-  let talk_spoof_log =
-    [ "[T04 #0100] Seat_1 attacked with 1 creature(s)"
-    ; "[T04 #0101] TALK Seat_1: \"Sorry, I attacked with the wrong creature.\""
-    ; "[T04 #0103] Combat: Soldier dealt 1 to Seat_0"
-    ]
-  in
-  let _, spoof_ch =
-    Table_talk.Social_ledger.reconcile_with_public_log
-      l_wide
-      ~self:Seat_0
-      ~current_turn:4
-      ~recent_public_log:talk_spoof_log
+      ~max_seq:cs_max_seq
+      ~deeds:cs_deeds
   in
   printf
-    "Same-turn wide combat=%d | TALK spoof blocked=%b\n"
-    (List.length wide_text_ch)
-    (match spoof_ch with
+    "Counterspell+Opt: pre_deal_changes=%d post_deal_broken=%b\n"
+    (List.length pre_cs_ch)
+    (match post_cs_ch with
      | [ ({ status = Broken; _ }, Some Seat_1, _) ] -> true
      | _ -> false);
+  (* 6. Round-3 Item 3: Runner-authored canonical move lines excluded from echo comparison set *)
+  let mk_utt seq text : Table_talk.Public_utterance.t =
+    { seq = Ids.Event_seq.of_int seq
+    ; turn = 4
+    ; speaker = Seat_0
+    ; trigger = Start_of_turn { active = Seat_0 }
+    ; text
+    }
+  in
+  let canon_recent = [ mk_utt 1 "Seat_0 offers Seat_1 truce." ] in
+  let prose_echo_after_canon =
+    Table_talk.Submission.is_echo
+      ~recent:canon_recent
+      ~candidate:"Seat_0 offers Seat_1 truce right now."
+  in
+  let mixed_recent =
+    [ mk_utt 11 "Seat_0 offers Seat_1 truce."
+    ; mk_utt 10 "Seat_1 accepts Seat_0's deal."
+    ; mk_utt 9 "Seat_2 declines Seat_3's deal."
+    ; mk_utt 8 "Alpha bravo charlie delta echo."
+    ; mk_utt 7 "Foxtrot golf hotel india juliet."
+    ; mk_utt 6 "Kilo lima mike november oscar."
+    ; mk_utt 5 "Papa quebec romeo sierra tango."
+    ; mk_utt 4 "Uniform victor whiskey xray yankee."
+    ; mk_utt 3 "Zulu amber bronze copper diamond."
+    ; mk_utt 2 "Emerald garnet jade opal quartz."
+    ; mk_utt 1 "Ruby sapphire topaz zircon pearl."
+    ]
+  in
+  let eighth_prose_still_checked =
+    Table_talk.Submission.is_echo
+      ~recent:mixed_recent
+      ~candidate:"Ruby sapphire topaz zircon pearl."
+  in
+  printf
+    "Canonical echo exclusion: prose_dropped=%b eighth_prose_retained=%b\n"
+    prose_echo_after_canon
+    eighth_prose_still_checked;
   [%expect
     {|
     Multi-deal seq isolation: deal_a_broken=true deal_b_still_active=1
     Pre-deal stack spell: old_deal_broken=true stack_deal_still_active=true
     Legacy 1537c98 Deal_entry loaded with default created_seq=0
     Text fallback ever produces Accept/Propose/Counter=false
-    Cross-turn active_seat fallback does not misblame Seat_2: changes=0
-    Burn-kill does not blame Seat_3: changes=0
-    Same-turn wide combat=1 | TALK spoof blocked=true
+    Counterspell+Opt: pre_deal_changes=0 post_deal_broken=true
+    Canonical echo exclusion: prose_dropped=false eighth_prose_retained=true
     |}]
 ;;
 
@@ -2034,13 +2151,17 @@ let%expect_test "RPC v2 intent & verdicts, v1 rejection, NDJSON structured inten
       !remote_verdicts_received
       !ndjson_seat1_deals
       !ndjson_seat1_verdicts;
-    (* 3. Round-2 Item 9: Guard Core_engine string contracts used by Event.extract_public_deeds_since *)
+    (* 3. Round-3 Item 4: Guard all 8 Core_engine string contracts individually *)
     let seen_combat = ref false in
-    let seen_destroy = ref false in
-    let seen_spell_dmg = ref false in
+    let seen_trample = ref false in
+    let seen_destroy_upper = ref false in
+    let seen_destroy_lower = ref false in
+    let seen_burn_player = ref false in
+    let seen_burn_creature = ref false in
+    let seen_etb_each_opp = ref false in
     let seen_counter = ref false in
     let%bind () =
-      Deferred.List.iter ~how:`Sequential [ 1; 2; 3; 4; 5; 6; 7; 8; 9; 10 ] ~f:(fun seed ->
+      Deferred.List.iter ~how:`Sequential (List.init 25 ~f:(fun i -> i + 1)) ~f:(fun seed ->
         let agents =
           [ Seat.Seat_0, Heuristic_agent.create ~persona:Stack_watcher ()
           ; Seat.Seat_1, Heuristic_agent.create ~persona:Aggro_police ()
@@ -2052,7 +2173,7 @@ let%expect_test "RPC v2 intent & verdicts, v1 rejection, NDJSON structured inten
           Match_runner.run_game
             ~game_id:(Ids.Game_id.of_int seed)
             ~seed
-            ~max_turns:12
+            ~max_turns:14
             ~enable_talk:false
             ~decks:Sample_decks.default_pod
             ~agents
@@ -2060,17 +2181,84 @@ let%expect_test "RPC v2 intent & verdicts, v1 rejection, NDJSON structured inten
         in
         let m = Result.ok_or_failwith r in
         let _, deeds = Event.extract_public_deeds_since ~after_seq:0 m.events in
-        List.iter deeds ~f:(function
-          | Combat_damage _ -> seen_combat := true
-          | Destroyed_permanent _ -> seen_destroy := true
-          | Spell_damage _ -> seen_spell_dmg := true
-          | Countered_spell _ -> seen_counter := true))
+        let cast_seqs = Ids.Stack_item_id.Table.create () in
+        let evs = Array.of_list m.events in
+        Array.iteri evs ~f:(fun i ev ->
+          let seq = Ids.Event_seq.to_int ev.seq in
+          match ev.payload with
+          | Spell_cast { stack_id; _ } ->
+            Hashtbl.set cast_seqs ~key:stack_id ~data:seq
+          | Life_changed { seat; old_life; new_life; reason } when new_life < old_life ->
+            let matched =
+              List.exists deeds ~f:(function
+                | Combat_damage { seq = s; victim; _ } -> s = seq && Seat.equal victim seat
+                | _ -> false)
+            in
+            if matched
+            then (
+              if String.is_prefix reason ~prefix:"combat (" then seen_combat := true;
+              if String.is_prefix reason ~prefix:"trample (" then seen_trample := true)
+          | Stack_resolved { stack_id; controller; effect_summary; _ } ->
+            let c_seq = Hashtbl.find cast_seqs stack_id |> Option.value ~default:seq in
+            let has_destroy () =
+              List.exists deeds ~f:(function
+                | Destroyed_permanent { seq = s; actor; _ } ->
+                  s = c_seq && Seat.equal actor controller
+                | _ -> false)
+            in
+            let has_spell_dmg () =
+              List.exists deeds ~f:(function
+                | Spell_damage { seq = s; actor; _ } ->
+                  s = c_seq && Seat.equal actor controller
+                | _ -> false)
+            in
+            if String.is_substring effect_summary ~substring:"Destroyed " && has_destroy ()
+            then seen_destroy_upper := true;
+            if String.is_substring effect_summary ~substring:"destroyed " && has_destroy ()
+            then seen_destroy_lower := true;
+            if String.is_prefix effect_summary ~prefix:"Dealt "
+            then (
+              let after = String.drop_prefix effect_summary 6 in
+              match String.substr_index after ~pattern:" damage to " with
+              | Some idx ->
+                let tgt = String.drop_prefix after (idx + 11) |> String.strip in
+                (match Seat.of_prefix tgt with
+                 | Some victim when not (Seat.equal controller victim) && has_spell_dmg () ->
+                   seen_burn_player := true
+                 | Some _ -> ()
+                 | None ->
+                   let killed_opp =
+                     Array.existsi evs ~f:(fun j e2 ->
+                       j > i
+                       && Ids.Event_seq.to_int e2.seq - seq <= 5
+                       &&
+                       match e2.payload with
+                       | Permanent_destroyed { owner; _ } -> not (Seat.equal owner controller)
+                       | _ -> false)
+                   in
+                   if killed_opp && has_destroy () then seen_burn_creature := true)
+              | None -> ());
+            if String.is_prefix
+                 effect_summary
+                 ~prefix:"Entered battlefield and dealt "
+               && has_spell_dmg ()
+            then seen_etb_each_opp := true
+          | Stack_countered { countered_by; _ } ->
+            if List.exists deeds ~f:(function
+                 | Countered_spell { actor; _ } -> Seat.equal actor countered_by
+                 | _ -> false)
+            then seen_counter := true
+          | _ -> ()))
     in
     printf
-      "Core_engine deed contract: combat=%b destroy=%b spell_dmg=%b counter=%b\n"
+      "Core_engine 8 contracts: combat=%b trample=%b Destroyed=%b destroyed=%b burn_player=%b burn_creature=%b etb_each_opp=%b counter=%b\n"
       !seen_combat
-      !seen_destroy
-      !seen_spell_dmg
+      !seen_trample
+      !seen_destroy_upper
+      !seen_destroy_lower
+      !seen_burn_player
+      !seen_burn_creature
+      !seen_etb_each_opp
       !seen_counter;
     return ());
   [%expect
@@ -2079,6 +2267,6 @@ let%expect_test "RPC v2 intent & verdicts, v1 rejection, NDJSON structured inten
     RPC versions: join_seat=2 submit_speech=2
     Old v1 Async_rpc client rejected cleanly=true
     RPC v2 + NDJSON deal: agreed=1 rpc_agreed=3 rpc_verdicts=3 ndjson_agreed=1 ndjson_verdicts=1
-    Core_engine deed contract: combat=true destroy=true spell_dmg=true counter=true
+    Core_engine 8 contracts: combat=true trample=true Destroyed=true destroyed=true burn_player=true burn_creature=true etb_each_opp=true counter=true
     |}]
 ;;

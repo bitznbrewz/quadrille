@@ -332,7 +332,7 @@ module Deed_tracker = struct
     ; mutable current_attacker : Seat.t option
     ; mutable in_combat_damage : bool
     ; stack_casters : (Seat.t * int) Ids.Stack_item_id.Table.t
-    ; last_cast_seq_by_seat : int Array.t
+    ; counter_casts_by_target : (Seat.t * int) list Ids.Stack_item_id.Table.t
     ; mutable pending_pre_resolve_destroys : (int * Seat.t * string) list
     ; mutable last_burn_resolve : (Seat.t * string * int * int) option
     }
@@ -343,7 +343,7 @@ module Deed_tracker = struct
     ; current_attacker = None
     ; in_combat_damage = false
     ; stack_casters = Ids.Stack_item_id.Table.create ()
-    ; last_cast_seq_by_seat = Array.create ~len:4 0
+    ; counter_casts_by_target = Ids.Stack_item_id.Table.create ()
     ; pending_pre_resolve_destroys = []
     ; last_burn_resolve = None
     }
@@ -388,9 +388,12 @@ module Deed_tracker = struct
       t.in_combat_damage <- false;
       t.pending_pre_resolve_destroys <- [];
       t.last_burn_resolve <- None
-    | Spell_cast { seat; stack_id; _ } ->
+    | Spell_cast { seat; stack_id; target; _ } ->
       Hashtbl.set t.stack_casters ~key:stack_id ~data:(seat, seq);
-      t.last_cast_seq_by_seat.(Seat.to_int seat) <- seq;
+      (match target with
+       | Some (Action.Target.Stack_item target_id) ->
+         Hashtbl.add_multi t.counter_casts_by_target ~key:target_id ~data:(seat, seq)
+       | _ -> ());
       t.pending_pre_resolve_destroys <- [];
       t.last_burn_resolve <- None
     | Stack_countered { stack_id; card_name; countered_by } ->
@@ -398,8 +401,13 @@ module Deed_tracker = struct
       t.last_burn_resolve <- None;
       (match Hashtbl.find t.stack_casters stack_id with
        | Some (victim, _victim_cast_seq) when not (Seat.equal countered_by victim) ->
-         let counter_cast_seq = t.last_cast_seq_by_seat.(Seat.to_int countered_by) in
-         let deed_seq = if counter_cast_seq > 0 then counter_cast_seq else seq in
+         let counter_cast_seq =
+           Hashtbl.find_multi t.counter_casts_by_target stack_id
+           |> List.find_map ~f:(fun (caster, cast_seq) ->
+             if Seat.equal caster countered_by then Some cast_seq else None)
+         in
+         Hashtbl.remove t.counter_casts_by_target stack_id;
+         let deed_seq = Option.value counter_cast_seq ~default:seq in
          emit
            seq
            (Table_talk.Public_deed.Countered_spell

@@ -92,19 +92,67 @@ module Submission = struct
       |> String.Set.of_list
   ;;
 
+  let is_exact_seat s =
+    String.equal s "Seat_0"
+    || String.equal s "Seat_1"
+    || String.equal s "Seat_2"
+    || String.equal s "Seat_3"
+  ;;
+
+  let is_short_deal_kind s =
+    match s with
+    | "truce" | "dont_attack" | "spare_board" | "custom" -> true
+    | _ ->
+      (String.is_prefix s ~prefix:"attack_"
+       && is_exact_seat (String.drop_prefix s 7))
+      || (String.is_prefix s ~prefix:"help_stop_"
+          && is_exact_seat (String.drop_prefix s 10))
+  ;;
+
+  let is_canonical_move_line text =
+    match String.split (String.strip text) ~on:' ' with
+    | [ s1; "offers"; s2; kind_dot ] ->
+      is_exact_seat s1
+      && (String.equal s2 "table" || is_exact_seat s2)
+      &&
+      (match String.chop_suffix kind_dot ~suffix:"." with
+       | Some k -> is_short_deal_kind k
+       | None -> false)
+    | [ s1; ("accepts" | "declines"); s2; "deal." ] ->
+      is_exact_seat s1
+      &&
+      (match String.chop_suffix s2 ~suffix:"'s" with
+       | Some p -> is_exact_seat p
+       | None -> false)
+    | [ s1; "counters"; s2; kind_dot ] ->
+      is_exact_seat s1
+      && is_exact_seat s2
+      &&
+      (match String.chop_suffix kind_dot ~suffix:"." with
+       | Some k -> is_short_deal_kind k
+       | None -> false)
+    | _ -> false
+  ;;
+
   let is_echo ~(recent : Public_utterance.t list) ~candidate =
-    let cand_grams = word_trigrams candidate in
-    if Set.length cand_grams < 3
+    if is_canonical_move_line candidate
     then false
-    else
-      List.exists (List.take recent 8) ~f:(fun u ->
-        let prev_grams = word_trigrams u.text in
-        if Set.is_empty prev_grams
-        then false
-        else (
-          let overlap = Set.length (Set.inter cand_grams prev_grams) in
-          let total = Set.length cand_grams in
-          Float.(Float.of_int overlap /. Float.of_int total >= 0.45)))
+    else (
+      let cand_grams = word_trigrams candidate in
+      if Set.length cand_grams < 3
+      then false
+      else (
+        let non_canonical =
+          List.filter recent ~f:(fun u -> not (is_canonical_move_line u.text))
+        in
+        List.exists (List.take non_canonical 8) ~f:(fun u ->
+          let prev_grams = word_trigrams u.text in
+          if Set.is_empty prev_grams
+          then false
+          else (
+            let overlap = Set.length (Set.inter cand_grams prev_grams) in
+            let total = Set.length cand_grams in
+            Float.(Float.of_int overlap /. Float.of_int total >= 0.45)))))
   ;;
 end
 
@@ -277,228 +325,6 @@ module Public_deed = struct
     | Destroyed_permanent { seq; _ }
     | Countered_spell { seq; _ }
     | Spell_damage { seq; _ } -> seq
-  ;;
-
-  let seat_of_exact s =
-    match String.strip s with
-    | "Seat_0" -> Some Seat.Seat_0
-    | "Seat_1" -> Some Seat.Seat_1
-    | "Seat_2" -> Some Seat.Seat_2
-    | "Seat_3" -> Some Seat.Seat_3
-    | _ -> None
-  ;;
-
-  (** Parse "[T05 #0123] body..." -> Some (5, 123, "body...") *)
-  let parse_log_header line =
-    if not (String.is_prefix line ~prefix:"[T")
-    then None
-    else (
-      match String.substr_index line ~pattern:"] " with
-      | None -> None
-      | Some close_idx ->
-        let inside = String.sub line ~pos:2 ~len:(close_idx - 2) in
-        let body = String.drop_prefix line (close_idx + 2) in
-        (match String.lsplit2 inside ~on:'#' with
-         | None -> None
-         | Some (t_part, seq_part) ->
-           (match
-              Int.of_string_opt (String.strip t_part), Int.of_string_opt (String.strip seq_part)
-            with
-            | Some turn, Some seq -> Some (turn, seq, body)
-            | _ -> None)))
-  ;;
-
-  let is_non_rules_line body =
-    String.is_prefix body ~prefix:"TALK "
-    || String.is_prefix body ~prefix:"DEAL "
-    || String.is_prefix body ~prefix:"[ILLEGAL ACTION]"
-    || String.is_prefix body ~prefix:"[FALLBACK"
-    || String.is_prefix body ~prefix:"[TIMEOUT"
-    || String.is_prefix body ~prefix:"GAME START"
-    || String.is_prefix body ~prefix:"=== GAME OVER"
-  ;;
-
-  let parse_deeds_since ?active_seat ~after_seq (lines : string list) : int * t list =
-    (* Find the seq of the last "--- Turn " header so ?active_seat fallback is ONLY
-       applied to a Combat: line from the current turn (never an earlier turn). *)
-    let last_turn_seq =
-      List.fold lines ~init:0 ~f:(fun acc line ->
-        match parse_log_header line with
-        | Some (_turn, seq, body) when String.is_prefix body ~prefix:"--- Turn " ->
-          Int.max acc seq
-        | _ -> acc)
-    in
-    let max_seq = ref after_seq in
-    let current_attacker = ref None in
-    let last_caster_of_card = String.Table.create () in
-    let pending_destroys : (int * Seat.t * string) list ref = ref [] in
-    let last_burn_resolve : (Seat.t * string * int * int) option ref = ref None in
-    let deeds_rev = ref [] in
-    let emit_if_new resolve_seq deed =
-      if resolve_seq > after_seq then deeds_rev := deed :: !deeds_rev
-    in
-    List.iter lines ~f:(fun line ->
-      match parse_log_header line with
-      | None -> ()
-      | Some (_turn, seq, body) ->
-        if seq > !max_seq then max_seq := seq;
-        if is_non_rules_line body
-        then ()
-        else if String.is_prefix body ~prefix:"--- Turn "
-        then (
-          current_attacker := None;
-          pending_destroys := [];
-          last_burn_resolve := None)
-        else if String.is_substring body ~substring:" attacked with "
-        then (
-          current_attacker := Seat.of_prefix body;
-          pending_destroys := [];
-          last_burn_resolve := None)
-        else if String.is_prefix body ~prefix:"Combat: "
-        then (
-          pending_destroys := [];
-          last_burn_resolve := None;
-          let eff_attacker =
-            match !current_attacker with
-            | Some _ as a -> a
-            | None -> if seq > last_turn_seq then active_seat else None
-          in
-          (match eff_attacker with
-           | None -> ()
-           | Some attacker ->
-             let rest = String.drop_prefix body (String.length "Combat: ") in
-             let segments = String.split rest ~on:';' in
-             List.iter segments ~f:(fun seg ->
-               match String.substr_index seg ~pattern:" dealt " with
-               | None -> ()
-               | Some d_idx ->
-                 let after_dealt = String.drop_prefix seg (d_idx + 7) in
-                 (match String.substr_index after_dealt ~pattern:" to " with
-                  | None -> ()
-                  | Some to_idx ->
-                    let amt_s = String.prefix after_dealt to_idx |> String.strip in
-                    let seat_s = String.drop_prefix after_dealt (to_idx + 4) |> String.strip in
-                    (match Int.of_string_opt amt_s, Seat.of_prefix seat_s with
-                     | Some amount, Some victim when not (Seat.equal attacker victim) ->
-                       emit_if_new seq (Combat_damage { seq; attacker; victim; amount })
-                     | _ -> ()))));
-          current_attacker := None)
-        else if String.is_substring body ~substring:" cast "
-        then (
-          pending_destroys := [];
-          last_burn_resolve := None;
-          match Seat.of_prefix body, String.substr_index body ~pattern:" cast " with
-          | Some caster, Some idx ->
-            let raw_card = String.drop_prefix body (idx + 6) in
-            let card_name =
-              String.chop_suffix raw_card ~suffix:" from Command Zone"
-              |> Option.value ~default:raw_card
-              |> String.strip
-            in
-            Hashtbl.set last_caster_of_card ~key:card_name ~data:(caster, seq)
-          | _ -> ())
-        else if String.is_prefix body ~prefix:"COUNTERED "
-        then (
-          pending_destroys := [];
-          last_burn_resolve := None;
-          let rest = String.drop_prefix body (String.length "COUNTERED ") in
-          match String.substr_index rest ~pattern:" by " with
-          | None -> ()
-          | Some by_idx ->
-            let card_name = String.prefix rest by_idx |> String.strip in
-            let actor_s = String.drop_prefix rest (by_idx + 4) in
-            (match Seat.of_prefix actor_s, Hashtbl.find last_caster_of_card card_name with
-             | Some actor, Some (victim, _cast_seq) when not (Seat.equal actor victim) ->
-               emit_if_new seq (Countered_spell { seq; actor; victim; card_name })
-             | _ -> ()))
-        else if String.is_substring body ~substring:"'s "
-                && String.is_substring body ~substring:" destroyed"
-        then (
-          match
-            ( Seat.of_prefix body
-            , String.substr_index body ~pattern:"'s "
-            , String.substr_index body ~pattern:" destroyed" )
-          with
-          | Some victim, Some s_idx, Some d_idx when d_idx > s_idx + 3 ->
-            let card_name = String.sub body ~pos:(s_idx + 3) ~len:(d_idx - s_idx - 3) in
-            (match !last_burn_resolve with
-             | Some (actor, spell_name, burn_seq, deed_seq) when seq - burn_seq <= 5 ->
-               if not (Seat.equal actor victim)
-               then
-                 emit_if_new
-                   seq
-                   (Destroyed_permanent { seq = deed_seq; actor; victim; card_name; spell_name })
-             | _ -> pending_destroys := (seq, victim, card_name) :: !pending_destroys)
-          | _ -> ())
-        else if String.is_prefix body ~prefix:"Resolved "
-        then (
-          last_burn_resolve := None;
-          let rest = String.drop_prefix body (String.length "Resolved ") in
-          match String.substr_index rest ~pattern:": " with
-          | None -> pending_destroys := []
-          | Some colon_idx ->
-            let header = String.prefix rest colon_idx in
-            let summary = String.drop_prefix rest (colon_idx + 2) in
-            let spell_and_actor =
-              match String.rsplit2 header ~on:'(' with
-              | None -> None
-              | Some (sp, seat_paren) ->
-                let seat_s =
-                  String.chop_suffix seat_paren ~suffix:")" |> Option.value ~default:seat_paren
-                in
-                Option.map (seat_of_exact seat_s) ~f:(fun actor -> String.strip sp, actor)
-            in
-            (match spell_and_actor with
-             | None -> ()
-             | Some (spell_name, actor) ->
-               let deed_seq =
-                 match Hashtbl.find last_caster_of_card spell_name with
-                 | Some (caster, cast_seq) when Seat.equal caster actor -> cast_seq
-                 | _ -> seq
-               in
-               if String.is_substring summary ~substring:"Destroyed "
-                  || String.is_substring summary ~substring:"destroyed "
-               then
-                 List.iter (List.rev !pending_destroys) ~f:(fun (dseq, victim, card_name) ->
-                   if seq - dseq <= 20 && not (Seat.equal actor victim)
-                   then
-                     emit_if_new
-                       seq
-                       (Destroyed_permanent
-                          { seq = deed_seq; actor; victim; card_name; spell_name }));
-               if String.is_prefix summary ~prefix:"Dealt "
-               then (
-                 let after = String.drop_prefix summary 6 in
-                 match String.substr_index after ~pattern:" damage to " with
-                 | Some idx ->
-                   let amt_s = String.prefix after idx |> String.strip in
-                   let tgt_s = String.drop_prefix after (idx + 11) |> String.strip in
-                   (match Int.of_string_opt amt_s, Seat.of_prefix tgt_s with
-                    | Some amount, Some victim when not (Seat.equal actor victim) ->
-                      emit_if_new
-                        seq
-                        (Spell_damage { seq = deed_seq; actor; victim; amount; spell_name })
-                    | Some _, None ->
-                      (* Creature burn: SBA Permanent_destroyed is logged immediately AFTER Resolved *)
-                      last_burn_resolve := Some (actor, spell_name, seq, deed_seq)
-                    | _ -> ())
-                 | None -> ())
-               else if String.is_prefix summary ~prefix:"Entered battlefield and dealt "
-               then (
-                 let after = String.drop_prefix summary 30 in
-                 match String.substr_index after ~pattern:" to each opponent" with
-                 | Some idx ->
-                   let amt_s = String.prefix after idx |> String.strip in
-                   (match Int.of_string_opt amt_s with
-                    | Some amount ->
-                      List.iter (Seat.opponents actor) ~f:(fun victim ->
-                        emit_if_new
-                          seq
-                          (Spell_damage { seq = deed_seq; actor; victim; amount; spell_name }))
-                    | None -> ())
-                 | None -> ()));
-            pending_destroys := []));
-    !max_seq, List.rev !deeds_rev
   ;;
 
   let actor_victim_desc = function
@@ -756,16 +582,6 @@ module Social_ledger = struct
           ledger := apply_status_effects !ledger ~self ~deal:updated_deal ~culprit ~reason));
     let final_ledger = { !ledger with active_deals = List.rev !still_active_rev } in
     final_ledger, List.rev !changes_rev
-  ;;
-
-  let reconcile_with_public_log ?active_seat t ~self ~current_turn ~recent_public_log =
-    let max_seq, new_deeds =
-      Public_deed.parse_deeds_since
-        ?active_seat
-        ~after_seq:t.last_reconciled_seq
-        recent_public_log
-    in
-    reconcile_with_deeds t ~self ~current_turn ~max_seq ~deeds:new_deeds
   ;;
 
   let to_prompt_text t =

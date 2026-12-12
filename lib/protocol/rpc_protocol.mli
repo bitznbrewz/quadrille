@@ -78,9 +78,11 @@ module Rules_hit : sig
 end
 
 (** Jane Street [Async_rpc] typed RPC definitions (Bin_prot wire format).
-    [join_seat_rpc] and [submit_speech_rpc] are v2 (carry [Trigger.Deal_reply],
-    [Server_message.Deal_agreed], and structured [Table_talk.Deal_intent.t option])
-    so older v1 clients fail cleanly with an RPC version error. *)
+    [join_seat_rpc] and [submit_speech_rpc] are v2: version 2 is the first version
+    carrying [Trigger.Deal_reply], [Server_message.Deal_agreed],
+    [Server_message.Deal_status_changed], and structured [Table_talk.Deal_intent.t option],
+    so older v1 clients fail cleanly with an RPC version error. Any further change to
+    [Server_message.t] requires bumping [join_seat_rpc]'s version. *)
 val join_seat_rpc
   : ( Seat.t option * string
     , Server_message.t

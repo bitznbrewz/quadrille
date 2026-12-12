@@ -48,7 +48,8 @@ module Submission : sig
   (** Enforces UTF-8 safe length cap so table talk stays punchy and token-bounded. *)
   val sanitize : max_chars:int -> t -> t
 
-  (** Detects phrase-echoing against recent table utterances via word 3-gram overlap. *)
+  (** Detects phrase-echoing against recent table utterances via word 3-gram overlap.
+      Excludes runner-authored canonical move lines from the echo comparison set. *)
   val is_echo : recent:Public_utterance.t list -> candidate:string -> bool
 end
 
@@ -191,17 +192,6 @@ module Social_ledger : sig
     -> current_turn:int
     -> max_seq:int
     -> deeds:Public_deed.t list
-    -> t * (Deal_entry.t * Seat.t option * string) list
-
-  (** Reconcile active non-binding commitments against [recent_public_log] deeds
-      and turn expiration. Optional [active_seat] is used only when no subsequent
-      turn header follows the [Combat:] line in the window. *)
-  val reconcile_with_public_log
-    :  ?active_seat:Seat.t
-    -> t
-    -> self:Seat.t
-    -> current_turn:int
-    -> recent_public_log:string list
     -> t * (Deal_entry.t * Seat.t option * string) list
 
   val to_prompt_text : t -> string
