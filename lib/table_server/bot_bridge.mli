@@ -86,9 +86,16 @@ val attack_assignments_to_macro
   -> Bot_macros.Macro.t option
 
 (** Isolated deed-extraction boundary for [Social_ledger] reconciliation.
-    Currently consumes visible log entries; designed to swap directly onto
-    structured redacted [Table_event.t list] once Backend Phase 2 lands. *)
+    Primarily consumes structured redacted [Table_event.t list] directly from
+    [Room.Local_seat]; keeps [of_visible_log] as a fallback for log-only streams. *)
 module Deed_extractor : sig
+  val of_events
+    :  mapping:Seat_mapping.t
+    -> seq:int
+    -> view:View.t
+    -> Table_event.t list
+    -> Quadrille_protocol.Table_talk.Public_deed.t list
+
   val of_visible_log
     :  mapping:Seat_mapping.t
     -> players:View.Player_view.t list

@@ -40,6 +40,7 @@ module Transport : sig
         { version : int
         ; view : View.t
         ; log : Visible_log_entry.t list
+        ; events : Table_event.t list
         }
     | Batch_acked of { batch_id : int }
 
@@ -50,9 +51,19 @@ module Transport : sig
     ; close : unit -> unit
     }
 
-  (** Adapter over the JSON pipe [Room.Manager.handle_connection] interface.
-      Appends a FIFO [Ping]/[Pong] fence after each command batch so [Batch_acked]
-      arrives strictly after every command in the batch and its resulting [View_update]. *)
+  (** Typed in-process transport directly over [Room.Manager.attach_local_seat]
+      callbacks: zero WebSocket JSON encode/decode, hydrated [View.t], and
+      structured redacted [Table_event.t list]. *)
+  val of_local_seat
+    :  seat:Seat.t
+    -> updates:'u Pipe.Reader.t
+    -> unpack:('u -> int * View.t * Visible_log_entry.t list * Table_event.t list)
+    -> send_command:(Command.t -> unit Deferred.Or_error.t)
+    -> detach:(unit -> unit)
+    -> t
+
+  (** Legacy JSON pipe adapter over [Room.Manager.handle_connection] (kept for
+      protocol compatibility). *)
   val of_json_pipe_connection
     :  room_code:string
     -> name:string

@@ -34,6 +34,7 @@ module Transport = struct
         { version : int
         ; view : View.t
         ; log : Visible_log_entry.t list
+        ; events : Table_event.t list
         }
     | Batch_acked of { batch_id : int }
 
@@ -43,6 +44,49 @@ module Transport = struct
     ; incoming : incoming Pipe.Reader.t
     ; close : unit -> unit
     }
+
+  let of_local_seat ~seat ~updates ~unpack ~send_command ~detach : t =
+    let incoming_reader, incoming_writer = Pipe.create () in
+    let forward u =
+      if not (Pipe.is_closed incoming_writer)
+      then (
+        let version, view, log, events = unpack u in
+        Pipe.write_without_pushback
+          incoming_writer
+          (View_update { version; view; log; events }))
+    in
+    let rec drain_now () =
+      match Pipe.read_now updates with
+      | `Ok u ->
+        forward u;
+        drain_now ()
+      | `Nothing_available | `Eof -> ()
+    in
+    don't_wait_for
+      (let%map () =
+         Pipe.iter updates ~f:(fun u ->
+           forward u;
+           return ())
+       in
+       Pipe.close incoming_writer);
+    let send_batch ~batch_id cmds =
+      don't_wait_for
+        (let%map () =
+           Deferred.List.iter ~how:`Sequential cmds ~f:(fun cmd ->
+             let%map _ = send_command cmd in
+             ())
+         in
+         drain_now ();
+         if not (Pipe.is_closed incoming_writer)
+         then Pipe.write_without_pushback incoming_writer (Batch_acked { batch_id }))
+    in
+    let close () =
+      detach ();
+      Pipe.close_read updates;
+      Pipe.close_read incoming_reader
+    in
+    { seat; send_batch; incoming = incoming_reader; close }
+  ;;
 
   let of_json_pipe_connection ~room_code ~name ~attach_connection : t Deferred.Or_error.t =
     let c2s_reader, c2s_writer = Pipe.create () in
@@ -80,16 +124,47 @@ module Transport = struct
       return (Error err)
     | Ok seat ->
       let incoming_reader, incoming_writer = Pipe.create () in
+      let catalog = Int.Table.create () in
+      let hydrate_obj (o : View.Visible_object.t) : View.Visible_object.t =
+        match o.card, o.card_id with
+        | Some _, _ | None, None -> o
+        | None, Some cid -> { o with card = Hashtbl.find catalog cid }
+      in
+      let hydrate_player (p : View.Player_view.t) : View.Player_view.t =
+        { p with
+          hand = List.map p.hand ~f:hydrate_obj
+        ; battlefield = List.map p.battlefield ~f:hydrate_obj
+        ; graveyard = List.map p.graveyard ~f:hydrate_obj
+        ; exile = List.map p.exile ~f:hydrate_obj
+        ; command = List.map p.command ~f:hydrate_obj
+        }
+      in
+      let hydrate_stack (s : View.Visible_stack_item.t) : View.Visible_stack_item.t =
+        match s.card, s.card_id with
+        | Some _, _ | None, None -> s
+        | None, Some cid -> { s with card = Hashtbl.find catalog cid }
+      in
       don't_wait_for
         (let%map () =
            Pipe.iter s2c_reader ~f:(fun raw ->
              (if not (Pipe.is_closed incoming_writer)
               then (
                 match Protocol.decode_server_msg raw with
-                | Ok (Protocol.Server_msg.View { version; view; log; _ }) ->
+                | Ok
+                    (Protocol.Server_msg.View
+                      { version; catalog_reset; card_catalog; view; log; events; _ }) ->
+                  if catalog_reset then Hashtbl.clear catalog;
+                  List.iter card_catalog ~f:(fun (e : Card_catalog_entry.t) ->
+                    Hashtbl.set catalog ~key:e.card_id ~data:e.card);
+                  let hydrated_view =
+                    { view with
+                      players = List.map view.players ~f:hydrate_player
+                    ; stack = List.map view.stack ~f:hydrate_stack
+                    }
+                  in
                   Pipe.write_without_pushback
                     incoming_writer
-                    (View_update { version; view; log })
+                    (View_update { version; view = hydrated_view; log; events })
                 | Ok (Protocol.Server_msg.Pong { ts }) ->
                   Pipe.write_without_pushback incoming_writer (Batch_acked { batch_id = ts })
                 | _ -> ()));
@@ -313,6 +388,7 @@ let spawn_with_transport
         ~deck_primer:full_primer
   in
   let latest_state : (int * View.t * Visible_log_entry.t list) option ref = ref None in
+  let pending_events : (int * Table_event.t list) list ref = ref [] in
   let sparky_backoff_until : Time_ns.t option ref = ref None in
   let sparky_available () =
     match llm_agent_opt, !sparky_backoff_until with
@@ -358,13 +434,16 @@ let spawn_with_transport
       res
     | _ -> heuristic_agent.speak ~window_id ~trigger ~view:seat_view ~max_chars:160
   in
-  (* Background reader: stores newest View/log snapshot and tracks FIFO batch acks *)
+  (* Background reader: stores newest View/log snapshot, buffers structured Table_events,
+     and tracks FIFO batch acks. *)
   don't_wait_for
     (let%map () =
        Pipe.iter transport.incoming ~f:(fun ev ->
          (match ev with
-          | Transport.View_update { version; view; log } ->
+          | Transport.View_update { version; view; log; events } ->
             latest_state := Some (version, view, log);
+            if not (List.is_empty events)
+            then pending_events := !pending_events @ [ version, events ];
             wake t
           | Transport.Batch_acked { batch_id } ->
             if Option.equal Int.equal !in_flight_batch (Some batch_id)
@@ -470,32 +549,47 @@ let spawn_with_transport
             ()
         in
         seat_mapping_ref := Some mapping;
-        (* Reconcile public deeds with private Social_ledger via isolated Deed_extractor *)
+        (* Reconcile public deeds with private Social_ledger directly from structured
+           redacted [Table_event.t list] (falling back to log entries only when no
+           structured events arrived). *)
+        let drained_event_batches = !pending_events in
+        pending_events := [];
+        let event_deeds, max_event_seq =
+          List.fold drained_event_batches ~init:([], !last_reconciled_log_id) ~f:(fun (acc, mseq) (ver, evs) ->
+            let ds = Bot_bridge.Deed_extractor.of_events ~mapping ~seq:ver ~view evs in
+            acc @ ds, Int.max mseq ver)
+        in
         let new_log_entries =
           List.filter log ~f:(fun e -> e.id > !last_reconciled_log_id)
         in
-        if not (List.is_empty new_log_entries)
+        let deeds, next_seq =
+          if not (List.is_empty event_deeds)
+          then event_deeds, max_event_seq
+          else if not (List.is_empty new_log_entries)
+          then (
+            let max_seq =
+              List.fold new_log_entries ~init:!last_reconciled_log_id ~f:(fun acc e ->
+                Int.max acc e.id)
+            in
+            ( Bot_bridge.Deed_extractor.of_visible_log
+                ~mapping
+                ~players:view.players
+                new_log_entries
+            , max_seq ))
+          else [], !last_reconciled_log_id
+        in
+        if (not (List.is_empty deeds)) || next_seq > !last_reconciled_log_id
         then (
-          let max_seq =
-            List.fold new_log_entries ~init:!last_reconciled_log_id ~f:(fun acc e ->
-              Int.max acc e.id)
-          in
-          let deeds =
-            Bot_bridge.Deed_extractor.of_visible_log
-              ~mapping
-              ~players:view.players
-              new_log_entries
-          in
           let ledger', verdicts =
             P_talk.Social_ledger.reconcile_with_deeds
               !social_ledger
               ~self:(Bot_bridge.Seat_mapping.my_proto_seat mapping)
               ~current_turn:view.turn_number
-              ~max_seq
+              ~max_seq:next_seq
               ~deeds
           in
           social_ledger := ledger';
-          last_reconciled_log_id := max_seq;
+          last_reconciled_log_id := next_seq;
           List.iter verdicts ~f:(fun (deal, culprit, reason) ->
             heuristic_agent.on_deal_status_changed ~deal ~culprit ~reason;
             Option.iter llm_agent_opt ~f:(fun a ->
@@ -509,26 +603,44 @@ let spawn_with_transport
             || not (List.is_empty me.command)
         in
         let enough_players = List.length view.players >= 2 in
-        (* Check for incoming deal/table-talk directed at this bot even while auto-passing *)
+        (* Check for incoming deal/table-talk directed at this bot via structured
+           [Table_event.Chat_posted] (or log fallback), even while auto-passing. *)
         let%bind () =
           if t.paused || (not deck_loaded) || not enough_players
           then return ()
           else (
+            let event_deal =
+              List.rev drained_event_batches
+              |> List.find_map ~f:(fun (ver, evs) ->
+                if ver <= !last_replied_chat_id
+                then None
+                else
+                  List.rev evs
+                  |> List.find_map ~f:(function
+                    | Table_event.Chat_posted { seat = actor; message }
+                      when actor <> my_seat && is_deal_message ~bot_name:name message ->
+                      Some (ver, actor, message)
+                    | _ -> None))
+            in
             let incoming_deal =
-              List.rev log
-              |> List.find ~f:(fun e ->
-                e.id > !last_replied_chat_id
-                && Log_kind.equal e.kind Log_kind.Chat
-                && Option.value_map e.actor ~default:false ~f:(fun a -> a <> my_seat)
-                && is_deal_message ~bot_name:name e.text)
+              match event_deal with
+              | Some _ as hit -> hit
+              | None ->
+                List.rev log
+                |> List.find_map ~f:(fun e ->
+                  match e.kind, e.actor with
+                  | Log_kind.Chat, Some actor
+                    when e.id > !last_replied_chat_id
+                         && actor <> my_seat
+                         && is_deal_message ~bot_name:name e.text ->
+                    Some (e.id, actor, e.text)
+                  | _ -> None)
             in
             match incoming_deal with
             | None -> return ()
-            | Some entry ->
-              last_replied_chat_id := entry.id;
-              let mapped_proposer =
-                Option.bind entry.actor ~f:(Bot_bridge.Seat_mapping.to_proto mapping)
-              in
+            | Some (chat_seq, actor_seat, offer_text) ->
+              last_replied_chat_id := Int.max !last_replied_chat_id chat_seq;
+              let mapped_proposer = Bot_bridge.Seat_mapping.to_proto mapping actor_seat in
               let proposer, record_deal =
                 match mapped_proposer with
                 | Some p -> p, true
@@ -549,7 +661,7 @@ let spawn_with_transport
               in
               let trigger =
                 P_talk.Trigger.Deal_reply
-                  { proposer; offer_text = entry.text; allow_counter = false }
+                  { proposer; offer_text; allow_counter = false }
               in
               let%map talk_macros =
                 emit_talk ~mapping ~seat_view ~trigger ~view ~record_deal

@@ -808,7 +808,117 @@ module Manager = struct
            (Protocol.Server_msg.Error { seq = Some seq; message = Error.to_string_hum err }))
   ;;
 
-  let rec handle_connection t ~reader ~writer =
+  let attach_local_seat t ~room:room_code ~name ?token ?max_seats () =
+    with_or_create_room t ~room_code ~max_seats ~f:(fun room ->
+      let clean_name = sanitize_player_name name in
+      let existing_seat_by_token =
+        match token with
+        | None -> None
+        | Some tok ->
+          List.find_map room.seat_tokens ~f:(fun (s, t_val) ->
+            if String.equal t_val tok then Some (s, t_val) else None)
+      in
+      let seat_result =
+        match existing_seat_by_token with
+        | Some (seat, tok) ->
+          let changed =
+            if not (String.is_empty clean_name)
+            then (
+              match History.rename_player room.history ~seat ~name:clean_name with
+              | Ok next_history
+                when not
+                       (State.equal
+                          (History.state next_history)
+                          (History.state room.history)) ->
+                ensure_persisted_initialized t room;
+                room.history <- next_history;
+                record_journal_event
+                  t
+                  room
+                  (Journal_event.Player_renamed { seat; name = clean_name });
+                true
+              | _ -> false)
+            else false
+          in
+          Ok (seat, tok, changed)
+        | None ->
+          let current_state = History.state room.history in
+          if State.player_count current_state >= room.max_seats
+          then Or_error.errorf "Room %s is full (maximum %d seats)" room.room_code room.max_seats
+          else (
+            match History.add_player room.history ~name:clean_name with
+            | Error _ as err -> err
+            | Ok (next_history, seat) ->
+              ensure_persisted_initialized t room;
+              let tok = generate_token () in
+              room.seat_tokens <- room.seat_tokens @ [ seat, tok ];
+              room.history <- next_history;
+              record_journal_event
+                t
+                room
+                (Journal_event.Player_added { seat; name = clean_name; token = tok });
+              Ok (seat, tok, true))
+      in
+      match seat_result with
+      | Error _ as err ->
+        cleanup_room_if_unused t room;
+        err
+      | Ok (seat, tok, changed_state) ->
+        let conn_id = !(t.next_conn_id) in
+        incr t.next_conn_id;
+        let updates_reader, updates_writer = Pipe.create () in
+        let detached = ref false in
+        let local_conn = { id = conn_id; seat; writer = updates_writer; detached } in
+        Hashtbl.set room.local_seats ~key:conn_id ~data:local_conn;
+        if changed_state
+        then (
+          (* Notify existing WS clients & other local seats; send full initial snapshot to new local seat *)
+          Hashtbl.remove room.local_seats conn_id;
+          broadcast_room room ~new_logs:[] ~new_events:[] ~ack_for_conn:None;
+          Hashtbl.set room.local_seats ~key:conn_id ~data:local_conn);
+        let initial_update : Local_update.t =
+          { version = History.version room.history
+          ; can_undo = History.can_undo room.history
+          ; view = View.for_viewer (History.state room.history) (Viewer.Seat seat)
+          ; log = History.log_for_viewer room.history (Viewer.Seat seat)
+          ; events = []
+          }
+        in
+        if not (send_local_bounded updates_writer initial_update)
+        then (
+          detached := true;
+          Hashtbl.remove room.local_seats conn_id);
+        let detach_fn () =
+          if not !detached
+          then (
+            detached := true;
+            Hashtbl.remove room.local_seats conn_id;
+            Pipe.close updates_writer;
+            cleanup_room_if_unused t room)
+        in
+        let send_command_fn cmd =
+          if !detached
+          then return (Or_error.error_string "Local seat has been detached")
+          else
+            return
+              (apply_room_command_core
+                 t
+                 ~room
+                 ~actor:seat
+                 ~ack_for_conn:None
+                 cmd)
+        in
+        Ok
+          { Local_seat.room_code = room.room_code
+          ; seat
+          ; token = tok
+          ; updates = updates_reader
+          ; send_command_fn
+          ; detach_fn
+          })
+  ;;
+
+  let handle_connection t ~reader ~writer =
     let conn_id = !(t.next_conn_id) in
     incr t.next_conn_id;
     let joined : (room * client_conn) option ref = ref None in
@@ -1033,31 +1143,43 @@ module Manager = struct
                          { t.sparky_config with host = h }
                        | _ -> t.sparky_config
                      in
-                     (match%map
-                        Bot_seat.spawn
-                          ~room_code:room.room_code
-                          ~name:bot_name
-                          ~persona
-                          ~engine
-                          ~deck_name
-                          ~deck_primer
-                          ~commanders
-                          ~mainboard
-                          ~sparky_config
-                          ~think_delay:t.bot_think_delay
-                          ~attach_connection:(fun ~reader ~writer ->
-                            handle_connection t ~reader ~writer)
-                          ~on_status_change:(fun ~seat:_ ~status:_ ~paused:_ ->
-                            broadcast_bots t room)
-                          ()
+                     (match%bind
+                        attach_local_seat t ~room:room.room_code ~name:bot_name ()
                       with
                       | Error err ->
                         ignore
                           (send_msg_bounded
                              writer
                              (Protocol.Server_msg.Error
-                                { seq = Some seq; message = Error.to_string_hum err }))
-                      | Ok bot ->
+                                { seq = Some seq; message = Error.to_string_hum err }));
+                        return ()
+                      | Ok local_seat ->
+                        let transport =
+                          Bot_seat.Transport.of_local_seat
+                            ~seat:(Local_seat.seat local_seat)
+                            ~updates:(Local_seat.updates local_seat)
+                            ~unpack:(fun (u : Local_update.t) ->
+                              u.version, u.view, u.log, u.events)
+                            ~send_command:(Local_seat.send_command local_seat)
+                            ~detach:(fun () -> Local_seat.detach local_seat)
+                        in
+                        let%map bot =
+                          Bot_seat.spawn_with_transport
+                            ~room_code:room.room_code
+                            ~name:bot_name
+                            ~persona
+                            ~engine
+                            ~deck_name
+                            ~deck_primer
+                            ~commanders
+                            ~mainboard
+                            ~sparky_config
+                            ~think_delay:t.bot_think_delay
+                            ~transport
+                            ~on_status_change:(fun ~seat:_ ~status:_ ~paused:_ ->
+                              broadcast_bots t room)
+                            ()
+                        in
                         Hashtbl.set room.bots ~key:(Bot_seat.seat bot) ~data:bot;
                         broadcast_bots t room)))
             | Ok (Protocol.Client_msg.Control_bot { seq; seat; action }) ->
@@ -1088,117 +1210,7 @@ module Manager = struct
                        Bot_seat.stop bot;
                        Hashtbl.remove room.bots seat);
                     broadcast_bots t room;
-                    return ()))))
-  ;;
-
-  let attach_local_seat t ~room:room_code ~name ?token ?max_seats () =
-    with_or_create_room t ~room_code ~max_seats ~f:(fun room ->
-      let clean_name = sanitize_player_name name in
-      let existing_seat_by_token =
-        match token with
-        | None -> None
-        | Some tok ->
-          List.find_map room.seat_tokens ~f:(fun (s, t_val) ->
-            if String.equal t_val tok then Some (s, t_val) else None)
-      in
-      let seat_result =
-        match existing_seat_by_token with
-        | Some (seat, tok) ->
-          let changed =
-            if not (String.is_empty clean_name)
-            then (
-              match History.rename_player room.history ~seat ~name:clean_name with
-              | Ok next_history
-                when not
-                       (State.equal
-                          (History.state next_history)
-                          (History.state room.history)) ->
-                ensure_persisted_initialized t room;
-                room.history <- next_history;
-                record_journal_event
-                  t
-                  room
-                  (Journal_event.Player_renamed { seat; name = clean_name });
-                true
-              | _ -> false)
-            else false
-          in
-          Ok (seat, tok, changed)
-        | None ->
-          let current_state = History.state room.history in
-          if State.player_count current_state >= room.max_seats
-          then Or_error.errorf "Room %s is full (maximum %d seats)" room.room_code room.max_seats
-          else (
-            match History.add_player room.history ~name:clean_name with
-            | Error _ as err -> err
-            | Ok (next_history, seat) ->
-              ensure_persisted_initialized t room;
-              let tok = generate_token () in
-              room.seat_tokens <- room.seat_tokens @ [ seat, tok ];
-              room.history <- next_history;
-              record_journal_event
-                t
-                room
-                (Journal_event.Player_added { seat; name = clean_name; token = tok });
-              Ok (seat, tok, true))
-      in
-      match seat_result with
-      | Error _ as err ->
-        cleanup_room_if_unused t room;
-        err
-      | Ok (seat, tok, changed_state) ->
-        let conn_id = !(t.next_conn_id) in
-        incr t.next_conn_id;
-        let updates_reader, updates_writer = Pipe.create () in
-        let detached = ref false in
-        let local_conn = { id = conn_id; seat; writer = updates_writer; detached } in
-        Hashtbl.set room.local_seats ~key:conn_id ~data:local_conn;
-        if changed_state
-        then (
-          (* Notify existing WS clients & other local seats; send full initial snapshot to new local seat *)
-          Hashtbl.remove room.local_seats conn_id;
-          broadcast_room room ~new_logs:[] ~new_events:[] ~ack_for_conn:None;
-          Hashtbl.set room.local_seats ~key:conn_id ~data:local_conn);
-        let initial_update : Local_update.t =
-          { version = History.version room.history
-          ; can_undo = History.can_undo room.history
-          ; view = View.for_viewer (History.state room.history) (Viewer.Seat seat)
-          ; log = History.log_for_viewer room.history (Viewer.Seat seat)
-          ; events = []
-          }
-        in
-        if not (send_local_bounded updates_writer initial_update)
-        then (
-          detached := true;
-          Hashtbl.remove room.local_seats conn_id);
-        let detach_fn () =
-          if not !detached
-          then (
-            detached := true;
-            Hashtbl.remove room.local_seats conn_id;
-            Pipe.close updates_writer;
-            cleanup_room_if_unused t room)
-        in
-        let send_command_fn cmd =
-          if !detached
-          then return (Or_error.error_string "Local seat has been detached")
-          else
-            return
-              (apply_room_command_core
-                 t
-                 ~room
-                 ~actor:seat
-                 ~ack_for_conn:None
-                 cmd)
-        in
-        Ok
-          { Local_seat.room_code = room.room_code
-          ; seat
-          ; token = tok
-          ; updates = updates_reader
-          ; send_command_fn
-          ; detach_fn
-          })
+                    return ())))))
   ;;
 
   let flush_all t =

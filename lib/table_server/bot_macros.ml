@@ -75,6 +75,8 @@ let active_face_opt (obj : View.Visible_object.t) : Card_face.t option =
            ~default:
              { Card_face.name = card.name
              ; image_uri = None
+             ; image_uri_small = None
+             ; image_uri_large = None
              ; art_crop_uri = None
              ; type_line = card.type_line
              ; mana_cost = card.mana_cost
@@ -309,26 +311,22 @@ let to_commands ~seat (macro : Macro.t) : Command.t list =
     let taps = List.map tap_ids ~f:(fun id -> Command.Tap { object_id = id }) in
     taps @ [ Command.Cast { object_id; targets } ]
   | Declare_attack { assignments; combat_summary } ->
-    let atk_cmds =
-      List.concat_map assignments ~f:(fun a ->
-        let tap_cmd =
-          if a.vigilance then [] else [ Command.Tap { object_id = a.object_id } ]
-        in
-        let arrow_cmd =
-          [ Command.Add_target_arrow
-              { source = Arrow_source.Object a.object_id
-              ; target = Target.Player a.defender_seat
-              }
-          ]
-        in
-        tap_cmd @ arrow_cmd)
+    (* Group attackers by defending seat and emit one atomic [Command.Declare_attackers]
+       per defender (handles non-vigilance tapping, target arrows, combat log, and
+       [Table_event.Attackers_declared] VFX in a single command). *)
+    let by_defender =
+      List.fold assignments ~init:Int.Map.empty ~f:(fun acc a ->
+        Map.add_multi acc ~key:a.defender_seat ~data:a.object_id)
+      |> Map.to_alist
+      |> List.map ~f:(fun (target_seat, rev_ids) ->
+        Command.Declare_attackers { attacker_ids = List.rev rev_ids; target_seat })
     in
     let chat_cmd =
       if String.is_empty (String.strip combat_summary)
       then []
       else [ Command.Chat { message = combat_summary } ]
     in
-    atk_cmds @ chat_cmd
+    by_defender @ chat_cmd
   | Resolve_top -> [ Command.Resolve_top_of_stack ]
   | Pass_priority -> [ Command.Pass_priority ]
   | Set_auto_pass { mode } -> [ Command.Set_auto_pass { mode } ]

@@ -255,6 +255,8 @@ let card_ref_to_oracle ?(active_face = 0) (card : Card_ref.t) : P_card.Oracle_ca
          ~default:
            { Card_face.name = card.name
            ; image_uri = None
+           ; image_uri_small = None
+           ; image_uri_large = None
            ; art_crop_uri = None
            ; type_line = card.type_line
            ; mana_cost = card.mana_cost
@@ -906,6 +908,92 @@ let attack_assignments_to_macro
 ;;
 
 module Deed_extractor = struct
+  let of_events
+        ~mapping
+        ~seq
+        ~(view : View.t)
+        (events : Table_event.t list)
+    : P_talk.Public_deed.t list
+    =
+    let owner_of_object oid =
+      List.find_map view.players ~f:(fun p ->
+        if List.exists p.battlefield ~f:(fun o -> o.id = oid)
+           || List.exists p.graveyard ~f:(fun o -> o.id = oid)
+           || List.exists p.exile ~f:(fun o -> o.id = oid)
+        then Some p.seat
+        else None)
+    in
+    let card_name_of_object oid =
+      List.find_map view.players ~f:(fun p ->
+        List.find_map (p.battlefield @ p.graveyard @ p.exile) ~f:(fun o ->
+          if o.id = oid then Option.map o.card ~f:(fun c -> c.name) else None))
+      |> Option.value ~default:"a permanent"
+    in
+    List.concat_map events ~f:(fun ev ->
+      match ev with
+      | Table_event.Attackers_declared { seat; attacker_ids; target_seat } ->
+        (match
+           Seat_mapping.to_proto mapping seat, Seat_mapping.to_proto mapping target_seat
+         with
+         | Some attacker, Some victim when not (P_seat.equal attacker victim) ->
+           let amount = Int.max 2 (List.length attacker_ids * 2) in
+           [ P_talk.Public_deed.Combat_damage { seq; attacker; victim; amount } ]
+         | _ -> [])
+      | Table_event.Life_changed { seat; delta; new_life = _ } ->
+        if delta < 0 && view.active_player <> seat
+        then (
+          match
+            Seat_mapping.to_proto mapping view.active_player
+          , Seat_mapping.to_proto mapping seat
+          with
+          | Some attacker, Some victim when not (P_seat.equal attacker victim) ->
+            [ P_talk.Public_deed.Combat_damage
+                { seq; attacker; victim; amount = Int.abs delta }
+            ]
+          | _ -> [])
+        else []
+      | Table_event.Spell_cast { stack_item_id = _; object_id = _; seat; label; targets } ->
+        (match Seat_mapping.to_proto mapping seat with
+         | None -> []
+         | Some actor ->
+           List.filter_map targets ~f:(function
+             | Target.Player target_seat when target_seat <> seat ->
+               Option.map (Seat_mapping.to_proto mapping target_seat) ~f:(fun victim ->
+                 P_talk.Public_deed.Spell_damage
+                   { seq; actor; victim; amount = 3; spell_name = label })
+             | Target.Object oid ->
+               (match owner_of_object oid with
+                | Some victim_seat when victim_seat <> seat ->
+                  Option.map (Seat_mapping.to_proto mapping victim_seat) ~f:(fun victim ->
+                    P_talk.Public_deed.Destroyed_permanent
+                      { seq
+                      ; actor
+                      ; victim
+                      ; card_name = card_name_of_object oid
+                      ; spell_name = label
+                      })
+                | _ -> None)
+             | _ -> None))
+      | Table_event.Stack_countered { stack_item_id = _; label } ->
+        (* Attribute counterspell deed when active player wasn't the caster *)
+        (match
+           Option.bind view.priority ~f:(Seat_mapping.to_proto mapping)
+         , Seat_mapping.to_proto mapping view.active_player
+         with
+         | Some actor, Some victim when not (P_seat.equal actor victim) ->
+           [ P_talk.Public_deed.Countered_spell { seq; actor; victim; card_name = label } ]
+         | _ -> [])
+      | Table_event.Moved _
+      | Table_event.Tapped _
+      | Table_event.Stack_resolved _
+      | Table_event.Turn_changed _
+      | Table_event.Priority_changed _
+      | Table_event.Token_created _
+      | Table_event.Counter_changed _
+      | Table_event.Arrow_added _
+      | Table_event.Chat_posted _ -> [])
+  ;;
+
   let of_visible_log
         ~mapping
         ~(players : View.Player_view.t list)

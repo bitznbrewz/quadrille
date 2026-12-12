@@ -312,6 +312,7 @@ export const App: React.FC = () => {
       url.searchParams.delete('stress');
       window.history.replaceState({}, '', url.toString());
 
+      setBotSeats([]);
       setJoinedRoom(cleanRoom);
 
       const openWs = () => {
@@ -790,7 +791,7 @@ export const App: React.FC = () => {
     detailsSeat !== null && view ? view.players.find((p) => p.seat === detailsSeat) ?? null : null;
 
   const botBySeat = new Map<Seat, BotSeatInfo>(botSeats.map((b) => [b.seat, b]));
-  const emptySeatCount = view ? Math.max(0, maxSeats - view.players.length) : 0;
+  const emptySeatCount = view && !ui.stressMode ? Math.max(0, maxSeats - view.players.length) : 0;
   const totalOpponentSlots = opponents.length + emptySeatCount;
 
   return (

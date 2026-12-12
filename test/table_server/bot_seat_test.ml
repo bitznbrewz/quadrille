@@ -27,6 +27,7 @@ let make_bf_obj
       name
   in
   { id
+  ; card_id = None
   ; card = Some card
   ; owner = 0
   ; controller = 0
@@ -40,10 +41,62 @@ let make_bf_obj
   ; attached_to = None
   ; note = ""
   ; position = Position.origin
+  ; z_index = 0
+  ; hand_index = None
+  ; stack_count = 1
   ; is_commander = false
   ; revealed_to_all = false
   ; revealed_to_seats = []
   }
+;;
+
+let make_ws_tracker () =
+  let catalog : Card_ref.t Int.Table.t = Int.Table.create () in
+  let latest_view : View.t option ref = ref None in
+  let latest_log : Visible_log_entry.t list ref = ref [] in
+  let latest_bots : Protocol.Bot_seat_info.t list ref = ref [] in
+  let all_events : Table_event.t list ref = ref [] in
+  let hydrate_obj (o : View.Visible_object.t) : View.Visible_object.t =
+    match o.card, o.card_id with
+    | Some _, _ | None, None -> o
+    | None, Some cid -> { o with card = Hashtbl.find catalog cid }
+  in
+  let hydrate_player (p : View.Player_view.t) : View.Player_view.t =
+    { p with
+      hand = List.map p.hand ~f:hydrate_obj
+    ; battlefield = List.map p.battlefield ~f:hydrate_obj
+    ; graveyard = List.map p.graveyard ~f:hydrate_obj
+    ; exile = List.map p.exile ~f:hydrate_obj
+    ; command = List.map p.command ~f:hydrate_obj
+    }
+  in
+  let hydrate_stack (s : View.Visible_stack_item.t) : View.Visible_stack_item.t =
+    match s.card, s.card_id with
+    | Some _, _ | None, None -> s
+    | None, Some cid -> { s with card = Hashtbl.find catalog cid }
+  in
+  let on_msg (msg : Protocol.Server_msg.t) =
+    match msg with
+    | Protocol.Server_msg.View
+        { catalog_reset; card_catalog; log_reset; view; log; events; _ } ->
+      if catalog_reset then Hashtbl.clear catalog;
+      List.iter card_catalog ~f:(fun (e : Card_catalog_entry.t) ->
+        Hashtbl.set catalog ~key:e.card_id ~data:e.card);
+      let hydrated =
+        { view with
+          players = List.map view.players ~f:hydrate_player
+        ; stack = List.map view.stack ~f:hydrate_stack
+        }
+      in
+      latest_view := Some hydrated;
+      if log_reset
+      then latest_log := log
+      else latest_log := !latest_log @ log;
+      if not (List.is_empty events) then all_events := !all_events @ events
+    | Protocol.Server_msg.Bots { bots; _ } -> latest_bots := bots
+    | _ -> ()
+  in
+  latest_view, latest_log, latest_bots, all_events, on_msg
 ;;
 
 let%expect_test "Bot_macros auto-tapper preserves flexible sources and respects summoning sickness & commander tax" =
@@ -136,7 +189,7 @@ let%expect_test "Bot_macros auto-tapper preserves flexible sources and respects 
     tap_gg_sick=((1 3))
     tap_unaffordable=()
     combat_summary=Attacking Alice with Grizzly Bears (2/2), Serra Angel (4/4) (6 total power).
-    combat_cmds=tap | add target arrow | add target arrow | chat
+    combat_cmds=declare attackers | chat
     |}]
 ;;
 
@@ -251,9 +304,7 @@ let%expect_test "in-process Fourtop bots: Add_bot (custom & Sparky fallback), hi
         let send_client (msg : Protocol.Client_msg.t) =
           Pipe.write_without_pushback writer (Protocol.encode_client_msg msg)
         in
-        let latest_view : View.t option ref = ref None in
-        let latest_log : Visible_log_entry.t list ref = ref [] in
-        let latest_bots : Protocol.Bot_seat_info.t list ref = ref [] in
+        let latest_view, latest_log, latest_bots, all_events, on_msg = make_ws_tracker () in
         let wait_until ~pred =
           let rec loop () =
             if pred ()
@@ -264,12 +315,7 @@ let%expect_test "in-process Fourtop bots: Add_bot (custom & Sparky fallback), hi
               | `Result `Eof -> failwith "unexpected EOF"
               | `Result (`Ok raw) ->
                 let msg = Protocol.decode_server_msg raw |> Or_error.ok_exn in
-                (match msg with
-                 | Protocol.Server_msg.View { view; log; _ } ->
-                   latest_view := Some view;
-                   latest_log := log
-                 | Protocol.Server_msg.Bots { bots; _ } -> latest_bots := bots
-                 | _ -> ());
+                on_msg msg;
                 loop ())
           in
           loop ()
@@ -344,10 +390,9 @@ let%expect_test "in-process Fourtop bots: Add_bot (custom & Sparky fallback), hi
              | `Result `Eof -> failwith "unexpected EOF"
              | `Result (`Ok raw) ->
                let msg = Protocol.decode_server_msg raw |> Or_error.ok_exn in
+               on_msg msg;
                (match msg with
-                | Protocol.Server_msg.View { version; view; log; _ } ->
-                  latest_view := Some view;
-                  latest_log := log;
+                | Protocol.Server_msg.View { version; view; _ } ->
                   if not (List.is_empty view.stack) then saw_bot_spell_on_stack := true;
                   if view.turn_number = 2
                      && Option.equal Int.equal view.priority (Some 0)
@@ -355,7 +400,6 @@ let%expect_test "in-process Fourtop bots: Add_bot (custom & Sparky fallback), hi
                   then (
                     last_alice_passed_ver := version;
                     send_alice_cmd Quadrille_table.Command.Pass_priority)
-                | Protocol.Server_msg.Bots { bots; _ } -> latest_bots := bots
                 | _ -> ());
                drive_turn2 ())
         in
@@ -376,14 +420,20 @@ let%expect_test "in-process Fourtop bots: Add_bot (custom & Sparky fallback), hi
             Log_kind.equal e.kind Log_kind.Chat
             && String.is_substring e.text ~substring:"Attacking Alice")
         in
+        let attack_event_emitted =
+          List.exists !all_events ~f:(function
+            | Table_event.Attackers_declared { seat = 1; target_seat = 0; _ } -> true
+            | _ -> false)
+        in
         printf
-          "after_bot1_turn: turn=%d active=%d saw_stack=%b land_played=%b creature_cast=%b combat_math_chat=%b\n"
+          "after_bot1_turn: turn=%d active=%d saw_stack=%b land_played=%b creature_cast=%b combat_math_chat=%b attack_event=%b\n"
           v_t3.turn_number
           v_t3.active_player
           !saw_bot_spell_on_stack
           bot1_has_land
           bot1_has_creature
-          combat_chat_posted;
+          combat_chat_posted
+          attack_event_emitted;
         (* 6. Alice sends a truce/deal message in room chat -> TimmyBot replies via Social_ledger! *)
         let chat_count_before =
           List.count !latest_log ~f:(fun e ->
@@ -466,7 +516,7 @@ let%expect_test "in-process Fourtop bots: Add_bot (custom & Sparky fallback), hi
     {|
     api_presets_nonempty=true
     bot1_joined: name=TimmyBot hand_count=7 alice_sees_bot_hand=0 cmd_count=1
-    after_bot1_turn: turn=3 active=0 saw_stack=true land_played=true creature_cast=true combat_math_chat=true
+    after_bot1_turn: turn=3 active=0 saw_stack=true land_played=true creature_cast=true combat_math_chat=true attack_event=true
     bot1_replied_to_deal=true
     control_bot: paused_ok=true sparky_fell_back=true remaining_bots=1 remaining_engine=Sparky_llm
     |}]
@@ -680,9 +730,7 @@ let%expect_test "smart Auto_pass defaults (zero LLM calls on opponent turn) & 6-
         let send_client (msg : Protocol.Client_msg.t) =
           Pipe.write_without_pushback writer (Protocol.encode_client_msg msg)
         in
-        let latest_view : View.t option ref = ref None in
-        let latest_log : Visible_log_entry.t list ref = ref [] in
-        let latest_bots : Protocol.Bot_seat_info.t list ref = ref [] in
+        let latest_view, latest_log, latest_bots, _all_events, on_msg = make_ws_tracker () in
         let wait_until ~pred =
           let rec loop () =
             if pred ()
@@ -693,12 +741,7 @@ let%expect_test "smart Auto_pass defaults (zero LLM calls on opponent turn) & 6-
               | `Result `Eof -> failwith "unexpected EOF"
               | `Result (`Ok raw) ->
                 let msg = Protocol.decode_server_msg raw |> Or_error.ok_exn in
-                (match msg with
-                 | Protocol.Server_msg.View { view; log; _ } ->
-                   latest_view := Some view;
-                   latest_log := log
-                 | Protocol.Server_msg.Bots { bots; _ } -> latest_bots := bots
-                 | _ -> ());
+                on_msg msg;
                 loop ())
           in
           loop ()
@@ -818,10 +861,9 @@ let%expect_test "smart Auto_pass defaults (zero LLM calls on opponent turn) & 6-
              | `Result `Eof -> failwith "unexpected EOF"
              | `Result (`Ok raw) ->
                let msg = Protocol.decode_server_msg raw |> Or_error.ok_exn in
+               on_msg msg;
                (match msg with
-                | Protocol.Server_msg.View { version; view; log; _ } ->
-                  latest_view := Some view;
-                  latest_log := log;
+                | Protocol.Server_msg.View { version; view; _ } ->
                   if view.turn_number >= 2
                      && view.turn_number <= 6
                      && Option.equal Int.equal view.priority (Some 0)
@@ -831,7 +873,6 @@ let%expect_test "smart Auto_pass defaults (zero LLM calls on opponent turn) & 6-
                     send_client
                       (Protocol.Client_msg.Command
                          { seq = next_seq (); command = Quadrille_table.Command.Pass_priority }))
-                | Protocol.Server_msg.Bots { bots; _ } -> latest_bots := bots
                 | _ -> ());
                drive_round ())
         in
@@ -879,5 +920,75 @@ let%expect_test "smart Auto_pass defaults (zero LLM calls on opponent turn) & 6-
     all_5_bots_proactively_autopass=true
     alice_spell_resolved_without_llm_latency=true
     six_seat_round_complete: turn=7 active=0 seat4_ok=(true,true,true) seat5_ok=(true,true,true) seat4_ap=Until my next turn seat5_ap=Until my next turn
+    |}]
+;;
+
+let%expect_test "Bot_bridge.Deed_extractor.of_events extracts combat, spell targeting, life loss, and counters from Table_event.t" =
+  let make_player seat bf : View.Player_view.t =
+    { seat
+    ; name = sprintf "P%d" seat
+    ; life = 40
+    ; commander_damage = []
+    ; counters = Counter_map.empty
+    ; commander_casts = []
+    ; auto_pass = Auto_pass.Off
+    ; mulligan_count = 0
+    ; library_count = 50
+    ; hand_count = 7
+    ; hand = []
+    ; revealed_hand_cards = []
+    ; battlefield = bf
+    ; graveyard = []
+    ; exile = []
+    ; command = []
+    }
+  in
+  let target_creature =
+    make_bf_obj ~id:42 ~name:"Grizzly Bears" ~type_line:"Creature — Bear" ()
+  in
+  let players = [ make_player 0 [ target_creature ]; make_player 1 []; make_player 2 [] ] in
+  let mapping = Bot_bridge.Seat_mapping.create ~my_seat:1 ~players () in
+  let view : View.t =
+    { viewer = Viewer.Seat 1
+    ; turn_number = 3
+    ; active_player = 2
+    ; step = Step.Declare_attackers
+    ; priority = Some 1
+    ; passed_seats = []
+    ; can_reopen_priority = false
+    ; players
+    ; stack = []
+    ; arrows = []
+    ; library_view = None
+    ; castable_ids = []
+    ; alerts = []
+    }
+  in
+  let events : Table_event.t list =
+    [ Table_event.Attackers_declared { seat = 2; attacker_ids = [ 10; 11 ]; target_seat = 0 }
+    ; Table_event.Spell_cast
+        { stack_item_id = 5
+        ; object_id = Some 99
+        ; seat = 2
+        ; label = "Murder"
+        ; targets = [ Target.Object 42 ]
+        }
+    ; Table_event.Life_changed { seat = 0; delta = -4; new_life = 36 }
+    ; Table_event.Stack_countered { stack_item_id = 5; label = "Murder" }
+    ]
+  in
+  let deeds = Bot_bridge.Deed_extractor.of_events ~mapping ~seq:12 ~view events in
+  List.iter deeds ~f:(fun d ->
+    let actor, victim, desc = Quadrille_protocol.Table_talk.Public_deed.actor_victim_desc d in
+    printf "%s -> %s: %s\n"
+      (Quadrille_protocol.Seat.to_string actor)
+      (Quadrille_protocol.Seat.to_string victim)
+      desc);
+  [%expect
+    {|
+    Seat_2 -> Seat_0: Seat_2 dealt 4 combat dmg to Seat_0
+    Seat_2 -> Seat_0: Seat_2 destroyed Seat_0's Grizzly Bears (Murder)
+    Seat_2 -> Seat_0: Seat_2 dealt 4 combat dmg to Seat_0
+    Seat_1 -> Seat_2: Seat_1 countered Seat_2's Murder
     |}]
 ;;
