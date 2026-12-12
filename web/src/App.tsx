@@ -28,6 +28,7 @@ import {
 } from './components/Modals';
 import { PlayerArea } from './components/PlayerArea';
 import { TargetArrows } from './components/TargetArrows';
+import { TurnSkeletonBar } from './components/TurnSkeletonBar';
 
 function randomRoomCode(): string {
   const words = ['lotus', 'mox', 'mana', 'guild', 'spire', 'grove', 'vault', 'spark'];
@@ -264,7 +265,10 @@ export const App: React.FC = () => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
       const k = e.key.toLowerCase();
-      if (k === 'd') {
+      if (e.code === 'Space' || e.key === ' ') {
+        e.preventDefault();
+        sendCommand(cmd.passPriority());
+      } else if (k === 'd') {
         e.preventDefault();
         sendCommand(cmd.draw(mySeat, 1));
       } else if (k === 'u') {
@@ -273,6 +277,15 @@ export const App: React.FC = () => {
       } else if (k === 'z') {
         e.preventDefault();
         sendCommand(cmd.undo());
+      } else if (k === 'n') {
+        e.preventDefault();
+        sendCommand(cmd.nextStep());
+      } else if (k === 'e') {
+        e.preventDefault();
+        sendCommand(cmd.endTurn());
+      } else if (k === 'h') {
+        e.preventDefault();
+        sendCommand(cmd.reopenPriority());
       } else if (k === 's') {
         e.preventDefault();
         sendCommand(cmd.shuffle(mySeat));
@@ -510,6 +523,17 @@ export const App: React.FC = () => {
                   ))}
                 </div>
               )}
+
+              <TurnSkeletonBar
+                view={view}
+                mySeat={mySeat}
+                selfPlayer={selfPlayer}
+                onCommand={sendCommand}
+                onOpenStackModal={() => setShowStackModal(true)}
+                onOpenContextMenu={(e, target) => setContextMenu({ x: e.clientX, y: e.clientY, target })}
+                onStartArrow={(source, label) => setPendingArrow({ source, label })}
+                onHover={setHovered}
+              />
 
               {selfPlayer && (
                 <div className="self-area-wrap">

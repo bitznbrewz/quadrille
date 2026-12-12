@@ -254,3 +254,117 @@ let%expect_test "server WebSocket lifecycle: two seats + spectator, hidden info,
     after_restart: viewer=(Seat 0) ver_ge=true can_undo=true life=37 hand=1 cmd=1
     |}]
 ;;
+
+let%expect_test "M3 turn skeleton over WebSockets: priority, stack placeholders, auto-resolution, auto-pass, untap & draw" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_table_m3_" "" in
+    let fixture_resolver names =
+      let m =
+        List.fold names ~init:String.Map.empty ~f:(fun acc name ->
+          let k = String.lowercase (String.strip name) in
+          let type_line =
+            if String.is_substring k ~substring:"forest"
+               || String.is_substring k ~substring:"mountain"
+            then "Basic Land"
+            else if String.is_substring k ~substring:"bolt"
+            then "Instant"
+            else "Artifact"
+          in
+          Map.set acc ~key:k ~data:(Card_ref.simple ~type_line name))
+      in
+      return (m, [])
+    in
+    let%bind server =
+      Quadrille_table_server.start
+        ~port:0
+        ~static_dir:"/nonexistent_static"
+        ~data_dir
+        ~scryfall_resolver:fixture_resolver
+        ()
+    in
+    let port = Quadrille_table_server.listening_port server in
+    let ws_uri = Uri.of_string (sprintf "http://127.0.0.1:%d/ws" port) in
+    let send_client w (m : Protocol.Client_msg.t) =
+      Pipe.write_without_pushback w (Protocol.encode_client_msg m)
+    in
+    let read_server r =
+      match%map Pipe.read r with
+      | `Eof -> failwith "unexpected EOF"
+      | `Ok raw -> Protocol.decode_server_msg raw |> Or_error.ok_exn
+    in
+    let rec wait_view r ~pred =
+      match%bind read_server r with
+      | Protocol.Server_msg.View { view; _ } when pred view -> return view
+      | Protocol.Server_msg.Error { message; _ } ->
+        failwithf "unexpected server error: %s" message ()
+      | _ -> wait_view r ~pred
+    in
+    Monitor.protect
+      ~finally:(fun () -> Quadrille_table_server.close server)
+      (fun () ->
+        let%bind _, ws0 = Cohttp_async_websocket.Client.create ~opcode:`Text ws_uri >>| Or_error.ok_exn in
+        let%bind _, ws1 = Cohttp_async_websocket.Client.create ~opcode:`Text ws_uri >>| Or_error.ok_exn in
+        let r0, w0 = Websocket.pipes ws0 in
+        let r1, w1 = Websocket.pipes ws1 in
+        send_client w0 (Protocol.Client_msg.Hello { room = "m3-game"; name = "Alice"; token = None; max_seats = Some 2; as_spectator = None });
+        let%bind _ = wait_view r0 ~pred:(fun v -> List.length v.players = 1) in
+        send_client w1 (Protocol.Client_msg.Hello { room = "m3-game"; name = "Bob"; token = None; max_seats = None; as_spectator = None });
+        let%bind _ = wait_view r1 ~pred:(fun v -> List.length v.players = 2) in
+        (* Import decks *)
+        send_client w0 (Protocol.Client_msg.Import_deck { seq = 1; decklist_text = "Commander:\n1 Aesi\nDeck:\n1 Sol Ring\n1 Forest\n1 Forest\n"; shuffle_and_draw_opening = false });
+        let%bind _ = wait_view r0 ~pred:(fun v -> (List.nth_exn v.players 0).library_count = 3) in
+        send_client w1 (Protocol.Client_msg.Import_deck { seq = 1; decklist_text = "Commander:\n1 Prosper\nDeck:\n1 Lightning Bolt\n1 Mountain\n1 Mountain\n"; shuffle_and_draw_opening = false });
+        let%bind _ = wait_view r1 ~pred:(fun v -> (List.nth_exn v.players 1).library_count = 3) in
+        (* Both draw 1 *)
+        send_client w0 (Protocol.Client_msg.Command { seq = 2; command = Quadrille_table.Command.Draw { seat = 0; count = 1 } });
+        let%bind v0 = wait_view r0 ~pred:(fun v -> List.length (List.nth_exn v.players 0).hand = 1) in
+        send_client w1 (Protocol.Client_msg.Command { seq = 2; command = Quadrille_table.Command.Draw { seat = 1; count = 1 } });
+        let%bind v1 = wait_view r1 ~pred:(fun v -> List.length (List.nth_exn v.players 1).hand = 1) in
+        let sol_id = (List.hd_exn (List.nth_exn v0.players 0).hand).id in
+        let bolt_id = (List.hd_exn (List.nth_exn v1.players 1).hand).id in
+        (* Alice casts Sol Ring, passes; Bob responds with Lightning Bolt + a trigger placeholder *)
+        send_client w0 (Protocol.Client_msg.Command { seq = 3; command = Quadrille_table.Command.Cast { object_id = sol_id; targets = [] } });
+        send_client w0 (Protocol.Client_msg.Command { seq = 4; command = Quadrille_table.Command.Pass_priority });
+        let%bind _ = wait_view r1 ~pred:(fun v -> Option.equal Int.equal v.priority (Some 1) && List.length v.stack = 1) in
+        send_client w1 (Protocol.Client_msg.Command { seq = 3; command = Quadrille_table.Command.Cast { object_id = bolt_id; targets = [ Target.Player 0 ] } });
+        send_client w1 (Protocol.Client_msg.Command { seq = 4; command = Quadrille_table.Command.Add_stack_placeholder { label = "Prowess trigger"; source_object_id = None; targets = [] } });
+        let%bind v_stack = wait_view r0 ~pred:(fun v -> List.length v.stack = 3) in
+        printf "stack_len=%d top=%s arrows=%d\n"
+          (List.length v_stack.stack)
+          (List.hd_exn v_stack.stack).label
+          (List.length v_stack.arrows);
+        (* Bob sets auto-pass Until_end_of_turn -> Bob passes -> Alice passes 3 times to resolve all 3 items, then passes through end of turn into Bob's turn 2! *)
+        send_client w1 (Protocol.Client_msg.Command { seq = 5; command = Quadrille_table.Command.Set_auto_pass { mode = Auto_pass.Until_end_of_turn } });
+        let%bind _ = wait_view r0 ~pred:(fun v -> Option.equal Int.equal v.priority (Some 0)) in
+        (* Resolve placeholder, Bolt, and Sol Ring via Alice passing priority *)
+        send_client w0 (Protocol.Client_msg.Command { seq = 5; command = Quadrille_table.Command.Pass_priority });
+        send_client w0 (Protocol.Client_msg.Command { seq = 6; command = Quadrille_table.Command.Pass_priority });
+        send_client w0 (Protocol.Client_msg.Command { seq = 7; command = Quadrille_table.Command.Pass_priority });
+        let%bind v_resolved = wait_view r0 ~pred:(fun v -> List.is_empty v.stack && List.length (List.nth_exn v.players 0).battlefield = 1) in
+        printf "resolved: alice_bf=%d bob_gy=%d arrows=%d\n"
+          (List.length (List.nth_exn v_resolved.players 0).battlefield)
+          (List.length (List.nth_exn v_resolved.players 1).graveyard)
+          (List.length v_resolved.arrows);
+        (* Tap Alice's Sol Ring, end Alice's turn -> Turn 2 Bob Upkeep, then Next_step -> Bob Draw step auto-draws! *)
+        let sol_bf_id = (List.hd_exn (List.nth_exn v_resolved.players 0).battlefield).id in
+        send_client w0 (Protocol.Client_msg.Command { seq = 8; command = Quadrille_table.Command.Tap { object_id = sol_bf_id } });
+        send_client w0 (Protocol.Client_msg.Command { seq = 9; command = Quadrille_table.Command.End_turn });
+        let%bind v_t2 = wait_view r1 ~pred:(fun v -> v.turn_number = 2 && v.active_player = 1) in
+        send_client w1 (Protocol.Client_msg.Command { seq = 6; command = Quadrille_table.Command.Next_step });
+        let%bind v_draw = wait_view r1 ~pred:(fun v -> Step.equal v.step Step.Draw) in
+        printf "turn2: step=%s bob_ap=%s bob_hand_after_draw=%d\n"
+          (Step.to_string v_draw.step)
+          (Auto_pass.to_string (List.nth_exn v_t2.players 1).auto_pass)
+          (List.length (List.nth_exn v_draw.players 1).hand);
+        Pipe.close w0;
+        Pipe.close w1;
+        return ()));
+  [%expect
+    {|
+    stack_len=3 top=Prowess trigger arrows=1
+    resolved: alice_bf=1 bob_gy=1 arrows=0
+    turn2: step=Draw bob_ap=Off bob_hand_after_draw=1
+    |}]
+;;
