@@ -9,9 +9,11 @@
   cohttp-async
   cohttp_async_websocket
   core
+  core_unix
   core_unix.sys_unix
   ppx_yojson_conv_lib
   quadrille_core
+  quadrille_table
   uri
   yojson)
  (preprocess

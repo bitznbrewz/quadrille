@@ -33,7 +33,7 @@ let serve_command =
      in
      fun () ->
        let data_dir = Option.value data_dir ~default:(default_data_dir ()) in
-       let%bind server = Quadrille_table_server.start ~port ~static_dir ~data_dir in
+       let%bind server = Quadrille_table_server.start ~port ~static_dir ~data_dir () in
        let actual_port = Quadrille_table_server.listening_port server in
        printf "Quadrille Table listening at http://localhost:%d/\n%!" actual_port;
        printf

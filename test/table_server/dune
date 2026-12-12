@@ -8,7 +8,10 @@
   cohttp-async
   cohttp_async_websocket
   core
+  core_unix
+  core_unix.filename_unix
   expect_test_helpers_core
+  quadrille_table
   quadrille_table_server
   uri
   yojson)

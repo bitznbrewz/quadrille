@@ -1,0 +1,480 @@
+// Single-source-of-truth TypeScript mirror of:
+//   lib/table/types.mli
+//   lib/table/view.mli
+//   lib/table_server/protocol.mli
+// Encoded in ppx_yojson_conv JSON format.
+
+export type Seat = number;
+
+export type Viewer = ['Seat', Seat] | ['Spectator'];
+
+export type CounterMap = Record<string, number>;
+
+export interface Position {
+  x: number;
+  y: number;
+}
+
+export interface CardFace {
+  name: string;
+  image_uri: string | null;
+  art_crop_uri: string | null;
+  type_line: string;
+  mana_cost: string;
+  oracle_text: string;
+  power: string | null;
+  toughness: string | null;
+  loyalty: string | null;
+}
+
+export interface CardRef {
+  name: string;
+  scryfall_id: string | null;
+  faces: CardFace[];
+  type_line: string;
+  mana_cost: string;
+  oracle_text: string;
+  power: string | null;
+  toughness: string | null;
+  loyalty: string | null;
+  cmc: number;
+  is_land: boolean;
+  is_permanent: boolean;
+  is_token: boolean;
+  layout: string;
+}
+
+export type Zone =
+  | ['Library', Seat]
+  | ['Hand', Seat]
+  | ['Battlefield', Seat]
+  | ['Graveyard', Seat]
+  | ['Exile', Seat]
+  | ['Command', Seat]
+  | ['Stack'];
+
+export type ZoneDestination =
+  | ['Library_top', Seat]
+  | ['Library_bottom', Seat]
+  | ['Library_index', { seat: Seat; index: number }]
+  | ['Hand', Seat]
+  | ['Battlefield', { seat: Seat; position: Position | null }]
+  | ['Graveyard', Seat]
+  | ['Exile', Seat]
+  | ['Command', Seat]
+  | ['Stack'];
+
+export type Target = ['Object', number] | ['Player', Seat];
+
+export type ArrowSource = ['Stack_item', number] | ['Object', number];
+
+export interface Arrow {
+  source: ArrowSource;
+  target: Target;
+}
+
+export type RevealAudience = ['Everyone'] | ['Seats', Seat[]];
+
+export type AutoPassMode =
+  | ['Off']
+  | ['Until_stack_changes']
+  | ['Until_end_of_turn']
+  | ['Until_my_next_turn'];
+
+export type StepName =
+  | 'Untap'
+  | 'Upkeep'
+  | 'Draw'
+  | 'First_main'
+  | 'Beginning_of_combat'
+  | 'Declare_attackers'
+  | 'Declare_blockers'
+  | 'Combat_damage'
+  | 'End_of_combat'
+  | 'Second_main'
+  | 'End_step'
+  | 'Cleanup';
+
+export type Step = [StepName];
+
+export const ALL_STEPS: { key: StepName; label: string; short: string }[] = [
+  { key: 'Untap', label: 'Untap', short: 'Untap' },
+  { key: 'Upkeep', label: 'Upkeep', short: 'Upk' },
+  { key: 'Draw', label: 'Draw', short: 'Draw' },
+  { key: 'First_main', label: 'Main 1', short: 'M1' },
+  { key: 'Beginning_of_combat', label: 'Begin Combat', short: 'Cmbt' },
+  { key: 'Declare_attackers', label: 'Attackers', short: 'Atk' },
+  { key: 'Declare_blockers', label: 'Blockers', short: 'Blk' },
+  { key: 'Combat_damage', label: 'Damage', short: 'Dmg' },
+  { key: 'End_of_combat', label: 'End Combat', short: 'EoC' },
+  { key: 'Second_main', label: 'Main 2', short: 'M2' },
+  { key: 'End_step', label: 'End Step', short: 'End' },
+  { key: 'Cleanup', label: 'Cleanup', short: 'Cln' },
+];
+
+export interface VisibleObject {
+  id: number;
+  card: CardRef | null;
+  owner: Seat;
+  controller: Seat;
+  zone: Zone;
+  tapped: boolean;
+  does_not_untap: boolean;
+  face_down: boolean;
+  active_face: number;
+  flipped: boolean;
+  counters: CounterMap;
+  attached_to: number | null;
+  note: string;
+  position: Position;
+  is_commander: boolean;
+  revealed_to_all: boolean;
+  revealed_to_seats: Seat[];
+}
+
+export type StackItemKind =
+  | ['Card', number]
+  | ['Placeholder', { label: string; source_object_id: number | null }];
+
+export interface VisibleStackItem {
+  id: number;
+  controller: Seat;
+  kind: StackItemKind;
+  card: CardRef | null;
+  label: string;
+  targets: Target[];
+}
+
+export interface LibraryPeekCard {
+  index: number;
+  card: CardRef;
+}
+
+export interface LibraryView {
+  seat: Seat;
+  total_count: number;
+  is_full_search: boolean;
+  cards: LibraryPeekCard[];
+}
+
+export interface CommanderDamageEntry {
+  from_seat: Seat;
+  commander_name: string;
+  damage: number;
+}
+
+export interface CommanderCastEntry {
+  commander_name: string;
+  count: number;
+}
+
+export interface PlayerView {
+  seat: Seat;
+  name: string;
+  life: number;
+  commander_damage: CommanderDamageEntry[];
+  counters: CounterMap;
+  commander_casts: CommanderCastEntry[];
+  auto_pass: AutoPassMode;
+  mulligan_count: number;
+  library_count: number;
+  hand_count: number;
+  hand: VisibleObject[];
+  revealed_hand_cards: CardRef[];
+  battlefield: VisibleObject[];
+  graveyard: VisibleObject[];
+  exile: VisibleObject[];
+  command: VisibleObject[];
+}
+
+export interface TableView {
+  viewer: Viewer;
+  turn_number: number;
+  active_player: Seat;
+  step: Step;
+  priority: Seat | null;
+  passed_seats: Seat[];
+  can_reopen_priority: boolean;
+  players: PlayerView[];
+  stack: VisibleStackItem[];
+  arrows: Arrow[];
+  library_view: LibraryView | null;
+}
+
+export type LogKind = ['Action'] | ['Chat'] | ['Turn'] | ['Undo'] | ['System'];
+
+export interface VisibleLogEntry {
+  id: number;
+  actor: Seat | null;
+  kind: LogKind;
+  text: string;
+}
+
+export type Command =
+  | ['Load_deck', { commanders: CardRef[]; mainboard: CardRef[]; shuffle_and_draw_opening: boolean }]
+  | ['Move_object', { object_id: number; destination: ZoneDestination; face_down: boolean | null }]
+  | ['Move_from_library', { seat: Seat; index: number; destination: ZoneDestination; face_down: boolean | null }]
+  | ['Reorder_library_top', { seat: Seat; new_order: number[] }]
+  | ['Move_position', { object_id: number; position: Position }]
+  | ['Draw', { seat: Seat; count: number }]
+  | ['Shuffle', { seat: Seat }]
+  | ['Mill', { seat: Seat; count: number }]
+  | ['Look_top_library', { count: number }]
+  | ['Search_library']
+  | ['Close_library_view']
+  | ['Reveal_objects', { object_ids: number[]; audience: RevealAudience }]
+  | ['Reveal_hand', { audience: RevealAudience }]
+  | ['Hide_reveal', { object_id: number }]
+  | ['Tap', { object_id: number }]
+  | ['Untap', { object_id: number }]
+  | ['Untap_all', { seat: Seat }]
+  | ['Set_does_not_untap', { object_id: number; does_not_untap: boolean }]
+  | ['Set_object_counter', { object_id: number; counter: string; value: number }]
+  | ['Adjust_object_counter', { object_id: number; counter: string; delta: number }]
+  | ['Set_player_counter', { seat: Seat; counter: string; value: number }]
+  | ['Adjust_player_counter', { seat: Seat; counter: string; delta: number }]
+  | ['Set_life', { seat: Seat; life: number }]
+  | ['Adjust_life', { seat: Seat; delta: number }]
+  | [
+      'Adjust_commander_damage',
+      {
+        target_seat: Seat;
+        source_seat: Seat;
+        commander_name: string;
+        delta: number;
+        also_adjust_life: boolean;
+      },
+    ]
+  | ['Adjust_commander_casts', { seat: Seat; commander_name: string; delta: number }]
+  | ['Create_token', { card: CardRef; count: number; position: Position | null }]
+  | ['Copy_object', { object_id: number; position: Position | null }]
+  | ['Remove_token', { object_id: number }]
+  | ['Attach', { object_id: number; target_object_id: number }]
+  | ['Detach', { object_id: number }]
+  | ['Set_face_down', { object_id: number; face_down: boolean }]
+  | ['Transform', { object_id: number }]
+  | ['Flip', { object_id: number }]
+  | ['Change_controller', { object_id: number; new_controller: Seat }]
+  | ['Set_note', { object_id: number; note: string }]
+  | ['Cast', { object_id: number; targets: Target[] }]
+  | ['Add_stack_placeholder', { label: string; source_object_id: number | null; targets: Target[] }]
+  | ['Add_target_arrow', { source: ArrowSource; target: Target }]
+  | ['Remove_target_arrow', { source: ArrowSource; target: Target }]
+  | ['Clear_arrows']
+  | ['Pass_priority']
+  | ['Reopen_priority']
+  | ['Set_auto_pass', { mode: AutoPassMode }]
+  | ['Resolve_top_of_stack']
+  | ['Counter_stack_item', { stack_item_id: number }]
+  | ['Next_step']
+  | ['Set_step', { step: Step }]
+  | ['End_turn']
+  | ['Mulligan', { free: boolean }]
+  | ['Roll_die', { sides: number }]
+  | ['Flip_coin']
+  | ['Chat', { message: string }]
+  | ['Undo'];
+
+export type ClientMsg =
+  | [
+      'Hello',
+      {
+        room: string;
+        name: string;
+        token?: string;
+        max_seats?: number;
+        as_spectator?: boolean;
+      },
+    ]
+  | ['Command', { seq: number; command: Command }]
+  | ['Import_deck', { seq: number; decklist_text: string; shuffle_and_draw_opening: boolean }]
+  | ['Ping', { ts: number }];
+
+export type ServerMsg =
+  | ['Welcome', { room: string; viewer: Viewer; token: string | null; max_seats: number }]
+  | ['View', { version: number; can_undo: boolean; view: TableView; log: VisibleLogEntry[] }]
+  | ['Log', { entries: VisibleLogEntry[] }]
+  | ['Import_result', { seq: number; imported_cards: number; warnings: string[] }]
+  | ['Error', { seq: number | null; message: string }]
+  | ['Pong', { ts: number }];
+
+export function makeTokenCardRef(params: {
+  name: string;
+  type_line: string;
+  oracle_text: string;
+  power?: string;
+  toughness?: string;
+}): CardRef {
+  const power = params.power?.trim() ? params.power.trim() : null;
+  const toughness = params.toughness?.trim() ? params.toughness.trim() : null;
+  const face: CardFace = {
+    name: params.name,
+    image_uri: null,
+    art_crop_uri: null,
+    type_line: params.type_line,
+    mana_cost: '',
+    oracle_text: params.oracle_text,
+    power,
+    toughness,
+    loyalty: null,
+  };
+  return {
+    name: params.name,
+    scryfall_id: null,
+    faces: [face],
+    type_line: params.type_line,
+    mana_cost: '',
+    oracle_text: params.oracle_text,
+    power,
+    toughness,
+    loyalty: null,
+    cmc: 0,
+    is_land: params.type_line.toLowerCase().includes('land'),
+    is_permanent: true,
+    is_token: true,
+    layout: 'token',
+  };
+}
+
+export function activeFace(card: CardRef, activeFaceIndex: number): CardFace {
+  return (
+    card.faces[activeFaceIndex] ??
+    card.faces[0] ?? {
+      name: card.name,
+      image_uri: null,
+      art_crop_uri: null,
+      type_line: card.type_line,
+      mana_cost: card.mana_cost,
+      oracle_text: card.oracle_text,
+      power: card.power,
+      toughness: card.toughness,
+      loyalty: card.loyalty,
+    }
+  );
+}
+
+export function viewerSeat(viewer: Viewer): Seat | null {
+  return viewer[0] === 'Seat' ? viewer[1] : null;
+}
+
+export const cmd = {
+  moveObject: (object_id: number, destination: ZoneDestination, face_down: boolean | null = null): Command => [
+    'Move_object',
+    { object_id, destination, face_down },
+  ],
+  moveFromLibrary: (
+    seat: Seat,
+    index: number,
+    destination: ZoneDestination,
+    face_down: boolean | null = null,
+  ): Command => ['Move_from_library', { seat, index, destination, face_down }],
+  reorderLibraryTop: (seat: Seat, new_order: number[]): Command => [
+    'Reorder_library_top',
+    { seat, new_order },
+  ],
+  movePosition: (object_id: number, position: Position): Command => ['Move_position', { object_id, position }],
+  draw: (seat: Seat, count = 1): Command => ['Draw', { seat, count }],
+  shuffle: (seat: Seat): Command => ['Shuffle', { seat }],
+  mill: (seat: Seat, count = 1): Command => ['Mill', { seat, count }],
+  lookTopLibrary: (count: number): Command => ['Look_top_library', { count }],
+  searchLibrary: (): Command => ['Search_library'],
+  closeLibraryView: (): Command => ['Close_library_view'],
+  revealObjects: (object_ids: number[], audience: RevealAudience): Command => [
+    'Reveal_objects',
+    { object_ids, audience },
+  ],
+  revealHand: (audience: RevealAudience): Command => ['Reveal_hand', { audience }],
+  hideReveal: (object_id: number): Command => ['Hide_reveal', { object_id }],
+  tap: (object_id: number): Command => ['Tap', { object_id }],
+  untap: (object_id: number): Command => ['Untap', { object_id }],
+  untapAll: (seat: Seat): Command => ['Untap_all', { seat }],
+  setDoesNotUntap: (object_id: number, does_not_untap: boolean): Command => [
+    'Set_does_not_untap',
+    { object_id, does_not_untap },
+  ],
+  setObjectCounter: (object_id: number, counter: string, value: number): Command => [
+    'Set_object_counter',
+    { object_id, counter, value },
+  ],
+  adjustObjectCounter: (object_id: number, counter: string, delta: number): Command => [
+    'Adjust_object_counter',
+    { object_id, counter, delta },
+  ],
+  setPlayerCounter: (seat: Seat, counter: string, value: number): Command => [
+    'Set_player_counter',
+    { seat, counter, value },
+  ],
+  adjustPlayerCounter: (seat: Seat, counter: string, delta: number): Command => [
+    'Adjust_player_counter',
+    { seat, counter, delta },
+  ],
+  setLife: (seat: Seat, life: number): Command => ['Set_life', { seat, life }],
+  adjustLife: (seat: Seat, delta: number): Command => ['Adjust_life', { seat, delta }],
+  adjustCommanderDamage: (
+    target_seat: Seat,
+    source_seat: Seat,
+    commander_name: string,
+    delta: number,
+    also_adjust_life = true,
+  ): Command => [
+    'Adjust_commander_damage',
+    { target_seat, source_seat, commander_name, delta, also_adjust_life },
+  ],
+  adjustCommanderCasts: (seat: Seat, commander_name: string, delta: number): Command => [
+    'Adjust_commander_casts',
+    { seat, commander_name, delta },
+  ],
+  createToken: (card: CardRef, count = 1, position: Position | null = null): Command => [
+    'Create_token',
+    { card, count, position },
+  ],
+  copyObject: (object_id: number, position: Position | null = null): Command => [
+    'Copy_object',
+    { object_id, position },
+  ],
+  removeToken: (object_id: number): Command => ['Remove_token', { object_id }],
+  attach: (object_id: number, target_object_id: number): Command => [
+    'Attach',
+    { object_id, target_object_id },
+  ],
+  detach: (object_id: number): Command => ['Detach', { object_id }],
+  setFaceDown: (object_id: number, face_down: boolean): Command => [
+    'Set_face_down',
+    { object_id, face_down },
+  ],
+  transform: (object_id: number): Command => ['Transform', { object_id }],
+  flip: (object_id: number): Command => ['Flip', { object_id }],
+  changeController: (object_id: number, new_controller: Seat): Command => [
+    'Change_controller',
+    { object_id, new_controller },
+  ],
+  setNote: (object_id: number, note: string): Command => ['Set_note', { object_id, note }],
+  cast: (object_id: number, targets: Target[] = []): Command => ['Cast', { object_id, targets }],
+  addStackPlaceholder: (
+    label: string,
+    source_object_id: number | null = null,
+    targets: Target[] = [],
+  ): Command => ['Add_stack_placeholder', { label, source_object_id, targets }],
+  addTargetArrow: (source: ArrowSource, target: Target): Command => [
+    'Add_target_arrow',
+    { source, target },
+  ],
+  removeTargetArrow: (source: ArrowSource, target: Target): Command => [
+    'Remove_target_arrow',
+    { source, target },
+  ],
+  clearArrows: (): Command => ['Clear_arrows'],
+  passPriority: (): Command => ['Pass_priority'],
+  reopenPriority: (): Command => ['Reopen_priority'],
+  setAutoPass: (mode: AutoPassMode): Command => ['Set_auto_pass', { mode }],
+  resolveTopOfStack: (): Command => ['Resolve_top_of_stack'],
+  counterStackItem: (stack_item_id: number): Command => ['Counter_stack_item', { stack_item_id }],
+  nextStep: (): Command => ['Next_step'],
+  setStep: (step: Step): Command => ['Set_step', { step }],
+  endTurn: (): Command => ['End_turn'],
+  mulligan: (free = false): Command => ['Mulligan', { free }],
+  rollDie: (sides: number): Command => ['Roll_die', { sides }],
+  flipCoin: (): Command => ['Flip_coin'],
+  chat: (message: string): Command => ['Chat', { message }],
+  undo: (): Command => ['Undo'],
+};

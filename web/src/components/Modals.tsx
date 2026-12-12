@@ -1,0 +1,719 @@
+import React, { useState } from 'react';
+import {
+  CardRef,
+  Command,
+  LibraryView,
+  PlayerView,
+  Seat,
+  VisibleObject,
+  cmd,
+  makeTokenCardRef,
+} from '../protocol';
+import { CardTile } from './CardTile';
+
+interface DeckImportModalProps {
+  onClose: () => void;
+  onImport: (text: string, shuffleAndDraw: boolean) => void;
+  importStatus: { loading: boolean; importedCards?: number; warnings?: string[] };
+}
+
+export const DeckImportModal: React.FC<DeckImportModalProps> = ({
+  onClose,
+  onImport,
+  importStatus,
+}) => {
+  const [text, setText] = useState('');
+  const [shuffleDraw, setShuffleDraw] = useState(true);
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h2>Import Decklist</h2>
+          <button onClick={onClose}>✕</button>
+        </div>
+        <div className="modal-body">
+          <div className="form-field">
+            <label>Paste Moxfield, Archidekt, or plain-text Commander decklist:</label>
+            <textarea
+              rows={13}
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              placeholder={'Commander:\n1 Aesi, Tyrant of Gyre Strait\n\nDeck:\n1 Sol Ring\n1 Command Tower\n12 Forest\n10 Island'}
+            />
+          </div>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={shuffleDraw}
+              onChange={(e) => setShuffleDraw(e.target.checked)}
+            />
+            Shuffle library and draw opening hand of 7
+          </label>
+          {importStatus.importedCards !== undefined && (
+            <div style={{ marginTop: 10, color: '#86efac', fontWeight: 600 }}>
+              Loaded {importStatus.importedCards} cards into your seat!
+            </div>
+          )}
+          {importStatus.warnings && importStatus.warnings.length > 0 && (
+            <div className="warning-box">
+              <strong>Warnings ({importStatus.warnings.length}):</strong>
+              <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                {importStatus.warnings.slice(0, 12).map((w, i) => (
+                  <li key={i}>{w}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+        <div className="modal-footer">
+          <button onClick={onClose}>Close</button>
+          <button
+            className="primary"
+            disabled={importStatus.loading || !text.trim()}
+            onClick={() => onImport(text, shuffleDraw)}
+          >
+            {importStatus.loading ? 'Resolving cards…' : 'Import Deck'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+interface TokenCreatorModalProps {
+  onClose: () => void;
+  onCreate: (card: CardRef, count: number) => void;
+}
+
+const TOKEN_PRESETS = [
+  { name: 'Treasure', type_line: 'Token Artifact — Treasure', oracle_text: '{T}, Sacrifice: Add one mana of any color.', power: '', toughness: '' },
+  { name: 'Food', type_line: 'Token Artifact — Food', oracle_text: '{2}, {T}, Sacrifice: You gain 3 life.', power: '', toughness: '' },
+  { name: 'Clue', type_line: 'Token Artifact — Clue', oracle_text: '{2}, Sacrifice: Draw a card.', power: '', toughness: '' },
+  { name: 'Soldier', type_line: 'Token Creature — Soldier', oracle_text: '', power: '1', toughness: '1' },
+  { name: 'Zombie', type_line: 'Token Creature — Zombie', oracle_text: '', power: '2', toughness: '2' },
+  { name: 'Beast', type_line: 'Token Creature — Beast', oracle_text: '', power: '3', toughness: '3' },
+  { name: 'Saproling', type_line: 'Token Creature — Saproling', oracle_text: '', power: '1', toughness: '1' },
+  { name: 'Elf Warrior', type_line: 'Token Creature — Elf Warrior', oracle_text: '', power: '1', toughness: '1' },
+  { name: 'Goblin', type_line: 'Token Creature — Goblin', oracle_text: '', power: '1', toughness: '1' },
+  { name: 'Spirit', type_line: 'Token Creature — Spirit', oracle_text: 'Flying', power: '1', toughness: '1' },
+];
+
+export const TokenCreatorModal: React.FC<TokenCreatorModalProps> = ({ onClose, onCreate }) => {
+  const [name, setName] = useState('Treasure');
+  const [typeLine, setTypeLine] = useState('Token Artifact — Treasure');
+  const [power, setPower] = useState('');
+  const [toughness, setToughness] = useState('');
+  const [oracleText, setOracleText] = useState('{T}, Sacrifice: Add one mana of any color.');
+  const [count, setCount] = useState(1);
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h2>Create Token</h2>
+          <button onClick={onClose}>✕</button>
+        </div>
+        <div className="modal-body">
+          <div style={{ fontSize: 12, color: '#93a1b8', marginBottom: 6 }}>Quick Presets:</div>
+          <div className="preset-row">
+            {TOKEN_PRESETS.map((p) => (
+              <button
+                key={p.name}
+                onClick={() => {
+                  setName(p.name);
+                  setTypeLine(p.type_line);
+                  setPower(p.power);
+                  setToughness(p.toughness);
+                  setOracleText(p.oracle_text);
+                }}
+              >
+                {p.name} {p.power && p.toughness ? `${p.power}/${p.toughness}` : ''}
+              </button>
+            ))}
+          </div>
+          <div className="form-field">
+            <label>Name</label>
+            <input value={name} onChange={(e) => setName(e.target.value)} />
+          </div>
+          <div className="form-field">
+            <label>Type Line</label>
+            <input value={typeLine} onChange={(e) => setTypeLine(e.target.value)} />
+          </div>
+          <div className="form-row">
+            <div className="form-field" style={{ flex: 1 }}>
+              <label>Power (optional)</label>
+              <input value={power} onChange={(e) => setPower(e.target.value)} placeholder="e.g. 2" />
+            </div>
+            <div className="form-field" style={{ flex: 1 }}>
+              <label>Toughness (optional)</label>
+              <input value={toughness} onChange={(e) => setToughness(e.target.value)} placeholder="e.g. 2" />
+            </div>
+            <div className="form-field" style={{ width: 90 }}>
+              <label>Count</label>
+              <input
+                type="number"
+                min={1}
+                max={25}
+                value={count}
+                onChange={(e) => setCount(Math.max(1, parseInt(e.target.value || '1', 10)))}
+              />
+            </div>
+          </div>
+          <div className="form-field">
+            <label>Rules Text / Abilities</label>
+            <textarea rows={3} value={oracleText} onChange={(e) => setOracleText(e.target.value)} />
+          </div>
+        </div>
+        <div className="modal-footer">
+          <button onClick={onClose}>Cancel</button>
+          <button
+            className="primary"
+            disabled={!name.trim()}
+            onClick={() => {
+              onCreate(
+                makeTokenCardRef({
+                  name: name.trim(),
+                  type_line: typeLine.trim() || 'Token',
+                  oracle_text: oracleText.trim(),
+                  power,
+                  toughness,
+                }),
+                count,
+              );
+              onClose();
+            }}
+          >
+            Create {count > 1 ? `${count} Tokens` : 'Token'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+interface StackPlaceholderModalProps {
+  onClose: () => void;
+  onAdd: (label: string) => void;
+}
+
+export const StackPlaceholderModal: React.FC<StackPlaceholderModalProps> = ({ onClose, onAdd }) => {
+  const [label, setLabel] = useState('');
+  const quick = ['Triggered ability', 'Activated ability', 'ETB trigger', 'Death trigger', 'Upkeep trigger'];
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-box" style={{ width: 460 }} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h2>Add Ability / Trigger to Stack</h2>
+          <button onClick={onClose}>✕</button>
+        </div>
+        <div className="modal-body">
+          <div className="preset-row">
+            {quick.map((q) => (
+              <button key={q} onClick={() => setLabel(q)}>
+                {q}
+              </button>
+            ))}
+          </div>
+          <div className="form-field">
+            <label>Ability / Trigger description</label>
+            <input
+              autoFocus
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+              placeholder="e.g. Rhystic Study trigger, Boseiju channel, Fetchland crack"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && label.trim()) {
+                  onAdd(label.trim());
+                  onClose();
+                }
+              }}
+            />
+          </div>
+        </div>
+        <div className="modal-footer">
+          <button onClick={onClose}>Cancel</button>
+          <button
+            className="primary"
+            disabled={!label.trim()}
+            onClick={() => {
+              onAdd(label.trim());
+              onClose();
+            }}
+          >
+            Put on Stack
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+interface PileViewerModalProps {
+  title: string;
+  objects: VisibleObject[];
+  mySeat: Seat | null;
+  onClose: () => void;
+  onCommand: (c: Command) => void;
+  onHover: (item: { card: CardRef; activeFace: number; obj?: VisibleObject } | null) => void;
+}
+
+export const PileViewerModal: React.FC<PileViewerModalProps> = ({
+  title,
+  objects,
+  mySeat,
+  onClose,
+  onCommand,
+  onHover,
+}) => {
+  const [filter, setFilter] = useState('');
+  const filtered = objects.filter((o) => {
+    if (!filter.trim()) return true;
+    const q = filter.toLowerCase();
+    return (
+      (o.card?.name.toLowerCase().includes(q) ?? false) ||
+      (o.card?.type_line.toLowerCase().includes(q) ?? false)
+    );
+  });
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-box" style={{ width: 760 }} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h2>
+            {title} ({objects.length})
+          </h2>
+          <button onClick={onClose}>✕</button>
+        </div>
+        <div className="modal-body">
+          <div className="form-field">
+            <input
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder="Filter by card name or type…"
+            />
+          </div>
+          {filtered.length === 0 ? (
+            <div style={{ color: '#93a1b8', padding: 16 }}>No cards here.</div>
+          ) : (
+            <div className="pile-grid">
+              {filtered.map((obj) => (
+                <div key={obj.id} className="pile-card-item">
+                  <CardTile obj={obj} size="normal" onHover={onHover} />
+                  <div style={{ fontSize: 11, fontWeight: 600, textAlign: 'center' }}>
+                    {obj.face_down && !obj.card ? 'Face-down card' : obj.card?.name}
+                  </div>
+                  {mySeat !== null && (
+                    <div className="pile-card-actions">
+                      <button
+                        onClick={() =>
+                          onCommand(
+                            cmd.moveObject(obj.id, ['Battlefield', { seat: mySeat, position: null }], false),
+                          )
+                        }
+                      >
+                        Field
+                      </button>
+                      <button onClick={() => onCommand(cmd.moveObject(obj.id, ['Hand', obj.owner]))}>
+                        Hand
+                      </button>
+                      <button onClick={() => onCommand(cmd.cast(obj.id))}>Cast</button>
+                      <button onClick={() => onCommand(cmd.moveObject(obj.id, ['Exile', obj.owner]))}>
+                        Exile
+                      </button>
+                      <button onClick={() => onCommand(cmd.moveObject(obj.id, ['Graveyard', obj.owner]))}>
+                        GY
+                      </button>
+                      <button onClick={() => onCommand(cmd.moveObject(obj.id, ['Library_top', obj.owner]))}>
+                        Top
+                      </button>
+                      <button onClick={() => onCommand(cmd.moveObject(obj.id, ['Library_bottom', obj.owner]))}>
+                        Bot
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+        <div className="modal-footer">
+          <button onClick={onClose}>Close</button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+interface LibraryViewerModalProps {
+  libraryView: LibraryView;
+  onClose: () => void;
+  onCommand: (c: Command) => void;
+  onHover: (item: { card: CardRef; activeFace: number; obj?: VisibleObject } | null) => void;
+}
+
+export const LibraryViewerModal: React.FC<LibraryViewerModalProps> = ({
+  libraryView,
+  onClose,
+  onCommand,
+  onHover,
+}) => {
+  const [filter, setFilter] = useState('');
+  const seat = libraryView.seat;
+
+  const filtered = libraryView.cards.filter((entry) => {
+    if (!filter.trim()) return true;
+    const q = filter.toLowerCase();
+    return (
+      entry.card.name.toLowerCase().includes(q) ||
+      entry.card.type_line.toLowerCase().includes(q)
+    );
+  });
+
+  const swapTopIndices = (idxA: number, idxB: number) => {
+    const k = libraryView.cards.length;
+    if (idxA < 0 || idxB < 0 || idxA >= k || idxB >= k) return;
+    const order = Array.from({ length: k }, (_, i) => i);
+    const tmp = order[idxA];
+    order[idxA] = order[idxB];
+    order[idxB] = tmp;
+    onCommand(cmd.reorderLibraryTop(seat, order));
+  };
+
+  return (
+    <div className="modal-backdrop">
+      <div className="modal-box" style={{ width: 820 }} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h2>
+            {libraryView.is_full_search
+              ? `Search Your Library (${libraryView.total_count} cards)`
+              : `Top ${libraryView.cards.length} of Your Library (total ${libraryView.total_count})`}
+          </h2>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              onClick={() => {
+                onCommand(cmd.shuffle(seat));
+                onClose();
+              }}
+            >
+              Shuffle &amp; Close
+            </button>
+            <button
+              onClick={() => {
+                onCommand(cmd.closeLibraryView());
+                onClose();
+              }}
+            >
+              Done (No Shuffle)
+            </button>
+          </div>
+        </div>
+        <div className="modal-body">
+          <div className="form-field">
+            <input
+              autoFocus
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder="Search cards by name or type (e.g. land, creature, Sol Ring)…"
+            />
+          </div>
+          {filtered.length === 0 ? (
+            <div style={{ color: '#93a1b8', padding: 16 }}>No matching cards in library view.</div>
+          ) : (
+            <div className="pile-grid">
+              {filtered.map((entry) => (
+                <div key={`${entry.index}-${entry.card.name}`} className="pile-card-item">
+                  <div style={{ fontSize: 10, color: '#93a1b8' }}>#{entry.index + 1} from top</div>
+                  <CardTile card={entry.card} size="normal" onHover={onHover} />
+                  <div style={{ fontSize: 11, fontWeight: 600, textAlign: 'center' }}>
+                    {entry.card.name}
+                  </div>
+                  <div className="pile-card-actions">
+                    <button onClick={() => onCommand(cmd.moveFromLibrary(seat, entry.index, ['Hand', seat]))}>
+                      Hand
+                    </button>
+                    <button
+                      onClick={() =>
+                        onCommand(
+                          cmd.moveFromLibrary(seat, entry.index, ['Battlefield', { seat, position: null }], false),
+                        )
+                      }
+                    >
+                      Field
+                    </button>
+                    <button
+                      onClick={() =>
+                        onCommand(
+                          cmd.moveFromLibrary(seat, entry.index, ['Battlefield', { seat, position: null }], true),
+                        )
+                      }
+                    >
+                      Face-down
+                    </button>
+                    <button
+                      onClick={() => onCommand(cmd.moveFromLibrary(seat, entry.index, ['Graveyard', seat]))}
+                    >
+                      GY
+                    </button>
+                    <button onClick={() => onCommand(cmd.moveFromLibrary(seat, entry.index, ['Exile', seat]))}>
+                      Exile
+                    </button>
+                    <button
+                      onClick={() => onCommand(cmd.moveFromLibrary(seat, entry.index, ['Library_bottom', seat]))}
+                    >
+                      Bottom
+                    </button>
+                    {!libraryView.is_full_search && !filter.trim() && (
+                      <>
+                        {entry.index > 0 && (
+                          <button onClick={() => swapTopIndices(entry.index, entry.index - 1)}>↑</button>
+                        )}
+                        {entry.index < libraryView.cards.length - 1 && (
+                          <button onClick={() => swapTopIndices(entry.index, entry.index + 1)}>↓</button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+interface PlayerDetailsModalProps {
+  player: PlayerView;
+  allPlayers: PlayerView[];
+  canEdit: boolean;
+  onClose: () => void;
+  onCommand: (c: Command) => void;
+}
+
+export const PlayerDetailsModal: React.FC<PlayerDetailsModalProps> = ({
+  player,
+  allPlayers,
+  canEdit,
+  onClose,
+  onCommand,
+}) => {
+  const [alsoAdjustLife, setAlsoAdjustLife] = useState(true);
+  const [customCounter, setCustomCounter] = useState('');
+
+  const standardCounters = ['poison', 'energy', 'experience'];
+  const allCounterNames = Array.from(
+    new Set([...standardCounters, ...Object.keys(player.counters)]),
+  );
+
+  // Discover all opposing commanders from command/battlefield/graveyard/exile/commander_casts
+  const opposingCommanders: { seat: Seat; playerName: string; commanderName: string }[] = [];
+  for (const opp of allPlayers) {
+    if (opp.seat === player.seat) continue;
+    const names = new Set<string>();
+    for (const o of [...opp.command, ...opp.battlefield, ...opp.graveyard, ...opp.exile]) {
+      if (o.is_commander && o.card) names.add(o.card.name);
+    }
+    for (const c of opp.commander_casts) names.add(c.commander_name);
+    for (const d of player.commander_damage) {
+      if (d.from_seat === opp.seat) names.add(d.commander_name);
+    }
+    if (names.size === 0) names.add(`${opp.name}'s Commander`);
+    for (const commanderName of names) {
+      opposingCommanders.push({ seat: opp.seat, playerName: opp.name, commanderName });
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-box" style={{ width: 540 }} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h2>{player.name} — Counters &amp; Commander Damage</h2>
+          <button onClick={onClose}>✕</button>
+        </div>
+        <div className="modal-body">
+          <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>Player Counters</h3>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 14 }}>
+            {allCounterNames.map((cname) => {
+              const val = player.counters[cname] ?? 0;
+              return (
+                <div
+                  key={cname}
+                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '4px 8px', background: '#101622', borderRadius: 6 }}
+                >
+                  <span style={{ textTransform: 'capitalize', fontWeight: 600 }}>{cname}</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    {canEdit && (
+                      <button onClick={() => onCommand(cmd.adjustPlayerCounter(player.seat, cname, -1))}>
+                        -1
+                      </button>
+                    )}
+                    <strong style={{ minWidth: 24, textAlign: 'center' }}>{val}</strong>
+                    {canEdit && (
+                      <button onClick={() => onCommand(cmd.adjustPlayerCounter(player.seat, cname, 1))}>
+                        +1
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+            {canEdit && (
+              <div className="form-row" style={{ marginTop: 4 }}>
+                <input
+                  style={{ flex: 1, background: '#0d121a', border: '1px solid #2a3548', borderRadius: 6, padding: '5px 8px' }}
+                  value={customCounter}
+                  onChange={(e) => setCustomCounter(e.target.value)}
+                  placeholder="Add custom counter (e.g. rad, ticket, monarch)…"
+                />
+                <button
+                  disabled={!customCounter.trim()}
+                  onClick={() => {
+                    onCommand(cmd.adjustPlayerCounter(player.seat, customCounter.trim(), 1));
+                    setCustomCounter('');
+                  }}
+                >
+                  Add +1
+                </button>
+              </div>
+            )}
+          </div>
+
+          <h3 style={{ margin: '12px 0 8px', fontSize: 14 }}>Commander Damage Received</h3>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8, fontSize: 12 }}>
+            <input
+              type="checkbox"
+              checked={alsoAdjustLife}
+              onChange={(e) => setAlsoAdjustLife(e.target.checked)}
+            />
+            Also adjust life total when changing commander damage
+          </label>
+          {opposingCommanders.length === 0 ? (
+            <div style={{ color: '#93a1b8', fontSize: 12 }}>No other players at the table yet.</div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {opposingCommanders.map((item) => {
+                const entry = player.commander_damage.find(
+                  (d) => d.from_seat === item.seat && d.commander_name === item.commanderName,
+                );
+                const dmg = entry?.damage ?? 0;
+                return (
+                  <div
+                    key={`${item.seat}-${item.commanderName}`}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '5px 8px',
+                      background: dmg >= 21 ? 'rgba(239, 68, 68, 0.2)' : '#101622',
+                      border: dmg >= 21 ? '1px solid #ef4444' : '1px solid #2a3548',
+                      borderRadius: 6,
+                    }}
+                  >
+                    <div>
+                      <strong>{item.commanderName}</strong>{' '}
+                      <span style={{ color: '#93a1b8', fontSize: 11 }}>({item.playerName})</span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                      {canEdit && (
+                        <button
+                          onClick={() =>
+                            onCommand(
+                              cmd.adjustCommanderDamage(
+                                player.seat,
+                                item.seat,
+                                item.commanderName,
+                                -1,
+                                alsoAdjustLife,
+                              ),
+                            )
+                          }
+                        >
+                          -1
+                        </button>
+                      )}
+                      <strong style={{ minWidth: 32, textAlign: 'center', color: dmg >= 21 ? '#fca5a5' : '#fde68a' }}>
+                        {dmg}
+                      </strong>
+                      {canEdit && (
+                        <>
+                          <button
+                            onClick={() =>
+                              onCommand(
+                                cmd.adjustCommanderDamage(
+                                  player.seat,
+                                  item.seat,
+                                  item.commanderName,
+                                  1,
+                                  alsoAdjustLife,
+                                ),
+                              )
+                            }
+                          >
+                            +1
+                          </button>
+                          <button
+                            onClick={() =>
+                              onCommand(
+                                cmd.adjustCommanderDamage(
+                                  player.seat,
+                                  item.seat,
+                                  item.commanderName,
+                                  5,
+                                  alsoAdjustLife,
+                                ),
+                              )
+                            }
+                          >
+                            +5
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+        <div className="modal-footer">
+          <button onClick={onClose}>Close</button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const CheatSheetModal: React.FC<{ onClose: () => void }> = ({ onClose }) => (
+  <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-box" style={{ width: 460 }} onClick={(e) => e.stopPropagation()}>
+      <div className="modal-header">
+        <h2>Keyboard Shortcuts &amp; Controls</h2>
+        <button onClick={onClose}>✕</button>
+      </div>
+      <div className="modal-body">
+        <table className="kbd-table">
+          <tbody>
+            <tr><td><kbd>Space</kbd></td><td>Pass priority</td></tr>
+            <tr><td><kbd>T</kbd></td><td>Tap / untap hovered or selected battlefield card</td></tr>
+            <tr><td><kbd>D</kbd></td><td>Draw a card</td></tr>
+            <tr><td><kbd>U</kbd></td><td>Untap all your permanents</td></tr>
+            <tr><td><kbd>Z</kbd> / <kbd>Ctrl+Z</kbd></td><td>Undo last action</td></tr>
+            <tr><td><kbd>N</kbd></td><td>Advance to next step</td></tr>
+            <tr><td><kbd>E</kbd></td><td>End turn</td></tr>
+            <tr><td><kbd>S</kbd></td><td>Shuffle your library</td></tr>
+            <tr><td><kbd>H</kbd></td><td>Hold on, I have a response! (Reopen priority)</td></tr>
+            <tr><td><kbd>?</kbd></td><td>Toggle this cheat sheet</td></tr>
+          </tbody>
+        </table>
+        <div style={{ marginTop: 12, fontSize: 12, color: '#93a1b8', lineHeight: 1.45 }}>
+          <strong>Mouse:</strong> Click battlefield cards to tap/untap. Drag cards freely across the battlefield or drop them onto any zone pile or the stack. Hover any card to zoom. Right-click any card, pile, or stack item for all actions.
+        </div>
+      </div>
+      <div className="modal-footer">
+        <button className="primary" onClick={onClose}>Got it</button>
+      </div>
+    </div>
+  </div>
+);
