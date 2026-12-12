@@ -1,0 +1,491 @@
+open! Core
+open Quadrille_protocol
+open Cr_types
+
+(** Composable Card Effect DSL and compiled registry for all 301 unique cards
+    in [data/playgroup_pod.json] plus fallback compilation for arbitrary
+    [Card.Oracle_card.t] cards (e.g. [Sample_decks]). *)
+
+module Coverage_tier : sig
+  type t =
+    | Full
+    | Partial of string
+    | Fallback
+  [@@deriving sexp, compare, equal]
+
+  val is_full : t -> bool
+  val is_partial : t -> bool
+  val is_fallback : t -> bool
+  val to_string : t -> string
+end
+
+module Token_spec : sig
+  type t =
+    { name : string
+    ; types : Card.Card_type.t list
+    ; subtypes : Subtype.t list
+    ; colors : Card.Color.t list
+    ; power : int option
+    ; toughness : int option
+    ; keywords : Cr_keyword.t list
+    ; tapped : bool
+    ; dynamic_artifact_pt : bool (** Urza Construct: +1/+1 for each artifact you control *)
+    }
+  [@@deriving sexp, compare, equal]
+
+  val treasure : t
+  val bird_2_2 : t
+  val elephant_3_3 : t
+  val ape_3_3 : t
+  val elemental_4_4 : t
+  val spirit_1_1 : t
+  val insect_1_1_haste : t
+  val knight_2_2 : t
+  val soldier_1_1_tapped : t
+  val bat_1_1_flying : t
+  val shapeshifter_3_2 : t
+  val thopter_1_1 : t
+  val servo_1_1 : t
+  val construct_4_4 : t
+  val construct_6_12_trample : t
+  val necron_2_2 : t
+  val pilot_1_1 : t
+  val urza_construct : t
+end
+
+module Land_etb_condition : sig
+  type t =
+    | Always_untapped
+    | Always_tapped
+    | Shock_pay_2_life
+    | Bolt_pay_3_life
+    | Untapped_if_two_or_more_opponents
+    | Untapped_if_two_or_more_other_lands
+    | Untapped_if_two_or_fewer_other_lands
+    | Untapped_if_controls_basic_type of Basic_land_type.t list
+    | Untapped_if_two_or_more_basic_lands
+    | Untapped_if_three_or_more_other_islands
+  [@@deriving sexp, compare, equal]
+end
+
+module Mana_ability_spec : sig
+  type t =
+    | Simple_colors of Card.Color.t list
+    | Colorless of
+        { amount : int
+        ; self_damage : int
+        }
+    | Pain of Card.Color.t list
+    | Horizon of Card.Color.t list
+    | Signet of Card.Color.t * Card.Color.t
+    | Filter of Card.Color.t * Card.Color.t
+    | Command_tower
+    | Exotic_orchard
+    | Any_color
+    | Forbidden_orchard
+    | Verge of
+        { always : Card.Color.t
+        ; conditional : Card.Color.t
+        ; requires : Basic_land_type.t list
+        }
+    | Tainted of
+        { colors : Card.Color.t list
+        ; requires : Basic_land_type.t
+        }
+    | River_of_tears
+    | Spire_of_industry
+    | Treasure_sac
+    | Moonsnare_tap_other
+    | Vivi_power_mana
+  [@@deriving sexp, compare, equal]
+end
+
+module Effect : sig
+  type t =
+    | Nop
+    | Sequence of t list
+    | Draw of int
+    | Each_player_draws of int
+    | Target_player_draws of int
+    | Draw_x
+    | Each_player_draws_x
+    | Gain_life of int
+    | Lose_life of int
+    | Target_player_loses_life of int
+    | Target_opp_loses_life of int
+    | Each_opp_loses_life of int
+    | Each_player_takes_damage of int
+    | Drain_each_opponent of int
+    | Drain_affected_player of int
+    | Deal_damage_to_target of int
+    | Deal_damage_each_opponent of int
+    | Deal_damage_each_opp_and_creatures of int
+    | Deal_damage_each_opp_creature of int
+    | Destroy_target of { cant_regenerate : bool }
+    | Exile_target
+    | Exile_target_and_gain_power_life (** Swords to Plowshares *)
+    | Exile_target_and_fetch_basic (** Path to Exile *)
+    | Destroy_target_and_give_token of Token_spec.t (** Generous Gift / Pongify *)
+    | Exile_target_and_give_token of Token_spec.t (** Resculpt *)
+    | Bounce_target
+    | Tuck_target_to_library
+    | Board_wipe_creatures of
+        { gain_life_per_destroyed : bool
+        ; nonartifact_only : bool
+        ; exile : bool
+        }
+    | Board_exile_by_type of Card.Card_type.t
+    | Board_bounce_nonland of { opp_only : bool; nonhistoric_only : bool }
+    | Counter_target_spell of
+        { unless_pay : int option
+        ; give_tokens : (Token_spec.t * int) option
+        ; arcane_denial : bool
+        }
+    | Create_tokens of
+        { token : Token_spec.t
+        ; count : int
+        ; for_opponent : bool
+        }
+    | Create_x_tokens of Token_spec.t
+    | Scry of int
+    | Surveil of int
+    | Mill_self of int
+    | Mill_target_player of int
+    | Each_opp_mills_hand_size
+    | Discard_self of int
+    | Loot of
+        { draw : int
+        ; discard : int
+        }
+    | Thirst_for_knowledge
+    | Untap_lands of int
+    | Untap_self
+    | Untap_all_own_nonlands
+    | Add_mana of Mana_symbol.t * int
+    | Add_persistent_red of int
+    | Add_counters_self of Counter_kind.t * int
+    | Add_counters_target of Counter_kind.t * int
+    | Pump_target_eot of int * int
+    | Pump_all_own_creatures of
+        { power : int
+        ; toughness : int
+        ; permanent_counters : bool
+        }
+    | Grant_keywords_own_creatures_eot of Cr_keyword.t list
+    | Grant_self_keyword_eot of Cr_keyword.t
+    | Target_cant_be_blocked_eot
+    | Target_cant_block_eot
+    | Donate_target_to_opponent
+    | Donate_self_to_opponent
+    | Donate_self_to_right_and_roll_d4_treasures
+    | Exchange_control_targets
+    | Reclaim_owned_permanent
+    | Reins_of_power
+    | Search_land_to_battlefield of
+        { basic_only : bool
+        ; subtypes : Basic_land_type.t list option
+        ; tapped : bool
+        }
+    | Search_basic_to_hand of Basic_land_type.t * int
+    | Search_artifact_to_hand of { max_mv : int; exact_mv : bool }
+    | Search_nonlegendary_to_gy
+    | Return_gy_card_to_hand of Target_spec.t
+    | Return_gy_instant_or_sorcery_to_top
+    | Exile_target_gy
+    | Exile_each_opp_gy
+    | Exile_target_gy_card
+    | Impulse_exile of
+        { count : int
+        ; until_next_turn : bool
+        }
+    | Expressive_iteration
+    | Dig_through_time
+    | Brainstorm
+    | Ponder
+    | Valakut_awakening
+    | Sea_gate_restoration
+    | Approach_of_the_second_sun
+    | Teferis_protection
+    | Clever_concealment
+    | Dawns_truce
+    | Toxic_deluge
+    | Debt_to_the_deathless
+    | Batwing_brume
+    | Chaos_warp
+    | Gifts_ungiven
+    | Promise_of_loyalty
+    | Minds_aglow
+    | Starfall_invocation
+    | Gray_merchant_drain
+    | Grasp_of_fate_etb
+    | Wedding_ring_etb
+    | Golbez_end_step
+    | Astarion_end_step
+    | Black_market_connections
+    | Descent_into_avernus_upkeep
+    | Zedruu_upkeep
+    | Wound_reflection_end_step
+    | Lunar_convocation_end_step
+    | Witch_of_the_moors_end_step
+    | Haliya_end_step
+    | Aetherflux_beam
+    | Bolas_citadel_drain
+    | Children_of_korlis_gain
+    | Tainted_sigil_gain
+    | Each_opp_sacrifices_creature of { nontoken_only : bool; token_only : bool }
+    | Make_target_artifact_eot
+    | Equip_self_to_target
+    | Reconfigure_toggle
+    | Top_reorder
+    | Top_draw_and_tuck
+    | Mystic_forge_exile_top
+    | Urza_spin
+    | Reckoner_bankbuster_draw
+    | Tezzeret_plus_two
+    | Pendant_of_prosperity_activate
+    | Kwain_activate
+    | Loran_activate
+    | Sokrates_activate
+    | Nelly_borca_attack
+    | Niv_mizzet_pay_life_draw
+    | Emry_allow_cast_gy_artifact
+    | Torrential_gearhulk_etb
+    | Return_self_from_gy_to_hand
+    | Revival_revenge
+    | Modal of
+        { header : string
+        ; min_choices : int
+        ; max_choices : int
+        ; modes : (string * Target_spec.t * t) list
+        }
+  [@@deriving sexp, compare, equal]
+end
+
+module Trigger_event : sig
+  type t =
+    | On_etb_self
+    | On_etb_other_creature
+    | On_etb_own_creature_or_artifact
+    | On_etb_own_artifact
+    | On_etb_opp_creature
+    | On_etb_opp_land
+    | On_ltb_self
+    | On_dies_self
+    | On_dies_any_creature
+    | On_you_cast_any_spell
+    | On_you_cast_noncreature
+    | On_you_cast_instant_or_sorcery
+    | On_you_cast_artifact
+    | On_you_cast_black_spell
+    | On_any_player_casts_spell
+    | On_any_player_casts_second_spell
+    | On_opp_casts_noncreature
+    | On_opp_casts_second_spell
+    | On_you_draw
+    | On_opp_draws
+    | On_opp_draws_second_card
+    | On_any_player_draws_second_card
+    | On_you_gain_life
+    | On_you_lose_life
+    | On_opp_loses_life
+    | On_you_pay_life
+    | On_counter_put_on_self
+    | On_source_deals_exact_1_damage (** Ghyrson Starn *)
+    | On_noncombat_damage_to_opp (** Chandra's Incinerator *)
+    | On_creature_dealt_damage (** Repercussion *)
+    | On_enchanted_deals_damage_to_opp (** Curiosity / Ophidian Eye *)
+    | On_enchanted_deals_damage_to_player (** Sigil of Sleep *)
+    | On_self_combat_damage_to_player
+    | On_self_attacks
+    | On_you_attack_with_two_or_more
+    | On_opp_attacks_you_with_two_or_more
+    | On_your_upkeep
+    | On_each_upkeep
+    | On_each_draw_step
+    | On_your_first_main
+    | On_your_begin_combat
+    | On_your_end_step
+    | On_each_end_step
+    | On_self_untaps
+    | On_lose_control_of_self
+    | On_card_put_into_opp_gy
+    | On_artifact_leaves_your_gy
+    | On_self_tapped_for_mana
+  [@@deriving sexp, compare, equal]
+end
+
+module Trigger_payment : sig
+  type t =
+    | Affected_player_may_pay_to_prevent of int
+    | Controller_may_pay_to_resolve of int
+    | Controller_may_pay_hybrid_to_resolve of Card.Color.t * Card.Color.t
+  [@@deriving sexp, compare, equal]
+end
+
+module Trigger_condition : sig
+  type t =
+    | Always
+    | Opp_lost_at_least_2_life_this_turn
+    | Self_has_at_least_counters of Counter_kind.t * int
+  [@@deriving sexp, compare, equal]
+end
+
+module Trigger_def : sig
+  type t =
+    { event : Trigger_event.t
+    ; label : string
+    ; target : Target_spec.t
+    ; eff : Effect.t
+    ; once_per_turn : bool
+    ; requires_untapped : bool
+    ; condition : Trigger_condition.t
+    ; optional_payment : Trigger_payment.t option
+    }
+  [@@deriving sexp, compare, equal]
+end
+
+module Activation_cost : sig
+  type t =
+    { mana : Cr_mana_cost.t
+    ; tap_self : bool
+    ; sacrifice_self : bool
+    ; sacrifice_artifacts : int
+    ; sacrifice_nonlands : int
+    ; pay_life : int
+    ; pay_commander_colors_life : bool
+    ; discard_card : bool
+    ; exile_gy_cards : int
+    ; remove_counters : (Counter_kind.t * int) option
+    ; sacrifice_token_named : string option
+    }
+  [@@deriving sexp, compare, equal]
+
+  val empty : t
+end
+
+module Activated_ability_def : sig
+  type timing =
+    | Instant_speed
+    | Sorcery_speed
+    | Your_turn_only
+  [@@deriving sexp, compare, equal]
+
+  type t =
+    { label : string
+    ; cost : Activation_cost.t
+    ; timing : timing
+    ; once_per_turn : bool
+    ; from_zone : Zone.t
+    ; target : Target_spec.t
+    ; eff : Effect.t
+    }
+  [@@deriving sexp, compare, equal]
+end
+
+module Static_def : sig
+  type t =
+    | Attack_tax_fixed of int (** Propaganda / Ghostly Prison *)
+    | Attack_tax_per_enchantment (** Sphere of Safety *)
+    | No_max_hand_size
+    | Max_hand_size_twenty
+    | Play_from_top_life (** Bolas's Citadel *)
+    | Play_from_top_when_attached (** The Reality Chip *)
+    | Play_artifacts_colorless_from_top (** Mystic Forge *)
+    | Cost_reduction_instants_sorceries of int (** Goblin Electromancer *)
+    | Cost_reduction_white of int (** The Wind Crystal *)
+    | Cost_reduction_attacking_creatures (** Ancient Stone Idol *)
+    | Cost_reduction_opp_noncombat_damage (** Chandra's Incinerator *)
+    | Cost_reduction_noncreature_artifacts_mv (** Metalwork Colossus *)
+    | Grant_affinity_to_creatures (** Tezzeret *)
+    | Grant_improvise_to_nonartifacts (** Inspiring Statuary *)
+    | Grant_flash_to_artifacts_colorless (** Liberator *)
+    | Liesa_commander_life_tax
+    | Krrik_phyrexian_black
+    | Unwinding_clock
+    | Victory_chimes_untap
+    | Urza_artifacts_tap_for_blue
+    | Double_own_life_gain (** The Wind Crystal *)
+    | Opps_creatures_enter_tapped (** Authority of the Consuls *)
+    | Opps_artifacts_creatures_enter_tapped (** Blind Obedience *)
+    | Skip_opp_extra_turns (** Trouble in Pairs *)
+    | Doesnt_untap_in_untap_step (** Goblin Sharpshooter *)
+    | Enters_with_counters of Counter_kind.t * int
+    | Enters_under_opp_control (** Pendant of Prosperity *)
+    | Deaths_shadow_pt
+    | Elenda_life_pt
+    | Master_of_etherium_cda_and_lord
+    | Psychosis_crawler_cda
+    | Storm_kiln_artist_power
+    | Waker_of_waves_debuff
+    | Razorkin_first_strike_your_turn
+    | Sokrates_hexproof_untapped
+    | Equipment_grant_keywords of Cr_keyword.t list
+    | Darksteel_mutation_aura
+    | Imprisoned_in_the_moon_aura
+    | Blood_moon_nonbasics_mountains
+    | Urborg_all_lands_swamps
+    | Humility_all_creatures_1_1
+    | Dress_down_remove_abilities
+    | Rest_in_peace_exile_gy
+  [@@deriving sexp, compare, equal]
+end
+
+module Mdfc_land_side : sig
+  type t =
+    { name : string
+    ; colors : Card.Color.t list
+    ; etb : Land_etb_condition.t
+    }
+  [@@deriving sexp, compare, equal]
+end
+
+module Card_def : sig
+  type t =
+    { name : string
+    ; coverage : Coverage_tier.t
+    ; is_planeswalker : bool
+    ; mana_cost_override : Cr_mana_cost.t option
+    ; extra_keywords : Cr_keyword.t list
+    ; subtypes : Subtype.t list
+    ; land_etb : Land_etb_condition.t
+    ; mana_abilities : Mana_ability_spec.t list
+    ; spell_target : Target_spec.t
+    ; spell_effect : Effect.t
+    ; overload : (Cr_mana_cost.t * Effect.t) option
+    ; flashback : Cr_mana_cost.t option
+    ; cycling : Cr_mana_cost.t option
+    ; channel : (Cr_mana_cost.t * Target_spec.t * Effect.t) option
+    ; free_if_commander : bool
+    ; additional_life_or_discard : int option (** Bitter Triumph *)
+    ; additional_pay_x_life : bool (** Toxic Deluge *)
+    ; aura_target : Target_spec.t option
+    ; mdfc_land : Mdfc_land_side.t option
+    ; triggers : Trigger_def.t list
+    ; activated : Activated_ability_def.t list
+    ; statics : Static_def.t list
+    }
+  [@@deriving sexp]
+end
+
+val lookup : Card.Oracle_card.t -> Card_def.t
+val lookup_by_name : string -> Card_def.t option
+val registered_card_names : unit -> string list
+
+module Coverage_report : sig
+  type t =
+    { total_cards : int
+    ; unique_cards : int
+    ; full_cards : int
+    ; partial_cards : int
+    ; fallback_cards : int
+    ; unique_full : int
+    ; unique_partial : int
+    ; unique_fallback : int
+    ; partial_entries : (string * string) list
+    ; fallback_names : string list
+    }
+  [@@deriving sexp]
+
+  val compute : (Seat.t * Deck.t) list -> t
+  val to_string : t -> string
+end
