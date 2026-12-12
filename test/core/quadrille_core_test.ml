@@ -1478,3 +1478,329 @@ let%expect_test "Mana review2 regressions: Choice normalization, parser nits, an
       (brute_2500_mismatches 0))
     |}]
 ;;
+
+let%expect_test "Decklist table-driven regression suite (45 cases across all 3 review rounds, BOM, CRLF, and safety warnings)" =
+  let cases =
+    [ ( "r1_a_partner_header"
+      , "Commander:\n1 Aesi\n1 Sol Ring\n\nDeck:\n98 Forest\n" )
+    ; ( "r1_b_deck_comment"
+      , "Commander:\n1 Aesi\n1 Command Tower\n1 Exotic Orchard\n// deck notes: lands (38)\n97 Forest\n"
+      )
+    ; ( "r1_c_inline_tight"
+      , "Commander: Aesi\n1 Tight Elf # {G} | Creature-Elf | mana:G\n98 Forest\n" )
+    ; ( "r1_d_sideboard_end"
+      , "Commander:\n1 Aesi\nDeck:\n99 Forest\nSideboard:\n1 Counterspell\n1 Negate\n" )
+    ; ( "r1_e_moxfield_collector"
+      , "1 Aesi (CMR) 263 *F* *CMDR*\n1 Arcane Signet (PLST) ELD-331\n1 Command Tower (CMM) 1b\n1 Rogue\xe2\x80\x99s Passage (RTR) 245\n96 Forest (UNF) 239\n"
+      )
+    ; ( "r1_f_archidekt_tags"
+      , "1x Aesi (cmr) 263 [Commander{top}]\n1x Sol Ring (c21) 263 [Ramp]\n1x Arcane Signet (eld) 331 *F* [Ramp,Artifact] ^Have,#37d67a^\n97x Forest (unf) 239 [Land]\n"
+      )
+    ; ( "r1_i_two_cmdr_star"
+      , "1 Aesi *CMDR*\n1 Thrasios *CMDR*\n98 Forest\n" )
+    ; ( "r1_m_partners_deck"
+      , "Commander:\n1 Thrasios\n1 Tymna\n\nDeck:\n1 Sol Ring\n97 Plains\n" )
+    ; ( "r1_n_archidekt_maybe"
+      , "1x Aesi [Commander]\n1x Sol Ring [Ramp]\n1x Counterspell [Maybeboard{noDeck}{noPrice},Interaction]\n1x Negate [Sideboard{noDeck}]\n98x Island [Land]\n"
+      )
+    ; ( "r1_o_considering_mid"
+      , "// Commander (1)\n1 Aesi\n// Considering (1)\n1 Negate\n// Lands (98)\n98 Island\n// Ramp (1)\n1 Sol Ring\n"
+      )
+    ; ( "r2_p1_sb_plain_category"
+      , "Commander:\n1 Aesi\nDeck:\n99 Forest\nSideboard:\n// Counterspells (2)\n1 Counterspell\n1 Negate\n"
+      )
+    ; ( "r2_p2_sb_comment_note"
+      , "// Commander (1)\n1 Aesi\n// Lands (99)\n99 Island\n// Sideboard (2)\n// swap in vs. combo\n1 Negate\n1 Counterspell\n"
+      )
+    ; ( "r2_p4_bracket_header"
+      , "Commander: Aesi\n[Lands]\n99 Forest\n" )
+    ; ( "r2_p7_maybe_then_deck"
+      , "Commander:\n1 Aesi\nMaybeboard:\n1 Negate\nDeck:\n99 Island\n" )
+    ; ( "r2_p13_sb_plain_note"
+      , "Commander:\n1 Aesi\nDeck:\n99 Forest\nSideboard:\n1 Counterspell\n# just a note\n1 Negate\n"
+      )
+    ; ( "r2_p16_sb_note_top"
+      , "# My deck\n# Sideboard: none yet\n1 Aesi *CMDR*\n99 Forest\n" )
+    ; ( "r2_p18_considering_blank"
+      , "Commander:\n1 Aesi\n// Lands (38)\n38 Forest\n// Considering (2)\n1 Negate\n1 Counterspell\n\n// Ramp (61)\n61 Island\n"
+      )
+    ; ( "r2_p20_sb_then_cmdr"
+      , "Deck:\n99 Forest\nSideboard:\n1 Negate\nCommander:\n1 Aesi\n" )
+    ; ( "r2_p21_considering_note"
+      , "// Aesi ramp\n// Considering: Rhystic Study, Mystic Remora\nCommander:\n1 Aesi\nDeck:\n99 Forest\n"
+      )
+    ; ( "r2_p22_maybe_note_star"
+      , "// Commander: Aesi\n// Maybeboard: Negate\n1 Aesi *CMDR*\n99 Forest\n" )
+    ; ( "r2_p23_sb_note_mid"
+      , "Commander:\n1 Aesi\nDeck:\n// Lands (38)\n38 Forest\n// Sideboard: see below\n61 Island\n"
+      )
+    ; ( "r3_1a_sb_then_inline_cmdr"
+      , "Sideboard:\n1 Negate\n\nCommander: Aesi\n99 Forest\n" )
+    ; ( "r3_1b_cmdr_hdr_then_inline_cmdr"
+      , "Commander:\nCommander: Aesi\n99 Forest\n" )
+    ; ( "r3_2a_plain_sb_comment_deck"
+      , "Commander:\n1 Aesi\nDeck:\n99 Forest\nSideboard:\n// Deck:\n1 Negate\n1 Counterspell\n"
+      )
+    ; ( "r3_2b_plain_sb_comment_sb_cat"
+      , "Commander:\n1 Aesi\nDeck:\n99 Forest\nSideboard:\n// Sideboard (2)\n// Counterspells (2)\n1 Negate\n1 Counterspell\n"
+      )
+    ; ( "r3_3a_bracket_mainboard_comma"
+      , "Commander: Aesi\nSideboard:\n1 Negate\n[Mainboard,Ramp]\n99 Forest\n" )
+    ; ( "r3_3b_bracket_mainboard_multi"
+      , "Commander: Aesi\nSideboard:\n1 Negate\n[Mainboard] [Ramp]\n99 Forest\n" )
+    ; ( "r3_3c_cmdr_bracket_lands_deck"
+      , "Commander:\n1 Aesi\n[Lands]\n50 Forest\nDeck:\n49 Island\n" )
+    ; ( "r3_3d_bracket_with_hash_comment"
+      , "Commander: Aesi\n[Lands] # basic land base\n99 Forest\n" )
+    ; ( "r3_4a_comment_cmdr_2_partners"
+      , "// Commander (2)\n1 Thrasios\n1 Tymna\n\n// Lands (98)\n98 Forest\n" )
+    ; ( "r3_4b_bracket_cmdr_maindeck"
+      , "[Commander]\n1 Thrasios\n1 Tymna\n[Maindeck]\n98 Forest\n" )
+    ; ( "r3_5a_utf8_bom_first_line"
+      , "\xef\xbb\xbfCommander:\n1 Aesi\nDeck:\n99 Forest\n" )
+    ; ( "r3_5b_bare_deck_and_considering"
+      , "Commander\n1 Aesi\nDeck\n99 Forest\nConsidering\n1 Negate\n" )
+    ; ( "r3_5c_double_space_comment_sb"
+      , "// Commander (1)\n1 Aesi\n// Sideboard  (2)\n1 Negate\n1 Counterspell\n// Lands (99)\n99 Forest\n"
+      )
+    ; ( "r3_5d_year_2025_in_comment_sb"
+      , "// Commander (1)\n1 Aesi\n// Lands (99)\n99 Forest\n// Sideboard (2)\n// updated for meta (2025)\n1 Negate\n1 Counterspell\n"
+      )
+    ; ( "r3_crlf_windows_endings"
+      , "Commander:\r\n1 Aesi\r\n\r\nDeck:\r\n99 Forest\r\nSideboard:\r\n1 Negate\r\n" )
+    ; ( "r3_bom_plus_crlf_inline_cmdr"
+      , "\xef\xbb\xbfCommander: Aesi\r\n99 Forest\r\n" )
+    ; ( "r3_blank_partners_no_deck_hdr"
+      , "Commander:\n1 Thrasios\n1 Tymna\n\n98 Forest\n" )
+    ; ( "r3_blank_single_cmdr_no_deck_hdr"
+      , "Commander:\n1 Aesi\n\n99 Forest\n" )
+    ; ( "r3_99_header"
+      , "Commander:\n1 Aesi\n99:\n99 Forest\n" )
+    ; ( "r3_cmdr_last_plain"
+      , "Deck:\n99 Forest\nCommander:\n1 Aesi\n" )
+    ; ( "r3_hash_comment_headers"
+      , "# Commander\n1 Aesi\n# Deck\n99 Forest\n# Sideboard\n1 Negate\n" )
+    ; ( "r3_warn_empty_mainboard"
+      , "Commander: Aesi\nSideboard:\n2 Negate\n" )
+    ; ( "r3_warn_sb_larger_than_mb"
+      , "Commander: Aesi\nDeck:\n5 Forest\nSideboard:\n10 Negate\n" )
+    ; ( "r3_warn_more_than_2_cmdrs"
+      , "Commander:\n1 Aesi\n1 Thrasios\n1 Tymna\nDeck:\n97 Forest\n" )
+    ]
+  in
+  List.iter cases ~f:(fun (label, raw) ->
+    let dl = Decklist.of_string ~name:label raw |> Or_error.ok_exn in
+    let cmdrs = List.map dl.commanders ~f:(fun e -> e.name) in
+    let mb = Decklist.mainboard_count dl in
+    let sb = List.sum (module Int) dl.sideboard ~f:(fun e -> e.quantity) in
+    let warns = List.length dl.warnings in
+    print_s [%sexp (label : string), (cmdrs : string list), (mb : int), (sb : int), (warns : int)]);
+  [%expect {|
+    (r1_a_partner_header (Aesi "Sol Ring") 98 0 0)
+    (r1_b_deck_comment (Aesi) 99 0 0)
+    (r1_c_inline_tight (Aesi) 99 0 0)
+    (r1_d_sideboard_end (Aesi) 99 2 0)
+    (r1_e_moxfield_collector (Aesi) 99 0 0)
+    (r1_f_archidekt_tags (Aesi) 99 0 0)
+    (r1_i_two_cmdr_star (Aesi Thrasios) 98 0 0)
+    (r1_m_partners_deck (Thrasios Tymna) 98 0 0)
+    (r1_n_archidekt_maybe (Aesi) 99 2 0)
+    (r1_o_considering_mid (Aesi) 99 1 0)
+    (r2_p1_sb_plain_category (Aesi) 99 2 0)
+    (r2_p2_sb_comment_note (Aesi) 99 2 0)
+    (r2_p4_bracket_header (Aesi) 99 0 0)
+    (r2_p7_maybe_then_deck (Aesi) 99 1 0)
+    (r2_p13_sb_plain_note (Aesi) 99 2 0)
+    (r2_p16_sb_note_top (Aesi) 99 0 0)
+    (r2_p18_considering_blank (Aesi) 99 2 0)
+    (r2_p20_sb_then_cmdr (Aesi) 99 1 0)
+    (r2_p21_considering_note (Aesi) 99 0 0)
+    (r2_p22_maybe_note_star (Aesi) 99 0 0)
+    (r2_p23_sb_note_mid (Aesi) 99 0 0)
+    (r3_1a_sb_then_inline_cmdr (Aesi) 99 1 0)
+    (r3_1b_cmdr_hdr_then_inline_cmdr (Aesi) 99 0 0)
+    (r3_2a_plain_sb_comment_deck (Aesi) 99 2 0)
+    (r3_2b_plain_sb_comment_sb_cat (Aesi) 99 2 0)
+    (r3_3a_bracket_mainboard_comma (Aesi) 99 1 0)
+    (r3_3b_bracket_mainboard_multi (Aesi) 99 1 0)
+    (r3_3c_cmdr_bracket_lands_deck (Aesi) 99 0 0)
+    (r3_3d_bracket_with_hash_comment (Aesi) 99 0 0)
+    (r3_4a_comment_cmdr_2_partners (Thrasios Tymna) 98 0 0)
+    (r3_4b_bracket_cmdr_maindeck (Thrasios Tymna) 98 0 0)
+    (r3_5a_utf8_bom_first_line (Aesi) 99 0 0)
+    (r3_5b_bare_deck_and_considering (Aesi) 99 1 0)
+    (r3_5c_double_space_comment_sb (Aesi) 99 2 0)
+    (r3_5d_year_2025_in_comment_sb (Aesi) 99 2 0)
+    (r3_crlf_windows_endings (Aesi) 99 1 0)
+    (r3_bom_plus_crlf_inline_cmdr (Aesi) 99 0 0)
+    (r3_blank_partners_no_deck_hdr (Thrasios Tymna) 98 0 0)
+    (r3_blank_single_cmdr_no_deck_hdr (Aesi) 99 0 0)
+    (r3_99_header (Aesi) 99 0 0)
+    (r3_cmdr_last_plain (Aesi) 99 0 0)
+    (r3_hash_comment_headers (Aesi) 99 1 0)
+    (r3_warn_empty_mainboard (Aesi) 0 2 2)
+    (r3_warn_sb_larger_than_mb (Aesi) 5 10 1)
+    (r3_warn_more_than_2_cmdrs (Aesi Thrasios Tymna) 97 0 1)
+    |}]
+;;
+
+let%expect_test "Decklist grammar property test (6,000 generated multi-section decklists)" =
+  let rng = Random.State.make [| 31415; 92653; 58979 |] in
+  let pick arr = arr.(Random.State.int rng (Array.length arr)) in
+  let free_notes =
+    [| "// deck notes: ramp heavy"
+     ; "# Sideboard: none yet"
+     ; "// Maybeboard: Negate"
+     ; "// Considering: Rhystic Study, Mystic Remora"
+     ; "// Sideboard: see below"
+     ; "// updated for meta (2025)"
+     ; "// swap in vs. combo"
+     ; "# just a comment"
+    |]
+  in
+  let cat_comments =
+    [| "// Lands (40)"; "// Ramp (15)"; "// Card Draw (12)"; "// Interaction (10)" |]
+  in
+  let bracket_cats =
+    [| "[Lands]"; "[Ramp] # fast mana"; "[Interaction]"; "[Card Draw]" |]
+  in
+  let plain_main_hdrs = [| "Deck:"; "Deck"; "Mainboard:"; "Maindeck:"; "99:" |] in
+  let bracket_main_hdrs =
+    [| "[Deck]"; "[Mainboard]"; "[Maindeck]"; "[Mainboard,Ramp]"; "[Mainboard] [Ramp]" |]
+  in
+  let comment_main_hdrs = [| "// Deck"; "// Deck:"; "// Mainboard (98)"; "# Maindeck" |] in
+  let plain_sb_hdrs =
+    [| "Sideboard:"; "Sideboard"; "Maybeboard:"; "Maybeboard"; "Considering:"; "Considering" |]
+  in
+  let bracket_sb_hdrs = [| "[Sideboard]"; "[Maybeboard]"; "[Maybeboard{noDeck}]" |] in
+  let comment_sb_hdrs =
+    [| "// Sideboard (3)"; "// Sideboard  (3)"; "// Considering (3)"; "# Maybeboard" |]
+  in
+  let total_cases = 6_000 in
+  let failures = ref 0 in
+  for _ = 1 to total_cases do
+    let lines = Queue.create () in
+    let emit s = Queue.enqueue lines s in
+    let maybe_blank () = if Random.State.bool rng then emit "" in
+    let maybe_free_note () = if Random.State.int rng 3 = 0 then emit (pick free_notes) in
+    let num_cmdrs = 1 + Random.State.int rng 2 in
+    let exp_cmdrs = if num_cmdrs = 1 then [ "Aesi" ] else [ "Thrasios"; "Tymna" ] in
+    let exp_mb = ref 0 in
+    let exp_sb = ref 0 in
+    let emit_main_cards n =
+      exp_mb := !exp_mb + n;
+      emit (sprintf "%d Forest" n)
+    in
+    let emit_sb_cards n =
+      exp_sb := !exp_sb + n;
+      emit (sprintf "%d Negate" n)
+    in
+    (* Optional top comments *)
+    maybe_free_note ();
+    (* Decide optional sideboard placement: 0=none, 1=before, 2=between, 3=after *)
+    let sb_pos = Random.State.int rng 4 in
+    (* Decide sideboard header style: `Plain, `Bracket, or `Comment *)
+    let emit_sb_block ~followed_by_main =
+      let style = Random.State.int rng 3 in
+      let n_sb = 1 + Random.State.int rng 4 in
+      (match style with
+       | 0 ->
+         emit (pick plain_sb_hdrs);
+         (* Inside plain sideboard, even // Deck: and // Counterspells (2) stay sideboard *)
+         if Random.State.bool rng then emit "// Deck:";
+         if Random.State.bool rng then emit "// Counterspells (2)";
+         maybe_free_note ();
+         emit_sb_cards n_sb;
+         maybe_blank ();
+         if followed_by_main
+         then
+           emit
+             (if Random.State.bool rng
+              then pick plain_main_hdrs
+              else pick bracket_main_hdrs)
+       | 1 ->
+         emit (pick bracket_sb_hdrs);
+         maybe_free_note ();
+         emit_sb_cards n_sb;
+         maybe_blank ();
+         if followed_by_main
+         then
+           emit
+             (if Random.State.bool rng
+              then pick plain_main_hdrs
+              else pick bracket_main_hdrs)
+       | _ ->
+         emit (pick comment_sb_hdrs);
+         maybe_free_note ();
+         emit_sb_cards n_sb;
+         maybe_blank ();
+         if followed_by_main
+         then (
+           match Random.State.int rng 3 with
+           | 0 -> emit (pick cat_comments)
+           | 1 -> emit (pick plain_main_hdrs)
+           | _ -> emit (pick bracket_main_hdrs)))
+    in
+    if sb_pos = 1 then emit_sb_block ~followed_by_main:true;
+    (* Emit commander block *)
+    let cmdr_style = Random.State.int rng 5 in
+    (match cmdr_style, exp_cmdrs with
+     | 0, [ c ] ->
+       emit (sprintf "Commander: 1 %s" c);
+       maybe_blank ()
+     | 1, cs ->
+       List.iter cs ~f:(fun c -> emit (sprintf "1 %s *CMDR*" c));
+       maybe_blank ()
+     | 2, cs ->
+       emit (pick [| "Commander:"; "Commander"; "Commanders:" |]);
+       List.iter cs ~f:(fun c -> emit (sprintf "1 %s" c));
+       maybe_blank ();
+       emit (pick plain_main_hdrs)
+     | 3, cs ->
+       emit (sprintf "// Commander (%d)" (List.length cs));
+       List.iter cs ~f:(fun c -> emit (sprintf "1 %s" c));
+       maybe_blank ();
+       emit
+         (if Random.State.bool rng then pick cat_comments else pick comment_main_hdrs)
+     | _, cs ->
+       emit (pick [| "[Commander]"; "[Commander{top}]" |]);
+       List.iter cs ~f:(fun c -> emit (sprintf "1 %s" c));
+       maybe_blank ();
+       emit (pick bracket_main_hdrs));
+    (* Mainboard part 1 *)
+    maybe_free_note ();
+    if Random.State.bool rng then emit (pick bracket_cats);
+    emit_main_cards (20 + Random.State.int rng 30);
+    maybe_free_note ();
+    if sb_pos = 2 then emit_sb_block ~followed_by_main:true;
+    (* Mainboard part 2 *)
+    if Random.State.bool rng then emit (pick cat_comments);
+    emit_main_cards (20 + Random.State.int rng 30);
+    maybe_blank ();
+    if sb_pos = 3 then emit_sb_block ~followed_by_main:false;
+    let sep = if Random.State.bool rng then "\n" else "\r\n" in
+    let bom = if Random.State.int rng 5 = 0 then "\xef\xbb\xbf" else "" in
+    let text = bom ^ String.concat (Queue.to_list lines) ~sep in
+    match Decklist.of_string ~name:"Gen" text with
+    | Error _ -> Int.incr failures
+    | Ok dl ->
+      let got_cmdrs = List.map dl.commanders ~f:(fun e -> e.name) in
+      let got_mb = Decklist.mainboard_count dl in
+      let got_sb = List.sum (module Int) dl.sideboard ~f:(fun e -> e.quantity) in
+      if
+        (not ([%equal: string list] got_cmdrs exp_cmdrs))
+        || not (Int.equal got_mb !exp_mb)
+        || not (Int.equal got_sb !exp_sb)
+      then Int.incr failures
+  done;
+  print_s
+    [%message
+      "decklist grammar property test"
+        (total_cases : int)
+        (failures : int ref)];
+  [%expect {|
+    ("decklist grammar property test"
+      (total_cases 6000)
+      (failures    0))
+    |}]
+;;
