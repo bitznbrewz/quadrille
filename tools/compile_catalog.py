@@ -867,7 +867,7 @@ def main() -> int:
             deduped = deduped[: args.limit]
         cards_json = deduped
     else:
-        parser.error("Specify one of --benchmark, --deck, or --scryfall-bulk")
+        parser.error("Specify one of --benchmark, --deck, --pod, or --scryfall-bulk")
 
     already_done: set[str] = set()
     if args.resume and args.out:

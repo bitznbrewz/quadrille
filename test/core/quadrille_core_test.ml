@@ -472,3 +472,583 @@ let%expect_test "Catalog loads 6,026-card sexp, extracts traits, and audits all 
         (Seat_3 "Golbez Dimir Artifacts"         100 100 0 0))))
     |}]
 ;;
+
+let%expect_test "Mana parser rejects non-decimal, signed, empty {}, and same-color hybrid symbols" =
+  let invalid =
+    [ "{0x10}"; "{1_0}"; "{0b11}"; "{+1}"; "{-1}"; "{}"; "{W/W}"; "{U/U/P}" ]
+  in
+  List.iter invalid ~f:(fun raw ->
+    let is_err = Or_error.is_error (Mana_cost.of_string raw) in
+    print_s [%message raw (is_err : bool)]);
+  [%expect {|
+    ({0x10} (is_err true))
+    ({1_0} (is_err true))
+    ({0b11} (is_err true))
+    ({+1} (is_err true))
+    ({-1} (is_err true))
+    ({} (is_err true))
+    ({W/W} (is_err true))
+    ({U/U/P} (is_err true))
+    |}]
+;;
+
+let%expect_test "Solver edge cases: X overflow, remaining unit assertions, and polynomial twobrid/Phyrexian scaling" =
+  let open Mana in
+  (* 1. X overflow protection *)
+  let xxr = Cost.of_string_exn "{X}{X}{R}" in
+  let overflow_can_pay =
+    Pool.can_pay ~x:Int.max_value (Pool.add (Fixed Red) Pool.empty) xxr
+  in
+  (* 2. Remaining unit assertion: Choice units are spent before Any_color *)
+  let multi_pool =
+    Pool.empty
+    |> Pool.add ~amount:2 (Fixed White)
+    |> Pool.add ~amount:2 Colorless
+    |> Pool.add ~amount:2 Any_color
+    |> Pool.add (Choice [ White; Blue; Red ])
+    |> Pool.add (Choice [ Red; Green ])
+  in
+  let after_3rg = Pool.pay multi_pool (Cost.of_string_exn "{3}{R}{G}") in
+  (* 3. Pathological twobrid + Phyrexian costs must solve instantaneously in poly-time *)
+  let twenty_twobrid =
+    String.concat (List.init 20 ~f:(fun _ -> "{2/U}")) |> Cost.of_string_exn
+  in
+  let pool_20 =
+    Pool.empty |> Pool.add ~amount:10 (Fixed Blue) |> Pool.add ~amount:20 Colorless
+  in
+  let res_20 = Pool.pay_detailed pool_20 twenty_twobrid in
+  let twelve_phy_four_tb =
+    String.concat
+      (List.init 12 ~f:(fun _ -> "{W/P}") @ List.init 4 ~f:(fun _ -> "{2/U}"))
+    |> Cost.of_string_exn
+  in
+  let pool_phy_tb =
+    Pool.empty |> Pool.add ~amount:4 (Fixed White) |> Pool.add ~amount:8 Colorless
+  in
+  let res_phy_tb =
+    Pool.pay_detailed ~life_budget:24 pool_phy_tb twelve_phy_four_tb
+  in
+  print_s
+    [%message
+      "solver edge cases"
+        (overflow_can_pay : bool)
+        (after_3rg : Pool.t option)
+        ~res_20_remaining_total:(Option.map res_20 ~f:(fun r -> Pool.total r.remaining) : int option)
+        ~res_phy_tb:(Option.map res_phy_tb ~f:(fun r -> r.life_paid, Pool.total r.remaining) : (int * int) option)];
+  [%expect {|
+    ("solver edge cases"
+      (overflow_can_pay false)
+      (after_3rg ((
+        (white     1)
+        (blue      0)
+        (black     0)
+        (red       0)
+        (green     0)
+        (colorless 0)
+        (any       2)
+        (choices ()))))
+      (res_20_remaining_total (0))
+      (res_phy_tb ((16 0))))
+    |}]
+;;
+
+let%expect_test "Property test: fast path matches full solver and full solver matches brute-force enumerator" =
+  let open Mana in
+  let rng = Random.State.make [| 2026; 3; 14159 |] in
+  let colors_arr = Array.of_list Color.all in
+  let rand_color () = colors_arr.(Random.State.int rng 5) in
+  let rand_distinct_pair () =
+    let a = rand_color () in
+    let rec pick () =
+      let b = rand_color () in
+      if Color.equal a b then pick () else a, b
+    in
+    pick ()
+  in
+  let rand_choice () =
+    let a, b = rand_distinct_pair () in
+    if Random.State.bool rng
+    then [ a; b ]
+    else (
+      let c = rand_color () in
+      List.dedup_and_sort [ a; b; c ] ~compare:Color.compare)
+  in
+  (* Part A: 1,500 random differential tests of fast path vs pay_detailed_full *)
+  let diff_mismatches = ref 0 in
+  for _ = 1 to 1500 do
+    let pool = ref Pool.empty in
+    let n_units = Random.State.int rng 9 in
+    for _ = 1 to n_units do
+      let prod =
+        match Random.State.int rng 5 with
+        | 0 -> Production.Colorless
+        | 1 | 2 -> Fixed (rand_color ())
+        | 3 -> Choice (rand_choice ())
+        | _ -> Any_color
+      in
+      pool := Pool.add prod !pool
+    done;
+    let cost =
+      Cost.make
+        ~generic:(Random.State.int rng 4)
+        ~white:(Random.State.int rng 3)
+        ~blue:(Random.State.int rng 3)
+        ~black:(Random.State.int rng 3)
+        ~red:(Random.State.int rng 3)
+        ~green:(Random.State.int rng 3)
+        ~colorless:(Random.State.int rng 2)
+        ()
+    in
+    let fast = Pool.pay_detailed !pool cost in
+    let full = Pool.pay_detailed_full !pool cost in
+    let fast_can = Pool.can_pay !pool cost in
+    if
+      (not ([%equal: Pool.Payment_result.t option] fast full))
+      || not (Bool.equal fast_can (Option.is_some full))
+    then Int.incr diff_mismatches
+  done;
+  (* Part B: Brute-force enumerator over small pools & full special-pip costs *)
+  let brute_best ~life_budget (units : (Production.t * bool) array) (cost : Cost.t) =
+    let n = Array.length units in
+    let used = Array.create ~len:n false in
+    let can_pay_color (prod, _) c = Production.can_produce_color prod c in
+    let can_pay_colorless (prod, _) =
+      match prod with
+      | Production.Colorless -> true
+      | _ -> false
+    in
+    let fixed_pips =
+      List.concat
+        [ List.init cost.colorless ~f:(fun _ -> `Colorless)
+        ; List.init cost.snow ~f:(fun _ -> `Snow)
+        ; List.init cost.white ~f:(fun _ -> `Color Color.White)
+        ; List.init cost.blue ~f:(fun _ -> `Color Color.Blue)
+        ; List.init cost.black ~f:(fun _ -> `Color Color.Black)
+        ; List.init cost.red ~f:(fun _ -> `Color Color.Red)
+        ; List.init cost.green ~f:(fun _ -> `Color Color.Green)
+        ; List.map cost.special_pips ~f:(function
+            | Special_pip.Hybrid (a, b) -> `Hybrid (a, b)
+            | Colorless_hybrid c -> `Colorless_hybrid c
+            | Two_brid c -> `Two_brid c
+            | Phyrexian c -> `Phyrexian c
+            | Hybrid_phyrexian (a, b) -> `Hybrid_phyrexian (a, b))
+        ]
+    in
+    let best = ref None in
+    let consider life_paid rem_total =
+      match !best with
+      | None -> best := Some (life_paid, rem_total)
+      | Some (bl, br) ->
+        if life_paid < bl || (life_paid = bl && rem_total > br)
+        then best := Some (life_paid, rem_total)
+    in
+    let rec dfs pips used_cnt gen_extra life_paid =
+      if life_paid > life_budget || used_cnt + cost.generic + gen_extra > n
+      then ()
+      else (
+        match pips with
+        | [] ->
+          let rem = n - used_cnt - cost.generic - gen_extra in
+          consider life_paid rem
+        | pip :: rest ->
+          let try_units pred =
+            for i = 0 to n - 1 do
+              if (not used.(i)) && pred units.(i)
+              then (
+                used.(i) <- true;
+                dfs rest (used_cnt + 1) gen_extra life_paid;
+                used.(i) <- false)
+            done
+          in
+          (match pip with
+           | `Colorless -> try_units can_pay_colorless
+           | `Snow -> try_units snd
+           | `Color c -> try_units (fun u -> can_pay_color u c)
+           | `Hybrid (a, b) ->
+             try_units (fun u -> can_pay_color u a || can_pay_color u b)
+           | `Colorless_hybrid c ->
+             try_units (fun u -> can_pay_colorless u || can_pay_color u c)
+           | `Two_brid c ->
+             try_units (fun u -> can_pay_color u c);
+             dfs rest used_cnt (gen_extra + 2) life_paid
+           | `Phyrexian c ->
+             try_units (fun u -> can_pay_color u c);
+             if life_paid + 2 <= life_budget
+             then dfs rest used_cnt gen_extra (life_paid + 2)
+           | `Hybrid_phyrexian (a, b) ->
+             try_units (fun u -> can_pay_color u a || can_pay_color u b);
+             if life_paid + 2 <= life_budget
+             then dfs rest used_cnt gen_extra (life_paid + 2)))
+    in
+    dfs fixed_pips 0 0 0;
+    !best
+  in
+  let brute_mismatches = ref 0 in
+  for _ = 1 to 500 do
+    let n_units = Random.State.int rng 6 in
+    let unit_list =
+      List.init n_units ~f:(fun _ ->
+        let prod =
+          match Random.State.int rng 5 with
+          | 0 -> Production.Colorless
+          | 1 | 2 -> Fixed (rand_color ())
+          | 3 -> Choice (rand_choice ())
+          | _ -> Any_color
+        in
+        let is_snow = Random.State.int rng 4 = 0 in
+        prod, is_snow)
+    in
+    let pool =
+      List.fold unit_list ~init:Pool.empty ~f:(fun acc (prod, snow) ->
+        Pool.add ~snow prod acc)
+    in
+    let n_special = Random.State.int rng 4 in
+    let special_pips =
+      List.init n_special ~f:(fun _ ->
+        match Random.State.int rng 5 with
+        | 0 ->
+          let a, b = rand_distinct_pair () in
+          Special_pip.Hybrid (a, b)
+        | 1 -> Two_brid (rand_color ())
+        | 2 -> Colorless_hybrid (rand_color ())
+        | 3 -> Phyrexian (rand_color ())
+        | _ ->
+          let a, b = rand_distinct_pair () in
+          Hybrid_phyrexian (a, b))
+    in
+    let cost =
+      Cost.make
+        ~generic:(Random.State.int rng 3)
+        ~white:(Random.State.int rng 2)
+        ~blue:(Random.State.int rng 2)
+        ~colorless:(Random.State.int rng 2)
+        ~snow:(Random.State.int rng 2)
+        ~special_pips
+        ()
+    in
+    let life_budget = Random.State.int rng 4 * 2 in
+    let solver_res =
+      Pool.pay_detailed ~life_budget pool cost
+      |> Option.map ~f:(fun r -> r.life_paid, Pool.total r.remaining)
+    in
+    let brute_res = brute_best ~life_budget (Array.of_list unit_list) cost in
+    if not ([%equal: (int * int) option] solver_res brute_res)
+    then Int.incr brute_mismatches
+  done;
+  print_s
+    [%message
+      "solver property tests"
+        ~fast_vs_full_mismatches:(!diff_mismatches : int)
+        ~solver_vs_bruteforce_mismatches:(!brute_mismatches : int)];
+  [%expect {|
+    ("solver property tests"
+      (fast_vs_full_mismatches         0)
+      (solver_vs_bruteforce_mismatches 0))
+    |}]
+;;
+
+let%expect_test "Card_metadata Transform face, of_pod_card_json mapping, and tight Type_line parsing" =
+  let transform_json =
+    Yojson.Safe.from_string
+      {|
+      {
+        "name": "Delver of Secrets // Insectile Aberration",
+        "layout": "transform",
+        "cmc": 1.0,
+        "type_line": "Creature — Human Wizard // Creature — Human Insect",
+        "color_identity": ["U"],
+        "keywords": ["Transform"],
+        "legalities": {"commander": "legal"},
+        "card_faces": [
+          {
+            "name": "Delver of Secrets",
+            "mana_cost": "{U}",
+            "type_line": "Creature — Human Wizard",
+            "power": "1",
+            "toughness": "1",
+            "oracle_text": "At the beginning of your upkeep, look at the top card of your library."
+          },
+          {
+            "name": "Insectile Aberration",
+            "mana_cost": "",
+            "type_line": "Creature — Human Insect",
+            "power": "3",
+            "toughness": "2",
+            "keywords": ["Flying"],
+            "oracle_text": "Flying"
+          }
+        ]
+      }
+      |}
+  in
+  let delver = Card_metadata.of_scryfall_json transform_json |> Or_error.ok_exn in
+  let pod_cmdr_json =
+    Yojson.Safe.from_string
+      {|
+      {
+        "name": "Liesa, Shroud of Dusk",
+        "mana_cost": {"generic": 2, "colored": ["W", "W", "B"]},
+        "types": ["Creature"],
+        "is_legendary": true,
+        "color_identity": ["B", "W"],
+        "oracle_text": "Flying, lifelink",
+        "power": 5,
+        "toughness": 5,
+        "keywords": ["Flying", "Lifelink"]
+      }
+      |}
+  in
+  let pod_basic_json =
+    Yojson.Safe.from_string
+      {|
+      {
+        "name": "Snow-Covered Island",
+        "mana_cost": {"generic": 0, "colored": []},
+        "types": ["Land"],
+        "is_legendary": false,
+        "color_identity": ["U"],
+        "oracle_text": "({T}: Add {U}.)",
+        "power": null,
+        "toughness": null,
+        "keywords": []
+      }
+      |}
+  in
+  let liesa = Card_metadata.of_pod_card_json pod_cmdr_json |> Or_error.ok_exn in
+  let snow_island = Card_metadata.of_pod_card_json pod_basic_json |> Or_error.ok_exn in
+  let tl_tight = Card_metadata.Type_line.parse "Creature-Elf" in
+  let tl_hyphen_sub = Card_metadata.Type_line.parse "Artifact Creature-Assembly-Worker" in
+  let tl_bare_hyphen = Card_metadata.Type_line.parse "Assembly-Worker" in
+  print_s
+    [%message
+      "transform, pod_json, and type_line"
+        ~delver_is_transform:(Card_metadata.is_transform delver : bool)
+        ~delver_front:(Option.map (Card_metadata.front_face delver) ~f:(fun f -> f.name, f.power, f.toughness) : (string * int option * int option) option)
+        ~delver_back:(Option.map (Card_metadata.back_face delver) ~f:(fun f -> f.name, f.power, f.toughness, f.keywords) : (string * int option * int option * Card_metadata.Keyword.t list) option)
+        ~liesa_cost:(Mana_cost.to_string liesa.mana_cost)
+        ~liesa_ci:(Color_identity.to_string liesa.color_identity)
+        ~liesa_cmdr:(Card_metadata.can_be_commander liesa : bool)
+        ~liesa_kws:(liesa.keywords : Card_metadata.Keyword.t list)
+        ~snow_island_supers:(snow_island.supertypes : Card_metadata.Supertype.t list)
+        ~snow_island_subs:(snow_island.subtypes : string list)
+        ~tl_tight:(tl_tight : Card_metadata.Type_line.t)
+        ~tl_hyphen_sub:(tl_hyphen_sub : Card_metadata.Type_line.t)
+        ~tl_bare_hyphen:(tl_bare_hyphen : Card_metadata.Type_line.t)];
+  [%expect {|
+    ("transform, pod_json, and type_line"
+      (delver_is_transform true)
+      (delver_front ((
+        "Delver of Secrets"
+        (1)
+        (1))))
+      (delver_back ((
+        "Insectile Aberration"
+        (3)
+        (2)
+        (Flying))))
+      (liesa_cost {2}{W}{W}{B})
+      (liesa_ci   WB)
+      (liesa_cmdr true)
+      (liesa_kws          (Flying Lifelink))
+      (snow_island_supers (Basic  Snow))
+      (snow_island_subs (Island))
+      (tl_tight (
+        (supertypes ())
+        (card_types (Creature))
+        (subtypes   (Elf))))
+      (tl_hyphen_sub (
+        (supertypes ())
+        (card_types (Artifact Creature))
+        (subtypes (Assembly-Worker))))
+      (tl_bare_hyphen (
+        (supertypes ())
+        (card_types ())
+        (subtypes   ()))))
+    |}]
+;;
+
+let%expect_test "Decklist regressions: comment lookahead, mid-file Considering, bracket tags, collector nums, and negative Pod.select" =
+  (* 1. '// deck notes:' must not trigger multi-commander stay-in-section *)
+  let b_raw =
+    {|
+      Commander:
+      1 Aesi, Tyrant of Gyre Strait
+      1 Command Tower
+      1 Exotic Orchard
+      // deck notes: lands
+      1 Forest
+    |}
+  in
+  let b_dl = Decklist.of_string ~name:"DeckComment" b_raw |> Or_error.ok_exn in
+  (* 2. Mid-file // Considering (1) followed by // Lands (2) resumes Mainboard *)
+  let o_raw =
+    {|
+      // Commander (1)
+      1 Aesi, Tyrant of Gyre Strait
+      // Considering (1)
+      1 Negate
+      // Lands (2)
+      2 Island
+      // Ramp (1)
+      1 Sol Ring
+    |}
+  in
+  let o_dl = Decklist.of_string ~name:"MidConsidering" o_raw |> Or_error.ok_exn in
+  (* 3. Bracket tags with {modifiers}, comma lists, non-digit collector nums, curly apostrophe *)
+  let tags_raw =
+    {|
+      1x Aesi, Tyrant of Gyre Strait (cmr) 263 [Commander{top}]
+      1 Arcane Signet (PLST) ELD-331
+      1 Command Tower (CMM) 1b
+      1 Rogue’s Passage (RTR) 245
+      1x Counterspell (cmr) 63 [Maybeboard{noDeck}{noPrice},Interaction]
+      1x Negate (znr) 71 [Sideboard{noDeck}]
+    |}
+  in
+  let tags_dl = Decklist.of_string ~name:"TagsTest" tags_raw |> Or_error.ok_exn in
+  (* 4. Pod.select negative and consistency checks *)
+  let pod = Decklist.Pod.of_file "../../data/playgroup_pod.json" |> Or_error.ok_exn in
+  let bad_seat = Decklist.Pod.select pod ~seat:9 () |> Or_error.is_error in
+  let ambig_e = Decklist.Pod.select pod ~commander:"e" () in
+  let ambig_has_msg =
+    match ambig_e with
+    | Error err -> String.is_substring (Error.to_string_hum err) ~substring:"Ambiguous"
+    | Ok _ -> false
+  in
+  let orzhov_alone =
+    Decklist.Pod.select pod ~commander:"Orzhov" () |> Or_error.ok_exn
+  in
+  let orzhov_with_seat =
+    Decklist.Pod.select pod ~seat:1 ~commander:"Orzhov" () |> Or_error.ok_exn
+  in
+  let mismatch_both =
+    Decklist.Pod.select pod ~seat:0 ~commander:"Liesa" () |> Or_error.is_error
+  in
+  print_s
+    [%message
+      "decklist & selector regressions"
+        ~b_cmdrs:(List.map b_dl.commanders ~f:(fun e -> e.name) : string list)
+        ~b_main:(List.map b_dl.mainboard ~f:(fun e -> e.name) : string list)
+        ~o_cmdrs:(List.map o_dl.commanders ~f:(fun e -> e.name) : string list)
+        ~o_main:(List.map o_dl.mainboard ~f:(fun e -> e.quantity, e.name) : (int * string) list)
+        ~o_side:(List.map o_dl.sideboard ~f:(fun e -> e.name) : string list)
+        ~tags_cmdrs:(List.map tags_dl.commanders ~f:(fun e -> e.name) : string list)
+        ~tags_main:(List.map tags_dl.mainboard ~f:(fun e -> e.name) : string list)
+        ~tags_side:(List.map tags_dl.sideboard ~f:(fun e -> e.name) : string list)
+        (bad_seat : bool)
+        (ambig_has_msg : bool)
+        ~orzhov_consistent:(String.equal orzhov_alone.seat_name orzhov_with_seat.seat_name : bool)
+        (mismatch_both : bool)];
+  [%expect {|
+    ("decklist & selector regressions"
+      (b_cmdrs ("Aesi, Tyrant of Gyre Strait"))
+      (b_main ("Command Tower" "Exotic Orchard" Forest))
+      (o_cmdrs ("Aesi, Tyrant of Gyre Strait"))
+      (o_main (
+        (2 Island)
+        (1 "Sol Ring")))
+      (o_side     (Negate))
+      (tags_cmdrs ("Aesi, Tyrant of Gyre Strait"))
+      (tags_main ("Arcane Signet" "Command Tower" "Rogue's Passage"))
+      (tags_side (Counterspell Negate))
+      (bad_seat          true)
+      (ambig_has_msg     true)
+      (orzhov_consistent true)
+      (mismatch_both     true))
+    |}]
+;;
+
+let%expect_test "Catalog.infer_abilities_from_metadata and one-per-line Audit_report formatting" =
+  let mk ~name ~card_types ?(ci = "") ?(keywords = []) ~oracle_text () =
+    let color_identity = Color_identity.of_string ci |> Or_error.ok_exn in
+    Card_metadata.make ~name ~card_types ~color_identity ~keywords ~oracle_text ()
+    |> Catalog.infer_abilities_from_metadata
+  in
+  let tapped_dual =
+    mk
+      ~name:"Temple of Malice"
+      ~card_types:[ Land ]
+      ~ci:"BR"
+      ~oracle_text:"Temple of Malice enters tapped. {T}: Add {B} or {R}."
+      ()
+  in
+  let sol_rock =
+    mk
+      ~name:"Sol Ring"
+      ~card_types:[ Artifact ]
+      ~oracle_text:"{T}: Add {C}{C}."
+      ()
+  in
+  let counter =
+    mk
+      ~name:"Counterspell"
+      ~card_types:[ Instant ]
+      ~ci:"U"
+      ~oracle_text:"Counter target spell."
+      ()
+  in
+  let ramp_spell =
+    mk
+      ~name:"Cultivate"
+      ~card_types:[ Sorcery ]
+      ~ci:"G"
+      ~oracle_text:
+        "Search your library for up to two basic land cards, reveal those cards, put one onto \
+         the battlefield tapped and the other into your hand, then shuffle."
+      ()
+  in
+  let haste_draw =
+    mk
+      ~name:"Quick Spark"
+      ~card_types:[ Creature ]
+      ~ci:"R"
+      ~keywords:[ Haste ]
+      ~oracle_text:"Haste. When Quick Spark enters, draw two cards."
+      ()
+  in
+  print_s
+    [%message
+      "inferred abilities"
+        (tapped_dual : Catalog.Ability.t list)
+        (sol_rock : Catalog.Ability.t list)
+        (counter : Catalog.Ability.t list)
+        (ramp_spell : Catalog.Ability.t list)
+        (haste_draw : Catalog.Ability.t list)];
+  (* Verify one-per-line report formatting for names containing commas *)
+  let mini_cat =
+    Catalog.of_entries
+      [ Catalog.Entry.make ~name:"Astarion, the Decadent" ~card_types:[ Creature ] () ]
+  in
+  let report =
+    Catalog.audit_names
+      ~deck_name:"CommaTest"
+      mini_cat
+      [ "Astarion, the Decadent"; "Liesa, Shroud of Dusk" ]
+  in
+  print_string (Catalog.Audit_report.to_string report);
+  [%expect {|
+    ("inferred abilities"
+      (tapped_dual (
+        (Mana_producer (produces (Choice (Black Red))) (amount 1)) Enters_tapped))
+      (sol_rock ((
+        Mana_producer
+        (produces Colorless)
+        (amount   2))))
+      (counter ((Interaction Counterspell)))
+      (ramp_spell ((
+        Ramp
+        (lands_fetched 2)
+        (tapped        true)
+        (basic_only    true)
+        (to_hand       1))))
+      (haste_draw ((Card_draw 2) Haste)))
+    Deck: CommaTest
+      Coverage:       1/2 cards (50.0%) | 1/2 unique
+      Classified:     0/1 catalog hits have >=1 structured ability
+      Role breakdown: Threat=1
+      Missing (1):
+        - Liesa, Shroud of Dusk
+      Unclassified (1):
+        - Astarion, the Decadent
+    |}]
+;;

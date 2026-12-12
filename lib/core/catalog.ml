@@ -618,23 +618,17 @@ module Audit_report = struct
       p "  Role breakdown: %s\n" roles_s);
     if List.is_empty t.missing_cards
     then p "  Missing:        0\n"
-    else
-      p
-        "  Missing (%d):    %s\n"
-        (List.length t.missing_cards)
-        (String.concat t.missing_cards ~sep:", ");
+    else (
+      p "  Missing (%d):\n" (List.length t.missing_cards);
+      List.iter t.missing_cards ~f:(fun name -> p "    - %s\n" name));
     if not (List.is_empty t.lands_without_mana)
-    then
-      p
-        "  Lands w/o mana (%d): %s\n"
-        (List.length t.lands_without_mana)
-        (String.concat t.lands_without_mana ~sep:", ");
+    then (
+      p "  Lands w/o mana (%d):\n" (List.length t.lands_without_mana);
+      List.iter t.lands_without_mana ~f:(fun name -> p "    - %s\n" name));
     if not (List.is_empty t.unclassified_cards)
-    then
-      p
-        "  Unclassified (%d): %s\n"
-        (List.length t.unclassified_cards)
-        (String.concat t.unclassified_cards ~sep:", ");
+    then (
+      p "  Unclassified (%d):\n" (List.length t.unclassified_cards);
+      List.iter t.unclassified_cards ~f:(fun name -> p "    - %s\n" name));
     Buffer.contents buf
   ;;
 end

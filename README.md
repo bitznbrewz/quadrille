@@ -71,6 +71,14 @@ opam exec --switch=oxcaml -- dune exec quadrille -- goldfish simulate decks/pros
 # Compare two strategies or decks head-to-head on identical seeds
 opam exec --switch=oxcaml -- dune exec quadrille -- goldfish compare decks/aesi_simic_ramp.txt \
   --strategy-a greedy-curve --strategy-b hold-interaction -n 2000 -t 8
+
+# Inspect, simulate, or audit decks directly from data/playgroup_pod.json
+opam exec --switch=oxcaml -- dune exec quadrille -- goldfish inspect \
+  --pod-file data/playgroup_pod.json --commander Zedruu
+opam exec --switch=oxcaml -- dune exec quadrille -- goldfish simulate \
+  --pod-file data/playgroup_pod.json --seat 2 -n 1000 -t 8 --domains 4
+opam exec --switch=oxcaml -- dune exec quadrille -- goldfish audit-pod \
+  data/playgroup_pod.json --catalog catalogs/edh_staples.sexp --simulate -n 500
 ```
 
 ---
@@ -80,10 +88,12 @@ opam exec --switch=oxcaml -- dune exec quadrille -- goldfish compare decks/aesi_
 | Path | Library / Purpose |
 | :--- | :--- |
 | `bin/` | Unified `quadrille` CLI (`main.ml`, `pod_cli.ml`, `goldfish_cli.ml`) |
+| `lib/core/` | `quadrille.core` — Shared canonical `Color`, `Color_identity`, `Mana` / `Mana_cost` parser & exact bipartite pip solver, `Card_metadata` (MDFC/split/adventure/transform), unified `Decklist` (`.txt` & pod JSON), and 6k-card `Catalog` + auditor |
 | `lib/protocol/` | `quadrille.protocol` — Seats, IDs, phases, cards, legal actions, hidden-info `Seat_view.t`, `Table_talk` + `Social_ledger`, deterministic `Event.t`, and `Rpc_protocol` |
 | `lib/rules_engine/` | `quadrille.rules` — `Engine_intf.S`, `Core_engine`, `Deck`, `Sample_decks`, `Rules_lookup`, and future OCaml Comprehensive Rules kernel |
 | `lib/pod/` | `quadrille.pod` — Functorized `Match_runner.Make`, `Rpc_server`, `Seat_agent`, `Openai_agent` (Sparky Flare / `llama.cpp` telemetry & JSON salvage), and `Heuristic_agent` |
 | `lib/goldfish/` | `quadrille.goldfish` — `Mana`, `Card`, `Card_db`, `Deck`, `Game_state`, `Strategy`, `Stats`, and multi-domain `Simulator` |
+| `test/core/` | `ppx_expect` suite for `quadrille.core` mana parsing, exact bipartite solver property/differential tests, multi-face metadata, decklists, and 6k catalog auditing |
 | `test/pod/` | `ppx_expect` suite for protocol, hidden-info invariants, RPC round-trip, and LLM request shaping |
 | `test/goldfish/` | `ppx_expect` suite for mana solver, deck validation, London mulligans, strategies, and domain parity |
 | `catalogs/` | Pre-compiled 6,000+ card Commander S-expression catalog (`edh_staples.sexp`) |
@@ -98,6 +108,7 @@ opam exec --switch=oxcaml -- dune exec quadrille -- goldfish compare decks/aesi_
 
 The repository is intentionally split along module boundaries so multiple contributors or agents can work in parallel worktrees with minimal merge conflicts:
 
+- **`lib/core/`** owns shared canonical domain types (`Color`, `Color_identity`, `Mana` parser & exact bipartite pip solver, `Card_metadata`, `Decklist`, and the 6,000+ card `Catalog` bridge).
 - **`lib/rules_engine/`** owns MTG rules execution behind `Engine_intf.S` (the OCaml Comprehensive Rules kernel, layer evaluator, stack/triggers, mana solver, and card effect DSL).
 - **`lib/pod/` & `lib/protocol/`** own table orchestration, `Async_rpc` / NDJSON networking, hidden-information projection, table talk / `Social_ledger`, prompt engineering, and Sparky/LLM batching.
 - **`lib/goldfish/`** owns high-throughput single-player Monte Carlo goldfishing and statistical reporting.

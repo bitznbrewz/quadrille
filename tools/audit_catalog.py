@@ -254,6 +254,11 @@ def main() -> int:
     if args.pod is not None:
         rc = max(rc, audit_pod(args.catalog, args.pod))
         if not args.scryfall.exists():
+            if args.fix:
+                print(
+                    f"Warning: --fix skipped because Scryfall bulk file was not found at {args.scryfall}",
+                    file=sys.stderr,
+                )
             return rc
     return max(rc, audit(args.catalog, args.scryfall, fix=args.fix))
 

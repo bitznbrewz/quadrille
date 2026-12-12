@@ -19,9 +19,14 @@ let goal_arg =
   Command.Arg_type.create (fun spec -> Simulator.parse_goal_spec spec |> Or_error.ok_exn)
 ;;
 
-let load_catalog = function
-  | None -> None
+let default_pod_catalog_path = "catalogs/edh_staples.sexp"
+
+let load_catalog ?(default_for_pod = false) = function
   | Some path -> Some (Card_db.load_sexp_catalog path |> Or_error.ok_exn)
+  | None ->
+    if default_for_pod && Stdlib.Sys.file_exists default_pod_catalog_path
+    then Some (Card_db.load_sexp_catalog default_pod_catalog_path |> Or_error.ok_exn)
+    else None
 ;;
 
 let print_deck_warnings ~source (deck : Deck.t) =
@@ -46,7 +51,10 @@ let load_deck_source ?catalog ~deck_path ~pod_file ~seat ~commander () =
     failwith "Specify either a positional DECK_FILE or --pod-file, not both"
   | None, None ->
     failwith "Must specify either a positional DECK_FILE or --pod-file FILE"
-  | Some path, None -> load_deck ?catalog path
+  | Some path, None ->
+    if Option.is_some seat || Option.is_some commander
+    then failwith "--seat and --commander flags can only be used with --pod-file";
+    load_deck ?catalog path
   | None, Some pod_path -> load_pod_deck ?catalog ?seat ?commander pod_path
 ;;
 
@@ -148,7 +156,7 @@ let simulate_command =
        flag "--sexp" no_arg ~doc:" Print raw S-expression summary instead of ASCII table"
      and config, catalog_path = common_sim_flags in
      fun () ->
-       let catalog = load_catalog catalog_path in
+       let catalog = load_catalog ~default_for_pod:(Option.is_some pod_file) catalog_path in
        let deck = load_deck_source ?catalog ~deck_path ~pod_file ~seat ~commander () in
        let summary = Simulator.simulate ~strategy ~config deck in
        if sexp_out
@@ -208,39 +216,80 @@ let compare_command =
        let strat_b =
          Option.first_some strategy_b strategy_both |> Option.value ~default:strat_a
        in
-       let catalog = load_catalog catalog_path in
+       let catalog = load_catalog ~default_for_pod:(Option.is_some pod_file) catalog_path in
+       let pos_a, pos_b =
+         match pos_decks with
+         | [] -> None, None
+         | [ a ] -> Some a, None
+         | [ a; b ] -> Some a, Some b
+         | _ -> failwith "compare accepts at most 2 positional deck files"
+       in
+       if Option.is_some flag_deck_a && Option.is_some pos_a
+       then failwith "Specify Run A with either a positional DECK or --deck-a, not both";
+       if Option.is_some flag_deck_b && Option.is_some pos_b
+       then failwith "Specify Run B with either a positional DECK or --deck-b, not both";
+       let file_a = Option.first_some flag_deck_a pos_a in
+       let file_b = Option.first_some flag_deck_b pos_b in
+       let has_pod_a = Option.is_some seat_a || Option.is_some commander_a in
+       let has_pod_b = Option.is_some seat_b || Option.is_some commander_b in
+       let has_pod_shared = Option.is_some seat_shared || Option.is_some commander_shared in
        let deck_a, deck_b =
          match pod_file with
-         | Some pod_path ->
-           let sa = Option.first_some seat_a seat_shared in
-           let ca = Option.first_some commander_a commander_shared in
-           let sb = Option.first_some seat_b sa in
-           let cb = Option.first_some commander_b ca in
-           let da = load_pod_deck ?catalog ?seat:sa ?commander:ca pod_path in
-           let db =
-             if Option.equal Int.equal sa sb && Option.equal String.equal ca cb
-             then da
-             else load_pod_deck ?catalog ?seat:sb ?commander:cb pod_path
-           in
-           da, db
          | None ->
-           let pos_a, pos_b =
-             match pos_decks with
-             | [] -> None, None
-             | [ a ] -> Some a, None
-             | [ a; b ] -> Some a, Some b
-             | _ -> failwith "compare accepts at most 2 positional deck files"
-           in
+           if has_pod_a || has_pod_b || has_pod_shared
+           then
+             failwith
+               "--seat/--commander (and -a/-b variants) can only be used with --pod-file";
            let path_a =
-             match Option.first_some flag_deck_a pos_a with
+             match file_a with
              | Some p -> p
              | None ->
                failwith "compare requires DECK_A (positional, --deck-a, or --pod-file)"
            in
-           let path_b = Option.first_some flag_deck_b pos_b |> Option.value ~default:path_a in
+           let path_b = Option.value file_b ~default:path_a in
            let da = load_deck ?catalog path_a in
            let db = if String.equal path_a path_b then da else load_deck ?catalog path_b in
            da, db
+         | Some pod_path ->
+           if Option.is_some file_a && has_pod_a
+           then
+             failwith
+               "Cannot specify both a deck file and --seat-a/--commander-a for Run A";
+           if Option.is_some file_b && has_pod_b
+           then
+             failwith
+               "Cannot specify both a deck file and --seat-b/--commander-b for Run B";
+           if Option.is_some file_a && Option.is_some file_b
+           then
+             failwith
+               "Cannot pass --pod-file when both Run A and Run B are deck files";
+           (match file_a, file_b with
+            | Some path_a, None ->
+              (* Run A is a .txt deck; Run B is selected from --pod-file *)
+              let sb = Option.first_some seat_b seat_shared in
+              let cb = Option.first_some commander_b commander_shared in
+              let da = load_deck ?catalog path_a in
+              let db = load_pod_deck ?catalog ?seat:sb ?commander:cb pod_path in
+              da, db
+            | None, Some path_b ->
+              (* Run A is selected from --pod-file; Run B is a .txt deck *)
+              let sa = Option.first_some seat_a seat_shared in
+              let ca = Option.first_some commander_a commander_shared in
+              let da = load_pod_deck ?catalog ?seat:sa ?commander:ca pod_path in
+              let db = load_deck ?catalog path_b in
+              da, db
+            | None, None ->
+              (* Both runs come from --pod-file with independent A and B selectors *)
+              let sa = Option.first_some seat_a seat_shared in
+              let ca = Option.first_some commander_a commander_shared in
+              let da = load_pod_deck ?catalog ?seat:sa ?commander:ca pod_path in
+              let db =
+                if has_pod_b
+                then load_pod_deck ?catalog ?seat:seat_b ?commander:commander_b pod_path
+                else da
+              in
+              da, db
+            | Some _, Some _ -> assert false)
        in
        let sum_a = Simulator.simulate ~strategy:strat_a ~config deck_a in
        let sum_b = Simulator.simulate ~strategy:strat_b ~config deck_b in
@@ -260,7 +309,7 @@ let inspect_command =
          ~doc:"FILE Optional sexp card catalog file"
      in
      fun () ->
-       let catalog = load_catalog catalog_path in
+       let catalog = load_catalog ~default_for_pod:(Option.is_some pod_file) catalog_path in
        let deck = load_deck_source ?catalog ~deck_path ~pod_file ~seat ~commander () in
        let issues = Deck.validate deck in
        let sum = Deck.summarize deck in
@@ -360,13 +409,10 @@ let audit_pod_command =
          ~doc:"NAME Strategy when --simulate is set (default: greedy-curve)"
      in
      fun () ->
-       let raw_catalog =
-         Quadrille_core.Catalog.load_sexp_file catalog_path |> Or_error.ok_exn
-       in
-       let pod = Quadrille_core.Decklist.Pod.of_file pod_path |> Or_error.ok_exn in
-       let audit = Quadrille_core.Catalog.audit_pod raw_catalog pod in
-       print_string (Quadrille_core.Catalog.Pod_audit_report.to_string audit);
        let sim_catalog = Card_db.load_sexp_catalog catalog_path |> Or_error.ok_exn in
+       let pod = Quadrille_core.Decklist.Pod.of_file pod_path |> Or_error.ok_exn in
+       let audit = Quadrille_core.Catalog.audit_pod sim_catalog pod in
+       print_string (Quadrille_core.Catalog.Pod_audit_report.to_string audit);
        let decks = Deck.all_of_pod_file ~catalog:sim_catalog pod_path |> Or_error.ok_exn in
        print_endline "Deck Curve & Commander Legality Summary";
        print_endline
@@ -465,21 +511,27 @@ let validate_catalog_command =
          ~doc:"FILE Optional plain-text decklist to audit for catalog coverage"
      in
      fun () ->
-       let catalog =
+       let raw_catalog =
          Quadrille_core.Catalog.load_sexp_file catalog_path |> Or_error.ok_exn
        in
        printf
          "OK: loaded and validated %d cards from %s\n"
-         (Quadrille_core.Catalog.size catalog)
+         (Quadrille_core.Catalog.size raw_catalog)
          catalog_path;
-       Option.iter deck_file ~f:(fun path ->
-         let dl = Quadrille_core.Decklist.of_file path |> Or_error.ok_exn in
-         let report = Quadrille_core.Catalog.audit_decklist catalog dl in
-         print_string ("\n" ^ Quadrille_core.Catalog.Audit_report.to_string report));
-       Option.iter pod_file ~f:(fun path ->
-         let pod = Quadrille_core.Decklist.Pod.of_file path |> Or_error.ok_exn in
-         let report = Quadrille_core.Catalog.audit_pod catalog pod in
-         print_string ("\n" ^ Quadrille_core.Catalog.Pod_audit_report.to_string report)))
+       if Option.is_some deck_file || Option.is_some pod_file
+       then (
+         (* Audit using the same basics-aware catalog overlay the simulator uses. *)
+         let audit_catalog =
+           Quadrille_core.Catalog.merge ~base:Card_db.default_catalog ~overlay:raw_catalog
+         in
+         Option.iter deck_file ~f:(fun path ->
+           let dl = Quadrille_core.Decklist.of_file path |> Or_error.ok_exn in
+           let report = Quadrille_core.Catalog.audit_decklist audit_catalog dl in
+           print_string ("\n" ^ Quadrille_core.Catalog.Audit_report.to_string report));
+         Option.iter pod_file ~f:(fun path ->
+           let pod = Quadrille_core.Decklist.Pod.of_file path |> Or_error.ok_exn in
+           let report = Quadrille_core.Catalog.audit_pod audit_catalog pod in
+           print_string ("\n" ^ Quadrille_core.Catalog.Pod_audit_report.to_string report))))
 ;;
 
 let command =
