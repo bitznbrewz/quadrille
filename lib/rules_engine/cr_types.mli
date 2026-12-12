@@ -1,0 +1,294 @@
+open! Core
+open Quadrille_protocol
+
+module Zone : sig
+  type t =
+    | Library
+    | Hand
+    | Battlefield
+    | Graveyard
+    | Stack
+    | Exile
+    | Command
+  [@@deriving sexp, compare, equal, hash]
+
+  val to_string : t -> string
+end
+
+module Basic_land_type : sig
+  type t =
+    | Plains
+    | Island
+    | Swamp
+    | Mountain
+    | Forest
+  [@@deriving sexp, compare, equal, hash, enumerate]
+
+  val color : t -> Card.Color.t
+  val to_string : t -> string
+end
+
+module Subtype : sig
+  type t =
+    | Basic of Basic_land_type.t
+    | Treasure
+    | Equipment
+    | Aura
+    | Vehicle
+    | Artifact_creature_type of string
+    | Creature_type of string
+  [@@deriving sexp, compare, equal, hash]
+end
+
+module Cr_keyword : sig
+  type t =
+    | Flying
+    | First_strike
+    | Double_strike
+    | Deathtouch
+    | Trample
+    | Lifelink
+    | Vigilance
+    | Haste
+    | Reach
+    | Flash
+    | Indestructible
+    | Hexproof
+    | Hexproof_from_instants
+    | Menace
+    | Defender
+    | Cant_be_blocked
+    | Ward of int
+    | Prowess
+    | Extort
+    | Storm
+    | Affinity_for_artifacts
+    | Improvise
+    | Delve
+    | Convoke
+    | Retrace
+    | Soulbond
+  [@@deriving sexp, compare, equal, hash]
+
+  val of_protocol_keyword : Card.Keyword.t -> t
+  val to_protocol_keyword : t -> Card.Keyword.t option
+end
+
+module Counter_kind : sig
+  type t =
+    | Plus_one
+    | Minus_one
+    | Charge
+    | Quest
+    | Blood
+    | Descent
+    | Stun
+    | Vow
+    | Loyalty
+    | Generic of string
+  [@@deriving sexp, compare, equal, hash]
+
+  include Comparable.S with type t := t
+end
+
+module Mana_symbol : sig
+  type t =
+    | Color of Card.Color.t
+    | Colorless
+  [@@deriving sexp, compare, equal, hash]
+end
+
+module Cr_mana_cost : sig
+  type t =
+    { generic : int
+    ; colored : Card.Color.t list
+    ; colorless : int
+    ; phyrexian : Card.Color.t list
+    ; hybrid : (Card.Color.t * Card.Color.t) list
+    ; x_count : int
+    }
+  [@@deriving sexp, compare, equal, hash]
+
+  val zero : t
+  val of_protocol : Card.Mana_cost.t -> t
+
+  val make
+    :  ?generic:int
+    -> ?colorless:int
+    -> ?phyrexian:Card.Color.t list
+    -> ?hybrid:(Card.Color.t * Card.Color.t) list
+    -> ?x_count:int
+    -> Card.Color.t list
+    -> t
+
+  val mana_value : ?x:int -> t -> int
+  val add_generic : t -> int -> t
+  val reduce_generic : t -> int -> t
+  val to_string : t -> string
+end
+
+module Mana_pool : sig
+  type t =
+    { mutable w : int
+    ; mutable u : int
+    ; mutable b : int
+    ; mutable r : int
+    ; mutable g : int
+    ; mutable c : int
+    ; mutable persistent_r : int (** Birgi red mana that doesn't empty until EOT *)
+    }
+  [@@deriving sexp, compare, equal]
+
+  val empty : unit -> t
+  val copy : t -> t
+  val total : t -> int
+  val add : t -> Mana_symbol.t -> int -> unit
+  val add_persistent_red : t -> int -> unit
+  val get : t -> Mana_symbol.t -> int
+  val spend : t -> Mana_symbol.t -> int -> bool
+  val empty_between_steps : t -> unit
+  val empty_end_of_turn : t -> unit
+end
+
+module Timestamp : sig
+  type t = int [@@deriving sexp, compare, equal, hash]
+end
+
+module Effect_id : sig
+  type t = int [@@deriving sexp, compare, equal, hash]
+end
+
+module Target_spec : sig
+  type t =
+    | No_target
+    | Any_target
+    | Any_target_dealt_damage_this_turn
+    | Opponent_player
+    | Any_player
+    | Target_creature
+    | Target_opponent_creature
+    | Target_own_creature
+    | Target_nonartifact_creature
+    | Target_nonblack_creature
+    | Target_creature_with_defender
+    | Target_tapped_creature
+    | Target_artifact
+    | Target_artifact_or_creature
+    | Target_artifact_or_enchantment
+    | Target_opponent_artifact_or_enchantment
+    | Target_creature_or_enchantment
+    | Target_permanent
+    | Target_nonland_permanent
+    | Target_opponent_nonland_permanent
+    | Target_own_permanent
+    | Target_other_own_permanent
+    | Target_own_artifact_creature_or_land
+    | Target_monocolored_permanent
+    | Target_permanent_mv_ge_4
+    | Target_permanent_owned_not_controlled
+    | Target_creature_land_or_planeswalker
+    | Target_spell
+    | Target_noncreature_spell
+    | Target_enchantment_instant_or_sorcery_spell
+    | Target_spell_or_opponent_nonland
+    | Target_spell_mv_le_gy
+    | Target_creature_mv_le_gy
+    | Target_gy_card
+    | Target_own_gy_creature
+    | Target_own_gy_artifact
+    | Target_own_gy_instant_or_sorcery
+    | Target_own_gy_enchantment
+  [@@deriving sexp, compare, equal, hash]
+end
+
+module Duration : sig
+  type t =
+    | While_source_on_battlefield
+    | Until_end_of_turn
+    | Until_controllers_next_turn
+    | Permanent_indefinite
+  [@@deriving sexp, compare, equal, hash]
+end
+
+(** Characteristics after evaluating CR 613 Layers 1–7. *)
+module Evaluated_characteristics : sig
+  type t =
+    { name : string
+    ; controller : Seat.t
+    ; owner : Seat.t
+    ; types : Card.Card_type.t list
+    ; subtypes : Subtype.t list
+    ; colors : Card.Color.t list
+    ; keywords : Cr_keyword.t list
+    ; base_power : int option
+    ; base_toughness : int option
+    ; power : int option
+    ; toughness : int option
+    ; abilities_removed : bool
+    ; is_legendary : bool
+    ; mana_value : int
+    ; cant_attack_seats : Seat.t list
+    ; cant_block : bool
+    ; extra_mana_ability_colorless : bool
+    }
+  [@@deriving sexp, compare, equal]
+
+  val is_creature : t -> bool
+  val is_land : t -> bool
+  val is_artifact : t -> bool
+  val is_enchantment : t -> bool
+  val is_historic : t -> bool
+  val has_keyword : t -> Cr_keyword.t -> bool
+  val has_basic_land_type : t -> Basic_land_type.t -> bool
+  val effective_power : t -> int
+  val effective_toughness : t -> int
+  val to_protocol_oracle : base:Card.Oracle_card.t -> t -> Card.Oracle_card.t
+end
+
+module Cr_object : sig
+  type t =
+    { id : Ids.Card_instance_id.t
+    ; oracle : Card.Oracle_card.t
+    ; owner : Seat.t
+    ; mutable controller : Seat.t
+    ; mutable zone : Zone.t
+    ; mutable timestamp : Timestamp.t
+    ; is_commander : bool
+    ; is_token : bool
+    ; mutable visibility : Card.Visibility.t
+    ; mutable tapped : bool
+    ; mutable summoning_sick : bool
+    ; mutable phased_out : bool
+    ; mutable face_down : bool
+    ; mutable counters : int Counter_kind.Map.t
+    ; mutable damage_marked : int
+    ; mutable deathtouch_damage_marked : bool
+    ; mutable attached_to : Ids.Card_instance_id.t option
+    ; mutable paired_with : Ids.Card_instance_id.t option
+    ; mutable exiled_by : Ids.Card_instance_id.t option
+    ; mutable exiled_playable_by : (Seat.t * int) option
+        (** [(seat, expires_after_turn)] for impulse draw *)
+    ; mutable entered_this_turn : bool
+    ; mutable cast_from_hand : bool
+    ; mutable mana_spent_colors : Card.Color.t list
+    ; mutable mana_spent_total : int
+    ; mutable chosen_label : string option
+        (** e.g., Brotherhood / Enclave on Struggle for Project Purity *)
+    ; mutable subtypes : Subtype.t list
+    ; mutable copy_of : Card.Oracle_card.t option
+    ; mutable triggered_this_turn : int
+    ; mutable activated_this_turn : int
+    ; mutable dealt_damage_this_turn : bool
+    ; mutable suspected : bool
+    ; mutable goaded_by : Seat.t option
+    ; mutable exile_instead_of_gy : bool
+    ; mutable cant_be_blocked_this_turn : bool
+    ; mutable cant_block_this_turn : bool
+    }
+  [@@deriving sexp]
+
+  val counter_count : t -> Counter_kind.t -> int
+  val add_counters : t -> Counter_kind.t -> int -> unit
+  val remove_counters : t -> Counter_kind.t -> int -> int
+  val reset_for_zone_change : t -> new_zone:Zone.t -> new_timestamp:Timestamp.t -> unit
+end

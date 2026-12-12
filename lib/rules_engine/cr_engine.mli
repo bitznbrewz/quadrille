@@ -1,0 +1,49 @@
+open! Core
+open Quadrille_protocol
+open Cr_types
+
+(** Native OCaml Comprehensive Rules (CR) Kernel implementing [Engine_intf.S].
+    Supports CR 613 Layers 1–7, CR 614–616 Replacement Effects, APNAP priority
+    & stack/trigger ordering (CR 117, 405, 603), State-Based Actions (CR 704),
+    Commander rules (CR 903), exact bipartite mana solving, combat steps, and
+    the full 301-card playgroup pod DSL. *)
+
+include Engine_intf.S
+
+(** Rich CR inspection & deterministic scenario helpers for rules testing. *)
+module Inspect : sig
+  val turn : t -> int
+  val phase : t -> Phase.t
+  val active_seat : t -> Seat.t
+  val priority_seat : t -> Seat.t
+  val life : t -> Seat.t -> int
+  val is_alive : t -> Seat.t -> bool
+  val outcome : t -> Event.Game_outcome.t option
+  val mana_pool : t -> Seat.t -> Mana_pool.t
+  val hand : t -> Seat.t -> Cr_object.t list
+  val library : t -> Seat.t -> Cr_object.t list
+  val graveyard : t -> Seat.t -> Cr_object.t list
+  val exile : t -> Seat.t -> Cr_object.t list
+  val command_zone : t -> Seat.t -> Cr_object.t list
+  val battlefield : t -> Cr_object.t list
+  val stack_labels : t -> string list
+  val evaluated_battlefield : t -> Evaluated_characteristics.t Ids.Card_instance_id.Map.t
+  val evaluated_object : t -> Ids.Card_instance_id.t -> Evaluated_characteristics.t option
+  val commander_damage : t -> defender:Seat.t -> from_commander_owner:Seat.t -> int
+  val commander_casts : t -> Seat.t -> int
+  val attack_tax_against : t -> defender:Seat.t -> num_attackers:int -> int
+
+  (** Deterministic test-setup helpers (mutate engine state directly for surgical
+      rules unit/expect tests). *)
+  val set_life : t -> Seat.t -> int -> unit
+  val set_phase : t -> ?active:Seat.t -> Phase.t -> unit
+  val put_on_battlefield : t -> owner:Seat.t -> ?controller:Seat.t -> ?tapped:bool -> ?summoning_sick:bool -> Card.Oracle_card.t -> Cr_object.t
+  val put_in_hand : t -> owner:Seat.t -> Card.Oracle_card.t -> Cr_object.t
+  val put_on_top_of_library : t -> owner:Seat.t -> Card.Oracle_card.t -> Cr_object.t
+  val put_in_graveyard : t -> owner:Seat.t -> Card.Oracle_card.t -> Cr_object.t
+  val attach_to : t -> attachment_id:Ids.Card_instance_id.t -> target_id:Ids.Card_instance_id.t -> unit
+  val add_continuous_effect : t -> Cr_layers.Continuous_effect.t -> unit
+  val add_mana : t -> Seat.t -> Mana_symbol.t -> int -> unit
+  val run_sbas_and_flush_triggers : t -> unit
+  val resolve_all_stack : t -> unit
+end

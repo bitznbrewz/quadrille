@@ -1,0 +1,14 @@
+(library
+ (name quadrille_rules_test)
+ (inline_tests
+  (deps
+   (file ../../data/playgroup_pod.json)))
+ (libraries
+  async
+  core
+  expect_test_helpers_core
+  quadrille_pod
+  quadrille_protocol
+  quadrille_rules)
+ (preprocess
+  (pps ppx_jane)))
