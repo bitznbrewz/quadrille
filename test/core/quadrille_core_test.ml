@@ -1804,3 +1804,27 @@ let%expect_test "Decklist grammar property test (6,000 generated multi-section d
       (failures    0))
     |}]
 ;;
+
+let%expect_test "Decklist: partner commanders listed as the last lines of the file" =
+  let cases =
+    [ "plain_no_trailing_newline", "Deck\n60 Forest\n38 Island\n\nCommander\n1 Tymna\n1 Thrasios"
+    ; "plain_trailing_newline", "Deck:\n60 Forest\n38 Island\n\nCommander:\n1 Tymna\n1 Thrasios\n"
+    ; ( "comment_header_after_sideboard"
+      , "// Lands (98)\n60 Forest\n38 Island\n\n// Sideboard\n2 Negate\n\n# Commander\n1 Tymna\n1 Thrasios\n"
+      )
+    ; "single_commander_last", "Deck\n60 Forest\n39 Island\n\nCommander\n1 Aesi\n"
+    ]
+  in
+  List.iter cases ~f:(fun (label, raw) ->
+    let dl = Decklist.of_string ~name:label raw |> Or_error.ok_exn in
+    let cmdrs = List.map dl.commanders ~f:(fun e -> e.name) in
+    let mb = Decklist.mainboard_count dl in
+    let sb = List.sum (module Int) dl.sideboard ~f:(fun e -> e.quantity) in
+    print_s [%sexp (label : string), (cmdrs : string list), (mb : int), (sb : int)]);
+  [%expect {|
+    (plain_no_trailing_newline (Tymna Thrasios) 98 0)
+    (plain_trailing_newline (Tymna Thrasios) 98 0)
+    (comment_header_after_sideboard (Tymna Thrasios) 98 2)
+    (single_commander_last (Aesi) 99 0)
+    |}]
+;;

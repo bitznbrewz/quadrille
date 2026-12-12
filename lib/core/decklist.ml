@@ -485,7 +485,7 @@ let is_explicit_mainboard_header = function
    second partner commander line is clearly delimited before the mainboard begins
    (either by an explicit mainboard header later in the file, an explicit count
    like "// Commander (2)", or at most 1 more card line before a blank line,
-   counted category comment, or bracket/section header). *)
+   counted category comment, bracket/section header, or the end of the file). *)
 let commander_section_continues ~expected_count ~current_cmdrs_in_section rest_kinds =
   let explicit_main_ahead = List.exists rest_kinds ~f:is_explicit_mainboard_header in
   if explicit_main_ahead
@@ -496,7 +496,7 @@ let commander_section_continues ~expected_count ~current_cmdrs_in_section rest_k
     | Some _ -> false
     | None ->
       let rec scan_partner_window cards_seen = function
-        | [] -> false
+        | [] -> cards_seen > 0
         | ( Blank
           | Counted_category_comment
           | Plain_header _
