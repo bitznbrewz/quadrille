@@ -124,6 +124,7 @@ module Server_msg : sig
         ; max_seats : int
         ; sparky_default_host : string
         ; presets : Bot_preset_deck.t list
+        ; has_human_players : bool
         }
     | Import_result of
         { seq : int

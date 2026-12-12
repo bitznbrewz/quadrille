@@ -2130,3 +2130,526 @@ let%expect_test "Bot_seat Pause/Stop during in-flight LLM decision does not clob
     failed_batch_fallback: pass_count=1 cmds=load deck | move card | pass priority
     |}]
 ;;
+
+let%expect_test "Round 2 regressions: stale-view supersede during silent deal-reply emit_talk & failed batch Pause->Resume fallback" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let forest_card =
+      Card_ref.simple
+        ~type_line:"Basic Land — Forest"
+        ~oracle_text:"({T}: Add {G}.)"
+        ~is_land:true
+        ~is_permanent:true
+        "Forest"
+    in
+    let make_hand_obj id card : View.Visible_object.t =
+      { id
+      ; card_id = None
+      ; card = Some card
+      ; owner = 1
+      ; controller = 1
+      ; zone = Zone.Hand 1
+      ; tapped = false
+      ; does_not_untap = false
+      ; face_down = false
+      ; active_face = 0
+      ; flipped = false
+      ; counters = Counter_map.empty
+      ; attached_to = None
+      ; note = ""
+      ; position = Position.origin
+      ; z_index = 0
+      ; hand_index = Some 0
+      ; stack_count = 1
+      ; is_commander = false
+      ; revealed_to_all = false
+      ; revealed_to_seats = []
+      }
+    in
+    let make_view ~step ~hand : View.t =
+      let p0 : View.Player_view.t =
+        { seat = 0
+        ; name = "Alice"
+        ; life = 40
+        ; commander_damage = []
+        ; counters = Counter_map.empty
+        ; commander_casts = []
+        ; auto_pass = Auto_pass.Off
+        ; mulligan_count = 0
+        ; library_count = 40
+        ; hand_count = 7
+        ; hand = []
+        ; revealed_hand_cards = []
+        ; battlefield = []
+        ; graveyard = []
+        ; exile = []
+        ; command = []
+        }
+      in
+      let p1 : View.Player_view.t =
+        { seat = 1
+        ; name = "SilentBot"
+        ; life = 40
+        ; commander_damage = []
+        ; counters = Counter_map.empty
+        ; commander_casts = []
+        ; auto_pass = Auto_pass.Off
+        ; mulligan_count = 0
+        ; library_count = 40
+        ; hand_count = List.length hand
+        ; hand
+        ; revealed_hand_cards = []
+        ; battlefield = []
+        ; graveyard = []
+        ; exile = []
+        ; command = []
+        }
+      in
+      { viewer = Viewer.Seat 1
+      ; turn_number = 2
+      ; active_player = 1
+      ; step
+      ; priority = Some 1
+      ; passed_seats = []
+      ; can_reopen_priority = false
+      ; players = [ p0; p1 ]
+      ; stack = []
+      ; arrows = []
+      ; library_view = None
+      ; castable_ids = []
+      ; alerts = []
+      }
+    in
+    (* Part 1: View supersedes version while deal-reply emit_talk is in flight and returns Silent.
+       v10 is Upkeep (Tier-0 Pass_priority if stale fallthrough happened); v11 is First_main
+       (Play_land / Move_object). Must emit ZERO stale Pass_priority and instead play the Forest! *)
+    let speak_started = Ivar.create () in
+    let release_speak = Ivar.create () in
+    let silent_json =
+      {|{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"speak\":false,\"text\":\"\",\"private_plan\":\"\"}"}}]}|}
+    in
+    let http_response =
+      sprintf
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
+        (String.length silent_json)
+        silent_json
+    in
+    let%bind stub_server =
+      Tcp.Server.create
+        ~on_handler_error:`Ignore
+        Tcp.Where_to_listen.of_port_chosen_by_os
+        (fun _addr _reader writer ->
+          Ivar.fill_if_empty speak_started ();
+          let%bind () = Ivar.read release_speak in
+          Writer.write writer http_response;
+          let%bind () = Writer.flushed writer in
+          Writer.close writer)
+    in
+    let%bind () =
+      Monitor.protect
+        ~finally:(fun () -> Tcp.Server.close stub_server)
+        (fun () ->
+          let stub_port = Tcp.Server.listening_on stub_server in
+          let incoming_r, incoming_w = Pipe.create () in
+          let recorded_cmds = ref [] in
+          let got_play_land = Ivar.create () in
+          let transport : Bot_seat.Transport.t =
+            { seat = 1
+            ; send_batch =
+                (fun ~batch_id cmds ->
+                  recorded_cmds := !recorded_cmds @ cmds;
+                  if
+                    List.exists cmds ~f:(function
+                      | Quadrille_table.Command.Move_object _ -> true
+                      | _ -> false)
+                  then Ivar.fill_if_empty got_play_land ();
+                  Pipe.write_without_pushback
+                    incoming_w
+                    (Bot_seat.Transport.Batch_acked { batch_id; any_failed = false }))
+            ; incoming = incoming_r
+            ; close = (fun () -> Pipe.close_read incoming_r)
+            }
+          in
+          let%bind bot =
+            Bot_seat.spawn_with_transport
+              ~room_code:"silent-supersede"
+              ~name:"SilentBot"
+              ~persona:Protocol.Bot_persona.Politician
+              ~engine:Protocol.Bot_engine.Sparky_llm
+              ~deck_name:"Test"
+              ~deck_primer:""
+              ~commanders:[]
+              ~mainboard:[ forest_card ]
+              ~sparky_config:
+                (Bot_seat.Sparky_config.default
+                   ~host:"127.0.0.1"
+                   ~port:stub_port
+                   ~http_timeout:(Time_ns.Span.of_sec 5.0)
+                   ())
+              ~think_delay:Time_ns.Span.zero
+              ~transport
+              ~on_status_change:(fun ~seat:_ ~status:_ ~paused:_ -> ())
+              ()
+          in
+          let v10 = make_view ~step:Step.Upkeep ~hand:[ make_hand_obj 2 forest_card ] in
+          Pipe.write_without_pushback
+            incoming_w
+            (Bot_seat.Transport.View_update
+               { version = 10
+               ; view = v10
+               ; log = []
+               ; log_reset = true
+               ; events =
+                   [ Table_event.Chat_posted
+                       { seat = 0; message = "Hey SilentBot, want a truce?" }
+                   ]
+               });
+          let%bind () =
+            match%map
+              Clock_ns.with_timeout (Time_ns.Span.of_sec 3.0) (Ivar.read speak_started)
+            with
+            | `Result () -> ()
+            | `Timeout -> failwith "deal-reply emit_talk did not start"
+          in
+          (* Supersede v10 (Upkeep) with v11 (First_main) while emit_talk is in flight! *)
+          let v11 = make_view ~step:Step.First_main ~hand:[ make_hand_obj 2 forest_card ] in
+          Pipe.write_without_pushback
+            incoming_w
+            (Bot_seat.Transport.View_update
+               { version = 11; view = v11; log = []; log_reset = false; events = [] });
+          Ivar.fill_if_empty release_speak ();
+          let%bind () =
+            match%map
+              Clock_ns.with_timeout (Time_ns.Span.of_sec 3.0) (Ivar.read got_play_land)
+            with
+            | `Result () -> ()
+            | `Timeout -> failwith "bot did not re-evaluate v11 and play land after silent talk"
+          in
+          let%bind () = Clock_ns.after (Time_ns.Span.of_ms 40.0) in
+          let stale_pass_count =
+            List.count !recorded_cmds ~f:(function
+              | Quadrille_table.Command.Pass_priority -> true
+              | _ -> false)
+          in
+          let cmd_descs =
+            List.map !recorded_cmds ~f:Quadrille_table.Command.short_description
+            |> String.concat ~sep:" | "
+          in
+          printf
+            "silent_deal_supersede: stale_passes=%d cmds=%s\n"
+            stale_pass_count
+            cmd_descs;
+          Bot_seat.stop bot;
+          Pipe.close incoming_w;
+          return ())
+    in
+    (* Part 2: Failed batch coincides with Pause -> Resume -> recovers with single Pass_priority *)
+    let incoming_r2, incoming_w2 = Pipe.create () in
+    let bot2_ref : Bot_seat.t option ref = ref None in
+    let recorded_cmds2 = ref [] in
+    let got_failed_move = Ivar.create () in
+    let got_resume_pass = Ivar.create () in
+    let transport2 : Bot_seat.Transport.t =
+      { seat = 1
+      ; send_batch =
+          (fun ~batch_id cmds ->
+            recorded_cmds2 := !recorded_cmds2 @ cmds;
+            let is_load =
+              List.exists cmds ~f:(function
+                | Quadrille_table.Command.Load_deck _ -> true
+                | _ -> false)
+            in
+            let is_move =
+              List.exists cmds ~f:(function
+                | Quadrille_table.Command.Move_object _ -> true
+                | _ -> false)
+            in
+            let is_pass =
+              List.exists cmds ~f:(function
+                | Quadrille_table.Command.Pass_priority -> true
+                | _ -> false)
+            in
+            if is_move
+            then (
+              (* Pause BEFORE delivering failed Batch_acked so actor_loop wakes while paused *)
+              Option.iter !bot2_ref ~f:Bot_seat.pause;
+              Ivar.fill_if_empty got_failed_move ());
+            if is_pass then Ivar.fill_if_empty got_resume_pass ();
+            Pipe.write_without_pushback
+              incoming_w2
+              (Bot_seat.Transport.Batch_acked { batch_id; any_failed = not is_load }))
+      ; incoming = incoming_r2
+      ; close = (fun () -> Pipe.close_read incoming_r2)
+      }
+    in
+    let%bind bot2 =
+      Bot_seat.spawn_with_transport
+        ~room_code:"pause-resume-fail"
+        ~name:"PauseResumeBot"
+        ~persona:Protocol.Bot_persona.Timmy
+        ~engine:Protocol.Bot_engine.Heuristic
+        ~deck_name:"Test"
+        ~deck_primer:""
+        ~commanders:[]
+        ~mainboard:[ forest_card ]
+        ~sparky_config:(Bot_seat.Sparky_config.default ())
+        ~think_delay:Time_ns.Span.zero
+        ~transport:transport2
+        ~on_status_change:(fun ~seat:_ ~status:_ ~paused:_ -> ())
+        ()
+    in
+    bot2_ref := Some bot2;
+    let v_main = make_view ~step:Step.First_main ~hand:[ make_hand_obj 2 forest_card ] in
+    Pipe.write_without_pushback
+      incoming_w2
+      (Bot_seat.Transport.View_update
+         { version = 10; view = v_main; log = []; log_reset = true; events = [] });
+    let%bind () =
+      match%map
+        Clock_ns.with_timeout (Time_ns.Span.of_sec 3.0) (Ivar.read got_failed_move)
+      with
+      | `Result () -> ()
+      | `Timeout -> failwith "bot did not attempt Move_object"
+    in
+    (* While paused, actor_loop must NOT send Pass_priority and must preserve pending_failed_batch *)
+    let%bind () = Clock_ns.after (Time_ns.Span.of_ms 50.0) in
+    let pass_while_paused =
+      List.count !recorded_cmds2 ~f:(function
+        | Quadrille_table.Command.Pass_priority -> true
+        | _ -> false)
+    in
+    (* Resume -> bot must immediately emit a single Pass_priority fallback (no deadlock!) *)
+    Bot_seat.resume bot2;
+    let%bind () =
+      match%map
+        Clock_ns.with_timeout (Time_ns.Span.of_sec 3.0) (Ivar.read got_resume_pass)
+      with
+      | `Result () -> ()
+      | `Timeout -> failwith "bot deadlocked after Resume instead of falling back to Pass_priority"
+    in
+    let%bind () = Clock_ns.after (Time_ns.Span.of_ms 50.0) in
+    let pass_after_resume =
+      List.count !recorded_cmds2 ~f:(function
+        | Quadrille_table.Command.Pass_priority -> true
+        | _ -> false)
+    in
+    printf
+      "failed_batch_pause_resume: pass_while_paused=%d pass_after_resume=%d\n"
+      pass_while_paused
+      pass_after_resume;
+    Bot_seat.stop bot2;
+    Pipe.close incoming_w2;
+    return ());
+  [%expect
+    {|
+    silent_deal_supersede: stale_passes=0 cmds=load deck | move card
+    failed_batch_pause_resume: pass_while_paused=0 pass_after_resume=1
+    |}]
+;;
+
+let%expect_test "Round 2 regression: spectator-hosted all-bot room stays controllable after removing a bot until a human joins" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_bot_spec_rm_" "" in
+    let fixture_resolver names =
+      let resolved =
+        List.fold names ~init:String.Map.empty ~f:(fun m name ->
+          let lower = String.lowercase (String.strip name) in
+          let card =
+            Card_ref.simple
+              ~type_line:"Basic Land — Forest"
+              ~oracle_text:"({T}: Add {G}.)"
+              ~is_land:true
+              ~is_permanent:true
+              name
+          in
+          Map.set m ~key:lower ~data:card)
+      in
+      return (resolved, [])
+    in
+    let%bind server =
+      Quadrille_table_server.start
+        ~port:0
+        ~static_dir:"/nonexistent_static"
+        ~data_dir
+        ~scryfall_resolver:fixture_resolver
+        ~bot_think_delay:Time_ns.Span.zero
+        ()
+    in
+    Monitor.protect
+      ~finally:(fun () -> Quadrille_table_server.close server)
+      (fun () ->
+        let port = Quadrille_table_server.listening_port server in
+        let connect () =
+          let%map _, ws =
+            Cohttp_async_websocket.Client.create
+              ~opcode:`Text
+              (Uri.of_string (sprintf "http://127.0.0.1:%d/ws" port))
+            >>| Or_error.ok_exn
+          in
+          Websocket.pipes ws
+        in
+        let send_client w (msg : Protocol.Client_msg.t) =
+          Pipe.write_without_pushback w (Protocol.encode_client_msg msg)
+        in
+        let rec wait_for r ~f =
+          match%bind Clock_ns.with_timeout (Time_ns.Span.of_sec 5.0) (Pipe.read r) with
+          | `Timeout -> failwith "timed out in spectator bot-removal test"
+          | `Result `Eof -> failwith "unexpected EOF in spectator bot-removal test"
+          | `Result (`Ok raw) ->
+            let msg = Protocol.decode_server_msg raw |> Or_error.ok_exn in
+            (match f msg with
+             | Some x -> return x
+             | None -> wait_for r ~f)
+        in
+        let small_deck = "Commander:\n1 Aesi\nDeck:\n10 Forest\n" in
+        let%bind r_spec, w_spec = connect () in
+        send_client
+          w_spec
+          (Protocol.Client_msg.Hello
+             { room = "spec-all-bots"
+             ; name = "HostSpec"
+             ; token = None
+             ; max_seats = Some 4
+             ; as_spectator = Some true
+             });
+        let%bind init_has_humans =
+          wait_for r_spec ~f:(function
+            | Protocol.Server_msg.Bots { has_human_players; _ } -> Some has_human_players
+            | _ -> None)
+        in
+        (* Add 2 bots (Seat 0 and Seat 1) *)
+        send_client
+          w_spec
+          (Protocol.Client_msg.Add_bot
+             { seq = 1
+             ; name = Some "BotA"
+             ; persona = Protocol.Bot_persona.Timmy
+             ; engine = Protocol.Bot_engine.Heuristic
+             ; deck = Protocol.Bot_deck_source.Custom_decklist { decklist_text = small_deck }
+             ; spark_host = None
+             });
+        let%bind () =
+          wait_for r_spec ~f:(function
+            | Protocol.Server_msg.Bots { bots; _ } when List.length bots = 1 -> Some ()
+            | _ -> None)
+        in
+        send_client
+          w_spec
+          (Protocol.Client_msg.Add_bot
+             { seq = 2
+             ; name = Some "BotB"
+             ; persona = Protocol.Bot_persona.Control
+             ; engine = Protocol.Bot_engine.Heuristic
+             ; deck = Protocol.Bot_deck_source.Custom_decklist { decklist_text = small_deck }
+             ; spark_host = None
+             });
+        let%bind () =
+          wait_for r_spec ~f:(function
+            | Protocol.Server_msg.Bots { bots; _ } when List.length bots = 2 -> Some ()
+            | _ -> None)
+        in
+        (* Remove BotA (Seat 0): Seat 0 remains in State.players, but has_human_players MUST stay false! *)
+        send_client
+          w_spec
+          (Protocol.Client_msg.Control_bot
+             { seq = 3; seat = 0; action = Protocol.Bot_control_action.Remove });
+        let%bind has_humans_after_remove =
+          wait_for r_spec ~f:(function
+            | Protocol.Server_msg.Bots { bots; has_human_players; _ }
+              when List.length bots = 1 -> Some has_human_players
+            | _ -> None)
+        in
+        (* Spectator can STILL pause and resume BotB (Seat 1)! *)
+        send_client
+          w_spec
+          (Protocol.Client_msg.Control_bot
+             { seq = 4; seat = 1; action = Protocol.Bot_control_action.Pause });
+        let%bind paused_ok =
+          wait_for r_spec ~f:(function
+            | Protocol.Server_msg.Bots { bots; _ }
+              when List.exists bots ~f:(fun b -> b.seat = 1 && b.paused) -> Some true
+            | Protocol.Server_msg.Error { seq = Some 4; _ } -> Some false
+            | _ -> None)
+        in
+        send_client
+          w_spec
+          (Protocol.Client_msg.Control_bot
+             { seq = 5; seat = 1; action = Protocol.Bot_control_action.Resume });
+        let%bind resumed_ok =
+          wait_for r_spec ~f:(function
+            | Protocol.Server_msg.Bots { bots; _ }
+              when List.exists bots ~f:(fun b -> b.seat = 1 && not b.paused) -> Some true
+            | Protocol.Server_msg.Error { seq = Some 5; _ } -> Some false
+            | _ -> None)
+        in
+        (* Spectator can STILL add a replacement BotC (Seat 2)! *)
+        send_client
+          w_spec
+          (Protocol.Client_msg.Add_bot
+             { seq = 6
+             ; name = Some "BotC"
+             ; persona = Protocol.Bot_persona.Politician
+             ; engine = Protocol.Bot_engine.Heuristic
+             ; deck = Protocol.Bot_deck_source.Custom_decklist { decklist_text = small_deck }
+             ; spark_host = None
+             });
+        let%bind replacement_ok, has_humans_after_replace =
+          wait_for r_spec ~f:(function
+            | Protocol.Server_msg.Bots { bots; has_human_players; _ }
+              when List.length bots = 2 && List.exists bots ~f:(fun b -> b.seat = 2) ->
+              Some (true, has_human_players)
+            | Protocol.Server_msg.Error { seq = Some 6; _ } -> Some (false, true)
+            | _ -> None)
+        in
+        (* Now human Alice joins Seat 3 -> spectator receives has_human_players=true and is locked out *)
+        let%bind r_human, w_human = connect () in
+        send_client
+          w_human
+          (Protocol.Client_msg.Hello
+             { room = "spec-all-bots"
+             ; name = "Alice"
+             ; token = None
+             ; max_seats = None
+             ; as_spectator = None
+             });
+        let%bind () =
+          wait_for r_human ~f:(function
+            | Protocol.Server_msg.Welcome _ -> Some ()
+            | _ -> None)
+        in
+        let%bind has_humans_after_join =
+          wait_for r_spec ~f:(function
+            | Protocol.Server_msg.Bots { has_human_players = true; _ } -> Some true
+            | _ -> None)
+        in
+        send_client
+          w_spec
+          (Protocol.Client_msg.Control_bot
+             { seq = 7; seat = 1; action = Protocol.Bot_control_action.Pause });
+        let%bind locked_out_after_human =
+          wait_for r_spec ~f:(function
+            | Protocol.Server_msg.Error { seq = Some 7; message } ->
+              Some (String.is_substring message ~substring:"Spectators cannot control bots")
+            | _ -> None)
+        in
+        printf
+          "spec_all_bot: init_humans=%b after_remove_humans=%b paused_ok=%b resumed_ok=%b replacement_ok=%b after_replace_humans=%b after_human_join=%b locked_out=%b\n"
+          init_has_humans
+          has_humans_after_remove
+          paused_ok
+          resumed_ok
+          replacement_ok
+          has_humans_after_replace
+          has_humans_after_join
+          locked_out_after_human;
+        Pipe.close w_spec;
+        Pipe.close w_human;
+        return ()));
+  [%expect
+    {|
+    spec_all_bot: init_humans=false after_remove_humans=false paused_ok=true resumed_ok=true replacement_ok=true after_replace_humans=false after_human_join=true locked_out=true
+    |}]
+;;

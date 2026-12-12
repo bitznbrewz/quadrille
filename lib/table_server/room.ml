@@ -84,6 +84,7 @@ type room =
   ; clients : client_conn Int.Table.t
   ; local_seats : local_conn Int.Table.t
   ; bots : Bot_seat.t Int.Table.t
+  ; human_seats : Int.Hash_set.t
   ; save_sequencer : unit Throttle.Sequencer.t
   ; mutable persisted_initialized : bool
   ; mutable next_event_seq : int
@@ -105,14 +106,8 @@ let maybe_pause_abandoned_bots (room : room) =
   then Hashtbl.iter room.bots ~f:Bot_seat.pause
 ;;
 
-let is_bot_seat (room : room) (seat : Seat.t) =
-  Hashtbl.mem room.bots seat
-  || Hashtbl.exists room.local_seats ~f:(fun lc -> lc.is_bot && lc.seat = seat)
-;;
-
 let has_non_bot_seated_player (room : room) =
-  let st = History.state room.history in
-  List.exists st.players ~f:(fun p -> not (is_bot_seat room p.seat))
+  not (Hash_set.is_empty room.human_seats)
 ;;
 
 let can_manage_bots (room : room) (client : client_conn) =
@@ -429,6 +424,7 @@ module Manager = struct
       ; max_seats = room.max_seats
       ; sparky_default_host = sparky_default_host t
       ; presets = t.preset_summaries
+      ; has_human_players = has_non_bot_seated_player room
       }
   ;;
 
@@ -604,6 +600,7 @@ module Manager = struct
              ; clients = Int.Table.create ()
              ; local_seats = Int.Table.create ()
              ; bots = Int.Table.create ()
+             ; human_seats = Int.Hash_set.create ()
              ; save_sequencer = Throttle.Sequencer.create ~continue_on_error:true ()
              ; persisted_initialized = true
              ; next_event_seq = snap.last_event_seq + 1
@@ -637,6 +634,10 @@ module Manager = struct
                room.next_event_seq <- !max_seq + 1;
                room.events_since_snapshot <- !replayed
            in
+           (* Persisted rooms do not record bot vs human seat origins; conservatively
+              mark all restored seats as human so spectators remain read-only. *)
+           List.iter (History.state room.history).players ~f:(fun p ->
+             Hash_set.add room.human_seats p.seat);
            room)
        with
        | Ok room -> return (Some room)
@@ -720,6 +721,7 @@ module Manager = struct
               ; clients = Int.Table.create ()
               ; local_seats = Int.Table.create ()
               ; bots = Int.Table.create ()
+              ; human_seats = Int.Hash_set.create ()
               ; save_sequencer = Throttle.Sequencer.create ~continue_on_error:true ()
               ; persisted_initialized = false
               ; next_event_seq = 1
@@ -795,6 +797,10 @@ module Manager = struct
             | Error _ -> Viewer.Spectator, None, false)
           else Viewer.Spectator, None, false)
     in
+    let had_humans = has_non_bot_seated_player room in
+    (match viewer with
+     | Viewer.Seat seat -> Hash_set.add room.human_seats seat
+     | Viewer.Spectator -> ());
     let client =
       { id = conn_id
       ; viewer
@@ -825,7 +831,9 @@ module Manager = struct
               ~new_events:[]
               ~ack_seq:None)
       then Hashtbl.remove room.clients conn_id);
-    ignore (send_msg_bounded writer (bots_msg t room));
+    if (not had_humans) && has_non_bot_seated_player room
+    then broadcast_bots t room
+    else ignore (send_msg_bounded writer (bots_msg t room));
     client
   ;;
 
@@ -916,6 +924,8 @@ module Manager = struct
         cleanup_room_if_unused t room;
         err
       | Ok (seat, tok, changed_state) ->
+        let had_humans = has_non_bot_seated_player room in
+        if not is_bot then Hash_set.add room.human_seats seat;
         let conn_id = !(t.next_conn_id) in
         incr t.next_conn_id;
         let updates_reader, updates_writer = Pipe.create () in
@@ -930,6 +940,8 @@ module Manager = struct
           Hashtbl.remove room.local_seats conn_id;
           broadcast_room room ~new_logs:[] ~new_events:[] ~ack_for_conn:None;
           Hashtbl.set room.local_seats ~key:conn_id ~data:local_conn);
+        if (not had_humans) && has_non_bot_seated_player room
+        then broadcast_bots t room;
         let initial_update : Local_update.t =
           { version = History.version room.history
           ; can_undo = History.can_undo room.history
@@ -1064,6 +1076,7 @@ module Manager = struct
                          ; max_seats = 4
                          ; sparky_default_host = sparky_default_host t
                          ; presets = t.preset_summaries
+                         ; has_human_players = false
                          })));
               return ()
             | Ok
@@ -1281,8 +1294,9 @@ module Manager = struct
                             then (
                               Bot_seat.stop bot;
                               send_err "Room has been closed")
-                            else if not (Bot_seat.is_stopped bot)
-                            then (
+                            else if Bot_seat.is_stopped bot
+                            then send_err "Bot stopped before initialization completed"
+                            else (
                               Hashtbl.set room.bots ~key:(Bot_seat.seat bot) ~data:bot;
                               maybe_pause_abandoned_bots room;
                               broadcast_bots t room)))))

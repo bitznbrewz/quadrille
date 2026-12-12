@@ -153,6 +153,7 @@ export const App: React.FC = () => {
 
   const [maxSeats, setMaxSeats] = useState(4);
   const [botSeats, setBotSeats] = useState<BotSeatInfo[]>([]);
+  const [hasHumanPlayers, setHasHumanPlayers] = useState(false);
   const [botPresets, setBotPresets] = useState<BotPresetDeck[]>([]);
   const [sparkyDefaultHost, setSparkyDefaultHost] = useState('');
   const [lobbyBots, setLobbyBots] = useState<Record<number, QueuedBotConfig>>({});
@@ -252,6 +253,7 @@ export const App: React.FC = () => {
     botSeatsCountRef.current = 0;
     pendingAddBotRef.current = null;
     setAddingBot(false);
+    setHasHumanPlayers(false);
     setBotSeats([]);
     const ctrl = createStressController();
     stressCtrlRef.current = ctrl;
@@ -332,6 +334,7 @@ export const App: React.FC = () => {
       botSeatsCountRef.current = 0;
       pendingAddBotRef.current = null;
       setAddingBot(false);
+      setHasHumanPlayers(false);
       setBotSeats([]);
       setJoinedRoom(cleanRoom);
 
@@ -400,6 +403,7 @@ export const App: React.FC = () => {
               const b = msg[1];
               botSeatsCountRef.current = b.bots.length;
               setBotSeats(b.bots);
+              setHasHumanPlayers(Boolean(b.has_human_players));
               setMaxSeats(b.max_seats);
               setBotPresets(b.presets);
               setSparkyDefaultHost(b.sparky_default_host);
@@ -830,8 +834,7 @@ export const App: React.FC = () => {
     detailsSeat !== null && view ? view.players.find((p) => p.seat === detailsSeat) ?? null : null;
 
   const botBySeat = new Map<Seat, BotSeatInfo>(botSeats.map((b) => [b.seat, b]));
-  const hasNonBotPlayer = view ? view.players.some((p) => !botBySeat.has(p.seat)) : false;
-  const canManageBots = !ui.stressMode && (mySeat !== null || !hasNonBotPlayer);
+  const canManageBots = !ui.stressMode && (mySeat !== null || !hasHumanPlayers);
   const emptySeatCount = view && !ui.stressMode ? Math.max(0, maxSeats - view.players.length) : 0;
   const totalOpponentSlots = opponents.length + emptySeatCount;
 

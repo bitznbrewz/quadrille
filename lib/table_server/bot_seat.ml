@@ -857,6 +857,15 @@ let spawn_with_transport
         then (
           let%bind () = wait_for_wakeup () in
           actor_loop ())
+        else if t.stopped
+        then return ()
+        else if is_superseded ~version
+        then actor_loop ()
+        else if t.paused
+        then (
+          if version > !last_acted_version then pending_failed_batch := false;
+          let%bind () = wait_for_wakeup () in
+          actor_loop ())
         else (
           let has_priority =
             match view.priority with
@@ -864,7 +873,8 @@ let spawn_with_transport
             | None -> false
           in
           let had_failed_batch = !pending_failed_batch in
-          pending_failed_batch := false;
+          if (not t.paused) || version > !last_acted_version
+          then pending_failed_batch := false;
           (* If the previous command batch failed and we STILL hold priority at the
              same version, fall back to Pass_priority once so the table never deadlocks. *)
           if had_failed_batch

@@ -402,6 +402,7 @@ export type ServerMsg =
         max_seats: number;
         sparky_default_host: string;
         presets: BotPresetDeck[];
+        has_human_players: boolean;
       },
     ]
   | ['Import_result', { seq: number; imported_cards: number; warnings: string[] }]

@@ -231,12 +231,16 @@ let http_post_json ~(cfg : Endpoint_config.t) ~timeout ~body_json
     | None -> ""
     | Some k -> sprintf "Authorization: Bearer %s\r\n" k
   in
+  let host_header =
+    if String.mem cfg.host ':'
+    then sprintf "[%s]:%d" cfg.host cfg.port
+    else sprintf "%s:%d" cfg.host cfg.port
+  in
   let request =
     sprintf
-      "POST %s HTTP/1.1\r\nHost: %s:%d\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n%s"
+      "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n%s"
       cfg.path
-      cfg.host
-      cfg.port
+      host_header
       auth_header
       (String.length payload)
       payload
