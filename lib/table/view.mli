@@ -97,6 +97,8 @@ type t =
   ; stack : Visible_stack_item.t list
   ; arrows : Arrow.t list
   ; library_view : Library_view.t option
+  ; castable_ids : int list
+  ; alerts : string list
   }
 [@@deriving sexp, compare, equal, yojson]
 

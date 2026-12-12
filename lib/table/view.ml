@@ -89,6 +89,8 @@ type t =
   ; stack : Visible_stack_item.t list
   ; arrows : Arrow.t list
   ; library_view : Library_view.t option
+  ; castable_ids : int list
+  ; alerts : string list
   }
 [@@deriving sexp, compare, equal, yojson]
 
@@ -207,6 +209,180 @@ let project_library_view (state : State.t) ~(viewer : Viewer.t) : Library_view.t
        Some { seat = s; total_count; is_full_search; cards })
 ;;
 
+(* M4 soft assistance: infer untapped mana sources on a player's battlefield using
+   Quadrille_core.Mana.Pool and highlight castable spells in that player's hand/command zone.
+   Hint-only: never blocks casting and only inspects the viewer's own hand. *)
+let infer_mana_productions (obj : Table_object.t)
+  : (Quadrille_core.Mana.Production.t * int * bool) list
+  =
+  if obj.tapped || obj.face_down
+  then []
+  else (
+    let module Color = Quadrille_core.Color in
+    let module Prod = Quadrille_core.Mana.Production in
+    let face =
+      List.nth obj.card.faces obj.active_face
+      |> Option.value
+           ~default:
+             { Card_face.name = obj.card.name
+             ; image_uri = None
+             ; art_crop_uri = None
+             ; type_line = obj.card.type_line
+             ; mana_cost = obj.card.mana_cost
+             ; oracle_text = obj.card.oracle_text
+             ; power = obj.card.power
+             ; toughness = obj.card.toughness
+             ; loyalty = obj.card.loyalty
+             }
+    in
+    let tl = String.lowercase face.type_line in
+    let oracle = String.lowercase face.oracle_text in
+    let is_snow = String.is_substring tl ~substring:"snow" in
+    let basic_colors =
+      [ "plains", Color.White
+      ; "island", Color.Blue
+      ; "swamp", Color.Black
+      ; "mountain", Color.Red
+      ; "forest", Color.Green
+      ]
+      |> List.filter_map ~f:(fun (sub, c) ->
+        if String.is_substring tl ~substring:sub then Some c else None)
+    in
+    let has_any_color =
+      String.is_substring oracle ~substring:"any color"
+      || String.is_substring oracle ~substring:"any one color"
+      || String.is_substring oracle ~substring:"color in your commander"
+    in
+    let has_add =
+      String.is_substring oracle ~substring:"add "
+      && (String.is_substring oracle ~substring:"{t}"
+          || String.is_substring oracle ~substring:"sacrifice"
+          || obj.card.is_land)
+    in
+    if not (List.is_empty basic_colors)
+    then (
+      match basic_colors with
+      | [ c ] -> [ Prod.Fixed c, 1, is_snow ]
+      | cs -> [ Prod.Choice cs, 1, is_snow ])
+    else if has_any_color && (obj.card.is_land || has_add)
+    then [ Prod.Any_color, 1, is_snow ]
+    else if has_add
+    then (
+      let double_colorless = String.is_substring oracle ~substring:"add {c}{c}" in
+      let single_colorless = String.is_substring oracle ~substring:"add {c}" in
+      let color_syms =
+        [ "{w}", Color.White
+        ; "{u}", Color.Blue
+        ; "{b}", Color.Black
+        ; "{r}", Color.Red
+        ; "{g}", Color.Green
+        ]
+        |> List.filter_map ~f:(fun (sym, c) ->
+          if String.is_substring oracle ~substring:("add " ^ sym)
+             || String.is_substring oracle ~substring:("or " ^ sym)
+          then Some c
+          else None)
+      in
+      if double_colorless
+      then [ Prod.Colorless, 2, is_snow ]
+      else (
+        match color_syms with
+        | [] -> if single_colorless then [ Prod.Colorless, 1, is_snow ] else []
+        | [ c ] -> [ Prod.Fixed c, 1, is_snow ]
+        | cs -> [ Prod.Choice cs, 1, is_snow ]))
+    else [])
+;;
+
+let compute_castable_ids (state : State.t) ~(viewer : Viewer.t) : int list =
+  match viewer with
+  | Viewer.Spectator -> []
+  | Viewer.Seat seat ->
+    let bf = State.objects_in_zone state (Zone.Battlefield seat) in
+    let pool =
+      List.fold bf ~init:Quadrille_core.Mana.Pool.empty ~f:(fun acc obj ->
+        List.fold (infer_mana_productions obj) ~init:acc ~f:(fun p (prod, amount, snow) ->
+          Quadrille_core.Mana.Pool.add ~amount ~snow prod p))
+    in
+    let player_opt = State.find_player state seat in
+    let commander_tax_for card_name =
+      match player_opt with
+      | None -> 0
+      | Some p ->
+        List.find p.commander_casts ~f:(fun c -> String.equal c.commander_name card_name)
+        |> Option.value_map ~default:0 ~f:(fun c -> c.count * 2)
+    in
+    let is_castable ~extra_generic (obj : Table_object.t) =
+      let face =
+        List.nth obj.card.faces obj.active_face
+        |> Option.value
+             ~default:
+               { Card_face.name = obj.card.name
+               ; image_uri = None
+               ; art_crop_uri = None
+               ; type_line = obj.card.type_line
+               ; mana_cost = obj.card.mana_cost
+               ; oracle_text = obj.card.oracle_text
+               ; power = obj.card.power
+               ; toughness = obj.card.toughness
+               ; loyalty = obj.card.loyalty
+               }
+      in
+      let cost_str = String.strip face.mana_cost in
+      if obj.card.is_land || String.is_empty cost_str
+      then false
+      else (
+        match Quadrille_core.Mana.Cost.of_string cost_str with
+        | Error _ -> false
+        | Ok base_cost ->
+          let cost =
+            if extra_generic > 0
+            then Quadrille_core.Mana.Cost.add_generic base_cost extra_generic
+            else base_cost
+          in
+          Quadrille_core.Mana.Pool.can_pay pool cost)
+    in
+    let hand_castable =
+      State.objects_in_zone state (Zone.Hand seat)
+      |> List.filter_map ~f:(fun obj ->
+        if is_castable ~extra_generic:0 obj then Some obj.id else None)
+    in
+    let cmd_castable =
+      State.objects_in_zone state (Zone.Command seat)
+      |> List.filter_map ~f:(fun obj ->
+        let tax = if obj.is_commander then commander_tax_for obj.card.name else 0 in
+        if is_castable ~extra_generic:tax obj then Some obj.id else None)
+    in
+    hand_castable @ cmd_castable
+;;
+
+let compute_alerts (state : State.t) : string list =
+  List.concat_map state.players ~f:(fun p ->
+    let life_alerts =
+      if p.life <= 0
+      then [ sprintf "%s is at %d life." p.name p.life ]
+      else []
+    in
+    let cmdr_alerts =
+      List.filter_map p.commander_damage ~f:(fun entry ->
+        if entry.damage >= 21
+        then
+          Some
+            (sprintf
+               "%s has taken %d commander damage from %s (21+)."
+               p.name
+               entry.damage
+               entry.commander_name)
+        else None)
+    in
+    let poison = Counter_map.get p.counters "poison" in
+    let poison_alerts =
+      if poison >= 10
+      then [ sprintf "%s has %d poison counters (10+)." p.name poison ]
+      else []
+    in
+    life_alerts @ cmdr_alerts @ poison_alerts)
+;;
+
 let for_viewer (state : State.t) (viewer : Viewer.t) : t =
   { viewer
   ; turn_number = state.turn_number
@@ -220,5 +396,7 @@ let for_viewer (state : State.t) (viewer : Viewer.t) : t =
   ; stack = List.map state.stack ~f:(project_stack_item state ~viewer)
   ; arrows = state.arrows
   ; library_view = project_library_view state ~viewer
+  ; castable_ids = compute_castable_ids state ~viewer
+  ; alerts = compute_alerts state
   }
 ;;

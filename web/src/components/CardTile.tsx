@@ -6,6 +6,7 @@ interface CardTileProps {
   card?: CardRef;
   size?: 'normal' | 'hand' | 'compact';
   selected?: boolean;
+  castableHint?: boolean;
   draggable?: boolean;
   arrowAnchorId?: string;
   onClick?: (e: React.MouseEvent) => void;
@@ -20,6 +21,7 @@ export const CardTile: React.FC<CardTileProps> = ({
   card: directCard,
   size = 'normal',
   selected = false,
+  castableHint = false,
   draggable = false,
   arrowAnchorId,
   onClick,
@@ -39,6 +41,7 @@ export const CardTile: React.FC<CardTileProps> = ({
   if (obj?.tapped) classes.push('tapped');
   if (obj?.flipped) classes.push('flipped');
   if (selected) classes.push('selected');
+  if (castableHint) classes.push('castable-hint');
   if (obj?.is_commander) classes.push('is-commander');
 
   const counterEntries = obj ? Object.entries(obj.counters) : [];
@@ -95,6 +98,7 @@ export const CardTile: React.FC<CardTileProps> = ({
 
       {obj && (
         <div className="card-overlay-badges">
+          {castableHint && <span className="card-badge castable">CASTABLE</span>}
           {obj.is_commander && <span className="card-badge cmd">CMDR</span>}
           {obj.does_not_untap && <span className="card-badge dnu">NO UNTAP</span>}
           {obj.attached_to !== null && <span className="card-badge">ATT #{obj.attached_to}</span>}

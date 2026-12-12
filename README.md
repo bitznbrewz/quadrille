@@ -89,6 +89,27 @@ opam exec --switch=oxcaml -- dune exec quadrille -- goldfish audit-pod \
   data/playgroup_pod.json --catalog catalogs/edh_staples.sexp --simulate -n 500
 ```
 
+### Quadrille Table (`quadrille table`)
+
+A browser-based, manual-first virtual tabletop for 2–6 players with turn structure, priority tracking, stack resolution, hidden-information isolation, deck import, and disk persistence. Friends join by opening a room link in any modern browser — no installation required.
+
+```bash
+# 1. Build the browser frontend (once, or after web/ changes)
+cd web && npm install && npm run build && cd ..
+
+# 2. Start the local Quadrille Table server
+opam exec --switch=oxcaml -- dune exec quadrille -- table serve -port 8080
+```
+
+Open `http://localhost:8080/` in your browser, pick a room code, and share the link. Room state and the Scryfall card cache are stored outside the repository under `~/.local/share/quadrille-table` by default (override with `-data-dir`).
+
+**Exposing to remote players via a tunnel:** Run the server locally on port `8080` and publish it through a tunnel (neither tool is installed or configured automatically):
+
+- **Tailscale Funnel:** `tailscale funnel 8080` — gives you an HTTPS URL (`https://<machine>.<tailnet>.ts.net`) that forwards HTTP and WebSockets directly to `localhost:8080`.
+- **Cloudflare Tunnel:** `cloudflared tunnel --url http://localhost:8080` — creates a temporary `https://*.trycloudflare.com` URL supporting WebSockets.
+
+Share the resulting `https://.../?room=<your-room>` link with your playgroup.
+
 ---
 
 ## Repository Layout
@@ -101,6 +122,9 @@ opam exec --switch=oxcaml -- dune exec quadrille -- goldfish audit-pod \
 | `lib/rules_engine/` | `quadrille.rules` — `Engine_intf.S`, `Core_engine`, `Deck`, `Sample_decks`, `Rules_lookup`, and future OCaml Comprehensive Rules kernel |
 | `lib/pod/` | `quadrille.pod` — Functorized `Match_runner.Make`, `Rpc_server`, `Seat_agent`, `Openai_agent` (Sparky Flare / `llama.cpp` telemetry & JSON salvage), and `Heuristic_agent` |
 | `lib/goldfish/` | `quadrille.goldfish` — `Mana`, `Card`, `Card_db`, `Deck`, `Game_state`, `Strategy`, `Stats`, and multi-domain `Simulator` |
+| `lib/table/` | `quadrille.table` — Pure immutable tabletop core (`State`, `View`, `History`, `Rng`, turn/priority skeleton, hidden-info firewall) |
+| `lib/table_server/` | `quadrille.table_server` — `cohttp-async` + `cohttp_async_websocket` server, room persistence, seat tokens, Scryfall bulk deck importer |
+| `web/` | TypeScript / React / Vite browser frontend for Quadrille Table (builds to gitignored `web/dist/`) |
 | `test/core/` | `ppx_expect` suite for `quadrille.core` mana parsing, exact bipartite solver property/differential tests, multi-face metadata, decklists, and 6k catalog auditing |
 | `test/pod/` | `ppx_expect` suite for protocol, hidden-info invariants, RPC round-trip, and LLM request shaping |
 | `test/goldfish/` | `ppx_expect` suite for mana solver, deck validation, London mulligans, strategies, and domain parity |
@@ -125,4 +149,4 @@ The repository is intentionally split along module boundaries so multiple contri
 
 ## Fan Content Notice
 
-Quadrille is unofficial Fan Content permitted under the Wizards of the Coast Fan Content Policy. Not approved/endorsed by Wizards. Portions of the materials used are property of Wizards of the Coast. ©Wizards of the Coast LLC.
+Quadrille Table is unofficial Fan Content permitted under the Fan Content Policy. Not approved/endorsed by Wizards. Portions of the materials used are property of Wizards of the Coast. ©Wizards of the Coast LLC.

@@ -648,6 +648,30 @@ button.danger {
   border-color: #eab308;
 }
 
+.card-tile.castable-hint {
+  border-color: #22c55e;
+  box-shadow: 0 0 10px rgba(34, 197, 94, 0.48);
+}
+
+.card-badge.castable {
+  background: rgba(21, 128, 61, 0.92);
+  border-color: #86efac;
+  color: #dcfce7;
+}
+
+.alert-banner {
+  background: rgba(185, 28, 28, 0.22);
+  border-bottom: 1px solid #ef4444;
+  color: #fecaca;
+  padding: 5px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
 .card-tile img {
   width: 100%;
   height: 100%;

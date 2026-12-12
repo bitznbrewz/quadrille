@@ -83,6 +83,7 @@ export const App: React.FC = () => {
   const [sideTab, setSideTab] = useState<'all' | 'actions' | 'chat'>('all');
   const [chatText, setChatText] = useState('');
   const [handDropHover, setHandDropHover] = useState(false);
+  const [dismissedAlertsKey, setDismissedAlertsKey] = useState<string>('');
   const [toast, setToast] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -471,6 +472,15 @@ export const App: React.FC = () => {
         </div>
       </div>
 
+      {view && view.alerts.length > 0 && view.alerts.join('|') !== dismissedAlertsKey && (
+        <div className="alert-banner">
+          <span>
+            <strong>Table Check (non-blocking):</strong> {view.alerts.join(' · ')}
+          </span>
+          <button onClick={() => setDismissedAlertsKey(view.alerts.join('|'))}>Dismiss</button>
+        </div>
+      )}
+
       {pendingPickMode !== 'none' && (
         <div className="mode-banner">
           <span>
@@ -624,6 +634,7 @@ export const App: React.FC = () => {
                             key={obj.id}
                             obj={obj}
                             size="hand"
+                            castableHint={view.castable_ids.includes(obj.id)}
                             draggable={true}
                             onHover={setHovered}
                             onDragStart={(e) => {

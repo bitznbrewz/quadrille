@@ -199,6 +199,8 @@ export interface TableView {
   stack: VisibleStackItem[];
   arrows: Arrow[];
   library_view: LibraryView | null;
+  castable_ids: number[];
+  alerts: string[];
 }
 
 export type LogKind = ['Action'] | ['Chat'] | ['Turn'] | ['Undo'] | ['System'];

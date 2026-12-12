@@ -525,7 +525,7 @@ let collect_visible_object_ids (v : View.t) : Int.Set.t =
       in
       s @ t)
   in
-  Int.Set.of_list (List.concat_map v.players ~f:from_player @ from_stack @ from_arrows)
+  Int.Set.of_list (List.concat_map v.players ~f:from_player @ from_stack @ from_arrows @ v.castable_ids)
 ;;
 
 let%expect_test "hidden-information property test: long random command sequence never leaks hidden names or hidden object IDs" =
@@ -801,4 +801,111 @@ let%expect_test "hidden-information property test: long random command sequence 
     (!succeeded > 250)
     (!rejected > 0);
   [%expect {| property_test_ok=true commands_run=400 succeeded_gt_250=true rejected_gt_0=true |}]
+;;
+
+let%expect_test "M4 soft assistance: castable hand/commander hints via Quadrille_core.Mana and non-blocking life/commander alerts" =
+  let s = State.create ~seed:77 ~player_names:[ "Alice"; "Bob" ] |> Or_error.ok_exn in
+  let forest =
+    Card_ref.simple ~type_line:"Basic Land — Forest" ~oracle_text:"({T}: Add {G}.)" "Forest"
+  in
+  let sol_ring =
+    Card_ref.simple ~type_line:"Artifact" ~mana_cost:"{1}" ~oracle_text:"{T}: Add {C}{C}." "Sol Ring"
+  in
+  let bear =
+    Card_ref.simple ~type_line:"Creature — Bear" ~mana_cost:"{1}{G}" "Grizzly Bears"
+  in
+  let counterspell =
+    Card_ref.simple ~type_line:"Instant" ~mana_cost:"{U}{U}" "Counterspell"
+  in
+  let cmdr =
+    Card_ref.simple ~type_line:"Legendary Creature" ~mana_cost:"{2}{G}" "Azusa"
+  in
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Load_deck
+         { commanders = [ cmdr ]
+         ; mainboard = [ forest; sol_ring; bear; counterspell ]
+         ; shuffle_and_draw_opening = false
+         })
+  in
+  (* Put Forest and Sol Ring onto battlefield; draw Grizzly Bears and Counterspell *)
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Move_from_library
+         { seat = 0
+         ; index = 0
+         ; destination = Zone_destination.Battlefield { seat = 0; position = None }
+         ; face_down = None
+         })
+  in
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Move_from_library
+         { seat = 0
+         ; index = 0
+         ; destination = Zone_destination.Battlefield { seat = 0; position = None }
+         ; face_down = None
+         })
+  in
+  let s, _ = apply_exn s ~actor:0 (Command.Draw { seat = 0; count = 2 }) in
+  let v_alice = View.for_viewer s (Viewer.Seat 0) in
+  let v_bob = View.for_viewer s (Viewer.Seat 1) in
+  let hand_names_castable =
+    List.filter_map (List.nth_exn v_alice.players 0).hand ~f:(fun o ->
+      if List.mem v_alice.castable_ids o.id ~equal:Int.equal
+      then Option.map o.card ~f:(fun c -> c.name)
+      else None)
+  in
+  let cmd_castable_before_tax =
+    let cid = (List.hd_exn (List.nth_exn v_alice.players 0).command).id in
+    List.mem v_alice.castable_ids cid ~equal:Int.equal
+  in
+  (* With 1 prior commander cast (+2 tax -> needs {4}{G}), 3 mana ({G}{C}{C}) is no longer enough *)
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Adjust_commander_casts { seat = 0; commander_name = "Azusa"; delta = 1 })
+  in
+  let v_alice_taxed = View.for_viewer s (Viewer.Seat 0) in
+  let cmd_castable_after_tax =
+    let cid = (List.hd_exn (List.nth_exn v_alice_taxed.players 0).command).id in
+    List.mem v_alice_taxed.castable_ids cid ~equal:Int.equal
+  in
+  (* Trigger non-blocking alerts at 0 life and 21 commander damage, and verify player can still act! *)
+  let s, _ = apply_exn s ~actor:1 (Command.Set_life { seat = 1; life = 0 }) in
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Adjust_commander_damage
+         { target_seat = 0
+         ; source_seat = 1
+         ; commander_name = "Prosper"
+         ; delta = 21
+         ; also_adjust_life = false
+         })
+  in
+  let s, _ = apply_exn s ~actor:1 Command.Pass_priority in
+  let v_alerts = View.for_viewer s Viewer.Spectator in
+  printf "alice_hand_castable=%s bob_castable_count=%d\n"
+    (String.concat ~sep:"," hand_names_castable)
+    (List.length v_bob.castable_ids);
+  printf "cmd_castable: before_tax=%b after_tax=%b\n"
+    cmd_castable_before_tax
+    cmd_castable_after_tax;
+  List.iter v_alerts.alerts ~f:(fun a -> printf "alert: %s\n" a);
+  [%expect
+    {|
+    alice_hand_castable=Grizzly Bears bob_castable_count=0
+    cmd_castable: before_tax=true after_tax=false
+    alert: Alice has taken 21 commander damage from Prosper (21+).
+    alert: Bob is at 0 life.
+    |}]
 ;;
