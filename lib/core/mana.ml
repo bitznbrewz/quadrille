@@ -221,6 +221,15 @@ module Cost = struct
       Buffer.contents buf)
   ;;
 
+  let parse_decimal_nonneg s =
+    if (not (String.is_empty s)) && String.for_all s ~f:Char.is_digit
+    then (
+      match Int.of_string_opt s with
+      | Some n when n >= 0 -> Some n
+      | _ -> None)
+    else None
+  ;;
+
   let parse_slash_symbol sym parts =
     let single_color s =
       if Int.equal (String.length s) 1 then Color.of_char s.[0] else None
@@ -244,19 +253,29 @@ module Cost = struct
             Or_error.error_s [%message "Invalid Phyrexian mana symbol" (sym : string)])
        | c1_s, c2_s ->
          (match single_color c1_s, single_color c2_s with
-          | Some c1, Some c2 -> Ok (Special_pip.Hybrid (c1, c2))
+          | Some c1, Some c2 when not (Color.equal c1 c2) ->
+            Ok (Special_pip.Hybrid (c1, c2))
+          | Some _, Some _ ->
+            Or_error.error_s
+              [%message "Hybrid mana symbol requires two distinct colors" (sym : string)]
           | _ -> Or_error.error_s [%message "Invalid hybrid mana symbol" (sym : string)]))
     | [ a; b; "P" ] | [ "P"; a; b ] ->
       (match single_color a, single_color b with
-       | Some c1, Some c2 -> Ok (Special_pip.Hybrid_phyrexian (c1, c2))
+       | Some c1, Some c2 when not (Color.equal c1 c2) ->
+         Ok (Special_pip.Hybrid_phyrexian (c1, c2))
+       | Some _, Some _ ->
+         Or_error.error_s
+           [%message
+             "Hybrid Phyrexian mana symbol requires two distinct colors" (sym : string)]
        | _ ->
          Or_error.error_s [%message "Invalid hybrid Phyrexian mana symbol" (sym : string)])
     | _ -> Or_error.error_s [%message "Invalid compound mana symbol" (sym : string)]
   ;;
 
   let add_symbol t sym =
-    match String.uppercase (String.strip sym) with
-    | "" -> Ok t
+    let upper = String.uppercase (String.strip sym) in
+    match upper with
+    | "" -> Or_error.error_s [%message "Empty mana symbol" (sym : string)]
     | "W" -> Ok { t with white = t.white + 1 }
     | "U" -> Ok { t with blue = t.blue + 1 }
     | "B" -> Ok { t with black = t.black + 1 }
@@ -270,9 +289,9 @@ module Cost = struct
       Or_error.map (parse_slash_symbol sym parts) ~f:(fun pip ->
         { t with special_pips = t.special_pips @ [ pip ] })
     | s ->
-      (match Int.of_string_opt s with
-       | Some n when n >= 0 -> Ok { t with generic = t.generic + n }
-       | _ -> Or_error.error_s [%message "Invalid mana symbol" (sym : string)])
+      (match parse_decimal_nonneg s with
+       | Some n -> Ok { t with generic = t.generic + n }
+       | None -> Or_error.error_s [%message "Invalid mana symbol" (sym : string)])
   ;;
 
   let of_string s =
@@ -422,7 +441,16 @@ module Pool = struct
     }
   ;;
 
-  (* === Exact Min-Cost Bipartite Pip Solver === *)
+  (* === Exact Min-Cost Bipartite Pip Solver ===
+     Tie-breaking / flexibility policy:
+     - Minimizes life paid for Phyrexian pips first (life edge cost = 10_000_000).
+     - Maximizes remaining total mana second (twobrid {2} fallback cost = 50_000).
+     - Minimizes unit flexibility cost third:
+         Colorless (1) < Fixed (2) < Choice (20 + len) < Any_color (100),
+       with snow units carrying +1000 so snow mana is preserved unless needed.
+     - Note: Spending Choice (22..25) before Any_color (100) intentionally keeps
+       the most flexible mana in the pool (better play for holding interaction
+       compared to the legacy goldfish match_deficits heuristic). *)
 
   type pip_req =
     | Req_color of Color.t
@@ -430,6 +458,9 @@ module Pool = struct
     | Req_snow
     | Req_hybrid of Color.t * Color.t
     | Req_colorless_hybrid of Color.t
+    | Req_twobrid of Color.t
+    | Req_phyrexian of Color.t
+    | Req_hybrid_phyrexian of Color.t * Color.t
 
   type unit_origin =
     | Orig_white
@@ -463,8 +494,8 @@ module Pool = struct
       (match u.prod with
        | Colorless -> true
        | Fixed _ | Choice _ | Any_color -> false)
-    | Req_color c -> Production.can_produce_color u.prod c
-    | Req_hybrid (c1, c2) ->
+    | Req_color c | Req_twobrid c | Req_phyrexian c -> Production.can_produce_color u.prod c
+    | Req_hybrid (c1, c2) | Req_hybrid_phyrexian (c1, c2) ->
       Production.can_produce_color u.prod c1 || Production.can_produce_color u.prod c2
     | Req_colorless_hybrid c ->
       (match u.prod with
@@ -472,7 +503,17 @@ module Pool = struct
        | _ -> Production.can_produce_color u.prod c)
   ;;
 
-  (* Build capped supply unit list: at most [cap] copies of each fixed/any/colorless
+  let is_phyrexian_req = function
+    | Req_phyrexian _ | Req_hybrid_phyrexian _ -> true
+    | _ -> false
+  ;;
+
+  let is_twobrid_req = function
+    | Req_twobrid _ -> true
+    | _ -> false
+  ;;
+
+  (* Build capped supply unit array: at most [cap] copies of each fixed/any/colorless
      bucket can ever participate in matching [cap] specific pips. *)
   let supply_units_for_matching ~cap (pool : t) : supply_unit array =
     let q = Queue.create () in
@@ -524,18 +565,29 @@ module Pool = struct
     ; cost : int
     }
 
-  let solve_min_cost_matching (reqs : pip_req array) (units : supply_unit array)
+  (* Polynomial-time exact min-cost max-flow for a fixed exact Phyrexian life-pip
+     count [life_pips] and twobrid-{2} cap [twobrid_cap].
+     Returns [Some (used_unit_indices, twobrid_generic_used)] iff all [m] pips
+     can be satisfied. *)
+  let solve_min_cost_matching_with_specials
+        ~life_pips
+        ~twobrid_cap
+        (reqs : pip_req array)
+        (units : supply_unit array)
     : (int list * int) option
     =
     let m = Array.length reqs in
     let r = Array.length units in
     if m = 0
     then Some ([], 0)
-    else if r < m
+    else if r + life_pips + twobrid_cap < m
     then None
     else (
       let source = 0 in
-      let sink = m + r + 1 in
+      let right_base = 1 + m in
+      let life_node = right_base + r in
+      let twobrid_node = life_node + 1 in
+      let sink = twobrid_node + 1 in
       let n_nodes = sink + 1 in
       let adj = Array.init n_nodes ~f:(fun _ -> Queue.create ()) in
       let add_edge u v cap cost =
@@ -548,17 +600,32 @@ module Pool = struct
         add_edge source (1 + i) 1 0
       done;
       for i = 0 to m - 1 do
+        let req = reqs.(i) in
         for j = 0 to r - 1 do
-          if unit_can_pay units.(j) reqs.(i) then add_edge (1 + i) (1 + m + j) 1 0
-        done
+          if unit_can_pay units.(j) req then add_edge (1 + i) (right_base + j) 1 0
+        done;
+        if life_pips > 0 && is_phyrexian_req req
+        then add_edge (1 + i) life_node 1 0;
+        if twobrid_cap > 0 && is_twobrid_req req
+        then add_edge (1 + i) twobrid_node 1 0
       done;
       for j = 0 to r - 1 do
-        add_edge (1 + m + j) sink 1 units.(j).spend_cost
+        add_edge (right_base + j) sink 1 units.(j).spend_cost
       done;
+      (* Because we iterate [life_pips] ascending starting from the minimum
+         feasible count, any [life_pips > 0] is strictly required (lower counts
+         already failed). Giving [life_node -> sink] negative cost ensures
+         SPFA saturates exactly [life_pips] Phyrexian pips on the life edge
+         while choosing which Phyrexian pips minimize (twobrid_generic, spend_cost). *)
+      (* Scale weights dynamically with [m] so lexicographic priority is exact for
+         arbitrary cost sizes: life_pips > twobrid_generic > sum(spend_cost). *)
+      let twobrid_cost = (m + 1) * 2_000 in
+      let life_neg_cost = -((m + 1) * twobrid_cost * 2) in
+      if life_pips > 0 then add_edge life_node sink life_pips life_neg_cost;
+      if twobrid_cap > 0 then add_edge twobrid_node sink twobrid_cap twobrid_cost;
       let graph = Array.map adj ~f:Queue.to_array in
-      let inf = 1_000_000_000 in
+      let inf = 1_000_000_000_000_000 in
       let total_flow = ref 0 in
-      let total_cost = ref 0 in
       let dist = Array.create ~len:n_nodes inf in
       let parent_v = Array.create ~len:n_nodes (-1) in
       let parent_e = Array.create ~len:n_nodes (-1) in
@@ -602,22 +669,32 @@ module Pool = struct
             graph.(!cur).(e.rev).cap <- graph.(!cur).(e.rev).cap + 1;
             cur := prev
           done;
-          Int.incr total_flow;
-          total_cost := !total_cost + dist.(sink))
+          Int.incr total_flow)
       done;
       if !total_flow < m
       then None
       else (
         let used_units = Queue.create () in
         for j = 0 to r - 1 do
-          let right_node = 1 + m + j in
+          let right_node = right_base + j in
           let edges = graph.(right_node) in
           let used =
             Array.exists edges ~f:(fun e -> Int.equal e.to_node sink && Int.equal e.cap 0)
           in
           if used then Queue.enqueue used_units j
         done;
-        Some (Queue.to_list used_units, !total_cost)))
+        let twobrid_used =
+          if twobrid_cap <= 0
+          then 0
+          else (
+            let rem_cap =
+              Array.find_map graph.(twobrid_node) ~f:(fun e ->
+                Option.some_if (Int.equal e.to_node sink) e.cap)
+              |> Option.value ~default:twobrid_cap
+            in
+            twobrid_cap - rem_cap)
+        in
+        Some (Queue.to_list used_units, twobrid_used)))
   ;;
 
   let remove_matched_units (pool : t) (units : supply_unit array) (used_indices : int list) : t =
@@ -628,8 +705,14 @@ module Pool = struct
     let green = ref pool.green in
     let colorless = ref pool.colorless in
     let any = ref pool.any in
-    let used_choices = Int.Hash_set.create () in
-    let used_snow = Int.Hash_set.create () in
+    let has_choice_used = ref false in
+    let has_snow_used = ref false in
+    let choice_len = List.length pool.choices in
+    let snow_len = List.length pool.snow_units in
+    let used_choices =
+      if choice_len = 0 then [||] else Array.create ~len:choice_len false
+    in
+    let used_snow = if snow_len = 0 then [||] else Array.create ~len:snow_len false in
     List.iter used_indices ~f:(fun idx ->
       match units.(idx).origin with
       | Orig_white -> Int.decr white
@@ -639,13 +722,21 @@ module Pool = struct
       | Orig_green -> Int.decr green
       | Orig_colorless -> Int.decr colorless
       | Orig_any -> Int.decr any
-      | Orig_choice ci -> Hash_set.add used_choices ci
-      | Orig_snow si -> Hash_set.add used_snow si);
+      | Orig_choice ci ->
+        has_choice_used := true;
+        used_choices.(ci) <- true
+      | Orig_snow si ->
+        has_snow_used := true;
+        used_snow.(si) <- true);
     let choices =
-      List.filteri pool.choices ~f:(fun idx _ -> not (Hash_set.mem used_choices idx))
+      if not !has_choice_used
+      then pool.choices
+      else List.filteri pool.choices ~f:(fun idx _ -> not used_choices.(idx))
     in
     let snow_units =
-      List.filteri pool.snow_units ~f:(fun idx _ -> not (Hash_set.mem used_snow idx))
+      if not !has_snow_used
+      then pool.snow_units
+      else List.filteri pool.snow_units ~f:(fun idx _ -> not used_snow.(idx))
     in
     { white = !white
     ; blue = !blue
@@ -672,28 +763,46 @@ module Pool = struct
         avail - used
       in
       let colorless = take t.colorless in
-      let counts =
-        [| Color.White, t.white
-         ; Color.Blue, t.blue
-         ; Color.Black, t.black
-         ; Color.Red, t.red
-         ; Color.Green, t.green
-        |]
-      in
-      Array.sort counts ~compare:(fun (_, a) (_, b) -> Int.compare b a);
-      let remaining_by_color = Color.Table.create () in
-      Array.iter counts ~f:(fun (col, cnt) ->
-        Hashtbl.set remaining_by_color ~key:col ~data:(take cnt));
-      let get_fixed col = Hashtbl.find_exn remaining_by_color col in
-      let sorted_choices =
-        List.sort t.choices ~compare:(fun a b -> Int.compare (List.length a) (List.length b))
-      in
-      let choices_used = Int.min !rem (List.length sorted_choices) in
-      rem := !rem - choices_used;
-      let choices = List.drop sorted_choices choices_used in
-      let any = take t.any in
-      let snow_units =
+      let white, blue, black, red, green =
         if !rem = 0
+        then t.white, t.blue, t.black, t.red, t.green
+        else (
+          (* Stable descending sort of the 5 fixed color counts without allocating a Hashtbl *)
+          let order = [| 0; 1; 2; 3; 4 |] in
+          let counts = [| t.white; t.blue; t.black; t.red; t.green |] in
+          for i = 1 to 4 do
+            let key_idx = order.(i) in
+            let key_cnt = counts.(key_idx) in
+            let j = ref (i - 1) in
+            while !j >= 0 && counts.(order.(!j)) < key_cnt do
+              order.(!j + 1) <- order.(!j);
+              Int.decr j
+            done;
+            order.(!j + 1) <- key_idx
+          done;
+          for i = 0 to 4 do
+            if !rem > 0
+            then (
+              let idx = order.(i) in
+              counts.(idx) <- take counts.(idx))
+          done;
+          counts.(0), counts.(1), counts.(2), counts.(3), counts.(4))
+      in
+      let choices =
+        if !rem = 0 || List.is_empty t.choices
+        then t.choices
+        else (
+          let sorted_choices =
+            List.sort t.choices ~compare:(fun a b ->
+              Int.compare (List.length a) (List.length b))
+          in
+          let choices_used = Int.min !rem (List.length sorted_choices) in
+          rem := !rem - choices_used;
+          List.drop sorted_choices choices_used)
+      in
+      let any = if !rem = 0 then t.any else take t.any in
+      let snow_units =
+        if !rem = 0 || List.is_empty t.snow_units
         then t.snow_units
         else (
           let sorted_snow =
@@ -707,11 +816,11 @@ module Pool = struct
       if !rem = 0
       then
         Some
-          { white = get_fixed White
-          ; blue = get_fixed Blue
-          ; black = get_fixed Black
-          ; red = get_fixed Red
-          ; green = get_fixed Green
+          { white
+          ; blue
+          ; black
+          ; red
+          ; green
           ; colorless
           ; any
           ; choices
@@ -720,11 +829,21 @@ module Pool = struct
       else None)
   ;;
 
-  let base_requirements_and_branches (cost : Cost.t) =
-    let fixed_reqs = Queue.create () in
+  let safe_base_generic ~total_avail ~x_val (cost : Cost.t) =
+    if x_val > 0 && cost.x_count > 0 && x_val > total_avail / cost.x_count
+    then None
+    else (
+      let x_generic = x_val * cost.x_count in
+      if cost.generic > total_avail - x_generic
+      then None
+      else Some (cost.generic + x_generic))
+  ;;
+
+  let all_pip_requirements (cost : Cost.t) =
+    let reqs = Queue.create () in
     let enqueue_n n req =
       for _ = 1 to n do
-        Queue.enqueue fixed_reqs req
+        Queue.enqueue reqs req
       done
     in
     enqueue_n cost.colorless Req_colorless;
@@ -734,85 +853,248 @@ module Pool = struct
     enqueue_n cost.black (Req_color Black);
     enqueue_n cost.red (Req_color Red);
     enqueue_n cost.green (Req_color Green);
-    let branching = Queue.create () in
+    let phy_count = ref 0 in
+    let twobrid_count = ref 0 in
     List.iter cost.special_pips ~f:(function
-      | Special_pip.Hybrid (a, b) -> Queue.enqueue fixed_reqs (Req_hybrid (a, b))
-      | Colorless_hybrid c -> Queue.enqueue fixed_reqs (Req_colorless_hybrid c)
-      | (Two_brid _ | Phyrexian _ | Hybrid_phyrexian _) as bp ->
-        Queue.enqueue branching bp);
-    Queue.to_list fixed_reqs, Queue.to_list branching
+      | Special_pip.Hybrid (a, b) -> Queue.enqueue reqs (Req_hybrid (a, b))
+      | Colorless_hybrid c -> Queue.enqueue reqs (Req_colorless_hybrid c)
+      | Two_brid c ->
+        Int.incr twobrid_count;
+        Queue.enqueue reqs (Req_twobrid c)
+      | Phyrexian c ->
+        Int.incr phy_count;
+        Queue.enqueue reqs (Req_phyrexian c)
+      | Hybrid_phyrexian (a, b) ->
+        Int.incr phy_count;
+        Queue.enqueue reqs (Req_hybrid_phyrexian (a, b)));
+    Queue.to_array reqs, !phy_count, !twobrid_count
+  ;;
+
+  let pay_detailed_full ?(x = 0) ?(life_budget = 0) t (cost : Cost.t)
+    : Payment_result.t option
+    =
+    let x_val = Int.max 0 x in
+    let life_budget = Int.max 0 life_budget in
+    let total_avail = total t in
+    match safe_base_generic ~total_avail ~x_val cost with
+    | None -> None
+    | Some base_generic ->
+      let reqs, phy_count, twobrid_count = all_pip_requirements cost in
+      let m = Array.length reqs in
+      let slack = total_avail - m - base_generic in
+      let max_life_pips = Int.min phy_count (life_budget / 2) in
+      let min_life_pips = Int.max 0 (-slack) in
+      if min_life_pips > max_life_pips
+      then None
+      else (
+        let units = supply_units_for_matching ~cap:m t in
+        let rec try_life l =
+          if l > max_life_pips
+          then None
+          else (
+            let twobrid_cap = Int.min twobrid_count (slack + l) in
+            match
+              solve_min_cost_matching_with_specials ~life_pips:l ~twobrid_cap reqs units
+            with
+            | None -> try_life (l + 1)
+            | Some (used_indices, twobrid_generic_used) ->
+              let after_specific = remove_matched_units t units used_indices in
+              let total_generic = base_generic + (2 * twobrid_generic_used) in
+              (match pay_generic total_generic after_specific with
+               | None -> try_life (l + 1)
+               | Some remaining ->
+                 Some
+                   { Payment_result.remaining
+                   ; life_paid = 2 * l
+                   ; x_value = x_val
+                   }))
+        in
+        try_life min_life_pips)
+  ;;
+
+  (* Remove the single best matching choice (minimal length, earliest index on tie)
+     for color [col], preserving exact order of all remaining choices. *)
+  let remove_best_choice_for_color (choices : Color.t list list) (col : Color.t)
+    : Color.t list list option
+    =
+    let best_idx = ref (-1) in
+    let best_len = ref Int.max_value in
+    List.iteri choices ~f:(fun idx cs ->
+      let len = List.length cs in
+      if len < !best_len && List.mem cs col ~equal:Color.equal
+      then (
+        best_idx := idx;
+        best_len := len));
+    if !best_idx < 0
+    then None
+    else (
+      let target = !best_idx in
+      Some (List.filteri choices ~f:(fun idx _ -> not (Int.equal idx target))))
+  ;;
+
+  (* Zero-allocation fast path for plain costs (no snow, no special pips, no snow units).
+     Mathematically identical to [pay_detailed_full]:
+     - Non-snow Fixed units can only pay their own color and have cost 2 < Choice (22+) < Any (100),
+       so consuming min(t.color, cost.color) is always uniquely optimal.
+     - Remaining deficits are paid by Choice (min length) before Any_color. *)
+  let pay_detailed_plain ~x_val ~total_avail ~base_generic (t : t) (cost : Cost.t)
+    : Payment_result.t option
+    =
+    let spec_needed =
+      cost.colorless + cost.white + cost.blue + cost.black + cost.red + cost.green
+    in
+    if spec_needed > total_avail - base_generic || t.colorless < cost.colorless
+    then None
+    else (
+      let colorless = t.colorless - cost.colorless in
+      let white, dw =
+        if t.white >= cost.white then t.white - cost.white, 0 else 0, cost.white - t.white
+      in
+      let blue, du =
+        if t.blue >= cost.blue then t.blue - cost.blue, 0 else 0, cost.blue - t.blue
+      in
+      let black, db =
+        if t.black >= cost.black then t.black - cost.black, 0 else 0, cost.black - t.black
+      in
+      let red, dr =
+        if t.red >= cost.red then t.red - cost.red, 0 else 0, cost.red - t.red
+      in
+      let green, dg =
+        if t.green >= cost.green then t.green - cost.green, 0 else 0, cost.green - t.green
+      in
+      let total_deficits = dw + du + db + dr + dg in
+      let finish after_colored =
+        match pay_generic base_generic after_colored with
+        | None -> None
+        | Some remaining ->
+          Some { Payment_result.remaining; life_paid = 0; x_value = x_val }
+      in
+      if total_deficits = 0
+      then finish { t with white; blue; black; red; green; colorless }
+      else if List.is_empty t.choices
+      then
+        if t.any < total_deficits
+        then None
+        else
+          finish
+            { t with white; blue; black; red; green; colorless; any = t.any - total_deficits }
+      else if total_deficits = 1
+      then (
+        let col =
+          if dw = 1
+          then Color.White
+          else if du = 1
+          then Color.Blue
+          else if db = 1
+          then Color.Black
+          else if dr = 1
+          then Color.Red
+          else Color.Green
+        in
+        match remove_best_choice_for_color t.choices col with
+        | Some choices ->
+          finish { t with white; blue; black; red; green; colorless; choices }
+        | None ->
+          if t.any < 1
+          then None
+          else finish { t with white; blue; black; red; green; colorless; any = t.any - 1 })
+      else if List.length t.choices + t.any < total_deficits
+      then None
+      else (
+        (* Reduced bipartite matching over ONLY the remaining deficits vs choices + any *)
+        let reqs = Array.create ~len:total_deficits (Req_color White) in
+        let pos = ref 0 in
+        let fill n col =
+          for _ = 1 to n do
+            reqs.(!pos) <- Req_color col;
+            Int.incr pos
+          done
+        in
+        fill dw Color.White;
+        fill du Color.Blue;
+        fill db Color.Black;
+        fill dr Color.Red;
+        fill dg Color.Green;
+        let sub_pool = { empty with any = t.any; choices = t.choices } in
+        let units = supply_units_for_matching ~cap:total_deficits sub_pool in
+        match
+          solve_min_cost_matching_with_specials ~life_pips:0 ~twobrid_cap:0 reqs units
+        with
+        | None -> None
+        | Some (used_indices, _) ->
+          let after_sub = remove_matched_units sub_pool units used_indices in
+          finish
+            { t with
+              white
+            ; blue
+            ; black
+            ; red
+            ; green
+            ; colorless
+            ; any = after_sub.any
+            ; choices = after_sub.choices
+            }))
   ;;
 
   let pay_detailed ?(x = 0) ?(life_budget = 0) t (cost : Cost.t) : Payment_result.t option =
     let x_val = Int.max 0 x in
-    let life_budget = Int.max 0 life_budget in
     let total_avail = total t in
-    let base_generic = cost.generic + (x_val * cost.x_count) in
-    let base_reqs, branching_pips = base_requirements_and_branches cost in
-    let evaluate_branch ~reqs ~generic ~life_paid =
-      let req_count = List.length reqs in
-      if req_count + generic > total_avail || life_paid > life_budget
-      then None
-      else (
-        let reqs_arr = Array.of_list reqs in
-        let units = supply_units_for_matching ~cap:req_count t in
-        match solve_min_cost_matching reqs_arr units with
-        | None -> None
-        | Some (used_indices, match_cost) ->
-          let after_specific = remove_matched_units t units used_indices in
-          (match pay_generic generic after_specific with
-           | None -> None
-           | Some remaining -> Some (remaining, life_paid, match_cost)))
-    in
-    let best = ref None in
-    let consider candidate =
-      match !best, candidate with
-      | None, Some _ -> best := candidate
-      | Some (b_rem, b_life, b_cost), Some (c_rem, c_life, c_cost) ->
-        let is_better =
-          if c_life <> b_life
-          then c_life < b_life
-          else (
-            let c_left = total c_rem in
-            let b_left = total b_rem in
-            if c_left <> b_left then c_left > b_left else c_cost < b_cost)
-        in
-        if is_better then best := candidate
-      | _, None -> ()
-    in
-    let rec search ~reqs ~generic ~life_paid = function
-      | [] -> consider (evaluate_branch ~reqs ~generic ~life_paid)
-      | pip :: rest ->
-        let cur_reqs_len = List.length reqs in
-        if cur_reqs_len + generic > total_avail || life_paid > life_budget
-        then ()
-        else (
-          match pip with
-          | Special_pip.Two_brid c ->
-            search ~reqs:(Req_color c :: reqs) ~generic ~life_paid rest;
-            search ~reqs ~generic:(generic + 2) ~life_paid rest
-          | Phyrexian c ->
-            search ~reqs:(Req_color c :: reqs) ~generic ~life_paid rest;
-            if life_paid + 2 <= life_budget
-            then search ~reqs ~generic ~life_paid:(life_paid + 2) rest
-          | Hybrid_phyrexian (a, b) ->
-            search ~reqs:(Req_hybrid (a, b) :: reqs) ~generic ~life_paid rest;
-            if life_paid + 2 <= life_budget
-            then search ~reqs ~generic ~life_paid:(life_paid + 2) rest
-          | Hybrid _ | Colorless_hybrid _ ->
-            search ~reqs ~generic ~life_paid rest)
-    in
-    search ~reqs:base_reqs ~generic:base_generic ~life_paid:0 branching_pips;
-    Option.map !best ~f:(fun (remaining, life_paid, _) ->
-      { Payment_result.remaining; life_paid; x_value = x_val })
+    match safe_base_generic ~total_avail ~x_val cost with
+    | None -> None
+    | Some base_generic ->
+      if cost.snow = 0 && List.is_empty cost.special_pips && List.is_empty t.snow_units
+      then pay_detailed_plain ~x_val ~total_avail ~base_generic t cost
+      else pay_detailed_full ~x:x_val ~life_budget t cost
   ;;
 
   let pay ?x ?life_budget t cost =
     Option.map (pay_detailed ?x ?life_budget t cost) ~f:(fun r -> r.remaining)
   ;;
 
-  let can_pay ?x ?life_budget t cost =
-    Option.is_some (pay_detailed ?x ?life_budget t cost)
+  let can_pay ?(x = 0) ?(life_budget = 0) t (cost : Cost.t) =
+    let x_val = Int.max 0 x in
+    let total_avail = total t in
+    match safe_base_generic ~total_avail ~x_val cost with
+    | None -> false
+    | Some base_generic ->
+      if cost.snow = 0 && List.is_empty cost.special_pips && List.is_empty t.snow_units
+      then (
+        let spec_needed =
+          cost.colorless + cost.white + cost.blue + cost.black + cost.red + cost.green
+        in
+        if spec_needed > total_avail - base_generic || t.colorless < cost.colorless
+        then false
+        else (
+          let dw = Int.max 0 (cost.white - t.white) in
+          let du = Int.max 0 (cost.blue - t.blue) in
+          let db = Int.max 0 (cost.black - t.black) in
+          let dr = Int.max 0 (cost.red - t.red) in
+          let dg = Int.max 0 (cost.green - t.green) in
+          let total_deficits = dw + du + db + dr + dg in
+          if total_deficits = 0
+          then true
+          else if List.is_empty t.choices
+          then t.any >= total_deficits
+          else if total_deficits = 1
+          then
+            t.any >= 1
+            ||
+            let col =
+              if dw = 1
+              then Color.White
+              else if du = 1
+              then Color.Blue
+              else if db = 1
+              then Color.Black
+              else if dr = 1
+              then Color.Red
+              else Color.Green
+            in
+            List.exists t.choices ~f:(fun cs -> List.mem cs col ~equal:Color.equal)
+          else if List.length t.choices + t.any < total_deficits
+          then false
+          else Option.is_some (pay_detailed_plain ~x_val ~total_avail ~base_generic t cost)))
+      else Option.is_some (pay_detailed_full ~x:x_val ~life_budget t cost)
   ;;
 
   let max_x ?(life_budget = 0) t (cost : Cost.t) =

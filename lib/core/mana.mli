@@ -128,15 +128,34 @@ module Pool : sig
   val merge : t -> t -> t
 
   (** Exact bipartite pip solver (min-cost max-flow over specific pips, then
-      generic mana consumption).
+      generic mana consumption), with a zero-allocation fast path for plain
+      (non-snow, non-special-pip) costs that produces the exact same remaining
+      pool as the full solver.
 
-      - Handles generic, colored, colorless [{C}], snow [{S}], hybrid [{W/U}],
-        twobrid [{2/W}], colorless-hybrid [{C/W}], Phyrexian [{W/P}], hybrid
-        Phyrexian [{G/W/P}], and [{X}] without greedy failure cases.
+      Tie-breaking / flexibility policy:
+      - Among valid payments, minimizes life paid for Phyrexian pips first,
+        maximizes remaining total mana second (preferring [{c}] over [{2}] for
+        twobrid pips), and minimizes unit flexibility cost third:
+        [Colorless] (1) < [Fixed] (2) < [Choice] (20 + len) < [Any_color] (100),
+        with snow units carrying +1000 cost so snow mana is preserved unless
+        needed.
+      - Because [Choice] units are strictly cheaper to spend than [Any_color],
+        this solver intentionally spends dual/choice mana before [Any_color]
+        mana (preserving maximum future flexibility, unlike the legacy goldfish
+        [match_deficits] heuristic).
       - [life_budget] defaults to [0] (mana-only); pass [~life_budget:n] to
-        allow paying up to [n] life for Phyrexian pips (minimizing life spent).
+        allow paying up to [n] life for Phyrexian pips.
       - [x] defaults to [0]. *)
   val pay_detailed : ?x:int -> ?life_budget:int -> t -> Cost.t -> Payment_result.t option
+
+  (** Unoptimized reference entry point that always executes the full min-cost
+      max-flow solver (exposed for differential testing against the fast path). *)
+  val pay_detailed_full
+    :  ?x:int
+    -> ?life_budget:int
+    -> t
+    -> Cost.t
+    -> Payment_result.t option
 
   (** Convenience wrapper returning only the remaining mana pool. *)
   val pay : ?x:int -> ?life_budget:int -> t -> Cost.t -> t option
