@@ -156,6 +156,13 @@ type player_state =
   ; mutable arcane_denial_next_upkeep_draws : int
   }
 
+type combat_damage_stage =
+  | Pending_first_strike
+  | In_first_strike_priority
+  | Pending_regular
+  | In_regular_priority
+[@@deriving equal]
+
 type combat_state =
   { mutable attackers_declared : bool
   ; mutable attacks : Action.Attack_assignment.t list
@@ -163,8 +170,7 @@ type combat_state =
   ; mutable blockers_declared : bool
   ; mutable blocks : Action.Block_assignment.t list
   ; mutable blocked_attackers : Ids.Card_instance_id.Set.t
-  ; mutable first_strike_damage_resolved : bool
-  ; mutable damage_resolved : bool
+  ; mutable damage_stage : combat_damage_stage
   ; mutable prevent_all_combat_damage : bool
   ; mutable sokrates_protected : (Ids.Card_instance_id.t * Seat.t) list
   }
@@ -2485,7 +2491,9 @@ let enumerate_targets_for_spec
   | Target_own_gy_artifact ->
     let has_a =
       List.exists (player t caster).graveyard ~f:(fun id ->
-        List.mem (obj_exn t id).oracle.types Artifact ~equal:Card.Card_type.equal)
+        let o = (obj_exn t id).oracle in
+        List.mem o.types Artifact ~equal:Card.Card_type.equal
+        && not (Dsl.lookup o).is_planeswalker)
     in
     if has_a then [ None ] else []
   | Target_own_gy_instant_or_sorcery ->
@@ -3866,7 +3874,9 @@ let rec resolve_effect
     let pred (o : Card.Oracle_card.t) =
       match spec with
       | Target_own_gy_creature -> Card.Oracle_card.is_creature o
-      | Target_own_gy_artifact -> List.mem o.types Artifact ~equal:Card.Card_type.equal
+      | Target_own_gy_artifact ->
+        List.mem o.types Artifact ~equal:Card.Card_type.equal
+        && not (Dsl.lookup o).is_planeswalker
       | Target_own_gy_instant_or_sorcery ->
         List.mem o.types Instant ~equal:Card.Card_type.equal
         || List.mem o.types Sorcery ~equal:Card.Card_type.equal
@@ -4431,8 +4441,13 @@ let rec resolve_effect
      | Some o -> Cr_object.add_counters o Loyalty 2
      | None -> ());
     let x =
-      Map.count eval ~f:(fun ev ->
-        Seat.equal ev.controller controller && Evaluated_characteristics.is_artifact ev)
+      Map.fold eval ~init:0 ~f:(fun ~key:id ~data:ev acc ->
+        let is_pw = (Dsl.lookup (obj_exn t id).oracle).is_planeswalker in
+        if (not is_pw)
+           && Seat.equal ev.controller controller
+           && Evaluated_characteristics.is_artifact ev
+        then acc + 1
+        else acc)
     in
     List.iter (Seat.opponents controller) ~f:(fun opp ->
       ignore
@@ -4653,6 +4668,12 @@ let enter_battlefield_object
         if (player t controller).life > 6
         then (
           lose_life t controller 2 ~reason:(obj.oracle.name ^ " shock") ~is_payment:true ();
+          false)
+        else true
+      | Bolt_pay_3_life ->
+        if (player t controller).life > 7
+        then (
+          lose_life t controller 3 ~reason:(obj.oracle.name ^ " bolt") ~is_payment:true ();
           false)
         else true
       | Untapped_if_two_or_more_opponents ->
@@ -5191,10 +5212,8 @@ let resolve_combat_damage_step t ~first_strike_only =
       (emit t (Combat_damage_dealt { summary; commander_damage = !cmd_events })
        : Ids.Event_seq.t));
   if first_strike_only
-  then t.combat.first_strike_damage_resolved <- true
-  else (
-    t.combat.first_strike_damage_resolved <- true;
-    t.combat.damage_resolved <- true)
+  then t.combat.damage_stage <- In_first_strike_priority
+  else t.combat.damage_stage <- In_regular_priority
 ;;
 
 let empty_combat () =
@@ -5204,8 +5223,7 @@ let empty_combat () =
   ; blockers_declared = false
   ; blocks = []
   ; blocked_attackers = Ids.Card_instance_id.Set.empty
-  ; first_strike_damage_resolved = false
-  ; damage_resolved = false
+  ; damage_stage = Pending_first_strike
   ; prevent_all_combat_damage = false
   ; sokrates_protected = []
   }
@@ -5222,11 +5240,11 @@ let empty_all_pools_between_steps t =
 let advance_phase t =
   empty_all_pools_between_steps t;
   (* CR 510.4: After first-strike combat damage priority round ends, stay in Combat_damage
-     to execute the regular combat damage step and its own priority round! *)
+     and transition to Pending_regular for the regular combat damage step and its priority round! *)
   if Phase.equal t.phase Combat_damage
-     && t.combat.first_strike_damage_resolved
-     && not t.combat.damage_resolved
+     && equal_combat_damage_stage t.combat.damage_stage In_first_strike_priority
   then (
+    t.combat.damage_stage <- Pending_regular;
     t.consecutive_passes <- 0;
     t.priority_seat
     <- (if (player t t.active_seat).alive
@@ -5595,8 +5613,7 @@ let rec advance t : Engine_intf.Step_result.t =
               then (
                 t.combat.attackers_declared <- true;
                 t.combat.blockers_declared <- true;
-                t.combat.first_strike_damage_resolved <- true;
-                t.combat.damage_resolved <- true;
+                t.combat.damage_stage <- In_regular_priority;
                 (* CR 508.8: If no creatures are declared as attackers, skip Declare_blockers & Combat_damage *)
                 t.phase <- End_combat;
                 t.consecutive_passes <- 0;
@@ -5666,8 +5683,11 @@ let rec advance t : Engine_intf.Step_result.t =
                    t.decisions_requested <- t.decisions_requested + 1;
                    t.tier_2_decisions <- t.tier_2_decisions + 1;
                    Needs_decision { seat = def_seat; tier = Tier_2_strategic; prompt }))
-            | Combat_damage when not t.combat.damage_resolved ->
-              if (not t.combat.first_strike_damage_resolved) && has_first_strike_in_combat t
+            | Combat_damage
+              when equal_combat_damage_stage t.combat.damage_stage Pending_first_strike
+                   || equal_combat_damage_stage t.combat.damage_stage Pending_regular ->
+              if equal_combat_damage_stage t.combat.damage_stage Pending_first_strike
+                 && has_first_strike_in_combat t
               then resolve_combat_damage_step t ~first_strike_only:true
               else resolve_combat_damage_step t ~first_strike_only:false;
               (match check_game_over t with
@@ -6666,8 +6686,7 @@ let apply_action t seat (action : Action.t) =
               if List.is_empty attacks
               then (
                 t.combat.blockers_declared <- true;
-                t.combat.first_strike_damage_resolved <- true;
-                t.combat.damage_resolved <- true;
+                t.combat.damage_stage <- In_regular_priority;
                 t.phase <- End_combat;
                 ignore
                   (emit t (Phase_changed { turn = t.turn; active = t.active_seat; phase = End_combat })
@@ -7338,6 +7357,7 @@ module Inspect = struct
     t.phase <- phase;
     t.consecutive_passes <- 0;
     if Phase.equal phase Draw then t.draw_step_done <- false;
+    if Phase.equal phase Declare_attackers then t.combat <- empty_combat ();
     t.pending_prompt <- None;
     t.pending_internal_choices <- [];
     t.pending_talk <- None

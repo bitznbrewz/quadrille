@@ -58,6 +58,7 @@ module Land_etb_condition : sig
     | Always_untapped
     | Always_tapped
     | Shock_pay_2_life
+    | Bolt_pay_3_life
     | Untapped_if_two_or_more_opponents
     | Untapped_if_two_or_more_other_lands
     | Untapped_if_two_or_fewer_other_lands
