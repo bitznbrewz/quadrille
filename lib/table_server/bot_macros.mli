@@ -48,6 +48,7 @@ module Macro : sig
         }
     | Resolve_top
     | Pass_priority
+    | Set_auto_pass of { mode : Auto_pass.t }
     | Table_talk of { message : string }
   [@@deriving sexp, compare, equal]
 

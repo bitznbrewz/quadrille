@@ -15,11 +15,22 @@ module Seat_mapping = struct
     ; of_proto_map : Seat.t P_seat.Map.t
     }
 
-  let create ~my_seat ~(players : View.Player_view.t list) =
+  let stable_proto_seat_for (seat : Seat.t) : P_seat.t =
+    match P_seat.of_int seat with
+    | Some ps -> ps
+    | None -> P_seat.Seat_0
+  ;;
+
+  let clockwise_distance ~total ~from_seat ~to_seat =
+    if total <= 0 then to_seat else (to_seat - from_seat + total) mod total
+  ;;
+
+  let create ?previous ~my_seat ~(players : View.Player_view.t list) () =
+    let my_proto = stable_proto_seat_for my_seat in
     let all_fit_directly =
-      List.for_all players ~f:(fun p -> p.seat >= 0 && p.seat <= 3)
-      && my_seat >= 0
+      my_seat >= 0
       && my_seat <= 3
+      && List.for_all players ~f:(fun p -> p.seat >= 0 && p.seat <= 3)
     in
     if all_fit_directly
     then (
@@ -27,36 +38,89 @@ module Seat_mapping = struct
         List.filter_map players ~f:(fun p ->
           Option.map (P_seat.of_int p.seat) ~f:(fun ps -> p.seat, ps))
       in
-      let to_proto_map = Int.Map.of_alist_exn pairs in
+      let to_proto_map = Int.Map.of_alist_reduce pairs ~f:(fun a _ -> a) in
       let of_proto_map =
-        List.map pairs ~f:(fun (s, ps) -> ps, s) |> P_seat.Map.of_alist_exn
+        Map.to_alist to_proto_map
+        |> List.map ~f:(fun (s, ps) -> ps, s)
+        |> P_seat.Map.of_alist_reduce ~f:(fun a _ -> a)
       in
-      let my_proto = Option.value (P_seat.of_int my_seat) ~default:P_seat.Seat_0 in
       { my_proto; to_proto_map; of_proto_map })
     else (
-      (* 5-6 player table: map self -> Seat_0, up to 3 opponents -> Seat_1..Seat_3 *)
-      let opps =
-        List.filter players ~f:(fun p -> p.seat <> my_seat)
-        |> List.sort ~compare:(fun a b -> Int.compare b.life a.life)
-        |> fun l -> List.take l 3
+      (* 5-6 player pod: [my_seat] keeps its permanent [my_proto] slot, and up to 3
+         opponents occupy [P_seat.opponents my_proto]. Any living opponent already
+         pinned in [previous] retains its exact protocol slot so deals/grudges never
+         reshuffle mid-game. Vacated slots fill in stable clockwise seat order. *)
+      let opp_slots = P_seat.opponents my_proto in
+      let n_seats =
+        List.fold players ~init:(my_seat + 1) ~f:(fun acc p -> Int.max acc (p.seat + 1))
       in
-      let proto_slots = [ P_seat.Seat_1; P_seat.Seat_2; P_seat.Seat_3 ] in
-      let opp_pairs =
-        List.zip_with_remainder opps proto_slots
+      let alive_opp_seats =
+        List.filter_map players ~f:(fun p ->
+          if p.seat <> my_seat && p.life > 0 then Some p.seat else None)
+        |> Int.Set.of_list
+      in
+      let all_opp_seats =
+        List.filter_map players ~f:(fun p ->
+          if p.seat <> my_seat then Some p.seat else None)
+      in
+      let sticky_pairs =
+        match previous with
+        | None -> []
+        | Some prev ->
+          List.filter_map opp_slots ~f:(fun ps ->
+            match Map.find prev.of_proto_map ps with
+            | Some opp_seat when Set.mem alive_opp_seats opp_seat -> Some (opp_seat, ps)
+            | _ -> None)
+      in
+      let used_opps =
+        List.map sticky_pairs ~f:fst |> Int.Set.of_list
+      in
+      let used_slots =
+        List.map sticky_pairs ~f:snd |> P_seat.Set.of_list
+      in
+      let free_slots =
+        List.filter opp_slots ~f:(fun ps -> not (Set.mem used_slots ps))
+      in
+      let remaining_candidates =
+        let alive_remaining =
+          List.filter all_opp_seats ~f:(fun s ->
+            Set.mem alive_opp_seats s && not (Set.mem used_opps s))
+          |> List.sort ~compare:(fun a b ->
+            Int.compare
+              (clockwise_distance ~total:n_seats ~from_seat:my_seat ~to_seat:a)
+              (clockwise_distance ~total:n_seats ~from_seat:my_seat ~to_seat:b))
+        in
+        let dead_remaining =
+          List.filter all_opp_seats ~f:(fun s ->
+            (not (Set.mem alive_opp_seats s)) && not (Set.mem used_opps s))
+          |> List.sort ~compare:(fun a b ->
+            Int.compare
+              (clockwise_distance ~total:n_seats ~from_seat:my_seat ~to_seat:a)
+              (clockwise_distance ~total:n_seats ~from_seat:my_seat ~to_seat:b))
+        in
+        alive_remaining @ dead_remaining
+      in
+      let filled_pairs =
+        List.zip_with_remainder remaining_candidates free_slots
         |> fst
-        |> List.map ~f:(fun (p, ps) -> p.View.Player_view.seat, ps)
       in
-      let pairs = (my_seat, P_seat.Seat_0) :: opp_pairs in
-      let to_proto_map = Int.Map.of_alist_exn pairs in
+      let pairs = (my_seat, my_proto) :: (sticky_pairs @ filled_pairs) in
+      let to_proto_map = Int.Map.of_alist_reduce pairs ~f:(fun a _ -> a) in
       let of_proto_map =
-        List.map pairs ~f:(fun (s, ps) -> ps, s) |> P_seat.Map.of_alist_exn
+        Map.to_alist to_proto_map
+        |> List.map ~f:(fun (s, ps) -> ps, s)
+        |> P_seat.Map.of_alist_reduce ~f:(fun a _ -> a)
       in
-      { my_proto = P_seat.Seat_0; to_proto_map; of_proto_map })
+      { my_proto; to_proto_map; of_proto_map })
   ;;
 
   let to_proto t seat = Map.find t.to_proto_map seat
   let of_proto t ps = Map.find t.of_proto_map ps
   let my_proto_seat t = t.my_proto
+
+  let fallback_opponent_proto_seat t =
+    List.hd_exn (P_seat.opponents t.my_proto)
+  ;;
 end
 
 let core_color_to_proto = function
@@ -346,12 +410,17 @@ let build_seat_view
   : P_view.Seat_view.t
   =
   let for_seat = Seat_mapping.my_proto_seat mapping in
+  let fallback_opp = Seat_mapping.fallback_opponent_proto_seat mapping in
   let active_seat =
-    Seat_mapping.to_proto mapping view.active_player |> Option.value ~default:for_seat
+    if view.active_player = my_seat
+    then for_seat
+    else Seat_mapping.to_proto mapping view.active_player |> Option.value ~default:fallback_opp
   in
   let priority_seat =
-    Option.bind view.priority ~f:(Seat_mapping.to_proto mapping)
-    |> Option.value ~default:for_seat
+    match view.priority with
+    | Some s when s = my_seat -> for_seat
+    | Some s -> Seat_mapping.to_proto mapping s |> Option.value ~default:fallback_opp
+    | None -> fallback_opp
   in
   let player_by_proto =
     List.filter_map view.players ~f:(fun p ->
@@ -421,8 +490,11 @@ let build_seat_view
   in
   let stack =
     List.filter_map view.stack ~f:(fun item ->
-      let open Option.Let_syntax in
-      let%bind controller = Seat_mapping.to_proto mapping item.controller in
+      let controller =
+        if item.controller = my_seat
+        then for_seat
+        else Seat_mapping.to_proto mapping item.controller |> Option.value ~default:fallback_opp
+      in
       let source_card_id =
         match item.kind with
         | Stack_item_kind.Card oid -> P_ids.Card_instance_id.of_int oid
@@ -584,7 +656,10 @@ let choose_spell_target ~mapping ~my_seat ~(view : View.t) (oracle : P_card.Orac
          , Target.Object obj.id )
      | None when can_target_player ->
        let best_opp =
-         List.filter view.players ~f:(fun p -> p.seat <> my_seat && p.life > 0)
+         List.filter view.players ~f:(fun p ->
+           p.seat <> my_seat
+           && p.life > 0
+           && Option.is_some (Seat_mapping.to_proto mapping p.seat))
          |> List.max_elt ~compare:(fun a b -> Int.compare a.life b.life)
        in
        (match best_opp with
@@ -706,6 +781,41 @@ let legal_priority_choices
     pass_entry :: (land_choices @ hand_casts @ cmd_casts)
 ;;
 
+let has_castable_instant_response ~mapping ~my_seat ~summoning_sick_ids (view : View.t) =
+  match List.find view.players ~f:(fun p -> p.seat = my_seat) with
+  | None -> false
+  | Some me ->
+    let check_zone ~from_command_zone (objs : View.Visible_object.t list) =
+      List.exists objs ~f:(fun obj ->
+        match obj.card, Bot_macros.active_face_opt obj with
+        | Some card, Some face when not card.is_land ->
+          let oracle = card_ref_to_oracle ~active_face:obj.active_face card in
+          if not (P_card.Oracle_card.is_instant_speed oracle)
+          then false
+          else (
+            let tax =
+              if from_command_zone && obj.is_commander
+              then commander_tax_for me card.name
+              else 0
+            in
+            match
+              Bot_macros.solve_mana_payment
+                ~battlefield:me.battlefield
+                ~summoning_sick_ids
+                ~mana_cost:face.mana_cost
+                ~extra_generic:tax
+            with
+            | None -> false
+            | Some _ ->
+              (match choose_spell_target ~mapping ~my_seat ~view oracle with
+               | `No_valid_target -> false
+               | `No_target | `Target _ -> true))
+        | _ -> false)
+    in
+    check_zone ~from_command_zone:false me.hand
+    || check_zone ~from_command_zone:true me.command
+;;
+
 let effective_pt (obj : View.Visible_object.t) (face : Card_face.t) =
   let base_p = parse_pt_opt face.power |> Option.value ~default:0 in
   let base_t = parse_pt_opt face.toughness |> Option.value ~default:0 in
@@ -795,48 +905,50 @@ let attack_assignments_to_macro
          })
 ;;
 
-let extract_public_deeds
-      ~mapping
-      ~(players : View.Player_view.t list)
-      (entries : Visible_log_entry.t list)
-  : P_talk.Public_deed.t list
-  =
-  let find_victim_in_text ~actor_seat text =
-    List.find_map players ~f:(fun p ->
-      if p.seat <> actor_seat && String.is_substring text ~substring:p.name
-      then Seat_mapping.to_proto mapping p.seat
-      else None)
-  in
-  List.filter_map entries ~f:(fun entry ->
-    match entry.actor with
-    | None -> None
-    | Some actor_seat ->
-      (match Seat_mapping.to_proto mapping actor_seat with
-       | None -> None
-       | Some actor_proto ->
-         if String.is_substring entry.text ~substring:" counters "
-         then (
-           match find_victim_in_text ~actor_seat entry.text with
-           | Some victim ->
-             Some
-               (P_talk.Public_deed.Countered_spell
-                  { seq = entry.id
-                  ; actor = actor_proto
-                  ; victim
-                  ; card_name = "a spell"
-                  })
-           | None -> None)
-         else if String.is_substring entry.text ~substring:"Attacking "
-         then (
-           match find_victim_in_text ~actor_seat entry.text with
-           | Some victim ->
-             Some
-               (P_talk.Public_deed.Combat_damage
-                  { seq = entry.id
-                  ; attacker = actor_proto
-                  ; victim
-                  ; amount = 3
-                  })
-           | None -> None)
-         else None))
-;;
+module Deed_extractor = struct
+  let of_visible_log
+        ~mapping
+        ~(players : View.Player_view.t list)
+        (entries : Visible_log_entry.t list)
+    : P_talk.Public_deed.t list
+    =
+    let find_victim_in_text ~actor_seat text =
+      List.find_map players ~f:(fun p ->
+        if p.seat <> actor_seat && String.is_substring text ~substring:p.name
+        then Seat_mapping.to_proto mapping p.seat
+        else None)
+    in
+    List.filter_map entries ~f:(fun entry ->
+      match entry.actor with
+      | None -> None
+      | Some actor_seat ->
+        (match Seat_mapping.to_proto mapping actor_seat with
+         | None -> None
+         | Some actor_proto ->
+           if String.is_substring entry.text ~substring:" counters "
+           then (
+             match find_victim_in_text ~actor_seat entry.text with
+             | Some victim ->
+               Some
+                 (P_talk.Public_deed.Countered_spell
+                    { seq = entry.id
+                    ; actor = actor_proto
+                    ; victim
+                    ; card_name = "a spell"
+                    })
+             | None -> None)
+           else if String.is_substring entry.text ~substring:"Attacking "
+           then (
+             match find_victim_in_text ~actor_seat entry.text with
+             | Some victim ->
+               Some
+                 (P_talk.Public_deed.Combat_damage
+                    { seq = entry.id
+                    ; attacker = actor_proto
+                    ; victim
+                    ; amount = 3
+                    })
+             | None -> None)
+           else None))
+  ;;
+end

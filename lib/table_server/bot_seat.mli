@@ -1,10 +1,11 @@
-(** In-process Fourtop AI bot seat connected to a room strictly over an in-memory
-    [Async.Pipe] using [Protocol.Client_msg] / [Protocol.Server_msg].
+(** In-process Fourtop AI bot seat connected to a room strictly through a typed
+    [Transport.t] (preserving the exact [View.for_viewer] hidden-information firewall
+    as human players).
 
-    Preserves the exact [View.for_viewer] hidden-information firewall as human players,
-    combining a deterministic Tier-0 fast path, [Quadrille_pod.Openai_agent] (Sparky Flare
-    [inkling-2-mini]) + [Social_ledger] table talk, and automatic fast [Heuristic_agent]
-    fallback whenever Sparky is unreachable. *)
+    Combines smart [Auto_pass] defaults (so humans never wait on LLM latency at trivial
+    priority windows), a deterministic Tier-0 fast path, [Quadrille_pod.Openai_agent]
+    (Sparky Flare [inkling-2-mini]) + [Social_ledger] table talk, and automatic fast
+    [Heuristic_agent] fallback whenever Sparky is unreachable. *)
 
 open! Core
 open Async
@@ -30,6 +31,36 @@ module Sparky_config : sig
     -> t
 end
 
+(** Thin local room transport interface so [Bot_seat] stays completely agnostic to
+    wire framing and can switch 1:1 to [Room.Manager.attach_local_seat] once typed
+    in-process attachment lands. *)
+module Transport : sig
+  type incoming =
+    | View_update of
+        { version : int
+        ; view : View.t
+        ; log : Visible_log_entry.t list
+        }
+    | Batch_acked of { batch_id : int }
+
+  type t =
+    { seat : Seat.t
+    ; send_batch : batch_id:int -> Command.t list -> unit
+    ; incoming : incoming Pipe.Reader.t
+    ; close : unit -> unit
+    }
+
+  (** Adapter over the JSON pipe [Room.Manager.handle_connection] interface.
+      Appends a FIFO [Ping]/[Pong] fence after each command batch so [Batch_acked]
+      arrives strictly after every command in the batch and its resulting [View_update]. *)
+  val of_json_pipe_connection
+    :  room_code:string
+    -> name:string
+    -> attach_connection:
+         (reader:string Pipe.Reader.t -> writer:string Pipe.Writer.t -> unit Deferred.t)
+    -> t Deferred.Or_error.t
+end
+
 type t
 
 val seat : t -> Seat.t
@@ -38,6 +69,24 @@ val pause : t -> unit
 val resume : t -> unit
 val stop : t -> unit
 
+(** Spawn a bot seat directly over a typed local [Transport.t]. *)
+val spawn_with_transport
+  :  room_code:string
+  -> name:string
+  -> persona:Protocol.Bot_persona.t
+  -> engine:Protocol.Bot_engine.t
+  -> deck_name:string
+  -> deck_primer:string
+  -> commanders:Card_ref.t list
+  -> mainboard:Card_ref.t list
+  -> sparky_config:Sparky_config.t
+  -> ?think_delay:Time_ns.Span.t
+  -> transport:Transport.t
+  -> on_status_change:(seat:Seat.t -> status:string -> paused:bool -> unit)
+  -> unit
+  -> t Deferred.t
+
+(** Convenience wrapper that attaches via [Transport.of_json_pipe_connection]. *)
 val spawn
   :  room_code:string
   -> name:string

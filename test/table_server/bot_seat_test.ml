@@ -471,3 +471,413 @@ let%expect_test "in-process Fourtop bots: Add_bot (custom & Sparky fallback), hi
     control_bot: paused_ok=true sparky_fell_back=true remaining_bots=1 remaining_engine=Sparky_llm
     |}]
 ;;
+
+let%expect_test "Bot_bridge 6-seat projection stays sticky across life changes and never mis-maps unprojected active_player to self" =
+  let make_player seat life : View.Player_view.t =
+    { seat
+    ; name = sprintf "P%d" seat
+    ; life
+    ; commander_damage = []
+    ; counters = Counter_map.empty
+    ; commander_casts = []
+    ; auto_pass = Auto_pass.Off
+    ; mulligan_count = 0
+    ; library_count = 50
+    ; hand_count = 7
+    ; hand = []
+    ; revealed_hand_cards = []
+    ; battlefield = []
+    ; graveyard = []
+    ; exile = []
+    ; command = []
+    }
+  in
+  let players_6 = List.init 6 ~f:(fun s -> make_player s 40) in
+  let m4 = Bot_bridge.Seat_mapping.create ~my_seat:4 ~players:players_6 () in
+  let show_map label m =
+    let pairs =
+      List.filter_map [ 0; 1; 2; 3; 4; 5 ] ~f:(fun s ->
+        Option.map (Bot_bridge.Seat_mapping.to_proto m s) ~f:(fun ps ->
+          sprintf "%d->%s" s (Quadrille_protocol.Seat.to_string ps)))
+    in
+    printf "%s: %s\n" label (String.concat ~sep:", " pairs)
+  in
+  show_map "seat4_initial" m4;
+  (* Change life totals dramatically: pinned opponents (5, 0, 1) must NOT reshuffle *)
+  let players_life_changed =
+    List.map players_6 ~f:(fun p ->
+      if p.seat = 2 || p.seat = 3
+      then { p with life = 99 }
+      else if p.seat = 5
+      then { p with life = 5 }
+      else p)
+  in
+  let m4_sticky =
+    Bot_bridge.Seat_mapping.create ~previous:m4 ~my_seat:4 ~players:players_life_changed ()
+  in
+  show_map "seat4_after_life_change" m4_sticky;
+  (* Eliminate seat 5 (life=0): only seat 5's slot (Seat_1) should refill with seat 2; seats 0 and 1 stay pinned *)
+  let players_seat5_dead =
+    List.map players_life_changed ~f:(fun p -> if p.seat = 5 then { p with life = 0 } else p)
+  in
+  let m4_after_ko =
+    Bot_bridge.Seat_mapping.create
+      ~previous:m4_sticky
+      ~my_seat:4
+      ~players:players_seat5_dead
+      ()
+  in
+  show_map "seat4_after_seat5_ko" m4_after_ko;
+  (* Unprojected seat 3 is active_player: Seat_view.active_seat must NOT equal for_seat! *)
+  let view_unproj : View.t =
+    { viewer = Viewer.Seat 4
+    ; turn_number = 4
+    ; active_player = 3
+    ; step = Step.First_main
+    ; priority = Some 3
+    ; passed_seats = []
+    ; can_reopen_priority = false
+    ; players = players_6
+    ; stack = []
+    ; arrows = []
+    ; library_view = None
+    ; castable_ids = []
+    ; alerts = []
+    }
+  in
+  let sv =
+    Bot_bridge.build_seat_view
+      ~game_id:(Quadrille_protocol.Ids.Game_id.of_int 1)
+      ~mapping:m4
+      ~my_seat:4
+      ~deck_name:"Seat4Deck"
+      ~summoning_sick_ids:Int.Set.empty
+      ~log:[]
+      view_unproj
+  in
+  printf
+    "unprojected_active: for_seat=%s active_seat=%s active_is_self=%b\n"
+    (Quadrille_protocol.Seat.to_string sv.for_seat)
+    (Quadrille_protocol.Seat.to_string sv.active_seat)
+    (Quadrille_protocol.Seat.equal sv.for_seat sv.active_seat);
+  (* Seat 1 in a 4-player pod keeps Seat_1 even after Seat 4 & Seat 5 join! *)
+  let players_4 = List.take players_6 4 in
+  let m1_4p = Bot_bridge.Seat_mapping.create ~my_seat:1 ~players:players_4 () in
+  let m1_6p =
+    Bot_bridge.Seat_mapping.create ~previous:m1_4p ~my_seat:1 ~players:players_6 ()
+  in
+  printf
+    "seat1_proto_stable: 4p=%s 6p=%s\n"
+    (Quadrille_protocol.Seat.to_string (Bot_bridge.Seat_mapping.my_proto_seat m1_4p))
+    (Quadrille_protocol.Seat.to_string (Bot_bridge.Seat_mapping.my_proto_seat m1_6p));
+  [%expect
+    {|
+    seat4_initial: 0->Seat_2, 1->Seat_3, 4->Seat_0, 5->Seat_1
+    seat4_after_life_change: 0->Seat_2, 1->Seat_3, 4->Seat_0, 5->Seat_1
+    seat4_after_seat5_ko: 0->Seat_2, 1->Seat_3, 2->Seat_1, 4->Seat_0
+    unprojected_active: for_seat=Seat_0 active_seat=Seat_1 active_is_self=false
+    seat1_proto_stable: 4p=Seat_1 6p=Seat_1
+    |}]
+;;
+
+let%expect_test "smart Auto_pass defaults (zero LLM calls on opponent turn) & 6-seat pod with bots in Seat 4 and Seat 5" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_bot_6seat_" "" in
+    let fixture_resolver names =
+      let resolved =
+        List.fold names ~init:String.Map.empty ~f:(fun m name ->
+          let lower = String.lowercase (String.strip name) in
+          let card =
+            match lower with
+            | "forest" ->
+              Card_ref.simple
+                ~type_line:"Basic Land — Forest"
+                ~oracle_text:"({T}: Add {G}.)"
+                ~is_land:true
+                ~is_permanent:true
+                "Forest"
+            | "aesi, tyrant of gyre strait" ->
+              Card_ref.simple
+                ~type_line:"Legendary Creature — Serpent"
+                ~mana_cost:"{4}{G}{U}"
+                ~oracle_text:""
+                ~power:"5"
+                ~toughness:"5"
+                ~cmc:6
+                ~is_land:false
+                ~is_permanent:true
+                "Aesi, Tyrant of Gyre Strait"
+            | "sol ring" ->
+              Card_ref.simple
+                ~type_line:"Artifact"
+                ~mana_cost:"{1}"
+                ~oracle_text:"{T}: Add {C}{C}."
+                ~cmc:1
+                ~is_land:false
+                ~is_permanent:true
+                "Sol Ring"
+            | "sky wolf" ->
+              Card_ref.simple
+                ~type_line:"Creature — Wolf"
+                ~mana_cost:"{G}"
+                ~oracle_text:"Flying, Haste"
+                ~power:"3"
+                ~toughness:"3"
+                ~cmc:1
+                ~is_land:false
+                ~is_permanent:true
+                "Sky Wolf"
+            | _ ->
+              Card_ref.simple
+                ~type_line:"Creature — Wolf"
+                ~mana_cost:"{G}"
+                ~oracle_text:"Haste"
+                ~power:"2"
+                ~toughness:"2"
+                ~cmc:1
+                ~is_land:false
+                ~is_permanent:true
+                name
+          in
+          Map.set m ~key:lower ~data:card)
+      in
+      return (resolved, [])
+    in
+    (* Unreachable Sparky port: if smart Auto_pass ever wrongly invokes the LLM on an
+       opponent's turn with no instant responses, status would flip to "fallback". *)
+    let unreachable_sparky =
+      Bot_seat.Sparky_config.default
+        ~host:"127.0.0.1"
+        ~port:1
+        ~model:"inkling-2-mini"
+        ~http_timeout:(Time_ns.Span.of_ms 200.0)
+        ~cooldown:(Time_ns.Span.of_sec 60.0)
+        ()
+    in
+    let%bind server =
+      Quadrille_table_server.start
+        ~port:0
+        ~static_dir:"/nonexistent_static"
+        ~data_dir
+        ~scryfall_resolver:fixture_resolver
+        ~sparky_config:unreachable_sparky
+        ~bot_think_delay:Time_ns.Span.zero
+        ()
+    in
+    Monitor.protect
+      ~finally:(fun () -> Quadrille_table_server.close server)
+      (fun () ->
+        let port = Quadrille_table_server.listening_port server in
+        let%bind _, ws =
+          Cohttp_async_websocket.Client.create
+            ~opcode:`Text
+            (Uri.of_string (sprintf "http://127.0.0.1:%d/ws" port))
+          >>| Or_error.ok_exn
+        in
+        let reader, writer = Websocket.pipes ws in
+        let send_client (msg : Protocol.Client_msg.t) =
+          Pipe.write_without_pushback writer (Protocol.encode_client_msg msg)
+        in
+        let latest_view : View.t option ref = ref None in
+        let latest_log : Visible_log_entry.t list ref = ref [] in
+        let latest_bots : Protocol.Bot_seat_info.t list ref = ref [] in
+        let wait_until ~pred =
+          let rec loop () =
+            if pred ()
+            then return ()
+            else (
+              match%bind Clock_ns.with_timeout (Time_ns.Span.of_sec 10.0) (Pipe.read reader) with
+              | `Timeout -> failwith "timed out waiting in 6-seat/auto-pass test"
+              | `Result `Eof -> failwith "unexpected EOF"
+              | `Result (`Ok raw) ->
+                let msg = Protocol.decode_server_msg raw |> Or_error.ok_exn in
+                (match msg with
+                 | Protocol.Server_msg.View { view; log; _ } ->
+                   latest_view := Some view;
+                   latest_log := log
+                 | Protocol.Server_msg.Bots { bots; _ } -> latest_bots := bots
+                 | _ -> ());
+                loop ())
+          in
+          loop ()
+        in
+        let seq = ref 1 in
+        let next_seq () =
+          let s = !seq in
+          incr seq;
+          s
+        in
+        (* 1. Alice creates a 6-seat room and imports a deck with Sol Ring *)
+        send_client
+          (Protocol.Client_msg.Hello
+             { room = "six-pod"
+             ; name = "Alice"
+             ; token = None
+             ; max_seats = Some 6
+             ; as_spectator = None
+             });
+        let%bind () = wait_until ~pred:(fun () -> Option.is_some !latest_view) in
+        send_client
+          (Protocol.Client_msg.Import_deck
+             { seq = next_seq ()
+             ; decklist_text = "Commander:\n1 Aesi, Tyrant of Gyre Strait\nDeck:\n10 Sol Ring\n"
+             ; shuffle_and_draw_opening = true
+             });
+        let%bind () =
+          wait_until ~pred:(fun () ->
+            Option.value_map !latest_view ~default:false ~f:(fun v ->
+              (List.nth_exn v.players 0).hand_count = 7))
+        in
+        (* 2. Seat 5 bots into Seats 1, 2, 3, 4, and 5!
+           Seat 1 uses Sparky_llm (unreachable port) to prove zero LLM calls on Alice's turn;
+           Seats 2..5 use Heuristic, specifically exercising Bots in Seat 4 and Seat 5. *)
+        (* 4. Keep deck compact (12 cards per bot) so 6-player room persistence in test stays fast;
+           make Seat 4 & Seat 5 creatures Flying 3/3 Haste so they always have favorable attacks! *)
+        let sorcery_deck =
+          "Commander:\n1 Aesi, Tyrant of Gyre Strait\nDeck:\n6 Forest\n6 Sky Wolf\n"
+        in
+        let add_bot ~name ~persona ~engine =
+          send_client
+            (Protocol.Client_msg.Add_bot
+               { seq = next_seq ()
+               ; name = Some name
+               ; persona
+               ; engine
+               ; deck = Protocol.Bot_deck_source.Custom_decklist { decklist_text = sorcery_deck }
+               ; spark_host = None
+               })
+        in
+        add_bot ~name:"SparkySeat1" ~persona:Protocol.Bot_persona.Control ~engine:Protocol.Bot_engine.Sparky_llm;
+        add_bot ~name:"BotSeat2" ~persona:Protocol.Bot_persona.Politician ~engine:Protocol.Bot_engine.Heuristic;
+        add_bot ~name:"BotSeat3" ~persona:Protocol.Bot_persona.Archenemy ~engine:Protocol.Bot_engine.Heuristic;
+        add_bot ~name:"BotSeat4" ~persona:Protocol.Bot_persona.Timmy ~engine:Protocol.Bot_engine.Heuristic;
+        add_bot ~name:"BotSeat5" ~persona:Protocol.Bot_persona.Archenemy ~engine:Protocol.Bot_engine.Heuristic;
+        (* Wait until all 6 seats are filled, loaded, and all 5 bots proactively armed Until_my_next_turn! *)
+        let%bind () =
+          wait_until ~pred:(fun () ->
+            List.length !latest_bots = 5
+            && Option.value_map !latest_view ~default:false ~f:(fun v ->
+              List.length v.players = 6
+              && List.for_all (List.tl_exn v.players) ~f:(fun p ->
+                p.hand_count = 7
+                && Auto_pass.equal p.auto_pass Auto_pass.Until_my_next_turn)))
+        in
+        printf "all_5_bots_proactively_autopass=true\n";
+        (* 3. On Turn 1, Alice casts Sol Ring onto the stack and passes priority.
+           All 5 bots wake briefly, see no instant-speed response, and IMMEDIATELY re-arm
+           Until_my_next_turn with ZERO LLM calls (SparkySeat1 never enters fallback!). *)
+        let sol_id =
+          (List.hd_exn (List.nth_exn (Option.value_exn !latest_view).players 0).hand).id
+        in
+        send_client
+          (Protocol.Client_msg.Command
+             { seq = next_seq (); command = Quadrille_table.Command.Cast { object_id = sol_id; targets = [] } });
+        send_client
+          (Protocol.Client_msg.Command
+             { seq = next_seq (); command = Quadrille_table.Command.Pass_priority });
+        let%bind () =
+          wait_until ~pred:(fun () ->
+            Option.value_map !latest_view ~default:false ~f:(fun v ->
+              v.turn_number = 1
+              && List.is_empty v.stack
+              && List.length (List.nth_exn v.players 0).battlefield = 1
+              && Option.equal Int.equal v.priority (Some 0)))
+        in
+        let sparky_never_called_on_opp_turn =
+          List.exists !latest_bots ~f:(fun b ->
+            b.seat = 1 && String.equal b.status "Ready (Sparky)")
+        in
+        printf
+          "alice_spell_resolved_without_llm_latency=%b\n"
+          sparky_never_called_on_opp_turn;
+        (* 4. Pause SparkySeat1, BotSeat2, BotSeat3? No — let all 5 bots take turns 2..6
+           all the way through Seat 4 (Turn 5) and Seat 5 (Turn 6) back to Alice (Turn 7)! *)
+        send_client
+          (Protocol.Client_msg.Command
+             { seq = next_seq (); command = Quadrille_table.Command.End_turn });
+        let last_alice_passed_ver = ref (-1) in
+        let rec drive_round () =
+          match !latest_view with
+          | Some v when v.turn_number >= 7 && v.active_player = 0 -> return ()
+          | _ ->
+            (match%bind Clock_ns.with_timeout (Time_ns.Span.of_sec 10.0) (Pipe.read reader) with
+             | `Timeout ->
+               let dbg =
+                 Option.value_map !latest_view ~default:"none" ~f:(fun v ->
+                   sprintf
+                     "turn=%d active=%d step=%s prio=%s stack=%d"
+                     v.turn_number
+                     v.active_player
+                     (Step.to_string v.step)
+                     (Option.value_map v.priority ~default:"none" ~f:Int.to_string)
+                     (List.length v.stack))
+               in
+               failwithf "timed out driving 6-seat round (%s)" dbg ()
+             | `Result `Eof -> failwith "unexpected EOF"
+             | `Result (`Ok raw) ->
+               let msg = Protocol.decode_server_msg raw |> Or_error.ok_exn in
+               (match msg with
+                | Protocol.Server_msg.View { version; view; log; _ } ->
+                  latest_view := Some view;
+                  latest_log := log;
+                  if view.turn_number >= 2
+                     && view.turn_number <= 6
+                     && Option.equal Int.equal view.priority (Some 0)
+                     && version > !last_alice_passed_ver
+                  then (
+                    last_alice_passed_ver := version;
+                    send_client
+                      (Protocol.Client_msg.Command
+                         { seq = next_seq (); command = Quadrille_table.Command.Pass_priority }))
+                | Protocol.Server_msg.Bots { bots; _ } -> latest_bots := bots
+                | _ -> ());
+               drive_round ())
+        in
+        let%bind () = drive_round () in
+        let v_t7 = Option.value_exn !latest_view in
+        let seat4 = List.nth_exn v_t7.players 4 in
+        let seat5 = List.nth_exn v_t7.players 5 in
+        let has_land (p : View.Player_view.t) =
+          List.exists p.battlefield ~f:(fun o ->
+            Option.value_map o.card ~default:false ~f:(fun c -> c.is_land))
+        in
+        let has_creature (p : View.Player_view.t) =
+          List.exists p.battlefield ~f:(fun o ->
+            Option.value_map o.card ~default:false ~f:(fun c ->
+              String.is_substring (String.lowercase c.type_line) ~substring:"creature"))
+        in
+        let seat4_attacked =
+          List.exists !latest_log ~f:(fun e ->
+            Log_kind.equal e.kind Log_kind.Chat
+            && Option.equal Int.equal e.actor (Some 4)
+            && String.is_substring e.text ~substring:"Attacking ")
+        in
+        let seat5_attacked =
+          List.exists !latest_log ~f:(fun e ->
+            Log_kind.equal e.kind Log_kind.Chat
+            && Option.equal Int.equal e.actor (Some 5)
+            && String.is_substring e.text ~substring:"Attacking ")
+        in
+        printf
+          "six_seat_round_complete: turn=%d active=%d seat4_ok=(%b,%b,%b) seat5_ok=(%b,%b,%b) seat4_ap=%s seat5_ap=%s\n"
+          v_t7.turn_number
+          v_t7.active_player
+          (has_land seat4)
+          (has_creature seat4)
+          seat4_attacked
+          (has_land seat5)
+          (has_creature seat5)
+          seat5_attacked
+          (Auto_pass.to_string seat4.auto_pass)
+          (Auto_pass.to_string seat5.auto_pass);
+        Pipe.close writer;
+        return ()));
+  [%expect
+    {|
+    all_5_bots_proactively_autopass=true
+    alice_spell_resolved_without_llm_latency=true
+    six_seat_round_complete: turn=7 active=0 seat4_ok=(true,true,true) seat5_ok=(true,true,true) seat4_ap=Until my next turn seat5_ap=Until my next turn
+    |}]
+;;

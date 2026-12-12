@@ -45,6 +45,7 @@ module Macro = struct
         }
     | Resolve_top
     | Pass_priority
+    | Set_auto_pass of { mode : Auto_pass.t }
     | Table_talk of { message : string }
   [@@deriving sexp, compare, equal]
 
@@ -59,6 +60,7 @@ module Macro = struct
     | Declare_attack { combat_summary; _ } -> combat_summary
     | Resolve_top -> "Resolve top of stack"
     | Pass_priority -> "Pass priority"
+    | Set_auto_pass { mode } -> sprintf "Auto-pass (%s)" (Auto_pass.to_string mode)
     | Table_talk { message } -> sprintf "Say: %s" message
   ;;
 end
@@ -329,6 +331,7 @@ let to_commands ~seat (macro : Macro.t) : Command.t list =
     atk_cmds @ chat_cmd
   | Resolve_top -> [ Command.Resolve_top_of_stack ]
   | Pass_priority -> [ Command.Pass_priority ]
+  | Set_auto_pass { mode } -> [ Command.Set_auto_pass { mode } ]
   | Table_talk { message } ->
     let clean = String.strip message in
     if String.is_empty clean then [] else [ Command.Chat { message = clean } ]
