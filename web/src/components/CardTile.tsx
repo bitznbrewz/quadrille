@@ -71,6 +71,7 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
   }) => {
     const uid = useId();
     const tileRef = useRef<HTMLDivElement | null>(null);
+    const visualRef = useRef<HTMLDivElement | null>(null);
     const hasMountedRef = useRef(false);
 
     const card = obj ? resolveCard(obj, catalog) : directCard ?? null;
@@ -87,10 +88,10 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
     const targetRot = (tapped ? 90 : 0) + (flipped ? 180 : 0);
     const targetScale = tapped ? 0.94 : 1;
 
-    // Spring-animated 90° tap / 180° flip (zero idle rAF when settled!)
+    // Spring-animated 90° tap / 180° flip on inner visual layer (keeps badges & P/T upright!)
     useEffect(() => {
       if (!enableSpringTap || !obj) return;
-      const el = tileRef.current;
+      const el = visualRef.current;
       if (!el) return;
       const key = `tile:${obj.id}:${uid}`;
       if (!hasMountedRef.current) {
@@ -105,7 +106,7 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
     useEffect(() => {
       if (!enableSpringTap || !obj) return;
       const key = `tile:${obj.id}:${uid}`;
-      const el = tileRef.current;
+      const el = visualRef.current;
       return () => {
         springEngine.detach(key, el);
       };
@@ -114,7 +115,8 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
     const effectiveStackCount = stackCount ?? obj?.stack_count ?? 1;
     const counterEntries = obj ? Object.entries(obj.counters) : [];
 
-    const classes = ['card-tile', getFrameToneClass(card)];
+    const classes = ['card-tile', faceDown ? 'tone-A' : getFrameToneClass(card)];
+    if (faceDown) classes.push('is-face-down');
     if (size === 'hand') classes.push('hand-size');
     if (size === 'compact') classes.push('compact');
     if (size === 'fill') classes.push('fill-size');
@@ -168,42 +170,52 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
         onPointerLeave={handlePointerLeave}
         title={faceDown && !card ? 'Face-down card' : face?.name ?? card?.name}
       >
-        {faceDown ? (
-          <div className="card-back">
-            <div className="card-back-emblem">Q</div>
-            {card && <div className="card-back-hint">{face?.name ?? card.name}</div>}
-          </div>
-        ) : imgUrl ? (
-          <img
-            src={imgUrl}
-            alt={face?.name ?? card?.name ?? 'Card'}
-            crossOrigin="anonymous"
-            decoding="async"
-            loading="lazy"
-            draggable={false}
-          />
-        ) : (
-          <div className={`card-text-frame ${card?.is_token ? 'token-frame' : ''}`}>
-            <div>
-              <div className="card-text-header">
-                <span className="card-text-name">{face?.name ?? card?.name ?? 'Card'}</span>
-                {face?.mana_cost && <span className="card-text-cost">{face.mana_cost}</span>}
-              </div>
-              <div className="card-text-type">{face?.type_line ?? card?.type_line}</div>
-              {face?.oracle_text && <div className="card-text-body">{face.oracle_text}</div>}
+        <div ref={visualRef} className="card-tile-visual">
+          {faceDown ? (
+            <div className="card-back">
+              <svg className="card-back-svg" viewBox="0 0 64 88" fill="none" aria-hidden="true">
+                <rect x="4" y="4" width="56" height="80" rx="4" stroke="#d4a64e" strokeWidth="1.2" strokeOpacity="0.65" />
+                <rect x="9" y="9" width="46" height="70" rx="2" stroke="#d4a64e" strokeWidth="0.8" strokeOpacity="0.35" />
+                <polygon points="32,20 48,44 32,68 16,44" stroke="#d4a64e" strokeWidth="1.3" fill="rgba(212,166,78,0.08)" />
+                <path d="M32 25L35.8 40.2L51 44L35.8 47.8L32 63L28.2 47.8L13 44L28.2 40.2Z" fill="#d4a64e" />
+                <circle cx="32" cy="44" r="3" fill="#141311" stroke="#4ec29b" strokeWidth="1.2" />
+              </svg>
+              {card && <div className="card-back-hint">{face?.name ?? card.name}</div>}
             </div>
-            {face?.power !== null &&
-            face?.power !== undefined &&
-            face?.toughness !== null &&
-            face?.toughness !== undefined ? (
-              <div className="card-text-pt">
-                {face.power}/{face.toughness}
+          ) : imgUrl ? (
+            <img
+              src={imgUrl}
+              alt={face?.name ?? card?.name ?? 'Card'}
+              crossOrigin="anonymous"
+              decoding="async"
+              loading="lazy"
+              draggable={false}
+            />
+          ) : (
+            <div className={`card-text-frame ${card?.is_token ? 'token-frame' : ''}`}>
+              <div>
+                <div className="card-text-header">
+                  <span className="card-text-name">{face?.name ?? card?.name ?? 'Card'}</span>
+                  {face?.mana_cost && <span className="card-text-cost">{face.mana_cost}</span>}
+                </div>
+                <div className="card-text-type">{face?.type_line ?? card?.type_line}</div>
+                {face?.oracle_text && <div className="card-text-body">{face.oracle_text}</div>}
               </div>
-            ) : face?.loyalty ? (
-              <div className="card-text-pt loyalty">L:{face.loyalty}</div>
-            ) : null}
-          </div>
-        )}
+              {face?.power !== null &&
+              face?.power !== undefined &&
+              face?.toughness !== null &&
+              face?.toughness !== undefined ? (
+                <div className="card-text-pt">
+                  {face.power}/{face.toughness}
+                </div>
+              ) : face?.loyalty ? (
+                <div className="card-text-pt loyalty">L:{face.loyalty}</div>
+              ) : null}
+            </div>
+          )}
+        </div>
+
+        {castableHint && <span className="card-cast-tab">CAST</span>}
 
         {obj && (
           <>
@@ -220,6 +232,8 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
               ))}
               {obj.note && <span className="card-badge note">{obj.note}</span>}
             </div>
+
+            {tapped && <span className="card-tap-badge">TAP</span>}
 
             {effectiveStackCount > 1 && (
               <button

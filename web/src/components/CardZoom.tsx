@@ -30,19 +30,19 @@ export const CardZoom: React.FC = () => {
         />
       ) : (
         <div className="card-zoom-fallback">
-          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+          <div className="card-zoom-title-row">
             <strong>{face.name}</strong>
-            <span>{face.mana_cost}</span>
+            <span className="card-zoom-cost">{face.mana_cost}</span>
           </div>
-          <div style={{ color: '#93c5fd', fontSize: 11, marginTop: 4 }}>{face.type_line}</div>
+          <div className="card-zoom-type" style={{ marginTop: 4 }}>{face.type_line}</div>
         </div>
       )}
       <div className="card-zoom-meta">
-        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, fontWeight: 700, color: '#fef3c7' }}>
+        <div className="card-zoom-title-row">
           <span>{face.name}</span>
-          <span style={{ color: '#93c5fd', flexShrink: 0 }}>{face.mana_cost}</span>
+          <span className="card-zoom-cost">{face.mana_cost}</span>
         </div>
-        <div style={{ color: '#94a3b8', fontSize: 11 }}>{face.type_line}</div>
+        <div className="card-zoom-type">{face.type_line}</div>
         {face.oracle_text && <div className="card-zoom-oracle">{face.oracle_text}</div>}
         <div className="card-zoom-stats">
           {face.power !== null && face.toughness !== null && (

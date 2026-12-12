@@ -13,6 +13,7 @@ import {
   viewerSeat,
 } from './protocol';
 import {
+  AtelierTheme,
   tableStore,
   useLogEntries,
   useTableUi,
@@ -67,6 +68,27 @@ function sanitizeRoomCode(raw: string): string {
 function tokenStorageKey(room: string): string {
   return `quadrille-table:token:${sanitizeRoomCode(room)}`;
 }
+
+const QuadrilleEmblem: React.FC<{ size?: number }> = ({ size = 16 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <rect x="3" y="3" width="18" height="18" rx="3" stroke="var(--sig-brass)" strokeWidth="1.4" opacity="0.55" />
+    <path d="M12 2.5L14.6 9.4L21.5 12L14.6 14.6L12 21.5L9.4 14.6L2.5 12L9.4 9.4L12 2.5Z" fill="var(--sig-brass)" />
+    <circle cx="12" cy="12" r="2.1" fill="var(--sig-celadon)" />
+  </svg>
+);
+
+const ThemeToggle: React.FC<{ theme: AtelierTheme }> = ({ theme }) => (
+  <button
+    type="button"
+    className="theme-switch"
+    onClick={() => tableStore.toggleTheme()}
+    title="Switch between Nocturnal Atelier and Archival Daylight Paper"
+    aria-label="Toggle Nocturnal Atelier or Archival Daylight Paper theme"
+  >
+    <span className={`theme-opt ${theme === 'nocturnal' ? 'is-selected' : ''}`}>Noct</span>
+    <span className={`theme-opt ${theme === 'paper' ? 'is-selected' : ''}`}>Paper</span>
+  </button>
+);
 
 const ChatLogPanel: React.FC<{
   mySeat: Seat | null;
@@ -150,6 +172,10 @@ export const App: React.FC = () => {
   const { viewer, view, version, canUndo, catalog } = useTableView();
   const ui = useTableUi();
   const sfxEnabled = useSyncExternalStore(sfx.subscribe, sfx.isEnabled);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = ui.theme;
+  }, [ui.theme]);
 
   const [maxSeats, setMaxSeats] = useState(4);
   const [botSeats, setBotSeats] = useState<BotSeatInfo[]>([]);
@@ -691,9 +717,12 @@ export const App: React.FC = () => {
             connectToRoom(roomInput, nameInput, maxSeatsInput, joinAsSpectator);
           }}
         >
-          <div className="lobby-brand-mark">
-            <span className="brand-orb" />
-            <span>QUADRILLE TABLE</span>
+          <div className="lobby-head-row">
+            <div className="lobby-brand-mark">
+              <QuadrilleEmblem size={18} />
+              <span>QUADRILLE TABLE</span>
+            </div>
+            <ThemeToggle theme={ui.theme} />
           </div>
           <h1>Commander Virtual Tabletop</h1>
           <p className="lobby-sub">
@@ -843,6 +872,7 @@ export const App: React.FC = () => {
       <header className="topbar">
         <div className="brand-pill">
           <span className={`status-dot ${connected ? 'connected' : 'disconnected'}`} />
+          <QuadrilleEmblem size={15} />
           <span>QUADRILLE</span>
         </div>
         <span className="room-badge">{joinedRoom}</span>
@@ -920,6 +950,7 @@ export const App: React.FC = () => {
               {viewer[0] === 'Spectator' ? 'Spectator' : `Seat ${viewer[1] + 1}`}
             </span>
           )}
+          <ThemeToggle theme={ui.theme} />
           <button
             className={sfxEnabled ? 'active-chip' : ''}
             onClick={() => sfx.toggle()}
@@ -977,12 +1008,10 @@ export const App: React.FC = () => {
 
       <div className="workspace">
         <div className="table-main">
-          {/* Atmospheric Option B playmat inlay */}
-          <div className="arena-vignette" aria-hidden="true" />
-          <div className="arena-medallion" aria-hidden="true" />
-
           {!view ? (
-            <div style={{ padding: 32, color: '#94a3b8' }}>Connecting to room {joinedRoom}…</div>
+            <div style={{ padding: 32, color: 'var(--ink-muted)' }}>
+              Connecting to room {joinedRoom}…
+            </div>
           ) : (
             <>
               {totalOpponentSlots > 0 && (

@@ -83,13 +83,13 @@ export const StressHud: React.FC<StressHudProps> = ({ totalObjects, onMassTap, o
     return () => clearInterval(id);
   }, [autoChaos, onMassTap]);
 
-  const fpsColor = stats.fps >= 55 ? '#6ee7b7' : stats.fps >= 38 ? '#fde68a' : '#fca5a5';
+  const fpsTone = stats.fps >= 55 ? 'good' : stats.fps >= 38 ? 'mid' : 'bad';
 
   return (
     <div className="stress-hud">
       <div className="stress-hud-metrics">
         <span className="stress-pill-badge">6P STRESS</span>
-        <span className="stress-fps" style={{ color: fpsColor }}>
+        <span className={`stress-fps ${fpsTone}`}>
           {stats.fps} FPS
         </span>
         <span className="stress-stat">p95: {stats.p95Ms.toFixed(1)}ms</span>

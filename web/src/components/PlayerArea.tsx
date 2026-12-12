@@ -6,6 +6,7 @@ import {
   Command,
   PlayerView,
   Seat,
+  VisibleObject,
   cmd,
   resolveCard,
 } from '../protocol';
@@ -21,7 +22,59 @@ import { sfx } from '../engine/sfx';
 import { BoardSurface } from './BoardSurface';
 import { ContextMenuTarget } from './ContextMenu';
 
-const SEAT_ACCENTS = ['#34d399', '#e8d6a8', '#38bdf8', '#c084fc', '#fb7185', '#fbbf24'];
+const SEAT_ACCENTS = ['#d4a64e', '#4ec29b', '#4f8de0', '#d64536', '#a884c8', '#c89b6e'];
+const CMDR_TICKS = Array.from({ length: 21 }, (_, i) => i);
+
+type BasicLandPip = 'W' | 'U' | 'B' | 'R' | 'G' | 'A';
+
+function basicLandPip(name: string): BasicLandPip {
+  const lower = name.toLowerCase();
+  if (lower.includes('plains')) return 'W';
+  if (lower.includes('island')) return 'U';
+  if (lower.includes('swamp')) return 'B';
+  if (lower.includes('mountain')) return 'R';
+  if (lower.includes('forest')) return 'G';
+  return 'A';
+}
+
+interface CollapsedLandGroup {
+  key: string;
+  name: string;
+  tapped: boolean;
+  count: number;
+  pip: BasicLandPip;
+  rep: VisibleObject;
+  repCard: CardRef;
+  memberIds: number[];
+}
+
+const CmdrDamageTrack: React.FC<{
+  maxDamage: number;
+  onClick: () => void;
+}> = ({ maxDamage, onClick }) => {
+  const clamped = Math.max(0, Math.min(21, maxDamage));
+  const isWarn = maxDamage >= 15;
+  return (
+    <button
+      type="button"
+      className={`cmdr-track-btn ${isWarn ? 'is-warn' : ''}`}
+      onClick={onClick}
+      title={`Commander damage (max ${maxDamage}/21) — click for details & player counters`}
+    >
+      <span className="cmdr-track-label">
+        CD <b>{maxDamage}</b>/21
+      </span>
+      <span className="cmdr-ticks-21" aria-hidden="true">
+        {CMDR_TICKS.map((idx) => (
+          <span
+            key={idx}
+            className={`cmdr-tick ${idx < clamped ? 'is-filled' : ''} ${idx >= 14 && idx < clamped ? 'is-danger' : ''}`}
+          />
+        ))}
+      </span>
+    </button>
+  );
+};
 
 export interface PlayerAreaProps {
   player: PlayerView;
@@ -95,6 +148,69 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
     const maxCmdrDmg = player.commander_damage.reduce((m, e) => Math.max(m, e.damage), 0);
     const counterEntries = Object.entries(player.counters);
     const accentColor = SEAT_ACCENTS[player.seat % SEAT_ACCENTS.length];
+    const seatNumberLabel = String(player.seat + 1).padStart(2, '0');
+
+    // Breakthrough 6P Opponent Land Strip: collapse basic opponent lands into single-line chips
+    // Gated on autoStackIdentical so Stress Mode's "Unstacked (All 240)" mounts all 240 DOM cards.
+    const { hiddenBasicLandIds, collapsedLandGroups } = useMemo(() => {
+      const hidden = new Set<number>();
+      const groups: CollapsedLandGroup[] = [];
+      if (isSelf || !ui.autoStackIdentical) {
+        return { hiddenBasicLandIds: hidden, collapsedLandGroups: groups };
+      }
+
+      const bfIds = new Set<number>();
+      const hostsWithKids = new Set<number>();
+      for (const o of player.battlefield) bfIds.add(o.id);
+      for (const o of player.battlefield) {
+        if (o.attached_to !== null && bfIds.has(o.attached_to)) {
+          hostsWithKids.add(o.attached_to);
+        }
+      }
+
+      const map = new Map<string, CollapsedLandGroup>();
+      for (const o of player.battlefield) {
+        const c = resolveCard(o, catalog);
+        if (!c) continue;
+        const tl = c.type_line.toLowerCase();
+        const isCollapsibleBasic =
+          c.is_land &&
+          tl.includes('basic') &&
+          !o.face_down &&
+          !o.is_commander &&
+          !o.does_not_untap &&
+          o.attached_to === null &&
+          !hostsWithKids.has(o.id) &&
+          o.note.trim().length === 0 &&
+          Object.keys(o.counters).length === 0;
+        if (!isCollapsibleBasic) continue;
+
+        hidden.add(o.id);
+        const key = `${c.name}::${o.tapped ? 'T' : 'U'}`;
+        const qty = o.stack_count ?? 1;
+        const existing = map.get(key);
+        if (existing) {
+          existing.count += qty;
+          existing.memberIds.push(o.id);
+        } else {
+          map.set(key, {
+            key,
+            name: c.name,
+            tapped: o.tapped,
+            count: qty,
+            pip: basicLandPip(c.name),
+            rep: o,
+            repCard: c,
+            memberIds: [o.id],
+          });
+        }
+      }
+
+      const list = Array.from(map.values()).sort(
+        (a, b) => a.name.localeCompare(b.name) || Number(a.tapped) - Number(b.tapped),
+      );
+      return { hiddenBasicLandIds: hidden, collapsedLandGroups: list };
+    }, [isSelf, ui.autoStackIdentical, player.battlefield, catalog]);
 
     const areaClasses = ['player-area'];
     if (isSelf) areaClasses.push('is-self');
@@ -127,10 +243,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
     };
 
     return (
-      <div
-        className={areaClasses.join(' ')}
-        style={{ ['--seat-accent' as string]: accentColor }}
-      >
+      <div className={areaClasses.join(' ')}>
         <div
           className={`player-header ${pendingPickMode === 'arrow' ? 'pick-target' : ''}`}
           data-arrow-anchor={`player:${player.seat}`}
@@ -139,7 +252,8 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
           }}
         >
           <div className="player-name">
-            <span className="seat-pip" style={{ background: accentColor, boxShadow: `0 0 8px ${accentColor}` }} />
+            <span className="seat-index">{seatNumberLabel}</span>
+            <span className="seat-pip" style={{ background: accentColor }} />
             <span className="player-name-text">{player.name}</span>
             {isSelf && <span className="tag self">You</span>}
             {botInfo && (
@@ -246,13 +360,20 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
           </div>
 
           <div className="player-counters" onClick={(e) => e.stopPropagation()}>
-            <button
-              className={`counter-chip ${maxCmdrDmg >= 15 ? 'warn-chip' : ''}`}
-              onClick={() => onOpenPlayerDetails(player.seat)}
-              title="Commander damage & player counters"
-            >
-              Cmdr{maxCmdrDmg > 0 ? `: ${maxCmdrDmg}` : ''}
-            </button>
+            {isSelf ? (
+              <CmdrDamageTrack
+                maxDamage={maxCmdrDmg}
+                onClick={() => onOpenPlayerDetails(player.seat)}
+              />
+            ) : (
+              <button
+                className={`counter-chip ${maxCmdrDmg >= 15 ? 'warn-chip' : ''}`}
+                onClick={() => onOpenPlayerDetails(player.seat)}
+                title="Commander damage & player counters"
+              >
+                CD{maxCmdrDmg > 0 ? ` ${maxCmdrDmg}` : ''}
+              </button>
+            )}
             {counterEntries.map(([k, v]) => (
               <button
                 key={k}
@@ -319,13 +440,14 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
             canAct={canAct}
             mySeat={mySeat}
             imageTier={isSelf ? 'normal' : 'small'}
+            hiddenBasicLandIds={hiddenBasicLandIds}
             pendingPickMode={pendingPickMode}
             onCommand={onCommand}
             onOpenContextMenu={onOpenContextMenu}
             onPickTargetObject={onPickTargetObject}
           />
 
-          <div className="zone-piles">
+          <div className={`zone-piles ${isSelf ? '' : 'is-opp-rail'}`}>
             <div
               className={`zone-pile ${drag?.activeDropZone === `library:${player.seat}` ? 'drop-hover' : ''}`}
               data-drop-zone={`library:${player.seat}`}
@@ -377,7 +499,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
             </div>
 
             <div
-              className={`zone-pile cmd-pile ${drag?.activeDropZone === `command:${player.seat}` ? 'drop-hover' : ''}`}
+              className={`zone-pile cmd-pile ${player.command.length > 0 ? 'has-cmd' : ''} ${drag?.activeDropZone === `command:${player.seat}` ? 'drop-hover' : ''}`}
               data-drop-zone={`command:${player.seat}`}
               onClick={() => onOpenPile(player.seat, 'command')}
             >
@@ -396,6 +518,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                     }
                   }}
                   onPointerEnter={(e) => {
+                    if (tableStore.getDrag()) return;
                     if (firstCmdrCard) {
                       tableStore.setHovered({
                         card: firstCmdrCard,
@@ -449,6 +572,52 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
           </div>
         </div>
 
+        {!isSelf && collapsedLandGroups.length > 0 && (
+          <div className="opp-land-strip">
+            {collapsedLandGroups.map((g) => (
+              <span
+                key={g.key}
+                className={`opp-land-chip ${g.tapped ? 'is-tapped' : ''}`}
+                data-arrow-anchor={g.memberIds.map((id) => `obj:${id}`).join(' ')}
+                title={`${g.name} ×${g.count}${g.tapped ? ' (tapped)' : ''} — click to Focus, right-click for actions`}
+                onPointerEnter={(e) => {
+                  if (tableStore.getDrag()) return;
+                  tableStore.setHovered({
+                    card: g.repCard,
+                    activeFace: g.rep.active_face,
+                    obj: g.rep,
+                    anchorX: e.clientX,
+                  });
+                }}
+                onPointerLeave={() => {
+                  const cur = tableStore.getHovered();
+                  if (cur && cur.obj?.id === g.rep.id) {
+                    tableStore.setHovered(null);
+                  }
+                }}
+                onClick={() => {
+                  if (pendingPickMode !== 'none') {
+                    onPickTargetObject(g.rep.id);
+                  } else {
+                    tableStore.setFocusedOpponent(player.seat);
+                  }
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onOpenContextMenu(e, { kind: 'object', obj: g.rep });
+                }}
+              >
+                <span className={`land-pip pip-${g.pip}`} />
+                <span>
+                  {g.name}
+                  {g.count > 1 ? ` ×${g.count}` : ''}
+                </span>
+              </span>
+            ))}
+          </div>
+        )}
+
         {!isSelf && player.revealed_hand_cards.length > 0 && (
           <div className="revealed-strip">
             <strong>Revealed:</strong>
@@ -456,9 +625,10 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
               <span
                 key={`${c.name}-${idx}`}
                 className="counter-chip"
-                onPointerEnter={(e) =>
-                  tableStore.setHovered({ card: c, activeFace: 0, anchorX: e.clientX })
-                }
+                onPointerEnter={(e) => {
+                  if (tableStore.getDrag()) return;
+                  tableStore.setHovered({ card: c, activeFace: 0, anchorX: e.clientX });
+                }}
                 onPointerLeave={() => tableStore.setHovered(null)}
               >
                 {c.name}

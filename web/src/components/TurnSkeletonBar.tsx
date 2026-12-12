@@ -36,9 +36,18 @@ function describeTarget(target: Target, view: TableView, catalog: ReadonlyMap<nu
   }
   const oid = target[1];
   for (const p of view.players) {
-    const found = p.battlefield.find((o) => o.id === oid);
+    const found =
+      p.battlefield.find((o) => o.id === oid) ??
+      p.graveyard.find((o) => o.id === oid) ??
+      p.exile.find((o) => o.id === oid) ??
+      p.command.find((o) => o.id === oid);
     if (found) {
       return resolveCard(found, catalog)?.name ?? `#${oid}`;
+    }
+  }
+  for (const st of view.stack) {
+    if (st.kind[0] === 'Card' && st.kind[1] === oid) {
+      return st.label;
     }
   }
   return `#${oid}`;
@@ -77,6 +86,16 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
       onCommand(cmd.setAutoPass(mode));
     };
 
+    const targetedObjectIds = new Set<number>();
+    for (const st of view.stack) {
+      for (const t of st.targets) {
+        if (t[0] === 'Object') targetedObjectIds.add(t[1]);
+      }
+    }
+    for (const arr of view.arrows) {
+      if (arr.target[0] === 'Object') targetedObjectIds.add(arr.target[1]);
+    }
+
     return (
       <div className="arena-mid-ribbon">
         <div className="center-bar">
@@ -95,38 +114,10 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
                 title={st.label}
                 onClick={() => onCommand(cmd.setStep([st.key]))}
               >
+                {currentStep === st.key && <span className="step-dot" />}
                 {st.short}
               </button>
             ))}
-          </div>
-
-          <div className={`priority-banner ${isMyPriority ? 'my-priority' : ''}`}>
-            <span className="priority-indicator">
-              {isMyPriority && <span className="priority-dot" />}
-              {priorityPlayer
-                ? isMyPriority
-                  ? 'YOUR PRIORITY'
-                  : `Prio: ${priorityPlayer.name}`
-                : 'No Priority'}
-            </span>
-            {canAct && (
-              <button
-                className={isMyPriority ? 'pass-cta' : ''}
-                onClick={() => onCommand(cmd.passPriority())}
-                title="Shortcut: Space"
-              >
-                Pass <span className="kbd-pill">Space</span>
-              </button>
-            )}
-            {canAct && (
-              <button
-                className="warn"
-                onClick={() => onCommand(cmd.reopenPriority())}
-                title="Reopen the priority round if someone passed too fast (Shortcut: H)"
-              >
-                Hold!
-              </button>
-            )}
           </div>
 
           {canAct && (
@@ -152,118 +143,156 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
           )}
         </div>
 
-        {/* Elevated Luminous Floating Stack Strip */}
-        <div
-          className={`stack-strip ${isStackDropActive ? 'drop-target-active' : ''} ${
-            view.stack.length > 0 ? 'has-items' : ''
-          }`}
-          data-drop-zone="stack"
-        >
-          <div className="stack-head-badge">
-            <span className="stack-head-title">STACK</span>
-            <span className="stack-head-count">{view.stack.length}</span>
+        {/* Co-Located Center Horizon: LIFO Stack + Priority Command Lockup */}
+        <div className="stack-priority-lockup">
+          <div
+            className={`stack-strip ${isStackDropActive ? 'drop-target-active' : ''} ${
+              view.stack.length > 0 ? 'has-items' : ''
+            }`}
+            data-drop-zone="stack"
+          >
+            <div className="stack-head-badge">
+              <span className="stack-head-title">STACK</span>
+              <span className="stack-head-count">{view.stack.length}</span>
+            </div>
+
+            {canAct && (
+              <button className="stack-pill-btn" onClick={onOpenStackModal}>
+                + Trigger
+              </button>
+            )}
+
+            {view.stack.length === 0 ? (
+              <span className="stack-empty-msg">
+                {isStackDropActive
+                  ? 'Release now to cast onto the Stack!'
+                  : 'Empty — drag any spell upward from hand or right-click to cast'}
+              </span>
+            ) : (
+              <div className="stack-items-scroll">
+                {view.stack.map((item, idx) => {
+                  const ctrl = view.players.find((p) => p.seat === item.controller);
+                  const isTop = idx === 0;
+                  const card = resolveCard(item, catalog);
+                  const face = card ? activeFace(card, 0) : null;
+                  const thumbUrl = faceImageUrl(face, 'small');
+                  const isAbility = item.kind[0] === 'Placeholder';
+                  const isTargeted =
+                    item.kind[0] === 'Card' && targetedObjectIds.has(item.kind[1]);
+
+                  return (
+                    <div
+                      key={item.id}
+                      className={`stack-pill ${isTop ? 'top-of-stack' : ''} ${
+                        isTargeted ? 'is-targeted' : ''
+                      } ${isAbility ? 'is-ability' : ''}`}
+                      data-arrow-anchor={`stack:${item.id}`}
+                      onPointerEnter={(e) => {
+                        if (tableStore.getDrag()) return;
+                        if (card) {
+                          tableStore.setHovered({ card, activeFace: 0, anchorX: e.clientX });
+                        }
+                      }}
+                      onPointerLeave={() => tableStore.setHovered(null)}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        onOpenContextMenu(e, { kind: 'stack_item', item });
+                      }}
+                    >
+                      <span className="stack-rank-dot">
+                        {isTop ? 'TOP' : `#${view.stack.length - idx}`}
+                      </span>
+
+                      {thumbUrl ? (
+                        <img
+                          className="stack-thumb"
+                          src={thumbUrl}
+                          alt={item.label}
+                          crossOrigin="anonymous"
+                          decoding="async"
+                          draggable={false}
+                        />
+                      ) : (
+                        <span className="stack-thumb-glyph">{isAbility ? '✦' : '❖'}</span>
+                      )}
+
+                      <div className="stack-pill-info">
+                        <span className="stack-pill-name">{item.label}</span>
+                        <span className="stack-pill-sub">
+                          {ctrl?.name ?? `Seat ${item.controller + 1}`}
+                          {item.targets.length > 0 && (
+                            <span className="stack-target-badge">
+                              {' '}
+                              → {item.targets.map((t) => describeTarget(t, view, catalog)).join(', ')}
+                            </span>
+                          )}
+                        </span>
+                      </div>
+
+                      {isTargeted && <span className="stack-targeted-tag">TARGETED</span>}
+
+                      {canAct && (
+                        <div className="stack-pill-controls">
+                          {isTop && (
+                            <button
+                              className="stack-pill-btn resolve"
+                              title="Resolve top of stack"
+                              onClick={() => onCommand(cmd.resolveTopOfStack())}
+                            >
+                              Resolve
+                            </button>
+                          )}
+                          <button
+                            className="stack-pill-btn"
+                            title="Draw target arrow from this stack item"
+                            onClick={() => onStartArrow(['Stack_item', item.id], item.label)}
+                          >
+                            →
+                          </button>
+                          <button
+                            className="stack-pill-btn counter"
+                            title="Counter this stack item"
+                            onClick={() => onCommand(cmd.counterStackItem(item.id))}
+                          >
+                            {isTop ? 'Counter' : '✕'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
-          {canAct && (
-            <button className="stack-pill-btn" onClick={onOpenStackModal}>
-              + Trigger
-            </button>
-          )}
-
-          {view.stack.length > 0 && canAct && (
-            <button
-              className="stack-pill-btn primary"
-              onClick={() => onCommand(cmd.resolveTopOfStack())}
-            >
-              Resolve Top
-            </button>
-          )}
-
-          {view.stack.length === 0 ? (
-            <span className="stack-empty-msg">
-              {isStackDropActive
-                ? 'Release now to cast onto the Stack!'
-                : 'Empty — drag any spell upward from hand or right-click to cast'}
+          <div className={`priority-dock ${isMyPriority ? 'my-priority' : ''}`}>
+            <span className="priority-indicator">
+              {isMyPriority && <span className="priority-dot" />}
+              {priorityPlayer
+                ? isMyPriority
+                  ? 'YOUR PRIORITY'
+                  : `Prio: ${priorityPlayer.name}`
+                : 'No Priority'}
             </span>
-          ) : (
-            <div className="stack-items-scroll">
-              {view.stack.map((item, idx) => {
-                const ctrl = view.players.find((p) => p.seat === item.controller);
-                const isTop = idx === 0;
-                const card = resolveCard(item, catalog);
-                const face = card ? activeFace(card, 0) : null;
-                const thumbUrl = faceImageUrl(face, 'small');
-                const isAbility = item.kind[0] === 'Placeholder';
-
-                return (
-                  <div
-                    key={item.id}
-                    className={`stack-pill ${isTop ? 'top-of-stack' : ''} ${isAbility ? 'is-ability' : ''}`}
-                    data-arrow-anchor={`stack:${item.id}`}
-                    onPointerEnter={(e) => {
-                      if (card) {
-                        tableStore.setHovered({ card, activeFace: 0, anchorX: e.clientX });
-                      }
-                    }}
-                    onPointerLeave={() => tableStore.setHovered(null)}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      onOpenContextMenu(e, { kind: 'stack_item', item });
-                    }}
-                  >
-                    <span className="stack-rank-dot">
-                      {isTop ? 'TOP' : view.stack.length - idx}
-                    </span>
-
-                    {thumbUrl ? (
-                      <img
-                        className="stack-thumb"
-                        src={thumbUrl}
-                        alt={item.label}
-                        crossOrigin="anonymous"
-                        decoding="async"
-                        draggable={false}
-                      />
-                    ) : (
-                      <span className="stack-thumb-glyph">{isAbility ? '✦' : '❖'}</span>
-                    )}
-
-                    <div className="stack-pill-info">
-                      <span className="stack-pill-name">{item.label}</span>
-                      <span className="stack-pill-sub">
-                        {ctrl?.name ?? `Seat ${item.controller + 1}`}
-                        {item.targets.length > 0 && (
-                          <span className="stack-target-badge">
-                            {' '}
-                            → {item.targets.map((t) => describeTarget(t, view, catalog)).join(', ')}
-                          </span>
-                        )}
-                      </span>
-                    </div>
-
-                    {canAct && (
-                      <div className="stack-pill-controls">
-                        <button
-                          className="stack-pill-btn"
-                          title="Draw target arrow from this stack item"
-                          onClick={() => onStartArrow(['Stack_item', item.id], item.label)}
-                        >
-                          →
-                        </button>
-                        <button
-                          className="stack-pill-btn danger"
-                          title="Counter this stack item"
-                          onClick={() => onCommand(cmd.counterStackItem(item.id))}
-                        >
-                          ✕
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
+            {canAct && (
+              <div className="priority-actions">
+                <button
+                  className={`pass-btn ${isMyPriority ? 'pass-cta' : ''}`}
+                  onClick={() => onCommand(cmd.passPriority())}
+                  title="Shortcut: Space"
+                >
+                  Pass <span className="kbd-pill">Space</span>
+                </button>
+                <button
+                  className="btn-hold"
+                  onClick={() => onCommand(cmd.reopenPriority())}
+                  title="Reopen the priority round if someone passed too fast (Shortcut: H)"
+                >
+                  Hold!
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
     );
