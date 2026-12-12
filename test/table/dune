@@ -1,0 +1,10 @@
+(library
+ (name quadrille_table_test)
+ (inline_tests)
+ (libraries
+  core
+  expect_test_helpers_core
+  quadrille_table
+  yojson)
+ (preprocess
+  (pps ppx_jane)))
