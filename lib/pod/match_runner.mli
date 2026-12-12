@@ -27,7 +27,11 @@ module Batch_summary : sig
     ; avg_turns : float
     ; avg_compression_ratio : float
     ; avg_decisions_per_game : float
+    ; avg_planned_steps_per_game : float
     ; avg_utterances_per_game : float
+    ; total_deals_agreed : int
+    ; total_deals_honored : int
+    ; total_deals_broken : int
     }
   [@@deriving sexp, yojson]
 

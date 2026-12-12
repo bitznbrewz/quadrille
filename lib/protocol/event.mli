@@ -25,6 +25,7 @@ module Decision_source : sig
   type t =
     | Llm
     | Heuristic
+    | Planned_batch
     | Fallback_after_error of string
     | Timeout_fallback
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
@@ -123,6 +124,12 @@ module Payload : sig
     | Talk_spoken of
         { utterance : Table_talk.Public_utterance.t
         ; private_plan_audit : string option
+        }
+    | Deal_agreed of { deal : Table_talk.Deal_entry.t }
+    | Deal_status_changed of
+        { deal : Table_talk.Deal_entry.t
+        ; culprit : Seat.t option
+        ; reason : string
         }
     | Player_eliminated of
         { seat : Seat.t

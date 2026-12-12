@@ -28,21 +28,30 @@ module Batch_summary = struct
     ; avg_turns : float
     ; avg_compression_ratio : float
     ; avg_decisions_per_game : float
+    ; avg_planned_steps_per_game : float
     ; avg_utterances_per_game : float
+    ; total_deals_agreed : int
+    ; total_deals_honored : int
+    ; total_deals_broken : int
     }
   [@@deriving sexp, yojson]
 
   let to_pretty_string t =
     let buf = Buffer.create 512 in
     let add fmt = ksprintf (Buffer.add_string buf) fmt in
+    let games_per_sec =
+      if Float.(t.total_wall_clock_ms > 0.0)
+      then Float.of_int t.games_played /. (t.total_wall_clock_ms /. 1000.0)
+      else 0.0
+    in
+    let games_per_hr = games_per_sec *. 3600.0 in
     add
-      "=== COMMANDER POD BATCH SUMMARY (%d games%s in %.1f ms | %.1f games/sec) ===\n"
+      "=== COMMANDER POD BATCH SUMMARY (%d games%s in %.1f ms | %.2f games/sec | %.1f games/hr) ===\n"
       t.games_played
       (if t.failed_games > 0 then sprintf ", %d failed" t.failed_games else "")
       t.total_wall_clock_ms
-      (if Float.(t.total_wall_clock_ms > 0.0)
-       then Float.of_int t.games_played /. (t.total_wall_clock_ms /. 1000.0)
-       else 0.0);
+      games_per_sec
+      games_per_hr;
     add "Wins by Deck:\n";
     List.iter t.wins_by_deck ~f:(fun (name, wins) ->
       let pct =
@@ -62,14 +71,29 @@ module Batch_summary = struct
     add "Draws (turn limit / loop): %d\n" t.draws;
     add
       "Averages: %.2f turns/game | %.1f%% Tier-0 priority auto-pass compression | %.1f \
-       agent decisions/game | %.1f talk utterances/game\n"
+       agent decisions/game (%.1f batched from turn plans) | %.1f talk utterances/game\n"
       t.avg_turns
       (t.avg_compression_ratio *. 100.0)
       t.avg_decisions_per_game
+      t.avg_planned_steps_per_game
       t.avg_utterances_per_game;
+    add
+      "Deals: %d agreed (honored=%d, broken=%d)\n"
+      t.total_deals_agreed
+      t.total_deals_honored
+      t.total_deals_broken;
     Buffer.contents buf
   ;;
 end
+
+type active_turn_plan =
+  { seat : Seat.t
+  ; turn : int
+  ; phase : Phase.t
+  ; mutable remaining_steps : Action.Turn_plan_step.t list
+  ; mutable awaiting_own_spell : Ids.Card_instance_id.t option
+  ; mutable last_event_count : int
+  }
 
 let safe_fallback_action (prompt : Action.Prompt_kind.t) : Action.t =
   match prompt with
@@ -86,6 +110,36 @@ let prompt_choice_count (prompt : Action.Prompt_kind.t) =
   | Declare_attackers { eligible_attackers; _ } -> List.length eligible_attackers
   | Declare_blockers { eligible_blockers; _ } -> List.length eligible_blockers
   | Choose_options { options; _ } -> List.length options
+;;
+
+let action_is_pass ~(prompt : Action.Prompt_kind.t) (action : Action.t) =
+  match prompt, action with
+  | Priority _, Pass _ -> true
+  | Priority choices, Choose_legal_index { index; _ } ->
+    (match List.nth choices index with
+     | Some Action.Legal_choice.Pass -> true
+     | _ -> false)
+  | _ -> false
+;;
+
+let cast_card_id_of_action ~(prompt : Action.Prompt_kind.t) (action : Action.t) =
+  match prompt, action with
+  | Priority choices, Choose_legal_index { index; _ } ->
+    (match List.nth choices index with
+     | Some (Action.Legal_choice.Cast_spell { card_id; _ }) -> Some card_id
+     | _ -> None)
+  | _ -> None
+;;
+
+let event_interrupts_plan ~(plan_seat : Seat.t) (ev : Event.t) =
+  match ev.payload with
+  | Spell_cast { seat; _ } -> not (Seat.equal seat plan_seat)
+  | Stack_countered _ -> true
+  | Permanent_destroyed { owner; _ } -> Seat.equal owner plan_seat
+  | Player_eliminated _ -> true
+  | Talk_spoken { utterance; _ } -> not (Seat.equal utterance.speaker plan_seat)
+  | Phase_changed _ | Turn_started _ -> true
+  | _ -> false
 ;;
 
 let rotate_alist ~offset alist =
@@ -131,6 +185,8 @@ module Make (E : Engine_intf.S) = struct
           let next_decision_id = ref (Ids.Decision_id.of_int 1) in
           let next_talk_id = ref (Ids.Talk_window_id.of_int 1) in
           let last_logged_ev = ref 0 in
+          let active_plan : active_turn_plan option ref = ref None in
+          let table_deal_ledger = ref (Table_talk.Social_ledger.empty ~self:Seat_0) in
           let flush_live_log () =
             if live_log
             then (
@@ -142,51 +198,473 @@ module Make (E : Engine_intf.S) = struct
                   (Event.to_transcript_line ~reveal_private:true ev)
                   ~f:(fun line -> printf "%s\n%!" line)))
           in
+          let reconcile_table_deals () =
+            if not (List.is_empty !table_deal_ledger.active_deals)
+            then (
+              let view = E.project_for_seat engine Seat_0 in
+              let updated, changes =
+                Table_talk.Social_ledger.reconcile_with_public_log
+                  !table_deal_ledger
+                  ~self:Seat_0
+                  ~current_turn:view.turn
+                  ~recent_public_log:view.recent_public_log
+              in
+              table_deal_ledger := updated;
+              List.iter changes ~f:(fun (deal, culprit, reason) ->
+                E.record_audit_event
+                  engine
+                  (Deal_status_changed { deal; culprit; reason })))
+          in
+          let broadcast_deal (deal : Table_talk.Deal_entry.t) =
+            let already_active =
+              List.exists !table_deal_ledger.active_deals ~f:(fun d ->
+                Table_talk.Deal_status.equal d.status Active
+                && Table_talk.Deal_kind.equal d.kind deal.kind
+                && ((Seat.equal d.proposer deal.proposer
+                     && Seat.equal d.counterparty deal.counterparty)
+                    || (Seat.equal d.proposer deal.counterparty
+                        && Seat.equal d.counterparty deal.proposer)))
+            in
+            if not already_active
+            then (
+              table_deal_ledger
+              := Table_talk.Social_ledger.record_deal !table_deal_ledger deal;
+              E.record_audit_event engine (Deal_agreed { deal });
+              List.iter Seat.all ~f:(fun s ->
+                let (agent : Seat_agent.t) = Map.find_exn agent_map s in
+                agent.on_deal_agreed ~deal))
+          in
+          let is_seat_alive view seat =
+            List.exists view.View.Seat_view.players ~f:(fun p ->
+              Seat.equal p.seat seat && p.alive)
+          in
           let ask_one_speaker trigger seat =
             let (agent : Seat_agent.t) = Map.find_exn agent_map seat in
             let window_id = !next_talk_id in
             next_talk_id := Ids.Talk_window_id.succ window_id;
             let view = E.project_for_seat engine seat in
-            match%map
-              Clock_ns.with_timeout
-                decision_timeout
-                (agent.speak ~window_id ~trigger ~view ~max_chars:180)
-            with
-            | `Result s -> s
-            | `Timeout -> Table_talk.Submission.Silent
+            let%map res =
+              match%map
+                Clock_ns.with_timeout
+                  decision_timeout
+                  (agent.speak ~window_id ~trigger ~view ~max_chars:180)
+              with
+              | `Result s -> s
+              | `Timeout -> Seat_agent.Speak_result.silent
+            in
+            view, res
+          in
+          let record_speaker_and_intent seat trigger (view : View.Seat_view.t) (res : Seat_agent.Speak_result.t) =
+            let sanitized = Table_talk.Submission.sanitize ~max_chars:180 res.submission in
+            let is_echo =
+              match sanitized with
+              | Silent -> false
+              | Speak { text; _ } ->
+                Table_talk.Submission.is_echo ~recent:view.recent_talk ~candidate:text
+            in
+            E.record_speech engine seat trigger sanitized;
+            match sanitized with
+            | Silent -> None
+            | Speak _ when is_echo -> None
+            | Speak { text; _ } ->
+              let intent =
+                match res.intent with
+                | Some i -> i
+                | None -> Table_talk.Deal_intent.infer_from_text ~speaker:seat ~trigger ~text
+              in
+              Some (text, intent)
+          in
+          let make_deal_entry ~proposer ~counterparty ~kind ~summary ~duration_turns ~turn =
+            let dur = Int.clamp_exn duration_turns ~min:1 ~max:3 in
+            ({ Table_talk.Deal_entry.proposer
+             ; counterparty
+             ; kind
+             ; summary
+             ; turn_made = turn
+             ; expires_turn = turn + dur
+             ; status = Active
+             }
+             : Table_talk.Deal_entry.t)
+          in
+          let run_targeted_bargain
+                ~proposer
+                ~target
+                ~kind
+                ~summary
+                ~duration_turns
+                ~offer_text
+                ~turn
+            =
+            let check_view = E.project_for_seat engine proposer in
+            if Seat.equal proposer target || not (is_seat_alive check_view target)
+            then return ()
+            else (
+              let reply_trigger =
+                Table_talk.Trigger.Deal_reply { proposer; offer_text; allow_counter = true }
+              in
+              let%bind r_view, r_res = ask_one_speaker reply_trigger target in
+              match record_speaker_and_intent target reply_trigger r_view r_res with
+              | Some (_, Accept _) ->
+                let deal =
+                  make_deal_entry
+                    ~proposer
+                    ~counterparty:target
+                    ~kind
+                    ~summary
+                    ~duration_turns
+                    ~turn
+                in
+                broadcast_deal deal;
+                return ()
+              | Some
+                  ( counter_text
+                  , ( Counteroffer
+                        { kind = c_kind
+                        ; summary = c_summary
+                        ; duration_turns = c_dur
+                        ; _
+                        }
+                    | Propose
+                        { kind = c_kind
+                        ; summary = c_summary
+                        ; duration_turns = c_dur
+                        ; _
+                        } ) ) ->
+                (* One closing round: proposer may accept or decline the counteroffer. *)
+                let close_trigger =
+                  Table_talk.Trigger.Deal_reply
+                    { proposer = target; offer_text = counter_text; allow_counter = false }
+                in
+                let%bind p_view, p_res = ask_one_speaker close_trigger proposer in
+                (match record_speaker_and_intent proposer close_trigger p_view p_res with
+                 | Some (_, Accept _) ->
+                   let deal =
+                     make_deal_entry
+                       ~proposer:target
+                       ~counterparty:proposer
+                       ~kind:c_kind
+                       ~summary:c_summary
+                       ~duration_turns:c_dur
+                       ~turn
+                   in
+                   broadcast_deal deal;
+                   return ()
+                 | _ -> return ())
+              | _ -> return ())
+          in
+          let record_decision_audit
+                ~seat
+                ~decision_id
+                ~tier_label
+                ~prompt
+                ~action
+                ~(meta : Seat_agent.Decision_meta.t)
+            =
+            E.record_audit_event
+              engine
+              (Decision_recorded
+                 { seat
+                 ; decision_id
+                 ; tier_label
+                 ; num_choices = prompt_choice_count prompt
+                 ; action_summary = Sexp.to_string (Action.sexp_of_t action)
+                 ; source = meta.source
+                 ; finish_reason = meta.finish_reason
+                 ; latency_ms = meta.latency_ms
+                 ; prompt_tokens = meta.prompt_tokens
+                 ; cached_tokens = meta.cached_tokens
+                 ; completion_tokens = meta.completion_tokens
+                 ; reasoning_tokens = meta.reasoning_tokens
+                 })
+          in
+          let try_execute_planned_step ~seat ~tier_label ~(view : View.Seat_view.t) ~(prompt : Action.Prompt_kind.t) =
+            match !active_plan, prompt with
+            | None, _ -> `Fallback_to_agent
+            | Some plan, Priority choices ->
+              let all_events = E.events engine in
+              let new_events = List.drop all_events plan.last_event_count in
+              let interrupted =
+                (not (Seat.equal seat plan.seat))
+                || view.turn <> plan.turn
+                || (not (Phase.equal view.phase plan.phase))
+                || List.exists new_events ~f:(event_interrupts_plan ~plan_seat:plan.seat)
+              in
+              if interrupted
+              then (
+                if Seat.equal seat plan.seat then active_plan := None;
+                `Fallback_to_agent)
+              else if not (List.is_empty view.stack)
+              then (
+                (* If the stack holds ONLY our own just-cast planned spell, pass priority so
+                   it resolves cleanly without burning an LLM call. *)
+                match view.stack, plan.awaiting_own_spell with
+                | [ top ], Some cid
+                  when Seat.equal top.controller plan.seat
+                       && Ids.Card_instance_id.equal top.source_card_id cid ->
+                  let pass_action = Action.Pass { standing_yield = None } in
+                  let decision_id = !next_decision_id in
+                  next_decision_id := Ids.Decision_id.succ decision_id;
+                  (match E.apply_action engine seat pass_action with
+                   | Ok () ->
+                     record_decision_audit
+                       ~seat
+                       ~decision_id
+                       ~tier_label
+                       ~prompt
+                       ~action:pass_action
+                       ~meta:(Seat_agent.Decision_meta.planned_batch ());
+                     plan.last_event_count <- List.length (E.events engine);
+                     `Executed
+                   | Error _ ->
+                     active_plan := None;
+                     `Fallback_to_agent)
+                | _ ->
+                  active_plan := None;
+                  `Fallback_to_agent)
+              else (
+                plan.awaiting_own_spell <- None;
+                match plan.remaining_steps with
+                | [] ->
+                  active_plan := None;
+                  `Fallback_to_agent
+                | step :: rest ->
+                  (match Action.Turn_plan_step.resolve_in_choices step choices with
+                   | None ->
+                     active_plan := None;
+                     `Fallback_to_agent
+                   | Some action ->
+                     let decision_id = !next_decision_id in
+                     next_decision_id := Ids.Decision_id.succ decision_id;
+                     (match E.apply_action engine seat action with
+                      | Ok () ->
+                        record_decision_audit
+                          ~seat
+                          ~decision_id
+                          ~tier_label
+                          ~prompt
+                          ~action
+                          ~meta:(Seat_agent.Decision_meta.planned_batch ());
+                        if action_is_pass ~prompt action || List.is_empty rest
+                        then active_plan := None
+                        else (
+                          plan.remaining_steps <- rest;
+                          plan.awaiting_own_spell <- cast_card_id_of_action ~prompt action;
+                          plan.last_event_count <- List.length (E.events engine));
+                        `Executed
+                      | Error _ ->
+                        active_plan := None;
+                        `Fallback_to_agent)))
+            | Some plan, _ ->
+              if Seat.equal seat plan.seat then active_plan := None;
+              `Fallback_to_agent
           in
           let rec loop () =
+            reconcile_table_deals ();
             flush_live_log ();
             match E.advance engine with
             | Finished outcome ->
+              reconcile_table_deals ();
               flush_live_log ();
               return outcome
             | Needs_talk { trigger; seats_to_ask } ->
-              (* Sequential offer -> parallel reply so deals can be proposed AND accepted. *)
+              (* Sequential Offer -> Reply bargaining (bounded to <= 1 counteroffer round) *)
               let%bind () =
                 match seats_to_ask with
                 | [] -> return ()
                 | [ only_seat ] ->
-                  let%map sub = ask_one_speaker trigger only_seat in
-                  E.record_speech engine only_seat trigger sub
+                  let%bind view, res = ask_one_speaker trigger only_seat in
+                  (match record_speaker_and_intent only_seat trigger view res with
+                   | Some
+                       ( offer_text
+                       , Propose { to_seat = Some target; kind; summary; duration_turns } )
+                     ->
+                     run_targeted_bargain
+                       ~proposer:only_seat
+                       ~target
+                       ~kind
+                       ~summary
+                       ~duration_turns
+                       ~offer_text
+                       ~turn:view.turn
+                   | _ -> return ())
                 | proposer :: responders ->
-                  let%bind offer = ask_one_speaker trigger proposer in
-                  E.record_speech engine proposer trigger offer;
-                  let should_query_responders =
-                    match trigger, offer with
-                    | Attack_bargaining _, Silent -> false
-                    | _ -> true
-                  in
-                  if not should_query_responders
-                  then return ()
-                  else (
-                    let%map replies =
-                      Deferred.List.map ~how:`Parallel responders ~f:(fun seat ->
-                        let%map sub = ask_one_speaker trigger seat in
-                        seat, sub)
-                    in
-                    List.iter replies ~f:(fun (seat, sub) ->
-                      E.record_speech engine seat trigger sub))
+                  let%bind p_view, p_res = ask_one_speaker trigger proposer in
+                  let p_outcome = record_speaker_and_intent proposer trigger p_view p_res in
+                  (match p_outcome with
+                   | Some
+                       ( offer_text
+                       , Propose { to_seat = Some target; kind; summary; duration_turns } )
+                     when List.mem responders target ~equal:Seat.equal ->
+                     (* Focused sequential 1-on-1 deal negotiation with the target seat *)
+                     run_targeted_bargain
+                       ~proposer
+                       ~target
+                       ~kind
+                       ~summary
+                       ~duration_turns
+                       ~offer_text
+                       ~turn:p_view.turn
+                   | Some
+                       ( offer_text
+                       , Propose { to_seat = None; kind; summary; duration_turns } ) ->
+                     (* Open table pitch: query responders in parallel with Deal_reply *)
+                     let reply_trigger =
+                       Table_talk.Trigger.Deal_reply
+                         { proposer; offer_text; allow_counter = true }
+                     in
+                     let%bind replies =
+                       Deferred.List.map ~how:`Parallel responders ~f:(fun seat ->
+                         let%map v, r = ask_one_speaker reply_trigger seat in
+                         seat, v, r)
+                     in
+                     let parsed_replies =
+                       List.map replies ~f:(fun (seat, v, r) ->
+                         seat, record_speaker_and_intent seat reply_trigger v r)
+                     in
+                     let accepted =
+                       List.find_map parsed_replies ~f:(fun (seat, opt) ->
+                         match opt with
+                         | Some (_, Accept _) -> Some seat
+                         | _ -> None)
+                     in
+                     (match accepted with
+                      | Some counterparty ->
+                        let deal =
+                          make_deal_entry
+                            ~proposer
+                            ~counterparty
+                            ~kind
+                            ~summary
+                            ~duration_turns
+                            ~turn:p_view.turn
+                        in
+                        broadcast_deal deal;
+                        return ()
+                      | None ->
+                        let counter =
+                          List.find_map parsed_replies ~f:(fun (seat, opt) ->
+                            match opt with
+                            | Some
+                                ( c_text
+                                , Counteroffer
+                                    { kind = ck
+                                    ; summary = cs
+                                    ; duration_turns = cd
+                                    ; _
+                                    } ) -> Some (seat, c_text, ck, cs, cd)
+                            | _ -> None)
+                        in
+                        (match counter with
+                         | None -> return ()
+                         | Some (counter_seat, c_text, ck, cs, cd) ->
+                           let close_trigger =
+                             Table_talk.Trigger.Deal_reply
+                               { proposer = counter_seat
+                               ; offer_text = c_text
+                               ; allow_counter = false
+                               }
+                           in
+                           let%bind cv, cr = ask_one_speaker close_trigger proposer in
+                           (match record_speaker_and_intent proposer close_trigger cv cr with
+                            | Some (_, Accept _) ->
+                              let deal =
+                                make_deal_entry
+                                  ~proposer:counter_seat
+                                  ~counterparty:proposer
+                                  ~kind:ck
+                                  ~summary:cs
+                                  ~duration_turns:cd
+                                  ~turn:p_view.turn
+                              in
+                              broadcast_deal deal;
+                              return ()
+                            | _ -> return ())))
+                   | None ->
+                     let should_query_responders =
+                       match trigger with
+                       | Attack_bargaining _ -> false
+                       | _ -> true
+                     in
+                     if not should_query_responders
+                     then return ()
+                     else (
+                       let%bind replies =
+                         Deferred.List.map ~how:`Parallel responders ~f:(fun seat ->
+                           let%map v, r = ask_one_speaker trigger seat in
+                           seat, v, r)
+                       in
+                       let parsed =
+                         List.map replies ~f:(fun (seat, v, r) ->
+                           seat, v, record_speaker_and_intent seat trigger v r)
+                       in
+                       (* If a responder proposed a concrete deal to another seat, let that seat reply *)
+                       let proposal =
+                         List.find_map parsed ~f:(fun (seat, v, opt) ->
+                           match opt with
+                           | Some
+                               ( offer_text
+                               , Propose
+                                   { to_seat = Some target; kind; summary; duration_turns } )
+                             when not (Seat.equal seat target) ->
+                             Some (seat, target, kind, summary, duration_turns, offer_text, v.turn)
+                           | _ -> None)
+                       in
+                       match proposal with
+                       | Some (prop_s, tgt_s, kind, summary, duration_turns, offer_text, turn) ->
+                         run_targeted_bargain
+                           ~proposer:prop_s
+                           ~target:tgt_s
+                           ~kind
+                           ~summary
+                           ~duration_turns
+                           ~offer_text
+                           ~turn
+                       | None -> return ())
+                   | Some _ ->
+                     (* Proposer spoke banter; let responders chime in and optionally pitch a deal back *)
+                     let%bind replies =
+                       Deferred.List.map ~how:`Parallel responders ~f:(fun seat ->
+                         let%map v, r = ask_one_speaker trigger seat in
+                         seat, v, r)
+                     in
+                     let parsed =
+                       List.map replies ~f:(fun (seat, v, r) ->
+                         seat, v, record_speaker_and_intent seat trigger v r)
+                     in
+                     let pitch_to_proposer =
+                       List.find_map parsed ~f:(fun (seat, v, opt) ->
+                         match opt with
+                         | Some
+                             ( offer_text
+                             , Propose { to_seat; kind; summary; duration_turns } ) ->
+                           let tgt = Option.value to_seat ~default:proposer in
+                           if Seat.equal tgt seat
+                           then None
+                           else Some (seat, tgt, kind, summary, duration_turns, offer_text, v.turn)
+                         | _ -> None)
+                     in
+                     (match pitch_to_proposer with
+                      | Some (prop_s, tgt_s, kind, summary, duration_turns, offer_text, turn) ->
+                        let close_trigger =
+                          Table_talk.Trigger.Deal_reply
+                            { proposer = prop_s; offer_text; allow_counter = false }
+                        in
+                        let%bind tv, tr = ask_one_speaker close_trigger tgt_s in
+                        (match record_speaker_and_intent tgt_s close_trigger tv tr with
+                         | Some (_, Accept _) ->
+                           let deal =
+                             make_deal_entry
+                               ~proposer:prop_s
+                               ~counterparty:tgt_s
+                               ~kind
+                               ~summary
+                               ~duration_turns
+                               ~turn
+                           in
+                           broadcast_deal deal;
+                           return ()
+                         | _ -> return ())
+                      | None -> return ()))
               in
               loop ()
             | Needs_decision { seat; tier; prompt } ->
@@ -197,50 +675,62 @@ module Make (E : Engine_intf.S) = struct
                 | Tier_1_routine -> "tier1"
                 | Tier_2_strategic -> "tier2"
               in
-              let rec attempt retries_left retry_error =
-                let decision_id = !next_decision_id in
-                next_decision_id := Ids.Decision_id.succ decision_id;
-                let t0 = Time_ns.now () in
-                let%bind action, (meta : Seat_agent.Decision_meta.t) =
-                  match%map
-                    Clock_ns.with_timeout
-                      decision_timeout
-                      (agent.decide ~decision_id ~tier ~view ~prompt ~retry_error)
-                  with
-                  | `Result res -> res
-                  | `Timeout ->
-                    let dt = Time_ns.diff (Time_ns.now ()) t0 |> Time_ns.Span.to_ms in
-                    safe_fallback_action prompt, Seat_agent.Decision_meta.timeout ~latency_ms:dt
-                in
-                E.record_audit_event
-                  engine
-                  (Decision_recorded
-                     { seat
-                     ; decision_id
-                     ; tier_label
-                     ; num_choices = prompt_choice_count prompt
-                     ; action_summary = Sexp.to_string (Action.sexp_of_t action)
-                     ; source = meta.source
-                     ; finish_reason = meta.finish_reason
-                     ; latency_ms = meta.latency_ms
-                     ; prompt_tokens = meta.prompt_tokens
-                     ; cached_tokens = meta.cached_tokens
-                     ; completion_tokens = meta.completion_tokens
-                     ; reasoning_tokens = meta.reasoning_tokens
-                     });
-                match E.apply_action engine seat action with
-                | Ok () -> return ()
-                | Error err ->
-                  if retries_left > 0
-                  then attempt (retries_left - 1) (Some err)
-                  else (
-                    ignore
-                      (E.apply_action engine seat (safe_fallback_action prompt)
-                       : (unit, string) Result.t);
-                    return ())
-              in
-              let%bind () = attempt max_retries None in
-              loop ()
+              (match try_execute_planned_step ~seat ~tier_label ~view ~prompt with
+               | `Executed -> loop ()
+               | `Fallback_to_agent ->
+                 let rec attempt retries_left retry_error =
+                   let decision_id = !next_decision_id in
+                   next_decision_id := Ids.Decision_id.succ decision_id;
+                   let t0 = Time_ns.now () in
+                   let%bind action, (meta : Seat_agent.Decision_meta.t) =
+                     match%map
+                       Clock_ns.with_timeout
+                         decision_timeout
+                         (agent.decide ~decision_id ~tier ~view ~prompt ~retry_error)
+                     with
+                     | `Result res -> res
+                     | `Timeout ->
+                       let dt = Time_ns.diff (Time_ns.now ()) t0 |> Time_ns.Span.to_ms in
+                       safe_fallback_action prompt, Seat_agent.Decision_meta.timeout ~latency_ms:dt
+                   in
+                   record_decision_audit ~seat ~decision_id ~tier_label ~prompt ~action ~meta;
+                   match E.apply_action engine seat action with
+                   | Ok () ->
+                     (* If another seat took a non-pass action, cancel any active turn plan *)
+                     (match !active_plan with
+                      | Some plan
+                        when (not (Seat.equal seat plan.seat))
+                             && not (action_is_pass ~prompt action) ->
+                        active_plan := None
+                      | _ -> ());
+                     (* Install new main-phase turn plan if the active seat returned follow-up steps *)
+                     if (not (List.is_empty meta.queued_plan))
+                        && Seat.equal seat view.active_seat
+                        && Phase.is_main view.phase
+                        && List.is_empty view.stack
+                        && not (action_is_pass ~prompt action)
+                     then
+                       active_plan
+                       := Some
+                            { seat
+                            ; turn = view.turn
+                            ; phase = view.phase
+                            ; remaining_steps = List.take meta.queued_plan 5
+                            ; awaiting_own_spell = cast_card_id_of_action ~prompt action
+                            ; last_event_count = List.length (E.events engine)
+                            };
+                     return ()
+                   | Error err ->
+                     if retries_left > 0
+                     then attempt (retries_left - 1) (Some err)
+                     else (
+                       ignore
+                         (E.apply_action engine seat (safe_fallback_action prompt)
+                          : (unit, string) Result.t);
+                       return ())
+                 in
+                 let%bind () = attempt max_retries None in
+                 loop ())
           in
           let%bind outcome = loop () in
           let%bind () =
@@ -313,14 +803,27 @@ module Make (E : Engine_intf.S) = struct
       let seat_wins = Seat.Table.create () in
       List.iter Seat.all ~f:(fun s -> Hashtbl.set seat_wins ~key:s ~data:0);
       let draws = ref 0 in
+      let total_planned = ref 0 in
+      let total_deals_agreed = ref 0 in
+      let total_deals_honored = ref 0 in
+      let total_deals_broken = ref 0 in
       List.iter matches ~f:(fun m ->
-        match m.outcome with
-        | Winner w ->
-          Hashtbl.incr seat_wins w;
-          (match List.Assoc.find m.decks w ~equal:Seat.equal with
-           | Some dname -> Hashtbl.incr deck_wins dname
-           | None -> ())
-        | Draw_loop_detected _ | Draw_turn_limit _ -> incr draws);
+        (match m.outcome with
+         | Winner w ->
+           Hashtbl.incr seat_wins w;
+           (match List.Assoc.find m.decks w ~equal:Seat.equal with
+            | Some dname -> Hashtbl.incr deck_wins dname
+            | None -> ())
+         | Draw_loop_detected _ | Draw_turn_limit _ -> incr draws);
+        List.iter m.events ~f:(fun ev ->
+          match ev.payload with
+          | Decision_recorded { source = Planned_batch; _ } -> incr total_planned
+          | Deal_agreed _ -> incr total_deals_agreed
+          | Deal_status_changed { deal = { status = Honored; _ }; _ } ->
+            incr total_deals_honored
+          | Deal_status_changed { deal = { status = Broken; _ }; _ } ->
+            incr total_deals_broken
+          | _ -> ()));
       let n = Float.of_int (Int.max 1 (List.length matches)) in
       let avg_turns =
         Float.of_int (List.sum (module Int) matches ~f:(fun m -> m.stats.turns_elapsed)) /. n
@@ -334,6 +837,7 @@ module Make (E : Engine_intf.S) = struct
         Float.of_int (List.sum (module Int) matches ~f:(fun m -> m.stats.decisions_requested))
         /. n
       in
+      let avg_planned_steps_per_game = Float.of_int !total_planned /. n in
       let avg_utterances_per_game =
         Float.of_int (List.sum (module Int) matches ~f:(fun m -> m.stats.utterances_spoken))
         /. n
@@ -351,7 +855,11 @@ module Make (E : Engine_intf.S) = struct
         ; avg_turns
         ; avg_compression_ratio
         ; avg_decisions_per_game
+        ; avg_planned_steps_per_game
         ; avg_utterances_per_game
+        ; total_deals_agreed = !total_deals_agreed
+        ; total_deals_honored = !total_deals_honored
+        ; total_deals_broken = !total_deals_broken
         }
       in
       Ok (summary, matches))

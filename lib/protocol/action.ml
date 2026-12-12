@@ -107,3 +107,60 @@ type t =
   | Declare_blockers of Block_assignment.t list
   | Choose_option_indices of int list
 [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+
+module Turn_plan_step = struct
+  type action = t
+
+  type t =
+    | Play_or_cast of
+        { card_id : Ids.Card_instance_id.t
+        ; target : Target.t option
+        ; mana_constraint : Mana_constraint.t option
+        }
+    | Pass of { standing_yield : Standing_yield.t option }
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+
+  let resolve_in_choices (step : t) (choices : Legal_choice.t list) : action option =
+    match step with
+    | Pass { standing_yield } ->
+      if List.exists choices ~f:(function Legal_choice.Pass -> true | _ -> false)
+      then Some (Pass { standing_yield })
+      else None
+    | Play_or_cast { card_id; target; mana_constraint } ->
+      let indexed = List.mapi choices ~f:(fun i c -> i, c) in
+      let exact_matches =
+        List.filter_map indexed ~f:(fun (idx, choice) ->
+          match choice with
+          | Legal_choice.Play_land { card_id = cid; _ }
+            when Ids.Card_instance_id.equal cid card_id && Option.is_none target ->
+            Some idx
+          | Legal_choice.Cast_spell { card_id = cid; target = c_target; _ }
+            when Ids.Card_instance_id.equal cid card_id ->
+            (match target with
+             | Some _ ->
+               if [%equal: Target.t option] target c_target then Some idx else None
+             | None ->
+               if Option.is_none c_target then Some idx else None)
+          | _ -> None)
+      in
+      (match exact_matches with
+       | index :: _ -> Some (Choose_legal_index { index; mana_constraint })
+       | [] ->
+         (* If no target was specified in the plan, allow casting ONLY when there is a
+            single unambiguous legal target choice for this card_id. *)
+         if Option.is_some target
+         then None
+         else (
+           let cast_matches =
+             List.filter_map indexed ~f:(fun (idx, choice) ->
+               match choice with
+               | Legal_choice.Cast_spell { card_id = cid; _ }
+                 when Ids.Card_instance_id.equal cid card_id ->
+                 Some idx
+               | _ -> None)
+           in
+           match cast_matches with
+           | [ index ] -> Some (Choose_legal_index { index; mana_constraint })
+           | _ -> None))
+  ;;
+end

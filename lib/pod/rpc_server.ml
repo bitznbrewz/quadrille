@@ -33,6 +33,7 @@ let remote_slot_to_seat_agent ~agent_name (slot : remote_seat_slot) : Seat_agent
       ; cached_tokens = 0
       ; completion_tokens = 0
       ; reasoning_tokens = 0
+      ; queued_plan = []
       }
     in
     action, meta
@@ -41,14 +42,16 @@ let remote_slot_to_seat_agent ~agent_name (slot : remote_seat_slot) : Seat_agent
     let ivar = Ivar.create () in
     Hashtbl.set slot.pending_speeches ~key:window_id ~data:ivar;
     send (Talk_request { window_id; trigger; view; max_chars });
-    Ivar.read ivar
+    let%map submission = Ivar.read ivar in
+    Seat_agent.Speak_result.of_submission submission
   in
+  let on_deal_agreed ~deal:_ = () in
   let on_game_over ~game_id ~outcome =
     send (Game_over { game_id; outcome });
     Pipe.close slot.writer;
     return ()
   in
-  { name = agent_name; on_seat_assigned; decide; speak; on_game_over }
+  { name = agent_name; on_seat_assigned; decide; speak; on_deal_agreed; on_game_over }
 ;;
 
 module Running_server = struct
@@ -333,7 +336,7 @@ let run_async_rpc_seat_client ~host ~port ?preferred_seat ~(agent : Seat_agent.t
               in
               ()
             | Talk_request { window_id; trigger; view; max_chars } ->
-              let%bind submission =
+              let%bind { submission; intent = _ } =
                 agent.speak ~window_id ~trigger ~view ~max_chars
               in
               let seat = Option.value !assigned_seat ~default:view.for_seat in

@@ -29,7 +29,7 @@ let make_pod_agents ~spark_host ~spark_port ~model ~thinking_t1 ~thinking_t2 ~te
             ~port:spark_port
             ~model
             ~thinking_token_budget:thinking_t1
-            ~max_tokens:(thinking_t1 + 256)
+            ~max_tokens:(thinking_t1 + 320)
             ()
         in
         let tier_2 =
@@ -38,7 +38,7 @@ let make_pod_agents ~spark_host ~spark_port ~model ~thinking_t1 ~thinking_t2 ~te
             ~port:spark_port
             ~model
             ~thinking_token_budget:thinking_t2
-            ~max_tokens:(thinking_t2 + 320)
+            ~max_tokens:(thinking_t2 + 384)
             ()
         in
         Openai_agent.create ~persona ~tier_1 ~tier_2 ?telemetry ()
@@ -93,13 +93,13 @@ let sim_command =
      and thinking_t1 =
        flag
          "-thinking-t1"
-         (optional_with_default 96 int)
-         ~doc:"INT Flare thinking_token_budget for Tier-1 routine plays (default: 96)"
+         (optional_with_default 48 int)
+         ~doc:"INT Flare thinking_token_budget for Tier-1 routine plays (default: 48)"
      and thinking_t2 =
        flag
          "-thinking-t2"
-         (optional_with_default 256 int)
-         ~doc:"INT Flare thinking_token_budget for Tier-2 strategic/talk plays (default: 256)"
+         (optional_with_default 128 int)
+         ~doc:"INT Flare thinking_token_budget for Tier-2 strategic/talk plays (default: 128)"
      and print_transcript =
        flag "-transcript" no_arg ~doc:" print human-readable transcript of game #1"
      and reveal_private =
@@ -334,7 +334,7 @@ let replay_command =
        let sexp = Sexp.load_sexp file in
        let events = [%of_sexp: Event.t list] sexp in
        List.iter events ~f:(fun ev ->
-         Option.iter (Event.to_transcript_line ~reveal_private ev) ~f:(printf "%s\n")))
+         Option.iter (Event.to_transcript_line ~reveal_private ev) ~f:(Core.printf "%s\n")))
 ;;
 
 let command =

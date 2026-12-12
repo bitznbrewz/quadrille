@@ -24,6 +24,7 @@ module Decision_source = struct
   type t =
     | Llm
     | Heuristic
+    | Planned_batch
     | Fallback_after_error of string
     | Timeout_fallback
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
@@ -123,6 +124,12 @@ module Payload = struct
         { utterance : Table_talk.Public_utterance.t
         ; private_plan_audit : string option
         }
+    | Deal_agreed of { deal : Table_talk.Deal_entry.t }
+    | Deal_status_changed of
+        { deal : Table_talk.Deal_entry.t
+        ; culprit : Seat.t option
+        ; reason : string
+        }
     | Player_eliminated of
         { seat : Seat.t
         ; reason : Elimination_reason.t
@@ -152,7 +159,7 @@ let to_transcript_line ~reveal_private t =
   | Phase_changed _ | Auto_pass_compressed _ -> None
   | Decision_recorded { seat; source; action_summary; latency_ms; _ } ->
     (match source with
-     | Llm | Heuristic -> None
+     | Llm | Heuristic | Planned_batch -> None
      | Fallback_after_error err ->
        if reveal_private
        then
@@ -252,6 +259,47 @@ let to_transcript_line ~reveal_private t =
          (Seat.to_string utterance.speaker)
          utterance.text
          plan)
+  | Deal_agreed { deal } ->
+    Some
+      (sprintf
+         "%s DEAL AGREED (%s <-> %s, %s until T%d): \"%s\""
+         prefix
+         (Seat.to_string deal.proposer)
+         (Seat.to_string deal.counterparty)
+         (Table_talk.Deal_kind.to_short_string deal.kind)
+         deal.expires_turn
+         deal.summary)
+  | Deal_status_changed { deal; culprit; reason } ->
+    (match deal.status with
+     | Honored ->
+       Some
+         (sprintf
+            "%s DEAL HONORED (%s <-> %s): %s"
+            prefix
+            (Seat.to_string deal.proposer)
+            (Seat.to_string deal.counterparty)
+            reason)
+     | Broken ->
+       let by_str =
+         Option.value_map culprit ~default:"unknown" ~f:Seat.to_string
+       in
+       Some
+         (sprintf
+            "%s DEAL BROKEN by %s (%s <-> %s): %s"
+            prefix
+            by_str
+            (Seat.to_string deal.proposer)
+            (Seat.to_string deal.counterparty)
+            reason)
+     | Expired ->
+       Some
+         (sprintf
+            "%s DEAL EXPIRED (%s <-> %s): %s"
+            prefix
+            (Seat.to_string deal.proposer)
+            (Seat.to_string deal.counterparty)
+            reason)
+     | Active -> None)
   | Player_eliminated { seat; reason } ->
     Some
       (sprintf

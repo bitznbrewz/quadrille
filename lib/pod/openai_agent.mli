@@ -1,4 +1,5 @@
 open! Core
+open Quadrille_protocol
 
 module Endpoint_config : sig
   type t =
@@ -37,17 +38,27 @@ module Telemetry : sig
   val create : unit -> t
   val summary_string : t -> string
   val calls : t -> int
+  val ok_calls : t -> int
   val fallbacks : t -> int
+  val salvaged : t -> int
+  val prompt_tokens : t -> int
+  val cached_prompt_tokens : t -> int
 end
 
 (** Salvage ["speak"] and ["text"] from a partially truncated JSON talk response
     (exposed for unit/expect testing). *)
 val salvage_talk_json : string -> (bool * string * string option) option
 
+(** Parse optional main-phase follow-up turn-plan steps from structured JSON
+    (exposed for unit/expect testing). *)
+val parse_turn_plan_json : Yojson.Safe.t -> Action.Turn_plan_step.t list
+
 (** Creates an OpenAI-compatible HTTP LLM seat agent with:
     - Tier-1 / Tier-2 endpoint routing (defaults Tier-2 to Tier-1 if unset)
     - Flare [json_object] or llama.cpp full [json_schema] mode
-    - Per-seat [Social_ledger], anti-echo talk prompts, and partial JSON salvage
+    - Main-phase turn-plan batching, sequential offer->reply bargaining
+    - Append-only per-seat glossary/log prefix for KV cache hits
+    - Live per-seat [Social_ledger] deed reconciliation & anti-echo safeguards
     - Honest per-decision [Decision_meta.t] telemetry & error histogram *)
 val create
   :  ?name:string
