@@ -1490,3 +1490,114 @@ let%expect_test "regression R1-L1: Remove_token rejects opponent face-down token
   [%expect
     {| remove_fd: same_err=true err=Cannot remove another player's face-down object without their action owner_log=Alice removes token a face-down card. leaked=false |}]
 ;;
+
+let%expect_test "regression R2-M1: Counter_stack_item rejects non-owner/non-controller on opponent face-down spell and allows owner" =
+  let s = State.create ~seed:93 ~player_names:[ "Alice"; "Bob" ] |> Or_error.ok_exn in
+  let secret = make_card ~type_line:"Instant" ~mana_cost:"{U}{U}" "Secret Mana Drain" in
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Load_deck
+         { commanders = []; mainboard = [ secret ]; shuffle_and_draw_opening = false })
+  in
+  let s, _ = apply_exn s ~actor:0 (Command.Draw { seat = 0; count = 1 }) in
+  let hand_id = (State.objects_in_zone s (Zone.Hand 0) |> List.hd_exn).id in
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Move_object
+         { object_id = hand_id
+         ; destination = Zone_destination.Stack
+         ; face_down = Some true
+         })
+  in
+  let stack_item_id = (List.hd_exn s.stack).id in
+  (* Bob tries to counter Alice's face-down spell -> MUST be rejected, spell stays hidden on stack *)
+  let bob_err =
+    State.apply s ~actor:1 (Command.Counter_stack_item { stack_item_id })
+    |> Result.error
+    |> Option.value_map ~default:"OK" ~f:Error.to_string_hum
+  in
+  let bob_view_json =
+    View.for_viewer s (Viewer.Seat 1) |> View.yojson_of_t |> Yojson.Safe.to_string
+  in
+  (* Alice (owner/controller) CAN counter her own face-down spell to graveyard face-up *)
+  let s_countered, _ =
+    apply_exn s ~actor:0 (Command.Counter_stack_item { stack_item_id })
+  in
+  printf
+    "counter_fd: bob_err=%s bob_leaked=%b stack_before=%d stack_after_owner=%d gy_after_owner=%d\n"
+    bob_err
+    (String.is_substring bob_view_json ~substring:"Secret Mana Drain")
+    (List.length s.stack)
+    (List.length s_countered.stack)
+    (List.length (State.objects_in_zone s_countered (Zone.Graveyard 0)));
+  [%expect
+    {| counter_fd: bob_err=Cannot counter another player's face-down spell without their action bob_leaked=false stack_before=1 stack_after_owner=0 gy_after_owner=1 |}]
+;;
+
+let%expect_test "regression R2-M2: default_battlefield_position treats face-down cards as non-lands (zero is_land oracle)" =
+  let make_state_with_fd card =
+    let s = State.create ~seed:94 ~player_names:[ "Alice"; "Bob" ] |> Or_error.ok_exn in
+    let s, _ =
+      apply_exn
+        s
+        ~actor:0
+        (Command.Load_deck
+           { commanders = []
+           ; mainboard = [ card; make_card ~type_line:"Basic Land — Forest" "Forest" ]
+           ; shuffle_and_draw_opening = false
+           })
+    in
+    let s, _ = apply_exn s ~actor:0 (Command.Draw { seat = 0; count = 2 }) in
+    let hand = State.objects_in_zone s (Zone.Hand 0) in
+    let target = List.hd_exn hand in
+    let forest = List.nth_exn hand 1 in
+    (* Move target onto Stack face-down and resolve -> enters battlefield face-down with default position *)
+    let s, _ =
+      apply_exn
+        s
+        ~actor:0
+        (Command.Move_object
+           { object_id = target.id
+           ; destination = Zone_destination.Stack
+           ; face_down = Some true
+           })
+    in
+    let s, _ = apply_exn s ~actor:0 Command.Resolve_top_of_stack in
+    let fd_obj = State.objects_in_zone s (Zone.Battlefield 0) |> List.hd_exn in
+    (* Now place a face-up land with position=None: its x must NOT shift based on whether fd_obj was a land! *)
+    let s, _ =
+      apply_exn
+        s
+        ~actor:0
+        (Command.Move_object
+           { object_id = forest.id
+           ; destination = Zone_destination.Battlefield { seat = 0; position = None }
+           ; face_down = Some false
+           })
+    in
+    let forest_obj =
+      State.objects_in_zone s (Zone.Battlefield 0)
+      |> List.find_exn ~f:(fun o -> not o.face_down)
+    in
+    fd_obj.position, forest_obj.position
+  in
+  let fd_land_pos, land_after_fd_land =
+    make_state_with_fd (make_card ~type_line:"Basic Land — Island" "Hidden Island")
+  in
+  let fd_spell_pos, land_after_fd_spell =
+    make_state_with_fd (make_card ~type_line:"Creature — Bear" "Hidden Bear")
+  in
+  printf
+    "fd_land=(%.2f,%.2f) fd_spell=(%.2f,%.2f) next_land_eq=%b next_land_x=%.2f\n"
+    fd_land_pos.x
+    fd_land_pos.y
+    fd_spell_pos.x
+    fd_spell_pos.y
+    (Position.equal land_after_fd_land land_after_fd_spell)
+    land_after_fd_land.x;
+  [%expect {| fd_land=(0.25,0.25) fd_spell=(0.25,0.25) next_land_eq=true next_land_x=0.25 |}]
+;;

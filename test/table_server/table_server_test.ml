@@ -1455,3 +1455,36 @@ let%expect_test "regression R1-M3: corrupt snapshot quarantines both snapshot.js
   [%expect
     {| corrupt_quarantine: had_wal=true snap_q=true wal_q=true fresh_name=NewAlice fresh_life=40 players=1 |}]
 ;;
+
+let%expect_test "regression R2-L2: orphaned events.jsonl without snapshot.json is quarantined cleanly" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_table_r2l2_" "" in
+    let scryfall = Scryfall.create ~cache_dir:(Filename.concat data_dir "cache") () in
+    let rooms_dir = Filename.concat data_dir "rooms" in
+    Core_unix.mkdir_p rooms_dir;
+    let orphan_wal = Filename.concat rooms_dir "orphan-wal.events.jsonl" in
+    let%bind () = Writer.save orphan_wal ~contents:"{\"seq\":1,\"payload\":[\"Player_added\",{\"seat\":0,\"name\":\"Ghost\",\"token\":\"tok\"}]}\n" in
+    let mgr = Room.Manager.create ~snapshot_interval:50 ~data_dir ~scryfall () in
+    let%bind seat0 =
+      Room.Manager.attach_local_seat mgr ~room:"orphan-wal" ~name:"FreshAlice" ~max_seats:2 ()
+      >>| Or_error.ok_exn
+    in
+    let%bind u =
+      match%map Pipe.read (Room.Local_seat.updates seat0) with
+      | `Ok u -> u
+      | `Eof -> failwith "unexpected eof"
+    in
+    Room.Local_seat.detach seat0;
+    let%bind () = Room.Manager.flush_all mgr in
+    let%bind wal_corrupt = Sys.file_exists (orphan_wal ^ ".corrupt") in
+    let p0 = List.nth_exn u.view.players 0 in
+    printf
+      "orphan_wal: quarantined=%b name=%s players=%d\n"
+      (Poly.equal wal_corrupt `Yes)
+      p0.name
+      (List.length u.view.players);
+    return ());
+  [%expect {| orphan_wal: quarantined=true name=FreshAlice players=1 |}]
+;;

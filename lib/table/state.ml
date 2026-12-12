@@ -157,10 +157,13 @@ let add_log
   { t with next_log_id = t.next_log_id + 1 }, entry
 ;;
 
-let default_battlefield_position t ~seat ~(card : Card_ref.t) =
+let default_battlefield_position t ~seat ~(card : Card_ref.t) ~face_down =
   let existing = objects_in_zone t (Zone.Battlefield seat) in
+  let is_land = (not face_down) && card.is_land in
   let same_row =
-    List.filter existing ~f:(fun o -> Bool.equal o.card.is_land card.is_land)
+    List.filter existing ~f:(fun o ->
+      let o_is_land = (not o.face_down) && o.card.is_land in
+      Bool.equal o_is_land is_land)
   in
   let idx = List.length same_row in
   let cols = 9 in
@@ -168,7 +171,7 @@ let default_battlefield_position t ~seat ~(card : Card_ref.t) =
   let row_offset = idx / cols in
   let x = Float.min Position.max_x (0.25 +. (Float.of_int col *. 1.25)) in
   let y =
-    if card.is_land
+    if is_land
     then Float.min 3.15 (2.15 +. (Float.of_int row_offset *. 0.50))
     else Float.min 1.65 (0.25 +. (Float.of_int row_offset *. 0.70))
   in
@@ -350,7 +353,8 @@ let move_object_internal t (obj : Table_object.t) ~(dest : Zone_destination.t) ~
     | Zone_destination.Battlefield { seat; position = None } ->
       if Zone.equal old_zone new_zone
       then obj.position
-      else default_battlefield_position t ~seat ~card:obj.card
+      else
+        default_battlefield_position t ~seat ~card:obj.card ~face_down:effective_face_down
     | _ -> Position.origin
   in
   let reset_for_zone_change = not (Zone.equal old_zone new_zone) in
@@ -2019,7 +2023,8 @@ let apply_with_events t ~actor (cmd : Command.t) =
               { Position.x = p.x +. (Float.of_int i *. 0.35)
               ; y = p.y +. (Float.of_int i *. 0.25)
               }
-          | None -> default_battlefield_position acc ~seat:actor ~card:token_card
+          | None ->
+            default_battlefield_position acc ~seat:actor ~card:token_card ~face_down:false
         in
         let obj : Table_object.t =
           { id
@@ -2083,7 +2088,8 @@ let apply_with_events t ~actor (cmd : Command.t) =
     let pos =
       match position with
       | Some p -> Position.clamp p
-      | None -> default_battlefield_position t ~seat:actor ~card:token_card
+      | None ->
+        default_battlefield_position t ~seat:actor ~card:token_card ~face_down:false
     in
     let copy_obj : Table_object.t =
       { id
@@ -2335,7 +2341,7 @@ let apply_with_events t ~actor (cmd : Command.t) =
       | Zone.Battlefield seat ->
         if Zone.equal obj.zone new_zone
         then obj.position
-        else default_battlefield_position t ~seat ~card:obj.card
+        else default_battlefield_position t ~seat ~card:obj.card ~face_down:obj.face_down
       | _ -> obj.position
     in
     let z_index, t =
@@ -2703,6 +2709,16 @@ let apply_with_events t ~actor (cmd : Command.t) =
       match List.find t.stack ~f:(fun i -> i.id = stack_item_id) with
       | Some i -> Ok i
       | None -> Or_error.errorf "Stack item %d not found" stack_item_id
+    in
+    let%bind () =
+      match item.kind with
+      | Stack_item_kind.Placeholder _ -> Ok ()
+      | Stack_item_kind.Card obj_id ->
+        (match find_object t obj_id with
+         | Some obj when obj.face_down && obj.controller <> actor && obj.owner <> actor ->
+           Or_error.error_string
+             "Cannot counter another player's face-down spell without their action"
+         | _ -> Ok ())
     in
     let t = { t with stack = List.filter t.stack ~f:(fun i -> i.id <> stack_item_id) } in
     let t = remove_arrows_for_stack_item t stack_item_id in

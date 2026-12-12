@@ -72,6 +72,7 @@ type local_conn =
   { id : int
   ; seat : Seat.t
   ; writer : Local_update.t Pipe.Writer.t
+  ; detached : bool ref
   }
 
 type room =
@@ -273,7 +274,9 @@ let broadcast_room room ~new_logs ~new_events ~ack_for_conn =
       }
     in
     if not (send_local_bounded local.writer update)
-    then dead_local := local.id :: !dead_local);
+    then (
+      local.detached := true;
+      dead_local := local.id :: !dead_local));
   List.iter !dead_local ~f:(Hashtbl.remove room.local_seats)
 ;;
 
@@ -464,10 +467,21 @@ module Manager = struct
        | Error _ -> ())
   ;;
 
+  let quarantine_if_exists path =
+    match%bind Sys.file_exists path with
+    | `Yes ->
+      Monitor.try_with (fun () -> Unix.rename ~src:path ~dst:(path ^ ".corrupt"))
+      >>| ignore
+    | `No | `Unknown -> return ()
+  ;;
+
   let try_load_room t code =
     let snap_path = snapshot_file_path t code in
+    let events_path = events_file_path t code in
     match%bind Sys.file_exists snap_path with
-    | `No | `Unknown -> return None
+    | `No | `Unknown ->
+      let%map () = quarantine_if_exists events_path in
+      None
     | `Yes ->
       (match%bind
          Monitor.try_with (fun () ->
@@ -495,7 +509,6 @@ module Manager = struct
              ; closed = false
              }
            in
-           let events_path = events_file_path t code in
            let%map () =
              match%bind Sys.file_exists events_path with
              | `No | `Unknown -> return ()
@@ -526,20 +539,8 @@ module Manager = struct
        | Ok room -> return (Some room)
        | Error exn ->
          let corrupt_snap = snap_path ^ ".corrupt" in
-         let%bind () =
-           Monitor.try_with (fun () -> Unix.rename ~src:snap_path ~dst:corrupt_snap)
-           >>| ignore
-         in
-         let events_path = events_file_path t code in
-         let corrupt_events = events_path ^ ".corrupt" in
-         let%map () =
-           match%bind Sys.file_exists events_path with
-           | `Yes ->
-             Monitor.try_with (fun () ->
-               Unix.rename ~src:events_path ~dst:corrupt_events)
-             >>| ignore
-           | `No | `Unknown -> return ()
-         in
+         let%bind () = quarantine_if_exists snap_path in
+         let%map () = quarantine_if_exists events_path in
          Log.Global.error
            "Failed to load room snapshot %s (quarantined to %s): %s"
            snap_path
@@ -720,15 +721,18 @@ module Manager = struct
   ;;
 
   let apply_room_command_core t ~room ~actor ~ack_for_conn cmd =
-    match History.apply_with_events room.history ~actor cmd with
-    | Error _ as err -> err
-    | Ok (next_history, new_logs, new_events) ->
-      ensure_persisted_initialized t room;
-      room.history <- next_history;
-      (* Broadcast immediately — NEVER block broadcast on disk I/O! *)
-      broadcast_room room ~new_logs ~new_events ~ack_for_conn;
-      record_journal_event t room (Journal_event.Command_applied { actor; command = cmd });
-      Ok ()
+    if room.closed
+    then Or_error.error_string "Room has been closed"
+    else (
+      match History.apply_with_events room.history ~actor cmd with
+      | Error _ as err -> err
+      | Ok (next_history, new_logs, new_events) ->
+        ensure_persisted_initialized t room;
+        room.history <- next_history;
+        (* Broadcast immediately — NEVER block broadcast on disk I/O! *)
+        broadcast_room room ~new_logs ~new_events ~ack_for_conn;
+        record_journal_event t room (Journal_event.Command_applied { actor; command = cmd });
+        Ok ())
   ;;
 
   let apply_room_command_ws t ~room ~conn_id ~actor ~seq ~writer cmd =
@@ -942,7 +946,8 @@ module Manager = struct
         let conn_id = !(t.next_conn_id) in
         incr t.next_conn_id;
         let updates_reader, updates_writer = Pipe.create () in
-        let local_conn = { id = conn_id; seat; writer = updates_writer } in
+        let detached = ref false in
+        let local_conn = { id = conn_id; seat; writer = updates_writer; detached } in
         Hashtbl.set room.local_seats ~key:conn_id ~data:local_conn;
         if changed_state
         then (
@@ -958,8 +963,10 @@ module Manager = struct
           ; events = []
           }
         in
-        ignore (send_local_bounded updates_writer initial_update);
-        let detached = ref false in
+        if not (send_local_bounded updates_writer initial_update)
+        then (
+          detached := true;
+          Hashtbl.remove room.local_seats conn_id);
         let detach_fn () =
           if not !detached
           then (
