@@ -10,3 +10,6 @@ data/*.jsonl.gz
 # Ephemeral replay logs generated during local runs
 pilot_game_*.sexp
 *.replay.sexp
+# Quadrille Table frontend build artifacts and dependencies
+web/dist/
+web/node_modules/

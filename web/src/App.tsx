@@ -1,0 +1,950 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  ArrowSource,
+  ClientMsg,
+  Command,
+  Seat,
+  ServerMsg,
+  cmd,
+  viewerSeat,
+} from './protocol';
+import {
+  tableStore,
+  useLogEntries,
+  useTableUi,
+  useTableView,
+} from './store/tableStore';
+import { sfx } from './engine/sfx';
+import { StressController, createStressController } from './engine/stressFixture';
+import { CardZoom } from './components/CardZoom';
+import { ContextMenu, ContextMenuTarget } from './components/ContextMenu';
+import { DragGhost } from './components/DragGhost';
+import { HandArc } from './components/HandArc';
+import {
+  CheatSheetModal,
+  DeckImportModal,
+  LibraryViewerModal,
+  PileViewerModal,
+  PlayerDetailsModal,
+  StackPlaceholderModal,
+  TokenCreatorModal,
+} from './components/Modals';
+import { OpponentFocusDrawer } from './components/OpponentFocusDrawer';
+import { PlayerArea } from './components/PlayerArea';
+import { StressHud } from './components/StressHud';
+import { TurnSkeletonBar } from './components/TurnSkeletonBar';
+import { VfxCanvas } from './components/VfxCanvas';
+
+function randomRoomCode(): string {
+  const words = ['lotus', 'mox', 'mana', 'guild', 'spire', 'grove', 'vault', 'spark'];
+  const w = words[Math.floor(Math.random() * words.length)];
+  const n = Math.floor(100 + Math.random() * 900);
+  return `${w}-${n}`;
+}
+
+function getQueryParams(): { room: string; stress: string | null } {
+  const params = new URLSearchParams(window.location.search);
+  return {
+    room: params.get('room') ?? '',
+    stress: params.get('stress'),
+  };
+}
+
+function sanitizeRoomCode(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '')
+    .slice(0, 48);
+  return cleaned || 'lobby';
+}
+
+function tokenStorageKey(room: string): string {
+  return `quadrille-table:token:${sanitizeRoomCode(room)}`;
+}
+
+const ChatLogPanel: React.FC<{
+  mySeat: Seat | null;
+  onCommand: (c: Command) => number;
+}> = React.memo(({ mySeat, onCommand }) => {
+  const logEntries = useLogEntries();
+  const [sideTab, setSideTab] = useState<'all' | 'actions' | 'chat'>('all');
+  const [chatText, setChatText] = useState('');
+  const logEndRef = useRef<HTMLDivElement | null>(null);
+
+  const filteredLogs = useMemo(
+    () =>
+      logEntries.filter((entry) => {
+        if (sideTab === 'all') return true;
+        if (sideTab === 'chat') return entry.kind[0] === 'Chat';
+        return entry.kind[0] !== 'Chat';
+      }),
+    [logEntries, sideTab],
+  );
+
+  useEffect(() => {
+    logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [filteredLogs.length]);
+
+  return (
+    <aside className="side-panel">
+      <div className="side-tabs">
+        <button className={sideTab === 'all' ? 'active' : ''} onClick={() => setSideTab('all')}>
+          All
+        </button>
+        <button className={sideTab === 'actions' ? 'active' : ''} onClick={() => setSideTab('actions')}>
+          Log
+        </button>
+        <button className={sideTab === 'chat' ? 'active' : ''} onClick={() => setSideTab('chat')}>
+          Chat
+        </button>
+      </div>
+      <div className="log-list">
+        {filteredLogs.map((entry) => (
+          <div key={entry.id} className={`log-item kind-${entry.kind[0]}`}>
+            {entry.text}
+          </div>
+        ))}
+        <div ref={logEndRef} />
+      </div>
+      <form
+        className="chat-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!chatText.trim() || mySeat === null) return;
+          onCommand(cmd.chat(chatText.trim()));
+          setChatText('');
+        }}
+      >
+        <input
+          value={chatText}
+          onChange={(e) => setChatText(e.target.value)}
+          placeholder={mySeat === null ? 'Spectators are read-only' : 'Send table chat…'}
+          disabled={mySeat === null}
+        />
+        <button type="submit" disabled={mySeat === null || !chatText.trim()}>
+          Send
+        </button>
+      </form>
+    </aside>
+  );
+});
+
+ChatLogPanel.displayName = 'ChatLogPanel';
+
+export const App: React.FC = () => {
+  const query = useMemo(() => getQueryParams(), []);
+  const [roomInput, setRoomInput] = useState(query.room || randomRoomCode());
+  const [nameInput, setNameInput] = useState(() => localStorage.getItem('quadrille-table:name') ?? '');
+  const [maxSeatsInput, setMaxSeatsInput] = useState(4);
+  const [joinAsSpectator, setJoinAsSpectator] = useState(false);
+
+  const [joinedRoom, setJoinedRoom] = useState<string | null>(null);
+  const [connected, setConnected] = useState(false);
+
+  // Store subscriptions — NOTE: App does NOT subscribe to hover, drag, selection, or optimistic positions!
+  const { viewer, view, version, canUndo, catalog } = useTableView();
+  const ui = useTableUi();
+  const sfxEnabled = useSyncExternalStore(sfx.subscribe, sfx.isEnabled);
+
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; target: ContextMenuTarget } | null>(null);
+  const [showDeckImport, setShowDeckImport] = useState(false);
+  const [importStatus, setImportStatus] = useState<{ loading: boolean; importedCards?: number; warnings?: string[] }>({
+    loading: false,
+  });
+  const [showTokenCreator, setShowTokenCreator] = useState(false);
+  const [showStackModal, setShowStackModal] = useState(false);
+  const [showCheatSheet, setShowCheatSheet] = useState(false);
+  const [openPile, setOpenPile] = useState<{ seat: Seat; pile: 'graveyard' | 'exile' | 'command' } | null>(null);
+  const [detailsSeat, setDetailsSeat] = useState<Seat | null>(null);
+  const [showLibraryModal, setShowLibraryModal] = useState(true);
+
+  const [pendingAttachSource, setPendingAttachSource] = useState<number | null>(null);
+  const [pendingArrow, setPendingArrow] = useState<{ source: ArrowSource; label: string } | null>(null);
+
+  const [dismissedAlertsKey, setDismissedAlertsKey] = useState<string>('');
+  const [toast, setToast] = useState<string | null>(null);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const stressCtrlRef = useRef<StressController | null>(null);
+  const seqRef = useRef(1);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const keepaliveTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => {
+      setToast((prev) => (prev === msg ? null : prev));
+    }, 3600);
+  }, []);
+
+  const stopNetwork = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (keepaliveTimerRef.current !== null) {
+      clearInterval(keepaliveTimerRef.current);
+      keepaliveTimerRef.current = null;
+    }
+    if (wsRef.current) {
+      const ws = wsRef.current;
+      wsRef.current = null;
+      ws.close();
+    }
+  }, []);
+
+  const sendMsg = useCallback((msg: ClientMsg) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(msg));
+    }
+  }, []);
+
+  const sendCommand = useCallback(
+    (command: Command): number => {
+      const seq = seqRef.current++;
+      if (stressCtrlRef.current) {
+        const nextPayload = stressCtrlRef.current.dispatch(seq, command);
+        tableStore.applyServerView(nextPayload);
+        return seq;
+      }
+      sendMsg(['Command', { seq, command }]);
+      return seq;
+    },
+    [sendMsg],
+  );
+
+  const startStressMode = useCallback(() => {
+    stopNetwork();
+    tableStore.resetSession();
+    const ctrl = createStressController();
+    stressCtrlRef.current = ctrl;
+    tableStore.setStressMode(true);
+    tableStore.setChatDrawerOpen(false);
+    tableStore.setViewer(['Seat', 0]);
+    setJoinedRoom('stress-6p');
+    setConnected(true);
+    tableStore.applyServerView(ctrl.initialPayload());
+    showToast('Loaded 6-Player × 40-Permanent Stress Fixture (240 objects)');
+  }, [stopNetwork, showToast]);
+
+  const exitStressMode = useCallback(() => {
+    stressCtrlRef.current = null;
+    tableStore.setStressMode(false);
+    tableStore.resetSession();
+    setJoinedRoom(null);
+    setConnected(false);
+    const url = new URL(window.location.href);
+    url.searchParams.delete('stress');
+    window.history.replaceState({}, '', url.toString());
+  }, []);
+
+  const connectToRoom = useCallback(
+    (roomCode: string, displayName: string, maxSeats: number, asSpectator: boolean) => {
+      stressCtrlRef.current = null;
+      tableStore.setStressMode(false);
+
+      const cleanRoom = roomCode.trim()
+        ? sanitizeRoomCode(roomCode)
+        : sanitizeRoomCode(randomRoomCode());
+      const cleanName = displayName.trim() || 'Player';
+      localStorage.setItem('quadrille-table:name', cleanName);
+
+      const url = new URL(window.location.href);
+      url.searchParams.set('room', cleanRoom);
+      url.searchParams.delete('stress');
+      window.history.replaceState({}, '', url.toString());
+
+      setJoinedRoom(cleanRoom);
+
+      const openWs = () => {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+        wsRef.current = ws;
+
+        ws.onopen = () => {
+          setConnected(true);
+          tableStore.clearAllOptimistic();
+          const storedToken = localStorage.getItem(tokenStorageKey(cleanRoom)) ?? undefined;
+          const hello: ClientMsg = [
+            'Hello',
+            {
+              room: cleanRoom,
+              name: cleanName,
+              token: asSpectator ? undefined : storedToken,
+              max_seats: maxSeats,
+              as_spectator: asSpectator || undefined,
+            },
+          ];
+          ws.send(JSON.stringify(hello));
+
+          // 25s WebSocket keepalive ping so idle tunnels never drop
+          if (keepaliveTimerRef.current !== null) clearInterval(keepaliveTimerRef.current);
+          keepaliveTimerRef.current = window.setInterval(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              const ping: ClientMsg = ['Ping', { ts: Date.now() }];
+              ws.send(JSON.stringify(ping));
+            }
+          }, 25_000);
+        };
+
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data) as ServerMsg;
+            if (msg[0] === 'Welcome') {
+              const w = msg[1];
+              tableStore.setViewer(w.viewer);
+              if (w.token) {
+                localStorage.setItem(tokenStorageKey(w.room), w.token);
+              }
+            } else if (msg[0] === 'View') {
+              const payload = msg[1];
+              tableStore.applyServerView(payload);
+              if (payload.view.library_view) {
+                setShowLibraryModal(true);
+              }
+            } else if (msg[0] === 'Log') {
+              tableStore.mergeLogs(msg[1].entries, false);
+            } else if (msg[0] === 'Import_result') {
+              setImportStatus({
+                loading: false,
+                importedCards: msg[1].imported_cards,
+                warnings: msg[1].warnings,
+              });
+              showToast(`Imported ${msg[1].imported_cards} cards.`);
+            } else if (msg[0] === 'Error') {
+              if (msg[1].seq !== null && msg[1].seq !== undefined) {
+                tableStore.clearOptimisticUpToSeq(msg[1].seq);
+              }
+              setImportStatus((prev) => (prev.loading ? { ...prev, loading: false } : prev));
+              showToast(`Server: ${msg[1].message}`);
+            }
+          } catch {
+            // ignore malformed frame
+          }
+        };
+
+        ws.onclose = () => {
+          setConnected(false);
+          if (keepaliveTimerRef.current !== null) {
+            clearInterval(keepaliveTimerRef.current);
+            keepaliveTimerRef.current = null;
+          }
+          if (wsRef.current === ws) {
+            reconnectTimerRef.current = window.setTimeout(() => {
+              openWs();
+            }, 1500);
+          }
+        };
+      };
+
+      stopNetwork();
+      openWs();
+    },
+    [showToast, stopNetwork],
+  );
+
+  // Auto-launch ?stress=6p OR auto-rejoin ?room= with saved token
+  useEffect(() => {
+    if (query.stress === '6p' || query.stress === '1' || query.stress === 'true') {
+      startStressMode();
+    } else if (query.room) {
+      const cleanQueryRoom = sanitizeRoomCode(query.room);
+      const savedToken = localStorage.getItem(tokenStorageKey(cleanQueryRoom));
+      const savedName = localStorage.getItem('quadrille-table:name');
+      if (savedToken && savedName) {
+        connectToRoom(cleanQueryRoom, savedName, 4, false);
+      }
+    }
+    return () => {
+      stopNetwork();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const mySeat = viewer ? viewerSeat(viewer) : null;
+  const selfPlayer = useMemo(
+    () => (view && mySeat !== null ? view.players.find((p) => p.seat === mySeat) ?? null : null),
+    [view, mySeat],
+  );
+  const opponents = useMemo(
+    () => (view ? view.players.filter((p) => (mySeat !== null ? p.seat !== mySeat : true)) : []),
+    [view, mySeat],
+  );
+  const castableSet = useMemo(() => new Set(view?.castable_ids ?? []), [view?.castable_ids]);
+
+  const focusedOpponent = useMemo(
+    () =>
+      ui.focusedOpponentSeat !== null && view
+        ? view.players.find((p) => p.seat === ui.focusedOpponentSeat) ?? null
+        : null,
+    [ui.focusedOpponentSeat, view],
+  );
+
+  const totalBattlefieldObjects = useMemo(
+    () => (view ? view.players.reduce((sum, p) => sum + p.battlefield.length, 0) : 0),
+    [view],
+  );
+
+  // Keyboard shortcuts (reads hovered & selectedIds imperatively from tableStore!)
+  useEffect(() => {
+    if (!joinedRoom || !view) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
+      ) {
+        return;
+      }
+      if (e.key === '?' || (e.shiftKey && e.key === '/')) {
+        e.preventDefault();
+        setShowCheatSheet((v) => !v);
+        return;
+      }
+      if (e.key === 'Escape') {
+        setPendingAttachSource(null);
+        setPendingArrow(null);
+        setContextMenu(null);
+        tableStore.setFocusedOpponent(null);
+        tableStore.clearSelection();
+        return;
+      }
+      if (e.key.toLowerCase() === 'm' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        const next = sfx.toggle();
+        showToast(next ? 'Sound effects ON' : 'Sound effects muted');
+        return;
+      }
+      if (mySeat === null) return;
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        sfx.undo();
+        sendCommand(cmd.undo());
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const k = e.key.toLowerCase();
+      if (e.code === 'Space' || e.key === ' ') {
+        e.preventDefault();
+        sendCommand(cmd.passPriority());
+      } else if (k === 'd') {
+        e.preventDefault();
+        sfx.draw();
+        sendCommand(cmd.draw(mySeat, 1));
+      } else if (k === 'u') {
+        e.preventDefault();
+        sfx.tap(false);
+        sendCommand(cmd.untapAll(mySeat));
+      } else if (k === 'z') {
+        e.preventDefault();
+        sfx.undo();
+        sendCommand(cmd.undo());
+      } else if (k === 'n') {
+        e.preventDefault();
+        sendCommand(cmd.nextStep());
+      } else if (k === 'e') {
+        e.preventDefault();
+        sendCommand(cmd.endTurn());
+      } else if (k === 'h') {
+        e.preventDefault();
+        sendCommand(cmd.reopenPriority());
+      } else if (k === 's') {
+        e.preventDefault();
+        sendCommand(cmd.shuffle(mySeat));
+      } else if (k === 't') {
+        const selected = tableStore.getSelectedIds();
+        const allBf = view.players.flatMap((p) => p.battlefield);
+
+        if (selected.size > 1) {
+          const targets = allBf.filter((o) => selected.has(o.id));
+          if (targets.length > 0) {
+            e.preventDefault();
+            const shouldTap = targets.some((o) => !o.tapped);
+            sfx.tap(shouldTap);
+            for (const o of targets) {
+              if (shouldTap && !o.tapped) sendCommand(cmd.tap(o.id));
+              else if (!shouldTap && o.tapped) sendCommand(cmd.untap(o.id));
+            }
+          }
+          return;
+        }
+
+        const hoveredObj = tableStore.getHovered()?.obj;
+        const singleSelectedId = selected.size === 1 ? Array.from(selected)[0] : null;
+        const targetObj =
+          (hoveredObj && hoveredObj.zone[0] === 'Battlefield' ? hoveredObj : undefined) ??
+          (singleSelectedId !== null ? allBf.find((o) => o.id === singleSelectedId) : undefined);
+
+        if (targetObj && targetObj.zone[0] === 'Battlefield') {
+          e.preventDefault();
+          const nextTapped = !targetObj.tapped;
+          sfx.tap(nextTapped);
+          sendCommand(nextTapped ? cmd.tap(targetObj.id) : cmd.untap(targetObj.id));
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [joinedRoom, view, mySeat, sendCommand, showToast]);
+
+  const handleImportDeck = useCallback(
+    (decklist_text: string, shuffle_and_draw_opening: boolean) => {
+      if (stressCtrlRef.current) {
+        showToast('Deck import requires a live server room.');
+        return;
+      }
+      setImportStatus({ loading: true });
+      const seq = seqRef.current++;
+      sendMsg(['Import_deck', { seq, decklist_text, shuffle_and_draw_opening }]);
+    },
+    [sendMsg, showToast],
+  );
+
+  const handlePickTargetObject = useCallback(
+    (targetObjectId: number) => {
+      if (pendingAttachSource !== null) {
+        sendCommand(cmd.attach(pendingAttachSource, targetObjectId));
+        setPendingAttachSource(null);
+      } else if (pendingArrow !== null) {
+        sendCommand(cmd.addTargetArrow(pendingArrow.source, ['Object', targetObjectId]));
+        setPendingArrow(null);
+      }
+    },
+    [pendingAttachSource, pendingArrow, sendCommand],
+  );
+
+  const handlePickTargetPlayer = useCallback(
+    (targetSeat: Seat) => {
+      if (pendingArrow !== null) {
+        sendCommand(cmd.addTargetArrow(pendingArrow.source, ['Player', targetSeat]));
+        setPendingArrow(null);
+      }
+    },
+    [pendingArrow, sendCommand],
+  );
+
+  const handleOpenContextMenu = useCallback((e: React.MouseEvent, target: ContextMenuTarget) => {
+    setContextMenu({ x: e.clientX, y: e.clientY, target });
+  }, []);
+
+  const handleOpenPile = useCallback((seat: Seat, pile: 'graveyard' | 'exile' | 'command') => {
+    setOpenPile({ seat, pile });
+  }, []);
+
+  const handleStartArrow = useCallback((source: ArrowSource, label: string) => {
+    setPendingArrow({ source, label });
+  }, []);
+
+  const handleMassTap = useCallback(() => {
+    if (!stressCtrlRef.current) return;
+    tableStore.applyServerView(stressCtrlRef.current.triggerMassTap());
+  }, []);
+
+  if (!joinedRoom) {
+    return (
+      <div className="lobby-wrap">
+        <form
+          className="lobby-card"
+          onSubmit={(e) => {
+            e.preventDefault();
+            connectToRoom(roomInput, nameInput, maxSeatsInput, joinAsSpectator);
+          }}
+        >
+          <div className="lobby-brand-mark">
+            <span className="brand-orb" />
+            <span>QUADRILLE TABLE</span>
+          </div>
+          <h1>Commander Virtual Tabletop</h1>
+          <p className="lobby-sub">
+            2.5D spring-physics Commander arena in your browser. Open a room link to join your table — no install required.
+          </p>
+          <div className="form-field">
+            <label>Room Code</label>
+            <input
+              value={roomInput}
+              onChange={(e) => setRoomInput(e.target.value)}
+              placeholder="e.g. friday-night"
+              required
+            />
+          </div>
+          <div className="form-field">
+            <label>Display Name</label>
+            <input
+              autoFocus
+              value={nameInput}
+              onChange={(e) => setNameInput(e.target.value)}
+              placeholder="Your table name"
+              required
+            />
+          </div>
+          <div className="form-row" style={{ marginBottom: 16 }}>
+            <div className="form-field" style={{ flex: 1, marginBottom: 0 }}>
+              <label>Table Size (new rooms)</label>
+              <select
+                value={maxSeatsInput}
+                onChange={(e) => setMaxSeatsInput(parseInt(e.target.value, 10))}
+              >
+                {[2, 3, 4, 5, 6].map((n) => (
+                  <option key={n} value={n}>
+                    {n} Players
+                  </option>
+                ))}
+              </select>
+            </div>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 16, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={joinAsSpectator}
+                onChange={(e) => setJoinAsSpectator(e.target.checked)}
+              />
+              Spectate
+            </label>
+          </div>
+          <button type="submit" className="primary" style={{ width: '100%', padding: '10px 14px' }}>
+            Join Table
+          </button>
+          <button
+            type="button"
+            className="stress-launch-btn"
+            onClick={startStressMode}
+            title="Offline benchmark: 6 players × 40 permanents = 240 objects + live FPS HUD (?stress=6p)"
+          >
+            ⚡ Launch Offline 6-Player × 40-Card Stress Test (?stress=6p)
+          </button>
+        </form>
+      </div>
+    );
+  }
+
+  const pendingPickMode =
+    pendingAttachSource !== null ? 'attach' : pendingArrow !== null ? 'arrow' : 'none';
+
+  const openPilePlayer = openPile && view ? view.players.find((p) => p.seat === openPile.seat) ?? null : null;
+  const openPileObjects = openPilePlayer
+    ? openPile!.pile === 'graveyard'
+      ? openPilePlayer.graveyard
+      : openPile!.pile === 'exile'
+        ? openPilePlayer.exile
+        : openPilePlayer.command
+    : [];
+
+  const detailsPlayer =
+    detailsSeat !== null && view ? view.players.find((p) => p.seat === detailsSeat) ?? null : null;
+
+  return (
+    <div className="table-shell">
+      <header className="topbar">
+        <div className="brand-pill">
+          <span className={`status-dot ${connected ? 'connected' : 'disconnected'}`} />
+          <span>QUADRILLE</span>
+        </div>
+        <span className="room-badge">{joinedRoom}</span>
+        {!ui.stressMode && (
+          <button
+            onClick={() => {
+              navigator.clipboard?.writeText(window.location.href);
+              showToast('Invite link copied to clipboard!');
+            }}
+          >
+            Copy Invite
+          </button>
+        )}
+
+        {mySeat !== null && (
+          <div className="topbar-group">
+            {!ui.stressMode && (
+              <button className="primary" onClick={() => setShowDeckImport(true)}>
+                Import Deck
+              </button>
+            )}
+            <button onClick={() => setShowTokenCreator(true)}>+ Token</button>
+            <button
+              onClick={() => {
+                sfx.tap(false);
+                sendCommand(cmd.untapAll(mySeat));
+              }}
+              title="Shortcut: U"
+            >
+              Untap All
+            </button>
+            <button
+              onClick={() => {
+                sfx.draw();
+                sendCommand(cmd.draw(mySeat, 1));
+              }}
+              title="Shortcut: D"
+            >
+              Draw
+            </button>
+            <button onClick={() => sendCommand(cmd.rollDie(20))}>d20</button>
+            <button onClick={() => sendCommand(cmd.flipCoin())}>Coin</button>
+            <button
+              disabled={!canUndo}
+              onClick={() => {
+                sfx.undo();
+                sendCommand(cmd.undo());
+              }}
+              title="Shortcut: Z / Ctrl+Z"
+            >
+              Undo
+            </button>
+            {view && view.arrows.length > 0 && (
+              <button onClick={() => sendCommand(cmd.clearArrows())}>Clear Arrows</button>
+            )}
+          </div>
+        )}
+
+        <div className="topbar-spacer" />
+
+        <div className="topbar-group">
+          {viewer && (
+            <span className="room-badge">
+              {viewer[0] === 'Spectator' ? 'Spectator' : `Seat ${viewer[1] + 1}`}
+            </span>
+          )}
+          <button
+            className={sfxEnabled ? 'active-chip' : ''}
+            onClick={() => sfx.toggle()}
+            title="Toggle Web Audio SFX (M)"
+          >
+            {sfxEnabled ? '🔊 SFX' : '🔇 Muted'}
+          </button>
+          <button
+            className={ui.chatDrawerOpen ? 'active-chip' : ''}
+            onClick={() => tableStore.setChatDrawerOpen(!ui.chatDrawerOpen)}
+            title="Toggle Log & Chat panel"
+          >
+            Log/Chat
+          </button>
+          <button onClick={() => setShowCheatSheet(true)} title="Keyboard shortcuts (?)">
+            ? Keys
+          </button>
+        </div>
+      </header>
+
+      {ui.stressMode && (
+        <StressHud
+          totalObjects={totalBattlefieldObjects}
+          onMassTap={handleMassTap}
+          onExit={exitStressMode}
+        />
+      )}
+
+      {view && view.alerts.length > 0 && view.alerts.join('|') !== dismissedAlertsKey && (
+        <div className="alert-banner">
+          <span>
+            <strong>Table Check (non-blocking):</strong> {view.alerts.join(' · ')}
+          </span>
+          <button onClick={() => setDismissedAlertsKey(view.alerts.join('|'))}>Dismiss</button>
+        </div>
+      )}
+
+      {pendingPickMode !== 'none' && (
+        <div className="mode-banner">
+          <span>
+            {pendingPickMode === 'attach'
+              ? 'Click any permanent on the battlefield to attach to it.'
+              : `Click any card or player header to draw a target arrow from "${pendingArrow?.label}".`}
+          </span>
+          <button
+            onClick={() => {
+              setPendingAttachSource(null);
+              setPendingArrow(null);
+            }}
+          >
+            Cancel (Esc)
+          </button>
+        </div>
+      )}
+
+      <div className="workspace">
+        <div className="table-main">
+          {/* Atmospheric Option B playmat inlay */}
+          <div className="arena-vignette" aria-hidden="true" />
+          <div className="arena-medallion" aria-hidden="true" />
+
+          {!view ? (
+            <div style={{ padding: 32, color: '#94a3b8' }}>Connecting to room {joinedRoom}…</div>
+          ) : (
+            <>
+              {opponents.length > 0 && (
+                <div className={`opponents-grid count-${Math.min(5, opponents.length)}`}>
+                  {opponents.map((opp) => (
+                    <PlayerArea
+                      key={opp.seat}
+                      player={opp}
+                      allPlayers={view.players}
+                      catalog={catalog}
+                      isSelf={false}
+                      isActiveTurn={view.active_player === opp.seat}
+                      hasPriority={view.priority === opp.seat}
+                      mySeat={mySeat}
+                      pendingPickMode={pendingPickMode}
+                      onCommand={sendCommand}
+                      onOpenContextMenu={handleOpenContextMenu}
+                      onOpenPile={handleOpenPile}
+                      onOpenPlayerDetails={setDetailsSeat}
+                      onPickTargetObject={handlePickTargetObject}
+                      onPickTargetPlayer={handlePickTargetPlayer}
+                    />
+                  ))}
+                </div>
+              )}
+
+              <TurnSkeletonBar
+                view={view}
+                catalog={catalog}
+                mySeat={mySeat}
+                selfPlayer={selfPlayer}
+                onCommand={sendCommand}
+                onOpenStackModal={() => setShowStackModal(true)}
+                onOpenContextMenu={handleOpenContextMenu}
+                onStartArrow={handleStartArrow}
+              />
+
+              {selfPlayer && (
+                <div className="self-area-wrap">
+                  <div className="self-board-slot">
+                    <PlayerArea
+                      player={selfPlayer}
+                      allPlayers={view.players}
+                      catalog={catalog}
+                      isSelf={true}
+                      isActiveTurn={view.active_player === selfPlayer.seat}
+                      hasPriority={view.priority === selfPlayer.seat}
+                      mySeat={mySeat}
+                      pendingPickMode={pendingPickMode}
+                      onCommand={sendCommand}
+                      onOpenContextMenu={handleOpenContextMenu}
+                      onOpenPile={handleOpenPile}
+                      onOpenPlayerDetails={setDetailsSeat}
+                      onPickTargetObject={handlePickTargetObject}
+                      onPickTargetPlayer={handlePickTargetPlayer}
+                    />
+                  </div>
+
+                  <HandArc
+                    player={selfPlayer}
+                    catalog={catalog}
+                    castableIds={castableSet}
+                    mySeat={mySeat}
+                    onCommand={sendCommand}
+                    onOpenContextMenu={handleOpenContextMenu}
+                    onOpenLibraryModal={() => setShowLibraryModal(true)}
+                  />
+                </div>
+              )}
+
+              {/* Phase 5 Click-to-Focus Opponent Inspection Overlay */}
+              {focusedOpponent && (
+                <OpponentFocusDrawer
+                  opponent={focusedOpponent}
+                  allPlayers={view.players}
+                  catalog={catalog}
+                  mySeat={mySeat}
+                  pendingPickMode={pendingPickMode}
+                  onCommand={sendCommand}
+                  onOpenContextMenu={handleOpenContextMenu}
+                  onOpenPile={handleOpenPile}
+                  onOpenPlayerDetails={setDetailsSeat}
+                  onPickTargetObject={handlePickTargetObject}
+                />
+              )}
+            </>
+          )}
+        </div>
+
+        {ui.chatDrawerOpen && <ChatLogPanel mySeat={mySeat} onCommand={sendCommand} />}
+      </div>
+
+      {/* Single lightweight <canvas> VFX overlay (luminous targeting beams + particles, sleeps at idle) */}
+      {view && <VfxCanvas arrows={view.arrows} version={version} focusKey={ui.focusedOpponentSeat} />}
+
+      {/* Isolated 2.5D velocity-tilted drag ghost & hover zoom */}
+      <DragGhost />
+      <CardZoom />
+
+      {contextMenu && view && (
+        <ContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          target={contextMenu.target}
+          mySeat={mySeat}
+          players={view.players}
+          catalog={catalog}
+          onClose={() => setContextMenu(null)}
+          onCommand={sendCommand}
+          onStartAttach={(oid) => setPendingAttachSource(oid)}
+          onStartArrow={handleStartArrow}
+          onOpenLibraryLook={() => setShowLibraryModal(true)}
+        />
+      )}
+
+      {showDeckImport && (
+        <DeckImportModal
+          onClose={() => setShowDeckImport(false)}
+          onImport={handleImportDeck}
+          importStatus={importStatus}
+        />
+      )}
+
+      {showTokenCreator && (
+        <TokenCreatorModal
+          onClose={() => setShowTokenCreator(false)}
+          onCreate={(card, count) => sendCommand(cmd.createToken(card, count))}
+        />
+      )}
+
+      {showStackModal && (
+        <StackPlaceholderModal
+          onClose={() => setShowStackModal(false)}
+          onAdd={(label) => sendCommand(cmd.addStackPlaceholder(label))}
+        />
+      )}
+
+      {openPile && openPilePlayer && (
+        <PileViewerModal
+          title={`${openPilePlayer.name}'s ${
+            openPile.pile === 'graveyard'
+              ? 'Graveyard'
+              : openPile.pile === 'exile'
+                ? 'Exile'
+                : 'Command Zone'
+          }`}
+          objects={openPileObjects}
+          catalog={catalog}
+          mySeat={mySeat}
+          onClose={() => setOpenPile(null)}
+          onCommand={sendCommand}
+        />
+      )}
+
+      {view?.library_view && showLibraryModal && (
+        <LibraryViewerModal
+          libraryView={view.library_view}
+          onClose={() => setShowLibraryModal(false)}
+          onCommand={sendCommand}
+        />
+      )}
+
+      {detailsPlayer && view && (
+        <PlayerDetailsModal
+          player={detailsPlayer}
+          allPlayers={view.players}
+          catalog={catalog}
+          canEdit={mySeat !== null}
+          onClose={() => setDetailsSeat(null)}
+          onCommand={sendCommand}
+        />
+      )}
+
+      {showCheatSheet && <CheatSheetModal onClose={() => setShowCheatSheet(false)} />}
+
+      {toast && <div className="toast-bar">{toast}</div>}
+    </div>
+  );
+};

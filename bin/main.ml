@@ -8,5 +8,8 @@ let () =
        ~summary:
          "Quadrille — deterministic OCaml Commander rules engine, goldfish simulator, and \
           4-player multi-agent pod simulator"
-       [ "pod", Pod_cli.command; "goldfish", Goldfish_cli.command ])
+       [ "pod", Pod_cli.command
+       ; "goldfish", Goldfish_cli.command
+       ; "table", Table_cli.command
+       ])
 ;;

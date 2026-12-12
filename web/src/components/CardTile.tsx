@@ -1,0 +1,251 @@
+import React, { useEffect, useId, useRef } from 'react';
+import {
+  CardRef,
+  VisibleObject,
+  activeFace,
+  faceImageUrl,
+  resolveCard,
+} from '../protocol';
+import { springEngine } from '../engine/springs';
+import { tableStore } from '../store/tableStore';
+
+export type CardImageTier = 'small' | 'normal' | 'large';
+
+export interface CardTileProps {
+  obj?: VisibleObject;
+  card?: CardRef | null;
+  catalog?: ReadonlyMap<number, CardRef>;
+  size?: 'normal' | 'hand' | 'compact' | 'fill';
+  imageTier?: CardImageTier;
+  selected?: boolean;
+  castableHint?: boolean;
+  isDraggingOut?: boolean;
+  isAttachedChild?: boolean;
+  stackCount?: number;
+  stackGroupKey?: string;
+  onToggleStackExpand?: (groupKey: string) => void;
+  arrowAnchorId?: string;
+  enableSpringTap?: boolean;
+  onPointerDown?: (e: React.PointerEvent) => void;
+  onPointerDownObj?: (e: React.PointerEvent, obj: VisibleObject, card: CardRef | null) => void;
+  onClick?: (e: React.MouseEvent) => void;
+  onDoubleClick?: (e: React.MouseEvent) => void;
+  onContextMenu?: (e: React.MouseEvent) => void;
+  onContextMenuObj?: (e: React.MouseEvent, obj: VisibleObject) => void;
+}
+
+function getFrameToneClass(card: CardRef | null): string {
+  if (!card) return 'tone-A';
+  const mc = card.mana_cost || '';
+  const tl = (card.type_line || '').toLowerCase();
+  const colors = ['W', 'U', 'B', 'R', 'G'].filter((c) => mc.includes(`{${c}}`));
+  if (colors.length > 1) return 'tone-M';
+  if (colors.length === 1) return `tone-${colors[0]}`;
+  if (tl.includes('land')) return 'tone-L';
+  if (card.is_token) return 'tone-T';
+  return 'tone-A';
+}
+
+export const CardTile: React.FC<CardTileProps> = React.memo(
+  ({
+    obj,
+    card: directCard,
+    catalog,
+    size = 'normal',
+    imageTier,
+    selected = false,
+    castableHint = false,
+    isDraggingOut = false,
+    isAttachedChild = false,
+    stackCount,
+    stackGroupKey,
+    onToggleStackExpand,
+    arrowAnchorId,
+    enableSpringTap = true,
+    onPointerDown,
+    onPointerDownObj,
+    onClick,
+    onDoubleClick,
+    onContextMenu,
+    onContextMenuObj,
+  }) => {
+    const uid = useId();
+    const tileRef = useRef<HTMLDivElement | null>(null);
+    const hasMountedRef = useRef(false);
+
+    const card = obj ? resolveCard(obj, catalog) : directCard ?? null;
+    const faceDown = obj?.face_down ?? false;
+    const activeIdx = obj?.active_face ?? 0;
+    const face = card ? activeFace(card, activeIdx) : null;
+
+    const effectiveTier: CardImageTier =
+      imageTier ?? (size === 'compact' ? 'small' : 'normal');
+    const imgUrl = !faceDown ? faceImageUrl(face, effectiveTier) : null;
+
+    const tapped = obj?.tapped ?? false;
+    const flipped = obj?.flipped ?? false;
+    const targetRot = (tapped ? 90 : 0) + (flipped ? 180 : 0);
+    const targetScale = tapped ? 0.94 : 1;
+
+    // Spring-animated 90° tap / 180° flip (zero idle rAF when settled!)
+    useEffect(() => {
+      if (!enableSpringTap || !obj) return;
+      const el = tileRef.current;
+      if (!el) return;
+      const key = `tile:${obj.id}:${uid}`;
+      if (!hasMountedRef.current) {
+        hasMountedRef.current = true;
+        springEngine.attach(key, el, { rot: targetRot, scale: targetScale }, { stiffness: 360, damping: 22 });
+      } else {
+        springEngine.attach(key, el);
+        springEngine.setTarget(key, { rot: targetRot, scale: targetScale }, { stiffness: 360, damping: 22 });
+      }
+    }, [enableSpringTap, obj?.id, uid, targetRot, targetScale]);
+
+    useEffect(() => {
+      if (!enableSpringTap || !obj) return;
+      const key = `tile:${obj.id}:${uid}`;
+      const el = tileRef.current;
+      return () => {
+        springEngine.detach(key, el);
+      };
+    }, [enableSpringTap, obj?.id, uid]);
+
+    const effectiveStackCount = stackCount ?? obj?.stack_count ?? 1;
+    const counterEntries = obj ? Object.entries(obj.counters) : [];
+
+    const classes = ['card-tile', getFrameToneClass(card)];
+    if (size === 'hand') classes.push('hand-size');
+    if (size === 'compact') classes.push('compact');
+    if (size === 'fill') classes.push('fill-size');
+    if (!enableSpringTap && tapped) classes.push('tapped');
+    if (!enableSpringTap && flipped) classes.push('flipped');
+    if (tapped) classes.push('is-tapped');
+    if (selected) classes.push('selected');
+    if (castableHint) classes.push('castable-rim');
+    if (obj?.is_commander) classes.push('is-commander');
+    if (isDraggingOut) classes.push('dragging-origin');
+    if (isAttachedChild) classes.push('attached-child');
+
+    const handlePointerEnter = (e: React.PointerEvent) => {
+      if (tableStore.getDrag()) return;
+      if (card) {
+        tableStore.setHovered({
+          card,
+          activeFace: activeIdx,
+          obj,
+          anchorX: e.clientX,
+        });
+      }
+    };
+
+    const handlePointerLeave = () => {
+      const cur = tableStore.getHovered();
+      if (cur && ((obj && cur.obj?.id === obj.id) || (!obj && cur.card === card))) {
+        tableStore.setHovered(null);
+      }
+    };
+
+    const handlePointerDown =
+      onPointerDown ??
+      (onPointerDownObj && obj ? (e: React.PointerEvent) => onPointerDownObj(e, obj, card) : undefined);
+
+    const handleContextMenu =
+      onContextMenu ??
+      (onContextMenuObj && obj ? (e: React.MouseEvent) => onContextMenuObj(e, obj) : undefined);
+
+    return (
+      <div
+        ref={tileRef}
+        className={classes.join(' ')}
+        data-arrow-anchor={arrowAnchorId}
+        data-object-id={obj?.id}
+        onPointerDown={handlePointerDown}
+        onClick={onClick}
+        onDoubleClick={onDoubleClick}
+        onContextMenu={handleContextMenu}
+        onPointerEnter={handlePointerEnter}
+        onPointerLeave={handlePointerLeave}
+        title={faceDown && !card ? 'Face-down card' : face?.name ?? card?.name}
+      >
+        {faceDown ? (
+          <div className="card-back">
+            <div className="card-back-emblem">Q</div>
+            {card && <div className="card-back-hint">{face?.name ?? card.name}</div>}
+          </div>
+        ) : imgUrl ? (
+          <img
+            src={imgUrl}
+            alt={face?.name ?? card?.name ?? 'Card'}
+            crossOrigin="anonymous"
+            decoding="async"
+            loading="lazy"
+            draggable={false}
+          />
+        ) : (
+          <div className={`card-text-frame ${card?.is_token ? 'token-frame' : ''}`}>
+            <div>
+              <div className="card-text-header">
+                <span className="card-text-name">{face?.name ?? card?.name ?? 'Card'}</span>
+                {face?.mana_cost && <span className="card-text-cost">{face.mana_cost}</span>}
+              </div>
+              <div className="card-text-type">{face?.type_line ?? card?.type_line}</div>
+              {face?.oracle_text && <div className="card-text-body">{face.oracle_text}</div>}
+            </div>
+            {face?.power !== null &&
+            face?.power !== undefined &&
+            face?.toughness !== null &&
+            face?.toughness !== undefined ? (
+              <div className="card-text-pt">
+                {face.power}/{face.toughness}
+              </div>
+            ) : face?.loyalty ? (
+              <div className="card-text-pt loyalty">L:{face.loyalty}</div>
+            ) : null}
+          </div>
+        )}
+
+        {obj && (
+          <>
+            <div className="card-overlay-badges">
+              {obj.is_commander && <span className="card-badge cmd">CMDR</span>}
+              {obj.does_not_untap && <span className="card-badge dnu">LOCKED</span>}
+              {(obj.revealed_to_all || obj.revealed_to_seats.length > 0) && (
+                <span className="card-badge revealed">REV</span>
+              )}
+              {counterEntries.map(([name, count]) => (
+                <span key={name} className="card-badge counter">
+                  {name === '+1/+1' ? `+${count}/+${count}` : name === '-1/-1' ? `-${count}/-${count}` : `${name}: ${count}`}
+                </span>
+              ))}
+              {obj.note && <span className="card-badge note">{obj.note}</span>}
+            </div>
+
+            {effectiveStackCount > 1 && (
+              <button
+                type="button"
+                className="card-stack-pill"
+                title={
+                  stackGroupKey
+                    ? `${effectiveStackCount} identical cards stacked — click to expand`
+                    : `Stack count: ${effectiveStackCount}`
+                }
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (stackGroupKey && onToggleStackExpand) {
+                    onToggleStackExpand(stackGroupKey);
+                  }
+                }}
+              >
+                ×{effectiveStackCount}
+              </button>
+            )}
+          </>
+        )}
+      </div>
+    );
+  },
+);
+
+CardTile.displayName = 'CardTile';

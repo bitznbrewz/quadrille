@@ -27,12 +27,18 @@
   (dune (>= 3.20))
   async
   async_rpc_kernel
+  async_ssl
+  async_websocket
   bin_prot
+  cohttp
+  cohttp-async
+  cohttp_async_websocket
   core
   core_unix
   ppx_jane
   ppx_yojson_conv
   ppx_yojson_conv_lib
   splittable_random
+  uri
   yojson
   (expect_test_helpers_core :with-test)))
