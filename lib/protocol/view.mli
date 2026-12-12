@@ -58,8 +58,36 @@ module Seat_view : sig
     }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 
-  (** Stable-to-volatile board snapshot optimized for compact prompts & KV reuse:
-      non-land glossary, public action deeds, optional social ledger summary,
+  (** Transactional per-seat delta tracker for multi-turn KV-cached conversations:
+      tracks which non-land oracle cards and public action log sequence numbers
+      have already been delivered in committed turns. *)
+  module Prompt_history : sig
+    type t
+
+    module Pending_delta : sig
+      type t
+    end
+
+    val create : unit -> t
+    val commit : t -> Pending_delta.t -> unit
+  end
+
+  (** Build a delta prompt for multi-turn KV-cached conversations WITHOUT mutating
+      [history]. Call [Prompt_history.commit history delta] only after the LLM call
+      succeeds so failed calls never permanently drop glossary or action-log deltas. *)
+  val to_delta_prompt_text
+    :  ?include_verbatim_talk:bool
+    -> ?social_ledger:string
+    -> history:Prompt_history.t
+    -> t
+    -> string * Prompt_history.Pending_delta.t
+
+  (** Stable-to-volatile board snapshot optimized for compact prompts:
+      non-land glossary, recent public action deeds, optional social ledger summary,
       collapsed land mana counts, stack targets, and private hand. *)
-  val to_prompt_text : ?include_verbatim_talk:bool -> ?social_ledger:string -> t -> string
+  val to_prompt_text
+    :  ?include_verbatim_talk:bool
+    -> ?social_ledger:string
+    -> t
+    -> string
 end

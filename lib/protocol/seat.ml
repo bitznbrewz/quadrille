@@ -35,6 +35,18 @@ let to_string = function
   | Seat_3 -> "Seat_3"
 ;;
 
+let of_prefix s =
+  if String.is_prefix s ~prefix:"Seat_0"
+  then Some Seat_0
+  else if String.is_prefix s ~prefix:"Seat_1"
+  then Some Seat_1
+  else if String.is_prefix s ~prefix:"Seat_2"
+  then Some Seat_2
+  else if String.is_prefix s ~prefix:"Seat_3"
+  then Some Seat_3
+  else None
+;;
+
 let next = function
   | Seat_0 -> Seat_1
   | Seat_1 -> Seat_2

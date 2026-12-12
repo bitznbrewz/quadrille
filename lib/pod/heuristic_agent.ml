@@ -269,9 +269,25 @@ let create ?name ~persona () : Seat_agent.t =
     Option.value name ~default:(sprintf "heuristic:%s" (Persona.to_string persona))
   in
   let ledger_ref = ref None in
+  let my_seat_ref = ref Seat.Seat_0 in
   let on_seat_assigned ~game_id:_ ~seat ~deck_name:_ ~deck_primer:_ =
+    my_seat_ref := seat;
     ledger_ref := Some (Table_talk.Social_ledger.empty ~self:seat);
     return ()
+  in
+  let on_deal_agreed ~deal =
+    ledger_ref
+    := Option.map !ledger_ref ~f:(fun l -> Table_talk.Social_ledger.record_deal l deal)
+  in
+  let on_deal_status_changed ~deal ~culprit ~reason =
+    ledger_ref
+    := Option.map !ledger_ref ~f:(fun l ->
+         Table_talk.Social_ledger.apply_deal_verdict
+           l
+           ~self:!my_seat_ref
+           ~deal
+           ~culprit
+           ~reason)
   in
   let decide ~decision_id:_ ~tier:_ ~view ~(prompt : Action.Prompt_kind.t) ~retry_error =
     let action =
@@ -299,38 +315,82 @@ let create ?name ~persona () : Seat_agent.t =
     return (action, Seat_agent.Decision_meta.heuristic ())
   in
   let speak ~window_id:_ ~(trigger : Table_talk.Trigger.t) ~(view : View.Seat_view.t) ~max_chars =
-    let submission =
+    let submission, intent =
       match trigger with
+      | Deal_reply { proposer; allow_counter = _; offer_text = _ } ->
+        let trust =
+          Option.value_map !ledger_ref ~default:0.5 ~f:(fun l ->
+            Table_talk.Social_ledger.trust_of l proposer)
+        in
+        let top_threat = highest_threat_opponent view in
+        let is_top_threat =
+          Option.value_map top_threat ~default:false ~f:(Seat.equal proposer)
+        in
+        if Float.(trust >= 0.35) && not is_top_threat
+        then (
+          let p_str = Seat.to_string proposer in
+          let text =
+            match (view.turn + Seat.to_int proposer + Seat.to_int view.for_seat) mod 4 with
+            | 0 -> sprintf "Agreed, %s—I'll honor this pact through T%d." p_str (view.turn + 1)
+            | 1 -> sprintf "You've got a T%d deal, %s." view.turn p_str
+            | 2 -> sprintf "Count me in, %s; truce stands until T%d." p_str (view.turn + 1)
+            | _ -> sprintf "Accepted, %s—hands off for turn %d." p_str view.turn
+          in
+          ( Table_talk.Submission.Speak
+              { text
+              ; private_plan = Some "Accepting non-binding truce while focusing on table leader."
+              }
+          , Some (Table_talk.Deal_intent.Accept { proposer }) ))
+        else
+          ( Table_talk.Submission.Speak
+              { text =
+                  sprintf
+                    "No deal on T%d, %s—your board and track record look too risky."
+                    view.turn
+                    (Seat.to_string proposer)
+              ; private_plan = Some "Declining deal due to threat/low trust."
+              }
+          , Some (Table_talk.Deal_intent.Decline { proposer }) )
       | Start_of_turn { active } when Seat.equal active view.for_seat && view.turn mod 3 = 0 ->
         (match highest_threat_opponent view with
          | Some threat ->
-           Table_talk.Submission.Speak
-             { text =
-                 sprintf
-                   "%s is pulling ahead on board—anyone want to help keep them in check?"
-                   (Seat.to_string threat)
-             ; private_plan =
-                 Some
-                   (sprintf
-                      "Deflect table aggro onto %s while building my own board."
-                      (Seat.to_string threat))
-             }
-         | None -> Silent)
+           ( Table_talk.Submission.Speak
+               { text =
+                   sprintf
+                     "%s is pulling ahead on board—anyone want to help keep them in check?"
+                     (Seat.to_string threat)
+               ; private_plan =
+                   Some
+                     (sprintf
+                        "Deflect table aggro onto %s while building my own board."
+                        (Seat.to_string threat))
+               }
+           , Some Table_talk.Deal_intent.Banter )
+         | None -> Silent, None)
       | Attack_bargaining { attacker }
         when (not (Seat.equal attacker view.for_seat))
              && Persona.equal persona Politician
              && view.turn >= 3 ->
         (match highest_threat_opponent view with
          | Some threat when not (Seat.equal threat attacker) ->
-           Table_talk.Submission.Speak
-             { text =
-                 sprintf
-                   "Swing at %s instead of me this turn and I'll leave your board alone next cycle."
-                   (Seat.to_string threat)
-             ; private_plan =
-                 Some "Non-binding truce pitch; will still wipe if they overextend."
-             }
-         | _ -> Silent)
+           let text =
+             sprintf
+               "Swing at %s instead of me this turn and I'll leave your board alone next cycle."
+               (Seat.to_string threat)
+           in
+           ( Table_talk.Submission.Speak
+               { text
+               ; private_plan =
+                   Some "Non-binding truce pitch; will still wipe if they overextend."
+               }
+           , Some
+               (Table_talk.Deal_intent.Propose
+                  { to_seat = Some attacker
+                  ; kind = Dont_attack_me
+                  ; summary = sprintf "Don't attack %s this turn" (Seat.to_string view.for_seat)
+                  ; duration_turns = 1
+                  }) )
+         | _ -> Silent, None)
       | High_leverage_stack { caster; spell_name } when not (Seat.equal caster view.for_seat) ->
         let my_summary =
           List.find view.players ~f:(fun p -> Seat.equal p.seat view.for_seat)
@@ -343,28 +403,44 @@ let create ?name ~persona () : Seat_agent.t =
         in
         if Persona.equal persona Stack_watcher && open_mana >= 2 && not has_counter
         then
-          Table_talk.Submission.Speak
-            { text =
-                sprintf
-                  "Bold move casting %s into my open mana—does anyone else have an answer first?"
-                  spell_name
-            ; private_plan =
-                Some "BLUFF: I do not hold Counterspell; baiting another seat to spend removal."
-            }
+          ( Table_talk.Submission.Speak
+              { text =
+                  sprintf
+                    "Bold move casting %s into my open mana—does anyone else have an answer first?"
+                    spell_name
+              ; private_plan =
+                  Some "BLUFF: I do not hold Counterspell; baiting another seat to spend removal."
+              }
+          , Some Table_talk.Deal_intent.Banter )
         else if has_counter
         then
-          Table_talk.Submission.Speak
-            { text =
-                sprintf
-                  "I can stop %s if the table agrees not to swing at me next turn."
-                  spell_name
-            ; private_plan = Some "Holding real Counterspell; fishing for a free turn."
-            }
-        else Silent
-      | _ -> Silent
+          ( Table_talk.Submission.Speak
+              { text =
+                  sprintf
+                    "I can stop %s if the table agrees not to swing at me next turn."
+                    spell_name
+              ; private_plan = Some "Holding real Counterspell; fishing for a free turn."
+              }
+          , Some
+              (Table_talk.Deal_intent.Propose
+                 { to_seat = None
+                 ; kind = Dont_attack_me
+                 ; summary = sprintf "Spare %s next turn if %s is countered" (Seat.to_string view.for_seat) spell_name
+                 ; duration_turns = 1
+                 }) )
+        else Silent, None
+      | _ -> Silent, None
     in
-    return (Table_talk.Submission.sanitize ~max_chars submission)
+    let submission = Table_talk.Submission.sanitize ~max_chars submission in
+    return ({ Seat_agent.Speak_result.submission; intent } : Seat_agent.Speak_result.t)
   in
   let on_game_over ~game_id:_ ~outcome:_ = return () in
-  { name = agent_name; on_seat_assigned; decide; speak; on_game_over }
+  { name = agent_name
+  ; on_seat_assigned
+  ; decide
+  ; speak
+  ; on_deal_agreed
+  ; on_deal_status_changed
+  ; on_game_over
+  }
 ;;

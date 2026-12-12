@@ -11,6 +11,7 @@ module Decision_meta = struct
     ; cached_tokens : int
     ; completion_tokens : int
     ; reasoning_tokens : int
+    ; queued_plan : Action.Turn_plan_step.t list
     }
   [@@deriving sexp]
 
@@ -22,6 +23,19 @@ module Decision_meta = struct
     ; cached_tokens = 0
     ; completion_tokens = 0
     ; reasoning_tokens = 0
+    ; queued_plan = []
+    }
+  ;;
+
+  let planned_batch () =
+    { source = Planned_batch
+    ; finish_reason = None
+    ; latency_ms = 0.0
+    ; prompt_tokens = 0
+    ; cached_tokens = 0
+    ; completion_tokens = 0
+    ; reasoning_tokens = 0
+    ; queued_plan = []
     }
   ;;
 
@@ -33,8 +47,20 @@ module Decision_meta = struct
     ; cached_tokens = 0
     ; completion_tokens = 0
     ; reasoning_tokens = 0
+    ; queued_plan = []
     }
   ;;
+end
+
+module Speak_result = struct
+  type t =
+    { submission : Table_talk.Submission.t
+    ; intent : Table_talk.Deal_intent.t option
+    }
+  [@@deriving sexp]
+
+  let silent = { submission = Table_talk.Submission.Silent; intent = None }
+  let of_submission submission = { submission; intent = None }
 end
 
 type t =
@@ -57,7 +83,10 @@ type t =
       -> trigger:Table_talk.Trigger.t
       -> view:View.Seat_view.t
       -> max_chars:int
-      -> Table_talk.Submission.t Deferred.t
+      -> Speak_result.t Deferred.t
+  ; on_deal_agreed : deal:Table_talk.Deal_entry.t -> unit
+  ; on_deal_status_changed :
+      deal:Table_talk.Deal_entry.t -> culprit:Seat.t option -> reason:string -> unit
   ; on_game_over :
       game_id:Ids.Game_id.t
       -> outcome:Event.Game_outcome.t

@@ -11,11 +11,24 @@ module Decision_meta : sig
     ; cached_tokens : int
     ; completion_tokens : int
     ; reasoning_tokens : int
+    ; queued_plan : Action.Turn_plan_step.t list
     }
   [@@deriving sexp]
 
   val heuristic : ?latency_ms:float -> unit -> t
+  val planned_batch : unit -> t
   val timeout : latency_ms:float -> t
+end
+
+module Speak_result : sig
+  type t =
+    { submission : Table_talk.Submission.t
+    ; intent : Table_talk.Deal_intent.t option
+    }
+  [@@deriving sexp]
+
+  val silent : t
+  val of_submission : Table_talk.Submission.t -> t
 end
 
 (** Pluggable async interface for a single seat pilot.
@@ -41,7 +54,10 @@ type t =
       -> trigger:Table_talk.Trigger.t
       -> view:View.Seat_view.t
       -> max_chars:int
-      -> Table_talk.Submission.t Deferred.t
+      -> Speak_result.t Deferred.t
+  ; on_deal_agreed : deal:Table_talk.Deal_entry.t -> unit
+  ; on_deal_status_changed :
+      deal:Table_talk.Deal_entry.t -> culprit:Seat.t option -> reason:string -> unit
   ; on_game_over :
       game_id:Ids.Game_id.t
       -> outcome:Event.Game_outcome.t

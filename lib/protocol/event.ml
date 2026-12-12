@@ -26,6 +26,7 @@ module Decision_source = struct
     | Heuristic
     | Fallback_after_error of string
     | Timeout_fallback
+    | Planned_batch
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
@@ -128,6 +129,12 @@ module Payload = struct
         ; reason : Elimination_reason.t
         }
     | Game_ended of { outcome : Game_outcome.t }
+    | Deal_agreed of { deal : Table_talk.Deal_entry.t }
+    | Deal_status_changed of
+        { deal : Table_talk.Deal_entry.t
+        ; culprit : Seat.t option
+        ; reason : string
+        }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
@@ -152,7 +159,7 @@ let to_transcript_line ~reveal_private t =
   | Phase_changed _ | Auto_pass_compressed _ -> None
   | Decision_recorded { seat; source; action_summary; latency_ms; _ } ->
     (match source with
-     | Llm | Heuristic -> None
+     | Llm | Heuristic | Planned_batch -> None
      | Fallback_after_error err ->
        if reveal_private
        then
@@ -252,6 +259,47 @@ let to_transcript_line ~reveal_private t =
          (Seat.to_string utterance.speaker)
          utterance.text
          plan)
+  | Deal_agreed { deal } ->
+    Some
+      (sprintf
+         "%s DEAL AGREED (%s <-> %s, %s until T%d): \"%s\""
+         prefix
+         (Seat.to_string deal.proposer)
+         (Seat.to_string deal.counterparty)
+         (Table_talk.Deal_kind.to_short_string deal.kind)
+         deal.expires_turn
+         deal.summary)
+  | Deal_status_changed { deal; culprit; reason } ->
+    (match deal.status with
+     | Honored ->
+       Some
+         (sprintf
+            "%s DEAL HONORED (%s <-> %s): %s"
+            prefix
+            (Seat.to_string deal.proposer)
+            (Seat.to_string deal.counterparty)
+            reason)
+     | Broken ->
+       let by_str =
+         Option.value_map culprit ~default:"unknown" ~f:Seat.to_string
+       in
+       Some
+         (sprintf
+            "%s DEAL BROKEN by %s (%s <-> %s): %s"
+            prefix
+            by_str
+            (Seat.to_string deal.proposer)
+            (Seat.to_string deal.counterparty)
+            reason)
+     | Expired ->
+       Some
+         (sprintf
+            "%s DEAL EXPIRED (%s <-> %s): %s"
+            prefix
+            (Seat.to_string deal.proposer)
+            (Seat.to_string deal.counterparty)
+            reason)
+     | Active -> None)
   | Player_eliminated { seat; reason } ->
     Some
       (sprintf
@@ -265,4 +313,204 @@ let to_transcript_line ~reveal_private t =
          "%s === GAME OVER: %s ==="
          prefix
          (Sexp.to_string (Game_outcome.sexp_of_t outcome)))
+;;
+
+(** Incremental structured-deed extractor over [Event.t list].
+
+    Engine string contracts depended on (verified by expect test in [test/pod]):
+    - [Life_changed.reason] prefixes for combat damage: ["combat ("] and ["trample ("]
+    - [Stack_resolved.effect_summary]:
+      - ["Destroyed "] or ["destroyed "] for destroy/board-wipe attribution
+      - ["Dealt <N> damage to <Seat_K | creature_name>"] for direct damage / burn-kill SBA
+      - ["Entered battlefield and dealt <N> to each opponent"] for ETB table burn *)
+module Deed_tracker = struct
+  type event = t
+
+  type t =
+    { mutable processed_count : int
+    ; mutable max_seq : int
+    ; mutable current_attacker : Seat.t option
+    ; mutable in_combat_damage : bool
+    ; stack_casters : (Seat.t * int) Ids.Stack_item_id.Table.t
+    ; counter_casts_by_target : (Seat.t * int) list Ids.Stack_item_id.Table.t
+    ; mutable pending_pre_resolve_destroys : (int * Seat.t * string) list
+    ; mutable last_burn_resolve : (Seat.t * string * int * int) option
+    }
+
+  let create () =
+    { processed_count = 0
+    ; max_seq = 0
+    ; current_attacker = None
+    ; in_combat_damage = false
+    ; stack_casters = Ids.Stack_item_id.Table.create ()
+    ; counter_casts_by_target = Ids.Stack_item_id.Table.create ()
+    ; pending_pre_resolve_destroys = []
+    ; last_burn_resolve = None
+    }
+  ;;
+
+  let process_event t ~emit (ev : event) =
+    let seq = Ids.Event_seq.to_int ev.seq in
+    if seq > t.max_seq then t.max_seq <- seq;
+    match ev.payload with
+    | Turn_started _ ->
+      t.current_attacker <- None;
+      t.in_combat_damage <- false;
+      t.pending_pre_resolve_destroys <- [];
+      t.last_burn_resolve <- None
+    | Phase_changed { phase; _ } ->
+      t.pending_pre_resolve_destroys <- [];
+      t.last_burn_resolve <- None;
+      t.in_combat_damage <- Phase.equal phase Combat_damage;
+      if not t.in_combat_damage
+      then (
+        match phase with
+        | Declare_attackers | Declare_blockers -> ()
+        | _ -> t.current_attacker <- None)
+    | Combat_declared { attacker_seat; _ } ->
+      t.current_attacker <- Some attacker_seat;
+      t.pending_pre_resolve_destroys <- [];
+      t.last_burn_resolve <- None
+    | Life_changed { seat = victim; old_life; new_life; reason } ->
+      if new_life < old_life
+         && (String.is_prefix reason ~prefix:"combat ("
+             || String.is_prefix reason ~prefix:"trample (")
+      then (
+        match t.current_attacker with
+        | Some attacker when not (Seat.equal attacker victim) ->
+          emit
+            seq
+            (Table_talk.Public_deed.Combat_damage
+               { seq; attacker; victim; amount = old_life - new_life })
+        | _ -> ())
+    | Combat_damage_dealt _ ->
+      t.current_attacker <- None;
+      t.in_combat_damage <- false;
+      t.pending_pre_resolve_destroys <- [];
+      t.last_burn_resolve <- None
+    | Spell_cast { seat; stack_id; target; _ } ->
+      Hashtbl.set t.stack_casters ~key:stack_id ~data:(seat, seq);
+      (match target with
+       | Some (Action.Target.Stack_item target_id) ->
+         Hashtbl.add_multi t.counter_casts_by_target ~key:target_id ~data:(seat, seq)
+       | _ -> ());
+      t.pending_pre_resolve_destroys <- [];
+      t.last_burn_resolve <- None
+    | Stack_countered { stack_id; card_name; countered_by } ->
+      t.pending_pre_resolve_destroys <- [];
+      t.last_burn_resolve <- None;
+      (match Hashtbl.find t.stack_casters stack_id with
+       | Some (victim, _victim_cast_seq) when not (Seat.equal countered_by victim) ->
+         let counter_cast_seq =
+           Hashtbl.find_multi t.counter_casts_by_target stack_id
+           |> List.find_map ~f:(fun (caster, cast_seq) ->
+             if Seat.equal caster countered_by then Some cast_seq else None)
+         in
+         Hashtbl.remove t.counter_casts_by_target stack_id;
+         let deed_seq = Option.value counter_cast_seq ~default:seq in
+         emit
+           seq
+           (Table_talk.Public_deed.Countered_spell
+              { seq = deed_seq; actor = countered_by; victim; card_name })
+       | _ -> ())
+    | Permanent_destroyed { owner; card_name; _ } ->
+      (match t.last_burn_resolve with
+       | Some (actor, spell_name, burn_resolve_seq, burn_cast_seq)
+         when seq - burn_resolve_seq <= 5 ->
+         if not (Seat.equal actor owner)
+         then
+           emit
+             seq
+             (Table_talk.Public_deed.Destroyed_permanent
+                { seq = burn_cast_seq; actor; victim = owner; card_name; spell_name })
+       | _ ->
+         if not t.in_combat_damage
+         then
+           t.pending_pre_resolve_destroys
+           <- (seq, owner, card_name) :: t.pending_pre_resolve_destroys)
+    | Stack_resolved { stack_id; controller = actor; card_name = spell_name; effect_summary } ->
+      t.last_burn_resolve <- None;
+      let deed_seq =
+        match Hashtbl.find t.stack_casters stack_id with
+        | Some (_caster, cast_seq) -> cast_seq
+        | None -> seq
+      in
+      if String.is_substring effect_summary ~substring:"Destroyed "
+         || String.is_substring effect_summary ~substring:"destroyed "
+      then
+        List.iter (List.rev t.pending_pre_resolve_destroys) ~f:(fun (dseq, victim, card_name) ->
+          if seq - dseq <= 20 && not (Seat.equal actor victim)
+          then
+            emit
+              seq
+              (Table_talk.Public_deed.Destroyed_permanent
+                 { seq = deed_seq; actor; victim; card_name; spell_name }));
+      t.pending_pre_resolve_destroys <- [];
+      if String.is_prefix effect_summary ~prefix:"Dealt "
+      then (
+        let after = String.drop_prefix effect_summary 6 in
+        match String.substr_index after ~pattern:" damage to " with
+        | Some idx ->
+          let amt_s = String.prefix after idx |> String.strip in
+          let tgt_s = String.drop_prefix after (idx + 11) |> String.strip in
+          (match Int.of_string_opt amt_s, Seat.of_prefix tgt_s with
+           | Some amount, Some victim when not (Seat.equal actor victim) ->
+             emit
+               seq
+               (Table_talk.Public_deed.Spell_damage
+                  { seq = deed_seq; actor; victim; amount; spell_name })
+           | Some _, None -> t.last_burn_resolve <- Some (actor, spell_name, seq, deed_seq)
+           | _ -> ())
+        | None -> ())
+      else if String.is_prefix effect_summary ~prefix:"Entered battlefield and dealt "
+      then (
+        let after = String.drop_prefix effect_summary 30 in
+        match String.substr_index after ~pattern:" to each opponent" with
+        | Some idx ->
+          let amt_s = String.prefix after idx |> String.strip in
+          (match Int.of_string_opt amt_s with
+           | Some amount ->
+             List.iter (Seat.opponents actor) ~f:(fun victim ->
+               emit
+                 seq
+                 (Table_talk.Public_deed.Spell_damage
+                    { seq = deed_seq; actor; victim; amount; spell_name }))
+           | None -> ())
+        | None -> ())
+    | _ -> ()
+  ;;
+
+  let advance t (events : event list) =
+    let rec drop_prefix n xs =
+      if n <= 0
+      then xs
+      else (
+        match xs with
+        | [] -> []
+        | _ :: tl -> drop_prefix (n - 1) tl)
+    in
+    let deeds_rev = ref [] in
+    let newly = drop_prefix t.processed_count events in
+    let count = ref 0 in
+    List.iter newly ~f:(fun ev ->
+      incr count;
+      process_event
+        t
+        ~emit:(fun _resolve_seq deed -> deeds_rev := deed :: !deeds_rev)
+        ev);
+    t.processed_count <- t.processed_count + !count;
+    t.max_seq, List.rev !deeds_rev
+  ;;
+end
+
+let extract_public_deeds_since ~after_seq (events : t list) =
+  let tracker = Deed_tracker.create () in
+  let deeds_rev = ref [] in
+  List.iter events ~f:(fun ev ->
+    Deed_tracker.process_event
+      tracker
+      ~emit:(fun resolve_seq deed ->
+        if resolve_seq > after_seq then deeds_rev := deed :: !deeds_rev)
+      ev);
+  Int.max after_seq tracker.max_seq, List.rev !deeds_rev
 ;;

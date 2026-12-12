@@ -92,3 +92,23 @@ type t =
   | Declare_blockers of Block_assignment.t list
   | Choose_option_indices of int list
 [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+
+(** Ordered follow-up step in a main-phase turn plan executed sequentially by
+    [Match_runner] while the stack stays empty and no opponent intervenes. *)
+module Turn_plan_step : sig
+  type action := t
+
+  type t =
+    | Play_or_cast of
+        { card_id : Ids.Card_instance_id.t
+        ; target : Target.t option
+        ; mana_constraint : Mana_constraint.t option
+        }
+    | Pass of { standing_yield : Standing_yield.t option }
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+
+  (** Resolve a planned step against the engine's current legal priority choices.
+      Returns [None] if the card is no longer playable/castable or target is ambiguous,
+      signaling [Match_runner] to abort the plan and fall back to a live decision. *)
+  val resolve_in_choices : t -> Legal_choice.t list -> action option
+end

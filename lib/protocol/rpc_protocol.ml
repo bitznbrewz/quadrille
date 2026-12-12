@@ -34,7 +34,13 @@ module Server_message = struct
         { game_id : Ids.Game_id.t
         ; outcome : Event.Game_outcome.t
         }
-  [@@deriving sexp, bin_io, compare, equal, yojson]
+    | Deal_agreed of { deal : Table_talk.Deal_entry.t }
+    | Deal_status_changed of
+        { deal : Table_talk.Deal_entry.t
+        ; culprit : Seat.t option
+        ; reason : string
+        }
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
 module Client_message = struct
@@ -52,7 +58,12 @@ module Client_message = struct
         ; submission : Table_talk.Submission.t
         }
     | Lookup_rules of { query : string }
-  [@@deriving sexp, bin_io, compare, equal, yojson]
+    | Speech_response_with_intent of
+        { window_id : Ids.Talk_window_id.t
+        ; submission : Table_talk.Submission.t
+        ; intent : Table_talk.Deal_intent.t option
+        }
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
 module Rules_hit = struct
@@ -61,7 +72,7 @@ module Rules_hit = struct
     ; title : string
     ; text : string
     }
-  [@@deriving sexp, bin_io, compare, equal, yojson]
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
 module Join_query = struct
@@ -73,7 +84,9 @@ module Action_query = struct
 end
 
 module Speech_query = struct
-  type t = Seat.t * Ids.Talk_window_id.t * Table_talk.Submission.t [@@deriving bin_io]
+  type t =
+    Seat.t * Ids.Talk_window_id.t * Table_talk.Submission.t * Table_talk.Deal_intent.t option
+  [@@deriving bin_io]
 end
 
 module Unit_or_error_str = struct
@@ -87,7 +100,7 @@ end
 let join_seat_rpc =
   Rpc.Pipe_rpc.create
     ~name:"commander.join_seat"
-    ~version:1
+    ~version:2
     ~bin_query:Join_query.bin_t
     ~bin_response:Server_message.bin_t
     ~bin_error:String.bin_t
@@ -106,7 +119,7 @@ let submit_action_rpc =
 let submit_speech_rpc =
   Rpc.Rpc.create
     ~name:"commander.submit_speech"
-    ~version:1
+    ~version:2
     ~bin_query:Speech_query.bin_t
     ~bin_response:Unit_or_error_str.bin_t
     ~include_in_error_count:Only_on_exn
