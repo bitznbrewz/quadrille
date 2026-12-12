@@ -163,10 +163,39 @@ type combat_state =
   ; mutable blockers_declared : bool
   ; mutable blocks : Action.Block_assignment.t list
   ; mutable blocked_attackers : Ids.Card_instance_id.Set.t
+  ; mutable first_strike_damage_resolved : bool
   ; mutable damage_resolved : bool
   ; mutable prevent_all_combat_damage : bool
   ; mutable sokrates_protected : (Ids.Card_instance_id.t * Seat.t) list
   }
+
+type eval_obj_key =
+  { id : Ids.Card_instance_id.t
+  ; controller : Seat.t
+  ; owner : Seat.t
+  ; timestamp : int
+  ; tapped : bool
+  ; phased_out : bool
+  ; suspected : bool
+  ; cant_be_blocked : bool
+  ; cant_block : bool
+  ; attached_to : Ids.Card_instance_id.t option
+  ; copy_of : Card.Oracle_card.t option
+  ; subtypes : Subtype.t list
+  ; plus_one : int
+  ; minus_one : int
+  ; vow : int
+  }
+[@@deriving equal]
+
+type eval_cache_key =
+  { active_seat : Seat.t
+  ; player_lives : int * int * int * int
+  ; player_hands : int * int * int * int
+  ; effect_states : (int * int * bool) list
+  ; objects : eval_obj_key list
+  }
+[@@deriving equal]
 
 type t =
   { game_id : Ids.Game_id.t
@@ -196,7 +225,7 @@ type t =
   ; mutable pending_continuation : choice_continuation option
   ; mutable pending_target_choices :
       (Ids.Stack_item_id.t * Seat.t * string * Action.Target.t list) list
-  ; mutable goad_rejects_on_prompt : int
+  ; mutable attack_rejects_on_prompt : int
   ; mutable combat : combat_state
   ; mutable next_card_id : Ids.Card_instance_id.t
   ; mutable next_stack_id : Ids.Stack_item_id.t
@@ -210,7 +239,8 @@ type t =
   ; mutable outcome : Event.Game_outcome.t option
   ; mutable exquisite_sanguine_ticks : int
   ; mutable in_exquisite_sanguine_shortcut : bool
-  ; mutable eval_cache : (int * Evaluated_characteristics.t Ids.Card_instance_id.Map.t) option
+  ; mutable eval_cache :
+      (eval_cache_key * Evaluated_characteristics.t Ids.Card_instance_id.Map.t) option
   ; mutable raw_priority_checks : int
   ; mutable auto_passes_compressed : int
   ; mutable decisions_requested : int
@@ -435,59 +465,64 @@ let static_effects_for_object
   from_extra_kws @ from_urza_token @ from_vow @ from_statics
 ;;
 
-let eval_state_signature t =
-  let h = ref (Hashtbl.hash (Seat.to_int t.active_seat, List.length t.battlefield, List.length t.active_effects)) in
-  Array.iter t.players ~f:(fun p ->
-    h := (!h * 131) + p.life + (List.length p.hand * 17));
-  List.iter t.active_effects ~f:(fun e ->
-    h := (!h * 37) + e.id + (e.timestamp * 7));
-  List.iter t.battlefield ~f:(fun id ->
-    match find_obj t id with
-    | None -> ()
-    | Some o ->
-      let flags =
-        (if o.tapped then 1 else 0)
-        + (if o.phased_out then 2 else 0)
-        + (if o.suspected then 4 else 0)
-        + (if o.cant_be_blocked_this_turn then 8 else 0)
-        + (if o.cant_block_this_turn then 16 else 0)
-        + (if Option.is_some o.copy_of then 32 else 0)
-      in
-      let att = Option.value_map o.attached_to ~default:0 ~f:Ids.Card_instance_id.to_int in
-      let c_plus = Cr_object.counter_count o Plus_one in
-      let c_minus = Cr_object.counter_count o Minus_one in
-      let c_vow = Cr_object.counter_count o Vow in
-      h
-      := (!h * 67)
-         + Ids.Card_instance_id.to_int id
-         + (Seat.to_int o.controller * 11)
-         + (o.timestamp * 3)
-         + (flags * 19)
-         + (att * 23)
-         + (c_plus * 29)
-         + (c_minus * 31)
-         + (c_vow * 41));
-  !h
+let is_effect_currently_active t (eff : Cr_layers.Continuous_effect.t) =
+  match eff.duration with
+  | While_source_on_battlefield ->
+    (match eff.source_id with
+     | None -> true
+     | Some sid ->
+       (match find_obj t sid with
+        | Some o -> Zone.equal o.zone Battlefield && not o.phased_out
+        | None -> false))
+  | Until_end_of_turn | Until_controllers_next_turn | Permanent_indefinite -> true
+;;
+
+let eval_cache_key_now t : eval_cache_key =
+  let p0 = t.players.(0) in
+  let p1 = t.players.(1) in
+  let p2 = t.players.(2) in
+  let p3 = t.players.(3) in
+  let effect_states =
+    List.map t.active_effects ~f:(fun e -> e.id, e.timestamp, is_effect_currently_active t e)
+  in
+  let objects =
+    List.filter_map t.battlefield ~f:(fun id ->
+      match find_obj t id with
+      | None -> None
+      | Some o ->
+        Some
+          { id
+          ; controller = o.controller
+          ; owner = o.owner
+          ; timestamp = o.timestamp
+          ; tapped = o.tapped
+          ; phased_out = o.phased_out
+          ; suspected = o.suspected
+          ; cant_be_blocked = o.cant_be_blocked_this_turn
+          ; cant_block = o.cant_block_this_turn
+          ; attached_to = o.attached_to
+          ; copy_of = o.copy_of
+          ; subtypes = o.subtypes
+          ; plus_one = Cr_object.counter_count o Plus_one
+          ; minus_one = Cr_object.counter_count o Minus_one
+          ; vow = Cr_object.counter_count o Vow
+          })
+  in
+  { active_seat = t.active_seat
+  ; player_lives = p0.life, p1.life, p2.life, p3.life
+  ; player_hands = List.length p0.hand, List.length p1.hand, List.length p2.hand, List.length p3.hand
+  ; effect_states
+  ; objects
+  }
 ;;
 
 let evaluate_battlefield t =
-  let sig_now = eval_state_signature t in
+  let key_now = eval_cache_key_now t in
   match t.eval_cache with
-  | Some (cached_sig, cached_map) when cached_sig = sig_now -> cached_map
+  | Some (cached_key, cached_map) when equal_eval_cache_key cached_key key_now -> cached_map
   | _ ->
     let bf_objs = List.filter_map t.battlefield ~f:(find_obj t) in
-    let active_effects =
-      List.filter t.active_effects ~f:(fun eff ->
-        match eff.duration with
-        | While_source_on_battlefield ->
-          (match eff.source_id with
-           | None -> true
-           | Some sid ->
-             (match find_obj t sid with
-              | Some o -> Zone.equal o.zone Battlefield && not o.phased_out
-              | None -> false))
-        | Until_end_of_turn | Until_controllers_next_turn | Permanent_indefinite -> true)
-    in
+    let active_effects = List.filter t.active_effects ~f:(is_effect_currently_active t) in
     let result =
       Cr_layers.evaluate_battlefield
         ~ctx:(eval_context t)
@@ -495,7 +530,7 @@ let evaluate_battlefield t =
         ~active_effects
         ~static_effects_for:static_effects_for_object
     in
-    t.eval_cache <- Some (sig_now, result);
+    t.eval_cache <- Some (key_now, result);
     result
 ;;
 
@@ -989,7 +1024,7 @@ let remove_from_zone t (obj : Cr_object.t) =
   | Graveyard -> owner_p.graveyard <- drop owner_p.graveyard
   | Exile -> owner_p.exile <- drop owner_p.exile
   | Command -> owner_p.command_zone <- drop owner_p.command_zone
-  | Stack -> ()
+  | Stack | Outside_game -> ()
 ;;
 
 let check_trigger_condition t ~(obj : Cr_object.t) ~(controller : Seat.t) (cond : Dsl.Trigger_condition.t) =
@@ -1143,11 +1178,13 @@ let move_object_to_zone t (obj : Cr_object.t) ~(to_zone : Zone.t) ?(to_top = tru
       fire_triggers_for_event t ~event:On_dies_self ~only_source:obj.id ();
       if was_creature
       then fire_triggers_for_event t ~event:On_dies_any_creature ());
-    (* Return any permanents exiled by Grasp of Fate when it leaves battlefield (via full ETB pipeline!) *)
+    (* Return any permanents exiled by Grasp of Fate when it leaves battlefield (via full ETB pipeline!),
+       skipping any card whose owner has already left the game (CR 800.4a). *)
     if String.equal obj.oracle.name "Grasp of Fate"
     then
       Hashtbl.iter t.objects ~f:(fun exiled_obj ->
         if Zone.equal exiled_obj.zone Exile
+           && (player t exiled_obj.owner).alive
            && Option.equal Ids.Card_instance_id.equal exiled_obj.exiled_by (Some obj.id)
         then (
           exiled_obj.exiled_by <- None;
@@ -1193,7 +1230,7 @@ let move_object_to_zone t (obj : Cr_object.t) ~(to_zone : Zone.t) ?(to_top = tru
          ()
    | Exile -> owner_p.exile <- obj.id :: owner_p.exile
    | Command -> owner_p.command_zone <- obj.id :: owner_p.command_zone
-   | Stack -> ());
+   | Stack | Outside_game -> ());
   (* CR 903.9a: Commander entering graveyard or exile is eligible for return to CZ on next SBA *)
   if obj.is_commander && (Zone.equal final_to_zone Graveyard || Zone.equal final_to_zone Exile)
   then t.commanders_pending_cz_sba <- obj.id :: t.commanders_pending_cz_sba;
@@ -1644,16 +1681,25 @@ let eliminate_player t seat reason =
   then (
     p.alive <- false;
     (* CR 800.4a:
-       1. All objects owned by the leaving player leave the game.
+       1. ALL objects owned by the leaving player in EVERY zone leave the game (Outside_game).
        2. All control-changing effects granting control to the leaving player end immediately.
-       3. Remaining permanents on battlefield controlled by the leaving player (e.g. entered
-          directly under their control without a prior controller) are exiled; permanents
-          donated via control-changing effects revert to their owner/previous controller! *)
-    let owned_on_bf =
-      List.filter t.battlefield ~f:(fun id -> Seat.equal (obj_exn t id).owner seat)
-      |> Ids.Card_instance_id.Set.of_list
+       3. Remaining permanents on the battlefield still controlled by the leaving player (i.e.
+          they entered directly under their control without a control-changing effect, such as
+          Pendant of Prosperity) are exiled; permanents donated via Set_controller revert to
+          their previous surviving controller or owner.
+       4. Goad effects created by the leaving player expire immediately. *)
+    let all_owned_ids =
+      Hashtbl.fold t.objects ~init:Ids.Card_instance_id.Set.empty ~f:(fun ~key:id ~data:o acc ->
+        if Seat.equal o.owner seat then Set.add acc id else acc)
     in
-    (* End all continuous effects granting control to [seat], or whose source leaves *)
+    (* Track which battlefield permanents were controlled by [seat] via a Set_controller effect *)
+    let donated_to_seat_ids =
+      List.fold t.active_effects ~init:Ids.Card_instance_id.Set.empty ~f:(fun acc eff ->
+        match eff.modification, eff.filter with
+        | Set_controller s, Specific fid when Seat.equal s seat -> Set.add acc fid
+        | _ -> acc)
+    in
+    (* End all continuous effects granting control to [seat], or whose source/target leaves *)
     t.active_effects
     <- List.filter t.active_effects ~f:(fun eff ->
          let grants_to_seat =
@@ -1663,44 +1709,66 @@ let eliminate_player t seat reason =
          in
          let targets_removed =
            match eff.filter with
-           | Specific fid -> Set.mem owned_on_bf fid
+           | Specific fid -> Set.mem all_owned_ids fid
            | _ -> false
          in
          let from_owned_source =
            match eff.source_id with
-           | Some sid -> Set.mem owned_on_bf sid
+           | Some sid -> Set.mem all_owned_ids sid
            | None -> false
          in
          (not grants_to_seat) && (not targets_removed) && not from_owned_source);
-    (* Remove all owned permanents cleanly and update their zone so nothing stays in limbo *)
-    t.battlefield <- List.filter t.battlefield ~f:(fun id -> not (Set.mem owned_on_bf id));
-    Set.iter owned_on_bf ~f:(fun id ->
+    (* Clear all of [seat]'s own zones and move every object owned by [seat] to Outside_game *)
+    p.hand <- [];
+    p.library <- [];
+    p.graveyard <- [];
+    p.exile <- [];
+    p.command_zone <- [];
+    t.battlefield <- List.filter t.battlefield ~f:(fun id -> not (Set.mem all_owned_ids id));
+    Set.iter all_owned_ids ~f:(fun id ->
       let o = obj_exn t id in
-      Cr_object.reset_for_zone_change o ~new_zone:Exile ~new_timestamp:(next_ts t));
-    (* Detach any Auras/Equipment that were attached to removed permanents *)
-    List.iter t.battlefield ~f:(fun id ->
-      let o = obj_exn t id in
-      match o.attached_to with
-      | Some tid when Set.mem owned_on_bf tid -> o.attached_to <- None
-      | _ -> ());
-    (* Restore controller of donated permanents owned by surviving players *)
+      Cr_object.reset_for_zone_change o ~new_zone:Outside_game ~new_timestamp:(next_ts t));
+    (* CR 800.4a: Handle surviving permanents owned by other players that were controlled by [seat] *)
     let eval_after = evaluate_battlefield t in
+    let exiled_direct_ids = ref Ids.Card_instance_id.Set.empty in
     List.iter t.battlefield ~f:(fun id ->
       let o = obj_exn t id in
       if Seat.equal o.controller seat && not (Seat.equal o.owner seat)
-      then (
-        (* If a remaining control-changing effect gives control to an alive player, use that;
-           otherwise revert control to owner! *)
-        let new_ctrl =
-          match Map.find eval_after id with
-          | Some ev when not (Seat.equal ev.controller seat) && (player t ev.controller).alive ->
-            ev.controller
-          | _ -> o.owner
-        in
-        o.controller <- new_ctrl));
-    t.stack <- List.filter t.stack ~f:(fun item -> not (Seat.equal item.controller seat));
+      then
+        if Set.mem donated_to_seat_ids id
+        then (
+          (* Donated via Set_controller: revert to remaining alive Layer-2 controller or owner *)
+          let new_ctrl =
+            match Map.find eval_after id with
+            | Some ev when not (Seat.equal ev.controller seat) && (player t ev.controller).alive ->
+              ev.controller
+            | _ -> o.owner
+          in
+          o.controller <- new_ctrl)
+        else (
+          (* Entered directly under [seat]'s control (e.g. Pendant of Prosperity): exile it! *)
+          exiled_direct_ids := Set.add !exiled_direct_ids id;
+          ignore (move_object_to_zone t o ~to_zone:Exile () : Zone.t)));
+    let departed_ids = Set.union all_owned_ids !exiled_direct_ids in
+    (* Detach any Auras/Equipment that were attached to removed/exiled permanents *)
+    List.iter t.battlefield ~f:(fun id ->
+      let o = obj_exn t id in
+      match o.attached_to with
+      | Some tid when Set.mem departed_ids tid -> o.attached_to <- None
+      | _ -> ());
+    (* Expire any goad effects created by the eliminated player *)
+    Hashtbl.iter t.objects ~f:(fun o ->
+      match o.goaded_by with
+      | Some g when Seat.equal g seat -> o.goaded_by <- None
+      | _ -> ());
+    t.stack
+    <- List.filter t.stack ~f:(fun item ->
+         (not (Seat.equal item.controller seat)) && not (Set.mem all_owned_ids item.source_card_id));
     t.pending_triggers
-    <- List.filter t.pending_triggers ~f:(fun tr -> not (Seat.equal tr.controller seat));
+    <- List.filter t.pending_triggers ~f:(fun tr ->
+         (not (Seat.equal tr.controller seat)) && not (Set.mem all_owned_ids tr.source_id));
+    t.commanders_pending_cz_sba
+    <- List.filter t.commanders_pending_cz_sba ~f:(fun cid -> not (Set.mem all_owned_ids cid));
     ignore (emit t (Player_eliminated { seat; reason }) : Ids.Event_seq.t))
 ;;
 
@@ -1728,16 +1796,59 @@ let destroy_permanent t (obj : Cr_object.t) ~bypass_indestructible =
     true)
 ;;
 
+let sba_state_snapshot t =
+  let alive_bits =
+    (if t.players.(0).alive then 1 else 0)
+    + (if t.players.(1).alive then 2 else 0)
+    + (if t.players.(2).alive then 4 else 0)
+    + (if t.players.(3).alive then 8 else 0)
+  in
+  let damage_list =
+    List.filter_map t.battlefield ~f:(fun id ->
+      match find_obj t id with
+      | Some o ->
+        Some
+          ( id
+          , o.damage_marked
+          , o.deathtouch_damage_marked
+          , Cr_object.counter_count o Loyalty )
+      | None -> None)
+  in
+  eval_cache_key_now t, alive_bits, t.commanders_pending_cz_sba, damage_list
+;;
+
+let equal_sba_snapshot (k1, a1, cz1, d1) (k2, a2, cz2, d2) =
+  equal_eval_cache_key k1 k2
+  && Int.equal a1 a2
+  && List.equal Ids.Card_instance_id.equal cz1 cz2
+  && List.equal
+       (fun (i1, dm1, dt1, l1) (i2, dm2, dt2, l2) ->
+         Ids.Card_instance_id.equal i1 i2
+         && Int.equal dm1 dm2
+         && Bool.equal dt1 dt2
+         && Int.equal l1 l2)
+       d1
+       d2
+;;
+
 (** State-Based Actions (CR 704) looped to fixed point, including CR 903.9a
-    commander return to command zone after death/exile triggers have queued. *)
+    commander return to command zone after death/exile triggers have queued.
+    Detects genuine SBA cycles by checking for repeated states rather than an
+    arbitrary low iteration cap. *)
 let run_sbas t =
   let changed = ref true in
+  let seen_states = ref [] in
   let iters = ref 0 in
-  let max_sba_iters = 64 in
   while !changed do
     incr iters;
-    if !iters > max_sba_iters
-    then failwithf "CR 704 SBA fixed-point loop exceeded %d iterations without converging" max_sba_iters ();
+    let snap = sba_state_snapshot t in
+    if List.exists !seen_states ~f:(equal_sba_snapshot snap)
+    then
+      failwithf
+        "CR 704 SBA fixed-point loop repeated an identical state after %d iterations (true cycle)"
+        !iters
+        ();
+    seen_states := snap :: !seen_states;
     changed := false;
     (* 1. Player elimination: life <= 0, 21+ commander combat damage, empty library draw *)
     List.iter Seat.all ~f:(fun s ->
@@ -1826,7 +1937,8 @@ let run_sbas t =
     List.iter dying_pws ~f:(fun obj ->
       ignore (move_object_to_zone t obj ~to_zone:Graveyard () : Zone.t);
       changed := true);
-    (* 6. CR 704.5m / 704.5n: Unattached Auras go to GY; Equipment on non-creatures unattaches *)
+    (* 6. CR 704.5m / 704.5n / 704.5p: Unattached Auras go to GY; Equipment on non-creatures
+       unattaches; objects that lose Aura/Equipment subtype or point off-battlefield unattach *)
     let eval2 = evaluate_battlefield t in
     List.iter t.battlefield ~f:(fun id ->
       match find_obj t id, Map.find eval2 id with
@@ -1862,6 +1974,27 @@ let run_sbas t =
               obj.attached_to <- None;
               changed := true)
           | None -> ())
+        else (
+          (* CR 704.5p: Object that is neither an Aura nor an Equipment cannot remain attached *)
+          match obj.attached_to with
+          | Some _ ->
+            obj.attached_to <- None;
+            changed := true
+          | None -> ())
+      | Some obj, _ when obj.phased_out ->
+        (* Clean any dangling attachment pointing to an object that left the battlefield entirely *)
+        (match obj.attached_to with
+         | Some tid ->
+           let on_bf =
+             match find_obj t tid with
+             | Some tobj -> Zone.equal tobj.zone Battlefield
+             | None -> false
+           in
+           if not on_bf
+           then (
+             obj.attached_to <- None;
+             changed := true)
+         | None -> ())
       | _ -> ());
     (* 7. CR 704.5j: Legend rule (keep newest timestamp per controller + name) *)
     let legend_groups = Hashtbl.create (module String) in
@@ -4883,14 +5016,26 @@ let can_block ~(blocker : Cr_object.t) ~(blocker_ev : Evaluated_characteristics.
       || Evaluated_characteristics.has_keyword blocker_ev Reach)
 ;;
 
-let resolve_combat_damage t =
+let has_first_strike_in_combat t =
+  let eval = evaluate_battlefield t in
+  let has_fs id =
+    match find_obj t id, Map.find eval id with
+    | Some o, Some ev when Zone.equal o.zone Battlefield && not o.phased_out ->
+      Evaluated_characteristics.has_keyword ev First_strike
+      || Evaluated_characteristics.has_keyword ev Double_strike
+    | _ -> false
+  in
+  List.exists t.combat.attacks ~f:(fun a -> has_fs a.attacker)
+  || List.exists t.combat.blocks ~f:(fun b -> has_fs b.blocker)
+;;
+
+let resolve_combat_damage_step t ~first_strike_only =
   if not (List.is_empty t.combat.attacks)
   then (
     let cmd_events = ref [] in
     let summaries = ref [] in
-    let deal_step ~first_strike_only =
-      let eval = evaluate_battlefield t in
-      List.iter t.combat.attacks ~f:(fun { attacker; defender } ->
+    let eval = evaluate_battlefield t in
+    List.iter t.combat.attacks ~f:(fun { attacker; defender } ->
         match find_obj t attacker, Map.find eval attacker with
         | Some atk_obj, Some atk_ev when Zone.equal atk_obj.zone Battlefield && not atk_obj.phased_out ->
           let atk_fs =
@@ -5035,19 +5180,21 @@ let resolve_combat_damage t =
                      ()
                    : int)))
         | _ -> ());
-      run_sbas_and_flush t
-    in
-    deal_step ~first_strike_only:true;
-    if Option.is_none t.outcome then deal_step ~first_strike_only:false;
+    run_sbas_and_flush t;
     let summary =
       if List.is_empty !summaries
-      then "Blocked combat resolved"
+      then
+        if first_strike_only then "First-strike combat resolved" else "Blocked combat resolved"
       else String.concat ~sep:"; " (List.rev !summaries)
     in
     ignore
       (emit t (Combat_damage_dealt { summary; commander_damage = !cmd_events })
        : Ids.Event_seq.t));
-  t.combat.damage_resolved <- true
+  if first_strike_only
+  then t.combat.first_strike_damage_resolved <- true
+  else (
+    t.combat.first_strike_damage_resolved <- true;
+    t.combat.damage_resolved <- true)
 ;;
 
 let empty_combat () =
@@ -5057,6 +5204,7 @@ let empty_combat () =
   ; blockers_declared = false
   ; blocks = []
   ; blocked_attackers = Ids.Card_instance_id.Set.empty
+  ; first_strike_damage_resolved = false
   ; damage_resolved = false
   ; prevent_all_combat_damage = false
   ; sokrates_protected = []
@@ -5073,6 +5221,18 @@ let empty_all_pools_between_steps t =
 
 let advance_phase t =
   empty_all_pools_between_steps t;
+  (* CR 510.4: After first-strike combat damage priority round ends, stay in Combat_damage
+     to execute the regular combat damage step and its own priority round! *)
+  if Phase.equal t.phase Combat_damage
+     && t.combat.first_strike_damage_resolved
+     && not t.combat.damage_resolved
+  then (
+    t.consecutive_passes <- 0;
+    t.priority_seat
+    <- (if (player t t.active_seat).alive
+        then t.active_seat
+        else Option.value (next_alive_seat t t.active_seat) ~default:t.active_seat))
+  else (
   match Phase.next t.phase with
   | Some next_p ->
     t.phase <- next_p;
@@ -5198,7 +5358,7 @@ let advance_phase t =
          ignore (emit t (Game_ended { outcome }) : Ids.Event_seq.t))
        else
          ignore
-           (emit t (Turn_started { turn = t.turn; active = next_seat }) : Ids.Event_seq.t))
+           (emit t (Turn_started { turn = t.turn; active = next_seat }) : Ids.Event_seq.t)))
 ;;
 
 let perform_untap_step t =
@@ -5435,6 +5595,7 @@ let rec advance t : Engine_intf.Step_result.t =
               then (
                 t.combat.attackers_declared <- true;
                 t.combat.blockers_declared <- true;
+                t.combat.first_strike_damage_resolved <- true;
                 t.combat.damage_resolved <- true;
                 (* CR 508.8: If no creatures are declared as attackers, skip Declare_blockers & Combat_damage *)
                 t.phase <- End_combat;
@@ -5464,7 +5625,7 @@ let rec advance t : Engine_intf.Step_result.t =
                       { eligible_attackers = eligible; legal_defenders = defenders }
                   in
                   t.pending_prompt <- Some (t.active_seat, prompt);
-                  t.goad_rejects_on_prompt <- 0;
+                  t.attack_rejects_on_prompt <- 0;
                   t.decisions_requested <- t.decisions_requested + 1;
                   t.tier_2_decisions <- t.tier_2_decisions + 1;
                   Needs_decision { seat = t.active_seat; tier = Tier_2_strategic; prompt }))
@@ -5506,11 +5667,14 @@ let rec advance t : Engine_intf.Step_result.t =
                    t.tier_2_decisions <- t.tier_2_decisions + 1;
                    Needs_decision { seat = def_seat; tier = Tier_2_strategic; prompt }))
             | Combat_damage when not t.combat.damage_resolved ->
-              resolve_combat_damage t;
+              if (not t.combat.first_strike_damage_resolved) && has_first_strike_in_combat t
+              then resolve_combat_damage_step t ~first_strike_only:true
+              else resolve_combat_damage_step t ~first_strike_only:false;
               (match check_game_over t with
                | Some o -> Finished o
                | None ->
-                 (* CR 510.3–510.4: Priority round in Combat_damage step for combat-damage triggers & instants! *)
+                 (* CR 510.3–510.4: Priority round after each Combat_damage step (both first-strike
+                    and regular damage steps) for triggers & instants! *)
                  t.consecutive_passes <- 0;
                  t.priority_seat
                  <- (if (player t t.active_seat).alive
@@ -6345,7 +6509,7 @@ let apply_action t seat (action : Action.t) =
             && attack_tax_against t ~defender:d ~num_attackers:1 = 0)
         in
         let attacks =
-          if List.is_empty raw_attacks && t.goad_rejects_on_prompt >= 3
+          if List.is_empty raw_attacks && t.attack_rejects_on_prompt >= 3
           then
             List.filter_map eligible_attackers ~f:(fun aid ->
               match find_obj t aid, Map.find eval aid with
@@ -6419,10 +6583,9 @@ let apply_action t seat (action : Action.t) =
         in
         (match goad_err with
          | Some err ->
-           t.goad_rejects_on_prompt <- t.goad_rejects_on_prompt + 1;
+           t.attack_rejects_on_prompt <- t.attack_rejects_on_prompt + 1;
            reject t seat err
          | None ->
-           t.goad_rejects_on_prompt <- 0;
            (* Compute & enforce Propaganda / Ghostly Prison / Sphere of Safety attack taxes *)
            let total_attack_tax =
              List.sum (module Int) Seat.all ~f:(fun def_seat ->
@@ -6442,6 +6605,7 @@ let apply_action t seat (action : Action.t) =
            in
            (match tax_payment with
             | None ->
+              t.attack_rejects_on_prompt <- t.attack_rejects_on_prompt + 1;
               reject
                 t
                 seat
@@ -6449,6 +6613,7 @@ let apply_action t seat (action : Action.t) =
                    "Cannot pay attack tax ({%d}) required by Propaganda/Ghostly Prison/Sphere of Safety"
                    total_attack_tax)
             | Some maybe_plan ->
+              t.attack_rejects_on_prompt <- 0;
               Option.iter maybe_plan ~f:(execute_payment_plan t seat);
               t.pending_prompt <- None;
               t.combat.attackers_declared <- true;
@@ -6501,6 +6666,7 @@ let apply_action t seat (action : Action.t) =
               if List.is_empty attacks
               then (
                 t.combat.blockers_declared <- true;
+                t.combat.first_strike_damage_resolved <- true;
                 t.combat.damage_resolved <- true;
                 t.phase <- End_combat;
                 ignore
@@ -7091,7 +7257,7 @@ let create ~game_id ~seed ?(max_turns = 25) ?(enable_talk = true) ~decks () =
           ; pending_internal_choices = []
           ; pending_continuation = None
           ; pending_target_choices = []
-          ; goad_rejects_on_prompt = 0
+          ; attack_rejects_on_prompt = 0
           ; combat = empty_combat ()
           ; next_card_id = !next_card_id
           ; next_stack_id = Ids.Stack_item_id.of_int 1

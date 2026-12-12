@@ -2291,7 +2291,7 @@ let%expect_test "Item 5: CR 800.4a elimination returns donated permanent to owne
     (Option.is_some aura.attached_to);
   [%expect
     {|
-    After Seat_1 dies: Sol Ring zone=battlefield controller=Seat_0 | Strix zone=exile | Aura zone=graveyard attached=false
+    After Seat_1 dies: Sol Ring zone=battlefield controller=Seat_0 | Strix zone=outside_game | Aura zone=graveyard attached=false
     |}]
 ;;
 

@@ -10,6 +10,7 @@ module Zone : sig
     | Stack
     | Exile
     | Command
+    | Outside_game
   [@@deriving sexp, compare, equal, hash]
 
   val to_string : t -> string

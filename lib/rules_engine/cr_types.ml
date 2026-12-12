@@ -10,6 +10,7 @@ module Zone = struct
     | Stack
     | Exile
     | Command
+    | Outside_game
   [@@deriving sexp, compare, equal, hash]
 
   let to_string = function
@@ -20,6 +21,7 @@ module Zone = struct
     | Stack -> "stack"
     | Exile -> "exile"
     | Command -> "command zone"
+    | Outside_game -> "outside_game"
   ;;
 end
 
@@ -528,7 +530,7 @@ module Cr_object = struct
     (match new_zone with
      | Battlefield | Graveyard | Exile | Stack | Command -> t.visibility <- Public
      | Hand -> t.visibility <- Only [ t.owner ]
-     | Library -> t.visibility <- Hidden_from_all);
+     | Library | Outside_game -> t.visibility <- Hidden_from_all);
     if not (Zone.equal new_zone Battlefield) then t.controller <- t.owner
   ;;
 end
