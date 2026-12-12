@@ -1,0 +1,842 @@
+open! Core
+open Quadrille_table
+module P_seat = Quadrille_protocol.Seat
+module P_card = Quadrille_protocol.Card
+module P_phase = Quadrille_protocol.Phase
+module P_view = Quadrille_protocol.View
+module P_action = Quadrille_protocol.Action
+module P_ids = Quadrille_protocol.Ids
+module P_talk = Quadrille_protocol.Table_talk
+
+module Seat_mapping = struct
+  type t =
+    { my_proto : P_seat.t
+    ; to_proto_map : P_seat.t Int.Map.t
+    ; of_proto_map : Seat.t P_seat.Map.t
+    }
+
+  let create ~my_seat ~(players : View.Player_view.t list) =
+    let all_fit_directly =
+      List.for_all players ~f:(fun p -> p.seat >= 0 && p.seat <= 3)
+      && my_seat >= 0
+      && my_seat <= 3
+    in
+    if all_fit_directly
+    then (
+      let pairs =
+        List.filter_map players ~f:(fun p ->
+          Option.map (P_seat.of_int p.seat) ~f:(fun ps -> p.seat, ps))
+      in
+      let to_proto_map = Int.Map.of_alist_exn pairs in
+      let of_proto_map =
+        List.map pairs ~f:(fun (s, ps) -> ps, s) |> P_seat.Map.of_alist_exn
+      in
+      let my_proto = Option.value (P_seat.of_int my_seat) ~default:P_seat.Seat_0 in
+      { my_proto; to_proto_map; of_proto_map })
+    else (
+      (* 5-6 player table: map self -> Seat_0, up to 3 opponents -> Seat_1..Seat_3 *)
+      let opps =
+        List.filter players ~f:(fun p -> p.seat <> my_seat)
+        |> List.sort ~compare:(fun a b -> Int.compare b.life a.life)
+        |> fun l -> List.take l 3
+      in
+      let proto_slots = [ P_seat.Seat_1; P_seat.Seat_2; P_seat.Seat_3 ] in
+      let opp_pairs =
+        List.zip_with_remainder opps proto_slots
+        |> fst
+        |> List.map ~f:(fun (p, ps) -> p.View.Player_view.seat, ps)
+      in
+      let pairs = (my_seat, P_seat.Seat_0) :: opp_pairs in
+      let to_proto_map = Int.Map.of_alist_exn pairs in
+      let of_proto_map =
+        List.map pairs ~f:(fun (s, ps) -> ps, s) |> P_seat.Map.of_alist_exn
+      in
+      { my_proto = P_seat.Seat_0; to_proto_map; of_proto_map })
+  ;;
+
+  let to_proto t seat = Map.find t.to_proto_map seat
+  let of_proto t ps = Map.find t.of_proto_map ps
+  let my_proto_seat t = t.my_proto
+end
+
+let core_color_to_proto = function
+  | Quadrille_core.Color.White -> P_card.Color.W
+  | Blue -> P_card.Color.U
+  | Black -> P_card.Color.B
+  | Red -> P_card.Color.R
+  | Green -> P_card.Color.G
+;;
+
+let parse_pt_opt (s : string option) : int option =
+  match s with
+  | None -> None
+  | Some raw ->
+    let clean = String.strip raw in
+    if String.is_empty clean
+    then None
+    else (
+      match Int.of_string_opt clean with
+      | Some n -> Some n
+      | None -> Some 2)
+;;
+
+let extract_keywords (oracle : string) : P_card.Keyword.t list =
+  let o = String.lowercase oracle in
+  [ "flying", P_card.Keyword.Flying
+  ; "first strike", P_card.Keyword.First_strike
+  ; "deathtouch", P_card.Keyword.Deathtouch
+  ; "trample", P_card.Keyword.Trample
+  ; "lifelink", P_card.Keyword.Lifelink
+  ; "vigilance", P_card.Keyword.Vigilance
+  ; "haste", P_card.Keyword.Haste
+  ; "reach", P_card.Keyword.Reach
+  ; "flash", P_card.Keyword.Flash
+  ; "indestructible", P_card.Keyword.Indestructible
+  ]
+  |> List.filter_map ~f:(fun (kw, v) ->
+    if String.is_substring o ~substring:kw then Some v else None)
+;;
+
+let infer_effect_spec ~is_land ~is_creature ~type_line ~oracle_text : P_card.Effect_spec.t =
+  let o = String.lowercase oracle_text in
+  let tl = String.lowercase type_line in
+  if is_land
+  then (
+    let cols =
+      [ "plains", P_card.Color.W
+      ; "island", P_card.Color.U
+      ; "swamp", P_card.Color.B
+      ; "mountain", P_card.Color.R
+      ; "forest", P_card.Color.G
+      ]
+      |> List.filter_map ~f:(fun (sub, c) ->
+        if String.is_substring tl ~substring:sub then Some c else None)
+    in
+    let cols =
+      if not (List.is_empty cols)
+      then cols
+      else if String.is_substring o ~substring:"any color"
+              || String.is_substring o ~substring:"commander's color"
+      then [ W; U; B; R; G ]
+      else
+        [ "{w}", P_card.Color.W
+        ; "{u}", P_card.Color.U
+        ; "{b}", P_card.Color.B
+        ; "{r}", P_card.Color.R
+        ; "{g}", P_card.Color.G
+        ]
+        |> List.filter_map ~f:(fun (sym, c) ->
+          if String.is_substring o ~substring:sym then Some c else None)
+    in
+    P_card.Effect_spec.Basic_or_dual_land cols)
+  else if String.is_substring o ~substring:"counter target"
+  then (
+    let noncreature_only = String.is_substring o ~substring:"noncreature" in
+    P_card.Effect_spec.Counter_target_spell { noncreature_only })
+  else if String.is_substring o ~substring:"destroy all creatures"
+          || String.is_substring o ~substring:"exile all creatures"
+  then P_card.Effect_spec.Board_wipe_creatures
+  else if String.is_substring o ~substring:"destroy target creature"
+          || String.is_substring o ~substring:"exile target creature"
+  then
+    P_card.Effect_spec.Destroy_target_permanent
+      { nonland_only = true; creatures_only = true }
+  else if String.is_substring o ~substring:"destroy target"
+          || String.is_substring o ~substring:"exile target"
+  then
+    P_card.Effect_spec.Destroy_target_permanent
+      { nonland_only = true; creatures_only = false }
+  else if String.is_substring o ~substring:"{t}: add" && not is_creature
+  then (
+    let amount = if String.is_substring o ~substring:"add {c}{c}" then 2 else 1 in
+    let produces =
+      if String.is_substring o ~substring:"any color"
+         || String.is_substring o ~substring:"commander's color"
+      then [ P_card.Color.W; U; B; R; G ]
+      else
+        [ "{w}", P_card.Color.W
+        ; "{u}", P_card.Color.U
+        ; "{b}", P_card.Color.B
+        ; "{r}", P_card.Color.R
+        ; "{g}", P_card.Color.G
+        ]
+        |> List.filter_map ~f:(fun (sym, c) ->
+          if String.is_substring o ~substring:sym then Some c else None)
+    in
+    P_card.Effect_spec.Mana_rock { produces; amount })
+  else if String.is_substring o ~substring:"deals "
+          && String.is_substring o ~substring:" damage to "
+  then (
+    let can_target_player =
+      String.is_substring o ~substring:"any target"
+      || String.is_substring o ~substring:"target player"
+      || String.is_substring o ~substring:"target opponent"
+    in
+    P_card.Effect_spec.Direct_damage { amount = 3; can_target_player })
+  else if String.is_substring o ~substring:"draw two cards"
+          || String.is_substring o ~substring:"draw 2 cards"
+  then P_card.Effect_spec.Draw_cards 2
+  else if String.is_substring o ~substring:"draw three cards"
+          || String.is_substring o ~substring:"draw 3 cards"
+  then P_card.Effect_spec.Draw_cards 3
+  else if is_creature
+  then P_card.Effect_spec.Vanilla_creature
+  else P_card.Effect_spec.External
+;;
+
+let card_ref_to_oracle ?(active_face = 0) (card : Card_ref.t) : P_card.Oracle_card.t =
+  let face =
+    List.nth card.faces active_face
+    |> Option.value
+         ~default:
+           { Card_face.name = card.name
+           ; image_uri = None
+           ; art_crop_uri = None
+           ; type_line = card.type_line
+           ; mana_cost = card.mana_cost
+           ; oracle_text = card.oracle_text
+           ; power = card.power
+           ; toughness = card.toughness
+           ; loyalty = card.loyalty
+           }
+  in
+  let tl = String.lowercase face.type_line in
+  let types =
+    [ "land", P_card.Card_type.Land
+    ; "creature", P_card.Card_type.Creature
+    ; "artifact", P_card.Card_type.Artifact
+    ; "enchantment", P_card.Card_type.Enchantment
+    ; "instant", P_card.Card_type.Instant
+    ; "sorcery", P_card.Card_type.Sorcery
+    ]
+    |> List.filter_map ~f:(fun (sub, ty) ->
+      if String.is_substring tl ~substring:sub then Some ty else None)
+  in
+  let types =
+    if not (List.is_empty types)
+    then types
+    else if card.is_land
+    then [ P_card.Card_type.Land ]
+    else [ P_card.Card_type.Artifact ]
+  in
+  let is_legendary = String.is_substring tl ~substring:"legendary" in
+  let mana_cost : P_card.Mana_cost.t =
+    match Quadrille_core.Mana.Cost.of_string (String.strip face.mana_cost) with
+    | Error _ -> P_card.Mana_cost.make ~generic:card.cmc []
+    | Ok c ->
+      let repeat n x = List.init n ~f:(fun _ -> x) in
+      let colored =
+        repeat c.white P_card.Color.W
+        @ repeat c.blue P_card.Color.U
+        @ repeat c.black P_card.Color.B
+        @ repeat c.red P_card.Color.R
+        @ repeat c.green P_card.Color.G
+      in
+      let extra_generic =
+        c.colorless
+        + c.snow
+        + List.sum (module Int) c.special_pips ~f:Quadrille_core.Mana.Special_pip.cmc
+      in
+      { generic = c.generic + extra_generic; colored }
+  in
+  let color_identity =
+    match Quadrille_core.Mana.Cost.of_string (String.strip face.mana_cost) with
+    | Ok c ->
+      Quadrille_core.Mana.Cost.colors c |> List.map ~f:core_color_to_proto
+    | Error _ -> []
+  in
+  let is_creature = List.mem types P_card.Card_type.Creature ~equal:P_card.Card_type.equal in
+  { P_card.Oracle_card.name = face.name
+  ; mana_cost
+  ; types
+  ; is_legendary
+  ; color_identity
+  ; oracle_text = face.oracle_text
+  ; power = parse_pt_opt face.power
+  ; toughness = parse_pt_opt face.toughness
+  ; keywords = extract_keywords face.oracle_text
+  ; effect_spec =
+      infer_effect_spec
+        ~is_land:card.is_land
+        ~is_creature
+        ~type_line:face.type_line
+        ~oracle_text:face.oracle_text
+  }
+;;
+
+let step_to_phase : Step.t -> P_phase.t = function
+  | Untap -> Untap
+  | Upkeep -> Upkeep
+  | Draw -> Draw
+  | First_main -> Precombat_main
+  | Beginning_of_combat -> Begin_combat
+  | Declare_attackers -> Declare_attackers
+  | Declare_blockers -> Declare_blockers
+  | Combat_damage -> Combat_damage
+  | End_of_combat -> End_combat
+  | Second_main -> Postcombat_main
+  | End_step -> End_step
+  | Cleanup -> Cleanup
+;;
+
+let unknown_face_down_oracle : P_card.Oracle_card.t =
+  { name = "Face-down Permanent"
+  ; mana_cost = P_card.Mana_cost.zero
+  ; types = [ Creature ]
+  ; is_legendary = false
+  ; color_identity = []
+  ; oracle_text = ""
+  ; power = Some 2
+  ; toughness = Some 2
+  ; keywords = []
+  ; effect_spec = Vanilla_creature
+  }
+;;
+
+let visible_obj_to_permanent
+      ~mapping
+      ~summoning_sick_ids
+      (obj : View.Visible_object.t)
+  : P_card.Permanent_view.t option
+  =
+  let open Option.Let_syntax in
+  let%bind owner = Seat_mapping.to_proto mapping obj.owner in
+  let%bind controller = Seat_mapping.to_proto mapping obj.controller in
+  let oracle =
+    match obj.card with
+    | Some c -> card_ref_to_oracle ~active_face:obj.active_face c
+    | None -> unknown_face_down_oracle
+  in
+  let plus_one = Counter_map.get obj.counters "+1/+1" in
+  let minus_one = Counter_map.get obj.counters "-1/-1" in
+  Some
+    { P_card.Permanent_view.instance_id = P_ids.Card_instance_id.of_int obj.id
+    ; oracle
+    ; owner
+    ; controller
+    ; is_commander = obj.is_commander
+    ; tapped = obj.tapped
+    ; summoning_sick = Set.mem summoning_sick_ids obj.id
+    ; plus_one_counters = plus_one - minus_one
+    ; damage_marked = 0
+    }
+;;
+
+let visible_obj_to_hand_card (obj : View.Visible_object.t) : P_view.Hand_card_view.t option =
+  Option.map obj.card ~f:(fun c ->
+    { P_view.Hand_card_view.instance_id = P_ids.Card_instance_id.of_int obj.id
+    ; oracle = card_ref_to_oracle ~active_face:obj.active_face c
+    })
+;;
+
+let strip_speaker_prefix (text : string) : string =
+  match String.lsplit2 text ~on:':' with
+  | Some (_, rest) -> String.strip rest
+  | None -> String.strip text
+;;
+
+let build_seat_view
+      ~game_id
+      ~mapping
+      ~my_seat
+      ~deck_name
+      ~summoning_sick_ids
+      ~(log : Visible_log_entry.t list)
+      (view : View.t)
+  : P_view.Seat_view.t
+  =
+  let for_seat = Seat_mapping.my_proto_seat mapping in
+  let active_seat =
+    Seat_mapping.to_proto mapping view.active_player |> Option.value ~default:for_seat
+  in
+  let priority_seat =
+    Option.bind view.priority ~f:(Seat_mapping.to_proto mapping)
+    |> Option.value ~default:for_seat
+  in
+  let player_by_proto =
+    List.filter_map view.players ~f:(fun p ->
+      Option.map (Seat_mapping.to_proto mapping p.seat) ~f:(fun ps -> ps, p))
+    |> P_seat.Map.of_alist_reduce ~f:(fun a _ -> a)
+  in
+  let players : P_view.Public_player_summary.t list =
+    List.map P_seat.all ~f:(fun ps ->
+      match Map.find player_by_proto ps with
+      | None ->
+        { P_view.Public_player_summary.seat = ps
+        ; deck_name = "(Empty Seat)"
+        ; alive = false
+        ; life = 0
+        ; hand_count = 0
+        ; library_count = 0
+        ; graveyard_top = []
+        ; command_zone = []
+        ; commander_casts = 0
+        ; commander_damage_taken = []
+        ; open_mana_sources = 0
+        }
+      | Some p ->
+        let open_mana_sources =
+          Bot_macros.infer_mana_sources ~battlefield:p.battlefield ~summoning_sick_ids
+          |> List.length
+        in
+        let commander_casts =
+          List.sum (module Int) p.commander_casts ~f:(fun c -> c.count)
+        in
+        let commander_damage_taken =
+          List.filter_map p.commander_damage ~f:(fun entry ->
+            Option.map (Seat_mapping.to_proto mapping entry.from_seat) ~f:(fun from_ps ->
+              from_ps, entry.damage))
+        in
+        let graveyard_top =
+          List.take p.graveyard 5
+          |> List.filter_map ~f:(fun o -> Option.map o.card ~f:(fun c -> c.name))
+        in
+        let command_zone = List.filter_map p.command ~f:visible_obj_to_hand_card in
+        let p_deck_name =
+          if p.seat = my_seat
+          then deck_name
+          else (
+            match p.command with
+            | cmd_obj :: _ ->
+              Option.value_map cmd_obj.card ~default:p.name ~f:(fun c ->
+                sprintf "%s (%s)" p.name c.name)
+            | [] -> p.name)
+        in
+        { P_view.Public_player_summary.seat = ps
+        ; deck_name = p_deck_name
+        ; alive = p.life > 0
+        ; life = p.life
+        ; hand_count = p.hand_count
+        ; library_count = p.library_count
+        ; graveyard_top
+        ; command_zone
+        ; commander_casts
+        ; commander_damage_taken
+        ; open_mana_sources
+        })
+  in
+  let battlefield =
+    List.concat_map view.players ~f:(fun p ->
+      List.filter_map p.battlefield ~f:(visible_obj_to_permanent ~mapping ~summoning_sick_ids))
+  in
+  let stack =
+    List.filter_map view.stack ~f:(fun item ->
+      let open Option.Let_syntax in
+      let%bind controller = Seat_mapping.to_proto mapping item.controller in
+      let source_card_id =
+        match item.kind with
+        | Stack_item_kind.Card oid -> P_ids.Card_instance_id.of_int oid
+        | Stack_item_kind.Placeholder { source_object_id; _ } ->
+          P_ids.Card_instance_id.of_int (Option.value source_object_id ~default:item.id)
+      in
+      let oracle_text =
+        Option.value_map item.card ~default:item.label ~f:(fun c -> c.oracle_text)
+      in
+      let target =
+        List.find_map item.targets ~f:(function
+          | Target.Player s ->
+            Option.map (Seat_mapping.to_proto mapping s) ~f:(fun ps ->
+              P_action.Target.Player ps)
+          | Target.Object oid ->
+            Some (P_action.Target.Permanent (P_ids.Card_instance_id.of_int oid)))
+      in
+      Some
+        { P_view.Stack_entry_view.stack_id = P_ids.Stack_item_id.of_int item.id
+        ; source_card_id
+        ; controller
+        ; card_name = item.label
+        ; oracle_text
+        ; target
+        })
+  in
+  let my_hand =
+    List.find view.players ~f:(fun p -> p.seat = my_seat)
+    |> Option.value_map ~default:[] ~f:(fun p ->
+      List.filter_map p.hand ~f:visible_obj_to_hand_card)
+  in
+  let recent_entries = List.rev log |> fun l -> List.take l 24 |> List.rev in
+  let recent_talk =
+    List.filter_map recent_entries ~f:(fun entry ->
+      match entry.kind, entry.actor with
+      | Log_kind.Chat, Some actor ->
+        Option.map (Seat_mapping.to_proto mapping actor) ~f:(fun speaker ->
+          { P_talk.Public_utterance.seq = P_ids.Event_seq.of_int entry.id
+          ; turn = view.turn_number
+          ; speaker
+          ; trigger = P_talk.Trigger.Start_of_turn { active = active_seat }
+          ; text = strip_speaker_prefix entry.text
+          })
+      | _ -> None)
+  in
+  let recent_public_log =
+    List.filter_map recent_entries ~f:(fun entry ->
+      match entry.kind with
+      | Log_kind.Chat -> None
+      | _ -> Some (sprintf "#%d %s" entry.id entry.text))
+  in
+  { P_view.Seat_view.game_id
+  ; for_seat
+  ; turn = view.turn_number
+  ; active_seat
+  ; priority_seat
+  ; phase = step_to_phase view.step
+  ; players
+  ; battlefield
+  ; stack
+  ; my_hand
+  ; privately_revealed_to_me = []
+  ; recent_talk
+  ; recent_public_log
+  }
+;;
+
+let is_main_step = function
+  | Step.First_main | Step.Second_main -> true
+  | _ -> false
+;;
+
+let commander_tax_for (player : View.Player_view.t) (card_name : string) =
+  List.find player.commander_casts ~f:(fun c -> String.equal c.commander_name card_name)
+  |> Option.value_map ~default:0 ~f:(fun c -> c.count * 2)
+;;
+
+let opponent_threat_object_score (obj : View.Visible_object.t) =
+  match Bot_macros.active_face_opt obj with
+  | None -> 5
+  | Some face ->
+    let p = parse_pt_opt face.power |> Option.value ~default:0 in
+    let cmd = if obj.is_commander then 20 else 0 in
+    let tl = String.lowercase face.type_line in
+    let ty =
+      if String.is_substring tl ~substring:"creature"
+      then 15 + (p * 3)
+      else if String.is_substring tl ~substring:"planeswalker"
+      then 22
+      else if String.is_substring tl ~substring:"artifact"
+              || String.is_substring tl ~substring:"enchantment"
+      then 12
+      else 1
+    in
+    cmd + ty
+;;
+
+let choose_spell_target ~mapping ~my_seat ~(view : View.t) (oracle : P_card.Oracle_card.t)
+  : [ `No_target | `Target of P_action.Target.t * Target.t | `No_valid_target ]
+  =
+  let opponent_permanents ~filter =
+    List.concat_map view.players ~f:(fun p ->
+      if p.seat = my_seat then [] else List.filter p.battlefield ~f:filter)
+    |> List.max_elt ~compare:(fun a b ->
+      Int.compare (opponent_threat_object_score a) (opponent_threat_object_score b))
+  in
+  match oracle.effect_spec with
+  | P_card.Effect_spec.Counter_target_spell { noncreature_only } ->
+    let candidate =
+      List.find view.stack ~f:(fun item ->
+        item.controller <> my_seat
+        &&
+        if not noncreature_only
+        then true
+        else
+          Option.value_map item.card ~default:true ~f:(fun c ->
+            not (String.is_substring (String.lowercase c.type_line) ~substring:"creature")))
+    in
+    (match candidate with
+     | None -> `No_valid_target
+     | Some item ->
+       let proto_t = P_action.Target.Stack_item (P_ids.Stack_item_id.of_int item.id) in
+       let table_t =
+         match item.kind with
+         | Stack_item_kind.Card oid -> Target.Object oid
+         | Stack_item_kind.Placeholder { source_object_id = Some oid; _ } -> Target.Object oid
+         | Stack_item_kind.Placeholder { source_object_id = None; _ } ->
+           Target.Player item.controller
+       in
+       `Target (proto_t, table_t))
+  | P_card.Effect_spec.Destroy_target_permanent { nonland_only; creatures_only } ->
+    let filter (obj : View.Visible_object.t) =
+      match obj.card with
+      | None -> not creatures_only
+      | Some c ->
+        let tl = String.lowercase c.type_line in
+        let is_creature = String.is_substring tl ~substring:"creature" in
+        if creatures_only
+        then is_creature
+        else if nonland_only
+        then not c.is_land
+        else true
+    in
+    (match opponent_permanents ~filter with
+     | None -> `No_valid_target
+     | Some obj ->
+       `Target
+         ( P_action.Target.Permanent (P_ids.Card_instance_id.of_int obj.id)
+         , Target.Object obj.id ))
+  | P_card.Effect_spec.Direct_damage { can_target_player; _ } ->
+    let creature_filter (obj : View.Visible_object.t) =
+      Option.value_map obj.card ~default:false ~f:(fun c ->
+        String.is_substring (String.lowercase c.type_line) ~substring:"creature")
+    in
+    (match opponent_permanents ~filter:creature_filter with
+     | Some obj ->
+       `Target
+         ( P_action.Target.Permanent (P_ids.Card_instance_id.of_int obj.id)
+         , Target.Object obj.id )
+     | None when can_target_player ->
+       let best_opp =
+         List.filter view.players ~f:(fun p -> p.seat <> my_seat && p.life > 0)
+         |> List.max_elt ~compare:(fun a b -> Int.compare a.life b.life)
+       in
+       (match best_opp with
+        | Some opp ->
+          (match Seat_mapping.to_proto mapping opp.seat with
+           | Some ps -> `Target (P_action.Target.Player ps, Target.Player opp.seat)
+           | None -> `No_target)
+        | None -> `No_valid_target)
+     | None -> `No_valid_target)
+  | _ -> `No_target
+;;
+
+let legal_priority_choices
+      ~mapping
+      ~my_seat
+      ~land_played_this_turn
+      ~summoning_sick_ids
+      (view : View.t)
+  : (P_action.Legal_choice.t * Bot_macros.Macro.t) list
+  =
+  let pass_entry = P_action.Legal_choice.Pass, Bot_macros.Macro.Pass_priority in
+  match List.find view.players ~f:(fun p -> p.seat = my_seat) with
+  | None -> [ pass_entry ]
+  | Some me ->
+    let sorcery_window =
+      view.active_player = my_seat
+      && is_main_step view.step
+      && List.is_empty view.stack
+    in
+    let land_choices =
+      if (not sorcery_window) || land_played_this_turn
+      then []
+      else
+        List.filter_map me.hand ~f:(fun obj ->
+          match obj.card, Bot_macros.active_face_opt obj with
+          | Some card, Some face when card.is_land ->
+            let choice =
+              P_action.Legal_choice.Play_land
+                { card_id = P_ids.Card_instance_id.of_int obj.id
+                ; card_name = face.name
+                }
+            in
+            let macro =
+              Bot_macros.Macro.Play_land { object_id = obj.id; card_name = face.name }
+            in
+            Some (choice, macro)
+          | _ -> None)
+    in
+    let cast_from_zone ~from_command_zone (objs : View.Visible_object.t list) =
+      List.filter_map objs ~f:(fun obj ->
+        match obj.card, Bot_macros.active_face_opt obj with
+        | Some card, Some face when not card.is_land ->
+          let oracle = card_ref_to_oracle ~active_face:obj.active_face card in
+          let is_instant = P_card.Oracle_card.is_instant_speed oracle in
+          if (not is_instant) && not sorcery_window
+          then None
+          else (
+            let tax =
+              if from_command_zone && obj.is_commander
+              then commander_tax_for me card.name
+              else 0
+            in
+            match
+              Bot_macros.solve_mana_payment
+                ~battlefield:me.battlefield
+                ~summoning_sick_ids
+                ~mana_cost:face.mana_cost
+                ~extra_generic:tax
+            with
+            | None -> None
+            | Some tap_ids ->
+              let target_res = choose_spell_target ~mapping ~my_seat ~view oracle in
+              (match target_res with
+               | `No_valid_target -> None
+               | `No_target ->
+                 let choice =
+                   P_action.Legal_choice.Cast_spell
+                     { card_id = P_ids.Card_instance_id.of_int obj.id
+                     ; card_name = face.name
+                     ; from_command_zone
+                     ; effective_mana_value = card.cmc + tax
+                     ; target = None
+                     }
+                 in
+                 let macro =
+                   Bot_macros.Macro.Cast_from_hand
+                     { object_id = obj.id
+                     ; card_name = face.name
+                     ; from_command_zone
+                     ; tap_ids
+                     ; targets = []
+                     }
+                 in
+                 Some (choice, macro)
+               | `Target (proto_t, table_t) ->
+                 let choice =
+                   P_action.Legal_choice.Cast_spell
+                     { card_id = P_ids.Card_instance_id.of_int obj.id
+                     ; card_name = face.name
+                     ; from_command_zone
+                     ; effective_mana_value = card.cmc + tax
+                     ; target = Some proto_t
+                     }
+                 in
+                 let macro =
+                   Bot_macros.Macro.Cast_from_hand
+                     { object_id = obj.id
+                     ; card_name = face.name
+                     ; from_command_zone
+                     ; tap_ids
+                     ; targets = [ table_t ]
+                     }
+                 in
+                 Some (choice, macro)))
+        | _ -> None)
+    in
+    let hand_casts = cast_from_zone ~from_command_zone:false me.hand in
+    let cmd_casts = cast_from_zone ~from_command_zone:true me.command in
+    pass_entry :: (land_choices @ hand_casts @ cmd_casts)
+;;
+
+let effective_pt (obj : View.Visible_object.t) (face : Card_face.t) =
+  let base_p = parse_pt_opt face.power |> Option.value ~default:0 in
+  let base_t = parse_pt_opt face.toughness |> Option.value ~default:0 in
+  let delta =
+    Counter_map.get obj.counters "+1/+1" - Counter_map.get obj.counters "-1/-1"
+  in
+  Int.max 0 (base_p + delta), Int.max 0 (base_t + delta)
+;;
+
+let eligible_attackers ~mapping ~my_seat ~summoning_sick_ids (view : View.t) =
+  let defenders =
+    List.filter_map view.players ~f:(fun p ->
+      if p.seat <> my_seat && p.life > 0
+      then Seat_mapping.to_proto mapping p.seat
+      else None)
+  in
+  let attackers =
+    match List.find view.players ~f:(fun p -> p.seat = my_seat) with
+    | None -> []
+    | Some me ->
+      List.filter_map me.battlefield ~f:(fun obj ->
+        if obj.tapped || obj.face_down
+        then None
+        else (
+          match Bot_macros.active_face_opt obj with
+          | None -> None
+          | Some face ->
+            let tl = String.lowercase face.type_line in
+            let o = String.lowercase face.oracle_text in
+            let is_creature = String.is_substring tl ~substring:"creature" in
+            let has_defender = String.is_substring o ~substring:"defender" in
+            let has_haste = String.is_substring o ~substring:"haste" in
+            let power, _ = effective_pt obj face in
+            if is_creature
+               && (not has_defender)
+               && power > 0
+               && (has_haste || not (Set.mem summoning_sick_ids obj.id))
+            then Some (P_ids.Card_instance_id.of_int obj.id)
+            else None))
+  in
+  attackers, defenders
+;;
+
+let attack_assignments_to_macro
+      ~mapping
+      ~my_seat
+      (view : View.t)
+      (assignments : P_action.Attack_assignment.t list)
+  : Bot_macros.Macro.t option
+  =
+  let my_bf =
+    List.find view.players ~f:(fun p -> p.seat = my_seat)
+    |> Option.value_map ~default:[] ~f:(fun p -> p.battlefield)
+  in
+  let player_name seat =
+    List.find view.players ~f:(fun p -> p.seat = seat)
+    |> Option.value_map ~default:(sprintf "Seat %d" (seat + 1)) ~f:(fun p -> p.name)
+  in
+  let mapped =
+    List.filter_map assignments ~f:(fun a ->
+      let oid = P_ids.Card_instance_id.to_int a.attacker in
+      let open Option.Let_syntax in
+      let%bind defender_seat = Seat_mapping.of_proto mapping a.defender in
+      let%bind obj = List.find my_bf ~f:(fun o -> o.id = oid && not o.tapped) in
+      let%bind face = Bot_macros.active_face_opt obj in
+      let power, toughness = effective_pt obj face in
+      let vigilance =
+        String.is_substring (String.lowercase face.oracle_text) ~substring:"vigilance"
+      in
+      Some
+        { Bot_macros.Attack_assignment.object_id = oid
+        ; card_name = face.name
+        ; power
+        ; toughness
+        ; vigilance
+        ; defender_seat
+        ; defender_name = player_name defender_seat
+        })
+  in
+  if List.is_empty mapped
+  then None
+  else
+    Some
+      (Bot_macros.Macro.Declare_attack
+         { assignments = mapped
+         ; combat_summary = Bot_macros.format_combat_summary mapped
+         })
+;;
+
+let extract_public_deeds
+      ~mapping
+      ~(players : View.Player_view.t list)
+      (entries : Visible_log_entry.t list)
+  : P_talk.Public_deed.t list
+  =
+  let find_victim_in_text ~actor_seat text =
+    List.find_map players ~f:(fun p ->
+      if p.seat <> actor_seat && String.is_substring text ~substring:p.name
+      then Seat_mapping.to_proto mapping p.seat
+      else None)
+  in
+  List.filter_map entries ~f:(fun entry ->
+    match entry.actor with
+    | None -> None
+    | Some actor_seat ->
+      (match Seat_mapping.to_proto mapping actor_seat with
+       | None -> None
+       | Some actor_proto ->
+         if String.is_substring entry.text ~substring:" counters "
+         then (
+           match find_victim_in_text ~actor_seat entry.text with
+           | Some victim ->
+             Some
+               (P_talk.Public_deed.Countered_spell
+                  { seq = entry.id
+                  ; actor = actor_proto
+                  ; victim
+                  ; card_name = "a spell"
+                  })
+           | None -> None)
+         else if String.is_substring entry.text ~substring:"Attacking "
+         then (
+           match find_victim_in_text ~actor_seat entry.text with
+           | Some victim ->
+             Some
+               (P_talk.Public_deed.Combat_damage
+                  { seq = entry.id
+                  ; attacker = actor_proto
+                  ; victim
+                  ; amount = 3
+                  })
+           | None -> None)
+         else None))
+;;

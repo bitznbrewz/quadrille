@@ -13,6 +13,9 @@
   core_unix.sys_unix
   ppx_yojson_conv_lib
   quadrille_core
+  quadrille_pod
+  quadrille_protocol
+  quadrille_rules
   quadrille_table
   uri
   yojson)

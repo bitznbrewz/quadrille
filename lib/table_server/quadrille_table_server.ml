@@ -1,8 +1,13 @@
 open! Core
 open Async
+open Ppx_yojson_conv_lib.Yojson_conv.Primitives
 
 module Protocol = Protocol
 module Scryfall = Scryfall
+module Bot_macros = Bot_macros
+module Bot_decks = Bot_decks
+module Bot_bridge = Bot_bridge
+module Bot_seat = Bot_seat
 module Room = Room
 
 type t =
@@ -11,6 +16,12 @@ type t =
   ; address : Socket.Address.Inet.t
   ; room_manager : Room.Manager.t
   }
+
+type bot_presets_response =
+  { sparky_default_host : string
+  ; presets : Protocol.Bot_preset_deck.t list
+  }
+[@@deriving yojson_of]
 
 let fallback_html =
   {|<!doctype html>
@@ -63,12 +74,23 @@ let safe_resolve_static ~static_dir ~url_path =
   Filename.concat static_dir rel
 ;;
 
-let serve_static ~static_dir req =
+let serve_static ~static_dir ~room_manager req =
   let url_path = Cohttp.Request.uri req |> Uri.path in
   if String.equal url_path "/api/health"
   then (
     let headers = Cohttp.Header.init_with "content-type" "application/json; charset=utf-8" in
     Cohttp_async.Server.respond_string ~headers ~status:`OK {|{"status":"ok"}|})
+  else if String.equal url_path "/api/bot-presets"
+  then (
+    let payload =
+      { sparky_default_host = Room.Manager.sparky_default_host room_manager
+      ; presets = Room.Manager.preset_summaries room_manager
+      }
+      |> yojson_of_bot_presets_response
+      |> Yojson.Safe.to_string
+    in
+    let headers = Cohttp.Header.init_with "content-type" "application/json; charset=utf-8" in
+    Cohttp_async.Server.respond_string ~headers ~status:`OK payload)
   else (
     let candidate = safe_resolve_static ~static_dir ~url_path in
     let%bind exists =
@@ -158,20 +180,31 @@ let bind_address_of_host host =
 ;;
 
 let start
-  ?(host = "127.0.0.1")
-  ~port
-  ~static_dir
-  ~data_dir
-  ?(allowed_origins = [])
-  ?max_rooms
-  ?snapshot_interval
-  ?scryfall_resolver
-  ()
+      ?(host = "127.0.0.1")
+      ~port
+      ~static_dir
+      ~data_dir
+      ?(allowed_origins = [])
+      ?max_rooms
+      ?snapshot_interval
+      ?scryfall_resolver
+      ?sparky_config
+      ?bot_think_delay
+      ?presets
+      ()
   =
   let cache_dir = Filename.concat data_dir "scryfall_cache" in
   let scryfall = Scryfall.create ~cache_dir ?custom_resolver:scryfall_resolver () in
   let room_manager =
-    Room.Manager.create ?max_rooms ?snapshot_interval ~data_dir ~scryfall ()
+    Room.Manager.create
+      ?max_rooms
+      ?snapshot_interval
+      ~data_dir
+      ~scryfall
+      ?sparky_config
+      ?bot_think_delay
+      ?presets
+      ()
   in
   let ws_handler =
     Cohttp_async_websocket.Server.create
@@ -180,7 +213,8 @@ let start
         if is_websocket_request
         then return (check_origin ~allowed_origins headers)
         else Deferred.Or_error.return ())
-      ~non_ws_request:(fun ~body:_ _inet req -> serve_static ~static_dir req)
+      ~non_ws_request:(fun ~body:_ _inet req ->
+        serve_static ~static_dir ~room_manager req)
       (fun ~inet:_ ~subprotocol:_ _req ->
         return
           (Cohttp_async_websocket.Server.On_connection.create (fun ws ->
@@ -216,6 +250,7 @@ let listening_address t = t.address
 let room_manager t = t.room_manager
 
 let close t =
+  Room.Manager.close_all_bots t.room_manager;
   let%bind () = Cohttp_async.Server.close t.server in
   Room.Manager.flush_all t.room_manager
 ;;

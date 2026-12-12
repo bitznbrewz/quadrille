@@ -82,6 +82,7 @@ type room =
   ; mutable history : History.t
   ; clients : client_conn Int.Table.t
   ; local_seats : local_conn Int.Table.t
+  ; bots : Bot_seat.t Int.Table.t
   ; save_sequencer : unit Throttle.Sequencer.t
   ; mutable persisted_initialized : bool
   ; mutable next_event_seq : int
@@ -298,10 +299,25 @@ module Local_seat = struct
   let detach t = t.detach_fn ()
 end
 
+let short_commander_name (full : string) =
+  let clean = String.strip full in
+  match String.lsplit2 clean ~on:',' with
+  | Some (prefix, _) when not (String.is_empty (String.strip prefix)) ->
+    String.strip prefix
+  | _ ->
+    (match String.split clean ~on:' ' with
+     | first :: _ when not (String.is_empty first) -> first
+     | _ -> "Bot")
+;;
+
 module Manager = struct
   type t =
     { rooms_dir : string
     ; scryfall : Scryfall.t
+    ; sparky_config : Bot_seat.Sparky_config.t
+    ; bot_think_delay : Time_ns.Span.t
+    ; presets : Bot_decks.Preset.t list
+    ; preset_summaries : Protocol.Bot_preset_deck.t list
     ; rooms : room String.Table.t
     ; room_op_sequencer : unit Throttle.Sequencer.t
     ; next_conn_id : int ref
@@ -315,17 +331,33 @@ module Manager = struct
   let max_outbound_queue = max_outbound_queue
 
   let create
-    ?(max_rooms = default_max_rooms)
-    ?(snapshot_interval = default_snapshot_interval)
-    ?(debounce_snapshot_delay = Time_ns.Span.of_sec 30.0)
-    ~data_dir
-    ~scryfall
-    ()
+        ?(max_rooms = default_max_rooms)
+        ?(snapshot_interval = default_snapshot_interval)
+        ?(debounce_snapshot_delay = Time_ns.Span.of_sec 30.0)
+        ~data_dir
+        ~scryfall
+        ?(sparky_config = Bot_seat.Sparky_config.default ())
+        ?(bot_think_delay = Time_ns.Span.of_ms 450.0)
+        ?presets
+        ()
     =
     let rooms_dir = Filename.concat data_dir "rooms" in
     ensure_dir rooms_dir;
+    let presets = Option.value_or_thunk presets ~default:(fun () -> Bot_decks.load_presets ()) in
+    let preset_summaries =
+      List.map presets ~f:(fun p ->
+        { Protocol.Bot_preset_deck.id = p.id
+        ; name = p.name
+        ; commander = p.commander
+        ; source_label = p.source_label
+        })
+    in
     { rooms_dir
     ; scryfall
+    ; sparky_config
+    ; bot_think_delay
+    ; presets
+    ; preset_summaries
     ; rooms = String.Table.create ()
     ; room_op_sequencer = Throttle.Sequencer.create ~continue_on_error:true ()
     ; next_conn_id = ref 1
@@ -333,6 +365,34 @@ module Manager = struct
     ; snapshot_interval = Int.max 1 snapshot_interval
     ; debounce_snapshot_delay
     }
+  ;;
+
+  let preset_summaries t = t.preset_summaries
+  let sparky_default_host t = t.sparky_config.host
+
+  let close_all_bots t =
+    Hashtbl.iter t.rooms ~f:(fun room ->
+      Hashtbl.iter room.bots ~f:Bot_seat.stop;
+      Hashtbl.clear room.bots)
+  ;;
+
+  let bots_msg t (room : room) : Protocol.Server_msg.t =
+    let bots =
+      Hashtbl.data room.bots
+      |> List.map ~f:Bot_seat.info
+      |> List.sort ~compare:(fun a b -> Int.compare a.seat b.seat)
+    in
+    Protocol.Server_msg.Bots
+      { bots
+      ; max_seats = room.max_seats
+      ; sparky_default_host = t.sparky_config.host
+      ; presets = t.preset_summaries
+      }
+  ;;
+
+  let broadcast_bots t (room : room) =
+    let msg = bots_msg t room in
+    Hashtbl.iter room.clients ~f:(fun client -> ignore (send_msg_bounded client.writer msg))
   ;;
 
   let snapshot_file_path t code = Filename.concat t.rooms_dir (code ^ ".snapshot.json")
@@ -501,6 +561,7 @@ module Manager = struct
              ; history
              ; clients = Int.Table.create ()
              ; local_seats = Int.Table.create ()
+             ; bots = Int.Table.create ()
              ; save_sequencer = Throttle.Sequencer.create ~continue_on_error:true ()
              ; persisted_initialized = true
              ; next_event_seq = snap.last_event_seq + 1
@@ -612,6 +673,7 @@ module Manager = struct
               ; history = History.create init_state
               ; clients = Int.Table.create ()
               ; local_seats = Int.Table.create ()
+              ; bots = Int.Table.create ()
               ; save_sequencer = Throttle.Sequencer.create ~continue_on_error:true ()
               ; persisted_initialized = false
               ; next_event_seq = 1
@@ -717,6 +779,7 @@ module Manager = struct
               ~new_events:[]
               ~ack_seq:None)
       then Hashtbl.remove room.clients conn_id);
+    ignore (send_msg_bounded writer (bots_msg t room));
     client
   ;;
 
@@ -745,7 +808,7 @@ module Manager = struct
            (Protocol.Server_msg.Error { seq = Some seq; message = Error.to_string_hum err }))
   ;;
 
-  let handle_connection t ~reader ~writer =
+  let rec handle_connection t ~reader ~writer =
     let conn_id = !(t.next_conn_id) in
     incr t.next_conn_id;
     let joined : (room * client_conn) option ref = ref None in
@@ -756,6 +819,34 @@ module Manager = struct
         joined := None;
         cleanup_room_if_unused t room
       | None -> ()
+    in
+    let resolve_bot_deck (deck : Protocol.Bot_deck_source.t) =
+      match deck with
+      | Protocol.Bot_deck_source.Preset { preset_id } ->
+        (match List.find t.presets ~f:(fun p -> String.equal p.id preset_id) with
+         | None ->
+           return (Or_error.errorf "Unknown bot preset deck '%s'" preset_id)
+         | Some preset ->
+           (match%map Bot_decks.resolve_preset ~scryfall:t.scryfall preset with
+            | Error err -> Error err
+            | Ok (commanders, mainboard, _warnings) ->
+              Ok (preset.name, preset.commander, preset.primer, commanders, mainboard)))
+      | Protocol.Bot_deck_source.Custom_decklist { decklist_text } ->
+        (match%map Scryfall.resolve_decklist t.scryfall decklist_text with
+         | Error err -> Error err
+         | Ok (commanders, mainboard, _warnings) ->
+           let commander_name =
+             match commanders with
+             | first :: _ -> first.name
+             | [] -> "Custom Deck"
+           in
+           let deck_name =
+             match commanders with
+             | first :: _ -> first.name
+             | [] -> "Custom Deck"
+           in
+           let primer = sprintf "Custom Commander deck led by %s." commander_name in
+           Ok (deck_name, commander_name, primer, commanders, mainboard))
     in
     Monitor.protect
       ~finally:(fun () ->
@@ -789,6 +880,20 @@ module Manager = struct
               return ()
             | Ok (Protocol.Client_msg.Ping { ts }) ->
               ignore (send_msg_bounded writer (Protocol.Server_msg.Pong { ts }));
+              return ()
+            | Ok (Protocol.Client_msg.List_bot_presets { seq = _ }) ->
+              (match !joined with
+               | Some (room, _) -> ignore (send_msg_bounded writer (bots_msg t room))
+               | None ->
+                 ignore
+                   (send_msg_bounded
+                      writer
+                      (Protocol.Server_msg.Bots
+                         { bots = []
+                         ; max_seats = 4
+                         ; sparky_default_host = t.sparky_config.host
+                         ; presets = t.preset_summaries
+                         })));
               return ()
             | Ok
                 (Protocol.Client_msg.Hello
@@ -884,7 +989,106 @@ module Manager = struct
                             (send_msg_bounded
                                writer
                                (Protocol.Server_msg.Error
-                                  { seq = Some seq; message = Error.to_string_hum err })))))))))
+                                  { seq = Some seq; message = Error.to_string_hum err }))))))
+            | Ok (Protocol.Client_msg.Add_bot { seq; name; persona; engine; deck; spark_host }) ->
+              (match !joined with
+               | None ->
+                 ignore
+                   (send_msg_bounded
+                      writer
+                      (Protocol.Server_msg.Error
+                         { seq = Some seq; message = "Must join a room before adding a bot" }));
+                 return ()
+               | Some (room, _client) ->
+                 if State.player_count (History.state room.history) >= room.max_seats
+                 then (
+                   ignore
+                     (send_msg_bounded
+                        writer
+                        (Protocol.Server_msg.Error
+                           { seq = Some seq; message = "No empty seats available in this room" }));
+                   return ())
+                 else (
+                   match%bind resolve_bot_deck deck with
+                   | Error err ->
+                     ignore
+                       (send_msg_bounded
+                          writer
+                          (Protocol.Server_msg.Error
+                             { seq = Some seq; message = Error.to_string_hum err }));
+                     return ()
+                   | Ok (deck_name, commander_name, deck_primer, commanders, mainboard) ->
+                     let bot_name =
+                       match Option.map name ~f:String.strip with
+                       | Some s when not (String.is_empty s) -> s
+                       | _ ->
+                         sprintf
+                           "%s (%s)"
+                           (short_commander_name commander_name)
+                           (Protocol.Bot_persona.to_label persona)
+                     in
+                     let sparky_config =
+                       match Option.map spark_host ~f:String.strip with
+                       | Some h when not (String.is_empty h) ->
+                         { t.sparky_config with host = h }
+                       | _ -> t.sparky_config
+                     in
+                     (match%map
+                        Bot_seat.spawn
+                          ~room_code:room.room_code
+                          ~name:bot_name
+                          ~persona
+                          ~engine
+                          ~deck_name
+                          ~deck_primer
+                          ~commanders
+                          ~mainboard
+                          ~sparky_config
+                          ~think_delay:t.bot_think_delay
+                          ~attach_connection:(fun ~reader ~writer ->
+                            handle_connection t ~reader ~writer)
+                          ~on_status_change:(fun ~seat:_ ~status:_ ~paused:_ ->
+                            broadcast_bots t room)
+                          ()
+                      with
+                      | Error err ->
+                        ignore
+                          (send_msg_bounded
+                             writer
+                             (Protocol.Server_msg.Error
+                                { seq = Some seq; message = Error.to_string_hum err }))
+                      | Ok bot ->
+                        Hashtbl.set room.bots ~key:(Bot_seat.seat bot) ~data:bot;
+                        broadcast_bots t room)))
+            | Ok (Protocol.Client_msg.Control_bot { seq; seat; action }) ->
+              (match !joined with
+               | None ->
+                 ignore
+                   (send_msg_bounded
+                      writer
+                      (Protocol.Server_msg.Error
+                         { seq = Some seq; message = "Must join a room before controlling bots" }));
+                 return ()
+               | Some (room, _client) ->
+                 (match Hashtbl.find room.bots seat with
+                  | None ->
+                    ignore
+                      (send_msg_bounded
+                         writer
+                         (Protocol.Server_msg.Error
+                            { seq = Some seq
+                            ; message = sprintf "No active bot at seat %d" (seat + 1)
+                            }));
+                    return ()
+                  | Some bot ->
+                    (match action with
+                     | Protocol.Bot_control_action.Pause -> Bot_seat.pause bot
+                     | Protocol.Bot_control_action.Resume -> Bot_seat.resume bot
+                     | Protocol.Bot_control_action.Remove ->
+                       Bot_seat.stop bot;
+                       Hashtbl.remove room.bots seat);
+                    broadcast_bots t room;
+                    return ()))))
   ;;
 
   let attach_local_seat t ~room:room_code ~name ?token ?max_seats () =

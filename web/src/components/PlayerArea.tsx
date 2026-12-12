@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef } from 'react';
 import {
+  BotControlAction,
+  BotSeatInfo,
   CardRef,
   Command,
   PlayerView,
@@ -25,12 +27,14 @@ export interface PlayerAreaProps {
   player: PlayerView;
   allPlayers: PlayerView[];
   catalog: ReadonlyMap<number, CardRef>;
+  botInfo?: BotSeatInfo;
   isSelf: boolean;
   isActiveTurn: boolean;
   hasPriority: boolean;
   mySeat: Seat | null;
   pendingPickMode: 'none' | 'attach' | 'arrow';
   onCommand: (c: Command) => number;
+  onControlBot?: (seat: Seat, action: BotControlAction) => void;
   onOpenContextMenu: (e: React.MouseEvent, target: ContextMenuTarget) => void;
   onOpenPile: (seat: Seat, pile: 'graveyard' | 'exile' | 'command') => void;
   onOpenPlayerDetails: (seat: Seat) => void;
@@ -43,12 +47,14 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
     player,
     allPlayers,
     catalog,
+    botInfo,
     isSelf,
     isActiveTurn,
     hasPriority,
     mySeat,
     pendingPickMode,
     onCommand,
+    onControlBot,
     onOpenContextMenu,
     onOpenPile,
     onOpenPlayerDetails,
@@ -134,6 +140,41 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
             <span className="seat-pip" style={{ background: accentColor, boxShadow: `0 0 8px ${accentColor}` }} />
             <span className="player-name-text">{player.name}</span>
             {isSelf && <span className="tag self">You</span>}
+            {botInfo && (
+              <>
+                <span
+                  className={`tag bot ${botInfo.paused ? 'paused' : ''}`}
+                  title={`${botInfo.deck_name} — ${botInfo.status}`}
+                >
+                  BOT · {botInfo.persona[0]} · {botInfo.engine[0] === 'Sparky_llm' ? 'Sparky' : 'Heuristic'}
+                </span>
+                {botInfo.status.includes('Thinking') && (
+                  <span className="tag bot-thinking">Thinking…</span>
+                )}
+                {botInfo.status.includes('fallback') && (
+                  <span className="tag bot-fallback" title={botInfo.status}>Fallback</span>
+                )}
+                {botInfo.paused && <span className="tag bot-paused">Paused</span>}
+                {onControlBot && (
+                  <span className="bot-controls" onClick={(e) => e.stopPropagation()}>
+                    <button
+                      className="bot-ctrl-btn"
+                      title={botInfo.paused ? 'Resume bot' : 'Pause bot (take over or Undo)'}
+                      onClick={() => onControlBot(player.seat, botInfo.paused ? ['Resume'] : ['Pause'])}
+                    >
+                      {botInfo.paused ? '▶' : '⏸'}
+                    </button>
+                    <button
+                      className="bot-ctrl-btn danger"
+                      title="Disconnect bot from this seat"
+                      onClick={() => onControlBot(player.seat, ['Remove'])}
+                    >
+                      ✕
+                    </button>
+                  </span>
+                )}
+              </>
+            )}
             {isActiveTurn && <span className="tag turn">Turn</span>}
             {hasPriority && <span className="tag prio">Priority</span>}
             {autoPassLabel && <span className="tag autopass">{autoPassLabel}</span>}

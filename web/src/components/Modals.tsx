@@ -1,9 +1,14 @@
 import React, { useState } from 'react';
 import {
+  BotDeckSource,
+  BotEngineName,
+  BotPersonaName,
+  BotPresetDeck,
   CardRef,
   Command,
   LibraryView,
   PlayerView,
+  QueuedBotConfig,
   Seat,
   VisibleObject,
   cmd,
@@ -724,3 +729,185 @@ export const CheatSheetModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
     </div>
   </div>
 );
+
+interface AddBotModalProps {
+  seatLabel?: string;
+  presets: BotPresetDeck[];
+  sparkyDefaultHost: string;
+  submitting?: boolean;
+  onClose: () => void;
+  onAdd: (config: QueuedBotConfig) => void;
+}
+
+const PERSONA_OPTIONS: { id: BotPersonaName; label: string; blurb: string }[] = [
+  { id: 'Politician', label: 'Politician', blurb: 'Smooth deal-maker; pitches truces & bargains in chat.' },
+  { id: 'Archenemy', label: 'Archenemy', blurb: 'Bold table villain; presses combat & calls out leaders.' },
+  { id: 'Timmy', label: 'Timmy', blurb: 'Big-mana threat builder; ramps hard & slams haymakers.' },
+  { id: 'Control', label: 'Control', blurb: 'Quiet stack watcher; holds up mana & answers key plays.' },
+];
+
+export const AddBotModal: React.FC<AddBotModalProps> = ({
+  seatLabel,
+  presets,
+  sparkyDefaultHost,
+  submitting = false,
+  onClose,
+  onAdd,
+}) => {
+  const [name, setName] = useState('');
+  const [persona, setPersona] = useState<BotPersonaName>('Politician');
+  const [engine, setEngine] = useState<BotEngineName>('Sparky_llm');
+  const [sparkHost, setSparkHost] = useState(sparkyDefaultHost || '192.168.1.179');
+  const [deckMode, setDeckMode] = useState<'preset' | 'custom'>(presets.length > 0 ? 'preset' : 'custom');
+  const [presetId, setPresetId] = useState(presets[0]?.id ?? '');
+  const [customDeckText, setCustomDeckText] = useState('');
+
+  const effectivePresetId = presetId || presets[0]?.id || '';
+  const selectedPreset = presets.find((p) => p.id === effectivePresetId);
+
+  const canSubmit =
+    !submitting &&
+    (deckMode === 'preset' ? Boolean(effectivePresetId) : Boolean(customDeckText.trim()));
+
+  const handleSubmit = () => {
+    if (!canSubmit) return;
+    const deck: BotDeckSource =
+      deckMode === 'preset'
+        ? ['Preset', { preset_id: effectivePresetId }]
+        : ['Custom_decklist', { decklist_text: customDeckText }];
+    const deckLabel =
+      deckMode === 'preset'
+        ? selectedPreset?.name ?? 'Preset Deck'
+        : 'Custom Moxfield Deck';
+    onAdd({
+      name: name.trim() || undefined,
+      persona,
+      engine,
+      deck,
+      deckLabel,
+      spark_host: engine === 'Sparky_llm' && sparkHost.trim() ? sparkHost.trim() : undefined,
+    });
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-box" style={{ width: 540 }} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h2>Add AI Bot{seatLabel ? ` — ${seatLabel}` : ''}</h2>
+          <button onClick={onClose}>✕</button>
+        </div>
+        <div className="modal-body">
+          <div className="form-field">
+            <label>Bot Persona</label>
+            <div className="bot-choice-grid">
+              {PERSONA_OPTIONS.map((opt) => (
+                <button
+                  type="button"
+                  key={opt.id}
+                  className={`bot-choice-card ${persona === opt.id ? 'selected' : ''}`}
+                  onClick={() => setPersona(opt.id)}
+                >
+                  <strong>{opt.label}</strong>
+                  <span>{opt.blurb}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="form-field">
+            <label>Decision Engine</label>
+            <div className="bot-choice-grid two-col">
+              <button
+                type="button"
+                className={`bot-choice-card ${engine === 'Sparky_llm' ? 'selected' : ''}`}
+                onClick={() => setEngine('Sparky_llm')}
+              >
+                <strong>Sparky LLM (inkling-2-mini)</strong>
+                <span>Uses Sparky Flare + Social Ledger chat; auto-falls back to fast Heuristic if Sparky is asleep.</span>
+              </button>
+              <button
+                type="button"
+                className={`bot-choice-card ${engine === 'Heuristic' ? 'selected' : ''}`}
+                onClick={() => setEngine('Heuristic')}
+              >
+                <strong>Fast Heuristic</strong>
+                <span>Instant deterministic Fourtop Commander pilot with persona table talk.</span>
+              </button>
+            </div>
+          </div>
+
+          {engine === 'Sparky_llm' && (
+            <div className="form-field">
+              <label>Sparky Flare Host</label>
+              <input
+                value={sparkHost}
+                onChange={(e) => setSparkHost(e.target.value)}
+                placeholder="192.168.1.179"
+              />
+            </div>
+          )}
+
+          <div className="form-field">
+            <label>Deck</label>
+            <div className="preset-row" style={{ marginBottom: 8 }}>
+              <button
+                type="button"
+                className={deckMode === 'preset' ? 'primary' : ''}
+                disabled={presets.length === 0}
+                onClick={() => setDeckMode('preset')}
+              >
+                Playgroup &amp; Preset Decks ({presets.length})
+              </button>
+              <button
+                type="button"
+                className={deckMode === 'custom' ? 'primary' : ''}
+                onClick={() => setDeckMode('custom')}
+              >
+                Paste Moxfield / Decklist
+              </button>
+            </div>
+
+            {deckMode === 'preset' ? (
+              <select
+                value={effectivePresetId}
+                onChange={(e) => setPresetId(e.target.value)}
+              >
+                {presets.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} — {p.commander} ({p.source_label})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <textarea
+                rows={7}
+                value={customDeckText}
+                onChange={(e) => setCustomDeckText(e.target.value)}
+                placeholder={'Commander:\n1 Aesi, Tyrant of Gyre Strait\n\nDeck:\n1 Sol Ring\n1 Command Tower\n12 Forest\n10 Island'}
+              />
+            )}
+          </div>
+
+          <div className="form-field" style={{ marginBottom: 0 }}>
+            <label>Seat Name (optional)</label>
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder={
+                selectedPreset && deckMode === 'preset'
+                  ? `Auto: ${selectedPreset.commander.split(',')[0]} (${persona})`
+                  : `Auto: Bot (${persona})`
+              }
+            />
+          </div>
+        </div>
+        <div className="modal-footer">
+          <button onClick={onClose}>Cancel</button>
+          <button className="primary" disabled={!canSubmit} onClick={handleSubmit}>
+            {submitting ? 'Seating Bot…' : 'Seat Bot'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

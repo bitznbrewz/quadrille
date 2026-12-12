@@ -313,6 +313,44 @@ export type Command =
   | ['Chat', { message: string }]
   | ['Undo'];
 
+export type BotPersona = ['Politician'] | ['Archenemy'] | ['Timmy'] | ['Control'];
+export type BotPersonaName = BotPersona[0];
+
+export type BotEngine = ['Heuristic'] | ['Sparky_llm'];
+export type BotEngineName = BotEngine[0];
+
+export type BotDeckSource =
+  | ['Preset', { preset_id: string }]
+  | ['Custom_decklist', { decklist_text: string }];
+
+export type BotControlAction = ['Pause'] | ['Resume'] | ['Remove'];
+
+export interface BotPresetDeck {
+  id: string;
+  name: string;
+  commander: string;
+  source_label: string;
+}
+
+export interface BotSeatInfo {
+  seat: Seat;
+  name: string;
+  persona: BotPersona;
+  engine: BotEngine;
+  deck_name: string;
+  paused: boolean;
+  status: string;
+}
+
+export interface QueuedBotConfig {
+  name?: string;
+  persona: BotPersonaName;
+  engine: BotEngineName;
+  deck: BotDeckSource;
+  deckLabel: string;
+  spark_host?: string;
+}
+
 export type ClientMsg =
   | [
       'Hello',
@@ -326,6 +364,19 @@ export type ClientMsg =
     ]
   | ['Command', { seq: number; command: Command }]
   | ['Import_deck', { seq: number; decklist_text: string; shuffle_and_draw_opening: boolean }]
+  | [
+      'Add_bot',
+      {
+        seq: number;
+        name?: string;
+        persona: BotPersona;
+        engine: BotEngine;
+        deck: BotDeckSource;
+        spark_host?: string;
+      },
+    ]
+  | ['Control_bot', { seq: number; seat: Seat; action: BotControlAction }]
+  | ['List_bot_presets', { seq: number }]
   | ['Ping', { ts: number }];
 
 export interface ServerViewPayload {
@@ -344,6 +395,15 @@ export type ServerMsg =
   | ['Welcome', { room: string; viewer: Viewer; token: string | null; max_seats: number }]
   | ['View', ServerViewPayload]
   | ['Log', { entries: VisibleLogEntry[] }]
+  | [
+      'Bots',
+      {
+        bots: BotSeatInfo[];
+        max_seats: number;
+        sparky_default_host: string;
+        presets: BotPresetDeck[];
+      },
+    ]
   | ['Import_result', { seq: number; imported_cards: number; warnings: string[] }]
   | ['Error', { seq: number | null; message: string }]
   | ['Pong', { ts: number }];
