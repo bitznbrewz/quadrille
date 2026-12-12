@@ -8,6 +8,7 @@ import {
   VisibleObject,
   cmd,
   makeTokenCardRef,
+  resolveCard,
 } from '../protocol';
 import { CardTile } from './CardTile';
 
@@ -252,27 +253,28 @@ export const StackPlaceholderModal: React.FC<StackPlaceholderModalProps> = ({ on
 interface PileViewerModalProps {
   title: string;
   objects: VisibleObject[];
+  catalog: ReadonlyMap<number, CardRef>;
   mySeat: Seat | null;
   onClose: () => void;
-  onCommand: (c: Command) => void;
-  onHover: (item: { card: CardRef; activeFace: number; obj?: VisibleObject } | null) => void;
+  onCommand: (c: Command) => number | void;
 }
 
 export const PileViewerModal: React.FC<PileViewerModalProps> = ({
   title,
   objects,
+  catalog,
   mySeat,
   onClose,
   onCommand,
-  onHover,
 }) => {
   const [filter, setFilter] = useState('');
   const filtered = objects.filter((o) => {
     if (!filter.trim()) return true;
     const q = filter.toLowerCase();
+    const card = resolveCard(o, catalog);
     return (
-      (o.card?.name.toLowerCase().includes(q) ?? false) ||
-      (o.card?.type_line.toLowerCase().includes(q) ?? false)
+      (card?.name.toLowerCase().includes(q) ?? false) ||
+      (card?.type_line.toLowerCase().includes(q) ?? false)
     );
   });
 
@@ -297,43 +299,46 @@ export const PileViewerModal: React.FC<PileViewerModalProps> = ({
             <div style={{ color: '#93a1b8', padding: 16 }}>No cards here.</div>
           ) : (
             <div className="pile-grid">
-              {filtered.map((obj) => (
-                <div key={obj.id} className="pile-card-item">
-                  <CardTile obj={obj} size="normal" onHover={onHover} />
-                  <div style={{ fontSize: 11, fontWeight: 600, textAlign: 'center' }}>
-                    {obj.face_down && !obj.card ? 'Face-down card' : obj.card?.name}
-                  </div>
-                  {mySeat !== null && (
-                    <div className="pile-card-actions">
-                      <button
-                        onClick={() =>
-                          onCommand(
-                            cmd.moveObject(obj.id, ['Battlefield', { seat: mySeat, position: null }], false),
-                          )
-                        }
-                      >
-                        Field
-                      </button>
-                      <button onClick={() => onCommand(cmd.moveObject(obj.id, ['Hand', obj.owner]))}>
-                        Hand
-                      </button>
-                      <button onClick={() => onCommand(cmd.cast(obj.id))}>Cast</button>
-                      <button onClick={() => onCommand(cmd.moveObject(obj.id, ['Exile', obj.owner]))}>
-                        Exile
-                      </button>
-                      <button onClick={() => onCommand(cmd.moveObject(obj.id, ['Graveyard', obj.owner]))}>
-                        GY
-                      </button>
-                      <button onClick={() => onCommand(cmd.moveObject(obj.id, ['Library_top', obj.owner]))}>
-                        Top
-                      </button>
-                      <button onClick={() => onCommand(cmd.moveObject(obj.id, ['Library_bottom', obj.owner]))}>
-                        Bot
-                      </button>
+              {filtered.map((obj) => {
+                const card = resolveCard(obj, catalog);
+                return (
+                  <div key={obj.id} className="pile-card-item">
+                    <CardTile obj={obj} card={card} catalog={catalog} size="normal" enableSpringTap={false} />
+                    <div style={{ fontSize: 11, fontWeight: 600, textAlign: 'center' }}>
+                      {obj.face_down && !card ? 'Face-down card' : card?.name}
                     </div>
-                  )}
-                </div>
-              ))}
+                    {mySeat !== null && (
+                      <div className="pile-card-actions">
+                        <button
+                          onClick={() =>
+                            onCommand(
+                              cmd.moveObject(obj.id, ['Battlefield', { seat: mySeat, position: null }], false),
+                            )
+                          }
+                        >
+                          Field
+                        </button>
+                        <button onClick={() => onCommand(cmd.moveObject(obj.id, ['Hand', obj.owner]))}>
+                          Hand
+                        </button>
+                        <button onClick={() => onCommand(cmd.cast(obj.id))}>Cast</button>
+                        <button onClick={() => onCommand(cmd.moveObject(obj.id, ['Exile', obj.owner]))}>
+                          Exile
+                        </button>
+                        <button onClick={() => onCommand(cmd.moveObject(obj.id, ['Graveyard', obj.owner]))}>
+                          GY
+                        </button>
+                        <button onClick={() => onCommand(cmd.moveObject(obj.id, ['Library_top', obj.owner]))}>
+                          Top
+                        </button>
+                        <button onClick={() => onCommand(cmd.moveObject(obj.id, ['Library_bottom', obj.owner]))}>
+                          Bot
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
@@ -348,15 +353,13 @@ export const PileViewerModal: React.FC<PileViewerModalProps> = ({
 interface LibraryViewerModalProps {
   libraryView: LibraryView;
   onClose: () => void;
-  onCommand: (c: Command) => void;
-  onHover: (item: { card: CardRef; activeFace: number; obj?: VisibleObject } | null) => void;
+  onCommand: (c: Command) => number | void;
 }
 
 export const LibraryViewerModal: React.FC<LibraryViewerModalProps> = ({
   libraryView,
   onClose,
   onCommand,
-  onHover,
 }) => {
   const [filter, setFilter] = useState('');
   const seat = libraryView.seat;
@@ -424,7 +427,7 @@ export const LibraryViewerModal: React.FC<LibraryViewerModalProps> = ({
               {filtered.map((entry) => (
                 <div key={`${entry.index}-${entry.card.name}`} className="pile-card-item">
                   <div style={{ fontSize: 10, color: '#93a1b8' }}>#{entry.index + 1} from top</div>
-                  <CardTile card={entry.card} size="normal" onHover={onHover} />
+                  <CardTile card={entry.card} size="normal" enableSpringTap={false} />
                   <div style={{ fontSize: 11, fontWeight: 600, textAlign: 'center' }}>
                     {entry.card.name}
                   </div>
@@ -487,14 +490,16 @@ export const LibraryViewerModal: React.FC<LibraryViewerModalProps> = ({
 interface PlayerDetailsModalProps {
   player: PlayerView;
   allPlayers: PlayerView[];
+  catalog: ReadonlyMap<number, CardRef>;
   canEdit: boolean;
   onClose: () => void;
-  onCommand: (c: Command) => void;
+  onCommand: (c: Command) => number | void;
 }
 
 export const PlayerDetailsModal: React.FC<PlayerDetailsModalProps> = ({
   player,
   allPlayers,
+  catalog,
   canEdit,
   onClose,
   onCommand,
@@ -507,13 +512,13 @@ export const PlayerDetailsModal: React.FC<PlayerDetailsModalProps> = ({
     new Set([...standardCounters, ...Object.keys(player.counters)]),
   );
 
-  // Discover all opposing commanders from command/battlefield/graveyard/exile/commander_casts
   const opposingCommanders: { seat: Seat; playerName: string; commanderName: string }[] = [];
   for (const opp of allPlayers) {
     if (opp.seat === player.seat) continue;
     const names = new Set<string>();
     for (const o of [...opp.command, ...opp.battlefield, ...opp.graveyard, ...opp.exile]) {
-      if (o.is_commander && o.card) names.add(o.card.name);
+      const c = resolveCard(o, catalog);
+      if (o.is_commander && c) names.add(c.name);
     }
     for (const c of opp.commander_casts) names.add(c.commander_name);
     for (const d of player.commander_damage) {
@@ -687,7 +692,7 @@ export const PlayerDetailsModal: React.FC<PlayerDetailsModalProps> = ({
 
 export const CheatSheetModal: React.FC<{ onClose: () => void }> = ({ onClose }) => (
   <div className="modal-backdrop" onClick={onClose}>
-    <div className="modal-box" style={{ width: 460 }} onClick={(e) => e.stopPropagation()}>
+    <div className="modal-box" style={{ width: 480 }} onClick={(e) => e.stopPropagation()}>
       <div className="modal-header">
         <h2>Keyboard Shortcuts &amp; Controls</h2>
         <button onClick={onClose}>✕</button>
@@ -696,7 +701,7 @@ export const CheatSheetModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
         <table className="kbd-table">
           <tbody>
             <tr><td><kbd>Space</kbd></td><td>Pass priority</td></tr>
-            <tr><td><kbd>T</kbd></td><td>Tap / untap hovered or selected battlefield card</td></tr>
+            <tr><td><kbd>T</kbd></td><td>Tap / untap hovered or selected permanent(s)</td></tr>
             <tr><td><kbd>D</kbd></td><td>Draw a card</td></tr>
             <tr><td><kbd>U</kbd></td><td>Untap all your permanents</td></tr>
             <tr><td><kbd>Z</kbd> / <kbd>Ctrl+Z</kbd></td><td>Undo last action</td></tr>
@@ -704,11 +709,13 @@ export const CheatSheetModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
             <tr><td><kbd>E</kbd></td><td>End turn</td></tr>
             <tr><td><kbd>S</kbd></td><td>Shuffle your library</td></tr>
             <tr><td><kbd>H</kbd></td><td>Hold on, I have a response! (Reopen priority)</td></tr>
+            <tr><td><kbd>M</kbd></td><td>Toggle Web Audio sound effects</td></tr>
+            <tr><td><kbd>Esc</kbd></td><td>Cancel target/attach mode, close focus drawer, clear selection</td></tr>
             <tr><td><kbd>?</kbd></td><td>Toggle this cheat sheet</td></tr>
           </tbody>
         </table>
-        <div style={{ marginTop: 12, fontSize: 12, color: '#93a1b8', lineHeight: 1.45 }}>
-          <strong>Mouse:</strong> Click battlefield cards to tap/untap. Drag cards freely across the battlefield or drop them onto any zone pile or the stack. Hover any card to zoom. Right-click any card, pile, or stack item for all actions.
+        <div style={{ marginTop: 12, fontSize: 12, color: '#93a1b8', lineHeight: 1.48 }}>
+          <strong>Mouse &amp; Pointer:</strong> Left-click selects (Shift-click or drag empty felt for multi-select marquee). Double-click taps/untaps on the battlefield or plays/casts from hand. Drag cards smoothly anywhere — drag upward from hand to cast, drag within hand to reorder, or drag multi-selected groups together. Right-click any card, pile, or stack item for full actions.
         </div>
       </div>
       <div className="modal-footer">

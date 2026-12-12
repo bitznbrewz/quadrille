@@ -1,12 +1,14 @@
 import React, { useEffect, useRef } from 'react';
 import {
   ArrowSource,
+  CardRef,
   Command,
   PlayerView,
   Seat,
   VisibleObject,
   VisibleStackItem,
   cmd,
+  resolveCard,
 } from '../protocol';
 
 export type ContextMenuTarget =
@@ -21,8 +23,9 @@ interface ContextMenuProps {
   target: ContextMenuTarget;
   mySeat: Seat | null;
   players: PlayerView[];
+  catalog: ReadonlyMap<number, CardRef>;
   onClose: () => void;
-  onCommand: (c: Command) => void;
+  onCommand: (c: Command) => number | void;
   onStartAttach: (objectId: number) => void;
   onStartArrow: (source: ArrowSource, label: string) => void;
   onOpenLibraryLook: () => void;
@@ -34,6 +37,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   target,
   mySeat,
   players,
+  catalog,
   onClose,
   onCommand,
   onStartAttach,
@@ -59,8 +63,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     };
   }, [onClose]);
 
-  const clampedX = Math.min(x, window.innerWidth - 235);
-  const clampedY = Math.min(y, window.innerHeight - 360);
+  const clampedX = Math.max(8, Math.min(x, window.innerWidth - 245));
+  const clampedY = Math.max(8, Math.min(y, window.innerHeight - 380));
 
   const run = (c: Command) => {
     onCommand(c);
@@ -69,7 +73,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
   if (mySeat === null) {
     return (
-      <div ref={ref} className="ctx-menu" style={{ left: clampedX, top: Math.max(8, clampedY) }}>
+      <div ref={ref} className="ctx-menu" style={{ left: clampedX, top: clampedY }}>
         <div className="ctx-title">Spectator Mode</div>
         <div style={{ padding: '6px 8px', color: '#93a1b8', fontSize: 12 }}>
           Spectators have read-only access.
@@ -79,11 +83,12 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   }
 
   return (
-    <div ref={ref} className="ctx-menu" style={{ left: clampedX, top: Math.max(8, clampedY) }}>
+    <div ref={ref} className="ctx-menu" style={{ left: clampedX, top: clampedY }}>
       {target.kind === 'object' && (() => {
         const obj = target.obj;
+        const card = resolveCard(obj, catalog);
         const zoneKind = obj.zone[0];
-        const cardName = obj.face_down && !obj.card ? 'Face-down card' : obj.card?.name ?? 'Card';
+        const cardName = obj.face_down && !card ? 'Face-down card' : card?.name ?? 'Card';
         const ownerSeat = obj.owner;
         const isPublicZone = zoneKind !== 'Hand' && zoneKind !== 'Library';
 
@@ -102,6 +107,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                 <button className="ctx-item" onClick={() => run(obj.tapped ? cmd.untap(obj.id) : cmd.tap(obj.id))}>
                   {obj.tapped ? 'Untap' : 'Tap'}
                 </button>
+                <button className="ctx-item" onClick={() => run(cmd.bringToFront(obj.id))}>
+                  Bring to Front
+                </button>
                 <button
                   className="ctx-item"
                   onClick={() => run(cmd.setDoesNotUntap(obj.id, !obj.does_not_untap))}
@@ -117,6 +125,21 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                 >
                   Draw attack / target arrow →
                 </button>
+                {players.length > 1 && (
+                  <>
+                    {players
+                      .filter((p) => p.seat !== obj.controller)
+                      .map((p) => (
+                        <button
+                          key={`atk-${p.seat}`}
+                          className="ctx-item"
+                          onClick={() => run(cmd.declareAttackers([obj.id], p.seat))}
+                        >
+                          ⚔ Attack {p.name}
+                        </button>
+                      ))}
+                  </>
+                )}
                 <div className="ctx-sep" />
                 <button className="ctx-item" onClick={() => run(cmd.adjustObjectCounter(obj.id, '+1/+1', 1))}>
                   +1/+1 Counter (+1)
@@ -142,6 +165,20 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                   }}
                 >
                   Custom counter…
+                </button>
+                <button
+                  className="ctx-item"
+                  onClick={() => {
+                    const countStr = window.prompt(
+                      `Set stack quantity for ${cardName}:`,
+                      String(obj.stack_count ?? 1),
+                    );
+                    if (!countStr) return;
+                    const n = parseInt(countStr, 10);
+                    if (!Number.isNaN(n) && n >= 1) run(cmd.setStackCount(obj.id, n));
+                  }}
+                >
+                  Set stack count (×{obj.stack_count ?? 1})…
                 </button>
                 <div className="ctx-sep" />
                 <button
@@ -297,7 +334,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               Put Nth from Top of Library…
             </button>
 
-            {obj.card?.is_token && (
+            {card?.is_token && (
               <>
                 <div className="ctx-sep" />
                 <button className="ctx-item danger" onClick={() => run(cmd.removeToken(obj.id))}>

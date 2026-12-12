@@ -1,22 +1,25 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   ArrowSource,
-  CardRef,
   ClientMsg,
   Command,
-  Position,
   Seat,
   ServerMsg,
-  TableView,
-  Viewer,
-  VisibleLogEntry,
-  VisibleObject,
   cmd,
   viewerSeat,
 } from './protocol';
-import { CardTile } from './components/CardTile';
+import {
+  tableStore,
+  useLogEntries,
+  useTableUi,
+  useTableView,
+} from './store/tableStore';
+import { sfx } from './engine/sfx';
+import { StressController, createStressController } from './engine/stressFixture';
 import { CardZoom } from './components/CardZoom';
 import { ContextMenu, ContextMenuTarget } from './components/ContextMenu';
+import { DragGhost } from './components/DragGhost';
+import { HandArc } from './components/HandArc';
 import {
   CheatSheetModal,
   DeckImportModal,
@@ -26,9 +29,11 @@ import {
   StackPlaceholderModal,
   TokenCreatorModal,
 } from './components/Modals';
+import { OpponentFocusDrawer } from './components/OpponentFocusDrawer';
 import { PlayerArea } from './components/PlayerArea';
-import { TargetArrows } from './components/TargetArrows';
+import { StressHud } from './components/StressHud';
 import { TurnSkeletonBar } from './components/TurnSkeletonBar';
+import { VfxCanvas } from './components/VfxCanvas';
 
 function randomRoomCode(): string {
   const words = ['lotus', 'mox', 'mana', 'guild', 'spire', 'grove', 'vault', 'spark'];
@@ -37,35 +42,103 @@ function randomRoomCode(): string {
   return `${w}-${n}`;
 }
 
-function getQueryRoom(): string {
+function getQueryParams(): { room: string; stress: string | null } {
   const params = new URLSearchParams(window.location.search);
-  return params.get('room') ?? '';
+  return {
+    room: params.get('room') ?? '',
+    stress: params.get('stress'),
+  };
 }
 
 function tokenStorageKey(room: string): string {
   return `quadrille-table:token:${room.toLowerCase()}`;
 }
 
+const ChatLogPanel: React.FC<{
+  mySeat: Seat | null;
+  onCommand: (c: Command) => number;
+}> = React.memo(({ mySeat, onCommand }) => {
+  const logEntries = useLogEntries();
+  const [sideTab, setSideTab] = useState<'all' | 'actions' | 'chat'>('all');
+  const [chatText, setChatText] = useState('');
+  const logEndRef = useRef<HTMLDivElement | null>(null);
+
+  const filteredLogs = useMemo(
+    () =>
+      logEntries.filter((entry) => {
+        if (sideTab === 'all') return true;
+        if (sideTab === 'chat') return entry.kind[0] === 'Chat';
+        return entry.kind[0] !== 'Chat';
+      }),
+    [logEntries, sideTab],
+  );
+
+  useEffect(() => {
+    logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [filteredLogs.length]);
+
+  return (
+    <aside className="side-panel">
+      <div className="side-tabs">
+        <button className={sideTab === 'all' ? 'active' : ''} onClick={() => setSideTab('all')}>
+          All
+        </button>
+        <button className={sideTab === 'actions' ? 'active' : ''} onClick={() => setSideTab('actions')}>
+          Log
+        </button>
+        <button className={sideTab === 'chat' ? 'active' : ''} onClick={() => setSideTab('chat')}>
+          Chat
+        </button>
+      </div>
+      <div className="log-list">
+        {filteredLogs.map((entry) => (
+          <div key={entry.id} className={`log-item kind-${entry.kind[0]}`}>
+            {entry.text}
+          </div>
+        ))}
+        <div ref={logEndRef} />
+      </div>
+      <form
+        className="chat-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!chatText.trim() || mySeat === null) return;
+          onCommand(cmd.chat(chatText.trim()));
+          setChatText('');
+        }}
+      >
+        <input
+          value={chatText}
+          onChange={(e) => setChatText(e.target.value)}
+          placeholder={mySeat === null ? 'Spectators are read-only' : 'Send table chat…'}
+          disabled={mySeat === null}
+        />
+        <button type="submit" disabled={mySeat === null || !chatText.trim()}>
+          Send
+        </button>
+      </form>
+    </aside>
+  );
+});
+
+ChatLogPanel.displayName = 'ChatLogPanel';
+
 export const App: React.FC = () => {
-  const initialRoom = getQueryRoom();
-  const [roomInput, setRoomInput] = useState(initialRoom || randomRoomCode());
+  const query = useMemo(() => getQueryParams(), []);
+  const [roomInput, setRoomInput] = useState(query.room || randomRoomCode());
   const [nameInput, setNameInput] = useState(() => localStorage.getItem('quadrille-table:name') ?? '');
   const [maxSeatsInput, setMaxSeatsInput] = useState(4);
   const [joinAsSpectator, setJoinAsSpectator] = useState(false);
 
   const [joinedRoom, setJoinedRoom] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
-  const [viewer, setViewer] = useState<Viewer | null>(null);
-  const [view, setView] = useState<TableView | null>(null);
-  const [version, setVersion] = useState(0);
-  const [canUndo, setCanUndo] = useState(false);
-  const [logEntries, setLogEntries] = useState<VisibleLogEntry[]>([]);
 
-  const [hovered, setHovered] = useState<{ card: CardRef; activeFace: number; obj?: VisibleObject } | null>(null);
-  const [selectedObjectId, setSelectedObjectId] = useState<number | null>(null);
-  const [optimisticPositions, setOptimisticPositions] = useState<Record<number, Position>>({});
+  // Store subscriptions — NOTE: App does NOT subscribe to hover, drag, selection, or optimistic positions!
+  const { viewer, view, version, canUndo, catalog } = useTableView();
+  const ui = useTableUi();
+  const sfxEnabled = useSyncExternalStore(sfx.subscribe, sfx.isEnabled);
+
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; target: ContextMenuTarget } | null>(null);
-
   const [showDeckImport, setShowDeckImport] = useState(false);
   const [importStatus, setImportStatus] = useState<{ loading: boolean; importedCards?: number; warnings?: string[] }>({
     loading: false,
@@ -80,22 +153,36 @@ export const App: React.FC = () => {
   const [pendingAttachSource, setPendingAttachSource] = useState<number | null>(null);
   const [pendingArrow, setPendingArrow] = useState<{ source: ArrowSource; label: string } | null>(null);
 
-  const [sideTab, setSideTab] = useState<'all' | 'actions' | 'chat'>('all');
-  const [chatText, setChatText] = useState('');
-  const [handDropHover, setHandDropHover] = useState(false);
   const [dismissedAlertsKey, setDismissedAlertsKey] = useState<string>('');
   const [toast, setToast] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const stressCtrlRef = useRef<StressController | null>(null);
   const seqRef = useRef(1);
-  const logEndRef = useRef<HTMLDivElement | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+  const keepaliveTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     window.setTimeout(() => {
       setToast((prev) => (prev === msg ? null : prev));
-    }, 3800);
+    }, 3600);
+  }, []);
+
+  const stopNetwork = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (keepaliveTimerRef.current !== null) {
+      clearInterval(keepaliveTimerRef.current);
+      keepaliveTimerRef.current = null;
+    }
+    if (wsRef.current) {
+      const ws = wsRef.current;
+      wsRef.current = null;
+      ws.close();
+    }
   }, []);
 
   const sendMsg = useCallback((msg: ClientMsg) => {
@@ -106,21 +193,56 @@ export const App: React.FC = () => {
   }, []);
 
   const sendCommand = useCallback(
-    (command: Command) => {
+    (command: Command): number => {
       const seq = seqRef.current++;
+      if (stressCtrlRef.current) {
+        const nextPayload = stressCtrlRef.current.dispatch(seq, command);
+        tableStore.applyServerView(nextPayload);
+        return seq;
+      }
       sendMsg(['Command', { seq, command }]);
+      return seq;
     },
     [sendMsg],
   );
 
+  const startStressMode = useCallback(() => {
+    stopNetwork();
+    tableStore.resetSession();
+    const ctrl = createStressController();
+    stressCtrlRef.current = ctrl;
+    tableStore.setStressMode(true);
+    tableStore.setChatDrawerOpen(false);
+    tableStore.setViewer(['Seat', 0]);
+    setJoinedRoom('stress-6p');
+    setConnected(true);
+    tableStore.applyServerView(ctrl.initialPayload());
+    showToast('Loaded 6-Player × 40-Permanent Stress Fixture (240 objects)');
+  }, [stopNetwork, showToast]);
+
+  const exitStressMode = useCallback(() => {
+    stressCtrlRef.current = null;
+    tableStore.setStressMode(false);
+    tableStore.resetSession();
+    setJoinedRoom(null);
+    setConnected(false);
+    const url = new URL(window.location.href);
+    url.searchParams.delete('stress');
+    window.history.replaceState({}, '', url.toString());
+  }, []);
+
   const connectToRoom = useCallback(
     (roomCode: string, displayName: string, maxSeats: number, asSpectator: boolean) => {
+      stressCtrlRef.current = null;
+      tableStore.setStressMode(false);
+
       const cleanRoom = roomCode.trim().toLowerCase() || randomRoomCode();
       const cleanName = displayName.trim() || 'Player';
       localStorage.setItem('quadrille-table:name', cleanName);
 
       const url = new URL(window.location.href);
       url.searchParams.set('room', cleanRoom);
+      url.searchParams.delete('stress');
       window.history.replaceState({}, '', url.toString());
 
       setJoinedRoom(cleanRoom);
@@ -144,6 +266,15 @@ export const App: React.FC = () => {
             },
           ];
           ws.send(JSON.stringify(hello));
+
+          // 25s WebSocket keepalive ping so idle tunnels never drop
+          if (keepaliveTimerRef.current !== null) clearInterval(keepaliveTimerRef.current);
+          keepaliveTimerRef.current = window.setInterval(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              const ping: ClientMsg = ['Ping', { ts: Date.now() }];
+              ws.send(JSON.stringify(ping));
+            }
+          }, 25_000);
         };
 
         ws.onmessage = (ev) => {
@@ -151,20 +282,18 @@ export const App: React.FC = () => {
             const msg = JSON.parse(ev.data) as ServerMsg;
             if (msg[0] === 'Welcome') {
               const w = msg[1];
-              setViewer(w.viewer);
+              tableStore.setViewer(w.viewer);
               if (w.token) {
                 localStorage.setItem(tokenStorageKey(w.room), w.token);
               }
             } else if (msg[0] === 'View') {
-              const v = msg[1];
-              setVersion(v.version);
-              setCanUndo(v.can_undo);
-              setView(v.view);
-              setLogEntries(v.log);
-              setOptimisticPositions({});
-              if (v.view.library_view) {
+              const payload = msg[1];
+              tableStore.applyServerView(payload);
+              if (payload.view.library_view) {
                 setShowLibraryModal(true);
               }
+            } else if (msg[0] === 'Log') {
+              tableStore.mergeLogs(msg[1].entries, false);
             } else if (msg[0] === 'Import_result') {
               setImportStatus({
                 loading: false,
@@ -183,6 +312,10 @@ export const App: React.FC = () => {
 
         ws.onclose = () => {
           setConnected(false);
+          if (keepaliveTimerRef.current !== null) {
+            clearInterval(keepaliveTimerRef.current);
+            keepaliveTimerRef.current = null;
+          }
           if (wsRef.current === ws) {
             reconnectTimerRef.current = window.setTimeout(() => {
               openWs();
@@ -191,50 +324,54 @@ export const App: React.FC = () => {
         };
       };
 
-      if (wsRef.current) {
-        const old = wsRef.current;
-        wsRef.current = null;
-        old.close();
-      }
-      if (reconnectTimerRef.current !== null) {
-        clearTimeout(reconnectTimerRef.current);
-      }
+      stopNetwork();
       openWs();
     },
-    [showToast],
+    [showToast, stopNetwork],
   );
 
-  // Auto-rejoin if URL has ?room= and user already has a stored name+token
+  // Auto-launch ?stress=6p OR auto-rejoin ?room= with saved token
   useEffect(() => {
-    if (initialRoom) {
-      const savedToken = localStorage.getItem(tokenStorageKey(initialRoom));
+    if (query.stress === '6p' || query.stress === '1' || query.stress === 'true') {
+      startStressMode();
+    } else if (query.room) {
+      const savedToken = localStorage.getItem(tokenStorageKey(query.room));
       const savedName = localStorage.getItem('quadrille-table:name');
       if (savedToken && savedName) {
-        connectToRoom(initialRoom, savedName, 4, false);
+        connectToRoom(query.room, savedName, 4, false);
       }
     }
     return () => {
-      if (reconnectTimerRef.current !== null) clearTimeout(reconnectTimerRef.current);
-      if (wsRef.current) {
-        const ws = wsRef.current;
-        wsRef.current = null;
-        ws.close();
-      }
+      stopNetwork();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => {
-    logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [logEntries.length]);
-
   const mySeat = viewer ? viewerSeat(viewer) : null;
-  const selfPlayer = view && mySeat !== null ? view.players.find((p) => p.seat === mySeat) ?? null : null;
-  const opponents = view
-    ? view.players.filter((p) => (mySeat !== null ? p.seat !== mySeat : true))
-    : [];
+  const selfPlayer = useMemo(
+    () => (view && mySeat !== null ? view.players.find((p) => p.seat === mySeat) ?? null : null),
+    [view, mySeat],
+  );
+  const opponents = useMemo(
+    () => (view ? view.players.filter((p) => (mySeat !== null ? p.seat !== mySeat : true)) : []),
+    [view, mySeat],
+  );
+  const castableSet = useMemo(() => new Set(view?.castable_ids ?? []), [view?.castable_ids]);
 
-  // Keyboard shortcuts
+  const focusedOpponent = useMemo(
+    () =>
+      ui.focusedOpponentSeat !== null && view
+        ? view.players.find((p) => p.seat === ui.focusedOpponentSeat) ?? null
+        : null,
+    [ui.focusedOpponentSeat, view],
+  );
+
+  const totalBattlefieldObjects = useMemo(
+    () => (view ? view.players.reduce((sum, p) => sum + p.battlefield.length, 0) : 0),
+    [view],
+  );
+
+  // Keyboard shortcuts (reads hovered & selectedIds imperatively from tableStore!)
   useEffect(() => {
     if (!joinedRoom || !view) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -254,12 +391,21 @@ export const App: React.FC = () => {
         setPendingAttachSource(null);
         setPendingArrow(null);
         setContextMenu(null);
+        tableStore.setFocusedOpponent(null);
+        tableStore.clearSelection();
+        return;
+      }
+      if (e.key.toLowerCase() === 'm' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        const next = sfx.toggle();
+        showToast(next ? 'Sound effects ON' : 'Sound effects muted');
         return;
       }
       if (mySeat === null) return;
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
+        sfx.undo();
         sendCommand(cmd.undo());
         return;
       }
@@ -271,12 +417,15 @@ export const App: React.FC = () => {
         sendCommand(cmd.passPriority());
       } else if (k === 'd') {
         e.preventDefault();
+        sfx.draw();
         sendCommand(cmd.draw(mySeat, 1));
       } else if (k === 'u') {
         e.preventDefault();
+        sfx.tap(false);
         sendCommand(cmd.untapAll(mySeat));
       } else if (k === 'z') {
         e.preventDefault();
+        sfx.undo();
         sendCommand(cmd.undo());
       } else if (k === 'n') {
         e.preventDefault();
@@ -291,43 +440,93 @@ export const App: React.FC = () => {
         e.preventDefault();
         sendCommand(cmd.shuffle(mySeat));
       } else if (k === 't') {
+        const selected = tableStore.getSelectedIds();
+        const allBf = view.players.flatMap((p) => p.battlefield);
+
+        if (selected.size > 1) {
+          const targets = allBf.filter((o) => selected.has(o.id));
+          if (targets.length > 0) {
+            e.preventDefault();
+            const shouldTap = targets.some((o) => !o.tapped);
+            sfx.tap(shouldTap);
+            for (const o of targets) {
+              if (shouldTap && !o.tapped) sendCommand(cmd.tap(o.id));
+              else if (!shouldTap && o.tapped) sendCommand(cmd.untap(o.id));
+            }
+          }
+          return;
+        }
+
+        const hoveredObj = tableStore.getHovered()?.obj;
+        const singleSelectedId = selected.size === 1 ? Array.from(selected)[0] : null;
         const targetObj =
-          hovered?.obj ??
-          (selectedObjectId !== null
-            ? view.players.flatMap((p) => p.battlefield).find((o) => o.id === selectedObjectId)
-            : undefined);
+          (hoveredObj && hoveredObj.zone[0] === 'Battlefield' ? hoveredObj : undefined) ??
+          (singleSelectedId !== null ? allBf.find((o) => o.id === singleSelectedId) : undefined);
+
         if (targetObj && targetObj.zone[0] === 'Battlefield') {
           e.preventDefault();
-          sendCommand(targetObj.tapped ? cmd.untap(targetObj.id) : cmd.tap(targetObj.id));
+          const nextTapped = !targetObj.tapped;
+          sfx.tap(nextTapped);
+          sendCommand(nextTapped ? cmd.tap(targetObj.id) : cmd.untap(targetObj.id));
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [joinedRoom, view, mySeat, hovered, selectedObjectId, sendCommand]);
+  }, [joinedRoom, view, mySeat, sendCommand, showToast]);
 
-  const handleImportDeck = (decklist_text: string, shuffle_and_draw_opening: boolean) => {
-    setImportStatus({ loading: true });
-    const seq = seqRef.current++;
-    sendMsg(['Import_deck', { seq, decklist_text, shuffle_and_draw_opening }]);
-  };
+  const handleImportDeck = useCallback(
+    (decklist_text: string, shuffle_and_draw_opening: boolean) => {
+      if (stressCtrlRef.current) {
+        showToast('Deck import requires a live server room.');
+        return;
+      }
+      setImportStatus({ loading: true });
+      const seq = seqRef.current++;
+      sendMsg(['Import_deck', { seq, decklist_text, shuffle_and_draw_opening }]);
+    },
+    [sendMsg, showToast],
+  );
 
-  const handlePickTargetObject = (targetObjectId: number) => {
-    if (pendingAttachSource !== null) {
-      sendCommand(cmd.attach(pendingAttachSource, targetObjectId));
-      setPendingAttachSource(null);
-    } else if (pendingArrow !== null) {
-      sendCommand(cmd.addTargetArrow(pendingArrow.source, ['Object', targetObjectId]));
-      setPendingArrow(null);
-    }
-  };
+  const handlePickTargetObject = useCallback(
+    (targetObjectId: number) => {
+      if (pendingAttachSource !== null) {
+        sendCommand(cmd.attach(pendingAttachSource, targetObjectId));
+        setPendingAttachSource(null);
+      } else if (pendingArrow !== null) {
+        sendCommand(cmd.addTargetArrow(pendingArrow.source, ['Object', targetObjectId]));
+        setPendingArrow(null);
+      }
+    },
+    [pendingAttachSource, pendingArrow, sendCommand],
+  );
 
-  const handlePickTargetPlayer = (targetSeat: Seat) => {
-    if (pendingArrow !== null) {
-      sendCommand(cmd.addTargetArrow(pendingArrow.source, ['Player', targetSeat]));
-      setPendingArrow(null);
-    }
-  };
+  const handlePickTargetPlayer = useCallback(
+    (targetSeat: Seat) => {
+      if (pendingArrow !== null) {
+        sendCommand(cmd.addTargetArrow(pendingArrow.source, ['Player', targetSeat]));
+        setPendingArrow(null);
+      }
+    },
+    [pendingArrow, sendCommand],
+  );
+
+  const handleOpenContextMenu = useCallback((e: React.MouseEvent, target: ContextMenuTarget) => {
+    setContextMenu({ x: e.clientX, y: e.clientY, target });
+  }, []);
+
+  const handleOpenPile = useCallback((seat: Seat, pile: 'graveyard' | 'exile' | 'command') => {
+    setOpenPile({ seat, pile });
+  }, []);
+
+  const handleStartArrow = useCallback((source: ArrowSource, label: string) => {
+    setPendingArrow({ source, label });
+  }, []);
+
+  const handleMassTap = useCallback(() => {
+    if (!stressCtrlRef.current) return;
+    tableStore.applyServerView(stressCtrlRef.current.triggerMassTap());
+  }, []);
 
   if (!joinedRoom) {
     return (
@@ -339,9 +538,13 @@ export const App: React.FC = () => {
             connectToRoom(roomInput, nameInput, maxSeatsInput, joinAsSpectator);
           }}
         >
-          <h1>Quadrille Table</h1>
+          <div className="lobby-brand-mark">
+            <span className="brand-orb" />
+            <span>QUADRILLE TABLE</span>
+          </div>
+          <h1>Commander Virtual Tabletop</h1>
           <p className="lobby-sub">
-            Browser-based virtual tabletop for Commander. Open a room link to join your table — no install required.
+            2.5D spring-physics Commander arena in your browser. Open a room link to join your table — no install required.
           </p>
           <div className="form-field">
             <label>Room Code</label>
@@ -388,16 +591,18 @@ export const App: React.FC = () => {
           <button type="submit" className="primary" style={{ width: '100%', padding: '10px 14px' }}>
             Join Table
           </button>
+          <button
+            type="button"
+            className="stress-launch-btn"
+            onClick={startStressMode}
+            title="Offline benchmark: 6 players × 40 permanents = 240 objects + live FPS HUD (?stress=6p)"
+          >
+            ⚡ Launch Offline 6-Player × 40-Card Stress Test (?stress=6p)
+          </button>
         </form>
       </div>
     );
   }
-
-  const filteredLogs = logEntries.filter((entry) => {
-    if (sideTab === 'all') return true;
-    if (sideTab === 'chat') return entry.kind[0] === 'Chat';
-    return entry.kind[0] !== 'Chat';
-  });
 
   const pendingPickMode =
     pendingAttachSource !== null ? 'attach' : pendingArrow !== null ? 'arrow' : 'none';
@@ -416,38 +621,57 @@ export const App: React.FC = () => {
 
   return (
     <div className="table-shell">
-      <div className="topbar">
+      <header className="topbar">
         <div className="brand-pill">
           <span className={`status-dot ${connected ? 'connected' : 'disconnected'}`} />
-          <span>Quadrille Table</span>
+          <span>QUADRILLE</span>
         </div>
-        <span className="room-badge">Room: {joinedRoom}</span>
-        <button
-          onClick={() => {
-            navigator.clipboard?.writeText(window.location.href);
-            showToast('Invite link copied to clipboard!');
-          }}
-        >
-          Copy Invite Link
-        </button>
+        <span className="room-badge">{joinedRoom}</span>
+        {!ui.stressMode && (
+          <button
+            onClick={() => {
+              navigator.clipboard?.writeText(window.location.href);
+              showToast('Invite link copied to clipboard!');
+            }}
+          >
+            Copy Invite
+          </button>
+        )}
 
         {mySeat !== null && (
           <div className="topbar-group">
-            <button className="primary" onClick={() => setShowDeckImport(true)}>
-              Import Deck
-            </button>
+            {!ui.stressMode && (
+              <button className="primary" onClick={() => setShowDeckImport(true)}>
+                Import Deck
+              </button>
+            )}
             <button onClick={() => setShowTokenCreator(true)}>+ Token</button>
-            <button onClick={() => sendCommand(cmd.untapAll(mySeat))} title="Shortcut: U">
+            <button
+              onClick={() => {
+                sfx.tap(false);
+                sendCommand(cmd.untapAll(mySeat));
+              }}
+              title="Shortcut: U"
+            >
               Untap All
             </button>
-            <button onClick={() => sendCommand(cmd.draw(mySeat, 1))} title="Shortcut: D">
+            <button
+              onClick={() => {
+                sfx.draw();
+                sendCommand(cmd.draw(mySeat, 1));
+              }}
+              title="Shortcut: D"
+            >
               Draw
             </button>
-            <button onClick={() => sendCommand(cmd.rollDie(20))}>Roll d20</button>
-            <button onClick={() => sendCommand(cmd.flipCoin())}>Flip Coin</button>
+            <button onClick={() => sendCommand(cmd.rollDie(20))}>d20</button>
+            <button onClick={() => sendCommand(cmd.flipCoin())}>Coin</button>
             <button
               disabled={!canUndo}
-              onClick={() => sendCommand(cmd.undo())}
+              onClick={() => {
+                sfx.undo();
+                sendCommand(cmd.undo());
+              }}
               title="Shortcut: Z / Ctrl+Z"
             >
               Undo
@@ -466,11 +690,33 @@ export const App: React.FC = () => {
               {viewer[0] === 'Spectator' ? 'Spectator' : `Seat ${viewer[1] + 1}`}
             </span>
           )}
+          <button
+            className={sfxEnabled ? 'active-chip' : ''}
+            onClick={() => sfx.toggle()}
+            title="Toggle Web Audio SFX (M)"
+          >
+            {sfxEnabled ? '🔊 SFX' : '🔇 Muted'}
+          </button>
+          <button
+            className={ui.chatDrawerOpen ? 'active-chip' : ''}
+            onClick={() => tableStore.setChatDrawerOpen(!ui.chatDrawerOpen)}
+            title="Toggle Log & Chat panel"
+          >
+            Log/Chat
+          </button>
           <button onClick={() => setShowCheatSheet(true)} title="Keyboard shortcuts (?)">
             ? Keys
           </button>
         </div>
-      </div>
+      </header>
+
+      {ui.stressMode && (
+        <StressHud
+          totalObjects={totalBattlefieldObjects}
+          onMassTap={handleMassTap}
+          onExit={exitStressMode}
+        />
+      )}
 
       {view && view.alerts.length > 0 && view.alerts.join('|') !== dismissedAlertsKey && (
         <div className="alert-banner">
@@ -501,8 +747,12 @@ export const App: React.FC = () => {
 
       <div className="workspace">
         <div className="table-main">
+          {/* Atmospheric Option B playmat inlay */}
+          <div className="arena-vignette" aria-hidden="true" />
+          <div className="arena-medallion" aria-hidden="true" />
+
           {!view ? (
-            <div style={{ padding: 32, color: '#93a1b8' }}>Connecting to room {joinedRoom}…</div>
+            <div style={{ padding: 32, color: '#94a3b8' }}>Connecting to room {joinedRoom}…</div>
           ) : (
             <>
               {opponents.length > 0 && (
@@ -511,24 +761,19 @@ export const App: React.FC = () => {
                     <PlayerArea
                       key={opp.seat}
                       player={opp}
+                      allPlayers={view.players}
+                      catalog={catalog}
                       isSelf={false}
                       isActiveTurn={view.active_player === opp.seat}
                       hasPriority={view.priority === opp.seat}
                       mySeat={mySeat}
-                      selectedObjectId={selectedObjectId}
-                      optimisticPositions={optimisticPositions}
                       pendingPickMode={pendingPickMode}
-                      onSelectObject={setSelectedObjectId}
                       onCommand={sendCommand}
-                      onOpenContextMenu={(e, target) => setContextMenu({ x: e.clientX, y: e.clientY, target })}
-                      onHover={setHovered}
-                      onOpenPile={(seat, pile) => setOpenPile({ seat, pile })}
+                      onOpenContextMenu={handleOpenContextMenu}
+                      onOpenPile={handleOpenPile}
                       onOpenPlayerDetails={setDetailsSeat}
                       onPickTargetObject={handlePickTargetObject}
                       onPickTargetPlayer={handlePickTargetPlayer}
-                      onOptimisticMove={(id, pos) =>
-                        setOptimisticPositions((prev) => ({ ...prev, [id]: pos }))
-                      }
                     />
                   ))}
                 </div>
@@ -536,181 +781,76 @@ export const App: React.FC = () => {
 
               <TurnSkeletonBar
                 view={view}
+                catalog={catalog}
                 mySeat={mySeat}
                 selfPlayer={selfPlayer}
                 onCommand={sendCommand}
                 onOpenStackModal={() => setShowStackModal(true)}
-                onOpenContextMenu={(e, target) => setContextMenu({ x: e.clientX, y: e.clientY, target })}
-                onStartArrow={(source, label) => setPendingArrow({ source, label })}
-                onHover={setHovered}
+                onOpenContextMenu={handleOpenContextMenu}
+                onStartArrow={handleStartArrow}
               />
 
               {selfPlayer && (
                 <div className="self-area-wrap">
-                  <div style={{ flex: 1, minHeight: 0 }}>
+                  <div className="self-board-slot">
                     <PlayerArea
                       player={selfPlayer}
+                      allPlayers={view.players}
+                      catalog={catalog}
                       isSelf={true}
                       isActiveTurn={view.active_player === selfPlayer.seat}
                       hasPriority={view.priority === selfPlayer.seat}
                       mySeat={mySeat}
-                      selectedObjectId={selectedObjectId}
-                      optimisticPositions={optimisticPositions}
                       pendingPickMode={pendingPickMode}
-                      onSelectObject={setSelectedObjectId}
                       onCommand={sendCommand}
-                      onOpenContextMenu={(e, target) => setContextMenu({ x: e.clientX, y: e.clientY, target })}
-                      onHover={setHovered}
-                      onOpenPile={(seat, pile) => setOpenPile({ seat, pile })}
+                      onOpenContextMenu={handleOpenContextMenu}
+                      onOpenPile={handleOpenPile}
                       onOpenPlayerDetails={setDetailsSeat}
                       onPickTargetObject={handlePickTargetObject}
                       onPickTargetPlayer={handlePickTargetPlayer}
-                      onOptimisticMove={(id, pos) =>
-                        setOptimisticPositions((prev) => ({ ...prev, [id]: pos }))
-                      }
                     />
                   </div>
 
-                  <div
-                    className={`hand-dock ${handDropHover ? 'drop-hover' : ''}`}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      setContextMenu({ x: e.clientX, y: e.clientY, target: { kind: 'hand', seat: selfPlayer.seat } });
-                    }}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setHandDropHover(true);
-                    }}
-                    onDragLeave={() => setHandDropHover(false)}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      setHandDropHover(false);
-                      const rawId = e.dataTransfer.getData('application/x-quadrille-object-id');
-                      if (!rawId) return;
-                      const oid = parseInt(rawId, 10);
-                      if (!Number.isNaN(oid)) {
-                        sendCommand(cmd.moveObject(oid, ['Hand', selfPlayer.seat]));
-                      }
-                    }}
-                  >
-                    <div className="hand-toolbar">
-                      <strong>Your Hand ({selfPlayer.hand.length})</strong>
-                      <button onClick={() => sendCommand(cmd.draw(selfPlayer.seat, 1))}>Draw 1</button>
-                      <button onClick={() => sendCommand(cmd.shuffle(selfPlayer.seat))}>Shuffle</button>
-                      <button
-                        onClick={() => {
-                          sendCommand(cmd.searchLibrary());
-                          setShowLibraryModal(true);
-                        }}
-                      >
-                        Search Library
-                      </button>
-                      <button
-                        onClick={() => {
-                          const n = parseInt(window.prompt('Look at top N cards:', '3') ?? '', 10);
-                          if (!Number.isNaN(n) && n > 0) {
-                            sendCommand(cmd.lookTopLibrary(n));
-                            setShowLibraryModal(true);
-                          }
-                        }}
-                      >
-                        Look Top N
-                      </button>
-                      <button onClick={() => sendCommand(cmd.mulligan(false))}>Mulligan</button>
-                      <button onClick={() => sendCommand(cmd.revealHand(['Everyone']))}>Reveal Hand</button>
-                      <span style={{ color: '#93a1b8', fontSize: 11, marginLeft: 'auto' }}>
-                        Drag cards to battlefield or zone piles • Right-click for all actions
-                      </span>
-                    </div>
-
-                    <div className="hand-cards">
-                      {selfPlayer.hand.length === 0 ? (
-                        <div style={{ color: '#93a1b8', padding: '12px 4px', alignSelf: 'center' }}>
-                          Hand is empty — import a deck or draw from your library.
-                        </div>
-                      ) : (
-                        selfPlayer.hand.map((obj) => (
-                          <CardTile
-                            key={obj.id}
-                            obj={obj}
-                            size="hand"
-                            castableHint={view.castable_ids.includes(obj.id)}
-                            draggable={true}
-                            onHover={setHovered}
-                            onDragStart={(e) => {
-                              e.dataTransfer.setData('application/x-quadrille-object-id', String(obj.id));
-                              e.dataTransfer.setData('application/x-quadrille-source-zone', `Hand:${selfPlayer.seat}`);
-                              e.dataTransfer.effectAllowed = 'move';
-                            }}
-                            onDoubleClick={() => {
-                              if (obj.card?.is_land) {
-                                sendCommand(
-                                  cmd.moveObject(obj.id, ['Battlefield', { seat: selfPlayer.seat, position: null }], false),
-                                );
-                              } else {
-                                sendCommand(cmd.cast(obj.id));
-                              }
-                            }}
-                            onContextMenu={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              setContextMenu({ x: e.clientX, y: e.clientY, target: { kind: 'object', obj } });
-                            }}
-                          />
-                        ))
-                      )}
-                    </div>
-                  </div>
+                  <HandArc
+                    player={selfPlayer}
+                    catalog={catalog}
+                    castableIds={castableSet}
+                    mySeat={mySeat}
+                    onCommand={sendCommand}
+                    onOpenContextMenu={handleOpenContextMenu}
+                    onOpenLibraryModal={() => setShowLibraryModal(true)}
+                  />
                 </div>
+              )}
+
+              {/* Phase 5 Click-to-Focus Opponent Inspection Overlay */}
+              {focusedOpponent && (
+                <OpponentFocusDrawer
+                  opponent={focusedOpponent}
+                  allPlayers={view.players}
+                  catalog={catalog}
+                  mySeat={mySeat}
+                  pendingPickMode={pendingPickMode}
+                  onCommand={sendCommand}
+                  onOpenContextMenu={handleOpenContextMenu}
+                  onOpenPile={handleOpenPile}
+                  onOpenPlayerDetails={setDetailsSeat}
+                  onPickTargetObject={handlePickTargetObject}
+                />
               )}
             </>
           )}
         </div>
 
-        <aside className="side-panel">
-          <div className="side-tabs">
-            <button className={sideTab === 'all' ? 'active' : ''} onClick={() => setSideTab('all')}>
-              All
-            </button>
-            <button className={sideTab === 'actions' ? 'active' : ''} onClick={() => setSideTab('actions')}>
-              Log
-            </button>
-            <button className={sideTab === 'chat' ? 'active' : ''} onClick={() => setSideTab('chat')}>
-              Chat
-            </button>
-          </div>
-          <div className="log-list">
-            {filteredLogs.map((entry) => (
-              <div key={entry.id} className={`log-item kind-${entry.kind[0]}`}>
-                {entry.text}
-              </div>
-            ))}
-            <div ref={logEndRef} />
-          </div>
-          <form
-            className="chat-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!chatText.trim() || mySeat === null) return;
-              sendCommand(cmd.chat(chatText.trim()));
-              setChatText('');
-            }}
-          >
-            <input
-              value={chatText}
-              onChange={(e) => setChatText(e.target.value)}
-              placeholder={mySeat === null ? 'Spectators are read-only' : 'Send table chat…'}
-              disabled={mySeat === null}
-            />
-            <button type="submit" disabled={mySeat === null || !chatText.trim()}>
-              Send
-            </button>
-          </form>
-        </aside>
+        {ui.chatDrawerOpen && <ChatLogPanel mySeat={mySeat} onCommand={sendCommand} />}
       </div>
 
-      {view && <TargetArrows arrows={view.arrows} version={version} />}
-      <CardZoom hovered={hovered} />
+      {/* Single lightweight <canvas> VFX overlay (luminous targeting beams + particles, sleeps at idle) */}
+      {view && <VfxCanvas arrows={view.arrows} version={version} />}
+
+      {/* Isolated 2.5D velocity-tilted drag ghost & hover zoom */}
+      <DragGhost />
+      <CardZoom />
 
       {contextMenu && view && (
         <ContextMenu
@@ -719,10 +859,11 @@ export const App: React.FC = () => {
           target={contextMenu.target}
           mySeat={mySeat}
           players={view.players}
+          catalog={catalog}
           onClose={() => setContextMenu(null)}
           onCommand={sendCommand}
           onStartAttach={(oid) => setPendingAttachSource(oid)}
-          onStartArrow={(source, label) => setPendingArrow({ source, label })}
+          onStartArrow={handleStartArrow}
           onOpenLibraryLook={() => setShowLibraryModal(true)}
         />
       )}
@@ -759,10 +900,10 @@ export const App: React.FC = () => {
                 : 'Command Zone'
           }`}
           objects={openPileObjects}
+          catalog={catalog}
           mySeat={mySeat}
           onClose={() => setOpenPile(null)}
           onCommand={sendCommand}
-          onHover={setHovered}
         />
       )}
 
@@ -771,7 +912,6 @@ export const App: React.FC = () => {
           libraryView={view.library_view}
           onClose={() => setShowLibraryModal(false)}
           onCommand={sendCommand}
-          onHover={setHovered}
         />
       )}
 
@@ -779,6 +919,7 @@ export const App: React.FC = () => {
         <PlayerDetailsModal
           player={detailsPlayer}
           allPlayers={view.players}
+          catalog={catalog}
           canEdit={mySeat !== null}
           onClose={() => setDetailsSeat(null)}
           onCommand={sendCommand}

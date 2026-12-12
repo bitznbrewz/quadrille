@@ -10,14 +10,20 @@ export type Viewer = ['Seat', Seat] | ['Spectator'];
 
 export type CounterMap = Record<string, number>;
 
+/** Logical board coordinates in card units: x in 0..12, y in 0..4. */
 export interface Position {
   x: number;
   y: number;
 }
 
+export const BOARD_LOGICAL_COLS = 12;
+export const BOARD_LOGICAL_ROWS = 4;
+
 export interface CardFace {
   name: string;
   image_uri: string | null;
+  image_uri_small?: string | null;
+  image_uri_large?: string | null;
   art_crop_uri: string | null;
   type_line: string;
   mana_cost: string;
@@ -42,6 +48,11 @@ export interface CardRef {
   is_permanent: boolean;
   is_token: boolean;
   layout: string;
+}
+
+export interface CardCatalogEntry {
+  card_id: number;
+  card: CardRef;
 }
 
 export type Zone =
@@ -115,6 +126,7 @@ export const ALL_STEPS: { key: StepName; label: string; short: string }[] = [
 export interface VisibleObject {
   id: number;
   card: CardRef | null;
+  card_id?: number | null;
   owner: Seat;
   controller: Seat;
   zone: Zone;
@@ -127,6 +139,9 @@ export interface VisibleObject {
   attached_to: number | null;
   note: string;
   position: Position;
+  z_index?: number;
+  hand_index?: number | null;
+  stack_count?: number;
   is_commander: boolean;
   revealed_to_all: boolean;
   revealed_to_seats: Seat[];
@@ -141,6 +156,7 @@ export interface VisibleStackItem {
   controller: Seat;
   kind: StackItemKind;
   card: CardRef | null;
+  card_id?: number | null;
   label: string;
   targets: Target[];
 }
@@ -212,12 +228,32 @@ export interface VisibleLogEntry {
   text: string;
 }
 
+export type TableEvent =
+  | ['Moved', { object_id?: number | null; old_object_id?: number | null; from_zone?: Zone; to_zone?: Zone; seat?: Seat }]
+  | ['Tapped', { object_id: number; tapped: boolean; seat: Seat }]
+  | ['Life_changed', { seat: Seat; delta: number; new_life: number; old_life?: number }]
+  | ['Spell_cast', { stack_item_id: number; object_id?: number | null; seat: Seat; label?: string; targets?: Target[] }]
+  | ['Stack_resolved', { stack_item_id: number; label?: string }]
+  | ['Stack_countered', { stack_item_id: number; label?: string }]
+  | ['Turn_changed', { turn_number: number; active_player: Seat; step?: Step }]
+  | ['Priority_changed', { priority: Seat | null }]
+  | ['Token_created', { object_ids: number[]; seat: Seat; name?: string; count?: number }]
+  | ['Counter_changed', { object_id: number; counter: string; delta: number; new_value?: number }]
+  | ['Attackers_declared', { seat: Seat; attacker_ids: number[]; target_seat: Seat }]
+  | ['Arrow_added', { arrow: Arrow }]
+  | ['Chat_posted', { seat: Seat; message: string }];
+
 export type Command =
   | ['Load_deck', { commanders: CardRef[]; mainboard: CardRef[]; shuffle_and_draw_opening: boolean }]
   | ['Move_object', { object_id: number; destination: ZoneDestination; face_down: boolean | null }]
   | ['Move_from_library', { seat: Seat; index: number; destination: ZoneDestination; face_down: boolean | null }]
   | ['Reorder_library_top', { seat: Seat; new_order: number[] }]
   | ['Move_position', { object_id: number; position: Position }]
+  | ['Move_positions', { moves: Array<[number, Position]> }]
+  | ['Bring_to_front', { object_id: number }]
+  | ['Reorder_hand', { order: number[] }]
+  | ['Set_stack_count', { object_id: number; count: number }]
+  | ['Declare_attackers', { attacker_ids: number[]; target_seat: number }]
   | ['Draw', { seat: Seat; count: number }]
   | ['Shuffle', { seat: Seat }]
   | ['Mill', { seat: Seat; count: number }]
@@ -292,9 +328,21 @@ export type ClientMsg =
   | ['Import_deck', { seq: number; decklist_text: string; shuffle_and_draw_opening: boolean }]
   | ['Ping', { ts: number }];
 
+export interface ServerViewPayload {
+  version: number;
+  can_undo: boolean;
+  ack_seq?: number | null;
+  catalog_reset?: boolean;
+  card_catalog?: CardCatalogEntry[];
+  log_reset?: boolean;
+  view: TableView;
+  log: VisibleLogEntry[];
+  events?: TableEvent[];
+}
+
 export type ServerMsg =
   | ['Welcome', { room: string; viewer: Viewer; token: string | null; max_seats: number }]
-  | ['View', { version: number; can_undo: boolean; view: TableView; log: VisibleLogEntry[] }]
+  | ['View', ServerViewPayload]
   | ['Log', { entries: VisibleLogEntry[] }]
   | ['Import_result', { seq: number; imported_cards: number; warnings: string[] }]
   | ['Error', { seq: number | null; message: string }]
@@ -312,6 +360,8 @@ export function makeTokenCardRef(params: {
   const face: CardFace = {
     name: params.name,
     image_uri: null,
+    image_uri_small: null,
+    image_uri_large: null,
     art_crop_uri: null,
     type_line: params.type_line,
     mana_cost: '',
@@ -344,6 +394,8 @@ export function activeFace(card: CardRef, activeFaceIndex: number): CardFace {
     card.faces[0] ?? {
       name: card.name,
       image_uri: null,
+      image_uri_small: null,
+      image_uri_large: null,
       art_crop_uri: null,
       type_line: card.type_line,
       mana_cost: card.mana_cost,
@@ -353,6 +405,59 @@ export function activeFace(card: CardRef, activeFaceIndex: number): CardFace {
       loyalty: card.loyalty,
     }
   );
+}
+
+/** Pick the optimal image URL for the requested display tier. */
+export function faceImageUrl(
+  face: CardFace | null | undefined,
+  size: 'small' | 'normal' | 'large',
+): string | null {
+  if (!face) return null;
+  if (size === 'small') {
+    return face.image_uri_small ?? face.image_uri ?? face.image_uri_large ?? null;
+  }
+  if (size === 'large') {
+    return face.image_uri_large ?? face.image_uri ?? face.image_uri_small ?? null;
+  }
+  return face.image_uri ?? face.image_uri_large ?? face.image_uri_small ?? null;
+}
+
+/** Resolve card metadata from an object/stack item, falling back to the catalog map. */
+export function resolveCard(
+  item: { card?: CardRef | null; card_id?: number | null } | null | undefined,
+  catalog?: ReadonlyMap<number, CardRef>,
+): CardRef | null {
+  if (!item) return null;
+  if (item.card) return item.card;
+  if (item.card_id !== undefined && item.card_id !== null && catalog) {
+    return catalog.get(item.card_id) ?? null;
+  }
+  return null;
+}
+
+/**
+ * Detect whether a battlefield's positions use legacy 0..100 percentages rather than
+ * logical 0..12 x 0..4 card units, and normalize cleanly into logical card units.
+ */
+export function detectLegacyPercentCoords(objects: VisibleObject[]): boolean {
+  for (let i = 0; i < objects.length; i++) {
+    const p = objects[i].position;
+    if (p.x > 16 || p.y > 8) return true;
+  }
+  return false;
+}
+
+export function normalizeBoardPosition(pos: Position, isLegacyPercent: boolean): Position {
+  if (!isLegacyPercent) {
+    return {
+      x: Math.max(0, Math.min(BOARD_LOGICAL_COLS - 0.5, pos.x)),
+      y: Math.max(0, Math.min(BOARD_LOGICAL_ROWS - 0.4, pos.y)),
+    };
+  }
+  return {
+    x: Math.max(0, Math.min(BOARD_LOGICAL_COLS - 0.8, (pos.x / 100) * BOARD_LOGICAL_COLS)),
+    y: Math.max(0, Math.min(BOARD_LOGICAL_ROWS - 0.6, (pos.y / 100) * BOARD_LOGICAL_ROWS)),
+  };
 }
 
 export function viewerSeat(viewer: Viewer): Seat | null {
@@ -375,6 +480,14 @@ export const cmd = {
     { seat, new_order },
   ],
   movePosition: (object_id: number, position: Position): Command => ['Move_position', { object_id, position }],
+  movePositions: (moves: Array<[number, Position]>): Command => ['Move_positions', { moves }],
+  bringToFront: (object_id: number): Command => ['Bring_to_front', { object_id }],
+  reorderHand: (order: number[]): Command => ['Reorder_hand', { order }],
+  setStackCount: (object_id: number, count: number): Command => ['Set_stack_count', { object_id, count }],
+  declareAttackers: (attacker_ids: number[], target_seat: number): Command => [
+    'Declare_attackers',
+    { attacker_ids, target_seat },
+  ],
   draw: (seat: Seat, count = 1): Command => ['Draw', { seat, count }],
   shuffle: (seat: Seat): Command => ['Shuffle', { seat }],
   mill: (seat: Seat, count = 1): Command => ['Mill', { seat, count }],
