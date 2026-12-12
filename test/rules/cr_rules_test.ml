@@ -471,6 +471,34 @@ let%expect_test "Exact bipartite mana solver handles dual traps, leave_open, Sig
   printf "Delve Treasure Cruise: exiled=%d tapped=%d\n"
     (List.length plan_delve.delve_exile)
     (List.length plan_delve.activations);
+  (* Regression: Signets and Filter lands cannot bootstrap themselves; 14 duals solve without step cap *)
+  let solve cost srcs =
+    Option.is_some (Cr_mana.solve_payment ~pool:(Mana_pool.empty ()) ~sources:srcs ~cost ())
+  in
+  let orzhov_signet = Cr_mana.Mana_source.signet_source (id 40) ~name:"Orzhov Signet" W B in
+  let dimir_signet = Cr_mana.Mana_source.signet_source (id 41) ~name:"Dimir Signet" U B in
+  let mystic_gate = Cr_mana.Mana_source.filter_land_source (id 42) ~name:"Mystic Gate" W U in
+  let mountain = Cr_mana.Mana_source.simple_land (id 43) ~name:"Mountain" [ R ] in
+  let plains = Cr_mana.Mana_source.simple_land (id 44) ~name:"Plains" [ W ] in
+  let duals_14 =
+    List.init 14 ~f:(fun i ->
+      Cr_mana.Mana_source.simple_land
+        (id (200 + i))
+        ~name:"Dual"
+        (if i % 2 = 0 then [ W; U ] else [ U; B ]))
+  in
+  printf "Lone Signet pays {W}: %b\n" (solve (Cr_mana_cost.make [ W ]) [ orzhov_signet ]);
+  printf "Lone Signet pays {1}: %b\n" (solve (Cr_mana_cost.make ~generic:1 []) [ orzhov_signet ]);
+  printf "Two Signets pay {2}: %b\n" (solve (Cr_mana_cost.make ~generic:2 []) [ orzhov_signet; dimir_signet ]);
+  printf "Signet + Mountain pays {W}{B}: %b\n" (solve (Cr_mana_cost.make [ W; B ]) [ orzhov_signet; mountain ]);
+  printf "Lone Mystic Gate pays {W}: %b\n" (solve (Cr_mana_cost.make [ W ]) [ mystic_gate ]);
+  printf "Lone Mystic Gate pays {1}: %b\n" (solve (Cr_mana_cost.make ~generic:1 []) [ mystic_gate ]);
+  printf "Mystic Gate + Mountain pays {W}{W}: %b\n" (solve (Cr_mana_cost.make [ W; W ]) [ mystic_gate; mountain ]);
+  printf "Mystic Gate + Plains pays {U}{U}: %b\n" (solve (Cr_mana_cost.make [ U; U ]) [ mystic_gate; plains ]);
+  printf
+    "14 duals (7 W/U + 7 U/B) pay 7W+7B: %b | pay 8W+6B: %b\n"
+    (solve (Cr_mana_cost.make [ W; W; W; W; W; W; W; B; B; B; B; B; B; B ]) duals_14)
+    (solve (Cr_mana_cost.make [ W; W; W; W; W; W; W; W; B; B; B; B; B; B ]) duals_14);
   [%expect
     {|
     Greedy-trap {W}{U} solved=true
@@ -478,6 +506,15 @@ let%expect_test "Exact bipartite mana solver handles dual traps, leave_open, Sig
     Sacrificed Treasure when Island available: false
     K'rrik paid {B}{B}{B} with 1 Swamp: life_paid=4
     Delve Treasure Cruise: exiled=7 tapped=1
+    Lone Signet pays {W}: false
+    Lone Signet pays {1}: false
+    Two Signets pay {2}: false
+    Signet + Mountain pays {W}{B}: true
+    Lone Mystic Gate pays {W}: false
+    Lone Mystic Gate pays {1}: true
+    Mystic Gate + Mountain pays {W}{W}: false
+    Mystic Gate + Plains pays {U}{U}: true
+    14 duals (7 W/U + 7 U/B) pay 7W+7B: true | pay 8W+6B: false
     |}]
 ;;
 

@@ -171,111 +171,133 @@ module Payment_plan = struct
   [@@deriving sexp, compare, equal]
 end
 
-type requirement =
-  | Req_symbol of Mana_symbol.t
-  | Req_leave_open of Card.Color.t
+(* ========================================================================= *)
+(*  Exact Min-Cost Max-Flow (Successive Shortest Augmenting Path / SPFA)     *)
+(* ========================================================================= *)
 
-(** Flatten a source's modes for satisfying a single symbol requirement,
-    ordered from cheapest (no sacrifice, no pain, fewest colors) to most expensive. *)
-type candidate_choice =
-  { source : Mana_source.t
-  ; activation : Source_activation.t
-  ; extra_generic_needed : int
-  ; extra_color_needed : Card.Color.t list option
-  ; leftover : Mana_symbol.t list
-  ; penalty : int
-  }
+module Mcmf = struct
+  type edge =
+    { to_ : int
+    ; rev : int
+    ; mutable cap : int
+    ; init_cap : int
+    ; cost : int
+    }
 
-let mode_candidates_for_symbol (src : Mana_source.t) (sym : Mana_symbol.t) =
-  List.concat_map src.modes ~f:(fun mode ->
-    match mode with
-    | Produce_choice { options; amount; life_cost; self_damage; sacrifice_self; tap_self } ->
-      if amount > 0 && List.mem options sym ~equal:Mana_symbol.equal
-      then (
-        let produced = List.init amount ~f:(fun _ -> sym) in
-        let leftover = List.tl_exn produced in
-        let penalty =
-          (if sacrifice_self then 1000 else 0)
-          + ((life_cost + self_damage) * 100)
-          + (List.length options * 3)
-          + (amount * 2)
-        in
-        [ { source = src
-          ; activation =
-              { source_id = src.source_id
-              ; produced
-              ; life_cost
-              ; self_damage
-              ; sacrifice_self
-              ; tap_self
-              }
-          ; extra_generic_needed = 0
-          ; extra_color_needed = None
-          ; leftover
-          ; penalty
-          }
-        ])
-      else []
-    | Produce_pair { first; second; activation_generic; tap_self } ->
-      (match sym with
-       | Color c when Card.Color.equal c first ->
-         [ { source = src
-           ; activation =
-               { source_id = src.source_id
-               ; produced = [ Color first; Color second ]
-               ; life_cost = 0
-               ; self_damage = 0
-               ; sacrifice_self = false
-               ; tap_self
-               }
-           ; extra_generic_needed = activation_generic
-           ; extra_color_needed = None
-           ; leftover = [ Color second ]
-           ; penalty = 15
-           }
-         ]
-       | Color c when Card.Color.equal c second ->
-         [ { source = src
-           ; activation =
-               { source_id = src.source_id
-               ; produced = [ Color first; Color second ]
-               ; life_cost = 0
-               ; self_damage = 0
-               ; sacrifice_self = false
-               ; tap_self
-               }
-           ; extra_generic_needed = activation_generic
-           ; extra_color_needed = None
-           ; leftover = [ Color first ]
-           ; penalty = 15
-           }
-         ]
-       | _ -> [])
-    | Filter_pair { color_a; color_b; tap_self } ->
-      (match sym with
-       | Color c when Card.Color.equal c color_a || Card.Color.equal c color_b ->
-         let pair_opts =
-           [ [ Mana_symbol.Color c; Mana_symbol.Color c ]
-           ; (let other = if Card.Color.equal c color_a then color_b else color_a in
-              [ Mana_symbol.Color c; Mana_symbol.Color other ])
-           ]
-         in
-         List.map pair_opts ~f:(fun produced ->
-           { source = src
-           ; activation =
-               { source_id = src.source_id
-               ; produced
-               ; life_cost = 0
-               ; self_damage = 0
-               ; sacrifice_self = false
-               ; tap_self
-               }
-           ; extra_generic_needed = 0
-           ; extra_color_needed = Some [ color_a; color_b ]
-           ; leftover = List.tl_exn produced
-           ; penalty = 25
-           })
-       | _ -> []))
+  type graph =
+    { mutable adj : edge list Array.t
+    ; mutable num_nodes : int
+    }
+
+  let create () = { adj = Array.create ~len:64 []; num_nodes = 0 }
+
+  let ensure_cap g n =
+    if n > Array.length g.adj
+    then (
+      let new_len = Int.max n (Array.length g.adj * 2) in
+      let next = Array.create ~len:new_len [] in
+      Array.blit ~src:g.adj ~src_pos:0 ~dst:next ~dst_pos:0 ~len:(Array.length g.adj);
+      g.adj <- next)
+  ;;
+
+  let add_node g =
+    let id = g.num_nodes in
+    g.num_nodes <- id + 1;
+    ensure_cap g g.num_nodes;
+    id
+  ;;
+
+  let add_edge g ~from ~to_ ~cap ~cost =
+    let rev_from = List.length g.adj.(from) in
+    let rev_to = List.length g.adj.(to_) in
+    let fwd = { to_; rev = rev_to; cap; init_cap = cap; cost } in
+    let bwd = { to_ = from; rev = rev_from; cap = 0; init_cap = 0; cost = -cost } in
+    g.adj.(from) <- g.adj.(from) @ [ fwd ];
+    g.adj.(to_) <- g.adj.(to_) @ [ bwd ];
+    fwd
+  ;;
+
+  let flow_used (e : edge) = e.init_cap - e.cap
+
+  let run g ~src ~sink ~max_flow =
+    let n = g.num_nodes in
+    let inf = 1_000_000_000 in
+    let adj_arr = Array.init n ~f:(fun i -> Array.of_list g.adj.(i)) in
+    let total_flow = ref 0 in
+    let total_cost = ref 0 in
+    let continue = ref true in
+    while !continue && !total_flow < max_flow do
+      let dist = Array.create ~len:n inf in
+      let in_queue = Array.create ~len:n false in
+      let prev_node = Array.create ~len:n (-1) in
+      let prev_edge = Array.create ~len:n (-1) in
+      let q = Queue.create () in
+      dist.(src) <- 0;
+      in_queue.(src) <- true;
+      Queue.enqueue q src;
+      while not (Queue.is_empty q) do
+        let u = Queue.dequeue_exn q in
+        in_queue.(u) <- false;
+        let edges = adj_arr.(u) in
+        for i = 0 to Array.length edges - 1 do
+          let e = edges.(i) in
+          if e.cap > 0 && dist.(u) + e.cost < dist.(e.to_)
+          then (
+            dist.(e.to_) <- dist.(u) + e.cost;
+            prev_node.(e.to_) <- u;
+            prev_edge.(e.to_) <- i;
+            if not in_queue.(e.to_)
+            then (
+              in_queue.(e.to_) <- true;
+              Queue.enqueue q e.to_))
+        done
+      done;
+      if dist.(sink) = inf
+      then continue := false
+      else (
+        let push = ref (max_flow - !total_flow) in
+        let v = ref sink in
+        while !v <> src do
+          let u = prev_node.(!v) in
+          let ei = prev_edge.(!v) in
+          push := Int.min !push adj_arr.(u).(ei).cap;
+          v := u
+        done;
+        let f = !push in
+        v := sink;
+        while !v <> src do
+          let u = prev_node.(!v) in
+          let ei = prev_edge.(!v) in
+          let e = adj_arr.(u).(ei) in
+          let rev = adj_arr.(e.to_).(e.rev) in
+          e.cap <- e.cap - f;
+          rev.cap <- rev.cap + f;
+          v := u
+        done;
+        total_flow := !total_flow + f;
+        total_cost := !total_cost + (f * dist.(sink)))
+    done;
+    !total_flow, !total_cost
+  ;;
+end
+
+let all_symbols =
+  [ Mana_symbol.Color W
+  ; Color U
+  ; Color B
+  ; Color R
+  ; Color G
+  ; Colorless
+  ]
+;;
+
+let sym_idx = function
+  | Mana_symbol.Color W -> 0
+  | Color U -> 1
+  | Color B -> 2
+  | Color R -> 3
+  | Color G -> 4
+  | Colorless -> 5
 ;;
 
 let can_reserve_color (src : Mana_source.t) (col : Card.Color.t) =
@@ -288,366 +310,502 @@ let can_reserve_color (src : Mana_source.t) (col : Card.Color.t) =
       Card.Color.equal color_a col || Card.Color.equal color_b col)
 ;;
 
-let best_generic_mode (src : Mana_source.t) =
-  let candidates =
-    List.filter_map src.modes ~f:(fun mode ->
-      match mode with
-      | Produce_choice { options; amount; life_cost; self_damage; sacrifice_self; tap_self } ->
-        if amount <= 0 || List.is_empty options
-        then None
-        else (
-          let sym =
-            if List.mem options Mana_symbol.Colorless ~equal:Mana_symbol.equal
-            then Mana_symbol.Colorless
-            else List.hd_exn options
-          in
-          let penalty =
-            (if sacrifice_self then 1000 else 0)
-            + ((life_cost + self_damage) * 100)
-            + (List.length options * 3)
-          in
-          let act : Source_activation.t =
-            { source_id = src.source_id
-            ; produced = List.init amount ~f:(fun _ -> sym)
-            ; life_cost
-            ; self_damage
-            ; sacrifice_self
-            ; tap_self
-            }
-          in
-          Some (penalty, amount, act))
+type transformer_kind =
+  | Tr_signet of
+      { src : Mana_source.t
+      ; first : Card.Color.t
+      ; second : Card.Color.t
+      ; activation_generic : int
+      ; tap_self : bool
+      }
+  | Tr_filter of
+      { src : Mana_source.t
+      ; color_a : Card.Color.t
+      ; color_b : Card.Color.t
+      ; tap_self : bool
+      }
+
+type multi_kind =
+  { src : Mana_source.t
+  ; options : Mana_symbol.t list
+  ; amount : int
+  ; life_cost : int
+  ; self_damage : int
+  ; sacrifice_self : bool
+  ; tap_self : bool
+  }
+
+let transformer_src = function
+  | Tr_signet { src; _ } | Tr_filter { src; _ } -> src
+;;
+
+let extract_transformers (sources : Mana_source.t list) =
+  List.filter_map sources ~f:(fun src ->
+    List.find_map src.modes ~f:(function
       | Produce_pair { first; second; activation_generic; tap_self } ->
-        let net = 2 - activation_generic in
-        if net > 0
-        then
-          Some
-            ( 20
-            , net
-            , ({ source_id = src.source_id
-               ; produced = [ Color first; Color second ]
-               ; life_cost = 0
-               ; self_damage = 0
-               ; sacrifice_self = false
-               ; tap_self
-               }
-               : Source_activation.t) )
-        else None
-      | Filter_pair _ -> None)
-  in
-  List.min_elt candidates ~compare:(fun (p1, a1, _) (p2, a2, _) ->
-    match Int.compare p1 p2 with
-    | 0 -> Int.descending a1 a2
-    | c -> c)
+        Some (Tr_signet { src; first; second; activation_generic; tap_self })
+      | Filter_pair { color_a; color_b; tap_self } ->
+        Some (Tr_filter { src; color_a; color_b; tap_self })
+      | Produce_choice _ -> None))
 ;;
 
-let spend_from_pool_generic (pool : Mana_pool.t) needed =
-  let spent = ref [] in
-  let rem = ref needed in
-  let order =
-    [ Mana_symbol.Colorless
-    ; Color W
-    ; Color U
-    ; Color B
-    ; Color R
-    ; Color G
-    ]
-  in
-  List.iter order ~f:(fun sym ->
-    while !rem > 0 && Mana_pool.get pool sym > 0 do
-      ignore (Mana_pool.spend pool sym 1 : bool);
-      spent := sym :: !spent;
-      decr rem
-    done);
-  !rem, List.rev !spent
+let extract_multi_sources (sources : Mana_source.t list) =
+  List.filter_map sources ~f:(fun src ->
+    List.find_map src.modes ~f:(function
+      | Produce_choice { options; amount; life_cost; self_damage; sacrifice_self; tap_self }
+        when amount >= 2 ->
+        Some { src; options; amount; life_cost; self_damage; sacrifice_self; tap_self }
+      | _ -> None))
 ;;
 
-(** Exact bipartite backtracking solver for a concrete requirement sequence. *)
-let solve_concrete
+let rec ordered_subsets_up_to ~max_len xs =
+  if max_len <= 0
+  then [ [] ]
+  else (
+    let rest_lists =
+      List.concat_mapi xs ~f:(fun i x ->
+        let others = List.filteri xs ~f:(fun j _ -> j <> i) in
+        List.map (ordered_subsets_up_to ~max_len:(max_len - 1) others) ~f:(fun tl -> x :: tl))
+    in
+    [] :: rest_lists)
+;;
+
+let rec subsets_up_to ~max_len = function
+  | [] -> [ [] ]
+  | _ when max_len <= 0 -> [ [] ]
+  | x :: tl ->
+    let without = subsets_up_to ~max_len tl in
+    let with_x = List.map (subsets_up_to ~max_len:(max_len - 1) tl) ~f:(fun s -> x :: s) in
+    without @ with_x
+;;
+
+(** Solve a concrete requirement set with a fixed causal chain of activated
+    transformers [active_tr] and fixed subset of activated multi-mana sources
+    [active_multi] via exact DAG Min-Cost Max-Flow. *)
+let solve_dag_flow
   ~(pool : Mana_pool.t)
   ~(sources : Mana_source.t list)
+  ~(active_tr : transformer_kind list)
+  ~(active_multi : multi_kind list)
   ~(required_symbols : Mana_symbol.t list)
   ~(generic_needed : int)
   ~(leave_open : Card.Color.t list)
   ~(base_life_paid : int)
   ~(life_available : int)
+  ~(forbid_pain : bool)
   ~(delve_cards : Ids.Card_instance_id.t list)
   ~(improvise_artifacts : Ids.Card_instance_id.t list)
   ~(convoke_creatures : (Ids.Card_instance_id.t * Card.Color.t list) list)
-  : Payment_plan.t option
+  : (Payment_plan.t * int) option
   =
-  if base_life_paid >= life_available && base_life_paid > 0
+  let multi_life =
+    List.sum (module Int) active_multi ~f:(fun m -> m.life_cost)
+  in
+  let multi_dmg =
+    List.sum (module Int) active_multi ~f:(fun m -> m.self_damage)
+  in
+  if (forbid_pain && (multi_life > 0 || multi_dmg > 0))
+     || ((base_life_paid + multi_life + multi_dmg > 0)
+         && base_life_paid + multi_life + multi_dmg >= life_available)
   then None
   else (
-    let pool_copy = Mana_pool.copy pool in
-    let pool_spent = ref [] in
-    (* 1. Satisfy exact symbols from floating mana pool first *)
-    let remaining_syms =
-      List.filter required_symbols ~f:(fun sym ->
-        if Mana_pool.spend pool_copy sym 1
+    let g = Mcmf.create () in
+    let src_n = Mcmf.add_node g in
+    let sink_n = Mcmf.add_node g in
+    let k = List.length active_tr in
+    let bus =
+      Array.init (k + 1) ~f:(fun _ -> Array.init 6 ~f:(fun _ -> Mcmf.add_node g))
+    in
+    let big_cap = 10_000 in
+    for l = 0 to k - 1 do
+      for s = 0 to 5 do
+        ignore (Mcmf.add_edge g ~from:bus.(l).(s) ~to_:bus.(l + 1).(s) ~cap:big_cap ~cost:0 : Mcmf.edge)
+      done
+    done;
+    let spell_sym_sinks = Array.init 6 ~f:(fun _ -> Mcmf.add_node g) in
+    let generic_sink = Mcmf.add_node g in
+    let leave_open_sinks = Array.init 5 ~f:(fun _ -> Mcmf.add_node g) in
+    let total_demand = ref 0 in
+    (* Final spell colored / colorless sinks *)
+    let req_counts = Array.create ~len:6 0 in
+    List.iter required_symbols ~f:(fun s ->
+      let idx = sym_idx s in
+      req_counts.(idx) <- req_counts.(idx) + 1);
+    for s = 0 to 5 do
+      if req_counts.(s) > 0
+      then (
+        ignore (Mcmf.add_edge g ~from:bus.(k).(s) ~to_:spell_sym_sinks.(s) ~cap:req_counts.(s) ~cost:0 : Mcmf.edge);
+        ignore (Mcmf.add_edge g ~from:spell_sym_sinks.(s) ~to_:sink_n ~cap:req_counts.(s) ~cost:0 : Mcmf.edge);
+        total_demand := !total_demand + req_counts.(s))
+    done;
+    (* Generic spell sink *)
+    if generic_needed > 0
+    then (
+      for s = 0 to 5 do
+        (* Prefer spending Colorless on generic over colored mana *)
+        let c = if s = 5 then 0 else 1 in
+        ignore (Mcmf.add_edge g ~from:bus.(k).(s) ~to_:generic_sink ~cap:generic_needed ~cost:c : Mcmf.edge)
+      done;
+      ignore (Mcmf.add_edge g ~from:generic_sink ~to_:sink_n ~cap:generic_needed ~cost:0 : Mcmf.edge);
+      total_demand := !total_demand + generic_needed);
+    (* Leave-open sinks *)
+    let lo_counts = Array.create ~len:5 0 in
+    List.iter leave_open ~f:(fun col ->
+      let idx = sym_idx (Color col) in
+      lo_counts.(idx) <- lo_counts.(idx) + 1);
+    for c = 0 to 4 do
+      if lo_counts.(c) > 0
+      then (
+        ignore (Mcmf.add_edge g ~from:leave_open_sinks.(c) ~to_:sink_n ~cap:lo_counts.(c) ~cost:0 : Mcmf.edge);
+        total_demand := !total_demand + lo_counts.(c))
+    done;
+    (* Floating mana pool enters Layer 0 (cost = 0, use floating mana before tapping lands!) *)
+    let pool_edges =
+      List.filter_map all_symbols ~f:(fun sym ->
+        let avail = Mana_pool.get pool sym in
+        if avail > 0
+        then Some (sym, Mcmf.add_edge g ~from:src_n ~to_:bus.(0).(sym_idx sym) ~cap:avail ~cost:0)
+        else None)
+    in
+    (* Multi-mana sources activated in Layer 0 *)
+    let multi_ids =
+      List.map active_multi ~f:(fun m -> m.src.source_id) |> Ids.Card_instance_id.Set.of_list
+    in
+    let multi_records =
+      List.map active_multi ~f:(fun m ->
+        let mnode = Mcmf.add_node g in
+        let base_pen =
+          (if m.sacrifice_self then 1000 else 0) + ((m.life_cost + m.self_damage) * 100) + 5
+        in
+        ignore (Mcmf.add_edge g ~from:src_n ~to_:mnode ~cap:m.amount ~cost:base_pen : Mcmf.edge);
+        let opt_edges =
+          List.map m.options ~f:(fun sym ->
+            sym, Mcmf.add_edge g ~from:mnode ~to_:bus.(0).(sym_idx sym) ~cap:m.amount ~cost:0)
+        in
+        m, opt_edges)
+    in
+    (* Causal transformer chain: T_j takes input ONLY from bus(j-1) and outputs ONLY to bus(j) *)
+    let active_tr_ids =
+      List.map active_tr ~f:(fun tr -> (transformer_src tr).source_id)
+      |> Ids.Card_instance_id.Set.of_list
+    in
+    let tr_records =
+      List.mapi active_tr ~f:(fun idx tr ->
+        let layer_in = idx in
+        let layer_out = idx + 1 in
+        match tr with
+        | Tr_signet { src; first; second; activation_generic; tap_self } ->
+          let in_node = Mcmf.add_node g in
+          for s = 0 to 5 do
+            ignore
+              (Mcmf.add_edge g ~from:bus.(layer_in).(s) ~to_:in_node ~cap:activation_generic ~cost:0
+               : Mcmf.edge)
+          done;
+          ignore (Mcmf.add_edge g ~from:in_node ~to_:sink_n ~cap:activation_generic ~cost:0 : Mcmf.edge);
+          total_demand := !total_demand + activation_generic;
+          let e1 = Mcmf.add_edge g ~from:src_n ~to_:bus.(layer_out).(sym_idx (Color first)) ~cap:1 ~cost:15 in
+          let e2 = Mcmf.add_edge g ~from:src_n ~to_:bus.(layer_out).(sym_idx (Color second)) ~cap:1 ~cost:0 in
+          `Signet (src, first, second, activation_generic, tap_self, e1, e2)
+        | Tr_filter { src; color_a; color_b; tap_self } ->
+          let in_node = Mcmf.add_node g in
+          ignore (Mcmf.add_edge g ~from:bus.(layer_in).(sym_idx (Color color_a)) ~to_:in_node ~cap:1 ~cost:0 : Mcmf.edge);
+          if not (Card.Color.equal color_a color_b)
+          then ignore (Mcmf.add_edge g ~from:bus.(layer_in).(sym_idx (Color color_b)) ~to_:in_node ~cap:1 ~cost:0 : Mcmf.edge);
+          ignore (Mcmf.add_edge g ~from:in_node ~to_:sink_n ~cap:1 ~cost:0 : Mcmf.edge);
+          total_demand := !total_demand + 1;
+          let out_node = Mcmf.add_node g in
+          ignore (Mcmf.add_edge g ~from:src_n ~to_:out_node ~cap:2 ~cost:20 : Mcmf.edge);
+          let ea = Mcmf.add_edge g ~from:out_node ~to_:bus.(layer_out).(sym_idx (Color color_a)) ~cap:2 ~cost:0 in
+          let eb =
+            if Card.Color.equal color_a color_b
+            then None
+            else Some (Mcmf.add_edge g ~from:out_node ~to_:bus.(layer_out).(sym_idx (Color color_b)) ~cap:2 ~cost:0)
+          in
+          `Filter (src, color_a, color_b, tap_self, ea, eb))
+    in
+    (* Single-mana 0-cost sources (plus shared improvise/convoke edges on same permanent) *)
+    let improvise_set = Ids.Card_instance_id.Set.of_list improvise_artifacts in
+    let convoke_map = Ids.Card_instance_id.Map.of_alist_reduce convoke_creatures ~f:(fun a _ -> a) in
+    let handled_ids = ref (Set.union multi_ids active_tr_ids) in
+    let single_records = ref [] in
+    let improvise_edges = ref [] in
+    let convoke_edges = ref [] in
+    List.iter sources ~f:(fun src ->
+      if not (Set.mem !handled_ids src.source_id)
+      then (
+        handled_ids := Set.add !handled_ids src.source_id;
+        let snode = Mcmf.add_node g in
+        ignore (Mcmf.add_edge g ~from:src_n ~to_:snode ~cap:1 ~cost:0 : Mcmf.edge);
+        (* Leave-open reservation edges *)
+        List.iteri Card.Color.all ~f:(fun ci col ->
+          if lo_counts.(ci) > 0 && can_reserve_color src col
+          then ignore (Mcmf.add_edge g ~from:snode ~to_:leave_open_sinks.(ci) ~cap:1 ~cost:0 : Mcmf.edge));
+        (* 0-cost Produce_choice modes with amount = 1 *)
+        let mode_recs =
+          List.filter_map src.modes ~f:(function
+            | Produce_choice { options; amount = 1; life_cost; self_damage; sacrifice_self; tap_self }
+              when (not forbid_pain) || (life_cost = 0 && self_damage = 0) ->
+              let pen =
+                10
+                + (if sacrifice_self then 1000 else 0)
+                + ((life_cost + self_damage) * 100)
+                + (List.length options * 3)
+              in
+              let mnode = Mcmf.add_node g in
+              ignore (Mcmf.add_edge g ~from:snode ~to_:mnode ~cap:1 ~cost:pen : Mcmf.edge);
+              let sym_edges =
+                List.map options ~f:(fun sym ->
+                  sym, Mcmf.add_edge g ~from:mnode ~to_:bus.(0).(sym_idx sym) ~cap:1 ~cost:0)
+              in
+              Some (life_cost, self_damage, sacrifice_self, tap_self, sym_edges)
+            | _ -> None)
+        in
+        if not (List.is_empty mode_recs)
+        then single_records := (src, mode_recs) :: !single_records;
+        (* Shared improvise / convoke on this same permanent *)
+        if Set.mem improvise_set src.source_id && generic_needed > 0
         then (
-          pool_spent := sym :: !pool_spent;
-          false)
-        else true)
+          let e = Mcmf.add_edge g ~from:snode ~to_:generic_sink ~cap:1 ~cost:5 in
+          improvise_edges := (src.source_id, e) :: !improvise_edges);
+        match Map.find convoke_map src.source_id with
+        | Some cols ->
+          let cnode = Mcmf.add_node g in
+          let ce = Mcmf.add_edge g ~from:snode ~to_:cnode ~cap:1 ~cost:5 in
+          if generic_needed > 0
+          then ignore (Mcmf.add_edge g ~from:cnode ~to_:generic_sink ~cap:1 ~cost:0 : Mcmf.edge);
+          List.iter cols ~f:(fun col ->
+            let si = sym_idx (Color col) in
+            if req_counts.(si) > 0
+            then ignore (Mcmf.add_edge g ~from:cnode ~to_:spell_sym_sinks.(si) ~cap:1 ~cost:0 : Mcmf.edge));
+          convoke_edges := (src.source_id, ce) :: !convoke_edges
+        | None -> ()));
+    (* Non-mana-source Improvise artifacts *)
+    List.iter improvise_artifacts ~f:(fun aid ->
+      if (not (Set.mem !handled_ids aid)) && generic_needed > 0
+      then (
+        handled_ids := Set.add !handled_ids aid;
+        let e = Mcmf.add_edge g ~from:src_n ~to_:generic_sink ~cap:1 ~cost:2 in
+        improvise_edges := (aid, e) :: !improvise_edges));
+    (* Non-mana-source Convoke creatures *)
+    List.iter convoke_creatures ~f:(fun (cid, cols) ->
+      if not (Set.mem !handled_ids cid)
+      then (
+        handled_ids := Set.add !handled_ids cid;
+        let cnode = Mcmf.add_node g in
+        let ce = Mcmf.add_edge g ~from:src_n ~to_:cnode ~cap:1 ~cost:2 in
+        if generic_needed > 0
+        then ignore (Mcmf.add_edge g ~from:cnode ~to_:generic_sink ~cap:1 ~cost:0 : Mcmf.edge);
+        List.iter cols ~f:(fun col ->
+          let si = sym_idx (Color col) in
+          if req_counts.(si) > 0
+          then ignore (Mcmf.add_edge g ~from:cnode ~to_:spell_sym_sinks.(si) ~cap:1 ~cost:0 : Mcmf.edge));
+        convoke_edges := (cid, ce) :: !convoke_edges));
+    (* Delve graveyard cards -> generic spell sink *)
+    let delve_edge =
+      if (not (List.is_empty delve_cards)) && generic_needed > 0
+      then
+        Some
+          (Mcmf.add_edge g ~from:src_n ~to_:generic_sink ~cap:(List.length delve_cards) ~cost:1)
+      else None
     in
-    let reqs =
-      List.map leave_open ~f:(fun c -> Req_leave_open c)
-      @ List.map remaining_syms ~f:(fun s -> Req_symbol s)
-    in
-    let search_steps = ref 0 in
-    let max_search_steps = 4000 in
-    let rec backtrack
-      ~(avail : Mana_source.t list)
-      ~(used_acts : Source_activation.t list)
-      ~(leftover_pool : Mana_symbol.t list)
-      ~(extra_generic : int)
-      ~(life_so_far : int)
-      ~(dmg_so_far : int)
-      ~(convoke_avail : (Ids.Card_instance_id.t * Card.Color.t list) list)
-      ~(convoke_used : Ids.Card_instance_id.t list)
-      reqs
-      =
-      incr search_steps;
-      if !search_steps > max_search_steps
+    let demand = !total_demand in
+    let flow, cost_score = Mcmf.run g ~src:src_n ~sink:sink_n ~max_flow:demand in
+    if flow < demand
+    then None
+    else (
+      (* Reconstruct exact Payment_plan from flow *)
+      let pool_spent =
+        List.concat_map pool_edges ~f:(fun (sym, e) ->
+          List.init (Mcmf.flow_used e) ~f:(fun _ -> sym))
+      in
+      let activations = ref [] in
+      let leftover = ref [] in
+      let life_paid = ref base_life_paid in
+      let self_dmg = ref 0 in
+      (* Single-mana sources *)
+      List.iter (List.rev !single_records) ~f:(fun (src, mode_recs) ->
+        List.iter mode_recs ~f:(fun (lc, sd, sac, tap, sym_edges) ->
+          let used_syms =
+            List.concat_map sym_edges ~f:(fun (sym, e) ->
+              List.init (Mcmf.flow_used e) ~f:(fun _ -> sym))
+          in
+          if not (List.is_empty used_syms)
+          then (
+            life_paid := !life_paid + lc;
+            self_dmg := !self_dmg + sd;
+            activations
+            := ({ Source_activation.source_id = src.source_id
+                ; produced = used_syms
+                ; life_cost = lc
+                ; self_damage = sd
+                ; sacrifice_self = sac
+                ; tap_self = tap
+                }
+                : Source_activation.t)
+               :: !activations)));
+      (* Activated multi-mana sources *)
+      List.iter multi_records ~f:(fun (m, opt_edges) ->
+        let used_syms =
+          List.concat_map opt_edges ~f:(fun (sym, e) ->
+            List.init (Mcmf.flow_used e) ~f:(fun _ -> sym))
+        in
+        let unused_cnt = Int.max 0 (m.amount - List.length used_syms) in
+        let default_sym = List.hd_exn m.options in
+        let extra = List.init unused_cnt ~f:(fun _ -> default_sym) in
+        let produced = used_syms @ extra in
+        life_paid := !life_paid + m.life_cost;
+        self_dmg := !self_dmg + m.self_damage;
+        leftover := extra @ !leftover;
+        activations
+        := ({ Source_activation.source_id = m.src.source_id
+            ; produced
+            ; life_cost = m.life_cost
+            ; self_damage = m.self_damage
+            ; sacrifice_self = m.sacrifice_self
+            ; tap_self = m.tap_self
+            }
+            : Source_activation.t)
+           :: !activations);
+      (* Activated transformers *)
+      let tr_input_mana = ref 0 in
+      List.iter tr_records ~f:(function
+        | `Signet (src, first, second, act_gen, tap_self, e1, e2) ->
+          tr_input_mana := !tr_input_mana + act_gen;
+          if Mcmf.flow_used e1 = 0 then leftover := Mana_symbol.Color first :: !leftover;
+          if Mcmf.flow_used e2 = 0 then leftover := Mana_symbol.Color second :: !leftover;
+          activations
+          := ({ Source_activation.source_id = src.source_id
+              ; produced = [ Color first; Color second ]
+              ; life_cost = 0
+              ; self_damage = 0
+              ; sacrifice_self = false
+              ; tap_self
+              }
+              : Source_activation.t)
+             :: !activations
+        | `Filter (src, color_a, color_b, tap_self, ea, eb_opt) ->
+          tr_input_mana := !tr_input_mana + 1;
+          let na = Mcmf.flow_used ea in
+          let nb = Option.value_map eb_opt ~default:0 ~f:Mcmf.flow_used in
+          let used =
+            List.init na ~f:(fun _ -> Mana_symbol.Color color_a)
+            @ List.init nb ~f:(fun _ -> Mana_symbol.Color color_b)
+          in
+          let unused_cnt = Int.max 0 (2 - na - nb) in
+          let extra = List.init unused_cnt ~f:(fun _ -> Mana_symbol.Color color_a) in
+          leftover := extra @ !leftover;
+          activations
+          := ({ Source_activation.source_id = src.source_id
+              ; produced = used @ extra
+              ; life_cost = 0
+              ; self_damage = 0
+              ; sacrifice_self = false
+              ; tap_self
+              }
+              : Source_activation.t)
+             :: !activations);
+      if (!life_paid + !self_dmg > 0) && !life_paid + !self_dmg >= life_available
       then None
       else (
-        match reqs with
-        | [] ->
-          (* Finish paying generic_needed + extra_generic *)
-          let total_gen = generic_needed + extra_generic in
-          let leftover_ref = ref leftover_pool in
-          let gen_rem = ref total_gen in
-          let colors_from_leftover = ref [] in
-          (* Use leftover mana produced by already-tapped sources (e.g., Sol Ring / Signet) *)
-          let unused_leftover = ref [] in
-          List.iter !leftover_ref ~f:(fun sym ->
-            if !gen_rem > 0
-            then (
-              decr gen_rem;
-              match sym with
-              | Color c -> colors_from_leftover := c :: !colors_from_leftover
-              | Colorless -> ())
-            else unused_leftover := sym :: !unused_leftover);
-          (* Use remaining floating pool *)
-          let pool_gen = Mana_pool.copy pool_copy in
-          let rem_after_pool, gen_pool_spent = spend_from_pool_generic pool_gen !gen_rem in
-          gen_rem := rem_after_pool;
-          (* Use Delve cards if available *)
-          let delve_used = List.take delve_cards (Int.max 0 !gen_rem) in
-          gen_rem := Int.max 0 (!gen_rem - List.length delve_used);
-          (* Use Improvise artifacts (not already tapped as mana sources) *)
-          let tapped_ids =
-            List.map used_acts ~f:(fun a -> a.source_id)
-            |> Ids.Card_instance_id.Set.of_list
+        let delve_exile =
+          match delve_edge with
+          | None -> []
+          | Some e -> List.take delve_cards (Mcmf.flow_used e)
+        in
+        let improvise_tap =
+          List.filter_map !improvise_edges ~f:(fun (id, e) ->
+            if Mcmf.flow_used e > 0 then Some id else None)
+        in
+        let convoke_tap =
+          List.filter_map !convoke_edges ~f:(fun (id, e) ->
+            if Mcmf.flow_used e > 0 then Some id else None)
+        in
+        let acts = List.rev !activations in
+        let colors_spent =
+          let from_pool =
+            List.filter_map pool_spent ~f:(function
+              | Color c -> Some c
+              | Colorless -> None)
           in
-          let free_improv =
-            List.filter improvise_artifacts ~f:(fun id -> not (Set.mem tapped_ids id))
+          let from_acts =
+            List.concat_map acts ~f:(fun a ->
+              List.filter_map a.produced ~f:(function
+                | Color c -> Some c
+                | Colorless -> None))
           in
-          let improv_used = List.take free_improv (Int.max 0 !gen_rem) in
-          gen_rem := Int.max 0 (!gen_rem - List.length improv_used);
-          (* Use remaining Convoke creatures *)
-          let free_convoke =
-            List.filter convoke_avail ~f:(fun (id, _) -> not (Set.mem tapped_ids id))
-            |> List.map ~f:fst
-          in
-          let extra_convoke = List.take free_convoke (Int.max 0 !gen_rem) in
-          gen_rem := Int.max 0 (!gen_rem - List.length extra_convoke);
-          (* Use remaining untapped mana sources for generic *)
-          let sorted_gen_sources =
-            List.filter_map avail ~f:(fun src ->
-              Option.map (best_generic_mode src) ~f:(fun (pen, amt, act) ->
-                pen, amt, src, act))
-            |> List.sort ~compare:(fun (p1, a1, _, _) (p2, a2, _, _) ->
-              match Int.compare p1 p2 with
-              | 0 -> Int.descending a1 a2
-              | c -> c)
-          in
-          let rec take_generic acts life dmg leftover_acc rem = function
-            | _ when rem <= 0 -> Some (acts, life, dmg, leftover_acc)
-            | [] -> None
-            | (_, amt, _, (act : Source_activation.t)) :: tl ->
-              let next_life = life + act.life_cost in
-              let next_dmg = dmg + act.self_damage in
-              if next_life + next_dmg >= life_available && act.life_cost + act.self_damage > 0
-              then take_generic acts life dmg leftover_acc rem tl
-              else (
-                let excess = Int.max 0 (amt - rem) in
-                let extra_syms = List.take act.produced excess in
-                take_generic
-                  (act :: acts)
-                  next_life
-                  next_dmg
-                  (extra_syms @ leftover_acc)
-                  (rem - amt)
-                  tl)
-          in
-          (match
-             take_generic
-               used_acts
-               life_so_far
-               dmg_so_far
-               !unused_leftover
-               !gen_rem
-               sorted_gen_sources
-           with
-           | None -> None
-           | Some (all_acts, final_life, final_dmg, final_leftover) ->
-             let all_pool_spent = List.rev !pool_spent @ gen_pool_spent in
-             let colors_spent =
-               let from_pool =
-                 List.filter_map all_pool_spent ~f:(function
-                   | Color c -> Some c
-                   | Colorless -> None)
-               in
-               let from_acts =
-                 List.concat_map all_acts ~f:(fun a ->
-                   List.filter_map a.produced ~f:(function
-                     | Color c -> Some c
-                     | Colorless -> None))
-               in
-               List.dedup_and_sort (from_pool @ from_acts) ~compare:Card.Color.compare
-             in
-             let total_mana_spent =
-               List.length all_pool_spent
-               + List.sum (module Int) all_acts ~f:(fun a -> List.length a.produced)
-               - List.length final_leftover
-               - extra_generic
-             in
-             Some
-               { Payment_plan.pool_spent = all_pool_spent
-               ; activations = List.rev all_acts
-               ; delve_exile = delve_used
-               ; improvise_tap = improv_used
-               ; convoke_tap = List.rev convoke_used @ extra_convoke
-               ; life_paid = final_life
-               ; self_damage_taken = final_dmg
-               ; colors_spent
-               ; total_mana_spent = Int.max 0 total_mana_spent
-               ; leftover_to_pool = final_leftover
-               })
-        | Req_leave_open col :: rest ->
-          let candidates =
-            List.filter avail ~f:(fun s -> can_reserve_color s col)
-            |> List.sort ~compare:(fun s1 s2 ->
-              Int.compare (Mana_source.max_mana_output s1) (Mana_source.max_mana_output s2))
-          in
-          List.find_map candidates ~f:(fun chosen ->
-            let next_avail =
-              List.filter avail ~f:(fun s ->
-                not (Ids.Card_instance_id.equal s.source_id chosen.source_id))
-            in
-            backtrack
-              ~avail:next_avail
-              ~used_acts
-              ~leftover_pool
-              ~extra_generic
-              ~life_so_far
-              ~dmg_so_far
-              ~convoke_avail
-              ~convoke_used
-              rest)
-        | Req_symbol sym :: rest ->
-          (* First try satisfying from leftover mana already generated by multi-mana sources! *)
-          let via_leftover =
-            match List.findi leftover_pool ~f:(fun _ s -> Mana_symbol.equal s sym) with
-            | Some (idx, _) ->
-              let next_leftover =
-                List.filteri leftover_pool ~f:(fun i _ -> i <> idx)
-              in
-              backtrack
-                ~avail
-                ~used_acts
-                ~leftover_pool:next_leftover
-                ~extra_generic
-                ~life_so_far
-                ~dmg_so_far
-                ~convoke_avail
-                ~convoke_used
-                rest
-            | None -> None
-          in
-          (match via_leftover with
-           | Some _ as ok -> ok
-           | None ->
-             (* Try Convoke creature matching this color *)
-             let via_convoke =
-               match sym with
-               | Color col ->
-                 List.find_map convoke_avail ~f:(fun (cid, cols) ->
-                   if List.mem cols col ~equal:Card.Color.equal
-                   then (
-                     let next_conv =
-                       List.filter convoke_avail ~f:(fun (id, _) ->
-                         not (Ids.Card_instance_id.equal id cid))
-                     in
-                     backtrack
-                       ~avail
-                       ~used_acts
-                       ~leftover_pool
-                       ~extra_generic
-                       ~life_so_far
-                       ~dmg_so_far
-                       ~convoke_avail:next_conv
-                       ~convoke_used:(cid :: convoke_used)
-                       rest)
-                   else None)
-               | Colorless -> None
-             in
-             (match via_convoke with
-              | Some _ as ok -> ok
-              | None ->
-                (* Try untapped mana sources, ordered by lowest penalty *)
-                let candidates =
-                  List.concat_map avail ~f:(fun s -> mode_candidates_for_symbol s sym)
-                  |> List.sort ~compare:(fun c1 c2 -> Int.compare c1.penalty c2.penalty)
-                in
-                List.find_map candidates ~f:(fun cand ->
-                  let next_life = life_so_far + cand.activation.life_cost in
-                  let next_dmg = dmg_so_far + cand.activation.self_damage in
-                  if (cand.activation.life_cost > 0 || cand.activation.self_damage > 0)
-                     && next_life + next_dmg >= life_available
-                  then None
-                  else (
-                    let next_avail =
-                      List.filter avail ~f:(fun s ->
-                        not
-                          (Ids.Card_instance_id.equal s.source_id cand.source.source_id))
-                    in
-                    match cand.extra_color_needed with
-                    | None ->
-                      backtrack
-                        ~avail:next_avail
-                        ~used_acts:(cand.activation :: used_acts)
-                        ~leftover_pool:(cand.leftover @ leftover_pool)
-                        ~extra_generic:(extra_generic + cand.extra_generic_needed)
-                        ~life_so_far:next_life
-                        ~dmg_so_far:next_dmg
-                        ~convoke_avail
-                        ~convoke_used
-                        rest
-                    | Some filter_cols ->
-                      (* Filter land requires spending one of filter_cols to activate *)
-                      List.find_map filter_cols ~f:(fun fc ->
-                        backtrack
-                          ~avail:next_avail
-                          ~used_acts:(cand.activation :: used_acts)
-                          ~leftover_pool:(cand.leftover @ leftover_pool)
-                          ~extra_generic:(extra_generic + cand.extra_generic_needed)
-                          ~life_so_far:next_life
-                          ~dmg_so_far:next_dmg
-                          ~convoke_avail
-                          ~convoke_used
-                          (Req_symbol (Color fc) :: rest)))))))
+          List.dedup_and_sort (from_pool @ from_acts) ~compare:Card.Color.compare
+        in
+        let total_mana_spent =
+          List.length pool_spent
+          + List.sum (module Int) acts ~f:(fun a -> List.length a.produced)
+          - List.length !leftover
+          - !tr_input_mana
+        in
+        Some
+          ( { Payment_plan.pool_spent
+            ; activations = acts
+            ; delve_exile
+            ; improvise_tap
+            ; convoke_tap
+            ; life_paid = !life_paid
+            ; self_damage_taken = !self_dmg
+            ; colors_spent
+            ; total_mana_spent = Int.max 0 total_mana_spent
+            ; leftover_to_pool = !leftover
+            }
+          , cost_score ))))
+;;
+
+let solve_concrete
+  ~pool
+  ~sources
+  ~required_symbols
+  ~generic_needed
+  ~leave_open
+  ~base_life_paid
+  ~life_available
+  ~delve_cards
+  ~improvise_artifacts
+  ~convoke_creatures
+  =
+  if base_life_paid > 0 && base_life_paid >= life_available
+  then None
+  else (
+    let all_tr = extract_transformers sources in
+    let all_multi = extract_multi_sources sources in
+    let tr_chains = ordered_subsets_up_to ~max_len:(Int.min 4 (List.length all_tr)) all_tr in
+    let multi_sets = subsets_up_to ~max_len:(Int.min 4 (List.length all_multi)) all_multi in
+    let try_all ~forbid_pain =
+      let best = ref None in
+      List.iter multi_sets ~f:(fun active_multi ->
+        List.iter tr_chains ~f:(fun active_tr ->
+          match
+            solve_dag_flow
+              ~pool
+              ~sources
+              ~active_tr
+              ~active_multi
+              ~required_symbols
+              ~generic_needed
+              ~leave_open
+              ~base_life_paid
+              ~life_available
+              ~forbid_pain
+              ~delve_cards
+              ~improvise_artifacts
+              ~convoke_creatures
+          with
+          | None -> ()
+          | Some (plan, score) ->
+            (match !best with
+             | None -> best := Some (plan, score)
+             | Some (_, best_score) when score < best_score -> best := Some (plan, score)
+             | Some _ -> ())));
+      Option.map !best ~f:fst
     in
-    backtrack
-      ~avail:sources
-      ~used_acts:[]
-      ~leftover_pool:[]
-      ~extra_generic:0
-      ~life_so_far:base_life_paid
-      ~dmg_so_far:0
-      ~convoke_avail:convoke_creatures
-      ~convoke_used:[]
-      reqs)
+    match try_all ~forbid_pain:false with
+    | Some _ as ok -> ok
+    | None -> try_all ~forbid_pain:true)
 ;;
 
 (** Expand hybrid, Phyrexian, and K'rrik alternatives into concrete (symbols, life_paid)
@@ -657,7 +815,6 @@ let expand_cost_variants (cost : Cr_mana_cost.t) ~krrik_active =
     List.init cost.colorless ~f:(fun _ -> Mana_symbol.Colorless)
     @ List.map cost.colored ~f:(fun c -> Mana_symbol.Color c)
   in
-  (* Expand K'rrik optional {B} -> 2 life *)
   let after_krrik =
     if not krrik_active
     then [ base_syms, 0 ]
@@ -668,18 +825,15 @@ let expand_cost_variants (cost : Cr_mana_cost.t) ~krrik_active =
           | _ -> true)
       in
       let num_b = List.length bs in
-      (* Try paying as many {B} with mana as possible first, then progressively substitute 2 life *)
       List.init (num_b + 1) ~f:(fun life_subs ->
         let mana_b = List.init (num_b - life_subs) ~f:(fun _ -> Mana_symbol.Color B) in
         non_b @ mana_b, life_subs * 2))
   in
-  (* Expand Phyrexian pips (prefer mana first, then 2 life) *)
   let after_phyrexian =
     List.fold cost.phyrexian ~init:after_krrik ~f:(fun acc col ->
       List.concat_map acc ~f:(fun (syms, life) ->
         [ Mana_symbol.Color col :: syms, life; syms, life + 2 ]))
   in
-  (* Expand Hybrid pips *)
   let after_hybrid =
     List.fold cost.hybrid ~init:after_phyrexian ~f:(fun acc (c1, c2) ->
       List.concat_map acc ~f:(fun (syms, life) ->
@@ -717,9 +871,24 @@ let solve_payment
       ~convoke_creatures)
 ;;
 
-let total_available_mana ~pool ~sources =
-  Mana_pool.total pool
-  + List.sum (module Int) sources ~f:Mana_source.max_mana_output
+let total_available_mana ~pool ~(sources : Mana_source.t list) =
+  let base_mana =
+    Mana_pool.total pool
+    + List.sum (module Int) sources ~f:(fun (s : Mana_source.t) ->
+        List.fold s.modes ~init:0 ~f:(fun acc -> function
+          | Produce_choice { amount; _ } -> Int.max acc amount
+          | _ -> acc))
+  in
+  let signet_bonus =
+    if base_mana <= 0
+    then 0
+    else
+      List.count sources ~f:(fun (s : Mana_source.t) ->
+        List.exists s.modes ~f:(function
+          | Produce_pair { activation_generic; _ } -> activation_generic <= 1
+          | _ -> false))
+  in
+  base_mana + signet_bonus
 ;;
 
 let max_affordable_x
@@ -734,7 +903,9 @@ let max_affordable_x
   then 0
   else (
     let upper =
-      Int.max 0 ((total_available_mana ~pool ~sources + (if krrik_active then 6 else 0)) / cost.x_count)
+      Int.max
+        0
+        ((total_available_mana ~pool ~sources + (if krrik_active then 6 else 0)) / cost.x_count)
     in
     let rec search x =
       if x <= 0
