@@ -83,9 +83,15 @@ module Pod : sig
   val find_by_seat_name : t -> string -> Pod_seat.t option
 
   (** Case-insensitive match against commander name (exact, front-face, or substring)
-      or deck name. *)
+      or deck name. Returns [None] if no seat matches or if the query is ambiguous. *)
   val find_by_commander : t -> string -> Pod_seat.t option
 
-  (** Select a single seat by [~seat] index (0..3) and/or [~commander] name query. *)
+  (** All seats matching a commander or deck-name query (exact matches preferred
+      over substring matches). *)
+  val find_all_by_commander : t -> string -> Pod_seat.t list
+
+  (** Select a single seat by [~seat] index (0..3) and/or [~commander] name query.
+      Returns an error on unknown seat, ambiguous commander query, or mismatched
+      [~seat]/[~commander]. *)
   val select : t -> ?seat:int -> ?commander:string -> unit -> Pod_seat.t Or_error.t
 end

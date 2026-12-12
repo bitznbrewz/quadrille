@@ -82,7 +82,7 @@ let validate ?(expected_mainboard = 99) deck =
 
 let total_cards deck = 1 + List.length deck.mainboard
 
-let resolve_entry ~catalog ~warnings (entry : Quadrille_core.Decklist.Entry.t)
+let resolve_entry ~catalog ~warnings ~inferred_count (entry : Quadrille_core.Decklist.Entry.t)
   : Card.t Or_error.t
   =
   let line_no = Option.value entry.line_number ~default:0 in
@@ -95,7 +95,9 @@ let resolve_entry ~catalog ~warnings (entry : Quadrille_core.Decklist.Entry.t)
      | Some card -> Ok card
      | None ->
        (match entry.metadata with
-        | Some meta -> Ok (Card_db.resolve_metadata ?catalog meta)
+        | Some meta ->
+          inferred_count := !inferred_count + entry.quantity;
+          Ok (Card_db.resolve_metadata ?catalog meta)
         | None ->
           Queue.enqueue
             warnings
@@ -109,36 +111,54 @@ let resolve_entry ~catalog ~warnings (entry : Quadrille_core.Decklist.Entry.t)
 let of_decklist ?catalog (dl : Quadrille_core.Decklist.t) : t Or_error.t =
   let open Or_error.Let_syntax in
   let warnings = Queue.of_list dl.warnings in
+  let inferred_count = ref 0 in
+  let mainboard = Queue.create () in
   let%bind commander =
     match dl.commanders with
     | [] ->
       Or_error.error_string
         "No commander found in decklist (use a 'Commander:' header, 'Commander: Name', or '*CMDR*' marker)"
-    | [ single ] -> resolve_entry ~catalog ~warnings single
+    | [ single ] -> resolve_entry ~catalog ~warnings ~inferred_count single
     | first :: rest ->
-      let%bind resolved_first = resolve_entry ~catalog ~warnings first in
-      List.fold_result rest ~init:resolved_first ~f:(fun _ next ->
-        let%map card = resolve_entry ~catalog ~warnings next in
-        let line_no = Option.value next.line_number ~default:0 in
-        Queue.enqueue
-          warnings
-          (sprintf
-             "Line %d: multiple commanders listed; replacing previous commander with %S"
-             line_no
-             card.name);
-        card)
+      (* Agree with [Decklist.commander]: keep the first commander and move any
+         surplus/partner commanders into the mainboard so no cards are dropped. *)
+      let%bind resolved_first = resolve_entry ~catalog ~warnings ~inferred_count first in
+      let%map () =
+        List.fold_result rest ~init:() ~f:(fun () extra ->
+          let%map card = resolve_entry ~catalog ~warnings ~inferred_count extra in
+          let line_no = Option.value extra.line_number ~default:0 in
+          Queue.enqueue
+            warnings
+            (sprintf
+               "Line %d: additional commander %S moved to mainboard (single-commander goldfish keeps %S)"
+               line_no
+               card.name
+               resolved_first.name);
+          for _ = 1 to extra.quantity do
+            Queue.enqueue mainboard card
+          done)
+      in
+      resolved_first
   in
-  let mainboard = Queue.create () in
   let%map () =
     List.fold_result dl.mainboard ~init:() ~f:(fun () entry ->
-      let%map card = resolve_entry ~catalog ~warnings entry in
+      let%map card = resolve_entry ~catalog ~warnings ~inferred_count entry in
       for _ = 1 to entry.quantity do
         Queue.enqueue mainboard card
       done)
   in
+  let mainboard_list = Queue.to_list mainboard in
+  if !inferred_count > 0
+  then
+    Queue.enqueue
+      warnings
+      (sprintf
+         "%d/%d cards not found in catalog (using heuristic oracle-text ability inference; pass --catalog catalogs/edh_staples.sexp for curated tags)"
+         !inferred_count
+         (1 + List.length mainboard_list));
   { name = dl.name
   ; commander
-  ; mainboard = Queue.to_list mainboard
+  ; mainboard = mainboard_list
   ; warnings = Queue.to_list warnings
   }
 ;;

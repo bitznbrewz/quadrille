@@ -68,16 +68,31 @@ let unique_names t =
 
 (* === Plain-text parser helpers (Moxfield / Archidekt / MTGO / inline spec) === *)
 
+let normalize_apostrophes s =
+  String.substr_replace_all s ~pattern:"\xe2\x80\x99" ~with_:"'"
+  |> String.substr_replace_all ~pattern:"\xe2\x80\x98" ~with_:"'"
+;;
+
+(* Split on the first '#' that appears outside caret-delimited tag blocks (^...^). *)
 let strip_inline_spec line =
-  match String.lsplit2 line ~on:'#' with
+  let len = String.length line in
+  let in_caret = ref false in
+  let split_pos = ref None in
+  let i = ref 0 in
+  while !i < len && Option.is_none !split_pos do
+    let ch = line.[!i] in
+    if Char.equal ch '^'
+    then in_caret := not !in_caret
+    else if Char.equal ch '#' && not !in_caret
+    then split_pos := Some !i;
+    Int.incr i
+  done;
+  match !split_pos with
   | None -> String.strip line, None
-  | Some (left, right) ->
-    let right = String.strip right in
-    let left = String.strip left in
-    (* Archidekt color tags look like ^Have,#37d67a^; ignore # inside ^...^ *)
-    if String.is_substring left ~substring:"^" && not (String.is_substring right ~substring:"|")
-    then String.strip line, None
-    else left, Option.some_if (not (String.is_empty right)) right
+  | Some idx ->
+    let left = String.strip (String.prefix line idx) in
+    let right = String.strip (String.drop_prefix line (idx + 1)) in
+    left, Option.some_if (not (String.is_empty right)) right
 ;;
 
 let strip_substr_caseless s ~pattern =
@@ -95,20 +110,65 @@ let strip_substr_caseless s ~pattern =
   loop s upper
 ;;
 
-let has_commander_marker s =
-  let upper = String.uppercase s in
-  String.is_substring upper ~substring:"*CMDR*"
-  || String.is_substring upper ~substring:"[COMMANDER]"
+type bracket_tag_info =
+  { is_commander_tag : bool
+  ; is_sideboard_tag : bool
+  ; cleaned : string
+  }
+
+(* Extract and strip all [...] bracket tag groups (handling comma-separated lists
+   and {modifier} suffixes like [Commander{top}] or [Maybeboard{noDeck}{noPrice},Interaction]). *)
+let parse_and_strip_bracket_tags s =
+  let len = String.length s in
+  let buf = Buffer.create len in
+  let is_commander_tag = ref false in
+  let is_sideboard_tag = ref false in
+  let parse_tag_group group =
+    String.split group ~on:','
+    |> List.iter ~f:(fun raw_item ->
+      let item = String.strip raw_item |> String.lowercase in
+      let base, mods_str =
+        match String.lsplit2 item ~on:'{' with
+        | None -> item, ""
+        | Some (b, rest) -> String.strip b, "{" ^ rest
+      in
+      if String.equal base "commander" then is_commander_tag := true;
+      if
+        List.mem
+          [ "sideboard"; "maybeboard"; "considering" ]
+          base
+          ~equal:String.equal
+        || String.is_substring mods_str ~substring:"{nodeck}"
+      then is_sideboard_tag := true)
+  in
+  let rec loop i =
+    if i >= len
+    then ()
+    else if Char.equal s.[i] '['
+    then (
+      match String.index_from s (i + 1) ']' with
+      | Some j ->
+        parse_tag_group (String.sub s ~pos:(i + 1) ~len:(j - i - 1));
+        loop (j + 1)
+      | None ->
+        Buffer.add_char buf s.[i];
+        loop (i + 1))
+    else (
+      Buffer.add_char buf s.[i];
+      loop (i + 1))
+  in
+  loop 0;
+  { is_commander_tag = !is_commander_tag
+  ; is_sideboard_tag = !is_sideboard_tag
+  ; cleaned = String.strip (Buffer.contents buf)
+  }
 ;;
 
-let strip_commander_markers s =
-  s
-  |> strip_substr_caseless ~pattern:"*CMDR*"
-  |> strip_substr_caseless ~pattern:"[COMMANDER]"
+let has_cmdr_star_marker s =
+  String.is_substring (String.uppercase s) ~substring:"*CMDR*"
 ;;
 
-(* Strip Archidekt ^Tag^ blocks and trailing [Category] tags *)
-let strip_archidekt_tags s =
+let strip_caret_tags s =
   let buf = Buffer.create (String.length s) in
   let in_caret = ref false in
   String.iter s ~f:(fun ch ->
@@ -116,26 +176,17 @@ let strip_archidekt_tags s =
     then in_caret := not !in_caret
     else if not !in_caret
     then Buffer.add_char buf ch);
-  let rec strip_trailing_brackets cur =
-    let cur = String.strip cur in
-    if String.is_suffix cur ~suffix:"]"
-    then (
-      match String.rindex cur '[' with
-      | Some idx when idx > 0 -> strip_trailing_brackets (String.prefix cur idx)
-      | _ -> cur)
-    else cur
-  in
-  strip_trailing_brackets (Buffer.contents buf)
+  String.strip (Buffer.contents buf)
 ;;
 
-(* Strip Moxfield / Archidekt foil markers and trailing "(SET) 123" or "(SET)" suffixes *)
+(* Strip foil markers, ^tags^, and trailing "(SET) COLLECTOR" or "(SET)" suffixes. *)
 let strip_set_and_collector_suffix s =
   let s =
     s
     |> strip_substr_caseless ~pattern:"*F*"
     |> strip_substr_caseless ~pattern:"*E*"
     |> strip_substr_caseless ~pattern:"*A*"
-    |> strip_archidekt_tags
+    |> strip_caret_tags
   in
   let tokens =
     String.split s ~on:' '
@@ -147,7 +198,7 @@ let strip_set_and_collector_suffix s =
   let is_set_code tok =
     let len = String.length tok in
     len >= 4
-    && len <= 7
+    && len <= 8
     && Char.equal tok.[0] '('
     && Char.equal tok.[len - 1] ')'
     && String.for_all
@@ -156,9 +207,13 @@ let strip_set_and_collector_suffix s =
   in
   let is_collector_num tok =
     not (String.is_empty tok)
-    && Char.is_digit tok.[0]
+    && String.exists tok ~f:Char.is_digit
     && String.for_all tok ~f:(fun c ->
-      Char.is_alphanum c || Char.equal c '-' || Char.equal c '*' || Char.equal c '\xe2')
+      Char.is_alphanum c
+      || Char.equal c '-'
+      || Char.equal c '/'
+      || Char.equal c '*'
+      || Char.to_int c >= 128)
   in
   let drop_count =
     if n >= 3 && is_set_code tokens.(n - 2) && is_collector_num tokens.(n - 1)
@@ -167,12 +222,15 @@ let strip_set_and_collector_suffix s =
     then 1
     else 0
   in
-  if drop_count = 0
-  then s
-  else
-    Array.sub tokens ~pos:0 ~len:(n - drop_count)
-    |> Array.to_list
-    |> String.concat ~sep:" "
+  let stripped =
+    if drop_count = 0
+    then s
+    else
+      Array.sub tokens ~pos:0 ~len:(n - drop_count)
+      |> Array.to_list
+      |> String.concat ~sep:" "
+  in
+  normalize_apostrophes stripped
 ;;
 
 let parse_qty_and_name line =
@@ -204,7 +262,25 @@ let parse_qty_and_name line =
 type section =
   | Mainboard
   | Commander
-  | Sideboard
+  | Sideboard_plain
+  | Sideboard_comment
+
+let is_plain_mainboard_header lower =
+  List.mem
+    [ "deck:"; "[deck]"; "mainboard:"; "[mainboard]"; "99:"; "maindeck:" ]
+    lower
+    ~equal:String.equal
+;;
+
+let is_counted_category_comment s =
+  match String.rindex s '(' with
+  | None -> false
+  | Some idx ->
+    String.is_suffix s ~suffix:")"
+    &&
+    let inside = String.sub s ~pos:(idx + 1) ~len:(String.length s - idx - 2) in
+    not (String.is_empty inside) && String.for_all inside ~f:Char.is_digit
+;;
 
 let classify_comment_section line =
   let stripped =
@@ -228,16 +304,29 @@ let classify_comment_section line =
       || String.is_prefix s ~prefix:"sideboard:"
       || String.equal s "maybeboard"
       || String.is_prefix s ~prefix:"maybeboard ("
+      || String.is_prefix s ~prefix:"maybeboard:"
       || String.equal s "considering"
       || String.is_prefix s ~prefix:"considering ("
-    then Some Sideboard
+      || String.is_prefix s ~prefix:"considering:"
+    then Some Sideboard_comment
     else if
       String.equal s "deck"
-      || String.equal s "mainboard"
+      || String.equal s "deck:"
       || String.is_prefix s ~prefix:"deck ("
+      || String.equal s "mainboard"
+      || String.equal s "mainboard:"
       || String.is_prefix s ~prefix:"mainboard ("
     then Some Mainboard
     else None
+;;
+
+let is_explicit_mainboard_header raw_line =
+  let line = String.strip raw_line in
+  is_plain_mainboard_header (String.lowercase line)
+  ||
+  match classify_comment_section line with
+  | Some Mainboard -> true
+  | _ -> false
 ;;
 
 let of_string ?(name = "Unnamed Deck") content =
@@ -262,8 +351,20 @@ let of_string ?(name = "Unnamed Deck") content =
         | None ->
           if String.is_prefix line ~prefix:"//" || String.is_prefix line ~prefix:"#"
           then (
-            if Poly.equal !section Commander && not (Queue.is_empty commanders)
-            then section := Mainboard;
+            let comment_body =
+              if String.is_prefix line ~prefix:"//"
+              then String.strip (String.drop_prefix line 2)
+              else String.strip (String.drop_prefix line 1)
+            in
+            (match !section with
+             | Commander when not (Queue.is_empty commanders) -> section := Mainboard
+             | Sideboard_comment ->
+               (* In comment-delimited decklists (e.g. // Considering (1) followed by
+                  // Lands (98)), a new non-sideboard category comment resumes Mainboard. *)
+               section := Mainboard
+             | Sideboard_plain when is_counted_category_comment comment_body ->
+               section := Mainboard
+             | _ -> ());
             process (line_no + 1) rest)
           else (
             let lower = String.lowercase line in
@@ -275,11 +376,7 @@ let of_string ?(name = "Unnamed Deck") content =
             then (
               section := Commander;
               process (line_no + 1) rest)
-            else if
-              List.mem
-                [ "deck:"; "[deck]"; "mainboard:"; "[mainboard]"; "99:"; "maindeck:" ]
-                lower
-                ~equal:String.equal
+            else if is_plain_mainboard_header lower
             then (
               section := Mainboard;
               process (line_no + 1) rest)
@@ -296,13 +393,14 @@ let of_string ?(name = "Unnamed Deck") content =
                 lower
                 ~equal:String.equal
             then (
-              section := Sideboard;
+              section := Sideboard_plain;
               process (line_no + 1) rest)
             else if String.is_prefix lower ~prefix:"commander:"
             then (
               let rest_of_line = String.strip (String.drop_prefix line 10) in
               let card_part, inline_spec = strip_inline_spec rest_of_line in
-              let card_name = strip_commander_markers card_part in
+              let tag_info = parse_and_strip_bracket_tags card_part in
+              let card_name = strip_substr_caseless tag_info.cleaned ~pattern:"*CMDR*" in
               let%bind _qty, cname =
                 parse_qty_and_name card_name
                 |> Or_error.tag_s ~tag:[%message "at line" (line_no : int)]
@@ -319,10 +417,19 @@ let of_string ?(name = "Unnamed Deck") content =
               process (line_no + 1) rest)
             else (
               let card_part, inline_spec = strip_inline_spec line in
+              let tag_info = parse_and_strip_bracket_tags card_part in
               let is_cmdr =
-                Poly.equal !section Commander || has_commander_marker card_part
+                Poly.equal !section Commander
+                || has_cmdr_star_marker card_part
+                || tag_info.is_commander_tag
               in
-              let cleaned = strip_commander_markers card_part in
+              let is_sb =
+                (not is_cmdr)
+                && (tag_info.is_sideboard_tag
+                    || Poly.equal !section Sideboard_plain
+                    || Poly.equal !section Sideboard_comment)
+              in
+              let cleaned = strip_substr_caseless tag_info.cleaned ~pattern:"*CMDR*" in
               let%bind qty, cname =
                 parse_qty_and_name cleaned
                 |> Or_error.tag_s ~tag:[%message "at line" (line_no : int)]
@@ -339,38 +446,15 @@ let of_string ?(name = "Unnamed Deck") content =
               if is_cmdr
               then (
                 Queue.enqueue commanders entry;
-                (* Stay in Commander section only if more lines follow before a Deck header
-                   Wait: in standard MTGO/goldfish files like:
-                     Commander:
-                     1 Aesi
-                     1 Sol Ring
-                   Wait: check existing goldfish behavior! In goldfish/deck.ml line 209,
-                   after a commander line in Commander section without explicit Deck:, it switched
-                   to Mainboard! Wait: what if there's an explicit Deck: header vs partner?
-                   If the next non-empty line is another card before Deck:, partners have 2
-                   commanders only when in an explicit Commander section with a Deck: header OR
-                   both marked *CMDR*. To preserve 100% compatibility with files like:
-                     Commander:
-                     1 Aesi
-                     1 Sol Ring
-                   where there is NO "Deck:" header, we only stay in Commander section if the
-                   remaining lines contain an explicit mainboard header ("Deck:", "Mainboard:", etc.)
-                   OR a blank line separates Commander from Mainboard! Let's check! *)
-                let has_explicit_mainboard_later =
-                  List.exists rest ~f:(fun l ->
-                    let lo = String.lowercase (String.strip l) in
-                    List.mem
-                      [ "deck:"; "[deck]"; "mainboard:"; "[mainboard]"; "99:"; "maindeck:" ]
-                      lo
-                      ~equal:String.equal
-                    || String.is_prefix lo ~prefix:"// deck"
-                    || String.is_prefix lo ~prefix:"// mainboard")
-                in
-                if not has_explicit_mainboard_later then section := Mainboard)
-              else (
-                match !section with
-                | Sideboard -> Queue.enqueue sideboard entry
-                | Mainboard | Commander -> Queue.enqueue mainboard entry);
+                (* Only remain in the Commander section for multi-commander / partner
+                   headers when an explicit mainboard header appears later in the file. *)
+                if
+                  Poly.equal !section Commander
+                  && not (List.exists rest ~f:is_explicit_mainboard_header)
+                then section := Mainboard)
+              else if is_sb
+              then Queue.enqueue sideboard entry
+              else Queue.enqueue mainboard entry;
               process (line_no + 1) rest)))
   in
   let%bind () = process 1 lines in
@@ -517,25 +601,52 @@ module Pod = struct
       List.find pod ~f:(fun (s : Pod_seat.t) -> String.Caseless.equal s.seat_name q)
   ;;
 
-  let find_by_commander pod query =
+  let seat_query_match (s : Pod_seat.t) query =
     let q = String.strip query in
     if String.is_empty q
-    then None
+    then `No_match
     else (
       let q_low = String.lowercase q in
-      (* Prefer exact/front-face match on commander name first, then substring *)
-      let exact =
-        List.find pod ~f:(fun (s : Pod_seat.t) ->
-          List.exists s.deck.commanders ~f:(fun (c : Entry.t) ->
-            Card_metadata.names_match q c.name))
+      let is_exact =
+        List.exists s.deck.commanders ~f:(fun (c : Entry.t) ->
+          Card_metadata.names_match q c.name)
+        || String.Caseless.equal q s.deck.name
       in
-      match exact with
-      | Some _ as hit -> hit
-      | None ->
-        List.find pod ~f:(fun (s : Pod_seat.t) ->
+      if is_exact
+      then `Exact
+      else (
+        let is_sub =
           List.exists s.deck.commanders ~f:(fun (c : Entry.t) ->
             String.is_substring (String.lowercase c.name) ~substring:q_low)
-          || String.is_substring (String.lowercase s.deck.name) ~substring:q_low))
+          || String.is_substring (String.lowercase s.deck.name) ~substring:q_low
+        in
+        if is_sub then `Substring else `No_match))
+  ;;
+
+  let format_seat_label (s : Pod_seat.t) =
+    let cmdr =
+      Option.value_map (List.hd s.deck.commanders) ~default:"?" ~f:(fun c -> c.name)
+    in
+    sprintf "%s (%s — %s)" s.seat_name cmdr s.deck.name
+  ;;
+
+  let find_all_by_commander pod query =
+    let q = String.strip query in
+    if String.is_empty q
+    then []
+    else (
+      let exact =
+        List.filter pod ~f:(fun s -> Poly.equal (seat_query_match s q) `Exact)
+      in
+      if not (List.is_empty exact)
+      then exact
+      else List.filter pod ~f:(fun s -> Poly.equal (seat_query_match s q) `Substring))
+  ;;
+
+  let find_by_commander pod query =
+    match find_all_by_commander pod query with
+    | [ single ] -> Some single
+    | _ -> None
   ;;
 
   let select pod ?seat ?commander () =
@@ -551,40 +662,34 @@ module Pod = struct
          Or_error.error_s
            [%message "Seat index not found in pod" (idx : int) (available : string)])
     | None, Some query ->
-      (match find_by_commander pod query with
-       | Some s -> Ok s
-       | None ->
-         let available =
-           List.map pod ~f:(fun s ->
-             let cmdr =
-               Option.value_map (List.hd s.deck.commanders) ~default:"?" ~f:(fun c -> c.name)
-             in
-             sprintf "%s [%s]" cmdr s.seat_name)
-           |> String.concat ~sep:", "
-         in
+      (match find_all_by_commander pod query with
+       | [ single ] -> Ok single
+       | [] ->
+         let available = List.map pod ~f:format_seat_label |> String.concat ~sep:"; " in
          Or_error.error_s
            [%message
-             "Commander not found in pod" (query : string) (available : string)])
+             "Commander not found in pod" (query : string) (available : string)]
+       | many ->
+         let candidates = List.map many ~f:format_seat_label |> String.concat ~sep:"; " in
+         Or_error.error_s
+           [%message
+             "Ambiguous commander query matched multiple seats"
+               (query : string)
+               (candidates : string)])
     | Some idx, Some query ->
       (match find_by_seat pod idx with
        | None ->
          Or_error.error_s [%message "Seat index not found in pod" (idx : int)]
        | Some s ->
-         let matches =
-           List.exists s.deck.commanders ~f:(fun c ->
-             String.is_substring
-               (String.lowercase c.name)
-               ~substring:(String.lowercase (String.strip query)))
-         in
-         if matches
-         then Ok s
-         else
-           Or_error.error_s
-             [%message
-               "Seat does not match requested commander"
-                 (idx : int)
-                 (query : string)
-                 ~actual:(s.deck.name : string)])
+         (match seat_query_match s query with
+          | `Exact | `Substring -> Ok s
+          | `No_match ->
+            Or_error.error_s
+              [%message
+                "Seat does not match requested commander"
+                  (idx : int)
+                  (query : string)
+                  ~actual:(format_seat_label s : string)]))
     | None, None ->
       (match pod with
        | first :: _ -> Ok first

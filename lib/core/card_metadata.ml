@@ -243,18 +243,32 @@ module Type_line = struct
     loop [] s |> List.filter ~f:(Fn.non String.is_empty)
   ;;
 
+  let split_words s =
+    String.split s ~on:' '
+    |> List.map ~f:String.strip
+    |> List.filter ~f:(Fn.non String.is_empty)
+  ;;
+
+  let has_type_word s =
+    split_words s
+    |> List.exists ~f:(fun w ->
+      Option.is_some (Card_type.of_string_opt w)
+      || Option.is_some (Supertype.of_string_opt w))
+  ;;
+
   let split_type_and_subtype s =
     let s = String.strip s in
     let patterns = [ "\xe2\x80\x94"; "\xe2\x80\x93"; " - "; " -"; "- " ] in
     match List.find_map patterns ~f:(fun pattern -> split_once_on_substring s ~pattern) with
     | Some (l, r) -> String.strip l, String.strip r
-    | None -> s, ""
-  ;;
-
-  let split_words s =
-    String.split s ~on:' '
-    |> List.map ~f:String.strip
-    |> List.filter ~f:(Fn.non String.is_empty)
+    | None ->
+      (* Also allow tight ASCII hyphen like "Creature-Elf" or
+         "Artifact Creature-Assembly-Worker" when the left side contains a
+         recognized card type or supertype, without splitting bare hyphenated
+         subtypes like "Assembly-Worker". *)
+      (match String.lsplit2 s ~on:'-' with
+       | Some (l, r) when has_type_word l -> String.strip l, String.strip r
+       | _ -> s, "")
   ;;
 
   let parse raw =
