@@ -66,22 +66,35 @@ let json_int_opt json key =
 let extract_image_uris json =
   match json_field json "image_uris" with
   | Some uris ->
+    let small = json_string_opt uris "small" in
+    let large = json_string_opt uris "large" in
     let normal =
       Option.first_some
         (json_string_opt uris "normal")
-        (Option.first_some (json_string_opt uris "large") (json_string_opt uris "small"))
+        (Option.first_some large small)
     in
     let art_crop = json_string_opt uris "art_crop" in
-    normal, art_crop
-  | None -> None, None
+    normal, small, large, art_crop
+  | None -> None, None, None, None
 ;;
 
-let face_of_json ?fallback_image ?fallback_art face_json : Card_face.t =
-  let img, art = extract_image_uris face_json in
+let face_of_json
+  ?fallback_image
+  ?fallback_small
+  ?fallback_large
+  ?fallback_art
+  face_json
+  : Card_face.t
+  =
+  let img, small, large, art = extract_image_uris face_json in
   let image_uri = Option.first_some img fallback_image in
+  let image_uri_small = Option.first_some small fallback_small in
+  let image_uri_large = Option.first_some large fallback_large in
   let art_crop_uri = Option.first_some art fallback_art in
   { Card_face.name = json_string_opt face_json "name" |> Option.value ~default:"Unknown"
   ; image_uri
+  ; image_uri_small
+  ; image_uri_large
   ; art_crop_uri
   ; type_line = json_string_opt face_json "type_line" |> Option.value ~default:""
   ; mana_cost = json_string_opt face_json "mana_cost" |> Option.value ~default:""
@@ -98,11 +111,18 @@ let card_ref_of_scryfall_json json =
   | Some name ->
     let scryfall_id = json_string_opt json "id" in
     let layout = json_string_opt json "layout" |> Option.value ~default:"normal" in
-    let top_img, top_art = extract_image_uris json in
+    let top_img, top_small, top_large, top_art = extract_image_uris json in
     let faces =
       match json_field json "card_faces" with
       | Some (`List ((_ :: _) as face_jsons)) ->
-        List.map face_jsons ~f:(face_of_json ?fallback_image:top_img ?fallback_art:top_art)
+        List.map
+          face_jsons
+          ~f:
+            (face_of_json
+               ?fallback_image:top_img
+               ?fallback_small:top_small
+               ?fallback_large:top_large
+               ?fallback_art:top_art)
       | _ -> [ face_of_json json ]
     in
     let front = List.hd_exn faces in

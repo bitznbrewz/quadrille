@@ -36,8 +36,13 @@ module Server_msg : sig
     | View of
         { version : int
         ; can_undo : bool
+        ; ack_seq : int option
+        ; catalog_reset : bool
+        ; card_catalog : Card_catalog_entry.t list
+        ; log_reset : bool
         ; view : View.t
         ; log : Visible_log_entry.t list
+        ; events : Table_event.t list
         }
     | Log of { entries : Visible_log_entry.t list }
     | Import_result of

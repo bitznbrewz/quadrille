@@ -2,7 +2,39 @@ open! Core
 open Quadrille_table
 open Quadrille_table_server
 
-let%expect_test "server WebSocket lifecycle: two seats + spectator, hidden info, deck import, token reconnect, restart persistence" =
+type client_state =
+  { catalog : Card_ref.t Int.Table.t
+  ; mutable log : Visible_log_entry.t list
+  ; mutable last_events : Table_event.t list
+  ; mutable last_ack_seq : int option
+  }
+
+let create_client_state () =
+  { catalog = Int.Table.create ()
+  ; log = []
+  ; last_events = []
+  ; last_ack_seq = None
+  }
+;;
+
+let apply_view_update
+  (cs : client_state)
+  ~catalog_reset
+  ~card_catalog
+  ~log_reset
+  ~log
+  ~events
+  ~ack_seq
+  =
+  if catalog_reset then Hashtbl.clear cs.catalog;
+  List.iter card_catalog ~f:(fun (e : Card_catalog_entry.t) ->
+    Hashtbl.set cs.catalog ~key:e.card_id ~data:e.card);
+  if log_reset then cs.log <- log else cs.log <- cs.log @ log;
+  cs.last_events <- events;
+  cs.last_ack_seq <- ack_seq
+;;
+
+let%expect_test "server WebSocket lifecycle: two seats + spectator, interned catalog, incremental log, ack_seq, hidden info, token reconnect, restart persistence" =
   Async.Thread_safe.block_on_async_exn (fun () ->
     let open Async in
     Log.Global.set_output [];
@@ -25,6 +57,8 @@ let%expect_test "server WebSocket lifecycle: two seats + spectator, hidden info,
               Card_ref.simple
                 ~scryfall_id:("id-" ^ lower)
                 ~image_uri:("https://cards.scryfall.io/normal/" ^ lower ^ ".jpg")
+                ~image_uri_small:("https://cards.scryfall.io/small/" ^ lower ^ ".jpg")
+                ~image_uri_large:("https://cards.scryfall.io/large/" ^ lower ^ ".jpg")
                 ~type_line
                 name
             in
@@ -40,17 +74,48 @@ let%expect_test "server WebSocket lifecycle: two seats + spectator, hidden info,
       | `Eof -> failwith "unexpected WebSocket EOF"
       | `Ok raw -> Protocol.decode_server_msg raw |> Or_error.ok_exn
     in
-    let rec read_until_view reader ~min_version =
+    let rec read_until_view reader (cs : client_state) ~min_version =
       match%bind read_server reader with
-      | Protocol.Server_msg.View { version; view; log; can_undo }
-        when version >= min_version -> return (version, can_undo, view, log)
-      | _ -> read_until_view reader ~min_version
+      | Protocol.Server_msg.View
+          { version
+          ; can_undo
+          ; ack_seq
+          ; catalog_reset
+          ; card_catalog
+          ; log_reset
+          ; view
+          ; log
+          ; events
+          } ->
+        apply_view_update
+          cs
+          ~catalog_reset
+          ~card_catalog
+          ~log_reset
+          ~log
+          ~events
+          ~ack_seq;
+        if version >= min_version
+        then return (version, can_undo, ack_seq, catalog_reset, log_reset, view)
+        else read_until_view reader cs ~min_version
+      | _ -> read_until_view reader cs ~min_version
     in
-    let rec read_until_import_result reader =
+    let rec read_until_import_result reader (cs : client_state) =
       match%bind read_server reader with
+      | Protocol.Server_msg.View
+          { ack_seq; catalog_reset; card_catalog; log_reset; log; events; _ } ->
+        apply_view_update
+          cs
+          ~catalog_reset
+          ~card_catalog
+          ~log_reset
+          ~log
+          ~events
+          ~ack_seq;
+        read_until_import_result reader cs
       | Protocol.Server_msg.Import_result { imported_cards; warnings; _ } ->
         return (imported_cards, warnings)
-      | _ -> read_until_import_result reader
+      | _ -> read_until_import_result reader cs
     in
     (* Start Server Instance #1 *)
     let%bind server1 =
@@ -69,6 +134,9 @@ let%expect_test "server WebSocket lifecycle: two seats + spectator, hidden info,
       in
       Websocket.pipes ws
     in
+    let cs_a = create_client_state () in
+    let cs_b = create_client_state () in
+    let cs_s = create_client_state () in
     (* 1. Seat 0 (Alice), Seat 1 (Bob), and extra connection (Spectator) join room "friday" with max_seats=2 *)
     let%bind r_a, w_a = connect port1 in
     send_client
@@ -85,7 +153,9 @@ let%expect_test "server WebSocket lifecycle: two seats + spectator, hidden info,
       | Protocol.Server_msg.Welcome { viewer = Viewer.Seat 0; token = Some tok; _ } -> tok
       | other -> failwithf "unexpected welcome for Alice: %s" (Sexp.to_string (Protocol.Server_msg.sexp_of_t other)) ()
     in
-    let%bind _ = read_until_view r_a ~min_version:1 in
+    let%bind _, _, _, init_cat_reset, init_log_reset, _ =
+      read_until_view r_a cs_a ~min_version:1
+    in
     let%bind r_b, w_b = connect port1 in
     send_client
       w_b
@@ -101,7 +171,7 @@ let%expect_test "server WebSocket lifecycle: two seats + spectator, hidden info,
       | Protocol.Server_msg.Welcome { viewer = Viewer.Seat s; token = Some _; _ } -> s
       | other -> failwithf "unexpected welcome for Bob: %s" (Sexp.to_string (Protocol.Server_msg.sexp_of_t other)) ()
     in
-    let%bind _ = read_until_view r_b ~min_version:1 in
+    let%bind _ = read_until_view r_b cs_b ~min_version:1 in
     let%bind r_s, w_s = connect port1 in
     send_client
       w_s
@@ -117,10 +187,12 @@ let%expect_test "server WebSocket lifecycle: two seats + spectator, hidden info,
       | Protocol.Server_msg.Welcome { viewer; token = None; _ } -> viewer
       | other -> failwithf "unexpected welcome for spectator: %s" (Sexp.to_string (Protocol.Server_msg.sexp_of_t other)) ()
     in
-    let%bind v_init, _, _, _ = read_until_view r_s ~min_version:1 in
-    printf "joined: bob_seat=%d spectator=%s\n"
+    let%bind v_init, _, _, _, _, _ = read_until_view r_s cs_s ~min_version:1 in
+    printf "joined: bob_seat=%d spectator=%s init_resets=%b,%b\n"
       bob_seat
-      (Sexp.to_string (Viewer.sexp_of_t spec_viewer));
+      (Sexp.to_string (Viewer.sexp_of_t spec_viewer))
+      init_cat_reset
+      init_log_reset;
     (* 2. Alice imports a deck with 1 commander, 2 resolved cards, 1 unresolvable plain-text card *)
     let deck_text =
       "Commander:\n1 Aesi, Tyrant of Gyre Strait\nDeck:\n1 Sol Ring\n1 Forest\n1 Mystery Homebrew Card\n"
@@ -129,7 +201,7 @@ let%expect_test "server WebSocket lifecycle: two seats + spectator, hidden info,
       w_a
       (Protocol.Client_msg.Import_deck
          { seq = 1; decklist_text = deck_text; shuffle_and_draw_opening = false });
-    let%bind imported_cards, import_warnings = read_until_import_result r_a in
+    let%bind imported_cards, import_warnings = read_until_import_result r_a cs_a in
     printf "import: cards=%d warnings=%d\n"
       imported_cards
       (List.length import_warnings);
@@ -143,43 +215,66 @@ let%expect_test "server WebSocket lifecycle: two seats + spectator, hidden info,
       (Protocol.Client_msg.Command
          { seq = 3; command = Quadrille_table.Command.Set_life { seat = 0; life = 37 } });
     let target_ver = v_init + 3 in
-    let%bind _, _, view_a, log_a = read_until_view r_a ~min_version:target_ver in
-    let%bind _, _, view_b, log_b = read_until_view r_b ~min_version:target_ver in
-    let%bind _, _, view_s, log_s = read_until_view r_s ~min_version:target_ver in
+    let%bind _, _, ack_a, inc_cat_reset, inc_log_reset, view_a =
+      read_until_view r_a cs_a ~min_version:target_ver
+    in
+    let%bind _, _, ack_b, _, _, view_b =
+      read_until_view r_b cs_b ~min_version:target_ver
+    in
+    let%bind _, _, ack_s, _, _, view_s =
+      read_until_view r_s cs_s ~min_version:target_ver
+    in
     let alice_in_a = List.nth_exn view_a.players 0 in
     let alice_in_b = List.nth_exn view_b.players 0 in
     let alice_in_s = List.nth_exn view_s.players 0 in
+    assert (List.is_empty alice_in_b.hand && alice_in_b.hand_count = 1);
+    assert (List.is_empty alice_in_s.hand && alice_in_s.hand_count = 1);
+    let drawn_obj = List.hd_exn alice_in_a.hand in
+    let drawn_card_interned_ok =
+      Option.is_none drawn_obj.card && Option.is_some drawn_obj.card_id
+    in
     let drawn_card_name =
-      (List.hd_exn alice_in_a.hand).card
-      |> Option.value_exn
-      |> fun (c : Card_ref.t) -> c.name
+      let cid = Option.value_exn drawn_obj.card_id in
+      (Hashtbl.find_exn cs_a.catalog cid).name
     in
     let bob_json = View.yojson_of_t view_b |> Yojson.Safe.to_string in
     let spec_json = View.yojson_of_t view_s |> Yojson.Safe.to_string in
+    let bob_cat_has_drawn =
+      Hashtbl.exists cs_b.catalog ~f:(fun c -> String.equal c.name drawn_card_name)
+    in
+    let spec_cat_has_drawn =
+      Hashtbl.exists cs_s.catalog ~f:(fun c -> String.equal c.name drawn_card_name)
+    in
     let alice_log_has_name =
-      List.exists log_a ~f:(fun e -> String.is_substring e.text ~substring:drawn_card_name)
+      List.exists cs_a.log ~f:(fun e -> String.is_substring e.text ~substring:drawn_card_name)
     in
     let bob_log_has_name =
-      List.exists log_b ~f:(fun e -> String.is_substring e.text ~substring:drawn_card_name)
+      List.exists cs_b.log ~f:(fun e -> String.is_substring e.text ~substring:drawn_card_name)
     in
     let spec_log_has_name =
-      List.exists log_s ~f:(fun e -> String.is_substring e.text ~substring:drawn_card_name)
+      List.exists cs_s.log ~f:(fun e -> String.is_substring e.text ~substring:drawn_card_name)
     in
     printf
-      "after_draw: alice_hand=%d bob_sees_hand=%d bob_sees_count=%d spec_sees_hand=%d\n"
+      "after_draw: alice_hand=%d interned=%b acks=%s,%s,%s inc_resets=%b,%b\n"
       (List.length alice_in_a.hand)
-      (List.length alice_in_b.hand)
-      alice_in_b.hand_count
-      (List.length alice_in_s.hand);
+      drawn_card_interned_ok
+      (Option.value_map ack_a ~default:"none" ~f:Int.to_string)
+      (Option.value_map ack_b ~default:"none" ~f:Int.to_string)
+      (Option.value_map ack_s ~default:"none" ~f:Int.to_string)
+      inc_cat_reset
+      inc_log_reset;
     printf
-      "hidden_isolation: bob_view_leaks=%b spec_view_leaks=%b alice_log_has=%b bob_log_has=%b spec_log_has=%b\n"
+      "hidden_isolation: bob_view=%b bob_cat=%b spec_view=%b spec_cat=%b alice_log=%b bob_log=%b spec_log=%b\n"
       (String.is_substring bob_json ~substring:drawn_card_name)
+      bob_cat_has_drawn
       (String.is_substring spec_json ~substring:drawn_card_name)
+      spec_cat_has_drawn
       alice_log_has_name
       bob_log_has_name
       spec_log_has_name;
     (* 4. Alice disconnects and reconnects with her token *)
     Pipe.close w_a;
+    let cs_a2 = create_client_state () in
     let%bind r_a2, w_a2 = connect port1 in
     send_client
       w_a2
@@ -195,12 +290,13 @@ let%expect_test "server WebSocket lifecycle: two seats + spectator, hidden info,
       | Protocol.Server_msg.Welcome { viewer; _ } -> viewer
       | other -> failwithf "unexpected reconnect welcome: %s" (Sexp.to_string (Protocol.Server_msg.sexp_of_t other)) ()
     in
-    let%bind _, _, view_a2, _ = read_until_view r_a2 ~min_version:target_ver in
+    let%bind _, _, _, _, _, view_a2 = read_until_view r_a2 cs_a2 ~min_version:target_ver in
     let alice_life_reconnected = (List.nth_exn view_a2.players 0).life in
-    printf "reconnected: viewer=%s life=%d hand=%d\n"
+    printf "reconnected: viewer=%s life=%d hand=%d catalog_size=%d\n"
       (Sexp.to_string (Viewer.sexp_of_t reconnected_viewer))
       alice_life_reconnected
-      (List.length (List.nth_exn view_a2.players 0).hand);
+      (List.length (List.nth_exn view_a2.players 0).hand)
+      (Hashtbl.length cs_a2.catalog);
     (* 5. Close all clients and Server #1; start Server #2 from SAME data_dir and verify persistence *)
     Pipe.close w_a2;
     Pipe.close w_b;
@@ -218,6 +314,7 @@ let%expect_test "server WebSocket lifecycle: two seats + spectator, hidden info,
     Monitor.protect
       ~finally:(fun () -> Quadrille_table_server.close server2)
       (fun () ->
+        let cs_a3 = create_client_state () in
         let%bind r_a3, w_a3 = connect port2 in
         send_client
           w_a3
@@ -233,7 +330,9 @@ let%expect_test "server WebSocket lifecycle: two seats + spectator, hidden info,
           | Protocol.Server_msg.Welcome { viewer; _ } -> viewer
           | other -> failwithf "unexpected restore welcome: %s" (Sexp.to_string (Protocol.Server_msg.sexp_of_t other)) ()
         in
-        let%bind ver3, can_undo3, view_a3, _ = read_until_view r_a3 ~min_version:target_ver in
+        let%bind ver3, can_undo3, _, _, _, view_a3 =
+          read_until_view r_a3 cs_a3 ~min_version:target_ver
+        in
         let alice3 = List.nth_exn view_a3.players 0 in
         printf "after_restart: viewer=%s ver_ge=%b can_undo=%b life=%d hand=%d cmd=%d\n"
           (Sexp.to_string (Viewer.sexp_of_t restored_viewer))
@@ -246,11 +345,11 @@ let%expect_test "server WebSocket lifecycle: two seats + spectator, hidden info,
         return ()));
   [%expect
     {|
-    joined: bob_seat=1 spectator=Spectator
+    joined: bob_seat=1 spectator=Spectator init_resets=true,true
     import: cards=4 warnings=1
-    after_draw: alice_hand=1 bob_sees_hand=0 bob_sees_count=1 spec_sees_hand=0
-    hidden_isolation: bob_view_leaks=false spec_view_leaks=false alice_log_has=true bob_log_has=false spec_log_has=false
-    reconnected: viewer=(Seat 0) life=37 hand=1
+    after_draw: alice_hand=1 interned=true acks=3,none,none inc_resets=false,false
+    hidden_isolation: bob_view=false bob_cat=false spec_view=false spec_cat=false alice_log=true bob_log=false spec_log=false
+    reconnected: viewer=(Seat 0) life=37 hand=1 catalog_size=2
     after_restart: viewer=(Seat 0) ver_ge=true can_undo=true life=37 hand=1 cmd=1
     |}]
 ;;
@@ -335,10 +434,9 @@ let%expect_test "M3 turn skeleton over WebSockets: priority, stack placeholders,
           (List.length v_stack.stack)
           (List.hd_exn v_stack.stack).label
           (List.length v_stack.arrows);
-        (* Bob sets auto-pass Until_end_of_turn -> Bob passes -> Alice passes 3 times to resolve all 3 items, then passes through end of turn into Bob's turn 2! *)
+        (* Bob sets auto-pass Until_end_of_turn -> Bob passes -> Alice passes 3 times to resolve all 3 items *)
         send_client w1 (Protocol.Client_msg.Command { seq = 5; command = Quadrille_table.Command.Set_auto_pass { mode = Auto_pass.Until_end_of_turn } });
         let%bind _ = wait_view r0 ~pred:(fun v -> Option.equal Int.equal v.priority (Some 0)) in
-        (* Resolve placeholder, Bolt, and Sol Ring via Alice passing priority *)
         send_client w0 (Protocol.Client_msg.Command { seq = 5; command = Quadrille_table.Command.Pass_priority });
         send_client w0 (Protocol.Client_msg.Command { seq = 6; command = Quadrille_table.Command.Pass_priority });
         send_client w0 (Protocol.Client_msg.Command { seq = 7; command = Quadrille_table.Command.Pass_priority });
@@ -366,5 +464,516 @@ let%expect_test "M3 turn skeleton over WebSockets: priority, stack placeholders,
     stack_len=3 top=Prowess trigger arrows=1
     resolved: alice_bf=1 bob_gy=1 arrows=0
     turn2: step=Draw bob_ap=Off bob_hand_after_draw=1
+    |}]
+;;
+
+let%expect_test "Phase 1 persistence: 100-card deck + 200 commands stay compact (KB, zero undo blowup) and reload accurately" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_table_persist_" "" in
+    let scryfall = Scryfall.create ~cache_dir:(Filename.concat data_dir "cache") () in
+    let mgr1 = Room.Manager.create ~snapshot_interval:50 ~data_dir ~scryfall () in
+    let%bind bot =
+      Room.Manager.attach_local_seat mgr1 ~room:"big-deck" ~name:"Alice" ~max_seats:2 ()
+      >>| Or_error.ok_exn
+    in
+    let token = Room.Local_seat.token bot in
+    (* Build a full 100-card Commander deck with realistic Scryfall metadata *)
+    let make_rich_card i =
+      Card_ref.simple
+        ~scryfall_id:(sprintf "00000000-0000-0000-0000-%012d" i)
+        ~image_uri:(sprintf "https://cards.scryfall.io/normal/front/a/b/card-%03d.jpg" i)
+        ~image_uri_small:(sprintf "https://cards.scryfall.io/small/front/a/b/card-%03d.jpg" i)
+        ~image_uri_large:(sprintf "https://cards.scryfall.io/large/front/a/b/card-%03d.jpg" i)
+        ~art_crop_uri:(sprintf "https://cards.scryfall.io/art_crop/front/a/b/card-%03d.jpg" i)
+        ~type_line:(if i mod 3 = 0 then "Basic Land — Forest" else "Creature — Elf Warrior")
+        ~mana_cost:"{2}{G}"
+        ~oracle_text:"Whenever this creature enters the battlefield, draw a card and gain 1 life. {T}: Add {G}."
+        ~power:"3"
+        ~toughness:"3"
+        ~cmc:3
+        (sprintf "Commander Card #%03d" i)
+    in
+    let commander = make_rich_card 0 in
+    let mainboard = List.init 99 ~f:(fun i -> make_rich_card (i + 1)) in
+    let latest_update : Room.Local_update.t option ref = ref None in
+    let reader_done =
+      Pipe.iter (Room.Local_seat.updates bot) ~f:(fun u ->
+        latest_update := Some u;
+        return ())
+    in
+    let%bind () =
+      Room.Local_seat.send_command
+        bot
+        (Quadrille_table.Command.Load_deck
+           { commanders = [ commander ]; mainboard; shuffle_and_draw_opening = true })
+      >>| Or_error.ok_exn
+    in
+    let%bind () = Scheduler.yield () in
+    let u0 = Option.value_exn !latest_update in
+    let cmd_id = (List.hd_exn (List.nth_exn u0.view.players 0).command).id in
+    let%bind () =
+      Room.Local_seat.send_command
+        bot
+        (Quadrille_table.Command.Move_object
+           { object_id = cmd_id
+           ; destination = Zone_destination.Battlefield { seat = 0; position = Some { x = 2.0; y = 0.5 } }
+           ; face_down = None
+           })
+      >>| Or_error.ok_exn
+    in
+    (* Execute 200 commands: alternating life adjustments, taps/untaps, and position moves *)
+    let%bind () =
+      Deferred.List.iter (List.init 200 ~f:Fn.id) ~how:`Sequential ~f:(fun i ->
+        let cmd =
+          match i mod 4 with
+          | 0 -> Quadrille_table.Command.Adjust_life { seat = 0; delta = -1 }
+          | 1 -> Quadrille_table.Command.Tap { object_id = cmd_id }
+          | 2 -> Quadrille_table.Command.Untap { object_id = cmd_id }
+          | _ ->
+            Quadrille_table.Command.Move_position
+              { object_id = cmd_id
+              ; position = { x = Float.of_int (i mod 10) +. 0.5; y = 1.0 }
+              }
+        in
+        let%bind () = Room.Local_seat.send_command bot cmd >>| Or_error.ok_exn in
+        if i mod 16 = 0 then Scheduler.yield () else return ())
+    in
+    Room.Local_seat.detach bot;
+    let%bind () = reader_done in
+    let u_end = Option.value_exn !latest_update in
+    let expected_life = (List.nth_exn u_end.view.players 0).life in
+    let expected_ver = u_end.version in
+    let%bind () = Room.Manager.flush_all mgr1 in
+    (* Measure total bytes on disk in rooms_dir and check snapshot contains zero undo_stack *)
+    let rooms_dir = Filename.concat data_dir "rooms" in
+    let%bind files = Sys.ls_dir rooms_dir in
+    let%bind total_bytes =
+      Deferred.List.fold files ~init:0 ~f:(fun acc fname ->
+        let%map st = Unix.stat (Filename.concat rooms_dir fname) in
+        acc + Int64.to_int_exn st.size)
+    in
+    let snap_path = Filename.concat rooms_dir "big-deck.snapshot.json" in
+    let%bind snap_contents = Reader.file_contents snap_path in
+    let has_undo_stack = String.is_substring snap_contents ~substring:"undo_stack" in
+    (* Reload in a fresh Manager and verify state accuracy *)
+    let mgr2 = Room.Manager.create ~snapshot_interval:50 ~data_dir ~scryfall () in
+    let%bind bot2 =
+      Room.Manager.attach_local_seat mgr2 ~room:"big-deck" ~name:"Alice" ~token ()
+      >>| Or_error.ok_exn
+    in
+    let%bind reloaded_u =
+      match%map Pipe.read (Room.Local_seat.updates bot2) with
+      | `Ok u -> u
+      | `Eof -> failwith "unexpected eof"
+    in
+    let p0 = List.nth_exn reloaded_u.view.players 0 in
+    Room.Local_seat.detach bot2;
+    printf
+      "persist_200: total_under_250kb=%b has_undo_stack=%b life_match=%b ver_match=%b bf=%d hand=%d lib=%d\n"
+      (total_bytes < 250 * 1024)
+      has_undo_stack
+      (p0.life = expected_life)
+      (reloaded_u.version = expected_ver)
+      (List.length p0.battlefield)
+      (List.length p0.hand)
+      p0.library_count;
+    return ());
+  [%expect
+    {|
+    persist_200: total_under_250kb=true has_undo_stack=false life_match=true ver_match=true bf=1 hand=7 lib=92
+    |}]
+;;
+
+let%expect_test "Phase 1 & 2 security, network hygiene, Origin check, WS size cap, lazy disk creation, Ping/Pong, Scryfall 3 image sizes" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_table_sec_" "" in
+    let%bind server =
+      Quadrille_table_server.start
+        ~port:0
+        ~static_dir:"/nonexistent_static"
+        ~data_dir
+        ~allowed_origins:[ "https://tunnel.example.com" ]
+        ()
+    in
+    let addr_str =
+      Quadrille_table_server.listening_address server
+      |> Socket.Address.Inet.addr
+      |> Unix.Inet_addr.to_string
+    in
+    let port = Quadrille_table_server.listening_port server in
+    let ws_uri = Uri.of_string (sprintf "http://127.0.0.1:%d/ws" port) in
+    (* 1. Origin check unit + live WS rejection *)
+    let hdr origin host =
+      Cohttp.Header.of_list [ "origin", origin; "host", host ]
+    in
+    let ok_local =
+      Result.is_ok
+        (Quadrille_table_server.check_origin
+           ~allowed_origins:[]
+           (hdr "http://localhost:5173" "127.0.0.1:8080"))
+    in
+    let ok_allowed =
+      Result.is_ok
+        (Quadrille_table_server.check_origin
+           ~allowed_origins:[ "https://tunnel.example.com" ]
+           (hdr "https://tunnel.example.com" "127.0.0.1:8080"))
+    in
+    let reject_evil_unit =
+      Result.is_error
+        (Quadrille_table_server.check_origin
+           ~allowed_origins:[]
+           (hdr "https://evil.example.com" "127.0.0.1:8080"))
+    in
+    Monitor.protect
+      ~finally:(fun () -> Quadrille_table_server.close server)
+      (fun () ->
+        let%bind evil_ws_res =
+          Cohttp_async_websocket.Client.create
+            ~opcode:`Text
+            ~headers:(Cohttp.Header.init_with "origin" "https://evil.example.com")
+            ws_uri
+        in
+        let reject_evil_live = Result.is_error evil_ws_res in
+        let%bind _, ws =
+          Cohttp_async_websocket.Client.create
+            ~opcode:`Text
+            ~headers:(Cohttp.Header.init_with "origin" "http://localhost:5173")
+            ws_uri
+          >>| Or_error.ok_exn
+        in
+        let r, w = Websocket.pipes ws in
+        (* 2. Ping / Pong *)
+        Pipe.write_without_pushback w (Protocol.encode_client_msg (Protocol.Client_msg.Ping { ts = 12345 }));
+        let%bind pong_ts =
+          match%map Pipe.read r with
+          | `Ok raw ->
+            (match Protocol.decode_server_msg raw |> Or_error.ok_exn with
+             | Protocol.Server_msg.Pong { ts } -> ts
+             | _ -> -1)
+          | `Eof -> -1
+        in
+        (* 3. Oversized frame (> 256 KB) rejected cleanly with Error *)
+        let huge = String.make (Room.Manager.max_inbound_message_bytes + 64) 'x' in
+        Pipe.write_without_pushback w huge;
+        let%bind huge_err =
+          match%map Pipe.read r with
+          | `Ok raw ->
+            (match Protocol.decode_server_msg raw |> Or_error.ok_exn with
+             | Protocol.Server_msg.Error { message; _ } ->
+               String.is_substring message ~substring:"maximum size"
+             | _ -> false)
+          | `Eof -> false
+        in
+        (* 4. Lazy disk creation: spectator joining nonexistent room creates zero files *)
+        Pipe.write_without_pushback
+          w
+          (Protocol.encode_client_msg
+             (Protocol.Client_msg.Hello
+                { room = "ghost-room"
+                ; name = "Watcher"
+                ; token = None
+                ; max_seats = None
+                ; as_spectator = Some true
+                }));
+        let%bind _ = Pipe.read r in
+        let%bind _ = Pipe.read r in
+        Pipe.close w;
+        let%bind room_files = Sys.ls_dir (Filename.concat data_dir "rooms") in
+        (* 5. Scryfall 3-image-size parsing *)
+        let scryfall_sample =
+          Yojson.Safe.from_string
+            {|{
+              "id": "scry-123",
+              "name": "Sol Ring",
+              "layout": "normal",
+              "type_line": "Artifact",
+              "mana_cost": "{1}",
+              "oracle_text": "{T}: Add {C}{C}.",
+              "cmc": 1,
+              "image_uris": {
+                "small": "https://cards.scryfall.io/small/sol.jpg",
+                "normal": "https://cards.scryfall.io/normal/sol.jpg",
+                "large": "https://cards.scryfall.io/large/sol.jpg",
+                "art_crop": "https://cards.scryfall.io/art_crop/sol.jpg"
+              }
+            }|}
+        in
+        let parsed = Scryfall.card_ref_of_scryfall_json scryfall_sample |> Or_error.ok_exn in
+        let face = List.hd_exn parsed.faces in
+        printf "bind_host=%s origins=%b,%b,%b,%b\n"
+          addr_str
+          ok_local
+          ok_allowed
+          reject_evil_unit
+          reject_evil_live;
+        printf "pong_ts=%d huge_err=%b ghost_files=%d\n"
+          pong_ts
+          huge_err
+          (List.length room_files);
+        printf "scryfall_imgs=%b,%b,%b,%b\n"
+          (Option.equal String.equal face.image_uri (Some "https://cards.scryfall.io/normal/sol.jpg"))
+          (Option.equal String.equal face.image_uri_small (Some "https://cards.scryfall.io/small/sol.jpg"))
+          (Option.equal String.equal face.image_uri_large (Some "https://cards.scryfall.io/large/sol.jpg"))
+          (Option.equal String.equal face.art_crop_uri (Some "https://cards.scryfall.io/art_crop/sol.jpg"));
+        return ()));
+  [%expect
+    {|
+    bind_host=127.0.0.1 origins=true,true,true,true
+    pong_ts=12345 huge_err=true ghost_files=0
+    scryfall_imgs=true,true,true,true
+    |}]
+;;
+
+let%expect_test "Phase 2 typed local-seat bot hook (attach_local_seat) interoperates with WebSocket client" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_table_bot_" "" in
+    let%bind server =
+      Quadrille_table_server.start
+        ~port:0
+        ~static_dir:"/nonexistent_static"
+        ~data_dir
+        ()
+    in
+    let port = Quadrille_table_server.listening_port server in
+    let mgr = Quadrille_table_server.room_manager server in
+    let ws_uri = Uri.of_string (sprintf "http://127.0.0.1:%d/ws" port) in
+    Monitor.protect
+      ~finally:(fun () -> Quadrille_table_server.close server)
+      (fun () ->
+        (* Human joins seat 0 via WS *)
+        let%bind _, ws = Cohttp_async_websocket.Client.create ~opcode:`Text ws_uri >>| Or_error.ok_exn in
+        let r_ws, w_ws = Websocket.pipes ws in
+        Pipe.write_without_pushback
+          w_ws
+          (Protocol.encode_client_msg
+             (Protocol.Client_msg.Hello
+                { room = "bot-match"
+                ; name = "Human"
+                ; token = None
+                ; max_seats = Some 2
+                ; as_spectator = None
+                }));
+        let%bind _ = Pipe.read r_ws in
+        let%bind _ = Pipe.read r_ws in
+        (* In-process OCaml bot attaches to seat 1 via attach_local_seat *)
+        let%bind bot =
+          Room.Manager.attach_local_seat mgr ~room:"bot-match" ~name:"FourtopBot" ()
+          >>| Or_error.ok_exn
+        in
+        let%bind _init_bot_u = Pipe.read (Room.Local_seat.updates bot) in
+        let bear = Card_ref.simple ~type_line:"Creature — Bear" "Grizzly Bears" in
+        let%bind () =
+          Room.Local_seat.send_command
+            bot
+            (Quadrille_table.Command.Load_deck { commanders = []; mainboard = [ bear ]; shuffle_and_draw_opening = false })
+          >>| Or_error.ok_exn
+        in
+        let%bind () =
+          Room.Local_seat.send_command bot (Quadrille_table.Command.Draw { seat = 1; count = 1 })
+          >>| Or_error.ok_exn
+        in
+        (* Bot sees hydrated Card_ref.t in its own hand *)
+        let rec wait_bot_hand () =
+          match%bind Pipe.read (Room.Local_seat.updates bot) with
+          | `Ok u when List.length (List.nth_exn u.view.players 1).hand = 1 -> return u
+          | `Ok _ -> wait_bot_hand ()
+          | `Eof -> failwith "bot eof"
+        in
+        let%bind bot_u = wait_bot_hand () in
+        let bot_bear = List.hd_exn (List.nth_exn bot_u.view.players 1).hand in
+        let bot_hydrated = Option.is_some bot_bear.card in
+        let%bind () =
+          Room.Local_seat.send_command
+            bot
+            (Quadrille_table.Command.Move_object
+               { object_id = bot_bear.id
+               ; destination = Zone_destination.Battlefield { seat = 1; position = None }
+               ; face_down = None
+               })
+          >>| Or_error.ok_exn
+        in
+        let%bind () =
+          Room.Local_seat.send_command
+            bot
+            (Quadrille_table.Command.Declare_attackers { attacker_ids = [ bot_bear.id ]; target_seat = 0 })
+          >>| Or_error.ok_exn
+        in
+        let rec wait_bot_atk () =
+          match%bind Pipe.read (Room.Local_seat.updates bot) with
+          | `Ok u
+            when List.exists u.events ~f:(function
+                   | Table_event.Attackers_declared _ -> true
+                   | _ -> false) -> return u
+          | `Ok _ -> wait_bot_atk ()
+          | `Eof -> failwith "bot eof"
+        in
+        let%bind bot_atk = wait_bot_atk () in
+        (* WS human also receives the Attackers_declared event & Bear in card_catalog *)
+        let cs = create_client_state () in
+        let rec wait_ws_atk () =
+          match%bind Pipe.read r_ws with
+          | `Ok raw ->
+            (match Protocol.decode_server_msg raw |> Or_error.ok_exn with
+             | Protocol.Server_msg.View
+                 { ack_seq; catalog_reset; card_catalog; log_reset; log; events; _ } ->
+               apply_view_update
+                 cs
+                 ~catalog_reset
+                 ~card_catalog
+                 ~log_reset
+                 ~log
+                 ~events
+                 ~ack_seq;
+               if List.exists events ~f:(function
+                    | Table_event.Attackers_declared _ -> true
+                    | _ -> false)
+               then return ()
+               else wait_ws_atk ()
+             | _ -> wait_ws_atk ())
+          | `Eof -> failwith "ws eof"
+        in
+        let%bind () = wait_ws_atk () in
+        let ws_has_bear_in_catalog =
+          Hashtbl.exists cs.catalog ~f:(fun c -> String.equal c.name "Grizzly Bears")
+        in
+        Room.Local_seat.detach bot;
+        Pipe.close w_ws;
+        printf "bot_seat=%d hydrated=%b bot_atk_events=%d ws_saw_bear_catalog=%b\n"
+          (Room.Local_seat.seat bot)
+          bot_hydrated
+          (List.length bot_atk.events)
+          ws_has_bear_in_catalog;
+        return ()));
+  [%expect
+    {|
+    bot_seat=1 hydrated=true bot_atk_events=3 ws_saw_bear_catalog=true
+    |}]
+;;
+
+let%expect_test "exact JSON wire format shapes for frontend cross-check" =
+  let card =
+    Card_ref.simple
+      ~scryfall_id:"scry-1"
+      ~image_uri:"https://img/normal.jpg"
+      ~image_uri_small:"https://img/small.jpg"
+      ~image_uri_large:"https://img/large.jpg"
+      ~art_crop_uri:"https://img/art.jpg"
+      ~type_line:"Creature — Bear"
+      ~mana_cost:"{1}{G}"
+      ~oracle_text:"Vanilla bear."
+      ~power:"2"
+      ~toughness:"2"
+      ~cmc:2
+      "Grizzly Bears"
+  in
+  let s = State.create ~seed:1 ~player_names:[ "Alice"; "Bob" ] |> Or_error.ok_exn in
+  let s, _ =
+    State.apply
+      s
+      ~actor:0
+      (Command.Load_deck { commanders = []; mainboard = [ card ]; shuffle_and_draw_opening = false })
+    |> Or_error.ok_exn
+  in
+  let s, _ = State.apply s ~actor:0 (Command.Draw { seat = 0; count = 1 }) |> Or_error.ok_exn in
+  let hand_id = (State.objects_in_zone s (Zone.Hand 0) |> List.hd_exn).id in
+  let s, _, events =
+    State.apply_with_events s ~actor:0 (Command.Cast { object_id = hand_id; targets = [ Target.Player 1 ] })
+    |> Or_error.ok_exn
+  in
+  let catalog = View.Card_catalog.create () in
+  let view, card_catalog = View.for_viewer_interned ~catalog s (Viewer.Seat 0) in
+  let msg =
+    Protocol.Server_msg.View
+      { version = 4
+      ; can_undo = true
+      ; ack_seq = Some 7
+      ; catalog_reset = true
+      ; card_catalog
+      ; log_reset = true
+      ; view
+      ; log = []
+      ; events = List.map events ~f:(fun e -> Table_event.for_viewer e (Viewer.Seat 0))
+      }
+  in
+  let encoded = Protocol.encode_server_msg msg in
+  let decoded = Protocol.decode_server_msg encoded |> Or_error.ok_exn in
+  assert (Protocol.Server_msg.equal msg decoded);
+  let json = Yojson.Safe.from_string encoded in
+  let keys_of = function
+    | `Assoc fields -> List.map fields ~f:fst |> String.concat ~sep:", "
+    | _ -> "<not assoc>"
+  in
+  let view_payload =
+    match json with
+    | `List [ `String "View"; (`Assoc _ as payload) ] -> payload
+    | _ -> failwith "unexpected Server_msg.View shape"
+  in
+  let field j k =
+    match j with
+    | `Assoc fs -> List.Assoc.find_exn fs ~equal:String.equal k
+    | _ -> failwith "not assoc"
+  in
+  let first_cat =
+    match field view_payload "card_catalog" with
+    | `List (x :: _) -> x
+    | _ -> failwith "empty catalog"
+  in
+  let first_face =
+    match field (field first_cat "card") "faces" with
+    | `List (x :: _) -> x
+    | _ -> failwith "empty faces"
+  in
+  let first_stack =
+    match field (field view_payload "view") "stack" with
+    | `List (x :: _) -> x
+    | _ -> failwith "empty stack"
+  in
+  (* Also check Visible_object keys by putting a token on battlefield *)
+  let s2, _ =
+    State.apply s ~actor:0 (Command.Create_token { card = Card_ref.token ~name:"Treasure" (); count = 1; position = None })
+    |> Or_error.ok_exn
+  in
+  let view2, _ = View.for_viewer_interned ~catalog s2 (Viewer.Seat 0) in
+  let first_obj_json =
+    List.hd_exn (List.nth_exn view2.players 0).battlefield |> View.Visible_object.yojson_of_t
+  in
+  printf "Server_msg.View keys: %s\n" (keys_of view_payload);
+  printf "Card_catalog_entry keys: %s\n" (keys_of first_cat);
+  printf "Card_face keys: %s\n" (keys_of first_face);
+  printf "Visible_object keys: %s\n" (keys_of first_obj_json);
+  printf "Visible_stack_item keys: %s\n" (keys_of first_stack);
+  printf "Sample events JSON: %s\n" (Yojson.Safe.to_string (field view_payload "events"));
+  (* Check new client command JSON shapes *)
+  let sample_cmds =
+    [ Command.Move_positions { moves = [ 1, { x = 2.5; y = 1.0 } ] }
+    ; Command.Bring_to_front { object_id = 1 }
+    ; Command.Reorder_hand { order = [ 3; 2; 1 ] }
+    ; Command.Set_stack_count { object_id = 1; count = 5 }
+    ; Command.Declare_attackers { attacker_ids = [ 1; 2 ]; target_seat = 1 }
+    ]
+  in
+  List.iter sample_cmds ~f:(fun command ->
+    let s = Protocol.encode_client_msg (Protocol.Client_msg.Command { seq = 1; command }) in
+    let _ = Protocol.decode_client_msg s |> Or_error.ok_exn in
+    printf "Client_cmd: %s\n" s);
+  [%expect
+    {|
+    Server_msg.View keys: version, can_undo, ack_seq, catalog_reset, card_catalog, log_reset, view, log, events
+    Card_catalog_entry keys: card_id, card
+    Card_face keys: name, image_uri, image_uri_small, image_uri_large, art_crop_uri, type_line, mana_cost, oracle_text, power, toughness, loyalty
+    Visible_object keys: id, card_id, card, owner, controller, zone, tapped, does_not_untap, face_down, active_face, flipped, counters, attached_to, note, position, z_index, hand_index, stack_count, is_commander, revealed_to_all, revealed_to_seats
+    Visible_stack_item keys: id, controller, kind, card_id, card, label, targets
+    Sample events JSON: [["Moved",{"object_id":2,"old_object_id":2,"from_zone":["Hand",0],"to_zone":["Stack"],"seat":0}],["Spell_cast",{"stack_item_id":1,"object_id":2,"seat":0,"label":"Grizzly Bears","targets":[["Player",1]]}],["Arrow_added",{"arrow":{"source":["Stack_item",1],"target":["Player",1]}}],["Priority_changed",{"priority":0}]]
+    Client_cmd: ["Command",{"seq":1,"command":["Move_positions",{"moves":[[1,{"x":2.5,"y":1.0}]]}]}]
+    Client_cmd: ["Command",{"seq":1,"command":["Bring_to_front",{"object_id":1}]}]
+    Client_cmd: ["Command",{"seq":1,"command":["Reorder_hand",{"order":[3,2,1]}]}]
+    Client_cmd: ["Command",{"seq":1,"command":["Set_stack_count",{"object_id":1,"count":5}]}]
+    Client_cmd: ["Command",{"seq":1,"command":["Declare_attackers",{"attacker_ids":[1,2],"target_seat":1}]}]
     |}]
 ;;

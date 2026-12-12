@@ -57,13 +57,25 @@ module Position = struct
     }
   [@@deriving sexp, compare, equal, yojson]
 
-  let origin = { x = 8.0; y = 20.0 }
+  let origin = { x = 0.0; y = 0.0 }
+  let min_x = 0.0
+  let max_x = 11.2
+  let min_y = 0.0
+  let max_y = 3.4
+
+  let clamp t =
+    { x = Float.clamp_exn t.x ~min:min_x ~max:max_x
+    ; y = Float.clamp_exn t.y ~min:min_y ~max:max_y
+    }
+  ;;
 end
 
 module Card_face = struct
   type t =
     { name : string
     ; image_uri : string option
+    ; image_uri_small : string option [@yojson.default None]
+    ; image_uri_large : string option [@yojson.default None]
     ; art_crop_uri : string option
     ; type_line : string
     ; mana_cost : string
@@ -111,6 +123,9 @@ module Card_ref = struct
   let simple
     ?scryfall_id
     ?image_uri
+    ?image_uri_small
+    ?image_uri_large
+    ?art_crop_uri
     ?(type_line = "")
     ?(mana_cost = "")
     ?(oracle_text = "")
@@ -131,7 +146,9 @@ module Card_ref = struct
     let face : Card_face.t =
       { name
       ; image_uri
-      ; art_crop_uri = None
+      ; image_uri_small
+      ; image_uri_large
+      ; art_crop_uri
       ; type_line
       ; mana_cost
       ; oracle_text
@@ -176,6 +193,14 @@ module Card_ref = struct
       ~is_permanent:true
       name
   ;;
+end
+
+module Card_catalog_entry = struct
+  type t =
+    { card_id : int
+    ; card : Card_ref.t
+    }
+  [@@deriving sexp, compare, equal, yojson]
 end
 
 module Zone = struct
@@ -371,6 +396,9 @@ module Table_object = struct
     ; attached_to : int option
     ; note : string
     ; position : Position.t
+    ; z_index : int [@yojson.default 0]
+    ; hand_index : int option [@yojson.default None]
+    ; stack_count : int [@yojson.default 1]
     ; is_commander : bool
     ; revealed_to_all : bool
     ; revealed_to_seats : Seat.t list
@@ -519,6 +547,98 @@ module Log_entry = struct
   ;;
 end
 
+module Table_event = struct
+  type t =
+    | Moved of
+        { object_id : int option
+        ; old_object_id : int option
+        ; from_zone : Zone.t
+        ; to_zone : Zone.t
+        ; seat : Seat.t
+        }
+    | Tapped of
+        { object_id : int
+        ; tapped : bool
+        ; seat : Seat.t
+        }
+    | Life_changed of
+        { seat : Seat.t
+        ; delta : int
+        ; new_life : int
+        }
+    | Spell_cast of
+        { stack_item_id : int
+        ; object_id : int option
+        ; seat : Seat.t
+        ; label : string
+        ; targets : Target.t list
+        }
+    | Stack_resolved of
+        { stack_item_id : int
+        ; label : string
+        }
+    | Stack_countered of
+        { stack_item_id : int
+        ; label : string
+        }
+    | Turn_changed of
+        { turn_number : int
+        ; active_player : Seat.t
+        ; step : Step.t
+        }
+    | Priority_changed of { priority : Seat.t option }
+    | Token_created of
+        { object_ids : int list
+        ; seat : Seat.t
+        ; name : string
+        ; count : int
+        }
+    | Counter_changed of
+        { object_id : int
+        ; counter : string
+        ; delta : int
+        ; new_value : int
+        }
+    | Attackers_declared of
+        { seat : Seat.t
+        ; attacker_ids : int list
+        ; target_seat : Seat.t
+        }
+    | Arrow_added of { arrow : Arrow.t }
+    | Chat_posted of
+        { seat : Seat.t
+        ; message : string
+        }
+  [@@deriving sexp, compare, equal, yojson]
+
+  let zone_id_visible_to (zone : Zone.t) (viewer : Viewer.t) =
+    match zone with
+    | Zone.Library _ -> false
+    | Zone.Hand owner ->
+      (match viewer with
+       | Viewer.Seat s -> s = owner
+       | Viewer.Spectator -> false)
+    | Zone.Battlefield _
+    | Zone.Graveyard _
+    | Zone.Exile _
+    | Zone.Command _
+    | Zone.Stack -> true
+  ;;
+
+  let for_viewer t viewer =
+    match t with
+    | Moved m ->
+      Moved
+        { m with
+          object_id =
+            if zone_id_visible_to m.to_zone viewer then m.object_id else None
+        ; old_object_id =
+            if zone_id_visible_to m.from_zone viewer then m.old_object_id else None
+        }
+    | other -> other
+  ;;
+end
+
 module Command = struct
   type t =
     | Load_deck of
@@ -544,6 +664,17 @@ module Command = struct
     | Move_position of
         { object_id : int
         ; position : Position.t
+        }
+    | Move_positions of { moves : (int * Position.t) list }
+    | Bring_to_front of { object_id : int }
+    | Reorder_hand of { order : int list }
+    | Set_stack_count of
+        { object_id : int
+        ; count : int
+        }
+    | Declare_attackers of
+        { attacker_ids : int list
+        ; target_seat : Seat.t
         }
     | Draw of
         { seat : Seat.t
@@ -678,6 +809,11 @@ module Command = struct
     | Move_from_library _ -> "move card from library"
     | Reorder_library_top _ -> "reorder top of library"
     | Move_position _ -> "reposition card"
+    | Move_positions _ -> "reposition cards"
+    | Bring_to_front _ -> "bring card to front"
+    | Reorder_hand _ -> "reorder hand"
+    | Set_stack_count _ -> "set stack count"
+    | Declare_attackers _ -> "declare attackers"
     | Draw { count; _ } -> sprintf "draw %d" count
     | Shuffle _ -> "shuffle library"
     | Mill { count; _ } -> sprintf "mill %d" count

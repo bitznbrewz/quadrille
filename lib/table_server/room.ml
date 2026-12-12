@@ -3,30 +3,74 @@ open Async
 open Ppx_yojson_conv_lib.Yojson_conv.Primitives
 open Quadrille_table
 
-module Recorded_command = struct
+module Local_update = struct
   type t =
-    { index : int
-    ; actor : Seat.t
-    ; command : Command.t
+    { version : int
+    ; can_undo : bool
+    ; view : View.t
+    ; log : Visible_log_entry.t list
+    ; events : Table_event.t list
+    }
+end
+
+module Journal_event = struct
+  type payload =
+    | Player_added of
+        { seat : Seat.t
+        ; name : string
+        ; token : string
+        }
+    | Player_renamed of
+        { seat : Seat.t
+        ; name : string
+        }
+    | Command_applied of
+        { actor : Seat.t
+        ; command : Command.t
+        }
+  [@@deriving sexp, compare, equal, yojson]
+
+  type t =
+    { seq : int
+    ; payload : payload
     }
   [@@deriving sexp, compare, equal, yojson]
 end
 
-module Persisted_room = struct
+module Room_snapshot = struct
+  (* Current-state-only snapshot: ZERO undo_stack history is ever persisted here! *)
   type t =
-    { room_code : string
+    { format_version : int
+    ; room_code : string
     ; max_seats : int
     ; seat_tokens : (int * string) list
-    ; history : History.t
-    ; command_log : Recorded_command.t list
+    ; state : State.t
+    ; log : Log_entry.t list
+    ; version : int
+    ; next_log_id : int
+    ; last_event_seq : int
     }
   [@@deriving sexp, compare, equal, yojson]
 end
+
+let snapshot_format_version = 1
+let default_max_rooms = 64
+let default_snapshot_interval = 50
+let max_inbound_message_bytes = 256 * 1024
+let max_outbound_queue = 64
 
 type client_conn =
   { id : int
   ; viewer : Viewer.t
   ; writer : string Pipe.Writer.t
+  ; mutable sent_card_ids : Int.Set.t
+  ; mutable has_sent_initial_view : bool
+  }
+
+type local_conn =
+  { id : int
+  ; seat : Seat.t
+  ; writer : Local_update.t Pipe.Writer.t
   }
 
 type room =
@@ -34,9 +78,14 @@ type room =
   ; max_seats : int
   ; mutable seat_tokens : (int * string) list
   ; mutable history : History.t
-  ; mutable command_log : Recorded_command.t list
+  ; card_catalog : View.Card_catalog.t
   ; clients : client_conn Int.Table.t
+  ; local_seats : local_conn Int.Table.t
   ; save_sequencer : unit Throttle.Sequencer.t
+  ; mutable persisted_initialized : bool
+  ; mutable next_event_seq : int
+  ; mutable events_since_snapshot : int
+  ; mutable debounce_gen : int
   }
 
 let ensure_dir dir =
@@ -103,34 +152,142 @@ let sanitize_room_code raw =
   if String.is_empty cleaned then "lobby" else String.prefix cleaned 48
 ;;
 
-let send_msg writer (msg : Protocol.Server_msg.t) =
-  if not (Pipe.is_closed writer)
-  then Pipe.write_without_pushback writer (Protocol.encode_server_msg msg)
+let sanitize_player_name raw =
+  String.filter raw ~f:(fun c ->
+    let code = Char.to_int c in
+    code >= 32 && code <> 127)
+  |> String.strip
+  |> fun s -> String.prefix s 32
 ;;
 
-let send_view_to_client room (client : client_conn) =
-  let view = History.view_for_viewer room.history client.viewer in
-  let log = History.log_for_viewer room.history client.viewer in
-  send_msg
+(* Bounded outbound write: disconnects slow clients rather than queuing unboundedly. *)
+let send_msg_bounded (writer : string Pipe.Writer.t) (msg : Protocol.Server_msg.t) : bool =
+  if Pipe.is_closed writer
+  then false
+  else if Pipe.length writer >= max_outbound_queue
+  then (
+    Pipe.close writer;
+    false)
+  else (
+    Pipe.write_without_pushback writer (Protocol.encode_server_msg msg);
+    true)
+;;
+
+let send_local_bounded (writer : Local_update.t Pipe.Writer.t) (update : Local_update.t)
+  : bool
+  =
+  if Pipe.is_closed writer
+  then false
+  else if Pipe.length writer >= max_outbound_queue
+  then (
+    Pipe.close writer;
+    false)
+  else (
+    Pipe.write_without_pushback writer update;
+    true)
+;;
+
+let send_view_to_client
+  room
+  (client : client_conn)
+  ~new_logs
+  ~new_events
+  ~ack_seq
+  : bool
+  =
+  let state = History.state room.history in
+  let view, visible_entries =
+    View.for_viewer_interned ~catalog:room.card_catalog state client.viewer
+  in
+  let catalog_reset, card_catalog, log_reset, log, events =
+    if not client.has_sent_initial_view
+    then (
+      client.has_sent_initial_view <- true;
+      client.sent_card_ids
+      <- List.map visible_entries ~f:(fun e -> e.card_id) |> Int.Set.of_list;
+      ( true
+      , visible_entries
+      , true
+      , History.log_for_viewer room.history client.viewer
+      , [] ))
+    else (
+      let delta_catalog =
+        List.filter visible_entries ~f:(fun e ->
+          not (Set.mem client.sent_card_ids e.card_id))
+      in
+      client.sent_card_ids
+      <- List.fold delta_catalog ~init:client.sent_card_ids ~f:(fun acc e ->
+           Set.add acc e.card_id);
+      let delta_logs =
+        List.map new_logs ~f:(fun e -> Log_entry.for_viewer e client.viewer)
+      in
+      let delta_events =
+        List.map new_events ~f:(fun e -> Table_event.for_viewer e client.viewer)
+      in
+      false, delta_catalog, false, delta_logs, delta_events)
+  in
+  send_msg_bounded
     client.writer
     (Protocol.Server_msg.View
        { version = History.version room.history
        ; can_undo = History.can_undo room.history
+       ; ack_seq
+       ; catalog_reset
+       ; card_catalog
+       ; log_reset
        ; view
        ; log
+       ; events
        })
 ;;
 
-let broadcast_views_and_logs room ~new_logs =
+let broadcast_room room ~new_logs ~new_events ~ack_for_conn =
+  let dead_ws = ref [] in
   Hashtbl.iter room.clients ~f:(fun client ->
-    send_view_to_client room client;
-    if not (List.is_empty new_logs)
-    then (
-      let visible =
-        List.map new_logs ~f:(fun e -> Log_entry.for_viewer e client.viewer)
-      in
-      send_msg client.writer (Protocol.Server_msg.Log { entries = visible })))
+    let ack_seq =
+      match ack_for_conn with
+      | Some (cid, seq) when cid = client.id -> Some seq
+      | _ -> None
+    in
+    if not (send_view_to_client room client ~new_logs ~new_events ~ack_seq)
+    then dead_ws := client.id :: !dead_ws);
+  List.iter !dead_ws ~f:(Hashtbl.remove room.clients);
+  let state = History.state room.history in
+  let version = History.version room.history in
+  let can_undo = History.can_undo room.history in
+  let dead_local = ref [] in
+  Hashtbl.iter room.local_seats ~f:(fun local ->
+    let viewer = Viewer.Seat local.seat in
+    let update : Local_update.t =
+      { version
+      ; can_undo
+      ; view = View.for_viewer state viewer
+      ; log = List.map new_logs ~f:(fun e -> Log_entry.for_viewer e viewer)
+      ; events = List.map new_events ~f:(fun e -> Table_event.for_viewer e viewer)
+      }
+    in
+    if not (send_local_bounded local.writer update)
+    then dead_local := local.id :: !dead_local);
+  List.iter !dead_local ~f:(Hashtbl.remove room.local_seats)
 ;;
+
+module Local_seat = struct
+  type t =
+    { room_code : string
+    ; seat : Seat.t
+    ; token : string
+    ; updates : Local_update.t Pipe.Reader.t
+    ; send_command_fn : Command.t -> unit Deferred.Or_error.t
+    ; detach_fn : unit -> unit
+    }
+
+  let room_code t = t.room_code
+  let seat t = t.seat
+  let token t = t.token
+  let updates t = t.updates
+  let send_command t cmd = t.send_command_fn cmd
+  let detach t = t.detach_fn ()
+end
 
 module Manager = struct
   type t =
@@ -138,92 +295,285 @@ module Manager = struct
     ; scryfall : Scryfall.t
     ; rooms : room String.Table.t
     ; next_conn_id : int ref
+    ; max_rooms : int
+    ; snapshot_interval : int
     }
 
-  let create ~data_dir ~scryfall =
+  let default_max_rooms = default_max_rooms
+  let max_inbound_message_bytes = max_inbound_message_bytes
+  let max_outbound_queue = max_outbound_queue
+
+  let create
+    ?(max_rooms = default_max_rooms)
+    ?(snapshot_interval = default_snapshot_interval)
+    ~data_dir
+    ~scryfall
+    ()
+    =
     let rooms_dir = Filename.concat data_dir "rooms" in
     ensure_dir rooms_dir;
     { rooms_dir
     ; scryfall
     ; rooms = String.Table.create ()
     ; next_conn_id = ref 1
+    ; max_rooms = Int.max 1 max_rooms
+    ; snapshot_interval = Int.max 1 snapshot_interval
     }
   ;;
 
-  let room_file_path t code = Filename.concat t.rooms_dir (code ^ ".json")
+  let snapshot_file_path t code = Filename.concat t.rooms_dir (code ^ ".snapshot.json")
+  let events_file_path t code = Filename.concat t.rooms_dir (code ^ ".events.jsonl")
 
-  let save_room t (room : room) =
-    let snapshot : Persisted_room.t =
-      { room_code = room.room_code
-      ; max_seats = room.max_seats
-      ; seat_tokens = room.seat_tokens
-      ; history = room.history
-      ; command_log = room.command_log
-      }
+  let capture_snapshot (room : room) ~last_event_seq : Room_snapshot.t =
+    { format_version = snapshot_format_version
+    ; room_code = room.room_code
+    ; max_seats = room.max_seats
+    ; seat_tokens = room.seat_tokens
+    ; state = History.state room.history
+    ; log = History.full_log room.history
+    ; version = History.version room.history
+    ; next_log_id = room.history.next_log_id
+    ; last_event_seq
+    }
+  ;;
+
+  let write_snapshot_atomic ~snap_path (snap : Room_snapshot.t) =
+    let contents = Room_snapshot.yojson_of_t snap |> Yojson.Safe.to_string in
+    let tmp = snap_path ^ ".tmp" in
+    let%bind () = Writer.save tmp ~contents in
+    Unix.rename ~src:tmp ~dst:snap_path
+  ;;
+
+  let truncate_events_atomic ~events_path =
+    let tmp = events_path ^ ".tmp" in
+    let%bind () = Writer.save tmp ~contents:"" in
+    Unix.rename ~src:tmp ~dst:events_path
+  ;;
+
+  let append_event_line ~events_path (ev : Journal_event.t) =
+    let line = Journal_event.yojson_of_t ev |> Yojson.Safe.to_string in
+    Writer.with_file ~append:true events_path ~f:(fun w ->
+      Writer.write_line w line;
+      Writer.flushed w)
+  ;;
+
+  let ensure_persisted_initialized t (room : room) =
+    if not room.persisted_initialized
+    then (
+      room.persisted_initialized <- true;
+      let snap = capture_snapshot room ~last_event_seq:(room.next_event_seq - 1) in
+      let snap_path = snapshot_file_path t room.room_code in
+      don't_wait_for
+        (Throttle.enqueue room.save_sequencer (fun () ->
+           Monitor.try_with (fun () -> write_snapshot_atomic ~snap_path snap) >>| ignore)))
+  ;;
+
+  let schedule_debounced_snapshot t (room : room) =
+    room.debounce_gen <- room.debounce_gen + 1;
+    let my_gen = room.debounce_gen in
+    don't_wait_for
+      (let%bind () = Clock_ns.after (Time_ns.Span.of_sec 30.0) in
+       if room.debounce_gen = my_gen
+          && room.persisted_initialized
+          && room.events_since_snapshot >= Int.max 20 (t.snapshot_interval / 2)
+       then (
+         let snap = capture_snapshot room ~last_event_seq:(room.next_event_seq - 1) in
+         room.events_since_snapshot <- 0;
+         let snap_path = snapshot_file_path t room.room_code in
+         let events_path = events_file_path t room.room_code in
+         Throttle.enqueue room.save_sequencer (fun () ->
+           Monitor.try_with (fun () ->
+             let%bind () = write_snapshot_atomic ~snap_path snap in
+             truncate_events_atomic ~events_path)
+           >>| ignore))
+       else return ())
+  ;;
+
+  let record_journal_event t (room : room) (payload : Journal_event.payload) =
+    let seq = room.next_event_seq in
+    room.next_event_seq <- seq + 1;
+    room.events_since_snapshot <- room.events_since_snapshot + 1;
+    let ev : Journal_event.t = { seq; payload } in
+    let events_path = events_file_path t room.room_code in
+    let should_snapshot = room.events_since_snapshot >= t.snapshot_interval in
+    let snap_opt =
+      if should_snapshot
+      then (
+        room.events_since_snapshot <- 0;
+        Some (capture_snapshot room ~last_event_seq:seq))
+      else None
     in
-    let contents = Persisted_room.yojson_of_t snapshot |> Yojson.Safe.to_string in
-    let path = room_file_path t room.room_code in
-    let tmp = path ^ ".tmp" in
-    Throttle.enqueue room.save_sequencer (fun () ->
-      let%bind () = Writer.save tmp ~contents in
-      Unix.rename ~src:tmp ~dst:path)
+    let snap_path = snapshot_file_path t room.room_code in
+    don't_wait_for
+      (Throttle.enqueue room.save_sequencer (fun () ->
+         Monitor.try_with (fun () ->
+           match snap_opt with
+           | Some snap ->
+             let%bind () = write_snapshot_atomic ~snap_path snap in
+             truncate_events_atomic ~events_path
+           | None -> append_event_line ~events_path ev)
+         >>| ignore));
+    if not should_snapshot then schedule_debounced_snapshot t room
+  ;;
+
+  let replay_journal_event (room : room) (ev : Journal_event.t) =
+    match ev.payload with
+    | Journal_event.Player_added { seat; name; token } ->
+      (match State.add_player (History.state room.history) ~name with
+       | Ok (st', actual_seat) ->
+         let seat_key = if actual_seat = seat then seat else actual_seat in
+         room.seat_tokens <- room.seat_tokens @ [ seat_key, token ];
+         room.history <- History.update_state room.history st'
+       | Error _ -> ())
+    | Journal_event.Player_renamed { seat; name } ->
+      (match State.rename_player (History.state room.history) ~seat ~name with
+       | Ok st' -> room.history <- History.update_state room.history st'
+       | Error _ -> ())
+    | Journal_event.Command_applied { actor; command } ->
+      (match History.apply room.history ~actor command with
+       | Ok (next_history, _logs) -> room.history <- next_history
+       | Error _ -> ())
   ;;
 
   let try_load_room t code =
-    let path = room_file_path t code in
-    match%bind Sys.file_exists path with
+    let snap_path = snapshot_file_path t code in
+    match%bind Sys.file_exists snap_path with
     | `No | `Unknown -> return None
     | `Yes ->
       (match%map
          Monitor.try_with (fun () ->
-           let%map contents = Reader.file_contents path in
-           let persisted =
-             Yojson.Safe.from_string contents |> Persisted_room.t_of_yojson
+           let%bind contents = Reader.file_contents snap_path in
+           let snap = Yojson.Safe.from_string contents |> Room_snapshot.t_of_yojson in
+           let history =
+             History.restore
+               ~state:snap.state
+               ~log:snap.log
+               ~version:snap.version
+               ~next_log_id:snap.next_log_id
            in
-           { room_code = persisted.room_code
-           ; max_seats = persisted.max_seats
-           ; seat_tokens = persisted.seat_tokens
-           ; history = persisted.history
-           ; command_log = persisted.command_log
-           ; clients = Int.Table.create ()
-           ; save_sequencer = Throttle.Sequencer.create ~continue_on_error:true ()
-           })
+           let room =
+             { room_code = snap.room_code
+             ; max_seats = snap.max_seats
+             ; seat_tokens = snap.seat_tokens
+             ; history
+             ; card_catalog = View.Card_catalog.create ()
+             ; clients = Int.Table.create ()
+             ; local_seats = Int.Table.create ()
+             ; save_sequencer = Throttle.Sequencer.create ~continue_on_error:true ()
+             ; persisted_initialized = true
+             ; next_event_seq = snap.last_event_seq + 1
+             ; events_since_snapshot = 0
+             ; debounce_gen = 0
+             }
+           in
+           let events_path = events_file_path t code in
+           let%map () =
+             match%bind Sys.file_exists events_path with
+             | `No | `Unknown -> return ()
+             | `Yes ->
+               let%map lines = Reader.file_lines events_path in
+               let max_seq = ref snap.last_event_seq in
+               let replayed = ref 0 in
+               List.iter lines ~f:(fun raw_line ->
+                 let line = String.strip raw_line in
+                 if not (String.is_empty line)
+                 then (
+                   match
+                     Or_error.try_with (fun () ->
+                       Yojson.Safe.from_string line |> Journal_event.t_of_yojson)
+                   with
+                   | Error _ -> ()
+                   | Ok ev ->
+                     if ev.seq > snap.last_event_seq
+                     then (
+                       replay_journal_event room ev;
+                       max_seq := Int.max !max_seq ev.seq;
+                       incr replayed)));
+               room.next_event_seq <- !max_seq + 1;
+               room.events_since_snapshot <- !replayed
+           in
+           room)
        with
        | Ok room -> Some room
        | Error _ -> None)
   ;;
 
+  let is_room_idle (room : room) =
+    Hashtbl.is_empty room.clients && Hashtbl.is_empty room.local_seats
+  ;;
+
+  let maybe_evict_idle_room t =
+    let idle_code =
+      Hashtbl.fold t.rooms ~init:None ~f:(fun ~key ~data acc ->
+        match acc with
+        | Some _ -> acc
+        | None -> if is_room_idle data then Some (key, data) else None)
+    in
+    match idle_code with
+    | None -> return false
+    | Some (code, room) ->
+      let%map () = Throttle.enqueue room.save_sequencer (fun () -> return ()) in
+      if is_room_idle room
+      then (
+        Hashtbl.remove t.rooms code;
+        true)
+      else false
+  ;;
+
   let get_or_create_room t ~room_code ~max_seats =
     let code = sanitize_room_code room_code in
     match Hashtbl.find t.rooms code with
-    | Some room -> return room
+    | Some room -> return (Ok room)
     | None ->
-      (match%bind try_load_room t code with
-       | Some loaded ->
-         Hashtbl.set t.rooms ~key:code ~data:loaded;
-         return loaded
-       | None ->
-         let clamped_seats =
-           Option.value max_seats ~default:4
-           |> Int.clamp_exn ~min:Seat.min_seats ~max:Seat.max_seats
-         in
-         let init_state = State.create_empty ~seed:(generate_seed ()) in
-         let room =
-           { room_code = code
-           ; max_seats = clamped_seats
-           ; seat_tokens = []
-           ; history = History.create init_state
-           ; command_log = []
-           ; clients = Int.Table.create ()
-           ; save_sequencer = Throttle.Sequencer.create ~continue_on_error:true ()
-           }
-         in
-         Hashtbl.set t.rooms ~key:code ~data:room;
-         let%map () = save_room t room in
-         room)
+      let%bind can_add =
+        if Hashtbl.length t.rooms < t.max_rooms
+        then return true
+        else maybe_evict_idle_room t
+      in
+      if not can_add
+      then
+        return
+          (Or_error.errorf
+             "Server room capacity reached (maximum %d active rooms)"
+             t.max_rooms)
+      else (
+        match%map try_load_room t code with
+        | Some loaded ->
+          Hashtbl.set t.rooms ~key:code ~data:loaded;
+          Ok loaded
+        | None ->
+          let clamped_seats =
+            Option.value max_seats ~default:4
+            |> Int.clamp_exn ~min:Seat.min_seats ~max:Seat.max_seats
+          in
+          let init_state = State.create_empty ~seed:(generate_seed ()) in
+          (* Note: Do NOT write anything to disk here; wait until a valid seat joins. *)
+          let room =
+            { room_code = code
+            ; max_seats = clamped_seats
+            ; seat_tokens = []
+            ; history = History.create init_state
+            ; card_catalog = View.Card_catalog.create ()
+            ; clients = Int.Table.create ()
+            ; local_seats = Int.Table.create ()
+            ; save_sequencer = Throttle.Sequencer.create ~continue_on_error:true ()
+            ; persisted_initialized = false
+            ; next_event_seq = 1
+            ; events_since_snapshot = 0
+            ; debounce_gen = 0
+            }
+          in
+          Hashtbl.set t.rooms ~key:code ~data:room;
+          Ok room)
+  ;;
+
+  let cleanup_room_if_unused t (room : room) =
+    if is_room_idle room && not room.persisted_initialized
+    then Hashtbl.remove t.rooms room.room_code
   ;;
 
   let join_room t ~room ~conn_id ~writer ~name ~token ~as_spectator =
+    let clean_name = sanitize_player_name name in
     let existing_seat_by_token =
       match token with
       | None -> None
@@ -231,72 +581,103 @@ module Manager = struct
         List.find_map room.seat_tokens ~f:(fun (s, t_val) ->
           if String.equal t_val tok then Some s else None)
     in
-    let%bind viewer, issued_token, changed_state =
+    let viewer, issued_token, changed_state =
       match existing_seat_by_token with
       | Some seat ->
-        let clean = String.strip name in
         let changed =
-          if not (String.is_empty clean)
+          if not (String.is_empty clean_name)
           then (
-            match State.rename_player (History.state room.history) ~seat ~name:clean with
+            match State.rename_player (History.state room.history) ~seat ~name:clean_name with
             | Ok st' ->
               if not (State.equal st' (History.state room.history))
               then (
+                ensure_persisted_initialized t room;
                 room.history <- History.update_state room.history st';
+                record_journal_event
+                  t
+                  room
+                  (Journal_event.Player_renamed { seat; name = clean_name });
                 true)
               else false
             | Error _ -> false)
           else false
         in
-        return (Viewer.Seat seat, token, changed)
+        Viewer.Seat seat, token, changed
       | None ->
         if Option.value as_spectator ~default:false
-        then return (Viewer.Spectator, None, false)
+        then Viewer.Spectator, None, false
         else (
           let current_state = History.state room.history in
           if State.player_count current_state < room.max_seats
           then (
-            match State.add_player current_state ~name with
+            match State.add_player current_state ~name:clean_name with
             | Ok (st', seat) ->
+              (* Capture initial pre-join snapshot before mutating history so replay
+                 of Player_added reconstructs cleanly. *)
+              ensure_persisted_initialized t room;
               let tok = generate_token () in
               room.seat_tokens <- room.seat_tokens @ [ seat, tok ];
               room.history <- History.update_state room.history st';
-              return (Viewer.Seat seat, Some tok, true)
-            | Error _ -> return (Viewer.Spectator, None, false))
-          else return (Viewer.Spectator, None, false))
+              record_journal_event
+                t
+                room
+                (Journal_event.Player_added { seat; name = clean_name; token = tok });
+              Viewer.Seat seat, Some tok, true
+            | Error _ -> Viewer.Spectator, None, false)
+          else Viewer.Spectator, None, false)
     in
-    let client = { id = conn_id; viewer; writer } in
+    let client =
+      { id = conn_id
+      ; viewer
+      ; writer
+      ; sent_card_ids = Int.Set.empty
+      ; has_sent_initial_view = false
+      }
+    in
     Hashtbl.set room.clients ~key:conn_id ~data:client;
-    let%bind () = if changed_state then save_room t room else return () in
-    send_msg
-      writer
-      (Protocol.Server_msg.Welcome
-         { room = room.room_code
-         ; viewer
-         ; token = issued_token
-         ; max_seats = room.max_seats
-         });
+    ignore
+      (send_msg_bounded
+         writer
+         (Protocol.Server_msg.Welcome
+            { room = room.room_code
+            ; viewer
+            ; token = issued_token
+            ; max_seats = room.max_seats
+            }));
     if changed_state
-    then broadcast_views_and_logs room ~new_logs:[]
-    else send_view_to_client room client;
-    return client
+    then broadcast_room room ~new_logs:[] ~new_events:[] ~ack_for_conn:None
+    else (
+      if not
+           (send_view_to_client
+              room
+              client
+              ~new_logs:[]
+              ~new_events:[]
+              ~ack_seq:None)
+      then Hashtbl.remove room.clients conn_id);
+    client
   ;;
 
-  let apply_room_command t ~room ~actor ~seq ~writer cmd =
-    match History.apply room.history ~actor cmd with
-    | Error err ->
-      send_msg
-        writer
-        (Protocol.Server_msg.Error { seq = Some seq; message = Error.to_string_hum err });
-      return ()
-    | Ok (next_history, new_logs) ->
+  let apply_room_command_core t ~room ~actor ~ack_for_conn cmd =
+    match History.apply_with_events room.history ~actor cmd with
+    | Error _ as err -> err
+    | Ok (next_history, new_logs, new_events) ->
+      ensure_persisted_initialized t room;
       room.history <- next_history;
-      let rec_cmd : Recorded_command.t =
-        { index = List.length room.command_log; actor; command = cmd }
-      in
-      room.command_log <- room.command_log @ [ rec_cmd ];
-      let%map () = save_room t room in
-      broadcast_views_and_logs room ~new_logs
+      (* Broadcast immediately — NEVER block broadcast on disk I/O! *)
+      broadcast_room room ~new_logs ~new_events ~ack_for_conn;
+      record_journal_event t room (Journal_event.Command_applied { actor; command = cmd });
+      Ok ()
+  ;;
+
+  let apply_room_command_ws t ~room ~conn_id ~actor ~seq ~writer cmd =
+    match apply_room_command_core t ~room ~actor ~ack_for_conn:(Some (conn_id, seq)) cmd with
+    | Ok () -> ()
+    | Error err ->
+      ignore
+        (send_msg_bounded
+           writer
+           (Protocol.Server_msg.Error { seq = Some seq; message = Error.to_string_hum err }))
   ;;
 
   let handle_connection t ~reader ~writer =
@@ -307,7 +688,8 @@ module Manager = struct
       match !joined with
       | Some (room, client) ->
         Hashtbl.remove room.clients client.id;
-        joined := None
+        joined := None;
+        cleanup_room_if_unused t room
       | None -> ()
     in
     Monitor.protect
@@ -316,78 +698,222 @@ module Manager = struct
         return ())
       (fun () ->
         Pipe.iter reader ~f:(fun raw ->
-          match Protocol.decode_client_msg raw with
-          | Error err ->
-            send_msg
-              writer
-              (Protocol.Server_msg.Error
-                 { seq = None
-                 ; message = sprintf "Invalid message JSON: %s" (Error.to_string_hum err)
-                 });
-            return ()
-          | Ok (Protocol.Client_msg.Ping { ts }) ->
-            send_msg writer (Protocol.Server_msg.Pong { ts });
-            return ()
-          | Ok (Protocol.Client_msg.Hello { room = room_code; name; token; max_seats; as_spectator })
-            ->
-            detach ();
-            let%bind room = get_or_create_room t ~room_code ~max_seats in
-            let%map client =
-              join_room t ~room ~conn_id ~writer ~name ~token ~as_spectator
-            in
-            joined := Some (room, client)
-          | Ok (Protocol.Client_msg.Command { seq; command }) ->
-            (match !joined with
-             | None ->
-               send_msg
+          if String.length raw > max_inbound_message_bytes
+          then (
+            ignore
+              (send_msg_bounded
                  writer
                  (Protocol.Server_msg.Error
-                    { seq = Some seq; message = "Must send Hello before commands" });
-               return ()
-             | Some (room, client) ->
-               (match client.viewer with
-                | Viewer.Spectator ->
-                  send_msg
-                    writer
-                    (Protocol.Server_msg.Error
-                       { seq = Some seq; message = "Spectators cannot execute commands" });
-                  return ()
-                | Viewer.Seat actor ->
-                  apply_room_command t ~room ~actor ~seq ~writer command))
-          | Ok (Protocol.Client_msg.Import_deck { seq; decklist_text; shuffle_and_draw_opening }) ->
-            (match !joined with
-             | None ->
-               send_msg
-                 writer
-                 (Protocol.Server_msg.Error
-                    { seq = Some seq; message = "Must send Hello before importing a deck" });
-               return ()
-             | Some (room, client) ->
-               (match client.viewer with
-                | Viewer.Spectator ->
-                  send_msg
-                    writer
-                    (Protocol.Server_msg.Error
-                       { seq = Some seq; message = "Spectators cannot import decks" });
-                  return ()
-                | Viewer.Seat actor ->
-                  (match%bind Scryfall.resolve_decklist t.scryfall decklist_text with
-                   | Error err ->
-                     send_msg
-                       writer
-                       (Protocol.Server_msg.Error
-                          { seq = Some seq; message = Error.to_string_hum err });
-                     return ()
-                   | Ok (commanders, mainboard, warnings) ->
-                     let total = List.length commanders + List.length mainboard in
-                     let cmd =
-                       Command.Load_deck
-                         { commanders; mainboard; shuffle_and_draw_opening }
-                     in
-                     let%map () = apply_room_command t ~room ~actor ~seq ~writer cmd in
-                     send_msg
-                       writer
-                       (Protocol.Server_msg.Import_result
-                          { seq; imported_cards = total; warnings }))))))
+                    { seq = None
+                    ; message =
+                        sprintf
+                          "Message exceeds maximum size (%d bytes)"
+                          max_inbound_message_bytes
+                    }));
+            return ())
+          else (
+            match Protocol.decode_client_msg raw with
+            | Error err ->
+              ignore
+                (send_msg_bounded
+                   writer
+                   (Protocol.Server_msg.Error
+                      { seq = None
+                      ; message = sprintf "Invalid message JSON: %s" (Error.to_string_hum err)
+                      }));
+              return ()
+            | Ok (Protocol.Client_msg.Ping { ts }) ->
+              ignore (send_msg_bounded writer (Protocol.Server_msg.Pong { ts }));
+              return ()
+            | Ok
+                (Protocol.Client_msg.Hello
+                  { room = room_code; name; token; max_seats; as_spectator }) ->
+              detach ();
+              (match%map get_or_create_room t ~room_code ~max_seats with
+               | Error err ->
+                 ignore
+                   (send_msg_bounded
+                      writer
+                      (Protocol.Server_msg.Error
+                         { seq = None; message = Error.to_string_hum err }))
+               | Ok room ->
+                 let client =
+                   join_room t ~room ~conn_id ~writer ~name ~token ~as_spectator
+                 in
+                 joined := Some (room, client))
+            | Ok (Protocol.Client_msg.Command { seq; command }) ->
+              (match !joined with
+               | None ->
+                 ignore
+                   (send_msg_bounded
+                      writer
+                      (Protocol.Server_msg.Error
+                         { seq = Some seq; message = "Must send Hello before commands" }));
+                 return ()
+               | Some (room, client) ->
+                 (match client.viewer with
+                  | Viewer.Spectator ->
+                    ignore
+                      (send_msg_bounded
+                         writer
+                         (Protocol.Server_msg.Error
+                            { seq = Some seq; message = "Spectators cannot execute commands" }));
+                    return ()
+                  | Viewer.Seat actor ->
+                    apply_room_command_ws t ~room ~conn_id ~actor ~seq ~writer command;
+                    return ()))
+            | Ok
+                (Protocol.Client_msg.Import_deck
+                  { seq; decklist_text; shuffle_and_draw_opening }) ->
+              (match !joined with
+               | None ->
+                 ignore
+                   (send_msg_bounded
+                      writer
+                      (Protocol.Server_msg.Error
+                         { seq = Some seq
+                         ; message = "Must send Hello before importing a deck"
+                         }));
+                 return ()
+               | Some (room, client) ->
+                 (match client.viewer with
+                  | Viewer.Spectator ->
+                    ignore
+                      (send_msg_bounded
+                         writer
+                         (Protocol.Server_msg.Error
+                            { seq = Some seq; message = "Spectators cannot import decks" }));
+                    return ()
+                  | Viewer.Seat actor ->
+                    (match%map Scryfall.resolve_decklist t.scryfall decklist_text with
+                     | Error err ->
+                       ignore
+                         (send_msg_bounded
+                            writer
+                            (Protocol.Server_msg.Error
+                               { seq = Some seq; message = Error.to_string_hum err }))
+                     | Ok (commanders, mainboard, warnings) ->
+                       let total = List.length commanders + List.length mainboard in
+                       let cmd =
+                         Command.Load_deck
+                           { commanders; mainboard; shuffle_and_draw_opening }
+                       in
+                       apply_room_command_ws t ~room ~conn_id ~actor ~seq ~writer cmd;
+                       ignore
+                         (send_msg_bounded
+                            writer
+                            (Protocol.Server_msg.Import_result
+                               { seq; imported_cards = total; warnings }))))))))
+  ;;
+
+  let attach_local_seat t ~room:room_code ~name ?token ?max_seats () =
+    match%map get_or_create_room t ~room_code ~max_seats with
+    | Error _ as err -> err
+    | Ok room ->
+      let clean_name = sanitize_player_name name in
+      let existing_seat_by_token =
+        match token with
+        | None -> None
+        | Some tok ->
+          List.find_map room.seat_tokens ~f:(fun (s, t_val) ->
+            if String.equal t_val tok then Some (s, t_val) else None)
+      in
+      let seat_result =
+        match existing_seat_by_token with
+        | Some (seat, tok) ->
+          let changed =
+            if not (String.is_empty clean_name)
+            then (
+              match State.rename_player (History.state room.history) ~seat ~name:clean_name with
+              | Ok st' when not (State.equal st' (History.state room.history)) ->
+                ensure_persisted_initialized t room;
+                room.history <- History.update_state room.history st';
+                record_journal_event
+                  t
+                  room
+                  (Journal_event.Player_renamed { seat; name = clean_name });
+                true
+              | _ -> false)
+            else false
+          in
+          Ok (seat, tok, changed)
+        | None ->
+          let current_state = History.state room.history in
+          if State.player_count current_state >= room.max_seats
+          then Or_error.errorf "Room %s is full (maximum %d seats)" room.room_code room.max_seats
+          else (
+            match State.add_player current_state ~name:clean_name with
+            | Error _ as err -> err
+            | Ok (st', seat) ->
+              ensure_persisted_initialized t room;
+              let tok = generate_token () in
+              room.seat_tokens <- room.seat_tokens @ [ seat, tok ];
+              room.history <- History.update_state room.history st';
+              record_journal_event
+                t
+                room
+                (Journal_event.Player_added { seat; name = clean_name; token = tok });
+              Ok (seat, tok, true))
+      in
+      (match seat_result with
+       | Error _ as err ->
+         cleanup_room_if_unused t room;
+         err
+       | Ok (seat, tok, changed_state) ->
+         let conn_id = !(t.next_conn_id) in
+         incr t.next_conn_id;
+         let updates_reader, updates_writer = Pipe.create () in
+         let local_conn = { id = conn_id; seat; writer = updates_writer } in
+         Hashtbl.set room.local_seats ~key:conn_id ~data:local_conn;
+         if changed_state
+         then (
+           (* Notify existing WS clients & other local seats; send full initial snapshot to new local seat *)
+           Hashtbl.remove room.local_seats conn_id;
+           broadcast_room room ~new_logs:[] ~new_events:[] ~ack_for_conn:None;
+           Hashtbl.set room.local_seats ~key:conn_id ~data:local_conn);
+         let initial_update : Local_update.t =
+           { version = History.version room.history
+           ; can_undo = History.can_undo room.history
+           ; view = View.for_viewer (History.state room.history) (Viewer.Seat seat)
+           ; log = History.log_for_viewer room.history (Viewer.Seat seat)
+           ; events = []
+           }
+         in
+         ignore (send_local_bounded updates_writer initial_update);
+         let detached = ref false in
+         let detach_fn () =
+           if not !detached
+           then (
+             detached := true;
+             Hashtbl.remove room.local_seats conn_id;
+             Pipe.close updates_writer;
+             cleanup_room_if_unused t room)
+         in
+         let send_command_fn cmd =
+           if !detached
+           then return (Or_error.error_string "Local seat has been detached")
+           else
+             return
+               (apply_room_command_core
+                  t
+                  ~room
+                  ~actor:seat
+                  ~ack_for_conn:None
+                  cmd)
+         in
+         Ok
+           { Local_seat.room_code = room.room_code
+           ; seat
+           ; token = tok
+           ; updates = updates_reader
+           ; send_command_fn
+           ; detach_fn
+           })
+  ;;
+
+  let flush_all t =
+    let rooms = Hashtbl.data t.rooms in
+    Deferred.List.iter ~how:`Parallel rooms ~f:(fun room ->
+      Throttle.enqueue room.save_sequencer (fun () -> return ()))
   ;;
 end

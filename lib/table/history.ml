@@ -32,9 +32,19 @@ let create state =
   }
 ;;
 
+let restore ~state ~log ~version ~next_log_id =
+  { current = state
+  ; undo_stack = []
+  ; log
+  ; version
+  ; next_log_id = Int.max next_log_id state.next_log_id
+  }
+;;
+
 let state t = t.current
 let version t = t.version
 let can_undo t = not (List.is_empty t.undo_stack)
+let undo_depth t = List.length t.undo_stack
 let full_log t = t.log
 
 let update_state t new_state =
@@ -62,7 +72,24 @@ let renumber_logs ~start_id entries =
   out, !next
 ;;
 
-let undo t ~actor =
+let move_position_object_ids = function
+  | Command.Move_position { object_id; _ } -> Some (Int.Set.singleton object_id)
+  | Command.Move_positions { moves } ->
+    let s = List.map moves ~f:fst |> Int.Set.of_list in
+    if Set.is_empty s then None else Some s
+  | _ -> None
+;;
+
+let can_coalesce_undo_frame (top : Undo_frame.t) ~actor (cmd : Command.t) =
+  if top.actor <> actor
+  then false
+  else (
+    match move_position_object_ids top.command, move_position_object_ids cmd with
+    | Some s1, Some s2 -> Set.equal s1 s2
+    | _ -> false)
+;;
+
+let undo_with_events t ~actor =
   match State.find_player t.current actor with
   | None -> Or_error.errorf "Unknown actor seat %d" actor
   | Some _ ->
@@ -103,17 +130,23 @@ let undo t ~actor =
          ; next_log_id = t.next_log_id + 1
          }
        in
-       Ok (t', [ undo_entry ]))
+       Ok (t', [ undo_entry ], []))
 ;;
 
-let apply t ~actor cmd =
+let undo t ~actor =
+  match undo_with_events t ~actor with
+  | Error _ as err -> err
+  | Ok (t', logs, _events) -> Ok (t', logs)
+;;
+
+let apply_with_events t ~actor cmd =
   match cmd with
-  | Command.Undo -> undo t ~actor
+  | Command.Undo -> undo_with_events t ~actor
   | Command.Chat _ ->
     (* Chat lines do not push onto the game-state undo stack *)
-    (match State.apply t.current ~actor cmd with
+    (match State.apply_with_events t.current ~actor cmd with
      | Error _ as err -> err
-     | Ok (next_state, raw_logs) ->
+     | Ok (next_state, raw_logs, events) ->
        let new_logs, next_log_id = renumber_logs ~start_id:t.next_log_id raw_logs in
        let t' =
          { t with
@@ -123,24 +156,32 @@ let apply t ~actor cmd =
          ; next_log_id
          }
        in
-       Ok (t', new_logs))
+       Ok (t', new_logs, events))
   | _ ->
-    (match State.apply t.current ~actor cmd with
+    (match State.apply_with_events t.current ~actor cmd with
      | Error _ as err -> err
-     | Ok (next_state, raw_logs) ->
+     | Ok (next_state, raw_logs, events) ->
        let new_logs, next_log_id = renumber_logs ~start_id:t.next_log_id raw_logs in
        let revealed_hidden_info_to =
          List.concat_map new_logs ~f:(fun l -> l.revealed_hidden_info_to)
          |> List.dedup_and_sort ~compare:Int.compare
        in
-       let frame : Undo_frame.t =
-         { previous_state = t.current
-         ; actor
-         ; command = cmd
-         ; revealed_hidden_info_to
-         }
+       let undo_stack =
+         match t.undo_stack with
+         | top :: rest when can_coalesce_undo_frame top ~actor cmd ->
+           (* Consecutive Move_position / Move_positions by same seat on same object(s):
+              keep original previous_state so one Undo restores the pre-drag position. *)
+           { top with command = cmd } :: rest
+         | _ ->
+           let frame : Undo_frame.t =
+             { previous_state = t.current
+             ; actor
+             ; command = cmd
+             ; revealed_hidden_info_to
+             }
+           in
+           List.take (frame :: t.undo_stack) max_undo_depth
        in
-       let undo_stack = List.take (frame :: t.undo_stack) max_undo_depth in
        let t' =
          { current = next_state
          ; undo_stack
@@ -149,7 +190,13 @@ let apply t ~actor cmd =
          ; next_log_id
          }
        in
-       Ok (t', new_logs))
+       Ok (t', new_logs, events))
+;;
+
+let apply t ~actor cmd =
+  match apply_with_events t ~actor cmd with
+  | Error _ as err -> err
+  | Ok (t', logs, _events) -> Ok (t', logs)
 ;;
 
 let view_for_viewer t viewer = View.for_viewer t.current viewer

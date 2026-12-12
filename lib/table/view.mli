@@ -13,6 +13,7 @@ open Types
 module Visible_object : sig
   type t =
     { id : int
+    ; card_id : int option
     ; card : Card_ref.t option
     ; owner : Seat.t
     ; controller : Seat.t
@@ -26,6 +27,9 @@ module Visible_object : sig
     ; attached_to : int option
     ; note : string
     ; position : Position.t
+    ; z_index : int
+    ; hand_index : int option
+    ; stack_count : int
     ; is_commander : bool
     ; revealed_to_all : bool
     ; revealed_to_seats : Seat.t list
@@ -38,6 +42,7 @@ module Visible_stack_item : sig
     { id : int
     ; controller : Seat.t
     ; kind : Stack_item_kind.t
+    ; card_id : int option
     ; card : Card_ref.t option
     ; label : string
     ; targets : Target.t list
@@ -102,4 +107,26 @@ type t =
   }
 [@@deriving sexp, compare, equal, yojson]
 
+module Card_catalog : sig
+  (** Per-room monotonic card interning table mapping canonical [Card_ref.t] values
+      to compact integer [card_id]s. Never rolls back on undo so client caches stay valid. *)
+  type t
+
+  val create : unit -> t
+  val intern : t -> Card_ref.t -> int
+  val find : t -> int -> Card_ref.t option
+  val size : t -> int
+end
+
+(** Project a hydrated view for direct in-process callers/bots (populates both [card_id]
+    and [card] on visible objects/stack items). *)
 val for_viewer : State.t -> Viewer.t -> t
+
+(** Project a compact interned view for wire transmission: sets [card_id = Some id] and
+    [card = None] on visible objects/stack items, and returns ONLY the [Card_catalog_entry.t]
+    entries visible to [viewer] (never leaking hidden cards). *)
+val for_viewer_interned
+  :  catalog:Card_catalog.t
+  -> State.t
+  -> Viewer.t
+  -> t * Card_catalog_entry.t list

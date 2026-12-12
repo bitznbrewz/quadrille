@@ -8,6 +8,8 @@ module Room = Room
 type t =
   { server : (Socket.Address.Inet.t, int) Cohttp_async.Server.t
   ; port : int
+  ; address : Socket.Address.Inet.t
+  ; room_manager : Room.Manager.t
   }
 
 let fallback_html =
@@ -99,15 +101,85 @@ let serve_static ~static_dir req =
         Cohttp_async.Server.respond_string ~headers ~status:`OK fallback_html))
 ;;
 
-let start ~port ~static_dir ~data_dir ?scryfall_resolver () =
+let normalize_origin raw =
+  String.strip raw
+  |> String.rstrip ~drop:(Char.equal '/')
+  |> String.lowercase
+;;
+
+let extract_host_name host_header =
+  let s = String.strip host_header |> String.lowercase in
+  if String.is_prefix s ~prefix:"["
+  then (
+    match String.index s ']' with
+    | Some idx -> String.sub s ~pos:1 ~len:(idx - 1)
+    | None -> s)
+  else (
+    match String.lsplit2 s ~on:':' with
+    | Some (h, _port) -> h
+    | None -> s)
+;;
+
+let is_loopback_host host =
+  match String.lowercase host with
+  | "localhost" | "127.0.0.1" | "::1" -> true
+  | _ -> false
+;;
+
+let check_origin ~allowed_origins headers =
+  match Cohttp.Header.get headers "origin" with
+  | None -> Ok ()
+  | Some raw_origin ->
+    let trimmed = String.strip raw_origin in
+    let normalized = normalize_origin trimmed in
+    let normalized_allowed = List.map allowed_origins ~f:normalize_origin in
+    if List.mem normalized_allowed normalized ~equal:String.equal
+    then Ok ()
+    else (
+      let uri = Uri.of_string trimmed in
+      match Uri.scheme uri, Uri.host uri with
+      | Some ("http" | "https"), Some origin_host ->
+        let origin_host_l = String.lowercase origin_host in
+        if is_loopback_host origin_host_l
+        then Ok ()
+        else (
+          match Cohttp.Header.get headers "host" with
+          | Some host_hdr
+            when String.equal origin_host_l (extract_host_name host_hdr) -> Ok ()
+          | _ -> Or_error.errorf "Forbidden WebSocket Origin: %s" raw_origin)
+      | _ -> Or_error.errorf "Invalid WebSocket Origin: %s" raw_origin)
+;;
+
+let bind_address_of_host host =
+  match String.strip host |> String.lowercase with
+  | "" | "127.0.0.1" | "localhost" -> Tcp.Bind_to_address.Localhost
+  | "0.0.0.0" | "*" | "::" -> Tcp.Bind_to_address.All_addresses
+  | addr -> Tcp.Bind_to_address.Address (Unix.Inet_addr.of_string addr)
+;;
+
+let start
+  ?(host = "127.0.0.1")
+  ~port
+  ~static_dir
+  ~data_dir
+  ?(allowed_origins = [])
+  ?max_rooms
+  ?snapshot_interval
+  ?scryfall_resolver
+  ()
+  =
   let cache_dir = Filename.concat data_dir "scryfall_cache" in
   let scryfall = Scryfall.create ~cache_dir ?custom_resolver:scryfall_resolver () in
-  let room_manager = Room.Manager.create ~data_dir ~scryfall in
+  let room_manager =
+    Room.Manager.create ?max_rooms ?snapshot_interval ~data_dir ~scryfall ()
+  in
   let ws_handler =
     Cohttp_async_websocket.Server.create
       ~opcode:`Text
-      ~should_process_request:(fun _ _ ~is_websocket_request:_ ->
-        Deferred.Or_error.return ())
+      ~should_process_request:(fun _inet headers ~is_websocket_request ->
+        if is_websocket_request
+        then return (check_origin ~allowed_origins headers)
+        else Deferred.Or_error.return ())
       ~non_ws_request:(fun ~body:_ _inet req -> serve_static ~static_dir req)
       (fun ~inet:_ ~subprotocol:_ _req ->
         return
@@ -115,11 +187,13 @@ let start ~port ~static_dir ~data_dir ?scryfall_resolver () =
              let reader, writer = Websocket.pipes ws in
              Room.Manager.handle_connection room_manager ~reader ~writer)))
   in
-  let where_to_listen =
+  let bind_addr = bind_address_of_host host in
+  let bind_port =
     if port = 0
-    then Tcp.Where_to_listen.of_port_chosen_by_os
-    else Tcp.Where_to_listen.of_port port
+    then Tcp.Bind_to_port.On_port_chosen_by_os
+    else Tcp.Bind_to_port.On_port port
   in
+  let where_to_listen = Tcp.Where_to_listen.bind_to bind_addr bind_port in
   let%map server =
     Cohttp_async.Server.create_expert
       ~on_handler_error:`Ignore
@@ -127,9 +201,23 @@ let start ~port ~static_dir ~data_dir ?scryfall_resolver () =
       ws_handler
   in
   let actual_port = Cohttp_async.Server.listening_on server in
-  { server; port = actual_port }
+  let inet_addr =
+    match bind_addr with
+    | Tcp.Bind_to_address.Localhost -> Unix.Inet_addr.localhost
+    | Tcp.Bind_to_address.All_addresses -> Unix.Inet_addr.bind_any
+    | Tcp.Bind_to_address.Address addr -> addr
+  in
+  let address = Socket.Address.Inet.create inet_addr ~port:actual_port in
+  { server; port = actual_port; address; room_manager }
 ;;
 
 let listening_port t = t.port
-let close t = Cohttp_async.Server.close t.server
+let listening_address t = t.address
+let room_manager t = t.room_manager
+
+let close t =
+  let%bind () = Cohttp_async.Server.close t.server in
+  Room.Manager.flush_all t.room_manager
+;;
+
 let close_finished t = Cohttp_async.Server.close_finished t.server

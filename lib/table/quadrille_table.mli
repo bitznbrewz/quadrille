@@ -8,6 +8,7 @@ module Counter_map = Types.Counter_map
 module Position = Types.Position
 module Card_face = Types.Card_face
 module Card_ref = Types.Card_ref
+module Card_catalog_entry = Types.Card_catalog_entry
 module Zone = Types.Zone
 module Zone_destination = Types.Zone_destination
 module Target = Types.Target
@@ -25,6 +26,7 @@ module Player = Types.Player
 module Log_kind = Types.Log_kind
 module Visible_log_entry = Types.Visible_log_entry
 module Log_entry = Types.Log_entry
+module Table_event = Types.Table_event
 module Command = Types.Command
 module State = State
 module View = View
@@ -35,3 +37,9 @@ val apply
   -> actor:Seat.t
   -> Command.t
   -> (State.t * Log_entry.t list, Core.Error.t) Result.t
+
+val apply_with_events
+  :  State.t
+  -> actor:Seat.t
+  -> Command.t
+  -> (State.t * Log_entry.t list * Table_event.t list, Core.Error.t) Result.t

@@ -30,6 +30,7 @@ module Counter_map : sig
 end
 
 module Position : sig
+  (** Logical board coordinates in card units: [x] in [0.0..12.0], [y] in [0.0..4.0]. *)
   type t =
     { x : float
     ; y : float
@@ -37,12 +38,19 @@ module Position : sig
   [@@deriving sexp, compare, equal, yojson]
 
   val origin : t
+  val min_x : float
+  val max_x : float
+  val min_y : float
+  val max_y : float
+  val clamp : t -> t
 end
 
 module Card_face : sig
   type t =
     { name : string
     ; image_uri : string option
+    ; image_uri_small : string option
+    ; image_uri_large : string option
     ; art_crop_uri : string option
     ; type_line : string
     ; mana_cost : string
@@ -76,6 +84,9 @@ module Card_ref : sig
   val simple
     :  ?scryfall_id:string
     -> ?image_uri:string
+    -> ?image_uri_small:string
+    -> ?image_uri_large:string
+    -> ?art_crop_uri:string
     -> ?type_line:string
     -> ?mana_cost:string
     -> ?oracle_text:string
@@ -99,6 +110,14 @@ module Card_ref : sig
     -> ?image_uri:string
     -> unit
     -> t
+end
+
+module Card_catalog_entry : sig
+  type t =
+    { card_id : int
+    ; card : Card_ref.t
+    }
+  [@@deriving sexp, compare, equal, yojson]
 end
 
 module Zone : sig
@@ -218,6 +237,9 @@ module Table_object : sig
     ; attached_to : int option
     ; note : string
     ; position : Position.t
+    ; z_index : int
+    ; hand_index : int option
+    ; stack_count : int
     ; is_commander : bool
     ; revealed_to_all : bool
     ; revealed_to_seats : Seat.t list
@@ -332,6 +354,73 @@ module Log_entry : sig
   val for_viewer : t -> Viewer.t -> Visible_log_entry.t
 end
 
+module Table_event : sig
+  type t =
+    | Moved of
+        { object_id : int option
+        ; old_object_id : int option
+        ; from_zone : Zone.t
+        ; to_zone : Zone.t
+        ; seat : Seat.t
+        }
+    | Tapped of
+        { object_id : int
+        ; tapped : bool
+        ; seat : Seat.t
+        }
+    | Life_changed of
+        { seat : Seat.t
+        ; delta : int
+        ; new_life : int
+        }
+    | Spell_cast of
+        { stack_item_id : int
+        ; object_id : int option
+        ; seat : Seat.t
+        ; label : string
+        ; targets : Target.t list
+        }
+    | Stack_resolved of
+        { stack_item_id : int
+        ; label : string
+        }
+    | Stack_countered of
+        { stack_item_id : int
+        ; label : string
+        }
+    | Turn_changed of
+        { turn_number : int
+        ; active_player : Seat.t
+        ; step : Step.t
+        }
+    | Priority_changed of { priority : Seat.t option }
+    | Token_created of
+        { object_ids : int list
+        ; seat : Seat.t
+        ; name : string
+        ; count : int
+        }
+    | Counter_changed of
+        { object_id : int
+        ; counter : string
+        ; delta : int
+        ; new_value : int
+        }
+    | Attackers_declared of
+        { seat : Seat.t
+        ; attacker_ids : int list
+        ; target_seat : Seat.t
+        }
+    | Arrow_added of { arrow : Arrow.t }
+    | Chat_posted of
+        { seat : Seat.t
+        ; message : string
+        }
+  [@@deriving sexp, compare, equal, yojson]
+
+  val for_viewer : t -> Viewer.t -> t
+end
+
 module Command : sig
   type t =
     | Load_deck of
@@ -357,6 +446,17 @@ module Command : sig
     | Move_position of
         { object_id : int
         ; position : Position.t
+        }
+    | Move_positions of { moves : (int * Position.t) list }
+    | Bring_to_front of { object_id : int }
+    | Reorder_hand of { order : int list }
+    | Set_stack_count of
+        { object_id : int
+        ; count : int
+        }
+    | Declare_attackers of
+        { attacker_ids : int list
+        ; target_seat : Seat.t
         }
     | Draw of
         { seat : Seat.t

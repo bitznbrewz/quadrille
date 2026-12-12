@@ -27,8 +27,21 @@ type t =
   ; next_object_id : int
   ; next_stack_item_id : int
   ; next_log_id : int
+  ; next_z_index : int [@yojson.default 1]
   }
 [@@deriving sexp, compare, equal, yojson]
+
+let sanitize_player_name ~seat raw =
+  let cleaned =
+    String.filter raw ~f:(fun c ->
+      let code = Char.to_int c in
+      code >= 32 && code <> 127)
+    |> String.strip
+  in
+  if String.is_empty cleaned
+  then Seat.to_string seat
+  else String.prefix cleaned 32
+;;
 
 let create_empty ~seed =
   { rng = Rng.create ~seed
@@ -46,6 +59,7 @@ let create_empty ~seed =
   ; next_object_id = 1
   ; next_stack_item_id = 1
   ; next_log_id = 1
+  ; next_z_index = 1
   }
 ;;
 
@@ -55,10 +69,7 @@ let add_player t ~name =
   then Or_error.errorf "Table is full (maximum %d seats)" Seat.max_seats
   else (
     let seat = count in
-    let clean_name =
-      let s = String.strip name in
-      if String.is_empty s then Seat.to_string seat else s
-    in
+    let clean_name = sanitize_player_name ~seat name in
     let player = Player.create ~seat ~name:clean_name in
     let priority = if count = 0 then Some 0 else t.priority in
     Ok ({ t with players = t.players @ [ player ]; priority }, seat))
@@ -87,10 +98,7 @@ let rename_player t ~seat ~name =
   if seat < 0 || seat >= List.length t.players
   then Or_error.errorf "Invalid seat %d" seat
   else (
-    let clean_name =
-      let s = String.strip name in
-      if String.is_empty s then Seat.to_string seat else s
-    in
+    let clean_name = sanitize_player_name ~seat name in
     let players =
       List.map t.players ~f:(fun p ->
         if p.seat = seat then { p with name = clean_name } else p)
@@ -127,6 +135,8 @@ let alloc_stack_item_id t =
   t.next_stack_item_id, { t with next_stack_item_id = t.next_stack_item_id + 1 }
 ;;
 
+let alloc_z_index t = t.next_z_index, { t with next_z_index = t.next_z_index + 1 }
+
 let add_log
   t
   ?actor
@@ -153,13 +163,15 @@ let default_battlefield_position t ~seat ~(card : Card_ref.t) =
     List.filter existing ~f:(fun o -> Bool.equal o.card.is_land card.is_land)
   in
   let idx = List.length same_row in
-  let cols = 8 in
+  let cols = 9 in
   let col = idx mod cols in
   let row_offset = idx / cols in
-  let base_y = if card.is_land then 66.0 else 14.0 in
-  let step_y = if card.is_land then 14.0 else 24.0 in
-  let x = Float.min 88.0 (6.0 +. (Float.of_int col *. 11.5)) in
-  let y = Float.min 86.0 (base_y +. (Float.of_int row_offset *. step_y)) in
+  let x = Float.min Position.max_x (0.25 +. (Float.of_int col *. 1.25)) in
+  let y =
+    if card.is_land
+    then Float.min 3.15 (2.15 +. (Float.of_int row_offset *. 0.50))
+    else Float.min 1.65 (0.25 +. (Float.of_int row_offset *. 0.70))
+  in
   { Position.x; y }
 ;;
 
@@ -210,6 +222,14 @@ let remove_stack_item_for_card t obj_id =
 let replace_zone_objects t zone new_zone_objs =
   let others = List.filter t.objects ~f:(fun o -> not (Zone.equal o.zone zone)) in
   { t with objects = others @ new_zone_objs }
+;;
+
+let reindex_hand t seat =
+  let hand = objects_in_zone t (Zone.Hand seat) in
+  let indexed =
+    List.mapi hand ~f:(fun idx (o : Table_object.t) -> { o with hand_index = Some idx })
+  in
+  replace_zone_objects t (Zone.Hand seat) indexed
 ;;
 
 let insert_at list ~index item =
@@ -323,7 +343,7 @@ let move_object_internal t (obj : Table_object.t) ~(dest : Zone_destination.t) ~
     match dest with
     | Zone_destination.Battlefield { seat; position = Some pos } ->
       ignore seat;
-      pos
+      Position.clamp pos
     | Zone_destination.Battlefield { seat; position = None } ->
       if Zone.equal old_zone new_zone
       then obj.position
@@ -331,6 +351,11 @@ let move_object_internal t (obj : Table_object.t) ~(dest : Zone_destination.t) ~
     | _ -> Position.origin
   in
   let reset_for_zone_change = not (Zone.equal old_zone new_zone) in
+  let new_z_index, t =
+    match new_zone with
+    | Zone.Battlefield _ -> alloc_z_index t
+    | _ -> 0, t
+  in
   let moved : Table_object.t =
     { obj with
       id = new_id
@@ -344,6 +369,9 @@ let move_object_internal t (obj : Table_object.t) ~(dest : Zone_destination.t) ~
     ; counters = if reset_for_zone_change then Counter_map.empty else obj.counters
     ; attached_to = if reset_for_zone_change then None else obj.attached_to
     ; position = new_position
+    ; z_index = new_z_index
+    ; hand_index = None
+    ; stack_count = if reset_for_zone_change then 1 else obj.stack_count
     ; revealed_to_all = if reset_for_zone_change then false else obj.revealed_to_all
     ; revealed_to_seats = if reset_for_zone_change then [] else obj.revealed_to_seats
     }
@@ -363,6 +391,21 @@ let move_object_internal t (obj : Table_object.t) ~(dest : Zone_destination.t) ~
     | Zone_destination.Stack -> existing_in_dest @ [ moved ]
   in
   let t = replace_zone_objects t new_zone updated_dest in
+  let t =
+    match old_zone with
+    | Zone.Hand s -> reindex_hand t s
+    | _ -> t
+  in
+  let t =
+    match new_zone with
+    | Zone.Hand s -> reindex_hand t s
+    | _ -> t
+  in
+  let moved =
+    match find_object t moved.id with
+    | Some m -> m
+    | None -> moved
+  in
   t, moved
 ;;
 
@@ -378,6 +421,16 @@ let draw_cards_internal t ~seat ~count ~reason_prefix =
       acc', moved :: drawn)
   in
   let drawn_objs = List.rev drawn_objs in
+  let events =
+    List.map drawn_objs ~f:(fun o ->
+      Table_event.Moved
+        { object_id = Some o.id
+        ; old_object_id = None
+        ; from_zone = Zone.Library seat
+        ; to_zone = Zone.Hand seat
+        ; seat
+        })
+  in
   if actual = 0
   then (
     let t, log =
@@ -387,7 +440,7 @@ let draw_cards_internal t ~seat ~count ~reason_prefix =
         ~kind:Log_kind.Action
         (sprintf "%s%s tries to draw, but library is empty." reason_prefix (player_name t seat))
     in
-    t, [ log ])
+    t, [ log ], [])
   else (
     let card_word = if actual = 1 then "a card" else sprintf "%d cards" actual in
     let names =
@@ -408,7 +461,7 @@ let draw_cards_internal t ~seat ~count ~reason_prefix =
         ~revealed_hidden_info_to:[ seat ]
         public_text
     in
-    t, [ log ])
+    t, [ log ], events)
 ;;
 
 let shuffle_library_internal t ~seat =
@@ -427,18 +480,18 @@ let shuffle_library_internal t ~seat =
 ;;
 
 let untap_all_for_seat t ~seat ~respect_does_not_untap =
-  let count = ref 0 in
+  let untapped_ids = ref [] in
   let objects =
     List.map t.objects ~f:(fun o ->
       if Zone.equal o.zone (Zone.Battlefield seat)
          && o.tapped
          && ((not respect_does_not_untap) || not o.does_not_untap)
       then (
-        incr count;
+        untapped_ids := o.id :: !untapped_ids;
         { o with tapped = false })
       else o)
   in
-  { t with objects }, !count
+  { t with objects }, List.rev !untapped_ids
 ;;
 
 let should_auto_pass (p : Player.t) =
@@ -451,8 +504,12 @@ let should_auto_pass (p : Player.t) =
 
 let max_auto_steps = 24
 
-let rec enter_step ~auto_depth t step logs =
+let rec enter_step ~auto_depth t step logs events =
   let t = { t with step; passed_seats = [] } in
+  let turn_ev =
+    Table_event.Turn_changed
+      { turn_number = t.turn_number; active_player = t.active_player; step }
+  in
   match step with
   | Step.Untap ->
     (* Reset active player's Until_my_next_turn auto-pass on entering their new turn *)
@@ -462,7 +519,14 @@ let rec enter_step ~auto_depth t step logs =
         then { p with auto_pass = Auto_pass.Off }
         else p)
     in
-    let t, untapped = untap_all_for_seat t ~seat:t.active_player ~respect_does_not_untap:true in
+    let t, untapped_ids =
+      untap_all_for_seat t ~seat:t.active_player ~respect_does_not_untap:true
+    in
+    let untapped = List.length untapped_ids in
+    let tap_evs =
+      List.map untapped_ids ~f:(fun oid ->
+        Table_event.Tapped { object_id = oid; tapped = false; seat = t.active_player })
+    in
     let t, log =
       add_log
         t
@@ -475,7 +539,12 @@ let rec enter_step ~auto_depth t step logs =
            (if untapped = 1 then "" else "s"))
     in
     (* Untap has no priority; immediately advance to Upkeep *)
-    enter_step ~auto_depth:(auto_depth + 1) t Step.Upkeep (logs @ [ log ])
+    enter_step
+      ~auto_depth:(auto_depth + 1)
+      t
+      Step.Upkeep
+      (logs @ [ log ])
+      (events @ (turn_ev :: tap_evs))
   | Step.Draw ->
     let t, step_log =
       add_log
@@ -483,11 +552,16 @@ let rec enter_step ~auto_depth t step logs =
         ~kind:Log_kind.Turn
         (sprintf "Step: Draw (%s)." (player_name t t.active_player))
     in
-    let t, draw_logs =
+    let t, draw_logs, draw_events =
       draw_cards_internal t ~seat:t.active_player ~count:1 ~reason_prefix:"Draw step: "
     in
     let t = { t with priority = Some t.active_player; passed_seats = [] } in
-    run_auto_pass ~auto_depth t (logs @ [ step_log ] @ draw_logs)
+    let prio_ev = Table_event.Priority_changed { priority = t.priority } in
+    run_auto_pass
+      ~auto_depth
+      t
+      (logs @ [ step_log ] @ draw_logs)
+      (events @ [ turn_ev ] @ draw_events @ [ prio_ev ])
   | Step.Cleanup ->
     (* Clear battlefield arrows and reset Until_end_of_turn auto-pass *)
     let t =
@@ -518,7 +592,12 @@ let rec enter_step ~auto_depth t step logs =
         ~kind:Log_kind.Turn
         (sprintf "Cleanup complete. Passing turn to %s." (player_name t next_active))
     in
-    enter_step ~auto_depth:(auto_depth + 1) t Step.Untap (logs @ [ log ])
+    enter_step
+      ~auto_depth:(auto_depth + 1)
+      t
+      Step.Untap
+      (logs @ [ log ])
+      (events @ [ turn_ev ])
   | _ ->
     (* Clear battlefield combat arrows when entering Second_main *)
     let t =
@@ -543,25 +622,38 @@ let rec enter_step ~auto_depth t step logs =
            (player_name t t.active_player))
     in
     let t = { t with priority = Some t.active_player; passed_seats = [] } in
-    run_auto_pass ~auto_depth t (logs @ [ step_log ])
+    let prio_ev = Table_event.Priority_changed { priority = t.priority } in
+    run_auto_pass
+      ~auto_depth
+      t
+      (logs @ [ step_log ])
+      (events @ [ turn_ev; prio_ev ])
 
-and resolve_top_stack_internal ~auto_depth t logs =
+and resolve_top_stack_internal ~auto_depth t logs events =
   match t.stack with
-  | [] -> t, logs
+  | [] -> t, logs, events
   | top :: rest ->
     let t = { t with stack = rest } in
     let t = remove_arrows_for_stack_item t top.id in
-    let t, res_log =
+    let t, res_log, res_events =
       match top.kind with
       | Stack_item_kind.Placeholder { label; _ } ->
-        add_log
-          t
-          ~kind:Log_kind.Action
-          (sprintf "Stack: '%s' resolves." label)
+        let t, log =
+          add_log
+            t
+            ~kind:Log_kind.Action
+            (sprintf "Stack: '%s' resolves." label)
+        in
+        t, log, [ Table_event.Stack_resolved { stack_item_id = top.id; label } ]
       | Stack_item_kind.Card obj_id ->
         (match find_object t obj_id with
          | None ->
-           add_log t ~kind:Log_kind.Action "Stack item resolves (card already moved)."
+           let t, log =
+             add_log t ~kind:Log_kind.Action "Stack item resolves (card already moved)."
+           in
+           ( t
+           , log
+           , [ Table_event.Stack_resolved { stack_item_id = top.id; label = "spell" } ] )
          | Some obj ->
            let dest, dest_desc =
              if obj.card.is_permanent
@@ -576,17 +668,35 @@ and resolve_top_stack_internal ~auto_depth t logs =
            let label =
              if moved.face_down then "a face-down spell" else moved.card.name
            in
-           add_log
-             t
-             ~kind:Log_kind.Action
-             (sprintf "Stack: %s resolves to %s." label dest_desc))
+           let t, log =
+             add_log
+               t
+               ~kind:Log_kind.Action
+               (sprintf "Stack: %s resolves to %s." label dest_desc)
+           in
+           let move_ev =
+             Table_event.Moved
+               { object_id = Some moved.id
+               ; old_object_id = Some obj.id
+               ; from_zone = obj.zone
+               ; to_zone = moved.zone
+               ; seat = top.controller
+               }
+           in
+           let res_ev = Table_event.Stack_resolved { stack_item_id = top.id; label } in
+           t, log, [ move_ev; res_ev ])
     in
     let t = { t with priority = Some t.active_player; passed_seats = [] } in
-    run_auto_pass ~auto_depth:(auto_depth + 1) t (logs @ [ res_log ])
+    let prio_ev = Table_event.Priority_changed { priority = t.priority } in
+    run_auto_pass
+      ~auto_depth:(auto_depth + 1)
+      t
+      (logs @ [ res_log ])
+      (events @ res_events @ [ prio_ev ])
 
-and pass_priority_internal ~auto_depth t ~seat ~is_auto logs =
+and pass_priority_internal ~auto_depth t ~seat ~is_auto logs events =
   if player_count t = 0
-  then t, logs
+  then t, logs, events
   else (
     let passed_seats =
       if List.mem t.passed_seats seat ~equal:Int.equal
@@ -618,13 +728,14 @@ and pass_priority_internal ~auto_depth t ~seat ~is_auto logs =
     match next_unpassed with
     | Some next_seat ->
       let t = { t with priority = Some next_seat } in
-      run_auto_pass ~auto_depth t logs
+      let prio_ev = Table_event.Priority_changed { priority = t.priority } in
+      run_auto_pass ~auto_depth t logs (events @ [ prio_ev ])
     | None ->
       ignore all_seats;
       if not (List.is_empty t.stack)
       then (
         let t = clear_reopen t in
-        resolve_top_stack_internal ~auto_depth t logs)
+        resolve_top_stack_internal ~auto_depth t logs events)
       else (
         let reopen =
           Some
@@ -644,19 +755,19 @@ and pass_priority_internal ~auto_depth t ~seat ~is_auto logs =
             ; reopen_snapshot = None
             }
         in
-        enter_step ~auto_depth:(auto_depth + 1) t next_step logs))
+        enter_step ~auto_depth:(auto_depth + 1) t next_step logs events))
 
-and run_auto_pass ~auto_depth t logs =
+and run_auto_pass ~auto_depth t logs events =
   if auto_depth >= max_auto_steps
-  then t, logs
+  then t, logs, events
   else (
     match t.priority with
-    | None -> t, logs
+    | None -> t, logs, events
     | Some seat ->
       (match find_player t seat with
        | Some p when should_auto_pass p ->
-         pass_priority_internal ~auto_depth t ~seat ~is_auto:true logs
-       | _ -> t, logs))
+         pass_priority_internal ~auto_depth t ~seat ~is_auto:true logs events
+       | _ -> t, logs, events))
 ;;
 
 let check_actor t actor =
@@ -691,7 +802,39 @@ let check_public_zone ~actor (obj : Table_object.t) =
   | _ -> Ok ()
 ;;
 
-let apply t ~actor (cmd : Command.t) =
+let has_vigilance (obj : Table_object.t) =
+  if obj.face_down
+  then false
+  else (
+    let oracle =
+      match List.nth obj.card.faces obj.active_face with
+      | Some f -> f.oracle_text
+      | None -> obj.card.oracle_text
+    in
+    String.is_substring (String.lowercase oracle) ~substring:"vigilance")
+;;
+
+let check_target_not_hidden t (target : Target.t) =
+  match target with
+  | Target.Player _ -> Ok ()
+  | Target.Object oid ->
+    (match find_object t oid with
+     | Some obj when Zone.is_hidden obj.zone ->
+       Or_error.error_string "Cannot target a card in a hidden zone"
+     | _ -> Ok ())
+;;
+
+let check_arrow_source_not_hidden t (source : Arrow_source.t) =
+  match source with
+  | Arrow_source.Stack_item _ -> Ok ()
+  | Arrow_source.Object oid ->
+    (match find_object t oid with
+     | Some obj when Zone.is_hidden obj.zone ->
+       Or_error.error_string "Cannot source an arrow from a card in a hidden zone"
+     | _ -> Ok ())
+;;
+
+let apply_with_events t ~actor (cmd : Command.t) =
   let open Result.Let_syntax in
   let%bind () = check_actor t actor in
   match cmd with
@@ -732,6 +875,9 @@ let apply t ~actor (cmd : Command.t) =
         ; attached_to = None
         ; note = ""
         ; position = Position.origin
+        ; z_index = 0
+        ; hand_index = None
+        ; stack_count = 1
         ; is_commander
         ; revealed_to_all = false
         ; revealed_to_seats = []
@@ -769,11 +915,11 @@ let apply t ~actor (cmd : Command.t) =
     if shuffle_and_draw_opening
     then (
       let t = shuffle_library_internal t ~seat:actor in
-      let t, draw_logs =
+      let t, draw_logs, draw_events =
         draw_cards_internal t ~seat:actor ~count:7 ~reason_prefix:"Opening hand: "
       in
-      Ok (t, load_log :: draw_logs))
-    else Ok (t, [ load_log ])
+      Ok (t, load_log :: draw_logs, draw_events))
+    else Ok (t, [ load_log ], [])
   | Command.Move_object { object_id; destination; face_down } ->
     let t = clear_reopen t in
     let%bind obj =
@@ -809,7 +955,16 @@ let apply t ~actor (cmd : Command.t) =
     let was_hidden = Zone.is_hidden obj.zone || obj.face_down in
     let t, moved = move_object_internal t obj ~dest:destination ~face_down in
     let is_now_hidden = Zone.is_hidden moved.zone || moved.face_down in
-    let t =
+    let move_ev =
+      Table_event.Moved
+        { object_id = Some moved.id
+        ; old_object_id = Some obj.id
+        ; from_zone = obj.zone
+        ; to_zone = moved.zone
+        ; seat = actor
+        }
+    in
+    let t, stack_events =
       if Zone.equal dest_zone Zone.Stack
       then (
         let sid, t = alloc_stack_item_id t in
@@ -821,12 +976,27 @@ let apply t ~actor (cmd : Command.t) =
           }
         in
         let t = stop_opponent_autopass t ~actor in
-        { t with
-          stack = item :: t.stack
-        ; priority = Some actor
-        ; passed_seats = []
-        })
-      else t
+        let t =
+          { t with
+            stack = item :: t.stack
+          ; priority = Some actor
+          ; passed_seats = []
+          }
+        in
+        let label =
+          if moved.face_down then "Face-down spell" else moved.card.name
+        in
+        ( t
+        , [ Table_event.Spell_cast
+              { stack_item_id = sid
+              ; object_id = Some moved.id
+              ; seat = actor
+              ; label
+              ; targets = []
+              }
+          ; Table_event.Priority_changed { priority = Some actor }
+          ] ))
+      else t, []
     in
     let dest_label =
       match destination with
@@ -881,7 +1051,7 @@ let apply t ~actor (cmd : Command.t) =
         List.map recipients ~f:(fun s -> s, priv))
     in
     let t, log = add_log t ~actor ~kind:Log_kind.Action ~private_texts public_text in
-    Ok (t, [ log ])
+    Ok (t, [ log ], move_ev :: stack_events)
   | Command.Move_from_library { seat; index; destination; face_down } ->
     let t = clear_reopen t in
     let%bind () = check_seat t seat in
@@ -948,7 +1118,16 @@ let apply t ~actor (cmd : Command.t) =
         ~revealed_hidden_info_to:[ actor ]
         public_text
     in
-    Ok (t, [ log ])
+    let move_ev =
+      Table_event.Moved
+        { object_id = Some moved.id
+        ; old_object_id = None
+        ; from_zone = Zone.Library seat
+        ; to_zone = moved.zone
+        ; seat = actor
+        }
+    in
+    Ok (t, [ log ], [ move_ev ])
   | Command.Reorder_library_top { seat; new_order } ->
     let t = clear_reopen t in
     let%bind () = check_seat t seat in
@@ -980,7 +1159,7 @@ let apply t ~actor (cmd : Command.t) =
             ~revealed_hidden_info_to:[ actor ]
             (sprintf "%s reorders the top %d cards of their library." (player_name t actor) k)
         in
-        Ok (t, [ log ])))
+        Ok (t, [ log ], [])))
   | Command.Move_position { object_id; position } ->
     let%bind obj =
       match find_object t object_id with
@@ -988,16 +1167,169 @@ let apply t ~actor (cmd : Command.t) =
       | None -> Or_error.errorf "Object %d not found" object_id
     in
     let%bind () = check_public_zone ~actor obj in
-    let position =
-      { Position.x = Float.clamp_exn position.x ~min:0.0 ~max:96.0
-      ; y = Float.clamp_exn position.y ~min:0.0 ~max:94.0
-      }
+    let position = Position.clamp position in
+    let z_index, t = alloc_z_index t in
+    let objects =
+      List.map t.objects ~f:(fun o ->
+        if o.id = object_id then { o with position; z_index } else o)
+    in
+    Ok ({ t with objects }, [], [])
+  | Command.Move_positions { moves } ->
+    if List.is_empty moves
+    then Ok (t, [], [])
+    else (
+      let%bind () =
+        List.fold_result moves ~init:() ~f:(fun () (oid, _pos) ->
+          match find_object t oid with
+          | None -> Or_error.errorf "Object %d not found" oid
+          | Some obj -> check_public_zone ~actor obj)
+      in
+      let t, updates =
+        List.fold moves ~init:(t, Int.Map.empty) ~f:(fun (acc, map) (oid, pos) ->
+          let z, acc' = alloc_z_index acc in
+          acc', Map.set map ~key:oid ~data:(Position.clamp pos, z))
+      in
+      let objects =
+        List.map t.objects ~f:(fun o ->
+          match Map.find updates o.id with
+          | Some (position, z_index) -> { o with position; z_index }
+          | None -> o)
+      in
+      Ok ({ t with objects }, [], []))
+  | Command.Bring_to_front { object_id } ->
+    let%bind obj =
+      match find_object t object_id with
+      | Some o -> Ok o
+      | None -> Or_error.errorf "Object %d not found" object_id
+    in
+    let%bind () = check_public_zone ~actor obj in
+    let z_index, t = alloc_z_index t in
+    let objects =
+      List.map t.objects ~f:(fun o ->
+        if o.id = object_id then { o with z_index } else o)
+    in
+    Ok ({ t with objects }, [], [])
+  | Command.Reorder_hand { order } ->
+    let hand = objects_in_zone t (Zone.Hand actor) in
+    let by_id =
+      List.map hand ~f:(fun o -> o.id, o) |> Int.Map.of_alist_exn
+    in
+    let%bind deduped_order =
+      List.fold_result order ~init:([], Int.Set.empty) ~f:(fun (acc, seen) oid ->
+        if not (Map.mem by_id oid)
+        then Or_error.errorf "Object %d is not in your hand" oid
+        else if Set.mem seen oid
+        then Ok (acc, seen)
+        else Ok (oid :: acc, Set.add seen oid))
+      >>| fun (rev_ids, _) -> List.rev rev_ids
+    in
+    let specified_set = Int.Set.of_list deduped_order in
+    let specified_objs = List.map deduped_order ~f:(Map.find_exn by_id) in
+    let remaining_objs =
+      List.filter hand ~f:(fun o -> not (Set.mem specified_set o.id))
+    in
+    let reordered = specified_objs @ remaining_objs in
+    let t = replace_zone_objects t (Zone.Hand actor) reordered in
+    let t = reindex_hand t actor in
+    Ok (t, [], [])
+  | Command.Set_stack_count { object_id; count } ->
+    let t = clear_reopen t in
+    let%bind obj =
+      match find_object t object_id with
+      | Some o -> Ok o
+      | None -> Or_error.errorf "Object %d not found" object_id
+    in
+    let%bind () = check_public_zone ~actor obj in
+    let%bind () =
+      if count < 1 || count > 9999
+      then Or_error.error_string "Stack count must be between 1 and 9999"
+      else Ok ()
     in
     let objects =
       List.map t.objects ~f:(fun o ->
-        if o.id = object_id then { o with position } else o)
+        if o.id = object_id then { o with stack_count = count } else o)
     in
-    Ok ({ t with objects }, [])
+    let t, log =
+      add_log
+        { t with objects }
+        ~actor
+        ~kind:Log_kind.Action
+        (sprintf
+           "%s sets %s%s stack count to %d."
+           (player_name t actor)
+           (public_object_label obj)
+           (owner_prefix t ~actor ~subject_seat:obj.controller)
+           count)
+    in
+    Ok (t, [ log ], [])
+  | Command.Declare_attackers { attacker_ids; target_seat } ->
+    let t = clear_reopen t in
+    let%bind () = check_seat t target_seat in
+    let unique_ids =
+      List.fold attacker_ids ~init:([], Int.Set.empty) ~f:(fun (acc, seen) oid ->
+        if Set.mem seen oid then acc, seen else oid :: acc, Set.add seen oid)
+      |> fst
+      |> List.rev
+    in
+    let%bind () =
+      if List.is_empty unique_ids
+      then Or_error.error_string "Must declare at least one attacker"
+      else Ok ()
+    in
+    let%bind attackers =
+      List.fold_result unique_ids ~init:[] ~f:(fun acc oid ->
+        match find_object t oid with
+        | None -> Or_error.errorf "Object %d not found" oid
+        | Some obj ->
+          (match obj.zone with
+           | Zone.Battlefield _ -> Ok (acc @ [ obj ])
+           | _ -> Or_error.errorf "Object %d must be on the battlefield to attack" oid))
+    in
+    let to_tap_set =
+      List.filter_map attackers ~f:(fun obj ->
+        if (not obj.tapped) && not (has_vigilance obj) then Some obj.id else None)
+      |> Int.Set.of_list
+    in
+    let objects =
+      List.map t.objects ~f:(fun o ->
+        if Set.mem to_tap_set o.id then { o with tapped = true } else o)
+    in
+    let tap_events =
+      List.filter_map attackers ~f:(fun obj ->
+        if Set.mem to_tap_set obj.id
+        then Some (Table_event.Tapped { object_id = obj.id; tapped = true; seat = actor })
+        else None)
+    in
+    let new_arrows =
+      List.map unique_ids ~f:(fun oid ->
+        { Arrow.source = Arrow_source.Object oid; target = Target.Player target_seat })
+    in
+    let arrows, added_arrow_events =
+      List.fold new_arrows ~init:(t.arrows, []) ~f:(fun (acc_arrows, acc_evs) arrow ->
+        if List.mem acc_arrows arrow ~equal:Arrow.equal
+        then acc_arrows, acc_evs
+        else acc_arrows @ [ arrow ], acc_evs @ [ Table_event.Arrow_added { arrow } ])
+    in
+    let t = { t with objects; arrows } in
+    let attacker_names =
+      List.map attackers ~f:public_object_label |> String.concat ~sep:", "
+    in
+    let t, log =
+      add_log
+        t
+        ~actor
+        ~kind:Log_kind.Action
+        (sprintf
+           "%s declares attackers at %s: %s."
+           (player_name t actor)
+           (player_name t target_seat)
+           attacker_names)
+    in
+    let atk_event =
+      Table_event.Attackers_declared
+        { seat = actor; attacker_ids = unique_ids; target_seat }
+    in
+    Ok (t, [ log ], tap_events @ added_arrow_events @ [ atk_event ])
   | Command.Draw { seat; count } ->
     let t = clear_reopen t in
     let%bind () = check_seat t seat in
@@ -1009,8 +1341,8 @@ let apply t ~actor (cmd : Command.t) =
     if count <= 0
     then Or_error.error_string "Draw count must be positive"
     else (
-      let t, logs = draw_cards_internal t ~seat ~count ~reason_prefix:"" in
-      Ok (t, logs))
+      let t, logs, events = draw_cards_internal t ~seat ~count ~reason_prefix:"" in
+      Ok (t, logs, events))
   | Command.Shuffle { seat } ->
     let t = clear_reopen t in
     let%bind () = check_seat t seat in
@@ -1021,7 +1353,7 @@ let apply t ~actor (cmd : Command.t) =
       else sprintf "%s shuffles %s's library." (player_name t actor) (player_name t seat)
     in
     let t, log = add_log t ~actor ~kind:Log_kind.Action text in
-    Ok (t, [ log ])
+    Ok (t, [ log ], [])
   | Command.Mill { seat; count } ->
     let t = clear_reopen t in
     let%bind () = check_seat t seat in
@@ -1031,8 +1363,8 @@ let apply t ~actor (cmd : Command.t) =
       let lib = objects_in_zone t (Zone.Library seat) in
       let actual = Int.min count (List.length lib) in
       let to_mill = List.take lib actual in
-      let t, milled_names =
-        List.fold to_mill ~init:(t, []) ~f:(fun (acc, names) obj ->
+      let t, milled_names, mill_events =
+        List.fold to_mill ~init:(t, [], []) ~f:(fun (acc, names, evs) obj ->
           let acc', moved =
             move_object_internal
               acc
@@ -1040,7 +1372,16 @@ let apply t ~actor (cmd : Command.t) =
               ~dest:(Zone_destination.Graveyard seat)
               ~face_down:None
           in
-          acc', names @ [ moved.card.name ])
+          let ev =
+            Table_event.Moved
+              { object_id = Some moved.id
+              ; old_object_id = None
+              ; from_zone = Zone.Library seat
+              ; to_zone = Zone.Graveyard seat
+              ; seat = actor
+              }
+          in
+          acc', names @ [ moved.card.name ], evs @ [ ev ])
       in
       let target_desc =
         if seat = actor then "their" else sprintf "%s's" (player_name t seat)
@@ -1057,7 +1398,7 @@ let apply t ~actor (cmd : Command.t) =
             (String.concat ~sep:", " milled_names)
       in
       let t, log = add_log t ~actor ~kind:Log_kind.Action text in
-      Ok (t, [ log ]))
+      Ok (t, [ log ], mill_events))
   | Command.Look_top_library { count } ->
     let t = clear_reopen t in
     if count <= 0
@@ -1099,7 +1440,7 @@ let apply t ~actor (cmd : Command.t) =
           ~revealed_hidden_info_to:[ actor ]
           public_text
       in
-      Ok (t, [ log ]))
+      Ok (t, [ log ], []))
   | Command.Search_library ->
     let t = clear_reopen t in
     let t = close_library_view_for t actor in
@@ -1117,7 +1458,7 @@ let apply t ~actor (cmd : Command.t) =
         ~revealed_hidden_info_to:[ actor ]
         (sprintf "%s searches their library." (player_name t actor))
     in
-    Ok (t, [ log ])
+    Ok (t, [ log ], [])
   | Command.Close_library_view ->
     let t = close_library_view_for t actor in
     let t, log =
@@ -1127,7 +1468,7 @@ let apply t ~actor (cmd : Command.t) =
         ~kind:Log_kind.Action
         (sprintf "%s finishes looking at their library." (player_name t actor))
     in
-    Ok (t, [ log ])
+    Ok (t, [ log ], [])
   | Command.Reveal_objects { object_ids; audience } ->
     let t = clear_reopen t in
     if List.is_empty object_ids
@@ -1197,7 +1538,7 @@ let apply t ~actor (cmd : Command.t) =
             ~revealed_hidden_info_to:recipients
             public_text
       in
-      Ok (t, [ log ]))
+      Ok (t, [ log ], []))
   | Command.Reveal_hand { audience } ->
     let hand_ids =
       objects_in_zone t (Zone.Hand actor) |> List.map ~f:(fun o -> o.id)
@@ -1211,7 +1552,7 @@ let apply t ~actor (cmd : Command.t) =
           ~kind:Log_kind.Action
           (sprintf "%s reveals an empty hand." (player_name t actor))
       in
-      Ok (t, [ log ]))
+      Ok (t, [ log ], []))
     else (
       let t = clear_reopen t in
       let hand_objs = objects_in_zone t (Zone.Hand actor) in
@@ -1270,7 +1611,7 @@ let apply t ~actor (cmd : Command.t) =
             ~revealed_hidden_info_to:recipients
             public_text
       in
-      Ok (t, [ log ]))
+      Ok (t, [ log ], []))
   | Command.Hide_reveal { object_id } ->
     let%bind obj =
       match find_object t object_id with
@@ -1295,7 +1636,7 @@ let apply t ~actor (cmd : Command.t) =
         ~kind:Log_kind.Action
         (sprintf "%s hides a previously revealed card." (player_name t actor))
     in
-    Ok (t, [ log ])
+    Ok (t, [ log ], [])
   | Command.Tap { object_id } ->
     let t = clear_reopen t in
     let%bind obj =
@@ -1318,7 +1659,7 @@ let apply t ~actor (cmd : Command.t) =
            (public_object_label obj)
            (owner_prefix t ~actor ~subject_seat:obj.controller))
     in
-    Ok (t, [ log ])
+    Ok (t, [ log ], [ Table_event.Tapped { object_id; tapped = true; seat = actor } ])
   | Command.Untap { object_id } ->
     let t = clear_reopen t in
     let%bind obj =
@@ -1341,11 +1682,12 @@ let apply t ~actor (cmd : Command.t) =
            (public_object_label obj)
            (owner_prefix t ~actor ~subject_seat:obj.controller))
     in
-    Ok (t, [ log ])
+    Ok (t, [ log ], [ Table_event.Tapped { object_id; tapped = false; seat = actor } ])
   | Command.Untap_all { seat } ->
     let t = clear_reopen t in
     let%bind () = check_seat t seat in
-    let t, count = untap_all_for_seat t ~seat ~respect_does_not_untap:true in
+    let t, untapped_ids = untap_all_for_seat t ~seat ~respect_does_not_untap:true in
+    let count = List.length untapped_ids in
     let target =
       if seat = actor then "their" else sprintf "%s's" (player_name t seat)
     in
@@ -1360,7 +1702,11 @@ let apply t ~actor (cmd : Command.t) =
            target
            count)
     in
-    Ok (t, [ log ])
+    let events =
+      List.map untapped_ids ~f:(fun oid ->
+        Table_event.Tapped { object_id = oid; tapped = false; seat = actor })
+    in
+    Ok (t, [ log ], events)
   | Command.Set_does_not_untap { object_id; does_not_untap } ->
     let%bind obj =
       match find_object t object_id with
@@ -1384,7 +1730,7 @@ let apply t ~actor (cmd : Command.t) =
            (owner_prefix t ~actor ~subject_seat:obj.controller)
            (if does_not_untap then "not untap automatically" else "untap normally"))
     in
-    Ok (t, [ log ])
+    Ok (t, [ log ], [])
   | Command.Set_object_counter { object_id; counter; value } ->
     let t = clear_reopen t in
     let%bind obj =
@@ -1393,7 +1739,9 @@ let apply t ~actor (cmd : Command.t) =
       | None -> Or_error.errorf "Object %d not found" object_id
     in
     let%bind () = check_public_zone ~actor obj in
+    let old_val = Counter_map.get obj.counters counter in
     let new_counters = Counter_map.set obj.counters ~key:counter ~data:value in
+    let new_val = Counter_map.get new_counters counter in
     let objects =
       List.map t.objects ~f:(fun o ->
         if o.id = object_id then { o with counters = new_counters } else o)
@@ -1409,9 +1757,13 @@ let apply t ~actor (cmd : Command.t) =
            counter
            (public_object_label obj)
            (owner_prefix t ~actor ~subject_seat:obj.controller)
-           (Int.max 0 value))
+           new_val)
     in
-    Ok (t, [ log ])
+    let ev =
+      Table_event.Counter_changed
+        { object_id; counter; delta = new_val - old_val; new_value = new_val }
+    in
+    Ok (t, [ log ], [ ev ])
   | Command.Adjust_object_counter { object_id; counter; delta } ->
     let t = clear_reopen t in
     let%bind obj =
@@ -1420,6 +1772,7 @@ let apply t ~actor (cmd : Command.t) =
       | None -> Or_error.errorf "Object %d not found" object_id
     in
     let%bind () = check_public_zone ~actor obj in
+    let old_val = Counter_map.get obj.counters counter in
     let new_counters = Counter_map.adjust obj.counters ~key:counter ~delta in
     let new_val = Counter_map.get new_counters counter in
     let objects =
@@ -1441,7 +1794,11 @@ let apply t ~actor (cmd : Command.t) =
            sign
            new_val)
     in
-    Ok (t, [ log ])
+    let ev =
+      Table_event.Counter_changed
+        { object_id; counter; delta = new_val - old_val; new_value = new_val }
+    in
+    Ok (t, [ log ], [ ev ])
   | Command.Set_player_counter { seat; counter; value } ->
     let t = clear_reopen t in
     let%bind () = check_seat t seat in
@@ -1461,7 +1818,7 @@ let apply t ~actor (cmd : Command.t) =
            counter
            (Int.max 0 value))
     in
-    Ok (t, [ log ])
+    Ok (t, [ log ], [])
   | Command.Adjust_player_counter { seat; counter; delta } ->
     let t = clear_reopen t in
     let%bind () = check_seat t seat in
@@ -1488,10 +1845,13 @@ let apply t ~actor (cmd : Command.t) =
            sign
            new_val)
     in
-    Ok (t, [ log ])
+    Ok (t, [ log ], [])
   | Command.Set_life { seat; life } ->
     let t = clear_reopen t in
     let%bind () = check_seat t seat in
+    let old_life =
+      find_player t seat |> Option.value_map ~default:40 ~f:(fun p -> p.life)
+    in
     let t = update_player t seat ~f:(fun p -> { p with life }) in
     let t, log =
       add_log
@@ -1500,7 +1860,10 @@ let apply t ~actor (cmd : Command.t) =
         ~kind:Log_kind.Action
         (sprintf "%s sets %s's life to %d." (player_name t actor) (player_name t seat) life)
     in
-    Ok (t, [ log ])
+    let ev =
+      Table_event.Life_changed { seat; delta = life - old_life; new_life = life }
+    in
+    Ok (t, [ log ], [ ev ])
   | Command.Adjust_life { seat; delta } ->
     let t = clear_reopen t in
     let%bind () = check_seat t seat in
@@ -1523,13 +1886,15 @@ let apply t ~actor (cmd : Command.t) =
            old_life
            new_life)
     in
-    Ok (t, [ log ])
+    let ev = Table_event.Life_changed { seat; delta; new_life } in
+    Ok (t, [ log ], [ ev ])
   | Command.Adjust_commander_damage
       { target_seat; source_seat; commander_name; delta; also_adjust_life } ->
     let t = clear_reopen t in
     let%bind () = check_seat t target_seat in
     let%bind () = check_seat t source_seat in
     let new_dmg = ref 0 in
+    let new_life_ref = ref 40 in
     let t =
       update_player t target_seat ~f:(fun p ->
         let found = ref false in
@@ -1554,6 +1919,7 @@ let apply t ~actor (cmd : Command.t) =
           else updated
         in
         let life = if also_adjust_life then p.life - delta else p.life in
+        new_life_ref := life;
         { p with commander_damage; life })
     in
     let sign = if delta >= 0 then sprintf "+%d" delta else Int.to_string delta in
@@ -1572,7 +1938,15 @@ let apply t ~actor (cmd : Command.t) =
            !new_dmg
            (if also_adjust_life then " (life adjusted)" else ""))
     in
-    Ok (t, [ log ])
+    let events =
+      if also_adjust_life
+      then
+        [ Table_event.Life_changed
+            { seat = target_seat; delta = -delta; new_life = !new_life_ref }
+        ]
+      else []
+    in
+    Ok (t, [ log ], events)
   | Command.Adjust_commander_casts { seat; commander_name; delta } ->
     let t = clear_reopen t in
     let%bind () = check_seat t seat in
@@ -1590,20 +1964,22 @@ let apply t ~actor (cmd : Command.t) =
            (player_name t seat)
            sign)
     in
-    Ok (t, [ log ])
+    Ok (t, [ log ], [])
   | Command.Create_token { card; count; position } ->
     let t = clear_reopen t in
     let count = Int.clamp_exn count ~min:1 ~max:50 in
     let token_card = { card with is_token = true; is_permanent = true } in
-    let t =
-      List.fold (List.init count ~f:Fn.id) ~init:t ~f:(fun acc i ->
+    let t, created_ids_rev =
+      List.fold (List.init count ~f:Fn.id) ~init:(t, []) ~f:(fun (acc, ids) i ->
         let id, acc = alloc_object_id acc in
+        let z_index, acc = alloc_z_index acc in
         let pos =
           match position with
           | Some p ->
-            { Position.x = Float.min 92.0 (p.x +. (Float.of_int i *. 2.5))
-            ; y = Float.min 90.0 (p.y +. (Float.of_int i *. 2.0))
-            }
+            Position.clamp
+              { Position.x = p.x +. (Float.of_int i *. 0.35)
+              ; y = p.y +. (Float.of_int i *. 0.25)
+              }
           | None -> default_battlefield_position acc ~seat:actor ~card:token_card
         in
         let obj : Table_object.t =
@@ -1621,13 +1997,17 @@ let apply t ~actor (cmd : Command.t) =
           ; attached_to = None
           ; note = ""
           ; position = pos
+          ; z_index
+          ; hand_index = None
+          ; stack_count = 1
           ; is_commander = false
           ; revealed_to_all = false
           ; revealed_to_seats = []
           }
         in
-        { acc with objects = acc.objects @ [ obj ] })
+        { acc with objects = acc.objects @ [ obj ] }, id :: ids)
     in
+    let created_ids = List.rev created_ids_rev in
     let t, log =
       add_log
         t
@@ -1640,7 +2020,11 @@ let apply t ~actor (cmd : Command.t) =
            token_card.name
            (if count = 1 then "" else "s"))
     in
-    Ok (t, [ log ])
+    let ev =
+      Table_event.Token_created
+        { object_ids = created_ids; seat = actor; name = token_card.name; count }
+    in
+    Ok (t, [ log ], [ ev ])
   | Command.Copy_object { object_id; position } ->
     let t = clear_reopen t in
     let%bind obj =
@@ -1656,9 +2040,10 @@ let apply t ~actor (cmd : Command.t) =
     in
     let token_card = { obj.card with is_token = true; is_permanent = true } in
     let id, t = alloc_object_id t in
+    let z_index, t = alloc_z_index t in
     let pos =
       match position with
-      | Some p -> p
+      | Some p -> Position.clamp p
       | None -> default_battlefield_position t ~seat:actor ~card:token_card
     in
     let copy_obj : Table_object.t =
@@ -1676,6 +2061,9 @@ let apply t ~actor (cmd : Command.t) =
       ; attached_to = None
       ; note = "Copy"
       ; position = pos
+      ; z_index
+      ; hand_index = None
+      ; stack_count = 1
       ; is_commander = false
       ; revealed_to_all = false
       ; revealed_to_seats = []
@@ -1692,7 +2080,11 @@ let apply t ~actor (cmd : Command.t) =
            (player_name t actor)
            (Table_object.active_face_name obj))
     in
-    Ok (t, [ log ])
+    let ev =
+      Table_event.Token_created
+        { object_ids = [ id ]; seat = actor; name = token_card.name; count = 1 }
+    in
+    Ok (t, [ log ], [ ev ])
   | Command.Remove_token { object_id } ->
     let t = clear_reopen t in
     let%bind obj =
@@ -1710,6 +2102,11 @@ let apply t ~actor (cmd : Command.t) =
     let t = remove_arrows_for_object t object_id in
     let t = remove_stack_item_for_card t object_id in
     let t = { t with objects = List.filter t.objects ~f:(fun o -> o.id <> object_id) } in
+    let t =
+      match obj.zone with
+      | Zone.Hand s -> reindex_hand t s
+      | _ -> t
+    in
     let t, log =
       add_log
         t
@@ -1721,7 +2118,7 @@ let apply t ~actor (cmd : Command.t) =
            obj.card.name
            (owner_prefix t ~actor ~subject_seat:obj.controller))
     in
-    Ok (t, [ log ])
+    Ok (t, [ log ], [])
   | Command.Attach { object_id; target_object_id } ->
     let t = clear_reopen t in
     if object_id = target_object_id
@@ -1754,7 +2151,7 @@ let apply t ~actor (cmd : Command.t) =
              (public_object_label obj)
              (public_object_label target))
       in
-      Ok (t, [ log ]))
+      Ok (t, [ log ], []))
   | Command.Detach { object_id } ->
     let t = clear_reopen t in
     let%bind obj =
@@ -1778,7 +2175,7 @@ let apply t ~actor (cmd : Command.t) =
            (public_object_label obj)
            (owner_prefix t ~actor ~subject_seat:obj.controller))
     in
-    Ok (t, [ log ])
+    Ok (t, [ log ], [])
   | Command.Set_face_down { object_id; face_down } ->
     let t = clear_reopen t in
     let%bind obj =
@@ -1812,7 +2209,7 @@ let apply t ~actor (cmd : Command.t) =
           (owner_prefix t ~actor ~subject_seat:obj.controller)
     in
     let t, log = add_log { t with objects } ~actor ~kind:Log_kind.Action text in
-    Ok (t, [ log ])
+    Ok (t, [ log ], [])
   | Command.Transform { object_id } ->
     let t = clear_reopen t in
     let%bind obj =
@@ -1843,7 +2240,7 @@ let apply t ~actor (cmd : Command.t) =
           (owner_prefix t ~actor ~subject_seat:obj.controller)
     in
     let t, log = add_log { t with objects } ~actor ~kind:Log_kind.Action text in
-    Ok (t, [ log ])
+    Ok (t, [ log ], [])
   | Command.Flip { object_id } ->
     let t = clear_reopen t in
     let%bind obj =
@@ -1867,7 +2264,7 @@ let apply t ~actor (cmd : Command.t) =
            (public_object_label obj)
            (owner_prefix t ~actor ~subject_seat:obj.controller))
     in
-    Ok (t, [ log ])
+    Ok (t, [ log ], [])
   | Command.Change_controller { object_id; new_controller } ->
     let t = clear_reopen t in
     let%bind () = check_seat t new_controller in
@@ -1895,10 +2292,16 @@ let apply t ~actor (cmd : Command.t) =
         else default_battlefield_position t ~seat ~card:obj.card
       | _ -> obj.position
     in
+    let z_index, t =
+      match new_zone with
+      | Zone.Battlefield _ -> alloc_z_index t
+      | _ -> obj.z_index, t
+    in
     let objects =
       List.map t.objects ~f:(fun o ->
         if o.id = object_id
-        then { o with controller = new_controller; zone = new_zone; position = new_pos }
+        then
+          { o with controller = new_controller; zone = new_zone; position = new_pos; z_index }
         else o)
     in
     let stack =
@@ -1919,7 +2322,20 @@ let apply t ~actor (cmd : Command.t) =
            (public_object_label obj)
            (player_name t new_controller))
     in
-    Ok (t, [ log ])
+    let events =
+      if not (Zone.equal obj.zone new_zone)
+      then
+        [ Table_event.Moved
+            { object_id = Some object_id
+            ; old_object_id = Some object_id
+            ; from_zone = obj.zone
+            ; to_zone = new_zone
+            ; seat = actor
+            }
+        ]
+      else []
+    in
+    Ok (t, [ log ], events)
   | Command.Set_note { object_id; note } ->
     let%bind obj =
       match find_object t object_id with
@@ -1943,7 +2359,7 @@ let apply t ~actor (cmd : Command.t) =
            (owner_prefix t ~actor ~subject_seat:obj.controller)
            note)
     in
-    Ok (t, [ log ])
+    Ok (t, [ log ], [])
   | Command.Cast { object_id; targets } ->
     let t = clear_reopen t in
     let%bind obj =
@@ -1957,6 +2373,7 @@ let apply t ~actor (cmd : Command.t) =
       then Or_error.error_string "Cannot cast another player's face-down card"
       else Ok ()
     in
+    let%bind () = List.fold_result targets ~init:() ~f:(fun () tgt -> check_target_not_hidden t tgt) in
     let from_command_zone =
       match obj.zone with
       | Zone.Command _ -> true
@@ -1985,11 +2402,11 @@ let apply t ~actor (cmd : Command.t) =
       ; targets
       }
     in
-    let arrows =
-      t.arrows
-      @ List.map targets ~f:(fun target ->
+    let new_arrows =
+      List.map targets ~f:(fun target ->
         { Arrow.source = Arrow_source.Stack_item sid; target })
     in
+    let arrows = t.arrows @ new_arrows in
     let t = stop_opponent_autopass t ~actor in
     let t =
       { t with
@@ -2010,7 +2427,26 @@ let apply t ~actor (cmd : Command.t) =
            moved.card.name
            (if from_command_zone then " from the command zone" else ""))
     in
-    Ok (t, [ log ])
+    let events =
+      [ Table_event.Moved
+          { object_id = Some moved.id
+          ; old_object_id = Some obj.id
+          ; from_zone = obj.zone
+          ; to_zone = Zone.Stack
+          ; seat = actor
+          }
+      ; Table_event.Spell_cast
+          { stack_item_id = sid
+          ; object_id = Some moved.id
+          ; seat = actor
+          ; label = moved.card.name
+          ; targets
+          }
+      ]
+      @ List.map new_arrows ~f:(fun arrow -> Table_event.Arrow_added { arrow })
+      @ [ Table_event.Priority_changed { priority = Some actor } ]
+    in
+    Ok (t, [ log ], events)
   | Command.Add_stack_placeholder { label; source_object_id; targets } ->
     let t = clear_reopen t in
     let clean_label = String.strip label in
@@ -2019,6 +2455,16 @@ let apply t ~actor (cmd : Command.t) =
       then Or_error.error_string "Stack placeholder label cannot be empty"
       else Ok ()
     in
+    let%bind () =
+      match source_object_id with
+      | None -> Ok ()
+      | Some oid ->
+        (match find_object t oid with
+         | Some obj when Zone.is_hidden obj.zone ->
+           Or_error.error_string "Cannot reference a hidden card as stack source"
+         | _ -> Ok ())
+    in
+    let%bind () = List.fold_result targets ~init:() ~f:(fun () tgt -> check_target_not_hidden t tgt) in
     let sid, t = alloc_stack_item_id t in
     let item : Stack_item.t =
       { id = sid
@@ -2027,11 +2473,11 @@ let apply t ~actor (cmd : Command.t) =
       ; targets
       }
     in
-    let arrows =
-      t.arrows
-      @ List.map targets ~f:(fun target ->
+    let new_arrows =
+      List.map targets ~f:(fun target ->
         { Arrow.source = Arrow_source.Stack_item sid; target })
     in
+    let arrows = t.arrows @ new_arrows in
     let t = stop_opponent_autopass t ~actor in
     let t =
       { t with
@@ -2048,8 +2494,22 @@ let apply t ~actor (cmd : Command.t) =
         ~kind:Log_kind.Action
         (sprintf "%s puts '%s' on the stack." (player_name t actor) clean_label)
     in
-    Ok (t, [ log ])
+    let events =
+      [ Table_event.Spell_cast
+          { stack_item_id = sid
+          ; object_id = source_object_id
+          ; seat = actor
+          ; label = clean_label
+          ; targets
+          }
+      ]
+      @ List.map new_arrows ~f:(fun arrow -> Table_event.Arrow_added { arrow })
+      @ [ Table_event.Priority_changed { priority = Some actor } ]
+    in
+    Ok (t, [ log ], events)
   | Command.Add_target_arrow { source; target } ->
+    let%bind () = check_arrow_source_not_hidden t source in
+    let%bind () = check_target_not_hidden t target in
     let arrow = { Arrow.source; target } in
     let arrows =
       if List.mem t.arrows arrow ~equal:Arrow.equal
@@ -2088,7 +2548,7 @@ let apply t ~actor (cmd : Command.t) =
         ~kind:Log_kind.Action
         (sprintf "%s targets %s with %s." (player_name t actor) target_label source_label)
     in
-    Ok (t, [ log ])
+    Ok (t, [ log ], [ Table_event.Arrow_added { arrow } ])
   | Command.Remove_target_arrow { source; target } ->
     let arrow = { Arrow.source; target } in
     let arrows = List.filter t.arrows ~f:(fun a -> not (Arrow.equal a arrow)) in
@@ -2101,7 +2561,7 @@ let apply t ~actor (cmd : Command.t) =
           else item)
       | Arrow_source.Object _ -> t.stack
     in
-    Ok ({ t with arrows; stack }, [])
+    Ok ({ t with arrows; stack }, [], [])
   | Command.Clear_arrows ->
     let stack = List.map t.stack ~f:(fun item -> { item with targets = [] }) in
     let t, log =
@@ -2111,15 +2571,15 @@ let apply t ~actor (cmd : Command.t) =
         ~kind:Log_kind.Action
         (sprintf "%s clears all target arrows." (player_name t actor))
     in
-    Ok (t, [ log ])
+    Ok (t, [ log ], [])
   | Command.Pass_priority ->
     let seat_to_pass = Option.value t.priority ~default:actor in
     (* Allow passing for yourself when you have priority; if another seat currently
        holds priority, still allow manual pass for the actor (adding actor to passed)
        or advance if actor holds priority. *)
-    let t, logs =
+    let t, logs, events =
       if seat_to_pass = actor
-      then pass_priority_internal ~auto_depth:0 t ~seat:actor ~is_auto:false []
+      then pass_priority_internal ~auto_depth:0 t ~seat:actor ~is_auto:false [] []
       else (
         (* Manual out-of-order pass: record actor as passed without blocking *)
         let passed_seats =
@@ -2135,12 +2595,12 @@ let apply t ~actor (cmd : Command.t) =
             ~kind:Log_kind.Turn
             (sprintf "%s pre-passes priority." (player_name t actor))
         in
-        t, [ log ])
+        t, [ log ], [])
     in
-    Ok (t, logs)
+    Ok (t, logs, events)
   | Command.Reopen_priority ->
     let t = update_player t actor ~f:(fun p -> { p with auto_pass = Auto_pass.Off }) in
-    let t, step_msg =
+    let t, step_msg, turn_events =
       match t.reopen_snapshot with
       | Some snap when List.is_empty t.passed_seats ->
         ( { t with
@@ -2151,9 +2611,15 @@ let apply t ~actor (cmd : Command.t) =
           ; passed_seats = []
           ; reopen_snapshot = None
           }
-        , sprintf " (reopened %s)" (Step.to_string snap.step) )
+        , sprintf " (reopened %s)" (Step.to_string snap.step)
+        , [ Table_event.Turn_changed
+              { turn_number = snap.turn_number
+              ; active_player = snap.active_player
+              ; step = snap.step
+              }
+          ] )
       | _ ->
-        { t with priority = Some actor; passed_seats = []; reopen_snapshot = None }, ""
+        { t with priority = Some actor; passed_seats = []; reopen_snapshot = None }, "", []
     in
     let t, log =
       add_log
@@ -2165,7 +2631,8 @@ let apply t ~actor (cmd : Command.t) =
            (player_name t actor)
            step_msg)
     in
-    Ok (t, [ log ])
+    let events = turn_events @ [ Table_event.Priority_changed { priority = Some actor } ] in
+    Ok (t, [ log ], events)
   | Command.Set_auto_pass { mode } ->
     let t = update_player t actor ~f:(fun p -> { p with auto_pass = mode }) in
     let t, log =
@@ -2175,15 +2642,15 @@ let apply t ~actor (cmd : Command.t) =
         ~kind:Log_kind.Turn
         (sprintf "%s sets auto-pass: %s." (player_name t actor) (Auto_pass.to_string mode))
     in
-    let t, extra_logs = run_auto_pass ~auto_depth:0 t [ log ] in
-    Ok (t, extra_logs)
+    let t, extra_logs, events = run_auto_pass ~auto_depth:0 t [ log ] [] in
+    Ok (t, extra_logs, events)
   | Command.Resolve_top_of_stack ->
     let t = clear_reopen t in
     if List.is_empty t.stack
     then Or_error.error_string "The stack is empty"
     else (
-      let t, logs = resolve_top_stack_internal ~auto_depth:0 t [] in
-      Ok (t, logs))
+      let t, logs, events = resolve_top_stack_internal ~auto_depth:0 t [] [] in
+      Ok (t, logs, events))
   | Command.Counter_stack_item { stack_item_id } ->
     let t = clear_reopen t in
     let%bind item =
@@ -2193,21 +2660,30 @@ let apply t ~actor (cmd : Command.t) =
     in
     let t = { t with stack = List.filter t.stack ~f:(fun i -> i.id <> stack_item_id) } in
     let t = remove_arrows_for_stack_item t stack_item_id in
-    let t, label =
+    let t, label, move_events =
       match item.kind with
-      | Stack_item_kind.Placeholder { label; _ } -> t, sprintf "'%s'" label
+      | Stack_item_kind.Placeholder { label; _ } -> t, sprintf "'%s'" label, []
       | Stack_item_kind.Card obj_id ->
         (match find_object t obj_id with
-         | None -> t, "spell"
+         | None -> t, "spell", []
          | Some obj ->
-           let t, _moved =
+           let t, moved =
              move_object_internal
                t
                obj
                ~dest:(Zone_destination.Graveyard obj.owner)
                ~face_down:None
            in
-           t, obj.card.name)
+           let ev =
+             Table_event.Moved
+               { object_id = Some moved.id
+               ; old_object_id = Some obj.id
+               ; from_zone = obj.zone
+               ; to_zone = moved.zone
+               ; seat = actor
+               }
+           in
+           t, obj.card.name, [ ev ])
     in
     let t, log =
       add_log
@@ -2216,7 +2692,10 @@ let apply t ~actor (cmd : Command.t) =
         ~kind:Log_kind.Action
         (sprintf "%s counters %s." (player_name t actor) label)
     in
-    Ok (t, [ log ])
+    let events =
+      move_events @ [ Table_event.Stack_countered { stack_item_id; label } ]
+    in
+    Ok (t, [ log ], events)
   | Command.Next_step ->
     let t = clear_reopen t in
     let next_step, turn_flag = Step.next t.step in
@@ -2229,16 +2708,16 @@ let apply t ~actor (cmd : Command.t) =
         ; active_player = next_seat_in_order t t.active_player
         }
     in
-    let t, logs = enter_step ~auto_depth:0 t next_step [] in
-    Ok (t, logs)
+    let t, logs, events = enter_step ~auto_depth:0 t next_step [] [] in
+    Ok (t, logs, events)
   | Command.Set_step { step } ->
     let t = clear_reopen t in
-    let t, logs = enter_step ~auto_depth:0 t step [] in
-    Ok (t, logs)
+    let t, logs, events = enter_step ~auto_depth:0 t step [] [] in
+    Ok (t, logs, events)
   | Command.End_turn ->
     let t = clear_reopen t in
-    let t, logs = enter_step ~auto_depth:0 t Step.Cleanup [] in
-    Ok (t, logs)
+    let t, logs, events = enter_step ~auto_depth:0 t Step.Cleanup [] [] in
+    Ok (t, logs, events)
   | Command.Mulligan { free } ->
     let t = clear_reopen t in
     let hand = objects_in_zone t (Zone.Hand actor) in
@@ -2268,8 +2747,10 @@ let apply t ~actor (cmd : Command.t) =
            (if free then "free " else "")
            mull_num)
     in
-    let t, draw_logs = draw_cards_internal t ~seat:actor ~count:7 ~reason_prefix:"Mulligan: " in
-    Ok (t, mull_log :: draw_logs)
+    let t, draw_logs, draw_events =
+      draw_cards_internal t ~seat:actor ~count:7 ~reason_prefix:"Mulligan: "
+    in
+    Ok (t, mull_log :: draw_logs, draw_events)
   | Command.Roll_die { sides } ->
     if sides < 2 || sides > 1000
     then Or_error.error_string "Die sides must be between 2 and 1000"
@@ -2283,7 +2764,7 @@ let apply t ~actor (cmd : Command.t) =
           ~kind:Log_kind.Action
           (sprintf "%s rolls a d%d: %d." (player_name t actor) sides result)
       in
-      Ok (t, [ log ]))
+      Ok (t, [ log ], []))
   | Command.Flip_coin ->
     let heads, rng = Rng.flip_coin t.rng in
     let t = { t with rng } in
@@ -2297,7 +2778,7 @@ let apply t ~actor (cmd : Command.t) =
            (player_name t actor)
            (if heads then "Heads" else "Tails"))
     in
-    Ok (t, [ log ])
+    Ok (t, [ log ], [])
   | Command.Chat { message } ->
     let clean = String.strip message in
     if String.is_empty clean
@@ -2310,5 +2791,11 @@ let apply t ~actor (cmd : Command.t) =
           ~kind:Log_kind.Chat
           (sprintf "%s: %s" (player_name t actor) clean)
       in
-      Ok (t, [ log ]))
+      Ok (t, [ log ], [ Table_event.Chat_posted { seat = actor; message = clean } ]))
+;;
+
+let apply t ~actor cmd =
+  match apply_with_events t ~actor cmd with
+  | Error _ as err -> err
+  | Ok (t', logs, _events) -> Ok (t', logs)
 ;;

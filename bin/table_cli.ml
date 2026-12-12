@@ -13,7 +13,14 @@ let default_data_dir () =
 let serve_command =
   Command.async
     ~summary:"Start the Quadrille Table HTTP + WebSocket server"
-    (let%map_open.Command port =
+    (let%map_open.Command host =
+       flag
+         "-host"
+         (optional_with_default "127.0.0.1" string)
+         ~doc:
+           "HOST interface to bind to (default: 127.0.0.1; pass 0.0.0.0 to listen on all \
+            interfaces)"
+     and port =
        flag
          "-port"
          (optional_with_default 8080 int)
@@ -30,15 +37,30 @@ let serve_command =
          ~doc:
            "DIR directory for room persistence and Scryfall cache (default: \
             ~/.local/share/quadrille-table)"
+     and allowed_origins =
+       flag
+         "-allowed-origin"
+         (listed string)
+         ~doc:
+           "ORIGIN additional allowed WebSocket Origin (repeatable, e.g. \
+            https://table.example.com)"
      in
      fun () ->
        let data_dir = Option.value data_dir ~default:(default_data_dir ()) in
-       let%bind server = Quadrille_table_server.start ~port ~static_dir ~data_dir () in
+       let%bind server =
+         Quadrille_table_server.start
+           ~host
+           ~port
+           ~static_dir
+           ~data_dir
+           ~allowed_origins
+           ()
+       in
        let actual_port = Quadrille_table_server.listening_port server in
-       printf "Quadrille Table listening at http://localhost:%d/\n%!" actual_port;
+       printf "Quadrille Table listening at http://%s:%d/\n%!" host actual_port;
        printf
          "Note: To let remote friends join, expose this port through a tunnel (e.g. \
-          Tailscale Funnel or Cloudflare Tunnel).\n\
+          Tailscale Funnel or Cloudflare Tunnel) and pass -allowed-origin if needed.\n\
           %!";
        Quadrille_table_server.close_finished server)
 ;;

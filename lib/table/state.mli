@@ -28,6 +28,7 @@ type t =
   ; next_object_id : int
   ; next_stack_item_id : int
   ; next_log_id : int
+  ; next_z_index : int
   }
 [@@deriving sexp, compare, equal, yojson]
 
@@ -54,3 +55,11 @@ val apply
   -> actor:Seat.t
   -> Command.t
   -> (t * Log_entry.t list, Error.t) Result.t
+
+(** Pure deterministic state transition returning updated state, log entries, and structured
+    table events (unredacted; project through [Table_event.for_viewer] before sending). *)
+val apply_with_events
+  :  t
+  -> actor:Seat.t
+  -> Command.t
+  -> (t * Log_entry.t list * Table_event.t list, Error.t) Result.t

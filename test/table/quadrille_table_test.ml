@@ -632,15 +632,48 @@ let%expect_test "hidden-information property test: long random command sequence 
       | _ -> None)
     |> Int.Set.of_list
   in
-  let verify_invariants ~(prev_state : State.t) (st : State.t) (new_logs : Log_entry.t list) =
+  let room_catalog = View.Card_catalog.create () in
+  let verify_invariants
+    ~(prev_state : State.t)
+    (st : State.t)
+    (new_logs : Log_entry.t list)
+    (new_events : Table_event.t list)
+    =
     List.iter viewers ~f:(fun viewer ->
       let view = View.for_viewer st viewer in
+      let interned_view, catalog_entries =
+        View.for_viewer_interned ~catalog:room_catalog st viewer
+      in
       let view_json = View.yojson_of_t view |> Yojson.Safe.to_string in
+      let interned_json = View.yojson_of_t interned_view |> Yojson.Safe.to_string in
+      let catalog_json =
+        `List (List.map catalog_entries ~f:Card_catalog_entry.yojson_of_t)
+        |> Yojson.Safe.to_string
+      in
+      let redacted_events =
+        List.map new_events ~f:(fun ev -> Table_event.for_viewer ev viewer)
+      in
+      let events_json =
+        `List (List.map redacted_events ~f:Table_event.yojson_of_t)
+        |> Yojson.Safe.to_string
+      in
       let new_logs_json =
         List.map new_logs ~f:(fun l ->
           Log_entry.for_viewer l viewer |> Visible_log_entry.yojson_of_t)
         |> fun xs -> Yojson.Safe.to_string (`List xs)
       in
+      (* Verify interned view has card=None on all Visible_objects and Visible_stack_items
+         and every card_id referenced exists in catalog_entries *)
+      let catalog_ids =
+        List.map catalog_entries ~f:(fun e -> e.card_id) |> Int.Set.of_list
+      in
+      List.iter interned_view.players ~f:(fun p ->
+        List.iter (List.concat [ p.hand; p.battlefield; p.graveyard; p.exile; p.command ]) ~f:(fun o ->
+          assert (Option.is_none o.card);
+          Option.iter o.card_id ~f:(fun cid -> assert (Set.mem catalog_ids cid))));
+      List.iter interned_view.stack ~f:(fun item ->
+        assert (Option.is_none item.card);
+        Option.iter item.card_id ~f:(fun cid -> assert (Set.mem catalog_ids cid)));
       let hidden_now = hidden_cards_for st viewer in
       let hidden_before_names =
         hidden_cards_for prev_state viewer
@@ -650,6 +683,7 @@ let%expect_test "hidden-information property test: long random command sequence 
       List.iter hidden_now ~f:(fun obj ->
         let name = obj.card.name in
         if String.is_substring view_json ~substring:name
+           || String.is_substring interned_json ~substring:name
         then
           failwithf
             "HIDDEN LEAK IN VIEW for %s: card %s in zone %s appeared in view JSON!"
@@ -657,18 +691,51 @@ let%expect_test "hidden-information property test: long random command sequence 
             name
             (Zone.to_string obj.zone)
             ();
-        if Set.mem hidden_before_names name && String.is_substring new_logs_json ~substring:name
+        if String.is_substring catalog_json ~substring:name
         then
           failwithf
-            "HIDDEN LEAK IN LOG for %s: card %s in zone %s appeared in new log JSON: %s"
+            "HIDDEN LEAK IN CARD CATALOG for %s: card %s in zone %s appeared in catalog JSON!"
             (Sexp.to_string (Viewer.sexp_of_t viewer))
             name
             (Zone.to_string obj.zone)
-            new_logs_json
+            ();
+        if Set.mem hidden_before_names name
+           && (String.is_substring new_logs_json ~substring:name
+               || String.is_substring events_json ~substring:name)
+        then
+          failwithf
+            "HIDDEN LEAK IN LOG/EVENTS for %s: card %s in zone %s appeared in log/events JSON!"
+            (Sexp.to_string (Viewer.sexp_of_t viewer))
+            name
+            (Zone.to_string obj.zone)
             ());
       let exposed_ids = collect_visible_object_ids view in
+      let event_exposed_ids =
+        List.concat_map redacted_events ~f:(function
+          | Table_event.Moved { object_id; old_object_id; _ } ->
+            List.filter_opt [ object_id; old_object_id ]
+          | Table_event.Tapped { object_id; _ }
+          | Table_event.Counter_changed { object_id; _ } -> [ object_id ]
+          | Table_event.Spell_cast { object_id; _ } -> Option.to_list object_id
+          | Table_event.Token_created { object_ids; _ } -> object_ids
+          | Table_event.Attackers_declared { attacker_ids; _ } -> attacker_ids
+          | Table_event.Arrow_added { arrow } ->
+            let s =
+              match arrow.source with
+              | Arrow_source.Object oid -> [ oid ]
+              | Stack_item _ -> []
+            in
+            let t =
+              match arrow.target with
+              | Target.Object oid -> [ oid ]
+              | Player _ -> []
+            in
+            s @ t
+          | _ -> [])
+        |> Int.Set.of_list
+      in
       let forbidden_ids = hidden_zone_ids_for st viewer in
-      let leaked_ids = Set.inter exposed_ids forbidden_ids in
+      let leaked_ids = Set.inter (Set.union exposed_ids event_exposed_ids) forbidden_ids in
       if not (Set.is_empty leaked_ids)
       then
         failwithf
@@ -678,7 +745,7 @@ let%expect_test "hidden-information property test: long random command sequence 
           ())
   in
   (* Verify initial state *)
-  verify_invariants ~prev_state:(History.state !hist) (History.state !hist) [];
+  verify_invariants ~prev_state:(History.state !hist) (History.state !hist) [] [];
   (* Deterministic pseudo-random driver for 400 commands *)
   let driver_rng = ref (Rng.create ~seed:1337) in
   let rand bound =
@@ -789,13 +856,13 @@ let%expect_test "hidden-information property test: long random command sequence 
       | Command.Undo -> true
       | _ -> false
     in
-    match History.apply !hist ~actor cmd with
+    match History.apply_with_events !hist ~actor cmd with
     | Error _ -> incr rejected
-    | Ok (h', new_logs) ->
+    | Ok (h', new_logs, new_events) ->
       incr succeeded;
       hist := h';
       check_fresh_hidden_ids ~prev_state:st (History.state h') ~was_undo;
-      verify_invariants ~prev_state:st (History.state h') new_logs
+      verify_invariants ~prev_state:st (History.state h') new_logs new_events
   done;
   printf "property_test_ok=true commands_run=400 succeeded_gt_250=%b rejected_gt_0=%b\n"
     (!succeeded > 250)
@@ -907,5 +974,216 @@ let%expect_test "M4 soft assistance: castable hand/commander hints via Quadrille
     cmd_castable: before_tax=true after_tax=false
     alert: Alice has taken 21 commander damage from Prosper (21+).
     alert: Bob is at 0 life.
+    |}]
+;;
+
+let%expect_test "Move_position and Move_positions undo coalescing" =
+  let s = State.create ~seed:11 ~player_names:[ "Alice"; "Bob" ] |> Or_error.ok_exn in
+  let h = History.create s in
+  let h, _ =
+    hist_apply_exn
+      h
+      ~actor:0
+      (Command.Create_token
+         { card = Card_ref.token ~name:"Soldier" (); count = 2; position = Some { x = 1.0; y = 1.0 } })
+  in
+  let bf = State.objects_in_zone (History.state h) (Zone.Battlefield 0) in
+  let o1 = List.nth_exn bf 0 in
+  let o2 = List.nth_exn bf 1 in
+  let orig_pos1 = o1.position in
+  let orig_pos2 = o2.position in
+  let depth_before = History.undo_depth h in
+  (* 5 consecutive Move_position drags by seat 0 on o1 -> should coalesce into 1 undo frame *)
+  let h =
+    List.fold [ 2.0; 3.0; 4.0; 5.0; 6.0 ] ~init:h ~f:(fun acc x ->
+      fst (hist_apply_exn acc ~actor:0 (Command.Move_position { object_id = o1.id; position = { x; y = 1.5 } })))
+  in
+  let depth_after_5_drags = History.undo_depth h in
+  let pos_after_drag = (State.find_object (History.state h) o1.id |> Option.value_exn).position in
+  let h_undone, _ = hist_apply_exn h ~actor:0 Command.Undo in
+  let pos_after_undo = (State.find_object (History.state h_undone) o1.id |> Option.value_exn).position in
+  (* Different seat dragging same object pushes a new frame *)
+  let h2, _ = hist_apply_exn h ~actor:1 (Command.Move_position { object_id = o1.id; position = { x = 7.0; y = 1.5 } }) in
+  let depth_diff_seat = History.undo_depth h2 in
+  (* Consecutive Move_positions on {o1, o2} by seat 0 coalesce into 1 frame and undo restores both *)
+  let h3, _ =
+    hist_apply_exn
+      h_undone
+      ~actor:0
+      (Command.Move_positions { moves = [ o1.id, { x = 3.0; y = 0.5 }; o2.id, { x = 4.0; y = 0.5 } ] })
+  in
+  let h3, _ =
+    hist_apply_exn
+      h3
+      ~actor:0
+      (Command.Move_positions { moves = [ o2.id, { x = 9.0; y = 2.0 }; o1.id, { x = 8.0; y = 2.0 } ] })
+  in
+  let depth_after_multi = History.undo_depth h3 in
+  let h3_undone, _ = hist_apply_exn h3 ~actor:0 Command.Undo in
+  let o1_restored = (State.find_object (History.state h3_undone) o1.id |> Option.value_exn).position in
+  let o2_restored = (State.find_object (History.state h3_undone) o2.id |> Option.value_exn).position in
+  printf "depth_before=%d after_5_drags=%d drag_x=%.1f undo_restored=%b diff_seat_depth=%d\n"
+    depth_before
+    depth_after_5_drags
+    pos_after_drag.x
+    (Position.equal orig_pos1 pos_after_undo)
+    depth_diff_seat;
+  printf "multi_depth=%d multi_restored_both=%b\n"
+    depth_after_multi
+    (Position.equal orig_pos1 o1_restored && Position.equal orig_pos2 o2_restored);
+  [%expect
+    {|
+    depth_before=1 after_5_drags=2 drag_x=6.0 undo_restored=true diff_seat_depth=3
+    multi_depth=2 multi_restored_both=true
+    |}]
+;;
+
+let%expect_test "Phase 2 board geometry, z_index, hand_index, Reorder_hand, Set_stack_count, Declare_attackers" =
+  let s = State.create ~seed:22 ~player_names:[ "Alice"; "Bob" ] |> Or_error.ok_exn in
+  let land_card = make_card ~type_line:"Basic Land — Forest" "Forest" in
+  let bear = make_card ~type_line:"Creature — Bear" "Grizzly Bears" in
+  let angel =
+    Card_ref.simple
+      ~type_line:"Creature — Angel"
+      ~oracle_text:"Flying, vigilance"
+      ~power:"4"
+      ~toughness:"4"
+      "Serra Angel"
+  in
+  let bolt = make_card ~type_line:"Instant" "Lightning Bolt" in
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Load_deck
+         { commanders = []
+         ; mainboard = [ land_card; bear; angel; bolt ]
+         ; shuffle_and_draw_opening = false
+         })
+  in
+  let s, _ = apply_exn s ~actor:0 (Command.Draw { seat = 0; count = 4 }) in
+  let hand0 = State.objects_in_zone s (Zone.Hand 0) in
+  let init_hand_indices =
+    List.map hand0 ~f:(fun o -> o.card.name, Option.value o.hand_index ~default:(-1))
+  in
+  (* Reorder hand: reverse order *)
+  let rev_ids = List.rev_map hand0 ~f:(fun o -> o.id) in
+  let s, _ = apply_exn s ~actor:0 (Command.Reorder_hand { order = rev_ids }) in
+  let hand_reordered =
+    State.objects_in_zone s (Zone.Hand 0)
+    |> List.map ~f:(fun o -> o.card.name, Option.value o.hand_index ~default:(-1))
+  in
+  (* Foreign hand ID rejected *)
+  let foreign_reorder_err =
+    Result.is_error (State.apply s ~actor:1 (Command.Reorder_hand { order = rev_ids }))
+  in
+  (* Put Forest, Grizzly Bears, Serra Angel onto battlefield via auto-placement *)
+  let find_hand name st =
+    State.objects_in_zone st (Zone.Hand 0)
+    |> List.find_exn ~f:(fun o -> String.equal o.card.name name)
+  in
+  let move_to_bf name st =
+    let o = find_hand name st in
+    fst
+      (apply_exn
+         st
+         ~actor:0
+         (Command.Move_object
+            { object_id = o.id
+            ; destination = Zone_destination.Battlefield { seat = 0; position = None }
+            ; face_down = None
+            }))
+  in
+  let s = s |> move_to_bf "Forest" |> move_to_bf "Grizzly Bears" |> move_to_bf "Serra Angel" in
+  let bf = State.objects_in_zone s (Zone.Battlefield 0) in
+  let find_bf name = List.find_exn bf ~f:(fun o -> String.equal o.card.name name) in
+  let forest_o = find_bf "Forest" in
+  let bear_o = find_bf "Grizzly Bears" in
+  let angel_o = find_bf "Serra Angel" in
+  let land_in_lane =
+    Float.(forest_o.position.y >= 2.15 && forest_o.position.y <= 3.15)
+  in
+  let creatures_in_lane =
+    Float.(bear_o.position.y >= 0.25 && bear_o.position.y <= 1.65)
+    && Float.(angel_o.position.y >= 0.25 && angel_o.position.y <= 1.65)
+  in
+  let z_monotonic = forest_o.z_index < bear_o.z_index && bear_o.z_index < angel_o.z_index in
+  (* Bring_to_front on Forest puts it above Serra Angel *)
+  let s, _ = apply_exn s ~actor:0 (Command.Bring_to_front { object_id = forest_o.id }) in
+  let forest_z_after = (State.find_object s forest_o.id |> Option.value_exn).z_index in
+  let angel_z_after = (State.find_object s angel_o.id |> Option.value_exn).z_index in
+  (* Move_position clamps to [0.0..11.2] x [0.0..3.4] *)
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Move_position { object_id = bear_o.id; position = { x = 99.0; y = -5.0 } })
+  in
+  let clamped_pos = (State.find_object s bear_o.id |> Option.value_exn).position in
+  (* Create Treasure token and set stack_count = 5 *)
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Create_token { card = Card_ref.token ~name:"Treasure" (); count = 1; position = None })
+  in
+  let treasure =
+    State.objects_in_zone s (Zone.Battlefield 0)
+    |> List.find_exn ~f:(fun o -> String.equal o.card.name "Treasure")
+  in
+  let s, _ =
+    apply_exn s ~actor:0 (Command.Set_stack_count { object_id = treasure.id; count = 5 })
+  in
+  let treasure_count = (State.find_object s treasure.id |> Option.value_exn).stack_count in
+  let bad_stack_err =
+    Result.is_error (State.apply s ~actor:0 (Command.Set_stack_count { object_id = treasure.id; count = 0 }))
+  in
+  (* Declare_attackers with Bear (no vigilance -> taps) and Serra Angel (vigilance -> stays untapped!) *)
+  let s, atk_logs, atk_events =
+    State.apply_with_events
+      s
+      ~actor:0
+      (Command.Declare_attackers { attacker_ids = [ bear_o.id; angel_o.id ]; target_seat = 1 })
+    |> Or_error.ok_exn
+  in
+  let bear_tapped = (State.find_object s bear_o.id |> Option.value_exn).tapped in
+  let angel_tapped = (State.find_object s angel_o.id |> Option.value_exn).tapped in
+  let atk_event_kinds =
+    List.map atk_events ~f:(function
+      | Table_event.Tapped { object_id; tapped; _ } -> sprintf "Tapped(%d,%b)" object_id tapped
+      | Table_event.Arrow_added _ -> "Arrow_added"
+      | Table_event.Attackers_declared { seat; attacker_ids; target_seat } ->
+        sprintf "Attackers_declared(s=%d,n=%d,tgt=%d)" seat (List.length attacker_ids) target_seat
+      | _ -> "Other")
+  in
+  printf "init_hand=%s\n"
+    (List.map init_hand_indices ~f:(fun (n, i) -> sprintf "%s:%d" n i) |> String.concat ~sep:",");
+  printf "reordered_hand=%s foreign_err=%b\n"
+    (List.map hand_reordered ~f:(fun (n, i) -> sprintf "%s:%d" n i) |> String.concat ~sep:",")
+    foreign_reorder_err;
+  printf "lanes: land=%b creatures=%b z_mono=%b brought_front=%b\n"
+    land_in_lane
+    creatures_in_lane
+    z_monotonic
+    (forest_z_after > angel_z_after);
+  printf "clamped=(%.1f,%.1f) stack_count=%d bad_stack_err=%b\n"
+    clamped_pos.x
+    clamped_pos.y
+    treasure_count
+    bad_stack_err;
+  printf "attack: bear_tapped=%b angel_tapped=%b arrows=%d log=%s\n"
+    bear_tapped
+    angel_tapped
+    (List.length s.arrows)
+    (List.hd_exn atk_logs).public_text;
+  printf "attack_events=%s\n" (String.concat ~sep:"," atk_event_kinds);
+  [%expect
+    {|
+    init_hand=Forest:0,Grizzly Bears:1,Serra Angel:2,Lightning Bolt:3
+    reordered_hand=Lightning Bolt:0,Serra Angel:1,Grizzly Bears:2,Forest:3 foreign_err=true
+    lanes: land=true creatures=true z_mono=true brought_front=true
+    clamped=(11.2,0.0) stack_count=5 bad_stack_err=true
+    attack: bear_tapped=true angel_tapped=false arrows=2 log=Alice declares attackers at Bob: Grizzly Bears, Serra Angel.
+    attack_events=Tapped(6,true),Arrow_added,Arrow_added,Attackers_declared(s=0,n=2,tgt=1)
     |}]
 ;;

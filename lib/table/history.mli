@@ -23,9 +23,19 @@ type t =
 [@@deriving sexp, compare, equal, yojson]
 
 val create : State.t -> t
+
+(** Reconstruct history from a persisted current-state snapshot (starts with empty undo stack). *)
+val restore
+  :  state:State.t
+  -> log:Log_entry.t list
+  -> version:int
+  -> next_log_id:int
+  -> t
+
 val state : t -> State.t
 val version : t -> int
 val can_undo : t -> bool
+val undo_depth : t -> int
 val full_log : t -> Log_entry.t list
 
 (** Apply a command (including [Command.Undo]) and return updated history and new log entries. *)
@@ -35,10 +45,19 @@ val apply
   -> Command.t
   -> (t * Log_entry.t list, Error.t) Result.t
 
+(** Apply a command (including [Command.Undo]) and return updated history, new log entries,
+    and structured table events (unredacted; project through [Table_event.for_viewer]). *)
+val apply_with_events
+  :  t
+  -> actor:Seat.t
+  -> Command.t
+  -> (t * Log_entry.t list * Table_event.t list, Error.t) Result.t
+
 (** Explicitly undo the most recent command, restoring the exact prior [State.t]
     including its RNG state, while appending a public undo log entry (noting if
     the undone command had exposed hidden information). *)
 val undo : t -> actor:Seat.t -> (t * Log_entry.t list, Error.t) Result.t
+val undo_with_events : t -> actor:Seat.t -> (t * Log_entry.t list * Table_event.t list, Error.t) Result.t
 
 (** Replace current state directly for seat registration / room setup (clears no log). *)
 val update_state : t -> State.t -> t
