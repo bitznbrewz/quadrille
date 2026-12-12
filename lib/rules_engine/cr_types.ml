@@ -512,6 +512,11 @@ module Cr_object = struct
     t.deathtouch_damage_marked <- false;
     t.attached_to <- None;
     t.paired_with <- None;
+    t.exiled_by <- None;
+    t.exiled_playable_by <- None;
+    t.copy_of <- None;
+    t.chosen_label <- None;
+    t.exile_instead_of_gy <- false;
     t.entered_this_turn <- false;
     t.triggered_this_turn <- 0;
     t.activated_this_turn <- 0;
