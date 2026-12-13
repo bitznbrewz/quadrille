@@ -143,6 +143,7 @@ type player_state =
   ; mutable commander_casts : int
   ; commander_damage_from : int Array.t
   ; mutable standing_yield : Action.Standing_yield.t option
+  ; mutable hold_priority : bool
   ; mutable drew_from_empty_library : bool
   ; mutable cards_drawn_this_turn : int
   ; mutable spells_cast_this_turn : int
@@ -5582,6 +5583,7 @@ let rec advance t : Engine_intf.Step_result.t =
                | Some o -> Finished o
                | None ->
                  if List.is_empty t.stack
+                    && not (Array.exists t.players ~f:(fun p -> p.alive && p.hold_priority))
                  then (
                    advance_phase t;
                    advance t)
@@ -5718,7 +5720,7 @@ and run_priority_step t =
     let choices = List.map pairs ~f:fst in
     let internals = List.map pairs ~f:snd in
     let auto_pass_reason =
-      if List.length choices <= 1
+      if (not (player t seat).hold_priority) && List.length choices <= 1
       then Some "no_legal_non_pass_actions"
       else if standing_yield_allows_pass t seat
       then Some "standing_yield_policy"
@@ -7236,6 +7238,7 @@ let create ~game_id ~seed ?(max_turns = 25) ?(enable_talk = true) ~decks () =
             ; commander_casts = 0
             ; commander_damage_from = Array.create ~len:4 0
             ; standing_yield = None
+            ; hold_priority = false
             ; drew_from_empty_library = false
             ; cards_drawn_this_turn = 0
             ; spells_cast_this_turn = 0
@@ -7323,6 +7326,24 @@ let create ~game_id ~seed ?(max_turns = 25) ?(enable_talk = true) ~decks () =
 (* ========================================================================= *)
 
 module Inspect = struct
+  module Stack_item_info = struct
+    type t =
+      { stack_id : Ids.Stack_item_id.t
+      ; source_card_id : Ids.Card_instance_id.t
+      ; controller : Seat.t
+      ; card_name : string
+      ; oracle_text : string
+      ; target : Action.Target.t option
+      }
+    [@@deriving sexp, compare, equal]
+  end
+
+  let in_combat_phase (phase : Phase.t) =
+    match phase with
+    | Begin_combat | Declare_attackers | Declare_blockers | Combat_damage | End_combat -> true
+    | Untap | Upkeep | Draw | Precombat_main | Postcombat_main | End_step | Cleanup -> false
+  ;;
+
   let turn t = t.turn
   let phase t = t.phase
   let active_seat t = t.active_seat
@@ -7331,13 +7352,69 @@ module Inspect = struct
   let is_alive t s = (player t s).alive
   let outcome t = t.outcome
   let mana_pool t s = (player t s).mana_pool
+
+  let open_mana_sources t s =
+    let p = player t s in
+    Cr_mana.total_available_mana ~pool:p.mana_pool ~sources:(untapped_mana_sources t s)
+  ;;
+
   let hand t s = List.map (player t s).hand ~f:(obj_exn t)
   let library t s = List.map (player t s).library ~f:(obj_exn t)
   let graveyard t s = List.map (player t s).graveyard ~f:(obj_exn t)
   let exile t s = List.map (player t s).exile ~f:(obj_exn t)
   let command_zone t s = List.map (player t s).command_zone ~f:(obj_exn t)
   let battlefield t = List.map t.battlefield ~f:(obj_exn t)
+  let find_object t id = find_obj t id
+
+  let all_objects t =
+    Hashtbl.fold t.objects ~init:Ids.Card_instance_id.Map.empty ~f:(fun ~key ~data acc ->
+      Map.set acc ~key ~data)
+  ;;
+
   let stack_labels t = List.map t.stack ~f:(fun s -> s.card_name)
+
+  let stack_entries t : Stack_item_info.t list =
+    List.map t.stack ~f:(fun s ->
+      ({ stack_id = s.stack_id
+       ; source_card_id = s.source_card_id
+       ; controller = s.controller
+       ; card_name = s.card_name
+       ; oracle_text = s.oracle_text
+       ; target = s.target
+       }
+       : Stack_item_info.t))
+  ;;
+
+  let combat_attackers t =
+    if not (in_combat_phase t.phase)
+    then []
+    else
+      List.filter_map t.combat.attacks ~f:(fun a ->
+        match find_obj t a.attacker with
+        | Some o when Zone.equal o.zone Battlefield && not o.phased_out ->
+          Some (a.attacker, a.defender)
+        | _ -> None)
+  ;;
+
+  let combat_blockers t =
+    if not (in_combat_phase t.phase)
+    then []
+    else
+      List.filter_map t.combat.blocks ~f:(fun b ->
+        match find_obj t b.blocker, find_obj t b.attacker with
+        | Some bo, Some ao
+          when Zone.equal bo.zone Battlefield
+               && (not bo.phased_out)
+               && Zone.equal ao.zone Battlefield
+               && not ao.phased_out -> Some (b.blocker, b.attacker)
+        | _ -> None)
+  ;;
+
+  let standing_yield t s = (player t s).standing_yield
+  let set_standing_yield t s y = (player t s).standing_yield <- y
+  let hold_priority t s = (player t s).hold_priority
+  let set_hold_priority t s b = (player t s).hold_priority <- b
+  let pending_prompt t = t.pending_prompt
   let evaluated_battlefield t = evaluate_battlefield t
   let evaluated_object t id = Map.find (evaluate_battlefield t) id
   let commander_damage t ~defender ~from_commander_owner =

@@ -12,6 +12,18 @@ include Engine_intf.S
 
 (** Rich CR inspection & deterministic scenario helpers for rules testing. *)
 module Inspect : sig
+  module Stack_item_info : sig
+    type t =
+      { stack_id : Ids.Stack_item_id.t
+      ; source_card_id : Ids.Card_instance_id.t
+      ; controller : Seat.t
+      ; card_name : string
+      ; oracle_text : string
+      ; target : Action.Target.t option
+      }
+    [@@deriving sexp, compare, equal]
+  end
+
   val turn : t -> int
   val phase : t -> Phase.t
   val active_seat : t -> Seat.t
@@ -20,13 +32,24 @@ module Inspect : sig
   val is_alive : t -> Seat.t -> bool
   val outcome : t -> Event.Game_outcome.t option
   val mana_pool : t -> Seat.t -> Mana_pool.t
+  val open_mana_sources : t -> Seat.t -> int
   val hand : t -> Seat.t -> Cr_object.t list
   val library : t -> Seat.t -> Cr_object.t list
   val graveyard : t -> Seat.t -> Cr_object.t list
   val exile : t -> Seat.t -> Cr_object.t list
   val command_zone : t -> Seat.t -> Cr_object.t list
   val battlefield : t -> Cr_object.t list
+  val find_object : t -> Ids.Card_instance_id.t -> Cr_object.t option
+  val all_objects : t -> Cr_object.t Ids.Card_instance_id.Map.t
   val stack_labels : t -> string list
+  val stack_entries : t -> Stack_item_info.t list
+  val combat_attackers : t -> (Ids.Card_instance_id.t * Seat.t) list
+  val combat_blockers : t -> (Ids.Card_instance_id.t * Ids.Card_instance_id.t) list
+  val standing_yield : t -> Seat.t -> Action.Standing_yield.t option
+  val set_standing_yield : t -> Seat.t -> Action.Standing_yield.t option -> unit
+  val hold_priority : t -> Seat.t -> bool
+  val set_hold_priority : t -> Seat.t -> bool -> unit
+  val pending_prompt : t -> (Seat.t * Action.Prompt_kind.t) option
   val evaluated_battlefield : t -> Evaluated_characteristics.t Ids.Card_instance_id.Map.t
   val evaluated_object : t -> Ids.Card_instance_id.t -> Evaluated_characteristics.t option
   val commander_damage : t -> defender:Seat.t -> from_commander_owner:Seat.t -> int

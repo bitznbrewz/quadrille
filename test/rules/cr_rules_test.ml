@@ -3620,3 +3620,361 @@ let%expect_test "Review 2 Items 7 & 10: Lossless eval_cache invalidates on -17 l
     CR 704.5p removed-subtype Equipment unattached: attached=false
     |}]
 ;;
+
+(* ========================================================================= *)
+(*  VTT Inspection Helpers, Full Control (hold_priority), & Playful Shove    *)
+(* ========================================================================= *)
+
+let%expect_test "Inspect helpers: stack_entries, combat_attackers/blockers, open_mana_sources, pending_prompt, find_object, max_turns" =
+  let pod = load_playgroup_pod () in
+  let eng =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 99)
+      ~seed:42
+      ~max_turns:200
+      ~enable_talk:false
+      ~decks:Sample_decks.default_pod
+      ()
+    |> Result.ok_or_failwith
+  in
+  (* 1. open_mana_sources & find_object / all_objects *)
+  let m0 = Cr_engine.Inspect.open_mana_sources eng Seat_0 in
+  let mountain =
+    Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Mountain")
+  in
+  let island =
+    Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Island")
+  in
+  let m1 = Cr_engine.Inspect.open_mana_sources eng Seat_0 in
+  Cr_engine.Inspect.add_mana eng Seat_0 (Color R) 1;
+  let m2 = Cr_engine.Inspect.open_mana_sources eng Seat_0 in
+  let found_ok =
+    match Cr_engine.Inspect.find_object eng mountain.id with
+    | Some o -> String.equal o.oracle.name "Mountain"
+    | None -> false
+  in
+  let missing_ok =
+    Option.is_none (Cr_engine.Inspect.find_object eng (Ids.Card_instance_id.of_int 999999))
+  in
+  let all_has_island = Map.mem (Cr_engine.Inspect.all_objects eng) island.id in
+  (* 2. stack_entries top-of-stack ordering & pending_prompt *)
+  let bear =
+    Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Baleful Strix")
+  in
+  let blocker =
+    Cr_engine.Inspect.put_on_battlefield
+      eng
+      ~owner:Seat_1
+      (mk_card ~power:0 ~toughness:5 "Test Blocker")
+  in
+  let _pl1 = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 (find_pod_card pod "Plains") in
+  let swords =
+    Cr_engine.Inspect.put_in_hand eng ~owner:Seat_1 (find_pod_card pod "Swords to Plowshares")
+  in
+  let _pl0 = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Plains") in
+  let shove =
+    Cr_engine.Inspect.put_in_hand eng ~owner:Seat_0 (find_pod_card pod "Playful Shove")
+  in
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
+  let prompt_before = Option.is_some (Cr_engine.Inspect.pending_prompt eng) in
+  let atk_before_combat = List.length (Cr_engine.Inspect.combat_attackers eng) in
+  let blk_before_combat = List.length (Cr_engine.Inspect.combat_blockers eng) in
+  (* Seat_0 casts Playful Shove targeting Seat_1; Seat_1 responds with Swords targeting bear *)
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; target = Some (Player Seat_1); _ } ->
+           Ids.Card_instance_id.equal card_id shove.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  let prompt_on_seat1 =
+    match
+      pass_until_phase_or_prompt eng ~stop_on:(fun seat prompt ->
+        Seat.equal seat Seat_1
+        && match prompt with
+           | Priority _ -> true
+           | _ -> false)
+    with
+    | Needs_decision { seat = Seat_1; prompt = Priority choices; _ } ->
+      let p_matches =
+        match Cr_engine.Inspect.pending_prompt eng with
+        | Some (Seat_1, Priority _) -> true
+        | _ -> false
+      in
+      let idx =
+        find_choice_idx choices ~f:(function
+          | Cast_spell { card_id; target = Some (Permanent tid); _ } ->
+            Ids.Card_instance_id.equal card_id swords.id
+            && Ids.Card_instance_id.equal tid bear.id
+          | _ -> false)
+        |> Option.value_exn
+      in
+      Cr_engine.apply_action eng Seat_1 (Choose_legal_index { index = idx; mana_constraint = None })
+      |> Result.ok_or_failwith;
+      p_matches
+    | _ -> assert false
+  in
+  let stack_names =
+    List.map (Cr_engine.Inspect.stack_entries eng) ~f:(fun e ->
+      sprintf "%s(%s)" e.card_name (Seat.to_string e.controller))
+  in
+  let stack_top_source_matches =
+    match Cr_engine.Inspect.stack_entries eng with
+    | top :: _ ->
+      Ids.Card_instance_id.equal top.source_card_id swords.id
+      && Option.equal Action.Target.equal top.target (Some (Permanent bear.id))
+    | [] -> false
+  in
+  Cr_engine.Inspect.resolve_all_stack eng;
+  let stack_after_resolve = List.length (Cr_engine.Inspect.stack_entries eng) in
+  (* 3. combat_attackers & combat_blockers inside vs outside combat *)
+  let attacker =
+    Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Urabrask")
+  in
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Declare_attackers;
+  ignore (Cr_engine.advance eng : Engine_intf.Step_result.t);
+  let prompt_is_attackers =
+    match Cr_engine.Inspect.pending_prompt eng with
+    | Some (Seat_0, Declare_attackers _) -> true
+    | _ -> false
+  in
+  Cr_engine.apply_action
+    eng
+    Seat_0
+    (Declare_attackers [ { attacker = attacker.id; defender = Seat_1 } ])
+  |> Result.ok_or_failwith;
+  let atk_in_combat =
+    Cr_engine.Inspect.combat_attackers eng
+    |> List.map ~f:(fun (id, def) -> Ids.Card_instance_id.equal id attacker.id, Seat.to_string def)
+  in
+  (match
+     pass_until_phase_or_prompt eng ~stop_on:(fun seat prompt ->
+       Seat.equal seat Seat_1
+       && match prompt with
+          | Declare_blockers _ -> true
+          | _ -> false)
+   with
+   | Needs_decision { seat = Seat_1; prompt = Declare_blockers _; _ } ->
+     Cr_engine.apply_action
+       eng
+       Seat_1
+       (Declare_blockers [ { blocker = blocker.id; attacker = attacker.id } ])
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  let blk_in_combat =
+    Cr_engine.Inspect.combat_blockers eng
+    |> List.map ~f:(fun (bid, aid) ->
+      Ids.Card_instance_id.equal bid blocker.id, Ids.Card_instance_id.equal aid attacker.id)
+  in
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun _ _ ->
+       Phase.equal (Cr_engine.Inspect.phase eng) Postcombat_main)
+     : Engine_intf.Step_result.t);
+  let atk_after_combat = List.length (Cr_engine.Inspect.combat_attackers eng) in
+  let blk_after_combat = List.length (Cr_engine.Inspect.combat_blockers eng) in
+  printf "mana: %d -> %d -> %d | find=%b missing=%b all=%b\n" m0 m1 m2 found_ok missing_ok all_has_island;
+  printf
+    "prompt_before=%b prompt_on_seat1=%b stack=[%s] top_matches=%b stack_after=%d\n"
+    prompt_before
+    prompt_on_seat1
+    (String.concat ~sep:"; " stack_names)
+    stack_top_source_matches
+    stack_after_resolve;
+  printf
+    "combat: before=(%d,%d) prompt_atk=%b atk=%s blk=%s after=(%d,%d)\n"
+    atk_before_combat
+    blk_before_combat
+    prompt_is_attackers
+    (Sexp.to_string ([%sexp_of: (bool * string) list] atk_in_combat))
+    (Sexp.to_string ([%sexp_of: (bool * bool) list] blk_in_combat))
+    atk_after_combat
+    blk_after_combat;
+  [%expect
+    {|
+    mana: 0 -> 2 -> 3 | find=true missing=true all=true
+    prompt_before=false prompt_on_seat1=true stack=[Swords to Plowshares(Seat_1); Playful Shove(Seat_0)] top_matches=true stack_after=0
+    combat: before=(0,0) prompt_atk=true atk=((true Seat_1)) blk=((true true)) after=(0,0)
+    |}]
+;;
+
+let%expect_test "Inspect.set_hold_priority (Full Control) and Inspect.set_standing_yield" =
+  let pod = load_playgroup_pod () in
+  let eng = make_test_engine () in
+  (* Default hold_priority is false *)
+  let default_hp = Cr_engine.Inspect.hold_priority eng Seat_1 in
+  (* Put a Playful Shove in Seat_0's hand + 2 Mountains so Seat_0 can cast it;
+     Seat_1 has 0 open mana (tapped out, no legal non-pass actions). *)
+  let _m1 = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Mountain") in
+  let _m2 = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Mountain") in
+  let shove1 = Cr_engine.Inspect.put_in_hand eng ~owner:Seat_0 (find_pod_card pod "Playful Shove") in
+  let shove2 = Cr_engine.Inspect.put_in_hand eng ~owner:Seat_0 (find_pod_card pod "Playful Shove") in
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
+  (* Case A: hold_priority = false -> Seat_1 auto-passes after Seat_0 casts and passes *)
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; target = Some (Player Seat_1); _ } ->
+           Ids.Card_instance_id.equal card_id shove1.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  let seat1_prompted_without_hold = ref false in
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun seat _ ->
+       if Seat.equal seat Seat_1 then seat1_prompted_without_hold := true;
+       List.is_empty (Cr_engine.Inspect.stack_entries eng))
+     : Engine_intf.Step_result.t);
+  (* Case B: hold_priority = true -> Seat_1 stops with [Pass] even while tapped out! *)
+  Cr_engine.Inspect.set_hold_priority eng Seat_1 true;
+  let hp_enabled = Cr_engine.Inspect.hold_priority eng Seat_1 in
+  Cr_engine.Inspect.add_mana eng Seat_0 (Color R) 2;
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; target = Some (Player Seat_1); _ } ->
+           Ids.Card_instance_id.equal card_id shove2.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  let seat1_choices_with_hold =
+    match
+      pass_until_phase_or_prompt eng ~stop_on:(fun seat _ -> Seat.equal seat Seat_1)
+    with
+    | Needs_decision { seat = Seat_1; prompt = Priority choices; _ } ->
+      let names = List.map choices ~f:Action.Legal_choice.describe in
+      Cr_engine.apply_action eng Seat_1 (Pass { standing_yield = None }) |> Result.ok_or_failwith;
+      names
+    | _ -> assert false
+  in
+  (* Case C: standing_yield round-trip, auto-pass under hold_priority, and clearing while another seat is waiting *)
+  let sy0 = Cr_engine.Inspect.standing_yield eng Seat_1 in
+  Cr_engine.Inspect.set_standing_yield eng Seat_1 (Some Until_my_turn);
+  let sy1 = Cr_engine.Inspect.standing_yield eng Seat_1 in
+  Cr_engine.Inspect.set_standing_yield eng Seat_1 (Some Until_combat);
+  let sy2 = Cr_engine.Inspect.standing_yield eng Seat_1 in
+  Cr_engine.Inspect.set_standing_yield eng Seat_1 (Some Wake_on_high_leverage);
+  let sy3 = Cr_engine.Inspect.standing_yield eng Seat_1 in
+  Cr_engine.Inspect.set_standing_yield eng Seat_1 None;
+  let sy4 = Cr_engine.Inspect.standing_yield eng Seat_1 in
+  (* Explicit standing_yield = Some Until_my_turn still auto-passes throughout Seat_0's turn
+     even with hold_priority = true, waking Seat_1 only on Seat_1's own turn! *)
+  Cr_engine.Inspect.set_standing_yield eng Seat_1 (Some Until_my_turn);
+  let seat1_prompted_during_seat0_turn = ref false in
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun seat _ ->
+       if Seat.equal seat Seat_1 && Seat.equal (Cr_engine.Inspect.active_seat eng) Seat_0
+       then seat1_prompted_during_seat0_turn := true;
+       Seat.equal seat Seat_1 && Seat.equal (Cr_engine.Inspect.active_seat eng) Seat_1)
+     : Engine_intf.Step_result.t);
+  let woke_on_seat1_turn = Seat.equal (Cr_engine.Inspect.active_seat eng) Seat_1 in
+  (* Clearing standing_yield while another seat (Seat_0) is waiting on a pending decision ->
+     Seat_1 MUST stop once priority reaches Seat_1! *)
+  Cr_engine.Inspect.set_hold_priority eng Seat_0 true;
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
+  Cr_engine.Inspect.set_standing_yield eng Seat_1 (Some Until_my_turn);
+  let seat0_waiting =
+    match Cr_engine.advance eng with
+    | Needs_decision { seat = Seat_0; prompt = Priority _; _ } -> true
+    | _ -> false
+  in
+  Cr_engine.Inspect.set_standing_yield eng Seat_1 None;
+  let seat1_stopped_after_clear =
+    match
+      pass_until_phase_or_prompt eng ~stop_on:(fun seat _ -> Seat.equal seat Seat_1)
+    with
+    | Needs_decision { seat = Seat_1; prompt = Priority [ Pass ]; _ } -> true
+    | _ -> false
+  in
+  printf
+    "hold_priority: default=%b enabled=%b prompted_without=%b choices_with=[%s] prompted_in_seat0_turn=%b woke_on_seat1_turn=%b\n"
+    default_hp
+    hp_enabled
+    !seat1_prompted_without_hold
+    (String.concat ~sep:", " seat1_choices_with_hold)
+    !seat1_prompted_during_seat0_turn
+    woke_on_seat1_turn;
+  printf
+    "standing_yield round-trip: %s -> %s -> %s -> %s -> %s | seat0_waiting=%b stopped_after_clear=%b\n"
+    (Sexp.to_string ([%sexp_of: Action.Standing_yield.t option] sy0))
+    (Sexp.to_string ([%sexp_of: Action.Standing_yield.t option] sy1))
+    (Sexp.to_string ([%sexp_of: Action.Standing_yield.t option] sy2))
+    (Sexp.to_string ([%sexp_of: Action.Standing_yield.t option] sy3))
+    (Sexp.to_string ([%sexp_of: Action.Standing_yield.t option] sy4))
+    seat0_waiting
+    seat1_stopped_after_clear;
+  [%expect
+    {|
+    hold_priority: default=false enabled=true prompted_without=false choices_with=[Pass priority] prompted_in_seat0_turn=false woke_on_seat1_turn=true
+    standing_yield round-trip: () -> (Until_my_turn) -> (Until_combat) -> (Wake_on_high_leverage) -> () | seat0_waiting=true stopped_after_clear=true
+    |}]
+;;
+
+let%expect_test "Playful Shove deals 1 damage to target player, draws 1 card, and emits Life_changed" =
+  let pod = load_playgroup_pod () in
+  let eng = make_test_engine () in
+  let _m1 = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Mountain") in
+  let _m2 = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Mountain") in
+  let shove = Cr_engine.Inspect.put_in_hand eng ~owner:Seat_0 (find_pod_card pod "Playful Shove") in
+  let life_before = Cr_engine.Inspect.life eng Seat_1 in
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
+  let hand_before_cast = List.length (Cr_engine.Inspect.hand eng Seat_0) in
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; target = Some (Player Seat_1); _ } ->
+           Ids.Card_instance_id.equal card_id shove.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  let hand_after_cast = List.length (Cr_engine.Inspect.hand eng Seat_0) in
+  let stack_entry_ok =
+    match Cr_engine.Inspect.stack_entries eng with
+    | [ e ] ->
+      String.equal e.card_name "Playful Shove"
+      && Seat.equal e.controller Seat_0
+      && Option.equal Action.Target.equal e.target (Some (Player Seat_1))
+    | _ -> false
+  in
+  Cr_engine.Inspect.resolve_all_stack eng;
+  let life_after = Cr_engine.Inspect.life eng Seat_1 in
+  let hand_after_resolve = List.length (Cr_engine.Inspect.hand eng Seat_0) in
+  let life_events =
+    Cr_engine.events eng
+    |> List.filter_map ~f:(fun (ev : Event.t) ->
+      match ev.payload with
+      | Life_changed { seat; old_life; new_life; reason } ->
+        Some (sprintf "%s:%d->%d(%s)" (Seat.to_string seat) old_life new_life reason)
+      | _ -> None)
+  in
+  printf
+    "Playful Shove: stack_ok=%b life=%d->%d hand=%d->%d->%d life_events=[%s]\n"
+    stack_entry_ok
+    life_before
+    life_after
+    hand_before_cast
+    hand_after_cast
+    hand_after_resolve
+    (String.concat ~sep:"; " life_events);
+  [%expect
+    {|
+    Playful Shove: stack_ok=true life=40->39 hand=8->7->8 life_events=[Seat_1:40->39(Playful Shove)]
+    |}]
+;;
