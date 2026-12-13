@@ -1,0 +1,1104 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  BotEngine,
+  BotEngineName,
+  BotPresetDeck,
+  CardRef,
+  PlayerView,
+  RulesAction,
+  RulesAttackAssignment,
+  RulesBlockAssignment,
+  RulesLegalChoice,
+  RulesPrompt,
+  RulesSeatReadiness,
+  RulesStateView,
+  RulesTarget,
+  Seat,
+  TableView,
+  VisibleObject,
+  activeFace,
+  faceImageUrl,
+  resolveCard,
+} from '../protocol';
+import { tableStore } from '../store/tableStore';
+import { sfx } from '../engine/sfx';
+
+/* ==================== SHARED RESOLUTION HELPERS ==================== */
+
+interface ResolvedBoardObj {
+  obj: VisibleObject;
+  player: PlayerView;
+  card: CardRef | null;
+}
+
+function findObjectInView(
+  oid: number,
+  view: TableView,
+  catalog: ReadonlyMap<number, CardRef>,
+): ResolvedBoardObj | null {
+  for (const player of view.players) {
+    const found =
+      player.battlefield.find((o) => o.id === oid) ??
+      player.hand.find((o) => o.id === oid) ??
+      player.command.find((o) => o.id === oid) ??
+      player.graveyard.find((o) => o.id === oid) ??
+      player.exile.find((o) => o.id === oid);
+    if (found) {
+      return { obj: found, player, card: resolveCard(found, catalog) };
+    }
+  }
+  return null;
+}
+
+function formatObjectPT(obj: VisibleObject, card: CardRef | null): string | null {
+  if (!card) return null;
+  const face = activeFace(card, obj.active_face);
+  if (face.power === null || face.toughness === null) return null;
+  return `${face.power}/${face.toughness}`;
+}
+
+export interface ResolvedTargetDisplay {
+  badge: string;
+  label: string;
+  sub: string;
+  tone: 'player' | 'permanent' | 'stack' | 'neutral';
+  hoverCard?: CardRef | null;
+  hoverObj?: VisibleObject;
+}
+
+export function resolveRulesTargetDisplay(
+  target: RulesTarget | null,
+  fallbackDescription: string,
+  view: TableView,
+  catalog: ReadonlyMap<number, CardRef>,
+  mySeat: Seat | null,
+): ResolvedTargetDisplay {
+  if (!target) {
+    return {
+      badge: 'SPELL',
+      label: fallbackDescription,
+      sub: 'No target',
+      tone: 'neutral',
+    };
+  }
+  if (target[0] === 'Player') {
+    const seat = target[1];
+    const p = view.players.find((pl) => pl.seat === seat);
+    const isMe = mySeat !== null && seat === mySeat;
+    return {
+      badge: 'PLAYER',
+      label: p ? `${p.name}${isMe ? ' (You)' : ''}` : `Seat ${seat + 1}`,
+      sub: p ? `${p.life} life` : `Seat ${seat + 1}`,
+      tone: 'player',
+    };
+  }
+  if (target[0] === 'Permanent') {
+    const oid = target[1];
+    const resolved = findObjectInView(oid, view, catalog);
+    if (resolved) {
+      const pt = formatObjectPT(resolved.obj, resolved.card);
+      const parts: string[] = [resolved.player.name];
+      if (pt) parts.push(pt);
+      if (resolved.obj.tapped) parts.push('Tapped');
+      return {
+        badge: 'PERM',
+        label: resolved.card?.name ?? `Permanent #${oid}`,
+        sub: parts.join(' · '),
+        tone: 'permanent',
+        hoverCard: resolved.card,
+        hoverObj: resolved.obj,
+      };
+    }
+    return {
+      badge: 'PERM',
+      label: fallbackDescription || `Permanent #${oid}`,
+      sub: `#${oid}`,
+      tone: 'permanent',
+    };
+  }
+  // Stack_item
+  const sid = target[1];
+  const st = view.stack.find((s) => s.id === sid);
+  if (st) {
+    const ctrl = view.players.find((p) => p.seat === st.controller);
+    const card = resolveCard(st, catalog);
+    return {
+      badge: 'STACK',
+      label: st.label,
+      sub: `${ctrl?.name ?? `Seat ${st.controller + 1}`}'s spell on stack`,
+      tone: 'stack',
+      hoverCard: card,
+    };
+  }
+  return {
+    badge: 'STACK',
+    label: fallbackDescription || `Stack #${sid}`,
+    sub: `Stack item #${sid}`,
+    tone: 'stack',
+  };
+}
+
+/* ==================== 1. RULES-ENFORCED LOBBY PANEL ==================== */
+
+export interface RulesLobbyPanelProps {
+  rulesState: RulesStateView;
+  maxSeats: number;
+  mySeat: Seat | null;
+  presets: BotPresetDeck[];
+  canManageBots: boolean;
+  addingBot: boolean;
+  onLoadPresetDeck: (presetId: string) => void;
+  onOpenDeckImport: () => void;
+  onAddBotSeat: (seatNumber: number) => void;
+  onFillBotsAndStart: (engine: BotEngine) => void;
+  onStartRulesGame: () => void;
+  onSwitchToManual: () => void;
+}
+
+export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
+  rulesState,
+  maxSeats,
+  mySeat,
+  presets,
+  canManageBots,
+  addingBot,
+  onLoadPresetDeck,
+  onOpenDeckImport,
+  onAddBotSeat,
+  onFillBotsAndStart,
+  onStartRulesGame,
+  onSwitchToManual,
+}) => {
+  const [fillEngine, setFillEngine] = useState<BotEngineName>('Heuristic');
+  const [selectedPresetId, setSelectedPresetId] = useState<string>(presets[0]?.id ?? '');
+
+  useEffect(() => {
+    if (!selectedPresetId && presets.length > 0) {
+      setSelectedPresetId(presets[0].id);
+    }
+  }, [presets, selectedPresetId]);
+
+  const seatCount = Math.max(4, maxSeats, rulesState.seats_readiness.length);
+  const readinessBySeat = useMemo(() => {
+    const map = new Map<Seat, RulesSeatReadiness>();
+    for (const s of rulesState.seats_readiness) {
+      map.set(s.seat, s);
+    }
+    return map;
+  }, [rulesState.seats_readiness]);
+
+  const myReadiness = mySeat !== null ? readinessBySeat.get(mySeat) ?? null : null;
+  const openSeatsCount = Math.max(0, seatCount - rulesState.seats_readiness.length);
+  const quickPresets = presets.slice(0, 6);
+
+  return (
+    <div className="rules-lobby-stage">
+      <div className="rules-lobby-card">
+        <div className="rules-lobby-head">
+          <div>
+            <div className="rules-lobby-eyebrow">CR ENGINE · RULES-ENFORCED MODE</div>
+            <h2>Commander Table Lobby</h2>
+            <p className="rules-lobby-sub">
+              Full rules enforcement: legal phase timing, stack priority, combat prompts, and Arena-style smart auto-pass.
+            </p>
+          </div>
+          {mySeat !== null && (
+            <button
+              type="button"
+              className="rules-mode-back-btn"
+              onClick={onSwitchToManual}
+              title="Switch room back to freeform Manual Sandbox mode"
+            >
+              Switch to Manual Sandbox
+            </button>
+          )}
+        </div>
+
+        {/* 4-Seat Readiness Grid */}
+        <div className="rules-seat-grid">
+          {Array.from({ length: seatCount }, (_, idx) => {
+            const seatInfo = readinessBySeat.get(idx);
+            const isMe = mySeat !== null && idx === mySeat;
+            if (!seatInfo) {
+              return (
+                <div key={idx} className="rules-seat-tile is-open">
+                  <div className="rules-seat-top">
+                    <span className="seat-index">{String(idx + 1).padStart(2, '0')}</span>
+                    <span className="rules-seat-name muted">Open Seat</span>
+                    <span className="rules-status-pill open">Open</span>
+                  </div>
+                  <div className="rules-seat-deck-line muted">
+                    Invite a friend or fill with a bot
+                  </div>
+                  {canManageBots && (
+                    <div className="rules-seat-open-act">
+                      <button
+                        type="button"
+                        disabled={addingBot}
+                        onClick={() => onAddBotSeat(idx + 1)}
+                      >
+                        {addingBot ? 'Seating…' : '+ Seat Bot'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            }
+
+            const statusKind = seatInfo.deck_valid
+              ? 'ready'
+              : seatInfo.deck_error
+                ? 'error'
+                : 'waiting';
+
+            return (
+              <div
+                key={idx}
+                className={`rules-seat-tile status-${statusKind} ${isMe ? 'is-me' : ''}`}
+              >
+                <div className="rules-seat-top">
+                  <span className="seat-index">{String(seatInfo.seat + 1).padStart(2, '0')}</span>
+                  <span className="rules-seat-name">{seatInfo.name}</span>
+                  {isMe && <span className="tag self">You</span>}
+                  {seatInfo.is_bot && <span className="tag bot">Bot</span>}
+                  <span className={`rules-status-pill ${statusKind}`}>
+                    {statusKind === 'ready'
+                      ? '✓ Ready'
+                      : statusKind === 'error'
+                        ? '✕ Invalid'
+                        : 'Needs Deck'}
+                  </span>
+                </div>
+                <div className="rules-seat-deck-line">
+                  {seatInfo.commander_name ? (
+                    <>
+                      <strong>{seatInfo.commander_name}</strong>
+                      {seatInfo.deck_name && seatInfo.deck_name !== seatInfo.commander_name && (
+                        <span className="rules-deck-sub"> · {seatInfo.deck_name}</span>
+                      )}
+                    </>
+                  ) : seatInfo.deck_name ? (
+                    <strong>{seatInfo.deck_name}</strong>
+                  ) : (
+                    <span className="muted">No deck loaded yet</span>
+                  )}
+                </div>
+                {seatInfo.deck_error && (
+                  <div className="rules-seat-error">{seatInfo.deck_error}</div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Local Human Seat Deck Picker */}
+        {mySeat !== null && (
+          <div className="rules-deck-picker-box">
+            <div className="rules-deck-picker-head">
+              <div>
+                <strong>Your Deck</strong>{' '}
+                {myReadiness?.deck_valid ? (
+                  <span className="rules-deck-ready-note">
+                    Loaded: {myReadiness.commander_name ?? myReadiness.deck_name}
+                  </span>
+                ) : (
+                  <span className="rules-deck-needed-note">
+                    Pick a 1-click preset or import a custom decklist
+                  </span>
+                )}
+              </div>
+              <button type="button" onClick={onOpenDeckImport}>
+                Import Custom Deck…
+              </button>
+            </div>
+
+            {presets.length > 0 && (
+              <>
+                <div className="rules-preset-chips">
+                  {quickPresets.map((p) => {
+                    const isLoaded =
+                      myReadiness?.deck_name === p.name ||
+                      myReadiness?.commander_name === p.commander;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`rules-preset-chip ${isLoaded ? 'is-loaded' : ''}`}
+                        onClick={() => {
+                          setSelectedPresetId(p.id);
+                          onLoadPresetDeck(p.id);
+                        }}
+                        title={`${p.name} — Commander: ${p.commander} (${p.source_label})`}
+                      >
+                        <span className="rules-preset-name">{p.name}</span>
+                        <span className="rules-preset-cmdr">{p.commander}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {presets.length > quickPresets.length && (
+                  <div className="rules-preset-select-row">
+                    <select
+                      value={selectedPresetId}
+                      onChange={(e) => setSelectedPresetId(e.target.value)}
+                    >
+                      {presets.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} — {p.commander} ({p.source_label})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={!selectedPresetId}
+                      onClick={() => selectedPresetId && onLoadPresetDeck(selectedPresetId)}
+                    >
+                      Load Preset
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {/* Launch Bar */}
+        <div className="rules-lobby-footer">
+          <div className="rules-fill-bot-group">
+            <span className="rules-fill-label">Bot Engine:</span>
+            <div className="rules-segmented-pill" role="group" aria-label="Bot engine for quick start">
+              <button
+                type="button"
+                className={fillEngine === 'Heuristic' ? 'is-active' : ''}
+                onClick={() => setFillEngine('Heuristic')}
+              >
+                Heuristic
+              </button>
+              <button
+                type="button"
+                className={fillEngine === 'Sparky_llm' ? 'is-active' : ''}
+                onClick={() => setFillEngine('Sparky_llm')}
+              >
+                Sparky LLM
+              </button>
+            </div>
+            <button
+              type="button"
+              className="rules-quickstart-btn"
+              disabled={mySeat === null || !myReadiness?.deck_valid}
+              onClick={() => onFillBotsAndStart([fillEngine])}
+              title={
+                myReadiness?.deck_valid
+                  ? 'Fill remaining open seats with bots and launch the 4-player CR game immediately'
+                  : 'Pick a preset deck (or import one) for your seat above first'
+              }
+            >
+              ✦ Fill Open Seats with Bots &amp; Start
+              {openSeatsCount > 0 ? ` (+${openSeatsCount})` : ''}
+            </button>
+          </div>
+
+          <div className="rules-start-group">
+            {!rulesState.can_start && rulesState.start_blocker && (
+              <span className="rules-start-blocker">{rulesState.start_blocker}</span>
+            )}
+            <button
+              type="button"
+              className="primary rules-start-btn"
+              disabled={!rulesState.can_start || mySeat === null}
+              onClick={onStartRulesGame}
+            >
+              Start Rules Game
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* ==================== 2. TARGET PICKER OVERLAY ==================== */
+
+export interface TargetPickerOverlayProps {
+  cardName: string;
+  choices: RulesLegalChoice[];
+  view: TableView;
+  catalog: ReadonlyMap<number, CardRef>;
+  mySeat: Seat | null;
+  onSelectChoice: (choice: RulesLegalChoice) => void;
+  onCancel: () => void;
+}
+
+export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
+  cardName,
+  choices,
+  view,
+  catalog,
+  mySeat,
+  onSelectChoice,
+  onCancel,
+}) => {
+  const firstSpell = choices.find((c) => c.kind[0] === 'Cast_spell');
+  const manaVal =
+    firstSpell && firstSpell.kind[0] === 'Cast_spell'
+      ? firstSpell.kind[1].effective_mana_value
+      : null;
+
+  return (
+    <div className="rules-dock-bar target-picker-bar" role="dialog" aria-label={`Choose target for ${cardName}`}>
+      <div className="rules-dock-head">
+        <div className="rules-dock-title">
+          <span className="rules-dock-badge cobalt">CHOOSE TARGET</span>
+          <strong>{cardName}</strong>
+          {manaVal !== null && <span className="rules-dock-meta">MV {manaVal}</span>}
+          <span className="rules-dock-sub">
+            Select a legal target to cast immediately ({choices.length} options)
+          </span>
+        </div>
+        <button type="button" onClick={onCancel}>
+          Cancel (Esc)
+        </button>
+      </div>
+      <div className="target-picker-grid">
+        {choices.map((choice) => {
+          const target = choice.kind[0] === 'Cast_spell' ? choice.kind[1].target : null;
+          const display = resolveRulesTargetDisplay(
+            target,
+            choice.description,
+            view,
+            catalog,
+            mySeat,
+          );
+          return (
+            <button
+              key={choice.index}
+              type="button"
+              className={`target-choice-btn tone-${display.tone}`}
+              onClick={() => {
+                tableStore.setHovered(null);
+                sfx.cast();
+                onSelectChoice(choice);
+              }}
+              onPointerEnter={(e) => {
+                if (display.hoverCard) {
+                  tableStore.setHovered({
+                    card: display.hoverCard,
+                    activeFace: display.hoverObj?.active_face ?? 0,
+                    obj: display.hoverObj,
+                    anchorX: e.clientX,
+                  });
+                }
+              }}
+              onPointerLeave={() => tableStore.setHovered(null)}
+            >
+              <span className={`target-kind-tag tone-${display.tone}`}>{display.badge}</span>
+              <span className="target-choice-text">
+                <strong>{display.label}</strong>
+                <span>{display.sub}</span>
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+/* ==================== 3. DECLARE ATTACKERS BAR ==================== */
+
+interface DeclareAttackersBarProps {
+  eligibleAttackers: number[];
+  legalDefenders: Seat[];
+  view: TableView;
+  catalog: ReadonlyMap<number, CardRef>;
+  onSubmit: (assignments: RulesAttackAssignment[]) => void;
+}
+
+const DeclareAttackersBar: React.FC<DeclareAttackersBarProps> = ({
+  eligibleAttackers,
+  legalDefenders,
+  view,
+  catalog,
+  onSubmit,
+}) => {
+  const promptKey = `${eligibleAttackers.join(',')}::${legalDefenders.join(',')}`;
+  const [assignments, setAssignments] = useState<Record<number, Seat>>({});
+
+  useEffect(() => {
+    setAssignments({});
+  }, [promptKey]);
+
+  const defenders = useMemo(
+    () =>
+      legalDefenders.map((seat) => {
+        const p = view.players.find((pl) => pl.seat === seat);
+        return { seat, name: p?.name ?? `Seat ${seat + 1}`, life: p?.life ?? 0 };
+      }),
+    [legalDefenders, view.players],
+  );
+
+  const selectedList: RulesAttackAssignment[] = useMemo(
+    () =>
+      Object.entries(assignments).map(([atkStr, defender]) => ({
+        attacker: Number(atkStr),
+        defender,
+      })),
+    [assignments],
+  );
+
+  const toggleAttack = (attackerId: number, defenderSeat: Seat) => {
+    setAssignments((prev) => {
+      const next = { ...prev };
+      if (next[attackerId] === defenderSeat) {
+        delete next[attackerId];
+      } else {
+        next[attackerId] = defenderSeat;
+      }
+      return next;
+    });
+  };
+
+  const assignAllTo = (defenderSeat: Seat) => {
+    const next: Record<number, Seat> = {};
+    for (const id of eligibleAttackers) {
+      next[id] = defenderSeat;
+    }
+    setAssignments(next);
+  };
+
+  return (
+    <div className="rules-dock-bar combat-attack-bar" role="region" aria-label="Declare Attackers">
+      <div className="rules-dock-head">
+        <div className="rules-dock-title">
+          <span className="rules-dock-badge vermilion">DECLARE ATTACKERS</span>
+          <strong>
+            Choose attackers &amp; defenders ({eligibleAttackers.length} eligible)
+          </strong>
+        </div>
+        <div className="rules-dock-actions">
+          {defenders.length > 0 && eligibleAttackers.length > 1 && (
+            <div className="combat-quick-all">
+              {defenders.map((d) => (
+                <button
+                  key={d.seat}
+                  type="button"
+                  onClick={() => assignAllTo(d.seat)}
+                  title={`Send all eligible creatures at ${d.name}`}
+                >
+                  All → {d.name}
+                </button>
+              ))}
+              {selectedList.length > 0 && (
+                <button type="button" onClick={() => setAssignments({})}>
+                  Clear
+                </button>
+              )}
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              tableStore.setHovered(null);
+              onSubmit([]);
+            }}
+          >
+            No Attacks
+          </button>
+          <button
+            type="button"
+            className={selectedList.length > 0 ? 'warn' : 'primary'}
+            onClick={() => {
+              tableStore.setHovered(null);
+              if (selectedList.length > 0) sfx.attack();
+              onSubmit(selectedList);
+            }}
+          >
+            ⚔ Attack with Selected ({selectedList.length})
+          </button>
+        </div>
+      </div>
+
+      <div className="combat-creature-list">
+        {eligibleAttackers.map((oid) => {
+          const resolved = findObjectInView(oid, view, catalog);
+          const card = resolved?.card ?? null;
+          const face = card ? activeFace(card, resolved?.obj.active_face ?? 0) : null;
+          const thumb = faceImageUrl(face, 'small');
+          const pt = resolved ? formatObjectPT(resolved.obj, card) : null;
+          const assignedDefender = assignments[oid];
+
+          return (
+            <div
+              key={oid}
+              className={`combat-unit-card ${assignedDefender !== undefined ? 'is-assigned' : ''}`}
+              onPointerEnter={(e) => {
+                if (card) {
+                  tableStore.setHovered({
+                    card,
+                    activeFace: resolved?.obj.active_face ?? 0,
+                    obj: resolved?.obj,
+                    anchorX: e.clientX,
+                  });
+                }
+              }}
+              onPointerLeave={() => tableStore.setHovered(null)}
+            >
+              <div className="combat-unit-info">
+                {thumb ? (
+                  <img
+                    className="combat-unit-thumb"
+                    src={thumb}
+                    alt={card?.name ?? `#${oid}`}
+                    crossOrigin="anonymous"
+                    draggable={false}
+                  />
+                ) : (
+                  <span className="combat-unit-glyph">⚔</span>
+                )}
+                <div className="combat-unit-meta">
+                  <span className="combat-unit-name">{card?.name ?? `Creature #${oid}`}</span>
+                  {pt && <span className="combat-unit-pt">{pt}</span>}
+                </div>
+              </div>
+              <div className="combat-defender-pills">
+                {defenders.map((d) => {
+                  const isPicked = assignedDefender === d.seat;
+                  return (
+                    <button
+                      key={d.seat}
+                      type="button"
+                      className={`combat-def-pill ${isPicked ? 'is-selected' : ''}`}
+                      onClick={() => toggleAttack(oid, d.seat)}
+                    >
+                      {isPicked ? '⚔ ' : ''}
+                      {d.name} <span className="combat-life-mini">({d.life})</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+/* ==================== 4. DECLARE BLOCKERS BAR ==================== */
+
+interface DeclareBlockersBarProps {
+  incomingAttackers: number[];
+  eligibleBlockers: number[];
+  view: TableView;
+  catalog: ReadonlyMap<number, CardRef>;
+  onSubmit: (assignments: RulesBlockAssignment[]) => void;
+}
+
+const DeclareBlockersBar: React.FC<DeclareBlockersBarProps> = ({
+  incomingAttackers,
+  eligibleBlockers,
+  view,
+  catalog,
+  onSubmit,
+}) => {
+  const promptKey = `${incomingAttackers.join(',')}::${eligibleBlockers.join(',')}`;
+  // Maps blocker object_id -> attacker object_id
+  const [blocks, setBlocks] = useState<Record<number, number>>({});
+
+  useEffect(() => {
+    setBlocks({});
+  }, [promptKey]);
+
+  const blockAssignments: RulesBlockAssignment[] = useMemo(
+    () =>
+      Object.entries(blocks).map(([blkStr, attacker]) => ({
+        blocker: Number(blkStr),
+        attacker,
+      })),
+    [blocks],
+  );
+
+  const toggleBlock = (blockerId: number, attackerId: number) => {
+    setBlocks((prev) => {
+      const next = { ...prev };
+      if (next[blockerId] === attackerId) {
+        delete next[blockerId];
+      } else {
+        next[blockerId] = attackerId;
+      }
+      return next;
+    });
+  };
+
+  return (
+    <div className="rules-dock-bar combat-block-bar" role="region" aria-label="Declare Blockers">
+      <div className="rules-dock-head">
+        <div className="rules-dock-title">
+          <span className="rules-dock-badge cobalt">DECLARE BLOCKERS</span>
+          <strong>
+            Assign blockers to incoming attackers ({incomingAttackers.length} attacking ·{' '}
+            {eligibleBlockers.length} available blockers)
+          </strong>
+        </div>
+        <div className="rules-dock-actions">
+          {blockAssignments.length > 0 && (
+            <button type="button" onClick={() => setBlocks({})}>
+              Clear
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              tableStore.setHovered(null);
+              onSubmit([]);
+            }}
+          >
+            No Blocks
+          </button>
+          <button
+            type="button"
+            className="primary"
+            onClick={() => {
+              tableStore.setHovered(null);
+              onSubmit(blockAssignments);
+            }}
+          >
+            🛡 Confirm Blocks ({blockAssignments.length})
+          </button>
+        </div>
+      </div>
+
+      <div className="combat-creature-list">
+        {incomingAttackers.map((atkId) => {
+          const resolvedAtk = findObjectInView(atkId, view, catalog);
+          const atkCard = resolvedAtk?.card ?? null;
+          const atkFace = atkCard ? activeFace(atkCard, resolvedAtk?.obj.active_face ?? 0) : null;
+          const atkThumb = faceImageUrl(atkFace, 'small');
+          const atkPt = resolvedAtk ? formatObjectPT(resolvedAtk.obj, atkCard) : null;
+          const assignedBlockersHere = eligibleBlockers.filter((bId) => blocks[bId] === atkId);
+
+          return (
+            <div
+              key={atkId}
+              className={`combat-unit-card is-incoming ${
+                assignedBlockersHere.length > 0 ? 'is-blocked' : ''
+              }`}
+              onPointerEnter={(e) => {
+                if (atkCard) {
+                  tableStore.setHovered({
+                    card: atkCard,
+                    activeFace: resolvedAtk?.obj.active_face ?? 0,
+                    obj: resolvedAtk?.obj,
+                    anchorX: e.clientX,
+                  });
+                }
+              }}
+              onPointerLeave={() => tableStore.setHovered(null)}
+            >
+              <div className="combat-unit-info">
+                {atkThumb ? (
+                  <img
+                    className="combat-unit-thumb"
+                    src={atkThumb}
+                    alt={atkCard?.name ?? `#${atkId}`}
+                    crossOrigin="anonymous"
+                    draggable={false}
+                  />
+                ) : (
+                  <span className="combat-unit-glyph">⚔</span>
+                )}
+                <div className="combat-unit-meta">
+                  <span className="combat-unit-name">
+                    {atkCard?.name ?? `Attacker #${atkId}`}
+                  </span>
+                  <span className="combat-unit-sub">
+                    {resolvedAtk?.player.name ?? 'Opponent'}
+                    {atkPt ? ` · ${atkPt}` : ''}
+                  </span>
+                </div>
+              </div>
+
+              <div className="combat-defender-pills">
+                {eligibleBlockers.length === 0 ? (
+                  <span className="muted" style={{ fontSize: 11 }}>
+                    No eligible blockers
+                  </span>
+                ) : (
+                  eligibleBlockers.map((blkId) => {
+                    const resolvedBlk = findObjectInView(blkId, view, catalog);
+                    const blkCard = resolvedBlk?.card ?? null;
+                    const blkPt = resolvedBlk ? formatObjectPT(resolvedBlk.obj, blkCard) : null;
+                    const assignedTo = blocks[blkId];
+                    const isBlockingThis = assignedTo === atkId;
+                    const isBlockingOther = assignedTo !== undefined && assignedTo !== atkId;
+
+                    return (
+                      <button
+                        key={blkId}
+                        type="button"
+                        className={`combat-def-pill blocker-pill ${
+                          isBlockingThis ? 'is-selected' : ''
+                        } ${isBlockingOther ? 'is-other' : ''}`}
+                        onClick={() => toggleBlock(blkId, atkId)}
+                        onPointerEnter={(e) => {
+                          e.stopPropagation();
+                          if (blkCard) {
+                            tableStore.setHovered({
+                              card: blkCard,
+                              activeFace: resolvedBlk?.obj.active_face ?? 0,
+                              obj: resolvedBlk?.obj,
+                              anchorX: e.clientX,
+                            });
+                          }
+                        }}
+                        title={
+                          isBlockingThis
+                            ? 'Click to unassign blocker'
+                            : isBlockingOther
+                              ? 'Currently blocking another attacker — click to reassign here'
+                              : 'Click to block this attacker'
+                        }
+                      >
+                        {isBlockingThis ? '🛡 ' : ''}
+                        {blkCard?.name ?? `Blocker #${blkId}`}
+                        {blkPt && <span className="combat-life-mini"> ({blkPt})</span>}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+/* ==================== 5. CHOOSE OPTIONS MODAL ==================== */
+
+interface ChooseOptionsModalProps {
+  header: string;
+  minChoices: number;
+  maxChoices: number;
+  options: string[];
+  onSubmit: (indices: number[]) => void;
+}
+
+const ChooseOptionsModal: React.FC<ChooseOptionsModalProps> = ({
+  header,
+  minChoices,
+  maxChoices,
+  options,
+  onSubmit,
+}) => {
+  const promptKey = `${header}::${minChoices}::${maxChoices}::${options.join('|')}`;
+  const [selected, setSelected] = useState<number[]>([]);
+
+  useEffect(() => {
+    setSelected([]);
+  }, [promptKey]);
+
+  const toggleIndex = (idx: number) => {
+    setSelected((prev) => {
+      if (prev.includes(idx)) {
+        return prev.filter((x) => x !== idx);
+      }
+      if (maxChoices === 1) {
+        return [idx];
+      }
+      if (prev.length >= maxChoices) {
+        return prev;
+      }
+      return [...prev, idx].sort((a, b) => a - b);
+    });
+  };
+
+  const valid = selected.length >= minChoices && selected.length <= maxChoices;
+  const countPrompt =
+    minChoices === maxChoices
+      ? `Choose exactly ${minChoices}`
+      : `Choose ${minChoices} to ${maxChoices}`;
+
+  return (
+    <div className="modal-backdrop">
+      <div className="modal-box rules-choice-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <div>
+            <div className="rules-lobby-eyebrow">DECISION PROMPT</div>
+            <h2>{header}</h2>
+          </div>
+          <span className="rules-choice-counter">
+            {selected.length} / {maxChoices}
+          </span>
+        </div>
+        <div className="modal-body">
+          <p className="modal-muted-note" style={{ marginTop: 0, marginBottom: 10 }}>
+            {countPrompt} option{maxChoices === 1 ? '' : 's'}.
+          </p>
+          <div className="rules-options-list">
+            {options.map((opt, idx) => {
+              const isPicked = selected.includes(idx);
+              const atCap = !isPicked && maxChoices > 1 && selected.length >= maxChoices;
+              return (
+                <button
+                  key={idx}
+                  type="button"
+                  disabled={atCap}
+                  className={`rules-option-btn ${isPicked ? 'is-selected' : ''}`}
+                  onClick={() => toggleIndex(idx)}
+                >
+                  <span className="rules-option-check">{isPicked ? '✓' : String(idx + 1)}</span>
+                  <span className="rules-option-text">{opt}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <div className="modal-footer">
+          <button
+            type="button"
+            className="primary"
+            disabled={!valid}
+            onClick={() => onSubmit([...selected].sort((a, b) => a - b))}
+          >
+            Confirm Selection
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* ==================== 6. UNIFIED RULES PROMPT BAR ==================== */
+
+export interface RulesPromptOverlayProps {
+  prompt: RulesPrompt | null;
+  view: TableView;
+  catalog: ReadonlyMap<number, CardRef>;
+  onRulesAction: (action: RulesAction) => void;
+}
+
+export const RulesPromptOverlay: React.FC<RulesPromptOverlayProps> = ({
+  prompt,
+  view,
+  catalog,
+  onRulesAction,
+}) => {
+  if (!prompt || prompt[0] === 'Priority') return null;
+
+  if (prompt[0] === 'Declare_attackers') {
+    return (
+      <DeclareAttackersBar
+        eligibleAttackers={prompt[1].eligible_attackers}
+        legalDefenders={prompt[1].legal_defenders}
+        view={view}
+        catalog={catalog}
+        onSubmit={(assignments) => onRulesAction(['Declare_attackers', { assignments }])}
+      />
+    );
+  }
+
+  if (prompt[0] === 'Declare_blockers') {
+    return (
+      <DeclareBlockersBar
+        incomingAttackers={prompt[1].incoming_attackers}
+        eligibleBlockers={prompt[1].eligible_blockers}
+        view={view}
+        catalog={catalog}
+        onSubmit={(assignments) => onRulesAction(['Declare_blockers', { assignments }])}
+      />
+    );
+  }
+
+  if (prompt[0] === 'Choose_options') {
+    return (
+      <ChooseOptionsModal
+        header={prompt[1].header}
+        minChoices={prompt[1].min_choices}
+        maxChoices={prompt[1].max_choices}
+        options={prompt[1].options}
+        onSubmit={(indices) => onRulesAction(['Choose_option_indices', { indices }])}
+      />
+    );
+  }
+
+  return null;
+};
+
+/* ==================== 7. GAME OVER BANNER ==================== */
+
+export interface GameOverBannerProps {
+  winner: Seat | null;
+  reason: string;
+  players: PlayerView[];
+  mySeat: Seat | null;
+  onReturnToLobby?: () => void;
+  onSwitchToManual?: () => void;
+}
+
+export const GameOverBanner: React.FC<GameOverBannerProps> = ({
+  winner,
+  reason,
+  players,
+  mySeat,
+  onReturnToLobby,
+  onSwitchToManual,
+}) => {
+  const [collapsed, setCollapsed] = useState(false);
+  const winnerPlayer = winner !== null ? players.find((p) => p.seat === winner) : null;
+  const didIWin = winner !== null && mySeat !== null && winner === mySeat;
+
+  if (collapsed) {
+    return (
+      <div className="game-over-mini-bar">
+        <span>
+          <strong>Game Over:</strong>{' '}
+          {winnerPlayer ? `${winnerPlayer.name} wins` : 'Game finished'} — {reason}
+        </span>
+        <button type="button" onClick={() => setCollapsed(false)}>
+          Show Details
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="game-over-banner" role="status">
+      <div className="game-over-main">
+        <span className="game-over-emblem" aria-hidden="true">
+          {didIWin ? '★' : '❖'}
+        </span>
+        <div>
+          <div className="game-over-eyebrow">
+            {didIWin ? 'VICTORY · GAME COMPLETE' : 'GAME COMPLETE'}
+          </div>
+          <div className="game-over-title">
+            {winnerPlayer
+              ? `${winnerPlayer.name} wins the pod!`
+              : winner !== null
+                ? `Seat ${winner + 1} wins the pod!`
+                : 'Game ended in a draw'}
+          </div>
+          <div className="game-over-reason">{reason}</div>
+        </div>
+      </div>
+      <div className="game-over-actions">
+        {onReturnToLobby && (
+          <button type="button" className="primary" onClick={onReturnToLobby}>
+            Back to Rules Lobby
+          </button>
+        )}
+        {onSwitchToManual && (
+          <button type="button" onClick={onSwitchToManual}>
+            Manual Sandbox
+          </button>
+        )}
+        <button type="button" onClick={() => setCollapsed(true)}>
+          Inspect Board
+        </button>
+      </div>
+    </div>
+  );
+};

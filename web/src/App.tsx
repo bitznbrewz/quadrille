@@ -1,14 +1,25 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
+  ALL_STEPS,
   ArrowSource,
   BotControlAction,
+  BotEngine,
   BotPresetDeck,
   BotSeatInfo,
+  CardRef,
   ClientMsg,
   Command,
   QueuedBotConfig,
+  RulesAction,
+  RulesLegalChoice,
+  RulesMode,
+  RulesPlayerMeta,
+  RulesStandingYield,
+  RulesStateView,
   Seat,
   ServerMsg,
+  VisibleLogEntry,
+  VisibleObject,
   cmd,
   viewerSeat,
 } from './protocol';
@@ -37,6 +48,12 @@ import {
 } from './components/Modals';
 import { OpponentFocusDrawer } from './components/OpponentFocusDrawer';
 import { PlayerArea } from './components/PlayerArea';
+import {
+  GameOverBanner,
+  RulesLobbyPanel,
+  RulesPromptOverlay,
+  TargetPickerOverlay,
+} from './components/RulesOverlay';
 import { StressHud } from './components/StressHud';
 import { TurnSkeletonBar } from './components/TurnSkeletonBar';
 import { VfxCanvas } from './components/VfxCanvas';
@@ -90,6 +107,29 @@ const ThemeToggle: React.FC<{ theme: AtelierTheme }> = ({ theme }) => (
   </button>
 );
 
+function classifyLogTone(entry: VisibleLogEntry): string {
+  if (entry.kind[0] !== 'Action') return '';
+  const text = entry.text;
+  if (
+    /\b(takes?|deals?|dealt)\b.*\bdamage\b|\bloses?\s+\d+\s+life\b|\blife\s*[-−]\d+|\bcombat damage\b|\battacks?\b|\bblocks?\b|\bblocked\b|\beliminated\b|\bdefeated\b|\bdies\b|\bdestroyed\b|\bcommander damage\b/i.test(
+      text,
+    )
+  ) {
+    return 'log-tone-damage';
+  }
+  if (/\bgains?\s+\d+\s+life\b|\blife\s*\+\d+/i.test(text)) {
+    return 'log-tone-heal';
+  }
+  if (
+    /\bcasts?\b|\bresolves?\b|\bresolved\b|\bcountered\b|\btriggers?\b|\benters?\s+the\s+battlefield\b|\bplays?\s+/i.test(
+      text,
+    )
+  ) {
+    return 'log-tone-spell';
+  }
+  return '';
+}
+
 const ChatLogPanel: React.FC<{
   mySeat: Seat | null;
   onCommand: (c: Command) => number;
@@ -127,11 +167,17 @@ const ChatLogPanel: React.FC<{
         </button>
       </div>
       <div className="log-list">
-        {filteredLogs.map((entry) => (
-          <div key={entry.id} className={`log-item kind-${entry.kind[0]}`}>
-            {entry.text}
-          </div>
-        ))}
+        {filteredLogs.map((entry) => {
+          const tone = classifyLogTone(entry);
+          return (
+            <div key={entry.id} className={`log-item kind-${entry.kind[0]} ${tone}`}>
+              {tone === 'log-tone-damage' && <span className="log-tone-glyph" aria-hidden="true">⚔</span>}
+              {tone === 'log-tone-heal' && <span className="log-tone-glyph" aria-hidden="true">+</span>}
+              {tone === 'log-tone-spell' && <span className="log-tone-glyph" aria-hidden="true">✦</span>}
+              <span>{entry.text}</span>
+            </div>
+          );
+        })}
         <div ref={logEndRef} />
       </div>
       <form
@@ -165,9 +211,18 @@ export const App: React.FC = () => {
   const [nameInput, setNameInput] = useState(() => localStorage.getItem('quadrille-table:name') ?? '');
   const [maxSeatsInput, setMaxSeatsInput] = useState(4);
   const [joinAsSpectator, setJoinAsSpectator] = useState(false);
+  const [selectedTableMode, setSelectedTableMode] = useState<'Rules_enforced' | 'Manual'>(
+    'Rules_enforced',
+  );
 
   const [joinedRoom, setJoinedRoom] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
+  const [rulesState, setRulesState] = useState<RulesStateView | null>(null);
+  const [pendingCardChoices, setPendingCardChoices] = useState<{
+    cardId: number;
+    cardName: string;
+    choices: RulesLegalChoice[];
+  } | null>(null);
   // Store subscriptions — NOTE: App does NOT subscribe to hover, drag, selection, or optimistic positions!
   const { viewer, view, version, canUndo, catalog } = useTableView();
   const ui = useTableUi();
@@ -213,6 +268,10 @@ export const App: React.FC = () => {
   const pendingLobbyBotsRef = useRef<QueuedBotConfig[]>([]);
   const pendingAddBotRef = useRef<{ seq: number; prevBotCount: number } | null>(null);
   const botSeatsCountRef = useRef(0);
+  const pendingDesiredRulesModeRef = useRef<RulesMode | null>(null);
+  const modeFallbackTimerRef = useRef<number | null>(null);
+  const rulesStateRef = useRef<RulesStateView | null>(null);
+  rulesStateRef.current = rulesState;
 
   useEffect(() => {
     fetch('/api/bot-presets')
@@ -244,6 +303,10 @@ export const App: React.FC = () => {
     if (keepaliveTimerRef.current !== null) {
       clearInterval(keepaliveTimerRef.current);
       keepaliveTimerRef.current = null;
+    }
+    if (modeFallbackTimerRef.current !== null) {
+      clearTimeout(modeFallbackTimerRef.current);
+      modeFallbackTimerRef.current = null;
     }
     if (wsRef.current) {
       const ws = wsRef.current;
@@ -278,6 +341,9 @@ export const App: React.FC = () => {
     tableStore.resetSession();
     botSeatsCountRef.current = 0;
     pendingAddBotRef.current = null;
+    pendingDesiredRulesModeRef.current = null;
+    setRulesState(null);
+    setPendingCardChoices(null);
     setAddingBot(false);
     setHasHumanPlayers(false);
     setBotSeats([]);
@@ -297,12 +363,71 @@ export const App: React.FC = () => {
     stressCtrlRef.current = null;
     tableStore.setStressMode(false);
     tableStore.resetSession();
+    setRulesState(null);
+    setPendingCardChoices(null);
     setJoinedRoom(null);
     setConnected(false);
     const url = new URL(window.location.href);
     url.searchParams.delete('stress');
     window.history.replaceState({}, '', url.toString());
   }, []);
+
+  const sendSetRulesMode = useCallback(
+    (mode: RulesMode) => {
+      const seq = seqRef.current++;
+      sendMsg(['Set_rules_mode', { seq, mode }]);
+    },
+    [sendMsg],
+  );
+
+  const sendLoadPresetDeck = useCallback(
+    (preset_id: string) => {
+      const seq = seqRef.current++;
+      sendMsg(['Load_preset_deck', { seq, preset_id }]);
+    },
+    [sendMsg],
+  );
+
+  const sendFillBotsAndStartRules = useCallback(
+    (engine: BotEngine) => {
+      const seq = seqRef.current++;
+      sendMsg(['Fill_bots_and_start_rules', { seq, engine }]);
+    },
+    [sendMsg],
+  );
+
+  const sendStartRulesGame = useCallback(
+    (seed: number | null = null) => {
+      const seq = seqRef.current++;
+      sendMsg(['Start_rules_game', { seq, seed }]);
+    },
+    [sendMsg],
+  );
+
+  const sendRulesAction = useCallback(
+    (action: RulesAction) => {
+      const seq = seqRef.current++;
+      setPendingCardChoices(null);
+      sendMsg(['Rules_action', { seq, action }]);
+    },
+    [sendMsg],
+  );
+
+  const sendSetStandingYield = useCallback(
+    (standing_yield: RulesStandingYield | null) => {
+      const seq = seqRef.current++;
+      sendMsg(['Set_rules_standing_yield', { seq, standing_yield }]);
+    },
+    [sendMsg],
+  );
+
+  const sendSetHoldPriority = useCallback(
+    (hold_priority: boolean) => {
+      const seq = seqRef.current++;
+      sendMsg(['Set_rules_hold_priority', { seq, hold_priority }]);
+    },
+    [sendMsg],
+  );
 
   const sendAddBot = useCallback(
     (cfg: QueuedBotConfig) => {
@@ -359,6 +484,8 @@ export const App: React.FC = () => {
 
       botSeatsCountRef.current = 0;
       pendingAddBotRef.current = null;
+      setRulesState(null);
+      setPendingCardChoices(null);
       setAddingBot(false);
       setHasHumanPlayers(false);
       setBotSeats([]);
@@ -405,6 +532,20 @@ export const App: React.FC = () => {
               if (w.token) {
                 localStorage.setItem(tokenStorageKey(w.room), w.token);
               }
+              if (pendingDesiredRulesModeRef.current && w.viewer[0] === 'Seat') {
+                if (modeFallbackTimerRef.current !== null) {
+                  clearTimeout(modeFallbackTimerRef.current);
+                }
+                modeFallbackTimerRef.current = window.setTimeout(() => {
+                  modeFallbackTimerRef.current = null;
+                  const desired = pendingDesiredRulesModeRef.current;
+                  if (desired && rulesStateRef.current === null && ws.readyState === WebSocket.OPEN) {
+                    pendingDesiredRulesModeRef.current = null;
+                    const seq = seqRef.current++;
+                    ws.send(JSON.stringify(['Set_rules_mode', { seq, mode: desired }] as ClientMsg));
+                  }
+                }, 250);
+              }
               if (pendingLobbyBotsRef.current.length > 0) {
                 const queued = [...pendingLobbyBotsRef.current];
                 pendingLobbyBotsRef.current = [];
@@ -423,6 +564,21 @@ export const App: React.FC = () => {
                       },
                     ] as ClientMsg),
                   );
+                }
+              }
+            } else if (msg[0] === 'Rules_state') {
+              const rs = msg[1];
+              setRulesState(rs);
+              if (modeFallbackTimerRef.current !== null) {
+                clearTimeout(modeFallbackTimerRef.current);
+                modeFallbackTimerRef.current = null;
+              }
+              if (pendingDesiredRulesModeRef.current) {
+                const desired = pendingDesiredRulesModeRef.current;
+                pendingDesiredRulesModeRef.current = null;
+                if (rs.phase[0] === 'Lobby' && rs.mode[0] !== desired[0]) {
+                  const seq = seqRef.current++;
+                  ws.send(JSON.stringify(['Set_rules_mode', { seq, mode: desired }] as ClientMsg));
                 }
               }
             } else if (msg[0] === 'Bots') {
@@ -529,6 +685,142 @@ export const App: React.FC = () => {
   );
   const castableSet = useMemo(() => new Set(view?.castable_ids ?? []), [view?.castable_ids]);
 
+  const isRulesEnforced = rulesState?.mode[0] === 'Rules_enforced';
+  const isRulesLobby = Boolean(isRulesEnforced && rulesState?.phase[0] === 'Lobby');
+  const isRulesActive = Boolean(isRulesEnforced && rulesState?.phase[0] === 'Active');
+  const isRulesFinished = Boolean(isRulesEnforced && rulesState?.phase[0] === 'Finished');
+  const isRulesLocked = isRulesActive || isRulesFinished;
+
+  const playableCardSet = useMemo(
+    () => new Set(rulesState?.playable_card_ids ?? []),
+    [rulesState?.playable_card_ids],
+  );
+
+  const priorityChoices = useMemo<RulesLegalChoice[]>(() => {
+    if (!isRulesActive || rulesState?.pending_prompt?.[0] !== 'Priority') return [];
+    return rulesState.pending_prompt[1].choices;
+  }, [isRulesActive, rulesState?.pending_prompt]);
+
+  const playableCardLabels = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const c of priorityChoices) {
+      if (c.kind[0] === 'Play_land') {
+        map.set(c.kind[1].card_id, 'LAND');
+      } else if (c.kind[0] === 'Cast_spell') {
+        map.set(c.kind[1].card_id, 'CAST');
+      }
+    }
+    return map;
+  }, [priorityChoices]);
+
+  const rulesPlayerMetaBySeat = useMemo(() => {
+    const map = new Map<Seat, RulesPlayerMeta>();
+    for (const pm of rulesState?.players_meta ?? []) {
+      map.set(pm.seat, pm);
+    }
+    return map;
+  }, [rulesState?.players_meta]);
+
+  const attackingIds = useMemo(
+    () => new Set((rulesState?.combat.attackers ?? []).map((a) => a.attacker)),
+    [rulesState?.combat.attackers],
+  );
+  const blockingIds = useMemo(
+    () => new Set((rulesState?.combat.blockers ?? []).map((b) => b.blocker)),
+    [rulesState?.combat.blockers],
+  );
+
+  // Automatically close Target Picker whenever the server prompt changes
+  useEffect(() => {
+    setPendingCardChoices(null);
+  }, [rulesState?.pending_prompt]);
+
+  const handleRulesCardClick = useCallback(
+    (obj: VisibleObject, card: CardRef | null, isPlayable: boolean) => {
+      if (!isRulesActive || !rulesState || !view) return;
+
+      if (isPlayable) {
+        const matching = priorityChoices.filter(
+          (c) =>
+            (c.kind[0] === 'Play_land' && c.kind[1].card_id === obj.id) ||
+            (c.kind[0] === 'Cast_spell' && c.kind[1].card_id === obj.id),
+        );
+        if (matching.length === 1) {
+          if (matching[0].kind[0] === 'Play_land') {
+            sfx.drop();
+          } else {
+            sfx.cast();
+          }
+          sendRulesAction(['Choose_legal_index', { index: matching[0].index }]);
+          return;
+        }
+        if (matching.length > 1) {
+          setPendingCardChoices({
+            cardId: obj.id,
+            cardName: card?.name ?? 'Spell',
+            choices: matching,
+          });
+          return;
+        }
+        showToast('No legal play available for that card right now.');
+        return;
+      }
+
+      // Explain why the card isn't currently playable
+      const promptKind = rulesState.pending_prompt?.[0];
+      if (promptKind === 'Declare_attackers') {
+        showToast('Finish declaring attackers before playing cards.');
+        return;
+      }
+      if (promptKind === 'Declare_blockers') {
+        showToast('Finish declaring blockers before playing cards.');
+        return;
+      }
+      if (promptKind === 'Choose_options') {
+        showToast('Complete the active choice prompt first.');
+        return;
+      }
+      if (mySeat === null || rulesState.awaiting_seat !== mySeat || promptKind !== 'Priority') {
+        showToast('Waiting for priority.');
+        return;
+      }
+
+      const stepKey = view.step[0];
+      const stepLabel = ALL_STEPS.find((s) => s.key === stepKey)?.label ?? stepKey;
+      const isMainPhase = stepKey === 'First_main' || stepKey === 'Second_main';
+      if (card?.is_land) {
+        if (view.active_player !== mySeat) {
+          showToast("Can't play lands on another player's turn.");
+        } else if (!isMainPhase) {
+          showToast(`Can't play lands during ${stepLabel} — Main phase only.`);
+        } else if (view.stack.length > 0) {
+          showToast("Can't play lands while the stack isn't empty.");
+        } else {
+          showToast("You've already played a land this turn.");
+        }
+        return;
+      }
+
+      const typeLower = (card?.type_line ?? '').toLowerCase();
+      const oracleLower = (card?.oracle_text ?? '').toLowerCase();
+      const isInstantSpeed = typeLower.includes('instant') || oracleLower.includes('flash');
+      if (!isInstantSpeed) {
+        if (view.active_player !== mySeat) {
+          showToast("Can't cast sorcery-speed spells on another player's turn.");
+        } else if (!isMainPhase) {
+          showToast(`Can't play during ${stepLabel} — Main phase or Instant/Flash only.`);
+        } else if (view.stack.length > 0) {
+          showToast("Can't cast sorcery-speed spells while the stack isn't empty.");
+        } else {
+          showToast('Not enough mana or no legal target.');
+        }
+      } else {
+        showToast('Not enough mana, timing not legal, or no legal target.');
+      }
+    },
+    [isRulesActive, rulesState, view, priorityChoices, sendRulesAction, mySeat, showToast],
+  );
+
   const focusedOpponent = useMemo(
     () =>
       ui.focusedOpponentSeat !== null && view
@@ -559,6 +851,7 @@ export const App: React.FC = () => {
         return;
       }
       if (e.key === 'Escape') {
+        setPendingCardChoices(null);
         setPendingAttachSource(null);
         setPendingArrow(null);
         setContextMenu(null);
@@ -573,6 +866,17 @@ export const App: React.FC = () => {
         return;
       }
       if (mySeat === null) return;
+
+      // In Rules-Enforced mode, Space passes CR priority and manual sandbox hotkeys are disabled
+      if (isRulesLocked) {
+        if (!e.metaKey && !e.ctrlKey && !e.altKey && (e.code === 'Space' || e.key === ' ')) {
+          if (isRulesActive && rulesState?.pending_prompt?.[0] === 'Priority') {
+            e.preventDefault();
+            sendRulesAction(['Pass', { standing_yield: null }]);
+          }
+        }
+        return;
+      }
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
@@ -644,7 +948,17 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [joinedRoom, view, mySeat, sendCommand, showToast]);
+  }, [
+    joinedRoom,
+    view,
+    mySeat,
+    isRulesLocked,
+    isRulesActive,
+    rulesState?.pending_prompt,
+    sendRulesAction,
+    sendCommand,
+    showToast,
+  ]);
 
   const handleImportDeck = useCallback(
     (decklist_text: string, shuffle_and_draw_opening: boolean) => {
@@ -714,6 +1028,10 @@ export const App: React.FC = () => {
               .sort(([a], [b]) => parseInt(a, 10) - parseInt(b, 10))
               .map(([, cfg]) => cfg);
             pendingLobbyBotsRef.current = queued;
+            pendingDesiredRulesModeRef.current =
+              !joinAsSpectator && selectedTableMode === 'Rules_enforced'
+                ? ['Rules_enforced']
+                : null;
             connectToRoom(roomInput, nameInput, maxSeatsInput, joinAsSpectator);
           }}
         >
@@ -728,6 +1046,33 @@ export const App: React.FC = () => {
           <p className="lobby-sub">
             2.5D spring-physics Commander arena in your browser. Open a room link to join your table — no install required.
           </p>
+
+          <div className="form-field">
+            <label>Table Mode</label>
+            <div className="table-mode-pill" role="group" aria-label="Select table mode">
+              <button
+                type="button"
+                className={selectedTableMode === 'Rules_enforced' ? 'is-selected' : ''}
+                onClick={() => setSelectedTableMode('Rules_enforced')}
+              >
+                <span>Rules-Enforced (CR Engine)</span>
+                <span className="mode-rec-tag">REC</span>
+              </button>
+              <button
+                type="button"
+                className={selectedTableMode === 'Manual' ? 'is-selected' : ''}
+                onClick={() => setSelectedTableMode('Manual')}
+              >
+                <span>Manual Sandbox</span>
+              </button>
+            </div>
+            <div className="table-mode-caption">
+              {selectedTableMode === 'Rules_enforced'
+                ? 'Full rules engine: legal timing, stack priority, combat prompts & Arena-style smart auto-pass.'
+                : 'Freeform tabletop: drag any card anywhere, manually adjust life, steps & stack.'}
+            </div>
+          </div>
+
           <div className="form-field">
             <label>Room Code</label>
             <input
@@ -864,7 +1209,8 @@ export const App: React.FC = () => {
 
   const botBySeat = new Map<Seat, BotSeatInfo>(botSeats.map((b) => [b.seat, b]));
   const canManageBots = !ui.stressMode && (mySeat !== null || !hasHumanPlayers);
-  const emptySeatCount = view && !ui.stressMode ? Math.max(0, maxSeats - view.players.length) : 0;
+  const emptySeatCount =
+    view && !ui.stressMode && !isRulesLocked ? Math.max(0, maxSeats - view.players.length) : 0;
   const totalOpponentSlots = opponents.length + emptySeatCount;
 
   return (
@@ -877,6 +1223,27 @@ export const App: React.FC = () => {
         </div>
         <span className="room-badge">{joinedRoom}</span>
         {!ui.stressMode && (
+          isRulesEnforced ? (
+            <span
+              className="mode-pill-badge cr"
+              title="Rules-Enforced CR Engine mode active"
+            >
+              CR RULES
+            </span>
+          ) : (
+            mySeat !== null && (!rulesState || rulesState.phase[0] === 'Lobby') && (
+              <button
+                type="button"
+                className="mode-switch-btn"
+                onClick={() => sendSetRulesMode(['Rules_enforced'])}
+                title="Switch this room to Rules-Enforced CR Engine mode"
+              >
+                Switch to CR Rules
+              </button>
+            )
+          )
+        )}
+        {!ui.stressMode && (
           <button
             onClick={() => {
               navigator.clipboard?.writeText(window.location.href);
@@ -887,44 +1254,48 @@ export const App: React.FC = () => {
           </button>
         )}
 
-        {mySeat !== null && (
+        {mySeat !== null && !isRulesLocked && (
           <div className="topbar-group">
             {!ui.stressMode && (
               <button className="primary" onClick={() => setShowDeckImport(true)}>
                 Import Deck
               </button>
             )}
-            <button onClick={() => setShowTokenCreator(true)}>+ Token</button>
-            <button
-              onClick={() => {
-                sfx.tap(false);
-                sendCommand(cmd.untapAll(mySeat));
-              }}
-              title="Shortcut: U"
-            >
-              Untap All
-            </button>
-            <button
-              onClick={() => {
-                sfx.draw();
-                sendCommand(cmd.draw(mySeat, 1));
-              }}
-              title="Shortcut: D"
-            >
-              Draw
-            </button>
-            <button onClick={() => sendCommand(cmd.rollDie(20))}>d20</button>
-            <button onClick={() => sendCommand(cmd.flipCoin())}>Coin</button>
-            <button
-              disabled={!canUndo}
-              onClick={() => {
-                sfx.undo();
-                sendCommand(cmd.undo());
-              }}
-              title="Shortcut: Z / Ctrl+Z"
-            >
-              Undo
-            </button>
+            {!isRulesLobby && (
+              <>
+                <button onClick={() => setShowTokenCreator(true)}>+ Token</button>
+                <button
+                  onClick={() => {
+                    sfx.tap(false);
+                    sendCommand(cmd.untapAll(mySeat));
+                  }}
+                  title="Shortcut: U"
+                >
+                  Untap All
+                </button>
+                <button
+                  onClick={() => {
+                    sfx.draw();
+                    sendCommand(cmd.draw(mySeat, 1));
+                  }}
+                  title="Shortcut: D"
+                >
+                  Draw
+                </button>
+                <button onClick={() => sendCommand(cmd.rollDie(20))}>d20</button>
+                <button onClick={() => sendCommand(cmd.flipCoin())}>Coin</button>
+                <button
+                  disabled={!canUndo}
+                  onClick={() => {
+                    sfx.undo();
+                    sendCommand(cmd.undo());
+                  }}
+                  title="Shortcut: Z / Ctrl+Z"
+                >
+                  Undo
+                </button>
+              </>
+            )}
             {view && view.arrows.length > 0 && (
               <button onClick={() => sendCommand(cmd.clearArrows())}>Clear Arrows</button>
             )}
@@ -934,7 +1305,7 @@ export const App: React.FC = () => {
         <div className="topbar-spacer" />
 
         <div className="topbar-group">
-          {view && canManageBots && emptySeatCount > 0 && (
+          {view && canManageBots && !isRulesLocked && emptySeatCount > 0 && (
             <button
               className="bot-add-topbar"
               disabled={addingBot}
@@ -1012,8 +1383,40 @@ export const App: React.FC = () => {
             <div style={{ padding: 32, color: 'var(--ink-muted)' }}>
               Connecting to room {joinedRoom}…
             </div>
+          ) : isRulesLobby && rulesState ? (
+            <RulesLobbyPanel
+              rulesState={rulesState}
+              maxSeats={maxSeats}
+              mySeat={mySeat}
+              presets={botPresets}
+              canManageBots={canManageBots}
+              addingBot={addingBot}
+              onLoadPresetDeck={sendLoadPresetDeck}
+              onOpenDeckImport={() => setShowDeckImport(true)}
+              onAddBotSeat={(seatNumber) =>
+                setAddBotModalTarget({ mode: 'table', seatNumber })
+              }
+              onFillBotsAndStart={sendFillBotsAndStartRules}
+              onStartRulesGame={() => sendStartRulesGame(null)}
+              onSwitchToManual={() => sendSetRulesMode(['Manual'])}
+            />
           ) : (
             <>
+              {isRulesFinished && rulesState?.phase[0] === 'Finished' && (
+                <GameOverBanner
+                  winner={rulesState.phase[1].winner}
+                  reason={rulesState.phase[1].reason}
+                  players={view.players}
+                  mySeat={mySeat}
+                  onReturnToLobby={
+                    mySeat !== null ? () => sendSetRulesMode(['Rules_enforced']) : undefined
+                  }
+                  onSwitchToManual={
+                    mySeat !== null ? () => sendSetRulesMode(['Manual']) : undefined
+                  }
+                />
+              )}
+
               {totalOpponentSlots > 0 && (
                 <div className={`opponents-grid count-${Math.min(5, totalOpponentSlots)}`}>
                   {opponents.map((opp) => (
@@ -1025,8 +1428,16 @@ export const App: React.FC = () => {
                       botInfo={botBySeat.get(opp.seat)}
                       isSelf={false}
                       isActiveTurn={view.active_player === opp.seat}
-                      hasPriority={view.priority === opp.seat}
+                      hasPriority={
+                        isRulesActive
+                          ? rulesState?.awaiting_seat === opp.seat
+                          : view.priority === opp.seat
+                      }
                       mySeat={mySeat}
+                      isRulesActive={isRulesLocked}
+                      rulesPlayerMeta={rulesPlayerMetaBySeat.get(opp.seat)}
+                      attackingIds={isRulesLocked ? attackingIds : undefined}
+                      blockingIds={isRulesLocked ? blockingIds : undefined}
                       pendingPickMode={pendingPickMode}
                       onCommand={sendCommand}
                       canControlBot={canManageBots}
@@ -1038,30 +1449,31 @@ export const App: React.FC = () => {
                       onPickTargetPlayer={handlePickTargetPlayer}
                     />
                   ))}
-                  {Array.from({ length: emptySeatCount }, (_, idx) => {
-                    const seatNum = view.players.length + idx + 1;
-                    return (
-                      <div key={`empty-${seatNum}`} className="empty-seat-card">
-                        <div className="empty-seat-title">Seat {seatNum} — Open Seat</div>
-                        <p className="empty-seat-sub">
-                          {canManageBots
-                            ? 'Invite a friend with the room link, or seat an AI Commander bot powered by Fourtop.'
-                            : 'Invite a friend with the room link.'}
-                        </p>
-                        {canManageBots && (
-                          <button
-                            className="primary"
-                            disabled={addingBot}
-                            onClick={() =>
-                              setAddBotModalTarget({ mode: 'table', seatNumber: seatNum })
-                            }
-                          >
-                            {addingBot ? 'Seating Bot…' : '+ Add Bot'}
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
+                  {!isRulesLocked &&
+                    Array.from({ length: emptySeatCount }, (_, idx) => {
+                      const seatNum = view.players.length + idx + 1;
+                      return (
+                        <div key={`empty-${seatNum}`} className="empty-seat-card">
+                          <div className="empty-seat-title">Seat {seatNum} — Open Seat</div>
+                          <p className="empty-seat-sub">
+                            {canManageBots
+                              ? 'Invite a friend with the room link, or seat an AI Commander bot powered by Fourtop.'
+                              : 'Invite a friend with the room link.'}
+                          </p>
+                          {canManageBots && (
+                            <button
+                              className="primary"
+                              disabled={addingBot}
+                              onClick={() =>
+                                setAddBotModalTarget({ mode: 'table', seatNumber: seatNum })
+                              }
+                            >
+                              {addingBot ? 'Seating Bot…' : '+ Add Bot'}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
                 </div>
               )}
 
@@ -1070,6 +1482,10 @@ export const App: React.FC = () => {
                 catalog={catalog}
                 mySeat={mySeat}
                 selfPlayer={selfPlayer}
+                rulesState={rulesState}
+                onRulesAction={sendRulesAction}
+                onSetStandingYield={sendSetStandingYield}
+                onSetHoldPriority={sendSetHoldPriority}
                 onCommand={sendCommand}
                 onOpenStackModal={() => setShowStackModal(true)}
                 onOpenContextMenu={handleOpenContextMenu}
@@ -1085,8 +1501,18 @@ export const App: React.FC = () => {
                       catalog={catalog}
                       isSelf={true}
                       isActiveTurn={view.active_player === selfPlayer.seat}
-                      hasPriority={view.priority === selfPlayer.seat}
+                      hasPriority={
+                        isRulesActive
+                          ? rulesState?.awaiting_seat === selfPlayer.seat
+                          : view.priority === selfPlayer.seat
+                      }
                       mySeat={mySeat}
+                      isRulesActive={isRulesLocked}
+                      rulesPlayerMeta={rulesPlayerMetaBySeat.get(selfPlayer.seat)}
+                      playableCardIds={isRulesActive ? playableCardSet : undefined}
+                      attackingIds={isRulesLocked ? attackingIds : undefined}
+                      blockingIds={isRulesLocked ? blockingIds : undefined}
+                      onRulesCardClick={handleRulesCardClick}
                       pendingPickMode={pendingPickMode}
                       onCommand={sendCommand}
                       onOpenContextMenu={handleOpenContextMenu}
@@ -1097,11 +1523,40 @@ export const App: React.FC = () => {
                     />
                   </div>
 
+                  {isRulesActive && pendingCardChoices && (
+                    <TargetPickerOverlay
+                      cardName={pendingCardChoices.cardName}
+                      choices={pendingCardChoices.choices}
+                      view={view}
+                      catalog={catalog}
+                      mySeat={mySeat}
+                      onSelectChoice={(choice) =>
+                        sendRulesAction(['Choose_legal_index', { index: choice.index }])
+                      }
+                      onCancel={() => setPendingCardChoices(null)}
+                    />
+                  )}
+
+                  {isRulesActive && rulesState?.pending_prompt && (
+                    <RulesPromptOverlay
+                      prompt={rulesState.pending_prompt}
+                      view={view}
+                      catalog={catalog}
+                      onRulesAction={sendRulesAction}
+                    />
+                  )}
+
                   <HandArc
                     player={selfPlayer}
                     catalog={catalog}
-                    castableIds={castableSet}
+                    castableIds={isRulesActive ? playableCardSet : castableSet}
                     mySeat={mySeat}
+                    isRulesActive={isRulesLocked}
+                    isMyPriority={
+                      isRulesActive && rulesState?.pending_prompt?.[0] === 'Priority'
+                    }
+                    playableCardLabels={isRulesActive ? playableCardLabels : undefined}
+                    onRulesCardClick={handleRulesCardClick}
                     onCommand={sendCommand}
                     onOpenContextMenu={handleOpenContextMenu}
                     onOpenLibraryModal={() => setShowLibraryModal(true)}
@@ -1116,6 +1571,9 @@ export const App: React.FC = () => {
                   allPlayers={view.players}
                   catalog={catalog}
                   mySeat={mySeat}
+                  isRulesActive={isRulesLocked}
+                  attackingIds={isRulesLocked ? attackingIds : undefined}
+                  blockingIds={isRulesLocked ? blockingIds : undefined}
                   pendingPickMode={pendingPickMode}
                   onCommand={sendCommand}
                   onOpenContextMenu={handleOpenContextMenu}
@@ -1144,6 +1602,9 @@ export const App: React.FC = () => {
           y={contextMenu.y}
           target={contextMenu.target}
           mySeat={mySeat}
+          isRulesActive={isRulesLocked}
+          playableCardIds={isRulesActive ? playableCardSet : undefined}
+          onRulesCardClick={handleRulesCardClick}
           players={view.players}
           catalog={catalog}
           onClose={() => setContextMenu(null)}
@@ -1188,6 +1649,9 @@ export const App: React.FC = () => {
           objects={openPileObjects}
           catalog={catalog}
           mySeat={mySeat}
+          isRulesActive={isRulesLocked}
+          playableCardIds={isRulesActive ? playableCardSet : undefined}
+          onRulesCardClick={handleRulesCardClick}
           onClose={() => setOpenPile(null)}
           onCommand={sendCommand}
         />
@@ -1206,7 +1670,7 @@ export const App: React.FC = () => {
           player={detailsPlayer}
           allPlayers={view.players}
           catalog={catalog}
-          canEdit={mySeat !== null}
+          canEdit={mySeat !== null && !isRulesLocked}
           onClose={() => setDetailsSeat(null)}
           onCommand={sendCommand}
         />

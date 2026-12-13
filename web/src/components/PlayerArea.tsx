@@ -5,9 +5,11 @@ import {
   CardRef,
   Command,
   PlayerView,
+  RulesPlayerMeta,
   Seat,
   VisibleObject,
   cmd,
+  formatStandingYield,
   resolveCard,
 } from '../protocol';
 import {
@@ -85,6 +87,12 @@ export interface PlayerAreaProps {
   isActiveTurn: boolean;
   hasPriority: boolean;
   mySeat: Seat | null;
+  isRulesActive?: boolean;
+  rulesPlayerMeta?: RulesPlayerMeta;
+  playableCardIds?: ReadonlySet<number>;
+  attackingIds?: ReadonlySet<number>;
+  blockingIds?: ReadonlySet<number>;
+  onRulesCardClick?: (obj: VisibleObject, card: CardRef | null, isPlayable: boolean) => void;
   pendingPickMode: 'none' | 'attach' | 'arrow';
   onCommand: (c: Command) => number;
   canControlBot?: boolean;
@@ -106,6 +114,12 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
     isActiveTurn,
     hasPriority,
     mySeat,
+    isRulesActive = false,
+    rulesPlayerMeta,
+    playableCardIds,
+    attackingIds,
+    blockingIds,
+    onRulesCardClick,
     pendingPickMode,
     onCommand,
     canControlBot = false,
@@ -216,6 +230,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
     if (isSelf) areaClasses.push('is-self');
     if (isActiveTurn) areaClasses.push('is-active-turn');
     if (hasPriority) areaClasses.push('has-priority');
+    if (rulesPlayerMeta && !rulesPlayerMeta.alive) areaClasses.push('is-eliminated');
 
     const topGy = player.graveyard[0];
     const topGyCard = resolveCard(topGy, catalog);
@@ -223,6 +238,12 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
     const topExileCard = resolveCard(topExile, catalog);
     const firstCmdr = player.command[0];
     const firstCmdrCard = resolveCard(firstCmdr, catalog);
+    const playableCmdr =
+      isRulesActive && isSelf && playableCardIds
+        ? player.command.find((c) => playableCardIds.has(c.id)) ?? null
+        : null;
+    const playableCmdrCard = resolveCard(playableCmdr, catalog);
+    const activeManaPool = (rulesPlayerMeta?.mana_pool ?? []).filter(([, amt]) => amt > 0);
 
     const handleTidyBoard = () => {
       if (!canAct || player.battlefield.length === 0) return;
@@ -275,29 +296,39 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                   <span className="bot-controls" onClick={(e) => e.stopPropagation()}>
                     <button
                       className="bot-ctrl-btn"
-                      title={botInfo.paused ? 'Resume bot' : 'Pause bot (take over or Undo)'}
+                      title={botInfo.paused ? 'Resume bot' : 'Pause bot'}
                       onClick={() => onControlBot(player.seat, botInfo.paused ? ['Resume'] : ['Pause'])}
                     >
                       {botInfo.paused ? '▶' : '⏸'}
                     </button>
-                    <button
-                      className="bot-ctrl-btn danger"
-                      title="Disconnect bot from this seat"
-                      onClick={() => onControlBot(player.seat, ['Remove'])}
-                    >
-                      ✕
-                    </button>
+                    {!isRulesActive && (
+                      <button
+                        className="bot-ctrl-btn danger"
+                        title="Disconnect bot from this seat"
+                        onClick={() => onControlBot(player.seat, ['Remove'])}
+                      >
+                        ✕
+                      </button>
+                    )}
                   </span>
                 )}
               </>
             )}
             {isActiveTurn && <span className="tag turn">Turn</span>}
             {hasPriority && <span className="tag prio">Priority</span>}
-            {autoPassLabel && <span className="tag autopass">{autoPassLabel}</span>}
+            {rulesPlayerMeta && !rulesPlayerMeta.alive && (
+              <span className="tag eliminated">Eliminated</span>
+            )}
+            {rulesPlayerMeta?.standing_yield && (
+              <span className="tag autopass" title="Active standing yield">
+                Yield: {formatStandingYield(rulesPlayerMeta.standing_yield)}
+              </span>
+            )}
+            {!isRulesActive && autoPassLabel && <span className="tag autopass">{autoPassLabel}</span>}
           </div>
 
           <div className="life-dial" onClick={(e) => e.stopPropagation()}>
-            {canAct && (
+            {canAct && !isRulesActive && (
               <>
                 <button
                   className="life-btn"
@@ -316,10 +347,10 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
               </>
             )}
             <span
-              className={`life-val ${player.life <= 10 ? 'low' : ''} ${player.life <= 0 ? 'danger' : ''}`}
-              title="Click to set exact life total"
+              className={`life-val ${player.life <= 10 ? 'low' : ''} ${player.life <= 0 ? 'danger' : ''} ${isRulesActive ? 'is-locked' : ''}`}
+              title={isRulesActive ? 'Life total (tracked by CR rules engine)' : 'Click to set exact life total'}
               onClick={() => {
-                if (!canAct) return;
+                if (!canAct || isRulesActive) return;
                 const str = window.prompt(`Set ${player.name}'s life total:`, String(player.life));
                 if (str !== null) {
                   const n = parseInt(str, 10);
@@ -329,7 +360,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
             >
               {player.life}
             </span>
-            {canAct && (
+            {canAct && !isRulesActive && (
               <>
                 <button
                   className="life-btn"
@@ -360,6 +391,24 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
           </div>
 
           <div className="player-counters" onClick={(e) => e.stopPropagation()}>
+            {rulesPlayerMeta && (
+              <span
+                className="counter-chip static-chip mana-chip"
+                title={`Untapped mana sources: ${rulesPlayerMeta.open_mana_sources}${
+                  activeManaPool.length > 0
+                    ? ` · Floating: ${activeManaPool.map(([c, n]) => `${n}${c}`).join(' ')}`
+                    : ''
+                }`}
+              >
+                ◇ {rulesPlayerMeta.open_mana_sources}
+                {activeManaPool.length > 0 && (
+                  <span className="mana-pool-inline">
+                    {' '}
+                    ({activeManaPool.map(([c, n]) => `${n}${c}`).join('')})
+                  </span>
+                )}
+              </span>
+            )}
             {isSelf ? (
               <CmdrDamageTrack
                 maxDamage={maxCmdrDmg}
@@ -402,13 +451,15 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
           <div className="player-header-actions" onClick={(e) => e.stopPropagation()}>
             {isSelf && canAct && (
               <>
-                <button
-                  className="mini-hud-btn"
-                  onClick={handleTidyBoard}
-                  title="Auto-Lanes: organize creatures, artifacts/enchantments, and lands cleanly"
-                >
-                  ✦ Tidy Board
-                </button>
+                {!isRulesActive && (
+                  <button
+                    className="mini-hud-btn"
+                    onClick={handleTidyBoard}
+                    title="Auto-Lanes: organize creatures, artifacts/enchantments, and lands cleanly"
+                  >
+                    ✦ Tidy Board
+                  </button>
+                )}
                 <button
                   className={`mini-hud-btn ${ui.autoStackIdentical ? 'active' : ''}`}
                   onClick={() => tableStore.setAutoStackIdentical(!ui.autoStackIdentical)}
@@ -441,6 +492,9 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
             mySeat={mySeat}
             imageTier={isSelf ? 'normal' : 'small'}
             hiddenBasicLandIds={hiddenBasicLandIds}
+            isRulesActive={isRulesActive}
+            attackingIds={attackingIds}
+            blockingIds={blockingIds}
             pendingPickMode={pendingPickMode}
             onCommand={onCommand}
             onOpenContextMenu={onOpenContextMenu}
@@ -449,34 +503,40 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
 
           <div className={`zone-piles ${isSelf ? '' : 'is-opp-rail'}`}>
             <div
-              className={`zone-pile ${drag?.activeDropZone === `library:${player.seat}` ? 'drop-hover' : ''}`}
-              data-drop-zone={`library:${player.seat}`}
+              className={`zone-pile ${!isRulesActive && drag?.activeDropZone === `library:${player.seat}` ? 'drop-hover' : ''}`}
+              data-drop-zone={isRulesActive ? undefined : `library:${player.seat}`}
               onClick={() => {
-                if (isSelf && canAct) {
+                if (isSelf && canAct && !isRulesActive) {
                   sfx.draw();
                   onCommand(cmd.draw(player.seat, 1));
                 }
               }}
               onContextMenu={(e) => {
                 e.preventDefault();
-                onOpenContextMenu(e, { kind: 'library', seat: player.seat, isSelf });
+                if (!isRulesActive) {
+                  onOpenContextMenu(e, { kind: 'library', seat: player.seat, isSelf });
+                }
               }}
               title={
-                isSelf
-                  ? 'Click to draw 1 • Right-click for shuffle/mill/look/search/mulligan'
-                  : 'Right-click to shuffle or mill'
+                isRulesActive
+                  ? `Library (${player.library_count} cards)`
+                  : isSelf
+                    ? 'Click to draw 1 • Right-click for shuffle/mill/look/search/mulligan'
+                    : 'Right-click to shuffle or mill'
               }
             >
               <div className="zone-pile-title">
                 <span>Lib</span>
                 <span className="zone-pile-count">{player.library_count}</span>
               </div>
-              <div className="zone-pile-sub">{isSelf ? 'Draw' : 'Menu'}</div>
+              <div className="zone-pile-sub">
+                {isRulesActive ? 'Deck' : isSelf ? 'Draw' : 'Menu'}
+              </div>
             </div>
 
             <div
-              className={`zone-pile ${drag?.activeDropZone === `graveyard:${player.seat}` ? 'drop-hover' : ''}`}
-              data-drop-zone={`graveyard:${player.seat}`}
+              className={`zone-pile ${!isRulesActive && drag?.activeDropZone === `graveyard:${player.seat}` ? 'drop-hover' : ''}`}
+              data-drop-zone={isRulesActive ? undefined : `graveyard:${player.seat}`}
               onClick={() => onOpenPile(player.seat, 'graveyard')}
             >
               <div className="zone-pile-title">
@@ -487,8 +547,8 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
             </div>
 
             <div
-              className={`zone-pile ${drag?.activeDropZone === `exile:${player.seat}` ? 'drop-hover' : ''}`}
-              data-drop-zone={`exile:${player.seat}`}
+              className={`zone-pile ${!isRulesActive && drag?.activeDropZone === `exile:${player.seat}` ? 'drop-hover' : ''}`}
+              data-drop-zone={isRulesActive ? undefined : `exile:${player.seat}`}
               onClick={() => onOpenPile(player.seat, 'exile')}
             >
               <div className="zone-pile-title">
@@ -499,38 +559,68 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
             </div>
 
             <div
-              className={`zone-pile cmd-pile ${player.command.length > 0 ? 'has-cmd' : ''} ${drag?.activeDropZone === `command:${player.seat}` ? 'drop-hover' : ''}`}
-              data-drop-zone={`command:${player.seat}`}
-              onClick={() => onOpenPile(player.seat, 'command')}
+              className={`zone-pile cmd-pile ${player.command.length > 0 ? 'has-cmd' : ''} ${
+                playableCmdr ? 'is-rules-playable' : ''
+              } ${!isRulesActive && drag?.activeDropZone === `command:${player.seat}` ? 'drop-hover' : ''}`}
+              data-drop-zone={isRulesActive ? undefined : `command:${player.seat}`}
+              onClick={() => {
+                if (isRulesActive && isSelf && playableCmdr) {
+                  onRulesCardClick?.(playableCmdr, playableCmdrCard, true);
+                  return;
+                }
+                onOpenPile(player.seat, 'command');
+              }}
             >
               <div className="zone-pile-title">
                 <span>Cmd</span>
-                <span className="zone-pile-count">{player.command.length}</span>
+                {playableCmdr ? (
+                  <span className="cmd-cast-pill">CAST</span>
+                ) : (
+                  <span className="zone-pile-count">{player.command.length}</span>
+                )}
               </div>
               {firstCmdr && (
                 <div
-                  className="zone-pile-sub cmd-drag-handle"
-                  title="Drag to stack/battlefield • Double-click to cast • Click to open pile • Right-click for actions"
+                  className={`zone-pile-sub cmd-drag-handle ${playableCmdr ? 'is-castable' : ''}`}
+                  title={
+                    isRulesActive
+                      ? playableCmdr
+                        ? `Click to cast ${playableCmdrCard?.name ?? 'Commander'} from Command Zone`
+                        : 'Click to inspect Command Zone'
+                      : 'Drag to stack/battlefield • Double-click to cast • Click to open pile • Right-click for actions'
+                  }
                   onClick={(e) => {
                     e.stopPropagation();
+                    if (isRulesActive) {
+                      if (isSelf && playableCmdr) {
+                        onRulesCardClick?.(playableCmdr, playableCmdrCard, true);
+                      } else if (isSelf && firstCmdr) {
+                        onRulesCardClick?.(firstCmdr, firstCmdrCard, false);
+                      } else {
+                        onOpenPile(player.seat, 'command');
+                      }
+                      return;
+                    }
                     if (!canAct) {
                       onOpenPile(player.seat, 'command');
                     }
                   }}
                   onPointerEnter={(e) => {
                     if (tableStore.getDrag()) return;
-                    if (firstCmdrCard) {
+                    const hoverTarget = playableCmdr ?? firstCmdr;
+                    const hoverCard = playableCmdr ? playableCmdrCard : firstCmdrCard;
+                    if (hoverCard) {
                       tableStore.setHovered({
-                        card: firstCmdrCard,
-                        activeFace: firstCmdr.active_face,
-                        obj: firstCmdr,
+                        card: hoverCard,
+                        activeFace: hoverTarget.active_face,
+                        obj: hoverTarget,
                         anchorX: e.clientX,
                       });
                     }
                   }}
                   onPointerLeave={() => tableStore.setHovered(null)}
                   onPointerDown={(e) => {
-                    if (!canAct) return;
+                    if (!canAct || isRulesActive) return;
                     e.stopPropagation();
                     startCardPointerGesture({
                       e,
@@ -565,7 +655,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                     onOpenContextMenu(e, { kind: 'object', obj: firstCmdr });
                   }}
                 >
-                  {firstCmdrCard?.name ?? 'Commander'}
+                  {(playableCmdr ? playableCmdrCard : firstCmdrCard)?.name ?? 'Commander'}
                 </div>
               )}
             </div>

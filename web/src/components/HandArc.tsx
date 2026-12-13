@@ -20,6 +20,10 @@ interface HandArcProps {
   catalog: ReadonlyMap<number, CardRef>;
   castableIds: ReadonlySet<number>;
   mySeat: Seat | null;
+  isRulesActive?: boolean;
+  isMyPriority?: boolean;
+  playableCardLabels?: ReadonlyMap<number, string>;
+  onRulesCardClick?: (obj: VisibleObject, card: CardRef | null, isPlayable: boolean) => void;
   onCommand: (c: Command) => number;
   onOpenContextMenu: (e: React.MouseEvent, target: ContextMenuTarget) => void;
   onOpenLibraryModal: () => void;
@@ -43,6 +47,7 @@ function computeArcPose(
   hoverIdx: number,
   containerWidth: number,
   cardW: number,
+  liftPlayable = false,
 ): SlotPose {
   if (total <= 0) return { x: 0, y: 0, rot: 0, scale: 1, zIndex: 10 };
 
@@ -60,7 +65,7 @@ function computeArcPose(
   const dipFactor = total <= 6 ? 3.2 : Math.max(0.8, 18 / Math.max(1, mid * mid));
 
   let x = rel * step - cardW * 0.5;
-  let y = rel * rel * dipFactor + 14;
+  let y = rel * rel * dipFactor + 14 - (liftPlayable ? 7 : 0);
   let rot = rel * rotPerStep;
   let scale = total > 11 ? 0.92 : 1;
   let zIndex = 30 + idx;
@@ -88,6 +93,10 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
     catalog,
     castableIds,
     mySeat,
+    isRulesActive = false,
+    isMyPriority = false,
+    playableCardLabels,
+    onRulesCardClick,
     onCommand,
     onOpenContextMenu,
     onOpenLibraryModal,
@@ -143,7 +152,8 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
         for (let i = 0; i < n; i++) {
           const obj = orderedHand[i];
           const el = slotRefs.current.get(obj.id) ?? null;
-          const pose = computeArcPose(i, n, hoverIdx, arcSize.w, cardW);
+          const liftPlayable = isRulesActive && castableIds.has(obj.id);
+          const pose = computeArcPose(i, n, hoverIdx, arcSize.w, cardW, liftPlayable);
           const key = `hand:${obj.id}`;
           if (el) {
             el.style.zIndex = String(pose.zIndex);
@@ -157,7 +167,7 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
           }
         }
       },
-      [orderedHand, arcSize.w, cardW],
+      [orderedHand, arcSize.w, cardW, isRulesActive, castableIds],
     );
 
     useEffect(() => {
@@ -187,6 +197,12 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
     const handleCardPointerDown = useCallback(
       (e: React.PointerEvent, obj: VisibleObject, card: CardRef | null) => {
         e.stopPropagation();
+        if (isRulesActive) {
+          if (e.button !== 0) return;
+          const isPlayable = castableIds.has(obj.id);
+          onRulesCardClick?.(obj, card, isPlayable);
+          return;
+        }
         startCardPointerGesture({
           e,
           sourceKind: 'hand',
@@ -210,7 +226,7 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
           },
         });
       },
-      [player.seat, mySeat, onCommand],
+      [isRulesActive, castableIds, onRulesCardClick, player.seat, mySeat, onCommand],
     );
 
     const handleCardContextMenu = useCallback(
@@ -245,51 +261,70 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
         <div className="hand-toolbar">
           <strong className="hand-title">Hand ({orderedHand.length})</strong>
           {castableInHandCount > 0 && (
-            <span className="hand-cast-pill">{castableInHandCount} castable</span>
+            <span className="hand-cast-pill">
+              {castableInHandCount} {isRulesActive ? 'playable' : 'castable'}
+            </span>
           )}
-          <button onClick={() => { sfx.draw(); onCommand(cmd.draw(player.seat, 1)); }} title="Shortcut: D">
-            Draw
-          </button>
-          <button onClick={() => onCommand(cmd.shuffle(player.seat))} title="Shortcut: S">
-            Shuffle
-          </button>
-          <button
-            onClick={() => {
-              onCommand(cmd.searchLibrary());
-              onOpenLibraryModal();
-            }}
-          >
-            Search
-          </button>
-          <button
-            onClick={() => {
-              const n = parseInt(window.prompt('Look at top N cards:', '3') ?? '', 10);
-              if (!Number.isNaN(n) && n > 0) {
-                onCommand(cmd.lookTopLibrary(n));
-                onOpenLibraryModal();
-              }
-            }}
-          >
-            Look Top
-          </button>
-          <button onClick={() => onCommand(cmd.mulligan(false))}>Mulligan</button>
-          <button onClick={() => onCommand(cmd.revealHand(['Everyone']))}>Reveal</button>
-          <span className="hand-hint-inline">
-            Drag to reorder, play, or cast upward • Double-click to play/cast • Right-click for actions
-          </span>
+          {!isRulesActive ? (
+            <>
+              <button onClick={() => { sfx.draw(); onCommand(cmd.draw(player.seat, 1)); }} title="Shortcut: D">
+                Draw
+              </button>
+              <button onClick={() => onCommand(cmd.shuffle(player.seat))} title="Shortcut: S">
+                Shuffle
+              </button>
+              <button
+                onClick={() => {
+                  onCommand(cmd.searchLibrary());
+                  onOpenLibraryModal();
+                }}
+              >
+                Search
+              </button>
+              <button
+                onClick={() => {
+                  const n = parseInt(window.prompt('Look at top N cards:', '3') ?? '', 10);
+                  if (!Number.isNaN(n) && n > 0) {
+                    onCommand(cmd.lookTopLibrary(n));
+                    onOpenLibraryModal();
+                  }
+                }}
+              >
+                Look Top
+              </button>
+              <button onClick={() => onCommand(cmd.mulligan(false))}>Mulligan</button>
+              <button onClick={() => onCommand(cmd.revealHand(['Everyone']))}>Reveal</button>
+              <span className="hand-hint-inline">
+                Drag to reorder, play, or cast upward • Double-click to play/cast • Right-click for actions
+              </span>
+            </>
+          ) : (
+            <span className="hand-hint-inline">
+              {isMyPriority
+                ? castableInHandCount > 0
+                  ? 'Click any highlighted card to play or cast • Hover to inspect'
+                  : 'No legal plays from hand right now • Pass priority (Space)'
+                : 'Rules-Enforced Mode • Hover any card to inspect'}
+            </span>
+          )}
         </div>
 
         <div ref={arcRef} className="hand-arc-stage">
           {orderedHand.length === 0 ? (
             <div className="hand-empty-note">
-              Hand is empty — import a deck or draw from your library.
+              {isRulesActive
+                ? 'Hand is empty.'
+                : 'Hand is empty — import a deck or draw from your library.'}
             </div>
           ) : (
             orderedHand.map((obj, idx) => {
               const card = resolveCard(obj, catalog);
               const isCastable = castableIds.has(obj.id);
+              const badgeLabel =
+                playableCardLabels?.get(obj.id) ?? (card?.is_land ? 'LAND' : 'CAST');
               const isDraggingOut = drag?.sourceKind === 'hand' && drag.primaryObjectId === obj.id;
               const isReorderSlot = reorderTargetIdx === idx;
+              const isDimmed = isRulesActive && isMyPriority && !isCastable;
 
               return (
                 <div
@@ -297,7 +332,14 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
                   ref={(el) => {
                     if (el) {
                       slotRefs.current.set(obj.id, el);
-                      const pose = computeArcPose(idx, orderedHand.length, hoverIdxRef.current, arcSize.w, cardW);
+                      const pose = computeArcPose(
+                        idx,
+                        orderedHand.length,
+                        hoverIdxRef.current,
+                        arcSize.w,
+                        cardW,
+                        isRulesActive && isCastable,
+                      );
                       springEngine.attach(`hand:${obj.id}`, el, pose, { stiffness: 320, damping: 24 });
                     } else {
                       slotRefs.current.delete(obj.id);
@@ -325,6 +367,9 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
                     size="fill"
                     imageTier="normal"
                     castableHint={isCastable}
+                    castableLabel={badgeLabel}
+                    playableGlow={isRulesActive && isCastable}
+                    dimmed={isDimmed}
                     isDraggingOut={isDraggingOut}
                     enableSpringTap={false}
                     onPointerDownObj={handleCardPointerDown}

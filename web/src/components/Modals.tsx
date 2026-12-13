@@ -260,6 +260,9 @@ interface PileViewerModalProps {
   objects: VisibleObject[];
   catalog: ReadonlyMap<number, CardRef>;
   mySeat: Seat | null;
+  isRulesActive?: boolean;
+  playableCardIds?: ReadonlySet<number>;
+  onRulesCardClick?: (obj: VisibleObject, card: CardRef | null, isPlayable: boolean) => void;
   onClose: () => void;
   onCommand: (c: Command) => number | void;
 }
@@ -269,6 +272,9 @@ export const PileViewerModal: React.FC<PileViewerModalProps> = ({
   objects,
   catalog,
   mySeat,
+  isRulesActive = false,
+  playableCardIds,
+  onRulesCardClick,
   onClose,
   onCommand,
 }) => {
@@ -312,7 +318,20 @@ export const PileViewerModal: React.FC<PileViewerModalProps> = ({
                     <div style={{ fontSize: 11, fontWeight: 600, textAlign: 'center' }}>
                       {obj.face_down && !card ? 'Face-down card' : card?.name}
                     </div>
-                    {mySeat !== null && (
+                    {mySeat !== null && isRulesActive && playableCardIds?.has(obj.id) && (
+                      <div className="pile-card-actions">
+                        <button
+                          className="primary"
+                          onClick={() => {
+                            onRulesCardClick?.(obj, card, true);
+                            onClose();
+                          }}
+                        >
+                          Cast (CR)
+                        </button>
+                      </div>
+                    )}
+                    {mySeat !== null && !isRulesActive && (
                       <div className="pile-card-actions">
                         <button
                           onClick={() =>
