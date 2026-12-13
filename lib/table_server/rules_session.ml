@@ -1,0 +1,1334 @@
+open! Core
+open Async
+open Quadrille_table
+module P_seat = Quadrille_protocol.Seat
+module P_ids = Quadrille_protocol.Ids
+module P_card = Quadrille_protocol.Card
+module P_phase = Quadrille_protocol.Phase
+module P_action = Quadrille_protocol.Action
+module P_event = Quadrille_protocol.Event
+module P_talk = Quadrille_protocol.Table_talk
+module Cr_engine = Quadrille_rules.Cr_engine
+module Cr_types = Quadrille_rules.Cr_types
+module Step_result = Quadrille_rules.Engine_intf.Step_result
+
+module Bot_spec = struct
+  type t =
+    { persona : Protocol.Bot_persona.t
+    ; engine : Protocol.Bot_engine.t
+    ; sparky_config : Bot_seat.Sparky_config.t
+    }
+end
+
+module Seat_setup = struct
+  type t =
+    { seat : Seat.t
+    ; name : string
+    ; deck : Rules_deck.prepared_deck
+    ; bot : Bot_spec.t option
+    }
+end
+
+type bot_seat_state =
+  { seat : Seat.t
+  ; proto_seat : P_seat.t
+  ; name : string
+  ; persona : Protocol.Bot_persona.t
+  ; engine : Protocol.Bot_engine.t
+  ; deck_name : string
+  ; sparky_config : Bot_seat.Sparky_config.t
+  ; heuristic_agent : Quadrille_pod.Seat_agent.t
+  ; llm_agent : Quadrille_pod.Seat_agent.t option
+  ; telemetry : Quadrille_pod.Openai_agent.Telemetry.t
+  ; mutable social_ledger : P_talk.Social_ledger.t
+  ; mutable sparky_backoff_until : Time_ns.t option
+  ; mutable paused : bool
+  ; mutable status : string
+  }
+
+type t =
+  { game_id : P_ids.Game_id.t
+  ; engine : Cr_engine.t
+  ; seat_names : string array
+  ; commander_names : string array
+  ; bot_configs : bot_seat_state option array
+  ; art_by_name : Card_ref.t String.Map.t
+  ; bot_think_delay : Time_ns.Span.t
+  ; stack_names : string Int.Table.t
+  ; deed_tracker : P_event.Deed_tracker.t
+  ; advance_sequencer : unit Throttle.Sequencer.t
+  ; on_update : new_logs:Log_entry.t list -> unit
+  ; on_bots_changed : unit -> unit
+  ; mutable phase : Protocol.Rules_game_phase.t
+  ; mutable last_event_seq : int
+  ; mutable log_entries_rev : Log_entry.t list
+  ; mutable next_log_id : int
+  ; mutable next_decision_id : P_ids.Decision_id.t
+  ; mutable next_talk_id : P_ids.Talk_window_id.t
+  ; mutable version : int
+  ; mutable closed : bool
+  }
+
+let ready_status_for_engine = function
+  | Protocol.Bot_engine.Heuristic -> "Ready (Heuristic)"
+  | Protocol.Bot_engine.Sparky_llm -> "Ready (Sparky)"
+;;
+
+let card_has_art (card : Card_ref.t) =
+  Option.is_some card.scryfall_id
+  || List.exists card.faces ~f:(fun f ->
+    Option.is_some f.image_uri
+    || Option.is_some f.image_uri_small
+    || Option.is_some f.image_uri_large
+    || Option.is_some f.art_crop_uri)
+;;
+
+let merge_art_maps maps =
+  List.fold maps ~init:String.Map.empty ~f:(fun acc m ->
+    Map.fold m ~init:acc ~f:(fun ~key ~data acc ->
+      Map.update acc key ~f:(function
+        | None -> data
+        | Some existing ->
+          if card_has_art data && not (card_has_art existing) then data else existing)))
+;;
+
+let phase_to_step : P_phase.t -> Step.t = function
+  | P_phase.Untap -> Step.Untap
+  | Upkeep -> Step.Upkeep
+  | Draw -> Step.Draw
+  | Precombat_main -> Step.First_main
+  | Begin_combat -> Step.Beginning_of_combat
+  | Declare_attackers -> Step.Declare_attackers
+  | Declare_blockers -> Step.Declare_blockers
+  | Combat_damage -> Step.Combat_damage
+  | End_combat -> Step.End_of_combat
+  | Postcombat_main -> Step.Second_main
+  | End_step -> Step.End_step
+  | Cleanup -> Step.Cleanup
+;;
+
+let standing_yield_to_auto_pass = function
+  | None -> Auto_pass.Off
+  | Some P_action.Standing_yield.Until_my_turn -> Auto_pass.Until_my_next_turn
+  | Some Until_combat -> Auto_pass.Until_end_of_turn
+  | Some Wake_on_high_leverage -> Auto_pass.Until_stack_changes
+;;
+
+let counter_kind_to_string : Cr_types.Counter_kind.t -> string = function
+  | Plus_one -> "+1/+1"
+  | Minus_one -> "-1/-1"
+  | Charge -> "charge"
+  | Quest -> "quest"
+  | Blood -> "blood"
+  | Descent -> "descent"
+  | Stun -> "stun"
+  | Vow -> "vow"
+  | Loyalty -> "loyalty"
+  | Generic s -> s
+;;
+
+let counters_of_cr_object (obj : Cr_types.Cr_object.t) : Counter_map.t =
+  Map.fold obj.counters ~init:Counter_map.empty ~f:(fun ~key ~data acc ->
+    if data > 0 then Counter_map.set acc ~key:(counter_kind_to_string key) ~data else acc)
+;;
+
+let action_target_to_table_target : P_action.Target.t -> Target.t = function
+  | P_action.Target.Player s -> Target.Player (P_seat.to_int s)
+  | Permanent cid -> Target.Object (P_ids.Card_instance_id.to_int cid)
+  | Stack_item sid -> Target.Object (P_ids.Stack_item_id.to_int sid)
+;;
+
+let playable_card_ids_of_prompt (prompt : P_action.Prompt_kind.t) : int list =
+  match prompt with
+  | Priority choices ->
+    let seen = Int.Hash_set.create () in
+    List.filter_map choices ~f:(function
+      | P_action.Legal_choice.Pass -> None
+      | Play_land { card_id; _ } | Cast_spell { card_id; _ } ->
+        let id = P_ids.Card_instance_id.to_int card_id in
+        if Hash_set.mem seen id
+        then None
+        else (
+          Hash_set.add seen id;
+          Some id))
+  | Declare_attackers _ | Declare_blockers _ | Choose_options _ -> []
+;;
+
+let safe_fallback_action (prompt : P_action.Prompt_kind.t) : P_action.t =
+  match prompt with
+  | Priority _ -> Pass { standing_yield = None }
+  | Declare_attackers _ -> Declare_attackers []
+  | Declare_blockers _ -> Declare_blockers []
+  | Choose_options { min_choices; options; _ } ->
+    Choose_option_indices (List.init (Int.min min_choices (List.length options)) ~f:Fn.id)
+;;
+
+let proto_seat_of_int seat = P_seat.of_int seat
+
+let seat_name_fn t (s : P_seat.t) =
+  let idx = P_seat.to_int s in
+  if idx >= 0 && idx < Array.length t.seat_names
+  then t.seat_names.(idx)
+  else P_seat.to_string s
+;;
+
+let record_stack_names_from_engine t =
+  List.iter (Cr_engine.Inspect.stack_entries t.engine) ~f:(fun item ->
+    Hashtbl.set
+      t.stack_names
+      ~key:(P_ids.Stack_item_id.to_int item.stack_id)
+      ~data:item.card_name)
+;;
+
+let flush_events t : Log_entry.t list =
+  record_stack_names_from_engine t;
+  let all_events = Cr_engine.events t.engine in
+  let new_events =
+    List.filter all_events ~f:(fun ev -> P_ids.Event_seq.to_int ev.seq > t.last_event_seq)
+  in
+  let object_name id =
+    Cr_engine.Inspect.find_object t.engine id |> Option.map ~f:(fun o -> o.oracle.name)
+  in
+  let stack_name sid = Hashtbl.find t.stack_names (P_ids.Stack_item_id.to_int sid) in
+  let seat_names = seat_name_fn t in
+  let new_logs =
+    List.filter_map new_events ~f:(fun ev ->
+      t.last_event_seq <- Int.max t.last_event_seq (P_ids.Event_seq.to_int ev.seq);
+      (match ev.payload with
+       | Spell_cast { stack_id; card_name; _ } ->
+         Hashtbl.set
+           t.stack_names
+           ~key:(P_ids.Stack_item_id.to_int stack_id)
+           ~data:card_name
+       | _ -> ());
+      let id = t.next_log_id in
+      match
+        Rules_log.event_to_log_entry_with_stack ~id ~seat_names ~object_name ~stack_name ev
+      with
+      | None -> None
+      | Some entry ->
+        t.next_log_id <- id + 1;
+        t.log_entries_rev <- entry :: t.log_entries_rev;
+        Some entry)
+  in
+  (* Reconcile any tracked social deeds for bot agents *)
+  let max_seq, deeds = P_event.Deed_tracker.advance t.deed_tracker all_events in
+  if not (List.is_empty deeds)
+  then (
+    let current_turn = Cr_engine.Inspect.turn t.engine in
+    Array.iter t.bot_configs ~f:(function
+      | None -> ()
+      | Some bot ->
+        if not (List.is_empty bot.social_ledger.active_deals)
+        then (
+          let updated, verdicts =
+            P_talk.Social_ledger.reconcile_with_deeds
+              bot.social_ledger
+              ~self:bot.proto_seat
+              ~current_turn
+              ~max_seq
+              ~deeds
+          in
+          bot.social_ledger <- updated;
+          List.iter verdicts ~f:(fun (deal, culprit, reason) ->
+            bot.heuristic_agent.on_deal_status_changed ~deal ~culprit ~reason;
+            Option.iter bot.llm_agent ~f:(fun llm ->
+              llm.on_deal_status_changed ~deal ~culprit ~reason)))));
+  new_logs
+;;
+
+let bump_and_notify t ~new_logs =
+  t.version <- t.version + 1;
+  if not t.closed then t.on_update ~new_logs
+;;
+
+let set_bot_status t (bot : bot_seat_state) new_status =
+  if (not t.closed) && (not bot.paused) && not (String.equal bot.status new_status)
+  then (
+    bot.status <- new_status;
+    t.on_bots_changed ())
+;;
+
+let sparky_available (bot : bot_seat_state) =
+  match bot.llm_agent, bot.sparky_backoff_until with
+  | None, _ -> false
+  | Some _, None -> true
+  | Some _, Some until_ts -> Time_ns.(now () >= until_ts)
+;;
+
+let bot_decide t (bot : bot_seat_state) ~tier ~prompt ~retry_error =
+  let decision_id = t.next_decision_id in
+  t.next_decision_id <- P_ids.Decision_id.succ decision_id;
+  let view = Cr_engine.project_for_seat t.engine bot.proto_seat in
+  match bot.llm_agent with
+  | Some llm when sparky_available bot ->
+    set_bot_status t bot "Thinking (Sparky)…";
+    let before_fb = Quadrille_pod.Openai_agent.Telemetry.fallbacks bot.telemetry in
+    let%bind result =
+      Clock_ns.with_timeout
+        bot.sparky_config.http_timeout
+        (Monitor.try_with (fun () ->
+           llm.decide ~decision_id ~tier ~view ~prompt ~retry_error))
+    in
+    (match result with
+     | `Result (Ok (action, _meta)) ->
+       let after_fb = Quadrille_pod.Openai_agent.Telemetry.fallbacks bot.telemetry in
+       if after_fb > before_fb
+       then (
+         bot.sparky_backoff_until
+         <- Some (Time_ns.add (Time_ns.now ()) bot.sparky_config.cooldown);
+         set_bot_status t bot "Heuristic fallback (Sparky asleep)")
+       else (
+         bot.sparky_backoff_until <- None;
+         set_bot_status t bot "Ready (Sparky)");
+       return action
+     | `Timeout | `Result (Error _) ->
+       bot.sparky_backoff_until
+       <- Some (Time_ns.add (Time_ns.now ()) bot.sparky_config.cooldown);
+       set_bot_status t bot "Heuristic fallback (Sparky asleep)";
+       let%map action, _meta =
+         bot.heuristic_agent.decide ~decision_id ~tier ~view ~prompt ~retry_error
+       in
+       action)
+  | Some _ ->
+    set_bot_status t bot "Heuristic fallback (Sparky asleep)";
+    let%map action, _meta =
+      bot.heuristic_agent.decide ~decision_id ~tier ~view ~prompt ~retry_error
+    in
+    action
+  | None ->
+    set_bot_status t bot "Ready (Heuristic)";
+    let%map action, _meta =
+      bot.heuristic_agent.decide ~decision_id ~tier ~view ~prompt ~retry_error
+    in
+    action
+;;
+
+let bot_speak t (bot : bot_seat_state) ~trigger =
+  let window_id = t.next_talk_id in
+  t.next_talk_id <- P_ids.Talk_window_id.succ window_id;
+  let view = Cr_engine.project_for_seat t.engine bot.proto_seat in
+  match bot.llm_agent with
+  | Some llm when sparky_available bot ->
+    let before_fb = Quadrille_pod.Openai_agent.Telemetry.fallbacks bot.telemetry in
+    let%bind result =
+      Clock_ns.with_timeout
+        bot.sparky_config.http_timeout
+        (Monitor.try_with (fun () ->
+           llm.speak ~window_id ~trigger ~view ~max_chars:160))
+    in
+    (match result with
+     | `Result (Ok res) ->
+       let after_fb = Quadrille_pod.Openai_agent.Telemetry.fallbacks bot.telemetry in
+       if after_fb > before_fb
+       then (
+         bot.sparky_backoff_until
+         <- Some (Time_ns.add (Time_ns.now ()) bot.sparky_config.cooldown);
+         set_bot_status t bot "Heuristic fallback (Sparky asleep)")
+       else bot.sparky_backoff_until <- None;
+       return res.submission
+     | `Timeout | `Result (Error _) ->
+       bot.sparky_backoff_until
+       <- Some (Time_ns.add (Time_ns.now ()) bot.sparky_config.cooldown);
+       set_bot_status t bot "Heuristic fallback (Sparky asleep)";
+       let%map res =
+         bot.heuristic_agent.speak ~window_id ~trigger ~view ~max_chars:160
+       in
+       res.submission)
+  | _ ->
+    let%map res =
+      bot.heuristic_agent.speak ~window_id ~trigger ~view ~max_chars:160
+    in
+    res.submission
+;;
+
+let outcome_to_phase t (outcome : P_event.Game_outcome.t) : Protocol.Rules_game_phase.t =
+  match outcome with
+  | Winner seat ->
+    let idx = P_seat.to_int seat in
+    Protocol.Rules_game_phase.Finished
+      { winner = Some idx; reason = sprintf "%s wins!" (seat_name_fn t seat) }
+  | Draw_loop_detected _ ->
+    Protocol.Rules_game_phase.Finished
+      { winner = None; reason = "Draw (infinite loop detected)" }
+  | Draw_turn_limit { max_turns; _ } ->
+    Protocol.Rules_game_phase.Finished
+      { winner = None; reason = sprintf "Draw (turn limit %d reached)" max_turns }
+;;
+
+let rec advance_loop t : unit Deferred.t =
+  if t.closed || not (Protocol.Rules_game_phase.equal t.phase Protocol.Rules_game_phase.Active)
+  then return ()
+  else (
+    match Cr_engine.advance t.engine with
+    | Step_result.Finished outcome ->
+      let new_logs = flush_events t in
+      t.phase <- outcome_to_phase t outcome;
+      bump_and_notify t ~new_logs;
+      Array.iter t.bot_configs ~f:(function
+        | None -> ()
+        | Some bot ->
+          don't_wait_for (bot.heuristic_agent.on_game_over ~game_id:t.game_id ~outcome);
+          Option.iter bot.llm_agent ~f:(fun llm ->
+            don't_wait_for (llm.on_game_over ~game_id:t.game_id ~outcome)));
+      return ()
+    | Step_result.Needs_talk { trigger; seats_to_ask } ->
+      let%bind () =
+        Deferred.List.iter ~how:`Sequential seats_to_ask ~f:(fun seat ->
+          if t.closed
+          then return ()
+          else (
+            let idx = P_seat.to_int seat in
+            match t.bot_configs.(idx) with
+            | None ->
+              (* Human seat: do not block on automatic talk windows *)
+              Cr_engine.record_speech t.engine seat trigger P_talk.Submission.Silent;
+              return ()
+            | Some bot ->
+              if bot.paused
+              then (
+                Cr_engine.record_speech t.engine seat trigger P_talk.Submission.Silent;
+                return ())
+              else (
+                let%map submission = bot_speak t bot ~trigger in
+                if not t.closed
+                then Cr_engine.record_speech t.engine seat trigger submission)))
+      in
+      let new_logs = flush_events t in
+      if not (List.is_empty new_logs) then bump_and_notify t ~new_logs;
+      advance_loop t
+    | Step_result.Needs_decision { seat; tier; prompt } ->
+      let new_logs = flush_events t in
+      let idx = P_seat.to_int seat in
+      (match t.bot_configs.(idx) with
+       | None ->
+         (* Human decision required: always notify so UI receives pending_prompt *)
+         bump_and_notify t ~new_logs;
+         return ()
+       | Some bot ->
+         if bot.paused || t.closed
+         then (
+           bump_and_notify t ~new_logs;
+           return ())
+         else (
+           bump_and_notify t ~new_logs;
+           let%bind () =
+             if Time_ns.Span.(t.bot_think_delay > zero)
+             then Clock_ns.after t.bot_think_delay
+             else Scheduler.yield ()
+           in
+           if t.closed || bot.paused
+           then return ()
+           else (
+             let%bind action = bot_decide t bot ~tier ~prompt ~retry_error:None in
+             if t.closed || bot.paused
+             then return ()
+             else (
+               let%bind () =
+                 match Cr_engine.apply_action t.engine seat action with
+                 | Ok () -> return ()
+                 | Error err ->
+                   (* Fallback cleanly to heuristic / safe action so bot never stalls *)
+                   let decision_id = t.next_decision_id in
+                   t.next_decision_id <- P_ids.Decision_id.succ decision_id;
+                   let view = Cr_engine.project_for_seat t.engine seat in
+                   let%map retry_action, _ =
+                     bot.heuristic_agent.decide
+                       ~decision_id
+                       ~tier
+                       ~view
+                       ~prompt
+                       ~retry_error:(Some err)
+                   in
+                   if not t.closed
+                   then (
+                     match Cr_engine.apply_action t.engine seat retry_action with
+                     | Ok () -> ()
+                     | Error _ ->
+                       ignore
+                         (Cr_engine.apply_action t.engine seat (safe_fallback_action prompt)
+                          : (unit, string) Result.t))
+               in
+               let post_logs = flush_events t in
+               bump_and_notify t ~new_logs:post_logs;
+               advance_loop t)))))
+;;
+
+let advance_until_human_or_done t =
+  Throttle.enqueue t.advance_sequencer (fun () -> advance_loop t)
+;;
+
+let schedule_advance t = don't_wait_for (advance_until_human_or_done t)
+
+let create
+      ~room_code
+      ~seed
+      ?(max_turns = 50)
+      ?(initial_version = 1)
+      ?(initial_log_id = 1)
+      ?(bot_think_delay = Time_ns.Span.of_ms 400.0)
+      ~(seats : Seat_setup.t list)
+      ~on_update
+      ~on_bots_changed
+      ()
+  : (t, string) Deferred.Result.t
+  =
+  let by_seat = Array.create ~len:4 None in
+  let dup_or_bad = ref None in
+  List.iter seats ~f:(fun s ->
+    if s.seat < 0 || s.seat >= 4
+    then dup_or_bad := Some (sprintf "Invalid rules seat index %d (expected 0..3)" s.seat)
+    else if Option.is_some by_seat.(s.seat)
+    then dup_or_bad := Some (sprintf "Duplicate seat setup for seat %d" s.seat)
+    else by_seat.(s.seat) <- Some s);
+  match !dup_or_bad with
+  | Some err -> return (Error err)
+  | None ->
+    if Array.exists by_seat ~f:Option.is_none
+    then return (Error "Rules-Enforced Commander requires all 4 seats (seats 1-4) with valid decks")
+    else (
+      let setups = Array.map by_seat ~f:(fun o -> Option.value_exn o) in
+      let decks =
+        List.map P_seat.all ~f:(fun ps ->
+          let idx = P_seat.to_int ps in
+          ps, setups.(idx).deck.deck)
+      in
+      let game_id = P_ids.Game_id.of_int (Int.abs (String.hash room_code) lxor seed) in
+      match Cr_engine.create ~game_id ~seed ~max_turns ~enable_talk:true ~decks () with
+      | Error err -> return (Error err)
+      | Ok engine ->
+        let seat_names = Array.map setups ~f:(fun s -> s.name) in
+        let commander_names = Array.map setups ~f:(fun s -> s.deck.commander_name) in
+        let art_by_name =
+          Array.to_list setups
+          |> List.map ~f:(fun s -> s.deck.card_art)
+          |> merge_art_maps
+        in
+        let%map bot_list =
+          Deferred.List.init ~how:`Sequential 4 ~f:(fun idx ->
+            let setup = setups.(idx) in
+            match setup.bot with
+            | None -> return None
+            | Some spec ->
+              let proto_seat = Option.value_exn (P_seat.of_int idx) in
+              let pod_persona = Protocol.Bot_persona.to_pod_persona spec.persona in
+              let heuristic_agent =
+                Quadrille_pod.Heuristic_agent.create ~name:setup.name ~persona:pod_persona ()
+              in
+              let telemetry = Quadrille_pod.Openai_agent.Telemetry.create () in
+              let llm_agent =
+                match spec.engine with
+                | Protocol.Bot_engine.Heuristic -> None
+                | Protocol.Bot_engine.Sparky_llm ->
+                  let tier_1 =
+                    Quadrille_pod.Openai_agent.Endpoint_config.sparky_flare_default
+                      ~host:spec.sparky_config.host
+                      ~port:spec.sparky_config.port
+                      ~model:spec.sparky_config.model
+                      ~thinking_token_budget:48
+                      ~max_tokens:368
+                      ()
+                  in
+                  let tier_2 =
+                    Quadrille_pod.Openai_agent.Endpoint_config.sparky_flare_default
+                      ~host:spec.sparky_config.host
+                      ~port:spec.sparky_config.port
+                      ~model:spec.sparky_config.model
+                      ~thinking_token_budget:128
+                      ~max_tokens:512
+                      ()
+                  in
+                  Some
+                    (Quadrille_pod.Openai_agent.create
+                       ~name:setup.name
+                       ~persona:pod_persona
+                       ~tier_1
+                       ~tier_2
+                       ~http_timeout:spec.sparky_config.http_timeout
+                       ~telemetry
+                       ())
+              in
+              let deck_name = setup.deck.deck_name in
+              let deck_primer =
+                sprintf
+                  "%s %s"
+                  (Protocol.Bot_persona.tabletop_flavor_blurb spec.persona)
+                  setup.deck.deck.primer
+              in
+              let%bind () =
+                heuristic_agent.on_seat_assigned
+                  ~game_id
+                  ~seat:proto_seat
+                  ~deck_name
+                  ~deck_primer
+              in
+              let%map () =
+                match llm_agent with
+                | None -> return ()
+                | Some llm ->
+                  llm.on_seat_assigned ~game_id ~seat:proto_seat ~deck_name ~deck_primer
+              in
+              Some
+                { seat = idx
+                ; proto_seat
+                ; name = setup.name
+                ; persona = spec.persona
+                ; engine = spec.engine
+                ; deck_name
+                ; sparky_config = spec.sparky_config
+                ; heuristic_agent
+                ; llm_agent
+                ; telemetry
+                ; social_ledger = P_talk.Social_ledger.empty ~self:proto_seat
+                ; sparky_backoff_until = None
+                ; paused = false
+                ; status = ready_status_for_engine spec.engine
+                })
+        in
+        let t =
+          { game_id
+          ; engine
+          ; seat_names
+          ; commander_names
+          ; bot_configs = Array.of_list bot_list
+          ; art_by_name
+          ; bot_think_delay
+          ; stack_names = Int.Table.create ()
+          ; deed_tracker = P_event.Deed_tracker.create ()
+          ; advance_sequencer = Throttle.Sequencer.create ~continue_on_error:true ()
+          ; on_update
+          ; on_bots_changed
+          ; phase = Protocol.Rules_game_phase.Active
+          ; last_event_seq = 0
+          ; log_entries_rev = []
+          ; next_log_id = initial_log_id
+          ; next_decision_id = P_ids.Decision_id.of_int 1
+          ; next_talk_id = P_ids.Talk_window_id.of_int 1
+          ; version = initial_version
+          ; closed = false
+          }
+        in
+        ignore (flush_events t : Log_entry.t list);
+        Ok t)
+;;
+
+let version t = t.version
+let phase t = t.phase
+let is_closed t = t.closed
+
+let full_log_for_viewer t (viewer : Viewer.t) : Visible_log_entry.t list =
+  List.rev_map t.log_entries_rev ~f:(fun entry -> Log_entry.for_viewer entry viewer)
+;;
+
+let bot_infos t : Protocol.Bot_seat_info.t list =
+  Array.to_list t.bot_configs
+  |> List.filter_map ~f:(Option.map ~f:(fun b ->
+    { Protocol.Bot_seat_info.seat = b.seat
+    ; name = b.name
+    ; persona = b.persona
+    ; engine = b.engine
+    ; deck_name = b.deck_name
+    ; paused = b.paused
+    ; status = b.status
+    }))
+;;
+
+let is_bot_seat t seat =
+  seat >= 0 && seat < Array.length t.bot_configs && Option.is_some t.bot_configs.(seat)
+;;
+
+let apply_evaluated_characteristics
+      (card : Card_ref.t)
+      (obj : Cr_types.Cr_object.t)
+      (eval_opt : Cr_types.Evaluated_characteristics.t option)
+  : Card_ref.t
+  =
+  let card =
+    if obj.is_token && not card.is_token then { card with is_token = true } else card
+  in
+  match eval_opt with
+  | None -> card
+  | Some ev ->
+    let power =
+      match ev.power with
+      | Some p -> Some (Int.to_string p)
+      | None -> card.power
+    in
+    let toughness =
+      match ev.toughness with
+      | Some tg -> Some (Int.to_string tg)
+      | None -> card.toughness
+    in
+    let faces =
+      match card.faces with
+      | front :: rest -> { front with power; toughness } :: rest
+      | [] -> []
+    in
+    { card with
+      power
+    ; toughness
+    ; faces
+    ; is_land = Cr_types.Evaluated_characteristics.is_land ev
+    }
+;;
+
+let can_viewer_see_cr_obj ~(viewer : Viewer.t) (obj : Cr_types.Cr_object.t) =
+  if not obj.face_down
+  then true
+  else (
+    match viewer with
+    | Viewer.Seat v ->
+      v = P_seat.to_int obj.controller
+      ||
+      (match obj.visibility with
+       | Public -> true
+       | Hidden_from_all -> false
+       | Only seats -> List.exists seats ~f:(fun s -> P_seat.to_int s = v))
+    | Viewer.Spectator -> P_card.Visibility.equal obj.visibility Public)
+;;
+
+let is_hand_obj_revealed_to ~(viewer : Viewer.t) (obj : Cr_types.Cr_object.t) =
+  match obj.visibility with
+  | Public -> true
+  | Hidden_from_all -> false
+  | Only seats ->
+    (match viewer with
+     | Viewer.Spectator -> false
+     | Viewer.Seat v -> List.exists seats ~f:(fun s -> P_seat.to_int s = v))
+;;
+
+let note_of_cr_object (obj : Cr_types.Cr_object.t) =
+  let parts = ref [] in
+  if obj.damage_marked > 0 then parts := sprintf "dmg %d" obj.damage_marked :: !parts;
+  if obj.phased_out then parts := "phased" :: !parts;
+  if obj.suspected then parts := "suspected" :: !parts;
+  if Option.is_some obj.goaded_by then parts := "goaded" :: !parts;
+  String.concat ~sep:" · " (List.rev !parts)
+;;
+
+(* Clean 3-lane battlefield layout in BoardSurface logical units (x in 0..12, y in 0..4):
+   - Creatures & commanders: y = 0.12 (wrapping to 0.72)
+   - Artifacts / enchantments / other nonlands: y = 1.45 (wrapping to 1.95)
+   - Lands: y = 2.75 (wrapping to 3.25)
+   Evenly spaced across x = 0.2 .. 10.8. *)
+let compute_battlefield_positions
+      (eval_map : Cr_types.Evaluated_characteristics.t P_ids.Card_instance_id.Map.t)
+      (objs : Cr_types.Cr_object.t list)
+  : Position.t Int.Map.t
+  =
+  let by_id =
+    List.fold objs ~init:Int.Set.empty ~f:(fun acc o ->
+      Set.add acc (P_ids.Card_instance_id.to_int o.id))
+  in
+  let top_level =
+    List.filter objs ~f:(fun o ->
+      match o.attached_to with
+      | Some host_id -> not (Set.mem by_id (P_ids.Card_instance_id.to_int host_id))
+      | None -> true)
+    |> List.sort ~compare:(fun a b ->
+      Int.compare (P_ids.Card_instance_id.to_int a.id) (P_ids.Card_instance_id.to_int b.id))
+  in
+  let creatures = ref [] in
+  let others = ref [] in
+  let lands = ref [] in
+  List.iter top_level ~f:(fun o ->
+    let is_land, is_creature =
+      match Map.find eval_map o.id with
+      | Some ev ->
+        ( Cr_types.Evaluated_characteristics.is_land ev
+        , Cr_types.Evaluated_characteristics.is_creature ev )
+      | None -> P_card.Oracle_card.is_land o.oracle, P_card.Oracle_card.is_creature o.oracle
+    in
+    if is_land
+    then lands := o :: !lands
+    else if is_creature || o.is_commander
+    then creatures := o :: !creatures
+    else others := o :: !others);
+  let place_lane ~base_y ~wrap_dy (items : Cr_types.Cr_object.t list) acc =
+    let items = List.rev items in
+    let per_row = 9 in
+    let total = List.length items in
+    List.foldi items ~init:acc ~f:(fun idx m o ->
+      let row = idx / per_row in
+      let col = idx mod per_row in
+      let row_count = Int.min per_row (total - (row * per_row)) in
+      let x =
+        if row_count <= 1
+        then 0.2
+        else (
+          let step = Float.min 1.25 ((10.8 -. 0.2) /. Float.of_int (row_count - 1)) in
+          0.2 +. (Float.of_int col *. step))
+      in
+      let y = base_y +. (Float.of_int row *. wrap_dy) in
+      let pos = Position.clamp { Position.x; y } in
+      Map.set m ~key:(P_ids.Card_instance_id.to_int o.id) ~data:pos)
+  in
+  let pos_map =
+    Int.Map.empty
+    |> place_lane ~base_y:0.12 ~wrap_dy:0.60 !creatures
+    |> place_lane ~base_y:1.45 ~wrap_dy:0.50 !others
+    |> place_lane ~base_y:2.75 ~wrap_dy:0.50 !lands
+  in
+  List.fold objs ~init:pos_map ~f:(fun acc o ->
+    let oid = P_ids.Card_instance_id.to_int o.id in
+    if Map.mem acc oid
+    then acc
+    else (
+      let host_pos =
+        match o.attached_to with
+        | Some hid ->
+          Map.find acc (P_ids.Card_instance_id.to_int hid)
+          |> Option.value ~default:Position.origin
+        | None -> Position.origin
+      in
+      Map.set acc ~key:oid ~data:host_pos))
+;;
+
+let visible_object_of_cr
+      t
+      ~record_card
+      ~viewer
+      ~zone
+      ~position
+      ~hand_index
+      ~z_index
+      ~eval_opt
+      (obj : Cr_types.Cr_object.t)
+  : View.Visible_object.t
+  =
+  let can_see = can_viewer_see_cr_obj ~viewer obj in
+  let card_id =
+    if can_see
+    then (
+      let base_ref = Rules_deck.lookup_card_ref ~art_by_name:t.art_by_name obj.oracle in
+      let card_ref = apply_evaluated_characteristics base_ref obj eval_opt in
+      Some (record_card card_ref))
+    else None
+  in
+  let revealed_to_all, revealed_to_seats =
+    match obj.visibility with
+    | Public -> false, []
+    | Hidden_from_all -> false, []
+    | Only seats ->
+      let extra =
+        List.filter_map seats ~f:(fun s ->
+          let idx = P_seat.to_int s in
+          if idx = P_seat.to_int obj.owner then None else Some idx)
+      in
+      false, extra
+  in
+  { View.Visible_object.id = P_ids.Card_instance_id.to_int obj.id
+  ; card_id
+  ; card = None
+  ; owner = P_seat.to_int obj.owner
+  ; controller = P_seat.to_int obj.controller
+  ; zone
+  ; tapped = obj.tapped
+  ; does_not_untap = Cr_types.Cr_object.counter_count obj Stun > 0
+  ; face_down = obj.face_down
+  ; active_face = 0
+  ; flipped = false
+  ; counters = counters_of_cr_object obj
+  ; attached_to = Option.map obj.attached_to ~f:P_ids.Card_instance_id.to_int
+  ; note = note_of_cr_object obj
+  ; position
+  ; z_index
+  ; hand_index
+  ; stack_count = 1
+  ; is_commander = obj.is_commander
+  ; revealed_to_all
+  ; revealed_to_seats
+  }
+;;
+
+let project_view_interned ~catalog ~(viewer : Viewer.t) t
+  : View.t * Card_catalog_entry.t list
+  =
+  let seen = Int.Table.create () in
+  let record_card (card : Card_ref.t) =
+    let cid = View.Card_catalog.intern catalog card in
+    Hashtbl.set seen ~key:cid ~data:card;
+    cid
+  in
+  let eval_bf = Cr_engine.Inspect.evaluated_battlefield t.engine in
+  let all_bf = Cr_engine.Inspect.battlefield t.engine in
+  let players =
+    List.map P_seat.all ~f:(fun ps ->
+      let seat_idx = P_seat.to_int ps in
+      let is_owner =
+        match viewer with
+        | Viewer.Seat v -> v = seat_idx
+        | Viewer.Spectator -> false
+      in
+      let hand_objs = Cr_engine.Inspect.hand t.engine ps in
+      let hand =
+        if is_owner
+        then
+          List.mapi hand_objs ~f:(fun idx obj ->
+            visible_object_of_cr
+              t
+              ~record_card
+              ~viewer
+              ~zone:(Zone.Hand seat_idx)
+              ~position:Position.origin
+              ~hand_index:(Some idx)
+              ~z_index:idx
+              ~eval_opt:None
+              obj)
+        else []
+      in
+      let revealed_hand_cards =
+        if is_owner
+        then []
+        else
+          List.filter_map hand_objs ~f:(fun obj ->
+            if is_hand_obj_revealed_to ~viewer obj
+            then Some (Rules_deck.lookup_card_ref ~art_by_name:t.art_by_name obj.oracle)
+            else None)
+      in
+      let seat_bf =
+        List.filter all_bf ~f:(fun o -> P_seat.equal o.controller ps)
+      in
+      let pos_map = compute_battlefield_positions eval_bf seat_bf in
+      let battlefield =
+        List.mapi seat_bf ~f:(fun idx obj ->
+          let oid = P_ids.Card_instance_id.to_int obj.id in
+          let position = Map.find pos_map oid |> Option.value ~default:Position.origin in
+          let eval_opt = Map.find eval_bf obj.id in
+          visible_object_of_cr
+            t
+            ~record_card
+            ~viewer
+            ~zone:(Zone.Battlefield seat_idx)
+            ~position
+            ~hand_index:None
+            ~z_index:(idx + 1)
+            ~eval_opt
+            obj)
+      in
+      let project_public_zone zone objs =
+        List.mapi objs ~f:(fun idx obj ->
+          visible_object_of_cr
+            t
+            ~record_card
+            ~viewer
+            ~zone
+            ~position:Position.origin
+            ~hand_index:None
+            ~z_index:idx
+            ~eval_opt:None
+            obj)
+      in
+      let commander_damage =
+        List.filter_map P_seat.all ~f:(fun src ->
+          let dmg =
+            Cr_engine.Inspect.commander_damage
+              t.engine
+              ~defender:ps
+              ~from_commander_owner:src
+          in
+          if dmg > 0
+          then
+            Some
+              { Commander_damage_entry.from_seat = P_seat.to_int src
+              ; commander_name = t.commander_names.(P_seat.to_int src)
+              ; damage = dmg
+              }
+          else None)
+      in
+      let commander_casts =
+        let count = Cr_engine.Inspect.commander_casts t.engine ps in
+        if count > 0
+        then [ { Commander_cast_entry.commander_name = t.commander_names.(seat_idx); count } ]
+        else []
+      in
+      let library_count = List.length (Cr_engine.Inspect.library t.engine ps) in
+      { View.Player_view.seat = seat_idx
+      ; name = t.seat_names.(seat_idx)
+      ; life = Cr_engine.Inspect.life t.engine ps
+      ; commander_damage
+      ; counters = Counter_map.empty
+      ; commander_casts
+      ; auto_pass = standing_yield_to_auto_pass (Cr_engine.Inspect.standing_yield t.engine ps)
+      ; mulligan_count = 0
+      ; library_count
+      ; hand_count = List.length hand_objs
+      ; hand
+      ; revealed_hand_cards
+      ; battlefield
+      ; graveyard =
+          project_public_zone (Zone.Graveyard seat_idx) (Cr_engine.Inspect.graveyard t.engine ps)
+      ; exile =
+          project_public_zone (Zone.Exile seat_idx) (Cr_engine.Inspect.exile t.engine ps)
+      ; command =
+          project_public_zone
+            (Zone.Command seat_idx)
+            (Cr_engine.Inspect.command_zone t.engine ps)
+      })
+  in
+  let stack_entries = Cr_engine.Inspect.stack_entries t.engine in
+  let stack =
+    List.map stack_entries ~f:(fun item ->
+      let src_obj_opt = Cr_engine.Inspect.find_object t.engine item.source_card_id in
+      let card_ref =
+        match src_obj_opt with
+        | Some obj -> Rules_deck.lookup_card_ref ~art_by_name:t.art_by_name obj.oracle
+        | None -> Card_ref.simple ~oracle_text:item.oracle_text item.card_name
+      in
+      let cid = record_card card_ref in
+      let src_id_int = P_ids.Card_instance_id.to_int item.source_card_id in
+      let kind =
+        match src_obj_opt with
+        | Some obj when Cr_types.Zone.equal obj.zone Stack -> Stack_item_kind.Card src_id_int
+        | _ ->
+          Stack_item_kind.Placeholder
+            { label = item.card_name; source_object_id = Some src_id_int }
+      in
+      let targets =
+        match item.target with
+        | None -> []
+        | Some tgt -> [ action_target_to_table_target tgt ]
+      in
+      { View.Visible_stack_item.id = P_ids.Stack_item_id.to_int item.stack_id
+      ; controller = P_seat.to_int item.controller
+      ; kind
+      ; card_id = Some cid
+      ; card = None
+      ; label = item.card_name
+      ; targets
+      })
+  in
+  let stack_arrows =
+    List.filter_map stack_entries ~f:(fun item ->
+      Option.map item.target ~f:(fun tgt ->
+        { Arrow.source = Arrow_source.Stack_item (P_ids.Stack_item_id.to_int item.stack_id)
+        ; target = action_target_to_table_target tgt
+        }))
+  in
+  let attack_arrows =
+    Cr_engine.Inspect.combat_attackers t.engine
+    |> List.map ~f:(fun (attacker, defender) ->
+      { Arrow.source = Arrow_source.Object (P_ids.Card_instance_id.to_int attacker)
+      ; target = Target.Player (P_seat.to_int defender)
+      })
+  in
+  let block_arrows =
+    Cr_engine.Inspect.combat_blockers t.engine
+    |> List.map ~f:(fun (blocker, attacker) ->
+      { Arrow.source = Arrow_source.Object (P_ids.Card_instance_id.to_int blocker)
+      ; target = Target.Object (P_ids.Card_instance_id.to_int attacker)
+      })
+  in
+  let arrows = stack_arrows @ attack_arrows @ block_arrows in
+  let castable_ids =
+    match t.phase, viewer, Cr_engine.Inspect.pending_prompt t.engine with
+    | Protocol.Rules_game_phase.Active, Viewer.Seat v, Some (await_seat, prompt)
+      when v = P_seat.to_int await_seat -> playable_card_ids_of_prompt prompt
+    | _ -> []
+  in
+  let priority =
+    match t.phase with
+    | Protocol.Rules_game_phase.Active ->
+      (match Cr_engine.Inspect.pending_prompt t.engine with
+       | Some (s, _) -> Some (P_seat.to_int s)
+       | None -> Some (P_seat.to_int (Cr_engine.Inspect.priority_seat t.engine)))
+    | Lobby | Finished _ -> None
+  in
+  let alerts =
+    let finish_alert =
+      match t.phase with
+      | Protocol.Rules_game_phase.Finished { reason; _ } -> [ reason ]
+      | Lobby | Active -> []
+    in
+    let seat_alerts =
+      List.concat_map P_seat.all ~f:(fun ps ->
+        let name = seat_name_fn t ps in
+        let life = Cr_engine.Inspect.life t.engine ps in
+        let life_a =
+          if life <= 0 then [ sprintf "%s is at %d life." name life ] else []
+        in
+        let cmd_a =
+          List.filter_map P_seat.all ~f:(fun src ->
+            let dmg =
+              Cr_engine.Inspect.commander_damage
+                t.engine
+                ~defender:ps
+                ~from_commander_owner:src
+            in
+            if dmg >= 21
+            then
+              Some
+                (sprintf
+                   "%s has taken %d commander damage from %s (21+)."
+                   name
+                   dmg
+                   t.commander_names.(P_seat.to_int src))
+            else None)
+        in
+        life_a @ cmd_a)
+    in
+    finish_alert @ seat_alerts
+  in
+  let view : View.t =
+    { viewer
+    ; turn_number = Cr_engine.Inspect.turn t.engine
+    ; active_player = P_seat.to_int (Cr_engine.Inspect.active_seat t.engine)
+    ; step = phase_to_step (Cr_engine.Inspect.phase t.engine)
+    ; priority
+    ; passed_seats = []
+    ; can_reopen_priority = false
+    ; players
+    ; stack
+    ; arrows
+    ; library_view = None
+    ; castable_ids
+    ; alerts
+    }
+  in
+  let catalog_entries =
+    Hashtbl.to_alist seen
+    |> List.sort ~compare:(fun (id1, _) (id2, _) -> Int.compare id1 id2)
+    |> List.map ~f:(fun (card_id, card) -> { Card_catalog_entry.card_id; card })
+  in
+  view, catalog_entries
+;;
+
+let mana_pool_to_alist (mp : Cr_types.Mana_pool.t) : (string * int) list =
+  [ "W", mp.w
+  ; "U", mp.u
+  ; "B", mp.b
+  ; "R", mp.r + mp.persistent_r
+  ; "G", mp.g
+  ; "C", mp.c
+  ]
+  |> List.filter ~f:(fun (_, n) -> n > 0)
+;;
+
+let project_rules_state
+      ~(viewer : Viewer.t)
+      ~(seats_readiness : Protocol.Rules_seat_readiness.t list)
+      t
+  : Protocol.Rules_state_view.t
+  =
+  let awaiting_seat, pending_prompt, playable_card_ids =
+    match t.phase, Cr_engine.Inspect.pending_prompt t.engine with
+    | Protocol.Rules_game_phase.Active, Some (await_seat, prompt) ->
+      let await_idx = P_seat.to_int await_seat in
+      let is_viewer_awaiting =
+        match viewer with
+        | Viewer.Seat v -> v = await_idx
+        | Viewer.Spectator -> false
+      in
+      if is_viewer_awaiting
+      then
+        ( Some await_idx
+        , Some (Protocol.Rules_prompt.of_protocol prompt)
+        , playable_card_ids_of_prompt prompt )
+      else Some await_idx, None, []
+    | _ -> None, None, []
+  in
+  let my_standing_yield, my_hold_priority =
+    match viewer with
+    | Viewer.Seat v ->
+      (match proto_seat_of_int v with
+       | Some ps ->
+         ( Option.map
+             (Cr_engine.Inspect.standing_yield t.engine ps)
+             ~f:Protocol.Rules_standing_yield.of_protocol
+         , Cr_engine.Inspect.hold_priority t.engine ps )
+       | None -> None, false)
+    | Viewer.Spectator -> None, false
+  in
+  let players_meta =
+    List.map P_seat.all ~f:(fun ps ->
+      { Protocol.Rules_player_meta.seat = P_seat.to_int ps
+      ; alive = Cr_engine.Inspect.is_alive t.engine ps
+      ; open_mana_sources = Cr_engine.Inspect.open_mana_sources t.engine ps
+      ; mana_pool = mana_pool_to_alist (Cr_engine.Inspect.mana_pool t.engine ps)
+      ; standing_yield =
+          Option.map
+            (Cr_engine.Inspect.standing_yield t.engine ps)
+            ~f:Protocol.Rules_standing_yield.of_protocol
+      ; hold_priority = Cr_engine.Inspect.hold_priority t.engine ps
+      })
+  in
+  let combat : Protocol.Rules_combat_state.t =
+    { attackers =
+        Cr_engine.Inspect.combat_attackers t.engine
+        |> List.map ~f:(fun (attacker, defender) ->
+          { Protocol.Rules_attack_assignment.attacker =
+              P_ids.Card_instance_id.to_int attacker
+          ; defender = P_seat.to_int defender
+          })
+    ; blockers =
+        Cr_engine.Inspect.combat_blockers t.engine
+        |> List.map ~f:(fun (blocker, attacker) ->
+          { Protocol.Rules_block_assignment.blocker = P_ids.Card_instance_id.to_int blocker
+          ; attacker = P_ids.Card_instance_id.to_int attacker
+          })
+    }
+  in
+  { Protocol.Rules_state_view.mode = Protocol.Rules_mode.Rules_enforced
+  ; phase = t.phase
+  ; seats_readiness
+  ; can_start = false
+  ; start_blocker = None
+  ; awaiting_seat
+  ; pending_prompt
+  ; playable_card_ids
+  ; my_standing_yield
+  ; my_hold_priority
+  ; players_meta
+  ; combat
+  ; auto_passes_compressed = (Cr_engine.stats t.engine).auto_passes_compressed
+  }
+;;
+
+let apply_human_action t ~seat (action : Protocol.Rules_action.t) : (unit, string) Result.t =
+  if t.closed
+  then Error "Rules session is closed"
+  else if not (Protocol.Rules_game_phase.equal t.phase Protocol.Rules_game_phase.Active)
+  then Error "Rules game is not active"
+  else (
+    match proto_seat_of_int seat with
+    | None -> Error (sprintf "Invalid seat %d" seat)
+    | Some proto_seat ->
+      (match Protocol.Rules_action.to_protocol_or_error action with
+       | Error err -> Error (Error.to_string_hum err)
+       | Ok proto_action ->
+         (match Cr_engine.apply_action t.engine proto_seat proto_action with
+          | Error msg -> Error msg
+          | Ok () ->
+            schedule_advance t;
+            Ok ())))
+;;
+
+let set_standing_yield
+      t
+      ~seat
+      (standing_yield : Protocol.Rules_standing_yield.t option)
+  : (unit, string) Result.t
+  =
+  if t.closed
+  then Error "Rules session is closed"
+  else (
+    match proto_seat_of_int seat with
+    | None -> Error (sprintf "Invalid seat %d" seat)
+    | Some proto_seat ->
+      let proto_yield = Option.map standing_yield ~f:Protocol.Rules_standing_yield.to_protocol in
+      Cr_engine.Inspect.set_standing_yield t.engine proto_seat proto_yield;
+      let should_pass_now =
+        match t.phase, proto_yield, Cr_engine.Inspect.pending_prompt t.engine with
+        | Protocol.Rules_game_phase.Active, Some y, Some (await_seat, P_action.Prompt_kind.Priority _)
+          when P_seat.equal await_seat proto_seat -> Some y
+        | _ -> None
+      in
+      (match should_pass_now with
+       | Some y ->
+         (match
+            Cr_engine.apply_action
+              t.engine
+              proto_seat
+              (P_action.Pass { standing_yield = Some y })
+          with
+          | Ok () ->
+            schedule_advance t;
+            Ok ()
+          | Error err ->
+            bump_and_notify t ~new_logs:[];
+            Error err)
+       | None ->
+         bump_and_notify t ~new_logs:[];
+         Ok ()))
+;;
+
+let set_hold_priority t ~seat hold_priority : (unit, string) Result.t =
+  if t.closed
+  then Error "Rules session is closed"
+  else (
+    match proto_seat_of_int seat with
+    | None -> Error (sprintf "Invalid seat %d" seat)
+    | Some proto_seat ->
+      Cr_engine.Inspect.set_hold_priority t.engine proto_seat hold_priority;
+      bump_and_notify t ~new_logs:[];
+      Ok ())
+;;
+
+let pause_bot t seat : (unit, string) Result.t =
+  if seat < 0 || seat >= Array.length t.bot_configs
+  then Error (sprintf "Invalid seat %d" (seat + 1))
+  else (
+    match t.bot_configs.(seat) with
+    | None -> Error (sprintf "No active bot at seat %d" (seat + 1))
+    | Some bot ->
+      if not bot.paused
+      then (
+        bot.paused <- true;
+        bot.status <- "Paused";
+        t.on_bots_changed ());
+      Ok ())
+;;
+
+let resume_bot t seat : (unit, string) Result.t =
+  if seat < 0 || seat >= Array.length t.bot_configs
+  then Error (sprintf "Invalid seat %d" (seat + 1))
+  else (
+    match t.bot_configs.(seat) with
+    | None -> Error (sprintf "No active bot at seat %d" (seat + 1))
+    | Some bot ->
+      if bot.paused
+      then (
+        bot.paused <- false;
+        bot.status <- ready_status_for_engine bot.engine;
+        t.on_bots_changed ();
+        schedule_advance t);
+      Ok ())
+;;
+
+let pause_all_bots t =
+  let any_changed = ref false in
+  Array.iter t.bot_configs ~f:(function
+    | None -> ()
+    | Some bot ->
+      if not bot.paused
+      then (
+        bot.paused <- true;
+        bot.status <- "Paused";
+        any_changed := true));
+  if !any_changed && not t.closed then t.on_bots_changed ()
+;;
+
+let add_chat_message t ~seat ~message : (unit, string) Result.t =
+  if t.closed
+  then Error "Rules session is closed"
+  else (
+    let clean = String.strip message in
+    if String.is_empty clean
+    then Error "Chat message cannot be empty"
+    else if seat < 0 || seat >= Array.length t.seat_names
+    then Error (sprintf "Invalid seat %d" seat)
+    else (
+      let id = t.next_log_id in
+      t.next_log_id <- id + 1;
+      let entry =
+        Log_entry.make
+          ~id
+          ~actor:seat
+          ~kind:Log_kind.Chat
+          (sprintf "%s: %s" t.seat_names.(seat) clean)
+      in
+      t.log_entries_rev <- entry :: t.log_entries_rev;
+      bump_and_notify t ~new_logs:[ entry ];
+      Ok ()))
+;;
+
+let close t =
+  if not t.closed
+  then (
+    t.closed <- true;
+    Array.iter t.bot_configs ~f:(function
+      | None -> ()
+      | Some bot ->
+        bot.paused <- true;
+        bot.status <- "Removed"))
+;;
