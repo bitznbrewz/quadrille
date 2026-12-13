@@ -269,6 +269,7 @@ module Target = struct
   type t =
     | Object of int
     | Player of Seat.t
+    | Stack_item of int
   [@@deriving sexp, compare, equal, yojson]
 end
 

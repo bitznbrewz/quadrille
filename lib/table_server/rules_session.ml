@@ -135,7 +135,7 @@ let counters_of_cr_object (obj : Cr_types.Cr_object.t) : Counter_map.t =
 let action_target_to_table_target : P_action.Target.t -> Target.t = function
   | P_action.Target.Player s -> Target.Player (P_seat.to_int s)
   | Permanent cid -> Target.Object (P_ids.Card_instance_id.to_int cid)
-  | Stack_item sid -> Target.Object (P_ids.Stack_item_id.to_int sid)
+  | Stack_item sid -> Target.Stack_item (P_ids.Stack_item_id.to_int sid)
 ;;
 
 let playable_card_ids_of_prompt (prompt : P_action.Prompt_kind.t) : int list =
@@ -949,7 +949,11 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
       ; commander_damage
       ; counters = Counter_map.empty
       ; commander_casts
-      ; auto_pass = standing_yield_to_auto_pass (Cr_engine.Inspect.standing_yield t.engine ps)
+      ; auto_pass =
+          (match viewer with
+           | Viewer.Seat v when v = seat_idx ->
+             standing_yield_to_auto_pass (Cr_engine.Inspect.standing_yield t.engine ps)
+           | _ -> Auto_pass.Off)
       ; mulligan_count = 0
       ; library_count
       ; hand_count = List.length hand_objs
@@ -1141,15 +1145,24 @@ let project_rules_state
   in
   let players_meta =
     List.map P_seat.all ~f:(fun ps ->
-      { Protocol.Rules_player_meta.seat = P_seat.to_int ps
+      let seat_idx = P_seat.to_int ps in
+      let is_owner =
+        match viewer with
+        | Viewer.Seat v -> v = seat_idx
+        | Viewer.Spectator -> false
+      in
+      { Protocol.Rules_player_meta.seat = seat_idx
       ; alive = Cr_engine.Inspect.is_alive t.engine ps
       ; open_mana_sources = Cr_engine.Inspect.open_mana_sources t.engine ps
       ; mana_pool = mana_pool_to_alist (Cr_engine.Inspect.mana_pool t.engine ps)
       ; standing_yield =
-          Option.map
-            (Cr_engine.Inspect.standing_yield t.engine ps)
-            ~f:Protocol.Rules_standing_yield.of_protocol
-      ; hold_priority = Cr_engine.Inspect.hold_priority t.engine ps
+          if is_owner
+          then
+            Option.map
+              (Cr_engine.Inspect.standing_yield t.engine ps)
+              ~f:Protocol.Rules_standing_yield.of_protocol
+          else None
+      ; hold_priority = if is_owner then Cr_engine.Inspect.hold_priority t.engine ps else false
       })
   in
   let combat : Protocol.Rules_combat_state.t =

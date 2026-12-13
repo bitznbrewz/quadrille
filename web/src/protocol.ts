@@ -75,7 +75,7 @@ export type ZoneDestination =
   | ['Command', Seat]
   | ['Stack'];
 
-export type Target = ['Object', number] | ['Player', Seat];
+export type Target = ['Object', number] | ['Player', Seat] | ['Stack_item', number];
 
 export type ArrowSource = ['Stack_item', number] | ['Object', number];
 
@@ -490,6 +490,7 @@ export type ClientMsg =
   | ['Control_bot', { seq: number; seat: Seat; action: BotControlAction }]
   | ['List_bot_presets', { seq: number }]
   | ['Set_rules_mode', { seq: number; mode: RulesMode }]
+  | ['Init_rules_mode', { seq: number; mode: RulesMode }]
   | ['Load_preset_deck', { seq: number; preset_id: string }]
   | ['Fill_bots_and_start_rules', { seq: number; engine: BotEngine }]
   | ['Start_rules_game', { seq: number; seed?: number | null }]

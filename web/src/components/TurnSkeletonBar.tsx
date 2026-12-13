@@ -42,6 +42,11 @@ function describeTarget(target: Target, view: TableView, catalog: ReadonlyMap<nu
     const p = view.players.find((pl) => pl.seat === target[1]);
     return p ? p.name : `Seat ${target[1] + 1}`;
   }
+  if (target[0] === 'Stack_item') {
+    const sid = target[1];
+    const st = view.stack.find((s) => s.id === sid);
+    return st ? st.label : `Stack #${sid}`;
+  }
   const oid = target[1];
   for (const p of view.players) {
     const found =
@@ -116,13 +121,16 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
     };
 
     const targetedObjectIds = new Set<number>();
+    const targetedStackIds = new Set<number>();
     for (const st of view.stack) {
       for (const t of st.targets) {
         if (t[0] === 'Object') targetedObjectIds.add(t[1]);
+        else if (t[0] === 'Stack_item') targetedStackIds.add(t[1]);
       }
     }
     for (const arr of view.arrows) {
       if (arr.target[0] === 'Object') targetedObjectIds.add(arr.target[1]);
+      else if (arr.target[0] === 'Stack_item') targetedStackIds.add(arr.target[1]);
     }
 
     const rulesPromptTitle = (() => {
@@ -269,7 +277,8 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
                   const thumbUrl = faceImageUrl(face, 'small');
                   const isAbility = item.kind[0] === 'Placeholder';
                   const isTargeted =
-                    item.kind[0] === 'Card' && targetedObjectIds.has(item.kind[1]);
+                    targetedStackIds.has(item.id) ||
+                    (item.kind[0] === 'Card' && targetedObjectIds.has(item.kind[1]));
 
                   return (
                     <div

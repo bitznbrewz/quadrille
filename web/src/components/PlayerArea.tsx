@@ -90,6 +90,7 @@ export interface PlayerAreaProps {
   isRulesActive?: boolean;
   rulesPlayerMeta?: RulesPlayerMeta;
   playableCardIds?: ReadonlySet<number>;
+  playableCardLabels?: ReadonlyMap<number, string>;
   attackingIds?: ReadonlySet<number>;
   blockingIds?: ReadonlySet<number>;
   onRulesCardClick?: (obj: VisibleObject, card: CardRef | null, isPlayable: boolean) => void;
@@ -117,6 +118,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
     isRulesActive = false,
     rulesPlayerMeta,
     playableCardIds,
+    playableCardLabels,
     attackingIds,
     blockingIds,
     onRulesCardClick,
@@ -493,6 +495,9 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
             imageTier={isSelf ? 'normal' : 'small'}
             hiddenBasicLandIds={hiddenBasicLandIds}
             isRulesActive={isRulesActive}
+            playableCardIds={isSelf ? playableCardIds : undefined}
+            playableCardLabels={isSelf ? playableCardLabels : undefined}
+            onRulesCardClick={isSelf ? onRulesCardClick : undefined}
             attackingIds={attackingIds}
             blockingIds={blockingIds}
             pendingPickMode={pendingPickMode}
@@ -535,25 +540,41 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
             </div>
 
             <div
-              className={`zone-pile ${!isRulesActive && drag?.activeDropZone === `graveyard:${player.seat}` ? 'drop-hover' : ''}`}
+              className={`zone-pile ${
+                isRulesActive && isSelf && player.graveyard.some((o) => playableCardIds?.has(o.id))
+                  ? 'is-rules-playable'
+                  : ''
+              } ${!isRulesActive && drag?.activeDropZone === `graveyard:${player.seat}` ? 'drop-hover' : ''}`}
               data-drop-zone={isRulesActive ? undefined : `graveyard:${player.seat}`}
               onClick={() => onOpenPile(player.seat, 'graveyard')}
             >
               <div className="zone-pile-title">
                 <span>GY</span>
-                <span className="zone-pile-count">{player.graveyard.length}</span>
+                {isRulesActive && isSelf && player.graveyard.some((o) => playableCardIds?.has(o.id)) ? (
+                  <span className="cmd-cast-pill">PLAY</span>
+                ) : (
+                  <span className="zone-pile-count">{player.graveyard.length}</span>
+                )}
               </div>
               {topGy && <div className="zone-pile-sub">{topGyCard?.name ?? 'Face-down'}</div>}
             </div>
 
             <div
-              className={`zone-pile ${!isRulesActive && drag?.activeDropZone === `exile:${player.seat}` ? 'drop-hover' : ''}`}
+              className={`zone-pile ${
+                isRulesActive && isSelf && player.exile.some((o) => playableCardIds?.has(o.id))
+                  ? 'is-rules-playable'
+                  : ''
+              } ${!isRulesActive && drag?.activeDropZone === `exile:${player.seat}` ? 'drop-hover' : ''}`}
               data-drop-zone={isRulesActive ? undefined : `exile:${player.seat}`}
               onClick={() => onOpenPile(player.seat, 'exile')}
             >
               <div className="zone-pile-title">
                 <span>Exile</span>
-                <span className="zone-pile-count">{player.exile.length}</span>
+                {isRulesActive && isSelf && player.exile.some((o) => playableCardIds?.has(o.id)) ? (
+                  <span className="cmd-cast-pill">PLAY</span>
+                ) : (
+                  <span className="zone-pile-count">{player.exile.length}</span>
+                )}
               </div>
               {topExile && <div className="zone-pile-sub">{topExileCard?.name ?? 'Face-down'}</div>}
             </div>

@@ -832,7 +832,7 @@ let has_vigilance (obj : Table_object.t) =
 
 let check_target_not_hidden t (target : Target.t) =
   match target with
-  | Target.Player _ -> Ok ()
+  | Target.Player _ | Target.Stack_item _ -> Ok ()
   | Target.Object oid ->
     (match find_object t oid with
      | Some obj when Zone.is_hidden obj.zone ->
@@ -2584,6 +2584,7 @@ let apply_with_events t ~actor (cmd : Command.t) =
         (match find_object t oid with
          | Some o -> public_object_label o
          | None -> sprintf "object #%d" oid)
+      | Target.Stack_item sid -> sprintf "stack item #%d" sid
     in
     let source_label =
       match source with

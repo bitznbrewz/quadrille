@@ -37,6 +37,7 @@ function sourceKey(source: ArrowSource): string {
 }
 
 function targetKey(target: Target): string {
+  if (target[0] === 'Stack_item') return `stack:${target[1]}`;
   return target[0] === 'Object' ? `obj:${target[1]}` : `player:${target[1]}`;
 }
 

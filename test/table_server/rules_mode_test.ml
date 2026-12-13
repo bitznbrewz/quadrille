@@ -107,14 +107,19 @@ let apply_server_msg (c : test_client) (msg : Protocol.Server_msg.t) =
   | Protocol.Server_msg.Pong _ -> ()
 ;;
 
-let wait_until ?(timeout_sec = 5.0) (c : test_client) ~f =
+let wait_until ?(timeout_sec = 5.0) ?(label = "") (c : test_client) ~f =
   let open Async in
   let rec loop () =
     if f c
     then return ()
     else (
       match%bind Clock_ns.with_timeout (Time_ns.Span.of_sec timeout_sec) (Pipe.read c.reader) with
-      | `Timeout -> failwith "Timed out waiting for expected server state"
+      | `Timeout ->
+        failwithf
+          "Timed out waiting for expected server state (%s) [errors=%s]"
+          label
+          (Sexp.to_string ([%sexp_of: (int option * string) list] c.errors))
+          ()
       | `Result `Eof -> failwith "Server closed connection unexpectedly"
       | `Result (`Ok msg) ->
         apply_server_msg c msg;
@@ -866,5 +871,205 @@ let%expect_test "Rules-Enforced hidden-info catalog firewall and lobby Import_de
     {|
     bad_import_valid=false bad_import_has_err=true
     human_hand_size=8 spec_catalog_leaked=0 spec_catalog_count=4
+    |}]
+;;
+
+let%expect_test "Review Cycle 1 regressions: Init_rules_mode safety, 4-seat cap & late spectator, vacated seat reuse, and yield/hold redaction" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_rules_cycle1_" "" in
+    let scryfall = offline_scryfall ~data_dir in
+    let presets = sample_presets () in
+    let mgr =
+      Room.Manager.create
+        ~data_dir
+        ~scryfall
+        ~bot_think_delay:Time_ns.Span.zero
+        ~presets
+        ()
+    in
+    Monitor.protect
+      ~finally:(fun () ->
+        Room.Manager.close_all_bots mgr;
+        Room.Manager.flush_all mgr)
+      (fun () ->
+          (* 1. Existing Manual room with 2 players: Init_rules_mode MUST NOT clobber mode *)
+          let m_p0 = connect_client mgr in
+          let m_p1 = connect_client mgr in
+          m_p0.send
+            (Protocol.Client_msg.Hello
+               { room = "existing-manual"
+               ; name = "Alice"
+               ; token = None
+               ; max_seats = Some 6
+               ; as_spectator = None
+               });
+          let%bind () = wait_until m_p0 ~f:(fun c -> Option.is_some c.latest_rules) in
+          m_p1.send
+            (Protocol.Client_msg.Hello
+               { room = "existing-manual"
+               ; name = "Bob"
+               ; token = None
+               ; max_seats = None
+               ; as_spectator = None
+               });
+          let%bind () =
+            wait_until m_p1 ~f:(fun c ->
+              Option.is_some c.latest_rules && Option.is_some c.latest_view)
+          in
+          let prev_rules = m_p1.rules_updates in
+          m_p1.send
+            (Protocol.Client_msg.Init_rules_mode
+               { seq = 10; mode = Protocol.Rules_mode.Rules_enforced });
+          let%bind () = wait_until m_p1 ~f:(fun c -> c.rules_updates > prev_rules) in
+          let existing_stayed_manual =
+            Protocol.Rules_mode.equal
+              (Option.value_exn m_p1.latest_rules).mode
+              Protocol.Rules_mode.Manual
+          in
+          (* 2. Fresh room: Init_rules_mode initializes Rules_enforced and caps max_seats to 4 *)
+          let p0 = connect_client mgr in
+          p0.send
+            (Protocol.Client_msg.Hello
+               { room = "fresh-rules"
+               ; name = "Hero"
+               ; token = None
+               ; max_seats = Some 6
+               ; as_spectator = None
+               });
+          let%bind () = wait_until p0 ~f:(fun c -> Option.is_some c.latest_rules) in
+          p0.send
+            (Protocol.Client_msg.Init_rules_mode
+               { seq = 1; mode = Protocol.Rules_mode.Rules_enforced });
+          let%bind () =
+            wait_until p0 ~f:(fun c ->
+              match c.latest_rules with
+              | Some rs -> Protocol.Rules_mode.equal rs.mode Protocol.Rules_mode.Rules_enforced
+              | None -> false)
+          in
+          (* Add a lobby bot, then remove it -> seat must disappear from seats_readiness and be claimable by a human *)
+          p0.send
+            (Protocol.Client_msg.Add_bot
+               { seq = 2
+               ; name = Some "TempBot"
+               ; persona = Protocol.Bot_persona.Timmy
+               ; engine = Protocol.Bot_engine.Heuristic
+               ; deck = Protocol.Bot_deck_source.Preset { preset_id = (List.nth_exn presets 1).id }
+               ; spark_host = None
+               });
+          let%bind () =
+            wait_until p0 ~f:(fun c ->
+              match c.latest_rules with
+              | Some rs -> List.length rs.seats_readiness = 2
+              | None -> false)
+          in
+          p0.send
+            (Protocol.Client_msg.Control_bot
+               { seq = 3; seat = 1; action = Protocol.Bot_control_action.Remove });
+          let%bind () =
+            wait_until p0 ~f:(fun c ->
+              match c.latest_rules with
+              | Some rs -> List.length rs.seats_readiness = 1
+              | None -> false)
+          in
+          let vacated_dropped =
+            List.length (Option.value_exn p0.latest_rules).seats_readiness = 1
+          in
+          (* Second human joins and claims vacated Seat 1 *)
+          let p1 = connect_client mgr in
+          p1.send
+            (Protocol.Client_msg.Hello
+               { room = "fresh-rules"
+               ; name = "Friend"
+               ; token = None
+               ; max_seats = None
+               ; as_spectator = None
+               });
+          let%bind () = wait_until p1 ~f:(fun c -> Option.is_some c.welcome) in
+          let friend_reclaimed_seat1 =
+            Viewer.equal (fst (Option.value_exn p1.welcome)) (Viewer.Seat 1)
+          in
+          (* Load decks for both humans and Fill_bots_and_start_rules *)
+          p0.send
+            (Protocol.Client_msg.Load_preset_deck
+               { seq = 4; preset_id = (List.nth_exn presets 0).id });
+          p1.send
+            (Protocol.Client_msg.Load_preset_deck
+               { seq = 1; preset_id = (List.nth_exn presets 1).id });
+          let%bind () = wait_until ~label:"p0_load" p0 ~f:(fun c ->
+              match c.latest_rules with
+              | Some rs ->
+                List.count rs.seats_readiness ~f:(fun r -> r.deck_valid) = 2
+              | None -> false)
+          in
+          p0.send
+            (Protocol.Client_msg.Fill_bots_and_start_rules
+               { seq = 5; engine = Protocol.Bot_engine.Heuristic });
+          let%bind () =
+            wait_until ~label:"p0_active" p0 ~f:(fun c ->
+              match c.latest_rules with
+              | Some rs ->
+                Protocol.Rules_game_phase.equal rs.phase Protocol.Rules_game_phase.Active
+                && Option.is_some rs.awaiting_seat
+              | None -> false)
+          in
+          (* 3. Late joiner during active rules game MUST be seated as Spectator *)
+          let late = connect_client mgr in
+          late.send
+            (Protocol.Client_msg.Hello
+               { room = "fresh-rules"
+               ; name = "LateJoiner"
+               ; token = None
+               ; max_seats = None
+               ; as_spectator = None
+               });
+          let%bind () =
+            wait_until ~label:"late_join" late ~f:(fun c ->
+              Option.is_some c.welcome && Option.is_some c.latest_rules)
+          in
+          let late_is_spectator =
+            Viewer.equal (fst (Option.value_exn late.welcome)) Viewer.Spectator
+          in
+          (* Ensure p1 has also caught up to Active before checking M3 redaction *)
+          let%bind () =
+            wait_until ~label:"p1_active" p1 ~f:(fun c ->
+              match c.latest_rules with
+              | Some rs ->
+                Protocol.Rules_game_phase.equal rs.phase Protocol.Rules_game_phase.Active
+              | None -> false)
+          in
+          (* 4. M3: Seat 0 enables hold_priority -> visible to Seat 0, redacted for Seat 1 and Spectator *)
+          let prev_p1_rules = p1.rules_updates in
+          let prev_late_rules = late.rules_updates in
+          p0.send
+            (Protocol.Client_msg.Set_rules_hold_priority { seq = 6; hold_priority = true });
+          let%bind () =
+            wait_until ~label:"p0_hp" p0 ~f:(fun c ->
+              match c.latest_rules with
+              | Some rs -> rs.my_hold_priority
+              | None -> false)
+          in
+          let%bind () = wait_until ~label:"p1_hp_update" p1 ~f:(fun c -> c.rules_updates > prev_p1_rules) in
+          let%bind () = wait_until ~label:"late_hp_update" late ~f:(fun c -> c.rules_updates > prev_late_rules) in
+          let meta_hp (rs : Protocol.Rules_state_view.t) seat =
+            (List.find_exn rs.players_meta ~f:(fun m -> m.seat = seat)).hold_priority
+          in
+          let p0_sees_own_hp = meta_hp (Option.value_exn p0.latest_rules) 0 in
+          let p1_sees_p0_hp = meta_hp (Option.value_exn p1.latest_rules) 0 in
+          let late_sees_p0_hp = meta_hp (Option.value_exn late.latest_rules) 0 in
+          printf
+            "existing_stayed_manual=%b vacated_dropped=%b friend_reclaimed_seat1=%b late_is_spectator=%b p0_own_hp=%b p1_redacted=%b spec_redacted=%b\n"
+            existing_stayed_manual
+            vacated_dropped
+            friend_reclaimed_seat1
+            late_is_spectator
+            p0_sees_own_hp
+            (not p1_sees_p0_hp)
+            (not late_sees_p0_hp);
+          return ()));
+  [%expect
+    {|
+    existing_stayed_manual=true vacated_dropped=true friend_reclaimed_seat1=true late_is_spectator=true p0_own_hp=true p1_redacted=true spec_redacted=true
     |}]
 ;;

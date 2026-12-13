@@ -157,7 +157,7 @@ export interface RulesLobbyPanelProps {
 
 export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
   rulesState,
-  maxSeats,
+  maxSeats: _maxSeats,
   mySeat,
   presets,
   canManageBots,
@@ -178,7 +178,7 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
     }
   }, [presets, selectedPresetId]);
 
-  const seatCount = Math.max(4, maxSeats, rulesState.seats_readiness.length);
+  const seatCount = 4;
   const readinessBySeat = useMemo(() => {
     const map = new Map<Seat, RulesSeatReadiness>();
     for (const s of rulesState.seats_readiness) {
@@ -202,7 +202,7 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
               Full rules enforcement: legal phase timing, stack priority, combat prompts, and Arena-style smart auto-pass.
             </p>
           </div>
-          {mySeat !== null && (
+          {canManageBots && (
             <button
               type="button"
               className="rules-mode-back-btn"
@@ -386,12 +386,14 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
             <button
               type="button"
               className="rules-quickstart-btn"
-              disabled={mySeat === null || !myReadiness?.deck_valid}
+              disabled={!canManageBots || (mySeat !== null && !myReadiness?.deck_valid)}
               onClick={() => onFillBotsAndStart([fillEngine])}
               title={
-                myReadiness?.deck_valid
-                  ? 'Fill remaining open seats with bots and launch the 4-player CR game immediately'
-                  : 'Pick a preset deck (or import one) for your seat above first'
+                mySeat === null
+                  ? 'Fill remaining open seats with bots and launch a 4-bot CR game'
+                  : myReadiness?.deck_valid
+                    ? 'Fill remaining open seats with bots and launch the 4-player CR game immediately'
+                    : 'Pick a preset deck (or import one) for your seat above first'
               }
             >
               ✦ Fill Open Seats with Bots &amp; Start
@@ -406,7 +408,7 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
             <button
               type="button"
               className="primary rules-start-btn"
-              disabled={!rulesState.can_start || mySeat === null}
+              disabled={!rulesState.can_start || !canManageBots}
               onClick={onStartRulesGame}
             >
               Start Rules Game
@@ -463,6 +465,14 @@ export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
       <div className="target-picker-grid">
         {choices.map((choice) => {
           const target = choice.kind[0] === 'Cast_spell' ? choice.kind[1].target : null;
+          const choiceActionName =
+            choice.kind[0] === 'Cast_spell'
+              ? choice.kind[1].card_name
+              : choice.kind[0] === 'Play_land'
+                ? `Play ${choice.kind[1].card_name}`
+                : choice.description;
+          const hasDistinctActionLabel =
+            choiceActionName.trim().toLowerCase() !== cardName.trim().toLowerCase();
           const display = resolveRulesTargetDisplay(
             target,
             choice.description,
@@ -470,6 +480,17 @@ export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
             catalog,
             mySeat,
           );
+          const primaryLabel = hasDistinctActionLabel
+            ? target
+              ? `${choiceActionName} → ${display.label}`
+              : choiceActionName
+            : display.label;
+          const secondaryLabel =
+            hasDistinctActionLabel && target
+              ? `${display.sub}${choice.kind[0] === 'Cast_spell' ? ` · MV ${choice.kind[1].effective_mana_value}` : ''}`
+              : hasDistinctActionLabel
+                ? choice.description
+                : display.sub;
           return (
             <button
               key={choice.index}
@@ -494,8 +515,8 @@ export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
             >
               <span className={`target-kind-tag tone-${display.tone}`}>{display.badge}</span>
               <span className="target-choice-text">
-                <strong>{display.label}</strong>
-                <span>{display.sub}</span>
+                <strong>{primaryLabel}</strong>
+                <span>{secondaryLabel}</span>
               </span>
             </button>
           );
@@ -883,6 +904,7 @@ interface ChooseOptionsModalProps {
   minChoices: number;
   maxChoices: number;
   options: string[];
+  promptInstanceKey?: number;
   onSubmit: (indices: number[]) => void;
 }
 
@@ -891,9 +913,10 @@ const ChooseOptionsModal: React.FC<ChooseOptionsModalProps> = ({
   minChoices,
   maxChoices,
   options,
+  promptInstanceKey = 0,
   onSubmit,
 }) => {
-  const promptKey = `${header}::${minChoices}::${maxChoices}::${options.join('|')}`;
+  const promptKey = `${promptInstanceKey}::${header}::${minChoices}::${maxChoices}::${options.join('|')}`;
   const [selected, setSelected] = useState<number[]>([]);
 
   useEffect(() => {
@@ -961,11 +984,76 @@ const ChooseOptionsModal: React.FC<ChooseOptionsModalProps> = ({
             type="button"
             className="primary"
             disabled={!valid}
-            onClick={() => onSubmit([...selected].sort((a, b) => a - b))}
+            onClick={() => {
+              const chosen = [...selected].sort((a, b) => a - b);
+              setSelected([]);
+              onSubmit(chosen);
+            }}
           >
             Confirm Selection
           </button>
         </div>
+      </div>
+    </div>
+  );
+};
+
+/* ==================== 5B. EXTERNAL LEGAL PLAYS BAR ==================== */
+
+export interface ExternalPlaysBarProps {
+  choices: RulesLegalChoice[];
+  onTriggerCardChoices: (cardId: number, cardName: string, choices: RulesLegalChoice[]) => void;
+}
+
+export const ExternalPlaysBar: React.FC<ExternalPlaysBarProps> = ({
+  choices,
+  onTriggerCardChoices,
+}) => {
+  const groups = useMemo(() => {
+    const byCard = new Map<
+      number,
+      { cardId: number; cardName: string; isLand: boolean; items: RulesLegalChoice[] }
+    >();
+    for (const c of choices) {
+      if (c.kind[0] === 'Pass') continue;
+      const cid = c.kind[1].card_id;
+      const name = c.kind[1].card_name;
+      const isLand = c.kind[0] === 'Play_land';
+      const existing = byCard.get(cid);
+      if (existing) {
+        existing.items.push(c);
+      } else {
+        byCard.set(cid, { cardId: cid, cardName: name, isLand, items: [c] });
+      }
+    }
+    return Array.from(byCard.values());
+  }, [choices]);
+
+  if (groups.length === 0) return null;
+
+  return (
+    <div className="rules-dock-bar external-plays-bar" aria-label="Additional legal plays">
+      <div className="rules-dock-head">
+        <div className="rules-dock-title">
+          <span className="rules-dock-badge gold">OTHER LEGAL PLAYS</span>
+          <span className="rules-dock-sub">
+            Playable from Library top, Graveyard, or Exile
+          </span>
+        </div>
+      </div>
+      <div className="external-plays-pills">
+        {groups.map((g) => (
+          <button
+            key={g.cardId}
+            type="button"
+            className="external-play-pill"
+            onClick={() => onTriggerCardChoices(g.cardId, g.cardName, g.items)}
+          >
+            <span className="external-play-kind">{g.isLand ? 'LAND' : 'PLAY'}</span>
+            <span>{g.cardName}</span>
+            {g.items.length > 1 && <span className="external-play-count">({g.items.length})</span>}
+          </button>
+        ))}
       </div>
     </div>
   );
@@ -976,6 +1064,7 @@ const ChooseOptionsModal: React.FC<ChooseOptionsModalProps> = ({
 export interface RulesPromptOverlayProps {
   prompt: RulesPrompt | null;
   view: TableView;
+  viewVersion?: number;
   catalog: ReadonlyMap<number, CardRef>;
   onRulesAction: (action: RulesAction) => void;
 }
@@ -983,6 +1072,7 @@ export interface RulesPromptOverlayProps {
 export const RulesPromptOverlay: React.FC<RulesPromptOverlayProps> = ({
   prompt,
   view,
+  viewVersion = 0,
   catalog,
   onRulesAction,
 }) => {
@@ -1019,6 +1109,7 @@ export const RulesPromptOverlay: React.FC<RulesPromptOverlayProps> = ({
         minChoices={prompt[1].min_choices}
         maxChoices={prompt[1].max_choices}
         options={prompt[1].options}
+        promptInstanceKey={viewVersion}
         onSubmit={(indices) => onRulesAction(['Choose_option_indices', { indices }])}
       />
     );

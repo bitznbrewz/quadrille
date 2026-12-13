@@ -106,7 +106,7 @@ type room =
   ; mutable rules_session : Rules_session.t option
   ; mutable rules_starting : bool
   ; mutable version_offset : int
-  ; mutable pending_rules_ack : (int * int) option
+  ; pending_rules_acks : int Int.Table.t
   }
 
 let has_non_bot_local_seat (room : room) =
@@ -243,10 +243,37 @@ let send_local_bounded (writer : Local_update.t Pipe.Writer.t) (update : Local_u
     true)
 ;;
 
+let is_vacated_rules_lobby_seat (room : room) (seat : int) =
+  seat >= 0
+  && seat < 4
+  && Option.is_none room.rules_session
+  && Protocol.Rules_mode.equal room.rules_mode Protocol.Rules_mode.Rules_enforced
+  && (not (Hash_set.mem room.human_seats seat))
+  && Option.is_none room.rules_lobby_bots.(seat)
+  && Option.is_none room.rules_lobby_decks.(seat)
+  && not (Hashtbl.mem room.bots seat)
+;;
+
+let is_fresh_uninitialized_room (room : room) =
+  let state = History.state room.history in
+  let player_count = State.player_count state in
+  Option.is_none room.rules_session
+  && (not room.rules_starting)
+  && Hashtbl.is_empty room.bots
+  && player_count <= 1
+  && History.version room.history <= 1 + player_count
+  && List.is_empty state.objects
+  && List.is_empty (History.full_log room.history)
+  && Array.for_all room.rules_lobby_decks ~f:Option.is_none
+  && Array.for_all room.rules_lobby_bots ~f:Option.is_none
+;;
+
 let compute_seats_readiness (room : room) : Protocol.Rules_seat_readiness.t list =
   let state = History.state room.history in
   List.filter_map state.players ~f:(fun p ->
     if p.seat < 0 || p.seat >= 4
+    then None
+    else if is_vacated_rules_lobby_seat room p.seat
     then None
     else (
       let is_bot =
@@ -411,13 +438,13 @@ let send_view_to_client
        })
 ;;
 
-let broadcast_room room ~new_logs ~new_events ~ack_for_conn =
+let broadcast_room ?(ack_by_conn = Int.Map.empty) room ~new_logs ~new_events ~ack_for_conn =
   let dead_ws = ref [] in
   Hashtbl.iter room.clients ~f:(fun client ->
     let ack_seq =
       match ack_for_conn with
       | Some (cid, seq) when cid = client.id -> Some seq
-      | _ -> None
+      | _ -> Map.find ack_by_conn client.id
     in
     if not (send_view_to_client room client ~new_logs ~new_events ~ack_seq)
     then dead_ws := client.id :: !dead_ws);
@@ -770,7 +797,7 @@ module Manager = struct
              ; rules_session = None
              ; rules_starting = false
              ; version_offset = 0
-             ; pending_rules_ack = None
+             ; pending_rules_acks = Int.Table.create ()
              }
            in
            let%map () =
@@ -899,7 +926,7 @@ module Manager = struct
               ; rules_session = None
               ; rules_starting = false
               ; version_offset = 0
-              ; pending_rules_ack = None
+              ; pending_rules_acks = Int.Table.create ()
               }
             in
             Hashtbl.set t.rooms ~key:code ~data:room;
@@ -948,26 +975,56 @@ module Manager = struct
         Viewer.Seat seat, token, changed
       | None ->
         if Option.value as_spectator ~default:false
+           || Option.is_some room.rules_session
         then Viewer.Spectator, None, false
         else (
           let current_state = History.state room.history in
-          if State.player_count current_state < room.max_seats
-          then (
-            match History.add_player room.history ~name:clean_name with
-            | Ok (next_history, seat) ->
-              (* Capture initial pre-join snapshot before mutating history so replay
-                 of Player_added reconstructs cleanly. *)
-              ensure_persisted_initialized t room;
-              let tok = generate_token () in
-              room.seat_tokens <- room.seat_tokens @ [ seat, tok ];
-              room.history <- next_history;
-              record_journal_event
-                t
-                room
-                (Journal_event.Player_added { seat; name = clean_name; token = tok });
-              Viewer.Seat seat, Some tok, true
-            | Error _ -> Viewer.Spectator, None, false)
-          else Viewer.Spectator, None, false)
+          let vacated_rules_seat =
+            if Protocol.Rules_mode.equal room.rules_mode Protocol.Rules_mode.Rules_enforced
+            then
+              List.find [ 0; 1; 2; 3 ] ~f:(fun s ->
+                s < State.player_count current_state && is_vacated_rules_lobby_seat room s)
+            else None
+          in
+          match vacated_rules_seat with
+          | Some seat ->
+            (match History.rename_player room.history ~seat ~name:clean_name with
+             | Ok next_history ->
+               ensure_persisted_initialized t room;
+               let tok = generate_token () in
+               room.seat_tokens
+               <- (seat, tok)
+                  :: List.filter room.seat_tokens ~f:(fun (s, _) -> not (Int.equal s seat));
+               room.history <- next_history;
+               record_journal_event
+                 t
+                 room
+                 (Journal_event.Player_renamed { seat; name = clean_name });
+               Viewer.Seat seat, Some tok, true
+             | Error _ -> Viewer.Spectator, None, false)
+          | None ->
+            let effective_max_seats =
+              if Protocol.Rules_mode.equal room.rules_mode Protocol.Rules_mode.Rules_enforced
+              then Int.min room.max_seats 4
+              else room.max_seats
+            in
+            if State.player_count current_state < effective_max_seats
+            then (
+              match History.add_player room.history ~name:clean_name with
+              | Ok (next_history, seat) ->
+                (* Capture initial pre-join snapshot before mutating history so replay
+                   of Player_added reconstructs cleanly. *)
+                ensure_persisted_initialized t room;
+                let tok = generate_token () in
+                room.seat_tokens <- room.seat_tokens @ [ seat, tok ];
+                room.history <- next_history;
+                record_journal_event
+                  t
+                  room
+                  (Journal_event.Player_added { seat; name = clean_name; token = tok });
+                Viewer.Seat seat, Some tok, true
+              | Error _ -> Viewer.Spectator, None, false)
+            else Viewer.Spectator, None, false)
     in
     let had_humans = has_non_bot_seated_player room in
     (match viewer with
@@ -1325,9 +1382,14 @@ module Manager = struct
               ~on_update:(fun ~new_logs ->
                 if not room.closed
                 then (
-                  let ack = room.pending_rules_ack in
-                  room.pending_rules_ack <- None;
-                  broadcast_room room ~new_logs ~new_events:[] ~ack_for_conn:ack;
+                  let ack_by_conn =
+                    Hashtbl.fold
+                      room.pending_rules_acks
+                      ~init:Int.Map.empty
+                      ~f:(fun ~key ~data acc -> Map.set acc ~key ~data)
+                  in
+                  Hashtbl.clear room.pending_rules_acks;
+                  broadcast_room ~ack_by_conn room ~new_logs ~new_events:[] ~ack_for_conn:None;
                   broadcast_rules_state room))
               ~on_bots_changed:(fun () ->
                 if not room.closed
@@ -1376,6 +1438,7 @@ module Manager = struct
       match !joined with
       | Some (room, client) ->
         Hashtbl.remove room.clients client.id;
+        Hashtbl.remove room.pending_rules_acks client.id;
         joined := None;
         maybe_pause_abandoned_bots room;
         cleanup_room_if_unused t room
@@ -1498,11 +1561,11 @@ module Manager = struct
                      | Some sess ->
                        (match command with
                         | Command.Chat { message } ->
-                          room.pending_rules_ack <- Some (conn_id, seq);
+                          Hashtbl.set room.pending_rules_acks ~key:conn_id ~data:seq;
                           (match Rules_session.add_chat_message sess ~seat:actor ~message with
                            | Ok () -> ()
                            | Error err ->
-                             room.pending_rules_ack <- None;
+                             Hashtbl.remove room.pending_rules_acks conn_id;
                              ignore
                                (send_msg_bounded
                                   writer
@@ -1571,57 +1634,82 @@ module Manager = struct
                              (Protocol.Server_msg.Error
                                 { seq = Some seq; message = Error.to_string_hum err }))
                       | Ok (commanders, mainboard, warnings) ->
-                        let total = List.length commanders + List.length mainboard in
-                        let cmd =
-                          Command.Load_deck
-                            { commanders; mainboard; shuffle_and_draw_opening }
+                        let active_rules_now =
+                          match room.rules_session with
+                          | Some sess ->
+                            Protocol.Rules_game_phase.equal
+                              (Rules_session.phase sess)
+                              Protocol.Rules_game_phase.Active
+                          | None -> false
                         in
-                        (match
-                           apply_room_command_core
-                             t
-                             ~room
-                             ~actor
-                             ~ack_for_conn:(Some (conn_id, seq))
-                             cmd
-                         with
-                         | Ok () ->
-                           if Protocol.Rules_mode.equal
-                                room.rules_mode
-                                Protocol.Rules_mode.Rules_enforced
-                              && Option.is_none room.rules_session
-                              && actor >= 0
-                              && actor < 4
-                           then (
-                             let deck_name =
-                               match commanders with
-                               | first :: _ -> first.name
-                               | [] -> "Custom Deck"
-                             in
-                             (match
-                                Rules_deck.of_card_refs
-                                  ~name:deck_name
-                                  ~commanders
-                                  ~mainboard
-                                  ()
-                              with
-                              | Ok prepared ->
-                                room.rules_lobby_decks.(actor) <- Some prepared;
-                                room.rules_lobby_deck_errors.(actor) <- None
-                              | Error err ->
-                                room.rules_lobby_decks.(actor) <- None;
-                                room.rules_lobby_deck_errors.(actor) <- Some err);
-                             broadcast_rules_state room);
-                           ignore
-                             (send_msg_bounded
-                                writer
-                                (Protocol.Server_msg.Import_result
-                                   { seq; imported_cards = total; warnings }))
-                         | Error err ->
-                           ignore
-                             (send_msg_bounded
-                                writer
-                                (Protocol.Server_msg.Error
-                                   { seq = Some seq; message = Error.to_string_hum err }))))))
+                        if not (is_active_room t room)
+                        then
+                          ignore
+                            (send_msg_bounded
+                               writer
+                               (Protocol.Server_msg.Error
+                                  { seq = Some seq; message = "Room has been closed" }))
+                        else if active_rules_now
+                        then
+                          ignore
+                            (send_msg_bounded
+                               writer
+                               (Protocol.Server_msg.Error
+                                  { seq = Some seq
+                                  ; message = "Cannot import a deck while a rules game is active"
+                                  }))
+                        else (
+                          let total = List.length commanders + List.length mainboard in
+                          let cmd =
+                            Command.Load_deck
+                              { commanders; mainboard; shuffle_and_draw_opening }
+                          in
+                          (match
+                             apply_room_command_core
+                               t
+                               ~room
+                               ~actor
+                               ~ack_for_conn:(Some (conn_id, seq))
+                               cmd
+                           with
+                           | Ok () ->
+                             if Protocol.Rules_mode.equal
+                                  room.rules_mode
+                                  Protocol.Rules_mode.Rules_enforced
+                                && Option.is_none room.rules_session
+                                && actor >= 0
+                                && actor < 4
+                             then (
+                               let deck_name =
+                                 match commanders with
+                                 | first :: _ -> first.name
+                                 | [] -> "Custom Deck"
+                               in
+                               (match
+                                  Rules_deck.of_card_refs
+                                    ~name:deck_name
+                                    ~commanders
+                                    ~mainboard
+                                    ()
+                                with
+                                | Ok prepared ->
+                                  room.rules_lobby_decks.(actor) <- Some prepared;
+                                  room.rules_lobby_deck_errors.(actor) <- None
+                                | Error err ->
+                                  room.rules_lobby_decks.(actor) <- None;
+                                  room.rules_lobby_deck_errors.(actor) <- Some err);
+                               broadcast_rules_state room);
+                             ignore
+                               (send_msg_bounded
+                                  writer
+                                  (Protocol.Server_msg.Import_result
+                                     { seq; imported_cards = total; warnings }))
+                           | Error err ->
+                             ignore
+                               (send_msg_bounded
+                                  writer
+                                  (Protocol.Server_msg.Error
+                                     { seq = Some seq; message = Error.to_string_hum err })))))))
             | Ok (Protocol.Client_msg.Add_bot { seq; name; persona; engine; deck; spark_host }) ->
               (match !joined with
                | None ->
@@ -1735,6 +1823,14 @@ module Manager = struct
                                Throttle.enqueue t.room_op_sequencer (fun () ->
                                  if not (is_active_room t room)
                                  then return (Error "Room has been closed")
+                                 else if not
+                                           (Protocol.Rules_mode.equal
+                                              room.rules_mode
+                                              Protocol.Rules_mode.Rules_enforced)
+                                 then
+                                   return
+                                     (Error
+                                        "Room switched out of Rules-Enforced mode while adding bot")
                                  else if Option.is_some room.rules_session
                                  then
                                    return
@@ -1796,6 +1892,15 @@ module Manager = struct
                            Throttle.enqueue t.room_op_sequencer (fun () ->
                              if not (is_active_room t room)
                              then return (Or_error.error_string "Room has been closed")
+                             else if not
+                                       (Protocol.Rules_mode.equal
+                                          room.rules_mode
+                                          Protocol.Rules_mode.Manual)
+                                     || Option.is_some room.rules_session
+                             then
+                               return
+                                 (Or_error.error_string
+                                    "Room switched to Rules-Enforced mode while adding bot")
                              else if not (can_manage_bots room client)
                              then
                                return
@@ -1850,6 +1955,14 @@ module Manager = struct
                             then (
                               Bot_seat.stop bot;
                               send_err "Room has been closed")
+                            else if not
+                                      (Protocol.Rules_mode.equal
+                                         room.rules_mode
+                                         Protocol.Rules_mode.Manual)
+                                    || Option.is_some room.rules_session
+                            then (
+                              Bot_seat.stop bot;
+                              send_err "Room switched to Rules-Enforced mode while adding bot")
                             else if Bot_seat.is_stopped bot
                             then send_err "Bot stopped before initialization completed"
                             else (
@@ -1912,7 +2025,9 @@ module Manager = struct
                         | Remove ->
                           room.rules_lobby_bots.(seat) <- None;
                           room.rules_lobby_decks.(seat) <- None;
-                          room.rules_lobby_deck_errors.(seat) <- None);
+                          room.rules_lobby_deck_errors.(seat) <- None;
+                          room.seat_tokens
+                          <- List.filter room.seat_tokens ~f:(fun (s, _) -> not (Int.equal s seat)));
                        broadcast_bots t room;
                        broadcast_rules_state room;
                        return ())
@@ -1936,6 +2051,52 @@ module Manager = struct
                              Hashtbl.remove room.bots seat;
                              broadcast_bots t room));
                         return ())))
+            | Ok (Protocol.Client_msg.Init_rules_mode { seq; mode }) ->
+              (match !joined with
+               | None ->
+                 ignore
+                   (send_msg_bounded
+                      writer
+                      (Protocol.Server_msg.Error
+                         { seq = Some seq; message = "Must send Hello before initializing rules mode" }));
+                 return ()
+               | Some (room, client) ->
+                 if not (is_active_room t room)
+                 then (
+                   ignore
+                     (send_msg_bounded
+                        writer
+                        (Protocol.Server_msg.Error
+                           { seq = Some seq; message = "Room has been closed" }));
+                   return ())
+                 else if is_fresh_uninitialized_room room && can_manage_bots room client
+                 then (
+                   (match mode with
+                    | Protocol.Rules_mode.Rules_enforced ->
+                      room.max_seats <- 4;
+                      room.rules_mode <- Protocol.Rules_mode.Rules_enforced
+                    | Protocol.Rules_mode.Manual ->
+                      room.rules_mode <- Protocol.Rules_mode.Manual);
+                   broadcast_room
+                     room
+                     ~new_logs:[]
+                     ~new_events:[]
+                     ~ack_for_conn:(Some (conn_id, seq));
+                   broadcast_rules_state room;
+                   broadcast_bots t room;
+                   return ())
+                 else (
+                   (* Room already has players, bots, or game state: keep existing mode
+                      without clobbering it, and acknowledge seq with current state. *)
+                   ignore
+                     (send_view_to_client
+                        room
+                        client
+                        ~new_logs:[]
+                        ~new_events:[]
+                        ~ack_seq:(Some seq));
+                   ignore (send_rules_state_to_client room client);
+                   return ()))
             | Ok (Protocol.Client_msg.Set_rules_mode { seq; mode }) ->
               (match !joined with
                | None ->
@@ -1960,6 +2121,10 @@ module Manager = struct
                  then (
                    send_err "Spectators cannot change rules mode while human players are seated";
                    return ())
+                 else if room.rules_starting
+                 then (
+                   send_err "Cannot change rules mode while starting a game";
+                   return ())
                  else (
                    let can_switch =
                      match room.rules_session with
@@ -1979,15 +2144,29 @@ module Manager = struct
                    | Ok () ->
                      (match mode with
                       | Protocol.Rules_mode.Rules_enforced ->
-                        if State.player_count (History.state room.history) > 4
+                        let active_human_count = Hash_set.length room.human_seats in
+                        let has_human_above_4 =
+                          Hash_set.exists room.human_seats ~f:(fun s -> s >= 4)
+                        in
+                        if active_human_count > 4 || has_human_above_4
                         then (
                           send_err "Rules-Enforced Commander supports at most 4 seats";
                           return ())
                         else (
-                          if room.max_seats < 4 then room.max_seats <- 4;
+                          room.max_seats <- 4;
+                          let manual_bot_seats = Hashtbl.keys room.bots in
                           let manual_bots = Hashtbl.data room.bots in
                           Hashtbl.clear room.bots;
                           List.iter manual_bots ~f:Bot_seat.stop;
+                          List.iter manual_bot_seats ~f:(fun s ->
+                            if s >= 0 && s < 4
+                            then (
+                              room.rules_lobby_bots.(s) <- None;
+                              room.rules_lobby_decks.(s) <- None;
+                              room.rules_lobby_deck_errors.(s) <- None);
+                            room.seat_tokens
+                            <- List.filter room.seat_tokens ~f:(fun (ts, _) ->
+                                 not (Int.equal ts s)));
                           room.rules_mode <- Protocol.Rules_mode.Rules_enforced;
                           broadcast_room
                             room
@@ -2060,14 +2239,76 @@ module Manager = struct
                           else (
                             match%map Rules_deck.of_preset ~scryfall:t.scryfall preset with
                             | Error msg ->
-                              room.rules_lobby_decks.(actor) <- None;
-                              room.rules_lobby_deck_errors.(actor) <- Some msg;
-                              broadcast_rules_state room;
+                              if is_active_room t room
+                                 && Option.is_none room.rules_session
+                                 && Protocol.Rules_mode.equal
+                                      room.rules_mode
+                                      Protocol.Rules_mode.Rules_enforced
+                              then (
+                                room.rules_lobby_decks.(actor) <- None;
+                                room.rules_lobby_deck_errors.(actor) <- Some msg;
+                                broadcast_rules_state room);
                               send_err msg
                             | Ok prepared ->
-                              room.rules_lobby_decks.(actor) <- Some prepared;
-                              room.rules_lobby_deck_errors.(actor) <- None;
-                              let commanders, mainboard = preview_cards_of_prepared prepared in
+                              let active_rules_now =
+                                match room.rules_session with
+                                | Some sess ->
+                                  Protocol.Rules_game_phase.equal
+                                    (Rules_session.phase sess)
+                                    Protocol.Rules_game_phase.Active
+                                | None -> false
+                              in
+                              if not (is_active_room t room)
+                              then send_err "Room has been closed"
+                              else if active_rules_now
+                              then send_err "Cannot load a preset deck while a rules game is active"
+                              else if not
+                                        (Protocol.Rules_mode.equal
+                                           room.rules_mode
+                                           Protocol.Rules_mode.Rules_enforced)
+                              then send_err "Room mode changed while loading preset deck"
+                              else (
+                                room.rules_lobby_decks.(actor) <- Some prepared;
+                                room.rules_lobby_deck_errors.(actor) <- None;
+                                let commanders, mainboard = preview_cards_of_prepared prepared in
+                                let total = List.length commanders + List.length mainboard in
+                                let cmd =
+                                  Command.Load_deck
+                                    { commanders; mainboard; shuffle_and_draw_opening = true }
+                                in
+                                (match
+                                   apply_room_command_core
+                                     t
+                                     ~room
+                                     ~actor
+                                     ~ack_for_conn:(Some (conn_id, seq))
+                                     cmd
+                                 with
+                                 | Ok () ->
+                                   broadcast_rules_state room;
+                                   ignore
+                                     (send_msg_bounded
+                                        writer
+                                        (Protocol.Server_msg.Import_result
+                                           { seq; imported_cards = total; warnings = [] }))
+                                 | Error err -> send_err (Error.to_string_hum err)))))
+                        else (
+                          match%map Bot_decks.resolve_preset ~scryfall:t.scryfall preset with
+                          | Error err -> send_err (Error.to_string_hum err)
+                          | Ok (commanders, mainboard, warnings) ->
+                            let active_rules_now =
+                              match room.rules_session with
+                              | Some sess ->
+                                Protocol.Rules_game_phase.equal
+                                  (Rules_session.phase sess)
+                                  Protocol.Rules_game_phase.Active
+                              | None -> false
+                            in
+                            if not (is_active_room t room)
+                            then send_err "Room has been closed"
+                            else if active_rules_now
+                            then send_err "Cannot load a preset deck while a rules game is active"
+                            else (
                               let total = List.length commanders + List.length mainboard in
                               let cmd =
                                 Command.Load_deck
@@ -2087,33 +2328,8 @@ module Manager = struct
                                    (send_msg_bounded
                                       writer
                                       (Protocol.Server_msg.Import_result
-                                         { seq; imported_cards = total; warnings = [] }))
-                               | Error err -> send_err (Error.to_string_hum err))))
-                        else (
-                          match%map Bot_decks.resolve_preset ~scryfall:t.scryfall preset with
-                          | Error err -> send_err (Error.to_string_hum err)
-                          | Ok (commanders, mainboard, warnings) ->
-                            let total = List.length commanders + List.length mainboard in
-                            let cmd =
-                              Command.Load_deck
-                                { commanders; mainboard; shuffle_and_draw_opening = true }
-                            in
-                            (match
-                               apply_room_command_core
-                                 t
-                                 ~room
-                                 ~actor
-                                 ~ack_for_conn:(Some (conn_id, seq))
-                                 cmd
-                             with
-                             | Ok () ->
-                               broadcast_rules_state room;
-                               ignore
-                                 (send_msg_bounded
-                                    writer
-                                    (Protocol.Server_msg.Import_result
-                                       { seq; imported_cards = total; warnings }))
-                             | Error err -> send_err (Error.to_string_hum err))))))
+                                         { seq; imported_cards = total; warnings }))
+                               | Error err -> send_err (Error.to_string_hum err)))))))
             | Ok (Protocol.Client_msg.Fill_bots_and_start_rules { seq; engine }) ->
               (match !joined with
                | None ->
@@ -2270,33 +2486,72 @@ module Manager = struct
                                   Throttle.enqueue t.room_op_sequencer (fun () ->
                                     if not (is_active_room t room)
                                     then return (Error "Room has been closed")
-                                    else
+                                    else if not
+                                              (Protocol.Rules_mode.equal
+                                                 room.rules_mode
+                                                 Protocol.Rules_mode.Rules_enforced)
+                                    then
                                       return
-                                        (List.fold_result
-                                           bots_to_seat
-                                           ~init:()
-                                           ~f:(fun () (kind, persona, prepared) ->
-                                             let bot_name =
-                                               sprintf
-                                                 "%s (%s)"
-                                                 (short_commander_name prepared.commander_name)
-                                                 (Protocol.Bot_persona.to_label persona)
-                                             in
-                                             let reuse_seat =
-                                               match kind with
-                                               | `Add -> None
-                                               | `Reuse s -> Some s
-                                             in
-                                             seat_rules_lobby_bot
-                                               t
-                                               ~room
-                                               ~reuse_seat
-                                               ~name:bot_name
-                                               ~persona
-                                               ~engine
-                                               ~sparky_config:t.sparky_config
-                                               ~prepared
-                                             |> Result.map ~f:ignore)))
+                                        (Error
+                                           "Room switched out of Rules-Enforced mode while starting")
+                                    else if Option.is_some room.rules_session
+                                    then return (Error "A rules game is already active")
+                                    else (
+                                      (* Recompute open slots dynamically inside the sequencer
+                                         in case humans joined or bots changed during Scryfall await. *)
+                                      let current_count =
+                                        State.player_count (History.state room.history)
+                                      in
+                                      let open_slots =
+                                        List.filter_map [ 0; 1; 2; 3 ] ~f:(fun s ->
+                                          if s >= current_count
+                                          then Some `Add
+                                          else if is_vacated_rules_lobby_seat room s
+                                          then Some (`Reuse s)
+                                          else None)
+                                      in
+                                      let bots_needed =
+                                        List.take bots_to_seat (List.length open_slots)
+                                      in
+                                      if List.length bots_needed < List.length open_slots
+                                      then
+                                        return
+                                          (Error
+                                             "Open seats changed while resolving bot decks; please try again")
+                                      else (
+                                        let pairs = List.zip_exn open_slots bots_needed in
+                                        let res =
+                                          List.fold_result
+                                            pairs
+                                            ~init:()
+                                            ~f:(fun () (slot, (_orig_kind, persona, prepared)) ->
+                                              let bot_name =
+                                                sprintf
+                                                  "%s (%s)"
+                                                  (short_commander_name prepared.commander_name)
+                                                  (Protocol.Bot_persona.to_label persona)
+                                              in
+                                              let reuse_seat =
+                                                match slot with
+                                                | `Add -> None
+                                                | `Reuse s -> Some s
+                                              in
+                                              seat_rules_lobby_bot
+                                                t
+                                                ~room
+                                                ~reuse_seat
+                                                ~name:bot_name
+                                                ~persona
+                                                ~engine
+                                                ~sparky_config:t.sparky_config
+                                                ~prepared
+                                              |> Result.map ~f:ignore)
+                                        in
+                                        if Result.is_error res
+                                        then (
+                                          broadcast_bots t room;
+                                          broadcast_rules_state room);
+                                        return res)))
                                 in
                                 (match seat_all_res with
                                  | Error msg ->
@@ -2403,11 +2658,11 @@ module Manager = struct
                             { seq = Some seq; message = "No active rules game in this room" }));
                     return ()
                   | Viewer.Seat actor, Some sess ->
-                    room.pending_rules_ack <- Some (conn_id, seq);
+                    Hashtbl.set room.pending_rules_acks ~key:conn_id ~data:seq;
                     (match Rules_session.apply_human_action sess ~seat:actor action with
                      | Ok () -> ()
                      | Error msg ->
-                       room.pending_rules_ack <- None;
+                       Hashtbl.remove room.pending_rules_acks conn_id;
                        ignore
                          (send_msg_bounded
                             writer
@@ -2439,13 +2694,13 @@ module Manager = struct
                             { seq = Some seq; message = "No active rules game in this room" }));
                     return ()
                   | Viewer.Seat actor, Some sess ->
-                    room.pending_rules_ack <- Some (conn_id, seq);
+                    Hashtbl.set room.pending_rules_acks ~key:conn_id ~data:seq;
                     (match
                        Rules_session.set_standing_yield sess ~seat:actor standing_yield
                      with
                      | Ok () -> ()
                      | Error msg ->
-                       room.pending_rules_ack <- None;
+                       Hashtbl.remove room.pending_rules_acks conn_id;
                        ignore
                          (send_msg_bounded
                             writer
@@ -2477,11 +2732,11 @@ module Manager = struct
                             { seq = Some seq; message = "No active rules game in this room" }));
                     return ()
                   | Viewer.Seat actor, Some sess ->
-                    room.pending_rules_ack <- Some (conn_id, seq);
+                    Hashtbl.set room.pending_rules_acks ~key:conn_id ~data:seq;
                     (match Rules_session.set_hold_priority sess ~seat:actor hold_priority with
                      | Ok () -> ()
                      | Error msg ->
-                       room.pending_rules_ack <- None;
+                       Hashtbl.remove room.pending_rules_acks conn_id;
                        ignore
                          (send_msg_bounded
                             writer

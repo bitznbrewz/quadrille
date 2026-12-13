@@ -3870,9 +3870,11 @@ let%expect_test "Inspect.set_hold_priority (Full Control) and Inspect.set_standi
   let sy3 = Cr_engine.Inspect.standing_yield eng Seat_1 in
   Cr_engine.Inspect.set_standing_yield eng Seat_1 None;
   let sy4 = Cr_engine.Inspect.standing_yield eng Seat_1 in
-  (* Explicit standing_yield = Some Until_my_turn still auto-passes throughout Seat_0's turn
-     even with hold_priority = true, waking Seat_1 only on Seat_1's own turn! *)
+  (* Setting standing_yield = Some Until_my_turn clears hold_priority (mutual exclusion)
+     and auto-passes throughout Seat_0's turn, waking Seat_1 on Seat_1's own turn! *)
+  Cr_engine.Inspect.set_hold_priority eng Seat_1 true;
   Cr_engine.Inspect.set_standing_yield eng Seat_1 (Some Until_my_turn);
+  let hp_cleared_by_yield = not (Cr_engine.Inspect.hold_priority eng Seat_1) in
   let seat1_prompted_during_seat0_turn = ref false in
   ignore
     (pass_until_phase_or_prompt eng ~stop_on:(fun seat _ ->
@@ -3881,8 +3883,8 @@ let%expect_test "Inspect.set_hold_priority (Full Control) and Inspect.set_standi
        Seat.equal seat Seat_1 && Seat.equal (Cr_engine.Inspect.active_seat eng) Seat_1)
      : Engine_intf.Step_result.t);
   let woke_on_seat1_turn = Seat.equal (Cr_engine.Inspect.active_seat eng) Seat_1 in
-  (* Clearing standing_yield while another seat (Seat_0) is waiting on a pending decision ->
-     Seat_1 MUST stop once priority reaches Seat_1! *)
+  (* Enabling Full Control (hold_priority = true) while standing_yield is active MUST
+     clear standing_yield and stop priority once priority reaches Seat_1! *)
   Cr_engine.Inspect.set_hold_priority eng Seat_0 true;
   Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
   Cr_engine.Inspect.set_standing_yield eng Seat_1 (Some Until_my_turn);
@@ -3891,7 +3893,8 @@ let%expect_test "Inspect.set_hold_priority (Full Control) and Inspect.set_standi
     | Needs_decision { seat = Seat_0; prompt = Priority _; _ } -> true
     | _ -> false
   in
-  Cr_engine.Inspect.set_standing_yield eng Seat_1 None;
+  Cr_engine.Inspect.set_hold_priority eng Seat_1 true;
+  let yield_cleared_by_hp = Option.is_none (Cr_engine.Inspect.standing_yield eng Seat_1) in
   let seat1_stopped_after_clear =
     match
       pass_until_phase_or_prompt eng ~stop_on:(fun seat _ -> Seat.equal seat Seat_1)
@@ -3900,26 +3903,28 @@ let%expect_test "Inspect.set_hold_priority (Full Control) and Inspect.set_standi
     | _ -> false
   in
   printf
-    "hold_priority: default=%b enabled=%b prompted_without=%b choices_with=[%s] prompted_in_seat0_turn=%b woke_on_seat1_turn=%b\n"
+    "hold_priority: default=%b enabled=%b prompted_without=%b choices_with=[%s] hp_cleared_by_yield=%b prompted_in_seat0_turn=%b woke_on_seat1_turn=%b\n"
     default_hp
     hp_enabled
     !seat1_prompted_without_hold
     (String.concat ~sep:", " seat1_choices_with_hold)
+    hp_cleared_by_yield
     !seat1_prompted_during_seat0_turn
     woke_on_seat1_turn;
   printf
-    "standing_yield round-trip: %s -> %s -> %s -> %s -> %s | seat0_waiting=%b stopped_after_clear=%b\n"
+    "standing_yield round-trip: %s -> %s -> %s -> %s -> %s | seat0_waiting=%b yield_cleared_by_hp=%b stopped_after_clear=%b\n"
     (Sexp.to_string ([%sexp_of: Action.Standing_yield.t option] sy0))
     (Sexp.to_string ([%sexp_of: Action.Standing_yield.t option] sy1))
     (Sexp.to_string ([%sexp_of: Action.Standing_yield.t option] sy2))
     (Sexp.to_string ([%sexp_of: Action.Standing_yield.t option] sy3))
     (Sexp.to_string ([%sexp_of: Action.Standing_yield.t option] sy4))
     seat0_waiting
+    yield_cleared_by_hp
     seat1_stopped_after_clear;
   [%expect
     {|
-    hold_priority: default=false enabled=true prompted_without=false choices_with=[Pass priority] prompted_in_seat0_turn=false woke_on_seat1_turn=true
-    standing_yield round-trip: () -> (Until_my_turn) -> (Until_combat) -> (Wake_on_high_leverage) -> () | seat0_waiting=true stopped_after_clear=true
+    hold_priority: default=false enabled=true prompted_without=false choices_with=[Pass priority] hp_cleared_by_yield=true prompted_in_seat0_turn=false woke_on_seat1_turn=true
+    standing_yield round-trip: () -> (Until_my_turn) -> (Until_combat) -> (Wake_on_high_leverage) -> () | seat0_waiting=true yield_cleared_by_hp=true stopped_after_clear=true
     |}]
 ;;
 

@@ -521,7 +521,7 @@ let collect_visible_object_ids (v : View.t) : Int.Set.t =
       let t =
         match a.target with
         | Target.Object oid -> [ oid ]
-        | Player _ -> []
+        | Player _ | Stack_item _ -> []
       in
       s @ t)
   in
@@ -728,7 +728,7 @@ let%expect_test "hidden-information property test: long random command sequence 
             let t =
               match arrow.target with
               | Target.Object oid -> [ oid ]
-              | Player _ -> []
+              | Player _ | Stack_item _ -> []
             in
             s @ t
           | _ -> [])

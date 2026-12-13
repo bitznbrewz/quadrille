@@ -49,6 +49,7 @@ import {
 import { OpponentFocusDrawer } from './components/OpponentFocusDrawer';
 import { PlayerArea } from './components/PlayerArea';
 import {
+  ExternalPlaysBar,
   GameOverBanner,
   RulesLobbyPanel,
   RulesPromptOverlay,
@@ -269,7 +270,7 @@ export const App: React.FC = () => {
   const pendingAddBotRef = useRef<{ seq: number; prevBotCount: number } | null>(null);
   const botSeatsCountRef = useRef(0);
   const pendingDesiredRulesModeRef = useRef<RulesMode | null>(null);
-  const modeFallbackTimerRef = useRef<number | null>(null);
+  const pendingInitModeSeqRef = useRef<number | null>(null);
   const rulesStateRef = useRef<RulesStateView | null>(null);
   rulesStateRef.current = rulesState;
 
@@ -304,10 +305,7 @@ export const App: React.FC = () => {
       clearInterval(keepaliveTimerRef.current);
       keepaliveTimerRef.current = null;
     }
-    if (modeFallbackTimerRef.current !== null) {
-      clearTimeout(modeFallbackTimerRef.current);
-      modeFallbackTimerRef.current = null;
-    }
+    pendingInitModeSeqRef.current = null;
     if (wsRef.current) {
       const ws = wsRef.current;
       wsRef.current = null;
@@ -532,55 +530,40 @@ export const App: React.FC = () => {
               if (w.token) {
                 localStorage.setItem(tokenStorageKey(w.room), w.token);
               }
-              if (pendingDesiredRulesModeRef.current && w.viewer[0] === 'Seat') {
-                if (modeFallbackTimerRef.current !== null) {
-                  clearTimeout(modeFallbackTimerRef.current);
-                }
-                modeFallbackTimerRef.current = window.setTimeout(() => {
-                  modeFallbackTimerRef.current = null;
-                  const desired = pendingDesiredRulesModeRef.current;
-                  if (desired && rulesStateRef.current === null && ws.readyState === WebSocket.OPEN) {
-                    pendingDesiredRulesModeRef.current = null;
+              const flushQueuedBots = () => {
+                if (pendingLobbyBotsRef.current.length > 0 && ws.readyState === WebSocket.OPEN) {
+                  const queued = [...pendingLobbyBotsRef.current];
+                  pendingLobbyBotsRef.current = [];
+                  for (const botCfg of queued) {
                     const seq = seqRef.current++;
-                    ws.send(JSON.stringify(['Set_rules_mode', { seq, mode: desired }] as ClientMsg));
+                    ws.send(
+                      JSON.stringify([
+                        'Add_bot',
+                        {
+                          seq,
+                          name: botCfg.name,
+                          persona: [botCfg.persona],
+                          engine: [botCfg.engine],
+                          deck: botCfg.deck,
+                          spark_host: botCfg.spark_host,
+                        },
+                      ] as ClientMsg),
+                    );
                   }
-                }, 250);
-              }
-              if (pendingLobbyBotsRef.current.length > 0) {
-                const queued = [...pendingLobbyBotsRef.current];
-                pendingLobbyBotsRef.current = [];
-                for (const botCfg of queued) {
-                  const seq = seqRef.current++;
-                  ws.send(
-                    JSON.stringify([
-                      'Add_bot',
-                      {
-                        seq,
-                        name: botCfg.name,
-                        persona: [botCfg.persona],
-                        engine: [botCfg.engine],
-                        deck: botCfg.deck,
-                        spark_host: botCfg.spark_host,
-                      },
-                    ] as ClientMsg),
-                  );
                 }
+              };
+              const desired = pendingDesiredRulesModeRef.current;
+              pendingDesiredRulesModeRef.current = null;
+              if (desired && ws.readyState === WebSocket.OPEN) {
+                const seq = seqRef.current++;
+                pendingInitModeSeqRef.current = seq;
+                ws.send(JSON.stringify(['Init_rules_mode', { seq, mode: desired }] as ClientMsg));
+              } else {
+                flushQueuedBots();
               }
             } else if (msg[0] === 'Rules_state') {
               const rs = msg[1];
               setRulesState(rs);
-              if (modeFallbackTimerRef.current !== null) {
-                clearTimeout(modeFallbackTimerRef.current);
-                modeFallbackTimerRef.current = null;
-              }
-              if (pendingDesiredRulesModeRef.current) {
-                const desired = pendingDesiredRulesModeRef.current;
-                pendingDesiredRulesModeRef.current = null;
-                if (rs.phase[0] === 'Lobby' && rs.mode[0] !== desired[0]) {
-                  const seq = seqRef.current++;
-                  ws.send(JSON.stringify(['Set_rules_mode', { seq, mode: desired }] as ClientMsg));
-                }
-              }
             } else if (msg[0] === 'Bots') {
               const b = msg[1];
               botSeatsCountRef.current = b.bots.length;
@@ -605,6 +588,32 @@ export const App: React.FC = () => {
               tableStore.applyServerView(payload);
               if (payload.view.library_view) {
                 setShowLibraryModal(true);
+              }
+              if (
+                pendingInitModeSeqRef.current !== null &&
+                payload.ack_seq === pendingInitModeSeqRef.current
+              ) {
+                pendingInitModeSeqRef.current = null;
+                if (pendingLobbyBotsRef.current.length > 0 && ws.readyState === WebSocket.OPEN) {
+                  const queued = [...pendingLobbyBotsRef.current];
+                  pendingLobbyBotsRef.current = [];
+                  for (const botCfg of queued) {
+                    const seq = seqRef.current++;
+                    ws.send(
+                      JSON.stringify([
+                        'Add_bot',
+                        {
+                          seq,
+                          name: botCfg.name,
+                          persona: [botCfg.persona],
+                          engine: [botCfg.engine],
+                          deck: botCfg.deck,
+                          spark_host: botCfg.spark_host,
+                        },
+                      ] as ClientMsg),
+                    );
+                  }
+                }
               }
             } else if (msg[0] === 'Log') {
               tableStore.mergeLogs(msg[1].entries, false);
@@ -701,17 +710,37 @@ export const App: React.FC = () => {
     return rulesState.pending_prompt[1].choices;
   }, [isRulesActive, rulesState?.pending_prompt]);
 
+  const selfBattlefieldIds = useMemo(
+    () => new Set((selfPlayer?.battlefield ?? []).map((o) => o.id)),
+    [selfPlayer?.battlefield],
+  );
+
   const playableCardLabels = useMemo(() => {
     const map = new Map<number, string>();
     for (const c of priorityChoices) {
       if (c.kind[0] === 'Play_land') {
         map.set(c.kind[1].card_id, 'LAND');
       } else if (c.kind[0] === 'Cast_spell') {
-        map.set(c.kind[1].card_id, 'CAST');
+        const cid = c.kind[1].card_id;
+        map.set(cid, selfBattlefieldIds.has(cid) ? 'ACT' : 'CAST');
       }
     }
     return map;
-  }, [priorityChoices]);
+  }, [priorityChoices, selfBattlefieldIds]);
+
+  const externalPriorityChoices = useMemo<RulesLegalChoice[]>(() => {
+    if (!isRulesActive || !selfPlayer || priorityChoices.length === 0) return [];
+    const directIds = new Set<number>([
+      ...selfPlayer.hand.map((o) => o.id),
+      ...selfPlayer.command.map((o) => o.id),
+      ...selfPlayer.battlefield.map((o) => o.id),
+    ]);
+    return priorityChoices.filter(
+      (c) =>
+        (c.kind[0] === 'Play_land' || c.kind[0] === 'Cast_spell') &&
+        !directIds.has(c.kind[1].card_id),
+    );
+  }, [isRulesActive, selfPlayer, priorityChoices]);
 
   const rulesPlayerMetaBySeat = useMemo(() => {
     const map = new Map<Seat, RulesPlayerMeta>();
@@ -1029,9 +1058,7 @@ export const App: React.FC = () => {
               .map(([, cfg]) => cfg);
             pendingLobbyBotsRef.current = queued;
             pendingDesiredRulesModeRef.current =
-              !joinAsSpectator && selectedTableMode === 'Rules_enforced'
-                ? ['Rules_enforced']
-                : null;
+              selectedTableMode === 'Rules_enforced' ? ['Rules_enforced'] : null;
             connectToRoom(roomInput, nameInput, maxSeatsInput, joinAsSpectator);
           }}
         >
@@ -1231,7 +1258,7 @@ export const App: React.FC = () => {
               CR RULES
             </span>
           ) : (
-            mySeat !== null && (!rulesState || rulesState.phase[0] === 'Lobby') && (
+            canManageBots && (!rulesState || rulesState.phase[0] === 'Lobby') && (
               <button
                 type="button"
                 className="mode-switch-btn"
@@ -1409,10 +1436,10 @@ export const App: React.FC = () => {
                   players={view.players}
                   mySeat={mySeat}
                   onReturnToLobby={
-                    mySeat !== null ? () => sendSetRulesMode(['Rules_enforced']) : undefined
+                    canManageBots ? () => sendSetRulesMode(['Rules_enforced']) : undefined
                   }
                   onSwitchToManual={
-                    mySeat !== null ? () => sendSetRulesMode(['Manual']) : undefined
+                    canManageBots ? () => sendSetRulesMode(['Manual']) : undefined
                   }
                 />
               )}
@@ -1510,6 +1537,7 @@ export const App: React.FC = () => {
                       isRulesActive={isRulesLocked}
                       rulesPlayerMeta={rulesPlayerMetaBySeat.get(selfPlayer.seat)}
                       playableCardIds={isRulesActive ? playableCardSet : undefined}
+                      playableCardLabels={isRulesActive ? playableCardLabels : undefined}
                       attackingIds={isRulesLocked ? attackingIds : undefined}
                       blockingIds={isRulesLocked ? blockingIds : undefined}
                       onRulesCardClick={handleRulesCardClick}
@@ -1537,10 +1565,26 @@ export const App: React.FC = () => {
                     />
                   )}
 
+                  {isRulesActive && externalPriorityChoices.length > 0 && !pendingCardChoices && (
+                    <ExternalPlaysBar
+                      choices={externalPriorityChoices}
+                      onTriggerCardChoices={(cardId, cardName, items) => {
+                        if (items.length === 1) {
+                          if (items[0].kind[0] === 'Play_land') sfx.drop();
+                          else sfx.cast();
+                          sendRulesAction(['Choose_legal_index', { index: items[0].index }]);
+                        } else {
+                          setPendingCardChoices({ cardId, cardName, choices: items });
+                        }
+                      }}
+                    />
+                  )}
+
                   {isRulesActive && rulesState?.pending_prompt && (
                     <RulesPromptOverlay
                       prompt={rulesState.pending_prompt}
                       view={view}
+                      viewVersion={version}
                       catalog={catalog}
                       onRulesAction={sendRulesAction}
                     />

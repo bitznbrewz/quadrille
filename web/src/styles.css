@@ -4180,3 +4180,51 @@ kbd {
     grid-template-columns: 1fr;
   }
 }
+
+/* ==================== EXTERNAL LEGAL PLAYS BAR ==================== */
+.external-plays-bar {
+  padding: 8px 12px;
+}
+
+.external-plays-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.external-play-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(212, 166, 78, 0.55);
+  background: rgba(212, 166, 78, 0.14);
+  color: var(--ink-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+}
+
+.external-play-pill:hover {
+  transform: translateY(-1px);
+  background: rgba(212, 166, 78, 0.24);
+  border-color: rgba(212, 166, 78, 0.9);
+}
+
+.external-play-kind {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(212, 166, 78, 0.28);
+  color: #f4d38c;
+}
+
+.external-play-count {
+  opacity: 0.8;
+  font-size: 11px;
+}

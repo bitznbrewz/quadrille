@@ -5720,7 +5720,9 @@ and run_priority_step t =
     let choices = List.map pairs ~f:fst in
     let internals = List.map pairs ~f:snd in
     let auto_pass_reason =
-      if (not (player t seat).hold_priority) && List.length choices <= 1
+      if (player t seat).hold_priority
+      then None
+      else if List.length choices <= 1
       then Some "no_legal_non_pass_actions"
       else if standing_yield_allows_pass t seat
       then Some "standing_yield_policy"
@@ -6203,7 +6205,9 @@ let apply_action t seat (action : Action.t) =
       | Priority _, Pass { standing_yield } ->
         t.pending_prompt <- None;
         t.pending_internal_choices <- [];
-        (player t seat).standing_yield <- standing_yield;
+        let p = player t seat in
+        p.standing_yield <- standing_yield;
+        if Option.is_some standing_yield then p.hold_priority <- false;
         t.consecutive_passes <- t.consecutive_passes + 1;
         let alive_count = List.length (alive_seats t) in
         if t.consecutive_passes >= alive_count
@@ -7411,9 +7415,20 @@ module Inspect = struct
   ;;
 
   let standing_yield t s = (player t s).standing_yield
-  let set_standing_yield t s y = (player t s).standing_yield <- y
+
+  let set_standing_yield t s y =
+    let p = player t s in
+    p.standing_yield <- y;
+    if Option.is_some y then p.hold_priority <- false
+  ;;
+
   let hold_priority t s = (player t s).hold_priority
-  let set_hold_priority t s b = (player t s).hold_priority <- b
+
+  let set_hold_priority t s b =
+    let p = player t s in
+    p.hold_priority <- b;
+    if b then p.standing_yield <- None
+  ;;
   let pending_prompt t = t.pending_prompt
   let evaluated_battlefield t = evaluate_battlefield t
   let evaluated_object t id = Map.find (evaluate_battlefield t) id

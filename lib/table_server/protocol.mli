@@ -270,6 +270,10 @@ module Client_msg : sig
         { seq : int
         ; mode : Rules_mode.t
         }
+    | Init_rules_mode of
+        { seq : int
+        ; mode : Rules_mode.t
+        }
     | Load_preset_deck of
         { seq : int
         ; preset_id : string

@@ -42,6 +42,9 @@ export interface BoardSurfaceProps {
   arrowAnchorScope?: 'main' | 'drawer';
   hiddenBasicLandIds?: ReadonlySet<number>;
   isRulesActive?: boolean;
+  playableCardIds?: ReadonlySet<number>;
+  playableCardLabels?: ReadonlyMap<number, string>;
+  onRulesCardClick?: (obj: VisibleObject, card: CardRef | null, isPlayable: boolean) => void;
   attackingIds?: ReadonlySet<number>;
   blockingIds?: ReadonlySet<number>;
   pendingPickMode: 'none' | 'attach' | 'arrow';
@@ -124,6 +127,9 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
     arrowAnchorScope = 'main',
     hiddenBasicLandIds,
     isRulesActive = false,
+    playableCardIds,
+    playableCardLabels,
+    onRulesCardClick,
     attackingIds,
     blockingIds,
     pendingPickMode,
@@ -349,6 +355,9 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
         if (isRulesActive) {
           if (e.button === 0) {
             tableStore.selectOnly(obj.id);
+            if (isSelf && playableCardIds?.has(obj.id)) {
+              onRulesCardClick?.(obj, card, true);
+            }
           }
           return;
         }
@@ -380,7 +389,18 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
           },
         });
       },
-      [pendingPickMode, onPickTargetObject, isRulesActive, seat, mySeat, onCommand, canAct, isSelf],
+      [
+        pendingPickMode,
+        onPickTargetObject,
+        isRulesActive,
+        playableCardIds,
+        onRulesCardClick,
+        seat,
+        mySeat,
+        onCommand,
+        canAct,
+        isSelf,
+      ],
     );
 
     const handleCardContextMenu = useCallback(
@@ -447,6 +467,7 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
             drag !== null && drag.sourceKind === 'battlefield' && drag.objectIdSet.has(obj.id);
           const anchorId = arrowAnchorScope === 'drawer' ? `drawer:obj:${obj.id}` : `obj:${obj.id}`;
 
+          const isPlayableOnBoard = Boolean(isRulesActive && isSelf && playableCardIds?.has(obj.id));
           return (
             <div
               key={obj.id}
@@ -465,6 +486,9 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
                 size="fill"
                 imageTier={imageTier}
                 selected={isSelected}
+                castableHint={isPlayableOnBoard}
+                castableLabel={playableCardLabels?.get(obj.id) ?? 'ACT'}
+                playableGlow={isPlayableOnBoard}
                 combatRole={
                   attackingIds?.has(obj.id)
                     ? 'attacker'

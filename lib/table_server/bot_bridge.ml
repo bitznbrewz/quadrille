@@ -512,7 +512,9 @@ let build_seat_view
             Option.map (Seat_mapping.to_proto mapping s) ~f:(fun ps ->
               P_action.Target.Player ps)
           | Target.Object oid ->
-            Some (P_action.Target.Permanent (P_ids.Card_instance_id.of_int oid)))
+            Some (P_action.Target.Permanent (P_ids.Card_instance_id.of_int oid))
+          | Target.Stack_item sid ->
+            Some (P_action.Target.Stack_item (P_ids.Stack_item_id.of_int sid)))
       in
       Some
         { P_view.Stack_entry_view.stack_id = P_ids.Stack_item_id.of_int item.id
