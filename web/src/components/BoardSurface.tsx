@@ -264,7 +264,19 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
       }
 
       return nodes;
-    }, [objects, catalog, optimistic, isLegacy, seat, ui.autoStackIdentical, ui.expandedStacks, hiddenBasicLandIds]);
+    }, [
+      objects,
+      catalog,
+      optimistic,
+      isLegacy,
+      seat,
+      ui.autoStackIdentical,
+      ui.expandedStacks,
+      hiddenBasicLandIds,
+      attackingIds,
+      blockingIds,
+      playableCardIds,
+    ]);
 
     const isDropActive = !isRulesActive && drag?.activeDropZone === `battlefield:${seat}`;
 

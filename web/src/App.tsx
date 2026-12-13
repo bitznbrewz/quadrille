@@ -219,6 +219,7 @@ export const App: React.FC = () => {
   const [joinedRoom, setJoinedRoom] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
   const [rulesState, setRulesState] = useState<RulesStateView | null>(null);
+  const [choicePromptEpoch, setChoicePromptEpoch] = useState(0);
   const [pendingCardChoices, setPendingCardChoices] = useState<{
     cardId: number;
     cardName: string;
@@ -406,6 +407,9 @@ export const App: React.FC = () => {
     (action: RulesAction) => {
       const seq = seqRef.current++;
       setPendingCardChoices(null);
+      if (action[0] === 'Choose_option_indices') {
+        setChoicePromptEpoch((n) => n + 1);
+      }
       sendMsg(['Rules_action', { seq, action }]);
     },
     [sendMsg],
@@ -759,10 +763,15 @@ export const App: React.FC = () => {
     [rulesState?.combat.blockers],
   );
 
-  // Automatically close Target Picker whenever the server prompt changes
+  const pendingPromptKey = useMemo(
+    () => JSON.stringify(rulesState?.pending_prompt ?? null),
+    [rulesState?.pending_prompt],
+  );
+
+  // Automatically close Target Picker only when the server prompt structurally changes
   useEffect(() => {
     setPendingCardChoices(null);
-  }, [rulesState?.pending_prompt]);
+  }, [pendingPromptKey]);
 
   const handleRulesCardClick = useCallback(
     (obj: VisibleObject, card: CardRef | null, isPlayable: boolean) => {
@@ -1611,7 +1620,7 @@ export const App: React.FC = () => {
                     <RulesPromptOverlay
                       prompt={rulesState.pending_prompt}
                       view={view}
-                      viewVersion={version}
+                      viewVersion={choicePromptEpoch}
                       catalog={catalog}
                       onRulesAction={sendRulesAction}
                     />

@@ -105,7 +105,11 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                 onClose();
               }}
             >
-              {card?.is_land ? 'Play Land (CR Rules)' : 'Cast Spell (CR Rules)'}
+              {obj.zone[0] === 'Battlefield'
+                ? 'Activate Ability (CR Rules)'
+                : card?.is_land
+                  ? 'Play Land (CR Rules)'
+                  : 'Cast Spell (CR Rules)'}
             </button>
           ) : (
             <div className="modal-muted-note" style={{ padding: '6px 8px' }}>
