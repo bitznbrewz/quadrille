@@ -1073,3 +1073,142 @@ let%expect_test "Review Cycle 1 regressions: Init_rules_mode safety, 4-seat cap 
     existing_stayed_manual=true vacated_dropped=true friend_reclaimed_seat1=true late_is_spectator=true p0_own_hp=true p1_redacted=true spec_redacted=true
     |}]
 ;;
+
+let%expect_test "Review Cycle 2 regressions: Rules->Manual->Rules clears former bot decks (no ghost seats) and reconnect resumes idle-paused bots" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_rules_cycle2_" "" in
+    let scryfall = offline_scryfall ~data_dir in
+    let presets = sample_presets () in
+    let mgr =
+      Room.Manager.create
+        ~data_dir
+        ~scryfall
+        ~bot_think_delay:Time_ns.Span.zero
+        ~presets
+        ()
+    in
+    Monitor.protect
+      ~finally:(fun () ->
+        Room.Manager.close_all_bots mgr;
+        Room.Manager.flush_all mgr)
+      (fun () ->
+        (* 1. H1: Join Rules_enforced, load deck, add 3 lobby bots, toggle Manual -> Rules_enforced *)
+        let p0 = connect_client mgr in
+        p0.send
+          (Protocol.Client_msg.Hello
+             { room = "mode-toggle-room"
+             ; name = "Alice"
+             ; token = None
+             ; max_seats = Some 4
+             ; as_spectator = None
+             });
+        let%bind () =
+          wait_until ~label:"join" p0 ~f:(fun c ->
+            Option.is_some c.welcome && Option.is_some c.latest_rules)
+        in
+        let p0_token = snd (Option.value_exn p0.welcome) in
+        p0.send
+          (Protocol.Client_msg.Set_rules_mode
+             { seq = 1; mode = Protocol.Rules_mode.Rules_enforced });
+        let%bind () =
+          wait_until ~label:"rules_mode" p0 ~f:(fun c ->
+            match c.latest_rules with
+            | Some rs -> Protocol.Rules_mode.equal rs.mode Protocol.Rules_mode.Rules_enforced
+            | None -> false)
+        in
+        p0.send
+          (Protocol.Client_msg.Load_preset_deck
+             { seq = 2; preset_id = (List.nth_exn presets 0).id });
+        let%bind () =
+          wait_until ~label:"p0_deck" p0 ~f:(fun c ->
+            List.exists c.import_results ~f:(fun (s, _) -> s = 2))
+        in
+        List.iteri [ 1; 2; 3 ] ~f:(fun idx pidx ->
+          p0.send
+            (Protocol.Client_msg.Add_bot
+               { seq = 3 + idx
+               ; name = Some (sprintf "LobbyBot%d" pidx)
+               ; persona = Protocol.Bot_persona.Politician
+               ; engine = Protocol.Bot_engine.Heuristic
+               ; deck =
+                   Protocol.Bot_deck_source.Preset
+                     { preset_id = (List.nth_exn presets pidx).id }
+               ; spark_host = None
+               }));
+        let%bind () =
+          wait_until ~label:"4_ready" p0 ~f:(fun c ->
+            match c.latest_rules with
+            | Some rs -> List.length rs.seats_readiness = 4 && rs.can_start
+            | None -> false)
+        in
+        (* Toggle to Manual and back to Rules_enforced *)
+        p0.send
+          (Protocol.Client_msg.Set_rules_mode { seq = 10; mode = Protocol.Rules_mode.Manual });
+        let%bind () =
+          wait_until ~label:"back_manual" p0 ~f:(fun c ->
+            match c.latest_rules with
+            | Some rs -> Protocol.Rules_mode.equal rs.mode Protocol.Rules_mode.Manual
+            | None -> false)
+        in
+        p0.send
+          (Protocol.Client_msg.Set_rules_mode
+             { seq = 11; mode = Protocol.Rules_mode.Rules_enforced });
+        let%bind () =
+          wait_until ~label:"back_rules" p0 ~f:(fun c ->
+            match c.latest_rules with
+            | Some rs -> Protocol.Rules_mode.equal rs.mode Protocol.Rules_mode.Rules_enforced
+            | None -> false)
+        in
+        let rs_after_toggle = Option.value_exn p0.latest_rules in
+        let seats_after_toggle = List.length rs_after_toggle.seats_readiness in
+        let can_start_after_toggle = rs_after_toggle.can_start in
+        (* Now Fill_bots_and_start_rules must cleanly seat 3 real bots and start Active *)
+        p0.send
+          (Protocol.Client_msg.Fill_bots_and_start_rules
+             { seq = 12; engine = Protocol.Bot_engine.Heuristic });
+        let%bind () =
+          wait_until ~label:"active_after_toggle" p0 ~f:(fun c ->
+            match c.latest_rules with
+            | Some rs ->
+              Protocol.Rules_game_phase.equal rs.phase Protocol.Rules_game_phase.Active
+              && List.length c.latest_bots = 3
+            | None -> false)
+        in
+        let bots_running_before_drop =
+          List.for_all p0.latest_bots ~f:(fun b -> not b.paused)
+        in
+        (* 2. M2: Human disconnects (room goes idle -> bots auto-pause), then reconnects with token -> bots auto-resume *)
+        p0.close ();
+        let%bind () = Clock_ns.after (Time_ns.Span.of_ms 50.) in
+        let p0_re = connect_client mgr in
+        p0_re.send
+          (Protocol.Client_msg.Hello
+             { room = "mode-toggle-room"
+             ; name = "Alice"
+             ; token = p0_token
+             ; max_seats = None
+             ; as_spectator = None
+             });
+        let%bind () =
+          wait_until ~label:"reconnected_resumed" p0_re ~f:(fun c ->
+            List.length c.latest_bots = 3
+            && List.for_all c.latest_bots ~f:(fun b -> not b.paused))
+        in
+        let bots_resumed_after_reconnect =
+          List.for_all p0_re.latest_bots ~f:(fun b -> not b.paused)
+        in
+        p0_re.close ();
+        printf
+          "seats_after_toggle=%d can_start_after_toggle=%b bots_before_drop=%b bots_resumed=%b\n"
+          seats_after_toggle
+          can_start_after_toggle
+          bots_running_before_drop
+          bots_resumed_after_reconnect;
+        return ()));
+  [%expect
+    {|
+    seats_after_toggle=1 can_start_after_toggle=false bots_before_drop=true bots_resumed=true
+    |}]
+;;

@@ -1026,6 +1026,7 @@ module Manager = struct
               | Error _ -> Viewer.Spectator, None, false)
             else Viewer.Spectator, None, false)
     in
+    let was_idle = is_room_idle room in
     let had_humans = has_non_bot_seated_player room in
     (match viewer with
      | Viewer.Seat seat -> Hash_set.add room.human_seats seat
@@ -1067,6 +1068,8 @@ module Manager = struct
        && Protocol.Rules_mode.equal room.rules_mode Protocol.Rules_mode.Rules_enforced
     then broadcast_rules_state room
     else ignore (send_rules_state_to_client room client);
+    if was_idle
+    then Option.iter room.rules_session ~f:Rules_session.resume_auto_paused_bots;
     client
   ;;
 
@@ -1347,15 +1350,27 @@ module Manager = struct
           State.find_player state s
           |> Option.value_map ~default:(Seat.to_string s) ~f:(fun p -> p.name)
         in
-        match missing_deck with
-        | Some s ->
+        let unowned_seat =
+          List.find [ 0; 1; 2; 3 ] ~f:(fun s ->
+            (not (Hash_set.mem room.human_seats s))
+            && Option.is_none room.rules_lobby_bots.(s))
+        in
+        match unowned_seat, missing_deck with
+        | Some s, _ ->
+          return
+            (Error
+               (sprintf
+                  "Seat %d (%s) is unoccupied; fill it with a player or bot before starting"
+                  (s + 1)
+                  (player_name_of s)))
+        | None, Some s ->
           return
             (Error
                (sprintf
                   "Seat %d (%s) does not have a valid deck loaded"
                   (s + 1)
                   (player_name_of s)))
-        | None ->
+        | None, None ->
           let seats =
             List.init 4 ~f:(fun seat ->
               let deck = Option.value_exn room.rules_lobby_decks.(seat) in
@@ -1607,22 +1622,15 @@ module Manager = struct
                             { seq = Some seq; message = "Spectators cannot import decks" }));
                     return ()
                   | Viewer.Seat actor ->
-                    let active_rules =
-                      match room.rules_session with
-                      | Some sess ->
-                        Protocol.Rules_game_phase.equal
-                          (Rules_session.phase sess)
-                          Protocol.Rules_game_phase.Active
-                      | None -> false
-                    in
-                    if active_rules
+                    if Option.is_some room.rules_session || room.rules_starting
                     then (
                       ignore
                         (send_msg_bounded
                            writer
                            (Protocol.Server_msg.Error
                               { seq = Some seq
-                              ; message = "Cannot import a deck while a rules game is active"
+                              ; message =
+                                  "Cannot import a deck while a rules game is starting or in progress"
                               }));
                       return ())
                     else (
@@ -1634,14 +1642,6 @@ module Manager = struct
                              (Protocol.Server_msg.Error
                                 { seq = Some seq; message = Error.to_string_hum err }))
                       | Ok (commanders, mainboard, warnings) ->
-                        let active_rules_now =
-                          match room.rules_session with
-                          | Some sess ->
-                            Protocol.Rules_game_phase.equal
-                              (Rules_session.phase sess)
-                              Protocol.Rules_game_phase.Active
-                          | None -> false
-                        in
                         if not (is_active_room t room)
                         then
                           ignore
@@ -1649,14 +1649,15 @@ module Manager = struct
                                writer
                                (Protocol.Server_msg.Error
                                   { seq = Some seq; message = "Room has been closed" }))
-                        else if active_rules_now
+                        else if Option.is_some room.rules_session || room.rules_starting
                         then
                           ignore
                             (send_msg_bounded
                                writer
                                (Protocol.Server_msg.Error
                                   { seq = Some seq
-                                  ; message = "Cannot import a deck while a rules game is active"
+                                  ; message =
+                                      "Cannot import a deck while a rules game is starting or in progress"
                                   }))
                         else (
                           let total = List.length commanders + List.length mainboard in
@@ -1757,9 +1758,9 @@ module Manager = struct
                           room.rules_mode
                           Protocol.Rules_mode.Rules_enforced
                      then (
-                       if Option.is_some room.rules_session
+                       if Option.is_some room.rules_session || room.rules_starting
                        then (
-                         send_err "Cannot add bots while a rules game is in progress";
+                         send_err "Cannot add bots while a rules game is starting or in progress";
                          return ())
                        else (
                          let reusable_seat =
@@ -1831,10 +1832,11 @@ module Manager = struct
                                    return
                                      (Error
                                         "Room switched out of Rules-Enforced mode while adding bot")
-                                 else if Option.is_some room.rules_session
+                                 else if Option.is_some room.rules_session || room.rules_starting
                                  then
                                    return
-                                     (Error "Cannot add bots while a rules game is in progress")
+                                     (Error
+                                        "Cannot add bots while a rules game is starting or in progress")
                                  else if not (can_manage_bots room client)
                                  then
                                    return
@@ -2015,7 +2017,11 @@ module Manager = struct
                      when Protocol.Rules_mode.equal
                             room.rules_mode
                             Protocol.Rules_mode.Rules_enforced ->
-                     if seat < 0 || seat >= 4 || Option.is_none room.rules_lobby_bots.(seat)
+                     if room.rules_starting
+                     then (
+                       send_err "Cannot modify lobby bots while starting a rules game";
+                       return ())
+                     else if seat < 0 || seat >= 4 || Option.is_none room.rules_lobby_bots.(seat)
                      then (
                        send_err (sprintf "No lobby bot at seat %d" (seat + 1));
                        return ())
@@ -2178,7 +2184,16 @@ module Manager = struct
                           return ())
                       | Protocol.Rules_mode.Manual ->
                         for i = 0 to 3 do
-                          room.rules_lobby_bots.(i) <- None
+                          let was_bot = Option.is_some room.rules_lobby_bots.(i) in
+                          let is_human = Hash_set.mem room.human_seats i in
+                          room.rules_lobby_bots.(i) <- None;
+                          if was_bot || not is_human
+                          then (
+                            room.rules_lobby_decks.(i) <- None;
+                            room.rules_lobby_deck_errors.(i) <- None;
+                            room.seat_tokens
+                            <- List.filter room.seat_tokens ~f:(fun (s, _) ->
+                                 not (Int.equal s i)))
                         done;
                         room.rules_mode <- Protocol.Rules_mode.Manual;
                         broadcast_room
@@ -2210,17 +2225,9 @@ module Manager = struct
                     send_err "Spectators cannot load preset decks";
                     return ()
                   | Viewer.Seat actor ->
-                    let active_rules =
-                      match room.rules_session with
-                      | Some sess ->
-                        Protocol.Rules_game_phase.equal
-                          (Rules_session.phase sess)
-                          Protocol.Rules_game_phase.Active
-                      | None -> false
-                    in
-                    if active_rules
+                    if Option.is_some room.rules_session || room.rules_starting
                     then (
-                      send_err "Cannot load a preset deck while a rules game is active";
+                      send_err "Cannot load a preset deck while a rules game is starting or in progress";
                       return ())
                     else (
                       match List.find t.presets ~f:(fun p -> String.equal p.id preset_id) with
@@ -2241,6 +2248,7 @@ module Manager = struct
                             | Error msg ->
                               if is_active_room t room
                                  && Option.is_none room.rules_session
+                                 && (not room.rules_starting)
                                  && Protocol.Rules_mode.equal
                                       room.rules_mode
                                       Protocol.Rules_mode.Rules_enforced
@@ -2250,18 +2258,12 @@ module Manager = struct
                                 broadcast_rules_state room);
                               send_err msg
                             | Ok prepared ->
-                              let active_rules_now =
-                                match room.rules_session with
-                                | Some sess ->
-                                  Protocol.Rules_game_phase.equal
-                                    (Rules_session.phase sess)
-                                    Protocol.Rules_game_phase.Active
-                                | None -> false
-                              in
                               if not (is_active_room t room)
                               then send_err "Room has been closed"
-                              else if active_rules_now
-                              then send_err "Cannot load a preset deck while a rules game is active"
+                              else if Option.is_some room.rules_session || room.rules_starting
+                              then
+                                send_err
+                                  "Cannot load a preset deck while a rules game is starting or in progress"
                               else if not
                                         (Protocol.Rules_mode.equal
                                            room.rules_mode
@@ -2296,18 +2298,12 @@ module Manager = struct
                           match%map Bot_decks.resolve_preset ~scryfall:t.scryfall preset with
                           | Error err -> send_err (Error.to_string_hum err)
                           | Ok (commanders, mainboard, warnings) ->
-                            let active_rules_now =
-                              match room.rules_session with
-                              | Some sess ->
-                                Protocol.Rules_game_phase.equal
-                                  (Rules_session.phase sess)
-                                  Protocol.Rules_game_phase.Active
-                              | None -> false
-                            in
                             if not (is_active_room t room)
                             then send_err "Room has been closed"
-                            else if active_rules_now
-                            then send_err "Cannot load a preset deck while a rules game is active"
+                            else if Option.is_some room.rules_session || room.rules_starting
+                            then
+                              send_err
+                                "Cannot load a preset deck while a rules game is starting or in progress"
                             else (
                               let total = List.length commanders + List.length mainboard in
                               let cmd =
@@ -2368,20 +2364,18 @@ module Manager = struct
                  else (
                    let session_ok =
                      match room.rules_session with
-                     | None -> Ok ()
+                     | None -> Ok false
                      | Some sess ->
                        (match Rules_session.phase sess with
                         | Protocol.Rules_game_phase.Active ->
                           Error "A rules game is already active"
-                        | Lobby | Finished _ ->
-                          close_active_rules_session room;
-                          Ok ())
+                        | Lobby | Finished _ -> Ok true)
                    in
                    match session_ok with
                    | Error msg ->
                      send_err msg;
                      return ()
-                   | Ok () ->
+                   | Ok had_finished_session ->
                      let human_deck_err =
                        match client.viewer with
                        | Viewer.Seat s
@@ -2409,6 +2403,7 @@ module Manager = struct
                           send_err "No preset decks available to fill bot seats";
                           return ())
                         else (
+                          if had_finished_session then close_active_rules_session room;
                           room.rules_starting <- true;
                           Monitor.protect
                             ~finally:(fun () ->
@@ -2555,6 +2550,15 @@ module Manager = struct
                                 in
                                 (match seat_all_res with
                                  | Error msg ->
+                                   if had_finished_session && is_active_room t room
+                                   then (
+                                     broadcast_room
+                                       room
+                                       ~new_logs:[]
+                                       ~new_events:[]
+                                       ~ack_for_conn:None;
+                                     broadcast_bots t room;
+                                     broadcast_rules_state room);
                                    send_err msg;
                                    return ()
                                  | Ok () ->
@@ -2567,7 +2571,17 @@ module Manager = struct
                                    in
                                    (match start_res with
                                     | Ok () -> ()
-                                    | Error msg -> send_err msg)))))))
+                                    | Error msg ->
+                                      if is_active_room t room
+                                      then (
+                                        broadcast_room
+                                          room
+                                          ~new_logs:[]
+                                          ~new_events:[]
+                                          ~ack_for_conn:None;
+                                        broadcast_bots t room;
+                                        broadcast_rules_state room);
+                                      send_err msg)))))))
             | Ok (Protocol.Client_msg.Start_rules_game { seq; seed }) ->
               (match !joined with
                | None ->
@@ -2599,20 +2613,20 @@ module Manager = struct
                  else (
                    let session_ok =
                      match room.rules_session with
-                     | None -> Ok ()
+                     | None -> Ok false
                      | Some sess ->
                        (match Rules_session.phase sess with
                         | Protocol.Rules_game_phase.Active ->
                           Error "A rules game is already active"
                         | Lobby | Finished _ ->
                           close_active_rules_session room;
-                          Ok ())
+                          Ok true)
                    in
                    match session_ok with
                    | Error msg ->
                      send_err msg;
                      return ()
-                   | Ok () ->
+                   | Ok had_finished_session ->
                      room.rules_starting <- true;
                      Monitor.protect
                        ~finally:(fun () ->
@@ -2631,7 +2645,17 @@ module Manager = struct
                          in
                          match res with
                          | Ok () -> ()
-                         | Error msg -> send_err msg)))
+                         | Error msg ->
+                           if had_finished_session && is_active_room t room
+                           then (
+                             broadcast_room
+                               room
+                               ~new_logs:[]
+                               ~new_events:[]
+                               ~ack_for_conn:None;
+                             broadcast_bots t room;
+                             broadcast_rules_state room);
+                           send_err msg)))
             | Ok (Protocol.Client_msg.Rules_action { seq; action }) ->
               (match !joined with
                | None ->

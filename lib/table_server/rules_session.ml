@@ -43,6 +43,7 @@ type bot_seat_state =
   ; mutable social_ledger : P_talk.Social_ledger.t
   ; mutable sparky_backoff_until : Time_ns.t option
   ; mutable paused : bool
+  ; mutable auto_paused : bool
   ; mutable status : string
   }
 
@@ -187,7 +188,8 @@ let flush_events t : Log_entry.t list =
     List.filter all_events ~f:(fun ev -> P_ids.Event_seq.to_int ev.seq > t.last_event_seq)
   in
   let object_name id =
-    Cr_engine.Inspect.find_object t.engine id |> Option.map ~f:(fun o -> o.oracle.name)
+    Cr_engine.Inspect.find_object t.engine id
+    |> Option.bind ~f:(fun o -> if o.face_down then None else Some o.oracle.name)
   in
   let stack_name sid = Hashtbl.find t.stack_names (P_ids.Stack_item_id.to_int sid) in
   let seat_names = seat_name_fn t in
@@ -373,6 +375,8 @@ let rec advance_loop t : unit Deferred.t =
             don't_wait_for (llm.on_game_over ~game_id:t.game_id ~outcome)));
       return ()
     | Step_result.Needs_talk { trigger; seats_to_ask } ->
+      let pre_logs = flush_events t in
+      if not (List.is_empty pre_logs) then bump_and_notify t ~new_logs:pre_logs;
       let%bind () =
         Deferred.List.iter ~how:`Sequential seats_to_ask ~f:(fun seat ->
           if t.closed
@@ -440,7 +444,7 @@ let rec advance_loop t : unit Deferred.t =
                        ~prompt
                        ~retry_error:(Some err)
                    in
-                   if not t.closed
+                   if (not t.closed) && not bot.paused
                    then (
                      match Cr_engine.apply_action t.engine seat retry_action with
                      | Ok () -> ()
@@ -582,6 +586,7 @@ let create
                 ; social_ledger = P_talk.Social_ledger.empty ~self:proto_seat
                 ; sparky_backoff_until = None
                 ; paused = false
+                ; auto_paused = false
                 ; status = ready_status_for_engine spec.engine
                 })
         in
@@ -672,13 +677,17 @@ let apply_evaluated_characteristics
     }
 ;;
 
-let can_viewer_see_cr_obj ~(viewer : Viewer.t) (obj : Cr_types.Cr_object.t) =
+let can_viewer_see_cr_obj
+      ~(viewer : Viewer.t)
+      ~eff_controller
+      (obj : Cr_types.Cr_object.t)
+  =
   if not obj.face_down
   then true
   else (
     match viewer with
     | Viewer.Seat v ->
-      v = P_seat.to_int obj.controller
+      v = P_seat.to_int eff_controller
       ||
       (match obj.visibility with
        | Public -> true
@@ -796,7 +805,12 @@ let visible_object_of_cr
       (obj : Cr_types.Cr_object.t)
   : View.Visible_object.t
   =
-  let can_see = can_viewer_see_cr_obj ~viewer obj in
+  let eff_controller =
+    match eval_opt with
+    | Some (ev : Cr_types.Evaluated_characteristics.t) -> ev.controller
+    | None -> obj.controller
+  in
+  let can_see = can_viewer_see_cr_obj ~viewer ~eff_controller obj in
   let card_id =
     if can_see
     then (
@@ -821,7 +835,7 @@ let visible_object_of_cr
   ; card_id
   ; card = None
   ; owner = P_seat.to_int obj.owner
-  ; controller = P_seat.to_int obj.controller
+  ; controller = P_seat.to_int eff_controller
   ; zone
   ; tapped = obj.tapped
   ; does_not_untap = Cr_types.Cr_object.counter_count obj Stun > 0
@@ -886,8 +900,12 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
             then Some (Rules_deck.lookup_card_ref ~art_by_name:t.art_by_name obj.oracle)
             else None)
       in
+      let eff_controller_of (o : Cr_types.Cr_object.t) =
+        Map.find eval_bf o.id
+        |> Option.value_map ~default:o.controller ~f:(fun ev -> ev.controller)
+      in
       let seat_bf =
-        List.filter all_bf ~f:(fun o -> P_seat.equal o.controller ps)
+        List.filter all_bf ~f:(fun o -> P_seat.equal (eff_controller_of o) ps)
       in
       let pos_map = compute_battlefield_positions eval_bf seat_bf in
       let battlefield =
@@ -1212,6 +1230,8 @@ let apply_human_action t ~seat (action : Protocol.Rules_action.t) : (unit, strin
          (match Cr_engine.apply_action t.engine proto_seat proto_action with
           | Error msg -> Error msg
           | Ok () ->
+            let new_logs = flush_events t in
+            bump_and_notify t ~new_logs;
             schedule_advance t;
             Ok ())))
 ;;
@@ -1245,6 +1265,8 @@ let set_standing_yield
               (P_action.Pass { standing_yield = Some y })
           with
           | Ok () ->
+            let new_logs = flush_events t in
+            bump_and_notify t ~new_logs;
             schedule_advance t;
             Ok ()
           | Error err ->
@@ -1277,8 +1299,10 @@ let pause_bot t seat : (unit, string) Result.t =
       if not bot.paused
       then (
         bot.paused <- true;
+        bot.auto_paused <- false;
         bot.status <- "Paused";
-        t.on_bots_changed ());
+        t.on_bots_changed ())
+      else bot.auto_paused <- false;
       Ok ())
 ;;
 
@@ -1292,6 +1316,7 @@ let resume_bot t seat : (unit, string) Result.t =
       if bot.paused
       then (
         bot.paused <- false;
+        bot.auto_paused <- false;
         bot.status <- ready_status_for_engine bot.engine;
         t.on_bots_changed ();
         schedule_advance t);
@@ -1306,9 +1331,27 @@ let pause_all_bots t =
       if not bot.paused
       then (
         bot.paused <- true;
-        bot.status <- "Paused";
+        bot.auto_paused <- true;
+        bot.status <- "Paused (Idle)";
         any_changed := true));
   if !any_changed && not t.closed then t.on_bots_changed ()
+;;
+
+let resume_auto_paused_bots t =
+  let any_resumed = ref false in
+  Array.iter t.bot_configs ~f:(function
+    | None -> ()
+    | Some bot ->
+      if bot.paused && bot.auto_paused
+      then (
+        bot.paused <- false;
+        bot.auto_paused <- false;
+        bot.status <- ready_status_for_engine bot.engine;
+        any_resumed := true));
+  if !any_resumed && not t.closed
+  then (
+    t.on_bots_changed ();
+    schedule_advance t)
 ;;
 
 let add_chat_message t ~seat ~message : (unit, string) Result.t =

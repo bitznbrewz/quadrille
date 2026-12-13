@@ -896,9 +896,19 @@ export const App: React.FC = () => {
       }
       if (mySeat === null) return;
 
-      // In Rules-Enforced mode, Space passes CR priority and manual sandbox hotkeys are disabled
-      if (isRulesLocked) {
-        if (!e.metaKey && !e.ctrlKey && !e.altKey && (e.code === 'Space' || e.key === ' ')) {
+      // In Rules-Enforced mode (Lobby, Active, or Finished), manual sandbox hotkeys are disabled.
+      // Space passes CR priority only during an active Priority prompt when not on a button/link or Target Picker.
+      if (isRulesEnforced) {
+        const isInteractiveTarget =
+          target && (target.tagName === 'BUTTON' || target.tagName === 'A');
+        if (
+          !isInteractiveTarget &&
+          !pendingCardChoices &&
+          !e.metaKey &&
+          !e.ctrlKey &&
+          !e.altKey &&
+          (e.code === 'Space' || e.key === ' ')
+        ) {
           if (isRulesActive && rulesState?.pending_prompt?.[0] === 'Priority') {
             e.preventDefault();
             sendRulesAction(['Pass', { standing_yield: null }]);
@@ -981,8 +991,9 @@ export const App: React.FC = () => {
     joinedRoom,
     view,
     mySeat,
-    isRulesLocked,
+    isRulesEnforced,
     isRulesActive,
+    pendingCardChoices,
     rulesState?.pending_prompt,
     sendRulesAction,
     sendCommand,
@@ -1080,7 +1091,10 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 className={selectedTableMode === 'Rules_enforced' ? 'is-selected' : ''}
-                onClick={() => setSelectedTableMode('Rules_enforced')}
+                onClick={() => {
+                  setSelectedTableMode('Rules_enforced');
+                  setMaxSeatsInput(4);
+                }}
               >
                 <span>Rules-Enforced (CR Engine)</span>
                 <span className="mode-rec-tag">REC</span>
@@ -1121,9 +1135,15 @@ export const App: React.FC = () => {
           </div>
           <div className="form-row" style={{ marginBottom: 16 }}>
             <div className="form-field" style={{ flex: 1, marginBottom: 0 }}>
-              <label>Table Size (new rooms)</label>
+              <label>
+                Table Size{' '}
+                {selectedTableMode === 'Rules_enforced'
+                  ? '(4-Player CR Commander)'
+                  : '(new rooms)'}
+              </label>
               <select
-                value={maxSeatsInput}
+                value={selectedTableMode === 'Rules_enforced' ? 4 : maxSeatsInput}
+                disabled={selectedTableMode === 'Rules_enforced'}
                 onChange={(e) => setMaxSeatsInput(parseInt(e.target.value, 10))}
               >
                 {[2, 3, 4, 5, 6].map((n) => (
@@ -1237,7 +1257,11 @@ export const App: React.FC = () => {
   const botBySeat = new Map<Seat, BotSeatInfo>(botSeats.map((b) => [b.seat, b]));
   const canManageBots = !ui.stressMode && (mySeat !== null || !hasHumanPlayers);
   const emptySeatCount =
-    view && !ui.stressMode && !isRulesLocked ? Math.max(0, maxSeats - view.players.length) : 0;
+    view && !ui.stressMode && !isRulesLocked
+      ? isRulesLobby && rulesState
+        ? Math.max(0, 4 - rulesState.seats_readiness.length)
+        : Math.max(0, maxSeats - view.players.length)
+      : 0;
   const totalOpponentSlots = opponents.length + emptySeatCount;
 
   return (
@@ -1422,6 +1446,9 @@ export const App: React.FC = () => {
               onOpenDeckImport={() => setShowDeckImport(true)}
               onAddBotSeat={(seatNumber) =>
                 setAddBotModalTarget({ mode: 'table', seatNumber })
+              }
+              onRemoveBot={
+                canManageBots ? (seat) => sendControlBot(seat, ['Remove']) : undefined
               }
               onFillBotsAndStart={sendFillBotsAndStartRules}
               onStartRulesGame={() => sendStartRulesGame(null)}

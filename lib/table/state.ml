@@ -197,7 +197,8 @@ let remove_arrows_for_stack_item t stack_item_id =
   { t with
     arrows =
       List.filter t.arrows ~f:(fun a ->
-        not (Arrow_source.equal a.source (Arrow_source.Stack_item stack_item_id)))
+        (not (Arrow_source.equal a.source (Arrow_source.Stack_item stack_item_id)))
+        && not (Target.equal a.target (Target.Stack_item stack_item_id)))
   }
 ;;
 

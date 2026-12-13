@@ -90,5 +90,6 @@ val set_hold_priority : t -> seat:Seat.t -> bool -> (unit, string) Result.t
 val pause_bot : t -> Seat.t -> (unit, string) Result.t
 val resume_bot : t -> Seat.t -> (unit, string) Result.t
 val pause_all_bots : t -> unit
+val resume_auto_paused_bots : t -> unit
 val add_chat_message : t -> seat:Seat.t -> message:string -> (unit, string) Result.t
 val close : t -> unit

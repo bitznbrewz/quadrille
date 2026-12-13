@@ -150,6 +150,7 @@ export interface RulesLobbyPanelProps {
   onLoadPresetDeck: (presetId: string) => void;
   onOpenDeckImport: () => void;
   onAddBotSeat: (seatNumber: number) => void;
+  onRemoveBot?: (seat: Seat) => void;
   onFillBotsAndStart: (engine: BotEngine) => void;
   onStartRulesGame: () => void;
   onSwitchToManual: () => void;
@@ -165,6 +166,7 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
   onLoadPresetDeck,
   onOpenDeckImport,
   onAddBotSeat,
+  onRemoveBot,
   onFillBotsAndStart,
   onStartRulesGame,
   onSwitchToManual,
@@ -261,6 +263,16 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
                   <span className="rules-seat-name">{seatInfo.name}</span>
                   {isMe && <span className="tag self">You</span>}
                   {seatInfo.is_bot && <span className="tag bot">Bot</span>}
+                  {seatInfo.is_bot && canManageBots && onRemoveBot && (
+                    <button
+                      type="button"
+                      className="bot-ctrl-btn danger"
+                      title={`Remove ${seatInfo.name} from Seat ${seatInfo.seat + 1}`}
+                      onClick={() => onRemoveBot(seatInfo.seat)}
+                    >
+                      ✕
+                    </button>
+                  )}
                   <span className={`rules-status-pill ${statusKind}`}>
                     {statusKind === 'ready'
                       ? '✓ Ready'

@@ -192,9 +192,18 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
         }
       }
 
-      // Auto-stack identical untapped tokens or basic lands
+      // Auto-stack identical untapped tokens or basic lands, excluding combat/playable permanents
+      const stackableObjects =
+        attackingIds || blockingIds || playableCardIds
+          ? objects.filter(
+              (o) =>
+                !attackingIds?.has(o.id) &&
+                !blockingIds?.has(o.id) &&
+                !playableCardIds?.has(o.id),
+            )
+          : objects;
       const { hiddenByStack, stackSizeForRep } = computeAutoStackGroups(
-        objects,
+        stackableObjects,
         catalog,
         seat,
         ui.autoStackIdentical,
