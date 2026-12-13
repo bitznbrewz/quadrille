@@ -10,6 +10,7 @@ module Bot_bridge = Bot_bridge
 module Bot_seat = Bot_seat
 module Rules_deck = Rules_deck
 module Rules_log = Rules_log
+module Rules_session = Rules_session
 module Room = Room
 
 type t =

@@ -1,0 +1,870 @@
+open! Core
+open Quadrille_table
+open Quadrille_table_server
+
+let offline_scryfall ~data_dir =
+  let open Async in
+  let cache_dir = Filename.concat data_dir "scryfall_cache" in
+  let custom_resolver names =
+    let resolved =
+      List.fold names ~init:String.Map.empty ~f:(fun acc name ->
+        let key = String.lowercase (String.strip name) in
+        let card =
+          Card_ref.simple
+            ~scryfall_id:("mock-" ^ key)
+            ~image_uri:("https://cards.scryfall.io/normal/" ^ key ^ ".jpg")
+            name
+        in
+        Map.set acc ~key ~data:card)
+    in
+    return (resolved, [])
+  in
+  Scryfall.create ~cache_dir ~custom_resolver ()
+;;
+
+let sample_presets () : Bot_decks.Preset.t list =
+  List.mapi Quadrille_rules.Sample_decks.default_pod ~f:(fun idx (_seat, deck) ->
+    { Bot_decks.Preset.id = sprintf "playgroup_%d_%d" idx (String.hash deck.commander.name |> Int.abs)
+    ; name = deck.name
+    ; commander = deck.commander.name
+    ; source_label = "playgroup_pod.json"
+    ; primer = deck.primer
+    ; kind = `Pod_deck deck
+    })
+;;
+
+type test_client =
+  { send : Protocol.Client_msg.t -> unit
+  ; reader : Protocol.Server_msg.t Async.Pipe.Reader.t
+  ; close : unit -> unit
+  ; catalog : Card_ref.t Int.Table.t
+  ; mutable latest_view : View.t option
+  ; mutable latest_rules : Protocol.Rules_state_view.t option
+  ; mutable rules_updates : int
+  ; mutable latest_bots : Protocol.Bot_seat_info.t list
+  ; mutable log : Visible_log_entry.t list
+  ; mutable errors : (int option * string) list
+  ; mutable import_results : (int * int) list
+  ; mutable welcome : (Viewer.t * string option) option
+  }
+
+let connect_client (mgr : Room.Manager.t) : test_client =
+  let open Async in
+  let c2s_r, c2s_w = Pipe.create () in
+  let s2c_r, s2c_w = Pipe.create () in
+  let decoded_r, decoded_w = Pipe.create () in
+  don't_wait_for (Room.Manager.handle_connection mgr ~reader:c2s_r ~writer:s2c_w);
+  don't_wait_for
+    (let%map () =
+       Pipe.iter s2c_r ~f:(fun raw ->
+         let msg = Protocol.decode_server_msg raw |> Or_error.ok_exn in
+         if not (Pipe.is_closed decoded_w) then Pipe.write_without_pushback decoded_w msg;
+         return ())
+     in
+     Pipe.close decoded_w);
+  let send msg =
+    if not (Pipe.is_closed c2s_w)
+    then Pipe.write_without_pushback c2s_w (Protocol.encode_client_msg msg)
+  in
+  let close () =
+    Pipe.close c2s_w;
+    Pipe.close_read s2c_r;
+    Pipe.close_read decoded_r
+  in
+  { send
+  ; reader = decoded_r
+  ; close
+  ; catalog = Int.Table.create ()
+  ; latest_view = None
+  ; latest_rules = None
+  ; rules_updates = 0
+  ; latest_bots = []
+  ; log = []
+  ; errors = []
+  ; import_results = []
+  ; welcome = None
+  }
+;;
+
+let apply_server_msg (c : test_client) (msg : Protocol.Server_msg.t) =
+  match msg with
+  | Protocol.Server_msg.Welcome { viewer; token; _ } -> c.welcome <- Some (viewer, token)
+  | Protocol.Server_msg.View
+      { catalog_reset; card_catalog; log_reset; view; log; _ } ->
+    if catalog_reset then Hashtbl.clear c.catalog;
+    List.iter card_catalog ~f:(fun (e : Card_catalog_entry.t) ->
+      Hashtbl.set c.catalog ~key:e.card_id ~data:e.card);
+    if log_reset then c.log <- log else c.log <- c.log @ log;
+    c.latest_view <- Some view
+  | Protocol.Server_msg.Rules_state rs ->
+    c.latest_rules <- Some rs;
+    c.rules_updates <- c.rules_updates + 1
+  | Protocol.Server_msg.Bots { bots; _ } -> c.latest_bots <- bots
+  | Protocol.Server_msg.Error { seq; message } -> c.errors <- c.errors @ [ seq, message ]
+  | Protocol.Server_msg.Import_result { seq; imported_cards; _ } ->
+    c.import_results <- c.import_results @ [ seq, imported_cards ]
+  | Protocol.Server_msg.Log { entries } -> c.log <- c.log @ entries
+  | Protocol.Server_msg.Pong _ -> ()
+;;
+
+let wait_until ?(timeout_sec = 5.0) (c : test_client) ~f =
+  let open Async in
+  let rec loop () =
+    if f c
+    then return ()
+    else (
+      match%bind Clock_ns.with_timeout (Time_ns.Span.of_sec timeout_sec) (Pipe.read c.reader) with
+      | `Timeout -> failwith "Timed out waiting for expected server state"
+      | `Result `Eof -> failwith "Server closed connection unexpectedly"
+      | `Result (`Ok msg) ->
+        apply_server_msg c msg;
+        loop ())
+  in
+  loop ()
+;;
+
+let drain_now (c : test_client) =
+  let open Async in
+  let rec loop () =
+    match Pipe.read_now c.reader with
+    | `Ok msg ->
+      apply_server_msg c msg;
+      loop ()
+    | `Nothing_available | `Eof -> ()
+  in
+  loop ()
+;;
+
+let find_play_land_choice (rs : Protocol.Rules_state_view.t) =
+  match rs.pending_prompt with
+  | Some (Protocol.Rules_prompt.Priority { choices }) ->
+    List.find_map choices ~f:(fun ch ->
+      match ch.kind with
+      | Protocol.Rules_legal_choice.Play_land { card_id; card_name } ->
+        Some (ch.index, card_id, card_name)
+      | _ -> None)
+  | _ -> None
+;;
+
+let has_play_land_choice (rs : Protocol.Rules_state_view.t) =
+  Option.is_some (find_play_land_choice rs)
+;;
+
+let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, land play, cheat rejection, hidden-info isolation, multi-turn bot play, hold priority & standing yield" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_rules_mode_" "" in
+    let scryfall = offline_scryfall ~data_dir in
+    let presets = sample_presets () in
+    let mgr =
+      Room.Manager.create
+        ~data_dir
+        ~scryfall
+        ~bot_think_delay:Time_ns.Span.zero
+        ~presets
+        ()
+    in
+    let human = connect_client mgr in
+    let spectator = connect_client mgr in
+    Monitor.protect
+      ~finally:(fun () ->
+        human.close ();
+        spectator.close ();
+        Room.Manager.close_all_bots mgr;
+        Room.Manager.flush_all mgr)
+      (fun () ->
+        (* 1. Human joins room and switches to Rules_enforced *)
+        human.send
+          (Protocol.Client_msg.Hello
+             { room = "rules_pod"
+             ; name = "Alice"
+             ; token = None
+             ; max_seats = Some 4
+             ; as_spectator = None
+             });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            Option.is_some c.welcome
+            && Option.is_some c.latest_view
+            && Option.is_some c.latest_rules)
+        in
+        let human_seat =
+          match human.welcome with
+          | Some (Viewer.Seat s, _) -> s
+          | _ -> failwith "expected human to get a seat"
+        in
+        let init_mode = (Option.value_exn human.latest_rules).mode in
+        printf "initial_seat=%d initial_mode=%s\n"
+          human_seat
+          (Sexp.to_string (Protocol.Rules_mode.sexp_of_t init_mode));
+        (* Spectator also joins *)
+        spectator.send
+          (Protocol.Client_msg.Hello
+             { room = "rules_pod"
+             ; name = "Watcher"
+             ; token = None
+             ; max_seats = None
+             ; as_spectator = Some true
+             });
+        let%bind () =
+          wait_until spectator ~f:(fun c ->
+            Option.is_some c.welcome && Option.is_some c.latest_rules)
+        in
+        (* Switch to Rules_enforced *)
+        human.send
+          (Protocol.Client_msg.Set_rules_mode
+             { seq = 1; mode = Protocol.Rules_mode.Rules_enforced });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            match c.latest_rules with
+            | Some rs -> Protocol.Rules_mode.equal rs.mode Protocol.Rules_mode.Rules_enforced
+            | None -> false)
+        in
+        (* Attempting Fill_bots_and_start_rules before loading a deck returns a clear error *)
+        human.send
+          (Protocol.Client_msg.Fill_bots_and_start_rules
+             { seq = 2; engine = Protocol.Bot_engine.Heuristic });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            List.exists c.errors ~f:(fun (s, _) -> [%equal: int option] s (Some 2)))
+        in
+        let no_deck_err =
+          List.find_map_exn human.errors ~f:(fun (s, msg) ->
+            if [%equal: int option] s (Some 2) then Some msg else None)
+        in
+        printf "start_without_deck_err=%s\n" no_deck_err;
+        (* 2. Load a preset deck for Alice *)
+        let first_preset = List.hd_exn presets in
+        human.send (Protocol.Client_msg.Load_preset_deck { seq = 3; preset_id = first_preset.id });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            List.exists c.import_results ~f:(fun (s, _) -> s = 3)
+            &&
+            match c.latest_rules with
+            | Some rs ->
+              List.exists rs.seats_readiness ~f:(fun r -> r.seat = human_seat && r.deck_valid)
+            | None -> false)
+        in
+        (* 3. Fill bots and start rules game *)
+        human.send
+          (Protocol.Client_msg.Fill_bots_and_start_rules
+             { seq = 4; engine = Protocol.Bot_engine.Heuristic });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            match c.latest_rules with
+            | Some rs ->
+              Protocol.Rules_game_phase.equal rs.phase Protocol.Rules_game_phase.Active
+              && [%equal: int option] rs.awaiting_seat (Some human_seat)
+              && Option.is_some rs.pending_prompt
+            | None -> false)
+        in
+        let rs_start = Option.value_exn human.latest_rules in
+        let view_start = Option.value_exn human.latest_view in
+        let is_priority_prompt =
+          match rs_start.pending_prompt with
+          | Some (Protocol.Rules_prompt.Priority _) -> true
+          | _ -> false
+        in
+        printf
+          "active=%b awaiting_human=%b is_priority=%b playable_nonempty=%b castable_matches=%b auto_passes_gt_0=%b step=%s\n"
+          (Protocol.Rules_game_phase.equal rs_start.phase Protocol.Rules_game_phase.Active)
+          ([%equal: int option] rs_start.awaiting_seat (Some human_seat))
+          is_priority_prompt
+          (not (List.is_empty rs_start.playable_card_ids))
+          ([%equal: int list] view_start.castable_ids rs_start.playable_card_ids)
+          (rs_start.auto_passes_compressed > 0)
+          (Step.to_string view_start.step);
+        (* Check spectator hidden-info isolation: spectator NEVER gets pending_prompt or playable_card_ids or opponent hands *)
+        let%bind () =
+          wait_until spectator ~f:(fun c ->
+            match c.latest_rules, c.latest_view with
+            | Some rs, Some v ->
+              Protocol.Rules_game_phase.equal rs.phase Protocol.Rules_game_phase.Active
+              && [%equal: int option] rs.awaiting_seat (Some human_seat)
+              && List.length v.players = 4
+            | _ -> false)
+        in
+        let spec_rs = Option.value_exn spectator.latest_rules in
+        let spec_view = Option.value_exn spectator.latest_view in
+        let spec_sees_any_hand =
+          List.exists spec_view.players ~f:(fun p -> not (List.is_empty p.hand))
+        in
+        printf
+          "spectator_prompt_hidden=%b spectator_playable_empty=%b spectator_hands_hidden=%b\n"
+          (Option.is_none spec_rs.pending_prompt)
+          (List.is_empty spec_rs.playable_card_ids)
+          (not spec_sees_any_hand);
+        (* 4. Verify manual cheat commands are rejected while Chat works *)
+        let sample_hand_id =
+          let me = List.find_exn view_start.players ~f:(fun p -> p.seat = human_seat) in
+          (List.hd_exn me.hand).id
+        in
+        human.send
+          (Protocol.Client_msg.Command
+             { seq = 5
+             ; command =
+                 Quadrille_table.Command.Move_object
+                   { object_id = sample_hand_id
+                   ; destination = Zone_destination.Battlefield { seat = human_seat; position = None }
+                   ; face_down = None
+                   }
+             });
+        human.send
+          (Protocol.Client_msg.Command
+             { seq = 6
+             ; command = Quadrille_table.Command.Cast { object_id = sample_hand_id; targets = [] }
+             });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            List.exists c.errors ~f:(fun (s, _) -> [%equal: int option] s (Some 5))
+            && List.exists c.errors ~f:(fun (s, _) -> [%equal: int option] s (Some 6)))
+        in
+        let err5 =
+          List.find_map_exn human.errors ~f:(fun (s, m) ->
+            if [%equal: int option] s (Some 5) then Some m else None)
+        in
+        printf "cheat_rejected=%b\n" (String.is_substring err5 ~substring:"Rules-Enforced mode is active");
+        human.send
+          (Protocol.Client_msg.Command
+             { seq = 7; command = Quadrille_table.Command.Chat { message = "Good luck everyone!" } });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            List.exists c.log ~f:(fun e ->
+              Log_kind.equal e.kind Log_kind.Chat
+              && String.is_substring e.text ~substring:"Good luck everyone!"))
+        in
+        printf "chat_allowed=true\n";
+        (* 5. Play a land on the first turn where Alice has a land in hand *)
+        let next_seq = ref 10 in
+        let send_action action =
+          let s = !next_seq in
+          incr next_seq;
+          human.send (Protocol.Client_msg.Rules_action { seq = s; action })
+        in
+        let wait_for_next_human_prompt ~after_version =
+          wait_until human ~f:(fun c ->
+            match c.latest_rules, c.latest_view with
+            | Some rs, Some _ ->
+              (match rs.phase with
+               | Protocol.Rules_game_phase.Finished _ -> true
+               | Active ->
+                 [%equal: int option] rs.awaiting_seat (Some human_seat)
+                 && Option.is_some rs.pending_prompt
+                 && (List.length c.log > after_version
+                     || not (Option.equal Protocol.Rules_state_view.equal (Some rs) None))
+               | Lobby -> false)
+            | _ -> false)
+        in
+        ignore wait_for_next_human_prompt;
+        (* Helper: advance until human has a Play_land choice (usually Turn 1 Main1 right now!) *)
+        let rec ensure_land_choice attempts =
+          let rs = Option.value_exn human.latest_rules in
+          match find_play_land_choice rs with
+          | Some hit -> return hit
+          | None ->
+            if attempts <= 0
+            then failwith "Expected a Play_land choice within first few turns"
+            else (
+              let prev_turn = (Option.value_exn human.latest_view).turn_number in
+              let prev_step = (Option.value_exn human.latest_view).step in
+              (match rs.pending_prompt with
+               | Some (Protocol.Rules_prompt.Priority _) ->
+                 send_action (Protocol.Rules_action.Pass { standing_yield = None })
+               | Some (Declare_attackers _) ->
+                 send_action (Protocol.Rules_action.Declare_attackers { assignments = [] })
+               | Some (Declare_blockers _) ->
+                 send_action (Protocol.Rules_action.Declare_blockers { assignments = [] })
+               | Some (Choose_options { min_choices; _ }) ->
+                 send_action
+                   (Protocol.Rules_action.Choose_option_indices
+                      { indices = List.init min_choices ~f:Fn.id })
+               | None -> ());
+              let%bind () =
+                wait_until human ~f:(fun c ->
+                  match c.latest_rules, c.latest_view with
+                  | Some rs', Some v' ->
+                    [%equal: int option] rs'.awaiting_seat (Some human_seat)
+                    && Option.is_some rs'.pending_prompt
+                    && (v'.turn_number <> prev_turn || not (Step.equal v'.step prev_step))
+                  | _ -> false)
+              in
+              ensure_land_choice (attempts - 1))
+        in
+        let%bind land_choice_idx, land_card_id, _land_name = ensure_land_choice 12 in
+        (* Hold priority so Alice stays in the same Main phase even if she has no 1-drop spells *)
+        human.send
+          (Protocol.Client_msg.Set_rules_hold_priority { seq = 100; hold_priority = true });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            match c.latest_rules with
+            | Some rs -> rs.my_hold_priority
+            | None -> false)
+        in
+        let hold_meta_ok =
+          List.exists (Option.value_exn human.latest_rules).players_meta ~f:(fun pm ->
+            pm.seat = human_seat && pm.hold_priority)
+        in
+        printf "hold_priority_enabled=%b\n" hold_meta_ok;
+        let view_before_land = Option.value_exn human.latest_view in
+        let land_turn = view_before_land.turn_number in
+        let bf_before =
+          let me = List.find_exn view_before_land.players ~f:(fun p -> p.seat = human_seat) in
+          List.length me.battlefield
+        in
+        let rules_gen_before = human.rules_updates in
+        send_action (Protocol.Rules_action.Choose_legal_index { index = land_choice_idx });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            c.rules_updates > rules_gen_before
+            &&
+            match c.latest_view, c.latest_rules with
+            | Some v, Some rs ->
+              let me = List.find_exn v.players ~f:(fun p -> p.seat = human_seat) in
+              List.length me.battlefield > bf_before
+              && [%equal: int option] rs.awaiting_seat (Some human_seat)
+              && Option.is_some rs.pending_prompt
+            | _ -> false)
+        in
+        let view_after_land = Option.value_exn human.latest_view in
+        let rs_after_land = Option.value_exn human.latest_rules in
+        let me_after_land =
+          List.find_exn view_after_land.players ~f:(fun p -> p.seat = human_seat)
+        in
+        let land_obj =
+          List.find_exn me_after_land.battlefield ~f:(fun o -> o.id = land_card_id)
+        in
+        let land_in_bottom_lane =
+          Float.(land_obj.position.y >= 2.7 && land_obj.position.x >= 0.2 && land_obj.position.x <= 10.8)
+        in
+        printf
+          "land_entered_bf=%b same_turn=%b stack_empty=%b land_lane_ok=%b second_land_disallowed=%b\n"
+          true
+          (view_after_land.turn_number = land_turn)
+          (List.is_empty view_after_land.stack)
+          land_in_bottom_lane
+          (not (has_play_land_choice rs_after_land));
+        (* Turn hold_priority back off so normal auto-passing resumes *)
+        human.send (Protocol.Client_msg.Set_rules_hold_priority { seq = 101; hold_priority = false });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            match c.latest_rules with
+            | Some rs -> not rs.my_hold_priority
+            | None -> false)
+        in
+        (* 7. Test Set_rules_standing_yield (Some Until_my_turn): immediately passes & advances through bots *)
+        let turn_before_yield = (Option.value_exn human.latest_view).turn_number in
+        let seen_yield_active = ref false in
+        human.send
+          (Protocol.Client_msg.Set_rules_standing_yield
+             { seq = 102
+             ; standing_yield = Some Protocol.Rules_standing_yield.Until_my_turn
+             });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            (match c.latest_rules with
+             | Some rs ->
+               if [%equal: Protocol.Rules_standing_yield.t option]
+                    rs.my_standing_yield
+                    (Some Protocol.Rules_standing_yield.Until_my_turn)
+               then seen_yield_active := true
+             | None -> ());
+            match c.latest_rules, c.latest_view with
+            | Some rs, Some v ->
+              (match rs.phase with
+               | Protocol.Rules_game_phase.Finished _ -> true
+               | Active ->
+                 v.turn_number > turn_before_yield
+                 && v.active_player = human_seat
+                 && [%equal: int option] rs.awaiting_seat (Some human_seat)
+                 && Option.is_some rs.pending_prompt
+               | Lobby -> false)
+            | _ -> false)
+        in
+        printf
+          "standing_yield_observed=%b advanced_to_next_human_turn=%b yield_cleared_on_turn=%b\n"
+          !seen_yield_active
+          ((Option.value_exn human.latest_view).turn_number > turn_before_yield)
+          (Option.is_none (Option.value_exn human.latest_rules).my_standing_yield);
+        (* 8. Advance several more turns so bots cast spells & enter combat *)
+        let target_turn = (Option.value_exn human.latest_view).turn_number + 4 in
+        let rec play_until_turn () =
+          let rs = Option.value_exn human.latest_rules in
+          let v = Option.value_exn human.latest_view in
+          match rs.phase with
+          | Protocol.Rules_game_phase.Finished _ -> return ()
+          | Lobby -> return ()
+          | Active ->
+            if v.turn_number >= target_turn
+            then return ()
+            else (
+              let prev_turn = v.turn_number in
+              let prev_step = v.step in
+              let prev_log_len = List.length human.log in
+              (match rs.pending_prompt with
+               | Some (Protocol.Rules_prompt.Priority _) ->
+                 (match find_play_land_choice rs with
+                  | Some (idx, _, _) ->
+                    send_action (Protocol.Rules_action.Choose_legal_index { index = idx })
+                  | None ->
+                    send_action
+                      (Protocol.Rules_action.Pass
+                         { standing_yield = Some Protocol.Rules_standing_yield.Until_my_turn }))
+               | Some (Declare_attackers _) ->
+                 send_action (Protocol.Rules_action.Declare_attackers { assignments = [] })
+               | Some (Declare_blockers _) ->
+                 send_action (Protocol.Rules_action.Declare_blockers { assignments = [] })
+               | Some (Choose_options { min_choices; _ }) ->
+                 send_action
+                   (Protocol.Rules_action.Choose_option_indices
+                      { indices = List.init min_choices ~f:Fn.id })
+               | None -> ());
+              let%bind () =
+                wait_until human ~f:(fun c ->
+                  match c.latest_rules, c.latest_view with
+                  | Some rs', Some v' ->
+                    (match rs'.phase with
+                     | Protocol.Rules_game_phase.Finished _ -> true
+                     | Active ->
+                       [%equal: int option] rs'.awaiting_seat (Some human_seat)
+                       && Option.is_some rs'.pending_prompt
+                       && (v'.turn_number <> prev_turn
+                           || (not (Step.equal v'.step prev_step))
+                           || List.length c.log > prev_log_len)
+                     | Lobby -> false)
+                  | _ -> false)
+              in
+              play_until_turn ())
+        in
+        let%bind () = play_until_turn () in
+        drain_now human;
+        let final_view = Option.value_exn human.latest_view in
+        let bot_spell_or_land =
+          List.exists human.log ~f:(fun e ->
+            (match e.actor with
+             | Some s -> s <> human_seat
+             | None -> false)
+            && (String.is_substring e.text ~substring:" casts "
+                || String.is_substring e.text ~substring:" plays "))
+        in
+        let any_resolution =
+          List.exists human.log ~f:(fun e ->
+            String.is_substring e.text ~substring:"Resolves:")
+        in
+        let any_bot_board_presence =
+          List.exists final_view.players ~f:(fun p ->
+            p.seat <> human_seat && not (List.is_empty p.battlefield))
+        in
+        (* Hidden-info check on draws: opponents' draw logs MUST be exactly "<name> draws a card." *)
+        let opponent_draw_leaked =
+          List.exists human.log ~f:(fun e ->
+            match e.actor with
+            | Some s when s <> human_seat ->
+              String.is_substring e.text ~substring:" draws "
+              && not (String.is_suffix e.text ~suffix:" draws a card.")
+            | _ -> false)
+        in
+        let human_draw_revealed =
+          List.exists human.log ~f:(fun e ->
+            match e.actor with
+            | Some s when s = human_seat ->
+              String.is_substring e.text ~substring:" draws "
+              && not (String.is_suffix e.text ~suffix:" draws a card.")
+            | _ -> false)
+        in
+        (* Check that spectator NEVER sees Alice's drawn card names either! *)
+        drain_now spectator;
+        let spectator_draw_leaked =
+          List.exists spectator.log ~f:(fun e ->
+            String.is_substring e.text ~substring:" draws "
+            && not (String.is_suffix e.text ~suffix:" draws a card."))
+        in
+        printf
+          "multi_turn_ok=%b bot_acted=%b spell_resolved=%b bot_permanents=%b opp_draw_leaked=%b human_draw_private=%b spec_draw_leaked=%b\n"
+          (final_view.turn_number >= target_turn
+           || not
+                (Protocol.Rules_game_phase.equal
+                   (Option.value_exn human.latest_rules).phase
+                   Protocol.Rules_game_phase.Active))
+          bot_spell_or_land
+          any_resolution
+          any_bot_board_presence
+          opponent_draw_leaked
+          human_draw_revealed
+          spectator_draw_leaked;
+        return ()));
+  [%expect
+    {|
+    initial_seat=0 initial_mode=Manual
+    start_without_deck_err=Load a deck (or pick a preset) for your seat before starting.
+    active=true awaiting_human=true is_priority=true playable_nonempty=true castable_matches=true auto_passes_gt_0=true step=Main 1
+    spectator_prompt_hidden=true spectator_playable_empty=true spectator_hands_hidden=true
+    cheat_rejected=true
+    chat_allowed=true
+    hold_priority_enabled=true
+    land_entered_bf=true same_turn=true stack_empty=true land_lane_ok=true second_land_disallowed=true
+    standing_yield_observed=true advanced_to_next_human_turn=true yield_cleared_on_turn=true
+    multi_turn_ok=true bot_acted=true spell_resolved=true bot_permanents=true opp_draw_leaked=false human_draw_private=true spec_draw_leaked=false
+    |}]
+;;
+
+let%expect_test "Rules-Enforced Add_bot + Start_rules_game with deterministic seed + Control_bot Pause/Resume" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_rules_seed_" "" in
+    let scryfall = offline_scryfall ~data_dir in
+    let presets = sample_presets () in
+    let mgr =
+      Room.Manager.create
+        ~data_dir
+        ~scryfall
+        ~bot_think_delay:Time_ns.Span.zero
+        ~presets
+        ()
+    in
+    let human = connect_client mgr in
+    Monitor.protect
+      ~finally:(fun () ->
+        human.close ();
+        Room.Manager.close_all_bots mgr;
+        Room.Manager.flush_all mgr)
+      (fun () ->
+        human.send
+          (Protocol.Client_msg.Hello
+             { room = "seeded_pod"
+             ; name = "Bob"
+             ; token = None
+             ; max_seats = Some 4
+             ; as_spectator = None
+             });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            Option.is_some c.welcome && Option.is_some c.latest_rules)
+        in
+        human.send
+          (Protocol.Client_msg.Set_rules_mode
+             { seq = 1; mode = Protocol.Rules_mode.Rules_enforced });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            match c.latest_rules with
+            | Some rs -> Protocol.Rules_mode.equal rs.mode Protocol.Rules_mode.Rules_enforced
+            | None -> false)
+        in
+        let p0 = List.nth_exn presets 0 in
+        let p1 = List.nth_exn presets 1 in
+        let p2 = List.nth_exn presets 2 in
+        let p3 = List.nth_exn presets 3 in
+        human.send (Protocol.Client_msg.Load_preset_deck { seq = 2; preset_id = p0.id });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            List.exists c.import_results ~f:(fun (s, _) -> s = 2))
+        in
+        (* Add 3 Rules-lobby bots explicitly via Add_bot *)
+        List.iteri
+          [ p1, Protocol.Bot_persona.Archenemy
+          ; p2, Protocol.Bot_persona.Politician
+          ; p3, Protocol.Bot_persona.Control
+          ]
+          ~f:(fun i (preset, persona) ->
+            human.send
+              (Protocol.Client_msg.Add_bot
+                 { seq = 10 + i
+                 ; name = None
+                 ; persona
+                 ; engine = Protocol.Bot_engine.Heuristic
+                 ; deck = Protocol.Bot_deck_source.Preset { preset_id = preset.id }
+                 ; spark_host = None
+                 }));
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            match c.latest_rules with
+            | Some rs -> rs.can_start && List.length rs.seats_readiness = 4
+            | None -> false)
+        in
+        printf
+          "lobby_ready=%b lobby_bots=%d\n"
+          (Option.value_exn human.latest_rules).can_start
+          (List.length human.latest_bots);
+        (* Start game with deterministic seed *)
+        human.send (Protocol.Client_msg.Start_rules_game { seq = 20; seed = Some 1337 });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            match c.latest_rules with
+            | Some rs ->
+              Protocol.Rules_game_phase.equal rs.phase Protocol.Rules_game_phase.Active
+              && [%equal: int option] rs.awaiting_seat (Some 0)
+              && Option.is_some rs.pending_prompt
+            | None -> false)
+        in
+        (* Pause bot at seat 1, verify Bots broadcast reflects paused=true *)
+        human.send
+          (Protocol.Client_msg.Control_bot
+             { seq = 21; seat = 1; action = Protocol.Bot_control_action.Pause });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            List.exists c.latest_bots ~f:(fun b -> b.seat = 1 && b.paused))
+        in
+        (* Resume bot at seat 1, verify Bots broadcast reflects paused=false *)
+        human.send
+          (Protocol.Client_msg.Control_bot
+             { seq = 22; seat = 1; action = Protocol.Bot_control_action.Resume });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            List.exists c.latest_bots ~f:(fun b -> b.seat = 1 && not b.paused))
+        in
+        (* Verify Remove bot during active rules game is cleanly rejected *)
+        human.send
+          (Protocol.Client_msg.Control_bot
+             { seq = 23; seat = 1; action = Protocol.Bot_control_action.Remove });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            List.exists c.errors ~f:(fun (s, _) -> [%equal: int option] s (Some 23)))
+        in
+        (* Verify Set_rules_mode while active is cleanly rejected *)
+        human.send
+          (Protocol.Client_msg.Set_rules_mode
+             { seq = 24; mode = Protocol.Rules_mode.Manual });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            List.exists c.errors ~f:(fun (s, _) -> [%equal: int option] s (Some 24)))
+        in
+        printf "pause_resume_ok=true remove_active_rejected=true mode_switch_active_rejected=true\n";
+        return ()));
+  [%expect
+    {|
+    lobby_ready=true lobby_bots=3
+    pause_resume_ok=true remove_active_rejected=true mode_switch_active_rejected=true
+    |}]
+;;
+
+let%expect_test "Rules-Enforced hidden-info catalog firewall and lobby Import_deck validation" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_rules_firewall_" "" in
+    let scryfall = offline_scryfall ~data_dir in
+    let presets = sample_presets () in
+    let mgr =
+      Room.Manager.create
+        ~data_dir
+        ~scryfall
+        ~bot_think_delay:Time_ns.Span.zero
+        ~presets
+        ()
+    in
+    let human = connect_client mgr in
+    let spectator = connect_client mgr in
+    Monitor.protect
+      ~finally:(fun () ->
+        human.close ();
+        spectator.close ();
+        Room.Manager.close_all_bots mgr;
+        Room.Manager.flush_all mgr)
+      (fun () ->
+        human.send
+          (Protocol.Client_msg.Hello
+             { room = "fw_pod"
+             ; name = "Alice"
+             ; token = None
+             ; max_seats = Some 4
+             ; as_spectator = None
+             });
+        spectator.send
+          (Protocol.Client_msg.Hello
+             { room = "fw_pod"
+             ; name = "Spec"
+             ; token = None
+             ; max_seats = None
+             ; as_spectator = Some true
+             });
+        let%bind () =
+          wait_until human ~f:(fun c -> Option.is_some c.latest_rules)
+        in
+        let%bind () =
+          wait_until spectator ~f:(fun c -> Option.is_some c.latest_rules)
+        in
+        human.send
+          (Protocol.Client_msg.Set_rules_mode
+             { seq = 1; mode = Protocol.Rules_mode.Rules_enforced });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            match c.latest_rules with
+            | Some rs -> Protocol.Rules_mode.equal rs.mode Protocol.Rules_mode.Rules_enforced
+            | None -> false)
+        in
+        (* Import an invalid tiny decklist -> Rules_state records deck_valid=false & deck_error=Some _ *)
+        let prev_rules = human.rules_updates in
+        human.send
+          (Protocol.Client_msg.Import_deck
+             { seq = 2
+             ; decklist_text = "Commander:\n1 Sol Ring\nDeck:\n1 Forest\n"
+             ; shuffle_and_draw_opening = true
+             });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            c.rules_updates > prev_rules
+            && List.exists c.import_results ~f:(fun (s, _) -> s = 2))
+        in
+        let seat0_after_bad =
+          List.find_exn (Option.value_exn human.latest_rules).seats_readiness ~f:(fun r ->
+            r.seat = 0)
+        in
+        printf
+          "bad_import_valid=%b bad_import_has_err=%b\n"
+          seat0_after_bad.deck_valid
+          (Option.is_some seat0_after_bad.deck_error);
+        (* Load valid preset and start game *)
+        human.send
+          (Protocol.Client_msg.Load_preset_deck
+             { seq = 3; preset_id = (List.hd_exn presets).id });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            List.exists c.import_results ~f:(fun (s, _) -> s = 3))
+        in
+        human.send
+          (Protocol.Client_msg.Fill_bots_and_start_rules
+             { seq = 4; engine = Protocol.Bot_engine.Heuristic });
+        let%bind () =
+          wait_until human ~f:(fun c ->
+            match c.latest_rules with
+            | Some rs ->
+              Protocol.Rules_game_phase.equal rs.phase Protocol.Rules_game_phase.Active
+              && [%equal: int option] rs.awaiting_seat (Some 0)
+            | None -> false)
+        in
+        let%bind () =
+          wait_until spectator ~f:(fun c ->
+            match c.latest_rules, c.latest_view with
+            | Some rs, Some v ->
+              Protocol.Rules_game_phase.equal rs.phase Protocol.Rules_game_phase.Active
+              && List.length v.players = 4
+            | _ -> false)
+        in
+        (* Verify spectator catalog contains ONLY public zone cards (commanders on Turn 1 Main1), NEVER any hidden hand/library cards *)
+        let spec_view = Option.value_exn spectator.latest_view in
+        let public_card_ids =
+          List.concat_map spec_view.players ~f:(fun p ->
+            (p.battlefield @ p.graveyard @ p.exile @ p.command)
+            |> List.filter_map ~f:(fun o -> o.card_id))
+          @ List.filter_map spec_view.stack ~f:(fun s -> s.card_id)
+          |> Int.Set.of_list
+        in
+        let catalog_keys = Hashtbl.keys spectator.catalog |> Int.Set.of_list in
+        let leaked_extra_cards = Set.diff catalog_keys public_card_ids in
+        let human_hand_size =
+          let v = Option.value_exn human.latest_view in
+          (List.find_exn v.players ~f:(fun p -> p.seat = 0)).hand |> List.length
+        in
+        printf
+          "human_hand_size=%d spec_catalog_leaked=%d spec_catalog_count=%d\n"
+          human_hand_size
+          (Set.length leaked_extra_cards)
+          (Set.length catalog_keys);
+        return ()));
+  [%expect
+    {|
+    bad_import_valid=false bad_import_has_err=true
+    human_hand_size=8 spec_catalog_leaked=0 spec_catalog_count=4
+    |}]
+;;
