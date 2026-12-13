@@ -511,6 +511,22 @@ export interface ServerViewPayload {
   events?: TableEvent[];
 }
 
+export interface DeckBracketSummary {
+  minimum_bracket: number;
+  estimated_bracket: number;
+  tier_name: string;
+  short_label: string;
+  expected_turns: string;
+  power_score: number;
+  game_changers: string[];
+  mass_land_denial: string[];
+  extra_turns: string[];
+  extra_turn_chaining: boolean;
+  two_card_combos: string[];
+  downgrade_suggestions: string[];
+  summary: string;
+}
+
 export type ServerMsg =
   | ['Welcome', { room: string; viewer: Viewer; token: string | null; max_seats: number }]
   | ['View', ServerViewPayload]
@@ -526,7 +542,7 @@ export type ServerMsg =
       },
     ]
   | ['Rules_state', RulesStateView]
-  | ['Import_result', { seq: number; imported_cards: number; warnings: string[] }]
+  | ['Import_result', { seq: number; imported_cards: number; warnings: string[]; bracket?: DeckBracketSummary | null }]
   | ['Error', { seq: number | null; message: string }]
   | ['Pong', { ts: number }];
 

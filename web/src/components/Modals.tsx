@@ -6,6 +6,7 @@ import {
   BotPresetDeck,
   CardRef,
   Command,
+  DeckBracketSummary,
   LibraryView,
   PlayerView,
   QueuedBotConfig,
@@ -20,7 +21,12 @@ import { CardTile } from './CardTile';
 interface DeckImportModalProps {
   onClose: () => void;
   onImport: (text: string, shuffleAndDraw: boolean) => void;
-  importStatus: { loading: boolean; importedCards?: number; warnings?: string[] };
+  importStatus: {
+    loading: boolean;
+    importedCards?: number;
+    warnings?: string[];
+    bracket?: DeckBracketSummary | null;
+  };
 }
 
 export const DeckImportModal: React.FC<DeckImportModalProps> = ({
@@ -59,6 +65,55 @@ export const DeckImportModal: React.FC<DeckImportModalProps> = ({
           {importStatus.importedCards !== undefined && (
             <div style={{ marginTop: 10, color: 'var(--sig-celadon-ink)', fontWeight: 700 }}>
               Loaded {importStatus.importedCards} cards into your seat!
+            </div>
+          )}
+          {importStatus.bracket && (
+            <div className="bracket-import-card">
+              <div className="bracket-import-header">
+                <span className={`bracket-badge b${importStatus.bracket.estimated_bracket}`}>
+                  {importStatus.bracket.short_label} · {importStatus.bracket.tier_name}
+                </span>
+                <span className="bracket-meta">
+                  Expected pace: {importStatus.bracket.expected_turns}
+                  {importStatus.bracket.minimum_bracket !== importStatus.bracket.estimated_bracket
+                    ? ` · Floor B${importStatus.bracket.minimum_bracket}`
+                    : ''}
+                </span>
+              </div>
+              <div className="bracket-import-details">
+                <div>
+                  <strong>Game Changers ({importStatus.bracket.game_changers.length}):</strong>{' '}
+                  {importStatus.bracket.game_changers.length > 0
+                    ? importStatus.bracket.game_changers.join(', ')
+                    : 'None'}
+                </div>
+                {importStatus.bracket.mass_land_denial.length > 0 && (
+                  <div>
+                    <strong>Mass Land Denial:</strong>{' '}
+                    {importStatus.bracket.mass_land_denial.join(', ')}
+                  </div>
+                )}
+                {importStatus.bracket.extra_turns.length > 0 && (
+                  <div>
+                    <strong>
+                      Extra Turns ({importStatus.bracket.extra_turns.length}
+                      {importStatus.bracket.extra_turn_chaining ? ', chaining' : ''}):
+                    </strong>{' '}
+                    {importStatus.bracket.extra_turns.join(', ')}
+                  </div>
+                )}
+                {importStatus.bracket.two_card_combos.length > 0 && (
+                  <div>
+                    <strong>2-Card Combos ({importStatus.bracket.two_card_combos.length}):</strong>{' '}
+                    {importStatus.bracket.two_card_combos.join('; ')}
+                  </div>
+                )}
+                {importStatus.bracket.downgrade_suggestions.length > 0 && (
+                  <div className="bracket-downgrade-hint">
+                    {importStatus.bracket.downgrade_suggestions[0]}
+                  </div>
+                )}
+              </div>
             </div>
           )}
           {importStatus.warnings && importStatus.warnings.length > 0 && (

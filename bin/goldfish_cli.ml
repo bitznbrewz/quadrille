@@ -445,8 +445,12 @@ let inspect_command =
        in
        let issues = Deck.validate deck in
        let sum = Deck.summarize deck in
+       let bracket_report = Bracket_eval.evaluate_deck ?catalog:active_catalog deck in
        printf "Deck: %s (%d cards)\n" deck.name sum.total;
        printf "Commander: %s\n" (Card.to_string deck.commander);
+       printf
+         "Commander Bracket: %s\n"
+         (Quadrille_core.Bracket.Report.one_line_summary bracket_report);
        let id_str =
          match Card.color_identity deck.commander with
          | [] -> "Colorless"
@@ -548,11 +552,18 @@ let audit_pod_command =
        let decks = Deck.all_of_pod_file ~catalog:sim_catalog pod_path |> Or_error.ok_exn in
        print_endline "Deck Curve & Commander Legality Summary";
        print_endline
-         "  Seat   | Deck                             | Lands | Ramp | Draw | Inter | AvgCMC | Legality";
+         "  Seat   | Deck                             | Bracket   | Lands | Ramp | Draw | Inter | AvgCMC | Legality";
        print_endline
-         "  -------+----------------------------------+-------+------+------+-------+--------+---------";
+         "  -------+----------------------------------+-----------+-------+------+------+-------+--------+---------";
        List.iter decks ~f:(fun (seat_name, deck) ->
          let sum = Deck.summarize deck in
+         let bracket_report = Bracket_eval.evaluate_deck ~catalog:sim_catalog deck in
+         let bracket_str =
+           sprintf
+             "%s (%dGC)"
+             (Quadrille_core.Bracket.Tier.short_label bracket_report.estimated_bracket)
+             (List.length bracket_report.game_changers)
+         in
          let issues = Deck.validate deck in
          let status =
            if List.is_empty issues
@@ -560,9 +571,10 @@ let audit_pod_command =
            else sprintf "%d issue(s)" (List.length issues)
          in
          printf
-           "  %-6s | %-32s | %5d | %4d | %4d | %5d | %6.2f | %s\n"
+           "  %-6s | %-32s | %-9s | %5d | %4d | %4d | %5d | %6.2f | %s\n"
            seat_name
            (String.prefix deck.name 32)
+           bracket_str
            sum.lands
            sum.ramp
            sum.card_draw

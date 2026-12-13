@@ -12,4 +12,5 @@
   game_state
   strategy
   stats
-  simulator))
+  simulator
+  bracket_eval))

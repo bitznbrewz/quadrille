@@ -301,6 +301,27 @@ module Client_msg : sig
   [@@deriving sexp, compare, equal, yojson]
 end
 
+module Deck_bracket_summary : sig
+  type t =
+    { minimum_bracket : int
+    ; estimated_bracket : int
+    ; tier_name : string
+    ; short_label : string
+    ; expected_turns : string
+    ; power_score : float
+    ; game_changers : string list
+    ; mass_land_denial : string list
+    ; extra_turns : string list
+    ; extra_turn_chaining : bool
+    ; two_card_combos : string list
+    ; downgrade_suggestions : string list
+    ; summary : string
+    }
+  [@@deriving sexp, compare, equal, yojson]
+
+  val of_report : Quadrille_core.Bracket.Report.t -> t
+end
+
 module Server_msg : sig
   type t =
     | Welcome of
@@ -332,6 +353,7 @@ module Server_msg : sig
         { seq : int
         ; imported_cards : int
         ; warnings : string list
+        ; bracket : Deck_bracket_summary.t option
         }
     | Error of
         { seq : int option

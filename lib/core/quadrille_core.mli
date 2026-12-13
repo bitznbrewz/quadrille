@@ -14,7 +14,10 @@
     - {!Decklist}: Unified plain-text (Moxfield / Archidekt / MTGO / inline spec)
       and multi-seat pod JSON ([data/playgroup_pod.json]) loader
     - {!Catalog}: Fast O(1)-indexed 6,000+ card catalog loader, structured trait
-      extraction, deterministic oracle-text fallback, and coverage auditor *)
+      extraction, deterministic oracle-text fallback, and coverage auditor
+    - {!Bracket}: Codified WotC Commander Brackets (1-5) rules, official
+      53-card Game Changers list, MLD/extra-turn/2-card-combo detection, and
+      heuristic deck bracket classifier *)
 
 module Color = Color
 module Color_identity = Color_identity
@@ -23,3 +26,4 @@ module Mana_cost = Mana.Cost
 module Card_metadata = Card_metadata
 module Decklist = Decklist
 module Catalog = Catalog
+module Bracket = Bracket

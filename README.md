@@ -89,6 +89,21 @@ opam exec --switch=oxcaml -- dune exec quadrille -- goldfish audit-pod \
   data/playgroup_pod.json --catalog catalogs/edh_staples.sexp --simulate -n 500
 ```
 
+### Commander Brackets Classifier (`quadrille bracket`)
+
+Codifies Wizards of the Coast's Commander Brackets (1–5) beta rules and official 53-card Game Changers list (February 9, 2026) with Mass Land Denial, Extra-Turn chaining, and 2-card infinite combo detection plus curve/staple heuristics and optional Monte Carlo goldfish velocity tie-in (`--simulate`).
+
+```bash
+# Classify a plain-text decklist with optional Monte Carlo goldfish velocity
+opam exec --switch=oxcaml -- dune exec quadrille -- bracket check decks/prosper_rakdos_treasure.txt --simulate
+
+# Rank and balance-check every seat in a 4-deck pod JSON
+opam exec --switch=oxcaml -- dune exec quadrille -- bracket pod data/playgroup_pod.json --simulate
+
+# Print the codified Commander Brackets rules and official Game Changers list
+opam exec --switch=oxcaml -- dune exec quadrille -- bracket rules
+```
+
 ### Quadrille Table (`quadrille table`)
 
 A browser-based, manual-first virtual tabletop for 2–6 players with turn structure, priority tracking, stack resolution, hidden-information isolation, deck import, and disk persistence. Friends join by opening a room link in any modern browser — no installation required.
@@ -118,8 +133,8 @@ Share the resulting `https://.../?room=<your-room>` link with your playgroup.
 
 | Path | Library / Purpose |
 | :--- | :--- |
-| `bin/` | Unified `quadrille` CLI (`main.ml`, `pod_cli.ml`, `goldfish_cli.ml`) |
-| `lib/core/` | `quadrille.core` — Shared canonical `Color`, `Color_identity`, `Mana` / `Mana_cost` parser & exact bipartite pip solver, `Card_metadata` (MDFC/split/adventure/transform), unified `Decklist` (`.txt` & pod JSON), and 6k-card `Catalog` + auditor |
+| `bin/` | Unified `quadrille` CLI (`main.ml`, `pod_cli.ml`, `goldfish_cli.ml`, `bracket_cli.ml`, `table_cli.ml`) |
+| `lib/core/` | `quadrille.core` — Shared canonical `Color`, `Color_identity`, `Mana` / `Mana_cost` parser & exact bipartite pip solver, `Card_metadata` (MDFC/split/adventure/transform), unified `Decklist` (`.txt` & pod JSON), 6k-card `Catalog` + auditor, and Commander `Bracket` classifier |
 | `lib/protocol/` | `quadrille.protocol` — Seats, IDs, phases, cards, legal actions, hidden-info `Seat_view.t`, `Table_talk` + `Social_ledger`, deterministic `Event.t`, and `Rpc_protocol` |
 | `lib/rules_engine/` | `quadrille.rules` — `Engine_intf.S`, `Core_engine`, `Deck`, `Sample_decks`, `Rules_lookup`, and future OCaml Comprehensive Rules kernel |
 | `lib/pod/` | `quadrille.pod` — Functorized `Match_runner.Make`, `Rpc_server`, `Seat_agent`, `Openai_agent` (Sparky Flare / `llama.cpp` telemetry & JSON salvage), and `Heuristic_agent` |

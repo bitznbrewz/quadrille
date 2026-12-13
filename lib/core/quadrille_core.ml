@@ -5,3 +5,4 @@ module Mana_cost = Mana.Cost
 module Card_metadata = Card_metadata
 module Decklist = Decklist
 module Catalog = Catalog
+module Bracket = Bracket

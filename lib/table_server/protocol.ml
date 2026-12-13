@@ -444,6 +444,43 @@ module Client_msg = struct
   [@@deriving sexp, compare, equal, yojson]
 end
 
+module Deck_bracket_summary = struct
+  type t =
+    { minimum_bracket : int
+    ; estimated_bracket : int
+    ; tier_name : string
+    ; short_label : string
+    ; expected_turns : string
+    ; power_score : float
+    ; game_changers : string list
+    ; mass_land_denial : string list
+    ; extra_turns : string list
+    ; extra_turn_chaining : bool
+    ; two_card_combos : string list
+    ; downgrade_suggestions : string list
+    ; summary : string
+    }
+  [@@deriving sexp, compare, equal, yojson]
+
+  let of_report (r : Quadrille_core.Bracket.Report.t) : t =
+    let module B = Quadrille_core.Bracket in
+    { minimum_bracket = B.Tier.to_int r.minimum_bracket
+    ; estimated_bracket = B.Tier.to_int r.estimated_bracket
+    ; tier_name = B.Tier.name r.estimated_bracket
+    ; short_label = B.Tier.short_label r.estimated_bracket
+    ; expected_turns = B.Tier.expected_turns r.estimated_bracket
+    ; power_score = r.power_score
+    ; game_changers = r.game_changers
+    ; mass_land_denial = r.mass_land_denial
+    ; extra_turns = List.map r.extra_turns ~f:(fun h -> h.card_name)
+    ; extra_turn_chaining = r.extra_turn_chaining
+    ; two_card_combos = List.map r.two_card_combos ~f:B.Combo_match.to_string
+    ; downgrade_suggestions = r.downgrade_suggestions
+    ; summary = B.Report.one_line_summary r
+    }
+  ;;
+end
+
 module Server_msg = struct
   type t =
     | Welcome of
@@ -475,6 +512,7 @@ module Server_msg = struct
         { seq : int
         ; imported_cards : int
         ; warnings : string list
+        ; bracket : Deck_bracket_summary.t option [@yojson.default None]
         }
     | Error of
         { seq : int option

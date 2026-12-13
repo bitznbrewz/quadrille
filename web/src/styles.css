@@ -2802,6 +2802,112 @@ kbd {
   color: var(--ink-main);
 }
 
+/* ==================== COMMANDER BRACKET BADGE ==================== */
+.bracket-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  border: 1px solid var(--hairline-strong, var(--hairline));
+  background: var(--bg-panel-hi);
+  color: var(--ink-main);
+  white-space: nowrap;
+}
+
+.bracket-badge.b1,
+button.bracket-badge.b1:hover:not(:disabled) {
+  background: var(--sig-celadon-soft);
+  border-color: var(--sig-celadon-border);
+  color: var(--sig-celadon-ink);
+}
+
+.bracket-badge.b2,
+button.bracket-badge.b2:hover:not(:disabled) {
+  background: var(--sig-cobalt-soft);
+  border-color: var(--sig-cobalt-border);
+  color: var(--sig-cobalt-ink);
+}
+
+.bracket-badge.b3,
+button.bracket-badge.b3:hover:not(:disabled) {
+  background: var(--sig-brass-soft);
+  border-color: var(--sig-brass-border);
+  color: var(--sig-brass-ink);
+}
+
+.bracket-badge.b4,
+button.bracket-badge.b4:hover:not(:disabled) {
+  background: var(--sig-vermilion-soft);
+  border-color: var(--sig-vermilion-border);
+  color: var(--sig-vermilion-ink);
+}
+
+.bracket-badge.b5,
+button.bracket-badge.b5:hover:not(:disabled) {
+  background: var(--sig-vermilion);
+  border-color: var(--sig-vermilion-border);
+  color: #ffffff;
+}
+
+.bracket-badge-btn {
+  cursor: pointer;
+  padding: 4px 10px;
+  line-height: 1.2;
+}
+
+button.bracket-badge-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.bracket-import-card {
+  margin-top: 10px;
+  padding: 10px 12px;
+  background: var(--bg-lacquer);
+  border: 1px solid var(--hairline);
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--ink-sub);
+}
+
+.bracket-import-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.bracket-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.bracket-import-details {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  line-height: 1.45;
+}
+
+.bracket-import-details strong {
+  color: var(--ink-main);
+}
+
+.bracket-downgrade-hint {
+  margin-top: 4px;
+  padding-top: 5px;
+  border-top: 1px solid var(--hairline-soft);
+  color: var(--sig-brass-ink);
+  font-size: 11.5px;
+}
+
 /* ==================== AI BOT SEATS, EMPTY SEATS & ADD BOT MODAL ==================== */
 .lobby-seats-box {
   background: var(--bg-lacquer);

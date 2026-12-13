@@ -932,3 +932,88 @@ let%expect_test "regressions: partner surplus to mainboard, tight Creature-Elf i
       (zedruu_hold_t5_cmdr_out 0.5733)
       (zedruu_hold_t5_inter_up 0.6033))
     |}]
+
+let%expect_test "Bracket_eval: goldfish velocity tie-in populates mana & combo clocks" =
+  let cat = Card_db.load_sexp_catalog "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn in
+  let pod = Quadrille_core.Decklist.Pod.of_file "../../data/playgroup_pod.json" |> Or_error.ok_exn in
+  let liesa_seat =
+    Quadrille_core.Decklist.Pod.select pod ~commander:"Liesa" () |> Or_error.ok_exn
+  in
+  let sim_config =
+    { Bracket_eval.default_sim_config with num_games = 200; turn_limit = 8; base_seed = 42 }
+  in
+  let report =
+    Bracket_eval.evaluate_decklist
+      ~catalog:cat
+      ~simulate:true
+      ~sim_config
+      liesa_seat.deck
+    |> Or_error.ok_exn
+  in
+  let vel = Option.value_exn report.velocity in
+  let t3_mana_positive =
+    Option.value_map vel.turn_3_mana_mean ~default:false ~f:(fun x -> Float.( > ) x 2.5)
+  in
+  let t5_mana_positive =
+    Option.value_map vel.turn_5_mana_mean ~default:false ~f:(fun x -> Float.( > ) x 4.5)
+  in
+  (* Short turn_limit (-t 3) must leave turn_5_mana_mean = None with no bogus T5 penalty *)
+  let short_cfg =
+    { Bracket_eval.default_sim_config with num_games = 50; turn_limit = 3; base_seed = 42 }
+  in
+  let short_report =
+    Bracket_eval.evaluate_decklist
+      ~catalog:cat
+      ~simulate:true
+      ~sim_config:short_cfg
+      liesa_seat.deck
+    |> Or_error.ok_exn
+  in
+  let short_vel = Option.value_exn short_report.velocity in
+  let short_has_t5_signal =
+    List.exists short_report.signals ~f:(fun s -> String.equal s.label "Goldfish T5 Mana")
+  in
+  (* Partner commanders and unknown cards keep honest commanders & coverage under --simulate *)
+  let partner_dl =
+    Quadrille_core.Decklist.of_string
+      ~name:"Partner Sim"
+      ("Commander:\n1 Tymna the Weaver\n1 Kraum, Ludevic's Opus\n\nDeck:\n"
+       ^ "1 Unknown Homebrew Card XYZ\n1 Sol Ring\n48 Island\n48 Swamp\n")
+    |> Or_error.ok_exn
+  in
+  let partner_report =
+    Bracket_eval.evaluate_decklist
+      ~catalog:cat
+      ~simulate:true
+      ~sim_config:short_cfg
+      partner_dl
+    |> Or_error.ok_exn
+  in
+  print_s
+    [%message
+      "bracket velocity eval"
+        ~est:(Quadrille_core.Bracket.Tier.short_label report.estimated_bracket)
+        ~min:(Quadrille_core.Bracket.Tier.short_label report.minimum_bracket)
+        ~num_games:(vel.num_games : int)
+        (t3_mana_positive : bool)
+        (t5_mana_positive : bool)
+        ~combos:(List.length report.two_card_combos : int)
+        ~game_changers:(report.game_changers : string list)
+        ~short_t5_is_none:(Option.is_none short_vel.turn_5_mana_mean : bool)
+        (short_has_t5_signal : bool)
+        ~partner_cmdrs:(partner_report.commanders : string list)
+        ~partner_coverage_under_1:(Float.( < ) partner_report.metrics.catalog_coverage 1.0 : bool)];
+  [%expect {|
+    ("bracket velocity eval"
+      (est              B3)
+      (min              B3)
+      (num_games        200)
+      (t3_mana_positive true)
+      (t5_mana_positive true)
+      (combos           1)
+      (game_changers ("Bolas's Citadel" Farewell))
+      (short_t5_is_none    true)
+      (short_has_t5_signal false)
+      (partner_cmdrs ("Tymna the Weaver" "Kraum, Ludevic's Opus"))
+      (partner_coverage_under_1 true))
+    |}]

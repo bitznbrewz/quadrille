@@ -9,6 +9,7 @@ import {
   CardRef,
   ClientMsg,
   Command,
+  DeckBracketSummary,
   QueuedBotConfig,
   RulesAction,
   RulesLegalChoice,
@@ -246,9 +247,15 @@ export const App: React.FC = () => {
   const [addingBot, setAddingBot] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; target: ContextMenuTarget } | null>(null);
   const [showDeckImport, setShowDeckImport] = useState(false);
-  const [importStatus, setImportStatus] = useState<{ loading: boolean; importedCards?: number; warnings?: string[] }>({
+  const [importStatus, setImportStatus] = useState<{
+    loading: boolean;
+    importedCards?: number;
+    warnings?: string[];
+    bracket?: DeckBracketSummary | null;
+  }>({
     loading: false,
   });
+  const [myDeckBracket, setMyDeckBracket] = useState<DeckBracketSummary | null>(null);
   const [showTokenCreator, setShowTokenCreator] = useState(false);
   const [showStackModal, setShowStackModal] = useState(false);
   const [showCheatSheet, setShowCheatSheet] = useState(false);
@@ -346,6 +353,8 @@ export const App: React.FC = () => {
     setAddingBot(false);
     setHasHumanPlayers(false);
     setBotSeats([]);
+    setMyDeckBracket(null);
+    setImportStatus({ loading: false });
     const ctrl = createStressController();
     stressCtrlRef.current = ctrl;
     tableStore.setStressMode(true);
@@ -364,6 +373,8 @@ export const App: React.FC = () => {
     tableStore.resetSession();
     setRulesState(null);
     setPendingCardChoices(null);
+    setMyDeckBracket(null);
+    setImportStatus({ loading: false });
     setJoinedRoom(null);
     setConnected(false);
     const url = new URL(window.location.href);
@@ -491,6 +502,8 @@ export const App: React.FC = () => {
       setAddingBot(false);
       setHasHumanPlayers(false);
       setBotSeats([]);
+      setMyDeckBracket(null);
+      setImportStatus({ loading: false });
       setJoinedRoom(cleanRoom);
 
       const openWs = () => {
@@ -622,12 +635,21 @@ export const App: React.FC = () => {
             } else if (msg[0] === 'Log') {
               tableStore.mergeLogs(msg[1].entries, false);
             } else if (msg[0] === 'Import_result') {
+              const bracket = msg[1].bracket ?? null;
               setImportStatus({
                 loading: false,
                 importedCards: msg[1].imported_cards,
                 warnings: msg[1].warnings,
+                bracket,
               });
-              showToast(`Imported ${msg[1].imported_cards} cards.`);
+              setMyDeckBracket(bracket);
+              if (bracket) {
+                showToast(
+                  `Imported ${msg[1].imported_cards} cards · Bracket ${bracket.estimated_bracket} (${bracket.tier_name})`,
+                );
+              } else {
+                showToast(`Imported ${msg[1].imported_cards} cards.`);
+              }
             } else if (msg[0] === 'Error') {
               if (msg[1].seq !== null && msg[1].seq !== undefined) {
                 tableStore.clearOptimisticUpToSeq(msg[1].seq);
@@ -651,6 +673,7 @@ export const App: React.FC = () => {
           setConnected(false);
           pendingAddBotRef.current = null;
           setAddingBot(false);
+          setImportStatus((prev) => (prev.loading ? { ...prev, loading: false } : prev));
           if (keepaliveTimerRef.current !== null) {
             clearInterval(keepaliveTimerRef.current);
             keepaliveTimerRef.current = null;
@@ -1015,7 +1038,7 @@ export const App: React.FC = () => {
         showToast('Deck import requires a live server room.');
         return;
       }
-      setImportStatus({ loading: true });
+      setImportStatus((prev) => ({ loading: true, bracket: prev.bracket }));
       const seq = seqRef.current++;
       sendMsg(['Import_deck', { seq, decklist_text, shuffle_and_draw_opening }]);
     },
@@ -1319,6 +1342,16 @@ export const App: React.FC = () => {
             {!ui.stressMode && (
               <button className="primary" onClick={() => setShowDeckImport(true)}>
                 Import Deck
+              </button>
+            )}
+            {myDeckBracket && !ui.stressMode && (
+              <button
+                type="button"
+                className={`bracket-badge bracket-badge-btn b${myDeckBracket.estimated_bracket}`}
+                onClick={() => setShowDeckImport(true)}
+                title={`${myDeckBracket.summary} — click to view breakdown or re-import`}
+              >
+                {myDeckBracket.short_label} {myDeckBracket.tier_name}
               </button>
             )}
             {!isRulesLobby && (

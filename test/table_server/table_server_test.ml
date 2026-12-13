@@ -1488,3 +1488,153 @@ let%expect_test "regression R2-L2: orphaned events.jsonl without snapshot.json i
     return ());
   [%expect {| orphan_wal: quarantined=true name=FreshAlice players=1 |}]
 ;;
+
+let%expect_test "Import_deck returns Deck_bracket_summary badge payload over WebSocket" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_table_bracket_" "" in
+    let fixture_resolver names =
+      let map =
+        List.fold names ~init:String.Map.empty ~f:(fun acc name ->
+          if String.is_prefix name ~prefix:"Unknown "
+          then acc
+          else (
+            let is_land =
+              String.equal name "Island"
+              || String.equal name "Swamp"
+              || String.equal name "Command Tower"
+            in
+            let is_mdfc = String.is_substring name ~substring:" // " in
+            let type_line =
+              if is_mdfc
+              then "Sorcery // Land"
+              else if is_land
+              then "Basic Land"
+              else "Spell"
+            in
+            let mana_cost = if is_mdfc then "{2}{G} // " else "" in
+            let cmc =
+              if is_land
+              then 0
+              else if is_mdfc || String.equal name "Rhystic Study"
+              then 3
+              else 2
+            in
+            let card =
+              Card_ref.simple ~type_line ~mana_cost ~cmc ~is_land name
+            in
+            let lower = String.lowercase (String.strip name) in
+            Map.set acc ~key:lower ~data:card))
+      in
+      return (map, [])
+    in
+    let%bind server =
+      Quadrille_table_server.start
+        ~port:0
+        ~static_dir:"/nonexistent_static"
+        ~data_dir
+        ~scryfall_resolver:fixture_resolver
+        ()
+    in
+    let port = Quadrille_table_server.listening_port server in
+    let uri = Uri.of_string (sprintf "http://127.0.0.1:%d/ws" port) in
+    let%bind _, ws =
+      Cohttp_async_websocket.Client.create ~opcode:`Text uri >>| Or_error.ok_exn
+    in
+    let r, w = Websocket.pipes ws in
+    let send msg = Pipe.write_without_pushback w (Protocol.encode_client_msg msg) in
+    let next_msg () =
+      match%bind Pipe.read r with
+      | `Eof -> failwith "unexpected eof"
+      | `Ok raw ->
+        (match Protocol.decode_server_msg raw with
+         | Ok msg -> return msg
+         | Error err -> Error.raise err)
+    in
+    send
+      (Protocol.Client_msg.Hello
+         { room = "bracket-room"
+         ; name = "Alice"
+         ; token = None
+         ; max_seats = Some 2
+         ; as_spectator = None
+         });
+    let%bind () =
+      let rec wait_welcome () =
+        match%bind next_msg () with
+        | Protocol.Server_msg.Welcome _ -> return ()
+        | _ -> wait_welcome ()
+      in
+      wait_welcome ()
+    in
+    let decklist_text =
+      "Commander:\n\
+       1 Talion, the Kindly Lord\n\n\
+       Deck:\n\
+       1 Rhystic Study\n\
+       1 Demonic Tutor\n\
+       1 Thassa's Oracle\n\
+       1 Demonic Consultation\n\
+       48 Island\n\
+       47 Swamp\n"
+    in
+    send
+      (Protocol.Client_msg.Import_deck
+         { seq = 1; decklist_text; shuffle_and_draw_opening = true });
+    let rec wait_import () =
+      match%bind next_msg () with
+      | Protocol.Server_msg.Import_result { imported_cards; bracket; _ } ->
+        return (imported_cards, bracket)
+      | _ -> wait_import ()
+    in
+    let%bind imported_cards, bracket_opt = wait_import () in
+    let bracket = Option.value_exn bracket_opt in
+    (* Verify JSON round-trip of Deck_bracket_summary and backwards-compat decode without bracket *)
+    let rt =
+      Protocol.Deck_bracket_summary.yojson_of_t bracket
+      |> Protocol.Deck_bracket_summary.t_of_yojson
+    in
+    assert (Protocol.Deck_bracket_summary.equal bracket rt);
+    let legacy_decoded =
+      Protocol.decode_server_msg
+        {|["Import_result",{"seq":7,"imported_cards":100,"warnings":[]}]|}
+      |> Or_error.ok_exn
+    in
+    let legacy_ok =
+      match legacy_decoded with
+      | Protocol.Server_msg.Import_result
+          { seq = 7; imported_cards = 100; warnings = []; bracket = None } -> true
+      | _ -> false
+    in
+    (* Also verify MDFC spell//land and unresolved placeholders don't corrupt classification *)
+    let mdfc_deck =
+      "Commander:\n\
+       1 Unknown Homebrew Commander\n\n\
+       Deck:\n\
+       1 Custom MDFC Recovery // Custom MDFC Land\n\
+       1 Unknown Placeholder Card\n\
+       48 Island\n\
+       49 Swamp\n"
+    in
+    send
+      (Protocol.Client_msg.Import_deck
+         { seq = 2; decklist_text = mdfc_deck; shuffle_and_draw_opening = false });
+    let%bind mdfc_cards, mdfc_bracket_opt = wait_import () in
+    let mdfc_bracket = Option.value_exn mdfc_bracket_opt in
+    printf
+      "import_bracket: cards=%d est=%d (%s) min=%d gc=%s combos=%d legacy_ok=%b mdfc_cards=%d mdfc_est=%d\n"
+      imported_cards
+      bracket.estimated_bracket
+      bracket.tier_name
+      bracket.minimum_bracket
+      (String.concat bracket.game_changers ~sep:",")
+      (List.length bracket.two_card_combos)
+      legacy_ok
+      mdfc_cards
+      mdfc_bracket.estimated_bracket;
+    let%bind () = Quadrille_table_server.close server in
+    return ());
+  [%expect
+    {| import_bracket: cards=100 est=4 (Optimized) min=4 gc=Rhystic Study,Demonic Tutor,Thassa's Oracle combos=1 legacy_ok=true mdfc_cards=100 mdfc_est=1 |}]
+;;

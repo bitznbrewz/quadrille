@@ -1828,3 +1828,401 @@ let%expect_test "Decklist: partner commanders listed as the last lines of the fi
     (single_commander_last (Aesi) 99 0)
     |}]
 ;;
+
+let%expect_test "Bracket: official 53 Game Changers, MLD, Extra Turns, and 2-card combos" =
+  let gc_count = List.length Bracket.game_changers in
+  let gc_checks =
+    [ "Rhystic Study", Bracket.is_game_changer "Rhystic Study"
+    ; "Farewell", Bracket.is_game_changer "Farewell"
+    ; "Biorhythm", Bracket.is_game_changer "Biorhythm"
+    ; "Tergrid front face", Bracket.is_game_changer "Tergrid, God of Fright"
+    ; "Tergrid DFC full", Bracket.is_game_changer "Tergrid, God of Fright // Tergrid's Lantern"
+    ; "Sol Ring (not GC)", Bracket.is_game_changer "Sol Ring"
+    ; "Deflecting Swat (removed)", Bracket.is_game_changer "Deflecting Swat"
+    ]
+  in
+  let mld_checks =
+    [ "Armageddon", Bracket.is_mass_land_denial "Armageddon"
+    ; "Blood Moon", Bracket.is_mass_land_denial "Blood Moon"
+    ; "Winter Orb", Bracket.is_mass_land_denial "Winter Orb"
+    ; "Strip Mine (single)", Bracket.is_mass_land_denial "Strip Mine"
+    ; ( "From the Ashes (replaces with basics)"
+      , Bracket.is_mass_land_denial
+          ~oracle_text:
+            "Destroy all nonbasic lands. For each land destroyed this way, its controller may \
+             search their library for a basic land card and put it onto the battlefield."
+          "From the Ashes" )
+    ; ( "Custom oracle MLD"
+      , Bracket.is_mass_land_denial
+          ~oracle_text:"Destroy all lands. They can't be regenerated."
+          "Custom Land Wipe" )
+    ]
+  in
+  let et_checks =
+    [ "Time Warp", Option.is_some (Bracket.classify_extra_turn "Time Warp")
+    ; ( "Nexus of Fate repeatable"
+      , Option.value_map
+          (Bracket.classify_extra_turn "Nexus of Fate")
+          ~default:false
+          ~f:(fun h -> h.repeatable_or_loop) )
+    ; ( "Trouble in Pairs (hate piece, not extra turn)"
+      , Option.is_some
+          (Bracket.classify_extra_turn
+             ~oracle_text:
+               "If an opponent would begin an extra turn, that player skips that turn instead."
+             "Trouble in Pairs") )
+    ]
+  in
+  let combos =
+    Bracket.detect_combos
+      [ "Thassa's Oracle"
+      ; "Demonic Consultation"
+      ; "Exquisite Blood"
+      ; "Sanguine Bond"
+      ; "Sol Ring"
+      ]
+  in
+  print_s
+    [%message
+      "bracket registries"
+        (gc_count : int)
+        (gc_checks : (string * bool) list)
+        (mld_checks : (string * bool) list)
+        (et_checks : (string * bool) list)
+        ~combos:(List.map combos ~f:Bracket.Combo_match.to_string : string list)];
+  [%expect {|
+    ("bracket registries"
+      (gc_count 53)
+      (gc_checks (
+        ("Rhystic Study"             true)
+        (Farewell                    true)
+        (Biorhythm                   true)
+        ("Tergrid front face"        true)
+        ("Tergrid DFC full"          true)
+        ("Sol Ring (not GC)"         false)
+        ("Deflecting Swat (removed)" false)))
+      (mld_checks (
+        (Armageddon                              true)
+        ("Blood Moon"                            true)
+        ("Winter Orb"                            true)
+        ("Strip Mine (single)"                   false)
+        ("From the Ashes (replaces with basics)" false)
+        ("Custom oracle MLD"                     true)))
+      (et_checks (
+        ("Time Warp"                true)
+        ("Nexus of Fate repeatable" true)
+        ("Trouble in Pairs (hate piece, not extra turn)" false)))
+      (combos (
+        "Thassa's Oracle + Demonic Consultation [early: Instant library-exile win]"
+        "Exquisite Blood + Sanguine Bond [late: Infinite life gain / life loss loop]")))
+    |}]
+;;
+
+let%expect_test "Bracket: tier progression B1..B5, floor triggers, and serialization round-trips" =
+  let mk_land ?(tapped = false) name =
+    let abilities =
+      Catalog.Ability.Mana_producer { produces = Any_color; amount = 1 }
+      :: (if tapped then [ Catalog.Ability.Enters_tapped ] else [])
+    in
+    let entry = Catalog.Entry.make ~name ~card_types:[ Land ] ~abilities () in
+    Bracket.Card_input.make ~name ~entry ()
+  in
+  let mk_spell ?(is_commander = false) ?(abilities = []) cmc name =
+    let mana_cost = Mana_cost.of_generic_and_colors ~generic:cmc ~colored:[] in
+    let entry =
+      Catalog.Entry.make ~name ~mana_cost ~card_types:[ Creature ] ~abilities ()
+    in
+    Bracket.Card_input.make ~name ~is_commander ~entry ()
+  in
+  (* Bracket 1: slow theme deck, high CMC, tapped lands, no staples *)
+  let b1_cards =
+    mk_spell ~is_commander:true 6 "Chair Tribal General"
+    :: List.init 38 ~f:(fun i -> mk_land ~tapped:(i < 18) (sprintf "Tapland %d" i))
+    @ List.init 61 ~f:(fun i -> mk_spell 5 (sprintf "Chair %d" i))
+  in
+  let r1 = Bracket.evaluate_cards ~deck_name:"Chair Tribal" b1_cards in
+  (* Bracket 2: straightforward core / precon curve, Sol Ring, basic ramp/draw/interaction *)
+  let b2_cards =
+    mk_spell ~is_commander:true 4 "Precon Commander"
+    :: mk_spell
+         ~abilities:[ Mana_producer { produces = Colorless; amount = 2 } ]
+         1
+         "Sol Ring"
+    :: List.init 36 ~f:(fun i -> mk_land ~tapped:(i < 9) (sprintf "Land %d" i))
+    @ List.init 8 ~f:(fun i ->
+      mk_spell
+        ~abilities:[ Ramp { lands_fetched = 1; tapped = true; basic_only = true; to_hand = 0 } ]
+        3
+        (sprintf "Ramp %d" i))
+    @ List.init 7 ~f:(fun i ->
+      mk_spell ~abilities:[ Card_draw 2 ] 3 (sprintf "Draw %d" i))
+    @ List.init 7 ~f:(fun i ->
+      mk_spell ~abilities:[ Interaction Removal ] 3 (sprintf "Removal %d" i))
+    @ List.init 40 ~f:(fun i -> mk_spell 4 (sprintf "Creature %d" i))
+  in
+  let r2 = Bracket.evaluate_cards ~deck_name:"Core Precon" b2_cards in
+  (* Bracket 3: 2 Game Changers + late 2-card combo *)
+  let b3_cards =
+    mk_spell ~is_commander:true 4 "Upgraded Commander"
+    :: mk_spell ~abilities:[ Card_draw 2 ] 3 "Rhystic Study"
+    :: mk_spell ~abilities:[ Interaction Board_wipe ] 6 "Farewell"
+    :: mk_spell 5 "Exquisite Blood"
+    :: mk_spell 5 "Sanguine Bond"
+    :: List.init 35 ~f:(fun i -> mk_land ~tapped:(i < 4) (sprintf "Land %d" i))
+    @ List.init 60 ~f:(fun i -> mk_spell 3 (sprintf "Synergy %d" i))
+  in
+  let r3 = Bracket.evaluate_cards ~deck_name:"Upgraded Value" b3_cards in
+  (* Bracket 4: MLD + 4 Game Changers *)
+  let b4_cards =
+    mk_spell ~is_commander:true 3 "Optimized Commander"
+    :: mk_spell 4 "Armageddon"
+    :: mk_spell 2 "Demonic Tutor"
+    :: mk_spell 1 "Vampiric Tutor"
+    :: mk_spell 3 "Rhystic Study"
+    :: mk_spell 2 "Cyclonic Rift"
+    :: List.init 34 ~f:(fun i -> mk_land ~tapped:false (sprintf "Dual %d" i))
+    @ List.init 60 ~f:(fun i -> mk_spell 2 (sprintf "Goodstuff %d" i))
+  in
+  let r4 = Bracket.evaluate_cards ~deck_name:"Optimized Stax" b4_cards in
+  (* Bracket 5: cEDH shell *)
+  let cedh_staple_names =
+    [ "Chrome Mox"
+    ; "Mox Diamond"
+    ; "Mana Vault"
+    ; "Lotus Petal"
+    ; "Lion's Eye Diamond"
+    ; "Dark Ritual"
+    ; "Ancient Tomb"
+    ; "Sol Ring"
+    ; "Force of Will"
+    ; "Force of Negation"
+    ; "Fierce Guardianship"
+    ; "Pact of Negation"
+    ; "Mental Misstep"
+    ; "Demonic Tutor"
+    ; "Vampiric Tutor"
+    ; "Imperial Seal"
+    ; "Mystical Tutor"
+    ; "Enlightened Tutor"
+    ; "Thassa's Oracle"
+    ; "Demonic Consultation"
+    ; "Tainted Pact"
+    ; "Underworld Breach"
+    ; "Brain Freeze"
+    ; "Ad Nauseam"
+    ; "Rhystic Study"
+    ; "Mystic Remora"
+    ; "Esper Sentinel"
+    ; "Orcish Bowmasters"
+    ; "Silence"
+    ; "Flusterstorm"
+    ; "Swan Song"
+    ]
+  in
+  let b5_cards =
+    mk_spell ~is_commander:true 3 "Tymna the Weaver"
+    :: mk_spell ~is_commander:true 5 "Kraum, Ludevic's Opus"
+    :: List.map cedh_staple_names ~f:(fun name ->
+      let abilities =
+        if String.is_substring name ~substring:"Tutor" || String.equal name "Imperial Seal"
+        then [ Catalog.Ability.Tutor { target = Any; to_hand = true } ]
+        else [ Catalog.Ability.Interaction Counterspell ]
+      in
+      mk_spell ~abilities 1 name)
+    @ List.init 28 ~f:(fun i -> mk_land ~tapped:false (sprintf "Fetch %d" i))
+    @ List.init 39 ~f:(fun i ->
+      mk_spell ~abilities:[ Card_draw 1 ] 2 (sprintf "LowCurve %d" i))
+  in
+  let r5 = Bracket.evaluate_cards ~deck_name:"Blue Farm cEDH" b5_cards in
+  (* Verify sexp, bin_io, and yojson round-trips *)
+  let sexp_rt = Bracket.Report.sexp_of_t r5 |> Bracket.Report.t_of_sexp in
+  require_equal (module Bracket.Report) r5 sexp_rt;
+  let bin_rt =
+    Bin_prot.Writer.to_string Bracket.Report.bin_writer_t r5
+    |> Bin_prot.Reader.of_string Bracket.Report.bin_reader_t
+  in
+  require_equal (module Bracket.Report) r5 bin_rt;
+  let json_rt = Bracket.Report.yojson_of_t r5 |> Bracket.Report.t_of_yojson in
+  require_equal (module Bracket.Report) r5 json_rt;
+  List.iter [ r1; r2; r3; r4; r5 ] ~f:(fun r ->
+    print_s
+      [%message
+        r.deck_name
+          ~min:(Bracket.Tier.short_label r.minimum_bracket)
+          ~est:(Bracket.Tier.short_label r.estimated_bracket)
+          ~gc:(List.length r.game_changers : int)
+          ~mld:(List.length r.mass_land_denial : int)
+          ~combos:(List.length r.two_card_combos : int)]);
+  [%expect {|
+    ("Chair Tribal"
+      (min    B1)
+      (est    B1)
+      (gc     0)
+      (mld    0)
+      (combos 0))
+    ("Core Precon"
+      (min    B1)
+      (est    B2)
+      (gc     0)
+      (mld    0)
+      (combos 0))
+    ("Upgraded Value"
+      (min    B3)
+      (est    B3)
+      (gc     2)
+      (mld    0)
+      (combos 1))
+    ("Optimized Stax"
+      (min    B4)
+      (est    B4)
+      (gc     4)
+      (mld    1)
+      (combos 0))
+    ("Blue Farm cEDH"
+      (min    B4)
+      (est    B5)
+      (gc     17)
+      (mld    0)
+      (combos 4))
+    |}]
+;;
+
+let%expect_test "Bracket: real repo playgroup_pod.json evaluates cleanly across all 4 seats" =
+  let catalog = Catalog.load_sexp_file "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn in
+  let pod = Decklist.Pod.of_file "../../data/playgroup_pod.json" |> Or_error.ok_exn in
+  List.iter pod ~f:(fun seat ->
+    let r = Bracket.evaluate_decklist ~catalog seat.deck in
+    print_s
+      [%message
+        seat.seat_name
+          ~est:(Bracket.Tier.short_label r.estimated_bracket)
+          ~min:(Bracket.Tier.short_label r.minimum_bracket)
+          ~gc:(List.length r.game_changers : int)
+          ~combos:(List.length r.two_card_combos : int)]);
+  [%expect {|
+    (Seat_0
+      (est    B3)
+      (min    B3)
+      (gc     3)
+      (combos 0))
+    (Seat_1
+      (est    B3)
+      (min    B3)
+      (gc     2)
+      (combos 1))
+    (Seat_2
+      (est    B3)
+      (min    B3)
+      (gc     3)
+      (combos 0))
+    (Seat_3
+      (est    B3)
+      (min    B3)
+      (gc     2)
+      (combos 0))
+    |}]
+;;
+
+let%expect_test "Bracket: edge cases (Panoptic Mirror, Emrakul, Beacon, empty/0-qty, no-catalog B5 guard, evaluate_names)" =
+  let r_empty = Bracket.evaluate_cards [] in
+  let r_zero_qty =
+    Bracket.evaluate_cards
+      [ { (Bracket.Card_input.make ~name:"Armageddon" ()) with quantity = 0 } ]
+  in
+  let r_panoptic_alone =
+    Bracket.evaluate_names ~commanders:[ "Urza, Chief Artificer" ] [ "Panoptic Mirror" ]
+  in
+  let r_panoptic_loop =
+    Bracket.evaluate_names
+      ~commanders:[ "Urza, Chief Artificer" ]
+      [ "Panoptic Mirror"; "Time Warp" ]
+  in
+  let r_single_et = Bracket.evaluate_names [ "Time Warp" ] in
+  let r_three_et =
+    Bracket.evaluate_names [ "Time Warp"; "Temporal Manipulation"; "Capture of Jingzhou" ]
+  in
+  let r_emrakul =
+    Bracket.evaluate_cards
+      [ Bracket.Card_input.make
+          ~name:"Emrakul, the Promised End"
+          ~oracle_text:
+            "When you cast this spell, you gain control of target opponent during that \
+             player's next turn. After that turn, that player takes an extra turn."
+          ()
+      ]
+  in
+  let r_beacon = Bracket.classify_extra_turn "Beacon of Tomorrows" in
+  let r_override =
+    Bracket.evaluate_cards
+      [ Bracket.Card_input.make ~name:"Custom Staple" ~game_changer_override:true () ]
+  in
+  (* High-scoring name-only deck WITHOUT catalog must not vacuously pass cEDH CMC gate *)
+  let r_no_catalog_staples =
+    Bracket.evaluate_names
+      ~commanders:[ "Tymna the Weaver"; "Kraum, Ludevic's Opus" ]
+      [ "Chrome Mox"
+      ; "Mox Diamond"
+      ; "Mana Vault"
+      ; "Lotus Petal"
+      ; "Lion's Eye Diamond"
+      ; "Dark Ritual"
+      ; "Ancient Tomb"
+      ; "Sol Ring"
+      ; "Force of Will"
+      ; "Force of Negation"
+      ; "Fierce Guardianship"
+      ; "Pact of Negation"
+      ; "Mental Misstep"
+      ; "Demonic Tutor"
+      ; "Vampiric Tutor"
+      ; "Imperial Seal"
+      ; "Mystical Tutor"
+      ; "Enlightened Tutor"
+      ; "Thassa's Oracle"
+      ; "Demonic Consultation"
+      ; "Underworld Breach"
+      ; "Brain Freeze"
+      ; "Ad Nauseam"
+      ; "Rhystic Study"
+      ; "Orcish Bowmasters"
+      ]
+  in
+  print_s
+    [%message
+      "bracket edge cases"
+        ~empty_est:(Bracket.Tier.short_label r_empty.estimated_bracket)
+        ~zero_qty_mld:(List.length r_zero_qty.mass_land_denial : int)
+        ~panoptic_alone_min:(Bracket.Tier.short_label r_panoptic_alone.minimum_bracket)
+        ~panoptic_alone_et:(List.length r_panoptic_alone.extra_turns : int)
+        ~panoptic_alone_cmdrs:(r_panoptic_alone.commanders : string list)
+        ~panoptic_loop_min:(Bracket.Tier.short_label r_panoptic_loop.minimum_bracket)
+        ~panoptic_loop_chaining:(r_panoptic_loop.extra_turn_chaining : bool)
+        ~single_et_min:(Bracket.Tier.short_label r_single_et.minimum_bracket)
+        ~three_et_min:(Bracket.Tier.short_label r_three_et.minimum_bracket)
+        ~emrakul_et:(List.length r_emrakul.extra_turns : int)
+        ~beacon_repeatable:(Option.value_map r_beacon ~default:false ~f:(fun h -> h.repeatable_or_loop) : bool)
+        ~override_gc:(r_override.game_changers : string list)
+        ~override_min:(Bracket.Tier.short_label r_override.minimum_bracket)
+        ~no_catalog_est:(Bracket.Tier.short_label r_no_catalog_staples.estimated_bracket)
+        ~flare_not_free_inter:(Bracket.is_free_interaction "Flare of Cultivation" : bool)
+        ~nether_void_not_mld:(Bracket.is_mass_land_denial "Nether Void" : bool)];
+  [%expect {|
+    ("bracket edge cases"
+      (empty_est          B1)
+      (zero_qty_mld       0)
+      (panoptic_alone_min B3)
+      (panoptic_alone_et  0)
+      (panoptic_alone_cmdrs ("Urza, Chief Artificer"))
+      (panoptic_loop_min      B4)
+      (panoptic_loop_chaining true)
+      (single_et_min          B2)
+      (three_et_min           B4)
+      (emrakul_et             0)
+      (beacon_repeatable      true)
+      (override_gc ("Custom Staple"))
+      (override_min         B3)
+      (no_catalog_est       B4)
+      (flare_not_free_inter false)
+      (nether_void_not_mld  false))
+    |}]
+;;

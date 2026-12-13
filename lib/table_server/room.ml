@@ -520,6 +520,7 @@ module Manager = struct
     ; max_rooms : int
     ; snapshot_interval : int
     ; debounce_snapshot_delay : Time_ns.Span.t
+    ; bracket_catalog : Quadrille_core.Catalog.t option
     }
 
   let default_max_rooms = default_max_rooms
@@ -549,6 +550,12 @@ module Manager = struct
         ; source_label = p.source_label
         })
     in
+    let bracket_catalog =
+      let path = "catalogs/edh_staples.sexp" in
+      match Sys_unix.file_exists path with
+      | `Yes -> Quadrille_core.Catalog.load_sexp_file path |> Or_error.ok
+      | `No | `Unknown -> None
+    in
     { rooms_dir
     ; scryfall
     ; sparky_config
@@ -562,7 +569,74 @@ module Manager = struct
     ; max_rooms = Int.max 1 max_rooms
     ; snapshot_interval = Int.max 1 snapshot_interval
     ; debounce_snapshot_delay
+    ; bracket_catalog
     }
+  ;;
+
+  let evaluate_imported_deck_bracket t ~commanders ~mainboard =
+    let to_input ~is_commander (c : Card_ref.t) =
+      let has_resolved_data =
+        (not (String.is_empty (String.strip c.type_line)))
+        || (not (String.is_empty (String.strip c.oracle_text)))
+        || (not (String.is_empty (String.strip c.mana_cost)))
+        || c.cmc > 0
+        || c.is_land
+      in
+      let metadata =
+        if not has_resolved_data
+        then None
+        else (
+          let front_mana_cost =
+            Quadrille_core.Card_metadata.front_face_name c.mana_cost
+          in
+          let mana_cost =
+            Quadrille_core.Mana.Cost.of_string front_mana_cost
+            |> Result.ok
+            |> Option.value ~default:Quadrille_core.Mana.Cost.zero
+          in
+          let front_type_line =
+            Quadrille_core.Card_metadata.front_face_name c.type_line
+          in
+          let type_line = Quadrille_core.Card_metadata.Type_line.parse front_type_line in
+          let card_types =
+            if not (List.is_empty type_line.card_types)
+            then type_line.card_types
+            else if c.is_land
+            then [ Quadrille_core.Card_metadata.Card_type.Land ]
+            else [ Quadrille_core.Card_metadata.Card_type.Creature ]
+          in
+          Some
+            (Quadrille_core.Card_metadata.make
+               ~name:c.name
+               ~mana_cost
+               ~cmc:c.cmc
+               ~supertypes:type_line.supertypes
+               ~card_types
+               ~subtypes:type_line.subtypes
+               ~oracle_text:c.oracle_text
+               ()))
+      in
+      Quadrille_core.Bracket.Card_input.make
+        ~name:c.name
+        ~is_commander
+        ~oracle_text:c.oracle_text
+        ?metadata
+        ()
+    in
+    let deck_name =
+      match commanders with
+      | (first : Card_ref.t) :: _ -> first.name
+      | [] -> "Imported Deck"
+    in
+    let inputs =
+      List.map commanders ~f:(to_input ~is_commander:true)
+      @ List.map mainboard ~f:(to_input ~is_commander:false)
+    in
+    Quadrille_core.Bracket.evaluate_cards
+      ~deck_name
+      ?catalog:t.bracket_catalog
+      inputs
+    |> Protocol.Deck_bracket_summary.of_report
   ;;
 
   let preset_summaries t = t.preset_summaries
@@ -1700,11 +1774,14 @@ module Manager = struct
                                   room.rules_lobby_decks.(actor) <- None;
                                   room.rules_lobby_deck_errors.(actor) <- Some err);
                                broadcast_rules_state room);
+                             let bracket =
+                               Some (evaluate_imported_deck_bracket t ~commanders ~mainboard)
+                             in
                              ignore
                                (send_msg_bounded
                                   writer
                                   (Protocol.Server_msg.Import_result
-                                     { seq; imported_cards = total; warnings }))
+                                     { seq; imported_cards = total; warnings; bracket }))
                            | Error err ->
                              ignore
                                (send_msg_bounded
@@ -2288,11 +2365,22 @@ module Manager = struct
                                  with
                                  | Ok () ->
                                    broadcast_rules_state room;
+                                   let bracket =
+                                     Some
+                                       (evaluate_imported_deck_bracket
+                                          t
+                                          ~commanders
+                                          ~mainboard)
+                                   in
                                    ignore
                                      (send_msg_bounded
                                         writer
                                         (Protocol.Server_msg.Import_result
-                                           { seq; imported_cards = total; warnings = [] }))
+                                           { seq
+                                           ; imported_cards = total
+                                           ; warnings = []
+                                           ; bracket
+                                           }))
                                  | Error err -> send_err (Error.to_string_hum err)))))
                         else (
                           match%map Bot_decks.resolve_preset ~scryfall:t.scryfall preset with
@@ -2320,11 +2408,18 @@ module Manager = struct
                                with
                                | Ok () ->
                                  broadcast_rules_state room;
+                                 let bracket =
+                                   Some
+                                     (evaluate_imported_deck_bracket
+                                        t
+                                        ~commanders
+                                        ~mainboard)
+                                 in
                                  ignore
                                    (send_msg_bounded
                                       writer
                                       (Protocol.Server_msg.Import_result
-                                         { seq; imported_cards = total; warnings }))
+                                         { seq; imported_cards = total; warnings; bracket }))
                                | Error err -> send_err (Error.to_string_hum err)))))))
             | Ok (Protocol.Client_msg.Fill_bots_and_start_rules { seq; engine }) ->
               (match !joined with
