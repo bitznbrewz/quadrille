@@ -15,6 +15,7 @@
   quadrille_core
   quadrille_pod
   quadrille_protocol
+  quadrille_refine
   quadrille_rules
   quadrille_table
   uri

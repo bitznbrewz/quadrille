@@ -11,6 +11,7 @@ let () =
        [ "pod", Pod_cli.command
        ; "goldfish", Goldfish_cli.command
        ; "bracket", Bracket_cli.command
+       ; "refine", Refine_cli.command
        ; "table", Table_cli.command
        ])
 ;;

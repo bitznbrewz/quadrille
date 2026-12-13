@@ -80,19 +80,44 @@ module Running_server = struct
   ;;
 end
 
+let where_to_listen ~bind_host ~port =
+  let bind_addr =
+    match String.strip bind_host |> String.lowercase with
+    | "" | "127.0.0.1" | "localhost" -> Tcp.Bind_to_address.Localhost
+    | "0.0.0.0" | "*" | "::" -> Tcp.Bind_to_address.All_addresses
+    | addr -> Tcp.Bind_to_address.Address (Unix.Inet_addr.of_string addr)
+  in
+  let bind_port =
+    if port = 0
+    then Tcp.Bind_to_port.On_port_chosen_by_os
+    else Tcp.Bind_to_port.On_port port
+  in
+  Tcp.Where_to_listen.bind_to bind_addr bind_port
+;;
+
 let start_single_match_server
       ~game_id
       ~seed
+      ?(bind_host = "127.0.0.1")
       ?(rpc_port = 0)
       ?(json_port = 0)
       ?(expected_remote_seats = 4)
+      ?(allowed_remote_seats = Seat.all)
       ?(max_turns = 25)
       ?(enable_talk = true)
+      ?(engine = Match_runner.Engine_kind.Core_engine)
+      ?(decision_timeout = Time_ns.Span.of_sec 45.0)
       ?(rules_index = Rules_lookup.default ())
       ~decks
       ?(fallback_agents = [])
       ()
   =
+  let allowed_seats =
+    List.dedup_and_sort allowed_remote_seats ~compare:Seat.compare
+  in
+  let expected_remote_seats =
+    Int.clamp_exn expected_remote_seats ~min:0 ~max:(List.length allowed_seats)
+  in
   let claimed_seats : (Seat.t, remote_seat_slot * Seat_agent.t) Hashtbl.t =
     Seat.Table.create ()
   in
@@ -103,25 +128,33 @@ let start_single_match_server
     then Ivar.fill_exn ready_to_start ()
   in
   let claim_seat ~preferred_seat ~agent_name =
-    let target =
-      match preferred_seat with
-      | Some s when not (Hashtbl.mem claimed_seats s) -> Some s
-      | _ -> List.find Seat.all ~f:(fun s -> not (Hashtbl.mem claimed_seats s))
-    in
-    match target with
-    | None -> Error "All 4 seats are already claimed"
-    | Some seat ->
-      let reader, writer = Pipe.create () in
-      let slot =
-        { writer
-        ; pending_decisions = Ids.Decision_id.Table.create ()
-        ; pending_speeches = Ids.Talk_window_id.Table.create ()
-        }
+    if Ivar.is_full ready_to_start
+    then Error "Match has already started; no additional remote seats accepted"
+    else (
+      let target =
+        match preferred_seat with
+        | Some s when not (List.mem allowed_seats s ~equal:Seat.equal) ->
+          Error (sprintf "Seat %s is not allowed for remote agents" (Seat.to_string s))
+        | Some s when not (Hashtbl.mem claimed_seats s) -> Ok s
+        | _ ->
+          (match List.find allowed_seats ~f:(fun s -> not (Hashtbl.mem claimed_seats s)) with
+           | Some s -> Ok s
+           | None -> Error "All allowed remote seats are already claimed")
       in
-      let agent = remote_slot_to_seat_agent ~agent_name slot in
-      Hashtbl.set claimed_seats ~key:seat ~data:(slot, agent);
-      maybe_trigger_start ();
-      Ok (seat, reader)
+      match target with
+      | Error e -> Error e
+      | Ok seat ->
+        let reader, writer = Pipe.create () in
+        let slot =
+          { writer
+          ; pending_decisions = Ids.Decision_id.Table.create ()
+          ; pending_speeches = Ids.Talk_window_id.Table.create ()
+          }
+        in
+        let agent = remote_slot_to_seat_agent ~agent_name slot in
+        Hashtbl.set claimed_seats ~key:seat ~data:(slot, agent);
+        maybe_trigger_start ();
+        Ok (seat, reader))
   in
   let handle_action seat decision_id action =
     match Hashtbl.find claimed_seats seat with
@@ -150,11 +183,14 @@ let start_single_match_server
         [ Rpc.Pipe_rpc.implement
             Rpc_protocol.join_seat_rpc
             (fun conn_seat_ref (preferred_seat, agent_name) ->
-              match claim_seat ~preferred_seat ~agent_name with
-              | Error e -> return (Error e)
-              | Ok (seat, reader) ->
-                conn_seat_ref := Some seat;
-                return (Ok reader))
+              if Option.is_some !conn_seat_ref
+              then return (Error "Connection has already joined a seat")
+              else (
+                match claim_seat ~preferred_seat ~agent_name with
+                | Error e -> return (Error e)
+                | Ok (seat, reader) ->
+                  conn_seat_ref := Some seat;
+                  return (Ok reader)))
         ; Rpc.Rpc.implement
             Rpc_protocol.submit_action_rpc
             (fun conn_seat_ref (seat, decision_id, action) ->
@@ -192,7 +228,7 @@ let start_single_match_server
     Rpc.Connection.serve
       ~implementations
       ~initial_connection_state:(fun _addr _conn -> ref None)
-      ~where_to_listen:(Tcp.Where_to_listen.of_port rpc_port)
+      ~where_to_listen:(where_to_listen ~bind_host ~port:rpc_port)
       ()
   in
   let json_error_line e =
@@ -202,7 +238,7 @@ let start_single_match_server
   let%bind json_server =
     Tcp.Server.create
       ~on_handler_error:`Ignore
-      (Tcp.Where_to_listen.of_port json_port)
+      (where_to_listen ~bind_host ~port:json_port)
       (fun _addr reader writer ->
         let my_seat : Seat.t option ref = ref None in
         let rec read_loop () =
@@ -226,7 +262,12 @@ let start_single_match_server
                 Writer.write_line writer (json_error_line e);
                 read_loop ()
               | Ok (Register_seat { preferred_seat; agent_name }) ->
-                (match claim_seat ~preferred_seat ~agent_name with
+                if Option.is_some !my_seat
+                then (
+                  Writer.write_line writer (json_error_line "Connection has already joined a seat");
+                  read_loop ())
+                else (
+                  match claim_seat ~preferred_seat ~agent_name with
                  | Error e ->
                    Writer.write_line writer (json_error_line e);
                    read_loop ()
@@ -307,12 +348,13 @@ let start_single_match_server
           in
           seat, agent)
     in
-    Match_runner.run_game
+    Match_runner.run_game_with_engine
+      ~engine
       ~game_id
       ~seed
       ~max_turns
       ~enable_talk
-      ~decision_timeout:(Time_ns.Span.of_sec 45.0)
+      ~decision_timeout
       ~decks
       ~agents
       ()

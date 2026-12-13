@@ -1,0 +1,18 @@
+(library
+ (name quadrille_refine)
+ (public_name quadrille.refine)
+ (libraries
+  async
+  core
+  core_unix
+  core_unix.signal_unix
+  core_unix.sys_unix
+  ppx_yojson_conv_lib
+  quadrille_core
+  quadrille_goldfish
+  quadrille_pod
+  quadrille_protocol
+  quadrille_rules
+  yojson)
+ (preprocess
+  (pps ppx_jane ppx_yojson_conv)))

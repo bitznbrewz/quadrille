@@ -21,11 +21,15 @@ end
 val start_single_match_server
   :  game_id:Ids.Game_id.t
   -> seed:int
+  -> ?bind_host:string
   -> ?rpc_port:int
   -> ?json_port:int
   -> ?expected_remote_seats:int
+  -> ?allowed_remote_seats:Seat.t list
   -> ?max_turns:int
   -> ?enable_talk:bool
+  -> ?engine:Match_runner.Engine_kind.t
+  -> ?decision_timeout:Time_ns.Span.t
   -> ?rules_index:Rules_lookup.t
   -> decks:(Seat.t * Deck.t) list
   -> ?fallback_agents:(Seat.t * Seat_agent.t) list

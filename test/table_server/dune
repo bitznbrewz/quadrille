@@ -1,6 +1,9 @@
 (library
  (name quadrille_table_server_test)
- (inline_tests)
+ (inline_tests
+  (deps
+   ../../catalogs/edh_staples.sexp
+   ../../decks/prosper_rakdos_treasure.txt))
  (libraries
   async
   async_websocket
@@ -10,8 +13,10 @@
   core
   core_unix
   core_unix.filename_unix
+  core_unix.sys_unix
   expect_test_helpers_core
   quadrille_protocol
+  quadrille_refine
   quadrille_rules
   quadrille_table
   quadrille_table_server

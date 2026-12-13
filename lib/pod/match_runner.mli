@@ -38,8 +38,18 @@ module Batch_summary : sig
   val to_pretty_string : t -> string
 end
 
-(** Functor over any [Engine_intf.S] (e.g. built-in [Core_engine] test double,
-    a future OCaml CR kernel, or a Forge/XMage sidecar adapter). *)
+module Engine_kind : sig
+  type t =
+    | Core_engine
+    | Cr_engine
+  [@@deriving sexp, compare, equal, enumerate, yojson]
+
+  val to_string : t -> string
+  val of_string_opt : string -> t option
+end
+
+(** Functor over any [Engine_intf.S] (e.g. [Cr_engine] Comprehensive Rules kernel
+    or the lightweight [Core_engine] test double). *)
 module Make (_ : Engine_intf.S) : sig
   val run_game
     :  game_id:Ids.Game_id.t
@@ -68,5 +78,39 @@ module Make (_ : Engine_intf.S) : sig
     -> unit
     -> (Batch_summary.t * Match_result.t list, string) Result.t Deferred.t
 end
+
+(** Comprehensive Rules kernel runner ([Make (Cr_engine)]). *)
+module Cr : module type of Make (Cr_engine)
+
+(** Dispatch [run_game] to either [Cr_engine] or [Core_engine]. *)
+val run_game_with_engine
+  :  engine:Engine_kind.t
+  -> game_id:Ids.Game_id.t
+  -> seed:int
+  -> ?max_turns:int
+  -> ?enable_talk:bool
+  -> ?decision_timeout:Time_ns.Span.t
+  -> ?max_retries:int
+  -> ?live_log:bool
+  -> decks:(Seat.t * Deck.t) list
+  -> agents:(Seat.t * Seat_agent.t) list
+  -> unit
+  -> (Match_result.t, string) Result.t Deferred.t
+
+(** Dispatch [run_batch] to either [Cr_engine] or [Core_engine]. *)
+val run_batch_with_engine
+  :  engine:Engine_kind.t
+  -> num_games:int
+  -> ?base_seed:int
+  -> ?max_concurrency:int
+  -> ?max_turns:int
+  -> ?enable_talk:bool
+  -> ?rotate_seats:bool
+  -> ?decision_timeout:Time_ns.Span.t
+  -> ?live_log:bool
+  -> decks:(Seat.t * Deck.t) list
+  -> make_agents:(unit -> (Seat.t * Seat_agent.t) list)
+  -> unit
+  -> (Batch_summary.t * Match_result.t list, string) Result.t Deferred.t
 
 include module type of Make (Core_engine)

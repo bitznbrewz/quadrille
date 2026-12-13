@@ -49,6 +49,7 @@ import {
 } from './components/Modals';
 import { OpponentFocusDrawer } from './components/OpponentFocusDrawer';
 import { PlayerArea } from './components/PlayerArea';
+import { RefineWorkbenchModal } from './components/RefineWorkbenchModal';
 import {
   ExternalPlaysBar,
   GameOverBanner,
@@ -247,6 +248,7 @@ export const App: React.FC = () => {
   const [addingBot, setAddingBot] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; target: ContextMenuTarget } | null>(null);
   const [showDeckImport, setShowDeckImport] = useState(false);
+  const [showRefineWorkbench, setShowRefineWorkbench] = useState(false);
   const [importStatus, setImportStatus] = useState<{
     loading: boolean;
     importedCards?: number;
@@ -906,6 +908,12 @@ export const App: React.FC = () => {
       ) {
         return;
       }
+      if (showRefineWorkbench) {
+        if (e.key === 'Escape') {
+          setShowRefineWorkbench(false);
+        }
+        return;
+      }
       if (e.key === '?' || (e.shiftKey && e.key === '/')) {
         e.preventDefault();
         setShowCheatSheet((v) => !v);
@@ -1030,6 +1038,7 @@ export const App: React.FC = () => {
     sendRulesAction,
     sendCommand,
     showToast,
+    showRefineWorkbench,
   ]);
 
   const handleImportDeck = useCallback(
@@ -1340,9 +1349,17 @@ export const App: React.FC = () => {
         {mySeat !== null && !isRulesLocked && (
           <div className="topbar-group">
             {!ui.stressMode && (
-              <button className="primary" onClick={() => setShowDeckImport(true)}>
-                Import Deck
-              </button>
+              <>
+                <button className="primary" onClick={() => setShowDeckImport(true)}>
+                  Import Deck
+                </button>
+                <button
+                  onClick={() => setShowRefineWorkbench(true)}
+                  title="Multi-stage deck refinement, Monte Carlo goldfish, Fourtop pod & bracket targeting"
+                >
+                  Refine Deck
+                </button>
+              </>
             )}
             {myDeckBracket && !ui.stressMode && (
               <button
@@ -1733,6 +1750,19 @@ export const App: React.FC = () => {
           onClose={() => setShowDeckImport(false)}
           onImport={handleImportDeck}
           importStatus={importStatus}
+        />
+      )}
+
+      {showRefineWorkbench && (
+        <RefineWorkbenchModal
+          onClose={() => setShowRefineWorkbench(false)}
+          presets={botPresets}
+          sparkyDefaultHost={sparkyDefaultHost}
+          onLoadDeckIntoSeat={
+            mySeat !== null && !isRulesLocked
+              ? (deckText) => handleImportDeck(deckText, true)
+              : undefined
+          }
         />
       )}
 

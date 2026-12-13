@@ -11,6 +11,7 @@
   quadrille_goldfish
   quadrille_pod
   quadrille_protocol
+  quadrille_refine
   quadrille_rules
   quadrille_table_server)
  (preprocess

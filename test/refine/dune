@@ -1,0 +1,23 @@
+(library
+ (name quadrille_refine_test)
+ (inline_tests
+  (deps
+   ../../catalogs/edh_staples.sexp
+   ../../decks/prosper_rakdos_treasure.txt
+   ../../decks/aesi_simic_ramp.txt
+   ../../data/playgroup_pod.json))
+ (libraries
+  async
+  core
+  core_unix
+  core_unix.sys_unix
+  expect_test_helpers_core
+  quadrille_core
+  quadrille_goldfish
+  quadrille_pod
+  quadrille_protocol
+  quadrille_refine
+  quadrille_rules
+  yojson)
+ (preprocess
+  (pps ppx_jane)))

@@ -1,0 +1,1289 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { BotPresetDeck } from '../protocol';
+
+type BracketTierTag =
+  | ['Bracket_1']
+  | ['Bracket_2']
+  | ['Bracket_3']
+  | ['Bracket_4']
+  | ['Bracket_5'];
+
+type StageStatusTag =
+  | ['Not_run']
+  | ['Passed']
+  | ['Needs_refinement']
+  | ['Warning'];
+
+type EngineKindTag = ['Cr_engine'] | ['Core_engine'];
+
+interface DslCoverage {
+  total_cards: number;
+  unique_cards: number;
+  full_cards: number;
+  partial_cards: number;
+  fallback_cards: number;
+  unique_full: number;
+  unique_partial: number;
+  unique_fallback: number;
+  coverage_ratio: number;
+  fallback_names: string[];
+}
+
+interface BracketMetrics {
+  total_cards: number;
+  lands: number;
+  tapped_lands: number;
+  tapped_land_ratio: number;
+  avg_nonland_cmc: number;
+  ramp_count: number;
+  fast_mana_count: number;
+  card_draw_count: number;
+  tutor_count: number;
+  interaction_count: number;
+}
+
+interface BracketReport {
+  deck_name: string;
+  commanders: string[];
+  minimum_bracket: BracketTierTag;
+  estimated_bracket: BracketTierTag;
+  power_score: number;
+  game_changers: string[];
+  mass_land_denial: string[];
+  extra_turn_chaining: boolean;
+  metrics: BracketMetrics;
+  downgrade_suggestions: string[];
+}
+
+interface CatalogAuditReport {
+  coverage_rate: number;
+  missing_cards: string[];
+}
+
+interface Stage0Report {
+  target_bracket: BracketTierTag;
+  bracket: BracketReport;
+  catalog_audit: CatalogAuditReport;
+  dsl_coverage: DslCoverage;
+  legality_issues: string[];
+  status: StageStatusTag;
+  diagnostics: string[];
+}
+
+interface Stage1Report {
+  num_games: number;
+  turn_limit: number;
+  strategy: string;
+  bracket_with_velocity: BracketReport;
+  keep_opening_seven_rate: number;
+  avg_mulligans: number;
+  turn_3_lands_mean: number | null;
+  turn_5_lands_mean: number | null;
+  turn_3_mana_mean: number | null;
+  turn_5_mana_mean: number | null;
+  turn_5_hand_size_mean: number | null;
+  commander_cast_rate: number;
+  commander_cast_turn_mean: number | null;
+  fastest_combo_turn_median: number | null;
+  status: StageStatusTag;
+  diagnostics: string[];
+}
+
+interface Stage2Report {
+  engine: EngineKindTag;
+  benchmark_pod_label: string;
+  games_played: number;
+  decisive_games: number;
+  failed_games: number;
+  draws: number;
+  candidate_wins: number;
+  candidate_win_rate: number;
+  decisive_win_rate: number;
+  ci95_low: number;
+  ci95_high: number;
+  avg_turns: number;
+  wins_by_deck: [string, number][];
+  dsl_coverage: DslCoverage;
+  status: StageStatusTag;
+  diagnostics: string[];
+}
+
+interface CardPlayTelemetry {
+  card_name: string;
+  times_drawn: number;
+  times_cast: number;
+  times_stranded: number;
+}
+
+interface Stage3Report {
+  engine: EngineKindTag;
+  model: string;
+  pilot_mode: string;
+  benchmark_pod_label: string;
+  games_played: number;
+  failed_games: number;
+  draws: number;
+  candidate_wins: number;
+  candidate_win_rate: number;
+  avg_turns: number;
+  avg_utterances_per_game: number;
+  deals_agreed: number;
+  deals_honored: number;
+  deals_broken: number;
+  wins_by_deck: [string, number][];
+  dead_cards: CardPlayTelemetry[];
+  key_cards: CardPlayTelemetry[];
+  llm_critique: string | null;
+  sample_transcript_lines: string[];
+  status: StageStatusTag;
+  diagnostics: string[];
+}
+
+interface SwapDelta {
+  bracket_before: BracketTierTag;
+  bracket_after: BracketTierTag;
+  minimum_bracket_before: BracketTierTag;
+  minimum_bracket_after: BracketTierTag;
+  power_score_before: number;
+  power_score_after: number;
+  keep_rate_delta: number;
+  turn_3_mana_delta: number;
+  turn_5_mana_delta: number;
+  commander_turn_delta: number | null;
+  avg_cmc_delta: number;
+}
+
+interface SwapProposal {
+  id: string;
+  cut: string;
+  add: string;
+  category: string;
+  reason: string;
+  source: string;
+  delta: SwapDelta | null;
+  approved: boolean;
+}
+
+interface Revision {
+  version: number;
+  created_at_iso: string;
+  deck_name: string;
+  deck_text: string;
+  applied_swaps: SwapProposal[];
+  note: string;
+  stage_0: Stage0Report | null;
+  stage_1: Stage1Report | null;
+  stage_2: Stage2Report | null;
+  stage_3: Stage3Report | null;
+  llm_critique: string | null;
+  proposals: SwapProposal[];
+}
+
+interface RefineSession {
+  id: string;
+  deck_name: string;
+  target_bracket: BracketTierTag;
+  locked_cards: string[];
+  benchmark_pod_path: string | null;
+  engine: EngineKindTag;
+  current_version: number;
+  revisions: Revision[];
+}
+
+interface RefineWorkbenchModalProps {
+  onClose: () => void;
+  presets: BotPresetDeck[];
+  sparkyDefaultHost: string;
+  onLoadDeckIntoSeat?: (deckText: string) => void;
+}
+
+function tierToInt(tag: BracketTierTag): number {
+  switch (tag[0]) {
+    case 'Bracket_1':
+      return 1;
+    case 'Bracket_2':
+      return 2;
+    case 'Bracket_3':
+      return 3;
+    case 'Bracket_4':
+      return 4;
+    case 'Bracket_5':
+      return 5;
+  }
+}
+
+function tierLabel(tag: BracketTierTag): string {
+  return `B${tierToInt(tag)}`;
+}
+
+function statusLabel(tag: StageStatusTag): string {
+  switch (tag[0]) {
+    case 'Passed':
+      return 'Passed';
+    case 'Needs_refinement':
+      return 'Needs Tuning';
+    case 'Warning':
+      return 'Warning';
+    case 'Not_run':
+      return 'Not Run';
+  }
+}
+
+function statusClass(tag: StageStatusTag): string {
+  switch (tag[0]) {
+    case 'Passed':
+      return 'is-passed';
+    case 'Needs_refinement':
+      return 'is-needs';
+    case 'Warning':
+      return 'is-warn';
+    default:
+      return '';
+  }
+}
+
+function pct(x: number): string {
+  return `${(x * 100).toFixed(1)}%`;
+}
+
+function signedPct(x: number): string {
+  const v = x * 100;
+  return `${v >= 0 ? '+' : ''}${v.toFixed(1)}%`;
+}
+
+function signedNum(x: number): string {
+  return `${x >= 0 ? '+' : ''}${x.toFixed(2)}`;
+}
+
+export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = ({
+  onClose,
+  presets,
+  sparkyDefaultHost,
+  onLoadDeckIntoSeat,
+}) => {
+  const [sessions, setSessions] = useState<RefineSession[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [showNewForm, setShowNewForm] = useState(false);
+  const [busyLabel, setBusyLabel] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [infoMsg, setInfoMsg] = useState<string | null>(null);
+  const [sparkyInfo, setSparkyInfo] = useState({ host: sparkyDefaultHost, port: 8000, model: 'inkling-2-mini' });
+
+  // New session form
+  const [newSource, setNewSource] = useState<'preset' | 'paste'>(presets.length > 0 ? 'preset' : 'paste');
+  const [newPresetId, setNewPresetId] = useState(presets[0]?.id ?? '');
+  const [newDeckName, setNewDeckName] = useState('');
+  const [newDeckText, setNewDeckText] = useState('');
+  const [newTargetBracket, setNewTargetBracket] = useState<number>(3);
+  const [newEngine, setNewEngine] = useState<'cr' | 'core'>('cr');
+  const [newLockedText, setNewLockedText] = useState('');
+
+  // Stage run controls
+  const [stage1Games, setStage1Games] = useState(1000);
+  const [stage2Games, setStage2Games] = useState(24);
+  const [stage3Games, setStage3Games] = useState(2);
+  const [stage3UseSparky, setStage3UseSparky] = useState(true);
+
+  // Proposal selection + custom swap + lock input
+  const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
+  const [customCut, setCustomCut] = useState('');
+  const [customAdd, setCustomAdd] = useState('');
+  const [customReason, setCustomReason] = useState('');
+  const [lockInput, setLockInput] = useState('');
+  const [showTranscript, setShowTranscript] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.id === activeId) ?? null,
+    [sessions, activeId],
+  );
+
+  const activeRev: Revision | null = useMemo(() => {
+    if (!activeSession) return null;
+    return (
+      activeSession.revisions.find((r) => r.version === activeSession.current_version) ??
+      activeSession.revisions[activeSession.revisions.length - 1] ??
+      null
+    );
+  }, [activeSession]);
+
+  const upsertSession = useCallback((sess: RefineSession, select = false) => {
+    setSessions((prev) => {
+      const idx = prev.findIndex((s) => s.id === sess.id);
+      if (idx === -1) return [sess, ...prev];
+      const next = [...prev];
+      next[idx] = sess;
+      return next;
+    });
+    if (select) {
+      setActiveId(sess.id);
+    }
+  }, []);
+
+  async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+    const resp = await fetch(url, {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(init?.headers ?? {}),
+      },
+    });
+    const raw = await resp.text();
+    let parsed: Record<string, unknown> | null = null;
+    if (raw.trim()) {
+      try {
+        parsed = JSON.parse(raw) as Record<string, unknown>;
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!resp.ok) {
+      const errField =
+        parsed && typeof parsed.error === 'string'
+          ? parsed.error
+          : raw.trim().slice(0, 180) || `Request failed (${resp.status})`;
+      throw new Error(errField);
+    }
+    if (parsed === null) {
+      throw new Error(`Invalid JSON response from server (${resp.status})`);
+    }
+    return parsed as unknown as T;
+  }
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let cancelled = false;
+    (async () => {
+      try {
+        const data = await apiJson<{
+          sessions?: RefineSession[];
+          sparky_default_host?: string;
+          sparky_default_port?: number;
+          sparky_default_model?: string;
+        }>('/api/refine/sessions', { signal: controller.signal });
+        if (cancelled) return;
+        const list = data.sessions ?? [];
+        setSessions(list);
+        setSparkyInfo((prev) => ({
+          host: data.sparky_default_host ?? prev.host,
+          port: data.sparky_default_port ?? prev.port,
+          model: data.sparky_default_model ?? prev.model,
+        }));
+        if (list.length > 0) {
+          setActiveId((prev) => prev ?? list[0].id);
+          setShowNewForm(false);
+        } else {
+          setShowNewForm(true);
+        }
+      } catch (err) {
+        if (!cancelled && !(err instanceof DOMException && err.name === 'AbortError')) {
+          setErrorMsg(err instanceof Error ? err.message : String(err));
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, []);
+
+  // Sync preset selection when presets arrive asynchronously from /api/bot-presets
+  useEffect(() => {
+    if (presets.length === 0) {
+      setNewSource('paste');
+      return;
+    }
+    setNewPresetId((prev) =>
+      prev && presets.some((p) => p.id === prev) ? prev : presets[0].id,
+    );
+  }, [presets]);
+
+  const proposalIdsKey = useMemo(
+    () => (activeRev ? activeRev.proposals.map((p) => p.id).join('\0') : ''),
+    [activeRev],
+  );
+
+  // Reset selected proposal checkboxes when revision or proposal IDs change
+  useEffect(() => {
+    if (!activeRev) {
+      setSelectedIds({});
+      return;
+    }
+    const next: Record<string, boolean> = {};
+    for (const p of activeRev.proposals) {
+      next[p.id] = true;
+    }
+    setSelectedIds(next);
+  }, [activeSession?.id, activeRev?.version, proposalIdsKey]);
+
+  async function handleCreateSession() {
+    setErrorMsg(null);
+    setInfoMsg(null);
+    setBusyLabel('Creating session & running Stage 0 audit…');
+    try {
+      const locked_cards = newLockedText
+        .split(/[\n,]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const body: Record<string, unknown> = {
+        target_bracket: newTargetBracket,
+        engine: newEngine,
+        locked_cards,
+      };
+      if (newSource === 'preset') {
+        body.preset_id = newPresetId;
+      } else {
+        body.deck_text = newDeckText;
+        if (newDeckName.trim()) body.deck_name = newDeckName.trim();
+      }
+      const sess = await apiJson<RefineSession>('/api/refine/sessions', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      upsertSession(sess, true);
+      setShowNewForm(false);
+      setInfoMsg(`Created session ${sess.id} and completed Stage 0 static audit.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  }
+
+  async function handleDeleteSession(id: string) {
+    if (busyLabel !== null) return;
+    setErrorMsg(null);
+    setBusyLabel(`Deleting session ${id}…`);
+    try {
+      await apiJson(`/api/refine/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const remaining = sessions.filter((s) => s.id !== id);
+      setSessions(remaining);
+      if (activeId === id) {
+        setActiveId(remaining[0]?.id ?? null);
+        if (remaining.length === 0) setShowNewForm(true);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  }
+
+  async function handleUpdateConfig(patch: {
+    target_bracket?: number;
+    locked_cards?: string[];
+    engine?: 'cr' | 'core';
+  }) {
+    if (!activeSession || busyLabel !== null) return;
+    setErrorMsg(null);
+    setBusyLabel('Updating session configuration…');
+    try {
+      const updated = await apiJson<RefineSession>(
+        `/api/refine/sessions/${encodeURIComponent(activeSession.id)}/config`,
+        { method: 'POST', body: JSON.stringify(patch) },
+      );
+      upsertSession(updated);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  }
+
+  async function handleRunStage(stage: 0 | 1 | 2 | 3) {
+    if (!activeSession) return;
+    setErrorMsg(null);
+    setInfoMsg(null);
+    const labels: Record<number, string> = {
+      0: 'Running Stage 0 static & bracket audit…',
+      1: `Running Stage 1 goldfish Monte Carlo (${stage1Games} games)…`,
+      2: `Running Stage 2 Fourtop 4-player heuristic pod (${stage2Games} games on ${activeSession.engine[0] === 'Cr_engine' ? 'Cr_engine' : 'Core_engine'})…`,
+      3: `Running Stage 3 Fourtop 4-player ${stage3UseSparky ? `Sparky (${sparkyInfo.model})` : 'heuristic dry-run'} pod (${stage3Games} games)…`,
+    };
+    setBusyLabel(labels[stage]);
+    try {
+      const body: Record<string, unknown> = { stage };
+      if (stage === 1) body.num_games = stage1Games;
+      if (stage === 2) body.num_games = stage2Games;
+      if (stage === 3) {
+        body.num_games = stage3Games;
+        body.use_sparky = stage3UseSparky;
+      }
+      const updated = await apiJson<RefineSession>(
+        `/api/refine/sessions/${encodeURIComponent(activeSession.id)}/run`,
+        { method: 'POST', body: JSON.stringify(body) },
+      );
+      upsertSession(updated);
+      setInfoMsg(`Completed Stage ${stage}.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  }
+
+  async function handlePropose(withLlm: boolean) {
+    if (!activeSession) return;
+    setErrorMsg(null);
+    setInfoMsg(null);
+    setBusyLabel(
+      withLlm
+        ? `Generating programmatic swaps + querying Sparky Flare (${sparkyInfo.model})…`
+        : 'Generating catalog-grounded swap proposals & CRN goldfish deltas…',
+    );
+    try {
+      const resp = await apiJson<{ session: RefineSession; llm_warning: string | null }>(
+        `/api/refine/sessions/${encodeURIComponent(activeSession.id)}/propose`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ max_swaps: 5, evaluate_deltas: true, delta_games: 200, with_llm: withLlm }),
+        },
+      );
+      upsertSession(resp.session);
+      if (resp.llm_warning) {
+        setErrorMsg(`Sparky LLM critique unavailable (${resp.llm_warning}); showing programmatic proposals.`);
+      } else {
+        setInfoMsg('Generated grounded swap proposals with Common-Random-Numbers deltas.');
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  }
+
+  async function handleAddCustomSwap() {
+    if (!activeSession || !customCut.trim() || !customAdd.trim()) return;
+    setErrorMsg(null);
+    setBusyLabel('Validating & CRN-scoring custom swap…');
+    try {
+      const updated = await apiJson<RefineSession>(
+        `/api/refine/sessions/${encodeURIComponent(activeSession.id)}/proposals`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            cut: customCut.trim(),
+            add: customAdd.trim(),
+            reason: customReason.trim() || 'Human workbench swap',
+            source: 'human',
+            category: 'human',
+            evaluate_delta: true,
+          }),
+        },
+      );
+      upsertSession(updated);
+      setCustomCut('');
+      setCustomAdd('');
+      setCustomReason('');
+      setInfoMsg('Custom swap validated and added.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  }
+
+  async function handleApplySelected() {
+    if (!activeSession || !activeRev) return;
+    const ids = activeRev.proposals.filter((p) => selectedIds[p.id]).map((p) => p.id);
+    if (ids.length === 0) return;
+    setErrorMsg(null);
+    setInfoMsg(null);
+    setBusyLabel(`Applying ${ids.length} swap(s) & re-running Stage 0…`);
+    try {
+      const updated = await apiJson<RefineSession>(
+        `/api/refine/sessions/${encodeURIComponent(activeSession.id)}/apply`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ proposal_ids: ids }),
+        },
+      );
+      upsertSession(updated);
+      setInfoMsg(`Created revision v${updated.current_version} and updated Stage 0 audit.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  }
+
+  const checkedCount = activeRev
+    ? activeRev.proposals.filter((p) => selectedIds[p.id]).length
+    : 0;
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-box refine-modal-box" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <div>
+            <h2 style={{ margin: 0 }}>Deck Refinement Workbench</h2>
+            <div className="refine-subtitle">
+              Multi-stage bracket targeting · Goldfish Monte Carlo → Fourtop Cr_engine → Sparky Flare ({sparkyInfo.model})
+            </div>
+          </div>
+          <button onClick={onClose}>✕</button>
+        </div>
+
+        <div className="refine-layout">
+          {/* Left Session Sidebar */}
+          <aside className="refine-sidebar">
+            <button
+              className="primary"
+              style={{ width: '100%', marginBottom: 10 }}
+              disabled={busyLabel !== null}
+              onClick={() => {
+                setShowNewForm(true);
+                setErrorMsg(null);
+              }}
+            >
+              + New Refinement Session
+            </button>
+            <div className="refine-session-list">
+              {sessions.map((s) => (
+                <div
+                  key={s.id}
+                  className={`refine-session-item ${!showNewForm && s.id === activeId ? 'is-active' : ''}`}
+                  onClick={() => {
+                    if (busyLabel !== null) return;
+                    setActiveId(s.id);
+                    setShowNewForm(false);
+                    setErrorMsg(null);
+                  }}
+                >
+                  <div className="refine-session-title">
+                    <span>{s.deck_name}</span>
+                    <span className={`bracket-badge b${tierToInt(s.target_bracket)}`}>
+                      {tierLabel(s.target_bracket)}
+                    </span>
+                  </div>
+                  <div className="refine-session-meta">
+                    <span>v{s.current_version} · {s.engine[0] === 'Cr_engine' ? 'CR' : 'Core'}</span>
+                    <button
+                      type="button"
+                      className="refine-del-btn"
+                      title="Delete session"
+                      disabled={busyLabel !== null}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleDeleteSession(s.id);
+                      }}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+              ))}
+              {sessions.length === 0 && (
+                <div className="refine-empty-hint">No saved sessions yet. Create one to start hill-climbing.</div>
+              )}
+            </div>
+          </aside>
+
+          {/* Main Content */}
+          <main className="refine-main">
+            {busyLabel && <div className="refine-banner is-busy">{busyLabel}</div>}
+            {errorMsg && <div className="refine-banner is-error">{errorMsg}</div>}
+            {infoMsg && !errorMsg && <div className="refine-banner is-info">{infoMsg}</div>}
+
+            {showNewForm || !activeSession || !activeRev ? (
+              <div className="refine-new-form">
+                <h3>Start a New Refinement Session</h3>
+                <div className="refine-form-row">
+                  <label>
+                    <input
+                      type="radio"
+                      checked={newSource === 'preset'}
+                      onChange={() => setNewSource('preset')}
+                      disabled={presets.length === 0}
+                    />{' '}
+                    Playgroup / Repo Preset
+                  </label>
+                  <label>
+                    <input
+                      type="radio"
+                      checked={newSource === 'paste'}
+                      onChange={() => setNewSource('paste')}
+                    />{' '}
+                    Paste Decklist
+                  </label>
+                </div>
+
+                {newSource === 'preset' ? (
+                  <div className="form-field">
+                    <label>Preset Deck</label>
+                    <select value={newPresetId} onChange={(e) => setNewPresetId(e.target.value)}>
+                      {presets.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} — {p.commander} ({p.source_label})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ) : (
+                  <>
+                    <div className="form-field">
+                      <label>Deck Name (optional)</label>
+                      <input
+                        type="text"
+                        value={newDeckName}
+                        onChange={(e) => setNewDeckName(e.target.value)}
+                        placeholder="e.g., Prosper Bracket 2 Tune"
+                      />
+                    </div>
+                    <div className="form-field">
+                      <label>Decklist (Moxfield / Plain Text)</label>
+                      <textarea
+                        rows={8}
+                        value={newDeckText}
+                        onChange={(e) => setNewDeckText(e.target.value)}
+                        placeholder={'Commander:\n1 Prosper, Tome-Bound\n\nDeck:\n1 Sol Ring\n...'}
+                      />
+                    </div>
+                  </>
+                )}
+
+                <div className="refine-form-grid">
+                  <div className="form-field">
+                    <label>Target Commander Bracket</label>
+                    <select
+                      value={newTargetBracket}
+                      onChange={(e) => setNewTargetBracket(Number(e.target.value))}
+                    >
+                      <option value={1}>Bracket 1 — Exhibition (~9+ turns, 0 GC)</option>
+                      <option value={2}>Bracket 2 — Core (~8+ turns, 0 GC)</option>
+                      <option value={3}>Bracket 3 — Upgraded (~6+ turns, ≤3 GC)</option>
+                      <option value={4}>Bracket 4 — Optimized (~4+ turns, unlimited GC)</option>
+                      <option value={5}>Bracket 5 — cEDH</option>
+                    </select>
+                  </div>
+                  <div className="form-field">
+                    <label>Fourtop Pod Engine</label>
+                    <select
+                      value={newEngine}
+                      onChange={(e) => setNewEngine(e.target.value as 'cr' | 'core')}
+                    >
+                      <option value="cr">Cr_engine (Full Comprehensive Rules)</option>
+                      <option value="core">Core_engine (Fast Lightweight Double)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="form-field">
+                  <label>Locked / Core Theme Cards (comma or newline separated — optimizer will never cut these)</label>
+                  <input
+                    type="text"
+                    value={newLockedText}
+                    onChange={(e) => setNewLockedText(e.target.value)}
+                    placeholder="e.g., Marionette Master, Revel in Riches"
+                  />
+                </div>
+
+                <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+                  <button
+                    className="primary"
+                    disabled={
+                      busyLabel !== null ||
+                      (newSource === 'paste' && !newDeckText.trim()) ||
+                      (newSource === 'preset' && !newPresetId)
+                    }
+                    onClick={() => void handleCreateSession()}
+                  >
+                    Create Session & Run Stage 0
+                  </button>
+                  {activeSession && (
+                    <button onClick={() => setShowNewForm(false)}>Cancel</button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <>
+                {/* Active Session Header */}
+                <div className="refine-session-header">
+                  <div>
+                    <h3 style={{ margin: 0 }}>
+                      {activeSession.deck_name}{' '}
+                      <span className="refine-version-pill">v{activeRev.version}</span>
+                    </h3>
+                    <div className="refine-header-controls">
+                      <label>
+                        Target:{' '}
+                        <select
+                          value={tierToInt(activeSession.target_bracket)}
+                          disabled={busyLabel !== null}
+                          onChange={(e) =>
+                            void handleUpdateConfig({ target_bracket: Number(e.target.value) })
+                          }
+                        >
+                          <option value={1}>B1 Exhibition</option>
+                          <option value={2}>B2 Core</option>
+                          <option value={3}>B3 Upgraded</option>
+                          <option value={4}>B4 Optimized</option>
+                          <option value={5}>B5 cEDH</option>
+                        </select>
+                      </label>
+                      <label>
+                        Engine:{' '}
+                        <select
+                          value={activeSession.engine[0] === 'Cr_engine' ? 'cr' : 'core'}
+                          disabled={busyLabel !== null}
+                          onChange={(e) =>
+                            void handleUpdateConfig({ engine: e.target.value as 'cr' | 'core' })
+                          }
+                        >
+                          <option value="cr">Cr_engine</option>
+                          <option value="core">Core_engine</option>
+                        </select>
+                      </label>
+                    </div>
+                  </div>
+                  <div className="refine-header-actions">
+                    <button
+                      onClick={async () => {
+                        if (!navigator.clipboard?.writeText) {
+                          setErrorMsg('Clipboard API unavailable in this browser context.');
+                          return;
+                        }
+                        try {
+                          await navigator.clipboard.writeText(activeRev.deck_text);
+                          setInfoMsg(`Copied v${activeRev.version} decklist to clipboard.`);
+                        } catch {
+                          setErrorMsg('Failed to copy decklist to clipboard.');
+                        }
+                      }}
+                    >
+                      Copy List
+                    </button>
+                    {onLoadDeckIntoSeat && (
+                      <button
+                        className="primary"
+                        onClick={() => {
+                          onLoadDeckIntoSeat(activeRev.deck_text);
+                          onClose();
+                        }}
+                      >
+                        Load v{activeRev.version} Into Seat
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Locked Cards Bar */}
+                <div className="refine-locked-bar">
+                  <span className="refine-locked-label">Locked Cards:</span>
+                  {activeSession.locked_cards.map((card) => (
+                    <span key={card} className="refine-lock-chip">
+                      🔒 {card}
+                      <button
+                        type="button"
+                        disabled={busyLabel !== null}
+                        onClick={() =>
+                          void handleUpdateConfig({
+                            locked_cards: activeSession.locked_cards.filter((c) => c !== card),
+                          })
+                        }
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                  <form
+                    style={{ display: 'inline-flex', gap: 4 }}
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (busyLabel !== null) return;
+                      const v = lockInput.trim();
+                      if (!v) return;
+                      void handleUpdateConfig({
+                        locked_cards: [...activeSession.locked_cards, v],
+                      });
+                      setLockInput('');
+                    }}
+                  >
+                    <input
+                      type="text"
+                      className="refine-lock-input"
+                      disabled={busyLabel !== null}
+                      value={lockInput}
+                      onChange={(e) => setLockInput(e.target.value)}
+                      placeholder="+ Lock card…"
+                    />
+                  </form>
+                </div>
+
+                {/* 4-Stage Funnel Grid */}
+                <div className="refine-stage-grid">
+                  {/* Stage 0 */}
+                  <section className="refine-stage-card">
+                    <div className="refine-stage-top">
+                      <strong>Stage 0 · Static & Bracket</strong>
+                      {activeRev.stage_0 && (
+                        <span className={`refine-status-pill ${statusClass(activeRev.stage_0.status)}`}>
+                          {statusLabel(activeRev.stage_0.status)}
+                        </span>
+                      )}
+                    </div>
+                    {activeRev.stage_0 ? (
+                      <div className="refine-stage-metrics">
+                        <div>
+                          Est:{' '}
+                          <span className={`bracket-badge b${tierToInt(activeRev.stage_0.bracket.estimated_bracket)}`}>
+                            {tierLabel(activeRev.stage_0.bracket.estimated_bracket)}
+                          </span>{' '}
+                          · Floor <strong>{tierLabel(activeRev.stage_0.bracket.minimum_bracket)}</strong> · Score{' '}
+                          <strong>{activeRev.stage_0.bracket.power_score.toFixed(1)}</strong>
+                        </div>
+                        <div>
+                          Lands {activeRev.stage_0.bracket.metrics.lands} · Ramp{' '}
+                          {activeRev.stage_0.bracket.metrics.ramp_count} · Draw{' '}
+                          {activeRev.stage_0.bracket.metrics.card_draw_count} · Int{' '}
+                          {activeRev.stage_0.bracket.metrics.interaction_count} · CMC{' '}
+                          {activeRev.stage_0.bracket.metrics.avg_nonland_cmc.toFixed(2)}
+                        </div>
+                        <div>
+                          Catalog: <strong>{pct(activeRev.stage_0.catalog_audit.coverage_rate)}</strong> · CR-DSL:{' '}
+                          <strong>
+                            {activeRev.stage_0.dsl_coverage.unique_full}/
+                            {activeRev.stage_0.dsl_coverage.unique_cards}
+                          </strong>{' '}
+                          full ({activeRev.stage_0.dsl_coverage.unique_fallback} fallback)
+                        </div>
+                        {activeRev.stage_0.diagnostics.length > 0 && (
+                          <ul className="refine-diag-list">
+                            {activeRev.stage_0.diagnostics.slice(0, 3).map((d, i) => (
+                              <li key={i}>{d}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="refine-empty-hint">Not run yet.</div>
+                    )}
+                    <div className="refine-stage-actions">
+                      <button disabled={busyLabel !== null} onClick={() => void handleRunStage(0)}>
+                        Run Stage 0
+                      </button>
+                    </div>
+                  </section>
+
+                  {/* Stage 1 */}
+                  <section className="refine-stage-card">
+                    <div className="refine-stage-top">
+                      <strong>Stage 1 · Goldfish Monte Carlo</strong>
+                      {activeRev.stage_1 && (
+                        <span className={`refine-status-pill ${statusClass(activeRev.stage_1.status)}`}>
+                          {statusLabel(activeRev.stage_1.status)}
+                        </span>
+                      )}
+                    </div>
+                    {activeRev.stage_1 ? (
+                      <div className="refine-stage-metrics">
+                        <div>
+                          Keep-7: <strong>{pct(activeRev.stage_1.keep_opening_seven_rate)}</strong> · Avg Mull:{' '}
+                          <strong>{activeRev.stage_1.avg_mulligans.toFixed(2)}</strong>
+                        </div>
+                        <div>
+                          T3 Mana: <strong>{(activeRev.stage_1.turn_3_mana_mean ?? 0).toFixed(2)}</strong> · T5 Mana:{' '}
+                          <strong>{(activeRev.stage_1.turn_5_mana_mean ?? 0).toFixed(2)}</strong>
+                        </div>
+                        <div>
+                          Cmdr Cast: <strong>{pct(activeRev.stage_1.commander_cast_rate)}</strong> (T
+                          {activeRev.stage_1.commander_cast_turn_mean?.toFixed(2) ?? '?'}) · Est{' '}
+                          <strong>{tierLabel(activeRev.stage_1.bracket_with_velocity.estimated_bracket)}</strong>
+                        </div>
+                        {activeRev.stage_1.diagnostics.length > 0 && (
+                          <ul className="refine-diag-list">
+                            {activeRev.stage_1.diagnostics.slice(0, 3).map((d, i) => (
+                              <li key={i}>{d}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="refine-empty-hint">Run solitaire Monte Carlo to check curve & velocity.</div>
+                    )}
+                    <div className="refine-stage-actions">
+                      <select
+                        value={stage1Games}
+                        onChange={(e) => setStage1Games(Number(e.target.value))}
+                        disabled={busyLabel !== null}
+                      >
+                        <option value={500}>500 games</option>
+                        <option value={1000}>1,000 games</option>
+                        <option value={2000}>2,000 games</option>
+                      </select>
+                      <button
+                        className="primary"
+                        disabled={busyLabel !== null}
+                        onClick={() => void handleRunStage(1)}
+                      >
+                        Run Stage 1
+                      </button>
+                    </div>
+                  </section>
+
+                  {/* Stage 2 */}
+                  <section className="refine-stage-card">
+                    <div className="refine-stage-top">
+                      <strong>Stage 2 · Fourtop 4p Heuristic</strong>
+                      {activeRev.stage_2 && (
+                        <span className={`refine-status-pill ${statusClass(activeRev.stage_2.status)}`}>
+                          {statusLabel(activeRev.stage_2.status)}
+                        </span>
+                      )}
+                    </div>
+                    {activeRev.stage_2 ? (
+                      <div className="refine-stage-metrics">
+                        <div>
+                          Decisive Win: <strong>{pct(activeRev.stage_2.decisive_win_rate)}</strong> (95% CI{' '}
+                          {pct(activeRev.stage_2.ci95_low)}–{pct(activeRev.stage_2.ci95_high)})
+                        </div>
+                        <div>
+                          {activeRev.stage_2.candidate_wins}/{activeRev.stage_2.games_played} wins ·{' '}
+                          {activeRev.stage_2.draws} draws · {activeRev.stage_2.avg_turns.toFixed(1)} avg turns
+                        </div>
+                        <div>Pod: {activeRev.stage_2.benchmark_pod_label}</div>
+                        {activeRev.stage_2.diagnostics.length > 0 && (
+                          <ul className="refine-diag-list">
+                            {activeRev.stage_2.diagnostics.slice(0, 3).map((d, i) => (
+                              <li key={i}>{d}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="refine-empty-hint">
+                        Test in a 4-player seat-rotated pod against benchmark decks.
+                      </div>
+                    )}
+                    <div className="refine-stage-actions">
+                      <select
+                        value={stage2Games}
+                        onChange={(e) => setStage2Games(Number(e.target.value))}
+                        disabled={busyLabel !== null}
+                      >
+                        <option value={12}>12 games</option>
+                        <option value={24}>24 games</option>
+                        <option value={40}>40 games</option>
+                        <option value={100}>100 games</option>
+                      </select>
+                      <button
+                        className="primary"
+                        disabled={busyLabel !== null}
+                        onClick={() => void handleRunStage(2)}
+                      >
+                        Run Stage 2
+                      </button>
+                    </div>
+                  </section>
+
+                  {/* Stage 3 */}
+                  <section className="refine-stage-card">
+                    <div className="refine-stage-top">
+                      <strong>Stage 3 · Fourtop 4p LLM Pod</strong>
+                      {activeRev.stage_3 && (
+                        <span className={`refine-status-pill ${statusClass(activeRev.stage_3.status)}`}>
+                          {statusLabel(activeRev.stage_3.status)}
+                        </span>
+                      )}
+                    </div>
+                    {activeRev.stage_3 ? (
+                      <div className="refine-stage-metrics">
+                        <div>
+                          Mode: <strong>{activeRev.stage_3.pilot_mode}</strong> ({activeRev.stage_3.model})
+                        </div>
+                        <div>
+                          Wins: {activeRev.stage_3.candidate_wins}/{activeRev.stage_3.games_played} · Talk{' '}
+                          {activeRev.stage_3.avg_utterances_per_game.toFixed(1)}/g · Deals{' '}
+                          {activeRev.stage_3.deals_agreed} (honored {activeRev.stage_3.deals_honored})
+                        </div>
+                        {activeRev.stage_3.dead_cards.length > 0 && (
+                          <div>
+                            Stranded:{' '}
+                            {activeRev.stage_3.dead_cards
+                              .slice(0, 4)
+                              .map((c) => `${c.card_name} (${c.times_stranded}x)`)
+                              .join(', ')}
+                          </div>
+                        )}
+                        {activeRev.stage_3.sample_transcript_lines.length > 0 && (
+                          <button
+                            type="button"
+                            className="refine-link-btn"
+                            onClick={() => setShowTranscript((v) => !v)}
+                          >
+                            {showTranscript ? 'Hide Sample Transcript' : 'View Sample Transcript'}
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="refine-empty-hint">
+                        Playtest with 4 distinct LLM personas ({sparkyInfo.model} on Sparky Flare).
+                      </div>
+                    )}
+                    <div className="refine-stage-actions">
+                      <select
+                        value={stage3Games}
+                        onChange={(e) => setStage3Games(Number(e.target.value))}
+                        disabled={busyLabel !== null}
+                      >
+                        <option value={2}>2 games</option>
+                        <option value={4}>4 games</option>
+                      </select>
+                      <label className="refine-checkbox-inline">
+                        <input
+                          type="checkbox"
+                          checked={stage3UseSparky}
+                          onChange={(e) => setStage3UseSparky(e.target.checked)}
+                          disabled={busyLabel !== null}
+                        />
+                        Sparky
+                      </label>
+                      <button
+                        className="primary"
+                        disabled={busyLabel !== null}
+                        onClick={() => void handleRunStage(3)}
+                      >
+                        Run Stage 3
+                      </button>
+                    </div>
+                  </section>
+                </div>
+
+                {showTranscript && activeRev.stage_3 && (
+                  <pre className="refine-transcript">
+                    {activeRev.stage_3.sample_transcript_lines.join('\n')}
+                  </pre>
+                )}
+
+                {activeRev.llm_critique && (
+                  <div className="refine-critique-box">
+                    <strong>Sparky LLM Critique:</strong> {activeRev.llm_critique}
+                  </div>
+                )}
+
+                {/* Swap Proposals & Diff Review */}
+                <section className="refine-proposals-section">
+                  <div className="refine-proposals-header">
+                    <h4 style={{ margin: 0 }}>
+                      Proposed Swaps ({activeRev.proposals.length})
+                    </h4>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <button disabled={busyLabel !== null} onClick={() => void handlePropose(false)}>
+                        Propose Swaps
+                      </button>
+                      <button disabled={busyLabel !== null} onClick={() => void handlePropose(true)}>
+                        Propose + Sparky Critique
+                      </button>
+                      <button
+                        className="primary"
+                        disabled={busyLabel !== null || checkedCount === 0}
+                        onClick={() => void handleApplySelected()}
+                      >
+                        Apply {checkedCount} Swap{checkedCount === 1 ? '' : 's'} → v{activeRev.version + 1}
+                      </button>
+                    </div>
+                  </div>
+
+                  {activeRev.proposals.length === 0 ? (
+                    <div className="refine-empty-hint" style={{ padding: '8px 0' }}>
+                      Click <strong>Propose Swaps</strong> (or add a custom swap below) to review catalog-grounded diffs with projected Bracket & Goldfish deltas.
+                    </div>
+                  ) : (
+                    <div className="refine-proposal-list">
+                      {activeRev.proposals.map((p) => (
+                        <label key={p.id} className="refine-proposal-row">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(selectedIds[p.id])}
+                            onChange={(e) =>
+                              setSelectedIds((prev) => ({ ...prev, [p.id]: e.target.checked }))
+                            }
+                          />
+                          <div className="refine-proposal-body">
+                            <div className="refine-proposal-top">
+                              <span className="refine-cut">− {p.cut}</span>
+                              <span>→</span>
+                              <span className="refine-add">+ {p.add}</span>
+                              <span className="refine-tag">{p.category}</span>
+                              <span className="refine-tag">{p.source}</span>
+                            </div>
+                            <div className="refine-proposal-reason">{p.reason}</div>
+                            {p.delta && (
+                              <div className="refine-delta-pills">
+                                <span>
+                                  Est {tierLabel(p.delta.bracket_before)}→{tierLabel(p.delta.bracket_after)}
+                                </span>
+                                <span>
+                                  Score {p.delta.power_score_before.toFixed(1)}→{p.delta.power_score_after.toFixed(1)}
+                                </span>
+                                <span>Keep7 {signedPct(p.delta.keep_rate_delta)}</span>
+                                <span>T3m {signedNum(p.delta.turn_3_mana_delta)}</span>
+                                <span>CMC {signedNum(p.delta.avg_cmc_delta)}</span>
+                              </div>
+                            )}
+                          </div>
+                        </label>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Manual Custom Swap Form */}
+                  <div className="refine-custom-swap">
+                    <input
+                      type="text"
+                      placeholder="Cut card…"
+                      value={customCut}
+                      onChange={(e) => setCustomCut(e.target.value)}
+                    />
+                    <input
+                      type="text"
+                      placeholder="Add card…"
+                      value={customAdd}
+                      onChange={(e) => setCustomAdd(e.target.value)}
+                    />
+                    <input
+                      type="text"
+                      placeholder="Reason (optional)…"
+                      value={customReason}
+                      onChange={(e) => setCustomReason(e.target.value)}
+                    />
+                    <button
+                      disabled={busyLabel !== null || !customCut.trim() || !customAdd.trim()}
+                      onClick={() => void handleAddCustomSwap()}
+                    >
+                      + Validate & Add
+                    </button>
+                  </div>
+                </section>
+
+                {/* Revision History */}
+                {activeSession.revisions.length > 1 && (
+                  <div className="refine-history-block">
+                    <button
+                      type="button"
+                      className="refine-link-btn"
+                      onClick={() => setShowHistory((v) => !v)}
+                    >
+                      {showHistory
+                        ? 'Hide Revision History'
+                        : `Revision History (${activeSession.revisions.length} versions)`}
+                    </button>
+                    {showHistory && (
+                      <ul className="refine-history-list">
+                        {activeSession.revisions.map((r) => (
+                          <li key={r.version}>
+                            <strong>v{r.version}</strong> — {r.note}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </main>
+        </div>
+      </div>
+    </div>
+  );
+};

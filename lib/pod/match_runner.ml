@@ -150,6 +150,25 @@ let rotate_alist ~offset alist =
     rotated, v)
 ;;
 
+module Engine_kind = struct
+  type t =
+    | Core_engine
+    | Cr_engine
+  [@@deriving sexp, compare, equal, enumerate, yojson]
+
+  let to_string = function
+    | Core_engine -> "core"
+    | Cr_engine -> "cr"
+  ;;
+
+  let of_string_opt s =
+    match String.lowercase (String.strip s) with
+    | "core" | "core_engine" -> Some Core_engine
+    | "cr" | "cr_engine" -> Some Cr_engine
+    | _ -> None
+  ;;
+end
+
 module Make (E : Engine_intf.S) = struct
   let run_game
         ~game_id
@@ -834,6 +853,9 @@ module Make (E : Engine_intf.S) = struct
         ~make_agents
         ()
     =
+    if num_games < 0
+    then return (Error (sprintf "num_games must be >= 0 (got %d)" num_games))
+    else (
     let start_time = Time_ns.now () in
     let indices = List.init num_games ~f:Fn.id in
     let%map results =
@@ -926,8 +948,92 @@ module Make (E : Engine_intf.S) = struct
         ; total_deals_broken = !total_deals_broken
         }
       in
-      Ok (summary, matches))
+      Ok (summary, matches)))
   ;;
 end
 
+module Cr = Make (Cr_engine)
 include Make (Core_engine)
+
+let run_game_with_engine
+      ~engine
+      ~game_id
+      ~seed
+      ?max_turns
+      ?enable_talk
+      ?decision_timeout
+      ?max_retries
+      ?live_log
+      ~decks
+      ~agents
+      ()
+  =
+  match engine with
+  | Engine_kind.Core_engine ->
+    run_game
+      ~game_id
+      ~seed
+      ?max_turns
+      ?enable_talk
+      ?decision_timeout
+      ?max_retries
+      ?live_log
+      ~decks
+      ~agents
+      ()
+  | Engine_kind.Cr_engine ->
+    Cr.run_game
+      ~game_id
+      ~seed
+      ?max_turns
+      ?enable_talk
+      ?decision_timeout
+      ?max_retries
+      ?live_log
+      ~decks
+      ~agents
+      ()
+;;
+
+let run_batch_with_engine
+      ~engine
+      ~num_games
+      ?base_seed
+      ?max_concurrency
+      ?max_turns
+      ?enable_talk
+      ?rotate_seats
+      ?decision_timeout
+      ?live_log
+      ~decks
+      ~make_agents
+      ()
+  =
+  match engine with
+  | Engine_kind.Core_engine ->
+    run_batch
+      ~num_games
+      ?base_seed
+      ?max_concurrency
+      ?max_turns
+      ?enable_talk
+      ?rotate_seats
+      ?decision_timeout
+      ?live_log
+      ~decks
+      ~make_agents
+      ()
+  | Engine_kind.Cr_engine ->
+    Cr.run_batch
+      ~num_games
+      ?base_seed
+      ?max_concurrency
+      ?max_turns
+      ?enable_talk
+      ?rotate_seats
+      ?decision_timeout
+      ?live_log
+      ~decks
+      ~make_agents
+      ()
+;;

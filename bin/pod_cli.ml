@@ -12,9 +12,62 @@ let default_personas =
   ]
 ;;
 
-let load_decks = function
-  | None -> Ok Sample_decks.default_pod
-  | Some path -> Deck.load_pod_json path
+let default_catalog_path = "catalogs/edh_staples.sexp"
+
+let engine_arg =
+  Command.Arg_type.create (fun s ->
+    match Match_runner.Engine_kind.of_string_opt s with
+    | Some e -> e
+    | None -> failwithf "Unknown engine %S (expected: cr | core)" s ())
+;;
+
+let load_optional_catalog catalog_path =
+  match catalog_path with
+  | Some path ->
+    (match Quadrille_core.Catalog.load_sexp_file path with
+     | Ok c -> Ok (Some c)
+     | Error err -> Error (Error.to_string_hum err))
+  | None ->
+    if Stdlib.Sys.file_exists default_catalog_path
+    then (
+      match Quadrille_core.Catalog.load_sexp_file default_catalog_path with
+      | Ok c -> Ok (Some c)
+      | Error _ -> Ok None)
+    else Ok None
+;;
+
+let load_decks ~pod_file ~deck_file ~seat_override ~catalog_path =
+  let base_pod =
+    match pod_file with
+    | None -> Ok Sample_decks.default_pod
+    | Some path -> Deck.load_pod_json path
+  in
+  match base_pod, deck_file with
+  | Error e, _ -> Error e
+  | Ok pod, None -> Ok pod
+  | Ok pod, Some deck_path ->
+    (match Seat.of_int seat_override with
+     | None -> Error (sprintf "Invalid -seat-override %d (expected 0..3)" seat_override)
+     | Some seat ->
+       (match load_optional_catalog catalog_path with
+        | Error e -> Error e
+        | Ok catalog ->
+          (match Quadrille_core.Decklist.of_file deck_path with
+           | Error err -> Error (Error.to_string_hum err)
+           | Ok dl ->
+             (match Deck.of_decklist ?catalog dl with
+              | Error e -> Error e
+              | Ok deck -> Ok (Deck.replace_seat pod ~seat ~deck)))))
+;;
+
+let print_cr_coverage_summary decks =
+  let cov = Cr_card_dsl.Coverage_report.compute decks in
+  printf
+    "Cr_engine DSL coverage: %d/%d unique cards full (%d partial, %d fallback)\n%!"
+    cov.unique_full
+    cov.unique_cards
+    cov.unique_partial
+    cov.unique_fallback
 ;;
 
 let make_pod_agents
@@ -86,6 +139,26 @@ let sim_command =
          "-pod-file"
          (optional string)
          ~doc:"FILE path to 4-deck pod JSON (e.g., data/playgroup_pod.json)"
+     and deck_file =
+       flag
+         "-deck-file"
+         (optional string)
+         ~doc:"FILE optional plain-text decklist to inject into a pod seat"
+     and seat_override =
+       flag
+         "-seat-override"
+         (optional_with_default 0 int)
+         ~doc:"INT seat index (0..3) replaced by -deck-file (default: 0)"
+     and catalog_path =
+       flag
+         "-catalog"
+         (optional string)
+         ~doc:"FILE optional Sexp card catalog for resolving -deck-file"
+     and engine =
+       flag
+         "-engine"
+         (optional_with_default Match_runner.Engine_kind.Cr_engine engine_arg)
+         ~doc:"ENGINE cr | core (default: cr)"
      and spark_host =
        flag
          "-spark-host"
@@ -132,11 +205,30 @@ let sim_command =
          ~doc:"FILE save deterministic Sexp event log of game #1"
      in
      fun () ->
-       match load_decks pod_file with
+       if num_games < 1
+       then (
+         eprintf "Error: -n must be >= 1 (got %d)\n%!" num_games;
+         exit 1)
+       else if concurrency < 1
+       then (
+         eprintf "Error: -concurrency must be >= 1 (got %d)\n%!" concurrency;
+         exit 1)
+       else if max_turns < 1
+       then (
+         eprintf "Error: -max-turns must be >= 1 (got %d)\n%!" max_turns;
+         exit 1)
+       else if spark_port < 1 || spark_port > 65535
+       then (
+         eprintf "Error: -spark-port must be in 1..65535 (got %d)\n%!" spark_port;
+         exit 1)
+       else (
+       match load_decks ~pod_file ~deck_file ~seat_override ~catalog_path with
        | Error e ->
          eprintf "Failed to load pod: %s\n%!" e;
          exit 1
        | Ok decks ->
+         if Match_runner.Engine_kind.equal engine Cr_engine
+         then print_cr_coverage_summary decks;
          let enable_talk = not no_talk in
          let rotate_seats = not no_rotate in
          let telemetry =
@@ -160,7 +252,8 @@ let sim_command =
            else Time_ns.Span.of_sec 15.0
          in
          match%bind
-           Match_runner.run_batch
+           Match_runner.run_batch_with_engine
+             ~engine
              ~num_games
              ~base_seed:seed
              ~max_concurrency:concurrency
@@ -196,7 +289,7 @@ let sim_command =
                     (Event.to_transcript_line ~reveal_private ev)
                     ~f:(printf "%s\n")))
             | [] -> ());
-           return ())
+           return ()))
 ;;
 
 let serve_command =
@@ -222,6 +315,61 @@ let serve_command =
          "-pod-file"
          (optional string)
          ~doc:"FILE path to 4-deck pod JSON (e.g., data/playgroup_pod.json)"
+     and deck_file =
+       flag
+         "-deck-file"
+         (optional string)
+         ~doc:"FILE optional plain-text decklist to inject into a pod seat"
+     and seat_override =
+       flag
+         "-seat-override"
+         (optional_with_default 0 int)
+         ~doc:"INT seat index (0..3) replaced by -deck-file (default: 0)"
+     and catalog_path =
+       flag
+         "-catalog"
+         (optional string)
+         ~doc:"FILE optional Sexp card catalog for resolving -deck-file"
+     and engine =
+       flag
+         "-engine"
+         (optional_with_default Match_runner.Engine_kind.Cr_engine engine_arg)
+         ~doc:"ENGINE cr | core (default: cr)"
+     and decision_timeout_sec =
+       flag
+         "-decision-timeout"
+         (optional_with_default 45.0 float)
+         ~doc:"SECONDS per-decision timeout for remote seats (default: 45.0)"
+     and spark_host =
+       flag
+         "-spark-host"
+         (optional string)
+         ~doc:"HOST optional Sparky Flare host for non-remote fallback seats"
+     and spark_port =
+       flag
+         "-spark-port"
+         (optional_with_default 8000 int)
+         ~doc:"PORT Flare HTTP port for fallback seats (default: 8000)"
+     and model =
+       flag
+         "-model"
+         (optional_with_default "inkling-2-mini" string)
+         ~doc:"NAME OpenAI model ID for fallback seats (default: inkling-2-mini)"
+     and thinking_t1 =
+       flag
+         "-thinking-t1"
+         (optional_with_default 48 int)
+         ~doc:"INT Flare thinking_token_budget for Tier-1 fallback plays (default: 48)"
+     and thinking_t2 =
+       flag
+         "-thinking-t2"
+         (optional_with_default 128 int)
+         ~doc:"INT Flare thinking_token_budget for Tier-2 fallback plays (default: 128)"
+     and use_json_object =
+       flag
+         "-use-json-object"
+         no_arg
+         ~doc:" fall back to unconstrained json_object mode for fallback Sparky seats"
      and seed = flag "-seed" (optional_with_default 42 int) ~doc:"INT RNG seed"
      and max_turns =
        flag "-max-turns" (optional_with_default 25 int) ~doc:"INT max turns"
@@ -229,11 +377,53 @@ let serve_command =
        flag "-save-replay" (optional string) ~doc:"FILE save Sexp replay log"
      in
      fun () ->
-       match load_decks pod_file with
+       if remote_seats < 0 || remote_seats > 4
+       then (
+         eprintf "Error: -remote-seats must be in 0..4 (got %d)\n%!" remote_seats;
+         exit 1)
+       else if max_turns < 1
+       then (
+         eprintf "Error: -max-turns must be >= 1 (got %d)\n%!" max_turns;
+         exit 1)
+       else if rpc_port < 0 || rpc_port > 65535 || json_port < 0 || json_port > 65535
+       then (
+         eprintf "Error: ports must be in 0..65535\n%!";
+         exit 1)
+       else if spark_port < 1 || spark_port > 65535
+       then (
+         eprintf "Error: -spark-port must be in 1..65535 (got %d)\n%!" spark_port;
+         exit 1)
+       else if Float.(decision_timeout_sec <= 0.0)
+       then (
+         eprintf "Error: -decision-timeout must be > 0 (got %.2f)\n%!" decision_timeout_sec;
+         exit 1)
+       else (
+       match load_decks ~pod_file ~deck_file ~seat_override ~catalog_path with
        | Error e ->
          eprintf "Failed to load pod: %s\n%!" e;
          exit 1
        | Ok decks ->
+         if Match_runner.Engine_kind.equal engine Cr_engine
+         then print_cr_coverage_summary decks;
+         let telemetry =
+           if Option.is_some spark_host
+           then Some (Openai_agent.Telemetry.create ())
+           else None
+         in
+         let fallback_agents =
+           match spark_host with
+           | None -> []
+           | Some _ ->
+             make_pod_agents
+               ~spark_host
+               ~spark_port
+               ~model
+               ~thinking_t1
+               ~thinking_t2
+               ~use_json_object
+               ~telemetry
+               ()
+         in
          let%bind server =
            Rpc_server.start_single_match_server
              ~game_id:(Ids.Game_id.of_int 1)
@@ -242,7 +432,10 @@ let serve_command =
              ~json_port
              ~expected_remote_seats:remote_seats
              ~max_turns
+             ~engine
+             ~decision_timeout:(Time_ns.Span.of_sec decision_timeout_sec)
              ~decks
+             ~fallback_agents
              ()
          in
          printf
@@ -266,12 +459,14 @@ let serve_command =
              (Sexp.to_string (Event.Game_outcome.sexp_of_t m.outcome))
              m.stats.turns_elapsed
              (Engine_intf.Engine_stats.compression_ratio m.stats *. 100.0);
+           Option.iter telemetry ~f:(fun tel ->
+             printf "%s\n%!" (Openai_agent.Telemetry.summary_string tel));
            Option.iter save_replay ~f:(fun path ->
              Out_channel.write_all
                path
                ~data:(Sexp.to_string_hum ([%sexp_of: Event.t list] m.events) ^ "\n");
              printf "Saved replay to %s\n%!" path);
-           return ())
+           return ()))
 ;;
 
 let agent_command =

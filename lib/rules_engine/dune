@@ -4,6 +4,7 @@
  (libraries
   core
   ppx_yojson_conv_lib
+  quadrille_core
   quadrille_protocol
   splittable_random
   yojson)

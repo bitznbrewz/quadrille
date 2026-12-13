@@ -11,6 +11,7 @@ module Bot_seat = Bot_seat
 module Rules_deck = Rules_deck
 module Rules_log = Rules_log
 module Rules_session = Rules_session
+module Refine_api = Refine_api
 module Room = Room
 
 type t =
@@ -195,10 +196,16 @@ let start
       ?(allow_spark_host_override = false)
       ?bot_think_delay
       ?presets
+      ?catalog_path
       ()
   =
   let cache_dir = Filename.concat data_dir "scryfall_cache" in
   let scryfall = Scryfall.create ~cache_dir ?custom_resolver:scryfall_resolver () in
+  let resolved_presets =
+    match presets with
+    | Some p -> p
+    | None -> Bot_decks.load_presets ()
+  in
   let room_manager =
     Room.Manager.create
       ?max_rooms
@@ -208,7 +215,17 @@ let start
       ?sparky_config
       ~allow_spark_host_override
       ?bot_think_delay
-      ?presets
+      ~presets:resolved_presets
+      ()
+  in
+  let refine_api =
+    Refine_api.create
+      ~data_dir
+      ?catalog_path
+      ~presets:resolved_presets
+      ?sparky_config
+      ~allow_spark_host_override
+      ~allowed_origins
       ()
   in
   let ws_handler =
@@ -218,8 +235,11 @@ let start
         if is_websocket_request
         then return (check_origin ~allowed_origins headers)
         else Deferred.Or_error.return ())
-      ~non_ws_request:(fun ~body:_ _inet req ->
-        serve_static ~static_dir ~room_manager req)
+      ~non_ws_request:(fun ~body _inet req ->
+        let url_path = Cohttp.Request.uri req |> Uri.path in
+        if Refine_api.handles_path url_path
+        then Refine_api.handle_request refine_api ~body req
+        else serve_static ~static_dir ~room_manager req)
       (fun ~inet:_ ~subprotocol:_ _req ->
         return
           (Cohttp_async_websocket.Server.On_connection.create (fun ws ->
