@@ -63,6 +63,176 @@ module Bot_seat_info : sig
   [@@deriving sexp, compare, equal, yojson]
 end
 
+module Rules_mode : sig
+  type t =
+    | Manual
+    | Rules_enforced
+  [@@deriving sexp, compare, equal, yojson]
+end
+
+module Rules_game_phase : sig
+  type t =
+    | Lobby
+    | Active
+    | Finished of
+        { winner : Seat.t option
+        ; reason : string
+        }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
+module Rules_standing_yield : sig
+  type t =
+    | Until_my_turn
+    | Until_combat
+    | Wake_on_high_leverage
+  [@@deriving sexp, compare, equal, yojson]
+
+  val to_protocol : t -> Quadrille_protocol.Action.Standing_yield.t
+  val of_protocol : Quadrille_protocol.Action.Standing_yield.t -> t
+end
+
+module Rules_target : sig
+  type t =
+    | Player of Seat.t
+    | Permanent of int
+    | Stack_item of int
+  [@@deriving sexp, compare, equal, yojson]
+
+  val of_protocol : Quadrille_protocol.Action.Target.t -> t
+  val to_protocol : t -> Quadrille_protocol.Action.Target.t
+  val to_protocol_opt : t -> Quadrille_protocol.Action.Target.t option
+end
+
+module Rules_legal_choice : sig
+  type kind =
+    | Pass
+    | Play_land of
+        { card_id : int
+        ; card_name : string
+        }
+    | Cast_spell of
+        { card_id : int
+        ; card_name : string
+        ; from_command_zone : bool
+        ; effective_mana_value : int
+        ; target : Rules_target.t option
+        }
+  [@@deriving sexp, compare, equal, yojson]
+
+  type t =
+    { index : int
+    ; kind : kind
+    ; description : string
+    }
+  [@@deriving sexp, compare, equal, yojson]
+
+  val of_protocol : index:int -> Quadrille_protocol.Action.Legal_choice.t -> t
+end
+
+module Rules_prompt : sig
+  type t =
+    | Priority of { choices : Rules_legal_choice.t list }
+    | Declare_attackers of
+        { eligible_attackers : int list
+        ; legal_defenders : Seat.t list
+        }
+    | Declare_blockers of
+        { incoming_attackers : int list
+        ; eligible_blockers : int list
+        }
+    | Choose_options of
+        { header : string
+        ; min_choices : int
+        ; max_choices : int
+        ; options : string list
+        }
+  [@@deriving sexp, compare, equal, yojson]
+
+  val of_protocol : Quadrille_protocol.Action.Prompt_kind.t -> t
+end
+
+module Rules_attack_assignment : sig
+  type t =
+    { attacker : int
+    ; defender : Seat.t
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
+module Rules_block_assignment : sig
+  type t =
+    { blocker : int
+    ; attacker : int
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
+module Rules_action : sig
+  type t =
+    | Pass of { standing_yield : Rules_standing_yield.t option }
+    | Choose_legal_index of { index : int }
+    | Declare_attackers of { assignments : Rules_attack_assignment.t list }
+    | Declare_blockers of { assignments : Rules_block_assignment.t list }
+    | Choose_option_indices of { indices : int list }
+  [@@deriving sexp, compare, equal, yojson]
+
+  val to_protocol : t -> Quadrille_protocol.Action.t
+  val to_protocol_or_error : t -> Quadrille_protocol.Action.t Or_error.t
+end
+
+module Rules_seat_readiness : sig
+  type t =
+    { seat : Seat.t
+    ; name : string
+    ; is_bot : bool
+    ; deck_name : string option
+    ; commander_name : string option
+    ; deck_valid : bool
+    ; deck_error : string option
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
+module Rules_player_meta : sig
+  type t =
+    { seat : Seat.t
+    ; alive : bool
+    ; open_mana_sources : int
+    ; mana_pool : (string * int) list
+    ; standing_yield : Rules_standing_yield.t option
+    ; hold_priority : bool
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
+module Rules_combat_state : sig
+  type t =
+    { attackers : Rules_attack_assignment.t list
+    ; blockers : Rules_block_assignment.t list
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
+module Rules_state_view : sig
+  type t =
+    { mode : Rules_mode.t
+    ; phase : Rules_game_phase.t
+    ; seats_readiness : Rules_seat_readiness.t list
+    ; can_start : bool
+    ; start_blocker : string option
+    ; awaiting_seat : Seat.t option
+    ; pending_prompt : Rules_prompt.t option
+    ; playable_card_ids : int list
+    ; my_standing_yield : Rules_standing_yield.t option
+    ; my_hold_priority : bool
+    ; players_meta : Rules_player_meta.t list
+    ; combat : Rules_combat_state.t
+    ; auto_passes_compressed : int
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
 module Client_msg : sig
   type t =
     | Hello of
@@ -96,6 +266,34 @@ module Client_msg : sig
         }
     | List_bot_presets of { seq : int }
     | Ping of { ts : int }
+    | Set_rules_mode of
+        { seq : int
+        ; mode : Rules_mode.t
+        }
+    | Load_preset_deck of
+        { seq : int
+        ; preset_id : string
+        }
+    | Fill_bots_and_start_rules of
+        { seq : int
+        ; engine : Bot_engine.t
+        }
+    | Start_rules_game of
+        { seq : int
+        ; seed : int option
+        }
+    | Rules_action of
+        { seq : int
+        ; action : Rules_action.t
+        }
+    | Set_rules_standing_yield of
+        { seq : int
+        ; standing_yield : Rules_standing_yield.t option
+        }
+    | Set_rules_hold_priority of
+        { seq : int
+        ; hold_priority : bool
+        }
   [@@deriving sexp, compare, equal, yojson]
 end
 
@@ -136,6 +334,7 @@ module Server_msg : sig
         ; message : string
         }
     | Pong of { ts : int }
+    | Rules_state of Rules_state_view.t
   [@@deriving sexp, compare, equal, yojson]
 end
 

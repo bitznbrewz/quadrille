@@ -86,6 +86,296 @@ module Bot_seat_info = struct
   [@@deriving sexp, compare, equal, yojson]
 end
 
+module Rules_mode = struct
+  type t =
+    | Manual
+    | Rules_enforced
+  [@@deriving sexp, compare, equal, yojson]
+end
+
+module Rules_game_phase = struct
+  type t =
+    | Lobby
+    | Active
+    | Finished of
+        { winner : Seat.t option
+        ; reason : string
+        }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
+module Rules_standing_yield = struct
+  type t =
+    | Until_my_turn
+    | Until_combat
+    | Wake_on_high_leverage
+  [@@deriving sexp, compare, equal, yojson]
+
+  let to_protocol = function
+    | Until_my_turn -> Quadrille_protocol.Action.Standing_yield.Until_my_turn
+    | Until_combat -> Quadrille_protocol.Action.Standing_yield.Until_combat
+    | Wake_on_high_leverage ->
+      Quadrille_protocol.Action.Standing_yield.Wake_on_high_leverage
+  ;;
+
+  let of_protocol = function
+    | Quadrille_protocol.Action.Standing_yield.Until_my_turn -> Until_my_turn
+    | Until_combat -> Until_combat
+    | Wake_on_high_leverage -> Wake_on_high_leverage
+  ;;
+end
+
+module Rules_target = struct
+  type t =
+    | Player of Seat.t
+    | Permanent of int
+    | Stack_item of int
+  [@@deriving sexp, compare, equal, yojson]
+
+  let of_protocol = function
+    | Quadrille_protocol.Action.Target.Player seat ->
+      Player (Quadrille_protocol.Seat.to_int seat)
+    | Permanent id -> Permanent (Quadrille_protocol.Ids.Card_instance_id.to_int id)
+    | Stack_item id -> Stack_item (Quadrille_protocol.Ids.Stack_item_id.to_int id)
+  ;;
+
+  let to_protocol_opt = function
+    | Player seat ->
+      Option.map
+        (Quadrille_protocol.Seat.of_int seat)
+        ~f:(fun s -> Quadrille_protocol.Action.Target.Player s)
+    | Permanent id ->
+      Some
+        (Quadrille_protocol.Action.Target.Permanent
+           (Quadrille_protocol.Ids.Card_instance_id.of_int id))
+    | Stack_item id ->
+      Some
+        (Quadrille_protocol.Action.Target.Stack_item
+           (Quadrille_protocol.Ids.Stack_item_id.of_int id))
+  ;;
+
+  let to_protocol t =
+    match to_protocol_opt t with
+    | Some target -> target
+    | None -> invalid_argf "Rules_target.to_protocol: invalid seat in %s" (Sexp.to_string (sexp_of_t t)) ()
+  ;;
+end
+
+module Rules_legal_choice = struct
+  type kind =
+    | Pass
+    | Play_land of
+        { card_id : int
+        ; card_name : string
+        }
+    | Cast_spell of
+        { card_id : int
+        ; card_name : string
+        ; from_command_zone : bool
+        ; effective_mana_value : int
+        ; target : Rules_target.t option
+        }
+  [@@deriving sexp, compare, equal, yojson]
+
+  type t =
+    { index : int
+    ; kind : kind
+    ; description : string
+    }
+  [@@deriving sexp, compare, equal, yojson]
+
+  let of_protocol ~index (choice : Quadrille_protocol.Action.Legal_choice.t) : t =
+    let kind =
+      match choice with
+      | Pass -> Pass
+      | Play_land { card_id; card_name } ->
+        Play_land
+          { card_id = Quadrille_protocol.Ids.Card_instance_id.to_int card_id
+          ; card_name
+          }
+      | Cast_spell
+          { card_id
+          ; card_name
+          ; from_command_zone
+          ; effective_mana_value
+          ; target
+          } ->
+        Cast_spell
+          { card_id = Quadrille_protocol.Ids.Card_instance_id.to_int card_id
+          ; card_name
+          ; from_command_zone
+          ; effective_mana_value
+          ; target = Option.map target ~f:Rules_target.of_protocol
+          }
+    in
+    let description = Quadrille_protocol.Action.Legal_choice.describe choice in
+    { index; kind; description }
+  ;;
+end
+
+module Rules_prompt = struct
+  type t =
+    | Priority of { choices : Rules_legal_choice.t list }
+    | Declare_attackers of
+        { eligible_attackers : int list
+        ; legal_defenders : Seat.t list
+        }
+    | Declare_blockers of
+        { incoming_attackers : int list
+        ; eligible_blockers : int list
+        }
+    | Choose_options of
+        { header : string
+        ; min_choices : int
+        ; max_choices : int
+        ; options : string list
+        }
+  [@@deriving sexp, compare, equal, yojson]
+
+  let of_protocol (prompt : Quadrille_protocol.Action.Prompt_kind.t) : t =
+    match prompt with
+    | Priority choices ->
+      Priority
+        { choices =
+            List.mapi choices ~f:(fun index choice ->
+              Rules_legal_choice.of_protocol ~index choice)
+        }
+    | Declare_attackers { eligible_attackers; legal_defenders } ->
+      Declare_attackers
+        { eligible_attackers =
+            List.map eligible_attackers ~f:Quadrille_protocol.Ids.Card_instance_id.to_int
+        ; legal_defenders = List.map legal_defenders ~f:Quadrille_protocol.Seat.to_int
+        }
+    | Declare_blockers { incoming_attackers; eligible_blockers } ->
+      Declare_blockers
+        { incoming_attackers =
+            List.map incoming_attackers ~f:Quadrille_protocol.Ids.Card_instance_id.to_int
+        ; eligible_blockers =
+            List.map eligible_blockers ~f:Quadrille_protocol.Ids.Card_instance_id.to_int
+        }
+    | Choose_options { header; min_choices; max_choices; options } ->
+      Choose_options { header; min_choices; max_choices; options }
+  ;;
+end
+
+module Rules_attack_assignment = struct
+  type t =
+    { attacker : int
+    ; defender : Seat.t
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
+module Rules_block_assignment = struct
+  type t =
+    { blocker : int
+    ; attacker : int
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
+module Rules_action = struct
+  type t =
+    | Pass of
+        { standing_yield : Rules_standing_yield.t option [@yojson.default None]
+        }
+    | Choose_legal_index of { index : int }
+    | Declare_attackers of { assignments : Rules_attack_assignment.t list }
+    | Declare_blockers of { assignments : Rules_block_assignment.t list }
+    | Choose_option_indices of { indices : int list }
+  [@@deriving sexp, compare, equal, yojson]
+
+  let to_protocol_or_error = function
+    | Pass { standing_yield } ->
+      Ok
+        (Quadrille_protocol.Action.Pass
+           { standing_yield =
+               Option.map standing_yield ~f:Rules_standing_yield.to_protocol
+           })
+    | Choose_legal_index { index } ->
+      Ok (Quadrille_protocol.Action.Choose_legal_index { index; mana_constraint = None })
+    | Declare_attackers { assignments } ->
+      let open Or_error.Let_syntax in
+      let%map proto_assignments =
+        List.map assignments ~f:(fun { Rules_attack_assignment.attacker; defender } ->
+          match Quadrille_protocol.Seat.of_int defender with
+          | Some proto_defender ->
+            Ok
+              { Quadrille_protocol.Action.Attack_assignment.attacker =
+                  Quadrille_protocol.Ids.Card_instance_id.of_int attacker
+              ; defender = proto_defender
+              }
+          | None -> Or_error.errorf "Invalid defending seat %d" defender)
+        |> Or_error.all
+      in
+      Quadrille_protocol.Action.Declare_attackers proto_assignments
+    | Declare_blockers { assignments } ->
+      Ok
+        (Quadrille_protocol.Action.Declare_blockers
+           (List.map assignments ~f:(fun { Rules_block_assignment.blocker; attacker } ->
+              { Quadrille_protocol.Action.Block_assignment.blocker =
+                  Quadrille_protocol.Ids.Card_instance_id.of_int blocker
+              ; attacker = Quadrille_protocol.Ids.Card_instance_id.of_int attacker
+              })))
+    | Choose_option_indices { indices } ->
+      Ok (Quadrille_protocol.Action.Choose_option_indices indices)
+  ;;
+
+  let to_protocol t = Or_error.ok_exn (to_protocol_or_error t)
+end
+
+module Rules_seat_readiness = struct
+  type t =
+    { seat : Seat.t
+    ; name : string
+    ; is_bot : bool
+    ; deck_name : string option
+    ; commander_name : string option
+    ; deck_valid : bool
+    ; deck_error : string option
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
+module Rules_player_meta = struct
+  type t =
+    { seat : Seat.t
+    ; alive : bool
+    ; open_mana_sources : int
+    ; mana_pool : (string * int) list
+    ; standing_yield : Rules_standing_yield.t option
+    ; hold_priority : bool
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
+module Rules_combat_state = struct
+  type t =
+    { attackers : Rules_attack_assignment.t list
+    ; blockers : Rules_block_assignment.t list
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
+module Rules_state_view = struct
+  type t =
+    { mode : Rules_mode.t
+    ; phase : Rules_game_phase.t
+    ; seats_readiness : Rules_seat_readiness.t list
+    ; can_start : bool
+    ; start_blocker : string option
+    ; awaiting_seat : Seat.t option
+    ; pending_prompt : Rules_prompt.t option
+    ; playable_card_ids : int list
+    ; my_standing_yield : Rules_standing_yield.t option
+    ; my_hold_priority : bool
+    ; players_meta : Rules_player_meta.t list
+    ; combat : Rules_combat_state.t
+    ; auto_passes_compressed : int
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
 module Client_msg = struct
   type t =
     | Hello of
@@ -119,6 +409,34 @@ module Client_msg = struct
         }
     | List_bot_presets of { seq : int }
     | Ping of { ts : int }
+    | Set_rules_mode of
+        { seq : int
+        ; mode : Rules_mode.t
+        }
+    | Load_preset_deck of
+        { seq : int
+        ; preset_id : string
+        }
+    | Fill_bots_and_start_rules of
+        { seq : int
+        ; engine : Bot_engine.t
+        }
+    | Start_rules_game of
+        { seq : int
+        ; seed : int option [@yojson.default None]
+        }
+    | Rules_action of
+        { seq : int
+        ; action : Rules_action.t
+        }
+    | Set_rules_standing_yield of
+        { seq : int
+        ; standing_yield : Rules_standing_yield.t option [@yojson.default None]
+        }
+    | Set_rules_hold_priority of
+        { seq : int
+        ; hold_priority : bool
+        }
   [@@deriving sexp, compare, equal, yojson]
 end
 
@@ -159,6 +477,7 @@ module Server_msg = struct
         ; message : string
         }
     | Pong of { ts : int }
+    | Rules_state of Rules_state_view.t
   [@@deriving sexp, compare, equal, yojson]
 end
 
