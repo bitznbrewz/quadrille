@@ -41,6 +41,9 @@ export interface BoardSurfaceProps {
   imageTier: CardImageTier;
   arrowAnchorScope?: 'main' | 'drawer';
   hiddenBasicLandIds?: ReadonlySet<number>;
+  isRulesActive?: boolean;
+  attackingIds?: ReadonlySet<number>;
+  blockingIds?: ReadonlySet<number>;
   pendingPickMode: 'none' | 'attach' | 'arrow';
   onCommand: (c: Command) => number;
   onOpenContextMenu: (e: React.MouseEvent, target: ContextMenuTarget) => void;
@@ -120,6 +123,9 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
     imageTier,
     arrowAnchorScope = 'main',
     hiddenBasicLandIds,
+    isRulesActive = false,
+    attackingIds,
+    blockingIds,
     pendingPickMode,
     onCommand,
     onOpenContextMenu,
@@ -245,7 +251,7 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
       return nodes;
     }, [objects, catalog, optimistic, isLegacy, seat, ui.autoStackIdentical, ui.expandedStacks, hiddenBasicLandIds]);
 
-    const isDropActive = drag?.activeDropZone === `battlefield:${seat}`;
+    const isDropActive = !isRulesActive && drag?.activeDropZone === `battlefield:${seat}`;
 
     // Multi-select marquee on empty battlefield felt (self board)
     const handleFeltPointerDown = (e: React.PointerEvent) => {
@@ -257,7 +263,7 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
         tableStore.clearSelection();
       }
       setAttackMenuOpen(false);
-      if (!isSelf || !canAct) return;
+      if (!isSelf || !canAct || isRulesActive) return;
 
       const el = containerRef.current;
       if (!el) return;
@@ -340,6 +346,12 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
           onPickTargetObject(obj.id);
           return;
         }
+        if (isRulesActive) {
+          if (e.button === 0) {
+            tableStore.selectOnly(obj.id);
+          }
+          return;
+        }
         startCardPointerGesture({
           e,
           sourceKind: 'battlefield',
@@ -368,7 +380,7 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
           },
         });
       },
-      [pendingPickMode, onPickTargetObject, seat, mySeat, onCommand, canAct, isSelf],
+      [pendingPickMode, onPickTargetObject, isRulesActive, seat, mySeat, onCommand, canAct, isSelf],
     );
 
     const handleCardContextMenu = useCallback(
@@ -397,7 +409,7 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
       <div
         ref={containerRef}
         className={`board-surface ${isSelf ? 'is-self' : 'is-opp'} ${isDropActive ? 'drop-hover' : ''}`}
-        data-drop-zone={dropZoneId}
+        data-drop-zone={isRulesActive ? undefined : dropZoneId}
         data-unit-w={metrics.unitW.toFixed(2)}
         data-unit-h={metrics.unitH.toFixed(2)}
         data-card-w={metrics.cardW.toFixed(2)}
@@ -453,6 +465,13 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
                 size="fill"
                 imageTier={imageTier}
                 selected={isSelected}
+                combatRole={
+                  attackingIds?.has(obj.id)
+                    ? 'attacker'
+                    : blockingIds?.has(obj.id)
+                      ? 'blocker'
+                      : null
+                }
                 isDraggingOut={isDraggingOut}
                 isAttachedChild={node.isAttached}
                 stackCount={node.stackCount}
@@ -479,8 +498,8 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
           />
         )}
 
-        {/* Phase 5 Bulk Action Bar when 2+ permanents are selected */}
-        {selectedOnThisBoard.length >= 2 && canAct && (
+        {/* Phase 5 Bulk Action Bar when 2+ permanents are selected (Manual Sandbox only) */}
+        {!isRulesActive && selectedOnThisBoard.length >= 2 && canAct && (
           <div
             className="bulk-action-bar"
             onPointerDown={(e) => e.stopPropagation()}

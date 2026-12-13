@@ -22,6 +22,9 @@ interface ContextMenuProps {
   y: number;
   target: ContextMenuTarget;
   mySeat: Seat | null;
+  isRulesActive?: boolean;
+  playableCardIds?: ReadonlySet<number>;
+  onRulesCardClick?: (obj: VisibleObject, card: CardRef | null, isPlayable: boolean) => void;
   players: PlayerView[];
   catalog: ReadonlyMap<number, CardRef>;
   onClose: () => void;
@@ -36,6 +39,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   y,
   target,
   mySeat,
+  isRulesActive = false,
+  playableCardIds,
+  onRulesCardClick,
   players,
   catalog,
   onClose,
@@ -77,6 +83,43 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         <div className="ctx-title">Spectator Mode</div>
         <div className="modal-muted-note" style={{ padding: '6px 8px' }}>
           Spectators have read-only access.
+        </div>
+      </div>
+    );
+  }
+
+  if (isRulesActive) {
+    if (target.kind === 'object') {
+      const obj = target.obj;
+      const card = resolveCard(obj, catalog);
+      const cardName = obj.face_down && !card ? 'Face-down card' : card?.name ?? 'Card';
+      const isPlayable = Boolean(playableCardIds?.has(obj.id));
+      return (
+        <div ref={ref} className="ctx-menu" style={{ left: clampedX, top: clampedY }}>
+          <div className="ctx-title">{cardName}</div>
+          {isPlayable ? (
+            <button
+              className="ctx-item"
+              onClick={() => {
+                onRulesCardClick?.(obj, card, true);
+                onClose();
+              }}
+            >
+              {card?.is_land ? 'Play Land (CR Rules)' : 'Cast Spell (CR Rules)'}
+            </button>
+          ) : (
+            <div className="modal-muted-note" style={{ padding: '6px 8px' }}>
+              Rules-Enforced Mode — click highlighted cards or use the priority/combat bar to act.
+            </div>
+          )}
+        </div>
+      );
+    }
+    return (
+      <div ref={ref} className="ctx-menu" style={{ left: clampedX, top: clampedY }}>
+        <div className="ctx-title">Rules-Enforced Mode</div>
+        <div className="modal-muted-note" style={{ padding: '6px 8px' }}>
+          Manual sandbox actions are disabled during an active CR Rules game.
         </div>
       </div>
     );

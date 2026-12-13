@@ -351,6 +351,118 @@ export interface QueuedBotConfig {
   spark_host?: string;
 }
 
+/* ==================== RULES-ENFORCED CR ENGINE PROTOCOL ==================== */
+
+export type RulesMode = ['Manual'] | ['Rules_enforced'];
+
+export type RulesGamePhase =
+  | ['Lobby']
+  | ['Active']
+  | ['Finished', { winner: Seat | null; reason: string }];
+
+export type RulesStandingYield =
+  | ['Until_my_turn']
+  | ['Until_combat']
+  | ['Wake_on_high_leverage'];
+
+export type RulesTarget =
+  | ['Player', Seat]
+  | ['Permanent', number]
+  | ['Stack_item', number];
+
+export type RulesLegalChoiceKind =
+  | ['Pass']
+  | ['Play_land', { card_id: number; card_name: string }]
+  | [
+      'Cast_spell',
+      {
+        card_id: number;
+        card_name: string;
+        from_command_zone: boolean;
+        effective_mana_value: number;
+        target: RulesTarget | null;
+      },
+    ];
+
+export interface RulesLegalChoice {
+  index: number;
+  kind: RulesLegalChoiceKind;
+  description: string;
+}
+
+export type RulesPrompt =
+  | ['Priority', { choices: RulesLegalChoice[] }]
+  | ['Declare_attackers', { eligible_attackers: number[]; legal_defenders: Seat[] }]
+  | ['Declare_blockers', { incoming_attackers: number[]; eligible_blockers: number[] }]
+  | [
+      'Choose_options',
+      { header: string; min_choices: number; max_choices: number; options: string[] },
+    ];
+
+export interface RulesAttackAssignment {
+  attacker: number;
+  defender: Seat;
+}
+
+export interface RulesBlockAssignment {
+  blocker: number;
+  attacker: number;
+}
+
+export type RulesAction =
+  | ['Pass', { standing_yield?: RulesStandingYield | null }]
+  | ['Choose_legal_index', { index: number }]
+  | ['Declare_attackers', { assignments: RulesAttackAssignment[] }]
+  | ['Declare_blockers', { assignments: RulesBlockAssignment[] }]
+  | ['Choose_option_indices', { indices: number[] }];
+
+export interface RulesSeatReadiness {
+  seat: Seat;
+  name: string;
+  is_bot: boolean;
+  deck_name: string | null;
+  commander_name: string | null;
+  deck_valid: boolean;
+  deck_error: string | null;
+}
+
+export interface RulesPlayerMeta {
+  seat: Seat;
+  alive: boolean;
+  open_mana_sources: number;
+  mana_pool: [string, number][];
+  standing_yield: RulesStandingYield | null;
+  hold_priority: boolean;
+}
+
+export interface RulesCombatState {
+  attackers: RulesAttackAssignment[];
+  blockers: RulesBlockAssignment[];
+}
+
+export interface RulesStateView {
+  mode: RulesMode;
+  phase: RulesGamePhase;
+  seats_readiness: RulesSeatReadiness[];
+  can_start: boolean;
+  start_blocker: string | null;
+  awaiting_seat: Seat | null;
+  pending_prompt: RulesPrompt | null;
+  playable_card_ids: number[];
+  my_standing_yield: RulesStandingYield | null;
+  my_hold_priority: boolean;
+  players_meta: RulesPlayerMeta[];
+  combat: RulesCombatState;
+  auto_passes_compressed: number;
+}
+
+export function formatStandingYield(y: RulesStandingYield | null): string {
+  if (!y) return '';
+  if (y[0] === 'Until_my_turn') return 'Until my turn';
+  if (y[0] === 'Until_combat') return 'Until combat';
+  return 'Smart yield';
+}
+
 export type ClientMsg =
   | [
       'Hello',
@@ -377,6 +489,13 @@ export type ClientMsg =
     ]
   | ['Control_bot', { seq: number; seat: Seat; action: BotControlAction }]
   | ['List_bot_presets', { seq: number }]
+  | ['Set_rules_mode', { seq: number; mode: RulesMode }]
+  | ['Load_preset_deck', { seq: number; preset_id: string }]
+  | ['Fill_bots_and_start_rules', { seq: number; engine: BotEngine }]
+  | ['Start_rules_game', { seq: number; seed?: number | null }]
+  | ['Rules_action', { seq: number; action: RulesAction }]
+  | ['Set_rules_standing_yield', { seq: number; standing_yield?: RulesStandingYield | null }]
+  | ['Set_rules_hold_priority', { seq: number; hold_priority: boolean }]
   | ['Ping', { ts: number }];
 
 export interface ServerViewPayload {
@@ -405,6 +524,7 @@ export type ServerMsg =
         has_human_players: boolean;
       },
     ]
+  | ['Rules_state', RulesStateView]
   | ['Import_result', { seq: number; imported_cards: number; warnings: string[] }]
   | ['Error', { seq: number | null; message: string }]
   | ['Pong', { ts: number }];

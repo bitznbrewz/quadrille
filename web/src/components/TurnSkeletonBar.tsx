@@ -6,6 +6,9 @@ import {
   CardRef,
   Command,
   PlayerView,
+  RulesAction,
+  RulesStandingYield,
+  RulesStateView,
   Seat,
   StepName,
   TableView,
@@ -13,6 +16,7 @@ import {
   activeFace,
   cmd,
   faceImageUrl,
+  formatStandingYield,
   resolveCard,
 } from '../protocol';
 import { tableStore, useDragMeta } from '../store/tableStore';
@@ -23,6 +27,10 @@ interface TurnSkeletonBarProps {
   catalog: ReadonlyMap<number, CardRef>;
   mySeat: Seat | null;
   selfPlayer: PlayerView | null;
+  rulesState?: RulesStateView | null;
+  onRulesAction?: (action: RulesAction) => void;
+  onSetStandingYield?: (y: RulesStandingYield | null) => void;
+  onSetHoldPriority?: (hold: boolean) => void;
   onCommand: (c: Command) => number;
   onOpenStackModal: () => void;
   onOpenContextMenu: (e: React.MouseEvent, target: ContextMenuTarget) => void;
@@ -59,6 +67,10 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
     catalog,
     mySeat,
     selfPlayer,
+    rulesState,
+    onRulesAction,
+    onSetStandingYield,
+    onSetHoldPriority,
     onCommand,
     onOpenStackModal,
     onOpenContextMenu,
@@ -66,13 +78,30 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
   }) => {
     const drag = useDragMeta();
     const canAct = mySeat !== null;
+    const isRulesActive =
+      rulesState?.mode[0] === 'Rules_enforced' && rulesState.phase[0] === 'Active';
+    const isRulesEnforced = rulesState?.mode[0] === 'Rules_enforced';
     const activePlayer = view.players.find((p) => p.seat === view.active_player);
     const priorityPlayer =
       view.priority !== null ? view.players.find((p) => p.seat === view.priority) : null;
-    const isMyPriority = mySeat !== null && view.priority === mySeat;
+    const awaitingPlayer =
+      rulesState && rulesState.awaiting_seat !== null
+        ? view.players.find((p) => p.seat === rulesState.awaiting_seat) ?? null
+        : null;
+    const isMyPriority = isRulesActive
+      ? mySeat !== null && rulesState?.pending_prompt?.[0] === 'Priority'
+      : mySeat !== null && view.priority === mySeat;
+    const isAwaitingMe =
+      isRulesActive && mySeat !== null && rulesState?.awaiting_seat === mySeat;
+    const priorityChoices =
+      isRulesActive && rulesState?.pending_prompt?.[0] === 'Priority'
+        ? rulesState.pending_prompt[1].choices
+        : [];
+    const nonPassPlayCount = priorityChoices.filter((c) => c.kind[0] !== 'Pass').length;
+
     const currentStep: StepName = view.step[0];
     const myAutoPass = selfPlayer?.auto_pass[0] ?? 'Off';
-    const isStackDropActive = drag?.activeDropZone === 'stack';
+    const isStackDropActive = !isRulesActive && drag?.activeDropZone === 'stack';
 
     const handleAutoPassChange = (val: string) => {
       const mode: AutoPassMode =
@@ -96,6 +125,21 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
       if (arr.target[0] === 'Object') targetedObjectIds.add(arr.target[1]);
     }
 
+    const rulesPromptTitle = (() => {
+      if (!isRulesActive || !rulesState) return null;
+      if (rulesState.pending_prompt?.[0] === 'Priority') {
+        if (nonPassPlayCount > 0) {
+          return `YOUR PRIORITY · ${nonPassPlayCount} ${nonPassPlayCount === 1 ? 'play' : 'plays'}`;
+        }
+        return 'FULL CONTROL · Pass only';
+      }
+      if (rulesState.pending_prompt?.[0] === 'Declare_attackers') return 'DECLARE ATTACKERS';
+      if (rulesState.pending_prompt?.[0] === 'Declare_blockers') return 'DECLARE BLOCKERS';
+      if (rulesState.pending_prompt?.[0] === 'Choose_options') return 'DECISION REQUIRED';
+      if (awaitingPlayer) return `Waiting: ${awaitingPlayer.name}`;
+      return 'Resolving…';
+    })();
+
     return (
       <div className="arena-mid-ribbon">
         <div className="center-bar">
@@ -105,14 +149,23 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
             <span className="turn-active-name">{activePlayer?.name ?? '—'}</span>
           </div>
 
-          <div className="step-strip" title="Click any step to jump manually">
+          <div
+            className={`step-strip ${isRulesEnforced ? 'is-rules-locked' : ''}`}
+            title={
+              isRulesEnforced
+                ? 'Steps advance automatically under CR rules'
+                : 'Click any step to jump manually'
+            }
+          >
             {ALL_STEPS.map((st) => (
               <button
                 key={st.key}
                 className={`step-chip ${currentStep === st.key ? 'active' : ''}`}
-                disabled={!canAct}
+                disabled={!canAct || isRulesEnforced}
                 title={st.label}
-                onClick={() => onCommand(cmd.setStep([st.key]))}
+                onClick={() => {
+                  if (!isRulesEnforced) onCommand(cmd.setStep([st.key]));
+                }}
               >
                 {currentStep === st.key && <span className="step-dot" />}
                 {st.short}
@@ -120,7 +173,7 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
             ))}
           </div>
 
-          {canAct && (
+          {canAct && !isRulesEnforced && (
             <div className="topbar-group">
               <select
                 value={myAutoPass}
@@ -141,6 +194,42 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
               </button>
             </div>
           )}
+
+          {canAct && isRulesActive && rulesState && (
+            <div className="topbar-group rules-autopass-bar">
+              {rulesState.auto_passes_compressed > 0 && (
+                <span
+                  className="rules-compressed-pill"
+                  title={`${rulesState.auto_passes_compressed} empty priority windows automatically compressed`}
+                >
+                  ⚡ {rulesState.auto_passes_compressed} auto-passed
+                </span>
+              )}
+
+              {rulesState.my_standing_yield && (
+                <span className="rules-yield-active-pill">
+                  <span>Yielding: {formatStandingYield(rulesState.my_standing_yield)}</span>
+                  <button
+                    type="button"
+                    className="rules-yield-cancel-btn"
+                    onClick={() => onSetStandingYield?.(null)}
+                    title="Cancel standing yield"
+                  >
+                    Cancel ✕
+                  </button>
+                </span>
+              )}
+
+              <button
+                type="button"
+                className={`rules-hold-toggle ${rulesState.my_hold_priority ? 'is-full-control' : 'is-smart'}`}
+                onClick={() => onSetHoldPriority?.(!rulesState.my_hold_priority)}
+                title="Smart Auto-Pass automatically passes when you have no legal plays (tapped out / no instants). Turn on Full Control to stop at every priority window."
+              >
+                {rulesState.my_hold_priority ? 'Full Control: ON' : 'Auto-Pass: Smart'}
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Co-Located Center Horizon: LIFO Stack + Priority Command Lockup */}
@@ -149,14 +238,14 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
             className={`stack-strip ${isStackDropActive ? 'drop-target-active' : ''} ${
               view.stack.length > 0 ? 'has-items' : ''
             }`}
-            data-drop-zone="stack"
+            data-drop-zone={isRulesActive ? undefined : 'stack'}
           >
             <div className="stack-head-badge">
               <span className="stack-head-title">STACK</span>
               <span className="stack-head-count">{view.stack.length}</span>
             </div>
 
-            {canAct && (
+            {canAct && !isRulesEnforced && (
               <button className="stack-pill-btn" onClick={onOpenStackModal}>
                 + Trigger
               </button>
@@ -164,9 +253,11 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
 
             {view.stack.length === 0 ? (
               <span className="stack-empty-msg">
-                {isStackDropActive
-                  ? 'Release now to cast onto the Stack!'
-                  : 'Empty — drag any spell upward from hand or right-click to cast'}
+                {isRulesEnforced
+                  ? 'Stack is empty — spells and abilities resolve LIFO'
+                  : isStackDropActive
+                    ? 'Release now to cast onto the Stack!'
+                    : 'Empty — drag any spell upward from hand or right-click to cast'}
               </span>
             ) : (
               <div className="stack-items-scroll">
@@ -231,7 +322,7 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
 
                       {isTargeted && <span className="stack-targeted-tag">TARGETED</span>}
 
-                      {canAct && (
+                      {canAct && !isRulesEnforced && (
                         <div className="stack-pill-controls">
                           {isTop && (
                             <button
@@ -265,34 +356,100 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
             )}
           </div>
 
-          <div className={`priority-dock ${isMyPriority ? 'my-priority' : ''}`}>
-            <span className="priority-indicator">
-              {isMyPriority && <span className="priority-dot" />}
-              {priorityPlayer
-                ? isMyPriority
-                  ? 'YOUR PRIORITY'
-                  : `Prio: ${priorityPlayer.name}`
-                : 'No Priority'}
-            </span>
-            {canAct && (
-              <div className="priority-actions">
-                <button
-                  className={`pass-btn ${isMyPriority ? 'pass-cta' : ''}`}
-                  onClick={() => onCommand(cmd.passPriority())}
-                  title="Shortcut: Space"
-                >
-                  Pass <span className="kbd-pill">Space</span>
-                </button>
-                <button
-                  className="btn-hold"
-                  onClick={() => onCommand(cmd.reopenPriority())}
-                  title="Reopen the priority round if someone passed too fast (Shortcut: H)"
-                >
-                  Hold!
-                </button>
-              </div>
-            )}
-          </div>
+          {isRulesActive && rulesState ? (
+            <div className={`priority-dock rules-priority-dock ${isAwaitingMe ? 'my-priority' : ''}`}>
+              <span className="priority-indicator">
+                {isAwaitingMe && <span className="priority-dot" />}
+                {rulesPromptTitle}
+              </span>
+              {canAct && rulesState.pending_prompt?.[0] === 'Priority' && (
+                <div className="rules-priority-controls">
+                  <button
+                    type="button"
+                    className="pass-btn pass-cta"
+                    onClick={() => onRulesAction?.(['Pass', { standing_yield: null }])}
+                    title="Pass priority once (Shortcut: Space)"
+                  >
+                    Pass <span className="kbd-pill">Space</span>
+                  </button>
+                  <div className="rules-yield-row">
+                    <button
+                      type="button"
+                      className="rules-yield-btn"
+                      onClick={() =>
+                        onRulesAction?.(['Pass', { standing_yield: ['Until_my_turn'] }])
+                      }
+                      title="Pass and auto-yield until your next turn"
+                    >
+                      Yield: My Turn
+                    </button>
+                    <button
+                      type="button"
+                      className="rules-yield-btn"
+                      onClick={() =>
+                        onRulesAction?.(['Pass', { standing_yield: ['Until_combat'] }])
+                      }
+                      title="Pass and auto-yield until combat"
+                    >
+                      Yield: Combat
+                    </button>
+                    <button
+                      type="button"
+                      className="rules-yield-btn smart"
+                      onClick={() =>
+                        onRulesAction?.(['Pass', { standing_yield: ['Wake_on_high_leverage'] }])
+                      }
+                      title="Auto-yield unless a high-leverage threat or stack spell requires your attention"
+                    >
+                      Smart Yield
+                    </button>
+                  </div>
+                </div>
+              )}
+              {canAct &&
+                rulesState.pending_prompt?.[0] !== 'Priority' &&
+                rulesState.my_standing_yield && (
+                  <div className="priority-actions">
+                    <button
+                      type="button"
+                      className="btn-hold"
+                      onClick={() => onSetStandingYield?.(null)}
+                    >
+                      Cancel Yield ({formatStandingYield(rulesState.my_standing_yield)})
+                    </button>
+                  </div>
+                )}
+            </div>
+          ) : (
+            <div className={`priority-dock ${isMyPriority ? 'my-priority' : ''}`}>
+              <span className="priority-indicator">
+                {isMyPriority && <span className="priority-dot" />}
+                {priorityPlayer
+                  ? isMyPriority
+                    ? 'YOUR PRIORITY'
+                    : `Prio: ${priorityPlayer.name}`
+                  : 'No Priority'}
+              </span>
+              {canAct && !isRulesEnforced && (
+                <div className="priority-actions">
+                  <button
+                    className={`pass-btn ${isMyPriority ? 'pass-cta' : ''}`}
+                    onClick={() => onCommand(cmd.passPriority())}
+                    title="Shortcut: Space"
+                  >
+                    Pass <span className="kbd-pill">Space</span>
+                  </button>
+                  <button
+                    className="btn-hold"
+                    onClick={() => onCommand(cmd.reopenPriority())}
+                    title="Reopen the priority round if someone passed too fast (Shortcut: H)"
+                  >
+                    Hold!
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
     );

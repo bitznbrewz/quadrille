@@ -19,6 +19,10 @@ export interface CardTileProps {
   imageTier?: CardImageTier;
   selected?: boolean;
   castableHint?: boolean;
+  castableLabel?: string;
+  playableGlow?: boolean;
+  dimmed?: boolean;
+  combatRole?: 'attacker' | 'blocker' | null;
   isDraggingOut?: boolean;
   isAttachedChild?: boolean;
   stackCount?: number;
@@ -55,6 +59,10 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
     imageTier,
     selected = false,
     castableHint = false,
+    castableLabel = 'CAST',
+    playableGlow = false,
+    dimmed = false,
+    combatRole = null,
     isDraggingOut = false,
     isAttachedChild = false,
     stackCount,
@@ -125,6 +133,10 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
     if (tapped) classes.push('is-tapped');
     if (selected) classes.push('selected');
     if (castableHint) classes.push('castable-rim');
+    if (playableGlow) classes.push('rules-playable');
+    if (dimmed) classes.push('rules-dimmed');
+    if (combatRole === 'attacker') classes.push('combat-attacker');
+    if (combatRole === 'blocker') classes.push('combat-blocker');
     if (obj?.is_commander) classes.push('is-commander');
     if (isDraggingOut) classes.push('dragging-origin');
     if (isAttachedChild) classes.push('attached-child');
@@ -215,11 +227,17 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
           )}
         </div>
 
-        {castableHint && <span className="card-cast-tab">CAST</span>}
+        {castableHint && (
+          <span className={`card-cast-tab ${castableLabel === 'LAND' ? 'is-land' : ''}`}>
+            {castableLabel}
+          </span>
+        )}
 
         {obj && (
           <>
             <div className="card-overlay-badges">
+              {combatRole === 'attacker' && <span className="card-badge atk">ATK</span>}
+              {combatRole === 'blocker' && <span className="card-badge blk">BLK</span>}
               {obj.is_commander && <span className="card-badge cmd">CMDR</span>}
               {obj.does_not_untap && <span className="card-badge dnu">LOCKED</span>}
               {(obj.revealed_to_all || obj.revealed_to_seats.length > 0) && (

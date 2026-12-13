@@ -15,6 +15,9 @@ interface OpponentFocusDrawerProps {
   allPlayers: PlayerView[];
   catalog: ReadonlyMap<number, CardRef>;
   mySeat: Seat | null;
+  isRulesActive?: boolean;
+  attackingIds?: ReadonlySet<number>;
+  blockingIds?: ReadonlySet<number>;
   pendingPickMode: 'none' | 'attach' | 'arrow';
   onCommand: (c: Command) => number;
   onOpenContextMenu: (e: React.MouseEvent, target: ContextMenuTarget) => void;
@@ -33,6 +36,9 @@ export const OpponentFocusDrawer: React.FC<OpponentFocusDrawerProps> = ({
   allPlayers,
   catalog,
   mySeat,
+  isRulesActive = false,
+  attackingIds,
+  blockingIds,
   pendingPickMode,
   onCommand,
   onOpenContextMenu,
@@ -55,7 +61,7 @@ export const OpponentFocusDrawer: React.FC<OpponentFocusDrawerProps> = ({
         </div>
 
         <div className="focus-drawer-actions">
-          {canAct && (
+          {canAct && !isRulesActive && (
             <>
               <button onClick={() => onCommand(cmd.adjustLife(opponent.seat, -1))}>-1 Life</button>
               <button onClick={() => onCommand(cmd.adjustLife(opponent.seat, 1))}>+1 Life</button>
@@ -90,6 +96,9 @@ export const OpponentFocusDrawer: React.FC<OpponentFocusDrawerProps> = ({
           mySeat={mySeat}
           imageTier="normal"
           arrowAnchorScope="drawer"
+          isRulesActive={isRulesActive}
+          attackingIds={attackingIds}
+          blockingIds={blockingIds}
           pendingPickMode={pendingPickMode}
           onCommand={onCommand}
           onOpenContextMenu={onOpenContextMenu}
