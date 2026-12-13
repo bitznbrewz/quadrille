@@ -1,0 +1,38 @@
+(** Deck conversion and Scryfall art lookup for Rules-Enforced VTT mode. *)
+
+open! Core
+open Async
+open Quadrille_table
+
+type prepared_deck =
+  { deck : Quadrille_rules.Deck.t
+  ; card_art : Card_ref.t String.Map.t
+  ; commander_name : string
+  ; deck_name : string
+  }
+
+(** Convert Scryfall-resolved or tabletop [Card_ref.t] lists into a validated
+    [Quadrille_rules.Deck.t] paired with a lowercase card-name art lookup map. *)
+val of_card_refs
+  :  name:string
+  -> ?primer:string
+  -> commanders:Card_ref.t list
+  -> mainboard:Card_ref.t list
+  -> unit
+  -> (prepared_deck, string) Result.t
+
+(** Load a tabletop preset into a [prepared_deck].
+    [`Pod_deck] presets preserve the exact [Quadrille_rules.Deck.t] without any lossy
+    round-trip while enriching [card_art] via Scryfall (with offline fallback).
+    [`Text_deck] presets resolve via Scryfall and convert with [of_card_refs]. *)
+val of_preset
+  :  scryfall:Scryfall.t
+  -> Bot_decks.Preset.t
+  -> (prepared_deck, string) Deferred.Result.t
+
+(** Look up a Scryfall-enriched [Card_ref.t] for a rules-engine [Oracle_card.t],
+    falling back cleanly to [Bot_decks.oracle_card_to_card_ref] (including tokens). *)
+val lookup_card_ref
+  :  art_by_name:Card_ref.t String.Map.t
+  -> Quadrille_protocol.Card.Oracle_card.t
+  -> Card_ref.t

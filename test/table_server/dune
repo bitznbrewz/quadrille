@@ -11,6 +11,8 @@
   core_unix
   core_unix.filename_unix
   expect_test_helpers_core
+  quadrille_protocol
+  quadrille_rules
   quadrille_table
   quadrille_table_server
   uri

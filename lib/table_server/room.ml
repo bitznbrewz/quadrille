@@ -1354,7 +1354,21 @@ module Manager = struct
                         then (
                           Hashtbl.remove room.bots seat;
                           broadcast_bots t room));
-                     return ())))))
+                     return ()))
+            | Ok
+                (Protocol.Client_msg.Set_rules_mode { seq; _ }
+                | Protocol.Client_msg.Load_preset_deck { seq; _ }
+                | Protocol.Client_msg.Fill_bots_and_start_rules { seq; _ }
+                | Protocol.Client_msg.Start_rules_game { seq; _ }
+                | Protocol.Client_msg.Rules_action { seq; _ }
+                | Protocol.Client_msg.Set_rules_standing_yield { seq; _ }
+                | Protocol.Client_msg.Set_rules_hold_priority { seq; _ }) ->
+              ignore
+                (send_msg_bounded
+                   writer
+                   (Protocol.Server_msg.Error
+                      { seq = Some seq; message = "Rules mode not wired yet" }));
+              return ())))
   ;;
 
   let flush_all t =

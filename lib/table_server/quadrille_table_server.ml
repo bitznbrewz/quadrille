@@ -8,6 +8,8 @@ module Bot_macros = Bot_macros
 module Bot_decks = Bot_decks
 module Bot_bridge = Bot_bridge
 module Bot_seat = Bot_seat
+module Rules_deck = Rules_deck
+module Rules_log = Rules_log
 module Room = Room
 
 type t =
