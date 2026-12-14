@@ -10,7 +10,7 @@
 
 **Quadrille** is an OCaml 5 monorepo (built in Jane Street's `Core` / `Async` / `ppx_expect` style) uniting three tightly connected Commander (EDH) simulation systems:
 
-1. **Monte Carlo Goldfish Simulator (`quadrille.goldfish`)** — Fast multi-domain OCaml 5 goldfishing with London mulligans, mana-curve & combo-assembly analytics, pluggable strategies, and a 6,000+ card S-expression catalog (`catalogs/edh_staples.sexp`).
+1. **Monte Carlo Goldfish Simulator (`quadrille.goldfish`)** — Fast multi-domain OCaml 5 goldfishing with London mulligans, mana-curve & combo-assembly analytics, pluggable strategies, and a 10,000+ card S-expression catalog (`catalogs/edh_staples.sexp`).
 2. **Authoritative OCaml Rules Engine (`quadrille.rules`)** — Typed `Engine_intf.S` boundary, deterministic RNG (`Splittable_random`), Commander legality validation, Comprehensive Rules lookup (`Rules_lookup`), and `Core_engine` (serving both as a high-speed test double and the home for the full OCaml Comprehensive Rules kernel).
 3. **Fourtop 4-Player Pod Simulator (`quadrille.pod` & `quadrille.protocol`)** — Multi-agent Commander playtester where four isolated AI seats pilot real decks over `Async_rpc` (`Bin_prot`) or NDJSON, see only legal hidden-information views (`Seat_view.t`), negotiate non-binding deals through turn-structured table talk (`Social_ledger`), and run faster than real time against local LLM endpoints (e.g., NVIDIA Flare / `llama.cpp`) or heuristic bots.
 
@@ -70,7 +70,7 @@ opam exec --switch=oxcaml -- dune exec quadrille -- goldfish simulate decks/aesi
   -n 2000 -t 8 -s ramp-first --domains 4 \
   --goal commander --goal mana:6 --goal lands:5
 
-# Track combo assembly with the 6k-card compiled EDH catalog
+# Track combo assembly with the 10k-card compiled EDH catalog
 opam exec --switch=oxcaml -- dune exec quadrille -- goldfish simulate decks/prosper_rakdos_treasure.txt \
   --catalog catalogs/edh_staples.sexp -n 5000 -t 10 --domains 8 \
   --goal commander --goal mana:6
@@ -134,7 +134,7 @@ Share the resulting `https://.../?room=<your-room>` link with your playgroup.
 | Path | Library / Purpose |
 | :--- | :--- |
 | `bin/` | Unified `quadrille` CLI (`main.ml`, `pod_cli.ml`, `goldfish_cli.ml`, `bracket_cli.ml`, `table_cli.ml`) |
-| `lib/core/` | `quadrille.core` — Shared canonical `Color`, `Color_identity`, `Mana` / `Mana_cost` parser & exact bipartite pip solver, `Card_metadata` (MDFC/split/adventure/transform), unified `Decklist` (`.txt` & pod JSON), 6k-card `Catalog` + auditor, and Commander `Bracket` classifier |
+| `lib/core/` | `quadrille.core` — Shared canonical `Color`, `Color_identity`, `Mana` / `Mana_cost` parser & exact bipartite pip solver, `Card_metadata` (MDFC/split/adventure/transform), unified `Decklist` (`.txt` & pod JSON), 10k-card `Catalog` + auditor, and Commander `Bracket` classifier |
 | `lib/protocol/` | `quadrille.protocol` — Seats, IDs, phases, cards, legal actions, hidden-info `Seat_view.t`, `Table_talk` + `Social_ledger`, deterministic `Event.t`, and `Rpc_protocol` |
 | `lib/rules_engine/` | `quadrille.rules` — `Engine_intf.S`, `Core_engine`, `Deck`, `Sample_decks`, `Rules_lookup`, and future OCaml Comprehensive Rules kernel |
 | `lib/pod/` | `quadrille.pod` — Functorized `Match_runner.Make`, `Rpc_server`, `Seat_agent`, `Openai_agent` (Sparky Flare / `llama.cpp` telemetry & JSON salvage), and `Heuristic_agent` |
@@ -142,10 +142,10 @@ Share the resulting `https://.../?room=<your-room>` link with your playgroup.
 | `lib/table/` | `quadrille.table` — Pure immutable tabletop core (`State`, `View`, `History`, `Rng`, turn/priority skeleton, hidden-info firewall) |
 | `lib/table_server/` | `quadrille.table_server` — `cohttp-async` + `cohttp_async_websocket` server, room persistence, seat tokens, Scryfall bulk deck importer, and in-process Fourtop AI bots (`Bot_macros`, `Bot_decks`, `Bot_bridge`, `Bot_seat`) |
 | `web/` | TypeScript / React / Vite browser frontend for Quadrille Table (builds to gitignored `web/dist/`) |
-| `test/core/` | `ppx_expect` suite for `quadrille.core` mana parsing, exact bipartite solver property/differential tests, multi-face metadata, decklists, and 6k catalog auditing |
+| `test/core/` | `ppx_expect` suite for `quadrille.core` mana parsing, exact bipartite solver property/differential tests, multi-face metadata, decklists, and 10k catalog auditing |
 | `test/pod/` | `ppx_expect` suite for protocol, hidden-info invariants, RPC round-trip, and LLM request shaping |
 | `test/goldfish/` | `ppx_expect` suite for mana solver, deck validation, London mulligans, strategies, and domain parity |
-| `catalogs/` | Pre-compiled 6,000+ card Commander S-expression catalog (`edh_staples.sexp`) |
+| `catalogs/` | Pre-compiled 10,000+ card Commander S-expression catalog (`edh_staples.sexp`) |
 | `decks/` | Sample legal 100-card Commander decklists (`aesi_simic_ramp.txt`, `prosper_rakdos_treasure.txt`) |
 | `data/` | Exported 4-deck Bracket 3 playgroup pod (`playgroup_pod.json`); place local Scryfall `oracle-cards.jsonl.gz` here (gitignored) |
 | `tools/` | Offline Scryfall/catalog scripts (`export_playgroup_pod.py`, `compile_catalog.py`, `audit_catalog.py`) |
@@ -157,7 +157,7 @@ Share the resulting `https://.../?room=<your-room>` link with your playgroup.
 
 The repository is intentionally split along module boundaries so multiple contributors or agents can work in parallel worktrees with minimal merge conflicts:
 
-- **`lib/core/`** owns shared canonical domain types (`Color`, `Color_identity`, `Mana` parser & exact bipartite pip solver, `Card_metadata`, `Decklist`, and the 6,000+ card `Catalog` bridge).
+- **`lib/core/`** owns shared canonical domain types (`Color`, `Color_identity`, `Mana` parser & exact bipartite pip solver, `Card_metadata`, `Decklist`, and the 10,000+ card `Catalog` bridge).
 - **`lib/rules_engine/`** owns MTG rules execution behind `Engine_intf.S` (the OCaml Comprehensive Rules kernel, layer evaluator, stack/triggers, mana solver, and card effect DSL).
 - **`lib/pod/` & `lib/protocol/`** own table orchestration, `Async_rpc` / NDJSON networking, hidden-information projection, table talk / `Social_ledger`, prompt engineering, and Sparky/LLM batching.
 - **`lib/goldfish/`** owns high-throughput single-player Monte Carlo goldfishing and statistical reporting.

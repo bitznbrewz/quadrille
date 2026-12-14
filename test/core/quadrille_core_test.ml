@@ -429,7 +429,7 @@ let%expect_test "Decklist parser handles Moxfield, Archidekt, partners, sideboar
     |}]
 ;;
 
-let%expect_test "Catalog loads 6,026-card sexp, extracts traits, and audits all 400 playgroup pod cards" =
+let%expect_test "Catalog loads 10,010-card sexp, extracts traits, and audits all 400 playgroup pod cards" =
   let catalog =
     Catalog.load_sexp_file "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
   in
@@ -456,7 +456,7 @@ let%expect_test "Catalog loads 6,026-card sexp, extracts traits, and audits all 
         (per_seat : (string * string * int * int * int * int) list)];
   [%expect {|
     ("catalog & pod audit"
-      (catalog_size  6026)
+      (catalog_size  10010)
       (sol_ring_rock true)
       (sol_ring_mana 2)
       (sol_ring_roles (Mana_producer Ramp))
