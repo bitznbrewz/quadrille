@@ -212,6 +212,25 @@ let detach_dependents t obj_id =
   }
 ;;
 
+let would_create_attachment_cycle t ~source_id ~target_id =
+  let max_steps = List.length t.objects + 1 in
+  let rec loop current steps visited =
+    if current = source_id
+    then true
+    else if steps >= max_steps || Set.mem visited current
+    then true
+    else (
+      let visited = Set.add visited current in
+      match find_object t current with
+      | None -> false
+      | Some obj ->
+        (match obj.attached_to with
+         | None -> false
+         | Some next_id -> loop next_id (steps + 1) visited))
+  in
+  loop target_id 0 Int.Set.empty
+;;
+
 let remove_stack_item_for_card t obj_id =
   let matching, rest =
     List.partition_tf t.stack ~f:(fun item ->
@@ -799,6 +818,16 @@ let check_seat t seat =
   else Or_error.errorf "Unknown seat %d" seat
 ;;
 
+let validate_reveal_audience t = function
+  | Reveal_audience.Everyone -> Ok Reveal_audience.Everyone
+  | Reveal_audience.Seats [] ->
+    Or_error.error_string "No target seats specified for reveal"
+  | Reveal_audience.Seats seats ->
+    let open Result.Let_syntax in
+    let%map () = List.fold_result seats ~init:() ~f:(fun () s -> check_seat t s) in
+    Reveal_audience.Seats (List.dedup_and_sort ~compare:Int.compare seats)
+;;
+
 let check_object_accessible ~actor (obj : Table_object.t) =
   match obj.zone with
   | Zone.Library _ ->
@@ -833,26 +862,42 @@ let has_vigilance (obj : Table_object.t) =
 
 let check_target_not_hidden t (target : Target.t) =
   match target with
-  | Target.Player _ | Target.Stack_item _ -> Ok ()
+  | Target.Player s -> check_seat t s
+  | Target.Stack_item sid ->
+    if List.exists t.stack ~f:(fun item -> item.id = sid)
+    then Ok ()
+    else Or_error.errorf "Stack item %d not found" sid
   | Target.Object oid ->
     (match find_object t oid with
+     | None -> Or_error.errorf "Target object %d not found" oid
      | Some obj when Zone.is_hidden obj.zone ->
        Or_error.error_string "Cannot target a card in a hidden zone"
-     | _ -> Ok ())
+     | Some _ -> Ok ())
 ;;
 
 let check_arrow_source_not_hidden t (source : Arrow_source.t) =
   match source with
-  | Arrow_source.Stack_item _ -> Ok ()
+  | Arrow_source.Stack_item sid ->
+    if List.exists t.stack ~f:(fun item -> item.id = sid)
+    then Ok ()
+    else Or_error.errorf "Stack item %d not found" sid
   | Arrow_source.Object oid ->
     (match find_object t oid with
+     | None -> Or_error.errorf "Source object %d not found" oid
      | Some obj when Zone.is_hidden obj.zone ->
        Or_error.error_string "Cannot source an arrow from a card in a hidden zone"
-     | _ -> Ok ())
+     | Some _ -> Ok ())
+;;
+
+let has_card_on_stack t obj_id =
+  List.exists t.stack ~f:(fun item ->
+    match item.kind with
+    | Stack_item_kind.Card cid -> cid = obj_id
+    | Stack_item_kind.Placeholder _ -> false)
 ;;
 
 let push_moved_card_to_stack_if_needed t ~actor ~dest_zone (moved : Table_object.t) =
-  if Zone.equal dest_zone Zone.Stack
+  if Zone.equal dest_zone Zone.Stack && not (has_card_on_stack t moved.id)
   then (
     let sid, t = alloc_stack_item_id t in
     let item : Stack_item.t =
@@ -1515,6 +1560,7 @@ let apply_with_events t ~actor (cmd : Command.t) =
     Ok (t, [ log ], [])
   | Command.Reveal_objects { object_ids; audience } ->
     let t = clear_reopen t in
+    let%bind audience = validate_reveal_audience t audience in
     if List.is_empty object_ids
     then Or_error.error_string "No objects specified to reveal"
     else (
@@ -1532,9 +1578,9 @@ let apply_with_events t ~actor (cmd : Command.t) =
       let apply_reveal (o : Table_object.t) =
         match audience with
         | Reveal_audience.Everyone -> { o with revealed_to_all = true }
-        | Reveal_audience.Seats seats ->
+        | Reveal_audience.Seats valid_targets ->
           let merged =
-            List.dedup_and_sort ~compare:Int.compare (o.revealed_to_seats @ seats)
+            List.dedup_and_sort ~compare:Int.compare (o.revealed_to_seats @ valid_targets)
           in
           { o with revealed_to_seats = merged }
       in
@@ -1555,8 +1601,7 @@ let apply_with_events t ~actor (cmd : Command.t) =
             ~kind:Log_kind.Action
             ~revealed_hidden_info_to:(List.map t.players ~f:(fun p -> p.seat))
             (sprintf "%s reveals %s to everyone." (player_name t actor) names)
-        | Reveal_audience.Seats seats ->
-          let valid_targets = List.filter seats ~f:(valid_seat t) in
+        | Reveal_audience.Seats valid_targets ->
           let target_names =
             List.map valid_targets ~f:(player_name t) |> String.concat ~sep:", "
           in
@@ -1584,6 +1629,7 @@ let apply_with_events t ~actor (cmd : Command.t) =
       in
       Ok (t, [ log ], []))
   | Command.Reveal_hand { audience } ->
+    let%bind audience = validate_reveal_audience t audience in
     let hand_ids =
       objects_in_zone t (Zone.Hand actor) |> List.map ~f:(fun o -> o.id)
     in
@@ -1607,10 +1653,12 @@ let apply_with_events t ~actor (cmd : Command.t) =
           then (
             match audience with
             | Reveal_audience.Everyone -> { o with revealed_to_all = true }
-            | Reveal_audience.Seats seats ->
+            | Reveal_audience.Seats valid_targets ->
               { o with
                 revealed_to_seats =
-                  List.dedup_and_sort ~compare:Int.compare (o.revealed_to_seats @ seats)
+                  List.dedup_and_sort
+                    ~compare:Int.compare
+                    (o.revealed_to_seats @ valid_targets)
               })
           else o)
       in
@@ -1625,8 +1673,7 @@ let apply_with_events t ~actor (cmd : Command.t) =
             ~kind:Log_kind.Action
             ~revealed_hidden_info_to:(List.map t.players ~f:(fun p -> p.seat))
             (sprintf "%s reveals their hand to everyone: %s." (player_name t actor) names)
-        | Reveal_audience.Seats seats ->
-          let valid_targets = List.filter seats ~f:(valid_seat t) in
+        | Reveal_audience.Seats valid_targets ->
           let target_names =
             List.map valid_targets ~f:(player_name t) |> String.concat ~sep:", "
           in
@@ -2187,8 +2234,16 @@ let apply_with_events t ~actor (cmd : Command.t) =
         | Some o -> Ok o
         | None -> Or_error.errorf "Target object %d not found" target_object_id
       in
-      let%bind () = check_public_zone ~actor obj in
-      let%bind () = check_public_zone ~actor target in
+      let%bind () =
+        match obj.zone, target.zone with
+        | Zone.Battlefield _, Zone.Battlefield _ -> Ok ()
+        | _ -> Or_error.error_string "Can only attach permanents on the battlefield"
+      in
+      let%bind () =
+        if would_create_attachment_cycle t ~source_id:object_id ~target_id:target_object_id
+        then Or_error.error_string "Cannot create circular attachment"
+        else Ok ()
+      in
       let objects =
         List.map t.objects ~f:(fun o ->
           if o.id = object_id then { o with attached_to = Some target_object_id } else o)
@@ -2421,6 +2476,11 @@ let apply_with_events t ~actor (cmd : Command.t) =
       | None -> Or_error.errorf "Object %d not found" object_id
     in
     let%bind () = check_object_accessible ~actor obj in
+    let%bind () =
+      if Zone.equal obj.zone Zone.Stack
+      then Or_error.error_string "Card is already on the stack"
+      else Ok ()
+    in
     let%bind () =
       if obj.face_down && obj.controller <> actor && obj.owner <> actor
       then Or_error.error_string "Cannot cast another player's face-down card"
@@ -2862,4 +2922,113 @@ let apply t ~actor cmd =
   match apply_with_events t ~actor cmd with
   | Error _ as err -> err
   | Ok (t', logs, _events) -> Ok (t', logs)
+;;
+
+let invariant (t : t) : unit =
+  Invariant.invariant ~here:[%here] t [%sexp_of: t] (fun () ->
+    let n = List.length t.players in
+    assert (n >= 0 && n <= Seat.max_seats);
+    List.iteri t.players ~f:(fun idx (p : Player.t) -> assert (p.seat = idx));
+    if n = 0
+    then (
+      assert (t.active_player = 0);
+      assert (Option.is_none t.priority);
+      assert (List.is_empty t.passed_seats);
+      assert (Option.is_none t.reopen_snapshot);
+      assert (List.is_empty t.objects);
+      assert (List.is_empty t.stack);
+      assert (List.is_empty t.arrows);
+      assert (List.is_empty t.library_views))
+    else (
+      assert (valid_seat t t.active_player);
+      Option.iter t.priority ~f:(fun s -> assert (valid_seat t s));
+      assert (not (List.contains_dup t.passed_seats ~compare:Int.compare));
+      List.iter t.passed_seats ~f:(fun s -> assert (valid_seat t s));
+      Option.iter t.reopen_snapshot ~f:(fun (snap : Reopen_snapshot.t) ->
+        assert (snap.turn_number >= 1 && valid_seat t snap.active_player)));
+    let object_by_id =
+      List.fold t.objects ~init:Int.Map.empty ~f:(fun acc (o : Table_object.t) ->
+        assert (not (Map.mem acc o.id));
+        assert (o.id >= 1 && o.id < t.next_object_id);
+        assert (valid_seat t o.owner);
+        assert (valid_seat t o.controller);
+        assert (o.stack_count >= 1);
+        assert (not (List.contains_dup o.revealed_to_seats ~compare:Int.compare));
+        List.iter o.revealed_to_seats ~f:(fun s -> assert (valid_seat t s));
+        Map.set acc ~key:o.id ~data:o)
+    in
+    List.iter t.objects ~f:(fun (o : Table_object.t) ->
+      (match o.zone with
+       | Zone.Library s
+       | Zone.Hand s
+       | Zone.Graveyard s
+       | Zone.Exile s
+       | Zone.Command s -> assert (valid_seat t s)
+       | Zone.Battlefield s -> assert (valid_seat t s && s = o.controller)
+       | Zone.Stack ->
+         let matching =
+           List.count t.stack ~f:(fun (item : Stack_item.t) ->
+             match item.kind with
+             | Stack_item_kind.Card cid -> cid = o.id
+             | Stack_item_kind.Placeholder _ -> false)
+         in
+         assert (matching = 1));
+      match o.attached_to with
+      | None -> ()
+      | Some target_id ->
+        assert (o.id <> target_id);
+        assert (
+          match o.zone with
+          | Zone.Battlefield _ -> true
+          | _ -> false);
+        (match Map.find object_by_id target_id with
+         | Some target_obj ->
+           assert (
+             match target_obj.zone with
+             | Zone.Battlefield _ -> true
+             | _ -> false)
+         | None -> assert false);
+        let max_steps = Map.length object_by_id in
+        let rec check_acyclic current steps visited =
+          assert (steps <= max_steps);
+          assert (not (Set.mem visited current));
+          let visited = Set.add visited current in
+          match Map.find object_by_id current with
+          | None -> assert false
+          | Some curr_obj ->
+            (match curr_obj.attached_to with
+             | None -> ()
+             | Some next_id -> check_acyclic next_id (steps + 1) visited)
+        in
+        check_acyclic target_id 1 (Int.Set.singleton o.id));
+    let stack_ids =
+      List.fold t.stack ~init:Int.Set.empty ~f:(fun acc (item : Stack_item.t) ->
+        assert (not (Set.mem acc item.id));
+        assert (item.id >= 1 && item.id < t.next_stack_item_id);
+        assert (valid_seat t item.controller);
+        (match item.kind with
+         | Stack_item_kind.Card oid ->
+           (match Map.find object_by_id oid with
+            | Some obj -> assert (Zone.equal obj.zone Zone.Stack)
+            | None -> assert false)
+         | Stack_item_kind.Placeholder _ ->
+           (* Source objects may leave the table or be re-minted before a placeholder resolves. *)
+           ());
+        Set.add acc item.id)
+    in
+    List.iter t.arrows ~f:(fun (arrow : Arrow.t) ->
+      (match arrow.source with
+       | Arrow_source.Object oid -> assert (Map.mem object_by_id oid)
+       | Arrow_source.Stack_item sid -> assert (Set.mem stack_ids sid));
+      match arrow.target with
+      | Target.Object oid -> assert (Map.mem object_by_id oid)
+      | Target.Stack_item sid -> assert (Set.mem stack_ids sid)
+      | Target.Player s -> assert (valid_seat t s));
+    assert (
+      not
+        (List.contains_dup
+           (List.map t.library_views ~f:(fun (lv : Library_view_spec.t) -> lv.seat))
+           ~compare:Int.compare));
+    List.iter t.library_views ~f:(fun (lv : Library_view_spec.t) ->
+      assert (valid_seat t lv.seat)))
 ;;

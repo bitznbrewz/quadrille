@@ -1,0 +1,296 @@
+open! Core
+open Async
+open Quadrille_table
+open Room_types
+
+(* Bounded outbound write: disconnects slow clients rather than queuing unboundedly. *)
+let send_msg_bounded (writer : string Pipe.Writer.t) (msg : Protocol.Server_msg.t) : bool =
+  if Pipe.is_closed writer
+  then false
+  else if Pipe.length writer >= max_outbound_queue
+  then (
+    Pipe.close writer;
+    false)
+  else (
+    Pipe.write_without_pushback writer (Protocol.encode_server_msg msg);
+    true)
+;;
+
+let send_local_bounded (writer : Local_update.t Pipe.Writer.t) (update : Local_update.t)
+  : bool
+  =
+  if Pipe.is_closed writer
+  then false
+  else if Pipe.length writer >= max_outbound_queue
+  then (
+    Pipe.close writer;
+    false)
+  else (
+    Pipe.write_without_pushback writer update;
+    true)
+;;
+
+let compute_seats_readiness (room : room) : Protocol.Rules_seat_readiness.t list =
+  let state = History.state room.history in
+  List.filter_map state.players ~f:(fun p ->
+    if p.seat < 0 || p.seat >= 4
+    then None
+    else if Option.is_none room.rules_session
+            && Protocol.Rules_mode.equal
+                 room.rules_mode
+                 Protocol.Rules_mode.Rules_enforced
+            && not (is_rules_lobby_occupied_seat room p.seat)
+    then None
+    else if is_vacated_rules_lobby_seat room p.seat
+    then None
+    else (
+      let is_bot =
+        match room.rules_session with
+        | Some sess -> Rules_session.is_bot_seat sess p.seat
+        | None ->
+          Option.is_some room.rules_lobby_bots.(p.seat) || Hashtbl.mem room.bots p.seat
+      in
+      let deck_name, commander_name, deck_valid, deck_error =
+        match room.rules_lobby_decks.(p.seat) with
+        | Some prepared ->
+          Some prepared.deck_name, Some prepared.commander_name, true, None
+        | None -> None, None, false, room.rules_lobby_deck_errors.(p.seat)
+      in
+      Some
+        { Protocol.Rules_seat_readiness.seat = p.seat
+        ; name = p.name
+        ; is_bot
+        ; deck_name
+        ; commander_name
+        ; deck_valid
+        ; deck_error
+        }))
+;;
+
+let project_room_rules_state (room : room) ~(viewer : Viewer.t)
+  : Protocol.Rules_state_view.t
+  =
+  let seats_readiness = compute_seats_readiness room in
+  match room.rules_session with
+  | Some sess -> Rules_session.project_rules_state ~viewer ~seats_readiness sess
+  | None ->
+    (match room.rules_mode with
+     | Protocol.Rules_mode.Manual ->
+       { mode = Protocol.Rules_mode.Manual
+       ; phase = Protocol.Rules_game_phase.Lobby
+       ; seats_readiness = []
+       ; can_start = false
+       ; start_blocker = None
+       ; awaiting_seat = None
+       ; pending_prompt = None
+       ; playable_card_ids = []
+       ; my_standing_yield = None
+       ; my_hold_priority = false
+       ; players_meta = []
+       ; combat = { attackers = []; blockers = [] }
+       ; auto_passes_compressed = 0
+       }
+     | Protocol.Rules_mode.Rules_enforced ->
+       let can_start, start_blocker =
+         let seated = List.length seats_readiness in
+         if seated < 2
+         then false, Some (sprintf "Need at least 2 seated players (%d/2 minimum)" seated)
+         else if seated > 4
+         then
+           ( false
+           , Some
+               (sprintf
+                  "Rules-Enforced Commander supports 2-4 players (%d seated)"
+                  seated) )
+         else (
+           match List.find seats_readiness ~f:(fun r -> not r.deck_valid) with
+           | None -> true, None
+           | Some r ->
+             let reason =
+               match r.deck_error with
+               | Some err -> sprintf "Seat %d deck error: %s" (r.seat + 1) err
+               | None ->
+                 sprintf "Waiting for %s (Seat %d) to load a deck" r.name (r.seat + 1)
+             in
+             false, Some reason)
+       in
+       { mode = Protocol.Rules_mode.Rules_enforced
+       ; phase = Protocol.Rules_game_phase.Lobby
+       ; seats_readiness
+       ; can_start
+       ; start_blocker
+       ; awaiting_seat = None
+       ; pending_prompt = None
+       ; playable_card_ids = []
+       ; my_standing_yield = None
+       ; my_hold_priority = false
+       ; players_meta = []
+       ; combat = { attackers = []; blockers = [] }
+       ; auto_passes_compressed = 0
+       })
+;;
+
+let send_rules_state_to_client (room : room) (client : client_conn) : bool =
+  let state_view = project_room_rules_state room ~viewer:client.viewer in
+  send_msg_bounded client.writer (Protocol.Server_msg.Rules_state state_view)
+;;
+
+let broadcast_rules_state (room : room) =
+  let dead_ws = ref [] in
+  Hashtbl.iter room.clients ~f:(fun client ->
+    if not (send_rules_state_to_client room client) then dead_ws := client.id :: !dead_ws);
+  List.iter !dead_ws ~f:(Hashtbl.remove room.clients);
+  if not (List.is_empty !dead_ws) then maybe_pause_abandoned_bots room
+;;
+
+let send_view_to_client
+  (room : room)
+  (client : client_conn)
+  ~new_logs
+  ~new_events
+  ~ack_seq
+  : bool
+  =
+  let version, can_undo, view, visible_entries, full_log_fn =
+    match room.rules_session with
+    | Some sess ->
+      let view, visible_entries =
+        Rules_session.project_view_interned
+          ~catalog:client.card_catalog
+          ~viewer:client.viewer
+          sess
+      in
+      ( Rules_session.version sess
+      , false
+      , view
+      , visible_entries
+      , fun () -> Rules_session.full_log_for_viewer sess client.viewer )
+    | None ->
+      let state = History.state room.history in
+      let view, visible_entries =
+        View.for_viewer_interned ~catalog:client.card_catalog state client.viewer
+      in
+      ( History.version room.history + room.version_offset
+      , History.can_undo room.history
+      , view
+      , visible_entries
+      , fun () -> History.log_for_viewer room.history client.viewer )
+  in
+  let catalog_reset, card_catalog, log_reset, log, events =
+    if not client.has_sent_initial_view
+    then (
+      client.has_sent_initial_view <- true;
+      client.sent_card_ids
+      <- List.map visible_entries ~f:(fun e -> e.card_id) |> Int.Set.of_list;
+      true, visible_entries, true, full_log_fn (), [])
+    else (
+      let delta_catalog =
+        List.filter visible_entries ~f:(fun e ->
+          not (Set.mem client.sent_card_ids e.card_id))
+      in
+      client.sent_card_ids
+      <- List.fold delta_catalog ~init:client.sent_card_ids ~f:(fun acc e ->
+           Set.add acc e.card_id);
+      let delta_logs =
+        List.map new_logs ~f:(fun e -> Log_entry.for_viewer e client.viewer)
+      in
+      let delta_events =
+        List.map new_events ~f:(fun e -> Table_event.for_viewer e client.viewer)
+      in
+      false, delta_catalog, false, delta_logs, delta_events)
+  in
+  send_msg_bounded
+    client.writer
+    (Protocol.Server_msg.View
+       { version
+       ; can_undo
+       ; ack_seq
+       ; catalog_reset
+       ; card_catalog
+       ; log_reset
+       ; view
+       ; log
+       ; events
+       })
+;;
+
+let broadcast_room
+  ?(ack_by_conn = Int.Map.empty)
+  (room : room)
+  ~new_logs
+  ~new_events
+  ~ack_for_conn
+  =
+  let dead_ws = ref [] in
+  Hashtbl.iter room.clients ~f:(fun client ->
+    let ack_seq =
+      match ack_for_conn with
+      | Some (cid, seq) when cid = client.id -> Some seq
+      | _ -> Map.find ack_by_conn client.id
+    in
+    if not (send_view_to_client room client ~new_logs ~new_events ~ack_seq)
+    then dead_ws := client.id :: !dead_ws);
+  List.iter !dead_ws ~f:(Hashtbl.remove room.clients);
+  if Option.is_none room.rules_session
+  then (
+    let state = History.state room.history in
+    let version = History.version room.history + room.version_offset in
+    let can_undo = History.can_undo room.history in
+    let dead_local = ref [] in
+    Hashtbl.iter room.local_seats ~f:(fun local ->
+      let viewer = Viewer.Seat local.seat in
+      let update : Local_update.t =
+        { version
+        ; can_undo
+        ; view = View.for_viewer state viewer
+        ; log = List.map new_logs ~f:(fun e -> Log_entry.for_viewer e viewer)
+        ; events = List.map new_events ~f:(fun e -> Table_event.for_viewer e viewer)
+        }
+      in
+      if not (send_local_bounded local.writer update)
+      then (
+        local.detached := true;
+        dead_local := local.id :: !dead_local));
+    List.iter !dead_local ~f:(Hashtbl.remove room.local_seats);
+    if (not (List.is_empty !dead_ws)) || not (List.is_empty !dead_local)
+    then maybe_pause_abandoned_bots room)
+  else if not (List.is_empty !dead_ws)
+  then maybe_pause_abandoned_bots room
+;;
+
+let bots_msg (t : manager_state) (room : room) : Protocol.Server_msg.t =
+  let bots =
+    match room.rules_session with
+    | Some sess -> Rules_session.bot_infos sess
+    | None ->
+      (match room.rules_mode with
+       | Protocol.Rules_mode.Rules_enforced ->
+         Array.to_list room.rules_lobby_bots
+         |> List.filter_mapi ~f:(fun seat opt ->
+           Option.map opt ~f:(fun lb ->
+             { Protocol.Bot_seat_info.seat
+             ; name = lb.name
+             ; persona = lb.persona
+             ; engine = lb.engine
+             ; deck_name = lb.deck.deck_name
+             ; paused = false
+             ; status = "Ready (Lobby)"
+             }))
+       | Protocol.Rules_mode.Manual ->
+         Hashtbl.data room.bots
+         |> List.map ~f:Bot_seat.info
+         |> List.sort ~compare:(fun a b -> Int.compare a.seat b.seat))
+  in
+  Protocol.Server_msg.Bots
+    { bots
+    ; max_seats = room.max_seats
+    ; sparky_default_host = sparky_default_host t
+    ; presets = t.preset_summaries
+    ; has_human_players = has_non_bot_seated_player room
+    }
+;;
+
+let broadcast_bots (t : manager_state) (room : room) =
+  let msg = bots_msg t room in
+  Hashtbl.iter room.clients ~f:(fun client -> ignore (send_msg_bounded client.writer msg))
+;;

@@ -1,6 +1,15 @@
 (library
  (name quadrille_rules)
  (public_name quadrille.rules)
+ (private_modules
+  cr_engine_state
+  cr_engine_eval
+  cr_engine_zones
+  cr_engine_targeting
+  cr_engine_effects
+  cr_engine_stack
+  cr_engine_combat
+  cr_engine_view)
  (libraries
   core
   ppx_yojson_conv_lib

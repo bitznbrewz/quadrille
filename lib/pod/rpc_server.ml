@@ -105,7 +105,7 @@ let start_single_match_server
       ?(allowed_remote_seats = Seat.all)
       ?(max_turns = 25)
       ?(enable_talk = true)
-      ?(engine = Match_runner.Engine_kind.Core_engine)
+      ?(engine = Match_runner.Engine_kind.Cr_engine)
       ?(decision_timeout = Time_ns.Span.of_sec 45.0)
       ?(rules_index = Rules_lookup.default ())
       ~decks

@@ -1,0 +1,100 @@
+(** Trigger queueing, zone movement, enters-the-battlefield handling, token creation,
+    life/damage/draw/payment execution, CR 704 State-Based Actions, player elimination,
+    and CR 603.3b APNAP trigger flushing. *)
+
+open! Core
+open Quadrille_protocol
+open Cr_types
+open Cr_engine_state
+
+val queue_trigger
+  :  t
+  -> source_id:Ids.Card_instance_id.t
+  -> source_name:string
+  -> controller:Seat.t
+  -> label:string
+  -> ?target:Action.Target.t option
+  -> ?target_spec:Target_spec.t
+  -> ?trigger_amount:int
+  -> ?affected_seat:Seat.t option
+  -> ?optional_payment:Cr_card_dsl.Trigger_payment.t option
+  -> Cr_card_dsl.Effect.t
+  -> unit
+
+val remove_from_zone : t -> Cr_object.t -> unit
+
+val enter_battlefield_object
+  :  t
+  -> Cr_object.t
+  -> controller:Seat.t
+  -> aura_target:Action.Target.t option
+  -> ?force_tapped:bool
+  -> ?override_etb:Cr_card_dsl.Land_etb_condition.t
+  -> ?override_types:Card.Card_type.t list
+  -> unit
+  -> unit
+
+val fire_triggers_for_event
+  :  t
+  -> event:Cr_card_dsl.Trigger_event.t
+  -> ?only_source:Ids.Card_instance_id.t
+  -> ?controller_filter:(Seat.t -> bool)
+  -> ?trigger_amount:int
+  -> ?affected_seat:Seat.t option
+  -> ?default_target:Action.Target.t option
+  -> unit
+  -> unit
+
+val move_object_to_zone
+  :  t
+  -> Cr_object.t
+  -> to_zone:Zone.t
+  -> ?to_top:bool
+  -> ?from_destroy:bool
+  -> ?is_cost:bool
+  -> unit
+  -> Zone.t
+
+val create_token : t -> controller:Seat.t -> Cr_card_dsl.Token_spec.t -> Cr_object.t
+val gain_life : t -> Seat.t -> int -> reason:string -> unit
+
+val lose_life
+  :  t
+  -> Seat.t
+  -> int
+  -> reason:string
+  -> ?is_payment:bool
+  -> ?cause:Event.Life_change_cause.t
+  -> unit
+  -> unit
+
+val draw_one : t -> Seat.t -> unit
+
+val deal_damage
+  :  t
+  -> source_id:Ids.Card_instance_id.t option
+  -> source_controller:Seat.t
+  -> source_name:string
+  -> target:Action.Target.t
+  -> amount:int
+  -> is_combat:bool
+  -> ?trample:bool
+  -> ?deathtouch:bool
+  -> ?lifelink:bool
+  -> ?is_commander:bool
+  -> ?commander_owner:Seat.t
+  -> unit
+  -> int
+
+val execute_payment_plan : t -> Seat.t -> Cr_mana.Payment_plan.t -> unit
+val check_game_over : t -> Event.Game_outcome.t option
+
+val destroy_permanent
+  :  t
+  -> Cr_object.t
+  -> bypass_indestructible:bool
+  -> ?cause:Event.Destroy_cause.t
+  -> unit
+  -> bool
+
+val run_sbas_and_flush : t -> unit

@@ -33,7 +33,7 @@ let engine_arg =
   Command.Arg_type.create (fun s ->
     match Match_runner.Engine_kind.of_string_opt s with
     | Some e -> e
-    | None -> failwithf "Invalid engine %S (expected cr | core)" s ())
+    | None -> failwithf "Invalid engine %S (expected cr)" s ())
 ;;
 
 let resolve_store_dir store_dir_opt =
@@ -153,7 +153,7 @@ let init_command =
        flag
          "--engine"
          (optional_with_default Match_runner.Engine_kind.Cr_engine engine_arg)
-         ~doc:"ENGINE cr | core (default: cr)"
+         ~doc:"ENGINE cr (default: cr)"
      and session_id = flag "--id" (optional string) ~doc:"ID custom session ID"
      and store_dir =
        flag "--store-dir" (optional string) ~doc:"DIR session storage directory"

@@ -9,6 +9,11 @@ open Cr_types
     the full 301-card playgroup pod DSL. *)
 
 include Engine_intf.S
+include Invariant.S with type t := t
+
+(** Enable or disable automatic post-step [invariant] verification on [t]
+    (off by default for batch benchmark throughput; enable in tests/dev). *)
+val set_check_invariants : t -> bool -> unit
 
 (** Rich CR inspection & deterministic scenario helpers for rules testing. *)
 module Inspect : sig
@@ -70,4 +75,5 @@ module Inspect : sig
   val add_mana : t -> Seat.t -> Mana_symbol.t -> int -> unit
   val run_sbas_and_flush_triggers : t -> unit
   val resolve_all_stack : t -> unit
+  val check_hidden_info_invariant : t -> unit
 end

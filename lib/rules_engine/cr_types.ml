@@ -194,6 +194,60 @@ module Cr_mana_cost = struct
     }
   ;;
 
+  let of_core (c : Quadrille_core.Mana.Cost.t) : t =
+    let repeat col n = List.init (Int.max 0 n) ~f:(fun _ -> col) in
+    let extra_generic = ref (Int.max 0 c.generic + Int.max 0 c.snow) in
+    let extra_colored = Queue.create () in
+    let hybrid = Queue.create () in
+    let phyrexian = Queue.create () in
+    List.iter c.special_pips ~f:(function
+      | Hybrid (a, b) -> Queue.enqueue hybrid (Card.Color.of_core a, Card.Color.of_core b)
+      | Two_brid _ -> extra_generic := !extra_generic + 2
+      | Colorless_hybrid a -> Queue.enqueue extra_colored (Card.Color.of_core a)
+      | Phyrexian a -> Queue.enqueue phyrexian (Card.Color.of_core a)
+      | Hybrid_phyrexian (a, _) -> Queue.enqueue phyrexian (Card.Color.of_core a));
+    let colored =
+      repeat Card.Color.W c.white
+      @ repeat Card.Color.U c.blue
+      @ repeat Card.Color.B c.black
+      @ repeat Card.Color.R c.red
+      @ repeat Card.Color.G c.green
+      @ Queue.to_list extra_colored
+    in
+    { generic = !extra_generic
+    ; colored
+    ; colorless = Int.max 0 c.colorless
+    ; phyrexian = Queue.to_list phyrexian
+    ; hybrid = Queue.to_list hybrid
+    ; x_count = Int.max 0 c.x_count
+    }
+  ;;
+
+  let to_core (t : t) : Quadrille_core.Mana.Cost.t =
+    let base =
+      Quadrille_core.Mana.Cost.of_generic_and_colors
+        ~generic:t.generic
+        ~colored:(List.map t.colored ~f:Card.Color.to_core)
+    in
+    let special_pips =
+      List.map t.hybrid ~f:(fun (a, b) ->
+        Quadrille_core.Mana.Special_pip.Hybrid (Card.Color.to_core a, Card.Color.to_core b))
+      @ List.map t.phyrexian ~f:(fun c ->
+        Quadrille_core.Mana.Special_pip.Phyrexian (Card.Color.to_core c))
+    in
+    Quadrille_core.Mana.Cost.make
+      ~generic:base.generic
+      ~white:base.white
+      ~blue:base.blue
+      ~black:base.black
+      ~red:base.red
+      ~green:base.green
+      ~colorless:t.colorless
+      ~x_count:t.x_count
+      ~special_pips
+      ()
+  ;;
+
   let make
     ?(generic = 0)
     ?(colorless = 0)
@@ -457,6 +511,8 @@ module Cr_object = struct
     ; mutable counters : int Counter_kind.Map.t
     ; mutable damage_marked : int
     ; mutable deathtouch_damage_marked : bool
+    ; mutable last_noncombat_damage_source :
+        (Seat.t * string * Ids.Stack_item_id.t option) option
     ; mutable attached_to : Ids.Card_instance_id.t option
     ; mutable paired_with : Ids.Card_instance_id.t option
     ; mutable exiled_by : Ids.Card_instance_id.t option
@@ -512,6 +568,7 @@ module Cr_object = struct
     t.counters <- Counter_kind.Map.empty;
     t.damage_marked <- 0;
     t.deathtouch_damage_marked <- false;
+    t.last_noncombat_damage_source <- None;
     t.attached_to <- None;
     t.paired_with <- None;
     t.exiled_by <- None;

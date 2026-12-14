@@ -112,6 +112,8 @@ module Cr_mana_cost : sig
 
   val zero : t
   val of_protocol : Card.Mana_cost.t -> t
+  val of_core : Quadrille_core.Mana.Cost.t -> t
+  val to_core : t -> Quadrille_core.Mana.Cost.t
 
   val make
     :  ?generic:int
@@ -264,6 +266,8 @@ module Cr_object : sig
     ; mutable counters : int Counter_kind.Map.t
     ; mutable damage_marked : int
     ; mutable deathtouch_damage_marked : bool
+    ; mutable last_noncombat_damage_source :
+        (Seat.t * string * Ids.Stack_item_id.t option) option
     ; mutable attached_to : Ids.Card_instance_id.t option
     ; mutable paired_with : Ids.Card_instance_id.t option
     ; mutable exiled_by : Ids.Card_instance_id.t option

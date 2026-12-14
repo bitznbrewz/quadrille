@@ -1,0 +1,158 @@
+open! Core
+open Quadrille_protocol
+open Quadrille_rules
+
+(** Executable deterministic record-and-replay journal for [Cr_engine] matches and live
+    VTT [Rules_session] games. Captures the full initial pod setup (decks, seed, game_id,
+    max_turns, enable_talk) plus every external step applied to [Cr_engine] so any match
+    can be deterministically re-executed offline with full runtime invariants enabled and
+    verified to a bit-identical engine gameplay event digest. *)
+
+module Recorded_step : sig
+  type t =
+    | Advance_talk of { trigger : Table_talk.Trigger.t }
+    | Action_step of
+        { seat : Seat.t
+        ; action : Action.t
+        ; expected_ok : bool
+        }
+    | Talk_step of
+        { seat : Seat.t
+        ; trigger : Table_talk.Trigger.t
+        ; submission : Table_talk.Submission.t
+        ; intent : Table_talk.Deal_intent.t option
+        }
+    | Reveal_card of
+        { card_id : Ids.Card_instance_id.t
+        ; viewer : Seat.t
+        ; at_prompt : bool
+        }
+    | Set_standing_yield of
+        { seat : Seat.t
+        ; standing_yield : Action.Standing_yield.t option
+        ; at_prompt : bool
+        }
+    | Set_hold_priority of
+        { seat : Seat.t
+        ; hold_priority : bool
+        ; at_prompt : bool
+        }
+  [@@deriving sexp, bin_io, compare, equal, yojson]
+end
+
+(** Returns [false] only for runner-injected audit/telemetry payloads
+    ([Decision_recorded], [Deal_agreed], [Deal_status_changed]) and [true] for all 18
+    deterministic [Cr_engine] gameplay event payloads. *)
+val is_engine_gameplay_payload : Event.Payload.t -> bool
+
+(** Extract the canonical deterministic [(turn, payload)] trace for all engine gameplay
+    events, normalizing [Talk_spoken]'s [utterance.seq] to its 1-based engine gameplay
+    sequence index so runner-injected audit events cannot shift sequence numbers during
+    standalone [Cr_engine] verification. *)
+val engine_event_trace : Event.t list -> (int * Event.Payload.t) list
+
+(** Compute the hex MD5 digest over [engine_event_trace events]. *)
+val compute_event_digest : Event.t list -> string
+
+type t =
+  { game_id : Ids.Game_id.t
+  ; seed : int
+  ; max_turns : int
+  ; enable_talk : bool
+  ; decks : (Seat.t * Deck.t) list
+  ; steps : Recorded_step.t list
+  ; expected_outcome : Event.Game_outcome.t option
+  (** [Some outcome] for completed matches; [None] for mid-game VTT snapshots. *)
+  ; events : Event.t list
+  ; engine_event_count : int
+  ; final_event_digest : string
+  }
+[@@deriving sexp, yojson]
+
+module Recorder : sig
+  type journal := t
+  type t
+
+  val create
+    :  game_id:Ids.Game_id.t
+    -> seed:int
+    -> max_turns:int
+    -> enable_talk:bool
+    -> decks:(Seat.t * Deck.t) list
+    -> t
+
+  val record_advance_talk : t -> trigger:Table_talk.Trigger.t -> unit
+  val record_action : t -> seat:Seat.t -> action:Action.t -> expected_ok:bool -> unit
+
+  val record_talk
+    :  t
+    -> seat:Seat.t
+    -> trigger:Table_talk.Trigger.t
+    -> submission:Table_talk.Submission.t
+    -> ?intent:Table_talk.Deal_intent.t
+    -> unit
+    -> unit
+
+  val record_reveal
+    :  t
+    -> ?at_prompt:bool
+    -> card_id:Ids.Card_instance_id.t
+    -> viewer:Seat.t
+    -> unit
+    -> unit
+
+  val record_standing_yield
+    :  t
+    -> ?at_prompt:bool
+    -> seat:Seat.t
+    -> standing_yield:Action.Standing_yield.t option
+    -> unit
+    -> unit
+
+  val record_hold_priority
+    :  t
+    -> ?at_prompt:bool
+    -> seat:Seat.t
+    -> hold_priority:bool
+    -> unit
+    -> unit
+
+  (** Snapshot the recorded steps and events into an immutable [Replay_journal.t].
+      Non-destructive: recording may continue afterwards. *)
+  val finalize
+    :  ?expected_outcome:Event.Game_outcome.t
+    -> events:Event.t list
+    -> t
+    -> journal
+end
+
+module Verify_report : sig
+  type t =
+    { game_id : Ids.Game_id.t
+    ; seed : int
+    ; steps_replayed : int
+    ; engine_event_count : int
+    ; digest : string
+    ; outcome : Event.Game_outcome.t option
+    ; stats : Engine_intf.Engine_stats.t
+    }
+  [@@deriving sexp, compare, equal, yojson]
+
+  val to_summary_string : t -> string
+end
+
+(** Deterministically re-execute all recorded steps through a fresh [Cr_engine] instance
+    (with runtime invariants enabled by default) and assert exact outcome, engine event
+    trace, and digest equality. *)
+val verify : ?check_invariants:bool -> t -> (Verify_report.t, string) Result.t
+
+module Loaded_file : sig
+  type journal := t
+
+  type t =
+    | Journal of journal
+    | Legacy_events of Event.t list
+end
+
+val save_file : string -> t -> unit
+val load_file : string -> (Loaded_file.t, string) Result.t

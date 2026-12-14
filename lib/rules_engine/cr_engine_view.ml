@@ -1,0 +1,895 @@
+open! Core
+open Quadrille_protocol
+open Cr_types
+open Cr_engine_state
+open Cr_engine_eval
+open Cr_engine_zones
+open Cr_engine_stack
+open Cr_engine_combat
+module Dsl = Cr_card_dsl
+
+(* ========================================================================= *)
+(* State Invariants *)
+(* ========================================================================= *)
+
+let set_check_invariants t b = t.check_invariants <- b
+
+let invariant (t : t) : unit =
+  Invariant.invariant
+    t
+    (fun t ->
+      [%sexp
+        { turn = (t.turn : int)
+        ; phase = (t.phase : Phase.t)
+        ; active_seat = (t.active_seat : Seat.t)
+        ; priority_seat = (t.priority_seat : Seat.t)
+        }])
+    (fun () ->
+      let active_ids = ref Ids.Card_instance_id.Set.empty in
+      let record_active ~where id =
+        if Set.mem !active_ids id
+        then
+          failwithf
+            "Duplicate Card_instance_id %d across active containers (%s)"
+            (Ids.Card_instance_id.to_int id)
+            where
+            ();
+        active_ids := Set.add !active_ids id
+      in
+      let check_player_zone ~seat ~zone ~zone_name ?(require_commander = false) ids =
+        List.iter ids ~f:(fun id ->
+          let o =
+            match find_obj t id with
+            | Some o -> o
+            | None ->
+              failwithf
+                "Missing object %d in %s %s"
+                (Ids.Card_instance_id.to_int id)
+                (Seat.to_string seat)
+                zone_name
+                ()
+          in
+          assert (Seat.equal o.owner seat);
+          assert (Zone.equal o.zone zone);
+          if require_commander then assert o.is_commander;
+          record_active ~where:(sprintf "%s.%s" (Seat.to_string seat) zone_name) id)
+      in
+      (* a) Zone partition & bijection *)
+      List.iter t.seats ~f:(fun s ->
+        let p = player t s in
+        if not p.alive
+        then (
+          assert (List.is_empty p.library);
+          assert (List.is_empty p.hand);
+          assert (List.is_empty p.graveyard);
+          assert (List.is_empty p.exile);
+          assert (List.is_empty p.command_zone))
+        else (
+          check_player_zone ~seat:s ~zone:Library ~zone_name:"library" p.library;
+          check_player_zone ~seat:s ~zone:Hand ~zone_name:"hand" p.hand;
+          check_player_zone ~seat:s ~zone:Graveyard ~zone_name:"graveyard" p.graveyard;
+          check_player_zone ~seat:s ~zone:Exile ~zone_name:"exile" p.exile;
+          check_player_zone
+            ~seat:s
+            ~zone:Command
+            ~zone_name:"command_zone"
+            ~require_commander:true
+            p.command_zone));
+      for idx = 0 to 3 do
+        let s = Option.value_exn (Seat.of_int idx) in
+        if not (List.mem t.seats s ~equal:Seat.equal)
+        then (
+          let p = t.players.(idx) in
+          assert (List.is_empty p.library);
+          assert (List.is_empty p.hand);
+          assert (List.is_empty p.graveyard);
+          assert (List.is_empty p.exile);
+          assert (List.is_empty p.command_zone))
+      done;
+      List.iter t.battlefield ~f:(fun id ->
+        let o =
+          match find_obj t id with
+          | Some o -> o
+          | None ->
+            failwithf
+              "Missing object %d on battlefield"
+              (Ids.Card_instance_id.to_int id)
+              ()
+        in
+        assert (Zone.equal o.zone Battlefield);
+        assert (player t o.owner).alive;
+        assert (player t o.controller).alive;
+        record_active ~where:"battlefield" id);
+      let seen_stack_ids = ref Ids.Stack_item_id.Set.empty in
+      List.iter t.stack ~f:(fun item ->
+        assert (not (Set.mem !seen_stack_ids item.stack_id));
+        seen_stack_ids := Set.add !seen_stack_ids item.stack_id;
+        assert (Ids.Stack_item_id.(item.stack_id < t.next_stack_id));
+        match item.kind with
+        | Spell { obj_id; is_copy = false; _ } ->
+          let o =
+            match find_obj t obj_id with
+            | Some o -> o
+            | None ->
+              failwithf
+                "Missing spell object %d on stack"
+                (Ids.Card_instance_id.to_int obj_id)
+                ()
+          in
+          assert (Zone.equal o.zone Stack);
+          record_active ~where:"stack" obj_id
+        | Spell { is_copy = true; _ } | Triggered _ | Activated _ -> ());
+      (* @deterministic-order-ok: order-independent invariant assertion *)
+      Hashtbl.iteri t.objects ~f:(fun ~key ~data:o ->
+        assert (Ids.Card_instance_id.equal key o.id);
+        assert (Ids.Card_instance_id.(o.id < t.next_card_id));
+        if Zone.equal o.zone Outside_game
+        then (
+          assert (not (Set.mem !active_ids o.id));
+          assert (o.is_token || not (player t o.owner).alive))
+        else assert (Set.mem !active_ids o.id));
+      (* b) Referential integrity *)
+      List.iter t.battlefield ~f:(fun id ->
+        match (obj_exn t id).attached_to with
+        | Some target_id ->
+          assert (not (Ids.Card_instance_id.equal id target_id));
+          assert (List.mem t.battlefield target_id ~equal:Ids.Card_instance_id.equal)
+        | None -> ());
+      (match t.pending_continuation with
+       | Some
+           ( Modal_spell_cast { stack_id; _ }
+           | Choose_toxic_deluge_x { stack_id; _ }
+           | Choose_trigger_target { stack_id; _ } ) ->
+         assert (
+           List.exists t.stack ~f:(fun s -> Ids.Stack_item_id.equal s.stack_id stack_id))
+       | Some
+           ( Trigger_payment_prompt _
+           | Choose_x_spell_cast _
+           | Choose_x_ability_activate _
+           | Choose_donation_recipient _ )
+       | None -> ());
+      if Option.is_some t.pending_continuation
+      then assert (Option.is_some t.pending_prompt);
+      (* c) Decision-boundary quiescence *)
+      if Option.is_none t.outcome && Option.is_some t.pending_prompt
+      then (
+        let prompt_seat, _ = Option.value_exn t.pending_prompt in
+        assert (List.mem t.seats prompt_seat ~equal:Seat.equal);
+        assert (player t prompt_seat).alive;
+        assert (List.mem t.seats t.active_seat ~equal:Seat.equal);
+        assert (List.mem t.seats t.priority_seat ~equal:Seat.equal);
+        assert (List.is_empty t.pending_triggers);
+        List.iter t.seats ~f:(fun s ->
+          let p = player t s in
+          let assert_no_tokens ids =
+            List.iter ids ~f:(fun id -> assert (not (obj_exn t id).is_token))
+          in
+          assert_no_tokens p.hand;
+          assert_no_tokens p.library;
+          assert_no_tokens p.graveyard;
+          assert_no_tokens p.exile;
+          assert_no_tokens p.command_zone)))
+;;
+
+(* ========================================================================= *)
+(* Table Talk, Audit, Hidden-Info Firewall & Stats *)
+(* ========================================================================= *)
+
+let record_speech t seat trigger submission =
+  match Table_talk.Submission.sanitize ~max_chars:180 submission with
+  | Silent -> ()
+  | Speak { text; private_plan } ->
+    if Table_talk.Submission.is_echo ~recent:t.recent_talk_rev ~candidate:text
+    then ()
+    else (
+      let seq = t.next_seq in
+      let utterance : Table_talk.Public_utterance.t =
+        { seq; turn = t.turn; speaker = seat; trigger; text }
+      in
+      ignore
+        (emit t (Talk_spoken { utterance; private_plan_audit = private_plan })
+         : Ids.Event_seq.t);
+      t.recent_talk_rev <- utterance :: List.take t.recent_talk_rev 11;
+      t.utterances_spoken <- t.utterances_spoken + 1)
+;;
+
+let record_audit_event t payload = ignore (emit t payload : Ids.Event_seq.t)
+
+let reveal_card_to_seat t ~card_id ~viewer =
+  match find_obj t card_id with
+  | None -> ()
+  | Some obj ->
+    obj.visibility
+    <- (match obj.visibility with
+        | Public -> Public
+        | Hidden_from_all -> Only [ viewer ]
+        | Only seats ->
+          if List.mem seats viewer ~equal:Seat.equal
+          then Only seats
+          else Only (viewer :: seats))
+;;
+
+let project_for_seat t for_seat : View.Seat_view.t =
+  let eval = evaluate_battlefield t in
+  let players =
+    List.map (all_seats t) ~f:(fun s ->
+      let p = player t s in
+      let open_mana_sources =
+        Cr_mana.total_available_mana
+          ~pool:p.mana_pool
+          ~sources:(untapped_mana_sources t s)
+      in
+      let command_zone =
+        List.map p.command_zone ~f:(fun id ->
+          let c = obj_exn t id in
+          ({ instance_id = id; oracle = c.oracle } : View.Hand_card_view.t))
+      in
+      let commander_damage_taken =
+        List.map (all_seats t) ~f:(fun src ->
+          src, p.commander_damage_from.(Seat.to_int src))
+      in
+      ({ seat = s
+       ; deck_name = p.deck_name
+       ; alive = p.alive
+       ; life = p.life
+       ; hand_count = List.length p.hand
+       ; library_count = List.length p.library
+       ; graveyard_top =
+           List.take p.graveyard 5 |> List.map ~f:(fun id -> (obj_exn t id).oracle.name)
+       ; command_zone
+       ; commander_casts = p.commander_casts
+       ; commander_damage_taken
+       ; open_mana_sources
+       }
+       : View.Public_player_summary.t))
+  in
+  let battlefield =
+    List.filter_map t.battlefield ~f:(fun id ->
+      match find_obj t id, Map.find eval id with
+      | Some obj, Some ev when not obj.phased_out ->
+        let plus_one = Cr_object.counter_count obj Plus_one in
+        (* Adjust oracle base P/T so Permanent_view.effective_power/toughness (=
+           oracle.power + plus_one_counters) matches exact Layer-7 evaluated P/T! *)
+        let proj_oracle =
+          let o = Evaluated_characteristics.to_protocol_oracle ~base:obj.oracle ev in
+          { o with
+            power = Option.map o.power ~f:(fun pw -> pw - plus_one)
+          ; toughness = Option.map o.toughness ~f:(fun tg -> tg - plus_one)
+          }
+        in
+        Some
+          ({ instance_id = id
+           ; oracle = proj_oracle
+           ; owner = obj.owner
+           ; controller = ev.controller
+           ; is_commander = obj.is_commander
+           ; tapped = obj.tapped
+           ; summoning_sick = obj.summoning_sick
+           ; plus_one_counters = plus_one
+           ; damage_marked = obj.damage_marked
+           }
+           : Card.Permanent_view.t)
+      | _ -> None)
+  in
+  let stack =
+    List.map t.stack ~f:(fun s : View.Stack_entry_view.t ->
+      { stack_id = s.stack_id
+      ; source_card_id = s.source_card_id
+      ; controller = s.controller
+      ; card_name = s.card_name
+      ; oracle_text = s.oracle_text
+      ; target = s.target
+      })
+  in
+  let my_hand =
+    List.map (player t for_seat).hand ~f:(fun id ->
+      let c = obj_exn t id in
+      ({ instance_id = id; oracle = c.oracle } : View.Hand_card_view.t))
+  in
+  let privately_revealed_to_me =
+    List.concat_map (opponents_in_game t for_seat) ~f:(fun opp ->
+      let opp_p = player t opp in
+      List.filter_map (opp_p.hand @ opp_p.library) ~f:(fun id ->
+        let c = obj_exn t id in
+        if Card.Visibility.is_visible_to c.visibility for_seat
+        then Some (opp, ({ instance_id = id; oracle = c.oracle } : View.Hand_card_view.t))
+        else None))
+  in
+  { game_id = t.game_id
+  ; for_seat
+  ; turn = t.turn
+  ; active_seat = t.active_seat
+  ; priority_seat = t.priority_seat
+  ; phase = t.phase
+  ; players
+  ; battlefield
+  ; stack
+  ; my_hand
+  ; privately_revealed_to_me
+  ; recent_talk = List.rev t.recent_talk_rev
+  ; recent_public_log = List.rev t.recent_log_rev
+  }
+;;
+
+let events t = List.rev t.events_rev
+
+let stats t : Engine_intf.Engine_stats.t =
+  { raw_priority_checks = t.raw_priority_checks
+  ; auto_passes_compressed = t.auto_passes_compressed
+  ; decisions_requested = t.decisions_requested
+  ; tier_1_decisions = t.tier_1_decisions
+  ; tier_2_decisions = t.tier_2_decisions
+  ; talk_windows_opened = t.talk_windows_opened
+  ; utterances_spoken = t.utterances_spoken
+  ; illegal_actions_rejected = t.illegal_actions_rejected
+  ; turns_elapsed = t.turn
+  }
+;;
+
+(* ========================================================================= *)
+(* Engine Construction *)
+(* ========================================================================= *)
+
+let alloc_object
+  ~objects
+  ~next_card_id
+  ~next_timestamp
+  ~owner
+  ~zone
+  ~is_commander
+  ~visibility
+  oracle
+  =
+  let id = !next_card_id in
+  next_card_id := Ids.Card_instance_id.succ id;
+  let ts = !next_timestamp in
+  next_timestamp := ts + 1;
+  let def = Dsl.lookup oracle in
+  let obj : Cr_object.t =
+    { id
+    ; oracle
+    ; owner
+    ; controller = owner
+    ; zone
+    ; timestamp = ts
+    ; is_commander
+    ; is_token = false
+    ; visibility
+    ; tapped = false
+    ; summoning_sick = false
+    ; phased_out = false
+    ; face_down = false
+    ; counters = Counter_kind.Map.empty
+    ; damage_marked = 0
+    ; deathtouch_damage_marked = false
+    ; last_noncombat_damage_source = None
+    ; attached_to = None
+    ; paired_with = None
+    ; exiled_by = None
+    ; exiled_playable_by = None
+    ; entered_this_turn = false
+    ; cast_from_hand = false
+    ; mana_spent_colors = []
+    ; mana_spent_total = 0
+    ; chosen_label = None
+    ; subtypes = def.subtypes
+    ; copy_of = None
+    ; triggered_this_turn = 0
+    ; activated_this_turn = 0
+    ; dealt_damage_this_turn = false
+    ; suspected = false
+    ; goaded_by = None
+    ; exile_instead_of_gy = false
+    ; cant_be_blocked_this_turn = false
+    ; cant_block_this_turn = false
+    }
+  in
+  Hashtbl.set objects ~key:id ~data:obj;
+  id
+;;
+
+let empty_unseated_player () : player_state =
+  { deck_name = ""
+  ; deck_primer = ""
+  ; commander_colors = []
+  ; alive = false
+  ; life = 0
+  ; mana_pool = Mana_pool.empty ()
+  ; library = []
+  ; hand = []
+  ; graveyard = []
+  ; exile = []
+  ; command_zone = []
+  ; commander_casts = 0
+  ; commander_damage_from = Array.create ~len:4 0
+  ; standing_yield = None
+  ; hold_priority = false
+  ; drew_from_empty_library = false
+  ; cards_drawn_this_turn = 0
+  ; spells_cast_this_turn = 0
+  ; life_gained_this_turn = 0
+  ; life_lost_this_turn = 0
+  ; noncombat_damage_dealt_to_opps_this_turn = 0
+  ; approaches_cast_this_game = 0
+  ; teferis_protection_active = false
+  ; no_max_hand_size_forever = false
+  ; emry_castable_artifact = None
+  ; arcane_denial_next_upkeep_draws = 0
+  }
+;;
+
+let create ~game_id ~seed ?(max_turns = 25) ?(enable_talk = true) ~decks () =
+  match Seat.Map.of_alist decks with
+  | `Duplicate_key s -> Error (sprintf "Duplicate deck for %s" (Seat.to_string s))
+  | `Ok map ->
+    let seats = List.filter Seat.all ~f:(Map.mem map) in
+    let seat_count = List.length seats in
+    if seat_count < 2 || seat_count > 4
+    then Error (sprintf "Commander requires 2 to 4 seats (got %d)" seat_count)
+    else (
+      let legality_err =
+        List.find_map seats ~f:(fun s ->
+          let deck = Map.find_exn map s in
+          match Deck.validate_commander_legality deck with
+          | Ok () -> None
+          | Error e -> Some (sprintf "%s (%s): %s" (Seat.to_string s) deck.name e))
+      in
+      match legality_err with
+      | Some e -> Error e
+      | None ->
+        let rng = Splittable_random.of_int seed in
+        let objects = Ids.Card_instance_id.Table.create () in
+        let next_card_id = ref (Ids.Card_instance_id.of_int 1) in
+        let next_timestamp = ref 1 in
+        let players =
+          Array.init 4 ~f:(fun i ->
+            let seat = Option.value_exn (Seat.of_int i) in
+            match Map.find map seat with
+            | None -> empty_unseated_player ()
+            | Some deck ->
+              let cmd_id =
+                alloc_object
+                  ~objects
+                  ~next_card_id
+                  ~next_timestamp
+                  ~owner:seat
+                  ~zone:Command
+                  ~is_commander:true
+                  ~visibility:Public
+                  deck.commander
+              in
+              let lib_ids =
+                List.map deck.mainboard ~f:(fun oracle ->
+                  alloc_object
+                    ~objects
+                    ~next_card_id
+                    ~next_timestamp
+                    ~owner:seat
+                    ~zone:Library
+                    ~is_commander:false
+                    ~visibility:Hidden_from_all
+                    oracle)
+                |> shuffle_ids rng
+              in
+              { deck_name = deck.name
+              ; deck_primer = deck.primer
+              ; commander_colors = deck.commander.color_identity
+              ; alive = true
+              ; life = 40
+              ; mana_pool = Mana_pool.empty ()
+              ; library = lib_ids
+              ; hand = []
+              ; graveyard = []
+              ; exile = []
+              ; command_zone = [ cmd_id ]
+              ; commander_casts = 0
+              ; commander_damage_from = Array.create ~len:4 0
+              ; standing_yield = None
+              ; hold_priority = false
+              ; drew_from_empty_library = false
+              ; cards_drawn_this_turn = 0
+              ; spells_cast_this_turn = 0
+              ; life_gained_this_turn = 0
+              ; life_lost_this_turn = 0
+              ; noncombat_damage_dealt_to_opps_this_turn = 0
+              ; approaches_cast_this_game = 0
+              ; teferis_protection_active = false
+              ; no_max_hand_size_forever = false
+              ; emry_castable_artifact = None
+              ; arcane_denial_next_upkeep_draws = 0
+              })
+        in
+        let first_seat = List.hd_exn seats in
+        let t =
+          { game_id
+          ; max_turns
+          ; enable_talk
+          ; seats
+          ; rng
+          ; objects
+          ; players
+          ; battlefield = []
+          ; stack = []
+          ; pending_triggers = []
+          ; active_effects = []
+          ; effect_provenance = Int.Map.empty
+          ; commanders_pending_cz_sba = []
+          ; turn = 1
+          ; active_seat = first_seat
+          ; priority_seat = first_seat
+          ; phase = Untap
+          ; consecutive_passes = 0
+          ; lands_played_this_turn = 0
+          ; draw_step_done = false
+          ; total_spells_cast_this_turn = 0
+          ; turn_talk_done = false
+          ; combat_talk_done = false
+          ; pending_talk = None
+          ; pending_prompt = None
+          ; pending_internal_choices = []
+          ; pending_continuation = None
+          ; pending_target_choices = []
+          ; attack_rejects_on_prompt = 0
+          ; combat = empty_combat ()
+          ; next_card_id = !next_card_id
+          ; next_stack_id = Ids.Stack_item_id.of_int 1
+          ; next_timestamp = !next_timestamp
+          ; next_effect_id = 1
+          ; next_seq = Ids.Event_seq.of_int 1
+          ; events_rev = []
+          ; recent_talk_rev = []
+          ; recent_log_rev = []
+          ; state_hash_counts = Int.Table.create ()
+          ; outcome = None
+          ; exquisite_sanguine_ticks = 0
+          ; in_exquisite_sanguine_shortcut = false
+          ; eval_cache = None
+          ; raw_priority_checks = 0
+          ; auto_passes_compressed = 0
+          ; decisions_requested = 0
+          ; tier_1_decisions = 0
+          ; tier_2_decisions = 0
+          ; talk_windows_opened = 0
+          ; utterances_spoken = 0
+          ; illegal_actions_rejected = 0
+          ; check_invariants = false
+          ; resolving_stack_context = None
+          }
+        in
+        let deck_names = List.map seats ~f:(fun s -> s, (player t s).deck_name) in
+        ignore
+          (emit t (Game_started { game_id; seed; decks = deck_names }) : Ids.Event_seq.t);
+        (* Draw opening 7 cards for each seated player (without firing in-game draw
+           triggers!) *)
+        List.iter seats ~f:(fun s ->
+          let p = player t s in
+          let opening, rest = split_n p.library 7 in
+          p.library <- rest;
+          List.iter opening ~f:(fun id ->
+            let o = obj_exn t id in
+            o.zone <- Hand;
+            o.visibility <- Only [ s ];
+            p.hand <- id :: p.hand;
+            ignore
+              (emit t (Card_drawn { seat = s; card_name_private = o.oracle.name })
+               : Ids.Event_seq.t)));
+        ignore (emit t (Turn_started { turn = 1; active = first_seat }) : Ids.Event_seq.t);
+        Ok t)
+;;
+
+(* ========================================================================= *)
+(* Rich Inspection & Deterministic Scenario Helpers *)
+(* ========================================================================= *)
+
+module Inspect = struct
+  module Stack_item_info = struct
+    type t =
+      { stack_id : Ids.Stack_item_id.t
+      ; source_card_id : Ids.Card_instance_id.t
+      ; controller : Seat.t
+      ; card_name : string
+      ; oracle_text : string
+      ; target : Action.Target.t option
+      }
+    [@@deriving sexp, compare, equal]
+  end
+
+  let in_combat_phase (phase : Phase.t) =
+    match phase with
+    | Begin_combat | Declare_attackers | Declare_blockers | Combat_damage | End_combat ->
+      true
+    | Untap | Upkeep | Draw | Precombat_main | Postcombat_main | End_step | Cleanup ->
+      false
+  ;;
+
+  let seats t = t.seats
+  let turn t = t.turn
+  let phase t = t.phase
+  let active_seat t = t.active_seat
+  let priority_seat t = t.priority_seat
+  let life t s = (player t s).life
+  let is_alive t s = (player t s).alive
+  let outcome t = t.outcome
+  let mana_pool t s = (player t s).mana_pool
+
+  let open_mana_sources t s =
+    let p = player t s in
+    Cr_mana.total_available_mana ~pool:p.mana_pool ~sources:(untapped_mana_sources t s)
+  ;;
+
+  let hand t s = List.map (player t s).hand ~f:(obj_exn t)
+  let library t s = List.map (player t s).library ~f:(obj_exn t)
+  let graveyard t s = List.map (player t s).graveyard ~f:(obj_exn t)
+  let exile t s = List.map (player t s).exile ~f:(obj_exn t)
+  let command_zone t s = List.map (player t s).command_zone ~f:(obj_exn t)
+  let battlefield t = List.map t.battlefield ~f:(obj_exn t)
+  let find_object t id = find_obj t id
+
+  let all_objects t =
+    (* @deterministic-order-ok: builds ordered Card_instance_id.Map *)
+    Hashtbl.fold t.objects ~init:Ids.Card_instance_id.Map.empty ~f:(fun ~key ~data acc ->
+      Map.set acc ~key ~data)
+  ;;
+
+  let stack_labels t = List.map t.stack ~f:(fun s -> s.card_name)
+
+  let stack_entries t : Stack_item_info.t list =
+    List.map t.stack ~f:(fun s : Stack_item_info.t ->
+      { stack_id = s.stack_id
+      ; source_card_id = s.source_card_id
+      ; controller = s.controller
+      ; card_name = s.card_name
+      ; oracle_text = s.oracle_text
+      ; target = s.target
+      })
+  ;;
+
+  let combat_attackers t =
+    if not (in_combat_phase t.phase)
+    then []
+    else
+      List.filter_map t.combat.attacks ~f:(fun a ->
+        match find_obj t a.attacker with
+        | Some o when Zone.equal o.zone Battlefield && not o.phased_out ->
+          Some (a.attacker, a.defender)
+        | _ -> None)
+  ;;
+
+  let combat_blockers t =
+    if not (in_combat_phase t.phase)
+    then []
+    else
+      List.filter_map t.combat.blocks ~f:(fun b ->
+        match find_obj t b.blocker, find_obj t b.attacker with
+        | Some bo, Some ao
+          when Zone.equal bo.zone Battlefield
+               && (not bo.phased_out)
+               && Zone.equal ao.zone Battlefield
+               && not ao.phased_out -> Some (b.blocker, b.attacker)
+        | _ -> None)
+  ;;
+
+  let standing_yield t s = (player t s).standing_yield
+
+  let set_standing_yield t s y =
+    let p = player t s in
+    p.standing_yield <- y;
+    if Option.is_some y then p.hold_priority <- false
+  ;;
+
+  let hold_priority t s = (player t s).hold_priority
+
+  let set_hold_priority t s b =
+    let p = player t s in
+    p.hold_priority <- b;
+    if b then p.standing_yield <- None
+  ;;
+
+  let pending_prompt t = t.pending_prompt
+  let evaluated_battlefield t = evaluate_battlefield t
+  let evaluated_object t id = Map.find (evaluate_battlefield t) id
+
+  let commander_damage t ~defender ~from_commander_owner =
+    (player t defender).commander_damage_from.(Seat.to_int from_commander_owner)
+  ;;
+
+  let commander_casts t s = (player t s).commander_casts
+
+  let attack_tax_against t ~defender ~num_attackers =
+    attack_tax_against t ~defender ~num_attackers
+  ;;
+
+  let set_life t s v = (player t s).life <- v
+
+  let set_phase t ?active phase =
+    Option.iter active ~f:(fun a ->
+      t.active_seat <- a;
+      t.priority_seat <- a);
+    t.phase <- phase;
+    t.consecutive_passes <- 0;
+    if Phase.equal phase Draw then t.draw_step_done <- false;
+    if Phase.equal phase Declare_attackers then t.combat <- empty_combat ();
+    t.pending_prompt <- None;
+    t.pending_continuation <- None;
+    t.pending_internal_choices <- [];
+    t.pending_talk <- None
+  ;;
+
+  let alloc_fresh t ~owner ~zone ~visibility oracle =
+    let id = t.next_card_id in
+    t.next_card_id <- Ids.Card_instance_id.succ id;
+    let ts = next_ts t in
+    let def = Dsl.lookup oracle in
+    let obj : Cr_object.t =
+      { id
+      ; oracle
+      ; owner
+      ; controller = owner
+      ; zone
+      ; timestamp = ts
+      ; is_commander = false
+      ; is_token = false
+      ; visibility
+      ; tapped = false
+      ; summoning_sick = false
+      ; phased_out = false
+      ; face_down = false
+      ; counters = Counter_kind.Map.empty
+      ; damage_marked = 0
+      ; deathtouch_damage_marked = false
+      ; last_noncombat_damage_source = None
+      ; attached_to = None
+      ; paired_with = None
+      ; exiled_by = None
+      ; exiled_playable_by = None
+      ; entered_this_turn = false
+      ; cast_from_hand = false
+      ; mana_spent_colors = []
+      ; mana_spent_total = 0
+      ; chosen_label = None
+      ; subtypes = def.subtypes
+      ; copy_of = None
+      ; triggered_this_turn = 0
+      ; activated_this_turn = 0
+      ; dealt_damage_this_turn = false
+      ; suspected = false
+      ; goaded_by = None
+      ; exile_instead_of_gy = false
+      ; cant_be_blocked_this_turn = false
+      ; cant_block_this_turn = false
+      }
+    in
+    Hashtbl.set t.objects ~key:id ~data:obj;
+    obj
+  ;;
+
+  let put_on_battlefield
+    t
+    ~owner
+    ?controller
+    ?(tapped = false)
+    ?(summoning_sick = false)
+    oracle
+    =
+    let ctrl = Option.value controller ~default:owner in
+    let obj = alloc_fresh t ~owner ~zone:Battlefield ~visibility:Public oracle in
+    obj.controller <- ctrl;
+    obj.tapped <- tapped;
+    obj.summoning_sick <- summoning_sick;
+    t.battlefield <- obj.id :: t.battlefield;
+    obj
+  ;;
+
+  let put_in_hand t ~owner oracle =
+    let obj = alloc_fresh t ~owner ~zone:Hand ~visibility:(Only [ owner ]) oracle in
+    let p = player t owner in
+    p.hand <- obj.id :: p.hand;
+    obj
+  ;;
+
+  let put_on_top_of_library t ~owner oracle =
+    let obj = alloc_fresh t ~owner ~zone:Library ~visibility:Hidden_from_all oracle in
+    let p = player t owner in
+    p.library <- obj.id :: p.library;
+    obj
+  ;;
+
+  let put_in_graveyard t ~owner oracle =
+    let obj = alloc_fresh t ~owner ~zone:Graveyard ~visibility:Public oracle in
+    let p = player t owner in
+    p.graveyard <- obj.id :: p.graveyard;
+    obj
+  ;;
+
+  let attach_to t ~attachment_id ~target_id =
+    (obj_exn t attachment_id).attached_to <- Some target_id
+  ;;
+
+  let add_continuous_effect t eff = t.active_effects <- eff :: t.active_effects
+  let add_mana t seat sym n = Mana_pool.add (player t seat).mana_pool sym n
+  let run_sbas_and_flush_triggers t = run_sbas_and_flush t
+
+  let resolve_all_stack t =
+    let guard = ref 0 in
+    while
+      (not (List.is_empty t.stack))
+      && Option.is_none t.outcome
+      && Option.is_none t.pending_prompt
+      && !guard < 64
+    do
+      incr guard;
+      resolve_top_of_stack t
+    done
+  ;;
+
+  let hidden_sentinel_oracle : Card.Oracle_card.t =
+    { name = "__HIDDEN_SENTINEL__"
+    ; mana_cost = Card.Mana_cost.zero
+    ; types = [ Card.Card_type.Sorcery ]
+    ; is_legendary = false
+    ; color_identity = []
+    ; oracle_text = "__HIDDEN__"
+    ; power = None
+    ; toughness = None
+    ; keywords = []
+    ; effect_spec = Card.Effect_spec.External
+    }
+  ;;
+
+  let check_hidden_info_invariant t =
+    List.iter t.seats ~f:(fun viewer ->
+      if (player t viewer).alive
+      then (
+        let baseline = project_for_seat t viewer in
+        assert (List.length baseline.my_hand = List.length (player t viewer).hand);
+        let scramble_unrevealed_zone ~get_zone ~set_zone =
+          let orig_ids = get_zone () in
+          let is_hidden id =
+            not (Card.Visibility.is_visible_to (obj_exn t id).visibility viewer)
+          in
+          let hidden_ids = List.filter orig_ids ~f:is_hidden in
+          if not (List.is_empty hidden_ids)
+          then (
+            let rev_hidden = ref (List.rev hidden_ids) in
+            let scrambled_ids =
+              List.map orig_ids ~f:(fun id ->
+                if is_hidden id
+                then (
+                  match !rev_hidden with
+                  | next_id :: rest ->
+                    rev_hidden := rest;
+                    next_id
+                  | [] -> id)
+                else id)
+            in
+            let saved_objs = List.map hidden_ids ~f:(fun id -> id, obj_exn t id) in
+            Exn.protect
+              ~f:(fun () ->
+                set_zone scrambled_ids;
+                List.iter saved_objs ~f:(fun (id, orig_obj) ->
+                  Hashtbl.set
+                    t.objects
+                    ~key:id
+                    ~data:{ orig_obj with oracle = hidden_sentinel_oracle });
+                assert (View.Seat_view.equal baseline (project_for_seat t viewer)))
+              ~finally:(fun () ->
+                set_zone orig_ids;
+                List.iter saved_objs ~f:(fun (id, orig_obj) ->
+                  Hashtbl.set t.objects ~key:id ~data:orig_obj)))
+        in
+        let viewer_p = player t viewer in
+        scramble_unrevealed_zone
+          ~get_zone:(fun () -> viewer_p.library)
+          ~set_zone:(fun ids -> viewer_p.library <- ids);
+        List.iter t.seats ~f:(fun opp ->
+          if (not (Seat.equal opp viewer)) && (player t opp).alive
+          then (
+            let opp_p = player t opp in
+            scramble_unrevealed_zone
+              ~get_zone:(fun () -> opp_p.library)
+              ~set_zone:(fun ids -> opp_p.library <- ids);
+            scramble_unrevealed_zone
+              ~get_zone:(fun () -> opp_p.hand)
+              ~set_zone:(fun ids -> opp_p.hand <- ids)))))
+  ;;
+end

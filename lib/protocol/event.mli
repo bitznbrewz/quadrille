@@ -31,6 +31,58 @@ module Decision_source : sig
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
+module Life_change_cause : sig
+  type t =
+    | Combat_damage of
+        { attacker : Seat.t
+        ; trample : bool
+        }
+    | Noncombat_damage of
+        { actor : Seat.t
+        ; source_name : string
+        ; stack_id : Ids.Stack_item_id.t option
+        }
+    | Effect_life_loss of
+        { actor : Seat.t
+        ; source_name : string
+        ; stack_id : Ids.Stack_item_id.t option
+        }
+    | Life_payment
+    | Life_gain
+    | Unattributed
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+end
+
+module Destroy_cause : sig
+  type t =
+    | Effect of
+        { actor : Seat.t
+        ; source_name : string
+        ; stack_id : Ids.Stack_item_id.t option
+        }
+    | Lethal_noncombat_damage of
+        { actor : Seat.t
+        ; source_name : string
+        ; stack_id : Ids.Stack_item_id.t option
+        }
+    | Combat_or_sba
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+end
+
+module Resolution_deed : sig
+  type t =
+    | Damaged_player of
+        { victim : Seat.t
+        ; amount : int
+        }
+    | Damaged_each_opponent of { amount : int }
+    | Removed_permanent of
+        { victim : Seat.t
+        ; card_name : string
+        }
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+end
+
 module Payload : sig
   type t =
     | Game_started of
@@ -82,6 +134,7 @@ module Payload : sig
         ; card_name : string
         ; controller : Seat.t
         ; effect_summary : string
+        ; deeds : Resolution_deed.t list
         }
     | Stack_countered of
         { stack_id : Ids.Stack_item_id.t
@@ -105,12 +158,14 @@ module Payload : sig
         ; old_life : int
         ; new_life : int
         ; reason : string
+        ; cause : Life_change_cause.t
         }
     | Permanent_destroyed of
         { card_id : Ids.Card_instance_id.t
         ; card_name : string
         ; owner : Seat.t
         ; returned_to_command_zone : bool
+        ; cause : Destroy_cause.t
         }
     | Auto_pass_compressed of
         { seat : Seat.t

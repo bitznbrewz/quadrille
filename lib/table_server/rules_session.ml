@@ -50,6 +50,7 @@ type bot_seat_state =
 type t =
   { game_id : P_ids.Game_id.t
   ; engine : Cr_engine.t
+  ; recorder : Quadrille_pod.Replay_journal.Recorder.t
   ; seats : P_seat.t list
   ; seat_names : string array
   ; commander_names : string array
@@ -377,6 +378,7 @@ let rec advance_loop t : unit Deferred.t =
             don't_wait_for (llm.on_game_over ~game_id:t.game_id ~outcome)));
       return ()
     | Step_result.Needs_talk { trigger; seats_to_ask } ->
+      Quadrille_pod.Replay_journal.Recorder.record_advance_talk t.recorder ~trigger;
       let pre_logs = flush_events t in
       if not (List.is_empty pre_logs) then bump_and_notify t ~new_logs:pre_logs;
       let%bind () =
@@ -389,16 +391,35 @@ let rec advance_loop t : unit Deferred.t =
             | None ->
               (* Human seat: do not block on automatic talk windows *)
               Cr_engine.record_speech t.engine seat trigger P_talk.Submission.Silent;
+              Quadrille_pod.Replay_journal.Recorder.record_talk
+                t.recorder
+                ~seat
+                ~trigger
+                ~submission:P_talk.Submission.Silent
+                ();
               return ()
             | Some bot ->
               if bot.paused
               then (
                 Cr_engine.record_speech t.engine seat trigger P_talk.Submission.Silent;
+                Quadrille_pod.Replay_journal.Recorder.record_talk
+                  t.recorder
+                  ~seat
+                  ~trigger
+                  ~submission:P_talk.Submission.Silent
+                  ();
                 return ())
               else (
                 let%map submission = bot_speak t bot ~trigger in
                 if not t.closed
-                then Cr_engine.record_speech t.engine seat trigger submission)))
+                then (
+                  Cr_engine.record_speech t.engine seat trigger submission;
+                  Quadrille_pod.Replay_journal.Recorder.record_talk
+                    t.recorder
+                    ~seat
+                    ~trigger
+                    ~submission
+                    ()))))
       in
       let new_logs = flush_events t in
       if not (List.is_empty new_logs) then bump_and_notify t ~new_logs;
@@ -431,7 +452,13 @@ let rec advance_loop t : unit Deferred.t =
              then return ()
              else (
                let%bind () =
-                 match Cr_engine.apply_action t.engine seat action with
+                 let res = Cr_engine.apply_action t.engine seat action in
+                 Quadrille_pod.Replay_journal.Recorder.record_action
+                   t.recorder
+                   ~seat
+                   ~action
+                   ~expected_ok:(Result.is_ok res);
+                 match res with
                  | Ok () -> return ()
                  | Error err ->
                    (* Fallback cleanly to heuristic / safe action so bot never stalls *)
@@ -448,12 +475,22 @@ let rec advance_loop t : unit Deferred.t =
                    in
                    if (not t.closed) && not bot.paused
                    then (
-                     match Cr_engine.apply_action t.engine seat retry_action with
+                     let retry_res = Cr_engine.apply_action t.engine seat retry_action in
+                     Quadrille_pod.Replay_journal.Recorder.record_action
+                       t.recorder
+                       ~seat
+                       ~action:retry_action
+                       ~expected_ok:(Result.is_ok retry_res);
+                     match retry_res with
                      | Ok () -> ()
                      | Error _ ->
-                       ignore
-                         (Cr_engine.apply_action t.engine seat (safe_fallback_action prompt)
-                          : (unit, string) Result.t))
+                       let fallback = safe_fallback_action prompt in
+                       let fb_res = Cr_engine.apply_action t.engine seat fallback in
+                       Quadrille_pod.Replay_journal.Recorder.record_action
+                         t.recorder
+                         ~seat
+                         ~action:fallback
+                         ~expected_ok:(Result.is_ok fb_res))
                in
                let post_logs = flush_events t in
                bump_and_notify t ~new_logs:post_logs;
@@ -510,6 +547,14 @@ let create
       match Cr_engine.create ~game_id ~seed ~max_turns ~enable_talk:true ~decks () with
       | Error err -> return (Error err)
       | Ok engine ->
+        let recorder =
+          Quadrille_pod.Replay_journal.Recorder.create
+            ~game_id
+            ~seed
+            ~max_turns
+            ~enable_talk:true
+            ~decks
+        in
         let seat_names =
           Array.init 4 ~f:(fun idx ->
             let default_name = P_seat.to_string (Option.value_exn (P_seat.of_int idx)) in
@@ -610,6 +655,7 @@ let create
         let t =
           { game_id
           ; engine
+          ; recorder
           ; seats = seats_list
           ; seat_names
           ; commander_names
@@ -1241,16 +1287,25 @@ let apply_human_action t ~seat (action : Protocol.Rules_action.t) : (unit, strin
   else (
     match proto_seat_of_int seat with
     | Some proto_seat when is_seated t proto_seat ->
-      (match Protocol.Rules_action.to_protocol_or_error action with
-       | Error err -> Error (Error.to_string_hum err)
-       | Ok proto_action ->
-         (match Cr_engine.apply_action t.engine proto_seat proto_action with
-          | Error msg -> Error msg
-          | Ok () ->
-            let new_logs = flush_events t in
-            bump_and_notify t ~new_logs;
-            schedule_advance t;
-            Ok ()))
+      (match Cr_engine.Inspect.pending_prompt t.engine with
+       | None -> Error "No pending decision expected"
+       | Some _ ->
+         (match Protocol.Rules_action.to_protocol_or_error action with
+          | Error err -> Error (Error.to_string_hum err)
+          | Ok proto_action ->
+            let res = Cr_engine.apply_action t.engine proto_seat proto_action in
+            Quadrille_pod.Replay_journal.Recorder.record_action
+              t.recorder
+              ~seat:proto_seat
+              ~action:proto_action
+              ~expected_ok:(Result.is_ok res);
+            (match res with
+             | Error msg -> Error msg
+             | Ok () ->
+               let new_logs = flush_events t in
+               bump_and_notify t ~new_logs;
+               schedule_advance t;
+               Ok ())))
     | _ -> Error (sprintf "Invalid seat %d" seat))
 ;;
 
@@ -1266,7 +1321,14 @@ let set_standing_yield
     match proto_seat_of_int seat with
     | Some proto_seat when is_seated t proto_seat ->
       let proto_yield = Option.map standing_yield ~f:Protocol.Rules_standing_yield.to_protocol in
+      let at_prompt = Option.is_some (Cr_engine.Inspect.pending_prompt t.engine) in
       Cr_engine.Inspect.set_standing_yield t.engine proto_seat proto_yield;
+      Quadrille_pod.Replay_journal.Recorder.record_standing_yield
+        t.recorder
+        ~at_prompt
+        ~seat:proto_seat
+        ~standing_yield:proto_yield
+        ();
       let should_pass_now =
         match t.phase, proto_yield, Cr_engine.Inspect.pending_prompt t.engine with
         | Protocol.Rules_game_phase.Active, Some y, Some (await_seat, P_action.Prompt_kind.Priority _)
@@ -1275,12 +1337,14 @@ let set_standing_yield
       in
       (match should_pass_now with
        | Some y ->
-         (match
-            Cr_engine.apply_action
-              t.engine
-              proto_seat
-              (P_action.Pass { standing_yield = Some y })
-          with
+         let pass_action = P_action.Pass { standing_yield = Some y } in
+         let res = Cr_engine.apply_action t.engine proto_seat pass_action in
+         Quadrille_pod.Replay_journal.Recorder.record_action
+           t.recorder
+           ~seat:proto_seat
+           ~action:pass_action
+           ~expected_ok:(Result.is_ok res);
+         (match res with
           | Ok () ->
             let new_logs = flush_events t in
             bump_and_notify t ~new_logs;
@@ -1301,7 +1365,14 @@ let set_hold_priority t ~seat hold_priority : (unit, string) Result.t =
   else (
     match proto_seat_of_int seat with
     | Some proto_seat when is_seated t proto_seat ->
+      let at_prompt = Option.is_some (Cr_engine.Inspect.pending_prompt t.engine) in
       Cr_engine.Inspect.set_hold_priority t.engine proto_seat hold_priority;
+      Quadrille_pod.Replay_journal.Recorder.record_hold_priority
+        t.recorder
+        ~at_prompt
+        ~seat:proto_seat
+        ~hold_priority
+        ();
       bump_and_notify t ~new_logs:[];
       Ok ()
     | _ -> Error (sprintf "Invalid seat %d" seat))
@@ -1394,6 +1465,18 @@ let add_chat_message t ~seat ~message : (unit, string) Result.t =
       t.log_entries_rev <- entry :: t.log_entries_rev;
       bump_and_notify t ~new_logs:[ entry ];
       Ok ()))
+;;
+
+let export_replay_journal t =
+  let expected_outcome = Cr_engine.Inspect.outcome t.engine in
+  Quadrille_pod.Replay_journal.Recorder.finalize
+    ?expected_outcome
+    ~events:(Cr_engine.events t.engine)
+    t.recorder
+;;
+
+let verify_replay_journal ?check_invariants journal =
+  Quadrille_pod.Replay_journal.verify ?check_invariants journal
 ;;
 
 let close t =

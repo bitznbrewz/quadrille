@@ -6,6 +6,7 @@
   bin_prot
   core
   ppx_yojson_conv_lib
+  quadrille_core
   yojson)
  (preprocess
   (pps ppx_jane ppx_yojson_conv)))

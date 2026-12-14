@@ -194,7 +194,7 @@ let event_to_log_entry_with_stack
          ~id
          ~kind:Log_kind.Action
          (sprintf "Combat damage: %s%s" body cmd_suffix))
-  | Life_changed { seat; old_life; new_life; reason } ->
+  | Life_changed { seat; old_life; new_life; reason; cause = _ } ->
     let delta = new_life - old_life in
     let clean_reason = replace_seat_tokens ~seat_names (String.strip reason) in
     let reason_suffix =

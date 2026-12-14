@@ -12,6 +12,7 @@ module Match_result : sig
     ; stats : Engine_intf.Engine_stats.t
     ; events : Event.t list
     ; wall_clock_ms : float
+    ; replay_journal : Replay_journal.t
     }
   [@@deriving sexp, yojson]
 end
@@ -40,7 +41,6 @@ end
 
 module Engine_kind : sig
   type t =
-    | Core_engine
     | Cr_engine
   [@@deriving sexp, compare, equal, enumerate, yojson]
 
@@ -48,8 +48,7 @@ module Engine_kind : sig
   val of_string_opt : string -> t option
 end
 
-(** Functor over any [Engine_intf.S] (e.g. [Cr_engine] Comprehensive Rules kernel
-    or the lightweight [Core_engine] test double). *)
+(** Functor over any [Engine_intf.S] (e.g. the [Cr_engine] Comprehensive Rules kernel). *)
 module Make (_ : Engine_intf.S) : sig
   val run_game
     :  game_id:Ids.Game_id.t
@@ -82,7 +81,7 @@ end
 (** Comprehensive Rules kernel runner ([Make (Cr_engine)]). *)
 module Cr : module type of Make (Cr_engine)
 
-(** Dispatch [run_game] to either [Cr_engine] or [Core_engine]. *)
+(** Dispatch [run_game] to the selected [Engine_kind.t]. *)
 val run_game_with_engine
   :  engine:Engine_kind.t
   -> game_id:Ids.Game_id.t
@@ -97,7 +96,7 @@ val run_game_with_engine
   -> unit
   -> (Match_result.t, string) Result.t Deferred.t
 
-(** Dispatch [run_batch] to either [Cr_engine] or [Core_engine]. *)
+(** Dispatch [run_batch] to the selected [Engine_kind.t]. *)
 val run_batch_with_engine
   :  engine:Engine_kind.t
   -> num_games:int
@@ -113,4 +112,4 @@ val run_batch_with_engine
   -> unit
   -> (Batch_summary.t * Match_result.t list, string) Result.t Deferred.t
 
-include module type of Make (Core_engine)
+include module type of Make (Cr_engine)

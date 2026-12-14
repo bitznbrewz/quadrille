@@ -7,6 +7,7 @@
   async
   core
   expect_test_helpers_core
+  quadrille_core
   quadrille_pod
   quadrille_protocol
   quadrille_rules)

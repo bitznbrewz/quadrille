@@ -2226,3 +2226,314 @@ let%expect_test "Bracket: edge cases (Panoptic Mirror, Emrakul, Beacon, empty/0-
       (nether_void_not_mld  false))
     |}]
 ;;
+
+let%expect_test "Mana solver clamps negative Cost.t fields without OOB crash or mana minting" =
+  let open Mana in
+  let clamp_cost (c : Cost.t) =
+    Cost.make
+      ~generic:c.generic
+      ~white:c.white
+      ~blue:c.blue
+      ~black:c.black
+      ~red:c.red
+      ~green:c.green
+      ~colorless:c.colorless
+      ~snow:c.snow
+      ~x_count:c.x_count
+      ~special_pips:c.special_pips
+      ()
+  in
+  let check ~label ?(x = 0) ?(life_budget = 0) pool (raw_cost : Cost.t) =
+    let clamped = clamp_cost raw_cost in
+    let cmc = Cost.cmc raw_cost in
+    let cmc_ref = Cost.cmc clamped in
+    let mv = Cost.mana_value ~x raw_cost in
+    let mv_ref = Cost.mana_value ~x clamped in
+    let mv_pos_x = Cost.mana_value ~x:3 raw_cost in
+    let mv_pos_x_ref = Cost.mana_value ~x:3 clamped in
+    let cost_str = Cost.to_string raw_cost in
+    let cost_str_ref = Cost.to_string clamped in
+    require_equal (module Int) cmc cmc_ref;
+    require_equal (module Int) mv mv_ref;
+    require_equal (module Int) mv_pos_x mv_pos_x_ref;
+    require_equal (module String) cost_str cost_str_ref;
+    List.iter [ -2; 0; 2 ] ~f:(fun delta ->
+      let added = Cost.add_generic raw_cost delta in
+      let added_ref = Cost.add_generic clamped delta in
+      require_equal (module Int) added.generic added_ref.generic;
+      require_equal (module Cost) (clamp_cost added) added_ref;
+      require_equal (module Int) (Cost.cmc added) (Cost.cmc added_ref);
+      require_equal
+        (module Int)
+        (Cost.mana_value ~x added)
+        (Cost.mana_value ~x added_ref);
+      require_equal (module String) (Cost.to_string added) (Cost.to_string added_ref));
+    let can = Pool.can_pay ~x ~life_budget pool raw_cost in
+    let can_ref = Pool.can_pay ~x ~life_budget pool clamped in
+    let paid = Pool.pay ~x ~life_budget pool raw_cost in
+    let paid_ref = Pool.pay ~x ~life_budget pool clamped in
+    let det = Pool.pay_detailed ~x ~life_budget pool raw_cost in
+    let det_full = Pool.pay_detailed_full ~x ~life_budget pool raw_cost in
+    let det_ref = Pool.pay_detailed ~x ~life_budget pool clamped in
+    let mx = Pool.max_x ~life_budget pool raw_cost in
+    let mx_ref = Pool.max_x ~life_budget pool clamped in
+    require_equal (module Bool) can can_ref;
+    require_equal (module Bool) can (Option.is_some det);
+    require_equal (module struct type t = Pool.t option [@@deriving sexp_of, equal] end) paid paid_ref;
+    require_equal
+      (module struct type t = Pool.Payment_result.t option [@@deriving sexp_of, equal] end)
+      det
+      det_full;
+    require_equal
+      (module struct type t = Pool.Payment_result.t option [@@deriving sexp_of, equal] end)
+      det
+      det_ref;
+    require_equal (module struct type t = int option [@@deriving sexp_of, equal] end) mx mx_ref;
+    (* Guarantee zero mana minting *)
+    Option.iter paid ~f:(fun rem ->
+      require (Pool.total rem <= Pool.total pool);
+      require (rem.white <= pool.white);
+      require (rem.blue <= pool.blue);
+      require (rem.black <= pool.black);
+      require (rem.red <= pool.red);
+      require (rem.green <= pool.green);
+      require (rem.colorless <= pool.colorless);
+      require (rem.any <= pool.any));
+    print_s
+      [%message
+        label
+          (cost_str : string)
+          (cmc : int)
+          (mv : int)
+          (can : bool)
+          ~remaining:(Option.map paid ~f:Pool.to_string : string option)
+          ~life_paid:(Option.map det ~f:(fun r -> r.life_paid) : int option)
+          ~max_x:(mx : int option)]
+  in
+  (* 1. { white = -1; blue = 2 } — previously OOB in pay_detailed_full and minted white mana *)
+  let neg_w_uu = { Cost.zero with white = -1; blue = 2 } in
+  check
+    ~label:"neg_white_uu_exact"
+    (Pool.empty |> Pool.add ~amount:2 (Fixed Blue))
+    neg_w_uu;
+  check
+    ~label:"neg_white_uu_with_white"
+    (Pool.empty |> Pool.add (Fixed White) |> Pool.add ~amount:2 (Fixed Blue))
+    neg_w_uu;
+  check
+    ~label:"neg_white_uu_short"
+    (Pool.empty |> Pool.add (Fixed Blue))
+    neg_w_uu;
+  (* 2. Negative white cancelling positive generic+blue spec_needed in can_pay *)
+  check
+    ~label:"neg_white_generic_short"
+    (Pool.empty |> Pool.add (Fixed Blue))
+    { Cost.zero with generic = 1; white = -1; blue = 1 };
+  (* 3. All integer fields negative (generic, WUBRG, colorless, snow, x_count) *)
+  let all_neg =
+    { Cost.zero with
+      generic = -3
+    ; white = -1
+    ; blue = -2
+    ; black = -1
+    ; red = -1
+    ; green = -1
+    ; colorless = -4
+    ; snow = -2
+    ; x_count = -2
+    }
+  in
+  check
+    ~label:"all_neg_nonempty"
+    ~x:5
+    (Pool.empty |> Pool.add (Fixed White) |> Pool.add Colorless)
+    all_neg;
+  check ~label:"all_neg_empty" ~x:5 Pool.empty all_neg;
+  (* 4. Negative generic / colorless / snow / x_count with positive colored pips *)
+  check
+    ~label:"neg_misc_plain_rg"
+    ~x:3
+    (Pool.empty |> Pool.add (Fixed Red) |> Pool.add (Fixed Green) |> Pool.add Colorless)
+    { Cost.zero with
+      generic = -2
+    ; colorless = -1
+    ; snow = -1
+    ; x_count = -1
+    ; red = 1
+    ; green = 1
+    };
+  (* 5. Negative fields combined with special pips (hybrid + Phyrexian) and positive x_count *)
+  check
+    ~label:"neg_with_special_pips_and_x"
+    ~x:2
+    ~life_budget:2
+    (Pool.empty
+     |> Pool.add (Fixed Blue)
+     |> Pool.add (Fixed Red)
+     |> Pool.add ~amount:2 Colorless)
+    { Cost.zero with
+      generic = -2
+    ; white = -3
+    ; colorless = -1
+    ; snow = -2
+    ; blue = 1
+    ; x_count = 1
+    ; special_pips = [ Hybrid (Red, Green); Phyrexian Black ]
+    };
+  (* 6. Negative x_count and black with Two_brid special pip *)
+  check
+    ~label:"neg_x_with_twobrid"
+    ~x:10
+    (Pool.empty |> Pool.add (Fixed White) |> Pool.add Colorless)
+    { Cost.zero with
+      black = -1
+    ; snow = -1
+    ; x_count = -2
+    ; special_pips = [ Two_brid White ]
+    };
+  (* 7. Targeted negative-field cases for Cost.cmc, Cost.mana_value, Cost.to_string, Cost.add_generic *)
+  check
+    ~label:"neg_white_blue"
+    (Pool.empty |> Pool.add (Fixed Blue))
+    { Cost.zero with white = -1; blue = 1 };
+  check ~label:"neg_white_only" Pool.empty { Cost.zero with white = -1 };
+  check
+    ~label:"neg_x_blue"
+    ~x:4
+    (Pool.empty |> Pool.add (Fixed Blue))
+    { Cost.zero with x_count = -2; blue = 1 };
+  let neg_generic = { Cost.zero with generic = -3 } in
+  check ~label:"neg_generic_only" Pool.empty neg_generic;
+  List.iter [ -2; 0; 2 ] ~f:(fun delta ->
+    require_equal
+      (module Cost)
+      (Cost.add_generic neg_generic delta)
+      (Cost.add_generic (clamp_cost neg_generic) delta));
+  (* 8. Verify Pool.can_pay stays zero-heap-allocation on plain costs with negative fields *)
+  let alloc_pool =
+    Pool.empty
+    |> Pool.add ~amount:2 (Fixed Blue)
+    |> Pool.add (Choice [ White; Red ])
+    |> Pool.add Colorless
+  in
+  let before = Gc.minor_words () in
+  let ok1 = Pool.can_pay alloc_pool neg_w_uu in
+  let ok2 = Pool.can_pay ~x:3 alloc_pool all_neg in
+  let after = Gc.minor_words () in
+  print_s
+    [%message
+      "can_pay zero alloc"
+        (ok1 : bool)
+        (ok2 : bool)
+        ~minor_words:(after - before : int)];
+  [%expect {|
+    (neg_white_uu_exact
+      (cost_str {U}{U})
+      (cmc      2)
+      (mv       2)
+      (can      true)
+      (remaining (0))
+      (life_paid (0))
+      (max_x     (0)))
+    (neg_white_uu_with_white
+      (cost_str {U}{U})
+      (cmc      2)
+      (mv       2)
+      (can      true)
+      (remaining (1W))
+      (life_paid (0))
+      (max_x     (0)))
+    (neg_white_uu_short
+      (cost_str {U}{U})
+      (cmc      2)
+      (mv       2)
+      (can      false)
+      (remaining ())
+      (life_paid ())
+      (max_x     ()))
+    (neg_white_generic_short
+      (cost_str {1}{U})
+      (cmc      2)
+      (mv       2)
+      (can      false)
+      (remaining ())
+      (life_paid ())
+      (max_x     ()))
+    (all_neg_nonempty
+      (cost_str {0})
+      (cmc      0)
+      (mv       0)
+      (can      true)
+      (remaining ("1W 1C"))
+      (life_paid (0))
+      (max_x     (0)))
+    (all_neg_empty
+      (cost_str {0})
+      (cmc      0)
+      (mv       0)
+      (can      true)
+      (remaining (0))
+      (life_paid (0))
+      (max_x     (0)))
+    (neg_misc_plain_rg
+      (cost_str {R}{G})
+      (cmc      2)
+      (mv       2)
+      (can      true)
+      (remaining (1C))
+      (life_paid (0))
+      (max_x     (0)))
+    (neg_with_special_pips_and_x
+      (cost_str {X}{U}{R/G}{B/P})
+      (cmc      3)
+      (mv       5)
+      (can      true)
+      (remaining (0))
+      (life_paid (2))
+      (max_x     (2)))
+    (neg_x_with_twobrid
+      (cost_str {2/W})
+      (cmc      2)
+      (mv       2)
+      (can      true)
+      (remaining (1C))
+      (life_paid (0))
+      (max_x     (0)))
+    (neg_white_blue
+      (cost_str {U})
+      (cmc      1)
+      (mv       1)
+      (can      true)
+      (remaining (0))
+      (life_paid (0))
+      (max_x     (0)))
+    (neg_white_only
+      (cost_str {0})
+      (cmc      0)
+      (mv       0)
+      (can      true)
+      (remaining (0))
+      (life_paid (0))
+      (max_x     (0)))
+    (neg_x_blue
+      (cost_str {U})
+      (cmc      1)
+      (mv       1)
+      (can      true)
+      (remaining (0))
+      (life_paid (0))
+      (max_x     (0)))
+    (neg_generic_only
+      (cost_str {0})
+      (cmc      0)
+      (mv       0)
+      (can      true)
+      (remaining (0))
+      (life_paid (0))
+      (max_x     (0)))
+    ("can_pay zero alloc"
+      (ok1         true)
+      (ok2         true)
+      (minor_words 0))
+    |}]
+;;

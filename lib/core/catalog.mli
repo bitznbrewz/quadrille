@@ -102,33 +102,33 @@ module Entry : sig
     -> t
     -> Card_metadata.t
 
-  val name_matches : target:string -> t -> bool
-  val is_land : t -> bool
-  val is_basic_land : t -> bool
-  val is_legendary : t -> bool
-  val is_creature : t -> bool
-  val is_artifact : t -> bool
-  val is_enchantment : t -> bool
-  val is_instant : t -> bool
-  val is_sorcery : t -> bool
-  val is_permanent : t -> bool
-  val enters_tapped : t -> bool
-  val has_haste : t -> bool
-  val mana_productions : t -> (Mana.Production.t * int) list
-  val is_mana_producer : t -> bool
-  val max_mana_produced : t -> int
-  val is_mana_rock : t -> bool
-  val is_mana_dork : t -> bool
-  val is_ramp : t -> bool
-  val is_card_draw : t -> bool
-  val is_tutor : t -> bool
-  val is_interaction : t -> bool
-  val is_instant_interaction : t -> bool
-  val extra_land_drops : t -> int
-  val landfall_draws : t -> int
-  val colors : t -> Color.t list
+  val name_matches : target:string -> t -> bool @@ portable
+  val is_land : t -> bool @@ portable
+  val is_basic_land : t -> bool @@ portable
+  val is_legendary : t -> bool @@ portable
+  val is_creature : t -> bool @@ portable
+  val is_artifact : t -> bool @@ portable
+  val is_enchantment : t -> bool @@ portable
+  val is_instant : t -> bool @@ portable
+  val is_sorcery : t -> bool @@ portable
+  val is_permanent : t -> bool @@ portable
+  val enters_tapped : t -> bool @@ portable
+  val has_haste : t -> bool @@ portable
+  val mana_productions : t -> (Mana.Production.t * int) list @@ portable
+  val is_mana_producer : t -> bool @@ portable
+  val max_mana_produced : t -> int @@ portable
+  val is_mana_rock : t -> bool @@ portable
+  val is_mana_dork : t -> bool @@ portable
+  val is_ramp : t -> bool @@ portable
+  val is_card_draw : t -> bool @@ portable
+  val is_tutor : t -> bool @@ portable
+  val is_interaction : t -> bool @@ portable
+  val is_instant_interaction : t -> bool @@ portable
+  val extra_land_drops : t -> int @@ portable
+  val landfall_draws : t -> int @@ portable
+  val colors : t -> Color.t list @@ portable
   val color_identity : t -> Color.t list
-  val effective_cost_with_tax : commander_tax:int -> t -> Mana.Cost.t
+  val effective_cost_with_tax : commander_tax:int -> t -> Mana.Cost.t @@ portable
   val to_string : t -> string
 end
 
@@ -227,3 +227,18 @@ end
 val audit_names : ?deck_name:string -> t -> string list -> Audit_report.t
 val audit_decklist : t -> Decklist.t -> Audit_report.t
 val audit_pod : t -> Decklist.Pod.t -> Pod_audit_report.t
+
+(** Immutable, multidomain-safe read-only catalog snapshot backed by sorted
+    immutable arrays ([iarray]). Statically crosses OxCaml's [portable] and
+    [contended] modes so worker domains can query card definitions without
+    synchronization. *)
+module Snapshot : sig
+  type catalog := t
+  type t : value mod contended portable
+
+  val of_catalog : catalog -> t
+  val size : t -> int @@ portable
+  val find : t -> string -> Entry.t option @@ portable
+  val mem : t -> string -> bool @@ portable
+  val all_entries : t -> Entry.t list @@ portable
+end

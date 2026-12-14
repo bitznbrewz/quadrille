@@ -12,6 +12,8 @@ module Color : sig
   include Comparable.S_binable with type t := t
 
   val to_symbol : t -> string
+  val of_core : Quadrille_core.Color.t -> t
+  val to_core : t -> Quadrille_core.Color.t
 end
 
 module Mana_cost : sig
@@ -26,6 +28,8 @@ module Mana_cost : sig
   val mana_value : t -> int
   val add_generic : t -> int -> t
   val to_string : t -> string
+  val of_core : Quadrille_core.Mana.Cost.t -> t
+  val to_core : t -> Quadrille_core.Mana.Cost.t
 end
 
 module Keyword : sig

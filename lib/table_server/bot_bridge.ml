@@ -123,14 +123,6 @@ module Seat_mapping = struct
   ;;
 end
 
-let core_color_to_proto = function
-  | Quadrille_core.Color.White -> P_card.Color.W
-  | Blue -> P_card.Color.U
-  | Black -> P_card.Color.B
-  | Red -> P_card.Color.R
-  | Green -> P_card.Color.G
-;;
-
 let parse_pt_opt (s : string option) : int option =
   match s with
   | None -> None
@@ -286,29 +278,17 @@ let card_ref_to_oracle ?(active_face = 0) (card : Card_ref.t) : P_card.Oracle_ca
     else [ P_card.Card_type.Artifact ]
   in
   let is_legendary = String.is_substring tl ~substring:"legendary" in
+  let parsed_mana_cost =
+    Quadrille_core.Mana.Cost.of_string (String.strip face.mana_cost)
+  in
   let mana_cost : P_card.Mana_cost.t =
-    match Quadrille_core.Mana.Cost.of_string (String.strip face.mana_cost) with
+    match parsed_mana_cost with
     | Error _ -> P_card.Mana_cost.make ~generic:card.cmc []
-    | Ok c ->
-      let repeat n x = List.init n ~f:(fun _ -> x) in
-      let colored =
-        repeat c.white P_card.Color.W
-        @ repeat c.blue P_card.Color.U
-        @ repeat c.black P_card.Color.B
-        @ repeat c.red P_card.Color.R
-        @ repeat c.green P_card.Color.G
-      in
-      let extra_generic =
-        c.colorless
-        + c.snow
-        + List.sum (module Int) c.special_pips ~f:Quadrille_core.Mana.Special_pip.cmc
-      in
-      { generic = c.generic + extra_generic; colored }
+    | Ok c -> P_card.Mana_cost.of_core c
   in
   let color_identity =
-    match Quadrille_core.Mana.Cost.of_string (String.strip face.mana_cost) with
-    | Ok c ->
-      Quadrille_core.Mana.Cost.colors c |> List.map ~f:core_color_to_proto
+    match parsed_mana_cost with
+    | Ok c -> Quadrille_core.Mana.Cost.colors c |> List.map ~f:P_card.Color.of_core
     | Error _ -> []
   in
   let is_creature = List.mem types P_card.Card_type.Creature ~equal:P_card.Card_type.equal in

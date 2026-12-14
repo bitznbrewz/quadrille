@@ -44,6 +44,7 @@ module Manager : sig
     -> ?allow_spark_host_override:bool
     -> ?bot_think_delay:Time_ns.Span.t
     -> ?presets:Bot_decks.Preset.t list
+    -> ?seed_generator:(unit -> int)
     -> unit
     -> t
 

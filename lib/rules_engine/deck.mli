@@ -16,7 +16,7 @@ val validate_commander_legality : t -> (unit, string) Result.t
 val load_pod_json : string -> ((Seat.t * t) list, string) Result.t
 
 (** Convert a [Quadrille_core.Catalog.Entry.t] (plus optional rich [Card_metadata.t])
-    into a [Card.Oracle_card.t] playable by [Cr_engine] and [Core_engine]. *)
+    into a [Card.Oracle_card.t] playable by [Cr_engine]. *)
 val oracle_card_of_catalog_entry
   :  ?metadata:Quadrille_core.Card_metadata.t
   -> Quadrille_core.Catalog.Entry.t

@@ -1,4 +1,5 @@
 open! Core
+open Quadrille_protocol
 
 module Persona : sig
   type t =
@@ -15,4 +16,20 @@ end
 
 (** Fast deterministic Commander baseline pilot with table-talk persona and
     private social/threat tracking. *)
-val create : ?name:string -> persona:Persona.t -> unit -> Seat_agent.t
+val create
+  :  ?name:string
+  -> ?initial_ledger:Table_talk.Social_ledger.t
+  -> persona:Persona.t
+  -> unit
+  -> Seat_agent.t
+
+module For_testing : sig
+  (** Same as [create], also returning a read-only accessor for the agent's
+      internal [Social_ledger.t] reference. *)
+  val create_with_ledger_inspector
+    :  ?name:string
+    -> ?initial_ledger:Table_talk.Social_ledger.t
+    -> persona:Persona.t
+    -> unit
+    -> Seat_agent.t * (unit -> Table_talk.Social_ledger.t option)
+end

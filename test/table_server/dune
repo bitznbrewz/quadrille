@@ -1,5 +1,11 @@
 (library
  (name quadrille_table_server_test)
+ (modules
+  bot_seat_test
+  refine_api_test
+  rules_mode_test
+  rules_protocol_test
+  table_server_test)
  (inline_tests
   (deps
    ../../catalogs/edh_staples.sexp
@@ -21,6 +27,19 @@
   quadrille_table
   quadrille_table_server
   uri
+  yojson)
+ (preprocess
+  (pps ppx_jane)))
+
+(executable
+ (name gen_wire_fixtures)
+ (modules gen_wire_fixtures)
+ (libraries
+  core
+  quadrille_core
+  quadrille_protocol
+  quadrille_table
+  quadrille_table_server
   yojson)
  (preprocess
   (pps ppx_jane)))

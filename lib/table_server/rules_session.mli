@@ -92,4 +92,17 @@ val resume_bot : t -> Seat.t -> (unit, string) Result.t
 val pause_all_bots : t -> unit
 val resume_auto_paused_bots : t -> unit
 val add_chat_message : t -> seat:Seat.t -> message:string -> (unit, string) Result.t
+
+(** Export a deterministic executable replay journal capturing the session's
+    initial setup and every rules action, talk speech, standing yield, and
+    priority-hold step executed so far. *)
+val export_replay_journal : t -> Quadrille_pod.Replay_journal.t
+
+(** Deterministically re-execute and verify an exported [Replay_journal.t]
+    through [Cr_engine] with runtime invariants enabled by default. *)
+val verify_replay_journal
+  :  ?check_invariants:bool
+  -> Quadrille_pod.Replay_journal.t
+  -> (Quadrille_pod.Replay_journal.Verify_report.t, string) Result.t
+
 val close : t -> unit

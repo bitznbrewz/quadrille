@@ -2931,6 +2931,7 @@ module Coverage_report = struct
     let unique_fallback = ref 0 in
     let partial_entries = ref [] in
     let fallback_names = ref [] in
+    (* @deterministic-order-ok: accumulates counts and sorts partial_entries/fallback_names below *)
     Hashtbl.iteri unique_tbl ~f:(fun ~key:name ~data:tier ->
       match tier with
       | Full -> incr unique_full

@@ -11,7 +11,7 @@
 **Quadrille** is an OCaml 5 monorepo (built in Jane Street's `Core` / `Async` / `ppx_expect` style) uniting three tightly connected Commander (EDH) simulation systems:
 
 1. **Monte Carlo Goldfish Simulator (`quadrille.goldfish`)** — Fast multi-domain OCaml 5 goldfishing with London mulligans, mana-curve & combo-assembly analytics, pluggable strategies, and a 10,000+ card S-expression catalog (`catalogs/edh_staples.sexp`).
-2. **Authoritative OCaml Rules Engine (`quadrille.rules`)** — Typed `Engine_intf.S` boundary, deterministic RNG (`Splittable_random`), Commander legality validation, Comprehensive Rules lookup (`Rules_lookup`), and `Core_engine` (serving both as a high-speed test double and the home for the full OCaml Comprehensive Rules kernel).
+2. **Authoritative OCaml Rules Engine (`quadrille.rules`)** — Typed `Engine_intf.S` boundary, deterministic RNG (`Splittable_random`), Commander legality validation, Comprehensive Rules lookup (`Rules_lookup`), and `Cr_engine` (the full OCaml Comprehensive Rules kernel with layers, replacement effects, stack, triggers, and SBAs).
 3. **Fourtop 4-Player Pod Simulator (`quadrille.pod` & `quadrille.protocol`)** — Multi-agent Commander playtester where four isolated AI seats pilot real decks over `Async_rpc` (`Bin_prot`) or NDJSON, see only legal hidden-information views (`Seat_view.t`), negotiate non-binding deals through turn-structured table talk (`Social_ledger`), and run faster than real time against local LLM endpoints (e.g., NVIDIA Flare / `llama.cpp`) or heuristic bots.
 
 ---
@@ -136,7 +136,7 @@ Share the resulting `https://.../?room=<your-room>` link with your playgroup.
 | `bin/` | Unified `quadrille` CLI (`main.ml`, `pod_cli.ml`, `goldfish_cli.ml`, `bracket_cli.ml`, `table_cli.ml`) |
 | `lib/core/` | `quadrille.core` — Shared canonical `Color`, `Color_identity`, `Mana` / `Mana_cost` parser & exact bipartite pip solver, `Card_metadata` (MDFC/split/adventure/transform), unified `Decklist` (`.txt` & pod JSON), 10k-card `Catalog` + auditor, and Commander `Bracket` classifier |
 | `lib/protocol/` | `quadrille.protocol` — Seats, IDs, phases, cards, legal actions, hidden-info `Seat_view.t`, `Table_talk` + `Social_ledger`, deterministic `Event.t`, and `Rpc_protocol` |
-| `lib/rules_engine/` | `quadrille.rules` — `Engine_intf.S`, `Core_engine`, `Deck`, `Sample_decks`, `Rules_lookup`, and future OCaml Comprehensive Rules kernel |
+| `lib/rules_engine/` | `quadrille.rules` — `Engine_intf.S`, `Cr_engine` (Comprehensive Rules kernel), `Cr_card_dsl`, `Cr_layers`, `Cr_mana`, `Cr_replacement`, `Deck`, `Sample_decks`, and `Rules_lookup` |
 | `lib/pod/` | `quadrille.pod` — Functorized `Match_runner.Make`, `Rpc_server`, `Seat_agent`, `Openai_agent` (Sparky Flare / `llama.cpp` telemetry & JSON salvage), and `Heuristic_agent` |
 | `lib/goldfish/` | `quadrille.goldfish` — `Mana`, `Card`, `Card_db`, `Deck`, `Game_state`, `Strategy`, `Stats`, and multi-domain `Simulator` |
 | `lib/table/` | `quadrille.table` — Pure immutable tabletop core (`State`, `View`, `History`, `Rng`, turn/priority skeleton, hidden-info firewall) |

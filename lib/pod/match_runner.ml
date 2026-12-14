@@ -13,6 +13,7 @@ module Match_result = struct
     ; stats : Engine_intf.Engine_stats.t
     ; events : Event.t list
     ; wall_clock_ms : float
+    ; replay_journal : Replay_journal.t
     }
   [@@deriving sexp, yojson]
 end
@@ -152,20 +153,47 @@ let rotate_alist ~offset alist =
 
 module Engine_kind = struct
   type t =
-    | Core_engine
     | Cr_engine
-  [@@deriving sexp, compare, equal, enumerate, yojson]
+  [@@deriving sexp_of, compare, equal, enumerate, yojson_of]
 
   let to_string = function
-    | Core_engine -> "core"
     | Cr_engine -> "cr"
   ;;
 
   let of_string_opt s =
     match String.lowercase (String.strip s) with
-    | "core" | "core_engine" -> Some Core_engine
     | "cr" | "cr_engine" -> Some Cr_engine
     | _ -> None
+  ;;
+
+  let of_persisted_tag_opt s =
+    match String.lowercase (String.strip s) with
+    | "cr" | "cr_engine" | "core" | "core_engine" -> Some Cr_engine
+    | _ -> None
+  ;;
+
+  let t_of_sexp sexp =
+    match sexp with
+    | Sexp.Atom s ->
+      (match of_persisted_tag_opt s with
+       | Some t -> t
+       | None -> of_sexp_error "Engine_kind.t_of_sexp: unknown engine kind" sexp)
+    | Sexp.List _ -> of_sexp_error "Engine_kind.t_of_sexp: atom expected" sexp
+  ;;
+
+  let t_of_yojson json =
+    match json with
+    | `List [ `String s ] | `String s ->
+      (match of_persisted_tag_opt s with
+       | Some t -> t
+       | None ->
+         Ppx_yojson_conv_lib.Yojson_conv.of_yojson_error
+           "Engine_kind.t_of_yojson: unknown engine kind"
+           json)
+    | _ ->
+      Ppx_yojson_conv_lib.Yojson_conv.of_yojson_error
+        "Engine_kind.t_of_yojson: expected [\"Cr_engine\"] or string"
+        json
   ;;
 end
 
@@ -193,6 +221,9 @@ module Make (E : Engine_intf.S) = struct
         | Error e -> return (Error e)
         | Ok engine ->
           let start_time = Time_ns.now () in
+          let recorder =
+            Replay_journal.Recorder.create ~game_id ~seed ~max_turns ~enable_talk ~decks
+          in
           let%bind () =
             Deferred.List.iter ~how:`Parallel Seat.all ~f:(fun seat ->
               let (agent : Seat_agent.t) = Map.find_exn agent_map seat in
@@ -344,6 +375,13 @@ module Make (E : Engine_intf.S) = struct
                pre-reply view snapshot (eliminates parallel-responder echo race). *)
             let utterances_before = (E.stats engine).utterances_spoken in
             E.record_speech engine seat trigger sanitized;
+            Replay_journal.Recorder.record_talk
+              recorder
+              ~seat
+              ~trigger
+              ~submission:sanitized
+              ?intent:res.intent
+              ();
             let published = (E.stats engine).utterances_spoken > utterances_before in
             match sanitized with
             | Silent -> None
@@ -356,12 +394,18 @@ module Make (E : Engine_intf.S) = struct
                    (* Echo-filtered prose: publish a short canonical line so every
                       structured proposal/acceptance has a visible public utterance. *)
                    let canonical = canonical_move_text ~seat structured in
+                   let canonical_sub =
+                     Table_talk.Submission.Speak { text = canonical; private_plan }
+                   in
                    let before2 = (E.stats engine).utterances_spoken in
-                   E.record_speech
-                     engine
-                     seat
-                     trigger
-                     (Speak { text = canonical; private_plan });
+                   E.record_speech engine seat trigger canonical_sub;
+                   Replay_journal.Recorder.record_talk
+                     recorder
+                     ~seat
+                     ~trigger
+                     ~submission:canonical_sub
+                     ~intent:structured
+                     ();
                    if (E.stats engine).utterances_spoken > before2
                    then Some (canonical, structured)
                    else None)
@@ -487,7 +531,13 @@ module Make (E : Engine_intf.S) = struct
                   let pass_action = Action.Pass { standing_yield = None } in
                   let decision_id = !next_decision_id in
                   next_decision_id := Ids.Decision_id.succ decision_id;
-                  (match E.apply_action engine seat pass_action with
+                  let res = E.apply_action engine seat pass_action in
+                  Replay_journal.Recorder.record_action
+                    recorder
+                    ~seat
+                    ~action:pass_action
+                    ~expected_ok:(Result.is_ok res);
+                  (match res with
                    | Ok () ->
                      record_decision_audit
                        ~seat
@@ -518,7 +568,13 @@ module Make (E : Engine_intf.S) = struct
                    | Some action ->
                      let decision_id = !next_decision_id in
                      next_decision_id := Ids.Decision_id.succ decision_id;
-                     (match E.apply_action engine seat action with
+                     let res = E.apply_action engine seat action in
+                     Replay_journal.Recorder.record_action
+                       recorder
+                       ~seat
+                       ~action
+                       ~expected_ok:(Result.is_ok res);
+                     (match res with
                       | Ok () ->
                         record_decision_audit
                           ~seat
@@ -550,6 +606,7 @@ module Make (E : Engine_intf.S) = struct
               flush_live_log ();
               return outcome
             | Needs_talk { trigger; seats_to_ask } ->
+              Replay_journal.Recorder.record_advance_talk recorder ~trigger;
               (* Sequential Offer -> Reply bargaining (bounded to <= 1 counteroffer round) *)
               let%bind () =
                 match seats_to_ask with
@@ -777,7 +834,13 @@ module Make (E : Engine_intf.S) = struct
                        safe_fallback_action prompt, Seat_agent.Decision_meta.timeout ~latency_ms:dt
                    in
                    record_decision_audit ~seat ~decision_id ~tier_label ~prompt ~action ~meta;
-                   match E.apply_action engine seat action with
+                   let action_res = E.apply_action engine seat action in
+                   Replay_journal.Recorder.record_action
+                     recorder
+                     ~seat
+                     ~action
+                     ~expected_ok:(Result.is_ok action_res);
+                   match action_res with
                    | Ok () ->
                      (* If another seat took a non-pass action, cancel any active turn plan *)
                      (match !active_plan with
@@ -807,9 +870,13 @@ module Make (E : Engine_intf.S) = struct
                      if retries_left > 0
                      then attempt (retries_left - 1) (Some err)
                      else (
-                       ignore
-                         (E.apply_action engine seat (safe_fallback_action prompt)
-                          : (unit, string) Result.t);
+                       let fallback = safe_fallback_action prompt in
+                       let fb_res = E.apply_action engine seat fallback in
+                       Replay_journal.Recorder.record_action
+                         recorder
+                         ~seat
+                         ~action:fallback
+                         ~expected_ok:(Result.is_ok fb_res);
                        return ())
                  in
                  let%bind () = attempt max_retries None in
@@ -827,6 +894,10 @@ module Make (E : Engine_intf.S) = struct
           let deck_names =
             List.map Seat.all ~f:(fun s -> s, E.deck_name engine s)
           in
+          let events = E.events engine in
+          let replay_journal =
+            Replay_journal.Recorder.finalize ~expected_outcome:outcome ~events recorder
+          in
           return
             (Ok
                ({ game_id
@@ -834,8 +905,9 @@ module Make (E : Engine_intf.S) = struct
                 ; decks = deck_names
                 ; outcome
                 ; stats = E.stats engine
-                ; events = E.events engine
+                ; events
                 ; wall_clock_ms = elapsed_ms
+                ; replay_journal
                 }
                 : Match_result.t)))
   ;;
@@ -953,7 +1025,7 @@ module Make (E : Engine_intf.S) = struct
 end
 
 module Cr = Make (Cr_engine)
-include Make (Core_engine)
+include Cr
 
 let run_game_with_engine
       ~engine
@@ -969,18 +1041,6 @@ let run_game_with_engine
       ()
   =
   match engine with
-  | Engine_kind.Core_engine ->
-    run_game
-      ~game_id
-      ~seed
-      ?max_turns
-      ?enable_talk
-      ?decision_timeout
-      ?max_retries
-      ?live_log
-      ~decks
-      ~agents
-      ()
   | Engine_kind.Cr_engine ->
     Cr.run_game
       ~game_id
@@ -1010,19 +1070,6 @@ let run_batch_with_engine
       ()
   =
   match engine with
-  | Engine_kind.Core_engine ->
-    run_batch
-      ~num_games
-      ?base_seed
-      ?max_concurrency
-      ?max_turns
-      ?enable_talk
-      ?rotate_seats
-      ?decision_timeout
-      ?live_log
-      ~decks
-      ~make_agents
-      ()
   | Engine_kind.Cr_engine ->
     Cr.run_batch
       ~num_games

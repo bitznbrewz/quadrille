@@ -1,6 +1,35 @@
 open! Core
 open Ppx_yojson_conv_lib.Yojson_conv.Primitives
 
+(* Portable, zero-allocation WUBRG color helpers so [Mana] hot paths cross
+   OxCaml's [portable] mode without requiring changes to [Color.mli]. *)
+let color_to_int = function
+  | Color.White -> 0
+  | Blue -> 1
+  | Black -> 2
+  | Red -> 3
+  | Green -> 4
+;;
+
+let color_bit c = 1 lsl color_to_int c
+let color_equal a b = Int.equal (color_to_int a) (color_to_int b)
+let color_compare a b = Int.compare (color_to_int a) (color_to_int b)
+let all_colors : Color.t list = [ White; Blue; Black; Red; Green ]
+
+let rec color_mem cs c =
+  match cs with
+  | [] -> false
+  | x :: tl -> color_equal x c || color_mem tl c
+;;
+
+let choice_mask cs =
+  let rec loop acc = function
+    | [] -> acc
+    | c :: tl -> loop (acc lor color_bit c) tl
+  in
+  loop 0 cs
+;;
+
 module Production = struct
   type t =
     | Fixed of Color.t
@@ -10,19 +39,21 @@ module Production = struct
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 
   let dedup_preserve_order colors =
-    let rec loop seen acc = function
+    let rec loop seen_mask acc = function
       | [] -> List.rev acc
       | c :: rest ->
-        if List.mem seen c ~equal:Color.equal
-        then loop seen acc rest
-        else loop (c :: seen) (c :: acc) rest
+        let bit = color_bit c in
+        if seen_mask land bit <> 0
+        then loop seen_mask acc rest
+        else loop (seen_mask lor bit) (c :: acc) rest
     in
-    loop [] [] colors
+    loop 0 [] colors
   ;;
 
   let normalize = function
     | Choice [] -> Colorless
     | Choice [ c ] -> Fixed c
+    | Choice ([ a; b ] as cs) -> if color_equal a b then Fixed a else Choice cs
     | Choice cs ->
       (match dedup_preserve_order cs with
        | [] -> Colorless
@@ -33,15 +64,15 @@ module Production = struct
 
   let colors = function
     | Fixed c -> [ c ]
-    | Choice cs -> List.dedup_and_sort cs ~compare:Color.compare
-    | Any_color -> Color.all
+    | Choice cs -> List.dedup_and_sort cs ~compare:color_compare
+    | Any_color -> all_colors
     | Colorless -> []
   ;;
 
   let can_produce_color t c =
     match t with
-    | Fixed c' -> Color.equal c c'
-    | Choice cs -> List.mem cs c ~equal:Color.equal
+    | Fixed c' -> color_equal c c'
+    | Choice cs -> color_mem cs c
     | Any_color -> true
     | Colorless -> false
   ;;
@@ -86,7 +117,7 @@ module Special_pip = struct
 
   let colors = function
     | Hybrid (a, b) | Hybrid_phyrexian (a, b) ->
-      List.dedup_and_sort [ a; b ] ~compare:Color.compare
+      List.dedup_and_sort [ a; b ] ~compare:color_compare
     | Two_brid c | Colorless_hybrid c | Phyrexian c -> [ c ]
   ;;
 
@@ -176,42 +207,49 @@ module Cost = struct
       | Green -> { acc with green = acc.green + 1 })
   ;;
 
-  let add_generic t n = { t with generic = t.generic + Int.max 0 n }
+  let add_generic t n = { t with generic = Int.max 0 t.generic + Int.max 0 n }
 
   let cmc t =
-    t.generic
-    + t.white
-    + t.blue
-    + t.black
-    + t.red
-    + t.green
-    + t.colorless
-    + t.snow
-    + List.sum (module Int) t.special_pips ~f:Special_pip.cmc
+    let rec sum_special acc = function
+      | [] -> acc
+      | pip :: tl -> sum_special (acc + Special_pip.cmc pip) tl
+    in
+    Int.max 0 t.generic
+    + Int.max 0 t.white
+    + Int.max 0 t.blue
+    + Int.max 0 t.black
+    + Int.max 0 t.red
+    + Int.max 0 t.green
+    + Int.max 0 t.colorless
+    + Int.max 0 t.snow
+    + sum_special 0 t.special_pips
   ;;
 
-  let mana_value ?(x = 0) t = cmc t + (Int.max 0 x * t.x_count)
+  let mana_value ?(x = 0) t = cmc t + (Int.max 0 x * Int.max 0 t.x_count)
   let has_x t = t.x_count > 0
   let phyrexian_count t = List.count t.special_pips ~f:Special_pip.is_phyrexian
   let has_phyrexian t = phyrexian_count t > 0
 
   let colors t =
     let base =
-      List.filter Color.all ~f:(function
+      List.filter all_colors ~f:(function
         | White -> t.white > 0
         | Blue -> t.blue > 0
         | Black -> t.black > 0
         | Red -> t.red > 0
         | Green -> t.green > 0)
     in
-    let special = List.concat_map t.special_pips ~f:Special_pip.colors in
-    List.dedup_and_sort (base @ special) ~compare:Color.compare
+    match t.special_pips with
+    | [] -> base
+    | pips ->
+      let special = List.concat_map pips ~f:Special_pip.colors in
+      List.dedup_and_sort (base @ special) ~compare:color_compare
   ;;
 
   let color_identity t = Color_identity.of_list (colors t)
 
   let to_string t =
-    if cmc t = 0 && t.x_count = 0
+    if cmc t = 0 && Int.max 0 t.x_count = 0
     then "{0}"
     else (
       let buf = Buffer.create 16 in
@@ -444,8 +482,14 @@ module Pool = struct
       let norm = Production.normalize production in
       if snow
       then (
-        let added = List.init amount ~f:(fun _ -> norm) in
-        { t with snow_units = added @ t.snow_units })
+        let snow_units =
+          if amount = 1
+          then norm :: t.snow_units
+          else (
+            let rec prepend k acc = if k <= 0 then acc else prepend (k - 1) (norm :: acc) in
+            prepend amount t.snow_units)
+        in
+        { t with snow_units })
       else (
         match norm with
         | Fixed White -> { t with white = t.white + amount }
@@ -456,8 +500,16 @@ module Pool = struct
         | Colorless -> { t with colorless = t.colorless + amount }
         | Any_color -> { t with any = t.any + amount }
         | Choice cs ->
-          let added = List.init amount ~f:(fun _ -> cs) in
-          { t with choices = added @ t.choices }))
+          let choices =
+            if amount = 1
+            then cs :: t.choices
+            else (
+              let rec prepend k acc =
+                if k <= 0 then acc else prepend (k - 1) (cs :: acc)
+              in
+              prepend amount t.choices)
+          in
+          { t with choices }))
   ;;
 
   let merge a b =
@@ -494,23 +546,15 @@ module Pool = struct
     | Req_phyrexian of Color.t
     | Req_hybrid_phyrexian of Color.t * Color.t
 
-  type unit_origin =
-    | Orig_white
-    | Orig_blue
-    | Orig_black
-    | Orig_red
-    | Orig_green
-    | Orig_colorless
-    | Orig_any
-    | Orig_choice of int
-    | Orig_snow of int
-
-  type supply_unit =
-    { prod : Production.t
-    ; is_snow : bool
-    ; spend_cost : int
-    ; origin : unit_origin
-    }
+  let orig_white = 0
+  let orig_blue = 1
+  let orig_black = 2
+  let orig_red = 3
+  let orig_green = 4
+  let orig_colorless = 5
+  let orig_any = 6
+  let orig_choice = 7
+  let orig_snow = 8
 
   let prod_flex_cost = function
     | Production.Colorless -> 1
@@ -519,20 +563,16 @@ module Pool = struct
     | Any_color -> 100
   ;;
 
-  let unit_can_pay (u : supply_unit) (req : pip_req) =
-    match req with
-    | Req_snow -> u.is_snow
-    | Req_colorless ->
-      (match u.prod with
-       | Colorless -> true
-       | Fixed _ | Choice _ | Any_color -> false)
-    | Req_color c | Req_twobrid c | Req_phyrexian c -> Production.can_produce_color u.prod c
-    | Req_hybrid (c1, c2) | Req_hybrid_phyrexian (c1, c2) ->
-      Production.can_produce_color u.prod c1 || Production.can_produce_color u.prod c2
-    | Req_colorless_hybrid c ->
-      (match u.prod with
-       | Colorless -> true
-       | _ -> Production.can_produce_color u.prod c)
+  let prod_color_mask = function
+    | Production.Colorless -> 0
+    | Fixed c -> color_bit c
+    | Choice cs -> choice_mask cs
+    | Any_color -> 0b11111
+  ;;
+
+  let prod_is_colorless = function
+    | Production.Colorless -> true
+    | Fixed _ | Choice _ | Any_color -> false
   ;;
 
   let is_phyrexian_req = function
@@ -545,75 +585,178 @@ module Pool = struct
     | _ -> false
   ;;
 
-  (* Build capped supply unit array: at most [cap] copies of each fixed/any/colorless
-     bucket can ever participate in matching [cap] specific pips. *)
-  let supply_units_for_matching ~cap (pool : t) : supply_unit array =
-    let q = Queue.create () in
-    let add_n count ~prod ~origin =
-      let n = Int.min cap count in
-      let spend_cost = prod_flex_cost prod in
-      for _ = 1 to n do
-        Queue.enqueue q { prod; is_snow = false; spend_cost; origin }
-      done
-    in
-    add_n pool.colorless ~prod:Colorless ~origin:Orig_colorless;
-    add_n pool.white ~prod:(Fixed White) ~origin:Orig_white;
-    add_n pool.blue ~prod:(Fixed Blue) ~origin:Orig_blue;
-    add_n pool.black ~prod:(Fixed Black) ~origin:Orig_black;
-    add_n pool.red ~prod:(Fixed Red) ~origin:Orig_red;
-    add_n pool.green ~prod:(Fixed Green) ~origin:Orig_green;
-    (* Order choices ascending by length so smaller choices are preferred on ties *)
-    let indexed_choices =
-      List.mapi pool.choices ~f:(fun idx cs -> idx, cs)
-      |> List.sort ~compare:(fun (_, a) (_, b) -> Int.compare (List.length a) (List.length b))
-    in
-    List.iter indexed_choices ~f:(fun (idx, cs) ->
-      let prod = Production.Choice cs in
-      Queue.enqueue
-        q
-        { prod; is_snow = false; spend_cost = prod_flex_cost prod; origin = Orig_choice idx });
-    add_n pool.any ~prod:Any_color ~origin:Orig_any;
-    (* Snow units carry +1000 cost so non-snow units are preserved when snow isn't required *)
-    let indexed_snow =
-      List.mapi pool.snow_units ~f:(fun idx prod -> idx, prod)
-      |> List.sort ~compare:(fun (_, a) (_, b) ->
-        Int.compare (prod_flex_cost a) (prod_flex_cost b))
-    in
-    List.iter indexed_snow ~f:(fun (idx, prod) ->
-      Queue.enqueue
-        q
-        { prod
-        ; is_snow = true
-        ; spend_cost = 1000 + prod_flex_cost prod
-        ; origin = Orig_snow idx
-        });
-    Queue.to_array q
+  let unit_can_pay_bits ~mask ~is_colorless ~is_snow (req : pip_req) =
+    match req with
+    | Req_snow -> is_snow
+    | Req_colorless -> is_colorless
+    | Req_color c | Req_twobrid c | Req_phyrexian c -> mask land color_bit c <> 0
+    | Req_hybrid (c1, c2) | Req_hybrid_phyrexian (c1, c2) ->
+      mask land (color_bit c1 lor color_bit c2) <> 0
+    | Req_colorless_hybrid c -> is_colorless || mask land color_bit c <> 0
   ;;
 
-  type edge =
-    { to_node : int
-    ; rev : int
-    ; mutable cap : int
-    ; cost : int
-    }
+  (* Count capped supply units for matching at most [cap] specific pips. *)
+  let count_supply_units ~cap ~colorless ~white ~blue ~black ~red ~green ~any ~choices ~snow_units =
+    Int.min cap colorless
+    + Int.min cap white
+    + Int.min cap blue
+    + Int.min cap black
+    + Int.min cap red
+    + Int.min cap green
+    + List.length choices
+    + Int.min cap any
+    + List.length snow_units
+  ;;
 
-  (* Polynomial-time exact min-cost max-flow for a fixed exact Phyrexian life-pip
-     count [life_pips] and twobrid-{2} cap [twobrid_cap].
-     Returns [Some (used_unit_indices, twobrid_generic_used)] iff all [m] pips
-     can be satisfied. *)
-  let solve_min_cost_matching_with_specials
+  (* Stable in-place insertion sort on local parallel supply arrays over [lo .. hi - 1]
+     ordered by ascending [u_spend_cost]. *)
+  let sort_supply_slice
+        ~lo
+        ~hi
+        (u_mask : int array @ local)
+        (u_colorless : bool array @ local)
+        (u_snow : bool array @ local)
+        (u_cost : int array @ local)
+        (u_okind : int array @ local)
+        (u_oidx : int array @ local)
+    =
+    for i = lo + 1 to hi - 1 do
+      let km = u_mask.(i) in
+      let kc = u_colorless.(i) in
+      let ks = u_snow.(i) in
+      let kcost = u_cost.(i) in
+      let kok = u_okind.(i) in
+      let koi = u_oidx.(i) in
+      let rec shift j =
+        if j >= lo && u_cost.(j) > kcost
+        then (
+          u_mask.(j + 1) <- u_mask.(j);
+          u_colorless.(j + 1) <- u_colorless.(j);
+          u_snow.(j + 1) <- u_snow.(j);
+          u_cost.(j + 1) <- u_cost.(j);
+          u_okind.(j + 1) <- u_okind.(j);
+          u_oidx.(j + 1) <- u_oidx.(j);
+          shift (j - 1))
+        else (
+          u_mask.(j + 1) <- km;
+          u_colorless.(j + 1) <- kc;
+          u_snow.(j + 1) <- ks;
+          u_cost.(j + 1) <- kcost;
+          u_okind.(j + 1) <- kok;
+          u_oidx.(j + 1) <- koi)
+      in
+      shift (i - 1)
+    done
+  ;;
+
+  (* Populate stack-allocated parallel supply arrays matching the exact unit ordering
+     and tie-breaking of the reference solver. *)
+  let fill_supply_units
+        ~cap
+        ~colorless
+        ~white
+        ~blue
+        ~black
+        ~red
+        ~green
+        ~any
+        ~choices
+        ~snow_units
+        (u_mask : int array @ local)
+        (u_colorless : bool array @ local)
+        (u_snow : bool array @ local)
+        (u_cost : int array @ local)
+        (u_okind : int array @ local)
+        (u_oidx : int array @ local)
+    =
+    let local_ pos = ref 0 in
+    let local_ add_n count ~mask ~is_colorless ~spend_cost ~okind =
+      let n = Int.min cap count in
+      for _ = 1 to n do
+        let p = !pos in
+        u_mask.(p) <- mask;
+        u_colorless.(p) <- is_colorless;
+        u_snow.(p) <- false;
+        u_cost.(p) <- spend_cost;
+        u_okind.(p) <- okind;
+        u_oidx.(p) <- 0;
+        pos := p + 1
+      done
+    in
+    add_n colorless ~mask:0 ~is_colorless:true ~spend_cost:1 ~okind:orig_colorless;
+    add_n white ~mask:(1 lsl 0) ~is_colorless:false ~spend_cost:2 ~okind:orig_white;
+    add_n blue ~mask:(1 lsl 1) ~is_colorless:false ~spend_cost:2 ~okind:orig_blue;
+    add_n black ~mask:(1 lsl 2) ~is_colorless:false ~spend_cost:2 ~okind:orig_black;
+    add_n red ~mask:(1 lsl 3) ~is_colorless:false ~spend_cost:2 ~okind:orig_red;
+    add_n green ~mask:(1 lsl 4) ~is_colorless:false ~spend_cost:2 ~okind:orig_green;
+    (* Order choices ascending by length so smaller choices are preferred on ties *)
+    (match choices with
+     | [] -> ()
+     | _ ->
+       let choice_lo = !pos in
+       let rec add_choices idx = function
+         | [] -> ()
+         | cs :: tl ->
+           let p = !pos in
+           u_mask.(p) <- choice_mask cs;
+           u_colorless.(p) <- false;
+           u_snow.(p) <- false;
+           u_cost.(p) <- 20 + List.length cs;
+           u_okind.(p) <- orig_choice;
+           u_oidx.(p) <- idx;
+           pos := p + 1;
+           add_choices (idx + 1) tl
+       in
+       add_choices 0 choices;
+       sort_supply_slice ~lo:choice_lo ~hi:!pos u_mask u_colorless u_snow u_cost u_okind u_oidx);
+    add_n any ~mask:0b11111 ~is_colorless:false ~spend_cost:100 ~okind:orig_any;
+    (* Snow units carry +1000 cost so non-snow units are preserved when snow isn't required *)
+    match snow_units with
+    | [] -> ()
+    | _ ->
+      let snow_lo = !pos in
+      let rec add_snow idx = function
+        | [] -> ()
+        | prod :: tl ->
+          let p = !pos in
+          u_mask.(p) <- prod_color_mask prod;
+          u_colorless.(p) <- prod_is_colorless prod;
+          u_snow.(p) <- true;
+          u_cost.(p) <- 1000 + prod_flex_cost prod;
+          u_okind.(p) <- orig_snow;
+          u_oidx.(p) <- idx;
+          pos := p + 1;
+          add_snow (idx + 1) tl
+      in
+      add_snow 0 snow_units;
+      sort_supply_slice ~lo:snow_lo ~hi:!pos u_mask u_colorless u_snow u_cost u_okind u_oidx
+  ;;
+
+  (* Polynomial-time exact min-cost max-flow using OxCaml stack-allocated
+     forward-star arrays and a reused local SPFA ring buffer.
+     Writes matched unit flags into [used_flags] and returns [twobrid_used >= 0]
+     on success, or [-1] if all [m] pips cannot be satisfied. *)
+  let solve_min_cost_matching_local
         ~life_pips
         ~twobrid_cap
-        (reqs : pip_req array)
-        (units : supply_unit array)
-    : (int list * int) option
+        ~m
+        ~r
+        (reqs : pip_req array @ local)
+        (u_mask : int array @ local)
+        (u_colorless : bool array @ local)
+        (u_snow : bool array @ local)
+        (u_cost : int array @ local)
+        (used_flags : bool array @ local)
+    : int
     =
-    let m = Array.length reqs in
-    let r = Array.length units in
     if m = 0
-    then Some ([], 0)
+    then (
+      for j = 0 to r - 1 do
+        used_flags.(j) <- false
+      done;
+      0)
     else if r + life_pips + twobrid_cap < m
-    then None
+    then -1
     else (
       let source = 0 in
       let right_base = 1 + m in
@@ -621,145 +764,306 @@ module Pool = struct
       let twobrid_node = life_node + 1 in
       let sink = twobrid_node + 1 in
       let n_nodes = sink + 1 in
-      let adj = Array.init n_nodes ~f:(fun _ -> Queue.create ()) in
-      let add_edge u v cap cost =
-        let u_idx = Queue.length adj.(u) in
-        let v_idx = Queue.length adj.(v) in
-        Queue.enqueue adj.(u) { to_node = v; rev = v_idx; cap; cost };
-        Queue.enqueue adj.(v) { to_node = u; rev = u_idx; cap = 0; cost = -cost }
+      let max_edges = 2 * ((m * (r + 3)) + r + 2) in
+      let local_ head = Array.create_local ~len:n_nodes (-1) in
+      let local_ tail = Array.create_local ~len:n_nodes (-1) in
+      let local_ e_to = Array.create_local ~len:max_edges 0 in
+      let local_ e_next = Array.create_local ~len:max_edges (-1) in
+      let local_ e_cap = Array.create_local ~len:max_edges 0 in
+      let local_ e_cost = Array.create_local ~len:max_edges 0 in
+      let local_ right_sink_edge = Array.create_local ~len:r (-1) in
+      let local_ edge_cnt = ref 0 in
+      let local_ append_edge u ei =
+        let t_u = tail.(u) in
+        if t_u < 0 then head.(u) <- ei else e_next.(t_u) <- ei;
+        tail.(u) <- ei
+      in
+      let local_ add_edge u v cap cost =
+        let fwd = !edge_cnt in
+        let rev = fwd + 1 in
+        edge_cnt := fwd + 2;
+        e_to.(fwd) <- v;
+        e_next.(fwd) <- -1;
+        e_cap.(fwd) <- cap;
+        e_cost.(fwd) <- cost;
+        append_edge u fwd;
+        e_to.(rev) <- u;
+        e_next.(rev) <- -1;
+        e_cap.(rev) <- 0;
+        e_cost.(rev) <- -cost;
+        append_edge v rev;
+        fwd
       in
       for i = 0 to m - 1 do
-        add_edge source (1 + i) 1 0
+        ignore (add_edge source (1 + i) 1 0 : int)
       done;
       for i = 0 to m - 1 do
         let req = reqs.(i) in
         for j = 0 to r - 1 do
-          if unit_can_pay units.(j) req then add_edge (1 + i) (right_base + j) 1 0
+          if
+            unit_can_pay_bits
+              ~mask:u_mask.(j)
+              ~is_colorless:u_colorless.(j)
+              ~is_snow:u_snow.(j)
+              req
+          then ignore (add_edge (1 + i) (right_base + j) 1 0 : int)
         done;
         if life_pips > 0 && is_phyrexian_req req
-        then add_edge (1 + i) life_node 1 0;
+        then ignore (add_edge (1 + i) life_node 1 0 : int);
         if twobrid_cap > 0 && is_twobrid_req req
-        then add_edge (1 + i) twobrid_node 1 0
+        then ignore (add_edge (1 + i) twobrid_node 1 0 : int)
       done;
       for j = 0 to r - 1 do
-        add_edge (right_base + j) sink 1 units.(j).spend_cost
+        right_sink_edge.(j) <- add_edge (right_base + j) sink 1 u_cost.(j)
       done;
-      (* Because we iterate [life_pips] ascending starting from the minimum
-         feasible count, any [life_pips > 0] is strictly required (lower counts
-         already failed). Giving [life_node -> sink] negative cost ensures
-         SPFA saturates exactly [life_pips] Phyrexian pips on the life edge
-         while choosing which Phyrexian pips minimize (twobrid_generic, spend_cost). *)
       (* Scale weights dynamically with [m] so lexicographic priority is exact for
          arbitrary cost sizes: life_pips > twobrid_generic > sum(spend_cost). *)
       let twobrid_cost = (m + 1) * 2_000 in
       let life_neg_cost = -((m + 1) * twobrid_cost * 2) in
-      if life_pips > 0 then add_edge life_node sink life_pips life_neg_cost;
-      if twobrid_cap > 0 then add_edge twobrid_node sink twobrid_cap twobrid_cost;
-      let graph = Array.map adj ~f:Queue.to_array in
+      if life_pips > 0 then ignore (add_edge life_node sink life_pips life_neg_cost : int);
+      let twobrid_sink_edge =
+        if twobrid_cap > 0 then add_edge twobrid_node sink twobrid_cap twobrid_cost else -1
+      in
       let inf = 1_000_000_000_000_000 in
-      let total_flow = ref 0 in
-      let dist = Array.create ~len:n_nodes inf in
-      let parent_v = Array.create ~len:n_nodes (-1) in
-      let parent_e = Array.create ~len:n_nodes (-1) in
-      let in_queue = Array.create ~len:n_nodes false in
-      let continue = ref true in
+      let q_cap = n_nodes + 1 in
+      let local_ dist = Array.create_local ~len:n_nodes inf in
+      let local_ parent_v = Array.create_local ~len:n_nodes (-1) in
+      let local_ parent_e = Array.create_local ~len:n_nodes (-1) in
+      let local_ in_queue = Array.create_local ~len:n_nodes false in
+      let local_ spfa_q = Array.create_local ~len:q_cap 0 in
+      let local_ total_flow = ref 0 in
+      let local_ continue = ref true in
       while !continue && !total_flow < m do
-        Array.fill dist ~pos:0 ~len:n_nodes inf;
-        Array.fill parent_v ~pos:0 ~len:n_nodes (-1);
-        Array.fill parent_e ~pos:0 ~len:n_nodes (-1);
-        Array.fill in_queue ~pos:0 ~len:n_nodes false;
+        for k = 0 to n_nodes - 1 do
+          dist.(k) <- inf;
+          parent_v.(k) <- -1;
+          parent_e.(k) <- -1;
+          in_queue.(k) <- false
+        done;
         dist.(source) <- 0;
-        let q = Queue.create () in
-        Queue.enqueue q source;
+        spfa_q.(0) <- source;
         in_queue.(source) <- true;
-        while not (Queue.is_empty q) do
-          let u = Queue.dequeue_exn q in
+        let local_ q_head = ref 0 in
+        let local_ q_tail = ref 1 in
+        while !q_head <> !q_tail do
+          let h = !q_head in
+          let u = spfa_q.(h) in
+          let next_h = h + 1 in
+          q_head := if next_h = q_cap then 0 else next_h;
           in_queue.(u) <- false;
-          let edges = graph.(u) in
-          for ei = 0 to Array.length edges - 1 do
-            let e = edges.(ei) in
-            if e.cap > 0 && dist.(u) + e.cost < dist.(e.to_node)
+          let du = dist.(u) in
+          let rec relax ei =
+            if ei >= 0
             then (
-              dist.(e.to_node) <- dist.(u) + e.cost;
-              parent_v.(e.to_node) <- u;
-              parent_e.(e.to_node) <- ei;
-              if not in_queue.(e.to_node)
+              if e_cap.(ei) > 0
               then (
-                Queue.enqueue q e.to_node;
-                in_queue.(e.to_node) <- true))
-          done
+                let v = e_to.(ei) in
+                let cand = du + e_cost.(ei) in
+                if cand < dist.(v)
+                then (
+                  dist.(v) <- cand;
+                  parent_v.(v) <- u;
+                  parent_e.(v) <- ei;
+                  if not in_queue.(v)
+                  then (
+                    let t_q = !q_tail in
+                    spfa_q.(t_q) <- v;
+                    let next_t = t_q + 1 in
+                    q_tail := if next_t = q_cap then 0 else next_t;
+                    in_queue.(v) <- true)));
+              relax e_next.(ei))
+          in
+          relax head.(u)
         done;
         if dist.(sink) >= inf
         then continue := false
         else (
-          let cur = ref sink in
-          while !cur <> source do
-            let prev = parent_v.(!cur) in
-            let ei = parent_e.(!cur) in
-            let e = graph.(prev).(ei) in
-            e.cap <- e.cap - 1;
-            graph.(!cur).(e.rev).cap <- graph.(!cur).(e.rev).cap + 1;
-            cur := prev
-          done;
-          Int.incr total_flow)
+          let rec augment cur =
+            if cur <> source
+            then (
+              let prev = parent_v.(cur) in
+              let ei = parent_e.(cur) in
+              e_cap.(ei) <- e_cap.(ei) - 1;
+              let rev = ei lxor 1 in
+              e_cap.(rev) <- e_cap.(rev) + 1;
+              augment prev)
+          in
+          augment sink;
+          total_flow := !total_flow + 1)
       done;
       if !total_flow < m
-      then None
+      then -1
       else (
-        let used_units = Queue.create () in
         for j = 0 to r - 1 do
-          let right_node = right_base + j in
-          let edges = graph.(right_node) in
-          let used =
-            Array.exists edges ~f:(fun e -> Int.equal e.to_node sink && Int.equal e.cap 0)
-          in
-          if used then Queue.enqueue used_units j
+          used_flags.(j) <- e_cap.(right_sink_edge.(j)) = 0
         done;
-        let twobrid_used =
-          if twobrid_cap <= 0
-          then 0
-          else (
-            let rem_cap =
-              Array.find_map graph.(twobrid_node) ~f:(fun e ->
-                Option.some_if (Int.equal e.to_node sink) e.cap)
-              |> Option.value ~default:twobrid_cap
-            in
-            twobrid_cap - rem_cap)
-        in
-        Some (Queue.to_list used_units, twobrid_used)))
+        if twobrid_sink_edge < 0 then 0 else twobrid_cap - e_cap.(twobrid_sink_edge)))
   ;;
 
-  let remove_matched_units (pool : t) (units : supply_unit array) (used_indices : int list) : t =
-    let white = ref pool.white in
-    let blue = ref pool.blue in
-    let black = ref pool.black in
-    let red = ref pool.red in
-    let green = ref pool.green in
-    let colorless = ref pool.colorless in
-    let any = ref pool.any in
-    let has_choice_used = ref false in
-    let has_snow_used = ref false in
+  let pay_generic_from
+        ~amount
+        ~white
+        ~blue
+        ~black
+        ~red
+        ~green
+        ~colorless
+        ~any
+        ~choices
+        ~snow_units
+    : t option
+    =
+    if amount <= 0
+    then
+      Some { white; blue; black; red; green; colorless; any; choices; snow_units }
+    else (
+      let total_avail =
+        white
+        + blue
+        + black
+        + red
+        + green
+        + colorless
+        + any
+        + List.length choices
+        + List.length snow_units
+      in
+      if total_avail < amount
+      then None
+      else (
+        let local_ rem = ref amount in
+        let local_ take avail =
+          let used = Int.min !rem avail in
+          rem := !rem - used;
+          avail - used
+        in
+        let colorless = take colorless in
+        let white, blue, black, red, green =
+          if !rem = 0
+          then white, blue, black, red, green
+          else (
+            (* Stable descending sort of the 5 fixed color counts on the stack *)
+            let local_ order = Array.create_local ~len:5 0 in
+            let local_ counts = Array.create_local ~len:5 0 in
+            order.(0) <- 0;
+            order.(1) <- 1;
+            order.(2) <- 2;
+            order.(3) <- 3;
+            order.(4) <- 4;
+            counts.(0) <- white;
+            counts.(1) <- blue;
+            counts.(2) <- black;
+            counts.(3) <- red;
+            counts.(4) <- green;
+            for i = 1 to 4 do
+              let key_idx = order.(i) in
+              let key_cnt = counts.(key_idx) in
+              let rec shift j =
+                if j >= 0 && counts.(order.(j)) < key_cnt
+                then (
+                  order.(j + 1) <- order.(j);
+                  shift (j - 1))
+                else order.(j + 1) <- key_idx
+              in
+              shift (i - 1)
+            done;
+            for i = 0 to 4 do
+              if !rem > 0
+              then (
+                let idx = order.(i) in
+                counts.(idx) <- take counts.(idx))
+            done;
+            counts.(0), counts.(1), counts.(2), counts.(3), counts.(4))
+        in
+        let choices =
+          if !rem = 0 || List.is_empty choices
+          then choices
+          else (
+            let sorted_choices =
+              List.sort choices ~compare:(fun a b ->
+                Int.compare (List.length a) (List.length b))
+            in
+            let choices_used = Int.min !rem (List.length sorted_choices) in
+            rem := !rem - choices_used;
+            List.drop sorted_choices choices_used)
+        in
+        let any = if !rem = 0 then any else take any in
+        let snow_units =
+          if !rem = 0 || List.is_empty snow_units
+          then snow_units
+          else (
+            let sorted_snow =
+              List.sort snow_units ~compare:(fun a b ->
+                Int.compare (prod_flex_cost a) (prod_flex_cost b))
+            in
+            let snow_used = Int.min !rem (List.length sorted_snow) in
+            rem := !rem - snow_used;
+            List.drop sorted_snow snow_used)
+        in
+        if !rem = 0
+        then
+          Some
+            { white
+            ; blue
+            ; black
+            ; red
+            ; green
+            ; colorless
+            ; any
+            ; choices
+            ; snow_units
+            }
+        else None))
+  ;;
+
+  let remove_matched_and_pay_generic
+        ~generic_amount
+        (pool : t)
+        ~r
+        (u_okind : int array @ local)
+        (u_oidx : int array @ local)
+        (used_flags : bool array @ local)
+    : t option
+    =
+    let local_ white = ref pool.white in
+    let local_ blue = ref pool.blue in
+    let local_ black = ref pool.black in
+    let local_ red = ref pool.red in
+    let local_ green = ref pool.green in
+    let local_ colorless = ref pool.colorless in
+    let local_ any = ref pool.any in
+    let local_ has_choice_used = ref false in
+    let local_ has_snow_used = ref false in
     let choice_len = List.length pool.choices in
     let snow_len = List.length pool.snow_units in
-    let used_choices =
-      if choice_len = 0 then [||] else Array.create ~len:choice_len false
-    in
-    let used_snow = if snow_len = 0 then [||] else Array.create ~len:snow_len false in
-    List.iter used_indices ~f:(fun idx ->
-      match units.(idx).origin with
-      | Orig_white -> Int.decr white
-      | Orig_blue -> Int.decr blue
-      | Orig_black -> Int.decr black
-      | Orig_red -> Int.decr red
-      | Orig_green -> Int.decr green
-      | Orig_colorless -> Int.decr colorless
-      | Orig_any -> Int.decr any
-      | Orig_choice ci ->
-        has_choice_used := true;
-        used_choices.(ci) <- true
-      | Orig_snow si ->
-        has_snow_used := true;
-        used_snow.(si) <- true);
+    let local_ used_choices = Array.create_local ~len:choice_len false in
+    let local_ used_snow = Array.create_local ~len:snow_len false in
+    for j = 0 to r - 1 do
+      if used_flags.(j)
+      then (
+        let ok = u_okind.(j) in
+        if ok = orig_white
+        then white := !white - 1
+        else if ok = orig_blue
+        then blue := !blue - 1
+        else if ok = orig_black
+        then black := !black - 1
+        else if ok = orig_red
+        then red := !red - 1
+        else if ok = orig_green
+        then green := !green - 1
+        else if ok = orig_colorless
+        then colorless := !colorless - 1
+        else if ok = orig_any
+        then any := !any - 1
+        else if ok = orig_choice
+        then (
+          has_choice_used := true;
+          used_choices.(u_oidx.(j)) <- true)
+        else (
+          has_snow_used := true;
+          used_snow.(u_oidx.(j)) <- true))
+    done;
     let choices =
       if not !has_choice_used
       then pool.choices
@@ -770,136 +1074,27 @@ module Pool = struct
       then pool.snow_units
       else List.filteri pool.snow_units ~f:(fun idx _ -> not used_snow.(idx))
     in
-    { white = !white
-    ; blue = !blue
-    ; black = !black
-    ; red = !red
-    ; green = !green
-    ; colorless = !colorless
-    ; any = !any
-    ; choices
-    ; snow_units
-    }
+    pay_generic_from
+      ~amount:generic_amount
+      ~white:!white
+      ~blue:!blue
+      ~black:!black
+      ~red:!red
+      ~green:!green
+      ~colorless:!colorless
+      ~any:!any
+      ~choices
+      ~snow_units
   ;;
 
-  let pay_generic amount t =
-    if amount <= 0
-    then Some t
-    else if total t < amount
-    then None
+  let safe_base_generic_int ~total_avail ~x_val (cost : Cost.t) =
+    let x_count = Int.max 0 cost.x_count in
+    let generic = Int.max 0 cost.generic in
+    if x_val > 0 && x_count > 0 && x_val > total_avail / x_count
+    then -1
     else (
-      let rem = ref amount in
-      let take avail =
-        let used = Int.min !rem avail in
-        rem := !rem - used;
-        avail - used
-      in
-      let colorless = take t.colorless in
-      let white, blue, black, red, green =
-        if !rem = 0
-        then t.white, t.blue, t.black, t.red, t.green
-        else (
-          (* Stable descending sort of the 5 fixed color counts without allocating a Hashtbl *)
-          let order = [| 0; 1; 2; 3; 4 |] in
-          let counts = [| t.white; t.blue; t.black; t.red; t.green |] in
-          for i = 1 to 4 do
-            let key_idx = order.(i) in
-            let key_cnt = counts.(key_idx) in
-            let j = ref (i - 1) in
-            while !j >= 0 && counts.(order.(!j)) < key_cnt do
-              order.(!j + 1) <- order.(!j);
-              Int.decr j
-            done;
-            order.(!j + 1) <- key_idx
-          done;
-          for i = 0 to 4 do
-            if !rem > 0
-            then (
-              let idx = order.(i) in
-              counts.(idx) <- take counts.(idx))
-          done;
-          counts.(0), counts.(1), counts.(2), counts.(3), counts.(4))
-      in
-      let choices =
-        if !rem = 0 || List.is_empty t.choices
-        then t.choices
-        else (
-          let sorted_choices =
-            List.sort t.choices ~compare:(fun a b ->
-              Int.compare (List.length a) (List.length b))
-          in
-          let choices_used = Int.min !rem (List.length sorted_choices) in
-          rem := !rem - choices_used;
-          List.drop sorted_choices choices_used)
-      in
-      let any = if !rem = 0 then t.any else take t.any in
-      let snow_units =
-        if !rem = 0 || List.is_empty t.snow_units
-        then t.snow_units
-        else (
-          let sorted_snow =
-            List.sort t.snow_units ~compare:(fun a b ->
-              Int.compare (prod_flex_cost a) (prod_flex_cost b))
-          in
-          let snow_used = Int.min !rem (List.length sorted_snow) in
-          rem := !rem - snow_used;
-          List.drop sorted_snow snow_used)
-      in
-      if !rem = 0
-      then
-        Some
-          { white
-          ; blue
-          ; black
-          ; red
-          ; green
-          ; colorless
-          ; any
-          ; choices
-          ; snow_units
-          }
-      else None)
-  ;;
-
-  let safe_base_generic ~total_avail ~x_val (cost : Cost.t) =
-    if x_val > 0 && cost.x_count > 0 && x_val > total_avail / cost.x_count
-    then None
-    else (
-      let x_generic = x_val * cost.x_count in
-      if cost.generic > total_avail - x_generic
-      then None
-      else Some (cost.generic + x_generic))
-  ;;
-
-  let all_pip_requirements (cost : Cost.t) =
-    let reqs = Queue.create () in
-    let enqueue_n n req =
-      for _ = 1 to n do
-        Queue.enqueue reqs req
-      done
-    in
-    enqueue_n cost.colorless Req_colorless;
-    enqueue_n cost.snow Req_snow;
-    enqueue_n cost.white (Req_color White);
-    enqueue_n cost.blue (Req_color Blue);
-    enqueue_n cost.black (Req_color Black);
-    enqueue_n cost.red (Req_color Red);
-    enqueue_n cost.green (Req_color Green);
-    let phy_count = ref 0 in
-    let twobrid_count = ref 0 in
-    List.iter cost.special_pips ~f:(function
-      | Special_pip.Hybrid (a, b) -> Queue.enqueue reqs (Req_hybrid (a, b))
-      | Colorless_hybrid c -> Queue.enqueue reqs (Req_colorless_hybrid c)
-      | Two_brid c ->
-        Int.incr twobrid_count;
-        Queue.enqueue reqs (Req_twobrid c)
-      | Phyrexian c ->
-        Int.incr phy_count;
-        Queue.enqueue reqs (Req_phyrexian c)
-      | Hybrid_phyrexian (a, b) ->
-        Int.incr phy_count;
-        Queue.enqueue reqs (Req_hybrid_phyrexian (a, b)));
-    Queue.to_array reqs, !phy_count, !twobrid_count
+      let x_generic = x_val * x_count in
+      if generic > total_avail - x_generic then -1 else generic + x_generic)
   ;;
 
   let pay_detailed_full ?(x = 0) ?(life_budget = 0) t (cost : Cost.t)
@@ -908,40 +1103,159 @@ module Pool = struct
     let x_val = Int.max 0 x in
     let life_budget = Int.max 0 life_budget in
     let total_avail = total t in
-    match safe_base_generic ~total_avail ~x_val cost with
-    | None -> None
-    | Some base_generic ->
-      let reqs, phy_count, twobrid_count = all_pip_requirements cost in
-      let m = Array.length reqs in
+    let base_generic = safe_base_generic_int ~total_avail ~x_val cost in
+    if base_generic < 0
+    then None
+    else (
+      let req_colorless = Int.max 0 cost.colorless in
+      let req_snow = Int.max 0 cost.snow in
+      let req_white = Int.max 0 cost.white in
+      let req_blue = Int.max 0 cost.blue in
+      let req_black = Int.max 0 cost.black in
+      let req_red = Int.max 0 cost.red in
+      let req_green = Int.max 0 cost.green in
+      let m =
+        req_colorless
+        + req_snow
+        + req_white
+        + req_blue
+        + req_black
+        + req_red
+        + req_green
+        + List.length cost.special_pips
+      in
+      let local_ reqs = Array.create_local ~len:m (Req_color White) in
+      let local_ pos = ref 0 in
+      let local_ fill_n n req =
+        for _ = 1 to n do
+          let p = !pos in
+          reqs.(p) <- req;
+          pos := p + 1
+        done
+      in
+      fill_n req_colorless Req_colorless;
+      fill_n req_snow Req_snow;
+      fill_n req_white (Req_color White);
+      fill_n req_blue (Req_color Blue);
+      fill_n req_black (Req_color Black);
+      fill_n req_red (Req_color Red);
+      fill_n req_green (Req_color Green);
+      let local_ phy_count = ref 0 in
+      let local_ twobrid_count = ref 0 in
+      List.iter cost.special_pips ~f:(function
+        | Special_pip.Hybrid (a, b) ->
+          let p = !pos in
+          reqs.(p) <- Req_hybrid (a, b);
+          pos := p + 1
+        | Colorless_hybrid c ->
+          let p = !pos in
+          reqs.(p) <- Req_colorless_hybrid c;
+          pos := p + 1
+        | Two_brid c ->
+          twobrid_count := !twobrid_count + 1;
+          let p = !pos in
+          reqs.(p) <- Req_twobrid c;
+          pos := p + 1
+        | Phyrexian c ->
+          phy_count := !phy_count + 1;
+          let p = !pos in
+          reqs.(p) <- Req_phyrexian c;
+          pos := p + 1
+        | Hybrid_phyrexian (a, b) ->
+          phy_count := !phy_count + 1;
+          let p = !pos in
+          reqs.(p) <- Req_hybrid_phyrexian (a, b);
+          pos := p + 1);
       let slack = total_avail - m - base_generic in
-      let max_life_pips = Int.min phy_count (life_budget / 2) in
+      let max_life_pips = Int.min !phy_count (life_budget / 2) in
       let min_life_pips = Int.max 0 (-slack) in
       if min_life_pips > max_life_pips
       then None
       else (
-        let units = supply_units_for_matching ~cap:m t in
+        let r =
+          count_supply_units
+            ~cap:m
+            ~colorless:t.colorless
+            ~white:t.white
+            ~blue:t.blue
+            ~black:t.black
+            ~red:t.red
+            ~green:t.green
+            ~any:t.any
+            ~choices:t.choices
+            ~snow_units:t.snow_units
+        in
+        let local_ u_mask = Array.create_local ~len:r 0 in
+        let local_ u_colorless = Array.create_local ~len:r false in
+        let local_ u_snow = Array.create_local ~len:r false in
+        let local_ u_cost = Array.create_local ~len:r 0 in
+        let local_ u_okind = Array.create_local ~len:r 0 in
+        let local_ u_oidx = Array.create_local ~len:r 0 in
+        let local_ used_flags = Array.create_local ~len:r false in
+        fill_supply_units
+          ~cap:m
+          ~colorless:t.colorless
+          ~white:t.white
+          ~blue:t.blue
+          ~black:t.black
+          ~red:t.red
+          ~green:t.green
+          ~any:t.any
+          ~choices:t.choices
+          ~snow_units:t.snow_units
+          u_mask
+          u_colorless
+          u_snow
+          u_cost
+          u_okind
+          u_oidx;
+        let twobrid_total = !twobrid_count in
         let rec try_life l =
           if l > max_life_pips
           then None
           else (
-            let twobrid_cap = Int.min twobrid_count (slack + l) in
-            match
-              solve_min_cost_matching_with_specials ~life_pips:l ~twobrid_cap reqs units
-            with
-            | None -> try_life (l + 1)
-            | Some (used_indices, twobrid_generic_used) ->
-              let after_specific = remove_matched_units t units used_indices in
+            let twobrid_cap = Int.min twobrid_total (slack + l) in
+            let twobrid_generic_used =
+              solve_min_cost_matching_local
+                ~life_pips:l
+                ~twobrid_cap
+                ~m
+                ~r
+                reqs
+                u_mask
+                u_colorless
+                u_snow
+                u_cost
+                used_flags
+            in
+            if twobrid_generic_used < 0
+            then try_life (l + 1)
+            else (
               let total_generic = base_generic + (2 * twobrid_generic_used) in
-              (match pay_generic total_generic after_specific with
-               | None -> try_life (l + 1)
-               | Some remaining ->
-                 Some
-                   { Payment_result.remaining
-                   ; life_paid = 2 * l
-                   ; x_value = x_val
-                   }))
+              match
+                remove_matched_and_pay_generic
+                  ~generic_amount:total_generic
+                  t
+                  ~r
+                  u_okind
+                  u_oidx
+                  used_flags
+              with
+              | None -> try_life (l + 1)
+              | Some remaining ->
+                Some
+                  { Payment_result.remaining
+                  ; life_paid = 2 * l
+                  ; x_value = x_val
+                  }))
         in
-        try_life min_life_pips)
+        (try_life min_life_pips) [@nontail]))
+  ;;
+
+  let rec remove_at_index idx = function
+    | [] -> []
+    | _ :: tl when idx = 0 -> tl
+    | x :: tl -> x :: remove_at_index (idx - 1) tl
   ;;
 
   (* Remove the single best matching choice (minimal length, earliest index on tie)
@@ -949,67 +1263,159 @@ module Pool = struct
   let remove_best_choice_for_color (choices : Color.t list list) (col : Color.t)
     : Color.t list list option
     =
-    let best_idx = ref (-1) in
-    let best_len = ref Int.max_value in
-    List.iteri choices ~f:(fun idx cs ->
-      let len = List.length cs in
-      if len < !best_len && List.mem cs col ~equal:Color.equal
-      then (
-        best_idx := idx;
-        best_len := len));
-    if !best_idx < 0
-    then None
-    else (
-      let target = !best_idx in
-      Some (List.filteri choices ~f:(fun idx _ -> not (Int.equal idx target))))
+    let rec scan idx best_idx best_len = function
+      | [] -> best_idx
+      | cs :: tl ->
+        let len = List.length cs in
+        if len < best_len && color_mem cs col
+        then scan (idx + 1) idx len tl
+        else scan (idx + 1) best_idx best_len tl
+    in
+    let target = scan 0 (-1) Int.max_value choices in
+    if target < 0 then None else Some (remove_at_index target choices)
   ;;
 
-  (* Zero-allocation fast path for plain costs (no snow, no special pips, no snow units).
+  (* Zero-heap-allocation Kuhn bipartite matching on OxCaml stack-allocated arrays
+     to check whether at least [total_deficits - any] colored deficits can be matched
+     to distinct [choices] entries. *)
+  let can_match_deficits_plain
+        ~dw
+        ~du
+        ~db
+        ~dr
+        ~dg
+        ~total_deficits
+        ~any
+        (choices : Color.t list list)
+    =
+    let need = total_deficits - any in
+    if need <= 0
+    then true
+    else (
+      let n_choices = List.length choices in
+      if n_choices < need
+      then false
+      else (
+        let local_ choice_masks = Array.create_local ~len:n_choices 0 in
+        let rec fill_choices idx = function
+          | [] -> ()
+          | cs :: tl ->
+            choice_masks.(idx) <- choice_mask cs;
+            fill_choices (idx + 1) tl
+        in
+        fill_choices 0 choices;
+        let local_ deficit_bits = Array.create_local ~len:total_deficits 0 in
+        let rec put p n bit =
+          if n <= 0
+          then p
+          else (
+            deficit_bits.(p) <- bit;
+            put (p + 1) (n - 1) bit)
+        in
+        let p = put 0 dw (1 lsl 0) in
+        let p = put p du (1 lsl 1) in
+        let p = put p db (1 lsl 2) in
+        let p = put p dr (1 lsl 3) in
+        ignore (put p dg (1 lsl 4) : int);
+        let local_ match_choice = Array.create_local ~len:n_choices (-1) in
+        let local_ seen = Array.create_local ~len:n_choices 0 in
+        let rec try_kuhn ~stamp d =
+          let bit = deficit_bits.(d) in
+          let rec loop c =
+            if c >= n_choices
+            then false
+            else if choice_masks.(c) land bit <> 0 && seen.(c) <> stamp
+            then (
+              seen.(c) <- stamp;
+              let prev = match_choice.(c) in
+              if prev < 0 || try_kuhn ~stamp prev
+              then (
+                match_choice.(c) <- d;
+                true)
+              else loop (c + 1))
+            else loop (c + 1)
+          in
+          (loop 0) [@nontail]
+        in
+        let rec run d matched =
+          if matched >= need
+          then true
+          else if matched + (total_deficits - d) < need
+          then false
+          else if d >= total_deficits
+          then false
+          else (
+            let matched = if try_kuhn ~stamp:(d + 1) d then matched + 1 else matched in
+            run (d + 1) matched)
+        in
+        (run 0 0) [@nontail]))
+  ;;
+
+  (* Fast path for plain costs (no snow, no special pips, no snow units) returning only
+     the remaining pool without allocating an intermediate [Pool.t] or [Payment_result.t].
      Mathematically identical to [pay_detailed_full]:
      - Non-snow Fixed units can only pay their own color and have cost 2 < Choice (22+) < Any (100),
        so consuming min(t.color, cost.color) is always uniquely optimal.
      - Remaining deficits are paid by Choice (min length) before Any_color. *)
-  let pay_detailed_plain ~x_val ~total_avail ~base_generic (t : t) (cost : Cost.t)
-    : Payment_result.t option
-    =
+  let pay_plain_remaining ~total_avail ~base_generic (t : t) (cost : Cost.t) : t option =
+    let req_colorless = Int.max 0 cost.colorless in
+    let req_white = Int.max 0 cost.white in
+    let req_blue = Int.max 0 cost.blue in
+    let req_black = Int.max 0 cost.black in
+    let req_red = Int.max 0 cost.red in
+    let req_green = Int.max 0 cost.green in
     let spec_needed =
-      cost.colorless + cost.white + cost.blue + cost.black + cost.red + cost.green
+      req_colorless + req_white + req_blue + req_black + req_red + req_green
     in
-    if spec_needed > total_avail - base_generic || t.colorless < cost.colorless
+    if spec_needed > total_avail - base_generic || t.colorless < req_colorless
     then None
     else (
-      let colorless = t.colorless - cost.colorless in
+      let colorless = t.colorless - req_colorless in
       let white, dw =
-        if t.white >= cost.white then t.white - cost.white, 0 else 0, cost.white - t.white
+        if t.white >= req_white then t.white - req_white, 0 else 0, req_white - t.white
       in
       let blue, du =
-        if t.blue >= cost.blue then t.blue - cost.blue, 0 else 0, cost.blue - t.blue
+        if t.blue >= req_blue then t.blue - req_blue, 0 else 0, req_blue - t.blue
       in
       let black, db =
-        if t.black >= cost.black then t.black - cost.black, 0 else 0, cost.black - t.black
+        if t.black >= req_black then t.black - req_black, 0 else 0, req_black - t.black
       in
       let red, dr =
-        if t.red >= cost.red then t.red - cost.red, 0 else 0, cost.red - t.red
+        if t.red >= req_red then t.red - req_red, 0 else 0, req_red - t.red
       in
       let green, dg =
-        if t.green >= cost.green then t.green - cost.green, 0 else 0, cost.green - t.green
+        if t.green >= req_green then t.green - req_green, 0 else 0, req_green - t.green
       in
       let total_deficits = dw + du + db + dr + dg in
-      let finish after_colored =
-        match pay_generic base_generic after_colored with
-        | None -> None
-        | Some remaining ->
-          Some { Payment_result.remaining; life_paid = 0; x_value = x_val }
-      in
       if total_deficits = 0
-      then finish { t with white; blue; black; red; green; colorless }
+      then
+        pay_generic_from
+          ~amount:base_generic
+          ~white
+          ~blue
+          ~black
+          ~red
+          ~green
+          ~colorless
+          ~any:t.any
+          ~choices:t.choices
+          ~snow_units:[]
       else if List.is_empty t.choices
       then
         if t.any < total_deficits
         then None
         else
-          finish
-            { t with white; blue; black; red; green; colorless; any = t.any - total_deficits }
+          pay_generic_from
+            ~amount:base_generic
+            ~white
+            ~blue
+            ~black
+            ~red
+            ~green
+            ~colorless
+            ~any:(t.any - total_deficits)
+            ~choices:[]
+            ~snow_units:[]
       else if total_deficits = 1
       then (
         let col =
@@ -1025,108 +1431,241 @@ module Pool = struct
         in
         match remove_best_choice_for_color t.choices col with
         | Some choices ->
-          finish { t with white; blue; black; red; green; colorless; choices }
+          pay_generic_from
+            ~amount:base_generic
+            ~white
+            ~blue
+            ~black
+            ~red
+            ~green
+            ~colorless
+            ~any:t.any
+            ~choices
+            ~snow_units:[]
         | None ->
           if t.any < 1
           then None
-          else finish { t with white; blue; black; red; green; colorless; any = t.any - 1 })
-      else if List.length t.choices + t.any < total_deficits
-      then None
+          else
+            pay_generic_from
+              ~amount:base_generic
+              ~white
+              ~blue
+              ~black
+              ~red
+              ~green
+              ~colorless
+              ~any:(t.any - 1)
+              ~choices:t.choices
+              ~snow_units:[])
       else (
-        (* Reduced bipartite matching over ONLY the remaining deficits vs choices + any *)
-        let reqs = Array.create ~len:total_deficits (Req_color White) in
-        let pos = ref 0 in
-        let fill n col =
-          for _ = 1 to n do
-            reqs.(!pos) <- Req_color col;
-            Int.incr pos
-          done
-        in
-        fill dw Color.White;
-        fill du Color.Blue;
-        fill db Color.Black;
-        fill dr Color.Red;
-        fill dg Color.Green;
-        let sub_pool = { empty with any = t.any; choices = t.choices } in
-        let units = supply_units_for_matching ~cap:total_deficits sub_pool in
-        match
-          solve_min_cost_matching_with_specials ~life_pips:0 ~twobrid_cap:0 reqs units
-        with
-        | None -> None
-        | Some (used_indices, _) ->
-          let after_sub = remove_matched_units sub_pool units used_indices in
-          finish
-            { t with
-              white
-            ; blue
-            ; black
-            ; red
-            ; green
-            ; colorless
-            ; any = after_sub.any
-            ; choices = after_sub.choices
-            }))
+        let choice_len = List.length t.choices in
+        if
+          choice_len + t.any < total_deficits
+          || not
+               (can_match_deficits_plain
+                  ~dw
+                  ~du
+                  ~db
+                  ~dr
+                  ~dg
+                  ~total_deficits
+                  ~any:t.any
+                  t.choices)
+        then None
+        else (
+          (* Reduced bipartite matching on the OxCaml stack over ONLY the remaining
+             deficits vs choices + any *)
+          let local_ reqs = Array.create_local ~len:total_deficits (Req_color White) in
+          let local_ pos = ref 0 in
+          let local_ fill n col =
+            for _ = 1 to n do
+              let p = !pos in
+              reqs.(p) <- Req_color col;
+              pos := p + 1
+            done
+          in
+          fill dw Color.White;
+          fill du Color.Blue;
+          fill db Color.Black;
+          fill dr Color.Red;
+          fill dg Color.Green;
+          let r = choice_len + Int.min total_deficits t.any in
+          let local_ u_mask = Array.create_local ~len:r 0 in
+          let local_ u_colorless = Array.create_local ~len:r false in
+          let local_ u_snow = Array.create_local ~len:r false in
+          let local_ u_cost = Array.create_local ~len:r 0 in
+          let local_ u_okind = Array.create_local ~len:r 0 in
+          let local_ u_oidx = Array.create_local ~len:r 0 in
+          let local_ used_flags = Array.create_local ~len:r false in
+          fill_supply_units
+            ~cap:total_deficits
+            ~colorless:0
+            ~white:0
+            ~blue:0
+            ~black:0
+            ~red:0
+            ~green:0
+            ~any:t.any
+            ~choices:t.choices
+            ~snow_units:[]
+            u_mask
+            u_colorless
+            u_snow
+            u_cost
+            u_okind
+            u_oidx;
+          let res =
+            solve_min_cost_matching_local
+              ~life_pips:0
+              ~twobrid_cap:0
+              ~m:total_deficits
+              ~r
+              reqs
+              u_mask
+              u_colorless
+              u_snow
+              u_cost
+              used_flags
+          in
+          if res < 0
+          then None
+          else (
+            let local_ any_rem = ref t.any in
+            let local_ has_choice_used = ref false in
+            let local_ used_choices = Array.create_local ~len:choice_len false in
+            for j = 0 to r - 1 do
+              if used_flags.(j)
+              then (
+                if u_okind.(j) = orig_any
+                then any_rem := !any_rem - 1
+                else (
+                  has_choice_used := true;
+                  used_choices.(u_oidx.(j)) <- true))
+            done;
+            let choices =
+              if not !has_choice_used
+              then t.choices
+              else List.filteri t.choices ~f:(fun idx _ -> not used_choices.(idx))
+            in
+            pay_generic_from
+              ~amount:base_generic
+              ~white
+              ~blue
+              ~black
+              ~red
+              ~green
+              ~colorless
+              ~any:!any_rem
+              ~choices
+              ~snow_units:[]))))
+  ;;
+
+  let pay_detailed_plain ~x_val ~total_avail ~base_generic (t : t) (cost : Cost.t)
+    : Payment_result.t option
+    =
+    match pay_plain_remaining ~total_avail ~base_generic t cost with
+    | None -> None
+    | Some remaining ->
+      Some { Payment_result.remaining; life_paid = 0; x_value = x_val }
   ;;
 
   let pay_detailed ?(x = 0) ?(life_budget = 0) t (cost : Cost.t) : Payment_result.t option =
     let x_val = Int.max 0 x in
     let total_avail = total t in
-    match safe_base_generic ~total_avail ~x_val cost with
-    | None -> None
-    | Some base_generic ->
-      if cost.snow = 0 && List.is_empty cost.special_pips && List.is_empty t.snow_units
-      then pay_detailed_plain ~x_val ~total_avail ~base_generic t cost
-      else pay_detailed_full ~x:x_val ~life_budget t cost
+    let base_generic = safe_base_generic_int ~total_avail ~x_val cost in
+    if base_generic < 0
+    then None
+    else if
+      Int.max 0 cost.snow = 0
+      && List.is_empty cost.special_pips
+      && List.is_empty t.snow_units
+    then pay_detailed_plain ~x_val ~total_avail ~base_generic t cost
+    else pay_detailed_full ~x:x_val ~life_budget t cost
   ;;
 
-  let pay ?x ?life_budget t cost =
-    Option.map (pay_detailed ?x ?life_budget t cost) ~f:(fun r -> r.remaining)
+  let pay ?(x = 0) ?(life_budget = 0) t (cost : Cost.t) : t option =
+    let x_val = Int.max 0 x in
+    let total_avail = total t in
+    let base_generic = safe_base_generic_int ~total_avail ~x_val cost in
+    if base_generic < 0
+    then None
+    else if
+      Int.max 0 cost.snow = 0
+      && List.is_empty cost.special_pips
+      && List.is_empty t.snow_units
+    then pay_plain_remaining ~total_avail ~base_generic t cost
+    else
+      match pay_detailed_full ~x:x_val ~life_budget t cost with
+      | None -> None
+      | Some r -> Some r.remaining
+  ;;
+
+  let rec choice_list_has_color (choices : Color.t list list) (col : Color.t) =
+    match choices with
+    | [] -> false
+    | cs :: tl -> color_mem cs col || choice_list_has_color tl col
   ;;
 
   let can_pay ?(x = 0) ?(life_budget = 0) t (cost : Cost.t) =
     let x_val = Int.max 0 x in
     let total_avail = total t in
-    match safe_base_generic ~total_avail ~x_val cost with
-    | None -> false
-    | Some base_generic ->
-      if cost.snow = 0 && List.is_empty cost.special_pips && List.is_empty t.snow_units
-      then (
-        let spec_needed =
-          cost.colorless + cost.white + cost.blue + cost.black + cost.red + cost.green
-        in
-        if spec_needed > total_avail - base_generic || t.colorless < cost.colorless
-        then false
-        else (
-          let dw = Int.max 0 (cost.white - t.white) in
-          let du = Int.max 0 (cost.blue - t.blue) in
-          let db = Int.max 0 (cost.black - t.black) in
-          let dr = Int.max 0 (cost.red - t.red) in
-          let dg = Int.max 0 (cost.green - t.green) in
-          let total_deficits = dw + du + db + dr + dg in
-          if total_deficits = 0
-          then true
-          else if List.is_empty t.choices
-          then t.any >= total_deficits
-          else if total_deficits = 1
-          then
-            t.any >= 1
-            ||
-            let col =
-              if dw = 1
-              then Color.White
-              else if du = 1
-              then Color.Blue
-              else if db = 1
-              then Color.Black
-              else if dr = 1
-              then Color.Red
-              else Color.Green
-            in
-            List.exists t.choices ~f:(fun cs -> List.mem cs col ~equal:Color.equal)
-          else if List.length t.choices + t.any < total_deficits
-          then false
-          else Option.is_some (pay_detailed_plain ~x_val ~total_avail ~base_generic t cost)))
-      else Option.is_some (pay_detailed_full ~x:x_val ~life_budget t cost)
+    let base_generic = safe_base_generic_int ~total_avail ~x_val cost in
+    if base_generic < 0
+    then false
+    else if
+      Int.max 0 cost.snow = 0
+      && List.is_empty cost.special_pips
+      && List.is_empty t.snow_units
+    then (
+      let req_colorless = Int.max 0 cost.colorless in
+      let req_white = Int.max 0 cost.white in
+      let req_blue = Int.max 0 cost.blue in
+      let req_black = Int.max 0 cost.black in
+      let req_red = Int.max 0 cost.red in
+      let req_green = Int.max 0 cost.green in
+      let spec_needed =
+        req_colorless + req_white + req_blue + req_black + req_red + req_green
+      in
+      if spec_needed > total_avail - base_generic || t.colorless < req_colorless
+      then false
+      else (
+        let dw = Int.max 0 (req_white - t.white) in
+        let du = Int.max 0 (req_blue - t.blue) in
+        let db = Int.max 0 (req_black - t.black) in
+        let dr = Int.max 0 (req_red - t.red) in
+        let dg = Int.max 0 (req_green - t.green) in
+        let total_deficits = dw + du + db + dr + dg in
+        if total_deficits = 0
+        then true
+        else if List.is_empty t.choices
+        then t.any >= total_deficits
+        else if total_deficits = 1
+        then
+          t.any >= 1
+          ||
+          let col =
+            if dw = 1
+            then Color.White
+            else if du = 1
+            then Color.Blue
+            else if db = 1
+            then Color.Black
+            else if dr = 1
+            then Color.Red
+            else Color.Green
+          in
+          choice_list_has_color t.choices col
+        else
+          can_match_deficits_plain
+            ~dw
+            ~du
+            ~db
+            ~dr
+            ~dg
+            ~total_deficits
+            ~any:t.any
+            t.choices))
+    else Option.is_some (pay_detailed_full ~x:x_val ~life_budget t cost)
   ;;
 
   let max_x ?(life_budget = 0) t (cost : Cost.t) =

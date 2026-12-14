@@ -22,6 +22,22 @@ module Color = struct
     | R -> "R"
     | G -> "G"
   ;;
+
+  let of_core : Quadrille_core.Color.t -> t = function
+    | White -> W
+    | Blue -> U
+    | Black -> B
+    | Red -> R
+    | Green -> G
+  ;;
+
+  let to_core : t -> Quadrille_core.Color.t = function
+    | W -> White
+    | U -> Blue
+    | B -> Black
+    | R -> Red
+    | G -> Green
+  ;;
 end
 
 module Mana_cost = struct
@@ -47,6 +63,35 @@ module Mana_cost = struct
       |> String.concat
     in
     gen ^ cols
+  ;;
+
+  let of_core (c : Quadrille_core.Mana.Cost.t) : t =
+    let repeat col n = List.init (Int.max 0 n) ~f:(fun _ -> col) in
+    let extra_generic =
+      ref (Int.max 0 c.generic + Int.max 0 c.colorless + Int.max 0 c.snow)
+    in
+    let extra_colored = Queue.create () in
+    List.iter c.special_pips ~f:(function
+      | Hybrid (a, _) -> Queue.enqueue extra_colored (Color.of_core a)
+      | Two_brid _ -> extra_generic := !extra_generic + 2
+      | Colorless_hybrid a -> Queue.enqueue extra_colored (Color.of_core a)
+      | Phyrexian a -> Queue.enqueue extra_colored (Color.of_core a)
+      | Hybrid_phyrexian (a, _) -> Queue.enqueue extra_colored (Color.of_core a));
+    let colored =
+      repeat Color.W c.white
+      @ repeat Color.U c.blue
+      @ repeat Color.B c.black
+      @ repeat Color.R c.red
+      @ repeat Color.G c.green
+      @ Queue.to_list extra_colored
+    in
+    { generic = !extra_generic; colored }
+  ;;
+
+  let to_core (t : t) : Quadrille_core.Mana.Cost.t =
+    Quadrille_core.Mana.Cost.of_generic_and_colors
+      ~generic:t.generic
+      ~colored:(List.map t.colored ~f:Color.to_core)
   ;;
 end
 

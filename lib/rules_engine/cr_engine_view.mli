@@ -1,0 +1,99 @@
+(** Engine invariants, table talk, audit logging, hidden-info firewall projection,
+    statistics, engine construction, and deterministic inspection helpers. *)
+
+open! Core
+open Quadrille_protocol
+open Cr_types
+open Cr_engine_state
+
+val set_check_invariants : t -> bool -> unit
+val invariant : t -> unit
+val record_speech : t -> Seat.t -> Table_talk.Trigger.t -> Table_talk.Submission.t -> unit
+val record_audit_event : t -> Event.Payload.t -> unit
+val reveal_card_to_seat : t -> card_id:Ids.Card_instance_id.t -> viewer:Seat.t -> unit
+val project_for_seat : t -> Seat.t -> View.Seat_view.t
+val events : t -> Event.t list
+val stats : t -> Engine_intf.Engine_stats.t
+
+val create
+  :  game_id:Ids.Game_id.t
+  -> seed:int
+  -> ?max_turns:int
+  -> ?enable_talk:bool
+  -> decks:(Seat.t * Deck.t) list
+  -> unit
+  -> (t, string) Result.t
+
+module Inspect : sig
+  module Stack_item_info : sig
+    type t =
+      { stack_id : Ids.Stack_item_id.t
+      ; source_card_id : Ids.Card_instance_id.t
+      ; controller : Seat.t
+      ; card_name : string
+      ; oracle_text : string
+      ; target : Action.Target.t option
+      }
+    [@@deriving sexp, compare, equal]
+  end
+
+  val seats : t -> Seat.t list
+  val turn : t -> int
+  val phase : t -> Phase.t
+  val active_seat : t -> Seat.t
+  val priority_seat : t -> Seat.t
+  val life : t -> Seat.t -> int
+  val is_alive : t -> Seat.t -> bool
+  val outcome : t -> Event.Game_outcome.t option
+  val mana_pool : t -> Seat.t -> Mana_pool.t
+  val open_mana_sources : t -> Seat.t -> int
+  val hand : t -> Seat.t -> Cr_object.t list
+  val library : t -> Seat.t -> Cr_object.t list
+  val graveyard : t -> Seat.t -> Cr_object.t list
+  val exile : t -> Seat.t -> Cr_object.t list
+  val command_zone : t -> Seat.t -> Cr_object.t list
+  val battlefield : t -> Cr_object.t list
+  val find_object : t -> Ids.Card_instance_id.t -> Cr_object.t option
+  val all_objects : t -> Cr_object.t Ids.Card_instance_id.Map.t
+  val stack_labels : t -> string list
+  val stack_entries : t -> Stack_item_info.t list
+  val combat_attackers : t -> (Ids.Card_instance_id.t * Seat.t) list
+  val combat_blockers : t -> (Ids.Card_instance_id.t * Ids.Card_instance_id.t) list
+  val standing_yield : t -> Seat.t -> Action.Standing_yield.t option
+  val set_standing_yield : t -> Seat.t -> Action.Standing_yield.t option -> unit
+  val hold_priority : t -> Seat.t -> bool
+  val set_hold_priority : t -> Seat.t -> bool -> unit
+  val pending_prompt : t -> (Seat.t * Action.Prompt_kind.t) option
+  val evaluated_battlefield : t -> Evaluated_characteristics.t Ids.Card_instance_id.Map.t
+  val evaluated_object : t -> Ids.Card_instance_id.t -> Evaluated_characteristics.t option
+  val commander_damage : t -> defender:Seat.t -> from_commander_owner:Seat.t -> int
+  val commander_casts : t -> Seat.t -> int
+  val attack_tax_against : t -> defender:Seat.t -> num_attackers:int -> int
+  val set_life : t -> Seat.t -> int -> unit
+  val set_phase : t -> ?active:Seat.t -> Phase.t -> unit
+
+  val put_on_battlefield
+    :  t
+    -> owner:Seat.t
+    -> ?controller:Seat.t
+    -> ?tapped:bool
+    -> ?summoning_sick:bool
+    -> Card.Oracle_card.t
+    -> Cr_object.t
+
+  val put_in_hand : t -> owner:Seat.t -> Card.Oracle_card.t -> Cr_object.t
+  val put_on_top_of_library : t -> owner:Seat.t -> Card.Oracle_card.t -> Cr_object.t
+  val put_in_graveyard : t -> owner:Seat.t -> Card.Oracle_card.t -> Cr_object.t
+
+  val attach_to
+    :  t
+    -> attachment_id:Ids.Card_instance_id.t
+    -> target_id:Ids.Card_instance_id.t
+    -> unit
+
+  val add_continuous_effect : t -> Cr_layers.Continuous_effect.t -> unit
+  val add_mana : t -> Seat.t -> Mana_symbol.t -> int -> unit
+  val run_sbas_and_flush_triggers : t -> unit
+  val resolve_all_stack : t -> unit
+  val check_hidden_info_invariant : t -> unit
+end

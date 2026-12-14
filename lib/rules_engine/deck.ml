@@ -172,35 +172,6 @@ let load_pod_json filename =
   | exn -> Error (sprintf "Failed to load pod JSON %s: %s" filename (Exn.to_string exn))
 ;;
 
-let proto_color_of_core : Quadrille_core.Color.t -> Card.Color.t = function
-  | White -> W
-  | Blue -> U
-  | Black -> B
-  | Red -> R
-  | Green -> G
-;;
-
-let proto_mana_cost_of_core (c : Quadrille_core.Mana.Cost.t) : Card.Mana_cost.t =
-  let repeat col n = List.init (Int.max 0 n) ~f:(fun _ -> col) in
-  let extra_generic = ref (Int.max 0 c.generic + Int.max 0 c.colorless + Int.max 0 c.snow) in
-  let extra_colored = Queue.create () in
-  List.iter c.special_pips ~f:(function
-    | Hybrid (a, _) -> Queue.enqueue extra_colored (proto_color_of_core a)
-    | Two_brid _ -> extra_generic := !extra_generic + 2
-    | Colorless_hybrid a -> Queue.enqueue extra_colored (proto_color_of_core a)
-    | Phyrexian a -> Queue.enqueue extra_colored (proto_color_of_core a)
-    | Hybrid_phyrexian (a, _) -> Queue.enqueue extra_colored (proto_color_of_core a));
-  let colored =
-    repeat Card.Color.W c.white
-    @ repeat Card.Color.U c.blue
-    @ repeat Card.Color.B c.black
-    @ repeat Card.Color.R c.red
-    @ repeat Card.Color.G c.green
-    @ Queue.to_list extra_colored
-  in
-  { generic = !extra_generic; colored }
-;;
-
 let proto_types_of_core (types : Quadrille_core.Card_metadata.Card_type.t list)
   : Card.Card_type.t list
   =
@@ -239,10 +210,10 @@ let proto_keywords_of_metadata (meta : Quadrille_core.Card_metadata.t)
 
 let colors_of_production (prod : Quadrille_core.Mana.Production.t) : Card.Color.t list =
   match prod with
-  | Fixed c -> [ proto_color_of_core c ]
+  | Fixed c -> [ Card.Color.of_core c ]
   | Colorless -> []
   | Any_color -> [ W; U; B; R; G ]
-  | Choice cs -> List.map cs ~f:proto_color_of_core
+  | Choice cs -> List.map cs ~f:Card.Color.of_core
 ;;
 
 let infer_effect_spec (entry : Quadrille_core.Catalog.Entry.t) : Card.Effect_spec.t =
@@ -289,7 +260,7 @@ let oracle_card_of_catalog_entry
   let module Cat = Quadrille_core.Catalog in
   let types = proto_types_of_core entry.card_types in
   let is_legendary = Cat.Entry.is_legendary entry in
-  let mana_cost = proto_mana_cost_of_core entry.mana_cost in
+  let mana_cost = Card.Mana_cost.of_core entry.mana_cost in
   let core_ci =
     match metadata with
     | Some m when not (List.is_empty (Quadrille_core.Color_identity.to_list m.color_identity)) ->
@@ -297,7 +268,7 @@ let oracle_card_of_catalog_entry
     | _ -> Cat.Entry.color_identity entry
   in
   let color_identity =
-    List.map core_ci ~f:proto_color_of_core
+    List.map core_ci ~f:Card.Color.of_core
     |> List.dedup_and_sort ~compare:Card.Color.compare
   in
   let oracle_text =

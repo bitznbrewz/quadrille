@@ -5,15 +5,15 @@ open Quadrille_pod
 
 let%expect_test "hidden-information firewall strictly isolates hands and supports private reveals" =
   let engine =
-    Core_engine.create
+    Cr_engine.create
       ~game_id:(Ids.Game_id.of_int 1)
       ~seed:123
       ~decks:Sample_decks.default_pod
       ()
     |> Result.ok_or_failwith
   in
-  let view0 = Core_engine.project_for_seat engine Seat_0 in
-  let view1 = Core_engine.project_for_seat engine Seat_1 in
+  let view0 = Cr_engine.project_for_seat engine Seat_0 in
+  let view1 = Cr_engine.project_for_seat engine Seat_1 in
   (* Each seat sees exactly 7 cards in its own hand and 0 revealed opponent cards initially *)
   printf
     "Seat_0 hand=%d revealed=%d | Seat_1 hand=%d revealed=%d\n"
@@ -31,9 +31,9 @@ let%expect_test "hidden-information firewall strictly isolates hands and support
   printf "Hands disjoint: %b\n" (Set.is_empty (Set.inter ids0 ids1));
   (* Now simulate Gitaxian Probe: reveal one card from Seat_1's hand to Seat_0 ONLY *)
   let peeked_card = List.hd_exn view1.my_hand in
-  Core_engine.reveal_card_to_seat engine ~card_id:peeked_card.instance_id ~viewer:Seat_0;
-  let view0_after = Core_engine.project_for_seat engine Seat_0 in
-  let view2_after = Core_engine.project_for_seat engine Seat_2 in
+  Cr_engine.reveal_card_to_seat engine ~card_id:peeked_card.instance_id ~viewer:Seat_0;
+  let view0_after = Cr_engine.project_for_seat engine Seat_0 in
+  let view2_after = Cr_engine.project_for_seat engine Seat_2 in
   printf
     "After reveal -> Seat_0 sees %d revealed card(s) (matches=%b) | Seat_2 sees %d\n"
     (List.length view0_after.privately_revealed_to_me)
@@ -266,7 +266,7 @@ let%expect_test "Openai_agent sends llama.cpp full json_schema wrapper and parse
     let cfg = Openai_agent.Endpoint_config.rtx_spark_default ~host:"127.0.0.1" ~port () in
     let agent = Openai_agent.create ~persona:Politician ~tier_1:cfg () in
     let engine =
-      Core_engine.create
+      Cr_engine.create
         ~game_id:(Ids.Game_id.of_int 55)
         ~seed:42
         ~enable_talk:false
@@ -281,7 +281,7 @@ let%expect_test "Openai_agent sends llama.cpp full json_schema wrapper and parse
         ~deck_name:"Test"
         ~deck_primer:"Test primer"
     in
-    let view = Core_engine.project_for_seat engine Seat_0 in
+    let view = Cr_engine.project_for_seat engine Seat_0 in
     let prompt =
       Action.Prompt_kind.Priority
         [ Pass
@@ -390,14 +390,14 @@ let%expect_test "Decision_recorded audit events and public deed log in prompt vi
     in
     printf "Decision_recorded events logged > 0: %b\n" (decision_events > 0);
     let engine =
-      Core_engine.create
+      Cr_engine.create
         ~game_id:(Ids.Game_id.of_int 89)
         ~seed:99
         ~decks:Sample_decks.default_pod
         ()
       |> Result.ok_or_failwith
     in
-    let prompt_txt = View.Seat_view.to_prompt_text (Core_engine.project_for_seat engine Seat_0) in
+    let prompt_txt = View.Seat_view.to_prompt_text (Cr_engine.project_for_seat engine Seat_0) in
     printf
       "Prompt includes RECENT PUBLIC ACTIONS: %b\n"
       (String.is_substring prompt_txt ~substring:"RECENT PUBLIC ACTIONS:");
@@ -800,6 +800,7 @@ let%expect_test "turn-plan aborts on illegal step, targeted spells, opponent act
                 ; card_name = "Sol Ring"
                 ; owner = Seat_0
                 ; returned_to_command_zone = false
+                ; cause = Combat_or_sba
                 }))
         ~expect_interrupted:true
     in
@@ -1051,55 +1052,30 @@ let%expect_test "sequential bargaining, anti-echo structured Accept, and retroac
                 (List.rev !seat0_verdicts))
         then incr e2e_private_verdict_mismatches;
         let evs = Array.of_list m.events in
-        (* Item 6: Independent raw-event recount of hostile deeds (does NOT call
-           Event.extract_public_deeds_since). Returns (deed_seq, resolve_seq, actor, victim). *)
+        (* Item 6: Independent raw-event recount of hostile deeds using typed causes
+           (does NOT call Event.extract_public_deeds_since).
+           Returns (deed_seq, resolve_seq, actor, victim). *)
         let raw_hostile_deeds =
-          let attacker = ref None in
-          let in_combat = ref false in
           let cast_info = Ids.Stack_item_id.Table.create () in
           let counter_targets = Ids.Stack_item_id.Table.create () in
-          let pre_destroys = ref [] in
-          let burn_creature_ctx = ref None in
           let out = ref [] in
+          let stack_cast_seq ~fallback = function
+            | None -> fallback
+            | Some sid ->
+              (match Hashtbl.find cast_info sid with
+               | Some (_, cs) -> cs
+               | None -> fallback)
+          in
           Array.iter evs ~f:(fun ev ->
             let seq = Ids.Event_seq.to_int ev.seq in
             match ev.payload with
-            | Turn_started _ | Combat_damage_dealt _ ->
-              attacker := None;
-              in_combat := false;
-              pre_destroys := [];
-              burn_creature_ctx := None
-            | Phase_changed { phase; _ } ->
-              pre_destroys := [];
-              burn_creature_ctx := None;
-              in_combat := Phase.equal phase Combat_damage;
-              (match phase with
-               | Declare_attackers | Declare_blockers | Combat_damage -> ()
-               | _ -> attacker := None)
-            | Combat_declared { attacker_seat; _ } ->
-              attacker := Some attacker_seat;
-              pre_destroys := [];
-              burn_creature_ctx := None
-            | Life_changed { seat = victim; old_life; new_life; reason } ->
-              if new_life < old_life
-                 && (String.is_prefix reason ~prefix:"combat ("
-                     || String.is_prefix reason ~prefix:"trample (")
-              then (
-                match !attacker with
-                | Some atk when not (Seat.equal atk victim) ->
-                  out := (seq, seq, atk, victim) :: !out
-                | _ -> ())
             | Spell_cast { seat; stack_id; target; _ } ->
               Hashtbl.set cast_info ~key:stack_id ~data:(seat, seq);
               (match target with
                | Some (Action.Target.Stack_item tid) ->
                  Hashtbl.add_multi counter_targets ~key:tid ~data:(seat, seq)
-               | _ -> ());
-              pre_destroys := [];
-              burn_creature_ctx := None
+               | _ -> ())
             | Stack_countered { stack_id; countered_by; _ } ->
-              pre_destroys := [];
-              burn_creature_ctx := None;
               (match Hashtbl.find cast_info stack_id with
                | Some (victim, _) when not (Seat.equal countered_by victim) ->
                  let c_seq =
@@ -1110,46 +1086,37 @@ let%expect_test "sequential bargaining, anti-echo structured Accept, and retroac
                  in
                  out := (c_seq, seq, countered_by, victim) :: !out
                | _ -> ())
-            | Permanent_destroyed { owner; _ } ->
-              (match !burn_creature_ctx with
-               | Some (actor, res_seq, c_seq) when seq - res_seq <= 5 ->
-                 if not (Seat.equal actor owner)
-                 then out := (c_seq, seq, actor, owner) :: !out
-               | _ ->
-                 if not !in_combat
-                 then pre_destroys := (seq, owner) :: !pre_destroys)
-            | Stack_resolved { stack_id; controller = actor; effect_summary; _ } ->
-              burn_creature_ctx := None;
-              let c_seq =
-                match Hashtbl.find cast_info stack_id with
-                | Some (_, cs) -> cs
-                | None -> seq
-              in
-              if String.is_substring effect_summary ~substring:"Destroyed "
-                 || String.is_substring effect_summary ~substring:"destroyed "
-              then
-                List.iter (List.rev !pre_destroys) ~f:(fun (dseq, victim) ->
-                  if seq - dseq <= 20 && not (Seat.equal actor victim)
-                  then out := (c_seq, seq, actor, victim) :: !out);
-              pre_destroys := [];
-              if String.is_prefix effect_summary ~prefix:"Dealt "
-              then (
-                let after = String.drop_prefix effect_summary 6 in
-                match String.substr_index after ~pattern:" damage to " with
-                | Some idx ->
-                  let tgt = String.drop_prefix after (idx + 11) |> String.strip in
-                  (match Seat.of_prefix tgt with
-                   | Some victim when not (Seat.equal actor victim) ->
-                     out := (c_seq, seq, actor, victim) :: !out
-                   | Some _ -> ()
-                   | None -> burn_creature_ctx := Some (actor, seq, c_seq))
-                | None -> ())
-              else if String.is_prefix
-                        effect_summary
-                        ~prefix:"Entered battlefield and dealt "
-              then
-                List.iter (Seat.opponents actor) ~f:(fun victim ->
-                  out := (c_seq, seq, actor, victim) :: !out)
+            | Life_changed { seat = victim; old_life; new_life; cause; _ }
+              when new_life < old_life ->
+              (match cause with
+               | Combat_damage { attacker; _ } when not (Seat.equal attacker victim) ->
+                 out := (seq, seq, attacker, victim) :: !out
+               | Noncombat_damage { actor; stack_id; _ }
+               | Effect_life_loss { actor; stack_id; _ }
+                 when not (Seat.equal actor victim) ->
+                 let c_seq = stack_cast_seq ~fallback:seq stack_id in
+                 out := (c_seq, seq, actor, victim) :: !out
+               | _ -> ())
+            | Permanent_destroyed { owner = victim; cause; _ } ->
+              (match cause with
+               | Effect { actor; stack_id; _ }
+               | Lethal_noncombat_damage { actor; stack_id; _ }
+                 when not (Seat.equal actor victim) ->
+                 let c_seq = stack_cast_seq ~fallback:seq stack_id in
+                 out := (c_seq, seq, actor, victim) :: !out
+               | _ -> ())
+            | Stack_resolved { stack_id; controller = actor; deeds; _ } ->
+              let c_seq = stack_cast_seq ~fallback:seq (Some stack_id) in
+              List.iter deeds ~f:(function
+                | Damaged_player { victim; amount }
+                  when amount > 0 && not (Seat.equal actor victim) ->
+                  out := (c_seq, seq, actor, victim) :: !out
+                | Damaged_each_opponent { amount } when amount > 0 ->
+                  List.iter (Seat.opponents actor) ~f:(fun victim ->
+                    out := (c_seq, seq, actor, victim) :: !out)
+                | Removed_permanent { victim; _ } when not (Seat.equal actor victim) ->
+                  out := (c_seq, seq, actor, victim) :: !out
+                | _ -> ())
             | _ -> ());
           List.rev !out
         in
@@ -1373,6 +1340,7 @@ let%expect_test "round-2/3 regressions: multi-deal seq isolation, pre-deal stack
             ; card_name = "Lightning Helix"
             ; controller = Seat_1
             ; effect_summary = "Dealt 3 damage to Seat_2"
+            ; deeds = [ Damaged_player { victim = Seat_2; amount = 3 } ]
             }
       }
     ]
@@ -1438,6 +1406,12 @@ let%expect_test "round-2/3 regressions: multi-deal seq isolation, pre-deal stack
             ; card_name = "Serra Angel"
             ; owner = Seat_0
             ; returned_to_command_zone = false
+            ; cause =
+                Effect
+                  { actor = Seat_1
+                  ; source_name = "Supreme Verdict"
+                  ; stack_id = Some (Ids.Stack_item_id.of_int 12)
+                  }
             }
       }
     ; { seq = Ids.Event_seq.of_int 108
@@ -1448,6 +1422,7 @@ let%expect_test "round-2/3 regressions: multi-deal seq isolation, pre-deal stack
             ; card_name = "Supreme Verdict"
             ; controller = Seat_1
             ; effect_summary = "Destroyed 1 creature(s)"
+            ; deeds = []
             }
       }
     ]
@@ -1548,6 +1523,7 @@ let%expect_test "round-2/3 regressions: multi-deal seq isolation, pre-deal stack
             ; card_name = "Opt"
             ; controller = Seat_1
             ; effect_summary = "Drew 1 card(s)"
+            ; deeds = []
             }
       }
     ; { seq = Ids.Event_seq.of_int 109
@@ -1699,7 +1675,7 @@ let%expect_test "production to_delta_prompt_text transactional commit, failure r
     let cfg = Openai_agent.Endpoint_config.sparky_flare_default ~host:"127.0.0.1" ~port () in
     let agent = Openai_agent.create ~persona:Politician ~tier_1:cfg ~telemetry () in
     let engine =
-      Core_engine.create
+      Cr_engine.create
         ~game_id:(Ids.Game_id.of_int 204)
         ~seed:123
         ~enable_talk:false
@@ -1715,7 +1691,7 @@ let%expect_test "production to_delta_prompt_text transactional commit, failure r
         ~deck_primer:"Test primer"
     in
     let base_view =
-      { (Core_engine.project_for_seat engine Seat_0) with
+      { (Cr_engine.project_for_seat engine Seat_0) with
         active_seat = Seat_0
       ; phase = Phase.Precombat_main
       ; stack = []
@@ -1823,7 +1799,7 @@ let%expect_test "Openai_agent mock server: out-of-range index, invalid JSON tele
     in
     let agent = Openai_agent.create ~persona:Politician ~tier_1:cfg ~telemetry () in
     let engine =
-      Core_engine.create
+      Cr_engine.create
         ~game_id:(Ids.Game_id.of_int 205)
         ~seed:42
         ~enable_talk:false
@@ -1839,7 +1815,7 @@ let%expect_test "Openai_agent mock server: out-of-range index, invalid JSON tele
         ~deck_primer:"Test primer"
     in
     let view =
-      { (Core_engine.project_for_seat engine Seat_0) with
+      { (Cr_engine.project_for_seat engine Seat_0) with
         active_seat = Seat_0
       ; phase = Phase.Precombat_main
       ; stack = []
@@ -1947,7 +1923,7 @@ let%expect_test "Openai_agent mock server: out-of-range index, invalid JSON tele
     |}]
 ;;
 
-let%expect_test "RPC v2 intent & verdicts, v1 rejection, NDJSON structured intent, bin_io tags, Core_engine deed contract" =
+let%expect_test "RPC v2 intent & verdicts, v1 rejection, NDJSON structured intent, bin_io tags, Cr_engine typed deed contracts" =
   Async.Thread_safe.block_on_async_exn (fun () ->
     let open Async in
     (* 1. Verify bin_io variant tags match main for existing constructors & append new ones at end *)
@@ -2151,115 +2127,374 @@ let%expect_test "RPC v2 intent & verdicts, v1 rejection, NDJSON structured inten
       !remote_verdicts_received
       !ndjson_seat1_deals
       !ndjson_seat1_verdicts;
-    (* 3. Round-3 Item 4: Guard all 8 Core_engine string contracts individually *)
-    let seen_combat = ref false in
-    let seen_trample = ref false in
-    let seen_destroy_upper = ref false in
-    let seen_destroy_lower = ref false in
-    let seen_burn_player = ref false in
-    let seen_burn_creature = ref false in
-    let seen_etb_each_opp = ref false in
-    let seen_counter = ref false in
-    let%bind () =
-      Deferred.List.iter ~how:`Sequential (List.init 25 ~f:(fun i -> i + 1)) ~f:(fun seed ->
-        let agents =
-          [ Seat.Seat_0, Heuristic_agent.create ~persona:Stack_watcher ()
-          ; Seat.Seat_1, Heuristic_agent.create ~persona:Aggro_police ()
-          ; Seat.Seat_2, Heuristic_agent.create ~persona:Politician ()
-          ; Seat.Seat_3, Heuristic_agent.create ~persona:Ramp_value ()
-          ]
+    (* 3. Cr_engine typed deed contracts: verify structured Combat_damage, trample,
+       Spell_damage burn-to-player, Lethal_noncombat_damage burn-to-creature, Effect destroy,
+       hostile exile Removed_permanent, Countered_spell, and pre-deal cast_seq non-violation. *)
+    let mk_eng seed =
+      Cr_engine.create
+        ~game_id:(Ids.Game_id.of_int seed)
+        ~seed
+        ~enable_talk:false
+        ~decks:Sample_decks.default_pod
+        ()
+      |> Result.ok_or_failwith
+    in
+    let mk_oracle ~name ~generic ~colored ~types ?power ?toughness ?(keywords = []) ~effect_spec ()
+      : Card.Oracle_card.t
+      =
+      { name
+      ; mana_cost = { generic; colored }
+      ; types
+      ; is_legendary = false
+      ; color_identity = List.dedup_and_sort colored ~compare:Card.Color.compare
+      ; oracle_text = ""
+      ; power
+      ; toughness
+      ; keywords
+      ; effect_spec
+      }
+    in
+    let cast_from_hand eng seat card_id ~target =
+      match Cr_engine.advance eng with
+      | Needs_decision { seat = s; prompt = Priority choices; _ } when Seat.equal s seat ->
+        let idx =
+          List.findi choices ~f:(fun _ -> function
+            | Action.Legal_choice.Cast_spell { card_id = cid; target = tgt; _ } ->
+              Ids.Card_instance_id.equal cid card_id
+              && Option.equal Action.Target.equal tgt target
+            | _ -> false)
+          |> Option.value_exn
+          |> fst
         in
-        let%map r =
-          Match_runner.run_game
-            ~game_id:(Ids.Game_id.of_int seed)
-            ~seed
-            ~max_turns:14
-            ~enable_talk:false
-            ~decks:Sample_decks.default_pod
-            ~agents
-            ()
+        Cr_engine.apply_action eng seat (Choose_legal_index { index = idx; mana_constraint = None })
+        |> Result.ok_or_failwith
+      | _ -> failwith "Expected Priority prompt to cast spell"
+    in
+    (* 3a. Combat_damage (non-trample) + Trample *)
+    let eng_combat = mk_eng 701 in
+    let bear =
+      Cr_engine.Inspect.put_on_battlefield
+        eng_combat
+        ~owner:Seat_0
+        (mk_oracle ~name:"Grizzly Bears" ~generic:1 ~colored:[ G ] ~types:[ Creature ] ~power:2 ~toughness:2 ~effect_spec:Vanilla_creature ())
+    in
+    let trampler =
+      Cr_engine.Inspect.put_on_battlefield
+        eng_combat
+        ~owner:Seat_0
+        (mk_oracle ~name:"Colossal Dreadmaw" ~generic:4 ~colored:[ G; G ] ~types:[ Creature ] ~power:6 ~toughness:6 ~keywords:[ Trample ] ~effect_spec:Vanilla_creature ())
+    in
+    let blocker =
+      Cr_engine.Inspect.put_on_battlefield
+        eng_combat
+        ~owner:Seat_1
+        (mk_oracle ~name:"Runeclaw Bear" ~generic:1 ~colored:[ G ] ~types:[ Creature ] ~power:2 ~toughness:2 ~effect_spec:Vanilla_creature ())
+    in
+    Cr_engine.Inspect.set_phase eng_combat ~active:Seat_0 Declare_attackers;
+    (match Cr_engine.advance eng_combat with
+     | Needs_decision { seat = Seat_0; prompt = Declare_attackers _; _ } ->
+       Cr_engine.apply_action
+         eng_combat
+         Seat_0
+         (Declare_attackers
+            [ { attacker = bear.id; defender = Seat_2 }
+            ; { attacker = trampler.id; defender = Seat_1 }
+            ])
+       |> Result.ok_or_failwith
+     | _ -> failwith "Expected Declare_attackers");
+    let rec drive_combat eng =
+      match Cr_engine.advance eng with
+      | Needs_decision { seat; prompt = Declare_blockers _; _ } ->
+        let blocks =
+          if Seat.equal seat Seat_1
+          then [ { Action.Block_assignment.blocker = blocker.id; attacker = trampler.id } ]
+          else []
         in
-        let m = Result.ok_or_failwith r in
-        let _, deeds = Event.extract_public_deeds_since ~after_seq:0 m.events in
-        let cast_seqs = Ids.Stack_item_id.Table.create () in
-        let evs = Array.of_list m.events in
-        Array.iteri evs ~f:(fun i ev ->
-          let seq = Ids.Event_seq.to_int ev.seq in
-          match ev.payload with
-          | Spell_cast { stack_id; _ } ->
-            Hashtbl.set cast_seqs ~key:stack_id ~data:seq
-          | Life_changed { seat; old_life; new_life; reason } when new_life < old_life ->
-            let matched =
-              List.exists deeds ~f:(function
-                | Combat_damage { seq = s; victim; _ } -> s = seq && Seat.equal victim seat
-                | _ -> false)
-            in
-            if matched
-            then (
-              if String.is_prefix reason ~prefix:"combat (" then seen_combat := true;
-              if String.is_prefix reason ~prefix:"trample (" then seen_trample := true)
-          | Stack_resolved { stack_id; controller; effect_summary; _ } ->
-            let c_seq = Hashtbl.find cast_seqs stack_id |> Option.value ~default:seq in
-            let has_destroy () =
-              List.exists deeds ~f:(function
-                | Destroyed_permanent { seq = s; actor; _ } ->
-                  s = c_seq && Seat.equal actor controller
-                | _ -> false)
-            in
-            let has_spell_dmg () =
-              List.exists deeds ~f:(function
-                | Spell_damage { seq = s; actor; _ } ->
-                  s = c_seq && Seat.equal actor controller
-                | _ -> false)
-            in
-            if String.is_substring effect_summary ~substring:"Destroyed " && has_destroy ()
-            then seen_destroy_upper := true;
-            if String.is_substring effect_summary ~substring:"destroyed " && has_destroy ()
-            then seen_destroy_lower := true;
-            if String.is_prefix effect_summary ~prefix:"Dealt "
-            then (
-              let after = String.drop_prefix effect_summary 6 in
-              match String.substr_index after ~pattern:" damage to " with
-              | Some idx ->
-                let tgt = String.drop_prefix after (idx + 11) |> String.strip in
-                (match Seat.of_prefix tgt with
-                 | Some victim when not (Seat.equal controller victim) && has_spell_dmg () ->
-                   seen_burn_player := true
-                 | Some _ -> ()
-                 | None ->
-                   let killed_opp =
-                     Array.existsi evs ~f:(fun j e2 ->
-                       j > i
-                       && Ids.Event_seq.to_int e2.seq - seq <= 5
-                       &&
-                       match e2.payload with
-                       | Permanent_destroyed { owner; _ } -> not (Seat.equal owner controller)
-                       | _ -> false)
-                   in
-                   if killed_opp && has_destroy () then seen_burn_creature := true)
-              | None -> ());
-            if String.is_prefix
-                 effect_summary
-                 ~prefix:"Entered battlefield and dealt "
-               && has_spell_dmg ()
-            then seen_etb_each_opp := true
-          | Stack_countered { countered_by; _ } ->
-            if List.exists deeds ~f:(function
-                 | Countered_spell { actor; _ } -> Seat.equal actor countered_by
-                 | _ -> false)
-            then seen_counter := true
-          | _ -> ()))
+        Cr_engine.apply_action eng seat (Declare_blockers blocks) |> Result.ok_or_failwith;
+        drive_combat eng
+      | Needs_decision { seat; prompt = Priority _; _ } ->
+        if Phase.equal (Cr_engine.Inspect.phase eng) Postcombat_main
+        then ()
+        else (
+          Cr_engine.apply_action eng seat (Pass { standing_yield = None })
+          |> Result.ok_or_failwith;
+          drive_combat eng)
+      | _ -> ()
+    in
+    drive_combat eng_combat;
+    let evs_combat = Cr_engine.events eng_combat in
+    let _, deeds_combat = Event.extract_public_deeds_since ~after_seq:0 evs_combat in
+    let ok_combat =
+      List.exists evs_combat ~f:(fun ev ->
+        match ev.payload with
+        | Life_changed { seat = Seat_2; old_life = 40; new_life = 38; cause = Combat_damage { attacker = Seat_0; trample = false }; _ } ->
+          true
+        | _ -> false)
+      && List.count deeds_combat ~f:(function
+        | Combat_damage { attacker = Seat_0; victim = Seat_2; amount = 2; _ } -> true
+        | _ -> false)
+         = 1
+    in
+    let ok_trample =
+      List.exists evs_combat ~f:(fun ev ->
+        match ev.payload with
+        | Life_changed { seat = Seat_1; old_life = 40; new_life = 36; cause = Combat_damage { attacker = Seat_0; trample = true }; _ } ->
+          true
+        | _ -> false)
+      && List.count deeds_combat ~f:(function
+        | Combat_damage { attacker = Seat_0; victim = Seat_1; amount = 4; _ } -> true
+        | _ -> false)
+         = 1
+    in
+    (* 3b. Burn-to-player + pre-deal cast_seq non-violation *)
+    let eng_burn_p = mk_eng 702 in
+    Cr_engine.Inspect.add_mana eng_burn_p Seat_0 (Color R) 1;
+    let bolt_p =
+      Cr_engine.Inspect.put_in_hand
+        eng_burn_p
+        ~owner:Seat_0
+        (mk_oracle ~name:"Lightning Bolt" ~generic:0 ~colored:[ R ] ~types:[ Instant ] ~effect_spec:(Direct_damage { amount = 3; can_target_player = true }) ())
+    in
+    Cr_engine.Inspect.set_phase eng_burn_p ~active:Seat_0 Precombat_main;
+    cast_from_hand eng_burn_p Seat_0 bolt_p.id ~target:(Some (Player Seat_1));
+    let cast_seq_p =
+      List.find_map (Cr_engine.events eng_burn_p) ~f:(fun ev ->
+        match ev.payload with
+        | Spell_cast { card_name = "Lightning Bolt"; _ } -> Some (Ids.Event_seq.to_int ev.seq)
+        | _ -> None)
+      |> Option.value_exn
+    in
+    Cr_engine.Inspect.resolve_all_stack eng_burn_p;
+    let evs_bp = Cr_engine.events eng_burn_p in
+    let max_bp, deeds_bp = Event.extract_public_deeds_since ~after_seq:0 evs_bp in
+    let ok_burn_player =
+      List.exists evs_bp ~f:(fun ev ->
+        match ev.payload with
+        | Life_changed { seat = Seat_1; old_life = 40; new_life = 37; cause = Noncombat_damage { actor = Seat_0; source_name = "Lightning Bolt"; stack_id = Some _ }; _ } ->
+          true
+        | _ -> false)
+      && List.count deeds_bp ~f:(function
+        | Spell_damage { seq; actor = Seat_0; victim = Seat_1; amount = 3; spell_name = "Lightning Bolt" } ->
+          seq = cast_seq_p
+        | _ -> false)
+         = 1
+    in
+    let pre_deal =
+      { Table_talk.Deal_entry.proposer = Seat_0
+      ; counterparty = Seat_1
+      ; kind = Truce
+      ; summary = "deal struck while bolt on stack"
+      ; turn_made = 1
+      ; expires_turn = 3
+      ; status = Active
+      ; created_seq = cast_seq_p + 1
+      }
+    in
+    let _, pre_deal_ch =
+      Table_talk.Social_ledger.reconcile_with_deeds
+        (Table_talk.Social_ledger.record_deal (Table_talk.Social_ledger.empty ~self:Seat_0) pre_deal)
+        ~self:Seat_0
+        ~current_turn:1
+        ~max_seq:max_bp
+        ~deeds:deeds_bp
+    in
+    let ok_pre_deal_cast_seq = List.is_empty pre_deal_ch in
+    (* 3c. Lethal_noncombat_damage burn-to-creature *)
+    let eng_burn_c = mk_eng 703 in
+    Cr_engine.Inspect.add_mana eng_burn_c Seat_0 (Color R) 1;
+    let opp_bear =
+      Cr_engine.Inspect.put_on_battlefield
+        eng_burn_c
+        ~owner:Seat_1
+        (mk_oracle ~name:"Grizzly Bears" ~generic:1 ~colored:[ G ] ~types:[ Creature ] ~power:2 ~toughness:2 ~effect_spec:Vanilla_creature ())
+    in
+    let bolt_c =
+      Cr_engine.Inspect.put_in_hand
+        eng_burn_c
+        ~owner:Seat_0
+        (mk_oracle ~name:"Lightning Bolt" ~generic:0 ~colored:[ R ] ~types:[ Instant ] ~effect_spec:(Direct_damage { amount = 3; can_target_player = true }) ())
+    in
+    Cr_engine.Inspect.set_phase eng_burn_c ~active:Seat_0 Precombat_main;
+    cast_from_hand eng_burn_c Seat_0 bolt_c.id ~target:(Some (Permanent opp_bear.id));
+    Cr_engine.Inspect.resolve_all_stack eng_burn_c;
+    let evs_bc = Cr_engine.events eng_burn_c in
+    let _, deeds_bc = Event.extract_public_deeds_since ~after_seq:0 evs_bc in
+    let ok_burn_creature =
+      List.exists evs_bc ~f:(fun ev ->
+        match ev.payload with
+        | Permanent_destroyed { owner = Seat_1; card_name = "Grizzly Bears"; cause = Lethal_noncombat_damage { actor = Seat_0; source_name = "Lightning Bolt"; stack_id = Some _ }; _ } ->
+          true
+        | _ -> false)
+      && List.count deeds_bc ~f:(function
+        | Destroyed_permanent { actor = Seat_0; victim = Seat_1; card_name = "Grizzly Bears"; spell_name = "Lightning Bolt"; _ } ->
+          true
+        | _ -> false)
+         = 1
+    in
+    (* 3d. Effect destroy (Generous Gift) *)
+    let eng_dest = mk_eng 704 in
+    Cr_engine.Inspect.add_mana eng_dest Seat_0 (Color W) 3;
+    let opp_ring =
+      Cr_engine.Inspect.put_on_battlefield
+        eng_dest
+        ~owner:Seat_1
+        (mk_oracle ~name:"Sol Ring" ~generic:1 ~colored:[] ~types:[ Artifact ] ~effect_spec:Vanilla_creature ())
+    in
+    let gift =
+      Cr_engine.Inspect.put_in_hand
+        eng_dest
+        ~owner:Seat_0
+        (mk_oracle ~name:"Generous Gift" ~generic:2 ~colored:[ W ] ~types:[ Instant ] ~effect_spec:Vanilla_creature ())
+    in
+    Cr_engine.Inspect.set_phase eng_dest ~active:Seat_0 Precombat_main;
+    cast_from_hand eng_dest Seat_0 gift.id ~target:(Some (Permanent opp_ring.id));
+    Cr_engine.Inspect.resolve_all_stack eng_dest;
+    let evs_dest = Cr_engine.events eng_dest in
+    let _, deeds_dest = Event.extract_public_deeds_since ~after_seq:0 evs_dest in
+    let ok_effect_destroy =
+      List.exists evs_dest ~f:(fun ev ->
+        match ev.payload with
+        | Permanent_destroyed { owner = Seat_1; card_name = "Sol Ring"; cause = Effect { actor = Seat_0; source_name = "Generous Gift"; stack_id = Some _ }; _ } ->
+          true
+        | _ -> false)
+      && List.count deeds_dest ~f:(function
+        | Destroyed_permanent { actor = Seat_0; victim = Seat_1; card_name = "Sol Ring"; spell_name = "Generous Gift"; _ } ->
+          true
+        | _ -> false)
+         = 1
+    in
+    (* 3e. Hostile exile Removed_permanent (Swords to Plowshares) *)
+    let eng_exile = mk_eng 705 in
+    Cr_engine.Inspect.add_mana eng_exile Seat_0 (Color W) 1;
+    let opp_angel =
+      Cr_engine.Inspect.put_on_battlefield
+        eng_exile
+        ~owner:Seat_1
+        (mk_oracle ~name:"Serra Angel" ~generic:3 ~colored:[ W; W ] ~types:[ Creature ] ~power:4 ~toughness:4 ~effect_spec:Vanilla_creature ())
+    in
+    let swords =
+      Cr_engine.Inspect.put_in_hand
+        eng_exile
+        ~owner:Seat_0
+        (mk_oracle ~name:"Swords to Plowshares" ~generic:0 ~colored:[ W ] ~types:[ Instant ] ~effect_spec:Vanilla_creature ())
+    in
+    Cr_engine.Inspect.set_phase eng_exile ~active:Seat_0 Precombat_main;
+    cast_from_hand eng_exile Seat_0 swords.id ~target:(Some (Permanent opp_angel.id));
+    Cr_engine.Inspect.resolve_all_stack eng_exile;
+    let evs_exile = Cr_engine.events eng_exile in
+    let _, deeds_exile = Event.extract_public_deeds_since ~after_seq:0 evs_exile in
+    let ok_hostile_exile =
+      List.exists evs_exile ~f:(fun ev ->
+        match ev.payload with
+        | Stack_resolved { controller = Seat_0; card_name = "Swords to Plowshares"; deeds = [ Removed_permanent { victim = Seat_1; card_name = "Serra Angel" } ]; _ } ->
+          true
+        | _ -> false)
+      && List.exists evs_exile ~f:(fun ev ->
+        match ev.payload with
+        | Life_changed { seat = Seat_1; old_life = 40; new_life = 44; cause = Life_gain; _ } -> true
+        | _ -> false)
+      && List.count deeds_exile ~f:(function
+        | Destroyed_permanent { actor = Seat_0; victim = Seat_1; card_name = "Serra Angel"; spell_name = "Swords to Plowshares"; _ } ->
+          true
+        | _ -> false)
+         = 1
+    in
+    (* 3f. Countered_spell (Counterspell) *)
+    let eng_ctr = mk_eng 706 in
+    Cr_engine.Inspect.add_mana eng_ctr Seat_0 (Color R) 1;
+    Cr_engine.Inspect.add_mana eng_ctr Seat_1 (Color U) 2;
+    let bolt_ctr =
+      Cr_engine.Inspect.put_in_hand
+        eng_ctr
+        ~owner:Seat_0
+        (mk_oracle ~name:"Lightning Bolt" ~generic:0 ~colored:[ R ] ~types:[ Instant ] ~effect_spec:(Direct_damage { amount = 3; can_target_player = true }) ())
+    in
+    let cs =
+      Cr_engine.Inspect.put_in_hand
+        eng_ctr
+        ~owner:Seat_1
+        (mk_oracle ~name:"Counterspell" ~generic:0 ~colored:[ U; U ] ~types:[ Instant ] ~effect_spec:Vanilla_creature ())
+    in
+    Cr_engine.Inspect.set_phase eng_ctr ~active:Seat_0 Precombat_main;
+    cast_from_hand eng_ctr Seat_0 bolt_ctr.id ~target:(Some (Player Seat_1));
+    let bolt_stack_id = (List.hd_exn (Cr_engine.Inspect.stack_entries eng_ctr)).stack_id in
+    (* Seat_0 passes priority so Seat_1 can counter *)
+    (match Cr_engine.advance eng_ctr with
+     | Needs_decision { seat = Seat_0; prompt = Priority _; _ } ->
+       Cr_engine.apply_action eng_ctr Seat_0 (Pass { standing_yield = None })
+       |> Result.ok_or_failwith
+     | _ -> ());
+    cast_from_hand eng_ctr Seat_1 cs.id ~target:(Some (Stack_item bolt_stack_id));
+    Cr_engine.Inspect.resolve_all_stack eng_ctr;
+    let evs_ctr = Cr_engine.events eng_ctr in
+    let _, deeds_ctr = Event.extract_public_deeds_since ~after_seq:0 evs_ctr in
+    let ok_counter =
+      List.count deeds_ctr ~f:(function
+        | Countered_spell { actor = Seat_1; victim = Seat_0; card_name = "Lightning Bolt"; _ } ->
+          true
+        | _ -> false)
+      = 1
     in
     printf
-      "Core_engine 8 contracts: combat=%b trample=%b Destroyed=%b destroyed=%b burn_player=%b burn_creature=%b etb_each_opp=%b counter=%b\n"
-      !seen_combat
-      !seen_trample
-      !seen_destroy_upper
-      !seen_destroy_lower
-      !seen_burn_player
-      !seen_burn_creature
-      !seen_etb_each_opp
-      !seen_counter;
+      "Cr_engine typed deed contracts: combat=%b trample=%b burn_player=%b burn_creature=%b effect_destroy=%b hostile_exile=%b counter=%b pre_deal_cast_seq=%b\n"
+      ok_combat
+      ok_trample
+      ok_burn_player
+      ok_burn_creature
+      ok_effect_destroy
+      ok_hostile_exile
+      ok_counter
+      ok_pre_deal_cast_seq;
+    (* 4. Legacy pre-Phase-2 Event.t Sexp & Yojson backward compatibility *)
+    let legacy_stack_sexp =
+      Sexp.of_string
+        "((seq 10) (turn 2) (payload (Stack_resolved (stack_id 3) (card_name \"Sol Ring\") (controller Seat_0) (effect_summary \"Entered battlefield\"))))"
+    in
+    let legacy_life_sexp =
+      Sexp.of_string
+        "((seq 11) (turn 2) (payload (Life_changed (seat Seat_1) (old_life 40) (new_life 37) (reason \"Lightning Bolt\"))))"
+    in
+    let legacy_destroy_sexp =
+      Sexp.of_string
+        "((seq 12) (turn 2) (payload (Permanent_destroyed (card_id 7) (card_name \"Grizzly Bears\") (owner Seat_1) (returned_to_command_zone false))))"
+    in
+    let sexp_ok =
+      (match (Event.t_of_sexp legacy_stack_sexp).payload with
+       | Stack_resolved { deeds = []; _ } -> true
+       | _ -> false)
+      && (match (Event.t_of_sexp legacy_life_sexp).payload with
+        | Life_changed { cause = Unattributed; _ } -> true
+        | _ -> false)
+      &&
+      match (Event.t_of_sexp legacy_destroy_sexp).payload with
+      | Permanent_destroyed { cause = Combat_or_sba; _ } -> true
+      | _ -> false
+    in
+    let legacy_stack_json =
+      Yojson.Safe.from_string
+        {|{"seq":10,"turn":2,"payload":["Stack_resolved",{"stack_id":3,"card_name":"Sol Ring","controller":["Seat_0"],"effect_summary":"Entered battlefield"}]}|}
+    in
+    let legacy_life_json =
+      Yojson.Safe.from_string
+        {|{"seq":11,"turn":2,"payload":["Life_changed",{"seat":["Seat_1"],"old_life":40,"new_life":37,"reason":"Lightning Bolt"}]}|}
+    in
+    let legacy_destroy_json =
+      Yojson.Safe.from_string
+        {|{"seq":12,"turn":2,"payload":["Permanent_destroyed",{"card_id":7,"card_name":"Grizzly Bears","owner":["Seat_1"],"returned_to_command_zone":false}]}|}
+    in
+    let yojson_ok =
+      (match (Event.t_of_yojson legacy_stack_json).payload with
+       | Stack_resolved { deeds = []; _ } -> true
+       | _ -> false)
+      && (match (Event.t_of_yojson legacy_life_json).payload with
+        | Life_changed { cause = Unattributed; _ } -> true
+        | _ -> false)
+      &&
+      match (Event.t_of_yojson legacy_destroy_json).payload with
+      | Permanent_destroyed { cause = Combat_or_sba; _ } -> true
+      | _ -> false
+    in
+    printf "Legacy pre-Phase-2 Event decode: sexp=%b yojson=%b\n" sexp_ok yojson_ok;
     return ());
   [%expect
     {|
@@ -2267,6 +2502,7 @@ let%expect_test "RPC v2 intent & verdicts, v1 rejection, NDJSON structured inten
     RPC versions: join_seat=2 submit_speech=2
     Old v1 Async_rpc client rejected cleanly=true
     RPC v2 + NDJSON deal: agreed=1 rpc_agreed=3 rpc_verdicts=3 ndjson_agreed=1 ndjson_verdicts=1
-    Core_engine 8 contracts: combat=true trample=true Destroyed=true destroyed=true burn_player=true burn_creature=true etb_each_opp=true counter=true
+    Cr_engine typed deed contracts: combat=true trample=true burn_player=true burn_creature=true effect_destroy=true hostile_exile=true counter=true pre_deal_cast_seq=true
+    Legacy pre-Phase-2 Event decode: sexp=true yojson=true
     |}]
 ;;

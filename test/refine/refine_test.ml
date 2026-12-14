@@ -849,4 +849,47 @@ let%expect_test "Slice 4: External_pilot JSON decoding, NDJSON subprocess pilot,
     |}]
 ;;
 
+let%expect_test "Engine_kind backward-compatible deserialization of legacy persisted tags" =
+  let legacy_tag = String.capitalize "core_engine" in
+  let legacy_json_list = Yojson.Safe.from_string (sprintf "[\"%s\"]" legacy_tag) in
+  let legacy_json_str = Yojson.Safe.from_string (sprintf "\"%s\"" legacy_tag) in
+  let legacy_json_short = Yojson.Safe.from_string "\"core\"" in
+  let cr_json_list = Yojson.Safe.from_string "[\"Cr_engine\"]" in
+  let cr_json_short = Yojson.Safe.from_string "\"cr\"" in
+  let legacy_sexp = Sexp.Atom legacy_tag in
+  let legacy_sexp_short = Sexp.Atom "core" in
+  let cr_sexp = Sexp.Atom "Cr_engine" in
+  let decoded_all_cr =
+    List.for_all
+      [ Match_runner.Engine_kind.t_of_yojson legacy_json_list
+      ; Match_runner.Engine_kind.t_of_yojson legacy_json_str
+      ; Match_runner.Engine_kind.t_of_yojson legacy_json_short
+      ; Match_runner.Engine_kind.t_of_yojson cr_json_list
+      ; Match_runner.Engine_kind.t_of_yojson cr_json_short
+      ; Match_runner.Engine_kind.t_of_sexp legacy_sexp
+      ; Match_runner.Engine_kind.t_of_sexp legacy_sexp_short
+      ; Match_runner.Engine_kind.t_of_sexp cr_sexp
+      ]
+      ~f:(Match_runner.Engine_kind.equal Match_runner.Engine_kind.Cr_engine)
+  in
+  let bad_json_rejected =
+    Exn.does_raise (fun () ->
+      ignore
+        (Match_runner.Engine_kind.t_of_yojson (Yojson.Safe.from_string "[\"bogus\"]")
+          : Match_runner.Engine_kind.t))
+  in
+  let bad_sexp_rejected =
+    Exn.does_raise (fun () ->
+      ignore
+        (Match_runner.Engine_kind.t_of_sexp (Sexp.Atom "bogus")
+          : Match_runner.Engine_kind.t))
+  in
+  printf
+    "decoded_all_cr=%b bad_json_rejected=%b bad_sexp_rejected=%b\n"
+    decoded_all_cr
+    bad_json_rejected
+    bad_sexp_rejected;
+  [%expect {| decoded_all_cr=true bad_json_rejected=true bad_sexp_rejected=true |}]
+;;
+
 

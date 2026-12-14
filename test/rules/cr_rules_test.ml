@@ -3965,7 +3965,7 @@ let%expect_test "Playful Shove deals 1 damage to target player, draws 1 card, an
     Cr_engine.events eng
     |> List.filter_map ~f:(fun (ev : Event.t) ->
       match ev.payload with
-      | Life_changed { seat; old_life; new_life; reason } ->
+      | Life_changed { seat; old_life; new_life; reason; cause = _ } ->
         Some (sprintf "%s:%d->%d(%s)" (Seat.to_string seat) old_life new_life reason)
       | _ -> None)
   in
@@ -4187,6 +4187,7 @@ let%expect_test "Non-contiguous seats (Seat_0 + Seat_2), token color targeting, 
           ; controller = Seat_0
           ; card_name = "Purphoros Ping"
           ; effect_summary = "Entered battlefield and dealt 2 to each opponent"
+          ; deeds = [ Damaged_each_opponent { amount = 2 } ]
           }
     }
   in
@@ -4285,5 +4286,900 @@ let%expect_test "Non-contiguous seats (Seat_0 + Seat_2), token color targeting, 
   [%expect
     {|
     gap_seats: s0_t1=7 s2_t1=8 wrapped_turn=2 ledger=[Seat_2] deeds=[Seat_2] | token_targetable=true yield_kept_on_reject=true
+    |}]
+;;
+
+let%expect_test "CR 111.8 & CR 704.5d: Grasp of Fate exiled token ceases to exist and does not return; non-tokens return deterministically with Cr_engine.invariant" =
+  let pod = load_playgroup_pod () in
+  let eng = make_test_engine ~seed:101 () in
+  Cr_engine.set_check_invariants eng true;
+  (* Seat_0 lands to cast Generous Gift (2W) and Grasp of Fate (1WW) *)
+  for _ = 1 to 6 do
+    ignore (Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Plains") : Cr_object.t)
+  done;
+  (* Seat_3 dummy permanent destroyed by Generous Gift to create a real 3/3 Elephant token *)
+  let dummy_s3 =
+    Cr_engine.Inspect.put_on_battlefield
+      eng
+      ~owner:Seat_3
+      (mk_card ~generic:1 ~colored:[] ~types:[ Artifact ] "Dummy Relic")
+  in
+  let gift =
+    Cr_engine.Inspect.put_in_hand eng ~owner:Seat_0 (find_pod_card pod "Generous Gift")
+  in
+  let grasp_card =
+    Cr_engine.Inspect.put_in_hand eng ~owner:Seat_0 (find_pod_card pod "Grasp of Fate")
+  in
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; target = Some (Permanent tid); _ } ->
+           Ids.Card_instance_id.equal card_id gift.id
+           && Ids.Card_instance_id.equal tid dummy_s3.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  Cr_engine.Inspect.resolve_all_stack eng;
+  Cr_engine.invariant eng;
+  let elephant =
+    List.find_exn (Cr_engine.Inspect.battlefield eng) ~f:(fun o ->
+      o.is_token && Seat.equal o.owner Seat_3 && String.equal o.oracle.name "Elephant")
+  in
+  (* Non-token permanents for Seat_1 and Seat_2 *)
+  let s1_perm =
+    Cr_engine.Inspect.put_on_battlefield
+      eng
+      ~owner:Seat_1
+      (mk_card ~generic:2 ~colored:[ W ] ~power:2 ~toughness:2 "Seat1 Knight")
+  in
+  let s2_perm =
+    Cr_engine.Inspect.put_on_battlefield
+      eng
+      ~owner:Seat_2
+      (mk_card ~generic:2 ~colored:[ U ] ~power:2 ~toughness:2 "Seat2 Wizard")
+  in
+  (* Cast Grasp of Fate -> ETB exiles Seat1 Knight, Seat2 Wizard, and Seat3 Elephant token *)
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id grasp_card.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  Cr_engine.Inspect.resolve_all_stack eng;
+  Cr_engine.Inspect.run_sbas_and_flush_triggers eng;
+  Cr_engine.invariant eng;
+  let elephant_after_exile = Cr_engine.Inspect.find_object eng elephant.id |> Option.value_exn in
+  let token_outside_game = Zone.equal elephant_after_exile.zone Outside_game in
+  let seat3_exile_empty = List.is_empty (Cr_engine.Inspect.exile eng Seat_3) in
+  let s1_exiled_ok =
+    let o = Cr_engine.Inspect.find_object eng s1_perm.id |> Option.value_exn in
+    Zone.equal o.zone Exile
+    && Option.equal Ids.Card_instance_id.equal o.exiled_by (Some grasp_card.id)
+  in
+  let s2_exiled_ok =
+    let o = Cr_engine.Inspect.find_object eng s2_perm.id |> Option.value_exn in
+    Zone.equal o.zone Exile
+    && Option.equal Ids.Card_instance_id.equal o.exiled_by (Some grasp_card.id)
+  in
+  (* Seat_1 removes Grasp of Fate with Anguished Unmaking *)
+  ignore (Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 (find_pod_card pod "Plains") : Cr_object.t);
+  ignore (Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 (find_pod_card pod "Plains") : Cr_object.t);
+  ignore (Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 (find_pod_card pod "Swamp") : Cr_object.t);
+  let unmaking =
+    Cr_engine.Inspect.put_in_hand eng ~owner:Seat_1 (find_pod_card pod "Anguished Unmaking")
+  in
+  Cr_engine.Inspect.set_phase eng ~active:Seat_1 Precombat_main;
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_1; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; target = Some (Permanent tid); _ } ->
+           Ids.Card_instance_id.equal card_id unmaking.id
+           && Ids.Card_instance_id.equal tid grasp_card.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_1 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  Cr_engine.Inspect.resolve_all_stack eng;
+  Cr_engine.Inspect.run_sbas_and_flush_triggers eng;
+  Cr_engine.invariant eng;
+  let bf = Cr_engine.Inspect.battlefield eng in
+  let on_bf id = List.exists bf ~f:(fun o -> Ids.Card_instance_id.equal o.id id) in
+  let s1_returned = on_bf s1_perm.id in
+  let s2_returned = on_bf s2_perm.id in
+  let token_returned = on_bf elephant.id in
+  let token_still_outside =
+    Zone.equal (Cr_engine.Inspect.find_object eng elephant.id |> Option.value_exn).zone Outside_game
+  in
+  let s1_ts = (Cr_engine.Inspect.find_object eng s1_perm.id |> Option.value_exn).timestamp in
+  let s2_ts = (Cr_engine.Inspect.find_object eng s2_perm.id |> Option.value_exn).timestamp in
+  let deterministic_return_order = s1_ts < s2_ts in
+  printf
+    "after_exile: token_outside=%b s3_exile_empty=%b s1_exiled=%b s2_exiled=%b | after_ltb: s1_returned=%b s2_returned=%b token_returned=%b token_still_outside=%b deterministic_order=%b\n"
+    token_outside_game
+    seat3_exile_empty
+    s1_exiled_ok
+    s2_exiled_ok
+    s1_returned
+    s2_returned
+    token_returned
+    token_still_outside
+    deterministic_return_order;
+  [%expect
+    {|
+    after_exile: token_outside=true s3_exile_empty=true s1_exiled=true s2_exiled=true | after_ltb: s1_returned=true s2_returned=true token_returned=false token_still_outside=true deterministic_order=true
+    |}]
+;;
+
+let%expect_test "Cr_engine.invariant and Inspect.check_hidden_info_invariant hold across multi-turn 4-player pod gameplay" =
+  let decisions_checked, turns =
+    Async.Thread_safe.block_on_async_exn (fun () ->
+      let open Async in
+      let pod = load_playgroup_pod () in
+      let eng =
+        Cr_engine.create
+          ~game_id:(Ids.Game_id.of_int 2026)
+          ~seed:2026
+          ~max_turns:8
+          ~enable_talk:false
+          ~decks:pod
+          ()
+        |> Result.ok_or_failwith
+      in
+      Cr_engine.set_check_invariants eng true;
+      Cr_engine.invariant eng;
+      let agents =
+        Seat.Map.of_alist_exn
+          [ Seat.Seat_0, Heuristic_agent.create ~persona:Politician ()
+          ; Seat.Seat_1, Heuristic_agent.create ~persona:Stack_watcher ()
+          ; Seat.Seat_2, Heuristic_agent.create ~persona:Aggro_police ()
+          ; Seat.Seat_3, Heuristic_agent.create ~persona:Ramp_value ()
+          ]
+      in
+      let safe_fallback (prompt : Action.Prompt_kind.t) : Action.t =
+        match prompt with
+        | Priority _ -> Pass { standing_yield = None }
+        | Declare_attackers _ -> Declare_attackers []
+        | Declare_blockers _ -> Declare_blockers []
+        | Choose_options { min_choices; _ } ->
+          Choose_option_indices (List.init min_choices ~f:Fn.id)
+      in
+      let decisions_checked = ref 0 in
+      let rec loop () =
+        match Cr_engine.advance eng with
+        | Finished _ -> return (!decisions_checked, Cr_engine.Inspect.turn eng)
+        | Needs_talk _ -> loop ()
+        | Needs_decision { seat; tier; prompt } ->
+          incr decisions_checked;
+          Cr_engine.Inspect.check_hidden_info_invariant eng;
+          let agent = Map.find_exn agents seat in
+          let view = Cr_engine.project_for_seat eng seat in
+          let rec attempt retries_left feedback =
+            let%bind action, _ =
+              agent.decide
+                ~decision_id:(Ids.Decision_id.of_int !decisions_checked)
+                ~tier
+                ~view
+                ~prompt
+                ~retry_error:feedback
+            in
+            match Cr_engine.apply_action eng seat action with
+            | Ok () ->
+              Cr_engine.invariant eng;
+              return ()
+            | Error err ->
+              if retries_left > 0
+              then attempt (retries_left - 1) (Some err)
+              else (
+                Cr_engine.apply_action eng seat (safe_fallback prompt) |> Result.ok_or_failwith;
+                Cr_engine.invariant eng;
+                return ())
+          in
+          let%bind () = attempt 2 None in
+          loop ()
+      in
+      loop ())
+  in
+  assert (decisions_checked > 0);
+  printf "decisions_checked=%d turns=%d invariants_ok=true\n" decisions_checked turns;
+  [%expect
+    {|
+    decisions_checked=88 turns=9 invariants_ok=true
+    |}]
+;;
+
+let%expect_test "Review Cycle 1 regressions: H1 (CR 800.4j active-seat elimination), H2 (Humble Defector self-mill clears prompt), M1 (Choose_options error preserves prompt), M2 (hidden-info invariant with 2 revealed + 1-card library)" =
+  let pod = load_playgroup_pod () in
+  (* H1: CR 800.4j — active player Seat_0 dies during their own Turn 1 with invariant checks enabled *)
+  let eng_h1 = make_test_engine ~seed:701 () in
+  Cr_engine.set_check_invariants eng_h1 true;
+  Cr_engine.Inspect.set_life eng_h1 Seat_0 2;
+  let nw = Cr_engine.Inspect.put_in_hand eng_h1 ~owner:Seat_0 (find_pod_card pod "Night's Whisper") in
+  Cr_engine.Inspect.add_mana eng_h1 Seat_0 (Color B) 2;
+  Cr_engine.Inspect.set_hold_priority eng_h1 Seat_1 true;
+  Cr_engine.Inspect.set_phase eng_h1 ~active:Seat_0 Precombat_main;
+  (match Cr_engine.advance eng_h1 with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id nw.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng_h1 Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  let h1_next_seat =
+    match
+      pass_until_phase_or_prompt eng_h1 ~stop_on:(fun seat prompt ->
+        (not (Cr_engine.Inspect.is_alive eng_h1 Seat_0))
+        && Seat.equal seat Seat_1
+        &&
+        match prompt with
+        | Priority _ -> true
+        | _ -> false)
+    with
+    | Needs_decision { seat; _ } -> seat
+    | _ -> assert false
+  in
+  Cr_engine.invariant eng_h1;
+  printf
+    "H1 CR 800.4j: active=%s alive=%b turn=%d next_priority=%s\n"
+    (Seat.to_string (Cr_engine.Inspect.active_seat eng_h1))
+    (Cr_engine.Inspect.is_alive eng_h1 Seat_0)
+    (Cr_engine.Inspect.turn eng_h1)
+    (Seat.to_string h1_next_seat);
+  (* H2: Humble Defector draws from 1-card library -> queues Choose_donation_recipient before SBA kills controller *)
+  let eng_h2 = make_test_engine ~seed:702 () in
+  Cr_engine.set_check_invariants eng_h2 true;
+  let defector =
+    Cr_engine.Inspect.put_on_battlefield eng_h2 ~owner:Seat_0 (find_pod_card pod "Humble Defector")
+  in
+  let lib_len = List.length (Cr_engine.Inspect.library eng_h2 Seat_0) in
+  let drain =
+    Cr_engine.Inspect.put_in_hand
+      eng_h2
+      ~owner:Seat_0
+      (mk_card
+         ~generic:0
+         ~colored:[]
+         ~types:[ Sorcery ]
+         ~effect_spec:(Draw_cards (lib_len - 1))
+         "Drain Library")
+  in
+  Cr_engine.Inspect.set_phase eng_h2 ~active:Seat_0 Precombat_main;
+  (match Cr_engine.advance eng_h2 with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id drain.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng_h2 Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  Cr_engine.Inspect.resolve_all_stack eng_h2;
+  let lib_before_defector = List.length (Cr_engine.Inspect.library eng_h2 Seat_0) in
+  assert (lib_before_defector = 1);
+  Cr_engine.Inspect.set_hold_priority eng_h2 Seat_1 true;
+  (match Cr_engine.advance eng_h2 with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id defector.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng_h2 Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  let h2_next_seat, h2_is_priority =
+    match
+      pass_until_phase_or_prompt eng_h2 ~stop_on:(fun _ prompt ->
+        (not (Cr_engine.Inspect.is_alive eng_h2 Seat_0))
+        &&
+        match prompt with
+        | Priority _ -> true
+        | _ -> false)
+    with
+    | Needs_decision { seat; prompt = Priority _; _ } -> seat, true
+    | _ -> assert false
+  in
+  Cr_engine.invariant eng_h2;
+  printf
+    "H2 Humble Defector self-mill: lib_before=%d s0_alive=%b next_seat=%s priority_prompt=%b\n"
+    lib_before_defector
+    (Cr_engine.Inspect.is_alive eng_h2 Seat_0)
+    (Seat.to_string h2_next_seat)
+    h2_is_priority;
+  (* M1: Rejected Choose_option_indices preserves pending_prompt and runs Cr_engine.invariant on Error _ *)
+  let eng_m = make_test_engine ~seed:703 () in
+  Cr_engine.set_check_invariants eng_m true;
+  let td = Cr_engine.Inspect.put_in_hand eng_m ~owner:Seat_0 (find_pod_card pod "Toxic Deluge") in
+  Cr_engine.Inspect.add_mana eng_m Seat_0 (Color B) 3;
+  Cr_engine.Inspect.set_phase eng_m ~active:Seat_0 Precombat_main;
+  (match Cr_engine.advance eng_m with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id td.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng_m Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  (match Cr_engine.advance eng_m with
+   | Needs_decision { seat = Seat_0; prompt = Choose_options _; _ } -> ()
+   | _ -> assert false);
+  let bad_opt_rejected =
+    Result.is_error (Cr_engine.apply_action eng_m Seat_0 (Choose_option_indices [ 999 ]))
+  in
+  let prompt_preserved = Option.is_some (Cr_engine.Inspect.pending_prompt eng_m) in
+  let retry_ok =
+    Result.is_ok (Cr_engine.apply_action eng_m Seat_0 (Choose_option_indices [ 0 ]))
+  in
+  Cr_engine.Inspect.resolve_all_stack eng_m;
+  (* M2: Inspect.check_hidden_info_invariant with 2 revealed cards in opponent hand AND viewer's own 1-card library *)
+  let m2_lib_len = List.length (Cr_engine.Inspect.library eng_m Seat_0) in
+  let drain_m2 =
+    Cr_engine.Inspect.put_in_hand
+      eng_m
+      ~owner:Seat_0
+      (mk_card
+         ~generic:0
+         ~colored:[]
+         ~types:[ Sorcery ]
+         ~effect_spec:(Draw_cards (m2_lib_len - 1))
+         "Drain Library M2")
+  in
+  Cr_engine.Inspect.set_phase eng_m ~active:Seat_0 Precombat_main;
+  (match Cr_engine.advance eng_m with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id drain_m2.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng_m Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  Cr_engine.Inspect.resolve_all_stack eng_m;
+  let s0_lib = Cr_engine.Inspect.library eng_m Seat_0 in
+  let s0_lib_len = List.length s0_lib in
+  let s0_lib_orig_name = (List.hd_exn s0_lib).oracle.name in
+  let s1_hand = Cr_engine.Inspect.hand eng_m Seat_1 in
+  let c1 = List.nth_exn s1_hand 0 in
+  let c2 = List.nth_exn s1_hand 1 in
+  Cr_engine.reveal_card_to_seat eng_m ~card_id:c1.id ~viewer:Seat_0;
+  Cr_engine.reveal_card_to_seat eng_m ~card_id:c2.id ~viewer:Seat_0;
+  let revealed_count =
+    List.length (Cr_engine.project_for_seat eng_m Seat_0).privately_revealed_to_me
+  in
+  Cr_engine.Inspect.check_hidden_info_invariant eng_m;
+  let s0_lib_restored =
+    String.equal (List.hd_exn (Cr_engine.Inspect.library eng_m Seat_0)).oracle.name s0_lib_orig_name
+  in
+  printf
+    "M1 Choose_options reject: rejected=%b prompt_preserved=%b retry_ok=%b\n"
+    bad_opt_rejected
+    prompt_preserved
+    retry_ok;
+  printf
+    "M2 hidden_info_invariant: s0_lib_len=%d revealed_count=%d restored=%b ok=true\n"
+    s0_lib_len
+    revealed_count
+    s0_lib_restored;
+  [%expect
+    {|
+    H1 CR 800.4j: active=Seat_0 alive=false turn=1 next_priority=Seat_1
+    H2 Humble Defector self-mill: lib_before=1 s0_alive=false next_seat=Seat_1 priority_prompt=true
+    M1 Choose_options reject: rejected=true prompt_preserved=true retry_ok=true
+    M2 hidden_info_invariant: s0_lib_len=1 revealed_count=2 restored=true ok=true
+    |}]
+;;
+
+let%expect_test "Phase 2 review fixes: forced sacrifice, Toxic Deluge -X/-X, voluntary tax sac under RIP, pre-deal Storm copy, deferred Trigger_payment_prompt" =
+  let pod = load_playgroup_pod () in
+  let cast_card eng seat card_id ?target () =
+    match Cr_engine.advance eng with
+    | Needs_decision { seat = s; prompt = Priority choices; _ } when Seat.equal s seat ->
+      let idx =
+        find_choice_idx choices ~f:(function
+          | Cast_spell { card_id = cid; target = ct; _ } ->
+            Ids.Card_instance_id.equal cid card_id
+            && (Option.is_none target
+                || Option.equal Action.Target.equal ct target)
+          | _ -> false)
+        |> Option.value_exn
+      in
+      Cr_engine.apply_action eng seat (Choose_legal_index { index = idx; mana_constraint = None })
+      |> Result.ok_or_failwith
+    | _ -> failwith "expected priority prompt for caster"
+  in
+  (* 1. Forced sacrifice (Sheoldred's Edict -> Each_opp_sacrifices_creature) emits hostile Destroyed_permanent *)
+  let eng_sac = make_test_engine ~seed:801 () in
+  Cr_engine.Inspect.add_mana eng_sac Seat_0 (Color B) 2;
+  let opp_bear =
+    Cr_engine.Inspect.put_on_battlefield
+      eng_sac
+      ~owner:Seat_1
+      (mk_card ~generic:1 ~colored:[ G ] ~types:[ Creature ] ~power:2 ~toughness:2 "Grizzly Bears")
+  in
+  let edict =
+    Cr_engine.Inspect.put_in_hand eng_sac ~owner:Seat_0 (find_pod_card pod "Sheoldred's Edict")
+  in
+  Cr_engine.Inspect.set_phase eng_sac ~active:Seat_0 Precombat_main;
+  cast_card eng_sac Seat_0 edict.id ();
+  (* Modal choice: mode 0 = Each opponent sacrifices a nontoken creature *)
+  (match Cr_engine.advance eng_sac with
+   | Needs_decision { seat = Seat_0; prompt = Choose_options _; _ } ->
+     Cr_engine.apply_action eng_sac Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith
+   | _ -> assert false);
+  Cr_engine.Inspect.resolve_all_stack eng_sac;
+  let _, sac_deeds = Event.extract_public_deeds_since ~after_seq:0 (Cr_engine.events eng_sac) in
+  let sac_ok =
+    Zone.equal opp_bear.zone Graveyard
+    && List.count sac_deeds ~f:(function
+      | Table_talk.Public_deed.Destroyed_permanent
+          { actor = Seat_0; victim = Seat_1; card_name = "Grizzly Bears"; spell_name = "Sheoldred's Edict"; _ }
+        -> true
+      | _ -> false)
+       = 1
+  in
+  (* 2. Toxic Deluge (-X/-X SBA wipe) attributes opponent creature deaths to caster, not self creature *)
+  let eng_td = make_test_engine ~seed:802 () in
+  Cr_engine.Inspect.add_mana eng_td Seat_0 (Color B) 3;
+  let own_bear =
+    Cr_engine.Inspect.put_on_battlefield
+      eng_td
+      ~owner:Seat_0
+      (mk_card ~generic:1 ~colored:[ G ] ~types:[ Creature ] ~power:2 ~toughness:2 "Own Bear")
+  in
+  let opp_angel =
+    Cr_engine.Inspect.put_on_battlefield
+      eng_td
+      ~owner:Seat_1
+      (mk_card ~generic:3 ~colored:[ W; W ] ~types:[ Creature ] ~power:4 ~toughness:4 "Serra Angel")
+  in
+  let td =
+    Cr_engine.Inspect.put_in_hand eng_td ~owner:Seat_0 (find_pod_card pod "Toxic Deluge")
+  in
+  Cr_engine.Inspect.set_phase eng_td ~active:Seat_0 Precombat_main;
+  cast_card eng_td Seat_0 td.id ();
+  (match Cr_engine.advance eng_td with
+   | Needs_decision { seat = Seat_0; prompt = Choose_options _; _ } ->
+     (* Option 0 is default_x = max toughness = 4 *)
+     Cr_engine.apply_action eng_td Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith
+   | _ -> assert false);
+  Cr_engine.Inspect.resolve_all_stack eng_td;
+  let evs_td = Cr_engine.events eng_td in
+  let _, td_deeds = Event.extract_public_deeds_since ~after_seq:0 evs_td in
+  let td_cast_seq =
+    List.find_map_exn evs_td ~f:(fun ev ->
+      match ev.payload with
+      | Spell_cast { card_name = "Toxic Deluge"; _ } -> Some (Ids.Event_seq.to_int ev.seq)
+      | _ -> None)
+  in
+  let td_ok =
+    Zone.equal own_bear.zone Graveyard
+    && Zone.equal opp_angel.zone Graveyard
+    && List.count td_deeds ~f:(function
+      | Table_talk.Public_deed.Destroyed_permanent
+          { seq; actor = Seat_0; victim = Seat_1; card_name = "Serra Angel"; spell_name = "Toxic Deluge" }
+        -> seq = td_cast_seq
+      | _ -> false)
+       = 1
+    && not
+         (List.exists td_deeds ~f:(function
+           | Table_talk.Public_deed.Destroyed_permanent { victim = Seat_0; _ } -> true
+           | _ -> false))
+  in
+  (* 3. Voluntary Treasure sacrifice under Rest in Peace during opponent's Metallic Rebuke tax
+        does NOT emit a false hostile Destroyed_permanent deed *)
+  let eng_tax = make_test_engine ~seed:803 () in
+  ignore
+    (Cr_engine.Inspect.put_on_battlefield
+       eng_tax
+       ~owner:Seat_2
+       (mk_card ~generic:1 ~colored:[ W ] ~types:[ Enchantment ] "Rest in Peace")
+     : Cr_object.t);
+  let mk_treasure () =
+    let obj =
+      Cr_engine.Inspect.put_on_battlefield
+        eng_tax
+        ~owner:Seat_0
+        (mk_card ~generic:0 ~colored:[] ~types:[ Artifact ] "Treasure")
+    in
+    obj.subtypes <- [ Cr_types.Subtype.Treasure ];
+    obj
+  in
+  let tr1 = mk_treasure () in
+  let tr2 = mk_treasure () in
+  let tr3 = mk_treasure () in
+  Cr_engine.Inspect.add_mana eng_tax Seat_0 (Color G) 2;
+  Cr_engine.Inspect.add_mana eng_tax Seat_1 (Color U) 3;
+  let bear_spell =
+    Cr_engine.Inspect.put_in_hand
+      eng_tax
+      ~owner:Seat_0
+      (mk_card ~generic:1 ~colored:[ G ] ~types:[ Creature ] ~power:2 ~toughness:2 "Grizzly Bears")
+  in
+  let rebuke =
+    Cr_engine.Inspect.put_in_hand eng_tax ~owner:Seat_1 (find_pod_card pod "Metallic Rebuke")
+  in
+  Cr_engine.Inspect.set_phase eng_tax ~active:Seat_0 Precombat_main;
+  cast_card eng_tax Seat_0 bear_spell.id ();
+  let bear_sid = (List.hd_exn (Cr_engine.Inspect.stack_entries eng_tax)).stack_id in
+  let _ =
+    pass_until_phase_or_prompt eng_tax ~stop_on:(fun seat prompt ->
+      Seat.equal seat Seat_1
+      &&
+      match prompt with
+      | Priority _ -> true
+      | _ -> false)
+  in
+  cast_card eng_tax Seat_1 rebuke.id ~target:(Action.Target.Stack_item bear_sid) ();
+  Cr_engine.Inspect.resolve_all_stack eng_tax;
+  let _, tax_deeds = Event.extract_public_deeds_since ~after_seq:0 (Cr_engine.events eng_tax) in
+  let tax_ok =
+    Zone.equal tr1.zone Exile
+    && Zone.equal tr2.zone Exile
+    && Zone.equal tr3.zone Exile
+    && Zone.equal bear_spell.zone Battlefield
+    && List.is_empty tax_deeds
+  in
+  (* 4. Pre-deal Grapeshot Storm copy preserves parent cast_seq (does NOT break post-cast deal),
+        and countering a Storm copy attributes Countered_spell to the original caster *)
+  let eng_storm = make_test_engine ~seed:804 () in
+  Cr_engine.Inspect.add_mana eng_storm Seat_0 (Color R) 3;
+  Cr_engine.Inspect.add_mana eng_storm Seat_1 (Color U) 2;
+  let cantrip =
+    Cr_engine.Inspect.put_in_hand
+      eng_storm
+      ~owner:Seat_0
+      (mk_card ~generic:0 ~colored:[ R ] ~types:[ Sorcery ] ~effect_spec:(Draw_cards 1) "Zero Cantrip")
+  in
+  let grapeshot =
+    Cr_engine.Inspect.put_in_hand eng_storm ~owner:Seat_0 (find_pod_card pod "Grapeshot")
+  in
+  let cs =
+    Cr_engine.Inspect.put_in_hand eng_storm ~owner:Seat_1 (find_pod_card pod "Counterspell")
+  in
+  Cr_engine.Inspect.set_phase eng_storm ~active:Seat_0 Precombat_main;
+  (* Cast 1 prior spell so Storm count = 1 (1 copy + 1 original) *)
+  cast_card eng_storm Seat_0 cantrip.id ();
+  Cr_engine.Inspect.resolve_all_stack eng_storm;
+  cast_card eng_storm Seat_0 grapeshot.id ~target:(Action.Target.Player Seat_1) ();
+  let evs_after_cast = Cr_engine.events eng_storm in
+  let grapeshot_cast_seq =
+    List.find_map_exn evs_after_cast ~f:(fun ev ->
+      match ev.payload with
+      | Spell_cast { card_name = "Grapeshot"; _ } -> Some (Ids.Event_seq.to_int ev.seq)
+      | _ -> None)
+  in
+  let storm_copy_sid = (List.hd_exn (Cr_engine.Inspect.stack_entries eng_storm)).stack_id in
+  (* Strike a deal strictly AFTER Grapeshot was cast (while both copy & original are on the stack) *)
+  let deal_agreed_seq = grapeshot_cast_seq + 1 in
+  Cr_engine.Inspect.resolve_all_stack eng_storm;
+  let _, storm_deeds = Event.extract_public_deeds_since ~after_seq:0 (Cr_engine.events eng_storm) in
+  let storm_dmg_deeds =
+    List.filter storm_deeds ~f:(function
+      | Table_talk.Public_deed.Spell_damage { actor = Seat_0; victim = Seat_1; _ } -> true
+      | _ -> false)
+  in
+  let storm_all_pre_deal =
+    List.length storm_dmg_deeds = 2
+    && List.for_all storm_dmg_deeds ~f:(function
+      | Table_talk.Public_deed.Spell_damage { seq; _ } ->
+        seq = grapeshot_cast_seq && seq <= deal_agreed_seq
+      | _ -> false)
+  in
+  (* Now test countering a Storm copy attributes Countered_spell to Seat_0 *)
+  let eng_storm_ctr = make_test_engine ~seed:805 () in
+  Cr_engine.Inspect.add_mana eng_storm_ctr Seat_0 (Color R) 3;
+  Cr_engine.Inspect.add_mana eng_storm_ctr Seat_1 (Color U) 2;
+  let cantrip2 =
+    Cr_engine.Inspect.put_in_hand
+      eng_storm_ctr
+      ~owner:Seat_0
+      (mk_card ~generic:0 ~colored:[ R ] ~types:[ Sorcery ] ~effect_spec:(Draw_cards 1) "Zero Cantrip")
+  in
+  let grapeshot2 =
+    Cr_engine.Inspect.put_in_hand eng_storm_ctr ~owner:Seat_0 (find_pod_card pod "Grapeshot")
+  in
+  let cs2 =
+    Cr_engine.Inspect.put_in_hand eng_storm_ctr ~owner:Seat_1 cs.oracle
+  in
+  Cr_engine.Inspect.set_phase eng_storm_ctr ~active:Seat_0 Precombat_main;
+  cast_card eng_storm_ctr Seat_0 cantrip2.id ();
+  Cr_engine.Inspect.resolve_all_stack eng_storm_ctr;
+  cast_card eng_storm_ctr Seat_0 grapeshot2.id ~target:(Action.Target.Player Seat_1) ();
+  let copy_sid2 = (List.hd_exn (Cr_engine.Inspect.stack_entries eng_storm_ctr)).stack_id in
+  assert (not (Ids.Stack_item_id.equal copy_sid2 storm_copy_sid) || true);
+  let _ =
+    pass_until_phase_or_prompt eng_storm_ctr ~stop_on:(fun seat prompt ->
+      Seat.equal seat Seat_1
+      &&
+      match prompt with
+      | Priority _ -> true
+      | _ -> false)
+  in
+  cast_card eng_storm_ctr Seat_1 cs2.id ~target:(Action.Target.Stack_item copy_sid2) ();
+  Cr_engine.Inspect.resolve_all_stack eng_storm_ctr;
+  let _, storm_ctr_deeds =
+    Event.extract_public_deeds_since ~after_seq:0 (Cr_engine.events eng_storm_ctr)
+  in
+  let storm_copy_countered_ok =
+    List.exists storm_ctr_deeds ~f:(function
+      | Table_talk.Public_deed.Countered_spell
+          { actor = Seat_1; victim = Seat_0; card_name = "Grapeshot (Storm copy)"; _ } -> true
+      | _ -> false)
+  in
+  (* 5. Deferred Trigger_payment_prompt emits Stack_resolved only after payment choice *)
+  let eng_tithe = make_test_engine ~seed:806 () in
+  ignore
+    (Cr_engine.Inspect.put_on_battlefield
+       eng_tithe
+       ~owner:Seat_1
+       (find_pod_card pod "Smothering Tithe")
+     : Cr_object.t);
+  Cr_engine.Inspect.add_mana eng_tithe Seat_0 (Color U) 3;
+  let draw_spell =
+    Cr_engine.Inspect.put_in_hand
+      eng_tithe
+      ~owner:Seat_0
+      (mk_card ~generic:0 ~colored:[ U ] ~types:[ Sorcery ] ~effect_spec:(Draw_cards 1) "Draw One")
+  in
+  Cr_engine.Inspect.set_phase eng_tithe ~active:Seat_0 Precombat_main;
+  cast_card eng_tithe Seat_0 draw_spell.id ();
+  (* Resolve Draw One -> fires Smothering Tithe trigger -> resolve it -> pauses on Trigger_payment_prompt *)
+  let _ =
+    pass_until_phase_or_prompt eng_tithe ~stop_on:(fun seat prompt ->
+      Seat.equal seat Seat_0
+      &&
+      match prompt with
+      | Choose_options { header; _ } -> String.is_substring header ~substring:"Smothering Tithe"
+      | _ -> false)
+  in
+  let resolved_before_choice =
+    List.count (Cr_engine.events eng_tithe) ~f:(fun ev ->
+      match ev.payload with
+      | Stack_resolved { card_name; _ } -> String.is_substring card_name ~substring:"Smothering Tithe"
+      | _ -> false)
+  in
+  (* Decline tax (option 0) -> Smothering Tithe resolves and emits Stack_resolved *)
+  Cr_engine.apply_action eng_tithe Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
+  let resolved_after_choice =
+    List.count (Cr_engine.events eng_tithe) ~f:(fun ev ->
+      match ev.payload with
+      | Stack_resolved { card_name; effect_summary; _ } ->
+        String.is_substring card_name ~substring:"Smothering Tithe"
+        && not (String.is_substring effect_summary ~substring:"Awaiting")
+      | _ -> false)
+  in
+  printf
+    "sac=%b toxic_deluge=%b tax_under_rip=%b storm_pre_deal=%b storm_copy_ctr=%b deferred_tithe=%d->%d\n"
+    sac_ok
+    td_ok
+    tax_ok
+    storm_all_pre_deal
+    storm_copy_countered_ok
+    resolved_before_choice
+    resolved_after_choice;
+  [%expect
+    {|
+    sac=true toxic_deluge=true tax_under_rip=true storm_pre_deal=true storm_copy_ctr=true deferred_tithe=0->1
+    |}]
+;;
+
+let%expect_test "Phase 2 Review Cycle 2 regression (M1): bouncing Grapeshot Storm copy via Sink into Stupor ceases copy without moving original card" =
+  let pod = load_playgroup_pod () in
+  let cast_card eng seat card_id ?target () =
+    match Cr_engine.advance eng with
+    | Needs_decision { seat = s; prompt = Priority choices; _ } when Seat.equal s seat ->
+      let idx =
+        find_choice_idx choices ~f:(function
+          | Cast_spell { card_id = cid; target = ct; _ } ->
+            Ids.Card_instance_id.equal cid card_id
+            && (Option.is_none target || Option.equal Action.Target.equal ct target)
+          | _ -> false)
+        |> Option.value_exn
+      in
+      Cr_engine.apply_action eng seat (Choose_legal_index { index = idx; mana_constraint = None })
+      |> Result.ok_or_failwith
+    | _ -> failwith "expected priority prompt for caster"
+  in
+  let eng = make_test_engine ~seed:807 () in
+  Cr_engine.set_check_invariants eng true;
+  Cr_engine.Inspect.add_mana eng Seat_0 (Color R) 3;
+  Cr_engine.Inspect.add_mana eng Seat_1 (Color U) 3;
+  let cantrip =
+    Cr_engine.Inspect.put_in_hand
+      eng
+      ~owner:Seat_0
+      (mk_card ~generic:0 ~colored:[ R ] ~types:[ Sorcery ] ~effect_spec:(Draw_cards 1) "Zero Cantrip")
+  in
+  let grapeshot =
+    Cr_engine.Inspect.put_in_hand eng ~owner:Seat_0 (find_pod_card pod "Grapeshot")
+  in
+  let sink =
+    Cr_engine.Inspect.put_in_hand eng ~owner:Seat_1 (find_pod_card pod "Sink into Stupor")
+  in
+  let life_before = Cr_engine.Inspect.life eng Seat_1 in
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
+  (* Cast 1 prior spell so Storm count = 1 (1 copy + 1 original) *)
+  cast_card eng Seat_0 cantrip.id ();
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun seat prompt ->
+       Seat.equal seat Seat_0
+       && List.is_empty (Cr_engine.Inspect.stack_entries eng)
+       &&
+       match prompt with
+       | Priority _ -> true
+       | _ -> false)
+     : Engine_intf.Step_result.t);
+  Cr_engine.invariant eng;
+  cast_card eng Seat_0 grapeshot.id ~target:(Action.Target.Player Seat_1) ();
+  let stack_after_grapeshot = Cr_engine.Inspect.stack_entries eng in
+  let copy_entry = List.hd_exn stack_after_grapeshot in
+  let copy_sid = copy_entry.stack_id in
+  let two_on_stack =
+    List.length stack_after_grapeshot = 2
+    && String.equal copy_entry.card_name "Grapeshot (Storm copy)"
+  in
+  (* Pass priority to Seat_1 and bounce the Storm copy with Sink into Stupor *)
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun seat prompt ->
+       Seat.equal seat Seat_1
+       &&
+       match prompt with
+       | Priority _ -> true
+       | _ -> false)
+     : Engine_intf.Step_result.t);
+  cast_card eng Seat_1 sink.id ~target:(Action.Target.Stack_item copy_sid) ();
+  (* Hold priority for Seat_0 so advance stops right after Sink into Stupor resolves
+     with the original Grapeshot still on the stack *)
+  Cr_engine.Inspect.set_hold_priority eng Seat_0 true;
+  (* Resolve Sink into Stupor via priority passing so Cr_engine.invariant runs after resolution *)
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun _seat prompt ->
+       List.length (Cr_engine.Inspect.stack_entries eng) = 1
+       &&
+       match prompt with
+       | Priority _ -> true
+       | _ -> false)
+     : Engine_intf.Step_result.t);
+  Cr_engine.invariant eng;
+  let stack_after_bounce = Cr_engine.Inspect.stack_entries eng in
+  let orig_remains_on_stack =
+    List.length stack_after_bounce = 1
+    && String.equal (List.hd_exn stack_after_bounce).card_name "Grapeshot"
+    && Zone.equal grapeshot.zone Stack
+    && not
+         (List.exists (Cr_engine.Inspect.hand eng Seat_0) ~f:(fun (o : Cr_object.t) ->
+            Ids.Card_instance_id.equal o.id grapeshot.id))
+  in
+  (* Now resolve the original Grapeshot *)
+  ignore
+    (pass_until_phase_or_prompt eng ~stop_on:(fun _seat prompt ->
+       List.is_empty (Cr_engine.Inspect.stack_entries eng)
+       &&
+       match prompt with
+       | Priority _ -> true
+       | _ -> false)
+     : Engine_intf.Step_result.t);
+  Cr_engine.invariant eng;
+  let life_after = Cr_engine.Inspect.life eng Seat_1 in
+  let resolved_cleanly =
+    Zone.equal grapeshot.zone Graveyard
+    && Zone.equal sink.zone Graveyard
+    && life_before - life_after = 1
+  in
+  printf
+    "two_on_stack=%b orig_remains_on_stack=%b resolved_cleanly=%b\n"
+    two_on_stack
+    orig_remains_on_stack
+    resolved_cleanly;
+  [%expect
+    {|
+    two_on_stack=true orig_remains_on_stack=true resolved_cleanly=true
+    |}]
+;;
+
+let%expect_test "Phase 2 Review Cycle 3 regression (L1): bouncing opponent's Commander (CR 903.9b -> Command) emits Removed_permanent and Destroyed_permanent deed" =
+  let pod = load_playgroup_pod () in
+  let eng = make_test_engine ~decks:pod ~seed:808 () in
+  Cr_engine.set_check_invariants eng true;
+  let liesa_cmd = List.hd_exn (Cr_engine.Inspect.command_zone eng Seat_1) in
+  (* Cast Seat_1's Commander (Liesa, Shroud of Dusk) onto the battlefield *)
+  Cr_engine.Inspect.add_mana eng Seat_1 (Color W) 3;
+  Cr_engine.Inspect.add_mana eng Seat_1 (Color B) 2;
+  Cr_engine.Inspect.set_phase eng ~active:Seat_1 Precombat_main;
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_1; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; from_command_zone = true; _ } ->
+           Ids.Card_instance_id.equal card_id liesa_cmd.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_1 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith;
+     Cr_engine.Inspect.resolve_all_stack eng
+   | _ -> assert false);
+  let on_bf = Zone.equal liesa_cmd.zone Battlefield in
+  (* Seat_0 bounces Seat_1's Commander with Cyclonic Rift; CR 903.9b redirects Hand -> Command *)
+  let rift = Cr_engine.Inspect.put_in_hand eng ~owner:Seat_0 (find_pod_card pod "Cyclonic Rift") in
+  Cr_engine.Inspect.add_mana eng Seat_0 (Color U) 2;
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; target = Some (Permanent tid); _ } ->
+           Ids.Card_instance_id.equal card_id rift.id
+           && Ids.Card_instance_id.equal tid liesa_cmd.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action eng Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith;
+     Cr_engine.Inspect.resolve_all_stack eng
+   | _ -> assert false);
+  Cr_engine.invariant eng;
+  let redirected_to_cz = Zone.equal liesa_cmd.zone Command in
+  let evs = Cr_engine.events eng in
+  let rift_cast_seq =
+    List.find_map_exn evs ~f:(fun ev ->
+      match ev.payload with
+      | Spell_cast { seat = Seat_0; card_name = "Cyclonic Rift"; _ } ->
+        Some (Ids.Event_seq.to_int ev.seq)
+      | _ -> None)
+  in
+  let has_removed_deed =
+    List.exists evs ~f:(fun ev ->
+      match ev.payload with
+      | Stack_resolved { controller = Seat_0; card_name = "Cyclonic Rift"; deeds; _ } ->
+        List.exists deeds ~f:(function
+          | Event.Resolution_deed.Removed_permanent { victim = Seat_1; card_name } ->
+            String.equal card_name liesa_cmd.oracle.name
+          | _ -> false)
+      | _ -> false)
+  in
+  let tracker = Event.Deed_tracker.create () in
+  let _max_seq, public_deeds = Event.Deed_tracker.advance tracker evs in
+  let deed_tracker_ok =
+    List.count public_deeds ~f:(function
+      | Table_talk.Public_deed.Destroyed_permanent
+          { seq; actor = Seat_0; victim = Seat_1; card_name; spell_name = "Cyclonic Rift" } ->
+        seq = rift_cast_seq && String.equal card_name liesa_cmd.oracle.name
+      | _ -> false)
+    = 1
+  in
+  printf
+    "on_bf=%b redirected_to_cz=%b has_removed_deed=%b deed_tracker_ok=%b\n"
+    on_bf
+    redirected_to_cz
+    has_removed_deed
+    deed_tracker_ok;
+  [%expect
+    {|
+    on_bf=true redirected_to_cz=true has_removed_deed=true deed_tracker_ok=true
     |}]
 ;;

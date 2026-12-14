@@ -33,6 +33,14 @@ let sample_presets () : Bot_decks.Preset.t list =
     })
 ;;
 
+let deterministic_seed_generator ?(start = 2026) () =
+  let next = ref start in
+  fun () ->
+    let s = !next in
+    incr next;
+    s
+;;
+
 type test_client =
   { send : Protocol.Client_msg.t -> unit
   ; reader : Protocol.Server_msg.t Async.Pipe.Reader.t
@@ -40,6 +48,8 @@ type test_client =
   ; catalog : Card_ref.t Int.Table.t
   ; mutable latest_view : View.t option
   ; mutable latest_rules : Protocol.Rules_state_view.t option
+  ; mutable rules_synced : bool
+  ; mutable last_ack_seq : int option
   ; mutable rules_updates : int
   ; mutable latest_bots : Protocol.Bot_seat_info.t list
   ; mutable log : Visible_log_entry.t list
@@ -77,6 +87,8 @@ let connect_client (mgr : Room.Manager.t) : test_client =
   ; catalog = Int.Table.create ()
   ; latest_view = None
   ; latest_rules = None
+  ; rules_synced = true
+  ; last_ack_seq = None
   ; rules_updates = 0
   ; latest_bots = []
   ; log = []
@@ -86,18 +98,36 @@ let connect_client (mgr : Room.Manager.t) : test_client =
   }
 ;;
 
+let ack_reached (c : test_client) (seq : int) =
+  match c.last_ack_seq with
+  | Some s -> s >= seq
+  | None -> false
+;;
+
 let apply_server_msg (c : test_client) (msg : Protocol.Server_msg.t) =
   match msg with
   | Protocol.Server_msg.Welcome { viewer; token; _ } -> c.welcome <- Some (viewer, token)
   | Protocol.Server_msg.View
-      { catalog_reset; card_catalog; log_reset; view; log; _ } ->
+      { ack_seq; catalog_reset; card_catalog; log_reset; view; log; _ } ->
     if catalog_reset then Hashtbl.clear c.catalog;
     List.iter card_catalog ~f:(fun (e : Card_catalog_entry.t) ->
       Hashtbl.set c.catalog ~key:e.card_id ~data:e.card);
     if log_reset then c.log <- log else c.log <- c.log @ log;
-    c.latest_view <- Some view
+    c.latest_view <- Some view;
+    Option.iter ack_seq ~f:(fun s ->
+      c.last_ack_seq
+      <- Some
+           (match c.last_ack_seq with
+            | None -> s
+            | Some prev -> Int.max prev s));
+    (match c.latest_rules with
+     | Some rs
+       when Protocol.Rules_mode.equal rs.mode Protocol.Rules_mode.Rules_enforced ->
+       c.rules_synced <- false
+     | _ -> ())
   | Protocol.Server_msg.Rules_state rs ->
     c.latest_rules <- Some rs;
+    c.rules_synced <- true;
     c.rules_updates <- c.rules_updates + 1
   | Protocol.Server_msg.Bots { bots; _ } -> c.latest_bots <- bots
   | Protocol.Server_msg.Error { seq; message } -> c.errors <- c.errors @ [ seq, message ]
@@ -107,17 +137,19 @@ let apply_server_msg (c : test_client) (msg : Protocol.Server_msg.t) =
   | Protocol.Server_msg.Pong _ -> ()
 ;;
 
-let wait_until ?(timeout_sec = 5.0) ?(label = "") (c : test_client) ~f =
+let wait_until ?(timeout_sec = 5.0) ?(label = "") ?(require_synced = true) (c : test_client) ~f =
   let open Async in
   let rec loop () =
-    if f c
+    if ((not require_synced) || c.rules_synced) && f c
     then return ()
     else (
       match%bind Clock_ns.with_timeout (Time_ns.Span.of_sec timeout_sec) (Pipe.read c.reader) with
       | `Timeout ->
         failwithf
-          "Timed out waiting for expected server state (%s) [errors=%s]"
+          "Timed out waiting for expected server state (%s) [rules_synced=%b last_ack=%s errors=%s]"
           label
+          c.rules_synced
+          (Sexp.to_string ([%sexp_of: int option] c.last_ack_seq))
           (Sexp.to_string ([%sexp_of: (int option * string) list] c.errors))
           ()
       | `Result `Eof -> failwith "Server closed connection unexpectedly"
@@ -168,6 +200,7 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
         ~scryfall
         ~bot_think_delay:Time_ns.Span.zero
         ~presets
+        ~seed_generator:(deterministic_seed_generator ())
         ()
     in
     let human = connect_client mgr in
@@ -342,26 +375,16 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
         printf "chat_allowed=true\n";
         (* 5. Play a land on the first turn where Alice has a land in hand *)
         let next_seq = ref 10 in
-        let send_action action =
+        let alloc_seq () =
           let s = !next_seq in
           incr next_seq;
-          human.send (Protocol.Client_msg.Rules_action { seq = s; action })
+          s
         in
-        let wait_for_next_human_prompt ~after_version =
-          wait_until human ~f:(fun c ->
-            match c.latest_rules, c.latest_view with
-            | Some rs, Some _ ->
-              (match rs.phase with
-               | Protocol.Rules_game_phase.Finished _ -> true
-               | Active ->
-                 [%equal: int option] rs.awaiting_seat (Some human_seat)
-                 && Option.is_some rs.pending_prompt
-                 && (List.length c.log > after_version
-                     || not (Option.equal Protocol.Rules_state_view.equal (Some rs) None))
-               | Lobby -> false)
-            | _ -> false)
+        let send_action action =
+          let s = alloc_seq () in
+          human.send (Protocol.Client_msg.Rules_action { seq = s; action });
+          s
         in
-        ignore wait_for_next_human_prompt;
         (* Helper: advance until human has a Play_land choice (usually Turn 1 Main1 right now!) *)
         let rec ensure_land_choice attempts =
           let rs = Option.value_exn human.latest_rules in
@@ -371,37 +394,47 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
             if attempts <= 0
             then failwith "Expected a Play_land choice within first few turns"
             else (
-              let prev_turn = (Option.value_exn human.latest_view).turn_number in
-              let prev_step = (Option.value_exn human.latest_view).step in
-              (match rs.pending_prompt with
-               | Some (Protocol.Rules_prompt.Priority _) ->
-                 send_action (Protocol.Rules_action.Pass { standing_yield = None })
-               | Some (Declare_attackers _) ->
-                 send_action (Protocol.Rules_action.Declare_attackers { assignments = [] })
-               | Some (Declare_blockers _) ->
-                 send_action (Protocol.Rules_action.Declare_blockers { assignments = [] })
-               | Some (Choose_options { min_choices; _ }) ->
-                 send_action
-                   (Protocol.Rules_action.Choose_option_indices
-                      { indices = List.init min_choices ~f:Fn.id })
-               | None -> ());
+              let sent_seq =
+                match rs.pending_prompt with
+                | Some (Protocol.Rules_prompt.Priority _) ->
+                  Some (send_action (Protocol.Rules_action.Pass { standing_yield = None }))
+                | Some (Declare_attackers _) ->
+                  Some
+                    (send_action
+                       (Protocol.Rules_action.Declare_attackers { assignments = [] }))
+                | Some (Declare_blockers _) ->
+                  Some
+                    (send_action
+                       (Protocol.Rules_action.Declare_blockers { assignments = [] }))
+                | Some (Choose_options { min_choices; _ }) ->
+                  Some
+                    (send_action
+                       (Protocol.Rules_action.Choose_option_indices
+                          { indices = List.init min_choices ~f:Fn.id }))
+                | None -> None
+              in
               let%bind () =
-                wait_until human ~f:(fun c ->
-                  match c.latest_rules, c.latest_view with
-                  | Some rs', Some v' ->
+                wait_until ~label:"ensure_land_choice" human ~f:(fun c ->
+                  Option.value_map sent_seq ~default:true ~f:(ack_reached c)
+                  &&
+                  match c.latest_rules with
+                  | Some rs' ->
                     [%equal: int option] rs'.awaiting_seat (Some human_seat)
                     && Option.is_some rs'.pending_prompt
-                    && (v'.turn_number <> prev_turn || not (Step.equal v'.step prev_step))
-                  | _ -> false)
+                  | None -> false)
               in
               ensure_land_choice (attempts - 1))
         in
         let%bind land_choice_idx, land_card_id, _land_name = ensure_land_choice 12 in
         (* Hold priority so Alice stays in the same Main phase even if she has no 1-drop spells *)
+        let hold_on_seq = alloc_seq () in
         human.send
-          (Protocol.Client_msg.Set_rules_hold_priority { seq = 100; hold_priority = true });
+          (Protocol.Client_msg.Set_rules_hold_priority
+             { seq = hold_on_seq; hold_priority = true });
         let%bind () =
-          wait_until human ~f:(fun c ->
+          wait_until ~label:"hold_priority_on" human ~f:(fun c ->
+            ack_reached c hold_on_seq
+            &&
             match c.latest_rules with
             | Some rs -> rs.my_hold_priority
             | None -> false)
@@ -417,11 +450,12 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
           let me = List.find_exn view_before_land.players ~f:(fun p -> p.seat = human_seat) in
           List.length me.battlefield
         in
-        let rules_gen_before = human.rules_updates in
-        send_action (Protocol.Rules_action.Choose_legal_index { index = land_choice_idx });
+        let land_seq =
+          send_action (Protocol.Rules_action.Choose_legal_index { index = land_choice_idx })
+        in
         let%bind () =
-          wait_until human ~f:(fun c ->
-            c.rules_updates > rules_gen_before
+          wait_until ~label:"land_entered_bf" human ~f:(fun c ->
+            ack_reached c land_seq
             &&
             match c.latest_view, c.latest_rules with
             | Some v, Some rs ->
@@ -450,9 +484,14 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
           land_in_bottom_lane
           (not (has_play_land_choice rs_after_land));
         (* Turn hold_priority back off so normal auto-passing resumes *)
-        human.send (Protocol.Client_msg.Set_rules_hold_priority { seq = 101; hold_priority = false });
+        let hold_off_seq = alloc_seq () in
+        human.send
+          (Protocol.Client_msg.Set_rules_hold_priority
+             { seq = hold_off_seq; hold_priority = false });
         let%bind () =
-          wait_until human ~f:(fun c ->
+          wait_until ~label:"hold_priority_off" human ~f:(fun c ->
+            ack_reached c hold_off_seq
+            &&
             match c.latest_rules with
             | Some rs -> not rs.my_hold_priority
             | None -> false)
@@ -460,32 +499,67 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
         (* 7. Test Set_rules_standing_yield (Some Until_my_turn): immediately passes & advances through bots *)
         let turn_before_yield = (Option.value_exn human.latest_view).turn_number in
         let seen_yield_active = ref false in
+        let yield_seq = alloc_seq () in
         human.send
           (Protocol.Client_msg.Set_rules_standing_yield
-             { seq = 102
+             { seq = yield_seq
              ; standing_yield = Some Protocol.Rules_standing_yield.Until_my_turn
              });
-        let%bind () =
-          wait_until human ~f:(fun c ->
-            (match c.latest_rules with
-             | Some rs ->
-               if [%equal: Protocol.Rules_standing_yield.t option]
-                    rs.my_standing_yield
-                    (Some Protocol.Rules_standing_yield.Until_my_turn)
-               then seen_yield_active := true
-             | None -> ());
-            match c.latest_rules, c.latest_view with
-            | Some rs, Some v ->
-              (match rs.phase with
-               | Protocol.Rules_game_phase.Finished _ -> true
-               | Active ->
-                 v.turn_number > turn_before_yield
-                 && v.active_player = human_seat
-                 && [%equal: int option] rs.awaiting_seat (Some human_seat)
-                 && Option.is_some rs.pending_prompt
-               | Lobby -> false)
-            | _ -> false)
+        let rec wait_yield_to_next_turn ~required_seq attempts =
+          let%bind () =
+            wait_until ~label:"standing_yield" human ~f:(fun c ->
+              (match c.latest_rules with
+               | Some rs ->
+                 if [%equal: Protocol.Rules_standing_yield.t option]
+                      rs.my_standing_yield
+                      (Some Protocol.Rules_standing_yield.Until_my_turn)
+                 then seen_yield_active := true
+               | None -> ());
+              ack_reached c required_seq
+              &&
+              match c.latest_rules, c.latest_view with
+              | Some rs, Some v ->
+                (match rs.phase with
+                 | Protocol.Rules_game_phase.Finished _ -> true
+                 | Active ->
+                   [%equal: int option] rs.awaiting_seat (Some human_seat)
+                   && Option.is_some rs.pending_prompt
+                   && ((v.turn_number > turn_before_yield && v.active_player = human_seat)
+                       || not
+                            (match rs.pending_prompt with
+                             | Some (Protocol.Rules_prompt.Priority _) -> true
+                             | _ -> false))
+                 | Lobby -> false)
+              | _ -> false)
+          in
+          let rs = Option.value_exn human.latest_rules in
+          let v = Option.value_exn human.latest_view in
+          match rs.phase with
+          | Protocol.Rules_game_phase.Finished _ | Lobby -> return ()
+          | Active ->
+            if v.turn_number > turn_before_yield && v.active_player = human_seat
+            then return ()
+            else if attempts <= 0
+            then failwith "Exceeded intermediate prompt limit during standing yield"
+            else (
+              let next_required_seq =
+                match rs.pending_prompt with
+                | Some (Declare_attackers _) ->
+                  send_action (Protocol.Rules_action.Declare_attackers { assignments = [] })
+                | Some (Declare_blockers _) ->
+                  send_action (Protocol.Rules_action.Declare_blockers { assignments = [] })
+                | Some (Choose_options { min_choices; _ }) ->
+                  send_action
+                    (Protocol.Rules_action.Choose_option_indices
+                       { indices = List.init min_choices ~f:Fn.id })
+                | Some (Priority _) | None ->
+                  send_action
+                    (Protocol.Rules_action.Pass
+                       { standing_yield = Some Protocol.Rules_standing_yield.Until_my_turn })
+              in
+              wait_yield_to_next_turn ~required_seq:next_required_seq (attempts - 1))
         in
+        let%bind () = wait_yield_to_next_turn ~required_seq:yield_seq 12 in
         printf
           "standing_yield_observed=%b advanced_to_next_human_turn=%b yield_cleared_on_turn=%b\n"
           !seen_yield_active
@@ -503,41 +577,45 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
             if v.turn_number >= target_turn
             then return ()
             else (
-              let prev_turn = v.turn_number in
-              let prev_step = v.step in
-              let prev_log_len = List.length human.log in
-              (match rs.pending_prompt with
-               | Some (Protocol.Rules_prompt.Priority _) ->
-                 (match find_play_land_choice rs with
-                  | Some (idx, _, _) ->
-                    send_action (Protocol.Rules_action.Choose_legal_index { index = idx })
-                  | None ->
-                    send_action
-                      (Protocol.Rules_action.Pass
-                         { standing_yield = Some Protocol.Rules_standing_yield.Until_my_turn }))
-               | Some (Declare_attackers _) ->
-                 send_action (Protocol.Rules_action.Declare_attackers { assignments = [] })
-               | Some (Declare_blockers _) ->
-                 send_action (Protocol.Rules_action.Declare_blockers { assignments = [] })
-               | Some (Choose_options { min_choices; _ }) ->
-                 send_action
-                   (Protocol.Rules_action.Choose_option_indices
-                      { indices = List.init min_choices ~f:Fn.id })
-               | None -> ());
+              let sent_seq =
+                match rs.pending_prompt with
+                | Some (Protocol.Rules_prompt.Priority _) ->
+                  (match find_play_land_choice rs with
+                   | Some (idx, _, _) ->
+                     Some (send_action (Protocol.Rules_action.Choose_legal_index { index = idx }))
+                   | None ->
+                     Some
+                       (send_action
+                          (Protocol.Rules_action.Pass
+                             { standing_yield = Some Protocol.Rules_standing_yield.Until_my_turn })))
+                | Some (Declare_attackers _) ->
+                  Some
+                    (send_action
+                       (Protocol.Rules_action.Declare_attackers { assignments = [] }))
+                | Some (Declare_blockers _) ->
+                  Some
+                    (send_action
+                       (Protocol.Rules_action.Declare_blockers { assignments = [] }))
+                | Some (Choose_options { min_choices; _ }) ->
+                  Some
+                    (send_action
+                       (Protocol.Rules_action.Choose_option_indices
+                          { indices = List.init min_choices ~f:Fn.id }))
+                | None -> None
+              in
               let%bind () =
-                wait_until human ~f:(fun c ->
-                  match c.latest_rules, c.latest_view with
-                  | Some rs', Some v' ->
+                wait_until ~label:"play_until_turn" human ~f:(fun c ->
+                  Option.value_map sent_seq ~default:true ~f:(ack_reached c)
+                  &&
+                  match c.latest_rules with
+                  | Some rs' ->
                     (match rs'.phase with
                      | Protocol.Rules_game_phase.Finished _ -> true
                      | Active ->
                        [%equal: int option] rs'.awaiting_seat (Some human_seat)
                        && Option.is_some rs'.pending_prompt
-                       && (v'.turn_number <> prev_turn
-                           || (not (Step.equal v'.step prev_step))
-                           || List.length c.log > prev_log_len)
                      | Lobby -> false)
-                  | _ -> false)
+                  | None -> false)
               in
               play_until_turn ())
         in
@@ -626,6 +704,7 @@ let%expect_test "Rules-Enforced Add_bot + Start_rules_game with deterministic se
         ~scryfall
         ~bot_think_delay:Time_ns.Span.zero
         ~presets
+        ~seed_generator:(deterministic_seed_generator ())
         ()
     in
     let human = connect_client mgr in
@@ -756,6 +835,7 @@ let%expect_test "Rules-Enforced hidden-info catalog firewall and lobby Import_de
         ~scryfall
         ~bot_think_delay:Time_ns.Span.zero
         ~presets
+        ~seed_generator:(deterministic_seed_generator ())
         ()
     in
     let human = connect_client mgr in
@@ -887,6 +967,7 @@ let%expect_test "Review Cycle 1 regressions: Init_rules_mode safety, 4-seat cap 
         ~scryfall
         ~bot_think_delay:Time_ns.Span.zero
         ~presets
+        ~seed_generator:(deterministic_seed_generator ())
         ()
     in
     Monitor.protect
@@ -1046,6 +1127,8 @@ let%expect_test "Review Cycle 1 regressions: Init_rules_mode safety, 4-seat cap 
             (Protocol.Client_msg.Set_rules_hold_priority { seq = 6; hold_priority = true });
           let%bind () =
             wait_until ~label:"p0_hp" p0 ~f:(fun c ->
+              ack_reached c 6
+              &&
               match c.latest_rules with
               | Some rs -> rs.my_hold_priority
               | None -> false)
@@ -1087,6 +1170,7 @@ let%expect_test "Review Cycle 2 regressions: Rules->Manual->Rules clears former 
         ~scryfall
         ~bot_think_delay:Time_ns.Span.zero
         ~presets
+        ~seed_generator:(deterministic_seed_generator ())
         ()
     in
     Monitor.protect
@@ -1226,6 +1310,7 @@ let%expect_test "Variable player counts (2-player and 3-player Rules-Enforced ro
         ~scryfall
         ~bot_think_delay:Time_ns.Span.zero
         ~presets
+        ~seed_generator:(deterministic_seed_generator ())
         ()
     in
     Monitor.protect
@@ -1380,6 +1465,7 @@ let%expect_test "Start_rules_game with 2 of 4 seats (no bot fill), Set_max_seats
         ~scryfall
         ~bot_think_delay:Time_ns.Span.zero
         ~presets
+        ~seed_generator:(deterministic_seed_generator ())
         ()
     in
     let%bind shrink_blocked, spec_blocked, active_blocked, direct_2p_players =
@@ -1516,6 +1602,7 @@ let%expect_test "Start_rules_game with 2 of 4 seats (no bot fill), Set_max_seats
         ~scryfall
         ~bot_think_delay:Time_ns.Span.zero
         ~presets
+        ~seed_generator:(deterministic_seed_generator ())
         ()
     in
     let%bind persisted_max_seats =
@@ -1557,5 +1644,298 @@ let%expect_test "Start_rules_game with 2 of 4 seats (no bot fill), Set_max_seats
   [%expect
     {|
     shrink_blocked=true spec_blocked=true active_blocked=true direct_2p_players=2 persisted_max=3
+    |}]
+;;
+
+let%expect_test "Rules_session export_replay_journal: multi-turn human + bot game with hold_priority, standing_yield, and rejected action verifies bit-identically" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let prepared_of_pod (deck : Quadrille_rules.Deck.t) : Rules_deck.prepared_deck =
+      { deck
+      ; card_art = String.Map.empty
+      ; commander_name = deck.commander.name
+      ; deck_name = deck.name
+      }
+    in
+    let personas =
+      [| Protocol.Bot_persona.Politician
+       ; Protocol.Bot_persona.Archenemy
+       ; Protocol.Bot_persona.Timmy
+       ; Protocol.Bot_persona.Control
+      |]
+    in
+    let seats =
+      List.mapi Quadrille_rules.Sample_decks.default_pod ~f:(fun idx (_ps, deck) ->
+        let bot =
+          if idx = 0
+          then None
+          else
+            Some
+              { Rules_session.Bot_spec.persona = personas.(idx)
+              ; engine = Protocol.Bot_engine.Heuristic
+              ; sparky_config = Bot_seat.Sparky_config.default ()
+              }
+        in
+        { Rules_session.Seat_setup.seat = idx
+        ; name = if idx = 0 then "Human" else sprintf "Bot_%d" idx
+        ; deck = prepared_of_pod deck
+        ; bot
+        })
+    in
+    let%bind session =
+      Rules_session.create
+        ~room_code:"replay-vtt-test"
+        ~seed:2027
+        ~max_turns:20
+        ~bot_think_delay:Time_ns.Span.zero
+        ~seats
+        ~on_update:(fun ~new_logs:_ -> ())
+        ~on_bots_changed:(fun () -> ())
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let get_state () =
+      Rules_session.project_rules_state
+        ~viewer:(Viewer.Seat 0)
+        ~seats_readiness:[]
+        session
+    in
+    let get_turn () =
+      let catalog = View.Card_catalog.create () in
+      let view, _ =
+        Rules_session.project_view_interned ~catalog ~viewer:(Viewer.Seat 0) session
+      in
+      view.turn_number
+    in
+    let%bind () = Rules_session.advance_until_human_or_done session in
+    (* Toggle hold_priority on while at prompt *)
+    Rules_session.set_hold_priority session ~seat:0 true |> Result.ok_or_failwith;
+    (* Submit one intentionally invalid action to ensure rejected actions replay cleanly *)
+    let illegal_rejected =
+      Rules_session.apply_human_action
+        session
+        ~seat:0
+        (Protocol.Rules_action.Choose_legal_index { index = 999 })
+      |> Result.is_error
+    in
+    (* Play a land or pass on Turn 1 *)
+    let play_one_human_decision () =
+      let rs = get_state () in
+      let action =
+        match rs.pending_prompt with
+        | Some (Protocol.Rules_prompt.Priority { choices }) ->
+          (match
+             List.find_map choices ~f:(fun ch ->
+               match ch.kind with
+               | Protocol.Rules_legal_choice.Play_land _ -> Some ch.index
+               | _ -> None)
+           with
+           | Some idx -> Protocol.Rules_action.Choose_legal_index { index = idx }
+           | None -> Protocol.Rules_action.Pass { standing_yield = None })
+        | Some (Declare_attackers _) ->
+          Protocol.Rules_action.Declare_attackers { assignments = [] }
+        | Some (Declare_blockers _) ->
+          Protocol.Rules_action.Declare_blockers { assignments = [] }
+        | Some (Choose_options { min_choices; _ }) ->
+          Protocol.Rules_action.Choose_option_indices
+            { indices = List.init min_choices ~f:Fn.id }
+        | None -> Protocol.Rules_action.Pass { standing_yield = None }
+      in
+      Rules_session.apply_human_action session ~seat:0 action |> Result.ok_or_failwith
+    in
+    play_one_human_decision ();
+    let%bind () = Rules_session.advance_until_human_or_done session in
+    (* Turn hold_priority back off and set standing_yield = Some Until_my_turn *)
+    Rules_session.set_hold_priority session ~seat:0 false |> Result.ok_or_failwith;
+    Rules_session.set_standing_yield
+      session
+      ~seat:0
+      (Some Protocol.Rules_standing_yield.Until_my_turn)
+    |> Result.ok_or_failwith;
+    let%bind () = Rules_session.advance_until_human_or_done session in
+    (* Verify mid-game snapshot #1 *)
+    let journal_mid = Rules_session.export_replay_journal session in
+    let mid_ok =
+      match Rules_session.verify_replay_journal ~check_invariants:true journal_mid with
+      | Ok _ -> true
+      | Error err -> failwithf "Mid-game replay verify failed: %s" err ()
+    in
+    (* Advance several more turns with human + bot interaction and toggle yield again *)
+    let rec play_turns remaining =
+      if remaining <= 0
+         || not
+              (Protocol.Rules_game_phase.equal
+                 (Rules_session.phase session)
+                 Protocol.Rules_game_phase.Active)
+      then return ()
+      else (
+        play_one_human_decision ();
+        let%bind () = Rules_session.advance_until_human_or_done session in
+        play_turns (remaining - 1))
+    in
+    let%bind () = play_turns 8 in
+    let final_turn = get_turn () in
+    let journal_later = Rules_session.export_replay_journal session in
+    let later_ok =
+      match Rules_session.verify_replay_journal ~check_invariants:true journal_later with
+      | Ok _ -> true
+      | Error err -> failwithf "Later replay verify failed: %s" err ()
+    in
+    Rules_session.close session;
+    printf
+      "illegal_rejected=%b mid_verified=%b later_verified=%b advanced_turns=%b\n"
+      illegal_rejected
+      mid_ok
+      later_ok
+      (final_turn >= 2);
+    return ());
+  [%expect
+    {|
+    illegal_rejected=true mid_verified=true later_verified=true advanced_turns=true
+    |}]
+;;
+
+let%expect_test "Rules_session H1: between-prompt and out-of-turn rejected human actions preserve replay verification" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let prepared_of_pod (deck : Quadrille_rules.Deck.t) : Rules_deck.prepared_deck =
+      { deck
+      ; card_art = String.Map.empty
+      ; commander_name = deck.commander.name
+      ; deck_name = deck.name
+      }
+    in
+    let personas =
+      [| Protocol.Bot_persona.Politician
+       ; Protocol.Bot_persona.Archenemy
+       ; Protocol.Bot_persona.Timmy
+       ; Protocol.Bot_persona.Control
+      |]
+    in
+    let seats =
+      List.mapi Quadrille_rules.Sample_decks.default_pod ~f:(fun idx (_ps, deck) ->
+        let bot =
+          if idx = 0
+          then None
+          else
+            Some
+              { Rules_session.Bot_spec.persona = personas.(idx)
+              ; engine = Protocol.Bot_engine.Heuristic
+              ; sparky_config = Bot_seat.Sparky_config.default ()
+              }
+        in
+        { Rules_session.Seat_setup.seat = idx
+        ; name = if idx = 0 then "Human" else sprintf "Bot_%d" idx
+        ; deck = prepared_of_pod deck
+        ; bot
+        })
+    in
+    let%bind session =
+      Rules_session.create
+        ~room_code:"replay-h1-test"
+        ~seed:31415
+        ~max_turns:12
+        ~bot_think_delay:Time_ns.Span.zero
+        ~seats
+        ~on_update:(fun ~new_logs:_ -> ())
+        ~on_bots_changed:(fun () -> ())
+        ()
+      >>| Result.ok_or_failwith
+    in
+    (* 1. Between-prompt action before initial advance (pending_prompt = None) *)
+    let pre_advance_err =
+      Rules_session.apply_human_action
+        session
+        ~seat:0
+        (Protocol.Rules_action.Pass { standing_yield = None })
+    in
+    let pre_advance_blocked =
+      match pre_advance_err with
+      | Error msg -> String.equal msg "No pending decision expected"
+      | Ok () -> false
+    in
+    let%bind () = Rules_session.advance_until_human_or_done session in
+    (* Pause bots 1..3 so advancing stops with a bot seat holding the prompt *)
+    List.iter [ 1; 2; 3 ] ~f:(fun b ->
+      Rules_session.pause_bot session b |> Result.ok_or_failwith);
+    (* Human passes priority until next turn; immediately submit a second pipelined action while pending_prompt = None *)
+    Rules_session.apply_human_action
+      session
+      ~seat:0
+      (Protocol.Rules_action.Pass
+         { standing_yield = Some Protocol.Rules_standing_yield.Until_my_turn })
+    |> Result.ok_or_failwith;
+    let pipelined_between_prompt_blocked =
+      match
+        Rules_session.apply_human_action
+          session
+          ~seat:0
+          (Protocol.Rules_action.Pass { standing_yield = None })
+      with
+      | Error msg -> String.equal msg "No pending decision expected"
+      | Ok () -> false
+    in
+    (* Advance to paused bot seat (responding to any Turn 1 cleanup discard prompt for Seat 0) *)
+    let rec advance_to_bot attempts =
+      let%bind () = Rules_session.advance_until_human_or_done session in
+      let rs =
+        Rules_session.project_rules_state ~viewer:(Viewer.Seat 0) ~seats_readiness:[] session
+      in
+      match rs.awaiting_seat with
+      | Some s when s <> 0 -> return true
+      | Some 0 when attempts > 0 ->
+        let action =
+          match rs.pending_prompt with
+          | Some (Protocol.Rules_prompt.Choose_options { min_choices; _ }) ->
+            Protocol.Rules_action.Choose_option_indices
+              { indices = List.init min_choices ~f:Fn.id }
+          | Some (Declare_attackers _) ->
+            Protocol.Rules_action.Declare_attackers { assignments = [] }
+          | Some (Declare_blockers _) ->
+            Protocol.Rules_action.Declare_blockers { assignments = [] }
+          | Some (Priority _) | None ->
+            Protocol.Rules_action.Pass
+              { standing_yield = Some Protocol.Rules_standing_yield.Until_my_turn }
+        in
+        Rules_session.apply_human_action session ~seat:0 action |> Result.ok_or_failwith;
+        advance_to_bot (attempts - 1)
+      | _ -> return false
+    in
+    let%bind bot_holds_prompt = advance_to_bot 5 in
+    (* 2. Out-of-turn human action while bot seat holds pending_prompt *)
+    let out_of_turn_rejected =
+      match
+        Rules_session.apply_human_action
+          session
+          ~seat:0
+          (Protocol.Rules_action.Pass { standing_yield = None })
+      with
+      | Error msg -> String.is_substring msg ~substring:"Out-of-turn"
+      | Ok () -> false
+    in
+    (* Resume bots and continue to next human prompt *)
+    List.iter [ 1; 2; 3 ] ~f:(fun b ->
+      Rules_session.resume_bot session b |> Result.ok_or_failwith);
+    let%bind () = Rules_session.advance_until_human_or_done session in
+    let journal = Rules_session.export_replay_journal session in
+    let replay_ok =
+      match Rules_session.verify_replay_journal ~check_invariants:true journal with
+      | Ok _ -> true
+      | Error err -> failwithf "H1 replay verify failed: %s" err ()
+    in
+    Rules_session.close session;
+    printf
+      "pre_advance_blocked=%b pipelined_blocked=%b bot_holds_prompt=%b out_of_turn_rejected=%b replay_ok=%b\n"
+      pre_advance_blocked
+      pipelined_between_prompt_blocked
+      bot_holds_prompt
+      out_of_turn_rejected
+      replay_ok;
+    return ());
+  [%expect
+    {|
+    pre_advance_blocked=true pipelined_blocked=true bot_holds_prompt=true out_of_turn_rejected=true replay_ok=true
     |}]
 ;;

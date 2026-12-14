@@ -32,6 +32,8 @@ type t =
   }
 [@@deriving sexp, compare, equal, yojson]
 
+include Invariant.S with type t := t
+
 (** Create a game state with 2 to 6 seats. *)
 val create : seed:int -> player_names:string list -> t Or_error.t
 

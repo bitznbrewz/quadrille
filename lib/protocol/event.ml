@@ -30,6 +30,58 @@ module Decision_source = struct
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
+module Life_change_cause = struct
+  type t =
+    | Combat_damage of
+        { attacker : Seat.t
+        ; trample : bool
+        }
+    | Noncombat_damage of
+        { actor : Seat.t
+        ; source_name : string
+        ; stack_id : Ids.Stack_item_id.t option
+        }
+    | Effect_life_loss of
+        { actor : Seat.t
+        ; source_name : string
+        ; stack_id : Ids.Stack_item_id.t option
+        }
+    | Life_payment
+    | Life_gain
+    | Unattributed
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+end
+
+module Destroy_cause = struct
+  type t =
+    | Effect of
+        { actor : Seat.t
+        ; source_name : string
+        ; stack_id : Ids.Stack_item_id.t option
+        }
+    | Lethal_noncombat_damage of
+        { actor : Seat.t
+        ; source_name : string
+        ; stack_id : Ids.Stack_item_id.t option
+        }
+    | Combat_or_sba
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+end
+
+module Resolution_deed = struct
+  type t =
+    | Damaged_player of
+        { victim : Seat.t
+        ; amount : int
+        }
+    | Damaged_each_opponent of { amount : int }
+    | Removed_permanent of
+        { victim : Seat.t
+        ; card_name : string
+        }
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+end
+
 module Payload = struct
   type t =
     | Game_started of
@@ -81,6 +133,7 @@ module Payload = struct
         ; card_name : string
         ; controller : Seat.t
         ; effect_summary : string
+        ; deeds : Resolution_deed.t list [@sexp.default []] [@yojson.default []]
         }
     | Stack_countered of
         { stack_id : Ids.Stack_item_id.t
@@ -104,12 +157,18 @@ module Payload = struct
         ; old_life : int
         ; new_life : int
         ; reason : string
+        ; cause : Life_change_cause.t
+            [@sexp.default Life_change_cause.Unattributed]
+            [@yojson.default Life_change_cause.Unattributed]
         }
     | Permanent_destroyed of
         { card_id : Ids.Card_instance_id.t
         ; card_name : string
         ; owner : Seat.t
         ; returned_to_command_zone : bool
+        ; cause : Destroy_cause.t
+            [@sexp.default Destroy_cause.Combat_or_sba]
+            [@yojson.default Destroy_cause.Combat_or_sba]
         }
     | Auto_pass_compressed of
         { seat : Seat.t
@@ -226,7 +285,7 @@ let to_transcript_line ~reveal_private t =
            (List.length blocks))
   | Combat_damage_dealt { summary; _ } ->
     Some (sprintf "%s Combat: %s" prefix summary)
-  | Life_changed { seat; old_life; new_life; reason } ->
+  | Life_changed { seat; old_life; new_life; reason; cause = _ } ->
     Some
       (sprintf
          "%s %s life %d -> %d (%s)"
@@ -317,12 +376,9 @@ let to_transcript_line ~reveal_private t =
 
 (** Incremental structured-deed extractor over [Event.t list].
 
-    Engine string contracts depended on (verified by expect test in [test/pod]):
-    - [Life_changed.reason] prefixes for combat damage: ["combat ("] and ["trample ("]
-    - [Stack_resolved.effect_summary]:
-      - ["Destroyed "] or ["destroyed "] for destroy/board-wipe attribution
-      - ["Dealt <N> damage to <Seat_K | creature_name>"] for direct damage / burn-kill SBA
-      - ["Entered battlefield and dealt <N> to each opponent"] for ETB table burn *)
+    Relies exclusively on typed provenance fields ([Life_change_cause.t],
+    [Destroy_cause.t], [Resolution_deed.t], and [Stack_countered]) with zero
+    human-prose string parsing. *)
 module Deed_tracker = struct
   type event = t
 
@@ -330,25 +386,25 @@ module Deed_tracker = struct
     { mutable processed_count : int
     ; mutable max_seq : int
     ; mutable active_seats : Seat.t list
-    ; mutable current_attacker : Seat.t option
-    ; mutable in_combat_damage : bool
     ; stack_casters : (Seat.t * int) Ids.Stack_item_id.Table.t
     ; counter_casts_by_target : (Seat.t * int) list Ids.Stack_item_id.Table.t
-    ; mutable pending_pre_resolve_destroys : (int * Seat.t * string) list
-    ; mutable last_burn_resolve : (Seat.t * string * int * int) option
     }
 
   let create () =
     { processed_count = 0
     ; max_seq = 0
     ; active_seats = Seat.all
-    ; current_attacker = None
-    ; in_combat_damage = false
     ; stack_casters = Ids.Stack_item_id.Table.create ()
     ; counter_casts_by_target = Ids.Stack_item_id.Table.create ()
-    ; pending_pre_resolve_destroys = []
-    ; last_burn_resolve = None
     }
+  ;;
+
+  let deed_seq_for_stack t ~fallback_seq = function
+    | None -> fallback_seq
+    | Some stack_id ->
+      (match Hashtbl.find t.stack_casters stack_id with
+       | Some (_caster, cast_seq) -> cast_seq
+       | None -> fallback_seq)
   ;;
 
   let process_event t ~emit (ev : event) =
@@ -358,134 +414,93 @@ module Deed_tracker = struct
     | Game_started { decks; _ } ->
       let seats = List.map decks ~f:fst in
       if not (List.is_empty seats) then t.active_seats <- seats
-    | Turn_started _ ->
-      t.current_attacker <- None;
-      t.in_combat_damage <- false;
-      t.pending_pre_resolve_destroys <- [];
-      t.last_burn_resolve <- None
-    | Phase_changed { phase; _ } ->
-      t.pending_pre_resolve_destroys <- [];
-      t.last_burn_resolve <- None;
-      t.in_combat_damage <- Phase.equal phase Combat_damage;
-      if not t.in_combat_damage
-      then (
-        match phase with
-        | Declare_attackers | Declare_blockers -> ()
-        | _ -> t.current_attacker <- None)
-    | Combat_declared { attacker_seat; _ } ->
-      t.current_attacker <- Some attacker_seat;
-      t.pending_pre_resolve_destroys <- [];
-      t.last_burn_resolve <- None
-    | Life_changed { seat = victim; old_life; new_life; reason } ->
-      if new_life < old_life
-         && (String.is_prefix reason ~prefix:"combat ("
-             || String.is_prefix reason ~prefix:"trample (")
-      then (
-        match t.current_attacker with
-        | Some attacker when not (Seat.equal attacker victim) ->
-          emit
-            seq
-            (Table_talk.Public_deed.Combat_damage
-               { seq; attacker; victim; amount = old_life - new_life })
-        | _ -> ())
-    | Combat_damage_dealt _ ->
-      t.current_attacker <- None;
-      t.in_combat_damage <- false;
-      t.pending_pre_resolve_destroys <- [];
-      t.last_burn_resolve <- None
     | Spell_cast { seat; stack_id; target; _ } ->
       Hashtbl.set t.stack_casters ~key:stack_id ~data:(seat, seq);
       (match target with
        | Some (Action.Target.Stack_item target_id) ->
          Hashtbl.add_multi t.counter_casts_by_target ~key:target_id ~data:(seat, seq)
-       | _ -> ());
-      t.pending_pre_resolve_destroys <- [];
-      t.last_burn_resolve <- None
+       | _ -> ())
     | Stack_countered { stack_id; card_name; countered_by } ->
-      t.pending_pre_resolve_destroys <- [];
-      t.last_burn_resolve <- None;
       (match Hashtbl.find t.stack_casters stack_id with
        | Some (victim, _victim_cast_seq) when not (Seat.equal countered_by victim) ->
-         let counter_cast_seq =
-           Hashtbl.find_multi t.counter_casts_by_target stack_id
-           |> List.find_map ~f:(fun (caster, cast_seq) ->
-             if Seat.equal caster countered_by then Some cast_seq else None)
+         let rec pop_matching acc = function
+           | [] -> None, List.rev acc
+           | (caster, cast_seq) :: rest when Seat.equal caster countered_by ->
+             Some cast_seq, List.rev_append acc rest
+           | entry :: rest -> pop_matching (entry :: acc) rest
          in
-         Hashtbl.remove t.counter_casts_by_target stack_id;
+         let counter_cast_seq, remaining =
+           pop_matching [] (Hashtbl.find_multi t.counter_casts_by_target stack_id)
+         in
+         if List.is_empty remaining
+         then Hashtbl.remove t.counter_casts_by_target stack_id
+         else Hashtbl.set t.counter_casts_by_target ~key:stack_id ~data:remaining;
          let deed_seq = Option.value counter_cast_seq ~default:seq in
          emit
            seq
            (Table_talk.Public_deed.Countered_spell
               { seq = deed_seq; actor = countered_by; victim; card_name })
        | _ -> ())
-    | Permanent_destroyed { owner; card_name; _ } ->
-      (match t.last_burn_resolve with
-       | Some (actor, spell_name, burn_resolve_seq, burn_cast_seq)
-         when seq - burn_resolve_seq <= 5 ->
-         if not (Seat.equal actor owner)
-         then
+    | Life_changed { seat = victim; old_life; new_life; cause; _ } ->
+      if new_life < old_life
+      then (
+        let amount = old_life - new_life in
+        match cause with
+        | Combat_damage { attacker; _ } ->
+          if not (Seat.equal attacker victim)
+          then
+            emit
+              seq
+              (Table_talk.Public_deed.Combat_damage { seq; attacker; victim; amount })
+        | Noncombat_damage { actor; source_name; stack_id }
+        | Effect_life_loss { actor; source_name; stack_id } ->
+          if not (Seat.equal actor victim)
+          then (
+            let deed_seq = deed_seq_for_stack t ~fallback_seq:seq stack_id in
+            emit
+              seq
+              (Table_talk.Public_deed.Spell_damage
+                 { seq = deed_seq; actor; victim; amount; spell_name = source_name }))
+        | Life_payment | Life_gain | Unattributed -> ())
+    | Permanent_destroyed { owner = victim; card_name; cause; _ } ->
+      (match cause with
+       | Effect { actor; source_name; stack_id }
+       | Lethal_noncombat_damage { actor; source_name; stack_id } ->
+         if not (Seat.equal actor victim)
+         then (
+           let deed_seq = deed_seq_for_stack t ~fallback_seq:seq stack_id in
            emit
              seq
              (Table_talk.Public_deed.Destroyed_permanent
-                { seq = burn_cast_seq; actor; victim = owner; card_name; spell_name })
-       | _ ->
-         if not t.in_combat_damage
-         then
-           t.pending_pre_resolve_destroys
-           <- (seq, owner, card_name) :: t.pending_pre_resolve_destroys)
-    | Stack_resolved { stack_id; controller = actor; card_name = spell_name; effect_summary } ->
-      t.last_burn_resolve <- None;
-      let deed_seq =
-        match Hashtbl.find t.stack_casters stack_id with
-        | Some (_caster, cast_seq) -> cast_seq
-        | None -> seq
-      in
-      if String.is_substring effect_summary ~substring:"Destroyed "
-         || String.is_substring effect_summary ~substring:"destroyed "
-      then
-        List.iter (List.rev t.pending_pre_resolve_destroys) ~f:(fun (dseq, victim, card_name) ->
-          if seq - dseq <= 20 && not (Seat.equal actor victim)
+                { seq = deed_seq; actor; victim; card_name; spell_name = source_name }))
+       | Combat_or_sba -> ())
+    | Stack_resolved { stack_id; controller = actor; card_name = spell_name; deeds; _ } ->
+      let deed_seq = deed_seq_for_stack t ~fallback_seq:seq (Some stack_id) in
+      List.iter deeds ~f:(function
+        | Resolution_deed.Damaged_player { victim; amount } ->
+          if amount > 0 && not (Seat.equal actor victim)
+          then
+            emit
+              seq
+              (Table_talk.Public_deed.Spell_damage
+                 { seq = deed_seq; actor; victim; amount; spell_name })
+        | Damaged_each_opponent { amount } ->
+          if amount > 0
+          then
+            Seat.opponents actor
+            |> List.filter ~f:(fun s -> List.mem t.active_seats s ~equal:Seat.equal)
+            |> List.iter ~f:(fun victim ->
+              emit
+                seq
+                (Table_talk.Public_deed.Spell_damage
+                   { seq = deed_seq; actor; victim; amount; spell_name }))
+        | Removed_permanent { victim; card_name } ->
+          if not (Seat.equal actor victim)
           then
             emit
               seq
               (Table_talk.Public_deed.Destroyed_permanent
-                 { seq = deed_seq; actor; victim; card_name; spell_name }));
-      t.pending_pre_resolve_destroys <- [];
-      if String.is_prefix effect_summary ~prefix:"Dealt "
-      then (
-        let after = String.drop_prefix effect_summary 6 in
-        match String.substr_index after ~pattern:" damage to " with
-        | Some idx ->
-          let amt_s = String.prefix after idx |> String.strip in
-          let tgt_s = String.drop_prefix after (idx + 11) |> String.strip in
-          (match Int.of_string_opt amt_s, Seat.of_prefix tgt_s with
-           | Some amount, Some victim when not (Seat.equal actor victim) ->
-             emit
-               seq
-               (Table_talk.Public_deed.Spell_damage
-                  { seq = deed_seq; actor; victim; amount; spell_name })
-           | Some _, None -> t.last_burn_resolve <- Some (actor, spell_name, seq, deed_seq)
-           | _ -> ())
-        | None -> ())
-      else if String.is_prefix effect_summary ~prefix:"Entered battlefield and dealt "
-      then (
-        let after = String.drop_prefix effect_summary 30 in
-        match String.substr_index after ~pattern:" to each opponent" with
-        | Some idx ->
-          let amt_s = String.prefix after idx |> String.strip in
-          (match Int.of_string_opt amt_s with
-           | Some amount ->
-             let active_opps =
-               Seat.opponents actor
-               |> List.filter ~f:(fun s -> List.mem t.active_seats s ~equal:Seat.equal)
-             in
-             List.iter active_opps ~f:(fun victim ->
-               emit
-                 seq
-                 (Table_talk.Public_deed.Spell_damage
-                    { seq = deed_seq; actor; victim; amount; spell_name }))
-           | None -> ())
-        | None -> ())
+                 { seq = deed_seq; actor; victim; card_name; spell_name }))
     | _ -> ()
   ;;
 

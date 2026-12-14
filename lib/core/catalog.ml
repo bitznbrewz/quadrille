@@ -126,68 +126,102 @@ module Entry = struct
     }
   ;;
 
-  let name_matches ~target t = Card_metadata.names_match target t.name
-
-  let is_land t =
-    List.mem t.card_types Card_metadata.Card_type.Land ~equal:Card_metadata.Card_type.equal
+  let front_face_name_portable name =
+    let s = String.strip name in
+    match String.substr_index s ~pattern:"//" with
+    | None -> s
+    | Some idx -> String.strip (String.prefix s idx)
   ;;
+
+  let names_match_portable a b =
+    let a = String.strip a in
+    let b = String.strip b in
+    if String.is_empty a || String.is_empty b
+    then false
+    else
+      String.Caseless.equal a b
+      || String.Caseless.equal
+           (front_face_name_portable a)
+           (front_face_name_portable b)
+  ;;
+
+  let name_matches ~target t = names_match_portable target t.name
+
+  let rec has_card_type (target : Card_metadata.Card_type.t) (xs : Card_metadata.Card_type.t list) =
+    match xs with
+    | [] -> false
+    | ct :: tl ->
+      (match ct, target with
+       | Land, Land
+       | Creature, Creature
+       | Artifact, Artifact
+       | Enchantment, Enchantment
+       | Instant, Instant
+       | Sorcery, Sorcery
+       | Planeswalker, Planeswalker
+       | Battle, Battle
+       | Kindred, Kindred -> true
+       | _ -> has_card_type target tl)
+  ;;
+
+  let rec has_supertype (target : Card_metadata.Supertype.t) (xs : Card_metadata.Supertype.t list) =
+    match xs with
+    | [] -> false
+    | st :: tl ->
+      (match st, target with
+       | Basic, Basic
+       | Legendary, Legendary
+       | Snow, Snow
+       | World, World
+       | Ongoing, Ongoing -> true
+       | _ -> has_supertype target tl)
+  ;;
+
+  let is_land t = has_card_type Card_metadata.Card_type.Land t.card_types
 
   let is_basic_land t =
-    is_land t
-    && List.mem
-         t.supertypes
-         Card_metadata.Supertype.Basic
-         ~equal:Card_metadata.Supertype.equal
+    is_land t && has_supertype Card_metadata.Supertype.Basic t.supertypes
   ;;
 
-  let is_legendary t =
-    List.mem
-      t.supertypes
-      Card_metadata.Supertype.Legendary
-      ~equal:Card_metadata.Supertype.equal
-  ;;
-
-  let is_creature t =
-    List.mem
-      t.card_types
-      Card_metadata.Card_type.Creature
-      ~equal:Card_metadata.Card_type.equal
-  ;;
-
-  let is_artifact t =
-    List.mem
-      t.card_types
-      Card_metadata.Card_type.Artifact
-      ~equal:Card_metadata.Card_type.equal
-  ;;
-
-  let is_enchantment t =
-    List.mem
-      t.card_types
-      Card_metadata.Card_type.Enchantment
-      ~equal:Card_metadata.Card_type.equal
-  ;;
-
-  let is_instant t =
-    List.mem
-      t.card_types
-      Card_metadata.Card_type.Instant
-      ~equal:Card_metadata.Card_type.equal
-  ;;
-
-  let is_sorcery t =
-    List.mem
-      t.card_types
-      Card_metadata.Card_type.Sorcery
-      ~equal:Card_metadata.Card_type.equal
-  ;;
+  let is_legendary t = has_supertype Card_metadata.Supertype.Legendary t.supertypes
+  let is_creature t = has_card_type Card_metadata.Card_type.Creature t.card_types
+  let is_artifact t = has_card_type Card_metadata.Card_type.Artifact t.card_types
+  let is_enchantment t = has_card_type Card_metadata.Card_type.Enchantment t.card_types
+  let is_instant t = has_card_type Card_metadata.Card_type.Instant t.card_types
+  let is_sorcery t = has_card_type Card_metadata.Card_type.Sorcery t.card_types
 
   let is_permanent t =
-    List.exists t.card_types ~f:Card_metadata.Card_type.is_permanent
+    let rec loop = function
+      | [] -> false
+      | (Card_metadata.Card_type.Land
+        | Creature
+        | Artifact
+        | Enchantment
+        | Planeswalker
+        | Battle)
+        :: _ -> true
+      | (Instant | Sorcery | Kindred) :: tl -> loop tl
+    in
+    loop t.card_types
   ;;
 
-  let enters_tapped t = List.mem t.abilities Ability.Enters_tapped ~equal:Ability.equal
-  let has_haste t = List.mem t.abilities Ability.Haste ~equal:Ability.equal
+  let enters_tapped t =
+    let rec loop = function
+      | [] -> false
+      | Ability.Enters_tapped :: _ -> true
+      | _ :: tl -> loop tl
+    in
+    loop t.abilities
+  ;;
+
+  let has_haste t =
+    let rec loop = function
+      | [] -> false
+      | Ability.Haste :: _ -> true
+      | _ :: tl -> loop tl
+    in
+    loop t.abilities
+  ;;
 
   let mana_productions t =
     List.filter_map t.abilities ~f:(function
@@ -195,8 +229,24 @@ module Entry = struct
       | _ -> None)
   ;;
 
-  let is_mana_producer t = not (List.is_empty (mana_productions t))
-  let max_mana_produced t = List.sum (module Int) (mana_productions t) ~f:snd
+  let is_mana_producer t =
+    let rec loop = function
+      | [] -> false
+      | Ability.Mana_producer _ :: _ -> true
+      | _ :: tl -> loop tl
+    in
+    loop t.abilities
+  ;;
+
+  let max_mana_produced t =
+    let rec loop acc = function
+      | [] -> acc
+      | Ability.Mana_producer { amount; _ } :: tl -> loop (acc + amount) tl
+      | _ :: tl -> loop acc tl
+    in
+    loop 0 t.abilities
+  ;;
+
   let is_mana_rock t = is_artifact t && (not (is_land t)) && is_mana_producer t
   let is_mana_dork t = is_creature t && (not (is_land t)) && is_mana_producer t
 
@@ -230,15 +280,21 @@ module Entry = struct
   let is_instant_interaction t = is_instant t && is_interaction t
 
   let extra_land_drops t =
-    List.sum (module Int) t.abilities ~f:(function
-      | Ability.Extra_land_drop n -> n
-      | _ -> 0)
+    let rec loop acc = function
+      | [] -> acc
+      | Ability.Extra_land_drop n :: tl -> loop (acc + n) tl
+      | _ :: tl -> loop acc tl
+    in
+    loop 0 t.abilities
   ;;
 
   let landfall_draws t =
-    List.sum (module Int) t.abilities ~f:(function
-      | Ability.Landfall_draw n -> n
-      | _ -> 0)
+    let rec loop acc = function
+      | [] -> acc
+      | Ability.Landfall_draw n :: tl -> loop (acc + n) tl
+      | _ :: tl -> loop acc tl
+    in
+    loop 0 t.abilities
   ;;
 
   let colors t = Mana.Cost.colors t.mana_cost
@@ -529,7 +585,9 @@ let copy t =
 
 let merge ~base ~overlay =
   let merged = copy base in
-  Hashtbl.iter overlay.by_exact ~f:(add merged);
+  Hashtbl.data overlay.by_exact
+  |> List.sort ~compare:(fun a b -> String.Caseless.compare a.Entry.name b.Entry.name)
+  |> List.iter ~f:(add merged);
   merged
 ;;
 
@@ -771,3 +829,65 @@ let audit_pod catalog (pod : Decklist.Pod.t) : Pod_audit_report.t =
       dedup (List.map seats ~f:(fun (_, r) -> r.lands_without_mana))
   }
 ;;
+
+module Snapshot = struct
+  type catalog = t
+
+  type t =
+    { by_exact : (string * Entry.t) iarray
+    ; by_front : (string * Entry.t) iarray
+    }
+
+  let build_sorted_iarray (tbl : Entry.t String.Caseless.Table.t) =
+    Hashtbl.to_alist tbl
+    |> List.map ~f:(fun (k, v) -> String.lowercase k, v)
+    |> List.sort ~compare:(fun (a, _) (b, _) -> String.compare a b)
+    |> Iarray.of_list
+  ;;
+
+  let of_catalog (cat : catalog) : t =
+    { by_exact = build_sorted_iarray cat.by_exact
+    ; by_front = build_sorted_iarray cat.by_front
+    }
+  ;;
+
+  let size t = Iarray.length t.by_exact
+
+  let bsearch_entry (arr : (string * Entry.t) iarray) (needle : string) : Entry.t option =
+    let rec go lo hi =
+      if lo > hi
+      then None
+      else (
+        let mid = lo + ((hi - lo) / 2) in
+        let k, v = Iarray.get arr mid in
+        let c = String.compare needle k in
+        if c = 0 then Some v else if c < 0 then go lo (mid - 1) else go (mid + 1) hi)
+    in
+    go 0 (Iarray.length arr - 1)
+  ;;
+
+  let front_face_lower s =
+    match String.substr_index s ~pattern:"//" with
+    | None -> s
+    | Some idx -> String.strip (String.prefix s idx)
+  ;;
+
+  let find t name =
+    let key = String.lowercase (String.strip name) in
+    match bsearch_entry t.by_exact key with
+    | Some _ as hit -> hit
+    | None ->
+      let front = front_face_lower key in
+      (match bsearch_entry t.by_exact front with
+       | Some _ as hit -> hit
+       | None -> bsearch_entry t.by_front front)
+  ;;
+
+  let mem t name = Option.is_some (find t name)
+
+  let all_entries t =
+    Iarray.to_list t.by_exact
+    |> List.map ~f:snd
+    |> List.sort ~compare:(fun a b -> String.Caseless.compare a.Entry.name b.Entry.name)
+  ;;
+end

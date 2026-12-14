@@ -13,7 +13,7 @@ type action =
   | Pass
 [@@deriving sexp, compare, equal]
 
-module type STRATEGY = sig
+module type STRATEGY = sig @@ portable
   val name : string
   val description : string
 
@@ -58,32 +58,95 @@ let is_goldfish_proactive (c : Card.t) =
   else if Card.is_ramp c || Card.is_card_draw c || Card.is_tutor c then true
   else not (Card.is_interaction c)
 
-let colors_on_battlefield state pid =
-  List.fold (Game_state.player_permanents state pid) ~init:Mana.Color.Set.empty
-    ~f:(fun acc (perm : Game_state.Permanent.t) ->
-      List.fold (Card.mana_productions perm.card) ~init:acc ~f:(fun acc (prod, _) ->
-          match prod with
-          | Mana.Production.Fixed c -> Set.add acc c
-          | Choice cs -> List.fold cs ~init:acc ~f:Set.add
-          | Any_color -> List.fold Mana.Color.all ~init:acc ~f:Set.add
-          | Colorless -> acc))
+let color_bit = function
+  | Mana.Color.White -> 1 lsl 0
+  | Blue -> 1 lsl 1
+  | Black -> 1 lsl 2
+  | Red -> 1 lsl 3
+  | Green -> 1 lsl 4
 
-let land_colors (c : Card.t) =
-  List.concat_map (Card.mana_productions c) ~f:(fun (prod, _) ->
-      match prod with
-      | Mana.Production.Fixed col -> [ col ]
-      | Choice cs -> cs
-      | Any_color -> Mana.Color.all
-      | Colorless -> [])
-
-let needed_colors_in_hand state pid =
-  let p = Game_state.player state pid in
-  let existing = colors_on_battlefield state pid in
-  let from_hand =
-    List.filter p.hand ~f:(Fn.non Card.is_land) |> List.concat_map ~f:Card.colors
+let card_cost_color_mask (c : Card.t) =
+  let cost = c.mana_cost in
+  let m =
+    (if cost.white > 0 then 1 lsl 0 else 0)
+    lor (if cost.blue > 0 then 1 lsl 1 else 0)
+    lor (if cost.black > 0 then 1 lsl 2 else 0)
+    lor (if cost.red > 0 then 1 lsl 3 else 0)
+    lor (if cost.green > 0 then 1 lsl 4 else 0)
   in
-  let from_cmd = List.concat_map p.command_zone ~f:Card.colors in
-  List.filter (from_hand @ from_cmd) ~f:(fun c -> not (Set.mem existing c))
+  let rec add_special acc = function
+    | [] -> acc
+    | Mana.Special_pip.Hybrid (a, b) :: tl
+    | Hybrid_phyrexian (a, b) :: tl ->
+        add_special (acc lor color_bit a lor color_bit b) tl
+    | (Two_brid c | Colorless_hybrid c | Phyrexian c) :: tl ->
+        add_special (acc lor color_bit c) tl
+  in
+  add_special m cost.special_pips
+
+let colors_on_battlefield_mask state pid =
+  let rec add_abilities acc = function
+    | [] -> acc
+    | Card.Ability.Mana_producer { produces; _ } :: tl ->
+        let acc =
+          match produces with
+          | Mana.Production.Fixed c -> acc lor color_bit c
+          | Choice cs ->
+              List.fold cs ~init:acc ~f:(fun a c -> a lor color_bit c)
+          | Any_color -> acc lor 0b11111
+          | Colorless -> acc
+        in
+        add_abilities acc tl
+    | _ :: tl -> add_abilities acc tl
+  in
+  let rec loop acc = function
+    | [] -> acc
+    | (perm : Game_state.Permanent.t) :: tl ->
+        if Game_state.Player_id.equal perm.controller pid then
+          loop (add_abilities acc perm.card.abilities) tl
+        else loop acc tl
+  in
+  loop 0 state.Game_state.battlefield
+
+let needed_colors_mask state pid =
+  let p = Game_state.player state pid in
+  let existing = colors_on_battlefield_mask state pid in
+  let hand_mask =
+    List.fold p.hand ~init:0 ~f:(fun acc c ->
+        if Card.is_land c then acc else acc lor card_cost_color_mask c)
+  in
+  let cmd_mask =
+    List.fold p.command_zone ~init:0 ~f:(fun acc c ->
+        acc lor card_cost_color_mask c)
+  in
+  (hand_mask lor cmd_mask) land lnot existing
+
+let count_land_color_hits ~mask (c : Card.t) =
+  let rec count_list acc = function
+    | [] -> acc
+    | col :: tl ->
+        count_list (if mask land color_bit col <> 0 then acc + 1 else acc) tl
+  in
+  let rec loop acc = function
+    | [] -> acc
+    | Card.Ability.Mana_producer { produces; _ } :: tl ->
+        let delta =
+          match produces with
+          | Mana.Production.Fixed col ->
+              if mask land color_bit col <> 0 then 1 else 0
+          | Choice cs -> count_list 0 cs
+          | Any_color ->
+              (if mask land (1 lsl 0) <> 0 then 1 else 0)
+              + (if mask land (1 lsl 1) <> 0 then 1 else 0)
+              + (if mask land (1 lsl 2) <> 0 then 1 else 0)
+              + (if mask land (1 lsl 3) <> 0 then 1 else 0)
+              + (if mask land (1 lsl 4) <> 0 then 1 else 0)
+          | Colorless -> 0
+        in
+        loop (acc + delta) tl
+    | _ :: tl -> loop acc tl
+  in
+  loop 0 c.abilities
 
 let has_playable_spell_with_pool state pid pool =
   let p = Game_state.player state pid in
@@ -93,61 +156,68 @@ let has_playable_spell_with_pool state pid pool =
         && is_goldfish_proactive c
         && Mana.Pool.can_pay pool c.mana_cost)
   in
-  let cmd_ok =
+  if hand_ok then true
+  else
     List.exists p.command_zone ~f:(fun (c : Card.t) ->
         let cost = Card.effective_cost_with_tax ~commander_tax:p.commander_tax c in
         Mana.Pool.can_pay pool cost)
-  in
-  hand_ok || cmd_ok
 
-let pick_best_land ?(prefer_colors = []) state =
+let pick_best_land ?(prefer_mask = 0) state =
   let pid = state.Game_state.active_player in
   let p = Game_state.player state pid in
-  let lands =
-    List.filter_mapi p.hand ~f:(fun i c -> Option.some_if (Card.is_land c) (i, c))
-  in
-  let missing = needed_colors_in_hand state pid in
-  let base_pool = Game_state.potential_mana_pool state pid in
-  let score_land (c : Card.t) =
-    let untapped = not (Card.enters_tapped c) in
-    let lcols = land_colors c in
-    let covers_missing =
-      List.count lcols ~f:(fun col -> List.mem missing col ~equal:Mana.Color.equal)
+  let has_any_land = List.exists p.hand ~f:Card.is_land in
+  if not has_any_land then None
+  else
+    let missing_mask = needed_colors_mask state pid in
+    let base_pool = Game_state.potential_mana_pool state pid in
+    let base_has_play = has_playable_spell_with_pool state pid base_pool in
+    let score_land (c : Card.t) =
+      let untapped = not (Card.enters_tapped c) in
+      let covers_missing =
+        if missing_mask = 0 then 0 else count_land_color_hits ~mask:missing_mask c
+      in
+      let covers_pref =
+        if prefer_mask = 0 then 0 else count_land_color_hits ~mask:prefer_mask c
+      in
+      let enables_play =
+        if (not untapped) || base_has_play then false
+        else
+          let hyp_pool =
+            List.fold c.abilities ~init:base_pool ~f:(fun pool -> function
+                | Card.Ability.Mana_producer { produces; amount } ->
+                    Mana.Pool.add ~amount produces pool
+                | _ -> pool)
+          in
+          has_playable_spell_with_pool state pid hyp_pool
+      in
+      let mana_amt = Card.max_mana_produced c in
+      let tapped_score =
+        if enables_play then 50
+        else if untapped then 10
+        else if not base_has_play then 18
+        else 0
+      in
+      tapped_score + (covers_missing * 8) + (covers_pref * 5) + (mana_amt * 4)
     in
-    let covers_pref =
-      List.count lcols ~f:(fun col -> List.mem prefer_colors col ~equal:Mana.Color.equal)
+    let rec scan idx best_idx best_score = function
+      | [] -> if best_idx < 0 then None else Some best_idx
+      | c :: tl ->
+          if Card.is_land c then
+            let sc = score_land c in
+            if best_idx < 0 || sc > best_score then scan (idx + 1) idx sc tl
+            else scan (idx + 1) best_idx best_score tl
+          else scan (idx + 1) best_idx best_score tl
     in
-    let enables_play =
-      if not untapped then false
-      else
-        let hyp_pool =
-          List.fold (Card.mana_productions c) ~init:base_pool
-            ~f:(fun pool (prod, amount) -> Mana.Pool.add ~amount prod pool)
-        in
-        has_playable_spell_with_pool state pid hyp_pool
-        && not (has_playable_spell_with_pool state pid base_pool)
-    in
-    let mana_amt = Card.max_mana_produced c in
-    let tapped_score =
-      if enables_play then 50
-      else if untapped then 10
-      else if not (has_playable_spell_with_pool state pid base_pool) then 18
-      else 0
-    in
-    tapped_score + (covers_missing * 8) + (covers_pref * 5) + (mana_amt * 4)
-  in
-  List.max_elt lands ~compare:(fun (_, a) (_, b) ->
-      Int.compare (score_land a) (score_land b))
-  |> Option.map ~f:fst
+    scan 0 (-1) 0 p.hand
 
 let choose_bottom_generic ~count ~hand ~score_keep =
   if count <= 0 then []
   else
-    let land_seen = ref 0 in
+    let local_ land_seen = ref 0 in
     List.mapi hand ~f:(fun i c ->
         let base_score = score_keep c in
         if Card.is_land c then (
-          Int.incr land_seen;
+          land_seen := !land_seen + 1;
           let adj = if !land_seen <= 3 then base_score else base_score - 80 in
           (i, adj))
         else (i, base_score))
@@ -181,28 +251,33 @@ module Greedy_curve : STRATEGY = struct
 
   let choose_cast state ~available_mana:_ ~playable_hand ~playable_command_zone =
     let p = Game_state.active_player_state state in
-    let hand_candidates =
-      List.filter_map playable_hand ~f:(fun (idx, c) ->
-          Option.some_if (is_goldfish_proactive c)
-            (let ramp_bonus =
-               if state.turn_number <= 3 && Card.is_ramp c then 4 else 0
-             in
-             let draw_bonus = if Card.is_card_draw c then 2 else 0 in
-             ((c.Card.cmc * 10) + ramp_bonus + draw_bonus, From_hand idx)))
-    in
-    let cmd_candidates =
-      List.map playable_command_zone ~f:(fun (idx, c) ->
-          let eff_cmc =
-            Mana.Cost.cmc (Card.effective_cost_with_tax ~commander_tax:p.commander_tax c)
+    let local_ best_score = ref Int.min_value in
+    let local_ best_kind = ref 0 in
+    let local_ best_idx = ref (-1) in
+    List.iter playable_hand ~f:(fun (idx, c) ->
+        if is_goldfish_proactive c then
+          let ramp_bonus =
+            if state.turn_number <= 3 && Card.is_ramp c then 4 else 0
           in
-          ((eff_cmc * 10) + 6, From_command_zone idx))
-    in
-    match
-      List.max_elt (hand_candidates @ cmd_candidates) ~compare:(fun (a, _) (b, _) ->
-          Int.compare a b)
-    with
-    | None -> Pass
-    | Some (_, target) -> Cast target
+          let draw_bonus = if Card.is_card_draw c then 2 else 0 in
+          let sc = (c.Card.cmc * 10) + ramp_bonus + draw_bonus in
+          if !best_kind = 0 || sc > !best_score then (
+            best_score := sc;
+            best_kind := 1;
+            best_idx := idx));
+    List.iter playable_command_zone ~f:(fun (idx, c) ->
+        let eff_cmc =
+          Mana.Cost.cmc (Card.effective_cost_with_tax ~commander_tax:p.commander_tax c)
+        in
+        let sc = (eff_cmc * 10) + 6 in
+        if !best_kind = 0 || sc > !best_score then (
+          best_score := sc;
+          best_kind := 2;
+          best_idx := idx));
+    match !best_kind with
+    | 1 -> Cast (From_hand !best_idx)
+    | 2 -> Cast (From_command_zone !best_idx)
+    | _ -> Pass
 end
 
 (* === Strategy 2: Ramp First === *)
@@ -236,38 +311,44 @@ module Ramp_first : STRATEGY = struct
 
   let choose_land_drop state =
     let p = Game_state.active_player_state state in
-    let ramp_colors =
-      List.filter p.hand ~f:Card.is_ramp |> List.concat_map ~f:Card.colors
+    let ramp_mask =
+      List.fold p.hand ~init:0 ~f:(fun acc c ->
+          if Card.is_ramp c then acc lor card_cost_color_mask c else acc)
     in
-    pick_best_land ~prefer_colors:ramp_colors state
+    pick_best_land ~prefer_mask:ramp_mask state
 
   let choose_cast state ~available_mana:_ ~playable_hand ~playable_command_zone =
     let p = Game_state.active_player_state state in
-    let score_hand_card (c : Card.t) =
-      if Card.is_ramp c then
-        300 - (c.cmc * 15) + (Card.max_mana_produced c * 10)
-      else if Card.is_tutor c then 210 - (c.cmc * 5)
-      else if Card.is_card_draw c then 190 + (c.cmc * 4)
-      else 100 + (c.cmc * 10)
-    in
-    let hand_candidates =
-      List.filter_map playable_hand ~f:(fun (idx, c) ->
-          Option.some_if (is_goldfish_proactive c) (score_hand_card c, From_hand idx))
-    in
-    let cmd_candidates =
-      List.map playable_command_zone ~f:(fun (idx, c) ->
-          let eff_cmc =
-            Mana.Cost.cmc (Card.effective_cost_with_tax ~commander_tax:p.commander_tax c)
+    let local_ best_score = ref Int.min_value in
+    let local_ best_kind = ref 0 in
+    let local_ best_idx = ref (-1) in
+    List.iter playable_hand ~f:(fun (idx, c) ->
+        if is_goldfish_proactive c then
+          let sc =
+            if Card.is_ramp c then
+              300 - (c.cmc * 15) + (Card.max_mana_produced c * 10)
+            else if Card.is_tutor c then 210 - (c.cmc * 5)
+            else if Card.is_card_draw c then 190 + (c.cmc * 4)
+            else 100 + (c.cmc * 10)
           in
-          let base = if Card.is_ramp c then 280 else 175 in
-          (base + (eff_cmc * 5), From_command_zone idx))
-    in
-    match
-      List.max_elt (hand_candidates @ cmd_candidates) ~compare:(fun (a, _) (b, _) ->
-          Int.compare a b)
-    with
-    | None -> Pass
-    | Some (_, target) -> Cast target
+          if !best_kind = 0 || sc > !best_score then (
+            best_score := sc;
+            best_kind := 1;
+            best_idx := idx));
+    List.iter playable_command_zone ~f:(fun (idx, c) ->
+        let eff_cmc =
+          Mana.Cost.cmc (Card.effective_cost_with_tax ~commander_tax:p.commander_tax c)
+        in
+        let base = if Card.is_ramp c then 280 else 175 in
+        let sc = base + (eff_cmc * 5) in
+        if !best_kind = 0 || sc > !best_score then (
+          best_score := sc;
+          best_kind := 2;
+          best_idx := idx));
+    match !best_kind with
+    | 1 -> Cast (From_hand !best_idx)
+    | 2 -> Cast (From_command_zone !best_idx)
+    | _ -> Pass
 end
 
 (* === Strategy 3: Hold Interaction === *)
@@ -303,15 +384,27 @@ module Hold_interaction : STRATEGY = struct
 
   let choose_land_drop state =
     let p = Game_state.active_player_state state in
-    let inter_colors =
-      List.filter p.hand ~f:Card.is_instant_interaction
-      |> List.concat_map ~f:Card.colors
+    let inter_mask =
+      List.fold p.hand ~init:0 ~f:(fun acc c ->
+          if Card.is_instant_interaction c then acc lor card_cost_color_mask c
+          else acc)
     in
-    pick_best_land ~prefer_colors:inter_colors state
+    pick_best_land ~prefer_mask:inter_mask state
 
   let cheapest_interaction_in_hand hand =
-    List.filter hand ~f:Card.is_instant_interaction
-    |> List.min_elt ~compare:(fun (a : Card.t) (b : Card.t) -> Int.compare a.cmc b.cmc)
+    let rec loop best = function
+      | [] -> best
+      | (c : Card.t) :: tl ->
+          if Card.is_instant_interaction c then
+            let next_best =
+              match best with
+              | None -> Some c
+              | Some (b : Card.t) -> if c.cmc < b.cmc then Some c else best
+            in
+            loop next_best tl
+          else loop best tl
+    in
+    loop None hand
 
   let can_cast_while_holding ~available_mana ~spell_cost ~reserve_cost =
     match Mana.Pool.pay available_mana spell_cost with
@@ -337,31 +430,34 @@ module Hold_interaction : STRATEGY = struct
             can_cast_while_holding ~available_mana ~spell_cost:cost
               ~reserve_cost:inter.mana_cost
     in
-    let allowed_hand =
-      List.filter_map playable_hand ~f:(fun (idx, c) ->
-          Option.some_if
-            (is_goldfish_proactive c && allowed c.Card.mana_cost c)
-            (let score =
-               if Card.is_card_draw c then 220 - (c.cmc * 5)
-               else if Card.is_ramp c then 200 - (c.cmc * 5)
-               else 120 + (c.cmc * 8)
-             in
-             (score, From_hand idx)))
-    in
-    let allowed_cmd =
-      List.filter_map playable_command_zone ~f:(fun (idx, c) ->
-          let cost =
-            Card.effective_cost_with_tax ~commander_tax:p.commander_tax c
+    let local_ best_score = ref Int.min_value in
+    let local_ best_kind = ref 0 in
+    let local_ best_idx = ref (-1) in
+    List.iter playable_hand ~f:(fun (idx, c) ->
+        if is_goldfish_proactive c && allowed c.Card.mana_cost c then
+          let sc =
+            if Card.is_card_draw c then 220 - (c.cmc * 5)
+            else if Card.is_ramp c then 200 - (c.cmc * 5)
+            else 120 + (c.cmc * 8)
           in
-          Option.some_if (allowed cost c)
-            (180 + (Mana.Cost.cmc cost * 6), From_command_zone idx))
-    in
-    match
-      List.max_elt (allowed_hand @ allowed_cmd) ~compare:(fun (a, _) (b, _) ->
-          Int.compare a b)
-    with
-    | Some (_, target) -> Cast target
-    | None -> (
+          if !best_kind = 0 || sc > !best_score then (
+            best_score := sc;
+            best_kind := 1;
+            best_idx := idx));
+    List.iter playable_command_zone ~f:(fun (idx, c) ->
+        let cost =
+          Card.effective_cost_with_tax ~commander_tax:p.commander_tax c
+        in
+        if allowed cost c then
+          let sc = 180 + (Mana.Cost.cmc cost * 6) in
+          if !best_kind = 0 || sc > !best_score then (
+            best_score := sc;
+            best_kind := 2;
+            best_idx := idx));
+    match !best_kind with
+    | 1 -> Cast (From_hand !best_idx)
+    | 2 -> Cast (From_command_zone !best_idx)
+    | _ -> (
         match reserved_opt with
         | Some inter -> Hold_mana inter.cmc
         | None -> Pass)

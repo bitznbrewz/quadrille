@@ -12,9 +12,9 @@ module Production : sig
     | Choice of Color.t list
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 
-  val normalize : t -> t
-  val colors : t -> Color.t list
-  val can_produce_color : t -> Color.t -> bool
+  val normalize : t -> t @@ portable
+  val colors : t -> Color.t list @@ portable
+  val can_produce_color : t -> Color.t -> bool @@ portable
   val to_string : t -> string
   val of_string_opt : string -> t option
 end
@@ -28,9 +28,9 @@ module Special_pip : sig
     | Hybrid_phyrexian of Color.t * Color.t
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 
-  val cmc : t -> int
-  val colors : t -> Color.t list
-  val is_phyrexian : t -> bool
+  val cmc : t -> int @@ portable
+  val colors : t -> Color.t list @@ portable
+  val is_phyrexian : t -> bool @@ portable
   val to_string : t -> string
 end
 
@@ -65,21 +65,21 @@ module Cost : sig
     -> unit
     -> t
 
-  val of_generic_and_colors : generic:int -> colored:Color.t list -> t
-  val add_generic : t -> int -> t
+  val of_generic_and_colors : generic:int -> colored:Color.t list -> t @@ portable
+  val add_generic : t -> int -> t @@ portable
 
   (** Base mana value (CMC) with [X = 0], per CR 202.3e. *)
-  val cmc : t -> int
+  val cmc : t -> int @@ portable
 
   (** Mana value with an explicit value of [X] (defaults to [0]). *)
-  val mana_value : ?x:int -> t -> int
+  val mana_value : ?x:int -> t -> int @@ portable
 
-  val has_x : t -> bool
-  val has_phyrexian : t -> bool
-  val phyrexian_count : t -> int
+  val has_x : t -> bool @@ portable
+  val has_phyrexian : t -> bool @@ portable
+  val phyrexian_count : t -> int @@ portable
 
   (** Distinct colors present in this cost in canonical WUBRG order. *)
-  val colors : t -> Color.t list
+  val colors : t -> Color.t list @@ portable
 
   val color_identity : t -> Color_identity.t
   val to_string : t -> string
@@ -120,15 +120,15 @@ module Pool : sig
   end
 
   val empty : t
-  val total : t -> int
-  val snow_count : t -> int
+  val total : t -> int @@ portable
+  val snow_count : t -> int @@ portable
 
   (** Add [amount] (default 1) units of mana to the pool. Set [~snow:true] for
       mana produced by a snow permanent (which can pay [{S}] as well as its
       regular color/colorless/generic requirements). *)
-  val add : ?amount:int -> ?snow:bool -> Production.t -> t -> t
+  val add : ?amount:int -> ?snow:bool -> Production.t -> t -> t @@ portable
 
-  val merge : t -> t -> t
+  val merge : t -> t -> t @@ portable
 
   (** Exact bipartite pip solver (min-cost max-flow over specific pips, then
       generic mana consumption), with a zero-allocation fast path for plain
@@ -149,7 +149,13 @@ module Pool : sig
       - [life_budget] defaults to [0] (mana-only); pass [~life_budget:n] to
         allow paying up to [n] life for Phyrexian pips.
       - [x] defaults to [0]. *)
-  val pay_detailed : ?x:int -> ?life_budget:int -> t -> Cost.t -> Payment_result.t option
+  val pay_detailed
+    :  ?x:int
+    -> ?life_budget:int
+    -> t
+    -> Cost.t
+    -> Payment_result.t option
+    @@ portable
 
   (** Unoptimized reference entry point that always executes the full min-cost
       max-flow solver (exposed for differential testing against the fast path). *)
@@ -159,16 +165,17 @@ module Pool : sig
     -> t
     -> Cost.t
     -> Payment_result.t option
+    @@ portable
 
   (** Convenience wrapper returning only the remaining mana pool. *)
-  val pay : ?x:int -> ?life_budget:int -> t -> Cost.t -> t option
+  val pay : ?x:int -> ?life_budget:int -> t -> Cost.t -> t option @@ portable
 
-  val can_pay : ?x:int -> ?life_budget:int -> t -> Cost.t -> bool
+  val can_pay : ?x:int -> ?life_budget:int -> t -> Cost.t -> bool @@ portable
 
   (** Return the largest non-negative [X] that can be paid for a cost containing
       [{X}] (or [Some 0] if the cost has no [{X}] and is payable), or [None] if
       unpayable even at [X = 0]. *)
-  val max_x : ?life_budget:int -> t -> Cost.t -> int option
+  val max_x : ?life_budget:int -> t -> Cost.t -> int option @@ portable
 
   val to_string : t -> string
 end

@@ -14,7 +14,7 @@ type StageStatusTag =
   | ['Needs_refinement']
   | ['Warning'];
 
-type EngineKindTag = ['Cr_engine'] | ['Core_engine'];
+type EngineKindTag = ['Cr_engine'];
 
 interface DslCoverage {
   total_cards: number;
@@ -275,7 +275,7 @@ export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = ({
   const [newDeckName, setNewDeckName] = useState('');
   const [newDeckText, setNewDeckText] = useState('');
   const [newTargetBracket, setNewTargetBracket] = useState<number>(3);
-  const [newEngine, setNewEngine] = useState<'cr' | 'core'>('cr');
+  const [newEngine, setNewEngine] = useState<'cr'>('cr');
   const [newLockedText, setNewLockedText] = useState('');
 
   // Stage run controls
@@ -472,7 +472,7 @@ export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = ({
   async function handleUpdateConfig(patch: {
     target_bracket?: number;
     locked_cards?: string[];
-    engine?: 'cr' | 'core';
+    engine?: 'cr';
   }) {
     if (!activeSession || busyLabel !== null) return;
     setErrorMsg(null);
@@ -497,7 +497,7 @@ export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = ({
     const labels: Record<number, string> = {
       0: 'Running Stage 0 static & bracket audit…',
       1: `Running Stage 1 goldfish Monte Carlo (${stage1Games} games)…`,
-      2: `Running Stage 2 Fourtop 4-player heuristic pod (${stage2Games} games on ${activeSession.engine[0] === 'Cr_engine' ? 'Cr_engine' : 'Core_engine'})…`,
+      2: `Running Stage 2 Fourtop 4-player heuristic pod (${stage2Games} games on Cr_engine)…`,
       3: `Running Stage 3 Fourtop 4-player ${stage3UseSparky ? `Sparky (${sparkyInfo.model})` : 'heuristic dry-run'} pod (${stage3Games} games)…`,
     };
     setBusyLabel(labels[stage]);
@@ -657,7 +657,7 @@ export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = ({
                     </span>
                   </div>
                   <div className="refine-session-meta">
-                    <span>v{s.current_version} · {s.engine[0] === 'Cr_engine' ? 'CR' : 'Core'}</span>
+                    <span>v{s.current_version} · CR</span>
                     <button
                       type="button"
                       className="refine-del-btn"
@@ -760,10 +760,9 @@ export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = ({
                     <label>Fourtop Pod Engine</label>
                     <select
                       value={newEngine}
-                      onChange={(e) => setNewEngine(e.target.value as 'cr' | 'core')}
+                      onChange={(e) => setNewEngine(e.target.value as 'cr')}
                     >
                       <option value="cr">Cr_engine (Full Comprehensive Rules)</option>
-                      <option value="core">Core_engine (Fast Lightweight Double)</option>
                     </select>
                   </div>
                 </div>
@@ -824,14 +823,13 @@ export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = ({
                       <label>
                         Engine:{' '}
                         <select
-                          value={activeSession.engine[0] === 'Cr_engine' ? 'cr' : 'core'}
+                          value="cr"
                           disabled={busyLabel !== null}
                           onChange={(e) =>
-                            void handleUpdateConfig({ engine: e.target.value as 'cr' | 'core' })
+                            void handleUpdateConfig({ engine: e.target.value as 'cr' })
                           }
                         >
                           <option value="cr">Cr_engine</option>
-                          <option value="core">Core_engine</option>
                         </select>
                       </label>
                     </div>

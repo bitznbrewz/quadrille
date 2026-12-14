@@ -560,15 +560,31 @@ let%expect_test "Rules_log.event_to_log_entry formats events cleanly and preserv
            ; card_name = "Playful Shove"
            ; controller = Seat_1
            ; effect_summary = "Dealt 1 damage to Seat_0 and drew a card"
+           ; deeds = []
            })
     ; mk
         9
         (Life_changed
-           { seat = Seat_0; old_life = 40; new_life = 39; reason = "Playful Shove" })
+           { seat = Seat_0
+           ; old_life = 40
+           ; new_life = 39
+           ; reason = "Playful Shove"
+           ; cause =
+               Noncombat_damage
+                 { actor = Seat_1
+                 ; source_name = "Playful Shove"
+                 ; stack_id = Some (P_ids.Stack_item_id.of_int 1)
+                 }
+           })
     ; mk
         10
         (Life_changed
-           { seat = Seat_0; old_life = 39; new_life = 41; reason = "Food Token" })
+           { seat = Seat_0
+           ; old_life = 39
+           ; new_life = 41
+           ; reason = "Food Token"
+           ; cause = Life_gain
+           })
     ; mk
         11
         (Spell_cast
@@ -611,6 +627,7 @@ let%expect_test "Rules_log.event_to_log_entry formats events cleanly and preserv
            ; card_name = "Ghyrson Starn, Kelermorph"
            ; owner = Seat_1
            ; returned_to_command_zone = true
+           ; cause = Combat_or_sba
            })
     ; mk
         16

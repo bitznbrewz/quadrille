@@ -1,0 +1,394 @@
+open! Core
+open Quadrille_protocol
+open Cr_types
+module Dsl = Cr_card_dsl
+
+let split_n xs n = List.take xs n, List.drop xs n
+
+type internal_action =
+  | Int_pass
+  | Int_play_land of
+      { obj_id : Ids.Card_instance_id.t
+      ; from_zone : Zone.t
+      ; mdfc_land : Dsl.Mdfc_land_side.t option
+      }
+  | Int_cast_spell of
+      { obj_id : Ids.Card_instance_id.t
+      ; from_zone : Zone.t
+      ; target : Action.Target.t option
+      ; use_overload : bool
+      ; use_flashback : bool
+      ; use_retrace : bool
+      ; pay_with_citadel_life : bool
+      ; free_commander : bool
+      ; x_value : int
+      }
+  | Int_activate_ability of
+      { obj_id : Ids.Card_instance_id.t
+      ; ability_index : int
+      ; target : Action.Target.t option
+      ; x_value : int
+      }
+  | Int_cycle of { obj_id : Ids.Card_instance_id.t }
+  | Int_channel of
+      { obj_id : Ids.Card_instance_id.t
+      ; target : Action.Target.t option
+      }
+
+type pending_trigger =
+  { source_id : Ids.Card_instance_id.t
+  ; controller : Seat.t
+  ; label : string
+  ; target : Action.Target.t option
+  ; target_spec : Target_spec.t
+  ; eff : Dsl.Effect.t
+  ; trigger_amount : int
+  ; affected_seat : Seat.t option
+  ; optional_payment : Dsl.Trigger_payment.t option
+  }
+
+type stack_kind =
+  | Spell of
+      { obj_id : Ids.Card_instance_id.t
+      ; use_overload : bool
+      ; x_value : int
+      ; mode_indices : int list
+      ; is_copy : bool
+      }
+  | Triggered of
+      { source_id : Ids.Card_instance_id.t
+      ; label : string
+      ; eff : Dsl.Effect.t
+      ; trigger_amount : int
+      ; affected_seat : Seat.t option
+      ; optional_payment : Dsl.Trigger_payment.t option
+      }
+  | Activated of
+      { source_id : Ids.Card_instance_id.t
+      ; label : string
+      ; eff : Dsl.Effect.t
+      ; x_value : int
+      }
+
+type stack_item =
+  { stack_id : Ids.Stack_item_id.t
+  ; origin_stack_id : Ids.Stack_item_id.t
+  ; controller : Seat.t
+  ; card_name : string
+  ; oracle_text : string
+  ; source_card_id : Ids.Card_instance_id.t
+  ; target : Action.Target.t option
+  ; kind : stack_kind
+  }
+
+type choice_continuation =
+  | Modal_spell_cast of
+      { stack_id : Ids.Stack_item_id.t
+      ; modes : (string * Target_spec.t * Dsl.Effect.t) list
+      }
+  | Trigger_payment_prompt of
+      { stack_id : Ids.Stack_item_id.t
+      ; card_name : string
+      ; controller : Seat.t
+      ; payer : Seat.t
+      ; source_id : Ids.Card_instance_id.t
+      ; label : string
+      ; target : Action.Target.t option
+      ; eff : Dsl.Effect.t
+      ; trigger_amount : int
+      ; affected_seat : Seat.t option
+      ; payment : Dsl.Trigger_payment.t
+      }
+  | Choose_toxic_deluge_x of
+      { stack_id : Ids.Stack_item_id.t
+      ; x_options : int list
+      }
+  | Choose_x_spell_cast of
+      { obj_id : Ids.Card_instance_id.t
+      ; from_zone : Zone.t
+      ; target : Action.Target.t option
+      ; use_overload : bool
+      ; use_flashback : bool
+      ; use_retrace : bool
+      ; free_commander : bool
+      ; leave_open : Card.Color.t list
+      ; x_options : int list
+      }
+  | Choose_x_ability_activate of
+      { obj_id : Ids.Card_instance_id.t
+      ; ability_index : int
+      ; target : Action.Target.t option
+      ; x_options : int list
+      }
+  | Choose_donation_recipient of
+      { controller : Seat.t
+      ; source_id : Ids.Card_instance_id.t
+      ; donated_id : Ids.Card_instance_id.t
+      ; recipients : Seat.t list
+      }
+  | Choose_trigger_target of
+      { stack_id : Ids.Stack_item_id.t
+      ; candidates : Action.Target.t list
+      }
+
+type player_state =
+  { deck_name : string
+  ; deck_primer : string
+  ; commander_colors : Card.Color.t list
+  ; mutable alive : bool
+  ; mutable life : int
+  ; mana_pool : Mana_pool.t
+  ; mutable library : Ids.Card_instance_id.t list
+  ; mutable hand : Ids.Card_instance_id.t list
+  ; mutable graveyard : Ids.Card_instance_id.t list
+  ; mutable exile : Ids.Card_instance_id.t list
+  ; mutable command_zone : Ids.Card_instance_id.t list
+  ; mutable commander_casts : int
+  ; commander_damage_from : int Array.t
+  ; mutable standing_yield : Action.Standing_yield.t option
+  ; mutable hold_priority : bool
+  ; mutable drew_from_empty_library : bool
+  ; mutable cards_drawn_this_turn : int
+  ; mutable spells_cast_this_turn : int
+  ; mutable life_gained_this_turn : int
+  ; mutable life_lost_this_turn : int
+  ; mutable noncombat_damage_dealt_to_opps_this_turn : int
+  ; mutable approaches_cast_this_game : int
+  ; mutable teferis_protection_active : bool
+  ; mutable no_max_hand_size_forever : bool
+  ; mutable emry_castable_artifact : Ids.Card_instance_id.t option
+  ; mutable arcane_denial_next_upkeep_draws : int
+  }
+
+type combat_damage_stage =
+  | Pending_first_strike
+  | In_first_strike_priority
+  | Pending_regular
+  | In_regular_priority
+[@@deriving equal]
+
+type combat_state =
+  { mutable attackers_declared : bool
+  ; mutable attacks : Action.Attack_assignment.t list
+  ; mutable defenders_to_block : Seat.t list
+  ; mutable blockers_declared : bool
+  ; mutable blocks : Action.Block_assignment.t list
+  ; mutable blocked_attackers : Ids.Card_instance_id.Set.t
+  ; mutable damage_stage : combat_damage_stage
+  ; mutable prevent_all_combat_damage : bool
+  ; mutable sokrates_protected : (Ids.Card_instance_id.t * Seat.t) list
+  }
+
+type eval_obj_key =
+  { id : Ids.Card_instance_id.t
+  ; controller : Seat.t
+  ; owner : Seat.t
+  ; timestamp : int
+  ; tapped : bool
+  ; phased_out : bool
+  ; suspected : bool
+  ; cant_be_blocked : bool
+  ; cant_block : bool
+  ; attached_to : Ids.Card_instance_id.t option
+  ; copy_of : Card.Oracle_card.t option
+  ; subtypes : Subtype.t list
+  ; plus_one : int
+  ; minus_one : int
+  ; vow : int
+  }
+[@@deriving equal]
+
+type eval_cache_key =
+  { active_seat : Seat.t
+  ; player_lives : int * int * int * int
+  ; player_hands : int * int * int * int
+  ; effect_states : (int * int * bool) list
+  ; objects : eval_obj_key list
+  }
+[@@deriving equal]
+
+type t =
+  { game_id : Ids.Game_id.t
+  ; max_turns : int
+  ; enable_talk : bool
+  ; seats : Seat.t list
+  ; rng : Splittable_random.t
+  ; objects : Cr_object.t Ids.Card_instance_id.Table.t
+  ; players : player_state Array.t
+  ; mutable battlefield : Ids.Card_instance_id.t list
+  ; mutable stack : stack_item list
+  ; mutable pending_triggers : pending_trigger list
+  ; mutable active_effects : Cr_layers.Continuous_effect.t list
+  ; mutable effect_provenance : (Seat.t * string * Ids.Stack_item_id.t option) Int.Map.t
+  ; mutable commanders_pending_cz_sba : Ids.Card_instance_id.t list
+  ; mutable turn : int
+  ; mutable active_seat : Seat.t
+  ; mutable priority_seat : Seat.t
+  ; mutable phase : Phase.t
+  ; mutable consecutive_passes : int
+  ; mutable lands_played_this_turn : int
+  ; mutable draw_step_done : bool
+  ; mutable total_spells_cast_this_turn : int
+  ; mutable turn_talk_done : bool
+  ; mutable combat_talk_done : bool
+  ; mutable pending_talk : (Table_talk.Trigger.t * Seat.t list) option
+  ; mutable pending_prompt : (Seat.t * Action.Prompt_kind.t) option
+  ; mutable pending_internal_choices : internal_action list
+  ; mutable pending_continuation : choice_continuation option
+  ; mutable pending_target_choices :
+      (Ids.Stack_item_id.t * Seat.t * string * Action.Target.t list) list
+  ; mutable attack_rejects_on_prompt : int
+  ; mutable combat : combat_state
+  ; mutable next_card_id : Ids.Card_instance_id.t
+  ; mutable next_stack_id : Ids.Stack_item_id.t
+  ; mutable next_timestamp : int
+  ; mutable next_effect_id : int
+  ; mutable next_seq : Ids.Event_seq.t
+  ; mutable events_rev : Event.t list
+  ; mutable recent_talk_rev : Table_talk.Public_utterance.t list
+  ; mutable recent_log_rev : string list
+  ; state_hash_counts : int Int.Table.t
+  ; mutable outcome : Event.Game_outcome.t option
+  ; mutable exquisite_sanguine_ticks : int
+  ; mutable in_exquisite_sanguine_shortcut : bool
+  ; mutable eval_cache :
+      (eval_cache_key * Evaluated_characteristics.t Ids.Card_instance_id.Map.t) option
+  ; mutable raw_priority_checks : int
+  ; mutable auto_passes_compressed : int
+  ; mutable decisions_requested : int
+  ; mutable tier_1_decisions : int
+  ; mutable tier_2_decisions : int
+  ; mutable talk_windows_opened : int
+  ; mutable utterances_spoken : int
+  ; mutable illegal_actions_rejected : int
+  ; mutable check_invariants : bool
+  ; mutable resolving_stack_context :
+      (Ids.Stack_item_id.t * Seat.t * string * Event.Resolution_deed.t list ref) option
+  }
+
+let player t seat = t.players.(Seat.to_int seat)
+let game_id t = t.game_id
+let deck_name t seat = (player t seat).deck_name
+let deck_primer t seat = (player t seat).deck_primer
+
+let next_ts t =
+  let ts = t.next_timestamp in
+  t.next_timestamp <- ts + 1;
+  ts
+;;
+
+let next_eff_id t =
+  let id = t.next_effect_id in
+  t.next_effect_id <- id + 1;
+  id
+;;
+
+let obj_exn t id = Hashtbl.find_exn t.objects id
+let find_obj t id = Hashtbl.find t.objects id
+
+let prune_effect_provenance t =
+  if not (Map.is_empty t.effect_provenance)
+  then (
+    let active_ids =
+      List.fold t.active_effects ~init:Int.Set.empty ~f:(fun acc eff ->
+        Set.add acc eff.id)
+    in
+    t.effect_provenance
+    <- Map.filter_keys t.effect_provenance ~f:(fun id -> Set.mem active_ids id))
+;;
+
+let emit t payload =
+  let seq = t.next_seq in
+  t.next_seq <- Ids.Event_seq.succ seq;
+  let ev : Event.t = { seq; turn = t.turn; payload } in
+  t.events_rev <- ev :: t.events_rev;
+  (match Event.to_transcript_line ~reveal_private:false ev with
+   | Some line -> t.recent_log_rev <- line :: List.take t.recent_log_rev 19
+   | None -> ());
+  seq
+;;
+
+let all_seats t = t.seats
+
+let apnap_order_in_game t ~active =
+  Seat.apnap_order ~active
+  |> List.filter ~f:(fun s -> List.mem t.seats s ~equal:Seat.equal)
+;;
+
+let opponents_in_game t seat =
+  Seat.opponents seat |> List.filter ~f:(fun s -> List.mem t.seats s ~equal:Seat.equal)
+;;
+
+let alive_seats t = List.filter t.seats ~f:(fun s -> (player t s).alive)
+
+let next_alive_seat t from =
+  let rec loop s steps =
+    if steps > 4
+    then None
+    else if (player t s).alive
+    then Some s
+    else loop (Seat.next s) (steps + 1)
+  in
+  loop (Seat.next from) 1
+;;
+
+let prev_alive_seat t from =
+  let alive = alive_seats t in
+  match List.rev alive with
+  | [] -> None
+  | _ ->
+    let rec step s n =
+      if n > 4
+      then None
+      else (
+        let prev =
+          match s with
+          | Seat.Seat_0 -> Seat.Seat_3
+          | Seat_1 -> Seat_0
+          | Seat_2 -> Seat_1
+          | Seat_3 -> Seat_2
+        in
+        if (player t prev).alive then Some prev else step prev (n + 1))
+    in
+    step from 1
+;;
+
+let shuffle_ids rng ids =
+  let arr = Array.of_list ids in
+  let n = Array.length arr in
+  for i = n - 1 downto 1 do
+    let j = Splittable_random.int rng ~lo:0 ~hi:i in
+    let tmp = arr.(i) in
+    arr.(i) <- arr.(j);
+    arr.(j) <- tmp
+  done;
+  Array.to_list arr
+;;
+
+let empty_combat () =
+  { attackers_declared = false
+  ; attacks = []
+  ; defenders_to_block = []
+  ; blockers_declared = false
+  ; blocks = []
+  ; blocked_attackers = Ids.Card_instance_id.Set.empty
+  ; damage_stage = Pending_first_strike
+  ; prevent_all_combat_damage = false
+  ; sokrates_protected = []
+  }
+;;
+
+let is_high_leverage_card (oracle : Card.Oracle_card.t) ~from_command_zone =
+  from_command_zone
+  || Card.Oracle_card.mana_value oracle >= 5
+  ||
+  match oracle.effect_spec with
+  | Board_wipe_creatures | Pump_all_own_creatures _ -> true
+  | _ -> false
+;;
+
+let reject t seat reason =
+  t.illegal_actions_rejected <- t.illegal_actions_rejected + 1;
+  ignore (emit t (Illegal_action_rejected { seat; reason }) : Ids.Event_seq.t);
+  Error reason
+;;

@@ -1017,3 +1017,156 @@ let%expect_test "Bracket_eval: goldfish velocity tie-in populates mana & combo c
       (partner_cmdrs ("Tymna the Weaver" "Kraum, Ludevic's Opus"))
       (partner_coverage_under_1 true))
     |}]
+
+let%expect_test "multidomain Simulator.run_games bit-identity (domains:4 vs domains:1) with combo goals and Catalog.Snapshot" =
+  let catalog =
+    Card_db.load_sexp_catalog "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
+  in
+  let liesa =
+    Deck.of_pod_file ~catalog ~commander:"Liesa" "../../data/playgroup_pod.json"
+    |> Or_error.ok_exn
+  in
+  let zedruu =
+    Deck.of_pod_file ~catalog ~commander:"Zedruu" "../../data/playgroup_pod.json"
+    |> Or_error.ok_exn
+  in
+  let combo_hand_or_play =
+    Simulator.parse_goal_spec
+      "combo[blood-bond]:Exquisite Blood|Vito, Thorn of the Dusk Rose+Sanguine Bond"
+    |> Or_error.ok_exn
+  in
+  let combo_in_play =
+    Simulator.parse_goal_spec "combo-in-play:Exquisite Blood+Sanguine Bond"
+    |> Or_error.ok_exn
+  in
+  let custom_portable_goal : Simulator.goal_predicate =
+    {
+      name = "lands>=4-and-mana>=6";
+      check =
+        (fun st ->
+          let pid = st.active_player in
+          List.length (Game_state.player_lands st pid) >= 4
+          && Game_state.total_mana_capacity st pid >= 6);
+    }
+  in
+  (* Non-divisible game count (137) exercises uneven chunk boundaries across 4 domains *)
+  let liesa_cfg_1 =
+    {
+      Simulator.default_config with
+      num_games = 137;
+      turn_limit = 8;
+      base_seed = 777;
+      domains = 1;
+      goals =
+        [
+          Simulator.goal_commander_cast;
+          combo_hand_or_play;
+          combo_in_play;
+          custom_portable_goal;
+        ];
+    }
+  in
+  let liesa_cfg_4 = { liesa_cfg_1 with domains = 4 } in
+  let liesa_greedy_1 =
+    Simulator.run_games ~strategy:(module Strategy.Greedy_curve)
+      ~config:liesa_cfg_1 liesa
+  in
+  let liesa_greedy_4 =
+    Simulator.run_games ~strategy:(module Strategy.Greedy_curve)
+      ~config:liesa_cfg_4 liesa
+  in
+  let liesa_ramp_1 =
+    Simulator.run_games ~strategy:(module Strategy.Ramp_first)
+      ~config:liesa_cfg_1 liesa
+  in
+  let liesa_ramp_4 =
+    Simulator.run_games ~strategy:(module Strategy.Ramp_first)
+      ~config:liesa_cfg_4 liesa
+  in
+  let zedruu_cfg_1 =
+    {
+      Simulator.default_config with
+      num_games = 137;
+      turn_limit = 8;
+      base_seed = 9001;
+      domains = 1;
+      goals =
+        [
+          Simulator.goal_commander_cast;
+          Simulator.goal_mana_threshold 6;
+          Simulator.goal_lands_threshold 5;
+          Simulator.goal_permanents 7;
+        ];
+    }
+  in
+  let zedruu_cfg_4 = { zedruu_cfg_1 with domains = 4 } in
+  let zedruu_hold_1 =
+    Simulator.run_games ~strategy:(module Strategy.Hold_interaction)
+      ~config:zedruu_cfg_1 zedruu
+  in
+  let zedruu_hold_4 =
+    Simulator.run_games ~strategy:(module Strategy.Hold_interaction)
+      ~config:zedruu_cfg_4 zedruu
+  in
+  let eq_records a b = [%equal: Stats.Game_record.t array] a b in
+  require (eq_records liesa_greedy_1 liesa_greedy_4);
+  require (eq_records liesa_ramp_1 liesa_ramp_4);
+  require (eq_records zedruu_hold_1 zedruu_hold_4);
+  (* Verify immutable Catalog.Snapshot crosses [portable] & [contended] via Domain.Safe.spawn *)
+  let snap = Quadrille_core.Catalog.Snapshot.of_catalog catalog in
+  let query_names =
+    [
+      "Sol Ring";
+      "Liesa, Shroud of Dusk";
+      "Exquisite Blood";
+      "Sanguine Bond";
+      "Zedruu the Greathearted";
+      "Nonexistent Card XYZ";
+    ]
+  in
+  let expected_hits =
+    List.map query_names ~f:(fun name ->
+        Quadrille_core.Catalog.find catalog name)
+  in
+  let worker : (unit -> Quadrille_core.Catalog.Entry.t option list) @ portable once =
+   fun () ->
+    List.map query_names ~f:(fun name ->
+        Quadrille_core.Catalog.Snapshot.find snap name)
+  in
+  let h = (Stdlib.Domain.Safe.spawn [@alert "-do_not_spawn_domains"]) worker in
+  let domain_hits = Stdlib.Domain.join h in
+  let snapshot_matches =
+    [%equal: Quadrille_core.Catalog.Entry.t option list] expected_hits domain_hits
+  in
+  require snapshot_matches;
+  let combo_hits =
+    Array.count liesa_greedy_4 ~f:(fun r ->
+        List.exists r.goals_reached ~f:(fun (name, turn_opt) ->
+            String.equal name "blood-bond" && Option.is_some turn_opt))
+  in
+  print_s
+    [%message
+      "multidomain parity"
+        ~liesa_greedy_identical:(eq_records liesa_greedy_1 liesa_greedy_4 : bool)
+        ~liesa_ramp_identical:(eq_records liesa_ramp_1 liesa_ramp_4 : bool)
+        ~zedruu_hold_identical:(eq_records zedruu_hold_1 zedruu_hold_4 : bool)
+        ~liesa_games:(Array.length liesa_greedy_4 : int)
+        ~zedruu_games:(Array.length zedruu_hold_4 : int)
+        ~combo_hits_positive:(combo_hits > 0 : bool)
+        ~snapshot_size_matches:
+          (Int.equal
+             (Quadrille_core.Catalog.size catalog)
+             (Quadrille_core.Catalog.Snapshot.size snap)
+            : bool)
+        (snapshot_matches : bool)];
+  [%expect {|
+    ("multidomain parity"
+      (liesa_greedy_identical true)
+      (liesa_ramp_identical   true)
+      (zedruu_hold_identical  true)
+      (liesa_games            137)
+      (zedruu_games           137)
+      (combo_hits_positive    true)
+      (snapshot_size_matches  true)
+      (snapshot_matches       true))
+    |}]

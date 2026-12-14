@@ -228,6 +228,21 @@ export interface VisibleLogEntry {
   text: string;
 }
 
+export type WireTableEvent =
+  | ['Moved', { object_id: number | null; old_object_id: number | null; from_zone: Zone; to_zone: Zone; seat: Seat }]
+  | ['Tapped', { object_id: number; tapped: boolean; seat: Seat }]
+  | ['Life_changed', { seat: Seat; delta: number; new_life: number }]
+  | ['Spell_cast', { stack_item_id: number; object_id: number | null; seat: Seat; label: string; targets: Target[] }]
+  | ['Stack_resolved', { stack_item_id: number; label: string }]
+  | ['Stack_countered', { stack_item_id: number; label: string }]
+  | ['Turn_changed', { turn_number: number; active_player: Seat; step: Step }]
+  | ['Priority_changed', { priority: Seat | null }]
+  | ['Token_created', { object_ids: number[]; seat: Seat; name: string; count: number }]
+  | ['Counter_changed', { object_id: number; counter: string; delta: number; new_value: number }]
+  | ['Attackers_declared', { seat: Seat; attacker_ids: number[]; target_seat: Seat }]
+  | ['Arrow_added', { arrow: Arrow }]
+  | ['Chat_posted', { seat: Seat; message: string }];
+
 export type TableEvent =
   | ['Moved', { object_id?: number | null; old_object_id?: number | null; from_zone?: Zone; to_zone?: Zone; seat?: Seat }]
   | ['Tapped', { object_id: number; tapped: boolean; seat: Seat }]

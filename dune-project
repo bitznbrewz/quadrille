@@ -10,8 +10,7 @@
 
 (license MIT)
 
-(formatting
- (enabled_for ocaml))
+(formatting disabled)
 
 (package
  (name quadrille)

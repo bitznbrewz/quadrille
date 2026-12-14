@@ -1,6 +1,12 @@
 (library
  (name quadrille_table_server)
  (public_name quadrille.table_server)
+ (private_modules
+  room_types
+  room_persistence
+  room_broadcast
+  room_rules_lobby
+  room_ws_dispatch)
  (libraries
   async
   async_ssl

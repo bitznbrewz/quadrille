@@ -264,15 +264,42 @@ let choose_blockers (view : View.Seat_view.t) incoming_attackers eligible_blocke
   Action.Declare_blockers blocks
 ;;
 
-let create ?name ~persona () : Seat_agent.t =
+let normalize_ledger_for_seat (l : Table_talk.Social_ledger.t) ~seat =
+  let opponents = Seat.opponents seat in
+  let normalize_scores scores ~default =
+    let without_self =
+      List.filter scores ~f:(fun (s, _) -> not (Seat.equal s seat))
+    in
+    let missing =
+      List.filter_map opponents ~f:(fun opp ->
+        if List.Assoc.mem without_self opp ~equal:Seat.equal
+        then None
+        else Some (opp, default))
+    in
+    without_self @ missing
+  in
+  { l with
+    trust_scores = normalize_scores l.trust_scores ~default:0.5
+  ; threat_scores = normalize_scores l.threat_scores ~default:0.25
+  ; grudges = List.filter l.grudges ~f:(fun (s, _) -> not (Seat.equal s seat))
+  }
+;;
+
+let create_with_ledger_inspector ?name ?initial_ledger ~persona ()
+  : Seat_agent.t * (unit -> Table_talk.Social_ledger.t option)
+  =
   let agent_name =
     Option.value name ~default:(sprintf "heuristic:%s" (Persona.to_string persona))
   in
-  let ledger_ref = ref None in
+  let ledger_ref = ref initial_ledger in
   let my_seat_ref = ref Seat.Seat_0 in
   let on_seat_assigned ~game_id:_ ~seat ~deck_name:_ ~deck_primer:_ =
     my_seat_ref := seat;
-    ledger_ref := Some (Table_talk.Social_ledger.empty ~self:seat);
+    ledger_ref
+    := Some
+         (match initial_ledger with
+          | Some l -> normalize_ledger_for_seat l ~seat
+          | None -> Table_talk.Social_ledger.empty ~self:seat);
     return ()
   in
   let on_deal_agreed ~deal =
@@ -435,12 +462,23 @@ let create ?name ~persona () : Seat_agent.t =
     return ({ Seat_agent.Speak_result.submission; intent } : Seat_agent.Speak_result.t)
   in
   let on_game_over ~game_id:_ ~outcome:_ = return () in
-  { name = agent_name
-  ; on_seat_assigned
-  ; decide
-  ; speak
-  ; on_deal_agreed
-  ; on_deal_status_changed
-  ; on_game_over
-  }
+  let agent : Seat_agent.t =
+    { name = agent_name
+    ; on_seat_assigned
+    ; decide
+    ; speak
+    ; on_deal_agreed
+    ; on_deal_status_changed
+    ; on_game_over
+    }
+  in
+  agent, fun () -> !ledger_ref
 ;;
+
+let create ?name ?initial_ledger ~persona () : Seat_agent.t =
+  fst (create_with_ledger_inspector ?name ?initial_ledger ~persona ())
+;;
+
+module For_testing = struct
+  let create_with_ledger_inspector = create_with_ledger_inspector
+end

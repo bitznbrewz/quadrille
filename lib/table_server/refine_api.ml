@@ -427,7 +427,7 @@ let handle_create_session t body =
         | Some s ->
           (match Match_runner.Engine_kind.of_string_opt s with
            | Some e -> Ok e
-           | None -> Error (sprintf "Invalid engine %S (expected cr | core)" s))
+           | None -> Error (sprintf "Invalid engine %S (expected cr)" s))
       in
       let%bind preset_id = opt_string_field fields "preset_id" in
       let%bind deck_text = opt_string_field fields "deck_text" in
@@ -516,7 +516,7 @@ let handle_update_config t ~id body =
         | Some s ->
           (match Match_runner.Engine_kind.of_string_opt s with
            | Some e -> Ok (Some e)
-           | None -> Error "engine must be cr | core")
+           | None -> Error "engine must be cr")
       in
       let%map locked_cards = opt_string_list_field fields "locked_cards" in
       target_bracket, engine, locked_cards

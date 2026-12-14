@@ -1601,3 +1601,566 @@ let%expect_test "regression R2-M2: default_battlefield_position treats face-down
     land_after_fd_land.x;
   [%expect {| fd_land=(0.25,0.25) fd_spell=(0.25,0.25) next_land_eq=true next_land_x=0.25 |}]
 ;;
+
+let%expect_test "State.invariant holds across deck load, mulligan, tokens, stack, attachments, face-down moves, arrows, and turn steps" =
+  let empty = State.create_empty ~seed:1 in
+  State.invariant empty;
+  let transitions = ref 0 in
+  let step st ~actor cmd =
+    let st', _logs = apply_exn st ~actor cmd in
+    State.invariant st';
+    incr transitions;
+    st'
+  in
+  let s =
+    State.create ~seed:4242 ~player_names:[ "Alice"; "Bob"; "Cara"; "Dan" ]
+    |> Or_error.ok_exn
+  in
+  State.invariant s;
+  let make_deck prefix =
+    List.init 10 ~f:(fun i ->
+      let type_line =
+        match i mod 4 with
+        | 0 -> "Basic Land — Forest"
+        | 1 -> "Creature — Elf"
+        | 2 -> "Instant"
+        | _ -> "Artifact — Equipment"
+      in
+      make_card ~type_line (sprintf "%s_Card_%d" prefix i))
+  in
+  (* 1-4: Load decks for all 4 players *)
+  let s =
+    step
+      s
+      ~actor:0
+      (Command.Load_deck
+         { commanders = [ make_card ~type_line:"Legendary Creature" "Alice_Cmdr" ]
+         ; mainboard = make_deck "A"
+         ; shuffle_and_draw_opening = true
+         })
+  in
+  let s =
+    step
+      s
+      ~actor:1
+      (Command.Load_deck
+         { commanders = [ make_card ~type_line:"Legendary Creature" "Bob_Cmdr" ]
+         ; mainboard = make_deck "B"
+         ; shuffle_and_draw_opening = true
+         })
+  in
+  let s =
+    step
+      s
+      ~actor:2
+      (Command.Load_deck
+         { commanders = [ make_card ~type_line:"Legendary Creature" "Cara_Cmdr" ]
+         ; mainboard = make_deck "C"
+         ; shuffle_and_draw_opening = false
+         })
+  in
+  let s =
+    step
+      s
+      ~actor:3
+      (Command.Load_deck
+         { commanders = [ make_card ~type_line:"Legendary Creature" "Dan_Cmdr" ]
+         ; mainboard = make_deck "D"
+         ; shuffle_and_draw_opening = false
+         })
+  in
+  (* 5-10: Mulligan, draw, library views, reorder top, move from library *)
+  let s = step s ~actor:0 (Command.Mulligan { free = true }) in
+  let s = step s ~actor:2 (Command.Draw { seat = 2; count = 3 }) in
+  let s = step s ~actor:2 (Command.Look_top_library { count = 3 }) in
+  let s = step s ~actor:2 (Command.Reorder_library_top { seat = 2; new_order = [ 2; 0; 1 ] }) in
+  let s = step s ~actor:3 Command.Search_library in
+  let s =
+    step
+      s
+      ~actor:3
+      (Command.Move_from_library
+         { seat = 3
+         ; index = 0
+         ; destination = Zone_destination.Battlefield { seat = 3; position = None }
+         ; face_down = None
+         })
+  in
+  let s = step s ~actor:2 Command.Close_library_view in
+  let dan_perm_id = (State.objects_in_zone s (Zone.Battlefield 3) |> List.hd_exn).id in
+  (* 11-13: Tokens, stack count, copy object *)
+  let s =
+    step
+      s
+      ~actor:0
+      (Command.Create_token
+         { card = Card_ref.token ~name:"Soldier" (); count = 2; position = None })
+  in
+  let alice_tokens = State.objects_in_zone s (Zone.Battlefield 0) in
+  let tok1_id = (List.nth_exn alice_tokens 0).id in
+  let tok2_id = (List.nth_exn alice_tokens 1).id in
+  let s = step s ~actor:0 (Command.Set_stack_count { object_id = tok1_id; count = 4 }) in
+  let s = step s ~actor:1 (Command.Copy_object { object_id = tok1_id; position = None }) in
+  let bob_copy_id = (State.objects_in_zone s (Zone.Battlefield 1) |> List.hd_exn).id in
+  (* 14-16: Face-down moves to battlefield and stack, plus stack->stack idempotence *)
+  let alice_hand0 = (State.objects_in_zone s (Zone.Hand 0) |> List.hd_exn).id in
+  let s =
+    step
+      s
+      ~actor:0
+      (Command.Move_object
+         { object_id = alice_hand0
+         ; destination =
+             Zone_destination.Battlefield { seat = 0; position = Some { x = 2.0; y = 1.0 } }
+         ; face_down = Some true
+         })
+  in
+  let bob_hand0 = (State.objects_in_zone s (Zone.Hand 1) |> List.hd_exn).id in
+  let s =
+    step
+      s
+      ~actor:1
+      (Command.Move_object
+         { object_id = bob_hand0
+         ; destination = Zone_destination.Stack
+         ; face_down = Some true
+         })
+  in
+  let bob_fd_stack_obj_id = (State.objects_in_zone s Zone.Stack |> List.hd_exn).id in
+  let s =
+    step
+      s
+      ~actor:1
+      (Command.Move_object
+         { object_id = bob_fd_stack_obj_id
+         ; destination = Zone_destination.Stack
+         ; face_down = Some true
+         })
+  in
+  let cast_already_on_stack_err =
+    Result.is_error
+      (State.apply s ~actor:1 (Command.Cast { object_id = bob_fd_stack_obj_id; targets = [] }))
+  in
+  (* 17-22: Cast commander, add placeholder referencing a token, add arrow, remove token before placeholder resolves *)
+  let alice_cmdr_id = (State.objects_in_zone s (Zone.Command 0) |> List.hd_exn).id in
+  let s =
+    step
+      s
+      ~actor:0
+      (Command.Cast { object_id = alice_cmdr_id; targets = [ Target.Player 1 ] })
+  in
+  let cmdr_stack_item_id = (List.hd_exn s.stack).id in
+  let s =
+    step
+      s
+      ~actor:2
+      (Command.Add_stack_placeholder
+         { label = "Token trigger"
+         ; source_object_id = Some bob_copy_id
+         ; targets = [ Target.Stack_item cmdr_stack_item_id ]
+         })
+  in
+  let s =
+    step
+      s
+      ~actor:3
+      (Command.Add_target_arrow
+         { source = Arrow_source.Object dan_perm_id; target = Target.Object tok1_id })
+  in
+  (* Remove token while placeholder referencing it is still on the stack *)
+  let s = step s ~actor:1 (Command.Remove_token { object_id = bob_copy_id }) in
+  (* Resolve placeholder, counter commander, resolve face-down spell *)
+  let s = step s ~actor:2 Command.Resolve_top_of_stack in
+  let s =
+    step s ~actor:2 (Command.Counter_stack_item { stack_item_id = cmdr_stack_item_id })
+  in
+  let s = step s ~actor:1 Command.Resolve_top_of_stack in
+  let bob_fd_bf_id = (State.objects_in_zone s (Zone.Battlefield 1) |> List.hd_exn).id in
+  let s =
+    step s ~actor:1 (Command.Set_face_down { object_id = bob_fd_bf_id; face_down = false })
+  in
+  (* 23-28: Move commander from graveyard to battlefield, attach, change controller, declare attackers, exile *)
+  let s =
+    step
+      s
+      ~actor:0
+      (Command.Move_object
+         { object_id = alice_cmdr_id
+         ; destination = Zone_destination.Battlefield { seat = 0; position = None }
+         ; face_down = None
+         })
+  in
+  let s =
+    step
+      s
+      ~actor:0
+      (Command.Attach { object_id = tok1_id; target_object_id = alice_cmdr_id })
+  in
+  let s =
+    step
+      s
+      ~actor:0
+      (Command.Change_controller { object_id = alice_cmdr_id; new_controller = 2 })
+  in
+  let s =
+    step
+      s
+      ~actor:0
+      (Command.Declare_attackers { attacker_ids = [ tok2_id ]; target_seat = 2 })
+  in
+  let s =
+    step
+      s
+      ~actor:0
+      (Command.Move_object
+         { object_id = alice_cmdr_id
+         ; destination = Zone_destination.Exile 0
+         ; face_down = None
+         })
+  in
+  let tok1_detached =
+    Option.is_none (State.find_object s tok1_id |> Option.value_exn).attached_to
+  in
+  (* Verify invariant guards reject invalid attach / dangling arrows *)
+  let attach_exile_err =
+    Result.is_error
+      (State.apply
+         s
+         ~actor:0
+         (Command.Attach { object_id = tok1_id; target_object_id = alice_cmdr_id }))
+  in
+  let dangling_arrow_err =
+    Result.is_error
+      (State.apply
+         s
+         ~actor:0
+         (Command.Add_target_arrow
+            { source = Arrow_source.Object tok1_id; target = Target.Object 999999 }))
+  in
+  let bad_seat_arrow_err =
+    Result.is_error
+      (State.apply
+         s
+         ~actor:0
+         (Command.Add_target_arrow
+            { source = Arrow_source.Object tok1_id; target = Target.Player 9 }))
+  in
+  (* 29-36: Priority passes, reopen priority, step advances, end turn, draw step *)
+  let s = step s ~actor:0 Command.Pass_priority in
+  let s = step s ~actor:1 Command.Pass_priority in
+  let s = step s ~actor:2 Command.Pass_priority in
+  let s = step s ~actor:3 Command.Pass_priority in
+  let s = step s ~actor:1 Command.Reopen_priority in
+  let s = step s ~actor:0 (Command.Set_step { step = Step.Second_main }) in
+  let s = step s ~actor:0 Command.End_turn in
+  let s = step s ~actor:1 Command.Next_step in
+  (* Verify State.invariant actually rejects broken states *)
+  let catches_bad_active =
+    Exn.does_raise (fun () -> State.invariant { s with active_player = 99 })
+  in
+  let catches_dangling_arrow =
+    Exn.does_raise (fun () ->
+      State.invariant
+        { s with
+          arrows =
+            [ { Arrow.source = Arrow_source.Object 999999; target = Target.Player 0 } ]
+        })
+  in
+  printf
+    "transitions=%d turn=%d active=%d step=%s stack=%d arrows=%d tok1_detached=%b guards=%b,%b,%b,%b catches=%b,%b\n"
+    !transitions
+    s.turn_number
+    s.active_player
+    (Step.to_string s.step)
+    (List.length s.stack)
+    (List.length s.arrows)
+    tok1_detached
+    cast_already_on_stack_err
+    attach_exile_err
+    dangling_arrow_err
+    bad_seat_arrow_err
+    catches_bad_active
+    catches_dangling_arrow;
+  [%expect
+    {| transitions=38 turn=2 active=1 step=Draw stack=0 arrows=0 tok1_detached=true guards=true,true,true,true catches=true,true |}]
+;;
+
+let%expect_test "regression M3 & L2: attachment cycles, reveal seat validation, invariant completeness, and Remove_token on stack" =
+  let s =
+    State.create ~seed:9090 ~player_names:[ "Alice"; "Bob"; "Cara" ] |> Or_error.ok_exn
+  in
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Load_deck
+         { commanders = []
+         ; mainboard =
+             List.init 5 ~f:(fun i -> make_card ~type_line:"Creature" (sprintf "Card_%d" i))
+         ; shuffle_and_draw_opening = true
+         })
+  in
+  (* Create 3 battlefield tokens A, B, C *)
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Create_token
+         { card = Card_ref.token ~name:"Relic" (); count = 3; position = None })
+  in
+  let bf = State.objects_in_zone s (Zone.Battlefield 0) in
+  let a = (List.nth_exn bf 0).id in
+  let b = (List.nth_exn bf 1).id in
+  let c = (List.nth_exn bf 2).id in
+  (* 2-node attachment cycle: A -> B succeeds, then B -> A rejected *)
+  let s, _ =
+    apply_exn s ~actor:0 (Command.Attach { object_id = a; target_object_id = b })
+  in
+  State.invariant s;
+  let cycle2_err =
+    match State.apply s ~actor:0 (Command.Attach { object_id = b; target_object_id = a }) with
+    | Error e -> Error.to_string_hum e
+    | Ok _ -> "unexpected-ok"
+  in
+  (* 3-node attachment cycle: B -> C succeeds (chain A -> B -> C), then C -> A rejected *)
+  let s, _ =
+    apply_exn s ~actor:0 (Command.Attach { object_id = b; target_object_id = c })
+  in
+  State.invariant s;
+  let cycle3_err =
+    match State.apply s ~actor:0 (Command.Attach { object_id = c; target_object_id = a }) with
+    | Error e -> Error.to_string_hum e
+    | Ok _ -> "unexpected-ok"
+  in
+  (* State.invariant rejects corrupted 2-node and 3-node attachment cycles *)
+  let set_attached st oid tid =
+    { st with
+      State.objects =
+        List.map st.State.objects ~f:(fun o ->
+          if o.id = oid then { o with attached_to = Some tid } else o)
+    }
+  in
+  let inv_rejects_cycle2 =
+    let s2 = set_attached (set_attached s a b) b a in
+    Exn.does_raise (fun () -> State.invariant s2)
+  in
+  let inv_rejects_cycle3 =
+    let s3 = set_attached s c a in
+    Exn.does_raise (fun () -> State.invariant s3)
+  in
+  (* Reveal_objects & Reveal_hand reject empty/out-of-range seats and dedup valid seats *)
+  let hand_card_id = (State.objects_in_zone s (Zone.Hand 0) |> List.hd_exn).id in
+  let rev_obj_empty_seats =
+    Result.is_error
+      (State.apply
+         s
+         ~actor:0
+         (Command.Reveal_objects
+            { object_ids = [ hand_card_id ]; audience = Reveal_audience.Seats [] }))
+  in
+  let rev_hand_empty_seats =
+    Result.is_error
+      (State.apply
+         s
+         ~actor:0
+         (Command.Reveal_hand { audience = Reveal_audience.Seats [] }))
+  in
+  let rev_obj_bad_seat =
+    Result.is_error
+      (State.apply
+         s
+         ~actor:0
+         (Command.Reveal_objects
+            { object_ids = [ hand_card_id ]; audience = Reveal_audience.Seats [ 1; 99 ] }))
+  in
+  let rev_obj_neg_seat =
+    Result.is_error
+      (State.apply
+         s
+         ~actor:0
+         (Command.Reveal_objects
+            { object_ids = [ hand_card_id ]; audience = Reveal_audience.Seats [ -1 ] }))
+  in
+  let rev_hand_bad_seat =
+    Result.is_error
+      (State.apply
+         s
+         ~actor:0
+         (Command.Reveal_hand { audience = Reveal_audience.Seats [ 0; 3 ] }))
+  in
+  let rev_empty_hand_bad_seat =
+    Result.is_error
+      (State.apply
+         s
+         ~actor:1
+         (Command.Reveal_hand { audience = Reveal_audience.Seats [ 42 ] }))
+  in
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Reveal_objects
+         { object_ids = [ hand_card_id ]; audience = Reveal_audience.Seats [ 2; 1; 2 ] })
+  in
+  State.invariant s;
+  let revealed_seats =
+    (State.find_object s hand_card_id |> Option.value_exn).revealed_to_seats
+  in
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Reveal_hand { audience = Reveal_audience.Seats [ 1; 1 ] })
+  in
+  State.invariant s;
+  (* State.invariant rejects invalid/dup revealed_to_seats, bad reopen_snapshot, dup library_views, and non-empty n=0 lobby *)
+  let inv_rejects_bad_reveal_seat =
+    let bad =
+      { s with
+        objects =
+          List.map s.objects ~f:(fun o ->
+            if o.id = hand_card_id then { o with revealed_to_seats = [ 1; 99 ] } else o)
+      }
+    in
+    Exn.does_raise (fun () -> State.invariant bad)
+  in
+  let inv_rejects_dup_reveal_seat =
+    let bad =
+      { s with
+        objects =
+          List.map s.objects ~f:(fun o ->
+            if o.id = hand_card_id then { o with revealed_to_seats = [ 1; 1 ] } else o)
+      }
+    in
+    Exn.does_raise (fun () -> State.invariant bad)
+  in
+  let inv_rejects_bad_reopen_turn =
+    Exn.does_raise (fun () ->
+      State.invariant
+        { s with
+          reopen_snapshot =
+            Some { turn_number = 0; active_player = 0; step = Step.First_main }
+        })
+  in
+  let inv_rejects_bad_reopen_seat =
+    Exn.does_raise (fun () ->
+      State.invariant
+        { s with
+          reopen_snapshot =
+            Some { turn_number = 1; active_player = 9; step = Step.First_main }
+        })
+  in
+  let inv_rejects_dup_lib_views =
+    Exn.does_raise (fun () ->
+      State.invariant
+        { s with
+          library_views =
+            [ { Types.Library_view_spec.seat = 0; count = Some 3 }
+            ; { Types.Library_view_spec.seat = 0; count = None }
+            ]
+        })
+  in
+  let empty = State.create_empty ~seed:7 in
+  State.invariant empty;
+  let inv_rejects_empty_active =
+    Exn.does_raise (fun () -> State.invariant { empty with active_player = 1 })
+  in
+  let inv_rejects_empty_priority =
+    Exn.does_raise (fun () -> State.invariant { empty with priority = Some 0 })
+  in
+  let inv_rejects_empty_passed =
+    Exn.does_raise (fun () -> State.invariant { empty with passed_seats = [ 0 ] })
+  in
+  let inv_rejects_empty_reopen =
+    Exn.does_raise (fun () ->
+      State.invariant
+        { empty with
+          reopen_snapshot =
+            Some { turn_number = 1; active_player = 0; step = Step.First_main }
+        })
+  in
+  let inv_rejects_empty_objects =
+    Exn.does_raise (fun () ->
+      State.invariant { empty with objects = [ List.hd_exn s.objects ] })
+  in
+  let inv_rejects_empty_arrows =
+    Exn.does_raise (fun () ->
+      State.invariant
+        { empty with
+          arrows = [ { Arrow.source = Arrow_source.Object 1; target = Target.Player 0 } ]
+        })
+  in
+  let inv_rejects_empty_lib_views =
+    Exn.does_raise (fun () ->
+      State.invariant
+        { empty with
+          library_views = [ { Types.Library_view_spec.seat = 0; count = None } ]
+        })
+  in
+  (* L2: Remove_token succeeds cleanly on a token moved onto Zone.Stack (and cleans up stack item & arrows) *)
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Move_object
+         { object_id = c; destination = Zone_destination.Stack; face_down = None })
+  in
+  State.invariant s;
+  let inv_rejects_empty_stack =
+    Exn.does_raise (fun () ->
+      State.invariant { empty with stack = [ List.hd_exn s.stack ] })
+  in
+  let stack_item_id = (List.hd_exn s.stack).id in
+  let s, _ =
+    apply_exn
+      s
+      ~actor:0
+      (Command.Add_target_arrow
+         { source = Arrow_source.Object a; target = Target.Stack_item stack_item_id })
+  in
+  State.invariant s;
+  let s, _ = apply_exn s ~actor:0 (Command.Remove_token { object_id = c }) in
+  State.invariant s;
+  let token_removed = Option.is_none (State.find_object s c) in
+  let stack_cleared = List.is_empty s.stack in
+  let arrows_cleared = List.is_empty s.arrows in
+  printf
+    "cycle2=%s\ncycle3=%s\ninv_cycles=%b,%b\nreveal_errs=%b,%b,%b,%b,%b,%b seats=%s\ninv_checks=%b,%b,%b,%b,%b\nempty_checks=%b,%b,%b,%b,%b,%b,%b,%b\nstack_token_removed=%b,%b,%b\n"
+    cycle2_err
+    cycle3_err
+    inv_rejects_cycle2
+    inv_rejects_cycle3
+    rev_obj_empty_seats
+    rev_hand_empty_seats
+    rev_obj_bad_seat
+    rev_obj_neg_seat
+    rev_hand_bad_seat
+    rev_empty_hand_bad_seat
+    (List.map revealed_seats ~f:Int.to_string |> String.concat ~sep:",")
+    inv_rejects_bad_reveal_seat
+    inv_rejects_dup_reveal_seat
+    inv_rejects_bad_reopen_turn
+    inv_rejects_bad_reopen_seat
+    inv_rejects_dup_lib_views
+    inv_rejects_empty_active
+    inv_rejects_empty_priority
+    inv_rejects_empty_passed
+    inv_rejects_empty_reopen
+    inv_rejects_empty_objects
+    inv_rejects_empty_stack
+    inv_rejects_empty_arrows
+    inv_rejects_empty_lib_views
+    token_removed
+    stack_cleared
+    arrows_cleared;
+  [%expect
+    {|
+    cycle2=Cannot create circular attachment
+    cycle3=Cannot create circular attachment
+    inv_cycles=true,true
+    reveal_errs=true,true,true,true,true,true seats=1,2
+    inv_checks=true,true,true,true,true
+    empty_checks=true,true,true,true,true,true,true,true
+    stack_token_removed=true,true,true
+    |}]
+;;

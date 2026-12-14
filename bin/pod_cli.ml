@@ -18,7 +18,7 @@ let engine_arg =
   Command.Arg_type.create (fun s ->
     match Match_runner.Engine_kind.of_string_opt s with
     | Some e -> e
-    | None -> failwithf "Unknown engine %S (expected: cr | core)" s ())
+    | None -> failwithf "Unknown engine %S (expected: cr)" s ())
 ;;
 
 let load_optional_catalog catalog_path =
@@ -158,7 +158,7 @@ let sim_command =
        flag
          "-engine"
          (optional_with_default Match_runner.Engine_kind.Cr_engine engine_arg)
-         ~doc:"ENGINE cr | core (default: cr)"
+         ~doc:"ENGINE cr (default: cr)"
      and spark_host =
        flag
          "-spark-host"
@@ -202,7 +202,7 @@ let sim_command =
        flag
          "-save-replay"
          (optional string)
-         ~doc:"FILE save deterministic Sexp event log of game #1"
+         ~doc:"FILE save deterministic executable Sexp replay journal of game #1"
      in
      fun () ->
        if num_games < 1
@@ -278,9 +278,8 @@ let sim_command =
               (match save_replay with
                | None -> ()
                | Some path ->
-                 let sexp = [%sexp_of: Event.t list] first.events in
-                 Out_channel.write_all path ~data:(Sexp.to_string_hum sexp ^ "\n");
-                 printf "Saved deterministic replay log to %s\n%!" path);
+                 Replay_journal.save_file path first.replay_journal;
+                 printf "Saved deterministic replay journal to %s\n%!" path);
               if print_transcript
               then (
                 printf "\n--- TRANSCRIPT (Game #1, seed=%d) ---\n" first.seed;
@@ -334,7 +333,7 @@ let serve_command =
        flag
          "-engine"
          (optional_with_default Match_runner.Engine_kind.Cr_engine engine_arg)
-         ~doc:"ENGINE cr | core (default: cr)"
+         ~doc:"ENGINE cr (default: cr)"
      and decision_timeout_sec =
        flag
          "-decision-timeout"
@@ -374,7 +373,10 @@ let serve_command =
      and max_turns =
        flag "-max-turns" (optional_with_default 25 int) ~doc:"INT max turns"
      and save_replay =
-       flag "-save-replay" (optional string) ~doc:"FILE save Sexp replay log"
+       flag
+         "-save-replay"
+         (optional string)
+         ~doc:"FILE save deterministic executable Sexp replay journal"
      in
      fun () ->
        if remote_seats < 0 || remote_seats > 4
@@ -462,10 +464,8 @@ let serve_command =
            Option.iter telemetry ~f:(fun tel ->
              printf "%s\n%!" (Openai_agent.Telemetry.summary_string tel));
            Option.iter save_replay ~f:(fun path ->
-             Out_channel.write_all
-               path
-               ~data:(Sexp.to_string_hum ([%sexp_of: Event.t list] m.events) ^ "\n");
-             printf "Saved replay to %s\n%!" path);
+             Replay_journal.save_file path m.replay_journal;
+             printf "Saved replay journal to %s\n%!" path);
            return ()))
 ;;
 
@@ -540,19 +540,101 @@ let agent_command =
 
 let replay_command =
   Command.basic
-    ~summary:"Render a saved Sexp event log into a readable playgroup transcript"
+    ~summary:"Render or deterministically verify a saved Sexp replay journal / event log"
     (let%map_open.Command file = anon ("REPLAY_FILE" %: string)
      and reveal_private =
        flag
          "-reveal-private"
          no_arg
          ~doc:" reveal hidden card draws and secret bluff/private plans"
+     and verify =
+       flag
+         "-verify"
+         no_arg
+         ~doc:
+           " Deterministically re-execute recorded steps through Cr_engine with runtime \
+            invariants enabled and verify bit-identical event digest"
      in
      fun () ->
-       let sexp = Sexp.load_sexp file in
-       let events = [%of_sexp: Event.t list] sexp in
-       List.iter events ~f:(fun ev ->
-         Option.iter (Event.to_transcript_line ~reveal_private ev) ~f:(Core.printf "%s\n")))
+       match Replay_journal.load_file file with
+       | Error err ->
+         Core.eprintf "Failed to load replay file %s: %s\n%!" file err;
+         Stdlib.exit 1
+       | Ok (Legacy_events events) ->
+         if verify
+         then (
+           Core.eprintf
+             "Error: %s is a legacy event-only replay log (no recorded steps); cannot \
+              run -verify.\n\
+              %!"
+             file;
+           Stdlib.exit 1)
+         else
+           List.iter events ~f:(fun ev ->
+             Option.iter (Event.to_transcript_line ~reveal_private ev) ~f:(Core.printf "%s\n"))
+       | Ok (Journal journal) ->
+         if verify
+         then (
+           match Replay_journal.verify ~check_invariants:true journal with
+           | Error err ->
+             Core.eprintf "REPLAY VERIFICATION FAILED (%s): %s\n%!" file err;
+             Stdlib.exit 1
+           | Ok report ->
+             Core.printf "%s\n%!" (Replay_journal.Verify_report.to_summary_string report))
+         else
+           List.iter journal.events ~f:(fun ev ->
+             Option.iter (Event.to_transcript_line ~reveal_private ev) ~f:(Core.printf "%s\n")))
+;;
+
+let eval_command =
+  Command.basic
+    ~summary:"Run offline deterministic tactical & political evaluation suite (zero LLM/network calls)"
+    (let%map_open.Command category_strs =
+       flag
+         "-category"
+         (listed string)
+         ~doc:
+           "NAME optional category filter (repeatable): combo_interruption | \
+            combat_and_lethal | stack_and_removal | political_pacts | resource_and_tempo"
+     and persona_str =
+       flag
+         "-persona"
+         (optional_with_default "politician" string)
+         ~doc:"NAME heuristic persona: politician | aggro | control | ramp (default: politician)"
+     and verbose =
+       flag "-verbose" no_arg ~doc:" print per-scenario action and grading rationale"
+     and json =
+       flag "-json" no_arg ~doc:" emit machine-readable JSON report instead of text summary"
+     in
+     fun () ->
+       let persona =
+         match Heuristic_agent.Persona.of_string persona_str with
+         | Some p -> p
+         | None ->
+           Core.eprintf
+             "Error: unknown -persona %S (expected: politician | aggro | control | ramp)\n%!"
+             persona_str;
+           Stdlib.exit 1
+       in
+       let categories =
+         List.map category_strs ~f:(fun s ->
+           match Tactical_eval.Category.of_string s with
+           | Some c -> c
+           | None ->
+             let valid =
+               List.map Tactical_eval.Category.all ~f:Tactical_eval.Category.to_string
+               |> String.concat ~sep:", "
+             in
+             Core.eprintf "Error: unknown -category %S (expected one of: %s)\n%!" s valid;
+             Stdlib.exit 1)
+       in
+       let categories_opt = if List.is_empty categories then None else Some categories in
+       let report =
+         Tactical_eval.evaluate_heuristic ~persona ?categories:categories_opt ()
+       in
+       if json
+       then Core.printf "%s\n%!" (Tactical_eval.Report.to_json_string ~pretty:true report)
+       else Core.printf "%s\n%!" (Tactical_eval.Report.to_summary_string ~verbose report))
 ;;
 
 let command =
@@ -562,5 +644,6 @@ let command =
     ; "serve", serve_command
     ; "agent", agent_command
     ; "replay", replay_command
+    ; "eval", eval_command
     ]
 ;;
