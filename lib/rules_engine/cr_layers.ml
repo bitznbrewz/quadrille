@@ -110,7 +110,9 @@ let is_basic_land_object (obj : Cr_object.t) =
 let base_characteristics (obj : Cr_object.t) : Evaluated_characteristics.t =
   let oracle = Option.value obj.copy_of ~default:obj.oracle in
   let colors =
-    List.dedup_and_sort oracle.mana_cost.colored ~compare:Card.Color.compare
+    if obj.is_token && Option.is_none obj.copy_of
+    then List.dedup_and_sort oracle.color_identity ~compare:Card.Color.compare
+    else List.dedup_and_sort oracle.mana_cost.colored ~compare:Card.Color.compare
   in
   let keywords = List.map oracle.keywords ~f:Cr_keyword.of_protocol_keyword in
   let keywords =

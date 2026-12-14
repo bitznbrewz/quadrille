@@ -28,6 +28,7 @@ module Journal_event = struct
         { actor : Seat.t
         ; command : Command.t
         }
+    | Max_seats_changed of { max_seats : int }
   [@@deriving sexp, compare, equal, yojson]
 
   type t =
@@ -243,6 +244,15 @@ let send_local_bounded (writer : Local_update.t Pipe.Writer.t) (update : Local_u
     true)
 ;;
 
+let rules_target_seats (room : room) = Int.clamp_exn room.max_seats ~min:2 ~max:4
+let rules_seat_indices (room : room) = List.init (rules_target_seats room) ~f:Fn.id
+
+let is_rules_lobby_occupied_seat (room : room) (seat : int) =
+  seat >= 0
+  && seat < 4
+  && (Hash_set.mem room.human_seats seat || Option.is_some room.rules_lobby_bots.(seat))
+;;
+
 let is_vacated_rules_lobby_seat (room : room) (seat : int) =
   seat >= 0
   && seat < 4
@@ -272,6 +282,10 @@ let compute_seats_readiness (room : room) : Protocol.Rules_seat_readiness.t list
   let state = History.state room.history in
   List.filter_map state.players ~f:(fun p ->
     if p.seat < 0 || p.seat >= 4
+    then None
+    else if Option.is_none room.rules_session
+            && Protocol.Rules_mode.equal room.rules_mode Protocol.Rules_mode.Rules_enforced
+            && not (is_rules_lobby_occupied_seat room p.seat)
     then None
     else if is_vacated_rules_lobby_seat room p.seat
     then None
@@ -325,8 +339,11 @@ let project_room_rules_state (room : room) ~(viewer : Viewer.t)
      | Protocol.Rules_mode.Rules_enforced ->
        let can_start, start_blocker =
          let seated = List.length seats_readiness in
-         if seated < 4
-         then false, Some (sprintf "Need 4 seated players (%d/4 seated)" seated)
+         if seated < 2
+         then false, Some (sprintf "Need at least 2 seated players (%d/2 minimum)" seated)
+         else if seated > 4
+         then
+           false, Some (sprintf "Rules-Enforced Commander supports 2-4 players (%d seated)" seated)
          else (
            match List.find seats_readiness ~f:(fun r -> not r.deck_valid) with
            | None -> true, None
@@ -820,6 +837,8 @@ module Manager = struct
       (match History.apply room.history ~actor command with
        | Ok (next_history, _logs) -> room.history <- next_history
        | Error _ -> ())
+    | Journal_event.Max_seats_changed { max_seats } ->
+      room.max_seats <- Int.clamp_exn max_seats ~min:Seat.min_seats ~max:Seat.max_seats
   ;;
 
   let quarantine_if_exists path =
@@ -1056,7 +1075,7 @@ module Manager = struct
           let vacated_rules_seat =
             if Protocol.Rules_mode.equal room.rules_mode Protocol.Rules_mode.Rules_enforced
             then
-              List.find [ 0; 1; 2; 3 ] ~f:(fun s ->
+              List.find (rules_seat_indices room) ~f:(fun s ->
                 s < State.player_count current_state && is_vacated_rules_lobby_seat room s)
             else None
           in
@@ -1079,7 +1098,7 @@ module Manager = struct
           | None ->
             let effective_max_seats =
               if Protocol.Rules_mode.equal room.rules_mode Protocol.Rules_mode.Rules_enforced
-              then Int.min room.max_seats 4
+              then rules_target_seats room
               else room.max_seats
             in
             if State.player_count current_state < effective_max_seats
@@ -1353,7 +1372,7 @@ module Manager = struct
            Ok seat
          | Error err -> Error (Error.to_string_hum err))
       | None ->
-        if State.player_count (History.state room.history) >= Int.min room.max_seats 4
+        if State.player_count (History.state room.history) >= rules_target_seats room
         then Error "No empty seats available in this room"
         else (
           match History.add_player room.history ~name:clean_name with
@@ -1409,44 +1428,38 @@ module Manager = struct
     then return (Error "Room must be in Rules-Enforced mode to start a rules game")
     else (
       let state = History.state room.history in
-      if State.player_count state < 4
+      let occupied_seats =
+        List.filter_map state.players ~f:(fun p ->
+          if is_rules_lobby_occupied_seat room p.seat then Some p.seat else None)
+        |> List.sort ~compare:Int.compare
+      in
+      let occupied_count = List.length occupied_seats in
+      if occupied_count < 2 || occupied_count > 4
       then
         return
           (Error
              (sprintf
-                "Rules-Enforced Commander requires 4 seated players (%d/4 seated)"
-                (State.player_count state)))
+                "Rules-Enforced Commander requires 2 to 4 seated players (%d seated)"
+                occupied_count))
       else (
         let missing_deck =
-          List.find [ 0; 1; 2; 3 ] ~f:(fun s -> Option.is_none room.rules_lobby_decks.(s))
+          List.find occupied_seats ~f:(fun s -> Option.is_none room.rules_lobby_decks.(s))
         in
         let player_name_of s =
           State.find_player state s
           |> Option.value_map ~default:(Seat.to_string s) ~f:(fun p -> p.name)
         in
-        let unowned_seat =
-          List.find [ 0; 1; 2; 3 ] ~f:(fun s ->
-            (not (Hash_set.mem room.human_seats s))
-            && Option.is_none room.rules_lobby_bots.(s))
-        in
-        match unowned_seat, missing_deck with
-        | Some s, _ ->
-          return
-            (Error
-               (sprintf
-                  "Seat %d (%s) is unoccupied; fill it with a player or bot before starting"
-                  (s + 1)
-                  (player_name_of s)))
-        | None, Some s ->
+        match missing_deck with
+        | Some s ->
           return
             (Error
                (sprintf
                   "Seat %d (%s) does not have a valid deck loaded"
                   (s + 1)
                   (player_name_of s)))
-        | None, None ->
+        | None ->
           let seats =
-            List.init 4 ~f:(fun seat ->
+            List.map occupied_seats ~f:(fun seat ->
               let deck = Option.value_exn room.rules_lobby_decks.(seat) in
               let name = player_name_of seat in
               let bot =
@@ -1841,7 +1854,7 @@ module Manager = struct
                          return ())
                        else (
                          let reusable_seat =
-                           List.find [ 0; 1; 2; 3 ] ~f:(fun s ->
+                           List.find (rules_seat_indices room) ~f:(fun s ->
                              s < State.player_count (History.state room.history)
                              && (not (Hash_set.mem room.human_seats s))
                              && Option.is_none room.rules_lobby_bots.(s)
@@ -1849,7 +1862,7 @@ module Manager = struct
                          in
                          if Option.is_none reusable_seat
                             && State.player_count (History.state room.history)
-                               >= Int.min room.max_seats 4
+                               >= rules_target_seats room
                          then (
                            send_err "No empty seats available in this room";
                            return ())
@@ -1921,7 +1934,7 @@ module Manager = struct
                                         "Spectators cannot add bots while human players are seated")
                                  else (
                                    let reuse_seat =
-                                     List.find [ 0; 1; 2; 3 ] ~f:(fun s ->
+                                     List.find (rules_seat_indices room) ~f:(fun s ->
                                        s < State.player_count (History.state room.history)
                                        && (not (Hash_set.mem room.human_seats s))
                                        && Option.is_none room.rules_lobby_bots.(s)
@@ -2156,7 +2169,7 @@ module Manager = struct
                  then (
                    (match mode with
                     | Protocol.Rules_mode.Rules_enforced ->
-                      room.max_seats <- 4;
+                      room.max_seats <- Int.clamp_exn room.max_seats ~min:2 ~max:4;
                       room.rules_mode <- Protocol.Rules_mode.Rules_enforced
                     | Protocol.Rules_mode.Manual ->
                       room.rules_mode <- Protocol.Rules_mode.Manual);
@@ -2236,7 +2249,12 @@ module Manager = struct
                           send_err "Rules-Enforced Commander supports at most 4 seats";
                           return ())
                         else (
-                          room.max_seats <- 4;
+                          let min_needed =
+                            Hash_set.fold room.human_seats ~init:2 ~f:(fun acc s ->
+                              Int.max acc (s + 1))
+                          in
+                          room.max_seats
+                          <- Int.clamp_exn (Int.max room.max_seats min_needed) ~min:2 ~max:4;
                           let manual_bot_seats = Hashtbl.keys room.bots in
                           let manual_bots = Hashtbl.data room.bots in
                           Hashtbl.clear room.bots;
@@ -2535,7 +2553,7 @@ module Manager = struct
                                 chosen
                               in
                               let seats_to_fill =
-                                List.filter_map [ 0; 1; 2; 3 ] ~f:(fun s ->
+                                List.filter_map (rules_seat_indices room) ~f:(fun s ->
                                   let current_count =
                                     State.player_count (History.state room.history)
                                   in
@@ -2593,7 +2611,7 @@ module Manager = struct
                                         State.player_count (History.state room.history)
                                       in
                                       let open_slots =
-                                        List.filter_map [ 0; 1; 2; 3 ] ~f:(fun s ->
+                                        List.filter_map (rules_seat_indices room) ~f:(fun s ->
                                           if s >= current_count
                                           then Some `Add
                                           else if is_vacated_rules_lobby_seat room s
@@ -2860,7 +2878,93 @@ module Manager = struct
                          (send_msg_bounded
                             writer
                             (Protocol.Server_msg.Error { seq = Some seq; message = msg })));
-                    return ())))))
+                    return ()))
+            | Ok (Protocol.Client_msg.Set_max_seats { seq; max_seats }) ->
+              (match !joined with
+               | None ->
+                 ignore
+                   (send_msg_bounded
+                      writer
+                      (Protocol.Server_msg.Error
+                         { seq = Some seq; message = "Must send Hello before changing table size" }));
+                 return ()
+               | Some (room, client) ->
+                 let send_err msg =
+                   ignore
+                     (send_msg_bounded
+                        writer
+                        (Protocol.Server_msg.Error { seq = Some seq; message = msg }))
+                 in
+                 if not (is_active_room t room)
+                 then (
+                   send_err "Room has been closed";
+                   return ())
+                 else if not (can_manage_bots room client)
+                 then (
+                   send_err "Spectators cannot change table size while human players are seated";
+                   return ())
+                 else if room.rules_starting
+                 then (
+                   send_err "Cannot change table size while starting a rules game";
+                   return ())
+                 else (
+                   let is_rules =
+                     Protocol.Rules_mode.equal
+                       room.rules_mode
+                       Protocol.Rules_mode.Rules_enforced
+                   in
+                   let min_allowed = Seat.min_seats in
+                   let max_allowed = if is_rules then 4 else Seat.max_seats in
+                   let active_session =
+                     match room.rules_session with
+                     | Some sess ->
+                       Protocol.Rules_game_phase.equal
+                         (Rules_session.phase sess)
+                         Protocol.Rules_game_phase.Active
+                     | None -> false
+                   in
+                   if active_session
+                   then (
+                     send_err "Cannot change table size while a rules game is active";
+                     return ())
+                   else if max_seats < min_allowed || max_seats > max_allowed
+                   then (
+                     send_err
+                       (sprintf
+                          "Table size must be between %d and %d players"
+                          min_allowed
+                          max_allowed);
+                     return ())
+                   else (
+                     let has_occupied_above =
+                       Hash_set.exists room.human_seats ~f:(fun s -> s >= max_seats)
+                       || Hashtbl.existsi room.bots ~f:(fun ~key:s ~data:_ -> s >= max_seats)
+                       || (is_rules
+                           && Array.existsi room.rules_lobby_bots ~f:(fun s b ->
+                                s >= max_seats && Option.is_some b))
+                     in
+                     if has_occupied_above
+                     then (
+                       send_err
+                         (sprintf
+                            "Remove seated players or bots above seat %d before shrinking table size"
+                            max_seats);
+                       return ())
+                     else (
+                       room.max_seats <- max_seats;
+                       ensure_persisted_initialized t room;
+                       record_journal_event
+                         t
+                         room
+                         (Journal_event.Max_seats_changed { max_seats });
+                       broadcast_room
+                         room
+                         ~new_logs:[]
+                         ~new_events:[]
+                         ~ack_for_conn:(Some (conn_id, seq));
+                       broadcast_rules_state room;
+                       broadcast_bots t room;
+                       return ())))))))
   ;;
 
   let flush_all t =

@@ -329,6 +329,7 @@ module Deed_tracker = struct
   type t =
     { mutable processed_count : int
     ; mutable max_seq : int
+    ; mutable active_seats : Seat.t list
     ; mutable current_attacker : Seat.t option
     ; mutable in_combat_damage : bool
     ; stack_casters : (Seat.t * int) Ids.Stack_item_id.Table.t
@@ -340,6 +341,7 @@ module Deed_tracker = struct
   let create () =
     { processed_count = 0
     ; max_seq = 0
+    ; active_seats = Seat.all
     ; current_attacker = None
     ; in_combat_damage = false
     ; stack_casters = Ids.Stack_item_id.Table.create ()
@@ -353,6 +355,9 @@ module Deed_tracker = struct
     let seq = Ids.Event_seq.to_int ev.seq in
     if seq > t.max_seq then t.max_seq <- seq;
     match ev.payload with
+    | Game_started { decks; _ } ->
+      let seats = List.map decks ~f:fst in
+      if not (List.is_empty seats) then t.active_seats <- seats
     | Turn_started _ ->
       t.current_attacker <- None;
       t.in_combat_damage <- false;
@@ -470,7 +475,11 @@ module Deed_tracker = struct
           let amt_s = String.prefix after idx |> String.strip in
           (match Int.of_string_opt amt_s with
            | Some amount ->
-             List.iter (Seat.opponents actor) ~f:(fun victim ->
+             let active_opps =
+               Seat.opponents actor
+               |> List.filter ~f:(fun s -> List.mem t.active_seats s ~equal:Seat.equal)
+             in
+             List.iter active_opps ~f:(fun victim ->
                emit
                  seq
                  (Table_talk.Public_deed.Spell_damage

@@ -21,6 +21,7 @@ export interface CardTileProps {
   castableHint?: boolean;
   castableLabel?: string;
   playableGlow?: boolean;
+  targetHighlight?: 'legal' | 'selected' | null;
   dimmed?: boolean;
   combatRole?: 'attacker' | 'blocker' | null;
   isDraggingOut?: boolean;
@@ -61,6 +62,7 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
     castableHint = false,
     castableLabel = 'CAST',
     playableGlow = false,
+    targetHighlight = null,
     dimmed = false,
     combatRole = null,
     isDraggingOut = false,
@@ -134,6 +136,8 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
     if (selected) classes.push('selected');
     if (castableHint) classes.push('castable-rim');
     if (playableGlow) classes.push('rules-playable');
+    if (targetHighlight === 'legal') classes.push('rules-target-legal');
+    if (targetHighlight === 'selected') classes.push('rules-target-selected');
     if (dimmed) classes.push('rules-dimmed');
     if (combatRole === 'attacker') classes.push('combat-attacker');
     if (combatRole === 'blocker') classes.push('combat-blocker');
@@ -236,6 +240,8 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
         {obj && (
           <>
             <div className="card-overlay-badges">
+              {targetHighlight === 'selected' && <span className="card-badge target-picked">✓ TARGET</span>}
+              {targetHighlight === 'legal' && <span className="card-badge target-legal">TARGET</span>}
               {combatRole === 'attacker' && <span className="card-badge atk">ATK</span>}
               {combatRole === 'blocker' && <span className="card-badge blk">BLK</span>}
               {obj.is_commander && <span className="card-badge cmd">CMDR</span>}

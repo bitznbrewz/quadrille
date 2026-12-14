@@ -31,6 +31,9 @@ interface TurnSkeletonBarProps {
   onRulesAction?: (action: RulesAction) => void;
   onSetStandingYield?: (y: RulesStandingYield | null) => void;
   onSetHoldPriority?: (hold: boolean) => void;
+  legalTargetStackIds?: ReadonlySet<number>;
+  selectedTargetStackId?: number | null;
+  onPickTargetStackItem?: (stackId: number) => void;
   onCommand: (c: Command) => number;
   onOpenStackModal: () => void;
   onOpenContextMenu: (e: React.MouseEvent, target: ContextMenuTarget) => void;
@@ -76,6 +79,9 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
     onRulesAction,
     onSetStandingYield,
     onSetHoldPriority,
+    legalTargetStackIds,
+    selectedTargetStackId = null,
+    onPickTargetStackItem,
     onCommand,
     onOpenStackModal,
     onOpenContextMenu,
@@ -279,14 +285,23 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
                   const isTargeted =
                     targetedStackIds.has(item.id) ||
                     (item.kind[0] === 'Card' && targetedObjectIds.has(item.kind[1]));
+                  const isLegalTargetStack = Boolean(legalTargetStackIds?.has(item.id));
+                  const isSelectedTargetStack = selectedTargetStackId === item.id;
 
                   return (
                     <div
                       key={item.id}
                       className={`stack-pill ${isTop ? 'top-of-stack' : ''} ${
                         isTargeted ? 'is-targeted' : ''
-                      } ${isAbility ? 'is-ability' : ''}`}
+                      } ${isAbility ? 'is-ability' : ''} ${
+                        isLegalTargetStack ? 'is-legal-target' : ''
+                      } ${isSelectedTargetStack ? 'is-selected-target' : ''}`}
                       data-arrow-anchor={`stack:${item.id}`}
+                      onClick={() => {
+                        if (isLegalTargetStack) {
+                          onPickTargetStackItem?.(item.id);
+                        }
+                      }}
                       onPointerEnter={(e) => {
                         if (tableStore.getDrag()) return;
                         if (card) {
@@ -329,7 +344,15 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
                         </span>
                       </div>
 
-                      {isTargeted && <span className="stack-targeted-tag">TARGETED</span>}
+                      {isSelectedTargetStack && (
+                        <span className="stack-target-pick-tag is-picked">✓ TARGET</span>
+                      )}
+                      {!isSelectedTargetStack && isLegalTargetStack && (
+                        <span className="stack-target-pick-tag">TARGET</span>
+                      )}
+                      {isTargeted && !isLegalTargetStack && (
+                        <span className="stack-targeted-tag">TARGETED</span>
+                      )}
 
                       {canAct && !isRulesEnforced && (
                         <div className="stack-pill-controls">

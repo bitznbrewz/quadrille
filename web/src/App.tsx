@@ -226,6 +226,7 @@ export const App: React.FC = () => {
     cardId: number;
     cardName: string;
     choices: RulesLegalChoice[];
+    selectedIndex: number | null;
   } | null>(null);
   // Store subscriptions — NOTE: App does NOT subscribe to hover, drag, selection, or optimistic positions!
   const { viewer, view, version, canUndo, catalog } = useTableView();
@@ -440,6 +441,14 @@ export const App: React.FC = () => {
     (hold_priority: boolean) => {
       const seq = seqRef.current++;
       sendMsg(['Set_rules_hold_priority', { seq, hold_priority }]);
+    },
+    [sendMsg],
+  );
+
+  const sendSetMaxSeats = useCallback(
+    (nextMaxSeats: number) => {
+      const seq = seqRef.current++;
+      sendMsg(['Set_max_seats', { seq, max_seats: nextMaxSeats }]);
     },
     [sendMsg],
   );
@@ -798,6 +807,71 @@ export const App: React.FC = () => {
     setPendingCardChoices(null);
   }, [pendingPromptKey]);
 
+  const needsTargetOrChoiceConfirmation = useCallback((choices: RulesLegalChoice[]): boolean => {
+    if (choices.length > 1) return true;
+    if (choices.length === 1) {
+      const only = choices[0];
+      return only.kind[0] === 'Cast_spell' && only.kind[1].target !== null;
+    }
+    return false;
+  }, []);
+
+  const rulesLegalTargets = useMemo(() => {
+    if (!isRulesActive || !pendingCardChoices) return null;
+    const legalObjectIds = new Set<number>();
+    const legalSeats = new Set<Seat>();
+    const legalStackIds = new Set<number>();
+    for (const c of pendingCardChoices.choices) {
+      if (c.kind[0] !== 'Cast_spell') continue;
+      const tgt = c.kind[1].target;
+      if (!tgt) continue;
+      if (tgt[0] === 'Permanent') legalObjectIds.add(tgt[1]);
+      else if (tgt[0] === 'Player') legalSeats.add(tgt[1]);
+      else if (tgt[0] === 'Stack_item') legalStackIds.add(tgt[1]);
+    }
+    if (legalObjectIds.size === 0 && legalSeats.size === 0 && legalStackIds.size === 0) {
+      return null;
+    }
+    return { legalObjectIds, legalSeats, legalStackIds };
+  }, [isRulesActive, pendingCardChoices?.choices]);
+
+  const rulesSelectedTarget = useMemo(() => {
+    if (!isRulesActive || !pendingCardChoices || pendingCardChoices.selectedIndex === null) {
+      return { selectedObjectId: null as number | null, selectedSeat: null as Seat | null, selectedStackId: null as number | null };
+    }
+    const selectedChoice =
+      pendingCardChoices.choices.find((c) => c.index === pendingCardChoices.selectedIndex) ?? null;
+    const selectedTarget =
+      selectedChoice && selectedChoice.kind[0] === 'Cast_spell' ? selectedChoice.kind[1].target : null;
+    return {
+      selectedObjectId: selectedTarget?.[0] === 'Permanent' ? selectedTarget[1] : null,
+      selectedSeat: selectedTarget?.[0] === 'Player' ? selectedTarget[1] : null,
+      selectedStackId: selectedTarget?.[0] === 'Stack_item' ? selectedTarget[1] : null,
+    };
+  }, [isRulesActive, pendingCardChoices]);
+
+  const handleSelectPendingChoiceIndex = useCallback((choiceIndex: number) => {
+    setPendingCardChoices((prev) =>
+      prev
+        ? {
+            ...prev,
+            selectedIndex: choiceIndex,
+          }
+        : null,
+    );
+  }, []);
+
+  const handleConfirmPendingChoice = useCallback(() => {
+    if (!pendingCardChoices || pendingCardChoices.selectedIndex === null) return;
+    const chosen = pendingCardChoices.choices.find(
+      (c) => c.index === pendingCardChoices.selectedIndex,
+    );
+    if (!chosen) return;
+    if (chosen.kind[0] === 'Play_land') sfx.drop();
+    else sfx.cast();
+    sendRulesAction(['Choose_legal_index', { index: chosen.index }]);
+  }, [pendingCardChoices, sendRulesAction]);
+
   const handleRulesCardClick = useCallback(
     (obj: VisibleObject, card: CardRef | null, isPlayable: boolean) => {
       if (!isRulesActive || !rulesState || !view) return;
@@ -808,24 +882,25 @@ export const App: React.FC = () => {
             (c.kind[0] === 'Play_land' && c.kind[1].card_id === obj.id) ||
             (c.kind[0] === 'Cast_spell' && c.kind[1].card_id === obj.id),
         );
-        if (matching.length === 1) {
-          if (matching[0].kind[0] === 'Play_land') {
-            sfx.drop();
-          } else {
-            sfx.cast();
-          }
-          sendRulesAction(['Choose_legal_index', { index: matching[0].index }]);
+        if (matching.length === 0) {
+          showToast('No legal play available for that card right now.');
           return;
         }
-        if (matching.length > 1) {
+        if (needsTargetOrChoiceConfirmation(matching)) {
           setPendingCardChoices({
             cardId: obj.id,
             cardName: card?.name ?? 'Spell',
             choices: matching,
+            selectedIndex: null,
           });
           return;
         }
-        showToast('No legal play available for that card right now.');
+        if (matching[0].kind[0] === 'Play_land') {
+          sfx.drop();
+        } else {
+          sfx.cast();
+        }
+        sendRulesAction(['Choose_legal_index', { index: matching[0].index }]);
         return;
       }
 
@@ -881,7 +956,16 @@ export const App: React.FC = () => {
         showToast('Not enough mana, timing not legal, or no legal target.');
       }
     },
-    [isRulesActive, rulesState, view, priorityChoices, sendRulesAction, mySeat, showToast],
+    [
+      isRulesActive,
+      rulesState,
+      view,
+      priorityChoices,
+      needsTargetOrChoiceConfirmation,
+      sendRulesAction,
+      mySeat,
+      showToast,
+    ],
   );
 
   const focusedOpponent = useMemo(
@@ -937,10 +1021,26 @@ export const App: React.FC = () => {
       if (mySeat === null) return;
 
       // In Rules-Enforced mode (Lobby, Active, or Finished), manual sandbox hotkeys are disabled.
+      // Enter confirms a selected target in Target Picker (unless focus is on Cancel).
       // Space passes CR priority only during an active Priority prompt when not on a button/link or Target Picker.
       if (isRulesEnforced) {
         const isInteractiveTarget =
           target && (target.tagName === 'BUTTON' || target.tagName === 'A');
+        const isCancelBtn =
+          target instanceof HTMLElement && target.dataset.targetCancel === 'true';
+        if (
+          !isCancelBtn &&
+          pendingCardChoices &&
+          pendingCardChoices.selectedIndex !== null &&
+          !e.metaKey &&
+          !e.ctrlKey &&
+          !e.altKey &&
+          e.key === 'Enter'
+        ) {
+          e.preventDefault();
+          handleConfirmPendingChoice();
+          return;
+        }
         if (
           !isInteractiveTarget &&
           !pendingCardChoices &&
@@ -1034,6 +1134,7 @@ export const App: React.FC = () => {
     isRulesEnforced,
     isRulesActive,
     pendingCardChoices,
+    handleConfirmPendingChoice,
     rulesState?.pending_prompt,
     sendRulesAction,
     sendCommand,
@@ -1054,8 +1155,33 @@ export const App: React.FC = () => {
     [sendMsg, showToast],
   );
 
+  const selectMatchingChoice = useCallback((matches: RulesLegalChoice[]) => {
+    setPendingCardChoices((prev) => {
+      if (!prev || matches.length === 0) return prev;
+      const curPos = matches.findIndex((m) => m.index === prev.selectedIndex);
+      const nextChoice =
+        curPos === -1 ? matches[0] : matches[(curPos + 1) % matches.length];
+      return { ...prev, selectedIndex: nextChoice.index };
+    });
+  }, []);
+
   const handlePickTargetObject = useCallback(
     (targetObjectId: number) => {
+      if (isRulesActive && pendingCardChoices && rulesLegalTargets) {
+        const matches = pendingCardChoices.choices.filter(
+          (c) =>
+            c.kind[0] === 'Cast_spell' &&
+            c.kind[1].target !== null &&
+            c.kind[1].target[0] === 'Permanent' &&
+            c.kind[1].target[1] === targetObjectId,
+        );
+        if (matches.length > 0) {
+          selectMatchingChoice(matches);
+        } else {
+          showToast(`Not a legal target for ${pendingCardChoices.cardName}.`);
+        }
+        return;
+      }
       if (pendingAttachSource !== null) {
         sendCommand(cmd.attach(pendingAttachSource, targetObjectId));
         setPendingAttachSource(null);
@@ -1064,17 +1190,56 @@ export const App: React.FC = () => {
         setPendingArrow(null);
       }
     },
-    [pendingAttachSource, pendingArrow, sendCommand],
+    [
+      isRulesActive,
+      pendingCardChoices,
+      rulesLegalTargets,
+      selectMatchingChoice,
+      pendingAttachSource,
+      pendingArrow,
+      sendCommand,
+      showToast,
+    ],
   );
 
   const handlePickTargetPlayer = useCallback(
     (targetSeat: Seat) => {
+      if (isRulesActive && pendingCardChoices && rulesLegalTargets) {
+        const matches = pendingCardChoices.choices.filter(
+          (c) =>
+            c.kind[0] === 'Cast_spell' &&
+            c.kind[1].target !== null &&
+            c.kind[1].target[0] === 'Player' &&
+            c.kind[1].target[1] === targetSeat,
+        );
+        if (matches.length > 0) {
+          selectMatchingChoice(matches);
+        }
+        return;
+      }
       if (pendingArrow !== null) {
         sendCommand(cmd.addTargetArrow(pendingArrow.source, ['Player', targetSeat]));
         setPendingArrow(null);
       }
     },
-    [pendingArrow, sendCommand],
+    [isRulesActive, pendingCardChoices, rulesLegalTargets, selectMatchingChoice, pendingArrow, sendCommand],
+  );
+
+  const handlePickTargetStackItem = useCallback(
+    (targetStackId: number) => {
+      if (!isRulesActive || !pendingCardChoices || !rulesLegalTargets) return;
+      const matches = pendingCardChoices.choices.filter(
+        (c) =>
+          c.kind[0] === 'Cast_spell' &&
+          c.kind[1].target !== null &&
+          c.kind[1].target[0] === 'Stack_item' &&
+          c.kind[1].target[1] === targetStackId,
+      );
+      if (matches.length > 0) {
+        selectMatchingChoice(matches);
+      }
+    },
+    [isRulesActive, pendingCardChoices, rulesLegalTargets, selectMatchingChoice],
   );
 
   const handleOpenContextMenu = useCallback((e: React.MouseEvent, target: ContextMenuTarget) => {
@@ -1134,7 +1299,7 @@ export const App: React.FC = () => {
                 className={selectedTableMode === 'Rules_enforced' ? 'is-selected' : ''}
                 onClick={() => {
                   setSelectedTableMode('Rules_enforced');
-                  setMaxSeatsInput(4);
+                  setMaxSeatsInput((prev) => Math.max(2, Math.min(4, prev)));
                 }}
               >
                 <span>Rules-Enforced (CR Engine)</span>
@@ -1179,19 +1344,24 @@ export const App: React.FC = () => {
               <label>
                 Table Size{' '}
                 {selectedTableMode === 'Rules_enforced'
-                  ? '(4-Player CR Commander)'
+                  ? '(2–4 Players · CR Commander)'
                   : '(new rooms)'}
               </label>
               <select
-                value={selectedTableMode === 'Rules_enforced' ? 4 : maxSeatsInput}
-                disabled={selectedTableMode === 'Rules_enforced'}
+                value={
+                  selectedTableMode === 'Rules_enforced'
+                    ? Math.max(2, Math.min(4, maxSeatsInput))
+                    : maxSeatsInput
+                }
                 onChange={(e) => setMaxSeatsInput(parseInt(e.target.value, 10))}
               >
-                {[2, 3, 4, 5, 6].map((n) => (
-                  <option key={n} value={n}>
-                    {n} Players
-                  </option>
-                ))}
+                {(selectedTableMode === 'Rules_enforced' ? [2, 3, 4] : [2, 3, 4, 5, 6]).map(
+                  (n) => (
+                    <option key={n} value={n}>
+                      {n} Players
+                    </option>
+                  ),
+                )}
               </select>
             </div>
             <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 16, cursor: 'pointer' }}>
@@ -1281,7 +1451,13 @@ export const App: React.FC = () => {
   }
 
   const pendingPickMode =
-    pendingAttachSource !== null ? 'attach' : pendingArrow !== null ? 'arrow' : 'none';
+    rulesLegalTargets !== null
+      ? 'rules-target'
+      : pendingAttachSource !== null
+        ? 'attach'
+        : pendingArrow !== null
+          ? 'arrow'
+          : 'none';
 
   const openPilePlayer = openPile && view ? view.players.find((p) => p.seat === openPile.seat) ?? null : null;
   const openPileObjects = openPilePlayer
@@ -1300,7 +1476,7 @@ export const App: React.FC = () => {
   const emptySeatCount =
     view && !ui.stressMode && !isRulesLocked
       ? isRulesLobby && rulesState
-        ? Math.max(0, 4 - rulesState.seats_readiness.length)
+        ? Math.max(0, Math.min(4, maxSeats) - rulesState.seats_readiness.length)
         : Math.max(0, maxSeats - view.players.length)
       : 0;
   const totalOpponentSlots = opponents.length + emptySeatCount;
@@ -1469,7 +1645,7 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {pendingPickMode !== 'none' && (
+      {(pendingPickMode === 'attach' || pendingPickMode === 'arrow') && (
         <div className="mode-banner">
           <span>
             {pendingPickMode === 'attach'
@@ -1512,6 +1688,7 @@ export const App: React.FC = () => {
               onFillBotsAndStart={sendFillBotsAndStartRules}
               onStartRulesGame={() => sendStartRulesGame(null)}
               onSwitchToManual={() => sendSetRulesMode(['Manual'])}
+              onSetMaxSeats={canManageBots ? sendSetMaxSeats : undefined}
             />
           ) : (
             <>
@@ -1551,6 +1728,10 @@ export const App: React.FC = () => {
                       rulesPlayerMeta={rulesPlayerMetaBySeat.get(opp.seat)}
                       attackingIds={isRulesLocked ? attackingIds : undefined}
                       blockingIds={isRulesLocked ? blockingIds : undefined}
+                      legalTargetObjectIds={rulesLegalTargets?.legalObjectIds}
+                      selectedTargetObjectId={rulesSelectedTarget.selectedObjectId}
+                      isLegalTargetPlayer={Boolean(rulesLegalTargets?.legalSeats.has(opp.seat))}
+                      isSelectedTargetPlayer={rulesSelectedTarget.selectedSeat === opp.seat}
                       pendingPickMode={pendingPickMode}
                       onCommand={sendCommand}
                       canControlBot={canManageBots}
@@ -1599,6 +1780,9 @@ export const App: React.FC = () => {
                 onRulesAction={sendRulesAction}
                 onSetStandingYield={sendSetStandingYield}
                 onSetHoldPriority={sendSetHoldPriority}
+                legalTargetStackIds={rulesLegalTargets?.legalStackIds}
+                selectedTargetStackId={rulesSelectedTarget.selectedStackId}
+                onPickTargetStackItem={handlePickTargetStackItem}
                 onCommand={sendCommand}
                 onOpenStackModal={() => setShowStackModal(true)}
                 onOpenContextMenu={handleOpenContextMenu}
@@ -1626,6 +1810,12 @@ export const App: React.FC = () => {
                       playableCardLabels={isRulesActive ? playableCardLabels : undefined}
                       attackingIds={isRulesLocked ? attackingIds : undefined}
                       blockingIds={isRulesLocked ? blockingIds : undefined}
+                      legalTargetObjectIds={rulesLegalTargets?.legalObjectIds}
+                      selectedTargetObjectId={rulesSelectedTarget.selectedObjectId}
+                      isLegalTargetPlayer={Boolean(
+                        rulesLegalTargets?.legalSeats.has(selfPlayer.seat),
+                      )}
+                      isSelectedTargetPlayer={rulesSelectedTarget.selectedSeat === selfPlayer.seat}
                       onRulesCardClick={handleRulesCardClick}
                       pendingPickMode={pendingPickMode}
                       onCommand={sendCommand}
@@ -1641,12 +1831,12 @@ export const App: React.FC = () => {
                     <TargetPickerOverlay
                       cardName={pendingCardChoices.cardName}
                       choices={pendingCardChoices.choices}
+                      selectedIndex={pendingCardChoices.selectedIndex}
                       view={view}
                       catalog={catalog}
                       mySeat={mySeat}
-                      onSelectChoice={(choice) =>
-                        sendRulesAction(['Choose_legal_index', { index: choice.index }])
-                      }
+                      onSelectIndex={handleSelectPendingChoiceIndex}
+                      onConfirm={handleConfirmPendingChoice}
                       onCancel={() => setPendingCardChoices(null)}
                     />
                   )}
@@ -1655,12 +1845,17 @@ export const App: React.FC = () => {
                     <ExternalPlaysBar
                       choices={externalPriorityChoices}
                       onTriggerCardChoices={(cardId, cardName, items) => {
-                        if (items.length === 1) {
+                        if (needsTargetOrChoiceConfirmation(items)) {
+                          setPendingCardChoices({
+                            cardId,
+                            cardName,
+                            choices: items,
+                            selectedIndex: null,
+                          });
+                        } else if (items.length === 1) {
                           if (items[0].kind[0] === 'Play_land') sfx.drop();
                           else sfx.cast();
                           sendRulesAction(['Choose_legal_index', { index: items[0].index }]);
-                        } else {
-                          setPendingCardChoices({ cardId, cardName, choices: items });
                         }
                       }}
                     />
@@ -1704,6 +1899,8 @@ export const App: React.FC = () => {
                   isRulesActive={isRulesLocked}
                   attackingIds={isRulesLocked ? attackingIds : undefined}
                   blockingIds={isRulesLocked ? blockingIds : undefined}
+                  legalTargetObjectIds={rulesLegalTargets?.legalObjectIds}
+                  selectedTargetObjectId={rulesSelectedTarget.selectedObjectId}
                   pendingPickMode={pendingPickMode}
                   onCommand={sendCommand}
                   onOpenContextMenu={handleOpenContextMenu}

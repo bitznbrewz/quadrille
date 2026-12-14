@@ -534,20 +534,12 @@ let choose_options_schema ~max_idx : Yojson.Safe.t =
     ]
 ;;
 
-let talk_schema : Yojson.Safe.t =
-  let seat_enum =
-    `Assoc
-      [ "type", `String "string"
-      ; ( "enum"
-        , `List
-            [ `String "none"
-            ; `String "Seat_0"
-            ; `String "Seat_1"
-            ; `String "Seat_2"
-            ; `String "Seat_3"
-            ] )
-      ]
+let talk_schema_for_seats (seats : Seat.t list) : Yojson.Safe.t =
+  let seat_strings =
+    let active = if List.is_empty seats then Seat.all else seats in
+    `String "none" :: List.map active ~f:(fun s -> `String (Seat.to_string s))
   in
+  let seat_enum = `Assoc [ "type", `String "string"; "enum", `List seat_strings ] in
   `Assoc
     [ "type", `String "object"
     ; ( "properties"
@@ -901,7 +893,7 @@ let salvage_deal_intent ~speaker ~trigger ~text raw =
 (** Shared static prefix identical across all 4 seats and all concurrent pods
     to maximize Flare / llama.cpp prefix KV-cache reuse. *)
 let shared_rules_prefix =
-  "You are playing 4-player Magic: The Gathering Commander (40 life, 21 combat commander \
+  "You are playing multiplayer Magic: The Gathering Commander (2-4 players, 40 life, 21 combat commander \
    damage, APNAP stack) enforced by an authoritative OCaml rules engine.\n\
    Table deals are strictly non-binding. Base threat evaluation on actual public deeds, \
    trust scores, grudges, and board state. Respond ONLY with a compact JSON object \
@@ -973,7 +965,11 @@ let create
     | Rpc_protocol.Decision_tier.Tier_1_routine -> tier_1
     | Tier_2_strategic -> Option.value tier_2 ~default:tier_1
   in
-  let social_ledger_str () =
+  let social_ledger_str ~(view : View.Seat_view.t) () =
+    let active_seats = List.map view.players ~f:(fun p -> p.seat) in
+    ledger_ref
+    := Option.map !ledger_ref ~f:(fun l ->
+         Table_talk.Social_ledger.filter_seats l ~seats:active_seats);
     Option.map !ledger_ref ~f:Table_talk.Social_ledger.to_prompt_text
   in
   let make_fallback_decision ~err ~latency_ms ~finish_reason ~decision_id ~tier ~view ~prompt ~retry_error =
@@ -1045,7 +1041,7 @@ let create
     let stateless_board_text () =
       View.Seat_view.to_prompt_text
         ~include_verbatim_talk:false
-        ?social_ledger:(social_ledger_str ())
+        ?social_ledger:(social_ledger_str ~view ())
         view
     in
     match prompt with
@@ -1067,7 +1063,7 @@ let create
       let board_text, pending_delta =
         View.Seat_view.to_delta_prompt_text
           ~include_verbatim_talk:false
-          ?social_ledger:(social_ledger_str ())
+          ?social_ledger:(social_ledger_str ~view ())
           ~history:!priority_history_ref
           view
       in
@@ -1374,7 +1370,7 @@ let create
     let board_text =
       View.Seat_view.to_prompt_text
         ~include_verbatim_talk:true
-        ?social_ledger:(social_ledger_str ())
+        ?social_ledger:(social_ledger_str ~view ())
         view
     in
     let talk_instructions =
@@ -1427,7 +1423,7 @@ let create
         ~history_turns:[]
         ~user_prompt
         ~schema_name:"commander_table_talk"
-        ~schema:talk_schema
+        ~schema:(talk_schema_for_seats (List.map view.players ~f:(fun p -> p.seat)))
     with
     | Error (Invalid_json_content { err; latency_ms; finish_reason = _; raw_content }) ->
       (* Salvage partial talk JSON if [speak] and [text] completed before max_tokens *)

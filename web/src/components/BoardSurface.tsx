@@ -47,7 +47,9 @@ export interface BoardSurfaceProps {
   onRulesCardClick?: (obj: VisibleObject, card: CardRef | null, isPlayable: boolean) => void;
   attackingIds?: ReadonlySet<number>;
   blockingIds?: ReadonlySet<number>;
-  pendingPickMode: 'none' | 'attach' | 'arrow';
+  legalTargetObjectIds?: ReadonlySet<number>;
+  selectedTargetObjectId?: number | null;
+  pendingPickMode: 'none' | 'attach' | 'arrow' | 'rules-target';
   onCommand: (c: Command) => number;
   onOpenContextMenu: (e: React.MouseEvent, target: ContextMenuTarget) => void;
   onPickTargetObject: (objectId: number) => void;
@@ -132,6 +134,8 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
     onRulesCardClick,
     attackingIds,
     blockingIds,
+    legalTargetObjectIds,
+    selectedTargetObjectId = null,
     pendingPickMode,
     onCommand,
     onOpenContextMenu,
@@ -192,14 +196,15 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
         }
       }
 
-      // Auto-stack identical untapped tokens or basic lands, excluding combat/playable permanents
+      // Auto-stack identical untapped tokens or basic lands, excluding combat/playable/targetable permanents
       const stackableObjects =
-        attackingIds || blockingIds || playableCardIds
+        attackingIds || blockingIds || playableCardIds || legalTargetObjectIds
           ? objects.filter(
               (o) =>
                 !attackingIds?.has(o.id) &&
                 !blockingIds?.has(o.id) &&
-                !playableCardIds?.has(o.id),
+                !playableCardIds?.has(o.id) &&
+                !legalTargetObjectIds?.has(o.id),
             )
           : objects;
       const { hiddenByStack, stackSizeForRep } = computeAutoStackGroups(
@@ -489,6 +494,12 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
           const anchorId = arrowAnchorScope === 'drawer' ? `drawer:obj:${obj.id}` : `obj:${obj.id}`;
 
           const isPlayableOnBoard = Boolean(isRulesActive && isSelf && playableCardIds?.has(obj.id));
+          const targetHighlight: 'legal' | 'selected' | null =
+            selectedTargetObjectId === obj.id
+              ? 'selected'
+              : legalTargetObjectIds?.has(obj.id)
+                ? 'legal'
+                : null;
           return (
             <div
               key={obj.id}
@@ -497,7 +508,14 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
                 transform: `translate3d(${leftPx.toFixed(1)}px, ${topPx.toFixed(1)}px, 0)`,
                 width: metrics.cardW,
                 height: metrics.cardH,
-                zIndex: isSelected ? node.zIndex + 200 : node.zIndex,
+                zIndex:
+                  targetHighlight === 'selected'
+                    ? node.zIndex + 260
+                    : targetHighlight === 'legal'
+                      ? node.zIndex + 220
+                      : isSelected
+                        ? node.zIndex + 200
+                        : node.zIndex,
               }}
             >
               <CardTile
@@ -507,9 +525,10 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
                 size="fill"
                 imageTier={imageTier}
                 selected={isSelected}
-                castableHint={isPlayableOnBoard}
+                castableHint={isPlayableOnBoard && targetHighlight === null}
                 castableLabel={playableCardLabels?.get(obj.id) ?? 'ACT'}
-                playableGlow={isPlayableOnBoard}
+                playableGlow={isPlayableOnBoard && targetHighlight === null}
+                targetHighlight={targetHighlight}
                 combatRole={
                   attackingIds?.has(obj.id)
                     ? 'attacker'

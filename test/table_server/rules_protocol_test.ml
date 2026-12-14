@@ -172,6 +172,7 @@ let%expect_test "Rules protocol JSON round-trips and TypeScript wire format comp
     ; {|["Set_rules_standing_yield",{"seq":9,"standing_yield":null}]|}
     ; {|["Set_rules_standing_yield",{"seq":10,"standing_yield":["Wake_on_high_leverage"]}]|}
     ; {|["Set_rules_hold_priority",{"seq":11,"hold_priority":true}]|}
+    ; {|["Set_max_seats",{"seq":12,"max_seats":2}]|}
     ]
   in
   List.iter ts_wire_payloads ~f:(fun raw ->
@@ -225,6 +226,7 @@ let%expect_test "Rules protocol JSON round-trips and TypeScript wire format comp
     OK: (Set_rules_standing_yield(seq 9)(standing_yield()))
     OK: (Set_rules_standing_yield(seq 10)(standing_yield(Wake_on_high_leverage)))
     OK: (Set_rules_hold_priority(seq 11)(hold_priority true))
+    OK: (Set_max_seats(seq 12)(max_seats 2))
     |}]
 ;;
 

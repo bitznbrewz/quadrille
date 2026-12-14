@@ -298,6 +298,10 @@ module Client_msg : sig
         { seq : int
         ; hold_priority : bool
         }
+    | Set_max_seats of
+        { seq : int
+        ; max_seats : int
+        }
   [@@deriving sexp, compare, equal, yojson]
 end
 

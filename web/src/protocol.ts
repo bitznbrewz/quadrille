@@ -497,6 +497,7 @@ export type ClientMsg =
   | ['Rules_action', { seq: number; action: RulesAction }]
   | ['Set_rules_standing_yield', { seq: number; standing_yield?: RulesStandingYield | null }]
   | ['Set_rules_hold_priority', { seq: number; hold_priority: boolean }]
+  | ['Set_max_seats', { seq: number; max_seats: number }]
   | ['Ping', { ts: number }];
 
 export interface ServerViewPayload {

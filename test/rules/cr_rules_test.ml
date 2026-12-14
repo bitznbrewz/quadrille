@@ -3983,3 +3983,307 @@ let%expect_test "Playful Shove deals 1 damage to target player, draws 1 card, an
     Playful Shove: stack_ok=true life=40->39 hand=8->7->8 life_events=[Seat_1:40->39(Playful Shove)]
     |}]
 ;;
+
+let%expect_test "Variable player counts (2-player and 3-player Commander) and Turn 1 draw rule" =
+  let pod4 = Sample_decks.default_pod in
+  let single_seat_err =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 701)
+      ~seed:1
+      ~enable_talk:false
+      ~decks:(List.take pod4 1)
+      ()
+    |> Result.is_error
+  in
+  (* 2-player game: Seat_0 skips Turn 1 draw (7 cards), Seat_1 draws on Turn 1 (8 cards) *)
+  let eng2 =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 702)
+      ~seed:11
+      ~enable_talk:false
+      ~decks:(List.take pod4 2)
+      ()
+    |> Result.ok_or_failwith
+  in
+  let seats2 = Cr_engine.Inspect.seats eng2 |> List.length in
+  let view2_players = List.length (Cr_engine.project_for_seat eng2 Seat_0).players in
+  let _ =
+    pass_until_phase_or_prompt eng2 ~stop_on:(fun seat _ ->
+      Seat.equal seat Seat_0 && Phase.equal (Cr_engine.Inspect.phase eng2) Precombat_main)
+  in
+  let s0_t1_hand_2p = List.length (Cr_engine.Inspect.hand eng2 Seat_0) in
+  let _ =
+    pass_until_phase_or_prompt eng2 ~stop_on:(fun seat _ ->
+      Seat.equal seat Seat_1 && Phase.equal (Cr_engine.Inspect.phase eng2) Precombat_main)
+  in
+  let s1_t1_hand_2p = List.length (Cr_engine.Inspect.hand eng2 Seat_1) in
+  (* Eliminating Seat_1 immediately wins the 2-player game for Seat_0 *)
+  Cr_engine.Inspect.set_life eng2 Seat_1 0;
+  Cr_engine.Inspect.run_sbas_and_flush_triggers eng2;
+  let winner_2p =
+    match Cr_engine.advance eng2 with
+    | Finished (Winner winner) -> Seat.to_string winner
+    | _ -> "not_finished"
+  in
+  (* 3-player game: Seat_0 DOES draw on Turn 1 (8 cards, CR 103.8c multiplayer rule) *)
+  let eng3 =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 703)
+      ~seed:11
+      ~enable_talk:false
+      ~decks:(List.take pod4 3)
+      ()
+    |> Result.ok_or_failwith
+  in
+  let seats3 = Cr_engine.Inspect.seats eng3 |> List.length in
+  let view3_players = List.length (Cr_engine.project_for_seat eng3 Seat_0).players in
+  let _ =
+    pass_until_phase_or_prompt eng3 ~stop_on:(fun seat _ ->
+      Seat.equal seat Seat_0 && Phase.equal (Cr_engine.Inspect.phase eng3) Precombat_main)
+  in
+  let s0_t1_hand_3p = List.length (Cr_engine.Inspect.hand eng3 Seat_0) in
+  printf
+    "single_seat_rejected=%b | 2p: seats=%d view_players=%d s0_hand=%d s1_hand=%d winner=%s | 3p: seats=%d view_players=%d s0_hand=%d\n"
+    single_seat_err
+    seats2
+    view2_players
+    s0_t1_hand_2p
+    s1_t1_hand_2p
+    winner_2p
+    seats3
+    view3_players
+    s0_t1_hand_3p;
+  [%expect
+    {|
+    single_seat_rejected=true | 2p: seats=2 view_players=2 s0_hand=7 s1_hand=8 winner=Seat_0 | 3p: seats=3 view_players=3 s0_hand=8
+    |}]
+;;
+
+let%expect_test "Vanishing Verse enumerates all monocolored permanents and clears Smart Yield on cast" =
+  let pod = load_playgroup_pod () in
+  let eng = make_test_engine () in
+  let _p = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Plains") in
+  let _s = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Swamp") in
+  let mono_opp =
+    Cr_engine.Inspect.put_on_battlefield
+      eng
+      ~owner:Seat_1
+      (mk_card ~generic:1 ~colored:[ B; B ] ~types:[ Enchantment ] "Phyrexian Arena")
+  in
+  let mono_self =
+    Cr_engine.Inspect.put_on_battlefield
+      eng
+      ~owner:Seat_0
+      (mk_card ~generic:0 ~colored:[ W ] ~power:1 ~toughness:1 "Soul Warden")
+  in
+  let _colorless =
+    Cr_engine.Inspect.put_on_battlefield
+      eng
+      ~owner:Seat_1
+      (mk_card ~generic:1 ~colored:[] ~types:[ Artifact ] "Sol Ring")
+  in
+  let _multicolor =
+    Cr_engine.Inspect.put_on_battlefield
+      eng
+      ~owner:Seat_1
+      (mk_card ~generic:2 ~colored:[ W; B ] ~power:1 ~toughness:1 "Elenda, the Dusk Rose")
+  in
+  let verse =
+    Cr_engine.Inspect.put_in_hand eng ~owner:Seat_0 (find_pod_card pod "Vanishing Verse")
+  in
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
+  let target_ids =
+    match Cr_engine.advance eng with
+    | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+      let verse_choices =
+        List.filter_mapi choices ~f:(fun idx c ->
+          match c with
+          | Cast_spell { card_id; target = Some (Permanent tid); _ }
+            when Ids.Card_instance_id.equal card_id verse.id -> Some (idx, tid)
+          | _ -> None)
+      in
+      let opp_choice_idx =
+        List.find_map_exn verse_choices ~f:(fun (idx, tid) ->
+          if Ids.Card_instance_id.equal tid mono_opp.id then Some idx else None)
+      in
+      (* Set Wake_on_high_leverage while prompt is open and verify casting clears it *)
+      Cr_engine.Inspect.set_standing_yield eng Seat_0 (Some Wake_on_high_leverage);
+      Cr_engine.apply_action
+        eng
+        Seat_0
+        (Choose_legal_index { index = opp_choice_idx; mana_constraint = None })
+      |> Result.ok_or_failwith;
+      List.map verse_choices ~f:snd
+    | _ -> assert false
+  in
+  let yield_after_cast = Option.is_none (Cr_engine.Inspect.standing_yield eng Seat_0) in
+  let has_mono_opp = List.mem target_ids mono_opp.id ~equal:Ids.Card_instance_id.equal in
+  let has_mono_self = List.mem target_ids mono_self.id ~equal:Ids.Card_instance_id.equal in
+  Cr_engine.Inspect.resolve_all_stack eng;
+  let opp_exiled =
+    List.exists (Cr_engine.Inspect.exile eng Seat_1) ~f:(fun o ->
+      Ids.Card_instance_id.equal o.id mono_opp.id)
+  in
+  printf
+    "verse_targets=%d has_mono_opp=%b has_mono_self=%b yield_cleared=%b opp_exiled=%b\n"
+    (List.length target_ids)
+    has_mono_opp
+    has_mono_self
+    yield_after_cast
+    opp_exiled;
+  [%expect
+    {|
+    verse_targets=2 has_mono_opp=true has_mono_self=true yield_cleared=true opp_exiled=true
+    |}]
+;;
+
+let%expect_test "Non-contiguous seats (Seat_0 + Seat_2), token color targeting, Deed_tracker/Social_ledger filtering, and rejected cast preserves standing_yield" =
+  let pod4 = Sample_decks.default_pod in
+  let d0 = snd (List.nth_exn pod4 0) in
+  let d2 = snd (List.nth_exn pod4 2) in
+  let eng =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 704)
+      ~seed:19
+      ~enable_talk:false
+      ~decks:[ Seat_0, d0; Seat_2, d2 ]
+      ()
+    |> Result.ok_or_failwith
+  in
+  (* Seat_0 Turn 1: skips first draw (7 cards), then passes to Seat_2 Turn 1 (8 cards),
+     then wraps back to Seat_0 Turn 2 (turn counter increments to 2!) *)
+  let _ =
+    pass_until_phase_or_prompt eng ~stop_on:(fun seat _ ->
+      Seat.equal seat Seat_0 && Phase.equal (Cr_engine.Inspect.phase eng) Precombat_main)
+  in
+  let s0_t1_hand = List.length (Cr_engine.Inspect.hand eng Seat_0) in
+  let _ =
+    pass_until_phase_or_prompt eng ~stop_on:(fun seat _ ->
+      Seat.equal seat Seat_2 && Phase.equal (Cr_engine.Inspect.phase eng) Precombat_main)
+  in
+  let s2_t1_hand = List.length (Cr_engine.Inspect.hand eng Seat_2) in
+  let _ =
+    pass_until_phase_or_prompt eng ~stop_on:(fun seat _ ->
+      Seat.equal seat Seat_0 && Cr_engine.Inspect.turn eng = 2)
+  in
+  let wrapped_turn = Cr_engine.Inspect.turn eng in
+  (* Social_ledger & Deed_tracker must exclude unseated Seat_1 and Seat_3 *)
+  let ledger =
+    Table_talk.Social_ledger.empty ~self:Seat_0
+    |> Table_talk.Social_ledger.filter_seats ~seats:(Cr_engine.Inspect.seats eng)
+  in
+  let ledger_seats =
+    List.map ledger.trust_scores ~f:(fun (s, _) -> Seat.to_string s)
+    |> String.concat ~sep:","
+  in
+  let tracker = Event.Deed_tracker.create () in
+  let _max_seq, _ = Event.Deed_tracker.advance tracker (Cr_engine.events eng) in
+  let burn_event : Event.t =
+    { seq = Ids.Event_seq.of_int 9999
+    ; turn = 2
+    ; payload =
+        Stack_resolved
+          { stack_id = Ids.Stack_item_id.of_int 50
+          ; controller = Seat_0
+          ; card_name = "Purphoros Ping"
+          ; effect_summary = "Entered battlefield and dealt 2 to each opponent"
+          }
+    }
+  in
+  let _, burn_deeds = Event.Deed_tracker.advance tracker (Cr_engine.events eng @ [ burn_event ]) in
+  let deed_victims =
+    List.filter_map burn_deeds ~f:(function
+      | Table_talk.Public_deed.Spell_damage { victim; _ } -> Some (Seat.to_string victim)
+      | _ -> None)
+    |> String.concat ~sep:","
+  in
+  (* Token color test: Generous Gift creates a monocolored green Elephant token;
+     Vanishing Verse must recognize that monocolored token as a legal target! *)
+  let pod = load_playgroup_pod () in
+  let eng_tok = make_test_engine () in
+  let _p1 = Cr_engine.Inspect.put_on_battlefield eng_tok ~owner:Seat_0 (find_pod_card pod "Plains") in
+  let _p2 = Cr_engine.Inspect.put_on_battlefield eng_tok ~owner:Seat_0 (find_pod_card pod "Plains") in
+  let _p3 = Cr_engine.Inspect.put_on_battlefield eng_tok ~owner:Seat_0 (find_pod_card pod "Plains") in
+  let _s1 = Cr_engine.Inspect.put_on_battlefield eng_tok ~owner:Seat_0 (find_pod_card pod "Swamp") in
+  let _s2 = Cr_engine.Inspect.put_on_battlefield eng_tok ~owner:Seat_0 (find_pod_card pod "Swamp") in
+  let _s3 = Cr_engine.Inspect.put_on_battlefield eng_tok ~owner:Seat_0 (find_pod_card pod "Swamp") in
+  let sol_ring =
+    Cr_engine.Inspect.put_on_battlefield
+      eng_tok
+      ~owner:Seat_1
+      (mk_card ~generic:1 ~colored:[] ~types:[ Artifact ] "Sol Ring")
+  in
+  let gift =
+    Cr_engine.Inspect.put_in_hand eng_tok ~owner:Seat_0 (find_pod_card pod "Generous Gift")
+  in
+  let verse =
+    Cr_engine.Inspect.put_in_hand eng_tok ~owner:Seat_0 (find_pod_card pod "Vanishing Verse")
+  in
+  Cr_engine.Inspect.set_phase eng_tok ~active:Seat_0 Precombat_main;
+  (* Cast Generous Gift targeting Sol Ring -> creates a 3/3 green Elephant token for Seat_1 *)
+  (match Cr_engine.advance eng_tok with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; target = Some (Permanent tid); _ } ->
+           Ids.Card_instance_id.equal card_id gift.id
+           && Ids.Card_instance_id.equal tid sol_ring.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action
+       eng_tok
+       Seat_0
+       (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  Cr_engine.Inspect.resolve_all_stack eng_tok;
+  let elephant =
+    List.find_exn (Cr_engine.Inspect.battlefield eng_tok) ~f:(fun o ->
+      o.is_token && String.equal o.oracle.name "Elephant")
+  in
+  (* Verify Vanishing Verse sees the monocolored Elephant token, and a rejected cast keeps standing_yield! *)
+  let token_targetable, yield_kept_on_reject =
+    match Cr_engine.advance eng_tok with
+    | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+      let verse_idx_opt =
+        find_choice_idx choices ~f:(function
+          | Cast_spell { card_id; target = Some (Permanent tid); _ } ->
+            Ids.Card_instance_id.equal card_id verse.id
+            && Ids.Card_instance_id.equal tid elephant.id
+          | _ -> false)
+      in
+      let idx = Option.value_exn verse_idx_opt in
+      Cr_engine.Inspect.set_standing_yield eng_tok Seat_0 (Some Wake_on_high_leverage);
+      (* Impossible leave_open constraint causes finish_cast_spell to reject *)
+      let reject_res =
+        Cr_engine.apply_action
+          eng_tok
+          Seat_0
+          (Choose_legal_index
+             { index = idx; mana_constraint = Some { leave_open = [ W; W; B; B ] } })
+      in
+      assert (Result.is_error reject_res);
+      let kept =
+        Option.equal
+          Action.Standing_yield.equal
+          (Cr_engine.Inspect.standing_yield eng_tok Seat_0)
+          (Some Wake_on_high_leverage)
+      in
+      true, kept
+    | _ -> assert false
+  in
+  printf
+    "gap_seats: s0_t1=%d s2_t1=%d wrapped_turn=%d ledger=[%s] deeds=[%s] | token_targetable=%b yield_kept_on_reject=%b\n"
+    s0_t1_hand
+    s2_t1_hand
+    wrapped_turn
+    ledger_seats
+    deed_victims
+    token_targetable
+    yield_kept_on_reject;
+  [%expect
+    {|
+    gap_seats: s0_t1=7 s2_t1=8 wrapped_turn=2 ledger=[Seat_2] deeds=[Seat_2] | token_targetable=true yield_kept_on_reject=true
+    |}]
+;;

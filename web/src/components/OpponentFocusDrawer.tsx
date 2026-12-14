@@ -18,7 +18,9 @@ interface OpponentFocusDrawerProps {
   isRulesActive?: boolean;
   attackingIds?: ReadonlySet<number>;
   blockingIds?: ReadonlySet<number>;
-  pendingPickMode: 'none' | 'attach' | 'arrow';
+  legalTargetObjectIds?: ReadonlySet<number>;
+  selectedTargetObjectId?: number | null;
+  pendingPickMode: 'none' | 'attach' | 'arrow' | 'rules-target';
   onCommand: (c: Command) => number;
   onOpenContextMenu: (e: React.MouseEvent, target: ContextMenuTarget) => void;
   onOpenPile: (seat: Seat, pile: 'graveyard' | 'exile' | 'command') => void;
@@ -39,6 +41,8 @@ export const OpponentFocusDrawer: React.FC<OpponentFocusDrawerProps> = ({
   isRulesActive = false,
   attackingIds,
   blockingIds,
+  legalTargetObjectIds,
+  selectedTargetObjectId = null,
   pendingPickMode,
   onCommand,
   onOpenContextMenu,
@@ -99,6 +103,8 @@ export const OpponentFocusDrawer: React.FC<OpponentFocusDrawerProps> = ({
           isRulesActive={isRulesActive}
           attackingIds={attackingIds}
           blockingIds={blockingIds}
+          legalTargetObjectIds={legalTargetObjectIds}
+          selectedTargetObjectId={selectedTargetObjectId}
           pendingPickMode={pendingPickMode}
           onCommand={onCommand}
           onOpenContextMenu={onOpenContextMenu}

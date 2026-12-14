@@ -50,6 +50,7 @@ type bot_seat_state =
 type t =
   { game_id : P_ids.Game_id.t
   ; engine : Cr_engine.t
+  ; seats : P_seat.t list
   ; seat_names : string array
   ; commander_names : string array
   ; bot_configs : bot_seat_state option array
@@ -165,6 +166,7 @@ let safe_fallback_action (prompt : P_action.Prompt_kind.t) : P_action.t =
 ;;
 
 let proto_seat_of_int seat = P_seat.of_int seat
+let is_seated t ps = List.mem t.seats ps ~equal:P_seat.equal
 
 let seat_name_fn t (s : P_seat.t) =
   let idx = P_seat.to_int s in
@@ -488,111 +490,127 @@ let create
   match !dup_or_bad with
   | Some err -> return (Error err)
   | None ->
-    if Array.exists by_seat ~f:Option.is_none
-    then return (Error "Rules-Enforced Commander requires all 4 seats (seats 1-4) with valid decks")
+    let active_seats =
+      List.filter_map P_seat.all ~f:(fun ps ->
+        let idx = P_seat.to_int ps in
+        Option.map by_seat.(idx) ~f:(fun setup -> ps, setup))
+    in
+    let seat_count = List.length active_seats in
+    if seat_count < 2 || seat_count > 4
+    then
+      return
+        (Error
+           (sprintf
+              "Rules-Enforced Commander requires 2 to 4 seats with valid decks (got %d)"
+              seat_count))
     else (
-      let setups = Array.map by_seat ~f:(fun o -> Option.value_exn o) in
-      let decks =
-        List.map P_seat.all ~f:(fun ps ->
-          let idx = P_seat.to_int ps in
-          ps, setups.(idx).deck.deck)
-      in
+      let seats_list = List.map active_seats ~f:fst in
+      let decks = List.map active_seats ~f:(fun (ps, setup) -> ps, setup.deck.deck) in
       let game_id = P_ids.Game_id.of_int (Int.abs (String.hash room_code) lxor seed) in
       match Cr_engine.create ~game_id ~seed ~max_turns ~enable_talk:true ~decks () with
       | Error err -> return (Error err)
       | Ok engine ->
-        let seat_names = Array.map setups ~f:(fun s -> s.name) in
-        let commander_names = Array.map setups ~f:(fun s -> s.deck.commander_name) in
+        let seat_names =
+          Array.init 4 ~f:(fun idx ->
+            let default_name = P_seat.to_string (Option.value_exn (P_seat.of_int idx)) in
+            Option.value_map by_seat.(idx) ~default:default_name ~f:(fun s -> s.name))
+        in
+        let commander_names =
+          Array.init 4 ~f:(fun idx ->
+            Option.value_map by_seat.(idx) ~default:"" ~f:(fun s -> s.deck.commander_name))
+        in
         let art_by_name =
-          Array.to_list setups
-          |> List.map ~f:(fun s -> s.deck.card_art)
-          |> merge_art_maps
+          List.map active_seats ~f:(fun (_, s) -> s.deck.card_art) |> merge_art_maps
         in
         let%map bot_list =
           Deferred.List.init ~how:`Sequential 4 ~f:(fun idx ->
-            let setup = setups.(idx) in
-            match setup.bot with
+            match by_seat.(idx) with
             | None -> return None
-            | Some spec ->
-              let proto_seat = Option.value_exn (P_seat.of_int idx) in
-              let pod_persona = Protocol.Bot_persona.to_pod_persona spec.persona in
-              let heuristic_agent =
-                Quadrille_pod.Heuristic_agent.create ~name:setup.name ~persona:pod_persona ()
-              in
-              let telemetry = Quadrille_pod.Openai_agent.Telemetry.create () in
-              let llm_agent =
-                match spec.engine with
-                | Protocol.Bot_engine.Heuristic -> None
-                | Protocol.Bot_engine.Sparky_llm ->
-                  let tier_1 =
-                    Quadrille_pod.Openai_agent.Endpoint_config.sparky_flare_default
-                      ~host:spec.sparky_config.host
-                      ~port:spec.sparky_config.port
-                      ~model:spec.sparky_config.model
-                      ~thinking_token_budget:48
-                      ~max_tokens:368
-                      ()
-                  in
-                  let tier_2 =
-                    Quadrille_pod.Openai_agent.Endpoint_config.sparky_flare_default
-                      ~host:spec.sparky_config.host
-                      ~port:spec.sparky_config.port
-                      ~model:spec.sparky_config.model
-                      ~thinking_token_budget:128
-                      ~max_tokens:512
-                      ()
-                  in
-                  Some
-                    (Quadrille_pod.Openai_agent.create
-                       ~name:setup.name
-                       ~persona:pod_persona
-                       ~tier_1
-                       ~tier_2
-                       ~http_timeout:spec.sparky_config.http_timeout
-                       ~telemetry
-                       ())
-              in
-              let deck_name = setup.deck.deck_name in
-              let deck_primer =
-                sprintf
-                  "%s %s"
-                  (Protocol.Bot_persona.tabletop_flavor_blurb spec.persona)
-                  setup.deck.deck.primer
-              in
-              let%bind () =
-                heuristic_agent.on_seat_assigned
-                  ~game_id
-                  ~seat:proto_seat
-                  ~deck_name
-                  ~deck_primer
-              in
-              let%map () =
-                match llm_agent with
-                | None -> return ()
-                | Some llm ->
-                  llm.on_seat_assigned ~game_id ~seat:proto_seat ~deck_name ~deck_primer
-              in
-              Some
-                { seat = idx
-                ; proto_seat
-                ; name = setup.name
-                ; persona = spec.persona
-                ; engine = spec.engine
-                ; deck_name
-                ; sparky_config = spec.sparky_config
-                ; heuristic_agent
-                ; llm_agent
-                ; telemetry
-                ; social_ledger = P_talk.Social_ledger.empty ~self:proto_seat
-                ; sparky_backoff_until = None
-                ; paused = false
-                ; auto_paused = false
-                ; status = ready_status_for_engine spec.engine
-                })
+            | Some setup ->
+              (match setup.bot with
+               | None -> return None
+               | Some spec ->
+                 let proto_seat = Option.value_exn (P_seat.of_int idx) in
+                 let pod_persona = Protocol.Bot_persona.to_pod_persona spec.persona in
+                 let heuristic_agent =
+                   Quadrille_pod.Heuristic_agent.create ~name:setup.name ~persona:pod_persona ()
+                 in
+                 let telemetry = Quadrille_pod.Openai_agent.Telemetry.create () in
+                 let llm_agent =
+                   match spec.engine with
+                   | Protocol.Bot_engine.Heuristic -> None
+                   | Protocol.Bot_engine.Sparky_llm ->
+                     let tier_1 =
+                       Quadrille_pod.Openai_agent.Endpoint_config.sparky_flare_default
+                         ~host:spec.sparky_config.host
+                         ~port:spec.sparky_config.port
+                         ~model:spec.sparky_config.model
+                         ~thinking_token_budget:48
+                         ~max_tokens:368
+                         ()
+                     in
+                     let tier_2 =
+                       Quadrille_pod.Openai_agent.Endpoint_config.sparky_flare_default
+                         ~host:spec.sparky_config.host
+                         ~port:spec.sparky_config.port
+                         ~model:spec.sparky_config.model
+                         ~thinking_token_budget:128
+                         ~max_tokens:512
+                         ()
+                     in
+                     Some
+                       (Quadrille_pod.Openai_agent.create
+                          ~name:setup.name
+                          ~persona:pod_persona
+                          ~tier_1
+                          ~tier_2
+                          ~http_timeout:spec.sparky_config.http_timeout
+                          ~telemetry
+                          ())
+                 in
+                 let deck_name = setup.deck.deck_name in
+                 let deck_primer =
+                   sprintf
+                     "%s %s"
+                     (Protocol.Bot_persona.tabletop_flavor_blurb spec.persona)
+                     setup.deck.deck.primer
+                 in
+                 let%bind () =
+                   heuristic_agent.on_seat_assigned
+                     ~game_id
+                     ~seat:proto_seat
+                     ~deck_name
+                     ~deck_primer
+                 in
+                 let%map () =
+                   match llm_agent with
+                   | None -> return ()
+                   | Some llm ->
+                     llm.on_seat_assigned ~game_id ~seat:proto_seat ~deck_name ~deck_primer
+                 in
+                 Some
+                   { seat = idx
+                   ; proto_seat
+                   ; name = setup.name
+                   ; persona = spec.persona
+                   ; engine = spec.engine
+                   ; deck_name
+                   ; sparky_config = spec.sparky_config
+                   ; heuristic_agent
+                   ; llm_agent
+                   ; telemetry
+                   ; social_ledger =
+                       P_talk.Social_ledger.empty_for_seats ~seats:seats_list ~self:proto_seat
+                   ; sparky_backoff_until = None
+                   ; paused = false
+                   ; auto_paused = false
+                   ; status = ready_status_for_engine spec.engine
+                   }))
         in
         let t =
           { game_id
           ; engine
+          ; seats = seats_list
           ; seat_names
           ; commander_names
           ; bot_configs = Array.of_list bot_list
@@ -867,7 +885,7 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
   let eval_bf = Cr_engine.Inspect.evaluated_battlefield t.engine in
   let all_bf = Cr_engine.Inspect.battlefield t.engine in
   let players =
-    List.map P_seat.all ~f:(fun ps ->
+    List.map t.seats ~f:(fun ps ->
       let seat_idx = P_seat.to_int ps in
       let is_owner =
         match viewer with
@@ -938,7 +956,7 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
             obj)
       in
       let commander_damage =
-        List.filter_map P_seat.all ~f:(fun src ->
+        List.filter_map t.seats ~f:(fun src ->
           let dmg =
             Cr_engine.Inspect.commander_damage
               t.engine
@@ -1063,14 +1081,14 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
       | Lobby | Active -> []
     in
     let seat_alerts =
-      List.concat_map P_seat.all ~f:(fun ps ->
+      List.concat_map t.seats ~f:(fun ps ->
         let name = seat_name_fn t ps in
         let life = Cr_engine.Inspect.life t.engine ps in
         let life_a =
           if life <= 0 then [ sprintf "%s is at %d life." name life ] else []
         in
         let cmd_a =
-          List.filter_map P_seat.all ~f:(fun src ->
+          List.filter_map t.seats ~f:(fun src ->
             let dmg =
               Cr_engine.Inspect.commander_damage
                 t.engine
@@ -1153,16 +1171,16 @@ let project_rules_state
     match viewer with
     | Viewer.Seat v ->
       (match proto_seat_of_int v with
-       | Some ps ->
+       | Some ps when is_seated t ps ->
          ( Option.map
              (Cr_engine.Inspect.standing_yield t.engine ps)
              ~f:Protocol.Rules_standing_yield.of_protocol
          , Cr_engine.Inspect.hold_priority t.engine ps )
-       | None -> None, false)
+       | _ -> None, false)
     | Viewer.Spectator -> None, false
   in
   let players_meta =
-    List.map P_seat.all ~f:(fun ps ->
+    List.map t.seats ~f:(fun ps ->
       let seat_idx = P_seat.to_int ps in
       let is_owner =
         match viewer with
@@ -1222,8 +1240,7 @@ let apply_human_action t ~seat (action : Protocol.Rules_action.t) : (unit, strin
   then Error "Rules game is not active"
   else (
     match proto_seat_of_int seat with
-    | None -> Error (sprintf "Invalid seat %d" seat)
-    | Some proto_seat ->
+    | Some proto_seat when is_seated t proto_seat ->
       (match Protocol.Rules_action.to_protocol_or_error action with
        | Error err -> Error (Error.to_string_hum err)
        | Ok proto_action ->
@@ -1233,7 +1250,8 @@ let apply_human_action t ~seat (action : Protocol.Rules_action.t) : (unit, strin
             let new_logs = flush_events t in
             bump_and_notify t ~new_logs;
             schedule_advance t;
-            Ok ())))
+            Ok ()))
+    | _ -> Error (sprintf "Invalid seat %d" seat))
 ;;
 
 let set_standing_yield
@@ -1246,8 +1264,7 @@ let set_standing_yield
   then Error "Rules session is closed"
   else (
     match proto_seat_of_int seat with
-    | None -> Error (sprintf "Invalid seat %d" seat)
-    | Some proto_seat ->
+    | Some proto_seat when is_seated t proto_seat ->
       let proto_yield = Option.map standing_yield ~f:Protocol.Rules_standing_yield.to_protocol in
       Cr_engine.Inspect.set_standing_yield t.engine proto_seat proto_yield;
       let should_pass_now =
@@ -1274,7 +1291,8 @@ let set_standing_yield
             Error err)
        | None ->
          bump_and_notify t ~new_logs:[];
-         Ok ()))
+         Ok ())
+    | _ -> Error (sprintf "Invalid seat %d" seat))
 ;;
 
 let set_hold_priority t ~seat hold_priority : (unit, string) Result.t =
@@ -1282,11 +1300,11 @@ let set_hold_priority t ~seat hold_priority : (unit, string) Result.t =
   then Error "Rules session is closed"
   else (
     match proto_seat_of_int seat with
-    | None -> Error (sprintf "Invalid seat %d" seat)
-    | Some proto_seat ->
+    | Some proto_seat when is_seated t proto_seat ->
       Cr_engine.Inspect.set_hold_priority t.engine proto_seat hold_priority;
       bump_and_notify t ~new_logs:[];
-      Ok ())
+      Ok ()
+    | _ -> Error (sprintf "Invalid seat %d" seat))
 ;;
 
 let pause_bot t seat : (unit, string) Result.t =

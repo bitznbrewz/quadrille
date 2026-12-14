@@ -3308,10 +3308,21 @@ button.bracket-badge-btn:hover:not(:disabled) {
   color: var(--ink-muted);
 }
 
+.rules-lobby-size-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .rules-seat-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
+}
+
+.rules-seat-grid.seats-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .rules-seat-tile {
@@ -3925,6 +3936,110 @@ button.bracket-badge-btn:hover:not(:disabled) {
   border-color: var(--sig-cobalt-border);
 }
 
+.target-choice-btn.is-selected {
+  background: var(--sig-brass-soft);
+  border-color: var(--sig-brass);
+  box-shadow: 0 0 0 1px var(--sig-brass), 0 4px 12px rgba(212, 166, 78, 0.25);
+}
+
+.target-confirm-btn {
+  font-weight: 700;
+}
+
+/* On-screen Legal & Selected Spell Targets (Battlefield, Player Headers, Stack) */
+.card-tile.rules-target-legal,
+.card-tile.rules-target-selected {
+  cursor: pointer;
+}
+
+.card-tile.rules-target-legal .card-tile-visual {
+  border-color: var(--sig-cobalt);
+  box-shadow:
+    0 0 0 2px var(--sig-cobalt),
+    0 0 14px rgba(84, 152, 232, 0.55);
+}
+
+.card-tile.rules-target-legal:hover .card-tile-visual {
+  border-color: var(--sig-cobalt);
+  box-shadow:
+    0 0 0 2.5px var(--sig-cobalt),
+    0 0 20px rgba(84, 152, 232, 0.8);
+}
+
+.card-tile.rules-target-selected .card-tile-visual {
+  border-color: var(--sig-brass);
+  box-shadow:
+    0 0 0 2.5px var(--sig-brass),
+    0 0 22px rgba(212, 166, 78, 0.85);
+}
+
+.card-badge.target-legal {
+  background: var(--sig-cobalt);
+  color: #fff;
+  font-weight: 800;
+}
+
+.card-badge.target-picked {
+  background: var(--sig-brass);
+  color: #141311;
+  font-weight: 800;
+}
+
+.player-header.rules-target-player-legal {
+  cursor: pointer;
+  box-shadow: inset 0 0 0 1.5px var(--sig-cobalt);
+  background: var(--sig-cobalt-soft);
+}
+
+.player-header.rules-target-player-selected {
+  cursor: pointer;
+  box-shadow: inset 0 0 0 2px var(--sig-brass);
+  background: var(--sig-brass-soft);
+}
+
+.tag.target-legal {
+  background: var(--sig-cobalt-soft);
+  border: 1px solid var(--sig-cobalt-border);
+  color: var(--sig-cobalt-ink);
+  font-weight: 800;
+}
+
+.tag.target-picked {
+  background: var(--sig-brass);
+  border: 1px solid var(--sig-brass);
+  color: #141311;
+  font-weight: 800;
+}
+
+.stack-pill.is-legal-target {
+  cursor: pointer;
+  border-color: var(--sig-cobalt);
+  box-shadow: 0 0 0 1.5px var(--sig-cobalt), 0 0 12px rgba(84, 152, 232, 0.45);
+}
+
+.stack-pill.is-selected-target {
+  cursor: pointer;
+  border-color: var(--sig-brass);
+  background: var(--sig-brass-soft);
+  box-shadow: 0 0 0 2px var(--sig-brass), 0 0 16px rgba(212, 166, 78, 0.6);
+}
+
+.stack-target-pick-tag {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 800;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: var(--sig-cobalt);
+  color: #fff;
+  flex-shrink: 0;
+}
+
+.stack-target-pick-tag.is-picked {
+  background: var(--sig-brass);
+  color: #141311;
+}
+
 .target-kind-tag {
   font-family: var(--font-mono);
   font-size: 8.5px;
@@ -4282,6 +4397,7 @@ button.bracket-badge-btn:hover:not(:disabled) {
 
 @media (max-width: 720px) {
   .rules-seat-grid,
+  .rules-seat-grid.seats-3,
   .rules-preset-chips {
     grid-template-columns: 1fr;
   }

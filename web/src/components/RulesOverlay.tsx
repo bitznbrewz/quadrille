@@ -154,11 +154,12 @@ export interface RulesLobbyPanelProps {
   onFillBotsAndStart: (engine: BotEngine) => void;
   onStartRulesGame: () => void;
   onSwitchToManual: () => void;
+  onSetMaxSeats?: (maxSeats: number) => void;
 }
 
 export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
   rulesState,
-  maxSeats: _maxSeats,
+  maxSeats,
   mySeat,
   presets,
   canManageBots,
@@ -170,6 +171,7 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
   onFillBotsAndStart,
   onStartRulesGame,
   onSwitchToManual,
+  onSetMaxSeats,
 }) => {
   const [fillEngine, setFillEngine] = useState<BotEngineName>('Heuristic');
   const [selectedPresetId, setSelectedPresetId] = useState<string>(presets[0]?.id ?? '');
@@ -180,13 +182,21 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
     }
   }, [presets, selectedPresetId]);
 
-  const seatCount = 4;
+  const seatCount = Math.max(2, Math.min(4, maxSeats));
   const readinessBySeat = useMemo(() => {
     const map = new Map<Seat, RulesSeatReadiness>();
     for (const s of rulesState.seats_readiness) {
       map.set(s.seat, s);
     }
     return map;
+  }, [rulesState.seats_readiness]);
+
+  const minAllowedSeats = useMemo(() => {
+    let minSeats = 2;
+    for (const s of rulesState.seats_readiness) {
+      if (s.seat + 1 > minSeats) minSeats = s.seat + 1;
+    }
+    return Math.min(4, minSeats);
   }, [rulesState.seats_readiness]);
 
   const myReadiness = mySeat !== null ? readinessBySeat.get(mySeat) ?? null : null;
@@ -216,8 +226,41 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
           )}
         </div>
 
-        {/* 4-Seat Readiness Grid */}
-        <div className="rules-seat-grid">
+        {/* 2-4 Player Table Size Selector */}
+        {canManageBots && onSetMaxSeats && (
+          <div className="rules-lobby-size-row">
+            <span className="rules-fill-label">Players:</span>
+            <div className="rules-segmented-pill" role="group" aria-label="Commander player count">
+              {[2, 3, 4].map((n) => {
+                const blocked = n < minAllowedSeats;
+                return (
+                  <button
+                    key={n}
+                    type="button"
+                    disabled={blocked}
+                    className={seatCount === n ? 'is-active' : ''}
+                    onClick={() => {
+                      if (seatCount !== n) onSetMaxSeats(n);
+                    }}
+                    title={
+                      blocked
+                        ? `Remove seated players or bots above seat ${n} first`
+                        : `Configure table for ${n} players`
+                    }
+                  >
+                    {n} Players
+                  </button>
+                );
+              })}
+            </div>
+            <span className="rules-dock-sub">
+              Start any time with 2–4 seated players, or fill remaining seats with bots.
+            </span>
+          </div>
+        )}
+
+        {/* Seat Readiness Grid (2-4 Seats) */}
+        <div className={`rules-seat-grid seats-${seatCount}`}>
           {Array.from({ length: seatCount }, (_, idx) => {
             const seatInfo = readinessBySeat.get(idx);
             const isMe = mySeat !== null && idx === mySeat;
@@ -402,9 +445,9 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
               onClick={() => onFillBotsAndStart([fillEngine])}
               title={
                 mySeat === null
-                  ? 'Fill remaining open seats with bots and launch a 4-bot CR game'
+                  ? `Fill remaining open seats with bots and launch a ${seatCount}-bot CR game`
                   : myReadiness?.deck_valid
-                    ? 'Fill remaining open seats with bots and launch the 4-player CR game immediately'
+                    ? `Fill remaining open seats with bots and launch the ${seatCount}-player CR game immediately`
                     : 'Pick a preset deck (or import one) for your seat above first'
               }
             >
@@ -437,20 +480,24 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
 export interface TargetPickerOverlayProps {
   cardName: string;
   choices: RulesLegalChoice[];
+  selectedIndex: number | null;
   view: TableView;
   catalog: ReadonlyMap<number, CardRef>;
   mySeat: Seat | null;
-  onSelectChoice: (choice: RulesLegalChoice) => void;
+  onSelectIndex: (index: number) => void;
+  onConfirm: () => void;
   onCancel: () => void;
 }
 
 export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
   cardName,
   choices,
+  selectedIndex,
   view,
   catalog,
   mySeat,
-  onSelectChoice,
+  onSelectIndex,
+  onConfirm,
   onCancel,
 }) => {
   const firstSpell = choices.find((c) => c.kind[0] === 'Cast_spell');
@@ -458,21 +505,61 @@ export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
     firstSpell && firstSpell.kind[0] === 'Cast_spell'
       ? firstSpell.kind[1].effective_mana_value
       : null;
+  const hasAnyTarget = choices.some(
+    (c) => c.kind[0] === 'Cast_spell' && c.kind[1].target !== null,
+  );
+  const selectedChoice =
+    selectedIndex !== null ? choices.find((c) => c.index === selectedIndex) ?? null : null;
+  const selectedDisplay = selectedChoice
+    ? resolveRulesTargetDisplay(
+        selectedChoice.kind[0] === 'Cast_spell' ? selectedChoice.kind[1].target : null,
+        selectedChoice.description,
+        view,
+        catalog,
+        mySeat,
+      )
+    : null;
+  const confirmLabel =
+    selectedChoice?.kind[0] === 'Play_land' ? '✓ Confirm Land' : '✓ Confirm Cast';
 
   return (
     <div className="rules-dock-bar target-picker-bar" role="dialog" aria-label={`Choose target for ${cardName}`}>
       <div className="rules-dock-head">
         <div className="rules-dock-title">
-          <span className="rules-dock-badge cobalt">CHOOSE TARGET</span>
+          <span className="rules-dock-badge cobalt">
+            {hasAnyTarget ? 'CHOOSE TARGET' : 'CHOOSE PLAY'}
+          </span>
           <strong>{cardName}</strong>
           {manaVal !== null && <span className="rules-dock-meta">MV {manaVal}</span>}
           <span className="rules-dock-sub">
-            Select a legal target to cast immediately ({choices.length} options)
+            {selectedDisplay
+              ? `Selected: ${selectedDisplay.label} — click Confirm to cast (Enter)`
+              : hasAnyTarget
+                ? `Click a highlighted target on the board or select below (${choices.length} legal ${choices.length === 1 ? 'target' : 'targets'})`
+                : `Select an option below, then click Confirm (${choices.length} options)`}
           </span>
         </div>
-        <button type="button" onClick={onCancel}>
-          Cancel (Esc)
-        </button>
+        <div className="rules-dock-actions">
+          <button
+            type="button"
+            className="primary target-confirm-btn"
+            disabled={selectedChoice === null}
+            onClick={() => {
+              tableStore.setHovered(null);
+              onConfirm();
+            }}
+            title={
+              selectedChoice
+                ? `Cast ${cardName} (Shortcut: Enter)`
+                : 'Select a valid target first'
+            }
+          >
+            {confirmLabel}
+          </button>
+          <button type="button" data-target-cancel="true" onClick={onCancel}>
+            Cancel (Esc)
+          </button>
+        </div>
       </div>
       <div className="target-picker-grid">
         {choices.map((choice) => {
@@ -503,15 +590,15 @@ export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
               : hasDistinctActionLabel
                 ? choice.description
                 : display.sub;
+          const isPicked = selectedIndex === choice.index;
           return (
             <button
               key={choice.index}
               type="button"
-              className={`target-choice-btn tone-${display.tone}`}
+              aria-pressed={isPicked}
+              className={`target-choice-btn tone-${display.tone} ${isPicked ? 'is-selected' : ''}`}
               onClick={() => {
-                tableStore.setHovered(null);
-                sfx.cast();
-                onSelectChoice(choice);
+                onSelectIndex(choice.index);
               }}
               onPointerEnter={(e) => {
                 if (display.hoverCard) {
@@ -525,7 +612,10 @@ export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
               }}
               onPointerLeave={() => tableStore.setHovered(null)}
             >
-              <span className={`target-kind-tag tone-${display.tone}`}>{display.badge}</span>
+              <span className={`target-kind-tag tone-${display.tone}`}>
+                {isPicked ? '✓ ' : ''}
+                {display.badge}
+              </span>
               <span className="target-choice-text">
                 <strong>{primaryLabel}</strong>
                 <span>{secondaryLabel}</span>

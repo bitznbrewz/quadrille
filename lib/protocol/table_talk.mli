@@ -164,6 +164,8 @@ module Social_ledger : sig
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 
   val empty : self:Seat.t -> t
+  val empty_for_seats : seats:Seat.t list -> self:Seat.t -> t
+  val filter_seats : t -> seats:Seat.t list -> t
   val adjust_trust : t -> Seat.t -> delta:float -> t
   val add_grudge : t -> Seat.t -> reason:string -> t
   val record_deal : t -> Deal_entry.t -> t

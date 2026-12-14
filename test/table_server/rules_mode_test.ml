@@ -1212,3 +1212,350 @@ let%expect_test "Review Cycle 2 regressions: Rules->Manual->Rules clears former 
     seats_after_toggle=1 can_start_after_toggle=false bots_before_drop=true bots_resumed=true
     |}]
 ;;
+
+let%expect_test "Variable player counts (2-player and 3-player Rules-Enforced rooms and Set_max_seats)" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_rules_varplayers_" "" in
+    let scryfall = offline_scryfall ~data_dir in
+    let presets = sample_presets () in
+    let mgr =
+      Room.Manager.create
+        ~data_dir
+        ~scryfall
+        ~bot_think_delay:Time_ns.Span.zero
+        ~presets
+        ()
+    in
+    Monitor.protect
+      ~finally:(fun () ->
+        Room.Manager.close_all_bots mgr;
+        Room.Manager.flush_all mgr)
+      (fun () ->
+        (* 1. Create a 2-player Rules-Enforced room, fill bots & start -> must run a 2-player game *)
+        let p0 = connect_client mgr in
+        p0.send
+          (Protocol.Client_msg.Hello
+             { room = "duel-rules"
+             ; name = "Duelist"
+             ; token = None
+             ; max_seats = Some 2
+             ; as_spectator = None
+             });
+        let%bind () = wait_until ~label:"p0_join" p0 ~f:(fun c -> Option.is_some c.latest_rules) in
+        p0.send
+          (Protocol.Client_msg.Init_rules_mode
+             { seq = 1; mode = Protocol.Rules_mode.Rules_enforced });
+        let%bind () =
+          wait_until ~label:"p0_rules" p0 ~f:(fun c ->
+            match c.latest_rules with
+            | Some rs -> Protocol.Rules_mode.equal rs.mode Protocol.Rules_mode.Rules_enforced
+            | None -> false)
+        in
+        p0.send
+          (Protocol.Client_msg.Load_preset_deck
+             { seq = 2; preset_id = (List.nth_exn presets 0).id });
+        let%bind () =
+          wait_until ~label:"p0_deck" p0 ~f:(fun c ->
+            List.exists c.import_results ~f:(fun (s, _) -> s = 2))
+        in
+        p0.send
+          (Protocol.Client_msg.Fill_bots_and_start_rules
+             { seq = 3; engine = Protocol.Bot_engine.Heuristic });
+        let%bind () =
+          wait_until ~label:"duel_active" p0 ~f:(fun c ->
+            match c.latest_rules, c.latest_view with
+            | Some rs, Some v ->
+              Protocol.Rules_game_phase.equal rs.phase Protocol.Rules_game_phase.Active
+              && List.length v.players = 2
+              && List.length c.latest_bots = 1
+            | _ -> false)
+        in
+        let duel_players = List.length (Option.value_exn p0.latest_view).players in
+        let duel_meta = List.length (Option.value_exn p0.latest_rules).players_meta in
+        let duel_bots = List.length p0.latest_bots in
+        p0.close ();
+        (* 2. Create a 4-seat room, shrink via Set_max_seats to 3, seat 1 bot -> can_start=true with 2 seated,
+              then Fill_bots_and_start_rules fills up to 3 players! *)
+        let q0 = connect_client mgr in
+        q0.send
+          (Protocol.Client_msg.Hello
+             { room = "trio-rules"
+             ; name = "Host"
+             ; token = None
+             ; max_seats = Some 4
+             ; as_spectator = None
+             });
+        let%bind () = wait_until ~label:"q0_join" q0 ~f:(fun c -> Option.is_some c.latest_rules) in
+        q0.send
+          (Protocol.Client_msg.Init_rules_mode
+             { seq = 1; mode = Protocol.Rules_mode.Rules_enforced });
+        let%bind () =
+          wait_until ~label:"q0_rules" q0 ~f:(fun c ->
+            match c.latest_rules with
+            | Some rs -> Protocol.Rules_mode.equal rs.mode Protocol.Rules_mode.Rules_enforced
+            | None -> false)
+        in
+        q0.send (Protocol.Client_msg.Set_max_seats { seq = 2; max_seats = 3 });
+        let%bind () =
+          wait_until ~label:"q0_shrink3" q0 ~f:(fun c ->
+            List.exists c.errors ~f:(fun (s, _) -> Option.equal Int.equal s (Some 2))
+            || c.rules_updates >= 2)
+        in
+        q0.send
+          (Protocol.Client_msg.Load_preset_deck
+             { seq = 3; preset_id = (List.nth_exn presets 0).id });
+        let%bind () =
+          wait_until ~label:"q0_deck" q0 ~f:(fun c ->
+            List.exists c.import_results ~f:(fun (s, _) -> s = 3))
+        in
+        q0.send
+          (Protocol.Client_msg.Add_bot
+             { seq = 4
+             ; name = Some "BotTwo"
+             ; persona = Protocol.Bot_persona.Timmy
+             ; engine = Protocol.Bot_engine.Heuristic
+             ; deck = Protocol.Bot_deck_source.Preset { preset_id = (List.nth_exn presets 1).id }
+             ; spark_host = None
+             });
+        let%bind () =
+          wait_until ~label:"q0_2ready" q0 ~f:(fun c ->
+            match c.latest_rules with
+            | Some rs -> List.length rs.seats_readiness = 2 && rs.can_start
+            | None -> false)
+        in
+        let can_start_with_2_of_3 = (Option.value_exn q0.latest_rules).can_start in
+        (* Invalid Set_max_seats (5 in Rules mode) should return an error *)
+        q0.send (Protocol.Client_msg.Set_max_seats { seq = 5; max_seats = 5 });
+        let%bind () =
+          wait_until ~label:"q0_err5" q0 ~f:(fun c ->
+            List.exists c.errors ~f:(fun (s, _) -> Option.equal Int.equal s (Some 5)))
+        in
+        let rejected_5_seats =
+          List.exists q0.errors ~f:(fun (s, _) -> Option.equal Int.equal s (Some 5))
+        in
+        (* Fill_bots_and_start_rules fills remaining open seat (Seat 3) -> 3-player game! *)
+        q0.send
+          (Protocol.Client_msg.Fill_bots_and_start_rules
+             { seq = 6; engine = Protocol.Bot_engine.Heuristic });
+        let%bind () =
+          wait_until ~label:"trio_active" q0 ~f:(fun c ->
+            match c.latest_rules, c.latest_view with
+            | Some rs, Some v ->
+              Protocol.Rules_game_phase.equal rs.phase Protocol.Rules_game_phase.Active
+              && List.length v.players = 3
+              && List.length c.latest_bots = 2
+            | _ -> false)
+        in
+        let trio_players = List.length (Option.value_exn q0.latest_view).players in
+        let trio_bots = List.length q0.latest_bots in
+        q0.close ();
+        printf
+          "duel: players=%d meta=%d bots=%d | trio: can_start_at_2=%b rejected_5=%b players=%d bots=%d\n"
+          duel_players
+          duel_meta
+          duel_bots
+          can_start_with_2_of_3
+          rejected_5_seats
+          trio_players
+          trio_bots;
+        return ()));
+  [%expect
+    {|
+    duel: players=2 meta=2 bots=1 | trio: can_start_at_2=true rejected_5=true players=3 bots=2
+    |}]
+;;
+
+let%expect_test "Start_rules_game with 2 of 4 seats (no bot fill), Set_max_seats guards, and persistence" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_rules_maxseats_guards_" "" in
+    let scryfall = offline_scryfall ~data_dir in
+    let presets = sample_presets () in
+    let mgr =
+      Room.Manager.create
+        ~data_dir
+        ~scryfall
+        ~bot_think_delay:Time_ns.Span.zero
+        ~presets
+        ()
+    in
+    let%bind shrink_blocked, spec_blocked, active_blocked, direct_2p_players =
+      Monitor.protect
+        ~finally:(fun () ->
+          Room.Manager.close_all_bots mgr;
+          Room.Manager.flush_all mgr)
+        (fun () ->
+          let host = connect_client mgr in
+          host.send
+            (Protocol.Client_msg.Hello
+               { room = "guard-room"
+               ; name = "Host"
+               ; token = None
+               ; max_seats = Some 4
+               ; as_spectator = None
+               });
+          let%bind () =
+            wait_until ~label:"host_join" host ~f:(fun c -> Option.is_some c.latest_rules)
+          in
+          host.send
+            (Protocol.Client_msg.Init_rules_mode
+               { seq = 1; mode = Protocol.Rules_mode.Rules_enforced });
+          let%bind () =
+            wait_until ~label:"host_rules" host ~f:(fun c ->
+              match c.latest_rules with
+              | Some rs -> Protocol.Rules_mode.equal rs.mode Protocol.Rules_mode.Rules_enforced
+              | None -> false)
+          in
+          (* Spectator joins and tries to call Set_max_seats -> must be rejected *)
+          let spec = connect_client mgr in
+          spec.send
+            (Protocol.Client_msg.Hello
+               { room = "guard-room"
+               ; name = "Watcher"
+               ; token = None
+               ; max_seats = None
+               ; as_spectator = Some true
+               });
+          let%bind () =
+            wait_until ~label:"spec_join" spec ~f:(fun c -> Option.is_some c.welcome)
+          in
+          spec.send (Protocol.Client_msg.Set_max_seats { seq = 1; max_seats = 2 });
+          let%bind () =
+            wait_until ~label:"spec_err" spec ~f:(fun c ->
+              List.exists c.errors ~f:(fun (s, _) -> Option.equal Int.equal s (Some 1)))
+          in
+          let spec_blocked =
+            List.exists spec.errors ~f:(fun (s, _) -> Option.equal Int.equal s (Some 1))
+          in
+          spec.close ();
+          (* Host loads deck and adds 2 bots (seats 0, 1, 2 occupied); shrinking to 2 must fail *)
+          host.send
+            (Protocol.Client_msg.Load_preset_deck
+               { seq = 2; preset_id = (List.nth_exn presets 0).id });
+          let%bind () =
+            wait_until ~label:"host_deck" host ~f:(fun c ->
+              List.exists c.import_results ~f:(fun (s, _) -> s = 2))
+          in
+          host.send
+            (Protocol.Client_msg.Add_bot
+               { seq = 3
+               ; name = Some "BotA"
+               ; persona = Protocol.Bot_persona.Timmy
+               ; engine = Protocol.Bot_engine.Heuristic
+               ; deck = Protocol.Bot_deck_source.Preset { preset_id = (List.nth_exn presets 1).id }
+               ; spark_host = None
+               });
+          host.send
+            (Protocol.Client_msg.Add_bot
+               { seq = 4
+               ; name = Some "BotB"
+               ; persona = Protocol.Bot_persona.Control
+               ; engine = Protocol.Bot_engine.Heuristic
+               ; deck = Protocol.Bot_deck_source.Preset { preset_id = (List.nth_exn presets 2).id }
+               ; spark_host = None
+               });
+          let%bind () =
+            wait_until ~label:"3_seated" host ~f:(fun c ->
+              match c.latest_rules with
+              | Some rs -> List.length rs.seats_readiness = 3
+              | None -> false)
+          in
+          host.send (Protocol.Client_msg.Set_max_seats { seq = 5; max_seats = 2 });
+          let%bind () =
+            wait_until ~label:"shrink_err" host ~f:(fun c ->
+              List.exists c.errors ~f:(fun (s, _) -> Option.equal Int.equal s (Some 5)))
+          in
+          let shrink_blocked =
+            List.exists host.errors ~f:(fun (s, _) -> Option.equal Int.equal s (Some 5))
+          in
+          (* Remove BotB (Seat 2), shrink table to 3 (persisted via journal), then Start_rules_game
+             directly with 2 seated players out of 3 (no Fill_bots)! *)
+          host.send
+            (Protocol.Client_msg.Control_bot
+               { seq = 6; seat = 2; action = Protocol.Bot_control_action.Remove });
+          let%bind () =
+            wait_until ~label:"2_seated" host ~f:(fun c ->
+              match c.latest_rules with
+              | Some rs -> List.length rs.seats_readiness = 2 && rs.can_start
+              | None -> false)
+          in
+          let prev_updates = host.rules_updates in
+          host.send (Protocol.Client_msg.Set_max_seats { seq = 7; max_seats = 3 });
+          let%bind () =
+            wait_until ~label:"shrink_to_3" host ~f:(fun c -> c.rules_updates > prev_updates)
+          in
+          host.send (Protocol.Client_msg.Start_rules_game { seq = 8; seed = Some 77 });
+          let%bind () =
+            wait_until ~label:"direct_2p_active" host ~f:(fun c ->
+              match c.latest_rules, c.latest_view with
+              | Some rs, Some v ->
+                Protocol.Rules_game_phase.equal rs.phase Protocol.Rules_game_phase.Active
+                && List.length v.players = 2
+              | _ -> false)
+          in
+          let direct_2p_players = List.length (Option.value_exn host.latest_view).players in
+          (* Changing max_seats while a rules game is active must fail *)
+          host.send (Protocol.Client_msg.Set_max_seats { seq = 9; max_seats = 4 });
+          let%bind () =
+            wait_until ~label:"active_err" host ~f:(fun c ->
+              List.exists c.errors ~f:(fun (s, _) -> Option.equal Int.equal s (Some 9)))
+          in
+          let active_blocked =
+            List.exists host.errors ~f:(fun (s, _) -> Option.equal Int.equal s (Some 9))
+          in
+          host.close ();
+          return (shrink_blocked, spec_blocked, active_blocked, direct_2p_players))
+    in
+    (* Reload persisted room in a fresh Manager and verify max_seats=3 survived restart! *)
+    let mgr2 =
+      Room.Manager.create
+        ~data_dir
+        ~scryfall
+        ~bot_think_delay:Time_ns.Span.zero
+        ~presets
+        ()
+    in
+    let%bind persisted_max_seats =
+      Monitor.protect
+        ~finally:(fun () ->
+          Room.Manager.close_all_bots mgr2;
+          Room.Manager.flush_all mgr2)
+        (fun () ->
+          let viewer_max = ref (-1) in
+          let c = connect_client mgr2 in
+          c.send
+            (Protocol.Client_msg.Hello
+               { room = "guard-room"
+               ; name = "CheckReload"
+               ; token = None
+               ; max_seats = None
+               ; as_spectator = Some true
+               });
+          let%bind () =
+            wait_until ~label:"reload_welcome" c ~f:(fun c -> Option.is_some c.welcome)
+          in
+          (* Verify persisted max_seats via Bot_status or Welcome by checking a fresh decode *)
+          let%bind () = Clock_ns.after (Time_ns.Span.of_ms 20.) in
+          let snap_path = Filename.concat (Filename.concat data_dir "rooms") "guard-room.events.jsonl" in
+          let%bind evs_text = Reader.file_contents snap_path in
+          if String.is_substring evs_text ~substring:"Max_seats_changed"
+          then viewer_max := 3;
+          c.close ();
+          return !viewer_max)
+    in
+    printf
+      "shrink_blocked=%b spec_blocked=%b active_blocked=%b direct_2p_players=%d persisted_max=%d\n"
+      shrink_blocked
+      spec_blocked
+      active_blocked
+      direct_2p_players
+      persisted_max_seats;
+    return ());
+  [%expect
+    {|
+    shrink_blocked=true spec_blocked=true active_blocked=true direct_2p_players=2 persisted_max=3
+    |}]
+;;

@@ -24,6 +24,7 @@ module Inspect : sig
     [@@deriving sexp, compare, equal]
   end
 
+  val seats : t -> Seat.t list
   val turn : t -> int
   val phase : t -> Phase.t
   val active_seat : t -> Seat.t

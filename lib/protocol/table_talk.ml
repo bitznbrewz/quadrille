@@ -376,14 +376,25 @@ module Social_ledger = struct
     }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 
-  let empty ~self =
-    let opps = Seat.opponents self in
+  let empty_for_seats ~seats ~self =
+    let opps = List.filter seats ~f:(fun s -> not (Seat.equal s self)) in
     { trust_scores = List.map opps ~f:(fun s -> s, 0.5)
     ; threat_scores = List.map opps ~f:(fun s -> s, 0.25)
     ; active_deals = []
     ; past_deals = []
     ; grudges = []
     ; last_reconciled_seq = 0
+    }
+  ;;
+
+  let empty ~self = empty_for_seats ~seats:(Seat.opponents self) ~self
+
+  let filter_seats t ~seats =
+    let keep s = List.mem seats s ~equal:Seat.equal in
+    { t with
+      trust_scores = List.filter t.trust_scores ~f:(fun (s, _) -> keep s)
+    ; threat_scores = List.filter t.threat_scores ~f:(fun (s, _) -> keep s)
+    ; grudges = List.filter t.grudges ~f:(fun (s, _) -> keep s)
     }
   ;;
 

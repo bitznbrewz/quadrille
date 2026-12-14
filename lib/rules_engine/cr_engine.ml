@@ -208,6 +208,7 @@ type t =
   { game_id : Ids.Game_id.t
   ; max_turns : int
   ; enable_talk : bool
+  ; seats : Seat.t list
   ; rng : Splittable_random.t
   ; objects : Cr_object.t Ids.Card_instance_id.Table.t
   ; players : player_state Array.t
@@ -289,7 +290,19 @@ let emit t payload =
   seq
 ;;
 
-let alive_seats t = List.filter Seat.all ~f:(fun s -> (player t s).alive)
+let all_seats t = t.seats
+
+let apnap_order_in_game t ~active =
+  Seat.apnap_order ~active
+  |> List.filter ~f:(fun s -> List.mem t.seats s ~equal:Seat.equal)
+;;
+
+let opponents_in_game t seat =
+  Seat.opponents seat
+  |> List.filter ~f:(fun s -> List.mem t.seats s ~equal:Seat.equal)
+;;
+
+let alive_seats t = List.filter t.seats ~f:(fun s -> (player t s).alive)
 
 let next_alive_seat t from =
   let rec loop s steps =
@@ -580,7 +593,7 @@ let collect_replacement_rules t ?etb_obj_id () : Cr_replacement.Rule.t list =
   add "Commander hand/library to command zone (CR 903.9b)" Commander_hand_or_library_to_cz;
   add "Stun counter replaces untap" Stun_counter_replaces_untap;
   (* Player-level temporary protections *)
-  List.iter Seat.all ~f:(fun s ->
+  List.iter (all_seats t) ~f:(fun s ->
     if (player t s).teferis_protection_active
     then (
       add "Teferi's Protection (life can't change)" (Prevent_life_change { seat = s });
@@ -628,7 +641,7 @@ let collect_replacement_rules t ?etb_obj_id () : Cr_replacement.Rule.t list =
             add (obj.oracle.name ^ " enters with counters") (Self_enters_with_counters { obj_id = eid; kind; count })
           | Enters_under_opp_control ->
             let opp =
-              List.find (Seat.opponents obj.controller) ~f:(fun s -> (player t s).alive)
+              List.find (opponents_in_game t obj.controller) ~f:(fun s -> (player t s).alive)
               |> Option.value ~default:obj.controller
             in
             add (obj.oracle.name ^ " enters under opponent's control") (Self_enters_under_opponent_control { obj_id = eid; new_controller = opp })
@@ -1038,7 +1051,7 @@ let check_trigger_condition t ~(obj : Cr_object.t) ~(controller : Seat.t) (cond 
   match cond with
   | Always -> true
   | Opp_lost_at_least_2_life_this_turn ->
-    List.exists (Seat.opponents controller) ~f:(fun opp ->
+    List.exists (opponents_in_game t controller) ~f:(fun opp ->
       (player t opp).life_lost_this_turn >= 2)
   | Self_has_at_least_counters (kind, n) -> Cr_object.counter_count obj kind >= n
 ;;
@@ -1098,7 +1111,7 @@ let fire_triggers_for_event
                       | Some s when (player t s).alive && not (Seat.equal s ev.controller) ->
                         Some (Action.Target.Player s)
                       | _ ->
-                        List.find (Seat.opponents ev.controller) ~f:(fun s -> (player t s).alive)
+                        List.find (opponents_in_game t ev.controller) ~f:(fun s -> (player t s).alive)
                         |> Option.map ~f:(fun s -> Action.Target.Player s))
                    | Target_opponent_creature ->
                      List.find_map t.battlefield ~f:(fun oid ->
@@ -1482,7 +1495,7 @@ and deal_damage
         | Transfer_control_to_opponent oid ->
           (match find_obj t oid with
            | Some obj ->
-             (match List.find (Seat.opponents obj.controller) ~f:(fun s -> (player t s).alive) with
+             (match List.find (opponents_in_game t obj.controller) ~f:(fun s -> (player t s).alive) with
               | Some new_ctrl ->
                 let old_ctrl = obj.controller in
                 t.active_effects
@@ -1858,7 +1871,7 @@ let run_sbas t =
     seen_states := snap :: !seen_states;
     changed := false;
     (* 1. Player elimination: life <= 0, 21+ commander combat damage, empty library draw *)
-    List.iter Seat.all ~f:(fun s ->
+    List.iter (all_seats t) ~f:(fun s ->
       let p = player t s in
       if p.alive
       then (
@@ -1872,7 +1885,7 @@ let run_sbas t =
           changed := true)
         else (
           let lethal_cmd =
-            List.find Seat.all ~f:(fun src ->
+            List.find (all_seats t) ~f:(fun src ->
               p.commander_damage_from.(Seat.to_int src) >= 21)
           in
           match lethal_cmd with
@@ -1881,7 +1894,7 @@ let run_sbas t =
             changed := true
           | None -> ())));
     (* 2. CR 704.5d: Tokens in non-battlefield zones cease to exist *)
-    List.iter Seat.all ~f:(fun s ->
+    List.iter (all_seats t) ~f:(fun s ->
       let p = player t s in
       let drop_tokens xs =
         List.filter xs ~f:(fun id -> not (obj_exn t id).is_token)
@@ -2033,7 +2046,7 @@ let flush_triggers_apnap t =
   then (
     let all_trigs = List.rev t.pending_triggers in
     t.pending_triggers <- [];
-    let apnap = Seat.apnap_order ~active:t.active_seat in
+    let apnap = apnap_order_in_game t ~active:t.active_seat in
     List.iter apnap ~f:(fun seat ->
       if (player t seat).alive
       then (
@@ -2074,7 +2087,7 @@ let flush_triggers_apnap t =
             let cands =
               match tr.target_spec with
               | Opponent_player ->
-                List.filter_map (Seat.opponents tr.controller) ~f:(fun opp ->
+                List.filter_map (opponents_in_game t tr.controller) ~f:(fun opp ->
                   let op = player t opp in
                   if op.alive && not op.teferis_protection_active
                   then Some (Action.Target.Player opp)
@@ -2339,14 +2352,14 @@ let enumerate_targets_for_spec
       | _ -> None)
   in
   let opp_players =
-    List.filter_map (Seat.opponents caster) ~f:(fun opp ->
+    List.filter_map (opponents_in_game t caster) ~f:(fun opp ->
       let op = player t opp in
       if op.alive && not op.teferis_protection_active
       then Some (Some (Action.Target.Player opp))
       else None)
   in
   let all_players =
-    List.filter_map Seat.all ~f:(fun s ->
+    List.filter_map (all_seats t) ~f:(fun s ->
       let sp = player t s in
       if sp.alive && ((not sp.teferis_protection_active) || Seat.equal s caster)
       then Some (Some (Action.Target.Player s))
@@ -2386,7 +2399,7 @@ let enumerate_targets_for_spec
         Evaluated_characteristics.is_creature ev && obj.dealt_damage_this_turn)
     in
     let dmg_players =
-      List.filter_map Seat.all ~f:(fun s ->
+      List.filter_map (all_seats t) ~f:(fun s ->
         let sp = player t s in
         if sp.alive
            && ((not sp.teferis_protection_active) || Seat.equal s caster)
@@ -2480,7 +2493,7 @@ let enumerate_targets_for_spec
       && ev.mana_value <= List.length (player t ev.controller).graveyard)
   | Target_gy_card ->
     let has_gy =
-      List.exists Seat.all ~f:(fun s -> not (List.is_empty (player t s).graveyard))
+      List.exists (all_seats t) ~f:(fun s -> not (List.is_empty (player t s).graveyard))
     in
     if has_gy then [ None ] else []
   | Target_own_gy_creature ->
@@ -3004,7 +3017,7 @@ let rec resolve_effect
     Fn.apply_n_times ~n:(Int.max 0 count) (fun () -> draw_one t controller) ();
     sprintf "Drew %d card(s)" (Int.max 0 count)
   | Each_player_draws n ->
-    List.iter (Seat.apnap_order ~active:t.active_seat) ~f:(fun s ->
+    List.iter (apnap_order_in_game t ~active:t.active_seat) ~f:(fun s ->
       if (player t s).alive then Fn.apply_n_times ~n (fun () -> draw_one t s) ());
     sprintf "Each player drew %d card(s)" n
   | Target_player_draws n ->
@@ -3020,7 +3033,7 @@ let rec resolve_effect
     sprintf "Drew %d card(s)" (Int.max 0 x_value)
   | Each_player_draws_x ->
     let n = Int.max 0 x_value in
-    List.iter (Seat.apnap_order ~active:t.active_seat) ~f:(fun s ->
+    List.iter (apnap_order_in_game t ~active:t.active_seat) ~f:(fun s ->
       if (player t s).alive then Fn.apply_n_times ~n (fun () -> draw_one t s) ());
     sprintf "Each player drew %d card(s)" n
   | Gain_life n ->
@@ -3062,7 +3075,7 @@ let rec resolve_effect
       match target, affected_seat with
       | Some (Player s), _ when (player t s).alive -> Some s
       | _, Some s when (player t s).alive && not (Seat.equal s controller) -> Some s
-      | _ -> List.find (Seat.opponents controller) ~f:(fun s -> (player t s).alive)
+      | _ -> List.find (opponents_in_game t controller) ~f:(fun s -> (player t s).alive)
     in
     (match victim with
      | Some opp ->
@@ -3070,11 +3083,11 @@ let rec resolve_effect
        sprintf "%s lost %d life" (Seat.to_string opp) amt
      | None -> "No opponent")
   | Each_opp_loses_life n ->
-    List.iter (Seat.opponents controller) ~f:(fun opp ->
+    List.iter (opponents_in_game t controller) ~f:(fun opp ->
       lose_life t opp n ~reason:source_name ());
     sprintf "Each opponent lost %d life" n
   | Each_player_takes_damage n ->
-    List.iter Seat.all ~f:(fun s ->
+    List.iter (all_seats t) ~f:(fun s ->
       ignore
         (deal_damage
            t
@@ -3089,7 +3102,7 @@ let rec resolve_effect
     sprintf "Each player took %d damage" n
   | Drain_each_opponent n ->
     let total_lost = ref 0 in
-    List.iter (Seat.opponents controller) ~f:(fun opp ->
+    List.iter (opponents_in_game t controller) ~f:(fun opp ->
       if (player t opp).alive
       then (
         let before = (player t opp).life in
@@ -3147,7 +3160,7 @@ let rec resolve_effect
       Option.value_map src_ev ~default:false ~f:(fun ev ->
         Evaluated_characteristics.has_keyword ev Lifelink)
     in
-    List.iter (Seat.opponents controller) ~f:(fun opp ->
+    List.iter (opponents_in_game t controller) ~f:(fun opp ->
       ignore
         (deal_damage
            t
@@ -3163,7 +3176,7 @@ let rec resolve_effect
          : int));
     sprintf "Dealt %d damage to each opponent" n
   | Deal_damage_each_opp_and_creatures n ->
-    List.iter (Seat.opponents controller) ~f:(fun opp ->
+    List.iter (opponents_in_game t controller) ~f:(fun opp ->
       ignore
         (deal_damage
            t
@@ -3418,7 +3431,7 @@ let rec resolve_effect
     let dst =
       if for_opponent
       then
-        List.find (Seat.opponents controller) ~f:(fun s -> (player t s).alive)
+        List.find (opponents_in_game t controller) ~f:(fun s -> (player t s).alive)
         |> Option.value ~default:controller
       else controller
     in
@@ -3473,7 +3486,7 @@ let rec resolve_effect
       ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Graveyard () : Zone.t));
     sprintf "%s milled %d" (Seat.to_string dst) (List.length milled)
   | Each_opp_mills_hand_size ->
-    List.iter (Seat.opponents controller) ~f:(fun opp ->
+    List.iter (opponents_in_game t controller) ~f:(fun opp ->
       let op = player t opp in
       if op.alive
       then (
@@ -3623,7 +3636,7 @@ let rec resolve_effect
     (match target with
      | Some (Permanent tid) ->
        let alive_opps =
-         List.filter (Seat.opponents controller) ~f:(fun s -> (player t s).alive)
+         List.filter (opponents_in_game t controller) ~f:(fun s -> (player t s).alive)
        in
        (match find_obj t tid, alive_opps with
         | Some o, [ opp ] when Zone.equal o.zone Battlefield ->
@@ -3658,7 +3671,7 @@ let rec resolve_effect
      | _ -> "No target")
   | Donate_self_to_opponent ->
     let alive_opps =
-      List.filter (Seat.opponents controller) ~f:(fun s -> (player t s).alive)
+      List.filter (opponents_in_game t controller) ~f:(fun s -> (player t s).alive)
     in
     (match find_obj t source_id, alive_opps with
      | Some o, [ opp ] when Zone.equal o.zone Battlefield ->
@@ -3907,7 +3920,7 @@ let rec resolve_effect
       match target with
       | Some (Player s) -> s
       | _ ->
-        List.find (Seat.opponents controller) ~f:(fun s -> (player t s).alive)
+        List.find (opponents_in_game t controller) ~f:(fun s -> (player t s).alive)
         |> Option.value ~default:controller
     in
     let gy = (player t dst).graveyard in
@@ -3916,14 +3929,14 @@ let rec resolve_effect
     sprintf "Exiled %s's graveyard (%d cards)" (Seat.to_string dst) (List.length gy)
   | Exile_each_opp_gy ->
     let cnt = ref 0 in
-    List.iter (Seat.opponents controller) ~f:(fun opp ->
+    List.iter (opponents_in_game t controller) ~f:(fun opp ->
       List.iter (player t opp).graveyard ~f:(fun id ->
         ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Exile () : Zone.t);
         incr cnt));
     sprintf "Exiled %d cards from opponents' graveyards" !cnt
   | Exile_target_gy_card ->
     let found =
-      List.find_map (Seat.opponents controller @ [ controller ]) ~f:(fun s ->
+      List.find_map (opponents_in_game t controller @ [ controller ]) ~f:(fun s ->
         List.hd (player t s).graveyard)
     in
     (match found with
@@ -4041,7 +4054,7 @@ let rec resolve_effect
       ~source_controller:controller
       ~filter:(All_permanents_controlled_by controller)
       ~modification:(Add_keyword Indestructible);
-    (match List.find (Seat.opponents controller) ~f:(fun s -> (player t s).alive) with
+    (match List.find (opponents_in_game t controller) ~f:(fun s -> (player t s).alive) with
      | Some opp -> draw_one t opp
      | None -> ());
     "Dawn's Truce: permanents gained hexproof and indestructible until EOT"
@@ -4059,7 +4072,7 @@ let rec resolve_effect
   | Debt_to_the_deathless ->
     let drain = Int.max 0 x_value * 2 in
     let gained = ref 0 in
-    List.iter (Seat.opponents controller) ~f:(fun opp ->
+    List.iter (opponents_in_game t controller) ~f:(fun opp ->
       if (player t opp).alive
       then (
         let before = (player t opp).life in
@@ -4111,7 +4124,7 @@ let rec resolve_effect
     p.library <- shuffle_ids t.rng p.library;
     "Gifts Ungiven: 2 to hand, 2 to graveyard"
   | Promise_of_loyalty ->
-    List.iter Seat.all ~f:(fun s ->
+    List.iter (all_seats t) ~f:(fun s ->
       if (player t s).alive
       then (
         let creatures =
@@ -4129,7 +4142,7 @@ let rec resolve_effect
     "Promise of Loyalty: each player kept 1 creature with vow counter"
   | Minds_aglow ->
     let x = Int.max 1 x_value in
-    List.iter Seat.all ~f:(fun s ->
+    List.iter (all_seats t) ~f:(fun s ->
       if (player t s).alive then Fn.apply_n_times ~n:x (fun () -> draw_one t s) ());
     sprintf "Minds Aglow: each player drew %d" x
   | Starfall_invocation ->
@@ -4157,7 +4170,7 @@ let rec resolve_effect
         else acc)
     in
     let gained = ref 0 in
-    List.iter (Seat.opponents controller) ~f:(fun opp ->
+    List.iter (opponents_in_game t controller) ~f:(fun opp ->
       if (player t opp).alive
       then (
         let before = (player t opp).life in
@@ -4167,7 +4180,7 @@ let rec resolve_effect
     sprintf "Gray Merchant drained %d per opponent (devotion=%d)" devotion devotion
   | Grasp_of_fate_etb ->
     let exiled = ref 0 in
-    List.iter (Seat.opponents controller) ~f:(fun opp ->
+    List.iter (opponents_in_game t controller) ~f:(fun opp ->
       match
         List.find t.battlefield ~f:(fun id ->
           match Map.find eval id with
@@ -4223,14 +4236,14 @@ let rec resolve_effect
       in
       if art_count >= 8 && returned_pow > 0
       then
-        List.iter (Seat.opponents controller) ~f:(fun opp ->
+        List.iter (opponents_in_game t controller) ~f:(fun opp ->
           lose_life t opp returned_pow ~reason:"Golbez, Crystal Collector" ());
       sprintf "Golbez end step (%d artifacts; returned power %d)" art_count returned_pow)
     else sprintf "Golbez end step (%d artifacts < 4)" art_count
   | Astarion_end_step ->
     (* Feed if an opponent lost life this turn, else Friends *)
     let max_opp =
-      Seat.opponents controller
+      opponents_in_game t controller
       |> List.filter ~f:(fun s -> (player t s).alive && (player t s).life_lost_this_turn > 0)
       |> List.max_elt ~compare:(fun a b ->
            Int.compare (player t a).life_lost_this_turn (player t b).life_lost_this_turn)
@@ -4261,7 +4274,7 @@ let rec resolve_effect
      | Some o ->
        Cr_object.add_counters o Descent 2;
        let x = Cr_object.counter_count o Descent in
-       List.iter Seat.all ~f:(fun s ->
+       List.iter (all_seats t) ~f:(fun s ->
          if (player t s).alive
          then (
            Fn.apply_n_times ~n:x (fun () ->
@@ -4290,14 +4303,14 @@ let rec resolve_effect
       Fn.apply_n_times ~n:x (fun () -> draw_one t controller) ());
     sprintf "Zedruu upkeep: X=%d (gained %d life, drew %d)" x x x
   | Wound_reflection_end_step ->
-    List.iter (Seat.opponents controller) ~f:(fun opp ->
+    List.iter (opponents_in_game t controller) ~f:(fun opp ->
       let lost = (player t opp).life_lost_this_turn in
       if lost > 0 then lose_life t opp lost ~reason:"Wound Reflection" ());
     "Wound Reflection triggered"
   | Lunar_convocation_end_step ->
     if p.life_gained_this_turn > 0
     then (
-      List.iter (Seat.opponents controller) ~f:(fun opp ->
+      List.iter (opponents_in_game t controller) ~f:(fun opp ->
         lose_life t opp 1 ~reason:"Lunar Convocation" ());
       if p.life_lost_this_turn > 0
       then ignore (create_token t ~controller Dsl.Token_spec.bat_1_1_flying : Cr_object.t);
@@ -4355,7 +4368,7 @@ let rec resolve_effect
        "Aetherflux Reservoir dealt 50 damage!"
      | None -> "No target")
   | Bolas_citadel_drain ->
-    List.iter (Seat.opponents controller) ~f:(fun opp ->
+    List.iter (opponents_in_game t controller) ~f:(fun opp ->
       lose_life t opp 10 ~reason:"Bolas's Citadel" ());
     "Bolas's Citadel drained each opponent for 10"
   | Children_of_korlis_gain ->
@@ -4364,13 +4377,13 @@ let rec resolve_effect
     sprintf "Children of Korlis gained %d life" amt
   | Tainted_sigil_gain ->
     let total =
-      List.sum (module Int) Seat.all ~f:(fun s -> (player t s).life_lost_this_turn)
+      List.sum (module Int) (all_seats t) ~f:(fun s -> (player t s).life_lost_this_turn)
     in
     if total > 0 then gain_life t controller total ~reason:"Tainted Sigil";
     sprintf "Tainted Sigil gained %d life" total
   | Each_opp_sacrifices_creature { nontoken_only; token_only } ->
     let count = ref 0 in
-    List.iter (Seat.opponents controller) ~f:(fun opp ->
+    List.iter (opponents_in_game t controller) ~f:(fun opp ->
       match
         List.find t.battlefield ~f:(fun id ->
           match find_obj t id, Map.find eval id with
@@ -4450,7 +4463,7 @@ let rec resolve_effect
         then acc + 1
         else acc)
     in
-    List.iter (Seat.opponents controller) ~f:(fun opp ->
+    List.iter (opponents_in_game t controller) ~f:(fun opp ->
       ignore
         (deal_damage
            t
@@ -4471,7 +4484,7 @@ let rec resolve_effect
      | _ -> ());
     "Pendant of Prosperity activated"
   | Kwain_activate ->
-    List.iter Seat.all ~f:(fun s ->
+    List.iter (all_seats t) ~f:(fun s ->
       if (player t s).alive
       then (
         draw_one t s;
@@ -4569,7 +4582,7 @@ let rec resolve_effect
        sprintf "Revival returned %s to battlefield" cobj.oracle.name
      | None ->
        gain_life t controller p.life ~reason:"Revenge";
-       (match List.find (Seat.opponents controller) ~f:(fun s -> (player t s).alive) with
+       (match List.find (opponents_in_game t controller) ~f:(fun s -> (player t s).alive) with
         | Some opp ->
           let half = ((player t opp).life + 1) / 2 in
           lose_life t opp half ~reason:"Revenge" ()
@@ -4602,7 +4615,7 @@ let check_exquisite_sanguine_shortcut t controller =
       if t.exquisite_sanguine_ticks >= 4
       then (
         let unprotected_opps =
-          List.filter (Seat.opponents controller) ~f:(fun opp ->
+          List.filter (opponents_in_game t controller) ~f:(fun opp ->
             let op = player t opp in
             op.alive && op.life > 0 && not op.teferis_protection_active)
         in
@@ -4678,7 +4691,7 @@ let enter_battlefield_object
           false)
         else true
       | Untapped_if_two_or_more_opponents ->
-        List.count (Seat.opponents controller) ~f:(fun s -> (player t s).alive) < 2
+        List.count (opponents_in_game t controller) ~f:(fun s -> (player t s).alive) < 2
       | Untapped_if_two_or_more_other_lands ->
         Map.count eval ~f:(fun ev ->
           Seat.equal ev.controller controller && Evaluated_characteristics.is_land ev)
@@ -5267,7 +5280,7 @@ let advance_phase t =
     (match next_p with
      | Upkeep ->
        (* Arcane Denial delayed draws *)
-       List.iter Seat.all ~f:(fun s ->
+       List.iter (all_seats t) ~f:(fun s ->
          let sp = player t s in
          if sp.arcane_denial_next_upkeep_draws > 0
          then (
@@ -5399,7 +5412,7 @@ let perform_untap_step t =
   let eval = evaluate_battlefield t in
   let rules = collect_replacement_rules t () in
   let seats_with_unwinding =
-    List.filter Seat.all ~f:(fun s ->
+    List.filter (all_seats t) ~f:(fun s ->
       (not (Seat.equal s act))
       && has_active_static t ~controller:s (function
            | Unwinding_clock -> true
@@ -5572,7 +5585,14 @@ let rec advance t : Engine_intf.Step_result.t =
               advance t
             | Draw when not t.draw_step_done ->
               t.draw_step_done <- true;
-              draw_one t t.active_seat;
+              (* CR 103.8a & 103.8c: In a 2-player game, the starting player skips
+                 their first draw step; in 3+ player multiplayer games, they draw. *)
+              let skip_first_turn_draw =
+                t.turn = 1
+                && List.length t.seats = 2
+                && Option.equal Seat.equal (List.hd t.seats) (Some t.active_seat)
+              in
+              if not skip_first_turn_draw then draw_one t t.active_seat;
               fire_triggers_for_event
                 t
                 ~event:On_each_draw_step
@@ -5609,7 +5629,7 @@ let rec advance t : Engine_intf.Step_result.t =
                   | _ -> None)
               in
               let defenders =
-                List.filter (Seat.opponents t.active_seat) ~f:(fun s -> (player t s).alive)
+                List.filter (opponents_in_game t t.active_seat) ~f:(fun s -> (player t s).alive)
               in
               if List.is_empty eligible || List.is_empty defenders
               then (
@@ -5636,7 +5656,7 @@ let rec advance t : Engine_intf.Step_result.t =
                   t.pending_talk
                   <- Some
                        ( Attack_bargaining { attacker = t.active_seat }
-                       , Seat.apnap_order ~active:t.active_seat );
+                       , apnap_order_in_game t ~active:t.active_seat );
                   advance t)
                 else (
                   let prompt =
@@ -5930,6 +5950,7 @@ let finish_cast_spell
   match payment_res with
   | Error err -> reject t seat err
   | Ok payment ->
+    p.standing_yield <- None;
     t.pending_prompt <- None;
     t.pending_internal_choices <- [];
     (match payment with
@@ -6069,7 +6090,7 @@ let finish_cast_spell
       t.pending_talk
       <- Some
            ( High_leverage_stack { caster = seat; spell_name = obj.oracle.name }
-           , Seat.opponents seat );
+           , opponents_in_game t seat );
     Ok ()
 ;;
 
@@ -6101,6 +6122,7 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t) ~ability_index ~target 
      with
      | None -> reject t seat "Cannot pay mana cost for activated ability"
      | Some plan ->
+       p.standing_yield <- None;
        t.pending_prompt <- None;
        t.pending_internal_choices <- [];
        execute_payment_plan t seat plan;
@@ -6243,6 +6265,7 @@ let apply_action t seat (action : Action.t) =
            (match find_obj t obj_id with
             | None -> reject t seat "Land object no longer exists"
             | Some obj ->
+              (player t seat).standing_yield <- None;
               t.pending_prompt <- None;
               t.pending_internal_choices <- [];
               remove_from_zone t obj;
@@ -6457,6 +6480,7 @@ let apply_action t seat (action : Action.t) =
                with
                | None -> reject t seat "Cannot pay cycling cost"
                | Some plan ->
+                 (player t seat).standing_yield <- None;
                  t.pending_prompt <- None;
                  t.pending_internal_choices <- [];
                  execute_payment_plan t seat plan;
@@ -6505,6 +6529,7 @@ let apply_action t seat (action : Action.t) =
                   with
                   | None -> reject t seat "Cannot pay channel cost"
                   | Some plan ->
+                    (player t seat).standing_yield <- None;
                     t.pending_prompt <- None;
                     t.pending_internal_choices <- [];
                     execute_payment_plan t seat plan;
@@ -6614,7 +6639,7 @@ let apply_action t seat (action : Action.t) =
          | None ->
            (* Compute & enforce Propaganda / Ghostly Prison / Sphere of Safety attack taxes *)
            let total_attack_tax =
-             List.sum (module Int) Seat.all ~f:(fun def_seat ->
+             List.sum (module Int) (all_seats t) ~f:(fun def_seat ->
                let n = List.count attacks ~f:(fun a -> Seat.equal a.defender def_seat) in
                attack_tax_against t ~defender:def_seat ~num_attackers:n)
            in
@@ -6666,7 +6691,7 @@ let apply_action t seat (action : Action.t) =
                   ~event:On_you_attack_with_two_or_more
                   ~controller_filter:(fun c -> Seat.equal c seat)
                   ();
-              List.iter Seat.all ~f:(fun def_seat ->
+              List.iter (all_seats t) ~f:(fun def_seat ->
                 let n = List.count attacks ~f:(fun a -> Seat.equal a.defender def_seat) in
                 if n >= 2
                 then
@@ -6676,7 +6701,7 @@ let apply_action t seat (action : Action.t) =
                     ~controller_filter:(fun c -> Seat.equal c def_seat)
                     ());
               let attacked_defenders =
-                Seat.apnap_order ~active:t.active_seat
+                apnap_order_in_game t ~active:t.active_seat
                 |> List.filter ~f:(fun s ->
                      List.exists attacks ~f:(fun a -> Seat.equal a.defender s))
               in
@@ -7005,7 +7030,7 @@ let reveal_card_to_seat t ~card_id ~viewer =
 let project_for_seat t for_seat : View.Seat_view.t =
   let eval = evaluate_battlefield t in
   let players =
-    List.map Seat.all ~f:(fun s ->
+    List.map (all_seats t) ~f:(fun s ->
       let p = player t s in
       let open_mana_sources =
         Cr_mana.total_available_mana ~pool:p.mana_pool ~sources:(untapped_mana_sources t s)
@@ -7016,7 +7041,7 @@ let project_for_seat t for_seat : View.Seat_view.t =
           ({ instance_id = id; oracle = c.oracle } : View.Hand_card_view.t))
       in
       let commander_damage_taken =
-        List.map Seat.all ~f:(fun src -> src, p.commander_damage_from.(Seat.to_int src))
+        List.map (all_seats t) ~f:(fun src -> src, p.commander_damage_from.(Seat.to_int src))
       in
       ({ seat = s
        ; deck_name = p.deck_name
@@ -7078,7 +7103,7 @@ let project_for_seat t for_seat : View.Seat_view.t =
       ({ instance_id = id; oracle = c.oracle } : View.Hand_card_view.t))
   in
   let privately_revealed_to_me =
-    List.concat_map (Seat.opponents for_seat) ~f:(fun opp ->
+    List.concat_map (opponents_in_game t for_seat) ~f:(fun opp ->
       let opp_p = player t opp in
       List.filter_map (opp_p.hand @ opp_p.library) ~f:(fun id ->
         let c = obj_exn t id in
@@ -7178,16 +7203,47 @@ let alloc_object
   id
 ;;
 
+let empty_unseated_player () : player_state =
+  { deck_name = ""
+  ; deck_primer = ""
+  ; commander_colors = []
+  ; alive = false
+  ; life = 0
+  ; mana_pool = Mana_pool.empty ()
+  ; library = []
+  ; hand = []
+  ; graveyard = []
+  ; exile = []
+  ; command_zone = []
+  ; commander_casts = 0
+  ; commander_damage_from = Array.create ~len:4 0
+  ; standing_yield = None
+  ; hold_priority = false
+  ; drew_from_empty_library = false
+  ; cards_drawn_this_turn = 0
+  ; spells_cast_this_turn = 0
+  ; life_gained_this_turn = 0
+  ; life_lost_this_turn = 0
+  ; noncombat_damage_dealt_to_opps_this_turn = 0
+  ; approaches_cast_this_game = 0
+  ; teferis_protection_active = false
+  ; no_max_hand_size_forever = false
+  ; emry_castable_artifact = None
+  ; arcane_denial_next_upkeep_draws = 0
+  }
+;;
+
 let create ~game_id ~seed ?(max_turns = 25) ?(enable_talk = true) ~decks () =
   match Seat.Map.of_alist decks with
   | `Duplicate_key s -> Error (sprintf "Duplicate deck for %s" (Seat.to_string s))
   | `Ok map ->
-    let missing = List.filter Seat.all ~f:(fun s -> not (Map.mem map s)) in
-    if not (List.is_empty missing)
-    then Error "Exactly 4 seats (Seat_0..Seat_3) must be provided"
+    let seats = List.filter Seat.all ~f:(Map.mem map) in
+    let seat_count = List.length seats in
+    if seat_count < 2 || seat_count > 4
+    then Error (sprintf "Commander requires 2 to 4 seats (got %d)" seat_count)
     else (
       let legality_err =
-        List.find_map Seat.all ~f:(fun s ->
+        List.find_map seats ~f:(fun s ->
           let deck = Map.find_exn map s in
           match Deck.validate_commander_legality deck with
           | Ok () -> None
@@ -7203,63 +7259,67 @@ let create ~game_id ~seed ?(max_turns = 25) ?(enable_talk = true) ~decks () =
         let players =
           Array.init 4 ~f:(fun i ->
             let seat = Option.value_exn (Seat.of_int i) in
-            let deck = Map.find_exn map seat in
-            let cmd_id =
-              alloc_object
-                ~objects
-                ~next_card_id
-                ~next_timestamp
-                ~owner:seat
-                ~zone:Command
-                ~is_commander:true
-                ~visibility:Public
-                deck.commander
-            in
-            let lib_ids =
-              List.map deck.mainboard ~f:(fun oracle ->
+            match Map.find map seat with
+            | None -> empty_unseated_player ()
+            | Some deck ->
+              let cmd_id =
                 alloc_object
                   ~objects
                   ~next_card_id
                   ~next_timestamp
                   ~owner:seat
-                  ~zone:Library
-                  ~is_commander:false
-                  ~visibility:Hidden_from_all
-                  oracle)
-              |> shuffle_ids rng
-            in
-            { deck_name = deck.name
-            ; deck_primer = deck.primer
-            ; commander_colors = deck.commander.color_identity
-            ; alive = true
-            ; life = 40
-            ; mana_pool = Mana_pool.empty ()
-            ; library = lib_ids
-            ; hand = []
-            ; graveyard = []
-            ; exile = []
-            ; command_zone = [ cmd_id ]
-            ; commander_casts = 0
-            ; commander_damage_from = Array.create ~len:4 0
-            ; standing_yield = None
-            ; hold_priority = false
-            ; drew_from_empty_library = false
-            ; cards_drawn_this_turn = 0
-            ; spells_cast_this_turn = 0
-            ; life_gained_this_turn = 0
-            ; life_lost_this_turn = 0
-            ; noncombat_damage_dealt_to_opps_this_turn = 0
-            ; approaches_cast_this_game = 0
-            ; teferis_protection_active = false
-            ; no_max_hand_size_forever = false
-            ; emry_castable_artifact = None
-            ; arcane_denial_next_upkeep_draws = 0
-            })
+                  ~zone:Command
+                  ~is_commander:true
+                  ~visibility:Public
+                  deck.commander
+              in
+              let lib_ids =
+                List.map deck.mainboard ~f:(fun oracle ->
+                  alloc_object
+                    ~objects
+                    ~next_card_id
+                    ~next_timestamp
+                    ~owner:seat
+                    ~zone:Library
+                    ~is_commander:false
+                    ~visibility:Hidden_from_all
+                    oracle)
+                |> shuffle_ids rng
+              in
+              { deck_name = deck.name
+              ; deck_primer = deck.primer
+              ; commander_colors = deck.commander.color_identity
+              ; alive = true
+              ; life = 40
+              ; mana_pool = Mana_pool.empty ()
+              ; library = lib_ids
+              ; hand = []
+              ; graveyard = []
+              ; exile = []
+              ; command_zone = [ cmd_id ]
+              ; commander_casts = 0
+              ; commander_damage_from = Array.create ~len:4 0
+              ; standing_yield = None
+              ; hold_priority = false
+              ; drew_from_empty_library = false
+              ; cards_drawn_this_turn = 0
+              ; spells_cast_this_turn = 0
+              ; life_gained_this_turn = 0
+              ; life_lost_this_turn = 0
+              ; noncombat_damage_dealt_to_opps_this_turn = 0
+              ; approaches_cast_this_game = 0
+              ; teferis_protection_active = false
+              ; no_max_hand_size_forever = false
+              ; emry_castable_artifact = None
+              ; arcane_denial_next_upkeep_draws = 0
+              })
         in
+        let first_seat = List.hd_exn seats in
         let t =
           { game_id
           ; max_turns
           ; enable_talk
+          ; seats
           ; rng
           ; objects
           ; players
@@ -7269,8 +7329,8 @@ let create ~game_id ~seed ?(max_turns = 25) ?(enable_talk = true) ~decks () =
           ; active_effects = []
           ; commanders_pending_cz_sba = []
           ; turn = 1
-          ; active_seat = Seat_0
-          ; priority_seat = Seat_0
+          ; active_seat = first_seat
+          ; priority_seat = first_seat
           ; phase = Untap
           ; consecutive_passes = 0
           ; lands_played_this_turn = 0
@@ -7308,10 +7368,10 @@ let create ~game_id ~seed ?(max_turns = 25) ?(enable_talk = true) ~decks () =
           ; illegal_actions_rejected = 0
           }
         in
-        let deck_names = List.map Seat.all ~f:(fun s -> s, (player t s).deck_name) in
+        let deck_names = List.map seats ~f:(fun s -> s, (player t s).deck_name) in
         ignore (emit t (Game_started { game_id; seed; decks = deck_names }) : Ids.Event_seq.t);
-        (* Draw opening 7 cards for each seat (without firing in-game draw triggers!) *)
-        List.iter Seat.all ~f:(fun s ->
+        (* Draw opening 7 cards for each seated player (without firing in-game draw triggers!) *)
+        List.iter seats ~f:(fun s ->
           let p = player t s in
           let opening, rest = split_n p.library 7 in
           p.library <- rest;
@@ -7321,7 +7381,7 @@ let create ~game_id ~seed ?(max_turns = 25) ?(enable_talk = true) ~decks () =
             o.visibility <- Only [ s ];
             p.hand <- id :: p.hand;
             ignore (emit t (Card_drawn { seat = s; card_name_private = o.oracle.name }) : Ids.Event_seq.t)));
-        ignore (emit t (Turn_started { turn = 1; active = Seat_0 }) : Ids.Event_seq.t);
+        ignore (emit t (Turn_started { turn = 1; active = first_seat }) : Ids.Event_seq.t);
         Ok t)
 ;;
 
@@ -7348,6 +7408,7 @@ module Inspect = struct
     | Untap | Upkeep | Draw | Precombat_main | Postcombat_main | End_step | Cleanup -> false
   ;;
 
+  let seats t = t.seats
   let turn t = t.turn
   let phase t = t.phase
   let active_seat t = t.active_seat

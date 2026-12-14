@@ -93,8 +93,12 @@ export interface PlayerAreaProps {
   playableCardLabels?: ReadonlyMap<number, string>;
   attackingIds?: ReadonlySet<number>;
   blockingIds?: ReadonlySet<number>;
+  legalTargetObjectIds?: ReadonlySet<number>;
+  selectedTargetObjectId?: number | null;
+  isLegalTargetPlayer?: boolean;
+  isSelectedTargetPlayer?: boolean;
   onRulesCardClick?: (obj: VisibleObject, card: CardRef | null, isPlayable: boolean) => void;
-  pendingPickMode: 'none' | 'attach' | 'arrow';
+  pendingPickMode: 'none' | 'attach' | 'arrow' | 'rules-target';
   onCommand: (c: Command) => number;
   canControlBot?: boolean;
   onControlBot?: (seat: Seat, action: BotControlAction) => void;
@@ -121,6 +125,10 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
     playableCardLabels,
     attackingIds,
     blockingIds,
+    legalTargetObjectIds,
+    selectedTargetObjectId = null,
+    isLegalTargetPlayer = false,
+    isSelectedTargetPlayer = false,
     onRulesCardClick,
     pendingPickMode,
     onCommand,
@@ -195,6 +203,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
           !o.face_down &&
           !o.is_commander &&
           !o.does_not_untap &&
+          !legalTargetObjectIds?.has(o.id) &&
           o.attached_to === null &&
           !hostsWithKids.has(o.id) &&
           o.note.trim().length === 0 &&
@@ -226,7 +235,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
         (a, b) => a.name.localeCompare(b.name) || Number(a.tapped) - Number(b.tapped),
       );
       return { hiddenBasicLandIds: hidden, collapsedLandGroups: list };
-    }, [isSelf, ui.autoStackIdentical, player.battlefield, catalog]);
+    }, [isSelf, ui.autoStackIdentical, player.battlefield, catalog, legalTargetObjectIds]);
 
     const areaClasses = ['player-area'];
     if (isSelf) areaClasses.push('is-self');
@@ -268,16 +277,31 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
     return (
       <div className={areaClasses.join(' ')}>
         <div
-          className={`player-header ${pendingPickMode === 'arrow' ? 'pick-target' : ''}`}
+          className={`player-header ${
+            pendingPickMode === 'arrow' || (pendingPickMode === 'rules-target' && isLegalTargetPlayer)
+              ? 'pick-target'
+              : ''
+          } ${isLegalTargetPlayer ? 'rules-target-player-legal' : ''} ${
+            isSelectedTargetPlayer ? 'rules-target-player-selected' : ''
+          }`}
           data-arrow-anchor={`player:${player.seat}`}
           onClick={() => {
-            if (pendingPickMode === 'arrow') onPickTargetPlayer(player.seat);
+            if (
+              pendingPickMode === 'arrow' ||
+              (pendingPickMode === 'rules-target' && isLegalTargetPlayer)
+            ) {
+              onPickTargetPlayer(player.seat);
+            }
           }}
         >
           <div className="player-name">
             <span className="seat-index">{seatNumberLabel}</span>
             <span className="seat-pip" style={{ background: accentColor }} />
             <span className="player-name-text">{player.name}</span>
+            {isSelectedTargetPlayer && <span className="tag target-picked">✓ TARGET</span>}
+            {!isSelectedTargetPlayer && isLegalTargetPlayer && (
+              <span className="tag target-legal">TARGET</span>
+            )}
             {isSelf && <span className="tag self">You</span>}
             {botInfo && (
               <>
@@ -500,6 +524,8 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
             onRulesCardClick={isSelf ? onRulesCardClick : undefined}
             attackingIds={attackingIds}
             blockingIds={blockingIds}
+            legalTargetObjectIds={legalTargetObjectIds}
+            selectedTargetObjectId={selectedTargetObjectId}
             pendingPickMode={pendingPickMode}
             onCommand={onCommand}
             onOpenContextMenu={onOpenContextMenu}
