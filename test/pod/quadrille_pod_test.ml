@@ -644,6 +644,7 @@ let%expect_test "turn-plan aborts on illegal step, targeted spells, opponent act
           ~seed:_
           ?max_turns:_
           ?enable_talk:_
+          ?opening_mulligans:_
           ?(extra_defs = String.Map.empty)
           ~decks:_
           ()

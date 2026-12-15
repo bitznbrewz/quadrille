@@ -66,8 +66,11 @@ describe('OCaml-generated wire fixture coverage', () => {
     assert.equal(uniqueTags(OCAML_CLIENT_MSG_FIXTURES).size, 17);
     assert.equal(uniqueTags(OCAML_COMMAND_FIXTURES).size, 59);
     assert.equal(uniqueTags(OCAML_TABLE_EVENT_FIXTURES).size, 13);
-    assert.equal(uniqueTags(OCAML_RULES_PROMPT_FIXTURES).size, 4);
+    assert.equal(uniqueTags(OCAML_RULES_PROMPT_FIXTURES).size, 5);
     assert.equal(uniqueTags(OCAML_RULES_ACTION_FIXTURES).size, 5);
+
+    const openingPrompts = OCAML_RULES_PROMPT_FIXTURES.filter((p) => p[0] === 'Opening_hand');
+    assert.ok(openingPrompts.length >= 2, 'expected both Decide and Bottom Opening_hand fixtures');
 
     // Compile-time & runtime check: WireTableEvent is structurally assignable to TableEvent.
     const tableEvents: TableEvent[] = OCAML_TABLE_EVENT_FIXTURES;

@@ -180,6 +180,7 @@ let project_room_rules_state (t : manager_state) (room : room) ~(viewer : Viewer
        ; players_meta = []
        ; combat = { attackers = []; blockers = [] }
        ; auto_passes_compressed = 0
+       ; mulligan_status = []
        }
      | Protocol.Rules_mode.Rules_enforced ->
        let can_start, start_blocker =
@@ -222,6 +223,7 @@ let project_room_rules_state (t : manager_state) (room : room) ~(viewer : Viewer
        ; players_meta = []
        ; combat = { attackers = []; blockers = [] }
        ; auto_passes_compressed = 0
+       ; mulligan_status = []
        })
 ;;
 

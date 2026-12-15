@@ -68,6 +68,10 @@ let%expect_test "Rules protocol JSON round-trips and TypeScript wire format comp
         ; blockers = [ { blocker = 31; attacker = 21 } ]
         }
     ; auto_passes_compressed = 7
+    ; mulligan_status =
+        [ { seat = 0; mulligans_taken = 0; kept = false }
+        ; { seat = 1; mulligans_taken = 1; kept = true }
+        ]
     }
   in
   let server_msg = Protocol.Server_msg.Rules_state state_view in
@@ -103,6 +107,22 @@ let%expect_test "Rules protocol JSON round-trips and TypeScript wire format comp
            ; max_choices = 1
            ; options = [ "Draw a card"; "Deal 2 damage" ]
            })
+    ; Protocol.Rules_prompt.Opening_hand
+        { stage = Protocol.Opening_hand_stage.Decide
+        ; mulligans_taken = 0
+        ; next_mulligan_free = true
+        ; can_mulligan = true
+        ; bottom_count = 0
+        ; hand_card_ids = [ 11; 12; 13; 14; 15; 16; 17 ]
+        }
+    ; Protocol.Rules_prompt.Opening_hand
+        { stage = Protocol.Opening_hand_stage.Bottom
+        ; mulligans_taken = 2
+        ; next_mulligan_free = false
+        ; can_mulligan = false
+        ; bottom_count = 1
+        ; hand_card_ids = [ 11; 12; 13; 14; 15; 16; 17 ]
+        }
     ]
   in
   List.iter other_prompts ~f:(fun p ->
@@ -215,7 +235,7 @@ let%expect_test "Rules protocol JSON round-trips and TypeScript wire format comp
          (Declare_attackers { assignments = [ { attacker = 21; defender = 9 } ] })));
   [%expect
     {|
-    Rules_state keys: mode, phase, seats_readiness, can_start, start_blocker, awaiting_seat, pending_prompt, playable_card_ids, my_standing_yield, my_hold_priority, players_meta, combat, auto_passes_compressed
+    Rules_state keys: mode, phase, seats_readiness, can_start, start_blocker, awaiting_seat, pending_prompt, playable_card_ids, my_standing_yield, my_hold_priority, players_meta, combat, auto_passes_compressed, mulligan_status
     OK: (Hello(room pod1)(name Alice)(token())(max_seats())(as_spectator()))
     OK: (Set_rules_mode(seq 1)(mode Rules_enforced))
     OK: (Start_rules_game(seq 2)(seed()))
@@ -645,6 +665,10 @@ let%expect_test "Rules_log.event_to_log_entry formats events cleanly and preserv
            })
     ; mk 17 (Player_eliminated { seat = Seat_3; reason = Zero_life })
     ; mk 18 (Game_ended { outcome = Winner Seat_1 })
+    ; mk 19 (Mulligan_taken { seat = Seat_0; mulligans_taken = 1; free = true })
+    ; mk 20 (Mulligan_taken { seat = Seat_0; mulligans_taken = 2; free = false })
+    ; mk 21 (Opening_hand_kept { seat = Seat_1; hand_size = 7; bottomed = 0 })
+    ; mk 22 (Opening_hand_kept { seat = Seat_0; hand_size = 6; bottomed = 1 })
     ]
   in
   List.iteri sample_events ~f:(fun i ev ->
@@ -675,5 +699,9 @@ let%expect_test "Rules_log.event_to_log_entry formats events cleanly and preserv
     [Chat] Ghyrson Starn: Just a friendly ping!
     [System] Najeela is eliminated (0 life).
     [System] Game over — Ghyrson Starn wins!
+    [Action] bitznbrewz takes a free mulligan.
+    [Action] bitznbrewz mulligans (mulligan #2).
+    [Action] Ghyrson Starn keeps 7 cards.
+    [Action] bitznbrewz keeps 6 cards (bottomed 1).
     |}]
 ;;

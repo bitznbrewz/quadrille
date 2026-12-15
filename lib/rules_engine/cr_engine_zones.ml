@@ -1168,7 +1168,9 @@ let eliminate_player t seat reason =
                  ( ps
                  , Action.Prompt_kind.Choose_options
                      { opt with options = List.map alive_recipients ~f:Seat.to_string } )
-          | _ -> ()));
+          | _ -> ())
+      | Some (Opening_keep_or_mull { seat = op_seat } | Opening_bottom { seat = op_seat; _ })
+        -> if not (player t op_seat).alive then clear_pending_prompt ());
     ignore (emit t (Player_eliminated { seat; reason }) : Ids.Event_seq.t))
 ;;
 

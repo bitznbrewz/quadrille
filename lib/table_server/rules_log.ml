@@ -309,6 +309,24 @@ let event_to_log_entry_with_stack
             ~id
             ~kind:Log_kind.System
             (sprintf "Deal expired (%s ↔ %s): %s" p c clean_reason)))
+  | Mulligan_taken { seat; mulligans_taken; free } ->
+    let name = seat_names seat in
+    let text =
+      if free
+      then sprintf "%s takes a free mulligan." name
+      else sprintf "%s mulligans (mulligan #%d)." name mulligans_taken
+    in
+    Some
+      (Log_entry.make ~id ~actor:(P_seat.to_int seat) ~kind:Log_kind.Action text)
+  | Opening_hand_kept { seat; hand_size; bottomed } ->
+    let name = seat_names seat in
+    let text =
+      if bottomed = 0
+      then sprintf "%s keeps %d cards." name hand_size
+      else sprintf "%s keeps %d cards (bottomed %d)." name hand_size bottomed
+    in
+    Some
+      (Log_entry.make ~id ~actor:(P_seat.to_int seat) ~kind:Log_kind.Action text)
 ;;
 
 let event_to_log_entry ~id ~seat_names ~object_name ev =

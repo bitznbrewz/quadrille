@@ -4,6 +4,8 @@ import {
   BotEngineName,
   BotPresetDeck,
   CardRef,
+  MulliganSeatStatus,
+  OpeningHandStage,
   PlayerView,
   RulesAction,
   RulesAttackAssignment,
@@ -23,6 +25,7 @@ import {
 import { tableStore } from '../store/tableStore';
 import { sfx } from '../engine/sfx';
 import { CardCoverageWidget, CompileJobState } from './CardCoverageWidget';
+import { CardTile } from './CardTile';
 
 /* ==================== SHARED RESOLUTION HELPERS ==================== */
 
@@ -1284,12 +1287,321 @@ export const ExternalPlaysBar: React.FC<ExternalPlaysBarProps> = ({
   );
 };
 
+/* ==================== 5B. OPENING HAND KEEP / MULLIGAN SHEET ==================== */
+
+interface OpeningHandSheetProps {
+  stage: OpeningHandStage;
+  mulligansTaken: number;
+  nextMulliganFree: boolean;
+  canMulligan: boolean;
+  bottomCount: number;
+  handCardIds: number[];
+  mulliganStatus: MulliganSeatStatus[];
+  view: TableView;
+  mySeat: Seat | null;
+  catalog: ReadonlyMap<number, CardRef>;
+  promptInstanceKey: number;
+  onSubmit: (indices: number[]) => void;
+}
+
+const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
+  stage,
+  mulligansTaken,
+  nextMulliganFree,
+  canMulligan,
+  bottomCount,
+  handCardIds,
+  mulliganStatus,
+  view,
+  mySeat,
+  catalog,
+  promptInstanceKey,
+  onSubmit,
+}) => {
+  const isBottomStage = stage[0] === 'Bottom';
+  const [bottomOrder, setBottomOrder] = useState<number[]>([]);
+
+  useEffect(() => {
+    setBottomOrder([]);
+    tableStore.setHovered(null);
+  }, [promptInstanceKey, stage[0], mulligansTaken, handCardIds.join(',')]);
+
+  const selfPlayer = useMemo(
+    () => (mySeat !== null ? view.players.find((p) => p.seat === mySeat) ?? null : null),
+    [view.players, mySeat],
+  );
+
+  const handItems = useMemo(() => {
+    return handCardIds.map((oid, idx) => {
+      const resolved = findObjectInView(oid, view, catalog);
+      return {
+        idx,
+        oid,
+        obj: resolved?.obj ?? null,
+        card: resolved?.card ?? null,
+      };
+    });
+  }, [handCardIds, view, catalog]);
+
+  const commanderObj = selfPlayer?.command[0] ?? null;
+  const commanderCard = commanderObj ? resolveCard(commanderObj, catalog) : null;
+
+  const stats = useMemo(() => {
+    let lands = 0;
+    let spells = 0;
+    let totalMv = 0;
+    const colors = new Set<string>();
+    const buckets = [0, 0, 0, 0, 0]; // MV <=1, 2, 3, 4, 5+
+    for (const item of handItems) {
+      const c = item.card;
+      if (!c) continue;
+      if (c.is_land) {
+        lands++;
+      } else {
+        spells++;
+        const mv = Math.max(0, Math.round(c.cmc));
+        totalMv += mv;
+        const b = mv <= 1 ? 0 : mv >= 5 ? 4 : mv - 1;
+        buckets[b]++;
+      }
+      const mc = c.mana_cost || '';
+      for (const pip of ['W', 'U', 'B', 'R', 'G']) {
+        if (mc.includes(`{${pip}}`)) colors.add(pip);
+      }
+    }
+    const avgMv = spells > 0 ? (totalMv / spells).toFixed(1) : '0.0';
+    return { lands, spells, avgMv, colors: Array.from(colors), buckets };
+  }, [handItems]);
+
+  const keepCountAfterBottom = Math.max(0, handItems.length - bottomCount);
+  const nextMullKeepSize = nextMulliganFree
+    ? 7
+    : Math.max(1, handItems.length - (bottomCount + 1));
+
+  // Keyboard shortcuts: K = Keep, M = Mulligan, Enter = confirm bottom, Space = swallowed
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.code === 'Space' || e.key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      if (!isBottomStage) {
+        if (e.key === 'k' || e.key === 'K') {
+          e.preventDefault();
+          e.stopPropagation();
+          onSubmit([0]);
+        } else if ((e.key === 'm' || e.key === 'M') && canMulligan) {
+          e.preventDefault();
+          e.stopPropagation();
+          onSubmit([1]);
+        }
+      } else if (e.key === 'Enter' && bottomOrder.length === bottomCount) {
+        e.preventDefault();
+        e.stopPropagation();
+        onSubmit(bottomOrder);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [isBottomStage, canMulligan, bottomOrder, bottomCount, onSubmit]);
+
+  const toggleBottomCard = (idx: number) => {
+    setBottomOrder((prev) => {
+      const pos = prev.indexOf(idx);
+      if (pos >= 0) {
+        return prev.filter((i) => i !== idx);
+      }
+      if (prev.length >= bottomCount) {
+        return [...prev.slice(1), idx];
+      }
+      return [...prev, idx];
+    });
+  };
+
+  const mulliganBadge = isBottomStage
+    ? `Put ${bottomCount} on bottom`
+    : mulligansTaken === 0
+      ? nextMulliganFree
+        ? 'Opening 7 · 1st Mulligan Free'
+        : 'Opening 7'
+      : `Mulligan #${mulligansTaken}${bottomCount === 0 ? ' (Free)' : ` · Bottom ${bottomCount}`}`;
+
+  const seatNameBySeat = (seat: Seat) =>
+    view.players.find((p) => p.seat === seat)?.name ?? `Seat ${seat + 1}`;
+
+  return (
+    <div
+      className="modal-backdrop opening-hand-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Opening Hand Decision"
+    >
+      <div className="opening-hand-sheet" onClick={(e) => e.stopPropagation()}>
+        <div className="opening-hand-head">
+          <div className="opening-hand-title-group">
+            <span className="opening-hand-eyebrow">OPENING HAND</span>
+            <span className="opening-hand-badge">{mulliganBadge}</span>
+          </div>
+          {mulliganStatus.length > 0 && (
+            <div className="opening-hand-seats">
+              {mulliganStatus.map((s) => {
+                const isMe = mySeat !== null && s.seat === mySeat;
+                const keptCount = Math.max(
+                  0,
+                  7 - (view.players.length >= 3 ? Math.max(0, s.mulligans_taken - 1) : s.mulligans_taken),
+                );
+                return (
+                  <span
+                    key={s.seat}
+                    className={`opening-seat-chip ${s.kept ? 'is-kept' : ''} ${isMe ? 'is-me' : ''}`}
+                  >
+                    {isMe ? 'You' : seatNameBySeat(s.seat)}
+                    {s.kept
+                      ? ` ✓ ${keptCount}`
+                      : s.mulligans_taken > 0
+                        ? ` · M${s.mulligans_taken}`
+                        : isMe
+                          ? ' · deciding'
+                          : ' …'}
+                  </span>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="opening-hand-summary">
+          <span className="opening-summary-text">
+            <strong>{stats.lands}</strong> {stats.lands === 1 ? 'land' : 'lands'} ·{' '}
+            <strong>{stats.spells}</strong> {stats.spells === 1 ? 'spell' : 'spells'} · avg MV{' '}
+            <strong>{stats.avgMv}</strong>
+            {stats.colors.length > 0 && (
+              <span className="opening-summary-colors"> · {stats.colors.join(' ')}</span>
+            )}
+          </span>
+          {isBottomStage && (
+            <span className="opening-bottom-counter">
+              Select in bottom order: <strong>{bottomOrder.length} / {bottomCount}</strong>
+            </span>
+          )}
+        </div>
+
+        <div className="opening-hand-body">
+          <div className={`opening-hand-cards ${isBottomStage ? 'is-bottom-stage' : ''}`}>
+            {handItems.map((item) => {
+              const orderPos = bottomOrder.indexOf(item.idx);
+              const isPicked = orderPos >= 0;
+              return (
+                <button
+                  key={`${item.oid}-${item.idx}`}
+                  type="button"
+                  className={`opening-hand-card-slot ${isPicked ? 'is-bottom-picked' : ''}`}
+                  onClick={(e) => {
+                    if (isBottomStage) {
+                      toggleBottomCard(item.idx);
+                    } else if (item.card) {
+                      tableStore.setHovered({
+                        card: item.card,
+                        activeFace: item.obj?.active_face ?? 0,
+                        obj: item.obj ?? undefined,
+                        anchorX: e.clientX,
+                      });
+                    }
+                  }}
+                  aria-pressed={isBottomStage ? isPicked : undefined}
+                >
+                  <CardTile
+                    obj={item.obj ?? undefined}
+                    card={item.card}
+                    catalog={catalog}
+                    size="fill"
+                    imageTier="normal"
+                    enableSpringTap={false}
+                    dimmed={isBottomStage && isPicked}
+                  />
+                  {isBottomStage && isPicked && (
+                    <span className="opening-bottom-ribbon">BOTTOM {orderPos + 1}</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {commanderCard && (
+            <div className="opening-hand-cmdr" title={`Commander: ${commanderCard.name}`}>
+              <span className="opening-cmdr-label">Commander</span>
+              <div className="opening-cmdr-tile">
+                <CardTile
+                  obj={commanderObj ?? undefined}
+                  card={commanderCard}
+                  catalog={catalog}
+                  size="fill"
+                  imageTier="normal"
+                  enableSpringTap={false}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="opening-hand-footer">
+          {!isBottomStage ? (
+            <>
+              <button
+                type="button"
+                className="primary opening-btn-keep"
+                onClick={() => onSubmit([0])}
+              >
+                {bottomCount > 0
+                  ? `Keep → choose ${bottomCount} to bottom`
+                  : `Keep ${handItems.length}`}
+                <span className="opening-kbd-hint">K</span>
+              </button>
+              {canMulligan && (
+                <button
+                  type="button"
+                  className="opening-btn-mull"
+                  onClick={() => onSubmit([1])}
+                >
+                  {nextMulliganFree
+                    ? 'Mulligan (free)'
+                    : `Mulligan → keep ${nextMullKeepSize}`}
+                  <span className="opening-kbd-hint">M</span>
+                </button>
+              )}
+            </>
+          ) : (
+            <button
+              type="button"
+              className="primary opening-btn-keep"
+              disabled={bottomOrder.length !== bottomCount}
+              onClick={() => onSubmit(bottomOrder)}
+            >
+              Bottom {bottomCount} · keep {keepCountAfterBottom}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
 /* ==================== 6. UNIFIED RULES PROMPT BAR ==================== */
 
 export interface RulesPromptOverlayProps {
   prompt: RulesPrompt | null;
   view: TableView;
   viewVersion?: number;
+  mySeat?: Seat | null;
+  mulliganStatus?: MulliganSeatStatus[];
   catalog: ReadonlyMap<number, CardRef>;
   onRulesAction: (action: RulesAction) => void;
 }
@@ -1298,9 +1610,44 @@ export const RulesPromptOverlay: React.FC<RulesPromptOverlayProps> = ({
   prompt,
   view,
   viewVersion = 0,
+  mySeat = null,
+  mulliganStatus = [],
   catalog,
   onRulesAction,
 }) => {
+  if (prompt && prompt[0] === 'Opening_hand') {
+    const p = prompt[1];
+    return (
+      <OpeningHandSheet
+        stage={p.stage}
+        mulligansTaken={p.mulligans_taken}
+        nextMulliganFree={p.next_mulligan_free}
+        canMulligan={p.can_mulligan}
+        bottomCount={p.bottom_count}
+        handCardIds={p.hand_card_ids}
+        mulliganStatus={mulliganStatus}
+        view={view}
+        mySeat={mySeat}
+        catalog={catalog}
+        promptInstanceKey={viewVersion}
+        onSubmit={(indices) => onRulesAction(['Choose_option_indices', { indices }])}
+      />
+    );
+  }
+
+  if (mulliganStatus.length > 0 && (!prompt || prompt[0] === 'Priority')) {
+    const waitingNames = mulliganStatus
+      .filter((s) => !s.kept)
+      .map((s) => view.players.find((p) => p.seat === s.seat)?.name ?? `Seat ${s.seat + 1}`);
+    if (waitingNames.length > 0) {
+      return (
+        <div className="opening-waiting-pill" role="status">
+          <span>Opening hands · Waiting for {waitingNames.join(', ')}…</span>
+        </div>
+      );
+    }
+  }
+
   if (!prompt || prompt[0] === 'Priority') return null;
 
   if (prompt[0] === 'Declare_attackers') {

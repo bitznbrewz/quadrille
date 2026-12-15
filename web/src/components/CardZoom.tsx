@@ -51,6 +51,7 @@ export const CardZoom: React.FC = () => {
     >
       {largeImg ? (
         <img
+          key={largeImg}
           src={largeImg}
           alt={face.name}
           crossOrigin="anonymous"

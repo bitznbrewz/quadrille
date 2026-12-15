@@ -90,7 +90,64 @@ let rec advance_inner t : Engine_intf.Step_result.t =
           in
           Needs_decision { seat; tier; prompt }
         | None ->
-          (* Dequeue any pending trigger target selection before giving priority *)
+          (* CR 103.4–103.5c: Opening hand London Mulligan rounds before Turn 1 *)
+          (match t.opening with
+           | Some op ->
+             (match op.queue with
+              | seat :: rest ->
+                op.queue <- rest;
+                let seat_int = Seat.to_int seat in
+                let m = op.mulls.(seat_int) in
+                let hand_len = List.length (player t seat).hand in
+                let can_mull = Opening.can_mulligan ~free_first:op.free_first ~hand_len m in
+                let options = if can_mull then [ "Keep"; "Mulligan" ] else [ "Keep" ] in
+                let prompt =
+                  Action.Prompt_kind.Choose_options
+                    { header = "Opening hand: keep or mulligan?"
+                    ; min_choices = 1
+                    ; max_choices = 1
+                    ; options
+                    }
+                in
+                t.pending_prompt <- Some (seat, prompt);
+                t.pending_continuation <- Some (Opening_keep_or_mull { seat });
+                t.decisions_requested <- t.decisions_requested + 1;
+                t.tier_2_decisions <- t.tier_2_decisions + 1;
+                Needs_decision { seat; tier = Tier_2_strategic; prompt }
+              | [] ->
+                if not (List.is_empty op.to_mull)
+                then (
+                  let mulling_seats = List.rev op.to_mull in
+                  op.to_mull <- [];
+                  List.iter mulling_seats ~f:(fun s ->
+                    let p = player t s in
+                    List.iter p.hand ~f:(fun id ->
+                      let o = obj_exn t id in
+                      o.zone <- Library;
+                      o.visibility <- Hidden_from_all);
+                    let combined = p.hand @ p.library in
+                    p.hand <- [];
+                    let shuffled = shuffle_ids t.rng combined in
+                    let drawn, rest_lib = split_n shuffled 7 in
+                    p.library <- rest_lib;
+                    List.iter drawn ~f:(fun id ->
+                      let o = obj_exn t id in
+                      o.zone <- Hand;
+                      o.visibility <- Only [ s ];
+                      p.hand <- id :: p.hand;
+                      ignore
+                        (emit t (Card_drawn { seat = s; card_name_private = o.oracle.name })
+                         : Ids.Event_seq.t)));
+                  op.queue <- mulling_seats;
+                  advance_inner t)
+                else (
+                  t.opening <- None;
+                  ignore
+                    (emit t (Turn_started { turn = 1; active = t.active_seat })
+                     : Ids.Event_seq.t);
+                  advance_inner t))
+           | None ->
+           (* Dequeue any pending trigger target selection before giving priority *)
           (match t.pending_target_choices with
            | (stack_id, ctrl, label, cands) :: rest_tc ->
              t.pending_target_choices <- rest_tc;
@@ -280,7 +337,7 @@ let rec advance_inner t : Engine_intf.Step_result.t =
             | Cleanup ->
               advance_phase t;
               advance_inner t
-            | _ -> run_priority_step t))))
+            | _ -> run_priority_step t)))))
 
 and run_priority_step t =
   let seat = t.priority_seat in
@@ -1113,6 +1170,85 @@ let apply_action_inner t seat (action : Action.t) =
                   else item);
              run_sbas_and_flush t;
              Ok ()
+           | Some (Opening_keep_or_mull { seat = op_seat }) ->
+             (match t.opening, indices with
+              | Some op, [ idx ] when Seat.equal op_seat seat ->
+                let seat_int = Seat.to_int seat in
+                let m = op.mulls.(seat_int) in
+                let p = player t seat in
+                let hand = p.hand in
+                let hand_len = List.length hand in
+                if idx = 0
+                then (
+                  let bottom_if_keep =
+                    Int.min hand_len (Opening.bottom_count ~free_first:op.free_first m)
+                  in
+                  if bottom_if_keep = 0
+                  then (
+                    op.kept.(seat_int) <- true;
+                    ignore
+                      (emit
+                         t
+                         (Opening_hand_kept { seat; hand_size = hand_len; bottomed = 0 })
+                       : Ids.Event_seq.t);
+                    Ok ())
+                  else (
+                    let options = List.map hand ~f:(fun id -> (obj_exn t id).oracle.name) in
+                    let bottom_prompt =
+                      Action.Prompt_kind.Choose_options
+                        { header = sprintf "Put %d card(s) on bottom of library" bottom_if_keep
+                        ; min_choices = bottom_if_keep
+                        ; max_choices = bottom_if_keep
+                        ; options
+                        }
+                    in
+                    t.pending_prompt <- Some (seat, bottom_prompt);
+                    t.pending_continuation
+                    <- Some (Opening_bottom { seat; hand; count = bottom_if_keep });
+                    t.decisions_requested <- t.decisions_requested + 1;
+                    t.tier_2_decisions <- t.tier_2_decisions + 1;
+                    Ok ()))
+                else if idx = 1
+                then (
+                  let can_mull =
+                    Opening.can_mulligan ~free_first:op.free_first ~hand_len m
+                  in
+                  if not can_mull
+                  then reject t seat "Cannot mulligan further"
+                  else (
+                    let next_m = m + 1 in
+                    op.mulls.(seat_int) <- next_m;
+                    op.to_mull <- seat :: op.to_mull;
+                    let free = op.free_first && next_m = 1 in
+                    ignore
+                      (emit
+                         t
+                         (Mulligan_taken { seat; mulligans_taken = next_m; free })
+                       : Ids.Event_seq.t);
+                    Ok ()))
+                else reject t seat "Invalid opening hand option index"
+              | _ -> reject t seat "Opening mulligan state mismatch")
+           | Some (Opening_bottom { seat = op_seat; hand; count }) ->
+             (match t.opening with
+              | Some op when Seat.equal op_seat seat ->
+                let chosen_ids = List.map indices ~f:(fun idx -> List.nth_exn hand idx) in
+                let chosen_set = Ids.Card_instance_id.Set.of_list chosen_ids in
+                let p = player t seat in
+                p.hand <- List.filter p.hand ~f:(fun id -> not (Set.mem chosen_set id));
+                List.iter chosen_ids ~f:(fun id ->
+                  let o = obj_exn t id in
+                  o.zone <- Library;
+                  o.visibility <- Hidden_from_all);
+                p.library <- p.library @ chosen_ids;
+                op.kept.(Seat.to_int seat) <- true;
+                ignore
+                  (emit
+                     t
+                     (Opening_hand_kept
+                        { seat; hand_size = List.length p.hand; bottomed = count })
+                   : Ids.Event_seq.t);
+                Ok ()
+              | _ -> reject t seat "Opening bottom state mismatch")
            | None ->
              run_sbas_and_flush t;
              Ok ()

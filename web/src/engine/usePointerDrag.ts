@@ -57,11 +57,12 @@ function clientToLogicalBoardPos(bfEl: HTMLElement, clientX: number, clientY: nu
   const cardH = parseFloat(bfEl.dataset.cardH || '0') || unitH * 0.92;
   const padX = parseFloat(bfEl.dataset.padX || '8');
   const padY = parseFloat(bfEl.dataset.padY || '6');
+  const originX = parseFloat(bfEl.dataset.originX || '0') || 0;
 
   const localX = clientX - rect.left - padX - cardW * 0.5;
   const localY = clientY - rect.top - padY - cardH * 0.5;
 
-  const x = Math.max(0, Math.min(BOARD_LOGICAL_COLS - 0.85, localX / Math.max(1, unitW)));
+  const x = Math.max(0, Math.min(BOARD_LOGICAL_COLS - 0.85, localX / Math.max(1, unitW) + originX));
   const y = Math.max(0, Math.min(BOARD_LOGICAL_ROWS - 0.85, localY / Math.max(1, unitH)));
   return {
     x: Math.round(x * 100) / 100,

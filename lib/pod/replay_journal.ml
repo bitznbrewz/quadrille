@@ -54,7 +54,9 @@ let is_engine_gameplay_payload : Event.Payload.t -> bool = function
   | Illegal_action_rejected _
   | Talk_spoken _
   | Player_eliminated _
-  | Game_ended _ -> true
+  | Game_ended _
+  | Mulligan_taken _
+  | Opening_hand_kept _ -> true
 ;;
 
 let normalize_engine_payload ~engine_seq (payload : Event.Payload.t) : Event.Payload.t =
@@ -88,6 +90,7 @@ type t =
   ; seed : int
   ; max_turns : int
   ; enable_talk : bool
+  ; opening_mulligans : bool [@sexp.default false] [@yojson.default false]
   ; extra_defs : (string * Cr_card_dsl.Card_def.t) list
       [@sexp.default []] [@yojson.default []]
   ; decks : (Seat.t * Deck.t) list
@@ -107,13 +110,30 @@ module Recorder = struct
     ; seed : int
     ; max_turns : int
     ; enable_talk : bool
+    ; opening_mulligans : bool
     ; mutable extra_defs : (string * Cr_card_dsl.Card_def.t) list
     ; decks : (Seat.t * Deck.t) list
     ; mutable steps_rev : Recorded_step.t list
     }
 
-  let create ~game_id ~seed ~max_turns ~enable_talk ~decks =
-    { game_id; seed; max_turns; enable_talk; extra_defs = []; decks; steps_rev = [] }
+  let create
+    ~game_id
+    ~seed
+    ~max_turns
+    ~enable_talk
+    ?(opening_mulligans = false)
+    ~decks
+    ()
+    =
+    { game_id
+    ; seed
+    ; max_turns
+    ; enable_talk
+    ; opening_mulligans
+    ; extra_defs = []
+    ; decks
+    ; steps_rev = []
+    }
   ;;
 
   let set_extra_defs t extra_defs = t.extra_defs <- extra_defs
@@ -153,6 +173,7 @@ module Recorder = struct
     ; seed = t.seed
     ; max_turns = t.max_turns
     ; enable_talk = t.enable_talk
+    ; opening_mulligans = t.opening_mulligans
     ; extra_defs = Option.value extra_defs ~default:t.extra_defs
     ; decks = t.decks
     ; steps = List.rev t.steps_rev
@@ -246,6 +267,7 @@ let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) 
       ~seed:journal.seed
       ~max_turns:journal.max_turns
       ~enable_talk:journal.enable_talk
+      ~opening_mulligans:journal.opening_mulligans
       ~extra_defs
       ~decks:journal.decks
       ()

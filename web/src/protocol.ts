@@ -405,6 +405,14 @@ export interface RulesLegalChoice {
   description: string;
 }
 
+export type OpeningHandStage = ['Decide'] | ['Bottom'];
+
+export interface MulliganSeatStatus {
+  seat: Seat;
+  mulligans_taken: number;
+  kept: boolean;
+}
+
 export type RulesPrompt =
   | ['Priority', { choices: RulesLegalChoice[] }]
   | ['Declare_attackers', { eligible_attackers: number[]; legal_defenders: Seat[] }]
@@ -412,6 +420,17 @@ export type RulesPrompt =
   | [
       'Choose_options',
       { header: string; min_choices: number; max_choices: number; options: string[] },
+    ]
+  | [
+      'Opening_hand',
+      {
+        stage: OpeningHandStage;
+        mulligans_taken: number;
+        next_mulligan_free: boolean;
+        can_mulligan: boolean;
+        bottom_count: number;
+        hand_card_ids: number[];
+      },
     ];
 
 export interface RulesAttackAssignment {
@@ -470,6 +489,7 @@ export interface RulesStateView {
   players_meta: RulesPlayerMeta[];
   combat: RulesCombatState;
   auto_passes_compressed: number;
+  mulligan_status?: MulliganSeatStatus[];
 }
 
 export function formatStandingYield(y: RulesStandingYield | null): string {

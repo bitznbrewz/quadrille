@@ -27,6 +27,7 @@ import {
 } from './protocol';
 import {
   AtelierTheme,
+  TableLayoutMode,
   tableStore,
   useLogEntries,
   useTableUi,
@@ -60,7 +61,12 @@ import {
   TargetPickerOverlay,
 } from './components/RulesOverlay';
 import { StressHud } from './components/StressHud';
-import { TurnSkeletonBar } from './components/TurnSkeletonBar';
+import {
+  CompactFloatingPriority,
+  CompactPhasePopover,
+  CompactStackSheet,
+  TurnSkeletonBar,
+} from './components/TurnSkeletonBar';
 import { VfxCanvas } from './components/VfxCanvas';
 
 function randomRoomCode(): string {
@@ -223,7 +229,8 @@ function compactLogEntries(entries: VisibleLogEntry[]): CompactLogItem[] {
 const ChatLogPanel: React.FC<{
   mySeat: Seat | null;
   onCommand: (c: Command) => number;
-}> = React.memo(({ mySeat, onCommand }) => {
+  onClose?: () => void;
+}> = React.memo(({ mySeat, onCommand, onClose }) => {
   const logEntries = useLogEntries();
   const [sideTab, setSideTab] = useState<'all' | 'actions' | 'chat'>('all');
   const [chatText, setChatText] = useState('');
@@ -259,6 +266,17 @@ const ChatLogPanel: React.FC<{
         <button className={sideTab === 'chat' ? 'active' : ''} onClick={() => setSideTab('chat')}>
           Chat
         </button>
+        {onClose && (
+          <button
+            type="button"
+            className="side-close-btn"
+            onClick={onClose}
+            aria-label="Close log and chat"
+            title="Close Log & Chat"
+          >
+            ✕
+          </button>
+        )}
       </div>
       <div className="log-list" ref={logListRef}>
         {displayLogs.map(({ key, entry, text, title }) => {
@@ -360,6 +378,14 @@ export const App: React.FC = () => {
 
   const [pendingAttachSource, setPendingAttachSource] = useState<number | null>(null);
   const [pendingArrow, setPendingArrow] = useState<{ source: ArrowSource; label: string } | null>(null);
+
+  const [pinnedOpponentSeat, setPinnedOpponentSeat] = useState<Seat | null>(null);
+  const [oppSwitcherOpen, setOppSwitcherOpen] = useState(false);
+  const [compactMenuOpen, setCompactMenuOpen] = useState(false);
+  const [phasePopoverOpen, setPhasePopoverOpen] = useState(false);
+  const [stackSheetOpen, setStackSheetOpen] = useState(false);
+  const oppSwipeStartRef = useRef<{ x: number; y: number } | null>(null);
+  const prevActivePlayerRef = useRef<Seat | null>(null);
 
   const [dismissedAlertsKey, setDismissedAlertsKey] = useState<string>('');
   const [toast, setToast] = useState<string | null>(null);
@@ -885,15 +911,50 @@ export const App: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>(() => ({
+    w: typeof window !== 'undefined' ? window.innerWidth : 1440,
+    h: typeof window !== 'undefined' ? window.innerHeight : 900,
+  }));
+
+  useEffect(() => {
+    const onResize = () => {
+      setViewportSize({ w: window.innerWidth, h: window.innerHeight });
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // Dismiss any lingering hover/touch-inspect CardZoom when tapping outside a card or when turn changes
+  useEffect(() => {
+    const onDocPointerDown = (e: PointerEvent) => {
+      if (!(e.target instanceof Element) || !e.target.closest('.card-tile, .opp-land-chip, .cmd-chip')) {
+        if (tableStore.getHovered()) {
+          tableStore.setHovered(null);
+        }
+      }
+    };
+    window.addEventListener('pointerdown', onDocPointerDown, true);
+    return () => window.removeEventListener('pointerdown', onDocPointerDown, true);
+  }, []);
+
+  useEffect(() => {
+    tableStore.setHovered(null);
+  }, [view?.turn_number, view?.active_player]);
+
   const mySeat = viewer ? viewerSeat(viewer) : null;
   const selfPlayer = useMemo(
     () => (view && mySeat !== null ? view.players.find((p) => p.seat === mySeat) ?? null : null),
     [view, mySeat],
   );
-  const opponents = useMemo(
-    () => (view ? view.players.filter((p) => (mySeat !== null ? p.seat !== mySeat : true)) : []),
-    [view, mySeat],
-  );
+  // Clockwise turn order starting immediately to the left of mySeat
+  const opponents = useMemo(() => {
+    if (!view) return [];
+    const sorted = [...view.players].sort((a, b) => a.seat - b.seat);
+    if (mySeat === null) return sorted;
+    const myIdx = sorted.findIndex((p) => p.seat === mySeat);
+    if (myIdx < 0) return sorted.filter((p) => p.seat !== mySeat);
+    return [...sorted.slice(myIdx + 1), ...sorted.slice(0, myIdx)];
+  }, [view, mySeat]);
   const castableSet = useMemo(() => new Set(view?.castable_ids ?? []), [view?.castable_ids]);
 
   const isRulesEnforced = rulesState?.mode[0] === 'Rules_enforced';
@@ -1140,6 +1201,148 @@ export const App: React.FC = () => {
     [ui.focusedOpponentSeat, view],
   );
 
+  // Single source of truth for responsive form-factor (drives CSS classes + layout tree)
+  const formFactor = useMemo<'desktop' | 'compact-wide' | 'compact-portrait'>(() => {
+    if (viewportSize.w < 720) {
+      return 'compact-portrait';
+    }
+    if (ui.layoutMode === 'carousel') {
+      return 'compact-wide';
+    }
+    if (ui.layoutMode === 'pod' || ui.layoutMode === 'row') {
+      return 'desktop';
+    }
+    // Auto mode: desktop on >= 1100x760, compact-wide on inner foldable / landscape tablets
+    if (viewportSize.h >= 760 && viewportSize.w >= 1100) {
+      return 'desktop';
+    }
+    return 'compact-wide';
+  }, [viewportSize.w, viewportSize.h, ui.layoutMode]);
+
+  const isCompact = formFactor !== 'desktop';
+
+  // Responsive hybrid layout resolution (width + height aware, with explicit user override)
+  const effectiveLayout = useMemo<'pod' | 'row' | 'carousel'>(() => {
+    const canUsePod = Boolean(selfPlayer && opponents.length === 3 && !ui.stressMode);
+    if (isCompact) return opponents.length > 0 ? 'carousel' : 'row';
+    if (ui.layoutMode === 'pod') return canUsePod ? 'pod' : 'row';
+    if (ui.layoutMode === 'row') return 'row';
+    if (viewportSize.w >= 1760 && viewportSize.h >= 1000 && canUsePod) {
+      return 'pod';
+    }
+    return 'row';
+  }, [isCompact, ui.layoutMode, ui.stressMode, viewportSize.w, viewportSize.h, selfPlayer, opponents.length]);
+
+  const activeCarouselOpponent = useMemo(() => {
+    if (opponents.length === 0) return null;
+    if (ui.carouselOpponentSeat !== null) {
+      const match = opponents.find((o) => o.seat === ui.carouselOpponentSeat);
+      if (match) return match;
+    }
+    const activeOpp = view ? opponents.find((o) => o.seat === view.active_player) : null;
+    return activeOpp ?? opponents[0];
+  }, [opponents, ui.carouselOpponentSeat, view]);
+
+  // Auto-follow active opponent turn in compact modes (unless user pinned a seat)
+  useEffect(() => {
+    if (!view) {
+      prevActivePlayerRef.current = null;
+      return;
+    }
+    const nextActive = view.active_player;
+    const prevActive = prevActivePlayerRef.current;
+    prevActivePlayerRef.current = nextActive;
+    if (!isCompact || pinnedOpponentSeat !== null || prevActive === nextActive) return;
+    if (opponents.some((o) => o.seat === nextActive)) {
+      tableStore.setCarouselOpponentSeat(nextActive);
+    }
+  }, [isCompact, view, opponents, pinnedOpponentSeat]);
+
+  useEffect(() => {
+    if (pinnedOpponentSeat !== null && !opponents.some((o) => o.seat === pinnedOpponentSeat)) {
+      setPinnedOpponentSeat(null);
+    }
+  }, [opponents, pinnedOpponentSeat]);
+
+  useEffect(() => {
+    if (!isCompact) {
+      setOppSwitcherOpen(false);
+      setCompactMenuOpen(false);
+      setPhasePopoverOpen(false);
+      setStackSheetOpen(false);
+    }
+  }, [isCompact]);
+
+  useEffect(() => {
+    if (!view || view.stack.length === 0) {
+      setStackSheetOpen(false);
+    }
+  }, [view?.stack.length]);
+
+  // Auto-open stack sheet in portrait when a stack item is a legal target
+  useEffect(() => {
+    if (formFactor === 'compact-portrait' && rulesLegalTargets && rulesLegalTargets.legalStackIds.size > 0) {
+      setStackSheetOpen(true);
+    }
+  }, [formFactor, rulesLegalTargets]);
+
+  const handleOppSwipeStart = useCallback(
+    (e: React.TouchEvent) => {
+      if (!isCompact || opponents.length <= 1 || e.touches.length !== 1 || tableStore.getDrag()) {
+        return;
+      }
+      const t = e.touches[0];
+      oppSwipeStartRef.current = { x: t.clientX, y: t.clientY };
+    },
+    [isCompact, opponents.length],
+  );
+
+  const handleOppSwipeEnd = useCallback(
+    (e: React.TouchEvent) => {
+      if (
+        !isCompact ||
+        opponents.length <= 1 ||
+        !oppSwipeStartRef.current ||
+        e.changedTouches.length !== 1 ||
+        tableStore.getDrag()
+      ) {
+        oppSwipeStartRef.current = null;
+        return;
+      }
+      const t = e.changedTouches[0];
+      const dx = t.clientX - oppSwipeStartRef.current.x;
+      const dy = t.clientY - oppSwipeStartRef.current.y;
+      oppSwipeStartRef.current = null;
+      if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.5 && activeCarouselOpponent) {
+        const curIdx = opponents.findIndex((o) => o.seat === activeCarouselOpponent.seat);
+        if (curIdx >= 0) {
+          const nextIdx = dx < 0 ? (curIdx + 1) % opponents.length : (curIdx - 1 + opponents.length) % opponents.length;
+          tableStore.setCarouselOpponentSeat(opponents[nextIdx].seat);
+          setOppSwitcherOpen(false);
+        }
+      }
+    },
+    [isCompact, opponents, activeCarouselOpponent],
+  );
+
+  // Auto-jump the mobile carousel to the first opponent holding legal targets when a target picker opens
+  useEffect(() => {
+    if (effectiveLayout !== 'carousel' || !rulesLegalTargets || opponents.length === 0) return;
+    const currentHasTarget =
+      activeCarouselOpponent &&
+      (rulesLegalTargets.legalSeats.has(activeCarouselOpponent.seat) ||
+        activeCarouselOpponent.battlefield.some((o) => rulesLegalTargets.legalObjectIds.has(o.id)));
+    if (currentHasTarget) return;
+    const firstWithTarget = opponents.find(
+      (opp) =>
+        rulesLegalTargets.legalSeats.has(opp.seat) ||
+        opp.battlefield.some((o) => rulesLegalTargets.legalObjectIds.has(o.id)),
+    );
+    if (firstWithTarget) {
+      tableStore.setCarouselOpponentSeat(firstWithTarget.seat);
+    }
+  }, [effectiveLayout, pendingCardChoices?.cardId, rulesLegalTargets, opponents, activeCarouselOpponent]);
+
   const totalBattlefieldObjects = useMemo(
     () => (view ? view.players.reduce((sum, p) => sum + p.battlefield.length, 0) : 0),
     [view],
@@ -1172,6 +1375,10 @@ export const App: React.FC = () => {
         setPendingAttachSource(null);
         setPendingArrow(null);
         setContextMenu(null);
+        setOppSwitcherOpen(false);
+        setCompactMenuOpen(false);
+        setPhasePopoverOpen(false);
+        setStackSheetOpen(false);
         tableStore.setFocusedOpponent(null);
         tableStore.clearSelection();
         return;
@@ -1690,10 +1897,61 @@ export const App: React.FC = () => {
         : Math.max(0, maxSeats - view.players.length)
       : 0;
   const totalOpponentSlots = opponents.length + emptySeatCount;
+  const isTableActive = Boolean(view && !isRulesLobby);
+  const showDesktopTopbar = !isCompact || !isTableActive;
+
+  const activePlayerName = view
+    ? view.players.find((p) => p.seat === view.active_player)?.name ?? '—'
+    : '—';
+  const currentStepShort = view
+    ? ALL_STEPS.find((s) => s.key === view.step[0])?.short ?? view.step[0]
+    : '';
+
+  const hiddenOppAlert = Boolean(
+    view &&
+      activeCarouselOpponent &&
+      opponents.some((o) => {
+        if (o.seat === activeCarouselOpponent.seat) return false;
+        if (view.active_player === o.seat) return true;
+        if (
+          mySeat !== null &&
+          rulesState?.combat.attackers.some(
+            (a) => a.defender === mySeat && o.battlefield.some((obj) => obj.id === a.attacker),
+          )
+        ) {
+          return true;
+        }
+        if (
+          rulesLegalTargets &&
+          (rulesLegalTargets.legalSeats.has(o.seat) ||
+            o.battlefield.some((obj) => rulesLegalTargets.legalObjectIds.has(obj.id)))
+        ) {
+          return true;
+        }
+        return false;
+      }),
+  );
+
+  const showPortraitTargetStrip = Boolean(
+    formFactor === 'compact-portrait' &&
+      isTableActive &&
+      opponents.length > 0 &&
+      !oppSwitcherOpen &&
+      (rulesLegalTargets !== null || pendingPickMode === 'arrow'),
+  );
+
+  const hiddenOppFallbackAnchors =
+    formFactor === 'compact-portrait' && !oppSwitcherOpen && !showPortraitTargetStrip && activeCarouselOpponent
+      ? opponents
+          .filter((o) => o.seat !== activeCarouselOpponent.seat)
+          .flatMap((o) => [`player:${o.seat}`, ...o.battlefield.map((obj) => `obj:${obj.id}`)])
+          .join(' ')
+      : undefined;
 
   return (
-    <div className="table-shell">
-      <header className="topbar">
+    <div className={`table-shell ff-${formFactor}`}>
+      {showDesktopTopbar && (
+        <header className="topbar">
         <div className="brand-pill">
           <span className={`status-dot ${connected ? 'connected' : 'disconnected'}`} />
           <QuadrilleEmblem size={15} />
@@ -1817,6 +2075,35 @@ export const App: React.FC = () => {
               {viewer[0] === 'Spectator' ? 'Spectator' : `Seat ${viewer[1] + 1}`}
             </span>
           )}
+          {view && !isRulesLobby && (
+            <div className="layout-mode-pills" role="group" aria-label="Table layout mode">
+              {(['auto', 'pod', 'row', 'carousel'] as TableLayoutMode[]).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={ui.layoutMode === mode ? 'active' : ''}
+                  onClick={() => tableStore.setLayoutMode(mode)}
+                  title={
+                    mode === 'auto'
+                      ? 'Auto layout (Pod on 5K, Row on laptop, Carousel on phone)'
+                      : mode === 'pod'
+                        ? '2×2 Pod layout (4 players clockwise)'
+                        : mode === 'row'
+                          ? '3-across Row layout + full-width self board'
+                          : '1v1 Carousel layout (compact / phone)'
+                  }
+                >
+                  {mode === 'auto'
+                    ? 'Auto'
+                    : mode === 'pod'
+                      ? 'Pod'
+                      : mode === 'row'
+                        ? 'Row'
+                        : '1v1'}
+                </button>
+              ))}
+            </div>
+          )}
           <ThemeToggle theme={ui.theme} />
           <button
             className={sfxEnabled ? 'active-chip' : ''}
@@ -1837,6 +2124,7 @@ export const App: React.FC = () => {
           </button>
         </div>
       </header>
+      )}
 
       {ui.stressMode && (
         <StressHud
@@ -1874,7 +2162,7 @@ export const App: React.FC = () => {
       )}
 
       <div className="workspace">
-        <div className="table-main">
+        <div className={`table-main ${isTableActive ? 'is-table-active' : ''}`}>
           {!view ? (
             <div style={{ padding: 32, color: 'var(--ink-muted)' }}>
               Connecting to room {joinedRoom}…
@@ -1919,91 +2207,71 @@ export const App: React.FC = () => {
                 />
               )}
 
-              {totalOpponentSlots > 0 && (
-                <div className={`opponents-grid count-${Math.min(5, totalOpponentSlots)}`}>
-                  {opponents.map((opp) => (
-                    <PlayerArea
-                      key={opp.seat}
-                      player={opp}
-                      allPlayers={view.players}
-                      catalog={catalog}
-                      botInfo={botBySeat.get(opp.seat)}
-                      isSelf={false}
-                      isActiveTurn={view.active_player === opp.seat}
-                      hasPriority={
-                        isRulesActive
-                          ? rulesState?.awaiting_seat === opp.seat
-                          : view.priority === opp.seat
-                      }
-                      mySeat={mySeat}
-                      isRulesActive={isRulesLocked}
-                      rulesPlayerMeta={rulesPlayerMetaBySeat.get(opp.seat)}
-                      attackingIds={isRulesLocked ? attackingIds : undefined}
-                      blockingIds={isRulesLocked ? blockingIds : undefined}
-                      legalTargetObjectIds={rulesLegalTargets?.legalObjectIds}
-                      selectedTargetObjectId={rulesSelectedTarget.selectedObjectId}
-                      isLegalTargetPlayer={Boolean(rulesLegalTargets?.legalSeats.has(opp.seat))}
-                      isSelectedTargetPlayer={rulesSelectedTarget.selectedSeat === opp.seat}
-                      pendingPickMode={pendingPickMode}
-                      onCommand={sendCommand}
-                      canControlBot={canManageBots}
-                      onControlBot={canManageBots ? sendControlBot : undefined}
-                      onOpenContextMenu={handleOpenContextMenu}
-                      onOpenPile={handleOpenPile}
-                      onOpenPlayerDetails={setDetailsSeat}
-                      onPickTargetObject={handlePickTargetObject}
-                      onPickTargetPlayer={handlePickTargetPlayer}
-                    />
-                  ))}
-                  {!isRulesLocked &&
-                    Array.from({ length: emptySeatCount }, (_, idx) => {
-                      const seatNum = view.players.length + idx + 1;
-                      return (
-                        <div key={`empty-${seatNum}`} className="empty-seat-card">
-                          <div className="empty-seat-title">Seat {seatNum} — Open Seat</div>
-                          <p className="empty-seat-sub">
-                            {canManageBots
-                              ? 'Invite a friend with the room link, or seat an AI Commander bot powered by Fourtop.'
-                              : 'Invite a friend with the room link.'}
-                          </p>
-                          {canManageBots && (
-                            <button
-                              className="primary"
-                              disabled={addingBot}
-                              onClick={() =>
-                                setAddBotModalTarget({ mode: 'table', seatNumber: seatNum })
-                              }
-                            >
-                              {addingBot ? 'Seating Bot…' : '+ Add Bot'}
-                            </button>
-                          )}
-                        </div>
-                      );
-                    })}
-                </div>
-              )}
+              {(() => {
+                const turnEpoch = view.turn_number;
+                const renderOpponent = (
+                  opp: (typeof opponents)[number],
+                  opts?: {
+                    hideFocusButton?: boolean;
+                    compactMode?: 'portrait' | 'wide';
+                    switcherCount?: number;
+                    switcherActiveIndex?: number;
+                    switcherOpen?: boolean;
+                    switcherAlert?: boolean;
+                    switcherPinned?: boolean;
+                    switcherFallbackAnchors?: string;
+                    onToggleSwitcher?: () => void;
+                  },
+                ) => (
+                  <PlayerArea
+                    key={opp.seat}
+                    player={opp}
+                    allPlayers={view.players}
+                    catalog={catalog}
+                    botInfo={botBySeat.get(opp.seat)}
+                    isSelf={false}
+                    isActiveTurn={view.active_player === opp.seat}
+                    hasPriority={
+                      isRulesActive
+                        ? rulesState?.awaiting_seat === opp.seat
+                        : view.priority === opp.seat
+                    }
+                    mySeat={mySeat}
+                    isRulesActive={isRulesLocked}
+                    rulesPlayerMeta={rulesPlayerMetaBySeat.get(opp.seat)}
+                    attackingIds={isRulesLocked ? attackingIds : undefined}
+                    blockingIds={isRulesLocked ? blockingIds : undefined}
+                    legalTargetObjectIds={rulesLegalTargets?.legalObjectIds}
+                    selectedTargetObjectId={rulesSelectedTarget.selectedObjectId}
+                    isLegalTargetPlayer={Boolean(rulesLegalTargets?.legalSeats.has(opp.seat))}
+                    isSelectedTargetPlayer={rulesSelectedTarget.selectedSeat === opp.seat}
+                    pendingPickMode={pendingPickMode}
+                    turnEpoch={turnEpoch}
+                    compactMode={opts?.compactMode}
+                    switcherCount={opts?.switcherCount}
+                    switcherActiveIndex={opts?.switcherActiveIndex}
+                    switcherOpen={opts?.switcherOpen}
+                    switcherAlert={opts?.switcherAlert}
+                    switcherPinned={opts?.switcherPinned}
+                    switcherFallbackAnchors={opts?.switcherFallbackAnchors}
+                    onToggleSwitcher={opts?.onToggleSwitcher}
+                    hideFocusButton={opts?.hideFocusButton}
+                    onCommand={sendCommand}
+                    canControlBot={canManageBots}
+                    onControlBot={canManageBots ? sendControlBot : undefined}
+                    onOpenContextMenu={handleOpenContextMenu}
+                    onOpenPile={handleOpenPile}
+                    onOpenPlayerDetails={setDetailsSeat}
+                    onPickTargetObject={handlePickTargetObject}
+                    onPickTargetPlayer={handlePickTargetPlayer}
+                  />
+                );
 
-              <TurnSkeletonBar
-                view={view}
-                catalog={catalog}
-                mySeat={mySeat}
-                selfPlayer={selfPlayer}
-                rulesState={rulesState}
-                onRulesAction={sendRulesAction}
-                onSetStandingYield={sendSetStandingYield}
-                onSetHoldPriority={sendSetHoldPriority}
-                legalTargetStackIds={rulesLegalTargets?.legalStackIds}
-                selectedTargetStackId={rulesSelectedTarget.selectedStackId}
-                onPickTargetStackItem={handlePickTargetStackItem}
-                onCommand={sendCommand}
-                onOpenStackModal={() => setShowStackModal(true)}
-                onOpenContextMenu={handleOpenContextMenu}
-                onStartArrow={handleStartArrow}
-              />
-
-              {selfPlayer && (
-                <div className="self-area-wrap">
-                  <div className="self-board-slot">
+                const renderSelfBoard = (
+                  compactPiles: boolean,
+                  compactMode?: 'portrait' | 'wide',
+                ) =>
+                  selfPlayer ? (
                     <PlayerArea
                       player={selfPlayer}
                       allPlayers={view.players}
@@ -2030,6 +2298,9 @@ export const App: React.FC = () => {
                       isSelectedTargetPlayer={rulesSelectedTarget.selectedSeat === selfPlayer.seat}
                       onRulesCardClick={handleRulesCardClick}
                       pendingPickMode={pendingPickMode}
+                      turnEpoch={turnEpoch}
+                      compactPiles={compactPiles}
+                      compactMode={compactMode}
                       onCommand={sendCommand}
                       onOpenContextMenu={handleOpenContextMenu}
                       onOpenPile={handleOpenPile}
@@ -2037,69 +2308,712 @@ export const App: React.FC = () => {
                       onPickTargetObject={handlePickTargetObject}
                       onPickTargetPlayer={handlePickTargetPlayer}
                     />
-                  </div>
+                  ) : null;
 
-                  {isRulesActive && pendingCardChoices && (
-                    <TargetPickerOverlay
-                      cardName={pendingCardChoices.cardName}
-                      choices={pendingCardChoices.choices}
-                      selectedIndex={pendingCardChoices.selectedIndex}
-                      view={view}
+                const rulesPromptOverlays = selfPlayer ? (
+                  <>
+                    {isRulesActive && pendingCardChoices && (
+                      <TargetPickerOverlay
+                        cardName={pendingCardChoices.cardName}
+                        choices={pendingCardChoices.choices}
+                        selectedIndex={pendingCardChoices.selectedIndex}
+                        view={view}
+                        catalog={catalog}
+                        mySeat={mySeat}
+                        onSelectIndex={handleSelectPendingChoiceIndex}
+                        onConfirm={handleConfirmPendingChoice}
+                        onCancel={() => setPendingCardChoices(null)}
+                      />
+                    )}
+
+                    {isRulesActive && externalPriorityChoices.length > 0 && !pendingCardChoices && (
+                      <ExternalPlaysBar
+                        choices={externalPriorityChoices}
+                        onTriggerCardChoices={(cardId, cardName, items) => {
+                          if (needsTargetOrChoiceConfirmation(items)) {
+                            setPendingCardChoices({
+                              cardId,
+                              cardName,
+                              choices: items,
+                              selectedIndex: null,
+                            });
+                          } else if (items.length === 1) {
+                            if (items[0].kind[0] === 'Play_land') sfx.drop();
+                            else sfx.cast();
+                            sendRulesAction(['Choose_legal_index', { index: items[0].index }]);
+                          }
+                        }}
+                      />
+                    )}
+
+                    {isRulesActive &&
+                      (rulesState?.pending_prompt ||
+                        (rulesState?.mulligan_status?.length ?? 0) > 0) && (
+                        <RulesPromptOverlay
+                          prompt={rulesState?.pending_prompt ?? null}
+                          view={view}
+                          viewVersion={choicePromptEpoch}
+                          mySeat={mySeat}
+                          mulliganStatus={rulesState?.mulligan_status}
+                          catalog={catalog}
+                          onRulesAction={sendRulesAction}
+                        />
+                      )}
+                  </>
+                ) : null;
+
+                const renderHandArc = (compactMode?: 'portrait' | 'wide') =>
+                  selfPlayer ? (
+                    <HandArc
+                      player={selfPlayer}
                       catalog={catalog}
+                      castableIds={isRulesActive ? playableCardSet : castableSet}
                       mySeat={mySeat}
-                      onSelectIndex={handleSelectPendingChoiceIndex}
-                      onConfirm={handleConfirmPendingChoice}
-                      onCancel={() => setPendingCardChoices(null)}
+                      compactMode={compactMode}
+                      isRulesActive={isRulesLocked}
+                      isMyPriority={
+                        isRulesActive && rulesState?.pending_prompt?.[0] === 'Priority'
+                      }
+                      playableCardLabels={isRulesActive ? playableCardLabels : undefined}
+                      onRulesCardClick={handleRulesCardClick}
+                      onCommand={sendCommand}
+                      onOpenContextMenu={handleOpenContextMenu}
+                      onOpenLibraryModal={() => setShowLibraryModal(true)}
                     />
-                  )}
+                  ) : null;
 
-                  {isRulesActive && externalPriorityChoices.length > 0 && !pendingCardChoices && (
-                    <ExternalPlaysBar
-                      choices={externalPriorityChoices}
-                      onTriggerCardChoices={(cardId, cardName, items) => {
-                        if (needsTargetOrChoiceConfirmation(items)) {
-                          setPendingCardChoices({
-                            cardId,
-                            cardName,
-                            choices: items,
-                            selectedIndex: null,
-                          });
-                        } else if (items.length === 1) {
-                          if (items[0].kind[0] === 'Play_land') sfx.drop();
-                          else sfx.cast();
-                          sendRulesAction(['Choose_legal_index', { index: items[0].index }]);
-                        }
-                      }}
-                    />
-                  )}
+                const promptOverlaysAndHand = selfPlayer ? (
+                  <>
+                    {rulesPromptOverlays}
+                    {renderHandArc()}
+                  </>
+                ) : null;
 
-                  {isRulesActive && rulesState?.pending_prompt && (
-                    <RulesPromptOverlay
-                      prompt={rulesState.pending_prompt}
-                      view={view}
-                      viewVersion={choicePromptEpoch}
-                      catalog={catalog}
-                      onRulesAction={sendRulesAction}
-                    />
-                  )}
-
-                  <HandArc
-                    player={selfPlayer}
+                const midRibbon = (
+                  <TurnSkeletonBar
+                    view={view}
                     catalog={catalog}
-                    castableIds={isRulesActive ? playableCardSet : castableSet}
                     mySeat={mySeat}
-                    isRulesActive={isRulesLocked}
-                    isMyPriority={
-                      isRulesActive && rulesState?.pending_prompt?.[0] === 'Priority'
-                    }
-                    playableCardLabels={isRulesActive ? playableCardLabels : undefined}
-                    onRulesCardClick={handleRulesCardClick}
+                    selfPlayer={selfPlayer}
+                    rulesState={rulesState}
+                    onRulesAction={sendRulesAction}
+                    onSetStandingYield={sendSetStandingYield}
+                    onSetHoldPriority={sendSetHoldPriority}
+                    legalTargetStackIds={rulesLegalTargets?.legalStackIds}
+                    selectedTargetStackId={rulesSelectedTarget.selectedStackId}
+                    onPickTargetStackItem={handlePickTargetStackItem}
                     onCommand={sendCommand}
+                    onOpenStackModal={() => setShowStackModal(true)}
                     onOpenContextMenu={handleOpenContextMenu}
-                    onOpenLibraryModal={() => setShowLibraryModal(true)}
+                    onStartArrow={handleStartArrow}
                   />
-                </div>
-              )}
+                );
+
+                /* ==================== COMPACT PORTRAIT (iPhone Duo Cover / Phones) ==================== */
+                if (formFactor === 'compact-portrait') {
+                  const activeOppIdx = activeCarouselOpponent
+                    ? Math.max(
+                        0,
+                        opponents.findIndex((o) => o.seat === activeCarouselOpponent.seat),
+                      )
+                    : 0;
+                  const topStackItem = view.stack[0] ?? null;
+
+                  return (
+                    <>
+                      {/* Row 1 (34px): Single-Row Compact HUD */}
+                      <div className="compact-hud-bar">
+                        <button
+                          type="button"
+                          className="compact-hud-icon-btn"
+                          onClick={() => {
+                            setPhasePopoverOpen(false);
+                            setOppSwitcherOpen(false);
+                            setStackSheetOpen(false);
+                            setCompactMenuOpen(true);
+                          }}
+                          aria-label="Open table menu"
+                          title="Table menu"
+                        >
+                          ☰
+                        </button>
+
+                        <div className="compact-hud-center">
+                          <span className={`status-dot ${connected ? 'connected' : 'disconnected'}`} />
+                          <button
+                            type="button"
+                            className={`compact-turn-pill ${phasePopoverOpen ? 'is-open' : ''}`}
+                            onClick={() => {
+                              setOppSwitcherOpen(false);
+                              setStackSheetOpen(false);
+                              setPhasePopoverOpen((v) => !v);
+                            }}
+                            title="Tap to view all turn steps"
+                          >
+                            <span className="compact-turn-num">T{view.turn_number}</span>
+                            <span className="compact-turn-sep">·</span>
+                            <span className="compact-turn-player">{activePlayerName}</span>
+                            <span className="compact-turn-sep">·</span>
+                            <span className="compact-turn-step">{currentStepShort}</span>
+                            <span className="compact-turn-caret">▾</span>
+                          </button>
+
+                          {view.stack.length > 0 && (
+                            <button
+                              type="button"
+                              className={`compact-stack-hud-btn ${stackSheetOpen ? 'is-open' : ''} ${
+                                rulesLegalTargets && rulesLegalTargets.legalStackIds.size > 0
+                                  ? 'has-legal-target'
+                                  : ''
+                              }`}
+                              onClick={() => {
+                                setPhasePopoverOpen(false);
+                                setOppSwitcherOpen(false);
+                                setStackSheetOpen((v) => !v);
+                              }}
+                              title="Open stack"
+                            >
+                              STACK {view.stack.length}
+                            </button>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          className={`compact-hud-icon-btn ${ui.chatDrawerOpen ? 'active-chip' : ''}`}
+                          onClick={() => tableStore.setChatDrawerOpen(!ui.chatDrawerOpen)}
+                          aria-label="Toggle log and chat"
+                          title="Log & Chat"
+                        >
+                          💬
+                        </button>
+                      </div>
+
+                      {/* Rows 2–3: Opponent Header (28px) + Opponent Battlefield (1fr) */}
+                      <div
+                        className="compact-opp-slot"
+                        onTouchStart={handleOppSwipeStart}
+                        onTouchEnd={handleOppSwipeEnd}
+                      >
+                        {activeCarouselOpponent ? (
+                          renderOpponent(activeCarouselOpponent, {
+                            hideFocusButton: true,
+                            compactMode: 'portrait',
+                            switcherCount: opponents.length,
+                            switcherActiveIndex: activeOppIdx,
+                            switcherOpen: oppSwitcherOpen,
+                            switcherAlert: hiddenOppAlert,
+                            switcherPinned: pinnedOpponentSeat === activeCarouselOpponent.seat,
+                            switcherFallbackAnchors: hiddenOppFallbackAnchors,
+                            onToggleSwitcher: () => {
+                              setPhasePopoverOpen(false);
+                              setStackSheetOpen(false);
+                              setOppSwitcherOpen((v) => !v);
+                            },
+                          })
+                        ) : (
+                          <div className="compact-empty-slot">Waiting for opponents…</div>
+                        )}
+                      </div>
+
+                      {/* Rows 4–5: YOUR Battlefield (1.2fr) + Single-Row Your Header (28px) */}
+                      <div className="compact-self-slot">
+                        {selfPlayer ? (
+                          renderSelfBoard(true, 'portrait')
+                        ) : (
+                          <div className="compact-empty-slot">Spectating table</div>
+                        )}
+
+                        {/* Floating Seam Stack Pill — ONLY when stack has items (0px when empty!) */}
+                        {view.stack.length > 0 && topStackItem && (
+                          <button
+                            type="button"
+                            className={`compact-seam-stack-pill ${
+                              rulesLegalTargets && rulesLegalTargets.legalStackIds.size > 0
+                                ? 'has-legal-target'
+                                : ''
+                            }`}
+                            data-arrow-anchor={
+                              !stackSheetOpen
+                                ? view.stack.map((s) => `stack:${s.id}`).join(' ')
+                                : undefined
+                            }
+                            onClick={() => {
+                              setPhasePopoverOpen(false);
+                              setOppSwitcherOpen(false);
+                              setStackSheetOpen((v) => !v);
+                            }}
+                          >
+                            <span className="compact-seam-stack-count">STACK {view.stack.length}</span>
+                            <span className="compact-seam-stack-label">{topStackItem.label}</span>
+                          </button>
+                        )}
+
+                        {/* Floating Arena-Style Pass Button over bottom-right corner of YOUR battlefield */}
+                        <CompactFloatingPriority
+                          view={view}
+                          mySeat={mySeat}
+                          rulesState={rulesState}
+                          onRulesAction={sendRulesAction}
+                          onSetStandingYield={sendSetStandingYield}
+                          onSetHoldPriority={sendSetHoldPriority}
+                          onCommand={sendCommand}
+                        />
+                      </div>
+
+                      {/* Row 6 (66px): Expandable Hand Peek Strip */}
+                      <div className="compact-hand-slot">
+                        {selfPlayer ? (
+                          renderHandArc('portrait')
+                        ) : (
+                          <div className="compact-empty-hand">Spectator mode</div>
+                        )}
+                      </div>
+
+                      {/* Collapsible Opponent Switcher Top Sheet */}
+                      {oppSwitcherOpen && opponents.length > 0 && (
+                        <>
+                          <div
+                            className="compact-sheet-backdrop"
+                            onClick={() => setOppSwitcherOpen(false)}
+                          />
+                          <div className="compact-opp-sheet" role="dialog" aria-label="Opponents">
+                            {opponents.map((opp) => {
+                              const isViewed = activeCarouselOpponent?.seat === opp.seat;
+                              const isTurn = view.active_player === opp.seat;
+                              const hasOppPrio = isRulesActive
+                                ? rulesState?.awaiting_seat === opp.seat
+                                : view.priority === opp.seat;
+                              const meta = rulesPlayerMetaBySeat.get(opp.seat);
+                              const bot = botBySeat.get(opp.seat);
+                              const isPinned = pinnedOpponentSeat === opp.seat;
+                              const oppMaxCd = opp.commander_damage.reduce(
+                                (m, e) => Math.max(m, e.damage),
+                                0,
+                              );
+                              const isLegalPlayer = Boolean(rulesLegalTargets?.legalSeats.has(opp.seat));
+                              const isSelectedPlayer = rulesSelectedTarget.selectedSeat === opp.seat;
+                              const legalPermCount = rulesLegalTargets
+                                ? opp.battlefield.filter((o) =>
+                                    rulesLegalTargets.legalObjectIds.has(o.id),
+                                  ).length
+                                : 0;
+                              const anchorTokens = [
+                                `player:${opp.seat}`,
+                                ...(!isViewed ? opp.battlefield.map((o) => `obj:${o.id}`) : []),
+                              ].join(' ');
+                              return (
+                                <div
+                                  key={opp.seat}
+                                  className={`compact-opp-sheet-row ${isViewed ? 'is-viewed' : ''} ${
+                                    isTurn ? 'is-turn' : ''
+                                  } ${isLegalPlayer ? 'is-legal-target' : ''} ${
+                                    isSelectedPlayer ? 'is-selected-target' : ''
+                                  }`}
+                                  data-arrow-anchor={anchorTokens}
+                                  onClick={() => {
+                                    if (
+                                      pendingPickMode === 'arrow' ||
+                                      (pendingPickMode === 'rules-target' && isLegalPlayer)
+                                    ) {
+                                      handlePickTargetPlayer(opp.seat);
+                                      setOppSwitcherOpen(false);
+                                      return;
+                                    }
+                                    tableStore.setCarouselOpponentSeat(opp.seat);
+                                    setOppSwitcherOpen(false);
+                                  }}
+                                >
+                                  <div className="compact-opp-sheet-main">
+                                    <span className="compact-opp-sheet-name">{opp.name}</span>
+                                    <span className="compact-opp-sheet-badges">
+                                      {isTurn && <span className="tag turn">TURN</span>}
+                                      {hasOppPrio && <span className="tag prio">PRIO</span>}
+                                      {bot?.status.includes('Thinking') && (
+                                        <span className="tag bot-thinking">Thinking…</span>
+                                      )}
+                                      {isSelectedPlayer ? (
+                                        <span className="carousel-target-badge is-picked">✓ TGT</span>
+                                      ) : isLegalPlayer ? (
+                                        <span className="carousel-target-badge">TARGET</span>
+                                      ) : legalPermCount > 0 ? (
+                                        <span className="carousel-target-badge">{legalPermCount} ⌖</span>
+                                      ) : null}
+                                    </span>
+                                  </div>
+                                  <div className="compact-opp-sheet-meta">
+                                    <span className="compact-opp-sheet-life">{opp.life}</span>
+                                    <span>✋{opp.hand_count}</span>
+                                    {meta && <span>◇{meta.open_mana_sources}</span>}
+                                    <span>⚔{oppMaxCd}</span>
+                                    <span>{opp.battlefield.length}p</span>
+                                  </div>
+                                  <div
+                                    className="compact-opp-sheet-actions"
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    <button
+                                      type="button"
+                                      className={`compact-sheet-mini-btn ${isPinned ? 'is-pinned' : ''}`}
+                                      onClick={() =>
+                                        setPinnedOpponentSeat((prev) =>
+                                          prev === opp.seat ? null : opp.seat,
+                                        )
+                                      }
+                                      title={
+                                        isPinned
+                                          ? 'Unpin (resume auto-following active turn)'
+                                          : 'Pin opponent (disable auto-follow)'
+                                      }
+                                    >
+                                      📌
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="compact-sheet-mini-btn"
+                                      onClick={() => {
+                                        setOppSwitcherOpen(false);
+                                        tableStore.setFocusedOpponent(opp.seat);
+                                      }}
+                                      title={`Inspect ${opp.name}'s full board`}
+                                    >
+                                      ⤢
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </>
+                      )}
+
+                      {/* Cross-Opponent Floating Target Strip (during spell targeting or arrow mode) */}
+                      {showPortraitTargetStrip && (
+                        <div className="compact-target-strip" role="group" aria-label="Target opponents">
+                          {opponents.map((opp) => {
+                            const isViewed = activeCarouselOpponent?.seat === opp.seat;
+                            const isLegalPlayer = Boolean(rulesLegalTargets?.legalSeats.has(opp.seat));
+                            const isSelectedPlayer = rulesSelectedTarget.selectedSeat === opp.seat;
+                            const legalPermCount = rulesLegalTargets
+                              ? opp.battlefield.filter((o) =>
+                                  rulesLegalTargets.legalObjectIds.has(o.id),
+                                ).length
+                              : 0;
+                            const anchorTokens = [
+                              `player:${opp.seat}`,
+                              ...(!isViewed ? opp.battlefield.map((o) => `obj:${o.id}`) : []),
+                            ].join(' ');
+                            return (
+                              <button
+                                key={opp.seat}
+                                type="button"
+                                data-arrow-anchor={anchorTokens}
+                                className={`compact-target-chip ${isViewed ? 'is-viewed' : ''} ${
+                                  isLegalPlayer ? 'is-legal' : ''
+                                } ${isSelectedPlayer ? 'is-selected' : ''}`}
+                                onClick={() => {
+                                  if (
+                                    pendingPickMode === 'arrow' ||
+                                    (pendingPickMode === 'rules-target' && isLegalPlayer)
+                                  ) {
+                                    handlePickTargetPlayer(opp.seat);
+                                    return;
+                                  }
+                                  tableStore.setCarouselOpponentSeat(opp.seat);
+                                }}
+                              >
+                                <span className="compact-target-chip-name">{opp.name}</span>
+                                {isSelectedPlayer ? (
+                                  <span className="carousel-target-badge is-picked">✓ TGT</span>
+                                ) : isLegalPlayer ? (
+                                  <span className="carousel-target-badge">TARGET</span>
+                                ) : legalPermCount > 0 ? (
+                                  <span className="carousel-target-badge">{legalPermCount} ⌖</span>
+                                ) : null}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {/* Floating 12-Step Phase Popover */}
+                      {phasePopoverOpen && (
+                        <>
+                          <div
+                            className="compact-sheet-backdrop"
+                            onClick={() => setPhasePopoverOpen(false)}
+                          />
+                          <CompactPhasePopover
+                            view={view}
+                            mySeat={mySeat}
+                            rulesState={rulesState}
+                            onSetStandingYield={sendSetStandingYield}
+                            onSetHoldPriority={sendSetHoldPriority}
+                            onCommand={sendCommand}
+                            onClose={() => setPhasePopoverOpen(false)}
+                          />
+                        </>
+                      )}
+
+                      {/* Floating Stack Sheet */}
+                      {stackSheetOpen && (
+                        <>
+                          <div
+                            className="compact-sheet-backdrop"
+                            onClick={() => setStackSheetOpen(false)}
+                          />
+                          <CompactStackSheet
+                            view={view}
+                            catalog={catalog}
+                            mySeat={mySeat}
+                            rulesState={rulesState}
+                            legalTargetStackIds={rulesLegalTargets?.legalStackIds}
+                            selectedTargetStackId={rulesSelectedTarget.selectedStackId}
+                            onPickTargetStackItem={handlePickTargetStackItem}
+                            onCommand={sendCommand}
+                            onOpenStackModal={() => setShowStackModal(true)}
+                            onOpenContextMenu={handleOpenContextMenu}
+                            onStartArrow={handleStartArrow}
+                            onClose={() => setStackSheetOpen(false)}
+                          />
+                        </>
+                      )}
+
+                      {rulesPromptOverlays}
+                    </>
+                  );
+                }
+
+                /* ==================== COMPACT WIDE (iPhone Duo Inner Screen / Landscape Tablet) ==================== */
+                if (formFactor === 'compact-wide') {
+                  return (
+                    <>
+                      {/* Left Column (68px): Vertical Opponent Rail */}
+                      <aside className="compact-left-rail">
+                        <div className="compact-left-rail-top">
+                          <button
+                            type="button"
+                            className="compact-hud-icon-btn"
+                            onClick={() => setCompactMenuOpen(true)}
+                            aria-label="Open table menu"
+                            title="Table menu"
+                          >
+                            ☰
+                          </button>
+                          <span
+                            className={`status-dot ${connected ? 'connected' : 'disconnected'}`}
+                            title={connected ? 'Connected' : 'Reconnecting…'}
+                          />
+                        </div>
+
+                        <div className="compact-left-rail-opps" role="tablist" aria-label="Opponents">
+                          {opponents.map((opp) => {
+                            const isViewed = activeCarouselOpponent?.seat === opp.seat;
+                            const isTurn = view.active_player === opp.seat;
+                            const hasOppPrio = isRulesActive
+                              ? rulesState?.awaiting_seat === opp.seat
+                              : view.priority === opp.seat;
+                            const meta = rulesPlayerMetaBySeat.get(opp.seat);
+                            const isPinned = pinnedOpponentSeat === opp.seat;
+                            const isLegalPlayer = Boolean(rulesLegalTargets?.legalSeats.has(opp.seat));
+                            const isSelectedPlayer = rulesSelectedTarget.selectedSeat === opp.seat;
+                            const legalPermCount = rulesLegalTargets
+                              ? opp.battlefield.filter((o) =>
+                                  rulesLegalTargets.legalObjectIds.has(o.id),
+                                ).length
+                              : 0;
+                            const anchorTokens = [
+                              `player:${opp.seat}`,
+                              ...(!isViewed ? opp.battlefield.map((o) => `obj:${o.id}`) : []),
+                            ].join(' ');
+                            const shortName = opp.name.split(/\s+/)[0].slice(0, 8);
+                            return (
+                              <button
+                                key={opp.seat}
+                                type="button"
+                                role="tab"
+                                aria-selected={isViewed}
+                                data-arrow-anchor={anchorTokens}
+                                className={`compact-rail-opp-tile ${isViewed ? 'is-viewed' : ''} ${
+                                  isTurn ? 'is-turn' : ''
+                                } ${hasOppPrio ? 'has-prio' : ''} ${
+                                  isLegalPlayer ? 'is-legal-target' : ''
+                                } ${isSelectedPlayer ? 'is-selected-target' : ''}`}
+                                onClick={() => {
+                                  if (
+                                    pendingPickMode === 'arrow' ||
+                                    (pendingPickMode === 'rules-target' && isLegalPlayer)
+                                  ) {
+                                    handlePickTargetPlayer(opp.seat);
+                                    return;
+                                  }
+                                  tableStore.setCarouselOpponentSeat(opp.seat);
+                                }}
+                                onDoubleClick={() =>
+                                  setPinnedOpponentSeat((prev) =>
+                                    prev === opp.seat ? null : opp.seat,
+                                  )
+                                }
+                                title={`${opp.name} · ${opp.life} life · Double-click to pin`}
+                              >
+                                <span className="compact-rail-opp-head">
+                                  <span className="compact-rail-opp-name">{shortName}</span>
+                                  {isPinned && <span className="compact-pin-mini">📌</span>}
+                                  {hasOppPrio && <span className="compact-rail-prio-dot" />}
+                                </span>
+                                <span className="compact-rail-opp-life">{opp.life}</span>
+                                <span className="compact-rail-opp-sub">
+                                  <span>✋{opp.hand_count}</span>
+                                  {meta && <span>◇{meta.open_mana_sources}</span>}
+                                </span>
+                                {isSelectedPlayer ? (
+                                  <span className="carousel-target-badge is-picked">✓ TGT</span>
+                                ) : isLegalPlayer ? (
+                                  <span className="carousel-target-badge">TARGET</span>
+                                ) : legalPermCount > 0 ? (
+                                  <span className="carousel-target-badge">{legalPermCount} ⌖</span>
+                                ) : null}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        <div className="compact-left-rail-bottom">
+                          <button
+                            type="button"
+                            className={`compact-hud-icon-btn ${ui.chatDrawerOpen ? 'active-chip' : ''}`}
+                            onClick={() => tableStore.setChatDrawerOpen(!ui.chatDrawerOpen)}
+                            aria-label="Toggle log and chat"
+                            title="Log & Chat"
+                          >
+                            💬
+                          </button>
+                        </div>
+                      </aside>
+
+                      {/* Center Column Rows 1–2: Opponent Header (28px) + Opponent Battlefield (1fr) */}
+                      <div
+                        className="compact-opp-slot"
+                        onTouchStart={handleOppSwipeStart}
+                        onTouchEnd={handleOppSwipeEnd}
+                      >
+                        {activeCarouselOpponent ? (
+                          renderOpponent(activeCarouselOpponent, {
+                            hideFocusButton: true,
+                            compactMode: 'wide',
+                          })
+                        ) : (
+                          <div className="compact-empty-slot">Waiting for opponents…</div>
+                        )}
+                      </div>
+
+                      {/* Center Column Rows 3–4: YOUR Battlefield (1.15fr) + Your Header (28px) */}
+                      <div className="compact-self-slot">
+                        {selfPlayer ? (
+                          renderSelfBoard(true, 'wide')
+                        ) : (
+                          <div className="compact-empty-slot">Spectating table</div>
+                        )}
+                      </div>
+
+                      {/* Center Column Row 5 (74px): Hand Peek Strip */}
+                      <div className="compact-hand-slot">
+                        {selfPlayer ? (
+                          renderHandArc('wide')
+                        ) : (
+                          <div className="compact-empty-hand">Spectator mode</div>
+                        )}
+                      </div>
+
+                      {/* Right Column (128px): Vertical Turn, Phase List, Stack & Action Column */}
+                      <TurnSkeletonBar
+                        variant="compact-wide-rail"
+                        view={view}
+                        catalog={catalog}
+                        mySeat={mySeat}
+                        selfPlayer={selfPlayer}
+                        rulesState={rulesState}
+                        onRulesAction={sendRulesAction}
+                        onSetStandingYield={sendSetStandingYield}
+                        onSetHoldPriority={sendSetHoldPriority}
+                        legalTargetStackIds={rulesLegalTargets?.legalStackIds}
+                        selectedTargetStackId={rulesSelectedTarget.selectedStackId}
+                        onPickTargetStackItem={handlePickTargetStackItem}
+                        onCommand={sendCommand}
+                        onOpenStackModal={() => setShowStackModal(true)}
+                        onOpenContextMenu={handleOpenContextMenu}
+                        onStartArrow={handleStartArrow}
+                      />
+
+                      {rulesPromptOverlays}
+                    </>
+                  );
+                }
+
+                if (effectiveLayout === 'pod' && selfPlayer && opponents.length === 3) {
+                  return (
+                    <>
+                      <div className="opponents-grid is-pod-top count-2">
+                        {renderOpponent(opponents[0])}
+                        {renderOpponent(opponents[1])}
+                      </div>
+                      {midRibbon}
+                      <div className="self-area-wrap is-pod-bottom">
+                        <div className="pod-bottom-grid">
+                          <div className="self-board-slot">{renderSelfBoard(false)}</div>
+                          <div className="pod-seat4-slot">{renderOpponent(opponents[2])}</div>
+                        </div>
+                        {promptOverlaysAndHand}
+                      </div>
+                    </>
+                  );
+                }
+
+                // Default Desktop: Row (B-lite — 3 opponents across top + full-width self below)
+                return (
+                  <>
+                    {totalOpponentSlots > 0 && (
+                      <div className={`opponents-grid count-${Math.min(5, totalOpponentSlots)}`}>
+                        {opponents.map((opp) => renderOpponent(opp))}
+                        {!isRulesLocked &&
+                          Array.from({ length: emptySeatCount }, (_, idx) => {
+                            const seatNum = view.players.length + idx + 1;
+                            return (
+                              <div key={`empty-${seatNum}`} className="empty-seat-card">
+                                <div className="empty-seat-title">Seat {seatNum} — Open Seat</div>
+                                <p className="empty-seat-sub">
+                                  {canManageBots
+                                    ? 'Invite a friend with the room link, or seat an AI Commander bot powered by Fourtop.'
+                                    : 'Invite a friend with the room link.'}
+                                </p>
+                                {canManageBots && (
+                                  <button
+                                    className="primary"
+                                    disabled={addingBot}
+                                    onClick={() =>
+                                      setAddBotModalTarget({ mode: 'table', seatNumber: seatNum })
+                                    }
+                                  >
+                                    {addingBot ? 'Seating Bot…' : '+ Add Bot'}
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                      </div>
+                    )}
+
+                    {midRibbon}
+
+                    {selfPlayer && (
+                      <div className="self-area-wrap">
+                        <div className="self-board-slot">{renderSelfBoard(false)}</div>
+                        {promptOverlaysAndHand}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
 
               {/* Phase 5 Click-to-Focus Opponent Inspection Overlay */}
               {focusedOpponent && (
@@ -2125,11 +3039,287 @@ export const App: React.FC = () => {
           )}
         </div>
 
-        {ui.chatDrawerOpen && <ChatLogPanel mySeat={mySeat} onCommand={sendCommand} />}
+        {ui.chatDrawerOpen && (
+          <>
+            {isCompact && (
+              <div
+                className="compact-chat-backdrop"
+                onClick={() => tableStore.setChatDrawerOpen(false)}
+              />
+            )}
+            <ChatLogPanel
+              mySeat={mySeat}
+              onCommand={sendCommand}
+              onClose={isCompact ? () => tableStore.setChatDrawerOpen(false) : undefined}
+            />
+          </>
+        )}
       </div>
 
+      {/* Compact Slide-Over ☰ Menu Sheet */}
+      {compactMenuOpen && isCompact && (
+        <div className="compact-menu-backdrop" onClick={() => setCompactMenuOpen(false)}>
+          <aside
+            className="compact-menu-sheet"
+            role="dialog"
+            aria-label="Table menu"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="compact-menu-head">
+              <div className="brand-pill">
+                <span className={`status-dot ${connected ? 'connected' : 'disconnected'}`} />
+                <QuadrilleEmblem size={14} />
+                <span>QUADRILLE</span>
+              </div>
+              <button
+                type="button"
+                className="compact-popover-close"
+                onClick={() => setCompactMenuOpen(false)}
+                aria-label="Close menu"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="compact-menu-section">
+              <div className="compact-menu-row">
+                <span className="room-badge">{joinedRoom}</span>
+                {viewer && (
+                  <span className="room-badge">
+                    {viewer[0] === 'Spectator' ? 'Spectator' : `Seat ${viewer[1] + 1}`}
+                  </span>
+                )}
+                {!ui.stressMode && isRulesEnforced && (
+                  <span className="mode-pill-badge cr">CR RULES</span>
+                )}
+              </div>
+              {!ui.stressMode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(window.location.href);
+                    showToast('Invite link copied to clipboard!');
+                    setCompactMenuOpen(false);
+                  }}
+                >
+                  Copy Invite Link
+                </button>
+              )}
+            </div>
+
+            <div className="compact-menu-section">
+              <div className="compact-menu-label">Layout</div>
+              <div className="layout-mode-pills compact-menu-pills" role="group" aria-label="Table layout mode">
+                {(['auto', 'pod', 'row', 'carousel'] as TableLayoutMode[]).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={ui.layoutMode === mode ? 'active' : ''}
+                    onClick={() => {
+                      tableStore.setLayoutMode(mode);
+                      setCompactMenuOpen(false);
+                    }}
+                  >
+                    {mode === 'auto'
+                      ? 'Auto'
+                      : mode === 'pod'
+                        ? 'Pod'
+                        : mode === 'row'
+                          ? 'Row'
+                          : '1v1'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="compact-menu-section">
+              <div className="compact-menu-label">Preferences</div>
+              <div className="compact-menu-row">
+                <ThemeToggle theme={ui.theme} />
+                <button
+                  type="button"
+                  className={sfxEnabled ? 'active-chip' : ''}
+                  onClick={() => sfx.toggle()}
+                >
+                  {sfxEnabled ? '🔊 SFX' : '🔇 Muted'}
+                </button>
+              </div>
+              {mySeat !== null && isRulesActive && rulesState && (
+                <button
+                  type="button"
+                  className={`rules-hold-toggle ${
+                    rulesState.my_hold_priority ? 'is-full-control' : 'is-smart'
+                  }`}
+                  onClick={() => sendSetHoldPriority(!rulesState.my_hold_priority)}
+                >
+                  {rulesState.my_hold_priority ? 'Full Control: ON' : 'Auto-Pass: Smart'}
+                </button>
+              )}
+            </div>
+
+            {mySeat !== null && !isRulesLocked && (
+              <div className="compact-menu-section">
+                <div className="compact-menu-label">Table Actions</div>
+                <div className="compact-menu-grid">
+                  {!ui.stressMode && (
+                    <>
+                      <button
+                        type="button"
+                        className="primary"
+                        onClick={() => {
+                          setCompactMenuOpen(false);
+                          setShowDeckImport(true);
+                        }}
+                      >
+                        Import Deck
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCompactMenuOpen(false);
+                          setShowRefineWorkbench(true);
+                        }}
+                      >
+                        Refine Deck
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCompactMenuOpen(false);
+                      setShowTokenCreator(true);
+                    }}
+                  >
+                    + Token
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sfx.tap(false);
+                      sendCommand(cmd.untapAll(mySeat));
+                      setCompactMenuOpen(false);
+                    }}
+                  >
+                    Untap All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sfx.draw();
+                      sendCommand(cmd.draw(mySeat, 1));
+                    }}
+                  >
+                    Draw 1
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sendCommand(cmd.rollDie(20));
+                      setCompactMenuOpen(false);
+                    }}
+                  >
+                    d20
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sendCommand(cmd.flipCoin());
+                      setCompactMenuOpen(false);
+                    }}
+                  >
+                    Coin
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canUndo}
+                    onClick={() => {
+                      sfx.undo();
+                      sendCommand(cmd.undo());
+                    }}
+                  >
+                    Undo
+                  </button>
+                  {view && view.arrows.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        sendCommand(cmd.clearArrows());
+                        setCompactMenuOpen(false);
+                      }}
+                    >
+                      Clear Arrows
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="compact-menu-section compact-menu-footer">
+              {view && canManageBots && !isRulesLocked && emptySeatCount > 0 && (
+                <button
+                  type="button"
+                  className="bot-add-topbar"
+                  disabled={addingBot}
+                  onClick={() => {
+                    setCompactMenuOpen(false);
+                    setAddBotModalTarget({ mode: 'table', seatNumber: view.players.length + 1 });
+                  }}
+                >
+                  + Add Bot ({emptySeatCount} open)
+                </button>
+              )}
+              {!ui.stressMode && !isRulesEnforced && canManageBots && (!rulesState || rulesState.phase[0] === 'Lobby') && (
+                <button
+                  type="button"
+                  className="mode-switch-btn"
+                  onClick={() => {
+                    sendSetRulesMode(['Rules_enforced']);
+                    setCompactMenuOpen(false);
+                  }}
+                >
+                  Switch to CR Rules
+                </button>
+              )}
+              {isRulesLocked && canManageBots && (
+                <button
+                  type="button"
+                  className="warn"
+                  onClick={() => {
+                    sendSetRulesMode(['Rules_enforced']);
+                    setCompactMenuOpen(false);
+                  }}
+                >
+                  Return to Lobby
+                </button>
+              )}
+              {!ui.stressMode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopNetwork();
+                    tableStore.resetSession();
+                    setJoinedRoom(null);
+                    setConnected(false);
+                    setCompactMenuOpen(false);
+                  }}
+                >
+                  Leave Room
+                </button>
+              )}
+            </div>
+          </aside>
+        </div>
+      )}
+
       {/* Single lightweight <canvas> VFX overlay (luminous targeting beams + particles, sleeps at idle) */}
-      {view && <VfxCanvas arrows={view.arrows} version={version} focusKey={ui.focusedOpponentSeat} />}
+      {view && (
+        <VfxCanvas
+          arrows={view.arrows}
+          version={version}
+          focusKey={`${ui.focusedOpponentSeat ?? ''}:${formFactor}:${effectiveLayout}:${activeCarouselOpponent?.seat ?? ''}:${oppSwitcherOpen ? 1 : 0}:${stackSheetOpen ? 1 : 0}`}
+        />
+      )}
 
       {/* Isolated 2.5D velocity-tilted drag ghost & hover zoom */}
       <DragGhost />

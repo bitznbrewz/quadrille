@@ -13,8 +13,10 @@ import {
 } from '../protocol';
 
 export type AtelierTheme = 'nocturnal' | 'paper';
+export type TableLayoutMode = 'auto' | 'pod' | 'row' | 'carousel';
 
 const THEME_STORAGE_KEY = 'quadrille-table:theme';
+const LAYOUT_STORAGE_KEY = 'quadrille-table:layout';
 
 function readInitialTheme(): AtelierTheme {
   try {
@@ -28,6 +30,27 @@ function readInitialTheme(): AtelierTheme {
     // ignore storage errors
   }
   return 'nocturnal';
+}
+
+function readInitialLayoutMode(): TableLayoutMode {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const saved = window.localStorage.getItem(LAYOUT_STORAGE_KEY);
+      if (saved === 'auto' || saved === 'pod' || saved === 'row' || saved === 'carousel') {
+        return saved;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'auto';
+}
+
+function readInitialChatDrawerOpen(): boolean {
+  if (typeof window !== 'undefined' && window.innerWidth <= 900) {
+    return false;
+  }
+  return true;
 }
 
 function syncDocumentTheme(theme: AtelierTheme): void {
@@ -128,11 +151,13 @@ class TableStore {
 
   // UI density / preferences
   private _focusedOpponentSeat: Seat | null = null;
+  private _carouselOpponentSeat: Seat | null = null;
   private _autoStackIdentical = true;
   private _expandedStacks = new Set<string>();
-  private _chatDrawerOpen = true;
+  private _chatDrawerOpen = readInitialChatDrawerOpen();
   private _stressMode = false;
   private _theme: AtelierTheme = readInitialTheme();
+  private _layoutMode: TableLayoutMode = readInitialLayoutMode();
 
   constructor() {
     syncDocumentTheme(this._theme);
@@ -155,18 +180,22 @@ class TableStore {
 
   private _uiSnap: {
     focusedOpponentSeat: Seat | null;
+    carouselOpponentSeat: Seat | null;
     autoStackIdentical: boolean;
     expandedStacks: ReadonlySet<string>;
     chatDrawerOpen: boolean;
     stressMode: boolean;
     theme: AtelierTheme;
+    layoutMode: TableLayoutMode;
   } = {
     focusedOpponentSeat: null,
+    carouselOpponentSeat: null,
     autoStackIdentical: true,
     expandedStacks: this._expandedStacks,
-    chatDrawerOpen: true,
+    chatDrawerOpen: this._chatDrawerOpen,
     stressMode: false,
     theme: this._theme,
+    layoutMode: this._layoutMode,
   };
 
   private _selectedSnap: ReadonlySet<number> = EMPTY_SET;
@@ -659,6 +688,27 @@ class TableStore {
     }
     syncDocumentTheme(theme);
     this._uiSnap = { ...this._uiSnap, theme };
+    this.emit('ui');
+  }
+
+  setLayoutMode(layoutMode: TableLayoutMode): void {
+    if (this._layoutMode === layoutMode) return;
+    this._layoutMode = layoutMode;
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(LAYOUT_STORAGE_KEY, layoutMode);
+      }
+    } catch {
+      // ignore storage errors
+    }
+    this._uiSnap = { ...this._uiSnap, layoutMode };
+    this.emit('ui');
+  }
+
+  setCarouselOpponentSeat(seat: Seat | null): void {
+    if (this._carouselOpponentSeat === seat) return;
+    this._carouselOpponentSeat = seat;
+    this._uiSnap = { ...this._uiSnap, carouselOpponentSeat: seat };
     this.emit('ui');
   }
 

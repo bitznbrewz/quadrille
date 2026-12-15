@@ -438,63 +438,111 @@ let rec advance_loop t : unit Deferred.t =
            bump_and_notify t ~new_logs;
            return ())
          else (
-           bump_and_notify t ~new_logs;
-           let%bind () =
-             if Time_ns.Span.(t.bot_think_delay > zero)
-             then Clock_ns.after t.bot_think_delay
-             else Scheduler.yield ()
-           in
-           if t.closed || bot.paused
-           then return ()
-           else (
-             let%bind action = bot_decide t bot ~tier ~prompt ~retry_error:None in
+           match Cr_engine.Inspect.opening_prompt t.engine seat with
+           | Some opening_info ->
+             let view = Cr_engine.project_for_seat t.engine seat in
+             let action =
+               match opening_info with
+               | Keep_or_mull
+                   { mulligans_taken
+                   ; next_mulligan_free = _
+                   ; bottom_if_keep
+                   ; can_mulligan
+                   ; hand_card_ids
+                   } ->
+                 Quadrille_pod.Heuristic_agent.decide_opening_hand
+                   view
+                   ~mulligans_taken
+                   ~bottom_if_keep
+                   ~can_mulligan
+                   ~hand_card_ids
+                   `Keep_or_mull
+               | Bottom { mulligans_taken; bottom_count; hand_card_ids } ->
+                 Quadrille_pod.Heuristic_agent.decide_opening_hand
+                   view
+                   ~mulligans_taken
+                   ~bottom_if_keep:bottom_count
+                   ~can_mulligan:false
+                   ~hand_card_ids
+                   (`Bottom bottom_count)
+             in
+             let res = Cr_engine.apply_action t.engine seat action in
+             Quadrille_pod.Replay_journal.Recorder.record_action
+               t.recorder
+               ~seat
+               ~action
+               ~expected_ok:(Result.is_ok res);
+             (match res with
+              | Ok () -> ()
+              | Error _ ->
+                let fallback = safe_fallback_action prompt in
+                let fb_res = Cr_engine.apply_action t.engine seat fallback in
+                Quadrille_pod.Replay_journal.Recorder.record_action
+                  t.recorder
+                  ~seat
+                  ~action:fallback
+                  ~expected_ok:(Result.is_ok fb_res));
+             let post_logs = flush_events t in
+             bump_and_notify t ~new_logs:(new_logs @ post_logs);
+             advance_loop t
+           | None ->
+             bump_and_notify t ~new_logs;
+             let%bind () =
+               if Time_ns.Span.(t.bot_think_delay > zero)
+               then Clock_ns.after t.bot_think_delay
+               else Scheduler.yield ()
+             in
              if t.closed || bot.paused
              then return ()
              else (
-               let%bind () =
-                 let res = Cr_engine.apply_action t.engine seat action in
-                 Quadrille_pod.Replay_journal.Recorder.record_action
-                   t.recorder
-                   ~seat
-                   ~action
-                   ~expected_ok:(Result.is_ok res);
-                 match res with
-                 | Ok () -> return ()
-                 | Error err ->
-                   (* Fallback cleanly to heuristic / safe action so bot never stalls *)
-                   let decision_id = t.next_decision_id in
-                   t.next_decision_id <- P_ids.Decision_id.succ decision_id;
-                   let view = Cr_engine.project_for_seat t.engine seat in
-                   let%map retry_action, _ =
-                     bot.heuristic_agent.decide
-                       ~decision_id
-                       ~tier
-                       ~view
-                       ~prompt
-                       ~retry_error:(Some err)
-                   in
-                   if (not t.closed) && not bot.paused
-                   then (
-                     let retry_res = Cr_engine.apply_action t.engine seat retry_action in
-                     Quadrille_pod.Replay_journal.Recorder.record_action
-                       t.recorder
-                       ~seat
-                       ~action:retry_action
-                       ~expected_ok:(Result.is_ok retry_res);
-                     match retry_res with
-                     | Ok () -> ()
-                     | Error _ ->
-                       let fallback = safe_fallback_action prompt in
-                       let fb_res = Cr_engine.apply_action t.engine seat fallback in
+               let%bind action = bot_decide t bot ~tier ~prompt ~retry_error:None in
+               if t.closed || bot.paused
+               then return ()
+               else (
+                 let%bind () =
+                   let res = Cr_engine.apply_action t.engine seat action in
+                   Quadrille_pod.Replay_journal.Recorder.record_action
+                     t.recorder
+                     ~seat
+                     ~action
+                     ~expected_ok:(Result.is_ok res);
+                   match res with
+                   | Ok () -> return ()
+                   | Error err ->
+                     (* Fallback cleanly to heuristic / safe action so bot never stalls *)
+                     let decision_id = t.next_decision_id in
+                     t.next_decision_id <- P_ids.Decision_id.succ decision_id;
+                     let view = Cr_engine.project_for_seat t.engine seat in
+                     let%map retry_action, _ =
+                       bot.heuristic_agent.decide
+                         ~decision_id
+                         ~tier
+                         ~view
+                         ~prompt
+                         ~retry_error:(Some err)
+                     in
+                     if (not t.closed) && not bot.paused
+                     then (
+                       let retry_res = Cr_engine.apply_action t.engine seat retry_action in
                        Quadrille_pod.Replay_journal.Recorder.record_action
                          t.recorder
                          ~seat
-                         ~action:fallback
-                         ~expected_ok:(Result.is_ok fb_res))
-               in
-               let post_logs = flush_events t in
-               bump_and_notify t ~new_logs:post_logs;
-               advance_loop t)))))
+                         ~action:retry_action
+                         ~expected_ok:(Result.is_ok retry_res);
+                       match retry_res with
+                       | Ok () -> ()
+                       | Error _ ->
+                         let fallback = safe_fallback_action prompt in
+                         let fb_res = Cr_engine.apply_action t.engine seat fallback in
+                         Quadrille_pod.Replay_journal.Recorder.record_action
+                           t.recorder
+                           ~seat
+                           ~action:fallback
+                           ~expected_ok:(Result.is_ok fb_res))
+                 in
+                 let post_logs = flush_events t in
+                 bump_and_notify t ~new_logs:post_logs;
+                 advance_loop t)))))
 ;;
 
 let advance_until_human_or_done t =
@@ -546,7 +594,15 @@ let create
       let decks = List.map active_seats ~f:(fun (ps, setup) -> ps, setup.deck.deck) in
       let game_id = P_ids.Game_id.of_int (Int.abs (String.hash room_code) lxor seed) in
       match
-        Cr_engine.create ~game_id ~seed ~max_turns ~enable_talk:true ~extra_defs ~decks ()
+        Cr_engine.create
+          ~game_id
+          ~seed
+          ~max_turns
+          ~enable_talk:true
+          ~opening_mulligans:true
+          ~extra_defs
+          ~decks
+          ()
       with
       | Error err -> return (Error err)
       | Ok engine ->
@@ -556,7 +612,9 @@ let create
             ~seed
             ~max_turns
             ~enable_talk:true
+            ~opening_mulligans:true
             ~decks
+            ()
         in
         if not (Map.is_empty extra_defs)
         then (
@@ -943,6 +1001,7 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
     Hashtbl.set seen ~key:cid ~data:card;
     cid
   in
+  let mull_status = Cr_engine.Inspect.mulligan_status t.engine in
   let eval_bf = Cr_engine.Inspect.evaluated_battlefield t.engine in
   let all_bf = Cr_engine.Inspect.battlefield t.engine in
   let players =
@@ -1051,7 +1110,10 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
            | Viewer.Seat v when v = seat_idx ->
              standing_yield_to_auto_pass (Cr_engine.Inspect.standing_yield t.engine ps)
            | _ -> Auto_pass.Off)
-      ; mulligan_count = 0
+      ; mulligan_count =
+          List.find_map mull_status ~f:(fun (s, m, _) ->
+            if P_seat.equal s ps then Some m else None)
+          |> Option.value ~default:0
       ; library_count
       ; hand_count = List.length hand_objs
       ; hand
@@ -1221,10 +1283,37 @@ let project_rules_state
         | Viewer.Spectator -> false
       in
       if is_viewer_awaiting
-      then
-        ( Some await_idx
-        , Some (Protocol.Rules_prompt.of_protocol prompt)
-        , playable_card_ids_of_prompt prompt )
+      then (
+        let rules_prompt =
+          match Cr_engine.Inspect.opening_prompt t.engine await_seat with
+          | Some
+              (Keep_or_mull
+                 { mulligans_taken
+                 ; next_mulligan_free
+                 ; bottom_if_keep
+                 ; can_mulligan
+                 ; hand_card_ids
+                 }) ->
+            Protocol.Rules_prompt.Opening_hand
+              { stage = Protocol.Opening_hand_stage.Decide
+              ; mulligans_taken
+              ; next_mulligan_free
+              ; can_mulligan
+              ; bottom_count = bottom_if_keep
+              ; hand_card_ids = List.map hand_card_ids ~f:P_ids.Card_instance_id.to_int
+              }
+          | Some (Bottom { mulligans_taken; bottom_count; hand_card_ids }) ->
+            Protocol.Rules_prompt.Opening_hand
+              { stage = Protocol.Opening_hand_stage.Bottom
+              ; mulligans_taken
+              ; next_mulligan_free = false
+              ; can_mulligan = false
+              ; bottom_count
+              ; hand_card_ids = List.map hand_card_ids ~f:P_ids.Card_instance_id.to_int
+              }
+          | None -> Protocol.Rules_prompt.of_protocol prompt
+        in
+        Some await_idx, Some rules_prompt, playable_card_ids_of_prompt prompt)
       else Some await_idx, None, []
     | _ -> None, None, []
   in
@@ -1278,6 +1367,11 @@ let project_rules_state
           })
     }
   in
+  let mulligan_status =
+    Cr_engine.Inspect.mulligan_status t.engine
+    |> List.map ~f:(fun (ps, mulligans_taken, kept) ->
+      { Protocol.Mulligan_seat_status.seat = P_seat.to_int ps; mulligans_taken; kept })
+  in
   { Protocol.Rules_state_view.mode = Protocol.Rules_mode.Rules_enforced
   ; phase = t.phase
   ; seats_readiness
@@ -1291,6 +1385,7 @@ let project_rules_state
   ; players_meta
   ; combat
   ; auto_passes_compressed = (Cr_engine.stats t.engine).auto_passes_compressed
+  ; mulligan_status
   }
 ;;
 

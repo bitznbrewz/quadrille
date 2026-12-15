@@ -39,6 +39,23 @@ module Inspect : sig
     [@@deriving sexp, compare, equal]
   end
 
+  module Opening_prompt : sig
+    type t =
+      | Keep_or_mull of
+          { mulligans_taken : int
+          ; next_mulligan_free : bool
+          ; bottom_if_keep : int
+          ; can_mulligan : bool
+          ; hand_card_ids : Ids.Card_instance_id.t list
+          }
+      | Bottom of
+          { mulligans_taken : int
+          ; bottom_count : int
+          ; hand_card_ids : Ids.Card_instance_id.t list
+          }
+    [@@deriving sexp, compare, equal]
+  end
+
   val seats : t -> Seat.t list
   val turn : t -> int
   val phase : t -> Phase.t
@@ -66,6 +83,8 @@ module Inspect : sig
   val hold_priority : t -> Seat.t -> bool
   val set_hold_priority : t -> Seat.t -> bool -> unit
   val pending_prompt : t -> (Seat.t * Action.Prompt_kind.t) option
+  val opening_prompt : t -> Seat.t -> Opening_prompt.t option
+  val mulligan_status : t -> (Seat.t * int * bool) list
   val evaluated_battlefield : t -> Evaluated_characteristics.t Ids.Card_instance_id.Map.t
   val evaluated_object : t -> Ids.Card_instance_id.t -> Evaluated_characteristics.t option
   val commander_damage : t -> defender:Seat.t -> from_commander_owner:Seat.t -> int

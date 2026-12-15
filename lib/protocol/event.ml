@@ -194,6 +194,16 @@ module Payload = struct
         ; culprit : Seat.t option
         ; reason : string
         }
+    | Mulligan_taken of
+        { seat : Seat.t
+        ; mulligans_taken : int
+        ; free : bool
+        }
+    | Opening_hand_kept of
+        { seat : Seat.t
+        ; hand_size : int
+        ; bottomed : int
+        }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
@@ -372,6 +382,27 @@ let to_transcript_line ~reveal_private t =
          "%s === GAME OVER: %s ==="
          prefix
          (Sexp.to_string (Game_outcome.sexp_of_t outcome)))
+  | Mulligan_taken { seat; mulligans_taken; free } ->
+    if free
+    then Some (sprintf "%s %s took a free mulligan" prefix (Seat.to_string seat))
+    else
+      Some
+        (sprintf
+           "%s %s took mulligan #%d"
+           prefix
+           (Seat.to_string seat)
+           mulligans_taken)
+  | Opening_hand_kept { seat; hand_size; bottomed } ->
+    if bottomed = 0
+    then Some (sprintf "%s %s kept %d cards" prefix (Seat.to_string seat) hand_size)
+    else
+      Some
+        (sprintf
+           "%s %s kept %d cards (bottomed %d)"
+           prefix
+           (Seat.to_string seat)
+           hand_size
+           bottomed)
 ;;
 
 (** Incremental structured-deed extractor over [Event.t list].

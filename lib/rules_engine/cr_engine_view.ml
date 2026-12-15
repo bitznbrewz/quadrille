@@ -142,6 +142,14 @@ let invariant (t : t) : unit =
            | Choose_trigger_target { stack_id; _ } ) ->
          assert (
            List.exists t.stack ~f:(fun s -> Ids.Stack_item_id.equal s.stack_id stack_id))
+       | Some (Opening_keep_or_mull { seat }) ->
+         assert (Option.is_some t.opening);
+         assert (List.mem t.seats seat ~equal:Seat.equal)
+       | Some (Opening_bottom { seat; hand; count }) ->
+         assert (Option.is_some t.opening);
+         assert (List.mem t.seats seat ~equal:Seat.equal);
+         assert (count > 0 && count <= List.length hand);
+         assert (List.equal Ids.Card_instance_id.equal hand (player t seat).hand)
        | Some
            ( Trigger_payment_prompt _
            | Choose_x_spell_cast _
@@ -424,6 +432,7 @@ let create
   ~seed
   ?(max_turns = 25)
   ?(enable_talk = true)
+  ?(opening_mulligans = false)
   ?(extra_defs = String.Map.empty)
   ~decks
   ()
@@ -541,6 +550,17 @@ let create
           ; pending_prompt = None
           ; pending_internal_choices = []
           ; pending_continuation = None
+          ; opening =
+              (if opening_mulligans
+               then
+                 Some
+                   { Opening.queue = seats
+                   ; to_mull = []
+                   ; mulls = Array.create ~len:4 0
+                   ; kept = Array.create ~len:4 false
+                   ; free_first = List.length seats >= 3
+                   }
+               else None)
           ; pending_target_choices = []
           ; attack_rejects_on_prompt = 0
           ; combat = empty_combat ()
@@ -586,7 +606,9 @@ let create
             ignore
               (emit t (Card_drawn { seat = s; card_name_private = o.oracle.name })
                : Ids.Event_seq.t)));
-        ignore (emit t (Turn_started { turn = 1; active = first_seat }) : Ids.Event_seq.t);
+        if not opening_mulligans
+        then
+          ignore (emit t (Turn_started { turn = 1; active = first_seat }) : Ids.Event_seq.t);
         Ok t)
 ;;
 
@@ -604,6 +626,23 @@ module Inspect = struct
       ; oracle_text : string
       ; target : Action.Target.t option
       }
+    [@@deriving sexp, compare, equal]
+  end
+
+  module Opening_prompt = struct
+    type t =
+      | Keep_or_mull of
+          { mulligans_taken : int
+          ; next_mulligan_free : bool
+          ; bottom_if_keep : int
+          ; can_mulligan : bool
+          ; hand_card_ids : Ids.Card_instance_id.t list
+          }
+      | Bottom of
+          { mulligans_taken : int
+          ; bottom_count : int
+          ; hand_card_ids : Ids.Card_instance_id.t list
+          }
     [@@deriving sexp, compare, equal]
   end
 
@@ -699,6 +738,44 @@ module Inspect = struct
   ;;
 
   let pending_prompt t = t.pending_prompt
+
+  let opening_prompt t seat : Opening_prompt.t option =
+    match t.opening, t.pending_prompt, t.pending_continuation with
+    | Some op, Some (prompt_seat, _), Some (Opening_keep_or_mull { seat = cont_seat })
+      when Seat.equal prompt_seat seat && Seat.equal cont_seat seat ->
+      let m = op.mulls.(Seat.to_int seat) in
+      let hand = (player t seat).hand in
+      let hand_len = List.length hand in
+      let bottom_if_keep =
+        Int.min hand_len (Opening.bottom_count ~free_first:op.free_first m)
+      in
+      let can_mulligan = Opening.can_mulligan ~free_first:op.free_first ~hand_len m in
+      let next_mulligan_free = op.free_first && m = 0 && can_mulligan in
+      Some
+        (Opening_prompt.Keep_or_mull
+           { mulligans_taken = m
+           ; next_mulligan_free
+           ; bottom_if_keep
+           ; can_mulligan
+           ; hand_card_ids = hand
+           })
+    | Some op, Some (prompt_seat, _), Some (Opening_bottom { seat = cont_seat; hand; count })
+      when Seat.equal prompt_seat seat && Seat.equal cont_seat seat ->
+      let m = op.mulls.(Seat.to_int seat) in
+      Some
+        (Opening_prompt.Bottom
+           { mulligans_taken = m; bottom_count = count; hand_card_ids = hand })
+    | _ -> None
+  ;;
+
+  let mulligan_status t =
+    match t.opening with
+    | None -> []
+    | Some op ->
+      List.map t.seats ~f:(fun s ->
+        let idx = Seat.to_int s in
+        s, op.mulls.(idx), op.kept.(idx))
+  ;;
   let evaluated_battlefield t = evaluate_battlefield t
   let evaluated_object t id = Map.find (evaluate_battlefield t) id
 
@@ -725,7 +802,8 @@ module Inspect = struct
     t.pending_prompt <- None;
     t.pending_continuation <- None;
     t.pending_internal_choices <- [];
-    t.pending_talk <- None
+    t.pending_talk <- None;
+    t.opening <- None
   ;;
 
   let alloc_fresh t ~owner ~zone ~visibility oracle =

@@ -50,6 +50,7 @@ export interface BoardSurfaceProps {
   legalTargetObjectIds?: ReadonlySet<number>;
   selectedTargetObjectId?: number | null;
   pendingPickMode: 'none' | 'attach' | 'arrow' | 'rules-target';
+  turnEpoch?: number;
   onCommand: (c: Command) => number;
   onOpenContextMenu: (e: React.MouseEvent, target: ContextMenuTarget) => void;
   onPickTargetObject: (objectId: number) => void;
@@ -64,6 +65,8 @@ interface BoardMetrics {
   cardH: number;
   padX: number;
   padY: number;
+  originX: number;
+  effectiveCols: number;
 }
 
 interface RenderNode {
@@ -88,7 +91,7 @@ const handleToggleStackExpand = (gKey: string) => tableStore.toggleStackExpanded
 
 function clampSlotPx(pos: Position, metrics: BoardMetrics): { leftPx: number; topPx: number } {
   const leftPx = Math.min(
-    Math.max(metrics.padX, metrics.padX + pos.x * metrics.unitW),
+    Math.max(metrics.padX, metrics.padX + (pos.x - metrics.originX) * metrics.unitW),
     Math.max(metrics.padX, metrics.width - metrics.cardW - metrics.padX),
   );
   const topPx = Math.min(
@@ -98,22 +101,43 @@ function clampSlotPx(pos: Position, metrics: BoardMetrics): { leftPx: number; to
   return { leftPx, topPx };
 }
 
-function computeBoardMetrics(width: number, height: number, isSelf: boolean): BoardMetrics {
-  const padX = isSelf ? 18 : 6;
-  const padY = isSelf ? 14 : 5;
+function computeBoardMetrics(
+  width: number,
+  height: number,
+  isSelf: boolean,
+  effectiveCols: number,
+  originX: number,
+): BoardMetrics {
+  const padX = isSelf ? 18 : 10;
+  const padY = isSelf ? 12 : 8;
   const innerW = Math.max(120, width - padX * 2);
   const innerH = Math.max(72, height - padY * 2);
 
-  const unitW = innerW / BOARD_LOGICAL_COLS;
+  const cols = isSelf ? BOARD_LOGICAL_COLS : Math.max(5, Math.min(BOARD_LOGICAL_COLS, effectiveCols));
+  const unitW = innerW / cols;
   const unitH = innerH / BOARD_LOGICAL_ROWS;
 
-  // Keep MTG card aspect ratio while scaling uniformly to fit both width and height with zero clipping
-  const maxCardH = Math.min(unitH * (isSelf ? 1.24 : 1.18), isSelf ? 126 : 92);
+  // Viewport-derived card height caps so 5K displays render large, legible cards while laptops stay crisp
+  const capH = isSelf
+    ? Math.min(180, Math.max(126, Math.round(height * 0.44)))
+    : Math.min(172, Math.max(96, Math.round(height * 0.48)));
+  const maxCardH = Math.min(unitH * (isSelf ? 1.26 : 1.24), capH);
   const maxCardW = Math.min(unitW * (isSelf ? 1.06 : 1.04), maxCardH * MTG_ASPECT);
-  const cardW = Math.max(isSelf ? 48 : 34, maxCardW);
-  const cardH = Math.max(isSelf ? 67 : 48, cardW / MTG_ASPECT);
+  const cardW = Math.max(isSelf ? 48 : 38, maxCardW);
+  const cardH = Math.max(isSelf ? 67 : 53, cardW / MTG_ASPECT);
 
-  return { width, height, unitW, unitH, cardW, cardH, padX, padY };
+  return {
+    width,
+    height,
+    unitW,
+    unitH,
+    cardW,
+    cardH,
+    padX,
+    padY,
+    originX: isSelf ? 0 : originX,
+    effectiveCols: cols,
+  };
 }
 
 export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
@@ -137,6 +161,7 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
     legalTargetObjectIds,
     selectedTargetObjectId = null,
     pendingPickMode,
+    turnEpoch = 0,
     onCommand,
     onOpenContextMenu,
     onPickTargetObject,
@@ -178,8 +203,12 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
       return () => ro.disconnect();
     }, []);
 
-    const metrics = useMemo(() => computeBoardMetrics(size.w, size.h, isSelf), [size.w, size.h, isSelf]);
     const isLegacy = useMemo(() => detectLegacyPercentCoords(objects), [objects]);
+    const oppFitRef = useRef<{ cols: number; originX: number; lastTurn: number }>({
+      cols: 6,
+      originX: 0,
+      lastTurn: -1,
+    });
 
     // Build structured layout nodes: host sorting, attached card tucking, and identical-card stacking
     const renderNodes = useMemo<RenderNode[]>(() => {
@@ -281,7 +310,54 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
       attackingIds,
       blockingIds,
       playableCardIds,
+      legalTargetObjectIds,
     ]);
+
+    // Uniform content-fitted board scaling for opponent boards (preserves Manual coordinates!)
+    // Re-fits cleanly on turn changes or when a permanent would overflow the current span;
+    // frozen while dragging, marquee-selecting, or targeting to prevent layout churn.
+    const { effectiveCols, originX } = useMemo(() => {
+      if (isSelf) {
+        return { effectiveCols: BOARD_LOGICAL_COLS, originX: 0 };
+      }
+      const prev = oppFitRef.current;
+      if (pendingPickMode !== 'none' || Boolean(drag) || Boolean(marquee)) {
+        return { effectiveCols: prev.cols, originX: prev.originX };
+      }
+      if (renderNodes.length === 0) {
+        const next = { cols: 6, originX: 0, lastTurn: turnEpoch };
+        oppFitRef.current = next;
+        return { effectiveCols: next.cols, originX: next.originX };
+      }
+      let minX = BOARD_LOGICAL_COLS;
+      let maxX = 0;
+      for (const n of renderNodes) {
+        if (n.pos.x < minX) minX = n.pos.x;
+        if (n.pos.x > maxX) maxX = n.pos.x;
+      }
+      const desiredOrigin = Math.max(0, Math.floor(minX * 2) / 2);
+      const span = maxX - desiredOrigin + 1.0;
+      const desiredCols = Math.max(5, Math.min(BOARD_LOGICAL_COLS, Math.ceil(span + 0.6)));
+      const clampedOrigin = Math.max(0, Math.min(BOARD_LOGICAL_COLS - desiredCols, desiredOrigin));
+
+      const overflows =
+        minX < prev.originX ||
+        maxX + 0.9 > prev.originX + prev.cols;
+      const turnChanged = prev.lastTurn !== turnEpoch;
+
+      if (prev.lastTurn === -1 || overflows || turnChanged) {
+        oppFitRef.current = { cols: desiredCols, originX: clampedOrigin, lastTurn: turnEpoch };
+        return { effectiveCols: desiredCols, originX: clampedOrigin };
+      }
+      return { effectiveCols: prev.cols, originX: prev.originX };
+    }, [isSelf, renderNodes, pendingPickMode, drag, marquee, turnEpoch]);
+
+    const metrics = useMemo(
+      () => computeBoardMetrics(size.w, size.h, isSelf, effectiveCols, originX),
+      [size.w, size.h, isSelf, effectiveCols, originX],
+    );
+    const effectiveImageTier: CardImageTier =
+      metrics.cardW >= 78 && imageTier === 'small' ? 'normal' : imageTier;
 
     const isDropActive = !isRulesActive && drag?.activeDropZone === `battlefield:${seat}`;
 
@@ -462,6 +538,7 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
         data-card-h={metrics.cardH.toFixed(2)}
         data-pad-x={metrics.padX}
         data-pad-y={metrics.padY}
+        data-origin-x={metrics.originX.toFixed(2)}
         onPointerDown={handleFeltPointerDown}
       >
         {/* Subtle 12×4 Quadrille Drafting Coordinates (Self Board) */}
@@ -523,7 +600,7 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
                 card={card}
                 catalog={catalog}
                 size="fill"
-                imageTier={imageTier}
+                imageTier={effectiveImageTier}
                 selected={isSelected}
                 castableHint={isPlayableOnBoard && targetHighlight === null}
                 castableLabel={playableCardLabels?.get(obj.id) ?? 'ACT'}

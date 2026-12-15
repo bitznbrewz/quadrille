@@ -529,6 +529,7 @@ let%expect_test "Replay_journal: load_file diagnostics, legacy event-only loadin
       ~max_turns:10
       ~enable_talk:false
       ~decks:Sample_decks.default_pod
+      ()
   in
   Replay_journal.Recorder.record_reveal
     recorder
@@ -747,7 +748,13 @@ let%expect_test "Replay_journal: multi-turn DST record-and-replay with runtime-c
     in
     Cr_engine.set_check_invariants eng true;
     let rec_ =
-      Replay_journal.Recorder.create ~game_id ~seed ~max_turns ~enable_talk:false ~decks
+      Replay_journal.Recorder.create
+        ~game_id
+        ~seed
+        ~max_turns
+        ~enable_talk:false
+        ~decks
+        ()
     in
     if not (List.is_empty extra_defs_list)
     then Replay_journal.Recorder.set_extra_defs rec_ extra_defs_list;
@@ -891,5 +898,142 @@ let%expect_test "Replay_journal: multi-turn DST record-and-replay with runtime-c
   [%expect
     {|
     extra_defs_count=4 steps_gt_0=true custom_casts_gt_0=true sexp_rt_matches=true digest_matches=true stripped_rejected=true legacy_omitted_empty=true legacy_verify_ok=true legacy_file_ok=true
+    |}]
+;;
+
+let%expect_test "Replay_journal: opening_mulligans=true DST record-and-replay round-trip + legacy omitted opening_mulligans default" =
+  let game_id = Ids.Game_id.of_int 9301 in
+  let seed = 424242 in
+  let max_turns = 4 in
+  let decks = Sample_decks.default_pod in
+  let eng =
+    Cr_engine.create
+      ~game_id
+      ~seed
+      ~max_turns
+      ~enable_talk:false
+      ~opening_mulligans:true
+      ~decks
+      ()
+    |> Result.ok_or_failwith
+  in
+  Cr_engine.set_check_invariants eng true;
+  let rec_ =
+    Replay_journal.Recorder.create
+      ~game_id
+      ~seed
+      ~max_turns
+      ~enable_talk:false
+      ~opening_mulligans:true
+      ~decks
+      ()
+  in
+  let forced_mull_count = ref 0 in
+  let rec loop () =
+    match Cr_engine.advance eng with
+    | Finished outcome -> outcome
+    | Needs_talk _ -> failwith "Unexpected Needs_talk"
+    | Needs_decision { seat; prompt; _ } ->
+      let action =
+        match Cr_engine.Inspect.opening_prompt eng seat with
+        | Some
+            (Keep_or_mull
+               { mulligans_taken
+               ; next_mulligan_free = _
+               ; bottom_if_keep
+               ; can_mulligan
+               ; hand_card_ids
+               }) ->
+          (* Force Seat_0 to mulligan twice so both free + bottom-1 paths are exercised in DST *)
+          if Seat.equal seat Seat_0 && !forced_mull_count < 2 && can_mulligan
+          then (
+            incr forced_mull_count;
+            Action.Choose_option_indices [ 1 ])
+          else (
+            let view = Cr_engine.project_for_seat eng seat in
+            Heuristic_agent.decide_opening_hand
+              view
+              ~mulligans_taken
+              ~bottom_if_keep
+              ~can_mulligan
+              ~hand_card_ids
+              `Keep_or_mull)
+        | Some (Bottom { mulligans_taken; bottom_count; hand_card_ids }) ->
+          let view = Cr_engine.project_for_seat eng seat in
+          Heuristic_agent.decide_opening_hand
+            view
+            ~mulligans_taken
+            ~bottom_if_keep:bottom_count
+            ~can_mulligan:false
+            ~hand_card_ids
+            (`Bottom bottom_count)
+        | None ->
+          (match prompt with
+           | Priority choices ->
+             (match
+                List.find_mapi choices ~f:(fun i ch ->
+                  match ch with
+                  | Action.Legal_choice.Play_land _ -> Some i
+                  | _ -> None)
+              with
+              | Some idx -> Action.Choose_legal_index { index = idx; mana_constraint = None }
+              | None -> Action.Pass { standing_yield = None })
+           | Declare_attackers _ -> Action.Declare_attackers []
+           | Declare_blockers _ -> Action.Declare_blockers []
+           | Choose_options { min_choices; options; _ } ->
+             Action.Choose_option_indices (List.init (Int.min min_choices (List.length options)) ~f:Fn.id))
+      in
+      Cr_engine.apply_action eng seat action |> Result.ok_or_failwith;
+      Replay_journal.Recorder.record_action rec_ ~seat ~action ~expected_ok:true;
+      loop ()
+  in
+  let outcome = loop () in
+  let journal =
+    Replay_journal.Recorder.finalize
+      ~expected_outcome:outcome
+      ~events:(Cr_engine.events eng)
+      rec_
+  in
+  let has_mull =
+    List.exists journal.events ~f:(fun ev ->
+      match ev.payload with
+      | Mulligan_taken _ -> true
+      | _ -> false)
+  in
+  let has_kept_bottomed =
+    List.exists journal.events ~f:(fun ev ->
+      match ev.payload with
+      | Opening_hand_kept { bottomed; _ } -> bottomed >= 1
+      | _ -> false)
+  in
+  let rep_orig = Replay_journal.verify ~check_invariants:true journal |> Result.ok_or_failwith in
+  let sexp_rt = Replay_journal.t_of_sexp (Replay_journal.sexp_of_t journal) in
+  let json_rt = Replay_journal.t_of_yojson (Replay_journal.yojson_of_t journal) in
+  let rep_sexp = Replay_journal.verify ~check_invariants:true sexp_rt |> Result.ok_or_failwith in
+  let rep_json = Replay_journal.verify ~check_invariants:true json_rt |> Result.ok_or_failwith in
+  (* Verify stripping opening_mulligans from a legacy sexp defaults to false *)
+  let stripped_sexp =
+    match Replay_journal.sexp_of_t journal with
+    | Sexp.List fields ->
+      Sexp.List
+        (List.filter fields ~f:(function
+          | Sexp.List (Sexp.Atom "opening_mulligans" :: _) -> false
+          | _ -> true))
+    | atom -> atom
+  in
+  let stripped_decoded = Replay_journal.t_of_sexp stripped_sexp in
+  printf
+    "opening_flag=%b has_mull=%b has_bottomed=%b sexp_eq=%b json_eq=%b digest_ok=%b \
+     legacy_default_false=%b\n"
+    journal.opening_mulligans
+    has_mull
+    has_kept_bottomed
+    (Replay_journal.Verify_report.equal rep_orig rep_sexp)
+    (Replay_journal.Verify_report.equal rep_orig rep_json)
+    (String.equal rep_orig.digest journal.final_event_digest)
+    (not stripped_decoded.opening_mulligans);
+  [%expect
+    {|
+    opening_flag=true has_mull=true has_bottomed=true sexp_eq=true json_eq=true digest_ok=true legacy_default_false=true
     |}]
 ;;

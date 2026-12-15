@@ -223,7 +223,13 @@ module Make (E : Engine_intf.S) = struct
         | Ok engine ->
           let start_time = Time_ns.now () in
           let recorder =
-            Replay_journal.Recorder.create ~game_id ~seed ~max_turns ~enable_talk ~decks
+            Replay_journal.Recorder.create
+              ~game_id
+              ~seed
+              ~max_turns
+              ~enable_talk
+              ~decks
+              ()
           in
           if not (Map.is_empty extra_defs)
           then (

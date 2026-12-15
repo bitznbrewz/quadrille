@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import {
   CardRef,
   VisibleObject,
@@ -83,6 +83,9 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
     const tileRef = useRef<HTMLDivElement | null>(null);
     const visualRef = useRef<HTMLDivElement | null>(null);
     const hasMountedRef = useRef(false);
+    const longPressTimerRef = useRef<number | null>(null);
+    const [imgLoadedUrl, setImgLoadedUrl] = useState<string | null>(null);
+    const [imgFailedUrl, setImgFailedUrl] = useState<string | null>(null);
 
     const card = obj ? resolveCard(obj, catalog) : directCard ?? null;
     const faceDown = obj?.face_down ?? false;
@@ -92,6 +95,21 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
     const effectiveTier: CardImageTier =
       imageTier ?? (size === 'compact' ? 'small' : 'normal');
     const imgUrl = !faceDown ? faceImageUrl(face, effectiveTier) : null;
+    const showImg = Boolean(imgUrl && imgFailedUrl !== imgUrl);
+    const isImgLoaded = Boolean(imgUrl && imgLoadedUrl === imgUrl);
+
+    useEffect(() => {
+      return () => {
+        if (longPressTimerRef.current !== null) {
+          window.clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+        }
+        const cur = tableStore.getHovered();
+        if (cur && ((obj && cur.obj?.id === obj.id) || (!obj && card && cur.card === card))) {
+          tableStore.setHovered(null);
+        }
+      };
+    }, [obj, card]);
 
     const tapped = obj?.tapped ?? false;
     const flipped = obj?.flipped ?? false;
@@ -146,6 +164,7 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
     if (isAttachedChild) classes.push('attached-child');
 
     const handlePointerEnter = (e: React.PointerEvent) => {
+      if (e.pointerType === 'touch') return;
       if (tableStore.getDrag()) return;
       if (card) {
         const modalEl = (e.currentTarget as HTMLElement | null)?.closest('.modal-box') as HTMLElement | null;
@@ -163,15 +182,49 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
     };
 
     const handlePointerLeave = () => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
       const cur = tableStore.getHovered();
       if (cur && ((obj && cur.obj?.id === obj.id) || (!obj && cur.card === card))) {
         tableStore.setHovered(null);
       }
     };
 
-    const handlePointerDown =
+    const rawPointerDown =
       onPointerDown ??
       (onPointerDownObj && obj ? (e: React.PointerEvent) => onPointerDownObj(e, obj, card) : undefined);
+
+    const handlePointerDown = (e: React.PointerEvent) => {
+      if (e.pointerType === 'touch' && card) {
+        const clientX = e.clientX;
+        const modalEl = (e.currentTarget as HTMLElement | null)?.closest('.modal-box') as HTMLElement | null;
+        const rect = modalEl ? modalEl.getBoundingClientRect() : null;
+        if (longPressTimerRef.current !== null) {
+          window.clearTimeout(longPressTimerRef.current);
+        }
+        longPressTimerRef.current = window.setTimeout(() => {
+          tableStore.setHovered({
+            card,
+            activeFace: activeIdx,
+            obj,
+            anchorX: clientX,
+            modalRect: rect
+              ? { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom }
+              : undefined,
+          });
+        }, 420);
+      }
+      rawPointerDown?.(e);
+    };
+
+    const handlePointerUpOrCancel = () => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+    };
 
     const handleContextMenu =
       onContextMenu ??
@@ -184,6 +237,8 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
         data-arrow-anchor={arrowAnchorId}
         data-object-id={obj?.id}
         onPointerDown={handlePointerDown}
+        onPointerUp={handlePointerUpOrCancel}
+        onPointerCancel={handlePointerUpOrCancel}
         onClick={onClick}
         onDoubleClick={onDoubleClick}
         onContextMenu={handleContextMenu}
@@ -203,36 +258,44 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
               </svg>
               {card && <div className="card-back-hint">{face?.name ?? card.name}</div>}
             </div>
-          ) : imgUrl ? (
-            <img
-              src={imgUrl}
-              alt={face?.name ?? card?.name ?? 'Card'}
-              crossOrigin="anonymous"
-              decoding="async"
-              loading="lazy"
-              draggable={false}
-            />
           ) : (
-            <div className={`card-text-frame ${card?.is_token ? 'token-frame' : ''}`}>
-              <div>
-                <div className="card-text-header">
-                  <span className="card-text-name">{face?.name ?? card?.name ?? 'Card'}</span>
-                  {face?.mana_cost && <span className="card-text-cost">{face.mana_cost}</span>}
+            <>
+              {(!showImg || !isImgLoaded) && (
+                <div className={`card-text-frame ${card?.is_token ? 'token-frame' : ''}`}>
+                  <div>
+                    <div className="card-text-header">
+                      <span className="card-text-name">{face?.name ?? card?.name ?? 'Card'}</span>
+                      {face?.mana_cost && <span className="card-text-cost">{face.mana_cost}</span>}
+                    </div>
+                    <div className="card-text-type">{face?.type_line ?? card?.type_line}</div>
+                    {face?.oracle_text && <div className="card-text-body">{face.oracle_text}</div>}
+                  </div>
+                  {face?.power !== null &&
+                  face?.power !== undefined &&
+                  face?.toughness !== null &&
+                  face?.toughness !== undefined ? (
+                    <div className="card-text-pt">
+                      {face.power}/{face.toughness}
+                    </div>
+                  ) : face?.loyalty ? (
+                    <div className="card-text-pt loyalty">L:{face.loyalty}</div>
+                  ) : null}
                 </div>
-                <div className="card-text-type">{face?.type_line ?? card?.type_line}</div>
-                {face?.oracle_text && <div className="card-text-body">{face.oracle_text}</div>}
-              </div>
-              {face?.power !== null &&
-              face?.power !== undefined &&
-              face?.toughness !== null &&
-              face?.toughness !== undefined ? (
-                <div className="card-text-pt">
-                  {face.power}/{face.toughness}
-                </div>
-              ) : face?.loyalty ? (
-                <div className="card-text-pt loyalty">L:{face.loyalty}</div>
-              ) : null}
-            </div>
+              )}
+              {showImg && imgUrl && (
+                <img
+                  key={imgUrl}
+                  src={imgUrl}
+                  alt={face?.name ?? card?.name ?? 'Card'}
+                  className={isImgLoaded ? 'card-art-img is-loaded' : 'card-art-img'}
+                  crossOrigin="anonymous"
+                  decoding="async"
+                  draggable={false}
+                  onLoad={() => setImgLoadedUrl(imgUrl)}
+                  onError={() => setImgFailedUrl(imgUrl)}
+                />
+              )}
+            </>
           )}
         </div>
 

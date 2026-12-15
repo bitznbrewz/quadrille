@@ -130,6 +130,29 @@ type choice_continuation =
       { stack_id : Ids.Stack_item_id.t
       ; candidates : Action.Target.t list
       }
+  | Opening_keep_or_mull of { seat : Seat.t }
+  | Opening_bottom of
+      { seat : Seat.t
+      ; hand : Ids.Card_instance_id.t list
+      ; count : int
+      }
+
+module Opening = struct
+  type t =
+    { mutable queue : Seat.t list
+    ; mutable to_mull : Seat.t list
+    ; mulls : int Array.t
+    ; kept : bool Array.t
+    ; free_first : bool
+    }
+
+  let bottom_count ~free_first m = if free_first then Int.max 0 (m - 1) else m
+
+  let can_mulligan ~free_first ~hand_len m =
+    let next_bottom = bottom_count ~free_first (m + 1) in
+    next_bottom < hand_len && hand_len > 0
+  ;;
+end
 
 type player_state =
   { deck_name : string
@@ -236,6 +259,7 @@ type t =
   ; mutable pending_prompt : (Seat.t * Action.Prompt_kind.t) option
   ; mutable pending_internal_choices : internal_action list
   ; mutable pending_continuation : choice_continuation option
+  ; mutable opening : Opening.t option
   ; mutable pending_target_choices :
       (Ids.Stack_item_id.t * Seat.t * string * Action.Target.t list) list
   ; mutable attack_rejects_on_prompt : int

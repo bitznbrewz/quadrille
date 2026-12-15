@@ -191,6 +191,16 @@ module Payload : sig
         ; culprit : Seat.t option
         ; reason : string
         }
+    | Mulligan_taken of
+        { seat : Seat.t
+        ; mulligans_taken : int
+        ; free : bool
+        }
+    | Opening_hand_kept of
+        { seat : Seat.t
+        ; hand_size : int
+        ; bottomed : int
+        }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 

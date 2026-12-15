@@ -479,6 +479,73 @@ let create ?name ?initial_ledger ~persona () : Seat_agent.t =
   fst (create_with_ledger_inspector ?name ?initial_ledger ~persona ())
 ;;
 
+let decide_opening_hand
+  (view : View.Seat_view.t)
+  ~mulligans_taken
+  ~bottom_if_keep:_
+  ~can_mulligan
+  ~hand_card_ids
+  stage
+  : Action.t
+  =
+  let oracle_by_id =
+    List.fold
+      view.my_hand
+      ~init:Ids.Card_instance_id.Map.empty
+      ~f:(fun acc (c : View.Hand_card_view.t) ->
+        Map.set acc ~key:c.instance_id ~data:c.oracle)
+  in
+  let indexed =
+    List.mapi hand_card_ids ~f:(fun idx card_id ->
+      idx, card_id, Map.find oracle_by_id card_id)
+  in
+  match stage with
+  | `Keep_or_mull ->
+    let land_count =
+      List.count indexed ~f:(fun (_, _, oracle_opt) ->
+        Option.value_map oracle_opt ~default:false ~f:Card.Oracle_card.is_land)
+    in
+    let has_early_play =
+      List.exists indexed ~f:(fun (_, _, oracle_opt) ->
+        match oracle_opt with
+        | None -> false
+        | Some o -> (not (Card.Oracle_card.is_land o)) && Card.Oracle_card.mana_value o <= 3)
+    in
+    let should_keep =
+      (land_count >= 2 && land_count <= 5 && has_early_play)
+      || mulligans_taken >= 2
+      || not can_mulligan
+    in
+    Action.Choose_option_indices [ (if should_keep then 0 else 1) ]
+  | `Bottom n ->
+    let lands, nonlands =
+      List.partition_map indexed ~f:(fun (idx, card_id, oracle_opt) ->
+        match oracle_opt with
+        | Some o when Card.Oracle_card.is_land o -> First (idx, card_id)
+        | Some o -> Second (idx, card_id, Card.Oracle_card.mana_value o)
+        | None -> Second (idx, card_id, 0))
+    in
+    let sorted_lands =
+      List.sort lands ~compare:(fun (_, a) (_, b) -> Ids.Card_instance_id.compare a b)
+    in
+    let excess_land_count = Int.max 0 (List.length sorted_lands - 3) in
+    let excess_lands = List.take sorted_lands excess_land_count in
+    let kept_lands = List.drop sorted_lands excess_land_count in
+    let sorted_nonlands =
+      List.sort nonlands ~compare:(fun (_, id_a, mv_a) (_, id_b, mv_b) ->
+        match Int.descending mv_a mv_b with
+        | 0 -> Ids.Card_instance_id.compare id_a id_b
+        | cmp -> cmp)
+    in
+    let candidates =
+      List.map excess_lands ~f:fst
+      @ List.map sorted_nonlands ~f:(fun (idx, _, _) -> idx)
+      @ List.map kept_lands ~f:fst
+    in
+    let chosen = List.take candidates (Int.min n (List.length candidates)) in
+    Action.Choose_option_indices chosen
+;;
+
 module For_testing = struct
   let create_with_ledger_inspector = create_with_ledger_inspector
 end

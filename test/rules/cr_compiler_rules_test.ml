@@ -201,6 +201,7 @@ let%expect_test "extra_defs overlay lookup: normalization, front-face, built-in 
       ~max_turns:2
       ~enable_talk:false
       ~decks
+      ()
   in
   Replay_journal.Recorder.set_extra_defs rec_ extra_list;
   let eng =
@@ -3370,4 +3371,259 @@ let%expect_test "M-NEW-5: shock/bolt ETB, Delve/Retrace/Soulbond/targeted Storm,
     {|
     dg_shock=true dg_bolt_mdfc=true dg_delve=true dg_retrace=true dg_soulbond=true dg_tgt_storm=true full_untgt_storm=true dg_exchange=true dg_enters_opp=true rej_donate=true rej_chimes=true rej_urza=true rej_darksteel=true rej_moon=true
     |}]
+;;
+
+let%expect_test "Commander London Mulligan (CR 103.4-103.5c): 4-seat free first + tap-order bottoming, 2-seat strict London, invalid/duplicate rejection, and legacy default" =
+  let has_turn_started eng =
+    List.exists (Cr_engine.events eng) ~f:(fun ev ->
+      match ev.payload with
+      | Turn_started _ -> true
+      | _ -> false)
+  in
+  let expect_opening_prompt eng expected_seat =
+    match Cr_engine.advance eng with
+    | Needs_decision { seat; prompt = Choose_options { min_choices; max_choices; options; _ }; _ } ->
+      assert (Seat.equal seat expected_seat);
+      Cr_engine.Inspect.check_hidden_info_invariant eng;
+      (min_choices, max_choices, options), Option.value_exn (Cr_engine.Inspect.opening_prompt eng seat)
+    | other ->
+      failwithf
+        "Expected opening Choose_options for %s, got %s"
+        (Seat.to_string expected_seat)
+        (Sexp.to_string (Engine_intf.Step_result.sexp_of_t other))
+        ()
+  in
+  (* 1. 4-seat Commander game: free first mulligan, simultaneous round, mulligan #2 -> bottom 1,
+        mulligan #3 -> bottom 2 in exact tap order, Turn_started only after all 4 seats keep *)
+  let eng4 =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 9201)
+      ~seed:1337
+      ~max_turns:5
+      ~enable_talk:false
+      ~opening_mulligans:true
+      ~decks:Sample_decks.default_pod
+      ()
+    |> Result.ok_or_failwith
+  in
+  Cr_engine.set_check_invariants eng4 true;
+  let pre_turn_started = has_turn_started eng4 in
+  (* Round 1: Seat_0 mulligans (free), Seat_1 keeps (7), Seat_2 mulligans (free), Seat_3 keeps (7) *)
+  let (_, _, opts_s0_r1), info_s0_r1 = expect_opening_prompt eng4 Seat_0 in
+  let r1_s0_free =
+    match info_s0_r1 with
+    | Keep_or_mull { mulligans_taken = 0; next_mulligan_free = true; bottom_if_keep = 0; can_mulligan = true; hand_card_ids } ->
+      List.length hand_card_ids = 7 && [%equal: string list] opts_s0_r1 [ "Keep"; "Mulligan" ]
+    | _ -> false
+  in
+  Cr_engine.apply_action eng4 Seat_0 (Choose_option_indices [ 1 ]) |> Result.ok_or_failwith;
+  let _, _ = expect_opening_prompt eng4 Seat_1 in
+  Cr_engine.apply_action eng4 Seat_1 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
+  let _, _ = expect_opening_prompt eng4 Seat_2 in
+  Cr_engine.apply_action eng4 Seat_2 (Choose_option_indices [ 1 ]) |> Result.ok_or_failwith;
+  let _, _ = expect_opening_prompt eng4 Seat_3 in
+  Cr_engine.apply_action eng4 Seat_3 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
+  let mid_turn_started = has_turn_started eng4 in
+  (* Round 2 (CR 103.5 simultaneous redraw in turn order: Seat_0 then Seat_2):
+     Seat_0 takes mulligan #2 (non-free), Seat_2 keeps free mulligan (7 cards, 0 bottomed) *)
+  let _, info_s0_r2 = expect_opening_prompt eng4 Seat_0 in
+  let r2_s0_meta_ok =
+    match info_s0_r2 with
+    | Keep_or_mull { mulligans_taken = 1; next_mulligan_free = false; bottom_if_keep = 0; can_mulligan = true; hand_card_ids } ->
+      List.length hand_card_ids = 7
+    | _ -> false
+  in
+  Cr_engine.apply_action eng4 Seat_0 (Choose_option_indices [ 1 ]) |> Result.ok_or_failwith;
+  let _, info_s2_r2 = expect_opening_prompt eng4 Seat_2 in
+  let r2_s2_free_keep_ok =
+    match info_s2_r2 with
+    | Keep_or_mull { mulligans_taken = 1; next_mulligan_free = false; bottom_if_keep = 0; can_mulligan = true; _ } -> true
+    | _ -> false
+  in
+  Cr_engine.apply_action eng4 Seat_2 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
+  (* Round 3: Seat_0 takes mulligan #3 (so bottom_if_keep becomes 2 on round 4),
+     testing multi-card tap-order preservation + invalid/duplicate bottom rejection *)
+  let _, info_s0_r3 = expect_opening_prompt eng4 Seat_0 in
+  let r3_s0_bottom_1 =
+    match info_s0_r3 with
+    | Keep_or_mull { mulligans_taken = 2; next_mulligan_free = false; bottom_if_keep = 1; can_mulligan = true; _ } -> true
+    | _ -> false
+  in
+  Cr_engine.apply_action eng4 Seat_0 (Choose_option_indices [ 1 ]) |> Result.ok_or_failwith;
+  let _, info_s0_r4 = expect_opening_prompt eng4 Seat_0 in
+  let r4_s0_bottom_2 =
+    match info_s0_r4 with
+    | Keep_or_mull { mulligans_taken = 3; next_mulligan_free = false; bottom_if_keep = 2; can_mulligan = true; _ } -> true
+    | _ -> false
+  in
+  Cr_engine.apply_action eng4 Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
+  let (bot_min, bot_max, _), info_bot = expect_opening_prompt eng4 Seat_0 in
+  let bot_hand_ids =
+    match info_bot with
+    | Bottom { mulligans_taken = 3; bottom_count = 2; hand_card_ids } ->
+      assert (bot_min = 2 && bot_max = 2);
+      hand_card_ids
+    | _ -> failwith "Expected Bottom 2 prompt for Seat_0"
+  in
+  (* Reject invalid out-of-range, wrong-count, and duplicate bottom indices cleanly *)
+  let rej_oob =
+    Cr_engine.apply_action eng4 Seat_0 (Choose_option_indices [ 0; 9 ]) |> Result.is_error
+  in
+  let rej_wrong_len =
+    Cr_engine.apply_action eng4 Seat_0 (Choose_option_indices [ 0 ]) |> Result.is_error
+  in
+  let rej_dup =
+    Cr_engine.apply_action eng4 Seat_0 (Choose_option_indices [ 2; 2 ]) |> Result.is_error
+  in
+  (* Submit tap order [5; 1] (deliberately unsorted) -> tail of library MUST be [id5; id1] *)
+  let id_first_tap = List.nth_exn bot_hand_ids 5 in
+  let id_second_tap = List.nth_exn bot_hand_ids 1 in
+  Cr_engine.apply_action eng4 Seat_0 (Choose_option_indices [ 5; 1 ]) |> Result.ok_or_failwith;
+  let s0_hand_after_keep = Cr_engine.Inspect.hand eng4 Seat_0 in
+  let s0_lib_after_keep = Cr_engine.Inspect.library eng4 Seat_0 in
+  let lib_len = List.length s0_lib_after_keep in
+  let bottom_two = List.drop s0_lib_after_keep (lib_len - 2) in
+  let tap_order_exact =
+    match bottom_two with
+    | [ a; b ] ->
+      Ids.Card_instance_id.equal a.id id_first_tap
+      && Ids.Card_instance_id.equal b.id id_second_tap
+      && Card.Visibility.equal a.visibility Hidden_from_all
+      && Card.Visibility.equal b.visibility Hidden_from_all
+    | _ -> false
+  in
+  (* Advance into Turn 1: Turn_started fires now, mulligan_status clears to [] *)
+  (match Cr_engine.advance eng4 with
+   | Needs_decision { prompt = Priority _; _ } -> ()
+   | other ->
+     failwithf
+       "Expected Turn 1 Priority after all seats kept, got %s"
+       (Sexp.to_string (Engine_intf.Step_result.sexp_of_t other))
+       ());
+  let post_turn_started = has_turn_started eng4 in
+  let status_cleared = List.is_empty (Cr_engine.Inspect.mulligan_status eng4) in
+  let mull_events_ok =
+    let evs =
+      List.filter_map (Cr_engine.events eng4) ~f:(fun ev ->
+        match ev.payload with
+        | Mulligan_taken { seat; mulligans_taken; free } ->
+          Some (sprintf "M(%s,%d,%b)" (Seat.to_string seat) mulligans_taken free)
+        | Opening_hand_kept { seat; hand_size; bottomed } ->
+          Some (sprintf "K(%s,%d,%d)" (Seat.to_string seat) hand_size bottomed)
+        | _ -> None)
+    in
+    String.concat ~sep:" " evs
+  in
+  (* 2. 2-seat game: strict London mulligan (mulligan #1 is NOT free and bottoms 1;
+        mulling 6 times reaches can_mulligan = false with only ["Keep"]) *)
+  let two_decks = List.take Sample_decks.default_pod 2 in
+  let eng2 =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 9202)
+      ~seed:2026
+      ~max_turns:5
+      ~enable_talk:false
+      ~opening_mulligans:true
+      ~decks:two_decks
+      ()
+    |> Result.ok_or_failwith
+  in
+  Cr_engine.set_check_invariants eng2 true;
+  let _, p2_s0_r1 = expect_opening_prompt eng2 Seat_0 in
+  let strict_no_free =
+    match p2_s0_r1 with
+    | Keep_or_mull { mulligans_taken = 0; next_mulligan_free = false; bottom_if_keep = 0; can_mulligan = true; _ } -> true
+    | _ -> false
+  in
+  Cr_engine.apply_action eng2 Seat_0 (Choose_option_indices [ 1 ]) |> Result.ok_or_failwith;
+  let _, _ = expect_opening_prompt eng2 Seat_1 in
+  Cr_engine.apply_action eng2 Seat_1 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
+  let _, p2_s0_r2 = expect_opening_prompt eng2 Seat_0 in
+  let strict_m1_bottoms_1 =
+    match p2_s0_r2 with
+    | Keep_or_mull { mulligans_taken = 1; next_mulligan_free = false; bottom_if_keep = 1; can_mulligan = true; _ } -> true
+    | _ -> false
+  in
+  (* Mulligan 5 more times (total 6) -> can_mulligan must become false, options = ["Keep"] *)
+  for _ = 2 to 6 do
+    Cr_engine.apply_action eng2 Seat_0 (Choose_option_indices [ 1 ]) |> Result.ok_or_failwith;
+    ignore (expect_opening_prompt eng2 Seat_0 : _ * _)
+  done;
+  let (_, _, opts_cap), info_cap = expect_opening_prompt eng2 Seat_0 in
+  let strict_cap_at_6 =
+    [%equal: string list] opts_cap [ "Keep" ]
+    &&
+    match info_cap with
+    | Keep_or_mull { mulligans_taken = 6; bottom_if_keep = 6; can_mulligan = false; _ } -> true
+    | _ -> false
+  in
+  let rej_mull_at_cap =
+    Cr_engine.apply_action eng2 Seat_0 (Choose_option_indices [ 1 ]) |> Result.is_error
+  in
+  (* Keep and bottom 6 cards -> 1 card remaining in hand *)
+  Cr_engine.apply_action eng2 Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
+  ignore (expect_opening_prompt eng2 Seat_0 : _ * _);
+  Cr_engine.apply_action eng2 Seat_0 (Choose_option_indices [ 6; 4; 2; 0; 5; 3 ])
+  |> Result.ok_or_failwith;
+  let s0_2p_kept_1 = List.length (Cr_engine.Inspect.hand eng2 Seat_0) = 1 in
+  (* 3. Legacy default (~opening_mulligans:false vs omitted) is 100% bit-identical *)
+  let eng_default =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 9203)
+      ~seed:777
+      ~max_turns:3
+      ~enable_talk:false
+      ~decks:Sample_decks.default_pod
+      ()
+    |> Result.ok_or_failwith
+  in
+  let eng_explicit_false =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 9203)
+      ~seed:777
+      ~max_turns:3
+      ~enable_talk:false
+      ~opening_mulligans:false
+      ~decks:Sample_decks.default_pod
+      ()
+    |> Result.ok_or_failwith
+  in
+  let legacy_identical =
+    [%equal: Event.t list] (Cr_engine.events eng_default) (Cr_engine.events eng_explicit_false)
+    && has_turn_started eng_default
+    && List.is_empty (Cr_engine.Inspect.mulligan_status eng_default)
+  in
+  printf
+    "4p: pre=%b mid=%b post=%b r1_free=%b r2_meta=%b r2_s2_free=%b r3_b1=%b r4_b2=%b \
+     rej=(%b,%b,%b) hand5=%b tap_exact=%b cleared=%b\n"
+    pre_turn_started
+    mid_turn_started
+    post_turn_started
+    r1_s0_free
+    r2_s0_meta_ok
+    r2_s2_free_keep_ok
+    r3_s0_bottom_1
+    r4_s0_bottom_2
+    rej_oob
+    rej_wrong_len
+    rej_dup
+    (List.length s0_hand_after_keep = 5)
+    tap_order_exact
+    status_cleared;
+  printf "4p_events: %s\n" mull_events_ok;
+  printf
+    "2p: no_free=%b m1_b1=%b cap6=%b rej_cap=%b kept1=%b legacy_identical=%b\n"
+    strict_no_free
+    strict_m1_bottoms_1
+    strict_cap_at_6
+    rej_mull_at_cap
+    s0_2p_kept_1
+    legacy_identical;
+  [%expect
+    {|
+    4p: pre=false mid=false post=true r1_free=true r2_meta=true r2_s2_free=true r3_b1=true r4_b2=true rej=(true,true,true) hand5=true tap_exact=true cleared=true
+    4p_events: M(Seat_0,1,true) K(Seat_1,7,0) M(Seat_2,1,true) K(Seat_3,7,0) M(Seat_0,2,false) K(Seat_2,7,0) M(Seat_0,3,false) K(Seat_0,5,2)
+    2p: no_free=true m1_b1=true cap6=true rej_cap=true kept1=true legacy_identical=true
+    |}]
+;;
 ;;

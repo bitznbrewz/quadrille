@@ -286,7 +286,7 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
               List.exists rs.seats_readiness ~f:(fun r -> r.seat = human_seat && r.deck_valid)
             | None -> false)
         in
-        (* 3. Fill bots and start rules game *)
+        (* 3. Fill bots and start rules game -> enters opening hand mulligan prompt *)
         human.send
           (Protocol.Client_msg.Fill_bots_and_start_rules
              { seq = 4; engine = Protocol.Bot_engine.Heuristic });
@@ -299,7 +299,46 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
               && Option.is_some rs.pending_prompt
             | None -> false)
         in
+        let rs_opening = Option.value_exn human.latest_rules in
+        (match rs_opening.pending_prompt with
+         | Some
+             (Protocol.Rules_prompt.Opening_hand
+                { stage = Decide
+                ; mulligans_taken = 0
+                ; next_mulligan_free = true
+                ; can_mulligan = true
+                ; bottom_count = 0
+                ; hand_card_ids
+                }) ->
+           assert (List.length hand_card_ids = 7);
+           assert (List.length rs_opening.mulligan_status = 4)
+         | other ->
+           failwithf
+             "Expected initial Opening_hand Decide prompt, got %s"
+             (Sexp.to_string ([%sexp_of: Protocol.Rules_prompt.t option] other))
+             ());
+        (* Keep opening hand -> bots auto-resolve opening hands -> Turn 1 Main 1 Priority *)
+        human.send
+          (Protocol.Client_msg.Rules_action
+             { seq = 5
+             ; action = Protocol.Rules_action.Choose_option_indices { indices = [ 0 ] }
+             });
+        let%bind () =
+          wait_until ~label:"post_keep_priority" human ~f:(fun c ->
+            ack_reached c 5
+            &&
+            match c.latest_rules with
+            | Some rs ->
+              Protocol.Rules_game_phase.equal rs.phase Protocol.Rules_game_phase.Active
+              && [%equal: int option] rs.awaiting_seat (Some human_seat)
+              &&
+              (match rs.pending_prompt with
+               | Some (Protocol.Rules_prompt.Priority _) -> true
+               | _ -> false)
+            | None -> false)
+        in
         let rs_start = Option.value_exn human.latest_rules in
+        assert (List.is_empty rs_start.mulligan_status);
         let view_start = Option.value_exn human.latest_view in
         let is_priority_prompt =
           match rs_start.pending_prompt with
@@ -342,7 +381,7 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
         in
         human.send
           (Protocol.Client_msg.Command
-             { seq = 5
+             { seq = 6
              ; command =
                  Quadrille_table.Command.Move_object
                    { object_id = sample_hand_id
@@ -352,22 +391,22 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
              });
         human.send
           (Protocol.Client_msg.Command
-             { seq = 6
+             { seq = 7
              ; command = Quadrille_table.Command.Cast { object_id = sample_hand_id; targets = [] }
              });
         let%bind () =
           wait_until human ~f:(fun c ->
-            List.exists c.errors ~f:(fun (s, _) -> [%equal: int option] s (Some 5))
-            && List.exists c.errors ~f:(fun (s, _) -> [%equal: int option] s (Some 6)))
+            List.exists c.errors ~f:(fun (s, _) -> [%equal: int option] s (Some 6))
+            && List.exists c.errors ~f:(fun (s, _) -> [%equal: int option] s (Some 7)))
         in
         let err5 =
           List.find_map_exn human.errors ~f:(fun (s, m) ->
-            if [%equal: int option] s (Some 5) then Some m else None)
+            if [%equal: int option] s (Some 6) then Some m else None)
         in
         printf "cheat_rejected=%b\n" (String.is_substring err5 ~substring:"Rules-Enforced mode is active");
         human.send
           (Protocol.Client_msg.Command
-             { seq = 7; command = Quadrille_table.Command.Chat { message = "Good luck everyone!" } });
+             { seq = 8; command = Quadrille_table.Command.Chat { message = "Good luck everyone!" } });
         let%bind () =
           wait_until human ~f:(fun c ->
             List.exists c.log ~f:(fun e ->
@@ -413,6 +452,13 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
                     (send_action
                        (Protocol.Rules_action.Choose_option_indices
                           { indices = List.init min_choices ~f:Fn.id }))
+                | Some (Opening_hand { stage; bottom_count; _ }) ->
+                  let indices =
+                    match stage with
+                    | Decide -> [ 0 ]
+                    | Bottom -> List.init bottom_count ~f:Fn.id
+                  in
+                  Some (send_action (Protocol.Rules_action.Choose_option_indices { indices }))
                 | None -> None
               in
               let%bind () =
@@ -554,6 +600,13 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
                   send_action
                     (Protocol.Rules_action.Choose_option_indices
                        { indices = List.init min_choices ~f:Fn.id })
+                | Some (Opening_hand { stage; bottom_count; _ }) ->
+                  let indices =
+                    match stage with
+                    | Decide -> [ 0 ]
+                    | Bottom -> List.init bottom_count ~f:Fn.id
+                  in
+                  send_action (Protocol.Rules_action.Choose_option_indices { indices })
                 | Some (Priority _) | None ->
                   send_action
                     (Protocol.Rules_action.Pass
@@ -603,6 +656,13 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
                     (send_action
                        (Protocol.Rules_action.Choose_option_indices
                           { indices = List.init min_choices ~f:Fn.id }))
+                | Some (Opening_hand { stage; bottom_count; _ }) ->
+                  let indices =
+                    match stage with
+                    | Decide -> [ 0 ]
+                    | Bottom -> List.init bottom_count ~f:Fn.id
+                  in
+                  Some (send_action (Protocol.Rules_action.Choose_option_indices { indices }))
                 | None -> None
               in
               let%bind () =
@@ -952,7 +1012,7 @@ let%expect_test "Rules-Enforced hidden-info catalog firewall and lobby Import_de
   [%expect
     {|
     bad_import_valid=false bad_import_has_err=true
-    human_hand_size=8 spec_catalog_leaked=0 spec_catalog_count=4
+    human_hand_size=7 spec_catalog_leaked=0 spec_catalog_count=4
     |}]
 ;;
 
@@ -1742,6 +1802,13 @@ let%expect_test "Rules_session export_replay_journal: multi-turn human + bot gam
         | Some (Choose_options { min_choices; _ }) ->
           Protocol.Rules_action.Choose_option_indices
             { indices = List.init min_choices ~f:Fn.id }
+        | Some (Opening_hand { stage; bottom_count; _ }) ->
+          let indices =
+            match stage with
+            | Decide -> [ 0 ]
+            | Bottom -> List.init bottom_count ~f:Fn.id
+          in
+          Protocol.Rules_action.Choose_option_indices { indices }
         | None -> Protocol.Rules_action.Pass { standing_yield = None }
       in
       Rules_session.apply_human_action session ~seat:0 action |> Result.ok_or_failwith
@@ -1859,6 +1926,13 @@ let%expect_test "Rules_session H1: between-prompt and out-of-turn rejected human
       | Ok () -> false
     in
     let%bind () = Rules_session.advance_until_human_or_done session in
+    (* Keep opening hand so bots finish mulligans and we enter Turn 1 Main 1 Priority *)
+    Rules_session.apply_human_action
+      session
+      ~seat:0
+      (Protocol.Rules_action.Choose_option_indices { indices = [ 0 ] })
+    |> Result.ok_or_failwith;
+    let%bind () = Rules_session.advance_until_human_or_done session in
     (* Pause bots 1..3 so advancing stops with a bot seat holding the prompt *)
     List.iter [ 1; 2; 3 ] ~f:(fun b ->
       Rules_session.pause_bot session b |> Result.ok_or_failwith);
@@ -1893,6 +1967,13 @@ let%expect_test "Rules_session H1: between-prompt and out-of-turn rejected human
           | Some (Protocol.Rules_prompt.Choose_options { min_choices; _ }) ->
             Protocol.Rules_action.Choose_option_indices
               { indices = List.init min_choices ~f:Fn.id }
+          | Some (Opening_hand { stage; bottom_count; _ }) ->
+            let indices =
+              match stage with
+              | Decide -> [ 0 ]
+              | Bottom -> List.init bottom_count ~f:Fn.id
+            in
+            Protocol.Rules_action.Choose_option_indices { indices }
           | Some (Declare_attackers _) ->
             Protocol.Rules_action.Declare_attackers { assignments = [] }
           | Some (Declare_blockers _) ->
@@ -1939,5 +2020,191 @@ let%expect_test "Rules_session H1: between-prompt and out-of-turn rejected human
   [%expect
     {|
     pre_advance_blocked=true pipelined_blocked=true bot_holds_prompt=true out_of_turn_rejected=true replay_ok=true
+    |}]
+;;
+
+let%expect_test "Rules_session London Mulligan: free #1, mulligan #2 + bottom 1, instant bot opening decisions, and replay verification" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let prepared_of_pod (deck : Quadrille_rules.Deck.t) : Rules_deck.prepared_deck =
+      { deck
+      ; card_art = String.Map.empty
+      ; commander_name = deck.commander.name
+      ; deck_name = deck.name
+      }
+    in
+    let personas =
+      [| Protocol.Bot_persona.Politician
+       ; Protocol.Bot_persona.Archenemy
+       ; Protocol.Bot_persona.Timmy
+       ; Protocol.Bot_persona.Control
+      |]
+    in
+    let seats =
+      List.mapi Quadrille_rules.Sample_decks.default_pod ~f:(fun idx (_ps, deck) ->
+        let bot =
+          if idx = 0
+          then None
+          else
+            Some
+              { Rules_session.Bot_spec.persona = personas.(idx)
+              ; engine = Protocol.Bot_engine.Heuristic
+              ; sparky_config = Bot_seat.Sparky_config.default ()
+              }
+        in
+        { Rules_session.Seat_setup.seat = idx
+        ; name = if idx = 0 then "Alice" else sprintf "Bot_%d" idx
+        ; deck = prepared_of_pod deck
+        ; bot
+        })
+    in
+    (* Deliberately use a non-zero bot_think_delay to verify bots skip think delay during opening mulligans! *)
+    let%bind session =
+      Rules_session.create
+        ~room_code:"mulligan-vtt-test"
+        ~seed:7777
+        ~max_turns:10
+        ~bot_think_delay:(Time_ns.Span.of_sec 5.0)
+        ~seats
+        ~on_update:(fun ~new_logs:_ -> ())
+        ~on_bots_changed:(fun () -> ())
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let get_state () =
+      Rules_session.project_rules_state ~viewer:(Viewer.Seat 0) ~seats_readiness:[] session
+    in
+    let get_hand_ids () =
+      let catalog = View.Card_catalog.create () in
+      let view, _ =
+        Rules_session.project_view_interned ~catalog ~viewer:(Viewer.Seat 0) session
+      in
+      let p0 = List.find_exn view.players ~f:(fun p -> p.seat = 0) in
+      List.map p0.hand ~f:(fun o -> o.id)
+    in
+    let%bind () = Rules_session.advance_until_human_or_done session in
+    let rs1 = get_state () in
+    let r1_ok =
+      match rs1.pending_prompt with
+      | Some
+          (Opening_hand
+             { stage = Decide
+             ; mulligans_taken = 0
+             ; next_mulligan_free = true
+             ; can_mulligan = true
+             ; bottom_count = 0
+             ; hand_card_ids
+             }) -> [%equal: int list] hand_card_ids (get_hand_ids ()) && List.length hand_card_ids = 7
+      | _ -> false
+    in
+    (* Take free mulligan #1 *)
+    Rules_session.apply_human_action
+      session
+      ~seat:0
+      (Choose_option_indices { indices = [ 1 ] })
+    |> Result.ok_or_failwith;
+    let%bind () = Rules_session.advance_until_human_or_done session in
+    let rs2 = get_state () in
+    let r2_ok =
+      match rs2.pending_prompt with
+      | Some
+          (Opening_hand
+             { stage = Decide
+             ; mulligans_taken = 1
+             ; next_mulligan_free = false
+             ; can_mulligan = true
+             ; bottom_count = 0
+             ; hand_card_ids
+             }) -> List.length hand_card_ids = 7
+      | _ -> false
+    in
+    (* Take mulligan #2 (non-free) *)
+    Rules_session.apply_human_action
+      session
+      ~seat:0
+      (Choose_option_indices { indices = [ 1 ] })
+    |> Result.ok_or_failwith;
+    let%bind () = Rules_session.advance_until_human_or_done session in
+    let rs3 = get_state () in
+    let r3_ok =
+      match rs3.pending_prompt with
+      | Some
+          (Opening_hand
+             { stage = Decide
+             ; mulligans_taken = 2
+             ; next_mulligan_free = false
+             ; can_mulligan = true
+             ; bottom_count = 1
+             ; hand_card_ids
+             }) -> List.length hand_card_ids = 7
+      | _ -> false
+    in
+    (* Keep -> Bottom stage with bottom_count = 1 *)
+    Rules_session.apply_human_action
+      session
+      ~seat:0
+      (Choose_option_indices { indices = [ 0 ] })
+    |> Result.ok_or_failwith;
+    let%bind () = Rules_session.advance_until_human_or_done session in
+    let rs4 = get_state () in
+    let r4_ok =
+      match rs4.pending_prompt with
+      | Some
+          (Opening_hand
+             { stage = Bottom
+             ; mulligans_taken = 2
+             ; next_mulligan_free = false
+             ; can_mulligan = false
+             ; bottom_count = 1
+             ; hand_card_ids
+             }) -> [%equal: int list] hand_card_ids (get_hand_ids ()) && List.length hand_card_ids = 7
+      | _ -> false
+    in
+    (* Bottom index 3 -> advances to Turn 1 Main 1 Priority (6 kept + 1 Turn 1 draw = 7 cards in 4p) *)
+    Rules_session.apply_human_action
+      session
+      ~seat:0
+      (Choose_option_indices { indices = [ 3 ] })
+    |> Result.ok_or_failwith;
+    let%bind () = Rules_session.advance_until_human_or_done session in
+    let rs5 = get_state () in
+    let in_priority =
+      match rs5.pending_prompt with
+      | Some (Priority _) -> List.is_empty rs5.mulligan_status
+      | _ -> false
+    in
+    let hand_after_t1_draw = List.length (get_hand_ids ()) in
+    let logs = Rules_session.full_log_for_viewer session Viewer.Spectator in
+    let has_free_log =
+      List.exists logs ~f:(fun l -> String.equal l.text "Alice takes a free mulligan.")
+    in
+    let has_m2_log =
+      List.exists logs ~f:(fun l -> String.equal l.text "Alice mulligans (mulligan #2).")
+    in
+    let has_kept6_log =
+      List.exists logs ~f:(fun l -> String.equal l.text "Alice keeps 6 cards (bottomed 1).")
+    in
+    let journal = Rules_session.export_replay_journal session in
+    let replay_ok =
+      Rules_session.verify_replay_journal ~check_invariants:true journal |> Result.is_ok
+    in
+    Rules_session.close session;
+    printf
+      "r1=%b r2=%b r3=%b r4=%b priority=%b t1_hand=%d logs=(%b,%b,%b) replay_ok=%b\n"
+      r1_ok
+      r2_ok
+      r3_ok
+      r4_ok
+      in_priority
+      hand_after_t1_draw
+      has_free_log
+      has_m2_log
+      has_kept6_log
+      replay_ok;
+    return ());
+  [%expect
+    {|
+    r1=true r2=true r3=true r4=true priority=true t1_hand=7 logs=(true,true,true) replay_ok=true
     |}]
 ;;

@@ -130,6 +130,22 @@ module Rules_legal_choice : sig
   val of_protocol : index:int -> Quadrille_protocol.Action.Legal_choice.t -> t
 end
 
+module Opening_hand_stage : sig
+  type t =
+    | Decide
+    | Bottom
+  [@@deriving sexp, compare, equal, enumerate, yojson]
+end
+
+module Mulligan_seat_status : sig
+  type t =
+    { seat : Seat.t
+    ; mulligans_taken : int
+    ; kept : bool
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
 module Rules_prompt : sig
   type t =
     | Priority of { choices : Rules_legal_choice.t list }
@@ -146,6 +162,14 @@ module Rules_prompt : sig
         ; min_choices : int
         ; max_choices : int
         ; options : string list
+        }
+    | Opening_hand of
+        { stage : Opening_hand_stage.t
+        ; mulligans_taken : int
+        ; next_mulligan_free : bool
+        ; can_mulligan : bool
+        ; bottom_count : int
+        ; hand_card_ids : int list
         }
   [@@deriving sexp, compare, equal, yojson]
 
@@ -281,6 +305,7 @@ module Rules_state_view : sig
     ; players_meta : Rules_player_meta.t list
     ; combat : Rules_combat_state.t
     ; auto_passes_compressed : int
+    ; mulligan_status : Mulligan_seat_status.t list
     }
   [@@deriving sexp, compare, equal, yojson]
 end

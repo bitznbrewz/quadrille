@@ -119,11 +119,17 @@ let table_event_tag : Types.Table_event.t -> string = function
   | Chat_posted _ -> "Chat_posted"
 ;;
 
+let opening_hand_stage_tag : Protocol.Opening_hand_stage.t -> string = function
+  | Decide -> "Decide"
+  | Bottom -> "Bottom"
+;;
+
 let rules_prompt_tag : Protocol.Rules_prompt.t -> string = function
   | Priority _ -> "Priority"
   | Declare_attackers _ -> "Declare_attackers"
   | Declare_blockers _ -> "Declare_blockers"
   | Choose_options _ -> "Choose_options"
+  | Opening_hand _ -> "Opening_hand"
 ;;
 
 let rules_action_tag : Protocol.Rules_action.t -> string = function
@@ -884,6 +890,22 @@ let rules_prompt_fixtures : Protocol.Rules_prompt.t list =
           ; "Destroy all creatures with MV >= 4"
           ]
       }
+  ; Opening_hand
+      { stage = Protocol.Opening_hand_stage.Decide
+      ; mulligans_taken = 0
+      ; next_mulligan_free = true
+      ; can_mulligan = true
+      ; bottom_count = 0
+      ; hand_card_ids = [ 11; 12; 13; 14; 15; 16; 17 ]
+      }
+  ; Opening_hand
+      { stage = Protocol.Opening_hand_stage.Bottom
+      ; mulligans_taken = 2
+      ; next_mulligan_free = false
+      ; can_mulligan = false
+      ; bottom_count = 1
+      ; hand_card_ids = [ 11; 12; 13; 14; 15; 16; 17 ]
+      }
   ]
 ;;
 
@@ -1014,6 +1036,10 @@ let sample_rules_state_active : Protocol.Rules_state_view.t =
       ; blockers = [ { blocker = 31; attacker = 21 } ]
       }
   ; auto_passes_compressed = 7
+  ; mulligan_status =
+      [ { seat = 0; mulligans_taken = 0; kept = false }
+      ; { seat = 1; mulligans_taken = 1; kept = true }
+      ]
   }
 ;;
 
@@ -1028,6 +1054,7 @@ let sample_rules_state_finished : Protocol.Rules_state_view.t =
   ; pending_prompt = None
   ; my_standing_yield = None
   ; my_hold_priority = false
+  ; mulligan_status = []
   }
 ;;
 
@@ -1345,9 +1372,19 @@ let verify_self_consistency () =
     table_event_fixtures;
   assert_unique_tag_count
     ~label:"Rules_prompt"
-    ~expected:4
+    ~expected:5
     ~tag_of:rules_prompt_tag
     rules_prompt_fixtures;
+  let emitted_opening_stages =
+    List.filter_map rules_prompt_fixtures ~f:(function
+      | Opening_hand { stage; _ } -> Some stage
+      | Priority _ | Declare_attackers _ | Declare_blockers _ | Choose_options _ -> None)
+  in
+  assert_unique_tag_count
+    ~label:"Opening_hand_stage"
+    ~expected:(List.length Protocol.Opening_hand_stage.all)
+    ~tag_of:opening_hand_stage_tag
+    emitted_opening_stages;
   assert_unique_tag_count
     ~label:"Rules_action"
     ~expected:5

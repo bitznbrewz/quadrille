@@ -154,7 +154,7 @@ export function triggerVfxChaosBurst(count = 4): void {
 interface VfxCanvasProps {
   arrows: Arrow[];
   version: number;
-  focusKey?: number | null;
+  focusKey?: number | string | null;
 }
 
 /**
