@@ -21,6 +21,9 @@ let max_request_body_bytes = 512 * 1024
 type t =
   { store_dir : string
   ; catalog : Catalog.t Lazy_deferred.t
+  ; catalog_snapshot : (unit -> Catalog.t) option
+  ; extra_defs_snapshot :
+      (unit -> Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t) option
   ; presets : Bot_decks.Preset.t list
   ; sparky_config : Bot_seat.Sparky_config.t
   ; allow_spark_host_override : bool
@@ -46,6 +49,8 @@ let load_catalog catalog_path =
 let create
       ~data_dir
       ?catalog_path
+      ?catalog_snapshot
+      ?extra_defs_snapshot
       ?(presets = [])
       ?(sparky_config = Bot_seat.Sparky_config.default ())
       ?(allow_spark_host_override = false)
@@ -54,12 +59,32 @@ let create
   =
   { store_dir = Filename.concat data_dir "refine"
   ; catalog = Lazy_deferred.create (fun () -> In_thread.run (fun () -> load_catalog catalog_path))
+  ; catalog_snapshot
+  ; extra_defs_snapshot
   ; presets
   ; sparky_config
   ; allow_spark_host_override
   ; allowed_origins
   ; in_flight = String.Hash_set.create ()
   }
+;;
+
+(* Always return a fresh [Catalog.copy] taken on the Async thread before handing
+   off to [In_thread.run], so worker threads can never race with [Catalog.add]. *)
+let get_catalog_snapshot t : Catalog.t Deferred.t =
+  match t.catalog_snapshot with
+  | Some f -> return (Catalog.copy (f ()))
+  | None ->
+    let%map c = Lazy_deferred.force_exn t.catalog in
+    Catalog.copy c
+;;
+
+(* Capture the immutable [String.Map.t] snapshot on the Async thread before handing
+   off to [In_thread.run] or [Evaluator]. *)
+let get_extra_defs_snapshot t : Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t =
+  match t.extra_defs_snapshot with
+  | Some f -> f ()
+  | None -> String.Map.empty
 ;;
 
 let store_dir t = t.store_dir
@@ -459,7 +484,8 @@ let handle_create_session t body =
     | Error e -> respond_error ~status:`Bad_request e
     | Ok (target_bracket, engine, decklist, locked_cards, explicit_id) ->
       let run_create () =
-        let%bind catalog = Lazy_deferred.force_exn t.catalog in
+        let%bind catalog = get_catalog_snapshot t in
+        let extra_defs = get_extra_defs_snapshot t in
         let%bind res =
           In_thread.run (fun () ->
             match
@@ -474,7 +500,9 @@ let handle_create_session t body =
             with
             | Error e -> Error e
             | Ok sess ->
-              let s0 = Refine.Evaluator.run_stage_0 ~catalog ~target_bracket decklist in
+              let s0 =
+                Refine.Evaluator.run_stage_0 ~catalog ~target_bracket ~extra_defs decklist
+              in
               Refine.Session_store.update_current_revision
                 ~store_dir:t.store_dir
                 sess
@@ -604,7 +632,8 @@ let handle_run_stage t ~id body =
              (match Refine.Session_store.current_decklist session with
               | Error e -> respond_error ~status:`Bad_request e
               | Ok dl ->
-                let%bind catalog = Lazy_deferred.force_exn t.catalog in
+                let%bind catalog = get_catalog_snapshot t in
+                let extra_defs = get_extra_defs_snapshot t in
                 let%bind updated_res =
                   match stage_raw with
                   | "0" | "stage_0" | "static" ->
@@ -613,6 +642,7 @@ let handle_run_stage t ~id body =
                         Refine.Evaluator.run_stage_0
                           ~catalog
                           ~target_bracket:session.target_bracket
+                          ~extra_defs
                           dl
                       in
                       Refine.Session_store.update_current_revision
@@ -651,6 +681,7 @@ let handle_run_stage t ~id body =
                          ~catalog
                          ~target_bracket:session.target_bracket
                          ~engine:session.engine
+                         ~extra_defs
                          ?benchmark_pod_path:session.benchmark_pod_path
                          ~num_games
                          ~max_turns
@@ -674,6 +705,7 @@ let handle_run_stage t ~id body =
                          ~catalog
                          ~target_bracket:session.target_bracket
                          ~engine:session.engine
+                         ~extra_defs
                          ?spark_host
                          ~spark_port
                          ~model
@@ -745,7 +777,7 @@ let handle_propose t ~id body =
               | Error e -> respond_error ~status:`Bad_request e
               | Ok dl ->
                 let rev = Refine.Types.Session.current_revision session in
-                let%bind catalog = Lazy_deferred.force_exn t.catalog in
+                let%bind catalog = get_catalog_snapshot t in
                 let%bind prog_props =
                   In_thread.run (fun () ->
                     Refine.Proposer.propose_programmatic
@@ -858,7 +890,7 @@ let handle_add_proposal t ~id body =
         with
         | Error e -> respond_error ~status:`Not_found e
         | Ok session ->
-          let%bind catalog = Lazy_deferred.force_exn t.catalog in
+          let%bind catalog = get_catalog_snapshot t in
           let rev = Refine.Types.Session.current_revision session in
           let existing_ids =
             List.map rev.proposals ~f:(fun p -> p.id) |> String.Set.of_list
@@ -925,7 +957,8 @@ let handle_apply t ~id body =
         with
         | Error e -> respond_error ~status:`Not_found e
         | Ok session ->
-          let%bind catalog = Lazy_deferred.force_exn t.catalog in
+          let%bind catalog = get_catalog_snapshot t in
+          let extra_defs = get_extra_defs_snapshot t in
           let%bind res =
             In_thread.run (fun () ->
               match
@@ -946,6 +979,7 @@ let handle_apply t ~id body =
                      Refine.Evaluator.run_stage_0
                        ~catalog
                        ~target_bracket:next_session.target_bracket
+                       ~extra_defs
                        dl
                    in
                    Refine.Session_store.update_current_revision

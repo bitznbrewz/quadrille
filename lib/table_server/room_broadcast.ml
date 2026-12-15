@@ -30,7 +30,93 @@ let send_local_bounded (writer : Local_update.t Pipe.Writer.t) (update : Local_u
     true)
 ;;
 
-let compute_seats_readiness (room : room) : Protocol.Rules_seat_readiness.t list =
+let seat_deck_cards (room : room) (seat : Seat.t)
+  : (Card_ref.t list * Card_ref.t list) option
+  =
+  let from_last =
+    if seat >= 0 && seat < Array.length room.last_imported_decks
+    then room.last_imported_decks.(seat)
+    else None
+  in
+  match from_last with
+  | Some _ as hit -> hit
+  | None ->
+    if seat >= 0 && seat < Array.length room.rules_lobby_decks
+    then
+      Option.map room.rules_lobby_decks.(seat) ~f:(fun prepared ->
+        let cmdr =
+          Rules_deck.lookup_card_ref ~art_by_name:prepared.card_art prepared.deck.commander
+        in
+        let main =
+          List.map
+            prepared.deck.mainboard
+            ~f:(Rules_deck.lookup_card_ref ~art_by_name:prepared.card_art)
+        in
+        [ cmdr ], main)
+    else None
+;;
+
+let compute_deck_coverage (t : manager_state) (cards : Card_ref.t list)
+  : Protocol.Deck_coverage_summary.t
+  =
+  let module Dsl = Quadrille_rules.Cr_card_dsl in
+  let seen = String.Hash_set.create () in
+  let unique_cards =
+    List.filter cards ~f:(fun c ->
+      let key = Dsl.normalize_name c.name in
+      if String.is_empty key || Hash_set.mem seen key
+      then false
+      else (
+        Hash_set.add seen key;
+        true))
+  in
+  let catalog_covered = ref 0 in
+  let missing_catalog = Queue.create () in
+  let rules_full = ref 0 in
+  let rules_partial = ref 0 in
+  let rules_fallback = ref 0 in
+  let rules_runtime_compiled = ref 0 in
+  let missing_rules = Queue.create () in
+  let partial_rules = Queue.create () in
+  List.iter unique_cards ~f:(fun c ->
+    if Quadrille_core.Catalog.mem t.bracket_catalog c.name
+    then incr catalog_covered
+    else Queue.enqueue missing_catalog c.name;
+    let oracle = Rules_deck.card_ref_to_enriched_oracle c in
+    let def =
+      match Dsl.lookup_by_name ~extra_defs:t.cr_dsl_overlay c.name with
+      | Some d -> d
+      | None -> Dsl.lookup ~extra_defs:t.cr_dsl_overlay oracle
+    in
+    let from_overlay =
+      (not (Dsl.has_builtin c.name))
+      && Dsl.has_compiled ~extra_defs:t.cr_dsl_overlay c.name
+    in
+    if from_overlay then incr rules_runtime_compiled;
+    match def.coverage with
+    | Full -> incr rules_full
+    | Partial reason ->
+      incr rules_partial;
+      Queue.enqueue partial_rules (c.name, reason)
+    | Fallback ->
+      incr rules_fallback;
+      Queue.enqueue missing_rules c.name);
+  { Protocol.Deck_coverage_summary.total_unique = List.length unique_cards
+  ; catalog_covered = !catalog_covered
+  ; missing_catalog_cards = Queue.to_list missing_catalog
+  ; rules_full = !rules_full
+  ; rules_partial = !rules_partial
+  ; rules_fallback = !rules_fallback
+  ; rules_runtime_compiled = !rules_runtime_compiled
+  ; missing_rules_cards = Queue.to_list missing_rules
+  ; partial_rules_cards = Queue.to_list partial_rules
+  ; sparky_configured = Card_compiler.sparky_configured t.card_compiler
+  }
+;;
+
+let compute_seats_readiness (t : manager_state) (room : room)
+  : Protocol.Rules_seat_readiness.t list
+  =
   let state = History.state room.history in
   List.filter_map state.players ~f:(fun p ->
     if p.seat < 0 || p.seat >= 4
@@ -56,6 +142,10 @@ let compute_seats_readiness (room : room) : Protocol.Rules_seat_readiness.t list
           Some prepared.deck_name, Some prepared.commander_name, true, None
         | None -> None, None, false, room.rules_lobby_deck_errors.(p.seat)
       in
+      let coverage =
+        Option.map (seat_deck_cards room p.seat) ~f:(fun (commanders, mainboard) ->
+          compute_deck_coverage t (commanders @ mainboard))
+      in
       Some
         { Protocol.Rules_seat_readiness.seat = p.seat
         ; name = p.name
@@ -64,13 +154,14 @@ let compute_seats_readiness (room : room) : Protocol.Rules_seat_readiness.t list
         ; commander_name
         ; deck_valid
         ; deck_error
+        ; coverage
         }))
 ;;
 
-let project_room_rules_state (room : room) ~(viewer : Viewer.t)
+let project_room_rules_state (t : manager_state) (room : room) ~(viewer : Viewer.t)
   : Protocol.Rules_state_view.t
   =
-  let seats_readiness = compute_seats_readiness room in
+  let seats_readiness = compute_seats_readiness t room in
   match room.rules_session with
   | Some sess -> Rules_session.project_rules_state ~viewer ~seats_readiness sess
   | None ->
@@ -92,27 +183,31 @@ let project_room_rules_state (room : room) ~(viewer : Viewer.t)
        }
      | Protocol.Rules_mode.Rules_enforced ->
        let can_start, start_blocker =
-         let seated = List.length seats_readiness in
-         if seated < 2
-         then false, Some (sprintf "Need at least 2 seated players (%d/2 minimum)" seated)
-         else if seated > 4
-         then
-           ( false
-           , Some
-               (sprintf
-                  "Rules-Enforced Commander supports 2-4 players (%d seated)"
-                  seated) )
+         if room.compiling_cards
+         then false, Some "Card compilation in progress…"
          else (
-           match List.find seats_readiness ~f:(fun r -> not r.deck_valid) with
-           | None -> true, None
-           | Some r ->
-             let reason =
-               match r.deck_error with
-               | Some err -> sprintf "Seat %d deck error: %s" (r.seat + 1) err
-               | None ->
-                 sprintf "Waiting for %s (Seat %d) to load a deck" r.name (r.seat + 1)
-             in
-             false, Some reason)
+           let seated = List.length seats_readiness in
+           if seated < 2
+           then
+             false, Some (sprintf "Need at least 2 seated players (%d/2 minimum)" seated)
+           else if seated > 4
+           then
+             ( false
+             , Some
+                 (sprintf
+                    "Rules-Enforced Commander supports 2-4 players (%d seated)"
+                    seated) )
+           else (
+             match List.find seats_readiness ~f:(fun r -> not r.deck_valid) with
+             | None -> true, None
+             | Some r ->
+               let reason =
+                 match r.deck_error with
+                 | Some err -> sprintf "Seat %d deck error: %s" (r.seat + 1) err
+                 | None ->
+                   sprintf "Waiting for %s (Seat %d) to load a deck" r.name (r.seat + 1)
+               in
+               false, Some reason))
        in
        { mode = Protocol.Rules_mode.Rules_enforced
        ; phase = Protocol.Rules_game_phase.Lobby
@@ -130,15 +225,20 @@ let project_room_rules_state (room : room) ~(viewer : Viewer.t)
        })
 ;;
 
-let send_rules_state_to_client (room : room) (client : client_conn) : bool =
-  let state_view = project_room_rules_state room ~viewer:client.viewer in
+let send_rules_state_to_client
+  (t : manager_state)
+  (room : room)
+  (client : client_conn)
+  : bool
+  =
+  let state_view = project_room_rules_state t room ~viewer:client.viewer in
   send_msg_bounded client.writer (Protocol.Server_msg.Rules_state state_view)
 ;;
 
-let broadcast_rules_state (room : room) =
+let broadcast_rules_state (t : manager_state) (room : room) =
   let dead_ws = ref [] in
   Hashtbl.iter room.clients ~f:(fun client ->
-    if not (send_rules_state_to_client room client) then dead_ws := client.id :: !dead_ws);
+    if not (send_rules_state_to_client t room client) then dead_ws := client.id :: !dead_ws);
   List.iter !dead_ws ~f:(Hashtbl.remove room.clients);
   if not (List.is_empty !dead_ws) then maybe_pause_abandoned_bots room
 ;;

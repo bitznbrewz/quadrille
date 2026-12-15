@@ -439,6 +439,7 @@ export interface RulesSeatReadiness {
   commander_name: string | null;
   deck_valid: boolean;
   deck_error: string | null;
+  coverage?: DeckCoverageSummary | null;
 }
 
 export interface RulesPlayerMeta {
@@ -513,6 +514,15 @@ export type ClientMsg =
   | ['Set_rules_standing_yield', { seq: number; standing_yield?: RulesStandingYield | null }]
   | ['Set_rules_hold_priority', { seq: number; hold_priority: boolean }]
   | ['Set_max_seats', { seq: number; max_seats: number }]
+  | [
+      'Compile_missing_cards',
+      {
+        seq: number;
+        compile_catalog: boolean;
+        compile_rules: boolean;
+        target_seat?: Seat | null;
+      },
+    ]
   | ['Ping', { ts: number }];
 
 export interface ServerViewPayload {
@@ -535,12 +545,93 @@ export interface DeckBracketSummary {
   expected_turns: string;
   power_score: number;
   game_changers: string[];
+  permanent_fast_mana_game_changers?: string[];
   mass_land_denial: string[];
   extra_turns: string[];
   extra_turn_chaining: boolean;
   two_card_combos: string[];
   downgrade_suggestions: string[];
   summary: string;
+}
+
+export interface DeckCoverageSummary {
+  total_unique: number;
+  catalog_covered: number;
+  missing_catalog_cards: string[];
+  rules_full: number;
+  rules_partial: number;
+  rules_fallback: number;
+  rules_runtime_compiled: number;
+  missing_rules_cards: string[];
+  partial_rules_cards: [string, string][];
+  sparky_configured: boolean;
+}
+
+export type CompiledRulesStatus =
+  | ['Builtin']
+  | ['Full']
+  | ['Partial']
+  | ['Failed']
+  | ['Skipped'];
+
+export type CompileStage =
+  | ['Queued']
+  | ['Fetching_rulings']
+  | ['Compiling']
+  | ['Validating']
+  | ['Persisting']
+  | ['Complete'];
+
+export function formatCompiledRulesStatus(status: CompiledRulesStatus): string {
+  switch (status[0]) {
+    case 'Builtin':
+      return 'Built-in';
+    case 'Full':
+      return 'Full';
+    case 'Partial':
+      return 'Partial';
+    case 'Failed':
+      return 'Failed';
+    case 'Skipped':
+      return 'Skipped';
+    default: {
+      const _exhaustive: never = status[0];
+      return String(_exhaustive);
+    }
+  }
+}
+
+export function formatCompileStage(stage: CompileStage | null): string {
+  if (!stage) return 'Forging';
+  switch (stage[0]) {
+    case 'Queued':
+      return 'Warming anvil';
+    case 'Fetching_rulings':
+      return 'Fetching rulings';
+    case 'Compiling':
+      return 'Forging';
+    case 'Validating':
+      return 'Validating';
+    case 'Persisting':
+      return 'Saving';
+    case 'Complete':
+      return 'Complete';
+    default: {
+      const _exhaustive: never = stage[0];
+      return String(_exhaustive);
+    }
+  }
+}
+
+export interface CompiledCardReport {
+  card_name: string;
+  catalog_added: boolean;
+  catalog_roles: string[];
+  rules_status: CompiledRulesStatus;
+  rules_omissions?: string | null;
+  summary: string;
+  sexp_preview?: string | null;
+  warnings: string[];
 }
 
 export type ServerMsg =
@@ -558,7 +649,39 @@ export type ServerMsg =
       },
     ]
   | ['Rules_state', RulesStateView]
-  | ['Import_result', { seq: number; imported_cards: number; warnings: string[]; bracket?: DeckBracketSummary | null }]
+  | [
+      'Import_result',
+      {
+        seq: number;
+        imported_cards: number;
+        warnings: string[];
+        bracket?: DeckBracketSummary | null;
+        coverage?: DeckCoverageSummary | null;
+      },
+    ]
+  | [
+      'Compile_missing_progress',
+      {
+        seq: number;
+        completed: number;
+        total: number;
+        current_card: string | null;
+        stage: CompileStage;
+      },
+    ]
+  | [
+      'Compile_missing_result',
+      {
+        seq: number;
+        catalog_added: number;
+        rules_compiled: number;
+        rules_failed: number;
+        results: CompiledCardReport[];
+        updated_bracket?: DeckBracketSummary | null;
+        updated_coverage?: DeckCoverageSummary | null;
+        warnings: string[];
+      },
+    ]
   | ['Error', { seq: number | null; message: string }]
   | ['Pong', { ts: number }];
 

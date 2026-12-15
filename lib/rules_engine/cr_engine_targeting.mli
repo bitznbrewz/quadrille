@@ -26,6 +26,14 @@ val solve_spell_payment
   -> leave_open:Card.Color.t list
   -> Cr_mana.Payment_plan.t option
 
+val solve_ability_activation_payment
+  :  t
+  -> seat:Seat.t
+  -> obj:Cr_object.t
+  -> ab:Cr_card_dsl.Activated_ability_def.t
+  -> x:int
+  -> (Cr_mana.Payment_plan.t * Ids.Card_instance_id.t list) option
+
 val enumerate_targets_for_spec
   :  t
   -> caster:Seat.t

@@ -9,7 +9,8 @@
   cr_engine_effects
   cr_engine_stack
   cr_engine_combat
-  cr_engine_view)
+  cr_engine_view
+  cr_card_validator)
  (libraries
   core
   ppx_yojson_conv_lib

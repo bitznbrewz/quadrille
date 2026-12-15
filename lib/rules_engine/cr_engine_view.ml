@@ -331,6 +331,7 @@ let stats t : Engine_intf.Engine_stats.t =
 (* ========================================================================= *)
 
 let alloc_object
+  ~extra_defs
   ~objects
   ~next_card_id
   ~next_timestamp
@@ -344,7 +345,7 @@ let alloc_object
   next_card_id := Ids.Card_instance_id.succ id;
   let ts = !next_timestamp in
   next_timestamp := ts + 1;
-  let def = Dsl.lookup oracle in
+  let def = Dsl.lookup ~extra_defs oracle in
   let obj : Cr_object.t =
     { id
     ; oracle
@@ -418,7 +419,16 @@ let empty_unseated_player () : player_state =
   }
 ;;
 
-let create ~game_id ~seed ?(max_turns = 25) ?(enable_talk = true) ~decks () =
+let create
+  ~game_id
+  ~seed
+  ?(max_turns = 25)
+  ?(enable_talk = true)
+  ?(extra_defs = String.Map.empty)
+  ~decks
+  ()
+  =
+  let extra_defs = Dsl.normalize_extra_defs extra_defs in
   match Seat.Map.of_alist decks with
   | `Duplicate_key s -> Error (sprintf "Duplicate deck for %s" (Seat.to_string s))
   | `Ok map ->
@@ -449,6 +459,7 @@ let create ~game_id ~seed ?(max_turns = 25) ?(enable_talk = true) ~decks () =
             | Some deck ->
               let cmd_id =
                 alloc_object
+                  ~extra_defs
                   ~objects
                   ~next_card_id
                   ~next_timestamp
@@ -461,6 +472,7 @@ let create ~game_id ~seed ?(max_turns = 25) ?(enable_talk = true) ~decks () =
               let lib_ids =
                 List.map deck.mainboard ~f:(fun oracle ->
                   alloc_object
+                    ~extra_defs
                     ~objects
                     ~next_card_id
                     ~next_timestamp
@@ -505,6 +517,7 @@ let create ~game_id ~seed ?(max_turns = 25) ?(enable_talk = true) ~decks () =
           ; max_turns
           ; enable_talk
           ; seats
+          ; extra_defs
           ; rng
           ; objects
           ; players
@@ -719,7 +732,7 @@ module Inspect = struct
     let id = t.next_card_id in
     t.next_card_id <- Ids.Card_instance_id.succ id;
     let ts = next_ts t in
-    let def = Dsl.lookup oracle in
+    let def = lookup_def t oracle in
     let obj : Cr_object.t =
       { id
       ; oracle

@@ -41,6 +41,7 @@ export interface HoverState {
   activeFace: number;
   obj?: VisibleObject;
   anchorX?: number;
+  modalRect?: { left: number; right: number; top: number; bottom: number };
 }
 
 export interface OptimisticPosEntry {

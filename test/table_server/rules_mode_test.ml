@@ -133,6 +133,8 @@ let apply_server_msg (c : test_client) (msg : Protocol.Server_msg.t) =
   | Protocol.Server_msg.Error { seq; message } -> c.errors <- c.errors @ [ seq, message ]
   | Protocol.Server_msg.Import_result { seq; imported_cards; _ } ->
     c.import_results <- c.import_results @ [ seq, imported_cards ]
+  | Protocol.Server_msg.Compile_missing_progress _
+  | Protocol.Server_msg.Compile_missing_result _ -> ()
   | Protocol.Server_msg.Log { entries } -> c.log <- c.log @ entries
   | Protocol.Server_msg.Pong _ -> ()
 ;;

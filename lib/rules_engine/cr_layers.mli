@@ -28,6 +28,12 @@ module Filter : sig
     | Own_creatures of Seat.t
     | Opponent_creatures of Seat.t
     | Other_own_artifact_creatures of Seat.t
+    | Creatures_matching of
+        { controller : Seat.t
+        ; other_only : bool
+        ; subtype : Subtype.t option
+        ; opp_only : bool
+        }
     | All_nonbasic_lands
     | All_lands
     | All_permanents_controlled_by of Seat.t
@@ -88,6 +94,11 @@ module Eval_context : sig
     ; hand_size_of : Seat.t -> int
     }
 end
+
+(** Case-insensitive tribal subtype matching that treats [Creature_type s] and
+    [Artifact_creature_type s] as equivalent creature subtypes, falling back to
+    [Subtype.equal] for non-creature subtypes. *)
+val subtype_matches : Subtype.t -> Subtype.t -> bool
 
 (** Evaluates all battlefield objects through Layers 1–7 in strict CR 613 order,
     respecting timestamps and CR 613.8 dependencies. *)

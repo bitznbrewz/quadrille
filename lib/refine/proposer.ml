@@ -25,6 +25,7 @@ let is_within_ci ~(cmd_ci : Color.Set.t option) (entry : Catalog.Entry.t) =
 let is_card_allowed_for_target
       ~(target_bracket : Bracket.Tier.t)
       ~(current_gc_count : int)
+      ~(current_pfm_count : int)
       (entry : Catalog.Entry.t)
   =
   let target_int = Bracket.Tier.to_int target_bracket in
@@ -37,7 +38,15 @@ let is_card_allowed_for_target
       | None -> true
       | Some cap -> current_gc_count < cap)
   in
-  let mld_ok = target_int >= 4 || not (Bracket.is_mass_land_denial name) in
+  let pfm_ok =
+    if not (Bracket.is_permanent_fast_mana_game_changer name)
+    then true
+    else (
+      match Bracket.Tier.max_permanent_fast_mana_game_changers target_bracket with
+      | None -> true
+      | Some cap -> current_pfm_count < cap)
+  in
+  let mld_ok = target_int >= 5 || not (Bracket.is_mass_land_denial name) in
   let extra_turn_ok =
     match Bracket.classify_extra_turn name with
     | None -> true
@@ -45,7 +54,7 @@ let is_card_allowed_for_target
   in
   let fast_mana_ok = target_int >= 3 || not (Bracket.is_fast_mana name) in
   let free_int_ok = target_int >= 3 || not (Bracket.is_free_interaction name) in
-  gc_ok && mld_ok && extra_turn_ok && fast_mana_ok && free_int_ok
+  gc_ok && pfm_ok && mld_ok && extra_turn_ok && fast_mana_ok && free_int_ok
 ;;
 
 let primary_role (entry : Catalog.Entry.t) : Catalog.Role.t =
@@ -99,6 +108,7 @@ let pick_catalog_replacement
       ~cmd_ci
       ~target_bracket
       ~current_gc_count
+      ~current_pfm_count
       ~used_adds
       ~deck_names
       ~(desired_role : Catalog.Role.t)
@@ -115,7 +125,7 @@ let pick_catalog_replacement
       && (not (Set.mem used_adds k))
       && (not (Deck_patch.is_basic_land_name e.name))
       && is_within_ci ~cmd_ci e
-      && is_card_allowed_for_target ~target_bracket ~current_gc_count e
+      && is_card_allowed_for_target ~target_bracket ~current_gc_count ~current_pfm_count e
       && (not (prefer_fair && (Bracket.is_game_changer e.name || Bracket.is_fast_mana e.name || Bracket.is_free_interaction e.name)))
       && matches_desired_role desired_role e)
   in
@@ -307,6 +317,9 @@ let propose_programmatic
   let target_int = Bracket.Tier.to_int target_bracket in
   let est_int = Bracket.Tier.to_int bracket_rep.estimated_bracket in
   let current_gc_count = ref (List.length bracket_rep.game_changers) in
+  let current_pfm_count =
+    ref (List.length bracket_rep.permanent_fast_mana_game_changers)
+  in
   let used_cuts = ref String.Set.empty in
   let used_adds = ref String.Set.empty in
   let proposals = Queue.create () in
@@ -341,18 +354,60 @@ let propose_programmatic
         used_adds := Set.add !used_adds (norm add);
         if Bracket.is_game_changer cut then decr current_gc_count;
         if Bracket.is_game_changer add then incr current_gc_count;
+        if Bracket.is_permanent_fast_mana_game_changer cut then decr current_pfm_count;
+        if Bracket.is_permanent_fast_mana_game_changer add then incr current_pfm_count;
         Queue.enqueue proposals prop)
   in
   let is_unlocked_in_main name =
     let k = norm name in
     List.exists unlocked ~f:(fun e -> String.equal (norm e.name) k)
   in
-  (* 1. Hard bracket floor compliance: excess Game Changers *)
+  (* 1a. Hard bracket floor compliance: excess Permanent Fast Mana Game Changers *)
+  (match Bracket.Tier.max_permanent_fast_mana_game_changers target_bracket with
+   | Some cap when !current_pfm_count > cap ->
+     let excess = !current_pfm_count - cap in
+     let cuttable_pfms =
+       List.filter bracket_rep.permanent_fast_mana_game_changers ~f:is_unlocked_in_main
+       |> Fn.flip List.take excess
+     in
+     List.iter cuttable_pfms ~f:(fun pfm_name ->
+       let role =
+         Catalog.find catalog pfm_name
+         |> Option.value_map ~default:Catalog.Role.Ramp ~f:primary_role
+       in
+       Option.iter
+         (pick_catalog_replacement
+            ~catalog
+            ~cmd_ci
+            ~target_bracket
+            ~current_gc_count:!current_gc_count
+            ~current_pfm_count:!current_pfm_count
+            ~used_adds:!used_adds
+            ~deck_names
+            ~desired_role:role
+            ~prefer_fair:true
+            ())
+         ~f:(fun add ->
+           try_enqueue
+             ~cut:pfm_name
+             ~add
+             ~category:"bracket_compliance"
+             ~reason:
+               (sprintf
+                  "Cut Permanent Fast Mana Game Changer %s to meet %s cap (%d max); \
+                   replace with same-role non-GC %s"
+                  pfm_name
+                  (Bracket.Tier.short_label target_bracket)
+                  cap
+                  add)))
+   | _ -> ());
+  (* 1b. Hard bracket floor compliance: excess Game Changers *)
   (match Bracket.Tier.max_game_changers target_bracket with
    | Some cap when !current_gc_count > cap ->
      let excess = !current_gc_count - cap in
      let cuttable_gcs =
-       List.filter bracket_rep.game_changers ~f:is_unlocked_in_main
+       List.filter bracket_rep.game_changers ~f:(fun name ->
+         is_unlocked_in_main name && not (Set.mem !used_cuts (norm name)))
        |> Fn.flip List.take excess
      in
      List.iter cuttable_gcs ~f:(fun gc_name ->
@@ -366,6 +421,7 @@ let propose_programmatic
             ~cmd_ci
             ~target_bracket
             ~current_gc_count:!current_gc_count
+            ~current_pfm_count:!current_pfm_count
             ~used_adds:!used_adds
             ~deck_names
             ~desired_role:role
@@ -384,8 +440,8 @@ let propose_programmatic
                   cap
                   add)))
    | _ -> ());
-  (* 1b. Mass Land Denial when targeting below Bracket 4 *)
-  if target_int < 4
+  (* 1c. Mass Land Denial when targeting below Bracket 5 *)
+  if target_int < 5
   then
     List.iter bracket_rep.mass_land_denial ~f:(fun mld_name ->
       if is_unlocked_in_main mld_name
@@ -396,6 +452,7 @@ let propose_programmatic
              ~cmd_ci
              ~target_bracket
              ~current_gc_count:!current_gc_count
+             ~current_pfm_count:!current_pfm_count
              ~used_adds:!used_adds
              ~deck_names
              ~desired_role:Catalog.Role.Removal
@@ -412,14 +469,9 @@ let propose_programmatic
                    mld_name
                    (Bracket.Tier.short_label target_bracket)
                    add)));
-  (* 1c. 2-card infinite combos violating target bracket *)
+  (* 1d. 2-card infinite combos violating target bracket (disallowed in Brackets 1-3) *)
   List.iter bracket_rep.two_card_combos ~f:(fun combo ->
-    let min_for_combo =
-      match combo.speed with
-      | Early -> 4
-      | Late -> 3
-    in
-    if target_int < min_for_combo
+    if target_int < 4
     then (
       let cut_opt =
         if is_unlocked_in_main combo.card_b
@@ -439,6 +491,7 @@ let propose_programmatic
              ~cmd_ci
              ~target_bracket
              ~current_gc_count:!current_gc_count
+             ~current_pfm_count:!current_pfm_count
              ~used_adds:!used_adds
              ~deck_names
              ~desired_role:role
@@ -474,6 +527,7 @@ let propose_programmatic
             ~cmd_ci
             ~target_bracket
             ~current_gc_count:!current_gc_count
+            ~current_pfm_count:!current_pfm_count
             ~used_adds:!used_adds
             ~deck_names
             ~desired_role:Catalog.Role.Land
@@ -512,6 +566,7 @@ let propose_programmatic
           ~cmd_ci
           ~target_bracket
           ~current_gc_count:!current_gc_count
+          ~current_pfm_count:!current_pfm_count
           ~used_adds:!used_adds
           ~deck_names
           ~desired_role:Catalog.Role.Land
@@ -546,6 +601,7 @@ let propose_programmatic
           ~cmd_ci
           ~target_bracket
           ~current_gc_count:!current_gc_count
+          ~current_pfm_count:!current_pfm_count
           ~used_adds:!used_adds
           ~deck_names
           ~desired_role:Catalog.Role.Ramp
@@ -578,6 +634,7 @@ let propose_programmatic
           ~cmd_ci
           ~target_bracket
           ~current_gc_count:!current_gc_count
+          ~current_pfm_count:!current_pfm_count
           ~used_adds:!used_adds
           ~deck_names
           ~desired_role:Catalog.Role.Card_draw
@@ -604,6 +661,7 @@ let propose_programmatic
           ~cmd_ci
           ~target_bracket
           ~current_gc_count:!current_gc_count
+          ~current_pfm_count:!current_pfm_count
           ~used_adds:!used_adds
           ~deck_names
           ~desired_role:Catalog.Role.Removal
@@ -632,6 +690,7 @@ let propose_programmatic
              ~cmd_ci
              ~target_bracket
              ~current_gc_count:!current_gc_count
+             ~current_pfm_count:!current_pfm_count
              ~used_adds:!used_adds
              ~deck_names
              ~desired_role:Catalog.Role.Card_draw
@@ -687,6 +746,7 @@ let propose_programmatic
            ~cmd_ci
            ~target_bracket
            ~current_gc_count:!current_gc_count
+           ~current_pfm_count:!current_pfm_count
            ~used_adds:!used_adds
            ~deck_names
            ~desired_role:role
@@ -712,6 +772,7 @@ let propose_programmatic
           ~cmd_ci
           ~target_bracket
           ~current_gc_count:!current_gc_count
+          ~current_pfm_count:!current_pfm_count
           ~used_adds:!used_adds
           ~deck_names
           ~desired_role:Catalog.Role.Card_draw
@@ -889,7 +950,14 @@ let http_post_json ~host ~port ~path ?api_key ~timeout ~body_json ()
                   (String.prefix decoded 200)))))
 ;;
 
-let shortlist_catalog_candidates ~catalog ~cmd_ci ~target_bracket ~current_gc_count ~deck_names =
+let shortlist_catalog_candidates
+      ~catalog
+      ~cmd_ci
+      ~target_bracket
+      ~current_gc_count
+      ~current_pfm_count
+      ~deck_names
+  =
   let roles =
     [ Catalog.Role.Land
     ; Ramp
@@ -910,7 +978,11 @@ let shortlist_catalog_candidates ~catalog ~cmd_ci ~target_bracket ~current_gc_co
            && (not (Set.mem !seen k))
            && (not (Deck_patch.is_basic_land_name e.name))
            && is_within_ci ~cmd_ci e
-           && is_card_allowed_for_target ~target_bracket ~current_gc_count e
+           && is_card_allowed_for_target
+                ~target_bracket
+                ~current_gc_count
+                ~current_pfm_count
+                e
            && matches_desired_role role e)
       |> List.sort ~compare:(fun a b ->
            match Int.compare a.cmc b.cmc with
@@ -961,6 +1033,7 @@ let critique_with_llm
       ~cmd_ci
       ~target_bracket
       ~current_gc_count:(List.length br.game_changers)
+      ~current_pfm_count:(List.length br.permanent_fast_mana_game_changers)
       ~deck_names
   in
   let unlocked_names = List.map unlocked ~f:(fun e -> e.name) in
@@ -975,14 +1048,15 @@ let critique_with_llm
     br.power_score;
   bprintf
     buf
-    "Counts: lands=%d (tapped=%.0f%%) ramp=%d draw=%d interaction=%d avg_cmc=%.2f GC=%d\n"
+    "Counts: lands=%d (tapped=%.0f%%) ramp=%d draw=%d interaction=%d avg_cmc=%.2f GC=%d PFM_GC=%d\n"
     br.metrics.lands
     (br.metrics.tapped_land_ratio *. 100.0)
     br.metrics.ramp_count
     br.metrics.card_draw_count
     br.metrics.interaction_count
     br.metrics.avg_nonland_cmc
-    (List.length br.game_changers);
+    (List.length br.game_changers)
+    (List.length br.permanent_fast_mana_game_changers);
   Option.iter stage_1 ~f:(fun s1 ->
     bprintf
       buf

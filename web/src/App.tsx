@@ -10,6 +10,7 @@ import {
   ClientMsg,
   Command,
   DeckBracketSummary,
+  DeckCoverageSummary,
   QueuedBotConfig,
   RulesAction,
   RulesLegalChoice,
@@ -34,6 +35,7 @@ import {
 import { sfx } from './engine/sfx';
 import { StressController, createStressController } from './engine/stressFixture';
 import { CardZoom } from './components/CardZoom';
+import { CompileJobState, INITIAL_COMPILE_JOB_STATE } from './components/CardCoverageWidget';
 import { ContextMenu, ContextMenuTarget } from './components/ContextMenu';
 import { DragGhost } from './components/DragGhost';
 import { HandArc } from './components/HandArc';
@@ -133,6 +135,91 @@ function classifyLogTone(entry: VisibleLogEntry): string {
   return '';
 }
 
+const PHASE_LINE_RE =
+  /^.+ — (Untap|Upkeep|Draw|Main 1|Beginning of Combat|Declare Attackers|Declare Blockers|Combat Damage|End of Combat|Main 2|End Step|Cleanup)\.$/;
+
+interface CompactLogItem {
+  key: string;
+  entry: VisibleLogEntry;
+  text: string;
+  title?: string;
+}
+
+function compactLogEntries(entries: VisibleLogEntry[]): CompactLogItem[] {
+  // Pass 1: drop empty phase-transition lines (a phase header immediately followed by
+  // another Turn/phase header, where zero gameplay actions occurred in between).
+  const trimmed: VisibleLogEntry[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const cur = entries[i];
+    const isPhaseOnly = cur.kind[0] === 'Turn' && PHASE_LINE_RE.test(cur.text);
+    if (isPhaseOnly) {
+      const next = entries[i + 1];
+      if (next && next.kind[0] === 'Turn') {
+        continue;
+      }
+    }
+    trimmed.push(cur);
+  }
+
+  // Pass 2: fold consecutive draw lines by the same player (e.g., 7 opening-hand draws).
+  const out: CompactLogItem[] = [];
+  let i = 0;
+  while (i < trimmed.length) {
+    const cur = trimmed[i];
+    if (cur.kind[0] === 'Action' && cur.text.endsWith(' draws a card.')) {
+      const prefix = cur.text.slice(0, -' draws a card.'.length);
+      let j = i + 1;
+      while (
+        j < trimmed.length &&
+        trimmed[j].kind[0] === 'Action' &&
+        trimmed[j].text === cur.text
+      ) {
+        j++;
+      }
+      const count = j - i;
+      out.push({
+        key: `${cur.id}-${count}`,
+        entry: cur,
+        text: count > 1 ? `${prefix} draws ${count} cards.` : cur.text,
+      });
+      i = j;
+      continue;
+    }
+
+    // Fold consecutive private opening-hand draws ("Playtester draws X.") when >= 3 in a row
+    const privMatch =
+      cur.kind[0] === 'Action' ? cur.text.match(/^(.+?) draws (.+)\.$/) : null;
+    if (privMatch && privMatch[2] !== 'a card') {
+      const playerName = privMatch[1];
+      const drawnCards = [privMatch[2]];
+      let j = i + 1;
+      while (j < trimmed.length && trimmed[j].kind[0] === 'Action') {
+        const m = trimmed[j].text.match(/^(.+?) draws (.+)\.$/);
+        if (m && m[1] === playerName && m[2] !== 'a card') {
+          drawnCards.push(m[2]);
+          j++;
+        } else {
+          break;
+        }
+      }
+      if (drawnCards.length >= 3) {
+        out.push({
+          key: `${cur.id}-priv-${drawnCards.length}`,
+          entry: cur,
+          text: `${playerName} draws ${drawnCards.length} cards.`,
+          title: drawnCards.join(', '),
+        });
+        i = j;
+        continue;
+      }
+    }
+
+    out.push({ key: String(cur.id), entry: cur, text: cur.text });
+    i++;
+  }
+  return out;
+}
+
 const ChatLogPanel: React.FC<{
   mySeat: Seat | null;
   onCommand: (c: Command) => number;
@@ -140,21 +227,25 @@ const ChatLogPanel: React.FC<{
   const logEntries = useLogEntries();
   const [sideTab, setSideTab] = useState<'all' | 'actions' | 'chat'>('all');
   const [chatText, setChatText] = useState('');
-  const logEndRef = useRef<HTMLDivElement | null>(null);
+  const logListRef = useRef<HTMLDivElement | null>(null);
 
-  const filteredLogs = useMemo(
-    () =>
-      logEntries.filter((entry) => {
-        if (sideTab === 'all') return true;
-        if (sideTab === 'chat') return entry.kind[0] === 'Chat';
-        return entry.kind[0] !== 'Chat';
-      }),
-    [logEntries, sideTab],
-  );
+  const displayLogs = useMemo<CompactLogItem[]>(() => {
+    const filtered = logEntries.filter((entry) => {
+      if (sideTab === 'all') return true;
+      if (sideTab === 'chat') return entry.kind[0] === 'Chat';
+      return entry.kind[0] !== 'Chat';
+    });
+    return sideTab === 'chat'
+      ? filtered.map((entry) => ({ key: String(entry.id), entry, text: entry.text }))
+      : compactLogEntries(filtered);
+  }, [logEntries, sideTab]);
 
   useEffect(() => {
-    logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [filteredLogs.length]);
+    const el = logListRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [displayLogs.length]);
 
   return (
     <aside className="side-panel">
@@ -169,19 +260,18 @@ const ChatLogPanel: React.FC<{
           Chat
         </button>
       </div>
-      <div className="log-list">
-        {filteredLogs.map((entry) => {
+      <div className="log-list" ref={logListRef}>
+        {displayLogs.map(({ key, entry, text, title }) => {
           const tone = classifyLogTone(entry);
           return (
-            <div key={entry.id} className={`log-item kind-${entry.kind[0]} ${tone}`}>
+            <div key={key} className={`log-item kind-${entry.kind[0]} ${tone}`} title={title}>
               {tone === 'log-tone-damage' && <span className="log-tone-glyph" aria-hidden="true">⚔</span>}
               {tone === 'log-tone-heal' && <span className="log-tone-glyph" aria-hidden="true">+</span>}
               {tone === 'log-tone-spell' && <span className="log-tone-glyph" aria-hidden="true">✦</span>}
-              <span>{entry.text}</span>
+              <span>{text}</span>
             </div>
           );
         })}
-        <div ref={logEndRef} />
       </div>
       <form
         className="chat-form"
@@ -255,9 +345,11 @@ export const App: React.FC = () => {
     importedCards?: number;
     warnings?: string[];
     bracket?: DeckBracketSummary | null;
+    coverage?: DeckCoverageSummary | null;
   }>({
     loading: false,
   });
+  const [compileState, setCompileState] = useState<CompileJobState>(INITIAL_COMPILE_JOB_STATE);
   const [myDeckBracket, setMyDeckBracket] = useState<DeckBracketSummary | null>(null);
   const [showTokenCreator, setShowTokenCreator] = useState(false);
   const [showStackModal, setShowStackModal] = useState(false);
@@ -282,6 +374,8 @@ export const App: React.FC = () => {
   const botSeatsCountRef = useRef(0);
   const pendingDesiredRulesModeRef = useRef<RulesMode | null>(null);
   const pendingInitModeSeqRef = useRef<number | null>(null);
+  const compileSeqRef = useRef<number | null>(null);
+  const compileTargetSeatRef = useRef<Seat | null>(null);
   const rulesStateRef = useRef<RulesStateView | null>(null);
   rulesStateRef.current = rulesState;
 
@@ -305,6 +399,12 @@ export const App: React.FC = () => {
     window.setTimeout(() => {
       setToast((prev) => (prev === msg ? null : prev));
     }, 3600);
+  }, []);
+
+  const resetCompileState = useCallback(() => {
+    compileSeqRef.current = null;
+    compileTargetSeatRef.current = null;
+    setCompileState(INITIAL_COMPILE_JOB_STATE);
   }, []);
 
   const stopNetwork = useCallback(() => {
@@ -358,6 +458,7 @@ export const App: React.FC = () => {
     setBotSeats([]);
     setMyDeckBracket(null);
     setImportStatus({ loading: false });
+    resetCompileState();
     const ctrl = createStressController();
     stressCtrlRef.current = ctrl;
     tableStore.setStressMode(true);
@@ -368,7 +469,7 @@ export const App: React.FC = () => {
     setConnected(true);
     tableStore.applyServerView(ctrl.initialPayload());
     showToast('Loaded 6-Player × 40-Permanent Stress Fixture (240 objects)');
-  }, [stopNetwork, showToast]);
+  }, [stopNetwork, showToast, resetCompileState]);
 
   const exitStressMode = useCallback(() => {
     stressCtrlRef.current = null;
@@ -378,12 +479,13 @@ export const App: React.FC = () => {
     setPendingCardChoices(null);
     setMyDeckBracket(null);
     setImportStatus({ loading: false });
+    resetCompileState();
     setJoinedRoom(null);
     setConnected(false);
     const url = new URL(window.location.href);
     url.searchParams.delete('stress');
     window.history.replaceState({}, '', url.toString());
-  }, []);
+  }, [resetCompileState]);
 
   const sendSetRulesMode = useCallback(
     (mode: RulesMode) => {
@@ -395,10 +497,11 @@ export const App: React.FC = () => {
 
   const sendLoadPresetDeck = useCallback(
     (preset_id: string) => {
+      resetCompileState();
       const seq = seqRef.current++;
       sendMsg(['Load_preset_deck', { seq, preset_id }]);
     },
-    [sendMsg],
+    [sendMsg, resetCompileState],
   );
 
   const sendFillBotsAndStartRules = useCallback(
@@ -515,6 +618,7 @@ export const App: React.FC = () => {
       setBotSeats([]);
       setMyDeckBracket(null);
       setImportStatus({ loading: false });
+      resetCompileState();
       setJoinedRoom(cleanRoom);
 
       const openWs = () => {
@@ -647,11 +751,14 @@ export const App: React.FC = () => {
               tableStore.mergeLogs(msg[1].entries, false);
             } else if (msg[0] === 'Import_result') {
               const bracket = msg[1].bracket ?? null;
+              const coverage = msg[1].coverage ?? null;
+              resetCompileState();
               setImportStatus({
                 loading: false,
                 importedCards: msg[1].imported_cards,
                 warnings: msg[1].warnings,
                 bracket,
+                coverage,
               });
               setMyDeckBracket(bracket);
               if (bracket) {
@@ -661,12 +768,68 @@ export const App: React.FC = () => {
               } else {
                 showToast(`Imported ${msg[1].imported_cards} cards.`);
               }
+            } else if (msg[0] === 'Compile_missing_progress') {
+              const p = msg[1];
+              if (compileSeqRef.current === p.seq) {
+                setCompileState((prev) => ({
+                  ...prev,
+                  active: true,
+                  completed: p.completed,
+                  total: p.total,
+                  currentCard: p.current_card,
+                  stage: p.stage,
+                }));
+              }
+            } else if (msg[0] === 'Compile_missing_result') {
+              const r = msg[1];
+              if (compileSeqRef.current === r.seq) {
+                compileSeqRef.current = null;
+                const jobTargetSeat = compileTargetSeatRef.current;
+                setCompileState((prev) => ({
+                  ...prev,
+                  active: false,
+                  completed: prev.total > 0 ? prev.total : r.results.length,
+                  currentCard: null,
+                  stage: ['Complete'],
+                  result: {
+                    catalog_added: r.catalog_added,
+                    rules_compiled: r.rules_compiled,
+                    rules_failed: r.rules_failed,
+                    results: r.results,
+                    warnings: r.warnings,
+                  },
+                  error: null,
+                }));
+                if (jobTargetSeat === null) {
+                  if (r.updated_bracket) {
+                    setMyDeckBracket(r.updated_bracket);
+                  }
+                  setImportStatus((prev) => ({
+                    ...prev,
+                    bracket: r.updated_bracket ?? prev.bracket,
+                    coverage: r.updated_coverage ?? prev.coverage,
+                  }));
+                }
+                const failedNote = r.rules_failed > 0 ? ` (${r.rules_failed} failed)` : '';
+                showToast(
+                  `✦ Forged ${r.catalog_added} catalog · ${r.rules_compiled} CR rules${failedNote}`,
+                );
+              }
             } else if (msg[0] === 'Error') {
               if (msg[1].seq !== null && msg[1].seq !== undefined) {
                 tableStore.clearOptimisticUpToSeq(msg[1].seq);
                 if (pendingAddBotRef.current && pendingAddBotRef.current.seq === msg[1].seq) {
                   pendingAddBotRef.current = null;
                   setAddingBot(false);
+                }
+                if (compileSeqRef.current === msg[1].seq) {
+                  compileSeqRef.current = null;
+                  setCompileState((prev) => ({
+                    ...prev,
+                    active: false,
+                    currentCard: null,
+                    error: msg[1].message,
+                  }));
                 }
               } else if (pendingAddBotRef.current) {
                 pendingAddBotRef.current = null;
@@ -685,6 +848,7 @@ export const App: React.FC = () => {
           pendingAddBotRef.current = null;
           setAddingBot(false);
           setImportStatus((prev) => (prev.loading ? { ...prev, loading: false } : prev));
+          resetCompileState();
           if (keepaliveTimerRef.current !== null) {
             clearInterval(keepaliveTimerRef.current);
             keepaliveTimerRef.current = null;
@@ -700,7 +864,7 @@ export const App: React.FC = () => {
       stopNetwork();
       openWs();
     },
-    [showToast, stopNetwork],
+    [showToast, stopNetwork, resetCompileState],
   );
 
   // Auto-launch ?stress=6p OR auto-rejoin ?room= with saved token
@@ -1148,9 +1312,53 @@ export const App: React.FC = () => {
         showToast('Deck import requires a live server room.');
         return;
       }
-      setImportStatus((prev) => ({ loading: true, bracket: prev.bracket }));
+      resetCompileState();
+      setImportStatus((prev) => ({
+        loading: true,
+        bracket: prev.bracket,
+        coverage: prev.coverage,
+      }));
       const seq = seqRef.current++;
       sendMsg(['Import_deck', { seq, decklist_text, shuffle_and_draw_opening }]);
+    },
+    [sendMsg, showToast, resetCompileState],
+  );
+
+  const handleCompileMissing = useCallback(
+    (opts: { compileCatalog: boolean; compileRules: boolean; targetSeat?: Seat | null }) => {
+      if (stressCtrlRef.current) {
+        showToast('Card compilation requires a live server room.');
+        return;
+      }
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        showToast('Cannot compile cards: not connected to server.');
+        return;
+      }
+      const seq = seqRef.current++;
+      const targetSeat = opts.targetSeat ?? null;
+      compileSeqRef.current = seq;
+      compileTargetSeatRef.current = targetSeat;
+      setCompileState({
+        active: true,
+        seq,
+        targetSeat,
+        completed: 0,
+        total: 0,
+        currentCard: null,
+        stage: ['Queued'],
+        result: null,
+        error: null,
+      });
+      sendMsg([
+        'Compile_missing_cards',
+        {
+          seq,
+          compile_catalog: opts.compileCatalog,
+          compile_rules: opts.compileRules,
+          target_seat: targetSeat,
+        },
+      ]);
     },
     [sendMsg, showToast],
   );
@@ -1425,14 +1633,16 @@ export const App: React.FC = () => {
           <button type="submit" className="primary" style={{ width: '100%', padding: '10px 14px' }}>
             Join Table
           </button>
-          <button
-            type="button"
-            className="stress-launch-btn"
-            onClick={startStressMode}
-            title="Offline benchmark: 6 players × 40 permanents = 240 objects + live FPS HUD (?stress=6p)"
-          >
-            ⚡ Launch Offline 6-Player × 40-Card Stress Test (?stress=6p)
-          </button>
+          <div className="stress-launch-row">
+            <button
+              type="button"
+              className="stress-launch-link"
+              onClick={startStressMode}
+              title="Offline benchmark: 6 players × 40 permanents = 240 objects + live FPS HUD (?stress=6p)"
+            >
+              Offline 6-player stress test
+            </button>
+          </div>
         </form>
         {addBotModalTarget?.mode === 'lobby' && (
           <AddBotModal
@@ -1689,6 +1899,8 @@ export const App: React.FC = () => {
               onStartRulesGame={() => sendStartRulesGame(null)}
               onSwitchToManual={() => sendSetRulesMode(['Manual'])}
               onSetMaxSeats={canManageBots ? sendSetMaxSeats : undefined}
+              compileState={compileState}
+              onCompileMissing={handleCompileMissing}
             />
           ) : (
             <>
@@ -1947,6 +2159,9 @@ export const App: React.FC = () => {
           onClose={() => setShowDeckImport(false)}
           onImport={handleImportDeck}
           importStatus={importStatus}
+          compileState={compileState}
+          onCompileMissing={handleCompileMissing}
+          compileDisabledReason={isRulesLocked ? 'Unavailable while a CR game is in progress' : null}
         />
       )}
 

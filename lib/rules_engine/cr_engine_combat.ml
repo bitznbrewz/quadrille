@@ -26,7 +26,10 @@ let attack_tax_against t ~defender ~num_attackers =
           when (not o.phased_out)
                && (not ev.abilities_removed)
                && Seat.equal ev.controller defender ->
-          List.fold (Dsl.lookup o.oracle).statics ~init:acc ~f:(fun a -> function
+          List.fold
+            (lookup_def t (Option.value o.copy_of ~default:o.oracle)).statics
+            ~init:acc
+            ~f:(fun a -> function
             | Attack_tax_fixed n -> a + n
             | Attack_tax_per_enchantment -> a + ench_count
             | _ -> a)
@@ -432,7 +435,7 @@ let perform_untap_step t =
             && List.mem seats_with_unwinding ev.controller ~equal:Seat.equal)
         || ((not (Seat.equal ev.controller act))
             && List.mem
-                 (Dsl.lookup obj.oracle).statics
+                 (lookup_def t (Option.value obj.copy_of ~default:obj.oracle)).statics
                  Victory_chimes_untap
                  ~equal:Dsl.Static_def.equal)
       in

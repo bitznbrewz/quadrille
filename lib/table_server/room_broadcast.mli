@@ -12,15 +12,34 @@ val send_local_bounded
   -> Room_types.Local_update.t
   -> bool
 
-val compute_seats_readiness : Room_types.room -> Protocol.Rules_seat_readiness.t list
+val compute_deck_coverage
+  :  Room_types.manager_state
+  -> Card_ref.t list
+  -> Protocol.Deck_coverage_summary.t
+
+val seat_deck_cards
+  :  Room_types.room
+  -> Seat.t
+  -> (Card_ref.t list * Card_ref.t list) option
+
+val compute_seats_readiness
+  :  Room_types.manager_state
+  -> Room_types.room
+  -> Protocol.Rules_seat_readiness.t list
 
 val project_room_rules_state
-  :  Room_types.room
+  :  Room_types.manager_state
+  -> Room_types.room
   -> viewer:Viewer.t
   -> Protocol.Rules_state_view.t
 
-val send_rules_state_to_client : Room_types.room -> Room_types.client_conn -> bool
-val broadcast_rules_state : Room_types.room -> unit
+val send_rules_state_to_client
+  :  Room_types.manager_state
+  -> Room_types.room
+  -> Room_types.client_conn
+  -> bool
+
+val broadcast_rules_state : Room_types.manager_state -> Room_types.room -> unit
 
 val send_view_to_client
   :  Room_types.room

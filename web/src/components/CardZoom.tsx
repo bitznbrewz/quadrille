@@ -11,15 +11,44 @@ export const CardZoom: React.FC = () => {
   const hovered = useHoveredCard();
   if (!hovered) return null;
 
-  const { card, activeFace: activeIdx, obj, anchorX } = hovered;
+  const { card, activeFace: activeIdx, obj, anchorX, modalRect } = hovered;
   const face = activeFace(card, activeIdx);
   const largeImg = faceImageUrl(face, 'large');
   const otherFace = card.faces.length > 1 ? card.faces[(activeIdx + 1) % card.faces.length] : null;
   const counters = obj ? Object.entries(obj.counters) : [];
   const dockLeft = anchorX !== undefined && anchorX > window.innerWidth * 0.56;
 
+  // When hovering a card inside an open modal (e.g. Graveyard / Exile / Library),
+  // dock the preview right beside the modal window at eye level when space allows.
+  let modalStyle: React.CSSProperties | undefined;
+  if (modalRect) {
+    const zoomWidth = 262;
+    const gap = 14;
+    const margin = 16;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let left: number | null = null;
+    if (modalRect.right + gap + zoomWidth + margin <= vw) {
+      left = Math.round(modalRect.right + gap);
+    } else if (modalRect.left - gap - zoomWidth >= margin) {
+      left = Math.round(modalRect.left - gap - zoomWidth);
+    }
+    if (left !== null) {
+      const estimatedH = 490;
+      const modalMidY = (modalRect.top + modalRect.bottom) / 2;
+      const top = Math.max(
+        margin,
+        Math.min(Math.max(margin, vh - estimatedH - margin), Math.round(modalMidY - estimatedH / 2)),
+      );
+      modalStyle = { left, top, right: 'auto' };
+    }
+  }
+
   return (
-    <div className={`card-zoom ${dockLeft ? 'dock-left' : 'dock-right'}`}>
+    <div
+      className={`card-zoom ${modalStyle ? 'dock-modal' : dockLeft ? 'dock-left' : 'dock-right'}`}
+      style={modalStyle}
+    >
       {largeImg ? (
         <img
           src={largeImg}

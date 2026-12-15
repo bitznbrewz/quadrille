@@ -33,6 +33,7 @@ val load_benchmark_pod
 val run_stage_0
   :  catalog:Catalog.t
   -> target_bracket:Bracket.Tier.t
+  -> ?extra_defs:Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t
   -> Decklist.t
   -> Types.Stage_0_report.t
 
@@ -67,6 +68,7 @@ val run_stage_2
   :  catalog:Catalog.t
   -> target_bracket:Bracket.Tier.t
   -> engine:Match_runner.Engine_kind.t
+  -> ?extra_defs:Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t
   -> ?benchmark_pod_path:string
   -> ?num_games:int
   -> ?max_turns:int
@@ -86,6 +88,7 @@ val run_stage_3
   :  catalog:Catalog.t
   -> target_bracket:Bracket.Tier.t
   -> engine:Match_runner.Engine_kind.t
+  -> ?extra_defs:Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t
   -> ?spark_host:string
   -> ?spark_port:int
   -> ?model:string

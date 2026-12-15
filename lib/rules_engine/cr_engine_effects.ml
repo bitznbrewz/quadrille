@@ -11,6 +11,23 @@ module Dsl = Cr_card_dsl
 (* Effect Resolution Engine *)
 (* ========================================================================= *)
 
+let is_true_basic_land (o : Card.Oracle_card.t) =
+  match String.lowercase (String.strip o.name) with
+  | "plains"
+  | "island"
+  | "swamp"
+  | "mountain"
+  | "forest"
+  | "wastes"
+  | "snow-covered plains"
+  | "snow-covered island"
+  | "snow-covered swamp"
+  | "snow-covered mountain"
+  | "snow-covered forest"
+  | "snow-covered wastes" -> true
+  | _ -> false
+;;
+
 let add_eot_effect t ~source_id ~source_controller ~filter ~modification =
   let id = next_eff_id t in
   t.active_effects
@@ -924,15 +941,10 @@ let rec resolve_effect
        sprintf "Swapped creatures with %s until EOT" (Seat.to_string opp)
      | _ -> "No opponent target")
   | Search_land_to_battlefield { basic_only; subtypes; tapped } ->
-    let is_true_basic_land (o : Card.Oracle_card.t) =
-      match o.name with
-      | "Plains" | "Island" | "Swamp" | "Mountain" | "Forest" | "Wastes" -> true
-      | _ -> false
-    in
     let found =
       List.find p.library ~f:(fun id ->
         let obj = obj_exn t id in
-        let def = Dsl.lookup obj.oracle in
+        let def = lookup_def t obj.oracle in
         let blts =
           List.filter_map def.subtypes ~f:(function
             | Subtype.Basic b -> Some b
@@ -966,7 +978,7 @@ let rec resolve_effect
   | Search_basic_to_hand (blt, count) ->
     let matches =
       List.filter p.library ~f:(fun id ->
-        let def = Dsl.lookup (obj_exn t id).oracle in
+        let def = lookup_def t (obj_exn t id).oracle in
         List.mem def.subtypes (Subtype.Basic blt) ~equal:Subtype.equal)
       |> Fn.flip List.take count
     in
@@ -1010,12 +1022,13 @@ let rec resolve_effect
       | Target_own_gy_creature -> Card.Oracle_card.is_creature o
       | Target_own_gy_artifact ->
         List.mem o.types Artifact ~equal:Card.Card_type.equal
-        && not (Dsl.lookup o).is_planeswalker
+        && not (lookup_def t o).is_planeswalker
       | Target_own_gy_instant_or_sorcery ->
         List.mem o.types Instant ~equal:Card.Card_type.equal
         || List.mem o.types Sorcery ~equal:Card.Card_type.equal
       | Target_own_gy_enchantment ->
         List.mem o.types Enchantment ~equal:Card.Card_type.equal
+        && not (lookup_def t o).is_planeswalker
       | _ -> true
     in
     (match List.find p.graveyard ~f:(fun id -> pred (obj_exn t id).oracle) with
@@ -1606,7 +1619,7 @@ let rec resolve_effect
      | None -> ());
     let x =
       Map.fold eval ~init:0 ~f:(fun ~key:id ~data:ev acc ->
-        let is_pw = (Dsl.lookup (obj_exn t id).oracle).is_planeswalker in
+        let is_pw = (lookup_def t (obj_exn t id).oracle).is_planeswalker in
         if (not is_pw)
            && Seat.equal ev.controller controller
            && Evaluated_characteristics.is_artifact ev
@@ -1691,7 +1704,7 @@ let rec resolve_effect
      | Some iid ->
        let inst = obj_exn t iid in
        inst.exile_instead_of_gy <- true;
-       let def = Dsl.lookup inst.oracle in
+       let def = lookup_def t inst.oracle in
        let tgt =
          enumerate_targets_for_spec t ~caster:controller ~is_instant:true def.spell_target
          |> List.hd
@@ -1742,6 +1755,221 @@ let rec resolve_effect
           lose_life t opp half ~reason:"Revenge" ()
         | None -> ());
        "Revenge doubled life and halved opponent's life")
+  | Reanimate_gy_card { spec; any_gy; tapped; lose_mv_life } ->
+    let pred (o : Card.Oracle_card.t) =
+      match spec with
+      | Target_own_gy_creature
+      | Target_creature
+      | Target_opponent_creature
+      | Target_own_creature -> Card.Oracle_card.is_creature o
+      | Target_own_gy_artifact | Target_artifact ->
+        List.mem o.types Artifact ~equal:Card.Card_type.equal
+        && not (lookup_def t o).is_planeswalker
+      | Target_own_gy_enchantment | Target_enchantment ->
+        List.mem o.types Enchantment ~equal:Card.Card_type.equal
+        && not (lookup_def t o).is_planeswalker
+      | Target_land -> Card.Oracle_card.is_land o
+      | Target_planeswalker -> (lookup_def t o).is_planeswalker
+      | Target_nonland_permanent | Target_opponent_nonland_permanent ->
+        Card.Oracle_card.is_permanent o && not (Card.Oracle_card.is_land o)
+      | Target_artifact_or_creature ->
+        (List.mem o.types Artifact ~equal:Card.Card_type.equal
+         && not (lookup_def t o).is_planeswalker)
+        || Card.Oracle_card.is_creature o
+      | Target_artifact_or_enchantment | Target_opponent_artifact_or_enchantment ->
+        (not (lookup_def t o).is_planeswalker)
+        && (List.mem o.types Artifact ~equal:Card.Card_type.equal
+            || List.mem o.types Enchantment ~equal:Card.Card_type.equal)
+      | _ -> Card.Oracle_card.is_permanent o
+    in
+    let search_seats =
+      if any_gy then controller :: opponents_in_game t controller else [ controller ]
+    in
+    let found =
+      List.find_map search_seats ~f:(fun s ->
+        List.find (player t s).graveyard ~f:(fun id -> pred (obj_exn t id).oracle))
+    in
+    (match found with
+     | Some cid ->
+       let obj = obj_exn t cid in
+       let mv = Card.Oracle_card.mana_value obj.oracle in
+       remove_from_zone t obj;
+       Cr_engine_zones.enter_battlefield_object
+         t
+         obj
+         ~controller
+         ~aura_target:None
+         ~force_tapped:tapped
+         ();
+       if lose_mv_life && mv > 0 then lose_life t controller mv ~reason:source_name ();
+       sprintf "Reanimated %s" obj.oracle.name
+     | None -> "No matching card in graveyard")
+  | Board_wipe_by_types { types; exile; opp_only; exclude_self; max_mv } ->
+    let victims =
+      List.filter_map t.battlefield ~f:(fun id ->
+        match find_obj t id, Map.find eval id with
+        | Some obj, Some ev
+          when (not obj.phased_out)
+               && List.exists types ~f:(fun ct -> permanent_has_card_type t obj ev ct)
+               && ((not opp_only) || not (Seat.equal ev.controller controller))
+               && ((not exclude_self) || not (Ids.Card_instance_id.equal obj.id source_id))
+               && Option.value_map max_mv ~default:true ~f:(fun cap -> ev.mana_value <= cap)
+          -> Some obj
+        | _ -> None)
+    in
+    let count = ref 0 in
+    List.iter victims ~f:(fun obj ->
+      if exile
+      then (
+        ignore (move_object_to_zone t obj ~to_zone:Exile () : Zone.t);
+        incr count)
+      else if destroy_permanent t obj ~bypass_indestructible:false ()
+      then incr count);
+    sprintf "%s %d permanent(s)" (if exile then "Exiled" else "Destroyed") !count
+  | Search_library { card_types; basic_only; land_subtypes; to_zone; to_top; tapped; count }
+    ->
+    let matches =
+      List.filter p.library ~f:(fun id ->
+        let obj = obj_exn t id in
+        let zone_ok =
+          (not (Zone.equal to_zone Battlefield))
+          || Card.Oracle_card.is_permanent obj.oracle
+        in
+        let type_ok =
+          List.is_empty card_types
+          || List.exists card_types ~f:(fun ct ->
+               List.mem obj.oracle.types ct ~equal:Card.Card_type.equal)
+        in
+        let basic_ok = (not basic_only) || is_true_basic_land obj.oracle in
+        let sub_ok =
+          match land_subtypes with
+          | None -> true
+          | Some allowed ->
+            let def = lookup_def t obj.oracle in
+            let blts =
+              List.filter_map def.subtypes ~f:(function
+                | Subtype.Basic b -> Some b
+                | _ -> None)
+            in
+            List.exists blts ~f:(fun b -> List.mem allowed b ~equal:Basic_land_type.equal)
+        in
+        zone_ok && type_ok && basic_ok && sub_ok)
+      |> Fn.flip List.take (Int.max 0 count)
+    in
+    let moved =
+      match to_zone with
+      | Library ->
+        let match_set = Ids.Card_instance_id.Set.of_list matches in
+        p.library
+        <- List.filter p.library ~f:(fun id -> not (Set.mem match_set id))
+           |> shuffle_ids t.rng;
+        p.library <- (if to_top then matches @ p.library else p.library @ matches);
+        List.length matches
+      | Battlefield ->
+        List.iter matches ~f:(fun id ->
+          let obj = obj_exn t id in
+          remove_from_zone t obj;
+          Cr_engine_zones.enter_battlefield_object
+            t
+            obj
+            ~controller
+            ~aura_target:None
+            ~force_tapped:tapped
+            ());
+        p.library <- shuffle_ids t.rng p.library;
+        List.length matches
+      | Hand | Graveyard | Exile ->
+        List.iter matches ~f:(fun id ->
+          ignore (move_object_to_zone t (obj_exn t id) ~to_zone ~to_top () : Zone.t));
+        p.library <- shuffle_ids t.rng p.library;
+        List.length matches
+      | Command | Stack | Outside_game ->
+        p.library <- shuffle_ids t.rng p.library;
+        0
+    in
+    sprintf "Searched %d card(s) to %s" moved (Zone.to_string to_zone)
+  | Each_opp_discards n ->
+    let total = ref 0 in
+    let k = Int.max 0 n in
+    List.iter (opponents_in_game t controller) ~f:(fun opp ->
+      let op = player t opp in
+      if op.alive
+      then (
+        let to_disc = List.take (List.rev op.hand) k in
+        List.iter to_disc ~f:(fun id ->
+          ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Graveyard () : Zone.t);
+          incr total)));
+    sprintf "Opponents discarded %d card(s) total" !total
+  | Target_player_discards n ->
+    let dst =
+      match target with
+      | Some (Player s) -> s
+      | _ ->
+        List.find (opponents_in_game t controller) ~f:(fun s -> (player t s).alive)
+        |> Option.value ~default:controller
+    in
+    let dp = player t dst in
+    let to_disc = List.take (List.rev dp.hand) (Int.max 0 n) in
+    List.iter to_disc ~f:(fun id ->
+      ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Graveyard () : Zone.t));
+    sprintf "%s discarded %d card(s)" (Seat.to_string dst) (List.length to_disc)
+  | Wheel { each_player; draw } ->
+    let seats_to_wheel =
+      if each_player
+      then List.filter (all_seats t) ~f:(fun s -> (player t s).alive)
+      else if (player t controller).alive
+      then [ controller ]
+      else []
+    in
+    List.iter seats_to_wheel ~f:(fun s ->
+      let hand_snapshot = (player t s).hand in
+      List.iter hand_snapshot ~f:(fun id ->
+        ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Graveyard () : Zone.t)));
+    let draw_n = Int.max 0 draw in
+    List.iter seats_to_wheel ~f:(fun s ->
+      Fn.apply_n_times ~n:draw_n (fun () -> draw_one t s) ());
+    sprintf
+      "Wheeled %d player(s) (discard hand, draw %d)"
+      (List.length seats_to_wheel)
+      draw_n
+  | Deal_damage_x_to_target ->
+    let amt = Int.max 0 x_value in
+    (match target with
+     | Some tgt when amt > 0 ->
+       let dealt =
+         deal_damage
+           t
+           ~source_id:(Some source_id)
+           ~source_controller:controller
+           ~source_name
+           ~target:tgt
+           ~amount:amt
+           ~is_combat:false
+           ()
+       in
+       sprintf "Dealt %d damage (X=%d)" dealt amt
+     | _ -> "Dealt 0 damage")
+  | Flicker_target ->
+    (match target with
+     | Some (Permanent tid) ->
+       (match find_obj t tid with
+        | Some victim when Zone.equal victim.zone Battlefield ->
+          let owner = victim.owner in
+          let is_tok = victim.is_token in
+          ignore (move_object_to_zone t victim ~to_zone:Exile () : Zone.t);
+          if (not is_tok) && Zone.equal victim.zone Exile && (player t owner).alive
+          then (
+            remove_from_zone t victim;
+            Cr_engine_zones.enter_battlefield_object
+              t
+              victim
+              ~controller:owner
+              ~aura_target:None
+              ();
+            sprintf "Flickered %s" victim.oracle.name)
+          else sprintf "Exiled %s" victim.oracle.name
+        | _ -> "Target left battlefield")
+     | _ -> "No target")
   | Modal { modes; _ } ->
     (match modes with
      | (_, _, first_eff) :: _ ->

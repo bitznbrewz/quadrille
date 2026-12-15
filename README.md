@@ -91,7 +91,7 @@ opam exec --switch=oxcaml -- dune exec quadrille -- goldfish audit-pod \
 
 ### Commander Brackets Classifier (`quadrille bracket`)
 
-Codifies Wizards of the Coast's Commander Brackets (1–5) beta rules and official 53-card Game Changers list (February 9, 2026) with Mass Land Denial, Extra-Turn chaining, and 2-card infinite combo detection plus curve/staple heuristics and optional Monte Carlo goldfish velocity tie-in (`--simulate`).
+Codifies Wizards of the Coast's Commander Brackets (1–5) rules and official 59-card Game Changers list (December 14, 2026) across 5 categories with Permanent Fast Mana caps, Mass Land Denial, Extra-Turn chaining, and 2-card infinite combo detection plus curve/staple heuristics and optional Monte Carlo goldfish velocity tie-in (`--simulate`).
 
 ```bash
 # Classify a plain-text decklist with optional Monte Carlo goldfish velocity

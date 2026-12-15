@@ -892,4 +892,107 @@ let%expect_test "Engine_kind backward-compatible deserialization of legacy persi
   [%expect {| decoded_all_cr=true bad_json_rejected=true bad_sexp_rejected=true |}]
 ;;
 
+let%expect_test "Dec 14, 2026 Brackets: PFM GC cap, B3 no 2-card combos, B4 no MLD in Proposer & Deck_patch" =
+  let catalog = load_catalog () in
+  (* 1. Deck with 1 PFM GC (Ancient Tomb) + late 2-card combo targeting Bracket 3 (Clash) *)
+  let b3_violator_text =
+    "Commander:\n1 Prosper, Tome-Bound\n\nDeck:\n\
+     1 Ancient Tomb\n1 Exquisite Blood\n1 Sanguine Bond\n1 Mind Stone\n1 Sign in Blood\n\
+     94 Swamp\n"
+  in
+  let b3_violator =
+    Decklist.of_string ~name:"B3Violator" b3_violator_text |> Or_error.ok_exn
+  in
+  let b3_props =
+    Refine.Proposer.propose_programmatic
+      ~catalog
+      ~target_bracket:Bracket_3
+      ~locked_cards:[]
+      ~max_swaps:4
+      ~evaluate_deltas:false
+      b3_violator
+  in
+  let cuts_ancient_tomb =
+    List.exists b3_props ~f:(fun p -> String.Caseless.equal p.cut "Ancient Tomb")
+  in
+  let breaks_late_combo =
+    List.exists b3_props ~f:(fun p ->
+      String.Caseless.equal p.cut "Sanguine Bond"
+      || String.Caseless.equal p.cut "Exquisite Blood")
+  in
+  (* Reject adding a PFM GC in Bracket 3 even when total GCs = 0 *)
+  let clean_b3_text =
+    "Commander:\n1 Prosper, Tome-Bound\n\nDeck:\n\
+     1 Mind Stone\n1 Sanguine Bond\n97 Swamp\n"
+  in
+  let clean_b3 = Decklist.of_string ~name:"CleanB3" clean_b3_text |> Or_error.ok_exn in
+  let add_pfm_in_b3 =
+    Refine.Deck_patch.validate_swap
+      ~catalog
+      ~target_bracket:Bracket_3
+      ~locked_cards:[]
+      ~decklist:clean_b3
+      ~cut:"Mind Stone"
+      ~add:"Mox Opal"
+  in
+  let add_late_combo_in_b3 =
+    Refine.Deck_patch.validate_swap
+      ~catalog
+      ~target_bracket:Bracket_3
+      ~locked_cards:[]
+      ~decklist:clean_b3
+      ~cut:"Mind Stone"
+      ~add:"Exquisite Blood"
+  in
+  (* 2. Deck with MLD (Blood Moon) targeting Bracket 4 (High-Power): Proposer cuts MLD and Deck_patch rejects adding MLD *)
+  let b4_mld_text =
+    "Commander:\n1 Prosper, Tome-Bound\n\nDeck:\n\
+     1 Blood Moon\n1 Mind Stone\n97 Swamp\n"
+  in
+  let b4_mld = Decklist.of_string ~name:"B4Mld" b4_mld_text |> Or_error.ok_exn in
+  let b4_props =
+    Refine.Proposer.propose_programmatic
+      ~catalog
+      ~target_bracket:Bracket_4
+      ~locked_cards:[]
+      ~max_swaps:2
+      ~evaluate_deltas:false
+      b4_mld
+  in
+  let cuts_mld_for_b4 =
+    List.exists b4_props ~f:(fun p -> String.Caseless.equal p.cut "Blood Moon")
+  in
+  let add_mld_in_b4 =
+    Refine.Deck_patch.validate_swap
+      ~catalog
+      ~target_bracket:Bracket_4
+      ~locked_cards:[]
+      ~decklist:clean_b3
+      ~cut:"Mind Stone"
+      ~add:"Blood Moon"
+  in
+  let add_mld_in_b5 =
+    Refine.Deck_patch.validate_swap
+      ~catalog
+      ~target_bracket:Bracket_5
+      ~locked_cards:[]
+      ~decklist:clean_b3
+      ~cut:"Mind Stone"
+      ~add:"Blood Moon"
+  in
+  printf
+    "cuts_ancient_tomb=%b breaks_late_combo=%b add_pfm_b3_err=%b add_late_combo_b3_err=%b \
+     cuts_mld_b4=%b add_mld_b4_err=%b add_mld_b5_ok=%b\n"
+    cuts_ancient_tomb
+    breaks_late_combo
+    (Result.is_error add_pfm_in_b3)
+    (Result.is_error add_late_combo_in_b3)
+    cuts_mld_for_b4
+    (Result.is_error add_mld_in_b4)
+    (Result.is_ok add_mld_in_b5);
+  [%expect
+    {| cuts_ancient_tomb=true breaks_late_combo=true add_pfm_b3_err=true add_late_combo_b3_err=true cuts_mld_b4=true add_mld_b4_err=true add_mld_b5_ok=true |}]
+;;
+
+
 

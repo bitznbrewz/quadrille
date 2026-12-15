@@ -59,20 +59,22 @@ function computeArcPose(
   const idealStep = total <= 5 ? cardW * 0.96 : total <= 9 ? cardW * 0.78 : cardW * 0.56;
   const step = total <= 1 ? 0 : Math.min(idealStep, usableW / Math.max(1, total - 1));
 
-  // Total angular fan stays pleasant (~24 deg max total spread) even with 18 cards
-  const maxHalfArcDeg = total <= 3 ? 6 : total <= 7 ? 12 : 16;
-  const rotPerStep = total <= 1 ? 0 : Math.min(4.2, maxHalfArcDeg / Math.max(1, mid));
-  const dipFactor = total <= 6 ? 3.2 : Math.max(0.8, 18 / Math.max(1, mid * mid));
+  // Total angular fan stays pleasant (~22 deg max total spread) even with 18 cards
+  const maxHalfArcDeg = total <= 3 ? 5 : total <= 7 ? 10 : 14;
+  const rotPerStep = total <= 1 ? 0 : Math.min(3.5, maxHalfArcDeg / Math.max(1, mid));
+  const maxDip = total <= 2 ? 0 : Math.min(10, total <= 6 ? 7 : 10);
+  const dipFactor = mid > 0 ? maxDip / (mid * mid) : 0;
 
   let x = rel * step - cardW * 0.5;
-  let y = rel * rel * dipFactor + 14 - (liftPlayable ? 7 : 0);
+  // Arch center cards gently upward so outer cards sit flush at y = 0 (never clipped below viewport)
+  let y = rel * rel * dipFactor - maxDip - (liftPlayable ? 8 : 0);
   let rot = rel * rotPerStep;
   let scale = total > 11 ? 0.92 : 1;
   let zIndex = 30 + idx;
 
   if (hoverIdx >= 0 && hoverIdx < total) {
     if (idx === hoverIdx) {
-      y = 1;
+      y = -maxDip - 10;
       rot = 0;
       scale = 1.04;
       zIndex = 95;
@@ -171,18 +173,23 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
     );
 
     useEffect(() => {
-      syncArcSprings(false);
-    }, [syncArcSprings]);
-
-    useEffect(() => {
       const currentIds = new Set(orderedHand.map((o) => o.id));
+      let handChanged = currentIds.size !== prevIdsRef.current.size;
       prevIdsRef.current.forEach((id) => {
         if (!currentIds.has(id)) {
           springEngine.detach(`hand:${id}`);
+          handChanged = true;
         }
       });
+      if (handChanged && hoverIdxRef.current !== -1) {
+        hoverIdxRef.current = -1;
+      }
       prevIdsRef.current = currentIds;
     }, [orderedHand]);
+
+    useEffect(() => {
+      syncArcSprings(false);
+    }, [syncArcSprings]);
 
     useEffect(() => {
       return () => {

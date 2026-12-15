@@ -1005,8 +1005,8 @@ let%expect_test "Bracket_eval: goldfish velocity tie-in populates mana & combo c
         ~partner_coverage_under_1:(Float.( < ) partner_report.metrics.catalog_coverage 1.0 : bool)];
   [%expect {|
     ("bracket velocity eval"
-      (est              B3)
-      (min              B3)
+      (est              B4)
+      (min              B4)
       (num_games        200)
       (t3_mana_positive true)
       (t5_mana_positive true)

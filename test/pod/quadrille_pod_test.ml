@@ -639,7 +639,16 @@ let%expect_test "turn-plan aborts on illegal step, targeted spells, opponent act
              :: t.events_rev
         ;;
 
-        let create ~game_id:_ ~seed:_ ?max_turns:_ ?enable_talk:_ ~decks:_ () =
+        let create
+          ~game_id:_
+          ~seed:_
+          ?max_turns:_
+          ?enable_talk:_
+          ?(extra_defs = String.Map.empty)
+          ~decks:_
+          ()
+          =
+          ignore (extra_defs : Cr_card_dsl.Card_def.t String.Map.t);
           Ok { step = 0; interrupt_emitted = false; next_seq = 0; events_rev = []; outcome = None }
         ;;
 

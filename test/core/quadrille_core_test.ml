@@ -1829,16 +1829,63 @@ let%expect_test "Decklist: partner commanders listed as the last lines of the fi
     |}]
 ;;
 
-let%expect_test "Bracket: official 53 Game Changers, MLD, Extra Turns, and 2-card combos" =
+let%expect_test "Bracket: official 59 Game Changers (Dec 14, 2026), categories, MLD, Extra Turns, and 2-card combos" =
   let gc_count = List.length Bracket.game_changers in
+  let gc_unique =
+    not (List.contains_dup Bracket.game_changers ~compare:String.Caseless.compare)
+  in
+  let category_counts =
+    List.map Bracket.game_changers_by_category ~f:(fun (cat, cards) ->
+      Bracket.Game_changer_category.to_string cat, List.length cards)
+  in
+  let category_total =
+    List.sum (module Int) Bracket.game_changers_by_category ~f:(fun (_, cs) -> List.length cs)
+  in
+  let tier_table =
+    List.map Bracket.Tier.all ~f:(fun tier ->
+      ( Bracket.Tier.short_label tier
+      , Bracket.Tier.name tier
+      , Bracket.Tier.expected_turns tier
+      , Bracket.Tier.max_game_changers tier
+      , Bracket.Tier.max_permanent_fast_mana_game_changers tier ))
+  in
+  let added_gc_checks =
+    List.map
+      [ "Griselbrand"
+      ; "Sylvan Primordial"
+      ; "Entomb"
+      ; "Demonic Consultation"
+      ; "Tainted Pact"
+      ; "Displacer Kitten"
+      ; "Mana Drain"
+      ; "Mox Opal"
+      ; "Mox Amber"
+      ; "Gemstone Caverns"
+      ]
+      ~f:(fun name ->
+        ( name
+        , Bracket.is_game_changer name
+        , Option.map (Bracket.game_changer_category name) ~f:Bracket.Game_changer_category.to_string
+        , Bracket.is_permanent_fast_mana_game_changer name ))
+  in
+  let removed_gc_checks =
+    List.map
+      [ "Biorhythm"
+      ; "Coalition Victory"
+      ; "Consecrated Sphinx"
+      ; "Panoptic Mirror"
+      ; "Sol Ring"
+      ; "Deflecting Swat"
+      ]
+      ~f:(fun name -> name, Bracket.is_game_changer name)
+  in
   let gc_checks =
     [ "Rhystic Study", Bracket.is_game_changer "Rhystic Study"
     ; "Farewell", Bracket.is_game_changer "Farewell"
-    ; "Biorhythm", Bracket.is_game_changer "Biorhythm"
     ; "Tergrid front face", Bracket.is_game_changer "Tergrid, God of Fright"
     ; "Tergrid DFC full", Bracket.is_game_changer "Tergrid, God of Fright // Tergrid's Lantern"
-    ; "Sol Ring (not GC)", Bracket.is_game_changer "Sol Ring"
-    ; "Deflecting Swat (removed)", Bracket.is_game_changer "Deflecting Swat"
+    ; "Ancient Tomb PFM", Bracket.is_permanent_fast_mana_game_changer "Ancient Tomb"
+    ; "Rhystic Study PFM", Bracket.is_permanent_fast_mana_game_changer "Rhystic Study"
     ]
   in
   let mld_checks =
@@ -1885,22 +1932,64 @@ let%expect_test "Bracket: official 53 Game Changers, MLD, Extra Turns, and 2-car
   print_s
     [%message
       "bracket registries"
+        ~rules_version:Bracket.rules_version
         (gc_count : int)
+        (gc_unique : bool)
+        (category_total : int)
+        (category_counts : (string * int) list)
+        (tier_table : (string * string * string * int option * int option) list)
+        (added_gc_checks : (string * bool * string option * bool) list)
+        (removed_gc_checks : (string * bool) list)
         (gc_checks : (string * bool) list)
         (mld_checks : (string * bool) list)
         (et_checks : (string * bool) list)
         ~combos:(List.map combos ~f:Bracket.Combo_match.to_string : string list)];
   [%expect {|
     ("bracket registries"
-      (gc_count 53)
+      (rules_version
+       "2026-12-14 (WotC Commander Brackets Update, 59 Game Changers)")
+      (gc_count       59)
+      (gc_unique      true)
+      (category_total 59)
+      (category_counts (
+        (Disruption            17)
+        (Tutors                15)
+        ("Resource Advantage"  11)
+        ("Permanent Fast Mana" 12)
+        ("Combo Pieces"        4)))
+      (tier_table (
+        (B1 Exhibition    "9+ turns"  (0) (0))
+        (B2 Battlecruiser "8+ turns"  (0) (0))
+        (B3 Clash         "6-7 turns" (3) (0))
+        (B4 High-Power    "5+ turns"  (6) (3))
+        (B5 Unlimited "Any turn"
+          ()
+          ())))
+      (added_gc_checks (
+        (Griselbrand         true ("Resource Advantage") false)
+        ("Sylvan Primordial" true ("Resource Advantage") false)
+        (Entomb              true (Tutors)               false)
+        ("Demonic Consultation" true (Tutors)         false)
+        ("Tainted Pact"         true (Tutors)         false)
+        ("Displacer Kitten"     true ("Combo Pieces") false)
+        ("Mana Drain"       true ("Resource Advantage")  false)
+        ("Mox Opal"         true ("Permanent Fast Mana") true)
+        ("Mox Amber"        true ("Permanent Fast Mana") true)
+        ("Gemstone Caverns" true ("Permanent Fast Mana") true)))
+      (removed_gc_checks (
+        (Biorhythm            false)
+        ("Coalition Victory"  false)
+        ("Consecrated Sphinx" false)
+        ("Panoptic Mirror"    false)
+        ("Sol Ring"           false)
+        ("Deflecting Swat"    false)))
       (gc_checks (
-        ("Rhystic Study"             true)
-        (Farewell                    true)
-        (Biorhythm                   true)
-        ("Tergrid front face"        true)
-        ("Tergrid DFC full"          true)
-        ("Sol Ring (not GC)"         false)
-        ("Deflecting Swat (removed)" false)))
+        ("Rhystic Study"      true)
+        (Farewell             true)
+        ("Tergrid front face" true)
+        ("Tergrid DFC full"   true)
+        ("Ancient Tomb PFM"   true)
+        ("Rhystic Study PFM"  false)))
       (mld_checks (
         (Armageddon                              true)
         ("Blood Moon"                            true)
@@ -1960,30 +2049,29 @@ let%expect_test "Bracket: tier progression B1..B5, floor triggers, and serializa
       mk_spell ~abilities:[ Interaction Removal ] 3 (sprintf "Removal %d" i))
     @ List.init 40 ~f:(fun i -> mk_spell 4 (sprintf "Creature %d" i))
   in
-  let r2 = Bracket.evaluate_cards ~deck_name:"Core Precon" b2_cards in
-  (* Bracket 3: 2 Game Changers + late 2-card combo *)
+  let r2 = Bracket.evaluate_cards ~deck_name:"Battlecruiser Precon" b2_cards in
+  (* Bracket 3 (Clash): 2 non-PFM Game Changers, no 2-card combos *)
   let b3_cards =
-    mk_spell ~is_commander:true 4 "Upgraded Commander"
+    mk_spell ~is_commander:true 4 "Clash Commander"
     :: mk_spell ~abilities:[ Card_draw 2 ] 3 "Rhystic Study"
     :: mk_spell ~abilities:[ Interaction Board_wipe ] 6 "Farewell"
-    :: mk_spell 5 "Exquisite Blood"
-    :: mk_spell 5 "Sanguine Bond"
     :: List.init 35 ~f:(fun i -> mk_land ~tapped:(i < 4) (sprintf "Land %d" i))
-    @ List.init 60 ~f:(fun i -> mk_spell 3 (sprintf "Synergy %d" i))
+    @ List.init 62 ~f:(fun i -> mk_spell 3 (sprintf "Synergy %d" i))
   in
-  let r3 = Bracket.evaluate_cards ~deck_name:"Upgraded Value" b3_cards in
-  (* Bracket 4: MLD + 4 Game Changers *)
+  let r3 = Bracket.evaluate_cards ~deck_name:"Clash Value" b3_cards in
+  (* Bracket 4 (High-Power): 4 Game Changers (incl. 1 Permanent Fast Mana) + late 2-card combo, no MLD *)
   let b4_cards =
-    mk_spell ~is_commander:true 3 "Optimized Commander"
-    :: mk_spell 4 "Armageddon"
+    mk_spell ~is_commander:true 3 "High-Power Commander"
     :: mk_spell 2 "Demonic Tutor"
     :: mk_spell 1 "Vampiric Tutor"
     :: mk_spell 3 "Rhystic Study"
-    :: mk_spell 2 "Cyclonic Rift"
-    :: List.init 34 ~f:(fun i -> mk_land ~tapped:false (sprintf "Dual %d" i))
+    :: mk_land ~tapped:false "Ancient Tomb"
+    :: mk_spell 5 "Exquisite Blood"
+    :: mk_spell 5 "Sanguine Bond"
+    :: List.init 33 ~f:(fun i -> mk_land ~tapped:false (sprintf "Dual %d" i))
     @ List.init 60 ~f:(fun i -> mk_spell 2 (sprintf "Goodstuff %d" i))
   in
-  let r4 = Bracket.evaluate_cards ~deck_name:"Optimized Stax" b4_cards in
+  let r4 = Bracket.evaluate_cards ~deck_name:"High-Power Combo" b4_cards in
   (* Bracket 5: cEDH shell *)
   let cedh_staple_names =
     [ "Chrome Mox"
@@ -2051,6 +2139,7 @@ let%expect_test "Bracket: tier progression B1..B5, floor triggers, and serializa
           ~min:(Bracket.Tier.short_label r.minimum_bracket)
           ~est:(Bracket.Tier.short_label r.estimated_bracket)
           ~gc:(List.length r.game_changers : int)
+          ~pfm:(List.length r.permanent_fast_mana_game_changers : int)
           ~mld:(List.length r.mass_land_denial : int)
           ~combos:(List.length r.two_card_combos : int)]);
   [%expect {|
@@ -2058,32 +2147,126 @@ let%expect_test "Bracket: tier progression B1..B5, floor triggers, and serializa
       (min    B1)
       (est    B1)
       (gc     0)
+      (pfm    0)
       (mld    0)
       (combos 0))
-    ("Core Precon"
+    ("Battlecruiser Precon"
       (min    B1)
       (est    B2)
       (gc     0)
+      (pfm    0)
       (mld    0)
       (combos 0))
-    ("Upgraded Value"
+    ("Clash Value"
       (min    B3)
       (est    B3)
       (gc     2)
+      (pfm    0)
       (mld    0)
-      (combos 1))
-    ("Optimized Stax"
+      (combos 0))
+    ("High-Power Combo"
       (min    B4)
       (est    B4)
       (gc     4)
-      (mld    1)
-      (combos 0))
+      (pfm    1)
+      (mld    0)
+      (combos 1))
     ("Blue Farm cEDH"
-      (min    B4)
+      (min    B5)
       (est    B5)
-      (gc     17)
+      (gc     19)
+      (pfm    5)
       (mld    0)
       (combos 4))
+    |}]
+;;
+
+let%expect_test "Bracket: Dec 14, 2026 floor thresholds (PFM GC, GC 4-6 / 7+, 2-card combos, MLD, rules reference)" =
+  let floor_of names =
+    let r = Bracket.evaluate_names names in
+    ( Bracket.Tier.short_label r.minimum_bracket
+    , Bracket.Tier.name r.minimum_bracket
+    , List.length r.game_changers
+    , List.length r.permanent_fast_mana_game_changers )
+  in
+  let cases =
+    [ "3_non_pfm_gcs", floor_of [ "Rhystic Study"; "Farewell"; "Cyclonic Rift" ]
+    ; ( "4_non_pfm_gcs"
+      , floor_of [ "Rhystic Study"; "Farewell"; "Cyclonic Rift"; "Demonic Tutor" ] )
+    ; ( "6_non_pfm_gcs"
+      , floor_of
+          [ "Rhystic Study"
+          ; "Farewell"
+          ; "Cyclonic Rift"
+          ; "Demonic Tutor"
+          ; "Vampiric Tutor"
+          ; "Smothering Tithe"
+          ] )
+    ; ( "7_non_pfm_gcs"
+      , floor_of
+          [ "Rhystic Study"
+          ; "Farewell"
+          ; "Cyclonic Rift"
+          ; "Demonic Tutor"
+          ; "Vampiric Tutor"
+          ; "Smothering Tithe"
+          ; "The One Ring"
+          ] )
+    ; "1_pfm_ancient_tomb", floor_of [ "Ancient Tomb" ]
+    ; "1_pfm_mox_opal", floor_of [ "Mox Opal" ]
+    ; "3_pfm_gcs", floor_of [ "Ancient Tomb"; "Mox Opal"; "Mox Amber" ]
+    ; "4_pfm_gcs", floor_of [ "Ancient Tomb"; "Mox Opal"; "Mox Amber"; "Gemstone Caverns" ]
+    ; "late_2card_combo", floor_of [ "Exquisite Blood"; "Sanguine Bond" ]
+    ; "early_2card_combo", floor_of [ "Heliod, Sun-Crowned"; "Walking Ballista" ]
+    ; "mld_armageddon", floor_of [ "Armageddon" ]
+    ]
+  in
+  let rules_ref = Bracket.format_rules_reference () in
+  let rules_ref_checks =
+    List.map
+      [ "2026-12-14"
+      ; "Battlecruiser"
+      ; "Clash"
+      ; "High-Power"
+      ; "Unlimited"
+      ; "Disruption (17)"
+      ; "Tutors (15)"
+      ; "Resource Advantage (11)"
+      ; "Permanent Fast Mana (12)"
+      ; "Combo Pieces (4)"
+      ]
+      ~f:(fun sub -> sub, String.is_substring rules_ref ~substring:sub)
+  in
+  print_s
+    [%message
+      "dec 14 floor thresholds"
+        (cases : (string * (string * string * int * int)) list)
+        (rules_ref_checks : (string * bool) list)];
+  [%expect {|
+    ("dec 14 floor thresholds"
+      (cases (
+        (3_non_pfm_gcs      (B3 Clash      3 0))
+        (4_non_pfm_gcs      (B4 High-Power 4 0))
+        (6_non_pfm_gcs      (B4 High-Power 6 0))
+        (7_non_pfm_gcs      (B5 Unlimited  7 0))
+        (1_pfm_ancient_tomb (B4 High-Power 1 1))
+        (1_pfm_mox_opal     (B4 High-Power 1 1))
+        (3_pfm_gcs          (B4 High-Power 3 3))
+        (4_pfm_gcs          (B5 Unlimited  4 4))
+        (late_2card_combo   (B4 High-Power 0 0))
+        (early_2card_combo  (B4 High-Power 0 0))
+        (mld_armageddon     (B5 Unlimited  0 0))))
+      (rules_ref_checks (
+        (2026-12-14                 true)
+        (Battlecruiser              true)
+        (Clash                      true)
+        (High-Power                 true)
+        (Unlimited                  true)
+        ("Disruption (17)"          true)
+        ("Tutors (15)"              true)
+        ("Resource Advantage (11)"  true)
+        ("Permanent Fast Mana (12)" true)
+        ("Combo Pieces (4)"         true))))
     |}]
 ;;
 
@@ -2098,27 +2281,32 @@ let%expect_test "Bracket: real repo playgroup_pod.json evaluates cleanly across 
           ~est:(Bracket.Tier.short_label r.estimated_bracket)
           ~min:(Bracket.Tier.short_label r.minimum_bracket)
           ~gc:(List.length r.game_changers : int)
+          ~pfm:(List.length r.permanent_fast_mana_game_changers : int)
           ~combos:(List.length r.two_card_combos : int)]);
   [%expect {|
     (Seat_0
       (est    B3)
       (min    B3)
-      (gc     3)
+      (gc     2)
+      (pfm    0)
       (combos 0))
     (Seat_1
-      (est    B3)
-      (min    B3)
+      (est    B4)
+      (min    B4)
       (gc     2)
+      (pfm    0)
       (combos 1))
     (Seat_2
       (est    B3)
       (min    B3)
       (gc     3)
+      (pfm    0)
       (combos 0))
     (Seat_3
-      (est    B3)
-      (min    B3)
+      (est    B4)
+      (min    B4)
       (gc     2)
+      (pfm    1)
       (combos 0))
     |}]
 ;;
@@ -2210,7 +2398,7 @@ let%expect_test "Bracket: edge cases (Panoptic Mirror, Emrakul, Beacon, empty/0-
     ("bracket edge cases"
       (empty_est          B1)
       (zero_qty_mld       0)
-      (panoptic_alone_min B3)
+      (panoptic_alone_min B1)
       (panoptic_alone_et  0)
       (panoptic_alone_cmdrs ("Urza, Chief Artificer"))
       (panoptic_loop_min      B4)
@@ -2221,7 +2409,7 @@ let%expect_test "Bracket: edge cases (Panoptic Mirror, Emrakul, Beacon, empty/0-
       (beacon_repeatable      true)
       (override_gc ("Custom Staple"))
       (override_min         B3)
-      (no_catalog_est       B4)
+      (no_catalog_est       B5)
       (flare_not_free_inter false)
       (nether_void_not_mld  false))
     |}]
@@ -2535,5 +2723,262 @@ let%expect_test "Mana solver clamps negative Cost.t fields without OOB crash or 
       (ok1         true)
       (ok2         true)
       (minor_words 0))
+    |}]
+;;
+
+let%expect_test "Quickcheck property tests: December 14, 2026 Commander Brackets partition, hard floors, and monotonicity" =
+  (* 1. Exact 59-card partition invariant across the 5 official categories *)
+  let expected_counts =
+    [ Bracket.Game_changer_category.Disruption, 17
+    ; Tutors, 15
+    ; Resource_advantage, 11
+    ; Permanent_fast_mana, 12
+    ; Combo_pieces, 4
+    ]
+  in
+  let actual_counts =
+    List.map Bracket.game_changers_by_category ~f:(fun (cat, cards) ->
+      cat, List.length cards)
+  in
+  require_equal
+    (module struct
+      type t = (Bracket.Game_changer_category.t * int) list [@@deriving sexp_of, equal]
+    end)
+    expected_counts
+    actual_counts;
+  let all_cat_cards = List.concat_map Bracket.game_changers_by_category ~f:snd in
+  let unique_cat_cards = List.dedup_and_sort all_cat_cards ~compare:String.compare in
+  require_equal (module Int) (List.length all_cat_cards) 59;
+  require_equal (module Int) (List.length unique_cat_cards) 59;
+  require_equal
+    (module struct
+      type t = string list [@@deriving sexp_of, equal]
+    end)
+    unique_cat_cards
+    Bracket.game_changers;
+  List.iter Bracket.game_changers_by_category ~f:(fun (cat, cards) ->
+    List.iter cards ~f:(fun card ->
+      require (Bracket.is_game_changer card);
+      require_equal
+        (module struct
+          type t = Bracket.Game_changer_category.t option [@@deriving sexp_of, equal]
+        end)
+        (Bracket.game_changer_category card)
+        (Some cat);
+      require_equal
+        (module Bool)
+        (Bracket.is_permanent_fast_mana_game_changer card)
+        (Bracket.Game_changer_category.equal cat Permanent_fast_mana)));
+  (* 2. Quickcheck generators over randomized Commander decks *)
+  let pfm_pool =
+    List.Assoc.find_exn
+      Bracket.game_changers_by_category
+      ~equal:Bracket.Game_changer_category.equal
+      Permanent_fast_mana
+  in
+  let non_pfm_pool =
+    List.concat_map Bracket.game_changers_by_category ~f:(fun (cat, cards) ->
+      if Bracket.Game_changer_category.equal cat Permanent_fast_mana then [] else cards)
+  in
+  let basic_lands = [ "Plains"; "Island"; "Swamp"; "Mountain"; "Forest" ] in
+  let filler_non_gcs =
+    [ "Arcane Signet"
+    ; "Beast Within"
+    ; "Command Tower"
+    ; "Counterspell"
+    ; "Cultivate"
+    ; "Eternal Witness"
+    ; "Harmonize"
+    ; "Kodama's Reach"
+    ; "Lightning Greaves"
+    ; "Llanowar Elves"
+    ; "Mulldrifter"
+    ; "Rampant Growth"
+    ; "Sol Ring"
+    ; "Solemn Simulacrum"
+    ; "Swiftfoot Boots"
+    ; "Swords to Plowshares"
+    ]
+  in
+  let mld_pool =
+    [ "Armageddon"
+    ; "Back to Basics"
+    ; "Blood Moon"
+    ; "Obliterate"
+    ; "Ruination"
+    ; "Stasis"
+    ; "Winter Orb"
+    ]
+  in
+  let combo_pool =
+    [ "Heliod, Sun-Crowned", "Walking Ballista"
+    ; "Isochron Scepter", "Dramatic Reversal"
+    ; "Kiki-Jiki, Mirror Breaker", "Zealous Conscripts"
+    ; "Devoted Druid", "Vizier of Remedies"
+    ; "Exquisite Blood", "Sanguine Bond"
+    ; "Niv-Mizzet, Parun", "Curiosity"
+    ; "Scurry Oak", "Ivy Lane Denizen"
+    ]
+  in
+  List.iter filler_non_gcs ~f:(fun card ->
+    require (not (Bracket.is_game_changer card));
+    require (not (Bracket.is_permanent_fast_mana_game_changer card));
+    require (Option.is_none (Bracket.game_changer_category card)));
+  let gen_subset_from pool ~zero_weight ~max_k =
+    let open Quickcheck.Generator.Let_syntax in
+    let hi = Int.min max_k (List.length pool) in
+    let%bind k =
+      Quickcheck.Generator.weighted_union
+        [ zero_weight, return 0; 1.0 -. zero_weight, Int.gen_incl 1 hi ]
+    in
+    let%map perm = List.gen_permutations pool in
+    List.take perm k
+  in
+  let deck_gen =
+    let open Quickcheck.Generator.Let_syntax in
+    let%bind n_basics = Int.gen_incl 1 5 in
+    let%bind basics = List.gen_with_length n_basics (Quickcheck.Generator.of_list basic_lands) in
+    let%bind fillers = gen_subset_from filler_non_gcs ~zero_weight:0.15 ~max_k:10 in
+    let%bind non_pfm_gcs = gen_subset_from non_pfm_pool ~zero_weight:0.35 ~max_k:9 in
+    let%bind pfm_gcs = gen_subset_from pfm_pool ~zero_weight:0.45 ~max_k:5 in
+    let%bind opt_mld =
+      Quickcheck.Generator.weighted_union
+        [ 0.7, return None
+        ; 0.3, Quickcheck.Generator.map (Quickcheck.Generator.of_list mld_pool) ~f:Option.some
+        ]
+    in
+    let%bind opt_combo =
+      Quickcheck.Generator.weighted_union
+        [ 0.65, return None
+        ; ( 0.35
+          , Quickcheck.Generator.map (Quickcheck.Generator.of_list combo_pool) ~f:Option.some
+          )
+        ]
+    in
+    let%bind add_gc = Quickcheck.Generator.of_list non_pfm_pool in
+    let%bind add_pfm = Quickcheck.Generator.of_list pfm_pool in
+    let%bind add_mld = Quickcheck.Generator.of_list mld_pool in
+    let%map add_combo = Quickcheck.Generator.of_list combo_pool in
+    basics, fillers, non_pfm_gcs, pfm_gcs, opt_mld, opt_combo, add_gc, add_pfm, add_mld, add_combo
+  in
+  let trials_run = ref 0 in
+  let saw_zero_gc = ref false in
+  let saw_1_3_gc = ref false in
+  let saw_4_6_gc = ref false in
+  let saw_7plus_gc = ref false in
+  let saw_1_3_pfm = ref false in
+  let saw_4plus_pfm = ref false in
+  let saw_combo = ref false in
+  let saw_mld = ref false in
+  Quickcheck.test
+    ~seed:(`Deterministic "quadrille-commander-brackets-dec14-2026")
+    ~trials:200
+    deck_gen
+    ~f:(fun
+         ( basics
+         , fillers
+         , non_pfm_gcs
+         , pfm_gcs
+         , opt_mld
+         , opt_combo
+         , add_gc
+         , add_pfm
+         , add_mld
+         , (add_c1, add_c2) ) ->
+      incr trials_run;
+      let mld_list = Option.to_list opt_mld in
+      let combo_list =
+        match opt_combo with
+        | None -> []
+        | Some (a, b) -> [ a; b ]
+      in
+      let names = basics @ fillers @ non_pfm_gcs @ pfm_gcs @ mld_list @ combo_list in
+      let r = Bracket.evaluate_names ~commanders:[ "Atraxa, Praetors' Voice" ] names in
+      let min_int = Bracket.Tier.to_int r.minimum_bracket in
+      let est_int = Bracket.Tier.to_int r.estimated_bracket in
+      let gc_count = List.length r.game_changers in
+      let pfm_count = List.length r.permanent_fast_mana_game_changers in
+      let has_mld = not (List.is_empty r.mass_land_denial) in
+      let has_combo = not (List.is_empty r.two_card_combos) in
+      (* Estimated bracket can never be below minimum hard floor *)
+      assert (min_int <= est_int);
+      (* PFM GCs are always a subset of all GCs and match exact predicate *)
+      assert (pfm_count <= gc_count);
+      List.iter r.game_changers ~f:(fun c ->
+        assert (
+          Bool.equal
+            (Bracket.is_permanent_fast_mana_game_changer c)
+            ([%equal: Bracket.Game_changer_category.t option]
+               (Bracket.game_changer_category c)
+               (Some Permanent_fast_mana))));
+      (* Exact Dec 14, 2026 hard-floor laws *)
+      if gc_count = 0 && (not has_mld) && (not has_combo) && not r.extra_turn_chaining
+      then (
+        saw_zero_gc := true;
+        assert (min_int <= Bracket.Tier.to_int Bracket_2));
+      if gc_count >= 1 && gc_count <= 3
+      then (
+        saw_1_3_gc := true;
+        assert (min_int >= Bracket.Tier.to_int Bracket_3));
+      if gc_count >= 4 && gc_count <= 6
+      then (
+        saw_4_6_gc := true;
+        assert (min_int >= Bracket.Tier.to_int Bracket_4));
+      if gc_count >= 7
+      then (
+        saw_7plus_gc := true;
+        assert (min_int = Bracket.Tier.to_int Bracket_5));
+      if pfm_count >= 1 && pfm_count <= 3
+      then (
+        saw_1_3_pfm := true;
+        assert (min_int >= Bracket.Tier.to_int Bracket_4));
+      if pfm_count >= 4
+      then (
+        saw_4plus_pfm := true;
+        assert (min_int = Bracket.Tier.to_int Bracket_5));
+      if has_combo
+      then (
+        saw_combo := true;
+        assert (min_int >= Bracket.Tier.to_int Bracket_4));
+      if has_mld
+      then (
+        saw_mld := true;
+        assert (min_int = Bracket.Tier.to_int Bracket_5));
+      (* Monotonicity: adding any GC, PFM GC, MLD card, or 2-card combo never lowers minimum_bracket *)
+      let check_monotone extra =
+        let r' =
+          Bracket.evaluate_names
+            ~commanders:[ "Atraxa, Praetors' Voice" ]
+            (names @ extra)
+        in
+        assert (Bracket.Tier.to_int r'.minimum_bracket >= min_int)
+      in
+      check_monotone [ add_gc ];
+      check_monotone [ add_pfm ];
+      check_monotone [ add_mld ];
+      check_monotone [ add_c1; add_c2 ]);
+  print_s
+    [%message
+      "bracket quickcheck"
+        ~trials:(!trials_run : int)
+        ~saw_zero_gc:(!saw_zero_gc : bool)
+        ~saw_1_3_gc:(!saw_1_3_gc : bool)
+        ~saw_4_6_gc:(!saw_4_6_gc : bool)
+        ~saw_7plus_gc:(!saw_7plus_gc : bool)
+        ~saw_1_3_pfm:(!saw_1_3_pfm : bool)
+        ~saw_4plus_pfm:(!saw_4plus_pfm : bool)
+        ~saw_combo:(!saw_combo : bool)
+        ~saw_mld:(!saw_mld : bool)];
+  [%expect {|
+    ("bracket quickcheck"
+      (trials        200)
+      (saw_zero_gc   true)
+      (saw_1_3_gc    true)
+      (saw_4_6_gc    true)
+      (saw_7plus_gc  true)
+      (saw_1_3_pfm   true)
+      (saw_4plus_pfm true)
+      (saw_combo     true)
+      (saw_mld       true))
     |}]
 ;;

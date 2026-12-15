@@ -277,7 +277,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
     return (
       <div className={areaClasses.join(' ')}>
         <div
-          className={`player-header ${
+          className={`player-header ${!isSelf ? 'is-opp-header' : ''} ${
             pendingPickMode === 'arrow' || (pendingPickMode === 'rules-target' && isLegalTargetPlayer)
               ? 'pick-target'
               : ''
@@ -294,217 +294,340 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
             }
           }}
         >
-          <div className="player-name">
-            <span className="seat-index">{seatNumberLabel}</span>
-            <span className="seat-pip" style={{ background: accentColor }} />
-            <span className="player-name-text">{player.name}</span>
-            {isSelectedTargetPlayer && <span className="tag target-picked">✓ TARGET</span>}
-            {!isSelectedTargetPlayer && isLegalTargetPlayer && (
-              <span className="tag target-legal">TARGET</span>
-            )}
-            {isSelf && <span className="tag self">You</span>}
-            {botInfo && (
-              <>
-                <span
-                  className={`tag bot ${botInfo.paused ? 'paused' : ''}`}
-                  title={`${botInfo.deck_name} — ${botInfo.status}`}
-                >
-                  BOT · {botInfo.persona[0]} · {botInfo.engine[0] === 'Sparky_llm' ? 'Sparky' : 'Heuristic'}
-                </span>
-                {botInfo.status.includes('Thinking') && (
-                  <span className="tag bot-thinking">Thinking…</span>
+          {isSelf ? (
+            <>
+              <div className="player-name">
+                <span className="seat-index">{seatNumberLabel}</span>
+                <span className="seat-pip" style={{ background: accentColor }} />
+                <span className="player-name-text">{player.name}</span>
+                {isSelectedTargetPlayer && <span className="tag target-picked">✓ TARGET</span>}
+                {!isSelectedTargetPlayer && isLegalTargetPlayer && (
+                  <span className="tag target-legal">TARGET</span>
                 )}
-                {botInfo.status.includes('fallback') && (
-                  <span className="tag bot-fallback" title={botInfo.status}>Fallback</span>
+                <span className="tag self">You</span>
+                {isActiveTurn && <span className="tag turn">Turn</span>}
+                {hasPriority && <span className="tag prio">Priority</span>}
+                {rulesPlayerMeta && !rulesPlayerMeta.alive && (
+                  <span className="tag eliminated">Eliminated</span>
                 )}
-                {botInfo.paused && <span className="tag bot-paused">Paused</span>}
-                {canControlBot && onControlBot && (
-                  <span className="bot-controls" onClick={(e) => e.stopPropagation()}>
+                {rulesPlayerMeta?.standing_yield && (
+                  <span className="tag autopass" title="Active standing yield">
+                    Yield: {formatStandingYield(rulesPlayerMeta.standing_yield)}
+                  </span>
+                )}
+                {!isRulesActive && autoPassLabel && <span className="tag autopass">{autoPassLabel}</span>}
+              </div>
+
+              <div className="life-dial" onClick={(e) => e.stopPropagation()}>
+                {canAct && !isRulesActive && (
+                  <>
                     <button
-                      className="bot-ctrl-btn"
-                      title={botInfo.paused ? 'Resume bot' : 'Pause bot'}
-                      onClick={() => onControlBot(player.seat, botInfo.paused ? ['Resume'] : ['Pause'])}
+                      className="life-btn"
+                      title="-5 life"
+                      onClick={() => onCommand(cmd.adjustLife(player.seat, -5))}
                     >
-                      {botInfo.paused ? '▶' : '⏸'}
+                      -5
                     </button>
-                    {!isRulesActive && (
-                      <button
-                        className="bot-ctrl-btn danger"
-                        title="Disconnect bot from this seat"
-                        onClick={() => onControlBot(player.seat, ['Remove'])}
-                      >
-                        ✕
-                      </button>
+                    <button
+                      className="life-btn"
+                      title="-1 life"
+                      onClick={() => onCommand(cmd.adjustLife(player.seat, -1))}
+                    >
+                      −
+                    </button>
+                  </>
+                )}
+                <span
+                  className={`life-val ${player.life <= 10 ? 'low' : ''} ${player.life <= 0 ? 'danger' : ''} ${isRulesActive ? 'is-locked' : ''}`}
+                  title={isRulesActive ? 'Life total (tracked by CR rules engine)' : 'Click to set exact life total'}
+                  onClick={() => {
+                    if (!canAct || isRulesActive) return;
+                    const str = window.prompt(`Set ${player.name}'s life total:`, String(player.life));
+                    if (str !== null) {
+                      const n = parseInt(str, 10);
+                      if (!Number.isNaN(n)) onCommand(cmd.setLife(player.seat, n));
+                    }
+                  }}
+                >
+                  {player.life}
+                </span>
+                {canAct && !isRulesActive && (
+                  <>
+                    <button
+                      className="life-btn"
+                      title="+1 life"
+                      onClick={() => onCommand(cmd.adjustLife(player.seat, 1))}
+                    >
+                      +
+                    </button>
+                    <button
+                      className="life-btn"
+                      title="+5 life"
+                      onClick={() => onCommand(cmd.adjustLife(player.seat, 5))}
+                    >
+                      +5
+                    </button>
+                  </>
+                )}
+                {seatPopups.map((p) => (
+                  <span
+                    key={p.id}
+                    className={`life-float-popup ${p.delta > 0 ? 'heal' : 'dmg'}`}
+                  >
+                    {p.delta > 0 ? `+${p.delta}` : p.delta}
+                  </span>
+                ))}
+              </div>
+
+              <div className="player-counters" onClick={(e) => e.stopPropagation()}>
+                {rulesPlayerMeta && (
+                  <span
+                    className="counter-chip static-chip mana-chip"
+                    title={`Untapped mana sources: ${rulesPlayerMeta.open_mana_sources}${
+                      activeManaPool.length > 0
+                        ? ` · Floating: ${activeManaPool.map(([c, n]) => `${n}${c}`).join(' ')}`
+                        : ''
+                    }`}
+                  >
+                    ◇ {rulesPlayerMeta.open_mana_sources}
+                    {activeManaPool.length > 0 && (
+                      <span className="mana-pool-inline">
+                        {' '}
+                        ({activeManaPool.map(([c, n]) => `${n}${c}`).join('')})
+                      </span>
                     )}
                   </span>
                 )}
-              </>
-            )}
-            {isActiveTurn && <span className="tag turn">Turn</span>}
-            {hasPriority && <span className="tag prio">Priority</span>}
-            {rulesPlayerMeta && !rulesPlayerMeta.alive && (
-              <span className="tag eliminated">Eliminated</span>
-            )}
-            {rulesPlayerMeta?.standing_yield && (
-              <span className="tag autopass" title="Active standing yield">
-                Yield: {formatStandingYield(rulesPlayerMeta.standing_yield)}
-              </span>
-            )}
-            {!isRulesActive && autoPassLabel && <span className="tag autopass">{autoPassLabel}</span>}
-          </div>
-
-          <div className="life-dial" onClick={(e) => e.stopPropagation()}>
-            {canAct && !isRulesActive && (
-              <>
-                <button
-                  className="life-btn"
-                  title="-5 life"
-                  onClick={() => onCommand(cmd.adjustLife(player.seat, -5))}
-                >
-                  -5
-                </button>
-                <button
-                  className="life-btn"
-                  title="-1 life"
-                  onClick={() => onCommand(cmd.adjustLife(player.seat, -1))}
-                >
-                  −
-                </button>
-              </>
-            )}
-            <span
-              className={`life-val ${player.life <= 10 ? 'low' : ''} ${player.life <= 0 ? 'danger' : ''} ${isRulesActive ? 'is-locked' : ''}`}
-              title={isRulesActive ? 'Life total (tracked by CR rules engine)' : 'Click to set exact life total'}
-              onClick={() => {
-                if (!canAct || isRulesActive) return;
-                const str = window.prompt(`Set ${player.name}'s life total:`, String(player.life));
-                if (str !== null) {
-                  const n = parseInt(str, 10);
-                  if (!Number.isNaN(n)) onCommand(cmd.setLife(player.seat, n));
-                }
-              }}
-            >
-              {player.life}
-            </span>
-            {canAct && !isRulesActive && (
-              <>
-                <button
-                  className="life-btn"
-                  title="+1 life"
-                  onClick={() => onCommand(cmd.adjustLife(player.seat, 1))}
-                >
-                  +
-                </button>
-                <button
-                  className="life-btn"
-                  title="+5 life"
-                  onClick={() => onCommand(cmd.adjustLife(player.seat, 5))}
-                >
-                  +5
-                </button>
-              </>
-            )}
-
-            {/* Floating Life Delta Popups (-3 / +2) */}
-            {seatPopups.map((p) => (
-              <span
-                key={p.id}
-                className={`life-float-popup ${p.delta > 0 ? 'heal' : 'dmg'}`}
-              >
-                {p.delta > 0 ? `+${p.delta}` : p.delta}
-              </span>
-            ))}
-          </div>
-
-          <div className="player-counters" onClick={(e) => e.stopPropagation()}>
-            {rulesPlayerMeta && (
-              <span
-                className="counter-chip static-chip mana-chip"
-                title={`Untapped mana sources: ${rulesPlayerMeta.open_mana_sources}${
-                  activeManaPool.length > 0
-                    ? ` · Floating: ${activeManaPool.map(([c, n]) => `${n}${c}`).join(' ')}`
-                    : ''
-                }`}
-              >
-                ◇ {rulesPlayerMeta.open_mana_sources}
-                {activeManaPool.length > 0 && (
-                  <span className="mana-pool-inline">
-                    {' '}
-                    ({activeManaPool.map(([c, n]) => `${n}${c}`).join('')})
-                  </span>
-                )}
-              </span>
-            )}
-            {isSelf ? (
-              <CmdrDamageTrack
-                maxDamage={maxCmdrDmg}
-                onClick={() => onOpenPlayerDetails(player.seat)}
-              />
-            ) : (
-              <button
-                className={`counter-chip ${maxCmdrDmg >= 15 ? 'warn-chip' : ''}`}
-                onClick={() => onOpenPlayerDetails(player.seat)}
-                title="Commander damage & player counters"
-              >
-                CD{maxCmdrDmg > 0 ? ` ${maxCmdrDmg}` : ''}
-              </button>
-            )}
-            {counterEntries.map(([k, v]) => (
-              <button
-                key={k}
-                className="counter-chip"
-                onClick={() => onOpenPlayerDetails(player.seat)}
-              >
-                {k}: {v}
-              </button>
-            ))}
-            {!isSelf && (
-              <span className="counter-chip static-chip" title="Cards in hand">
-                ✋ {player.hand_count}
-              </span>
-            )}
-            {player.commander_casts.map((c) => (
-              <span
-                key={c.commander_name}
-                className="counter-chip static-chip"
-                title="Commander cast tax (+2 per cast)"
-              >
-                Tax +{c.count * 2}
-              </span>
-            ))}
-          </div>
-
-          <div className="player-header-actions" onClick={(e) => e.stopPropagation()}>
-            {isSelf && canAct && (
-              <>
-                {!isRulesActive && (
+                <CmdrDamageTrack
+                  maxDamage={maxCmdrDmg}
+                  onClick={() => onOpenPlayerDetails(player.seat)}
+                />
+                {counterEntries.map(([k, v]) => (
                   <button
-                    className="mini-hud-btn"
-                    onClick={handleTidyBoard}
-                    title="Auto-Lanes: organize creatures, artifacts/enchantments, and lands cleanly"
+                    key={k}
+                    className="counter-chip"
+                    onClick={() => onOpenPlayerDetails(player.seat)}
                   >
-                    ✦ Tidy Board
+                    {k}: {v}
                   </button>
+                ))}
+                {player.commander_casts.map((c) => (
+                  <span
+                    key={c.commander_name}
+                    className="counter-chip static-chip"
+                    title="Commander cast tax (+2 per cast)"
+                  >
+                    Tax +{c.count * 2}
+                  </span>
+                ))}
+              </div>
+
+              <div className="player-header-actions" onClick={(e) => e.stopPropagation()}>
+                {canAct && (
+                  <>
+                    {!isRulesActive && (
+                      <button
+                        className="mini-hud-btn"
+                        onClick={handleTidyBoard}
+                        title="Auto-Lanes: organize creatures, artifacts/enchantments, and lands cleanly"
+                      >
+                        ✦ Tidy Board
+                      </button>
+                    )}
+                    <button
+                      className={`mini-hud-btn ${ui.autoStackIdentical ? 'active' : ''}`}
+                      onClick={() => tableStore.setAutoStackIdentical(!ui.autoStackIdentical)}
+                      title="Auto-group identical untapped tokens & basic lands with ×N badge"
+                    >
+                      ×N Stack
+                    </button>
+                  </>
                 )}
-                <button
-                  className={`mini-hud-btn ${ui.autoStackIdentical ? 'active' : ''}`}
-                  onClick={() => tableStore.setAutoStackIdentical(!ui.autoStackIdentical)}
-                  title="Auto-group identical untapped tokens & basic lands with ×N badge"
-                >
-                  ×N Stack
-                </button>
-              </>
-            )}
-            {!isSelf && (
-              <button
-                className="mini-hud-btn focus-btn"
-                onClick={() => tableStore.setFocusedOpponent(player.seat)}
-                title={`Expand ${player.name}'s battlefield for close inspection`}
-              >
-                ⤢ Focus
-              </button>
-            )}
-          </div>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="opp-header-row-top">
+                <div className="player-name opp-player-name">
+                  <span className="seat-index">{seatNumberLabel}</span>
+                  <span className="seat-pip" style={{ background: accentColor }} />
+                  <span className="player-name-text" title={player.name}>
+                    {player.name}
+                  </span>
+                  {isSelectedTargetPlayer && <span className="tag target-picked">✓ TARGET</span>}
+                  {!isSelectedTargetPlayer && isLegalTargetPlayer && (
+                    <span className="tag target-legal">TARGET</span>
+                  )}
+                  {isActiveTurn && <span className="tag turn">Turn</span>}
+                  {hasPriority && <span className="tag prio">Priority</span>}
+                  {botInfo?.status.includes('Thinking') && (
+                    <span className="tag bot-thinking">Thinking…</span>
+                  )}
+                  {botInfo?.status.includes('fallback') && (
+                    <span className="tag bot-fallback" title={botInfo.status}>
+                      Fallback
+                    </span>
+                  )}
+                  {botInfo?.paused && <span className="tag bot-paused">Paused</span>}
+                  {rulesPlayerMeta && !rulesPlayerMeta.alive && (
+                    <span className="tag eliminated">Eliminated</span>
+                  )}
+                </div>
+
+                <div className="life-dial" onClick={(e) => e.stopPropagation()}>
+                  {canAct && !isRulesActive && (
+                    <>
+                      <button
+                        className="life-btn"
+                        title="-5 life"
+                        onClick={() => onCommand(cmd.adjustLife(player.seat, -5))}
+                      >
+                        -5
+                      </button>
+                      <button
+                        className="life-btn"
+                        title="-1 life"
+                        onClick={() => onCommand(cmd.adjustLife(player.seat, -1))}
+                      >
+                        −
+                      </button>
+                    </>
+                  )}
+                  <span
+                    className={`life-val ${player.life <= 10 ? 'low' : ''} ${player.life <= 0 ? 'danger' : ''} ${isRulesActive ? 'is-locked' : ''}`}
+                    title={isRulesActive ? 'Life total (tracked by CR rules engine)' : 'Click to set exact life total'}
+                    onClick={() => {
+                      if (!canAct || isRulesActive) return;
+                      const str = window.prompt(`Set ${player.name}'s life total:`, String(player.life));
+                      if (str !== null) {
+                        const n = parseInt(str, 10);
+                        if (!Number.isNaN(n)) onCommand(cmd.setLife(player.seat, n));
+                      }
+                    }}
+                  >
+                    {player.life}
+                  </span>
+                  {canAct && !isRulesActive && (
+                    <>
+                      <button
+                        className="life-btn"
+                        title="+1 life"
+                        onClick={() => onCommand(cmd.adjustLife(player.seat, 1))}
+                      >
+                        +
+                      </button>
+                      <button
+                        className="life-btn"
+                        title="+5 life"
+                        onClick={() => onCommand(cmd.adjustLife(player.seat, 5))}
+                      >
+                        +5
+                      </button>
+                    </>
+                  )}
+                  {seatPopups.map((p) => (
+                    <span
+                      key={p.id}
+                      className={`life-float-popup ${p.delta > 0 ? 'heal' : 'dmg'}`}
+                    >
+                      {p.delta > 0 ? `+${p.delta}` : p.delta}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+              <div className="opp-header-row-sub">
+                <div className="player-counters" onClick={(e) => e.stopPropagation()}>
+                  {rulesPlayerMeta && (
+                    <span
+                      className="counter-chip static-chip mana-chip"
+                      title={`Untapped mana sources: ${rulesPlayerMeta.open_mana_sources}${
+                        activeManaPool.length > 0
+                          ? ` · Floating: ${activeManaPool.map(([c, n]) => `${n}${c}`).join(' ')}`
+                          : ''
+                      }`}
+                    >
+                      ◇ {rulesPlayerMeta.open_mana_sources}
+                      {activeManaPool.length > 0 && (
+                        <span className="mana-pool-inline">
+                          {' '}
+                          ({activeManaPool.map(([c, n]) => `${n}${c}`).join('')})
+                        </span>
+                      )}
+                    </span>
+                  )}
+                  <button
+                    className={`counter-chip ${maxCmdrDmg >= 15 ? 'warn-chip' : ''}`}
+                    onClick={() => onOpenPlayerDetails(player.seat)}
+                    title="Commander damage & player counters"
+                  >
+                    CD{maxCmdrDmg > 0 ? ` ${maxCmdrDmg}` : ''}
+                  </button>
+                  <span className="counter-chip static-chip" title="Cards in hand">
+                    ✋ {player.hand_count}
+                  </span>
+                  {counterEntries.map(([k, v]) => (
+                    <button
+                      key={k}
+                      className="counter-chip"
+                      onClick={() => onOpenPlayerDetails(player.seat)}
+                    >
+                      {k}: {v}
+                    </button>
+                  ))}
+                  {player.commander_casts.map((c) => (
+                    <span
+                      key={c.commander_name}
+                      className="counter-chip static-chip"
+                      title="Commander cast tax (+2 per cast)"
+                    >
+                      Tax +{c.count * 2}
+                    </span>
+                  ))}
+                  {botInfo && (
+                    <span
+                      className={`tag bot opp-bot-tag ${botInfo.paused ? 'paused' : ''}`}
+                      title={`${botInfo.deck_name} · ${botInfo.persona[0]} · ${botInfo.status}`}
+                    >
+                      {botInfo.engine[0] === 'Sparky_llm' ? 'Sparky' : 'Bot'}
+                    </span>
+                  )}
+                  {botInfo && canControlBot && onControlBot && (
+                    <span className="bot-controls" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        className="bot-ctrl-btn"
+                        title={botInfo.paused ? 'Resume bot' : 'Pause bot'}
+                        onClick={() =>
+                          onControlBot(player.seat, botInfo.paused ? ['Resume'] : ['Pause'])
+                        }
+                      >
+                        {botInfo.paused ? '▶' : '⏸'}
+                      </button>
+                      {!isRulesActive && (
+                        <button
+                          className="bot-ctrl-btn danger"
+                          title="Disconnect bot from this seat"
+                          onClick={() => onControlBot(player.seat, ['Remove'])}
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </span>
+                  )}
+                </div>
+
+                <div className="player-header-actions" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    className="mini-hud-btn focus-btn"
+                    onClick={() => tableStore.setFocusedOpponent(player.seat)}
+                    title={`Expand ${player.name}'s battlefield for close inspection`}
+                  >
+                    ⤢ Focus
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
         </div>
 
         <div className="player-body">

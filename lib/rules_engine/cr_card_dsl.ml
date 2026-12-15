@@ -324,6 +324,13 @@ module Mana_ability_spec = struct
     | Treasure_sac
     | Moonsnare_tap_other
     | Vivi_power_mana
+    | Colored_amount of
+        { colors : Card.Color.t list
+        ; amount : int
+        ; any_color : bool
+        ; life_cost : int
+        ; sacrifice_self : bool
+        }
   [@@deriving sexp, compare, equal]
 end
 
@@ -488,6 +495,36 @@ module Effect = struct
     | Torrential_gearhulk_etb
     | Return_self_from_gy_to_hand
     | Revival_revenge
+    | Reanimate_gy_card of
+        { spec : Target_spec.t
+        ; any_gy : bool
+        ; tapped : bool
+        ; lose_mv_life : bool
+        }
+    | Board_wipe_by_types of
+        { types : Card.Card_type.t list
+        ; exile : bool
+        ; opp_only : bool
+        ; exclude_self : bool
+        ; max_mv : int option
+        }
+    | Search_library of
+        { card_types : Card.Card_type.t list
+        ; basic_only : bool
+        ; land_subtypes : Basic_land_type.t list option
+        ; to_zone : Zone.t
+        ; to_top : bool
+        ; tapped : bool
+        ; count : int
+        }
+    | Each_opp_discards of int
+    | Target_player_discards of int
+    | Wheel of
+        { each_player : bool
+        ; draw : int
+        }
+    | Deal_damage_x_to_target
+    | Flicker_target
     | Modal of
         { header : string
         ; min_choices : int
@@ -505,16 +542,22 @@ module Trigger_event = struct
     | On_etb_own_artifact
     | On_etb_opp_creature
     | On_etb_opp_land
+    | On_etb_own_land
+    | On_etb_own_creature
     | On_ltb_self
     | On_dies_self
     | On_dies_any_creature
+    | On_dies_own_creature
     | On_you_cast_any_spell
     | On_you_cast_noncreature
+    | On_you_cast_creature
+    | On_you_cast_enchantment
     | On_you_cast_instant_or_sorcery
     | On_you_cast_artifact
     | On_you_cast_black_spell
     | On_any_player_casts_spell
     | On_any_player_casts_second_spell
+    | On_opp_casts_spell
     | On_opp_casts_noncreature
     | On_opp_casts_second_spell
     | On_you_draw
@@ -587,6 +630,7 @@ module Activation_cost = struct
     ; sacrifice_self : bool
     ; sacrifice_artifacts : int
     ; sacrifice_nonlands : int
+    ; sacrifice_creatures : int [@sexp.default 0]
     ; pay_life : int
     ; pay_commander_colors_life : bool
     ; discard_card : bool
@@ -602,6 +646,7 @@ module Activation_cost = struct
     ; sacrifice_self = false
     ; sacrifice_artifacts = 0
     ; sacrifice_nonlands = 0
+    ; sacrifice_creatures = 0
     ; pay_life = 0
     ; pay_commander_colors_life = false
     ; discard_card = false
@@ -676,6 +721,21 @@ module Static_def = struct
     | Humility_all_creatures_1_1
     | Dress_down_remove_abilities
     | Rest_in_peace_exile_gy
+    | Lord_buff of
+        { power : int
+        ; toughness : int
+        ; keywords : Cr_keyword.t list
+        ; other_only : bool
+        ; subtype : Subtype.t option
+        ; opp_only : bool
+        }
+    | Attached_modify_pt of int * int
+    | Cost_reduction of
+        { card_types : Card.Card_type.t list
+        ; colors : Card.Color.t list
+        ; amount : int
+        }
+    | Additional_land_drops of int
   [@@deriving sexp, compare, equal]
 end
 
@@ -713,7 +773,46 @@ module Card_def = struct
     ; activated : Activated_ability_def.t list
     ; statics : Static_def.t list
     }
-  [@@deriving sexp]
+  [@@deriving sexp, compare, equal]
+
+  let yojson_of_t (t : t) : Yojson.Safe.t =
+    `String (Sexp.to_string_mach (sexp_of_t t))
+  ;;
+
+  let t_of_yojson : Yojson.Safe.t -> t = function
+    | `String s -> t_of_sexp (Sexp.of_string s)
+    | other ->
+      failwithf
+        "Card_def.t_of_yojson: expected string Sexp, got %s"
+        (Yojson.Safe.to_string other)
+        ()
+  ;;
+
+  let default ~name ~coverage : t =
+    { name
+    ; coverage
+    ; is_planeswalker = false
+    ; mana_cost_override = None
+    ; extra_keywords = []
+    ; subtypes = []
+    ; land_etb = Land_etb_condition.Always_untapped
+    ; mana_abilities = []
+    ; spell_target = Target_spec.No_target
+    ; spell_effect = Effect.Nop
+    ; overload = None
+    ; flashback = None
+    ; cycling = None
+    ; channel = None
+    ; free_if_commander = false
+    ; additional_life_or_discard = None
+    ; additional_pay_x_life = false
+    ; aura_target = None
+    ; mdfc_land = None
+    ; triggers = []
+    ; activated = []
+    ; statics = []
+    }
+  ;;
 end
 
 let base_def
@@ -2792,12 +2891,96 @@ let all_card_defs : Card_def.t list =
   ]
 ;;
 
+let normalize_name (name : string) : string =
+  name
+  |> String.substr_replace_all ~pattern:"\xe2\x80\x99" ~with_:"'"
+  |> String.strip
+  |> String.lowercase
+;;
+
+let front_face_name (name : string) : string =
+  match String.substr_index name ~pattern:"//" with
+  | Some idx -> String.prefix name idx |> String.strip
+  | None -> String.strip name
+;;
+
+let normalize_extra_defs (defs : Card_def.t String.Map.t) : Card_def.t String.Map.t =
+  let entries = Map.to_alist ~key_order:`Increasing defs in
+  (* Insert front-face aliases first, then exact normalized keys so exact matches win *)
+  let with_front =
+    List.fold entries ~init:String.Map.empty ~f:(fun acc (k, def) ->
+      let fk = normalize_name (front_face_name k) in
+      let fd = normalize_name (front_face_name def.Card_def.name) in
+      let acc = if String.is_empty fk then acc else Map.set acc ~key:fk ~data:def in
+      if String.is_empty fd then acc else Map.set acc ~key:fd ~data:def)
+  in
+  List.fold entries ~init:with_front ~f:(fun acc (k, def) ->
+    let nk = normalize_name k in
+    let nd = normalize_name def.Card_def.name in
+    let acc = if String.is_empty nk then acc else Map.set acc ~key:nk ~data:def in
+    if String.is_empty nd then acc else Map.set acc ~key:nd ~data:def)
+;;
+
 let registry : Card_def.t String.Map.t =
   List.map all_card_defs ~f:(fun d -> d.name, d)
   |> String.Map.of_alist_exn
 ;;
 
-let lookup_by_name name = Map.find registry name
+let normalized_registry : Card_def.t String.Map.t =
+  List.map all_card_defs ~f:(fun d -> normalize_name d.name, d)
+  |> String.Map.of_alist_exn
+;;
+
+let front_face_registry : Card_def.t String.Map.t =
+  List.fold all_card_defs ~init:String.Map.empty ~f:(fun acc d ->
+    let ff = normalize_name (front_face_name d.name) in
+    if Map.mem acc ff then acc else Map.set acc ~key:ff ~data:d)
+;;
+
+let lookup_builtin_by_name (name : string) : Card_def.t option =
+  let norm = normalize_name name in
+  match Map.find normalized_registry norm with
+  | Some _ as hit -> hit
+  | None ->
+    let norm_front = normalize_name (front_face_name name) in
+    (match Map.find normalized_registry norm_front with
+     | Some _ as hit -> hit
+     | None -> Map.find front_face_registry norm_front)
+;;
+
+let lookup_in_extra (extra_defs : Card_def.t String.Map.t) (name : string)
+  : Card_def.t option
+  =
+  let norm = normalize_name name in
+  match Map.find extra_defs norm with
+  | Some _ as hit -> hit
+  | None ->
+    (match Map.find extra_defs name with
+     | Some _ as hit -> hit
+     | None ->
+       let front = front_face_name name in
+       let norm_front = normalize_name front in
+       (match Map.find extra_defs norm_front with
+        | Some _ as hit -> hit
+        | None -> Map.find extra_defs front))
+;;
+
+let lookup_by_name ?extra_defs (name : string) : Card_def.t option =
+  match lookup_builtin_by_name name with
+  | Some _ as hit -> hit
+  | None ->
+    (match extra_defs with
+     | None -> None
+     | Some extra -> lookup_in_extra extra name)
+;;
+
+let has_builtin (name : string) : bool = Option.is_some (lookup_builtin_by_name name)
+
+let has_compiled ?extra_defs (name : string) : bool =
+  match lookup_by_name ?extra_defs name with
+  | Some def -> not (Coverage_tier.is_fallback def.coverage)
+  | None -> false
+;;
 
 let registered_card_names () = Map.keys registry
 
@@ -2889,8 +3072,8 @@ let fallback_def (oracle : Card.Oracle_card.t) : Card_def.t =
   | External -> base_def ~coverage:Fallback oracle.name
 ;;
 
-let lookup (oracle : Card.Oracle_card.t) =
-  match Map.find registry oracle.name with
+let lookup ?extra_defs (oracle : Card.Oracle_card.t) =
+  match lookup_by_name ?extra_defs oracle.name with
   | Some def -> def
   | None -> fallback_def oracle
 ;;
@@ -2910,7 +3093,8 @@ module Coverage_report = struct
     }
   [@@deriving sexp]
 
-  let compute (decks : (Seat.t * Deck.t) list) =
+  let compute ?extra_defs (decks : (Seat.t * Deck.t) list) =
+    let extra_defs = Option.map extra_defs ~f:normalize_extra_defs in
     let all_cards =
       List.concat_map decks ~f:(fun (_, deck) -> deck.commander :: deck.mainboard)
     in
@@ -2920,7 +3104,7 @@ module Coverage_report = struct
     let fallback_cards = ref 0 in
     let unique_tbl = String.Table.create () in
     List.iter all_cards ~f:(fun oracle ->
-      let def = lookup oracle in
+      let def = lookup ?extra_defs oracle in
       (match def.coverage with
        | Full -> incr full_cards
        | Partial _ -> incr partial_cards

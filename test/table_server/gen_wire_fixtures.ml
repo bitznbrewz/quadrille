@@ -14,6 +14,8 @@ let server_msg_tag : Protocol.Server_msg.t -> string = function
   | Log _ -> "Log"
   | Bots _ -> "Bots"
   | Import_result _ -> "Import_result"
+  | Compile_missing_progress _ -> "Compile_missing_progress"
+  | Compile_missing_result _ -> "Compile_missing_result"
   | Error _ -> "Error"
   | Pong _ -> "Pong"
   | Rules_state _ -> "Rules_state"
@@ -36,6 +38,7 @@ let client_msg_tag : Protocol.Client_msg.t -> string = function
   | Set_rules_standing_yield _ -> "Set_rules_standing_yield"
   | Set_rules_hold_priority _ -> "Set_rules_hold_priority"
   | Set_max_seats _ -> "Set_max_seats"
+  | Compile_missing_cards _ -> "Compile_missing_cards"
 ;;
 
 let command_tag : Types.Command.t -> string = function
@@ -259,6 +262,23 @@ let rules_target_tag : Protocol.Rules_target.t -> string = function
   | Player _ -> "Player"
   | Permanent _ -> "Permanent"
   | Stack_item _ -> "Stack_item"
+;;
+
+let compiled_rules_status_tag : Protocol.Compiled_rules_status.t -> string = function
+  | Builtin -> "Builtin"
+  | Full -> "Full"
+  | Partial -> "Partial"
+  | Failed -> "Failed"
+  | Skipped -> "Skipped"
+;;
+
+let compile_stage_tag : Protocol.Compile_stage.t -> string = function
+  | Queued -> "Queued"
+  | Fetching_rulings -> "Fetching_rulings"
+  | Compiling -> "Compiling"
+  | Validating -> "Validating"
+  | Persisting -> "Persisting"
+  | Complete -> "Complete"
 ;;
 
 (* -------------------------------------------------------------------------- *)
@@ -879,6 +899,70 @@ let rules_action_fixtures : Protocol.Rules_action.t list =
   ]
 ;;
 
+let sample_coverage_summary : Protocol.Deck_coverage_summary.t =
+  { total_unique = 72
+  ; catalog_covered = 69
+  ; missing_catalog_cards = [ "Beast Within"; "Aesi, Tyrant of Gyre Strait"; "Cultivate" ]
+  ; rules_full = 58
+  ; rules_partial = 11
+  ; rules_fallback = 3
+  ; rules_runtime_compiled = 2
+  ; missing_rules_cards = [ "Beast Within"; "Aesi, Tyrant of Gyre Strait"; "Cultivate" ]
+  ; partial_rules_cards =
+      [ "Cultivate", "auto-picked choice(s): Search_library" ]
+  ; sparky_configured = true
+  }
+;;
+
+let sample_compiled_card_reports : Protocol.Compiled_card_report.t list =
+  [ { card_name = "Cultivate"
+    ; catalog_added = true
+    ; catalog_roles = [ "Ramp" ]
+    ; rules_status = Protocol.Compiled_rules_status.Partial
+    ; rules_omissions = Some "auto-picked choice(s): Search_library"
+    ; summary = "Effect: Search 1 basic -> Battlefield tapped; Search 1 basic -> Hand"
+    ; sexp_preview = Some "((name Cultivate) (coverage (Partial \"auto-picked\")))"
+    ; warnings = [ "Downgraded coverage from Full to Partial" ]
+    }
+  ; { card_name = "Sol Ring"
+    ; catalog_added = false
+    ; catalog_roles = [ "Mana_rock" ]
+    ; rules_status = Protocol.Compiled_rules_status.Builtin
+    ; rules_omissions = None
+    ; summary = "Built-in CR rules"
+    ; sexp_preview = None
+    ; warnings = []
+    }
+  ; { card_name = "Beast Within"
+    ; catalog_added = true
+    ; catalog_roles = [ "Removal" ]
+    ; rules_status = Protocol.Compiled_rules_status.Full
+    ; rules_omissions = None
+    ; summary = "Effect: Destroy target (+Beast token)"
+    ; sexp_preview = Some "((name \"Beast Within\") (coverage Full))"
+    ; warnings = []
+    }
+  ; { card_name = "Warp World"
+    ; catalog_added = false
+    ; catalog_roles = []
+    ; rules_status = Protocol.Compiled_rules_status.Failed
+    ; rules_omissions = None
+    ; summary = "CR validation failed: unsupported shuffle mechanic"
+    ; sexp_preview = None
+    ; warnings = [ "unsupported shuffle mechanic" ]
+    }
+  ; { card_name = "Custom Catalog Only"
+    ; catalog_added = true
+    ; catalog_roles = [ "Card_draw" ]
+    ; rules_status = Protocol.Compiled_rules_status.Skipped
+    ; rules_omissions = None
+    ; summary = "Catalog compiled"
+    ; sexp_preview = None
+    ; warnings = []
+    }
+  ]
+;;
+
 let sample_rules_state_active : Protocol.Rules_state_view.t =
   { mode = Protocol.Rules_mode.Rules_enforced
   ; phase = Protocol.Rules_game_phase.Active
@@ -890,6 +974,7 @@ let sample_rules_state_active : Protocol.Rules_state_view.t =
         ; commander_name = Some "Prosper, Tome-Bound"
         ; deck_valid = true
         ; deck_error = None
+        ; coverage = Some sample_coverage_summary
         }
       ; { seat = 1
         ; name = "Sparky"
@@ -898,6 +983,7 @@ let sample_rules_state_active : Protocol.Rules_state_view.t =
         ; commander_name = None
         ; deck_valid = false
         ; deck_error = Some "No deck loaded"
+        ; coverage = None
         }
       ]
   ; can_start = false
@@ -964,19 +1050,20 @@ let sample_rules_state_lobby : Protocol.Rules_state_view.t =
 ;;
 
 let sample_bracket_summary : Protocol.Deck_bracket_summary.t =
-  { minimum_bracket = 2
+  { minimum_bracket = 3
   ; estimated_bracket = 3
-  ; tier_name = "Upgraded"
-  ; short_label = "B3 · Upgraded"
-  ; expected_turns = "7-9 turns"
+  ; tier_name = "Clash"
+  ; short_label = "B3"
+  ; expected_turns = "6-7 turns"
   ; power_score = 6.75
   ; game_changers = [ "Rhystic Study" ]
+  ; permanent_fast_mana_game_changers = []
   ; mass_land_denial = []
   ; extra_turns = [ "Time Warp" ]
   ; extra_turn_chaining = false
-  ; two_card_combos = [ "Thassa's Oracle + Demonic Consultation" ]
+  ; two_card_combos = []
   ; downgrade_suggestions = [ "Cut Rhystic Study for Phyrexian Arena" ]
-  ; summary = "Bracket 3 (Upgraded) — 1 game changer"
+  ; summary = "Bracket 3 (Clash) — 1 game changer"
   }
 ;;
 
@@ -1068,8 +1155,62 @@ let server_msg_fixtures : Protocol.Server_msg.t list =
       ; imported_cards = 100
       ; warnings = [ "1 unknown printing defaulted to latest" ]
       ; bracket = Some sample_bracket_summary
+      ; coverage = Some sample_coverage_summary
       }
-  ; Import_result { seq = 4; imported_cards = 99; warnings = []; bracket = None }
+  ; Import_result
+      { seq = 4; imported_cards = 99; warnings = []; bracket = None; coverage = None }
+  ; Compile_missing_progress
+      { seq = 30
+      ; completed = 0
+      ; total = 5
+      ; current_card = None
+      ; stage = Protocol.Compile_stage.Queued
+      }
+  ; Compile_missing_progress
+      { seq = 30
+      ; completed = 0
+      ; total = 5
+      ; current_card = Some "Cultivate"
+      ; stage = Protocol.Compile_stage.Fetching_rulings
+      }
+  ; Compile_missing_progress
+      { seq = 30
+      ; completed = 1
+      ; total = 5
+      ; current_card = Some "Cultivate"
+      ; stage = Protocol.Compile_stage.Compiling
+      }
+  ; Compile_missing_progress
+      { seq = 30
+      ; completed = 2
+      ; total = 5
+      ; current_card = Some "Beast Within"
+      ; stage = Protocol.Compile_stage.Validating
+      }
+  ; Compile_missing_progress
+      { seq = 30
+      ; completed = 5
+      ; total = 5
+      ; current_card = Some "Custom Catalog Only"
+      ; stage = Protocol.Compile_stage.Persisting
+      }
+  ; Compile_missing_progress
+      { seq = 30
+      ; completed = 5
+      ; total = 5
+      ; current_card = None
+      ; stage = Protocol.Compile_stage.Complete
+      }
+  ; Compile_missing_result
+      { seq = 30
+      ; catalog_added = 3
+      ; rules_compiled = 2
+      ; rules_failed = 1
+      ; results = sample_compiled_card_reports
+      ; updated_bracket = Some sample_bracket_summary
+      ; updated_coverage = Some sample_coverage_summary
+      ; warnings = []
+      }
   ; Error { seq = Some 8; message = "Seat is full" }
   ; Error { seq = None; message = "Invalid JSON" }
   ; Pong { ts = 1700000000 }
@@ -1157,6 +1298,10 @@ let client_msg_fixtures : Protocol.Client_msg.t list =
       { seq = 19; standing_yield = Some Protocol.Rules_standing_yield.Until_my_turn }
   ; Set_rules_hold_priority { seq = 20; hold_priority = true }
   ; Set_max_seats { seq = 21; max_seats = 4 }
+  ; Compile_missing_cards
+      { seq = 24; compile_catalog = true; compile_rules = true; target_seat = None }
+  ; Compile_missing_cards
+      { seq = 25; compile_catalog = true; compile_rules = false; target_seat = Some 1 }
   ]
 ;;
 
@@ -1180,12 +1325,12 @@ let assert_unique_tag_count ~label ~expected ~tag_of items =
 let verify_self_consistency () =
   assert_unique_tag_count
     ~label:"Server_msg"
-    ~expected:8
+    ~expected:10
     ~tag_of:server_msg_tag
     server_msg_fixtures;
   assert_unique_tag_count
     ~label:"Client_msg"
-    ~expected:16
+    ~expected:17
     ~tag_of:client_msg_tag
     client_msg_fixtures;
   assert_unique_tag_count
@@ -1225,14 +1370,28 @@ let verify_self_consistency () =
     List.filter_map server_msg_fixtures ~f:(function
       | Welcome { viewer; _ } -> Some viewer
       | View { view; _ } -> Some view.viewer
-      | Log _ | Bots _ | Import_result _ | Error _ | Pong _ | Rules_state _ -> None)
+      | Log _
+      | Bots _
+      | Import_result _
+      | Compile_missing_progress _
+      | Compile_missing_result _
+      | Error _
+      | Pong _
+      | Rules_state _ -> None)
   in
   assert_unique_tag_count ~label:"Viewer" ~expected:2 ~tag_of:viewer_tag emitted_viewers;
   let emitted_view_auto_pass =
     List.concat_map server_msg_fixtures ~f:(function
       | View { view; _ } -> List.map view.players ~f:(fun p -> p.auto_pass)
-      | Welcome _ | Log _ | Bots _ | Import_result _ | Error _ | Pong _ | Rules_state _ ->
-        [])
+      | Welcome _
+      | Log _
+      | Bots _
+      | Import_result _
+      | Compile_missing_progress _
+      | Compile_missing_result _
+      | Error _
+      | Pong _
+      | Rules_state _ -> [])
   in
   assert_unique_tag_count
     ~label:"Auto_pass (View)"
@@ -1268,8 +1427,15 @@ let verify_self_consistency () =
   let emitted_stack_item_kinds =
     List.concat_map server_msg_fixtures ~f:(function
       | View { view; _ } -> List.map view.stack ~f:(fun item -> item.kind)
-      | Welcome _ | Log _ | Bots _ | Import_result _ | Error _ | Pong _ | Rules_state _ ->
-        [])
+      | Welcome _
+      | Log _
+      | Bots _
+      | Import_result _
+      | Compile_missing_progress _
+      | Compile_missing_result _
+      | Error _
+      | Pong _
+      | Rules_state _ -> [])
   in
   assert_unique_tag_count
     ~label:"Stack_item_kind"
@@ -1281,8 +1447,15 @@ let verify_self_consistency () =
       | View { view; _ } ->
         List.concat_map view.stack ~f:(fun item -> item.targets)
         @ List.map view.arrows ~f:(fun arrow -> arrow.target)
-      | Welcome _ | Log _ | Bots _ | Import_result _ | Error _ | Pong _ | Rules_state _ ->
-        [])
+      | Welcome _
+      | Log _
+      | Bots _
+      | Import_result _
+      | Compile_missing_progress _
+      | Compile_missing_result _
+      | Error _
+      | Pong _
+      | Rules_state _ -> [])
     @ List.concat_map command_fixtures ~f:(function
       | Cast { targets; _ } | Add_stack_placeholder { targets; _ } -> targets
       | Add_target_arrow { target; _ } | Remove_target_arrow { target; _ } -> [ target ]
@@ -1292,8 +1465,15 @@ let verify_self_consistency () =
   let emitted_arrow_sources =
     List.concat_map server_msg_fixtures ~f:(function
       | View { view; _ } -> List.map view.arrows ~f:(fun arrow -> arrow.source)
-      | Welcome _ | Log _ | Bots _ | Import_result _ | Error _ | Pong _ | Rules_state _ ->
-        [])
+      | Welcome _
+      | Log _
+      | Bots _
+      | Import_result _
+      | Compile_missing_progress _
+      | Compile_missing_result _
+      | Error _
+      | Pong _
+      | Rules_state _ -> [])
     @ List.filter_map command_fixtures ~f:(function
       | Add_target_arrow { source; _ } | Remove_target_arrow { source; _ } -> Some source
       | _ -> None)
@@ -1307,7 +1487,14 @@ let verify_self_consistency () =
     List.concat_map server_msg_fixtures ~f:(function
       | Log { entries } -> List.map entries ~f:(fun e -> e.kind)
       | View { log; _ } -> List.map log ~f:(fun e -> e.kind)
-      | Welcome _ | Bots _ | Import_result _ | Error _ | Pong _ | Rules_state _ -> [])
+      | Welcome _
+      | Bots _
+      | Import_result _
+      | Compile_missing_progress _
+      | Compile_missing_result _
+      | Error _
+      | Pong _
+      | Rules_state _ -> [])
   in
   assert_unique_tag_count
     ~label:"Log_kind"
@@ -1317,8 +1504,15 @@ let verify_self_consistency () =
   let emitted_server_bot_personas =
     List.concat_map server_msg_fixtures ~f:(function
       | Bots { bots; _ } -> List.map bots ~f:(fun b -> b.persona)
-      | Welcome _ | View _ | Log _ | Import_result _ | Error _ | Pong _ | Rules_state _ ->
-        [])
+      | Welcome _
+      | View _
+      | Log _
+      | Import_result _
+      | Compile_missing_progress _
+      | Compile_missing_result _
+      | Error _
+      | Pong _
+      | Rules_state _ -> [])
   in
   assert_unique_tag_count
     ~label:"Bot_persona (Server_msg)"
@@ -1338,8 +1532,15 @@ let verify_self_consistency () =
   let emitted_bot_engines =
     List.concat_map server_msg_fixtures ~f:(function
       | Bots { bots; _ } -> List.map bots ~f:(fun b -> b.engine)
-      | Welcome _ | View _ | Log _ | Import_result _ | Error _ | Pong _ | Rules_state _ ->
-        [])
+      | Welcome _
+      | View _
+      | Log _
+      | Import_result _
+      | Compile_missing_progress _
+      | Compile_missing_result _
+      | Error _
+      | Pong _
+      | Rules_state _ -> [])
     @ List.filter_map client_msg_fixtures ~f:(function
       | Add_bot { engine; _ } | Fill_bots_and_start_rules { engine; _ } -> Some engine
       | _ -> None)
@@ -1372,7 +1573,15 @@ let verify_self_consistency () =
   let emitted_rules_modes =
     List.filter_map server_msg_fixtures ~f:(function
       | Rules_state s -> Some s.mode
-      | Welcome _ | View _ | Log _ | Bots _ | Import_result _ | Error _ | Pong _ -> None)
+      | Welcome _
+      | View _
+      | Log _
+      | Bots _
+      | Import_result _
+      | Compile_missing_progress _
+      | Compile_missing_result _
+      | Error _
+      | Pong _ -> None)
   in
   assert_unique_tag_count
     ~label:"Rules_mode"
@@ -1382,7 +1591,15 @@ let verify_self_consistency () =
   let emitted_rules_game_phases =
     List.filter_map server_msg_fixtures ~f:(function
       | Rules_state s -> Some s.phase
-      | Welcome _ | View _ | Log _ | Bots _ | Import_result _ | Error _ | Pong _ -> None)
+      | Welcome _
+      | View _
+      | Log _
+      | Bots _
+      | Import_result _
+      | Compile_missing_progress _
+      | Compile_missing_result _
+      | Error _
+      | Pong _ -> None)
   in
   assert_unique_tag_count
     ~label:"Rules_game_phase"
@@ -1413,6 +1630,43 @@ let verify_self_consistency () =
     ~expected:3
     ~tag_of:rules_target_tag
     emitted_rules_targets;
+  let emitted_compile_stages =
+    List.filter_map server_msg_fixtures ~f:(function
+      | Compile_missing_progress { stage; _ } -> Some stage
+      | Welcome _
+      | View _
+      | Log _
+      | Bots _
+      | Import_result _
+      | Compile_missing_result _
+      | Error _
+      | Pong _
+      | Rules_state _ -> None)
+  in
+  assert_unique_tag_count
+    ~label:"Compile_stage"
+    ~expected:(List.length Protocol.Compile_stage.all)
+    ~tag_of:compile_stage_tag
+    emitted_compile_stages;
+  let emitted_compiled_rules_statuses =
+    List.concat_map server_msg_fixtures ~f:(function
+      | Compile_missing_result { results; _ } ->
+        List.map results ~f:(fun r -> r.rules_status)
+      | Welcome _
+      | View _
+      | Log _
+      | Bots _
+      | Import_result _
+      | Compile_missing_progress _
+      | Error _
+      | Pong _
+      | Rules_state _ -> [])
+  in
+  assert_unique_tag_count
+    ~label:"Compiled_rules_status"
+    ~expected:(List.length Protocol.Compiled_rules_status.all)
+    ~tag_of:compiled_rules_status_tag
+    emitted_compiled_rules_statuses;
   List.iteri server_msg_fixtures ~f:(fun idx msg ->
     let encoded = Protocol.encode_server_msg msg in
     match Protocol.decode_server_msg encoded with

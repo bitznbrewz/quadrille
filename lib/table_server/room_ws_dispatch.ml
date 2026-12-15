@@ -201,6 +201,8 @@ let handle_import_deck
                  cmd
              with
              | Ok () ->
+               if actor >= 0 && actor < Array.length room.last_imported_decks
+               then room.last_imported_decks.(actor) <- Some (commanders, mainboard);
                if Protocol.Rules_mode.equal
                     room.rules_mode
                     Protocol.Rules_mode.Rules_enforced
@@ -222,15 +224,20 @@ let handle_import_deck
                   | Error err ->
                     room.rules_lobby_decks.(actor) <- None;
                     room.rules_lobby_deck_errors.(actor) <- Some err);
-                 broadcast_rules_state room);
+                 broadcast_rules_state t room)
+               else if Option.is_none room.rules_session && actor >= 0 && actor < 4
+               then (
+                 room.rules_lobby_decks.(actor) <- None;
+                 room.rules_lobby_deck_errors.(actor) <- None);
                let bracket =
                  Some (evaluate_imported_deck_bracket t ~commanders ~mainboard)
                in
+               let coverage = Some (compute_deck_coverage t (commanders @ mainboard)) in
                ignore
                  (send_msg_bounded
                     writer
                     (Protocol.Server_msg.Import_result
-                       { seq; imported_cards = total; warnings; bracket }))
+                       { seq; imported_cards = total; warnings; bracket; coverage }))
              | Error err ->
                ignore
                  (send_msg_bounded
@@ -397,7 +404,7 @@ let handle_add_bot
                      ~new_events:[]
                      ~ack_for_conn:(Some (conn_id, seq));
                    broadcast_bots t room;
-                   broadcast_rules_state room)))
+                   broadcast_rules_state t room)))
         else if State.player_count (History.state room.history) >= room.max_seats
         then (
           send_err "No empty seats available in this room";
@@ -493,7 +500,10 @@ let handle_add_bot
                else if Bot_seat.is_stopped bot
                then send_err "Bot stopped before initialization completed"
                else (
-                 Hashtbl.set room.bots ~key:(Bot_seat.seat bot) ~data:bot;
+                 let bot_seat = Bot_seat.seat bot in
+                 Hashtbl.set room.bots ~key:bot_seat ~data:bot;
+                 if bot_seat >= 0 && bot_seat < Array.length room.last_imported_decks
+                 then room.last_imported_decks.(bot_seat) <- Some (commanders, mainboard);
                  maybe_pause_abandoned_bots room;
                  broadcast_bots t room))))
 ;;
@@ -535,7 +545,7 @@ let handle_control_bot (t : manager_state) ~joined ~writer ~seq ~seat ~action =
         (match res with
          | Ok () ->
            broadcast_bots t room;
-           broadcast_rules_state room
+           broadcast_rules_state t room
          | Error msg -> send_err msg);
         return ()
       | None
@@ -556,10 +566,12 @@ let handle_control_bot (t : manager_state) ~joined ~writer ~seq ~seat ~action =
              room.rules_lobby_bots.(seat) <- None;
              room.rules_lobby_decks.(seat) <- None;
              room.rules_lobby_deck_errors.(seat) <- None;
+             if seat >= 0 && seat < Array.length room.last_imported_decks
+             then room.last_imported_decks.(seat) <- None;
              room.seat_tokens
              <- List.filter room.seat_tokens ~f:(fun (s, _) -> not (Int.equal s seat)));
           broadcast_bots t room;
-          broadcast_rules_state room;
+          broadcast_rules_state t room;
           return ())
       | None ->
         (match Hashtbl.find room.bots seat with
@@ -579,6 +591,8 @@ let handle_control_bot (t : manager_state) ~joined ~writer ~seq ~seat ~action =
               if Hashtbl.mem room.bots seat
               then (
                 Hashtbl.remove room.bots seat;
+                if seat >= 0 && seat < Array.length room.last_imported_decks
+                then room.last_imported_decks.(seat) <- None;
                 broadcast_bots t room));
            return ()))
 ;;
@@ -641,7 +655,9 @@ let handle_load_preset_deck
                  then (
                    room.rules_lobby_decks.(actor) <- None;
                    room.rules_lobby_deck_errors.(actor) <- Some msg;
-                   broadcast_rules_state room);
+                   if actor >= 0 && actor < Array.length room.last_imported_decks
+                   then room.last_imported_decks.(actor) <- None;
+                   broadcast_rules_state t room);
                  send_err msg
                | Ok prepared ->
                  if not (is_active_room t room)
@@ -660,10 +676,12 @@ let handle_load_preset_deck
                    room.rules_lobby_decks.(actor) <- Some prepared;
                    room.rules_lobby_deck_errors.(actor) <- None;
                    let commanders, mainboard = preview_cards_of_prepared prepared in
+                   if actor >= 0 && actor < Array.length room.last_imported_decks
+                   then room.last_imported_decks.(actor) <- Some (commanders, mainboard);
                    let total = List.length commanders + List.length mainboard in
                    let cmd =
                      Command.Load_deck
-                       { commanders; mainboard; shuffle_and_draw_opening = true }
+                       { commanders; mainboard; shuffle_and_draw_opening = false }
                    in
                    match
                      callbacks.apply_room_command_core
@@ -673,15 +691,23 @@ let handle_load_preset_deck
                        cmd
                    with
                    | Ok () ->
-                     broadcast_rules_state room;
+                     broadcast_rules_state t room;
                      let bracket =
                        Some (evaluate_imported_deck_bracket t ~commanders ~mainboard)
+                     in
+                     let coverage =
+                       Some (compute_deck_coverage t (commanders @ mainboard))
                      in
                      ignore
                        (send_msg_bounded
                           writer
                           (Protocol.Server_msg.Import_result
-                             { seq; imported_cards = total; warnings = []; bracket }))
+                             { seq
+                             ; imported_cards = total
+                             ; warnings = []
+                             ; bracket
+                             ; coverage
+                             }))
                    | Error err -> send_err (Error.to_string_hum err)))
            else (
              match%map Bot_decks.resolve_preset ~scryfall:t.scryfall preset with
@@ -695,6 +721,12 @@ let handle_load_preset_deck
                    "Cannot load a preset deck while a rules game is starting or in \
                     progress"
                else (
+                 if actor >= 0 && actor < Array.length room.last_imported_decks
+                 then room.last_imported_decks.(actor) <- Some (commanders, mainboard);
+                 if Option.is_none room.rules_session && actor >= 0 && actor < 4
+                 then (
+                   room.rules_lobby_decks.(actor) <- None;
+                   room.rules_lobby_deck_errors.(actor) <- None);
                  let total = List.length commanders + List.length mainboard in
                  let cmd =
                    Command.Load_deck
@@ -708,15 +740,23 @@ let handle_load_preset_deck
                      cmd
                  with
                  | Ok () ->
-                   broadcast_rules_state room;
+                   broadcast_rules_state t room;
                    let bracket =
                      Some (evaluate_imported_deck_bracket t ~commanders ~mainboard)
+                   in
+                   let coverage =
+                     Some (compute_deck_coverage t (commanders @ mainboard))
                    in
                    ignore
                      (send_msg_bounded
                         writer
                         (Protocol.Server_msg.Import_result
-                           { seq; imported_cards = total; warnings; bracket }))
+                           { seq
+                           ; imported_cards = total
+                           ; warnings
+                           ; bracket
+                           ; coverage
+                           }))
                  | Error err -> send_err (Error.to_string_hum err)))))
 ;;
 
@@ -795,9 +835,302 @@ let handle_set_max_seats (t : manager_state) ~joined ~conn_id ~writer ~seq ~max_
             ~new_logs:[]
             ~new_events:[]
             ~ack_for_conn:(Some (conn_id, seq));
-          broadcast_rules_state room;
+          broadcast_rules_state t room;
           broadcast_bots t room;
           return ())))
+;;
+
+let max_compile_batch_size = 50
+
+let is_bot_seat_in_room (room : room) (seat : Seat.t) : bool =
+  Hashtbl.mem room.bots seat
+  || (seat >= 0 && seat < 4 && Option.is_some room.rules_lobby_bots.(seat))
+;;
+
+let report_of_compile_outcome (outcome : Card_compiler.compile_outcome)
+  : Protocol.Compiled_card_report.t
+  =
+  let catalog_added, catalog_roles =
+    match outcome.catalog_entry with
+    | None -> false, []
+    | Some entry ->
+      let traits = Quadrille_core.Catalog.Traits.of_entry entry in
+      true, List.map traits.roles ~f:Quadrille_core.Catalog.Role.to_string
+  in
+  let rules_status, rules_omissions =
+    match outcome.rules_status with
+    | `Already_builtin -> Protocol.Compiled_rules_status.Builtin, None
+    | `Compiled_full -> Protocol.Compiled_rules_status.Full, None
+    | `Compiled_partial note -> Protocol.Compiled_rules_status.Partial, Some note
+    | `Failed _ -> Protocol.Compiled_rules_status.Failed, None
+    | `Skipped -> Protocol.Compiled_rules_status.Skipped, None
+  in
+  { Protocol.Compiled_card_report.card_name = outcome.card_name
+  ; catalog_added
+  ; catalog_roles
+  ; rules_status
+  ; rules_omissions
+  ; summary = outcome.summary
+  ; sexp_preview = outcome.sexp_preview
+  ; warnings = outcome.warnings
+  }
+;;
+
+let handle_compile_missing_cards
+  (t : manager_state)
+  ~joined
+  ~writer
+  ~seq
+  ~compile_catalog
+  ~compile_rules
+  ~target_seat
+  =
+  let send_err msg =
+    ignore
+      (send_msg_bounded
+         writer
+         (Protocol.Server_msg.Error { seq = Some seq; message = msg }))
+  in
+  match joined with
+  | None ->
+    send_err "Must send Hello before compiling missing cards";
+    return ()
+  | Some (room, client) ->
+    if not (is_active_room t room)
+    then (
+      send_err "Room has been closed";
+      return ())
+    else if Option.is_some room.rules_session || room.rules_starting
+    then (
+      send_err "Cannot compile cards while a rules game is starting or in progress";
+      return ())
+    else if room.compiling_cards
+    then (
+      send_err "Card compilation is already in progress for this room";
+      return ())
+    else (
+      let resolved_seat : (Seat.t, string) Result.t =
+        match client.viewer, target_seat with
+        | Viewer.Spectator, _ ->
+          if not (can_manage_bots room client)
+          then Error "Spectators cannot compile cards while human players are seated"
+          else (
+            match target_seat with
+            | Some s when s >= 0 && s < Array.length room.last_imported_decks -> Ok s
+            | Some _ -> Error "Invalid target seat"
+            | None -> Error "Spectators must specify a target_seat to compile bot cards")
+        | Viewer.Seat actor, None -> Ok actor
+        | Viewer.Seat actor, Some s ->
+          if s < 0 || s >= Array.length room.last_imported_decks
+          then Error "Invalid target seat"
+          else if Int.equal s actor || (can_manage_bots room client && is_bot_seat_in_room room s)
+          then Ok s
+          else Error "Can only compile cards for your own seat or a bot seat"
+      in
+      match resolved_seat with
+      | Error msg ->
+        send_err msg;
+        return ()
+      | Ok seat ->
+        (match seat_deck_cards room seat with
+         | None ->
+           send_err "No deck is currently loaded for that seat";
+           return ()
+         | Some (commanders, mainboard) ->
+           let module Dsl = Quadrille_rules.Cr_card_dsl in
+           let seen = String.Hash_set.create () in
+           let candidates =
+             List.filter_map (commanders @ mainboard) ~f:(fun card ->
+               let key = Dsl.normalize_name card.name in
+               if String.is_empty key || Hash_set.mem seen key
+               then None
+               else (
+                 Hash_set.add seen key;
+                 let need_cat =
+                   compile_catalog
+                   && not (Quadrille_core.Catalog.mem t.bracket_catalog card.name)
+                 in
+                 let need_rul =
+                   if not compile_rules
+                   then false
+                   else (
+                     match Dsl.lookup_by_name ~extra_defs:t.cr_dsl_overlay card.name with
+                     | None -> true
+                     | Some def -> Dsl.Coverage_tier.is_fallback def.coverage)
+                 in
+                 if need_cat || need_rul then Some (card, need_cat, need_rul) else None))
+           in
+           let total_missing = List.length candidates in
+           let batch_candidates, batch_warnings =
+             if total_missing > max_compile_batch_size
+             then
+               ( List.take candidates max_compile_batch_size
+               , [ sprintf
+                     "Batch capped at %d cards (%d additional missing cards remain — run \
+                      again to continue)."
+                     max_compile_batch_size
+                     (total_missing - max_compile_batch_size)
+                 ] )
+             else candidates, []
+           in
+           if List.is_empty batch_candidates
+           then (
+             let updated_bracket =
+               Some (evaluate_imported_deck_bracket t ~commanders ~mainboard)
+             in
+             let updated_coverage =
+               Some (compute_deck_coverage t (commanders @ mainboard))
+             in
+             ignore
+               (send_msg_bounded
+                  writer
+                  (Protocol.Server_msg.Compile_missing_result
+                     { seq
+                     ; catalog_added = 0
+                     ; rules_compiled = 0
+                     ; rules_failed = 0
+                     ; results = []
+                     ; updated_bracket
+                     ; updated_coverage
+                     ; warnings = batch_warnings
+                     }));
+             return ())
+           else (
+             room.compiling_cards <- true;
+             if Protocol.Rules_mode.equal
+                  room.rules_mode
+                  Protocol.Rules_mode.Rules_enforced
+             then broadcast_rules_state t room;
+             don't_wait_for
+               (Monitor.protect
+                  ~finally:(fun () ->
+                    room.compiling_cards <- false;
+                    if is_active_room t room
+                       && Protocol.Rules_mode.equal
+                            room.rules_mode
+                            Protocol.Rules_mode.Rules_enforced
+                    then broadcast_rules_state t room;
+                    return ())
+                  (fun () ->
+                    let last_progress_sent = ref Time_ns.epoch in
+                    let send_progress ~completed ~total ~current_card ~stage =
+                      let now = Time_ns.now () in
+                      let elapsed = Time_ns.diff now !last_progress_sent in
+                      let should_send =
+                        completed = 0
+                        || completed >= total
+                        || Time_ns.Span.(elapsed >= Time_ns.Span.of_ms 150.0)
+                      in
+                      if should_send
+                         && is_active_room t room
+                         && (not (Pipe.is_closed writer))
+                         && Pipe.length writer < max_outbound_queue - 16
+                      then (
+                        last_progress_sent := now;
+                        ignore
+                          (send_msg_bounded
+                             writer
+                             (Protocol.Server_msg.Compile_missing_progress
+                                { seq; completed; total; current_card; stage })))
+                    in
+                    let total = List.length batch_candidates in
+                    send_progress
+                      ~completed:0
+                      ~total
+                      ~current_card:None
+                      ~stage:Protocol.Compile_stage.Fetching_rulings;
+                    let%bind requests =
+                      Deferred.List.map
+                        ~how:`Sequential
+                        batch_candidates
+                        ~f:(fun (card, need_catalog, need_rules) ->
+                          let%map rulings =
+                            if need_rules
+                               && (not (Dsl.has_builtin card.name))
+                               && Option.is_none (Card_compiler.try_fast_path_rules card)
+                            then
+                              Scryfall.fetch_rulings
+                                t.scryfall
+                                ~scryfall_id:card.scryfall_id
+                            else return []
+                          in
+                          { Card_compiler.card; need_catalog; need_rules; rulings })
+                    in
+                    let%bind outcomes =
+                      Card_compiler.compile_batch
+                        t.card_compiler
+                        ~on_progress:(fun ~completed ~total ~current_card ~stage ->
+                          send_progress ~completed ~total ~current_card ~stage)
+                        requests
+                    in
+                    let catalog_added = ref 0 in
+                    let rules_compiled = ref 0 in
+                    let rules_failed = ref 0 in
+                    List.iter outcomes ~f:(fun outcome ->
+                      Option.iter outcome.catalog_entry ~f:(fun entry ->
+                        Quadrille_core.Catalog.add t.bracket_catalog entry;
+                        let key = String.lowercase (String.strip entry.name) in
+                        t.catalog_overlay_entries
+                        <- Map.set t.catalog_overlay_entries ~key ~data:entry;
+                        incr catalog_added);
+                      Option.iter outcome.rules_def ~f:(fun def ->
+                        let key = Dsl.normalize_name def.name in
+                        if not (String.is_empty key)
+                        then t.cr_dsl_overlay <- Map.set t.cr_dsl_overlay ~key ~data:def;
+                        let card_key = Dsl.normalize_name outcome.card_name in
+                        if not (String.is_empty card_key)
+                        then
+                          t.cr_dsl_overlay
+                          <- Map.set t.cr_dsl_overlay ~key:card_key ~data:def;
+                        incr rules_compiled);
+                      match outcome.rules_status with
+                      | `Failed _ -> incr rules_failed
+                      | `Already_builtin
+                      | `Compiled_full
+                      | `Compiled_partial _
+                      | `Skipped -> ());
+                    if !rules_compiled > 0
+                    then t.cr_dsl_overlay <- Dsl.normalize_extra_defs t.cr_dsl_overlay;
+                    let%bind () =
+                      if !catalog_added > 0
+                      then persist_catalog_overlay t
+                      else return ()
+                    in
+                    let%map () =
+                      if !rules_compiled > 0
+                      then persist_cr_dsl_overlay t
+                      else return ()
+                    in
+                    if is_active_room t room
+                    then (
+                      let updated_bracket, updated_coverage =
+                        match seat_deck_cards room seat with
+                        | Some (cur_cmd, cur_main) ->
+                          ( Some
+                              (evaluate_imported_deck_bracket
+                                 t
+                                 ~commanders:cur_cmd
+                                 ~mainboard:cur_main)
+                          , Some (compute_deck_coverage t (cur_cmd @ cur_main)) )
+                        | None -> None, None
+                      in
+                      let results = List.map outcomes ~f:report_of_compile_outcome in
+                      if not (Pipe.is_closed writer)
+                      then
+                        ignore
+                          (send_msg_bounded
+                             writer
+                             (Protocol.Server_msg.Compile_missing_result
+                                { seq
+                                ; catalog_added = !catalog_added
+                                ; rules_compiled = !rules_compiled
+                                ; rules_failed = !rules_failed
+                                ; results
+                                ; updated_bracket
+                                ; updated_coverage
+                                ; warnings = batch_warnings
+                                })))));
+             return ())))
 ;;
 
 let handle_connection (t : manager_state) ~(callbacks : Callbacks.t) ~reader ~writer =
@@ -952,5 +1285,16 @@ let handle_connection (t : manager_state) ~(callbacks : Callbacks.t) ~reader ~wr
               ~seq
               ~hold_priority
           | Ok (Protocol.Client_msg.Set_max_seats { seq; max_seats }) ->
-            handle_set_max_seats t ~joined:!joined ~conn_id ~writer ~seq ~max_seats)))
+            handle_set_max_seats t ~joined:!joined ~conn_id ~writer ~seq ~max_seats
+          | Ok
+              (Protocol.Client_msg.Compile_missing_cards
+                { seq; compile_catalog; compile_rules; target_seat }) ->
+            handle_compile_missing_cards
+              t
+              ~joined:!joined
+              ~writer
+              ~seq
+              ~compile_catalog
+              ~compile_rules
+              ~target_seat)))
 ;;

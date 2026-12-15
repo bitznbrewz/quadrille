@@ -60,7 +60,7 @@ let evaluate_imported_deck_bracket (t : manager_state) ~commanders ~mainboard =
     List.map commanders ~f:(to_input ~is_commander:true)
     @ List.map mainboard ~f:(to_input ~is_commander:false)
   in
-  Quadrille_core.Bracket.evaluate_cards ~deck_name ?catalog:t.bracket_catalog inputs
+  Quadrille_core.Bracket.evaluate_cards ~deck_name ~catalog:t.bracket_catalog inputs
   |> Protocol.Deck_bracket_summary.of_report
 ;;
 
@@ -144,6 +144,7 @@ let seat_rules_lobby_bot
       room.rules_lobby_decks.(seat) <- Some prepared;
       room.rules_lobby_deck_errors.(seat) <- None;
       let commanders, mainboard = preview_cards_of_prepared prepared in
+      room.last_imported_decks.(seat) <- Some (commanders, mainboard);
       let load_cmd =
         Command.Load_deck { commanders; mainboard; shuffle_and_draw_opening = true }
       in
@@ -218,6 +219,7 @@ let start_rules_session_in_room (t : manager_state) ~(room : room) ~seed ~ack_fo
             ~seed
             ~initial_version
             ~bot_think_delay:t.bot_think_delay
+            ~extra_defs:t.cr_dsl_overlay
             ~seats
             ~on_update:(fun ~new_logs ->
               if not room.closed
@@ -235,12 +237,12 @@ let start_rules_session_in_room (t : manager_state) ~(room : room) ~seed ~ack_fo
                   ~new_logs
                   ~new_events:[]
                   ~ack_for_conn:None;
-                broadcast_rules_state room))
+                broadcast_rules_state t room))
             ~on_bots_changed:(fun () ->
               if not room.closed
               then (
                 broadcast_bots t room;
-                broadcast_rules_state room))
+                broadcast_rules_state t room))
             ()
         in
         (match res with
@@ -254,7 +256,7 @@ let start_rules_session_in_room (t : manager_state) ~(room : room) ~seed ~ack_fo
              room.rules_session <- Some session;
              Hashtbl.iter room.clients ~f:(fun c -> c.has_sent_initial_view <- false);
              broadcast_room room ~new_logs:[] ~new_events:[] ~ack_for_conn;
-             broadcast_rules_state room;
+             broadcast_rules_state t room;
              broadcast_bots t room;
              Rules_session.schedule_advance session;
              Ok ()))))
@@ -300,7 +302,7 @@ let handle_init_rules_mode (t : manager_state) ~joined ~conn_id ~writer ~seq ~mo
          room.rules_mode <- Protocol.Rules_mode.Rules_enforced
        | Protocol.Rules_mode.Manual -> room.rules_mode <- Protocol.Rules_mode.Manual);
       broadcast_room room ~new_logs:[] ~new_events:[] ~ack_for_conn:(Some (conn_id, seq));
-      broadcast_rules_state room;
+      broadcast_rules_state t room;
       broadcast_bots t room;
       return ())
     else (
@@ -308,7 +310,7 @@ let handle_init_rules_mode (t : manager_state) ~joined ~conn_id ~writer ~seq ~mo
          clobbering it, and acknowledge seq with current state. *)
       ignore
         (send_view_to_client room client ~new_logs:[] ~new_events:[] ~ack_seq:(Some seq));
-      ignore (send_rules_state_to_client room client);
+      ignore (send_rules_state_to_client t room client);
       return ())
 ;;
 
@@ -384,15 +386,40 @@ let handle_set_rules_mode (t : manager_state) ~joined ~conn_id ~writer ~seq ~mod
                  room.rules_lobby_bots.(s) <- None;
                  room.rules_lobby_decks.(s) <- None;
                  room.rules_lobby_deck_errors.(s) <- None);
+               if s >= 0 && s < Array.length room.last_imported_decks
+               then room.last_imported_decks.(s) <- None;
                room.seat_tokens
                <- List.filter room.seat_tokens ~f:(fun (ts, _) -> not (Int.equal ts s)));
+             for s = 0 to 3 do
+               if Hash_set.mem room.human_seats s
+                  && Option.is_none room.rules_lobby_decks.(s)
+                  && s < Array.length room.last_imported_decks
+               then (
+                 match room.last_imported_decks.(s) with
+                 | None -> ()
+                 | Some (commanders, mainboard) ->
+                   let deck_name =
+                     match commanders with
+                     | (first : Card_ref.t) :: _ -> first.name
+                     | [] -> "Custom Deck"
+                   in
+                   (match
+                      Rules_deck.of_card_refs ~name:deck_name ~commanders ~mainboard ()
+                    with
+                    | Ok prepared ->
+                      room.rules_lobby_decks.(s) <- Some prepared;
+                      room.rules_lobby_deck_errors.(s) <- None
+                    | Error err ->
+                      room.rules_lobby_decks.(s) <- None;
+                      room.rules_lobby_deck_errors.(s) <- Some err))
+             done;
              room.rules_mode <- Protocol.Rules_mode.Rules_enforced;
              broadcast_room
                room
                ~new_logs:[]
                ~new_events:[]
                ~ack_for_conn:(Some (conn_id, seq));
-             broadcast_rules_state room;
+             broadcast_rules_state t room;
              broadcast_bots t room;
              return ())
          | Protocol.Rules_mode.Manual ->
@@ -404,6 +431,7 @@ let handle_set_rules_mode (t : manager_state) ~joined ~conn_id ~writer ~seq ~mod
              then (
                room.rules_lobby_decks.(i) <- None;
                room.rules_lobby_deck_errors.(i) <- None;
+               room.last_imported_decks.(i) <- None;
                room.seat_tokens
                <- List.filter room.seat_tokens ~f:(fun (s, _) -> not (Int.equal s i)))
            done;
@@ -413,7 +441,7 @@ let handle_set_rules_mode (t : manager_state) ~joined ~conn_id ~writer ~seq ~mod
              ~new_logs:[]
              ~new_events:[]
              ~ack_for_conn:(Some (conn_id, seq));
-           broadcast_rules_state room;
+           broadcast_rules_state t room;
            broadcast_bots t room;
            return ()))
 ;;
@@ -455,6 +483,10 @@ let handle_fill_bots_and_start_rules
                  Protocol.Rules_mode.Rules_enforced)
     then (
       send_err "Switch room to Rules-Enforced mode before starting a rules game";
+      return ())
+    else if room.compiling_cards
+    then (
+      send_err "Cannot start a rules game while card compilation is in progress";
       return ())
     else if room.rules_starting
     then (
@@ -638,7 +670,7 @@ let handle_fill_bots_and_start_rules
                            if Result.is_error res
                            then (
                              broadcast_bots t room;
-                             broadcast_rules_state room);
+                             broadcast_rules_state t room);
                            return res)))
                    in
                    (match seat_all_res with
@@ -647,7 +679,7 @@ let handle_fill_bots_and_start_rules
                       then (
                         broadcast_room room ~new_logs:[] ~new_events:[] ~ack_for_conn:None;
                         broadcast_bots t room;
-                        broadcast_rules_state room);
+                        broadcast_rules_state t room);
                       send_err msg;
                       return ()
                     | Ok () ->
@@ -669,7 +701,7 @@ let handle_fill_bots_and_start_rules
                              ~new_events:[]
                              ~ack_for_conn:None;
                            broadcast_bots t room;
-                           broadcast_rules_state room);
+                           broadcast_rules_state t room);
                          send_err msg))))))
 ;;
 
@@ -696,6 +728,10 @@ let handle_start_rules_game (t : manager_state) ~joined ~conn_id ~writer ~seq ~s
     else if not (can_manage_bots room client)
     then (
       send_err "Spectators cannot start a rules game while human players are seated";
+      return ())
+    else if room.compiling_cards
+    then (
+      send_err "Cannot start a rules game while card compilation is in progress";
       return ())
     else if room.rules_starting
     then (
@@ -738,7 +774,7 @@ let handle_start_rules_game (t : manager_state) ~joined ~conn_id ~writer ~seq ~s
               then (
                 broadcast_room room ~new_logs:[] ~new_events:[] ~ack_for_conn:None;
                 broadcast_bots t room;
-                broadcast_rules_state room);
+                broadcast_rules_state t room);
               send_err msg))
 ;;
 

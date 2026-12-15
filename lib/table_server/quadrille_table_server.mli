@@ -12,6 +12,7 @@ module Bot_seat = Bot_seat
 module Rules_deck = Rules_deck
 module Rules_log = Rules_log
 module Rules_session = Rules_session
+module Card_compiler = Card_compiler
 module Refine_api = Refine_api
 module Room = Room
 
@@ -36,6 +37,7 @@ val start
   -> ?bot_think_delay:Time_ns.Span.t
   -> ?presets:Bot_decks.Preset.t list
   -> ?catalog_path:string
+  -> ?custom_card_compiler:Card_compiler.custom_compiler
   -> unit
   -> t Deferred.t
 

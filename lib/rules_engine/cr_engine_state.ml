@@ -212,6 +212,7 @@ type t =
   ; max_turns : int
   ; enable_talk : bool
   ; seats : Seat.t list
+  ; extra_defs : Dsl.Card_def.t String.Map.t
   ; rng : Splittable_random.t
   ; objects : Cr_object.t Ids.Card_instance_id.Table.t
   ; players : player_state Array.t
@@ -285,6 +286,7 @@ let next_eff_id t =
 
 let obj_exn t id = Hashtbl.find_exn t.objects id
 let find_obj t id = Hashtbl.find t.objects id
+let lookup_def t oracle = Dsl.lookup ~extra_defs:t.extra_defs oracle
 
 let prune_effect_provenance t =
   if not (Map.is_empty t.effect_provenance)

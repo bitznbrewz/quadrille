@@ -409,6 +409,7 @@ let apply_action_inner t seat (action : Action.t) =
                      name = mdfc.name
                    ; mana_cost = Card.Mana_cost.zero
                    ; types = [ Land ]
+                   ; keywords = []
                    ; power = None
                    ; toughness = None
                    ; effect_spec = Basic_or_dual_land mdfc.colors
@@ -457,7 +458,7 @@ let apply_action_inner t seat (action : Action.t) =
             | None -> reject t seat "Spell object not found"
             | Some obj ->
               let from_cz = Zone.equal from_zone Command in
-              let def = Dsl.lookup obj.oracle in
+              let def = lookup_def t obj.oracle in
               let cost, cmd_life =
                 effective_spell_cost
                   t
@@ -542,36 +543,18 @@ let apply_action_inner t seat (action : Action.t) =
            (match find_obj t obj_id with
             | None -> reject t seat "Ability source no longer exists"
             | Some obj ->
-              let def = Dsl.lookup obj.oracle in
+              let def = lookup_def t (Option.value obj.copy_of ~default:obj.oracle) in
               (match List.nth def.activated ability_index with
                | None -> reject t seat "Invalid ability index"
                | Some ab ->
                  if ab.cost.mana.x_count > 0 && x_value >= 2
                  then (
-                   let p = player t seat in
-                   let sources =
-                     if ab.cost.tap_self
-                     then
-                       List.filter (untapped_mana_sources t seat) ~f:(fun s ->
-                         not (Ids.Card_instance_id.equal s.source_id obj_id))
-                     else untapped_mana_sources t seat
-                   in
-                   let life_cost =
-                     ab.cost.pay_life
-                     + if ab.cost.pay_commander_colors_life then List.length p.commander_colors else 0
-                   in
                    let payable_xs =
                      List.range ~start:`inclusive ~stop:`inclusive 1 x_value
                      |> List.rev
                      |> List.filter ~f:(fun xv ->
                           Option.is_some
-                            (Cr_mana.solve_payment
-                               ~pool:p.mana_pool
-                               ~sources
-                               ~cost:ab.cost.mana
-                               ~x:xv
-                               ~life_available:(p.life - life_cost)
-                               ()))
+                            (solve_ability_activation_payment t ~seat ~obj ~ab ~x:xv))
                    in
                    match payable_xs with
                    | [] -> reject t seat "Cannot pay mana cost for activated ability"
@@ -599,7 +582,7 @@ let apply_action_inner t seat (action : Action.t) =
            (match find_obj t obj_id with
             | None -> reject t seat "Card to cycle no longer exists"
             | Some obj ->
-              let def = Dsl.lookup obj.oracle in
+              let def = lookup_def t obj.oracle in
               let cost = Option.value def.cycling ~default:(Cr_mana_cost.make ~generic:3 []) in
               (match
                  Cr_mana.solve_payment
@@ -635,7 +618,7 @@ let apply_action_inner t seat (action : Action.t) =
            (match find_obj t obj_id with
             | None -> reject t seat "Card to channel no longer exists"
             | Some obj ->
-              let def = Dsl.lookup obj.oracle in
+              let def = lookup_def t obj.oracle in
               (match def.channel with
                | None -> reject t seat "Card has no channel ability"
                | Some (ch_cost, _, ch_eff) ->
@@ -1174,3 +1157,225 @@ let invariant = Cr_engine_view.invariant
 let set_check_invariants = Cr_engine_view.set_check_invariants
 
 module Inspect = Cr_engine_view.Inspect
+
+(* ========================================================================= *)
+(*  Deterministic Two-Stage Runtime Card_def Validator                       *)
+(* ========================================================================= *)
+
+let sandbox_oracle
+  ~name
+  ?(mana_cost = Card.Mana_cost.zero)
+  ~types
+  ?(is_legendary = false)
+  ?(color_identity = [])
+  ?power
+  ?toughness
+  ?(effect_spec = Card.Effect_spec.Vanilla_creature)
+  ()
+  : Card.Oracle_card.t
+  =
+  { name
+  ; mana_cost
+  ; types
+  ; is_legendary
+  ; color_identity
+  ; oracle_text = ""
+  ; power
+  ; toughness
+  ; keywords = []
+  ; effect_spec
+  }
+;;
+
+let smoke_test_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
+  : (unit, string list) Result.t
+  =
+  try
+    let commander =
+      sandbox_oracle
+        ~name:"Sandbox Commander"
+        ~mana_cost:(Card.Mana_cost.make ~generic:1 [ W; U; B; R; G ])
+        ~types:[ Creature ]
+        ~is_legendary:true
+        ~color_identity:Card.Color.all
+        ~power:4
+        ~toughness:4
+        ()
+    in
+    let dummy_land name col =
+      sandbox_oracle ~name ~types:[ Land ] ~effect_spec:(Basic_or_dual_land [ col ]) ()
+    in
+    let dummy_creature =
+      sandbox_oracle
+        ~name:"Sandbox Bear"
+        ~mana_cost:(Card.Mana_cost.make ~generic:1 [ G ])
+        ~types:[ Creature ]
+        ~power:2
+        ~toughness:2
+        ()
+    in
+    let dummy_artifact =
+      sandbox_oracle
+        ~name:"Sandbox Relic"
+        ~mana_cost:(Card.Mana_cost.make ~generic:1 [])
+        ~types:[ Artifact ]
+        ()
+    in
+    let dummy_enchantment =
+      sandbox_oracle
+        ~name:"Sandbox Leyline"
+        ~mana_cost:(Card.Mana_cost.make ~generic:1 [ W ])
+        ~types:[ Enchantment ]
+        ()
+    in
+    let dummy_instant =
+      sandbox_oracle
+        ~name:"Sandbox Cantrip"
+        ~mana_cost:(Card.Mana_cost.make [ U ])
+        ~types:[ Instant ]
+        ~effect_spec:(Draw_cards 1)
+        ()
+    in
+    let mainboard =
+      [ dummy_land "Plains" W
+      ; dummy_land "Island" U
+      ; dummy_land "Swamp" B
+      ; dummy_land "Mountain" R
+      ; dummy_land "Forest" G
+      ; dummy_land "Plains" W
+      ; dummy_land "Island" U
+      ; dummy_land "Swamp" B
+      ; dummy_land "Mountain" R
+      ; dummy_land "Forest" G
+      ; dummy_creature
+      ; dummy_creature
+      ; dummy_artifact
+      ; dummy_enchantment
+      ; dummy_instant
+      ]
+    in
+    let deck : Deck.t =
+      { name = "Sandbox"; commander; mainboard; primer = "Sandbox smoke-test deck" }
+    in
+    let extra_defs = String.Map.singleton oracle.name def in
+    match
+      create
+        ~game_id:(Ids.Game_id.of_int 999999)
+        ~seed:1
+        ~max_turns:2
+        ~enable_talk:false
+        ~extra_defs
+        ~decks:[ Seat_0, deck; Seat_1, deck ]
+        ()
+    with
+    | Error err -> Error [ sprintf "Stage 2 sandbox engine create failed: %s" err ]
+    | Ok engine ->
+      set_check_invariants engine true;
+      Inspect.set_phase engine ~active:Seat_0 Precombat_main;
+      (* Seed battlefield & graveyards for both seats so targets and triggers exist *)
+      List.iter [ Seat.Seat_0; Seat.Seat_1 ] ~f:(fun owner ->
+        ignore (Inspect.put_on_battlefield engine ~owner dummy_creature : Cr_object.t);
+        ignore (Inspect.put_on_battlefield engine ~owner dummy_artifact : Cr_object.t);
+        ignore (Inspect.put_on_battlefield engine ~owner dummy_enchantment : Cr_object.t);
+        ignore
+          (Inspect.put_on_battlefield engine ~owner (dummy_land "Plains" W) : Cr_object.t);
+        ignore (Inspect.put_in_graveyard engine ~owner dummy_creature : Cr_object.t);
+        ignore (Inspect.put_in_graveyard engine ~owner dummy_artifact : Cr_object.t);
+        ignore (Inspect.put_in_graveyard engine ~owner dummy_enchantment : Cr_object.t);
+        ignore (Inspect.put_in_graveyard engine ~owner dummy_instant : Cr_object.t));
+      List.iter
+        [ Mana_symbol.Color W; Color U; Color B; Color R; Color G; Colorless ]
+        ~f:(fun sym -> Inspect.add_mana engine Seat_0 sym 10);
+      let card_obj = Inspect.put_in_hand engine ~owner:Seat_0 oracle in
+      let card_id = card_obj.id in
+      let card_played = ref false in
+      let card_activations = ref 0 in
+      let max_steps = 40 in
+      let step_loop () =
+        let rec loop step =
+          if step >= max_steps || Option.is_some (Inspect.outcome engine)
+          then ()
+          else (
+            match advance engine with
+            | Finished _ -> ()
+            | Needs_talk _ -> ()
+            | Needs_decision { seat; prompt; _ } ->
+              let action =
+                match prompt with
+                | Priority legal_choices ->
+                  let matching_idx =
+                    if Seat.equal seat Seat_0
+                    then
+                      List.find_mapi legal_choices ~f:(fun idx ch ->
+                        match ch with
+                        | Play_land { card_id = cid; _ }
+                          when Ids.Card_instance_id.equal cid card_id
+                               && not !card_played ->
+                          card_played := true;
+                          Some idx
+                        | Cast_spell { card_id = cid; card_name; _ }
+                          when Ids.Card_instance_id.equal cid card_id ->
+                          if String.is_prefix card_name ~prefix:"Activate:"
+                          then
+                            if !card_activations < 2
+                            then (
+                              incr card_activations;
+                              Some idx)
+                            else None
+                          else if not !card_played
+                          then (
+                            card_played := true;
+                            Some idx)
+                          else None
+                        | _ -> None)
+                    else None
+                  in
+                  (match matching_idx with
+                   | Some idx ->
+                     Action.Choose_legal_index { index = idx; mana_constraint = None }
+                   | None -> Action.Pass { standing_yield = None })
+                | Choose_options { min_choices; _ } ->
+                  Action.Choose_option_indices (List.init min_choices ~f:Fn.id)
+                | Declare_attackers _ -> Action.Declare_attackers []
+                | Declare_blockers _ -> Action.Declare_blockers []
+              in
+              (match apply_action engine seat action with
+               | Ok () -> loop (step + 1)
+               | Error err -> failwithf "Stage 2 apply_action failed: %s" err ()))
+        in
+        loop 0
+      in
+      step_loop ();
+      (* Ensure permanent cards are also evaluated on battlefield if e.g. uncastable *)
+      if Card.Oracle_card.is_permanent oracle
+         && not (Zone.equal card_obj.zone Battlefield)
+      then (
+        let bf_obj = Inspect.put_on_battlefield engine ~owner:Seat_0 oracle in
+        ignore (Inspect.evaluated_object engine bf_obj.id : Evaluated_characteristics.t option);
+        ignore (Inspect.open_mana_sources engine Seat_0 : int);
+        Inspect.run_sbas_and_flush_triggers engine;
+        Inspect.resolve_all_stack engine)
+      else (
+        ignore
+          (Inspect.evaluated_battlefield engine
+           : Evaluated_characteristics.t Ids.Card_instance_id.Map.t);
+        ignore (Inspect.open_mana_sources engine Seat_0 : int);
+        Inspect.run_sbas_and_flush_triggers engine;
+        Inspect.resolve_all_stack engine);
+      invariant engine;
+      Inspect.check_hidden_info_invariant engine;
+      Ok ()
+  with
+  | exn -> Error [ sprintf "Stage 2 engine smoke-test raised: %s" (Exn.to_string exn) ]
+;;
+
+let validate_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
+  : (Dsl.Card_def.t * string list, string list) Result.t
+  =
+  match Cr_card_validator.lint_card_def ~oracle def with
+  | Error _ as errs -> errs
+  | Ok (sanitized_def, warnings) ->
+    (match smoke_test_card_def ~oracle sanitized_def with
+     | Ok () -> Ok (sanitized_def, warnings)
+     | Error stage2_errs -> Error stage2_errs)
+;;

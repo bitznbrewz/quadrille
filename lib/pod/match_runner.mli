@@ -55,6 +55,7 @@ module Make (_ : Engine_intf.S) : sig
     -> seed:int
     -> ?max_turns:int
     -> ?enable_talk:bool
+    -> ?extra_defs:Cr_card_dsl.Card_def.t String.Map.t
     -> ?decision_timeout:Time_ns.Span.t
     -> ?max_retries:int
     -> ?live_log:bool
@@ -69,6 +70,7 @@ module Make (_ : Engine_intf.S) : sig
     -> ?max_concurrency:int
     -> ?max_turns:int
     -> ?enable_talk:bool
+    -> ?extra_defs:Cr_card_dsl.Card_def.t String.Map.t
     -> ?rotate_seats:bool
     -> ?decision_timeout:Time_ns.Span.t
     -> ?live_log:bool
@@ -88,6 +90,7 @@ val run_game_with_engine
   -> seed:int
   -> ?max_turns:int
   -> ?enable_talk:bool
+  -> ?extra_defs:Cr_card_dsl.Card_def.t String.Map.t
   -> ?decision_timeout:Time_ns.Span.t
   -> ?max_retries:int
   -> ?live_log:bool
@@ -104,6 +107,7 @@ val run_batch_with_engine
   -> ?max_concurrency:int
   -> ?max_turns:int
   -> ?enable_talk:bool
+  -> ?extra_defs:Cr_card_dsl.Card_def.t String.Map.t
   -> ?rotate_seats:bool
   -> ?decision_timeout:Time_ns.Span.t
   -> ?live_log:bool

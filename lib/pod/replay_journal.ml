@@ -88,6 +88,8 @@ type t =
   ; seed : int
   ; max_turns : int
   ; enable_talk : bool
+  ; extra_defs : (string * Cr_card_dsl.Card_def.t) list
+      [@sexp.default []] [@yojson.default []]
   ; decks : (Seat.t * Deck.t) list
   ; steps : Recorded_step.t list
   ; expected_outcome : Event.Game_outcome.t option
@@ -105,12 +107,16 @@ module Recorder = struct
     ; seed : int
     ; max_turns : int
     ; enable_talk : bool
+    ; mutable extra_defs : (string * Cr_card_dsl.Card_def.t) list
     ; decks : (Seat.t * Deck.t) list
     ; mutable steps_rev : Recorded_step.t list
     }
 
   let create ~game_id ~seed ~max_turns ~enable_talk ~decks =
-    { game_id; seed; max_turns; enable_talk; decks; steps_rev = [] }
+    { game_id; seed; max_turns; enable_talk; extra_defs = []; decks; steps_rev = [] }
+  ;;
+
+  let set_extra_defs t extra_defs = t.extra_defs <- extra_defs
   ;;
 
   let push t step = t.steps_rev <- step :: t.steps_rev
@@ -136,7 +142,7 @@ module Recorder = struct
     push t (Recorded_step.Set_hold_priority { seat; hold_priority; at_prompt })
   ;;
 
-  let finalize ?expected_outcome ~events t : journal =
+  let finalize ?expected_outcome ?extra_defs ~events t : journal =
     let trace = engine_event_trace events in
     let final_event_digest =
       Md5.digest_string
@@ -147,6 +153,7 @@ module Recorder = struct
     ; seed = t.seed
     ; max_turns = t.max_turns
     ; enable_talk = t.enable_talk
+    ; extra_defs = Option.value extra_defs ~default:t.extra_defs
     ; decks = t.decks
     ; steps = List.rev t.steps_rev
     ; expected_outcome
@@ -229,12 +236,17 @@ let find_first_trace_divergence
 ;;
 
 let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) Result.t =
+  let extra_defs =
+    List.fold journal.extra_defs ~init:String.Map.empty ~f:(fun acc (k, def) ->
+      Map.set acc ~key:k ~data:def)
+  in
   match
     Cr_engine.create
       ~game_id:journal.game_id
       ~seed:journal.seed
       ~max_turns:journal.max_turns
       ~enable_talk:journal.enable_talk
+      ~extra_defs
       ~decks:journal.decks
       ()
   with

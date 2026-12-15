@@ -39,3 +39,12 @@ val try_load_room
 
 val flush_room : Room_types.room -> unit Deferred.t
 val flush_all : Room_types.manager_state -> unit Deferred.t
+
+(** Defensively load persisted catalog / CR DSL overlays (skipping any corrupt entries). *)
+val load_catalog_overlay : string -> Quadrille_core.Catalog.Entry.t String.Map.t
+val load_cr_dsl_overlay : string -> Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t
+
+(** Atomically persist overlay maps to [<data_dir>/catalog_overlay.sexp] and
+    [<data_dir>/cr_dsl_overlay.sexp] inside [overlay_save_sequencer]. *)
+val persist_catalog_overlay : Room_types.manager_state -> unit Deferred.t
+val persist_cr_dsl_overlay : Room_types.manager_state -> unit Deferred.t

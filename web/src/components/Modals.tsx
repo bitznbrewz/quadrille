@@ -7,6 +7,7 @@ import {
   CardRef,
   Command,
   DeckBracketSummary,
+  DeckCoverageSummary,
   LibraryView,
   PlayerView,
   QueuedBotConfig,
@@ -16,7 +17,9 @@ import {
   makeTokenCardRef,
   resolveCard,
 } from '../protocol';
+import { CardCoverageWidget, CompileJobState } from './CardCoverageWidget';
 import { CardTile } from './CardTile';
+import { tableStore } from '../store/tableStore';
 
 interface DeckImportModalProps {
   onClose: () => void;
@@ -26,13 +29,24 @@ interface DeckImportModalProps {
     importedCards?: number;
     warnings?: string[];
     bracket?: DeckBracketSummary | null;
+    coverage?: DeckCoverageSummary | null;
   };
+  compileState: CompileJobState;
+  onCompileMissing: (opts: {
+    compileCatalog: boolean;
+    compileRules: boolean;
+    targetSeat?: Seat | null;
+  }) => void;
+  compileDisabledReason?: string | null;
 }
 
 export const DeckImportModal: React.FC<DeckImportModalProps> = ({
   onClose,
   onImport,
   importStatus,
+  compileState,
+  onCompileMissing,
+  compileDisabledReason,
 }) => {
   const [text, setText] = useState('');
   const [shuffleDraw, setShuffleDraw] = useState(true);
@@ -87,6 +101,16 @@ export const DeckImportModal: React.FC<DeckImportModalProps> = ({
                     ? importStatus.bracket.game_changers.join(', ')
                     : 'None'}
                 </div>
+                {importStatus.bracket.permanent_fast_mana_game_changers &&
+                  importStatus.bracket.permanent_fast_mana_game_changers.length > 0 && (
+                    <div>
+                      <strong>
+                        Permanent Fast Mana (
+                        {importStatus.bracket.permanent_fast_mana_game_changers.length}):
+                      </strong>{' '}
+                      {importStatus.bracket.permanent_fast_mana_game_changers.join(', ')}
+                    </div>
+                  )}
                 {importStatus.bracket.mass_land_denial.length > 0 && (
                   <div>
                     <strong>Mass Land Denial:</strong>{' '}
@@ -115,6 +139,15 @@ export const DeckImportModal: React.FC<DeckImportModalProps> = ({
                 )}
               </div>
             </div>
+          )}
+          {importStatus.coverage && (
+            <CardCoverageWidget
+              coverage={importStatus.coverage}
+              compileState={compileState}
+              onCompileMissing={onCompileMissing}
+              targetSeat={null}
+              disabledReason={compileDisabledReason}
+            />
           )}
           {importStatus.warnings && importStatus.warnings.length > 0 && (
             <div className="warning-box">
@@ -334,6 +367,7 @@ export const PileViewerModal: React.FC<PileViewerModalProps> = ({
   onCommand,
 }) => {
   const [filter, setFilter] = useState('');
+  useEffect(() => () => tableStore.setHovered(null), []);
   const filtered = objects.filter((o) => {
     if (!filter.trim()) return true;
     const q = filter.toLowerCase();
@@ -441,6 +475,7 @@ export const LibraryViewerModal: React.FC<LibraryViewerModalProps> = ({
   onCommand,
 }) => {
   const [filter, setFilter] = useState('');
+  useEffect(() => () => tableStore.setHovered(null), []);
   const seat = libraryView.seat;
 
   const filtered = libraryView.cards.filter((entry) => {

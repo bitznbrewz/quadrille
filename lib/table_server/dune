@@ -2,6 +2,8 @@
  (name quadrille_table_server)
  (public_name quadrille.table_server)
  (private_modules
+  card_compiler_fast_path
+  card_compiler_ir
   room_types
   room_persistence
   room_broadcast

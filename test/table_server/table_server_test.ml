@@ -1604,7 +1604,12 @@ let%expect_test "Import_deck returns Deck_bracket_summary badge payload over Web
     let legacy_ok =
       match legacy_decoded with
       | Protocol.Server_msg.Import_result
-          { seq = 7; imported_cards = 100; warnings = []; bracket = None } -> true
+          { seq = 7
+          ; imported_cards = 100
+          ; warnings = []
+          ; bracket = None
+          ; coverage = None
+          } -> true
       | _ -> false
     in
     (* Also verify MDFC spell//land and unresolved placeholders don't corrupt classification *)
@@ -1636,5 +1641,5 @@ let%expect_test "Import_deck returns Deck_bracket_summary badge payload over Web
     let%bind () = Quadrille_table_server.close server in
     return ());
   [%expect
-    {| import_bracket: cards=100 est=4 (Optimized) min=4 gc=Rhystic Study,Demonic Tutor,Thassa's Oracle combos=1 legacy_ok=true mdfc_cards=100 mdfc_est=1 |}]
+    {| import_bracket: cards=100 est=4 (High-Power) min=4 gc=Rhystic Study,Demonic Tutor,Thassa's Oracle,Demonic Consultation combos=1 legacy_ok=true mdfc_cards=100 mdfc_est=1 |}]
 ;;

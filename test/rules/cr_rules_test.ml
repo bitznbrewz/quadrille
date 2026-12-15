@@ -1925,12 +1925,12 @@ let%expect_test "Headless 4-player Commander game on data/playgroup_pod.json wit
     Events recorded > 50: true
     Turns elapsed >= 4: true
     Tier-0 compression > 30%: true
-    Game 1001: outcome=(Winner Seat_2) | has_winner=true | turns=12 | elims=[Seat_0 -> Seat_1 -> Seat_3]
+    Game 1001: outcome=(Winner Seat_2) | has_winner=true | turns=9 | elims=[Seat_3 -> Seat_0 -> Seat_1]
     Batch games played=4 failed=0 finished_with_winner=4
-      Batch[0]: (Winner Seat_3) in 10 turns | elims=[Seat_0 -> Seat_1 -> Seat_2]
-      Batch[1]: (Winner Seat_2) in 10 turns | elims=[Seat_3 -> Seat_0 -> Seat_1]
-      Batch[2]: (Winner Seat_3) in 11 turns | elims=[Seat_0 -> Seat_1 -> Seat_2]
-      Batch[3]: (Winner Seat_1) in 23 turns | elims=[Seat_0 -> Seat_2 -> Seat_3]
+      Batch[0]: (Winner Seat_1) in 12 turns | elims=[Seat_2 -> Seat_0 -> Seat_3]
+      Batch[1]: (Winner Seat_2) in 9 turns | elims=[Seat_3 -> Seat_0 -> Seat_1]
+      Batch[2]: (Winner Seat_3) in 9 turns | elims=[Seat_1 -> Seat_0 -> Seat_2]
+      Batch[3]: (Winner Seat_1) in 11 turns | elims=[Seat_0 -> Seat_2 -> Seat_3]
     |}]
 ;;
 
@@ -4496,7 +4496,7 @@ let%expect_test "Cr_engine.invariant and Inspect.check_hidden_info_invariant hol
   printf "decisions_checked=%d turns=%d invariants_ok=true\n" decisions_checked turns;
   [%expect
     {|
-    decisions_checked=88 turns=9 invariants_ok=true
+    decisions_checked=71 turns=9 invariants_ok=true
     |}]
 ;;
 

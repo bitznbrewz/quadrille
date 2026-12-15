@@ -190,11 +190,7 @@ let combo_key (c : Bracket.Combo_match.t) =
   if String.(a <= b) then a ^ "+" ^ b else b ^ "+" ^ a
 ;;
 
-let min_bracket_for_combo (c : Bracket.Combo_match.t) =
-  match c.speed with
-  | Early -> 4
-  | Late -> 3
-;;
+let min_bracket_for_combo (_ : Bracket.Combo_match.t) = 4
 
 let check_bracket_transitions
       ~(target_bracket : Bracket.Tier.t)
@@ -231,56 +227,79 @@ let check_bracket_transitions
            offender
            (Bracket.Tier.short_label target_bracket)))
     else (
-      let added_mld =
-        if target_int < 4
-        then List.find added_cards ~f:(fun c -> Bracket.is_mass_land_denial c)
-        else None
+      let added_pfm =
+        List.find added_cards ~f:Bracket.is_permanent_fast_mana_game_changer
       in
-      match added_mld with
-      | Some mld ->
-        Error (sprintf "Adding Mass Land Denial card %S is illegal below Bracket 4" mld)
-      | None ->
-        let extra_turn_violation =
-          List.find_map added_cards ~f:(fun c ->
-            match Bracket.classify_extra_turn c with
-            | None -> None
-            | Some hit ->
-              if target_int < 2
-              then
-                Some
-                  (sprintf
-                     "Adding extra-turn spell %S is disallowed in %s"
-                     c
-                     (Bracket.Tier.short_label target_bracket))
-              else if target_int < 4 && (hit.repeatable_or_loop || after_rep.extra_turn_chaining)
-              then
-                Some
-                  (sprintf
-                     "Adding extra-turn card %S creates chaining/repeatable extra turns (disallowed below Bracket 4)"
-                     c)
-              else None)
+      let pfm_cap_exceeded =
+        match Bracket.Tier.max_permanent_fast_mana_game_changers target_bracket with
+        | None -> false
+        | Some cap ->
+          List.length after_rep.permanent_fast_mana_game_changers > cap
+          && (Option.is_some added_pfm
+              || List.length after_rep.permanent_fast_mana_game_changers
+                 > List.length before_rep.permanent_fast_mana_game_changers)
+      in
+      if pfm_cap_exceeded
+      then (
+        let offender = Option.value added_pfm ~default:"Permanent Fast Mana Game Changer" in
+        Error
+          (sprintf
+             "Adding Permanent Fast Mana Game Changer %S exceeds %s cap"
+             offender
+             (Bracket.Tier.short_label target_bracket)))
+      else (
+        let added_mld =
+          if target_int < 5
+          then List.find added_cards ~f:(fun c -> Bracket.is_mass_land_denial c)
+          else None
         in
-        (match extra_turn_violation with
-         | Some msg -> Error msg
-         | None ->
-           let before_combos =
-             List.map before_rep.two_card_combos ~f:combo_key |> String.Set.of_list
-           in
-           let new_illegal_combo =
-             List.find after_rep.two_card_combos ~f:(fun c ->
-               (not (Set.mem before_combos (combo_key c)))
-               && min_bracket_for_combo c > target_int)
-           in
-           (match new_illegal_combo with
-            | Some c ->
-              Error
-                (sprintf
-                   "Swap introduces %s 2-card infinite combo (%s + %s), disallowed in %s"
-                   (Bracket.Combo_speed.to_string c.speed)
-                   c.card_a
-                   c.card_b
-                   (Bracket.Tier.short_label target_bracket))
-            | None -> Ok ()))))
+        match added_mld with
+        | Some mld ->
+          Error (sprintf "Adding Mass Land Denial card %S is illegal below Bracket 5" mld)
+        | None ->
+          let extra_turn_violation =
+            List.find_map added_cards ~f:(fun c ->
+              match Bracket.classify_extra_turn c with
+              | None -> None
+              | Some hit ->
+                if target_int < 2
+                then
+                  Some
+                    (sprintf
+                       "Adding extra-turn spell %S is disallowed in %s"
+                       c
+                       (Bracket.Tier.short_label target_bracket))
+                else if target_int < 4
+                        && (hit.repeatable_or_loop || after_rep.extra_turn_chaining)
+                then
+                  Some
+                    (sprintf
+                       "Adding extra-turn card %S creates chaining/repeatable extra turns \
+                        (disallowed below Bracket 4)"
+                       c)
+                else None)
+          in
+          (match extra_turn_violation with
+           | Some msg -> Error msg
+           | None ->
+             let before_combos =
+               List.map before_rep.two_card_combos ~f:combo_key |> String.Set.of_list
+             in
+             let new_illegal_combo =
+               List.find after_rep.two_card_combos ~f:(fun c ->
+                 (not (Set.mem before_combos (combo_key c)))
+                 && min_bracket_for_combo c > target_int)
+             in
+             (match new_illegal_combo with
+              | Some c ->
+                Error
+                  (sprintf
+                     "Swap introduces %s 2-card infinite combo (%s + %s), disallowed in %s"
+                     (Bracket.Combo_speed.to_string c.speed)
+                     c.card_a
+                     c.card_b
+                     (Bracket.Tier.short_label target_bracket))
+              | None -> Ok ())))))
 ;;
 
 let check_card_ci ~catalog ~cmd_ci ?metadata name =

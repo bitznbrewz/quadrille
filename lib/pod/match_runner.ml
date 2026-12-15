@@ -203,6 +203,7 @@ module Make (E : Engine_intf.S) = struct
         ~seed
         ?(max_turns = 25)
         ?(enable_talk = true)
+        ?(extra_defs = String.Map.empty)
         ?(decision_timeout = Time_ns.Span.of_sec 30.0)
         ?(max_retries = 2)
         ?(live_log = false)
@@ -217,13 +218,25 @@ module Make (E : Engine_intf.S) = struct
       if List.exists Seat.all ~f:(fun s -> not (Map.mem agent_map s))
       then return (Error "Exactly 4 seat agents (Seat_0..Seat_3) must be provided")
       else (
-        match E.create ~game_id ~seed ~max_turns ~enable_talk ~decks () with
+        match E.create ~game_id ~seed ~max_turns ~enable_talk ~extra_defs ~decks () with
         | Error e -> return (Error e)
         | Ok engine ->
           let start_time = Time_ns.now () in
           let recorder =
             Replay_journal.Recorder.create ~game_id ~seed ~max_turns ~enable_talk ~decks
           in
+          if not (Map.is_empty extra_defs)
+          then (
+            let deduped =
+              Map.data extra_defs
+              |> List.fold
+                   ~init:String.Map.empty
+                   ~f:(fun acc (def : Cr_card_dsl.Card_def.t) ->
+                     let key = Cr_card_dsl.normalize_name def.name in
+                     if String.is_empty key then acc else Map.set acc ~key ~data:def)
+              |> Map.to_alist ~key_order:`Increasing
+            in
+            Replay_journal.Recorder.set_extra_defs recorder deduped);
           let%bind () =
             Deferred.List.iter ~how:`Parallel Seat.all ~f:(fun seat ->
               let (agent : Seat_agent.t) = Map.find_exn agent_map seat in
@@ -918,6 +931,7 @@ module Make (E : Engine_intf.S) = struct
         ?(max_concurrency = 8)
         ?(max_turns = 25)
         ?(enable_talk = true)
+        ?(extra_defs = String.Map.empty)
         ?(rotate_seats = true)
         ?(decision_timeout = Time_ns.Span.of_sec 30.0)
         ?(live_log = false)
@@ -943,6 +957,7 @@ module Make (E : Engine_intf.S) = struct
             ~seed:(base_seed + i)
             ~max_turns
             ~enable_talk
+            ~extra_defs
             ~decision_timeout
             ~live_log:(live_log && i = 0)
             ~decks:game_decks
@@ -1033,6 +1048,7 @@ let run_game_with_engine
       ~seed
       ?max_turns
       ?enable_talk
+      ?extra_defs
       ?decision_timeout
       ?max_retries
       ?live_log
@@ -1047,6 +1063,7 @@ let run_game_with_engine
       ~seed
       ?max_turns
       ?enable_talk
+      ?extra_defs
       ?decision_timeout
       ?max_retries
       ?live_log
@@ -1062,6 +1079,7 @@ let run_batch_with_engine
       ?max_concurrency
       ?max_turns
       ?enable_talk
+      ?extra_defs
       ?rotate_seats
       ?decision_timeout
       ?live_log
@@ -1077,6 +1095,7 @@ let run_batch_with_engine
       ?max_concurrency
       ?max_turns
       ?enable_talk
+      ?extra_defs
       ?rotate_seats
       ?decision_timeout
       ?live_log

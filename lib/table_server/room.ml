@@ -14,6 +14,32 @@ module Manager = struct
   let max_inbound_message_bytes = max_inbound_message_bytes
   let max_outbound_queue = max_outbound_queue
 
+  let default_catalog_candidates =
+    [ "catalogs/edh_staples.sexp"
+    ; "../catalogs/edh_staples.sexp"
+    ; "../../catalogs/edh_staples.sexp"
+    ]
+  ;;
+
+  let load_base_catalog catalog_path =
+    let load path =
+      match Quadrille_core.Catalog.load_sexp_file path with
+      | Ok c -> c
+      | Error _ -> Quadrille_core.Catalog.empty ()
+    in
+    match catalog_path with
+    | Some path -> load path
+    | None ->
+      (match
+         List.find default_catalog_candidates ~f:(fun p ->
+           match Sys_unix.file_exists p with
+           | `Yes -> true
+           | `No | `Unknown -> false)
+       with
+       | Some path -> load path
+       | None -> Quadrille_core.Catalog.empty ())
+  ;;
+
   let create
     ?(max_rooms = default_max_rooms)
     ?(snapshot_interval = default_snapshot_interval)
@@ -24,11 +50,15 @@ module Manager = struct
     ?(allow_spark_host_override = false)
     ?(bot_think_delay = Time_ns.Span.of_ms 450.0)
     ?presets
+    ?catalog_path
+    ?custom_card_compiler
     ?(seed_generator = generate_seed)
     ()
     =
     let rooms_dir = Filename.concat data_dir "rooms" in
     ensure_dir rooms_dir;
+    let catalog_overlay_path = Filename.concat data_dir "catalog_overlay.sexp" in
+    let cr_dsl_overlay_path = Filename.concat data_dir "cr_dsl_overlay.sexp" in
     let presets =
       Option.value_or_thunk presets ~default:(fun () -> Bot_decks.load_presets ())
     in
@@ -40,13 +70,18 @@ module Manager = struct
         ; source_label = p.source_label
         })
     in
-    let bracket_catalog =
-      let path = "catalogs/edh_staples.sexp" in
-      match Sys_unix.file_exists path with
-      | `Yes -> Quadrille_core.Catalog.load_sexp_file path |> Or_error.ok
-      | `No | `Unknown -> None
+    let bracket_catalog = load_base_catalog catalog_path in
+    let catalog_overlay_entries = load_catalog_overlay catalog_overlay_path in
+    Map.iter catalog_overlay_entries ~f:(fun entry ->
+      Quadrille_core.Catalog.add bracket_catalog entry);
+    let cr_dsl_overlay = load_cr_dsl_overlay cr_dsl_overlay_path in
+    let card_compiler =
+      Card_compiler.create ~sparky_config ?custom_compiler:custom_card_compiler ()
     in
-    { rooms_dir
+    { data_dir
+    ; rooms_dir
+    ; catalog_overlay_path
+    ; cr_dsl_overlay_path
     ; scryfall
     ; sparky_config
     ; allow_spark_host_override
@@ -60,12 +95,18 @@ module Manager = struct
     ; snapshot_interval = Int.max 1 snapshot_interval
     ; debounce_snapshot_delay
     ; bracket_catalog
+    ; catalog_overlay_entries
+    ; cr_dsl_overlay
+    ; card_compiler
+    ; overlay_save_sequencer = Throttle.Sequencer.create ~continue_on_error:true ()
     ; seed_generator
     }
   ;;
 
   let preset_summaries t = t.preset_summaries
   let sparky_default_host = sparky_default_host
+  let catalog_snapshot t = Quadrille_core.Catalog.copy t.bracket_catalog
+  let cr_dsl_overlay_snapshot t = t.cr_dsl_overlay
 
   let close_all_bots t =
     Hashtbl.iter t.rooms ~f:(fun room ->
@@ -147,6 +188,8 @@ module Manager = struct
               ; rules_lobby_bots = Array.create ~len:4 None
               ; rules_session = None
               ; rules_starting = false
+              ; last_imported_decks = Array.create ~len:6 None
+              ; compiling_cards = false
               ; version_offset = 0
               ; pending_rules_acks = Int.Table.create ()
               }
@@ -278,8 +321,8 @@ module Manager = struct
     else ignore (send_msg_bounded writer (bots_msg t room));
     if changed_state
        && Protocol.Rules_mode.equal room.rules_mode Protocol.Rules_mode.Rules_enforced
-    then broadcast_rules_state room
-    else ignore (send_rules_state_to_client room client);
+    then broadcast_rules_state t room
+    else ignore (send_rules_state_to_client t room client);
     if was_idle
     then Option.iter room.rules_session ~f:Rules_session.resume_auto_paused_bots;
     client

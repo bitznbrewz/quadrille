@@ -9,6 +9,8 @@ type t
 val create
   :  data_dir:string
   -> ?catalog_path:string
+  -> ?catalog_snapshot:(unit -> Quadrille_core.Catalog.t)
+  -> ?extra_defs_snapshot:(unit -> Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t)
   -> ?presets:Bot_decks.Preset.t list
   -> ?sparky_config:Bot_seat.Sparky_config.t
   -> ?allow_spark_host_override:bool

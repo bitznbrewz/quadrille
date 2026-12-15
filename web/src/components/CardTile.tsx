@@ -148,11 +148,16 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
     const handlePointerEnter = (e: React.PointerEvent) => {
       if (tableStore.getDrag()) return;
       if (card) {
+        const modalEl = (e.currentTarget as HTMLElement | null)?.closest('.modal-box') as HTMLElement | null;
+        const rect = modalEl ? modalEl.getBoundingClientRect() : null;
         tableStore.setHovered({
           card,
           activeFace: activeIdx,
           obj,
           anchorX: e.clientX,
+          modalRect: rect
+            ? { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom }
+            : undefined,
         });
       }
     };

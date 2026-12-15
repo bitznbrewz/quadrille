@@ -585,3 +585,311 @@ let%expect_test "Replay_journal: load_file diagnostics, legacy event-only loadin
     json_schema_err=true sexp_both_errs=true legacy_loaded=true revealed=true reveal_verify=true reveal_rt=true legacy_default_false=true
     |}]
 ;;
+
+let%expect_test "Replay_journal: multi-turn DST record-and-replay with runtime-compiled \
+                 extra_defs + omitted extra_defs backward compatibility"
+  =
+  let module Dsl = Cr_card_dsl in
+  let mk_oracle
+    ~name
+    ?(mana_cost = Card.Mana_cost.zero)
+    ~types
+    ?(is_legendary = false)
+    ?(color_identity = [])
+    ?power
+    ?toughness
+    ?(effect_spec = Card.Effect_spec.Vanilla_creature)
+    ()
+    : Card.Oracle_card.t
+    =
+    { name
+    ; mana_cost
+    ; types
+    ; is_legendary
+    ; color_identity
+    ; oracle_text = ""
+    ; power
+    ; toughness
+    ; keywords = []
+    ; effect_spec
+    }
+  in
+  let basic_land name col =
+    mk_oracle ~name ~types:[ Land ] ~effect_spec:(Basic_or_dual_land [ col ]) ()
+  in
+  let landfall_oracle =
+    mk_oracle
+      ~name:"DST Landfall Druid"
+      ~mana_cost:(Card.Mana_cost.make ~generic:1 [ G ])
+      ~types:[ Creature ]
+      ~power:2
+      ~toughness:2
+      ()
+  in
+  let landfall_def =
+    { (Dsl.Card_def.default ~name:"DST Landfall Druid" ~coverage:Full) with
+      triggers =
+        [ { event = On_etb_own_land
+          ; label = "DST Landfall gain 2 life"
+          ; target = No_target
+          ; eff = Gain_life 2
+          ; once_per_turn = false
+          ; requires_untapped = false
+          ; condition = Always
+          ; optional_payment = None
+          }
+        ]
+    }
+  in
+  let extra_lands_oracle =
+    mk_oracle
+      ~name:"DST Exploration Aura"
+      ~mana_cost:(Card.Mana_cost.make [ G ])
+      ~types:[ Enchantment ]
+      ()
+  in
+  let extra_lands_def =
+    { (Dsl.Card_def.default ~name:"DST Exploration Aura" ~coverage:Full) with
+      statics = [ Additional_land_drops 1 ]
+    }
+  in
+  let mana_dork_oracle =
+    mk_oracle
+      ~name:"DST Bloom Mystic"
+      ~mana_cost:(Card.Mana_cost.make [ G ])
+      ~types:[ Creature ]
+      ~power:1
+      ~toughness:1
+      ()
+  in
+  let mana_dork_def =
+    { (Dsl.Card_def.default ~name:"DST Bloom Mystic" ~coverage:Full) with
+      mana_abilities =
+        [ Colored_amount
+            { colors = [ G; B ]
+            ; amount = 1
+            ; any_color = false
+            ; life_cost = 0
+            ; sacrifice_self = false
+            }
+        ]
+    }
+  in
+  let reanimate_oracle =
+    mk_oracle
+      ~name:"DST Necro Stitch"
+      ~mana_cost:(Card.Mana_cost.make ~generic:1 [ B ])
+      ~types:[ Sorcery ]
+      ()
+  in
+  let reanimate_def =
+    { (Dsl.Card_def.default ~name:"DST Necro Stitch" ~coverage:(Partial "auto-picks gy"))
+      with
+      spell_effect =
+        Reanimate_gy_card
+          { spec = Target_creature; any_gy = true; tapped = false; lose_mv_life = true }
+    }
+  in
+  let extra_defs_list =
+    [ landfall_oracle, landfall_def
+    ; extra_lands_oracle, extra_lands_def
+    ; mana_dork_oracle, mana_dork_def
+    ; reanimate_oracle, reanimate_def
+    ]
+    |> List.map ~f:(fun (oracle, def) ->
+      let validated, _ =
+        Cr_engine.validate_card_def ~oracle def
+        |> Result.map_error ~f:(String.concat ~sep:"; ")
+        |> Result.ok_or_failwith
+      in
+      oracle.name, validated)
+  in
+  let extra_defs_map =
+    String.Map.of_alist_exn extra_defs_list |> Dsl.normalize_extra_defs
+  in
+  let cmd =
+    mk_oracle
+      ~name:"DST Golgari Commander"
+      ~mana_cost:(Card.Mana_cost.make ~generic:2 [ B; G ])
+      ~types:[ Creature ]
+      ~is_legendary:true
+      ~color_identity:[ B; G ]
+      ~power:4
+      ~toughness:4
+      ()
+  in
+  let custom_oracles =
+    [ landfall_oracle; extra_lands_oracle; mana_dork_oracle; reanimate_oracle ]
+  in
+  let mainboard =
+    List.init 8 ~f:(fun _ -> basic_land "Forest" G)
+    @ List.init 6 ~f:(fun _ -> basic_land "Swamp" B)
+    @ custom_oracles
+    @ custom_oracles
+    @ custom_oracles
+  in
+  let deck : Deck.t =
+    { name = "DST Extra Defs Deck"; commander = cmd; mainboard; primer = "DST" }
+  in
+  let decks = [ Seat.Seat_0, deck; Seat.Seat_1, deck ] in
+  let run_recorded_game ~game_id ~seed ~max_turns ~extra_defs_list ~extra_defs_map ~decks
+    =
+    let eng =
+      Cr_engine.create
+        ~game_id
+        ~seed
+        ~max_turns
+        ~enable_talk:false
+        ~extra_defs:extra_defs_map
+        ~decks
+        ()
+      |> Result.ok_or_failwith
+    in
+    Cr_engine.set_check_invariants eng true;
+    let rec_ =
+      Replay_journal.Recorder.create ~game_id ~seed ~max_turns ~enable_talk:false ~decks
+    in
+    if not (List.is_empty extra_defs_list)
+    then Replay_journal.Recorder.set_extra_defs rec_ extra_defs_list;
+    let rng = Splittable_random.of_int (seed * 19 + 7) in
+    let rec loop () =
+      match Cr_engine.advance eng with
+      | Finished outcome -> outcome
+      | Needs_talk _ -> failwith "Unexpected Needs_talk when enable_talk=false"
+      | Needs_decision { seat; prompt; _ } ->
+        let action =
+          match prompt with
+          | Priority choices ->
+            let non_pass =
+              List.filter_mapi choices ~f:(fun i ch ->
+                match ch with
+                | Action.Legal_choice.Pass -> None
+                | Play_land _ | Cast_spell _ -> Some i)
+            in
+            (match non_pass with
+             | [] -> Action.Pass { standing_yield = None }
+             | xs ->
+               let idx =
+                 List.nth_exn
+                   xs
+                   (Splittable_random.int rng ~lo:0 ~hi:(List.length xs - 1))
+               in
+               Action.Choose_legal_index { index = idx; mana_constraint = None })
+          | Declare_attackers { eligible_attackers; legal_defenders } ->
+            (match legal_defenders with
+             | [] -> Action.Declare_attackers []
+             | def :: _ ->
+               let atts =
+                 List.map eligible_attackers ~f:(fun attacker ->
+                   { Action.Attack_assignment.attacker; defender = def })
+               in
+               Action.Declare_attackers atts)
+          | Declare_blockers { incoming_attackers; eligible_blockers } ->
+            let blks =
+              match incoming_attackers, eligible_blockers with
+              | att :: _, blk :: _ ->
+                [ { Action.Block_assignment.blocker = blk; attacker = att } ]
+              | _ -> []
+            in
+            Action.Declare_blockers blks
+          | Choose_options { min_choices; options; _ } ->
+            let n = Int.min min_choices (List.length options) in
+            Action.Choose_option_indices (List.init n ~f:Fn.id)
+        in
+        Cr_engine.apply_action eng seat action |> Result.ok_or_failwith;
+        Replay_journal.Recorder.record_action rec_ ~seat ~action ~expected_ok:true;
+        loop ()
+    in
+    let outcome = loop () in
+    Cr_engine.invariant eng;
+    Replay_journal.Recorder.finalize
+      ~expected_outcome:outcome
+      ~events:(Cr_engine.events eng)
+      rec_
+  in
+  (* 1. Multi-turn game with runtime-compiled extra_defs *)
+  let journal =
+    run_recorded_game
+      ~game_id:(Ids.Game_id.of_int 9101)
+      ~seed:2026
+      ~max_turns:6
+      ~extra_defs_list
+      ~extra_defs_map
+      ~decks
+  in
+  let sexp_rt = Replay_journal.t_of_sexp (Replay_journal.sexp_of_t journal) in
+  let rep_orig =
+    Replay_journal.verify ~check_invariants:true journal |> Result.ok_or_failwith
+  in
+  let rep_sexp =
+    Replay_journal.verify ~check_invariants:true sexp_rt |> Result.ok_or_failwith
+  in
+  let custom_names =
+    List.map custom_oracles ~f:(fun o -> o.name) |> String.Set.of_list
+  in
+  let custom_spells_cast =
+    List.count journal.events ~f:(fun ev ->
+      match ev.payload with
+      | Spell_cast { card_name; _ } -> Set.mem custom_names card_name
+      | _ -> false)
+  in
+  (* Confirm removing extra_defs from a journal that used them causes verification mismatch *)
+  let stripped_extra_rejected =
+    Replay_journal.verify ~check_invariants:true { journal with extra_defs = [] }
+    |> Result.is_error
+  in
+  (* 2. Backward compatibility: legacy journal sexp with extra_defs field omitted *)
+  let plain_journal =
+    run_recorded_game
+      ~game_id:(Ids.Game_id.of_int 9102)
+      ~seed:2027
+      ~max_turns:3
+      ~extra_defs_list:[]
+      ~extra_defs_map:String.Map.empty
+      ~decks:Sample_decks.default_pod
+  in
+  let legacy_sexp_without_extra_defs =
+    match Replay_journal.sexp_of_t plain_journal with
+    | Sexp.List fields ->
+      Sexp.List
+        (List.filter fields ~f:(function
+          | Sexp.List (Sexp.Atom "extra_defs" :: _) -> false
+          | _ -> true))
+    | atom -> atom
+  in
+  let legacy_decoded = Replay_journal.t_of_sexp legacy_sexp_without_extra_defs in
+  let legacy_verify =
+    Replay_journal.verify ~check_invariants:true legacy_decoded |> Result.ok_or_failwith
+  in
+  let tmp_legacy = Stdlib.Filename.temp_file "quadrille_no_extra_defs_" ".sexp" in
+  let legacy_file_ok =
+    Exn.protect
+      ~f:(fun () ->
+        Out_channel.write_all
+          tmp_legacy
+          ~data:(Sexp.to_string_hum legacy_sexp_without_extra_defs ^ "\n");
+        match Replay_journal.load_file tmp_legacy with
+        | Ok (Replay_journal.Loaded_file.Journal j) ->
+          List.is_empty j.extra_defs
+          && Replay_journal.verify ~check_invariants:true j |> Result.is_ok
+        | Ok (Replay_journal.Loaded_file.Legacy_events _) | Error _ -> false)
+      ~finally:(fun () -> Stdlib.Sys.remove tmp_legacy)
+  in
+  printf
+    "extra_defs_count=%d steps_gt_0=%b custom_casts_gt_0=%b sexp_rt_matches=%b \
+     digest_matches=%b stripped_rejected=%b legacy_omitted_empty=%b legacy_verify_ok=%b \
+     legacy_file_ok=%b\n"
+    (List.length sexp_rt.extra_defs)
+    (rep_sexp.steps_replayed > 0)
+    (custom_spells_cast > 0)
+    (Replay_journal.Verify_report.equal rep_orig rep_sexp)
+    (String.equal rep_sexp.digest journal.final_event_digest)
+    stripped_extra_rejected
+    (List.is_empty legacy_decoded.extra_defs)
+    (String.equal legacy_verify.digest plain_journal.final_event_digest)
+    legacy_file_ok;
+  [%expect
+    {|
+    extra_defs_count=4 steps_gt_0=true custom_casts_gt_0=true sexp_rt_matches=true digest_matches=true stripped_rejected=true legacy_omitted_empty=true legacy_verify_ok=true legacy_file_ok=true
+    |}]
+;;

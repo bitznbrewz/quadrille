@@ -23,6 +23,8 @@ import {
   cmd,
   detectLegacyPercentCoords,
   faceImageUrl,
+  formatCompileStage,
+  formatCompiledRulesStatus,
   formatStandingYield,
   makeTokenCardRef,
   normalizeBoardPosition,
@@ -37,6 +39,8 @@ import type {
   CardRef,
   ClientMsg,
   Command,
+  CompileStage,
+  CompiledRulesStatus,
   RevealAudience,
   RulesAction,
   RulesStandingYield,
@@ -58,8 +62,8 @@ function uniqueTags(items: ReadonlyArray<readonly [string, ...unknown[]]>): Set<
 
 describe('OCaml-generated wire fixture coverage', () => {
   it('covers every ServerMsg, ClientMsg, Command, WireTableEvent, RulesPrompt, and RulesAction constructor', () => {
-    assert.equal(uniqueTags(OCAML_SERVER_MSG_FIXTURES).size, 8);
-    assert.equal(uniqueTags(OCAML_CLIENT_MSG_FIXTURES).size, 16);
+    assert.equal(uniqueTags(OCAML_SERVER_MSG_FIXTURES).size, 10);
+    assert.equal(uniqueTags(OCAML_CLIENT_MSG_FIXTURES).size, 17);
     assert.equal(uniqueTags(OCAML_COMMAND_FIXTURES).size, 59);
     assert.equal(uniqueTags(OCAML_TABLE_EVENT_FIXTURES).size, 13);
     assert.equal(uniqueTags(OCAML_RULES_PROMPT_FIXTURES).size, 4);
@@ -137,6 +141,75 @@ describe('OCaml-generated wire fixture coverage', () => {
     );
     assert.equal(autoPassTags.size, 4, 'expected all 4 AutoPassMode variants in OCAML_COMMAND_FIXTURES');
   });
+
+  it('validates DeckCoverageSummary, Compile_missing_*, RulesSeatReadiness.coverage, and fast-mana game changers', () => {
+    const importWithCov = OCAML_SERVER_MSG_FIXTURES.find(
+      (m) => m[0] === 'Import_result' && m[1].coverage !== null && m[1].coverage !== undefined,
+    );
+    if (!importWithCov || importWithCov[0] !== 'Import_result') {
+      throw new Error('expected Import_result fixture with non-null coverage');
+    }
+    const cov = importWithCov[1].coverage!;
+    assert.equal(typeof cov.total_unique, 'number');
+    assert.equal(typeof cov.catalog_covered, 'number');
+    assert.ok(Array.isArray(cov.missing_catalog_cards));
+    assert.ok(Array.isArray(cov.missing_rules_cards));
+    assert.ok(Array.isArray(cov.partial_rules_cards));
+    assert.equal(typeof cov.rules_runtime_compiled, 'number');
+    assert.equal(typeof cov.sparky_configured, 'boolean');
+    assert.ok(Array.isArray(importWithCov[1].bracket?.permanent_fast_mana_game_changers));
+
+    const rulesWithCov = OCAML_SERVER_MSG_FIXTURES.find(
+      (m) =>
+        m[0] === 'Rules_state' &&
+        m[1].seats_readiness.some((s) => s.coverage !== null && s.coverage !== undefined),
+    );
+    if (!rulesWithCov || rulesWithCov[0] !== 'Rules_state') {
+      throw new Error('expected Rules_state fixture with seat coverage');
+    }
+    const seat0 = rulesWithCov[1].seats_readiness[0];
+    assert.ok(seat0?.coverage && seat0.coverage.total_unique > 0);
+
+    const progressMsgs = OCAML_SERVER_MSG_FIXTURES.filter(
+      (m): m is Extract<typeof m, ['Compile_missing_progress', unknown]> =>
+        m[0] === 'Compile_missing_progress',
+    );
+    assert.ok(progressMsgs.length >= 6, 'expected Compile_missing_progress fixtures for every stage');
+    const seenStages = new Set<string>();
+    for (const pm of progressMsgs) {
+      assert.equal(typeof pm[1].seq, 'number');
+      assert.equal(typeof pm[1].completed, 'number');
+      assert.equal(typeof pm[1].total, 'number');
+      assert.ok(Array.isArray(pm[1].stage) && pm[1].stage.length === 1);
+      seenStages.add(pm[1].stage[0]);
+    }
+    assert.deepEqual(
+      Array.from(seenStages).sort(),
+      ['Compiling', 'Complete', 'Fetching_rulings', 'Persisting', 'Queued', 'Validating'],
+    );
+
+    const resultMsg = OCAML_SERVER_MSG_FIXTURES.find((m) => m[0] === 'Compile_missing_result');
+    if (!resultMsg || resultMsg[0] !== 'Compile_missing_result') {
+      throw new Error('expected Compile_missing_result fixture');
+    }
+    assert.ok(resultMsg[1].results.length >= 5, 'expected CompiledCardReport fixtures for every status');
+    const seenStatuses = new Set<string>();
+    for (const report of resultMsg[1].results) {
+      assert.equal(typeof report.card_name, 'string');
+      assert.equal(typeof report.catalog_added, 'boolean');
+      assert.ok(Array.isArray(report.catalog_roles));
+      assert.ok(Array.isArray(report.rules_status) && report.rules_status.length === 1);
+      seenStatuses.add(report.rules_status[0]);
+      assert.equal(typeof report.summary, 'string');
+      assert.ok(Array.isArray(report.warnings));
+    }
+    assert.deepEqual(
+      Array.from(seenStatuses).sort(),
+      ['Builtin', 'Failed', 'Full', 'Partial', 'Skipped'],
+    );
+    assert.ok(resultMsg[1].updated_coverage !== null && resultMsg[1].updated_coverage !== undefined);
+    assert.ok(Array.isArray(resultMsg[1].updated_bracket?.permanent_fast_mana_game_changers));
+  });
 });
 
 describe('protocol.ts helpers', () => {
@@ -158,6 +231,34 @@ describe('protocol.ts helpers', () => {
     assert.equal(formatStandingYield(['Until_my_turn']), 'Until my turn');
     assert.equal(formatStandingYield(['Until_combat']), 'Until combat');
     assert.equal(formatStandingYield(['Wake_on_high_leverage']), 'Smart yield');
+  });
+
+  it('formatCompiledRulesStatus and formatCompileStage format every algebraic constructor', () => {
+    const allStatuses: CompiledRulesStatus[] = [
+      ['Builtin'],
+      ['Full'],
+      ['Partial'],
+      ['Failed'],
+      ['Skipped'],
+    ];
+    assert.deepEqual(
+      allStatuses.map((s) => formatCompiledRulesStatus(s)),
+      ['Built-in', 'Full', 'Partial', 'Failed', 'Skipped'],
+    );
+
+    const allStages: CompileStage[] = [
+      ['Queued'],
+      ['Fetching_rulings'],
+      ['Compiling'],
+      ['Validating'],
+      ['Persisting'],
+      ['Complete'],
+    ];
+    assert.equal(formatCompileStage(null), 'Forging');
+    assert.deepEqual(
+      allStages.map((st) => formatCompileStage(st)),
+      ['Warming anvil', 'Fetching rulings', 'Forging', 'Validating', 'Saving', 'Complete'],
+    );
   });
 
   it('makeTokenCardRef, activeFace, faceImageUrl, and resolveCard behave consistently', () => {
@@ -469,11 +570,19 @@ describe('Bidirectional TS -> OCaml ClientMsg decoding', () => {
       ),
       ['Set_rules_hold_priority', { seq: nextSeq(), hold_priority: true }],
       ['Set_max_seats', { seq: nextSeq(), max_seats: 4 }],
+      [
+        'Compile_missing_cards',
+        { seq: nextSeq(), compile_catalog: true, compile_rules: true, target_seat: null },
+      ],
+      [
+        'Compile_missing_cards',
+        { seq: nextSeq(), compile_catalog: true, compile_rules: false, target_seat: 0 },
+      ],
       ['Ping', { ts: 1700000000 }],
     ];
 
     messages.push(...extraClientMsgs);
-    assert.equal(uniqueTags(messages).size, 16, 'expected all 16 ClientMsg variants');
+    assert.equal(uniqueTags(messages).size, 17, 'expected all 17 ClientMsg variants');
 
     const ndjson = messages.map((m) => JSON.stringify(m)).join('\n') + '\n';
 

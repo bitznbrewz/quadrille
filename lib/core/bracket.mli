@@ -2,14 +2,16 @@
     heuristic deck classifier.
 
     Implements the official Wizards of the Coast / Commander Format Panel
-    Commander Brackets beta framework (updated February 9, 2026, with the
-    53-card Game Changers list) in two transparent layers:
+    Commander Brackets framework (updated December 14, 2026, with the
+    59-card Game Changers list across 5 categories) in two transparent layers:
 
     1. {b Deterministic Bracket Floor ([minimum_bracket])}: Hard structural
        rules covering Game Changers count (0 for B1-B2, up to 3 for B3,
-       unlimited for B4-B5), Mass Land Denial (MLD -> B4+), Extra-Turn spells
-       and chaining (isolated -> B2+, chaining/repeatable -> B4+), and known
-       2-card infinite combos (late -> B3+, early -> B4+).
+       up to 6 for B4, unlimited for B5), Permanent Fast Mana Game Changers
+       (0 for B1-B3, up to 3 for B4, unlimited for B5), Mass Land Denial
+       (MLD -> B5), Extra-Turn spells and chaining (isolated -> B2+,
+       chaining/repeatable -> B4+), and known 2-card infinite combos
+       (any 2-card combo -> B4+).
     2. {b Heuristic Bracket Estimate ([estimated_bracket])}: Evaluates curve,
        fast mana, mana-base speed, ramp/draw/interaction density, nonland
        tutors, free interaction, cEDH meta signatures, and optional Monte Carlo
@@ -22,11 +24,11 @@ val rules_version : string
 
 module Tier : sig
   type t =
-    | Bracket_1 (** Exhibition: theme/flavor over power, ~9+ turns *)
-    | Bracket_2 (** Core: straightforward casual / precon baseline, ~8+ turns *)
-    | Bracket_3 (** Upgraded: strong synergy, up to 3 Game Changers, ~6+ turns *)
-    | Bracket_4 (** Optimized: high power, unlimited Game Changers, ~4+ turns *)
-    | Bracket_5 (** cEDH: competitive Commander metagame, any turn *)
+    | Bracket_1 (** Exhibition: theme/flavor over power, 0 GCs, ~9+ turns *)
+    | Bracket_2 (** Battlecruiser: unoptimized casual / precon baseline, 0 GCs, ~8+ turns *)
+    | Bracket_3 (** Clash: strong synergy, up to 3 GCs (0 Perm. Fast Mana), no 2-card combos, 6-7 turns *)
+    | Bracket_4 (** High-Power: up to 6 GCs (max 3 Perm. Fast Mana), 2-card combos ok, no MLD, 5+ turns *)
+    | Bracket_5 (** Unlimited: unrestricted Commander including cEDH, MLD & unlimited GCs, any turn *)
   [@@deriving sexp, bin_io, compare, equal, hash, enumerate, yojson]
 
   val to_int : t -> int
@@ -36,15 +38,28 @@ module Tier : sig
   val label : t -> string
   val expected_turns : t -> string
   val max_game_changers : t -> int option
+  val max_permanent_fast_mana_game_changers : t -> int option
   val description : t -> string
   val max : t -> t -> t
   val min : t -> t -> t
 end
 
+module Game_changer_category : sig
+  type t =
+    | Disruption
+    | Tutors
+    | Resource_advantage
+    | Permanent_fast_mana
+    | Combo_pieces
+  [@@deriving sexp, bin_io, compare, equal, hash, enumerate, yojson]
+
+  val to_string : t -> string
+end
+
 module Combo_speed : sig
   type t =
     | Early (** Compact / low-mana 2-card infinite combo -> Bracket 4+ *)
-    | Late (** High-mana / slower 2-card infinite combo -> Bracket 3+ *)
+    | Late (** High-mana / slower 2-card infinite combo -> Bracket 4+ *)
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 
   val to_string : t -> string
@@ -79,6 +94,7 @@ module Floor_trigger : sig
         ; chaining : bool
         }
     | Two_card_combo of { speed : Combo_speed.t }
+    | Permanent_fast_mana of { count : int }
   [@@deriving sexp, bin_io, compare, equal, yojson]
 
   type t =
@@ -177,6 +193,7 @@ module Report : sig
     ; estimated_bracket : Tier.t
     ; power_score : float
     ; game_changers : string list
+    ; permanent_fast_mana_game_changers : string list
     ; mass_land_denial : string list
     ; extra_turns : Extra_turn_hit.t list
     ; extra_turn_chaining : bool
@@ -196,11 +213,22 @@ end
 
 (** {1 Curated Official & Heuristic Registries} *)
 
-(** Official 53-card Commander Game Changers list (February 9, 2026). *)
+(** Official 59-card Commander Game Changers list organized by the 5 official
+    categories (December 14, 2026). *)
+val game_changers_by_category : (Game_changer_category.t * string list) list
+
+(** Sorted official 59-card Commander Game Changers list (December 14, 2026). *)
 val game_changers : string list
+
+(** Look up the official category of a Game Changer card (case-insensitive,
+    matching full name or front-face name). *)
+val game_changer_category : string -> Game_changer_category.t option
 
 (** Case-insensitive check matching full name or front-face name. *)
 val is_game_changer : string -> bool
+
+(** True iff the card is one of the 12 Permanent Fast Mana Game Changers. *)
+val is_permanent_fast_mana_game_changer : string -> bool
 
 (** Curated Mass Land Denial cards plus conservative Oracle-text fallback. *)
 val is_mass_land_denial : ?oracle_text:string -> string -> bool

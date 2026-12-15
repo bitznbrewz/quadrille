@@ -241,7 +241,10 @@ let event_to_log_entry_with_stack
          ~id
          ~actor:(P_seat.to_int utterance.speaker)
          ~kind:Log_kind.Chat
-         (sprintf "%s: %s" (seat_names utterance.speaker) utterance.text))
+         (sprintf
+            "%s: %s"
+            (seat_names utterance.speaker)
+            (replace_seat_tokens ~seat_names utterance.text)))
   | Player_eliminated { seat; reason } ->
     let reason_str =
       match reason with

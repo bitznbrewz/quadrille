@@ -22,6 +22,7 @@ import {
 } from '../protocol';
 import { tableStore } from '../store/tableStore';
 import { sfx } from '../engine/sfx';
+import { CardCoverageWidget, CompileJobState } from './CardCoverageWidget';
 
 /* ==================== SHARED RESOLUTION HELPERS ==================== */
 
@@ -155,6 +156,12 @@ export interface RulesLobbyPanelProps {
   onStartRulesGame: () => void;
   onSwitchToManual: () => void;
   onSetMaxSeats?: (maxSeats: number) => void;
+  compileState: CompileJobState;
+  onCompileMissing: (opts: {
+    compileCatalog: boolean;
+    compileRules: boolean;
+    targetSeat?: Seat | null;
+  }) => void;
 }
 
 export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
@@ -172,9 +179,12 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
   onStartRulesGame,
   onSwitchToManual,
   onSetMaxSeats,
+  compileState,
+  onCompileMissing,
 }) => {
   const [fillEngine, setFillEngine] = useState<BotEngineName>('Heuristic');
   const [selectedPresetId, setSelectedPresetId] = useState<string>(presets[0]?.id ?? '');
+  const [selectedForgeSeat, setSelectedForgeSeat] = useState<Seat | null>(null);
 
   useEffect(() => {
     if (!selectedPresetId && presets.length > 0) {
@@ -202,6 +212,44 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
   const myReadiness = mySeat !== null ? readinessBySeat.get(mySeat) ?? null : null;
   const openSeatsCount = Math.max(0, seatCount - rulesState.seats_readiness.length);
   const quickPresets = presets.slice(0, 6);
+
+  const countMissing = (cov: NonNullable<RulesSeatReadiness['coverage']>): number =>
+    new Set([...cov.missing_catalog_cards, ...cov.missing_rules_cards]).size;
+
+  const forgeCandidateSeats = useMemo(() => {
+    const hasRecentJobFor = (seat: Seat): boolean => {
+      const normalized = mySeat !== null && seat === mySeat ? null : seat;
+      const matchesJob = (compileState.targetSeat ?? null) === normalized;
+      return matchesJob && (compileState.active || compileState.result !== null || compileState.error !== null);
+    };
+
+    const candidates = rulesState.seats_readiness.filter((s) => {
+      if (!s.coverage) return false;
+      const canEditSeat = (mySeat !== null && s.seat === mySeat) || (canManageBots && s.is_bot);
+      if (!canEditSeat) return false;
+      const missing =
+        s.coverage.missing_catalog_cards.length > 0 || s.coverage.missing_rules_cards.length > 0;
+      return missing || hasRecentJobFor(s.seat);
+    });
+
+    // Prioritize mySeat first, then seat index ascending
+    candidates.sort((a, b) => {
+      const aMe = mySeat !== null && a.seat === mySeat ? 0 : 1;
+      const bMe = mySeat !== null && b.seat === mySeat ? 0 : 1;
+      if (aMe !== bMe) return aMe - bMe;
+      return a.seat - b.seat;
+    });
+    return candidates;
+  }, [rulesState.seats_readiness, mySeat, canManageBots, compileState]);
+
+  const activeForgeSeat = useMemo(() => {
+    if (forgeCandidateSeats.length === 0) return null;
+    if (selectedForgeSeat !== null) {
+      const found = forgeCandidateSeats.find((s) => s.seat === selectedForgeSeat);
+      if (found) return found;
+    }
+    return forgeCandidateSeats[0] ?? null;
+  }, [forgeCandidateSeats, selectedForgeSeat]);
 
   return (
     <div className="rules-lobby-stage">
@@ -324,19 +372,40 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
                         : 'Needs Deck'}
                   </span>
                 </div>
-                <div className="rules-seat-deck-line">
-                  {seatInfo.commander_name ? (
-                    <>
-                      <strong>{seatInfo.commander_name}</strong>
-                      {seatInfo.deck_name && seatInfo.deck_name !== seatInfo.commander_name && (
-                        <span className="rules-deck-sub"> · {seatInfo.deck_name}</span>
-                      )}
-                    </>
-                  ) : seatInfo.deck_name ? (
-                    <strong>{seatInfo.deck_name}</strong>
-                  ) : (
-                    <span className="muted">No deck loaded yet</span>
-                  )}
+                <div className="rules-seat-footer-row">
+                  <div className="rules-seat-deck-line">
+                    {seatInfo.commander_name ? (
+                      <>
+                        <strong>{seatInfo.commander_name}</strong>
+                        {seatInfo.deck_name && seatInfo.deck_name !== seatInfo.commander_name && (
+                          <span className="rules-deck-sub"> · {seatInfo.deck_name}</span>
+                        )}
+                      </>
+                    ) : seatInfo.deck_name ? (
+                      <strong>{seatInfo.deck_name}</strong>
+                    ) : (
+                      <span className="muted">No deck loaded yet</span>
+                    )}
+                  </div>
+                  {seatInfo.coverage && (() => {
+                    const cov = seatInfo.coverage;
+                    const missingCount = countMissing(cov);
+                    const isComplete =
+                      cov.missing_rules_cards.length === 0 &&
+                      cov.missing_catalog_cards.length === 0;
+                    return (
+                      <span
+                        className={`rules-cov-pill ${isComplete ? 'complete' : 'missing'}`}
+                        title={
+                          isComplete
+                            ? `100% CR rules & catalog coverage (${cov.total_unique} unique cards)`
+                            : `${missingCount} card(s) missing from Catalog or CR Rules (${cov.rules_full} full, ${cov.rules_partial} partial, ${cov.rules_fallback} fallback)`
+                        }
+                      >
+                        {isComplete ? '✓ 100% CR' : `✦ ${missingCount} uncompiled`}
+                      </span>
+                    );
+                  })()}
                 </div>
                 {seatInfo.deck_error && (
                   <div className="rules-seat-error">{seatInfo.deck_error}</div>
@@ -395,26 +464,74 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
                 {presets.length > quickPresets.length && (
                   <div className="rules-preset-select-row">
                     <select
-                      value={selectedPresetId}
-                      onChange={(e) => setSelectedPresetId(e.target.value)}
+                      aria-label="More sample decks"
+                      value={
+                        presets.slice(quickPresets.length).some((p) => p.id === selectedPresetId)
+                          ? selectedPresetId
+                          : ''
+                      }
+                      onChange={(e) => {
+                        const id = e.target.value;
+                        setSelectedPresetId(id);
+                        if (id) onLoadPresetDeck(id);
+                      }}
                     >
-                      {presets.map((p) => (
+                      <option value="">More sample decks ({presets.length - quickPresets.length})…</option>
+                      {presets.slice(quickPresets.length).map((p) => (
                         <option key={p.id} value={p.id}>
-                          {p.name} — {p.commander} ({p.source_label})
+                          {p.name} — {p.commander}
                         </option>
                       ))}
                     </select>
-                    <button
-                      type="button"
-                      disabled={!selectedPresetId}
-                      onClick={() => selectedPresetId && onLoadPresetDeck(selectedPresetId)}
-                    >
-                      Load Preset
-                    </button>
                   </div>
                 )}
               </>
             )}
+          </div>
+        )}
+
+        {/* Sparky Card Forge (Lobby Coverage & 1-Click Compilation) */}
+        {activeForgeSeat && activeForgeSeat.coverage && (
+          <div className="rules-lobby-forge-wrap">
+            {forgeCandidateSeats.length > 1 && (
+              <div className="rules-lobby-forge-tabs" role="tablist" aria-label="Select seat deck to compile">
+                {forgeCandidateSeats.map((seatItem) => {
+                  const isSelected = seatItem.seat === activeForgeSeat.seat;
+                  const missing = seatItem.coverage ? countMissing(seatItem.coverage) : 0;
+                  const label =
+                    mySeat !== null && seatItem.seat === mySeat
+                      ? `Your Deck (${seatItem.name})`
+                      : `Seat ${seatItem.seat + 1} · ${seatItem.name}`;
+                  return (
+                    <button
+                      key={seatItem.seat}
+                      type="button"
+                      role="tab"
+                      aria-selected={isSelected}
+                      className={`rules-lobby-forge-tab ${isSelected ? 'is-active' : ''}`}
+                      onClick={() => setSelectedForgeSeat(seatItem.seat)}
+                    >
+                      {label}
+                      {missing > 0 ? ` · ${missing}` : ' · ✓'}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            <CardCoverageWidget
+              compact
+              coverage={activeForgeSeat.coverage}
+              compileState={compileState}
+              onCompileMissing={onCompileMissing}
+              targetSeat={
+                mySeat !== null && activeForgeSeat.seat === mySeat ? null : activeForgeSeat.seat
+              }
+              seatLabel={
+                mySeat !== null && activeForgeSeat.seat === mySeat
+                  ? 'Your Seat'
+                  : `Seat ${activeForgeSeat.seat + 1} · ${activeForgeSeat.name}`
+              }
+            />
           </div>
         )}
 
@@ -441,17 +558,23 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
             <button
               type="button"
               className="rules-quickstart-btn"
-              disabled={!canManageBots || (mySeat !== null && !myReadiness?.deck_valid)}
+              disabled={
+                !canManageBots ||
+                compileState?.active ||
+                (mySeat !== null && !myReadiness?.deck_valid)
+              }
               onClick={() => onFillBotsAndStart([fillEngine])}
               title={
-                mySeat === null
-                  ? `Fill remaining open seats with bots and launch a ${seatCount}-bot CR game`
-                  : myReadiness?.deck_valid
-                    ? `Fill remaining open seats with bots and launch the ${seatCount}-player CR game immediately`
-                    : 'Pick a preset deck (or import one) for your seat above first'
+                compileState?.active
+                  ? 'Card compilation in progress…'
+                  : mySeat === null
+                    ? `Fill remaining open seats with bots and launch a ${seatCount}-bot CR game`
+                    : myReadiness?.deck_valid
+                      ? `Fill remaining open seats with bots and launch the ${seatCount}-player CR game immediately`
+                      : 'Pick a preset deck (or import one) for your seat above first'
               }
             >
-              ✦ Fill Open Seats with Bots &amp; Start
+              ✦ Fill Bots &amp; Start
               {openSeatsCount > 0 ? ` (+${openSeatsCount})` : ''}
             </button>
           </div>
@@ -463,7 +586,7 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
             <button
               type="button"
               className="primary rules-start-btn"
-              disabled={!rulesState.can_start || !canManageBots}
+              disabled={!rulesState.can_start || !canManageBots || compileState?.active}
               onClick={onStartRulesGame}
             >
               Start Rules Game

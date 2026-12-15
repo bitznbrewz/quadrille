@@ -32,6 +32,7 @@ val create
   -> ?initial_version:int
   -> ?initial_log_id:int
   -> ?bot_think_delay:Time_ns.Span.t
+  -> ?extra_defs:Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t
   -> seats:Seat_setup.t list
   -> on_update:(new_logs:Log_entry.t list -> unit)
   -> on_bots_changed:(unit -> unit)

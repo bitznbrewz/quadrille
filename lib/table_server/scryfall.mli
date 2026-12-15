@@ -31,3 +31,8 @@ val resolve_decklist
   :  t
   -> string
   -> (Card_ref.t list * Card_ref.t list * string list) Deferred.Or_error.t
+
+(** Optionally fetch and cache up to 5 recent Scryfall rulings for a card by its
+    Scryfall UUID (separate sequencer from deck imports, 2.5s timeout, completely
+    non-fatal: returns [[]] on missing ID, offline custom resolver, or any error). *)
+val fetch_rulings : t -> scryfall_id:string option -> string list Deferred.t

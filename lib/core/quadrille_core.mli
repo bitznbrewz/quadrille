@@ -16,8 +16,9 @@
     - {!Catalog}: Fast O(1)-indexed 6,000+ card catalog loader, structured trait
       extraction, deterministic oracle-text fallback, and coverage auditor
     - {!Bracket}: Codified WotC Commander Brackets (1-5) rules, official
-      53-card Game Changers list, MLD/extra-turn/2-card-combo detection, and
-      heuristic deck bracket classifier *)
+      59-card Game Changers list (5 categories), Permanent Fast Mana caps,
+      MLD/extra-turn/2-card-combo detection, and heuristic deck bracket
+      classifier *)
 
 module Color = Color
 module Color_identity = Color_identity

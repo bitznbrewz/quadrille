@@ -36,3 +36,9 @@ val lookup_card_ref
   :  art_by_name:Card_ref.t String.Map.t
   -> Quadrille_protocol.Card.Oracle_card.t
   -> Card_ref.t
+
+(** Convert a tabletop [Card_ref.t] to an enriched [Oracle_card.t] with full color
+    identity parsed from all faces, oracle symbols, and basic land subtypes. *)
+val card_ref_to_enriched_oracle
+  :  Card_ref.t
+  -> Quadrille_protocol.Card.Oracle_card.t

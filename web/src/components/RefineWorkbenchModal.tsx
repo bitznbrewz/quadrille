@@ -212,8 +212,27 @@ function tierToInt(tag: BracketTierTag): number {
   }
 }
 
+function tierName(tag: BracketTierTag): string {
+  switch (tag[0]) {
+    case 'Bracket_1':
+      return 'Exhibition';
+    case 'Bracket_2':
+      return 'Battlecruiser';
+    case 'Bracket_3':
+      return 'Clash';
+    case 'Bracket_4':
+      return 'High-Power';
+    case 'Bracket_5':
+      return 'Unlimited';
+  }
+}
+
 function tierLabel(tag: BracketTierTag): string {
   return `B${tierToInt(tag)}`;
+}
+
+function formatBracketLabel(tag: BracketTierTag): string {
+  return `${tierLabel(tag)} ${tierName(tag)}`;
 }
 
 function statusLabel(tag: StageStatusTag): string {
@@ -652,7 +671,10 @@ export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = ({
                 >
                   <div className="refine-session-title">
                     <span>{s.deck_name}</span>
-                    <span className={`bracket-badge b${tierToInt(s.target_bracket)}`}>
+                    <span
+                      className={`bracket-badge b${tierToInt(s.target_bracket)}`}
+                      title={formatBracketLabel(s.target_bracket)}
+                    >
                       {tierLabel(s.target_bracket)}
                     </span>
                   </div>
@@ -750,10 +772,10 @@ export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = ({
                       onChange={(e) => setNewTargetBracket(Number(e.target.value))}
                     >
                       <option value={1}>Bracket 1 — Exhibition (~9+ turns, 0 GC)</option>
-                      <option value={2}>Bracket 2 — Core (~8+ turns, 0 GC)</option>
-                      <option value={3}>Bracket 3 — Upgraded (~6+ turns, ≤3 GC)</option>
-                      <option value={4}>Bracket 4 — Optimized (~4+ turns, unlimited GC)</option>
-                      <option value={5}>Bracket 5 — cEDH</option>
+                      <option value={2}>Bracket 2 — Battlecruiser (~8+ turns, 0 GC)</option>
+                      <option value={3}>Bracket 3 — Clash (~6–7 turns, ≤3 GC, 0 Fast Mana, no 2-card combos)</option>
+                      <option value={4}>Bracket 4 — High-Power (~5+ turns, ≤6 GC, ≤3 Fast Mana, no MLD)</option>
+                      <option value={5}>Bracket 5 — Unlimited (cEDH / no restrictions)</option>
                     </select>
                   </div>
                   <div className="form-field">
@@ -814,10 +836,10 @@ export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = ({
                           }
                         >
                           <option value={1}>B1 Exhibition</option>
-                          <option value={2}>B2 Core</option>
-                          <option value={3}>B3 Upgraded</option>
-                          <option value={4}>B4 Optimized</option>
-                          <option value={5}>B5 cEDH</option>
+                          <option value={2}>B2 Battlecruiser</option>
+                          <option value={3}>B3 Clash</option>
+                          <option value={4}>B4 High-Power</option>
+                          <option value={5}>B5 Unlimited</option>
                         </select>
                       </label>
                       <label>
@@ -925,9 +947,9 @@ export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = ({
                         <div>
                           Est:{' '}
                           <span className={`bracket-badge b${tierToInt(activeRev.stage_0.bracket.estimated_bracket)}`}>
-                            {tierLabel(activeRev.stage_0.bracket.estimated_bracket)}
+                            {formatBracketLabel(activeRev.stage_0.bracket.estimated_bracket)}
                           </span>{' '}
-                          · Floor <strong>{tierLabel(activeRev.stage_0.bracket.minimum_bracket)}</strong> · Score{' '}
+                          · Floor <strong>{formatBracketLabel(activeRev.stage_0.bracket.minimum_bracket)}</strong> · Score{' '}
                           <strong>{activeRev.stage_0.bracket.power_score.toFixed(1)}</strong>
                         </div>
                         <div>

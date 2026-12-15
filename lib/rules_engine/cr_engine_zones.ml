@@ -64,6 +64,18 @@ let check_trigger_condition
   | Self_has_at_least_counters (kind, n) -> Cr_object.counter_count obj kind >= n
 ;;
 
+let trigger_target_candidates t ~controller ~source_id (spec : Target_spec.t)
+  : Action.Target.t list
+  =
+  let exclude_id =
+    match spec with
+    | Target_other_own_permanent -> Some source_id
+    | _ -> None
+  in
+  enumerate_targets_for_spec t ~caster:controller ?exclude_id spec
+  |> List.filter_map ~f:Fn.id
+;;
+
 let fire_triggers_for_event
   t
   ~(event : Dsl.Trigger_event.t)
@@ -86,83 +98,66 @@ let fire_triggers_for_event
       | Some obj, Some ev when (not obj.phased_out) && not ev.abilities_removed ->
         if controller_filter ev.controller
         then (
-          let def = Dsl.lookup obj.oracle in
+          let def = lookup_def t (Option.value obj.copy_of ~default:obj.oracle) in
           List.iter def.triggers ~f:(fun trig ->
             if Dsl.Trigger_event.equal trig.event event
                && ((not trig.requires_untapped) || not obj.tapped)
                && ((not trig.once_per_turn) || obj.triggered_this_turn = 0)
                && check_trigger_condition t ~obj ~controller:ev.controller trig.condition
             then (
-              if trig.once_per_turn
-              then obj.triggered_this_turn <- obj.triggered_this_turn + 1;
-              let resolved_target =
+              let target_resolution =
                 match default_target with
-                | Some _ as dt -> dt
+                | Some _ as dt -> Some (dt, Target_spec.No_target)
                 | None ->
-                  (match trig.target with
-                   | Opponent_player ->
-                     (match affected_seat with
-                      | Some s when (player t s).alive && not (Seat.equal s ev.controller)
-                        -> Some (Action.Target.Player s)
-                      | _ ->
-                        List.find (opponents_in_game t ev.controller) ~f:(fun s ->
-                          (player t s).alive)
-                        |> Option.map ~f:(fun s -> Action.Target.Player s))
-                   | Target_opponent_creature ->
-                     List.find_map t.battlefield ~f:(fun oid ->
-                       match Map.find eval oid with
-                       | Some oev
-                         when (not (Seat.equal oev.controller ev.controller))
-                              && Evaluated_characteristics.is_creature oev
-                              && not (Evaluated_characteristics.has_keyword oev Hexproof)
-                         -> Some (Action.Target.Permanent oid)
-                       | _ -> None)
-                   | Target_opponent_artifact_or_enchantment ->
-                     List.find_map t.battlefield ~f:(fun oid ->
-                       match Map.find eval oid with
-                       | Some oev
-                         when (not (Seat.equal oev.controller ev.controller))
-                              && (Evaluated_characteristics.is_artifact oev
-                                  || Evaluated_characteristics.is_enchantment oev)
-                              && not (Evaluated_characteristics.has_keyword oev Hexproof)
-                         -> Some (Action.Target.Permanent oid)
-                       | _ -> None)
-                   | Target_own_creature ->
-                     List.find_map t.battlefield ~f:(fun oid ->
-                       match Map.find eval oid with
-                       | Some oev
-                         when (not (Ids.Card_instance_id.equal oid id))
-                              && Seat.equal oev.controller ev.controller
-                              && Evaluated_characteristics.is_creature oev ->
-                         Some (Action.Target.Permanent oid)
-                       | _ -> None)
-                   | Target_permanent_owned_not_controlled ->
-                     List.find_map t.battlefield ~f:(fun oid ->
-                       match Map.find eval oid with
-                       | Some oev
-                         when Seat.equal oev.owner ev.controller
-                              && not (Seat.equal oev.controller ev.controller) ->
-                         Some (Action.Target.Permanent oid)
-                       | _ -> None)
-                   | _ -> None)
+                  if Target_spec.equal trig.target No_target
+                  then Some (None, Target_spec.No_target)
+                  else if is_gy_auto_pick_spec trig.target
+                  then
+                    if List.is_empty
+                         (enumerate_targets_for_spec t ~caster:ev.controller trig.target)
+                    then None
+                    else Some (None, trig.target)
+                  else (
+                    let cands =
+                      trigger_target_candidates
+                        t
+                        ~controller:ev.controller
+                        ~source_id:id
+                        trig.target
+                    in
+                    match cands with
+                    | [] -> None
+                    | first :: _ ->
+                      let preferred =
+                        match trig.target, affected_seat with
+                        | Opponent_player, Some s ->
+                          let cand = Action.Target.Player s in
+                          if List.mem cands cand ~equal:Action.Target.equal
+                          then cand
+                          else first
+                        | _ -> first
+                      in
+                      Some (Some preferred, trig.target))
               in
-              let effective_target_spec =
-                if Option.is_some default_target
-                then Target_spec.No_target
-                else trig.target
-              in
-              queue_trigger
-                t
-                ~source_id:id
-                ~source_name:ev.name
-                ~controller:ev.controller
-                ~label:trig.label
-                ~target:resolved_target
-                ~target_spec:effective_target_spec
-                ~trigger_amount
-                ~affected_seat
-                ~optional_payment:trig.optional_payment
-                trig.eff)))
+              match target_resolution with
+              | None ->
+                (* CR 603.3d: Triggered ability has no legal targets; do not put it on stack *)
+                ()
+              | Some (resolved_target, effective_target_spec) ->
+                if trig.once_per_turn
+                then obj.triggered_this_turn <- obj.triggered_this_turn + 1;
+                queue_trigger
+                  t
+                  ~source_id:id
+                  ~source_name:ev.name
+                  ~controller:ev.controller
+                  ~label:trig.label
+                  ~target:resolved_target
+                  ~target_spec:effective_target_spec
+                  ~trigger_amount
+                  ~affected_seat
+                  ~optional_payment:trig.optional_payment
+                  trig.eff)))
       | _ -> ()))
 ;;
 
@@ -262,7 +257,7 @@ let enter_battlefield_object
   ?override_types
   ()
   =
-  let def = Dsl.lookup obj.oracle in
+  let def = lookup_def t (Option.value obj.copy_of ~default:obj.oracle) in
   let eval = evaluate_battlefield t in
   let etb_cond = Option.value override_etb ~default:def.land_etb in
   let eff_types = Option.value override_types ~default:obj.oracle.types in
@@ -371,6 +366,11 @@ let enter_battlefield_object
     fire_triggers_for_event t ~event:On_etb_other_creature ();
     fire_triggers_for_event
       t
+      ~event:On_etb_own_creature
+      ~controller_filter:(fun c -> Seat.equal c obj.controller)
+      ();
+    fire_triggers_for_event
+      t
       ~event:On_etb_own_creature_or_artifact
       ~controller_filter:(fun c -> Seat.equal c obj.controller)
       ();
@@ -395,13 +395,18 @@ let enter_battlefield_object
         ~controller_filter:(fun c -> Seat.equal c obj.controller)
         ());
   if is_land
-  then
+  then (
+    fire_triggers_for_event
+      t
+      ~event:On_etb_own_land
+      ~controller_filter:(fun c -> Seat.equal c obj.controller)
+      ();
     fire_triggers_for_event
       t
       ~event:On_etb_opp_land
       ~controller_filter:(fun c -> not (Seat.equal c obj.controller))
       ~affected_seat:(Some obj.controller)
-      ()
+      ())
 ;;
 
 let move_object_to_zone
@@ -447,12 +452,20 @@ let move_object_to_zone
            { victim = obj.owner; card_name = obj.oracle.name }
          :: !deeds_ref
     | _ -> ());
+  let was_bf_eval =
+    if leaving_bf then Map.find (evaluate_battlefield t) obj.id else None
+  in
   let was_creature =
     leaving_bf
     &&
-    match Map.find (evaluate_battlefield t) obj.id with
+    match was_bf_eval with
     | Some ev -> Evaluated_characteristics.is_creature ev
     | None -> Card.Oracle_card.is_creature obj.oracle
+  in
+  let was_controller =
+    match was_bf_eval with
+    | Some ev -> ev.controller
+    | None -> obj.controller
   in
   if leaving_bf
   then (
@@ -460,7 +473,14 @@ let move_object_to_zone
     if Zone.equal final_to_zone Graveyard
     then (
       fire_triggers_for_event t ~event:On_dies_self ~only_source:obj.id ();
-      if was_creature then fire_triggers_for_event t ~event:On_dies_any_creature ());
+      if was_creature
+      then (
+        fire_triggers_for_event t ~event:On_dies_any_creature ();
+        fire_triggers_for_event
+          t
+          ~event:On_dies_own_creature
+          ~controller_filter:(fun c -> Seat.equal c was_controller)
+          ()));
     (* Return any non-token permanents exiled by Grasp of Fate when it leaves battlefield
        (via full ETB pipeline in deterministic timestamp/ID order), skipping tokens (CR
        111.8) and any card whose owner has already left the game (CR 800.4a). *)
@@ -629,6 +649,11 @@ let create_token t ~controller (spec : Dsl.Token_spec.t) =
     fire_triggers_for_event t ~event:On_etb_other_creature ();
     fire_triggers_for_event
       t
+      ~event:On_etb_own_creature
+      ~controller_filter:(fun c -> Seat.equal c obj.controller)
+      ();
+    fire_triggers_for_event
+      t
       ~event:On_etb_own_creature_or_artifact
       ~controller_filter:(fun c -> Seat.equal c obj.controller)
       ();
@@ -652,6 +677,19 @@ let create_token t ~controller (spec : Dsl.Token_spec.t) =
         ~event:On_etb_own_creature_or_artifact
         ~controller_filter:(fun c -> Seat.equal c obj.controller)
         ());
+  if List.mem spec.types Land ~equal:Card.Card_type.equal
+  then (
+    fire_triggers_for_event
+      t
+      ~event:On_etb_own_land
+      ~controller_filter:(fun c -> Seat.equal c obj.controller)
+      ();
+    fire_triggers_for_event
+      t
+      ~event:On_etb_opp_land
+      ~controller_filter:(fun c -> not (Seat.equal c obj.controller))
+      ~affected_seat:(Some obj.controller)
+      ());
   obj
 ;;
 
@@ -840,7 +878,7 @@ and deal_damage
        | Permanent tid ->
          (match find_obj t tid with
           | Some victim when Zone.equal victim.zone Battlefield ->
-            if (Dsl.lookup victim.oracle).is_planeswalker
+            if (lookup_def t (Option.value victim.copy_of ~default:victim.oracle)).is_planeswalker
             then ignore (Cr_object.remove_counters victim Loyalty final_amt : int)
             else victim.damage_marked <- victim.damage_marked + final_amt;
             victim.dealt_damage_this_turn <- true;
@@ -1350,6 +1388,24 @@ let run_sbas t =
           && Seat.equal ev.controller seat
           && Evaluated_characteristics.is_creature ev
           && Evaluated_characteristics.is_artifact ev
+        | Creatures_matching { controller; other_only; subtype; opp_only } ->
+          let is_self =
+            Option.equal Ids.Card_instance_id.equal eff.source_id (Some obj.id)
+          in
+          let ctrl_ok =
+            if opp_only
+            then not (Seat.equal ev.controller controller)
+            else Seat.equal ev.controller controller
+          in
+          let subtype_ok =
+            match subtype with
+            | None -> true
+            | Some sub -> List.exists ev.subtypes ~f:(Cr_layers.subtype_matches sub)
+          in
+          Evaluated_characteristics.is_creature ev
+          && ctrl_ok
+          && ((not other_only) || not is_self)
+          && subtype_ok
         | All_nonbasic_lands -> false
         | All_lands -> Evaluated_characteristics.is_land ev
         | All_permanents_controlled_by seat -> Seat.equal ev.controller seat
@@ -1402,7 +1458,7 @@ let run_sbas t =
         match find_obj t id with
         | Some obj
           when (not obj.phased_out)
-               && (Dsl.lookup obj.oracle).is_planeswalker
+               && (lookup_def t (Option.value obj.copy_of ~default:obj.oracle)).is_planeswalker
                && Cr_object.counter_count obj Loyalty <= 0 -> Some obj
         | _ -> None)
     in
@@ -1514,91 +1570,67 @@ let flush_triggers_apnap t =
           List.filter all_trigs ~f:(fun tr -> Seat.equal tr.controller seat)
         in
         List.iter seat_trigs ~f:(fun tr ->
-          let stack_id = t.next_stack_id in
-          t.next_stack_id <- Ids.Stack_item_id.succ stack_id;
-          let item : stack_item =
-            { stack_id
-            ; origin_stack_id = stack_id
-            ; controller = tr.controller
-            ; card_name = tr.label
-            ; oracle_text = tr.label
-            ; source_card_id = tr.source_id
-            ; target = tr.target
-            ; kind =
-                Triggered
-                  { source_id = tr.source_id
-                  ; label = tr.label
-                  ; eff = tr.eff
-                  ; trigger_amount = tr.trigger_amount
-                  ; affected_seat = tr.affected_seat
-                  ; optional_payment = tr.optional_payment
-                  }
-            }
+          let push_spec =
+            if Target_spec.equal tr.target_spec No_target
+            then Some (tr.target, [])
+            else if is_gy_auto_pick_spec tr.target_spec
+            then
+              if List.is_empty
+                   (enumerate_targets_for_spec t ~caster:tr.controller tr.target_spec)
+              then None
+              else Some (tr.target, [])
+            else (
+              let cands =
+                trigger_target_candidates
+                  t
+                  ~controller:tr.controller
+                  ~source_id:tr.source_id
+                  tr.target_spec
+              in
+              match cands with
+              | [] -> None
+              | [ sole ] -> Some (Some sole, [])
+              | first :: _ ->
+                let initial_target =
+                  match tr.target with
+                  | Some tgt when List.mem cands tgt ~equal:Action.Target.equal ->
+                    Some tgt
+                  | _ -> Some first
+                in
+                Some (initial_target, cands))
           in
-          t.stack <- item :: t.stack;
-          (* Queue player target selection when a targeted trigger has 2+ legal targets *)
-          if (not (Target_spec.equal tr.target_spec No_target))
-             && (not (Target_spec.equal tr.target_spec Target_gy_card))
-             && (not (Target_spec.equal tr.target_spec Target_own_gy_creature))
-             && (not (Target_spec.equal tr.target_spec Target_own_gy_artifact))
-             && (not (Target_spec.equal tr.target_spec Target_own_gy_instant_or_sorcery))
-             && not (Target_spec.equal tr.target_spec Target_own_gy_enchantment)
-          then (
-            let eval = evaluate_battlefield t in
-            let cands =
-              match tr.target_spec with
-              | Opponent_player ->
-                List.filter_map (opponents_in_game t tr.controller) ~f:(fun opp ->
-                  let op = player t opp in
-                  if op.alive && not op.teferis_protection_active
-                  then Some (Action.Target.Player opp)
-                  else None)
-              | Target_opponent_creature ->
-                List.filter_map t.battlefield ~f:(fun oid ->
-                  match find_obj t oid, Map.find eval oid with
-                  | Some o, Some oev
-                    when (not o.phased_out)
-                         && (not (Seat.equal oev.controller tr.controller))
-                         && Evaluated_characteristics.is_creature oev
-                         && not (Evaluated_characteristics.has_keyword oev Hexproof) ->
-                    Some (Action.Target.Permanent oid)
-                  | _ -> None)
-              | Target_opponent_artifact_or_enchantment ->
-                List.filter_map t.battlefield ~f:(fun oid ->
-                  match find_obj t oid, Map.find eval oid with
-                  | Some o, Some oev
-                    when (not o.phased_out)
-                         && (not (Seat.equal oev.controller tr.controller))
-                         && (Evaluated_characteristics.is_artifact oev
-                             || Evaluated_characteristics.is_enchantment oev)
-                         && not (Evaluated_characteristics.has_keyword oev Hexproof) ->
-                    Some (Action.Target.Permanent oid)
-                  | _ -> None)
-              | Target_own_creature ->
-                List.filter_map t.battlefield ~f:(fun oid ->
-                  match find_obj t oid, Map.find eval oid with
-                  | Some o, Some oev
-                    when (not o.phased_out)
-                         && (not (Ids.Card_instance_id.equal oid tr.source_id))
-                         && Seat.equal oev.controller tr.controller
-                         && Evaluated_characteristics.is_creature oev ->
-                    Some (Action.Target.Permanent oid)
-                  | _ -> None)
-              | Target_permanent_owned_not_controlled ->
-                List.filter_map t.battlefield ~f:(fun oid ->
-                  match find_obj t oid, Map.find eval oid with
-                  | Some o, Some oev
-                    when (not o.phased_out)
-                         && Seat.equal oev.owner tr.controller
-                         && not (Seat.equal oev.controller tr.controller) ->
-                    Some (Action.Target.Permanent oid)
-                  | _ -> None)
-              | _ -> []
+          match push_spec with
+          | None ->
+            (* CR 603.3d: No legal targets remain when putting trigger on stack *)
+            ()
+          | Some (bound_target, prompt_cands) ->
+            let stack_id = t.next_stack_id in
+            t.next_stack_id <- Ids.Stack_item_id.succ stack_id;
+            let item : stack_item =
+              { stack_id
+              ; origin_stack_id = stack_id
+              ; controller = tr.controller
+              ; card_name = tr.label
+              ; oracle_text = tr.label
+              ; source_card_id = tr.source_id
+              ; target = bound_target
+              ; kind =
+                  Triggered
+                    { source_id = tr.source_id
+                    ; label = tr.label
+                    ; eff = tr.eff
+                    ; trigger_amount = tr.trigger_amount
+                    ; affected_seat = tr.affected_seat
+                    ; optional_payment = tr.optional_payment
+                    }
+              }
             in
-            if List.length cands >= 2
+            t.stack <- item :: t.stack;
+            if List.length prompt_cands >= 2
             then
               t.pending_target_choices
-              <- t.pending_target_choices @ [ stack_id, tr.controller, tr.label, cands ])))))
+              <- t.pending_target_choices
+                 @ [ stack_id, tr.controller, tr.label, prompt_cands ]))))
 ;;
 
 let run_sbas_and_flush t =

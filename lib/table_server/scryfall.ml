@@ -9,6 +9,9 @@ type t =
   ; mem_cache : Card_ref.t String.Table.t
   ; sequencer : unit Throttle.Sequencer.t
   ; last_request_at : Time_ns.t ref
+  ; rulings_sequencer : unit Throttle.Sequencer.t
+  ; last_rulings_request_at : Time_ns.t ref
+  ; rulings_mem_cache : string list String.Table.t
   ; custom_resolver : resolver option
   }
 
@@ -40,6 +43,9 @@ let create ~cache_dir ?custom_resolver () =
   ; mem_cache = String.Table.create ()
   ; sequencer = Throttle.Sequencer.create ~continue_on_error:true ()
   ; last_request_at = ref Time_ns.epoch
+  ; rulings_sequencer = Throttle.Sequencer.create ~continue_on_error:true ()
+  ; last_rulings_request_at = ref Time_ns.epoch
+  ; rulings_mem_cache = String.Table.create ()
   ; custom_resolver
   }
 ;;
@@ -228,7 +234,8 @@ let fetch_batch_from_scryfall t batch =
     in
     t.last_request_at := Time_ns.now ();
     let identifiers =
-      List.map batch ~f:(fun name -> `Assoc [ "name", `String name ])
+      List.map batch ~f:(fun name ->
+        `Assoc [ "name", `String (Quadrille_core.Card_metadata.front_face_name name) ])
     in
     let body_str =
       `Assoc [ "identifiers", `List identifiers ] |> Yojson.Safe.to_string
@@ -419,4 +426,159 @@ let resolve_decklist t decklist_text =
        let commanders = expand deck.commanders in
        let mainboard = expand deck.mainboard in
        Ok (commanders, mainboard, deck.warnings @ resolve_warnings))
+;;
+
+let sanitize_scryfall_id raw =
+  let s = String.strip raw |> String.lowercase in
+  if String.is_empty s
+     || String.length s > 64
+     || not
+          (String.for_all s ~f:(fun c ->
+             Char.is_alphanum c || Char.equal c '-' || Char.equal c '_'))
+  then None
+  else Some s
+;;
+
+let rulings_cache_path t sanitized_id =
+  let dir = Filename.concat t.cache_dir "rulings" in
+  ensure_dir dir;
+  Filename.concat dir (sanitized_id ^ ".json")
+;;
+
+let cap_rulings (items : (string * string) list) : string list =
+  (* Sort descending by published_at (ISO YYYY-MM-DD), preserving relative order on ties *)
+  let sorted =
+    List.stable_sort items ~compare:(fun (d1, _) (d2, _) -> String.compare d2 d1)
+  in
+  let rec take acc chars count = function
+    | [] -> List.rev acc
+    | _ when count >= 5 -> List.rev acc
+    | (_, comment) :: tl ->
+      let clean = String.strip comment in
+      if String.is_empty clean
+      then take acc chars count tl
+      else (
+        let len = String.length clean in
+        if count > 0 && chars + len > 600
+        then List.rev acc
+        else (
+          let trimmed =
+            if chars + len > 600
+            then String.prefix clean (Int.max 60 (600 - chars))
+            else clean
+          in
+          take (trimmed :: acc) (chars + String.length trimmed) (count + 1) tl))
+  in
+  take [] 0 0 sorted
+;;
+
+let parse_rulings_json text : string list option =
+  match Or_error.try_with (fun () -> Yojson.Safe.from_string text) with
+  | Error _ -> None
+  | Ok json ->
+    (match json_field json "data" with
+     | Some (`List items) ->
+       let pairs =
+         List.filter_map items ~f:(fun item ->
+           match json_string_opt item "comment" with
+           | None -> None
+           | Some comment ->
+             let published_at =
+               json_string_opt item "published_at" |> Option.value ~default:""
+             in
+             Some (published_at, comment))
+       in
+       Some (cap_rulings pairs)
+     | _ -> None)
+;;
+
+let try_read_rulings_cache t sanitized_id =
+  match Hashtbl.find t.rulings_mem_cache sanitized_id with
+  | Some _ as hit -> return hit
+  | None ->
+    let path = rulings_cache_path t sanitized_id in
+    (match%bind Sys.file_exists path with
+     | `Yes ->
+       (match%map
+          Monitor.try_with (fun () ->
+            let%map content = Reader.file_contents path in
+            match Yojson.Safe.from_string content with
+            | `List items ->
+              List.filter_map items ~f:(function
+                | `String s -> Some s
+                | _ -> None)
+            | _ -> failwith "invalid rulings cache JSON")
+        with
+        | Ok rulings ->
+          Hashtbl.set t.rulings_mem_cache ~key:sanitized_id ~data:rulings;
+          Some rulings
+        | Error _ -> None)
+     | `No | `Unknown -> return None)
+;;
+
+let write_rulings_cache t sanitized_id (rulings : string list) =
+  Hashtbl.set t.rulings_mem_cache ~key:sanitized_id ~data:rulings;
+  let json_str =
+    `List (List.map rulings ~f:(fun s -> `String s)) |> Yojson.Safe.to_string
+  in
+  let path = rulings_cache_path t sanitized_id in
+  let tmp_path = path ^ ".tmp" in
+  Monitor.try_with (fun () ->
+    let%bind () = Writer.save tmp_path ~contents:json_str in
+    Unix.rename ~src:tmp_path ~dst:path)
+  >>| ignore
+;;
+
+let fetch_rulings t ~scryfall_id =
+  match scryfall_id, t.custom_resolver with
+  | None, _ | _, Some _ -> return []
+  | Some raw_id, None ->
+    (match sanitize_scryfall_id raw_id with
+     | None -> return []
+     | Some sid ->
+       (match%bind try_read_rulings_cache t sid with
+        | Some rulings -> return rulings
+        | None ->
+          Throttle.enqueue t.rulings_sequencer (fun () ->
+            match Hashtbl.find t.rulings_mem_cache sid with
+            | Some rulings -> return rulings
+            | None ->
+              let now = Time_ns.now () in
+              let elapsed = Time_ns.diff now !(t.last_rulings_request_at) in
+              let min_gap = Time_ns.Span.of_ms 150.0 in
+              let%bind () =
+                if Time_ns.Span.(elapsed < min_gap)
+                then Clock_ns.after (Time_ns.Span.( - ) min_gap elapsed)
+                else return ()
+              in
+              t.last_rulings_request_at := Time_ns.now ();
+              let headers =
+                Cohttp.Header.of_list
+                  [ "User-Agent", "quadrille-table/0.1"
+                  ; "Accept", "application/json"
+                  ]
+              in
+              let uri =
+                Uri.of_string (sprintf "https://api.scryfall.com/cards/%s/rulings" sid)
+              in
+              let%bind result =
+                Clock_ns.with_timeout
+                  (Time_ns.Span.of_sec 2.5)
+                  (Monitor.try_with (fun () ->
+                     let%bind resp, resp_body = Cohttp_async.Client.get ~headers uri in
+                     let status =
+                       Cohttp.Response.status resp |> Cohttp.Code.code_of_status
+                     in
+                     let%map text = Cohttp_async.Body.to_string resp_body in
+                     status, text))
+              in
+              (match result with
+               | `Timeout | `Result (Error _) -> return []
+               | `Result (Ok (status, text)) when status >= 200 && status < 300 ->
+                 (match parse_rulings_json text with
+                  | None -> return []
+                  | Some rulings ->
+                    let%map () = write_rulings_cache t sid rulings in
+                    rulings)
+               | `Result (Ok _) -> return []))))
 ;;

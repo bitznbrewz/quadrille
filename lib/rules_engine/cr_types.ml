@@ -406,6 +406,9 @@ module Target_spec = struct
     | Target_creature_with_defender
     | Target_tapped_creature
     | Target_artifact
+    | Target_enchantment
+    | Target_land
+    | Target_planeswalker
     | Target_artifact_or_creature
     | Target_artifact_or_enchantment
     | Target_opponent_artifact_or_enchantment

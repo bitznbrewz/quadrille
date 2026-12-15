@@ -21,6 +21,7 @@ let%expect_test "Rules protocol JSON round-trips and TypeScript wire format comp
           ; commander_name = Some "Ghyrson Starn, Kelermorph"
           ; deck_valid = true
           ; deck_error = None
+          ; coverage = None
           }
         ; { seat = 1
           ; name = "Bot 1"
@@ -29,6 +30,7 @@ let%expect_test "Rules protocol JSON round-trips and TypeScript wire format comp
           ; commander_name = None
           ; deck_valid = false
           ; deck_error = Some "No deck loaded"
+          ; coverage = None
           }
         ]
     ; can_start = false

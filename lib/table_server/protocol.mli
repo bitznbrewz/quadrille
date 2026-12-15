@@ -181,6 +181,57 @@ module Rules_action : sig
   val to_protocol_or_error : t -> Quadrille_protocol.Action.t Or_error.t
 end
 
+module Deck_coverage_summary : sig
+  type t =
+    { total_unique : int
+    ; catalog_covered : int
+    ; missing_catalog_cards : string list
+    ; rules_full : int
+    ; rules_partial : int
+    ; rules_fallback : int
+    ; rules_runtime_compiled : int
+    ; missing_rules_cards : string list
+    ; partial_rules_cards : (string * string) list
+    ; sparky_configured : bool
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
+module Compiled_rules_status : sig
+  type t =
+    | Builtin
+    | Full
+    | Partial
+    | Failed
+    | Skipped
+  [@@deriving sexp, compare, equal, enumerate, yojson]
+end
+
+module Compile_stage : sig
+  type t =
+    | Queued
+    | Fetching_rulings
+    | Compiling
+    | Validating
+    | Persisting
+    | Complete
+  [@@deriving sexp, compare, equal, enumerate, yojson]
+end
+
+module Compiled_card_report : sig
+  type t =
+    { card_name : string
+    ; catalog_added : bool
+    ; catalog_roles : string list
+    ; rules_status : Compiled_rules_status.t
+    ; rules_omissions : string option
+    ; summary : string
+    ; sexp_preview : string option
+    ; warnings : string list
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
 module Rules_seat_readiness : sig
   type t =
     { seat : Seat.t
@@ -190,6 +241,7 @@ module Rules_seat_readiness : sig
     ; commander_name : string option
     ; deck_valid : bool
     ; deck_error : string option
+    ; coverage : Deck_coverage_summary.t option
     }
   [@@deriving sexp, compare, equal, yojson]
 end
@@ -302,6 +354,12 @@ module Client_msg : sig
         { seq : int
         ; max_seats : int
         }
+    | Compile_missing_cards of
+        { seq : int
+        ; compile_catalog : bool
+        ; compile_rules : bool
+        ; target_seat : Seat.t option
+        }
   [@@deriving sexp, compare, equal, yojson]
 end
 
@@ -314,6 +372,7 @@ module Deck_bracket_summary : sig
     ; expected_turns : string
     ; power_score : float
     ; game_changers : string list
+    ; permanent_fast_mana_game_changers : string list
     ; mass_land_denial : string list
     ; extra_turns : string list
     ; extra_turn_chaining : bool
@@ -358,6 +417,24 @@ module Server_msg : sig
         ; imported_cards : int
         ; warnings : string list
         ; bracket : Deck_bracket_summary.t option
+        ; coverage : Deck_coverage_summary.t option
+        }
+    | Compile_missing_progress of
+        { seq : int
+        ; completed : int
+        ; total : int
+        ; current_card : string option
+        ; stage : Compile_stage.t
+        }
+    | Compile_missing_result of
+        { seq : int
+        ; catalog_added : int
+        ; rules_compiled : int
+        ; rules_failed : int
+        ; results : Compiled_card_report.t list
+        ; updated_bracket : Deck_bracket_summary.t option
+        ; updated_coverage : Deck_coverage_summary.t option
+        ; warnings : string list
         }
     | Error of
         { seq : int option

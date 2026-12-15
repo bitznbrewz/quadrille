@@ -89,7 +89,7 @@ let resolve_top_of_stack t =
           match item.kind with
           | Spell { obj_id; use_overload; x_value; mode_indices; is_copy } ->
             let obj = obj_exn t obj_id in
-            let def = Dsl.lookup obj.oracle in
+            let def = lookup_def t obj.oracle in
             if (not is_copy) && Card.Oracle_card.is_permanent obj.oracle
             then (
               Cr_engine_zones.enter_battlefield_object
@@ -327,6 +327,9 @@ let fire_spell_cast_triggers t ~caster (obj : Cr_object.t) =
     || List.mem obj.oracle.types Sorcery ~equal:Card.Card_type.equal
   in
   let is_artifact = List.mem obj.oracle.types Artifact ~equal:Card.Card_type.equal in
+  let is_enchantment =
+    List.mem obj.oracle.types Enchantment ~equal:Card.Card_type.equal
+  in
   let is_black =
     List.mem obj.oracle.mana_cost.colored Card.Color.B ~equal:Card.Color.equal
   in
@@ -338,6 +341,12 @@ let fire_spell_cast_triggers t ~caster (obj : Cr_object.t) =
   fire_triggers_for_event
     t
     ~event:On_any_player_casts_spell
+    ~affected_seat:(Some caster)
+    ();
+  fire_triggers_for_event
+    t
+    ~event:On_opp_casts_spell
+    ~controller_filter:(fun c -> not (Seat.equal c caster))
     ~affected_seat:(Some caster)
     ();
   (* CR 702.101a: Extort — whenever you cast a spell, each permanent you control with
@@ -386,6 +395,20 @@ let fire_spell_cast_triggers t ~caster (obj : Cr_object.t) =
           ~target:(Some (Permanent id))
           (Pump_target_eot (1, 1))
       | _ -> ()));
+  if is_creature
+  then
+    fire_triggers_for_event
+      t
+      ~event:On_you_cast_creature
+      ~controller_filter:(fun c -> Seat.equal c caster)
+      ();
+  if is_enchantment
+  then
+    fire_triggers_for_event
+      t
+      ~event:On_you_cast_enchantment
+      ~controller_filter:(fun c -> Seat.equal c caster)
+      ();
   if is_inst_or_sorc
   then
     fire_triggers_for_event
@@ -455,7 +478,7 @@ let finish_cast_spell
   =
   let p = player t seat in
   let from_cz = Zone.equal from_zone Command in
-  let def = Dsl.lookup obj.oracle in
+  let def = lookup_def t obj.oracle in
   let cost, cmd_life =
     effective_spell_cost
       t
@@ -642,33 +665,18 @@ let finish_cast_spell
 ;;
 
 let finish_activate_ability t ~seat ~(obj : Cr_object.t) ~ability_index ~target ~chosen_x =
-  let def = Dsl.lookup obj.oracle in
+  let def = lookup_def t (Option.value obj.copy_of ~default:obj.oracle) in
   match List.nth def.activated ability_index with
   | None -> reject t seat "Invalid ability index"
   | Some ab ->
     let p = player t seat in
-    let sources =
-      if ab.cost.tap_self
-      then
-        List.filter (untapped_mana_sources t seat) ~f:(fun s ->
-          not (Ids.Card_instance_id.equal s.source_id obj.id))
-      else untapped_mana_sources t seat
-    in
     let life_cost =
       ab.cost.pay_life
       + if ab.cost.pay_commander_colors_life then List.length p.commander_colors else 0
     in
-    (match
-       Cr_mana.solve_payment
-         ~pool:p.mana_pool
-         ~sources
-         ~cost:ab.cost.mana
-         ~x:chosen_x
-         ~life_available:(p.life - life_cost)
-         ()
-     with
-     | None -> reject t seat "Cannot pay mana cost for activated ability"
-     | Some plan ->
+    (match solve_ability_activation_payment t ~seat ~obj ~ab ~x:chosen_x with
+     | None -> reject t seat "Cannot pay mana/sacrifice cost for activated ability"
+     | Some (plan, sac_ids) ->
        p.standing_yield <- None;
        t.pending_prompt <- None;
        t.pending_internal_choices <- [];
@@ -700,54 +708,10 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t) ~ability_index ~target 
            ignore
              (move_object_to_zone t (obj_exn t gid) ~to_zone:Exile ~is_cost:true ()
               : Zone.t));
-       if ab.cost.sacrifice_artifacts > 0
-       then (
-         let eval = evaluate_battlefield t in
-         let arts =
-           List.filter t.battlefield ~f:(fun id ->
-             match Map.find eval id with
-             | Some ev ->
-               Seat.equal ev.controller seat && Evaluated_characteristics.is_artifact ev
-             | None -> false)
-           |> Fn.flip List.take ab.cost.sacrifice_artifacts
-         in
-         List.iter arts ~f:(fun aid ->
-           ignore
-             (move_object_to_zone t (obj_exn t aid) ~to_zone:Graveyard ~is_cost:true ()
-              : Zone.t)));
-       if ab.cost.sacrifice_nonlands > 0
-       then (
-         let eval = evaluate_battlefield t in
-         let nls =
-           List.filter t.battlefield ~f:(fun id ->
-             match Map.find eval id with
-             | Some ev ->
-               Seat.equal ev.controller seat && not (Evaluated_characteristics.is_land ev)
-             | None -> false)
-           |> Fn.flip List.take ab.cost.sacrifice_nonlands
-         in
-         List.iter nls ~f:(fun nid ->
-           ignore
-             (move_object_to_zone t (obj_exn t nid) ~to_zone:Graveyard ~is_cost:true ()
-              : Zone.t)));
-       (match ab.cost.sacrifice_token_named with
-        | Some tname ->
-          let eval = evaluate_battlefield t in
-          (match
-             List.find t.battlefield ~f:(fun tid ->
-               match find_obj t tid, Map.find eval tid with
-               | Some to_, Some tev ->
-                 to_.is_token
-                 && Seat.equal tev.controller seat
-                 && String.equal tev.name tname
-               | _ -> false)
-           with
-           | Some tid ->
-             ignore
-               (move_object_to_zone t (obj_exn t tid) ~to_zone:Graveyard ~is_cost:true ()
-                : Zone.t)
-           | None -> ())
-        | None -> ());
+       List.iter sac_ids ~f:(fun sid ->
+         ignore
+           (move_object_to_zone t (obj_exn t sid) ~to_zone:Graveyard ~is_cost:true ()
+            : Zone.t));
        if ab.cost.sacrifice_self
        then
          ignore (move_object_to_zone t obj ~to_zone:Graveyard ~is_cost:true () : Zone.t);

@@ -97,6 +97,13 @@ module Mana_ability_spec : sig
     | Treasure_sac
     | Moonsnare_tap_other
     | Vivi_power_mana
+    | Colored_amount of
+        { colors : Card.Color.t list
+        ; amount : int
+        ; any_color : bool
+        ; life_cost : int
+        ; sacrifice_self : bool
+        }
   [@@deriving sexp, compare, equal]
 end
 
@@ -252,6 +259,36 @@ module Effect : sig
     | Torrential_gearhulk_etb
     | Return_self_from_gy_to_hand
     | Revival_revenge
+    | Reanimate_gy_card of
+        { spec : Target_spec.t
+        ; any_gy : bool
+        ; tapped : bool
+        ; lose_mv_life : bool
+        }
+    | Board_wipe_by_types of
+        { types : Card.Card_type.t list
+        ; exile : bool
+        ; opp_only : bool
+        ; exclude_self : bool
+        ; max_mv : int option
+        }
+    | Search_library of
+        { card_types : Card.Card_type.t list
+        ; basic_only : bool
+        ; land_subtypes : Basic_land_type.t list option
+        ; to_zone : Zone.t
+        ; to_top : bool
+        ; tapped : bool
+        ; count : int
+        }
+    | Each_opp_discards of int
+    | Target_player_discards of int
+    | Wheel of
+        { each_player : bool
+        ; draw : int
+        }
+    | Deal_damage_x_to_target
+    | Flicker_target
     | Modal of
         { header : string
         ; min_choices : int
@@ -269,16 +306,22 @@ module Trigger_event : sig
     | On_etb_own_artifact
     | On_etb_opp_creature
     | On_etb_opp_land
+    | On_etb_own_land
+    | On_etb_own_creature
     | On_ltb_self
     | On_dies_self
     | On_dies_any_creature
+    | On_dies_own_creature
     | On_you_cast_any_spell
     | On_you_cast_noncreature
+    | On_you_cast_creature
+    | On_you_cast_enchantment
     | On_you_cast_instant_or_sorcery
     | On_you_cast_artifact
     | On_you_cast_black_spell
     | On_any_player_casts_spell
     | On_any_player_casts_second_spell
+    | On_opp_casts_spell
     | On_opp_casts_noncreature
     | On_opp_casts_second_spell
     | On_you_draw
@@ -351,6 +394,7 @@ module Activation_cost : sig
     ; sacrifice_self : bool
     ; sacrifice_artifacts : int
     ; sacrifice_nonlands : int
+    ; sacrifice_creatures : int
     ; pay_life : int
     ; pay_commander_colors_life : bool
     ; discard_card : bool
@@ -427,6 +471,21 @@ module Static_def : sig
     | Humility_all_creatures_1_1
     | Dress_down_remove_abilities
     | Rest_in_peace_exile_gy
+    | Lord_buff of
+        { power : int
+        ; toughness : int
+        ; keywords : Cr_keyword.t list
+        ; other_only : bool
+        ; subtype : Subtype.t option
+        ; opp_only : bool
+        }
+    | Attached_modify_pt of int * int
+    | Cost_reduction of
+        { card_types : Card.Card_type.t list
+        ; colors : Card.Color.t list
+        ; amount : int
+        }
+    | Additional_land_drops of int
   [@@deriving sexp, compare, equal]
 end
 
@@ -464,11 +523,20 @@ module Card_def : sig
     ; activated : Activated_ability_def.t list
     ; statics : Static_def.t list
     }
-  [@@deriving sexp]
+  [@@deriving sexp, compare, equal]
+
+  val yojson_of_t : t -> Yojson.Safe.t
+  val t_of_yojson : Yojson.Safe.t -> t
+  val default : name:string -> coverage:Coverage_tier.t -> t
 end
 
-val lookup : Card.Oracle_card.t -> Card_def.t
-val lookup_by_name : string -> Card_def.t option
+val normalize_name : string -> string
+val front_face_name : string -> string
+val normalize_extra_defs : Card_def.t String.Map.t -> Card_def.t String.Map.t
+val lookup : ?extra_defs:Card_def.t String.Map.t -> Card.Oracle_card.t -> Card_def.t
+val lookup_by_name : ?extra_defs:Card_def.t String.Map.t -> string -> Card_def.t option
+val has_builtin : string -> bool
+val has_compiled : ?extra_defs:Card_def.t String.Map.t -> string -> bool
 val registered_card_names : unit -> string list
 
 module Coverage_report : sig
@@ -486,6 +554,6 @@ module Coverage_report : sig
     }
   [@@deriving sexp]
 
-  val compute : (Seat.t * Deck.t) list -> t
+  val compute : ?extra_defs:Card_def.t String.Map.t -> (Seat.t * Deck.t) list -> t
   val to_string : t -> string
 end

@@ -25,6 +25,12 @@ module Filter = struct
     | Own_creatures of Seat.t
     | Opponent_creatures of Seat.t
     | Other_own_artifact_creatures of Seat.t
+    | Creatures_matching of
+        { controller : Seat.t
+        ; other_only : bool
+        ; subtype : Subtype.t option
+        ; opp_only : bool
+        }
     | All_nonbasic_lands
     | All_lands
     | All_permanents_controlled_by of Seat.t
@@ -100,11 +106,31 @@ module Eval_context = struct
 end
 
 let basic_land_names =
-  String.Set.of_list [ "Plains"; "Island"; "Swamp"; "Mountain"; "Forest"; "Wastes" ]
+  String.Set.of_list
+    [ "plains"
+    ; "island"
+    ; "swamp"
+    ; "mountain"
+    ; "forest"
+    ; "wastes"
+    ; "snow-covered plains"
+    ; "snow-covered island"
+    ; "snow-covered swamp"
+    ; "snow-covered mountain"
+    ; "snow-covered forest"
+    ; "snow-covered wastes"
+    ]
 ;;
 
 let is_basic_land_object (obj : Cr_object.t) =
-  Set.mem basic_land_names obj.oracle.name
+  Set.mem basic_land_names (String.lowercase (String.strip obj.oracle.name))
+;;
+
+let subtype_matches (a : Subtype.t) (b : Subtype.t) =
+  match a, b with
+  | ( (Creature_type s1 | Artifact_creature_type s1)
+    , (Creature_type s2 | Artifact_creature_type s2) ) -> String.Caseless.equal s1 s2
+  | _ -> Subtype.equal a b
 ;;
 
 let base_characteristics (obj : Cr_object.t) : Evaluated_characteristics.t =
@@ -174,6 +200,24 @@ let matches_filter
     && Seat.equal target_eval.controller seat
     && Evaluated_characteristics.is_creature target_eval
     && Evaluated_characteristics.is_artifact target_eval
+  | Creatures_matching { controller; other_only; subtype; opp_only } ->
+    let is_self =
+      Option.equal Ids.Card_instance_id.equal eff.source_id (Some target_obj.id)
+    in
+    let ctrl_ok =
+      if opp_only
+      then not (Seat.equal target_eval.controller controller)
+      else Seat.equal target_eval.controller controller
+    in
+    let subtype_ok =
+      match subtype with
+      | None -> true
+      | Some sub -> List.exists target_eval.subtypes ~f:(subtype_matches sub)
+    in
+    Evaluated_characteristics.is_creature target_eval
+    && ctrl_ok
+    && ((not other_only) || not is_self)
+    && subtype_ok
   | All_nonbasic_lands ->
     Evaluated_characteristics.is_land target_eval
     && not (is_basic_land_object target_obj)
@@ -292,6 +336,7 @@ let depends_on
        | Own_creatures _
        | Opponent_creatures _
        | Other_own_artifact_creatures _
+       | Creatures_matching _
        | All_nonbasic_lands
        | All_lands ->
          (match b.filter with

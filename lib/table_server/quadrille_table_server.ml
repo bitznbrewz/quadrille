@@ -11,6 +11,7 @@ module Bot_seat = Bot_seat
 module Rules_deck = Rules_deck
 module Rules_log = Rules_log
 module Rules_session = Rules_session
+module Card_compiler = Card_compiler
 module Refine_api = Refine_api
 module Room = Room
 
@@ -197,6 +198,7 @@ let start
       ?bot_think_delay
       ?presets
       ?catalog_path
+      ?custom_card_compiler
       ()
   =
   let cache_dir = Filename.concat data_dir "scryfall_cache" in
@@ -216,12 +218,16 @@ let start
       ~allow_spark_host_override
       ?bot_think_delay
       ~presets:resolved_presets
+      ?catalog_path
+      ?custom_card_compiler
       ()
   in
   let refine_api =
     Refine_api.create
       ~data_dir
       ?catalog_path
+      ~catalog_snapshot:(fun () -> Room.Manager.catalog_snapshot room_manager)
+      ~extra_defs_snapshot:(fun () -> Room.Manager.cr_dsl_overlay_snapshot room_manager)
       ~presets:resolved_presets
       ?sparky_config
       ~allow_spark_host_override

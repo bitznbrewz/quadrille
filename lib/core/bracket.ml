@@ -1,7 +1,7 @@
 open! Core
 open Ppx_yojson_conv_lib.Yojson_conv.Primitives
 
-let rules_version = "2026-02-09 (WotC Commander Brackets Beta, 53 Game Changers)"
+let rules_version = "2026-12-14 (WotC Commander Brackets Update, 59 Game Changers)"
 
 module Tier = struct
   type t =
@@ -31,10 +31,10 @@ module Tier = struct
 
   let name = function
     | Bracket_1 -> "Exhibition"
-    | Bracket_2 -> "Core"
-    | Bracket_3 -> "Upgraded"
-    | Bracket_4 -> "Optimized"
-    | Bracket_5 -> "cEDH"
+    | Bracket_2 -> "Battlecruiser"
+    | Bracket_3 -> "Clash"
+    | Bracket_4 -> "High-Power"
+    | Bracket_5 -> "Unlimited"
   ;;
 
   let short_label t = sprintf "B%d" (to_int t)
@@ -43,37 +43,62 @@ module Tier = struct
   let expected_turns = function
     | Bracket_1 -> "9+ turns"
     | Bracket_2 -> "8+ turns"
-    | Bracket_3 -> "6+ turns"
-    | Bracket_4 -> "4+ turns"
+    | Bracket_3 -> "6-7 turns"
+    | Bracket_4 -> "5+ turns"
     | Bracket_5 -> "Any turn"
   ;;
 
   let max_game_changers = function
     | Bracket_1 | Bracket_2 -> Some 0
     | Bracket_3 -> Some 3
-    | Bracket_4 | Bracket_5 -> None
+    | Bracket_4 -> Some 6
+    | Bracket_5 -> None
+  ;;
+
+  let max_permanent_fast_mana_game_changers = function
+    | Bracket_1 | Bracket_2 | Bracket_3 -> Some 0
+    | Bracket_4 -> Some 3
+    | Bracket_5 -> None
   ;;
 
   let description = function
     | Bracket_1 ->
-      "Theme and self-expression over power; 0 Game Changers, no MLD, no extra turns, no \
-       2-card infinite combos."
+      "Theme and self-expression over power; 0 Game Changers, 0 Permanent Fast Mana Game \
+       Changers, no MLD, no extra turns, no 2-card infinite combos."
     | Bracket_2 ->
-      "Straightforward casual / precon-baseline power; 0 Game Changers, no MLD, no \
-       extra-turn chaining, no 2-card infinite combos."
+      "Unoptimized casual / precon-baseline power; 0 Game Changers, 0 Permanent Fast Mana \
+       Game Changers, no MLD, no extra-turn chaining, no 2-card infinite combos."
     | Bracket_3 ->
-      "Focused synergy and stronger staples; up to 3 Game Changers, no MLD, no extra-turn \
-       chaining, late-game 2-card combos only."
+      "Focused synergy and stronger staples; up to 3 Game Changers, 0 Permanent Fast Mana \
+       Game Changers, no 2-card combos, no MLD, no extra-turn chaining."
     | Bracket_4 ->
-      "High-power optimized Commander; unlimited Game Changers, MLD, extra-turn chaining, \
-       and fast combos allowed."
+      "High-power casual/optimized Commander; up to 6 Game Changers (at most 3 Permanent \
+       Fast Mana Game Changers), 2-card combos and extra turns allowed, no MLD."
     | Bracket_5 ->
-      "Competitive EDH (cEDH); built strictly for the competitive metagame with maximum \
-       efficiency and speed."
+      "Unrestricted Commander including cEDH; unlimited Game Changers & Permanent Fast \
+       Mana, MLD, extra-turn chaining, and fast combos all allowed."
   ;;
 
   let max a b = if to_int a >= to_int b then a else b
   let min a b = if to_int a <= to_int b then a else b
+end
+
+module Game_changer_category = struct
+  type t =
+    | Disruption
+    | Tutors
+    | Resource_advantage
+    | Permanent_fast_mana
+    | Combo_pieces
+  [@@deriving sexp, bin_io, compare, equal, hash, enumerate, yojson]
+
+  let to_string = function
+    | Disruption -> "Disruption"
+    | Tutors -> "Tutors"
+    | Resource_advantage -> "Resource Advantage"
+    | Permanent_fast_mana -> "Permanent Fast Mana"
+    | Combo_pieces -> "Combo Pieces"
+  ;;
 end
 
 module Combo_speed = struct
@@ -124,6 +149,7 @@ module Floor_trigger = struct
         ; chaining : bool
         }
     | Two_card_combo of { speed : Combo_speed.t }
+    | Permanent_fast_mana of { count : int }
   [@@deriving sexp, bin_io, compare, equal, yojson]
 
   type t =
@@ -233,67 +259,105 @@ let build_name_set names =
 
 let mem_name_set set name = List.exists (name_keys name) ~f:(Hash_set.mem set)
 
-(* === Official 53-card Commander Game Changers list (Feb 9, 2026 / Scryfall is:gamechanger) === *)
+(* === Official 59-card Commander Game Changers list (Dec 14, 2026 / 5 official categories) === *)
 
-let game_changers =
-  [ "Ad Nauseam"
-  ; "Ancient Tomb"
-  ; "Aura Shards"
-  ; "Biorhythm"
-  ; "Bolas's Citadel"
-  ; "Braids, Cabal Minion"
-  ; "Chrome Mox"
-  ; "Coalition Victory"
-  ; "Consecrated Sphinx"
-  ; "Crop Rotation"
-  ; "Cyclonic Rift"
-  ; "Demonic Tutor"
-  ; "Drannith Magistrate"
-  ; "Enlightened Tutor"
-  ; "Farewell"
-  ; "Field of the Dead"
-  ; "Fierce Guardianship"
-  ; "Force of Will"
-  ; "Gaea's Cradle"
-  ; "Gamble"
-  ; "Gifts Ungiven"
-  ; "Glacial Chasm"
-  ; "Grand Arbiter Augustin IV"
-  ; "Grim Monolith"
-  ; "Humility"
-  ; "Imperial Seal"
-  ; "Intuition"
-  ; "Jeska's Will"
-  ; "Lion's Eye Diamond"
-  ; "Mana Vault"
-  ; "Mishra's Workshop"
-  ; "Mox Diamond"
-  ; "Mystical Tutor"
-  ; "Narset, Parter of Veils"
-  ; "Natural Order"
-  ; "Necropotence"
-  ; "Notion Thief"
-  ; "Opposition Agent"
-  ; "Orcish Bowmasters"
-  ; "Panoptic Mirror"
-  ; "Rhystic Study"
-  ; "Seedborn Muse"
-  ; "Serra's Sanctum"
-  ; "Smothering Tithe"
-  ; "Survival of the Fittest"
-  ; "Teferi's Protection"
-  ; "Tergrid, God of Fright // Tergrid's Lantern"
-  ; "Thassa's Oracle"
-  ; "The One Ring"
-  ; "The Tabernacle at Pendrell Vale"
-  ; "Underworld Breach"
-  ; "Vampiric Tutor"
-  ; "Worldly Tutor"
+let game_changers_by_category : (Game_changer_category.t * string list) list =
+  [ ( Game_changer_category.Disruption
+    , [ "Aura Shards"
+      ; "Braids, Cabal Minion"
+      ; "Cyclonic Rift"
+      ; "Drannith Magistrate"
+      ; "Farewell"
+      ; "Fierce Guardianship"
+      ; "Force of Will"
+      ; "Glacial Chasm"
+      ; "Grand Arbiter Augustin IV"
+      ; "Humility"
+      ; "Narset, Parter of Veils"
+      ; "Notion Thief"
+      ; "Opposition Agent"
+      ; "Orcish Bowmasters"
+      ; "Teferi's Protection"
+      ; "Tergrid, God of Fright // Tergrid's Lantern"
+      ; "The Tabernacle at Pendrell Vale"
+      ] )
+  ; ( Game_changer_category.Tutors
+    , [ "Crop Rotation"
+      ; "Demonic Consultation"
+      ; "Demonic Tutor"
+      ; "Enlightened Tutor"
+      ; "Entomb"
+      ; "Gamble"
+      ; "Gifts Ungiven"
+      ; "Imperial Seal"
+      ; "Intuition"
+      ; "Mystical Tutor"
+      ; "Natural Order"
+      ; "Survival of the Fittest"
+      ; "Tainted Pact"
+      ; "Vampiric Tutor"
+      ; "Worldly Tutor"
+      ] )
+  ; ( Game_changer_category.Resource_advantage
+    , [ "Bolas's Citadel"
+      ; "Field of the Dead"
+      ; "Griselbrand"
+      ; "Jeska's Will"
+      ; "Mana Drain"
+      ; "Necropotence"
+      ; "Rhystic Study"
+      ; "Seedborn Muse"
+      ; "Smothering Tithe"
+      ; "Sylvan Primordial"
+      ; "The One Ring"
+      ] )
+  ; ( Game_changer_category.Permanent_fast_mana
+    , [ "Ancient Tomb"
+      ; "Chrome Mox"
+      ; "Gaea's Cradle"
+      ; "Gemstone Caverns"
+      ; "Grim Monolith"
+      ; "Lion's Eye Diamond"
+      ; "Mana Vault"
+      ; "Mishra's Workshop"
+      ; "Mox Amber"
+      ; "Mox Diamond"
+      ; "Mox Opal"
+      ; "Serra's Sanctum"
+      ] )
+  ; ( Game_changer_category.Combo_pieces
+    , [ "Ad Nauseam"
+      ; "Displacer Kitten"
+      ; "Thassa's Oracle"
+      ; "Underworld Breach"
+      ] )
   ]
 ;;
 
-let game_changers_set = build_name_set game_changers
-let is_game_changer name = mem_name_set game_changers_set name
+let game_changers =
+  List.concat_map game_changers_by_category ~f:snd
+  |> List.sort ~compare:String.compare
+;;
+
+let game_changer_category_table =
+  let tbl = String.Table.create ~size:(List.length game_changers * 2) () in
+  List.iter game_changers_by_category ~f:(fun (cat, names) ->
+    List.iter names ~f:(fun name ->
+      List.iter (name_keys name) ~f:(fun key -> Hashtbl.set tbl ~key ~data:cat)));
+  tbl
+;;
+
+let game_changer_category name =
+  List.find_map (name_keys name) ~f:(Hashtbl.find game_changer_category_table)
+;;
+
+let is_game_changer name = Option.is_some (game_changer_category name)
+
+let is_permanent_fast_mana_game_changer name =
+  match game_changer_category name with
+  | Some Permanent_fast_mana -> true
+  | _ -> false
+;;
 
 (* === Mass Land Denial (MLD) registry + conservative Oracle fallback === *)
 
@@ -801,6 +865,7 @@ module Report = struct
     ; estimated_bracket : Tier.t
     ; power_score : float
     ; game_changers : string list
+    ; permanent_fast_mana_game_changers : string list [@sexp.default []] [@yojson.default []]
     ; mass_land_denial : string list
     ; extra_turns : Extra_turn_hit.t list
     ; extra_turn_chaining : bool
@@ -816,9 +881,10 @@ module Report = struct
 
   let one_line_summary t =
     let gc_str =
-      match List.length t.game_changers with
-      | 0 -> "0 GC"
-      | n -> sprintf "%d GC" n
+      match List.length t.game_changers, List.length t.permanent_fast_mana_game_changers with
+      | 0, _ -> "0 GC"
+      | n, 0 -> sprintf "%d GC" n
+      | n, pfm -> sprintf "%d GC (%d PFM)" n pfm
     in
     let extra_parts =
       let q = Queue.create () in
@@ -868,6 +934,12 @@ module Report = struct
       (if List.is_empty t.game_changers
        then "none"
        else String.concat t.game_changers ~sep:", ");
+    p
+      "  Perm. Fast Mana (%d): %s\n"
+      (List.length t.permanent_fast_mana_game_changers)
+      (if List.is_empty t.permanent_fast_mana_game_changers
+       then "none"
+       else String.concat t.permanent_fast_mana_game_changers ~sep:", ");
     p
       "  Mass Land Denial:   %s\n"
       (if List.is_empty t.mass_land_denial
@@ -1007,6 +1079,7 @@ let evaluate_cards ?(deck_name = "Unnamed Deck") ?catalog ?velocity (inputs : Ca
   let total_cards = List.length expanded_names in
   (* 1. Collect hard-rule hits *)
   let game_changers_found = Queue.create () in
+  let permanent_fast_mana_gcs_found = Queue.create () in
   let mld_found = Queue.create () in
   let extra_turns_found = Queue.create () in
   let seen_et = String.Hash_set.create () in
@@ -1034,7 +1107,11 @@ let evaluate_cards ?(deck_name = "Unnamed Deck") ?catalog ?velocity (inputs : Ca
       | Some b -> b
       | None -> is_game_changer input.name
     in
-    if gc then Queue.enqueue game_changers_found input.name;
+    if gc
+    then (
+      Queue.enqueue game_changers_found input.name;
+      if is_permanent_fast_mana_game_changer input.name
+      then Queue.enqueue permanent_fast_mana_gcs_found input.name);
     if is_mass_land_denial ?oracle_text input.name then Queue.enqueue mld_found input.name;
     (match classify_extra_turn ?oracle_text input.name with
      | Some hit ->
@@ -1081,6 +1158,9 @@ let evaluate_cards ?(deck_name = "Unnamed Deck") ?catalog ?velocity (inputs : Ca
     | None ->
       if Card_metadata.is_basic_land_name input.name then lands := !lands + qty);
   let game_changers = dedup_names (Queue.to_list game_changers_found) in
+  let permanent_fast_mana_game_changers =
+    dedup_names (Queue.to_list permanent_fast_mana_gcs_found)
+  in
   let mass_land_denial = dedup_names (Queue.to_list mld_found) in
   let extra_turns = Queue.to_list extra_turns_found in
   let two_card_combos = detect_combos expanded_names in
@@ -1098,7 +1178,14 @@ let evaluate_cards ?(deck_name = "Unnamed Deck") ?catalog ?velocity (inputs : Ca
     Queue.enqueue triggers { Floor_trigger.kind; floor = trig_floor; cards; reason }
   in
   let gc_count = List.length game_changers in
-  if gc_count >= 4
+  if gc_count >= 7
+  then
+    add_trigger
+      (Game_changers { count = gc_count })
+      Bracket_5
+      game_changers
+      (sprintf "%d Game Changers (Bracket 4 allows at most 6)" gc_count)
+  else if gc_count >= 4
   then
     add_trigger
       (Game_changers { count = gc_count })
@@ -1112,15 +1199,34 @@ let evaluate_cards ?(deck_name = "Unnamed Deck") ?catalog ?velocity (inputs : Ca
       Bracket_3
       game_changers
       (sprintf "%d Game Changer(s) (Brackets 1-2 allow 0)" gc_count);
+  let pfm_count = List.length permanent_fast_mana_game_changers in
+  if pfm_count >= 4
+  then
+    add_trigger
+      (Permanent_fast_mana { count = pfm_count })
+      Bracket_5
+      permanent_fast_mana_game_changers
+      (sprintf
+         "%d Permanent Fast Mana Game Changers (Bracket 4 allows at most 3)"
+         pfm_count)
+  else if pfm_count >= 1
+  then
+    add_trigger
+      (Permanent_fast_mana { count = pfm_count })
+      Bracket_4
+      permanent_fast_mana_game_changers
+      (sprintf
+         "%d Permanent Fast Mana Game Changer(s) (Brackets 1-3 allow 0)"
+         pfm_count);
   let mld_count = List.length mass_land_denial in
   if mld_count >= 1
   then
     add_trigger
       (Mass_land_denial { count = mld_count })
-      Bracket_4
+      Bracket_5
       mass_land_denial
       (sprintf
-         "Mass Land Denial present (%s) — disallowed in Brackets 1-3"
+         "Mass Land Denial present (%s) — disallowed in Brackets 1-4"
          (String.concat mass_land_denial ~sep:", "));
   let et_count = List.length extra_turns in
   if extra_turn_chaining
@@ -1163,17 +1269,17 @@ let evaluate_cards ?(deck_name = "Unnamed Deck") ?catalog ?velocity (inputs : Ca
       Bracket_4
       (List.concat_map early_combos ~f:(fun c -> [ c.card_a; c.card_b ]) |> dedup_names)
       (sprintf
-         "Early 2-card infinite combo(s): %s"
+         "Early 2-card infinite combo(s): %s (disallowed in Brackets 1-3)"
          (List.map early_combos ~f:(fun c -> sprintf "%s + %s" c.card_a c.card_b)
           |> String.concat ~sep:"; "))
   else if not (List.is_empty late_combos)
   then
     add_trigger
       (Two_card_combo { speed = Late })
-      Bracket_3
+      Bracket_4
       (List.concat_map late_combos ~f:(fun c -> [ c.card_a; c.card_b ]) |> dedup_names)
       (sprintf
-         "Late-game 2-card infinite combo(s): %s (disallowed in Brackets 1-2)"
+         "Late-game 2-card infinite combo(s): %s (disallowed in Brackets 1-3)"
          (List.map late_combos ~f:(fun c -> sprintf "%s + %s" c.card_a c.card_b)
           |> String.concat ~sep:"; "));
   let avg_nonland_cmc =
@@ -1223,11 +1329,11 @@ let evaluate_cards ?(deck_name = "Unnamed Deck") ?catalog ?velocity (inputs : Ca
       if Float.( <= ) avg_nonland_cmc 2.15
       then 15.0, sprintf "Avg nonland CMC %.2f (very low curve)" avg_nonland_cmc
       else if Float.( <= ) avg_nonland_cmc 2.65
-      then 11.0, sprintf "Avg nonland CMC %.2f (low optimized curve)" avg_nonland_cmc
+      then 11.0, sprintf "Avg nonland CMC %.2f (low high-power curve)" avg_nonland_cmc
       else if Float.( <= ) avg_nonland_cmc 3.15
-      then 8.0, sprintf "Avg nonland CMC %.2f (focused upgraded curve)" avg_nonland_cmc
+      then 8.0, sprintf "Avg nonland CMC %.2f (focused clash curve)" avg_nonland_cmc
       else if Float.( <= ) avg_nonland_cmc 3.65
-      then 4.0, sprintf "Avg nonland CMC %.2f (core / precon curve)" avg_nonland_cmc
+      then 4.0, sprintf "Avg nonland CMC %.2f (battlecruiser / precon curve)" avg_nonland_cmc
       else 1.0, sprintf "Avg nonland CMC %.2f (heavy casual curve)" avg_nonland_cmc
     in
     add_signal "Mana Curve" pts desc);
@@ -1415,12 +1521,23 @@ let evaluate_cards ?(deck_name = "Unnamed Deck") ?catalog ?velocity (inputs : Ca
   let estimated_bracket = Tier.max minimum_bracket heuristic_tier in
   (* 5. Actionable downgrade suggestions & diagnostic notes *)
   let suggestions = Queue.create () in
-  if gc_count > 3
+  if gc_count > 6
   then
     Queue.enqueue
       suggestions
       (sprintf
-         "Cut %d of your %d Game Changers (%s) to drop the Game Changer floor to Bracket 3."
+         "Cut %d of your %d Game Changers (%s) to drop the Game Changer floor to Bracket 4 \
+          (High-Power)."
+         (gc_count - 6)
+         gc_count
+         (String.concat game_changers ~sep:", "))
+  else if gc_count > 3
+  then
+    Queue.enqueue
+      suggestions
+      (sprintf
+         "Cut %d of your %d Game Changers (%s) to drop the Game Changer floor to Bracket 3 \
+          (Clash)."
          (gc_count - 3)
          gc_count
          (String.concat game_changers ~sep:", "))
@@ -1429,28 +1546,49 @@ let evaluate_cards ?(deck_name = "Unnamed Deck") ?catalog ?velocity (inputs : Ca
     Queue.enqueue
       suggestions
       (sprintf
-         "Cut %d Game Changer(s) (%s) to qualify for Bracket 2 (Core)."
+         "Cut %d Game Changer(s) (%s) to qualify for Bracket 2 (Battlecruiser)."
          gc_count
          (String.concat game_changers ~sep:", "));
+  if pfm_count > 3
+  then
+    Queue.enqueue
+      suggestions
+      (sprintf
+         "Cut %d of your %d Permanent Fast Mana Game Changers (%s) to qualify for Bracket 4 \
+          (High-Power) (<=3 max), or cut all %d for Bracket 3 (Clash)."
+         (pfm_count - 3)
+         pfm_count
+         (String.concat permanent_fast_mana_game_changers ~sep:", ")
+         pfm_count)
+  else if pfm_count >= 1
+  then
+    Queue.enqueue
+      suggestions
+      (sprintf
+         "Cut %d Permanent Fast Mana Game Changer(s) (%s) to qualify for Bracket 3 (Clash) \
+          or lower (0 permitted)."
+         pfm_count
+         (String.concat permanent_fast_mana_game_changers ~sep:", "));
   if mld_count > 0
   then
     Queue.enqueue
       suggestions
       (sprintf
-         "Remove Mass Land Denial (%s) to qualify for Bracket 3 or lower."
+         "Remove Mass Land Denial (%s) to qualify for Bracket 4 (High-Power) or lower."
          (String.concat mass_land_denial ~sep:", "));
   if extra_turn_chaining
   then
     Queue.enqueue
       suggestions
       "Remove repeatable/loopable extra-turn pieces or trim to <=2 isolated extra-turn \
-       spells for Bracket 3 or lower.";
+       spells for Bracket 3 (Clash) or lower.";
   if not (List.is_empty early_combos)
   then
     Queue.enqueue
       suggestions
       (sprintf
-         "Break early 2-card infinite combo(s) (%s) to qualify for Bracket 3 or lower."
+         "Break early 2-card infinite combo(s) (%s) to qualify for Bracket 3 (Clash) or \
+          lower."
          (List.map early_combos ~f:(fun c -> sprintf "%s + %s" c.card_a c.card_b)
           |> String.concat ~sep:"; "))
   else if not (List.is_empty late_combos)
@@ -1458,7 +1596,8 @@ let evaluate_cards ?(deck_name = "Unnamed Deck") ?catalog ?velocity (inputs : Ca
     Queue.enqueue
       suggestions
       (sprintf
-         "Break late-game 2-card infinite combo(s) (%s) to qualify for Bracket 2 or lower."
+         "Break late-game 2-card infinite combo(s) (%s) to qualify for Bracket 3 (Clash) or \
+          lower."
          (List.map late_combos ~f:(fun c -> sprintf "%s + %s" c.card_a c.card_b)
           |> String.concat ~sep:"; "));
   let notes = Queue.create () in
@@ -1490,6 +1629,7 @@ let evaluate_cards ?(deck_name = "Unnamed Deck") ?catalog ?velocity (inputs : Ca
   ; estimated_bracket
   ; power_score
   ; game_changers
+  ; permanent_fast_mana_game_changers
   ; mass_land_denial
   ; extra_turns
   ; extra_turn_chaining
@@ -1552,14 +1692,25 @@ let format_rules_reference () =
       | Some n -> sprintf "%d max" n
       | None -> "Unlimited"
     in
+    let pfm_cap =
+      match Tier.max_permanent_fast_mana_game_changers tier with
+      | Some n -> sprintf "%d max" n
+      | None -> "Unlimited"
+    in
     p
-      "%s — Game Changers: %s | Expected Pace: %s\n  %s\n\n"
+      "%s — Game Changers: %s | Perm. Fast Mana GC: %s | Expected Pace: %s\n  %s\n\n"
       (Tier.label tier)
       gc_cap
+      pfm_cap
       (Tier.expected_turns tier)
       (Tier.description tier));
-  p "Official Game Changers List (%d cards):\n" (List.length game_changers);
-  List.iteri game_changers ~f:(fun idx name ->
-    p "  %2d. %s\n" (idx + 1) name);
+  p
+    "Official Game Changers List (%d cards across %d categories):\n\n"
+    (List.length game_changers)
+    (List.length game_changers_by_category);
+  List.iter game_changers_by_category ~f:(fun (cat, cards) ->
+    p "  %s (%d):\n" (Game_changer_category.to_string cat) (List.length cards);
+    List.iteri cards ~f:(fun idx name -> p "    %2d. %s\n" (idx + 1) name);
+    p "\n");
   Buffer.contents buf
 ;;

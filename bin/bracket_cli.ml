@@ -291,18 +291,19 @@ let pod_command =
          printf "Commander Brackets Pod Audit (%s)\n" pod_path;
          printf "Ruleset: %s\n\n" Bracket.rules_version;
          print_endline
-           "  Seat   | Deck                             | Est  | Floor | Score | GC | MLD | ET | Combos | AvgCMC";
+           "  Seat   | Deck                             | Est  | Floor | Score | GC | PFM | MLD | ET | Combos | AvgCMC";
          print_endline
-           "  -------+----------------------------------+------+-------+-------+----+-----+----+--------+-------";
+           "  -------+----------------------------------+------+-------+-------+----+-----+-----+----+--------+-------";
          List.iter reports ~f:(fun (seat_name, r) ->
            printf
-             "  %-6s | %-32s | %-4s | %-5s | %5.1f | %2d | %3d | %2d | %6d | %6.2f\n"
+             "  %-6s | %-32s | %-4s | %-5s | %5.1f | %2d | %3d | %3d | %2d | %6d | %6.2f\n"
              seat_name
              (String.prefix r.deck_name 32)
              (Bracket.Tier.short_label r.estimated_bracket)
              (Bracket.Tier.short_label r.minimum_bracket)
              r.power_score
              (List.length r.game_changers)
+             (List.length r.permanent_fast_mana_game_changers)
              (List.length r.mass_land_denial)
              (List.length r.extra_turns)
              (List.length r.two_card_combos)

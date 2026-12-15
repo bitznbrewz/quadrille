@@ -44,12 +44,16 @@ module Manager : sig
     -> ?allow_spark_host_override:bool
     -> ?bot_think_delay:Time_ns.Span.t
     -> ?presets:Bot_decks.Preset.t list
+    -> ?catalog_path:string
+    -> ?custom_card_compiler:Card_compiler.custom_compiler
     -> ?seed_generator:(unit -> int)
     -> unit
     -> t
 
   val preset_summaries : t -> Protocol.Bot_preset_deck.t list
   val sparky_default_host : t -> string
+  val catalog_snapshot : t -> Quadrille_core.Catalog.t
+  val cr_dsl_overlay_snapshot : t -> Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t
 
   (** Stop all running in-process bot seats across all rooms (e.g. on server shutdown). *)
   val close_all_bots : t -> unit

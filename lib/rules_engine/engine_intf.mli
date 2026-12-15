@@ -41,6 +41,7 @@ module type S = sig
     -> seed:int
     -> ?max_turns:int
     -> ?enable_talk:bool
+    -> ?extra_defs:Cr_card_dsl.Card_def.t String.Map.t
     -> decks:(Seat.t * Deck.t) list
     -> unit
     -> (t, string) Result.t

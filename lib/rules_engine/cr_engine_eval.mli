@@ -24,4 +24,35 @@ val collect_replacement_rules
   -> unit
   -> Cr_replacement.Rule.t list
 
-val untapped_mana_sources : t -> Seat.t -> Cr_mana.Mana_source.t list
+val untapped_mana_sources
+  :  ?exclude_ids:Ids.Card_instance_id.Set.t
+  -> t
+  -> Seat.t
+  -> Cr_mana.Mana_source.t list
+
+val is_planeswalker_obj : t -> Cr_object.t -> bool
+val is_artifact_permanent : t -> Cr_object.t -> Evaluated_characteristics.t -> bool
+val is_enchantment_permanent : t -> Cr_object.t -> Evaluated_characteristics.t -> bool
+
+val permanent_has_card_type
+  :  t
+  -> Cr_object.t
+  -> Evaluated_characteristics.t
+  -> Card.Card_type.t
+  -> bool
+
+val can_target_permanent
+  :  caster:Seat.t
+  -> is_instant:bool
+  -> ev:Evaluated_characteristics.t
+  -> bool
+
+val is_gy_auto_pick_spec : Target_spec.t -> bool
+
+val enumerate_targets_for_spec
+  :  t
+  -> caster:Seat.t
+  -> ?is_instant:bool
+  -> ?exclude_id:Ids.Card_instance_id.t
+  -> Target_spec.t
+  -> Action.Target.t option list

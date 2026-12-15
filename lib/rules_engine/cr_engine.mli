@@ -15,6 +15,16 @@ include Invariant.S with type t := t
     (off by default for batch benchmark throughput; enable in tests/dev). *)
 val set_check_invariants : t -> bool -> unit
 
+(** Deterministic two-stage validator for runtime-compiled [Cr_card_dsl.Card_def.t]
+    definitions: Stage 1 runs static semantic/bound/honesty linting (auto-downgrading
+    [Full] to [Partial] when auto-picking effects or GY target specs are used); Stage 2
+    exercises the compiled card inside a 2-seat [Cr_engine] sandbox with runtime
+    invariants and hidden-info firewall checks enabled. *)
+val validate_card_def
+  :  oracle:Card.Oracle_card.t
+  -> Cr_card_dsl.Card_def.t
+  -> (Cr_card_dsl.Card_def.t * string list, string list) Result.t
+
 (** Rich CR inspection & deterministic scenario helpers for rules testing. *)
 module Inspect : sig
   module Stack_item_info : sig

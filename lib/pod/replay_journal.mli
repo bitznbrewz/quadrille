@@ -59,6 +59,7 @@ type t =
   ; seed : int
   ; max_turns : int
   ; enable_talk : bool
+  ; extra_defs : (string * Cr_card_dsl.Card_def.t) list
   ; decks : (Seat.t * Deck.t) list
   ; steps : Recorded_step.t list
   ; expected_outcome : Event.Game_outcome.t option
@@ -80,6 +81,8 @@ module Recorder : sig
     -> enable_talk:bool
     -> decks:(Seat.t * Deck.t) list
     -> t
+
+  val set_extra_defs : t -> (string * Cr_card_dsl.Card_def.t) list -> unit
 
   val record_advance_talk : t -> trigger:Table_talk.Trigger.t -> unit
   val record_action : t -> seat:Seat.t -> action:Action.t -> expected_ok:bool -> unit
@@ -121,6 +124,7 @@ module Recorder : sig
       Non-destructive: recording may continue afterwards. *)
   val finalize
     :  ?expected_outcome:Event.Game_outcome.t
+    -> ?extra_defs:(string * Cr_card_dsl.Card_def.t) list
     -> events:Event.t list
     -> t
     -> journal

@@ -191,6 +191,8 @@ let try_load_room (t : manager_state) code =
            ; rules_lobby_bots = Array.create ~len:4 None
            ; rules_session = None
            ; rules_starting = false
+           ; last_imported_decks = Array.create ~len:6 None
+           ; compiling_cards = false
            ; version_offset = 0
            ; pending_rules_acks = Int.Table.create ()
            }
@@ -247,6 +249,96 @@ let flush_room (room : room) =
 let flush_all (t : manager_state) =
   let rooms = Hashtbl.data t.rooms in
   List.iter rooms ~f:(fun room -> room.debounce_gen <- room.debounce_gen + 1);
-  Deferred.List.iter ~how:`Parallel rooms ~f:(fun room ->
-    Throttle.enqueue room.save_sequencer (fun () -> return ()))
+  let%bind () =
+    Deferred.List.iter ~how:`Parallel rooms ~f:(fun room ->
+      Throttle.enqueue room.save_sequencer (fun () -> return ()))
+  in
+  Throttle.enqueue t.overlay_save_sequencer (fun () -> return ())
+;;
+
+let load_sexps_defensive (path : string) : Sexp.t list =
+  match Sys_unix.file_exists path with
+  | `No | `Unknown -> []
+  | `Yes ->
+    (try Sexp.load_sexps path with
+     | _ ->
+       (* Fallback line-by-line parse so a single corrupt line doesn't wipe valid entries *)
+       (try
+          In_channel.read_lines path
+          |> List.filter_map ~f:(fun line ->
+            let s = String.strip line in
+            if String.is_empty s
+            then None
+            else (
+              try Some (Sexp.of_string s) with
+              | _ -> None))
+        with
+        | _ -> []))
+;;
+
+let load_catalog_overlay (path : string) : Quadrille_core.Catalog.Entry.t String.Map.t =
+  load_sexps_defensive path
+  |> List.fold ~init:String.Map.empty ~f:(fun acc sexp ->
+    match Or_error.try_with (fun () -> Quadrille_core.Catalog.Entry.t_of_sexp sexp) with
+    | Error _ -> acc
+    | Ok entry ->
+      let key = String.lowercase (String.strip entry.name) in
+      if String.is_empty key then acc else Map.set acc ~key ~data:entry)
+;;
+
+let load_cr_dsl_overlay (path : string)
+  : Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t
+  =
+  load_sexps_defensive path
+  |> List.fold ~init:String.Map.empty ~f:(fun acc sexp ->
+    match
+      Or_error.try_with (fun () -> Quadrille_rules.Cr_card_dsl.Card_def.t_of_sexp sexp)
+    with
+    | Error _ -> acc
+    | Ok def ->
+      let key = Quadrille_rules.Cr_card_dsl.normalize_name def.name in
+      if String.is_empty key then acc else Map.set acc ~key ~data:def)
+  |> Quadrille_rules.Cr_card_dsl.normalize_extra_defs
+;;
+
+let write_sexp_lines_atomic ~path (sexps : Sexp.t list) : unit Deferred.t =
+  ensure_dir (Filename.dirname path);
+  let contents =
+    List.map sexps ~f:Sexp.to_string_mach
+    |> String.concat ~sep:"\n"
+    |> fun body -> if String.is_empty body then "" else body ^ "\n"
+  in
+  let tmp = path ^ ".tmp" in
+  let%bind () = Writer.save tmp ~contents in
+  Unix.rename ~src:tmp ~dst:path
+;;
+
+let persist_catalog_overlay (t : manager_state) : unit Deferred.t =
+  let entries =
+    Map.to_alist t.catalog_overlay_entries
+    |> List.sort ~compare:(fun (k1, _) (k2, _) -> String.compare k1 k2)
+    |> List.map ~f:(fun (_, e) -> Quadrille_core.Catalog.Entry.sexp_of_t e)
+  in
+  Throttle.enqueue t.overlay_save_sequencer (fun () ->
+    Monitor.try_with (fun () ->
+      write_sexp_lines_atomic ~path:t.catalog_overlay_path entries)
+    >>| ignore)
+;;
+
+let persist_cr_dsl_overlay (t : manager_state) : unit Deferred.t =
+  let module Dsl = Quadrille_rules.Cr_card_dsl in
+  let deduped =
+    Map.data t.cr_dsl_overlay
+    |> List.fold ~init:String.Map.empty ~f:(fun acc (d : Dsl.Card_def.t) ->
+      let key = Dsl.normalize_name d.name in
+      if String.is_empty key then acc else Map.set acc ~key ~data:d)
+  in
+  let defs =
+    Map.to_alist ~key_order:`Increasing deduped
+    |> List.map ~f:(fun (_, d) -> Dsl.Card_def.sexp_of_t d)
+  in
+  Throttle.enqueue t.overlay_save_sequencer (fun () ->
+    Monitor.try_with (fun () ->
+      write_sexp_lines_atomic ~path:t.cr_dsl_overlay_path defs)
+    >>| ignore)
 ;;

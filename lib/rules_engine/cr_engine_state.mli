@@ -213,6 +213,7 @@ type t =
   ; max_turns : int
   ; enable_talk : bool
   ; seats : Seat.t list
+  ; extra_defs : Dsl.Card_def.t String.Map.t
   ; rng : Splittable_random.t
   ; objects : Cr_object.t Ids.Card_instance_id.Table.t
   ; players : player_state Array.t
@@ -278,6 +279,7 @@ val next_ts : t -> int
 val next_eff_id : t -> int
 val obj_exn : t -> Ids.Card_instance_id.t -> Cr_object.t
 val find_obj : t -> Ids.Card_instance_id.t -> Cr_object.t option
+val lookup_def : t -> Card.Oracle_card.t -> Dsl.Card_def.t
 val prune_effect_provenance : t -> unit
 val emit : t -> Event.Payload.t -> Ids.Event_seq.t
 val all_seats : t -> Seat.t list

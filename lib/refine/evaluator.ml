@@ -49,7 +49,12 @@ let load_benchmark_pod ?benchmark_pod_path () =
     else Ok ("sample_default_pod", Quadrille_rules.Sample_decks.default_pod)
 ;;
 
-let candidate_dsl_coverage ~catalog (dl : Decklist.t) : Types.Dsl_coverage.t =
+let candidate_dsl_coverage
+      ~catalog
+      ?(extra_defs = String.Map.empty)
+      (dl : Decklist.t)
+  : Types.Dsl_coverage.t
+  =
   match R_deck.of_decklist ~catalog dl with
   | Error _ ->
     { total_cards = 0
@@ -64,7 +69,7 @@ let candidate_dsl_coverage ~catalog (dl : Decklist.t) : Types.Dsl_coverage.t =
     ; fallback_names = []
     }
   | Ok r_deck ->
-    R_dsl.Coverage_report.compute [ P_seat.Seat_0, r_deck ]
+    R_dsl.Coverage_report.compute ~extra_defs [ P_seat.Seat_0, r_deck ]
     |> Types.Dsl_coverage.of_report
 ;;
 
@@ -120,12 +125,16 @@ let validate_commander_deck_legality ~catalog (dl : Decklist.t) : string list =
   Queue.to_list issues
 ;;
 
-let run_stage_0 ~catalog ~(target_bracket : Bracket.Tier.t) (dl : Decklist.t)
+let run_stage_0
+      ~catalog
+      ~(target_bracket : Bracket.Tier.t)
+      ?(extra_defs = String.Map.empty)
+      (dl : Decklist.t)
   : Types.Stage_0_report.t
   =
   let bracket = Bracket.evaluate_decklist ~catalog dl in
   let catalog_audit = Catalog.audit_decklist catalog dl in
-  let dsl_coverage = candidate_dsl_coverage ~catalog dl in
+  let dsl_coverage = candidate_dsl_coverage ~catalog ~extra_defs dl in
   let legality_issues = validate_commander_deck_legality ~catalog dl in
   let diagnostics = Queue.create () in
   let target_int = Bracket.Tier.to_int target_bracket in
@@ -544,6 +553,7 @@ let run_stage_2
       ~catalog
       ~(target_bracket : Bracket.Tier.t)
       ~engine
+      ?(extra_defs = String.Map.empty)
       ?benchmark_pod_path
       ?(num_games = 40)
       ?(max_turns = 20)
@@ -559,7 +569,7 @@ let run_stage_2
     let cand_name = unique_candidate_name ~pod:base_pod raw_candidate.name in
     let candidate = { raw_candidate with name = cand_name } in
     let dsl_coverage =
-      R_dsl.Coverage_report.compute [ P_seat.Seat_0, candidate ]
+      R_dsl.Coverage_report.compute ~extra_defs [ P_seat.Seat_0, candidate ]
       |> Types.Dsl_coverage.of_report
     in
     let decks = R_deck.replace_seat base_pod ~seat:P_seat.Seat_0 ~deck:candidate in
@@ -575,6 +585,7 @@ let run_stage_2
          ~max_concurrency:(Int.max 1 concurrency)
          ~max_turns
          ~enable_talk
+         ~extra_defs
          ~rotate_seats:true
          ~decision_timeout:(Time_ns.Span.of_sec 15.0)
          ~live_log:false
@@ -682,6 +693,7 @@ let run_stage_3
       ~catalog
       ~(target_bracket : Bracket.Tier.t)
       ~engine
+      ?(extra_defs = String.Map.empty)
       ?spark_host
       ?(spark_port = 8000)
       ?(model = "inkling-2-mini")
@@ -766,6 +778,7 @@ let run_stage_3
          ~max_concurrency:safe_concurrency
          ~max_turns
          ~enable_talk:true
+         ~extra_defs
          ~rotate_seats:true
          ~decision_timeout
          ~live_log:false

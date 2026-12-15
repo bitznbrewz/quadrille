@@ -2,6 +2,7 @@
  (name quadrille_table_server_test)
  (modules
   bot_seat_test
+  card_compiler_test
   refine_api_test
   rules_mode_test
   rules_protocol_test

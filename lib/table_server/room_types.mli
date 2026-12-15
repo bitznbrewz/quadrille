@@ -125,12 +125,17 @@ type room =
   ; rules_lobby_bots : rules_lobby_bot option array
   ; mutable rules_session : Rules_session.t option
   ; mutable rules_starting : bool
+  ; last_imported_decks : (Card_ref.t list * Card_ref.t list) option array
+  ; mutable compiling_cards : bool
   ; mutable version_offset : int
   ; pending_rules_acks : int Int.Table.t
   }
 
 type manager_state =
-  { rooms_dir : string
+  { data_dir : string
+  ; rooms_dir : string
+  ; catalog_overlay_path : string
+  ; cr_dsl_overlay_path : string
   ; scryfall : Scryfall.t
   ; sparky_config : Bot_seat.Sparky_config.t
   ; allow_spark_host_override : bool
@@ -143,7 +148,11 @@ type manager_state =
   ; max_rooms : int
   ; snapshot_interval : int
   ; debounce_snapshot_delay : Time_ns.Span.t
-  ; bracket_catalog : Quadrille_core.Catalog.t option
+  ; bracket_catalog : Quadrille_core.Catalog.t
+  ; mutable catalog_overlay_entries : Quadrille_core.Catalog.Entry.t String.Map.t
+  ; mutable cr_dsl_overlay : Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t
+  ; card_compiler : Card_compiler.t
+  ; overlay_save_sequencer : unit Throttle.Sequencer.t
   ; seed_generator : unit -> int
   }
 

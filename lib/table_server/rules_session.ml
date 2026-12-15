@@ -510,6 +510,7 @@ let create
       ?(initial_version = 1)
       ?(initial_log_id = 1)
       ?(bot_think_delay = Time_ns.Span.of_ms 400.0)
+      ?(extra_defs = String.Map.empty)
       ~(seats : Seat_setup.t list)
       ~on_update
       ~on_bots_changed
@@ -544,7 +545,9 @@ let create
       let seats_list = List.map active_seats ~f:fst in
       let decks = List.map active_seats ~f:(fun (ps, setup) -> ps, setup.deck.deck) in
       let game_id = P_ids.Game_id.of_int (Int.abs (String.hash room_code) lxor seed) in
-      match Cr_engine.create ~game_id ~seed ~max_turns ~enable_talk:true ~decks () with
+      match
+        Cr_engine.create ~game_id ~seed ~max_turns ~enable_talk:true ~extra_defs ~decks ()
+      with
       | Error err -> return (Error err)
       | Ok engine ->
         let recorder =
@@ -555,6 +558,18 @@ let create
             ~enable_talk:true
             ~decks
         in
+        if not (Map.is_empty extra_defs)
+        then (
+          let deduped =
+            Map.data extra_defs
+            |> List.fold
+                 ~init:String.Map.empty
+                 ~f:(fun acc (def : Quadrille_rules.Cr_card_dsl.Card_def.t) ->
+                   let key = Quadrille_rules.Cr_card_dsl.normalize_name def.name in
+                   if String.is_empty key then acc else Map.set acc ~key ~data:def)
+            |> Map.to_alist ~key_order:`Increasing
+          in
+          Quadrille_pod.Replay_journal.Recorder.set_extra_defs recorder deduped);
         let seat_names =
           Array.init 4 ~f:(fun idx ->
             let default_name = P_seat.to_string (Option.value_exn (P_seat.of_int idx)) in
