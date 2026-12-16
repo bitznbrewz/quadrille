@@ -21,6 +21,13 @@ val queue_trigger
   -> Cr_card_dsl.Effect.t
   -> unit
 
+val check_ward_trigger
+  : t -> caster:Seat.t -> target:Action.Target.t option -> stack_id:Ids.Stack_item_id.t -> unit
+
+val advance_great_work : t -> Cr_object.t -> unit
+val attach_equipment : t -> Cr_object.t -> Ids.Card_instance_id.t option -> unit
+val untap_permanent : t -> Cr_object.t -> unit
+
 val remove_from_zone : t -> Cr_object.t -> unit
 
 val enter_battlefield_object
@@ -98,3 +105,5 @@ val destroy_permanent
   -> bool
 
 val run_sbas_and_flush : t -> unit
+
+val land_count : t -> Seat.t -> int

@@ -1048,6 +1048,14 @@ let apply_evaluated_characteristics
   match eval_opt with
   | None -> card
   | Some ev ->
+    let card =
+      match List.find card.faces ~f:(fun face -> String.equal face.name ev.name) with
+      | Some face when not (String.equal ev.name card.name) ->
+        { card with name = face.name; type_line = face.type_line; power = face.power
+        ; toughness = face.toughness; oracle_text = face.oracle_text
+        ; faces = face :: List.filter card.faces ~f:(fun f -> not (String.equal f.name face.name)) }
+      | _ -> { card with name = ev.name }
+    in
     let power =
       match ev.power with
       | Some p -> Some (Int.to_string p)
@@ -1392,6 +1400,7 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
       let src_obj_opt = Cr_engine.Inspect.find_object t.engine item.source_card_id in
       let card_ref =
         match src_obj_opt with
+        | Some obj when obj.face_down -> Card_ref.simple ~oracle_text:item.oracle_text item.card_name
         | Some obj -> Rules_deck.lookup_card_ref ~art_by_name:t.art_by_name obj.oracle
         | None -> Card_ref.simple ~oracle_text:item.oracle_text item.card_name
       in
@@ -1489,6 +1498,20 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
     in
     finish_alert @ seat_alerts
   in
+  let library_view =
+    match viewer with
+    | Viewer.Spectator -> None
+    | Viewer.Seat seat ->
+      List.find t.seats ~f:(fun ps -> P_seat.to_int ps = seat)
+      |> Option.bind ~f:(fun ps ->
+        Option.map (Cr_engine.Inspect.visible_library_top t.engine ps) ~f:(fun top ->
+          let card = Rules_deck.lookup_card_ref ~art_by_name:t.art_by_name top.oracle in
+          { View.Library_view.seat
+          ; total_count = List.length (Cr_engine.Inspect.library t.engine ps)
+          ; is_full_search = false
+          ; cards = [ { View.Library_peek_card.index = 0; card } ]
+          }))
+  in
   let view : View.t =
     { viewer
     ; turn_number = Cr_engine.Inspect.turn t.engine
@@ -1500,7 +1523,7 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
     ; players
     ; stack
     ; arrows
-    ; library_view = None
+    ; library_view
     ; castable_ids
     ; alerts
     }

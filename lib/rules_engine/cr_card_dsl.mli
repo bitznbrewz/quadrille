@@ -95,7 +95,6 @@ module Mana_ability_spec : sig
     | River_of_tears
     | Spire_of_industry
     | Treasure_sac
-    | Moonsnare_tap_other
     | Vivi_power_mana
     | Colored_amount of
         { colors : Card.Color.t list
@@ -110,6 +109,32 @@ end
 module Effect : sig
   type t =
     | Nop
+    | May of t
+    | Look_at_hand
+    | Exile_all_gy
+    | Toad_win
+    | Repercussion_damage
+    | Revenge
+    | Warp_exile
+    | Offspring_token
+    | Sorin_transform
+    | Sorin_food
+    | Sorin_damage
+    | Sorin_steal
+    | Brotherhood
+    | Radiation of int
+    | Redirect
+    | Turn_face_up
+    | Falcon_give of Ids.Card_instance_id.t list
+    | Denial_draw
+    | Schedule_locust
+    | Map_land
+    | Oath_land
+    | Yes_man_reward
+    | Yes_man_soldiers
+    | Jeska_mana
+    | Sacrifice_planeswalker
+    | Grant_menace
     | Sequence of t list
     | Draw of int
     | Each_player_draws of int
@@ -135,6 +160,7 @@ module Effect : sig
     | Destroy_target_and_give_token of Token_spec.t (** Generous Gift / Pongify *)
     | Exile_target_and_give_token of Token_spec.t (** Resculpt *)
     | Bounce_target
+    | Waker_choose_card
     | Tuck_target_to_library
     | Board_wipe_creatures of
         { gain_life_per_destroyed : bool
@@ -170,6 +196,29 @@ module Effect : sig
     | Untap_all_own_nonlands
     | Add_mana of Mana_symbol.t * int
     | Add_persistent_red of int
+    | Tap_artifact_for_blue
+    | Tap_other_for_colorless
+    | Tap_creature_for_color
+    | Give_colorless
+    | Crew of int
+    | Return_land_to_hand
+    | Untap_enchanted
+    | Tap_enchanted_to_untap
+    | Withdraw_attacker
+    | Animate_fumarole
+    | Switch_power_toughness
+    | Mantle_pump
+    | Sacrifice_former_wearer of Ids.Card_instance_id.t
+    | Optional_equipment_draw
+    | Nahiri_soldier
+    | Nahiri_equipment
+    | Nahiri_blade
+    | Transform_heliod
+    | Transform_urabrask
+    | Great_work_damage
+    | Great_work_final
+    | Tezzeret_ultimate
+    | Vivi_add_mana
     | Add_counters_self of Counter_kind.t * int
     | Add_counters_target of Counter_kind.t * int
     | Pump_target_eot of int * int
@@ -183,7 +232,9 @@ module Effect : sig
     | Target_cant_be_blocked_eot
     | Target_cant_block_eot
     | Donate_target_to_opponent
-    | Donate_self_to_opponent
+    | Activate_donation of [ `Trader | `Zedruu | `Defector | `Stiltzkin | `Yes_man ] * Seat.t option
+    | Each_player_loots
+    | Choose_loot of { treasure : bool }
     | Donate_self_to_right_and_roll_d4_treasures
     | Exchange_control_targets
     | Reclaim_owned_permanent
@@ -224,6 +275,9 @@ module Effect : sig
     | Minds_aglow
     | Starfall_invocation
     | Gray_merchant_drain
+    | Soulbond_pair of Ids.Card_instance_id.t option
+    | Deathmark of Ids.Card_instance_id.t option
+    | Grasp_selected of Ids.Card_instance_id.t list
     | Grasp_of_fate_etb
     | Wedding_ring_etb
     | Golbez_end_step
@@ -243,6 +297,7 @@ module Effect : sig
     | Make_target_artifact_eot
     | Equip_self_to_target
     | Reconfigure_toggle
+    | Bauble_peek
     | Top_reorder
     | Top_draw_and_tuck
     | Mystic_forge_exile_top
@@ -302,7 +357,9 @@ module Trigger_event : sig
   type t =
     | On_etb_self
     | On_etb_other_creature
+    | On_etb_another_own_creature
     | On_etb_own_creature_or_artifact
+    | On_etb_own_equipment
     | On_etb_own_artifact
     | On_etb_opp_creature
     | On_etb_opp_land
@@ -316,6 +373,7 @@ module Trigger_event : sig
     | On_you_cast_noncreature
     | On_you_cast_creature
     | On_you_cast_enchantment
+    | On_magecraft
     | On_you_cast_instant_or_sorcery
     | On_you_cast_artifact
     | On_you_cast_black_spell
@@ -411,7 +469,9 @@ module Activated_ability_def : sig
   type timing =
     | Instant_speed
     | Sorcery_speed
+    | Opponent_turn_only
     | Your_turn_only
+    | Boast
   [@@deriving sexp, compare, equal]
 
   type t =
@@ -428,6 +488,7 @@ end
 
 module Static_def : sig
   type t =
+    | Boast_twice
     | Attack_tax_fixed of int (** Propaganda / Ghostly Prison *)
     | Attack_tax_per_enchantment (** Sphere of Safety *)
     | No_max_hand_size
@@ -463,6 +524,7 @@ module Static_def : sig
     | Waker_of_waves_debuff
     | Razorkin_first_strike_your_turn
     | Sokrates_hexproof_untapped
+    | Equipment_bonus of int * int
     | Equipment_grant_keywords of Cr_keyword.t list
     | Darksteel_mutation_aura
     | Imprisoned_in_the_moon_aura
@@ -529,6 +591,9 @@ module Card_def : sig
   val t_of_yojson : Yojson.Safe.t -> t
   val default : name:string -> coverage:Coverage_tier.t -> t
 end
+
+val free_equip : Activated_ability_def.t
+val mantle_pump : Activated_ability_def.t
 
 val normalize_name : string -> string
 val front_face_name : string -> string

@@ -97,7 +97,7 @@ let find_choice_idx choices ~f =
   List.find_mapi choices ~f:(fun i c -> if f c then Some i else None)
 ;;
 
-let choose_and_resolve eng seat ~f =
+let choose_and_resolve ?choose_option eng seat ~f =
   match Cr_engine.advance eng with
   | Needs_decision { seat = s; prompt = Priority choices; _ } when Seat.equal s seat ->
     let idx = find_choice_idx choices ~f |> Option.value_exn in
@@ -106,6 +106,16 @@ let choose_and_resolve eng seat ~f =
       seat
       (Choose_legal_index { index = idx; mana_constraint = None })
     |> Result.ok_or_failwith;
+    Option.iter choose_option ~f:(fun pick ->
+      match Cr_engine.advance eng with
+      | Needs_decision { seat = os; prompt = Choose_options { min_choices; _ }; _ } ->
+        Cr_engine.apply_action eng os (Choose_option_indices (pick min_choices))
+        |> Result.ok_or_failwith
+      | other ->
+        failwithf
+          "Expected Choose_options after action, got %s"
+          (Sexp.to_string (Engine_intf.Step_result.sexp_of_t other))
+          ());
     Cr_engine.Inspect.resolve_all_stack eng
   | other ->
     failwithf
@@ -328,9 +338,13 @@ let%expect_test "CR 302.6 mana dork summoning sickness + Haste dork + MDFC back-
   in
   let sg = Cr_engine.Inspect.put_in_hand eng2 ~owner:Seat_0 sea_gate_oracle in
   Cr_engine.Inspect.set_phase eng2 ~active:Seat_0 Precombat_main;
-  choose_and_resolve eng2 Seat_0 ~f:(function
-    | Play_land { card_id; _ } -> Ids.Card_instance_id.equal card_id sg.id
-    | _ -> false);
+  choose_and_resolve
+    ~choose_option:(fun _ -> [ 1 ])
+    eng2
+    Seat_0
+    ~f:(function
+      | Play_land { card_id; _ } -> Ids.Card_instance_id.equal card_id sg.id
+      | _ -> false);
   let mdfc_open_mana = Cr_engine.Inspect.open_mana_sources eng2 Seat_0 in
   (* Verify we can actually pay {U} using the MDFC back-face land! *)
   let opt =
@@ -795,11 +809,15 @@ let%expect_test "New primitives: Search_library, Reanimate_gy_card, Board_wipe_b
   in
   let s0_life_before_sac = Cr_engine.Inspect.life eng Seat_0 in
   let s1_life_before_sac = Cr_engine.Inspect.life eng Seat_1 in
-  choose_and_resolve eng Seat_0 ~f:(function
-    | Cast_spell { card_id; card_name; _ } ->
-      Ids.Card_instance_id.equal card_id altar.id
-      && String.is_prefix card_name ~prefix:"Activate:"
-    | _ -> false);
+  choose_and_resolve
+    ~choose_option:(fun n -> List.init n ~f:Fn.id)
+    eng
+    Seat_0
+    ~f:(function
+      | Cast_spell { card_id; card_name; _ } ->
+        Ids.Card_instance_id.equal card_id altar.id
+        && String.is_prefix card_name ~prefix:"Activate:"
+      | _ -> false);
   let sac_gain = Cr_engine.Inspect.life eng Seat_0 - s0_life_before_sac in
   let sac_ping = s1_life_before_sac - Cr_engine.Inspect.life eng Seat_1 in
   Cr_engine.invariant eng;
@@ -2573,10 +2591,14 @@ let%expect_test "M2 & L4: validator honesty downgrades, forbidden Brainstorm, li
   ignore
     (Cr_engine.Inspect.put_on_battlefield eng_c2 ~owner:Seat_0 buddy_oracle : Cr_object.t);
   let two_creatures_can_activate = has_activate_choice eng_c2 "Sac self and creature" in
-  choose_and_resolve eng_c2 Seat_0 ~f:(function
-    | Cast_spell { card_name; _ } ->
-      String.is_substring card_name ~substring:"Sac self and creature"
-    | _ -> false);
+  choose_and_resolve
+    ~choose_option:(fun n -> List.init n ~f:Fn.id)
+    eng_c2
+    Seat_0
+    ~f:(function
+      | Cast_spell { card_name; _ } ->
+        String.is_substring card_name ~substring:"Sac self and creature"
+      | _ -> false);
   let both_in_gy =
     List.exists (Cr_engine.Inspect.graveyard eng_c2 Seat_0) ~f:(fun o ->
       String.equal o.oracle.name "Double Sac Creature")
@@ -3229,7 +3251,7 @@ let%expect_test "M-NEW-4: residual auto-pick honesty downgrades and forbidden \
     dg_untap
     dg_sac_tok
     (rej_mana Forbidden_orchard)
-    (rej_mana Moonsnare_tap_other)
+    (rej_mana Vivi_power_mana)
     (rej_mana River_of_tears)
     (rej_mana Spire_of_industry);
   [%expect

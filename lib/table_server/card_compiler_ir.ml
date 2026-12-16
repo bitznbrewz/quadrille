@@ -1303,7 +1303,6 @@ let summarize_mana_ability : Dsl.Mana_ability_spec.t -> string = function
   | River_of_tears -> "{U}/{B}"
   | Spire_of_industry -> "{C} / Any color"
   | Treasure_sac -> "Sac: Any color"
-  | Moonsnare_tap_other -> "{C}"
   | Vivi_power_mana -> "Dynamic mana"
   | Colored_amount { colors; amount; any_color; _ } ->
     if any_color

@@ -154,7 +154,15 @@ let invariant (t : t) : unit =
            ( Trigger_payment_prompt _
            | Choose_x_spell_cast _
            | Choose_x_ability_activate _
-           | Choose_donation_recipient _ )
+           | Choose_activation_payment _
+           | Choose_library_end _
+           | Choose_waker_card _
+           | Resume_choice _
+           | Choose_for_players _
+           | Choose_search_land _
+           | Choose_library_order _
+           | Choose_equipment _
+           | Choose_vivi_mana _ )
        | None -> ());
       if Option.is_some t.pending_continuation
       then assert (Option.is_some t.pending_prompt);
@@ -217,6 +225,14 @@ let reveal_card_to_seat t ~card_id ~viewer =
           else Only (viewer :: seats))
 ;;
 
+let visible_library_top t seat =
+  if has_active_static t ~controller:seat (function
+    | Play_from_top_life | Play_artifacts_colorless_from_top | Play_from_top_when_attached -> true
+    | _ -> false)
+  then Option.map (List.hd (player t seat).library) ~f:(obj_exn t)
+  else None
+;;
+
 let project_for_seat t for_seat : View.Seat_view.t =
   let eval = evaluate_battlefield t in
   let players =
@@ -259,7 +275,7 @@ let project_for_seat t for_seat : View.Seat_view.t =
         (* Adjust oracle base P/T so Permanent_view.effective_power/toughness (=
            oracle.power + plus_one_counters) matches exact Layer-7 evaluated P/T! *)
         let proj_oracle =
-          let o = Evaluated_characteristics.to_protocol_oracle ~base:obj.oracle ev in
+          let o = Evaluated_characteristics.to_protocol_oracle ~base:(Cr_object.current_face obj) ev in
           { o with
             power = Option.map o.power ~f:(fun pw -> pw - plus_one)
           ; toughness = Option.map o.toughness ~f:(fun tg -> tg - plus_one)
@@ -295,6 +311,11 @@ let project_for_seat t for_seat : View.Seat_view.t =
       ({ instance_id = id; oracle = c.oracle } : View.Hand_card_view.t))
   in
   let privately_revealed_to_me =
+    let top =
+      List.map (Option.to_list (visible_library_top t for_seat)) ~f:(fun obj ->
+        for_seat, ({ instance_id = obj.id; oracle = obj.oracle } : View.Hand_card_view.t))
+    in
+    top @
     List.concat_map (opponents_in_game t for_seat) ~f:(fun opp ->
       let opp_p = player t opp in
       List.filter_map (opp_p.hand @ opp_p.library) ~f:(fun id ->
@@ -373,6 +394,7 @@ let alloc_object
     ; deathtouch_damage_marked = false
     ; last_noncombat_damage_source = None
     ; attached_to = None
+    ; last_lore = 0
     ; paired_with = None
     ; exiled_by = None
     ; exiled_playable_by = None
@@ -385,6 +407,7 @@ let alloc_object
     ; copy_of = None
     ; triggered_this_turn = 0
     ; activated_this_turn = 0
+    ; used_abilities = []
     ; dealt_damage_this_turn = false
     ; suspected = false
     ; goaded_by = None
@@ -416,6 +439,9 @@ let empty_unseated_player () : player_state =
   ; drew_from_empty_library = false
   ; cards_drawn_this_turn = 0
   ; spells_cast_this_turn = 0
+  ; instants_sorceries_cast = 0
+  ; great_work_access = false
+  ; bauble_draws = []
   ; life_gained_this_turn = 0
   ; life_lost_this_turn = 0
   ; noncombat_damage_dealt_to_opps_this_turn = 0
@@ -423,7 +449,7 @@ let empty_unseated_player () : player_state =
   ; teferis_protection_active = false
   ; no_max_hand_size_forever = false
   ; emry_castable_artifact = None
-  ; arcane_denial_next_upkeep_draws = 0
+  ; denial_draws = []; locust_returns = []; hexproof_this_turn = false; rad_counters = 0; phased_attachments = []
   }
 ;;
 
@@ -510,6 +536,9 @@ let create
               ; drew_from_empty_library = false
               ; cards_drawn_this_turn = 0
               ; spells_cast_this_turn = 0
+              ; instants_sorceries_cast = 0
+              ; great_work_access = false
+              ; bauble_draws = []
               ; life_gained_this_turn = 0
               ; life_lost_this_turn = 0
               ; noncombat_damage_dealt_to_opps_this_turn = 0
@@ -517,7 +546,7 @@ let create
               ; teferis_protection_active = false
               ; no_max_hand_size_forever = false
               ; emry_castable_artifact = None
-              ; arcane_denial_next_upkeep_draws = 0
+              ; denial_draws = []; locust_returns = []; hexproof_this_turn = false; rad_counters = 0; phased_attachments = []
               })
         in
         let first_seat = List.hd_exn seats in
@@ -536,6 +565,8 @@ let create
           ; active_effects = []
           ; effect_provenance = Int.Map.empty
           ; commanders_pending_cz_sba = []
+          ; extra_turns = []
+          ; resume_turn = None
           ; turn = 1
           ; active_seat = first_seat
           ; priority_seat = first_seat
@@ -574,11 +605,10 @@ let create
           ; recent_log_rev = []
           ; state_hash_counts = Int.Table.create ()
           ; outcome = None
-          ; exquisite_sanguine_ticks = 0
-          ; in_exquisite_sanguine_shortcut = false
           ; eval_cache = None
           ; raw_priority_checks = 0
           ; auto_passes_compressed = 0
+          ; prompt_reported = false
           ; decisions_requested = 0
           ; tier_1_decisions = 0
           ; tier_2_decisions = 0
@@ -670,6 +700,7 @@ module Inspect = struct
   ;;
 
   let hand t s = List.map (player t s).hand ~f:(obj_exn t)
+  let visible_library_top = visible_library_top
   let library t s = List.map (player t s).library ~f:(obj_exn t)
   let graveyard t s = List.map (player t s).graveyard ~f:(obj_exn t)
   let exile t s = List.map (player t s).exile ~f:(obj_exn t)
@@ -800,6 +831,7 @@ module Inspect = struct
     if Phase.equal phase Draw then t.draw_step_done <- false;
     if Phase.equal phase Declare_attackers then t.combat <- empty_combat ();
     t.pending_prompt <- None;
+    t.prompt_reported <- false;
     t.pending_continuation <- None;
     t.pending_internal_choices <- [];
     t.pending_talk <- None;
@@ -830,7 +862,8 @@ module Inspect = struct
       ; deathtouch_damage_marked = false
       ; last_noncombat_damage_source = None
       ; attached_to = None
-      ; paired_with = None
+      ; last_lore = 0
+    ; paired_with = None
       ; exiled_by = None
       ; exiled_playable_by = None
       ; entered_this_turn = false
@@ -842,6 +875,7 @@ module Inspect = struct
       ; copy_of = None
       ; triggered_this_turn = 0
       ; activated_this_turn = 0
+      ; used_abilities = []
       ; dealt_damage_this_turn = false
       ; suspected = false
       ; goaded_by = None
@@ -897,6 +931,7 @@ module Inspect = struct
   ;;
 
   let add_continuous_effect t eff = t.active_effects <- eff :: t.active_effects
+  let grant_extra_turn t seat = t.extra_turns <- seat :: t.extra_turns
   let add_mana t seat sym n = Mana_pool.add (player t seat).mana_pool sym n
   let run_sbas_and_flush_triggers t = run_sbas_and_flush t
 
@@ -937,6 +972,8 @@ module Inspect = struct
           let orig_ids = get_zone () in
           let is_hidden id =
             not (Card.Visibility.is_visible_to (obj_exn t id).visibility viewer)
+            && not (List.exists baseline.privately_revealed_to_me ~f:(fun (_, card) ->
+              Ids.Card_instance_id.equal id card.instance_id))
           in
           let hidden_ids = List.filter orig_ids ~f:is_hidden in
           if not (List.is_empty hidden_ids)

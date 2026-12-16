@@ -6,6 +6,8 @@ open Quadrille_protocol
 open Cr_types
 open Cr_engine_state
 
+val base_mana_cost : t -> Cr_object.t -> Cr_mana_cost.t
+
 val effective_spell_cost
   :  t
   -> Seat.t
@@ -17,7 +19,8 @@ val effective_spell_cost
   -> Cr_mana_cost.t * int
 
 val solve_spell_payment
-  :  t
+  :  ?delve_options:Ids.Card_instance_id.t list
+  -> t
   -> Seat.t
   -> Cr_object.t
   -> cost:Cr_mana_cost.t
@@ -26,14 +29,6 @@ val solve_spell_payment
   -> leave_open:Card.Color.t list
   -> Cr_mana.Payment_plan.t option
 
-val solve_ability_activation_payment
-  :  t
-  -> seat:Seat.t
-  -> obj:Cr_object.t
-  -> ab:Cr_card_dsl.Activated_ability_def.t
-  -> x:int
-  -> (Cr_mana.Payment_plan.t * Ids.Card_instance_id.t list) option
-
 val enumerate_targets_for_spec
   :  t
   -> caster:Seat.t
@@ -41,6 +36,24 @@ val enumerate_targets_for_spec
   -> ?exclude_id:Ids.Card_instance_id.t
   -> Target_spec.t
   -> Action.Target.t option list
+
+val legal_modes
+  :  t
+  -> caster:Seat.t
+  -> is_instant:bool
+  -> ?exclude_spell:Ids.Stack_item_id.t
+  -> (string * Target_spec.t * Cr_card_dsl.Effect.t) list
+  -> (string * Target_spec.t * Cr_card_dsl.Effect.t) list
+
+val activation_life_cost : player_state -> Cr_card_dsl.Activated_ability_def.t -> int
+val solve_activation
+  : ?reserved:Ids.Card_instance_id.t list -> t -> Seat.t -> Cr_object.t -> Cr_card_dsl.Activated_ability_def.t -> x:int
+  -> Cr_mana.Payment_plan.t option
+val attacking : t -> Ids.Card_instance_id.t -> bool
+val crew_power : t -> Ids.Card_instance_id.t -> int
+val activation_options
+  : t -> Seat.t -> Cr_object.t -> Cr_card_dsl.Activated_ability_def.t
+  -> (int * int * (string * payment_option) list) option
 
 val legal_priority_choices_with_internal
   :  t

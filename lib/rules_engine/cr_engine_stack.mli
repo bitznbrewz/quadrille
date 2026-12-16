@@ -1,4 +1,4 @@
-(** Stack lifecycle: stack resolution, Exquisite Blood + Sanguine Bond loop shortcut,
+(** Stack lifecycle: stack resolution,
     spell casting, and ability activation. *)
 
 open! Core
@@ -27,7 +27,8 @@ val finish_activate_ability
   :  t
   -> seat:Seat.t
   -> obj:Cr_object.t
-  -> ability_index:int
+  -> ability:Cr_card_dsl.Activated_ability_def.t
+  -> payment:payment_option list
   -> target:Action.Target.t option
   -> chosen_x:int
   -> (unit, string) Result.t

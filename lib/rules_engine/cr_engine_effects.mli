@@ -4,8 +4,11 @@ open! Core
 open Quadrille_protocol
 open Cr_engine_state
 
+val prompt_players : t -> player_choice -> Seat.t list -> unit
+
 val resolve_effect
-  :  t
+  :  ?selected:Action.Target.t list
+  -> t
   -> controller:Seat.t
   -> source_id:Ids.Card_instance_id.t
   -> source_name:string

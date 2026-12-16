@@ -141,7 +141,6 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
         add_auto_pick "Return_gy_instant_or_sorcery_to_top"
       | Exile_target_gy_card -> add_auto_pick "Exile_target_gy_card"
       | Donate_target_to_opponent -> add_auto_pick "Donate_target_to_opponent"
-      | Donate_self_to_opponent -> add_auto_pick "Donate_self_to_opponent"
       | Top_reorder -> add_auto_pick "Top_reorder"
       | Top_draw_and_tuck -> add_auto_pick "Top_draw_and_tuck"
       | Exchange_control_targets -> add_auto_pick "Exchange_control_targets"
@@ -352,7 +351,64 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
         | Niv_mizzet_pay_life_draw
         | Emry_allow_cast_gy_artifact
         | Torrential_gearhulk_etb
-        | Donate_self_to_right_and_roll_d4_treasures ) as forbidden ->
+        | Donate_self_to_right_and_roll_d4_treasures
+        | Look_at_hand
+        | Exile_all_gy
+        | Toad_win
+        | Repercussion_damage
+        | Revenge
+        | Warp_exile
+        | Offspring_token
+        | Sorin_transform
+        | Sorin_food
+        | Sorin_damage
+        | Sorin_steal
+        | Brotherhood
+        | Redirect
+        | Turn_face_up
+        | Denial_draw
+        | Schedule_locust
+        | Map_land
+        | Oath_land
+        | Yes_man_reward
+        | Yes_man_soldiers
+        | Jeska_mana
+        | Sacrifice_planeswalker
+        | Grant_menace
+        | Waker_choose_card
+        | Tap_artifact_for_blue
+        | Tap_other_for_colorless
+        | Tap_creature_for_color
+        | Give_colorless
+        | Return_land_to_hand
+        | Untap_enchanted
+        | Tap_enchanted_to_untap
+        | Withdraw_attacker
+        | Animate_fumarole
+        | Switch_power_toughness
+        | Mantle_pump
+        | Optional_equipment_draw
+        | Nahiri_soldier
+        | Nahiri_equipment
+        | Nahiri_blade
+        | Transform_heliod
+        | Transform_urabrask
+        | Great_work_damage
+        | Great_work_final
+        | Tezzeret_ultimate
+        | Vivi_add_mana
+        | Each_player_loots
+        | Bauble_peek
+        | May _
+        | Radiation _
+        | Falcon_give _
+        | Crew _
+        | Sacrifice_former_wearer _
+        | Activate_donation (_, _)
+        | Choose_loot _
+        | Soulbond_pair _
+        | Deathmark _
+        | Grasp_selected _ ) as forbidden ->
         add_error
           (sprintf
              "%s uses card-specific hardcoded Effect constructor %s"
@@ -415,7 +471,6 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
     match ma with
     | ( Vivi_power_mana
       | Forbidden_orchard
-      | Moonsnare_tap_other
       | River_of_tears
       | Spire_of_industry ) as forbidden ->
       add_error
@@ -532,7 +587,8 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       | Victory_chimes_untap
       | Urza_artifacts_tap_for_blue
       | Darksteel_mutation_aura
-      | Imprisoned_in_the_moon_aura ) as forbidden ->
+      | Imprisoned_in_the_moon_aura
+      | Boast_twice ) as forbidden ->
       add_error
         (sprintf
            "%s uses card-specific hardcoded Static_def %s"
@@ -559,6 +615,9 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
     | Equipment_grant_keywords kws ->
       check_len ~label:(label ^ ".Equipment_grant_keywords") ~max:16 kws;
       List.iter kws ~f:(check_keyword ~label:(label ^ ".Equipment_grant_keywords"))
+    | Equipment_bonus (p, t) ->
+      check_signed_pt ~label:(label ^ ".Equipment_bonus.power") p;
+      check_signed_pt ~label:(label ^ ".Equipment_bonus.toughness") t
     | Attack_tax_per_enchantment
     | No_max_hand_size
     | Max_hand_size_twenty

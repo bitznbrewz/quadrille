@@ -67,6 +67,7 @@ module Inspect : sig
   val mana_pool : t -> Seat.t -> Mana_pool.t
   val open_mana_sources : t -> Seat.t -> int
   val hand : t -> Seat.t -> Cr_object.t list
+  val visible_library_top : t -> Seat.t -> Cr_object.t option
   val library : t -> Seat.t -> Cr_object.t list
   val graveyard : t -> Seat.t -> Cr_object.t list
   val exile : t -> Seat.t -> Cr_object.t list
@@ -101,6 +102,7 @@ module Inspect : sig
   val put_in_graveyard : t -> owner:Seat.t -> Card.Oracle_card.t -> Cr_object.t
   val attach_to : t -> attachment_id:Ids.Card_instance_id.t -> target_id:Ids.Card_instance_id.t -> unit
   val add_continuous_effect : t -> Cr_layers.Continuous_effect.t -> unit
+  val grant_extra_turn : t -> Seat.t -> unit
   val add_mana : t -> Seat.t -> Mana_symbol.t -> int -> unit
   val run_sbas_and_flush_triggers : t -> unit
   val resolve_all_stack : t -> unit

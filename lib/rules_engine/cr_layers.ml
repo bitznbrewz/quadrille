@@ -152,7 +152,7 @@ let base_characteristics (obj : Cr_object.t) : Evaluated_characteristics.t =
   { name = oracle.name
   ; controller = obj.controller
   ; owner = obj.owner
-  ; types = oracle.types
+  ; types = (if (Cr_card_dsl.lookup oracle).is_planeswalker then [] else oracle.types)
   ; subtypes = obj.subtypes
   ; colors
   ; keywords = List.dedup_and_sort keywords ~compare:Cr_keyword.compare
@@ -239,7 +239,7 @@ let apply_modification (c : Evaluated_characteristics.t) (m : Modification.t)
     in
     { c with
       name = oracle.name
-    ; types = oracle.types
+    ; types = (if (Cr_card_dsl.lookup oracle).is_planeswalker then [] else oracle.types)
     ; colors
     ; keywords
     ; base_power = oracle.power

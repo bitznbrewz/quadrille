@@ -76,6 +76,8 @@ module Cr_keyword = struct
     | Reach
     | Flash
     | Indestructible
+    | Shroud
+    | Attack_haste
     | Hexproof
     | Hexproof_from_instants
     | Menace
@@ -91,6 +93,7 @@ module Cr_keyword = struct
     | Convoke
     | Retrace
     | Soulbond
+    | Changeling
   [@@deriving sexp, compare, equal, hash]
 
   let of_protocol_keyword : Card.Keyword.t -> t = function
@@ -118,6 +121,8 @@ module Cr_keyword = struct
     | Flash -> Some Flash
     | Indestructible -> Some Indestructible
     | Double_strike
+    | Attack_haste
+    | Shroud
     | Hexproof
     | Hexproof_from_instants
     | Menace
@@ -132,7 +137,8 @@ module Cr_keyword = struct
     | Delve
     | Convoke
     | Retrace
-    | Soulbond -> None
+    | Soulbond
+    | Changeling -> None
   ;;
 end
 
@@ -410,6 +416,7 @@ module Target_spec = struct
     | Target_land
     | Target_planeswalker
     | Target_artifact_or_creature
+    | Target_artifact_creature_enchantment_or_planeswalker
     | Target_artifact_or_enchantment
     | Target_opponent_artifact_or_enchantment
     | Target_creature_or_enchantment
@@ -422,7 +429,9 @@ module Target_spec = struct
     | Target_monocolored_permanent
     | Target_permanent_mv_ge_4
     | Target_permanent_owned_not_controlled
+    | Target_creature_or_planeswalker
     | Target_creature_land_or_planeswalker
+    | Target_single_target_spell_or_ability
     | Target_spell
     | Target_noncreature_spell
     | Target_enchantment_instant_or_sorcery_spell
@@ -476,6 +485,11 @@ module Evaluated_characteristics = struct
 
   let has_keyword t kw = List.mem t.keywords kw ~equal:Cr_keyword.equal
 
+  let has_creature_type t kind =
+    has_keyword t Changeling
+    || List.mem t.subtypes (Creature_type kind) ~equal:Subtype.equal
+  ;;
+
   let has_basic_land_type t blt =
     List.mem t.subtypes (Subtype.Basic blt) ~equal:Subtype.equal
   ;;
@@ -517,6 +531,7 @@ module Cr_object = struct
     ; mutable last_noncombat_damage_source :
         (Seat.t * string * Ids.Stack_item_id.t option) option
     ; mutable attached_to : Ids.Card_instance_id.t option
+    ; mutable last_lore : int
     ; mutable paired_with : Ids.Card_instance_id.t option
     ; mutable exiled_by : Ids.Card_instance_id.t option
     ; mutable exiled_playable_by : (Seat.t * int) option
@@ -529,6 +544,7 @@ module Cr_object = struct
     ; mutable copy_of : Card.Oracle_card.t option
     ; mutable triggered_this_turn : int
     ; mutable activated_this_turn : int
+    ; mutable used_abilities : string list
     ; mutable dealt_damage_this_turn : bool
     ; mutable suspected : bool
     ; mutable goaded_by : Seat.t option
@@ -538,6 +554,7 @@ module Cr_object = struct
     }
   [@@deriving sexp]
 
+  let current_face t = Option.value t.copy_of ~default:t.oracle
   let counter_count t kind = Map.find t.counters kind |> Option.value ~default:0
 
   let add_counters t kind n =
@@ -573,6 +590,7 @@ module Cr_object = struct
     t.deathtouch_damage_marked <- false;
     t.last_noncombat_damage_source <- None;
     t.attached_to <- None;
+    t.last_lore <- 0;
     t.paired_with <- None;
     t.exiled_by <- None;
     t.exiled_playable_by <- None;
@@ -582,6 +600,7 @@ module Cr_object = struct
     t.entered_this_turn <- false;
     t.triggered_this_turn <- 0;
     t.activated_this_turn <- 0;
+    t.used_abilities <- [];
     t.dealt_damage_this_turn <- false;
     t.suspected <- false;
     t.goaded_by <- None;
