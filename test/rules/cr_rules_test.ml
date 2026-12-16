@@ -42,12 +42,13 @@ let mk_card
   }
 ;;
 
-let make_test_engine ?(seed = 42) ?(decks = Sample_decks.default_pod) () =
+let make_test_engine ?(seed = 42) ?(decks = Sample_decks.default_pod) ?extra_defs () =
   Cr_engine.create
     ~game_id:(Ids.Game_id.of_int 1)
     ~seed
     ~enable_talk:false
     ~decks
+    ?extra_defs
     ()
   |> Result.ok_or_failwith
 ;;
@@ -573,8 +574,8 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
       (Cr_mana_cost.make [ W ])
       [ plains; Cr_mana.Mana_source.simple_land (id 41) ~name:"Plains 2" [ W ] ]
   in
-  (* 4. Brute-force reference oracle on 250 small random pools with lands, Sol Ring, Ancient Tomb,
-     Signets, Filter lands, Hybrid, Phyrexian, and low life *)
+  (* 4. Brute-force reference oracle on 500 small random pools with lands, Sol Ring, Ancient Tomb,
+     Signets, fixed pairs, Filter lands, Hybrid, Phyrexian, and low life *)
   let brute_force_can_pay ~sources ~(cost : Cr_mana_cost.t) ~life_available =
     let sym_to_i = function
       | Mana_symbol.Color W -> 0
@@ -684,7 +685,13 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
                           p2.(si) <- p2.(si) + amount;
                           if dfs nmask p2 (life_left - life_cost) then found := true))
                   | Produce_pair { first; second; activation_generic; _ } ->
-                    if activation_generic = 1
+                    if activation_generic = 0
+                    then (
+                      let p2 = Array.copy p in
+                      p2.(col_to_i first) <- p2.(col_to_i first) + 1;
+                      p2.(col_to_i second) <- p2.(col_to_i second) + 1;
+                      if dfs nmask p2 life_left then found := true)
+                    else if activation_generic = 1
                     then
                       for pay_s = 0 to 5 do
                         if (not !found) && p.(pay_s) > 0
@@ -723,12 +730,17 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
   let colors4 = [| Card.Color.W; U; B; R |] in
   let pick_col () = colors4.(Splittable_random.int rng ~lo:0 ~hi:3) in
   let mismatches = ref 0 in
-  for tc = 1 to 250 do
+  for tc = 1 to 500 do
     let num_srcs = Splittable_random.int rng ~lo:1 ~hi:5 in
     let srcs =
       List.init num_srcs ~f:(fun k ->
         let sid = id (1000 + (tc * 10) + k) in
         match Splittable_random.int rng ~lo:0 ~hi:6 with
+        | _ when tc > 250 && k = 0 ->
+          { Cr_mana.Mana_source.source_id = sid
+          ; name = "Boilerworks"
+          ; modes = [ Produce_pair { first = U; second = R; activation_generic = 0; tap_self = true } ]
+          }
         | 0 -> Cr_mana.Mana_source.simple_land sid ~name:"Basic" [ pick_col () ]
         | 1 ->
           let c1 = pick_col () in
@@ -818,7 +830,7 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
     lo_unpowered_signet
     lo_two_plains;
   printf
-    "Brute-force oracle (250 random pools): mismatches=%d\n"
+    "Brute-force oracle (500 random pools): mismatches=%d\n"
     !mismatches;
   printf
     "Stress (12 duals + 8 signets + 4 filters + 3 sol rings): unpayable=%b max_x=%d under_500ms=%b\n"
@@ -830,7 +842,7 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
     Uncapped: 5_signets+plains {6}=true {7}=false | 5_sol_rings {10}=true {11}=false
     CR 119.4 life: phy@2=true phy@1=false | tomb@2=true tomb@1=true
     leave_open: unpowered_signet=false two_plains=true
-    Brute-force oracle (250 random pools): mismatches=0
+    Brute-force oracle (500 random pools): mismatches=0
     Stress (12 duals + 8 signets + 4 filters + 3 sol rings): unpayable=false max_x=26 under_500ms=true
     |}]
 ;;
@@ -5242,8 +5254,8 @@ let%expect_test "CR 605.3b: Vivi Ornitier {0} activated mana ability shows up, p
 module Activation_test = struct
   module I = Cr_engine.Inspect
 
-  let setup () =
-    let t = make_test_engine ~seed:730 () in
+  let setup ?extra_defs () =
+    let t = make_test_engine ~seed:730 ?extra_defs () in
     Cr_engine.set_check_invariants t true;
     I.set_phase t ~active:Seat_0 Precombat_main;
     I.set_hold_priority t Seat_0 true;
@@ -6206,3 +6218,126 @@ module Card_mechanic_test = struct
     assert (a.cant_block_this_turn && c.cant_block_this_turn)
   ;;
 end
+
+module Cast_payment_test = struct
+  open Activation_test
+
+  let with_treasures count =
+    let spell =
+      { (Cr_card_dsl.Card_def.default ~name:"Test Treasures" ~coverage:Full) with
+        spell_effect =
+          Create_tokens { token = Cr_card_dsl.Token_spec.treasure; count; for_opponent = false }
+      }
+    in
+    let t = setup ~extra_defs:(String.Map.singleton spell.name spell) () in
+    Card_choice_test.cast t spell.name;
+    let tokens = List.filter (I.battlefield t) ~f:(fun o -> o.is_token) in
+    assert (List.length tokens = count);
+    t, tokens
+  ;;
+
+  let%test_unit "Role Reversal announces both targets before sacrificing its first target for mana" =
+    let t, tokens = with_treasures 1 in
+    let first = List.hd_exn tokens in
+    let other =
+      I.put_on_battlefield t ~owner:Seat_1 (mk_card ~types:[ Artifact ] "Other artifact")
+    in
+    let spell =
+      I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Sorcery ] ~colored:[ U; U; R ] "Role Reversal")
+    in
+    I.add_mana t Seat_0 (Color U) 2;
+    activate t ~target:(Permanent first.id) spell "Role Reversal";
+    assert (Zone.equal first.zone Battlefield && Zone.equal spell.zone Stack);
+    choose t [ "Other artifact" ];
+    assert (Zone.equal first.zone Outside_game);
+    I.resolve_all_stack t;
+    assert (Zone.equal spell.zone Graveyard && Seat.equal (eval t other).controller Seat_1)
+  ;;
+
+  let%test_unit "Untimely Malfunction can target a Treasure spent on its own cost" =
+    let t, tokens = with_treasures 2 in
+    let a = List.hd_exn tokens and b = List.last_exn tokens in
+    let spell =
+      I.put_in_hand t ~owner:Seat_0
+        (mk_card ~types:[ Instant ] ~generic:1 ~colored:[ R ] "Untimely Malfunction")
+    in
+    activate t spell "Untimely";
+    choose t [ "Destroy target artifact" ];
+    assert (Zone.equal a.zone Battlefield && Zone.equal b.zone Battlefield);
+    choose t [ sprintf "#%d)" (Ids.Card_instance_id.to_int a.id) ];
+    assert (Zone.equal a.zone Outside_game && Zone.equal b.zone Outside_game);
+    let item = List.hd_exn (I.stack_entries t) in
+    assert (Option.equal Action.Target.equal item.target (Some (Permanent a.id)));
+    I.resolve_all_stack t;
+    assert (Zone.equal spell.zone Graveyard && List.is_empty (I.stack_entries t))
+  ;;
+end
+
+let%test_unit "Emry grants one cast of this graveyard object, even for a free Bauble" =
+  let open Activation_test in
+  let t = setup () in
+  let emry = creature t "Emry, Lurker of the Loch" 1 in
+  let bauble = I.put_in_graveyard t ~owner:Seat_0 (mk_card ~types:[ Artifact ] "Mishra's Bauble") in
+  ignore (I.put_on_top_of_library t ~owner:Seat_0 (mk_card "Revealed") : Cr_object.t);
+  assert (Option.is_none (find t bauble "[GY]"));
+  activate t ~target:(Permanent bauble.id) emry "Enable casting";
+  I.resolve_all_stack t;
+  let second = I.put_in_graveyard t ~owner:Seat_0 (mk_card ~types:[ Artifact ] "Another artifact") in
+  emry.tapped <- false;
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  activate t ~target:(Permanent second.id) emry "Enable casting";
+  I.resolve_all_stack t;
+  assert (Option.is_some (find t second "[GY]"));
+  activate t bauble "[GY]";
+  I.resolve_all_stack t;
+  assert (Zone.equal bauble.zone Battlefield);
+  activate t ~target:(Player Seat_0) bauble "Sacrifice";
+  I.resolve_all_stack t;
+  choose t [ "Revealed" ];
+  assert (Zone.equal bauble.zone Graveyard && Option.is_none (find t bauble "[GY]"));
+  assert (Option.is_some (find t second "[GY]"));
+  I.set_phase t ~active:Seat_0 Cleanup;
+  ignore (Cr_engine.advance t : Engine_intf.Step_result.t);
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  assert (Option.is_none (find t second "[GY]"))
+;;
+
+let%test_unit "mandatory blocking fallback handles evasion, menace, and optional partners" =
+  let open Activation_test in
+  let check card ~helpers ~expected =
+    let t = setup () in
+    I.set_life t Seat_1 45;
+    let attacker = I.put_on_battlefield t ~owner:Seat_1 card in
+    let kharn = creature t "Khârn the Betrayer" 5 in
+    for _ = 1 to helpers do
+      ignore (put t (mk_card ~power:1 ~toughness:1 ~keywords:[ Reach ] "Ally") : Cr_object.t)
+    done;
+    I.set_hold_priority t Seat_0 false;
+    I.set_phase t ~active:Seat_1 Declare_attackers;
+    ignore (Cr_engine.advance t : Engine_intf.Step_result.t);
+    Cr_engine.apply_action t Seat_1 (Declare_attackers [ { attacker = attacker.id; defender = Seat_0 } ])
+    |> Result.ok_or_failwith;
+    let step = pass_until_phase_or_prompt t ~stop_on:(fun _ p ->
+      match p with Declare_blockers _ -> true | _ -> false)
+    in
+    match step with
+    | Needs_decision { seat = Seat_0; prompt = Declare_blockers _ as prompt; _ } ->
+      if expected > 0 then (
+        assert (Result.is_error (Cr_engine.apply_action t Seat_0 (Declare_blockers [])));
+        assert (List.is_empty (I.combat_blockers t)));
+      let fallback = Cr_engine.fallback_action t prompt in
+      assert (List.is_empty (I.combat_blockers t));
+      action t fallback;
+      let blocks = I.combat_blockers t in
+      assert (List.length blocks = expected);
+      if expected > 0 then
+        assert (List.exists blocks ~f:(fun (blocker, atk) ->
+          Ids.Card_instance_id.equal blocker kharn.id && Ids.Card_instance_id.equal atk attacker.id))
+    | _ -> failwith "Expected a declaration of blockers"
+  in
+  let menace = find_pod_card (load_playgroup_pod ()) "Elenda, Saint of Dusk" in
+  check (mk_card ~power:2 ~toughness:2 "Attacker") ~helpers:1 ~expected:1;
+  check menace ~helpers:1 ~expected:2;
+  check menace ~helpers:0 ~expected:0;
+  check (mk_card ~keywords:[ Flying ] ~power:2 ~toughness:2 "Flyer") ~helpers:1 ~expected:0
+;;

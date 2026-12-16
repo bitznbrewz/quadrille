@@ -290,6 +290,7 @@ module Land_etb_condition = struct
     | Untapped_if_two_or_more_other_lands
     | Untapped_if_two_or_fewer_other_lands
     | Untapped_if_controls_basic_type of Basic_land_type.t list
+    | Untapped_if_reveal of Basic_land_type.t list
     | Untapped_if_two_or_more_basic_lands
     | Untapped_if_three_or_more_other_islands
   [@@deriving sexp, compare, equal]
@@ -305,6 +306,7 @@ module Mana_ability_spec = struct
     | Pain of Card.Color.t list
     | Horizon of Card.Color.t list
     | Signet of Card.Color.t * Card.Color.t
+    | Fixed_pair of Card.Color.t * Card.Color.t
     | Filter of Card.Color.t * Card.Color.t
     | Command_tower
     | Exotic_orchard
@@ -377,6 +379,8 @@ module Effect = struct
     | Drain_each_opponent of int
     | Drain_affected_player of int
     | Deal_damage_to_target of int
+    | Deal_damage_to_affected_player of int
+    | Prevent_opponents_life_gain
     | Deal_damage_each_opponent of int
     | Deal_damage_each_opp_and_creatures of int
     | Deal_damage_each_opp_creature of int
@@ -387,6 +391,8 @@ module Effect = struct
     | Destroy_target_and_give_token of Token_spec.t
     | Exile_target_and_give_token of Token_spec.t
     | Bounce_target
+    | Bounce_attackers
+    | Mana_geyser
     | Waker_choose_card
     | Tuck_target_to_library
     | Board_wipe_creatures of
@@ -432,6 +438,7 @@ module Effect = struct
     | Give_colorless
     | Crew of int
     | Return_land_to_hand
+    | Return_controlled_land
     | Untap_enchanted
     | Tap_enchanted_to_untap
     | Withdraw_attacker
@@ -501,6 +508,8 @@ module Effect = struct
     | Dawns_truce
     | Toxic_deluge
     | Debt_to_the_deathless
+    | Exsanguinate
+    | Fevered_visions_end_step
     | Batwing_brume
     | Chaos_warp
     | Gifts_ungiven
@@ -613,7 +622,9 @@ module Trigger_event = struct
     | On_you_cast_instant_or_sorcery
     | On_you_cast_artifact
     | On_you_cast_black_spell
+    | On_you_cast_red_spell
     | On_any_player_casts_spell
+    | On_cast_without_spending_mana
     | On_any_player_casts_second_spell
     | On_opp_casts_spell
     | On_opp_casts_noncreature
@@ -663,7 +674,9 @@ module Trigger_condition = struct
   type t =
     | Always
     | Opp_lost_at_least_2_life_this_turn
+    | Controller_gained_three_life
     | Self_has_at_least_counters of Counter_kind.t * int
+    | Self_has_fewer_than_counters of Counter_kind.t * int
   [@@deriving sexp, compare, equal]
 end
 
@@ -1056,9 +1069,17 @@ let mantle_pump =
   act ~label:"{3}, Untap: +2/+2" ~cost:{ Activation_cost.empty with mana = mc ~generic:3 [] } Mantle_pump
 ;;
 
+let ping =
+  act
+    ~label:"Deal 1 damage"
+    ~cost:{ Activation_cost.empty with tap_self = true }
+    ~target:Any_target
+    (Deal_damage_to_target 1)
+;;
+
 let all_card_defs : Card_def.t list =
   let open Card.Color in
-  [ (* ==================== 72 LANDS + FOREST ==================== *)
+  [ (* ==================== LANDS ==================== *)
     basic_land "Plains" Plains
   ; basic_land "Island" Island
   ; basic_land "Swamp" Swamp
@@ -1132,6 +1153,7 @@ let all_card_defs : Card_def.t list =
   ; slow_land "Sundown Pass" R W
   ; fast_land "Concealed Courtyard" W B
   ; fast_land "Spirebluff Canal" U R
+  ; fast_land "Darkslick Shores" U B
   ; check_land "Clifftop Retreat" Mountain Plains
   ; check_land "Drowned Catacomb" Island Swamp
   ; check_land "Glacial Fortress" Plains Island
@@ -1147,6 +1169,28 @@ let all_card_defs : Card_def.t list =
   ; filter_land "Mystic Gate" W U
   ; filter_land "Rugged Prairie" R W
   ; filter_land "Sunken Ruins" U B
+  ; base_def
+      ~coverage:Full
+      "Frostboil Snarl"
+      ~land_etb:(Untapped_if_reveal [ Island; Mountain ])
+      ~mana_abilities:[ Simple_colors [ U; R ] ]
+  ; base_def
+      ~coverage:Full
+      "Izzet Boilerworks"
+      ~land_etb:Always_tapped
+      ~mana_abilities:[ Fixed_pair (U, R) ]
+      ~triggers:[ trig ~label:"Izzet Boilerworks" On_etb_self Return_controlled_land ]
+  ; signet_land "Ferrous Lake" U R
+  ; base_def
+      ~coverage:Full
+      "Desolate Lighthouse"
+      ~mana_abilities:[ Colorless { amount = 1; self_damage = 0 } ]
+      ~activated:
+        [ act
+            ~label:"Draw, then discard"
+            ~cost:{ Activation_cost.empty with mana = mc ~generic:1 [ U; R ]; tap_self = true }
+            (Loot { draw = 1; discard = 1 })
+        ]
   ; signet_land "Darkwater Catacombs" U B
   ; signet_land "Desolate Mire" W B
   ; horizon_land "Fiery Islet" U R
@@ -1343,7 +1387,7 @@ let all_card_defs : Card_def.t list =
             (Draw 1)
         ]
 
-  (* ==================== 48 ARTIFACTS ==================== *)
+  (* ==================== ARTIFACTS ==================== *)
   ; base_def ~coverage:Full "Sol Ring" ~mana_abilities:[ Colorless { amount = 2; self_damage = 0 } ]
   ; base_def ~coverage:Full "Arcane Signet" ~mana_abilities:[ Command_tower ]
   ; base_def ~coverage:Full "Fellwar Stone" ~mana_abilities:[ Exotic_orchard ]
@@ -1735,7 +1779,23 @@ let all_card_defs : Card_def.t list =
       "Wedding Ring"
       ~triggers:[ trig ~label:"Wedding Ring copy" ~target:Opponent_player On_etb_self Wedding_ring_etb ]
 
-  (* ==================== 29 ENCHANTMENTS + CR STAPLES ==================== *)
+  (* ==================== ENCHANTMENTS + CR STAPLES ==================== *)
+  ; base_def
+      ~coverage:Full
+      "Roiling Vortex"
+      ~triggers:
+        [ trig ~label:"Roiling Vortex upkeep" On_each_upkeep (Deal_damage_to_affected_player 1)
+        ; trig ~label:"Roiling Vortex free spell" On_cast_without_spending_mana
+            (Deal_damage_to_affected_player 5)
+        ]
+      ~activated:
+        [ act ~label:"Opponents can't gain life this turn"
+            ~cost:{ Activation_cost.empty with mana = mc [ R ] }
+            Prevent_opponents_life_gain ]
+  ; base_def
+      ~coverage:Full
+      "Fevered Visions"
+      ~triggers:[ trig ~label:"Fevered Visions" On_each_end_step Fevered_visions_end_step ]
   ; base_def
       ~coverage:Full
       "Authority of the Consuls"
@@ -1933,7 +1993,62 @@ let all_card_defs : Card_def.t list =
   ; base_def ~coverage:Full "Rest in Peace" ~statics:[ Rest_in_peace_exile_gy ]
   ; base_def ~coverage:Full "Boomerang" ~spell_target:Target_permanent ~spell_effect:Bounce_target
 
-  (* ==================== 76 CREATURES ==================== *)
+  (* ==================== CREATURES ==================== *)
+  ; base_def
+      ~coverage:Full
+      "Runaway Steam-Kin"
+      ~triggers:
+        [ trig ~label:"Runaway Steam-Kin" ~condition:(Self_has_fewer_than_counters (Plus_one, 3))
+            On_you_cast_red_spell (Add_counters_self (Plus_one, 1)) ]
+      ~activated:
+        [ act ~label:"Remove three +1/+1 counters to add {R}{R}{R}"
+            ~cost:{ Activation_cost.empty with remove_counters = Some (Plus_one, 3) }
+            (Add_mana (Color R, 3)) ]
+  ; base_def ~coverage:Full "Prodigal Pyromancer" ~activated:[ ping ]
+  ; base_def
+      ~coverage:Full
+      "Third Path Iconoclast"
+      ~triggers:
+        [ trig ~label:"Third Path Iconoclast" On_you_cast_noncreature
+            (Create_tokens
+               { token = { Token_spec.servo_1_1 with name = "Soldier"
+                         ; subtypes = [ Artifact_creature_type "Soldier" ] }
+               ; count = 1
+               ; for_opponent = false
+               })
+        ]
+  ; base_def
+      ~coverage:Full
+      "Thought Monitor"
+      ~extra_keywords:[ Flying; Affinity_for_artifacts ]
+      ~triggers:[ trig ~label:"Thought Monitor" On_etb_self (Draw 2) ]
+  ; base_def
+      ~coverage:Full
+      "The Gaffer"
+      ~triggers:
+        [ trig
+            ~label:"The Gaffer"
+            ~condition:Controller_gained_three_life
+            On_each_end_step
+            (Draw 1)
+        ]
+  ; base_def
+      ~coverage:Full
+      "Indulging Patrician"
+      ~extra_keywords:[ Flying; Lifelink ]
+      ~triggers:
+        [ trig
+            ~label:"Indulging Patrician"
+            ~condition:Controller_gained_three_life
+            On_your_end_step
+            (Each_opp_loses_life 3)
+        ]
+  ; base_def
+      ~coverage:Full
+      "Gelectrode"
+      ~triggers:
+        [ trig ~label:"Untap Gelectrode" On_you_cast_instant_or_sorcery (May Untap_self) ]
+      ~activated:[ ping ]
   ; base_def
       ~coverage:Full
       "Ancient Stone Idol"
@@ -2093,13 +2208,7 @@ let all_card_defs : Card_def.t list =
       "Goblin Sharpshooter"
       ~statics:[ Doesnt_untap_in_untap_step ]
       ~triggers:[ trig ~label:"Goblin Sharpshooter untap" On_dies_any_creature Untap_self ]
-      ~activated:
-        [ act
-            ~label:"Deal 1 damage"
-            ~cost:{ Activation_cost.empty with tap_self = true }
-            ~target:Any_target
-            (Deal_damage_to_target 1)
-        ]
+      ~activated:[ ping ]
   ; base_def
       ~coverage:Full
       "Golbez, Crystal Collector"
@@ -2600,7 +2709,14 @@ let all_card_defs : Card_def.t list =
             (Activate_donation (`Zedruu, None))
         ]
 
-  (* ==================== 42 INSTANTS ==================== *)
+  (* ==================== INSTANTS ==================== *)
+  ; base_def ~coverage:Full "Aetherize" ~spell_effect:Bounce_attackers
+  ; base_def
+      ~coverage:Full
+      "Spell Pierce"
+      ~spell_target:Target_noncreature_spell
+      ~spell_effect:
+        (Counter_target_spell { unless_pay = Some 2; give_tokens = None; arcane_denial = false })
   ; base_def
       ~coverage:Full
       "An Offer You Can't Refuse"
@@ -2858,7 +2974,14 @@ let all_card_defs : Card_def.t list =
       ~spell_target:Target_creature_or_enchantment
       ~spell_effect:(Sequence [ Destroy_target { cant_regenerate = false }; Lose_life 2 ])
 
-  (* ==================== 34 SORCERIES ==================== *)
+  (* ==================== SORCERIES ==================== *)
+  ; base_def ~coverage:Full "Mana Geyser" ~spell_effect:Mana_geyser
+  ; base_def
+      ~coverage:Full
+      "Exsanguinate"
+      ~mana_cost_override:(mc ~x_count:1 [ B; B ])
+      ~spell_effect:Exsanguinate
+  ; base_def ~coverage:Full "Blazing Volley" ~spell_effect:(Deal_damage_each_opp_creature 1)
   ; base_def ~coverage:Full "Approach of the Second Sun" ~spell_effect:Approach_of_the_second_sun
   ; base_def
       ~coverage:Full

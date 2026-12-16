@@ -189,11 +189,9 @@ let solve_spell_payment ?delve_options t seat (obj : Cr_object.t) ~cost ~extra_l
 
 let enumerate_targets_for_spec = Cr_engine_eval.enumerate_targets_for_spec
 
-let legal_modes t ~caster ~is_instant ?exclude_spell modes =
+let legal_modes t ~caster ~is_instant modes =
   List.filter modes ~f:(fun (_, spec, _) ->
-    List.exists (enumerate_targets_for_spec t ~caster ~is_instant spec) ~f:(function
-      | Some (Stack_item id) -> not (Option.exists exclude_spell ~f:(Ids.Stack_item_id.equal id))
-      | _ -> true))
+    not (List.is_empty (enumerate_targets_for_spec t ~caster ~is_instant spec)))
 ;;
 
 type top_permissions =
@@ -644,7 +642,7 @@ let legal_priority_choices_with_internal t seat
         ~from_zone:Graveyard
         ~pay_with_citadel_life:false
         id
-    else if Option.equal Ids.Card_instance_id.equal p.emry_castable_artifact (Some id)
+    else if Set.mem p.emry_castable_artifacts id
     then consider_spell ~from_zone:Graveyard ~pay_with_citadel_life:false id);
   let metalcraft =
     lazy (has_active_perm_named t ~controller:seat "Puresteel Paladin"

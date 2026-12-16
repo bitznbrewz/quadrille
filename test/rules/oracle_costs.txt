@@ -1,6 +1,7 @@
 Adarkar Wastes|-|-|(Pain (W U))
 Aether Spellbomb|{1}|{U},{1}|-
 Aetherflux Reservoir|{4}|{0}|-
+Aetherize|{3}{U}|-|-
 An Offer You Can't Refuse|{U}|-|-
 Ancient Stone Idol|{10}|-|-
 Ancient Tomb|-|-|(Colorless (amount 2) (self_damage 2))
@@ -20,6 +21,7 @@ Bazaar Trader|{1}{R}|{0}|-
 Birgi, God of Storytelling|{2}{R}|-|-
 Bitter Triumph|{1}{B}|-|-
 Black Market Connections|{2}{B}|-|-
+Blazing Volley|{R}|-|-
 Bleachbone Verge|-|-|(Verge (always B) (conditional W) (requires (Plains Swamp)))
 Blind Obedience|{1}{W}|-|-
 Blood Moon|{2}{R}|-|-
@@ -52,6 +54,7 @@ Cryogen Relic|{1}{U}|{1}{U}|-
 Curiosity|{U}|-|-
 Cyclonic Rift|{1}{U}|-|-
 Damn|{B}{B}|-|-
+Darkslick Shores|-|-|(Simple_colors (U B))
 Darksteel Citadel|-|-|(Colorless (amount 1) (self_damage 0))
 Darksteel Mutation|{1}{W}|-|-
 Darkwater Catacombs|-|-|(Signet U B)
@@ -61,6 +64,7 @@ Debt to the Deathless|{X}{W}{W}{B}{B}|-|-
 Decanter of Endless Water|{3}|-|Any_color
 Descent into Avernus|{2}{R}|-|-
 Deserted Beach|-|-|(Simple_colors (W U))
+Desolate Lighthouse|-|{1}{U}{R}|(Colorless (amount 1) (self_damage 0))
 Desolate Mire|-|-|(Signet W B)
 Despark|{W}{B}|-|-
 Desynchronization|{2}{U}{U}|-|-
@@ -81,12 +85,15 @@ Exemplar of Light|{2}{W}{W}|-|-
 Exotic Orchard|-|-|Exotic_orchard
 Expressive Iteration|{U}{R}|-|-
 Exquisite Blood|{4}{B}|-|-
+Exsanguinate|{X}{B}{B}|-|-
 Faerie Mastermind|{1}{U}|{3}{U}|-
 Faithless Looting|{R}|-|-
 Farewell|{4}{W}{W}|-|-
 Fell the Profane|{2}{B}{B}|-|-
 Fellwar Stone|{2}|-|Exotic_orchard
+Ferrous Lake|-|-|(Signet U R)
 Fetid Heath|-|-|(Filter W B)
+Fevered Visions|{1}{U}{R}|-|-
 Fierce Guardianship|{2}{U}|-|-
 Fiery Islet|-|{1}|(Horizon (U R))
 Firebrand Archer|{1}{R}|-|-
@@ -98,8 +105,10 @@ Forbidden Orchard|-|-|Forbidden_orchard
 Forest|-|-|(Simple_colors (G))
 Forked Bolt|{R}|-|-
 Frantic Search|{2}{U}|-|-
+Frostboil Snarl|-|-|(Simple_colors (U R))
 Fumigate|{3}{W}{W}|-|-
 Geier Reach Sanitarium|-|{2}|(Colorless (amount 1) (self_damage 0))
+Gelectrode|{1}{U}{R}|{0}|-
 Generous Gift|{2}{W}|-|-
 Ghost Town|-|{0}|(Colorless (amount 1) (self_damage 0))
 Ghostly Prison|{2}{W}|-|-
@@ -128,11 +137,13 @@ Humility|{2}{W}{W}|-|-
 Ichor Wellspring|{2}|-|-
 Imotekh the Stormlord|{2}{B}{B}|-|-
 Imprisoned in the Moon|{2}{U}|-|-
+Indulging Patrician|{1}{W}{B}|-|-
 Infernal Grasp|{1}{B}|-|-
 Inspiring Statuary|{3}|-|-
 Instill Energy|{G}|{0}|-
 Island|-|-|(Simple_colors (U))
 Isolated Chapel|-|-|(Simple_colors (W B))
+Izzet Boilerworks|-|-|(Fixed_pair U R)
 Izzet Signet|{2}|-|(Signet U R)
 Jeska's Will|{2}{R}|-|-
 K'rrik, Son of Yawgmoth|{4}{B/P}{B/P}{B/P}|-|-
@@ -152,6 +163,7 @@ Loran of the Third Path|{2}{W}|{0}|-
 Lotho, Corrupt Shirriff|{W}{B}|-|-
 Lunar Convocation|{W}{B}|{1}{B}|-
 Magus of the Moon|{2}{R}|-|-
+Mana Geyser|{3}{R}{R}|-|-
 Master of Etherium|{2}{U}|-|-
 Metallic Rebuke|{2}{U}|-|-
 Metalwork Colossus|{11}|{0}|-
@@ -188,6 +200,7 @@ Polluted Bonds|{3}{B}{B}|-|-
 Ponder|{U}|-|-
 Pongify|{U}|-|-
 Preordain|{U}|-|-
+Prodigal Pyromancer|{2}{R}|{0}|-
 Promise of Loyalty|{4}{W}|-|-
 Propaganda|{2}{U}|-|-
 Prosperity|{X}{U}|-|-
@@ -209,8 +222,10 @@ Revival|{W/B}{W/B}|-|-
 River of Tears|-|-|River_of_tears
 Riverglide Pathway|-|-|(Simple_colors (U))
 Riverpyre Verge|-|-|(Verge (always R) (conditional U) (requires (Island Mountain)))
+Roiling Vortex|{1}{R}|{R}|-
 Role Reversal|{U}{U}{R}|-|-
 Rugged Prairie|-|-|(Filter R W)
+Runaway Steam-Kin|{1}{R}|{0}|-
 Sacred Foundry|-|-|(Simple_colors (R W))
 Sai, Master Thopterist|{2}{U}|{1}{U}|-
 Sanguine Bond|{3}{B}{B}|-|-
@@ -238,6 +253,7 @@ Sorin of House Markov|{1}{B}|-|-
 Soul Warden|{W}|-|-
 Soul-Guide Lantern|{1}|{0},{1}|-
 Spectator Seating|-|-|(Simple_colors (R W))
+Spell Pierce|{U}|-|-
 Sphere of Safety|{4}{W}|-|-
 Spire of Industry|-|-|Spire_of_industry
 Spirebluff Canal|-|-|(Simple_colors (U R))
@@ -271,12 +287,15 @@ Teferi's Protection|{2}{W}|-|-
 Temple Bell|{3}|{0}|-
 Tezzeret, Master of the Bridge|{4}{U}{B}|{0},{0},{0}|-
 The Council of Four|{3}{W}{U}|-|-
+The Gaffer|{2}{W}|-|-
 The Locust God|{4}{U}{R}|{2}{U}{R}|-
 The Reality Chip|{1}{U}|{2}{U}|-
 The Wind Crystal|{2}{W}{W}|{4}{W}{W}|-
 Their Name Is Death|{3}{B}{B}{B}|-|-
 Thermo-Alchemist|{1}{R}|{0}|-
+Third Path Iconoclast|{U}{R}|-|-
 Thirst for Knowledge|{2}{U}|-|-
+Thought Monitor|{6}{U}|-|-
 Thought Vessel|{2}|-|(Colorless (amount 1) (self_damage 0))
 Thundering Falls|-|-|(Simple_colors (U R))
 Torrential Gearhulk|{4}{U}{U}|-|-

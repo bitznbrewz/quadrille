@@ -195,7 +195,7 @@ let eval_cache_key_now t : eval_cache_key =
       | Some o ->
         Some
           { id
-          ; controller = o.controller
+          ; controller = Cr_object.base_controller o
           ; owner = o.owner
           ; timestamp = o.timestamp
           ; tapped = o.tapped
@@ -373,7 +373,7 @@ let opponent_land_colors t seat =
         let def = lookup_def t (Cr_object.current_face obj) in
         List.iter def.mana_abilities ~f:(function
           | Simple_colors cs | Pain cs | Horizon cs -> cols := cs @ !cols
-          | Signet (c1, c2) | Filter (c1, c2) -> cols := c1 :: c2 :: !cols
+          | Fixed_pair (c1, c2) | Signet (c1, c2) | Filter (c1, c2) -> cols := c1 :: c2 :: !cols
           | Verge { always; conditional; _ } -> cols := always :: conditional :: !cols
           | Tainted { colors; _ } -> cols := colors @ !cols
           | River_of_tears -> cols := Card.Color.U :: Card.Color.B :: !cols
@@ -385,6 +385,20 @@ let opponent_land_colors t seat =
           | _ -> ()))
     | _ -> ());
   List.dedup_and_sort !cols ~compare:Card.Color.compare
+;;
+
+(* Derive automatic payment from the same ability as explicit activation.
+   Only untargeted, repeatable, counter-only mana abilities qualify. *)
+let counter_mana_ability (def : Dsl.Card_def.t) =
+  List.find_map def.activated ~f:(fun ab ->
+    match ab.eff, ab.cost.remove_counters, ab.timing, ab.target, ab.from_zone with
+    | Add_mana (symbol, amount), Some ((kind, count) as counters), Instant_speed, No_target, Battlefield
+      when not ab.once_per_turn && not (Counter_kind.equal kind Loyalty)
+           && count > 0 && amount > 0
+           && Dsl.Activation_cost.equal ab.cost
+                { Dsl.Activation_cost.empty with remove_counters = Some counters } ->
+      Some (kind, count, symbol, amount)
+    | _ -> None)
 ;;
 
 let untapped_mana_sources
@@ -488,6 +502,11 @@ let untapped_mana_sources
       if not ev.abilities_removed
       then (
         let def = lookup_def t (Cr_object.current_face obj) in
+        Option.iter (counter_mana_ability def) ~f:(fun (kind, count, symbol, amount) ->
+          if Cr_object.counter_count obj kind >= count then
+            modes := Produce_choice
+              { options = [ symbol ]; amount; life_cost = 0; self_damage = 0
+              ; sacrifice_self = false; tap_self = false } :: !modes);
         List.iter def.mana_abilities ~f:(fun spec ->
           match spec with
           | Vivi_power_mana ->
@@ -559,10 +578,10 @@ let untapped_mana_sources
                  ; tap_self = true
                  }
                :: !modes
-          | Signet (c1, c2) ->
+          | (Fixed_pair (first, second) | Signet (first, second)) as pair ->
+            let activation_generic = match pair with Signet _ -> 1 | _ -> 0 in
             modes
-            := Produce_pair
-                 { first = c1; second = c2; activation_generic = 1; tap_self = true }
+            := Produce_pair { first; second; activation_generic; tap_self = true }
                :: !modes
           | Filter (c1, c2) ->
             modes
@@ -939,6 +958,9 @@ let enumerate_targets_for_spec
       (not (Seat.equal ev.controller caster))
       && not (Evaluated_characteristics.is_land ev))
   | Target_own_permanent -> bf_targets (fun _ ev -> Seat.equal ev.controller caster)
+  | Target_own_nonland_permanent ->
+    bf_targets (fun _ ev ->
+      Seat.equal ev.controller caster && not (Evaluated_characteristics.is_land ev))
   | Target_other_own_permanent -> bf_targets (fun _ ev -> Seat.equal ev.controller caster)
   | Target_own_artifact_creature_or_land ->
     bf_targets (fun obj ev ->
@@ -963,7 +985,7 @@ let enumerate_targets_for_spec
     List.filter_map t.stack ~f:(fun item ->
       let single =
         match item.kind with
-        | Spell sp -> List.is_empty sp.selected
+        | Spell sp -> List.is_empty (additional_targets sp.choice)
         | Triggered { eff = Deathmark (Some _) | Falcon_give (_ :: _); _ } -> false
         | _ -> true
       in

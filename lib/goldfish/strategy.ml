@@ -172,7 +172,7 @@ let pick_best_land ?(prefer_mask = 0) state =
     let base_pool = Game_state.potential_mana_pool state pid in
     let base_has_play = has_playable_spell_with_pool state pid base_pool in
     let score_land (c : Card.t) =
-      let untapped = not (Card.enters_tapped c) in
+      let untapped = not (Game_state.enters_tapped state pid c) in
       let covers_missing =
         if missing_mask = 0 then 0 else count_land_color_hits ~mask:missing_mask c
       in
@@ -197,7 +197,10 @@ let pick_best_land ?(prefer_mask = 0) state =
         else if not base_has_play then 18
         else 0
       in
-      tapped_score + (covers_missing * 8) + (covers_pref * 5) + (mana_amt * 4)
+      if Card.returns_land_on_entry c
+         && List.is_empty (Game_state.player_lands state pid)
+      then -1
+      else tapped_score + (covers_missing * 8) + (covers_pref * 5) + (mana_amt * 4)
     in
     let rec scan idx best_idx best_score = function
       | [] -> if best_idx < 0 then None else Some best_idx

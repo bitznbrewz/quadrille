@@ -63,6 +63,7 @@ module Land_etb_condition : sig
     | Untapped_if_two_or_more_other_lands
     | Untapped_if_two_or_fewer_other_lands
     | Untapped_if_controls_basic_type of Basic_land_type.t list
+    | Untapped_if_reveal of Basic_land_type.t list
     | Untapped_if_two_or_more_basic_lands
     | Untapped_if_three_or_more_other_islands
   [@@deriving sexp, compare, equal]
@@ -78,6 +79,7 @@ module Mana_ability_spec : sig
     | Pain of Card.Color.t list
     | Horizon of Card.Color.t list
     | Signet of Card.Color.t * Card.Color.t
+    | Fixed_pair of Card.Color.t * Card.Color.t
     | Filter of Card.Color.t * Card.Color.t
     | Command_tower
     | Exotic_orchard
@@ -150,6 +152,8 @@ module Effect : sig
     | Drain_each_opponent of int
     | Drain_affected_player of int
     | Deal_damage_to_target of int
+    | Deal_damage_to_affected_player of int
+    | Prevent_opponents_life_gain
     | Deal_damage_each_opponent of int
     | Deal_damage_each_opp_and_creatures of int
     | Deal_damage_each_opp_creature of int
@@ -160,6 +164,8 @@ module Effect : sig
     | Destroy_target_and_give_token of Token_spec.t (** Generous Gift / Pongify *)
     | Exile_target_and_give_token of Token_spec.t (** Resculpt *)
     | Bounce_target
+    | Bounce_attackers
+    | Mana_geyser
     | Waker_choose_card
     | Tuck_target_to_library
     | Board_wipe_creatures of
@@ -202,6 +208,7 @@ module Effect : sig
     | Give_colorless
     | Crew of int
     | Return_land_to_hand
+    | Return_controlled_land
     | Untap_enchanted
     | Tap_enchanted_to_untap
     | Withdraw_attacker
@@ -268,6 +275,8 @@ module Effect : sig
     | Dawns_truce
     | Toxic_deluge
     | Debt_to_the_deathless
+    | Exsanguinate
+    | Fevered_visions_end_step
     | Batwing_brume
     | Chaos_warp
     | Gifts_ungiven
@@ -377,7 +386,9 @@ module Trigger_event : sig
     | On_you_cast_instant_or_sorcery
     | On_you_cast_artifact
     | On_you_cast_black_spell
+    | On_you_cast_red_spell
     | On_any_player_casts_spell
+    | On_cast_without_spending_mana
     | On_any_player_casts_second_spell
     | On_opp_casts_spell
     | On_opp_casts_noncreature
@@ -427,7 +438,9 @@ module Trigger_condition : sig
   type t =
     | Always
     | Opp_lost_at_least_2_life_this_turn
+    | Controller_gained_three_life
     | Self_has_at_least_counters of Counter_kind.t * int
+    | Self_has_fewer_than_counters of Counter_kind.t * int
   [@@deriving sexp, compare, equal]
 end
 

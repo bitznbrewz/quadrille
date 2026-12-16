@@ -100,6 +100,10 @@ end
     [Subtype.equal] for non-creature subtypes. *)
 val subtype_matches : Subtype.t -> Subtype.t -> bool
 
+(** Resolve surviving control grants without making a phased-out object
+    visible to other effects, targeting, or triggers. *)
+val phased_controller : Cr_object.t -> active_effects:Continuous_effect.t list -> Seat.t
+
 (** Evaluates all battlefield objects through Layers 1–7 in strict CR 613 order,
     respecting timestamps and CR 613.8 dependencies. *)
 val evaluate_battlefield

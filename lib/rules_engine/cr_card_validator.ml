@@ -80,6 +80,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
     | Untapped_if_two_or_more_other_lands
     | Untapped_if_two_or_fewer_other_lands
     | Untapped_if_controls_basic_type _
+    | Untapped_if_reveal _
     | Untapped_if_two_or_more_basic_lands
     | Untapped_if_three_or_more_other_islands -> ()
   in
@@ -114,6 +115,9 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       | Tuck_target_to_library
       | Board_wipe_creatures _
       | Board_exile_by_type _
+      | Return_controlled_land
+      | Bounce_attackers
+      | Mana_geyser
       | Board_bounce_nonland _
       | Each_opp_mills_hand_size
       | Untap_self
@@ -166,6 +170,8 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       | Drain_each_opponent n -> check_nonneg ~label:(label ^ ".Drain_each_opponent") n
       | Drain_affected_player n ->
         check_nonneg ~label:(label ^ ".Drain_affected_player") n
+      | Deal_damage_to_affected_player n ->
+        check_nonneg ~label:(label ^ ".Deal_damage_to_affected_player") n
       | Deal_damage_to_target n ->
         check_nonneg ~label:(label ^ ".Deal_damage_to_target") n
       | Deal_damage_each_opponent n ->
@@ -321,6 +327,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
         | Zedruu_upkeep
         | Wound_reflection_end_step
         | Lunar_convocation_end_step
+        | Prevent_opponents_life_gain
         | Witch_of_the_moors_end_step
         | Haliya_end_step
         | Bolas_citadel_drain
@@ -333,6 +340,8 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
         | Teferis_protection
         | Clever_concealment
         | Dawns_truce
+        | Exsanguinate
+        | Fevered_visions_end_step
         | Debt_to_the_deathless
         | Batwing_brume
         | Promise_of_loyalty
@@ -488,6 +497,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
     | Simple_colors _
     | Pain _
     | Horizon _
+    | Fixed_pair _
     | Signet _
     | Filter _
     | Command_tower
@@ -508,8 +518,8 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
             label)
      | _ -> ());
     (match tr.condition with
-     | Always | Opp_lost_at_least_2_life_this_turn -> ()
-     | Self_has_at_least_counters (_, n) ->
+     | Always | Controller_gained_three_life | Opp_lost_at_least_2_life_this_turn -> ()
+     | Self_has_at_least_counters (_, n) | Self_has_fewer_than_counters (_, n) ->
        check_nonneg ~label:(label ^ ".condition.count") n);
     (match tr.optional_payment with
      | None | Some (Controller_may_pay_hybrid_to_resolve _) -> ()

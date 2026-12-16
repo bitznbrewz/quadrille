@@ -132,6 +132,9 @@ let sim_command =
          ~doc:"INT max table turn cycles before draw (default: 25)"
      and no_talk =
        flag "-no-talk" no_arg ~doc:" disable turn-structured table talk windows"
+     and verify_replays =
+       flag "-verify-replays" no_arg
+         ~doc:" verify every game offline with invariants and fail on a missing or divergent replay"
      and no_rotate =
        flag "-no-rotate" no_arg ~doc:" disable seat-order rotation across batch games"
      and pod_file =
@@ -254,6 +257,7 @@ let sim_command =
          match%bind
            Match_runner.run_batch_with_engine
              ~engine
+             ~verify_replays
              ~num_games
              ~base_seed:seed
              ~max_concurrency:concurrency
@@ -271,6 +275,11 @@ let sim_command =
            exit 1
          | Ok (summary, matches) ->
            printf "%s\n%!" (Match_runner.Batch_summary.to_pretty_string summary);
+           Option.iter (Match_runner.Match_result.loop_diagnostic matches) ~f:(printf "%s\n%!");
+           Option.iter (Match_runner.Match_result.no_survivors_diagnostic matches)
+             ~f:(printf "%s\n%!");
+           if verify_replays
+           then printf "Verified %d deterministic replays with invariants.\n%!" summary.games_played;
            Option.iter telemetry ~f:(fun tel ->
              printf "%s\n\n%!" (Openai_agent.Telemetry.summary_string tel));
            (match matches with

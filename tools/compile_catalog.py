@@ -240,8 +240,62 @@ def ability_to_sexp(ab: dict[str, Any]) -> str | None:
         return f"(Landfall_draw {max(1, safe_int(ab.get('amount'), 1))})"
     if kind == "enters_tapped":
         return "Enters_tapped"
+    if kind == "enters_tapped_after":
+        return f"(Enters_tapped_after {safe_int(ab.get('count'), 2)})"
+    if kind == "enters_tapped_unless_reveal":
+        types = ab.get("types")
+        if not isinstance(types, list) or not types or not all(isinstance(t, str) for t in types):
+            return None
+        return f"(Enters_tapped_unless_reveal ({' '.join(map(sexp_atom, types))}))"
+    if kind == "return_land_on_entry":
+        return "Return_land_on_entry"
     if kind == "haste":
         return "Haste"
+    return None
+
+
+def dual_land_abilities(name: str, oracle: str) -> list[dict[str, Any]] | None:
+    """Recognize complete fast, reveal, and bounce land templates.
+
+    Older printings use the card name, "enters the battlefield", and
+    "to your mana pool". Ignore reminder text but retain any extra rules.
+    """
+    text = " ".join(re.sub(r"\([^()]*\)", " ", oracle).split())
+    name = name.split("//")[0].strip()
+    subject = r"[Tt]his land"
+    if name:
+        subject = rf"(?:{subject}|{re.escape(name)})"
+    enters = rf"{subject} enters(?: the battlefield)?"
+    mana = r"\{T\}: Add \{([WUBRG])\} or \{([WUBRG])\}(?: to your mana pool)?\."
+    land_type = r"(Plains|Island|Swamp|Mountain|Forest)"
+    fast = re.fullmatch(
+        rf"{enters} tapped unless you control two or fewer other lands\. {mana}", text
+    )
+    if fast:
+        return [
+            {"kind": "enters_tapped_after", "count": 2},
+            {"kind": "mana_producer", "produces": "/".join(fast.groups()), "amount": 1},
+        ]
+    reveal = re.fullmatch(
+        rf"As {enters}, you may reveal an? {land_type} or {land_type} card from your hand\. "
+        rf"If you don['’]t, {enters} tapped\. {mana}", text
+    )
+    if reveal:
+        return [
+            {"kind": "enters_tapped_unless_reveal", "types": list(reveal.groups()[:2])},
+            {"kind": "mana_producer", "produces": "/".join(reveal.groups()[2:]), "amount": 1},
+        ]
+    bounce = re.fullmatch(
+        rf"{enters} tapped\. When {enters}, return a land you control to its owner['’]s hand\. "
+        r"\{T\}: Add \{([WUBRG])\}\{([WUBRG])\}(?: to your mana pool)?\.", text
+    )
+    if bounce and bounce[1] != bounce[2]:
+        return [
+            {"kind": "enters_tapped"},
+            {"kind": "return_land_on_entry"},
+            {"kind": "mana_producer", "produces": bounce[1], "amount": 1},
+            {"kind": "mana_producer", "produces": bounce[2], "amount": 1},
+        ]
     return None
 
 
@@ -277,6 +331,11 @@ def deterministic_abilities(card_json: dict[str, Any]) -> tuple[list[dict[str, A
                 abilities.append({"kind": "enters_tapped"})
             return abilities, False
 
+    if "Land" in card_types:
+        dual = dual_land_abilities(card_json.get("name", ""), oracle)
+        if dual:
+            return abilities + dual, False
+
     # Fast-path: simple tap-for-mana land with no complex triggers
     if "Land" in card_types and len(oracle) < 120:
         low = oracle.lower()
@@ -288,7 +347,16 @@ def deterministic_abilities(card_json: dict[str, Any]) -> tuple[list[dict[str, A
             abilities.append({"kind": "mana_producer", "produces": "Any", "amount": 1})
             return abilities, False
         if produced and "search your library" not in low and "draw" not in low:
-            abilities.append({"kind": "mana_producer", "produces": "/".join(produced), "amount": 1})
+            # Scryfall lists the possible symbols, not their multiplicity.
+            # Count a fixed, repeated output (Ancient Tomb), never an
+            # activation cost, a conditional bonus or a choice of colors.
+            amount = 1
+            if len(produced) == 1:
+                symbol = "{" + produced[0] + "}"
+                direct = re.search(r"^\{T\}: Add ((?:\{[WUBRGC]\})+)\.", oracle, re.MULTILINE)
+                if direct and direct[1] == symbol * direct[1].count(symbol):
+                    amount = direct[1].count(symbol)
+            abilities.append({"kind": "mana_producer", "produces": "/".join(produced), "amount": amount})
             return abilities, False
 
     # Fast-path: vanilla creature with empty oracle text

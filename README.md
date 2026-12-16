@@ -37,6 +37,10 @@ opam exec --switch=oxcaml -- dune exec quadrille -- --help
 # Run 20 fast heuristic 4-player games with seat rotation
 opam exec --switch=oxcaml -- dune exec quadrille -- pod sim -n 20 -concurrency 4
 
+# Replay every game with invariants and compare the recorded events and outcomes
+opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
+  -pod-file data/playgroup_pod.json -seed 79000 -n 4 -max-turns 24 -no-talk -verify-replays
+
 # Run a live 4-player Commander game with local LLM pilots (e.g., Sparky Flare)
 # Defaults: strict json_schema mode, -thinking-t1 48, -thinking-t2 128 (pass -use-json-object to opt out)
 opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
@@ -58,6 +62,12 @@ opam exec --switch=oxcaml -- dune exec quadrille -- pod replay game.replay.sexp 
 opam exec --switch=oxcaml -- dune exec quadrille -- pod serve -rpc-port 9000 -json-port 9001
 opam exec --switch=oxcaml -- dune exec quadrille -- pod agent -host 127.0.0.1 -port 9000 -seat 0 -persona politician
 ```
+
+Use `pod sim -verify-replays` or `refine run <id> --stage 2 --verify-replays` for a rules audit. The flag checks every recorded game offline and rejects the batch if any game fails, an invariant breaks, or replay diverges. It works for Stage 3 as well. Replaying decisions makes no additional model calls.
+
+A game can replay exactly and still end in a loop. Both commands report the game number and seed whenever the loop detector stops play. To reproduce a game with seat rotation, keep the original base seed and run through that game number. The reports also identify games with no survivors separately from ordinary turn-limit draws.
+
+Card coverage measures which definitions are implemented. It cannot establish that every interaction plays correctly. See the [playgroup rules audit](docs/PLAYGROUP_RULES_AUDIT.md) for a reproducible session, regression cases and the deck test results.
 
 ### Monte Carlo Goldfish Simulator (`quadrille goldfish`)
 

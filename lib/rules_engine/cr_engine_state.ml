@@ -41,23 +41,33 @@ type pending_trigger =
   ; label : string
   ; target : Action.Target.t option
   ; target_spec : Target_spec.t
+  ; intervening_if : (Timestamp.t * Dsl.Trigger_condition.t) option
   ; eff : Dsl.Effect.t
   ; trigger_amount : int
   ; affected_seat : Seat.t option
   ; optional_payment : Dsl.Trigger_payment.t option
   }
 
+(* Only Additional_targets contributes to ward, retargeting and CR 608.2b.
+   An empty list after filtering retains the announced split of Forked Bolt. *)
+type spell_choice =
+  | No_choice
+  | Promised_gift of Seat.t
+  | Additional_targets of { rule : Target_spec.t; targets : Action.Target.t list }
+
 type stack_kind =
   | Spell of
       { obj_id : Ids.Card_instance_id.t
       ; use_overload : bool
       ; x_value : int
-      ; selected : Action.Target.t list
+      ; choice : spell_choice
+      ; target_versions : (Ids.Card_instance_id.t * Timestamp.t) list
       ; prepared : Dsl.Effect.t option
       ; is_copy : bool
       }
   | Triggered of
       { source_id : Ids.Card_instance_id.t
+      ; intervening_if : (Timestamp.t * Dsl.Trigger_condition.t) option
       ; label : string
       ; eff : Dsl.Effect.t
       ; trigger_amount : int
@@ -93,14 +103,16 @@ type equipment_choice =
   | Attach_to_soldier of Ids.Card_instance_id.t
   | Put_equipment
 
-type player_choice =
-  | Kwain_draw
-  | Loot_discard of { treasure : bool }
-  | Pendant_land
+type resolution_context =
+  Ids.Stack_item_id.t * Seat.t * string * Event.Resolution_deed.t list ref
+
+type choice_origin =
+  | Standalone
+  | During_resolution of resolution_context
+  | Damage_replacement of resolution_context option
 
 type choice_continuation =
-  | Resume_choice of (int list -> unit)
-  | Choose_for_players of player_choice * Seat.t list * Ids.Card_instance_id.t list
+  | Resume_choice of { origin : choice_origin; resume : int list -> unit }
   | Choose_search_land of Ids.Card_instance_id.t list * bool
   | Choose_library_end of Ids.Card_instance_id.t
   | Choose_waker_card of Ids.Card_instance_id.t list
@@ -111,11 +123,6 @@ type choice_continuation =
       ; ability : Dsl.Activated_ability_def.t
       ; target : Action.Target.t option
       ; candidates : payment_option list
-      }
-
-  | Modal_spell_cast of
-      { stack_id : Ids.Stack_item_id.t
-      ; modes : (string * Target_spec.t * Dsl.Effect.t) list
       }
   | Trigger_payment_prompt of
       { stack_id : Ids.Stack_item_id.t
@@ -129,10 +136,6 @@ type choice_continuation =
       ; trigger_amount : int
       ; affected_seat : Seat.t option
       ; payment : Dsl.Trigger_payment.t
-      }
-  | Choose_toxic_deluge_x of
-      { stack_id : Ids.Stack_item_id.t
-      ; x_options : int list
       }
   | Choose_x_spell_cast of
       { obj_id : Ids.Card_instance_id.t
@@ -206,17 +209,18 @@ type player_state =
   ; mutable great_work_access : bool
   ; mutable bauble_draws : Ids.Card_instance_id.t list
   ; mutable life_gained_this_turn : int
+  ; mutable cant_gain_life_this_turn : bool
   ; mutable life_lost_this_turn : int
   ; mutable noncombat_damage_dealt_to_opps_this_turn : int
   ; mutable approaches_cast_this_game : int
   ; mutable teferis_protection_active : bool
   ; mutable no_max_hand_size_forever : bool
-  ; mutable emry_castable_artifact : Ids.Card_instance_id.t option
+  ; mutable emry_castable_artifacts : Ids.Card_instance_id.Set.t
   ; mutable denial_draws : (Ids.Card_instance_id.t * bool) list
   ; mutable locust_returns : (Ids.Card_instance_id.t * int) list
   ; mutable hexproof_this_turn : bool
   ; mutable rad_counters : int
-  ; mutable phased_attachments : Ids.Card_instance_id.t list
+  ; mutable phase_in_at_untap : (Ids.Card_instance_id.t * Timestamp.t) list
   }
 
 type combat_damage_stage =
@@ -326,8 +330,7 @@ type t =
   ; mutable utterances_spoken : int
   ; mutable illegal_actions_rejected : int
   ; mutable check_invariants : bool
-  ; mutable resolving_stack_context :
-      (Ids.Stack_item_id.t * Seat.t * string * Event.Resolution_deed.t list ref) option
+  ; mutable resolving_stack_context : resolution_context option
   }
 
 let player t seat = t.players.(Seat.to_int seat)
@@ -350,6 +353,26 @@ let next_eff_id t =
 let obj_exn t id = Hashtbl.find_exn t.objects id
 let find_obj t id = Hashtbl.find t.objects id
 let lookup_def t oracle = Dsl.lookup ~extra_defs:t.extra_defs oracle
+
+let additional_targets = function
+  | Additional_targets { targets; _ } -> targets
+  | No_choice | Promised_gift _ -> []
+;;
+
+(* CR 400.7. Instance IDs survive a zone change, the target does not. *)
+let target_versions t target choice =
+  List.filter_map (Option.to_list target @ additional_targets choice) ~f:(function
+    | Action.Target.Permanent id -> Some (id, (obj_exn t id).timestamp)
+    | Player _ | Stack_item _ -> None)
+;;
+
+let retarget t item target =
+  match item.kind with
+  | Spell sp ->
+    let target_versions = target_versions t target sp.choice in
+    { item with target; kind = Spell { sp with target_versions } }
+  | Triggered _ | Activated _ -> { item with target }
+;;
 
 let prune_effect_provenance t =
   if not (Map.is_empty t.effect_provenance)
@@ -375,14 +398,11 @@ let emit t payload =
 
 let all_seats t = t.seats
 
-let apnap_order_in_game t ~active =
-  Seat.apnap_order ~active
-  |> List.filter ~f:(fun s -> List.mem t.seats s ~equal:Seat.equal)
-;;
-
-let opponents_in_game t seat =
-  Seat.opponents seat |> List.filter ~f:(fun s -> List.mem t.seats s ~equal:Seat.equal)
-;;
+(* [t.seats] retains the original seating for logs and ownership. Turn-order
+   choices and opponent lists must skip players who have left the game. *)
+let still_playing t s = List.mem t.seats s ~equal:Seat.equal && (player t s).alive
+let apnap_order_in_game t ~active = List.filter (Seat.apnap_order ~active) ~f:(still_playing t)
+let opponents_in_game t seat = List.filter (Seat.opponents seat) ~f:(still_playing t)
 
 let alive_seats t = List.filter t.seats ~f:(fun s -> (player t s).alive)
 
@@ -462,23 +482,43 @@ let reject t seat reason =
 
 (* Decisions suspend resolution locally. Only the ordered option indices travel
    over the wire and into the replay. Never capture an external source of state. *)
-let choose t seat header ~min ~max options resume =
+let pending_choice_origin t =
+  match t.pending_continuation with
+  | Some (Resume_choice { origin; _ }) -> origin
+  | _ -> Standalone
+;;
+
+(* Restore the stack context around the entire chain, including subsequent
+   players and any decisions caused by their actions. *)
+let resume_choice t origin resume indices =
+  let previous = t.resolving_stack_context in
+  t.resolving_stack_context <-
+    (match origin with
+     | Standalone -> None
+     | During_resolution context -> Some context
+     | Damage_replacement context -> context);
+  Exn.protect ~f:(fun () -> resume indices)
+    ~finally:(fun () -> t.resolving_stack_context <- previous)
+;;
+
+let choose ?(replacement = false) t seat header ~min ~max options resume =
   let max_choices = Int.min max (List.length options) in
   let min_choices = Int.min min max_choices in
   if max_choices = 0 then resume []
   else (
-    assert (Option.is_none t.pending_prompt);
+    assert (Option.is_none t.pending_prompt && Option.is_none t.pending_continuation);
     t.pending_prompt <- Some (seat, Choose_options { header; min_choices; max_choices; options });
-    let context = t.resolving_stack_context in
-    t.pending_continuation <- Some (Resume_choice (fun indices ->
-      let previous = t.resolving_stack_context in
-      t.resolving_stack_context <- context;
-      Exn.protect ~f:(fun () -> resume indices)
-        ~finally:(fun () -> t.resolving_stack_context <- previous))))
+    let origin =
+      match replacement, t.resolving_stack_context with
+      | true, context -> Damage_replacement context
+      | false, Some context -> During_resolution context
+      | false, None -> Standalone
+    in
+    t.pending_continuation <- Some (Resume_choice { origin; resume }))
 ;;
 
-let choose_one t seat header options f =
-  choose t seat header ~min:1 ~max:1 options (function i :: _ -> f i | [] -> ())
+let choose_one ?replacement t seat header options f =
+  choose ?replacement t seat header ~min:1 ~max:1 options (function i :: _ -> f i | [] -> ())
 ;;
 
 let choose_cards t seat header ~min ~max ids f =
@@ -491,9 +531,11 @@ let choose_cards t seat header ~min ~max ids f =
 
 let rec after_choice t f =
   match t.pending_continuation with
-  | Some (Resume_choice resume) ->
-    t.pending_continuation <- Some (Resume_choice (fun indices ->
+  | Some (Resume_choice { origin; resume }) ->
+    let resume indices =
       resume indices;
-      after_choice t f))
+      after_choice t f
+    in
+    t.pending_continuation <- Some (Resume_choice { origin; resume })
   | _ -> f ()
 ;;

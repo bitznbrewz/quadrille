@@ -448,8 +448,50 @@ let pay_cost state pid (cost : Mana.Cost.t) =
 
 (* === Battlefield entry & Landfall triggers === *)
 
+let enters_tapped state pid (card : Card.t) =
+  List.exists card.abilities ~f:(function
+    | Enters_tapped -> true
+    | Enters_tapped_after n -> List.length (player_lands state pid) > n
+    | Enters_tapped_unless_reveal types ->
+      (* The solitaire pilot always reveals an eligible card. Check subtypes,
+         since a dual land need not have the basic supertype. *)
+      not (List.exists (player state pid).hand ~f:(fun c ->
+        Card.is_land c && List.exists c.subtypes ~f:(fun ty ->
+          List.mem types ty ~equal:String.Caseless.equal)))
+    | _ -> false)
+
+let return_land state pid (entering : Permanent.t) =
+  (* Return an earlier land where possible, preferring tapped sources with
+     the least output. Float available mana before picking up an untapped land. *)
+  let others =
+    List.filter (player_lands state pid) ~f:(fun p ->
+      p.instance_id <> entering.instance_id)
+  in
+  let returned =
+    List.min_elt others ~compare:(fun a b ->
+      match Bool.compare b.tapped a.tapped with
+      | 0 -> Int.compare (Card.max_mana_produced a.card) (Card.max_mana_produced b.card)
+      | n -> n)
+    |> Option.value ~default:entering
+  in
+  let state =
+    { state with battlefield = List.filter state.battlefield ~f:(fun p ->
+        p.instance_id <> returned.instance_id) }
+  in
+  let state =
+    if permanent_can_tap_for_mana returned then
+      update_player state pid ~f:(fun p ->
+        { p with mana_pool = Mana.Pool.merge p.mana_pool (mana_of_permanent returned) })
+    else state
+  in
+  update_player state returned.owner ~f:(fun p -> { p with hand = returned.card :: p.hand })
+
 let enter_battlefield ?tapped_override state pid (card : Card.t) =
-  let tapped = Option.value tapped_override ~default:(Card.enters_tapped card) in
+  let tapped =
+    match tapped_override with
+    | Some tapped -> tapped
+    | None -> enters_tapped state pid card
+  in
   let perm : Permanent.t =
     {
       instance_id = state.next_instance_id;
@@ -469,6 +511,11 @@ let enter_battlefield ?tapped_override state pid (card : Card.t) =
     }
   in
   if Card.is_land card then
+    let st =
+      if Card.returns_land_on_entry card
+      then return_land st pid perm
+      else st
+    in
     let rec sum_draws acc = function
       | [] -> acc
       | (p : Permanent.t) :: tl ->
@@ -519,7 +566,11 @@ let resolve_ramp state pid ~lands_fetched ~tapped ~basic_only ~to_hand =
       | None -> st
       | Some (land_card, rest_lib) ->
           let st = update_player st pid ~f:(fun pl -> { pl with library = rest_lib }) in
-          let st = enter_battlefield ~tapped_override:tapped st pid land_card in
+          (* A ramp effect may require a tapped land. Otherwise apply its own
+             entry condition, including any condition on the current hand. *)
+          let st =
+            enter_battlefield ?tapped_override:(Option.some_if tapped true) st pid land_card
+          in
           fetch_to_bf st (k - 1)
   in
   let rec fetch_to_hand st k =
@@ -610,7 +661,7 @@ let resolve_tutor ?priority_tutor_targets state pid ~target ~to_hand =
               Option.some_if ok (idx, c))
         in
         let score (c : Card.t) =
-          if Card.is_land c then 10 + if Card.enters_tapped c then 0 else 5
+          if Card.is_land c then 10 + if enters_tapped state pid c then 0 else 5
           else if state.turn_number <= 3 && Card.is_ramp c && c.cmc <= 2 then
             100 - c.cmc
           else if Card.is_card_draw c then 60 - c.cmc
@@ -649,6 +700,9 @@ let resolve_spell_abilities state pid (card : Card.t) =
       | Extra_land_drop _
       | Landfall_draw _
       | Enters_tapped
+      | Enters_tapped_after _
+      | Enters_tapped_unless_reveal _
+      | Return_land_on_entry
       | Haste -> st)
 
 let cast_from_hand state pid hand_idx =

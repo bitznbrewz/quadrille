@@ -1037,3 +1037,145 @@ let%expect_test "Replay_journal: opening_mulligans=true DST record-and-replay ro
     opening_flag=true has_mull=true has_bottomed=true sexp_eq=true json_eq=true digest_ok=true legacy_default_false=true
     |}]
 ;;
+
+let playgroup_agents () =
+  List.map
+    [ Seat.Seat_0, Heuristic_agent.Persona.Politician
+    ; Seat.Seat_1, Heuristic_agent.Persona.Aggro_police
+    ; Seat.Seat_2, Heuristic_agent.Persona.Ramp_value
+    ; Seat.Seat_3, Heuristic_agent.Persona.Stack_watcher
+    ]
+    ~f:(fun (seat, persona) -> seat, Heuristic_agent.create ~persona ())
+;;
+
+let%test_unit "playgroup replays cover Khârn after elimination and Treasure-funded Deluge" =
+  let decks = Deck.load_pod_json "../../data/playgroup_pod.json" |> Result.ok_or_failwith in
+  List.iter [ 79000; 79036 ] ~f:(fun base_seed ->
+    let summary, _ =
+      Async.Thread_safe.block_on_async_exn (fun () ->
+        Match_runner.run_batch_with_engine
+          ~engine:Cr_engine
+          ~verify_replays:true
+          ~num_games:1
+          ~base_seed
+          ~max_turns:24
+          ~enable_talk:false
+          ~decks
+          ~make_agents:playgroup_agents
+          ())
+      |> Result.ok_or_failwith
+    in
+    assert (summary.games_played = 1 && summary.failed_games = 0))
+;;
+
+let%test_unit "loop warnings identify the game and seed and exclude turn-limit draws" =
+  let draw =
+    Async.Thread_safe.block_on_async_exn (fun () ->
+      Match_runner.run_game
+        ~game_id:(Ids.Game_id.of_int 1)
+        ~seed:42
+        ~max_turns:1
+        ~enable_talk:false
+        ~decks:Sample_decks.default_pod
+        ~agents:(playgroup_agents ())
+        ())
+    |> Result.ok_or_failwith
+  in
+  (match draw.outcome with
+   | Draw_turn_limit _ -> ()
+   | _ -> failwith "Expected a turn-limit draw");
+  (* The turn counter advances to test the cap before another turn can start. *)
+  assert (draw.stats.turns_elapsed = 1);
+  let verified =
+    Replay_journal.verify ~check_invariants:true draw.replay_journal
+    |> Result.ok_or_failwith
+  in
+  assert (verified.stats.turns_elapsed = 1);
+  let loop =
+    { draw with
+      game_id = Ids.Game_id.of_int 2
+    ; seed = 43
+    ; outcome = Draw_loop_detected { state_hash = 123 }
+    }
+  in
+  let eliminated =
+    { draw with
+      game_id = Ids.Game_id.of_int 3
+    ; seed = 44
+    ; outcome = Draw_turn_limit { max_turns = 1; surviving_seats = [] }
+    }
+  in
+  let report =
+    Replay_journal.Verify_report.to_summary_string
+      { verified with outcome = Some eliminated.outcome }
+  in
+  assert (String.is_substring report ~substring:"all remaining players were eliminated");
+  assert (not (String.is_substring report ~substring:"Draw_turn_limit"));
+  let no_survivors = Match_runner.Match_result.no_survivors_diagnostic in
+  assert (Option.is_none (no_survivors [ draw; loop ]));
+  assert (
+    Option.equal String.equal (no_survivors [ draw; loop; eliminated ])
+      (Some "No players survived in game 3 (seed 44)"));
+  let warning = Match_runner.Match_result.loop_diagnostic in
+  assert (Option.is_none (warning [ draw ]));
+  assert (
+    Option.equal String.equal (warning [ draw; loop ])
+      (Some "Loop detector stopped game 2 (seed 43)"))
+;;
+
+let%test_unit "batch verification rejects a divergent second game with its seed" =
+  let module Diverging = struct
+    include Cr_engine
+
+    let create ~game_id ~seed =
+      Cr_engine.create ~game_id ~seed:(if seed = 108 then 109 else seed)
+    ;;
+  end
+  in
+  let module Runner = Match_runner.Make (Diverging) in
+  let result =
+    Async.Thread_safe.block_on_async_exn (fun () ->
+      Runner.run_batch
+        ~verify_replays:true
+        ~num_games:2
+        ~base_seed:107
+        ~max_turns:2
+        ~enable_talk:false
+        ~decks:Sample_decks.default_pod
+        ~make_agents:playgroup_agents
+        ())
+  in
+  match result with
+  | Ok _ -> failwith "divergent second game passed verification"
+  | Error message ->
+    assert (String.is_substring message ~substring:"Replay verification failed at seed 108");
+    assert (not (String.is_substring message ~substring:"seed 107"))
+;;
+
+let%test_unit "a rejected fallback names the game seed exactly once, with or without replay checks" =
+  let module Rejecting = struct
+    include Cr_engine
+
+    let apply_action _ _ _ = Error "fixture rejection"
+  end
+  in
+  let module Runner = Match_runner.Make (Rejecting) in
+  List.iter [ false; true ] ~f:(fun verify_replays ->
+    let result =
+      Async.Thread_safe.block_on_async_exn (fun () ->
+        Runner.run_batch
+          ~verify_replays
+          ~num_games:1
+          ~base_seed:127
+          ~max_turns:2
+          ~enable_talk:false
+          ~decks:Sample_decks.default_pod
+          ~make_agents:playgroup_agents
+          ())
+    in
+    match result with
+    | Ok _ -> failwith "Rejected fallback was reported as a successful match"
+    | Error message ->
+      assert (String.is_prefix message ~prefix:"Game seed 127 failed: fallback for ");
+      assert (String.is_suffix message ~suffix:"rejected: fixture rejection"))
+;;

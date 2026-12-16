@@ -15,6 +15,18 @@ module Match_result : sig
     ; replay_journal : Replay_journal.t
     }
   [@@deriving sexp, yojson]
+
+  type draw_reason = Turn_limit | No_survivors | Loop [@@deriving equal, sexp_of]
+
+  val draw_reason : t -> draw_reason option
+  val count_draws : t list -> draw_reason -> int
+
+  (** List the game numbers and seeds stopped by the engine's loop detector.
+      Turn-limit draws do not produce a warning. *)
+  val loop_diagnostic : t list -> string option
+
+  (** Identify draws caused by the elimination of every remaining player. *)
+  val no_survivors_diagnostic : t list -> string option
 end
 
 module Batch_summary : sig
@@ -64,8 +76,11 @@ module Make (_ : Engine_intf.S) : sig
     -> unit
     -> (Match_result.t, string) Result.t Deferred.t
 
+  (** With [verify_replays], replay every recorded game with invariants enabled
+      and reject the entire batch on any game or replay error. *)
   val run_batch
     :  num_games:int
+    -> ?verify_replays:bool
     -> ?base_seed:int
     -> ?max_concurrency:int
     -> ?max_turns:int
@@ -103,6 +118,7 @@ val run_game_with_engine
 val run_batch_with_engine
   :  engine:Engine_kind.t
   -> num_games:int
+  -> ?verify_replays:bool
   -> ?base_seed:int
   -> ?max_concurrency:int
   -> ?max_turns:int

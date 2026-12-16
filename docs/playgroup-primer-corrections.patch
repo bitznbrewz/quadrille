@@ -1,0 +1,39 @@
+diff --git a/BRACKET_AUDIT.md b/BRACKET_AUDIT.md
+index 5880e0a..b6e03c3 100644
+--- a/BRACKET_AUDIT.md
++++ b/BRACKET_AUDIT.md
+@@ -59,2 +59,4 @@ The eight additions total **$10.69** if both Ghyrson lists are sleeved. For four
+
++**Follow-up on Quadrille branch `t3/audit-decks-bracket-3` at `ebd96b9`.** All five revised lists still estimate Bracket 3 after the rules and land corrections. Quadrille now has full definitions for all 301 unique cards in the full pod and all 300 in the budget pod. In the new 10,000-game runs per list, Golbez cast its commander by turn eight in 99.19% of games, averaging turn 2.91 when cast. Budget Ghyrson reached 99.72% and turn 3.15. See `docs/PLAYGROUP_RULES_AUDIT.md` on that branch for the follow-up. The tables and archived evidence below preserve the original `26380cb` audit and its supplemental build.
++
+ Quadrille’s merged sequence is **static audit → solitaire goldfishing → four-player heuristic bots**. Goldfishing and solitaire are the same stage. A fourth stage for external pilots is optional and was skipped. I used the target-3 refinement sessions to review suggestions, lock Exquisite Blood, apply explicit swaps, rerun the checks and compare both exports to the deck files.
+@@ -95,3 +97,3 @@ One deck changed at a time against the same three revised opponents. Each candid
+
+-- Stock Quadrille recognized every name, but used fallback behavior for the seven new cards and eleven existing budget cards. A separate local build modeled the replacements, fixed repeated Emry graveyard casts and handled compulsory blocks after rejected bot actions. It left bracket scoring and goldfishing unchanged. The budget build still has eleven simplified cards, listed in [the results](audit/2026-12-16/results.json).
++- At `26380cb`, stock Quadrille recognized every name but used fallback behavior for the seven new cards and eleven existing budget cards. The supplemental build modeled the replacements, fixed repeated Emry graveyard casts and handled compulsory blocks after rejected bot actions. It left bracket scoring and goldfishing unchanged. The eleven budget cards with simplified behavior in that build are listed in [the original results](audit/2026-12-16/results.json).
+ - The intervals are descriptive Wilson intervals. The bots cannot value deals or threat assessment like a human pod. A pilot batch also exposed a modal-casting assertion on Untimely Malfunction. No failed game counted as a win or loss.
+diff --git a/ghyrson-starn-kelermorph/README.md b/ghyrson-starn-kelermorph/README.md
+index 11415f1..ca6127b 100644
+--- a/ghyrson-starn-kelermorph/README.md
++++ b/ghyrson-starn-kelermorph/README.md
+@@ -59,3 +59,3 @@ Each section below distinguishes the original 1 damage from Ghyrson’s separate
+ - **Rocks (6)** · `Sol Ring`, `Arcane Signet`, `Izzet Signet`, `Talisman of Creativity`, `Fellwar Stone`, `Mind Stone`
+-- **Spellslinger Mana Engines (4)** · `Goblin Electromancer`, `Birgi, God of Storytelling` *(// Harnfel, Horn of Bounty)*, `Storm-Kiln Artist`, `Jeska's Will` *(Game Changer 1)*
++- **Spellslinger Mana Engines (4)** · `Goblin Electromancer`, `Birgi, God of Storytelling` *(// Harnfel, Horn of Bounty)*, `Storm-Kiln Artist`, `Jeska's Will` *(Game Changer)*
+
+@@ -66,4 +66,4 @@ Each section below distinguishes the original 1 damage from Ghyrson’s separate
+ ### Interaction, Countermagic & Protection (11)
+-- **Counterspells (6)** · `Fierce Guardianship` *(Game Changer 2)*, `Counterspell`, `Arcane Denial`, `Swan Song`, `An Offer You Can't Refuse`, `Negate`
+-- **Removal, Reset & Protection (5)** · `Cyclonic Rift` *(Game Changer 3)*, `Untimely Malfunction` *(artifact removal OR redirects removal away from Ghyrson)*, `Chaos Warp` *(answers enchantments/indestructible)*, `Pongify`, `Swiftfoot Boots`
++- **Counterspells (6)** · `Fierce Guardianship` *(Game Changer)*, `Counterspell`, `Arcane Denial`, `Swan Song`, `An Offer You Can't Refuse`, `Negate`
++- **Removal, Reset & Protection (5)** · `Cyclonic Rift` *(Game Changer)*, `Untimely Malfunction` *(artifact removal OR redirects removal away from Ghyrson)*, `Chaos Warp` *(answers enchantments/indestructible)*, `Pongify`, `Swiftfoot Boots`
+
+diff --git a/golbez-crystal-collector/README.md b/golbez-crystal-collector/README.md
+index 6bacc22..3b1bd41 100644
+--- a/golbez-crystal-collector/README.md
++++ b/golbez-crystal-collector/README.md
+@@ -113,3 +113,3 @@ The source tags identify `[Jelly]` cards from The Reality Chip, `[Old Jelly]` ca
+ - **Use `Gifts Ungiven` as setup.** You may find just two differently named cards. An opponent has to put both in your graveyard. Two burn targets give you a choice for later turns. Check for instant-speed graveyard hate before committing.
+-- **Count power in the right zone.** `Death's Shadow` is a 13/13 in hand and graveyard because its penalty operates on the battlefield. `Master of Etherium` counts your artifacts in all zones. At eight artifacts, returning the Shadow makes each opponent lose 13 life.
++- **Count power in the right zone.** `Death's Shadow` is a 13/13 in hand and graveyard because its penalty operates on the battlefield. Even in your hand or graveyard, `Master of Etherium` has power and toughness equal to the number of artifacts you control on the battlefield. With eight artifacts in play, returning the Master makes each opponent lose 8 life. Returning the Shadow makes each opponent lose 13.
+ - **Reuse your target.** `Psychic Frog`, `Key to the City` and `Collector's Vault` can discard the returned card before your next end step. A fresh artifact land can be the eighth artifact. Keep it in mind when deciding whether to spend a Treasure.

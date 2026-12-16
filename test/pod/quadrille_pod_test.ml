@@ -683,6 +683,8 @@ let%expect_test "turn-plan aborts on illegal step, targeted spells, opponent act
                 }
         ;;
 
+        let fallback_action _ _ = Action.Pass { standing_yield = None }
+
         let apply_action t seat _action =
           t.step <- t.step + 1;
           if t.step = 1
@@ -2515,4 +2517,38 @@ let%expect_test "RPC v2 intent & verdicts, v1 rejection, NDJSON structured inten
     Cr_engine typed deed contracts: combat=true trample=true burn_player=true burn_creature=true effect_destroy=true hostile_exile=true counter=true pre_deal_cast_seq=true
     Legacy pre-Phase-2 Event decode: sexp=true yojson=true
     |}]
+;;
+
+let%test_unit "a rejected last-resort bot action returns a game error with its seed" =
+  let module Refusing = struct
+    include Cr_engine
+
+    let attempts = ref 0
+
+    let apply_action _ _ _ =
+      Int.incr attempts;
+      if !attempts > 2 then failwith "runner retried a rejected final fallback";
+      Error "test rejection"
+    ;;
+  end
+  in
+  let module Runner = Match_runner.Make (Refusing) in
+  let agents = List.map Seat.all ~f:(fun s -> s, Heuristic_agent.create ~persona:Ramp_value ()) in
+  let result =
+    Async.Thread_safe.block_on_async_exn (fun () ->
+      Runner.run_game
+        ~game_id:(Ids.Game_id.of_int 1)
+        ~seed:42449
+        ~enable_talk:false
+        ~max_retries:0
+        ~decks:Sample_decks.default_pod
+        ~agents
+        ())
+  in
+  match result with
+  | Ok _ -> failwith "bot fallback error disappeared"
+  | Error message ->
+    assert (!Refusing.attempts = 2);
+    assert (String.is_substring message ~substring:"42449");
+    assert (String.is_substring message ~substring:"test rejection")
 ;;

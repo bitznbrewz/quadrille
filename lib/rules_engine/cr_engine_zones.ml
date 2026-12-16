@@ -17,6 +17,7 @@ let queue_trigger
   ~label
   ?(target = None)
   ?(target_spec = Target_spec.No_target)
+  ?intervening_if
   ?(trigger_amount = 0)
   ?(affected_seat = None)
   ?(optional_payment = None)
@@ -28,6 +29,7 @@ let queue_trigger
      ; label
      ; target
      ; target_spec
+     ; intervening_if
      ; eff
      ; trigger_amount
      ; affected_seat
@@ -58,6 +60,17 @@ let check_ward_trigger t ~caster ~target ~stack_id =
   | _ -> ()
 ;;
 
+(* CR 506.4. A returned attacker must not rejoin combat if the same
+   physical card comes back. Removing a blocker leaves its attacker blocked. *)
+let remove_from_combat t id =
+  let same = Ids.Card_instance_id.equal id in
+  t.combat.attacks <- List.filter t.combat.attacks ~f:(fun a -> not (same a.attacker));
+  t.combat.blocks <- List.filter t.combat.blocks ~f:(fun b ->
+    not (same b.attacker || same b.blocker));
+  t.combat.blocked_attackers <- Set.remove t.combat.blocked_attackers id;
+  t.combat.walker_targets <- Map.remove t.combat.walker_targets id
+;;
+
 let remove_from_zone t (obj : Cr_object.t) =
   let id = obj.id in
   let owner_p = player t obj.owner in
@@ -65,8 +78,14 @@ let remove_from_zone t (obj : Cr_object.t) =
   match obj.zone with
   | Library -> owner_p.library <- drop owner_p.library
   | Hand -> owner_p.hand <- drop owner_p.hand
-  | Battlefield -> t.battlefield <- drop t.battlefield
-  | Graveyard -> owner_p.graveyard <- drop owner_p.graveyard
+  | Battlefield ->
+    remove_from_combat t id;
+    t.battlefield <- drop t.battlefield
+  | Graveyard ->
+    (* CR 400.7. A card that returns to the graveyard is a new object, even
+       though we keep its ID. Revoke permission on every exit, including exile. *)
+    owner_p.emry_castable_artifacts <- Set.remove owner_p.emry_castable_artifacts id;
+    owner_p.graveyard <- drop owner_p.graveyard
   | Exile -> owner_p.exile <- drop owner_p.exile
   | Command -> owner_p.command_zone <- drop owner_p.command_zone
   | Stack | Outside_game -> ()
@@ -80,10 +99,12 @@ let check_trigger_condition
   =
   match cond with
   | Always -> true
+  | Controller_gained_three_life -> (player t controller).life_gained_this_turn >= 3
   | Opp_lost_at_least_2_life_this_turn ->
     List.exists (opponents_in_game t controller) ~f:(fun opp ->
       (player t opp).life_lost_this_turn >= 2)
   | Self_has_at_least_counters (kind, n) -> Cr_object.counter_count obj kind >= n
+  | Self_has_fewer_than_counters (kind, n) -> Cr_object.counter_count obj kind < n
 ;;
 
 let land_count t seat =
@@ -91,7 +112,23 @@ let land_count t seat =
     Seat.equal ev.controller seat && Evaluated_characteristics.is_land ev)
 ;;
 
-let fire_triggers_for_event
+(* The upkeep player chooses one of their own opponents. Targeting
+   restrictions such as hexproof still see the ability's controller. *)
+let oath_targets t ~controller ~upkeep =
+  if not (player t upkeep).alive then []
+  else (
+    let count = land_count t upkeep in
+    let legal = Cr_engine_targeting.enumerate_targets_for_spec t ~caster:controller Any_player in
+    List.filter_map (opponents_in_game t upkeep) ~f:(fun s ->
+      let target = Action.Target.Player s in
+      Option.some_if
+        (List.mem legal (Some target) ~equal:(Option.equal Action.Target.equal)
+         && land_count t s > count)
+        target))
+;;
+
+let fire_triggers_in
+  ~(eval : Evaluated_characteristics.t Ids.Card_instance_id.Map.t)
   t
   ~(event : Dsl.Trigger_event.t)
   ?only_source
@@ -101,7 +138,6 @@ let fire_triggers_for_event
   ?(default_target = None)
   ()
   =
-  let eval = evaluate_battlefield t in
   List.iter t.battlefield ~f:(fun id ->
     let source_ok =
       Option.value_map only_source ~default:true ~f:(fun sid ->
@@ -146,11 +182,80 @@ let fire_triggers_for_event
                 ~label:trig.label
                 ~target:resolved_target
                 ~target_spec:effective_target_spec
+                ?intervening_if:(match trig.condition with
+                  | Always -> None
+                  | cond -> Some (obj.timestamp, cond))
                 ~trigger_amount
                 ~affected_seat
                 ~optional_payment:trig.optional_payment
                 trig.eff)))
       | _ -> ()))
+;;
+
+let fire_triggers_for_event t = fire_triggers_in ~eval:(evaluate_battlefield t) t
+
+(* CR 506.4, 603.10. Compare the actual layer-2 results of a simultaneous
+   change. A replacement grant to the same controller is not a transfer.
+   Losing control triggers use the battlefield just before the change. *)
+let update_control t effects =
+  let before = evaluate_battlefield t in
+  t.active_effects <- effects;
+  let after = evaluate_battlefield t in
+  List.iter t.battlefield ~f:(fun id ->
+    match Map.find before id, Map.find after id with
+    | Some prev, Some next when not (Seat.equal prev.controller next.controller) ->
+      let obj = obj_exn t id in
+      if (player t prev.controller).alive then
+        fire_triggers_in ~eval:before t ~event:On_lose_control_of_self ~only_source:id ();
+      remove_from_combat t id;
+      if Option.is_none obj.control_origin then obj.control_origin <- Some obj.controller;
+      obj.controller <- next.controller;
+      obj.summoning_sick <- true
+    | None, None ->
+      let obj = obj_exn t id in
+      if obj.phased_out && Option.is_some obj.control_origin then (
+        let active_effects = List.filter effects ~f:(is_effect_currently_active t) in
+        let controller = Cr_layers.phased_controller obj ~active_effects in
+        if not (Seat.equal obj.controller controller) then (
+          obj.controller <- controller;
+          obj.summoning_sick <- true))
+    | _ -> ())
+;;
+
+let changes_control (eff : Cr_layers.Continuous_effect.t) =
+  match eff.modification with Set_controller _ -> true | _ -> false
+;;
+
+let add_effects t effects =
+  let combined = effects @ t.active_effects in
+  if List.exists effects ~f:changes_control
+  then update_control t combined
+  else t.active_effects <- combined
+;;
+
+let grant_control t ~source_id ~source_controller ~duration transfers =
+  let timestamp = next_ts t in
+  let effects =
+    List.map transfers ~f:(fun (id, recipient) ->
+      { Cr_layers.Continuous_effect.id = next_eff_id t
+      ; source_id = Some source_id
+      ; source_controller
+      ; timestamp
+      ; duration
+      ; filter = Specific id
+      ; modification = Set_controller recipient
+      ; from_static_ability = false
+      })
+  in
+  add_effects t effects
+;;
+
+let filter_effects t ~f =
+  let remaining, ended = List.partition_tf t.active_effects ~f in
+  if List.exists ended ~f:changes_control
+  then update_control t remaining
+  else t.active_effects <- remaining;
+  prune_effect_provenance t
 ;;
 
 let mirror_ring t seat eff amount =
@@ -168,7 +273,7 @@ let mirror_ring t seat eff amount =
 
 let gain_life t seat amount ~reason =
   let p = player t seat in
-  if p.alive && amount > 0
+  if p.alive && amount > 0 && not p.cant_gain_life_this_turn
   then (
     let rules = collect_replacement_rules t () in
     match Cr_replacement.apply ~rules (Gain_life { seat; amount }) with
@@ -318,7 +423,7 @@ let enter_battlefield_object
     then true
     else (
       match etb_cond with
-      | Always_untapped -> false
+      | Always_untapped | Untapped_if_reveal _ -> false
       | Always_tapped -> true
       | Shock_pay_2_life | Bolt_pay_3_life ->
         let life = match etb_cond with Shock_pay_2_life -> 2 | _ -> 3 in
@@ -331,7 +436,7 @@ let enter_battlefield_object
                 obj.tapped <- false)));
         true
       | Untapped_if_two_or_more_opponents ->
-        List.count (opponents_in_game t controller) ~f:(fun s -> (player t s).alive) < 2
+        List.length (opponents_in_game t controller) < 2
       | Untapped_if_two_or_more_other_lands ->
         Map.count eval ~f:(fun ev ->
           Seat.equal ev.controller controller && Evaluated_characteristics.is_land ev)
@@ -481,7 +586,29 @@ let enter_battlefield_object
         (List.map opponents ~f:Seat.to_string) (fun i ->
           obj.controller <- List.nth_exn opponents i;
           finish_entry ())))
-  else finish_entry ()
+  else (
+    match etb_cond with
+    | Untapped_if_reveal types ->
+      (* Check types on the cards in hand, including nonbasic duals. The
+         chosen card becomes known to everyone until its next zone change. *)
+      let tapped_for_other_reason = obj.tapped in
+      obj.tapped <- true;
+      after_choice t (fun () ->
+        let eligible =
+          List.filter (player t controller).hand ~f:(fun id ->
+            let card = obj_exn t id in
+            Card.Oracle_card.is_land card.oracle &&
+            List.exists card.subtypes ~f:(function
+              | Basic ty -> List.mem types ty ~equal:Basic_land_type.equal
+              | _ -> false))
+        in
+        choose_cards t controller (def.name ^ " — reveal a card to enter untapped?")
+          ~min:0 ~max:1 eligible (fun selected ->
+            List.iter selected ~f:(fun id ->
+              (obj_exn t id).visibility <- Public;
+              obj.tapped <- tapped_for_other_reason);
+            finish_entry ()))
+    | _ -> finish_entry ())
 ;;
 
 let move_object_to_zone
@@ -592,8 +719,7 @@ let move_object_to_zone
   (* CR 400.7: An object that changes zones becomes a new object with no memory of
      continuous effects targeting it (e.g., Zedruu Set_controller) or generated by it
      while on the battlefield (e.g., MDFC Copy_oracle). *)
-  t.active_effects
-  <- List.filter t.active_effects ~f:(fun eff ->
+  filter_effects t ~f:(fun eff ->
        let targets_obj =
          match eff.filter with
          | Specific fid -> Ids.Card_instance_id.equal fid obj.id
@@ -605,7 +731,6 @@ let move_object_to_zone
          && Option.equal Ids.Card_instance_id.equal eff.source_id (Some obj.id)
        in
        (not targets_obj) && not from_leaving_source);
-  prune_effect_provenance t;
   Cr_object.reset_for_zone_change obj ~new_zone:final_to_zone ~new_timestamp:(next_ts t);
   let owner_p = player t obj.owner in
   (match final_to_zone with
@@ -664,6 +789,7 @@ let create_token t ~controller (spec : Dsl.Token_spec.t) =
     ; oracle
     ; owner = controller
     ; controller
+    ; control_origin = None
     ; zone = Battlefield
     ; timestamp = next_ts t
     ; is_commander = false
@@ -858,20 +984,14 @@ and deal_damage
         | Transfer_control_to_opponent oid ->
           (match find_obj t oid with
            | Some obj ->
-             let old_ctrl = obj.controller in
-             let opponents = opponents_in_game t old_ctrl in
              after_choice t (fun () ->
-               choose_one t old_ctrl "Khârn — choose an opponent to gain control"
+               let old_ctrl = obj.controller in
+               let opponents = opponents_in_game t old_ctrl in
+               choose_one ~replacement:true t old_ctrl "Khârn — choose an opponent to gain control"
                  (List.map opponents ~f:Seat.to_string) (fun i ->
                    let new_ctrl = List.nth_exn opponents i in
-                   fire_triggers_for_event t ~event:On_lose_control_of_self ~only_source:oid ();
-                   t.active_effects <-
-                     { id = next_eff_id t; source_id = Some oid; source_controller = old_ctrl
-                     ; timestamp = next_ts t; duration = Permanent_indefinite; filter = Specific oid
-                     ; modification = Set_controller new_ctrl; from_static_ability = false }
-                     :: t.active_effects;
-                   obj.controller <- new_ctrl;
-                   obj.summoning_sick <- true))
+                   grant_control t ~source_id:oid ~source_controller:old_ctrl
+                     ~duration:Permanent_indefinite [ oid, new_ctrl ]))
            | None -> ())
         | Sokrates_draw { attacker_controller; defender; amount = draw_n } ->
           Fn.apply_n_times ~n:draw_n (fun () -> draw_one t attacker_controller) ();
@@ -1026,7 +1146,12 @@ let execute_payment_plan t seat (plan : Cr_mana.Payment_plan.t) =
     match find_obj t act.source_id with
     | None -> ()
     | Some obj ->
-      if act.tap_self then obj.tapped <- true;
+      if act.tap_self then obj.tapped <- true
+      else (
+        let def = lookup_def t (Cr_object.current_face obj) in
+        Option.iter (counter_mana_ability def) ~f:(fun (kind, count, _, _) ->
+          ignore (Cr_object.remove_counters obj kind count : int)));
+
       if String.equal obj.oracle.name "Vivi Ornitier"
       then obj.activated_this_turn <- obj.activated_this_turn + 1;
       if String.equal obj.oracle.name "Forbidden Orchard"
@@ -1091,6 +1216,22 @@ let check_game_over t =
     else None
 ;;
 
+(* CR 800.4a,c. A control effect can outlast the player's departure. If the
+   default controller has since left, the object cannot revert to that seat. *)
+let exile_without_controller t =
+  List.fold t.battlefield ~init:Ids.Card_instance_id.Set.empty ~f:(fun exiled id ->
+    let obj = obj_exn t id in
+    if (player t obj.controller).alive then exiled
+    else (
+      ignore (move_object_to_zone t obj ~to_zone:Exile () : Zone.t);
+      Set.add exiled id))
+;;
+
+let expire_effects t ~f =
+  filter_effects t ~f:(Fn.non f);
+  ignore (exile_without_controller t : Ids.Card_instance_id.Set.t)
+;;
+
 let eliminate_player t seat reason =
   let p = player t seat in
   if p.alive
@@ -1114,18 +1255,13 @@ let eliminate_player t seat reason =
         ~f:(fun ~key:id ~data:o acc ->
           if Seat.equal o.owner seat then Set.add acc id else acc)
     in
-    (* Track which battlefield permanents were controlled by [seat] via a Set_controller
-       effect *)
-    let donated_to_seat_ids =
-      List.fold t.active_effects ~init:Ids.Card_instance_id.Set.empty ~f:(fun acc eff ->
-        match eff.modification, eff.filter with
-        | Set_controller s, Specific fid when Seat.equal s seat -> Set.add acc fid
-        | _ -> acc)
-    in
-    (* End all continuous effects granting control to [seat], or whose source/target
-       leaves *)
-    t.active_effects
-    <- List.filter t.active_effects ~f:(fun eff ->
+    (* Owned objects leave first. A layered control effect on a surviving
+       object can outlive the player who created it (CR 800.4a). *)
+    t.battlefield <- List.filter t.battlefield ~f:(fun id ->
+      let leaves = Set.mem all_owned_ids id in
+      if leaves then remove_from_combat t id;
+      not leaves);
+    filter_effects t ~f:(fun eff ->
          let grants_to_seat =
            match eff.modification with
            | Set_controller s -> Seat.equal s seat
@@ -1138,49 +1274,28 @@ let eliminate_player t seat reason =
          in
          let from_owned_source =
            match eff.source_id with
-           | Some sid -> Set.mem all_owned_ids sid
+           | Some sid ->
+             Set.mem all_owned_ids sid
+             && (match eff.modification with
+                 | Set_controller _ -> Duration.equal eff.duration While_source_on_battlefield
+                 | _ -> true)
            | None -> false
          in
          (not grants_to_seat) && (not targets_removed) && not from_owned_source);
-    prune_effect_provenance t;
     (* Clear all of [seat]'s own zones and move every object owned by [seat] to
        Outside_game *)
     p.hand <- [];
     p.library <- [];
     p.graveyard <- [];
+    p.emry_castable_artifacts <- Ids.Card_instance_id.Set.empty;
     p.exile <- [];
     p.command_zone <- [];
-    t.battlefield
-    <- List.filter t.battlefield ~f:(fun id -> not (Set.mem all_owned_ids id));
     Set.iter all_owned_ids ~f:(fun id ->
       let o = obj_exn t id in
       Cr_object.reset_for_zone_change o ~new_zone:Outside_game ~new_timestamp:(next_ts t));
     (* CR 800.4a: Handle surviving permanents owned by other players that were controlled
        by [seat] *)
-    let eval_after = evaluate_battlefield t in
-    let exiled_direct_ids = ref Ids.Card_instance_id.Set.empty in
-    List.iter t.battlefield ~f:(fun id ->
-      let o = obj_exn t id in
-      if Seat.equal o.controller seat && not (Seat.equal o.owner seat)
-      then
-        if Set.mem donated_to_seat_ids id
-        then (
-          (* Donated via Set_controller: revert to remaining alive Layer-2 controller or
-             owner *)
-          let new_ctrl =
-            match Map.find eval_after id with
-            | Some ev
-              when (not (Seat.equal ev.controller seat)) && (player t ev.controller).alive
-              -> ev.controller
-            | _ -> o.owner
-          in
-          o.controller <- new_ctrl)
-        else (
-          (* Entered directly under [seat]'s control (e.g. Pendant of Prosperity): exile
-             it! *)
-          exiled_direct_ids := Set.add !exiled_direct_ids id;
-          ignore (move_object_to_zone t o ~to_zone:Exile () : Zone.t)));
-    let departed_ids = Set.union all_owned_ids !exiled_direct_ids in
+    let departed_ids = Set.union all_owned_ids (exile_without_controller t) in
     (* Detach any Auras/Equipment that were attached to removed/exiled permanents *)
     List.iter t.battlefield ~f:(fun id ->
       let o = obj_exn t id in
@@ -1193,13 +1308,34 @@ let eliminate_player t seat reason =
       match o.goaded_by with
       | Some g when Seat.equal g seat -> o.goaded_by <- None
       | _ -> ());
+    (* CR 800.4a. A spell cast from a surviving player's graveyard (The
+       Great Work) is still represented by a card. Exile that card before
+       dropping the stack entry. Copies and abilities are independent of
+       their sources, so check the controller of the stack object itself. *)
+    (* CR 603.3d. A required target still awaiting a choice was never
+       announced. Do not keep the UI's placeholder if its chooser leaves. *)
+    let abandoned stack_id =
+      List.exists t.pending_target_choices ~f:(fun (id, chooser, _, _) ->
+        Ids.Stack_item_id.equal id stack_id && Seat.equal chooser seat)
+      || match t.pending_prompt, t.pending_continuation with
+         | Some (chooser, _), Some (Choose_trigger_target { stack_id = id; _ }) ->
+           Ids.Stack_item_id.equal id stack_id && Seat.equal chooser seat
+         | _ -> false
+    in
     t.stack
     <- List.filter t.stack ~f:(fun item ->
-         (not (Seat.equal item.controller seat))
-         && not (Set.mem all_owned_ids item.source_card_id));
+         match item.kind with
+         | Spell { obj_id; is_copy = false; _ } ->
+           if Set.mem all_owned_ids obj_id then false
+           else if Seat.equal item.controller seat then (
+             ignore (move_object_to_zone t (obj_exn t obj_id) ~to_zone:Exile () : Zone.t);
+             false)
+           else true
+         | Triggered _ when abandoned item.stack_id -> false
+         | Spell { is_copy = true; _ } | Triggered _ | Activated _ ->
+           not (Seat.equal item.controller seat));
     t.pending_triggers
-    <- List.filter t.pending_triggers ~f:(fun tr ->
-         (not (Seat.equal tr.controller seat)) && not (Set.mem all_owned_ids tr.source_id));
+    <- List.filter t.pending_triggers ~f:(fun tr -> not (Seat.equal tr.controller seat));
     t.commanders_pending_cz_sba
     <- List.filter t.commanders_pending_cz_sba ~f:(fun cid ->
          not (Set.mem all_owned_ids cid));
@@ -1222,10 +1358,7 @@ let eliminate_player t seat reason =
     else (
       match t.pending_continuation with
       | None -> ()
-      | Some
-          ( Modal_spell_cast { stack_id; _ }
-          | Choose_toxic_deluge_x { stack_id; _ }
-          | Choose_trigger_target { stack_id; _ } ) ->
+      | Some (Choose_trigger_target { stack_id; _ }) ->
         if not
              (List.exists t.stack ~f:(fun s ->
                 Ids.Stack_item_id.equal s.stack_id stack_id))
@@ -1248,7 +1381,7 @@ let eliminate_player t seat reason =
         if obj_removed then clear_pending_prompt ()
       | Some (Opening_keep_or_mull { seat = op_seat } | Opening_bottom { seat = op_seat; _ })
         -> if not (player t op_seat).alive then clear_pending_prompt ()
-      | Some (Resume_choice _ | Choose_for_players _ | Choose_search_land _ | Choose_library_order _ | Choose_equipment _ | Choose_library_end _ | Choose_waker_card _) -> ()
+      | Some (Resume_choice _ | Choose_search_land _ | Choose_library_order _ | Choose_equipment _ | Choose_library_end _ | Choose_waker_card _) -> ()
     );
     ignore (emit t (Player_eliminated { seat; reason }) : Ids.Event_seq.t))
 ;;
@@ -1694,6 +1827,7 @@ let flush_triggers_apnap t =
             ; kind =
                 Triggered
                   { source_id = tr.source_id
+                  ; intervening_if = tr.intervening_if
                   ; label = tr.label
                   ; eff = tr.eff
                   ; trigger_amount = tr.trigger_amount
@@ -1746,14 +1880,26 @@ let flush_triggers_apnap t =
           if not (Target_spec.equal tr.target_spec No_target)
           then (
             let eval = evaluate_battlefield t in
+            let chooser, candidates =
+              match tr.eff, tr.affected_seat with
+              | Oath_land, Some upkeep ->
+                upkeep, oath_targets t ~controller:tr.controller ~upkeep
+              | Oath_land, None -> tr.controller, []
+              | _ ->
+                let exclude_id =
+                  match tr.target_spec with
+                  | Target_other_own_permanent -> Some tr.source_id
+                  | _ -> None
+                in
+                tr.controller,
+                (Cr_engine_targeting.enumerate_targets_for_spec t ~caster:tr.controller
+                   ?exclude_id tr.target_spec
+                 |> List.filter_opt)
+            in
             let cands =
-              let caster = match tr.eff with Oath_land -> t.active_seat | _ -> tr.controller in
-              Cr_engine_targeting.enumerate_targets_for_spec t ~caster ?exclude_id:(match tr.target_spec with Target_other_own_permanent -> Some tr.source_id | _ -> None) tr.target_spec
-              |> List.filter_opt
+              candidates
               |> List.filter ~f:(function
-                | Action.Target.Player s when Dsl.Effect.equal tr.eff Oath_land ->
-                  land_count t s > land_count t t.active_seat
-                | Permanent id when String.equal tr.label "Chandra's Incinerator burn" ->
+                | Action.Target.Permanent id when String.equal tr.label "Chandra's Incinerator burn" ->
                   Option.equal Seat.equal (Some (Map.find_exn eval id).controller) tr.affected_seat
                 | Permanent id when Dsl.Effect.equal tr.eff Torrential_gearhulk_etb ->
                   List.mem (obj_exn t id).oracle.types Instant ~equal:Card.Card_type.equal
@@ -1776,16 +1922,21 @@ let flush_triggers_apnap t =
               t.stack <- { item with target = Some first } :: List.tl_exn t.stack;
               if optional || List.length cands > 1 then
                 t.pending_target_choices
-                <- t.pending_target_choices @ [ stack_id, (match tr.eff with Oath_land -> t.active_seat | _ -> tr.controller), tr.label, cands ]
+                <- t.pending_target_choices @ [ stack_id, chooser, tr.label, cands ]
               else check_ward_trigger t ~caster:seat ~target:(Some first) ~stack_id)))))
 ;;
 
 let run_sbas_and_flush t =
-  run_sbas t;
-  (* Placing a triggered ability with a target on the stack can itself
-     trigger ward. Finish those batches before returning priority. *)
-  while Option.is_none t.outcome && not (List.is_empty t.pending_triggers) do
-    flush_triggers_apnap t;
-    run_sbas t
-  done
+  (* CR 603.3, 704.4. A suspended effect or damage event is still in
+     progress. Its triggers wait until the last nested choice is complete. *)
+  match pending_choice_origin t with
+  | During_resolution _ | Damage_replacement _ -> ()
+  | Standalone ->
+    run_sbas t;
+    (* Placing a triggered ability with a target on the stack can itself
+       trigger ward. Finish those batches before returning priority. *)
+    while Option.is_none t.outcome && not (List.is_empty t.pending_triggers) do
+      flush_triggers_apnap t;
+      run_sbas t
+    done
 ;;

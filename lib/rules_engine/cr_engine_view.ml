@@ -68,6 +68,8 @@ let invariant (t : t) : unit =
           check_player_zone ~seat:s ~zone:Library ~zone_name:"library" p.library;
           check_player_zone ~seat:s ~zone:Hand ~zone_name:"hand" p.hand;
           check_player_zone ~seat:s ~zone:Graveyard ~zone_name:"graveyard" p.graveyard;
+          Set.iter p.emry_castable_artifacts ~f:(fun id ->
+            assert (List.mem p.graveyard id ~equal:Ids.Card_instance_id.equal));
           check_player_zone ~seat:s ~zone:Exile ~zone_name:"exile" p.exile;
           check_player_zone
             ~seat:s
@@ -98,8 +100,27 @@ let invariant (t : t) : unit =
         in
         assert (Zone.equal o.zone Battlefield);
         assert (player t o.owner).alive;
-        assert (player t o.controller).alive;
+        if not (player t o.controller).alive then
+          failwithf "Eliminated player %s still controls permanent #%d"
+            (Seat.to_string o.controller) (Ids.Card_instance_id.to_int o.id) ();
         record_active ~where:"battlefield" id);
+      (* CR 506.4. Do not let a deterministic replay silently assign damage
+         with an attacker or blocker that changed controllers. *)
+      (match t.phase with
+       | Declare_attackers | Declare_blockers | Combat_damage | End_combat
+         when not (List.is_empty t.combat.attacks && List.is_empty t.combat.blocks) ->
+         let eval = evaluate_battlefield t in
+         let check id expected =
+           let ev = Map.find_exn eval id in
+           if not (Seat.equal ev.controller expected) then
+             failwithf "%s remained in combat after changing controllers" ev.name ()
+         in
+         List.iter t.combat.attacks ~f:(fun a -> check a.attacker t.active_seat);
+         List.iter t.combat.blocks ~f:(fun b ->
+           let attack = List.find_exn t.combat.attacks ~f:(fun a ->
+             Ids.Card_instance_id.equal a.attacker b.attacker) in
+           check b.blocker attack.defender)
+       | _ -> ());
       let seen_stack_ids = ref Ids.Stack_item_id.Set.empty in
       List.iter t.stack ~f:(fun item ->
         assert (not (Set.mem !seen_stack_ids item.stack_id));
@@ -127,7 +148,10 @@ let invariant (t : t) : unit =
         then (
           assert (not (Set.mem !active_ids o.id));
           assert (o.is_token || not (player t o.owner).alive))
-        else assert (Set.mem !active_ids o.id));
+        else if not (Set.mem !active_ids o.id) then
+          failwithf "Untracked object #%d in %s owned by %s controlled by %s"
+            (Ids.Card_instance_id.to_int o.id) (Sexp.to_string (Zone.sexp_of_t o.zone))
+            (Seat.to_string o.owner) (Seat.to_string o.controller) ());
       (* b) Referential integrity *)
       List.iter t.battlefield ~f:(fun id ->
         match (obj_exn t id).attached_to with
@@ -136,10 +160,7 @@ let invariant (t : t) : unit =
           assert (List.mem t.battlefield target_id ~equal:Ids.Card_instance_id.equal)
         | None -> ());
       (match t.pending_continuation with
-       | Some
-           ( Modal_spell_cast { stack_id; _ }
-           | Choose_toxic_deluge_x { stack_id; _ }
-           | Choose_trigger_target { stack_id; _ } ) ->
+       | Some (Choose_trigger_target { stack_id; _ }) ->
          assert (
            List.exists t.stack ~f:(fun s -> Ids.Stack_item_id.equal s.stack_id stack_id))
        | Some (Opening_keep_or_mull { seat }) ->
@@ -158,23 +179,38 @@ let invariant (t : t) : unit =
            | Choose_library_end _
            | Choose_waker_card _
            | Resume_choice _
-           | Choose_for_players _
            | Choose_search_land _
            | Choose_library_order _
            | Choose_equipment _
            | Choose_vivi_mana _ )
        | None -> ());
-      if Option.is_some t.pending_continuation
-      then assert (Option.is_some t.pending_prompt);
+      if Option.is_some t.pending_continuation && Option.is_none t.pending_prompt
+      then failwith "A suspended choice has no pending prompt";
       (* c) Decision-boundary quiescence *)
       if Option.is_none t.outcome && Option.is_some t.pending_prompt
       then (
-        let prompt_seat, _ = Option.value_exn t.pending_prompt in
+        let prompt_seat, prompt = Option.value_exn t.pending_prompt in
         assert (List.mem t.seats prompt_seat ~equal:Seat.equal);
-        assert (player t prompt_seat).alive;
+        if not (player t prompt_seat).alive then (
+          let kind =
+            match prompt with
+            | Priority _ -> "priority"
+            | Declare_attackers _ -> "attackers"
+            | Declare_blockers _ -> "blockers"
+            | Choose_options { header; _ } -> header
+          in
+          failwithf "Eliminated player %s was asked for %s" (Seat.to_string prompt_seat) kind ());
         assert (List.mem t.seats t.active_seat ~equal:Seat.equal);
         assert (List.mem t.seats t.priority_seat ~equal:Seat.equal);
-        assert (List.is_empty t.pending_triggers);
+        (match pending_choice_origin t, prompt with
+         | Standalone, _ -> assert (List.is_empty t.pending_triggers)
+         | Damage_replacement _, Choose_options { min_choices = 1; max_choices = 1; _ }
+         | During_resolution _, Choose_options _ ->
+           List.iter t.pending_triggers ~f:(fun tr ->
+             assert (player t tr.controller).alive;
+             assert (Option.is_some (find_obj t tr.source_id)))
+         | Damage_replacement _, _ | During_resolution _, _ ->
+           failwith "Expected a suspended effect or replacement choice");
         List.iter t.seats ~f:(fun s ->
           let p = player t s in
           let assert_no_tokens ids =
@@ -351,7 +387,12 @@ let stats t : Engine_intf.Engine_stats.t =
   ; talk_windows_opened = t.talk_windows_opened
   ; utterances_spoken = t.utterances_spoken
   ; illegal_actions_rejected = t.illegal_actions_rejected
-  ; turns_elapsed = t.turn
+  ; turns_elapsed =
+      (* Cleanup probes the next turn before checking the configured limit.
+         That turn has no Turn_started event and must not inflate averages. *)
+      (match t.outcome with
+       | Some (Draw_turn_limit { max_turns; _ }) -> Int.min t.turn max_turns
+       | _ -> t.turn)
   }
 ;;
 
@@ -380,6 +421,7 @@ let alloc_object
     ; oracle
     ; owner
     ; controller = owner
+    ; control_origin = None
     ; zone
     ; timestamp = ts
     ; is_commander
@@ -442,14 +484,15 @@ let empty_unseated_player () : player_state =
   ; instants_sorceries_cast = 0
   ; great_work_access = false
   ; bauble_draws = []
-  ; life_gained_this_turn = 0
+  ; cant_gain_life_this_turn = false; life_gained_this_turn = 0
   ; life_lost_this_turn = 0
   ; noncombat_damage_dealt_to_opps_this_turn = 0
   ; approaches_cast_this_game = 0
   ; teferis_protection_active = false
   ; no_max_hand_size_forever = false
-  ; emry_castable_artifact = None
-  ; denial_draws = []; locust_returns = []; hexproof_this_turn = false; rad_counters = 0; phased_attachments = []
+  ; emry_castable_artifacts = Ids.Card_instance_id.Set.empty
+  ; denial_draws = []; locust_returns = []; hexproof_this_turn = false; rad_counters = 0
+  ; phase_in_at_untap = []
   }
 ;;
 
@@ -539,14 +582,15 @@ let create
               ; instants_sorceries_cast = 0
               ; great_work_access = false
               ; bauble_draws = []
-              ; life_gained_this_turn = 0
+              ; cant_gain_life_this_turn = false; life_gained_this_turn = 0
               ; life_lost_this_turn = 0
               ; noncombat_damage_dealt_to_opps_this_turn = 0
               ; approaches_cast_this_game = 0
               ; teferis_protection_active = false
               ; no_max_hand_size_forever = false
-              ; emry_castable_artifact = None
-              ; denial_draws = []; locust_returns = []; hexproof_this_turn = false; rad_counters = 0; phased_attachments = []
+              ; emry_castable_artifacts = Ids.Card_instance_id.Set.empty
+              ; denial_draws = []; locust_returns = []; hexproof_this_turn = false; rad_counters = 0
+              ; phase_in_at_untap = []
               })
         in
         let first_seat = List.hd_exn seats in
@@ -848,6 +892,7 @@ module Inspect = struct
       ; oracle
       ; owner
       ; controller = owner
+      ; control_origin = None
       ; zone
       ; timestamp = ts
       ; is_commander = false
@@ -930,7 +975,7 @@ module Inspect = struct
     (obj_exn t attachment_id).attached_to <- Some target_id
   ;;
 
-  let add_continuous_effect t eff = t.active_effects <- eff :: t.active_effects
+  let add_continuous_effect t eff = add_effects t [ eff ]
   let grant_extra_turn t seat = t.extra_turns <- seat :: t.extra_turns
   let add_mana t seat sym n = Mana_pool.add (player t seat).mana_pool sym n
   let run_sbas_and_flush_triggers t = run_sbas_and_flush t

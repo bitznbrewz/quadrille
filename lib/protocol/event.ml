@@ -18,6 +18,12 @@ module Game_outcome = struct
         ; surviving_seats : (Seat.t * int) list
         }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+
+  let to_display_string = function
+    | Draw_turn_limit { surviving_seats = []; _ } ->
+      "Draw (all remaining players were eliminated)"
+    | outcome -> Sexp.to_string (sexp_of_t outcome)
+  ;;
 end
 
 module Decision_source = struct
@@ -381,7 +387,7 @@ let to_transcript_line ~reveal_private t =
       (sprintf
          "%s === GAME OVER: %s ==="
          prefix
-         (Sexp.to_string (Game_outcome.sexp_of_t outcome)))
+         (Game_outcome.to_display_string outcome))
   | Mulligan_taken { seat; mulligans_taken; free } ->
     if free
     then Some (sprintf "%s %s took a free mulligan" prefix (Seat.to_string seat))

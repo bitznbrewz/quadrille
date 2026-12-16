@@ -264,6 +264,8 @@ let event_to_log_entry_with_stack
       match outcome with
       | Winner winner -> sprintf "Game over — %s wins!" (seat_names winner)
       | Draw_loop_detected _ -> "Game over — draw (infinite loop detected)."
+      | Draw_turn_limit { surviving_seats = []; _ } ->
+        "Game over — draw (all remaining players were eliminated)."
       | Draw_turn_limit { max_turns; _ } ->
         sprintf "Game over — draw (turn limit %d reached)." max_turns
     in

@@ -210,6 +210,7 @@ module Target_spec : sig
     | Target_own_gy_artifact
     | Target_own_gy_instant_or_sorcery
     | Target_own_gy_enchantment
+    | Target_own_nonland_permanent
   [@@deriving sexp, compare, equal, hash]
 end
 
@@ -264,6 +265,9 @@ module Cr_object : sig
     ; oracle : Card.Oracle_card.t
     ; owner : Seat.t
     ; mutable controller : Seat.t
+    ; mutable control_origin : Seat.t option [@sexp.option]
+        (** Controller before any layer-2 effect in this battlefield visit.
+            A permanent can enter under a player other than its owner. *)
     ; mutable zone : Zone.t
     ; mutable timestamp : Timestamp.t
     ; is_commander : bool
@@ -305,6 +309,7 @@ module Cr_object : sig
   [@@deriving sexp]
 
   val current_face : t -> Card.Oracle_card.t
+  val base_controller : t -> Seat.t
   val counter_count : t -> Counter_kind.t -> int
   val add_counters : t -> Counter_kind.t -> int -> unit
   val remove_counters : t -> Counter_kind.t -> int -> int

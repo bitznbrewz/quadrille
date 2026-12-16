@@ -51,6 +51,11 @@ module type S = sig
   val deck_name : t -> Seat.t -> string
   val deck_primer : t -> Seat.t -> string
   val advance : t -> Step_result.t
+
+  (** A deterministic action for a timed-out or exhausted bot. Uses the
+      current combat restrictions and requirements. Does not apply the action. *)
+  val fallback_action : t -> Action.Prompt_kind.t -> Action.t
+
   val apply_action : t -> Seat.t -> Action.t -> (unit, string) Result.t
 
   val record_speech

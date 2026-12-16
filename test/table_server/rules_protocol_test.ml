@@ -670,6 +670,13 @@ let%expect_test "Rules_log.event_to_log_entry formats events cleanly and preserv
     ; mk 20 (Mulligan_taken { seat = Seat_0; mulligans_taken = 2; free = false })
     ; mk 21 (Opening_hand_kept { seat = Seat_1; hand_size = 7; bottomed = 0 })
     ; mk 22 (Opening_hand_kept { seat = Seat_0; hand_size = 6; bottomed = 1 })
+    ; mk 23 (Game_ended { outcome = Draw_turn_limit { max_turns = 3; surviving_seats = [] } })
+    ; mk
+        24
+        (Game_ended
+           { outcome =
+               Draw_turn_limit { max_turns = 24; surviving_seats = [ Seat_1, 5; Seat_2, 4 ] }
+           })
     ]
   in
   List.iteri sample_events ~f:(fun i ev ->
@@ -704,5 +711,7 @@ let%expect_test "Rules_log.event_to_log_entry formats events cleanly and preserv
     [Action] bitznbrewz mulligans (mulligan #2).
     [Action] Ghyrson Starn keeps 7 cards.
     [Action] bitznbrewz keeps 6 cards (bottomed 1).
+    [System] Game over — draw (all remaining players were eliminated).
+    [System] Game over — draw (turn limit 24 reached).
     |}]
 ;;

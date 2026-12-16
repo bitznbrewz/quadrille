@@ -15,6 +15,7 @@ val queue_trigger
   -> label:string
   -> ?target:Action.Target.t option
   -> ?target_spec:Target_spec.t
+  -> ?intervening_if:(Timestamp.t * Cr_card_dsl.Trigger_condition.t)
   -> ?trigger_amount:int
   -> ?affected_seat:Seat.t option
   -> ?optional_payment:Cr_card_dsl.Trigger_payment.t option
@@ -28,7 +29,21 @@ val advance_great_work : t -> Cr_object.t -> unit
 val attach_equipment : t -> Cr_object.t -> Ids.Card_instance_id.t option -> unit
 val untap_permanent : t -> Cr_object.t -> unit
 
+val remove_from_combat : t -> Ids.Card_instance_id.t -> unit
 val remove_from_zone : t -> Cr_object.t -> unit
+
+(** Apply a simultaneous set of layer-2 grants, including the associated
+    loss-of-control triggers and combat removals. *)
+val grant_control
+  :  t
+  -> source_id:Ids.Card_instance_id.t
+  -> source_controller:Seat.t
+  -> duration:Duration.t
+  -> (Ids.Card_instance_id.t * Seat.t) list
+  -> unit
+
+val add_effects : t -> Cr_layers.Continuous_effect.t list -> unit
+val expire_effects : t -> f:(Cr_layers.Continuous_effect.t -> bool) -> unit
 
 val enter_battlefield_object
   :  t
@@ -40,6 +55,9 @@ val enter_battlefield_object
   -> ?override_types:Card.Card_type.t list
   -> unit
   -> unit
+
+val check_trigger_condition
+  : t -> obj:Cr_object.t -> controller:Seat.t -> Cr_card_dsl.Trigger_condition.t -> bool
 
 val fire_triggers_for_event
   :  t
@@ -107,3 +125,4 @@ val destroy_permanent
 val run_sbas_and_flush : t -> unit
 
 val land_count : t -> Seat.t -> int
+val oath_targets : t -> controller:Seat.t -> upkeep:Seat.t -> Action.Target.t list

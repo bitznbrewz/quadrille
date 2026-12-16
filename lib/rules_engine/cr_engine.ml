@@ -339,7 +339,11 @@ let rec advance_inner t : Engine_intf.Step_result.t =
 
 and run_priority_step t =
   let seat = t.priority_seat in
-  if not (player t seat).alive
+  (* Turn-based actions (notably combat damage to Khârn) may themselves
+     require a choice. Complete those decisions before offering priority. *)
+  if Option.is_some t.pending_prompt || not (List.is_empty t.pending_target_choices)
+  then advance_inner t
+  else if not (player t seat).alive
   then (
     t.priority_seat <- Option.value (next_alive_seat t seat) ~default:t.active_seat;
     advance_inner t)
@@ -399,6 +403,84 @@ let advance t =
 (* ========================================================================= *)
 (*  Action Execution (`apply_action`)                                        *)
 (* ========================================================================= *)
+
+(* CR 508.1d, 701.38. Goad does not require paying attack taxes. *)
+let free_defenders_for t ~legal_defenders (ev : Evaluated_characteristics.t) =
+  List.filter legal_defenders ~f:(fun d ->
+    not (List.mem ev.cant_attack_seats d ~equal:Seat.equal)
+    && attack_tax_against t ~defender:d ~num_attackers:1 = 0)
+;;
+
+let kharn (ev : Evaluated_characteristics.t) =
+  String.equal ev.name "Khârn the Betrayer" && not ev.abilities_removed
+;;
+
+let attack_requirement t (o : Cr_object.t) ev =
+  Option.first_some o.goaded_by (Option.some_if (kharn ev) t.active_seat)
+;;
+
+let mandatory_attacks t ~eligible_attackers ~legal_defenders =
+  let eval = evaluate_battlefield t in
+  List.filter_map eligible_attackers ~f:(fun attacker ->
+    let open Option.Let_syntax in
+    let%bind o = find_obj t attacker in
+    let%bind ev = Map.find eval attacker in
+    let%bind goader = attack_requirement t o ev in
+    let free = free_defenders_for t ~legal_defenders ev in
+    let%map defender =
+      Option.first_some (List.find free ~f:(fun d -> not (Seat.equal d goader))) (List.hd free)
+    in
+    ({ attacker; defender } : Action.Attack_assignment.t))
+;;
+
+(* CR 509.1b–c. The currently supported evasion restrictions give nested
+   sets of blockers (ground, flying, unblockable). All compulsory blockers
+   that can block can therefore share one attacker. Prefer a plan needing
+   no optional creature, adding one legal partner only for menace. *)
+let block_requirements t ~incoming_attackers ~eligible_blockers =
+  let eval = evaluate_battlefield t in
+  let required = List.filter eligible_blockers ~f:(fun id ->
+    Option.exists (Map.find eval id) ~f:kharn)
+  in
+  if List.is_empty required then [], []
+  else
+    List.fold incoming_attackers ~init:([], []) ~f:(fun ((prev, plan) as best) attacker ->
+      match Map.find eval attacker with
+      | None -> best
+      | Some attacker_ev ->
+        let legal id =
+          match find_obj t id, Map.find eval id with
+          | Some blocker, Some blocker_ev -> can_block ~blocker ~blocker_ev ~attacker_ev
+          | _ -> false
+        in
+        let must = List.filter required ~f:legal in
+        let blockers =
+          match must with
+          | [ only ] when Evaluated_characteristics.has_keyword attacker_ev Menace ->
+            (match List.find eligible_blockers ~f:(fun id ->
+                     not (Ids.Card_instance_id.equal id only) && legal id) with
+             | None -> []
+             | Some partner -> [ only; partner ])
+          | _ -> must
+        in
+        if List.is_empty blockers || List.length must < List.length prev
+           || (List.length must = List.length prev && List.length blockers >= List.length plan)
+        then best
+        else
+          must, List.map blockers ~f:(fun blocker ->
+            ({ blocker; attacker } : Action.Block_assignment.t)))
+;;
+
+let fallback_action t (prompt : Action.Prompt_kind.t) : Action.t =
+  match prompt with
+  | Priority _ -> Pass { standing_yield = None }
+  | Declare_attackers { eligible_attackers; legal_defenders } ->
+    Declare_attackers (mandatory_attacks t ~eligible_attackers ~legal_defenders)
+  | Declare_blockers { incoming_attackers; eligible_blockers } ->
+    Declare_blockers (snd (block_requirements t ~incoming_attackers ~eligible_blockers))
+  | Choose_options { min_choices; options; _ } ->
+    Choose_option_indices (List.init (Int.min min_choices (List.length options)) ~f:Fn.id)
+;;
 
 let rec apply_action_inner t seat (action : Action.t) =
   match t.pending_prompt with
@@ -767,38 +849,9 @@ let rec apply_action_inner t seat (action : Action.t) =
                     Ok ()))))
       | Declare_attackers { eligible_attackers; legal_defenders }, Declare_attackers raw_attacks ->
         let eval = evaluate_battlefield t in
-        (* CR 701.38b: Goaded creatures must attack if able (without being forced to pay
-           mana taxes per CR 508.1d), and must attack a player other than their goader if able.
-           If Match_runner's safe_fallback_action sends [] after 3 rejections, auto-populate
-           mandatory goaded attacks so external runners cannot soft-lock. *)
-        let free_defenders_for ~(attacker_ev : Evaluated_characteristics.t) =
-          List.filter legal_defenders ~f:(fun d ->
-            (not (List.mem attacker_ev.cant_attack_seats d ~equal:Seat.equal))
-            && attack_tax_against t ~defender:d ~num_attackers:1 = 0)
-        in
         let attacks =
           if List.is_empty raw_attacks && t.attack_rejects_on_prompt >= 3
-          then
-            List.filter_map eligible_attackers ~f:(fun aid ->
-              match find_obj t aid, Map.find eval aid with
-              | Some o, Some ev ->
-                (match (if Option.is_none o.goaded_by && String.equal ev.name "Khârn the Betrayer"
-                            && not ev.abilities_removed then Some seat else o.goaded_by) with
-                 | None -> None
-                 | Some goader ->
-                   let free_defs = free_defenders_for ~attacker_ev:ev in
-                   let non_goaders =
-                     List.filter free_defs ~f:(fun d -> not (Seat.equal d goader))
-                   in
-                   let chosen_def =
-                     match non_goaders, free_defs with
-                     | d :: _, _ -> Some d
-                     | [], d :: _ -> Some d
-                     | [], [] -> None
-                   in
-                   Option.map chosen_def ~f:(fun defender ->
-                     ({ attacker = aid; defender } : Action.Attack_assignment.t)))
-              | _ -> None)
+          then mandatory_attacks t ~eligible_attackers ~legal_defenders
           else raw_attacks
         in
         let seen = Ids.Card_instance_id.Hash_set.create () in
@@ -825,11 +878,10 @@ let rec apply_action_inner t seat (action : Action.t) =
             List.find_map eligible_attackers ~f:(fun aid ->
               match find_obj t aid, Map.find eval aid with
               | Some o, Some ev ->
-                (match (if Option.is_none o.goaded_by && String.equal ev.name "Khârn the Betrayer"
-                            && not ev.abilities_removed then Some seat else o.goaded_by) with
+                (match attack_requirement t o ev with
                  | None -> None
                  | Some goader ->
-                   let free_defs = free_defenders_for ~attacker_ev:ev in
+                   let free_defs = free_defenders_for t ~legal_defenders ev in
                    if List.is_empty free_defs
                    then None
                    else (
@@ -994,18 +1046,13 @@ let rec apply_action_inner t seat (action : Action.t) =
               | _ -> Some "Illegal block (Flying / Reach / Unblockable / Cant_block)"))
         in
         let invalid =
-          Option.first_some invalid
-            (List.find_map eligible_blockers ~f:(fun id ->
-               let ev = Map.find_exn eval id in
-               if String.equal ev.name "Khârn the Betrayer" && not ev.abilities_removed
-                  && not (Hash_set.mem seen id)
-                  && List.exists incoming_attackers ~f:(fun attack ->
-                       let a = Map.find_exn eval attack in
-                       let legal blocker = can_block ~blocker:(obj_exn t blocker)
-                         ~blocker_ev:(Map.find_exn eval blocker) ~attacker_ev:a in
-                       legal id && (not (Evaluated_characteristics.has_keyword a Menace)
-                         || List.count eligible_blockers ~f:legal >= 2))
-               then Some "Khârn must block if able" else None))
+          match invalid with
+          | Some _ -> invalid
+          | None ->
+            let required, _ = block_requirements t ~incoming_attackers ~eligible_blockers in
+            Option.some_if
+              (List.exists required ~f:(fun id -> not (Hash_set.mem seen id)))
+              "Khârn must block if able"
         in
         (* Menace check (CR 702.111b): attacker with Menace cannot be blocked by exactly 1 creature *)
         let menace_err =
@@ -1048,52 +1095,8 @@ let rec apply_action_inner t seat (action : Action.t) =
           t.pending_continuation <- None;
           let res =
             match saved_cont with
-           | Some (Resume_choice resume) ->
-             resume indices;
-             run_sbas_and_flush t;
-             Ok ()
-           | Some (Modal_spell_cast { stack_id; modes }) ->
-             let chosen = List.map (List.sort indices ~compare:Int.compare) ~f:(List.nth_exn modes) in
-             let prepared = Dsl.Effect.Sequence (List.map chosen ~f:(fun (_, _, e) -> e)) in
-             let is_instant = List.exists t.stack ~f:(fun item ->
-               Ids.Stack_item_id.equal item.stack_id stack_id &&
-               List.mem (Cr_object.current_face (obj_exn t item.source_card_id)).types Instant
-                 ~equal:Card.Card_type.equal) in
-             let candidates = List.concat_map chosen ~f:(fun (_, spec, _) ->
-               enumerate_targets_for_spec t ~caster:seat ~is_instant spec |> List.filter_opt
-               |> List.filter ~f:(function
-                 | Stack_item id -> not (Ids.Stack_item_id.equal id stack_id)
-                 | _ -> true)) in
-             let target_rule =
-               List.find_map chosen ~f:(fun (_, spec, _) ->
-                 Option.some_if (not (Target_spec.equal spec No_target)) spec)
-               |> Option.value ~default:Target_spec.No_target in
-             let set_targets targets =
-               t.stack <- List.map t.stack ~f:(fun item ->
-                 match item.kind with
-                 | Spell sp when Ids.Stack_item_id.equal item.stack_id stack_id ->
-                   { item with target = List.hd targets; target_rule
-                   ; kind = Spell { sp with prepared = Some prepared; selected = List.drop targets 1 } }
-                 | _ -> item);
-               List.iter targets ~f:(fun target ->
-                 check_ward_trigger t ~caster:seat ~target:(Some target) ~stack_id)
-             in
-             (match chosen with
-              | [ _, _, Target_cant_block_eot ] ->
-                let ids = List.filter_map candidates ~f:(function Permanent id -> Some id | _ -> None) in
-                choose_cards t seat "Choose one or two creatures" ~min:1 ~max:2 ids (fun picks ->
-                  set_targets (List.map picks ~f:(fun id -> Action.Target.Permanent id)))
-              | _ ->
-                if List.length candidates > 1 then (
-                  let describe = function
-                    | Action.Target.Permanent id -> (Cr_object.current_face (obj_exn t id)).name
-                    | Player s -> Seat.to_string s
-                    | Stack_item sid ->
-                      (List.find_exn t.stack ~f:(fun i -> Ids.Stack_item_id.equal sid i.stack_id)).card_name
-                  in
-                  choose_one t seat "Choose a target for the selected mode"
-                    (List.map candidates ~f:describe) (fun i -> set_targets [ List.nth_exn candidates i ]))
-                else set_targets candidates);
+           | Some (Resume_choice { origin; resume }) ->
+             resume_choice t origin resume indices;
              run_sbas_and_flush t;
              Ok ()
            | Some
@@ -1176,31 +1179,6 @@ let rec apply_action_inner t seat (action : Action.t) =
                 : Ids.Event_seq.t);
              run_sbas_and_flush t;
              Ok ()
-           | Some (Choose_toxic_deluge_x { stack_id; x_options }) ->
-             let chosen_x =
-               match indices with
-               | idx :: _ -> Option.value (List.nth x_options idx) ~default:0
-               | [] -> 0
-             in
-             if chosen_x > 0
-             then
-               lose_life
-                 t
-                 seat
-                 chosen_x
-                 ~reason:"Toxic Deluge additional cost"
-                 ~is_payment:true
-                 ();
-             t.stack
-             <- List.map t.stack ~f:(fun item ->
-                  if Ids.Stack_item_id.equal item.stack_id stack_id
-                  then (
-                    match item.kind with
-                    | Spell sp -> { item with kind = Spell { sp with x_value = chosen_x } }
-                    | _ -> item)
-                  else item);
-             run_sbas_and_flush t;
-             Ok ()
            | Some
                (Choose_x_spell_cast
                   { obj_id
@@ -1255,7 +1233,7 @@ let rec apply_action_inner t seat (action : Action.t) =
                   if Ids.Stack_item_id.equal item.stack_id stack_id
                   then (
                     check_ward_trigger t ~caster:item.controller ~target:chosen_target ~stack_id;
-                    { item with target = chosen_target })
+                    retarget t item chosen_target)
                   else item);
              run_sbas_and_flush t;
              Ok ()
@@ -1348,25 +1326,6 @@ let rec apply_action_inner t seat (action : Action.t) =
                enter_battlefield_object t obj ~controller:seat ~aura_target:None ~force_tapped:tapped ());
              let p = player t seat in
              p.library <- shuffle_ids t.rng p.library;
-             run_sbas_and_flush t;
-             Ok ()
-           | Some (Choose_for_players (choice, rest, ids)) ->
-             let idx = List.hd_exn indices in
-             (match choice with
-              | Kwain_draw ->
-                if idx = 0 then (
-                  draw_one t seat;
-                  gain_life t seat 1 ~reason:"Kwain, Itinerant Meddler")
-              | Loot_discard { treasure } ->
-                let obj = obj_exn t (List.nth_exn ids idx) in
-                ignore (move_object_to_zone t obj ~to_zone:Graveyard () : Zone.t);
-                if treasure then ignore (create_token t ~controller:seat Dsl.Token_spec.treasure : Cr_object.t)
-              | Pendant_land ->
-                Option.iter (List.nth ids idx) ~f:(fun id ->
-                  let obj = obj_exn t id in
-                  remove_from_zone t obj;
-                  enter_battlefield_object t obj ~controller:seat ~aura_target:None ()));
-             prompt_players t choice rest;
              run_sbas_and_flush t;
              Ok ()
            | Some (Choose_library_end id) ->
