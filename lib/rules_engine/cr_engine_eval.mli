@@ -37,6 +37,13 @@ val untapped_mana_sources
   -> Seat.t
   -> Cr_mana.Mana_source.t list
 
+val can_equip
+  :  t
+  -> Evaluated_characteristics.t Ids.Card_instance_id.Map.t
+  -> Cr_object.t
+  -> Ids.Card_instance_id.t
+  -> bool
+
 val is_planeswalker_obj : t -> Cr_object.t -> bool
 val is_artifact_permanent : t -> Cr_object.t -> Evaluated_characteristics.t -> bool
 val is_enchantment_permanent : t -> Cr_object.t -> Evaluated_characteristics.t -> bool

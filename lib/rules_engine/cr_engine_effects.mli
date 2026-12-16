@@ -5,7 +5,7 @@ open Quadrille_protocol
 open Cr_engine_state
 
 val resolve_effect
-  :  ?choice:spell_choice
+  :  ?item:stack_item
   -> t
   -> controller:Seat.t
   -> source_id:Ids.Card_instance_id.t

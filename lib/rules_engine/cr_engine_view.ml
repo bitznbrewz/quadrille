@@ -126,6 +126,14 @@ let invariant (t : t) : unit =
         assert (not (Set.mem !seen_stack_ids item.stack_id));
         seen_stack_ids := Set.add !seen_stack_ids item.stack_id;
         assert (Ids.Stack_item_id.(item.stack_id < t.next_stack_id));
+        (* A target may have become illegal since announcement. Its original
+           object version must still be present until the resolution check. *)
+        let cards =
+          List.filter_map (Option.to_list item.target @ additional_targets item.choice)
+            ~f:(function Action.Target.Permanent id -> Some id | Player _ | Stack_item _ -> None)
+        in
+        assert (List.equal Ids.Card_instance_id.equal cards (List.map item.target_versions ~f:fst));
+        assert (Option.is_none item.target || not (Target_spec.equal item.target_rule No_target));
         match item.kind with
         | Spell { obj_id; is_copy = false; _ } ->
           let o =
@@ -231,7 +239,7 @@ let invariant (t : t) : unit =
          | During_resolution _, Choose_options _ ->
            List.iter t.pending_triggers ~f:(fun tr ->
              assert (player t tr.controller).alive;
-             assert (Option.is_some (find_obj t tr.source_id)))
+             assert (Option.is_some (find_obj t tr.source.source_id)))
          | Replacement _, _ | During_resolution _, _ ->
            failwith "Expected a suspended effect or replacement choice")))
 ;;
@@ -1001,6 +1009,7 @@ module Inspect = struct
       (not (List.is_empty t.stack))
       && Option.is_none t.outcome
       && Option.is_none t.pending_prompt
+      && List.is_empty t.pending_target_choices
       && !guard < 64
     do
       incr guard;

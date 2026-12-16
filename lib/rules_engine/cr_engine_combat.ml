@@ -248,7 +248,7 @@ let resolve_combat_damage_step t ~first_strike_only =
                      && not ev.abilities_removed && not (Seat.equal ev.controller t.active_seat)
                      && List.exists !damaged ~f:(fun seat -> not (Seat.equal seat ev.controller)) ->
         queue_trigger t ~source_id:id ~controller:ev.controller ~source_name:ev.name
-          ~label:"Nelly Borca draw" ~target:(Some (Player t.active_seat))
+          ~label:"Nelly Borca draw" ~subject:(Some (Player t.active_seat))
           (Sequence [ Draw 1; Target_player_draws 1 ])
       | _ -> ());
     run_sbas_and_flush t;

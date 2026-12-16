@@ -13,9 +13,9 @@ val queue_trigger
   -> source_name:string
   -> controller:Seat.t
   -> label:string
-  -> ?target:Action.Target.t option
+  -> ?subject:Action.Target.t option
   -> ?target_spec:Target_spec.t
-  -> ?intervening_if:(Timestamp.t * Cr_card_dsl.Trigger_condition.t)
+  -> ?intervening_if:Cr_card_dsl.Trigger_condition.t
   -> ?trigger_amount:int
   -> ?affected_seat:Seat.t option
   -> ?optional_payment:Cr_card_dsl.Trigger_payment.t option
@@ -63,8 +63,7 @@ val enter_battlefield_object
 val enter_battlefield_together
   : t -> ?force_tapped:bool -> (Cr_object.t * Seat.t) list -> unit
 
-val check_trigger_condition
-  : t -> obj:Cr_object.t -> controller:Seat.t -> Cr_card_dsl.Trigger_condition.t -> bool
+val condition_holds : t -> pending_trigger -> bool
 
 val fire_triggers_for_event
   :  t
@@ -73,7 +72,7 @@ val fire_triggers_for_event
   -> ?controller_filter:(Seat.t -> bool)
   -> ?trigger_amount:int
   -> ?affected_seat:Seat.t option
-  -> ?default_target:Action.Target.t option
+  -> ?event_subject:Action.Target.t option
   -> unit
   -> unit
 
@@ -84,6 +83,7 @@ val move_object_to_zone
   -> ?to_top:bool
   -> ?from_destroy:bool
   -> ?is_cost:bool
+  -> ?activating:ability_source
   -> unit
   -> Zone.t
 
@@ -129,7 +129,5 @@ val destroy_permanent
   -> unit
   -> bool
 
+val optional_target : pending_trigger -> bool
 val run_sbas_and_flush : t -> unit
-
-val land_count : t -> Seat.t -> int
-val oath_targets : t -> controller:Seat.t -> upkeep:Seat.t -> Action.Target.t list

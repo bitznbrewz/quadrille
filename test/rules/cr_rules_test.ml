@@ -1813,7 +1813,7 @@ let%expect_test "Headless 4-player Commander game on data/playgroup_pod.json wit
     Tier-0 compression > 30%: true
     Game 1001: outcome=(Winner Seat_2) | has_winner=true | turns=11 | elims=[Seat_3 -> Seat_0 -> Seat_1]
     Batch games played=4 failed=0 finished_with_winner=4
-      Batch[0]: (Winner Seat_1) in 15 turns | elims=[Seat_2 -> Seat_0 -> Seat_3]
+      Batch[0]: (Winner Seat_1) in 14 turns | elims=[Seat_2 -> Seat_0 -> Seat_3]
       Batch[1]: (Winner Seat_3) in 8 turns | elims=[Seat_0 -> Seat_1 -> Seat_2]
       Batch[2]: (Winner Seat_2) in 16 turns | elims=[Seat_1 -> Seat_0 -> Seat_3]
       Batch[3]: (Winner Seat_1) in 15 turns | elims=[Seat_0 -> Seat_2 -> Seat_3]
@@ -3472,13 +3472,19 @@ let%expect_test "Review 2 Items 7 & 10: Lossless eval_cache invalidates on -17 l
   let e2 = Cr_engine.Inspect.evaluated_object eng elenda.id |> Option.value_exn in
   let pt2 = Evaluated_characteristics.effective_power c2, Evaluated_characteristics.effective_power e2 in
   let menace2 = Evaluated_characteristics.has_keyword e2 Menace in
-  (* 10. CR 704.5p: The Reality Chip (Creature Equipment) attached to a creature, then Darksteel Mutation
-     removes its Equipment subtype -> SBA unattaches it cleanly! *)
+  (* 10. An attached Reality Chip stops being a creature (CR 702.151b).
+     Animate it before targeting it with Darksteel Mutation, which removes
+     the Equipment subtype and causes it to unattach (CR 704.5p). *)
   let eng2 = make_test_engine () in
   let chip = Cr_engine.Inspect.put_on_battlefield eng2 ~owner:Seat_0 (find_pod_card pod "The Reality Chip") in
   let bear = Cr_engine.Inspect.put_on_battlefield eng2 ~owner:Seat_0 (find_pod_card pod "Baleful Strix") in
   let mut = Cr_engine.Inspect.put_in_hand eng2 ~owner:Seat_1 (find_pod_card pod "Darksteel Mutation") in
   Cr_engine.Inspect.attach_to eng2 ~attachment_id:chip.id ~target_id:bear.id;
+  Cr_engine.Inspect.add_continuous_effect eng2
+    { id = 80031; source_id = None; source_controller = Seat_0
+    ; timestamp = chip.timestamp + 1; duration = Until_end_of_turn
+    ; filter = Specific chip.id; modification = Add_type Creature; from_static_ability = false
+    };
   Cr_engine.Inspect.add_mana eng2 Seat_1 (Color W) 2;
   Cr_engine.Inspect.set_phase eng2 ~active:Seat_1 Precombat_main;
   (match Cr_engine.advance eng2 with
@@ -4775,6 +4781,12 @@ let%expect_test "Phase 2 review fixes: forced sacrifice, Toxic Deluge -X/-X, vol
   let storm_copy_sid = (List.hd_exn (Cr_engine.Inspect.stack_entries eng_storm)).stack_id in
   (* Strike a deal strictly AFTER Grapeshot was cast (while both copy & original are on the stack) *)
   let deal_agreed_seq = grapeshot_cast_seq + 1 in
+  (match Cr_engine.advance eng_storm with
+   | Needs_decision { seat = Seat_0; prompt = Choose_options { options; _ }; _ } ->
+     let index = List.findi_exn options ~f:(fun _ s -> String.equal s (Seat.to_string Seat_1)) |> fst in
+     Cr_engine.apply_action eng_storm Seat_0 (Choose_option_indices [ index ])
+     |> Result.ok_or_failwith
+   | _ -> failwith "Expected the Storm copy's target choice");
   Cr_engine.Inspect.resolve_all_stack eng_storm;
   let _, storm_deeds = Event.extract_public_deeds_since ~after_seq:0 (Cr_engine.events eng_storm) in
   let storm_dmg_deeds =
@@ -5614,9 +5626,12 @@ let%test_unit "Heliod pays Phyrexian mana and Urabrask needs three instant or so
     let card = I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Instant ] name) in
     I.set_phase t ~active:Seat_0 Precombat_main;
     activate t card name;
+    choose t [ Seat.to_string Seat_1 ];
     I.resolve_all_stack t
   done;
   activate t ura "Transform";
+  I.resolve_all_stack t;
+  choose t [ Seat.to_string Seat_1 ];
   I.resolve_all_stack t;
   assert (String.equal (eval t ura).name "The Great Work");
   assert (not (Evaluated_characteristics.is_creature (eval t ura)));
@@ -5636,6 +5651,7 @@ let%test_unit "Heliod pays Phyrexian mana and Urabrask needs three instant or so
   (* Three instants and three Treasures are one short. Cruise cannot delve itself. *)
   assert (Option.is_none (find t cruise "Treasure Cruise"));
   activate t other "Borrowed instant";
+  choose t [ Seat.to_string Seat_1 ];
   I.resolve_all_stack t;
   assert (Zone.equal other.zone Exile)
 ;;

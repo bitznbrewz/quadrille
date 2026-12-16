@@ -98,7 +98,7 @@ let fire_spell_cast_triggers t ~caster (obj : Cr_object.t) =
           ~source_name:ev.name
           ~controller:caster
           ~label:(ev.name ^ " Prowess")
-          ~target:(Some (Permanent id))
+          ~subject:(Some (Permanent id))
           (Pump_target_eot (1, 1))
       | _ -> ()));
   if is_creature
@@ -155,8 +155,8 @@ let announce t stack_id ?prepared ~target ~target_rule choice =
   t.stack <- List.map t.stack ~f:(fun item ->
     match item.kind with
     | Spell sp when Ids.Stack_item_id.equal item.stack_id stack_id ->
-      { item with target; target_rule
-      ; kind = Spell { sp with choice; target_versions; prepared } }
+      { item with target; target_rule; choice; target_versions
+      ; kind = Spell { sp with prepared } }
     | _ -> item)
 ;;
 
@@ -300,14 +300,14 @@ let finish_cast_spell
                        else Option.value def.aura_target ~default:def.spell_target)
       ; source_card_id = obj.id
       ; target
+      ; choice = No_choice
+      ; target_versions = target_versions t target No_choice
       ; kind =
           Spell
             { obj_id = obj.id
             ; use_overload
             ; x_value = chosen_x
             ; prepared = None
-            ; choice = No_choice
-            ; target_versions = target_versions t target No_choice
             ; is_copy = false
             }
       }
@@ -497,11 +497,8 @@ let finish_cast_spell
          : Ids.Event_seq.t);
       fire_spell_cast_triggers t ~caster:seat obj;
       check_ward_trigger t ~caster:seat ~target ~stack_id;
-      (match item.kind with
-       | Spell { choice; _ } ->
-         List.iter (additional_targets choice) ~f:(fun target ->
-           check_ward_trigger t ~caster:seat ~target:(Some target) ~stack_id)
-       | _ -> ());
+      List.iter (additional_targets item.choice) ~f:(fun target ->
+        check_ward_trigger t ~caster:seat ~target:(Some target) ~stack_id);
       if t.enable_talk && is_high_leverage_card face ~from_command_zone:from_cz
       then
         t.pending_talk
@@ -515,52 +512,62 @@ let finish_cast_spell
 (* Stack resolution *)
 
 type target_check =
+  | Intervening_if_failed
   | All_targets_illegal
   | Resolve of stack_item
 
-(* CR 608.2b. Check the announced targets once before applying any effects.
-   Never promote the second target into a missing first target's role. *)
+(* CR 608.2b. Check every announced target once before applying any effects.
+   Never promote a surviving target into a different role. *)
 let check_targets t (item : stack_item) =
-  let is_legal ?(is_instant = false) spec target =
-    Target_spec.equal spec No_target
-    || List.mem (enumerate_targets_for_spec t ~caster:item.controller ~is_instant spec)
-         (Some target) ~equal:(Option.equal Action.Target.equal)
-  in
   match item.kind with
-  | Spell sp ->
-    let face = Cr_object.current_face (obj_exn t sp.obj_id) in
-    let is_instant = List.mem face.types Instant ~equal:Card.Card_type.equal in
-    let same_object = function
-      | Action.Target.Permanent id ->
-        Option.exists (List.Assoc.find sp.target_versions id ~equal:Ids.Card_instance_id.equal)
-          ~f:(fun stamp -> Timestamp.equal stamp (obj_exn t id).timestamp)
-      | Player _ | Stack_item _ -> true
+  | Triggered tr when not (condition_holds t tr) -> Intervening_if_failed
+  | _ ->
+    let legal candidates target =
+      same_target_object t item target && List.mem candidates target ~equal:Action.Target.equal
     in
-    let legal spec target = same_object target && is_legal ~is_instant spec target in
-    let target = Option.filter item.target ~f:(legal item.target_rule) in
+    let target = Option.filter item.target ~f:(fun target ->
+      legal (primary_candidates t item) target) in
     let choice =
-      match sp.choice with
+      match item.choice with
       | Additional_targets { rule; targets } ->
-        Additional_targets { rule; targets = List.filter targets ~f:(legal rule) }
+        let is_instant = match item.kind with
+          | Spell sp ->
+            List.mem (Cr_object.current_face (obj_exn t sp.obj_id)).types Instant ~equal:Card.Card_type.equal
+          | _ -> false
+        in
+        let candidates = enumerate_targets_for_spec t ~caster:item.controller ~is_instant rule
+          |> List.filter_opt in
+        let targets = List.filter targets ~f:(fun target ->
+          legal candidates target
+          && match item.kind, target with
+             | Triggered { eff = Grasp_of_fate_etb; _ }, Permanent id ->
+               let version = List.Assoc.find_exn item.target_versions id ~equal:Ids.Card_instance_id.equal in
+               Seat.equal (obj_exn t id).controller version.controller_at_choice
+             | _ -> true)
+        in
+        Additional_targets { rule; targets }
       | (No_choice | Promised_gift _) as choice -> choice
     in
     let has_targets primary choice =
       Option.is_some primary || not (List.is_empty (additional_targets choice))
     in
-    if has_targets item.target sp.choice && not (has_targets target choice)
+    if has_targets item.target item.choice && not (has_targets target choice)
     then All_targets_illegal
-    else Resolve { item with target; kind = Spell { sp with choice } }
-  | Triggered _ | Activated _ ->
-    let legal =
-      match item.target, item.kind with
-      | None, _ | _, Triggered { eff = Deathmark (Some _); _ } -> true
-      | Some target, Triggered { eff = Oath_land; affected_seat; _ } ->
-        Option.exists affected_seat ~f:(fun upkeep ->
-          List.mem (oath_targets t ~controller:item.controller ~upkeep) target
-            ~equal:Action.Target.equal)
-      | Some target, _ -> is_legal item.target_rule target
-    in
-    if legal then Resolve item else All_targets_illegal
+    else Resolve { item with target; choice }
+;;
+
+(* Event references bypass targeting restrictions and do not count for
+   CR 608.2b, but a phased-out or returned permanent cannot be affected. *)
+let trigger_argument t item subject =
+  match subject with
+  | None -> item.target
+  | Some (Event_player seat) -> Some (Action.Target.Player seat)
+  | Some (Event_stack_item id) -> Some (Stack_item id)
+  | Some (Event_permanent (id, stamp)) ->
+    let obj = obj_exn t id in
+    Option.some_if
+      (Timestamp.equal obj.timestamp stamp && Zone.equal obj.zone Battlefield && not obj.phased_out)
+      (Action.Target.Permanent id)
 ;;
 
 let resolve_top_of_stack t =
@@ -580,6 +587,7 @@ let resolve_top_of_stack t =
       Exn.protect
         ~f:(fun () ->
           match targets with
+          | Intervening_if_failed -> "Intervening condition no longer met"
           | All_targets_illegal ->
             (match item.kind with
              | Spell { obj_id; is_copy = false; _ } ->
@@ -588,7 +596,7 @@ let resolve_top_of_stack t =
             "No legal targets remain"
           | Resolve item ->
           match item.kind with
-          | Spell { obj_id; use_overload; x_value; prepared; choice; is_copy; _ } ->
+          | Spell { obj_id; use_overload; x_value; prepared; is_copy } ->
             let obj = obj_exn t obj_id in
             let def = lookup_def t obj.oracle in
             if (not is_copy) && Card.Oracle_card.is_permanent obj.oracle
@@ -617,7 +625,7 @@ let resolve_top_of_stack t =
                 else Option.value prepared ~default:def.spell_effect
               in
               let msg =
-                resolve_effect ~choice
+                resolve_effect ~item
                   t
                   ~controller:item.controller
                   ~source_id:obj_id
@@ -661,20 +669,12 @@ let resolve_top_of_stack t =
                      | Error _ -> inst.exile_instead_of_gy <- false))
              | _ -> ());
             "Torrential Gearhulk"
-          (* CR 603.4. Recheck an intervening "if" before resolving. A
-             creature that left and returned is a new object. *)
-          | Triggered { source_id; intervening_if = Some (timestamp, condition); _ }
-            when not (match find_obj t source_id with
-              | Some obj when Timestamp.equal obj.timestamp timestamp ->
-                check_trigger_condition t ~obj ~controller:item.controller condition
-              | _ ->
-                (* A trigger acting on its own source cannot affect a new
-                   incarnation. Other effects can outlive the source. *)
-                (match condition with Self_has_fewer_than_counters _ -> false | _ -> true)) ->
-            "Intervening condition no longer met"
-          | Triggered
-              { source_id; label; eff; trigger_amount; affected_seat; optional_payment; _ }
-            ->
+          | Triggered { source = { source_id; _ }; label; eff; trigger_amount; affected_seat; optional_payment; subject; _ } ->
+            let target = trigger_argument t item subject in
+            let resolve () =
+              resolve_effect ~item t ~controller:item.controller ~source_id ~source_name:label
+                ~target ~x_value:0 ~trigger_amount ~affected_seat eff
+            in
             let payment_cost = function
               | Dsl.Trigger_payment.Affected_player_may_pay_to_prevent tax
               | Controller_may_pay_to_resolve tax -> Cr_mana_cost.make ~generic:tax []
@@ -715,42 +715,10 @@ let resolve_top_of_stack t =
                     t.pending_prompt <- Some (payer, prompt);
                     t.pending_continuation
                     <- Some
-                         (Trigger_payment_prompt
-                            { stack_id = item.origin_stack_id
-                            ; card_name = item.card_name
-                            ; controller = item.controller
-                            ; payer
-                            ; source_id
-                            ; label
-                            ; target = item.target
-                            ; eff
-                            ; trigger_amount
-                            ; affected_seat
-                            ; payment
-                            });
+                         (Trigger_payment_prompt { item; payer; target; payment });
                     "Awaiting optional tax payment choice")
-                  else
-                    resolve_effect
-                      t
-                      ~controller:item.controller
-                      ~source_id
-                      ~source_name:label
-                      ~target:item.target
-                      ~x_value:0
-                      ~trigger_amount
-                      ~affected_seat
-                      eff
-                | _ ->
-                  resolve_effect
-                    t
-                    ~controller:item.controller
-                    ~source_id
-                    ~source_name:label
-                    ~target:item.target
-                    ~x_value:0
-                    ~trigger_amount
-                    ~affected_seat
-                    eff)
+                  else resolve ()
+                | _ -> resolve ())
              | Some
                  (( Controller_may_pay_to_resolve _
                   | Controller_may_pay_hybrid_to_resolve _ ) as payment) ->
@@ -778,37 +746,12 @@ let resolve_top_of_stack t =
                  t.pending_prompt <- Some (item.controller, prompt);
                  t.pending_continuation
                  <- Some
-                      (Trigger_payment_prompt
-                         { stack_id = item.origin_stack_id
-                         ; card_name = item.card_name
-                         ; controller = item.controller
-                         ; payer = item.controller
-                         ; source_id
-                         ; label
-                         ; target = item.target
-                         ; eff
-                         ; trigger_amount
-                         ; affected_seat
-                         ; payment
-                         });
+                      (Trigger_payment_prompt { item; payer = item.controller; target; payment });
                  sprintf "Awaiting optional %s payment choice" cost_str)
                else sprintf "%s declined (insufficient mana)" label
-             | None ->
-               let msg =
-                 resolve_effect
-                   t
-                   ~controller:item.controller
-                   ~source_id
-                   ~source_name:label
-                   ~target:item.target
-                   ~x_value:0
-                   ~trigger_amount
-                   ~affected_seat
-                   eff
-               in
-               msg)
-          | Activated { source_id; label; eff; x_value } ->
-            resolve_effect
+             | None -> resolve ())
+          | Activated { source = { source_id; _ }; label; eff; x_value; _ } ->
+            resolve_effect ~item
               t
               ~controller:item.controller
               ~source_id
@@ -822,7 +765,7 @@ let resolve_top_of_stack t =
     in
     let deferred_trigger_payment =
       match t.pending_continuation with
-      | Some (Trigger_payment_prompt { stack_id = psid; _ }) ->
+      | Some (Trigger_payment_prompt { item = { origin_stack_id = psid; _ }; _ }) ->
         Ids.Stack_item_id.equal psid item.origin_stack_id
       | _ -> false
     in
@@ -854,12 +797,22 @@ let resolve_top_of_stack t =
 let finish_activate_ability t ~seat ~(obj : Cr_object.t)
     ~ability:(ab : Dsl.Activated_ability_def.t) ~payment ~target ~chosen_x =
   let cards = List.filter_map payment ~f:(function Pay_card id -> Some id | _ -> None) in
-  let eff =
+  (* CR 602.2b, 601.2c. Targets are chosen before paying costs, even
+     when a targeted object or the source itself will be sacrificed. *)
+  let source = track_source obj in
+  let target_rule, target, choice =
     match ab.eff, payment with
-    | Activate_donation (kind, _), [ Choose_recipient seat ] ->
-      Dsl.Effect.Activate_donation (kind, Some seat)
-    | _ -> ab.eff
+    | Activate_donation (kind, _), [ Choose_recipient recipient ] ->
+      let rule = donation_rule kind in
+      let player = Action.Target.Player recipient in
+      (match kind with
+       | `Defector | `Yes_man -> rule, Some player, No_choice
+       | `Trader | `Zedruu | `Stiltzkin ->
+         ab.target, target, Additional_targets { rule; targets = [ player ] })
+    | _ -> ab.target, target, No_choice
   in
+  let target_versions = target_versions t target choice in
+  let eff = ab.eff in
   match ab.eff with
   | Crew required when List.sum (module Int) cards ~f:(crew_power t) < required ->
     reject t seat "Selected creatures have insufficient power to crew"
@@ -898,7 +851,7 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
             ignore (move_object_to_zone t (obj_exn t id) ~to_zone ~is_cost:true () : Zone.t)));
        if ab.cost.sacrifice_self
        then
-         ignore (move_object_to_zone t obj ~to_zone:Graveyard ~is_cost:true () : Zone.t);
+         ignore (move_object_to_zone t obj ~to_zone:Graveyard ~is_cost:true ~activating:source () : Zone.t);
        if Zone.equal obj.zone ab.from_zone then (
          obj.activated_this_turn <- obj.activated_this_turn + 1;
          if ab.once_per_turn || Dsl.Activated_ability_def.equal_timing ab.timing Boast then obj.used_abilities <- ab.label :: obj.used_abilities);
@@ -936,12 +889,14 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
            ; controller = seat
            ; card_name = sprintf "%s (%s)" obj.oracle.name ab.label
            ; oracle_text = ab.label
-           ; target_rule = ab.target
+           ; target_rule
            ; source_card_id = obj.id
            ; target
+           ; choice
+           ; target_versions
            ; kind =
                Activated
-                 { source_id = obj.id; label = ab.label; eff; x_value = chosen_x }
+                 { source; label = ab.label; eff; x_value = chosen_x }
            }
          in
          t.stack <- item :: t.stack;

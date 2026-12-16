@@ -65,6 +65,51 @@ let state_progress_hash t =
     , bf_hash )
 ;;
 
+(* Recheck the candidates when the prompt is shown. A player may have
+   left the game since this choice was queued (CR 800.4a). *)
+let prompt_for_target t (stack_id, seat, label, offered) : Engine_intf.Step_result.t option =
+  let matches item = Ids.Stack_item_id.equal item.stack_id stack_id in
+  match List.find t.stack ~f:matches with
+  | None -> None
+  | Some item ->
+    let legal = primary_candidates t item in
+    let candidates = List.filter offered ~f:(List.mem legal ~equal:Action.Target.equal) in
+    let mode =
+      match item.kind with
+      | Triggered { eff = Astarion_end_step; _ } -> `Feed_or_friends
+      | Triggered tr when optional_target tr -> `Up_to_one
+      | Spell _ -> `Copy
+      | Triggered _ | Activated _ -> `Required
+    in
+    if List.is_empty candidates || not (player t seat).alive
+    then (
+      (* CR 603.3d. Optional triggers can resolve with zero targets.
+         A spell copy with no alternatives keeps its original target. *)
+      if Poly.equal mode `Required then t.stack <- List.filter t.stack ~f:(Fn.non matches);
+      None)
+    else (
+      let describe = function
+        | Action.Target.Player s -> Seat.to_string s
+        | Permanent id ->
+          sprintf "%s (#%d)" (Cr_object.current_face (obj_exn t id)).name (Ids.Card_instance_id.to_int id)
+        | Stack_item id -> sprintf "Stack #%d" (Ids.Stack_item_id.to_int id)
+      in
+      let header, min_choices, options =
+        match mode with
+        | `Feed_or_friends ->
+          ( "Astarion — choose Feed or Friends"
+          , 1
+          , List.map candidates ~f:(fun c -> "Feed — " ^ describe c) @ [ "Friends" ] )
+        | `Up_to_one | `Required | `Copy ->
+          ( sprintf "Choose target for %s" label
+          , (match mode with `Up_to_one -> 0 | _ -> 1)
+          , List.map candidates ~f:describe )
+      in
+      let prompt = Action.Prompt_kind.Choose_options { header; min_choices; max_choices = 1; options } in
+      t.pending_prompt <- Some (seat, prompt);
+      t.pending_continuation <- Some (Choose_trigger_target { stack_id; candidates });
+      Some (Needs_decision { seat; tier = Tier_2_strategic; prompt }))
+;;
 
 let rec advance_inner t : Engine_intf.Step_result.t =
   run_sbas_and_flush t;
@@ -149,36 +194,11 @@ let rec advance_inner t : Engine_intf.Step_result.t =
            | None ->
            (* Dequeue any pending trigger target selection before giving priority *)
           (match t.pending_target_choices with
-           | (stack_id, ctrl, label, cands) :: rest_tc ->
-             t.pending_target_choices <- rest_tc;
-             let still_on_stack =
-               List.exists t.stack ~f:(fun s -> Ids.Stack_item_id.equal s.stack_id stack_id)
-             in
-             if (not still_on_stack) || not (player t ctrl).alive
-             then advance_inner t
-             else (
-               let describe_target = function
-                 | Action.Target.Player s -> Seat.to_string s
-                 | Permanent pid ->
-                   (match find_obj t pid with
-                    | Some o -> sprintf "%s (#%d)" (Cr_object.current_face o).name (Ids.Card_instance_id.to_int pid)
-                    | None -> sprintf "Permanent #%d" (Ids.Card_instance_id.to_int pid))
-                 | Stack_item sid -> sprintf "Stack #%d" (Ids.Stack_item_id.to_int sid)
-               in
-               let astarion = String.equal label "Astarion end step" in
-               let prompt =
-                 Action.Prompt_kind.Choose_options
-                   { header = (if astarion then "Astarion — choose Feed or Friends" else sprintf "Choose target for %s" label)
-                   ; min_choices = (if String.equal label "Loran destroy artifact/enchantment" || String.equal label "Witch of the Moors end step" then 0 else 1)
-                   ; max_choices = 1
-                   ; options = (if astarion then
-                       List.map cands ~f:(fun c -> "Feed — " ^ describe_target c) @ [ "Friends" ]
-                       else List.map cands ~f:describe_target)
-                   }
-               in
-               t.pending_prompt <- Some (ctrl, prompt);
-               t.pending_continuation <- Some (Choose_trigger_target { stack_id; candidates = cands });
-               Needs_decision { seat = ctrl; tier = Tier_2_strategic; prompt })
+           | choice :: rest ->
+             t.pending_target_choices <- rest;
+             (match prompt_for_target t choice with
+              | None -> advance_inner t
+              | Some decision -> decision)
            | [] ->
              let h = state_progress_hash t in
              let count = Hashtbl.find t.state_hash_counts h |> Option.value ~default:0 in
@@ -208,7 +228,7 @@ let rec advance_inner t : Engine_intf.Step_result.t =
               fire_triggers_for_event
                 t
                 ~event:On_each_draw_step
-                ~default_target:(Some (Action.Target.Player t.active_seat))
+                ~event_subject:(Some (Action.Target.Player t.active_seat))
                 ();
               run_sbas_and_flush t;
               (match check_game_over t with
@@ -655,13 +675,8 @@ let rec apply_action_inner t seat (action : Action.t) =
             | Some obj ->
               let ab = ability in
               (match activation_options t seat obj ab with
-               | Some (min_choices, max_choices, options) ->
-                 t.pending_internal_choices <- [];
-                 t.pending_prompt <- Some (seat, Choose_options
-                     { header = obj.oracle.name ^ " — " ^ ab.label
-                     ; min_choices; max_choices; options = List.map options ~f:fst });
-                 t.pending_continuation <- Some (Choose_activation_payment
-                     { obj_id; ability; target; candidates = List.map options ~f:snd });
+               | Some options ->
+                 offer_activation_payment t seat obj ability ~target options;
                  Ok ()
                | None ->
                  (match ab.eff with
@@ -746,6 +761,7 @@ let rec apply_action_inner t seat (action : Action.t) =
                  (player t seat).standing_yield <- None;
                  t.pending_prompt <- None;
                  t.pending_internal_choices <- [];
+                 let source = track_source obj in
                  execute_payment_plan t seat plan;
                  ignore (move_object_to_zone t obj ~to_zone:Graveyard ~is_cost:true () : Zone.t);
                  let stack_id = t.next_stack_id in
@@ -759,7 +775,9 @@ let rec apply_action_inner t seat (action : Action.t) =
                     ; source_card_id = obj_id
                     ; target = None
                     ; target_rule = No_target
-                    ; kind = Activated { source_id = obj_id; label = "Cycling"; eff = Draw 1; x_value = 0 }
+                    ; choice = No_choice
+                    ; target_versions = []
+                    ; kind = Activated { source; label = "Cycling"; eff = Draw 1; x_value = 0 }
                     }
                     :: t.stack;
                  t.consecutive_passes <- 0;
@@ -798,6 +816,8 @@ let rec apply_action_inner t seat (action : Action.t) =
                     (player t seat).standing_yield <- None;
                     t.pending_prompt <- None;
                     t.pending_internal_choices <- [];
+                    let source = track_source obj in
+                    let target_versions = target_versions t target No_choice in
                     execute_payment_plan t seat plan;
                     ignore (move_object_to_zone t obj ~to_zone:Graveyard ~is_cost:true () : Zone.t);
                     let stack_id = t.next_stack_id in
@@ -811,7 +831,9 @@ let rec apply_action_inner t seat (action : Action.t) =
                        ; source_card_id = obj_id
                        ; target
                        ; target_rule = ch_spec
-                       ; kind = Activated { source_id = obj_id; label = "Channel"; eff = ch_eff; x_value = 0 }
+                       ; choice = No_choice
+                       ; target_versions
+                       ; kind = Activated { source; label = "Channel"; eff = ch_eff; x_value = 0 }
                        }
                        :: t.stack;
                     t.consecutive_passes <- 0;
@@ -1085,20 +1107,13 @@ let rec apply_action_inner t seat (action : Action.t) =
              resume_choice t origin resume indices;
              run_sbas_and_flush t;
              Ok ()
-           | Some
-               (Trigger_payment_prompt
-                  { stack_id
-                  ; card_name
-                  ; controller
-                  ; payer
-                  ; source_id
-                  ; label
-                  ; target
-                  ; eff
-                  ; trigger_amount
-                  ; affected_seat
-                  ; payment
-                  }) ->
+           | Some (Trigger_payment_prompt { item; payer; target; payment }) ->
+             let { origin_stack_id = stack_id; controller; card_name; _ } = item in
+             let { source = { source_id; _ }; label; eff; trigger_amount; affected_seat; _ } =
+               match item.kind with
+               | Triggered tr -> tr
+               | Spell _ | Activated _ -> assert false
+             in
              let cost =
                match payment with
                | Dsl.Trigger_payment.Affected_player_may_pay_to_prevent tax
@@ -1129,7 +1144,7 @@ let rec apply_action_inner t seat (action : Action.t) =
                t.resolving_stack_context <- Some (stack_id, controller, card_name, deeds_ref);
                Exn.protect
                  ~f:(fun () ->
-                   resolve_effect
+                   resolve_effect ~item
                      t
                      ~controller
                      ~source_id

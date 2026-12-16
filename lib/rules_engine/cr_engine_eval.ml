@@ -15,6 +15,23 @@ let eval_context t : Cr_layers.Eval_context.t =
   }
 ;;
 
+let has_reconfigure (def : Dsl.Card_def.t) =
+  List.exists def.activated ~f:(fun ab -> Dsl.Effect.equal ab.eff Reconfigure_toggle)
+;;
+
+(* CR 301.5c, 701.3b. Whether an Equipment can attach is a separate
+   check from the legality of its creature target. *)
+let can_equip t eval (equipment : Cr_object.t) wearer =
+  match Map.find eval equipment.id, Map.find eval wearer with
+  | Some (eq : Evaluated_characteristics.t), Some creature ->
+    not (Ids.Card_instance_id.equal equipment.id wearer)
+    && List.mem eq.subtypes Equipment ~equal:Subtype.equal
+    && Evaluated_characteristics.is_creature creature
+    && (not (Evaluated_characteristics.is_creature eq)
+        || (not eq.abilities_removed && has_reconfigure (lookup_def t (Cr_object.current_face equipment))))
+  | _ -> false
+;;
+
 let static_effects_for_object
   ~(extra_defs : Dsl.Card_def.t String.Map.t)
   ~(ctx : Cr_layers.Eval_context.t)
@@ -159,7 +176,18 @@ let static_effects_for_object
         else []
       | _ -> [])
   in
-  from_extra_kws @ from_urza_token @ from_statics
+  (* CR 702.151b. Attaching Equipment with reconfigure stops it
+     being a creature for as long as it remains attached. *)
+  let reconfigured =
+    if Option.is_some obj.attached_to && has_reconfigure def then (
+      let types = List.filter (Cr_object.current_face obj).types ~f:(function
+        | Creature -> false | _ -> true) in
+      let subtypes = List.filter obj.subtypes ~f:(function
+        | Creature_type _ | Artifact_creature_type _ -> false | _ -> true) in
+      [ mk 31 (Specific obj.id) (Set_types_and_subtypes { types; subtypes }) ])
+    else []
+  in
+  from_extra_kws @ from_urza_token @ reconfigured @ from_statics
 ;;
 
 let is_effect_currently_active t (eff : Cr_layers.Continuous_effect.t) =
@@ -912,14 +940,9 @@ let enumerate_targets_for_spec
         && obj.dealt_damage_this_turn)
     in
     let dmg_players =
-      List.filter_map (all_seats t) ~f:(fun s ->
-        let sp = player t s in
-        if sp.alive
-           && (Seat.equal caster s || not sp.hexproof_this_turn)
-           && (not sp.teferis_protection_active)
-           && sp.dealt_damage_this_turn
-        then Some (Some (Action.Target.Player s))
-        else None)
+      List.filter all_players ~f:(function
+        | Some (Player s) -> (player t s).dealt_damage_this_turn
+        | _ -> false)
     in
     dmg_permanents @ dmg_players
   | Target_creature -> bf_targets (fun _ ev -> Evaluated_characteristics.is_creature ev)
@@ -998,15 +1021,8 @@ let enumerate_targets_for_spec
       || is_planeswalker_obj t obj)
   | Target_single_target_spell_or_ability ->
     List.filter_map t.stack ~f:(fun item ->
-      let single =
-        match item.kind with
-        | Spell sp -> List.is_empty (additional_targets sp.choice)
-        | Triggered { eff = Deathmark (Some _) | Falcon_give (_ :: _); _ } -> false
-        | _ -> true
-      in
-      if single
-         && Option.is_some item.target
-         && not (Target_spec.equal item.target_rule No_target)
+      (* CR 115.9a counts announced targets, including any now illegal. *)
+      if Option.is_some item.target && List.is_empty (additional_targets item.choice)
       then Some (Some (Action.Target.Stack_item item.stack_id))
       else None)
   | Target_spell -> stack_targets (fun _ _ -> true)

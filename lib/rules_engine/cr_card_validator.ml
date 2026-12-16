@@ -502,7 +502,10 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
             label)
      | _ -> ());
     (match tr.condition with
-     | Always | Controller_gained_three_life | Opp_lost_at_least_2_life_this_turn -> ()
+     | Always | Controller_gained_three_life | Opp_lost_at_least_2_life_this_turn
+     | Self_is_untapped | Self_power_below_mana_spent | Controller_gained_life
+     | Controller_gained_and_lost_life | Controller_controls_four_or_more_artifacts
+     | Affected_player_controls_more_lands -> ()
      | Self_has_at_least_counters (_, n) | Self_has_fewer_than_counters (_, n) ->
        check_nonneg ~label:(label ^ ".condition.count") n);
     (match tr.optional_payment with

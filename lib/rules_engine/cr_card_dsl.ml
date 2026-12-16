@@ -677,6 +677,12 @@ module Trigger_condition = struct
     | Controller_gained_three_life
     | Self_has_at_least_counters of Counter_kind.t * int
     | Self_has_fewer_than_counters of Counter_kind.t * int
+    | Self_is_untapped
+    | Self_power_below_mana_spent
+    | Controller_gained_life
+    | Controller_gained_and_lost_life
+    | Controller_controls_four_or_more_artifacts
+    | Affected_player_controls_more_lands
   [@@deriving sexp, compare, equal]
 end
 
@@ -1511,7 +1517,7 @@ let all_card_defs : Card_def.t list =
       "Archaeomancer's Map"
       ~triggers:
         [ trig ~label:"Archaeomancer's Map search Plains" On_etb_self (Search_basic_to_hand (Plains, 2))
-        ; trig ~label:"Map — land" On_etb_opp_land Map_land ]
+        ; trig ~label:"Map — land" ~condition:Affected_player_controls_more_lands On_etb_opp_land Map_land ]
   ; base_def
       ~coverage:Full
       "Bolas's Citadel"
@@ -1585,7 +1591,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Howling Mine"
-      ~triggers:[ trig ~label:"Howling Mine draw" ~requires_untapped:true On_each_draw_step (Target_player_draws 1) ]
+      ~triggers:[ trig ~label:"Howling Mine draw" ~condition:Self_is_untapped On_each_draw_step (Target_player_draws 1) ]
   ; base_def
       ~coverage:Full
       "Ichor Wellspring"
@@ -1888,7 +1894,13 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Lunar Convocation"
-      ~triggers:[ trig ~label:"Lunar Convocation end step" On_your_end_step Lunar_convocation_end_step ]
+      ~triggers:
+        [ trig ~label:"Lunar Convocation end step" ~condition:Controller_gained_life
+            On_your_end_step (Each_opp_loses_life 1)
+        ; trig ~label:"Lunar Convocation Bat" ~condition:Controller_gained_and_lost_life
+            On_your_end_step
+            (Create_tokens { token = Token_spec.bat_1_1_flying; count = 1; for_opponent = false })
+        ]
       ~activated:
         [ act
             ~label:"Pay 1B + 2 life: Draw"
@@ -2216,7 +2228,8 @@ let all_card_defs : Card_def.t list =
       "Golbez, Crystal Collector"
       ~triggers:
         [ trig ~label:"Golbez surveil 1" On_etb_own_artifact (Surveil 1)
-        ; trig ~label:"Golbez end step" ~target:Target_own_gy_creature On_your_end_step Golbez_end_step
+        ; trig ~label:"Golbez end step" ~target:Target_own_gy_creature
+            ~condition:Controller_controls_four_or_more_artifacts On_your_end_step Golbez_end_step
         ]
   ; base_def
       ~coverage:Full
@@ -2320,7 +2333,7 @@ let all_card_defs : Card_def.t list =
       "Liberator, Urza's Battlethopter"
       ~extra_keywords:[ Flash; Flying ]
       ~statics:[ Grant_flash_to_artifacts_colorless ]
-      ~triggers:[ trig ~label:"Liberator grow" On_you_cast_any_spell (Add_counters_self (Plus_one, 1)) ]
+      ~triggers:[ trig ~label:"Liberator grow" ~condition:Self_power_below_mana_spent On_you_cast_any_spell (Add_counters_self (Plus_one, 1)) ]
   ; base_def
       ~coverage:Full
       "Liesa, Shroud of Dusk"
@@ -2682,7 +2695,8 @@ let all_card_defs : Card_def.t list =
       ~coverage:Full
       "Witch of the Moors"
       ~extra_keywords:[ Deathtouch ]
-      ~triggers:[ trig ~label:"Witch of the Moors end step" ~target:Target_own_gy_creature On_your_end_step Witch_of_the_moors_end_step ]
+      ~triggers:[ trig ~label:"Witch of the Moors end step" ~target:Target_own_gy_creature
+                    ~condition:Controller_gained_life On_your_end_step Witch_of_the_moors_end_step ]
   ; base_def
       ~coverage:Full
       "Yes Man, Personal Securitron"

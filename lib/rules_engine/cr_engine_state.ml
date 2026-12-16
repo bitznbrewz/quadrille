@@ -35,13 +35,37 @@ type internal_action =
       ; target : Action.Target.t option
       }
 
-type pending_trigger =
+(* A subject is fixed by the triggering event (e.g. Ghyrson or ward). It
+   is not a chosen target, even when the effect uses the same operation. *)
+type trigger_subject =
+  | Event_permanent of Ids.Card_instance_id.t * Timestamp.t
+  | Event_player of Seat.t
+  | Event_stack_item of Ids.Stack_item_id.t
+
+(* CR 113.7a, 608.2h. An ability outlives its source. Record only
+   information needed by pending abilities at the moment the source leaves.
+   [became] identifies the immediate destination object for CR 400.7e. *)
+type source_snapshot =
+  { characteristics : Evaluated_characteristics.t option
+  ; counters : int Counter_kind.Map.t
+  ; tapped : bool
+  ; was_attached_to : (Ids.Card_instance_id.t * Timestamp.t) option
+  ; became : Timestamp.t
+  }
+
+type ability_source =
   { source_id : Ids.Card_instance_id.t
+  ; source_timestamp : Timestamp.t
+  ; mutable last_known : source_snapshot option
+  }
+
+type pending_trigger =
+  { source : ability_source
   ; controller : Seat.t
   ; label : string
-  ; target : Action.Target.t option
+  ; subject : trigger_subject option
   ; target_spec : Target_spec.t
-  ; intervening_if : (Timestamp.t * Dsl.Trigger_condition.t) option
+  ; intervening_if : Dsl.Trigger_condition.t
   ; eff : Dsl.Effect.t
   ; trigger_amount : int
   ; affected_seat : Seat.t option
@@ -50,7 +74,7 @@ type pending_trigger =
 
 (* Only Additional_targets contributes to ward, retargeting and CR 608.2b.
    An empty list after filtering retains the announced split of Forked Bolt. *)
-type spell_choice =
+type stack_choice =
   | No_choice
   | Promised_gift of Seat.t
   | Additional_targets of { rule : Target_spec.t; targets : Action.Target.t list }
@@ -60,26 +84,21 @@ type stack_kind =
       { obj_id : Ids.Card_instance_id.t
       ; use_overload : bool
       ; x_value : int
-      ; choice : spell_choice
-      ; target_versions : (Ids.Card_instance_id.t * Timestamp.t) list
       ; prepared : Dsl.Effect.t option
       ; is_copy : bool
       }
-  | Triggered of
-      { source_id : Ids.Card_instance_id.t
-      ; intervening_if : (Timestamp.t * Dsl.Trigger_condition.t) option
-      ; label : string
-      ; eff : Dsl.Effect.t
-      ; trigger_amount : int
-      ; affected_seat : Seat.t option
-      ; optional_payment : Dsl.Trigger_payment.t option
-      }
+  | Triggered of pending_trigger
   | Activated of
-      { source_id : Ids.Card_instance_id.t
+      { source : ability_source
       ; label : string
       ; eff : Dsl.Effect.t
       ; x_value : int
       }
+
+type target_version =
+  { stamp : Timestamp.t
+  ; controller_at_choice : Seat.t
+  }
 
 type stack_item =
   { stack_id : Ids.Stack_item_id.t
@@ -90,6 +109,8 @@ type stack_item =
   ; source_card_id : Ids.Card_instance_id.t
   ; target : Action.Target.t option
   ; target_rule : Target_spec.t
+  ; choice : stack_choice
+  ; target_versions : (Ids.Card_instance_id.t * target_version) list
   ; kind : stack_kind
   }
 
@@ -128,16 +149,9 @@ type choice_continuation =
       ; candidates : payment_option list
       }
   | Trigger_payment_prompt of
-      { stack_id : Ids.Stack_item_id.t
-      ; card_name : string
-      ; controller : Seat.t
+      { item : stack_item
       ; payer : Seat.t
-      ; source_id : Ids.Card_instance_id.t
-      ; label : string
       ; target : Action.Target.t option
-      ; eff : Dsl.Effect.t
-      ; trigger_amount : int
-      ; affected_seat : Seat.t option
       ; payment : Dsl.Trigger_payment.t
       }
   | Choose_x_spell_cast of
@@ -358,6 +372,20 @@ let obj_exn t id = Hashtbl.find_exn t.objects id
 let find_obj t id = Hashtbl.find t.objects id
 let lookup_def t oracle = Dsl.lookup ~extra_defs:t.extra_defs oracle
 
+let track_source (obj : Cr_object.t) =
+  { source_id = obj.id; source_timestamp = obj.timestamp; last_known = None }
+;;
+
+let ability_source item =
+  match item.kind with
+  | Spell _ -> None
+  | Activated { source; _ } | Triggered { source; _ } -> Some source
+;;
+
+let same_source_object t source =
+  Timestamp.equal (obj_exn t source.source_id).timestamp source.source_timestamp
+;;
+
 let additional_targets = function
   | Additional_targets { targets; _ } -> targets
   | No_choice | Promised_gift _ -> []
@@ -366,16 +394,27 @@ let additional_targets = function
 (* CR 400.7. Instance IDs survive a zone change, the target does not. *)
 let target_versions t target choice =
   List.filter_map (Option.to_list target @ additional_targets choice) ~f:(function
-    | Action.Target.Permanent id -> Some (id, (obj_exn t id).timestamp)
+    | Action.Target.Permanent id ->
+      let o = obj_exn t id in
+      Some (id, { stamp = o.timestamp; controller_at_choice = o.controller })
     | Player _ | Stack_item _ -> None)
 ;;
 
+let same_target_object t item = function
+  | Action.Target.Permanent id ->
+    Option.exists (List.Assoc.find item.target_versions id ~equal:Ids.Card_instance_id.equal)
+      ~f:(fun version -> Timestamp.equal version.stamp (obj_exn t id).timestamp)
+  | Player _ | Stack_item _ -> true
+;;
+
+(* Changing one target never renews any of the other targets. *)
 let retarget t item target =
-  match item.kind with
-  | Spell sp ->
-    let target_versions = target_versions t target sp.choice in
-    { item with target; kind = Spell { sp with target_versions } }
-  | Triggered _ | Activated _ -> { item with target }
+  let others =
+    match item.target with
+    | Some (Permanent id) -> List.Assoc.remove item.target_versions id ~equal:Ids.Card_instance_id.equal
+    | _ -> item.target_versions
+  in
+  { item with target; target_versions = target_versions t target No_choice @ others }
 ;;
 
 let prune_effect_provenance t =

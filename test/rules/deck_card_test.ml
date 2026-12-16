@@ -969,6 +969,7 @@ let%test_unit "The Great Work exiles a borrowed spell on the stack when its cast
     in
     I.add_mana t Seat_0 (Color B) 2;
     activate t ~target:(Permanent victim.id) borrowed "[GY]";
+    choose t [ Seat.to_string Seat_3 ];
     assert (Zone.equal borrowed.zone Stack && Seat.equal borrowed.controller Seat_0);
     I.set_life t leaving 0;
     I.run_sbas_and_flush_triggers t;
