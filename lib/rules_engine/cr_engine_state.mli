@@ -49,12 +49,20 @@ type pending_trigger =
   ; optional_payment : Dsl.Trigger_payment.t option
   }
 
+(* Only Additional_targets contributes to ward, retargeting and CR 608.2b.
+   An empty list after filtering retains the announced split of Forked Bolt. *)
+type spell_choice =
+  | No_choice
+  | Promised_gift of Seat.t
+  | Additional_targets of { rule : Target_spec.t; targets : Action.Target.t list }
+
 type stack_kind =
   | Spell of
       { obj_id : Ids.Card_instance_id.t
       ; use_overload : bool
       ; x_value : int
-      ; selected : Action.Target.t list
+      ; choice : spell_choice
+      ; target_versions : (Ids.Card_instance_id.t * Timestamp.t) list
       ; prepared : Dsl.Effect.t option
       ; is_copy : bool
       }
@@ -332,6 +340,10 @@ val deck_primer : t -> Seat.t -> string
 val next_ts : t -> int
 val next_eff_id : t -> int
 val obj_exn : t -> Ids.Card_instance_id.t -> Cr_object.t
+val additional_targets : spell_choice -> Action.Target.t list
+val target_versions
+  : t -> Action.Target.t option -> spell_choice -> (Ids.Card_instance_id.t * Timestamp.t) list
+val retarget : t -> stack_item -> Action.Target.t option -> stack_item
 val find_obj : t -> Ids.Card_instance_id.t -> Cr_object.t option
 val lookup_def : t -> Card.Oracle_card.t -> Dsl.Card_def.t
 val prune_effect_provenance : t -> unit

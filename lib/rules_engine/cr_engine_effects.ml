@@ -84,7 +84,7 @@ let pendant_land t seat =
 ;;
 
 let rec resolve_effect
-  ?(selected : Action.Target.t list = [])
+  ?(choice = No_choice)
   t
   ~(controller : Seat.t)
   ~(source_id : Ids.Card_instance_id.t)
@@ -98,6 +98,8 @@ let rec resolve_effect
   =
   let eval = evaluate_battlefield t in
   let p = player t controller in
+  let selected = additional_targets choice in
+  let gift = match choice with Promised_gift s -> Some s | _ -> None in
   let transfer changes =
     grant_control t ~source_id ~source_controller:controller ~duration:Permanent_indefinite changes
   in
@@ -131,7 +133,7 @@ let rec resolve_effect
     let rec run = function
       | [] -> ()
       | e :: rest ->
-        ignore (resolve_effect ~selected t ~controller ~source_id ~source_name ~target ~x_value
+        ignore (resolve_effect ~choice t ~controller ~source_id ~source_name ~target ~x_value
                   ~trigger_amount ~affected_seat e : string);
         if not (List.is_empty rest) then after_choice t (fun () -> run rest)
     in
@@ -140,7 +142,7 @@ let rec resolve_effect
   | May optional_eff ->
     choose_one t controller source_name [ "Accept"; "Decline" ] (fun i ->
       if i = 0 then
-        ignore (resolve_effect ~selected t ~controller ~source_id ~source_name ~target ~x_value
+        ignore (resolve_effect ~choice t ~controller ~source_id ~source_name ~target ~x_value
                   ~trigger_amount ~affected_seat optional_eff : string));
     source_name
   | Look_at_hand ->
@@ -335,9 +337,9 @@ let rec resolve_effect
        if lost > 0 then gain_life t controller n ~reason:source_name;
        sprintf "Drained %s for %d" (Seat.to_string victim) n
      | _ -> "No affected opponent")
-  | Deal_damage_to_target 2 when String.equal source_name "Forked Bolt" && not (List.is_empty selected) ->
+  | Deal_damage_to_target 2 when String.equal source_name "Forked Bolt"
+                                 && (match choice with Additional_targets _ -> true | _ -> false) ->
     List.iter (Option.to_list target @ selected) ~f:(fun chosen ->
-      if still_legal Any_target chosen then
       ignore (resolve_effect t ~controller ~source_id ~source_name ~target:(Some chosen)
                 ~x_value ~trigger_amount ~affected_seat (Deal_damage_to_target 1) : string));
     source_name
@@ -1026,7 +1028,7 @@ let rec resolve_effect
      | _ -> "No target")
   | Target_cant_block_eot ->
     List.iter (Option.to_list target @ selected) ~f:(function
-      | Action.Target.Permanent id when still_legal Target_creature (Permanent id) ->
+      | Action.Target.Permanent id ->
         (obj_exn t id).cant_block_this_turn <- true
       | _ -> ());
     source_name
@@ -1062,15 +1064,13 @@ let rec resolve_effect
              check_ward_trigger t ~caster:item.controller ~target:(List.nth candidates i) ~stack_id:sid;
              t.stack <- List.map t.stack ~f:(fun current ->
                if Ids.Stack_item_id.equal current.stack_id sid
-               then { current with target = List.nth candidates i }
+               then retarget t current (List.nth candidates i)
                else current)))
      | _ -> ());
     source_name
   | Donate_target_to_opponent ->
     (match target, selected with
-     | Some (Permanent id), [ Player opp ]
-       when still_legal Opponent_player (Player opp)
-            && still_legal Target_own_permanent (Permanent id) ->
+     | Some (Permanent id), [ Player opp ] ->
        transfer [ id, opp ];
        sprintf "%s gained control of %s" (Seat.to_string opp) (obj_exn t id).oracle.name
      | _ -> "No valid donation target")
@@ -1100,9 +1100,7 @@ let rec resolve_effect
     sprintf "Rolled %d for Treasures and passed right" roll
   | Exchange_control_targets ->
     (match target, selected with
-     | Some (Permanent left), [ Permanent right ]
-       when still_legal Target_permanent (Permanent left)
-            && still_legal Target_permanent (Permanent right) ->
+     | Some (Permanent left), [ Permanent right ] ->
        let a = Map.find_exn eval left and b = Map.find_exn eval right in
        if Seat.equal a.controller b.controller
           || not (List.exists a.types ~f:(List.mem b.types ~equal:Card.Card_type.equal))
@@ -1325,11 +1323,10 @@ let rec resolve_effect
       match Map.find eval id with
       | Some ev when Seat.equal ev.controller controller &&
           (protect || (not (Evaluated_characteristics.is_land ev)
-            && List.mem selected (Permanent id) ~equal:Action.Target.equal)) -> phase id
+            && List.mem (Option.to_list target @ selected) (Permanent id) ~equal:Action.Target.equal)) -> phase id
       | _ -> ());
     source_name
   | Dawns_truce ->
-    let gift = match selected with Player s :: _ -> Some s | _ -> None in
     Option.iter gift ~f:(draw_one t);
     p.hexproof_this_turn <- true;
     let grant kw = add_eot_effect t ~source_id:(Some source_id) ~source_controller:controller
@@ -1487,7 +1484,6 @@ let rec resolve_effect
     join 0 (apnap_order_in_game t ~active:controller);
     source_name
   | Starfall_invocation ->
-    let gift = match selected with Player s :: _ -> Some s | _ -> None in
     Option.iter gift ~f:(draw_one t);
     let victims = List.filter t.battlefield ~f:(fun id ->
       Option.exists (Map.find eval id) ~f:Evaluated_characteristics.is_creature) in

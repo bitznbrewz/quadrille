@@ -48,12 +48,20 @@ type pending_trigger =
   ; optional_payment : Dsl.Trigger_payment.t option
   }
 
+(* Only Additional_targets contributes to ward, retargeting and CR 608.2b.
+   An empty list after filtering retains the announced split of Forked Bolt. *)
+type spell_choice =
+  | No_choice
+  | Promised_gift of Seat.t
+  | Additional_targets of { rule : Target_spec.t; targets : Action.Target.t list }
+
 type stack_kind =
   | Spell of
       { obj_id : Ids.Card_instance_id.t
       ; use_overload : bool
       ; x_value : int
-      ; selected : Action.Target.t list
+      ; choice : spell_choice
+      ; target_versions : (Ids.Card_instance_id.t * Timestamp.t) list
       ; prepared : Dsl.Effect.t option
       ; is_copy : bool
       }
@@ -345,6 +353,26 @@ let next_eff_id t =
 let obj_exn t id = Hashtbl.find_exn t.objects id
 let find_obj t id = Hashtbl.find t.objects id
 let lookup_def t oracle = Dsl.lookup ~extra_defs:t.extra_defs oracle
+
+let additional_targets = function
+  | Additional_targets { targets; _ } -> targets
+  | No_choice | Promised_gift _ -> []
+;;
+
+(* CR 400.7. Instance IDs survive a zone change, the target does not. *)
+let target_versions t target choice =
+  List.filter_map (Option.to_list target @ additional_targets choice) ~f:(function
+    | Action.Target.Permanent id -> Some (id, (obj_exn t id).timestamp)
+    | Player _ | Stack_item _ -> None)
+;;
+
+let retarget t item target =
+  match item.kind with
+  | Spell sp ->
+    let target_versions = target_versions t target sp.choice in
+    { item with target; kind = Spell { sp with target_versions } }
+  | Triggered _ | Activated _ -> { item with target }
+;;
 
 let prune_effect_provenance t =
   if not (Map.is_empty t.effect_provenance)

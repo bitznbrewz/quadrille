@@ -958,6 +958,9 @@ let enumerate_targets_for_spec
       (not (Seat.equal ev.controller caster))
       && not (Evaluated_characteristics.is_land ev))
   | Target_own_permanent -> bf_targets (fun _ ev -> Seat.equal ev.controller caster)
+  | Target_own_nonland_permanent ->
+    bf_targets (fun _ ev ->
+      Seat.equal ev.controller caster && not (Evaluated_characteristics.is_land ev))
   | Target_other_own_permanent -> bf_targets (fun _ ev -> Seat.equal ev.controller caster)
   | Target_own_artifact_creature_or_land ->
     bf_targets (fun obj ev ->
@@ -982,7 +985,7 @@ let enumerate_targets_for_spec
     List.filter_map t.stack ~f:(fun item ->
       let single =
         match item.kind with
-        | Spell sp -> List.is_empty sp.selected
+        | Spell sp -> List.is_empty (additional_targets sp.choice)
         | Triggered { eff = Deathmark (Some _) | Falcon_give (_ :: _); _ } -> false
         | _ -> true
       in

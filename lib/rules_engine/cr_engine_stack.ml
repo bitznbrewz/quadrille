@@ -150,6 +150,26 @@ let fire_spell_cast_triggers t ~caster (obj : Cr_object.t) =
       ())
 ;;
 
+let announce t stack_id ?prepared ~target ~target_rule choice =
+  let target_versions = target_versions t target choice in
+  t.stack <- List.map t.stack ~f:(fun item ->
+    match item.kind with
+    | Spell sp when Ids.Stack_item_id.equal item.stack_id stack_id ->
+      { item with target; target_rule
+      ; kind = Spell { sp with choice; target_versions; prepared } }
+    | _ -> item)
+;;
+
+let announce_targets t stack_id ?prepared rule targets =
+  let primary = List.hd targets in
+  let choice =
+    match List.drop targets 1 with
+    | [] -> No_choice
+    | targets -> Additional_targets { rule; targets }
+  in
+  announce t stack_id ?prepared ~target:primary ~target_rule:rule choice
+;;
+
 (* CR 601.2b–c. A modal spell cannot target itself. Keep the mode and its
    targets together while the caster answers the prompts, before mana is spent. *)
 let choose_modes t ~seat ~stack_id ~is_instant ~header ~min ~max modes =
@@ -170,14 +190,7 @@ let choose_modes t ~seat ~stack_id ~is_instant ~header ~min ~max modes =
         Option.some_if (not (Target_spec.equal spec No_target)) spec)
       |> Option.value ~default:Target_spec.No_target
     in
-    let set_targets targets =
-      t.stack <- List.map t.stack ~f:(fun item ->
-        match item.kind with
-        | Spell sp when Ids.Stack_item_id.equal item.stack_id stack_id ->
-          { item with target = List.hd targets; target_rule
-          ; kind = Spell { sp with prepared = Some prepared; selected = List.drop targets 1 } }
-        | _ -> item)
-    in
+    let set_targets = announce_targets t stack_id ~prepared target_rule in
     match chosen with
     | [ _, _, Target_cant_block_eot ] ->
       let ids = List.filter_map candidates ~f:(function Permanent id -> Some id | _ -> None) in
@@ -292,46 +305,44 @@ let finish_cast_spell
             { obj_id = obj.id
             ; use_overload
             ; x_value = chosen_x
-            ; prepared = None; selected = []
+            ; prepared = None
+            ; choice = No_choice
+            ; target_versions = target_versions t target No_choice
             ; is_copy = false
             }
       }
     in
     t.stack <- item :: t.stack;
-    let select selected =
-      t.stack <- List.map t.stack ~f:(fun entry ->
-        match entry.kind with
-        | Spell sp when Ids.Stack_item_id.equal entry.stack_id stack_id ->
-          { entry with kind = Spell { sp with selected } }
-        | _ -> entry)
-    in
-    let cards header ~min ~max spec filter =
-      let ids = enumerate_targets_for_spec t ~caster:seat spec
+    let select = announce t stack_id ~target ~target_rule:item.target_rule in
+    let cards header ~min ~max spec filter finish =
+      let ids = enumerate_targets_for_spec t ~caster:seat ~is_instant spec
         |> List.filter_map ~f:(function Some (Permanent id) when filter id -> Some id | _ -> None)
       in
       choose_cards t seat header ~min ~max ids (fun picks ->
-        select (List.map picks ~f:(fun id -> Action.Target.Permanent id)))
+        finish (List.map picks ~f:(fun id -> Action.Target.Permanent id)))
     in
     let eval = evaluate_battlefield t in
     (match def.spell_effect, target with
      | (Dawns_truce | Starfall_invocation), _ ->
        let opps = opponents_in_game t seat in
        choose_one t seat "Promise a gift?" ("No gift" :: List.map opps ~f:Seat.to_string)
-         (fun i -> if i > 0 then select [ Player (List.nth_exn opps (i - 1)) ])
+         (fun i -> if i > 0 then select (Promised_gift (List.nth_exn opps (i - 1))))
      | Donate_target_to_opponent, _ ->
        let opps = enumerate_targets_for_spec t ~caster:seat Opponent_player |> List.filter_opt in
        choose_one t seat "Choose an opponent" (List.map opps ~f:(function
          | Player s -> Seat.to_string s | _ -> assert false))
-         (fun i -> select [ List.nth_exn opps i ])
+         (fun i -> select (Additional_targets { rule = Opponent_player; targets = [ List.nth_exn opps i ] }))
      | Exchange_control_targets, Some (Permanent first) ->
        let a = Map.find_exn eval first in
        cards "Choose a second permanent sharing a type" ~min:1 ~max:1 Target_permanent (fun id ->
          not (Ids.Card_instance_id.equal id first)
          && List.exists a.types ~f:(fun ty ->
              List.mem (Map.find_exn eval id).types ty ~equal:Card.Card_type.equal))
+         (fun targets -> select (Additional_targets { rule = Target_permanent; targets }))
      | Clever_concealment, _ ->
        cards "Choose nonland permanents to phase out" ~min:0 ~max:(List.length t.battlefield)
-         Target_own_permanent (fun id -> not (Evaluated_characteristics.is_land (Map.find_exn eval id)))
+         Target_own_nonland_permanent (Fn.const true)
+         (announce_targets t stack_id Target_own_nonland_permanent)
      | Deal_damage_to_target 2, Some first when String.equal obj.oracle.name "Forked Bolt" ->
        let others = enumerate_targets_for_spec t ~caster:seat Any_target |> List.filter_opt
          |> List.filter ~f:(fun c -> not (Action.Target.equal c first)) in
@@ -342,7 +353,8 @@ let finish_cast_spell
        in
        choose_one t seat "Divide damage" ("Deal 2 to the first target" ::
          List.map others ~f:(fun c -> "Split with " ^ describe c))
-         (fun i -> if i > 0 then select [ List.nth_exn others (i - 1) ])
+         (fun i -> if i > 0 then select (Additional_targets
+           { rule = Any_target; targets = [ List.nth_exn others (i - 1) ] }))
      | _ -> ());
     Option.iter modal ~f:(fun (header, min, max, modes) ->
       let max =
@@ -449,18 +461,13 @@ let finish_cast_spell
             <- { item with
                  stack_id = copy_id
                ; card_name = obj.oracle.name ^ " (Storm copy)"
-               ; kind =
-                   Spell
-                     { obj_id = obj.id
-                     ; use_overload
-                     ; x_value = chosen_x
-                     ; prepared = None; selected = []
-                     ; is_copy = true
-                     }
+               ; kind = (match item.kind with
+                   | Spell sp -> Spell { sp with is_copy = true }
+                   | _ -> assert false)
                }
                :: t.stack;
             let candidates =
-              enumerate_targets_for_spec t ~caster:seat def.spell_target
+              enumerate_targets_for_spec t ~caster:seat ~is_instant item.target_rule
               |> List.filter_opt
             in
             if List.length candidates > 1 then
@@ -491,8 +498,8 @@ let finish_cast_spell
       fire_spell_cast_triggers t ~caster:seat obj;
       check_ward_trigger t ~caster:seat ~target ~stack_id;
       (match item.kind with
-       | Spell { selected; _ } ->
-         List.iter selected ~f:(fun target ->
+       | Spell { choice; _ } ->
+         List.iter (additional_targets choice) ~f:(fun target ->
            check_ward_trigger t ~caster:seat ~target:(Some target) ~stack_id)
        | _ -> ());
       if t.enable_talk && is_high_leverage_card face ~from_command_zone:from_cz
@@ -507,6 +514,55 @@ let finish_cast_spell
 
 (* Stack resolution *)
 
+type target_check =
+  | All_targets_illegal
+  | Resolve of stack_item
+
+(* CR 608.2b. Check the announced targets once before applying any effects.
+   Never promote the second target into a missing first target's role. *)
+let check_targets t (item : stack_item) =
+  let is_legal ?(is_instant = false) spec target =
+    Target_spec.equal spec No_target
+    || List.mem (enumerate_targets_for_spec t ~caster:item.controller ~is_instant spec)
+         (Some target) ~equal:(Option.equal Action.Target.equal)
+  in
+  match item.kind with
+  | Spell sp ->
+    let face = Cr_object.current_face (obj_exn t sp.obj_id) in
+    let is_instant = List.mem face.types Instant ~equal:Card.Card_type.equal in
+    let same_object = function
+      | Action.Target.Permanent id ->
+        Option.exists (List.Assoc.find sp.target_versions id ~equal:Ids.Card_instance_id.equal)
+          ~f:(fun stamp -> Timestamp.equal stamp (obj_exn t id).timestamp)
+      | Player _ | Stack_item _ -> true
+    in
+    let legal spec target = same_object target && is_legal ~is_instant spec target in
+    let target = Option.filter item.target ~f:(legal item.target_rule) in
+    let choice =
+      match sp.choice with
+      | Additional_targets { rule; targets } ->
+        Additional_targets { rule; targets = List.filter targets ~f:(legal rule) }
+      | (No_choice | Promised_gift _) as choice -> choice
+    in
+    let has_targets primary choice =
+      Option.is_some primary || not (List.is_empty (additional_targets choice))
+    in
+    if has_targets item.target sp.choice && not (has_targets target choice)
+    then All_targets_illegal
+    else Resolve { item with target; kind = Spell { sp with choice } }
+  | Triggered _ | Activated _ ->
+    let legal =
+      match item.target, item.kind with
+      | None, _ | _, Triggered { eff = Deathmark (Some _); _ } -> true
+      | Some target, Triggered { eff = Oath_land; affected_seat; _ } ->
+        Option.exists affected_seat ~f:(fun upkeep ->
+          List.mem (oath_targets t ~controller:item.controller ~upkeep) target
+            ~equal:Action.Target.equal)
+      | Some target, _ -> is_legal item.target_rule target
+    in
+    if legal then Resolve item else All_targets_illegal
+;;
+
 let resolve_top_of_stack t =
   match t.stack with
   | [] -> ()
@@ -515,27 +571,7 @@ let resolve_top_of_stack t =
     t.pending_target_choices
     <- List.filter t.pending_target_choices ~f:(fun (sid, _, _, _) ->
          not (Ids.Stack_item_id.equal sid item.stack_id));
-    (* CR 608.2b. A response may have changed a target's zone, controller,
-       characteristics, or protection since the spell was announced. *)
-    let invalid_target =
-      match item.target, item.target_rule, item.kind with
-      | None, _, _ | _, No_target, _ -> false
-      | _, _, Spell { selected = _ :: _; _ }
-      | _, _, Triggered { eff = Deathmark (Some _); _ } -> false
-      | Some target, _, Triggered { eff = Oath_land; affected_seat; _ } ->
-        not (Option.exists affected_seat ~f:(fun upkeep ->
-          List.mem (oath_targets t ~controller:item.controller ~upkeep) target
-            ~equal:Action.Target.equal))
-      | Some target, spec, kind ->
-        let is_instant =
-          match kind with
-          | Spell { obj_id; _ } ->
-            List.mem (Cr_object.current_face (obj_exn t obj_id)).types Instant ~equal:Card.Card_type.equal
-          | _ -> false
-        in
-        not (List.mem (enumerate_targets_for_spec t ~caster:item.controller ~is_instant spec)
-               (Some target) ~equal:(Option.equal Action.Target.equal))
-    in
+    let targets = check_targets t item in
     let deeds_ref = ref [] in
     let prev_ctx = t.resolving_stack_context in
     t.resolving_stack_context
@@ -543,14 +579,16 @@ let resolve_top_of_stack t =
     let summary =
       Exn.protect
         ~f:(fun () ->
-          if invalid_target then (
+          match targets with
+          | All_targets_illegal ->
             (match item.kind with
              | Spell { obj_id; is_copy = false; _ } ->
                ignore (move_object_to_zone t (obj_exn t obj_id) ~to_zone:Graveyard () : Zone.t)
              | _ -> ());
-            "No legal targets remain")
-          else match item.kind with
-          | Spell { obj_id; use_overload; x_value; prepared; selected; is_copy } ->
+            "No legal targets remain"
+          | Resolve item ->
+          match item.kind with
+          | Spell { obj_id; use_overload; x_value; prepared; choice; is_copy; _ } ->
             let obj = obj_exn t obj_id in
             let def = lookup_def t obj.oracle in
             if (not is_copy) && Card.Oracle_card.is_permanent obj.oracle
@@ -579,7 +617,7 @@ let resolve_top_of_stack t =
                 else Option.value prepared ~default:def.spell_effect
               in
               let msg =
-                resolve_effect ~selected
+                resolve_effect ~choice
                   t
                   ~controller:item.controller
                   ~source_id:obj_id

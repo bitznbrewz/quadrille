@@ -269,6 +269,7 @@ let parse_target_spec_str (raw : string) : (Cr_types.Target_spec.t, string) Resu
   | "target_nonland_permanent" | "nonland_permanent" -> Ok Target_nonland_permanent
   | "target_opponent_nonland_permanent" -> Ok Target_opponent_nonland_permanent
   | "target_own_permanent" -> Ok Target_own_permanent
+  | "target_own_nonland_permanent" -> Ok Target_own_nonland_permanent
   | "target_other_own_permanent" -> Ok Target_other_own_permanent
   | "target_own_artifact_creature_or_land" -> Ok Target_own_artifact_creature_or_land
   | "target_monocolored_permanent" -> Ok Target_monocolored_permanent

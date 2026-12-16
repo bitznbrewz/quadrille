@@ -1233,7 +1233,7 @@ let rec apply_action_inner t seat (action : Action.t) =
                   if Ids.Stack_item_id.equal item.stack_id stack_id
                   then (
                     check_ward_trigger t ~caster:item.controller ~target:chosen_target ~stack_id;
-                    { item with target = chosen_target })
+                    retarget t item chosen_target)
                   else item);
              run_sbas_and_flush t;
              Ok ()

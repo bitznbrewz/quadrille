@@ -443,6 +443,7 @@ module Target_spec = struct
     | Target_own_gy_artifact
     | Target_own_gy_instant_or_sorcery
     | Target_own_gy_enchantment
+    | Target_own_nonland_permanent
   [@@deriving sexp, compare, equal, hash]
 end
 
