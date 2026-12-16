@@ -541,48 +541,15 @@ let rec apply_action_inner t seat (action : Action.t) =
               (player t seat).standing_yield <- None;
               t.pending_prompt <- None;
               t.pending_internal_choices <- [];
-              remove_from_zone t obj;
-              (match mdfc_land with
-               | None ->
-                 Cr_engine_zones.enter_battlefield_object t obj ~controller:seat ~aura_target:None ()
-               | Some mdfc ->
-                 (* Play back face as a land through full ETB pipeline (replacements + landfall triggers) *)
-                 let land_oracle : Card.Oracle_card.t =
-                   { obj.oracle with
-                     name = mdfc.name
-                   ; mana_cost = Card.Mana_cost.zero
-                   ; types = [ Land ]
-                   ; keywords = []
-                   ; power = None
-                   ; toughness = None
-                   ; effect_spec = Basic_or_dual_land mdfc.colors
-                   }
-                 in
-                 obj.copy_of <- Some land_oracle;
-                 t.active_effects
-                 <- { id = next_eff_id t
-                    ; source_id = Some obj.id
-                    ; source_controller = seat
-                    ; timestamp = next_ts t
-                    ; duration = While_source_on_battlefield
-                    ; filter = Specific obj.id
-                    ; modification = Copy_oracle land_oracle
-                    ; from_static_ability = false
-                    }
-                    :: t.active_effects;
-                 Cr_engine_zones.enter_battlefield_object
-                   t
-                   obj
-                   ~controller:seat
-                   ~aura_target:None
-                   ~override_etb:mdfc.etb
-                   ~override_types:[ Land ]
-                   ());
-              t.lands_played_this_turn <- t.lands_played_this_turn + 1;
-              t.consecutive_passes <- 0;
-              ignore
-                (emit t (Land_played { seat; card_id = obj_id; card_name = obj.oracle.name })
-                 : Ids.Event_seq.t);
+              enter_battlefield_object t obj ~controller:seat ~aura_target:None ?mdfc_land ();
+              (* CR 305.1, 614.12a. The special action finishes only after
+                 the land's entry choices, before SBAs or trigger targets. *)
+              after_choice t (fun () ->
+                t.lands_played_this_turn <- t.lands_played_this_turn + 1;
+                t.consecutive_passes <- 0;
+                let card_name = (Cr_object.current_face obj).name in
+                ignore (emit t (Land_played { seat; card_id = obj_id; card_name })
+                        : Ids.Event_seq.t));
               run_sbas_and_flush t;
               Ok ())
          | Some
@@ -1319,15 +1286,6 @@ let rec apply_action_inner t seat (action : Action.t) =
            | Some (Choose_activation_payment { obj_id; ability; target; candidates }) ->
              let payment = List.map indices ~f:(List.nth_exn candidates) in
              finish_activate_ability t ~seat ~obj:(obj_exn t obj_id) ~ability ~target ~chosen_x:0 ~payment
-           | Some (Choose_search_land (ids, tapped)) ->
-             Option.iter (List.nth ids (List.hd_exn indices)) ~f:(fun id ->
-               let obj = obj_exn t id in
-               remove_from_zone t obj;
-               enter_battlefield_object t obj ~controller:seat ~aura_target:None ~force_tapped:tapped ());
-             let p = player t seat in
-             p.library <- shuffle_ids t.rng p.library;
-             run_sbas_and_flush t;
-             Ok ()
            | Some (Choose_library_end id) ->
              let to_top = List.hd_exn indices = 0 in
              ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Library ~to_top () : Zone.t);
@@ -1352,7 +1310,6 @@ let rec apply_action_inner t seat (action : Action.t) =
                 attach_equipment t (obj_exn t (List.nth_exn ids i)) (Some tid)
               | Put_equipment, [ i ] when i < List.length ids ->
                 let obj = obj_exn t (List.nth_exn ids i) in
-                remove_from_zone t obj;
                 enter_battlefield_object t obj ~controller:seat ~aura_target:None ()
               | _ -> ());
              run_sbas_and_flush t;

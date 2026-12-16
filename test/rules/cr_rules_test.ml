@@ -2107,6 +2107,7 @@ let%expect_test "Item 4: CR 400.7 zone change clears Set_controller and MDFC cop
   in
   (* 4b. MDFC played as land -> bounced via Boomerang -> copy_of cleared -> recast as creature! *)
   let eng2 = make_test_engine () in
+  Cr_engine.set_check_invariants eng2 true;
   let boggart = Cr_engine.Inspect.put_in_hand eng2 ~owner:Seat_0 (find_pod_card pod "Boggart Trawler") in
   let boomerang =
     Cr_engine.Inspect.put_in_hand
@@ -2128,6 +2129,8 @@ let%expect_test "Item 4: CR 400.7 zone change clears Set_controller and MDFC cop
      Cr_engine.apply_action eng2 Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
      |> Result.ok_or_failwith
    | _ -> assert false);
+  (* Complete Boggart Bog's as-entry payment choice before inspecting its face. *)
+  Cr_engine.apply_action eng2 Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
   let is_land_on_bf =
     (Cr_engine.Inspect.evaluated_object eng2 boggart.id |> Option.value_exn)
     |> Evaluated_characteristics.is_land

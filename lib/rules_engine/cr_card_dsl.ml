@@ -1924,7 +1924,9 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Polluted Bonds"
-      ~triggers:[ trig ~label:"Polluted Bonds drain 2" On_etb_opp_land (Drain_affected_player 2) ]
+      (* CR 609.3. The gain is independent of whether the opponent can lose life. *)
+      ~triggers:[ trig ~label:"Polluted Bonds drain 2" On_etb_opp_land
+                    (Sequence [ Lose_life 2; Gain_life 2 ]) ]
   ; base_def ~coverage:Full "Propaganda" ~statics:[ Attack_tax_fixed 2 ]
   ; base_def
       ~coverage:Full

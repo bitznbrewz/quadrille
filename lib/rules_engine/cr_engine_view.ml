@@ -140,6 +140,16 @@ let invariant (t : t) : unit =
           assert (Zone.equal o.zone Stack);
           record_active ~where:"stack" obj_id
         | Spell { is_copy = true; _ } | Triggered _ | Activated _ -> ());
+      (* The resolving spell has been popped from [t.stack], but is still
+         in its source zone until its entry replacement choices are made. *)
+      (match pending_choice_origin t with
+       | Replacement (Entry id, context) ->
+         let obj = obj_exn t id in
+         assert (not (Zone.equal obj.zone Battlefield));
+         if Zone.equal obj.zone Stack then (
+           assert (Option.is_some context);
+           record_active ~where:"resolving permanent" id)
+       | _ -> ());
       (* @deterministic-order-ok: order-independent invariant assertion *)
       Hashtbl.iteri t.objects ~f:(fun ~key ~data:o ->
         assert (Ids.Card_instance_id.equal key o.id);
@@ -179,7 +189,6 @@ let invariant (t : t) : unit =
            | Choose_library_end _
            | Choose_waker_card _
            | Resume_choice _
-           | Choose_search_land _
            | Choose_library_order _
            | Choose_equipment _
            | Choose_vivi_mana _ )
@@ -203,24 +212,28 @@ let invariant (t : t) : unit =
         assert (List.mem t.seats t.active_seat ~equal:Seat.equal);
         assert (List.mem t.seats t.priority_seat ~equal:Seat.equal);
         (match pending_choice_origin t, prompt with
-         | Standalone, _ -> assert (List.is_empty t.pending_triggers)
-         | Damage_replacement _, Choose_options { min_choices = 1; max_choices = 1; _ }
+         | Standalone, _ ->
+           assert (List.is_empty t.pending_triggers);
+           (* CR 704.4, 704.5d. A token exiled by Path to Exile can still
+              be in exile while its controller chooses a land. *)
+           List.iter t.seats ~f:(fun s ->
+             let p = player t s in
+             let assert_no_tokens ids =
+               List.iter ids ~f:(fun id -> assert (not (obj_exn t id).is_token))
+             in
+             assert_no_tokens p.hand;
+             assert_no_tokens p.library;
+             assert_no_tokens p.graveyard;
+             assert_no_tokens p.exile;
+             assert_no_tokens p.command_zone)
+         | Replacement (Damage, _), Choose_options { min_choices = 1; max_choices = 1; _ }
+         | Replacement (Entry _, _), Choose_options { max_choices = 1; _ }
          | During_resolution _, Choose_options _ ->
            List.iter t.pending_triggers ~f:(fun tr ->
              assert (player t tr.controller).alive;
              assert (Option.is_some (find_obj t tr.source_id)))
-         | Damage_replacement _, _ | During_resolution _, _ ->
-           failwith "Expected a suspended effect or replacement choice");
-        List.iter t.seats ~f:(fun s ->
-          let p = player t s in
-          let assert_no_tokens ids =
-            List.iter ids ~f:(fun id -> assert (not (obj_exn t id).is_token))
-          in
-          assert_no_tokens p.hand;
-          assert_no_tokens p.library;
-          assert_no_tokens p.graveyard;
-          assert_no_tokens p.exile;
-          assert_no_tokens p.command_zone)))
+         | Replacement _, _ | During_resolution _, _ ->
+           failwith "Expected a suspended effect or replacement choice")))
 ;;
 
 (* ========================================================================= *)

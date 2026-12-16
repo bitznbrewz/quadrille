@@ -404,37 +404,64 @@ let equipment_entered t (obj : Cr_object.t) =
       ~controller_filter:(Seat.equal obj.controller) ()
 ;;
 
-let enter_battlefield_object
+type battlefield_entry =
+  { place : unit -> unit
+  ; fire : unit -> unit
+  }
+
+let rec prepare_battlefield_entry
   t
   (obj : Cr_object.t)
   ~controller
   ~aura_target
   ?(force_tapped = false)
-  ?override_etb
+  ?(mdfc_land : Dsl.Mdfc_land_side.t option)
   ?override_types
+  ?(controller_chosen = false)
+  ~ready
   ()
   =
-  let def = lookup_def t (Cr_object.current_face obj) in
+  (* CR 712.9. Choose the face before applying entry replacements. The
+     actual card still has its front face in the source zone. *)
+  let face =
+    match mdfc_land with
+    | None -> Cr_object.current_face obj
+    | Some side ->
+      { obj.oracle with
+        name = side.name
+      ; mana_cost = Card.Mana_cost.zero
+      ; types = [ Land ]
+      ; keywords = []
+      ; power = None
+      ; toughness = None
+      ; effect_spec = Basic_or_dual_land side.colors
+      }
+  in
+  let def = lookup_def t face in
+  let types = Option.value override_types ~default:face.types in
+  let etb_cond = Option.value_map mdfc_land ~default:def.land_etb ~f:(fun side -> side.etb) in
+  let eff_types, removed =
+    if List.mem types Land ~equal:Card.Card_type.equal then (
+      let entrant =
+        evaluate_entry t
+          { obj with
+            zone = Battlefield
+          ; controller
+          ; timestamp = t.next_timestamp
+          ; subtypes = def.subtypes
+          ; copy_of = Some face
+          }
+      in
+      entrant.types, entrant.abilities_removed)
+    else types, false
+  in
+  let etb_cond = if removed then Dsl.Land_etb_condition.Always_untapped else etb_cond in
   let eval = evaluate_battlefield t in
-  let etb_cond = Option.value override_etb ~default:def.land_etb in
-  let eff_types = Option.value override_types ~default:(Cr_object.current_face obj).types in
   let base_tapped =
-    if force_tapped
-    then true
-    else (
-      match etb_cond with
-      | Always_untapped | Untapped_if_reveal _ -> false
+    force_tapped
+    || (match etb_cond with
+      | Always_untapped | Untapped_if_reveal _ | Shock_pay_2_life | Bolt_pay_3_life -> false
       | Always_tapped -> true
-      | Shock_pay_2_life | Bolt_pay_3_life ->
-        let life = match etb_cond with Shock_pay_2_life -> 2 | _ -> 3 in
-        if (player t controller).life >= life && not (player t controller).teferis_protection_active
-        then after_choice t (fun () ->
-          choose_one t controller obj.oracle.name
-            [ "Enter tapped"; sprintf "Pay %d life to enter untapped" life ] (fun i ->
-              if i = 1 && Zone.equal obj.zone Battlefield then (
-                lose_life t controller life ~reason:obj.oracle.name ~is_payment:true ();
-                obj.tapped <- false)));
-        true
       | Untapped_if_two_or_more_opponents ->
         List.length (opponents_in_game t controller) < 2
       | Untapped_if_two_or_more_other_lands ->
@@ -465,50 +492,66 @@ let enter_battlefield_object
         < 3)
   in
   let was_cast = Zone.equal obj.zone Stack in
-  obj.zone <- Battlefield;
-  obj.controller <- controller;
-  obj.visibility <- (if obj.face_down then Only [ controller ] else Public);
-  obj.timestamp <- next_ts t;
-  obj.tapped <- base_tapped;
-  obj.subtypes <- def.subtypes;
-  obj.entered_this_turn <- true;
+  let is_land = List.mem eff_types Land ~equal:Card.Card_type.equal in
   let is_creature =
     List.mem eff_types Card.Card_type.Creature ~equal:Card.Card_type.equal
   in
   let is_artifact =
     not def.is_planeswalker && List.mem eff_types Card.Card_type.Artifact ~equal:Card.Card_type.equal
   in
-  let is_land = List.mem eff_types Card.Card_type.Land ~equal:Card.Card_type.equal in
-  obj.summoning_sick
-  <- (is_creature || List.mem def.subtypes Vehicle ~equal:Subtype.equal
-      || String.equal obj.oracle.name "Wandering Fumarole")
-     && (not (List.mem obj.oracle.keywords Haste ~equal:Card.Keyword.equal))
-     && not (List.mem def.extra_keywords Haste ~equal:Cr_keyword.equal);
-  (* Attach Aura if applicable *)
-  (match aura_target with
-   | Some (Action.Target.Permanent tid) -> obj.attached_to <- Some tid
-   | _ -> ());
-  (* Apply CR 614–616 ETB replacement effects *)
-  let rules = collect_replacement_rules t ~etb_obj_id:obj.id () in
+  (* A payment or reveal only avoids this land's own tap instruction.
+     Keep any independent tap from the putting effect or a replacement. *)
+  let etb_obj_id = Option.some_if (not removed && Option.is_none mdfc_land) obj.id in
+  let rules = collect_replacement_rules t ?etb_obj_id () in
   let etb_ev =
     Cr_replacement.Event_kind.Enters_battlefield
       { obj_id = obj.id
       ; controller
       ; types = eff_types
-      ; tapped = obj.tapped
+      ; tapped = base_tapped
       ; extra_counters = []
       }
   in
-  (match Cr_replacement.apply ~rules etb_ev with
-   | Proceed
-       { event = Enters_battlefield { tapped; controller = final_ctrl; extra_counters; _ }
-       ; _
-       } ->
-     obj.tapped <- tapped;
-     obj.controller <- final_ctrl;
-     List.iter extra_counters ~f:(fun (k, n) -> Cr_object.add_counters obj k n)
-   | _ -> ());
-  t.battlefield <- obj.id :: t.battlefield;
+  let tapped_for_other_reason, final_ctrl, extra_counters =
+    match Cr_replacement.apply ~rules etb_ev with
+    | Proceed { event = Enters_battlefield { tapped; controller; extra_counters; _ }; _ } ->
+      tapped, controller, extra_counters
+    | _ -> base_tapped, controller, []
+  in
+  let place ~tapped () =
+    remove_from_zone t obj;
+    obj.exiled_by <- None;
+    if Option.is_some mdfc_land then (
+      obj.copy_of <- Some face;
+      t.active_effects
+      <- { Cr_layers.Continuous_effect.id = next_eff_id t
+         ; source_id = Some obj.id
+         ; source_controller = final_ctrl
+         ; timestamp = next_ts t
+         ; duration = While_source_on_battlefield
+         ; filter = Specific obj.id
+         ; modification = Copy_oracle face
+         ; from_static_ability = false
+         }
+         :: t.active_effects);
+    obj.zone <- Battlefield;
+    obj.controller <- final_ctrl;
+    obj.visibility <- (if obj.face_down then Only [ final_ctrl ] else Public);
+    obj.timestamp <- next_ts t;
+    obj.tapped <- tapped || tapped_for_other_reason;
+    obj.subtypes <- def.subtypes;
+    obj.entered_this_turn <- true;
+    obj.summoning_sick
+    <- (is_creature || List.mem def.subtypes Vehicle ~equal:Subtype.equal
+        || String.equal face.name "Wandering Fumarole")
+       && not (List.mem face.keywords Haste ~equal:Card.Keyword.equal)
+       && not (List.mem def.extra_keywords Haste ~equal:Cr_keyword.equal);
+    (match aura_target with
+     | Some (Action.Target.Permanent tid) -> obj.attached_to <- Some tid
+     | _ -> ());
+    List.iter extra_counters ~f:(fun (k, n) -> Cr_object.add_counters obj k n);
+    t.battlefield <- obj.id :: t.battlefield
+  in
   let finish_entry () =
     equipment_entered t obj;
     (* Fire ETB triggers *)
@@ -573,42 +616,108 @@ let enter_battlefield_object
         ~affected_seat:(Some obj.controller)
         ())
   in
-  (* Entry choices precede the event, so ETB triggers see the chosen controller. *)
-  if String.equal def.name "Struggle for Project Purity" then
+  let enter ~tapped = ready { place = place ~tapped; fire = finish_entry } in
+  let replacement = Entry obj.id in
+  (* CR 614.12a–b, 119.4. Pay before this land can see the loss. Check
+     affordability when presenting each choice, including a batch of lands. *)
+  let offer_payment amount =
     after_choice t (fun () ->
-      choose_one t controller def.name [ "Brotherhood"; "Enclave" ] (fun i ->
-        obj.chosen_label <- Some (if i = 0 then "Brotherhood" else "Enclave");
-        finish_entry ()))
-  else if List.mem def.statics Enters_under_opp_control ~equal:Dsl.Static_def.equal then (
+      let p = player t final_ctrl in
+      let can_pay =
+        p.alive && p.life >= amount
+        && match Cr_replacement.apply ~rules (Lose_life { seat = final_ctrl; amount }) with
+           | Proceed _ -> true
+           | Prevented _ -> false
+      in
+      if not can_pay then enter ~tapped:true
+      else (
+        let pay =
+          if tapped_for_other_reason then sprintf "Pay %d life (still enters tapped)" amount
+          else sprintf "Pay %d life to enter untapped" amount
+        in
+        choose_one ~replacement t final_ctrl face.name [ "Enter tapped"; pay ] (fun i ->
+          if i = 1 then lose_life t final_ctrl amount ~reason:face.name ~is_payment:true ();
+          enter ~tapped:(i <> 1))))
+  in
+  (* CR 616.1b, 616.1f. The chosen controller determines which other
+     replacements apply and who makes any subsequent entry choices. *)
+  if not controller_chosen && not removed
+     && List.mem def.statics Enters_under_opp_control ~equal:Dsl.Static_def.equal
+  then (
     let opponents = opponents_in_game t controller in
     after_choice t (fun () ->
-      choose_one t controller "Choose the entering permanent's controller"
+      choose_one ~replacement t controller "Choose the entering permanent's controller"
         (List.map opponents ~f:Seat.to_string) (fun i ->
-          obj.controller <- List.nth_exn opponents i;
-          finish_entry ())))
-  else (
-    match etb_cond with
-    | Untapped_if_reveal types ->
-      (* Check types on the cards in hand, including nonbasic duals. The
-         chosen card becomes known to everyone until its next zone change. *)
-      let tapped_for_other_reason = obj.tapped in
-      obj.tapped <- true;
-      after_choice t (fun () ->
-        let eligible =
-          List.filter (player t controller).hand ~f:(fun id ->
-            let card = obj_exn t id in
-            Card.Oracle_card.is_land card.oracle &&
-            List.exists card.subtypes ~f:(function
-              | Basic ty -> List.mem types ty ~equal:Basic_land_type.equal
-              | _ -> false))
-        in
-        choose_cards t controller (def.name ^ " — reveal a card to enter untapped?")
-          ~min:0 ~max:1 eligible (fun selected ->
-            List.iter selected ~f:(fun id ->
-              (obj_exn t id).visibility <- Public;
-              obj.tapped <- tapped_for_other_reason);
-            finish_entry ()))
-    | _ -> finish_entry ())
+          prepare_battlefield_entry t obj ~controller:(List.nth_exn opponents i)
+            ~controller_chosen:true ~aura_target ~force_tapped ?mdfc_land ?override_types ~ready ())))
+  else if String.equal def.name "Struggle for Project Purity" then
+    after_choice t (fun () ->
+      choose_one ~replacement t final_ctrl def.name [ "Brotherhood"; "Enclave" ] (fun i ->
+        obj.chosen_label <- Some (if i = 0 then "Brotherhood" else "Enclave");
+        enter ~tapped:false))
+  else match etb_cond with
+  | Shock_pay_2_life -> offer_payment 2
+  | Bolt_pay_3_life -> offer_payment 3
+  | Untapped_if_reveal types ->
+    after_choice t (fun () ->
+      let eligible =
+        List.filter (player t final_ctrl).hand ~f:(fun id ->
+          let card = obj_exn t id in
+          not (Ids.Card_instance_id.equal id obj.id)
+          && Card.Oracle_card.is_land card.oracle
+          && List.exists card.subtypes ~f:(function
+            | Basic ty -> List.mem types ty ~equal:Basic_land_type.equal
+            | _ -> false))
+      in
+      let prompt = if tapped_for_other_reason then "reveal a card? (still enters tapped)"
+                   else "reveal a card to enter untapped?" in
+      choose_cards ~replacement t final_ctrl (face.name ^ " — " ^ prompt)
+        ~min:0 ~max:1 eligible (fun selected ->
+          List.iter selected ~f:(fun id -> (obj_exn t id).visibility <- Public);
+          enter ~tapped:(List.is_empty selected)))
+  | _ -> enter ~tapped:false
+;;
+
+let enter_battlefield_object t obj ~controller ~aura_target ?force_tapped ?mdfc_land ?override_types () =
+  prepare_battlefield_entry t obj ~controller ~aura_target ?force_tapped ?mdfc_land ?override_types
+    ~ready:(fun entry -> entry.place (); entry.fire ()) ()
+;;
+
+(* CR 603.6a. No member of a simultaneous group is present to see the
+   payments. Once all choices finish, each sees every entry in the group. *)
+let enter_battlefield_together t ?force_tapped objects =
+  let rec prepare rev_entries = function
+    | [] ->
+      let entries = List.rev rev_entries in
+      List.iter entries ~f:(fun entry -> entry.place ());
+      List.iter entries ~f:(fun entry -> entry.fire ())
+    | (obj, controller) :: rest ->
+      prepare_battlefield_entry t obj ~controller ~aura_target:None ?force_tapped
+        ~ready:(fun entry -> prepare (entry :: rev_entries) rest) ()
+  in
+  prepare [] objects
+;;
+
+(* CR 610.3, 111.8. Return the surviving cards together, including
+   when Grasp leaves the game along with its owner (CR 800.4a).
+   Each owner makes entry choices in APNAP order (CR 616.1). *)
+let return_grasp_exiles t sources =
+  if not (List.is_empty sources) then
+    apnap_order_in_game t ~active:t.active_seat
+    |> List.concat_map ~f:(fun seat ->
+      (player t seat).exile
+      |> List.filter_map ~f:(fun id ->
+        let obj = obj_exn t id in
+        Option.some_if
+          (not obj.is_token && Option.exists obj.exiled_by ~f:(fun source ->
+             List.mem sources source ~equal:Ids.Card_instance_id.equal))
+          obj)
+      |> List.sort ~compare:(fun a b ->
+        match Int.compare a.timestamp b.timestamp with
+        | 0 -> Ids.Card_instance_id.compare a.id b.id
+        | c -> c)
+      |> List.map ~f:(fun obj -> obj, seat))
+    |> enter_battlefield_together t
 ;;
 
 let move_object_to_zone
@@ -683,39 +792,20 @@ let move_object_to_zone
           t
           ~event:On_dies_own_creature
           ~controller_filter:(fun c -> Seat.equal c was_controller)
-          ()));
-    (* Return any non-token permanents exiled by Grasp of Fate when it leaves battlefield
-       (via full ETB pipeline in deterministic timestamp/ID order), skipping tokens (CR
-       111.8) and any card whose owner has already left the game (CR 800.4a). *)
-    if String.equal obj.oracle.name "Grasp of Fate"
-    then
-      (* @deterministic-order-ok: sorted by (timestamp, Card_instance_id) below *)
-      Hashtbl.fold t.objects ~init:[] ~f:(fun ~key:_ ~data:exiled_obj acc ->
-        if Zone.equal exiled_obj.zone Exile
-           && (not exiled_obj.is_token)
-           && (player t exiled_obj.owner).alive
-           && Option.equal Ids.Card_instance_id.equal exiled_obj.exiled_by (Some obj.id)
-        then exiled_obj :: acc
-        else acc)
-      |> List.sort ~compare:(fun a b ->
-        match Int.compare a.timestamp b.timestamp with
-        | 0 -> Ids.Card_instance_id.compare a.id b.id
-        | c -> c)
-      |> List.iter ~f:(fun exiled_obj ->
-        exiled_obj.exiled_by <- None;
-        remove_from_zone t exiled_obj;
-        enter_battlefield_object
-          t
-          exiled_obj
-          ~controller:exiled_obj.owner
-          ~aura_target:None
-          ()));
+          ())));
   let leaving_gy_artifact =
     Zone.equal from_zone Graveyard
     && not (lookup_def t obj.oracle).is_planeswalker
     && List.mem obj.oracle.types Artifact ~equal:Card.Card_type.equal
   in
   remove_from_zone t obj;
+  (* CR 701.3d, 704.5m. Attachments lose their wearer on departure, even
+     when a land search suspends resolution before an Aura's next SBA. *)
+  if leaving_bf then
+    List.iter t.battlefield ~f:(fun id ->
+      let attachment = obj_exn t id in
+      if Option.equal Ids.Card_instance_id.equal attachment.attached_to (Some obj.id)
+      then attach_equipment t attachment None);
   (* CR 400.7: An object that changes zones becomes a new object with no memory of
      continuous effects targeting it (e.g., Zedruu Set_controller) or generated by it
      while on the battlefield (e.g., MDFC Copy_oracle). *)
@@ -752,6 +842,8 @@ let move_object_to_zone
    | Exile -> owner_p.exile <- obj.id :: owner_p.exile
    | Command -> owner_p.command_zone <- obj.id :: owner_p.command_zone
    | Stack | Outside_game -> ());
+  if leaving_bf && String.equal obj.oracle.name "Grasp of Fate" then
+    return_grasp_exiles t [ obj.id ];
   (* CR 903.9a: Commander entering graveyard or exile is eligible for return to CZ on next
      SBA *)
   if obj.is_commander
@@ -987,7 +1079,7 @@ and deal_damage
              after_choice t (fun () ->
                let old_ctrl = obj.controller in
                let opponents = opponents_in_game t old_ctrl in
-               choose_one ~replacement:true t old_ctrl "Khârn — choose an opponent to gain control"
+               choose_one ~replacement:Damage t old_ctrl "Khârn — choose an opponent to gain control"
                  (List.map opponents ~f:Seat.to_string) (fun i ->
                    let new_ctrl = List.nth_exn opponents i in
                    grant_control t ~source_id:oid ~source_controller:old_ctrl
@@ -1381,7 +1473,7 @@ let eliminate_player t seat reason =
         if obj_removed then clear_pending_prompt ()
       | Some (Opening_keep_or_mull { seat = op_seat } | Opening_bottom { seat = op_seat; _ })
         -> if not (player t op_seat).alive then clear_pending_prompt ()
-      | Some (Resume_choice _ | Choose_search_land _ | Choose_library_order _ | Choose_equipment _ | Choose_library_end _ | Choose_waker_card _) -> ()
+      | Some (Resume_choice _ | Choose_library_order _ | Choose_equipment _ | Choose_library_end _ | Choose_waker_card _) -> ()
     );
     ignore (emit t (Player_eliminated { seat; reason }) : Ids.Event_seq.t))
 ;;
@@ -1478,6 +1570,12 @@ let equal_sba_snapshot (k1, a1, cz1, d1, z1) (k2, a2, cz2, d2, z2) =
        z2
 ;;
 
+let event_in_progress t =
+  match pending_choice_origin t with
+  | Standalone -> false
+  | During_resolution _ | Replacement _ -> true
+;;
+
 (** State-Based Actions (CR 704) looped to fixed point, including CR 903.9a commander
     return to command zone after death/exile triggers have queued. Detects genuine SBA
     cycles by checking for repeated states rather than an arbitrary low iteration cap. *)
@@ -1485,7 +1583,7 @@ let run_sbas t =
   let changed = ref true in
   let seen_states = ref [] in
   let iters = ref 0 in
-  while !changed do
+  while !changed && not (event_in_progress t) do
     incr iters;
     List.iter t.battlefield ~f:(fun id ->
       let obj = obj_exn t id in
@@ -1506,6 +1604,7 @@ let run_sbas t =
         ();
     seen_states := snap :: !seen_states;
     changed := false;
+    let before_elimination = t.battlefield in
     (* 1. Player elimination: life <= 0, 21+ commander combat damage, empty library draw *)
     List.iter (all_seats t) ~f:(fun s ->
       let p = player t s in
@@ -1529,6 +1628,7 @@ let run_sbas t =
             eliminate_player t s (Commander_damage { from_seat });
             changed := true
           | None -> ()));
+    let players_left = !changed in
     (* 2. CR 704.5d / CR 111.8: Tokens in non-battlefield zones cease to exist and reset
        to Outside_game so they can never be returned by LTB exile triggers. *)
     List.iter (all_seats t) ~f:(fun s ->
@@ -1791,7 +1891,14 @@ let run_sbas t =
         in
         List.iter (List.tl_exn sorted) ~f:(fun dup ->
           ignore (move_object_to_zone t dup ~to_zone:Graveyard () : Zone.t);
-          changed := true)))
+          changed := true)));
+    if players_left && List.length (alive_seats t) > 1 then (
+      let departed_grasps =
+        List.filter before_elimination ~f:(fun id ->
+          let obj = obj_exn t id in
+          not (player t obj.owner).alive && String.equal obj.oracle.name "Grasp of Fate")
+      in
+      return_grasp_exiles t departed_grasps)
   done;
   ignore (check_game_over t : Event.Game_outcome.t option)
 ;;
@@ -1927,16 +2034,15 @@ let flush_triggers_apnap t =
 ;;
 
 let run_sbas_and_flush t =
-  (* CR 603.3, 704.4. A suspended effect or damage event is still in
+  (* CR 603.3, 704.4. A suspended effect or replacement is still in
      progress. Its triggers wait until the last nested choice is complete. *)
-  match pending_choice_origin t with
-  | During_resolution _ | Damage_replacement _ -> ()
-  | Standalone ->
+  if not (event_in_progress t) then (
     run_sbas t;
     (* Placing a triggered ability with a target on the stack can itself
        trigger ward. Finish those batches before returning priority. *)
-    while Option.is_none t.outcome && not (List.is_empty t.pending_triggers) do
+    while Option.is_none t.outcome && not (event_in_progress t)
+          && not (List.is_empty t.pending_triggers) do
       flush_triggers_apnap t;
       run_sbas t
-    done
+    done)
 ;;

@@ -79,7 +79,6 @@ let pendant_land t seat =
     let options = List.map lands ~f:(fun obj -> obj.oracle.name) @ [ "Decline" ] in
     choose_one t seat "Pendant of Prosperity — put a land onto the battlefield?" options (fun i ->
       Option.iter (List.nth lands i) ~f:(fun obj ->
-        remove_from_zone t obj;
         enter_battlefield_object t obj ~controller:seat ~aura_target:None ())))
 ;;
 
@@ -173,7 +172,6 @@ let rec resolve_effect
       choose_cards t controller "Put a land onto the battlefield?" ~min:0 ~max:1 ids
         (List.iter ~f:(fun id ->
            let obj = obj_exn t id in
-           remove_from_zone t obj;
            enter_battlefield_object t obj ~controller ~aura_target:None ())));
     source_name
   | Oath_land ->
@@ -890,7 +888,6 @@ let rec resolve_effect
     if final then p.great_work_access <- true;
     if Map.mem eval source_id && Bool.equal final (Option.is_some obj.copy_of) then (
       ignore (move_object_to_zone t obj ~to_zone:Exile () : Zone.t);
-      remove_from_zone t obj;
       if final then enter_battlefield_object t obj ~controller:obj.owner ~aura_target:None ()
       else (
         obj.copy_of <- Some { obj.oracle with name = "The Great Work"
@@ -918,7 +915,6 @@ let rec resolve_effect
       let o = obj_exn t id in
       if Zone.equal o.zone Exile && List.mem o.oracle.types Artifact ~equal:Card.Card_type.equal
          && not (Dsl.lookup (Cr_object.current_face o)).is_planeswalker then (
-        remove_from_zone t o;
         enter_battlefield_object t o ~controller ~aura_target:None ()));
     "Exiled ten and put artifacts onto the battlefield"
   | Untap_self ->
@@ -1152,12 +1148,15 @@ let rec resolve_effect
         in
         basic_ok && sub_ok && Card.Oracle_card.is_land obj.oracle)
     in
-    if List.is_empty found then p.library <- shuffle_ids t.rng p.library
-    else (
+    if not (List.is_empty found) then (
       let options = List.map found ~f:(fun id -> (obj_exn t id).oracle.name) @ [ "Fail to find" ] in
-      t.pending_prompt <- Some (controller, Choose_options
-        { header = "Search for a land"; min_choices = 1; max_choices = 1; options });
-      t.pending_continuation <- Some (Choose_search_land (found, tapped)));
+      choose_one t controller "Search for a land" options (fun i ->
+        Option.iter (List.nth found i) ~f:(fun id ->
+          enter_battlefield_object t (obj_exn t id) ~controller ~aura_target:None
+            ~force_tapped:tapped ())));
+    (* The selected land can itself suspend this search. Keep the shuffle,
+       subsequent instructions and Stack_resolved in the same continuation. *)
+    after_choice t (fun () -> p.library <- shuffle_ids t.rng p.library);
     source_name
   | Search_basic_to_hand (blt, count) ->
     search Hand count (List.filter p.library ~f:(fun id ->
@@ -1405,7 +1404,6 @@ let rec resolve_effect
              let top = obj_exn t top_id in
              if Card.Oracle_card.is_permanent top.oracle
              then (
-               remove_from_zone t top;
                Cr_engine_zones.enter_battlefield_object
                  t
                  top
@@ -1497,7 +1495,6 @@ let rec resolve_effect
       choose_cards t controller "Return a creature destroyed this way" ~min:1 ~max:1 ids
         (List.iter ~f:(fun id ->
           let obj = obj_exn t id in
-          remove_from_zone t obj;
           enter_battlefield_object t obj ~controller ~aura_target:None ())));
     source_name
   | Gray_merchant_drain ->
@@ -1898,7 +1895,6 @@ let rec resolve_effect
     (match target with
      | Some (Permanent cid) when List.mem p.graveyard cid ~equal:Ids.Card_instance_id.equal ->
        let obj = obj_exn t cid in
-       remove_from_zone t obj;
        enter_battlefield_object t obj ~controller ~aura_target:None ()
      | _ -> ());
     source_name
@@ -1923,7 +1919,6 @@ let rec resolve_effect
     let obj = obj_exn t source_id in
     if p.life_gained_this_turn >= 3 && Map.mem eval source_id && Option.is_none obj.copy_of then (
       move Exile source_id;
-      remove_from_zone t obj;
       obj.copy_of <- Some { obj.oracle with name = "Sorin, Ravenous Neonate"; types = []
         ; power = None; toughness = None; keywords = [] };
       enter_battlefield_object t obj ~controller:obj.owner ~aura_target:None ());
@@ -2007,7 +2002,6 @@ let rec resolve_effect
      | Some cid ->
        let obj = obj_exn t cid in
        let mv = Card.Oracle_card.mana_value obj.oracle in
-       remove_from_zone t obj;
        Cr_engine_zones.enter_battlefield_object
          t
          obj
@@ -2015,7 +2009,8 @@ let rec resolve_effect
          ~aura_target:None
          ~force_tapped:tapped
          ();
-       if lose_mv_life && mv > 0 then lose_life t controller mv ~reason:source_name ();
+       if lose_mv_life && mv > 0 then
+         after_choice t (fun () -> lose_life t controller mv ~reason:source_name ());
        sprintf "Reanimated %s" obj.oracle.name
      | None -> "No matching card in graveyard")
   | Board_wipe_by_types { types; exile; opp_only; exclude_self; max_mv } ->
@@ -2080,17 +2075,9 @@ let rec resolve_effect
         p.library <- (if to_top then matches @ p.library else p.library @ matches);
         List.length matches
       | Battlefield ->
-        List.iter matches ~f:(fun id ->
-          let obj = obj_exn t id in
-          remove_from_zone t obj;
-          Cr_engine_zones.enter_battlefield_object
-            t
-            obj
-            ~controller
-            ~aura_target:None
-            ~force_tapped:tapped
-            ());
-        p.library <- shuffle_ids t.rng p.library;
+        enter_battlefield_together t ~force_tapped:tapped
+          (List.map matches ~f:(fun id -> obj_exn t id, controller));
+        after_choice t (fun () -> p.library <- shuffle_ids t.rng p.library);
         List.length matches
       | Hand | Graveyard | Exile ->
         List.iter matches ~f:(fun id ->
@@ -2173,7 +2160,6 @@ let rec resolve_effect
           ignore (move_object_to_zone t victim ~to_zone:Exile () : Zone.t);
           if (not is_tok) && Zone.equal victim.zone Exile && (player t owner).alive
           then (
-            remove_from_zone t victim;
             Cr_engine_zones.enter_battlefield_object
               t
               victim

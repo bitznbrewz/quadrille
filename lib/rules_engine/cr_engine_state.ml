@@ -106,14 +106,17 @@ type equipment_choice =
 type resolution_context =
   Ids.Stack_item_id.t * Seat.t * string * Event.Resolution_deed.t list ref
 
+type replacement_choice =
+  | Damage
+  | Entry of Ids.Card_instance_id.t
+
 type choice_origin =
   | Standalone
   | During_resolution of resolution_context
-  | Damage_replacement of resolution_context option
+  | Replacement of replacement_choice * resolution_context option
 
 type choice_continuation =
   | Resume_choice of { origin : choice_origin; resume : int list -> unit }
-  | Choose_search_land of Ids.Card_instance_id.t list * bool
   | Choose_library_end of Ids.Card_instance_id.t
   | Choose_waker_card of Ids.Card_instance_id.t list
   | Choose_library_order of Ids.Card_instance_id.t list list
@@ -496,12 +499,12 @@ let resume_choice t origin resume indices =
     (match origin with
      | Standalone -> None
      | During_resolution context -> Some context
-     | Damage_replacement context -> context);
+     | Replacement (_, context) -> context);
   Exn.protect ~f:(fun () -> resume indices)
     ~finally:(fun () -> t.resolving_stack_context <- previous)
 ;;
 
-let choose ?(replacement = false) t seat header ~min ~max options resume =
+let choose ?replacement t seat header ~min ~max options resume =
   let max_choices = Int.min max (List.length options) in
   let min_choices = Int.min min max_choices in
   if max_choices = 0 then resume []
@@ -510,9 +513,9 @@ let choose ?(replacement = false) t seat header ~min ~max options resume =
     t.pending_prompt <- Some (seat, Choose_options { header; min_choices; max_choices; options });
     let origin =
       match replacement, t.resolving_stack_context with
-      | true, context -> Damage_replacement context
-      | false, Some context -> During_resolution context
-      | false, None -> Standalone
+      | Some event, context -> Replacement (event, context)
+      | None, Some context -> During_resolution context
+      | None, None -> Standalone
     in
     t.pending_continuation <- Some (Resume_choice { origin; resume }))
 ;;
@@ -521,12 +524,12 @@ let choose_one ?replacement t seat header options f =
   choose ?replacement t seat header ~min:1 ~max:1 options (function i :: _ -> f i | [] -> ())
 ;;
 
-let choose_cards t seat header ~min ~max ids f =
+let choose_cards ?replacement t seat header ~min ~max ids f =
   let options =
     List.map ids ~f:(fun id ->
       sprintf "%s (#%d)" (Cr_object.current_face (obj_exn t id)).name (Ids.Card_instance_id.to_int id))
   in
-  choose t seat header ~min ~max options (fun indices -> f (List.map indices ~f:(List.nth_exn ids)))
+  choose ?replacement t seat header ~min ~max options (fun indices -> f (List.map indices ~f:(List.nth_exn ids)))
 ;;
 
 let rec after_choice t f =

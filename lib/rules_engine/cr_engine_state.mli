@@ -107,14 +107,17 @@ type equipment_choice =
 type resolution_context =
   Ids.Stack_item_id.t * Seat.t * string * Event.Resolution_deed.t list ref
 
+type replacement_choice =
+  | Damage
+  | Entry of Ids.Card_instance_id.t
+
 type choice_origin =
   | Standalone
   | During_resolution of resolution_context
-  | Damage_replacement of resolution_context option
+  | Replacement of replacement_choice * resolution_context option
 
 type choice_continuation =
   | Resume_choice of { origin : choice_origin; resume : int list -> unit }
-  | Choose_search_land of Ids.Card_instance_id.t list * bool
   | Choose_library_end of Ids.Card_instance_id.t
   | Choose_waker_card of Ids.Card_instance_id.t list
   | Choose_library_order of Ids.Card_instance_id.t list list
@@ -361,7 +364,7 @@ val is_high_leverage_card : Card.Oracle_card.t -> from_command_zone:bool -> bool
 
 val pending_choice_origin : t -> choice_origin
 val resume_choice : t -> choice_origin -> (int list -> unit) -> int list -> unit
-val choose : ?replacement:bool -> t -> Seat.t -> string -> min:int -> max:int -> string list -> (int list -> unit) -> unit
-val choose_one : ?replacement:bool -> t -> Seat.t -> string -> string list -> (int -> unit) -> unit
-val choose_cards : t -> Seat.t -> string -> min:int -> max:int -> Ids.Card_instance_id.t list -> (Ids.Card_instance_id.t list -> unit) -> unit
+val choose : ?replacement:replacement_choice -> t -> Seat.t -> string -> min:int -> max:int -> string list -> (int list -> unit) -> unit
+val choose_one : ?replacement:replacement_choice -> t -> Seat.t -> string -> string list -> (int -> unit) -> unit
+val choose_cards : ?replacement:replacement_choice -> t -> Seat.t -> string -> min:int -> max:int -> Ids.Card_instance_id.t list -> (Ids.Card_instance_id.t list -> unit) -> unit
 val after_choice : t -> (unit -> unit) -> unit

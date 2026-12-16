@@ -45,16 +45,23 @@ val grant_control
 val add_effects : t -> Cr_layers.Continuous_effect.t list -> unit
 val expire_effects : t -> f:(Cr_layers.Continuous_effect.t -> bool) -> unit
 
+(** The object remains in its source zone until its entry choices finish.
+    These functions handle removal from the source zone. *)
 val enter_battlefield_object
   :  t
   -> Cr_object.t
   -> controller:Seat.t
   -> aura_target:Action.Target.t option
   -> ?force_tapped:bool
-  -> ?override_etb:Cr_card_dsl.Land_etb_condition.t
+  -> ?mdfc_land:Cr_card_dsl.Mdfc_land_side.t
   -> ?override_types:Card.Card_type.t list
   -> unit
   -> unit
+
+(** Collect as-entry choices for all objects before placing any of them.
+    Supply the objects in the order in which their controllers make choices. *)
+val enter_battlefield_together
+  : t -> ?force_tapped:bool -> (Cr_object.t * Seat.t) list -> unit
 
 val check_trigger_condition
   : t -> obj:Cr_object.t -> controller:Seat.t -> Cr_card_dsl.Trigger_condition.t -> bool

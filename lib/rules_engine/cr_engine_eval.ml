@@ -220,23 +220,31 @@ let eval_cache_key_now t : eval_cache_key =
   }
 ;;
 
+let evaluate_objects t objects =
+  let active_effects = List.filter t.active_effects ~f:(is_effect_currently_active t) in
+  Cr_layers.evaluate_battlefield
+    ~ctx:(eval_context t)
+    ~objects
+    ~active_effects
+    ~static_effects_for:(static_effects_for_object ~extra_defs:t.extra_defs)
+;;
+
 let evaluate_battlefield t =
   let key_now = eval_cache_key_now t in
   match t.eval_cache with
   | Some (cached_key, cached_map) when equal_eval_cache_key cached_key key_now ->
     cached_map
   | _ ->
-    let bf_objs = List.filter_map t.battlefield ~f:(find_obj t) in
-    let active_effects = List.filter t.active_effects ~f:(is_effect_currently_active t) in
-    let result =
-      Cr_layers.evaluate_battlefield
-        ~ctx:(eval_context t)
-        ~objects:bf_objs
-        ~active_effects
-        ~static_effects_for:(static_effects_for_object ~extra_defs:t.extra_defs)
-    in
+    let result = evaluate_objects t (List.filter_map t.battlefield ~f:(find_obj t)) in
     t.eval_cache <- Some (key_now, result);
     result
+;;
+
+(* CR 614.12. Look ahead without putting the entrant on the battlefield
+   or letting a hypothetical object leak into the evaluation cache. *)
+let evaluate_entry t (obj : Cr_object.t) =
+  let objects = obj :: List.map t.battlefield ~f:(obj_exn t) in
+  Map.find_exn (evaluate_objects t objects) obj.id
 ;;
 
 let has_active_static t ?controller (pred : Dsl.Static_def.t -> bool) =

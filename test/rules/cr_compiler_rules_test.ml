@@ -3273,18 +3273,28 @@ let%expect_test "M-NEW-5: shock/bolt ETB, Delve/Retrace/Soulbond/targeted Storm,
     | Ok (validated, _w) -> Dsl.Coverage_tier.is_full validated.coverage
     | Error _ -> false
   in
-  let o_shock = mk_oracle ~name:"Breeding Pool" ~types:[ Land ] () in
-  let dg_shock =
-    is_downgraded
+  (* Use non-builtins so the report has to read these validated definitions. *)
+  let payment_is_full oracle def =
+    match Cr_engine.validate_card_def ~oracle def with
+    | Error _ -> false
+    | Ok (validated, warnings) ->
+      let extra_defs = String.Map.singleton validated.name validated in
+      let deck : Deck.t = { name = "ETB"; commander = oracle; mainboard = []; primer = "" } in
+      let report = Dsl.Coverage_report.compute ~extra_defs [ Seat_0, deck ] in
+      List.is_empty warnings && report.full_cards = 1 && List.is_empty report.partial_entries
+  in
+  let o_shock = mk_oracle ~name:"Shock Land Test" ~types:[ Land ] () in
+  let full_shock =
+    payment_is_full
       o_shock
-      { (Dsl.Card_def.default ~name:"Breeding Pool" ~coverage:Full) with
+      { (Dsl.Card_def.default ~name:o_shock.name ~coverage:Full) with
         land_etb = Shock_pay_2_life
       ; mana_abilities = [ Simple_colors [ G; U ] ]
       }
   in
   let o_mdfc = mk_oracle ~name:"Bolt MDFC Test" ~types:[ Instant ] () in
-  let dg_bolt_mdfc =
-    is_downgraded
+  let full_bolt_mdfc =
+    payment_is_full
       o_mdfc
       { (Dsl.Card_def.default ~name:"Bolt MDFC Test" ~coverage:Full) with
         spell_effect = Draw 1
@@ -3372,11 +3382,11 @@ let%expect_test "M-NEW-5: shock/bolt ETB, Delve/Retrace/Soulbond/targeted Storm,
          })
   in
   printf
-    "dg_shock=%b dg_bolt_mdfc=%b dg_delve=%b dg_retrace=%b dg_soulbond=%b \
+    "full_shock=%b full_bolt_mdfc=%b dg_delve=%b dg_retrace=%b dg_soulbond=%b \
      dg_tgt_storm=%b full_untgt_storm=%b dg_exchange=%b dg_enters_opp=%b rej_donate=%b \
      rej_chimes=%b rej_urza=%b rej_darksteel=%b rej_moon=%b\n"
-    dg_shock
-    dg_bolt_mdfc
+    full_shock
+    full_bolt_mdfc
     dg_delve
     dg_retrace
     dg_soulbond
@@ -3391,7 +3401,7 @@ let%expect_test "M-NEW-5: shock/bolt ETB, Delve/Retrace/Soulbond/targeted Storm,
     (rej_static Imprisoned_in_the_moon_aura);
   [%expect
     {|
-    dg_shock=true dg_bolt_mdfc=true dg_delve=true dg_retrace=true dg_soulbond=true dg_tgt_storm=true full_untgt_storm=true dg_exchange=true dg_enters_opp=true rej_donate=true rej_chimes=true rej_urza=true rej_darksteel=true rej_moon=true
+    full_shock=true full_bolt_mdfc=true dg_delve=true dg_retrace=true dg_soulbond=true dg_tgt_storm=true full_untgt_storm=true dg_exchange=true dg_enters_opp=true rej_donate=true rej_chimes=true rej_urza=true rej_darksteel=true rej_moon=true
     |}]
 ;;
 
