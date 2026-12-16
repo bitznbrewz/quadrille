@@ -579,6 +579,22 @@ let rec resolve_effect
     List.iter victims ~f:(fun obj ->
       ignore (move_object_to_zone t obj ~to_zone:Exile () : Zone.t));
     sprintf "Exiled %d permanent(s)" (List.length victims)
+  | Bounce_attackers ->
+    let attackers =
+      List.filter t.battlefield ~f:(fun id ->
+        attacking t id && not (obj_exn t id).phased_out
+        && Option.exists (Map.find eval id) ~f:Evaluated_characteristics.is_creature)
+    in
+    List.iter attackers ~f:(move Hand);
+    sprintf "Returned %d attackers to hand" (List.length attackers)
+  | Mana_geyser ->
+    let amount = Map.counti eval ~f:(fun ~key:id ~data:ev ->
+      not (Seat.equal ev.controller controller)
+      && Evaluated_characteristics.is_land ev
+      && (obj_exn t id).tapped && not (obj_exn t id).phased_out)
+    in
+    Mana_pool.add p.mana_pool (Color R) amount;
+    sprintf "Added %d red mana" amount
   | Board_bounce_nonland { opp_only; nonhistoric_only } ->
     let victims =
       List.filter_map t.battlefield ~f:(fun id ->
@@ -780,10 +796,7 @@ let rec resolve_effect
      | Some (Permanent id) when Map.mem eval id ->
        let withdraw = Dsl.Effect.equal eff Withdraw_attacker in
        if not withdraw || attacking t id then (
-         if withdraw then (
-           t.combat.attacks <- List.filter t.combat.attacks ~f:(fun a -> not (Ids.Card_instance_id.equal a.attacker id));
-           t.combat.blocks <- List.filter t.combat.blocks ~f:(fun b -> not (Ids.Card_instance_id.equal b.attacker id));
-           t.combat.blocked_attackers <- Set.remove t.combat.blocked_attackers id);
+         if withdraw then remove_from_combat t id;
          untap_permanent t (obj_exn t id))
      | _ -> ());
     "Untapped permanent"

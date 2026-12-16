@@ -387,6 +387,8 @@ module Effect = struct
     | Destroy_target_and_give_token of Token_spec.t
     | Exile_target_and_give_token of Token_spec.t
     | Bounce_target
+    | Bounce_attackers
+    | Mana_geyser
     | Waker_choose_card
     | Tuck_target_to_library
     | Board_wipe_creatures of
@@ -1159,6 +1161,17 @@ let all_card_defs : Card_def.t list =
   ; filter_land "Mystic Gate" W U
   ; filter_land "Rugged Prairie" R W
   ; filter_land "Sunken Ruins" U B
+  ; signet_land "Ferrous Lake" U R
+  ; base_def
+      ~coverage:Full
+      "Desolate Lighthouse"
+      ~mana_abilities:[ Colorless { amount = 1; self_damage = 0 } ]
+      ~activated:
+        [ act
+            ~label:"Draw, then discard"
+            ~cost:{ Activation_cost.empty with mana = mc ~generic:1 [ U; R ]; tap_self = true }
+            (Loot { draw = 1; discard = 1 })
+        ]
   ; signet_land "Darkwater Catacombs" U B
   ; signet_land "Desolate Mire" W B
   ; horizon_land "Fiery Islet" U R
@@ -1950,6 +1963,19 @@ let all_card_defs : Card_def.t list =
   ; base_def ~coverage:Full "Boomerang" ~spell_target:Target_permanent ~spell_effect:Bounce_target
 
   (* ==================== CREATURES ==================== *)
+  ; base_def ~coverage:Full "Prodigal Pyromancer" ~activated:[ ping ]
+  ; base_def
+      ~coverage:Full
+      "Third Path Iconoclast"
+      ~triggers:
+        [ trig ~label:"Third Path Iconoclast" On_you_cast_noncreature
+            (Create_tokens
+               { token = { Token_spec.servo_1_1 with name = "Soldier"
+                         ; subtypes = [ Artifact_creature_type "Soldier" ] }
+               ; count = 1
+               ; for_opponent = false
+               })
+        ]
   ; base_def
       ~coverage:Full
       "Thought Monitor"
@@ -2643,6 +2669,13 @@ let all_card_defs : Card_def.t list =
         ]
 
   (* ==================== INSTANTS ==================== *)
+  ; base_def ~coverage:Full "Aetherize" ~spell_effect:Bounce_attackers
+  ; base_def
+      ~coverage:Full
+      "Spell Pierce"
+      ~spell_target:Target_noncreature_spell
+      ~spell_effect:
+        (Counter_target_spell { unless_pay = Some 2; give_tokens = None; arcane_denial = false })
   ; base_def
       ~coverage:Full
       "An Offer You Can't Refuse"
@@ -2901,6 +2934,7 @@ let all_card_defs : Card_def.t list =
       ~spell_effect:(Sequence [ Destroy_target { cant_regenerate = false }; Lose_life 2 ])
 
   (* ==================== SORCERIES ==================== *)
+  ; base_def ~coverage:Full "Mana Geyser" ~spell_effect:Mana_geyser
   ; base_def
       ~coverage:Full
       "Exsanguinate"

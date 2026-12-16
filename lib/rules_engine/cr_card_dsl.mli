@@ -160,6 +160,8 @@ module Effect : sig
     | Destroy_target_and_give_token of Token_spec.t (** Generous Gift / Pongify *)
     | Exile_target_and_give_token of Token_spec.t (** Resculpt *)
     | Bounce_target
+    | Bounce_attackers
+    | Mana_geyser
     | Waker_choose_card
     | Tuck_target_to_library
     | Board_wipe_creatures of

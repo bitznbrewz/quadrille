@@ -114,6 +114,8 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       | Tuck_target_to_library
       | Board_wipe_creatures _
       | Board_exile_by_type _
+      | Bounce_attackers
+      | Mana_geyser
       | Board_bounce_nonland _
       | Each_opp_mills_hand_size
       | Untap_self

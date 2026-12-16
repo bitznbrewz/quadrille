@@ -28,6 +28,7 @@ val advance_great_work : t -> Cr_object.t -> unit
 val attach_equipment : t -> Cr_object.t -> Ids.Card_instance_id.t option -> unit
 val untap_permanent : t -> Cr_object.t -> unit
 
+val remove_from_combat : t -> Ids.Card_instance_id.t -> unit
 val remove_from_zone : t -> Cr_object.t -> unit
 
 val enter_battlefield_object

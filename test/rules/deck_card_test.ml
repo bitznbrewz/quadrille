@@ -153,6 +153,21 @@ let%test_unit "Thought Monitor costs one blue with six artifacts and draws twice
     && Zone.equal second.zone Hand)
 ;;
 
+let cast_for t seat (spell : Cr_object.t) =
+  let index =
+    match Cr_engine.advance t with
+    | Needs_decision { seat = current; prompt = Priority choices; _ }
+      when Seat.equal current seat ->
+      find_choice_idx choices ~f:(function
+        | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id spell.id
+        | _ -> false)
+      |> Option.value_exn
+    | _ -> failwith ("Expected priority to cast " ^ spell.oracle.name)
+  in
+  Cr_engine.apply_action t seat (Choose_legal_index { index; mana_constraint = None })
+  |> Result.ok_or_failwith
+;;
+
 let%test_unit "Exsanguinate gains only actual life lost and does nothing at X = 0" =
   List.iter [ 0; 2 ] ~f:(fun x ->
     let t = setup () in
@@ -160,17 +175,7 @@ let%test_unit "Exsanguinate gains only actual life lost and does nothing at X = 
       I.put_in_hand t ~owner:Seat_1 (mk_card ~types:[ Instant ] "Teferi's Protection")
     in
     I.set_phase t ~active:Seat_1 Precombat_main;
-    let index =
-      match Cr_engine.advance t with
-      | Needs_decision { seat = Seat_1; prompt = Priority choices; _ } ->
-        find_choice_idx choices ~f:(function
-          | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id protection.id
-          | _ -> false)
-        |> Option.value_exn
-      | _ -> assert false
-    in
-    Cr_engine.apply_action t Seat_1 (Choose_legal_index { index; mana_constraint = None })
-    |> Result.ok_or_failwith;
+    cast_for t Seat_1 protection;
     I.resolve_all_stack t;
     I.set_phase t ~active:Seat_0 Precombat_main;
     let spell = card t "Exsanguinate" in
@@ -180,4 +185,191 @@ let%test_unit "Exsanguinate gains only actual life lost and does nothing at X = 
     I.resolve_all_stack t;
     assert (I.life t Seat_1 = 40 && I.life t Seat_2 = 40 - x);
     assert (I.life t Seat_0 = 40 + (2 * x)))
+;;
+
+let%test_unit "Aetherize returns attackers against multiple defenders to their \
+               respective owners"
+  =
+  let t = setup () in
+  let a = creature t "First" 2 in
+  let b =
+    I.put_on_battlefield
+      t
+      ~owner:Seat_2
+      ~controller:Seat_0
+      (mk_card ~power:2 ~toughness:2 "Borrowed")
+  in
+  let idle = creature t "Stay" 4 in
+  let spell = hand t ~types:[ Instant ] "Aetherize" in
+  I.set_phase t ~active:Seat_0 Declare_attackers;
+  ignore (Cr_engine.advance t : Engine_intf.Step_result.t);
+  action
+    t
+    (Declare_attackers
+       [ { attacker = a.id; defender = Seat_1 }; { attacker = b.id; defender = Seat_3 } ]);
+  assert (List.length (I.combat_attackers t) = 2);
+  play t spell "Aetherize";
+  assert (List.is_empty (I.combat_attackers t));
+  assert (Zone.equal idle.zone Battlefield && Zone.equal a.zone Hand);
+  assert (
+    List.exists (I.hand t Seat_2) ~f:(fun obj -> Ids.Card_instance_id.equal obj.id b.id))
+;;
+
+let%test_unit "an attacker remains blocked after its only blocker leaves the battlefield" =
+  let t = setup () in
+  let a = creature t "Attacker" 4 in
+  let b =
+    I.put_on_battlefield t ~owner:Seat_1 (mk_card ~power:1 ~toughness:1 "Blocker")
+  in
+  let spell = hand t ~types:[ Instant ] "Cyclonic Rift" in
+  I.set_phase t ~active:Seat_0 Declare_attackers;
+  ignore (Cr_engine.advance t : Engine_intf.Step_result.t);
+  action t (Declare_attackers [ { attacker = a.id; defender = Seat_1 } ]);
+  ignore
+    (pass_until_phase_or_prompt t ~stop_on:(fun _ p ->
+       match p with
+       | Declare_blockers _ -> true
+       | _ -> false)
+     : Engine_intf.Step_result.t);
+  Cr_engine.apply_action
+    t
+    Seat_1
+    (Declare_blockers [ { blocker = b.id; attacker = a.id } ])
+  |> Result.ok_or_failwith;
+  play t ~target:(Permanent b.id) spell "Cyclonic Rift";
+  assert (Zone.equal b.zone Hand && List.is_empty (I.combat_blockers t));
+  advance_to t End_combat;
+  assert (I.life t Seat_1 = 40)
+;;
+
+let%test_unit "Mana Geyser counts only tapped opposing lands at resolution" =
+  let t = setup () in
+  let source seat tapped =
+    I.put_on_battlefield t ~owner:seat ~tapped (mk_card ~types:[ Land ] "Island")
+  in
+  let _ = source Seat_0 true in
+  let _ = source Seat_1 true in
+  let _ = source Seat_1 false in
+  let other = source Seat_2 false in
+  let _ =
+    I.put_on_battlefield t ~owner:Seat_1 ~tapped:true (mk_card ~types:[ Artifact ] "Rock")
+  in
+  let spell = card t "Mana Geyser" in
+  activate t spell "Mana Geyser";
+  other.tapped <- true;
+  I.resolve_all_stack t;
+  assert (Mana_pool.get (I.mana_pool t Seat_0) (Color R) = 2)
+;;
+
+let%test_unit "Spell Pierce excludes creatures and lets the spell's controller pay or \
+               decline"
+  =
+  List.iter
+    [ 0, false; 2, false; 2, true ]
+    ~f:(fun (available, pay) ->
+      let t = setup () in
+      let pierce = hand t ~types:[ Instant ] "Spell Pierce" in
+      let creature =
+        I.put_in_hand t ~owner:Seat_1 (mk_card ~power:1 ~toughness:1 "Creature")
+      in
+      let artifact =
+        I.put_in_hand t ~owner:Seat_1 (mk_card ~types:[ Artifact ] "Artifact")
+      in
+      I.set_phase t ~active:Seat_1 Precombat_main;
+      cast_for t Seat_1 creature;
+      let target () =
+        Action.Target.Stack_item (List.hd_exn (I.stack_entries t)).stack_id
+      in
+      I.set_phase t ~active:Seat_0 Precombat_main;
+      assert (Option.is_none (find t ~target:(target ()) pierce "Spell Pierce"));
+      I.set_phase t ~active:Seat_1 Precombat_main;
+      I.resolve_all_stack t;
+      cast_for t Seat_1 artifact;
+      I.add_mana t Seat_1 Colorless available;
+      I.set_phase t ~active:Seat_0 Precombat_main;
+      play t ~target:(target ()) pierce "Spell Pierce";
+      if available = 2
+      then (
+        (match I.pending_prompt t with
+         | Some (Seat_1, Choose_options { options = [ "Pay {2}"; "Decline" ]; _ }) -> ()
+         | _ -> failwith "Wrong tax payment prompt");
+        Cr_engine.apply_action t Seat_1 (Choose_option_indices [ (if pay then 0 else 1) ])
+        |> Result.ok_or_failwith;
+        I.resolve_all_stack t);
+      assert (Zone.equal artifact.zone (if pay then Battlefield else Graveyard));
+      assert (Mana_pool.total (I.mana_pool t Seat_1) = if pay then 0 else available))
+;;
+
+let%test_unit "Prodigal Pyromancer taps to ping, respects summoning sickness and \
+               triggers Ghyrson"
+  =
+  let t = setup () in
+  let _ = creature t "Ghyrson Starn, Kelermorph" 3 in
+  let pyromancer =
+    I.put_on_battlefield
+      t
+      ~owner:Seat_0
+      ~summoning_sick:true
+      (mk_card ~power:1 ~toughness:1 "Prodigal Pyromancer")
+  in
+  let target = Action.Target.Player Seat_2 in
+  assert (Option.is_none (find t ~target pyromancer "Deal 1"));
+  pyromancer.summoning_sick <- false;
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  play t ~target pyromancer "Deal 1";
+  assert (pyromancer.tapped && I.life t Seat_2 = 37);
+  assert (Option.is_none (find t ~target pyromancer "Deal 1"))
+;;
+
+let%test_unit "Third Path Iconoclast produces a single untapped colorless artifact \
+               Soldier per noncreature"
+  =
+  let t = setup () in
+  let _ = creature t "Third Path Iconoclast" 2 in
+  let unit = hand t "Sibling" in
+  play t unit "Sibling";
+  let tokens () = List.filter (I.battlefield t) ~f:(fun o -> o.is_token) in
+  assert (List.is_empty (tokens ()));
+  cast t "A noncreature";
+  let soldier = List.hd_exn (tokens ()) in
+  let ev = eval t soldier in
+  assert (
+    List.length (tokens ()) = 1 && String.equal ev.name "Soldier" && not soldier.tapped);
+  assert (
+    Evaluated_characteristics.is_artifact ev && Evaluated_characteristics.is_creature ev);
+  assert (
+    List.is_empty ev.colors
+    && power t soldier = 1
+    && Evaluated_characteristics.effective_toughness ev = 1)
+;;
+
+let%test_unit "Ferrous Lake needs one external mana and produces exactly blue and red" =
+  let t = setup () in
+  let lake = put t (mk_card ~types:[ Land ] "Ferrous Lake") in
+  let spell =
+    I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Sorcery ] ~colored:[ U; R ] "Pair")
+  in
+  assert (I.open_mana_sources t Seat_0 = 0 && Option.is_none (find t spell "Pair"));
+  I.add_mana t Seat_0 Colorless 1;
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  play t spell "Pair";
+  assert (lake.tapped && Mana_pool.total (I.mana_pool t Seat_0) = 0)
+;;
+
+let%test_unit "Desolate Lighthouse cannot tap to pay its own loot cost and permits \
+               discarding the draw"
+  =
+  let t = setup () in
+  let source = put t (mk_card ~types:[ Land ] "Desolate Lighthouse") in
+  assert (I.open_mana_sources t Seat_0 = 1);
+  let draw = top t "Just drawn" in
+  I.add_mana t Seat_0 (Color U) 1;
+  I.add_mana t Seat_0 (Color R) 1;
+  assert (Option.is_none (find t source "Draw, then discard"));
+  I.add_mana t Seat_0 Colorless 1;
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  play t source "Draw, then discard";
+  assert (source.tapped && Zone.equal draw.zone Hand);
+  choose t [ "Just drawn" ];
+  assert (Zone.equal draw.zone Graveyard)
 ;;

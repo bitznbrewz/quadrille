@@ -1,6 +1,7 @@
 Adarkar Wastes|-|-|(Pain (W U))
 Aether Spellbomb|{1}|{U},{1}|-
 Aetherflux Reservoir|{4}|{0}|-
+Aetherize|{3}{U}|-|-
 An Offer You Can't Refuse|{U}|-|-
 Ancient Stone Idol|{10}|-|-
 Ancient Tomb|-|-|(Colorless (amount 2) (self_damage 2))
@@ -63,6 +64,7 @@ Debt to the Deathless|{X}{W}{W}{B}{B}|-|-
 Decanter of Endless Water|{3}|-|Any_color
 Descent into Avernus|{2}{R}|-|-
 Deserted Beach|-|-|(Simple_colors (W U))
+Desolate Lighthouse|-|{1}{U}{R}|(Colorless (amount 1) (self_damage 0))
 Desolate Mire|-|-|(Signet W B)
 Despark|{W}{B}|-|-
 Desynchronization|{2}{U}{U}|-|-
@@ -89,6 +91,7 @@ Faithless Looting|{R}|-|-
 Farewell|{4}{W}{W}|-|-
 Fell the Profane|{2}{B}{B}|-|-
 Fellwar Stone|{2}|-|Exotic_orchard
+Ferrous Lake|-|-|(Signet U R)
 Fetid Heath|-|-|(Filter W B)
 Fevered Visions|{1}{U}{R}|-|-
 Fierce Guardianship|{2}{U}|-|-
@@ -158,6 +161,7 @@ Loran of the Third Path|{2}{W}|{0}|-
 Lotho, Corrupt Shirriff|{W}{B}|-|-
 Lunar Convocation|{W}{B}|{1}{B}|-
 Magus of the Moon|{2}{R}|-|-
+Mana Geyser|{3}{R}{R}|-|-
 Master of Etherium|{2}{U}|-|-
 Metallic Rebuke|{2}{U}|-|-
 Metalwork Colossus|{11}|{0}|-
@@ -194,6 +198,7 @@ Polluted Bonds|{3}{B}{B}|-|-
 Ponder|{U}|-|-
 Pongify|{U}|-|-
 Preordain|{U}|-|-
+Prodigal Pyromancer|{2}{R}|{0}|-
 Promise of Loyalty|{4}{W}|-|-
 Propaganda|{2}{U}|-|-
 Prosperity|{X}{U}|-|-
@@ -244,6 +249,7 @@ Sorin of House Markov|{1}{B}|-|-
 Soul Warden|{W}|-|-
 Soul-Guide Lantern|{1}|{0},{1}|-
 Spectator Seating|-|-|(Simple_colors (R W))
+Spell Pierce|{U}|-|-
 Sphere of Safety|{4}{W}|-|-
 Spire of Industry|-|-|Spire_of_industry
 Spirebluff Canal|-|-|(Simple_colors (U R))
@@ -283,6 +289,7 @@ The Reality Chip|{1}{U}|{2}{U}|-
 The Wind Crystal|{2}{W}{W}|{4}{W}{W}|-
 Their Name Is Death|{3}{B}{B}{B}|-|-
 Thermo-Alchemist|{1}{R}|{0}|-
+Third Path Iconoclast|{U}{R}|-|-
 Thirst for Knowledge|{2}{U}|-|-
 Thought Monitor|{6}{U}|-|-
 Thought Vessel|{2}|-|(Colorless (amount 1) (self_damage 0))

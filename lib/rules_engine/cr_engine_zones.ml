@@ -58,6 +58,17 @@ let check_ward_trigger t ~caster ~target ~stack_id =
   | _ -> ()
 ;;
 
+(* CR 506.4. A returned attacker must not rejoin combat if the same
+   physical card comes back. Removing a blocker leaves its attacker blocked. *)
+let remove_from_combat t id =
+  let same = Ids.Card_instance_id.equal id in
+  t.combat.attacks <- List.filter t.combat.attacks ~f:(fun a -> not (same a.attacker));
+  t.combat.blocks <- List.filter t.combat.blocks ~f:(fun b ->
+    not (same b.attacker || same b.blocker));
+  t.combat.blocked_attackers <- Set.remove t.combat.blocked_attackers id;
+  t.combat.walker_targets <- Map.remove t.combat.walker_targets id
+;;
+
 let remove_from_zone t (obj : Cr_object.t) =
   let id = obj.id in
   let owner_p = player t obj.owner in
@@ -65,7 +76,9 @@ let remove_from_zone t (obj : Cr_object.t) =
   match obj.zone with
   | Library -> owner_p.library <- drop owner_p.library
   | Hand -> owner_p.hand <- drop owner_p.hand
-  | Battlefield -> t.battlefield <- drop t.battlefield
+  | Battlefield ->
+    remove_from_combat t id;
+    t.battlefield <- drop t.battlefield
   | Graveyard ->
     (* CR 400.7. A card that returns to the graveyard is a new object, even
        though we keep its ID. Revoke permission on every exit, including exile. *)
