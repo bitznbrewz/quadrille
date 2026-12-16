@@ -64,6 +64,6 @@ All ten lists had 100 catalog hits and 100 cards with full rules definitions. Al
 | Whole pods | 79000–79159 for each original and revised pod with each Ghyrson build | 640 |
 | Zedruu follow-up | 92500–92979 each for Wedding Ring, Fevered Visions and Trouble in Pairs | 1,440 |
 
-The 3,680 four-player games used a 24-turn limit, seat rotation and no table talk. The matched and Zedruu runs used batches of eight. Whole pods used batches of four. Every game verified, including 54 draws, with no loop-detector stops. A separate 48-game check used four concurrent games with table talk enabled.
+The 3,680 four-player games used a 24-turn limit, seat rotation and no table talk. The matched and Zedruu runs used batches of eight. Whole pods used batches of four. Every replay verified. Of the 54 draws, 21 reached the turn limit and 33 ended with no survivors. No game triggered the loop detector. In the revised full pod at seed 79016, Folio of Fancies made both remaining players draw eight cards. Neither had enough cards left in their library. A separate 48-game check used four concurrent games with table talk enabled.
 
 Solitaire estimates mana and speed with simplified card abilities and a deterministic pilot. For example, the pilot reveals an eligible land for Frostboil Snarl whenever possible. Interactive play exposes the choice to the player. Use focused rules scenarios to check game semantics. Matching replays establish reproducibility and check invariants, while individual card interactions still need explicit assertions.

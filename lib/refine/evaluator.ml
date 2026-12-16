@@ -672,6 +672,10 @@ let run_stage_2
          then Warning
          else Passed
        in
+       (* Simultaneous elimination is a legitimate draw. Report it without
+          changing the stage status. *)
+       Option.iter (Match_runner.Match_result.no_survivors_diagnostic matches)
+         ~f:(Queue.enqueue diagnostics);
        Ok
          { Types.Stage_2_report.engine
          ; benchmark_pod_label = pod_label
@@ -842,6 +846,10 @@ let run_stage_3
          then Warning
          else Passed
        in
+       (* Simultaneous elimination is a legitimate draw. Report it without
+          changing the stage status. *)
+       Option.iter (Match_runner.Match_result.no_survivors_diagnostic matches)
+         ~f:(Queue.enqueue diagnostics);
        Ok
          { Types.Stage_3_report.engine
          ; model =

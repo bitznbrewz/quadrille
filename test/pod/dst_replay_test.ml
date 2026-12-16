@@ -1098,6 +1098,24 @@ let%test_unit "loop warnings identify the game and seed and exclude turn-limit d
     ; outcome = Draw_loop_detected { state_hash = 123 }
     }
   in
+  let eliminated =
+    { draw with
+      game_id = Ids.Game_id.of_int 3
+    ; seed = 44
+    ; outcome = Draw_turn_limit { max_turns = 1; surviving_seats = [] }
+    }
+  in
+  let report =
+    Replay_journal.Verify_report.to_summary_string
+      { verified with outcome = Some eliminated.outcome }
+  in
+  assert (String.is_substring report ~substring:"all remaining players were eliminated");
+  assert (not (String.is_substring report ~substring:"Draw_turn_limit"));
+  let no_survivors = Match_runner.Match_result.no_survivors_diagnostic in
+  assert (Option.is_none (no_survivors [ draw; loop ]));
+  assert (
+    Option.equal String.equal (no_survivors [ draw; loop; eliminated ])
+      (Some "No players survived in game 3 (seed 44)"));
   let warning = Match_runner.Match_result.loop_diagnostic in
   assert (Option.is_none (warning [ draw ]));
   assert (

@@ -19,6 +19,10 @@ module Game_outcome : sig
         ; surviving_seats : (Seat.t * int) list
         }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+
+  (** Preserve the serialized outcome while distinguishing a simultaneous
+      elimination (no surviving seats) from a draw at the turn cap. *)
+  val to_display_string : t -> string
 end
 
 module Decision_source : sig

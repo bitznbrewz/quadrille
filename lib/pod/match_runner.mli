@@ -19,6 +19,9 @@ module Match_result : sig
   (** List the game numbers and seeds stopped by the engine's loop detector.
       Turn-limit draws do not produce a warning. *)
   val loop_diagnostic : t list -> string option
+
+  (** Identify draws caused by the elimination of every remaining player. *)
+  val no_survivors_diagnostic : t list -> string option
 end
 
 module Batch_summary : sig

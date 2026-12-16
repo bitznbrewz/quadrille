@@ -702,7 +702,9 @@ let run_hybrid_remote_stage_3
          else "hybrid-remote-seat0+heuristic"
        in
        let diagnostics = Queue.create () in
-       (match Match_runner.Match_result.loop_diagnostic [ m ] with
+       (match Option.first_some
+                (Match_runner.Match_result.loop_diagnostic [ m ])
+                (Match_runner.Match_result.no_survivors_diagnostic [ m ]) with
         | Some warning -> Queue.enqueue diagnostics warning
         | None when draws > 0 ->
           Queue.enqueue diagnostics

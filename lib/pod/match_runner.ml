@@ -17,17 +17,30 @@ module Match_result = struct
     }
   [@@deriving sexp, yojson]
 
-  let loop_diagnostic matches =
-    let stopped =
+  let describe_games matches ~label ~include_outcome =
+    let ids =
       List.filter_map matches ~f:(fun game ->
-        match game.outcome with
-        | Draw_loop_detected _ ->
-          Some (sprintf "game %d (seed %d)" (Ids.Game_id.to_int game.game_id) game.seed)
-        | Winner _ | Draw_turn_limit _ -> None)
+        if include_outcome game.outcome
+        then Some (sprintf "game %d (seed %d)" (Ids.Game_id.to_int game.game_id) game.seed)
+        else None)
     in
-    match stopped with
+    match ids with
     | [] -> None
-    | _ -> Some ("Loop detector stopped " ^ String.concat ~sep:", " stopped)
+    | _ -> Some (label ^ " " ^ String.concat ~sep:", " ids)
+  ;;
+
+  let loop_diagnostic matches =
+    describe_games matches ~label:"Loop detector stopped" ~include_outcome:(function
+      | Draw_loop_detected _ -> true
+      | Winner _ | Draw_turn_limit _ -> false)
+  ;;
+
+  let no_survivors_diagnostic matches =
+    (* Existing journals encode simultaneous elimination as a draw whose
+       list of surviving seats is empty. Preserve that wire representation. *)
+    describe_games matches ~label:"No players survived in" ~include_outcome:(function
+      | Draw_turn_limit { surviving_seats = []; _ } -> true
+      | Winner _ | Draw_loop_detected _ | Draw_turn_limit _ -> false)
   ;;
 end
 
@@ -82,7 +95,7 @@ module Batch_summary = struct
         else 100.0 *. Float.of_int wins /. Float.of_int t.games_played
       in
       add "  %-8s %3d (%.1f%%)\n" (Seat.to_string seat) wins pct);
-    add "Draws (turn limit / loop): %d\n" t.draws;
+    add "Draws (turn limit / no survivors / loop): %d\n" t.draws;
     add
       "Averages: %.2f turns/game | %.1f%% Tier-0 priority auto-pass compression | %.1f \
        agent decisions/game (%.1f batched from turn plans) | %.1f talk utterances/game\n"

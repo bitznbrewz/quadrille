@@ -550,6 +550,9 @@ let outcome_to_phase t (outcome : P_event.Game_outcome.t) : Protocol.Rules_game_
   | Draw_loop_detected _ ->
     Protocol.Rules_game_phase.Finished
       { winner = None; reason = "Draw (infinite loop detected)" }
+  | Draw_turn_limit { surviving_seats = []; _ } ->
+    Protocol.Rules_game_phase.Finished
+      { winner = None; reason = "Draw (all remaining players were eliminated)" }
   | Draw_turn_limit { max_turns; _ } ->
     Protocol.Rules_game_phase.Finished
       { winner = None; reason = sprintf "Draw (turn limit %d reached)" max_turns }

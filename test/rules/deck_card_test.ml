@@ -1000,3 +1000,16 @@ let%test_unit "Khârn's replacement is chosen before simultaneous lethal damage 
   assert (List.length (I.hand t Seat_3) = nelly_before + 1);
   assert (List.length (I.hand t Seat_0) = before + 3)
 ;;
+
+let%test_unit "simultaneous elimination has no surviving seats and does not advance the \
+               clock"
+  =
+  let t = setup () in
+  let turn = I.turn t in
+  List.iter Seat.all ~f:(fun seat -> I.set_life t seat 0);
+  match Cr_engine.advance t with
+  | Finished (Draw_turn_limit { surviving_seats = []; _ }) ->
+    assert ((Cr_engine.stats t).turns_elapsed = turn);
+    assert (List.for_all Seat.all ~f:(fun seat -> not (I.is_alive t seat)))
+  | _ -> failwith "Expected a draw with no survivors"
+;;

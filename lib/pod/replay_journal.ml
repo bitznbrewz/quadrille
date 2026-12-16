@@ -203,7 +203,7 @@ module Verify_report = struct
     let outcome_str =
       match t.outcome with
       | None -> "mid-game snapshot"
-      | Some o -> Sexp.to_string (Event.Game_outcome.sexp_of_t o)
+      | Some o -> Event.Game_outcome.to_display_string o
     in
     sprintf
       "VERIFIED OK | game_id=%d seed=%d steps=%d engine_events=%d turns=%d digest=%s \

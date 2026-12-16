@@ -276,6 +276,8 @@ let sim_command =
          | Ok (summary, matches) ->
            printf "%s\n%!" (Match_runner.Batch_summary.to_pretty_string summary);
            Option.iter (Match_runner.Match_result.loop_diagnostic matches) ~f:(printf "%s\n%!");
+           Option.iter (Match_runner.Match_result.no_survivors_diagnostic matches)
+             ~f:(printf "%s\n%!");
            if verify_replays
            then printf "Verified %d deterministic replays with invariants.\n%!" summary.games_played;
            Option.iter telemetry ~f:(fun tel ->
