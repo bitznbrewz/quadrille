@@ -372,6 +372,7 @@ export const App: React.FC = () => {
     null | { mode: 'lobby'; slotIndex: number } | { mode: 'table'; seatNumber: number }
   >(null);
   const [addingBot, setAddingBot] = useState(false);
+  const [pendingStartSeq, setPendingStartSeq] = useState<number | null>(null);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; target: ContextMenuTarget } | null>(null);
   const [showDeckImport, setShowDeckImport] = useState(false);
   const [showRefineWorkbench, setShowRefineWorkbench] = useState(false);
@@ -461,6 +462,7 @@ export const App: React.FC = () => {
       keepaliveTimerRef.current = null;
     }
     pendingInitModeSeqRef.current = null;
+    setPendingStartSeq(null);
     if (wsRef.current) {
       const ws = wsRef.current;
       wsRef.current = null;
@@ -588,18 +590,12 @@ export const App: React.FC = () => {
     [sendMsg, resetCompileState],
   );
 
-  const sendFillBotsAndStartRules = useCallback(
-    (engine: BotEngine) => {
+  const startRulesGame = useCallback(
+    (engine?: BotEngine) => {
+      if (wsRef.current?.readyState !== WebSocket.OPEN) return;
       const seq = seqRef.current++;
-      sendMsg(['Fill_bots_and_start_rules', { seq, engine }]);
-    },
-    [sendMsg],
-  );
-
-  const sendStartRulesGame = useCallback(
-    (seed: number | null = null) => {
-      const seq = seqRef.current++;
-      sendMsg(['Start_rules_game', { seq, seed }]);
+      setPendingStartSeq(seq);
+      sendMsg(engine ? ['Fill_bots_and_start_rules', { seq, engine }] : ['Start_rules_game', { seq, seed: null }]);
     },
     [sendMsg],
   );
@@ -781,6 +777,7 @@ export const App: React.FC = () => {
               }
             } else if (msg[0] === 'Rules_state') {
               const rs = msg[1];
+              if (rs.phase[0] !== 'Lobby') setPendingStartSeq(null);
               setRulesState(rs);
             } else if (msg[0] === 'Bots') {
               const b = msg[1];
@@ -902,6 +899,8 @@ export const App: React.FC = () => {
                 );
               }
             } else if (msg[0] === 'Error') {
+              const failedSeq = msg[1].seq;
+              setPendingStartSeq((seq) => failedSeq == null || failedSeq === seq ? null : seq);
               if (msg[1].seq !== null && msg[1].seq !== undefined) {
                 tableStore.clearOptimisticUpToSeq(msg[1].seq);
                 if (pendingAddBotRef.current && pendingAddBotRef.current.seq === msg[1].seq) {
@@ -931,6 +930,7 @@ export const App: React.FC = () => {
 
         ws.onclose = () => {
           setConnected(false);
+          setPendingStartSeq(null);
           pendingAddBotRef.current = null;
           setAddingBot(false);
           setImportStatus((prev) => (prev.loading ? { ...prev, loading: false } : prev));
@@ -1348,12 +1348,12 @@ export const App: React.FC = () => {
     }
   }, [view?.stack.length]);
 
-  // Auto-open stack sheet in portrait when a stack item is a legal target
+  // Close the auto-opened stack sheet when the target picker is dismissed, too.
+  const pickingStackTarget =
+    formFactor === 'compact-portrait' && (rulesLegalTargets?.legalStackIds.size ?? 0) > 0;
   useEffect(() => {
-    if (formFactor === 'compact-portrait' && rulesLegalTargets && rulesLegalTargets.legalStackIds.size > 0) {
-      setStackSheetOpen(true);
-    }
-  }, [formFactor, rulesLegalTargets]);
+    setStackSheetOpen(pickingStackTarget);
+  }, [pickingStackTarget]);
 
   const handleOppSwipeStart = useCallback(
     (e: React.TouchEvent) => {
@@ -1746,22 +1746,20 @@ export const App: React.FC = () => {
   }, []);
 
   if (!joinedRoom) {
+    const rulesLobby = selectedTableMode === 'Rules_enforced';
+    const SeatList = rulesLobby ? 'details' : 'div';
+    const queuedBots = Object.entries(lobbyBots)
+      .filter(([slot]) => Number(slot) < maxSeatsInput && (joinAsSpectator || Number(slot) > 0))
+      .sort(([a], [b]) => Number(a) - Number(b))
+      .map(([, config]) => config);
     return (
       <div className="lobby-wrap">
         <form
           className="lobby-card"
           onSubmit={(e) => {
             e.preventDefault();
-            const queued = Object.entries(lobbyBots)
-              .filter(([slotStr]) => {
-                const slot = parseInt(slotStr, 10);
-                return slot < maxSeatsInput && (joinAsSpectator || slot > 0);
-              })
-              .sort(([a], [b]) => parseInt(a, 10) - parseInt(b, 10))
-              .map(([, cfg]) => cfg);
-            pendingLobbyBotsRef.current = queued;
-            pendingDesiredRulesModeRef.current =
-              selectedTableMode === 'Rules_enforced' ? ['Rules_enforced'] : null;
+            pendingLobbyBotsRef.current = queuedBots;
+            pendingDesiredRulesModeRef.current = rulesLobby ? ['Rules_enforced'] : null;
             connectToRoom(roomInput, nameInput, maxSeatsInput, joinAsSpectator);
           }}
         >
@@ -1801,7 +1799,7 @@ export const App: React.FC = () => {
             </div>
             <div className="table-mode-caption">
               {selectedTableMode === 'Rules_enforced'
-                ? 'Full rules engine: legal timing, stack priority, combat prompts & Arena-style smart auto-pass.'
+                ? 'Automatic timing, priority and combat prompts. After joining, use Fill Bots & Start for random opponents.'
                 : 'Freeform tabletop: drag any card anywhere, manually adjust life, steps & stack.'}
             </div>
           </div>
@@ -1860,8 +1858,14 @@ export const App: React.FC = () => {
             </label>
           </div>
 
-          <div className="lobby-seats-box">
-            <div className="lobby-seats-title">Seats ({maxSeatsInput})</div>
+          <SeatList className="lobby-seats-box">
+            {rulesLobby ? (
+              <summary>
+                Customize bots {queuedBots.length > 0 ? `(${queuedBots.length} selected)` : '(optional)'}
+              </summary>
+            ) : (
+              <div className="lobby-seats-title">Seats ({maxSeatsInput})</div>
+            )}
             {Array.from({ length: maxSeatsInput }, (_, idx) => {
               const isYouSlot = !joinAsSpectator && idx === 0;
               const queuedBot = lobbyBots[idx];
@@ -1906,7 +1910,7 @@ export const App: React.FC = () => {
                 </div>
               );
             })}
-          </div>
+          </SeatList>
 
           <button type="submit" className="primary" style={{ width: '100%', padding: '10px 14px' }}>
             Join Table
@@ -2064,7 +2068,7 @@ export const App: React.FC = () => {
           <div className="topbar-group">
             {!ui.stressMode && (
               <>
-                <button className="primary" onClick={() => setShowDeckImport(true)}>
+                <button className={isRulesLobby ? undefined : 'primary'} onClick={() => setShowDeckImport(true)}>
                   Import Deck
                 </button>
                 <button
@@ -2129,7 +2133,7 @@ export const App: React.FC = () => {
         <div className="topbar-spacer" />
 
         <div className="topbar-group">
-          {view && canManageBots && !isRulesLocked && emptySeatCount > 0 && (
+          {view && canManageBots && !isRulesEnforced && emptySeatCount > 0 && (
             <button
               className="bot-add-topbar"
               disabled={addingBot}
@@ -2295,6 +2299,7 @@ export const App: React.FC = () => {
               presets={botPresets}
               canManageBots={canManageBots}
               addingBot={addingBot}
+              starting={pendingStartSeq !== null}
               onLoadPresetDeck={sendLoadPresetDeck}
               onOpenDeckImport={() => setShowDeckImport(true)}
               onAddBotSeat={(seatNumber) =>
@@ -2303,8 +2308,8 @@ export const App: React.FC = () => {
               onRemoveBot={
                 canManageBots ? (seat) => sendControlBot(seat, ['Remove']) : undefined
               }
-              onFillBotsAndStart={sendFillBotsAndStartRules}
-              onStartRulesGame={() => sendStartRulesGame(null)}
+              onFillBotsAndStart={startRulesGame}
+              onStartRulesGame={() => startRulesGame()}
               onSwitchToManual={() => sendSetRulesMode(['Manual'])}
               onSetMaxSeats={canManageBots ? sendSetMaxSeats : undefined}
               compileState={compileState}
@@ -2448,41 +2453,6 @@ export const App: React.FC = () => {
                   />
                 );
 
-                const rulesPromptOverlays = selfPlayer ? (
-                  <>
-                    {isRulesActive && pendingCardChoices && (
-                      <TargetPickerOverlay
-                        key={pendingCardChoices.cardId}
-                        compact={isCompact}
-                        cardName={pendingCardChoices.cardName}
-                        choices={pendingCardChoices.choices}
-                        selectedIndex={pendingCardChoices.selectedIndex}
-                        view={view}
-                        catalog={catalog}
-                        mySeat={mySeat}
-                        onSelectIndex={handleSelectPendingChoiceIndex}
-                        onConfirm={handleConfirmPendingChoice}
-                        onCancel={() => setPendingCardChoices(null)}
-                      />
-                    )}
-
-                    {isRulesActive &&
-                      (rulesState?.pending_prompt ||
-                        (rulesState?.mulligan_status?.length ?? 0) > 0) && (
-                        <RulesPromptOverlay
-                          compact={isCompact}
-                          prompt={rulesState?.pending_prompt ?? null}
-                          view={view}
-                          viewVersion={choicePromptEpoch}
-                          mySeat={mySeat}
-                          mulliganStatus={rulesState?.mulligan_status}
-                          catalog={catalog}
-                          onRulesAction={sendRulesAction}
-                        />
-                      )}
-                  </>
-                ) : null;
-
                 const renderHandArc = (compactMode?: 'portrait' | 'wide') =>
                   selfPlayer ? (
                     <HandArc
@@ -2502,14 +2472,6 @@ export const App: React.FC = () => {
                       onOpenLibraryModal={() => setShowLibraryModal(true)}
                     />
                   ) : null;
-
-                const promptOverlaysAndHand = selfPlayer ? (
-                  <>
-                    {rulesPromptOverlays}
-                    {externalPlays}
-                    {renderHandArc()}
-                  </>
-                ) : null;
 
                 const midRibbon = (
                   <TurnSkeletonBar
@@ -2824,8 +2786,6 @@ export const App: React.FC = () => {
                           />
                         </>
                       )}
-
-                      {rulesPromptOverlays}
                     </>
                   );
                 }
@@ -2988,8 +2948,6 @@ export const App: React.FC = () => {
                         onOpenContextMenu={handleOpenContextMenu}
                         onStartArrow={handleStartArrow}
                       />
-
-                      {rulesPromptOverlays}
                     </>
                   );
                 }
@@ -3007,7 +2965,8 @@ export const App: React.FC = () => {
                           <div className="self-board-slot">{renderSelfBoard(false)}</div>
                           <div className="pod-seat4-slot">{renderOpponent(opponents[2])}</div>
                         </div>
-                        {promptOverlaysAndHand}
+                        {externalPlays}
+                        {renderHandArc()}
                       </div>
                     </>
                   );
@@ -3052,12 +3011,44 @@ export const App: React.FC = () => {
                     {selfPlayer && (
                       <div className="self-area-wrap">
                         <div className="self-board-slot">{renderSelfBoard(false)}</div>
-                        {promptOverlaysAndHand}
+                        {externalPlays}
+                        {renderHandArc()}
                       </div>
                     )}
                   </>
                 );
               })()}
+
+              {/* Float above the turn ribbon and hand in every layout. Keep these out of
+                  the board slots, which isolate their own card stacking order. */}
+              {selfPlayer && isRulesActive && pendingCardChoices && (
+                <TargetPickerOverlay
+                  key={pendingCardChoices.cardId}
+                  compact={isCompact}
+                  cardName={pendingCardChoices.cardName}
+                  choices={pendingCardChoices.choices}
+                  selectedIndex={pendingCardChoices.selectedIndex}
+                  view={view}
+                  catalog={catalog}
+                  mySeat={mySeat}
+                  onSelectIndex={handleSelectPendingChoiceIndex}
+                  onConfirm={handleConfirmPendingChoice}
+                  onCancel={() => setPendingCardChoices(null)}
+                />
+              )}
+              {selfPlayer && isRulesActive && rulesState &&
+                (rulesState.pending_prompt || (rulesState.mulligan_status?.length ?? 0) > 0) && (
+                  <RulesPromptOverlay
+                    formFactor={formFactor}
+                    prompt={rulesState.pending_prompt}
+                    view={view}
+                    viewVersion={choicePromptEpoch}
+                    mySeat={mySeat}
+                    mulliganStatus={rulesState.mulligan_status}
+                    catalog={catalog}
+                    onRulesAction={sendRulesAction}
+                  />
+                )}
 
               {/* Phase 5 Click-to-Focus Opponent Inspection Overlay */}
               {focusedOpponent && (
@@ -3336,7 +3327,7 @@ export const App: React.FC = () => {
             )}
 
             <div className="compact-menu-section compact-menu-footer">
-              {view && canManageBots && !isRulesLocked && emptySeatCount > 0 && (
+              {view && canManageBots && !isRulesEnforced && emptySeatCount > 0 && (
                 <button
                   type="button"
                   className="bot-add-topbar"

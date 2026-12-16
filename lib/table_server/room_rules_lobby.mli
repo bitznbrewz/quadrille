@@ -47,8 +47,6 @@ val restore_rules_session_in_room
   -> persisted:Rules_session.Persisted_state.t
   -> (unit, string) Deferred.Result.t
 
-val prioritized_rules_presets : Room_types.manager_state -> Bot_decks.Preset.t list
-
 val handle_init_rules_mode
   :  Room_types.manager_state
   -> joined:(Room_types.room * Room_types.client_conn) option

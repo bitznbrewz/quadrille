@@ -128,7 +128,9 @@ opam exec --switch=oxcaml -- dune exec quadrille -- table serve -port 8080 -spar
 
 Open `http://localhost:8080/` in your browser, pick a room code, and share the link. Room state and the Scryfall card cache are stored outside the repository under `~/.local/share/quadrille-table` by default (override with `-data-dir`).
 
-**Fourtop AI Bot Seats:** Click **+ Add Bot** on any open seat in the lobby or at the table to seat an in-process OCaml bot over an in-memory `Async.Pipe` (sharing the exact same `View.for_viewer` hidden-information firewall as human players). Choose any preset deck (`data/playgroup_pod.json`, `decks/*.txt`, or built-in samples) or paste any Moxfield/plain-text decklist, pick a persona (`Politician`, `Archenemy`, `Timmy`, or `Control`), and select **Sparky LLM** (`inkling-2-mini` + `Social_ledger` table talk with automatic fast **Heuristic** fallback if Sparky is asleep) or **Fast Heuristic**. Pause/Resume or Undo anytime to fix triggers or take over a seat.
+**Fourtop AI Bot Seats** — In the Rules-Enforced lobby, choose your deck, select **Heuristic** or **Sparky LLM**, then click **Fill Bots & Start**. Each open seat gets a random deck and personality, and the game starts immediately. Bots favor decks from `data/playgroup_pod.json` and `decks/*.txt`, using built-in samples if needed to avoid duplicate commanders. To pick a particular deck and personality, use **Customize bot…** on an open seat. With two or more players seated, **Start Rules Game** starts with just those players.
+
+In Manual Sandbox, use **+ Add Bot** to choose a preset or paste a Moxfield/plain-text decklist and pick a persona (`Politician`, `Archenemy`, `Timmy`, or `Control`). Bots run in-process over an in-memory `Async.Pipe` and use the same `View.for_viewer` hidden-information firewall as human players. **Sparky LLM** adds `Social_ledger` table talk and falls back to **Heuristic** if Sparky is asleep. Pause/Resume or Undo anytime to fix triggers or take over a seat.
 
 **Exposing to remote players via a tunnel:** Run the server locally on port `8080` and publish it through a tunnel (neither tool is installed or configured automatically):
 

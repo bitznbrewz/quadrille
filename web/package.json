@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "test": "node --test src/__tests__/protocol.contract.test.ts src/__tests__/touch_gestures.test.ts src/__tests__/compact_layout.test.ts",
+    "test": "node --import tsx --test src/__tests__/*.test.ts src/__tests__/*.test.tsx",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview"
   },
@@ -15,9 +15,12 @@
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@types/jsdom": "^30.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.4",
+    "jsdom": "^29.1.1",
+    "tsx": "^4.23.15",
     "typescript": "^5.7.2",
     "vite": "^6.1.0"
   }

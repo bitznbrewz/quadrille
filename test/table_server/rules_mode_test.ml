@@ -193,6 +193,135 @@ let has_play_land_choice (rs : Protocol.Rules_state_view.t) =
   Option.is_some (find_play_land_choice rs)
 ;;
 
+let%expect_test "Fill bots shuffles all personas and prefers distinct real decks" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let host, first, second, sample =
+      match sample_presets () with
+      | [ a; b; c; d ] ->
+        a, b, c, { d with id = "sample_0"; source_label = "Built-in Sample" }
+      | _ -> failwith "expected four sample decks"
+    in
+    let text commander : Bot_decks.Preset.t =
+      { id = "deck_" ^ commander
+      ; name = commander
+      ; commander
+      ; source_label = "decks/" ^ commander ^ ".txt"
+      ; primer = ""
+      ; kind = `Text_deck (sprintf "Commander:\n1 %s\n\nDeck:\n99 Forest\n" commander)
+      }
+    in
+    let aesi = text "Aesi, Tyrant of Gyre Strait" in
+    let omnath = text "Omnath, Locus of Mana" in
+    let invalid = text "Unresolvable Commander" in
+    let custom_resolver _ =
+      let cards =
+        List.map [ aesi; omnath ] ~f:(fun p ->
+          ( p.commander
+          , Card_ref.simple ~type_line:"Legendary Creature" ~mana_cost:"{G}" p.commander ))
+        |> String.Map.of_alist_exn
+      in
+      return (cards, [])
+    in
+    let draw ?(as_spectator = false) presets seed =
+      let bot_count = if as_spectator then 4 else 3 in
+      let data_dir = Filename_unix.temp_dir "quadrille_rules_draw_" "" in
+      let scryfall = Scryfall.create ~cache_dir:data_dir ~custom_resolver () in
+      let mgr =
+        Room.Manager.create
+          ~data_dir
+          ~scryfall
+          ~presets
+          ~seed_generator:(fun () -> seed)
+          ()
+      in
+      let human = connect_client mgr in
+      Monitor.protect
+        ~finally:(fun () ->
+          human.close ();
+          Room.Manager.close_all_bots mgr;
+          Room.Manager.flush_all mgr)
+        (fun () ->
+          human.send
+            (Protocol.Client_msg.Hello
+               { room = "draw"
+               ; name = "Host"
+               ; token = None
+               ; max_seats = Some 4
+               ; as_spectator = Some as_spectator
+               });
+          let%bind () = wait_until human ~f:(fun c -> Option.is_some c.latest_rules) in
+          human.send
+            (Protocol.Client_msg.Init_rules_mode { seq = 1; mode = Rules_enforced });
+          let%bind () = wait_until human ~f:(fun c -> ack_reached c 1) in
+          let%bind () =
+            if as_spectator
+            then return ()
+            else (
+              human.send
+                (Protocol.Client_msg.Load_preset_deck { seq = 2; preset_id = host.id });
+              wait_until human ~f:(fun c -> not (List.is_empty c.import_results)))
+          in
+          human.send
+            (Protocol.Client_msg.Fill_bots_and_start_rules { seq = 3; engine = Heuristic });
+          let%map () =
+            wait_until ~label:"randomized_fill" human ~f:(fun c ->
+              ack_reached c 3 && List.length c.latest_bots = bot_count)
+          in
+          let state = Option.value_exn human.latest_rules in
+          assert (Protocol.Rules_game_phase.equal state.phase Active);
+          let commanders =
+            List.filter_map state.seats_readiness ~f:(fun seat ->
+              assert seat.deck_valid;
+              if seat.is_bot then seat.commander_name else None)
+          in
+          let personas = List.map human.latest_bots ~f:(fun bot -> bot.persona) in
+          assert (List.length commanders = bot_count);
+          assert (not (List.contains_dup personas ~compare:Protocol.Bot_persona.compare));
+          commanders, personas)
+    in
+    let real = [ first; second; aesi; omnath ] in
+    let presets = host :: sample :: invalid :: { first with id = "duplicate" } :: real in
+    let%bind draws =
+      Deferred.List.map (List.range 1 9) ~how:`Sequential ~f:(draw presets)
+    in
+    let%bind replay = draw presets 1 in
+    assert ([%equal: string list * Protocol.Bot_persona.t list] replay (List.hd_exn draws));
+    let decks, personas = List.unzip draws in
+    List.iter decks ~f:(fun commanders ->
+      assert (not (List.contains_dup commanders ~compare:String.compare));
+      List.iter commanders ~f:(fun name ->
+        assert (List.exists real ~f:(fun p -> String.equal p.commander name))));
+    let varied lists ~compare =
+      let sets = List.map lists ~f:(List.sort ~compare) in
+      List.length (List.dedup_and_sort sets ~compare:(List.compare compare)) > 1
+    in
+    assert (varied decks ~compare:String.compare);
+    assert (varied personas ~compare:Protocol.Bot_persona.compare);
+    assert (
+      List.for_all Protocol.Bot_persona.all ~f:(fun p ->
+        List.mem (List.concat personas) p ~equal:Protocol.Bot_persona.equal));
+    let%bind all_bots, _ = draw ~as_spectator:true (sample :: real) 42 in
+    assert (
+      List.equal
+        String.equal
+        (List.sort all_bots ~compare:String.compare)
+        (List.map real ~f:(fun p -> p.commander) |> List.sort ~compare:String.compare));
+    let%bind reserve, _ = draw [ host; invalid; first; second; sample ] 42 in
+    assert (
+      List.equal
+        String.equal
+        (List.sort reserve ~compare:String.compare)
+        (List.sort
+           [ first.commander; second.commander; sample.commander ]
+           ~compare:String.compare));
+    let%map scarce, _ = draw [ host; first ] 42 in
+    assert (
+      List.equal String.equal scarce [ first.commander; host.commander; first.commander ]));
+  [%expect {| |}]
+;;
+
 let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, land play, cheat rejection, hidden-info isolation, multi-turn bot play, hold priority & standing yield" =
   Async.Thread_safe.block_on_async_exn (fun () ->
     let open Async in
@@ -1501,6 +1630,9 @@ let%expect_test "Variable player counts (2-player and 3-player Rules-Enforced ro
         in
         let trio_players = List.length (Option.value_exn q0.latest_view).players in
         let trio_bots = List.length q0.latest_bots in
+        let personas = List.map q0.latest_bots ~f:(fun bot -> bot.persona) in
+        assert (List.mem personas Timmy ~equal:Protocol.Bot_persona.equal);
+        assert (not (List.contains_dup personas ~compare:Protocol.Bot_persona.compare));
         q0.close ();
         printf
           "duel: players=%d meta=%d bots=%d | trio: can_start_at_2=%b rejected_5=%b players=%d bots=%d\n"
