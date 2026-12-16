@@ -414,11 +414,11 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                 type="button"
                 className={`zone-chip-btn ${!isRulesActive && drag?.activeDropZone === `library:${player.seat}` ? 'drop-hover' : ''}`}
                 data-drop-zone={isRulesActive ? undefined : `library:${player.seat}`}
-                onClick={() => {
-                  if (canAct && !isRulesActive) {
-                    sfx.draw();
-                    onCommand(cmd.draw(player.seat, 1));
-                  }
+                onClick={(e) => {
+                  if (!canAct || isRulesActive) return;
+                  // Compact (phone / foldable): this chip sits right above the hand strip, so a
+                  // stray thumb must never draw. Open the library menu (Draw 1 is its first item).
+                  onOpenContextMenu(e, { kind: 'library', seat: player.seat, isSelf: true });
                 }}
                 onContextMenu={(e) => {
                   e.preventDefault();
@@ -426,7 +426,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                     onOpenContextMenu(e, { kind: 'library', seat: player.seat, isSelf: true });
                   }
                 }}
-                title={`Library (${player.library_count} cards)`}
+                title={`Library (${player.library_count} cards) · tap for Draw / Search`}
               >
                 Lib {player.library_count}
               </button>

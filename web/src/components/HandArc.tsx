@@ -19,6 +19,9 @@ import {
   isSheetSwipeClose,
   isWithinExpandGhostGuard,
 } from '../engine/touchGestures';
+
+/** How long after a drag-out we wait for the server to confirm the card left the hand. */
+const HAND_DROP_OUT_COLLAPSE_WINDOW_MS = 3000;
 import { CardTile } from './CardTile';
 import { ContextMenuTarget } from './ContextMenu';
 
@@ -442,6 +445,39 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
       () => orderedHand.filter((o) => castableIds.has(o.id)).length,
       [orderedHand, castableIds],
     );
+
+    // Compact: once a card dragged out of the open sheet actually leaves the hand
+    // (played to the battlefield, a pile, the stack...), collapse the sheet so it
+    // stops covering the board — matching double-tap-to-cast. Reorders within the
+    // hand and cancelled drags (card still in hand) leave the sheet open.
+    const handDragRef = useRef<number | null>(null);
+    const pendingDropOutRef = useRef<{ objectId: number; at: number } | null>(null);
+    useEffect(() => {
+      if (!isCompact) return;
+      if (drag) {
+        if (drag.sourceKind === 'hand' && drag.sourceSeat === player.seat) {
+          handDragRef.current = drag.primaryObjectId;
+        }
+        return;
+      }
+      const endedId = handDragRef.current;
+      handDragRef.current = null;
+      if (endedId === null) return;
+      pendingDropOutRef.current = { objectId: endedId, at: performance.now() };
+    }, [drag, isCompact, player.seat]);
+
+    useEffect(() => {
+      const pending = pendingDropOutRef.current;
+      if (!pending) return;
+      if (performance.now() - pending.at > HAND_DROP_OUT_COLLAPSE_WINDOW_MS) {
+        pendingDropOutRef.current = null;
+        return;
+      }
+      if (!orderedHand.some((o) => o.id === pending.objectId)) {
+        pendingDropOutRef.current = null;
+        setExpanded(false);
+      }
+    }, [orderedHand, drag]);
 
     const isHandDropActive = drag?.activeDropZone === `hand:${player.seat}`;
     const reorderTargetIdx =
