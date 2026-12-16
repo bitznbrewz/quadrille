@@ -35,7 +35,7 @@ import {
 } from './store/tableStore';
 import { sfx } from './engine/sfx';
 import { boardTargetCount, getOpponentBoards } from './engine/compactLayout';
-import { StressController, createStressController } from './engine/stressFixture';
+import type { StressController } from './engine/stressFixture';
 import { CardZoom } from './components/CardZoom';
 import { CompileJobState, INITIAL_COMPILE_JOB_STATE } from './components/CardCoverageWidget';
 import { ContextMenu, ContextMenuTarget } from './components/ContextMenu';
@@ -53,7 +53,6 @@ import {
 } from './components/Modals';
 import { OpponentFocusDrawer } from './components/OpponentFocusDrawer';
 import { PlayerArea } from './components/PlayerArea';
-import { RefineWorkbenchModal } from './components/RefineWorkbenchModal';
 import {
   ExternalPlaysBar,
   GameOverBanner,
@@ -61,7 +60,6 @@ import {
   RulesPromptOverlay,
   TargetPickerOverlay,
 } from './components/RulesOverlay';
-import { StressHud } from './components/StressHud';
 import {
   CompactFloatingPriority,
   CompactPhasePopover,
@@ -69,6 +67,15 @@ import {
   TurnSkeletonBar,
 } from './components/TurnSkeletonBar';
 import { VfxCanvas } from './components/VfxCanvas';
+
+const StressHud = React.lazy(() =>
+  import('./components/StressHud').then(({ StressHud }) => ({ default: StressHud })),
+);
+const RefineWorkbenchModal = React.lazy(() =>
+  import('./components/RefineWorkbenchModal').then(({ RefineWorkbenchModal }) => ({
+    default: RefineWorkbenchModal,
+  })),
+);
 
 const PILE_NAMES = {
   graveyard: 'Graveyard',
@@ -402,6 +409,7 @@ export const App: React.FC = () => {
 
   const wsRef = useRef<WebSocket | null>(null);
   const stressCtrlRef = useRef<StressController | null>(null);
+  const pendingStressLaunch = useRef<symbol | null>(null);
   const seqRef = useRef(1);
   const reconnectTimerRef = useRef<number | null>(null);
   const keepaliveTimerRef = useRef<number | null>(null);
@@ -481,7 +489,18 @@ export const App: React.FC = () => {
     [sendMsg],
   );
 
-  const startStressMode = useCallback(() => {
+  const startStressMode = useCallback(async () => {
+    if (pendingStressLaunch.current || stressCtrlRef.current) return;
+    const launch = Symbol();
+    pendingStressLaunch.current = launch;
+    const fixture = await import('./engine/stressFixture').catch(() => null);
+    if (pendingStressLaunch.current !== launch) return;
+    pendingStressLaunch.current = null;
+    if (!fixture) {
+      showToast('Could not load the stress test. Refresh the page and try again.');
+      return;
+    }
+
     stopNetwork();
     tableStore.resetSession();
     botSeatsCountRef.current = 0;
@@ -495,7 +514,7 @@ export const App: React.FC = () => {
     setMyDeckBracket(null);
     setImportStatus({ loading: false });
     resetCompileState();
-    const ctrl = createStressController();
+    const ctrl = fixture.createStressController();
     stressCtrlRef.current = ctrl;
     tableStore.setStressMode(true);
     tableStore.setChatDrawerOpen(false);
@@ -508,6 +527,7 @@ export const App: React.FC = () => {
   }, [stopNetwork, showToast, resetCompileState]);
 
   const exitStressMode = useCallback(() => {
+    pendingStressLaunch.current = null;
     stressCtrlRef.current = null;
     tableStore.setStressMode(false);
     tableStore.resetSession();
@@ -659,6 +679,7 @@ export const App: React.FC = () => {
 
   const connectToRoom = useCallback(
     (roomCode: string, displayName: string, maxSeats: number, asSpectator: boolean) => {
+      pendingStressLaunch.current = null;
       stressCtrlRef.current = null;
       tableStore.setStressMode(false);
 
@@ -935,7 +956,7 @@ export const App: React.FC = () => {
   // Auto-launch ?stress=6p OR auto-rejoin ?room= with saved token
   useEffect(() => {
     if (query.stress === '6p' || query.stress === '1' || query.stress === 'true') {
-      startStressMode();
+      void startStressMode();
     } else if (query.room) {
       const cleanQueryRoom = sanitizeRoomCode(query.room);
       const savedToken = localStorage.getItem(tokenStorageKey(cleanQueryRoom));
@@ -945,6 +966,7 @@ export const App: React.FC = () => {
       }
     }
     return () => {
+      pendingStressLaunch.current = null;
       stopNetwork();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1900,6 +1922,7 @@ export const App: React.FC = () => {
             </button>
           </div>
         </form>
+        {toast && <div className="toast-bar" role="status">{toast}</div>}
         {addBotModalTarget?.mode === 'lobby' && (
           <AddBotModal
             seatLabel={`Seat ${addBotModalTarget.slotIndex + 1}`}
@@ -2174,11 +2197,13 @@ export const App: React.FC = () => {
       )}
 
       {ui.stressMode && (
-        <StressHud
-          totalObjects={totalBattlefieldObjects}
-          onMassTap={handleMassTap}
-          onExit={exitStressMode}
-        />
+        <React.Suspense fallback={null}>
+          <StressHud
+            totalObjects={totalBattlefieldObjects}
+            onMassTap={handleMassTap}
+            onExit={exitStressMode}
+          />
+        </React.Suspense>
       )}
 
       {(() => {
@@ -3411,16 +3436,18 @@ export const App: React.FC = () => {
       )}
 
       {showRefineWorkbench && (
-        <RefineWorkbenchModal
-          onClose={() => setShowRefineWorkbench(false)}
-          presets={botPresets}
-          sparkyDefaultHost={sparkyDefaultHost}
-          onLoadDeckIntoSeat={
-            mySeat !== null && !isRulesLocked
-              ? (deckText) => handleImportDeck(deckText, true)
-              : undefined
-          }
-        />
+        <React.Suspense fallback={null}>
+          <RefineWorkbenchModal
+            onClose={() => setShowRefineWorkbench(false)}
+            presets={botPresets}
+            sparkyDefaultHost={sparkyDefaultHost}
+            onLoadDeckIntoSeat={
+              mySeat !== null && !isRulesLocked
+                ? (deckText) => handleImportDeck(deckText, true)
+                : undefined
+            }
+          />
+        </React.Suspense>
       )}
 
       {showTokenCreator && (

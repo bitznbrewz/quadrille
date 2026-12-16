@@ -1667,3 +1667,60 @@ let%expect_test "static asset Content-Type covers PWA manifest and icons" =
     dist/unknown.bin -> application/octet-stream
     |}]
 ;;
+
+let%expect_test "static caching follows the served file, including SPA fallbacks" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let data_dir = Filename_unix.temp_dir "quadrille_static_" "" in
+    let static_dir = Filename.concat data_dir "dist" in
+    Core_unix.mkdir_p (Filename.concat static_dir "assets");
+    Core_unix.mkdir_p (Filename.concat static_dir "icons");
+    let%bind () =
+      Deferred.List.iter
+        [ "index.html", "shell"
+        ; "manifest.webmanifest", "manifest"
+        ; "assets/react-vendor-CAH2-Xdv.js", "vendor"
+        ; "assets/index-CPKlt_Wa.css", "styles"
+        ; "assets/plain.js", "plain"
+        ; "icons/icon-12345678.png", "icon"
+        ]
+        ~how:`Sequential
+        ~f:(fun (path, contents) -> Writer.save (Filename.concat static_dir path) ~contents)
+    in
+    let%bind server = Quadrille_table_server.start ~port:0 ~static_dir ~data_dir () in
+    let port = Quadrille_table_server.listening_port server in
+    Monitor.protect
+      ~finally:(fun () -> Quadrille_table_server.close server)
+      (fun () ->
+        Deferred.List.iter
+          [ "/"
+          ; "/index.html"
+          ; "/room/example"
+          ; "/manifest.webmanifest"
+          ; "/assets/react-vendor-CAH2-Xdv.js"
+          ; "/assets/index-CPKlt_Wa.css"
+          ; "/assets/plain.js"
+          ; "/assets/missing-12345678.js"
+          ; "/icons/icon-12345678.png"
+          ]
+          ~how:`Sequential
+          ~f:(fun path ->
+            let uri = Uri.of_string (sprintf "http://127.0.0.1:%d%s" port path) in
+            let%bind response, body = Cohttp_async.Client.get uri in
+            let%map body = Cohttp_async.Body.to_string body in
+            let headers = Cohttp.Response.headers response in
+            let cache = Cohttp.Header.get headers "cache-control" |> Option.value_exn in
+            printf "%s -> %s (%s)\n" path body cache)));
+  [%expect
+    {|
+    / -> shell (no-cache)
+    /index.html -> shell (no-cache)
+    /room/example -> shell (no-cache)
+    /manifest.webmanifest -> manifest (no-cache)
+    /assets/react-vendor-CAH2-Xdv.js -> vendor (public, max-age=31536000, immutable)
+    /assets/index-CPKlt_Wa.css -> styles (public, max-age=31536000, immutable)
+    /assets/plain.js -> plain (no-cache)
+    /assets/missing-12345678.js -> shell (no-cache)
+    /icons/icon-12345678.png -> icon (no-cache)
+    |}]
+;;

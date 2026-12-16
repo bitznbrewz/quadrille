@@ -63,7 +63,7 @@ let content_type_for_path path =
   | _ -> "application/octet-stream"
 ;;
 
-let safe_resolve_static ~static_dir ~url_path =
+let static_relative_path url_path =
   let clean =
     String.lstrip url_path ~drop:(Char.equal '/')
     |> String.split ~on:'/'
@@ -72,12 +72,30 @@ let safe_resolve_static ~static_dir ~url_path =
       && (not (String.equal seg "."))
       && (not (String.equal seg "..")))
   in
-  let rel =
-    match clean with
-    | [] -> "index.html"
-    | parts -> String.concat ~sep:"/" parts
+  match clean with
+  | [] -> "index.html"
+  | parts -> String.concat ~sep:"/" parts
+;;
+
+let is_hashed_asset relative_path =
+  (* Vite emits <name>-<8 URL-safe characters>.<ext>. A hash can itself contain '-'. *)
+  let stem, ext = Filename.split_extension (Filename.basename relative_path) in
+  String.is_prefix relative_path ~prefix:"assets/"
+  && Option.is_some ext
+  && String.length stem > 9
+  && Char.equal stem.[String.length stem - 9] '-'
+  && String.for_all (String.suffix stem 8) ~f:(fun c ->
+    Char.is_alphanum c || Char.equal c '-' || Char.equal c '_')
+;;
+
+let static_headers relative_path =
+  let cache_control =
+    if is_hashed_asset relative_path
+    then "public, max-age=31536000, immutable"
+    else "no-cache"
   in
-  Filename.concat static_dir rel
+  Cohttp.Header.of_list
+    [ "content-type", content_type_for_path relative_path; "cache-control", cache_control ]
 ;;
 
 let serve_static ~static_dir ~room_manager req =
@@ -98,7 +116,8 @@ let serve_static ~static_dir ~room_manager req =
     let headers = Cohttp.Header.init_with "content-type" "application/json; charset=utf-8" in
     Cohttp_async.Server.respond_string ~headers ~status:`OK payload)
   else (
-    let candidate = safe_resolve_static ~static_dir ~url_path in
+    let relative_path = static_relative_path url_path in
+    let candidate = Filename.concat static_dir relative_path in
     let%bind exists =
       match%map Sys.file_exists candidate with
       | `Yes -> true
@@ -113,19 +132,13 @@ let serve_static ~static_dir ~room_manager req =
         | `No | `Unknown -> false)
     in
     if exists && not is_dir
-    then (
-      let headers =
-        Cohttp.Header.init_with "content-type" (content_type_for_path candidate)
-      in
-      Cohttp_async.Server.respond_with_file ~headers candidate)
+    then Cohttp_async.Server.respond_with_file ~headers:(static_headers relative_path) candidate
     else (
       let index_path = Filename.concat static_dir "index.html" in
+      let headers = static_headers "index.html" in
       match%bind Sys.file_exists index_path with
-      | `Yes ->
-        let headers = Cohttp.Header.init_with "content-type" "text/html; charset=utf-8" in
-        Cohttp_async.Server.respond_with_file ~headers index_path
+      | `Yes -> Cohttp_async.Server.respond_with_file ~headers index_path
       | `No | `Unknown ->
-        let headers = Cohttp.Header.init_with "content-type" "text/html; charset=utf-8" in
         Cohttp_async.Server.respond_string ~headers ~status:`OK fallback_html))
 ;;
 
