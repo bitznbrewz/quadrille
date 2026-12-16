@@ -702,11 +702,12 @@ let run_hybrid_remote_stage_3
          else "hybrid-remote-seat0+heuristic"
        in
        let diagnostics = Queue.create () in
-       if draws > 0
-       then
-         Queue.enqueue
-           diagnostics
-           (sprintf "Hybrid pilot game hit %d-turn limit without a winner" max_turns);
+       (match Match_runner.Match_result.loop_diagnostic [ m ] with
+        | Some warning -> Queue.enqueue diagnostics warning
+        | None when draws > 0 ->
+          Queue.enqueue diagnostics
+            (sprintf "Hybrid pilot game ended without a winner (turn limit %d)" max_turns)
+        | None -> ());
        if not (List.is_empty dead_cards)
        then (
          let names =

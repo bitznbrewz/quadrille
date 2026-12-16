@@ -265,6 +265,9 @@ module Session = struct
     let rev = current_revision t in
     let buf = Buffer.create 512 in
     let add fmt = ksprintf (Buffer.add_string buf) fmt in
+    let diagnostics lines =
+      List.iter lines ~f:(fun line -> add "    - %s\n" line)
+    in
     add
       "Refinement Session %s — %s (v%d)\n"
       t.id
@@ -287,7 +290,8 @@ module Session = struct
          (s0.catalog_audit.coverage_rate *. 100.0)
          s0.dsl_coverage.unique_full
          s0.dsl_coverage.unique_cards
-         s0.dsl_coverage.unique_fallback);
+         s0.dsl_coverage.unique_fallback;
+       diagnostics s0.diagnostics);
     (match rev.stage_1 with
      | None -> add "  Stage 1 (Goldfish):       not run\n"
      | Some s1 ->
@@ -300,7 +304,8 @@ module Session = struct
          (Option.value s1.turn_5_mana_mean ~default:0.0)
          (s1.commander_cast_rate *. 100.0)
          (Option.value_map s1.commander_cast_turn_mean ~default:"?" ~f:(sprintf "%.2f"))
-         (Bracket.Tier.short_label s1.bracket_with_velocity.estimated_bracket));
+         (Bracket.Tier.short_label s1.bracket_with_velocity.estimated_bracket);
+       diagnostics s1.diagnostics);
     (match rev.stage_2 with
      | None -> add "  Stage 2 (4p Heuristic):   not run\n"
      | Some s2 ->
@@ -315,7 +320,8 @@ module Session = struct
          (s2.ci95_low *. 100.0)
          (s2.ci95_high *. 100.0)
          s2.draws
-         s2.avg_turns);
+         s2.avg_turns;
+       diagnostics s2.diagnostics);
     (match rev.stage_3 with
      | None -> add "  Stage 3 (4p LLM Pod):     not run\n"
      | Some s3 ->
@@ -328,7 +334,8 @@ module Session = struct
          (s3.candidate_win_rate *. 100.0)
          s3.avg_turns
          s3.avg_utterances_per_game
-         s3.deals_agreed);
+         s3.deals_agreed;
+       diagnostics s3.diagnostics);
     if not (List.is_empty rev.proposals)
     then (
       add "  Pending Proposals (%d):\n" (List.length rev.proposals);

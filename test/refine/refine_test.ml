@@ -215,6 +215,25 @@ let%expect_test "Slice 1 + Stage 2 & Stage 3 on Cr_engine with injected deck + t
         aesi
       >>| Or_error.ok_exn
     in
+    (* The default CLI output must surface warnings saved with either stage. *)
+    let warning = "Loop detector stopped game 2 (seed 78)" in
+    let revision : Refine.Types.Revision.t =
+      { version = 0; created_at_iso = ""; deck_name = aesi.name; deck_text = ""
+      ; applied_swaps = []; note = ""; stage_0 = None; stage_1 = None
+      ; stage_2 = Some { s2 with diagnostics = [ warning ] }
+      ; stage_3 = Some { s3 with diagnostics = [ "Pilot diagnostic" ] }
+      ; llm_critique = None; proposals = []
+      }
+    in
+    let summary =
+      Refine.Types.Session.format_summary
+        { id = "test"; deck_name = aesi.name; target_bracket = Bracket_3; locked_cards = []
+        ; benchmark_pod_path = None; engine = Cr_engine; primer = None; card_metadata = []
+        ; current_version = 0; revisions = [ revision ]
+        }
+    in
+    assert (String.is_substring summary ~substring:warning);
+    assert (String.is_substring summary ~substring:"Pilot diagnostic");
     printf
       "s2: engine=%s games=%d failed=%d ci_valid=%b dsl_total=%d\n"
       (Match_runner.Engine_kind.to_string s2.engine)

@@ -629,7 +629,7 @@ let run_stage_2
          Queue.enqueue
            diagnostics
            (sprintf
-              "High draw rate (%d/%d games hit %d-turn limit; consider increasing max_turns or adding finishers)"
+              "High draw rate (%d/%d games ended without a winner, turn limit %d)"
               summary.draws
               summary.games_played
               max_turns);
@@ -830,7 +830,7 @@ let run_stage_3
          Queue.enqueue
            diagnostics
            (sprintf
-              "All %d LLM pod games reached the %d-turn limit without a winner"
+              "All %d pilot games ended without a winner (turn limit %d)"
               summary.games_played
               max_turns);
        let status : Types.Stage_status.t =
