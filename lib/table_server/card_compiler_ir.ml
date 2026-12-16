@@ -1290,6 +1290,7 @@ let summarize_mana_ability : Dsl.Mana_ability_spec.t -> string = function
   | Pain cols -> sprintf "%s (pain)" (String.concat ~sep:"/" (List.map cols ~f:color_sym))
   | Horizon cols ->
     sprintf "%s (horizon)" (String.concat ~sep:"/" (List.map cols ~f:color_sym))
+  | Fixed_pair (a, b) -> sprintf "%s%s" (color_sym a) (color_sym b)
   | Signet (a, b) -> sprintf "%s%s (signet)" (color_sym a) (color_sym b)
   | Filter (a, b) -> sprintf "%s/%s (filter)" (color_sym a) (color_sym b)
   | Command_tower -> "Commander color"

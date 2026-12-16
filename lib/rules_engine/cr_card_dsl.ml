@@ -290,6 +290,7 @@ module Land_etb_condition = struct
     | Untapped_if_two_or_more_other_lands
     | Untapped_if_two_or_fewer_other_lands
     | Untapped_if_controls_basic_type of Basic_land_type.t list
+    | Untapped_if_reveal of Basic_land_type.t list
     | Untapped_if_two_or_more_basic_lands
     | Untapped_if_three_or_more_other_islands
   [@@deriving sexp, compare, equal]
@@ -305,6 +306,7 @@ module Mana_ability_spec = struct
     | Pain of Card.Color.t list
     | Horizon of Card.Color.t list
     | Signet of Card.Color.t * Card.Color.t
+    | Fixed_pair of Card.Color.t * Card.Color.t
     | Filter of Card.Color.t * Card.Color.t
     | Command_tower
     | Exotic_orchard
@@ -434,6 +436,7 @@ module Effect = struct
     | Give_colorless
     | Crew of int
     | Return_land_to_hand
+    | Return_controlled_land
     | Untap_enchanted
     | Tap_enchanted_to_untap
     | Withdraw_attacker
@@ -1161,6 +1164,17 @@ let all_card_defs : Card_def.t list =
   ; filter_land "Mystic Gate" W U
   ; filter_land "Rugged Prairie" R W
   ; filter_land "Sunken Ruins" U B
+  ; base_def
+      ~coverage:Full
+      "Frostboil Snarl"
+      ~land_etb:(Untapped_if_reveal [ Island; Mountain ])
+      ~mana_abilities:[ Simple_colors [ U; R ] ]
+  ; base_def
+      ~coverage:Full
+      "Izzet Boilerworks"
+      ~land_etb:Always_tapped
+      ~mana_abilities:[ Fixed_pair (U, R) ]
+      ~triggers:[ trig ~label:"Izzet Boilerworks" On_etb_self Return_controlled_land ]
   ; signet_land "Ferrous Lake" U R
   ; base_def
       ~coverage:Full

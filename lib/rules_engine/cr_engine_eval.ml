@@ -373,7 +373,7 @@ let opponent_land_colors t seat =
         let def = lookup_def t (Cr_object.current_face obj) in
         List.iter def.mana_abilities ~f:(function
           | Simple_colors cs | Pain cs | Horizon cs -> cols := cs @ !cols
-          | Signet (c1, c2) | Filter (c1, c2) -> cols := c1 :: c2 :: !cols
+          | Fixed_pair (c1, c2) | Signet (c1, c2) | Filter (c1, c2) -> cols := c1 :: c2 :: !cols
           | Verge { always; conditional; _ } -> cols := always :: conditional :: !cols
           | Tainted { colors; _ } -> cols := colors @ !cols
           | River_of_tears -> cols := Card.Color.U :: Card.Color.B :: !cols
@@ -559,10 +559,10 @@ let untapped_mana_sources
                  ; tap_self = true
                  }
                :: !modes
-          | Signet (c1, c2) ->
+          | (Fixed_pair (first, second) | Signet (first, second)) as pair ->
+            let activation_generic = match pair with Signet _ -> 1 | _ -> 0 in
             modes
-            := Produce_pair
-                 { first = c1; second = c2; activation_generic = 1; tap_self = true }
+            := Produce_pair { first; second; activation_generic; tap_self = true }
                :: !modes
           | Filter (c1, c2) ->
             modes

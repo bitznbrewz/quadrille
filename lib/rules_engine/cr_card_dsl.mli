@@ -63,6 +63,7 @@ module Land_etb_condition : sig
     | Untapped_if_two_or_more_other_lands
     | Untapped_if_two_or_fewer_other_lands
     | Untapped_if_controls_basic_type of Basic_land_type.t list
+    | Untapped_if_reveal of Basic_land_type.t list
     | Untapped_if_two_or_more_basic_lands
     | Untapped_if_three_or_more_other_islands
   [@@deriving sexp, compare, equal]
@@ -78,6 +79,7 @@ module Mana_ability_spec : sig
     | Pain of Card.Color.t list
     | Horizon of Card.Color.t list
     | Signet of Card.Color.t * Card.Color.t
+    | Fixed_pair of Card.Color.t * Card.Color.t
     | Filter of Card.Color.t * Card.Color.t
     | Command_tower
     | Exotic_orchard
@@ -204,6 +206,7 @@ module Effect : sig
     | Give_colorless
     | Crew of int
     | Return_land_to_hand
+    | Return_controlled_land
     | Untap_enchanted
     | Tap_enchanted_to_untap
     | Withdraw_attacker

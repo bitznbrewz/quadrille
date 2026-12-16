@@ -573,8 +573,8 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
       (Cr_mana_cost.make [ W ])
       [ plains; Cr_mana.Mana_source.simple_land (id 41) ~name:"Plains 2" [ W ] ]
   in
-  (* 4. Brute-force reference oracle on 250 small random pools with lands, Sol Ring, Ancient Tomb,
-     Signets, Filter lands, Hybrid, Phyrexian, and low life *)
+  (* 4. Brute-force reference oracle on 500 small random pools with lands, Sol Ring, Ancient Tomb,
+     Signets, fixed pairs, Filter lands, Hybrid, Phyrexian, and low life *)
   let brute_force_can_pay ~sources ~(cost : Cr_mana_cost.t) ~life_available =
     let sym_to_i = function
       | Mana_symbol.Color W -> 0
@@ -684,7 +684,13 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
                           p2.(si) <- p2.(si) + amount;
                           if dfs nmask p2 (life_left - life_cost) then found := true))
                   | Produce_pair { first; second; activation_generic; _ } ->
-                    if activation_generic = 1
+                    if activation_generic = 0
+                    then (
+                      let p2 = Array.copy p in
+                      p2.(col_to_i first) <- p2.(col_to_i first) + 1;
+                      p2.(col_to_i second) <- p2.(col_to_i second) + 1;
+                      if dfs nmask p2 life_left then found := true)
+                    else if activation_generic = 1
                     then
                       for pay_s = 0 to 5 do
                         if (not !found) && p.(pay_s) > 0
@@ -723,12 +729,17 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
   let colors4 = [| Card.Color.W; U; B; R |] in
   let pick_col () = colors4.(Splittable_random.int rng ~lo:0 ~hi:3) in
   let mismatches = ref 0 in
-  for tc = 1 to 250 do
+  for tc = 1 to 500 do
     let num_srcs = Splittable_random.int rng ~lo:1 ~hi:5 in
     let srcs =
       List.init num_srcs ~f:(fun k ->
         let sid = id (1000 + (tc * 10) + k) in
         match Splittable_random.int rng ~lo:0 ~hi:6 with
+        | _ when tc > 250 && k = 0 ->
+          { Cr_mana.Mana_source.source_id = sid
+          ; name = "Boilerworks"
+          ; modes = [ Produce_pair { first = U; second = R; activation_generic = 0; tap_self = true } ]
+          }
         | 0 -> Cr_mana.Mana_source.simple_land sid ~name:"Basic" [ pick_col () ]
         | 1 ->
           let c1 = pick_col () in
@@ -818,7 +829,7 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
     lo_unpowered_signet
     lo_two_plains;
   printf
-    "Brute-force oracle (250 random pools): mismatches=%d\n"
+    "Brute-force oracle (500 random pools): mismatches=%d\n"
     !mismatches;
   printf
     "Stress (12 duals + 8 signets + 4 filters + 3 sol rings): unpayable=%b max_x=%d under_500ms=%b\n"
@@ -830,7 +841,7 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
     Uncapped: 5_signets+plains {6}=true {7}=false | 5_sol_rings {10}=true {11}=false
     CR 119.4 life: phy@2=true phy@1=false | tomb@2=true tomb@1=true
     leave_open: unpowered_signet=false two_plains=true
-    Brute-force oracle (250 random pools): mismatches=0
+    Brute-force oracle (500 random pools): mismatches=0
     Stress (12 duals + 8 signets + 4 filters + 3 sol rings): unpayable=false max_x=26 under_500ms=true
     |}]
 ;;

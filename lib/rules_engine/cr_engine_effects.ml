@@ -784,6 +784,16 @@ let rec resolve_effect
      | Switch_power_toughness -> apply Switch_pt
      | _ -> apply (Modify_pt (2, 2)));
     "Updated characteristics until end of turn"
+  | Return_controlled_land ->
+    let lands =
+      List.filter t.battlefield ~f:(fun id ->
+        Option.exists (Map.find eval id) ~f:(fun ev ->
+          Seat.equal ev.controller controller && Evaluated_characteristics.is_land ev
+          && not (obj_exn t id).phased_out))
+    in
+    choose_cards t controller "Return a land you control to its owner's hand"
+      ~min:1 ~max:1 lands (List.iter ~f:(move Hand));
+    source_name
   | Return_land_to_hand ->
     if Map.mem eval source_id then
       ignore (move_object_to_zone t (obj_exn t source_id) ~to_zone:Hand () : Zone.t);

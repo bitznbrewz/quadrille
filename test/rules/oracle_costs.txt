@@ -105,6 +105,7 @@ Forbidden Orchard|-|-|Forbidden_orchard
 Forest|-|-|(Simple_colors (G))
 Forked Bolt|{R}|-|-
 Frantic Search|{2}{U}|-|-
+Frostboil Snarl|-|-|(Simple_colors (U R))
 Fumigate|{3}{W}{W}|-|-
 Geier Reach Sanitarium|-|{2}|(Colorless (amount 1) (self_damage 0))
 Gelectrode|{1}{U}{R}|{0}|-
@@ -142,6 +143,7 @@ Inspiring Statuary|{3}|-|-
 Instill Energy|{G}|{0}|-
 Island|-|-|(Simple_colors (U))
 Isolated Chapel|-|-|(Simple_colors (W B))
+Izzet Boilerworks|-|-|(Fixed_pair U R)
 Izzet Signet|{2}|-|(Signet U R)
 Jeska's Will|{2}{R}|-|-
 K'rrik, Son of Yawgmoth|{4}{B/P}{B/P}{B/P}|-|-

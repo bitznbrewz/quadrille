@@ -336,7 +336,7 @@ let enter_battlefield_object
     then true
     else (
       match etb_cond with
-      | Always_untapped -> false
+      | Always_untapped | Untapped_if_reveal _ -> false
       | Always_tapped -> true
       | Shock_pay_2_life | Bolt_pay_3_life ->
         let life = match etb_cond with Shock_pay_2_life -> 2 | _ -> 3 in
@@ -499,7 +499,29 @@ let enter_battlefield_object
         (List.map opponents ~f:Seat.to_string) (fun i ->
           obj.controller <- List.nth_exn opponents i;
           finish_entry ())))
-  else finish_entry ()
+  else (
+    match etb_cond with
+    | Untapped_if_reveal types ->
+      (* Check types on the cards in hand, including nonbasic duals. The
+         chosen card becomes known to everyone until its next zone change. *)
+      let tapped_for_other_reason = obj.tapped in
+      obj.tapped <- true;
+      after_choice t (fun () ->
+        let eligible =
+          List.filter (player t controller).hand ~f:(fun id ->
+            let card = obj_exn t id in
+            Card.Oracle_card.is_land card.oracle &&
+            List.exists card.subtypes ~f:(function
+              | Basic ty -> List.mem types ty ~equal:Basic_land_type.equal
+              | _ -> false))
+        in
+        choose_cards t controller (def.name ^ " — reveal a card to enter untapped?")
+          ~min:0 ~max:1 eligible (fun selected ->
+            List.iter selected ~f:(fun id ->
+              (obj_exn t id).visibility <- Public;
+              obj.tapped <- tapped_for_other_reason);
+            finish_entry ()))
+    | _ -> finish_entry ())
 ;;
 
 let move_object_to_zone

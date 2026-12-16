@@ -80,6 +80,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
     | Untapped_if_two_or_more_other_lands
     | Untapped_if_two_or_fewer_other_lands
     | Untapped_if_controls_basic_type _
+    | Untapped_if_reveal _
     | Untapped_if_two_or_more_basic_lands
     | Untapped_if_three_or_more_other_islands -> ()
   in
@@ -114,6 +115,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       | Tuck_target_to_library
       | Board_wipe_creatures _
       | Board_exile_by_type _
+      | Return_controlled_land
       | Bounce_attackers
       | Mana_geyser
       | Board_bounce_nonland _
@@ -492,6 +494,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
     | Simple_colors _
     | Pain _
     | Horizon _
+    | Fixed_pair _
     | Signet _
     | Filter _
     | Command_tower

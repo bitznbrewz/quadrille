@@ -16,6 +16,19 @@ let ending t active =
   I.resolve_all_stack t
 ;;
 
+let play_land t (dual : Cr_object.t) =
+  let index =
+    match Cr_engine.advance t with
+    | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+      find_choice_idx choices ~f:(function
+        | Play_land { card_id; _ } -> Ids.Card_instance_id.equal dual.id card_id
+        | _ -> false)
+      |> Option.value_exn
+    | _ -> assert false
+  in
+  action t (Choose_legal_index { index; mana_constraint = None })
+;;
+
 let%test_unit "Darkslick Shores is untapped through land drop three" =
   List.iter [ 0; 2; 3; 5 ] ~f:(fun n ->
     let t = setup () in
@@ -25,16 +38,7 @@ let%test_unit "Darkslick Shores is untapped through land drop three" =
     let dual =
       I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Land ] "Darkslick Shores")
     in
-    let index =
-      match Cr_engine.advance t with
-      | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
-        find_choice_idx choices ~f:(function
-          | Play_land { card_id; _ } -> Ids.Card_instance_id.equal dual.id card_id
-          | _ -> false)
-        |> Option.value_exn
-      | _ -> assert false
-    in
-    action t (Choose_legal_index { index; mana_constraint = None });
+    play_land t dual;
     assert (Zone.equal dual.zone Battlefield && Bool.equal dual.tapped (n > 2)))
 ;;
 
@@ -372,4 +376,124 @@ let%test_unit "Desolate Lighthouse cannot tap to pay its own loot cost and permi
   assert (source.tapped && Zone.equal draw.zone Hand);
   choose t [ "Just drawn" ];
   assert (Zone.equal draw.zone Graveyard)
+;;
+
+let land_in_hand t name = I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Land ] name)
+
+(* Keep the random opening hand from supplying other reveal candidates. *)
+let setup_snarl () =
+  let decks =
+    List.map Sample_decks.default_pod ~f:(fun (seat, (deck : Deck.t)) ->
+      let mainboard =
+        List.init 99 ~f:(fun i -> mk_card ~types:[ Artifact ] (sprintf "Card %d" i))
+      in
+      seat, { deck with mainboard })
+  in
+  let t = make_test_engine ~decks () in
+  Cr_engine.set_check_invariants t true;
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  I.set_hold_priority t Seat_0 true;
+  t
+;;
+
+let%test_unit "Snarl reveals only a chosen Island or Mountain, even a nonbasic one" =
+  List.iter
+    [ Some "Island"; Some "Mountain"; Some "Steam Vents"; None ]
+    ~f:(fun selection ->
+      let t = setup_snarl () in
+      let snarl = land_in_hand t "Frostboil Snarl" in
+      let cards =
+        List.map
+          [ "Steam Vents"; "Island"; "Mountain"; "Izzet Boilerworks"; "Forest" ]
+          ~f:(land_in_hand t)
+      in
+      play_land t snarl;
+      (match I.pending_prompt t with
+       | Some (Seat_0, Choose_options { options; min_choices = 0; max_choices = 1; _ }) ->
+         assert (List.length options = 3)
+       | _ -> failwith "Expected an optional reveal");
+      choose t (Option.to_list selection);
+      assert (
+        Zone.equal snarl.zone Battlefield
+        && Bool.equal snarl.tapped (Option.is_none selection));
+      List.iter [ Seat.Seat_1; Seat_2; Seat_3 ] ~f:(fun seat ->
+        let seen = (Cr_engine.project_for_seat t seat).privately_revealed_to_me in
+        List.iter cards ~f:(fun c ->
+          assert (
+            Bool.equal
+              (List.exists seen ~f:(fun (_, card) ->
+                 Ids.Card_instance_id.equal card.instance_id c.id))
+              (Option.exists selection ~f:(String.equal c.oracle.name)))));
+      I.check_hidden_info_invariant t)
+;;
+
+let%test_unit "Snarl has no reveal prompt for a land that merely produces blue and red" =
+  let t = setup_snarl () in
+  let snarl = land_in_hand t "Frostboil Snarl" in
+  ignore (land_in_hand t "Izzet Boilerworks" : Cr_object.t);
+  play_land t snarl;
+  assert (snarl.tapped && Option.is_none (I.pending_prompt t))
+;;
+
+let%test_unit "Boilerworks enters tapped and can return itself or another land" =
+  List.iter [ true; false ] ~f:(fun self ->
+    let t = setup () in
+    let island = put t (mk_card ~types:[ Land ] "Island") in
+    let other = I.put_on_battlefield t ~owner:Seat_1 (mk_card ~types:[ Land ] "Forest") in
+    let dual = land_in_hand t "Izzet Boilerworks" in
+    play_land t dual;
+    assert (dual.tapped && Zone.equal dual.zone Battlefield);
+    I.resolve_all_stack t;
+    (match I.pending_prompt t with
+     | Some (Seat_0, Choose_options { options; min_choices = 1; max_choices = 1; _ }) ->
+       assert (List.length options = 2)
+     | _ -> failwith "Expected a mandatory return");
+    choose t [ (if self then "Izzet Boilerworks" else "Island") ];
+    let returned, kept = if self then dual, island else island, dual in
+    assert (
+      Zone.equal returned.zone Hand
+      && Zone.equal kept.zone Battlefield
+      && Zone.equal other.zone Battlefield))
+;;
+
+let%test_unit "Boilerworks gives UR, with the exact unspent color floating" =
+  List.iter
+    [ [ Card.Color.U ]; [ R ]; [ U; R ] ]
+    ~f:(fun cost ->
+      let t = setup () in
+      let dual = put t (mk_card ~types:[ Land ] "Izzet Boilerworks") in
+      let spell colored =
+        I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Sorcery ] ~colored "Test spell")
+      in
+      let uu = spell [ U; U ]
+      and rr = spell [ R; R ]
+      and legal = spell cost in
+      assert (I.open_mana_sources t Seat_0 = 2);
+      assert (
+        Option.is_none (find t uu "Test spell") && Option.is_none (find t rr "Test spell"));
+      activate t legal "Test spell";
+      assert (dual.tapped && legal.mana_spent_total = List.length cost);
+      assert (List.equal Card.Color.equal legal.mana_spent_colors cost);
+      List.iter [ Card.Color.U; R ] ~f:(fun color ->
+        let wanted = if List.mem cost color ~equal:Card.Color.equal then 0 else 1 in
+        assert (Mana_pool.get (I.mana_pool t Seat_0) (Color color) = wanted)))
+;;
+
+let%test_unit "Boilerworks powers Ferrous Lake, leaving three mana for a spell" =
+  let t = setup () in
+  let dual = put t (mk_card ~types:[ Land ] "Izzet Boilerworks") in
+  let lake = put t (mk_card ~types:[ Land ] "Ferrous Lake") in
+  let spell =
+    I.put_in_hand
+      t
+      ~owner:Seat_0
+      (mk_card ~types:[ Sorcery ] ~colored:[ U; R; R ] "Three mana")
+  in
+  assert (I.open_mana_sources t Seat_0 = 3);
+  activate t spell "Three mana";
+  assert (
+    dual.tapped
+    && lake.tapped
+    && spell.mana_spent_total = 3
+    && Mana_pool.total (I.mana_pool t Seat_0) = 0)
 ;;
