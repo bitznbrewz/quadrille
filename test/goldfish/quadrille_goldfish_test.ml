@@ -357,25 +357,25 @@ let%expect_test "reproducibility, OCaml 5 Domain parity, and strategy head-to-he
       Keep opening 7 (0 mulls)       |  85.3%         |  77.7%         | -7.7pp
       Keep at 7 cards (<=1 mull)     |  98.3%         |  96.7%         | -1.7pp
       Avg mulligans taken            | 0.16           | 0.26           | +0.09
-      Commander cast rate            |  98.0%         |  91.0%         | -7.0pp
-      Commander cast turn (mean)     | 4.46 (med 4.0) | 5.15 (med 5.0) | +0.70
-      T3 mean lands                  | 4.40           | 3.62           | -0.78
+      Commander cast rate            |  97.7%         |  91.3%         | -6.3pp
+      Commander cast turn (mean)     | 4.46 (med 4.0) | 5.16 (med 5.0) | +0.70
+      T3 mean lands                  | 4.32           | 3.56           | -0.76
       T3 mean mana available         | 5.27           | 4.31           | -0.96
-      T3 mean cards in hand          | 4.83           | 5.64           | +0.81
-      T3 interaction held up         |  18.7%         |  64.0%         | +45.3pp
-      T5 mean lands                  | 8.00           | 7.14           | -0.86
-      T5 mean mana available         | 9.46           | 8.62           | -0.84
-      T5 mean cards in hand          | 4.88           | 5.09           | +0.21
-      T5 interaction held up         |  29.3%         |  75.7%         | +46.3pp
-      T7 mean lands                  | 14.19          | 12.93          | -1.26
-      T7 mean mana available         | 16.91          | 15.76          | -1.15
-      T7 mean cards in hand          | 5.17           | 5.23           | +0.06
-      T7 interaction held up         |  59.0%         |  92.3%         | +33.3pp
+      T3 mean cards in hand          | 4.88           | 5.67           | +0.79
+      T3 interaction held up         |  19.0%         |  64.0%         | +45.0pp
+      T5 mean lands                  | 7.91           | 7.06           | -0.84
+      T5 mean mana available         | 9.57           | 8.69           | -0.88
+      T5 mean cards in hand          | 4.93           | 5.17           | +0.24
+      T5 interaction held up         |  29.0%         |  76.3%         | +47.3pp
+      T7 mean lands                  | 14.26          | 12.75          | -1.51
+      T7 mean mana available         | 17.30          | 15.84          | -1.46
+      T7 mean cards in hand          | 5.37           | 5.28           | -0.09
+      T7 interaction held up         |  58.7%         |  91.0%         | +32.3pp
 
       Goal Predicates                | Run A (med)    | Run B (med)    | Delta (B-A)
       -------------------------------+----------------+----------------+---------------
-      commander-cast                 |  98.0% (T4.0)  |  91.0% (T5.0)  | -7.0pp (+1.0T)
-      aesi-or-6-mana                 |  99.3% (T4.0)  |  97.3% (T4.0)  | -2.0pp (+0.0T)
+      commander-cast                 |  97.7% (T4.0)  |  91.3% (T5.0)  | -6.3pp (+1.0T)
+      aesi-or-6-mana                 |  99.3% (T4.0)  |  97.7% (T4.0)  | -1.7pp (+0.0T)
     |}]
 
 let%expect_test "combo goal spec parsing (AND +, OR |, in-play, labels, errors)" =
@@ -1170,6 +1170,39 @@ let%expect_test "multidomain Simulator.run_games bit-identity (domains:4 vs doma
       (snapshot_size_matches  true)
       (snapshot_matches       true))
     |}]
+
+let%test_unit "all ten color pairs in each dual land cycle match the built-in catalog" =
+  (* Read raw entries. Loading an overlay with a fallback hides missing rows. *)
+  let read path = Sexp.load_sexps path |> List.map ~f:Card.t_of_sexp in
+  let abilities (card : Card.t) = List.sort card.abilities ~compare:Card.Ability.compare in
+  let check (card : Card.t) =
+    let builtin = Card_db.find card.name |> Option.value_exn ~message:card.name in
+    if not (List.equal Card.Ability.equal (abilities builtin) (abilities card))
+    then raise_s [%message "Mismatched land" (card : Card.t) (builtin : Card.t)]
+  in
+  List.iter (read "land_catalog.sexp") ~f:check;
+  let entries = read "../../catalogs/edh_staples.sexp" in
+  let cycle matches =
+    let pairs =
+      List.filter_map entries ~f:(fun card ->
+        if not (List.exists card.abilities ~f:matches) then None
+        else (
+          check card;
+          let colors =
+            Card.mana_productions card
+            |> List.concat_map ~f:(fun (production, _) -> Mana.Production.colors production)
+            |> List.dedup_and_sort ~compare:Mana.Color.compare
+          in
+          [%test_eq: int] (List.length colors) 2;
+          Some colors))
+    in
+    [%test_eq: int] (List.length pairs) 10;
+    assert (not (List.contains_dup pairs ~compare:[%compare: Mana.Color.t list]))
+  in
+  cycle (function Enters_tapped_after 2 -> true | _ -> false);
+  cycle (function Enters_tapped_unless_reveal [ _; _ ] -> true | _ -> false);
+  cycle (function Return_land_on_entry -> true | _ -> false)
+;;
 
 let check_land_catalogs test =
   let overlay =
