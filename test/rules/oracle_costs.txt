@@ -83,6 +83,7 @@ Erebor Flamesmith|{1}{R}|-|-
 Executioner's Capsule|{B}|{1}{B}|-
 Exemplar of Light|{2}{W}{W}|-|-
 Exotic Orchard|-|-|Exotic_orchard
+Explore|{1}{G}|-|-
 Expressive Iteration|{U}{R}|-|-
 Exquisite Blood|{4}{B}|-|-
 Exsanguinate|{X}{B}{B}|-|-
@@ -207,6 +208,7 @@ Prosperity|{X}{U}|-|-
 Psychic Frog|{U}{B}|{0},{0}|-
 Psychosis Crawler|{5}|-|-
 Puresteel Paladin|{W}{W}|-|-
+Rampant Growth|{1}{G}|-|-
 Raugrin Triome|-|{3}|(Simple_colors (U R W))
 Razorkin Needlehead|{R}{R}|-|-
 Reckless Impulse|{1}{R}|-|-
@@ -265,6 +267,7 @@ Storm-Kiln Artist|{3}{R}|-|-
 Stormcarved Coast|-|-|(Simple_colors (U R))
 Struggle for Project Purity|{3}{U}|-|-
 Sulfur Falls|-|-|(Simple_colors (U R))
+Summer Bloom|{1}{G}|-|-
 Sundown Pass|-|-|(Simple_colors (R W))
 Sunken Hollow|-|-|(Simple_colors (U B))
 Sunken Ruins|-|-|(Filter U B)
@@ -315,6 +318,7 @@ Unstoppable Plan|{2}{U}|-|-
 Untimely Malfunction|{1}{R}|-|-
 Unwinding Clock|{4}|-|-
 Urabrask|{2}{R}{R}|{R}|-
+Urban Evolution|{3}{G}{U}|-|-
 Urborg, Tomb of Yawgmoth|-|-|-
 Urza, Lord High Artificer|{2}{U}{U}|{0},{5}|-
 Valakut Awakening|{2}{R}|-|-

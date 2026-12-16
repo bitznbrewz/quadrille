@@ -142,6 +142,8 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
             ~label:(sprintf "%s[%d]" label i)
             sub)
       | Draw n -> check_nonneg ~label:(label ^ ".Draw") n
+      | Additional_land_drops_this_turn n ->
+        check_nonneg ~label:(label ^ ".Additional_land_drops_this_turn") n
       | Each_player_draws n -> check_nonneg ~label:(label ^ ".Each_player_draws") n
       | Target_player_draws n -> check_nonneg ~label:(label ^ ".Target_player_draws") n
       | Gain_life n -> check_nonneg ~label:(label ^ ".Gain_life") n
@@ -210,7 +212,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       | Pump_all_own_creatures { power; toughness; permanent_counters = _ } ->
         check_signed_pt ~label:(label ^ ".Pump_all_own_creatures.power") power;
         check_signed_pt ~label:(label ^ ".Pump_all_own_creatures.toughness") toughness
-      | Search_land_to_battlefield _ -> add_auto_pick "Search_land_to_battlefield"
+      | Search_land_to_battlefield _ -> ()
       | Search_basic_to_hand (_, n) ->
         check_nonneg ~label:(label ^ ".Search_basic_to_hand") n;
         add_auto_pick "Search_basic_to_hand"
@@ -255,8 +257,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
             (sprintf
                "%s.Search_library cannot put Instant or Sorcery cards onto the \
                 Battlefield (CR 304.4 / 307.4)"
-               label);
-        add_auto_pick "Search_library"
+               label)
       | Each_opp_discards n ->
         check_nonneg ~label:(label ^ ".Each_opp_discards") n;
         add_auto_pick "Each_opp_discards"

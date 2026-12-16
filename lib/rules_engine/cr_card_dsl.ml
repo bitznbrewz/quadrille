@@ -366,6 +366,7 @@ module Effect = struct
     | Grant_menace
     | Sequence of t list
     | Draw of int
+    | Additional_land_drops_this_turn of int
     | Each_player_draws of int
     | Target_player_draws of int
     | Draw_x
@@ -2991,6 +2992,20 @@ let all_card_defs : Card_def.t list =
       ~spell_effect:(Sequence [ Destroy_target { cant_regenerate = false }; Lose_life 2 ])
 
   (* ==================== SORCERIES ==================== *)
+  ; base_def
+      ~coverage:Full
+      "Explore"
+      ~spell_effect:(Sequence [ Additional_land_drops_this_turn 1; Draw 1 ])
+  ; base_def
+      ~coverage:Full
+      "Rampant Growth"
+      ~spell_effect:
+        (Search_land_to_battlefield { basic_only = true; subtypes = None; tapped = true })
+  ; base_def ~coverage:Full "Summer Bloom" ~spell_effect:(Additional_land_drops_this_turn 3)
+  ; base_def
+      ~coverage:Full
+      "Urban Evolution"
+      ~spell_effect:(Sequence [ Draw 3; Additional_land_drops_this_turn 1 ])
   ; base_def ~coverage:Full "Mana Geyser" ~spell_effect:Mana_geyser
   ; base_def
       ~coverage:Full

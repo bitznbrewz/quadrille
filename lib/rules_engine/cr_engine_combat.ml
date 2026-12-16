@@ -344,6 +344,7 @@ let finish_turn t =
   Array.iter t.players ~f:(fun p ->
     Mana_pool.empty_end_of_turn p.mana_pool;
     p.cards_drawn_this_turn <- 0;
+    p.extra_land_drops_this_turn <- 0;
     p.spells_cast_this_turn <- 0;
     p.instants_sorceries_cast <- 0;
     p.life_gained_this_turn <- 0;

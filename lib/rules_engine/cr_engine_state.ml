@@ -231,6 +231,7 @@ type player_state =
   ; mutable hold_priority : bool
   ; mutable drew_from_empty_library : bool
   ; mutable cards_drawn_this_turn : int
+  ; mutable extra_land_drops_this_turn : int
   ; mutable spells_cast_this_turn : int
   ; mutable instants_sorceries_cast : int
   ; mutable great_work_access : bool

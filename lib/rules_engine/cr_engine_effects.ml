@@ -258,6 +258,10 @@ let rec resolve_effect
     let count = if n < 0 then trigger_amount else n in
     Fn.apply_n_times ~n:(Int.max 0 count) (fun () -> draw_one t controller) ();
     sprintf "Drew %d card(s)" (Int.max 0 count)
+  | Additional_land_drops_this_turn n ->
+    let count = Int.max 0 n in
+    p.extra_land_drops_this_turn <- p.extra_land_drops_this_turn + count;
+    sprintf "Granted %d additional land play%s this turn" count (if count = 1 then "" else "s")
   | Each_player_draws n ->
     List.iter (apnap_order_in_game t ~active:t.active_seat) ~f:(fun s ->
       if (player t s).alive then Fn.apply_n_times ~n (fun () -> draw_one t s) ());
@@ -1125,34 +1129,17 @@ let rec resolve_effect
        sprintf "Swapped creatures with %s until EOT" (Seat.to_string opp)
      | _ -> "No valid opponent")
   | Search_land_to_battlefield { basic_only; subtypes; tapped } ->
-    let found =
-      List.filter p.library ~f:(fun id ->
-        let obj = obj_exn t id in
-        let def = lookup_def t obj.oracle in
-        let blts =
-          List.filter_map def.subtypes ~f:(function
-            | Subtype.Basic b -> Some b
-            | _ -> None)
-        in
-        let basic_ok = (not basic_only) || is_true_basic_land obj.oracle in
-        let sub_ok =
-          match subtypes with
-          | None -> true
-          | Some allowed ->
-            List.exists blts ~f:(fun b -> List.mem allowed b ~equal:Basic_land_type.equal)
-        in
-        basic_ok && sub_ok && Card.Oracle_card.is_land obj.oracle)
-    in
-    if not (List.is_empty found) then (
-      let options = List.map found ~f:(fun id -> (obj_exn t id).oracle.name) @ [ "Fail to find" ] in
-      choose_one t controller "Search for a land" options (fun i ->
-        Option.iter (List.nth found i) ~f:(fun id ->
-          enter_battlefield_object t (obj_exn t id) ~controller ~aura_target:None
-            ~force_tapped:tapped ())));
-    (* The selected land can itself suspend this search. Keep the shuffle,
-       subsequent instructions and Stack_resolved in the same continuation. *)
-    after_choice t (fun () -> p.library <- shuffle_ids t.rng p.library);
-    source_name
+    resolve_effect ?item t ~controller ~source_id ~source_name ~target ~x_value
+      ~trigger_amount ~affected_seat
+      (Search_library
+         { card_types = [ Land ]
+         ; basic_only
+         ; land_subtypes = subtypes
+         ; to_zone = Battlefield
+         ; to_top = false
+         ; tapped
+         ; count = 1
+         })
   | Search_basic_to_hand (blt, count) ->
     search Hand count (List.filter p.library ~f:(fun id ->
       let def = lookup_def t (obj_exn t id).oracle in
@@ -2035,32 +2022,38 @@ let rec resolve_effect
             List.exists blts ~f:(fun b -> List.mem allowed b ~equal:Basic_land_type.equal)
         in
         zone_ok && type_ok && basic_ok && sub_ok)
-      |> Fn.flip List.take (Int.max 0 count)
     in
-    let moved =
-      match to_zone with
-      | Library ->
-        let match_set = Ids.Card_instance_id.Set.of_list matches in
-        p.library
-        <- List.filter p.library ~f:(fun id -> not (Set.mem match_set id))
-           |> shuffle_ids t.rng;
-        p.library <- (if to_top then matches @ p.library else p.library @ matches);
-        List.length matches
-      | Battlefield ->
-        enter_battlefield_together t ~force_tapped:tapped
-          (List.map matches ~f:(fun id -> obj_exn t id, controller));
-        after_choice t (fun () -> p.library <- shuffle_ids t.rng p.library);
-        List.length matches
-      | Hand | Graveyard | Exile ->
-        List.iter matches ~f:(fun id ->
-          ignore (move_object_to_zone t (obj_exn t id) ~to_zone ~to_top () : Zone.t));
-        p.library <- shuffle_ids t.rng p.library;
-        List.length matches
-      | Command | Stack | Outside_game ->
-        p.library <- shuffle_ids t.rng p.library;
-        0
+    let finish picks =
+      (match to_zone with
+       | Library -> p.library <- remaining p.library picks
+       | Battlefield ->
+         enter_battlefield_together t ~force_tapped:tapped
+           (List.map picks ~f:(fun id -> obj_exn t id, controller))
+       | Hand | Graveyard | Exile -> List.iter picks ~f:(move ~top:to_top to_zone)
+       | Command | Stack | Outside_game -> ());
+      (* Entry replacements can suspend the search again. Shuffle only once all
+         entries finish, before the next instruction or Stack_resolved. *)
+      after_choice t (fun () ->
+        let shuffled = shuffle_ids t.rng p.library in
+        p.library <-
+          (match to_zone with
+           | Library -> if to_top then picks @ shuffled else shuffled @ picks
+           | _ -> shuffled))
     in
-    sprintf "Searched %d card(s) to %s" moved (Zone.to_string to_zone)
+    (match count, matches with
+     | 1, _ :: _ ->
+       let header =
+         match card_types, to_zone with
+         | [ Land ], Battlefield -> "Search for a land"
+         | _ -> "Search your library"
+       in
+       let options = List.map matches ~f:(fun id -> (obj_exn t id).oracle.name) in
+       choose_one t controller header (options @ [ "Fail to find" ]) (fun i ->
+         finish (Option.to_list (List.nth matches i)))
+     | _ ->
+       choose_cards t controller Action.Prompt_kind.multi_card_search_header
+         ~min:0 ~max:(Int.max 0 count) matches finish);
+    source_name
   | Each_opp_discards n ->
     let total = ref 0 in
     let k = Int.max 0 n in

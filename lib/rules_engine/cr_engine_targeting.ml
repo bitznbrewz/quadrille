@@ -510,7 +510,7 @@ let legal_priority_choices_with_internal t seat
   let push choice internal = out := (choice, internal) :: !out in
   (* 1. Land plays from hand, top of library (Citadel / Reality Chip), and impulse exile *)
   let extra_land_drops =
-    List.fold t.battlefield ~init:0 ~f:(fun acc id ->
+    List.fold t.battlefield ~init:p.extra_land_drops_this_turn ~f:(fun acc id ->
       match find_obj t id, Map.find eval id with
       | Some perm, Some ev
         when (not perm.phased_out)

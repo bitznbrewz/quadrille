@@ -95,6 +95,8 @@ module Prompt_kind = struct
         ; options : string list
         }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+
+  let multi_card_search_header = "Choose cards from your library"
 end
 
 type t =

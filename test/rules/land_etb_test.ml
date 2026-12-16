@@ -463,10 +463,7 @@ let%test_unit "Multiple tapped lands never spend the same life twice or lose a n
     ~sexp_of:[%sexp_of: Drop.t list]
     ~f:(fun drops ->
       let ramp =
-        { (Dsl.Card_def.default
-             ~name:"Ramp"
-             ~coverage:(Partial "Search takes the first matching lands"))
-          with
+        { (Dsl.Card_def.default ~name:"Ramp" ~coverage:Full) with
           spell_effect =
             Search_library
               { card_types = [ Land ]
@@ -494,6 +491,8 @@ let%test_unit "Multiple tapped lands never spend the same life twice or lose a n
           let name, _, _ = Drop.payment d in
           I.put_on_top_of_library t ~owner:Seat_0 (mk_card ~types:[ Land ] name))
       in
+      let library () = List.map (I.library t Seat_0) ~f:(fun o -> o.id) in
+      let before = library () in
       I.set_life t Seat_0 5;
       ignore (enchantment t Seat_1 "Polluted Bonds" : Cr_object.t);
       activate
@@ -501,6 +500,8 @@ let%test_unit "Multiple tapped lands never spend the same life twice or lose a n
         (I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Sorcery ] ramp.name))
         ramp.name;
       I.resolve_all_stack t;
+      (* Select the seeded lands in order before their individual entry choices. *)
+      action t (Choose_option_indices (List.init (List.length drops) ~f:Fn.id));
       let remaining =
         List.fold drops ~init:5 ~f:(fun life drop ->
           let name, cost, pay = Drop.payment drop in
@@ -509,6 +510,7 @@ let%test_unit "Multiple tapped lands never spend the same life twice or lose a n
           else (
             let header, _ = choice t Seat_0 in
             [%test_eq: string] header name;
+            [%test_eq: Ids.Card_instance_id.t list] (library ()) before;
             List.iter fields ~f:(fun field -> assert (Zone.equal field.zone Library));
             assert (List.is_empty (I.stack_entries t) && I.is_alive t Seat_0);
             choose t [ (if pay then sprintf "Pay %d life" cost else "Enter tapped") ];

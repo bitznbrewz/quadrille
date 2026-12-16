@@ -343,8 +343,14 @@ let create_with_ledger_inspector ?name ?initial_ledger ~persona ()
         if Option.is_some retry_error
         then Action.Declare_blockers []
         else choose_blockers view incoming_attackers eligible_blockers
-      | Choose_options { min_choices; options; _ } ->
-        let n = Int.min min_choices (List.length options) in
+      | Choose_options { header; min_choices; max_choices; options } ->
+        (* Take the first available matches even though failing to find is legal. *)
+        let count =
+          if min_choices = 0 && String.equal header Action.Prompt_kind.multi_card_search_header
+          then max_choices
+          else min_choices
+        in
+        let n = Int.min count (List.length options) in
         Action.Choose_option_indices (List.init n ~f:Fn.id)
     in
     return (action, Seat_agent.Decision_meta.heuristic ())

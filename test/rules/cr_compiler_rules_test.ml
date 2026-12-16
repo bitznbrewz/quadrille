@@ -541,7 +541,7 @@ let%expect_test "New primitives: Search_library, Reanimate_gy_card, Board_wipe_b
                  On_dies_own_creature, sacrifice_creatures"
   =
   let ramp_def =
-    { (Dsl.Card_def.default ~name:"Custom Ramp" ~coverage:(Partial "auto-picks basic")) with
+    { (Dsl.Card_def.default ~name:"Custom Ramp" ~coverage:Full) with
       spell_effect =
         Search_library
           { card_types = [ Land ]
@@ -670,6 +670,7 @@ let%expect_test "New primitives: Search_library, Reanimate_gy_card, Board_wipe_b
   choose_and_resolve eng Seat_0 ~f:(function
     | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id ramp.id
     | _ -> false);
+  Cr_engine.apply_action eng Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
   let bf_after_ramp = List.length (Cr_engine.Inspect.battlefield eng) in
   (* 2. Reanimate_gy_card from opponent's GY with lose_mv_life=true, tapped=true *)
   let opp_dead =
@@ -902,7 +903,7 @@ let%expect_test "Cr_engine.validate_card_def: valid cards, rejection rules, and 
     }
   in
   let bad_modal_res = Cr_engine.validate_card_def ~oracle:bolt_oracle bad_modal in
-  (* Mechanical honesty downgrade: Full + Scry + Search_library -> Partial + warning *)
+  (* Mechanical honesty downgrade: Full + Scry -> Partial + warning *)
   let scry_oracle =
     mk_oracle
       ~name:"Custom Ponder"
@@ -1049,7 +1050,7 @@ let gen_mana_cost =
 
 let gen_auto_pick_effect : Dsl.Effect.t Quickcheck.Generator.t =
   let open Quickcheck.Generator.Let_syntax in
-  let%bind tag = Int.gen_incl 0 7 in
+  let%bind tag = Int.gen_incl 0 6 in
   match tag with
   | 0 ->
     let%map n = Int.gen_incl 1 3 in
@@ -1057,6 +1058,42 @@ let gen_auto_pick_effect : Dsl.Effect.t Quickcheck.Generator.t =
   | 1 ->
     let%map n = Int.gen_incl 1 3 in
     Dsl.Effect.Surveil n
+  | 2 ->
+    let%bind spec =
+      Quickcheck.Generator.of_list
+        [ Target_spec.Target_creature
+        ; Target_artifact
+        ; Target_enchantment
+        ; Target_nonland_permanent
+        ]
+    in
+    let%bind any_gy = Bool.quickcheck_generator in
+    let%bind tapped = Bool.quickcheck_generator in
+    let%map lose_mv_life = Bool.quickcheck_generator in
+    Dsl.Effect.Reanimate_gy_card { spec; any_gy; tapped; lose_mv_life }
+  | 3 ->
+    let%bind draw = Int.gen_incl 1 2 in
+    let%map discard = Int.gen_incl 1 2 in
+    Dsl.Effect.Loot { draw; discard }
+  | 4 ->
+    let%map n = Int.gen_incl 1 2 in
+    Dsl.Effect.Discard_self n
+  | 5 ->
+    let%map n = Int.gen_incl 1 2 in
+    Dsl.Effect.Each_opp_discards n
+  | _ ->
+    let%map n = Int.gen_incl 1 2 in
+    Dsl.Effect.Target_player_discards n
+;;
+
+let gen_rich_effect : Dsl.Effect.t Quickcheck.Generator.t =
+  let open Quickcheck.Generator.Let_syntax in
+  let%bind tag = Int.gen_incl 0 11 in
+  match tag with
+  | 0 -> gen_auto_pick_effect
+  | 1 ->
+    let%map n = Int.gen_incl 1 3 in
+    Dsl.Effect.Additional_land_drops_this_turn n
   | 2 ->
     let%bind n_types = Int.gen_incl 0 2 in
     let%bind card_types = List.gen_with_length n_types gen_card_type in
@@ -1070,39 +1107,6 @@ let gen_auto_pick_effect : Dsl.Effect.t Quickcheck.Generator.t =
     let%map count = Int.gen_incl 1 2 in
     Dsl.Effect.Search_library
       { card_types; basic_only; land_subtypes; to_zone; to_top; tapped; count }
-  | 3 ->
-    let%bind spec =
-      Quickcheck.Generator.of_list
-        [ Target_spec.Target_creature
-        ; Target_artifact
-        ; Target_enchantment
-        ; Target_nonland_permanent
-        ]
-    in
-    let%bind any_gy = Bool.quickcheck_generator in
-    let%bind tapped = Bool.quickcheck_generator in
-    let%map lose_mv_life = Bool.quickcheck_generator in
-    Dsl.Effect.Reanimate_gy_card { spec; any_gy; tapped; lose_mv_life }
-  | 4 ->
-    let%bind draw = Int.gen_incl 1 2 in
-    let%map discard = Int.gen_incl 1 2 in
-    Dsl.Effect.Loot { draw; discard }
-  | 5 ->
-    let%map n = Int.gen_incl 1 2 in
-    Dsl.Effect.Discard_self n
-  | 6 ->
-    let%map n = Int.gen_incl 1 2 in
-    Dsl.Effect.Each_opp_discards n
-  | _ ->
-    let%map n = Int.gen_incl 1 2 in
-    Dsl.Effect.Target_player_discards n
-;;
-
-let gen_rich_effect : Dsl.Effect.t Quickcheck.Generator.t =
-  let open Quickcheck.Generator.Let_syntax in
-  let%bind tag = Int.gen_incl 0 11 in
-  match tag with
-  | 0 | 1 | 2 -> gen_auto_pick_effect
   | 3 ->
     let%bind n_types = Int.gen_incl 1 3 in
     let%bind types = List.gen_with_length n_types gen_card_type in
@@ -1748,10 +1752,7 @@ let%expect_test "Quickcheck: randomized Cr_engine multi-turn traces with \
           ~mana_cost:(Card.Mana_cost.make ~generic:1 [ G ])
           ~types:[ Sorcery ]
           ()
-      , { (Dsl.Card_def.default
-             ~name:"QC Ramp Search"
-             ~coverage:(Partial "auto-picks basic"))
-          with
+      , { (Dsl.Card_def.default ~name:"QC Ramp Search" ~coverage:Full) with
           spell_effect =
             Search_library
               { card_types = [ Land ]
@@ -2275,7 +2276,7 @@ let%expect_test "M1: Search_library permanent check (CR 304.4/307.4), Snow-Cover
                  basics, and validator rejection"
   =
   let search_bf_any_def =
-    { (Dsl.Card_def.default ~name:"Battlefield Tutor" ~coverage:(Partial "search auto")) with
+    { (Dsl.Card_def.default ~name:"Battlefield Tutor" ~coverage:Full) with
       spell_effect =
         Search_library
           { card_types = []
@@ -2289,7 +2290,7 @@ let%expect_test "M1: Search_library permanent check (CR 304.4/307.4), Snow-Cover
     }
   in
   let search_basic_def =
-    { (Dsl.Card_def.default ~name:"Snow Basic Fetch" ~coverage:(Partial "search auto")) with
+    { (Dsl.Card_def.default ~name:"Snow Basic Fetch" ~coverage:Full) with
       spell_effect =
         Search_library
           { card_types = [ Land ]
@@ -2333,6 +2334,11 @@ let%expect_test "M1: Search_library permanent check (CR 304.4/307.4), Snow-Cover
   choose_and_resolve eng Seat_0 ~f:(function
     | Cast_spell { card_name; _ } -> String.equal card_name "Battlefield Tutor"
     | _ -> false);
+  (match Cr_engine.Inspect.pending_prompt eng with
+   | Some (Seat_0, Choose_options { options; _ }) ->
+     assert (not (List.mem options "Library Instant" ~equal:String.equal))
+   | _ -> failwith "Expected a permanent search");
+  Cr_rules_test.Activation_test.choose eng [ "Snow-Covered Forest" ];
   let instant_on_bf =
     List.exists (Cr_engine.Inspect.battlefield eng) ~f:(fun o ->
       String.equal o.oracle.name "Library Instant")
@@ -2358,6 +2364,7 @@ let%expect_test "M1: Search_library permanent check (CR 304.4/307.4), Snow-Cover
   choose_and_resolve eng2 Seat_0 ~f:(function
     | Cast_spell { card_name; _ } -> String.equal card_name "Snow Basic Fetch"
     | _ -> false);
+  Cr_rules_test.Activation_test.choose eng2 [ "Snow-Covered Forest" ];
   let snow_fetched =
     List.exists (Cr_engine.Inspect.battlefield eng2) ~f:(fun o ->
       String.equal o.oracle.name "Snow-Covered Forest")

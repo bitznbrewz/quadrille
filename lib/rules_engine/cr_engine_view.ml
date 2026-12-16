@@ -519,6 +519,7 @@ let empty_unseated_player () : player_state =
   ; hold_priority = false
   ; drew_from_empty_library = false
   ; cards_drawn_this_turn = 0
+  ; extra_land_drops_this_turn = 0
   ; spells_cast_this_turn = 0
   ; instants_sorceries_cast = 0
   ; great_work_access = false
@@ -618,6 +619,7 @@ let create
               ; hold_priority = false
               ; drew_from_empty_library = false
               ; cards_drawn_this_turn = 0
+              ; extra_land_drops_this_turn = 0
               ; spells_cast_this_turn = 0
               ; instants_sorceries_cast = 0
               ; great_work_access = false

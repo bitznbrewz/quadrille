@@ -139,6 +139,8 @@ module Effect : sig
     | Grant_menace
     | Sequence of t list
     | Draw of int
+    | Additional_land_drops_this_turn of int
+    (** Increase the controller's land play limit for the current turn (CR 305.2). *)
     | Each_player_draws of int
     | Target_player_draws of int
     | Draw_x

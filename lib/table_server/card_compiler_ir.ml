@@ -528,6 +528,8 @@ let rec parse_effect (json : Yojson.Safe.t) : (Dsl.Effect.t, string) Result.t =
           let%map effs = List.map items ~f:parse_effect |> Result.all in
           Dsl.Effect.Sequence effs)
      | Some "draw" -> Ok (Draw (int_amt ()))
+     | Some "additional_land_drops_this_turn" ->
+       Ok (Additional_land_drops_this_turn (int_amt ()))
      | Some "each_player_draws" -> Ok (Each_player_draws (int_amt ()))
      | Some "target_player_draws" -> Ok (Target_player_draws (int_amt ()))
      | Some "draw_x" -> Ok Draw_x
@@ -1320,6 +1322,8 @@ let rec summarize_effect : Dsl.Effect.t -> string = function
       if String.is_empty s then None else Some s)
     |> String.concat ~sep:"; "
   | Draw n -> sprintf "Draw %d" n
+  | Additional_land_drops_this_turn n ->
+    sprintf "+%d land play%s this turn" n (if n = 1 then "" else "s")
   | Each_player_draws n -> sprintf "Each player draws %d" n
   | Target_player_draws n -> sprintf "Target player draws %d" n
   | Draw_x -> "Draw X"
@@ -1517,14 +1521,16 @@ Top-level keys:
 - "statics": [{"kind":"additional_land_drops","amount":1}|{"kind":"no_max_hand_size"}|{"kind":"attack_tax_fixed","amount":2}|{"kind":"cost_reduction","card_types":["Instant","Sorcery"],"colors":[],"amount":1}|{"kind":"lord_buff","power":1,"toughness":1,"keywords":[],"other_only":true,"subtype":"Elf","opp_only":false}|{"kind":"attached_modify_pt","power":2,"toughness":2}|{"kind":"equipment_grant_keywords","keywords":["haste"]}|{"kind":"enters_with_counters","counter":"plus_one","count":2}]
 - "catalog_abilities": [{"kind":"mana_producer"|"ramp"|"card_draw"|"tutor"|"interaction"|"extra_land_drop"|"landfall_draw"|"enters_tapped"|"haste",...}]
 
-Effect kinds: "nop", "sequence" ({"effects":[...]}), "draw", "each_player_draws", "gain_life", "lose_life", "each_opp_loses_life", "drain_each_opponent", "deal_damage_to_target", "deal_damage_x_to_target", "deal_damage_each_opponent", "destroy_target", "exile_target", "destroy_target_and_give_token", "exile_target_and_give_token", "bounce_target", "tuck_target_to_library", "flicker_target", "board_wipe_creatures", "board_wipe_by_types", "board_bounce_nonland", "counter_target_spell", "create_tokens", "scry", "surveil", "mill_self", "discard_self", "each_opp_discards", "loot", "wheel", "untap_lands", "untap_self", "add_mana", "add_counters_self", "add_counters_target", "pump_target_eot", "pump_all_own_creatures", "grant_keywords_own_creatures_eot", "search_library", "return_gy_card_to_hand", "reanimate_gy_card", "exile_target_gy", "impulse_exile", "each_opp_sacrifices_creature", "modal".
+Effect kinds: "nop", "sequence" ({"effects":[...]}), "draw", "additional_land_drops_this_turn", "each_player_draws", "gain_life", "lose_life", "each_opp_loses_life", "drain_each_opponent", "deal_damage_to_target", "deal_damage_x_to_target", "deal_damage_each_opponent", "destroy_target", "exile_target", "destroy_target_and_give_token", "exile_target_and_give_token", "bounce_target", "tuck_target_to_library", "flicker_target", "board_wipe_creatures", "board_wipe_by_types", "board_bounce_nonland", "counter_target_spell", "create_tokens", "scry", "surveil", "mill_self", "discard_self", "each_opp_discards", "loot", "wheel", "untap_lands", "untap_self", "add_mana", "add_counters_self", "add_counters_target", "pump_target_eot", "pump_all_own_creatures", "grant_keywords_own_creatures_eot", "search_library", "search_land_to_battlefield", "return_gy_card_to_hand", "reanimate_gy_card", "exile_target_gy", "impulse_exile", "each_opp_sacrifices_creature", "modal".
 
 Key patterns (follow strictly):
 1. Cultivate-style split ramp -> {"kind":"sequence","effects":[{"kind":"search_library","card_types":["Land"],"basic_only":true,"to_zone":"Battlefield","tapped":true,"count":1},{"kind":"search_library","card_types":["Land"],"basic_only":true,"to_zone":"Hand","tapped":false,"count":1}]}
 2. Beast Within / Generous Gift -> "spell_target":"target_permanent", "spell_effect":{"kind":"destroy_target_and_give_token","token":{"name":"Beast","types":["Creature"],"subtypes":["Beast"],"colors":["G"],"power":3,"toughness":3,"keywords":[],"tapped":false}}
 3. Mana dorks and mana rocks (e.g. Llanowar Elves, Sol Ring, Arcane Signet) -> put mana production in "mana_abilities" (NOT "activated")!
 4. Landfall triggers (e.g. Aesi, Tatyova) -> use trigger "event":"on_etb_own_land".
-5. Permanents (Creature/Artifact/Enchantment/Land/Planeswalker) MUST NOT set spell_effect, spell_target, flashback, or overload; put ETB/triggered effects in triggers, activated abilities in activated, and static abilities in statics.|}
+5. Permanents (Creature/Artifact/Enchantment/Land/Planeswalker) MUST NOT set spell_effect, spell_target, flashback, or overload; put ETB/triggered effects in triggers, activated abilities in activated, and static abilities in statics.
+6. "You may play an additional land this turn" -> {"kind":"additional_land_drops_this_turn","amount":1}. For Explore, follow with {"kind":"draw","amount":1} in a sequence. Reserve the static "additional_land_drops" for recurring permissions on permanents.
+7. Rampant Growth -> {"kind":"search_land_to_battlefield","basic_only":true,"tapped":true}. Library searches let the controller choose the cards.|}
 ;;
 
 (* -------------------------------------------------------------------------- *)

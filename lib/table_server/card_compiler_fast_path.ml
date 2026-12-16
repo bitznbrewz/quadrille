@@ -606,6 +606,45 @@ let is_pathway_land_mdfc (card : Card_ref.t) : bool =
   | _ -> false
 ;;
 
+(* Match complete spells so an extra cost or instruction cannot silently disappear. *)
+let simple_ramp_spell (tl : Core_meta.Type_line.t) oracle
+  : (Dsl.Effect.t * Catalog.Ability.t list) option
+  =
+  match tl.card_types with
+  | [ Sorcery ] | [ Instant ] ->
+    let text =
+      strip_reminder_text oracle
+      |> String.lowercase
+      |> String.split_on_chars ~on:[ ' '; '\t'; '\r'; '\n' ]
+      |> List.filter ~f:(Fn.non String.is_empty)
+      |> String.concat ~sep:" "
+      |> String.rstrip ~drop:(Char.equal '.')
+    in
+    (match text with
+     | "you may play an additional land this turn" ->
+       Some (Additional_land_drops_this_turn 1, [ Extra_land_drop 1 ])
+     | "you may play an additional land this turn. draw a card" ->
+       Some
+         ( Sequence [ Additional_land_drops_this_turn 1; Draw 1 ]
+         , [ Extra_land_drop 1; Card_draw 1 ] )
+     | "draw three cards. you may play an additional land this turn" ->
+       Some
+         ( Sequence [ Draw 3; Additional_land_drops_this_turn 1 ]
+         , [ Card_draw 3; Extra_land_drop 1 ] )
+     | "you may play up to three additional lands this turn"
+     | "you may play three additional lands this turn" ->
+       Some (Additional_land_drops_this_turn 3, [ Extra_land_drop 3 ])
+     | "search your library for a basic land card, put that card onto the battlefield \
+        tapped, then shuffle"
+     | "search your library for a basic land card, put it onto the battlefield tapped, \
+        then shuffle" ->
+       Some
+         ( Search_land_to_battlefield { basic_only = true; subtypes = None; tapped = true }
+         , [ Ramp { lands_fetched = 1; tapped = true; basic_only = true; to_hand = 0 } ] )
+     | _ -> None)
+  | _ -> None
+;;
+
 let try_fast_path_catalog (card : Card_ref.t) : Catalog.Entry.t option =
   match card.faces with
   | [ front; back ] when is_pathway_land_mdfc card ->
@@ -726,7 +765,9 @@ let try_fast_path_catalog (card : Card_ref.t) : Catalog.Entry.t option =
          | None -> None)
        else if String.is_empty clean_oracle
        then Some (build_catalog_entry card [])
-       else None)
+       else
+         Option.map (simple_ramp_spell tl oracle) ~f:(fun (_, abilities) ->
+           build_catalog_entry card abilities))
 ;;
 
 let is_unconditional_enters_tapped_line (line : string) : bool =
@@ -842,5 +883,7 @@ let try_fast_path_rules (card : Card_ref.t) : (Dsl.Card_def.t * string list) opt
           in
           validate def
         | None -> None)
-      else None)
+      else
+        Option.bind (simple_ramp_spell tl (front_oracle_text card)) ~f:(fun (spell_effect, _) ->
+          validate { (Dsl.Card_def.default ~name:card.name ~coverage:Full) with spell_effect }))
 ;;
