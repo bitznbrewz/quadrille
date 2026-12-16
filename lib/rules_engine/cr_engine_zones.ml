@@ -355,7 +355,7 @@ let enter_battlefield_object
                 obj.tapped <- false)));
         true
       | Untapped_if_two_or_more_opponents ->
-        List.count (opponents_in_game t controller) ~f:(fun s -> (player t s).alive) < 2
+        List.length (opponents_in_game t controller) < 2
       | Untapped_if_two_or_more_other_lands ->
         Map.count eval ~f:(fun ev ->
           Seat.equal ev.controller controller && Evaluated_characteristics.is_land ev)

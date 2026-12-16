@@ -352,84 +352,87 @@ let finish_cast_spell
         then 1 else max
       in
       choose_modes t ~seat ~stack_id ~is_instant ~header ~min ~max modes);
-    (* CR 601.2g–i. Affordability is checked up front. A Treasure that was
-       announced as a target may itself be spent on the spell. No player
-       receives priority during these choices. Recheck targets at resolution. *)
+    (* CR 601.2b–h. Finish all cost choices before mutating mana sources,
+       life totals or other zones. In particular, a spent Treasure must not
+       sit in a graveyard while waiting for the player to announce X. *)
+    let selected_payment = ref payment in
+    let discard = ref None in
+    let additional_life = ref 0 in
+    let available_life () =
+      let reserved =
+        match !selected_payment with
+        | `Citadel life -> life
+        | `Mana (plan, life) -> life + plan.life_paid + plan.self_damage_taken
+      in
+      if p.teferis_protection_active then 0 else Int.max 0 (p.life - reserved)
+    in
     after_choice t (fun () ->
-      (match payment with
-       | `Citadel life_cost ->
-         lose_life t seat life_cost ~reason:"Bolas's Citadel cast" ~is_payment:true ();
-         obj.mana_spent_colors <- [];
-         obj.mana_spent_total <- 0
-       | `Mana (plan, add_life) ->
-         if List.mem def.extra_keywords Delve ~equal:Cr_keyword.equal && not (List.is_empty p.graveyard)
-         then (
-           let candidates = List.filter p.graveyard ~f:(fun id ->
-             not (Ids.Card_instance_id.equal id obj.id)) in
-           let max = Int.min cost.generic (List.length candidates) in
-           let solve ids =
-             let balance = Cr_mana_cost.reduce_generic cost (List.length ids) in
-             solve_spell_payment ~delve_options:[] t seat obj ~cost:balance ~extra_life ~x:chosen_x ~leave_open
-           in
-           let min = List.find_exn (List.range 0 (max + 1)) ~f:(fun count ->
-             Option.is_some (solve (List.take candidates count))) in
-           choose_cards t seat "Delve — exile cards for generic mana" ~min ~max candidates (fun ids ->
-             let selected = Option.value_exn (solve ids) in
-             execute_payment_plan t seat { selected with delve_exile = ids };
-             obj.mana_spent_colors <- selected.colors_spent;
-             obj.mana_spent_total <- selected.total_mana_spent))
-         else execute_payment_plan t seat plan;
-         if add_life > 0
-         then
-           lose_life
-             t
-             seat
-             add_life
-             ~reason:(obj.oracle.name ^ " additional cost")
-             ~is_payment:true
-             ();
-         obj.mana_spent_colors <- plan.colors_spent;
-         obj.mana_spent_total <- plan.total_mana_spent));
+      match payment with
+      | `Mana (_, life) when List.mem def.extra_keywords Delve ~equal:Cr_keyword.equal
+                            && not (List.is_empty p.graveyard) ->
+        let candidates = List.filter p.graveyard ~f:(fun id ->
+          not (Ids.Card_instance_id.equal id obj.id)) in
+        let max = Int.min cost.generic (List.length candidates) in
+        let solve count =
+          let balance = Cr_mana_cost.reduce_generic cost count in
+          solve_spell_payment ~delve_options:[] t seat obj ~cost:balance ~extra_life
+            ~x:chosen_x ~leave_open
+        in
+        let min = List.find_exn (List.range 0 (max + 1)) ~f:(fun count ->
+          Option.is_some (solve count)) in
+        choose_cards t seat "Delve — exile cards for generic mana" ~min ~max candidates (fun ids ->
+          let plan = Option.value_exn (solve (List.length ids)) in
+          selected_payment := `Mana ({ plan with delve_exile = ids }, life))
+      | _ -> ());
     after_choice t (fun () ->
       if use_retrace || (Option.is_some def.additional_life_or_discard && not (List.is_empty discardable))
       then (
         let life = Option.value def.additional_life_or_discard ~default:0 in
         let options = List.map discardable ~f:(fun id -> "Discard " ^ (obj_exn t id).oracle.name) in
-        let options = if use_retrace || p.life < life || p.teferis_protection_active then options
+        let options = if use_retrace || available_life () < life then options
                       else options @ [ sprintf "Pay %d life" life ] in
         choose_one t seat "Additional casting cost" options (fun i ->
           match List.nth discardable i with
-          | Some id -> ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Graveyard ~is_cost:true () : Zone.t)
-          | None -> lose_life t seat life ~reason:obj.oracle.name ~is_payment:true ())));
+          | Some id -> discard := Some id
+          | None -> additional_life := life)));
     after_choice t (fun () ->
-      (* Player-chosen X life for Toxic Deluge *)
       if def.additional_pay_x_life
       then (
-        let max_safe = Int.min 20 (Int.max 0 (p.life - 1)) in
-        let eval = evaluate_battlefield t in
+        let max_x = available_life () in
         let max_tough =
           Map.fold eval ~init:0 ~f:(fun ~key:_ ~data:ev acc ->
             if Evaluated_characteristics.is_creature ev
             then Int.max acc (Evaluated_characteristics.effective_toughness ev)
             else acc)
         in
-        let default_x =
-          if max_safe <= 0
-          then 0
-          else Int.max 1 (Int.min max_safe (if max_tough > 0 then max_tough else 3))
-        in
-        let all_xs = List.init (max_safe + 1) ~f:Fn.id in
-        let x_options = default_x :: List.filter all_xs ~f:(fun v -> v <> default_x) in
+        (* Recommend a nonlethal X first, while offering the full legal range. *)
+        let default_x = Int.min (Int.max 0 (max_x - 1)) (if max_tough > 0 then max_tough else 3) in
+        let x_options = default_x :: List.filter (List.range 0 (max_x + 1)) ~f:(fun v -> v <> default_x) in
         choose_one t seat (sprintf "%s: Choose X life to pay" obj.oracle.name)
           (List.map x_options ~f:(fun x -> sprintf "Pay %d life (X=%d)" x x))
           (fun i ->
             let x = List.nth_exn x_options i in
-            if x > 0 then lose_life t seat x ~reason:"Toxic Deluge additional cost" ~is_payment:true ();
+            additional_life := x;
             t.stack <- List.map t.stack ~f:(fun item ->
               match item.kind with
               | Spell sp when Ids.Stack_item_id.equal item.stack_id stack_id ->
                 { item with kind = Spell { sp with x_value = x } }
               | _ -> item))));
+    after_choice t (fun () ->
+      (match !selected_payment with
+       | `Citadel life_cost ->
+         lose_life t seat life_cost ~reason:"Bolas's Citadel cast" ~is_payment:true ();
+         obj.mana_spent_colors <- [];
+         obj.mana_spent_total <- 0
+       | `Mana (plan, life) ->
+         execute_payment_plan t seat plan;
+         additional_life := !additional_life + life;
+         obj.mana_spent_colors <- plan.colors_spent;
+         obj.mana_spent_total <- plan.total_mana_spent);
+      Option.iter !discard ~f:(fun id ->
+        ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Graveyard ~is_cost:true () : Zone.t));
+      if !additional_life > 0 then
+        lose_life t seat !additional_life ~reason:(obj.oracle.name ^ " additional cost") ~is_payment:true ());
     after_choice t (fun () ->
       let item = List.find_exn t.stack ~f:(fun s -> Ids.Stack_item_id.equal s.stack_id stack_id) in
       let target = item.target in

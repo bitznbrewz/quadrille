@@ -375,7 +375,8 @@ let apnap_order_in_game t ~active =
 ;;
 
 let opponents_in_game t seat =
-  Seat.opponents seat |> List.filter ~f:(fun s -> List.mem t.seats s ~equal:Seat.equal)
+  Seat.opponents seat
+  |> List.filter ~f:(fun s -> List.mem t.seats s ~equal:Seat.equal && (player t s).alive)
 ;;
 
 let alive_seats t = List.filter t.seats ~f:(fun s -> (player t s).alive)

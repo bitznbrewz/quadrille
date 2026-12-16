@@ -735,3 +735,70 @@ let%test_unit "revised and budget playgroup cards and alternate have full defini
       let def = Cr_card_dsl.lookup_by_name name |> Option.value_exn ~message:name in
       if not (Cr_card_dsl.Coverage_tier.is_full def.coverage) then failwith name)
 ;;
+
+let%test_unit "Khârn cannot be handed to an eliminated player" =
+  let t = setup () in
+  let kharn = creature t "Khârn the Betrayer" 5 in
+  I.set_life t Seat_1 0;
+  I.run_sbas_and_flush_triggers t;
+  assert (not (I.is_alive t Seat_1));
+  let jab = card t "Flame Jab" in
+  play t ~target:(Permanent kharn.id) jab "Flame Jab";
+  (match I.pending_prompt t with
+   | Some (Seat_0, Choose_options { options; _ }) ->
+     [%test_eq: string list] (List.map [ Seat.Seat_2; Seat_3 ] ~f:Seat.to_string) options
+   | _ -> failwith "Missing Khârn recipient");
+  choose t [ Seat.to_string Seat_2 ];
+  I.resolve_all_stack t;
+  assert (Seat.equal (eval t kharn).controller Seat_2)
+;;
+
+let artist_treasure t =
+  ignore (creature t "Storm-Kiln Artist" 2 : Cr_object.t);
+  cast t "Create a Treasure";
+  List.find_exn (I.battlefield t) ~f:(fun o ->
+    o.is_token && String.equal o.oracle.name "Treasure")
+;;
+
+let%test_unit "Toxic Deluge chooses X before sacrificing a Treasure token" =
+  let t = setup () in
+  let token = artist_treasure t in
+  let spell =
+    I.put_in_hand
+      t
+      ~owner:Seat_0
+      (mk_card ~types:[ Sorcery ] ~generic:2 ~colored:[ B ] "Toxic Deluge")
+  in
+  I.add_mana t Seat_0 Colorless 2;
+  activate t spell "Toxic Deluge";
+  assert (Zone.equal token.zone Battlefield && I.life t Seat_0 = 40);
+  choose t [ "X=3)" ];
+  assert (Zone.equal token.zone Outside_game && I.life t Seat_0 = 37);
+  assert (spell.mana_spent_total = 3);
+  I.resolve_all_stack t;
+  assert (Zone.equal spell.zone Graveyard)
+;;
+
+let%test_unit "Bitter Triumph chooses the additional cost before spending a Treasure \
+               token"
+  =
+  List.iter [ true; false ] ~f:(fun pay ->
+    let t = setup () in
+    let token = artist_treasure t in
+    let victim = creature t "Grizzly" 2 in
+    let spare = card t "Spare" in
+    let spell =
+      I.put_in_hand
+        t
+        ~owner:Seat_0
+        (mk_card ~types:[ Instant ] ~generic:1 ~colored:[ B ] "Bitter Triumph")
+    in
+    I.add_mana t Seat_0 Colorless 1;
+    activate t ~target:(Permanent victim.id) spell "Bitter Triumph";
+    assert (Zone.equal token.zone Battlefield && I.life t Seat_0 = 40);
+    choose t [ (if pay then "Pay 3 life" else "Spare") ];
+    assert (Zone.equal token.zone Outside_game && I.life t Seat_0 = if pay then 37 else 40);
+    assert (Zone.equal spare.zone (if pay then Hand else Graveyard));
+    I.resolve_all_stack t;
+    assert (Zone.equal victim.zone Graveyard))
+;;
