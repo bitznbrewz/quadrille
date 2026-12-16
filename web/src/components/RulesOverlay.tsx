@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BotEngine,
   BotEngineName,
@@ -24,8 +24,9 @@ import {
 } from '../protocol';
 import { tableStore } from '../store/tableStore';
 import { sfx } from '../engine/sfx';
+import { CardPress, classifyCardClick } from '../engine/touchGestures';
 import { CardCoverageWidget, CompileJobState } from './CardCoverageWidget';
-import { CardTile } from './CardTile';
+import { CardTile, canHoverCard } from './CardTile';
 
 /* ==================== SHARED RESOLUTION HELPERS ==================== */
 
@@ -603,7 +604,24 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
 
 /* ==================== 2. TARGET PICKER OVERLAY ==================== */
 
+// Keep the decision and current assignments mounted while the player checks the board.
+const BoardToggle: React.FC = () => {
+  const [expanded, setExpanded] = useState(true);
+  return (
+    <button
+      type="button"
+      className="compact-board-toggle"
+      aria-expanded={expanded}
+      aria-label={expanded ? 'Minimize choices to inspect board' : 'Show choices'}
+      onClick={() => setExpanded((value) => !value)}
+    >
+      {expanded ? '⌄' : '⌃'}
+    </button>
+  );
+};
+
 export interface TargetPickerOverlayProps {
+  compact: boolean;
   cardName: string;
   choices: RulesLegalChoice[];
   selectedIndex: number | null;
@@ -616,6 +634,7 @@ export interface TargetPickerOverlayProps {
 }
 
 export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
+  compact,
   cardName,
   choices,
   selectedIndex,
@@ -653,12 +672,14 @@ export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
       <div className="rules-dock-head">
         <div className="rules-dock-title">
           <span className="rules-dock-badge cobalt">
-            {hasAnyTarget ? 'CHOOSE TARGET' : 'CHOOSE PLAY'}
+            {compact ? (hasAnyTarget ? 'TARGET' : 'PLAY') : (hasAnyTarget ? 'CHOOSE TARGET' : 'CHOOSE PLAY')}
           </span>
-          <strong>{cardName}</strong>
+          <strong>{compact && selectedDisplay ? selectedDisplay.label : cardName}</strong>
           {manaVal !== null && <span className="rules-dock-meta">MV {manaVal}</span>}
           <span className="rules-dock-sub">
-            {selectedDisplay
+            {compact
+              ? selectedDisplay ? 'Selected' : `${choices.length} options`
+              : selectedDisplay
               ? `Selected: ${selectedDisplay.label} — click Confirm to cast (Enter)`
               : hasAnyTarget
                 ? `Click a highlighted target on the board or select below (${choices.length} legal ${choices.length === 1 ? 'target' : 'targets'})`
@@ -666,6 +687,7 @@ export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
           </span>
         </div>
         <div className="rules-dock-actions">
+          {compact && <BoardToggle />}
           <button
             type="button"
             className="primary target-confirm-btn"
@@ -683,7 +705,7 @@ export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
             {confirmLabel}
           </button>
           <button type="button" data-target-cancel="true" onClick={onCancel}>
-            Cancel (Esc)
+            {compact ? 'Cancel' : 'Cancel (Esc)'}
           </button>
         </div>
       </div>
@@ -727,7 +749,7 @@ export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
                 onSelectIndex(choice.index);
               }}
               onPointerEnter={(e) => {
-                if (display.hoverCard) {
+                if (canHoverCard(e) && display.hoverCard) {
                   tableStore.setHovered({
                     card: display.hoverCard,
                     activeFace: display.hoverObj?.active_face ?? 0,
@@ -757,6 +779,7 @@ export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
 /* ==================== 3. DECLARE ATTACKERS BAR ==================== */
 
 interface DeclareAttackersBarProps {
+  compact: boolean;
   eligibleAttackers: number[];
   legalDefenders: Seat[];
   view: TableView;
@@ -765,6 +788,7 @@ interface DeclareAttackersBarProps {
 }
 
 const DeclareAttackersBar: React.FC<DeclareAttackersBarProps> = ({
+  compact,
   eligibleAttackers,
   legalDefenders,
   view,
@@ -778,14 +802,16 @@ const DeclareAttackersBar: React.FC<DeclareAttackersBarProps> = ({
     setAssignments({});
   }, [promptKey]);
 
-  const defenders = useMemo(
-    () =>
-      legalDefenders.map((seat) => {
-        const p = view.players.find((pl) => pl.seat === seat);
-        return { seat, name: p?.name ?? `Seat ${seat + 1}`, life: p?.life ?? 0 };
-      }),
-    [legalDefenders, view.players],
-  );
+  const defenders = legalDefenders.map((seat) => {
+    const player = view.players.find((p) => p.seat === seat);
+    const name = player?.name ?? `Seat ${seat + 1}`;
+    const short = name.split(/\s+/)[0];
+    const ambiguous = view.players.some((p) => p.seat !== seat && p.name.split(/\s+/)[0] === short);
+    return {
+      seat, name, life: player?.life ?? 0,
+      label: compact ? (ambiguous || !player ? `Seat ${seat + 1}` : short) : name,
+    };
+  });
 
   const selectedList: RulesAttackAssignment[] = useMemo(
     () =>
@@ -816,34 +842,36 @@ const DeclareAttackersBar: React.FC<DeclareAttackersBarProps> = ({
     setAssignments(next);
   };
 
+  const sendAll = defenders.length > 0 && eligibleAttackers.length > 1 && (
+    <div className="combat-quick-all">
+      {defenders.map((d) => (
+        <button
+          key={d.seat}
+          type="button"
+          onClick={() => assignAllTo(d.seat)}
+          title={`Send all eligible creatures at ${d.name}`}
+        >
+          All → {d.label}
+        </button>
+      ))}
+    </div>
+  );
+
   return (
     <div className="rules-dock-bar combat-attack-bar" role="region" aria-label="Declare Attackers">
       <div className="rules-dock-head">
         <div className="rules-dock-title">
           <span className="rules-dock-badge vermilion">DECLARE ATTACKERS</span>
           <strong>
-            Choose attackers &amp; defenders ({eligibleAttackers.length} eligible)
+            {compact ? `${eligibleAttackers.length} eligible` : `Choose attackers & defenders (${eligibleAttackers.length} eligible)`}
           </strong>
         </div>
         <div className="rules-dock-actions">
-          {defenders.length > 0 && eligibleAttackers.length > 1 && (
-            <div className="combat-quick-all">
-              {defenders.map((d) => (
-                <button
-                  key={d.seat}
-                  type="button"
-                  onClick={() => assignAllTo(d.seat)}
-                  title={`Send all eligible creatures at ${d.name}`}
-                >
-                  All → {d.name}
-                </button>
-              ))}
-              {selectedList.length > 0 && (
-                <button type="button" onClick={() => setAssignments({})}>
-                  Clear
-                </button>
-              )}
-            </div>
+          {compact ? <BoardToggle /> : sendAll}
+          {(compact || selectedList.length > 0) && (
+            <button type="button" disabled={!selectedList.length} onClick={() => setAssignments({})}>
+              Clear
+            </button>
           )}
           <button
             type="button"
@@ -857,18 +885,20 @@ const DeclareAttackersBar: React.FC<DeclareAttackersBarProps> = ({
           <button
             type="button"
             className={selectedList.length > 0 ? 'warn' : 'primary'}
+            disabled={compact && !selectedList.length}
             onClick={() => {
               tableStore.setHovered(null);
               if (selectedList.length > 0) sfx.attack();
               onSubmit(selectedList);
             }}
           >
-            ⚔ Attack with Selected ({selectedList.length})
+            {compact ? 'Attack' : '⚔ Attack with Selected'} ({selectedList.length})
           </button>
         </div>
       </div>
 
       <div className="combat-creature-list">
+        {compact && sendAll}
         {eligibleAttackers.map((oid) => {
           const resolved = findObjectInView(oid, view, catalog);
           const card = resolved?.card ?? null;
@@ -882,7 +912,7 @@ const DeclareAttackersBar: React.FC<DeclareAttackersBarProps> = ({
               key={oid}
               className={`combat-unit-card ${assignedDefender !== undefined ? 'is-assigned' : ''}`}
               onPointerEnter={(e) => {
-                if (card) {
+                if (canHoverCard(e) && card) {
                   tableStore.setHovered({
                     card,
                     activeFace: resolved?.obj.active_face ?? 0,
@@ -918,10 +948,12 @@ const DeclareAttackersBar: React.FC<DeclareAttackersBarProps> = ({
                       key={d.seat}
                       type="button"
                       className={`combat-def-pill ${isPicked ? 'is-selected' : ''}`}
+                      aria-pressed={isPicked}
+                      title={d.name}
                       onClick={() => toggleAttack(oid, d.seat)}
                     >
-                      {isPicked ? '⚔ ' : ''}
-                      {d.name} <span className="combat-life-mini">({d.life})</span>
+                      {isPicked && !compact ? '⚔ ' : ''}
+                      {d.label} <span className="combat-life-mini">({d.life})</span>
                     </button>
                   );
                 })}
@@ -937,6 +969,7 @@ const DeclareAttackersBar: React.FC<DeclareAttackersBarProps> = ({
 /* ==================== 4. DECLARE BLOCKERS BAR ==================== */
 
 interface DeclareBlockersBarProps {
+  compact: boolean;
   incomingAttackers: number[];
   eligibleBlockers: number[];
   view: TableView;
@@ -945,6 +978,7 @@ interface DeclareBlockersBarProps {
 }
 
 const DeclareBlockersBar: React.FC<DeclareBlockersBarProps> = ({
+  compact,
   incomingAttackers,
   eligibleBlockers,
   view,
@@ -986,13 +1020,15 @@ const DeclareBlockersBar: React.FC<DeclareBlockersBarProps> = ({
         <div className="rules-dock-title">
           <span className="rules-dock-badge cobalt">DECLARE BLOCKERS</span>
           <strong>
-            Assign blockers to incoming attackers ({incomingAttackers.length} attacking ·{' '}
-            {eligibleBlockers.length} available blockers)
+            {compact
+              ? `${incomingAttackers.length} incoming · ${eligibleBlockers.length} available`
+              : `Assign blockers to incoming attackers (${incomingAttackers.length} attacking · ${eligibleBlockers.length} available blockers)`}
           </strong>
         </div>
         <div className="rules-dock-actions">
-          {blockAssignments.length > 0 && (
-            <button type="button" onClick={() => setBlocks({})}>
+          {compact && <BoardToggle />}
+          {(compact || blockAssignments.length > 0) && (
+            <button type="button" disabled={!blockAssignments.length} onClick={() => setBlocks({})}>
               Clear
             </button>
           )}
@@ -1008,12 +1044,13 @@ const DeclareBlockersBar: React.FC<DeclareBlockersBarProps> = ({
           <button
             type="button"
             className="primary"
+            disabled={compact && !blockAssignments.length}
             onClick={() => {
               tableStore.setHovered(null);
               onSubmit(blockAssignments);
             }}
           >
-            🛡 Confirm Blocks ({blockAssignments.length})
+            {compact ? 'Block' : '🛡 Confirm Blocks'} ({blockAssignments.length})
           </button>
         </div>
       </div>
@@ -1034,7 +1071,7 @@ const DeclareBlockersBar: React.FC<DeclareBlockersBarProps> = ({
                 assignedBlockersHere.length > 0 ? 'is-blocked' : ''
               }`}
               onPointerEnter={(e) => {
-                if (atkCard) {
+                if (canHoverCard(e) && atkCard) {
                   tableStore.setHovered({
                     card: atkCard,
                     activeFace: resolvedAtk?.obj.active_face ?? 0,
@@ -1089,10 +1126,11 @@ const DeclareBlockersBar: React.FC<DeclareBlockersBarProps> = ({
                         className={`combat-def-pill blocker-pill ${
                           isBlockingThis ? 'is-selected' : ''
                         } ${isBlockingOther ? 'is-other' : ''}`}
+                        aria-pressed={isBlockingThis}
                         onClick={() => toggleBlock(blkId, atkId)}
                         onPointerEnter={(e) => {
                           e.stopPropagation();
-                          if (blkCard) {
+                          if (canHoverCard(e) && blkCard) {
                             tableStore.setHovered({
                               card: blkCard,
                               activeFace: resolvedBlk?.obj.active_face ?? 0,
@@ -1109,7 +1147,7 @@ const DeclareBlockersBar: React.FC<DeclareBlockersBarProps> = ({
                               : 'Click to block this attacker'
                         }
                       >
-                        {isBlockingThis ? '🛡 ' : ''}
+                        {isBlockingThis && !compact ? '🛡 ' : ''}
                         {blkCard?.name ?? `Blocker #${blkId}`}
                         {blkPt && <span className="combat-life-mini"> ({blkPt})</span>}
                       </button>
@@ -1229,14 +1267,38 @@ const ChooseOptionsModal: React.FC<ChooseOptionsModalProps> = ({
 /* ==================== 5B. EXTERNAL LEGAL PLAYS BAR ==================== */
 
 export interface ExternalPlaysBarProps {
+  compact: boolean;
   choices: RulesLegalChoice[];
   onTriggerCardChoices: (cardId: number, cardName: string, choices: RulesLegalChoice[]) => void;
 }
 
 export const ExternalPlaysBar: React.FC<ExternalPlaysBarProps> = ({
+  compact,
   choices,
   onTriggerCardChoices,
 }) => {
+  const [open, setOpen] = useState(false);
+  const container = useRef<HTMLDivElement>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const dismiss = (event: PointerEvent) => {
+      if (event.target instanceof Node && !container.current?.contains(event.target)) setOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpen(false);
+        toggle.current?.focus();
+      }
+    };
+    window.addEventListener('pointerdown', dismiss, true);
+    window.addEventListener('keydown', escape);
+    return () => {
+      window.removeEventListener('pointerdown', dismiss, true);
+      window.removeEventListener('keydown', escape);
+    };
+  }, [open]);
+
   const groups = useMemo(() => {
     const byCard = new Map<
       number,
@@ -1259,23 +1321,26 @@ export const ExternalPlaysBar: React.FC<ExternalPlaysBarProps> = ({
 
   if (groups.length === 0) return null;
 
-  return (
-    <div className="rules-dock-bar external-plays-bar" aria-label="Additional legal plays">
-      <div className="rules-dock-head">
-        <div className="rules-dock-title">
-          <span className="rules-dock-badge gold">OTHER LEGAL PLAYS</span>
-          <span className="rules-dock-sub">
-            Playable from Library top, Graveyard, or Exile
-          </span>
+  const panel = (
+    <div className="rules-dock-bar external-plays-bar" role="region" aria-label="Additional legal plays">
+      {!compact && (
+        <div className="rules-dock-head">
+          <div className="rules-dock-title">
+            <span className="rules-dock-badge gold">OTHER LEGAL PLAYS</span>
+            <span className="rules-dock-sub">Playable from Library top, Graveyard, or Exile</span>
+          </div>
         </div>
-      </div>
+      )}
       <div className="external-plays-pills">
         {groups.map((g) => (
           <button
             key={g.cardId}
             type="button"
             className="external-play-pill"
-            onClick={() => onTriggerCardChoices(g.cardId, g.cardName, g.items)}
+            onClick={() => {
+              setOpen(false);
+              onTriggerCardChoices(g.cardId, g.cardName, g.items);
+            }}
           >
             <span className="external-play-kind">{g.isLand ? 'LAND' : 'PLAY'}</span>
             <span>{g.cardName}</span>
@@ -1283,6 +1348,22 @@ export const ExternalPlaysBar: React.FC<ExternalPlaysBarProps> = ({
           </button>
         ))}
       </div>
+    </div>
+  );
+  if (!compact) return panel;
+  return (
+    <div className="compact-other-plays" ref={container}>
+      <button
+        type="button"
+        className="compact-other-toggle"
+        ref={toggle}
+        aria-expanded={open}
+        aria-label={open ? 'Back to hand' : `Other legal plays (${groups.length})`}
+        onClick={() => setOpen((value) => !value)}
+      >
+        {open ? '‹ Hand' : <>Other<span>Plays {groups.length}</span></>}
+      </button>
+      {open && panel}
     </div>
   );
 };
@@ -1320,6 +1401,9 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
 }) => {
   const isBottomStage = stage[0] === 'Bottom';
   const [bottomOrder, setBottomOrder] = useState<number[]>([]);
+  // Press start of the current card tap, so a touch long-press (which CardTile turns into
+  // an inspect zoom) is never also treated as a select / toggle on release.
+  const cardPressRef = useRef<CardPress | null>(null);
 
   useEffect(() => {
     setBottomOrder([]);
@@ -1492,6 +1576,9 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
               Select in bottom order: <strong>{bottomOrder.length} / {bottomCount}</strong>
             </span>
           )}
+          <span className="opening-touch-hint">
+            {isBottomStage ? 'Tap to pick · press & hold to inspect' : 'Tap a card to inspect'}
+          </span>
         </div>
 
         <div className="opening-hand-body">
@@ -1504,16 +1591,45 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
                   key={`${item.oid}-${item.idx}`}
                   type="button"
                   className={`opening-hand-card-slot ${isPicked ? 'is-bottom-picked' : ''}`}
+                  onPointerDown={(e) => {
+                    // Touch pointerleave can clear CardTile's hover before the click.
+                    const hovered = tableStore.getHovered();
+                    cardPressRef.current = {
+                      ts: performance.now(),
+                      touchLike: e.pointerType !== 'mouse',
+                      wasInspecting: item.obj
+                        ? hovered?.obj?.id === item.obj.id
+                        : hovered?.card === item.card,
+                    };
+                  }}
+                  onPointerCancel={() => {
+                    cardPressRef.current = null;
+                  }}
                   onClick={(e) => {
+                    const action = classifyCardClick({
+                      press: cardPressRef.current,
+                      clickDetail: e.detail,
+                      nowMs: performance.now(),
+                    });
+                    cardPressRef.current = null;
+                    // Touch long-press already opened the inspect zoom (CardTile); don't also act.
+                    if (action === 'ignore') {
+                      return;
+                    }
                     if (isBottomStage) {
                       toggleBottomCard(item.idx);
                     } else if (item.card) {
-                      tableStore.setHovered({
-                        card: item.card,
-                        activeFace: item.obj?.active_face ?? 0,
-                        obj: item.obj ?? undefined,
-                        anchorX: e.clientX,
-                      });
+                      // Touch: tap again to dismiss the zoom; tap another card to switch to it.
+                      tableStore.setHovered(
+                        action === 'dismiss'
+                          ? null
+                          : {
+                              card: item.card,
+                              activeFace: item.obj?.active_face ?? 0,
+                              obj: item.obj ?? undefined,
+                              anchorX: e.clientX,
+                            },
+                      );
                     }
                   }}
                   aria-pressed={isBottomStage ? isPicked : undefined}
@@ -1597,6 +1713,7 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
 /* ==================== 6. UNIFIED RULES PROMPT BAR ==================== */
 
 export interface RulesPromptOverlayProps {
+  compact: boolean;
   prompt: RulesPrompt | null;
   view: TableView;
   viewVersion?: number;
@@ -1607,6 +1724,7 @@ export interface RulesPromptOverlayProps {
 }
 
 export const RulesPromptOverlay: React.FC<RulesPromptOverlayProps> = ({
+  compact,
   prompt,
   view,
   viewVersion = 0,
@@ -1653,6 +1771,7 @@ export const RulesPromptOverlay: React.FC<RulesPromptOverlayProps> = ({
   if (prompt[0] === 'Declare_attackers') {
     return (
       <DeclareAttackersBar
+        compact={compact}
         eligibleAttackers={prompt[1].eligible_attackers}
         legalDefenders={prompt[1].legal_defenders}
         view={view}
@@ -1665,6 +1784,7 @@ export const RulesPromptOverlay: React.FC<RulesPromptOverlayProps> = ({
   if (prompt[0] === 'Declare_blockers') {
     return (
       <DeclareBlockersBar
+        compact={compact}
         incomingAttackers={prompt[1].incoming_attackers}
         eligibleBlockers={prompt[1].eligible_blockers}
         view={view}

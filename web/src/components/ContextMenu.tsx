@@ -53,7 +53,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) {
         onClose();
       }
@@ -61,10 +61,12 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
-    window.addEventListener('mousedown', onDown);
+    // pointerdown (capture) rather than mousedown: iOS Safari often synthesizes no
+    // mousedown for taps on non-interactive surfaces, and card handlers stop propagation.
+    window.addEventListener('pointerdown', onDown, true);
     window.addEventListener('keydown', onKey);
     return () => {
-      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('pointerdown', onDown, true);
       window.removeEventListener('keydown', onKey);
     };
   }, [onClose]);

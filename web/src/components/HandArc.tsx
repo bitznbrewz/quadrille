@@ -10,9 +10,18 @@ import {
 } from '../protocol';
 import { tableStore, useDragMeta } from '../store/tableStore';
 import { springEngine } from '../engine/springs';
-import { startCardPointerGesture } from '../engine/usePointerDrag';
+import { runOnCleanTap, startCardPointerGesture } from '../engine/usePointerDrag';
+import { needsHandScroller } from '../engine/compactLayout';
 import { sfx } from '../engine/sfx';
-import { CardTile } from './CardTile';
+import {
+  decideDropOutCollapse,
+  isPeekSwipeOpen,
+  isPeekTap,
+  isSheetSwipeClose,
+  isWithinExpandGhostGuard,
+  PendingDropOut,
+} from '../engine/touchGestures';
+import { CardTile, canHoverCard } from './CardTile';
 import { ContextMenuTarget } from './ContextMenu';
 
 interface HandArcProps {
@@ -58,7 +67,7 @@ function computeArcPose(
 
   // Dynamically tighten spacing & arc as hand grows from 1 -> 15+ cards
   const padX = compactPeek ? 12 : 44;
-  const usableW = Math.max(compactPeek ? 180 : 240, containerWidth - cardW - padX);
+  const usableW = Math.max(compactPeek ? 180 : 0, containerWidth - cardW - padX);
   const idealStep = total <= 5 ? cardW * 0.96 : total <= 9 ? cardW * 0.78 : cardW * 0.56;
   const step = total <= 1 ? 0 : Math.min(idealStep, usableW / Math.max(1, total - 1));
 
@@ -129,10 +138,26 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
     const hoverIdxRef = useRef<number>(-1);
     const [arcSize, setArcSize] = useState({ w: 720, h: 150 });
     const [expanded, setExpanded] = useState(false);
-    const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+    const sheetSwipeRef = useRef<{ x: number; y: number } | null>(null);
+    const peekGestureRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
+    const expandedAtRef = useRef(0);
+    // Cancels a touch card-tap still waiting for its pointerup (on re-press or unmount).
+    const pendingTapCancelRef = useRef<(() => void) | null>(null);
+    useEffect(() => () => pendingTapCancelRef.current?.(), []);
     const drag = useDragMeta();
     const isCompact = Boolean(compactMode);
     const isCompactPeek = isCompact && !expanded;
+
+    const openHand = useCallback(() => {
+      expandedAtRef.current = performance.now();
+      setExpanded(true);
+    }, []);
+    const closeHand = useCallback(() => setExpanded(false), []);
+    /** Close from a tap on the backdrop / toolbar, ignoring the ghost click of the opening tap. */
+    const closeHandFromTap = useCallback(() => {
+      if (isWithinExpandGhostGuard(performance.now(), expandedAtRef.current)) return;
+      setExpanded(false);
+    }, []);
 
     useEffect(() => {
       if (!isCompact) {
@@ -143,7 +168,12 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
     useEffect(() => {
       if (!isCompact || !expanded) return;
       const onDocPointerDown = (e: PointerEvent) => {
-        if (e.target instanceof Element && e.target.closest('.hand-dock')) {
+        // The backdrop collapses the hand on its own click (so the tap is swallowed
+        // instead of falling through to whatever sits under the sheet once it closes).
+        if (
+          e.target instanceof Element &&
+          e.target.closest('.hand-dock, .compact-hand-backdrop')
+        ) {
           return;
         }
         setExpanded(false);
@@ -184,6 +214,7 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
       return Math.min(baseCardW, Math.round(maxCardH * (63 / 88)));
     }, [isCompactPeek, isCompact, expanded, compactMode, arcSize.h, orderedHand.length]);
     const cardH = Math.round(cardW * (88 / 63));
+    const scrollable = isCompact && expanded && needsHandScroller(arcSize.w, cardW, orderedHand.length);
 
     useEffect(() => {
       const el = arcRef.current;
@@ -207,6 +238,7 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
     // Update all hand card spring targets imperatively -> zero React re-render on hover!
     const syncArcSprings = useCallback(
       (snap = false) => {
+        if (scrollable) return;
         const n = orderedHand.length;
         const hoverIdx = hoverIdxRef.current;
         for (let i = 0; i < n; i++) {
@@ -235,7 +267,7 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
           }
         }
       },
-      [orderedHand, arcSize.w, cardW, isRulesActive, castableIds, isCompactPeek],
+      [orderedHand, arcSize.w, cardW, isRulesActive, castableIds, isCompactPeek, scrollable],
     );
 
     useEffect(() => {
@@ -271,16 +303,31 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
       (e: React.PointerEvent, obj: VisibleObject, card: CardRef | null) => {
         e.stopPropagation();
         if (isCompactPeek) {
-          if (e.button !== 0) return;
-          setExpanded(true);
+          // The full-strip peek hit target normally intercepts these; stay defensive.
+          if (e.button === 0) openHand();
+          return;
+        }
+        if (isCompact && isWithinExpandGhostGuard(performance.now(), expandedAtRef.current)) {
           return;
         }
         if (isRulesActive) {
           if (e.button !== 0) return;
-          const isPlayable = castableIds.has(obj.id);
-          onRulesCardClick?.(obj, card, isPlayable);
-          if (isCompact && isPlayable) {
-            setExpanded(false);
+          const activate = () => {
+            const isPlayable = castableIds.has(obj.id);
+            onRulesCardClick?.(obj, card, isPlayable);
+            if (isCompact && isPlayable) {
+              setExpanded(false);
+            }
+          };
+          if (e.pointerType === 'mouse') {
+            activate();
+          } else {
+            // Touch / pen: only a clean tap plays the card (swipes & long-press inspect never do).
+            pendingTapCancelRef.current?.();
+            pendingTapCancelRef.current = runOnCleanTap(e, () => {
+              pendingTapCancelRef.current = null;
+              activate();
+            });
           }
           return;
         }
@@ -310,8 +357,64 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
           },
         });
       },
-      [isCompactPeek, isCompact, isRulesActive, castableIds, onRulesCardClick, player.seat, mySeat, onCommand],
+      [
+        isCompactPeek,
+        isCompact,
+        isRulesActive,
+        castableIds,
+        onRulesCardClick,
+        openHand,
+        player.seat,
+        mySeat,
+        onCommand,
+      ],
     );
+
+    // ---- Collapsed peek strip: the whole strip is one tap / swipe-up target ----
+    const handlePeekPointerDown = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      // Ignore a second finger while a gesture is already being tracked.
+      if (peekGestureRef.current !== null) return;
+      peekGestureRef.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY };
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore (e.g. synthetic events)
+      }
+    }, []);
+
+    const handlePeekPointerMove = useCallback(
+      (e: React.PointerEvent<HTMLButtonElement>) => {
+        const g = peekGestureRef.current;
+        if (!g || g.pointerId !== e.pointerId) return;
+        if (isPeekSwipeOpen(e.clientX - g.x, e.clientY - g.y)) {
+          peekGestureRef.current = null;
+          openHand();
+        }
+      },
+      [openHand],
+    );
+
+    const handlePeekPointerUp = useCallback(
+      (e: React.PointerEvent<HTMLButtonElement>) => {
+        const g = peekGestureRef.current;
+        if (!g || g.pointerId !== e.pointerId) return;
+        peekGestureRef.current = null;
+        // Any tap (or short wiggle) anywhere on the strip opens the hand. Opening on
+        // release rather than press keeps the re-laid-out cards from catching this touch.
+        if (isPeekTap(e.clientX - g.x, e.clientY - g.y)) {
+          openHand();
+        }
+      },
+      [openHand],
+    );
+
+    const handlePeekPointerCancel = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
+      if (peekGestureRef.current?.pointerId === e.pointerId) {
+        peekGestureRef.current = null;
+      }
+    }, []);
 
     const handleCardContextMenu = useCallback(
       (e: React.MouseEvent, obj: VisibleObject) => {
@@ -327,115 +430,125 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
       [orderedHand, castableIds],
     );
 
+    // Compact: once a card dragged out of the open sheet actually leaves the hand
+    // (played to the battlefield, a pile, the stack...), collapse the sheet so it
+    // stops covering the board — matching double-tap-to-cast. Reorders within the
+    // hand and cancelled drags (card still in hand) leave the sheet open.
+    const handDragRef = useRef<{ objectId: number; zone: string | null } | null>(null);
+    const pendingDropOutRef = useRef<PendingDropOut | null>(null);
+    useEffect(() => {
+      if (!isCompact || !expanded) {
+        handDragRef.current = null;
+        pendingDropOutRef.current = null;
+        return;
+      }
+      if (drag) {
+        if (drag.sourceKind === 'hand' && drag.sourceSeat === player.seat) {
+          handDragRef.current = { objectId: drag.primaryObjectId, zone: drag.activeDropZone };
+        }
+        return;
+      }
+      const ended = handDragRef.current;
+      handDragRef.current = null;
+      // Last seen over the hand itself = a reorder; never arm for that.
+      if (!ended || ended.zone === `hand:${player.seat}`) return;
+      pendingDropOutRef.current = { objectId: ended.objectId, at: performance.now() };
+    }, [drag, isCompact, expanded, player.seat]);
+
+    useEffect(() => {
+      const pending = pendingDropOutRef.current;
+      if (!pending || !isCompact || !expanded) return;
+      const decision = decideDropOutCollapse({
+        pending,
+        nowMs: performance.now(),
+        handIds: handOrderIds,
+        dragActive: drag !== null,
+      });
+      if (decision === 'expire') {
+        pendingDropOutRef.current = null;
+      } else if (decision === 'collapse') {
+        pendingDropOutRef.current = null;
+        setExpanded(false);
+      }
+    }, [handOrderIds, drag, isCompact, expanded]);
+
     const isHandDropActive = drag?.activeDropZone === `hand:${player.seat}`;
     const reorderTargetIdx =
       drag?.sourceKind === 'hand' && drag.activeDropZone === `hand:${player.seat}`
         ? drag.handReorderIndex
         : null;
 
+    const isSheetOpen = isCompact && expanded;
+
     return (
-      <div
-        className={`hand-dock ${isHandDropActive ? 'drop-hover' : ''} ${
-          isCompact ? `is-compact is-compact-${compactMode}` : ''
-        } ${isCompactPeek ? 'is-compact-peek' : ''} ${isCompact && expanded ? 'is-expanded' : ''}`}
-        data-drop-zone={`hand:${player.seat}`}
-        onTouchStart={(e) => {
-          if (!isCompact || e.touches.length !== 1) return;
-          const t = e.touches[0];
-          touchStartRef.current = { x: t.clientX, y: t.clientY };
-        }}
-        onTouchEnd={(e) => {
-          if (!isCompact || !touchStartRef.current || e.changedTouches.length !== 1) return;
-          const t = e.changedTouches[0];
-          const dx = t.clientX - touchStartRef.current.x;
-          const dy = t.clientY - touchStartRef.current.y;
-          touchStartRef.current = null;
-          if (Math.abs(dy) > Math.abs(dx) * 1.2) {
-            if (dy < -24 && !expanded) {
-              setExpanded(true);
-            } else if (dy > 28 && expanded) {
-              setExpanded(false);
-            }
-          }
-        }}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          onOpenContextMenu(e, { kind: 'hand', seat: player.seat });
-        }}
-      >
+      <>
+        {isSheetOpen && (
+          <div
+            className={`compact-hand-backdrop ${drag ? 'is-dragging' : ''}`}
+            aria-hidden="true"
+            onClick={closeHandFromTap}
+            onContextMenu={(e) => e.preventDefault()}
+          />
+        )}
         <div
-          className="hand-toolbar"
-          onClick={() => {
-            if (isCompact) setExpanded((v) => !v);
+          className={`hand-dock ${isHandDropActive ? 'drop-hover' : ''} ${
+            isCompact ? `is-compact is-compact-${compactMode}` : ''
+          } ${isCompactPeek ? 'is-compact-peek' : ''} ${isSheetOpen ? 'is-expanded' : ''}`}
+          data-drop-zone={`hand:${player.seat}`}
+          onTouchStart={(e) => {
+            // Swipe-down-to-close only from the sheet chrome (toolbar / grabber / gaps),
+            // never from a card, so dragging a card down never collapses the hand.
+            if (!isSheetOpen || e.touches.length !== 1) return;
+            if (e.target instanceof Element && e.target.closest('.card-tile')) return;
+            const t = e.touches[0];
+            sheetSwipeRef.current = { x: t.clientX, y: t.clientY };
+          }}
+          onTouchEnd={(e) => {
+            const start = sheetSwipeRef.current;
+            sheetSwipeRef.current = null;
+            if (!isSheetOpen || !start || e.changedTouches.length !== 1) return;
+            const t = e.changedTouches[0];
+            if (isSheetSwipeClose(t.clientX - start.x, t.clientY - start.y)) {
+              closeHand();
+            }
+          }}
+          onTouchCancel={() => {
+            sheetSwipeRef.current = null;
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            onOpenContextMenu(e, { kind: 'hand', seat: player.seat });
           }}
         >
-          <strong className="hand-title">Hand ({orderedHand.length})</strong>
-          {castableInHandCount > 0 && (
-            <span className="hand-cast-pill">
-              {castableInHandCount} {isRulesActive ? 'playable' : 'castable'}
-            </span>
-          )}
-          {!isCompact ? (
-            !isRulesActive ? (
-              <>
-                <button onClick={() => { sfx.draw(); onCommand(cmd.draw(player.seat, 1)); }} title="Shortcut: D">
-                  Draw
-                </button>
-                <button onClick={() => onCommand(cmd.shuffle(player.seat))} title="Shortcut: S">
-                  Shuffle
-                </button>
-                <button
-                  onClick={() => {
-                    onCommand(cmd.searchLibrary());
-                    onOpenLibraryModal();
-                  }}
-                >
-                  Search
-                </button>
-                <button
-                  onClick={() => {
-                    const n = parseInt(window.prompt('Look at top N cards:', '3') ?? '', 10);
-                    if (!Number.isNaN(n) && n > 0) {
-                      onCommand(cmd.lookTopLibrary(n));
-                      onOpenLibraryModal();
-                    }
-                  }}
-                >
-                  Look Top
-                </button>
-                <button onClick={() => onCommand(cmd.mulligan(false))}>Mulligan</button>
-                <button onClick={() => onCommand(cmd.revealHand(['Everyone']))}>Reveal</button>
-                <span className="hand-hint-inline">
-                  Drag to reorder, play, or cast upward • Double-click to play/cast • Right-click for actions
-                </span>
-              </>
-            ) : (
-              <span className="hand-hint-inline">
-                {isMyPriority
-                  ? castableInHandCount > 0
-                    ? 'Click any highlighted card to play or cast • Hover to inspect'
-                    : 'No legal plays from hand right now • Pass priority (Space)'
-                  : 'Rules-Enforced Mode • Hover any card to inspect'}
+          {isCompact && <span className="compact-hand-grabber" aria-hidden="true" />}
+          <div
+            className="hand-toolbar"
+            onClickCapture={(e) => {
+              // While the sheet rises, the peek tap's click can land on Draw, Shuffle or Done.
+              if (isSheetOpen && e.detail !== 0 && isWithinExpandGhostGuard(performance.now(), expandedAtRef.current)) {
+                e.stopPropagation();
+              }
+            }}
+            onClick={() => {
+              if (isSheetOpen) closeHandFromTap();
+            }}
+          >
+            <strong className="hand-title">Hand ({orderedHand.length})</strong>
+            {castableInHandCount > 0 && (
+              <span className="hand-cast-pill">
+                {castableInHandCount} {isRulesActive ? 'playable' : 'castable'}
               </span>
-            )
-          ) : (
-            <>
-              {!isRulesActive && expanded && (
-                <div className="compact-hand-manual-btns" onClick={(e) => e.stopPropagation()}>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      sfx.draw();
-                      onCommand(cmd.draw(player.seat, 1));
-                    }}
-                  >
+            )}
+            {!isCompact ? (
+              !isRulesActive ? (
+                <>
+                  <button onClick={() => { sfx.draw(); onCommand(cmd.draw(player.seat, 1)); }} title="Shortcut: D">
                     Draw
                   </button>
-                  <button type="button" onClick={() => onCommand(cmd.shuffle(player.seat))}>
-                    Shuf
+                  <button onClick={() => onCommand(cmd.shuffle(player.seat))} title="Shortcut: S">
+                    Shuffle
                   </button>
                   <button
-                    type="button"
                     onClick={() => {
                       onCommand(cmd.searchLibrary());
                       onOpenLibraryModal();
@@ -443,102 +556,186 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
                   >
                     Search
                   </button>
-                </div>
-              )}
-              <button
-                type="button"
-                className="compact-hand-expand-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setExpanded((v) => !v);
-                }}
-                aria-label={expanded ? 'Collapse hand' : 'Expand hand'}
-              >
-                {expanded ? '▼' : '▲ Expand'}
-              </button>
-            </>
-          )}
-        </div>
+                  <button
+                    onClick={() => {
+                      const n = parseInt(window.prompt('Look at top N cards:', '3') ?? '', 10);
+                      if (!Number.isNaN(n) && n > 0) {
+                        onCommand(cmd.lookTopLibrary(n));
+                        onOpenLibraryModal();
+                      }
+                    }}
+                  >
+                    Look Top
+                  </button>
+                  <button onClick={() => onCommand(cmd.mulligan(false))}>Mulligan</button>
+                  <button onClick={() => onCommand(cmd.revealHand(['Everyone']))}>Reveal</button>
+                  <span className="hand-hint-inline">
+                    Drag to reorder, play, or cast upward • Double-click to play/cast • Right-click for actions
+                  </span>
+                </>
+              ) : (
+                <span className="hand-hint-inline">
+                  {isMyPriority
+                    ? castableInHandCount > 0
+                      ? 'Click any highlighted card to play or cast • Hover to inspect'
+                      : 'No legal plays from hand right now • Pass priority (Space)'
+                    : 'Rules-Enforced Mode • Hover any card to inspect'}
+                </span>
+              )
+            ) : (
+              <>
+                {!isRulesActive && isSheetOpen && (
+                  <div className="compact-hand-manual-btns" onClick={(e) => e.stopPropagation()}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        sfx.draw();
+                        onCommand(cmd.draw(player.seat, 1));
+                      }}
+                    >
+                      Draw
+                    </button>
+                    <button type="button" onClick={() => onCommand(cmd.shuffle(player.seat))}>
+                      Shuf
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onCommand(cmd.searchLibrary());
+                        onOpenLibraryModal();
+                      }}
+                    >
+                      Search
+                    </button>
+                  </div>
+                )}
+                {isSheetOpen ? (
+                  <button
+                    type="button"
+                    className="compact-hand-expand-btn is-done"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      closeHand();
+                    }}
+                    aria-label="Collapse hand"
+                  >
+                    ▼ Done
+                  </button>
+                ) : (
+                  // Purely visual cue: the full-strip hit target below handles the tap.
+                  <span className="compact-hand-expand-btn is-peek-cue" aria-hidden="true">
+                    ▲ Open
+                  </span>
+                )}
+              </>
+            )}
+          </div>
 
-        <div
-          ref={arcRef}
-          className="hand-arc-stage"
-          onClick={() => {
-            if (isCompactPeek) setExpanded(true);
-          }}
-        >
-          {orderedHand.length === 0 ? (
-            <div className="hand-empty-note">
-              {isRulesActive
-                ? 'Hand is empty.'
-                : 'Hand is empty — import a deck or draw from your library.'}
-            </div>
-          ) : (
-            orderedHand.map((obj, idx) => {
-              const card = resolveCard(obj, catalog);
-              const isCastable = castableIds.has(obj.id);
-              const badgeLabel =
-                playableCardLabels?.get(obj.id) ?? (card?.is_land ? 'LAND' : 'CAST');
-              const isDraggingOut = drag?.sourceKind === 'hand' && drag.primaryObjectId === obj.id;
-              const isReorderSlot = reorderTargetIdx === idx;
-              const isDimmed = isRulesActive && isMyPriority && !isCastable;
+          <div
+            ref={arcRef}
+            className={`hand-arc-stage ${scrollable ? 'is-scrollable' : ''}`}
+            role={scrollable ? 'region' : undefined}
+            aria-label={scrollable ? 'Cards in hand, scroll horizontally' : undefined}
+            tabIndex={scrollable ? 0 : undefined}
+          >
+            {orderedHand.length === 0 ? (
+              <div className="hand-empty-note">
+                {isRulesActive
+                  ? 'Hand is empty.'
+                  : 'Hand is empty — import a deck or draw from your library.'}
+              </div>
+            ) : (
+              orderedHand.map((obj, idx) => {
+                const card = resolveCard(obj, catalog);
+                const isCastable = castableIds.has(obj.id);
+                const badgeLabel =
+                  playableCardLabels?.get(obj.id) ?? (card?.is_land ? 'LAND' : 'CAST');
+                const isDraggingOut = drag?.sourceKind === 'hand' && drag.primaryObjectId === obj.id;
+                const isReorderSlot = reorderTargetIdx === idx;
+                const isDimmed = isRulesActive && isMyPriority && !isCastable;
 
-              return (
-                <div
-                  key={obj.id}
-                  ref={(el) => {
-                    if (el) {
-                      slotRefs.current.set(obj.id, el);
-                      const pose = computeArcPose(
-                        idx,
-                        orderedHand.length,
-                        isCompactPeek ? -1 : hoverIdxRef.current,
-                        arcSize.w,
-                        cardW,
-                        isRulesActive && isCastable,
-                        isCompactPeek,
-                      );
-                      springEngine.attach(`hand:${obj.id}`, el, pose, { stiffness: 320, damping: 24 });
-                    } else {
-                      slotRefs.current.delete(obj.id);
-                    }
-                  }}
-                  className={`hand-arc-slot ${isReorderSlot ? 'reorder-target' : ''}`}
-                  style={{ width: cardW, height: cardH }}
-                  onPointerEnter={() => {
-                    if (isCompactPeek || tableStore.getDrag()) return;
-                    hoverIdxRef.current = idx;
-                    sfx.hover();
-                    syncArcSprings(false);
-                  }}
-                  onPointerLeave={() => {
-                    if (hoverIdxRef.current === idx) {
-                      hoverIdxRef.current = -1;
+                return (
+                  <div
+                    key={obj.id}
+                    ref={(el) => {
+                      if (el) {
+                        slotRefs.current.set(obj.id, el);
+                        if (scrollable) {
+                          springEngine.detach(`hand:${obj.id}`);
+                          el.style.transform = '';
+                          el.style.zIndex = '';
+                          return;
+                        }
+                        const pose = computeArcPose(
+                          idx,
+                          orderedHand.length,
+                          isCompactPeek ? -1 : hoverIdxRef.current,
+                          arcSize.w,
+                          cardW,
+                          isRulesActive && isCastable,
+                          isCompactPeek,
+                        );
+                        springEngine.attach(`hand:${obj.id}`, el, pose, { stiffness: 320, damping: 24 });
+                      } else {
+                        slotRefs.current.delete(obj.id);
+                      }
+                    }}
+                    className={`hand-arc-slot ${isReorderSlot ? 'reorder-target' : ''}`}
+                    style={{ width: cardW, height: cardH }}
+                    onPointerEnter={(e) => {
+                      if (isCompactPeek || scrollable || tableStore.getDrag() || !canHoverCard(e)) return;
+                      hoverIdxRef.current = idx;
+                      sfx.hover();
                       syncArcSprings(false);
-                    }
-                  }}
-                >
-                  <CardTile
-                    obj={obj}
-                    card={card}
-                    catalog={catalog}
-                    size="fill"
-                    imageTier="normal"
-                    castableHint={isCastable}
-                    castableLabel={badgeLabel}
-                    playableGlow={isRulesActive && isCastable}
-                    dimmed={isDimmed}
-                    isDraggingOut={isDraggingOut}
-                    enableSpringTap={false}
-                    onPointerDownObj={handleCardPointerDown}
-                    onContextMenuObj={handleCardContextMenu}
-                  />
-                </div>
-              );
-            })
+                    }}
+                    onPointerLeave={() => {
+                      if (hoverIdxRef.current === idx) {
+                        hoverIdxRef.current = -1;
+                        syncArcSprings(false);
+                      }
+                    }}
+                  >
+                    <CardTile
+                      obj={obj}
+                      card={card}
+                      catalog={catalog}
+                      size="fill"
+                      imageTier="normal"
+                      castableHint={isCastable}
+                      castableLabel={badgeLabel}
+                      playableGlow={isRulesActive && isCastable}
+                      dimmed={isDimmed}
+                      isDraggingOut={isDraggingOut}
+                      enableSpringTap={false}
+                      onPointerDownObj={handleCardPointerDown}
+                      onContextMenuObj={handleCardContextMenu}
+                    />
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {isCompactPeek && (
+            <button
+              type="button"
+              className="compact-hand-peek-hit"
+              aria-label={`Open hand (${orderedHand.length} ${orderedHand.length === 1 ? 'card' : 'cards'})`}
+              aria-expanded={false}
+              onPointerDown={handlePeekPointerDown}
+              onPointerMove={handlePeekPointerMove}
+              onPointerUp={handlePeekPointerUp}
+              onPointerCancel={handlePeekPointerCancel}
+              onLostPointerCapture={handlePeekPointerCancel}
+              onClick={() => {
+                // Keyboard / assistive-tech activation (pointer taps already opened on
+                // pointerup, which unmounts this button before any trailing click).
+                openHand();
+              }}
+            />
           )}
         </div>
-      </div>
+      </>
     );
   },
 );

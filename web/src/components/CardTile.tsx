@@ -8,6 +8,12 @@ import {
 } from '../protocol';
 import { springEngine } from '../engine/springs';
 import { tableStore } from '../store/tableStore';
+import { LONG_PRESS_INSPECT_MS } from '../engine/touchGestures';
+
+// A touch can cause a synthetic mouse enter when a panel opens under the tap.
+export function canHoverCard(e: React.PointerEvent): boolean {
+  return e.pointerType !== 'touch' && window.matchMedia('(any-hover: hover)').matches;
+}
 
 export type CardImageTier = 'small' | 'normal' | 'large';
 
@@ -164,7 +170,7 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
     if (isAttachedChild) classes.push('attached-child');
 
     const handlePointerEnter = (e: React.PointerEvent) => {
-      if (e.pointerType === 'touch') return;
+      if (!canHoverCard(e)) return;
       if (tableStore.getDrag()) return;
       if (card) {
         const modalEl = (e.currentTarget as HTMLElement | null)?.closest('.modal-box') as HTMLElement | null;
@@ -205,6 +211,8 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
           window.clearTimeout(longPressTimerRef.current);
         }
         longPressTimerRef.current = window.setTimeout(() => {
+          // Touch capture keeps the pointer over the source tile during a drag.
+          if (tableStore.getDrag()) return;
           tableStore.setHovered({
             card,
             activeFace: activeIdx,
@@ -214,7 +222,7 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
               ? { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom }
               : undefined,
           });
-        }, 420);
+        }, LONG_PRESS_INSPECT_MS);
       }
       rawPointerDown?.(e);
     };

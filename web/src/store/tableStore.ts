@@ -46,13 +46,6 @@ function readInitialLayoutMode(): TableLayoutMode {
   return 'auto';
 }
 
-function readInitialChatDrawerOpen(): boolean {
-  if (typeof window !== 'undefined' && window.innerWidth <= 900) {
-    return false;
-  }
-  return true;
-}
-
 function syncDocumentTheme(theme: AtelierTheme): void {
   if (typeof document !== 'undefined' && document.documentElement) {
     document.documentElement.dataset.theme = theme;
@@ -154,7 +147,7 @@ class TableStore {
   private _carouselOpponentSeat: Seat | null = null;
   private _autoStackIdentical = true;
   private _expandedStacks = new Set<string>();
-  private _chatDrawerOpen = readInitialChatDrawerOpen();
+  private _chatDrawerOpen = true;
   private _stressMode = false;
   private _theme: AtelierTheme = readInitialTheme();
   private _layoutMode: TableLayoutMode = readInitialLayoutMode();

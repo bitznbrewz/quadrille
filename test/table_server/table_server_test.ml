@@ -1643,3 +1643,27 @@ let%expect_test "Import_deck returns Deck_bracket_summary badge payload over Web
   [%expect
     {| import_bracket: cards=100 est=4 (High-Power) min=4 gc=Rhystic Study,Demonic Tutor,Thassa's Oracle,Demonic Consultation combos=1 legacy_ok=true mdfc_cards=100 mdfc_est=1 |}]
 ;;
+
+let%expect_test "static asset Content-Type covers PWA manifest and icons" =
+  List.iter
+    [ "dist/index.html"
+    ; "dist/manifest.webmanifest"
+    ; "dist/icons/icon.svg"
+    ; "dist/icons/apple-touch-icon.png"
+    ; "dist/assets/index-abc123.js"
+    ; "dist/assets/index-abc123.css"
+    ; "dist/unknown.bin"
+    ]
+    ~f:(fun path ->
+      printf "%s -> %s\n" path (Quadrille_table_server.content_type_for_path path));
+  [%expect
+    {|
+    dist/index.html -> text/html; charset=utf-8
+    dist/manifest.webmanifest -> application/manifest+json; charset=utf-8
+    dist/icons/icon.svg -> image/svg+xml
+    dist/icons/apple-touch-icon.png -> image/png
+    dist/assets/index-abc123.js -> application/javascript; charset=utf-8
+    dist/assets/index-abc123.css -> text/css; charset=utf-8
+    dist/unknown.bin -> application/octet-stream
+    |}]
+;;

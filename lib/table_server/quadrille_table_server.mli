@@ -23,6 +23,12 @@ type t
     is permitted. *)
 val check_origin : allowed_origins:string list -> Cohttp.Header.t -> unit Or_error.t
 
+(** [Content-Type] used when serving a static asset, keyed on its file extension
+    (e.g. [manifest.webmanifest] -> [application/manifest+json] so mobile Safari /
+    Chrome accept the PWA manifest). Unknown extensions fall back to
+    [application/octet-stream]. *)
+val content_type_for_path : string -> string
+
 val start
   :  ?host:string (** Default: ["127.0.0.1"] *)
   -> port:int

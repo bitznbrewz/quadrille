@@ -106,7 +106,9 @@ export interface PlayerAreaProps {
   switcherActiveIndex?: number;
   switcherOpen?: boolean;
   switcherAlert?: boolean;
+  switcherTargets?: number;
   switcherPinned?: boolean;
+  onTogglePin?: () => void;
   switcherFallbackAnchors?: string;
   onToggleSwitcher?: () => void;
   hideFocusButton?: boolean;
@@ -149,7 +151,9 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
     switcherActiveIndex = 0,
     switcherOpen = false,
     switcherAlert = false,
+    switcherTargets = 0,
     switcherPinned = false,
+    onTogglePin,
     switcherFallbackAnchors,
     onToggleSwitcher,
     hideFocusButton = false,
@@ -414,11 +418,11 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                 type="button"
                 className={`zone-chip-btn ${!isRulesActive && drag?.activeDropZone === `library:${player.seat}` ? 'drop-hover' : ''}`}
                 data-drop-zone={isRulesActive ? undefined : `library:${player.seat}`}
-                onClick={() => {
-                  if (canAct && !isRulesActive) {
-                    sfx.draw();
-                    onCommand(cmd.draw(player.seat, 1));
-                  }
+                onClick={(e) => {
+                  if (!canAct || isRulesActive) return;
+                  // Compact (phone / foldable): this chip sits right above the hand strip, so a
+                  // stray thumb must never draw. Open the library menu (Draw 1 is its first item).
+                  onOpenContextMenu(e, { kind: 'library', seat: player.seat, isSelf: true });
                 }}
                 onContextMenu={(e) => {
                   e.preventDefault();
@@ -426,7 +430,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                     onOpenContextMenu(e, { kind: 'library', seat: player.seat, isSelf: true });
                   }
                 }}
-                title={`Library (${player.library_count} cards)`}
+                title={`Library (${player.library_count} cards) · tap for Draw / Search`}
               >
                 Lib {player.library_count}
               </button>
@@ -620,7 +624,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
             {showSwitcher && (
               <button
                 type="button"
-                className={`compact-opp-dots-btn ${switcherAlert ? 'has-alert' : ''} ${
+                className={`compact-opp-dots-btn ${switcherAlert || switcherTargets > 0 ? 'has-alert' : ''} ${
                   switcherOpen ? 'is-open' : ''
                 }`}
                 data-arrow-anchor={switcherFallbackAnchors || undefined}
@@ -629,16 +633,25 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                   onToggleSwitcher?.();
                 }}
                 title="Switch opponent"
+                aria-label={
+                  `Switch opponent, ${switcherCount - 1} more` +
+                  (switcherTargets ? `, ${switcherTargets} legal ${switcherTargets === 1 ? 'target' : 'targets'} on other boards` : '')
+                }
+                aria-expanded={switcherOpen}
               >
-                <span className="compact-seat-dots" aria-hidden="true">
-                  {Array.from({ length: switcherCount }, (_, idx) => (
-                    <span
-                      key={idx}
-                      className={`compact-seat-dot ${idx === switcherActiveIndex ? 'is-active' : ''}`}
-                    />
-                  ))}
-                </span>
-                <span className="compact-opp-plus">+{switcherCount - 1}</span>
+                {switcherTargets > 0 ? (
+                  <span aria-hidden="true">⌖ {switcherTargets}</span>
+                ) : (
+                  <span className="compact-seat-dots" aria-hidden="true">
+                    {Array.from({ length: switcherCount }, (_, idx) => (
+                      <span
+                        key={idx}
+                        className={`compact-seat-dot ${idx === switcherActiveIndex ? 'is-active' : ''}`}
+                      />
+                    ))}
+                  </span>
+                )}
+                {!switcherTargets && <span className="compact-opp-plus">+{switcherCount - 1}</span>}
               </button>
             )}
           </div>
@@ -1241,6 +1254,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
             mySeat={mySeat}
             imageTier={isSelf ? 'normal' : 'small'}
             hiddenBasicLandIds={hiddenBasicLandIds}
+            compact={Boolean(compactMode)}
             isRulesActive={isRulesActive}
             playableCardIds={isSelf ? playableCardIds : undefined}
             playableCardLabels={isSelf ? playableCardLabels : undefined}
@@ -1518,6 +1532,19 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
             )}
 
             <div className="compact-overflow-actions">
+              {onTogglePin && (
+                <button
+                  type="button"
+                  aria-pressed={switcherPinned}
+                  title={switcherPinned ? 'Follow the active opponent' : 'Return to this board each turn'}
+                  onClick={() => {
+                    setOverflowPos(null);
+                    onTogglePin();
+                  }}
+                >
+                  {switcherPinned ? 'Unpin and follow turns' : 'Pin this opponent'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {

@@ -1303,10 +1303,20 @@ export const CompactFloatingPriority: React.FC<{
       <div className="compact-float-split">
         <button
           type="button"
-          className={`compact-float-pass-btn ${isMyPriority ? 'pass-cta' : ''}`}
+          className={`compact-float-pass-btn ${isMyPriority ? 'pass-cta' : 'is-idle'}`}
           onClick={() => onCommand(cmd.passPriority())}
+          title={priorityPlayer ? `Priority: ${priorityPlayer.name}` : 'Pass priority'}
         >
-          {isMyPriority ? passLabel : priorityPlayer ? `Prio: ${priorityPlayer.name}` : 'Pass'}
+          {isMyPriority ? (
+            passLabel
+          ) : priorityPlayer ? (
+            <>
+              <span className="compact-float-prio-tag">PRIO</span>
+              <span className="compact-float-prio-name">{priorityPlayer.name}</span>
+            </>
+          ) : (
+            'Pass'
+          )}
         </button>
         <button
           type="button"
