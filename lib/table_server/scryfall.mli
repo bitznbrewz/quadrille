@@ -18,10 +18,13 @@ val create : cache_dir:string -> ?custom_resolver:resolver -> unit -> t
     transform, modal DFC, split, adventure, and flip layouts). *)
 val card_ref_of_scryfall_json : Yojson.Safe.t -> Card_ref.t Or_error.t
 
-(** Resolve a list of card names. Always succeeds: unresolvable names fall back to plain-text
-    [Card_ref.simple] cards with human-readable warnings. *)
+(** Batch requested names and any [fallback_name] alternatives together. The map
+    contains hits under their own lowercase keys, so callers can distinguish an
+    exact match from a fallback. Report missing requested names only if neither
+    name was found. *)
 val resolve_names
-  :  t
+  :  ?fallback_name:(string -> string option)
+  -> t
   -> string list
   -> (Card_ref.t String.Map.t * string list) Deferred.t
 

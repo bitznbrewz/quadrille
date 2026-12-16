@@ -144,14 +144,53 @@ let load_presets ?(repo_root = ".") () : Preset.t list =
   playgroup @ text_decks @ samples
 ;;
 
+(* Sample_decks uses fictional cards with their own rules. These names supply
+   artwork only, and only when the original name didn't resolve. *)
+let sample_art_alias =
+  let aliases =
+    String.Caseless.Map.of_alist_exn
+      [ "Grand Arbiter Valen", "Grand Arbiter Augustin IV"
+      ; "Sun Titan Sentinel", "Sun Titan"
+      ; "Aurelia, Warblade", "Aurelia, the Warleader"
+      ; "Gisela's Vanguard", "Gisela, Blade of Goldnight"
+      ; "Inferno Pursuer", "Inferno Titan"
+      ; "Meren of the Rot", "Meren of Clan Nel Toth"
+      ; "Questing Viper", "Questing Beast"
+      ; "Gray Merchant", "Gray Merchant of Asphodel"
+      ; "Xenagos's Champion", "Xenagos, God of Revels"
+      ; "Ruric's Hydra", "Kalonian Hydra"
+      ; "Ghalta's Herald", "Ghalta, Primal Hunger"
+      ]
+  in
+  fun name -> Map.find aliases (String.strip name)
+;;
+
+let with_art_from (card : Card_ref.t) (source : Card_ref.t) =
+  let faces =
+    match card.faces, source.faces with
+    | face :: rest, art :: _ ->
+      { face with
+        image_uri = art.image_uri
+      ; image_uri_small = art.image_uri_small
+      ; image_uri_large = art.image_uri_large
+      ; art_crop_uri = art.art_crop_uri
+      }
+      :: rest
+    | _ -> card.faces
+  in
+  { card with scryfall_id = source.scryfall_id; faces }
+;;
+
 let merge_scryfall_and_oracle
       ~(oracle : Quadrille_protocol.Card.Oracle_card.t)
-      (resolved : Card_ref.t option)
+      ~(find : string -> Card_ref.t option)
   : Card_ref.t
   =
   let fallback = oracle_card_to_card_ref oracle in
-  match resolved with
-  | None -> fallback
+  match find oracle.name with
+  | None ->
+    Option.bind (sample_art_alias oracle.name) ~f:find
+    |> Option.value_map ~default:fallback ~f:(with_art_from fallback)
   | Some scry ->
     (* Keep Scryfall artwork & richer text when resolved, but fill any empty metadata
        (such as in test fixtures or offline fallbacks) from the Oracle_card record. *)
@@ -210,15 +249,12 @@ let resolve_preset ~scryfall (preset : Preset.t) =
   match preset.kind with
   | `Text_deck text -> Scryfall.resolve_decklist scryfall text
   | `Pod_deck deck ->
-    let unique_names =
-      deck.commander.name :: List.map deck.mainboard ~f:(fun c -> c.name)
-      |> List.dedup_and_sort ~compare:String.compare
+    let names = deck.commander.name :: List.map deck.mainboard ~f:(fun c -> c.name) in
+    let%map resolved_map, warnings =
+      Scryfall.resolve_names ~fallback_name:sample_art_alias scryfall names
     in
-    let%map resolved_map, warnings = Scryfall.resolve_names scryfall unique_names in
-    let lookup (oracle : Quadrille_protocol.Card.Oracle_card.t) =
-      let key = String.lowercase (String.strip oracle.name) in
-      merge_scryfall_and_oracle ~oracle (Map.find resolved_map key)
-    in
+    let find name = Map.find resolved_map (String.lowercase (String.strip name)) in
+    let lookup oracle = merge_scryfall_and_oracle ~oracle ~find in
     let commanders = [ lookup deck.commander ] in
     let mainboard = List.map deck.mainboard ~f:lookup in
     Ok (commanders, mainboard, warnings)

@@ -1139,6 +1139,8 @@ let handle_compile_missing_cards
                           let%map rulings =
                             if need_rules
                                && (not (Dsl.has_builtin card.name))
+                               (* Sample cards can carry another card's ID for artwork. *)
+                               && Option.is_none (Bot_decks.sample_art_alias card.name)
                                && Option.is_none (Card_compiler.try_fast_path_rules card)
                             then
                               Scryfall.fetch_rulings

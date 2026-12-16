@@ -28,9 +28,13 @@ val oracle_card_to_card_ref : Quadrille_protocol.Card.Oracle_card.t -> Card_ref.
     and built-in sample decks. *)
 val load_presets : ?repo_root:string -> unit -> Preset.t list
 
+(** Alternate Scryfall artwork for fictional sample cards. The artwork source's
+    ID must not be used to look up rules for the sample card. *)
+val sample_art_alias : string -> string option
+
 (** Resolve a preset deck into [(commanders, mainboard, warnings)], enriching cards
-    with Scryfall images when available while preserving full [Oracle_card] metadata
-    for offline/fallback play. *)
+    with Scryfall images when available. Exact matches take priority. Art aliases
+    preserve the full [Oracle_card] metadata, as does the offline fallback. *)
 val resolve_preset
   :  scryfall:Scryfall.t
   -> Preset.t

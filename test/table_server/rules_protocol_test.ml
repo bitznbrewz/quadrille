@@ -425,6 +425,8 @@ let%expect_test "Rules_deck.of_preset preserves Pod_deck exactly and attaches Sc
     let cmd_ref =
       Rules_deck.lookup_card_ref ~art_by_name:prepared.card_art prepared.deck.commander
     in
+    (* This resolver returns both Valen and Augustin. The exact hit must win. *)
+    assert (Option.equal String.equal cmd_ref.scryfall_id (Some "scry-grand arbiter valen"));
     printf
       "pod_preset exact=%b has_art=%b cmd=%s\n"
       (Quadrille_rules.Deck.equal sample_deck prepared.deck)
@@ -481,6 +483,150 @@ let%expect_test "Rules_deck.of_preset preserves Pod_deck exactly and attaches Sc
     {|
     pod_preset exact=true has_art=true cmd=Grand Arbiter Valen
     text_preset name=Ghyrson Text cmd=Ghyrson Starn, Kelermorph mainboard=2
+    |}]
+;;
+
+let scryfall_miss name = sprintf "Card not found on Scryfall (using plain text): %s" name
+
+let%expect_test "sample presets use real artwork without borrowing the source card's rules" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let cache_dir = Filename_unix.temp_dir "sample_art" "" in
+    (* The exact names returned by Scryfall for the four samples and their art
+       sources. Keep this independent of the production alias table. *)
+    let real_names =
+      String.Set.of_list
+        [ "Arcane Signet"; "Assassin's Trophy"; "Aurelia, the Warleader"; "Beast Within"
+        ; "Boros Swiftblade"; "Charging Monstrosaur"; "Cloudblazer"; "Counterspell"
+        ; "Damnation"; "Divination"; "Forest"; "Ghalta, Primal Hunger"
+        ; "Gisela, Blade of Goldnight"; "Grand Arbiter Augustin IV"; "Grave Titan"
+        ; "Gray Merchant of Asphodel"; "Gruul Signet"; "Gruul Spellbreaker"
+        ; "Hallowed Fountain"; "Harmonize"; "Heroic Charge"; "Inferno Titan"; "Island"
+        ; "Kalonian Hydra"; "Lightning Helix"; "Meren of Clan Nel Toth"; "Mind Stone"
+        ; "Mountain"; "Overgrown Tomb"; "Overrun"; "Path to Exile"; "Plains"
+        ; "Questing Beast"; "Ravenous Chupacabra"; "Revitalize"; "Sacred Foundry"
+        ; "Serra Angel"; "Sign in Blood"; "Skyknight Vanguard"; "Sol Ring"
+        ; "Sphinx of Foresight"; "Stomping Ground"; "Sun Titan"; "Supreme Verdict"
+        ; "Swamp"; "Swords to Plowshares"; "Xenagos, God of Revels"
+        ]
+    in
+    let batches = ref 0 in
+    let requested = ref String.Set.empty in
+    let custom_resolver names =
+      incr batches;
+      requested := String.Set.of_list names;
+      let hits, misses = List.partition_tf names ~f:(Set.mem real_names) in
+      let cards =
+        List.map hits ~f:(fun name ->
+          (* Distinct image values and deliberately conflicting metadata. *)
+          ( name
+          , Card_ref.simple
+              ~scryfall_id:name
+              ~image_uri:("normal/" ^ name)
+              ~image_uri_small:("small/" ^ name)
+              ~image_uri_large:("large/" ^ name)
+              ~art_crop_uri:("crop/" ^ name)
+              ~type_line:"Legendary Creature — Advisor"
+              ~mana_cost:"{9}"
+              ~oracle_text:"Spells your opponents cast cost {1} more to cast."
+              ~power:"9"
+              ~toughness:"9"
+              ~cmc:9
+              ~is_land:true
+              ~is_permanent:false
+              name ))
+        |> String.Map.of_alist_exn
+      in
+      return (cards, List.map misses ~f:scryfall_miss)
+    in
+    let scryfall = Scryfall.create ~cache_dir ~custom_resolver () in
+    let presets = Bot_decks.load_presets ~repo_root:cache_dir () in
+    let seen = String.Hash_set.create () in
+    let%map () =
+      Deferred.List.iter ~how:`Sequential presets ~f:(fun preset ->
+        let deck =
+          match preset.kind with
+          | `Pod_deck deck -> deck
+          | `Text_deck _ -> failwith "expected built-in samples only"
+        in
+        let%bind commanders, mainboard, warnings =
+          Bot_decks.resolve_preset ~scryfall preset >>| Or_error.ok_exn
+        in
+        assert (List.is_empty warnings);
+        let%map prepared = Rules_deck.of_preset ~scryfall preset >>| Result.ok_or_failwith in
+        assert (Quadrille_rules.Deck.equal deck prepared.deck);
+        List.iter2_exn
+          (deck.commander :: deck.mainboard)
+          (commanders @ mainboard)
+          ~f:(fun oracle manual ->
+            let rules = Rules_deck.lookup_card_ref ~art_by_name:prepared.card_art oracle in
+            assert (Set.mem !requested oracle.name);
+            assert (Card_ref.equal manual rules);
+            let source = Option.value_exn manual.scryfall_id in
+            assert (List.length manual.faces = 1);
+            let face = List.hd_exn manual.faces in
+            assert (String.equal (Option.value_exn face.image_uri) ("normal/" ^ source));
+            assert (String.equal (Option.value_exn face.image_uri_small) ("small/" ^ source));
+            assert (String.equal (Option.value_exn face.image_uri_large) ("large/" ^ source));
+            assert (String.equal (Option.value_exn face.art_crop_uri) ("crop/" ^ source));
+            if Set.mem real_names oracle.name
+            then assert (String.equal source oracle.name)
+            else (
+              let plain_face =
+                { face with
+                  image_uri = None
+                ; image_uri_small = None
+                ; image_uri_large = None
+                ; art_crop_uri = None
+                }
+              in
+              let plain = { manual with scryfall_id = None; faces = [ plain_face ] } in
+              assert (Card_ref.equal plain (Bot_decks.oracle_card_to_card_ref oracle));
+              match Hash_set.strict_add seen oracle.name with
+              | Duplicate -> ()
+              | Ok -> printf "%s -> %s\n" oracle.name source)))
+    in
+    printf "%d decks, %d batches across both modes\n" (List.length presets) !batches);
+  [%expect
+    {|
+    Grand Arbiter Valen -> Grand Arbiter Augustin IV
+    Sun Titan Sentinel -> Sun Titan
+    Aurelia, Warblade -> Aurelia, the Warleader
+    Gisela's Vanguard -> Gisela, Blade of Goldnight
+    Inferno Pursuer -> Inferno Titan
+    Meren of the Rot -> Meren of Clan Nel Toth
+    Questing Viper -> Questing Beast
+    Gray Merchant -> Gray Merchant of Asphodel
+    Xenagos's Champion -> Xenagos, God of Revels
+    Ruric's Hydra -> Kalonian Hydra
+    Ghalta's Herald -> Ghalta, Primal Hunger
+    4 decks, 8 batches across both modes
+    |}]
+;;
+
+let%expect_test "misses report only the original name and preserve other resolver warnings" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let cache_dir = Filename_unix.temp_dir "sample_art_offline" "" in
+    let custom_resolver names =
+      return (String.Map.empty, "offline" :: List.map names ~f:scryfall_miss)
+    in
+    let scryfall = Scryfall.create ~cache_dir ~custom_resolver () in
+    let preset = List.hd_exn (Bot_decks.load_presets ~repo_root:cache_dir ()) in
+    let deck = { Quadrille_rules.Sample_decks.azorius_control with mainboard = [] } in
+    let%map commanders, _, warnings =
+      Bot_decks.resolve_preset ~scryfall { preset with kind = `Pod_deck deck }
+      >>| Or_error.ok_exn
+    in
+    assert (
+      Card_ref.equal
+        (List.hd_exn commanders)
+        (Bot_decks.oracle_card_to_card_ref deck.commander));
+    List.iter warnings ~f:print_endline);
+  [%expect
+    {|
+    offline
+    Card not found on Scryfall (using plain text): Grand Arbiter Valen
     |}]
 ;;
 
