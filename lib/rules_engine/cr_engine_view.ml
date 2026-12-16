@@ -185,18 +185,28 @@ let invariant (t : t) : unit =
           assert (not (Ids.Card_instance_id.equal id target_id));
           assert (List.mem t.battlefield target_id ~equal:Ids.Card_instance_id.equal)
         | None -> ());
+      Option.iter t.opening ~f:(fun op ->
+        assert (Option.is_none t.pending_continuation);
+        assert (not t.pending_first_turn);
+        assert (Option.is_some t.pending_prompt);
+        assert (
+          [%equal: (Seat.t * Action.Prompt_kind.t) option]
+            t.pending_prompt
+            (first_opening_prompt t op));
+        List.iter t.seats ~f:(fun seat ->
+          let idx = Seat.to_int seat in
+          match op.stage.(idx) with
+          | Kept -> ()
+          | Decide -> assert (player t seat).alive
+          | Bottom { hand; count } ->
+            assert (player t seat).alive;
+            assert (count > 0 && count <= List.length hand);
+            assert (count = Opening.bottom_count ~free_first:op.free_first op.mulls.(idx));
+            assert (List.equal Ids.Card_instance_id.equal hand (player t seat).hand)));
       (match t.pending_continuation with
        | Some (Choose_trigger_target { stack_id; _ }) ->
          assert (
            List.exists t.stack ~f:(fun s -> Ids.Stack_item_id.equal s.stack_id stack_id))
-       | Some (Opening_keep_or_mull { seat }) ->
-         assert (Option.is_some t.opening);
-         assert (List.mem t.seats seat ~equal:Seat.equal)
-       | Some (Opening_bottom { seat; hand; count }) ->
-         assert (Option.is_some t.opening);
-         assert (List.mem t.seats seat ~equal:Seat.equal);
-         assert (count > 0 && count <= List.length hand);
-         assert (List.equal Ids.Card_instance_id.equal hand (player t seat).hand)
        | Some
            ( Trigger_payment_prompt _
            | Choose_x_spell_cast _
@@ -625,6 +635,7 @@ let create
               })
         in
         let first_seat = List.hd_exn seats in
+        let opening_decisions = if opening_mulligans then seat_count else 0 in
         let t =
           { game_id
           ; max_turns
@@ -662,13 +673,13 @@ let create
               (if opening_mulligans
                then
                  Some
-                   { Opening.queue = seats
-                   ; to_mull = []
+                   { Opening.stage =
+                       Array.map players ~f:(fun p -> if p.alive then Opening.Decide else Kept)
                    ; mulls = Array.create ~len:4 0
-                   ; kept = Array.create ~len:4 false
                    ; free_first = List.length seats >= 3
                    }
                else None)
+          ; pending_first_turn = false
           ; pending_target_choices = []
           ; attack_rejects_on_prompt = 0
           ; combat = empty_combat ()
@@ -686,9 +697,9 @@ let create
           ; raw_priority_checks = 0
           ; auto_passes_compressed = 0
           ; prompt_reported = false
-          ; decisions_requested = 0
+          ; decisions_requested = opening_decisions
           ; tier_1_decisions = 0
-          ; tier_2_decisions = 0
+          ; tier_2_decisions = opening_decisions
           ; talk_windows_opened = 0
           ; utterances_spoken = 0
           ; illegal_actions_rejected = 0
@@ -699,23 +710,11 @@ let create
         let deck_names = List.map seats ~f:(fun s -> s, (player t s).deck_name) in
         ignore
           (emit t (Game_started { game_id; seed; decks = deck_names }) : Ids.Event_seq.t);
-        (* Draw opening 7 cards for each seated player (without firing in-game draw
-           triggers!) *)
-        List.iter seats ~f:(fun s ->
-          let p = player t s in
-          let opening, rest = split_n p.library 7 in
-          p.library <- rest;
-          List.iter opening ~f:(fun id ->
-            let o = obj_exn t id in
-            o.zone <- Hand;
-            o.visibility <- Only [ s ];
-            p.hand <- id :: p.hand;
-            ignore
-              (emit t (Card_drawn { seat = s; card_name_private = o.oracle.name })
-               : Ids.Event_seq.t)));
-        if not opening_mulligans
-        then
-          ignore (emit t (Turn_started { turn = 1; active = first_seat }) : Ids.Event_seq.t);
+        List.iter seats ~f:(draw_opening_hand t);
+        (match t.opening with
+         | Some op -> refresh_opening_prompt t op
+         | None ->
+           ignore (emit t (Turn_started { turn = 1; active = first_seat }) : Ids.Event_seq.t));
         Ok t)
 ;;
 
@@ -848,41 +847,37 @@ module Inspect = struct
   let pending_prompt t = t.pending_prompt
 
   let opening_prompt t seat : Opening_prompt.t option =
-    match t.opening, t.pending_prompt, t.pending_continuation with
-    | Some op, Some (prompt_seat, _), Some (Opening_keep_or_mull { seat = cont_seat })
-      when Seat.equal prompt_seat seat && Seat.equal cont_seat seat ->
-      let m = op.mulls.(Seat.to_int seat) in
-      let hand = (player t seat).hand in
-      let hand_len = List.length hand in
-      let bottom_if_keep =
-        Int.min hand_len (Opening.bottom_count ~free_first:op.free_first m)
-      in
-      let can_mulligan = Opening.can_mulligan ~free_first:op.free_first ~hand_len m in
-      let next_mulligan_free = op.free_first && m = 0 && can_mulligan in
-      Some
-        (Opening_prompt.Keep_or_mull
-           { mulligans_taken = m
-           ; next_mulligan_free
-           ; bottom_if_keep
-           ; can_mulligan
-           ; hand_card_ids = hand
-           })
-    | Some op, Some (prompt_seat, _), Some (Opening_bottom { seat = cont_seat; hand; count })
-      when Seat.equal prompt_seat seat && Seat.equal cont_seat seat ->
-      let m = op.mulls.(Seat.to_int seat) in
-      Some
-        (Opening_prompt.Bottom
-           { mulligans_taken = m; bottom_count = count; hand_card_ids = hand })
-    | _ -> None
+    Option.bind t.opening ~f:(fun op ->
+      let idx = Seat.to_int seat in
+      let mulligans_taken = op.mulls.(idx) in
+      match op.stage.(idx) with
+      | Kept -> None
+      | Bottom { hand; count } ->
+        Some (Opening_prompt.Bottom { mulligans_taken; bottom_count = count; hand_card_ids = hand })
+      | Decide ->
+        let hand_card_ids = (player t seat).hand in
+        let hand_len = List.length hand_card_ids in
+        let bottom_if_keep =
+          Int.min hand_len (Opening.bottom_count ~free_first:op.free_first mulligans_taken)
+        in
+        let can_mulligan =
+          Opening.can_mulligan ~free_first:op.free_first ~hand_len mulligans_taken
+        in
+        Some
+          (Opening_prompt.Keep_or_mull
+             { mulligans_taken
+             ; next_mulligan_free = op.free_first && mulligans_taken = 0 && can_mulligan
+             ; bottom_if_keep
+             ; can_mulligan
+             ; hand_card_ids
+             }))
   ;;
 
   let mulligan_status t =
     match t.opening with
     | None -> []
     | Some op ->
-      List.map t.seats ~f:(fun s ->
-        let idx = Seat.to_int s in
-        s, op.mulls.(idx), op.kept.(idx))
+      List.map t.seats ~f:(fun s -> s, op.mulls.(Seat.to_int s), Opening.is_kept op s)
   ;;
   let evaluated_battlefield t = evaluate_battlefield t
   let evaluated_object t id = Map.find (evaluate_battlefield t) id
@@ -913,6 +908,7 @@ module Inspect = struct
     t.pending_continuation <- None;
     t.pending_internal_choices <- [];
     t.pending_talk <- None;
+    t.pending_first_turn <- false;
     t.opening <- None
   ;;
 

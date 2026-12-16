@@ -3405,6 +3405,157 @@ let%expect_test "M-NEW-5: shock/bolt ETB, Delve/Retrace/Soulbond/targeted Storm,
     |}]
 ;;
 
+let%test_unit "Opening decisions can finish out of order without changing another seat's \
+               hand"
+  =
+  let engine =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 9200)
+      ~seed:1337
+      ~enable_talk:false
+      ~opening_mulligans:true
+      ~decks:Sample_decks.default_pod
+      ()
+    |> Result.ok_or_failwith
+  in
+  Cr_engine.set_check_invariants engine true;
+  let module I = Cr_engine.Inspect in
+  let prompt = I.opening_prompt engine in
+  let hand seat =
+    let view = Cr_engine.project_for_seat engine seat in
+    assert (List.is_empty view.privately_revealed_to_me);
+    List.map view.my_hand ~f:(fun card -> card.instance_id)
+  in
+  let turn_starts () =
+    List.count (Cr_engine.events engine) ~f:(fun ev ->
+      match ev.payload with
+      | Turn_started _ -> true
+      | _ -> false)
+  in
+  let check_waiting () =
+    I.check_hidden_info_invariant engine;
+    assert (turn_starts () = 0);
+    match I.pending_prompt engine, Cr_engine.advance engine with
+    | Some (Seat_0, a), Needs_decision { seat = Seat_0; prompt = b; _ } ->
+      assert (Action.Prompt_kind.equal a b)
+    | _ -> failwith "Seat 0 should remain the first undecided seat"
+  in
+  let choose seat indices =
+    Cr_engine.apply_action engine seat (Choose_option_indices indices)
+    |> Result.ok_or_failwith
+  in
+  List.iter Seat.all ~f:(fun seat ->
+    match prompt seat with
+    | Some (Keep_or_mull { hand_card_ids; mulligans_taken = 0; _ }) ->
+      assert (List.equal Ids.Card_instance_id.equal hand_card_ids (hand seat))
+    | _ -> failwith "Each seat must see its own opening hand immediately");
+  let original = prompt Seat_0 in
+  check_waiting ();
+  for m = 1 to 2 do
+    let before = hand Seat_2 in
+    let events_before = List.length (Cr_engine.events engine) in
+    choose Seat_2 [ 1 ];
+    let after = hand Seat_2 in
+    assert (
+      List.length after = 7 && not (List.equal Ids.Card_instance_id.equal before after));
+    (match List.drop (Cr_engine.events engine) events_before with
+     | { payload = Mulligan_taken { seat = Seat_2; mulligans_taken; free }; _ } :: draws
+       ->
+       assert (mulligans_taken = m && Bool.equal free (m = 1));
+       assert (List.length draws = 7);
+       List.iter draws ~f:(fun ev ->
+         match ev.payload with
+         | Card_drawn { seat = Seat_2; _ } -> ()
+         | _ -> assert false)
+     | _ -> failwith "Expected a mulligan and seven immediate draws");
+    check_waiting ()
+  done;
+  choose Seat_2 [ 0 ];
+  let bottom = prompt Seat_2 in
+  let chosen =
+    match bottom with
+    | Some (Bottom { bottom_count = 1; mulligans_taken = 2; hand_card_ids }) ->
+      List.nth_exn hand_card_ids 5
+    | _ -> failwith "Seat 2 must choose a card to bottom"
+  in
+  choose Seat_3 [ 0 ];
+  choose Seat_1 [ 1 ];
+  assert (Option.equal I.Opening_prompt.equal bottom (prompt Seat_2));
+  List.iter
+    [ Seat.Seat_2, [ -1 ]; Seat_2, [ 7 ]; Seat_2, []; Seat_3, [ 1 ] ]
+    ~f:(fun (seat, indices) ->
+      assert (
+        Result.is_error
+          (Cr_engine.apply_action engine seat (Choose_option_indices indices))));
+  assert (Option.equal I.Opening_prompt.equal bottom (prompt Seat_2));
+  check_waiting ();
+  choose Seat_2 [ 5 ];
+  let last = List.last_exn (I.library engine Seat_2) in
+  assert (Ids.Card_instance_id.equal chosen last.id);
+  assert (Card.Visibility.equal last.visibility Hidden_from_all);
+  assert (List.length (hand Seat_2) = 6);
+  choose Seat_1 [ 0 ];
+  assert (
+    List.for_all [ Seat.Seat_1; Seat_2; Seat_3 ] ~f:(fun s -> Option.is_none (prompt s)));
+  assert (Option.equal I.Opening_prompt.equal original (prompt Seat_0));
+  assert (
+    [%equal: (Seat.t * int * bool) list]
+      (I.mulligan_status engine)
+      [ Seat_0, 0, false; Seat_1, 1, true; Seat_2, 2, true; Seat_3, 0, true ]);
+  check_waiting ();
+  choose Seat_0 [ 0 ];
+  assert (Option.is_none (I.pending_prompt engine));
+  assert (List.is_empty (I.mulligan_status engine));
+  assert (turn_starts () = 0);
+  assert ((Cr_engine.stats engine).decisions_requested = 8);
+  (match Cr_engine.advance engine with
+   | Needs_decision { seat = Seat_0; prompt = Priority _; _ } -> ()
+   | _ -> failwith "Expected normal priority for Seat 0");
+  assert (I.turn engine = 1 && turn_starts () = 1);
+  assert (
+    Result.is_error
+      (Cr_engine.apply_action engine Seat_1 (Pass { standing_yield = None })));
+  I.check_hidden_info_invariant engine
+;;
+
+let%test_unit "Only remaining seats can have opening choices at a sparse table" =
+  let decks =
+    List.filter Sample_decks.default_pod ~f:(fun (seat, _) ->
+      not (Seat.equal seat Seat_1))
+  in
+  let engine =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 9204)
+      ~seed:1234
+      ~enable_talk:false
+      ~opening_mulligans:true
+      ~decks
+      ()
+    |> Result.ok_or_failwith
+  in
+  Cr_engine.set_check_invariants engine true;
+  let module I = Cr_engine.Inspect in
+  let choose seat index =
+    Cr_engine.apply_action engine seat (Choose_option_indices [ index ])
+  in
+  assert (Option.is_none (I.opening_prompt engine Seat_1));
+  assert (Result.is_error (choose Seat_1 0));
+  List.iter [ 1; 1; 0 ] ~f:(fun i -> choose Seat_3 i |> Result.ok_or_failwith);
+  (match I.opening_prompt engine Seat_3 with
+   | Some (Bottom { bottom_count = 1; _ }) -> ()
+   | _ -> failwith "Expected a pending bottom choice");
+  I.set_life engine Seat_3 0;
+  I.run_sbas_and_flush_triggers engine;
+  assert (Option.is_none (I.opening_prompt engine Seat_3));
+  choose Seat_0 0 |> Result.ok_or_failwith;
+  (match I.pending_prompt engine with
+   | Some (Seat_2, Choose_options _) -> ()
+   | _ -> failwith "Expected the first remaining undecided seat");
+  choose Seat_2 0 |> Result.ok_or_failwith;
+  assert (List.is_empty (I.mulligan_status engine));
+  I.check_hidden_info_invariant engine
+;;
+
 let%expect_test "Commander London Mulligan (CR 103.4-103.5c): 4-seat free first + tap-order bottoming, 2-seat strict London, invalid/duplicate rejection, and legacy default" =
   let has_turn_started eng =
     List.exists (Cr_engine.events eng) ~f:(fun ev ->
@@ -3425,7 +3576,7 @@ let%expect_test "Commander London Mulligan (CR 103.4-103.5c): 4-seat free first 
         (Sexp.to_string (Engine_intf.Step_result.sexp_of_t other))
         ()
   in
-  (* 1. 4-seat Commander game: free first mulligan, simultaneous round, mulligan #2 -> bottom 1,
+  (* 1. 4-seat Commander game: free first mulligan, independent decisions, mulligan #2 -> bottom 1,
         mulligan #3 -> bottom 2 in exact tap order, Turn_started only after all 4 seats keep *)
   let eng4 =
     Cr_engine.create
@@ -3440,7 +3591,7 @@ let%expect_test "Commander London Mulligan (CR 103.4-103.5c): 4-seat free first 
   in
   Cr_engine.set_check_invariants eng4 true;
   let pre_turn_started = has_turn_started eng4 in
-  (* Round 1: Seat_0 mulligans (free), Seat_1 keeps (7), Seat_2 mulligans (free), Seat_3 keeps (7) *)
+  (* Both Seat_0 and Seat_2 take a free mulligan while the others keep. *)
   let (_, _, opts_s0_r1), info_s0_r1 = expect_opening_prompt eng4 Seat_0 in
   let r1_s0_free =
     match info_s0_r1 with
@@ -3449,15 +3600,11 @@ let%expect_test "Commander London Mulligan (CR 103.4-103.5c): 4-seat free first 
     | _ -> false
   in
   Cr_engine.apply_action eng4 Seat_0 (Choose_option_indices [ 1 ]) |> Result.ok_or_failwith;
-  let _, _ = expect_opening_prompt eng4 Seat_1 in
   Cr_engine.apply_action eng4 Seat_1 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
-  let _, _ = expect_opening_prompt eng4 Seat_2 in
   Cr_engine.apply_action eng4 Seat_2 (Choose_option_indices [ 1 ]) |> Result.ok_or_failwith;
-  let _, _ = expect_opening_prompt eng4 Seat_3 in
   Cr_engine.apply_action eng4 Seat_3 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
   let mid_turn_started = has_turn_started eng4 in
-  (* Round 2 (CR 103.5 simultaneous redraw in turn order: Seat_0 then Seat_2):
-     Seat_0 takes mulligan #2 (non-free), Seat_2 keeps free mulligan (7 cards, 0 bottomed) *)
+  (* Seat_0 takes mulligan #2 and Seat_2 keeps the free redraw. *)
   let _, info_s0_r2 = expect_opening_prompt eng4 Seat_0 in
   let r2_s0_meta_ok =
     match info_s0_r2 with
@@ -3466,15 +3613,15 @@ let%expect_test "Commander London Mulligan (CR 103.4-103.5c): 4-seat free first 
     | _ -> false
   in
   Cr_engine.apply_action eng4 Seat_0 (Choose_option_indices [ 1 ]) |> Result.ok_or_failwith;
-  let _, info_s2_r2 = expect_opening_prompt eng4 Seat_2 in
+  let info_s2_r2 = Cr_engine.Inspect.opening_prompt eng4 Seat_2 |> Option.value_exn in
   let r2_s2_free_keep_ok =
     match info_s2_r2 with
     | Keep_or_mull { mulligans_taken = 1; next_mulligan_free = false; bottom_if_keep = 0; can_mulligan = true; _ } -> true
     | _ -> false
   in
   Cr_engine.apply_action eng4 Seat_2 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
-  (* Round 3: Seat_0 takes mulligan #3 (so bottom_if_keep becomes 2 on round 4),
-     testing multi-card tap-order preservation + invalid/duplicate bottom rejection *)
+  (* Seat_0 takes mulligan #3, testing multi-card tap-order preservation
+     and invalid/duplicate bottom rejection. *)
   let _, info_s0_r3 = expect_opening_prompt eng4 Seat_0 in
   let r3_s0_bottom_1 =
     match info_s0_r3 with
@@ -3524,7 +3671,7 @@ let%expect_test "Commander London Mulligan (CR 103.4-103.5c): 4-seat free first 
       && Card.Visibility.equal b.visibility Hidden_from_all
     | _ -> false
   in
-  (* Advance into Turn 1: Turn_started fires now, mulligan_status clears to [] *)
+  (* With all seats kept, advance into Turn 1. *)
   (match Cr_engine.advance eng4 with
    | Needs_decision { prompt = Priority _; _ } -> ()
    | other ->
@@ -3568,7 +3715,6 @@ let%expect_test "Commander London Mulligan (CR 103.4-103.5c): 4-seat free first 
     | _ -> false
   in
   Cr_engine.apply_action eng2 Seat_0 (Choose_option_indices [ 1 ]) |> Result.ok_or_failwith;
-  let _, _ = expect_opening_prompt eng2 Seat_1 in
   Cr_engine.apply_action eng2 Seat_1 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
   let _, p2_s0_r2 = expect_opening_prompt eng2 Seat_0 in
   let strict_m1_bottoms_1 =

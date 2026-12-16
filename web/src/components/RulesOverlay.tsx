@@ -1381,7 +1381,6 @@ interface OpeningHandSheetProps {
   view: TableView;
   mySeat: Seat | null;
   catalog: ReadonlyMap<number, CardRef>;
-  promptInstanceKey: number;
   onSubmit: (indices: number[]) => void;
 }
 
@@ -1396,7 +1395,6 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
   view,
   mySeat,
   catalog,
-  promptInstanceKey,
   onSubmit,
 }) => {
   const isBottomStage = stage[0] === 'Bottom';
@@ -1405,10 +1403,11 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
   // an inspect zoom) is never also treated as a select / toggle on release.
   const cardPressRef = useRef<CardPress | null>(null);
 
+  // Other seats can redraw or keep while this player is choosing a bottom order.
   useEffect(() => {
     setBottomOrder([]);
     tableStore.setHovered(null);
-  }, [promptInstanceKey, stage[0], mulligansTaken, handCardIds.join(',')]);
+  }, [stage[0], mulligansTaken, handCardIds.join(',')]);
 
   const selfPlayer = useMemo(
     () => (mySeat !== null ? view.players.find((p) => p.seat === mySeat) ?? null : null),
@@ -1477,20 +1476,20 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
         e.stopPropagation();
         return;
       }
-      if (!isBottomStage) {
-        if (e.key === 'k' || e.key === 'K') {
-          e.preventDefault();
-          e.stopPropagation();
-          onSubmit([0]);
-        } else if ((e.key === 'm' || e.key === 'M') && canMulligan) {
-          e.preventDefault();
-          e.stopPropagation();
-          onSubmit([1]);
-        }
-      } else if (e.key === 'Enter' && bottomOrder.length === bottomCount) {
+      const submitOnce = (indices: number[]) => {
         e.preventDefault();
         e.stopPropagation();
-        onSubmit(bottomOrder);
+        // A redraw is immediate. Holding M must not mulligan the next hand too.
+        if (!e.repeat) onSubmit(indices);
+      };
+      if (!isBottomStage) {
+        if (e.key === 'k' || e.key === 'K') {
+          submitOnce([0]);
+        } else if ((e.key === 'm' || e.key === 'M') && canMulligan) {
+          submitOnce([1]);
+        }
+      } else if (e.key === 'Enter' && bottomOrder.length === bottomCount) {
+        submitOnce(bottomOrder);
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
@@ -1747,7 +1746,6 @@ export const RulesPromptOverlay: React.FC<RulesPromptOverlayProps> = ({
         view={view}
         mySeat={mySeat}
         catalog={catalog}
-        promptInstanceKey={viewVersion}
         onSubmit={(indices) => onRulesAction(['Choose_option_indices', { indices }])}
       />
     );

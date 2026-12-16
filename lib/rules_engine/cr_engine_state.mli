@@ -180,22 +180,23 @@ type choice_continuation =
       { obj_id : Ids.Card_instance_id.t
       ; splits : (int * int) list
       }
-  | Opening_keep_or_mull of { seat : Seat.t }
-  | Opening_bottom of
-      { seat : Seat.t
-      ; hand : Ids.Card_instance_id.t list
-      ; count : int
-      }
 
 module Opening : sig
+  type seat_stage =
+    | Decide
+    | Bottom of
+        { hand : Ids.Card_instance_id.t list
+        ; count : int
+        }
+    | Kept
+
   type t =
-    { mutable queue : Seat.t list
-    ; mutable to_mull : Seat.t list
+    { stage : seat_stage Array.t
     ; mulls : int Array.t
-    ; kept : bool Array.t
     ; free_first : bool
     }
 
+  val is_kept : t -> Seat.t -> bool
   val bottom_count : free_first:bool -> int -> int
   val can_mulligan : free_first:bool -> hand_len:int -> int -> bool
 end
@@ -329,6 +330,7 @@ type t =
   ; mutable pending_internal_choices : internal_action list
   ; mutable pending_continuation : choice_continuation option
   ; mutable opening : Opening.t option
+  ; mutable pending_first_turn : bool
   ; mutable pending_target_choices :
       (Ids.Stack_item_id.t * Seat.t * string * Action.Target.t list) list
   ; mutable attack_rejects_on_prompt : int
@@ -360,6 +362,9 @@ type t =
 
 val split_n : 'a list -> int -> 'a list * 'a list
 val shuffle_ids : Splittable_random.t -> 'a list -> 'a list
+val draw_opening_hand : t -> Seat.t -> unit
+val first_opening_prompt : t -> Opening.t -> (Seat.t * Action.Prompt_kind.t) option
+val refresh_opening_prompt : t -> Opening.t -> unit
 val empty_combat : unit -> combat_state
 val player : t -> Seat.t -> player_state
 val game_id : t -> Ids.Game_id.t

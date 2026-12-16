@@ -901,7 +901,7 @@ let%expect_test "Replay_journal: multi-turn DST record-and-replay with runtime-c
     |}]
 ;;
 
-let%expect_test "Replay_journal: opening_mulligans=true DST record-and-replay round-trip + legacy omitted opening_mulligans default" =
+let%expect_test "Replay_journal: interleaved opening mulligans round-trip and legacy omitted opening_mulligans default" =
   let game_id = Ids.Game_id.of_int 9301 in
   let seed = 424242 in
   let max_turns = 4 in
@@ -928,6 +928,21 @@ let%expect_test "Replay_journal: opening_mulligans=true DST record-and-replay ro
       ~decks
       ()
   in
+  (* Replay calls [advance] before every action. Live players can answer their
+     own prompts back-to-back while [advance] still points at Seat_0. *)
+  let record seat action =
+    Cr_engine.apply_action eng seat action |> Result.ok_or_failwith;
+    Replay_journal.Recorder.record_action rec_ ~seat ~action ~expected_ok:true
+  in
+  List.iter
+    [ Seat.Seat_2, [ 1 ]
+    ; Seat_1, [ 1 ]
+    ; Seat_2, [ 1 ]
+    ; Seat_2, [ 0 ]
+    ; Seat_1, [ 0 ]
+    ; Seat_2, [ 4 ]
+    ]
+    ~f:(fun (seat, indices) -> record seat (Choose_option_indices indices));
   let forced_mull_count = ref 0 in
   let rec loop () =
     match Cr_engine.advance eng with
@@ -983,8 +998,7 @@ let%expect_test "Replay_journal: opening_mulligans=true DST record-and-replay ro
            | Choose_options { min_choices; options; _ } ->
              Action.Choose_option_indices (List.init (Int.min min_choices (List.length options)) ~f:Fn.id))
       in
-      Cr_engine.apply_action eng seat action |> Result.ok_or_failwith;
-      Replay_journal.Recorder.record_action rec_ ~seat ~action ~expected_ok:true;
+      record seat action;
       loop ()
   in
   let outcome = loop () in

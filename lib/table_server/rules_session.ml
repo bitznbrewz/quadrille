@@ -558,9 +558,8 @@ let outcome_to_phase t (outcome : P_event.Game_outcome.t) : Protocol.Rules_game_
       { winner = None; reason = sprintf "Draw (turn limit %d reached)" max_turns }
 ;;
 
-let apply_bot_fallback t (bot : bot_seat_state) prompt =
+let apply_bot_fallback t (bot : bot_seat_state) action =
   let seat = bot.proto_seat in
-  let action = Cr_engine.fallback_action t.engine prompt in
   let result = Cr_engine.apply_action t.engine seat action in
   record_step
     ~version:t.version
@@ -577,6 +576,52 @@ let apply_bot_fallback t (bot : bot_seat_state) prompt =
     bot.status <- "Paused: " ^ reason;
     t.on_persist_event (Persist_event.Bot_paused { seat = P_seat.to_int seat; paused = true });
     t.on_bots_changed ()
+;;
+
+(* Opening choices are independent. Drain ready bots in seat order, even when [advance] is
+   reporting a human or a paused bot as the first waiting seat. *)
+let next_opening_bot t =
+  Array.find_map t.bot_configs ~f:(function
+    | Some bot when not bot.paused ->
+      Option.map
+        (Cr_engine.Inspect.opening_prompt t.engine bot.proto_seat)
+        ~f:(fun info -> bot, info)
+    | _ -> None)
+;;
+
+let apply_bot_opening t (bot : bot_seat_state) (info : Cr_engine.Inspect.Opening_prompt.t)
+  =
+  let seat = bot.proto_seat in
+  let view = Cr_engine.project_for_seat t.engine seat in
+  let decide = Quadrille_pod.Heuristic_agent.decide_opening_hand view in
+  let action =
+    match info with
+    | Keep_or_mull { mulligans_taken; bottom_if_keep; can_mulligan; hand_card_ids; _ } ->
+      decide ~mulligans_taken ~bottom_if_keep ~can_mulligan ~hand_card_ids `Keep_or_mull
+    | Bottom { mulligans_taken; bottom_count; hand_card_ids } ->
+      decide
+        ~mulligans_taken
+        ~bottom_if_keep:bottom_count
+        ~can_mulligan:false
+        ~hand_card_ids
+        (`Bottom bottom_count)
+  in
+  let result = Cr_engine.apply_action t.engine seat action in
+  t.version <- t.version + 1;
+  record_step
+    ~version:t.version
+    t
+    (Quadrille_pod.Replay_journal.Recorded_step.Action_step
+       { seat; action; expected_ok = Result.is_ok result });
+  if Result.is_error result
+  then (
+    (* The generic pending prompt may belong to a player at a different stage. *)
+    let count =
+      match info with
+      | Keep_or_mull _ -> 1
+      | Bottom { bottom_count; _ } -> bottom_count
+    in
+    apply_bot_fallback t bot (Choose_option_indices (List.init count ~f:Fn.id)))
 ;;
 
 let rec advance_loop t : unit Deferred.t =
@@ -668,116 +713,78 @@ let rec advance_loop t : unit Deferred.t =
             then record_steps ~version:t.version t (List.rev !talk_steps_rev))
       in
       advance_loop t
+    | Step_result.Needs_decision { seat; _ }
+      when Option.is_some (Cr_engine.Inspect.opening_prompt t.engine seat) ->
+      (match next_opening_bot t with
+       | Some (bot, info) ->
+         apply_bot_opening t bot info;
+         notify_current_version t ~new_logs:(flush_events t);
+         advance_loop t
+       | None ->
+         bump_and_notify t ~new_logs:(flush_events t);
+         return ())
     | Step_result.Needs_decision { seat; tier; prompt } ->
       let new_logs = flush_events t in
       let idx = P_seat.to_int seat in
       (match t.bot_configs.(idx) with
-       | None ->
-         (* Human decision required: always notify so UI receives pending_prompt *)
+       | None | Some { paused = true; _ } ->
          bump_and_notify t ~new_logs;
          return ()
        | Some bot ->
-         if bot.paused || t.closed
-         then (
-           bump_and_notify t ~new_logs;
-           return ())
+         bump_and_notify t ~new_logs;
+         let%bind () =
+           if Time_ns.Span.(t.bot_think_delay > zero)
+           then Clock_ns.after t.bot_think_delay
+           else Scheduler.yield ()
+         in
+         if t.closed || bot.paused
+         then return ()
          else (
-           match Cr_engine.Inspect.opening_prompt t.engine seat with
-           | Some opening_info ->
-             let view = Cr_engine.project_for_seat t.engine seat in
-             let action =
-               match opening_info with
-               | Keep_or_mull
-                   { mulligans_taken
-                   ; next_mulligan_free = _
-                   ; bottom_if_keep
-                   ; can_mulligan
-                   ; hand_card_ids
-                   } ->
-                 Quadrille_pod.Heuristic_agent.decide_opening_hand
-                   view
-                   ~mulligans_taken
-                   ~bottom_if_keep
-                   ~can_mulligan
-                   ~hand_card_ids
-                   `Keep_or_mull
-               | Bottom { mulligans_taken; bottom_count; hand_card_ids } ->
-                 Quadrille_pod.Heuristic_agent.decide_opening_hand
-                   view
-                   ~mulligans_taken
-                   ~bottom_if_keep:bottom_count
-                   ~can_mulligan:false
-                   ~hand_card_ids
-                   (`Bottom bottom_count)
-             in
-             let res = Cr_engine.apply_action t.engine seat action in
-             t.version <- t.version + 1;
-             record_step
-               ~version:t.version
-               t
-               (Quadrille_pod.Replay_journal.Recorded_step.Action_step
-                  { seat; action; expected_ok = Result.is_ok res });
-             (match res with
-              | Ok () -> ()
-              | Error _ -> apply_bot_fallback t bot prompt);
-             let post_logs = flush_events t in
-             notify_current_version t ~new_logs:(new_logs @ post_logs);
-             advance_loop t
-           | None ->
-             bump_and_notify t ~new_logs;
+           let%bind action = bot_decide t bot ~tier ~prompt ~retry_error:None in
+           if t.closed || bot.paused
+           then return ()
+           else (
              let%bind () =
-               if Time_ns.Span.(t.bot_think_delay > zero)
-               then Clock_ns.after t.bot_think_delay
-               else Scheduler.yield ()
-             in
-             if t.closed || bot.paused
-             then return ()
-             else (
-               let%bind action = bot_decide t bot ~tier ~prompt ~retry_error:None in
-               if t.closed || bot.paused
-               then return ()
-               else (
-                 let%bind () =
-                   let res = Cr_engine.apply_action t.engine seat action in
-                   t.version <- t.version + 1;
+               let res = Cr_engine.apply_action t.engine seat action in
+               t.version <- t.version + 1;
+               record_step
+                 ~version:t.version
+                 t
+                 (Quadrille_pod.Replay_journal.Recorded_step.Action_step
+                    { seat; action; expected_ok = Result.is_ok res });
+               match res with
+               | Ok () -> return ()
+               | Error err ->
+                 (* Fallback cleanly to heuristic / safe action so bot never stalls *)
+                 let decision_id = t.next_decision_id in
+                 t.next_decision_id <- P_ids.Decision_id.succ decision_id;
+                 let view = Cr_engine.project_for_seat t.engine seat in
+                 let%map retry_action, _ =
+                   bot.heuristic_agent.decide
+                     ~decision_id
+                     ~tier
+                     ~view
+                     ~prompt
+                     ~retry_error:(Some err)
+                 in
+                 if (not t.closed) && not bot.paused
+                 then (
+                   let retry_res = Cr_engine.apply_action t.engine seat retry_action in
                    record_step
                      ~version:t.version
                      t
                      (Quadrille_pod.Replay_journal.Recorded_step.Action_step
-                        { seat; action; expected_ok = Result.is_ok res });
-                   match res with
-                   | Ok () -> return ()
-                   | Error err ->
-                     (* Fallback cleanly to heuristic / safe action so bot never stalls *)
-                     let decision_id = t.next_decision_id in
-                     t.next_decision_id <- P_ids.Decision_id.succ decision_id;
-                     let view = Cr_engine.project_for_seat t.engine seat in
-                     let%map retry_action, _ =
-                       bot.heuristic_agent.decide
-                         ~decision_id
-                         ~tier
-                         ~view
-                         ~prompt
-                         ~retry_error:(Some err)
-                     in
-                     if (not t.closed) && not bot.paused
-                     then (
-                       let retry_res = Cr_engine.apply_action t.engine seat retry_action in
-                       record_step
-                         ~version:t.version
-                         t
-                         (Quadrille_pod.Replay_journal.Recorded_step.Action_step
-                            { seat
-                            ; action = retry_action
-                            ; expected_ok = Result.is_ok retry_res
-                            });
-                       match retry_res with
-                       | Ok () -> ()
-                       | Error _ -> apply_bot_fallback t bot prompt)
-                 in
-                 let post_logs = flush_events t in
-                 notify_current_version t ~new_logs:post_logs;
-                 advance_loop t)))))
+                        { seat
+                        ; action = retry_action
+                        ; expected_ok = Result.is_ok retry_res
+                        });
+                   match retry_res with
+                   | Ok () -> ()
+                   | Error _ -> apply_bot_fallback t bot (Cr_engine.fallback_action t.engine prompt))
+             in
+             let post_logs = flush_events t in
+             notify_current_version t ~new_logs:post_logs;
+             advance_loop t))))
 ;;
 
 let advance_until_human_or_done t =
@@ -1255,6 +1262,30 @@ let visible_object_of_cr
   }
 ;;
 
+(* Both view messages must agree about whose input is needed. Only send a prompt
+   (especially a hand or a list of card names) to its own seat. *)
+let decision_for_viewer t (viewer : Viewer.t) =
+  match t.phase with
+  | Lobby | Finished _ -> None, None, []
+  | Active ->
+    let opening =
+      match viewer with
+      | Spectator -> None
+      | Seat v ->
+        Option.bind (proto_seat_of_int v) ~f:(fun ps ->
+          Option.map (Cr_engine.Inspect.opening_prompt t.engine ps) ~f:(fun info ->
+            v, info))
+    in
+    (match opening, Cr_engine.Inspect.pending_prompt t.engine with
+     | Some (v, info), _ -> Some v, Some (`Opening info), []
+     | None, Some (seat, prompt) ->
+       let idx = P_seat.to_int seat in
+       if Viewer.equal viewer (Seat idx)
+       then Some idx, Some (`Regular prompt), playable_card_ids_of_prompt prompt
+       else Some idx, None, []
+     | None, None -> None, None, [])
+;;
+
 let project_view_interned ~catalog ~(viewer : Viewer.t) t
   : View.t * Card_catalog_entry.t list
   =
@@ -1447,19 +1478,11 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
       })
   in
   let arrows = stack_arrows @ attack_arrows @ block_arrows in
-  let castable_ids =
-    match t.phase, viewer, Cr_engine.Inspect.pending_prompt t.engine with
-    | Protocol.Rules_game_phase.Active, Viewer.Seat v, Some (await_seat, prompt)
-      when v = P_seat.to_int await_seat -> playable_card_ids_of_prompt prompt
-    | _ -> []
-  in
+  let awaiting_seat, _, castable_ids = decision_for_viewer t viewer in
   let priority =
-    match t.phase with
-    | Protocol.Rules_game_phase.Active ->
-      (match Cr_engine.Inspect.pending_prompt t.engine with
-       | Some (s, _) -> Some (P_seat.to_int s)
-       | None -> Some (P_seat.to_int (Cr_engine.Inspect.priority_seat t.engine)))
-    | Lobby | Finished _ -> None
+    match t.phase, awaiting_seat with
+    | Active, None -> Some (P_seat.to_int (Cr_engine.Inspect.priority_seat t.engine))
+    | _ -> awaiting_seat
   in
   let alerts =
     let finish_alert =
@@ -1552,49 +1575,34 @@ let project_rules_state
       t
   : Protocol.Rules_state_view.t
   =
-  let awaiting_seat, pending_prompt, playable_card_ids =
-    match t.phase, Cr_engine.Inspect.pending_prompt t.engine with
-    | Protocol.Rules_game_phase.Active, Some (await_seat, prompt) ->
-      let await_idx = P_seat.to_int await_seat in
-      let is_viewer_awaiting =
-        match viewer with
-        | Viewer.Seat v -> v = await_idx
-        | Viewer.Spectator -> false
-      in
-      if is_viewer_awaiting
-      then (
-        let rules_prompt =
-          match Cr_engine.Inspect.opening_prompt t.engine await_seat with
-          | Some
-              (Keep_or_mull
-                 { mulligans_taken
-                 ; next_mulligan_free
-                 ; bottom_if_keep
-                 ; can_mulligan
-                 ; hand_card_ids
-                 }) ->
-            Protocol.Rules_prompt.Opening_hand
-              { stage = Protocol.Opening_hand_stage.Decide
-              ; mulligans_taken
-              ; next_mulligan_free
-              ; can_mulligan
-              ; bottom_count = bottom_if_keep
-              ; hand_card_ids = List.map hand_card_ids ~f:P_ids.Card_instance_id.to_int
-              }
-          | Some (Bottom { mulligans_taken; bottom_count; hand_card_ids }) ->
-            Protocol.Rules_prompt.Opening_hand
-              { stage = Protocol.Opening_hand_stage.Bottom
-              ; mulligans_taken
-              ; next_mulligan_free = false
-              ; can_mulligan = false
-              ; bottom_count
-              ; hand_card_ids = List.map hand_card_ids ~f:P_ids.Card_instance_id.to_int
-              }
-          | None -> Protocol.Rules_prompt.of_protocol prompt
-        in
-        Some await_idx, Some rules_prompt, playable_card_ids_of_prompt prompt)
-      else Some await_idx, None, []
-    | _ -> None, None, []
+  let awaiting_seat, decision, playable_card_ids = decision_for_viewer t viewer in
+  let pending_prompt =
+    Option.map decision ~f:(function
+      | `Regular prompt -> Protocol.Rules_prompt.of_protocol prompt
+      | `Opening (Keep_or_mull
+                    { mulligans_taken
+                    ; next_mulligan_free
+                    ; bottom_if_keep
+                    ; can_mulligan
+                    ; hand_card_ids
+                    }) ->
+        Protocol.Rules_prompt.Opening_hand
+          { stage = Decide
+          ; mulligans_taken
+          ; next_mulligan_free
+          ; can_mulligan
+          ; bottom_count = bottom_if_keep
+          ; hand_card_ids = List.map hand_card_ids ~f:P_ids.Card_instance_id.to_int
+          }
+      | `Opening (Bottom { mulligans_taken; bottom_count; hand_card_ids }) ->
+        Protocol.Rules_prompt.Opening_hand
+          { stage = Bottom
+          ; mulligans_taken
+          ; next_mulligan_free = false
+          ; can_mulligan = false
+          ; bottom_count
+          ; hand_card_ids = List.map hand_card_ids ~f:P_ids.Card_instance_id.to_int
+          })
   in
   let my_standing_yield, my_hold_priority =
     match viewer with
@@ -1677,6 +1685,8 @@ let apply_human_action t ~seat (action : Protocol.Rules_action.t) : (unit, strin
   else (
     match proto_seat_of_int seat with
     | Some proto_seat when is_seated t proto_seat ->
+      (* The engine checks the acting seat's own opening stage. Outside of
+         openings it still enforces exclusive ownership of the prompt. *)
       (match Cr_engine.Inspect.pending_prompt t.engine with
        | None -> Error "No pending decision expected"
        | Some _ ->

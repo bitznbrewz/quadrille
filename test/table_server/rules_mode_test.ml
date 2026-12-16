@@ -321,7 +321,7 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
              "Expected initial Opening_hand Decide prompt, got %s"
              (Sexp.to_string ([%sexp_of: Protocol.Rules_prompt.t option] other))
              ());
-        (* Keep opening hand -> bots auto-resolve opening hands -> Turn 1 Main 1 Priority *)
+        (* Keep opening hand and reach Turn 1 Main 1 Priority. *)
         human.send
           (Protocol.Client_msg.Rules_action
              { seq = 5
@@ -1911,7 +1911,7 @@ let%expect_test "Rules_session H1: between-prompt and out-of-turn rejected human
         ()
       >>| Result.ok_or_failwith
     in
-    (* 1. Between-prompt action before initial advance (pending_prompt = None) *)
+    (* 1. Opening prompts are live at creation, but cannot be answered with a Pass. *)
     let pre_advance_err =
       Rules_session.apply_human_action
         session
@@ -1919,12 +1919,13 @@ let%expect_test "Rules_session H1: between-prompt and out-of-turn rejected human
         (Protocol.Rules_action.Pass { standing_yield = None })
     in
     let pre_advance_blocked =
-      match pre_advance_err with
-      | Error msg -> String.equal msg "No pending decision expected"
-      | Ok () -> false
+      Result.is_error pre_advance_err
+      && (match Rules_session.project_rules_state ~viewer:(Viewer.Seat 0) ~seats_readiness:[] session with
+          | { pending_prompt = Some (Opening_hand { stage = Decide; _ }); _ } -> true
+          | _ -> false)
     in
     let%bind () = Rules_session.advance_until_human_or_done session in
-    (* Keep opening hand so bots finish mulligans and we enter Turn 1 Main 1 Priority *)
+    (* Keep opening hand and enter Turn 1 Main 1 Priority. *)
     Rules_session.apply_human_action
       session
       ~seat:0
@@ -2019,6 +2020,131 @@ let%expect_test "Rules_session H1: between-prompt and out-of-turn rejected human
     {|
     pre_advance_blocked=true pipelined_blocked=true bot_holds_prompt=true out_of_turn_rejected=true replay_ok=true
     |}]
+;;
+
+let%test_unit "Rules room broadcasts independent opening hands while bots finish \
+               immediately"
+  =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_simultaneous_opening_" "" in
+    let presets = sample_presets () in
+    let mgr =
+      Room.Manager.create
+        ~data_dir
+        ~scryfall:(offline_scryfall ~data_dir)
+        ~bot_think_delay:(Time_ns.Span.of_sec 30.)
+        ~presets
+        ~seed_generator:(deterministic_seed_generator ())
+        ()
+    in
+    let first = connect_client mgr in
+    let second = connect_client mgr in
+    let spectator = connect_client mgr in
+    let clients = [ first; second; spectator ] in
+    let state c = Option.value_exn c.latest_rules in
+    let view c = Option.value_exn c.latest_view in
+    let join c name ~watch =
+      c.send
+        (Hello
+           { room = "simultaneous"
+           ; name
+           ; token = None
+           ; max_seats = Some 4
+           ; as_spectator = Some watch
+           });
+      wait_until ~label:name c ~f:(fun c -> Option.is_some c.latest_rules)
+    in
+    let choose c seq index =
+      c.send
+        (Rules_action { seq; action = Choose_option_indices { indices = [ index ] } });
+      wait_until ~label:"opening ack" c ~f:(fun c -> ack_reached c seq)
+    in
+    let check_hand c seat mulls =
+      let rs = state c in
+      assert (Option.equal Int.equal rs.awaiting_seat (Some seat));
+      assert (Option.equal Int.equal (view c).priority rs.awaiting_seat);
+      assert (List.is_empty rs.playable_card_ids);
+      match rs.pending_prompt with
+      | Some (Opening_hand { stage = Decide; hand_card_ids; mulligans_taken; _ }) ->
+        assert (mulligans_taken = mulls && List.length hand_card_ids = 7);
+        List.iter (view c).players ~f:(fun p ->
+          let expected = if p.seat = seat then hand_card_ids else [] in
+          assert (List.equal Int.equal (List.map p.hand ~f:(fun obj -> obj.id)) expected);
+          assert (List.is_empty p.revealed_hand_cards));
+        hand_card_ids
+      | _ -> failwith "Expected a private opening hand"
+    in
+    Monitor.protect
+      ~finally:(fun () ->
+        List.iter clients ~f:(fun c -> c.close ());
+        Room.Manager.close_all_bots mgr;
+        Room.Manager.flush_all mgr)
+      (fun () ->
+        let%bind () = join first "First" ~watch:false in
+        first.send (Init_rules_mode { seq = 1; mode = Rules_enforced });
+        let%bind () =
+          wait_until first ~f:(fun c ->
+            Protocol.Rules_mode.equal (state c).mode Rules_enforced)
+        in
+        let%bind () = join second "Second" ~watch:false in
+        let%bind () = join spectator "Spectator" ~watch:true in
+        List.iteri [ first; second ] ~f:(fun seat c ->
+          c.send
+            (Load_preset_deck { seq = 2; preset_id = (List.nth_exn presets seat).id }));
+        let%bind () =
+          wait_until ~label:"both decks" first ~f:(fun c ->
+            List.count (state c).seats_readiness ~f:(fun r -> r.deck_valid) = 2)
+        in
+        first.send (Fill_bots_and_start_rules { seq = 3; engine = Heuristic });
+        let%bind () =
+          Deferred.List.iter clients ~how:`Sequential ~f:(fun c ->
+            wait_until ~label:"both bots kept" c ~f:(fun c ->
+              List.equal
+                Int.equal
+                (List.filter_map (state c).mulligan_status ~f:(fun s ->
+                   Option.some_if s.kept s.seat))
+                [ 2; 3 ]))
+        in
+        let initial_first = check_hand first 0 0 in
+        let initial_second = check_hand second 1 0 in
+        assert (Option.is_none (state spectator).pending_prompt);
+        assert (List.for_all (view spectator).players ~f:(fun p -> List.is_empty p.hand));
+        let%bind () = choose second 3 1 in
+        assert (not (List.equal Int.equal initial_second (check_hand second 1 1)));
+        let%bind () =
+          wait_until ~label:"first sees redraw" first ~f:(fun c ->
+            List.exists (state c).mulligan_status ~f:(fun s ->
+              s.seat = 1 && s.mulligans_taken = 1 && not s.kept))
+        in
+        assert (List.equal Int.equal initial_first (check_hand first 0 0));
+        let%bind () = choose second 4 0 in
+        assert (Option.is_none (state second).pending_prompt);
+        assert (Option.equal Int.equal (state second).awaiting_seat (Some 0));
+        let%bind () =
+          Deferred.List.iter clients ~how:`Sequential ~f:(fun c ->
+            wait_until ~label:"only first still deciding" c ~f:(fun c ->
+              List.equal
+                Int.equal
+                (List.filter_map (state c).mulligan_status ~f:(fun s ->
+                   Option.some_if (not s.kept) s.seat))
+                [ 0 ]))
+        in
+        assert (List.equal Int.equal initial_first (check_hand first 0 0));
+        let%bind () = choose first 4 0 in
+        let%bind () =
+          wait_until ~label:"turn 1 priority" first ~f:(fun c ->
+            match (state c).pending_prompt with
+            | Some (Priority _) -> true
+            | _ -> false)
+        in
+        assert ((view first).turn_number = 1);
+        Deferred.List.iter clients ~how:`Sequential ~f:(fun c ->
+          let%map () =
+            wait_until c ~f:(fun c -> List.is_empty (state c).mulligan_status)
+          in
+          assert (List.is_empty c.errors))))
 ;;
 
 let%expect_test "Rules_session London Mulligan: free #1, mulligan #2 + bottom 1, instant bot opening decisions, and replay verification" =

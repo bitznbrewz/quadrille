@@ -676,6 +676,117 @@ let%expect_test "Rules-Enforced Lobby state (mode, decks, lobby bots, human seat
     |}]
 ;;
 
+let%test_unit "Restart restores concurrent bottom choices and respects paused opening \
+               bots"
+  =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let room_code = "opening-restart" in
+    let seats =
+      List.mapi Quadrille_rules.Sample_decks.default_pod ~f:(fun seat (_, deck) ->
+        let bot =
+          Option.some_if
+            (seat >= 2)
+            { Rules_session.Bot_spec.persona = Archenemy
+            ; engine = Heuristic
+            ; sparky_config = Bot_seat.Sparky_config.default ()
+            }
+        in
+        { Rules_session.Seat_setup.seat
+        ; name = sprintf "Seat_%d" seat
+        ; deck =
+            { Rules_deck.deck
+            ; card_art = String.Map.empty
+            ; commander_name = deck.commander.name
+            ; deck_name = deck.name
+            }
+        ; bot
+        })
+    in
+    let on_update ~new_logs:_ = () in
+    let on_bots_changed () = () in
+    let%bind session =
+      Rules_session.create ~room_code ~seed:777 ~seats ~on_update ~on_bots_changed ()
+      >>| Result.ok_or_failwith
+    in
+    let state session seat =
+      Rules_session.project_rules_state
+        ~viewer:(Viewer.Seat seat)
+        ~seats_readiness:[]
+        session
+    in
+    let kept session seat =
+      let status = (state session 0).mulligan_status in
+      (List.find_exn status ~f:(fun s -> s.seat = seat)).kept
+    in
+    let choose session seat indices =
+      Rules_session.apply_human_action session ~seat (Choose_option_indices { indices })
+      |> Result.ok_or_failwith
+    in
+    Rules_session.pause_bot session 2 |> Result.ok_or_failwith;
+    let%bind () = Rules_session.advance_until_human_or_done session in
+    assert ((not (kept session 2)) && kept session 3);
+    List.iter [ 1; 0; 1; 0; 0 ] ~f:(fun seat -> choose session seat [ 1 ]);
+    choose session 1 [ 0 ];
+    choose session 0 [ 0 ];
+    let%bind () = Rules_session.advance_until_human_or_done session in
+    let before = List.map [ 0; 1 ] ~f:(state session) in
+    (match before with
+     | [ { pending_prompt = Some (Opening_hand { stage = Bottom; bottom_count = 2; _ })
+         ; _
+         }
+       ; { pending_prompt = Some (Opening_hand { stage = Bottom; bottom_count = 1; _ })
+         ; _
+         }
+       ] -> ()
+     | _ -> failwith "Expected two different bottom choices");
+    let persisted =
+      Rules_session.export_persisted_state session
+      |> Rules_session.Persisted_state.yojson_of_t
+      |> Rules_session.Persisted_state.t_of_yojson
+    in
+    Rules_session.close session;
+    let%bind restored =
+      Rules_session.restore
+        ~room_code
+        ~persisted
+        ~start_bots_auto_paused:false
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let%bind () = Rules_session.advance_until_human_or_done restored in
+    assert (
+      List.equal
+        Protocol.Rules_state_view.equal
+        before
+        (List.map [ 0; 1 ] ~f:(state restored)));
+    assert (not (kept restored 2));
+    Rules_session.resume_bot restored 2 |> Result.ok_or_failwith;
+    let%bind () = Rules_session.advance_until_human_or_done restored in
+    assert (kept restored 2);
+    choose restored 1 [ 6 ];
+    assert (Option.is_none (state restored 1).pending_prompt);
+    assert (
+      Option.equal
+        Protocol.Rules_prompt.equal
+        (state restored 0).pending_prompt
+        (List.hd_exn before).pending_prompt);
+    Rules_session.set_hold_priority restored ~seat:0 true |> Result.ok_or_failwith;
+    choose restored 0 [ 4; 1 ];
+    let%bind () = Rules_session.advance_until_human_or_done restored in
+    assert (List.is_empty (state restored 0).mulligan_status);
+    let journal = Rules_session.export_replay_journal restored in
+    let report =
+      Rules_session.verify_replay_journal ~check_invariants:true journal
+      |> Result.ok_or_failwith
+    in
+    assert (String.equal journal.final_event_digest report.digest);
+    Rules_session.close restored;
+    return ())
+;;
+
 let%expect_test "Finished Rules_session persists and restores cleanly with identical \
                  replay journal digest"
   =

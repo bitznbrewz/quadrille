@@ -1740,10 +1740,17 @@ let eliminate_losing_players t =
           | Some o -> Zone.equal o.zone Outside_game
         in
         if obj_removed then clear_pending_prompt ()
-      | Some (Opening_keep_or_mull { seat = op_seat } | Opening_bottom { seat = op_seat; _ })
-        -> if not (player t op_seat).alive then clear_pending_prompt ()
       | Some (Resume_choice _ | Choose_library_order _ | Choose_equipment _ | Choose_library_end _ | Choose_waker_card _) -> ()
     );
+    Option.iter t.opening ~f:(fun op ->
+      (* A departing player can have a private bottom choice even when a
+         different seat holds the prompt returned by [advance]. *)
+      List.iter losses ~f:(fun (seat, _) -> op.stage.(Seat.to_int seat) <- Kept);
+      if List.length (alive_seats t) > 1
+      then refresh_opening_prompt t op
+      else (
+        t.opening <- None;
+        clear_pending_prompt ()));
     (* CR 610.3. This second one-shot effect needs no surviving controller. *)
     if List.length (alive_seats t) > 1 then (
       let departed_grasps =

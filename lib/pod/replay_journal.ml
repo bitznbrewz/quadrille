@@ -347,7 +347,9 @@ let apply_recorded_step
       in_talk_window := false;
       (match Cr_engine.advance engine with
        | Needs_decision { seat = exp_seat; _ } ->
-         if expected_ok && not (Seat.equal seat exp_seat)
+         if expected_ok
+            && not (Seat.equal seat exp_seat)
+            && Option.is_none (Cr_engine.Inspect.opening_prompt engine seat)
          then
            Error
              (sprintf

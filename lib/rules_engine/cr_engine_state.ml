@@ -179,21 +179,27 @@ type choice_continuation =
       { obj_id : Ids.Card_instance_id.t
       ; splits : (int * int) list
       }
-  | Opening_keep_or_mull of { seat : Seat.t }
-  | Opening_bottom of
-      { seat : Seat.t
-      ; hand : Ids.Card_instance_id.t list
-      ; count : int
-      }
 
 module Opening = struct
+  type seat_stage =
+    | Decide
+    | Bottom of
+        { hand : Ids.Card_instance_id.t list
+        ; count : int
+        }
+    | Kept
+
   type t =
-    { mutable queue : Seat.t list
-    ; mutable to_mull : Seat.t list
+    { stage : seat_stage Array.t
     ; mulls : int Array.t
-    ; kept : bool Array.t
     ; free_first : bool
     }
+
+  let is_kept t seat =
+    match t.stage.(Seat.to_int seat) with
+    | Kept -> true
+    | Decide | Bottom _ -> false
+  ;;
 
   let bottom_count ~free_first m = if free_first then Int.max 0 (m - 1) else m
 
@@ -332,6 +338,7 @@ type t =
   ; mutable pending_internal_choices : internal_action list
   ; mutable pending_continuation : choice_continuation option
   ; mutable opening : Opening.t option
+  ; mutable pending_first_turn : bool
   ; mutable pending_target_choices :
       (Ids.Stack_item_id.t * Seat.t * string * Action.Target.t list) list
   ; mutable attack_rejects_on_prompt : int
@@ -508,6 +515,56 @@ let shuffle_ids rng ids =
     arr.(j) <- tmp
   done;
   Array.to_list arr
+;;
+
+(* Opening draws do not fire in-game triggers or count against the turn's draws. *)
+let draw_opening_hand t seat =
+  let p = player t seat in
+  let drawn, rest = split_n p.library 7 in
+  p.library <- rest;
+  List.iter drawn ~f:(fun id ->
+    let o = obj_exn t id in
+    o.zone <- Hand;
+    o.visibility <- Only [ seat ];
+    p.hand <- id :: p.hand;
+    ignore
+      (emit t (Card_drawn { seat; card_name_private = o.oracle.name }) : Ids.Event_seq.t))
+;;
+
+(* Sequential engine drivers still need one stable decision from [advance]. Each seat's
+   actual decision lives in [op.stage] independently of this prompt. *)
+let first_opening_prompt t (op : Opening.t) =
+  List.find_map t.seats ~f:(fun seat ->
+    let idx = Seat.to_int seat in
+    let prompt header count options =
+      Some
+        ( seat
+        , Action.Prompt_kind.Choose_options
+            { header; min_choices = count; max_choices = count; options } )
+    in
+    match op.stage.(idx) with
+    | Kept -> None
+    | Decide ->
+      let hand_len = List.length (player t seat).hand in
+      let can_mull =
+        Opening.can_mulligan ~free_first:op.free_first ~hand_len op.mulls.(idx)
+      in
+      let options = if can_mull then [ "Keep"; "Mulligan" ] else [ "Keep" ] in
+      prompt "Opening hand: keep or mulligan?" 1 options
+    | Bottom { hand; count } ->
+      prompt
+        (sprintf "Put %d card(s) on bottom of library" count)
+        count
+        (List.map hand ~f:(fun id -> (obj_exn t id).oracle.name)))
+;;
+
+let refresh_opening_prompt t op =
+  t.pending_continuation <- None;
+  t.pending_prompt <- first_opening_prompt t op;
+  if Option.is_none t.pending_prompt
+  then (
+    t.opening <- None;
+    t.pending_first_turn <- true)
 ;;
 
 let empty_combat () =
