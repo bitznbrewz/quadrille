@@ -673,6 +673,7 @@ let solve_network
               else (
                 let pen =
                   5
+                  + (if not tap_self then 40 else 0)
                   + (if sacrifice_self then 1000 else 0)
                   + ((life_cost + self_damage) * 100)
                 in
@@ -700,6 +701,7 @@ let solve_network
             else (
               let pen =
                 10
+                + (if not tap_self then 40 else 0)
                 + (if sacrifice_self then 1000 else 0)
                 + ((life_cost + self_damage) * 100)
                 + (List.length options * 3)

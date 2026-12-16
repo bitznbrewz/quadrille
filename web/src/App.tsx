@@ -1794,6 +1794,7 @@ export const App: React.FC = () => {
                   <div className="self-board-slot">
                     <PlayerArea
                       player={selfPlayer}
+                      libraryTop={isRulesActive ? view.library_view?.cards[0]?.card : undefined}
                       allPlayers={view.players}
                       catalog={catalog}
                       isSelf={true}
@@ -1997,7 +1998,7 @@ export const App: React.FC = () => {
         />
       )}
 
-      {view?.library_view && showLibraryModal && (
+      {!isRulesEnforced && view?.library_view && showLibraryModal && (
         <LibraryViewerModal
           libraryView={view.library_view}
           onClose={() => setShowLibraryModal(false)}

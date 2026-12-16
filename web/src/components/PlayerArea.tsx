@@ -88,6 +88,7 @@ export interface PlayerAreaProps {
   hasPriority: boolean;
   mySeat: Seat | null;
   isRulesActive?: boolean;
+  libraryTop?: CardRef;
   rulesPlayerMeta?: RulesPlayerMeta;
   playableCardIds?: ReadonlySet<number>;
   playableCardLabels?: ReadonlyMap<number, string>;
@@ -120,6 +121,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
     hasPriority,
     mySeat,
     isRulesActive = false,
+    libraryTop,
     rulesPlayerMeta,
     playableCardIds,
     playableCardLabels,
@@ -548,9 +550,17 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                   onOpenContextMenu(e, { kind: 'library', seat: player.seat, isSelf });
                 }
               }}
+              onPointerEnter={(e) => {
+                if (libraryTop && !tableStore.getDrag()) {
+                  tableStore.setHovered({ card: libraryTop, activeFace: 0, anchorX: e.clientX });
+                }
+              }}
+              onPointerLeave={() => {
+                if (libraryTop) tableStore.setHovered(null);
+              }}
               title={
                 isRulesActive
-                  ? `Library (${player.library_count} cards)`
+                  ? libraryTop?.name ?? `Library (${player.library_count} cards)`
                   : isSelf
                     ? 'Click to draw 1 • Right-click for shuffle/mill/look/search/mulligan'
                     : 'Right-click to shuffle or mill'
@@ -561,7 +571,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                 <span className="zone-pile-count">{player.library_count}</span>
               </div>
               <div className="zone-pile-sub">
-                {isRulesActive ? 'Deck' : isSelf ? 'Draw' : 'Menu'}
+                {isRulesActive ? (libraryTop?.name ?? 'Deck') : isSelf ? 'Draw' : 'Menu'}
               </div>
             </div>
 

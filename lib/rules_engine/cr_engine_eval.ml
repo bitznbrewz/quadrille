@@ -21,7 +21,7 @@ let static_effects_for_object
   ~(eval_so_far : Evaluated_characteristics.t Ids.Card_instance_id.Map.t)
   : Cr_layers.Continuous_effect.t list
   =
-  let def = Dsl.lookup obj.oracle in
+  let def = Dsl.lookup (Cr_object.current_face obj) in
   let ctrl =
     match Map.find eval_so_far obj.id with
     | Some e -> e.controller
@@ -56,15 +56,6 @@ let static_effects_for_object
     then (
       let n = count_own_artifacts () in
       [ mk 30 (Specific obj.id) (Modify_pt (n, n)) ])
-    else []
-  in
-  (* Vow counters prevent attacking the player who placed them (here: opponents of
-     controller) *)
-  let from_vow =
-    if Cr_object.counter_count obj Vow > 0
-    then
-      List.mapi (Seat.opponents ctrl) ~f:(fun i opp ->
-        mk (35 + i) (Specific obj.id) (Cant_attack_seat opp))
     else []
   in
   let from_statics =
@@ -106,6 +97,7 @@ let static_effects_for_object
         else []
       | Sokrates_hexproof_untapped ->
         if not obj.tapped then [ mk off (Specific obj.id) (Add_keyword Hexproof) ] else []
+      | Equipment_bonus (dp, dt) -> [ mk off Attached_to_source (Modify_pt (dp, dt)) ]
       | Equipment_grant_keywords kws ->
         if Option.is_some obj.attached_to
         then
@@ -147,7 +139,7 @@ let static_effects_for_object
       | Dress_down_remove_abilities -> [ mk off All_creatures Remove_all_abilities ]
       | _ -> [])
   in
-  from_extra_kws @ from_urza_token @ from_vow @ from_statics
+  from_extra_kws @ from_urza_token @ from_statics
 ;;
 
 let is_effect_currently_active t (eff : Cr_layers.Continuous_effect.t) =
@@ -159,7 +151,12 @@ let is_effect_currently_active t (eff : Cr_layers.Continuous_effect.t) =
        (match find_obj t sid with
         | Some o -> Zone.equal o.zone Battlefield && not o.phased_out
         | None -> false))
-  | Until_end_of_turn | Until_controllers_next_turn | Permanent_indefinite -> true
+  | Permanent_indefinite ->
+    (match eff.modification, eff.filter with
+     | Cant_attack_seat _, Specific id ->
+       Option.exists (find_obj t id) ~f:(fun obj -> Cr_object.counter_count obj Vow > 0)
+     | _ -> true)
+  | Until_end_of_turn | Until_controllers_next_turn -> true
 ;;
 
 let eval_cache_key_now t : eval_cache_key =
@@ -230,7 +227,7 @@ let has_active_static t ?controller (pred : Dsl.Static_def.t -> bool) =
       let ctrl_ok =
         Option.value_map controller ~default:true ~f:(fun c -> Seat.equal ev.controller c)
       in
-      ctrl_ok && List.exists (Dsl.lookup obj.oracle).statics ~f:pred
+      ctrl_ok && List.exists (Dsl.lookup (Cr_object.current_face obj)).statics ~f:pred
     | _ -> false)
 ;;
 
@@ -325,21 +322,12 @@ let collect_replacement_rules t ?etb_obj_id () : Cr_replacement.Rule.t list =
      (match find_obj t eid with
       | None -> ()
       | Some obj ->
-        let def = Dsl.lookup obj.oracle in
+        let def = Dsl.lookup (Cr_object.current_face obj) in
         List.iter def.statics ~f:(function
           | Enters_with_counters (kind, count) ->
             add
               (obj.oracle.name ^ " enters with counters")
               (Self_enters_with_counters { obj_id = eid; kind; count })
-          | Enters_under_opp_control ->
-            let opp =
-              List.find (opponents_in_game t obj.controller) ~f:(fun s ->
-                (player t s).alive)
-              |> Option.value ~default:obj.controller
-            in
-            add
-              (obj.oracle.name ^ " enters under opponent's control")
-              (Self_enters_under_opponent_control { obj_id = eid; new_controller = opp })
           | _ -> ())));
   List.rev !rules
 ;;
@@ -362,7 +350,7 @@ let opponent_land_colors t seat =
         | _ -> ());
       if not ev.abilities_removed
       then (
-        let def = Dsl.lookup obj.oracle in
+        let def = Dsl.lookup (Cr_object.current_face obj) in
         List.iter def.mana_abilities ~f:(function
           | Simple_colors cs | Pain cs | Horizon cs -> cols := cs @ !cols
           | Signet (c1, c2) | Filter (c1, c2) -> cols := c1 :: c2 :: !cols
@@ -404,71 +392,91 @@ let untapped_mana_sources t seat : Cr_mana.Mana_source.t list =
   List.filter_map t.battlefield ~f:(fun id ->
     match find_obj t id, Map.find eval id with
     | Some obj, Some ev
-      when (not obj.phased_out) && (not obj.tapped) && Seat.equal ev.controller seat ->
+      when (not obj.phased_out) && Seat.equal ev.controller seat ->
       let modes = ref [] in
-      (* Basic land subtypes always grant their intrinsic mana ability (e.g., Blood Moon /
-         Urborg!) *)
-      let basic_cols =
-        List.filter_map ev.subtypes ~f:(function
-          | Subtype.Basic blt -> Some (Mana_symbol.Color (Basic_land_type.color blt))
-          | _ -> None)
-      in
-      if not (List.is_empty basic_cols)
-      then
-        modes
-        := Cr_mana.Mana_mode.Produce_choice
-             { options = basic_cols
-             ; amount = 1
-             ; life_cost = 0
-             ; self_damage = 0
-             ; sacrifice_self = false
-             ; tap_self = true
-             }
-           :: !modes;
-      (* Imprisoned in the Moon grants {T}: Add {C} *)
-      if ev.extra_mana_ability_colorless
-      then
-        modes
-        := Produce_choice
-             { options = [ Colorless ]
-             ; amount = 1
-             ; life_cost = 0
-             ; self_damage = 0
-             ; sacrifice_self = false
-             ; tap_self = true
-             }
-           :: !modes;
-      (* Treasure token *)
-      if List.mem ev.subtypes Subtype.Treasure ~equal:Subtype.equal
-      then
-        modes
-        := Produce_choice
-             { options = List.map Card.Color.all ~f:(fun c -> Mana_symbol.Color c)
-             ; amount = 1
-             ; life_cost = 0
-             ; self_damage = 0
-             ; sacrifice_self = true
-             ; tap_self = true
-             }
-           :: !modes;
-      (* Urza: tap any untapped artifact for {U} *)
-      if has_urza && Evaluated_characteristics.is_artifact ev
-      then
-        modes
-        := Produce_choice
-             { options = [ Color U ]
-             ; amount = 1
-             ; life_cost = 0
-             ; self_damage = 0
-             ; sacrifice_self = false
-             ; tap_self = true
-             }
-           :: !modes;
+      if not obj.tapped
+      then (
+        (* Basic land subtypes always grant their intrinsic mana ability (e.g., Blood Moon /
+           Urborg!) *)
+        let basic_cols =
+          List.filter_map ev.subtypes ~f:(function
+            | Subtype.Basic blt -> Some (Mana_symbol.Color (Basic_land_type.color blt))
+            | _ -> None)
+        in
+        if not (List.is_empty basic_cols)
+        then
+          modes
+          := Cr_mana.Mana_mode.Produce_choice
+               { options = basic_cols
+               ; amount = 1
+               ; life_cost = 0
+               ; self_damage = 0
+               ; sacrifice_self = false
+               ; tap_self = true
+               }
+             :: !modes;
+        (* Imprisoned in the Moon grants {T}: Add {C} *)
+        if ev.extra_mana_ability_colorless
+        then
+          modes
+          := Produce_choice
+               { options = [ Colorless ]
+               ; amount = 1
+               ; life_cost = 0
+               ; self_damage = 0
+               ; sacrifice_self = false
+               ; tap_self = true
+               }
+             :: !modes;
+        (* Treasure token *)
+        if List.mem ev.subtypes Subtype.Treasure ~equal:Subtype.equal
+        then
+          modes
+          := Produce_choice
+               { options = List.map Card.Color.all ~f:(fun c -> Mana_symbol.Color c)
+               ; amount = 1
+               ; life_cost = 0
+               ; self_damage = 0
+               ; sacrifice_self = true
+               ; tap_self = true
+               }
+             :: !modes;
+        (* Urza: tap any untapped artifact for {U} *)
+        if has_urza && Evaluated_characteristics.is_artifact ev
+        then
+          modes
+          := Produce_choice
+               { options = [ Color U ]
+               ; amount = 1
+               ; life_cost = 0
+               ; self_damage = 0
+               ; sacrifice_self = false
+               ; tap_self = true
+               }
+             :: !modes);
       (* Card's own mana abilities (only if abilities were NOT removed by Layer 4/6!) *)
       if not ev.abilities_removed
       then (
-        let def = Dsl.lookup obj.oracle in
-        List.iter def.mana_abilities ~f:(function
+        let def = Dsl.lookup (Cr_object.current_face obj) in
+        List.iter def.mana_abilities ~f:(fun spec ->
+          match spec with
+          | Vivi_power_mana ->
+            (* {0}: does not require tapping, works even when Vivi is tapped or summoning sick *)
+            let pow = Evaluated_characteristics.effective_power ev in
+            if Seat.equal seat t.active_seat && obj.activated_this_turn = 0 && pow > 0
+            then
+              modes
+              := Produce_choice
+                   { options = [ Color U; Color R ]
+                   ; amount = pow
+                   ; life_cost = 0
+                   ; self_damage = 0
+                   ; sacrifice_self = false
+                   ; tap_self = false
+                   }
+                 :: !modes
+          | _ when obj.tapped || (Evaluated_characteristics.is_creature ev
+                                   && obj.summoning_sick && not (Evaluated_characteristics.has_keyword ev Haste)) -> ()
           | Simple_colors cols ->
             modes
             := Produce_choice
@@ -539,21 +547,18 @@ let untapped_mana_sources t seat : Cr_mana.Mana_source.t list =
                :: Filter_pair { color_a = c1; color_b = c2; tap_self = true }
                :: !modes
           | Command_tower ->
-            let opts =
-              if List.is_empty p.commander_colors
-              then [ Mana_symbol.Colorless ]
-              else List.map p.commander_colors ~f:(fun c -> Mana_symbol.Color c)
-            in
-            modes
-            := Produce_choice
-                 { options = opts
-                 ; amount = 1
-                 ; life_cost = 0
-                 ; self_damage = 0
-                 ; sacrifice_self = false
-                 ; tap_self = true
-                 }
-               :: !modes
+            if not (List.is_empty p.commander_colors)
+            then
+              modes
+              := Produce_choice
+                   { options = List.map p.commander_colors ~f:(fun c -> Mana_symbol.Color c)
+                   ; amount = 1
+                   ; life_cost = 0
+                   ; self_damage = 0
+                   ; sacrifice_self = false
+                   ; tap_self = true
+                   }
+                 :: !modes
           | Exotic_orchard ->
             let cols = force opp_colors in
             if not (List.is_empty cols)
@@ -659,42 +664,7 @@ let untapped_mana_sources t seat : Cr_mana.Mana_source.t list =
                  ; sacrifice_self = true
                  ; tap_self = true
                  }
-               :: !modes
-          | Moonsnare_tap_other ->
-            let has_other =
-              Map.existsi eval ~f:(fun ~key:oid ~data:oev ->
-                (not (Ids.Card_instance_id.equal oid id))
-                && Seat.equal oev.controller seat
-                && (not (obj_exn t oid).tapped)
-                && (Evaluated_characteristics.is_artifact oev
-                    || Evaluated_characteristics.is_creature oev))
-            in
-            if has_other
-            then
-              modes
-              := Produce_choice
-                   { options = [ Colorless ]
-                   ; amount = 1
-                   ; life_cost = 0
-                   ; self_damage = 0
-                   ; sacrifice_self = false
-                   ; tap_self = true
-                   }
-                 :: !modes
-          | Vivi_power_mana ->
-            let pow = Evaluated_characteristics.effective_power ev in
-            if Seat.equal seat t.active_seat && obj.activated_this_turn = 0 && pow > 0
-            then
-              modes
-              := Produce_choice
-                   { options = [ Color U; Color R ]
-                   ; amount = pow
-                   ; life_cost = 0
-                   ; self_damage = 0
-                   ; sacrifice_self = false
-                   ; tap_self = false
-                   }
-                 :: !modes));
+               :: !modes));
       if List.is_empty !modes
       then None
       else

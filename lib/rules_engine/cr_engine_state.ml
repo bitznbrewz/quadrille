@@ -25,7 +25,7 @@ type internal_action =
       }
   | Int_activate_ability of
       { obj_id : Ids.Card_instance_id.t
-      ; ability_index : int
+      ; ability : Dsl.Activated_ability_def.t
       ; target : Action.Target.t option
       ; x_value : int
       }
@@ -52,7 +52,8 @@ type stack_kind =
       { obj_id : Ids.Card_instance_id.t
       ; use_overload : bool
       ; x_value : int
-      ; mode_indices : int list
+      ; selected : Action.Target.t list
+      ; prepared : Dsl.Effect.t option
       ; is_copy : bool
       }
   | Triggered of
@@ -78,10 +79,40 @@ type stack_item =
   ; oracle_text : string
   ; source_card_id : Ids.Card_instance_id.t
   ; target : Action.Target.t option
+  ; target_rule : Target_spec.t
   ; kind : stack_kind
   }
 
+type payment_option =
+  | Choose_recipient of Seat.t
+  | Pay_card of Ids.Card_instance_id.t
+  | Pay_mana_mode of Ids.Card_instance_id.t option * Seat.t * Mana_symbol.t
+
+type equipment_choice =
+  | Draw_optional
+  | Attach_to_soldier of Ids.Card_instance_id.t
+  | Put_equipment
+
+type player_choice =
+  | Kwain_draw
+  | Loot_discard of { treasure : bool }
+  | Pendant_land
+
 type choice_continuation =
+  | Resume_choice of (int list -> unit)
+  | Choose_for_players of player_choice * Seat.t list * Ids.Card_instance_id.t list
+  | Choose_search_land of Ids.Card_instance_id.t list * bool
+  | Choose_library_end of Ids.Card_instance_id.t
+  | Choose_waker_card of Ids.Card_instance_id.t list
+  | Choose_library_order of Ids.Card_instance_id.t list list
+  | Choose_equipment of equipment_choice * Ids.Card_instance_id.t list
+  | Choose_activation_payment of
+      { obj_id : Ids.Card_instance_id.t
+      ; ability : Dsl.Activated_ability_def.t
+      ; target : Action.Target.t option
+      ; candidates : payment_option list
+      }
+
   | Modal_spell_cast of
       { stack_id : Ids.Stack_item_id.t
       ; modes : (string * Target_spec.t * Dsl.Effect.t) list
@@ -116,19 +147,17 @@ type choice_continuation =
       }
   | Choose_x_ability_activate of
       { obj_id : Ids.Card_instance_id.t
-      ; ability_index : int
+      ; ability : Dsl.Activated_ability_def.t
       ; target : Action.Target.t option
       ; x_options : int list
-      }
-  | Choose_donation_recipient of
-      { controller : Seat.t
-      ; source_id : Ids.Card_instance_id.t
-      ; donated_id : Ids.Card_instance_id.t
-      ; recipients : Seat.t list
       }
   | Choose_trigger_target of
       { stack_id : Ids.Stack_item_id.t
       ; candidates : Action.Target.t list
+      }
+  | Choose_vivi_mana of
+      { obj_id : Ids.Card_instance_id.t
+      ; splits : (int * int) list
       }
 
 type player_state =
@@ -150,6 +179,9 @@ type player_state =
   ; mutable drew_from_empty_library : bool
   ; mutable cards_drawn_this_turn : int
   ; mutable spells_cast_this_turn : int
+  ; mutable instants_sorceries_cast : int
+  ; mutable great_work_access : bool
+  ; mutable bauble_draws : Ids.Card_instance_id.t list
   ; mutable life_gained_this_turn : int
   ; mutable life_lost_this_turn : int
   ; mutable noncombat_damage_dealt_to_opps_this_turn : int
@@ -157,7 +189,11 @@ type player_state =
   ; mutable teferis_protection_active : bool
   ; mutable no_max_hand_size_forever : bool
   ; mutable emry_castable_artifact : Ids.Card_instance_id.t option
-  ; mutable arcane_denial_next_upkeep_draws : int
+  ; mutable denial_draws : (Ids.Card_instance_id.t * bool) list
+  ; mutable locust_returns : (Ids.Card_instance_id.t * int) list
+  ; mutable hexproof_this_turn : bool
+  ; mutable rad_counters : int
+  ; mutable phased_attachments : Ids.Card_instance_id.t list
   }
 
 type combat_damage_stage =
@@ -169,6 +205,8 @@ type combat_damage_stage =
 
 type combat_state =
   { mutable attackers_declared : bool
+  ; mutable walker_targets : Ids.Card_instance_id.t Ids.Card_instance_id.Map.t
+  ; mutable walker_choices_done : bool
   ; mutable attacks : Action.Attack_assignment.t list
   ; mutable defenders_to_block : Seat.t list
   ; mutable blockers_declared : bool
@@ -221,6 +259,8 @@ type t =
   ; mutable active_effects : Cr_layers.Continuous_effect.t list
   ; mutable effect_provenance : (Seat.t * string * Ids.Stack_item_id.t option) Int.Map.t
   ; mutable commanders_pending_cz_sba : Ids.Card_instance_id.t list
+  ; mutable extra_turns : Seat.t list
+  ; mutable resume_turn : Seat.t option
   ; mutable turn : int
   ; mutable active_seat : Seat.t
   ; mutable priority_seat : Seat.t
@@ -249,12 +289,11 @@ type t =
   ; mutable recent_log_rev : string list
   ; state_hash_counts : int Int.Table.t
   ; mutable outcome : Event.Game_outcome.t option
-  ; mutable exquisite_sanguine_ticks : int
-  ; mutable in_exquisite_sanguine_shortcut : bool
   ; mutable eval_cache :
       (eval_cache_key * Evaluated_characteristics.t Ids.Card_instance_id.Map.t) option
   ; mutable raw_priority_checks : int
   ; mutable auto_passes_compressed : int
+  ; mutable prompt_reported : bool
   ; mutable decisions_requested : int
   ; mutable tier_1_decisions : int
   ; mutable tier_2_decisions : int
@@ -367,6 +406,8 @@ let shuffle_ids rng ids =
 
 let empty_combat () =
   { attackers_declared = false
+  ; walker_targets = Ids.Card_instance_id.Map.empty
+  ; walker_choices_done = false
   ; attacks = []
   ; defenders_to_block = []
   ; blockers_declared = false
@@ -391,4 +432,42 @@ let reject t seat reason =
   t.illegal_actions_rejected <- t.illegal_actions_rejected + 1;
   ignore (emit t (Illegal_action_rejected { seat; reason }) : Ids.Event_seq.t);
   Error reason
+;;
+
+(* Decisions suspend resolution locally. Only the ordered option indices travel
+   over the wire and into the replay. Never capture an external source of state. *)
+let choose t seat header ~min ~max options resume =
+  let max_choices = Int.min max (List.length options) in
+  let min_choices = Int.min min max_choices in
+  if max_choices = 0 then resume []
+  else (
+    assert (Option.is_none t.pending_prompt);
+    t.pending_prompt <- Some (seat, Choose_options { header; min_choices; max_choices; options });
+    let context = t.resolving_stack_context in
+    t.pending_continuation <- Some (Resume_choice (fun indices ->
+      let previous = t.resolving_stack_context in
+      t.resolving_stack_context <- context;
+      Exn.protect ~f:(fun () -> resume indices)
+        ~finally:(fun () -> t.resolving_stack_context <- previous))))
+;;
+
+let choose_one t seat header options f =
+  choose t seat header ~min:1 ~max:1 options (function i :: _ -> f i | [] -> ())
+;;
+
+let choose_cards t seat header ~min ~max ids f =
+  let options =
+    List.map ids ~f:(fun id ->
+      sprintf "%s (#%d)" (Cr_object.current_face (obj_exn t id)).name (Ids.Card_instance_id.to_int id))
+  in
+  choose t seat header ~min ~max options (fun indices -> f (List.map indices ~f:(List.nth_exn ids)))
+;;
+
+let rec after_choice t f =
+  match t.pending_continuation with
+  | Some (Resume_choice resume) ->
+    t.pending_continuation <- Some (Resume_choice (fun indices ->
+      resume indices;
+      after_choice t f))
+  | _ -> f ()
 ;;

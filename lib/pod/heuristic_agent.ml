@@ -103,6 +103,14 @@ let score_choice (view : View.Seat_view.t) (persona : Persona.t) (choice : Actio
       | _ -> -10)
     else if String.equal card_name "Supreme Verdict" || String.equal card_name "Damnation"
     then if opp_creatures >= my_creatures + 2 then 88 else -20
+    else if String.is_prefix card_name ~prefix:"Activate:"
+            && List.exists
+                 [ "Vivi Ornitier"; "Tap an artifact: Add"; "Choose a player to add"
+                 ; "Equip {0}"; "Switch power and toughness"; "Remove from combat"
+                 ; "Ghost Town"; "Tap another artifact or creature"; "Tap a creature: Add"
+                 ]
+                 ~f:(fun substring -> String.is_substring card_name ~substring)
+    then -10
     else if String.equal card_name "Overrun" || String.equal card_name "Heroic Charge"
     then if my_creatures >= 2 && Phase.is_main view.phase then 84 else -10
     else (

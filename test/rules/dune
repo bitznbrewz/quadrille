@@ -2,6 +2,7 @@
  (name quadrille_rules_test)
  (inline_tests
   (deps
+   (file oracle_costs.txt)
    (file ../../data/playgroup_pod.json)))
  (libraries
   async

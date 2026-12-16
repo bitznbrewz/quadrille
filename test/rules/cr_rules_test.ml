@@ -73,151 +73,8 @@ let%expect_test "playgroup_pod.json 400-card / 301-unique-card DSL coverage audi
      then "none"
      else String.concat ~sep:", " report.fallback_names);
   [%expect {|
-    Total cards: 400 (Full: 245 [61.3%], Partial: 155 [38.8%], Fallback: 0) | Unique: 301 (Full: 158 [52.5%], Partial: 143 [47.5%], Fallback: 0)
-    Partial cards (143):
-      - Aether Spellbomb: bounce target restricted to opponent creatures
-      - Aetherflux Reservoir: 50-damage beam targets only opponents instead of any target
-      - Anguished Unmaking: target restricted to opponent nonland permanents
-      - Arcane Denial: countered spell's controller automatically draws 2 at next upkeep instead of 'may draw up to two'
-      - Archaeomancer's Map: omits opponent-land-ETB land-drop trigger and auto-picks Plains
-      - Archmage Emeritus: triggers on casting instant/sorcery only; does not trigger on copies
-      - Astarion, the Decadent: engine-fixed choice between Feed and Friends instead of player modal choice
-      - Bazaar Trader: recipient restricted to opponents and chosen on resolution instead of on activation
-      - Birgi, God of Storytelling: omits Harnfel MDFC back face and boast-twice static ability
-      - Bitter Triumph: always pays 3 life (omits discard option) and targets only opponent creatures
-      - Black Market Connections: engine-fixed mode selection; omits Hire a Mercenary 3/2 Shapeshifter mode
-      - Bloodchief Ascension: optional 'may' on both triggers is auto-accepted
-      - Boggart Trawler: MDFC 3-life bolt payment auto-decided and ETB exile restricted to opponents
-      - Bojuka Bog: target player restricted to opponents (cannot target self)
-      - Bolas's Citadel: sacrifice-10-nonlands ability auto-picks permanents and top peek not in Seat_view
-      - Brainstorm: put-back cards and order are engine-chosen instead of player-chosen
-      - Brightclimb Pathway: modeled as dual land instead of choosing MDFC front/back face on play
-      - Buried Ruin: auto-picks first artifact in graveyard instead of player-chosen target
-      - Chandra's Incinerator: burn trigger targets only opponent creatures (omits planeswalkers)
-      - Chaos Warp: target restricted to opponent nonland permanents instead of any permanent
-      - Clever Concealment: phases out all own nonlands instead of player-chosen subset
-      - Collector's Vault: loot discard is engine-chosen instead of player-chosen
-      - Consecrated Sphinx: optional 'may draw two' trigger is auto-accepted
-      - Consider: surveil 1 uses heuristic instead of player choice
-      - Coruscation Mage: Offspring {2} mechanic not implemented
-      - Coveted Falcon: Disguise {1}{U} and face-up mass-donation trigger not implemented
-      - Cryogen Relic: sacrifice ability requires a tapped creature target instead of 'up to one'
-      - Curiosity: enchant target restricted to own creatures and 'may draw' auto-accepted
-      - Damn: non-overload target restricted to opponent creatures
-      - Darksteel Mutation: enchant target restricted to opponent creatures
-      - Dawn's Truce: always gifts first opponent (no gift choice) and omits player hexproof
-      - Dig Through Time: takes top 2 of 7 instead of player-chosen 2 cards and bottom order
-      - Drown in the Loch: target for chosen mode is auto-selected instead of player-chosen
-      - Emry, Lurker of the Loch: activated ability auto-picks first artifact in graveyard instead of player-chosen target
-      - End the Festivities: omits 1 damage to opponents' planeswalkers
-      - Expressive Iteration: top-3 assignment (hand/exile/bottom) is engine-fixed instead of player-chosen
-      - Exquisite Blood: infinite combo with Sanguine Bond uses a name-keyed shortcut after 4 ticks
-      - Faithless Looting: discard 2 is engine-chosen instead of player-chosen
-      - Farewell: exile-graveyards mode exiles opponents' graveyards only instead of all graveyards
-      - Fell the Profane: MDFC 3-life bolt payment auto-decided and targets only opponent creatures (omits planeswalkers)
-      - Flame Jab: Retrace casting from graveyard not implemented
-      - Forbidden Orchard: Spirit token trigger gives token to first opponent instead of player-chosen target opponent
-      - Forked Bolt: always deals 2 to one target; cannot divide 1+1 among two targets
-      - Frantic Search: discard 2 and untap 3 lands are engine-chosen instead of player-chosen
-      - Geier Reach Sanitarium: opponents do not discard and controller discard is engine-chosen
-      - Generous Gift: target restricted to opponent nonland permanents instead of any permanent
-      - Gifts Ungiven: takes top 4 cards and splits 2/2 automatically without search or opponent choice
-      - Gitaxian Probe: omits revealing target player's hand to caster
-      - Godless Shrine: shock payment auto-decided (pays 2 life if life > 6) instead of player-chosen
-      - Golbez, Crystal Collector: surveil 1 is heuristic and end-step return auto-picks first creature in graveyard
-      - Grapeshot: Storm copies reuse original target instead of allowing new targets per copy
-      - Grasp of Fate: ETB auto-picks one nonland per opponent instead of player-chosen targets
-      - Haliya, Guided by Light: Warp {W} alternative casting/exile mechanic not implemented
-      - Hallowed Fountain: shock payment auto-decided (pays 2 life if life > 6) instead of player-chosen
-      - Harmless Offering: donation recipient chosen on resolution instead of on cast
-      - Heliod, the Radiant Dawn: Transform ability and back face not implemented; ETB auto-picks graveyard enchantment
-      - Humble Defector: donation recipient chosen on resolution instead of as activation target
-      - Imotekh the Stormlord: Grand Strategist omits granting menace and targets any own creature instead of another artifact creature
-      - Infernal Grasp: target restricted to opponent creatures
-      - Jeska's Will: mana mode hardcodes 4 {R} instead of opponent hand size and dual-mode not gated by commander
-      - Karlov of the Ghost Council: exile ability target restricted to opponent creatures
-      - Key to the City: discard cost is engine-chosen and unblockable target restricted to own creatures
-      - Khârn the Betrayer: Berzerker forced combat omitted and damage-prevention transfer picks first opponent
-      - Kwain, Itinerant Meddler: optional 'may draw' for each player is auto-accepted
-      - Liberator, Urza's Battlethopter: grow trigger omits mana-spent > power condition
-      - Loran of the Third Path: ETB destroy restricted to opponent artifacts/enchantments
-      - Metallic Rebuke: opponent's optional {3} payment is auto-paid if affordable
-      - Metalwork Colossus: sacrifice-2-artifacts cost auto-picks artifacts instead of player choice
-      - Minds Aglow: Join Forces opponent payments not implemented and mana cost omits X scaling
-      - Mishra's Bauble: draws immediately instead of next upkeep and omits library peek
-      - Moonsnare Prototype: channel always bottoms without owner's top/bottom choice
-      - Mystic Forge: top-of-library peek is not exposed in Seat_view
-      - Mystic Sanctuary: auto-picks first instant/sorcery in graveyard instead of player-chosen may trigger
-      - Necron Deathmark: mill 3 always targets controller instead of target player
-      - Nelly Borca, Impulsive Accuser: goads only target instead of all suspected creatures and omits opponent-combat-damage draw trigger
-      - Niv-Mizzet, Ghost Counsel: life-gain trigger auto-pays capped at 3 life instead of optional full payment
-      - Oath of Lieges: omits fewer-lands condition, searches for controller instead of active player, and auto-picks basic
-      - Ophidian Eye: enchant target restricted to own creatures and 'may draw' auto-accepted
-      - Opt: scry 1 uses heuristic instead of player choice
-      - Otawara, Soaring City: channel target restricted to opponent nonland permanents
-      - Path to Exile: auto-picks first basic land without optional 'may' choice; target restricted to opponent creatures
-      - Pendant of Prosperity: opponent on ETB is not player-chosen and omits optional land drops from hand
-      - Phyrexian Reclamation: auto-picks first creature in graveyard instead of player-chosen target
-      - Pinnacle Monk: MDFC 3-life bolt payment auto-decided and ETB auto-picks graveyard instant/sorcery
-      - Ponder: omits top-3 reorder and optional shuffle (draws 1 directly)
-      - Pongify: target restricted to opponent creatures
-      - Preordain: scry 2 uses heuristic instead of player choice
-      - Promise of Loyalty: kept creature per player is engine-chosen instead of chosen by each player
-      - Psychic Frog: discard and graveyard-exile costs are engine-chosen instead of player-chosen
-      - Reckoner Bankbuster: Vehicle Crew 3 ability not implemented
-      - Repercussion: approximates damage as life loss rather than damage dealt by Repercussion
-      - Revival: omits Revenge split half and auto-picks graveyard creature for Revival
-      - Riverglide Pathway: modeled as dual land instead of choosing MDFC front/back face on play
-      - Role Reversal: opponent permanent to exchange is auto-selected instead of player-chosen
-      - Sacred Foundry: shock payment auto-decided (pays 2 life if life > 6) instead of player-chosen
-      - Sai, Master Thopterist: sacrifice-2-artifacts cost auto-picks artifacts instead of player choice
-      - Sanguine Bond: infinite combo with Exquisite Blood uses a name-keyed shortcut after 4 ticks
-      - Scalding Tarn: auto-picks first Island/Mountain in library instead of player-chosen search
-      - Scene of the Crime: omits tap-creature-for-any-color mana ability
-      - Sea Gate Restoration: MDFC 3-life bolt payment auto-decided instead of player-chosen
-      - Sensei's Divining Top: {1} top-3 library reorder is a no-op (no reorder choice in Engine_intf)
-      - Shadowy Backstreet: surveil 1 uses heuristic instead of player choice
-      - Sheoldred's Edict: planeswalker sacrifice mode is Nop and creature sacrifices are engine-chosen
-      - Sigil of Sleep: bounce target not restricted to the specific player dealt damage
-      - Sink into Stupor: MDFC 3-life bolt payment auto-decided instead of player-chosen
-      - Smash to Dust: target for chosen mode is auto-selected instead of player-chosen
-      - Sokrates, Athenian Teacher: Sokratic Dialogue target restricted to opponent creatures
-      - Sorin of House Markov: Transform into Sorin, Ravenous Neonate planeswalker back face not implemented
-      - Soul-Guide Lantern: ETB graveyard exile auto-picks first graveyard card instead of player-chosen target
-      - Starfall Invocation: Gift a card choice and creature reanimation not implemented
-      - Steam Vents: shock payment auto-decided (pays 2 life if life > 6) instead of player-chosen
-      - Stiltzkin, Moogle Merchant: donation recipient chosen on resolution instead of on activation
-      - Storm-Kiln Artist: Magecraft triggers on casting instant/sorcery only; does not trigger on copies
-      - Struggle for Project Purity: always chooses Brotherhood (omits Enclave mode) and hardcodes Draw 2 instead of scaling with opponent draws
-      - Suture Priest: gain-1 trigger also fires on own artifacts and omits optional 'may' choice
-      - Swords to Plowshares: target restricted to opponent creatures
-      - Tandem Lookout: Soulbond pairing mechanic not implemented
-      - Teferi's Protection: omits protection-from-everything targeting immunity and attached-aura phasing details
-      - Tezzeret, Master of the Bridge: Card_type.t encodes planeswalkers as Artifact (affected by artifact effects); omits -8 ultimate, planeswalker combat targeting, and -3 auto-picks GY artifact
-      - The Locust God: loot discard is engine-chosen and dies trigger returns immediately instead of next end step
-      - The Reality Chip: top-of-library peek not exposed in Seat_view and standalone unattach not offered
-      - Thirst for Knowledge: artifact-vs-two-card discard choice is engine-chosen
-      - Thundering Falls: surveil 1 uses heuristic instead of player choice
-      - Torrential Gearhulk: ETB auto-picks first graveyard instant and resolves directly instead of casting on stack
-      - Treasure Cruise: Delve auto-selects graveyard cards to exile instead of player choice
-      - Tribute Mage: auto-picks first matching artifact in library instead of player-chosen search
-      - Trinket Mage: auto-picks first matching artifact in library instead of player-chosen search
-      - Trouble in Pairs: extra-turn skip static has no extra-turn mechanic to interact with
-      - Twenty-Toed Toad: attack win condition executes inline during Declare_attackers instead of via stack trigger
-      - Unmarked Grave: auto-picks first nonlegendary nonland in library instead of player-chosen search
-      - Untimely Malfunction: redirect mode is Nop, can't-block targets 1 creature instead of 1-2, and modal targets are auto-selected
-      - Urabrask: Transform into The Great Work Saga back face not implemented
-      - Urza, Lord High Artificer: activated {5} spin requires paying exiled card's mana cost instead of casting for free
-      - Valakut Awakening: bottoms fixed half of hand instead of player-chosen cards
-      - Victory Chimes: always adds {C} to controller instead of player of your choice
-      - Waker of Waves: channel approximates look-2-pick-1 as heuristic surveil 1 + draw 1
-      - Watery Grave: shock payment auto-decided (pays 2 life if life > 6) instead of player-chosen
-      - Wayfarer's Bauble: auto-picks first basic land in library instead of player-chosen search
-      - Wedding Ring: omits opponent Wedding Ring mirror draw and life-gain triggers
-      - Witch Enchanter: MDFC 3-life bolt payment auto-decided instead of player-chosen
-      - Witch of the Moors: opponent sacrifices and controller graveyard return are engine-chosen
-      - Yes Man, Personal Securitron: LTB creates fixed 2 Soldiers instead of scaling with quest counters
-      - Zedruu the Greathearted: donation recipient chosen on resolution instead of as activation target
+    Total cards: 400 (Full: 400 [100.0%], Partial: 0 [0.0%], Fallback: 0) | Unique: 301 (Full: 301 [100.0%], Partial: 0 [0.0%], Fallback: 0)
+    Partial cards (0):
     Fallback cards (0): none
     |}]
 ;;
@@ -1094,7 +951,22 @@ let%expect_test "Exquisite Blood + Sanguine Bond: true stack loop wins when unin
      Cr_engine.apply_action eng Seat_1 (Choose_legal_index { index = idx; mana_constraint = None })
      |> Result.ok_or_failwith
    | _ -> assert false);
-  Cr_engine.Inspect.resolve_all_stack eng;
+  Cr_engine.set_check_invariants eng true;
+  let rec resolve_triggers limit =
+    assert (limit > 0);
+    match Cr_engine.advance eng with
+    | Finished _ -> ()
+    | Needs_decision { seat; prompt; _ } ->
+      let action = match prompt with
+        | Priority _ -> Action.Pass { standing_yield = None }
+        | Choose_options _ -> Choose_option_indices [ 0 ]
+        | _ -> assert false
+      in
+      Cr_engine.apply_action eng seat action |> Result.ok_or_failwith;
+      resolve_triggers (limit - 1)
+    | _ -> assert false
+  in
+  resolve_triggers 1500;
   printf
     "Uninterrupted Exquisite+Sanguine outcome: %s\n"
     (Sexp.to_string ([%sexp_of: Event.Game_outcome.t option] (Cr_engine.Inspect.outcome eng)));
@@ -1239,6 +1111,7 @@ let%expect_test "Zedruu activates {U}{R}{W} to transfer control (Layer 2) and tr
         |> Result.ok_or_failwith
       | _ -> assert false)
    | _ -> assert false);
+  Cr_engine.Inspect.resolve_all_stack eng;
   let gift_ev = Cr_engine.Inspect.evaluated_object eng gift.id |> Option.value_exn in
   printf
     "After Zedruu donation: owner=%s controller=%s\n"
@@ -1634,6 +1507,7 @@ let%expect_test "Combat (First strike, Deathtouch+Trample, Menace), MDFCs, and M
      printf "Modal Sheoldred's Edict options=%d\n" (List.length options);
      Cr_engine.apply_action eng4 Seat_3 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
      Cr_engine.Inspect.resolve_all_stack eng4;
+     Cr_engine.apply_action eng4 Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
      printf "After mode 0 (sac nontoken): Seat_0 Strix zone=%s\n" (Zone.to_string _victim.zone)
    | _ -> assert false);
   [%expect
@@ -1925,12 +1799,12 @@ let%expect_test "Headless 4-player Commander game on data/playgroup_pod.json wit
     Events recorded > 50: true
     Turns elapsed >= 4: true
     Tier-0 compression > 30%: true
-    Game 1001: outcome=(Winner Seat_2) | has_winner=true | turns=12 | elims=[Seat_0 -> Seat_1 -> Seat_3]
+    Game 1001: outcome=(Winner Seat_1) | has_winner=true | turns=12 | elims=[Seat_3 -> Seat_2 -> Seat_0]
     Batch games played=4 failed=0 finished_with_winner=4
-      Batch[0]: (Winner Seat_3) in 10 turns | elims=[Seat_0 -> Seat_1 -> Seat_2]
-      Batch[1]: (Winner Seat_2) in 10 turns | elims=[Seat_3 -> Seat_0 -> Seat_1]
-      Batch[2]: (Winner Seat_3) in 11 turns | elims=[Seat_0 -> Seat_1 -> Seat_2]
-      Batch[3]: (Winner Seat_1) in 23 turns | elims=[Seat_0 -> Seat_2 -> Seat_3]
+      Batch[0]: (Winner Seat_1) in 15 turns | elims=[Seat_2 -> Seat_0 -> Seat_3]
+      Batch[1]: (Winner Seat_3) in 8 turns | elims=[Seat_0 -> Seat_1 -> Seat_2]
+      Batch[2]: (Winner Seat_2) in 16 turns | elims=[Seat_1 -> Seat_0 -> Seat_3]
+      Batch[3]: (Winner Seat_1) in 15 turns | elims=[Seat_0 -> Seat_2 -> Seat_3]
     |}]
 ;;
 
@@ -1942,7 +1816,7 @@ let pass_until_phase_or_prompt eng ~stop_on =
   let guard = ref 0 in
   let rec loop () =
     incr guard;
-    if !guard > 200 then failwith "pass_until_phase_or_prompt exceeded guard";
+    if !guard > 1200 then failwith "pass_until_phase_or_prompt exceeded guard";
     match Cr_engine.advance eng with
     | Finished _ as r -> r
     | Needs_talk _ -> loop ()
@@ -2121,6 +1995,7 @@ let%expect_test "Item 3: Kambal & Polluted Bonds drain only the triggering oppon
     (pass_until_phase_or_prompt eng3 ~stop_on:(fun _ _ ->
        List.is_empty (Cr_engine.Inspect.stack_labels eng3))
      : Engine_intf.Step_result.t);
+  Cr_engine.apply_action eng3 Seat_1 (Choose_option_indices [ 1 ]) |> Result.ok_or_failwith;
   printf
     "Niv-Mizzet tap (Seat_1): %d/%d/%d/%d (Seat_1 hand +%d via Niv-Mizzet trigger)\n"
     (Cr_engine.Inspect.life eng3 Seat_0)
@@ -2168,6 +2043,7 @@ let%expect_test "Item 4: CR 400.7 zone change clears Set_controller and MDFC cop
        | _ -> false)
      : Engine_intf.Step_result.t);
   Cr_engine.apply_action eng Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
+  Cr_engine.Inspect.resolve_all_stack eng;
   let ctrl_after_donate =
     (Cr_engine.Inspect.evaluated_object eng ring.id |> Option.value_exn).controller
   in
@@ -2346,6 +2222,7 @@ let%expect_test "Item 5: CR 800.4a elimination returns donated permanent to owne
        | _ -> false)
      : Engine_intf.Step_result.t);
   Cr_engine.apply_action eng Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
+  Cr_engine.Inspect.resolve_all_stack eng;
   (* Now eliminate Seat_1 via SBA (life = 0) *)
   Cr_engine.Inspect.set_life eng Seat_1 0;
   Cr_engine.Inspect.run_sbas_and_flush_triggers eng;
@@ -2585,6 +2462,7 @@ let%expect_test "Item 11: Path to Exile only fetches true basic lands; effect/MD
     (pass_until_phase_or_prompt eng ~stop_on:(fun _ _ ->
        List.is_empty (Cr_engine.Inspect.stack_labels eng))
      : Engine_intf.Step_result.t);
+  Cr_engine.apply_action eng Seat_1 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
   let seat1_bf_lands =
     Cr_engine.Inspect.battlefield eng
     |> List.filter ~f:(fun o -> Seat.equal o.controller Seat_1 && Card.Oracle_card.is_land o.oracle)
@@ -2607,6 +2485,7 @@ let%expect_test "Item 11: Path to Exile only fetches true basic lands; effect/MD
      Cr_engine.apply_action eng2 Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
      |> Result.ok_or_failwith
    | _ -> assert false);
+  Cr_engine.apply_action eng2 Seat_0 (Choose_option_indices [ 1 ]) |> Result.ok_or_failwith;
   ignore
     (pass_until_phase_or_prompt eng2 ~stop_on:(fun _ _ ->
        List.is_empty (Cr_engine.Inspect.stack_labels eng2))
@@ -2706,7 +2585,7 @@ let%expect_test "Item 12: Bloodchief Ascension checks >= 2 opponent life loss an
     |}]
 ;;
 
-let%expect_test "Item 15: Exquisite Blood + Sanguine Bond shortcut honors Teferi's Protection" =
+let%expect_test "Item 15: Exquisite Blood + Sanguine Bond normal trigger resolution honors Teferi's Protection" =
   let pod = load_playgroup_pod () in
   let eng = make_test_engine () in
   let _eb = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 (find_pod_card pod "Exquisite Blood") in
@@ -2849,6 +2728,7 @@ let%expect_test "Item 17: Player-chosen Toxic Deluge X, Zedruu recipient, Sangui
      Cr_engine.apply_action eng2 Seat_0 (Choose_option_indices [ idx_s2 ])
      |> Result.ok_or_failwith
    | _ -> assert false);
+  Cr_engine.Inspect.resolve_all_stack eng2;
   printf
     "Zedruu player-chosen recipient: controller=%s\n"
     (Seat.to_string (Cr_engine.Inspect.evaluated_object eng2 gift.id |> Option.value_exn).controller);
@@ -3155,7 +3035,8 @@ let%expect_test "Item 14: Otawara channel cost reduction accepted + randomized c
       else (
         match Cr_engine.advance g with
         | Finished (Winner _) -> incr winner_games
-        | Finished _ -> incr turn_cap_draws
+        | Finished (Draw_turn_limit _) -> incr turn_cap_draws
+        | Finished (Draw_loop_detected _) -> failwithf "Unexpected loop on seed %d" seed ()
         | Needs_talk _ -> play ()
         | Needs_decision { seat; prompt; _ } ->
           (match prompt with
@@ -3245,9 +3126,7 @@ let%expect_test "Item 14: Otawara channel cost reduction accepted + randomized c
     !winner_games
     !turn_cap_draws;
   [%expect
-    {|
-    Otawara reduced channel=true | Random combat+priority (10 seeds): actions>100=true attacks>0=true blocks>0=true rejected_priority=0 winners=10 turn_cap_draws=0
-    |}]
+    {| Otawara reduced channel=true | Random combat+priority (10 seeds): actions>100=true attacks>0=true blocks>0=true rejected_priority=0 winners=10 turn_cap_draws=0 |}]
 ;;
 
 (* ========================================================================= *)
@@ -3454,6 +3333,7 @@ let%expect_test "Review 2 Items 4 & 6: Dead player's Grasp-exiled permanent neve
     (pass_until_phase_or_prompt eng2 ~stop_on:(fun _ _ ->
        List.is_empty (Cr_engine.Inspect.stack_labels eng2))
      : Engine_intf.Step_result.t);
+  Cr_engine.apply_action eng2 Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
   let pend_ctrl_before = pend.controller in
   Cr_engine.Inspect.set_life eng2 Seat_1 0;
   Cr_engine.Inspect.run_sbas_and_flush_triggers eng2;
@@ -4356,6 +4236,10 @@ let%expect_test "CR 111.8 & CR 704.5d: Grasp of Fate exiled token ceases to exis
      |> Result.ok_or_failwith
    | _ -> assert false);
   Cr_engine.Inspect.resolve_all_stack eng;
+  for _ = 1 to 3 do
+    Cr_engine.apply_action eng Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith
+  done;
+  Cr_engine.Inspect.resolve_all_stack eng;
   Cr_engine.Inspect.run_sbas_and_flush_triggers eng;
   Cr_engine.invariant eng;
   let elephant_after_exile = Cr_engine.Inspect.find_object eng elephant.id |> Option.value_exn in
@@ -4495,9 +4379,7 @@ let%expect_test "Cr_engine.invariant and Inspect.check_hidden_info_invariant hol
   assert (decisions_checked > 0);
   printf "decisions_checked=%d turns=%d invariants_ok=true\n" decisions_checked turns;
   [%expect
-    {|
-    decisions_checked=88 turns=9 invariants_ok=true
-    |}]
+    {| decisions_checked=97 turns=9 invariants_ok=true |}]
 ;;
 
 let%expect_test "Review Cycle 1 regressions: H1 (CR 800.4j active-seat elimination), H2 (Humble Defector self-mill clears prompt), M1 (Choose_options error preserves prompt), M2 (hidden-info invariant with 2 revealed + 1-card library)" =
@@ -4541,7 +4423,7 @@ let%expect_test "Review Cycle 1 regressions: H1 (CR 800.4j active-seat eliminati
     (Cr_engine.Inspect.is_alive eng_h1 Seat_0)
     (Cr_engine.Inspect.turn eng_h1)
     (Seat.to_string h1_next_seat);
-  (* H2: Humble Defector draws from 1-card library -> queues Choose_donation_recipient before SBA kills controller *)
+  (* H2: Humble Defector selects the recipient, then draws from a one-card library *)
   let eng_h2 = make_test_engine ~seed:702 () in
   Cr_engine.set_check_invariants eng_h2 true;
   let defector =
@@ -4731,6 +4613,7 @@ let%expect_test "Phase 2 review fixes: forced sacrifice, Toxic Deluge -X/-X, vol
      Cr_engine.apply_action eng_sac Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith
    | _ -> assert false);
   Cr_engine.Inspect.resolve_all_stack eng_sac;
+  Cr_engine.apply_action eng_sac Seat_1 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
   let _, sac_deeds = Event.extract_public_deeds_since ~after_seq:0 (Cr_engine.events eng_sac) in
   let sac_ok =
     Zone.equal opp_bear.zone Graveyard
@@ -4834,6 +4717,8 @@ let%expect_test "Phase 2 review fixes: forced sacrifice, Toxic Deluge -X/-X, vol
       | _ -> false)
   in
   cast_card eng_tax Seat_1 rebuke.id ~target:(Action.Target.Stack_item bear_sid) ();
+  Cr_engine.Inspect.resolve_all_stack eng_tax;
+  Cr_engine.apply_action eng_tax Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
   Cr_engine.Inspect.resolve_all_stack eng_tax;
   let _, tax_deeds = Event.extract_public_deeds_since ~after_seq:0 (Cr_engine.events eng_tax) in
   let tax_ok =
@@ -5183,3 +5068,1141 @@ let%expect_test "Phase 2 Review Cycle 3 regression (L1): bouncing opponent's Com
     on_bf=true redirected_to_cz=true has_removed_deed=true deed_tracker_ok=true
     |}]
 ;;
+
+let%expect_test "CR 605.3b: Vivi Ornitier {0} activated mana ability shows up, prompts U/R split, resolves off-stack, works tapped, enforces once-per-turn & your-turn-only" =
+  let pod = load_playgroup_pod () in
+  let eng = make_test_engine ~seed:707 () in
+  Cr_engine.set_check_invariants eng true;
+  let vivi =
+    Cr_engine.Inspect.put_on_battlefield
+      eng
+      ~owner:Seat_0
+      (find_pod_card pod "Vivi Ornitier")
+  in
+  let island =
+    Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Island")
+  in
+  let has_vivi_act choices =
+    List.find_mapi choices ~f:(fun idx c ->
+      match c with
+      | Action.Legal_choice.Cast_spell { card_id; card_name; _ }
+        when Ids.Card_instance_id.equal card_id vivi.id -> Some (idx, card_name)
+      | _ -> None)
+  in
+  (* 1. Power 0 (base 0/3): do not offer 0-mana no-op activation *)
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
+  Cr_engine.Inspect.set_hold_priority eng Seat_0 true;
+  let at_power_0 =
+    match Cr_engine.advance eng with
+    | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+      Option.is_some (has_vivi_act choices)
+    | _ -> assert false
+  in
+  (* 2. Put +3/+3 counters on Vivi and tap Vivi (summoning sick + tapped still legal for {0}!) *)
+  Cr_object.add_counters vivi Plus_one 3;
+  vivi.tapped <- true;
+  vivi.summoning_sick <- true;
+  (* Check opponent's turn: must NOT be legal (Your_turn_only) *)
+  Cr_engine.Inspect.set_phase eng ~active:Seat_1 Upkeep;
+  Cr_engine.Inspect.set_hold_priority eng Seat_1 false;
+  let on_opp_turn =
+    match Cr_engine.advance eng with
+    | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+      Option.is_some (has_vivi_act choices)
+    | _ -> assert false
+  in
+  (* 3. Back to Seat_0 Upkeep: Vivi tapped + power 3 counts in open_mana_sources and shows ACT *)
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Upkeep;
+  let open_before = Cr_engine.Inspect.open_mana_sources eng Seat_0 in
+  let opt_card = Cr_engine.Inspect.put_in_hand eng ~owner:Seat_0 (find_pod_card pod "Opt") in
+  (* Cast Opt ({U}) — solver should tap Island and preserve Vivi's once-per-turn activation! *)
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id opt_card.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action
+       eng
+       Seat_0
+       (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  Cr_engine.Inspect.resolve_all_stack eng;
+  Cr_engine.apply_action eng Seat_0 (Choose_option_indices []) |> Result.ok_or_failwith;
+  let island_tapped_not_vivi = island.tapped && vivi.activated_this_turn = 0 in
+  (* Vivi now has +4/+4 (power 4) from casting Opt! Activate Vivi explicitly. *)
+  let act_label, prompt_options =
+    match Cr_engine.advance eng with
+    | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+      let idx, label = has_vivi_act choices |> Option.value_exn in
+      Cr_engine.apply_action
+        eng
+        Seat_0
+        (Choose_legal_index { index = idx; mana_constraint = None })
+      |> Result.ok_or_failwith;
+      (match Cr_engine.advance eng with
+       | Needs_decision
+           { seat = Seat_0; prompt = Choose_options { options; min_choices = 1; max_choices = 1; _ }; _ } ->
+         (* Pick index 2 -> "2 {U}, 2 {R}" *)
+         Cr_engine.apply_action eng Seat_0 (Choose_option_indices [ 2 ])
+         |> Result.ok_or_failwith;
+         label, options
+       | _ -> assert false)
+    | _ -> assert false
+  in
+  let stack_empty_cr605 = List.is_empty (Cr_engine.Inspect.stack_entries eng) in
+  let pool = Cr_engine.Inspect.mana_pool eng Seat_0 in
+  let open_after = Cr_engine.Inspect.open_mana_sources eng Seat_0 in
+  (* Once per turn: Vivi ACT must no longer appear on Seat_0's next priority check *)
+  let still_offered_after =
+    match Cr_engine.advance eng with
+    | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+      Option.is_some (has_vivi_act choices)
+    | _ -> assert false
+  in
+  (* 4. Auto-pay fallback: on a fresh engine with no lands and power-2 Vivi, casting a 2-mana
+     spell uses Vivi_power_mana and sets activated_this_turn = 1 so ACT is consumed. *)
+  let eng2 = make_test_engine ~seed:708 () in
+  Cr_engine.set_check_invariants eng2 true;
+  let vivi2 =
+    Cr_engine.Inspect.put_on_battlefield
+      eng2
+      ~owner:Seat_0
+      (find_pod_card pod "Vivi Ornitier")
+  in
+  Cr_object.add_counters vivi2 Plus_one 2;
+  vivi2.tapped <- true;
+  let rift2 =
+    Cr_engine.Inspect.put_in_hand eng2 ~owner:Seat_0 (find_pod_card pod "Cyclonic Rift")
+  in
+  let opp_perm =
+    Cr_engine.Inspect.put_on_battlefield eng2 ~owner:Seat_1 (find_pod_card pod "Sol Ring")
+  in
+  Cr_engine.Inspect.set_phase eng2 ~active:Seat_0 Precombat_main;
+  Cr_engine.Inspect.set_hold_priority eng2 Seat_0 true;
+  (match Cr_engine.advance eng2 with
+   | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+     let idx =
+       find_choice_idx choices ~f:(function
+         | Cast_spell { card_id; target = Some (Permanent tid); _ } ->
+           Ids.Card_instance_id.equal card_id rift2.id
+           && Ids.Card_instance_id.equal tid opp_perm.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action
+       eng2
+       Seat_0
+       (Choose_legal_index { index = idx; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _ -> assert false);
+  let autopay_consumed_vivi = vivi2.activated_this_turn = 1 in
+  let autopay_act_gone =
+    match Cr_engine.advance eng2 with
+    | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+      not
+        (List.exists choices ~f:(function
+           | Action.Legal_choice.Cast_spell { card_id; _ } ->
+             Ids.Card_instance_id.equal card_id vivi2.id
+           | _ -> false))
+    | _ -> assert false
+  in
+  printf
+    "at_power_0=%b on_opp_turn=%b open_before=%d island_tapped_not_vivi=%b\n\
+     label=%s\n\
+     options=[%s]\n\
+     stack_empty=%b pool_u=%d pool_r=%d open_after=%d still_offered=%b\n\
+     autopay_consumed=%b autopay_act_gone=%b\n"
+    at_power_0
+    on_opp_turn
+    open_before
+    island_tapped_not_vivi
+    act_label
+    (String.concat ~sep:"; " prompt_options)
+    stack_empty_cr605
+    pool.u
+    pool.r
+    open_after
+    still_offered_after
+    autopay_consumed_vivi
+    autopay_act_gone;
+  [%expect
+    {|
+    at_power_0=false on_opp_turn=false open_before=4 island_tapped_not_vivi=true
+    label=Activate: Vivi Ornitier — Add 4 mana ({U}/{R})
+    options=[4 {U}; 3 {U}, 1 {R}; 2 {U}, 2 {R}; 1 {U}, 3 {R}; 4 {R}]
+    stack_empty=true pool_u=2 pool_r=2 open_after=4 still_offered=false
+    autopay_consumed=true autopay_act_gone=true
+    |}]
+;;
+
+module Activation_test = struct
+  module I = Cr_engine.Inspect
+
+  let setup () =
+    let t = make_test_engine ~seed:730 () in
+    Cr_engine.set_check_invariants t true;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    I.set_hold_priority t Seat_0 true;
+    t
+  ;;
+
+  let put t card = I.put_on_battlefield t ~owner:Seat_0 card
+  let artifact t name = put t (mk_card ~types:[ Artifact ] name)
+  let creature t name power = put t (mk_card ~power ~toughness:3 name)
+  let eval t (o : Cr_object.t) = I.evaluated_object t o.id |> Option.value_exn
+  let power t o = Evaluated_characteristics.effective_power (eval t o)
+
+  let action t a = Cr_engine.apply_action t Seat_0 a |> Result.ok_or_failwith
+
+  let find t ?target (o : Cr_object.t) label =
+    match Cr_engine.advance t with
+    | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+      find_choice_idx choices ~f:(function
+        | Cast_spell { card_id; card_name; target = actual; _ } ->
+          Ids.Card_instance_id.equal card_id o.id
+          && String.is_substring card_name ~substring:label
+          && Option.equal Action.Target.equal target actual
+        | _ -> false)
+    | _ -> failwith ("Expected priority for " ^ label)
+  ;;
+
+  let activate t ?target o label =
+    match find t ?target o label with
+    | Some index -> action t (Choose_legal_index { index; mana_constraint = None })
+    | None -> failwith ("Missing activation for " ^ o.oracle.name ^ " " ^ label)
+  ;;
+
+  let choose t names =
+    match Cr_engine.advance t with
+    | Needs_decision { seat = Seat_0; prompt = Choose_options { options; _ }; _ } ->
+      let indices =
+        List.map names ~f:(fun substring ->
+          List.findi options ~f:(fun _ text -> String.is_substring text ~substring)
+          |> Option.value_exn ~message:("Missing option " ^ substring)
+          |> fst)
+      in
+      action t (Choose_option_indices indices)
+    | _ -> failwith "Expected a payment or resolution choice"
+  ;;
+
+  let equip t eq (wearer : Cr_object.t) =
+    activate t ~target:(Permanent wearer.id) eq "Equip {0}";
+    I.resolve_all_stack t
+  ;;
+
+  let%test_unit "Command Tower and Arcane Signet produce nothing with no identity colors" =
+    let decks =
+      List.map Sample_decks.default_pod ~f:(fun (seat, (deck : Deck.t)) ->
+        if Seat.equal seat Seat_0
+        then (
+          let commander = mk_card ~is_legendary:true ~power:2 ~toughness:2 "Colorless commander" in
+          let mainboard =
+            List.init 99 ~f:(fun i -> mk_card ~types:[ Artifact ] (sprintf "Artifact %d" i))
+          in
+          seat, { deck with commander; mainboard })
+        else seat, deck)
+    in
+    let t = make_test_engine ~decks () in
+    Cr_engine.set_check_invariants t true;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    ignore (put t (mk_card ~types:[ Land ] "Command Tower") : Cr_object.t);
+    ignore (artifact t "Arcane Signet" : Cr_object.t);
+    assert (I.open_mana_sources t Seat_0 = 0)
+  ;;
+
+  let%test_unit "a land produces only the colors of its chosen face" =
+    let pod = load_playgroup_pod () in
+    let check front back use_back color other =
+      let t = setup () in
+      let source = I.put_in_hand t ~owner:Seat_0 (find_pod_card pod front) in
+      let spell color =
+        I.put_in_hand t ~owner:Seat_0 (mk_card ~colored:[ color ] "Test spell")
+      in
+      let yes = spell color in
+      let no = spell other in
+      let index =
+        match Cr_engine.advance t with
+        | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+          find_choice_idx choices ~f:(function
+            | Play_land { card_id; card_name } ->
+              Ids.Card_instance_id.equal card_id source.id
+              && Bool.equal (String.is_substring card_name ~substring:back) use_back
+            | _ -> false)
+          |> Option.value_exn
+        | _ -> assert false
+      in
+      action t (Choose_legal_index { index; mana_constraint = None });
+      if String.equal back "Boggart Bog" then choose t [ "Pay 3 life" ];
+      assert (String.equal (eval t source).name (if use_back then back else front));
+      assert (Option.is_some (find t yes "Test spell"));
+      assert (Option.is_none (find t no "Test spell"))
+    in
+    check "Brightclimb Pathway" "Grimclimb Pathway" false W B;
+    check "Brightclimb Pathway" "Grimclimb Pathway" true B W;
+    check "Riverglide Pathway" "Lavaglide Pathway" false U R;
+    check "Riverglide Pathway" "Lavaglide Pathway" true R U;
+    check "Boggart Trawler" "Boggart Bog" true B W
+  ;;
+
+  let%test_unit "mana activations choose a payment or recipient and bypass the stack" =
+    let t = setup () in
+    let urza = creature t "Urza, Lord High Artificer" 1 in
+    let ring = artifact t "Sol Ring" in
+    let prototype = artifact t "Moonsnare Prototype" in
+    let chimes = artifact t "Victory Chimes" in
+    let scene = put t (mk_card ~types:[ Land ] "Scene of the Crime") in
+    let helper = creature t "Helper" 1 in
+    helper.summoning_sick <- true;
+    activate t urza "Tap an artifact";
+    choose t [ "Sol Ring" ];
+    assert (ring.tapped && not urza.tapped && (I.mana_pool t Seat_0).u = 1);
+    activate t prototype "Tap another";
+    choose t [ "Helper" ];
+    assert (prototype.tapped && helper.tapped && (I.mana_pool t Seat_0).c = 1);
+    activate t scene "Tap a creature";
+    choose t [ "{G}" ];
+    assert (scene.tapped && urza.tapped && (I.mana_pool t Seat_0).g = 1);
+    activate t chimes "Choose a player";
+    choose t [ Seat.to_string Seat_2 ];
+    assert (chimes.tapped && (I.mana_pool t Seat_2).c = 1);
+    assert (List.is_empty (I.stack_entries t))
+  ;;
+
+  let%test_unit "Colossus activates from the graveyard and sacrifices exactly two chosen artifacts" =
+    let t = setup () in
+    let col = I.put_in_graveyard t ~owner:Seat_0 (mk_card ~types:[ Creature; Artifact ] "Metalwork Colossus") in
+    let saved = artifact t "Mind Stone" in
+    let a = artifact t "Sol Ring" in
+    let b = artifact t "Arcane Signet" in
+    activate t col "Return from GY";
+    assert (Result.is_error (Cr_engine.apply_action t Seat_0 (Choose_option_indices [ 0; 0 ])));
+    choose t [ "Sol Ring"; "Arcane Signet" ];
+    assert (Zone.equal saved.zone Battlefield && Zone.equal a.zone Graveyard && Zone.equal b.zone Graveyard);
+    I.resolve_all_stack t;
+    assert (Zone.equal col.zone Hand)
+  ;;
+
+  let%test_unit "crew rejects insufficient total power, taps chosen creatures and animates on resolution" =
+    let t = setup () in
+    let bank = artifact t "Reckoner Bankbuster" in
+    let a = creature t "A" 2 in
+    let b = creature t "B" 1 in
+    let c = creature t "C" 1 in
+    activate t bank "Crew 3";
+    assert (Result.is_error (Cr_engine.apply_action t Seat_0 (Choose_option_indices [ 1; 2 ])));
+    assert (not (a.tapped || b.tapped || c.tapped));
+    choose t [ "A (#"; "C (#" ];
+    assert (a.tapped && not b.tapped && c.tapped);
+    assert (not (Evaluated_characteristics.is_creature (eval t bank)));
+    I.resolve_all_stack t;
+    assert (power t bank = 4 && Evaluated_characteristics.is_creature (eval t bank))
+  ;;
+
+  let%test_unit "equip, shroud, ward, once-per-turn, detach trigger and granted untap ability" =
+    let t = setup () in
+    let a = creature t "A" 2 in
+    let b = creature t "B" 1 in
+    let armor = artifact t "Leather Armor" in
+    let gear = artifact t "Grafted Wargear" in
+    let boots = artifact t "Lightning Greaves" in
+    let mantle = artifact t "Umbral Mantle" in
+    equip t armor b;
+    assert (Evaluated_characteristics.has_keyword (eval t b) (Ward 1));
+    assert (Option.is_none (find t ~target:(Permanent a.id) armor "Equip"));
+    equip t gear a;
+    assert (power t a = 5);
+    equip t gear b;
+    assert (Zone.equal a.zone Graveyard && power t b = 4);
+    equip t mantle b;
+    equip t boots b;
+    assert (Evaluated_characteristics.has_keyword (eval t b) Haste);
+    assert (Option.is_none (find t ~target:(Permanent b.id) gear "Equip"));
+    b.tapped <- true;
+    I.add_mana t Seat_0 Colorless 3;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    activate t b "Untap: +2/+2";
+    assert (not b.tapped);
+    I.resolve_all_stack t;
+    assert (power t b = 6)
+  ;;
+
+  let%test_unit "metalcraft grants equip and Nahiri creates, attaches and recovers Equipment" =
+    let t = setup () in
+    let paladin = creature t "Puresteel Paladin" 2 in
+    let collar = artifact t "Basilisk Collar" in
+    let nahiri = artifact t "Nahiri, the Lithomancer" in
+    Cr_object.add_counters nahiri Loyalty 10;
+    ignore (artifact t "Sol Ring" : Cr_object.t);
+    ignore (artifact t "Mind Stone" : Cr_object.t);
+    equip t collar paladin;
+    activate t nahiri "-10";
+    I.resolve_all_stack t;
+    choose t [ "Decline" ];
+    let blade = List.find_exn (I.battlefield t) ~f:(fun o -> String.equal o.oracle.name "Stoneforged Blade") in
+    equip t blade paladin;
+    assert (power t paladin = 7);
+    let t = setup () in
+    let walker = artifact t "Nahiri, the Lithomancer" in
+    Cr_object.add_counters walker Loyalty 3;
+    let eq = artifact t "Lightning Greaves" in
+    activate t walker "+2";
+    assert (Cr_object.counter_count walker Loyalty = 5);
+    I.resolve_all_stack t;
+    choose t [ "Lightning Greaves" ];
+    assert (Option.is_some eq.attached_to && Option.is_none (find t walker "-2"));
+    let t = setup () in
+    let walker = artifact t "Nahiri, the Lithomancer" in
+    Cr_object.add_counters walker Loyalty 3;
+    let eq = I.put_in_graveyard t ~owner:Seat_0 (mk_card ~types:[ Artifact ] "Leather Armor") in
+    activate t walker "-2";
+    I.resolve_all_stack t;
+    choose t [ "Leather Armor" ];
+    assert (Zone.equal eq.zone Battlefield)
+  ;;
+
+  let%test_unit "Ghost Town timing and Fumarole animation and switching" =
+    let t = setup () in
+    let town = put t (mk_card ~types:[ Land ] "Ghost Town") in
+    let fumarole = put t (mk_card ~types:[ Land ] "Wandering Fumarole") in
+    I.add_mana t Seat_0 (Color U) 2;
+    I.add_mana t Seat_0 (Color R) 2;
+    assert (Option.is_none (find t town "Return to hand"));
+    assert (Option.is_none (find t fumarole "Switch"));
+    activate t fumarole "Become";
+    I.resolve_all_stack t;
+    assert (power t fumarole = 1);
+    activate t fumarole "Switch";
+    I.resolve_all_stack t;
+    assert (power t fumarole = 4);
+    I.set_phase t ~active:Seat_1 Upkeep;
+    activate t town "Return to hand";
+    I.resolve_all_stack t;
+    assert (Zone.equal town.zone Hand)
+  ;;
+
+  let%test_unit "independent Nature's Chosen activations plus Instill Energy and Reconnaissance" =
+    let t = setup () in
+    let white = put t (mk_card ~colored:[ W ] ~power:2 ~toughness:2 "White creature") in
+    white.summoning_sick <- true;
+    let ring = artifact t "Sol Ring" in
+    ring.tapped <- true;
+    let aura name =
+      let a = put t (mk_card ~types:[ Enchantment ] name) in
+      I.attach_to t ~attachment_id:a.id ~target_id:white.id;
+      a
+    in
+    let chosen = aura "Nature's Chosen" in
+    let energy = aura "Instill Energy" in
+    let recon = put t (mk_card ~types:[ Enchantment ] "Reconnaissance") in
+    activate t ~target:(Permanent ring.id) chosen "Tap enchanted";
+    I.resolve_all_stack t;
+    assert (white.tapped && not ring.tapped);
+    activate t chosen "Untap enchanted";
+    I.resolve_all_stack t;
+    assert (not white.tapped && Option.is_none (find t chosen "Untap enchanted"));
+    white.tapped <- true;
+    activate t energy "Untap enchanted";
+    I.resolve_all_stack t;
+    assert (not white.tapped);
+    I.set_phase t ~active:Seat_0 Declare_attackers;
+    ignore (Cr_engine.advance t : Engine_intf.Step_result.t);
+    action t (Declare_attackers [ { attacker = white.id; defender = Seat_1 } ]);
+    activate t ~target:(Permanent white.id) recon "Remove from combat";
+    I.resolve_all_stack t;
+    assert (not white.tapped && List.is_empty (I.combat_attackers t))
+  ;;
+end
+
+(* Scryfall Oracle front faces. Columns are name, casting cost, mana components
+   of explicit activations and automatic mana abilities (as S-expressions). Zero can still
+   require nonmana costs, exercised in the scenarios above. *)
+let%test_unit "registered spell and activation costs match Oracle" =
+  let module D = Cr_card_dsl in
+  let pod = load_playgroup_pod () in
+  let parse s = Quadrille_core.Mana.Cost.of_string_exn (if String.equal s "-" then "{0}" else s) in
+  let normalize c = Cr_mana_cost.of_core (Cr_mana_cost.to_core c) in
+  let costs xs = List.map xs ~f:normalize |> List.sort ~compare:Cr_mana_cost.compare in
+  let mismatches = ref [] in
+  let report fmt = Printf.ksprintf (fun msg -> mismatches := msg :: !mismatches) fmt in
+  let names =
+    In_channel.read_lines "oracle_costs.txt"
+    |> List.map ~f:(fun line ->
+      match String.split line ~on:'|' with
+      | [ name; spell; abilities; mana ] ->
+        let def = D.lookup_by_name name |> Option.value_exn ~message:name in
+        let expected = parse spell in
+        let check_spell cost =
+          let actual = Option.value def.mana_cost_override ~default:(Cr_mana_cost.of_protocol cost) in
+          if not (Cr_mana_cost.equal (normalize actual) (Cr_mana_cost.of_core expected))
+          then report "%s spell cost differs from %s" name spell
+        in
+        check_spell (Card.Mana_cost.of_core expected);
+        List.iter pod ~f:(fun (_, (deck : Deck.t)) ->
+          List.iter (deck.commander :: deck.mainboard) ~f:(fun c ->
+            if String.equal c.name name then check_spell c.mana_cost));
+        let printed =
+          if String.equal abilities "-" then []
+          else String.split abilities ~on:',' |> List.map ~f:(fun s -> Cr_mana_cost.of_core (parse s))
+        in
+        let actual =
+          List.map def.activated ~f:(fun ab -> ab.cost.mana)
+          @ Option.to_list def.cycling
+          @ Option.to_list (Option.map def.channel ~f:(fun (cost, _, _) -> cost))
+          @ if String.equal name "Umbral Mantle" then [ D.mantle_pump.cost.mana ] else []
+        in
+        if not (List.equal Cr_mana_cost.equal (costs printed) (costs actual))
+        then report "%s activation costs differ from %s" name abilities;
+        let sources =
+          if String.equal mana "-"
+          then []
+          else [ D.Mana_ability_spec.t_of_sexp (Sexp.of_string mana) ]
+        in
+        if not (List.equal D.Mana_ability_spec.equal def.mana_abilities sources)
+        then report "%s automatic mana ability differs from %s" name mana;
+        name
+      | _ -> failwith line)
+  in
+  [%test_eq: string list] (D.registered_card_names ()) names;
+  [%test_eq: string list] [] !mismatches
+;;
+
+let%test_unit "X activation excludes its own tap source and can choose zero" =
+  let open Activation_test in
+  let t = setup () in
+  let vault = put t (mk_card ~types:[ Land ] "Treasure Vault") in
+  I.add_mana t Seat_0 Colorless 3;
+  activate t vault "Create X";
+  choose t [ "X = 0" ];
+  I.resolve_all_stack t;
+  assert (Zone.equal vault.zone Graveyard && (I.mana_pool t Seat_0).c = 3)
+;;
+
+let%test_unit "Heliod pays Phyrexian mana and Urabrask needs three instant or sorcery casts" =
+  let open Activation_test in
+  let t = setup () in
+  let heliod = creature t "Heliod, the Radiant Dawn" 4 in
+  I.add_mana t Seat_0 Colorless 3;
+  activate t heliod "Transform";
+  I.resolve_all_stack t;
+  assert (I.life t Seat_0 = 38 && String.equal (eval t heliod).name "Heliod, the Warped Eclipse");
+  assert (Option.is_none (find t heliod "Transform"));
+  let t = setup () in
+  let ura = creature t "Urabrask" 4 in
+  I.add_mana t Seat_0 (Color R) 1;
+  assert (Option.is_none (find t ura "Transform"));
+  for i = 1 to 3 do
+    let name = sprintf "Free instant %d" i in
+    let card = I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Instant ] name) in
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    activate t card name;
+    I.resolve_all_stack t
+  done;
+  activate t ura "Transform";
+  I.resolve_all_stack t;
+  assert (String.equal (eval t ura).name "The Great Work");
+  assert (not (Evaluated_characteristics.is_creature (eval t ura)));
+  let cruise = I.put_in_graveyard t ~owner:Seat_0 (mk_card ~generic:7 ~types:[ Sorcery ] "Treasure Cruise") in
+  let other = I.put_in_graveyard t ~owner:Seat_2 (mk_card ~types:[ Instant ] "Borrowed instant") in
+  for chapter = 2 to 3 do
+    I.set_phase t ~active:Seat_0 Draw;
+    ignore (pass_until_phase_or_prompt t ~stop_on:(fun _ _ -> Phase.equal (I.phase t) Precombat_main)
+            : Engine_intf.Step_result.t);
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    I.resolve_all_stack t;
+    if chapter = 2 then (
+      assert (Cr_object.counter_count ura (Generic "Lore") = 2);
+      assert (List.count (I.battlefield t) ~f:(fun o -> String.equal o.oracle.name "Treasure") = 3))
+  done;
+  assert (String.equal (eval t ura).name "Urabrask");
+  (* Three instants and three Treasures are one short. Cruise cannot delve itself. *)
+  assert (Option.is_none (find t cruise "Treasure Cruise"));
+  activate t other "Borrowed instant";
+  I.resolve_all_stack t;
+  assert (Zone.equal other.zone Exile)
+;;
+
+let%test_unit "Top, Bauble and Waker reveal private options and respect the selected order" =
+  let open Activation_test in
+  let t = setup () in
+  let top = artifact t "Sensei's Divining Top" in
+  let bauble = artifact t "Mishra's Bauble" in
+  let waker = I.put_in_hand t ~owner:Seat_0 (mk_card "Waker of Waves") in
+  let add name = I.put_on_top_of_library t ~owner:Seat_0 (mk_card name) in
+  let a = add "First" in
+  let b = add "Second" in
+  let c = add "Third" in
+  I.add_mana t Seat_0 (Color U) 3;
+  activate t top "Look at top";
+  I.resolve_all_stack t;
+  choose t [ "Second → First → Third" ];
+  let hand_size = List.length (I.hand t Seat_0) in
+  activate t ~target:(Player Seat_0) bauble "Sacrifice";
+  I.resolve_all_stack t;
+  choose t [ "Second" ];
+  assert (List.length (I.hand t Seat_0) = hand_size);
+  activate t waker "[Channel]";
+  I.resolve_all_stack t;
+  choose t [ "First" ];
+  assert (Zone.equal a.zone Hand && Zone.equal b.zone Graveyard && Zone.equal c.zone Library)
+;;
+
+let%test_unit "Moonsnare lets owner choose library end and Otawara can bounce own artifact land" =
+  let open Activation_test in
+  let t = setup () in
+  let victim = artifact t "Mind Stone" in
+  let seat = put t (mk_card ~types:[ Land; Artifact ] "Seat of the Synod") in
+  let hand name = I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Artifact ] name) in
+  let prototype = hand "Moonsnare Prototype" in
+  let otawara = hand "Otawara, Soaring City" in
+  I.add_mana t Seat_0 (Color U) 9;
+  activate t ~target:(Permanent victim.id) prototype "[Channel]";
+  I.resolve_all_stack t;
+  choose t [ "Top" ];
+  assert (Ids.Card_instance_id.equal (List.hd_exn (I.library t Seat_0)).id victim.id);
+  activate t ~target:(Permanent seat.id) otawara "[Channel]";
+  I.resolve_all_stack t;
+  assert (Zone.equal seat.zone Hand)
+;;
+
+let%test_unit "graveyard targets, discard choices and K'rrik payment are respected" =
+  let open Activation_test in
+  let t = setup () in
+  let frog = creature t "Psychic Frog" 1 in
+  let ruin = put t (mk_card ~types:[ Land ] "Buried Ruin") in
+  let greed = put t (mk_card ~types:[ Enchantment ] "Greed") in
+  ignore (creature t "K'rrik, Son of Yawgmoth" 2 : Cr_object.t);
+  let ring = I.put_in_graveyard t ~owner:Seat_0 (mk_card ~types:[ Artifact ] "Sol Ring") in
+  let stone = I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Artifact ] "Mind Stone") in
+  I.add_mana t Seat_0 Colorless 2;
+  activate t frog "Discard";
+  choose t [ "Mind Stone" ];
+  I.resolve_all_stack t;
+  activate t ~target:(Permanent ring.id) ruin "Return artifact";
+  I.resolve_all_stack t;
+  assert (Zone.equal ring.zone Hand && Zone.equal stone.zone Graveyard && power t frog = 2);
+  activate t greed "Draw";
+  I.resolve_all_stack t;
+  assert (I.life t Seat_0 = 36)
+;;
+
+let%test_unit "Kwain offers each player a separate decision and Geier Reach asks each to discard" =
+  let open Activation_test in
+  let t = setup () in
+  let kwain = creature t "Kwain, Itinerant Meddler" 1 in
+  let sanitarium = put t (mk_card ~types:[ Land ] "Geier Reach Sanitarium") in
+  let decide seat index =
+    match Cr_engine.advance t with
+    | Needs_decision { seat = s; prompt = Choose_options _; _ } ->
+      assert (Seat.equal seat s);
+      Cr_engine.apply_action t seat (Choose_option_indices [ index ]) |> Result.ok_or_failwith
+    | _ -> failwith "Missing individual choice"
+  in
+  I.add_mana t Seat_0 Colorless 2;
+  activate t kwain "Each player";
+  I.resolve_all_stack t;
+  List.iter Seat.all ~f:(fun seat -> decide seat (if Seat.equal seat Seat_1 then 0 else 1));
+  assert (I.life t Seat_0 = 40 && I.life t Seat_1 = 41);
+  let sizes () = List.map Seat.all ~f:(fun seat -> List.length (I.hand t seat)) in
+  let before = sizes () in
+  activate t sanitarium "Each player";
+  I.resolve_all_stack t;
+  List.iter Seat.all ~f:(fun seat -> decide seat 0);
+  assert (List.equal Int.equal before (sizes ()))
+;;
+
+let%test_unit "land search and looting respect chosen cards" =
+  let open Activation_test in
+  let t = setup () in
+  let vault = artifact t "Collector's Vault" in
+  let bauble = artifact t "Wayfarer's Bauble" in
+  let forest = I.put_on_top_of_library t ~owner:Seat_0 (mk_card ~types:[ Land ] "Forest") in
+  let old = I.put_in_hand t ~owner:Seat_0 (mk_card "Discard this") in
+  I.add_mana t Seat_0 Colorless 4;
+  activate t bauble "Activate:";
+  I.resolve_all_stack t;
+  choose t [ "Forest" ];
+  assert (Zone.equal forest.zone Battlefield && forest.tapped);
+  activate t vault "Loot";
+  I.resolve_all_stack t;
+  choose t [ "Discard this" ];
+  assert (Zone.equal old.zone Graveyard);
+  assert (List.exists (I.battlefield t) ~f:(fun o -> String.equal o.oracle.name "Treasure"))
+;;
+
+let%test_unit "Tezzeret pays loyalty before resolving the ultimate" =
+  let open Activation_test in
+  let t = setup () in
+  let walker = artifact t "Tezzeret, Master of the Bridge" in
+  Cr_object.add_counters walker Loyalty 8;
+  let rock = I.put_on_top_of_library t ~owner:Seat_0 (mk_card ~types:[ Artifact ] "Mind Stone") in
+  let other = I.put_on_top_of_library t ~owner:Seat_0 (mk_card "Test Bear") in
+  activate t walker "-8";
+  assert (Zone.equal walker.zone Graveyard && Zone.equal rock.zone Library);
+  I.resolve_all_stack t;
+  assert (Zone.equal rock.zone Battlefield && Zone.equal other.zone Exile)
+;;
+
+module Card_choice_test = struct
+  open Activation_test
+
+  let card t name = I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Sorcery ] name)
+  let top t name = I.put_on_top_of_library t ~owner:Seat_0 (mk_card name)
+  let cast t name =
+    let spell = card t name in
+    activate t spell name;
+    I.resolve_all_stack t
+  ;;
+
+  let%test_unit "scry and surveil finish before their draws, including reordering" =
+    let t = setup () in
+    let a = top t "Alpha" in
+    let b = top t "Beta" in
+    cast t "Preordain";
+    assert (Zone.equal b.zone Library);
+    choose t [];
+    choose t [ "Alpha"; "Beta" ];
+    assert (Zone.equal a.zone Hand && Zone.equal b.zone Library);
+    let grave = top t "Surveilled" in
+    cast t "Consider";
+    choose t [ "Surveilled" ];
+    assert (Zone.equal grave.zone Graveyard && Zone.equal b.zone Hand)
+  ;;
+
+  let%test_unit "Ponder, Brainstorm and Iteration respect all named destinations" =
+    let t = setup () in
+    let a = top t "Alpha" in
+    let b = top t "Beta" in
+    let c = top t "Gamma" in
+    cast t "Ponder";
+    choose t [ "Alpha"; "Gamma"; "Beta" ];
+    choose t [ "Keep" ];
+    assert (Zone.equal a.zone Hand);
+    cast t "Brainstorm";
+    choose t [ "Gamma"; "Alpha" ];
+    assert (Ids.Card_instance_id.equal (List.hd_exn (I.library t Seat_0)).id c.id);
+    let d = top t "Delta" in
+    cast t "Expressive Iteration";
+    choose t [ "Gamma" ];
+    choose t [ "Delta" ];
+    assert (Zone.equal c.zone Hand && Zone.equal b.zone Hand && Zone.equal a.zone Exile);
+    assert (Ids.Card_instance_id.equal (List.last_exn (I.library t Seat_0)).id d.id)
+  ;;
+
+  let%test_unit "discard, then untap chosen lands including opposing lands" =
+    let t = setup () in
+    let a = top t "Alpha" in
+    let b = top t "Beta" in
+    let island = I.put_on_battlefield t ~owner:Seat_1 ~tapped:true (mk_card ~types:[ Land ] "Island") in
+    cast t "Frantic Search";
+    choose t [ "Alpha"; "Beta" ];
+    assert (island.tapped && Zone.equal a.zone Graveyard && Zone.equal b.zone Graveyard);
+    choose t [ "Island" ];
+    assert (not island.tapped)
+  ;;
+
+  let%test_unit "private library access reveals only the current top to the controller" =
+    List.iter [ "Mystic Forge"; "Bolas's Citadel"; "The Reality Chip" ] ~f:(fun name ->
+      let t = setup () in
+      let hidden = top t "Hidden" in
+      let visible = top t "Visible" in
+      ignore (artifact t name : Cr_object.t);
+      let knows seat id =
+        List.exists (Cr_engine.project_for_seat t seat).privately_revealed_to_me
+          ~f:(fun (_, c) -> Ids.Card_instance_id.equal id c.instance_id)
+      in
+      assert (knows Seat_0 visible.id && not (knows Seat_0 hidden.id) && not (knows Seat_1 visible.id));
+      I.check_hidden_info_invariant t)
+  ;;
+
+  let%test_unit "Mystic Forge and Citadel offer distinct payments for the same library card" =
+    let t = setup () in
+    ignore (artifact t "Mystic Forge" : Cr_object.t);
+    ignore (artifact t "Bolas's Citadel" : Cr_object.t);
+    let spell = I.put_on_top_of_library t ~owner:Seat_0
+        (mk_card ~types:[ Artifact ] ~generic:2 "Relic") in
+    I.add_mana t Seat_0 Colorless 2;
+    assert (Option.is_some (find t spell "[Citadel]"));
+    activate t spell "[Top]";
+    I.resolve_all_stack t;
+    assert (Zone.equal spell.zone Battlefield && I.life t Seat_0 = 40)
+  ;;
+
+  let%test_unit "delve, retrace and Bitter Triumph honor the selected card" =
+    let t = setup () in
+    let a = I.put_in_graveyard t ~owner:Seat_0 (mk_card "Keep") in
+    let b = I.put_in_graveyard t ~owner:Seat_0 (mk_card "Exile this") in
+    let cruise = I.put_in_hand t ~owner:Seat_0 (mk_card ~generic:1 ~types:[ Sorcery ] "Treasure Cruise") in
+    activate t cruise "Treasure Cruise";
+    choose t [ "Exile this" ];
+    I.resolve_all_stack t;
+    assert (Zone.equal a.zone Graveyard && Zone.equal b.zone Exile);
+    let jab = I.put_in_graveyard t ~owner:Seat_0 (mk_card ~types:[ Sorcery ] "Flame Jab") in
+    let mountain = I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Land ] "Mountain") in
+    activate t ~target:(Player Seat_1) jab "Retrace";
+    choose t [ "Mountain" ];
+    I.resolve_all_stack t;
+    assert (Zone.equal mountain.zone Graveyard && I.life t Seat_1 = 39);
+    let victim = creature t "Victim" 1 in
+    let discard = card t "Spare" in
+    let bitter = card t "Bitter Triumph" in
+    activate t ~target:(Permanent victim.id) bitter "Bitter";
+    choose t [ "Spare" ];
+    I.resolve_all_stack t;
+    assert (Zone.equal discard.zone Graveyard && Zone.equal victim.zone Graveyard && I.life t Seat_0 = 40)
+  ;;
+
+  let%test_unit "Forked Bolt divides damage and Clever Concealment phases only selected permanents" =
+    let t = setup () in
+    let bolt = card t "Forked Bolt" in
+    activate t ~target:(Player Seat_1) bolt "Forked";
+    choose t [ Seat.to_string Seat_2 ];
+    I.resolve_all_stack t;
+    assert (I.life t Seat_1 = 39 && I.life t Seat_2 = 39);
+    let a = creature t "Alpha" 1 in
+    let b = creature t "Beta" 1 in
+    let aura = I.put_on_battlefield t ~owner:Seat_1 (mk_card ~types:[ Enchantment ] "Curiosity") in
+    I.attach_to t ~attachment_id:aura.id ~target_id:a.id;
+    cast t "Clever Concealment";
+    choose t [ "Alpha" ];
+    I.resolve_all_stack t;
+    assert (a.phased_out && aura.phased_out && not b.phased_out)
+  ;;
+end
+
+module Card_mechanic_test = struct
+  open Activation_test
+  open Card_choice_test
+
+  let hand t ?(types = [ Card.Card_type.Creature ]) ?(power = 2) name =
+    I.put_in_hand t ~owner:Seat_0 (mk_card ~types ~power ~toughness:3 name)
+  ;;
+
+  let play t ?target obj label =
+    activate t ?target obj label;
+    I.resolve_all_stack t
+  ;;
+
+  let advance_to t phase =
+    ignore (pass_until_phase_or_prompt t ~stop_on:(fun _ _ -> Phase.equal (I.phase t) phase)
+            : Engine_intf.Step_result.t)
+  ;;
+
+  let%test_unit "a disguised Falcon is concealed on stack and battlefield and donates chosen permanents" =
+    let t = setup () in
+    let falcon = hand t "Coveted Falcon" in
+    let gift = artifact t "Gift" in
+    I.add_mana t Seat_0 Colorless 4;
+    I.add_mana t Seat_0 (Color U) 1;
+    activate t falcon "Disguise";
+    let view = Cr_engine.project_for_seat t Seat_1 in
+    assert (String.equal (List.hd_exn view.stack).card_name "Face-down creature");
+    I.resolve_all_stack t;
+    assert (falcon.face_down && Evaluated_characteristics.has_keyword (eval t falcon) (Ward 2));
+    let view = Cr_engine.project_for_seat t Seat_1 in
+    assert (not (String.is_substring (Sexp.to_string (View.Seat_view.sexp_of_t view)) ~substring:"Coveted Falcon"));
+    let bolt = card t "Forked Bolt" in
+    activate t ~target:(Player Seat_1) bolt "Forked";
+    (match I.pending_prompt t with
+     | Some (_, Choose_options { options; _ }) ->
+       assert (List.exists options ~f:(String.is_substring ~substring:"Face-down creature"));
+       assert (not (List.exists options ~f:(String.is_substring ~substring:"Coveted Falcon")))
+     | _ -> assert false);
+    choose t [ "Deal 2" ];
+    I.resolve_all_stack t;
+    activate t falcon "Turn face up";
+    assert (not falcon.face_down);
+    let count = List.length (I.hand t Seat_0) in
+    choose t [ "Gift" ];
+    choose t [ Seat.to_string Seat_2 ];
+    I.resolve_all_stack t;
+    assert (Seat.equal gift.controller Seat_2 && List.length (I.hand t Seat_0) = count + 1)
+  ;;
+
+  let%test_unit "Offspring creates a one-power copy that also triggers" =
+    let t = setup () in
+    let mage = hand t "Coruscation Mage" in
+    I.add_mana t Seat_0 (Color R) 4;
+    play t mage "Offspring";
+    let token = List.find_exn (I.battlefield t) ~f:(fun o -> o.is_token) in
+    assert (power t token = 1);
+    cast t "Noncreature";
+    assert (I.life t Seat_1 = 38)
+  ;;
+
+  let%test_unit "Warp exiles at end step, then allows a later normal cast" =
+    let t = setup () in
+    let obj = hand t "Haliya, Guided by Light" in
+    I.add_mana t Seat_0 (Color W) 1;
+    play t obj "Warp";
+    assert (I.life t Seat_0 = 41);
+    I.set_phase t ~active:Seat_0 Postcombat_main;
+    advance_to t End_step;
+    assert (Option.is_none obj.exiled_playable_by);
+    I.set_phase t ~active:Seat_0 End_step;
+    I.resolve_all_stack t;
+    assert (Zone.equal obj.zone Exile);
+    I.set_phase t ~active:Seat_0 Cleanup;
+    ignore (Cr_engine.advance t : Engine_intf.Step_result.t);
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    assert (Option.is_none (find t obj "Warp"));
+    play t obj "Exile";
+    assert (Zone.equal obj.zone Battlefield)
+  ;;
+
+  let%test_unit "Harnfel is an artifact and discards the selected card to exile two" =
+    let t = setup () in
+    let birgi = hand t "Birgi, God of Storytelling" in
+    let discard = card t "Discard this" in
+    I.add_mana t Seat_0 (Color R) 5;
+    play t birgi "Harnfel";
+    assert (Evaluated_characteristics.is_artifact (eval t birgi));
+    activate t birgi "Discard a card";
+    choose t [ "Discard this" ];
+    I.resolve_all_stack t;
+    assert (Zone.equal discard.zone Graveyard && List.length (I.exile t Seat_0) = 2)
+  ;;
+
+  let%test_unit "both halves of Revival have distinct targets and costs" =
+    let t = setup () in
+    let small = I.put_in_graveyard t ~owner:Seat_0 (mk_card ~generic:3 ~power:2 ~toughness:3 "Small") in
+    let big = I.put_in_graveyard t ~owner:Seat_0 (mk_card ~generic:4 "Big") in
+    let revival = card t "Revival" in
+    I.add_mana t Seat_0 (Color B) 4;
+    I.add_mana t Seat_0 (Color W) 4;
+    assert (Option.is_none (find t ~target:(Permanent big.id) revival "Revival"));
+    play t ~target:(Permanent small.id) revival "Revival";
+    assert (Zone.equal small.zone Battlefield);
+    let revenge = card t "Revival" in
+    play t ~target:(Player Seat_2) revenge "Revenge";
+    assert (I.life t Seat_0 = 80 && I.life t Seat_2 = 20)
+  ;;
+
+  let%test_unit "Torrential Gearhulk casts a real spell and exiles it after resolution" =
+    let t = setup () in
+    let inst = I.put_in_graveyard t ~owner:Seat_0 (mk_card ~types:[ Instant ] ~generic:9 "Instant") in
+    let gear = hand t "Torrential Gearhulk" in
+    play t gear "Torrential";
+    choose t [ "Cast Instant" ];
+    assert (Zone.equal inst.zone Stack && List.length (I.stack_entries t) = 1);
+    I.resolve_all_stack t;
+    assert (Zone.equal inst.zone Exile)
+  ;;
+
+  let%test_unit "Infernal Grasp loses its only target before resolution" =
+    let t = setup () in
+    let victim = creature t "Target" 4 in
+    let grasp = card t "Infernal Grasp" in
+    let rescue = hand t ~types:[ Instant ] "Clever Concealment" in
+    activate t ~target:(Permanent victim.id) grasp "Infernal";
+    activate t rescue "Clever";
+    choose t [ "Target" ];
+    I.resolve_all_stack t;
+    assert (victim.phased_out && Zone.equal victim.zone Battlefield);
+    assert (Zone.equal grasp.zone Graveyard && I.life t Seat_0 = 40)
+  ;;
+
+  let%test_unit "each Grapeshot copy can retarget and triggers magecraft" =
+    let t = setup () in
+    ignore (creature t "Archmage Emeritus" 2 : Cr_object.t);
+    cast t "First spell";
+    cast t "Second spell";
+    let shot = card t "Grapeshot" in
+    let before = List.length (I.hand t Seat_0) in
+    activate t ~target:(Player Seat_1) shot "Grapeshot";
+    choose t [ Seat.to_string Seat_2 ];
+    choose t [ Seat.to_string Seat_3 ];
+    I.resolve_all_stack t;
+    assert (List.length (I.hand t Seat_0) = before + 2);
+    List.iter [ Seat.Seat_1; Seat_2; Seat_3 ] ~f:(fun seat -> assert (I.life t seat = 39))
+  ;;
+
+  let%test_unit "ward on Forked Bolt's second target counters the whole spell" =
+    let t = setup () in
+    let warded = I.put_on_battlefield t ~owner:Seat_1 (mk_card ~power:1 ~toughness:3 "Face-down creature") in
+    let bolt = card t "Forked Bolt" in
+    activate t ~target:(Player Seat_2) bolt "Forked";
+    choose t [ "Face-down creature" ];
+    I.resolve_all_stack t;
+    assert (warded.damage_marked = 0 && I.life t Seat_2 = 40 && Zone.equal bolt.zone Graveyard)
+  ;;
+
+  let%test_unit "Gearhulk cannot cast Drown in the Loch when neither mode is legal" =
+    let t = setup () in
+    let drown = I.put_in_graveyard t ~owner:Seat_0 (mk_card ~types:[ Instant ] "Drown in the Loch") in
+    let gear = I.put_in_hand t ~owner:Seat_0
+      (mk_card ~types:[ Artifact; Creature ] ~power:5 ~toughness:6 ~generic:6 "Torrential Gearhulk") in
+    I.add_mana t Seat_0 Colorless 6;
+    play t gear "Torrential";
+    (match I.pending_prompt t with
+     | Some (_, Choose_options { options = [ "Decline" ]; _ }) -> choose t [ "Decline" ]
+     | _ -> assert false);
+    assert (Zone.equal drown.zone Graveyard)
+  ;;
+
+  let%test_unit "Khârn prevents damage and the previous controller draws two" =
+    let t = setup () in
+    let kharn = creature t "Khârn the Betrayer" 5 in
+    let before = List.length (I.hand t Seat_0) in
+    let jab = card t "Flame Jab" in
+    play t ~target:(Permanent kharn.id) jab "Flame Jab";
+    choose t [ Seat.to_string Seat_3 ];
+    I.resolve_all_stack t;
+    assert (kharn.damage_marked = 0 && Seat.equal (eval t kharn).controller Seat_3);
+    assert (List.length (I.hand t Seat_0) = before + 2)
+  ;;
+
+  let%test_unit "Yes Man adds a quest counter after donation and the owner gets the Soldiers" =
+    let t = setup () in
+    let robot = creature t "Yes Man, Personal Securitron" 2 in
+    let before = List.length (I.hand t Seat_0) in
+    activate t robot "Donate Yes Man";
+    choose t [ Seat.to_string Seat_2 ];
+    I.resolve_all_stack t;
+    assert (Seat.equal (eval t robot).controller Seat_2 && Cr_object.counter_count robot Quest = 1);
+    assert (List.length (I.hand t Seat_0) = before + 2);
+    Cr_object.add_counters robot Quest 2;
+    let exile = card t "Swords to Plowshares" in
+    play t ~target:(Permanent robot.id) exile "Swords";
+    assert (List.count (I.battlefield t) ~f:(fun o ->
+      o.tapped && o.is_token && Seat.equal o.controller Seat_0 && String.equal o.oracle.name "Soldier") = 3)
+  ;;
+
+  let%test_unit "Harmless Offering gives Khârn to the named opponent, the donor draws" =
+    let t = setup () in
+    let kharn = creature t "Khârn the Betrayer" 5 in
+    let before = List.length (I.hand t Seat_0) in
+    let offering = card t "Harmless Offering" in
+    activate t ~target:(Permanent kharn.id) offering "Harmless";
+    choose t [ Seat.to_string Seat_2 ];
+    I.resolve_all_stack t;
+    assert (Seat.equal (eval t kharn).controller Seat_2);
+    assert (List.length (I.hand t Seat_0) = before + 2)
+  ;;
+
+  let%test_unit "Promise of Loyalty's restriction ends with the last vow counter" =
+    let t = setup () in
+    let keep = creature t "Keep" 3 in
+    let other = creature t "Other" 2 in
+    cast t "Promise of Loyalty";
+    choose t [ "Keep" ];
+    let restricted () = List.mem (eval t keep).cant_attack_seats Seat_0 ~equal:Seat.equal in
+    assert (Zone.equal other.zone Graveyard && restricted ());
+    assert (Cr_object.remove_counters keep Vow 1 = 1);
+    assert (not (restricted ()))
+  ;;
+
+  let%test_unit "Wedding Ring mirrors its partner's draw and life gain only on their turn" =
+    let t = setup () in
+    ignore (artifact t "Wedding Ring" : Cr_object.t);
+    ignore (I.put_on_battlefield t ~owner:Seat_2 (mk_card ~types:[ Artifact ] "Wedding Ring") : Cr_object.t);
+    let before = List.length (I.hand t Seat_2) in
+    let ally = creature t "Ally" 3 in
+    let removal = card t "Swords to Plowshares" in
+    play t ~target:(Permanent ally.id) removal "Swords";
+    assert (I.life t Seat_0 = 43 && I.life t Seat_2 = 43);
+    I.set_phase t ~active:Seat_0 Draw;
+    advance_to t Precombat_main;
+    assert (List.length (I.hand t Seat_2) = before + 1)
+  ;;
+
+  let%test_unit "Black Market Connections charges only for chosen modes" =
+    let t = setup () in
+    ignore (put t (mk_card ~types:[ Enchantment ] "Black Market Connections") : Cr_object.t);
+    I.set_phase t ~active:Seat_0 Draw;
+    advance_to t Precombat_main;
+    let before = List.length (I.hand t Seat_0) in
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    I.resolve_all_stack t;
+    choose t [ "Hire"; "Sell" ];
+    assert (I.life t Seat_0 = 36 && List.length (I.hand t Seat_0) = before);
+    assert (List.count (I.battlefield t) ~f:(fun o -> o.is_token) = 2);
+    let mercenary = List.find_exn (I.battlefield t) ~f:(fun o ->
+      String.equal o.oracle.name "Shapeshifter") in
+    assert (Evaluated_characteristics.has_creature_type (eval t mercenary) "Vampire");
+    assert (Evaluated_characteristics.has_creature_type (eval t mercenary) "Wizard")
+  ;;
+
+  let%test_unit "Tandem Lookout pairs and unpairs when a creature leaves" =
+    let t = setup () in
+    let ally = creature t "Ally" 1 in
+    let lookout = hand t "Tandem Lookout" in
+    play t lookout "Tandem";
+    choose t [ "Ally" ];
+    assert (Option.equal Ids.Card_instance_id.equal ally.paired_with (Some lookout.id));
+    let removal = card t "Swords to Plowshares" in
+    play t ~target:(Permanent ally.id) removal "Swords";
+    assert (Option.is_none lookout.paired_with)
+  ;;
+
+  let%test_unit "a planeswalker can be attacked directly and is not an artifact" =
+    let t = setup () in
+    let walker = I.put_on_battlefield t ~owner:Seat_1
+        (mk_card ~types:[ Artifact ] "Tezzeret, Master of the Bridge") in
+    Cr_object.add_counters walker Loyalty 5;
+    let attacker = creature t "Attacker" 3 in
+    attacker.summoning_sick <- false;
+    assert (not (Evaluated_characteristics.is_artifact (eval t walker)));
+    I.set_phase t ~active:Seat_0 Declare_attackers;
+    ignore (Cr_engine.advance t : Engine_intf.Step_result.t);
+    action t (Declare_attackers [ { attacker = attacker.id; defender = Seat_1 } ]);
+    choose t [ "Tezzeret" ];
+    advance_to t End_combat;
+    assert (I.life t Seat_1 = 40 && Cr_object.counter_count walker Loyalty = 2)
+  ;;
+
+  let%test_unit "Sorin transforms after gaining three and spends loyalty once per turn" =
+    let t = setup () in
+    let sorin = creature t "Sorin of House Markov" 1 in
+    let ally = creature t "Ally" 3 in
+    let removal = card t "Swords to Plowshares" in
+    play t ~target:(Permanent ally.id) removal "Swords";
+    I.set_phase t ~active:Seat_0 End_combat;
+    advance_to t Postcombat_main;
+    I.set_phase t ~active:Seat_0 Postcombat_main;
+    I.resolve_all_stack t;
+    assert (String.equal (eval t sorin).name "Sorin, Ravenous Neonate");
+    assert (Cr_object.counter_count sorin Loyalty = 3);
+    play t ~target:(Player Seat_1) sorin "Deal damage";
+    assert (I.life t Seat_1 = 37 && Option.is_none (find t sorin "Create a Food"));
+    let fell = card t "Fell the Profane" in
+    I.set_phase t ~active:Seat_0 Postcombat_main;
+    play t ~target:(Permanent sorin.id) fell "Fell the Profane";
+    assert (Zone.equal sorin.zone Graveyard)
+  ;;
+
+  let%test_unit "Trouble in Pairs suppresses only opposing extra turns" =
+    List.iter [ Seat.Seat_0; Seat_2 ] ~f:(fun seat ->
+      let t = setup () in
+      ignore (put t (mk_card ~types:[ Enchantment ] "Trouble in Pairs") : Cr_object.t);
+      I.grant_extra_turn t seat;
+      I.set_phase t ~active:Seat_0 Cleanup;
+      ignore (Cr_engine.advance t : Engine_intf.Step_result.t);
+      assert (Seat.equal (I.active_seat t) (if Seat.equal seat Seat_0 then Seat_0 else Seat_1)))
+  ;;
+
+  let%test_unit "Untimely Malfunction redirects a spell and can stop two blockers" =
+    let t = setup () in
+    let a = creature t "Alpha" 1 in
+    let b = creature t "Beta" 2 in
+    let spell = card t "Swords to Plowshares" in
+    let trick = hand t ~types:[ Instant ] "Untimely Malfunction" in
+    activate t ~target:(Permanent a.id) spell "Swords";
+    activate t trick "Untimely";
+    choose t [ "Redirect" ];
+    I.resolve_all_stack t;
+    choose t [ "Beta" ];
+    I.resolve_all_stack t;
+    assert (Zone.equal a.zone Battlefield && Zone.equal b.zone Exile);
+    let c = creature t "Gamma" 3 in
+    let trick = card t "Untimely Malfunction" in
+    activate t trick "Untimely";
+    choose t [ "can't block" ];
+    choose t [ "Alpha"; "Gamma" ];
+    I.resolve_all_stack t;
+    assert (a.cant_block_this_turn && c.cant_block_this_turn)
+  ;;
+end

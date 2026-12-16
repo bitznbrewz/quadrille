@@ -1036,7 +1036,7 @@ const ChooseOptionsModal: React.FC<ChooseOptionsModalProps> = ({
       if (prev.length >= maxChoices) {
         return prev;
       }
-      return [...prev, idx].sort((a, b) => a - b);
+      return [...prev, idx];
     });
   };
 
@@ -1074,7 +1074,7 @@ const ChooseOptionsModal: React.FC<ChooseOptionsModalProps> = ({
                   className={`rules-option-btn ${isPicked ? 'is-selected' : ''}`}
                   onClick={() => toggleIndex(idx)}
                 >
-                  <span className="rules-option-check">{isPicked ? '✓' : String(idx + 1)}</span>
+                  <span className="rules-option-check">{isPicked ? (maxChoices > 1 ? String(selected.indexOf(idx) + 1) : '✓') : String(idx + 1)}</span>
                   <span className="rules-option-text">{opt}</span>
                 </button>
               );
@@ -1087,7 +1087,7 @@ const ChooseOptionsModal: React.FC<ChooseOptionsModalProps> = ({
             className="primary"
             disabled={!valid}
             onClick={() => {
-              const chosen = [...selected].sort((a, b) => a - b);
+              const chosen = [...selected];
               setSelected([]);
               onSubmit(chosen);
             }}

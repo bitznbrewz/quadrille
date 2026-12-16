@@ -67,6 +67,7 @@ let resolve_combat_damage_step t ~first_strike_only =
   if not (List.is_empty t.combat.attacks)
   then (
     let cmd_events = ref [] in
+    let damaged = ref [] in
     let summaries = ref [] in
     let eval = evaluate_battlefield t in
     List.iter t.combat.attacks ~f:(fun { attacker; defender } ->
@@ -92,6 +93,12 @@ let resolve_combat_damage_step t ~first_strike_only =
               | _ -> None)
             else None)
         in
+        let walker = Map.find t.combat.walker_targets attacker in
+        let destination = match walker with
+          | None -> Action.Target.Player defender
+          | Some id -> Permanent id in
+        let present = Option.value_map walker ~default:true ~f:(fun id ->
+          Option.exists (Map.find eval id) ~f:(fun ev -> Seat.equal ev.controller defender)) in
         let pow = Evaluated_characteristics.effective_power atk_ev in
         let atk_dt = Evaluated_characteristics.has_keyword atk_ev Deathtouch in
         let atk_ll = Evaluated_characteristics.has_keyword atk_ev Lifelink in
@@ -99,7 +106,7 @@ let resolve_combat_damage_step t ~first_strike_only =
         let was_blocked = Set.mem t.combat.blocked_attackers attacker in
         if (not was_blocked) && List.is_empty blockers
         then (
-          if atk_deals && pow > 0 && (player t defender).alive
+          if atk_deals && pow > 0 && present && (player t defender).alive
           then (
             let dealt =
               deal_damage
@@ -107,7 +114,7 @@ let resolve_combat_damage_step t ~first_strike_only =
                 ~source_id:(Some attacker)
                 ~source_controller:atk_ev.controller
                 ~source_name:(sprintf "combat (%s)" atk_ev.name)
-                ~target:(Player defender)
+                ~target:destination
                 ~amount:pow
                 ~is_combat:true
                 ~deathtouch:atk_dt
@@ -118,7 +125,8 @@ let resolve_combat_damage_step t ~first_strike_only =
             in
             if dealt > 0
             then (
-              if atk_obj.is_commander
+              if Option.is_none walker then damaged := defender :: !damaged;
+                if Option.is_none walker && atk_obj.is_commander
               then cmd_events := (atk_obj.owner, defender, dealt) :: !cmd_events;
               summaries
               := sprintf "%s dealt %d to %s" atk_ev.name dealt (Seat.to_string defender)
@@ -165,7 +173,7 @@ let resolve_combat_damage_step t ~first_strike_only =
                        ()
                      : int);
                   remaining := !remaining - assign)));
-            if !remaining > 0 && atk_trample && (player t defender).alive
+            if !remaining > 0 && atk_trample && present && (player t defender).alive
             then (
               let dealt =
                 deal_damage
@@ -173,7 +181,7 @@ let resolve_combat_damage_step t ~first_strike_only =
                   ~source_id:(Some attacker)
                   ~source_controller:atk_ev.controller
                   ~source_name:(sprintf "trample (%s)" atk_ev.name)
-                  ~target:(Player defender)
+                  ~target:destination
                   ~amount:!remaining
                   ~is_combat:true
                   ~trample:true
@@ -185,7 +193,8 @@ let resolve_combat_damage_step t ~first_strike_only =
               in
               if dealt > 0
               then (
-                if atk_obj.is_commander
+                if Option.is_none walker then damaged := defender :: !damaged;
+                if Option.is_none walker && atk_obj.is_commander
                 then cmd_events := (atk_obj.owner, defender, dealt) :: !cmd_events;
                 summaries
                 := sprintf
@@ -221,6 +230,15 @@ let resolve_combat_damage_step t ~first_strike_only =
                    ~lifelink:(Evaluated_characteristics.has_keyword blk_ev Lifelink)
                    ()
                  : int)))
+      | _ -> ());
+    List.iter t.battlefield ~f:(fun id ->
+      match Map.find eval id with
+      | Some ev when String.equal ev.name "Nelly Borca, Impulsive Accuser"
+                     && not ev.abilities_removed && not (Seat.equal ev.controller t.active_seat)
+                     && List.exists !damaged ~f:(fun seat -> not (Seat.equal seat ev.controller)) ->
+        queue_trigger t ~source_id:id ~controller:ev.controller ~source_name:ev.name
+          ~label:"Nelly Borca draw" ~target:(Some (Player t.active_seat))
+          (Sequence [ Draw 1; Target_player_draws 1 ])
       | _ -> ());
     run_sbas_and_flush t;
     let summary =
@@ -276,14 +294,18 @@ let advance_phase t =
       (* Step-entry triggers *)
       (match next_p with
        | Upkeep ->
-         (* Arcane Denial delayed draws *)
          List.iter (all_seats t) ~f:(fun s ->
            let sp = player t s in
-           if sp.arcane_denial_next_upkeep_draws > 0
-           then (
-             let n = sp.arcane_denial_next_upkeep_draws in
-             sp.arcane_denial_next_upkeep_draws <- 0;
-             Fn.apply_n_times ~n (fun () -> draw_one t s) ()));
+           List.iter sp.bauble_draws ~f:(fun source_id ->
+             queue_trigger t ~source_id ~source_name:"Mishra's Bauble" ~controller:s
+               ~label:"Mishra's Bauble — delayed draw" (Draw 1));
+           sp.bauble_draws <- []);
+         List.iter (all_seats t) ~f:(fun s ->
+           let sp = player t s in
+           List.iter sp.denial_draws ~f:(fun (source_id, optional) ->
+             queue_trigger t ~source_id ~source_name:"Arcane Denial" ~controller:s
+               ~label:"Arcane Denial draw" (if optional then Denial_draw else Draw 1));
+           sp.denial_draws <- []);
          fire_triggers_for_event
            t
            ~event:On_your_upkeep
@@ -291,7 +313,25 @@ let advance_phase t =
            ();
          fire_triggers_for_event t ~event:On_each_upkeep ();
          run_sbas_and_flush t
+       | Postcombat_main ->
+         if (player t t.active_seat).life_gained_this_turn >= 3 then
+           Map.iteri (evaluate_battlefield t) ~f:(fun ~key:id ~data:ev ->
+             if Seat.equal ev.controller t.active_seat && String.equal ev.name "Sorin of House Markov"
+                && not ev.abilities_removed then
+               queue_trigger t ~source_id:id ~controller:t.active_seat ~source_name:ev.name
+                 ~label:"Transform Sorin" Sorin_transform);
+         run_sbas_and_flush t
        | Precombat_main ->
+         let active = player t t.active_seat in
+         if active.rad_counters > 0 then
+           Option.iter (List.hd active.command_zone |> Option.first_some (List.hd t.battlefield))
+             ~f:(fun source_id -> queue_trigger t ~source_id ~controller:t.active_seat
+               ~source_name:"Radiation" ~label:"Radiation" (Radiation 0));
+         List.iter t.battlefield ~f:(fun id ->
+           let obj = obj_exn t id in
+           if Seat.equal obj.controller t.active_seat && not obj.phased_out
+              && Option.exists obj.copy_of ~f:(fun c -> String.equal c.name "The Great Work")
+           then advance_great_work t obj);
          fire_triggers_for_event
            t
            ~event:On_your_first_main
@@ -306,6 +346,20 @@ let advance_phase t =
            ();
          run_sbas_and_flush t
        | End_step ->
+         List.iter t.battlefield ~f:(fun id ->
+           let obj = obj_exn t id in
+           if Option.equal String.equal obj.chosen_label (Some "Warp") then
+             queue_trigger t ~source_id:id ~controller:obj.owner ~source_name:obj.oracle.name
+               ~label:"Warp — exile" Warp_exile);
+         List.iter (all_seats t) ~f:(fun s ->
+           let sp = player t s in
+           List.iter sp.locust_returns ~f:(fun (source_id, timestamp) ->
+             match find_obj t source_id with
+             | Some obj when Zone.equal obj.zone Graveyard && obj.timestamp = timestamp ->
+               queue_trigger t ~source_id ~source_name:obj.oracle.name ~controller:s
+                 ~label:"The Locust God — return" Return_self_from_gy_to_hand
+             | _ -> ());
+           sp.locust_returns <- []);
          fire_triggers_for_event
            t
            ~event:On_your_end_step
@@ -321,6 +375,9 @@ let advance_phase t =
         Mana_pool.empty_end_of_turn p.mana_pool;
         p.cards_drawn_this_turn <- 0;
         p.spells_cast_this_turn <- 0;
+        p.instants_sorceries_cast <- 0;
+        p.great_work_access <- false;
+        p.hexproof_this_turn <- false;
         p.life_gained_this_turn <- 0;
         p.life_lost_this_turn <- 0;
         p.noncombat_damage_dealt_to_opps_this_turn <- 0;
@@ -338,6 +395,7 @@ let advance_phase t =
         o.entered_this_turn <- false;
         o.triggered_this_turn <- 0;
         o.activated_this_turn <- 0;
+        o.used_abilities <- [];
         o.dealt_damage_this_turn <- false;
         o.cant_be_blocked_this_turn <- false;
         o.cant_block_this_turn <- false);
@@ -367,7 +425,27 @@ let advance_phase t =
           ignore
             (move_object_to_zone t (obj_exn t dropped_id) ~to_zone:Graveyard () : Zone.t)
       done;
-      (match next_alive_seat t act with
+      List.iter (all_seats t) ~f:(fun s ->
+        List.iter (player t s).exile ~f:(fun id ->
+          let obj = obj_exn t id in
+          if Option.equal String.equal obj.chosen_label (Some "Warped") then
+            obj.exiled_playable_by <- Some (s, Int.max_value)));
+      let rec next_turn () =
+        match t.extra_turns with
+        | [] ->
+          let resume = Option.value t.resume_turn ~default:act in
+          t.resume_turn <- None;
+          next_alive_seat t resume
+        | seat :: rest ->
+          t.extra_turns <- rest;
+          let rules = collect_replacement_rules t () in
+          match Cr_replacement.apply ~rules (Extra_turn { seat }) with
+          | Proceed _ when (player t seat).alive ->
+            if Option.is_none t.resume_turn then t.resume_turn <- Some act;
+            Some seat
+          | _ -> next_turn ()
+      in
+      (match next_turn () with
        | None -> ignore (check_game_over t : Event.Game_outcome.t option)
        | Some next_seat ->
          if Seat.to_int next_seat <= Seat.to_int act then t.turn <- t.turn + 1;
@@ -402,6 +480,9 @@ let perform_untap_step t =
   let act_p = player t act in
   act_p.standing_yield <- None;
   act_p.teferis_protection_active <- false;
+  List.iter act_p.phased_attachments ~f:(fun id ->
+    Option.iter (find_obj t id) ~f:(fun o -> o.phased_out <- false));
+  act_p.phased_attachments <- [];
   t.active_effects
   <- List.filter t.active_effects ~f:(fun eff ->
        not

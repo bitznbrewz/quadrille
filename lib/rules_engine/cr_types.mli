@@ -54,6 +54,8 @@ module Cr_keyword : sig
     | Reach
     | Flash
     | Indestructible
+    | Shroud
+    | Attack_haste
     | Hexproof
     | Hexproof_from_instants
     | Menace
@@ -69,6 +71,7 @@ module Cr_keyword : sig
     | Convoke
     | Retrace
     | Soulbond
+    | Changeling
   [@@deriving sexp, compare, equal, hash]
 
   val of_protocol_keyword : Card.Keyword.t -> t
@@ -177,6 +180,7 @@ module Target_spec : sig
     | Target_tapped_creature
     | Target_artifact
     | Target_artifact_or_creature
+    | Target_artifact_creature_enchantment_or_planeswalker
     | Target_artifact_or_enchantment
     | Target_opponent_artifact_or_enchantment
     | Target_creature_or_enchantment
@@ -189,7 +193,9 @@ module Target_spec : sig
     | Target_monocolored_permanent
     | Target_permanent_mv_ge_4
     | Target_permanent_owned_not_controlled
+    | Target_creature_or_planeswalker
     | Target_creature_land_or_planeswalker
+    | Target_single_target_spell_or_ability
     | Target_spell
     | Target_noncreature_spell
     | Target_enchantment_instant_or_sorcery_spell
@@ -242,6 +248,7 @@ module Evaluated_characteristics : sig
   val is_enchantment : t -> bool
   val is_historic : t -> bool
   val has_keyword : t -> Cr_keyword.t -> bool
+  val has_creature_type : t -> string -> bool
   val has_basic_land_type : t -> Basic_land_type.t -> bool
   val effective_power : t -> int
   val effective_toughness : t -> int
@@ -269,6 +276,7 @@ module Cr_object : sig
     ; mutable last_noncombat_damage_source :
         (Seat.t * string * Ids.Stack_item_id.t option) option
     ; mutable attached_to : Ids.Card_instance_id.t option
+    ; mutable last_lore : int
     ; mutable paired_with : Ids.Card_instance_id.t option
     ; mutable exiled_by : Ids.Card_instance_id.t option
     ; mutable exiled_playable_by : (Seat.t * int) option
@@ -283,6 +291,7 @@ module Cr_object : sig
     ; mutable copy_of : Card.Oracle_card.t option
     ; mutable triggered_this_turn : int
     ; mutable activated_this_turn : int
+    ; mutable used_abilities : string list
     ; mutable dealt_damage_this_turn : bool
     ; mutable suspected : bool
     ; mutable goaded_by : Seat.t option
@@ -292,6 +301,7 @@ module Cr_object : sig
     }
   [@@deriving sexp]
 
+  val current_face : t -> Card.Oracle_card.t
   val counter_count : t -> Counter_kind.t -> int
   val add_counters : t -> Counter_kind.t -> int -> unit
   val remove_counters : t -> Counter_kind.t -> int -> int
