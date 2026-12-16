@@ -310,7 +310,7 @@ button.active-chip:hover:not(:disabled) {
 .lobby-wrap {
   height: 100%;
   display: flex;
-  align-items: center;
+  align-items: safe center;
   justify-content: center;
   padding: 16px;
   overflow-y: auto;
@@ -3388,7 +3388,7 @@ button.bracket-badge-btn:hover:not(:disabled) {
   min-height: 0;
   overflow-y: auto;
   display: flex;
-  align-items: center;
+  align-items: safe center;
   justify-content: center;
   padding: 18px 20px;
   background-color: var(--bg-lacquer);
@@ -3663,6 +3663,7 @@ button.bracket-badge-btn:hover:not(:disabled) {
 
 .rules-preset-select-row select {
   flex: 1;
+  min-width: 0;
   background: var(--bg-input);
   border: 1px solid var(--hairline);
   border-radius: 6px;
@@ -4557,10 +4558,18 @@ button.bracket-badge-btn:hover:not(:disabled) {
 }
 
 @media (max-width: 720px) {
+  .rules-lobby-stage {
+    padding: 10px;
+  }
+
+  .rules-lobby-card {
+    padding: 14px;
+  }
+
   .rules-seat-grid,
   .rules-seat-grid.seats-3,
   .rules-preset-chips {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -5915,6 +5924,16 @@ button.bracket-badge-btn:hover:not(:disabled) {
   display: none;
 }
 
+/* Keep card stacking local to each board. Arrows belong above the cards and
+ * below the priority controls, hand, combat prompts and game result. */
+:is(.ff-compact-portrait, .ff-compact-wide) .board-surface {
+  isolation: isolate;
+}
+
+:is(.ff-compact-portrait, .ff-compact-wide) .vfx-canvas {
+  z-index: 29;
+}
+
 /* Explicit CSS Grids guaranteeing ~74–76% viewport height for Battlefields */
 .ff-compact-portrait .table-main.is-table-active {
   display: grid;
@@ -6686,6 +6705,11 @@ button.bracket-badge-btn:hover:not(:disabled) {
   top: 2px;
   bottom: auto;
   transform-origin: 50% 90%;
+}
+
+/* The strip already shows the playable count. Raised tabs overlap Open. */
+.hand-dock.is-compact-peek .card-cast-tab {
+  display: none;
 }
 
 .hand-dock.is-compact.is-expanded {
@@ -7542,7 +7566,8 @@ button.bracket-badge-btn:hover:not(:disabled) {
   gap: 4px;
 }
 
-.compact-rail-pass-btn {
+button.compact-rail-pass-btn {
+  flex: none; /* The shared pass button's flex: 1 collapses its height in a column. */
   width: 100%;
   height: 36px;
   font-size: 12.5px;

@@ -206,6 +206,8 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
           window.clearTimeout(longPressTimerRef.current);
         }
         longPressTimerRef.current = window.setTimeout(() => {
+          // Touch capture keeps the pointer over the source tile during a drag.
+          if (tableStore.getDrag()) return;
           tableStore.setHovered({
             card,
             activeFace: activeIdx,

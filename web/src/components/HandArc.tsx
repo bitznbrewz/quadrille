@@ -50,9 +50,17 @@ function runOnCleanTap(e: React.PointerEvent, onTap: () => void): () => void {
   const startY = e.clientY;
   const startTs = performance.now();
   const finish = () => {
+    window.removeEventListener('pointermove', onMove, true);
     window.removeEventListener('pointerup', onUp, true);
     window.removeEventListener('pointercancel', onCancel, true);
     window.removeEventListener('blur', finish);
+  };
+  const onMove = (ev: PointerEvent) => {
+    // Swiping out and back to the same card must not play it on release.
+    if (ev.pointerId !== pointerId) return;
+    if (!isCleanTap(ev.clientX - startX, ev.clientY - startY, performance.now() - startTs)) {
+      finish();
+    }
   };
   const onUp = (ev: PointerEvent) => {
     if (ev.pointerId !== pointerId) return;
@@ -64,6 +72,7 @@ function runOnCleanTap(e: React.PointerEvent, onTap: () => void): () => void {
   const onCancel = (ev: PointerEvent) => {
     if (ev.pointerId === pointerId) finish();
   };
+  window.addEventListener('pointermove', onMove, true);
   window.addEventListener('pointerup', onUp, true);
   window.addEventListener('pointercancel', onCancel, true);
   window.addEventListener('blur', finish);

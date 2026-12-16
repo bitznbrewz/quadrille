@@ -1512,35 +1512,36 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
                   type="button"
                   className={`opening-hand-card-slot ${isPicked ? 'is-bottom-picked' : ''}`}
                   onPointerDown={(e) => {
+                    // Touch pointerleave can clear CardTile's hover before the click.
+                    const hovered = tableStore.getHovered();
                     cardPressRef.current = {
                       ts: performance.now(),
                       touchLike: e.pointerType !== 'mouse',
+                      wasInspecting: item.obj
+                        ? hovered?.obj?.id === item.obj.id
+                        : hovered?.card === item.card,
                     };
                   }}
                   onPointerCancel={() => {
                     cardPressRef.current = null;
                   }}
                   onClick={(e) => {
-                    const { act, touchLike } = classifyCardClick({
+                    const action = classifyCardClick({
                       press: cardPressRef.current,
                       clickDetail: e.detail,
                       nowMs: performance.now(),
                     });
                     cardPressRef.current = null;
                     // Touch long-press already opened the inspect zoom (CardTile); don't also act.
-                    if (!act) {
+                    if (action === 'ignore') {
                       return;
                     }
                     if (isBottomStage) {
                       toggleBottomCard(item.idx);
                     } else if (item.card) {
-                      const cur = tableStore.getHovered();
-                      const isSameCard =
-                        cur !== null &&
-                        (item.obj ? cur.obj?.id === item.obj.id : cur.card === item.card);
                       // Touch: tap again to dismiss the zoom; tap another card to switch to it.
                       tableStore.setHovered(
-                        touchLike && isSameCard
+                        action === 'dismiss'
                           ? null
                           : {
                               card: item.card,

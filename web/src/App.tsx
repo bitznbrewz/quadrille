@@ -1221,6 +1221,11 @@ export const App: React.FC = () => {
 
   const isCompact = formFactor !== 'desktop';
 
+  // The desktop sidebar becomes a full-height overlay when folding or resizing.
+  useEffect(() => {
+    if (isCompact) tableStore.setChatDrawerOpen(false);
+  }, [isCompact]);
+
   // Responsive hybrid layout resolution (width + height aware, with explicit user override)
   const effectiveLayout = useMemo<'pod' | 'row' | 'carousel'>(() => {
     const canUsePod = Boolean(selfPlayer && opponents.length === 3 && !ui.stressMode);
@@ -1747,7 +1752,7 @@ export const App: React.FC = () => {
           <div className="form-field">
             <label>Display Name</label>
             <input
-              autoFocus
+              autoFocus={!isCompact}
               value={nameInput}
               onChange={(e) => setNameInput(e.target.value)}
               placeholder="Your table name"

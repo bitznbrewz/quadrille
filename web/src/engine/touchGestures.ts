@@ -72,6 +72,7 @@ export function decideDropOutCollapse(params: {
 export interface CardPress {
   ts: number;
   touchLike: boolean;
+  wasInspecting: boolean;
 }
 
 /**
@@ -83,11 +84,9 @@ export function classifyCardClick(params: {
   press: CardPress | null;
   clickDetail: number;
   nowMs: number;
-}): { act: boolean; touchLike: boolean } {
+}): 'activate' | 'dismiss' | 'ignore' {
   const { press, clickDetail, nowMs } = params;
-  if (clickDetail === 0 || press === null) return { act: true, touchLike: false };
-  if (press.touchLike && nowMs - press.ts >= LONG_PRESS_INSPECT_MS) {
-    return { act: false, touchLike: true };
-  }
-  return { act: true, touchLike: press.touchLike };
+  if (clickDetail === 0 || !press?.touchLike) return 'activate';
+  if (nowMs - press.ts >= LONG_PRESS_INSPECT_MS) return 'ignore';
+  return press.wasInspecting ? 'dismiss' : 'activate';
 }

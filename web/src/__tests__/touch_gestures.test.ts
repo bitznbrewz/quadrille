@@ -98,34 +98,19 @@ describe('compact hand touch gestures', () => {
 
   it('classifies opening-hand card clicks (tap vs long-press inspect vs keyboard)', () => {
     const t0 = 5_000;
-    // Quick touch tap acts.
-    assert.deepEqual(
-      classifyCardClick({ press: { ts: t0, touchLike: true }, clickDetail: 1, nowMs: t0 + 120 }),
-      { act: true, touchLike: true },
-    );
-    // Touch long-press (zoom already shown) does not also select.
-    assert.deepEqual(
-      classifyCardClick({
-        press: { ts: t0, touchLike: true },
-        clickDetail: 1,
-        nowMs: t0 + LONG_PRESS_INSPECT_MS,
-      }),
-      { act: false, touchLike: true },
-    );
-    // Slow mouse click still acts.
-    assert.deepEqual(
-      classifyCardClick({ press: { ts: t0, touchLike: false }, clickDetail: 1, nowMs: t0 + 900 }),
-      { act: true, touchLike: false },
-    );
-    // Keyboard activation ignores any stale press state.
-    assert.deepEqual(
-      classifyCardClick({ press: { ts: 0, touchLike: true }, clickDetail: 0, nowMs: t0 }),
-      { act: true, touchLike: false },
-    );
-    assert.deepEqual(classifyCardClick({ press: null, clickDetail: 1, nowMs: t0 }), {
-      act: true,
-      touchLike: false,
-    });
+    const tap = { ts: t0, touchLike: true, wasInspecting: false };
+    const repeat = { ...tap, wasInspecting: true };
+    const click = (press: typeof tap | null, elapsed: number, clickDetail = 1) =>
+      classifyCardClick({ press, clickDetail, nowMs: t0 + elapsed });
+
+    assert.equal(click(tap, 120), 'activate');
+    // The browser may have already sent pointerleave by the time click arrives.
+    assert.equal(click(repeat, 120), 'dismiss');
+    assert.equal(click(tap, LONG_PRESS_INSPECT_MS), 'ignore');
+    assert.equal(click(repeat, LONG_PRESS_INSPECT_MS), 'ignore');
+    assert.equal(click({ ...repeat, touchLike: false }, 900), 'activate');
+    assert.equal(click(repeat, 900, 0), 'activate');
+    assert.equal(click(null, 120), 'activate');
     assert.ok(TAP_MAX_MS < LONG_PRESS_INSPECT_MS);
   });
 });
