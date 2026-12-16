@@ -100,7 +100,9 @@ let invariant (t : t) : unit =
         in
         assert (Zone.equal o.zone Battlefield);
         assert (player t o.owner).alive;
-        assert (player t o.controller).alive;
+        if not (player t o.controller).alive then
+          failwithf "Eliminated player %s still controls permanent #%d"
+            (Seat.to_string o.controller) (Ids.Card_instance_id.to_int o.id) ();
         record_active ~where:"battlefield" id);
       let seen_stack_ids = ref Ids.Stack_item_id.Set.empty in
       List.iter t.stack ~f:(fun item ->
@@ -129,7 +131,10 @@ let invariant (t : t) : unit =
         then (
           assert (not (Set.mem !active_ids o.id));
           assert (o.is_token || not (player t o.owner).alive))
-        else assert (Set.mem !active_ids o.id));
+        else if not (Set.mem !active_ids o.id) then
+          failwithf "Untracked object #%d in %s owned by %s controlled by %s"
+            (Ids.Card_instance_id.to_int o.id) (Sexp.to_string (Zone.sexp_of_t o.zone))
+            (Seat.to_string o.owner) (Seat.to_string o.controller) ());
       (* b) Referential integrity *)
       List.iter t.battlefield ~f:(fun id ->
         match (obj_exn t id).attached_to with
@@ -163,14 +168,22 @@ let invariant (t : t) : unit =
            | Choose_equipment _
            | Choose_vivi_mana _ )
        | None -> ());
-      if Option.is_some t.pending_continuation
-      then assert (Option.is_some t.pending_prompt);
+      if Option.is_some t.pending_continuation && Option.is_none t.pending_prompt
+      then failwith "A suspended choice has no pending prompt";
       (* c) Decision-boundary quiescence *)
       if Option.is_none t.outcome && Option.is_some t.pending_prompt
       then (
-        let prompt_seat, _ = Option.value_exn t.pending_prompt in
+        let prompt_seat, prompt = Option.value_exn t.pending_prompt in
         assert (List.mem t.seats prompt_seat ~equal:Seat.equal);
-        assert (player t prompt_seat).alive;
+        if not (player t prompt_seat).alive then (
+          let kind =
+            match prompt with
+            | Priority _ -> "priority"
+            | Declare_attackers _ -> "attackers"
+            | Declare_blockers _ -> "blockers"
+            | Choose_options { header; _ } -> header
+          in
+          failwithf "Eliminated player %s was asked for %s" (Seat.to_string prompt_seat) kind ());
         assert (List.mem t.seats t.active_seat ~equal:Seat.equal);
         assert (List.mem t.seats t.priority_seat ~equal:Seat.equal);
         assert (List.is_empty t.pending_triggers);

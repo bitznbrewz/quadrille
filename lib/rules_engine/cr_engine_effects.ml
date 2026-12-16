@@ -162,9 +162,10 @@ let rec resolve_effect
            enter_battlefield_object t obj ~controller ~aura_target:None ())));
     source_name
   | Oath_land ->
-    (match target with
-     | Some (Player s) when land_count t s > land_count t t.active_seat ->
-       ignore (resolve_effect t ~controller:t.active_seat ~source_id ~source_name ~target:None
+    (match affected_seat, target with
+     | Some active, Some (Player s)
+       when (player t active).alive && (player t s).alive && land_count t s > land_count t active ->
+       ignore (resolve_effect t ~controller:active ~source_id ~source_name ~target:None
          ~x_value ~trigger_amount ~affected_seat (May (Search_land_to_battlefield
           { basic_only = true; subtypes = None; tapped = false })) : string)
      | _ -> ());

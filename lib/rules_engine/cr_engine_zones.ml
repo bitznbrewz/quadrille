@@ -1245,13 +1245,23 @@ let eliminate_player t seat reason =
       match o.goaded_by with
       | Some g when Seat.equal g seat -> o.goaded_by <- None
       | _ -> ());
+    (* CR 800.4a. A spell cast from a surviving player's graveyard (The
+       Great Work) is still represented by a card. Exile that card before
+       dropping the stack entry. Copies and abilities are independent of
+       their sources, so check the controller of the stack object itself. *)
     t.stack
     <- List.filter t.stack ~f:(fun item ->
-         (not (Seat.equal item.controller seat))
-         && not (Set.mem all_owned_ids item.source_card_id));
+         match item.kind with
+         | Spell { obj_id; is_copy = false; _ } ->
+           if Set.mem all_owned_ids obj_id then false
+           else if Seat.equal item.controller seat then (
+             ignore (move_object_to_zone t (obj_exn t obj_id) ~to_zone:Exile () : Zone.t);
+             false)
+           else true
+         | Spell { is_copy = true; _ } | Triggered _ | Activated _ ->
+           not (Seat.equal item.controller seat));
     t.pending_triggers
-    <- List.filter t.pending_triggers ~f:(fun tr ->
-         (not (Seat.equal tr.controller seat)) && not (Set.mem all_owned_ids tr.source_id));
+    <- List.filter t.pending_triggers ~f:(fun tr -> not (Seat.equal tr.controller seat));
     t.commanders_pending_cz_sba
     <- List.filter t.commanders_pending_cz_sba ~f:(fun cid ->
          not (Set.mem all_owned_ids cid));

@@ -869,3 +869,96 @@ let%test_unit "combat damage cannot overwrite Khârn's control choice with a pri
   | Needs_decision { seat = Seat_0; prompt = Priority _; _ } -> ()
   | _ -> failwith "The active player should now receive priority"
 ;;
+
+let%test_unit "Oath of Lieges uses the upkeep player for its opponent and search choices" =
+  List.iter [ true; false ] ~f:(fun eliminate ->
+    let t = setup () in
+    ignore (put t (mk_card ~types:[ Enchantment ] "Oath of Lieges") : Cr_object.t);
+    let ahead = if eliminate then Seat.Seat_2 else Seat_0 in
+    ignore
+      (I.put_on_battlefield t ~owner:ahead (mk_card ~types:[ Land ] "Island")
+       : Cr_object.t);
+    I.set_hold_priority t Seat_1 true;
+    I.set_phase t ~active:Seat_1 Untap;
+    advance_to t Upkeep;
+    I.set_phase t ~active:Seat_1 Upkeep;
+    let trigger = List.hd_exn (I.stack_entries t) in
+    assert (Option.equal Action.Target.equal trigger.target (Some (Player ahead)));
+    if eliminate
+    then (
+      I.set_life t Seat_1 0;
+      I.run_sbas_and_flush_triggers t);
+    I.resolve_all_stack t;
+    if eliminate
+    then assert (Option.is_none (I.pending_prompt t))
+    else (
+      match I.pending_prompt t with
+      | Some (Seat_1, Choose_options { options = [ "Accept"; "Decline" ]; _ }) ->
+        Cr_engine.apply_action t Seat_1 (Choose_option_indices [ 1 ])
+        |> Result.ok_or_failwith
+      | _ ->
+        failwith "Upkeep player may search even when the Oath controller is the target"))
+;;
+
+let%test_unit "The Great Work exiles a borrowed spell on the stack when its caster leaves"
+  =
+  List.iter [ Seat.Seat_0; Seat_1 ] ~f:(fun leaving ->
+    let t = setup () in
+    let saga = creature t "Urabrask" 4 in
+    saga.copy_of
+    <- Some
+         { saga.oracle with
+           name = "The Great Work"
+         ; types = [ Enchantment ]
+         ; power = None
+         ; toughness = None
+         ; keywords = []
+         };
+    saga.last_lore <- 2;
+    Cr_object.add_counters saga (Generic "Lore") 3;
+    I.run_sbas_and_flush_triggers t;
+    I.resolve_all_stack t;
+    let victim =
+      I.put_on_battlefield t ~owner:Seat_2 (mk_card ~power:1 ~toughness:1 "Victim")
+    in
+    let borrowed =
+      I.put_in_graveyard
+        t
+        ~owner:Seat_1
+        (mk_card ~types:[ Instant ] ~generic:1 ~colored:[ B ] "Infernal Grasp")
+    in
+    I.add_mana t Seat_0 (Color B) 2;
+    activate t ~target:(Permanent victim.id) borrowed "[GY]";
+    assert (Zone.equal borrowed.zone Stack && Seat.equal borrowed.controller Seat_0);
+    I.set_life t leaving 0;
+    I.run_sbas_and_flush_triggers t;
+    Cr_engine.invariant t;
+    if Seat.equal leaving Seat_0
+    then (
+      assert (Zone.equal borrowed.zone Exile);
+      assert (
+        List.exists (I.exile t Seat_1) ~f:(fun o ->
+          Ids.Card_instance_id.equal o.id borrowed.id)))
+    else assert (Zone.equal borrowed.zone Outside_game);
+    I.resolve_all_stack t;
+    assert (Zone.equal victim.zone Battlefield && List.is_empty (I.stack_entries t)))
+;;
+
+let%test_unit "a surviving player's ability stays on the stack when its source owner \
+               leaves"
+  =
+  let t = setup () in
+  let pinger =
+    I.put_on_battlefield
+      t
+      ~owner:Seat_1
+      ~controller:Seat_0
+      (mk_card ~power:1 ~toughness:1 "Prodigal Pyromancer")
+  in
+  activate t ~target:(Player Seat_2) pinger "Deal 1 damage";
+  I.set_life t Seat_1 0;
+  I.run_sbas_and_flush_triggers t;
+  assert (Zone.equal pinger.zone Outside_game && List.length (I.stack_entries t) = 1);
+  I.resolve_all_stack t;
+  assert (I.life t Seat_2 = 39)
+;;

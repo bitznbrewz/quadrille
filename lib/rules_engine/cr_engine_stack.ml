@@ -529,7 +529,14 @@ let resolve_top_of_stack t =
             List.mem (Cr_object.current_face (obj_exn t obj_id)).types Instant ~equal:Card.Card_type.equal
           | _ -> false
         in
-        not (List.mem (enumerate_targets_for_spec t ~caster:item.controller ~is_instant spec)
+        (* Oath's upkeep player chooses one of their opponents, which can
+           include the enchantment's own controller. *)
+        let caster =
+          match kind with
+          | Triggered { eff = Oath_land; affected_seat = Some active; _ } -> active
+          | _ -> item.controller
+        in
+        not (List.mem (enumerate_targets_for_spec t ~caster ~is_instant spec)
                (Some target) ~equal:(Option.equal Action.Target.equal))
     in
     let deeds_ref = ref [] in
