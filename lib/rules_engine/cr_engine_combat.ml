@@ -387,10 +387,7 @@ let advance_phase t =
         p.noncombat_damage_dealt_to_opps_this_turn <- 0;
         p.emry_castable_artifacts <- Ids.Card_instance_id.Set.empty);
       t.total_spells_cast_this_turn <- 0;
-      t.active_effects
-      <- List.filter t.active_effects ~f:(fun eff ->
-           not (Duration.equal eff.duration Until_end_of_turn));
-      prune_effect_provenance t;
+      expire_effects t ~f:(fun eff -> Duration.equal eff.duration Until_end_of_turn);
       (* @deterministic-order-ok: independent in-place EOT per-object counter reset *)
       Hashtbl.iter t.objects ~f:(fun o ->
         o.damage_marked <- 0;
@@ -484,21 +481,27 @@ let perform_untap_step t =
   let act_p = player t act in
   act_p.standing_yield <- None;
   act_p.teferis_protection_active <- false;
-  List.iter act_p.phased_attachments ~f:(fun id ->
+  let returning = act_p.phased_attachments in
+  List.iter returning ~f:(fun id ->
     Option.iter (find_obj t id) ~f:(fun o -> o.phased_out <- false));
   act_p.phased_attachments <- [];
-  t.active_effects
-  <- List.filter t.active_effects ~f:(fun eff ->
-       not
-         (Duration.equal eff.duration Until_controllers_next_turn
-          && Seat.equal eff.source_controller act));
-  prune_effect_provenance t;
   (* CR 502.1: Phased-out permanents controlled by active player phase in BEFORE untap! CR
      701.38a: Goad effects created by [act] expire at the start of [act]'s next turn! *)
   List.iter t.battlefield ~f:(fun id ->
     let o = obj_exn t id in
     if o.phased_out && Seat.equal o.controller act then o.phased_out <- false;
     if Option.equal Seat.equal o.goaded_by (Some act) then o.goaded_by <- None);
+  (* CR 702.26f. A temporary grant can expire while the permanent is
+     phased out. Restore the current layer result before untapping. *)
+  if not (List.is_empty returning) then (
+    let eval = evaluate_battlefield t in
+    List.iter returning ~f:(fun id ->
+      match Map.find eval id with
+      | Some ev -> (obj_exn t id).controller <- ev.controller
+      | None -> ()));
+  expire_effects t ~f:(fun eff ->
+    Duration.equal eff.duration Until_controllers_next_turn
+    && Seat.equal eff.source_controller act);
   let eval = evaluate_battlefield t in
   let rules = collect_replacement_rules t () in
   let seats_with_unwinding =

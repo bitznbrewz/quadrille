@@ -195,7 +195,7 @@ let eval_cache_key_now t : eval_cache_key =
       | Some o ->
         Some
           { id
-          ; controller = o.controller
+          ; controller = Cr_object.base_controller o
           ; owner = o.owner
           ; timestamp = o.timestamp
           ; tapped = o.tapped

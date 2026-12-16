@@ -516,6 +516,7 @@ module Cr_object = struct
     ; oracle : Card.Oracle_card.t
     ; owner : Seat.t
     ; mutable controller : Seat.t
+    ; mutable control_origin : Seat.t option [@sexp.option]
     ; mutable zone : Zone.t
     ; mutable timestamp : Timestamp.t
     ; is_commander : bool
@@ -555,6 +556,7 @@ module Cr_object = struct
   [@@deriving sexp]
 
   let current_face t = Option.value t.copy_of ~default:t.oracle
+  let base_controller t = Option.value t.control_origin ~default:t.controller
   let counter_count t kind = Map.find t.counters kind |> Option.value ~default:0
 
   let add_counters t kind n =
@@ -579,6 +581,7 @@ module Cr_object = struct
   ;;
 
   let reset_for_zone_change t ~new_zone ~new_timestamp =
+    t.control_origin <- None;
     t.zone <- new_zone;
     t.timestamp <- new_timestamp;
     t.tapped <- false;

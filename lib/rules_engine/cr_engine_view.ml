@@ -104,6 +104,23 @@ let invariant (t : t) : unit =
           failwithf "Eliminated player %s still controls permanent #%d"
             (Seat.to_string o.controller) (Ids.Card_instance_id.to_int o.id) ();
         record_active ~where:"battlefield" id);
+      (* CR 506.4. Do not let a deterministic replay silently assign damage
+         with an attacker or blocker that changed controllers. *)
+      (match t.phase with
+       | Declare_attackers | Declare_blockers | Combat_damage | End_combat
+         when not (List.is_empty t.combat.attacks && List.is_empty t.combat.blocks) ->
+         let eval = evaluate_battlefield t in
+         let check id expected =
+           let ev = Map.find_exn eval id in
+           if not (Seat.equal ev.controller expected) then
+             failwithf "%s remained in combat after changing controllers" ev.name ()
+         in
+         List.iter t.combat.attacks ~f:(fun a -> check a.attacker t.active_seat);
+         List.iter t.combat.blocks ~f:(fun b ->
+           let attack = List.find_exn t.combat.attacks ~f:(fun a ->
+             Ids.Card_instance_id.equal a.attacker b.attacker) in
+           check b.blocker attack.defender)
+       | _ -> ());
       let seen_stack_ids = ref Ids.Stack_item_id.Set.empty in
       List.iter t.stack ~f:(fun item ->
         assert (not (Set.mem !seen_stack_ids item.stack_id));
@@ -404,6 +421,7 @@ let alloc_object
     ; oracle
     ; owner
     ; controller = owner
+    ; control_origin = None
     ; zone
     ; timestamp = ts
     ; is_commander
@@ -872,6 +890,7 @@ module Inspect = struct
       ; oracle
       ; owner
       ; controller = owner
+      ; control_origin = None
       ; zone
       ; timestamp = ts
       ; is_commander = false
@@ -954,7 +973,7 @@ module Inspect = struct
     (obj_exn t attachment_id).attached_to <- Some target_id
   ;;
 
-  let add_continuous_effect t eff = t.active_effects <- eff :: t.active_effects
+  let add_continuous_effect t eff = add_effects t [ eff ]
   let grant_extra_turn t seat = t.extra_turns <- seat :: t.extra_turns
   let add_mana t seat sym n = Mana_pool.add (player t seat).mana_pool sym n
   let run_sbas_and_flush_triggers t = run_sbas_and_flush t

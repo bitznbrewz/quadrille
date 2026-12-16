@@ -32,6 +32,19 @@ val untap_permanent : t -> Cr_object.t -> unit
 val remove_from_combat : t -> Ids.Card_instance_id.t -> unit
 val remove_from_zone : t -> Cr_object.t -> unit
 
+(** Apply a simultaneous set of layer-2 grants, including the associated
+    loss-of-control triggers and combat removals. *)
+val grant_control
+  :  t
+  -> source_id:Ids.Card_instance_id.t
+  -> source_controller:Seat.t
+  -> duration:Duration.t
+  -> (Ids.Card_instance_id.t * Seat.t) list
+  -> unit
+
+val add_effects : t -> Cr_layers.Continuous_effect.t list -> unit
+val expire_effects : t -> f:(Cr_layers.Continuous_effect.t -> bool) -> unit
+
 val enter_battlefield_object
   :  t
   -> Cr_object.t

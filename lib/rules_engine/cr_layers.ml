@@ -150,7 +150,7 @@ let base_characteristics (obj : Cr_object.t) : Evaluated_characteristics.t =
     if obj.suspected then Cr_keyword.Menace :: keywords else keywords
   in
   { name = oracle.name
-  ; controller = obj.controller
+  ; controller = Cr_object.base_controller obj
   ; owner = obj.owner
   ; types = (if (Cr_card_dsl.lookup oracle).is_planeswalker then [] else oracle.types)
   ; subtypes = obj.subtypes
