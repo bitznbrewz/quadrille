@@ -593,3 +593,145 @@ let%test_unit "Roiling Vortex stops only opponents' life gain until cleanup, eve
   gain Seat_1;
   assert (I.life t Seat_1 = 42)
 ;;
+
+let steam_kin t =
+  I.put_on_battlefield
+    t
+    ~owner:Seat_0
+    ~tapped:true
+    ~summoning_sick:true
+    (mk_card ~colored:[ R ] ~generic:1 ~power:1 ~toughness:1 "Runaway Steam-Kin")
+;;
+
+let steam_counters o = Cr_object.counter_count o Plus_one
+
+let red_instant t seat =
+  I.put_in_hand t ~owner:seat (mk_card ~types:[ Instant ] ~colored:[ R ] "Red instant")
+;;
+
+let%test_unit "Steam-Kin checks spell color and controller, not mana spent or color \
+               identity"
+  =
+  let t = setup () in
+  let kin = steam_kin t in
+  let other_spell = red_instant t Seat_1 in
+  I.add_mana t Seat_1 (Color R) 1;
+  I.set_phase t ~active:Seat_1 Precombat_main;
+  cast_for t Seat_1 other_spell;
+  I.resolve_all_stack t;
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  I.add_mana t Seat_0 (Color R) 1;
+  let neutral =
+    I.put_in_hand
+      t
+      ~owner:Seat_0
+      { (mk_card ~types:[ Instant ] ~generic:1 "Colorless") with color_identity = [ R ] }
+  in
+  play t neutral "Colorless";
+  assert (steam_counters kin = 0);
+  ignore (artifact t "Bolas's Citadel" : Cr_object.t);
+  let spell =
+    I.put_on_top_of_library
+      t
+      ~owner:Seat_0
+      (mk_card ~types:[ Instant ] ~colored:[ U; R ] "Multicolor")
+  in
+  play t spell "[Citadel]";
+  assert (steam_counters kin = 1 && spell.mana_spent_total = 0 && power t kin = 2)
+;;
+
+let%test_unit "Steam-Kin rechecks its counter limit on resolution and does not trigger \
+               at three"
+  =
+  let t = setup () in
+  let kin = steam_kin t in
+  Cr_object.add_counters kin Plus_one 2;
+  I.add_mana t Seat_0 (Color R) 3;
+  assert (Option.is_none (find t kin "Remove three"));
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  activate t (red_instant t Seat_0) "Red instant";
+  activate t (red_instant t Seat_0) "Red instant";
+  assert (List.length (I.stack_entries t) = 4 && steam_counters kin = 2);
+  I.resolve_all_stack t;
+  assert (steam_counters kin = 3 && power t kin = 4);
+  activate t (red_instant t Seat_0) "Red instant";
+  assert (List.length (I.stack_entries t) = 1);
+  activate t kin "Remove three";
+  assert (List.length (I.stack_entries t) = 1 && steam_counters kin = 0);
+  assert ((I.mana_pool t Seat_0).r = 3 && kin.tapped && kin.summoning_sick);
+  I.resolve_all_stack t;
+  assert (steam_counters kin = 0 && Option.is_none (find t kin "Remove three"))
+;;
+
+let%test_unit "Steam-Kin auto-pay removes three counters before checking the red spell \
+               trigger"
+  =
+  let t = setup () in
+  let kin = steam_kin t in
+  Cr_object.add_counters kin Plus_one 3;
+  let spell = red_instant t Seat_0 in
+  assert (I.open_mana_sources t Seat_0 = 3);
+  activate t spell "Red instant";
+  assert (steam_counters kin = 0 && List.length (I.stack_entries t) = 2);
+  assert ((I.mana_pool t Seat_0).r = 2 && I.open_mana_sources t Seat_0 = 2);
+  assert (spell.mana_spent_total = 1);
+  I.resolve_all_stack t;
+  assert (steam_counters kin = 1 && power t kin = 2)
+;;
+
+let%test_unit "Steam-Kin cannot receive a pending counter after flickering" =
+  let flicker =
+    { (Cr_card_dsl.Card_def.default ~name:"Test blink" ~coverage:Full) with
+      spell_effect = Flicker_target
+    ; spell_target = Target_own_creature
+    }
+  in
+  let t =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 1)
+      ~seed:730
+      ~enable_talk:false
+      ~decks:Sample_decks.default_pod
+      ~extra_defs:(String.Map.singleton flicker.name flicker)
+      ()
+    |> Result.ok_or_failwith
+  in
+  Cr_engine.set_check_invariants t true;
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  I.set_hold_priority t Seat_0 true;
+  let kin = steam_kin t in
+  let old = kin.timestamp in
+  I.add_mana t Seat_0 (Color R) 1;
+  activate t (red_instant t Seat_0) "Red instant";
+  let blink = I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Instant ] "Test blink") in
+  play t ~target:(Permanent kin.id) blink "Test blink";
+  assert (
+    Zone.equal kin.zone Battlefield && kin.timestamp <> old && steam_counters kin = 0)
+;;
+
+let%test_unit "revised and budget playgroup cards and alternate have full definitions" =
+  List.iter
+    [ "Blazing Volley"
+    ; "Darkslick Shores"
+    ; "Exsanguinate"
+    ; "Fevered Visions"
+    ; "Gelectrode"
+    ; "Indulging Patrician"
+    ; "The Gaffer"
+    ; "Thought Monitor"
+    ; "Aetherize"
+    ; "Desolate Lighthouse"
+    ; "Ferrous Lake"
+    ; "Frostboil Snarl"
+    ; "Izzet Boilerworks"
+    ; "Mana Geyser"
+    ; "Prodigal Pyromancer"
+    ; "Roiling Vortex"
+    ; "Runaway Steam-Kin"
+    ; "Spell Pierce"
+    ; "Third Path Iconoclast"
+    ]
+    ~f:(fun name ->
+      let def = Cr_card_dsl.lookup_by_name name |> Option.value_exn ~message:name in
+      if not (Cr_card_dsl.Coverage_tier.is_full def.coverage) then failwith name)
+;;

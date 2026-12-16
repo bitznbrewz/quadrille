@@ -519,7 +519,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
      | _ -> ());
     (match tr.condition with
      | Always | Controller_gained_three_life | Opp_lost_at_least_2_life_this_turn -> ()
-     | Self_has_at_least_counters (_, n) ->
+     | Self_has_at_least_counters (_, n) | Self_has_fewer_than_counters (_, n) ->
        check_nonneg ~label:(label ^ ".condition.count") n);
     (match tr.optional_payment with
      | None | Some (Controller_may_pay_hybrid_to_resolve _) -> ()

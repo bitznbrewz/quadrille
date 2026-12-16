@@ -622,6 +622,7 @@ module Trigger_event = struct
     | On_you_cast_instant_or_sorcery
     | On_you_cast_artifact
     | On_you_cast_black_spell
+    | On_you_cast_red_spell
     | On_any_player_casts_spell
     | On_cast_without_spending_mana
     | On_any_player_casts_second_spell
@@ -675,6 +676,7 @@ module Trigger_condition = struct
     | Opp_lost_at_least_2_life_this_turn
     | Controller_gained_three_life
     | Self_has_at_least_counters of Counter_kind.t * int
+    | Self_has_fewer_than_counters of Counter_kind.t * int
   [@@deriving sexp, compare, equal]
 end
 
@@ -1992,6 +1994,16 @@ let all_card_defs : Card_def.t list =
   ; base_def ~coverage:Full "Boomerang" ~spell_target:Target_permanent ~spell_effect:Bounce_target
 
   (* ==================== CREATURES ==================== *)
+  ; base_def
+      ~coverage:Full
+      "Runaway Steam-Kin"
+      ~triggers:
+        [ trig ~label:"Runaway Steam-Kin" ~condition:(Self_has_fewer_than_counters (Plus_one, 3))
+            On_you_cast_red_spell (Add_counters_self (Plus_one, 1)) ]
+      ~activated:
+        [ act ~label:"Remove three +1/+1 counters to add {R}{R}{R}"
+            ~cost:{ Activation_cost.empty with remove_counters = Some (Plus_one, 3) }
+            (Add_mana (Color R, 3)) ]
   ; base_def ~coverage:Full "Prodigal Pyromancer" ~activated:[ ping ]
   ; base_def
       ~coverage:Full

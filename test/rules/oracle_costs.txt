@@ -225,6 +225,7 @@ Riverpyre Verge|-|-|(Verge (always R) (conditional U) (requires (Island Mountain
 Roiling Vortex|{1}{R}|{R}|-
 Role Reversal|{U}{U}{R}|-|-
 Rugged Prairie|-|-|(Filter R W)
+Runaway Steam-Kin|{1}{R}|{0}|-
 Sacred Foundry|-|-|(Simple_colors (R W))
 Sai, Master Thopterist|{2}{U}|{1}{U}|-
 Sanguine Bond|{3}{B}{B}|-|-

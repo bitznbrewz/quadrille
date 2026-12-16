@@ -42,6 +42,7 @@ type pending_trigger =
   ; label : string
   ; target : Action.Target.t option
   ; target_spec : Target_spec.t
+  ; intervening_if : (Timestamp.t * Dsl.Trigger_condition.t) option
   ; eff : Dsl.Effect.t
   ; trigger_amount : int
   ; affected_seat : Seat.t option
@@ -59,6 +60,7 @@ type stack_kind =
       }
   | Triggered of
       { source_id : Ids.Card_instance_id.t
+      ; intervening_if : (Timestamp.t * Dsl.Trigger_condition.t) option
       ; label : string
       ; eff : Dsl.Effect.t
       ; trigger_amount : int

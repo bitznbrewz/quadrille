@@ -387,6 +387,20 @@ let opponent_land_colors t seat =
   List.dedup_and_sort !cols ~compare:Card.Color.compare
 ;;
 
+(* Derive automatic payment from the same ability as explicit activation.
+   Only untargeted, repeatable, counter-only mana abilities qualify. *)
+let counter_mana_ability (def : Dsl.Card_def.t) =
+  List.find_map def.activated ~f:(fun ab ->
+    match ab.eff, ab.cost.remove_counters, ab.timing, ab.target, ab.from_zone with
+    | Add_mana (symbol, amount), Some ((kind, count) as counters), Instant_speed, No_target, Battlefield
+      when not ab.once_per_turn && not (Counter_kind.equal kind Loyalty)
+           && count > 0 && amount > 0
+           && Dsl.Activation_cost.equal ab.cost
+                { Dsl.Activation_cost.empty with remove_counters = Some counters } ->
+      Some (kind, count, symbol, amount)
+    | _ -> None)
+;;
+
 let untapped_mana_sources
   ?(exclude_ids = Ids.Card_instance_id.Set.empty)
   t
@@ -488,6 +502,11 @@ let untapped_mana_sources
       if not ev.abilities_removed
       then (
         let def = lookup_def t (Cr_object.current_face obj) in
+        Option.iter (counter_mana_ability def) ~f:(fun (kind, count, symbol, amount) ->
+          if Cr_object.counter_count obj kind >= count then
+            modes := Produce_choice
+              { options = [ symbol ]; amount; life_cost = 0; self_damage = 0
+              ; sacrifice_self = false; tap_self = false } :: !modes);
         List.iter def.mana_abilities ~f:(fun spec ->
           match spec with
           | Vivi_power_mana ->

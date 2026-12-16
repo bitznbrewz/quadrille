@@ -17,6 +17,7 @@ let queue_trigger
   ~label
   ?(target = None)
   ?(target_spec = Target_spec.No_target)
+  ?intervening_if
   ?(trigger_amount = 0)
   ?(affected_seat = None)
   ?(optional_payment = None)
@@ -28,6 +29,7 @@ let queue_trigger
      ; label
      ; target
      ; target_spec
+     ; intervening_if
      ; eff
      ; trigger_amount
      ; affected_seat
@@ -102,6 +104,7 @@ let check_trigger_condition
     List.exists (opponents_in_game t controller) ~f:(fun opp ->
       (player t opp).life_lost_this_turn >= 2)
   | Self_has_at_least_counters (kind, n) -> Cr_object.counter_count obj kind >= n
+  | Self_has_fewer_than_counters (kind, n) -> Cr_object.counter_count obj kind < n
 ;;
 
 let land_count t seat =
@@ -164,6 +167,9 @@ let fire_triggers_for_event
                 ~label:trig.label
                 ~target:resolved_target
                 ~target_spec:effective_target_spec
+                ?intervening_if:(match trig.condition with
+                  | Always -> None
+                  | cond -> Some (obj.timestamp, cond))
                 ~trigger_amount
                 ~affected_seat
                 ~optional_payment:trig.optional_payment
@@ -1066,7 +1072,12 @@ let execute_payment_plan t seat (plan : Cr_mana.Payment_plan.t) =
     match find_obj t act.source_id with
     | None -> ()
     | Some obj ->
-      if act.tap_self then obj.tapped <- true;
+      if act.tap_self then obj.tapped <- true
+      else (
+        let def = lookup_def t (Cr_object.current_face obj) in
+        Option.iter (counter_mana_ability def) ~f:(fun (kind, count, _, _) ->
+          ignore (Cr_object.remove_counters obj kind count : int)));
+
       if String.equal obj.oracle.name "Vivi Ornitier"
       then obj.activated_this_turn <- obj.activated_this_turn + 1;
       if String.equal obj.oracle.name "Forbidden Orchard"
@@ -1732,6 +1743,7 @@ let flush_triggers_apnap t =
             ; kind =
                 Triggered
                   { source_id = tr.source_id
+                  ; intervening_if = tr.intervening_if
                   ; label = tr.label
                   ; eff = tr.eff
                   ; trigger_amount = tr.trigger_amount

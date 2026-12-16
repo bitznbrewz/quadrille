@@ -15,6 +15,7 @@ val queue_trigger
   -> label:string
   -> ?target:Action.Target.t option
   -> ?target_spec:Target_spec.t
+  -> ?intervening_if:(Timestamp.t * Cr_card_dsl.Trigger_condition.t)
   -> ?trigger_amount:int
   -> ?affected_seat:Seat.t option
   -> ?optional_payment:Cr_card_dsl.Trigger_payment.t option
@@ -41,6 +42,9 @@ val enter_battlefield_object
   -> ?override_types:Card.Card_type.t list
   -> unit
   -> unit
+
+val check_trigger_condition
+  : t -> obj:Cr_object.t -> controller:Seat.t -> Cr_card_dsl.Trigger_condition.t -> bool
 
 val fire_triggers_for_event
   :  t

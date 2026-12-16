@@ -27,8 +27,15 @@ let fire_spell_cast_triggers t ~caster (obj : Cr_object.t) =
   let is_enchantment =
     List.mem face.types Enchantment ~equal:Card.Card_type.equal
   in
-  let is_black =
-    List.mem obj.oracle.mana_cost.colored Card.Color.B ~equal:Card.Color.equal
+  (* Spell colors follow the face on the stack, independently of what
+     colors were actually spent to cast the spell. *)
+  let has_color color =
+    let matches = Card.Color.equal color in
+    match (lookup_def t face).mana_cost_override with
+    | None -> List.exists face.mana_cost.colored ~f:matches
+    | Some cost ->
+      List.exists cost.colored ~f:matches || List.exists cost.phyrexian ~f:matches
+      || List.exists cost.hybrid ~f:(fun (a, b) -> matches a || matches b)
   in
   fire_triggers_for_event
     t
@@ -124,7 +131,9 @@ let fire_spell_cast_triggers t ~caster (obj : Cr_object.t) =
       ~event:On_you_cast_artifact
       ~controller_filter:(fun c -> Seat.equal c caster)
       ();
-  if is_black
+  if has_color R
+  then fire_triggers_for_event t ~event:On_you_cast_red_spell ~controller_filter:(Seat.equal caster) ();
+  if has_color B
   then
     fire_triggers_for_event
       t
@@ -607,8 +616,19 @@ let resolve_top_of_stack t =
                      | Error _ -> inst.exile_instead_of_gy <- false))
              | _ -> ());
             "Torrential Gearhulk"
+          (* CR 603.4. Recheck an intervening "if" before resolving. A
+             creature that left and returned is a new object. *)
+          | Triggered { source_id; intervening_if = Some (timestamp, condition); _ }
+            when not (match find_obj t source_id with
+              | Some obj when Timestamp.equal obj.timestamp timestamp ->
+                check_trigger_condition t ~obj ~controller:item.controller condition
+              | _ ->
+                (* A trigger acting on its own source cannot affect a new
+                   incarnation. Other effects can outlive the source. *)
+                (match condition with Self_has_fewer_than_counters _ -> false | _ -> true)) ->
+            "Intervening condition no longer met"
           | Triggered
-              { source_id; label; eff; trigger_amount; affected_seat; optional_payment }
+              { source_id; label; eff; trigger_amount; affected_seat; optional_payment; _ }
             ->
             let payment_cost = function
               | Dsl.Trigger_payment.Affected_player_may_pay_to_prevent tax
@@ -837,8 +857,8 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
        if Zone.equal obj.zone ab.from_zone then (
          obj.activated_this_turn <- obj.activated_this_turn + 1;
          if ab.once_per_turn || Dsl.Activated_ability_def.equal_timing ab.timing Boast then obj.used_abilities <- ab.label :: obj.used_abilities);
-       match payment with
-       | _ when Dsl.Effect.equal ab.eff Turn_face_up ->
+       match payment, eff with
+       | _, Turn_face_up ->
          obj.face_down <- false;
          obj.copy_of <- None;
          obj.visibility <- Public;
@@ -847,7 +867,16 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
            ~label:"Coveted Falcon — donate" ~target_spec:Opponent_player (Falcon_give []);
          run_sbas_and_flush t;
          Ok ()
-       | [ Pay_mana_mode (other, recipient, symbol) ] ->
+       | _, Add_mana (symbol, amount)
+         when Target_spec.equal ab.target No_target
+              && not (Option.exists ab.cost.remove_counters ~f:(fun (kind, _) ->
+                     Counter_kind.equal kind Loyalty)) ->
+         (* CR 605.3b. Mana abilities resolve immediately, without priority. *)
+         Mana_pool.add p.mana_pool symbol amount;
+         t.consecutive_passes <- 0;
+         run_sbas_and_flush t;
+         Ok ()
+       | [ Pay_mana_mode (other, recipient, symbol) ], _ ->
          Option.iter other ~f:(fun id -> (obj_exn t id).tapped <- true);
          Mana_pool.add (player t recipient).mana_pool symbol 1;
          t.consecutive_passes <- 0;

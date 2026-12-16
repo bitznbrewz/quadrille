@@ -24,6 +24,9 @@ val collect_replacement_rules
   -> unit
   -> Cr_replacement.Rule.t list
 
+val counter_mana_ability
+  : Cr_card_dsl.Card_def.t -> (Counter_kind.t * int * Mana_symbol.t * int) option
+
 val untapped_mana_sources
   :  ?exclude_ids:Ids.Card_instance_id.Set.t
   -> t
