@@ -121,7 +121,11 @@ let effective_spell_cost
   Cr_mana_cost.reduce_generic with_tax !reduction, cmd_tax_life
 ;;
 
-let solve_spell_payment ?delve_options t seat (obj : Cr_object.t) ~cost ~extra_life ~x ~leave_open =
+let payable_life (p : player_state) =
+  if p.teferis_protection_active then 0 else Int.max 0 p.life
+;;
+
+let spell_payment_inputs ?delve_options t seat (obj : Cr_object.t) =
   let p = player t seat in
   let eval = evaluate_battlefield t in
   let def = lookup_def t obj.oracle in
@@ -169,7 +173,15 @@ let solve_spell_payment ?delve_options t seat (obj : Cr_object.t) ~cost ~extra_l
         | _ -> None)
     else []
   in
-  let life_avail = p.life - extra_life in
+  krrik_active, delve_cards, improvise_artifacts, convoke_creatures
+;;
+
+let solve_spell_payment ?delve_options t seat (obj : Cr_object.t) ~cost ~extra_life ~x ~leave_open =
+  let p = player t seat in
+  let krrik_active, delve_cards, improvise_artifacts, convoke_creatures =
+    spell_payment_inputs ?delve_options t seat obj
+  in
+  let life_avail = payable_life p - extra_life in
   if life_avail < 0
   then None
   else
@@ -260,10 +272,14 @@ let solve_activation ?(reserved = []) t seat (obj : Cr_object.t) (ab : Dsl.Activ
         in
         Option.some_if (not (List.is_empty modes)) { source with modes }))
   in
-  Cr_mana.solve_payment ~pool:p.mana_pool ~sources
-    ~cost:ab.cost.mana ~x ~life_available:(p.life - activation_life_cost p ab)
-    ~krrik_active:(has_active_static t ~controller:seat (function Krrik_phyrexian_black -> true | _ -> false))
-    ()
+  let life_avail = payable_life p - activation_life_cost p ab in
+  if life_avail < 0
+  then None
+  else
+    Cr_mana.solve_payment ~pool:p.mana_pool ~sources
+      ~cost:ab.cost.mana ~x ~life_available:life_avail
+      ~krrik_active:(has_active_static t ~controller:seat (function Krrik_phyrexian_black -> true | _ -> false))
+      ()
 ;;
 
 let crew_power t id =
@@ -466,18 +482,29 @@ let legal_priority_choices_with_internal t seat
           in
           let x_val =
             if cost.x_count > 0 && not pay_with_citadel_life
-            then
-              Cr_mana.max_affordable_x
-                ~pool:p.mana_pool
-                ~sources:(untapped_mana_sources t seat)
-                ~cost
-                ~life_available:(p.life - extra_life)
-                ()
+            then (
+              let krrik_active, delve_cards, improvise_artifacts, convoke_creatures =
+                spell_payment_inputs t seat obj
+              in
+              let life_avail = payable_life p - extra_life in
+              if life_avail < 0
+              then 0
+              else
+                Cr_mana.max_affordable_x
+                  ~pool:p.mana_pool
+                  ~sources:(untapped_mana_sources t seat)
+                  ~cost
+                  ~life_available:life_avail
+                  ~krrik_active
+                  ~delve_cards
+                  ~improvise_artifacts
+                  ~convoke_creatures
+                  ())
             else 0
           in
           let affordable =
             if pay_with_citadel_life
-            then p.life >= Cr_mana_cost.mana_value (base_mana_cost t obj) + extra_life
+            then payable_life p >= Cr_mana_cost.mana_value (base_mana_cost t obj) + extra_life
             else if use_retrace
                     && not
                          (List.exists p.hand ~f:(fun hid ->
@@ -680,7 +707,7 @@ let legal_priority_choices_with_internal t seat
             && ((not is_creature) || not obj.summoning_sick || has Haste))
       in
       let life_cost = activation_life_cost p ab in
-      let life_ok = life_cost = 0 || p.life >= life_cost in
+      let life_ok = life_cost = 0 || payable_life p >= life_cost in
       let options_ok =
         match activation_options t seat obj ab with
         | None -> true
@@ -711,8 +738,19 @@ let legal_priority_choices_with_internal t seat
       then (
         let x_val =
           if ab.cost.mana.x_count > 0
-          then Cr_mana.max_affordable_x ~pool:p.mana_pool ~sources:(activation_sources t seat obj ab)
-                 ~cost:ab.cost.mana ~life_available:(p.life - life_cost) ()
+          then (
+            let krrik_active =
+              has_active_static t ~controller:seat (function
+                | Krrik_phyrexian_black -> true
+                | _ -> false)
+            in
+            Cr_mana.max_affordable_x
+              ~pool:p.mana_pool
+              ~sources:(activation_sources t seat obj ab)
+              ~cost:ab.cost.mana
+              ~life_available:(payable_life p - life_cost)
+              ~krrik_active
+              ())
           else 0
         in
         let mana_ok = Option.is_some (solve_activation t seat obj ab ~x:x_val) in

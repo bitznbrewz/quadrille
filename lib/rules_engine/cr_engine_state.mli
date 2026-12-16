@@ -211,6 +211,7 @@ type player_state =
   ; mutable life_gained_this_turn : int
   ; mutable cant_gain_life_this_turn : bool
   ; mutable life_lost_this_turn : int
+  ; mutable dealt_damage_this_turn : bool
   ; mutable noncombat_damage_dealt_to_opps_this_turn : int
   ; mutable approaches_cast_this_game : int
   ; mutable teferis_protection_active : bool

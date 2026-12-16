@@ -734,7 +734,11 @@ let rec apply_action_inner t seat (action : Action.t) =
                  Cr_mana.solve_payment
                    ~pool:(player t seat).mana_pool
                    ~sources:(untapped_mana_sources t seat)
-                   ~life_available:(player t seat).life ~cost
+                   ~life_available:
+                     (if (player t seat).teferis_protection_active
+                      then 0
+                      else Int.max 0 (player t seat).life)
+                   ~cost
                    ()
                with
                | None -> reject t seat "Cannot pay cycling cost"
@@ -910,19 +914,34 @@ let rec apply_action_inner t seat (action : Action.t) =
            (* Compute & enforce Propaganda / Ghostly Prison / Sphere of Safety attack taxes *)
            let total_attack_tax =
              List.sum (module Int) (all_seats t) ~f:(fun def_seat ->
-               let n = List.count attacks ~f:(fun a -> Seat.equal a.defender def_seat && not (Map.mem t.combat.walker_targets a.attacker)) in
-               attack_tax_against t ~defender:def_seat ~num_attackers:n)
+               let player_n =
+                 List.count attacks ~f:(fun a ->
+                   Seat.equal a.defender def_seat
+                   && not (Map.mem t.combat.walker_targets a.attacker))
+               in
+               let walker_n =
+                 List.count attacks ~f:(fun a ->
+                   Seat.equal a.defender def_seat
+                   && Map.mem t.combat.walker_targets a.attacker)
+               in
+               attack_tax_against t ~defender:def_seat ~num_attackers:player_n
+               + attack_tax_against_planeswalker t ~defender:def_seat ~num_attackers:walker_n)
            in
            let tax_payment =
              if total_attack_tax = 0
              then Some None
-             else
+             else (
+               let sp = player t seat in
+               let life_available =
+                 if sp.teferis_protection_active then 0 else Int.max 0 sp.life
+               in
                Cr_mana.solve_payment
-                 ~pool:(player t seat).mana_pool
+                 ~pool:sp.mana_pool
                  ~sources:(untapped_mana_sources t seat)
+                 ~life_available
                  ~cost:(Cr_mana_cost.make ~generic:total_attack_tax [])
                  ()
-               |> Option.map ~f:Option.some
+               |> Option.map ~f:Option.some)
            in
            (match tax_payment with
             | None ->
@@ -1092,7 +1111,11 @@ let rec apply_action_inner t seat (action : Action.t) =
                  Cr_mana.solve_payment
                    ~pool:(player t payer).mana_pool
                    ~sources:(untapped_mana_sources t payer)
-                   ~life_available:(player t seat).life ~cost
+                   ~life_available:
+                     (if (player t payer).teferis_protection_active
+                      then 0
+                      else Int.max 0 (player t payer).life)
+                   ~cost
                    ()
                with
                | Some plan ->

@@ -1811,7 +1811,7 @@ let%expect_test "Headless 4-player Commander game on data/playgroup_pod.json wit
     Events recorded > 50: true
     Turns elapsed >= 4: true
     Tier-0 compression > 30%: true
-    Game 1001: outcome=(Winner Seat_1) | has_winner=true | turns=12 | elims=[Seat_3 -> Seat_2 -> Seat_0]
+    Game 1001: outcome=(Winner Seat_2) | has_winner=true | turns=11 | elims=[Seat_3 -> Seat_0 -> Seat_1]
     Batch games played=4 failed=0 finished_with_winner=4
       Batch[0]: (Winner Seat_1) in 15 turns | elims=[Seat_2 -> Seat_0 -> Seat_3]
       Batch[1]: (Winner Seat_3) in 8 turns | elims=[Seat_0 -> Seat_1 -> Seat_2]
@@ -4394,7 +4394,7 @@ let%expect_test "Cr_engine.invariant and Inspect.check_hidden_info_invariant hol
   assert (decisions_checked > 0);
   printf "decisions_checked=%d turns=%d invariants_ok=true\n" decisions_checked turns;
   [%expect
-    {| decisions_checked=97 turns=9 invariants_ok=true |}]
+    {| decisions_checked=94 turns=9 invariants_ok=true |}]
 ;;
 
 let%expect_test "Review Cycle 1 regressions: H1 (CR 800.4j active-seat elimination), H2 (Humble Defector self-mill clears prompt), M1 (Choose_options error preserves prompt), M2 (hidden-info invariant with 2 revealed + 1-card library)" =

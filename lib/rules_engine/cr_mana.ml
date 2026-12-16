@@ -1625,6 +1625,9 @@ let max_affordable_x
   ~(cost : Cr_mana_cost.t)
   ?(life_available = 40)
   ?(krrik_active = false)
+  ?(delve_cards = [])
+  ?(improvise_artifacts = [])
+  ?(convoke_creatures = [])
   ()
   =
   if cost.x_count <= 0
@@ -1634,6 +1637,9 @@ let max_affordable_x
       Int.max
         0
         ((total_available_mana ~pool ~sources
+          + List.length delve_cards
+          + List.length improvise_artifacts
+          + List.length convoke_creatures
           + List.length cost.phyrexian
           + if krrik_active then List.length cost.colored else 0)
          / cost.x_count)
@@ -1643,7 +1649,19 @@ let max_affordable_x
       then best
       else (
         let mid = lo + ((hi - lo) / 2) in
-        match solve_payment ~pool ~sources ~cost ~x:mid ~life_available ~krrik_active () with
+        match
+          solve_payment
+            ~pool
+            ~sources
+            ~cost
+            ~x:mid
+            ~life_available
+            ~krrik_active
+            ~delve_cards
+            ~improvise_artifacts
+            ~convoke_creatures
+            ()
+        with
         | Some _ -> bin_search (mid + 1) hi mid
         | None -> bin_search lo (mid - 1) best)
     in

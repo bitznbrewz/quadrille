@@ -644,10 +644,15 @@ let rec resolve_effect
             | None -> false
             | Some tax ->
               let tc = target_item.controller in
+              let tp = player t tc in
+              let life_available =
+                if tp.teferis_protection_active then 0 else Int.max 0 tp.life
+              in
               (match
                  Cr_mana.solve_payment
-                   ~pool:(player t tc).mana_pool
+                   ~pool:tp.mana_pool
                    ~sources:(untapped_mana_sources t tc)
+                   ~life_available
                    ~cost:(Cr_mana_cost.make ~generic:tax [])
                    ()
                with
@@ -919,8 +924,8 @@ let rec resolve_effect
     "Exiled ten and put artifacts onto the battlefield"
   | Untap_self ->
     (match find_obj t source_id with
-     | Some o -> o.tapped <- false
-     | None -> ());
+     | Some o when not o.phased_out -> untap_permanent t o
+     | _ -> ());
     "Untapped " ^ source_name
   | Untap_all_own_nonlands ->
     List.iter t.battlefield ~f:(fun id ->
@@ -928,7 +933,7 @@ let rec resolve_effect
       | Some o, Some ev
         when (not o.phased_out)
              && Seat.equal ev.controller controller
-             && not (Evaluated_characteristics.is_land ev) -> o.tapped <- false
+             && not (Evaluated_characteristics.is_land ev) -> untap_permanent t o
       | _ -> ());
     "Untapped all nonland permanents"
   | Add_mana (sym, amt) ->

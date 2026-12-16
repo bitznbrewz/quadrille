@@ -10,7 +10,7 @@ module Dsl = Cr_card_dsl
 (* Combat Rules (Attack Taxes, Menace, Flying, First Strike, Trample, etc.) *)
 (* ========================================================================= *)
 
-let attack_tax_against t ~defender ~num_attackers =
+let attack_tax_against_target ~attacking_planeswalker t ~defender ~num_attackers =
   if num_attackers <= 0
   then 0
   else (
@@ -30,12 +30,20 @@ let attack_tax_against t ~defender ~num_attackers =
             (lookup_def t (Option.value o.copy_of ~default:o.oracle)).statics
             ~init:acc
             ~f:(fun a -> function
-            | Attack_tax_fixed n -> a + n
+            | Attack_tax_fixed n when not attacking_planeswalker -> a + n
             | Attack_tax_per_enchantment -> a + ench_count
             | _ -> a)
         | _ -> acc)
     in
     per_creature_tax * num_attackers)
+;;
+
+let attack_tax_against t ~defender ~num_attackers =
+  attack_tax_against_target ~attacking_planeswalker:false t ~defender ~num_attackers
+;;
+
+let attack_tax_against_planeswalker t ~defender ~num_attackers =
+  attack_tax_against_target ~attacking_planeswalker:true t ~defender ~num_attackers
 ;;
 
 let can_block
@@ -400,6 +408,7 @@ let advance_phase t =
         p.cant_gain_life_this_turn <- false;
         p.life_gained_this_turn <- 0;
         p.life_lost_this_turn <- 0;
+        p.dealt_damage_this_turn <- false;
         p.noncombat_damage_dealt_to_opps_this_turn <- 0;
         p.emry_castable_artifacts <- Ids.Card_instance_id.Set.empty);
       t.total_spells_cast_this_turn <- 0;

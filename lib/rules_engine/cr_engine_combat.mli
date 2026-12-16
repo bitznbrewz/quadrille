@@ -7,6 +7,7 @@ open Cr_types
 open Cr_engine_state
 
 val attack_tax_against : t -> defender:Seat.t -> num_attackers:int -> int
+val attack_tax_against_planeswalker : t -> defender:Seat.t -> num_attackers:int -> int
 
 val can_block
   :  blocker:Cr_object.t

@@ -492,19 +492,6 @@ let untapped_mana_sources
                ; sacrifice_self = true
                ; tap_self = true
                }
-             :: !modes;
-        (* Urza: tap any untapped artifact for {U} *)
-        if has_urza && Evaluated_characteristics.is_artifact ev
-        then
-          modes
-          := Produce_choice
-               { options = [ Color U ]
-               ; amount = 1
-               ; life_cost = 0
-               ; self_damage = 0
-               ; sacrifice_self = false
-               ; tap_self = true
-               }
              :: !modes);
       (* Card's own mana abilities (only if abilities were NOT removed by Layer 4/6!) *)
       if not ev.abilities_removed
@@ -676,7 +663,9 @@ let untapped_mana_sources
                :: !modes
           | River_of_tears ->
             let col =
-              if t.lands_played_this_turn > 0 then Card.Color.B else Card.Color.U
+              if Seat.equal seat t.active_seat && t.lands_played_this_turn > 0
+              then Card.Color.B
+              else Card.Color.U
             in
             modes
             := Produce_choice
@@ -757,6 +746,22 @@ let untapped_mana_sources
             | Cr_mana.Mana_mode.Produce_choice { tap_self; _ }
             | Produce_pair { tap_self; _ }
             | Filter_pair { tap_self; _ } -> not tap_self)
+      in
+      (* CR 302.6: Urza's "Tap an untapped artifact you control" does not use the
+         {T} symbol, so summoning-sick artifact creatures can still tap for {U}. *)
+      let final_modes =
+        if (not obj.tapped) && has_urza && Evaluated_characteristics.is_artifact ev
+        then
+          Cr_mana.Mana_mode.Produce_choice
+            { options = [ Color U ]
+            ; amount = 1
+            ; life_cost = 0
+            ; self_damage = 0
+            ; sacrifice_self = false
+            ; tap_self = true
+            }
+          :: final_modes
+        else final_modes
       in
       if List.is_empty final_modes
       then None
@@ -901,20 +906,22 @@ let enumerate_targets_for_spec
     in
     opp_creatures @ opp_players @ own_creatures @ self_player
   | Any_target_dealt_damage_this_turn ->
-    let dmg_creatures =
+    let dmg_permanents =
       bf_targets (fun obj ev ->
-        Evaluated_characteristics.is_creature ev && obj.dealt_damage_this_turn)
+        (Evaluated_characteristics.is_creature ev || is_planeswalker_obj t obj)
+        && obj.dealt_damage_this_turn)
     in
     let dmg_players =
       List.filter_map (all_seats t) ~f:(fun s ->
         let sp = player t s in
         if sp.alive
-           && not sp.teferis_protection_active
-           && sp.life_lost_this_turn > 0
+           && (Seat.equal caster s || not sp.hexproof_this_turn)
+           && (not sp.teferis_protection_active)
+           && sp.dealt_damage_this_turn
         then Some (Some (Action.Target.Player s))
         else None)
     in
-    dmg_creatures @ dmg_players
+    dmg_permanents @ dmg_players
   | Target_creature -> bf_targets (fun _ ev -> Evaluated_characteristics.is_creature ev)
   | Target_opponent_creature ->
     bf_targets (fun _ ev ->

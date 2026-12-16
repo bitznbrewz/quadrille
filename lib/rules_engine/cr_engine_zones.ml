@@ -1107,6 +1107,7 @@ and deal_damage
                Event.Life_change_cause.Noncombat_damage
                  { actor = source_controller; source_name; stack_id })
            in
+           (player t defender).dealt_damage_this_turn <- true;
            lose_life t defender final_amt ~reason:source_name ~cause ();
            if is_combat && is_commander
            then (

@@ -499,6 +499,7 @@ let empty_unseated_player () : player_state =
   ; bauble_draws = []
   ; cant_gain_life_this_turn = false; life_gained_this_turn = 0
   ; life_lost_this_turn = 0
+  ; dealt_damage_this_turn = false
   ; noncombat_damage_dealt_to_opps_this_turn = 0
   ; approaches_cast_this_game = 0
   ; teferis_protection_active = false
@@ -597,6 +598,7 @@ let create
               ; bauble_draws = []
               ; cant_gain_life_this_turn = false; life_gained_this_turn = 0
               ; life_lost_this_turn = 0
+              ; dealt_damage_this_turn = false
               ; noncombat_damage_dealt_to_opps_this_turn = 0
               ; approaches_cast_this_game = 0
               ; teferis_protection_active = false
