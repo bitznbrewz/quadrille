@@ -288,7 +288,16 @@ def deterministic_abilities(card_json: dict[str, Any]) -> tuple[list[dict[str, A
             abilities.append({"kind": "mana_producer", "produces": "Any", "amount": 1})
             return abilities, False
         if produced and "search your library" not in low and "draw" not in low:
-            abilities.append({"kind": "mana_producer", "produces": "/".join(produced), "amount": 1})
+            # Scryfall lists the possible symbols, not their multiplicity.
+            # Count a fixed, repeated output (Ancient Tomb), never an
+            # activation cost, a conditional bonus or a choice of colors.
+            amount = 1
+            if len(produced) == 1:
+                symbol = "{" + produced[0] + "}"
+                direct = re.search(r"^\{T\}: Add ((?:\{[WUBRGC]\})+)\.", oracle, re.MULTILINE)
+                if direct and direct[1] == symbol * direct[1].count(symbol):
+                    amount = direct[1].count(symbol)
+            abilities.append({"kind": "mana_producer", "produces": "/".join(produced), "amount": amount})
             return abilities, False
 
     # Fast-path: vanilla creature with empty oracle text

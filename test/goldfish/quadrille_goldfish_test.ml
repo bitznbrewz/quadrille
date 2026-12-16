@@ -1170,3 +1170,14 @@ let%expect_test "multidomain Simulator.run_games bit-identity (domains:4 vs doma
       (snapshot_size_matches  true)
       (snapshot_matches       true))
     |}]
+
+let%test_unit "Ancient Tomb produces two colorless mana with or without the catalog overlay" =
+  let overlay =
+    Card_db.load_sexp_catalog "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
+  in
+  List.iter [ Card_db.default_catalog; overlay ] ~f:(fun catalog ->
+    let tomb = Card_db.find ~catalog "Ancient Tomb" |> Option.value_exn in
+    match Card.mana_productions tomb with
+    | [ Colorless, 2 ] -> ()
+    | _ -> failwith "Ancient Tomb must produce {C}{C}")
+;;
