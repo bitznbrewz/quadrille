@@ -34,16 +34,21 @@ The verification flags re-execute **every** game's decisions with engine invaria
 
 | Interaction | Behavior under test |
 | --- | --- |
-| Role Reversal and Untimely Malfunction | Pick modes and targets before paying. A targeted Treasure may disappear while paying for the spell. Resolution rechecks legality. |
+| Pendant of Prosperity | Resolve the controller’s land, including a reveal or life payment, before the owner draws. Put entry triggers on the stack after both players finish. |
+| Reins of Power, donations and elimination | A change of controller removes attackers and blockers from combat. A creature remains blocked if its last blocker leaves. Expiring control effects restore the previous grant or the original controller. |
+| Role Reversal, Untimely Malfunction and Forked Bolt | Check each target when resolution starts. Cancel the spell if all announced targets are illegal. Preserve the original damage allocation if only one survives. |
+| Clever Concealment and Dawn’s Truce | Phasing has zero or more targets. Promising a gift does not target its recipient. |
 | Toxic Deluge, Bitter Triumph and delve | Finish the cost choices before consuming resources. Pay once and record only the mana spent on the spell. |
 | Emry and Mishra's Bauble | Leaving the graveyard expires the permission. The Bauble needs a fresh permission if it returns. |
 | Khârn the Betrayer | A bot satisfies mandatory combat, including evasion and menace restrictions. Damage replacement finishes before a player dies from simultaneous damage. |
-| Oath of Lieges and Minds Aglow | The correct upkeep player makes the choice. Eliminated seats receive no prompts. |
+| Oath of Lieges | The player whose upkeep triggered Oath chooses an opponent with more lands. If that player has left, there is no choice and no default target. |
+| Minds Aglow | Only surviving seats receive payment prompts. |
 | The Great Work | If a player leaves after casting another player's card, remove the borrowed spell from the stack. Surviving players keep their own abilities on the stack. |
 | Ancient Tomb and Izzet Boilerworks | Count both mana. Preserve each unspent color. Boilerworks enters tapped and returns a land. |
-| Darkslick Shores and Frostboil Snarl | Check lands in play and eligible land types in hand. Fetching a land still respects its entry condition. |
+| Fast lands, reveal lands and Ravnica bounce lands | All ten color pairs in each cycle agree between the built-in solitaire definitions and the raw catalog. The compiler handles both current and older wording. |
+| Pilot reports | Show simultaneous elimination as information. Preserve independent warnings for loops, turn limits and stranded cards. Include the game seed once on fallback failure. |
 
-The [casting and combat tests](../test/rules/cr_rules_test.ml), [card scenarios](../test/rules/deck_card_test.ml), [solitaire tests](../test/goldfish/quadrille_goldfish_test.ml) and [replay tests](../test/pod/dst_replay_test.ml) run locally. The replay tests include a deliberate divergence in the second game of a batch.
+The [Pendant scenarios](../test/rules/pendant_test.ml) exercise 49 pairs of land choices and a player paying their last two life. The [combat tests](../test/rules/control_change_test.ml) and [spell tests](../test/rules/spell_target_test.ml) combine focused examples with deterministic Quickcheck generators and shrinkers. The [other card scenarios](../test/rules/deck_card_test.ml), [solitaire tests](../test/goldfish/quadrille_goldfish_test.ml), [pilot tests](../test/refine/refine_test.ml) and [replay tests](../test/pod/dst_replay_test.ml) also run locally.
 
 ## December 16, 2026 deck snapshot
 
@@ -55,7 +60,19 @@ The external deckbuilding audit used five lists and two versions of each. The in
 | Budget Ghyrson | Aetherize, Spell Pierce, Mana Geyser, Runaway Steam-Kin, Prodigal Pyromancer, Roiling Vortex, Third Path Iconoclast, Desolate Lighthouse, Ferrous Lake, Frostboil Snarl, Izzet Boilerworks |
 | Alternate tested for Golbez | Thought Monitor |
 
-All ten lists had 100 catalog hits and 100 cards with full rules definitions. All five revised lists had a Bracket 3 estimate before and after the velocity check. Golbez retained a low-land advisory at 33 lands. The budget build had no mandatory bracket increase from its cards, so its Bracket 3 rating comes from the power estimate.
+The follow-up used the engine and catalog at `ebd96b9` with the original deckbuilding inputs. All ten lists had 100 catalog hits and 100 cards with full rules definitions. The revised pods had 301 unique cards with full definitions for regular Ghyrson and 300 for Budget Ghyrson. All five revised lists estimated Bracket 3 before and after the velocity check. Golbez retained a low-land advisory at 33 lands. Budget Ghyrson's minimum was 1, so its Bracket 3 rating came from the power estimate.
+
+| Revised deck | Original → revised estimate | Commander cast by turn 8 | Mean turn when cast | Matched wins / decisive games |
+| --- | ---: | ---: | ---: | ---: |
+| Golbez | 4 → 3 | 99.19% | 2.91 | 27 / 157 |
+| Liesa | 4 → 3 | 96.81% | 4.52 | 53 / 157 |
+| Zedruu | 3 → 3 | 98.83% | 3.91 | 19 / 157 |
+| Ghyrson | 3 → 3 | 99.81% | 3.29 | 50 / 158 |
+| Budget Ghyrson | 3 → 3 | 99.72% | 3.15 | 45 / 157 |
+
+Each matched comparison changed one candidate against three fixed opponents. The whole-pod runs changed all four lists together. In the revised budget pod, the fixes moved the totals from 60 to 61 wins for Ghyrson, 27 to 28 for Zedruu, 44 to 43 for Liesa and 24 to 23 for Golbez compared with `d00b720`. Five games were draws. In the revised full pod the totals stayed at 56 for Ghyrson, 49 for Liesa, 27 for Zedruu and 25 for Golbez, with three draws.
+
+Seed `79023` is game four of the revised budget batch starting at `79020`. During turn nine, Zedruu donated a blocked attacker between first-strike and regular damage. The attacker and blocker now both survive that combat. Budget Ghyrson wins on turn 11. The earlier engine had Liesa winning on turn 12. For this case, regenerate the replay with the corrected engine and preserve the batch seating.
 
 | Check | Seeds and limits | Games |
 | --- | --- | ---: |
@@ -64,6 +81,12 @@ All ten lists had 100 catalog hits and 100 cards with full rules definitions. Al
 | Whole pods | 79000–79159 for each original and revised pod with each Ghyrson build | 640 |
 | Zedruu follow-up | 92500–92979 each for Wedding Ring, Fevered Visions and Trouble in Pairs | 1,440 |
 
-The 3,680 four-player games used a 24-turn limit, seat rotation and no table talk. The matched and Zedruu runs used batches of eight. Whole pods used batches of four. Every replay verified. Of the 54 draws, 21 reached the turn limit and 33 ended with no survivors. No game triggered the loop detector. In the revised full pod at seed 79016, Folio of Fancies made both remaining players draw eight cards. Neither had enough cards left in their library. A separate 48-game check used four concurrent games with table talk enabled.
+The 3,680 four-player games used a 24-turn limit, seat rotation and no table talk. The matched and Zedruu runs used batches of eight. Whole pods used batches of four. Every replay verified. Of the 54 draws, 21 reached the turn limit and 33 ended with no survivors. No game triggered the loop detector. In the revised full pod at seed 79016, Folio of Fancies made both remaining players draw eight cards. Neither had enough cards left in their library. A separate 48-game check used four concurrent games with table talk enabled, starting at seed 81800 for each revised pod. All 48 replays verified.
+
+Compared with `d00b720`, win totals changed in 7 of 160 whole-pod batches, 6 of 200 matched batches and 11 of 180 Zedruu batches. These counts refer to batches because a change in one game can cancel out a change in another. In the larger Zedruu comparison, Wedding Ring won 95 of 476 decisive games. Fevered Visions and Trouble in Pairs each won 96 of 476. One win separates the three options, giving little reason to change the list on the basis of those results.
 
 Solitaire estimates mana and speed with simplified card abilities and a deterministic pilot. For example, the pilot reveals an eligible land for Frostboil Snarl whenever possible. Interactive play exposes the choice to the player. Use focused rules scenarios to check game semantics. Matching replays establish reproducibility and check invariants, while individual card interactions still need explicit assertions.
+
+## Companion deckbuilding notes
+
+The [primer corrections](playgroup-primer-corrections.patch) record the three edits applied in the separate `mtg-deckbuilding` project. Master of Etherium’s power and toughness count artifacts its controller has on the battlefield, even when the card is in hand or in the graveyard. The Ghyrson primer labels all three Game Changers consistently. The deckbuilding report separates these follow-up results from the original `26380cb` snapshot. The decklists, imports, pods and archived reports are unchanged.
