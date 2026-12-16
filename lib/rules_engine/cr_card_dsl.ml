@@ -379,6 +379,8 @@ module Effect = struct
     | Drain_each_opponent of int
     | Drain_affected_player of int
     | Deal_damage_to_target of int
+    | Deal_damage_to_affected_player of int
+    | Prevent_opponents_life_gain
     | Deal_damage_each_opponent of int
     | Deal_damage_each_opp_and_creatures of int
     | Deal_damage_each_opp_creature of int
@@ -621,6 +623,7 @@ module Trigger_event = struct
     | On_you_cast_artifact
     | On_you_cast_black_spell
     | On_any_player_casts_spell
+    | On_cast_without_spending_mana
     | On_any_player_casts_second_spell
     | On_opp_casts_spell
     | On_opp_casts_noncreature
@@ -1775,6 +1778,18 @@ let all_card_defs : Card_def.t list =
       ~triggers:[ trig ~label:"Wedding Ring copy" ~target:Opponent_player On_etb_self Wedding_ring_etb ]
 
   (* ==================== ENCHANTMENTS + CR STAPLES ==================== *)
+  ; base_def
+      ~coverage:Full
+      "Roiling Vortex"
+      ~triggers:
+        [ trig ~label:"Roiling Vortex upkeep" On_each_upkeep (Deal_damage_to_affected_player 1)
+        ; trig ~label:"Roiling Vortex free spell" On_cast_without_spending_mana
+            (Deal_damage_to_affected_player 5)
+        ]
+      ~activated:
+        [ act ~label:"Opponents can't gain life this turn"
+            ~cost:{ Activation_cost.empty with mana = mc [ R ] }
+            Prevent_opponents_life_gain ]
   ; base_def
       ~coverage:Full
       "Fevered Visions"

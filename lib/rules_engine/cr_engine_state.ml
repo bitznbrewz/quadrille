@@ -197,6 +197,7 @@ type player_state =
   ; mutable great_work_access : bool
   ; mutable bauble_draws : Ids.Card_instance_id.t list
   ; mutable life_gained_this_turn : int
+  ; mutable cant_gain_life_this_turn : bool
   ; mutable life_lost_this_turn : int
   ; mutable noncombat_damage_dealt_to_opps_this_turn : int
   ; mutable approaches_cast_this_game : int

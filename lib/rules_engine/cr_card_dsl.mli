@@ -152,6 +152,8 @@ module Effect : sig
     | Drain_each_opponent of int
     | Drain_affected_player of int
     | Deal_damage_to_target of int
+    | Deal_damage_to_affected_player of int
+    | Prevent_opponents_life_gain
     | Deal_damage_each_opponent of int
     | Deal_damage_each_opp_and_creatures of int
     | Deal_damage_each_opp_creature of int
@@ -385,6 +387,7 @@ module Trigger_event : sig
     | On_you_cast_artifact
     | On_you_cast_black_spell
     | On_any_player_casts_spell
+    | On_cast_without_spending_mana
     | On_any_player_casts_second_spell
     | On_opp_casts_spell
     | On_opp_casts_noncreature

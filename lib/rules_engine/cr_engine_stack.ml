@@ -35,6 +35,8 @@ let fire_spell_cast_triggers t ~caster (obj : Cr_object.t) =
     ~event:On_you_cast_any_spell ~trigger_amount:obj.mana_spent_total
     ~controller_filter:(fun c -> Seat.equal c caster)
     ();
+  if obj.mana_spent_total = 0
+  then fire_triggers_for_event t ~event:On_cast_without_spending_mana ~affected_seat:(Some caster) ();
   fire_triggers_for_event
     t
     ~event:On_any_player_casts_spell

@@ -193,11 +193,20 @@ let rec resolve_effect
     choose_one t controller source_name [ "Draw two"; "Draw one"; "Decline" ]
       (fun i -> draw (2 - i));
     source_name
+  | Prevent_opponents_life_gain ->
+    List.iter (opponents_in_game t controller) ~f:(fun opp ->
+      (player t opp).cant_gain_life_this_turn <- true);
+    "Opponents can't gain life this turn"
   | Repercussion_damage ->
-    Option.iter affected_seat ~f:(fun seat ->
-      ignore (resolve_effect t ~controller ~source_id ~source_name ~target:(Some (Player seat))
-                ~x_value ~trigger_amount ~affected_seat (Deal_damage_to_target trigger_amount) : string));
-    source_name
+    resolve_effect t ~controller ~source_id ~source_name ~target ~x_value ~trigger_amount
+      ~affected_seat (Deal_damage_to_affected_player trigger_amount)
+  | Deal_damage_to_affected_player n ->
+    (* The player is determined by the event. No targeting or ward check. *)
+    (match affected_seat with
+     | Some seat when (player t seat).alive ->
+       resolve_effect t ~controller ~source_id ~source_name ~target:(Some (Player seat))
+         ~x_value ~trigger_amount ~affected_seat (Deal_damage_to_target n)
+     | _ -> "No affected player")
   | Grant_menace ->
     (match target with
      | Some (Permanent id) ->

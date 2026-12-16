@@ -497,3 +497,99 @@ let%test_unit "Boilerworks powers Ferrous Lake, leaving three mana for a spell" 
     && spell.mana_spent_total = 3
     && Mana_pool.total (I.mana_pool t Seat_0) = 0)
 ;;
+
+let vortex t = put t (mk_card ~types:[ Enchantment ] "Roiling Vortex")
+
+let%test_unit "Roiling Vortex hits only the upkeep player, including us, with Ghyrson" =
+  List.iter Seat.all ~f:(fun active ->
+    let t = setup () in
+    ignore (vortex t : Cr_object.t);
+    ignore (creature t "Ghyrson Starn, Kelermorph" 3 : Cr_object.t);
+    I.set_hold_priority t active true;
+    I.set_phase t ~active Untap;
+    advance_to t Upkeep;
+    I.set_phase t ~active Upkeep;
+    I.resolve_all_stack t;
+    List.iter Seat.all ~f:(fun seat ->
+      assert (I.life t seat = if Seat.equal active seat then 37 else 40)))
+;;
+
+let%test_unit "Roiling Vortex checks the caster's actual payment, even for a reduced cost"
+  =
+  List.iter [ Seat.Seat_0; Seat_1 ] ~f:(fun seat ->
+    List.iter [ 0; 1 ] ~f:(fun reduction ->
+      let t = setup () in
+      ignore (vortex t : Cr_object.t);
+      if reduction > 0
+      then
+        ignore
+          (I.put_on_battlefield
+             t
+             ~owner:seat
+             (mk_card ~power:2 ~toughness:2 "Goblin Electromancer")
+           : Cr_object.t);
+      let spell =
+        I.put_in_hand
+          t
+          ~owner:seat
+          (mk_card ~types:[ Sorcery ] ~generic:1 "One generic mana")
+      in
+      I.set_phase t ~active:seat Precombat_main;
+      I.add_mana t seat Colorless 1;
+      cast_for t seat spell;
+      assert (spell.mana_spent_total = 1 - reduction);
+      I.resolve_all_stack t;
+      assert (I.life t seat = 40 - (5 * reduction));
+      assert (I.life t Seat_3 = 40)))
+;;
+
+let%test_unit "Roiling Vortex counts a Citadel life payment as spending no mana" =
+  let t = setup () in
+  ignore (vortex t : Cr_object.t);
+  ignore (artifact t "Bolas's Citadel" : Cr_object.t);
+  let spell =
+    I.put_on_top_of_library
+      t
+      ~owner:Seat_0
+      (mk_card ~types:[ Artifact ] ~generic:1 "Sol Ring")
+  in
+  activate t spell "[Citadel]";
+  assert (I.life t Seat_0 = 39 && spell.mana_spent_total = 0);
+  I.resolve_all_stack t;
+  assert (I.life t Seat_0 = 34 && Zone.equal spell.zone Battlefield)
+;;
+
+let%test_unit "Roiling Vortex stops only opponents' life gain until cleanup, even after \
+               a bounce"
+  =
+  let t = setup () in
+  let source = vortex t in
+  let gain seat =
+    I.set_phase t ~active:seat Precombat_main;
+    let spell =
+      I.put_in_hand
+        t
+        ~owner:seat
+        (mk_card ~types:[ Sorcery ] ~effect_spec:(Gain_life 2) "Gain two")
+    in
+    cast_for t seat spell;
+    I.resolve_all_stack t
+  in
+  assert (Option.is_none (find t source "Opponents can't gain life"));
+  I.add_mana t Seat_0 (Color R) 1;
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  play t source "Opponents can't gain life";
+  assert (Mana_pool.total (I.mana_pool t Seat_0) = 0);
+  let bounce = card t "Boomerang" in
+  play t ~target:(Permanent source.id) bounce "Boomerang";
+  assert (Zone.equal source.zone Hand && I.life t Seat_0 = 35);
+  gain Seat_0;
+  assert (I.life t Seat_0 = 37);
+  List.iter [ Seat.Seat_1; Seat_2; Seat_3 ] ~f:(fun seat ->
+    gain seat;
+    assert (I.life t seat = 40));
+  I.set_phase t ~active:Seat_0 Cleanup;
+  ignore (Cr_engine.advance t : Engine_intf.Step_result.t);
+  gain Seat_1;
+  assert (I.life t Seat_1 = 42)
+;;

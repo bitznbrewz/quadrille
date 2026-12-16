@@ -186,7 +186,7 @@ let mirror_ring t seat eff amount =
 
 let gain_life t seat amount ~reason =
   let p = player t seat in
-  if p.alive && amount > 0
+  if p.alive && amount > 0 && not p.cant_gain_life_this_turn
   then (
     let rules = collect_replacement_rules t () in
     match Cr_replacement.apply ~rules (Gain_life { seat; amount }) with

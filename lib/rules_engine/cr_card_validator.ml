@@ -170,6 +170,8 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       | Drain_each_opponent n -> check_nonneg ~label:(label ^ ".Drain_each_opponent") n
       | Drain_affected_player n ->
         check_nonneg ~label:(label ^ ".Drain_affected_player") n
+      | Deal_damage_to_affected_player n ->
+        check_nonneg ~label:(label ^ ".Deal_damage_to_affected_player") n
       | Deal_damage_to_target n ->
         check_nonneg ~label:(label ^ ".Deal_damage_to_target") n
       | Deal_damage_each_opponent n ->
@@ -325,6 +327,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
         | Zedruu_upkeep
         | Wound_reflection_end_step
         | Lunar_convocation_end_step
+        | Prevent_opponents_life_gain
         | Witch_of_the_moors_end_step
         | Haliya_end_step
         | Bolas_citadel_drain

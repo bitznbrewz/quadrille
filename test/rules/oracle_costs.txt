@@ -222,6 +222,7 @@ Revival|{W/B}{W/B}|-|-
 River of Tears|-|-|River_of_tears
 Riverglide Pathway|-|-|(Simple_colors (U))
 Riverpyre Verge|-|-|(Verge (always R) (conditional U) (requires (Island Mountain)))
+Roiling Vortex|{1}{R}|{R}|-
 Role Reversal|{U}{U}{R}|-|-
 Rugged Prairie|-|-|(Filter R W)
 Sacred Foundry|-|-|(Simple_colors (R W))

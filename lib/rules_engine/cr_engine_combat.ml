@@ -314,7 +314,7 @@ let advance_phase t =
            ~event:On_your_upkeep
            ~controller_filter:(fun c -> Seat.equal c t.active_seat)
            ();
-         fire_triggers_for_event t ~event:On_each_upkeep ();
+         fire_triggers_for_event t ~event:On_each_upkeep ~affected_seat:(Some t.active_seat) ();
          run_sbas_and_flush t
        | Postcombat_main ->
          if (player t t.active_seat).life_gained_this_turn >= 3 then
@@ -381,6 +381,7 @@ let advance_phase t =
         p.instants_sorceries_cast <- 0;
         p.great_work_access <- false;
         p.hexproof_this_turn <- false;
+        p.cant_gain_life_this_turn <- false;
         p.life_gained_this_turn <- 0;
         p.life_lost_this_turn <- 0;
         p.noncombat_damage_dealt_to_opps_this_turn <- 0;
