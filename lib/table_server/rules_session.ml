@@ -1,5 +1,6 @@
 open! Core
 open Async
+open Ppx_yojson_conv_lib.Yojson_conv.Primitives
 open Quadrille_table
 module P_seat = Quadrille_protocol.Seat
 module P_ids = Quadrille_protocol.Ids
@@ -29,6 +30,138 @@ module Seat_setup = struct
     }
 end
 
+module Persist_event = struct
+  type t =
+    | Steps of
+        { steps : Quadrille_pod.Replay_journal.Recorded_step.t list
+        ; version : int
+        }
+    | Chat of
+        { after_step_count : int
+        ; after_engine_event_seq : int option
+        ; seat : Seat.t
+        ; message : string
+        ; version : int
+        }
+    | Bot_paused of
+        { seat : Seat.t
+        ; paused : bool
+        }
+    | Finished of
+        { outcome : P_event.Game_outcome.t
+        ; version : int
+        }
+end
+
+module Persisted_state = struct
+  module Sparky_config_wire = struct
+    type t =
+      { host : string
+      ; port : int
+      ; model : string
+      ; http_timeout_ms : float
+      ; cooldown_ms : float
+      }
+    [@@deriving sexp, compare, equal, yojson]
+
+    let of_config (c : Bot_seat.Sparky_config.t) : t =
+      { host = c.host
+      ; port = c.port
+      ; model = c.model
+      ; http_timeout_ms = Time_ns.Span.to_ms c.http_timeout
+      ; cooldown_ms = Time_ns.Span.to_ms c.cooldown
+      }
+    ;;
+
+    let to_config (t : t) : Bot_seat.Sparky_config.t =
+      { host = t.host
+      ; port = t.port
+      ; model = t.model
+      ; http_timeout = Time_ns.Span.of_ms t.http_timeout_ms
+      ; cooldown = Time_ns.Span.of_ms t.cooldown_ms
+      }
+    ;;
+  end
+
+  module Deck_wire = struct
+    type t =
+      { deck : Quadrille_rules.Deck.t
+      ; card_art : (string * Card_ref.t) list
+      ; commander_name : string
+      ; deck_name : string
+      }
+    [@@deriving sexp, compare, equal, yojson]
+
+    let of_prepared (d : Rules_deck.prepared_deck) : t =
+      { deck = d.deck
+      ; card_art = Map.to_alist ~key_order:`Increasing d.card_art
+      ; commander_name = d.commander_name
+      ; deck_name = d.deck_name
+      }
+    ;;
+
+    let to_prepared (t : t) : Rules_deck.prepared_deck =
+      let card_art =
+        List.fold t.card_art ~init:String.Map.empty ~f:(fun acc (k, v) ->
+          Map.set acc ~key:k ~data:v)
+      in
+      { deck = t.deck
+      ; card_art
+      ; commander_name = t.commander_name
+      ; deck_name = t.deck_name
+      }
+    ;;
+  end
+
+  module Bot_wire = struct
+    type t =
+      { persona : Protocol.Bot_persona.t
+      ; engine : Protocol.Bot_engine.t
+      ; sparky_config : Sparky_config_wire.t
+      ; paused : bool [@yojson.default false]
+      }
+    [@@deriving sexp, compare, equal, yojson]
+  end
+
+  module Seat_wire = struct
+    type t =
+      { seat : Seat.t
+      ; name : string
+      ; deck : Deck_wire.t
+      ; bot : Bot_wire.t option [@yojson.default None]
+      }
+    [@@deriving sexp, compare, equal, yojson]
+  end
+
+  module Chat_message = struct
+    type t =
+      { after_step_count : int
+      ; after_engine_event_seq : int option [@yojson.default None]
+      ; seat : Seat.t
+      ; message : string
+      }
+    [@@deriving sexp, compare, equal, yojson]
+  end
+
+  type t =
+    { seed : int
+    ; max_turns : int
+    ; initial_version : int
+    ; current_version : int option [@yojson.default None]
+    ; initial_log_id : int
+    ; seats : Seat_wire.t list
+    ; extra_defs : (string * Quadrille_rules.Cr_card_dsl.Card_def.t) list
+        [@yojson.default []]
+    ; steps : Quadrille_pod.Replay_journal.Recorded_step.t list [@yojson.default []]
+    ; chat_messages : Chat_message.t list [@yojson.default []]
+    ; expected_outcome : P_event.Game_outcome.t option [@yojson.default None]
+    ; snapshot_step_count : int option [@yojson.default None]
+    ; snapshot_engine_event_count : int option [@yojson.default None]
+    ; snapshot_event_digest : string option [@yojson.default None]
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
 type bot_seat_state =
   { seat : Seat.t
   ; proto_seat : P_seat.t
@@ -49,11 +182,17 @@ type bot_seat_state =
 
 type t =
   { game_id : P_ids.Game_id.t
+  ; seed : int
+  ; max_turns : int
+  ; initial_version : int
+  ; initial_log_id : int
   ; engine : Cr_engine.t
   ; recorder : Quadrille_pod.Replay_journal.Recorder.t
   ; seats : P_seat.t list
   ; seat_names : string array
   ; commander_names : string array
+  ; seat_decks : Rules_deck.prepared_deck option array
+  ; extra_defs_alist : (string * Quadrille_rules.Cr_card_dsl.Card_def.t) list
   ; bot_configs : bot_seat_state option array
   ; art_by_name : Card_ref.t String.Map.t
   ; bot_think_delay : Time_ns.Span.t
@@ -62,6 +201,7 @@ type t =
   ; advance_sequencer : unit Throttle.Sequencer.t
   ; on_update : new_logs:Log_entry.t list -> unit
   ; on_bots_changed : unit -> unit
+  ; mutable on_persist_event : Persist_event.t -> unit
   ; mutable phase : Protocol.Rules_game_phase.t
   ; mutable last_event_seq : int
   ; mutable log_entries_rev : Log_entry.t list
@@ -69,6 +209,10 @@ type t =
   ; mutable next_decision_id : P_ids.Decision_id.t
   ; mutable next_talk_id : P_ids.Talk_window_id.t
   ; mutable version : int
+  ; mutable step_count : int
+  ; mutable chat_messages_rev : Persisted_state.Chat_message.t list
+  ; mutable in_flight_talk : bool
+  ; mutable resumed_pending_talk : (P_talk.Trigger.t * P_seat.t list) option
   ; mutable closed : bool
   }
 
@@ -184,7 +328,7 @@ let record_stack_names_from_engine t =
       ~data:item.card_name)
 ;;
 
-let flush_events t : Log_entry.t list =
+let flush_events ?on_after_event_seq t : Log_entry.t list =
   record_stack_names_from_engine t;
   let all_events = Cr_engine.events t.engine in
   let new_events =
@@ -198,7 +342,8 @@ let flush_events t : Log_entry.t list =
   let seat_names = seat_name_fn t in
   let new_logs =
     List.filter_map new_events ~f:(fun ev ->
-      t.last_event_seq <- Int.max t.last_event_seq (P_ids.Event_seq.to_int ev.seq);
+      let ev_seq = P_ids.Event_seq.to_int ev.seq in
+      t.last_event_seq <- Int.max t.last_event_seq ev_seq;
       (match ev.payload with
        | Spell_cast { stack_id; card_name; _ } ->
          Hashtbl.set
@@ -207,14 +352,18 @@ let flush_events t : Log_entry.t list =
            ~data:card_name
        | _ -> ());
       let id = t.next_log_id in
-      match
-        Rules_log.event_to_log_entry_with_stack ~id ~seat_names ~object_name ~stack_name ev
-      with
-      | None -> None
-      | Some entry ->
-        t.next_log_id <- id + 1;
-        t.log_entries_rev <- entry :: t.log_entries_rev;
-        Some entry)
+      let entry_opt =
+        match
+          Rules_log.event_to_log_entry_with_stack ~id ~seat_names ~object_name ~stack_name ev
+        with
+        | None -> None
+        | Some entry ->
+          t.next_log_id <- id + 1;
+          t.log_entries_rev <- entry :: t.log_entries_rev;
+          Some entry
+      in
+      Option.iter on_after_event_seq ~f:(fun f -> f ev_seq);
+      entry_opt)
   in
   (* Reconcile any tracked social deeds for bot agents *)
   let max_seq, deeds = P_event.Deed_tracker.advance t.deed_tracker all_events in
@@ -242,10 +391,64 @@ let flush_events t : Log_entry.t list =
   new_logs
 ;;
 
+let notify_current_version t ~new_logs = if not t.closed then t.on_update ~new_logs
+
 let bump_and_notify t ~new_logs =
   t.version <- t.version + 1;
-  if not t.closed then t.on_update ~new_logs
+  notify_current_version t ~new_logs
 ;;
+
+let push_step_to_recorder t (step : Quadrille_pod.Replay_journal.Recorded_step.t) =
+  (match step with
+   | Advance_talk { trigger } ->
+     Quadrille_pod.Replay_journal.Recorder.record_advance_talk t.recorder ~trigger
+   | Action_step { seat; action; expected_ok } ->
+     Quadrille_pod.Replay_journal.Recorder.record_action
+       t.recorder
+       ~seat
+       ~action
+       ~expected_ok
+   | Talk_step { seat; trigger; submission; intent } ->
+     Quadrille_pod.Replay_journal.Recorder.record_talk
+       t.recorder
+       ~seat
+       ~trigger
+       ~submission
+       ?intent
+       ()
+   | Reveal_card { card_id; viewer; at_prompt } ->
+     Quadrille_pod.Replay_journal.Recorder.record_reveal
+       t.recorder
+       ~at_prompt
+       ~card_id
+       ~viewer
+       ()
+   | Set_standing_yield { seat; standing_yield; at_prompt } ->
+     Quadrille_pod.Replay_journal.Recorder.record_standing_yield
+       t.recorder
+       ~at_prompt
+       ~seat
+       ~standing_yield
+       ()
+   | Set_hold_priority { seat; hold_priority; at_prompt } ->
+     Quadrille_pod.Replay_journal.Recorder.record_hold_priority
+       t.recorder
+       ~at_prompt
+       ~seat
+       ~hold_priority
+       ());
+  t.step_count <- t.step_count + 1
+;;
+
+let record_steps ?version t (steps : Quadrille_pod.Replay_journal.Recorded_step.t list) =
+  if not (List.is_empty steps)
+  then (
+    List.iter steps ~f:(push_step_to_recorder t);
+    let version = Option.value version ~default:(t.version + 1) in
+    t.on_persist_event (Persist_event.Steps { steps; version }))
+;;
+
+let record_step ?version t step = record_steps ?version t [ step ]
 
 let set_bot_status t (bot : bot_seat_state) new_status =
   if (not t.closed) && (not bot.paused) && not (String.equal bot.status new_status)
@@ -365,11 +568,20 @@ let rec advance_loop t : unit Deferred.t =
   if t.closed || not (Protocol.Rules_game_phase.equal t.phase Protocol.Rules_game_phase.Active)
   then return ()
   else (
-    match Cr_engine.advance t.engine with
+    let step_result =
+      match t.resumed_pending_talk with
+      | Some (trigger, seats_to_ask) ->
+        t.resumed_pending_talk <- None;
+        Step_result.Needs_talk { trigger; seats_to_ask }
+      | None -> Cr_engine.advance t.engine
+    in
+    match step_result with
     | Step_result.Finished outcome ->
       let new_logs = flush_events t in
       t.phase <- outcome_to_phase t outcome;
-      bump_and_notify t ~new_logs;
+      t.version <- t.version + 1;
+      t.on_persist_event (Persist_event.Finished { outcome; version = t.version });
+      notify_current_version t ~new_logs;
       Array.iter t.bot_configs ~f:(function
         | None -> ()
         | Some bot ->
@@ -378,51 +590,68 @@ let rec advance_loop t : unit Deferred.t =
             don't_wait_for (llm.on_game_over ~game_id:t.game_id ~outcome)));
       return ()
     | Step_result.Needs_talk { trigger; seats_to_ask } ->
-      Quadrille_pod.Replay_journal.Recorder.record_advance_talk t.recorder ~trigger;
-      let pre_logs = flush_events t in
-      if not (List.is_empty pre_logs) then bump_and_notify t ~new_logs:pre_logs;
-      let%bind () =
-        Deferred.List.iter ~how:`Sequential seats_to_ask ~f:(fun seat ->
-          if t.closed
-          then return ()
-          else (
-            let idx = P_seat.to_int seat in
-            match t.bot_configs.(idx) with
-            | None ->
-              (* Human seat: do not block on automatic talk windows *)
-              Cr_engine.record_speech t.engine seat trigger P_talk.Submission.Silent;
-              Quadrille_pod.Replay_journal.Recorder.record_talk
-                t.recorder
-                ~seat
-                ~trigger
-                ~submission:P_talk.Submission.Silent
-                ();
-              return ()
-            | Some bot ->
-              if bot.paused
-              then (
-                Cr_engine.record_speech t.engine seat trigger P_talk.Submission.Silent;
-                Quadrille_pod.Replay_journal.Recorder.record_talk
-                  t.recorder
-                  ~seat
-                  ~trigger
-                  ~submission:P_talk.Submission.Silent
-                  ();
-                return ())
-              else (
-                let%map submission = bot_speak t bot ~trigger in
-                if not t.closed
-                then (
-                  Cr_engine.record_speech t.engine seat trigger submission;
-                  Quadrille_pod.Replay_journal.Recorder.record_talk
-                    t.recorder
-                    ~seat
-                    ~trigger
-                    ~submission
-                    ()))))
+      (* Buffer Advance_talk + all Talk_steps and commit them to the recorder & WAL as one
+         atomic batch once all speakers finish, so a crash mid-talk-window never persists a
+         partial window that would skip remaining speakers on restore. *)
+      t.in_flight_talk <- true;
+      let talk_steps_rev =
+        ref [ Quadrille_pod.Replay_journal.Recorded_step.Advance_talk { trigger } ]
       in
-      let new_logs = flush_events t in
-      if not (List.is_empty new_logs) then bump_and_notify t ~new_logs;
+      let%bind () =
+        Monitor.protect
+          ~finally:(fun () ->
+            t.in_flight_talk <- false;
+            return ())
+          (fun () ->
+            let pre_logs = flush_events t in
+            if not (List.is_empty pre_logs) then bump_and_notify t ~new_logs:pre_logs;
+            let%map () =
+              Deferred.List.iter ~how:`Sequential seats_to_ask ~f:(fun seat ->
+                if t.closed
+                then return ()
+                else (
+                  let idx = P_seat.to_int seat in
+                  match t.bot_configs.(idx) with
+                  | None ->
+                    (* Human seat: do not block on automatic talk windows *)
+                    Cr_engine.record_speech t.engine seat trigger P_talk.Submission.Silent;
+                    talk_steps_rev
+                    := Quadrille_pod.Replay_journal.Recorded_step.Talk_step
+                         { seat
+                         ; trigger
+                         ; submission = P_talk.Submission.Silent
+                         ; intent = None
+                         }
+                       :: !talk_steps_rev;
+                    return ()
+                  | Some bot ->
+                    if bot.paused
+                    then (
+                      Cr_engine.record_speech t.engine seat trigger P_talk.Submission.Silent;
+                      talk_steps_rev
+                      := Quadrille_pod.Replay_journal.Recorded_step.Talk_step
+                           { seat
+                           ; trigger
+                           ; submission = P_talk.Submission.Silent
+                           ; intent = None
+                           }
+                         :: !talk_steps_rev;
+                      return ())
+                    else (
+                      let%map submission = bot_speak t bot ~trigger in
+                      if not t.closed
+                      then (
+                        Cr_engine.record_speech t.engine seat trigger submission;
+                        talk_steps_rev
+                        := Quadrille_pod.Replay_journal.Recorded_step.Talk_step
+                             { seat; trigger; submission; intent = None }
+                           :: !talk_steps_rev))))
+            in
+            let new_logs = flush_events t in
+            if not (List.is_empty new_logs) then bump_and_notify t ~new_logs;
+            if not t.closed
+            then record_steps ~version:t.version t (List.rev !talk_steps_rev))
+      in
       advance_loop t
     | Step_result.Needs_decision { seat; tier; prompt } ->
       let new_logs = flush_events t in
@@ -467,23 +696,24 @@ let rec advance_loop t : unit Deferred.t =
                    (`Bottom bottom_count)
              in
              let res = Cr_engine.apply_action t.engine seat action in
-             Quadrille_pod.Replay_journal.Recorder.record_action
-               t.recorder
-               ~seat
-               ~action
-               ~expected_ok:(Result.is_ok res);
+             t.version <- t.version + 1;
+             record_step
+               ~version:t.version
+               t
+               (Quadrille_pod.Replay_journal.Recorded_step.Action_step
+                  { seat; action; expected_ok = Result.is_ok res });
              (match res with
               | Ok () -> ()
               | Error _ ->
                 let fallback = safe_fallback_action prompt in
                 let fb_res = Cr_engine.apply_action t.engine seat fallback in
-                Quadrille_pod.Replay_journal.Recorder.record_action
-                  t.recorder
-                  ~seat
-                  ~action:fallback
-                  ~expected_ok:(Result.is_ok fb_res));
+                record_step
+                  ~version:t.version
+                  t
+                  (Quadrille_pod.Replay_journal.Recorded_step.Action_step
+                     { seat; action = fallback; expected_ok = Result.is_ok fb_res }));
              let post_logs = flush_events t in
-             bump_and_notify t ~new_logs:(new_logs @ post_logs);
+             notify_current_version t ~new_logs:(new_logs @ post_logs);
              advance_loop t
            | None ->
              bump_and_notify t ~new_logs;
@@ -501,11 +731,12 @@ let rec advance_loop t : unit Deferred.t =
                else (
                  let%bind () =
                    let res = Cr_engine.apply_action t.engine seat action in
-                   Quadrille_pod.Replay_journal.Recorder.record_action
-                     t.recorder
-                     ~seat
-                     ~action
-                     ~expected_ok:(Result.is_ok res);
+                   t.version <- t.version + 1;
+                   record_step
+                     ~version:t.version
+                     t
+                     (Quadrille_pod.Replay_journal.Recorded_step.Action_step
+                        { seat; action; expected_ok = Result.is_ok res });
                    match res with
                    | Ok () -> return ()
                    | Error err ->
@@ -524,24 +755,30 @@ let rec advance_loop t : unit Deferred.t =
                      if (not t.closed) && not bot.paused
                      then (
                        let retry_res = Cr_engine.apply_action t.engine seat retry_action in
-                       Quadrille_pod.Replay_journal.Recorder.record_action
-                         t.recorder
-                         ~seat
-                         ~action:retry_action
-                         ~expected_ok:(Result.is_ok retry_res);
+                       record_step
+                         ~version:t.version
+                         t
+                         (Quadrille_pod.Replay_journal.Recorded_step.Action_step
+                            { seat
+                            ; action = retry_action
+                            ; expected_ok = Result.is_ok retry_res
+                            });
                        match retry_res with
                        | Ok () -> ()
                        | Error _ ->
                          let fallback = safe_fallback_action prompt in
                          let fb_res = Cr_engine.apply_action t.engine seat fallback in
-                         Quadrille_pod.Replay_journal.Recorder.record_action
-                           t.recorder
-                           ~seat
-                           ~action:fallback
-                           ~expected_ok:(Result.is_ok fb_res))
+                         record_step
+                           ~version:t.version
+                           t
+                           (Quadrille_pod.Replay_journal.Recorded_step.Action_step
+                              { seat
+                              ; action = fallback
+                              ; expected_ok = Result.is_ok fb_res
+                              }))
                  in
                  let post_logs = flush_events t in
-                 bump_and_notify t ~new_logs:post_logs;
+                 notify_current_version t ~new_logs:post_logs;
                  advance_loop t)))))
 ;;
 
@@ -562,6 +799,7 @@ let create
       ~(seats : Seat_setup.t list)
       ~on_update
       ~on_bots_changed
+      ?(on_persist_event = fun _ -> ())
       ()
   : (t, string) Deferred.Result.t
   =
@@ -616,18 +854,22 @@ let create
             ~decks
             ()
         in
-        if not (Map.is_empty extra_defs)
-        then (
-          let deduped =
-            Map.data extra_defs
-            |> List.fold
-                 ~init:String.Map.empty
-                 ~f:(fun acc (def : Quadrille_rules.Cr_card_dsl.Card_def.t) ->
-                   let key = Quadrille_rules.Cr_card_dsl.normalize_name def.name in
-                   if String.is_empty key then acc else Map.set acc ~key ~data:def)
-            |> Map.to_alist ~key_order:`Increasing
-          in
-          Quadrille_pod.Replay_journal.Recorder.set_extra_defs recorder deduped);
+        let extra_defs_alist =
+          if Map.is_empty extra_defs
+          then []
+          else (
+            let deduped =
+              Map.data extra_defs
+              |> List.fold
+                   ~init:String.Map.empty
+                   ~f:(fun acc (def : Quadrille_rules.Cr_card_dsl.Card_def.t) ->
+                     let key = Quadrille_rules.Cr_card_dsl.normalize_name def.name in
+                     if String.is_empty key then acc else Map.set acc ~key ~data:def)
+              |> Map.to_alist ~key_order:`Increasing
+            in
+            Quadrille_pod.Replay_journal.Recorder.set_extra_defs recorder deduped;
+            deduped)
+        in
         let seat_names =
           Array.init 4 ~f:(fun idx ->
             let default_name = P_seat.to_string (Option.value_exn (P_seat.of_int idx)) in
@@ -636,6 +878,9 @@ let create
         let commander_names =
           Array.init 4 ~f:(fun idx ->
             Option.value_map by_seat.(idx) ~default:"" ~f:(fun s -> s.deck.commander_name))
+        in
+        let seat_decks =
+          Array.init 4 ~f:(fun idx -> Option.map by_seat.(idx) ~f:(fun s -> s.deck))
         in
         let art_by_name =
           List.map active_seats ~f:(fun (_, s) -> s.deck.card_art) |> merge_art_maps
@@ -727,11 +972,17 @@ let create
         in
         let t =
           { game_id
+          ; seed
+          ; max_turns
+          ; initial_version
+          ; initial_log_id
           ; engine
           ; recorder
           ; seats = seats_list
           ; seat_names
           ; commander_names
+          ; seat_decks
+          ; extra_defs_alist
           ; bot_configs = Array.of_list bot_list
           ; art_by_name
           ; bot_think_delay
@@ -740,6 +991,7 @@ let create
           ; advance_sequencer = Throttle.Sequencer.create ~continue_on_error:true ()
           ; on_update
           ; on_bots_changed
+          ; on_persist_event
           ; phase = Protocol.Rules_game_phase.Active
           ; last_event_seq = 0
           ; log_entries_rev = []
@@ -747,6 +999,10 @@ let create
           ; next_decision_id = P_ids.Decision_id.of_int 1
           ; next_talk_id = P_ids.Talk_window_id.of_int 1
           ; version = initial_version
+          ; step_count = 0
+          ; chat_messages_rev = []
+          ; in_flight_talk = false
+          ; resumed_pending_talk = None
           ; closed = false
           }
         in
@@ -757,6 +1013,7 @@ let create
 let version t = t.version
 let phase t = t.phase
 let is_closed t = t.closed
+let has_pending_prompt t = Option.is_some (Cr_engine.Inspect.pending_prompt t.engine)
 
 let full_log_for_viewer t (viewer : Viewer.t) : Visible_log_entry.t list =
   List.rev_map t.log_entries_rev ~f:(fun entry -> Log_entry.for_viewer entry viewer)
@@ -1270,6 +1527,7 @@ let mana_pool_to_alist (mp : Cr_types.Mana_pool.t) : (string * int) list =
 let project_rules_state
       ~(viewer : Viewer.t)
       ~(seats_readiness : Protocol.Rules_seat_readiness.t list)
+      ?recovery_notice
       t
   : Protocol.Rules_state_view.t
   =
@@ -1386,6 +1644,7 @@ let project_rules_state
   ; combat
   ; auto_passes_compressed = (Cr_engine.stats t.engine).auto_passes_compressed
   ; mulligan_status
+  ; recovery_notice
   }
 ;;
 
@@ -1404,16 +1663,20 @@ let apply_human_action t ~seat (action : Protocol.Rules_action.t) : (unit, strin
           | Error err -> Error (Error.to_string_hum err)
           | Ok proto_action ->
             let res = Cr_engine.apply_action t.engine proto_seat proto_action in
-            Quadrille_pod.Replay_journal.Recorder.record_action
-              t.recorder
-              ~seat:proto_seat
-              ~action:proto_action
-              ~expected_ok:(Result.is_ok res);
+            if Result.is_ok res then t.version <- t.version + 1;
+            record_step
+              ~version:t.version
+              t
+              (Quadrille_pod.Replay_journal.Recorded_step.Action_step
+                 { seat = proto_seat
+                 ; action = proto_action
+                 ; expected_ok = Result.is_ok res
+                 });
             (match res with
              | Error msg -> Error msg
              | Ok () ->
                let new_logs = flush_events t in
-               bump_and_notify t ~new_logs;
+               notify_current_version t ~new_logs;
                schedule_advance t;
                Ok ())))
     | _ -> Error (sprintf "Invalid seat %d" seat))
@@ -1433,12 +1696,6 @@ let set_standing_yield
       let proto_yield = Option.map standing_yield ~f:Protocol.Rules_standing_yield.to_protocol in
       let at_prompt = Option.is_some (Cr_engine.Inspect.pending_prompt t.engine) in
       Cr_engine.Inspect.set_standing_yield t.engine proto_seat proto_yield;
-      Quadrille_pod.Replay_journal.Recorder.record_standing_yield
-        t.recorder
-        ~at_prompt
-        ~seat:proto_seat
-        ~standing_yield:proto_yield
-        ();
       let should_pass_now =
         match t.phase, proto_yield, Cr_engine.Inspect.pending_prompt t.engine with
         | Protocol.Rules_game_phase.Active, Some y, Some (await_seat, P_action.Prompt_kind.Priority _)
@@ -1449,22 +1706,32 @@ let set_standing_yield
        | Some y ->
          let pass_action = P_action.Pass { standing_yield = Some y } in
          let res = Cr_engine.apply_action t.engine proto_seat pass_action in
-         Quadrille_pod.Replay_journal.Recorder.record_action
-           t.recorder
-           ~seat:proto_seat
-           ~action:pass_action
-           ~expected_ok:(Result.is_ok res);
+         t.version <- t.version + 1;
+         record_steps
+           ~version:t.version
+           t
+           [ Quadrille_pod.Replay_journal.Recorded_step.Set_standing_yield
+               { seat = proto_seat; standing_yield = proto_yield; at_prompt }
+           ; Quadrille_pod.Replay_journal.Recorded_step.Action_step
+               { seat = proto_seat; action = pass_action; expected_ok = Result.is_ok res }
+           ];
          (match res with
           | Ok () ->
             let new_logs = flush_events t in
-            bump_and_notify t ~new_logs;
+            notify_current_version t ~new_logs;
             schedule_advance t;
             Ok ()
           | Error err ->
-            bump_and_notify t ~new_logs:[];
+            notify_current_version t ~new_logs:[];
             Error err)
        | None ->
-         bump_and_notify t ~new_logs:[];
+         t.version <- t.version + 1;
+         record_step
+           ~version:t.version
+           t
+           (Quadrille_pod.Replay_journal.Recorded_step.Set_standing_yield
+              { seat = proto_seat; standing_yield = proto_yield; at_prompt });
+         notify_current_version t ~new_logs:[];
          Ok ())
     | _ -> Error (sprintf "Invalid seat %d" seat))
 ;;
@@ -1477,13 +1744,13 @@ let set_hold_priority t ~seat hold_priority : (unit, string) Result.t =
     | Some proto_seat when is_seated t proto_seat ->
       let at_prompt = Option.is_some (Cr_engine.Inspect.pending_prompt t.engine) in
       Cr_engine.Inspect.set_hold_priority t.engine proto_seat hold_priority;
-      Quadrille_pod.Replay_journal.Recorder.record_hold_priority
-        t.recorder
-        ~at_prompt
-        ~seat:proto_seat
-        ~hold_priority
-        ();
-      bump_and_notify t ~new_logs:[];
+      t.version <- t.version + 1;
+      record_step
+        ~version:t.version
+        t
+        (Quadrille_pod.Replay_journal.Recorded_step.Set_hold_priority
+           { seat = proto_seat; hold_priority; at_prompt });
+      notify_current_version t ~new_logs:[];
       Ok ()
     | _ -> Error (sprintf "Invalid seat %d" seat))
 ;;
@@ -1495,6 +1762,7 @@ let pause_bot t seat : (unit, string) Result.t =
     match t.bot_configs.(seat) with
     | None -> Error (sprintf "No active bot at seat %d" (seat + 1))
     | Some bot ->
+      let was_manually_paused = bot.paused && not bot.auto_paused in
       if not bot.paused
       then (
         bot.paused <- true;
@@ -1502,6 +1770,8 @@ let pause_bot t seat : (unit, string) Result.t =
         bot.status <- "Paused";
         t.on_bots_changed ())
       else bot.auto_paused <- false;
+      if not was_manually_paused
+      then t.on_persist_event (Persist_event.Bot_paused { seat; paused = true });
       Ok ())
 ;;
 
@@ -1512,6 +1782,7 @@ let resume_bot t seat : (unit, string) Result.t =
     match t.bot_configs.(seat) with
     | None -> Error (sprintf "No active bot at seat %d" (seat + 1))
     | Some bot ->
+      let was_manually_paused = bot.paused && not bot.auto_paused in
       if bot.paused
       then (
         bot.paused <- false;
@@ -1519,6 +1790,8 @@ let resume_bot t seat : (unit, string) Result.t =
         bot.status <- ready_status_for_engine bot.engine;
         t.on_bots_changed ();
         schedule_advance t);
+      if was_manually_paused
+      then t.on_persist_event (Persist_event.Bot_paused { seat; paused = false });
       Ok ())
 ;;
 
@@ -1536,7 +1809,7 @@ let pause_all_bots t =
   if !any_changed && not t.closed then t.on_bots_changed ()
 ;;
 
-let resume_auto_paused_bots t =
+let resume_auto_paused_bots t : bool =
   let any_resumed = ref false in
   Array.iter t.bot_configs ~f:(function
     | None -> ()
@@ -1550,7 +1823,23 @@ let resume_auto_paused_bots t =
   if !any_resumed && not t.closed
   then (
     t.on_bots_changed ();
-    schedule_advance t)
+    schedule_advance t;
+    true)
+  else false
+;;
+
+let append_chat_entry_internal t ~seat ~message =
+  let id = t.next_log_id in
+  t.next_log_id <- id + 1;
+  let entry =
+    Log_entry.make
+      ~id
+      ~actor:seat
+      ~kind:Log_kind.Chat
+      (sprintf "%s: %s" t.seat_names.(seat) message)
+  in
+  t.log_entries_rev <- entry :: t.log_entries_rev;
+  entry
 ;;
 
 let add_chat_message t ~seat ~message : (unit, string) Result.t =
@@ -1563,17 +1852,26 @@ let add_chat_message t ~seat ~message : (unit, string) Result.t =
     else if seat < 0 || seat >= Array.length t.seat_names
     then Error (sprintf "Invalid seat %d" seat)
     else (
-      let id = t.next_log_id in
-      t.next_log_id <- id + 1;
-      let entry =
-        Log_entry.make
-          ~id
-          ~actor:seat
-          ~kind:Log_kind.Chat
-          (sprintf "%s: %s" t.seat_names.(seat) clean)
-      in
-      t.log_entries_rev <- entry :: t.log_entries_rev;
-      bump_and_notify t ~new_logs:[ entry ];
+      let entry = append_chat_entry_internal t ~seat ~message:clean in
+      let after_step_count = t.step_count in
+      let after_engine_event_seq = Some t.last_event_seq in
+      t.chat_messages_rev
+      <- { Persisted_state.Chat_message.after_step_count
+         ; after_engine_event_seq
+         ; seat
+         ; message = clean
+         }
+         :: t.chat_messages_rev;
+      t.version <- t.version + 1;
+      t.on_persist_event
+        (Persist_event.Chat
+           { after_step_count
+           ; after_engine_event_seq
+           ; seat
+           ; message = clean
+           ; version = t.version
+           });
+      notify_current_version t ~new_logs:[ entry ];
       Ok ()))
 ;;
 
@@ -1583,6 +1881,350 @@ let export_replay_journal t =
     ?expected_outcome
     ~events:(Cr_engine.events t.engine)
     t.recorder
+;;
+
+let compute_trace_prefix_digest (trace : (int * P_event.Payload.t) list) : string =
+  Md5.digest_string (Sexp.to_string_mach ([%sexp_of: (int * P_event.Payload.t) list] trace))
+  |> Md5.to_hex
+;;
+
+let export_persisted_state t : Persisted_state.t =
+  let steps = Quadrille_pod.Replay_journal.Recorder.steps t.recorder in
+  let expected_outcome = Cr_engine.Inspect.outcome t.engine in
+  let snapshot_step_count, snapshot_engine_event_count, snapshot_event_digest =
+    if t.in_flight_talk || Option.is_some t.resumed_pending_talk
+    then None, None, None
+    else (
+      let trace =
+        Quadrille_pod.Replay_journal.engine_event_trace (Cr_engine.events t.engine)
+      in
+      ( Some (List.length steps)
+      , Some (List.length trace)
+      , Some (compute_trace_prefix_digest trace) ))
+  in
+  let seats =
+    List.filter_map t.seats ~f:(fun ps ->
+      let seat = P_seat.to_int ps in
+      Option.map t.seat_decks.(seat) ~f:(fun deck ->
+        let bot =
+          Option.map t.bot_configs.(seat) ~f:(fun b ->
+            { Persisted_state.Bot_wire.persona = b.persona
+            ; engine = b.engine
+            ; sparky_config = Persisted_state.Sparky_config_wire.of_config b.sparky_config
+            ; paused = b.paused && not b.auto_paused
+            })
+        in
+        { Persisted_state.Seat_wire.seat
+        ; name = t.seat_names.(seat)
+        ; deck = Persisted_state.Deck_wire.of_prepared deck
+        ; bot
+        }))
+  in
+  let persisted_version =
+    if Option.is_some expected_outcome
+       || Option.is_some (Cr_engine.Inspect.pending_prompt t.engine)
+    then t.version
+    else t.version + 1
+  in
+  { Persisted_state.seed = t.seed
+  ; max_turns = t.max_turns
+  ; initial_version = t.initial_version
+  ; current_version = Some persisted_version
+  ; initial_log_id = t.initial_log_id
+  ; seats
+  ; extra_defs = t.extra_defs_alist
+  ; steps
+  ; chat_messages = List.rev t.chat_messages_rev
+  ; expected_outcome
+  ; snapshot_step_count
+  ; snapshot_engine_event_count
+  ; snapshot_event_digest
+  }
+;;
+
+let replay_recorded_steps_into_session
+      (t : t)
+      ~(steps : Quadrille_pod.Replay_journal.Recorded_step.t list)
+      ~(chat_messages : Persisted_state.Chat_message.t list)
+      ~(expected_outcome : P_event.Game_outcome.t option)
+      ~(snapshot_step_count : int option)
+      ~(snapshot_engine_event_count : int option)
+      ~(snapshot_event_digest : string option)
+  : (unit, string) Deferred.Result.t
+  =
+  let chats_by_event_seq = Int.Table.create () in
+  let chats_by_step = Int.Table.create () in
+  let total_steps = List.length steps in
+  List.iter chat_messages ~f:(fun msg ->
+    match msg.after_engine_event_seq with
+    | Some ev_seq ->
+      Hashtbl.add_multi chats_by_event_seq ~key:(Int.max 0 ev_seq) ~data:msg
+    | None ->
+      let bucket = Int.clamp_exn msg.after_step_count ~min:0 ~max:total_steps in
+      Hashtbl.add_multi chats_by_step ~key:bucket ~data:msg);
+  let emit_chat (m : Persisted_state.Chat_message.t) =
+    if m.seat >= 0 && m.seat < Array.length t.seat_names
+    then (
+      ignore (append_chat_entry_internal t ~seat:m.seat ~message:m.message : Log_entry.t);
+      t.chat_messages_rev <- m :: t.chat_messages_rev)
+  in
+  let emit_chats_at_event_seq seq =
+    match Hashtbl.find_and_remove chats_by_event_seq seq with
+    | None -> ()
+    | Some msgs_rev -> List.iter (List.rev msgs_rev) ~f:emit_chat
+  in
+  let emit_chats_up_to_event_seq max_seq =
+    let ready_keys =
+      Hashtbl.keys chats_by_event_seq
+      |> List.filter ~f:(fun k -> k <= max_seq)
+      |> List.sort ~compare:Int.compare
+    in
+    List.iter ready_keys ~f:emit_chats_at_event_seq
+  in
+  let emit_chats_at_step step_idx =
+    match Hashtbl.find_and_remove chats_by_step step_idx with
+    | None -> ()
+    | Some msgs_rev -> List.iter (List.rev msgs_rev) ~f:emit_chat
+  in
+  let on_after_event_seq ev_seq = emit_chats_up_to_event_seq ev_seq in
+  (* Note: [create] already flushed initial engine events (Game_started, etc.). *)
+  emit_chats_up_to_event_seq t.last_event_seq;
+  emit_chats_at_step 0;
+  let in_talk_window = ref false in
+  let rec loop idx = function
+    | [] -> return (Ok ())
+    | step :: rest ->
+      let%bind () =
+        if idx > 0 && idx mod 100 = 0 then Scheduler.yield () else return ()
+      in
+      (match Quadrille_pod.Replay_journal.apply_recorded_step t.engine ~in_talk_window ~idx step with
+       | Error _ as err -> return err
+       | Ok () ->
+         record_step t step;
+         ignore (flush_events ~on_after_event_seq t : Log_entry.t list);
+         emit_chats_at_step (idx + 1);
+         loop (idx + 1) rest)
+  in
+  match%map loop 0 steps with
+  | Error _ as err -> err
+  | Ok () ->
+    let finalize_res =
+      match expected_outcome with
+      | Some exp_out ->
+        (try
+           match Cr_engine.advance t.engine with
+           | Step_result.Finished actual_out ->
+             ignore (flush_events ~on_after_event_seq t : Log_entry.t list);
+             if P_event.Game_outcome.equal exp_out actual_out
+             then (
+               t.phase <- outcome_to_phase t actual_out;
+               Ok ())
+             else
+               Error
+                 (sprintf
+                    "Outcome mismatch: expected %s, replayed %s"
+                    (Sexp.to_string (P_event.Game_outcome.sexp_of_t exp_out))
+                    (Sexp.to_string (P_event.Game_outcome.sexp_of_t actual_out)))
+           | Step_result.Needs_decision { seat; _ } ->
+             Error
+               (sprintf
+                  "Expected finished game (%s), but engine still awaits %s"
+                  (Sexp.to_string (P_event.Game_outcome.sexp_of_t exp_out))
+                  (P_seat.to_string seat))
+           | Step_result.Needs_talk { trigger; _ } ->
+             Error
+               (sprintf
+                  "Expected finished game (%s), but engine awaits talk (%s)"
+                  (Sexp.to_string (P_event.Game_outcome.sexp_of_t exp_out))
+                  (Sexp.to_string (P_talk.Trigger.sexp_of_t trigger)))
+         with
+         | exn -> Error (sprintf "Finalization raised exception: %s" (Exn.to_string exn)))
+      | None ->
+        let cur_trace =
+          Quadrille_pod.Replay_journal.engine_event_trace (Cr_engine.events t.engine)
+        in
+        let has_pending_future_chat =
+          Hashtbl.existsi chats_by_event_seq ~f:(fun ~key:k ~data:_ -> k > t.last_event_seq)
+        in
+        let need_advance_to_snap =
+          Option.is_none (Cr_engine.Inspect.pending_prompt t.engine)
+          && (has_pending_future_chat
+              ||
+              match snapshot_step_count, snapshot_engine_event_count with
+              | Some snap_steps, Some snap_ev_cnt ->
+                Int.equal snap_steps total_steps && List.length cur_trace < snap_ev_cnt
+              | _ -> false)
+        in
+        let adv_res =
+          if not need_advance_to_snap
+          then Ok ()
+          else (
+            try
+              match Cr_engine.advance t.engine with
+              | Step_result.Needs_decision _ -> Ok ()
+              | Step_result.Needs_talk { trigger; seats_to_ask } ->
+                (* Preserve the unfinished talk window so the normal [advance_loop] runs
+                   all speakers on resume instead of silently dropping it. *)
+                t.resumed_pending_talk <- Some (trigger, seats_to_ask);
+                Ok ()
+              | Step_result.Finished actual_out ->
+                Error
+                  (sprintf
+                     "Mid-game snapshot expected active game, but engine finished with %s"
+                     (Sexp.to_string (P_event.Game_outcome.sexp_of_t actual_out)))
+            with
+            | exn -> Error (sprintf "Post-replay advance raised: %s" (Exn.to_string exn)))
+        in
+        (match adv_res with
+         | Error _ as err -> err
+         | Ok () ->
+           ignore (flush_events ~on_after_event_seq t : Log_entry.t list);
+           (match Cr_engine.Inspect.outcome t.engine with
+            | Some actual_out -> t.phase <- outcome_to_phase t actual_out
+            | None -> ());
+           Ok ())
+    in
+    (* Flush any remaining event-seq-indexed chats in ascending order *)
+    let remaining_keys =
+      Hashtbl.keys chats_by_event_seq |> List.sort ~compare:Int.compare
+    in
+    List.iter remaining_keys ~f:emit_chats_at_event_seq;
+    (match finalize_res with
+     | Error _ as err -> err
+     | Ok () ->
+       let digest_res =
+         match snapshot_engine_event_count, snapshot_event_digest with
+         | Some snap_ev_cnt, Some expected_digest ->
+           let trace =
+             Quadrille_pod.Replay_journal.engine_event_trace (Cr_engine.events t.engine)
+           in
+           let actual_len = List.length trace in
+           if actual_len < snap_ev_cnt
+           then
+             Error
+               (sprintf
+                  "Replayed engine event count (%d) fell short of snapshot count (%d)"
+                  actual_len
+                  snap_ev_cnt)
+           else (
+             let actual_digest =
+               compute_trace_prefix_digest (List.take trace snap_ev_cnt)
+             in
+             if String.equal actual_digest expected_digest
+             then Ok ()
+             else
+               Error
+                 (sprintf
+                    "Replayed engine event digest mismatch at %d events (expected %s, got \
+                     %s)"
+                    snap_ev_cnt
+                    expected_digest
+                    actual_digest))
+         | _ -> Ok ()
+       in
+       (match digest_res with
+        | Error _ as err -> err
+        | Ok () ->
+          (try
+             Cr_engine.invariant t.engine;
+             Ok ()
+           with
+           | exn ->
+             Error (sprintf "Restored Cr_engine invariant failed: %s" (Exn.to_string exn)))))
+;;
+
+let restore
+      ~room_code
+      ?(bot_think_delay = Time_ns.Span.of_ms 400.0)
+      ?(start_bots_auto_paused = true)
+      ~(persisted : Persisted_state.t)
+      ~on_update
+      ~on_bots_changed
+      ?(on_persist_event = fun _ -> ())
+      ()
+  : (t, string) Deferred.Result.t
+  =
+  let extra_defs =
+    List.fold persisted.extra_defs ~init:String.Map.empty ~f:(fun acc (k, def) ->
+      Map.set acc ~key:k ~data:def)
+  in
+  let seats =
+    List.map persisted.seats ~f:(fun s ->
+      let bot =
+        Option.map s.bot ~f:(fun b ->
+          { Bot_spec.persona = b.persona
+          ; engine = b.engine
+          ; sparky_config = Persisted_state.Sparky_config_wire.to_config b.sparky_config
+          })
+      in
+      { Seat_setup.seat = s.seat
+      ; name = s.name
+      ; deck = Persisted_state.Deck_wire.to_prepared s.deck
+      ; bot
+      })
+  in
+  match%bind
+    create
+      ~room_code
+      ~seed:persisted.seed
+      ~max_turns:persisted.max_turns
+      ~initial_version:persisted.initial_version
+      ~initial_log_id:persisted.initial_log_id
+      ~bot_think_delay
+      ~extra_defs
+      ~seats
+      ~on_update
+      ~on_bots_changed
+      ~on_persist_event:(fun _ -> ())
+      ()
+  with
+  | Error _ as err -> return err
+  | Ok session ->
+    (match%map
+       replay_recorded_steps_into_session
+         session
+         ~steps:persisted.steps
+         ~chat_messages:persisted.chat_messages
+         ~expected_outcome:persisted.expected_outcome
+         ~snapshot_step_count:persisted.snapshot_step_count
+         ~snapshot_engine_event_count:persisted.snapshot_engine_event_count
+         ~snapshot_event_digest:persisted.snapshot_event_digest
+     with
+     | Error _ as err ->
+       session.closed <- true;
+       err
+     | Ok () ->
+       let floor_version =
+         persisted.initial_version
+         + List.length persisted.steps
+         + List.length persisted.chat_messages
+       in
+       session.version
+       <- Int.max
+            (Option.value persisted.current_version ~default:persisted.initial_version)
+            floor_version;
+       let is_active =
+         Protocol.Rules_game_phase.equal session.phase Protocol.Rules_game_phase.Active
+       in
+       List.iter persisted.seats ~f:(fun s ->
+         match s.bot with
+         | None -> ()
+         | Some b ->
+           if s.seat >= 0 && s.seat < Array.length session.bot_configs
+           then
+             Option.iter session.bot_configs.(s.seat) ~f:(fun bot ->
+               if b.paused
+               then (
+                 bot.paused <- true;
+                 bot.auto_paused <- false;
+                 bot.status <- "Paused")
+               else if start_bots_auto_paused && is_active
+               then (
+                 bot.paused <- true;
+                 bot.auto_paused <- true;
+                 bot.status <- "Paused (Idle)")));
+       session.on_persist_event <- on_persist_event;
+       Ok session)
 ;;
 
 let verify_replay_journal ?check_invariants journal =

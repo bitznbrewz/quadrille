@@ -31,12 +31,43 @@ module Local_seat = struct
   let detach t = t.detach_fn ()
 end
 
+module Persisted_rules_lobby_bot = struct
+  type t =
+    { seat : Seat.t
+    ; persona : Protocol.Bot_persona.t
+    ; engine : Protocol.Bot_engine.t
+    ; name : string
+    ; deck : Rules_session.Persisted_state.Deck_wire.t
+    ; sparky_config : Rules_session.Persisted_state.Sparky_config_wire.t
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
+module Persisted_manual_bot = struct
+  type t =
+    { seat : Seat.t
+    ; name : string
+    ; persona : Protocol.Bot_persona.t
+    ; engine : Protocol.Bot_engine.t
+    ; deck_name : string
+    ; deck_primer : string
+    ; commanders : Card_ref.t list
+    ; mainboard : Card_ref.t list
+    ; sparky_config : Rules_session.Persisted_state.Sparky_config_wire.t
+    ; paused : bool [@yojson.default false]
+    ; turn_bookkeeping : Bot_seat.Turn_bookkeeping.t
+        [@yojson.default Bot_seat.Turn_bookkeeping.empty]
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
 module Journal_event = struct
   type payload =
     | Player_added of
         { seat : Seat.t
         ; name : string
         ; token : string
+        ; is_bot : bool [@yojson.default false]
         }
     | Player_renamed of
         { seat : Seat.t
@@ -47,6 +78,25 @@ module Journal_event = struct
         ; command : Command.t
         }
     | Max_seats_changed of { max_seats : int }
+    | Rules_steps_appended of
+        { steps : Quadrille_pod.Replay_journal.Recorded_step.t list
+        ; version : int option [@yojson.default None]
+        }
+    | Rules_chat_added of
+        { after_step_count : int
+        ; after_engine_event_seq : int option [@yojson.default None]
+        ; seat : Seat.t
+        ; message : string
+        ; version : int option [@yojson.default None]
+        }
+    | Rules_bot_paused of
+        { seat : Seat.t
+        ; paused : bool
+        }
+    | Rules_session_finished of
+        { outcome : Quadrille_protocol.Event.Game_outcome.t
+        ; version : int option [@yojson.default None]
+        }
   [@@deriving sexp, compare, equal, yojson]
 
   type t =
@@ -68,11 +118,21 @@ module Room_snapshot = struct
     ; version : int
     ; next_log_id : int
     ; last_event_seq : int
+    ; rules_mode : Protocol.Rules_mode.t [@yojson.default Protocol.Rules_mode.Manual]
+    ; human_seats : Seat.t list option [@yojson.default None]
+    ; rules_lobby_decks : (Seat.t * Rules_session.Persisted_state.Deck_wire.t) list
+        [@yojson.default []]
+    ; rules_lobby_bots : Persisted_rules_lobby_bot.t list [@yojson.default []]
+    ; manual_bots : Persisted_manual_bot.t list [@yojson.default []]
+    ; last_imported_decks : (Seat.t * (Card_ref.t list * Card_ref.t list)) list
+        [@yojson.default []]
+    ; rules_session : Rules_session.Persisted_state.t option [@yojson.default None]
+    ; version_offset : int [@yojson.default 0]
     }
   [@@deriving sexp, compare, equal, yojson]
 end
 
-let snapshot_format_version = 1
+let snapshot_format_version = 2
 let default_max_rooms = 64
 let default_snapshot_interval = 50
 let max_inbound_message_bytes = 256 * 1024
@@ -111,6 +171,7 @@ type room =
   ; clients : client_conn Int.Table.t
   ; local_seats : local_conn Int.Table.t
   ; bots : Bot_seat.t Int.Table.t
+  ; manual_bot_configs : Persisted_manual_bot.t Int.Table.t
   ; human_seats : Int.Hash_set.t
   ; save_sequencer : unit Throttle.Sequencer.t
   ; mutable persisted_initialized : bool
@@ -128,6 +189,10 @@ type room =
   ; mutable compiling_cards : bool
   ; mutable version_offset : int
   ; pending_rules_acks : int Int.Table.t
+  ; mutable restored_from_disk : bool
+  ; mutable restored_from_legacy : bool
+  ; mutable recovery_notice : Protocol.Room_recovery_notice.t option
+  ; mutable pending_archive_before_compaction : bool
   }
 
 type manager_state =
@@ -316,7 +381,8 @@ let is_vacated_rules_lobby_seat (room : room) (seat : int) =
 let is_fresh_uninitialized_room (room : room) =
   let state = History.state room.history in
   let player_count = State.player_count state in
-  Option.is_none room.rules_session
+  (not (room.restored_from_disk && not room.restored_from_legacy))
+  && Option.is_none room.rules_session
   && (not room.rules_starting)
   && Hashtbl.is_empty room.bots
   && player_count <= 1

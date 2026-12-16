@@ -158,12 +158,66 @@ let compute_seats_readiness (t : manager_state) (room : room)
         }))
 ;;
 
+let effective_recovery_notice (room : room) : Protocol.Room_recovery_notice.t option =
+  match room.recovery_notice with
+  | Some _ as explicit -> explicit
+  | None ->
+    if room.restored_from_legacy
+       && Protocol.Rules_mode.equal room.rules_mode Protocol.Rules_mode.Manual
+       && Option.is_none room.rules_session
+    then (
+      let state = History.state room.history in
+      if State.player_count state < 2
+      then None
+      else (
+        let live_seats = Int.Hash_set.create () in
+        Hashtbl.iter room.clients ~f:(fun c ->
+          match c.viewer with
+          | Viewer.Seat s -> Hash_set.add live_seats s
+          | Viewer.Spectator -> ());
+        Hashtbl.iter room.local_seats ~f:(fun lc ->
+          if not !(lc.detached) then Hash_set.add live_seats lc.seat);
+        Hashtbl.iteri room.bots ~f:(fun ~key:s ~data:_ -> Hash_set.add live_seats s);
+        let disconnected_players =
+          List.filter state.players ~f:(fun p -> not (Hash_set.mem live_seats p.seat))
+          |> List.sort ~compare:(fun a b -> Int.compare a.seat b.seat)
+        in
+        if List.is_empty disconnected_players
+        then None
+        else (
+          let names =
+            List.map disconnected_players ~f:(fun p -> p.name)
+            |> String.concat ~sep:", "
+          in
+          let count = List.length disconnected_players in
+          let seat_word = if count = 1 then "seat" else "seats" in
+          let message =
+            sprintf
+              "This room was reloaded from an older snapshot after a server restart. %d \
+               %s (%s) have no live bot or connected player attached and will not act or \
+               pass priority."
+              count
+              seat_word
+              names
+          in
+          Some
+            { Protocol.Room_recovery_notice.kind =
+                Protocol.Room_recovery_kind.Legacy_disconnected_seats
+            ; message
+            ; disconnected_seats = List.map disconnected_players ~f:(fun p -> p.seat)
+            ; can_reset_to_rules_lobby = true
+            })))
+    else None
+;;
+
 let project_room_rules_state (t : manager_state) (room : room) ~(viewer : Viewer.t)
   : Protocol.Rules_state_view.t
   =
   let seats_readiness = compute_seats_readiness t room in
+  let recovery_notice = effective_recovery_notice room in
   match room.rules_session with
-  | Some sess -> Rules_session.project_rules_state ~viewer ~seats_readiness sess
+  | Some sess ->
+    Rules_session.project_rules_state ~viewer ~seats_readiness ?recovery_notice sess
   | None ->
     (match room.rules_mode with
      | Protocol.Rules_mode.Manual ->
@@ -181,6 +235,7 @@ let project_room_rules_state (t : manager_state) (room : room) ~(viewer : Viewer
        ; combat = { attackers = []; blockers = [] }
        ; auto_passes_compressed = 0
        ; mulligan_status = []
+       ; recovery_notice
        }
      | Protocol.Rules_mode.Rules_enforced ->
        let can_start, start_blocker =
@@ -224,6 +279,7 @@ let project_room_rules_state (t : manager_state) (room : room) ~(viewer : Viewer
        ; combat = { attackers = []; blockers = [] }
        ; auto_passes_compressed = 0
        ; mulligan_status = []
+       ; recovery_notice
        })
 ;;
 

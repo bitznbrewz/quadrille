@@ -123,14 +123,9 @@ let seat_rules_lobby_bot
         match History.add_player room.history ~name:clean_name with
         | Error err -> Error (Error.to_string_hum err)
         | Ok (next_history, seat) ->
-          ensure_persisted_initialized t room;
           let tok = generate_token () in
           room.seat_tokens <- room.seat_tokens @ [ seat, tok ];
           room.history <- next_history;
-          record_journal_event
-            t
-            room
-            (Journal_event.Player_added { seat; name = clean_name; token = tok });
           Ok seat)
   in
   match seat_res with
@@ -149,14 +144,123 @@ let seat_rules_lobby_bot
         Command.Load_deck { commanders; mainboard; shuffle_and_draw_opening = true }
       in
       (match History.apply_with_events room.history ~actor:seat load_cmd with
-       | Ok (next_history, _logs, _events) ->
-         room.history <- next_history;
-         record_journal_event
-           t
-           room
-           (Journal_event.Command_applied { actor = seat; command = load_cmd })
+       | Ok (next_history, _logs, _events) -> room.history <- next_history
        | Error _ -> ());
+      (* Persist player allocation, bot metadata, and deck in a single atomic snapshot
+         so a crash mid-creation never leaves an unowned seat in the WAL. *)
+      persist_room_snapshot t room;
       Ok seat)
+;;
+
+let make_rules_session_callbacks
+  (t : manager_state)
+  (room : room)
+  (session_ref : Rules_session.t option ref)
+  =
+  let is_current_session () =
+    (not room.closed)
+    &&
+    match !session_ref, room.rules_session with
+    | Some expected, Some cur -> phys_equal expected cur
+    | _ -> false
+  in
+  let on_update ~new_logs =
+    if is_current_session ()
+    then (
+      let ack_by_conn =
+        Hashtbl.fold
+          room.pending_rules_acks
+          ~init:Int.Map.empty
+          ~f:(fun ~key ~data acc -> Map.set acc ~key ~data)
+      in
+      Hashtbl.clear room.pending_rules_acks;
+      broadcast_room
+        ~ack_by_conn
+        room
+        ~new_logs
+        ~new_events:[]
+        ~ack_for_conn:None;
+      broadcast_rules_state t room)
+  in
+  let on_bots_changed () =
+    if is_current_session ()
+    then (
+      broadcast_bots t room;
+      broadcast_rules_state t room)
+  in
+  let on_persist_event (ev : Rules_session.Persist_event.t) =
+    if is_current_session ()
+    then (
+      let payload =
+        match ev with
+        | Rules_session.Persist_event.Steps { steps; version } ->
+          Journal_event.Rules_steps_appended { steps; version = Some version }
+        | Rules_session.Persist_event.Chat
+            { after_step_count; after_engine_event_seq; seat; message; version } ->
+          Journal_event.Rules_chat_added
+            { after_step_count
+            ; after_engine_event_seq
+            ; seat
+            ; message
+            ; version = Some version
+            }
+        | Rules_session.Persist_event.Bot_paused { seat; paused } ->
+          Journal_event.Rules_bot_paused { seat; paused }
+        | Rules_session.Persist_event.Finished { outcome; version } ->
+          Journal_event.Rules_session_finished { outcome; version = Some version }
+      in
+      record_journal_event t room payload)
+  in
+  on_update, on_bots_changed, on_persist_event
+;;
+
+let sanitize_persisted_session_sparky
+  (t : manager_state)
+  (persisted : Rules_session.Persisted_state.t)
+  : Rules_session.Persisted_state.t
+  =
+  let seats =
+    List.map persisted.seats ~f:(fun s ->
+      let bot =
+        Option.map s.bot ~f:(fun b ->
+          let sparky_config =
+            resolve_restored_sparky_config t b.sparky_config
+            |> Rules_session.Persisted_state.Sparky_config_wire.of_config
+          in
+          { b with sparky_config })
+      in
+      { s with bot })
+  in
+  { persisted with seats }
+;;
+
+let restore_rules_session_in_room
+  (t : manager_state)
+  ~(room : room)
+  ~(persisted : Rules_session.Persisted_state.t)
+  : (unit, string) Deferred.Result.t
+  =
+  let session_ref = ref None in
+  let on_update, on_bots_changed, on_persist_event =
+    make_rules_session_callbacks t room session_ref
+  in
+  let sanitized = sanitize_persisted_session_sparky t persisted in
+  match%map
+    Rules_session.restore
+      ~room_code:room.room_code
+      ~bot_think_delay:t.bot_think_delay
+      ~start_bots_auto_paused:true
+      ~persisted:sanitized
+      ~on_update
+      ~on_bots_changed
+      ~on_persist_event
+      ()
+  with
+  | Error _ as err -> err
+  | Ok session ->
+    session_ref := Some session;
+    room.rules_session <- Some session;
+    Ok ()
 ;;
 
 let start_rules_session_in_room (t : manager_state) ~(room : room) ~seed ~ack_for_conn
@@ -199,67 +303,66 @@ let start_rules_session_in_room (t : manager_state) ~(room : room) ~seed ~ack_fo
                 (s + 1)
                 (player_name_of s)))
       | None ->
-        let seats =
-          List.map occupied_seats ~f:(fun seat ->
-            let deck = Option.value_exn room.rules_lobby_decks.(seat) in
-            let name = player_name_of seat in
-            let bot =
-              Option.map room.rules_lobby_bots.(seat) ~f:(fun lb ->
-                { Rules_session.Bot_spec.persona = lb.persona
-                ; engine = lb.engine
-                ; sparky_config = lb.sparky_config
-                })
-            in
-            { Rules_session.Seat_setup.seat; name; deck; bot })
-        in
-        let initial_version = History.version room.history + room.version_offset + 1 in
-        let%map res =
-          Rules_session.create
-            ~room_code:room.room_code
-            ~seed
-            ~initial_version
-            ~bot_think_delay:t.bot_think_delay
-            ~extra_defs:t.cr_dsl_overlay
-            ~seats
-            ~on_update:(fun ~new_logs ->
-              if not room.closed
-              then (
-                let ack_by_conn =
-                  Hashtbl.fold
-                    room.pending_rules_acks
-                    ~init:Int.Map.empty
-                    ~f:(fun ~key ~data acc -> Map.set acc ~key ~data)
-                in
-                Hashtbl.clear room.pending_rules_acks;
-                broadcast_room
-                  ~ack_by_conn
-                  room
-                  ~new_logs
-                  ~new_events:[]
-                  ~ack_for_conn:None;
-                broadcast_rules_state t room))
-            ~on_bots_changed:(fun () ->
-              if not room.closed
-              then (
-                broadcast_bots t room;
-                broadcast_rules_state t room))
-            ()
-        in
-        (match res with
-         | Error _ as err -> err
-         | Ok session ->
+        (match%bind ensure_archive_ready_for_write t room with
+         | Error _ ->
+           return
+             (Error
+                "Room storage could not archive prior failed session files; cannot start \
+                 a new game until disk storage is writable.")
+         | Ok () ->
            if not (is_active_room t room)
-           then (
-             Rules_session.close session;
-             Error "Room has been closed")
+           then return (Error "Room has been closed")
            else (
-             room.rules_session <- Some session;
-             Hashtbl.iter room.clients ~f:(fun c -> c.has_sent_initial_view <- false);
-             broadcast_room room ~new_logs:[] ~new_events:[] ~ack_for_conn;
-             broadcast_rules_state t room;
-             broadcast_bots t room;
-             Rules_session.schedule_advance session;
-             Ok ()))))
+             let seats =
+               List.map occupied_seats ~f:(fun seat ->
+                 let deck = Option.value_exn room.rules_lobby_decks.(seat) in
+                 let name = player_name_of seat in
+                 let bot =
+                   Option.map room.rules_lobby_bots.(seat) ~f:(fun lb ->
+                     { Rules_session.Bot_spec.persona = lb.persona
+                     ; engine = lb.engine
+                     ; sparky_config = lb.sparky_config
+                     })
+                 in
+                 { Rules_session.Seat_setup.seat; name; deck; bot })
+             in
+             let initial_version = History.version room.history + room.version_offset + 1 in
+             let session_ref = ref None in
+             let on_update, on_bots_changed, on_persist_event =
+               make_rules_session_callbacks t room session_ref
+             in
+             let%map res =
+               Rules_session.create
+                 ~room_code:room.room_code
+                 ~seed
+                 ~initial_version
+                 ~bot_think_delay:t.bot_think_delay
+                 ~extra_defs:t.cr_dsl_overlay
+                 ~seats
+                 ~on_update
+                 ~on_bots_changed
+                 ~on_persist_event
+                 ()
+             in
+             (match res with
+              | Error _ as err -> err
+              | Ok session ->
+                if not (is_active_room t room)
+                then (
+                  Rules_session.close session;
+                  Error "Room has been closed")
+                else (
+                  session_ref := Some session;
+                  room.recovery_notice <- None;
+                  room.restored_from_legacy <- false;
+                  room.rules_session <- Some session;
+                  persist_room_snapshot t room;
+                  Hashtbl.iter room.clients ~f:(fun c -> c.has_sent_initial_view <- false);
+                  broadcast_room room ~new_logs:[] ~new_events:[] ~ack_for_conn;
+                  broadcast_rules_state t room;
+                  broadcast_bots t room;
+                  Rules_session.schedule_advance session;
+                  Ok ()))))))
 ;;
 
 let prioritized_rules_presets (t : manager_state) : Bot_decks.Preset.t list =
@@ -301,6 +404,7 @@ let handle_init_rules_mode (t : manager_state) ~joined ~conn_id ~writer ~seq ~mo
          room.max_seats <- Int.clamp_exn room.max_seats ~min:2 ~max:4;
          room.rules_mode <- Protocol.Rules_mode.Rules_enforced
        | Protocol.Rules_mode.Manual -> room.rules_mode <- Protocol.Rules_mode.Manual);
+      if room.persisted_initialized then persist_room_snapshot t room;
       broadcast_room room ~new_logs:[] ~new_events:[] ~ack_for_conn:(Some (conn_id, seq));
       broadcast_rules_state t room;
       broadcast_bots t room;
@@ -342,108 +446,385 @@ let handle_set_rules_mode (t : manager_state) ~joined ~conn_id ~writer ~seq ~mod
     then (
       send_err "Cannot change rules mode while starting a game";
       return ())
+    else if Protocol.Rules_mode.equal room.rules_mode mode
+            && Option.is_none room.rules_session
+    then (
+      (* Redundant mode switch is an idempotent no-op so it never bypasses legacy
+         recovery or strips Manual bot tokens. *)
+      ignore
+        (send_view_to_client room client ~new_logs:[] ~new_events:[] ~ack_seq:(Some seq));
+      ignore (send_rules_state_to_client t room client);
+      ignore (send_msg_bounded writer (bots_msg t room));
+      return ())
     else (
-      let can_switch =
-        match room.rules_session with
-        | None -> Ok ()
-        | Some sess ->
-          (match Rules_session.phase sess with
-           | Protocol.Rules_game_phase.Active ->
-             Error "Cannot change rules mode while a rules game is active"
-           | Lobby | Finished _ ->
-             close_active_rules_session room;
-             Ok ())
-      in
-      match can_switch with
-      | Error msg ->
-        send_err msg;
+      match%bind ensure_archive_ready_for_write t room with
+      | Error _ ->
+        send_err
+          "Room storage could not archive prior failed session files; cannot switch mode \
+           until disk storage is writable.";
         return ()
       | Ok () ->
-        (match mode with
-         | Protocol.Rules_mode.Rules_enforced ->
-           let active_human_count = Hash_set.length room.human_seats in
-           let has_human_above_4 =
-             Hash_set.exists room.human_seats ~f:(fun s -> s >= 4)
-           in
-           if active_human_count > 4 || has_human_above_4
-           then (
-             send_err "Rules-Enforced Commander supports at most 4 seats";
-             return ())
-           else (
-             let min_needed =
-               Hash_set.fold room.human_seats ~init:2 ~f:(fun acc s ->
-                 Int.max acc (s + 1))
-             in
-             room.max_seats
-             <- Int.clamp_exn (Int.max room.max_seats min_needed) ~min:2 ~max:4;
-             let manual_bot_seats = Hashtbl.keys room.bots in
-             let manual_bots = Hashtbl.data room.bots in
-             Hashtbl.clear room.bots;
-             List.iter manual_bots ~f:Bot_seat.stop;
-             List.iter manual_bot_seats ~f:(fun s ->
-               if s >= 0 && s < 4
-               then (
-                 room.rules_lobby_bots.(s) <- None;
-                 room.rules_lobby_decks.(s) <- None;
-                 room.rules_lobby_deck_errors.(s) <- None);
-               if s >= 0 && s < Array.length room.last_imported_decks
-               then room.last_imported_decks.(s) <- None;
-               room.seat_tokens
-               <- List.filter room.seat_tokens ~f:(fun (ts, _) -> not (Int.equal ts s)));
-             for s = 0 to 3 do
-               if Hash_set.mem room.human_seats s
-                  && Option.is_none room.rules_lobby_decks.(s)
-                  && s < Array.length room.last_imported_decks
-               then (
-                 match room.last_imported_decks.(s) with
-                 | None -> ()
-                 | Some (commanders, mainboard) ->
-                   let deck_name =
-                     match commanders with
-                     | (first : Card_ref.t) :: _ -> first.name
-                     | [] -> "Custom Deck"
-                   in
-                   (match
-                      Rules_deck.of_card_refs ~name:deck_name ~commanders ~mainboard ()
-                    with
-                    | Ok prepared ->
-                      room.rules_lobby_decks.(s) <- Some prepared;
-                      room.rules_lobby_deck_errors.(s) <- None
-                    | Error err ->
-                      room.rules_lobby_decks.(s) <- None;
-                      room.rules_lobby_deck_errors.(s) <- Some err))
-             done;
-             room.rules_mode <- Protocol.Rules_mode.Rules_enforced;
-             broadcast_room
+        if not (is_active_room t room)
+        then (
+          send_err "Room has been closed";
+          return ())
+        else if not (can_manage_bots room client)
+        then (
+          send_err "Spectators cannot change rules mode while human players are seated";
+          return ())
+        else if room.rules_starting
+        then (
+          send_err "Cannot change rules mode while starting a game";
+          return ())
+        else if Protocol.Rules_mode.equal room.rules_mode mode
+                && Option.is_none room.rules_session
+        then (
+          ignore
+            (send_view_to_client
                room
+               client
                ~new_logs:[]
                ~new_events:[]
-               ~ack_for_conn:(Some (conn_id, seq));
-             broadcast_rules_state t room;
-             broadcast_bots t room;
-             return ())
-         | Protocol.Rules_mode.Manual ->
-           for i = 0 to 3 do
-             let was_bot = Option.is_some room.rules_lobby_bots.(i) in
-             let is_human = Hash_set.mem room.human_seats i in
-             room.rules_lobby_bots.(i) <- None;
-             if was_bot || not is_human
+               ~ack_seq:(Some seq));
+          ignore (send_rules_state_to_client t room client);
+          ignore (send_msg_bounded writer (bots_msg t room));
+          return ())
+        else (
+          let can_switch =
+            match room.rules_session with
+            | None -> Ok ()
+            | Some sess ->
+              (match Rules_session.phase sess with
+               | Protocol.Rules_game_phase.Active ->
+                 Error "Cannot change rules mode while a rules game is active"
+               | Lobby | Finished _ ->
+                 close_active_rules_session room;
+                 Ok ())
+          in
+          match can_switch with
+          | Error msg ->
+            send_err msg;
+            return ()
+          | Ok () ->
+            (match mode with
+             | Protocol.Rules_mode.Rules_enforced ->
+               if room.restored_from_legacy && Option.is_some (effective_recovery_notice room)
+               then (
+                 send_err
+                   "This room was reloaded from a legacy snapshot with disconnected seats. \
+                    Use 'Return to Rules Lobby' in the recovery banner to clear disconnected \
+                    seats first.";
+                 return ())
+               else (
+                 let active_human_count = Hash_set.length room.human_seats in
+                 let has_human_above_4 =
+                   Hash_set.exists room.human_seats ~f:(fun s -> s >= 4)
+                 in
+                 if active_human_count > 4 || has_human_above_4
+                 then (
+                   send_err "Rules-Enforced Commander supports at most 4 seats";
+                   return ())
+                 else (
+                   let min_needed =
+                     Hash_set.fold room.human_seats ~init:2 ~f:(fun acc s ->
+                       Int.max acc (s + 1))
+                   in
+                   room.max_seats
+                   <- Int.clamp_exn (Int.max room.max_seats min_needed) ~min:2 ~max:4;
+                   let manual_bot_seats = Hashtbl.keys room.bots in
+                   let manual_bots = Hashtbl.data room.bots in
+                   Hashtbl.clear room.bots;
+                   Hashtbl.clear room.manual_bot_configs;
+                   List.iter manual_bots ~f:Bot_seat.stop;
+                   List.iter manual_bot_seats ~f:(fun s ->
+                     if s >= 0 && s < 4
+                     then (
+                       room.rules_lobby_bots.(s) <- None;
+                       room.rules_lobby_decks.(s) <- None;
+                       room.rules_lobby_deck_errors.(s) <- None);
+                     if s >= 0 && s < Array.length room.last_imported_decks
+                     then room.last_imported_decks.(s) <- None;
+                     room.seat_tokens
+                     <- List.filter room.seat_tokens ~f:(fun (ts, _) -> not (Int.equal ts s)));
+                   for s = 0 to 3 do
+                     if Hash_set.mem room.human_seats s
+                        && Option.is_none room.rules_lobby_decks.(s)
+                        && s < Array.length room.last_imported_decks
+                     then (
+                       match room.last_imported_decks.(s) with
+                       | None -> ()
+                       | Some (commanders, mainboard) ->
+                         let deck_name =
+                           match commanders with
+                           | (first : Card_ref.t) :: _ -> first.name
+                           | [] -> "Custom Deck"
+                         in
+                         (match
+                            Rules_deck.of_card_refs ~name:deck_name ~commanders ~mainboard ()
+                          with
+                          | Ok prepared ->
+                            room.rules_lobby_decks.(s) <- Some prepared;
+                            room.rules_lobby_deck_errors.(s) <- None
+                          | Error err ->
+                            room.rules_lobby_decks.(s) <- None;
+                            room.rules_lobby_deck_errors.(s) <- Some err))
+                   done;
+                   room.rules_mode <- Protocol.Rules_mode.Rules_enforced;
+                   room.recovery_notice <- None;
+                   room.restored_from_legacy <- false;
+                   persist_room_snapshot t room;
+                   broadcast_room
+                     room
+                     ~new_logs:[]
+                     ~new_events:[]
+                     ~ack_for_conn:(Some (conn_id, seq));
+                   broadcast_rules_state t room;
+                   broadcast_bots t room;
+                   return ()))
+             | Protocol.Rules_mode.Manual ->
+               for i = 0 to 3 do
+                 let was_bot = Option.is_some room.rules_lobby_bots.(i) in
+                 let is_human = Hash_set.mem room.human_seats i in
+                 room.rules_lobby_bots.(i) <- None;
+                 if was_bot || not is_human
+                 then (
+                   room.rules_lobby_decks.(i) <- None;
+                   room.rules_lobby_deck_errors.(i) <- None;
+                   room.last_imported_decks.(i) <- None;
+                   room.seat_tokens
+                   <- List.filter room.seat_tokens ~f:(fun (s, _) -> not (Int.equal s i)))
+               done;
+               room.rules_mode <- Protocol.Rules_mode.Manual;
+               room.recovery_notice <- None;
+               room.restored_from_legacy <- false;
+               persist_room_snapshot t room;
+               broadcast_room
+                 room
+                 ~new_logs:[]
+                 ~new_events:[]
+                 ~ack_for_conn:(Some (conn_id, seq));
+               broadcast_rules_state t room;
+               broadcast_bots t room;
+               return ())))
+;;
+
+let recover_seat_deck_from_history (room : room) (seat : Seat.t)
+  : (Card_ref.t list * Card_ref.t list) option
+  =
+  let state = History.state room.history in
+  let owned_cards =
+    List.filter state.objects ~f:(fun o ->
+      Int.equal o.owner seat && not o.card.is_token)
+  in
+  let commanders, mainboard =
+    List.partition_map owned_cards ~f:(fun o ->
+      if o.is_commander then First o.card else Second o.card)
+  in
+  if List.is_empty commanders then None else Some (commanders, mainboard)
+;;
+
+let rebuild_clean_lobby_history
+  (t : manager_state)
+  (room : room)
+  ~(seats_to_keep : Int.Hash_set.t)
+  =
+  let prev_state = History.state room.history in
+  let kept_names = Int.Table.create () in
+  Hash_set.iter seats_to_keep ~f:(fun s ->
+    let name =
+      State.find_player prev_state s
+      |> Option.value_map ~default:(sprintf "Player %d" (s + 1)) ~f:(fun p -> p.name)
+    in
+    Hashtbl.set kept_names ~key:s ~data:name);
+  room.version_offset
+  <- Int.max
+       room.version_offset
+       (History.version room.history + room.version_offset + 1);
+  let clean_history =
+    ref (History.create (State.create_empty ~seed:(t.seed_generator ())))
+  in
+  let max_kept_seat = Hash_set.fold seats_to_keep ~init:(-1) ~f:Int.max in
+  for s = 0 to max_kept_seat do
+    let name =
+      match Hashtbl.find kept_names s with
+      | Some kept -> kept
+      | None -> sprintf "Seat %d" (s + 1)
+    in
+    match History.add_player !clean_history ~name with
+    | Ok (next_h, _) -> clean_history := next_h
+    | Error _ -> ()
+  done;
+  for s = 0 to 3 do
+    if Hash_set.mem seats_to_keep s
+    then (
+      let deck_cards_opt =
+        match room.last_imported_decks.(s) with
+        | Some _ as hit -> hit
+        | None -> Option.map room.rules_lobby_decks.(s) ~f:preview_cards_of_prepared
+      in
+      Option.iter deck_cards_opt ~f:(fun (commanders, mainboard) ->
+        let load_cmd =
+          Command.Load_deck { commanders; mainboard; shuffle_and_draw_opening = false }
+        in
+        match History.apply_with_events !clean_history ~actor:s load_cmd with
+        | Ok (next_h, _logs, _events) -> clean_history := next_h
+        | Error _ -> ()))
+  done;
+  room.history <- !clean_history;
+  Hashtbl.iter room.clients ~f:(fun c -> c.has_sent_initial_view <- false)
+;;
+
+let handle_reset_to_rules_lobby (t : manager_state) ~joined ~conn_id ~writer ~seq =
+  match joined with
+  | None ->
+    ignore
+      (send_msg_bounded
+         writer
+         (Protocol.Server_msg.Error
+            { seq = Some seq; message = "Must send Hello before resetting to Rules Lobby" }));
+    return ()
+  | Some (room, client) ->
+    let send_err msg =
+      ignore
+        (send_msg_bounded
+           writer
+           (Protocol.Server_msg.Error { seq = Some seq; message = msg }))
+    in
+    let validate_preconditions () =
+      if not (is_active_room t room)
+      then Error "Room has been closed"
+      else if not (can_manage_bots room client)
+      then Error "Spectators cannot reset the room while human players are seated"
+      else if room.rules_starting || room.compiling_cards
+      then Error "Cannot reset room while game startup or card compilation is in progress"
+      else (
+        match effective_recovery_notice room with
+        | None -> Error "Reset to Rules Lobby is only available when recovery is needed"
+        | Some notice when not notice.can_reset_to_rules_lobby ->
+          Error "This room does not require a Rules Lobby seat reset"
+        | Some notice ->
+          let has_active_session =
+            match room.rules_session with
+            | Some sess ->
+              Protocol.Rules_game_phase.equal
+                (Rules_session.phase sess)
+                Protocol.Rules_game_phase.Active
+            | None -> false
+          in
+          if has_active_session
+          then Error "Cannot reset to Rules Lobby while a rules game is active"
+          else Ok notice)
+    in
+    (match validate_preconditions () with
+     | Error msg ->
+       send_err msg;
+       return ()
+     | Ok _ ->
+       (* Perform any async archival retry BEFORE computing [seats_to_keep], then
+          re-validate and compute seat ownership synchronously with zero async yields
+          so a reconnecting player can never have their seat revoked mid-reset. *)
+       let%bind archive_res = ensure_archive_ready_for_write t room in
+       (match archive_res with
+        | Error _ ->
+          send_err
+            "Could not archive prior room recovery files before resetting; original \
+             files were preserved.";
+          return ()
+        | Ok () ->
+          (match validate_preconditions () with
+           | Error msg ->
+             send_err msg;
+             return ()
+           | Ok notice ->
+             let seats_to_keep = Int.Hash_set.create () in
+             if room.restored_from_legacy
              then (
-               room.rules_lobby_decks.(i) <- None;
-               room.rules_lobby_deck_errors.(i) <- None;
-               room.last_imported_decks.(i) <- None;
+               (* Legacy v1 room: human vs bot origins were never persisted, so keep only
+                  currently connected human seats and vacate disconnected zombie seats. *)
+               Hashtbl.iter room.clients ~f:(fun c ->
+                 match c.viewer with
+                 | Viewer.Seat s -> Hash_set.add seats_to_keep s
+                 | Viewer.Spectator -> ());
+               Hashtbl.iter room.local_seats ~f:(fun lc ->
+                 if (not lc.is_bot) && not !(lc.detached)
+                 then Hash_set.add seats_to_keep lc.seat))
+             else (
+               (* v2 room with known human seats (e.g. Manual_bots_unavailable): preserve
+                  all known human seats and their tokens, evicting only failed/disconnected
+                  bots. *)
+               let failed_set = Int.Set.of_list notice.disconnected_seats in
+               Hash_set.iter room.human_seats ~f:(fun s ->
+                 if not (Set.mem failed_set s) then Hash_set.add seats_to_keep s));
+             let has_kept_above_4 =
+               Hash_set.exists seats_to_keep ~f:(fun s -> s < 0 || s >= 4)
+             in
+             if Hash_set.length seats_to_keep > 4 || has_kept_above_4
+             then (
+               send_err "Rules-Enforced Commander supports human seats 1-4 only";
+               return ())
+             else (
+               close_active_rules_session room;
+               let manual_bots = Hashtbl.data room.bots in
+               Hashtbl.clear room.bots;
+               Hashtbl.clear room.manual_bot_configs;
+               List.iter manual_bots ~f:Bot_seat.stop;
+               Hash_set.clear room.human_seats;
+               Hash_set.iter seats_to_keep ~f:(Hash_set.add room.human_seats);
+               for s = 0 to 3 do
+                 room.rules_lobby_bots.(s) <- None;
+                 if not (Hash_set.mem seats_to_keep s)
+                 then (
+                   room.rules_lobby_decks.(s) <- None;
+                   room.rules_lobby_deck_errors.(s) <- None;
+                   room.last_imported_decks.(s) <- None)
+                 else if Option.is_none room.rules_lobby_decks.(s)
+                 then (
+                   let deck_cards_opt =
+                     match room.last_imported_decks.(s) with
+                     | Some _ as hit -> hit
+                     | None -> recover_seat_deck_from_history room s
+                   in
+                   Option.iter deck_cards_opt ~f:(fun (commanders, mainboard) ->
+                     room.last_imported_decks.(s) <- Some (commanders, mainboard);
+                     let deck_name =
+                       match commanders with
+                       | (first : Card_ref.t) :: _ -> first.name
+                       | [] -> "Custom Deck"
+                     in
+                     match
+                       Rules_deck.of_card_refs ~name:deck_name ~commanders ~mainboard ()
+                     with
+                     | Ok prepared ->
+                       room.rules_lobby_decks.(s) <- Some prepared;
+                       room.rules_lobby_deck_errors.(s) <- None
+                     | Error err ->
+                       room.rules_lobby_decks.(s) <- None;
+                       room.rules_lobby_deck_errors.(s) <- Some err))
+               done;
+               for s = 4 to Array.length room.last_imported_decks - 1 do
+                 room.last_imported_decks.(s) <- None
+               done;
+               rebuild_clean_lobby_history t room ~seats_to_keep;
                room.seat_tokens
-               <- List.filter room.seat_tokens ~f:(fun (s, _) -> not (Int.equal s i)))
-           done;
-           room.rules_mode <- Protocol.Rules_mode.Manual;
-           broadcast_room
-             room
-             ~new_logs:[]
-             ~new_events:[]
-             ~ack_for_conn:(Some (conn_id, seq));
-           broadcast_rules_state t room;
-           broadcast_bots t room;
-           return ()))
+               <- List.filter room.seat_tokens ~f:(fun (s, _) ->
+                    Hash_set.mem seats_to_keep s);
+               let min_needed =
+                 Hash_set.fold seats_to_keep ~init:2 ~f:(fun acc s -> Int.max acc (s + 1))
+               in
+               room.max_seats
+               <- Int.clamp_exn (Int.max room.max_seats min_needed) ~min:2 ~max:4;
+               room.rules_mode <- Protocol.Rules_mode.Rules_enforced;
+               room.restored_from_legacy <- false;
+               room.recovery_notice <- None;
+               persist_room_snapshot t room;
+               broadcast_room
+                 room
+                 ~new_logs:[]
+                 ~new_events:[]
+                 ~ack_for_conn:(Some (conn_id, seq));
+               broadcast_rules_state t room;
+               broadcast_bots t room;
+               return ()))))
 ;;
 
 let handle_fill_bots_and_start_rules
@@ -677,6 +1058,7 @@ let handle_fill_bots_and_start_rules
                     | Error msg ->
                       if had_finished_session && is_active_room t room
                       then (
+                        persist_room_snapshot t room;
                         broadcast_room room ~new_logs:[] ~new_events:[] ~ack_for_conn:None;
                         broadcast_bots t room;
                         broadcast_rules_state t room);
@@ -695,6 +1077,7 @@ let handle_fill_bots_and_start_rules
                        | Error msg ->
                          if is_active_room t room
                          then (
+                           if had_finished_session then persist_room_snapshot t room;
                            broadcast_room
                              room
                              ~new_logs:[]
@@ -772,6 +1155,7 @@ let handle_start_rules_game (t : manager_state) ~joined ~conn_id ~writer ~seq ~s
             | Error msg ->
               if had_finished_session && is_active_room t room
               then (
+                persist_room_snapshot t room;
                 broadcast_room room ~new_logs:[] ~new_events:[] ~ack_for_conn:None;
                 broadcast_bots t room;
                 broadcast_rules_state t room);

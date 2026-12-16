@@ -2801,6 +2801,32 @@ button.btn-hold:hover:not(:disabled) {
   flex-shrink: 0;
 }
 
+.recovery-banner {
+  background: var(--sig-vermilion-soft);
+  border-bottom: 1px solid var(--sig-vermilion-border);
+  color: var(--ink-main);
+  padding: 7px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.recovery-banner-text {
+  flex: 1 1 320px;
+  line-height: 1.35;
+}
+
+.recovery-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .mode-banner {
   background: var(--sig-brass-soft);
   border-bottom: 1px solid var(--sig-brass-border);

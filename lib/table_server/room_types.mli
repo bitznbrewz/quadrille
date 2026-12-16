@@ -33,12 +33,42 @@ module Local_seat : sig
   val detach : t -> unit
 end
 
+module Persisted_rules_lobby_bot : sig
+  type t =
+    { seat : Seat.t
+    ; persona : Protocol.Bot_persona.t
+    ; engine : Protocol.Bot_engine.t
+    ; name : string
+    ; deck : Rules_session.Persisted_state.Deck_wire.t
+    ; sparky_config : Rules_session.Persisted_state.Sparky_config_wire.t
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
+module Persisted_manual_bot : sig
+  type t =
+    { seat : Seat.t
+    ; name : string
+    ; persona : Protocol.Bot_persona.t
+    ; engine : Protocol.Bot_engine.t
+    ; deck_name : string
+    ; deck_primer : string
+    ; commanders : Card_ref.t list
+    ; mainboard : Card_ref.t list
+    ; sparky_config : Rules_session.Persisted_state.Sparky_config_wire.t
+    ; paused : bool
+    ; turn_bookkeeping : Bot_seat.Turn_bookkeeping.t
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
 module Journal_event : sig
   type payload =
     | Player_added of
         { seat : Seat.t
         ; name : string
         ; token : string
+        ; is_bot : bool
         }
     | Player_renamed of
         { seat : Seat.t
@@ -49,6 +79,25 @@ module Journal_event : sig
         ; command : Command.t
         }
     | Max_seats_changed of { max_seats : int }
+    | Rules_steps_appended of
+        { steps : Quadrille_pod.Replay_journal.Recorded_step.t list
+        ; version : int option
+        }
+    | Rules_chat_added of
+        { after_step_count : int
+        ; after_engine_event_seq : int option
+        ; seat : Seat.t
+        ; message : string
+        ; version : int option
+        }
+    | Rules_bot_paused of
+        { seat : Seat.t
+        ; paused : bool
+        }
+    | Rules_session_finished of
+        { outcome : Quadrille_protocol.Event.Game_outcome.t
+        ; version : int option
+        }
   [@@deriving sexp, compare, equal, yojson]
 
   type t =
@@ -69,6 +118,14 @@ module Room_snapshot : sig
     ; version : int
     ; next_log_id : int
     ; last_event_seq : int
+    ; rules_mode : Protocol.Rules_mode.t
+    ; human_seats : Seat.t list option
+    ; rules_lobby_decks : (Seat.t * Rules_session.Persisted_state.Deck_wire.t) list
+    ; rules_lobby_bots : Persisted_rules_lobby_bot.t list
+    ; manual_bots : Persisted_manual_bot.t list
+    ; last_imported_decks : (Seat.t * (Card_ref.t list * Card_ref.t list)) list
+    ; rules_session : Rules_session.Persisted_state.t option
+    ; version_offset : int
     }
   [@@deriving sexp, compare, equal, yojson]
 end
@@ -112,6 +169,7 @@ type room =
   ; clients : client_conn Int.Table.t
   ; local_seats : local_conn Int.Table.t
   ; bots : Bot_seat.t Int.Table.t
+  ; manual_bot_configs : Persisted_manual_bot.t Int.Table.t
   ; human_seats : Int.Hash_set.t
   ; save_sequencer : unit Throttle.Sequencer.t
   ; mutable persisted_initialized : bool
@@ -129,6 +187,10 @@ type room =
   ; mutable compiling_cards : bool
   ; mutable version_offset : int
   ; pending_rules_acks : int Int.Table.t
+  ; mutable restored_from_disk : bool
+  ; mutable restored_from_legacy : bool
+  ; mutable recovery_notice : Protocol.Room_recovery_notice.t option
+  ; mutable pending_archive_before_compaction : bool
   }
 
 type manager_state =

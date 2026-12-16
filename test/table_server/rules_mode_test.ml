@@ -56,6 +56,7 @@ type test_client =
   ; mutable errors : (int option * string) list
   ; mutable import_results : (int * int) list
   ; mutable welcome : (Viewer.t * string option) option
+  ; mutable welcome_max_seats : int option
   }
 
 let connect_client (mgr : Room.Manager.t) : test_client =
@@ -95,6 +96,7 @@ let connect_client (mgr : Room.Manager.t) : test_client =
   ; errors = []
   ; import_results = []
   ; welcome = None
+  ; welcome_max_seats = None
   }
 ;;
 
@@ -106,7 +108,9 @@ let ack_reached (c : test_client) (seq : int) =
 
 let apply_server_msg (c : test_client) (msg : Protocol.Server_msg.t) =
   match msg with
-  | Protocol.Server_msg.Welcome { viewer; token; _ } -> c.welcome <- Some (viewer, token)
+  | Protocol.Server_msg.Welcome { viewer; token; max_seats; _ } ->
+    c.welcome <- Some (viewer, token);
+    c.welcome_max_seats <- Some max_seats
   | Protocol.Server_msg.View
       { ack_seq; catalog_reset; card_catalog; log_reset; view; log; _ } ->
     if catalog_reset then Hashtbl.clear c.catalog;
@@ -1673,7 +1677,6 @@ let%expect_test "Start_rules_game with 2 of 4 seats (no bot fill), Set_max_seats
           Room.Manager.close_all_bots mgr2;
           Room.Manager.flush_all mgr2)
         (fun () ->
-          let viewer_max = ref (-1) in
           let c = connect_client mgr2 in
           c.send
             (Protocol.Client_msg.Hello
@@ -1686,14 +1689,9 @@ let%expect_test "Start_rules_game with 2 of 4 seats (no bot fill), Set_max_seats
           let%bind () =
             wait_until ~label:"reload_welcome" c ~f:(fun c -> Option.is_some c.welcome)
           in
-          (* Verify persisted max_seats via Bot_status or Welcome by checking a fresh decode *)
-          let%bind () = Clock_ns.after (Time_ns.Span.of_ms 20.) in
-          let snap_path = Filename.concat (Filename.concat data_dir "rooms") "guard-room.events.jsonl" in
-          let%bind evs_text = Reader.file_contents snap_path in
-          if String.is_substring evs_text ~substring:"Max_seats_changed"
-          then viewer_max := 3;
+          let persisted = Option.value c.welcome_max_seats ~default:(-1) in
           c.close ();
-          return !viewer_max)
+          return persisted)
     in
     printf
       "shrink_blocked=%b spec_blocked=%b active_blocked=%b direct_2p_players=%d persisted_max=%d\n"

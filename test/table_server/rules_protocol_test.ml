@@ -72,6 +72,7 @@ let%expect_test "Rules protocol JSON round-trips and TypeScript wire format comp
         [ { seat = 0; mulligans_taken = 0; kept = false }
         ; { seat = 1; mulligans_taken = 1; kept = true }
         ]
+    ; recovery_notice = None
     }
   in
   let server_msg = Protocol.Server_msg.Rules_state state_view in
@@ -235,7 +236,7 @@ let%expect_test "Rules protocol JSON round-trips and TypeScript wire format comp
          (Declare_attackers { assignments = [ { attacker = 21; defender = 9 } ] })));
   [%expect
     {|
-    Rules_state keys: mode, phase, seats_readiness, can_start, start_blocker, awaiting_seat, pending_prompt, playable_card_ids, my_standing_yield, my_hold_priority, players_meta, combat, auto_passes_compressed, mulligan_status
+    Rules_state keys: mode, phase, seats_readiness, can_start, start_blocker, awaiting_seat, pending_prompt, playable_card_ids, my_standing_yield, my_hold_priority, players_meta, combat, auto_passes_compressed, mulligan_status, recovery_notice
     OK: (Hello(room pod1)(name Alice)(token())(max_seats())(as_spectator()))
     OK: (Set_rules_mode(seq 1)(mode Rules_enforced))
     OK: (Start_rules_game(seq 2)(seed()))

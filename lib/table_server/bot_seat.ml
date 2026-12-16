@@ -1,5 +1,6 @@
 open! Core
 open Async
+open Ppx_yojson_conv_lib.Yojson_conv.Primitives
 open Quadrille_table
 module P_action = Quadrille_protocol.Action
 module P_ids = Quadrille_protocol.Ids
@@ -278,6 +279,24 @@ module Transport = struct
   ;;
 end
 
+module Turn_bookkeeping = struct
+  type t =
+    { last_turn_key : (int * Seat.t) option [@yojson.default None]
+    ; land_played_this_turn : bool [@yojson.default false]
+    ; attacked_this_turn : bool [@yojson.default false]
+    ; summoning_sick_ids : int list [@yojson.default []]
+    }
+  [@@deriving sexp, compare, equal, yojson]
+
+  let empty =
+    { last_turn_key = None
+    ; land_played_this_turn = false
+    ; attacked_this_turn = false
+    ; summoning_sick_ids = []
+    }
+  ;;
+end
+
 type t =
   { seat : Seat.t
   ; name : string
@@ -292,10 +311,12 @@ type t =
   ; wakeup : unit Ivar.t ref
   ; on_status_change : seat:Seat.t -> status:string -> paused:bool -> unit
   ; on_stop : seat:Seat.t -> unit
+  ; turn_bookkeeping_fn : unit -> Turn_bookkeeping.t
   }
 
 let seat t = t.seat
 let is_stopped t = t.stopped
+let turn_bookkeeping t = t.turn_bookkeeping_fn ()
 
 let info t : Protocol.Bot_seat_info.t =
   { seat = t.seat
@@ -400,6 +421,8 @@ let spawn_with_transport
       ~mainboard
       ~(sparky_config : Sparky_config.t)
       ?(think_delay = Time_ns.Span.of_ms 450.0)
+      ?(load_deck_on_spawn = true)
+      ?(initial_turn_bookkeeping = Turn_bookkeeping.empty)
       ~(transport : Transport.t)
       ~on_status_change
       ?(on_stop = fun ~seat:_ -> ())
@@ -421,9 +444,12 @@ let spawn_with_transport
   let send_macros (macros : Bot_macros.Macro.t list) =
     List.concat_map macros ~f:(Bot_macros.to_commands ~seat:my_seat) |> send_commands
   in
-  (* Load the bot's deck immediately through the typed local transport *)
-  send_commands
-    [ Command.Load_deck { commanders; mainboard; shuffle_and_draw_opening = true } ];
+  (* Load the bot's deck immediately through the typed local transport unless we are
+     re-attaching to a restored seat whose deck & board are already persisted. *)
+  if load_deck_on_spawn
+  then
+    send_commands
+      [ Command.Load_deck { commanders; mainboard; shuffle_and_draw_opening = true } ];
   let pod_persona = Protocol.Bot_persona.to_pod_persona persona in
   let heuristic_agent = Quadrille_pod.Heuristic_agent.create ~name ~persona:pod_persona () in
   let telemetry = Quadrille_pod.Openai_agent.Telemetry.create () in
@@ -464,6 +490,15 @@ let spawn_with_transport
     | Protocol.Bot_engine.Heuristic -> "Ready (Heuristic)"
     | Protocol.Bot_engine.Sparky_llm -> "Ready (Sparky)"
   in
+  let last_turn_key : (int * Seat.t) option ref =
+    ref initial_turn_bookkeeping.last_turn_key
+  in
+  let land_played_this_turn = ref initial_turn_bookkeeping.land_played_this_turn in
+  let attacked_this_turn = ref initial_turn_bookkeeping.attacked_this_turn in
+  let known_bf_ids = ref Int.Set.empty in
+  let summoning_sick_ids =
+    ref (Int.Set.of_list initial_turn_bookkeeping.summoning_sick_ids)
+  in
   let t =
     { seat = my_seat
     ; name
@@ -478,6 +513,13 @@ let spawn_with_transport
     ; wakeup = ref (Ivar.create ())
     ; on_status_change
     ; on_stop
+    ; turn_bookkeeping_fn =
+        (fun () ->
+          { Turn_bookkeeping.last_turn_key = !last_turn_key
+          ; land_played_this_turn = !land_played_this_turn
+          ; attacked_this_turn = !attacked_this_turn
+          ; summoning_sick_ids = Set.to_list !summoning_sick_ids
+          })
     }
   in
   let game_id = P_ids.Game_id.of_int (Int.abs (String.hash room_code)) in
@@ -605,16 +647,12 @@ let spawn_with_transport
   let deed_seq = ref 0 in
   let last_acted_version = ref (-1) in
   let last_fallback_pass_version = ref (-1) in
-  let last_turn_key : (int * Seat.t) option ref = ref None in
-  let land_played_this_turn = ref false in
-  let attacked_this_turn = ref false in
-  let known_bf_ids = ref Int.Set.empty in
-  let summoning_sick_ids = ref Int.Set.empty in
   let seat_mapping_ref : Bot_bridge.Seat_mapping.t option ref = ref None in
   let social_ledger = ref (P_talk.Social_ledger.empty ~self:my_proto_seat) in
   let last_reconciled_log_id = ref 0 in
   let last_replied_event_ver = ref 0 in
   let last_replied_log_id = ref 0 in
+  let seeded_restore_watermarks = ref load_deck_on_spawn in
   let talked_turn_key : (int * Seat.t) option ref = ref None in
   let talked_combat_key : (int * Seat.t) option ref = ref None in
   let talked_stack_ids = ref Int.Set.empty in
@@ -679,8 +717,58 @@ let spawn_with_transport
         actor_loop ()
       | Some (version, view) ->
         let rolling_log = Queue.to_list recent_log in
-        (* Update local battlefield / turn / summoning sickness tracking from View.t *)
         let turn_key = view.turn_number, view.active_player in
+        let my_player_opt = List.find view.players ~f:(fun p -> p.seat = my_seat) in
+        if not !seeded_restore_watermarks
+        then (
+          seeded_restore_watermarks := true;
+          let current_bf_ids =
+            match my_player_opt with
+            | Some me -> List.map me.battlefield ~f:(fun o -> o.id) |> Int.Set.of_list
+            | None -> Int.Set.empty
+          in
+          known_bf_ids := current_bf_ids;
+          let restored_same_turn =
+            match initial_turn_bookkeeping.last_turn_key with
+            | Some prev -> Tuple2.equal ~eq1:Int.equal ~eq2:Int.equal prev turn_key
+            | None -> false
+          in
+          if restored_same_turn
+          then (
+            last_turn_key := Some turn_key;
+            land_played_this_turn := initial_turn_bookkeeping.land_played_this_turn;
+            attacked_this_turn := initial_turn_bookkeeping.attacked_this_turn;
+            summoning_sick_ids
+            := Set.inter
+                 current_bf_ids
+                 (Int.Set.of_list initial_turn_bookkeeping.summoning_sick_ids))
+          else (
+            last_turn_key := Some turn_key;
+            land_played_this_turn := false;
+            summoning_sick_ids := Int.Set.empty;
+            attacked_this_turn
+            := Int.equal view.active_player my_seat
+               &&
+               match view.step with
+               | Step.Declare_blockers
+               | Step.Combat_damage
+               | Step.End_of_combat
+               | Step.Second_main
+               | Step.End_step
+               | Step.Cleanup -> true
+               | Step.Untap
+               | Step.Upkeep
+               | Step.Draw
+               | Step.First_main
+               | Step.Beginning_of_combat
+               | Step.Declare_attackers -> false);
+          let max_hist_id =
+            List.fold rolling_log ~init:0 ~f:(fun acc e -> Int.max acc e.id)
+          in
+          last_reconciled_log_id := max_hist_id;
+          last_replied_log_id := max_hist_id;
+          last_replied_event_ver := version);
+        (* Update local battlefield / turn / summoning sickness tracking from View.t *)
         (match !last_turn_key with
          | Some prev when Tuple2.equal ~eq1:Int.equal ~eq2:Int.equal prev turn_key -> ()
          | _ ->
@@ -688,7 +776,6 @@ let spawn_with_transport
            land_played_this_turn := false;
            attacked_this_turn := false;
            summoning_sick_ids := Int.Set.empty);
-        let my_player_opt = List.find view.players ~f:(fun p -> p.seat = my_seat) in
         (match my_player_opt with
          | Some me ->
            let current_bf_ids =
@@ -1271,6 +1358,7 @@ let spawn
       ~mainboard
       ~sparky_config
       ?think_delay
+      ?load_deck_on_spawn
       ~attach_connection
       ~on_status_change
       ?on_stop
@@ -1292,6 +1380,7 @@ let spawn
         ~mainboard
         ~sparky_config
         ?think_delay
+        ?load_deck_on_spawn
         ~transport
         ~on_status_change
         ?on_stop

@@ -162,6 +162,8 @@ module Recorder = struct
     push t (Recorded_step.Set_hold_priority { seat; hold_priority; at_prompt })
   ;;
 
+  let steps t = List.rev t.steps_rev
+
   let finalize ?expected_outcome ?extra_defs ~events t : journal =
     let trace = engine_event_trace events in
     let final_event_digest =
@@ -256,6 +258,222 @@ let find_first_trace_divergence
   loop 0 expected actual
 ;;
 
+let apply_recorded_step
+  (engine : Cr_engine.t)
+  ~(in_talk_window : bool ref)
+  ~idx
+  (step : Recorded_step.t)
+  : (unit, string) Result.t
+  =
+  try
+    match step with
+    | Advance_talk { trigger } ->
+      in_talk_window := false;
+      (match Cr_engine.advance engine with
+       | Needs_talk { trigger = eng_trigger; _ } ->
+         if Table_talk.Trigger.equal eng_trigger trigger
+         then (
+           in_talk_window := true;
+           Ok ())
+         else
+           Error
+             (sprintf
+                "Step %d (Advance_talk): trigger mismatch (expected %s, engine produced \
+                 %s)"
+                idx
+                (Sexp.to_string (Table_talk.Trigger.sexp_of_t trigger))
+                (Sexp.to_string (Table_talk.Trigger.sexp_of_t eng_trigger)))
+       | Needs_decision { seat; _ } ->
+         Error
+           (sprintf
+              "Step %d (Advance_talk): expected Needs_talk, engine returned \
+               Needs_decision for %s"
+              idx
+              (Seat.to_string seat))
+       | Finished outcome ->
+         Error
+           (sprintf
+              "Step %d (Advance_talk): expected Needs_talk, engine returned Finished (%s)"
+              idx
+              (Sexp.to_string (Event.Game_outcome.sexp_of_t outcome))))
+    | Talk_step { seat; trigger; submission; intent = _ } ->
+      let open_res =
+        if !in_talk_window
+        then Ok ()
+        else (
+          match Cr_engine.advance engine with
+          | Needs_talk { trigger = eng_trigger; _ } ->
+            let trigger_ok =
+              match trigger with
+              | Table_talk.Trigger.Deal_reply _ -> true
+              | _ -> Table_talk.Trigger.equal eng_trigger trigger
+            in
+            if trigger_ok
+            then (
+              in_talk_window := true;
+              Ok ())
+            else
+              Error
+                (sprintf
+                   "Step %d (Talk_step for %s): trigger mismatch (expected %s, engine \
+                    produced %s)"
+                   idx
+                   (Seat.to_string seat)
+                   (Sexp.to_string (Table_talk.Trigger.sexp_of_t trigger))
+                   (Sexp.to_string (Table_talk.Trigger.sexp_of_t eng_trigger)))
+          | Needs_decision { seat = exp_seat; _ } ->
+            Error
+              (sprintf
+                 "Step %d (Talk_step for %s): expected Needs_talk, engine returned \
+                  Needs_decision for %s"
+                 idx
+                 (Seat.to_string seat)
+                 (Seat.to_string exp_seat))
+          | Finished outcome ->
+            Error
+              (sprintf
+                 "Step %d (Talk_step for %s): expected Needs_talk, engine returned \
+                  Finished (%s)"
+                 idx
+                 (Seat.to_string seat)
+                 (Sexp.to_string (Event.Game_outcome.sexp_of_t outcome))))
+      in
+      (match open_res with
+       | Error _ as err -> err
+       | Ok () ->
+         Cr_engine.record_speech engine seat trigger submission;
+         Ok ())
+    | Action_step { seat; action; expected_ok } ->
+      in_talk_window := false;
+      (match Cr_engine.advance engine with
+       | Needs_decision { seat = exp_seat; _ } ->
+         if expected_ok && not (Seat.equal seat exp_seat)
+         then
+           Error
+             (sprintf
+                "Step %d (Action_step): expected decision for %s, journal has %s"
+                idx
+                (Seat.to_string exp_seat)
+                (Seat.to_string seat))
+         else (
+           let res = Cr_engine.apply_action engine seat action in
+           let actual_ok = Result.is_ok res in
+           if Bool.equal actual_ok expected_ok
+           then Ok ()
+           else
+             Error
+               (sprintf
+                  "Step %d (Action_step for %s): expected_ok=%b, actual=%s (action=%s)"
+                  idx
+                  (Seat.to_string seat)
+                  expected_ok
+                  (match res with
+                   | Ok () -> "Ok"
+                   | Error e -> sprintf "Error(%s)" e)
+                  (Sexp.to_string (Action.sexp_of_t action))))
+       | Needs_talk { trigger; _ } ->
+         Error
+           (sprintf
+              "Step %d (Action_step for %s): unexpected Needs_talk (%s)"
+              idx
+              (Seat.to_string seat)
+              (Sexp.to_string (Table_talk.Trigger.sexp_of_t trigger)))
+       | Finished outcome ->
+         Error
+           (sprintf
+              "Step %d (Action_step for %s): unexpected Finished (%s)"
+              idx
+              (Seat.to_string seat)
+              (Sexp.to_string (Event.Game_outcome.sexp_of_t outcome))))
+    | Set_standing_yield { seat; standing_yield; at_prompt } ->
+      let prep =
+        if at_prompt && Option.is_none (Cr_engine.Inspect.pending_prompt engine)
+        then (
+          in_talk_window := false;
+          match Cr_engine.advance engine with
+          | Needs_decision _ -> Ok ()
+          | Needs_talk { trigger; _ } ->
+            Error
+              (sprintf
+                 "Step %d (Set_standing_yield for %s): unexpected Needs_talk (%s)"
+                 idx
+                 (Seat.to_string seat)
+                 (Sexp.to_string (Table_talk.Trigger.sexp_of_t trigger)))
+          | Finished outcome ->
+            Error
+              (sprintf
+                 "Step %d (Set_standing_yield for %s): unexpected Finished (%s)"
+                 idx
+                 (Seat.to_string seat)
+                 (Sexp.to_string (Event.Game_outcome.sexp_of_t outcome))))
+        else Ok ()
+      in
+      (match prep with
+       | Error _ as err -> err
+       | Ok () ->
+         Cr_engine.Inspect.set_standing_yield engine seat standing_yield;
+         Ok ())
+    | Set_hold_priority { seat; hold_priority; at_prompt } ->
+      let prep =
+        if at_prompt && Option.is_none (Cr_engine.Inspect.pending_prompt engine)
+        then (
+          in_talk_window := false;
+          match Cr_engine.advance engine with
+          | Needs_decision _ -> Ok ()
+          | Needs_talk { trigger; _ } ->
+            Error
+              (sprintf
+                 "Step %d (Set_hold_priority for %s): unexpected Needs_talk (%s)"
+                 idx
+                 (Seat.to_string seat)
+                 (Sexp.to_string (Table_talk.Trigger.sexp_of_t trigger)))
+          | Finished outcome ->
+            Error
+              (sprintf
+                 "Step %d (Set_hold_priority for %s): unexpected Finished (%s)"
+                 idx
+                 (Seat.to_string seat)
+                 (Sexp.to_string (Event.Game_outcome.sexp_of_t outcome))))
+        else Ok ()
+      in
+      (match prep with
+       | Error _ as err -> err
+       | Ok () ->
+         Cr_engine.Inspect.set_hold_priority engine seat hold_priority;
+         Ok ())
+    | Reveal_card { card_id; viewer; at_prompt } ->
+      let prep =
+        if at_prompt && Option.is_none (Cr_engine.Inspect.pending_prompt engine)
+        then (
+          in_talk_window := false;
+          match Cr_engine.advance engine with
+          | Needs_decision _ -> Ok ()
+          | Needs_talk { trigger; _ } ->
+            Error
+              (sprintf
+                 "Step %d (Reveal_card for %s): unexpected Needs_talk (%s)"
+                 idx
+                 (Seat.to_string viewer)
+                 (Sexp.to_string (Table_talk.Trigger.sexp_of_t trigger)))
+          | Finished outcome ->
+            Error
+              (sprintf
+                 "Step %d (Reveal_card for %s): unexpected Finished (%s)"
+                 idx
+                 (Seat.to_string viewer)
+                 (Sexp.to_string (Event.Game_outcome.sexp_of_t outcome))))
+        else Ok ()
+      in
+      (match prep with
+       | Error _ as err -> err
+       | Ok () ->
+         Cr_engine.reveal_card_to_seat engine ~card_id ~viewer;
+         Ok ())
+  with
+  | exn ->
+    Error (sprintf "Step %d raised exception during replay: %s" idx (Exn.to_string exn))
+;;
+
 let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) Result.t =
   let extra_defs =
     List.fold journal.extra_defs ~init:String.Map.empty ~f:(fun acc (k, def) ->
@@ -279,222 +497,7 @@ let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) 
     let rec run_steps idx = function
       | [] -> Ok ()
       | step :: rest ->
-        let step_result =
-          try
-            match (step : Recorded_step.t) with
-            | Advance_talk { trigger } ->
-              in_talk_window := false;
-              (match Cr_engine.advance engine with
-               | Needs_talk { trigger = eng_trigger; _ } ->
-                 if Table_talk.Trigger.equal eng_trigger trigger
-                 then (
-                   in_talk_window := true;
-                   Ok ())
-                 else
-                   Error
-                     (sprintf
-                        "Step %d (Advance_talk): trigger mismatch (expected %s, engine \
-                         produced %s)"
-                        idx
-                        (Sexp.to_string (Table_talk.Trigger.sexp_of_t trigger))
-                        (Sexp.to_string (Table_talk.Trigger.sexp_of_t eng_trigger)))
-               | Needs_decision { seat; _ } ->
-                 Error
-                   (sprintf
-                      "Step %d (Advance_talk): expected Needs_talk, engine returned \
-                       Needs_decision for %s"
-                      idx
-                      (Seat.to_string seat))
-               | Finished outcome ->
-                 Error
-                   (sprintf
-                      "Step %d (Advance_talk): expected Needs_talk, engine returned \
-                       Finished (%s)"
-                      idx
-                      (Sexp.to_string (Event.Game_outcome.sexp_of_t outcome))))
-            | Talk_step { seat; trigger; submission; intent = _ } ->
-              let open_res =
-                if !in_talk_window
-                then Ok ()
-                else (
-                  match Cr_engine.advance engine with
-                  | Needs_talk { trigger = eng_trigger; _ } ->
-                    let trigger_ok =
-                      match trigger with
-                      | Table_talk.Trigger.Deal_reply _ -> true
-                      | _ -> Table_talk.Trigger.equal eng_trigger trigger
-                    in
-                    if trigger_ok
-                    then (
-                      in_talk_window := true;
-                      Ok ())
-                    else
-                      Error
-                        (sprintf
-                           "Step %d (Talk_step for %s): trigger mismatch (expected %s, \
-                            engine produced %s)"
-                           idx
-                           (Seat.to_string seat)
-                           (Sexp.to_string (Table_talk.Trigger.sexp_of_t trigger))
-                           (Sexp.to_string (Table_talk.Trigger.sexp_of_t eng_trigger)))
-                  | Needs_decision { seat = exp_seat; _ } ->
-                    Error
-                      (sprintf
-                         "Step %d (Talk_step for %s): expected Needs_talk, engine \
-                          returned Needs_decision for %s"
-                         idx
-                         (Seat.to_string seat)
-                         (Seat.to_string exp_seat))
-                  | Finished outcome ->
-                    Error
-                      (sprintf
-                         "Step %d (Talk_step for %s): expected Needs_talk, engine \
-                          returned Finished (%s)"
-                         idx
-                         (Seat.to_string seat)
-                         (Sexp.to_string (Event.Game_outcome.sexp_of_t outcome))))
-              in
-              (match open_res with
-               | Error _ as err -> err
-               | Ok () ->
-                 Cr_engine.record_speech engine seat trigger submission;
-                 Ok ())
-            | Action_step { seat; action; expected_ok } ->
-              in_talk_window := false;
-              (match Cr_engine.advance engine with
-               | Needs_decision { seat = exp_seat; _ } ->
-                 if expected_ok && not (Seat.equal seat exp_seat)
-                 then
-                   Error
-                     (sprintf
-                        "Step %d (Action_step): expected decision for %s, journal has %s"
-                        idx
-                        (Seat.to_string exp_seat)
-                        (Seat.to_string seat))
-                 else (
-                   let res = Cr_engine.apply_action engine seat action in
-                   let actual_ok = Result.is_ok res in
-                   if Bool.equal actual_ok expected_ok
-                   then Ok ()
-                   else
-                     Error
-                       (sprintf
-                          "Step %d (Action_step for %s): expected_ok=%b, actual=%s \
-                           (action=%s)"
-                          idx
-                          (Seat.to_string seat)
-                          expected_ok
-                          (match res with
-                           | Ok () -> "Ok"
-                           | Error e -> sprintf "Error(%s)" e)
-                          (Sexp.to_string (Action.sexp_of_t action))))
-               | Needs_talk { trigger; _ } ->
-                 Error
-                   (sprintf
-                      "Step %d (Action_step for %s): unexpected Needs_talk (%s)"
-                      idx
-                      (Seat.to_string seat)
-                      (Sexp.to_string (Table_talk.Trigger.sexp_of_t trigger)))
-               | Finished outcome ->
-                 Error
-                   (sprintf
-                      "Step %d (Action_step for %s): unexpected Finished (%s)"
-                      idx
-                      (Seat.to_string seat)
-                      (Sexp.to_string (Event.Game_outcome.sexp_of_t outcome))))
-            | Set_standing_yield { seat; standing_yield; at_prompt } ->
-              let prep =
-                if at_prompt && Option.is_none (Cr_engine.Inspect.pending_prompt engine)
-                then (
-                  in_talk_window := false;
-                  match Cr_engine.advance engine with
-                  | Needs_decision _ -> Ok ()
-                  | Needs_talk { trigger; _ } ->
-                    Error
-                      (sprintf
-                         "Step %d (Set_standing_yield for %s): unexpected Needs_talk (%s)"
-                         idx
-                         (Seat.to_string seat)
-                         (Sexp.to_string (Table_talk.Trigger.sexp_of_t trigger)))
-                  | Finished outcome ->
-                    Error
-                      (sprintf
-                         "Step %d (Set_standing_yield for %s): unexpected Finished (%s)"
-                         idx
-                         (Seat.to_string seat)
-                         (Sexp.to_string (Event.Game_outcome.sexp_of_t outcome))))
-                else Ok ()
-              in
-              (match prep with
-               | Error _ as err -> err
-               | Ok () ->
-                 Cr_engine.Inspect.set_standing_yield engine seat standing_yield;
-                 Ok ())
-            | Set_hold_priority { seat; hold_priority; at_prompt } ->
-              let prep =
-                if at_prompt && Option.is_none (Cr_engine.Inspect.pending_prompt engine)
-                then (
-                  in_talk_window := false;
-                  match Cr_engine.advance engine with
-                  | Needs_decision _ -> Ok ()
-                  | Needs_talk { trigger; _ } ->
-                    Error
-                      (sprintf
-                         "Step %d (Set_hold_priority for %s): unexpected Needs_talk (%s)"
-                         idx
-                         (Seat.to_string seat)
-                         (Sexp.to_string (Table_talk.Trigger.sexp_of_t trigger)))
-                  | Finished outcome ->
-                    Error
-                      (sprintf
-                         "Step %d (Set_hold_priority for %s): unexpected Finished (%s)"
-                         idx
-                         (Seat.to_string seat)
-                         (Sexp.to_string (Event.Game_outcome.sexp_of_t outcome))))
-                else Ok ()
-              in
-              (match prep with
-               | Error _ as err -> err
-               | Ok () ->
-                 Cr_engine.Inspect.set_hold_priority engine seat hold_priority;
-                 Ok ())
-            | Reveal_card { card_id; viewer; at_prompt } ->
-              let prep =
-                if at_prompt && Option.is_none (Cr_engine.Inspect.pending_prompt engine)
-                then (
-                  in_talk_window := false;
-                  match Cr_engine.advance engine with
-                  | Needs_decision _ -> Ok ()
-                  | Needs_talk { trigger; _ } ->
-                    Error
-                      (sprintf
-                         "Step %d (Reveal_card for %s): unexpected Needs_talk (%s)"
-                         idx
-                         (Seat.to_string viewer)
-                         (Sexp.to_string (Table_talk.Trigger.sexp_of_t trigger)))
-                  | Finished outcome ->
-                    Error
-                      (sprintf
-                         "Step %d (Reveal_card for %s): unexpected Finished (%s)"
-                         idx
-                         (Seat.to_string viewer)
-                         (Sexp.to_string (Event.Game_outcome.sexp_of_t outcome))))
-                else Ok ()
-              in
-              (match prep with
-               | Error _ as err -> err
-               | Ok () ->
-                 Cr_engine.reveal_card_to_seat engine ~card_id ~viewer;
-                 Ok ())
-          with
-          | exn ->
-            Error
-              (sprintf
-                 "Step %d raised exception during replay: %s"
-                 idx
-                 (Exn.to_string exn))
-        in
-        (match step_result with
+        (match apply_recorded_step engine ~in_talk_window ~idx step with
          | Error _ as err -> err
          | Ok () -> run_steps (idx + 1) rest)
     in

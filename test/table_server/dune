@@ -4,6 +4,7 @@
   bot_seat_test
   card_compiler_test
   refine_api_test
+  restart_rejoin_test
   rules_mode_test
   rules_protocol_test
   table_server_test)

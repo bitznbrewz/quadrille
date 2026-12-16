@@ -388,6 +388,7 @@ export const App: React.FC = () => {
   const prevActivePlayerRef = useRef<Seat | null>(null);
 
   const [dismissedAlertsKey, setDismissedAlertsKey] = useState<string>('');
+  const [dismissedRecoveryKey, setDismissedRecoveryKey] = useState<string>('');
   const [toast, setToast] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -521,6 +522,34 @@ export const App: React.FC = () => {
     [sendMsg],
   );
 
+  const sendResetToRulesLobby = useCallback(() => {
+    const seq = seqRef.current++;
+    sendMsg(['Reset_to_rules_lobby', { seq }]);
+  }, [sendMsg]);
+
+  const startNewRoom = useCallback(() => {
+    stopNetwork();
+    tableStore.resetSession();
+    botSeatsCountRef.current = 0;
+    pendingAddBotRef.current = null;
+    pendingDesiredRulesModeRef.current = null;
+    setRulesState(null);
+    setPendingCardChoices(null);
+    setAddingBot(false);
+    setHasHumanPlayers(false);
+    setBotSeats([]);
+    setMyDeckBracket(null);
+    setImportStatus({ loading: false });
+    setDismissedRecoveryKey('');
+    resetCompileState();
+    setJoinedRoom(null);
+    setConnected(false);
+    setRoomInput(randomRoomCode());
+    const url = new URL(window.location.href);
+    url.searchParams.delete('room');
+    window.history.replaceState({}, '', url.toString());
+  }, [stopNetwork, resetCompileState]);
+
   const sendLoadPresetDeck = useCallback(
     (preset_id: string) => {
       resetCompileState();
@@ -644,6 +673,7 @@ export const App: React.FC = () => {
       setBotSeats([]);
       setMyDeckBracket(null);
       setImportStatus({ loading: false });
+      setDismissedRecoveryKey('');
       resetCompileState();
       setJoinedRoom(cleanRoom);
 
@@ -1948,6 +1978,16 @@ export const App: React.FC = () => {
           .join(' ')
       : undefined;
 
+  const canSwitchToRulesEnforced =
+    !ui.stressMode &&
+    !isRulesEnforced &&
+    canManageBots &&
+    (!rulesState || rulesState.phase[0] === 'Lobby') &&
+    !(
+      rulesState?.recovery_notice?.kind[0] === 'Legacy_disconnected_seats' &&
+      rulesState.recovery_notice.can_reset_to_rules_lobby
+    );
+
   return (
     <div className={`table-shell ff-${formFactor}`}>
       {showDesktopTopbar && (
@@ -1967,7 +2007,7 @@ export const App: React.FC = () => {
               CR RULES
             </span>
           ) : (
-            canManageBots && (!rulesState || rulesState.phase[0] === 'Lobby') && (
+            canSwitchToRulesEnforced && (
               <button
                 type="button"
                 className="mode-switch-btn"
@@ -2133,6 +2173,54 @@ export const App: React.FC = () => {
           onExit={exitStressMode}
         />
       )}
+
+      {(() => {
+        const notice = !ui.stressMode ? rulesState?.recovery_notice ?? null : null;
+        if (!notice) return null;
+        const recoveryKey = `${notice.kind[0]}:${[...(notice.disconnected_seats ?? [])].sort((a, b) => a - b).join(',')}`;
+        if (recoveryKey === dismissedRecoveryKey) return null;
+        const canResetHere =
+          canManageBots && notice.can_reset_to_rules_lobby && (mySeat === null || mySeat < 4);
+        return (
+          <div className="recovery-banner" role="alert">
+            <div className="recovery-banner-text">
+              <strong>
+                {notice.kind[0] === 'Rules_replay_failed'
+                  ? 'Rules Session Reset:'
+                  : notice.kind[0] === 'Manual_bots_unavailable'
+                    ? 'Bot Seats Offline:'
+                    : 'Disconnected Seats After Restart:'}
+              </strong>{' '}
+              {notice.message}
+            </div>
+            <div className="recovery-banner-actions">
+              {canResetHere && (
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={sendResetToRulesLobby}
+                  title="Clear disconnected seats, keep connected players, and return to Rules-Enforced Lobby"
+                >
+                  Return to Rules Lobby
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={startNewRoom}
+                title="Leave this room and open a fresh room in the lobby"
+              >
+                Start New Room
+              </button>
+              <button
+                type="button"
+                onClick={() => setDismissedRecoveryKey(recoveryKey)}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        );
+      })()}
 
       {view && view.alerts.length > 0 && view.alerts.join('|') !== dismissedAlertsKey && (
         <div className="alert-banner">
@@ -3269,7 +3357,7 @@ export const App: React.FC = () => {
                   + Add Bot ({emptySeatCount} open)
                 </button>
               )}
-              {!ui.stressMode && !isRulesEnforced && canManageBots && (!rulesState || rulesState.phase[0] === 'Lobby') && (
+              {canSwitchToRulesEnforced && (
                 <button
                   type="button"
                   className="mode-switch-btn"

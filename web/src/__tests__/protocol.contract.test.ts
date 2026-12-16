@@ -63,11 +63,18 @@ function uniqueTags(items: ReadonlyArray<readonly [string, ...unknown[]]>): Set<
 describe('OCaml-generated wire fixture coverage', () => {
   it('covers every ServerMsg, ClientMsg, Command, WireTableEvent, RulesPrompt, and RulesAction constructor', () => {
     assert.equal(uniqueTags(OCAML_SERVER_MSG_FIXTURES).size, 10);
-    assert.equal(uniqueTags(OCAML_CLIENT_MSG_FIXTURES).size, 17);
+    assert.equal(uniqueTags(OCAML_CLIENT_MSG_FIXTURES).size, 18);
     assert.equal(uniqueTags(OCAML_COMMAND_FIXTURES).size, 59);
     assert.equal(uniqueTags(OCAML_TABLE_EVENT_FIXTURES).size, 13);
     assert.equal(uniqueTags(OCAML_RULES_PROMPT_FIXTURES).size, 5);
     assert.equal(uniqueTags(OCAML_RULES_ACTION_FIXTURES).size, 5);
+
+    const recoveryKinds = new Set(
+      OCAML_SERVER_MSG_FIXTURES.flatMap((m) =>
+        m[0] === 'Rules_state' && m[1].recovery_notice ? [m[1].recovery_notice.kind[0]] : [],
+      ),
+    );
+    assert.equal(recoveryKinds.size, 3, 'expected all 3 RoomRecoveryKind variants in fixtures');
 
     const openingPrompts = OCAML_RULES_PROMPT_FIXTURES.filter((p) => p[0] === 'Opening_hand');
     assert.ok(openingPrompts.length >= 2, 'expected both Decide and Bottom Opening_hand fixtures');
@@ -581,11 +588,12 @@ describe('Bidirectional TS -> OCaml ClientMsg decoding', () => {
         'Compile_missing_cards',
         { seq: nextSeq(), compile_catalog: true, compile_rules: false, target_seat: 0 },
       ],
+      ['Reset_to_rules_lobby', { seq: nextSeq() }],
       ['Ping', { ts: 1700000000 }],
     ];
 
     messages.push(...extraClientMsgs);
-    assert.equal(uniqueTags(messages).size, 17, 'expected all 17 ClientMsg variants');
+    assert.equal(uniqueTags(messages).size, 18, 'expected all 18 ClientMsg variants');
 
     const ndjson = messages.map((m) => JSON.stringify(m)).join('\n') + '\n';
 

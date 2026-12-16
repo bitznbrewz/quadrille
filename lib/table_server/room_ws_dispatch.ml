@@ -61,7 +61,15 @@ let resolve_bot_deck (t : manager_state) (deck : Protocol.Bot_deck_source.t) =
        Ok (deck_name, commander_name, primer, commanders, mainboard))
 ;;
 
-let handle_command ~(callbacks : Callbacks.t) ~joined ~conn_id ~writer ~seq ~command =
+let handle_command
+  (t : manager_state)
+  ~(callbacks : Callbacks.t)
+  ~joined
+  ~conn_id
+  ~writer
+  ~seq
+  ~command
+  =
   match joined with
   | None ->
     ignore
@@ -105,21 +113,56 @@ let handle_command ~(callbacks : Callbacks.t) ~joined ~conn_id ~writer ~seq ~com
                      })));
           return ()
         | None ->
-          (match
-             callbacks.apply_room_command_core
-               ~room
-               ~actor
-               ~ack_for_conn:(Some (conn_id, seq))
-               command
-           with
-           | Ok () -> ()
-           | Error err ->
+          let%bind archive_res = ensure_archive_ready_for_write t room in
+          (match archive_res with
+           | Error _ ->
              ignore
                (send_msg_bounded
                   writer
                   (Protocol.Server_msg.Error
-                     { seq = Some seq; message = Error.to_string_hum err })));
-          return ()))
+                     { seq = Some seq
+                     ; message =
+                         "Room storage could not archive prior failed recovery files; \
+                          cannot apply commands until disk storage is writable."
+                     }));
+             return ()
+           | Ok () ->
+             if not (is_active_room t room)
+             then (
+               ignore
+                 (send_msg_bounded
+                    writer
+                    (Protocol.Server_msg.Error
+                       { seq = Some seq; message = "Room has been closed" }));
+               return ())
+             else if Option.is_some room.rules_session
+             then (
+               ignore
+                 (send_msg_bounded
+                    writer
+                    (Protocol.Server_msg.Error
+                       { seq = Some seq
+                       ; message =
+                           "Rules-Enforced mode is active: use legal rules actions \
+                            instead of manual moves."
+                       }));
+               return ())
+             else (
+               (match
+                  callbacks.apply_room_command_core
+                    ~room
+                    ~actor
+                    ~ack_for_conn:(Some (conn_id, seq))
+                    command
+                with
+                | Ok () -> ()
+                | Error err ->
+                  ignore
+                    (send_msg_bounded
+                       writer
+                       (Protocol.Server_msg.Error
+                          { seq = Some seq; message = Error.to_string_hum err })));
+               return ()))))
 ;;
 
 let handle_import_deck
@@ -224,6 +267,7 @@ let handle_import_deck
                   | Error err ->
                     room.rules_lobby_decks.(actor) <- None;
                     room.rules_lobby_deck_errors.(actor) <- Some err);
+                 persist_room_snapshot t room;
                  broadcast_rules_state t room)
                else if Option.is_none room.rules_session && actor >= 0 && actor < 4
                then (
@@ -425,29 +469,37 @@ let handle_add_bot
                   (Protocol.Bot_persona.to_label persona)
             in
             let%bind local_seat_res =
-              Throttle.enqueue t.room_op_sequencer (fun () ->
-                if not (is_active_room t room)
-                then return (Or_error.error_string "Room has been closed")
-                else if (not
-                           (Protocol.Rules_mode.equal
-                              room.rules_mode
-                              Protocol.Rules_mode.Manual))
-                        || Option.is_some room.rules_session
-                then
-                  return
-                    (Or_error.error_string
-                       "Room switched to Rules-Enforced mode while adding bot")
-                else if not (can_manage_bots room client)
-                then
-                  return
-                    (Or_error.error_string
-                       "Spectators cannot add bots while human players are seated")
-                else
-                  return
-                    (callbacks.attach_local_seat_in_room
-                       ~room
-                       ~name:bot_name
-                       ~is_bot:true))
+              let%bind archive_res = ensure_archive_ready_for_write t room in
+              match archive_res with
+              | Error _ ->
+                return
+                  (Or_error.error_string
+                     "Room storage could not archive prior failed recovery files; cannot \
+                      add bots until disk storage is writable.")
+              | Ok () ->
+                Throttle.enqueue t.room_op_sequencer (fun () ->
+                  if not (is_active_room t room)
+                  then return (Or_error.error_string "Room has been closed")
+                  else if (not
+                             (Protocol.Rules_mode.equal
+                                room.rules_mode
+                                Protocol.Rules_mode.Manual))
+                          || Option.is_some room.rules_session
+                  then
+                    return
+                      (Or_error.error_string
+                         "Room switched to Rules-Enforced mode while adding bot")
+                  else if not (can_manage_bots room client)
+                  then
+                    return
+                      (Or_error.error_string
+                         "Spectators cannot add bots while human players are seated")
+                  else
+                    return
+                      (callbacks.attach_local_seat_in_room
+                         ~room
+                         ~name:bot_name
+                         ~is_bot:true))
             in
             (match local_seat_res with
              | Error err ->
@@ -502,8 +554,27 @@ let handle_add_bot
                else (
                  let bot_seat = Bot_seat.seat bot in
                  Hashtbl.set room.bots ~key:bot_seat ~data:bot;
+                 Hashtbl.set
+                   room.manual_bot_configs
+                   ~key:bot_seat
+                   ~data:
+                     { Persisted_manual_bot.seat = bot_seat
+                     ; name = bot_name
+                     ; persona
+                     ; engine
+                     ; deck_name
+                     ; deck_primer
+                     ; commanders
+                     ; mainboard
+                     ; sparky_config =
+                         Rules_session.Persisted_state.Sparky_config_wire.of_config
+                           sparky_config
+                     ; paused = false
+                     ; turn_bookkeeping = Bot_seat.turn_bookkeeping bot
+                     };
                  if bot_seat >= 0 && bot_seat < Array.length room.last_imported_decks
                  then room.last_imported_decks.(bot_seat) <- Some (commanders, mainboard);
+                 persist_room_snapshot t room;
                  maybe_pause_abandoned_bots room;
                  broadcast_bots t room))))
 ;;
@@ -569,7 +640,18 @@ let handle_control_bot (t : manager_state) ~joined ~writer ~seq ~seat ~action =
              if seat >= 0 && seat < Array.length room.last_imported_decks
              then room.last_imported_decks.(seat) <- None;
              room.seat_tokens
-             <- List.filter room.seat_tokens ~f:(fun (s, _) -> not (Int.equal s seat)));
+             <- List.filter room.seat_tokens ~f:(fun (s, _) -> not (Int.equal s seat));
+             (* Rebuild a clean lobby History for remaining occupied seats so reclaiming
+                the vacated seat never inherits the removed bot's hand, library, or logs. *)
+             let seats_to_keep = Int.Hash_set.create () in
+             for s = 0 to 3 do
+               if Hash_set.mem room.human_seats s
+                  || Option.is_some room.rules_lobby_bots.(s)
+               then Hash_set.add seats_to_keep s
+             done;
+             Room_rules_lobby.rebuild_clean_lobby_history t room ~seats_to_keep;
+             persist_room_snapshot t room;
+             broadcast_room room ~new_logs:[] ~new_events:[] ~ack_for_conn:None);
           broadcast_bots t room;
           broadcast_rules_state t room;
           return ())
@@ -582,18 +664,27 @@ let handle_control_bot (t : manager_state) ~joined ~writer ~seq ~seat ~action =
            (match action with
             | Protocol.Bot_control_action.Pause ->
               Bot_seat.pause bot;
+              Hashtbl.change room.manual_bot_configs seat ~f:(fun opt ->
+                Option.map opt ~f:(fun cfg -> { cfg with paused = true }));
+              persist_room_snapshot t room;
               broadcast_bots t room
             | Protocol.Bot_control_action.Resume ->
               Bot_seat.resume bot;
+              Hashtbl.change room.manual_bot_configs seat ~f:(fun opt ->
+                Option.map opt ~f:(fun cfg -> { cfg with paused = false }));
+              persist_room_snapshot t room;
               broadcast_bots t room
             | Protocol.Bot_control_action.Remove ->
+              (* Remove metadata and bot map entry BEFORE calling [Bot_seat.stop]
+                 because [Bot_seat.stop] synchronously invokes [on_stop], which also
+                 removes [seat] from [room.bots]. *)
+              Hashtbl.remove room.bots seat;
+              Hashtbl.remove room.manual_bot_configs seat;
+              if seat >= 0 && seat < Array.length room.last_imported_decks
+              then room.last_imported_decks.(seat) <- None;
               Bot_seat.stop bot;
-              if Hashtbl.mem room.bots seat
-              then (
-                Hashtbl.remove room.bots seat;
-                if seat >= 0 && seat < Array.length room.last_imported_decks
-                then room.last_imported_decks.(seat) <- None;
-                broadcast_bots t room));
+              persist_room_snapshot t room;
+              broadcast_bots t room);
            return ()))
 ;;
 
@@ -691,6 +782,7 @@ let handle_load_preset_deck
                        cmd
                    with
                    | Ok () ->
+                     persist_room_snapshot t room;
                      broadcast_rules_state t room;
                      let bracket =
                        Some (evaluate_imported_deck_bracket t ~commanders ~mainboard)
@@ -1143,6 +1235,8 @@ let handle_connection (t : manager_state) ~(callbacks : Callbacks.t) ~reader ~wr
       Hashtbl.remove room.clients client.id;
       Hashtbl.remove room.pending_rules_acks client.id;
       joined := None;
+      if room.restored_from_legacy && not (Hashtbl.is_empty room.clients)
+      then broadcast_rules_state t room;
       maybe_pause_abandoned_bots room;
       cleanup_room_if_unused t room
     | None -> ()
@@ -1215,7 +1309,7 @@ let handle_connection (t : manager_state) ~(callbacks : Callbacks.t) ~reader ~wr
                        { seq = None; message = Error.to_string_hum err }))
              | Ok (room, client) -> joined := Some (room, client))
           | Ok (Protocol.Client_msg.Command { seq; command }) ->
-            handle_command ~callbacks ~joined:!joined ~conn_id ~writer ~seq ~command
+            handle_command t ~callbacks ~joined:!joined ~conn_id ~writer ~seq ~command
           | Ok
               (Protocol.Client_msg.Import_deck
                 { seq; decklist_text; shuffle_and_draw_opening }) ->
@@ -1296,5 +1390,7 @@ let handle_connection (t : manager_state) ~(callbacks : Callbacks.t) ~reader ~wr
               ~seq
               ~compile_catalog
               ~compile_rules
-              ~target_seat)))
+              ~target_seat
+          | Ok (Protocol.Client_msg.Reset_to_rules_lobby { seq }) ->
+            handle_reset_to_rules_lobby t ~joined:!joined ~conn_id ~writer ~seq)))
 ;;

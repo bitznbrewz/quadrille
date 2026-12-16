@@ -27,6 +27,10 @@ val compute_seats_readiness
   -> Room_types.room
   -> Protocol.Rules_seat_readiness.t list
 
+val effective_recovery_notice
+  :  Room_types.room
+  -> Protocol.Room_recovery_notice.t option
+
 val project_room_rules_state
   :  Room_types.manager_state
   -> Room_types.room

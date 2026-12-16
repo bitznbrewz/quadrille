@@ -39,6 +39,7 @@ let client_msg_tag : Protocol.Client_msg.t -> string = function
   | Set_rules_hold_priority _ -> "Set_rules_hold_priority"
   | Set_max_seats _ -> "Set_max_seats"
   | Compile_missing_cards _ -> "Compile_missing_cards"
+  | Reset_to_rules_lobby _ -> "Reset_to_rules_lobby"
 ;;
 
 let command_tag : Types.Command.t -> string = function
@@ -1040,6 +1041,7 @@ let sample_rules_state_active : Protocol.Rules_state_view.t =
       [ { seat = 0; mulligans_taken = 0; kept = false }
       ; { seat = 1; mulligans_taken = 1; kept = true }
       ]
+  ; recovery_notice = None
   }
 ;;
 
@@ -1055,6 +1057,13 @@ let sample_rules_state_finished : Protocol.Rules_state_view.t =
   ; my_standing_yield = None
   ; my_hold_priority = false
   ; mulligan_status = []
+  ; recovery_notice =
+      Some
+        { kind = Protocol.Room_recovery_kind.Legacy_disconnected_seats
+        ; message = "Legacy room reloaded without live bot loops."
+        ; disconnected_seats = [ 1; 2; 3 ]
+        ; can_reset_to_rules_lobby = true
+        }
   }
 ;;
 
@@ -1064,6 +1073,13 @@ let sample_rules_state_draw : Protocol.Rules_state_view.t =
   ; phase = Protocol.Rules_game_phase.Finished { winner = None; reason = "Draw" }
   ; combat = { attackers = []; blockers = [] }
   ; auto_passes_compressed = 0
+  ; recovery_notice =
+      Some
+        { kind = Protocol.Room_recovery_kind.Rules_replay_failed
+        ; message = "Rules replay failed after server restart."
+        ; disconnected_seats = []
+        ; can_reset_to_rules_lobby = false
+        }
   }
 ;;
 
@@ -1073,6 +1089,13 @@ let sample_rules_state_lobby : Protocol.Rules_state_view.t =
   ; phase = Protocol.Rules_game_phase.Lobby
   ; combat = { attackers = []; blockers = [] }
   ; auto_passes_compressed = 0
+  ; recovery_notice =
+      Some
+        { kind = Protocol.Room_recovery_kind.Manual_bots_unavailable
+        ; message = "Manual bots could not be respawned."
+        ; disconnected_seats = [ 1 ]
+        ; can_reset_to_rules_lobby = true
+        }
   }
 ;;
 
@@ -1329,6 +1352,7 @@ let client_msg_fixtures : Protocol.Client_msg.t list =
       { seq = 24; compile_catalog = true; compile_rules = true; target_seat = None }
   ; Compile_missing_cards
       { seq = 25; compile_catalog = true; compile_rules = false; target_seat = Some 1 }
+  ; Reset_to_rules_lobby { seq = 26 }
   ]
 ;;
 
@@ -1357,7 +1381,7 @@ let verify_self_consistency () =
     server_msg_fixtures;
   assert_unique_tag_count
     ~label:"Client_msg"
-    ~expected:17
+    ~expected:18
     ~tag_of:client_msg_tag
     client_msg_fixtures;
   assert_unique_tag_count

@@ -433,6 +433,24 @@ module Rules_combat_state = struct
   [@@deriving sexp, compare, equal, yojson]
 end
 
+module Room_recovery_kind = struct
+  type t =
+    | Legacy_disconnected_seats
+    | Rules_replay_failed
+    | Manual_bots_unavailable
+  [@@deriving sexp, compare, equal, enumerate, yojson]
+end
+
+module Room_recovery_notice = struct
+  type t =
+    { kind : Room_recovery_kind.t
+    ; message : string
+    ; disconnected_seats : Seat.t list [@yojson.default []]
+    ; can_reset_to_rules_lobby : bool [@yojson.default false]
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
 module Rules_state_view = struct
   type t =
     { mode : Rules_mode.t
@@ -449,6 +467,7 @@ module Rules_state_view = struct
     ; combat : Rules_combat_state.t
     ; auto_passes_compressed : int
     ; mulligan_status : Mulligan_seat_status.t list [@yojson.default []]
+    ; recovery_notice : Room_recovery_notice.t option [@yojson.default None]
     }
   [@@deriving sexp, compare, equal, yojson]
 end
@@ -528,6 +547,7 @@ module Client_msg = struct
         ; compile_rules : bool
         ; target_seat : Seat.t option [@yojson.default None]
         }
+    | Reset_to_rules_lobby of { seq : int }
   [@@deriving sexp, compare, equal, yojson]
 end
 

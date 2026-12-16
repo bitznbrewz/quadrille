@@ -23,6 +23,105 @@ module Seat_setup : sig
     }
 end
 
+module Persist_event : sig
+  type t =
+    | Steps of
+        { steps : Quadrille_pod.Replay_journal.Recorded_step.t list
+        ; version : int
+        }
+    | Chat of
+        { after_step_count : int
+        ; after_engine_event_seq : int option
+        ; seat : Seat.t
+        ; message : string
+        ; version : int
+        }
+    | Bot_paused of
+        { seat : Seat.t
+        ; paused : bool
+        }
+    | Finished of
+        { outcome : Quadrille_protocol.Event.Game_outcome.t
+        ; version : int
+        }
+end
+
+module Persisted_state : sig
+  module Sparky_config_wire : sig
+    type t =
+      { host : string
+      ; port : int
+      ; model : string
+      ; http_timeout_ms : float
+      ; cooldown_ms : float
+      }
+    [@@deriving sexp, compare, equal, yojson]
+
+    val of_config : Bot_seat.Sparky_config.t -> t
+    val to_config : t -> Bot_seat.Sparky_config.t
+  end
+
+  module Deck_wire : sig
+    type t =
+      { deck : Quadrille_rules.Deck.t
+      ; card_art : (string * Card_ref.t) list
+      ; commander_name : string
+      ; deck_name : string
+      }
+    [@@deriving sexp, compare, equal, yojson]
+
+    val of_prepared : Rules_deck.prepared_deck -> t
+    val to_prepared : t -> Rules_deck.prepared_deck
+  end
+
+  module Bot_wire : sig
+    type t =
+      { persona : Protocol.Bot_persona.t
+      ; engine : Protocol.Bot_engine.t
+      ; sparky_config : Sparky_config_wire.t
+      ; paused : bool
+      }
+    [@@deriving sexp, compare, equal, yojson]
+  end
+
+  module Seat_wire : sig
+    type t =
+      { seat : Seat.t
+      ; name : string
+      ; deck : Deck_wire.t
+      ; bot : Bot_wire.t option
+      }
+    [@@deriving sexp, compare, equal, yojson]
+  end
+
+  module Chat_message : sig
+    type t =
+      { after_step_count : int
+      ; after_engine_event_seq : int option
+      ; seat : Seat.t
+      ; message : string
+      }
+    [@@deriving sexp, compare, equal, yojson]
+  end
+
+  type t =
+    { seed : int
+    ; max_turns : int
+    ; initial_version : int
+    ; current_version : int option
+    ; initial_log_id : int
+    ; seats : Seat_wire.t list
+    ; extra_defs : (string * Quadrille_rules.Cr_card_dsl.Card_def.t) list
+    ; steps : Quadrille_pod.Replay_journal.Recorded_step.t list
+    ; chat_messages : Chat_message.t list
+    ; expected_outcome : Quadrille_protocol.Event.Game_outcome.t option
+    ; snapshot_step_count : int option
+    ; snapshot_engine_event_count : int option
+    ; snapshot_event_digest : string option
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
 type t
 
 val create
@@ -36,12 +135,28 @@ val create
   -> seats:Seat_setup.t list
   -> on_update:(new_logs:Log_entry.t list -> unit)
   -> on_bots_changed:(unit -> unit)
+  -> ?on_persist_event:(Persist_event.t -> unit)
+  -> unit
+  -> (t, string) Deferred.Result.t
+
+(** Deterministically restore a live [Rules_session.t] from a persisted snapshot +
+    recorded steps, recreating all bot pilots and replaying [Cr_engine] to the exact
+    pre-restart state. *)
+val restore
+  :  room_code:string
+  -> ?bot_think_delay:Time_ns.Span.t
+  -> ?start_bots_auto_paused:bool
+  -> persisted:Persisted_state.t
+  -> on_update:(new_logs:Log_entry.t list -> unit)
+  -> on_bots_changed:(unit -> unit)
+  -> ?on_persist_event:(Persist_event.t -> unit)
   -> unit
   -> (t, string) Deferred.Result.t
 
 val version : t -> int
 val phase : t -> Protocol.Rules_game_phase.t
 val is_closed : t -> bool
+val has_pending_prompt : t -> bool
 val full_log_for_viewer : t -> Viewer.t -> Visible_log_entry.t list
 val bot_infos : t -> Protocol.Bot_seat_info.t list
 val is_bot_seat : t -> Seat.t -> bool
@@ -61,6 +176,7 @@ val project_view_interned
 val project_rules_state
   :  viewer:Viewer.t
   -> seats_readiness:Protocol.Rules_seat_readiness.t list
+  -> ?recovery_notice:Protocol.Room_recovery_notice.t
   -> t
   -> Protocol.Rules_state_view.t
 
@@ -91,13 +207,18 @@ val set_hold_priority : t -> seat:Seat.t -> bool -> (unit, string) Result.t
 val pause_bot : t -> Seat.t -> (unit, string) Result.t
 val resume_bot : t -> Seat.t -> (unit, string) Result.t
 val pause_all_bots : t -> unit
-val resume_auto_paused_bots : t -> unit
+val resume_auto_paused_bots : t -> bool
 val add_chat_message : t -> seat:Seat.t -> message:string -> (unit, string) Result.t
 
 (** Export a deterministic executable replay journal capturing the session's
     initial setup and every rules action, talk speech, standing yield, and
     priority-hold step executed so far. *)
 val export_replay_journal : t -> Quadrille_pod.Replay_journal.t
+
+(** Export a complete serializable snapshot of the live session (decks, card art,
+    bot specs, pause flags, extra card defs, recorded steps, chat messages, and
+    expected outcome) suitable for atomic room persistence across server restarts. *)
+val export_persisted_state : t -> Persisted_state.t
 
 (** Deterministically re-execute and verify an exported [Replay_journal.t]
     through [Cr_engine] with runtime invariants enabled by default. *)

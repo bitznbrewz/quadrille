@@ -475,6 +475,18 @@ export interface RulesCombatState {
   blockers: RulesBlockAssignment[];
 }
 
+export type RoomRecoveryKind =
+  | ['Legacy_disconnected_seats']
+  | ['Rules_replay_failed']
+  | ['Manual_bots_unavailable'];
+
+export interface RoomRecoveryNotice {
+  kind: RoomRecoveryKind;
+  message: string;
+  disconnected_seats?: Seat[];
+  can_reset_to_rules_lobby?: boolean;
+}
+
 export interface RulesStateView {
   mode: RulesMode;
   phase: RulesGamePhase;
@@ -490,6 +502,7 @@ export interface RulesStateView {
   combat: RulesCombatState;
   auto_passes_compressed: number;
   mulligan_status?: MulliganSeatStatus[];
+  recovery_notice?: RoomRecoveryNotice | null;
 }
 
 export function formatStandingYield(y: RulesStandingYield | null): string {
@@ -543,6 +556,7 @@ export type ClientMsg =
         target_seat?: Seat | null;
       },
     ]
+  | ['Reset_to_rules_lobby', { seq: number }]
   | ['Ping', { ts: number }];
 
 export interface ServerViewPayload {

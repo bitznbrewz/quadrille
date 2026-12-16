@@ -13,6 +13,12 @@ val evaluate_imported_deck_bracket
 
 val close_active_rules_session : Room_types.room -> unit
 
+val rebuild_clean_lobby_history
+  :  Room_types.manager_state
+  -> Room_types.room
+  -> seats_to_keep:Int.Hash_set.t
+  -> unit
+
 val preview_cards_of_prepared
   :  Rules_deck.prepared_deck
   -> Card_ref.t list * Card_ref.t list
@@ -33,6 +39,12 @@ val start_rules_session_in_room
   -> room:Room_types.room
   -> seed:int
   -> ack_for_conn:(int * int) option
+  -> (unit, string) Deferred.Result.t
+
+val restore_rules_session_in_room
+  :  Room_types.manager_state
+  -> room:Room_types.room
+  -> persisted:Rules_session.Persisted_state.t
   -> (unit, string) Deferred.Result.t
 
 val prioritized_rules_presets : Room_types.manager_state -> Bot_decks.Preset.t list
@@ -95,4 +107,12 @@ val handle_set_rules_hold_priority
   -> writer:string Pipe.Writer.t
   -> seq:int
   -> hold_priority:bool
+  -> unit Deferred.t
+
+val handle_reset_to_rules_lobby
+  :  Room_types.manager_state
+  -> joined:(Room_types.room * Room_types.client_conn) option
+  -> conn_id:int
+  -> writer:string Pipe.Writer.t
+  -> seq:int
   -> unit Deferred.t

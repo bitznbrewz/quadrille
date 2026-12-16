@@ -80,11 +80,24 @@ module Transport : sig
     -> t Deferred.Or_error.t
 end
 
+module Turn_bookkeeping : sig
+  type t =
+    { last_turn_key : (int * Seat.t) option
+    ; land_played_this_turn : bool
+    ; attacked_this_turn : bool
+    ; summoning_sick_ids : int list
+    }
+  [@@deriving sexp, compare, equal, yojson]
+
+  val empty : t
+end
+
 type t
 
 val seat : t -> Seat.t
 val info : t -> Protocol.Bot_seat_info.t
 val is_stopped : t -> bool
+val turn_bookkeeping : t -> Turn_bookkeeping.t
 val pause : t -> unit
 val resume : t -> unit
 val stop : t -> unit
@@ -101,6 +114,8 @@ val spawn_with_transport
   -> mainboard:Card_ref.t list
   -> sparky_config:Sparky_config.t
   -> ?think_delay:Time_ns.Span.t
+  -> ?load_deck_on_spawn:bool
+  -> ?initial_turn_bookkeeping:Turn_bookkeeping.t
   -> transport:Transport.t
   -> on_status_change:(seat:Seat.t -> status:string -> paused:bool -> unit)
   -> ?on_stop:(seat:Seat.t -> unit)
@@ -119,6 +134,7 @@ val spawn
   -> mainboard:Card_ref.t list
   -> sparky_config:Sparky_config.t
   -> ?think_delay:Time_ns.Span.t
+  -> ?load_deck_on_spawn:bool
   -> attach_connection:
        (reader:string Pipe.Reader.t -> writer:string Pipe.Writer.t -> unit Deferred.t)
   -> on_status_change:(seat:Seat.t -> status:string -> paused:bool -> unit)

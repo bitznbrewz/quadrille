@@ -123,6 +123,9 @@ module Recorder : sig
     -> unit
     -> unit
 
+  (** Return the recorded steps in chronological order without hashing events. *)
+  val steps : t -> Recorded_step.t list
+
   (** Snapshot the recorded steps and events into an immutable [Replay_journal.t].
       Non-destructive: recording may continue afterwards. *)
   val finalize
@@ -147,6 +150,16 @@ module Verify_report : sig
 
   val to_summary_string : t -> string
 end
+
+(** Apply a single recorded step against a live [Cr_engine.t], maintaining the
+    [in_talk_window] state across consecutive talk steps. Shared by [verify] and
+    live VTT [Rules_session.restore]. *)
+val apply_recorded_step
+  :  Cr_engine.t
+  -> in_talk_window:bool ref
+  -> idx:int
+  -> Recorded_step.t
+  -> (unit, string) Result.t
 
 (** Deterministically re-execute all recorded steps through a fresh [Cr_engine] instance
     (with runtime invariants enabled by default) and assert exact outcome, engine event

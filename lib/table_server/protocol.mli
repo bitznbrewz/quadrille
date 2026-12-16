@@ -290,6 +290,24 @@ module Rules_combat_state : sig
   [@@deriving sexp, compare, equal, yojson]
 end
 
+module Room_recovery_kind : sig
+  type t =
+    | Legacy_disconnected_seats
+    | Rules_replay_failed
+    | Manual_bots_unavailable
+  [@@deriving sexp, compare, equal, enumerate, yojson]
+end
+
+module Room_recovery_notice : sig
+  type t =
+    { kind : Room_recovery_kind.t
+    ; message : string
+    ; disconnected_seats : Seat.t list
+    ; can_reset_to_rules_lobby : bool
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
 module Rules_state_view : sig
   type t =
     { mode : Rules_mode.t
@@ -306,6 +324,7 @@ module Rules_state_view : sig
     ; combat : Rules_combat_state.t
     ; auto_passes_compressed : int
     ; mulligan_status : Mulligan_seat_status.t list
+    ; recovery_notice : Room_recovery_notice.t option
     }
   [@@deriving sexp, compare, equal, yojson]
 end
@@ -385,6 +404,7 @@ module Client_msg : sig
         ; compile_rules : bool
         ; target_seat : Seat.t option
         }
+    | Reset_to_rules_lobby of { seq : int }
   [@@deriving sexp, compare, equal, yojson]
 end
 
