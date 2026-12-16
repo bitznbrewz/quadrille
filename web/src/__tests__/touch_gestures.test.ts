@@ -7,10 +7,14 @@ import assert from 'node:assert/strict';
 
 import {
   EXPAND_GHOST_GUARD_MS,
+  HAND_DROP_OUT_COLLAPSE_WINDOW_MS,
+  LONG_PRESS_INSPECT_MS,
   PEEK_SWIPE_OPEN_PX,
   SHEET_SWIPE_CLOSE_PX,
   TAP_MAX_MS,
   TAP_SLOP_PX,
+  classifyCardClick,
+  decideDropOutCollapse,
   isCleanTap,
   isPeekSwipeOpen,
   isPeekTap,
@@ -27,7 +31,7 @@ describe('compact hand touch gestures', () => {
     assert.equal(isCleanTap(0, -40, 120), false);
     // A long-press (CardTile inspect zoom fires at 420ms) never plays a card.
     assert.equal(isCleanTap(0, 0, TAP_MAX_MS + 1), false);
-    assert.ok(TAP_MAX_MS < 420, 'tap window must close before the long-press inspect zoom');
+    assert.ok(TAP_MAX_MS < LONG_PRESS_INSPECT_MS, 'tap window must close before the long-press inspect zoom');
   });
 
   it('opens the collapsed strip on any tap, including slightly sloppy thumbs', () => {
@@ -61,5 +65,67 @@ describe('compact hand touch gestures', () => {
     assert.equal(isWithinExpandGhostGuard(openedAt + EXPAND_GHOST_GUARD_MS, openedAt), false);
     // Never-opened sheet (expandedAt = 0) is not guarded.
     assert.equal(isWithinExpandGhostGuard(50_000, 0), false);
+  });
+
+  it('collapses the sheet only once a dragged-out card actually leaves the hand', () => {
+    const pending = { objectId: 7, at: 1_000 };
+    // Server has not echoed yet: card still in hand -> keep waiting.
+    assert.equal(
+      decideDropOutCollapse({ pending, nowMs: 1_100, handIds: [3, 7, 9], dragActive: false }),
+      'wait',
+    );
+    // Card left the hand -> collapse.
+    assert.equal(
+      decideDropOutCollapse({ pending, nowMs: 1_200, handIds: [3, 9], dragActive: false }),
+      'collapse',
+    );
+    // A second drag is in flight -> never slam the sheet shut mid-drag.
+    assert.equal(
+      decideDropOutCollapse({ pending, nowMs: 1_200, handIds: [3, 9], dragActive: true }),
+      'wait',
+    );
+    // Cancelled drag / unrelated later removal outside the window -> expire, no collapse.
+    assert.equal(
+      decideDropOutCollapse({
+        pending,
+        nowMs: 1_000 + HAND_DROP_OUT_COLLAPSE_WINDOW_MS + 1,
+        handIds: [3, 9],
+        dragActive: false,
+      }),
+      'expire',
+    );
+  });
+
+  it('classifies opening-hand card clicks (tap vs long-press inspect vs keyboard)', () => {
+    const t0 = 5_000;
+    // Quick touch tap acts.
+    assert.deepEqual(
+      classifyCardClick({ press: { ts: t0, touchLike: true }, clickDetail: 1, nowMs: t0 + 120 }),
+      { act: true, touchLike: true },
+    );
+    // Touch long-press (zoom already shown) does not also select.
+    assert.deepEqual(
+      classifyCardClick({
+        press: { ts: t0, touchLike: true },
+        clickDetail: 1,
+        nowMs: t0 + LONG_PRESS_INSPECT_MS,
+      }),
+      { act: false, touchLike: true },
+    );
+    // Slow mouse click still acts.
+    assert.deepEqual(
+      classifyCardClick({ press: { ts: t0, touchLike: false }, clickDetail: 1, nowMs: t0 + 900 }),
+      { act: true, touchLike: false },
+    );
+    // Keyboard activation ignores any stale press state.
+    assert.deepEqual(
+      classifyCardClick({ press: { ts: 0, touchLike: true }, clickDetail: 0, nowMs: t0 }),
+      { act: true, touchLike: false },
+    );
+    assert.deepEqual(classifyCardClick({ press: null, clickDetail: 1, nowMs: t0 }), {
+      act: true,
+      touchLike: false,
+    });
+    assert.ok(TAP_MAX_MS < LONG_PRESS_INSPECT_MS);
   });
 });

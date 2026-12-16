@@ -24,6 +24,7 @@ import {
 } from '../protocol';
 import { tableStore } from '../store/tableStore';
 import { sfx } from '../engine/sfx';
+import { CardPress, classifyCardClick } from '../engine/touchGestures';
 import { CardCoverageWidget, CompileJobState } from './CardCoverageWidget';
 import { CardTile } from './CardTile';
 
@@ -1322,7 +1323,7 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
   const [bottomOrder, setBottomOrder] = useState<number[]>([]);
   // Press start of the current card tap, so a touch long-press (which CardTile turns into
   // an inspect zoom) is never also treated as a select / toggle on release.
-  const cardPressRef = useRef<{ ts: number; touchLike: boolean } | null>(null);
+  const cardPressRef = useRef<CardPress | null>(null);
 
   useEffect(() => {
     setBottomOrder([]);
@@ -1516,12 +1517,18 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
                       touchLike: e.pointerType !== 'mouse',
                     };
                   }}
-                  onClick={(e) => {
-                    const press = cardPressRef.current;
+                  onPointerCancel={() => {
                     cardPressRef.current = null;
-                    const touchLike = press?.touchLike ?? false;
+                  }}
+                  onClick={(e) => {
+                    const { act, touchLike } = classifyCardClick({
+                      press: cardPressRef.current,
+                      clickDetail: e.detail,
+                      nowMs: performance.now(),
+                    });
+                    cardPressRef.current = null;
                     // Touch long-press already opened the inspect zoom (CardTile); don't also act.
-                    if (press && touchLike && performance.now() - press.ts >= 400) {
+                    if (!act) {
                       return;
                     }
                     if (isBottomStage) {

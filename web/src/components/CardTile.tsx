@@ -8,6 +8,7 @@ import {
 } from '../protocol';
 import { springEngine } from '../engine/springs';
 import { tableStore } from '../store/tableStore';
+import { LONG_PRESS_INSPECT_MS } from '../engine/touchGestures';
 
 export type CardImageTier = 'small' | 'normal' | 'large';
 
@@ -214,7 +215,7 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
               ? { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom }
               : undefined,
           });
-        }, 420);
+        }, LONG_PRESS_INSPECT_MS);
       }
       rawPointerDown?.(e);
     };

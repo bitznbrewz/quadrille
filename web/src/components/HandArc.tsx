@@ -13,15 +13,14 @@ import { springEngine } from '../engine/springs';
 import { startCardPointerGesture } from '../engine/usePointerDrag';
 import { sfx } from '../engine/sfx';
 import {
+  decideDropOutCollapse,
   isCleanTap,
   isPeekSwipeOpen,
   isPeekTap,
   isSheetSwipeClose,
   isWithinExpandGhostGuard,
+  PendingDropOut,
 } from '../engine/touchGestures';
-
-/** How long after a drag-out we wait for the server to confirm the card left the hand. */
-const HAND_DROP_OUT_COLLAPSE_WINDOW_MS = 3000;
 import { CardTile } from './CardTile';
 import { ContextMenuTarget } from './ContextMenu';
 
@@ -43,9 +42,9 @@ interface HandArcProps {
 /**
  * Run `onTap` only if this pointer is released quickly without travelling.
  * Used on touch so that swiping across, or long-pressing (to inspect), a hand card
- * never accidentally casts it.
+ * never accidentally casts it. Returns a cancel function (also run on window blur).
  */
-function runOnCleanTap(e: React.PointerEvent, onTap: () => void): void {
+function runOnCleanTap(e: React.PointerEvent, onTap: () => void): () => void {
   const pointerId = e.pointerId;
   const startX = e.clientX;
   const startY = e.clientY;
@@ -53,6 +52,7 @@ function runOnCleanTap(e: React.PointerEvent, onTap: () => void): void {
   const finish = () => {
     window.removeEventListener('pointerup', onUp, true);
     window.removeEventListener('pointercancel', onCancel, true);
+    window.removeEventListener('blur', finish);
   };
   const onUp = (ev: PointerEvent) => {
     if (ev.pointerId !== pointerId) return;
@@ -66,6 +66,8 @@ function runOnCleanTap(e: React.PointerEvent, onTap: () => void): void {
   };
   window.addEventListener('pointerup', onUp, true);
   window.addEventListener('pointercancel', onCancel, true);
+  window.addEventListener('blur', finish);
+  return finish;
 }
 
 interface SlotPose {
@@ -170,6 +172,9 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
     const sheetSwipeRef = useRef<{ x: number; y: number } | null>(null);
     const peekGestureRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
     const expandedAtRef = useRef(0);
+    // Cancels a touch card-tap still waiting for its pointerup (on re-press or unmount).
+    const pendingTapCancelRef = useRef<(() => void) | null>(null);
+    useEffect(() => () => pendingTapCancelRef.current?.(), []);
     const drag = useDragMeta();
     const isCompact = Boolean(compactMode);
     const isCompactPeek = isCompact && !expanded;
@@ -347,7 +352,11 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
             activate();
           } else {
             // Touch / pen: only a clean tap plays the card (swipes & long-press inspect never do).
-            runOnCleanTap(e, activate);
+            pendingTapCancelRef.current?.();
+            pendingTapCancelRef.current = runOnCleanTap(e, () => {
+              pendingTapCancelRef.current = null;
+              activate();
+            });
           }
           return;
         }
@@ -394,6 +403,8 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
     const handlePeekPointerDown = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
       if (e.button !== 0) return;
       e.stopPropagation();
+      // Ignore a second finger while a gesture is already being tracked.
+      if (peekGestureRef.current !== null) return;
       peekGestureRef.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY };
       try {
         e.currentTarget.setPointerCapture(e.pointerId);
@@ -428,8 +439,10 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
       [openHand],
     );
 
-    const handlePeekPointerCancel = useCallback(() => {
-      peekGestureRef.current = null;
+    const handlePeekPointerCancel = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
+      if (peekGestureRef.current?.pointerId === e.pointerId) {
+        peekGestureRef.current = null;
+      }
     }, []);
 
     const handleCardContextMenu = useCallback(
@@ -450,34 +463,43 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
     // (played to the battlefield, a pile, the stack...), collapse the sheet so it
     // stops covering the board — matching double-tap-to-cast. Reorders within the
     // hand and cancelled drags (card still in hand) leave the sheet open.
-    const handDragRef = useRef<number | null>(null);
-    const pendingDropOutRef = useRef<{ objectId: number; at: number } | null>(null);
+    const handDragRef = useRef<{ objectId: number; zone: string | null } | null>(null);
+    const pendingDropOutRef = useRef<PendingDropOut | null>(null);
     useEffect(() => {
-      if (!isCompact) return;
+      if (!isCompact || !expanded) {
+        handDragRef.current = null;
+        pendingDropOutRef.current = null;
+        return;
+      }
       if (drag) {
         if (drag.sourceKind === 'hand' && drag.sourceSeat === player.seat) {
-          handDragRef.current = drag.primaryObjectId;
+          handDragRef.current = { objectId: drag.primaryObjectId, zone: drag.activeDropZone };
         }
         return;
       }
-      const endedId = handDragRef.current;
+      const ended = handDragRef.current;
       handDragRef.current = null;
-      if (endedId === null) return;
-      pendingDropOutRef.current = { objectId: endedId, at: performance.now() };
-    }, [drag, isCompact, player.seat]);
+      // Last seen over the hand itself = a reorder; never arm for that.
+      if (!ended || ended.zone === `hand:${player.seat}`) return;
+      pendingDropOutRef.current = { objectId: ended.objectId, at: performance.now() };
+    }, [drag, isCompact, expanded, player.seat]);
 
     useEffect(() => {
       const pending = pendingDropOutRef.current;
-      if (!pending) return;
-      if (performance.now() - pending.at > HAND_DROP_OUT_COLLAPSE_WINDOW_MS) {
+      if (!pending || !isCompact || !expanded) return;
+      const decision = decideDropOutCollapse({
+        pending,
+        nowMs: performance.now(),
+        handIds: handOrderIds,
+        dragActive: drag !== null,
+      });
+      if (decision === 'expire') {
         pendingDropOutRef.current = null;
-        return;
-      }
-      if (!orderedHand.some((o) => o.id === pending.objectId)) {
+      } else if (decision === 'collapse') {
         pendingDropOutRef.current = null;
         setExpanded(false);
       }
-    }, [orderedHand, drag]);
+    }, [handOrderIds, drag, isCompact, expanded]);
 
     const isHandDropActive = drag?.activeDropZone === `hand:${player.seat}`;
     const reorderTargetIdx =
@@ -716,10 +738,10 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
               onPointerUp={handlePeekPointerUp}
               onPointerCancel={handlePeekPointerCancel}
               onLostPointerCapture={handlePeekPointerCancel}
-              onClick={(e) => {
-                // Keyboard activation (Enter / Space) reports detail === 0; pointer taps are
-                // already handled on pointerup above.
-                if (e.detail === 0) openHand();
+              onClick={() => {
+                // Keyboard / assistive-tech activation (pointer taps already opened on
+                // pointerup, which unmounts this button before any trailing click).
+                openHand();
               }}
             />
           )}

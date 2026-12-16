@@ -6529,6 +6529,9 @@ button.bracket-badge-btn:hover:not(:disabled) {
   gap: 0;
   overflow: hidden;
   transition: height 0.16s ease-out;
+  /* Neither the strip nor the sheet scrolls: keep iOS from claiming vertical travel as a
+   * pan (which would pointercancel card drags out of the sheet and swipe-down-to-close). */
+  touch-action: none;
   -webkit-touch-callout: none;
   -webkit-user-select: none;
   user-select: none;
