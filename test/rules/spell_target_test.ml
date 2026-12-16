@@ -117,6 +117,77 @@ let%test_unit "Clever Concealment permits zero targets and rechecks every nonlan
       [%test_eq: bool] right.phased_out (List.length names = 2))
 ;;
 
+module Concealment = struct
+  type t =
+    | Unchosen
+    | Legal
+    | Becomes_land
+    | Donated
+    | Blinks
+  [@@deriving equal, enumerate, sexp_of]
+
+  let gen =
+    let open Quickcheck.Generator.Let_syntax in
+    let%bind n = Int.gen_incl 0 8 in
+    Quickcheck.Generator.list_with_length n (Quickcheck.Generator.of_list all)
+  ;;
+
+  (* Rebuild the announcement from the shortened list so shrinking never produces dangling
+     IDs or an impossible index in the choice prompt. *)
+  let shrinker : t list Quickcheck.Shrinker.t =
+    List.quickcheck_shrinker (Quickcheck.Shrinker.empty ())
+  ;;
+end
+
+let%test_unit "Clever Concealment phases exactly the surviving subset of any target list" =
+  let open Concealment in
+  Quickcheck.test
+    gen
+    ~shrinker
+    ~trials:80
+    ~seed:(`Deterministic "phase subset")
+    ~sexp_of:[%sexp_of: t list]
+    ~f:(fun changes ->
+      let game = setup () in
+      let untouched = creature game "Unselected" 2 in
+      let objects =
+        List.mapi changes ~f:(fun i change ->
+          creature game (sprintf "Candidate-%d" i) 2, change)
+      in
+      let names =
+        List.filter_map objects ~f:(fun (o, change) ->
+          Option.some_if (not (equal change Unchosen)) o.oracle.name)
+      in
+      let name = "Clever Concealment" in
+      activate game (instant game name) name;
+      choose game names;
+      List.iteri objects ~f:(fun i (o, change) ->
+        match change with
+        | Unchosen | Legal -> ()
+        | Becomes_land -> o.copy_of <- Some (mk_card ~types:[ Land ] "Island")
+        | Blinks -> Response.apply o Returns
+        | Donated ->
+          I.add_continuous_effect
+            game
+            { id = 9000 + i
+            ; source_id = Some o.id
+            ; source_controller = Seat_0
+            ; timestamp = 9000 + i
+            ; duration = Permanent_indefinite
+            ; filter = Specific o.id
+            ; modification = Set_controller Seat_1
+            ; from_static_ability = false
+            });
+      I.resolve_all_stack game;
+      Cr_engine.invariant game;
+      [%test_eq: bool]
+        (fizzled game name)
+        (not (List.is_empty names || List.mem changes Legal ~equal));
+      assert (not untouched.phased_out);
+      List.iter objects ~f:(fun (o, change) ->
+        [%test_eq: bool] o.phased_out (equal change Legal)))
+;;
+
 let%test_unit "Harmless Offering uses separate restrictions on its permanent and opponent"
   =
   List.iter [ true; false ] ~f:(fun remove_permanent ->
