@@ -929,6 +929,7 @@ module Make (E : Engine_intf.S) = struct
 
   let run_batch
         ~num_games
+        ?(verify_replays = false)
         ?(base_seed = 1000)
         ?(max_concurrency = 8)
         ?(max_turns = 25)
@@ -954,20 +955,31 @@ module Make (E : Engine_intf.S) = struct
           let offset = if rotate_seats then i mod 4 else 0 in
           let game_decks = rotate_alist ~offset decks in
           let game_agents = rotate_alist ~offset (make_agents ()) in
-          run_game
-            ~game_id:(Ids.Game_id.of_int (i + 1))
-            ~seed:(base_seed + i)
-            ~max_turns
-            ~enable_talk
-            ~extra_defs
-            ~decision_timeout
-            ~live_log:(live_log && i = 0)
-            ~decks:game_decks
-            ~agents:game_agents
-            ())
+          let seed = base_seed + i in
+          let%map result =
+            run_game
+              ~game_id:(Ids.Game_id.of_int (i + 1))
+              ~seed
+              ~max_turns
+              ~enable_talk
+              ~extra_defs
+              ~decision_timeout
+              ~live_log:(live_log && i = 0)
+              ~decks:game_decks
+              ~agents:game_agents
+              ()
+          in
+          if not verify_replays then result
+          else (
+            match result with
+            | Error err -> Error (sprintf "Game seed %d failed: %s" seed err)
+            | Ok game ->
+              match Replay_journal.verify ~check_invariants:true game.replay_journal with
+              | Ok _ -> Ok game
+              | Error err -> Error (sprintf "Replay verification failed at seed %d: %s" seed err)))
     in
     let matches, errors = List.partition_result results in
-    if List.is_empty matches && not (List.is_empty errors)
+    if (verify_replays || List.is_empty matches) && not (List.is_empty errors)
     then Error (String.concat ~sep:"; " errors)
     else (
       let total_wall_clock_ms =
@@ -1077,6 +1089,7 @@ let run_game_with_engine
 let run_batch_with_engine
       ~engine
       ~num_games
+      ?verify_replays
       ?base_seed
       ?max_concurrency
       ?max_turns
@@ -1093,6 +1106,7 @@ let run_batch_with_engine
   | Engine_kind.Cr_engine ->
     Cr.run_batch
       ~num_games
+      ?verify_replays
       ?base_seed
       ?max_concurrency
       ?max_turns

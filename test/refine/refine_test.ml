@@ -197,6 +197,7 @@ let%expect_test "Slice 1 + Stage 2 & Stage 3 on Cr_engine with injected deck + t
         ~max_turns:8
         ~base_seed:77
         ~concurrency:2
+        ~verify_replays:true
         aesi
       >>| Or_error.ok_exn
     in
@@ -210,6 +211,7 @@ let%expect_test "Slice 1 + Stage 2 & Stage 3 on Cr_engine with injected deck + t
         ~max_turns:8
         ~base_seed:88
         ~concurrency:2
+        ~verify_replays:true
         aesi
       >>| Or_error.ok_exn
     in

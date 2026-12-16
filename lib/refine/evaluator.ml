@@ -555,6 +555,7 @@ let run_stage_2
       ~engine
       ?(extra_defs = String.Map.empty)
       ?benchmark_pod_path
+      ?(verify_replays = false)
       ?(num_games = 40)
       ?(max_turns = 20)
       ?(base_seed = 1000)
@@ -580,6 +581,7 @@ let run_stage_2
     (match%map
        Match_runner.run_batch_with_engine
          ~engine
+         ~verify_replays
          ~num_games
          ~base_seed
          ~max_concurrency:(Int.max 1 concurrency)
@@ -703,6 +705,7 @@ let run_stage_3
       ?pilot_mode
       ?make_seat_0_agent
       ?benchmark_pod_path
+      ?(verify_replays = false)
       ?(num_games = 4)
       ?(max_turns = 16)
       ?decision_timeout
@@ -773,6 +776,7 @@ let run_stage_3
     (match%map
        Match_runner.run_batch_with_engine
          ~engine
+         ~verify_replays
          ~num_games
          ~base_seed
          ~max_concurrency:safe_concurrency

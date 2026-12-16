@@ -1037,3 +1037,62 @@ let%expect_test "Replay_journal: opening_mulligans=true DST record-and-replay ro
     opening_flag=true has_mull=true has_bottomed=true sexp_eq=true json_eq=true digest_ok=true legacy_default_false=true
     |}]
 ;;
+
+let playgroup_agents () =
+  List.map
+    [ Seat.Seat_0, Heuristic_agent.Persona.Politician
+    ; Seat.Seat_1, Heuristic_agent.Persona.Aggro_police
+    ; Seat.Seat_2, Heuristic_agent.Persona.Ramp_value
+    ; Seat.Seat_3, Heuristic_agent.Persona.Stack_watcher
+    ]
+    ~f:(fun (seat, persona) -> seat, Heuristic_agent.create ~persona ())
+;;
+
+let%test_unit "playgroup replays cover Khârn after elimination and Treasure-funded Deluge" =
+  let decks = Deck.load_pod_json "../../data/playgroup_pod.json" |> Result.ok_or_failwith in
+  List.iter [ 79000; 79036 ] ~f:(fun base_seed ->
+    let summary, _ =
+      Async.Thread_safe.block_on_async_exn (fun () ->
+        Match_runner.run_batch_with_engine
+          ~engine:Cr_engine
+          ~verify_replays:true
+          ~num_games:1
+          ~base_seed
+          ~max_turns:24
+          ~enable_talk:false
+          ~decks
+          ~make_agents:playgroup_agents
+          ())
+      |> Result.ok_or_failwith
+    in
+    assert (summary.games_played = 1 && summary.failed_games = 0))
+;;
+
+let%test_unit "batch verification rejects a divergent second game with its seed" =
+  let module Diverging = struct
+    include Cr_engine
+
+    let create ~game_id ~seed =
+      Cr_engine.create ~game_id ~seed:(if seed = 108 then 109 else seed)
+    ;;
+  end
+  in
+  let module Runner = Match_runner.Make (Diverging) in
+  let result =
+    Async.Thread_safe.block_on_async_exn (fun () ->
+      Runner.run_batch
+        ~verify_replays:true
+        ~num_games:2
+        ~base_seed:107
+        ~max_turns:2
+        ~enable_talk:false
+        ~decks:Sample_decks.default_pod
+        ~make_agents:playgroup_agents
+        ())
+  in
+  match result with
+  | Ok _ -> failwith "divergent second game passed verification"
+  | Error message ->
+    assert (String.is_substring message ~substring:"Replay verification failed at seed 108");
+    assert (not (String.is_substring message ~substring:"seed 107"))
+;;

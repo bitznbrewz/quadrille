@@ -70,6 +70,7 @@ val run_stage_2
   -> engine:Match_runner.Engine_kind.t
   -> ?extra_defs:Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t
   -> ?benchmark_pod_path:string
+  -> ?verify_replays:bool
   -> ?num_games:int
   -> ?max_turns:int
   -> ?base_seed:int
@@ -98,6 +99,7 @@ val run_stage_3
   -> ?pilot_mode:string
   -> ?make_seat_0_agent:(unit -> Quadrille_pod.Seat_agent.t)
   -> ?benchmark_pod_path:string
+  -> ?verify_replays:bool
   -> ?num_games:int
   -> ?max_turns:int
   -> ?decision_timeout:Time_ns.Span.t

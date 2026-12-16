@@ -64,8 +64,11 @@ module Make (_ : Engine_intf.S) : sig
     -> unit
     -> (Match_result.t, string) Result.t Deferred.t
 
+  (** With [verify_replays], replay every recorded game with invariants enabled
+      and reject the entire batch on any game or replay error. *)
   val run_batch
     :  num_games:int
+    -> ?verify_replays:bool
     -> ?base_seed:int
     -> ?max_concurrency:int
     -> ?max_turns:int
@@ -103,6 +106,7 @@ val run_game_with_engine
 val run_batch_with_engine
   :  engine:Engine_kind.t
   -> num_games:int
+  -> ?verify_replays:bool
   -> ?base_seed:int
   -> ?max_concurrency:int
   -> ?max_turns:int
