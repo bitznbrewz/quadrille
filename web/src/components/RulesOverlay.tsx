@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BotEngine,
   BotEngineName,
@@ -1320,6 +1320,9 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
 }) => {
   const isBottomStage = stage[0] === 'Bottom';
   const [bottomOrder, setBottomOrder] = useState<number[]>([]);
+  // Press start of the current card tap, so a touch long-press (which CardTile turns into
+  // an inspect zoom) is never also treated as a select / toggle on release.
+  const cardPressRef = useRef<{ ts: number; touchLike: boolean } | null>(null);
 
   useEffect(() => {
     setBottomOrder([]);
@@ -1492,6 +1495,9 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
               Select in bottom order: <strong>{bottomOrder.length} / {bottomCount}</strong>
             </span>
           )}
+          <span className="opening-touch-hint">
+            {isBottomStage ? 'Tap to pick · press & hold to inspect' : 'Tap a card to inspect'}
+          </span>
         </div>
 
         <div className="opening-hand-body">
@@ -1504,16 +1510,38 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
                   key={`${item.oid}-${item.idx}`}
                   type="button"
                   className={`opening-hand-card-slot ${isPicked ? 'is-bottom-picked' : ''}`}
+                  onPointerDown={(e) => {
+                    cardPressRef.current = {
+                      ts: performance.now(),
+                      touchLike: e.pointerType !== 'mouse',
+                    };
+                  }}
                   onClick={(e) => {
+                    const press = cardPressRef.current;
+                    cardPressRef.current = null;
+                    const touchLike = press?.touchLike ?? false;
+                    // Touch long-press already opened the inspect zoom (CardTile); don't also act.
+                    if (press && touchLike && performance.now() - press.ts >= 400) {
+                      return;
+                    }
                     if (isBottomStage) {
                       toggleBottomCard(item.idx);
                     } else if (item.card) {
-                      tableStore.setHovered({
-                        card: item.card,
-                        activeFace: item.obj?.active_face ?? 0,
-                        obj: item.obj ?? undefined,
-                        anchorX: e.clientX,
-                      });
+                      const cur = tableStore.getHovered();
+                      const isSameCard =
+                        cur !== null &&
+                        (item.obj ? cur.obj?.id === item.obj.id : cur.card === item.card);
+                      // Touch: tap again to dismiss the zoom; tap another card to switch to it.
+                      tableStore.setHovered(
+                        touchLike && isSameCard
+                          ? null
+                          : {
+                              card: item.card,
+                              activeFace: item.obj?.active_face ?? 0,
+                              obj: item.obj ?? undefined,
+                              anchorX: e.clientX,
+                            },
+                      );
                     }
                   }}
                   aria-pressed={isBottomStage ? isPicked : undefined}

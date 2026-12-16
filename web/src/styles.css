@@ -2623,6 +2623,81 @@ button.btn-hold:hover:not(:disabled) {
   font-size: 11px;
 }
 
+/* Compact cover screen (~375pt): centered, clamped to the visible viewport so a
+ * long-press inspect never clips off the side or below Safari's toolbar. */
+.card-zoom.is-compact-portrait {
+  left: 50%;
+  right: auto;
+  top: calc(env(safe-area-inset-top, 0px) + 8px);
+  transform: translateX(-50%);
+  width: min(262px, calc(100vw - 24px));
+  max-height: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px);
+  display: flex;
+  flex-direction: column;
+  padding: 8px;
+}
+
+.card-zoom.is-compact-portrait > img {
+  align-self: center;
+  height: min(340px, 52dvh);
+  width: auto;
+  max-width: 100%;
+  aspect-ratio: 63 / 88;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.card-zoom.is-compact-portrait .card-zoom-meta {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.card-zoom.is-compact-portrait .card-zoom-oracle {
+  max-height: 24dvh;
+}
+
+/* Compact inner screen (~530pt tall): image and rules text side by side. */
+.card-zoom.is-compact-wide {
+  top: calc(env(safe-area-inset-top, 0px) + 8px);
+  width: auto;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px);
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px;
+}
+
+.card-zoom.is-compact-wide.dock-right {
+  right: calc(env(safe-area-inset-right, 0px) + 12px);
+}
+
+.card-zoom.is-compact-wide.dock-left {
+  left: calc(env(safe-area-inset-left, 0px) + 12px);
+}
+
+.card-zoom.is-compact-wide > img,
+.card-zoom.is-compact-wide > .card-zoom-fallback {
+  height: min(340px, calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 34px));
+  width: auto;
+  aspect-ratio: 63 / 88;
+  object-fit: contain;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.card-zoom.is-compact-wide .card-zoom-meta {
+  margin-top: 0;
+  width: 210px;
+  max-height: min(340px, calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 34px));
+  overflow: hidden;
+}
+
+.card-zoom.is-compact-wide .card-zoom-oracle {
+  max-height: none;
+}
+
 /* ==================== CONTEXT MENU ==================== */
 .ctx-menu {
   position: fixed;
@@ -5593,6 +5668,22 @@ button.bracket-badge-btn:hover:not(:disabled) {
   padding-bottom: env(safe-area-inset-bottom, 0px);
   padding-left: env(safe-area-inset-left, 0px);
   padding-right: env(safe-area-inset-right, 0px);
+  /* Extra breathing room above mobile Safari's floating bottom toolbar / edge-gesture zone.
+   * Only used by the compact bottom chrome (hand strip, rails); collapses to 0 when
+   * launched from the Home Screen, where env(safe-area-inset-bottom) already suffices. */
+  --q-browser-bottom-gutter: 0px;
+}
+
+@media (pointer: coarse) {
+  .table-shell {
+    --q-browser-bottom-gutter: 8px;
+  }
+}
+
+@media (pointer: coarse) and (display-mode: standalone), (pointer: coarse) and (display-mode: fullscreen) {
+  .table-shell {
+    --q-browser-bottom-gutter: 0px;
+  }
 }
 
 .layout-mode-pills {
@@ -5828,7 +5919,9 @@ button.bracket-badge-btn:hover:not(:disabled) {
 .ff-compact-portrait .table-main.is-table-active {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: 34px 28px minmax(110px, 1fr) minmax(135px, 1.2fr) 28px 66px;
+  grid-template-rows:
+    34px 28px minmax(110px, 1fr) minmax(135px, 1.2fr) 28px
+    calc(66px + var(--q-browser-bottom-gutter, 0px));
   gap: 0;
 }
 
@@ -5869,7 +5962,9 @@ button.bracket-badge-btn:hover:not(:disabled) {
 .ff-compact-wide .table-main.is-table-active {
   display: grid;
   grid-template-columns: 68px minmax(0, 1fr) 128px;
-  grid-template-rows: 28px minmax(110px, 1fr) minmax(135px, 1.15fr) 28px 74px;
+  grid-template-rows:
+    28px minmax(110px, 1fr) minmax(135px, 1.15fr) 28px
+    calc(74px + var(--q-browser-bottom-gutter, 0px));
   gap: 0;
 }
 
@@ -6421,7 +6516,7 @@ button.bracket-badge-btn:hover:not(:disabled) {
   box-shadow: none;
 }
 
-/* ---- Compact Expandable Hand Peek Strip & Floating 200px Overlay ---- */
+/* ---- Compact Expandable Hand Peek Strip & Floating Bottom Sheet ---- */
 .hand-dock.is-compact {
   height: 100%;
   width: 100%;
@@ -6430,10 +6525,13 @@ button.bracket-badge-btn:hover:not(:disabled) {
   border-right: none;
   border-bottom: none;
   border-top: 1px solid var(--hairline);
-  padding: 2px 6px 0;
+  padding: 2px 6px var(--q-browser-bottom-gutter, 0px);
   gap: 0;
   overflow: hidden;
   transition: height 0.16s ease-out;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .hand-dock.is-compact .hand-toolbar {
@@ -6443,6 +6541,76 @@ button.bracket-badge-btn:hover:not(:disabled) {
   gap: 5px;
   cursor: pointer;
   flex-shrink: 0;
+}
+
+/* iOS-style sheet grabber: swipe-up cue on the peek strip, swipe-down cue on the open sheet */
+.compact-hand-grabber {
+  position: absolute;
+  top: 3px;
+  left: 50%;
+  width: 36px;
+  height: 4px;
+  margin-left: -18px;
+  border-radius: 999px;
+  background: var(--ink-dim);
+  opacity: 0.55;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.hand-dock.is-compact.is-expanded .compact-hand-grabber {
+  top: 5px;
+  width: 40px;
+  margin-left: -20px;
+  opacity: 0.8;
+}
+
+/* Collapsed: ONE generous hit target covering the whole strip (toolbar + every peeking card).
+ * touch-action: none keeps Safari from claiming the swipe-up as a scroll / toolbar gesture. */
+.compact-hand-peek-hit {
+  position: absolute;
+  inset: 0;
+  z-index: 200; /* above every peeking card slot (z = 30 + index) */
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  cursor: pointer;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.compact-hand-peek-hit:hover:not(:disabled) {
+  background: transparent;
+}
+
+.compact-hand-peek-hit:active {
+  background: linear-gradient(to top, transparent, var(--sig-brass-soft));
+}
+
+.compact-hand-peek-hit:focus-visible {
+  outline: 2px solid var(--sig-brass);
+  outline-offset: -2px;
+}
+
+/* Expanded: transparent-ish backdrop over the table; tapping it collapses the sheet
+ * (and swallows the tap so nothing underneath fires). Hidden while dragging a card out. */
+.compact-hand-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  background: rgba(10, 9, 8, 0.32);
+  -webkit-tap-highlight-color: transparent;
+  touch-action: none;
+}
+
+.compact-hand-backdrop.is-dragging {
+  background: transparent;
+  pointer-events: none;
 }
 
 .hand-dock.is-compact .hand-title {
@@ -6461,23 +6629,46 @@ button.bracket-badge-btn:hover:not(:disabled) {
 }
 
 .compact-hand-manual-btns button {
-  padding: 1px 6px;
-  font-size: 10px;
+  min-height: 36px;
+  padding: 0 10px;
+  font-size: 11px;
   box-shadow: none;
 }
 
 .compact-hand-expand-btn {
   margin-left: auto;
-  padding: 1px 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 0 9px;
   height: 18px;
   font-family: var(--font-mono);
   font-size: 9.5px;
   font-weight: 800;
   background: var(--bg-lacquer);
-  border: 1px solid var(--hairline);
+  border: 1px solid var(--sig-brass-border);
   color: var(--sig-brass-ink);
   border-radius: 999px;
   box-shadow: none;
+  white-space: nowrap;
+}
+
+/* Big >= 44pt collapse affordance on the open sheet */
+.compact-hand-expand-btn.is-done {
+  height: 44px;
+  min-width: 92px;
+  padding: 0 16px;
+  font-size: 13px;
+  border-radius: 12px;
+  background: var(--sig-brass-soft);
+  border-color: var(--sig-brass);
+  color: var(--ink-main);
+}
+
+/* Hide the redundant castable pill on narrow cover screens when the manual buttons need room */
+.hand-dock.is-compact-portrait.is-expanded .hand-toolbar:has(.compact-hand-manual-btns) .hand-cast-pill {
+  display: none;
 }
 
 .hand-dock.is-compact .hand-arc-stage {
@@ -6499,19 +6690,24 @@ button.bracket-badge-btn:hover:not(:disabled) {
   left: 0;
   right: 0;
   bottom: 0;
-  height: 200px;
+  height: calc(240px + var(--q-browser-bottom-gutter, 0px));
   z-index: 42;
   border-top: 1.5px solid var(--sig-brass);
-  border-radius: 10px 10px 0 0;
-  padding: 5px 8px 6px;
+  border-radius: 12px 12px 0 0;
+  padding: 12px 8px calc(6px + var(--q-browser-bottom-gutter, 0px));
   box-shadow: 0 -10px 32px rgba(0, 0, 0, 0.6);
   overflow: visible;
 }
 
 .hand-dock.is-compact.is-expanded .hand-toolbar {
-  height: 26px;
-  padding-bottom: 4px;
+  height: 50px;
+  padding: 0 2px 6px;
+  gap: 6px;
   border-bottom: 1px solid var(--hairline-soft);
+}
+
+.hand-dock.is-compact.is-expanded .hand-title {
+  font-size: 11.5px;
 }
 
 .hand-dock.is-compact.is-expanded .hand-arc-slot {
@@ -6611,7 +6807,7 @@ button.bracket-badge-btn:hover:not(:disabled) {
 }
 
 .compact-float-chevron {
-  width: 32px;
+  width: 40px;
   height: 42px;
   padding: 0;
   border-radius: 0 10px 10px 0;
@@ -6626,6 +6822,59 @@ button.bracket-badge-btn:hover:not(:disabled) {
 .compact-float-chevron.is-open {
   background: var(--sig-brass);
   color: var(--on-brass);
+}
+
+/* Waiting on someone else (manual sandbox): slim, translucent pill so it never
+ * blankets your battlefield cards on the narrow cover screen. Still tappable. */
+.compact-float-priority.is-manual-idle .compact-float-split {
+  border-radius: 999px;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.35);
+  opacity: 0.86;
+}
+
+.compact-float-pass-btn.is-idle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 132px;
+  height: 34px;
+  padding: 0 10px 0 12px;
+  border-radius: 999px 0 0 999px;
+  background: rgba(28, 26, 23, 0.82);
+  color: var(--ink-sub);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+:root[data-theme="paper"] .compact-float-pass-btn.is-idle {
+  background: rgba(234, 229, 218, 0.9);
+}
+
+.compact-float-prio-tag {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: var(--ink-muted);
+}
+
+.compact-float-prio-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compact-float-priority.is-manual-idle .compact-float-chevron {
+  width: 34px;
+  height: 34px;
+  border-radius: 0 999px 999px 0;
+}
+
+.compact-float-priority.is-manual-idle .compact-yield-popover.is-float-popover {
+  bottom: 40px;
 }
 
 .compact-float-cancel-yield {
@@ -7823,13 +8072,159 @@ button.bracket-badge-btn:hover:not(:disabled) {
   padding: 8px 12px;
 }
 
+.opening-touch-hint {
+  display: none;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ink-muted);
+}
+
 @media (hover: none) {
   .opening-kbd-hint {
     display: none;
   }
+
+  .opening-touch-hint {
+    display: inline;
+  }
+
+  /* No sticky iOS :hover lift on tapped cards */
+  .opening-hand-card-slot:hover:not(.is-bottom-picked) {
+    transform: none;
+    border-color: transparent;
+  }
 }
 
+/* Long-pressing a card is "inspect" — suppress Safari's image callout / text selection. */
+.card-tile,
+.card-tile img,
+.card-zoom img,
+.opening-hand-card-slot {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
 
+/* ============================================================================
+ * TOUCH ERGONOMICS (coarse pointers on compact form factors)
+ * Grows the tiny 16–26px header / HUD / rail controls toward the 44pt guideline
+ * without stealing battlefield height: visuals grow modestly, and an invisible
+ * ::after pad extends each hit area into the surrounding row padding.
+ * ============================================================================ */
+@media (pointer: coarse) {
+  .ff-compact-portrait .compact-hud-icon-btn {
+    width: 38px;
+    height: 32px;
+    font-size: 15px;
+  }
 
+  .ff-compact-wide .compact-hud-icon-btn {
+    width: 44px;
+    height: 36px;
+    font-size: 15px;
+  }
 
+  .ff-compact-portrait .compact-turn-pill,
+  .ff-compact-portrait .compact-stack-hud-btn {
+    height: 30px;
+  }
 
+  .ff-compact-portrait .compact-header-row .zone-chip-btn,
+  .ff-compact-wide .compact-header-row .zone-chip-btn {
+    height: 22px;
+    padding: 0 6px;
+    font-size: 10px;
+  }
+
+  .ff-compact-portrait .compact-opp-switch-trigger,
+  .ff-compact-wide .compact-opp-switch-trigger {
+    height: 24px;
+  }
+
+  .ff-compact-portrait .compact-stat-btn,
+  .ff-compact-portrait .compact-opp-dots-btn,
+  .ff-compact-wide .compact-stat-btn,
+  .ff-compact-wide .compact-opp-dots-btn {
+    height: 22px;
+  }
+
+  .ff-compact-portrait .compact-opp-overflow-btn,
+  .ff-compact-wide .compact-opp-overflow-btn {
+    width: 30px;
+    height: 22px;
+  }
+
+  :is(.ff-compact-portrait, .ff-compact-wide)
+    :is(
+      .compact-header-row .zone-chip-btn,
+      .compact-opp-switch-trigger,
+      .compact-stat-btn,
+      .compact-opp-dots-btn,
+      .compact-opp-overflow-btn,
+      .compact-hud-icon-btn,
+      .compact-turn-pill,
+      .compact-stack-hud-btn
+    ) {
+    position: relative;
+  }
+
+  :is(.ff-compact-portrait, .ff-compact-wide)
+    :is(
+      .compact-header-row .zone-chip-btn,
+      .compact-opp-switch-trigger,
+      .compact-stat-btn,
+      .compact-opp-dots-btn,
+      .compact-opp-overflow-btn,
+      .compact-hud-icon-btn,
+      .compact-turn-pill,
+      .compact-stack-hud-btn
+    )::after {
+    content: '';
+    position: absolute;
+    inset: -3px -2px;
+  }
+
+  .ff-compact-portrait .compact-life-val,
+  .ff-compact-wide .compact-life-val {
+    padding: 4px 5px;
+  }
+
+  /* Popover / sheet rows: comfortable thumb targets */
+  .compact-yield-popover button {
+    min-height: 40px;
+    font-size: 12px;
+  }
+
+  .compact-sheet-mini-btn,
+  .compact-popover-close {
+    min-width: 34px;
+    height: 34px;
+  }
+
+  .compact-target-chip {
+    min-height: 34px;
+  }
+
+  /* Inner screen right action column */
+  .ff-compact-wide .compact-rail-pass-btn {
+    height: 44px;
+    font-size: 13px;
+  }
+
+  .ff-compact-wide .compact-rail-yield-btn,
+  .ff-compact-wide .compact-rail-hold-btn {
+    min-height: 32px;
+  }
+
+  .ff-compact-wide .compact-rail-step {
+    height: 24px;
+  }
+
+  .ff-compact-wide .compact-right-rail {
+    padding-bottom: calc(5px + var(--q-browser-bottom-gutter, 0px));
+  }
+
+  .ff-compact-wide .compact-left-rail {
+    padding-bottom: calc(4px + var(--q-browser-bottom-gutter, 0px));
+  }
+}

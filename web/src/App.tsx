@@ -3323,7 +3323,7 @@ export const App: React.FC = () => {
 
       {/* Isolated 2.5D velocity-tilted drag ghost & hover zoom */}
       <DragGhost />
-      <CardZoom />
+      <CardZoom formFactor={formFactor} />
 
       {contextMenu && view && (
         <ContextMenu

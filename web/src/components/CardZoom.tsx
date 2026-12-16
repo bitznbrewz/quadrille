@@ -6,11 +6,19 @@ import { useHoveredCard } from '../store/tableStore';
  * Isolated Hover Card Zoom Preview.
  * Subscribes directly to the store's `hover` channel so hovering any card
  * NEVER re-renders App, BoardSurface, PlayerArea, or CardTile!
+ *
+ * Compact form factors use fitted layouts instead of the desktop side dock:
+ *  - `compact-portrait` (~375pt cover screen): centered, viewport-clamped column.
+ *  - `compact-wide` (~530pt-tall inner screen): side-by-side image + text so the
+ *    full card never clips below the fold.
  */
-export const CardZoom: React.FC = () => {
+export const CardZoom: React.FC<{
+  formFactor?: 'desktop' | 'compact-wide' | 'compact-portrait';
+}> = ({ formFactor = 'desktop' }) => {
   const hovered = useHoveredCard();
   if (!hovered) return null;
 
+  const isCompact = formFactor !== 'desktop';
   const { card, activeFace: activeIdx, obj, anchorX, modalRect } = hovered;
   const face = activeFace(card, activeIdx);
   const largeImg = faceImageUrl(face, 'large');
@@ -21,7 +29,7 @@ export const CardZoom: React.FC = () => {
   // When hovering a card inside an open modal (e.g. Graveyard / Exile / Library),
   // dock the preview right beside the modal window at eye level when space allows.
   let modalStyle: React.CSSProperties | undefined;
-  if (modalRect) {
+  if (modalRect && !isCompact) {
     const zoomWidth = 262;
     const gap = 14;
     const margin = 16;
@@ -46,7 +54,9 @@ export const CardZoom: React.FC = () => {
 
   return (
     <div
-      className={`card-zoom ${modalStyle ? 'dock-modal' : dockLeft ? 'dock-left' : 'dock-right'}`}
+      className={`card-zoom ${modalStyle ? 'dock-modal' : dockLeft ? 'dock-left' : 'dock-right'} ${
+        isCompact ? `is-${formFactor}` : ''
+      }`}
       style={modalStyle}
     >
       {largeImg ? (
