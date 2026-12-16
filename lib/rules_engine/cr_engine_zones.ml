@@ -84,6 +84,7 @@ let check_trigger_condition
   =
   match cond with
   | Always -> true
+  | Controller_gained_three_life -> (player t controller).life_gained_this_turn >= 3
   | Opp_lost_at_least_2_life_this_turn ->
     List.exists (opponents_in_game t controller) ~f:(fun opp ->
       (player t opp).life_lost_this_turn >= 2)

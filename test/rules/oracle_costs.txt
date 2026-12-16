@@ -20,6 +20,7 @@ Bazaar Trader|{1}{R}|{0}|-
 Birgi, God of Storytelling|{2}{R}|-|-
 Bitter Triumph|{1}{B}|-|-
 Black Market Connections|{2}{B}|-|-
+Blazing Volley|{R}|-|-
 Bleachbone Verge|-|-|(Verge (always B) (conditional W) (requires (Plains Swamp)))
 Blind Obedience|{1}{W}|-|-
 Blood Moon|{2}{R}|-|-
@@ -52,6 +53,7 @@ Cryogen Relic|{1}{U}|{1}{U}|-
 Curiosity|{U}|-|-
 Cyclonic Rift|{1}{U}|-|-
 Damn|{B}{B}|-|-
+Darkslick Shores|-|-|(Simple_colors (U B))
 Darksteel Citadel|-|-|(Colorless (amount 1) (self_damage 0))
 Darksteel Mutation|{1}{W}|-|-
 Darkwater Catacombs|-|-|(Signet U B)
@@ -81,12 +83,14 @@ Exemplar of Light|{2}{W}{W}|-|-
 Exotic Orchard|-|-|Exotic_orchard
 Expressive Iteration|{U}{R}|-|-
 Exquisite Blood|{4}{B}|-|-
+Exsanguinate|{X}{B}{B}|-|-
 Faerie Mastermind|{1}{U}|{3}{U}|-
 Faithless Looting|{R}|-|-
 Farewell|{4}{W}{W}|-|-
 Fell the Profane|{2}{B}{B}|-|-
 Fellwar Stone|{2}|-|Exotic_orchard
 Fetid Heath|-|-|(Filter W B)
+Fevered Visions|{1}{U}{R}|-|-
 Fierce Guardianship|{2}{U}|-|-
 Fiery Islet|-|{1}|(Horizon (U R))
 Firebrand Archer|{1}{R}|-|-
@@ -100,6 +104,7 @@ Forked Bolt|{R}|-|-
 Frantic Search|{2}{U}|-|-
 Fumigate|{3}{W}{W}|-|-
 Geier Reach Sanitarium|-|{2}|(Colorless (amount 1) (self_damage 0))
+Gelectrode|{1}{U}{R}|{0}|-
 Generous Gift|{2}{W}|-|-
 Ghost Town|-|{0}|(Colorless (amount 1) (self_damage 0))
 Ghostly Prison|{2}{W}|-|-
@@ -128,6 +133,7 @@ Humility|{2}{W}{W}|-|-
 Ichor Wellspring|{2}|-|-
 Imotekh the Stormlord|{2}{B}{B}|-|-
 Imprisoned in the Moon|{2}{U}|-|-
+Indulging Patrician|{1}{W}{B}|-|-
 Infernal Grasp|{1}{B}|-|-
 Inspiring Statuary|{3}|-|-
 Instill Energy|{G}|{0}|-
@@ -271,12 +277,14 @@ Teferi's Protection|{2}{W}|-|-
 Temple Bell|{3}|{0}|-
 Tezzeret, Master of the Bridge|{4}{U}{B}|{0},{0},{0}|-
 The Council of Four|{3}{W}{U}|-|-
+The Gaffer|{2}{W}|-|-
 The Locust God|{4}{U}{R}|{2}{U}{R}|-
 The Reality Chip|{1}{U}|{2}{U}|-
 The Wind Crystal|{2}{W}{W}|{4}{W}{W}|-
 Their Name Is Death|{3}{B}{B}{B}|-|-
 Thermo-Alchemist|{1}{R}|{0}|-
 Thirst for Knowledge|{2}{U}|-|-
+Thought Monitor|{6}{U}|-|-
 Thought Vessel|{2}|-|(Colorless (amount 1) (self_damage 0))
 Thundering Falls|-|-|(Simple_colors (U R))
 Torrential Gearhulk|{4}{U}{U}|-|-

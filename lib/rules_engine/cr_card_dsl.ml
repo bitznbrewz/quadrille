@@ -501,6 +501,8 @@ module Effect = struct
     | Dawns_truce
     | Toxic_deluge
     | Debt_to_the_deathless
+    | Exsanguinate
+    | Fevered_visions_end_step
     | Batwing_brume
     | Chaos_warp
     | Gifts_ungiven
@@ -663,6 +665,7 @@ module Trigger_condition = struct
   type t =
     | Always
     | Opp_lost_at_least_2_life_this_turn
+    | Controller_gained_three_life
     | Self_has_at_least_counters of Counter_kind.t * int
   [@@deriving sexp, compare, equal]
 end
@@ -1056,9 +1059,17 @@ let mantle_pump =
   act ~label:"{3}, Untap: +2/+2" ~cost:{ Activation_cost.empty with mana = mc ~generic:3 [] } Mantle_pump
 ;;
 
+let ping =
+  act
+    ~label:"Deal 1 damage"
+    ~cost:{ Activation_cost.empty with tap_self = true }
+    ~target:Any_target
+    (Deal_damage_to_target 1)
+;;
+
 let all_card_defs : Card_def.t list =
   let open Card.Color in
-  [ (* ==================== 72 LANDS + FOREST ==================== *)
+  [ (* ==================== LANDS ==================== *)
     basic_land "Plains" Plains
   ; basic_land "Island" Island
   ; basic_land "Swamp" Swamp
@@ -1132,6 +1143,7 @@ let all_card_defs : Card_def.t list =
   ; slow_land "Sundown Pass" R W
   ; fast_land "Concealed Courtyard" W B
   ; fast_land "Spirebluff Canal" U R
+  ; fast_land "Darkslick Shores" U B
   ; check_land "Clifftop Retreat" Mountain Plains
   ; check_land "Drowned Catacomb" Island Swamp
   ; check_land "Glacial Fortress" Plains Island
@@ -1343,7 +1355,7 @@ let all_card_defs : Card_def.t list =
             (Draw 1)
         ]
 
-  (* ==================== 48 ARTIFACTS ==================== *)
+  (* ==================== ARTIFACTS ==================== *)
   ; base_def ~coverage:Full "Sol Ring" ~mana_abilities:[ Colorless { amount = 2; self_damage = 0 } ]
   ; base_def ~coverage:Full "Arcane Signet" ~mana_abilities:[ Command_tower ]
   ; base_def ~coverage:Full "Fellwar Stone" ~mana_abilities:[ Exotic_orchard ]
@@ -1735,7 +1747,11 @@ let all_card_defs : Card_def.t list =
       "Wedding Ring"
       ~triggers:[ trig ~label:"Wedding Ring copy" ~target:Opponent_player On_etb_self Wedding_ring_etb ]
 
-  (* ==================== 29 ENCHANTMENTS + CR STAPLES ==================== *)
+  (* ==================== ENCHANTMENTS + CR STAPLES ==================== *)
+  ; base_def
+      ~coverage:Full
+      "Fevered Visions"
+      ~triggers:[ trig ~label:"Fevered Visions" On_each_end_step Fevered_visions_end_step ]
   ; base_def
       ~coverage:Full
       "Authority of the Consuls"
@@ -1933,7 +1949,39 @@ let all_card_defs : Card_def.t list =
   ; base_def ~coverage:Full "Rest in Peace" ~statics:[ Rest_in_peace_exile_gy ]
   ; base_def ~coverage:Full "Boomerang" ~spell_target:Target_permanent ~spell_effect:Bounce_target
 
-  (* ==================== 76 CREATURES ==================== *)
+  (* ==================== CREATURES ==================== *)
+  ; base_def
+      ~coverage:Full
+      "Thought Monitor"
+      ~extra_keywords:[ Flying; Affinity_for_artifacts ]
+      ~triggers:[ trig ~label:"Thought Monitor" On_etb_self (Draw 2) ]
+  ; base_def
+      ~coverage:Full
+      "The Gaffer"
+      ~triggers:
+        [ trig
+            ~label:"The Gaffer"
+            ~condition:Controller_gained_three_life
+            On_each_end_step
+            (Draw 1)
+        ]
+  ; base_def
+      ~coverage:Full
+      "Indulging Patrician"
+      ~extra_keywords:[ Flying; Lifelink ]
+      ~triggers:
+        [ trig
+            ~label:"Indulging Patrician"
+            ~condition:Controller_gained_three_life
+            On_your_end_step
+            (Each_opp_loses_life 3)
+        ]
+  ; base_def
+      ~coverage:Full
+      "Gelectrode"
+      ~triggers:
+        [ trig ~label:"Untap Gelectrode" On_you_cast_instant_or_sorcery (May Untap_self) ]
+      ~activated:[ ping ]
   ; base_def
       ~coverage:Full
       "Ancient Stone Idol"
@@ -2093,13 +2141,7 @@ let all_card_defs : Card_def.t list =
       "Goblin Sharpshooter"
       ~statics:[ Doesnt_untap_in_untap_step ]
       ~triggers:[ trig ~label:"Goblin Sharpshooter untap" On_dies_any_creature Untap_self ]
-      ~activated:
-        [ act
-            ~label:"Deal 1 damage"
-            ~cost:{ Activation_cost.empty with tap_self = true }
-            ~target:Any_target
-            (Deal_damage_to_target 1)
-        ]
+      ~activated:[ ping ]
   ; base_def
       ~coverage:Full
       "Golbez, Crystal Collector"
@@ -2600,7 +2642,7 @@ let all_card_defs : Card_def.t list =
             (Activate_donation (`Zedruu, None))
         ]
 
-  (* ==================== 42 INSTANTS ==================== *)
+  (* ==================== INSTANTS ==================== *)
   ; base_def
       ~coverage:Full
       "An Offer You Can't Refuse"
@@ -2858,7 +2900,13 @@ let all_card_defs : Card_def.t list =
       ~spell_target:Target_creature_or_enchantment
       ~spell_effect:(Sequence [ Destroy_target { cant_regenerate = false }; Lose_life 2 ])
 
-  (* ==================== 34 SORCERIES ==================== *)
+  (* ==================== SORCERIES ==================== *)
+  ; base_def
+      ~coverage:Full
+      "Exsanguinate"
+      ~mana_cost_override:(mc ~x_count:1 [ B; B ])
+      ~spell_effect:Exsanguinate
+  ; base_def ~coverage:Full "Blazing Volley" ~spell_effect:(Deal_damage_each_opp_creature 1)
   ; base_def ~coverage:Full "Approach of the Second Sun" ~spell_effect:Approach_of_the_second_sun
   ; base_def
       ~coverage:Full

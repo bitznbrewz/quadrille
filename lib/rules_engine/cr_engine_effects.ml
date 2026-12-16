@@ -1434,6 +1434,26 @@ let rec resolve_effect
         ~filter:All_creatures
         ~modification:(Modify_pt (-x, -x));
     sprintf "Toxic Deluge: all creatures get -%d/-%d until EOT" x x
+  | Exsanguinate ->
+    resolve_effect t ~controller ~source_id ~source_name ~target ~x_value ~trigger_amount
+      ~affected_seat (Drain_each_opponent (Int.max 0 x_value))
+  | Fevered_visions_end_step ->
+    let active = t.active_seat in
+    draw_one t active;
+    if not (Seat.equal controller active) && List.length (player t active).hand >= 4
+    then
+      ignore
+        (deal_damage
+           t
+           ~source_id:(Some source_id)
+           ~source_controller:controller
+           ~source_name
+           ~target:(Player active)
+           ~amount:2
+           ~is_combat:false
+           ()
+         : int);
+    source_name
   | Debt_to_the_deathless ->
     let drain = Int.max 0 x_value * 2 in
     let gained = ref 0 in

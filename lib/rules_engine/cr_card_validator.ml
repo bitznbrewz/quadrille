@@ -333,6 +333,8 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
         | Teferis_protection
         | Clever_concealment
         | Dawns_truce
+        | Exsanguinate
+        | Fevered_visions_end_step
         | Debt_to_the_deathless
         | Batwing_brume
         | Promise_of_loyalty
@@ -508,7 +510,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
             label)
      | _ -> ());
     (match tr.condition with
-     | Always | Opp_lost_at_least_2_life_this_turn -> ()
+     | Always | Controller_gained_three_life | Opp_lost_at_least_2_life_this_turn -> ()
      | Self_has_at_least_counters (_, n) ->
        check_nonneg ~label:(label ^ ".condition.count") n);
     (match tr.optional_payment with

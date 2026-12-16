@@ -268,6 +268,8 @@ module Effect : sig
     | Dawns_truce
     | Toxic_deluge
     | Debt_to_the_deathless
+    | Exsanguinate
+    | Fevered_visions_end_step
     | Batwing_brume
     | Chaos_warp
     | Gifts_ungiven
@@ -427,6 +429,7 @@ module Trigger_condition : sig
   type t =
     | Always
     | Opp_lost_at_least_2_life_this_turn
+    | Controller_gained_three_life
     | Self_has_at_least_counters of Counter_kind.t * int
   [@@deriving sexp, compare, equal]
 end
