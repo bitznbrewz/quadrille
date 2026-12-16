@@ -96,14 +96,16 @@ type equipment_choice =
   | Attach_to_soldier of Ids.Card_instance_id.t
   | Put_equipment
 
-type player_choice =
-  | Kwain_draw
-  | Loot_discard of { treasure : bool }
-  | Pendant_land
+type resolution_context =
+  Ids.Stack_item_id.t * Seat.t * string * Event.Resolution_deed.t list ref
+
+type choice_origin =
+  | Standalone
+  | During_resolution of resolution_context
+  | Damage_replacement of resolution_context option
 
 type choice_continuation =
-  | Resume_choice of { replacement : bool; resume : int list -> unit }
-  | Choose_for_players of player_choice * Seat.t list * Ids.Card_instance_id.t list
+  | Resume_choice of { origin : choice_origin; resume : int list -> unit }
   | Choose_search_land of Ids.Card_instance_id.t list * bool
   | Choose_library_end of Ids.Card_instance_id.t
   | Choose_waker_card of Ids.Card_instance_id.t list
@@ -317,8 +319,7 @@ type t =
   ; mutable utterances_spoken : int
   ; mutable illegal_actions_rejected : int
   ; mutable check_invariants : bool
-  ; mutable resolving_stack_context :
-      (Ids.Stack_item_id.t * Seat.t * string * Event.Resolution_deed.t list ref) option
+  ; mutable resolving_stack_context : resolution_context option
   }
 
 val split_n : 'a list -> int -> 'a list * 'a list
@@ -344,7 +345,8 @@ val prev_alive_seat : t -> Seat.t -> Seat.t option
 val reject : t -> Seat.t -> string -> ('a, string) Result.t
 val is_high_leverage_card : Card.Oracle_card.t -> from_command_zone:bool -> bool
 
-val awaiting_replacement : t -> bool
+val pending_choice_origin : t -> choice_origin
+val resume_choice : t -> choice_origin -> (int list -> unit) -> int list -> unit
 val choose : ?replacement:bool -> t -> Seat.t -> string -> min:int -> max:int -> string list -> (int list -> unit) -> unit
 val choose_one : ?replacement:bool -> t -> Seat.t -> string -> string list -> (int -> unit) -> unit
 val choose_cards : t -> Seat.t -> string -> min:int -> max:int -> Ids.Card_instance_id.t list -> (Ids.Card_instance_id.t list -> unit) -> unit

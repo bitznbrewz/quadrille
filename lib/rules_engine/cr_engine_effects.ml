@@ -51,26 +51,36 @@ let add_eot_effect t ~source_id ~source_controller ~filter ~modification =
   | _ -> ()
 ;;
 
-let rec prompt_players t choice seats =
+(* A land can require another choice before the next player even draws.
+   Use the same continuation as Sequence so no prompt can be overwritten. *)
+let rec for_players t seats ~f =
   match seats with
   | [] -> ()
   | seat :: rest ->
-    let p = player t seat in
-    let names ids = List.map ids ~f:(fun id -> (obj_exn t id).oracle.name) in
-    let ids, header, options =
-      match choice with
-      | Kwain_draw -> [], "Kwain — draw a card and gain 1 life?", [ "Draw"; "Decline" ]
-      | Loot_discard _ -> p.hand, "Choose a card to discard", names p.hand
-      | Pendant_land ->
-        if p.alive then draw_one t seat;
-        let ids = List.filter p.hand ~f:(fun id -> Card.Oracle_card.is_land (obj_exn t id).oracle) in
-        ids, "Pendant of Prosperity — put a land onto the battlefield?", names ids @ [ "Decline" ]
-    in
-    if not p.alive || List.is_empty options || (List.is_empty ids && (match choice with Pendant_land -> true | _ -> false))
-    then prompt_players t choice rest
-    else (
-      t.pending_prompt <- Some (seat, Choose_options { header; min_choices = 1; max_choices = 1; options });
-      t.pending_continuation <- Some (Choose_for_players (choice, rest, ids)))
+    if (player t seat).alive then f seat;
+    after_choice t (fun () -> for_players t rest ~f)
+;;
+
+let loot_discard t ~treasure seat =
+  let hand = (player t seat).hand in
+  let options = List.map hand ~f:(fun id -> (obj_exn t id).oracle.name) in
+  choose_one t seat "Choose a card to discard" options (fun i ->
+    let obj = obj_exn t (List.nth_exn hand i) in
+    ignore (move_object_to_zone t obj ~to_zone:Graveyard () : Zone.t);
+    if treasure then ignore (create_token t ~controller:seat Dsl.Token_spec.treasure : Cr_object.t))
+;;
+
+let pendant_land t seat =
+  draw_one t seat;
+  let lands = List.filter_map (player t seat).hand ~f:(fun id ->
+    let obj = obj_exn t id in
+    Option.some_if (Card.Oracle_card.is_land obj.oracle) obj) in
+  if not (List.is_empty lands) then (
+    let options = List.map lands ~f:(fun obj -> obj.oracle.name) @ [ "Decline" ] in
+    choose_one t seat "Pendant of Prosperity — put a land onto the battlefield?" options (fun i ->
+      Option.iter (List.nth lands i) ~f:(fun obj ->
+        remove_from_zone t obj;
+        enter_battlefield_object t obj ~controller:seat ~aura_target:None ())))
 ;;
 
 let rec resolve_effect
@@ -749,11 +759,11 @@ let rec resolve_effect
   | Each_player_loots ->
     let seats = apnap_order_in_game t ~active:t.active_seat in
     List.iter seats ~f:(draw_one t);
-    prompt_players t (Loot_discard { treasure = false }) seats;
+    for_players t seats ~f:(loot_discard t ~treasure:false);
     "Each player draws and discards"
   | Choose_loot { treasure } ->
     draw_one t controller;
-    prompt_players t (Loot_discard { treasure }) [ controller ];
+    loot_discard t ~treasure controller;
     "Draw and discard"
   | Loot { draw = count; discard = n } ->
     draw count;
@@ -1954,10 +1964,14 @@ let rec resolve_effect
     gain_life t controller x ~reason:"Tezzeret, Master of the Bridge";
     sprintf "Tezzeret +2: dealt %d to each opponent and gained %d life" x x
   | Pendant_of_prosperity_activate ->
-    prompt_players t Pendant_land [ controller; (obj_exn t source_id).owner ];
+    for_players t [ controller; (obj_exn t source_id).owner ] ~f:(pendant_land t);
     "Pendant of Prosperity activated"
   | Kwain_activate ->
-    prompt_players t Kwain_draw (apnap_order_in_game t ~active:t.active_seat);
+    for_players t (apnap_order_in_game t ~active:t.active_seat) ~f:(fun seat ->
+      choose_one t seat "Kwain — draw a card and gain 1 life?" [ "Draw"; "Decline" ] (fun i ->
+        if i = 0 then (
+          draw_one t seat;
+          gain_life t seat 1 ~reason:"Kwain, Itinerant Meddler")));
     "Each player may draw and gain 1 life"
   | Loran_activate ->
     draw_one t controller;

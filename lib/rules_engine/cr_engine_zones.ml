@@ -1308,7 +1308,7 @@ let eliminate_player t seat reason =
         if obj_removed then clear_pending_prompt ()
       | Some (Opening_keep_or_mull { seat = op_seat } | Opening_bottom { seat = op_seat; _ })
         -> if not (player t op_seat).alive then clear_pending_prompt ()
-      | Some (Resume_choice _ | Choose_for_players _ | Choose_search_land _ | Choose_library_order _ | Choose_equipment _ | Choose_library_end _ | Choose_waker_card _) -> ()
+      | Some (Resume_choice _ | Choose_search_land _ | Choose_library_order _ | Choose_equipment _ | Choose_library_end _ | Choose_waker_card _) -> ()
     );
     ignore (emit t (Player_eliminated { seat; reason }) : Ids.Event_seq.t))
 ;;
@@ -1842,15 +1842,16 @@ let flush_triggers_apnap t =
 ;;
 
 let run_sbas_and_flush t =
-  (* A replacement decision is still part of the event (CR 510.2, 614, 704.3).
-     Finish it before eliminating players or stacking simultaneous triggers. *)
-  if not (awaiting_replacement t)
-  then (
+  (* CR 603.3, 704.4. A suspended effect or damage event is still in
+     progress. Its triggers wait until the last nested choice is complete. *)
+  match pending_choice_origin t with
+  | During_resolution _ | Damage_replacement _ -> ()
+  | Standalone ->
     run_sbas t;
     (* Placing a triggered ability with a target on the stack can itself
        trigger ward. Finish those batches before returning priority. *)
     while Option.is_none t.outcome && not (List.is_empty t.pending_triggers) do
       flush_triggers_apnap t;
       run_sbas t
-    done)
+    done
 ;;

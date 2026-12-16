@@ -162,7 +162,6 @@ let invariant (t : t) : unit =
            | Choose_library_end _
            | Choose_waker_card _
            | Resume_choice _
-           | Choose_for_players _
            | Choose_search_land _
            | Choose_library_order _
            | Choose_equipment _
@@ -186,16 +185,15 @@ let invariant (t : t) : unit =
           failwithf "Eliminated player %s was asked for %s" (Seat.to_string prompt_seat) kind ());
         assert (List.mem t.seats t.active_seat ~equal:Seat.equal);
         assert (List.mem t.seats t.priority_seat ~equal:Seat.equal);
-        (if awaiting_replacement t
-         then (
-           (* Simultaneous damage triggers must wait for the replacement. *)
-           (match prompt with
-            | Choose_options { min_choices = 1; max_choices = 1; _ } -> ()
-            | _ -> failwith "Expected a replacement decision");
+        (match pending_choice_origin t, prompt with
+         | Standalone, _ -> assert (List.is_empty t.pending_triggers)
+         | Damage_replacement _, Choose_options { min_choices = 1; max_choices = 1; _ }
+         | During_resolution _, Choose_options _ ->
            List.iter t.pending_triggers ~f:(fun tr ->
              assert (player t tr.controller).alive;
-             assert (Option.is_some (find_obj t tr.source_id))))
-         else assert (List.is_empty t.pending_triggers));
+             assert (Option.is_some (find_obj t tr.source_id)))
+         | Damage_replacement _, _ | During_resolution _, _ ->
+           failwith "Expected a suspended effect or replacement choice");
         List.iter t.seats ~f:(fun s ->
           let p = player t s in
           let assert_no_tokens ids =

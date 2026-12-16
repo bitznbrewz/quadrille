@@ -95,14 +95,16 @@ type equipment_choice =
   | Attach_to_soldier of Ids.Card_instance_id.t
   | Put_equipment
 
-type player_choice =
-  | Kwain_draw
-  | Loot_discard of { treasure : bool }
-  | Pendant_land
+type resolution_context =
+  Ids.Stack_item_id.t * Seat.t * string * Event.Resolution_deed.t list ref
+
+type choice_origin =
+  | Standalone
+  | During_resolution of resolution_context
+  | Damage_replacement of resolution_context option
 
 type choice_continuation =
-  | Resume_choice of { replacement : bool; resume : int list -> unit }
-  | Choose_for_players of player_choice * Seat.t list * Ids.Card_instance_id.t list
+  | Resume_choice of { origin : choice_origin; resume : int list -> unit }
   | Choose_search_land of Ids.Card_instance_id.t list * bool
   | Choose_library_end of Ids.Card_instance_id.t
   | Choose_waker_card of Ids.Card_instance_id.t list
@@ -320,8 +322,7 @@ type t =
   ; mutable utterances_spoken : int
   ; mutable illegal_actions_rejected : int
   ; mutable check_invariants : bool
-  ; mutable resolving_stack_context :
-      (Ids.Stack_item_id.t * Seat.t * string * Event.Resolution_deed.t list ref) option
+  ; mutable resolving_stack_context : resolution_context option
   }
 
 let player t seat = t.players.(Seat.to_int seat)
@@ -453,10 +454,23 @@ let reject t seat reason =
 
 (* Decisions suspend resolution locally. Only the ordered option indices travel
    over the wire and into the replay. Never capture an external source of state. *)
-let awaiting_replacement t =
+let pending_choice_origin t =
   match t.pending_continuation with
-  | Some (Resume_choice { replacement = true; _ }) -> true
-  | _ -> false
+  | Some (Resume_choice { origin; _ }) -> origin
+  | _ -> Standalone
+;;
+
+(* Restore the stack context around the entire chain, including subsequent
+   players and any decisions caused by their actions. *)
+let resume_choice t origin resume indices =
+  let previous = t.resolving_stack_context in
+  t.resolving_stack_context <-
+    (match origin with
+     | Standalone -> None
+     | During_resolution context -> Some context
+     | Damage_replacement context -> context);
+  Exn.protect ~f:(fun () -> resume indices)
+    ~finally:(fun () -> t.resolving_stack_context <- previous)
 ;;
 
 let choose ?(replacement = false) t seat header ~min ~max options resume =
@@ -464,16 +478,15 @@ let choose ?(replacement = false) t seat header ~min ~max options resume =
   let min_choices = Int.min min max_choices in
   if max_choices = 0 then resume []
   else (
-    assert (Option.is_none t.pending_prompt);
+    assert (Option.is_none t.pending_prompt && Option.is_none t.pending_continuation);
     t.pending_prompt <- Some (seat, Choose_options { header; min_choices; max_choices; options });
-    let context = t.resolving_stack_context in
-    let resume indices =
-      let previous = t.resolving_stack_context in
-      t.resolving_stack_context <- context;
-      Exn.protect ~f:(fun () -> resume indices)
-        ~finally:(fun () -> t.resolving_stack_context <- previous)
+    let origin =
+      match replacement, t.resolving_stack_context with
+      | true, context -> Damage_replacement context
+      | false, Some context -> During_resolution context
+      | false, None -> Standalone
     in
-    t.pending_continuation <- Some (Resume_choice { replacement; resume }))
+    t.pending_continuation <- Some (Resume_choice { origin; resume }))
 ;;
 
 let choose_one ?replacement t seat header options f =
@@ -490,11 +503,11 @@ let choose_cards t seat header ~min ~max ids f =
 
 let rec after_choice t f =
   match t.pending_continuation with
-  | Some (Resume_choice { replacement; resume }) ->
+  | Some (Resume_choice { origin; resume }) ->
     let resume indices =
       resume indices;
       after_choice t f
     in
-    t.pending_continuation <- Some (Resume_choice { replacement; resume })
+    t.pending_continuation <- Some (Resume_choice { origin; resume })
   | _ -> f ()
 ;;

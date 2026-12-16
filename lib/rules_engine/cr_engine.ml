@@ -1095,8 +1095,8 @@ let rec apply_action_inner t seat (action : Action.t) =
           t.pending_continuation <- None;
           let res =
             match saved_cont with
-           | Some (Resume_choice { resume; _ }) ->
-             resume indices;
+           | Some (Resume_choice { origin; resume }) ->
+             resume_choice t origin resume indices;
              run_sbas_and_flush t;
              Ok ()
            | Some
@@ -1326,25 +1326,6 @@ let rec apply_action_inner t seat (action : Action.t) =
                enter_battlefield_object t obj ~controller:seat ~aura_target:None ~force_tapped:tapped ());
              let p = player t seat in
              p.library <- shuffle_ids t.rng p.library;
-             run_sbas_and_flush t;
-             Ok ()
-           | Some (Choose_for_players (choice, rest, ids)) ->
-             let idx = List.hd_exn indices in
-             (match choice with
-              | Kwain_draw ->
-                if idx = 0 then (
-                  draw_one t seat;
-                  gain_life t seat 1 ~reason:"Kwain, Itinerant Meddler")
-              | Loot_discard { treasure } ->
-                let obj = obj_exn t (List.nth_exn ids idx) in
-                ignore (move_object_to_zone t obj ~to_zone:Graveyard () : Zone.t);
-                if treasure then ignore (create_token t ~controller:seat Dsl.Token_spec.treasure : Cr_object.t)
-              | Pendant_land ->
-                Option.iter (List.nth ids idx) ~f:(fun id ->
-                  let obj = obj_exn t id in
-                  remove_from_zone t obj;
-                  enter_battlefield_object t obj ~controller:seat ~aura_target:None ()));
-             prompt_players t choice rest;
              run_sbas_and_flush t;
              Ok ()
            | Some (Choose_library_end id) ->
