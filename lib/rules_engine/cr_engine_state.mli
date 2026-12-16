@@ -102,7 +102,7 @@ type player_choice =
   | Pendant_land
 
 type choice_continuation =
-  | Resume_choice of (int list -> unit)
+  | Resume_choice of { replacement : bool; resume : int list -> unit }
   | Choose_for_players of player_choice * Seat.t list * Ids.Card_instance_id.t list
   | Choose_search_land of Ids.Card_instance_id.t list * bool
   | Choose_library_end of Ids.Card_instance_id.t
@@ -344,7 +344,8 @@ val prev_alive_seat : t -> Seat.t -> Seat.t option
 val reject : t -> Seat.t -> string -> ('a, string) Result.t
 val is_high_leverage_card : Card.Oracle_card.t -> from_command_zone:bool -> bool
 
-val choose : t -> Seat.t -> string -> min:int -> max:int -> string list -> (int list -> unit) -> unit
-val choose_one : t -> Seat.t -> string -> string list -> (int -> unit) -> unit
+val awaiting_replacement : t -> bool
+val choose : ?replacement:bool -> t -> Seat.t -> string -> min:int -> max:int -> string list -> (int list -> unit) -> unit
+val choose_one : ?replacement:bool -> t -> Seat.t -> string -> string list -> (int -> unit) -> unit
 val choose_cards : t -> Seat.t -> string -> min:int -> max:int -> Ids.Card_instance_id.t list -> (Ids.Card_instance_id.t list -> unit) -> unit
 val after_choice : t -> (unit -> unit) -> unit

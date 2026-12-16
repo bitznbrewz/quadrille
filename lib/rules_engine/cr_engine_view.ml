@@ -186,7 +186,16 @@ let invariant (t : t) : unit =
           failwithf "Eliminated player %s was asked for %s" (Seat.to_string prompt_seat) kind ());
         assert (List.mem t.seats t.active_seat ~equal:Seat.equal);
         assert (List.mem t.seats t.priority_seat ~equal:Seat.equal);
-        assert (List.is_empty t.pending_triggers);
+        (if awaiting_replacement t
+         then (
+           (* Simultaneous damage triggers must wait for the replacement. *)
+           (match prompt with
+            | Choose_options { min_choices = 1; max_choices = 1; _ } -> ()
+            | _ -> failwith "Expected a replacement decision");
+           List.iter t.pending_triggers ~f:(fun tr ->
+             assert (player t tr.controller).alive;
+             assert (Option.is_some (find_obj t tr.source_id))))
+         else assert (List.is_empty t.pending_triggers));
         List.iter t.seats ~f:(fun s ->
           let p = player t s in
           let assert_no_tokens ids =

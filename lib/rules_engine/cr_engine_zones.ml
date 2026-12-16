@@ -904,10 +904,10 @@ and deal_damage
         | Transfer_control_to_opponent oid ->
           (match find_obj t oid with
            | Some obj ->
-             let old_ctrl = obj.controller in
-             let opponents = opponents_in_game t old_ctrl in
              after_choice t (fun () ->
-               choose_one t old_ctrl "Khârn — choose an opponent to gain control"
+               let old_ctrl = obj.controller in
+               let opponents = opponents_in_game t old_ctrl in
+               choose_one ~replacement:true t old_ctrl "Khârn — choose an opponent to gain control"
                  (List.map opponents ~f:Seat.to_string) (fun i ->
                    let new_ctrl = List.nth_exn opponents i in
                    fire_triggers_for_event t ~event:On_lose_control_of_self ~only_source:oid ();
@@ -917,6 +917,7 @@ and deal_damage
                      ; modification = Set_controller new_ctrl; from_static_ability = false }
                      :: t.active_effects;
                    obj.controller <- new_ctrl;
+                   remove_from_combat t oid;
                    obj.summoning_sick <- true))
            | None -> ())
         | Sokrates_draw { attacker_controller; defender; amount = draw_n } ->
@@ -1841,11 +1842,15 @@ let flush_triggers_apnap t =
 ;;
 
 let run_sbas_and_flush t =
-  run_sbas t;
-  (* Placing a triggered ability with a target on the stack can itself
-     trigger ward. Finish those batches before returning priority. *)
-  while Option.is_none t.outcome && not (List.is_empty t.pending_triggers) do
-    flush_triggers_apnap t;
-    run_sbas t
-  done
+  (* A replacement decision is still part of the event (CR 510.2, 614, 704.3).
+     Finish it before eliminating players or stacking simultaneous triggers. *)
+  if not (awaiting_replacement t)
+  then (
+    run_sbas t;
+    (* Placing a triggered ability with a target on the stack can itself
+       trigger ward. Finish those batches before returning priority. *)
+    while Option.is_none t.outcome && not (List.is_empty t.pending_triggers) do
+      flush_triggers_apnap t;
+      run_sbas t
+    done)
 ;;

@@ -1095,7 +1095,7 @@ let rec apply_action_inner t seat (action : Action.t) =
           t.pending_continuation <- None;
           let res =
             match saved_cont with
-           | Some (Resume_choice resume) ->
+           | Some (Resume_choice { resume; _ }) ->
              resume indices;
              run_sbas_and_flush t;
              Ok ()

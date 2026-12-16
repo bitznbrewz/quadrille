@@ -101,7 +101,7 @@ type player_choice =
   | Pendant_land
 
 type choice_continuation =
-  | Resume_choice of (int list -> unit)
+  | Resume_choice of { replacement : bool; resume : int list -> unit }
   | Choose_for_players of player_choice * Seat.t list * Ids.Card_instance_id.t list
   | Choose_search_land of Ids.Card_instance_id.t list * bool
   | Choose_library_end of Ids.Card_instance_id.t
@@ -453,7 +453,13 @@ let reject t seat reason =
 
 (* Decisions suspend resolution locally. Only the ordered option indices travel
    over the wire and into the replay. Never capture an external source of state. *)
-let choose t seat header ~min ~max options resume =
+let awaiting_replacement t =
+  match t.pending_continuation with
+  | Some (Resume_choice { replacement = true; _ }) -> true
+  | _ -> false
+;;
+
+let choose ?(replacement = false) t seat header ~min ~max options resume =
   let max_choices = Int.min max (List.length options) in
   let min_choices = Int.min min max_choices in
   if max_choices = 0 then resume []
@@ -461,15 +467,17 @@ let choose t seat header ~min ~max options resume =
     assert (Option.is_none t.pending_prompt);
     t.pending_prompt <- Some (seat, Choose_options { header; min_choices; max_choices; options });
     let context = t.resolving_stack_context in
-    t.pending_continuation <- Some (Resume_choice (fun indices ->
+    let resume indices =
       let previous = t.resolving_stack_context in
       t.resolving_stack_context <- context;
       Exn.protect ~f:(fun () -> resume indices)
-        ~finally:(fun () -> t.resolving_stack_context <- previous))))
+        ~finally:(fun () -> t.resolving_stack_context <- previous)
+    in
+    t.pending_continuation <- Some (Resume_choice { replacement; resume }))
 ;;
 
-let choose_one t seat header options f =
-  choose t seat header ~min:1 ~max:1 options (function i :: _ -> f i | [] -> ())
+let choose_one ?replacement t seat header options f =
+  choose ?replacement t seat header ~min:1 ~max:1 options (function i :: _ -> f i | [] -> ())
 ;;
 
 let choose_cards t seat header ~min ~max ids f =
@@ -482,9 +490,11 @@ let choose_cards t seat header ~min ~max ids f =
 
 let rec after_choice t f =
   match t.pending_continuation with
-  | Some (Resume_choice resume) ->
-    t.pending_continuation <- Some (Resume_choice (fun indices ->
+  | Some (Resume_choice { replacement; resume }) ->
+    let resume indices =
       resume indices;
-      after_choice t f))
+      after_choice t f
+    in
+    t.pending_continuation <- Some (Resume_choice { replacement; resume })
   | _ -> f ()
 ;;

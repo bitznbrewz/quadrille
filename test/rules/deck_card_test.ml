@@ -962,3 +962,53 @@ let%test_unit "a surviving player's ability stays on the stack when its source o
   I.resolve_all_stack t;
   assert (I.life t Seat_2 = 39)
 ;;
+
+let%test_unit "Khârn's replacement is chosen before simultaneous lethal damage \
+               eliminates the recipient"
+  =
+  let t = setup () in
+  I.set_life t Seat_1 1;
+  let kharn = put t (mk_card ~power:5 ~toughness:1 "Khârn the Betrayer") in
+  let unblocked = creature t "Unblocked" 1 in
+  let blocker =
+    I.put_on_battlefield t ~owner:Seat_1 (mk_card ~power:1 ~toughness:2 "Blocker")
+  in
+  ignore
+    (I.put_on_battlefield
+       t
+       ~owner:Seat_3
+       (mk_card ~power:2 ~toughness:4 "Nelly Borca, Impulsive Accuser")
+     : Cr_object.t);
+  let nelly_before = List.length (I.hand t Seat_3) in
+  let before = List.length (I.hand t Seat_0) in
+  I.set_phase t ~active:Seat_0 Declare_attackers;
+  ignore (Cr_engine.advance t : Engine_intf.Step_result.t);
+  action
+    t
+    (Declare_attackers
+       [ { attacker = kharn.id; defender = Seat_1 }
+       ; { attacker = unblocked.id; defender = Seat_1 }
+       ]);
+  ignore
+    (pass_until_phase_or_prompt t ~stop_on:(fun _ p ->
+       match p with
+       | Declare_blockers _ -> true
+       | _ -> false)
+     : Engine_intf.Step_result.t);
+  Cr_engine.apply_action
+    t
+    Seat_1
+    (Declare_blockers [ { blocker = blocker.id; attacker = kharn.id } ])
+  |> Result.ok_or_failwith;
+  advance_to t Combat_damage;
+  assert (I.is_alive t Seat_1);
+  choose t [ Seat.to_string Seat_1 ];
+  assert ((not (I.is_alive t Seat_1)) && Seat.equal (eval t kharn).controller Seat_0);
+  assert (
+    not
+      (List.exists (I.combat_attackers t) ~f:(fun (id, _) ->
+         Ids.Card_instance_id.equal id kharn.id)));
+  I.resolve_all_stack t;
+  assert (List.length (I.hand t Seat_3) = nelly_before + 1);
+  assert (List.length (I.hand t Seat_0) = before + 3)
+;;
