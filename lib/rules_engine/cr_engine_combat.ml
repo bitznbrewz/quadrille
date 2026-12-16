@@ -268,6 +268,22 @@ let empty_all_pools_between_steps t =
   Array.iter t.players ~f:(fun p -> Mana_pool.empty_between_steps p.mana_pool)
 ;;
 
+(* CR 702.26n. Only reaching a departed player's place in the normal turn
+   order moves their pending returns to the next untap. Extra turns do not
+   advance this schedule. *)
+let next_regular_turn t ~after =
+  let next = next_alive_seat t after in
+  Option.iter next ~f:(fun seat ->
+    let incoming = player t seat in
+    Seat.apnap_order ~active:(Seat.next after)
+    |> List.take_while ~f:(fun s -> not (Seat.equal s seat))
+    |> List.iter ~f:(fun s ->
+      let skipped = player t s in
+      incoming.phase_in_at_untap <- skipped.phase_in_at_untap @ incoming.phase_in_at_untap;
+      skipped.phase_in_at_untap <- []));
+  next
+;;
+
 let advance_phase t =
   empty_all_pools_between_steps t;
   (* CR 510.4: After first-strike combat damage priority round ends, stay in Combat_damage
@@ -436,7 +452,7 @@ let advance_phase t =
         | [] ->
           let resume = Option.value t.resume_turn ~default:act in
           t.resume_turn <- None;
-          next_alive_seat t resume
+          next_regular_turn t ~after:resume
         | seat :: rest ->
           t.extra_turns <- rest;
           let rules = collect_replacement_rules t () in
@@ -481,15 +497,20 @@ let perform_untap_step t =
   let act_p = player t act in
   act_p.standing_yield <- None;
   act_p.teferis_protection_active <- false;
-  let returning = act_p.phased_attachments in
-  List.iter returning ~f:(fun id ->
-    Option.iter (find_obj t id) ~f:(fun o -> o.phased_out <- false));
-  act_p.phased_attachments <- [];
-  (* CR 502.1: Phased-out permanents controlled by active player phase in BEFORE untap! CR
-     701.38a: Goad effects created by [act] expire at the start of [act]'s next turn! *)
+  (* CR 502.1, 702.26g. The controller at phase-out determines the
+     return time, including for attachments controlled by other players. *)
+  let returning =
+    List.filter_map act_p.phase_in_at_untap ~f:(fun (id, timestamp) ->
+      match find_obj t id with
+      | Some o when o.phased_out && Timestamp.equal o.timestamp timestamp ->
+        o.phased_out <- false;
+        Some id
+      | _ -> None)
+  in
+  act_p.phase_in_at_untap <- [];
+  (* CR 701.38a. Goad expires at the start of the goading player's next turn. *)
   List.iter t.battlefield ~f:(fun id ->
     let o = obj_exn t id in
-    if o.phased_out && Seat.equal o.controller act then o.phased_out <- false;
     if Option.equal Seat.equal o.goaded_by (Some act) then o.goaded_by <- None);
   (* CR 702.26f. A temporary grant can expire while the permanent is
      phased out. Restore the current layer result before untapping. *)

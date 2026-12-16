@@ -211,6 +211,14 @@ let update_control t effects =
       if Option.is_none obj.control_origin then obj.control_origin <- Some obj.controller;
       obj.controller <- next.controller;
       obj.summoning_sick <- true
+    | None, None ->
+      let obj = obj_exn t id in
+      if obj.phased_out && Option.is_some obj.control_origin then (
+        let active_effects = List.filter effects ~f:(is_effect_currently_active t) in
+        let controller = Cr_layers.phased_controller obj ~active_effects in
+        if not (Seat.equal obj.controller controller) then (
+          obj.controller <- controller;
+          obj.summoning_sick <- true))
     | _ -> ())
 ;;
 

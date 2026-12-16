@@ -491,7 +491,8 @@ let empty_unseated_player () : player_state =
   ; teferis_protection_active = false
   ; no_max_hand_size_forever = false
   ; emry_castable_artifacts = Ids.Card_instance_id.Set.empty
-  ; denial_draws = []; locust_returns = []; hexproof_this_turn = false; rad_counters = 0; phased_attachments = []
+  ; denial_draws = []; locust_returns = []; hexproof_this_turn = false; rad_counters = 0
+  ; phase_in_at_untap = []
   }
 ;;
 
@@ -588,7 +589,8 @@ let create
               ; teferis_protection_active = false
               ; no_max_hand_size_forever = false
               ; emry_castable_artifacts = Ids.Card_instance_id.Set.empty
-              ; denial_draws = []; locust_returns = []; hexproof_this_turn = false; rad_counters = 0; phased_attachments = []
+              ; denial_draws = []; locust_returns = []; hexproof_this_turn = false; rad_counters = 0
+              ; phase_in_at_untap = []
               })
         in
         let first_seat = List.hd_exn seats in

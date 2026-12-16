@@ -26,7 +26,7 @@ opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
 opam exec --switch=oxcaml -- dune exec quadrille -- pod replay "$store/first.sexp" -verify
 ```
 
-The candidate replaces seat 0 of the benchmark pod. To compare revisions, keep the three opponents, pilot settings, seed ranges and rotation fixed. Use a different benchmark for a different commander when necessary to avoid duplicating a deck.
+The candidate replaces seat 0 of the benchmark pod. To compare revisions, keep the three opponents, pilot settings, seed ranges and rotation fixed. Each game rotates the decks and their bot personalities together. Running a later seed as game one can change which bot pilots each deck, even if the deck seating matches. Use a different benchmark for a different commander when necessary to avoid duplicating a deck.
 
 The verification flags re-execute **every** game's decisions with engine invariants enabled. A failed game, invariant violation, outcome mismatch or changed event digest fails the batch. The separate `-save-replay` option writes just the first game. Replay uses recorded decisions and makes no model calls. A loop can reproduce exactly, so inspect the loop warnings even after verification succeeds. Preserve the batch seed and run through the reported game number to reproduce its seating.
 
@@ -36,6 +36,7 @@ The verification flags re-execute **every** game's decisions with engine invaria
 | --- | --- |
 | Pendant of Prosperity | Resolve the controller’s land, including a reveal or life payment, before the owner draws. Put entry triggers on the stack after both players finish. |
 | Reins of Power, donations and elimination | A change of controller removes attackers and blockers from combat. A creature remains blocked if its last blocker leaves. Expiring control effects restore the previous grant or the original controller. |
+| Phasing and elimination | Resolve control changes while a permanent is phased out. If its controller at phase-out leaves, a surviving permanent returns at the first untap after that player's next turn would have begun. Auras and Equipment that phased out with it return with it. |
 | Role Reversal, Untimely Malfunction and Forked Bolt | Check each target when resolution starts. Cancel the spell if all announced targets are illegal. Preserve the original damage allocation if only one survives. |
 | Clever Concealment and Dawn’s Truce | Phasing has zero or more targets. Promising a gift does not target its recipient. |
 | Toxic Deluge, Bitter Triumph and delve | Finish the cost choices before consuming resources. Pay once and record only the mana spent on the spell. |
@@ -73,6 +74,11 @@ The follow-up used the engine and catalog at `ebd96b9` with the original deckbui
 Each matched comparison changed one candidate against three fixed opponents. The whole-pod runs changed all four lists together. In the revised budget pod, the fixes moved the totals from 60 to 61 wins for Ghyrson, 27 to 28 for Zedruu, 44 to 43 for Liesa and 24 to 23 for Golbez compared with `d00b720`. Five games were draws. In the revised full pod the totals stayed at 56 for Ghyrson, 49 for Liesa, 27 for Zedruu and 25 for Golbez, with three draws.
 
 Seed `79023` is game four of the revised budget batch starting at `79020`. During turn nine, Zedruu donated a blocked attacker between first-strike and regular damage. The attacker and blocker now both survive that combat. Budget Ghyrson wins on turn 11. The earlier engine had Liesa winning on turn 12. For this case, regenerate the replay with the corrected engine and preserve the batch seating.
+
+After correcting phasing, we repeated the full run. All five bracket estimates, the solitaire results and the win and draw totals in every batch matched the reviewed build at `e7c696a`. The phasing tests cover [Comprehensive Rules](https://media.wizards.com/2026/downloads/MagicCompRules%2020261106.txt) 702.26f–g, 702.26n, 800.4a and 800.4c. Two cases show how play changed when different players controlled a creature and its Equipment.
+
+- At seed `79046`, game three of the original full pod batch starting at `79044`, Swiftfoot Boots stay phased out with Ghyrson during the untap step of the player who controls the Boots.
+- At seed `42538`, game seven of the Budget Ghyrson comparisons starting at `42532`, Gorgon’s Head stays with Kessig Flamebreather. With either deck revision, Zedruu wins on turn 19 instead of turn 17.
 
 | Check | Seeds and limits | Games |
 | --- | --- | ---: |

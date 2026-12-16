@@ -1314,7 +1314,7 @@ let rec resolve_effect
       if not o.phased_out then (
         remove_from_combat t id;
         o.phased_out <- true;
-        p.phased_attachments <- id :: p.phased_attachments;
+        p.phase_in_at_untap <- (id, o.timestamp) :: p.phase_in_at_untap;
         List.iter t.battlefield ~f:(fun other ->
           if Option.equal Ids.Card_instance_id.equal (obj_exn t other).attached_to (Some id)
           then phase other))

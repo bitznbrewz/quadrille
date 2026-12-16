@@ -346,14 +346,29 @@ let depends_on
     | _ -> false)
 ;;
 
+let compare_by_timestamp (a : Continuous_effect.t) (b : Continuous_effect.t) =
+  match Timestamp.compare a.timestamp b.timestamp with
+  | 0 -> Effect_id.compare a.id b.id
+  | c -> c
+;;
+
+(* CR 702.26f, 800.4a. Only an existing grant to this specific object can
+   survive phasing. Those grants have no dependencies on one another, so
+   the last one in layer order wins even while the object is absent. *)
+let phased_controller (obj : Cr_object.t) ~(active_effects : Continuous_effect.t list) =
+  List.filter_map active_effects ~f:(fun eff ->
+    match eff.modification, eff.filter with
+    | Set_controller seat, Specific id
+      when not eff.from_static_ability && Ids.Card_instance_id.equal obj.id id ->
+      Some (eff, seat)
+    | _ -> None)
+  |> List.max_elt ~compare:(fun (a, _) (b, _) -> compare_by_timestamp a b)
+  |> Option.value_map ~default:(Cr_object.base_controller obj) ~f:snd
+;;
+
 (** Sort effects in a single layer by CR 613.8 dependency, breaking ties by timestamp. *)
 let order_effects_in_layer ~obj_map ~eval_map (effects : Continuous_effect.t list) =
-  let sorted_by_ts =
-    List.sort effects ~compare:(fun a b ->
-      match Int.compare a.timestamp b.timestamp with
-      | 0 -> Int.compare a.id b.id
-      | c -> c)
-  in
+  let sorted_by_ts = List.sort effects ~compare:compare_by_timestamp in
   let rec pick_order remaining acc =
     match remaining with
     | [] -> List.rev acc

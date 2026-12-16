@@ -220,7 +220,7 @@ type player_state =
   ; mutable locust_returns : (Ids.Card_instance_id.t * int) list
   ; mutable hexproof_this_turn : bool
   ; mutable rad_counters : int
-  ; mutable phased_attachments : Ids.Card_instance_id.t list
+  ; mutable phase_in_at_untap : (Ids.Card_instance_id.t * Timestamp.t) list
   }
 
 type combat_damage_stage =
