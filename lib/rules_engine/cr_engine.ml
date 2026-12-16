@@ -339,7 +339,11 @@ let rec advance_inner t : Engine_intf.Step_result.t =
 
 and run_priority_step t =
   let seat = t.priority_seat in
-  if not (player t seat).alive
+  (* Turn-based actions (notably combat damage to Khârn) may themselves
+     require a choice. Complete those decisions before offering priority. *)
+  if Option.is_some t.pending_prompt || not (List.is_empty t.pending_target_choices)
+  then advance_inner t
+  else if not (player t seat).alive
   then (
     t.priority_seat <- Option.value (next_alive_seat t seat) ~default:t.active_seat;
     advance_inner t)

@@ -802,3 +802,70 @@ let%test_unit "Bitter Triumph chooses the additional cost before spending a Trea
     I.resolve_all_stack t;
     assert (Zone.equal victim.zone Graveyard))
 ;;
+
+let%test_unit "Minds Aglow collects contributions only from players still in the game" =
+  let t = setup () in
+  I.set_life t Seat_1 0;
+  I.set_life t Seat_3 0;
+  I.run_sbas_and_flush_triggers t;
+  let first = List.length (I.hand t Seat_0)
+  and other = List.length (I.hand t Seat_2) in
+  I.add_mana t Seat_0 Colorless 1;
+  cast t "Minds Aglow";
+  choose t [ "Pay {1}" ];
+  (match I.pending_prompt t with
+   | Some (Seat_2, Choose_options { options = [ "Pay {0}" ]; _ }) -> ()
+   | _ -> failwith "Expected only the surviving opponent");
+  Cr_engine.apply_action t Seat_2 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
+  assert (Option.is_none (I.pending_prompt t));
+  assert (
+    List.length (I.hand t Seat_0) = first + 1 && List.length (I.hand t Seat_2) = other + 1);
+  assert (List.is_empty (I.hand t Seat_1) && List.is_empty (I.hand t Seat_3))
+;;
+
+let%test_unit "combat damage cannot overwrite Khârn's control choice with a priority \
+               prompt"
+  =
+  let t = setup () in
+  let attacker = put t (mk_card ~power:2 ~toughness:6 "Attacker") in
+  let kharn =
+    I.put_on_battlefield
+      t
+      ~owner:Seat_1
+      (mk_card ~power:5 ~toughness:1 "Khârn the Betrayer")
+  in
+  I.set_phase t ~active:Seat_0 Declare_attackers;
+  ignore (Cr_engine.advance t : Engine_intf.Step_result.t);
+  action t (Declare_attackers [ { attacker = attacker.id; defender = Seat_1 } ]);
+  ignore
+    (pass_until_phase_or_prompt t ~stop_on:(fun _ p ->
+       match p with
+       | Declare_blockers _ -> true
+       | _ -> false)
+     : Engine_intf.Step_result.t);
+  Cr_engine.apply_action
+    t
+    Seat_1
+    (Declare_blockers [ { blocker = kharn.id; attacker = attacker.id } ])
+  |> Result.ok_or_failwith;
+  (match
+     pass_until_phase_or_prompt t ~stop_on:(fun _ _ ->
+       Phase.equal (I.phase t) Combat_damage)
+   with
+   | Needs_decision { seat = Seat_1; prompt = Choose_options { options; _ }; _ } ->
+     let index =
+       List.findi options ~f:(fun _ s -> String.equal s (Seat.to_string Seat_2))
+       |> Option.value_exn
+       |> fst
+     in
+     Cr_engine.apply_action t Seat_1 (Choose_option_indices [ index ])
+     |> Result.ok_or_failwith
+   | _ -> failwith "The combat damage replacement needs a recipient before priority");
+  assert (
+    attacker.damage_marked = 5
+    && kharn.damage_marked = 0
+    && Seat.equal (eval t kharn).controller Seat_2);
+  match Cr_engine.advance t with
+  | Needs_decision { seat = Seat_0; prompt = Priority _; _ } -> ()
+  | _ -> failwith "The active player should now receive priority"
+;;

@@ -369,15 +369,11 @@ let emit t payload =
 
 let all_seats t = t.seats
 
-let apnap_order_in_game t ~active =
-  Seat.apnap_order ~active
-  |> List.filter ~f:(fun s -> List.mem t.seats s ~equal:Seat.equal)
-;;
-
-let opponents_in_game t seat =
-  Seat.opponents seat
-  |> List.filter ~f:(fun s -> List.mem t.seats s ~equal:Seat.equal && (player t s).alive)
-;;
+(* [t.seats] retains the original seating for logs and ownership. Turn-order
+   choices and opponent lists must skip players who have left the game. *)
+let still_playing t s = List.mem t.seats s ~equal:Seat.equal && (player t s).alive
+let apnap_order_in_game t ~active = List.filter (Seat.apnap_order ~active) ~f:(still_playing t)
+let opponents_in_game t seat = List.filter (Seat.opponents seat) ~f:(still_playing t)
 
 let alive_seats t = List.filter t.seats ~f:(fun s -> (player t s).alive)
 
