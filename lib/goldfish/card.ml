@@ -26,3 +26,9 @@ let names_match a b =
     Core.String.Caseless.equal a b
     || Core.String.Caseless.equal (front_face_name a) (front_face_name b)
 ;;
+
+let returns_land_on_entry (card : t) =
+  Core.List.exists card.abilities ~f:(function
+    | Return_land_on_entry -> true
+    | _ -> false)
+;;

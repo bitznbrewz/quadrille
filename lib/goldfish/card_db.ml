@@ -11,10 +11,10 @@ let basic_land name subtype color =
     ~abilities:[ Mana_producer { produces = Fixed color; amount = 1 } ]
     ()
 
-let dual_land ?(tapped = false) name subtypes c1 c2 =
+let dual_land ?(tapped = false) ?(entry = []) name subtypes c1 c2 =
   let abilities =
     Card.Ability.Mana_producer { produces = Choice [ c1; c2 ]; amount = 1 }
-    :: (if tapped then [ Enters_tapped ] else [])
+    :: (if tapped then Enters_tapped :: entry else entry)
   in
   Card.make ~name ~card_types:[ Land ] ~subtypes ~abilities ()
 
@@ -93,6 +93,15 @@ let builtin_cards : Card.t list =
     colorless_land ~amount:2 ~tapped:true "Temple of the False God";
     colorless_land "Rogue's Passage";
     colorless_land "War Room";
+    dual_land ~entry:[ Enters_tapped_after 2 ] "Darkslick Shores" [] Blue Black;
+    dual_land ~entry:[ Enters_tapped_unless_reveal [ "Island"; "Mountain" ] ]
+      "Frostboil Snarl" [] Blue Red;
+    Card.make ~name:"Izzet Boilerworks" ~card_types:[ Land ]
+      ~abilities:
+        [ Enters_tapped; Return_land_on_entry
+        ; Mana_producer { produces = Fixed Blue; amount = 1 }
+        ; Mana_producer { produces = Fixed Red; amount = 1 } ]
+      ();
     (* === Shock Lands & Duals === *)
     dual_land "Hallowed Fountain" [ "Plains"; "Island" ] White Blue;
     dual_land "Watery Grave" [ "Island"; "Swamp" ] Blue Black;

@@ -357,24 +357,24 @@ let%expect_test "reproducibility, OCaml 5 Domain parity, and strategy head-to-he
       Keep opening 7 (0 mulls)       |  85.3%         |  77.7%         | -7.7pp
       Keep at 7 cards (<=1 mull)     |  98.3%         |  96.7%         | -1.7pp
       Avg mulligans taken            | 0.16           | 0.26           | +0.09
-      Commander cast rate            |  98.3%         |  91.0%         | -7.3pp
-      Commander cast turn (mean)     | 4.46 (med 4.0) | 5.15 (med 5.0) | +0.69
-      T3 mean lands                  | 4.40           | 3.63           | -0.77
-      T3 mean mana available         | 5.28           | 4.31           | -0.97
-      T3 mean cards in hand          | 4.82           | 5.64           | +0.82
+      Commander cast rate            |  98.0%         |  91.0%         | -7.0pp
+      Commander cast turn (mean)     | 4.46 (med 4.0) | 5.15 (med 5.0) | +0.70
+      T3 mean lands                  | 4.40           | 3.62           | -0.78
+      T3 mean mana available         | 5.27           | 4.31           | -0.96
+      T3 mean cards in hand          | 4.83           | 5.64           | +0.81
       T3 interaction held up         |  18.7%         |  64.0%         | +45.3pp
-      T5 mean lands                  | 8.02           | 7.17           | -0.85
-      T5 mean mana available         | 9.50           | 8.66           | -0.85
-      T5 mean cards in hand          | 4.85           | 5.08           | +0.23
-      T5 interaction held up         |  29.7%         |  76.0%         | +46.3pp
-      T7 mean lands                  | 14.25          | 13.03          | -1.22
-      T7 mean mana available         | 17.01          | 15.86          | -1.15
-      T7 mean cards in hand          | 5.14           | 5.23           | +0.09
-      T7 interaction held up         |  58.3%         |  91.7%         | +33.3pp
+      T5 mean lands                  | 8.00           | 7.14           | -0.86
+      T5 mean mana available         | 9.46           | 8.62           | -0.84
+      T5 mean cards in hand          | 4.88           | 5.09           | +0.21
+      T5 interaction held up         |  29.3%         |  75.7%         | +46.3pp
+      T7 mean lands                  | 14.19          | 12.93          | -1.26
+      T7 mean mana available         | 16.91          | 15.76          | -1.15
+      T7 mean cards in hand          | 5.17           | 5.23           | +0.06
+      T7 interaction held up         |  59.0%         |  92.3%         | +33.3pp
 
       Goal Predicates                | Run A (med)    | Run B (med)    | Delta (B-A)
       -------------------------------+----------------+----------------+---------------
-      commander-cast                 |  98.3% (T4.0)  |  91.0% (T5.0)  | -7.3pp (+1.0T)
+      commander-cast                 |  98.0% (T4.0)  |  91.0% (T5.0)  | -7.0pp (+1.0T)
       aesi-or-6-mana                 |  99.3% (T4.0)  |  97.3% (T4.0)  | -2.0pp (+0.0T)
     |}]
 
@@ -1171,13 +1171,109 @@ let%expect_test "multidomain Simulator.run_games bit-identity (domains:4 vs doma
       (snapshot_matches       true))
     |}]
 
-let%test_unit "Ancient Tomb produces two colorless mana with or without the catalog overlay" =
+let check_land_catalogs test =
   let overlay =
     Card_db.load_sexp_catalog "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
   in
-  List.iter [ Card_db.default_catalog; overlay ] ~f:(fun catalog ->
-    let tomb = Card_db.find ~catalog "Ancient Tomb" |> Option.value_exn in
-    match Card.mana_productions tomb with
+  let compiled = Card_db.load_sexp_catalog "land_catalog.sexp" |> Or_error.ok_exn in
+  List.iter [ Card_db.default_catalog; overlay; compiled ] ~f:(fun catalog ->
+    let find name = Card_db.find ~catalog name |> Option.value_exn in
+    let deck : Deck.t =
+      { name = "Land entry"
+      ; commander = Card.make ~name:"Test commander" ~card_types:[ Creature ] ()
+      ; mainboard = List.init 10 ~f:(fun _ -> find "Island")
+      ; warnings = []
+      }
+    in
+    let empty = Game_state.init_solitaire ~seed:42 deck in
+    let hand cards = Game_state.update_player empty 0 ~f:(fun p -> { p with hand = cards }) in
+    test find hand)
+;;
+
+let%test_unit "Ancient Tomb produces two colorless mana in all land catalogs" =
+  check_land_catalogs (fun find _ ->
+    match Card.mana_productions (find "Ancient Tomb") with
     | [ Colorless, 2 ] -> ()
     | _ -> failwith "Ancient Tomb must produce {C}{C}")
+;;
+
+let%test_unit "goldfish fast lands and Snarls check the battlefield and hand at entry" =
+  check_land_catalogs (fun find hand ->
+    let tapped st name =
+      let st = Game_state.play_land_from_hand st 0 0 |> Option.value_exn in
+      let permanent = List.last_exn (Game_state.player_lands st 0) in
+      assert (String.equal permanent.card.name name);
+      permanent.tapped
+    in
+    let shores = find "Darkslick Shores" in
+    List.iter [ 0; 2; 3; 4 ] ~f:(fun count ->
+      let st = Fn.apply_n_times ~n:count (fun st ->
+        Game_state.enter_battlefield st 0 (find "Island")) (hand [ shores ]) in
+      assert (Bool.equal (tapped st shores.name) (count > 2)));
+    let snarl = find "Frostboil Snarl" in
+    List.iter
+      [ "Mountain", false; "Island", false; "Steam Vents", false
+      ; "Forest", true; "Izzet Boilerworks", true ]
+      ~f:(fun (other, expected) ->
+        assert (Bool.equal (tapped (hand [ snarl; find other ]) snarl.name) expected));
+    assert (tapped (hand [ snarl ]) snarl.name))
+;;
+
+let%test_unit "goldfish Boilerworks bounces one land and provides exactly blue plus red" =
+  check_land_catalogs (fun find hand ->
+    let permanent = find "Izzet Boilerworks" in
+    let play st = Game_state.play_land_from_hand st 0 0 |> Option.value_exn in
+    let alone = play (hand [ permanent ]) in
+    assert (List.is_empty (Game_state.player_lands alone 0));
+    assert (String.equal (List.hd_exn (Game_state.player alone 0).hand).name permanent.name);
+    assert (not (Game_state.can_play_land alone 0));
+    let island = find "Island" in
+    let with_land = Game_state.enter_battlefield (hand [ permanent ]) 0 island in
+    let st = play with_land in
+    let in_play = Game_state.player_lands st 0 in
+    assert (List.length in_play = 1 && (List.hd_exn in_play).tapped);
+    assert (String.equal (List.hd_exn (Game_state.player st 0).hand).name island.name);
+    assert (Game_state.total_mana_capacity st 0 = 2);
+    let can_pay st cost =
+      Mana.Pool.can_pay (Game_state.potential_mana_pool st 0) (Mana.Cost.of_string_exn cost)
+    in
+    assert (can_pay st "{U}" && not (can_pay st "{U}{R}"));
+    let st = Game_state.start_turn st in
+    assert (can_pay st "{U}{R}" && not (can_pay st "{U}{U}") && not (can_pay st "{R}{R}")))
+;;
+
+let%test_unit "a ramp spell can force tapped entry but cannot override a land's own condition" =
+  check_land_catalogs (fun find hand ->
+    let fetched ~tapped ~name =
+      let spell =
+        Card.make ~name:"Find a land" ~card_types:[ Sorcery ]
+          ~abilities:[ Ramp { lands_fetched = 1; tapped; basic_only = false; to_hand = 0 } ] ()
+      in
+      let st = Game_state.update_player (hand [ spell ]) 0 ~f:(fun p ->
+        { p with library = [ find name ] }) in
+      let st = Game_state.cast_from_hand st 0 0 |> Option.value_exn in
+      (List.hd_exn (Game_state.player_lands st 0)).tapped
+    in
+    assert (fetched ~tapped:false ~name:"Frostboil Snarl");
+    assert (fetched ~tapped:false ~name:"Temple of Mystery");
+    assert (not (fetched ~tapped:false ~name:"Island"));
+    assert (fetched ~tapped:true ~name:"Island"))
+;;
+
+let%test_unit "solitaire avoids first-turn Boilerworks when it could keep a land in play" =
+  check_land_catalogs (fun find hand ->
+    let st = hand [ find "Izzet Boilerworks"; find "Island" ] in
+    assert (Option.equal Int.equal (Strategy.Greedy_curve.choose_land_drop st) (Some 1)))
+;;
+
+let%test_unit "Boilerworks returns the tapped land and cannot float mana from it" =
+  check_land_catalogs (fun find hand ->
+    let st = hand [ find "Izzet Boilerworks" ] in
+    let st = Game_state.enter_battlefield st 0 (find "Island") in
+    let st = Game_state.enter_battlefield ~tapped_override:true st 0 (find "Mountain") in
+    let st = Game_state.play_land_from_hand st 0 0 |> Option.value_exn in
+    assert (String.equal (List.hd_exn (Game_state.player st 0).hand).name "Mountain");
+    let pool = Game_state.potential_mana_pool st 0 in
+    assert (Mana.Pool.can_pay pool (Mana.Cost.of_string_exn "{U}"));
+    assert (not (Mana.Pool.can_pay pool (Mana.Cost.of_string_exn "{R}"))))
 ;;

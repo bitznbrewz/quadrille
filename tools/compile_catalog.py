@@ -240,6 +240,15 @@ def ability_to_sexp(ab: dict[str, Any]) -> str | None:
         return f"(Landfall_draw {max(1, safe_int(ab.get('amount'), 1))})"
     if kind == "enters_tapped":
         return "Enters_tapped"
+    if kind == "enters_tapped_after":
+        return f"(Enters_tapped_after {safe_int(ab.get('count'), 2)})"
+    if kind == "enters_tapped_unless_reveal":
+        types = ab.get("types")
+        if not isinstance(types, list) or not types or not all(isinstance(t, str) for t in types):
+            return None
+        return f"(Enters_tapped_unless_reveal ({' '.join(map(sexp_atom, types))}))"
+    if kind == "return_land_on_entry":
+        return "Return_land_on_entry"
     if kind == "haste":
         return "Haste"
     return None
@@ -275,6 +284,34 @@ def deterministic_abilities(card_json: dict[str, Any]) -> tuple[list[dict[str, A
             abilities.append({"kind": "mana_producer", "produces": "Any", "amount": 1})
             if "onto the battlefield tapped" in low and "unless" not in low:
                 abilities.append({"kind": "enters_tapped"})
+            return abilities, False
+
+    # Entry conditions that change the turn a mana source is usable.
+    # Accept both line breaks from Scryfall and spaces from deck exports.
+    if "Land" in card_types:
+        text = " ".join(oracle.split())
+        fast = "enters tapped unless you control two or fewer other lands." in text
+        reveal = re.search(
+            r"you may reveal an? (Plains|Island|Swamp|Mountain|Forest) or "
+            r"(Plains|Island|Swamp|Mountain|Forest) card from your hand\. "
+            r"If you don't, this land enters tapped\.", text
+        )
+        choice = re.search(r"\{T\}: Add \{([WUBRG])\} or \{([WUBRG])\}\.", text)
+        if choice and (fast or reveal):
+            if reveal:
+                abilities.append({"kind": "enters_tapped_unless_reveal", "types": list(reveal.groups())})
+            else:
+                abilities.append({"kind": "enters_tapped_after", "count": 2})
+            abilities.append({"kind": "mana_producer", "produces": "/".join(choice.groups()), "amount": 1})
+            return abilities, False
+        bounce = re.fullmatch(
+            r"This land enters tapped\. When this land enters, return a land you control "
+            r"to its owner's hand\. \{T\}: Add \{([WUBRG])\}\{([WUBRG])\}\.", text
+        )
+        if bounce and bounce[1] != bounce[2]:
+            abilities.extend([{"kind": "enters_tapped"}, {"kind": "return_land_on_entry"}])
+            for color in bounce.groups():
+                abilities.append({"kind": "mana_producer", "produces": color, "amount": 1})
             return abilities, False
 
     # Fast-path: simple tap-for-mana land with no complex triggers

@@ -309,6 +309,10 @@ let sanitize_catalog_abilities (card : Card_ref.t) (abilities : Catalog.Ability.
       | Landfall_draw n ->
         if n <= 0 then None else Some (Landfall_draw (Int.clamp_exn n ~min:1 ~max:5))
       | Enters_tapped -> if is_permanent then Some Enters_tapped else None
+      | Enters_tapped_after n as entry -> Option.some_if (is_land && n >= 0) entry
+      | Enters_tapped_unless_reveal types as entry ->
+        Option.some_if (is_land && not (List.is_empty types)) entry
+      | Return_land_on_entry as entry -> Option.some_if is_land entry
       | Haste -> if is_creature || has_printed_haste then Some Haste else None)
   in
   let with_haste =

@@ -113,6 +113,9 @@ val total_mana_capacity : t -> Player_id.t -> int @@ portable
 
 (** {2 Battlefield entry, spell casting, and ability resolution} *)
 
+(** Whether [card] would enter tapped given the current lands and hand. *)
+val enters_tapped : t -> Player_id.t -> Card.t -> bool @@ portable
+
 (** Place [card] onto the battlefield under the player's control, triggering landfall draw
     abilities when [card] is a land. *)
 val enter_battlefield
