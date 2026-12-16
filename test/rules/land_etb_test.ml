@@ -305,10 +305,10 @@ let%test_unit "Blind Obedience sees a shock land made an artifact as it enters" 
     ; timestamp = 820
     ; source_id = None
     ; source_controller = Seat_1
-    ; duration = Until_end_of_turn
+    ; duration = Permanent_indefinite
     ; filter = All_lands
     ; modification = Add_type Artifact
-    ; from_static_ability = false
+    ; from_static_ability = true
     };
   let field = land_in_hand t "Steam Vents" in
   play_land t field;

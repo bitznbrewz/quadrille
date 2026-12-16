@@ -32,6 +32,14 @@ val untap_permanent : t -> Cr_object.t -> unit
 val remove_from_combat : t -> Ids.Card_instance_id.t -> unit
 val remove_from_zone : t -> Cr_object.t -> unit
 
+(** Read the controller in one layer snapshot, including surviving
+    grants on absent permanents. *)
+val battlefield_controller
+  :  t
+  -> eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t
+  -> Cr_object.t
+  -> Seat.t
+
 (** Apply a simultaneous set of layer-2 grants, including the associated
     loss-of-control triggers and combat removals. *)
 val grant_control
@@ -44,6 +52,13 @@ val grant_control
 
 val add_effects : t -> Cr_layers.Continuous_effect.t list -> unit
 val expire_effects : t -> f:(Cr_layers.Continuous_effect.t -> bool) -> unit
+
+(** Schedule only directly phased permanents. Indirect attachments return
+    with their host, and control is reconciled after the simultaneous event. *)
+val phase_out : t -> controller:Seat.t -> Ids.Card_instance_id.t list -> unit
+val phase_in_at_untap : t -> Seat.t -> unit
+
+val apply_entry_control : t -> Cr_object.t -> unit
 
 (** The object remains in its source zone until its entry choices finish.
     These functions handle removal from the source zone. *)
@@ -130,4 +145,8 @@ val destroy_permanent
   -> bool
 
 val optional_target : pending_trigger -> bool
+
+(** Whether state-based actions or waiting triggers require a priority
+    round during cleanup (CR 514.3a). *)
+val check_sbas_and_flush : t -> bool
 val run_sbas_and_flush : t -> unit

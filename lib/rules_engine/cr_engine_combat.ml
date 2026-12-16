@@ -105,47 +105,40 @@ let resolve_combat_damage_step t ~first_strike_only =
             else None)
         in
         let walker = Map.find t.combat.walker_targets attacker in
-        let destination = match walker with
-          | None -> Action.Target.Player defender
-          | Some id -> Permanent id in
-        let present = Option.value_map walker ~default:true ~f:(fun id ->
-          Option.exists (Map.find eval id) ~f:(fun ev -> Seat.equal ev.controller defender)) in
+        let destination =
+          match walker with
+          | None -> Some (Action.Target.Player defender)
+          | Some (Attacked id) -> Some (Permanent id)
+          | Some Removed_from_combat -> None
+        in
         let pow = Evaluated_characteristics.effective_power atk_ev in
         let atk_dt = Evaluated_characteristics.has_keyword atk_ev Deathtouch in
         let atk_ll = Evaluated_characteristics.has_keyword atk_ev Lifelink in
         let atk_trample = Evaluated_characteristics.has_keyword atk_ev Trample in
         let was_blocked = Set.mem t.combat.blocked_attackers attacker in
-        if (not was_blocked) && List.is_empty blockers
-        then (
-          if atk_deals && pow > 0 && present && (player t defender).alive
-          then (
+        let damage_defender amount ~trample =
+          match destination with
+          | Some target when amount > 0 && (player t defender).alive ->
+            let source_name = sprintf "%s (%s)" (if trample then "trample" else "combat") atk_ev.name in
             let dealt =
-              deal_damage
-                t
-                ~source_id:(Some attacker)
-                ~source_controller:atk_ev.controller
-                ~source_name:(sprintf "combat (%s)" atk_ev.name)
-                ~target:destination
-                ~amount:pow
-                ~is_combat:true
-                ~deathtouch:atk_dt
-                ~lifelink:atk_ll
-                ~is_commander:atk_obj.is_commander
-                ~commander_owner:atk_obj.owner
-                ()
+              deal_damage t ~source_id:(Some attacker) ~source_controller:atk_ev.controller
+                ~source_name ~target ~amount ~is_combat:true ~trample ~deathtouch:atk_dt
+                ~lifelink:atk_ll ~is_commander:atk_obj.is_commander ~commander_owner:atk_obj.owner ()
             in
-            if dealt > 0
-            then (
+            if dealt > 0 then (
               if Option.is_none walker then damaged := defender :: !damaged;
-                if Option.is_none walker && atk_obj.is_commander
-              then cmd_events := (atk_obj.owner, defender, dealt) :: !cmd_events;
-              summaries
-              := sprintf "%s dealt %d to %s" atk_ev.name dealt (Seat.to_string defender)
-                 :: !summaries)))
+              if Option.is_none walker && atk_obj.is_commander then
+                cmd_events := (atk_obj.owner, defender, dealt) :: !cmd_events;
+              summaries :=
+                sprintf "%s %s %d to %s" atk_ev.name (if trample then "trampled" else "dealt")
+                  dealt (Seat.to_string defender) :: !summaries)
+          | _ -> ()
+        in
+        if (not was_blocked) && List.is_empty blockers
+        then (if atk_deals then damage_defender pow ~trample:false)
         else (
-          (* Blocked combat (CR 506.4d: stays blocked even if all blockers left
-             battlefield; CR 510.1c: without trample, ALL remaining combat damage is
-             assigned to the last blocker!) *)
+          (* CR 509.1h, 510.1c. An attacker stays blocked when the last
+             blocker leaves. Only trample can then reach the defender. *)
           if atk_deals && pow > 0
           then (
             let remaining = ref pow in
@@ -184,36 +177,7 @@ let resolve_combat_damage_step t ~first_strike_only =
                        ()
                      : int);
                   remaining := !remaining - assign)));
-            if !remaining > 0 && atk_trample && present && (player t defender).alive
-            then (
-              let dealt =
-                deal_damage
-                  t
-                  ~source_id:(Some attacker)
-                  ~source_controller:atk_ev.controller
-                  ~source_name:(sprintf "trample (%s)" atk_ev.name)
-                  ~target:destination
-                  ~amount:!remaining
-                  ~is_combat:true
-                  ~trample:true
-                  ~deathtouch:atk_dt
-                  ~lifelink:atk_ll
-                  ~is_commander:atk_obj.is_commander
-                  ~commander_owner:atk_obj.owner
-                  ()
-              in
-              if dealt > 0
-              then (
-                if Option.is_none walker then damaged := defender :: !damaged;
-                if Option.is_none walker && atk_obj.is_commander
-                then cmd_events := (atk_obj.owner, defender, dealt) :: !cmd_events;
-                summaries
-                := sprintf
-                     "%s trampled %d to %s"
-                     atk_ev.name
-                     dealt
-                     (Seat.to_string defender)
-                   :: !summaries)));
+            if atk_trample then damage_defender !remaining ~trample:true);
           (* Blockers deal combat damage back *)
           List.iter blockers ~f:(fun (blk_obj, blk_ev) ->
             let blk_fs =
@@ -276,20 +240,156 @@ let empty_all_pools_between_steps t =
   Array.iter t.players ~f:(fun p -> Mana_pool.empty_between_steps p.mana_pool)
 ;;
 
-(* CR 702.26n. Only reaching a departed player's place in the normal turn
-   order moves their pending returns to the next untap. Extra turns do not
-   advance this schedule. *)
-let next_regular_turn t ~after =
-  let next = next_alive_seat t after in
-  Option.iter next ~f:(fun seat ->
-    let incoming = player t seat in
-    Seat.apnap_order ~active:(Seat.next after)
-    |> List.take_while ~f:(fun s -> not (Seat.equal s seat))
-    |> List.iter ~f:(fun s ->
-      let skipped = player t s in
-      incoming.phase_in_at_untap <- skipped.phase_in_at_untap @ incoming.phase_in_at_untap;
-      skipped.phase_in_at_untap <- []));
-  next
+(* CR 701.15a, 800.4m. This boundary also exists for the turn a
+   departed player would have taken. *)
+let expire_for_turn t seat =
+  List.iter t.battlefield ~f:(fun id ->
+    let o = obj_exn t id in
+    if Option.equal Seat.equal o.goaded_by (Some seat) then o.goaded_by <- None);
+  expire_effects t ~f:(fun eff ->
+    Duration.equal eff.duration Until_controllers_next_turn
+    && Seat.equal eff.source_controller seat)
+;;
+
+(* CR 500.7, 702.26n, 800.4k. Extra turns run newest first. A missing
+   player's turn never starts, but returns due after their place in the
+   queue follow the next real untap, including an extra turn. *)
+let next_turn t =
+  let after = Option.value t.resume_turn ~default:t.active_seat in
+  let skip returns seat =
+    (* Expire this seat's effects before checking replacements for the
+       next extra turn, even when several skipped turns are adjacent. *)
+    expire_for_turn t seat;
+    let p = player t seat in
+    let returns = p.phase_in_at_untap @ returns in
+    p.phase_in_at_untap <- [];
+    returns
+  in
+  let start returns seat =
+    let p = player t seat in
+    p.phase_in_at_untap <- returns @ p.phase_in_at_untap;
+    seat
+  in
+  let rec choose returns =
+    match t.extra_turns with
+    | [] ->
+      t.resume_turn <- None;
+      Option.map (next_alive_seat t after) ~f:(fun seat ->
+        if Seat.to_int seat <= Seat.to_int after then t.turn <- t.turn + 1;
+        let returns =
+          Seat.apnap_order ~active:(Seat.next after)
+          |> List.take_while ~f:(fun s -> not (Seat.equal s seat))
+          |> List.fold ~init:returns ~f:skip
+        in
+        start returns seat)
+    | seat :: rest ->
+      t.extra_turns <- rest;
+      if not (player t seat).alive then choose (skip returns seat)
+      else (
+        let rules = collect_replacement_rules t () in
+        match Cr_replacement.apply ~rules (Extra_turn { seat }) with
+        | Proceed _ ->
+          t.resume_turn <- Some after;
+          Some (start returns seat)
+        | Prevented _ -> choose returns)
+  in
+  choose []
+;;
+
+let cleanup t =
+  (* Max hand size check for active player *)
+  let act = t.active_seat in
+  let act_p = player t act in
+  let no_max =
+    act_p.no_max_hand_size_forever
+    || has_active_static t ~controller:act (function
+      | No_max_hand_size -> true
+      | _ -> false)
+    || has_active_perm_named t "Folio of Fancies"
+  in
+  let max_hand =
+    if no_max
+    then Int.max_value
+    else if has_active_static t ~controller:act (function
+              | Max_hand_size_twenty -> true
+              | _ -> false)
+    then 20
+    else 7
+  in
+  while List.length act_p.hand > max_hand do
+    match List.rev act_p.hand with
+    | [] -> ()
+    | dropped_id :: _ ->
+      ignore
+        (move_object_to_zone t (obj_exn t dropped_id) ~to_zone:Graveyard () : Zone.t)
+  done;
+  (* CR 514.2. Damage and turn-limited effects end simultaneously. *)
+  Array.iter t.players ~f:(fun p ->
+    p.great_work_access <- false;
+    p.hexproof_this_turn <- false;
+    p.cant_gain_life_this_turn <- false;
+    p.emry_castable_artifacts <- Ids.Card_instance_id.Set.empty);
+  List.iter t.battlefield ~f:(fun id ->
+    let o = obj_exn t id in
+    o.damage_marked <- 0;
+    o.deathtouch_damage_marked <- false;
+    o.last_noncombat_damage_source <- None;
+    o.cant_be_blocked_this_turn <- false;
+    o.cant_block_this_turn <- false);
+  expire_effects t ~f:(fun eff -> Duration.equal eff.duration Until_end_of_turn);
+  check_sbas_and_flush t
+;;
+
+let finish_turn t =
+  Array.iter t.players ~f:(fun p ->
+    Mana_pool.empty_end_of_turn p.mana_pool;
+    p.cards_drawn_this_turn <- 0;
+    p.spells_cast_this_turn <- 0;
+    p.instants_sorceries_cast <- 0;
+    p.life_gained_this_turn <- 0;
+    p.life_lost_this_turn <- 0;
+    p.dealt_damage_this_turn <- false;
+    p.noncombat_damage_dealt_to_opps_this_turn <- 0);
+  t.total_spells_cast_this_turn <- 0;
+  (* @deterministic-order-ok: independent in-place per-object counter reset *)
+  Hashtbl.iter t.objects ~f:(fun o ->
+    o.entered_this_turn <- false;
+    o.triggered_this_turn <- 0;
+    o.activated_this_turn <- 0;
+    o.used_abilities <- [];
+    o.dealt_damage_this_turn <- false);
+  List.iter (all_seats t) ~f:(fun s ->
+    List.iter (player t s).exile ~f:(fun id ->
+      let obj = obj_exn t id in
+      if Option.equal String.equal obj.chosen_label (Some "Warped") then
+        obj.exiled_playable_by <- Some (s, Int.max_value)));
+  (match next_turn t with
+   | None -> ignore (check_game_over t : Event.Game_outcome.t option)
+   | Some next_seat ->
+     t.active_seat <- next_seat;
+     t.priority_seat <- next_seat;
+     t.phase <- Untap;
+     t.consecutive_passes <- 0;
+     t.lands_played_this_turn <- 0;
+     t.draw_step_done <- false;
+     t.turn_talk_done <- false;
+     t.combat_talk_done <- false;
+     t.combat <- empty_combat ();
+     if t.turn > t.max_turns
+     then (
+       let surviving_seats =
+         List.map (alive_seats t) ~f:(fun s -> s, (player t s).life)
+       in
+       let outcome =
+         Event.Game_outcome.Draw_turn_limit
+           { max_turns = t.max_turns; surviving_seats }
+       in
+       t.outcome <- Some outcome;
+       ignore (emit t (Game_ended { outcome }) : Ids.Event_seq.t))
+     else
+       ignore
+         (emit t (Turn_started { turn = t.turn; active = next_seat })
+          : Ids.Event_seq.t))
 ;;
 
 let advance_phase t =
@@ -302,19 +402,13 @@ let advance_phase t =
   then (
     t.combat.damage_stage <- Pending_regular;
     t.consecutive_passes <- 0;
-    t.priority_seat
-    <- (if (player t t.active_seat).alive
-        then t.active_seat
-        else Option.value (next_alive_seat t t.active_seat) ~default:t.active_seat))
+    t.priority_seat <- first_priority_seat t)
   else (
     match Phase.next t.phase with
     | Some next_p ->
       t.phase <- next_p;
       t.consecutive_passes <- 0;
-      t.priority_seat
-      <- (if (player t t.active_seat).alive
-          then t.active_seat
-          else Option.value (next_alive_seat t t.active_seat) ~default:t.active_seat);
+      t.priority_seat <- first_priority_seat t;
       ignore
         (emit t (Phase_changed { turn = t.turn; active = t.active_seat; phase = next_p })
          : Ids.Event_seq.t);
@@ -338,7 +432,8 @@ let advance_phase t =
            ~event:On_your_upkeep
            ~controller_filter:(fun c -> Seat.equal c t.active_seat)
            ();
-         fire_triggers_for_event t ~event:On_each_upkeep ~affected_seat:(Some t.active_seat) ();
+         if (player t t.active_seat).alive then
+           fire_triggers_for_event t ~event:On_each_upkeep ~affected_seat:(Some t.active_seat) ();
          run_sbas_and_flush t
        | Postcombat_main ->
          if (player t t.active_seat).life_gained_this_turn >= 3 then
@@ -396,109 +491,12 @@ let advance_phase t =
          run_sbas_and_flush t
        | _ -> ())
     | None ->
-      (* End of Cleanup -> clear EOT effects, damage, discard to max hand size, advance
-         turn *)
-      Array.iter t.players ~f:(fun p ->
-        Mana_pool.empty_end_of_turn p.mana_pool;
-        p.cards_drawn_this_turn <- 0;
-        p.spells_cast_this_turn <- 0;
-        p.instants_sorceries_cast <- 0;
-        p.great_work_access <- false;
-        p.hexproof_this_turn <- false;
-        p.cant_gain_life_this_turn <- false;
-        p.life_gained_this_turn <- 0;
-        p.life_lost_this_turn <- 0;
-        p.dealt_damage_this_turn <- false;
-        p.noncombat_damage_dealt_to_opps_this_turn <- 0;
-        p.emry_castable_artifacts <- Ids.Card_instance_id.Set.empty);
-      t.total_spells_cast_this_turn <- 0;
-      expire_effects t ~f:(fun eff -> Duration.equal eff.duration Until_end_of_turn);
-      (* @deterministic-order-ok: independent in-place EOT per-object counter reset *)
-      Hashtbl.iter t.objects ~f:(fun o ->
-        o.damage_marked <- 0;
-        o.deathtouch_damage_marked <- false;
-        o.last_noncombat_damage_source <- None;
-        o.entered_this_turn <- false;
-        o.triggered_this_turn <- 0;
-        o.activated_this_turn <- 0;
-        o.used_abilities <- [];
-        o.dealt_damage_this_turn <- false;
-        o.cant_be_blocked_this_turn <- false;
-        o.cant_block_this_turn <- false);
-      (* Max hand size check for active player *)
-      let act = t.active_seat in
-      let act_p = player t act in
-      let no_max =
-        act_p.no_max_hand_size_forever
-        || has_active_static t ~controller:act (function
-          | No_max_hand_size -> true
-          | _ -> false)
-        || has_active_perm_named t "Folio of Fancies"
-      in
-      let max_hand =
-        if no_max
-        then Int.max_value
-        else if has_active_static t ~controller:act (function
-                  | Max_hand_size_twenty -> true
-                  | _ -> false)
-        then 20
-        else 7
-      in
-      while List.length act_p.hand > max_hand do
-        match List.rev act_p.hand with
-        | [] -> ()
-        | dropped_id :: _ ->
-          ignore
-            (move_object_to_zone t (obj_exn t dropped_id) ~to_zone:Graveyard () : Zone.t)
-      done;
-      List.iter (all_seats t) ~f:(fun s ->
-        List.iter (player t s).exile ~f:(fun id ->
-          let obj = obj_exn t id in
-          if Option.equal String.equal obj.chosen_label (Some "Warped") then
-            obj.exiled_playable_by <- Some (s, Int.max_value)));
-      let rec next_turn () =
-        match t.extra_turns with
-        | [] ->
-          let resume = Option.value t.resume_turn ~default:act in
-          t.resume_turn <- None;
-          next_regular_turn t ~after:resume
-        | seat :: rest ->
-          t.extra_turns <- rest;
-          let rules = collect_replacement_rules t () in
-          match Cr_replacement.apply ~rules (Extra_turn { seat }) with
-          | Proceed _ when (player t seat).alive ->
-            if Option.is_none t.resume_turn then t.resume_turn <- Some act;
-            Some seat
-          | _ -> next_turn ()
-      in
-      (match next_turn () with
-       | None -> ignore (check_game_over t : Event.Game_outcome.t option)
-       | Some next_seat ->
-         if Seat.to_int next_seat <= Seat.to_int act then t.turn <- t.turn + 1;
-         t.active_seat <- next_seat;
-         t.priority_seat <- next_seat;
-         t.phase <- Untap;
-         t.consecutive_passes <- 0;
-         t.lands_played_this_turn <- 0;
-         t.draw_step_done <- false;
-         t.turn_talk_done <- false;
-         t.combat_talk_done <- false;
-         t.combat <- empty_combat ();
-         if t.turn > t.max_turns
-         then (
-           let surviving_seats =
-             List.map (alive_seats t) ~f:(fun s -> s, (player t s).life)
-           in
-           let outcome =
-             Event.Game_outcome.Draw_turn_limit
-               { max_turns = t.max_turns; surviving_seats }
-           in
-           t.outcome <- Some outcome;
-           ignore (emit t (Game_ended { outcome }) : Ids.Event_seq.t))
-         else
-           ignore
-             (emit t (Turn_started { turn = t.turn; active = next_seat })
-              : Ids.Event_seq.t)))
+      (* CR 514.3a. If cleanup needed priority, passing on the empty
+         stack repeats cleanup before the next turn can begin. *)
+      t.consecutive_passes <- 0;
+      t.cleanup_priority <- cleanup t;
+      if t.cleanup_priority then t.priority_seat <- first_priority_seat t
+      else if Option.is_none t.outcome then finish_turn t)
 ;;
 
 let perform_untap_step t =
@@ -506,32 +504,11 @@ let perform_untap_step t =
   let act_p = player t act in
   act_p.standing_yield <- None;
   act_p.teferis_protection_active <- false;
-  (* CR 502.1, 702.26g. The controller at phase-out determines the
-     return time, including for attachments controlled by other players. *)
-  let returning =
-    List.filter_map act_p.phase_in_at_untap ~f:(fun (id, timestamp) ->
-      match find_obj t id with
-      | Some o when o.phased_out && Timestamp.equal o.timestamp timestamp ->
-        o.phased_out <- false;
-        Some id
-      | _ -> None)
-  in
-  act_p.phase_in_at_untap <- [];
-  (* CR 701.38a. Goad expires at the start of the goading player's next turn. *)
+  expire_for_turn t act;
   List.iter t.battlefield ~f:(fun id ->
-    let o = obj_exn t id in
-    if Option.equal Seat.equal o.goaded_by (Some act) then o.goaded_by <- None);
-  (* CR 702.26f. A temporary grant can expire while the permanent is
-     phased out. Restore the current layer result before untapping. *)
-  if not (List.is_empty returning) then (
-    let eval = evaluate_battlefield t in
-    List.iter returning ~f:(fun id ->
-      match Map.find eval id with
-      | Some ev -> (obj_exn t id).controller <- ev.controller
-      | None -> ()));
-  expire_effects t ~f:(fun eff ->
-    Duration.equal eff.duration Until_controllers_next_turn
-    && Seat.equal eff.source_controller act);
+    let obj = obj_exn t id in
+    if Seat.equal obj.controller act then obj.summoning_sick <- false);
+  phase_in_at_untap t act;
   let eval = evaluate_battlefield t in
   let rules = collect_replacement_rules t () in
   let seats_with_unwinding =
@@ -554,7 +531,6 @@ let perform_untap_step t =
                  Victory_chimes_untap
                  ~equal:Dsl.Static_def.equal)
       in
-      if Seat.equal ev.controller act then obj.summoning_sick <- false;
       if should_untap && obj.tapped
       then (
         let untap_ev =

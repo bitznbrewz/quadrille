@@ -221,15 +221,19 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                  their first draw step; in 3+ player multiplayer games, they draw. *)
               let skip_first_turn_draw =
                 t.turn = 1
+                && Option.is_none t.resume_turn
                 && List.length t.seats = 2
                 && Option.equal Seat.equal (List.hd t.seats) (Some t.active_seat)
               in
-              if not skip_first_turn_draw then draw_one t t.active_seat;
-              fire_triggers_for_event
-                t
-                ~event:On_each_draw_step
-                ~event_subject:(Some (Action.Target.Player t.active_seat))
-                ();
+              (* CR 800.4j. A playerless draw step has no player to
+                 draw or to satisfy “each player's draw step”. *)
+              if (player t t.active_seat).alive then (
+                if not skip_first_turn_draw then draw_one t t.active_seat;
+                fire_triggers_for_event
+                  t
+                  ~event:On_each_draw_step
+                  ~event_subject:(Some (Action.Target.Player t.active_seat))
+                  ());
               run_sbas_and_flush t;
               (match check_game_over t with
                | Some o -> Finished o
@@ -272,7 +276,7 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                 (* CR 508.8: If no creatures are declared as attackers, skip Declare_blockers & Combat_damage *)
                 t.phase <- End_combat;
                 t.consecutive_passes <- 0;
-                t.priority_seat <- t.active_seat;
+                t.priority_seat <- first_priority_seat t;
                 ignore
                   (emit t (Phase_changed { turn = t.turn; active = t.active_seat; phase = End_combat })
                    : Ids.Event_seq.t);
@@ -305,7 +309,7 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                  (* CR 509.2–509.4: All defenders finished declaring blockers -> priority round before Combat_damage! *)
                  t.combat.blockers_declared <- true;
                  t.consecutive_passes <- 0;
-                 t.priority_seat <- t.active_seat;
+                 t.priority_seat <- first_priority_seat t;
                  run_sbas_and_flush t;
                  run_priority_step t
                | def_seat :: rest ->
@@ -347,12 +351,9 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                  (* CR 510.3–510.4: Priority round after each Combat_damage step (both first-strike
                     and regular damage steps) for triggers & instants! *)
                  t.consecutive_passes <- 0;
-                 t.priority_seat
-                 <- (if (player t t.active_seat).alive
-                     then t.active_seat
-                     else Option.value (next_alive_seat t t.active_seat) ~default:t.active_seat);
+                 t.priority_seat <- first_priority_seat t;
                  run_priority_step t)
-            | Cleanup ->
+            | Cleanup when not t.cleanup_priority ->
               advance_phase t;
               advance_inner t
             | _ -> run_priority_step t)))))
@@ -363,6 +364,11 @@ and run_priority_step t =
      require a choice. Complete those decisions before offering priority. *)
   if Option.is_some t.pending_prompt || not (List.is_empty t.pending_target_choices)
   then advance_inner t
+  else if t.consecutive_passes > 0 && t.consecutive_passes >= List.length (alive_seats t)
+  then (
+    (* The last player yet to pass may have left with priority. *)
+    if List.is_empty t.stack then advance_phase t else resolve_top_of_stack t;
+    advance_inner t)
   else if not (player t seat).alive
   then (
     t.priority_seat <- Option.value (next_alive_seat t seat) ~default:t.active_seat;
@@ -927,7 +933,7 @@ let rec apply_action_inner t seat (action : Action.t) =
                  (Seat.to_string a.defender :: List.map walkers ~f:(fun id -> (Map.find_exn eval id).name))
                  (fun i ->
                    if i > 0 then t.combat.walker_targets <- Map.set t.combat.walker_targets
-                     ~key:a.attacker ~data:(List.nth_exn walkers (i - 1));
+                     ~key:a.attacker ~data:(Attacked (List.nth_exn walkers (i - 1)));
                    assign rest)
            in
            assign attacks;
@@ -1024,7 +1030,7 @@ let rec apply_action_inner t seat (action : Action.t) =
                  triggers (e.g. Nelly Borca) and instant removal (e.g. Swords) resolve before
                  Declare_blockers! If no attackers were declared, skip Declare_blockers & Combat_damage. *)
               t.consecutive_passes <- 0;
-              t.priority_seat <- t.active_seat;
+              t.priority_seat <- first_priority_seat t;
               if List.is_empty attacks
               then (
                 t.combat.blockers_declared <- true;

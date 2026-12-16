@@ -88,6 +88,9 @@ let invariant (t : t) : unit =
           assert (List.is_empty p.exile);
           assert (List.is_empty p.command_zone))
       done;
+      let eval = evaluate_battlefield t in
+      let controller_of = battlefield_controller t ~eval in
+      Map.iter_keys t.phased_static_grants ~f:(fun id -> assert (obj_exn t id).phased_out);
       List.iter t.battlefield ~f:(fun id ->
         let o =
           match find_obj t id with
@@ -103,13 +106,17 @@ let invariant (t : t) : unit =
         if not (player t o.controller).alive then
           failwithf "Eliminated player %s still controls permanent #%d"
             (Seat.to_string o.controller) (Ids.Card_instance_id.to_int o.id) ();
+        let expected = controller_of o in
+        if not (Seat.equal o.controller expected) then
+          failwithf "Permanent #%d has controller %s but layer 2 gives %s"
+            (Ids.Card_instance_id.to_int id) (Seat.to_string o.controller)
+            (Seat.to_string expected) ();
         record_active ~where:"battlefield" id);
       (* CR 506.4. Do not let a deterministic replay silently assign damage
          with an attacker or blocker that changed controllers. *)
       (match t.phase with
        | Declare_attackers | Declare_blockers | Combat_damage | End_combat
          when not (List.is_empty t.combat.attacks && List.is_empty t.combat.blocks) ->
-         let eval = evaluate_battlefield t in
          let check id expected =
            let ev = Map.find_exn eval id in
            if not (Seat.equal ev.controller expected) then
@@ -162,6 +169,7 @@ let invariant (t : t) : unit =
       Hashtbl.iteri t.objects ~f:(fun ~key ~data:o ->
         assert (Ids.Card_instance_id.equal key o.id);
         assert (Ids.Card_instance_id.(o.id < t.next_card_id));
+        if not (Zone.equal o.zone Battlefield) then assert (Option.is_none o.control_origin);
         if Zone.equal o.zone Outside_game
         then (
           assert (not (Set.mem !active_ids o.id));
@@ -630,6 +638,7 @@ let create
           ; stack = []
           ; pending_triggers = []
           ; active_effects = []
+          ; phased_static_grants = Ids.Card_instance_id.Map.empty
           ; effect_provenance = Int.Map.empty
           ; commanders_pending_cz_sba = []
           ; extra_turns = []
@@ -641,6 +650,7 @@ let create
           ; consecutive_passes = 0
           ; lands_played_this_turn = 0
           ; draw_step_done = false
+          ; cleanup_priority = false
           ; total_spells_cast_this_turn = 0
           ; turn_talk_done = false
           ; combat_talk_done = false
@@ -895,6 +905,7 @@ module Inspect = struct
       t.priority_seat <- a);
     t.phase <- phase;
     t.consecutive_passes <- 0;
+    t.cleanup_priority <- false;
     if Phase.equal phase Draw then t.draw_step_done <- false;
     if Phase.equal phase Declare_attackers then t.combat <- empty_combat ();
     t.pending_prompt <- None;
@@ -970,6 +981,7 @@ module Inspect = struct
     obj.tapped <- tapped;
     obj.summoning_sick <- summoning_sick;
     t.battlefield <- obj.id :: t.battlefield;
+    apply_entry_control t obj;
     obj
   ;;
 

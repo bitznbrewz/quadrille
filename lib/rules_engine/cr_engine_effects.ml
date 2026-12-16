@@ -30,17 +30,17 @@ let is_true_basic_land (o : Card.Oracle_card.t) =
 
 let add_eot_effect t ~source_id ~source_controller ~filter ~modification =
   let id = next_eff_id t in
-  t.active_effects
-  <- { id
-     ; source_id
-     ; source_controller
-     ; timestamp = next_ts t
-     ; duration = Until_end_of_turn
-     ; filter
-     ; modification
-     ; from_static_ability = false
-     }
-     :: t.active_effects;
+  add_effects t
+    [ { id
+      ; source_id
+      ; source_controller
+      ; timestamp = next_ts t
+      ; duration = Until_end_of_turn
+      ; filter
+      ; modification
+      ; from_static_ability = false
+      }
+    ];
   match modification with
   | Cr_layers.Modification.Modify_pt (_, dt) when dt < 0 ->
     (match t.resolving_stack_context with
@@ -214,8 +214,9 @@ let rec resolve_effect
     source_name
   | Yes_man_soldiers ->
     let owner = (obj_exn t source_id).owner in
-    Fn.apply_n_times ~n:trigger_amount (fun () ->
-      ignore (create_token t ~controller:owner Dsl.Token_spec.soldier_1_1_tapped : Cr_object.t)) ();
+    if still_playing t owner then
+      Fn.apply_n_times ~n:trigger_amount (fun () ->
+        ignore (create_token t ~controller:owner Dsl.Token_spec.soldier_1_1_tapped : Cr_object.t)) ();
     source_name
   | Jeska_mana ->
     (match target with
@@ -1302,22 +1303,13 @@ let rec resolve_effect
     if protect then (
       p.teferis_protection_active <- true;
       if Zone.equal (obj_exn t source_id).zone Stack then move Exile source_id);
-    let rec phase id =
-      let o = obj_exn t id in
-      if not o.phased_out then (
-        remove_from_combat t id;
-        o.phased_out <- true;
-        p.phase_in_at_untap <- (id, o.timestamp) :: p.phase_in_at_untap;
-        List.iter t.battlefield ~f:(fun other ->
-          if Option.equal Ids.Card_instance_id.equal (obj_exn t other).attached_to (Some id)
-          then phase other))
+    let ids = List.filter t.battlefield ~f:(fun id ->
+      Option.exists (Map.find eval id) ~f:(fun ev ->
+        Seat.equal ev.controller controller
+        && (protect || (not (Evaluated_characteristics.is_land ev)
+            && List.mem (Option.to_list target @ selected) (Permanent id) ~equal:Action.Target.equal))))
     in
-    List.iter t.battlefield ~f:(fun id ->
-      match Map.find eval id with
-      | Some ev when Seat.equal ev.controller controller &&
-          (protect || (not (Evaluated_characteristics.is_land ev)
-            && List.mem (Option.to_list target @ selected) (Permanent id) ~equal:Action.Target.equal)) -> phase id
-      | _ -> ());
+    phase_out t ~controller ids;
     source_name
   | Dawns_truce ->
     Option.iter gift ~f:(draw_one t);

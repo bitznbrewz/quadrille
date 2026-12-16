@@ -203,6 +203,10 @@ module Opening = struct
   ;;
 end
 
+(* CR 702.26g-i. Only a direct return is scheduled. Its indirect
+   attachments follow it if that same object actually phases in. *)
+type phase_return = Phase_in of Ids.Card_instance_id.t * Timestamp.t * phase_return list
+
 type player_state =
   { deck_name : string
   ; deck_primer : string
@@ -238,7 +242,7 @@ type player_state =
   ; mutable locust_returns : (Ids.Card_instance_id.t * int) list
   ; mutable hexproof_this_turn : bool
   ; mutable rad_counters : int
-  ; mutable phase_in_at_untap : (Ids.Card_instance_id.t * Timestamp.t) list
+  ; mutable phase_in_at_untap : phase_return list
   }
 
 type combat_damage_stage =
@@ -248,9 +252,13 @@ type combat_damage_stage =
   | In_regular_priority
 [@@deriving equal]
 
+type walker_target =
+  | Attacked of Ids.Card_instance_id.t
+  | Removed_from_combat
+
 type combat_state =
   { mutable attackers_declared : bool
-  ; mutable walker_targets : Ids.Card_instance_id.t Ids.Card_instance_id.Map.t
+  ; mutable walker_targets : walker_target Ids.Card_instance_id.Map.t
   ; mutable walker_choices_done : bool
   ; mutable attacks : Action.Attack_assignment.t list
   ; mutable defenders_to_block : Seat.t list
@@ -303,6 +311,7 @@ type t =
   ; mutable stack : stack_item list
   ; mutable pending_triggers : pending_trigger list
   ; mutable active_effects : Cr_layers.Continuous_effect.t list
+  ; mutable phased_static_grants : Int.Set.t Ids.Card_instance_id.Map.t
   ; mutable effect_provenance : (Seat.t * string * Ids.Stack_item_id.t option) Int.Map.t
   ; mutable commanders_pending_cz_sba : Ids.Card_instance_id.t list
   ; mutable extra_turns : Seat.t list
@@ -314,6 +323,7 @@ type t =
   ; mutable consecutive_passes : int
   ; mutable lands_played_this_turn : int
   ; mutable draw_step_done : bool
+  ; mutable cleanup_priority : bool
   ; mutable total_spells_cast_this_turn : int
   ; mutable turn_talk_done : bool
   ; mutable combat_talk_done : bool
@@ -458,6 +468,13 @@ let next_alive_seat t from =
     else loop (Seat.next s) (steps + 1)
   in
   loop (Seat.next from) 1
+;;
+
+(* CR 800.4j. Keep the turn's seat as the turn-order anchor after
+   elimination. Only the right to receive priority passes to a survivor. *)
+let first_priority_seat t =
+  if (player t t.active_seat).alive then t.active_seat
+  else Option.value (next_alive_seat t t.active_seat) ~default:t.active_seat
 ;;
 
 let prev_alive_seat t from =

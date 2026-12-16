@@ -2525,6 +2525,7 @@ let%expect_test "Item 11: Path to Exile only fetches true basic lands; effect/MD
 let%expect_test "Item 12: Bloodchief Ascension checks >= 2 opponent life loss and fires real On_card_put_into_opp_gy" =
   let pod = load_playgroup_pod () in
   let eng = make_test_engine () in
+  Cr_engine.set_check_invariants eng true;
   let bca = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Bloodchief Ascension") in
   (* End step with 0 life lost -> 0 quest counters *)
   Cr_engine.Inspect.set_phase eng ~active:Seat_0 Postcombat_main;
@@ -2560,6 +2561,7 @@ let%expect_test "Item 12: Bloodchief Ascension checks >= 2 opponent life loss an
   earn_quest_counter ();
   earn_quest_counter ();
   let q_after_3 = Cr_object.counter_count bca Quest in
+  assert (List.is_empty (Cr_engine.Inspect.stack_labels eng));
   let s0_before = Cr_engine.Inspect.life eng Seat_0 in
   let s1_before = Cr_engine.Inspect.life eng Seat_1 in
   let s2_before = Cr_engine.Inspect.life eng Seat_2 in
@@ -2578,10 +2580,15 @@ let%expect_test "Item 12: Bloodchief Ascension checks >= 2 opponent life loss an
      Cr_engine.apply_action eng Seat_2 (Choose_legal_index { index = idx; mana_constraint = None })
      |> Result.ok_or_failwith
    | _ -> assert false);
-  ignore
-    (pass_until_phase_or_prompt eng ~stop_on:(fun _ _ ->
-       List.is_empty (Cr_engine.Inspect.stack_labels eng))
-     : Engine_intf.Step_result.t);
+  (* Discard triggers resolved in cleanup. Finish Opt's scry and accept
+     the trigger from Opt itself after the card reaches the graveyard. *)
+  (match pass_until_phase_or_prompt eng ~stop_on:(fun _ -> function
+     | Choose_options { header; _ } -> String.equal header "Bloodchief drain 2"
+     | _ -> false) with
+   | Needs_decision { seat = Seat_0; prompt = Choose_options { options = "Accept" :: _; _ }; _ } ->
+     assert (Zone.equal opt_card.zone Graveyard);
+     Cr_engine.apply_action eng Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith
+   | _ -> assert false);
   printf
     "Bloodchief quest counters (via real end steps): no_loss=%d after_1=%d after_3=%d\n"
     q_no_loss
@@ -3263,7 +3270,7 @@ let%expect_test "Review 2 Item 1: Match_runner + Heuristic_agent with goaded cre
     |}]
 ;;
 
-let%expect_test "Review 2 Items 4 & 6: Dead player's Grasp-exiled permanent never returns, direct-control permanent exiled, and goad expires on goader death" =
+let%expect_test "Review 2 Items 4 & 6: Dead player's Grasp-exiled permanent never returns, direct-control permanent exiled, and goad survives goader death" =
   let pod = load_playgroup_pod () in
   (* 4a. Grasp of Fate exiles Seat_1's Lunar Convocation; Seat_1 dies; Grasp is bounced -> Lunar Convocation stays Outside_game *)
   let eng = make_test_engine () in
@@ -3353,18 +3360,22 @@ let%expect_test "Review 2 Items 4 & 6: Dead player's Grasp-exiled permanent neve
   Cr_engine.Inspect.set_life eng2 Seat_1 0;
   Cr_engine.Inspect.run_sbas_and_flush_triggers eng2;
   let pend_zone_after = pend.zone in
-  (* 6. Goad expires when goader is eliminated *)
+  (* 6. CR 800.4m. Goad persists until the departed goader's next turn. *)
   let eng3 = make_test_engine () in
+  Cr_engine.set_check_invariants eng3 true;
   let nelly = Cr_engine.Inspect.put_on_battlefield eng3 ~owner:Seat_1 (find_pod_card pod "Nelly Borca, Impulsive Accuser") in
-  let _liesa = Cr_engine.Inspect.put_on_battlefield eng3 ~owner:Seat_0 (find_pod_card pod "Liesa, Shroud of Dusk") in
+  let liesa = Cr_engine.Inspect.put_on_battlefield eng3 ~owner:Seat_0 (find_pod_card pod "Liesa, Shroud of Dusk") in
   Cr_engine.Inspect.set_phase eng3 ~active:Seat_1 Declare_attackers;
   ignore (Cr_engine.advance eng3 : Engine_intf.Step_result.t);
   Cr_engine.apply_action eng3 Seat_1 (Declare_attackers [ { attacker = nelly.id; defender = Seat_2 } ])
   |> Result.ok_or_failwith;
-  ignore
-    (pass_until_phase_or_prompt eng3 ~stop_on:(fun _ _ ->
-       List.is_empty (Cr_engine.Inspect.stack_labels eng3))
-     : Engine_intf.Step_result.t);
+  (match Cr_engine.advance eng3 with
+   | Needs_decision { seat = Seat_1; prompt = Choose_options { options; _ }; _ } ->
+     let index = List.findi_exn options ~f:(fun _ s -> String.is_prefix s ~prefix:"Liesa") |> fst in
+     Cr_engine.apply_action eng3 Seat_1 (Choose_option_indices [ index ]) |> Result.ok_or_failwith
+   | _ -> assert false);
+  Cr_engine.Inspect.resolve_all_stack eng3;
+  assert (Option.equal Seat.equal liesa.goaded_by (Some Seat_1));
   Cr_engine.Inspect.set_life eng3 Seat_1 0;
   Cr_engine.Inspect.run_sbas_and_flush_triggers eng3;
   Cr_engine.Inspect.set_phase eng3 ~active:Seat_0 Declare_attackers;
@@ -3383,13 +3394,13 @@ let%expect_test "Review 2 Items 4 & 6: Dead player's Grasp-exiled permanent neve
     (Seat.to_string pend_ctrl_before)
     (Zone.to_string pend_zone_after);
   printf
-    "Goad expires on goader death: empty_attack_accepted=%b\n"
+    "Goad survives goader death: empty_attack_accepted=%b\n"
     can_pass_attack_after_goader_dies;
   [%expect
     {|
     Grasp+DeadOwner: exiled=exile after_death=outside_game after_bounce=outside_game on_bf=false
     Direct-control Pendant (CR 800.4a): ctrl_before=Seat_1 zone_after_ctrl_dies=exile
-    Goad expires on goader death: empty_attack_accepted=true
+    Goad survives goader death: empty_attack_accepted=false
     |}]
 ;;
 
