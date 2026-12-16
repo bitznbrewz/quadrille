@@ -67,7 +67,7 @@ Use `pod sim -verify-replays` or `refine run <id> --stage 2 --verify-replays` fo
 
 A game can replay exactly and still end in a loop. Both commands report the game number and seed whenever the loop detector stops play. To reproduce a game with seat rotation, keep the original base seed and run through that game number. Ordinary turn-limit draws do not produce this warning.
 
-Card coverage measures which definitions are implemented. It cannot establish that every interaction plays correctly.
+Card coverage measures which definitions are implemented. It cannot establish that every interaction plays correctly. See the [playgroup rules audit](docs/PLAYGROUP_RULES_AUDIT.md) for a reproducible session, regression cases and the deck test results.
 
 ### Monte Carlo Goldfish Simulator (`quadrille goldfish`)
 
