@@ -1052,50 +1052,6 @@ let rec apply_action_inner t seat (action : Action.t) =
              resume indices;
              run_sbas_and_flush t;
              Ok ()
-           | Some (Modal_spell_cast { stack_id; modes }) ->
-             let chosen = List.map (List.sort indices ~compare:Int.compare) ~f:(List.nth_exn modes) in
-             let prepared = Dsl.Effect.Sequence (List.map chosen ~f:(fun (_, _, e) -> e)) in
-             let is_instant = List.exists t.stack ~f:(fun item ->
-               Ids.Stack_item_id.equal item.stack_id stack_id &&
-               List.mem (Cr_object.current_face (obj_exn t item.source_card_id)).types Instant
-                 ~equal:Card.Card_type.equal) in
-             let candidates = List.concat_map chosen ~f:(fun (_, spec, _) ->
-               enumerate_targets_for_spec t ~caster:seat ~is_instant spec |> List.filter_opt
-               |> List.filter ~f:(function
-                 | Stack_item id -> not (Ids.Stack_item_id.equal id stack_id)
-                 | _ -> true)) in
-             let target_rule =
-               List.find_map chosen ~f:(fun (_, spec, _) ->
-                 Option.some_if (not (Target_spec.equal spec No_target)) spec)
-               |> Option.value ~default:Target_spec.No_target in
-             let set_targets targets =
-               t.stack <- List.map t.stack ~f:(fun item ->
-                 match item.kind with
-                 | Spell sp when Ids.Stack_item_id.equal item.stack_id stack_id ->
-                   { item with target = List.hd targets; target_rule
-                   ; kind = Spell { sp with prepared = Some prepared; selected = List.drop targets 1 } }
-                 | _ -> item);
-               List.iter targets ~f:(fun target ->
-                 check_ward_trigger t ~caster:seat ~target:(Some target) ~stack_id)
-             in
-             (match chosen with
-              | [ _, _, Target_cant_block_eot ] ->
-                let ids = List.filter_map candidates ~f:(function Permanent id -> Some id | _ -> None) in
-                choose_cards t seat "Choose one or two creatures" ~min:1 ~max:2 ids (fun picks ->
-                  set_targets (List.map picks ~f:(fun id -> Action.Target.Permanent id)))
-              | _ ->
-                if List.length candidates > 1 then (
-                  let describe = function
-                    | Action.Target.Permanent id -> (Cr_object.current_face (obj_exn t id)).name
-                    | Player s -> Seat.to_string s
-                    | Stack_item sid ->
-                      (List.find_exn t.stack ~f:(fun i -> Ids.Stack_item_id.equal sid i.stack_id)).card_name
-                  in
-                  choose_one t seat "Choose a target for the selected mode"
-                    (List.map candidates ~f:describe) (fun i -> set_targets [ List.nth_exn candidates i ]))
-                else set_targets candidates);
-             run_sbas_and_flush t;
-             Ok ()
            | Some
                (Trigger_payment_prompt
                   { stack_id
@@ -1174,31 +1130,6 @@ let rec apply_action_inner t seat (action : Action.t) =
                      ; deeds = List.rev !deeds_ref
                      })
                 : Ids.Event_seq.t);
-             run_sbas_and_flush t;
-             Ok ()
-           | Some (Choose_toxic_deluge_x { stack_id; x_options }) ->
-             let chosen_x =
-               match indices with
-               | idx :: _ -> Option.value (List.nth x_options idx) ~default:0
-               | [] -> 0
-             in
-             if chosen_x > 0
-             then
-               lose_life
-                 t
-                 seat
-                 chosen_x
-                 ~reason:"Toxic Deluge additional cost"
-                 ~is_payment:true
-                 ();
-             t.stack
-             <- List.map t.stack ~f:(fun item ->
-                  if Ids.Stack_item_id.equal item.stack_id stack_id
-                  then (
-                    match item.kind with
-                    | Spell sp -> { item with kind = Spell { sp with x_value = chosen_x } }
-                    | _ -> item)
-                  else item);
              run_sbas_and_flush t;
              Ok ()
            | Some

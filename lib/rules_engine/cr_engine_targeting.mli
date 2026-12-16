@@ -41,7 +41,6 @@ val legal_modes
   :  t
   -> caster:Seat.t
   -> is_instant:bool
-  -> ?exclude_spell:Ids.Stack_item_id.t
   -> (string * Target_spec.t * Cr_card_dsl.Effect.t) list
   -> (string * Target_spec.t * Cr_card_dsl.Effect.t) list
 

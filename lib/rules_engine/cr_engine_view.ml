@@ -136,10 +136,7 @@ let invariant (t : t) : unit =
           assert (List.mem t.battlefield target_id ~equal:Ids.Card_instance_id.equal)
         | None -> ());
       (match t.pending_continuation with
-       | Some
-           ( Modal_spell_cast { stack_id; _ }
-           | Choose_toxic_deluge_x { stack_id; _ }
-           | Choose_trigger_target { stack_id; _ } ) ->
+       | Some (Choose_trigger_target { stack_id; _ }) ->
          assert (
            List.exists t.stack ~f:(fun s -> Ids.Stack_item_id.equal s.stack_id stack_id))
        | Some (Opening_keep_or_mull { seat }) ->

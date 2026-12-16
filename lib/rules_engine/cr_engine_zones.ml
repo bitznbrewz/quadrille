@@ -1222,10 +1222,7 @@ let eliminate_player t seat reason =
     else (
       match t.pending_continuation with
       | None -> ()
-      | Some
-          ( Modal_spell_cast { stack_id; _ }
-          | Choose_toxic_deluge_x { stack_id; _ }
-          | Choose_trigger_target { stack_id; _ } ) ->
+      | Some (Choose_trigger_target { stack_id; _ }) ->
         if not
              (List.exists t.stack ~f:(fun s ->
                 Ids.Stack_item_id.equal s.stack_id stack_id))

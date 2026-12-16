@@ -6206,3 +6206,50 @@ module Card_mechanic_test = struct
     assert (a.cant_block_this_turn && c.cant_block_this_turn)
   ;;
 end
+
+module Cast_payment_test = struct
+  open Activation_test
+
+  let treasure t =
+    let obj = artifact t "Treasure" in
+    obj.subtypes <- [ Treasure ];
+    obj
+  ;;
+
+  let%test_unit "Role Reversal announces both targets before sacrificing its first target for mana" =
+    let t = setup () in
+    let first = treasure t in
+    let other =
+      I.put_on_battlefield t ~owner:Seat_1 (mk_card ~types:[ Artifact ] "Other artifact")
+    in
+    let spell =
+      I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Sorcery ] ~colored:[ U; U; R ] "Role Reversal")
+    in
+    I.add_mana t Seat_0 (Color U) 2;
+    activate t ~target:(Permanent first.id) spell "Role Reversal";
+    assert (Zone.equal first.zone Battlefield && Zone.equal spell.zone Stack);
+    choose t [ "Other artifact" ];
+    assert (Zone.equal first.zone Graveyard);
+    I.resolve_all_stack t;
+    assert (Zone.equal spell.zone Graveyard && Seat.equal (eval t other).controller Seat_1)
+  ;;
+
+  let%test_unit "Untimely Malfunction can target a Treasure spent on its own cost" =
+    let t = setup () in
+    let a = treasure t in
+    let b = treasure t in
+    let spell =
+      I.put_in_hand t ~owner:Seat_0
+        (mk_card ~types:[ Instant ] ~generic:1 ~colored:[ R ] "Untimely Malfunction")
+    in
+    activate t spell "Untimely";
+    choose t [ "Destroy target artifact" ];
+    assert (Zone.equal a.zone Battlefield && Zone.equal b.zone Battlefield);
+    action t (Choose_option_indices [ 1 ]);
+    assert (Zone.equal a.zone Graveyard && Zone.equal b.zone Graveyard);
+    let item = List.hd_exn (I.stack_entries t) in
+    assert (Option.equal Action.Target.equal item.target (Some (Permanent a.id)));
+    I.resolve_all_stack t;
+    assert (Zone.equal spell.zone Graveyard && List.is_empty (I.stack_entries t))
+  ;;
+end

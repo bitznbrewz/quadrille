@@ -113,11 +113,6 @@ type choice_continuation =
       ; target : Action.Target.t option
       ; candidates : payment_option list
       }
-
-  | Modal_spell_cast of
-      { stack_id : Ids.Stack_item_id.t
-      ; modes : (string * Target_spec.t * Dsl.Effect.t) list
-      }
   | Trigger_payment_prompt of
       { stack_id : Ids.Stack_item_id.t
       ; card_name : string
@@ -130,10 +125,6 @@ type choice_continuation =
       ; trigger_amount : int
       ; affected_seat : Seat.t option
       ; payment : Dsl.Trigger_payment.t
-      }
-  | Choose_toxic_deluge_x of
-      { stack_id : Ids.Stack_item_id.t
-      ; x_options : int list
       }
   | Choose_x_spell_cast of
       { obj_id : Ids.Card_instance_id.t
