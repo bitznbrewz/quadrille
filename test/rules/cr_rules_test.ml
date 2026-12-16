@@ -6253,3 +6253,32 @@ module Cast_payment_test = struct
     assert (Zone.equal spell.zone Graveyard && List.is_empty (I.stack_entries t))
   ;;
 end
+
+let%test_unit "Emry grants one cast of this graveyard object, even for a free Bauble" =
+  let open Activation_test in
+  let t = setup () in
+  let emry = creature t "Emry, Lurker of the Loch" 1 in
+  let bauble = I.put_in_graveyard t ~owner:Seat_0 (mk_card ~types:[ Artifact ] "Mishra's Bauble") in
+  ignore (I.put_on_top_of_library t ~owner:Seat_0 (mk_card "Revealed") : Cr_object.t);
+  assert (Option.is_none (find t bauble "[GY]"));
+  activate t ~target:(Permanent bauble.id) emry "Enable casting";
+  I.resolve_all_stack t;
+  let second = I.put_in_graveyard t ~owner:Seat_0 (mk_card ~types:[ Artifact ] "Another artifact") in
+  emry.tapped <- false;
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  activate t ~target:(Permanent second.id) emry "Enable casting";
+  I.resolve_all_stack t;
+  assert (Option.is_some (find t second "[GY]"));
+  activate t bauble "[GY]";
+  I.resolve_all_stack t;
+  assert (Zone.equal bauble.zone Battlefield);
+  activate t ~target:(Player Seat_0) bauble "Sacrifice";
+  I.resolve_all_stack t;
+  choose t [ "Revealed" ];
+  assert (Zone.equal bauble.zone Graveyard && Option.is_none (find t bauble "[GY]"));
+  assert (Option.is_some (find t second "[GY]"));
+  I.set_phase t ~active:Seat_0 Cleanup;
+  ignore (Cr_engine.advance t : Engine_intf.Step_result.t);
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  assert (Option.is_none (find t second "[GY]"))
+;;

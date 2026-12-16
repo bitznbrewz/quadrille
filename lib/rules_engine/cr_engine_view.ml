@@ -68,6 +68,8 @@ let invariant (t : t) : unit =
           check_player_zone ~seat:s ~zone:Library ~zone_name:"library" p.library;
           check_player_zone ~seat:s ~zone:Hand ~zone_name:"hand" p.hand;
           check_player_zone ~seat:s ~zone:Graveyard ~zone_name:"graveyard" p.graveyard;
+          Set.iter p.emry_castable_artifacts ~f:(fun id ->
+            assert (List.mem p.graveyard id ~equal:Ids.Card_instance_id.equal));
           check_player_zone ~seat:s ~zone:Exile ~zone_name:"exile" p.exile;
           check_player_zone
             ~seat:s
@@ -445,7 +447,7 @@ let empty_unseated_player () : player_state =
   ; approaches_cast_this_game = 0
   ; teferis_protection_active = false
   ; no_max_hand_size_forever = false
-  ; emry_castable_artifact = None
+  ; emry_castable_artifacts = Ids.Card_instance_id.Set.empty
   ; denial_draws = []; locust_returns = []; hexproof_this_turn = false; rad_counters = 0; phased_attachments = []
   }
 ;;
@@ -542,7 +544,7 @@ let create
               ; approaches_cast_this_game = 0
               ; teferis_protection_active = false
               ; no_max_hand_size_forever = false
-              ; emry_castable_artifact = None
+              ; emry_castable_artifacts = Ids.Card_instance_id.Set.empty
               ; denial_draws = []; locust_returns = []; hexproof_this_turn = false; rad_counters = 0; phased_attachments = []
               })
         in

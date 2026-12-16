@@ -1949,7 +1949,7 @@ let rec resolve_effect
          && List.mem (obj_exn t id).oracle.types Artifact ~equal:Card.Card_type.equal)
      with
      | Some aid ->
-       p.emry_castable_artifact <- Some aid;
+       p.emry_castable_artifacts <- Set.add p.emry_castable_artifacts aid;
        sprintf "Emry enabled casting %s from graveyard" (obj_exn t aid).oracle.name
      | None -> "No artifact in graveyard")
   | Torrential_gearhulk_etb -> failwith "Gearhulk casts through the stack"

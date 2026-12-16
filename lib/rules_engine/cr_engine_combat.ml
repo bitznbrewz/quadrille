@@ -384,7 +384,7 @@ let advance_phase t =
         p.life_gained_this_turn <- 0;
         p.life_lost_this_turn <- 0;
         p.noncombat_damage_dealt_to_opps_this_turn <- 0;
-        p.emry_castable_artifact <- None);
+        p.emry_castable_artifacts <- Ids.Card_instance_id.Set.empty);
       t.total_spells_cast_this_turn <- 0;
       t.active_effects
       <- List.filter t.active_effects ~f:(fun eff ->

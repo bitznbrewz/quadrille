@@ -66,7 +66,11 @@ let remove_from_zone t (obj : Cr_object.t) =
   | Library -> owner_p.library <- drop owner_p.library
   | Hand -> owner_p.hand <- drop owner_p.hand
   | Battlefield -> t.battlefield <- drop t.battlefield
-  | Graveyard -> owner_p.graveyard <- drop owner_p.graveyard
+  | Graveyard ->
+    (* CR 400.7. A card that returns to the graveyard is a new object, even
+       though we keep its ID. Revoke permission on every exit, including exile. *)
+    owner_p.emry_castable_artifacts <- Set.remove owner_p.emry_castable_artifacts id;
+    owner_p.graveyard <- drop owner_p.graveyard
   | Exile -> owner_p.exile <- drop owner_p.exile
   | Command -> owner_p.command_zone <- drop owner_p.command_zone
   | Stack | Outside_game -> ()
@@ -1148,6 +1152,7 @@ let eliminate_player t seat reason =
     p.hand <- [];
     p.library <- [];
     p.graveyard <- [];
+    p.emry_castable_artifacts <- Ids.Card_instance_id.Set.empty;
     p.exile <- [];
     p.command_zone <- [];
     t.battlefield

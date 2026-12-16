@@ -642,7 +642,7 @@ let legal_priority_choices_with_internal t seat
         ~from_zone:Graveyard
         ~pay_with_citadel_life:false
         id
-    else if Option.equal Ids.Card_instance_id.equal p.emry_castable_artifact (Some id)
+    else if Set.mem p.emry_castable_artifacts id
     then consider_spell ~from_zone:Graveyard ~pay_with_citadel_life:false id);
   let metalcraft =
     lazy (has_active_perm_named t ~controller:seat "Puresteel Paladin"

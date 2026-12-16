@@ -199,7 +199,7 @@ type player_state =
   ; mutable approaches_cast_this_game : int
   ; mutable teferis_protection_active : bool
   ; mutable no_max_hand_size_forever : bool
-  ; mutable emry_castable_artifact : Ids.Card_instance_id.t option
+  ; mutable emry_castable_artifacts : Ids.Card_instance_id.Set.t
   ; mutable denial_draws : (Ids.Card_instance_id.t * bool) list
   ; mutable locust_returns : (Ids.Card_instance_id.t * int) list
   ; mutable hexproof_this_turn : bool
