@@ -16,6 +16,19 @@ module Match_result = struct
     ; replay_journal : Replay_journal.t
     }
   [@@deriving sexp, yojson]
+
+  let loop_diagnostic matches =
+    let stopped =
+      List.filter_map matches ~f:(fun game ->
+        match game.outcome with
+        | Draw_loop_detected _ ->
+          Some (sprintf "game %d (seed %d)" (Ids.Game_id.to_int game.game_id) game.seed)
+        | Winner _ | Draw_turn_limit _ -> None)
+    in
+    match stopped with
+    | [] -> None
+    | _ -> Some ("Loop detector stopped " ^ String.concat ~sep:", " stopped)
+  ;;
 end
 
 module Batch_summary = struct

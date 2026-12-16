@@ -275,7 +275,9 @@ let sim_command =
            exit 1
          | Ok (summary, matches) ->
            printf "%s\n%!" (Match_runner.Batch_summary.to_pretty_string summary);
-           if verify_replays then printf "Verified %d deterministic replays with invariants.\n%!" summary.games_played;
+           Option.iter (Match_runner.Match_result.loop_diagnostic matches) ~f:(printf "%s\n%!");
+           if verify_replays
+           then printf "Verified %d deterministic replays with invariants.\n%!" summary.games_played;
            Option.iter telemetry ~f:(fun tel ->
              printf "%s\n\n%!" (Openai_agent.Telemetry.summary_string tel));
            (match matches with

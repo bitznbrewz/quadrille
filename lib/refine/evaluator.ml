@@ -596,7 +596,7 @@ let run_stage_2
          ()
      with
      | Error e -> Or_error.error_string e
-     | Ok (summary, _matches) ->
+     | Ok (summary, matches) ->
        let candidate_wins =
          List.Assoc.find summary.wins_by_deck cand_name ~equal:String.equal
          |> Option.value ~default:0
@@ -616,6 +616,8 @@ let run_stage_2
          wilson_ci95 ~wins:candidate_wins ~games:decisive_games
        in
        let diagnostics = Queue.create () in
+       Option.iter (Match_runner.Match_result.loop_diagnostic matches)
+         ~f:(Queue.enqueue diagnostics);
        if summary.failed_games > 0
        then
          Queue.enqueue
@@ -813,6 +815,8 @@ let run_stage_3
            |> Fn.flip List.take 40
        in
        let diagnostics = Queue.create () in
+       Option.iter (Match_runner.Match_result.loop_diagnostic matches)
+         ~f:(Queue.enqueue diagnostics);
        if not (List.is_empty dead_cards)
        then (
          let names =

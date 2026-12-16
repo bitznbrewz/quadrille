@@ -1068,6 +1068,36 @@ let%test_unit "playgroup replays cover Khârn after elimination and Treasure-fun
     assert (summary.games_played = 1 && summary.failed_games = 0))
 ;;
 
+let%test_unit "loop warnings identify the game and seed and exclude turn-limit draws" =
+  let draw =
+    Async.Thread_safe.block_on_async_exn (fun () ->
+      Match_runner.run_game
+        ~game_id:(Ids.Game_id.of_int 1)
+        ~seed:42
+        ~max_turns:1
+        ~enable_talk:false
+        ~decks:Sample_decks.default_pod
+        ~agents:(playgroup_agents ())
+        ())
+    |> Result.ok_or_failwith
+  in
+  (match draw.outcome with
+   | Draw_turn_limit _ -> ()
+   | _ -> failwith "Expected a turn-limit draw");
+  let loop =
+    { draw with
+      game_id = Ids.Game_id.of_int 2
+    ; seed = 43
+    ; outcome = Draw_loop_detected { state_hash = 123 }
+    }
+  in
+  let warning = Match_runner.Match_result.loop_diagnostic in
+  assert (Option.is_none (warning [ draw ]));
+  assert (
+    Option.equal String.equal (warning [ draw; loop ])
+      (Some "Loop detector stopped game 2 (seed 43)"))
+;;
+
 let%test_unit "batch verification rejects a divergent second game with its seed" =
   let module Diverging = struct
     include Cr_engine

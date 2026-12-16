@@ -63,7 +63,11 @@ opam exec --switch=oxcaml -- dune exec quadrille -- pod serve -rpc-port 9000 -js
 opam exec --switch=oxcaml -- dune exec quadrille -- pod agent -host 127.0.0.1 -port 9000 -seat 0 -persona politician
 ```
 
-Use `pod sim -verify-replays` or `refine run <id> --stage 2 --verify-replays` for a rules audit. The flag checks every recorded game offline and rejects the batch if any game fails, an invariant breaks, or replay diverges. It works for Stage 3 as well. Replaying decisions makes no additional model calls. Card coverage measures which definitions are implemented. It cannot establish that every interaction plays correctly.
+Use `pod sim -verify-replays` or `refine run <id> --stage 2 --verify-replays` for a rules audit. The flag checks every recorded game offline and rejects the batch if any game fails, an invariant breaks, or replay diverges. It works for Stage 3 as well. Replaying decisions makes no additional model calls.
+
+A game can replay exactly and still end in a loop. Both commands report the game number and seed whenever the loop detector stops play. To reproduce a game with seat rotation, keep the original base seed and run through that game number. Ordinary turn-limit draws do not produce this warning.
+
+Card coverage measures which definitions are implemented. It cannot establish that every interaction plays correctly.
 
 ### Monte Carlo Goldfish Simulator (`quadrille goldfish`)
 
