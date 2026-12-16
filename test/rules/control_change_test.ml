@@ -199,6 +199,70 @@ let%test_unit "Zedruu donating an attacker stops it damaging the defending playe
   assert (I.life t Seat_1 = 40)
 ;;
 
+let%test_unit "Seed 79023 pattern — donation between damage steps keeps both combatants \
+               alive"
+  =
+  let t = setup () in
+  let zedruu = creature t "Zedruu the Greathearted" 2 in
+  let attacker = creature t "Donated attacker" 3 in
+  let early = put t (mk_card ~power:1 ~toughness:1 ~keywords:[ First_strike ] "Scout") in
+  let blocker =
+    I.put_on_battlefield t ~owner:Seat_1 (mk_card ~power:3 ~toughness:3 "Blocker")
+  in
+  List.iter [ "Island"; "Plains"; "Mountain" ] ~f:(fun name ->
+    ignore (put t (mk_card ~types:[ Land ] name) : Cr_object.t));
+  I.set_phase t ~active:Seat_0 Declare_attackers;
+  ignore (Cr_engine.advance t : Engine_intf.Step_result.t);
+  action
+    t
+    (Declare_attackers
+       [ { attacker = attacker.id; defender = Seat_1 }
+       ; { attacker = early.id; defender = Seat_1 }
+       ]);
+  ignore
+    (pass_until_phase_or_prompt t ~stop_on:(fun _ -> function
+       | Declare_blockers _ -> true
+       | _ -> false)
+     : Engine_intf.Step_result.t);
+  Cr_engine.apply_action
+    t
+    Seat_1
+    (Declare_blockers [ { blocker = blocker.id; attacker = attacker.id } ])
+  |> Result.ok_or_failwith;
+  advance_to t Combat_damage;
+  assert (I.life t Seat_1 = 39 && List.length (I.combat_blockers t) = 1);
+  activate t ~target:(Permanent attacker.id) zedruu "Donate target";
+  choose t [ Seat.to_string Seat_2 ];
+  I.resolve_all_stack t;
+  assert (Seat.equal (eval t attacker).controller Seat_2);
+  assert (List.is_empty (I.combat_blockers t));
+  advance_to t End_combat;
+  List.iter [ attacker; blocker ] ~f:(fun o ->
+    assert (Zone.equal o.zone Battlefield && o.damage_marked = 0));
+  assert (I.life t Seat_1 = 39)
+;;
+
+let%test_unit "A second grant to the same controller leaves the attacker in combat" =
+  let t = setup () in
+  let o = creature t "Already donated" 4 in
+  offer t o;
+  declare t o;
+  I.add_continuous_effect
+    t
+    { id = 9001
+    ; source_id = Some o.id
+    ; source_controller = Seat_1
+    ; timestamp = 9001
+    ; duration = Until_end_of_turn
+    ; filter = Specific o.id
+    ; modification = Set_controller Seat_1
+    ; from_static_ability = false
+    };
+  assert (List.length (I.combat_attackers t) = 1 && not o.summoning_sick);
+  advance_to t Combat_damage;
+  assert (I.life t Seat_0 = 36)
+;;
+
 module Combat = struct
   type t =
     { power : int
