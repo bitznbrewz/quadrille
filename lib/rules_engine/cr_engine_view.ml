@@ -372,7 +372,12 @@ let stats t : Engine_intf.Engine_stats.t =
   ; talk_windows_opened = t.talk_windows_opened
   ; utterances_spoken = t.utterances_spoken
   ; illegal_actions_rejected = t.illegal_actions_rejected
-  ; turns_elapsed = t.turn
+  ; turns_elapsed =
+      (* Cleanup probes the next turn before checking the configured limit.
+         That turn has no Turn_started event and must not inflate averages. *)
+      (match t.outcome with
+       | Some (Draw_turn_limit { max_turns; _ }) -> Int.min t.turn max_turns
+       | _ -> t.turn)
   }
 ;;
 

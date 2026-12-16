@@ -1084,6 +1084,13 @@ let%test_unit "loop warnings identify the game and seed and exclude turn-limit d
   (match draw.outcome with
    | Draw_turn_limit _ -> ()
    | _ -> failwith "Expected a turn-limit draw");
+  (* The turn counter advances to test the cap before another turn can start. *)
+  assert (draw.stats.turns_elapsed = 1);
+  let verified =
+    Replay_journal.verify ~check_invariants:true draw.replay_journal
+    |> Result.ok_or_failwith
+  in
+  assert (verified.stats.turns_elapsed = 1);
   let loop =
     { draw with
       game_id = Ids.Game_id.of_int 2
