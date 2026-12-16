@@ -549,6 +549,35 @@ let extract_card_telemetry
   dead_cards, key_cards
 ;;
 
+(* Both local and remote pilots use the same classification. A legitimate
+   draw is useful context, but is not a failed simulation. *)
+let pilot_diagnostics ~matches ~failed_games ~max_turns
+      ~(dead_cards : Types.Card_play_telemetry.t list) =
+  let module Match = Match_runner.Match_result in
+  let warnings = Queue.create () in
+  Option.iter (Match.loop_diagnostic matches) ~f:(Queue.enqueue warnings);
+  let capped = Match.count_draws matches Turn_limit in
+  if capped > 0 && List.for_all matches ~f:(fun m -> Option.is_some (Match.draw_reason m))
+  then Queue.enqueue warnings
+    (sprintf "%d of %d pilot games reached the turn limit (%d)"
+       capped (List.length matches) max_turns);
+  if not (List.is_empty dead_cards) then (
+    let names =
+      List.take dead_cards 5
+      |> List.map ~f:(fun c -> sprintf "%s (stranded %dx)" c.card_name c.times_stranded)
+      |> String.concat ~sep:", "
+    in
+    Queue.enqueue warnings (sprintf "Stranded/dead cards observed: %s" names));
+  let status : Types.Stage_status.t =
+    if failed_games > 0 then Warning
+    else if List.length dead_cards >= 5 then Needs_refinement
+    else if not (Queue.is_empty warnings) then Warning
+    else Passed
+  in
+  let info = Option.to_list (Match.no_survivors_diagnostic matches) in
+  status, Queue.to_list warnings @ info
+;;
+
 let run_stage_2
       ~catalog
       ~(target_bracket : Bracket.Tier.t)
@@ -624,13 +653,14 @@ let run_stage_2
            diagnostics
            (sprintf "%d pod simulation game(s) failed" summary.failed_games);
        let high_draw_rate = summary.draws * 2 > summary.games_played in
-       if high_draw_rate
+       let capped = Match_runner.Match_result.count_draws matches Turn_limit in
+       if capped * 2 > summary.games_played
        then
          Queue.enqueue
            diagnostics
            (sprintf
-              "High draw rate (%d/%d games ended without a winner, turn limit %d)"
-              summary.draws
+              "High draw rate (%d/%d games reached the turn limit of %d)"
+              capped
               summary.games_played
               max_turns);
        if Float.(dsl_coverage.coverage_ratio < 0.60)
@@ -818,38 +848,9 @@ let run_stage_3
            |> List.filter_map ~f:(P_event.to_transcript_line ~reveal_private:false)
            |> Fn.flip List.take 40
        in
-       let diagnostics = Queue.create () in
-       Option.iter (Match_runner.Match_result.loop_diagnostic matches)
-         ~f:(Queue.enqueue diagnostics);
-       if not (List.is_empty dead_cards)
-       then (
-         let names =
-           List.take dead_cards 5
-           |> List.map ~f:(fun c -> sprintf "%s (stranded %dx)" c.card_name c.times_stranded)
-           |> String.concat ~sep:", "
-         in
-         Queue.enqueue diagnostics (sprintf "Stranded/dead cards observed: %s" names));
-       if summary.draws = summary.games_played && summary.games_played > 0
-       then
-         Queue.enqueue
-           diagnostics
-           (sprintf
-              "All %d pilot games ended without a winner (turn limit %d)"
-              summary.games_played
-              max_turns);
-       let status : Types.Stage_status.t =
-         if summary.failed_games > 0
-         then Warning
-         else if List.length dead_cards >= 5
-         then Needs_refinement
-         else if Queue.length diagnostics > 0
-         then Warning
-         else Passed
+       let status, diagnostics =
+         pilot_diagnostics ~matches ~failed_games:summary.failed_games ~dead_cards ~max_turns
        in
-       (* Simultaneous elimination is a legitimate draw. Report it without
-          changing the stage status. *)
-       Option.iter (Match_runner.Match_result.no_survivors_diagnostic matches)
-         ~f:(Queue.enqueue diagnostics);
        Ok
          { Types.Stage_3_report.engine
          ; model =
@@ -877,6 +878,6 @@ let run_stage_3
          ; llm_critique = None
          ; sample_transcript_lines
          ; status
-         ; diagnostics = Queue.to_list diagnostics
+         ; diagnostics
          })
 ;;

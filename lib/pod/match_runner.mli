@@ -16,6 +16,11 @@ module Match_result : sig
     }
   [@@deriving sexp, yojson]
 
+  type draw_reason = Turn_limit | No_survivors | Loop [@@deriving equal, sexp_of]
+
+  val draw_reason : t -> draw_reason option
+  val count_draws : t list -> draw_reason -> int
+
   (** List the game numbers and seeds stopped by the engine's loop detector.
       Turn-limit draws do not produce a warning. *)
   val loop_diagnostic : t list -> string option

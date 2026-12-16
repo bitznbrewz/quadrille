@@ -701,23 +701,9 @@ let run_hybrid_remote_stage_3
          then "hybrid-remote-seat0+sparky"
          else "hybrid-remote-seat0+heuristic"
        in
-       let diagnostics = Queue.create () in
-       (match Option.first_some
-                (Match_runner.Match_result.loop_diagnostic [ m ])
-                (Match_runner.Match_result.no_survivors_diagnostic [ m ]) with
-        | Some warning -> Queue.enqueue diagnostics warning
-        | None when draws > 0 ->
-          Queue.enqueue diagnostics
-            (sprintf "Hybrid pilot game ended without a winner (turn limit %d)" max_turns)
-        | None -> ());
-       if not (List.is_empty dead_cards)
-       then (
-         let names =
-           List.take dead_cards 5
-           |> List.map ~f:(fun c -> sprintf "%s (stranded %dx)" c.card_name c.times_stranded)
-           |> String.concat ~sep:", "
-         in
-         Queue.enqueue diagnostics (sprintf "Stranded/dead cards observed: %s" names));
+       let status, diagnostics =
+         Evaluator.pilot_diagnostics ~matches:[ m ] ~failed_games:0 ~dead_cards ~max_turns
+       in
        Ok
          { Types.Stage_3_report.engine
          ; model = if Option.is_some spark_host then model else "external+heuristic"
@@ -739,7 +725,7 @@ let run_hybrid_remote_stage_3
          ; key_cards
          ; llm_critique = None
          ; sample_transcript_lines
-         ; status = if Queue.length diagnostics > 0 then Warning else Passed
-         ; diagnostics = Queue.to_list diagnostics
+         ; status
+         ; diagnostics
          })
 ;;

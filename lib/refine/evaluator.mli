@@ -14,6 +14,15 @@ module Match_runner = Quadrille_pod.Match_runner
 (** Wilson score 95% confidence interval [(low, high)] for [wins] out of [games]. *)
 val wilson_ci95 : wins:int -> games:int -> float * float
 
+(** Shared status and diagnostics for local and hybrid Stage 3 pilots.
+    Simultaneous elimination is reported independently of warning status. *)
+val pilot_diagnostics
+  :  matches:Match_runner.Match_result.t list
+  -> failed_games:int
+  -> max_turns:int
+  -> dead_cards:Types.Card_play_telemetry.t list
+  -> Types.Stage_status.t * string list
+
 (** Extract per-card draw/play/stranded telemetry for [candidate_deck_name] across
     a batch of completed Fourtop matches (returns [(dead_cards, key_cards)]). *)
 val extract_card_telemetry

@@ -17,10 +17,27 @@ module Match_result = struct
     }
   [@@deriving sexp, yojson]
 
-  let describe_games matches ~label ~include_outcome =
+  (* The journal predates simultaneous elimination. An empty survivor
+     list distinguishes it from actually reaching the turn limit. *)
+  type draw_reason = Turn_limit | No_survivors | Loop [@@deriving equal, sexp_of]
+
+  let draw_reason game =
+    match game.outcome with
+    | Winner _ -> None
+    | Draw_turn_limit { surviving_seats = []; _ } -> Some No_survivors
+    | Draw_turn_limit _ -> Some Turn_limit
+    | Draw_loop_detected _ -> Some Loop
+  ;;
+
+  let count_draws matches reason =
+    List.count matches ~f:(fun game ->
+      Option.exists (draw_reason game) ~f:(equal_draw_reason reason))
+  ;;
+
+  let describe_games matches ~label reason =
     let ids =
       List.filter_map matches ~f:(fun game ->
-        if include_outcome game.outcome
+        if Option.exists (draw_reason game) ~f:(equal_draw_reason reason)
         then Some (sprintf "game %d (seed %d)" (Ids.Game_id.to_int game.game_id) game.seed)
         else None)
     in
@@ -30,17 +47,11 @@ module Match_result = struct
   ;;
 
   let loop_diagnostic matches =
-    describe_games matches ~label:"Loop detector stopped" ~include_outcome:(function
-      | Draw_loop_detected _ -> true
-      | Winner _ | Draw_turn_limit _ -> false)
+    describe_games matches ~label:"Loop detector stopped" Loop
   ;;
 
   let no_survivors_diagnostic matches =
-    (* Existing journals encode simultaneous elimination as a draw whose
-       list of surviving seats is empty. Preserve that wire representation. *)
-    describe_games matches ~label:"No players survived in" ~include_outcome:(function
-      | Draw_turn_limit { surviving_seats = []; _ } -> true
-      | Winner _ | Draw_loop_detected _ | Draw_turn_limit _ -> false)
+    describe_games matches ~label:"No players survived in" No_survivors
   ;;
 end
 
@@ -228,15 +239,16 @@ module Make (E : Engine_intf.S) = struct
         ~agents
         ()
     =
+    let fail reason = return (Error (sprintf "Game seed %d failed: %s" seed reason)) in
     match Seat.Map.of_alist agents with
     | `Duplicate_key s ->
-      return (Error (sprintf "Duplicate agent for %s" (Seat.to_string s)))
+      fail (sprintf "Duplicate agent for %s" (Seat.to_string s))
     | `Ok agent_map ->
       if List.exists Seat.all ~f:(fun s -> not (Map.mem agent_map s))
-      then return (Error "Exactly 4 seat agents (Seat_0..Seat_3) must be provided")
+      then fail "Exactly 4 seat agents (Seat_0..Seat_3) must be provided"
       else (
         match E.create ~game_id ~seed ~max_turns ~enable_talk ~extra_defs ~decks () with
-        | Error e -> return (Error e)
+        | Error e -> fail e
         | Ok engine ->
           let start_time = Time_ns.now () in
           let recorder =
@@ -918,8 +930,7 @@ module Make (E : Engine_intf.S) = struct
                  match%bind attempt max_retries None with
                  | Ok () -> loop ()
                  | Error err ->
-                   return (Error (sprintf "Game seed %d: fallback for %s rejected: %s"
-                                    seed (Seat.to_string seat) err)))
+                   fail (sprintf "fallback for %s rejected: %s" (Seat.to_string seat) err))
           in
           match%bind loop () with
           | Error _ as err -> return err
@@ -998,7 +1009,7 @@ module Make (E : Engine_intf.S) = struct
           if not verify_replays then result
           else (
             match result with
-            | Error err -> Error (sprintf "Game seed %d failed: %s" seed err)
+            | Error _ as error -> error
             | Ok game ->
               match Replay_journal.verify ~check_invariants:true game.replay_journal with
               | Ok _ -> Ok game

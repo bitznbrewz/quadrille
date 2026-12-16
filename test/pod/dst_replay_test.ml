@@ -1151,3 +1151,31 @@ let%test_unit "batch verification rejects a divergent second game with its seed"
     assert (String.is_substring message ~substring:"Replay verification failed at seed 108");
     assert (not (String.is_substring message ~substring:"seed 107"))
 ;;
+
+let%test_unit "a rejected fallback names the game seed exactly once, with or without replay checks" =
+  let module Rejecting = struct
+    include Cr_engine
+
+    let apply_action _ _ _ = Error "fixture rejection"
+  end
+  in
+  let module Runner = Match_runner.Make (Rejecting) in
+  List.iter [ false; true ] ~f:(fun verify_replays ->
+    let result =
+      Async.Thread_safe.block_on_async_exn (fun () ->
+        Runner.run_batch
+          ~verify_replays
+          ~num_games:1
+          ~base_seed:127
+          ~max_turns:2
+          ~enable_talk:false
+          ~decks:Sample_decks.default_pod
+          ~make_agents:playgroup_agents
+          ())
+    in
+    match result with
+    | Ok _ -> failwith "Rejected fallback was reported as a successful match"
+    | Error message ->
+      assert (String.is_prefix message ~prefix:"Game seed 127 failed: fallback for ");
+      assert (String.is_suffix message ~suffix:"rejected: fixture rejection"))
+;;
