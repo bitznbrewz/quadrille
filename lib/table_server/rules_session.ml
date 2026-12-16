@@ -301,15 +301,6 @@ let playable_card_ids_of_prompt (prompt : P_action.Prompt_kind.t) : int list =
   | Declare_attackers _ | Declare_blockers _ | Choose_options _ -> []
 ;;
 
-let safe_fallback_action (prompt : P_action.Prompt_kind.t) : P_action.t =
-  match prompt with
-  | Priority _ -> Pass { standing_yield = None }
-  | Declare_attackers _ -> Declare_attackers []
-  | Declare_blockers _ -> Declare_blockers []
-  | Choose_options { min_choices; options; _ } ->
-    Choose_option_indices (List.init (Int.min min_choices (List.length options)) ~f:Fn.id)
-;;
-
 let proto_seat_of_int seat = P_seat.of_int seat
 let is_seated t ps = List.mem t.seats ps ~equal:P_seat.equal
 
@@ -564,6 +555,27 @@ let outcome_to_phase t (outcome : P_event.Game_outcome.t) : Protocol.Rules_game_
       { winner = None; reason = sprintf "Draw (turn limit %d reached)" max_turns }
 ;;
 
+let apply_bot_fallback t (bot : bot_seat_state) prompt =
+  let seat = bot.proto_seat in
+  let action = Cr_engine.fallback_action t.engine prompt in
+  let result = Cr_engine.apply_action t.engine seat action in
+  record_step
+    ~version:t.version
+    t
+    (Quadrille_pod.Replay_journal.Recorded_step.Action_step
+       { seat; action; expected_ok = Result.is_ok result });
+  match result with
+  | Ok () -> ()
+  | Error reason ->
+    (* Leave a rejected final decision in place for inspection, instead of
+       asking the same bot for the same action forever. *)
+    bot.paused <- true;
+    bot.auto_paused <- false;
+    bot.status <- "Paused: " ^ reason;
+    t.on_persist_event (Persist_event.Bot_paused { seat = P_seat.to_int seat; paused = true });
+    t.on_bots_changed ()
+;;
+
 let rec advance_loop t : unit Deferred.t =
   if t.closed || not (Protocol.Rules_game_phase.equal t.phase Protocol.Rules_game_phase.Active)
   then return ()
@@ -704,14 +716,7 @@ let rec advance_loop t : unit Deferred.t =
                   { seat; action; expected_ok = Result.is_ok res });
              (match res with
               | Ok () -> ()
-              | Error _ ->
-                let fallback = safe_fallback_action prompt in
-                let fb_res = Cr_engine.apply_action t.engine seat fallback in
-                record_step
-                  ~version:t.version
-                  t
-                  (Quadrille_pod.Replay_journal.Recorded_step.Action_step
-                     { seat; action = fallback; expected_ok = Result.is_ok fb_res }));
+              | Error _ -> apply_bot_fallback t bot prompt);
              let post_logs = flush_events t in
              notify_current_version t ~new_logs:(new_logs @ post_logs);
              advance_loop t
@@ -765,17 +770,7 @@ let rec advance_loop t : unit Deferred.t =
                             });
                        match retry_res with
                        | Ok () -> ()
-                       | Error _ ->
-                         let fallback = safe_fallback_action prompt in
-                         let fb_res = Cr_engine.apply_action t.engine seat fallback in
-                         record_step
-                           ~version:t.version
-                           t
-                           (Quadrille_pod.Replay_journal.Recorded_step.Action_step
-                              { seat
-                              ; action = fallback
-                              ; expected_ok = Result.is_ok fb_res
-                              }))
+                       | Error _ -> apply_bot_fallback t bot prompt)
                  in
                  let post_logs = flush_events t in
                  notify_current_version t ~new_logs:post_logs;

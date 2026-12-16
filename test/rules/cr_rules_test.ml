@@ -6282,3 +6282,43 @@ let%test_unit "Emry grants one cast of this graveyard object, even for a free Ba
   I.set_phase t ~active:Seat_0 Precombat_main;
   assert (Option.is_none (find t second "[GY]"))
 ;;
+
+let%test_unit "mandatory blocking fallback handles evasion, menace, and optional partners" =
+  let open Activation_test in
+  let check card ~helpers ~expected =
+    let t = setup () in
+    I.set_life t Seat_1 45;
+    let attacker = I.put_on_battlefield t ~owner:Seat_1 card in
+    let kharn = creature t "Khârn the Betrayer" 5 in
+    for _ = 1 to helpers do
+      ignore (put t (mk_card ~power:1 ~toughness:1 ~keywords:[ Reach ] "Ally") : Cr_object.t)
+    done;
+    I.set_hold_priority t Seat_0 false;
+    I.set_phase t ~active:Seat_1 Declare_attackers;
+    ignore (Cr_engine.advance t : Engine_intf.Step_result.t);
+    Cr_engine.apply_action t Seat_1 (Declare_attackers [ { attacker = attacker.id; defender = Seat_0 } ])
+    |> Result.ok_or_failwith;
+    let step = pass_until_phase_or_prompt t ~stop_on:(fun _ p ->
+      match p with Declare_blockers _ -> true | _ -> false)
+    in
+    match step with
+    | Needs_decision { seat = Seat_0; prompt = Declare_blockers _ as prompt; _ } ->
+      if expected > 0 then (
+        assert (Result.is_error (Cr_engine.apply_action t Seat_0 (Declare_blockers [])));
+        assert (List.is_empty (I.combat_blockers t)));
+      let fallback = Cr_engine.fallback_action t prompt in
+      assert (List.is_empty (I.combat_blockers t));
+      action t fallback;
+      let blocks = I.combat_blockers t in
+      assert (List.length blocks = expected);
+      if expected > 0 then
+        assert (List.exists blocks ~f:(fun (blocker, atk) ->
+          Ids.Card_instance_id.equal blocker kharn.id && Ids.Card_instance_id.equal atk attacker.id))
+    | _ -> failwith "Expected a declaration of blockers"
+  in
+  let menace = find_pod_card (load_playgroup_pod ()) "Elenda, Saint of Dusk" in
+  check (mk_card ~power:2 ~toughness:2 "Attacker") ~helpers:1 ~expected:1;
+  check menace ~helpers:1 ~expected:2;
+  check menace ~helpers:0 ~expected:0;
+  check (mk_card ~keywords:[ Flying ] ~power:2 ~toughness:2 "Flyer") ~helpers:1 ~expected:0
+;;
