@@ -112,6 +112,21 @@ let land_count t seat =
     Seat.equal ev.controller seat && Evaluated_characteristics.is_land ev)
 ;;
 
+(* The upkeep player chooses one of their own opponents. Targeting
+   restrictions such as hexproof still see the ability's controller. *)
+let oath_targets t ~controller ~upkeep =
+  if not (player t upkeep).alive then []
+  else (
+    let count = land_count t upkeep in
+    let legal = Cr_engine_targeting.enumerate_targets_for_spec t ~caster:controller Any_player in
+    List.filter_map (opponents_in_game t upkeep) ~f:(fun s ->
+      let target = Action.Target.Player s in
+      Option.some_if
+        (List.mem legal (Some target) ~equal:(Option.equal Action.Target.equal)
+         && land_count t s > count)
+        target))
+;;
+
 let fire_triggers_in
   ~(eval : Evaluated_characteristics.t Ids.Card_instance_id.Map.t)
   t
@@ -1289,6 +1304,16 @@ let eliminate_player t seat reason =
        Great Work) is still represented by a card. Exile that card before
        dropping the stack entry. Copies and abilities are independent of
        their sources, so check the controller of the stack object itself. *)
+    (* CR 603.3d. A required target still awaiting a choice was never
+       announced. Do not keep the UI's placeholder if its chooser leaves. *)
+    let abandoned stack_id =
+      List.exists t.pending_target_choices ~f:(fun (id, chooser, _, _) ->
+        Ids.Stack_item_id.equal id stack_id && Seat.equal chooser seat)
+      || match t.pending_prompt, t.pending_continuation with
+         | Some (chooser, _), Some (Choose_trigger_target { stack_id = id; _ }) ->
+           Ids.Stack_item_id.equal id stack_id && Seat.equal chooser seat
+         | _ -> false
+    in
     t.stack
     <- List.filter t.stack ~f:(fun item ->
          match item.kind with
@@ -1298,6 +1323,7 @@ let eliminate_player t seat reason =
              ignore (move_object_to_zone t (obj_exn t obj_id) ~to_zone:Exile () : Zone.t);
              false)
            else true
+         | Triggered _ when abandoned item.stack_id -> false
          | Spell { is_copy = true; _ } | Triggered _ | Activated _ ->
            not (Seat.equal item.controller seat));
     t.pending_triggers
@@ -1846,14 +1872,26 @@ let flush_triggers_apnap t =
           if not (Target_spec.equal tr.target_spec No_target)
           then (
             let eval = evaluate_battlefield t in
+            let chooser, candidates =
+              match tr.eff, tr.affected_seat with
+              | Oath_land, Some upkeep ->
+                upkeep, oath_targets t ~controller:tr.controller ~upkeep
+              | Oath_land, None -> tr.controller, []
+              | _ ->
+                let exclude_id =
+                  match tr.target_spec with
+                  | Target_other_own_permanent -> Some tr.source_id
+                  | _ -> None
+                in
+                tr.controller,
+                (Cr_engine_targeting.enumerate_targets_for_spec t ~caster:tr.controller
+                   ?exclude_id tr.target_spec
+                 |> List.filter_opt)
+            in
             let cands =
-              let caster = match tr.eff with Oath_land -> t.active_seat | _ -> tr.controller in
-              Cr_engine_targeting.enumerate_targets_for_spec t ~caster ?exclude_id:(match tr.target_spec with Target_other_own_permanent -> Some tr.source_id | _ -> None) tr.target_spec
-              |> List.filter_opt
+              candidates
               |> List.filter ~f:(function
-                | Action.Target.Player s when Dsl.Effect.equal tr.eff Oath_land ->
-                  land_count t s > land_count t t.active_seat
-                | Permanent id when String.equal tr.label "Chandra's Incinerator burn" ->
+                | Action.Target.Permanent id when String.equal tr.label "Chandra's Incinerator burn" ->
                   Option.equal Seat.equal (Some (Map.find_exn eval id).controller) tr.affected_seat
                 | Permanent id when Dsl.Effect.equal tr.eff Torrential_gearhulk_etb ->
                   List.mem (obj_exn t id).oracle.types Instant ~equal:Card.Card_type.equal
@@ -1876,7 +1914,7 @@ let flush_triggers_apnap t =
               t.stack <- { item with target = Some first } :: List.tl_exn t.stack;
               if optional || List.length cands > 1 then
                 t.pending_target_choices
-                <- t.pending_target_choices @ [ stack_id, (match tr.eff with Oath_land -> t.active_seat | _ -> tr.controller), tr.label, cands ]
+                <- t.pending_target_choices @ [ stack_id, chooser, tr.label, cands ]
               else check_ward_trigger t ~caster:seat ~target:(Some first) ~stack_id)))))
 ;;
 

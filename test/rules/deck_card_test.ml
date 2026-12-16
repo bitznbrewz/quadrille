@@ -888,6 +888,58 @@ let%test_unit "Oath of Lieges uses the upkeep player for its opponent and search
         failwith "Upkeep player may search even when the Oath controller is the target"))
 ;;
 
+let setup_oath ahead =
+  let t = setup () in
+  ignore (put t (mk_card ~types:[ Enchantment ] "Oath of Lieges") : Cr_object.t);
+  List.iter ahead ~f:(fun owner ->
+    ignore
+      (I.put_on_battlefield t ~owner (mk_card ~types:[ Land ] "Island") : Cr_object.t));
+  I.set_hold_priority t Seat_1 true;
+  I.set_phase t ~active:Seat_1 Untap;
+  t
+;;
+
+let%test_unit "Oath does not stack a target or a choice for an eliminated upkeep player" =
+  List.iter
+    [ [ Seat.Seat_0 ]; [ Seat_0; Seat_2 ] ]
+    ~f:(fun ahead ->
+      let t = setup_oath ahead in
+      I.set_life t Seat_1 0;
+      advance_to t Upkeep;
+      assert (not (I.is_alive t Seat_1));
+      assert (List.is_empty (I.stack_entries t));
+      assert (
+        not (Option.exists (I.pending_prompt t) ~f:(fun (s, _) -> Seat.equal s Seat_1))))
+;;
+
+let%test_unit "Oath has no default target when its chooser leaves during target selection"
+  =
+  let t = setup_oath [ Seat_0; Seat_2 ] in
+  advance_to t Upkeep;
+  (match I.pending_prompt t with
+   | Some (Seat_1, Choose_options { options; _ }) ->
+     [%test_eq: string list]
+       (List.sort options ~compare:String.compare)
+       [ Seat.to_string Seat_0; Seat.to_string Seat_2 ]
+   | _ -> failwith "The upkeep player must choose one of their two opponents");
+  I.set_life t Seat_1 0;
+  I.run_sbas_and_flush_triggers t;
+  assert (List.is_empty (I.stack_entries t) && Option.is_none (I.pending_prompt t))
+;;
+
+let%test_unit "Oath rechecks the recorded upkeep player's land count at resolution" =
+  let t = setup_oath [ Seat_0; Seat_2 ] in
+  advance_to t Upkeep;
+  Cr_engine.apply_action t Seat_1 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
+  ignore
+    (I.put_on_battlefield t ~owner:Seat_1 (mk_card ~types:[ Land ] "Island")
+     : Cr_object.t);
+  I.set_phase t ~active:Seat_3 Upkeep;
+  I.resolve_all_stack t;
+  assert (Option.is_none (I.pending_prompt t));
+  assert (List.is_empty (I.stack_entries t))
+;;
+
 let%test_unit "The Great Work exiles a borrowed spell on the stack when its caster leaves"
   =
   List.iter [ Seat.Seat_0; Seat_1 ] ~f:(fun leaving ->

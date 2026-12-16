@@ -125,3 +125,4 @@ val destroy_permanent
 val run_sbas_and_flush : t -> unit
 
 val land_count : t -> Seat.t -> int
+val oath_targets : t -> controller:Seat.t -> upkeep:Seat.t -> Action.Target.t list
