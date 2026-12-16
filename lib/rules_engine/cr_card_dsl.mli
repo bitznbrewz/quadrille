@@ -441,6 +441,12 @@ module Trigger_condition : sig
     | Controller_gained_three_life
     | Self_has_at_least_counters of Counter_kind.t * int
     | Self_has_fewer_than_counters of Counter_kind.t * int
+    | Self_is_untapped
+    | Self_power_below_mana_spent
+    | Controller_gained_life
+    | Controller_gained_and_lost_life
+    | Controller_controls_four_or_more_artifacts
+    | Affected_player_controls_more_lands
   [@@deriving sexp, compare, equal]
 end
 

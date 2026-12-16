@@ -93,5 +93,8 @@ val max_affordable_x
   -> cost:Cr_mana_cost.t
   -> ?life_available:int
   -> ?krrik_active:bool
+  -> ?delve_cards:Ids.Card_instance_id.t list
+  -> ?improvise_artifacts:Ids.Card_instance_id.t list
+  -> ?convoke_creatures:(Ids.Card_instance_id.t * Card.Color.t list) list
   -> unit
   -> int

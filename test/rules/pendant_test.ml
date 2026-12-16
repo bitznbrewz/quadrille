@@ -73,9 +73,11 @@ let prepare t seat drop =
             | _ -> obj.oracle.name));
       (match drop with
        | Snarl { reveal } ->
+         assert (Zone.equal obj.zone Hand);
          before_entry ();
          choose (Option.some_if reveal "Island")
        | Shock { pay } ->
+         assert (Zone.equal obj.zone Hand);
          before_entry ();
          choose (Some (if pay then "Pay 2" else "Enter tapped"))
        | No_land | Ordinary | Decline -> ());

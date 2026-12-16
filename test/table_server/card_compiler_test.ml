@@ -296,6 +296,35 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
          "%s (etb=%s)"
          m.name
          (Sexp.to_string (Dsl.Land_etb_condition.sexp_of_t m.etb))));
+  (* An optional payment is an interactive entry choice. Preserve genuine
+     omissions on the other face even when the payment itself is modeled. *)
+  let front, back = List.hd_exn mdfc_card.faces, List.last_exn mdfc_card.faces in
+  List.iter [ 2; 3 ] ~f:(fun cost ->
+    let oracle_text =
+      sprintf "As this land enters, you may pay %d life. If you don't, it enters tapped.\n{T}: Add {G}." cost
+    in
+    let lower ?(text = oracle_text) json =
+      let card = { mdfc_card with faces = [ front; { back with oracle_text = text } ] } in
+      Card_compiler.lower_cr_dsl_json ~card (Yojson.Safe.from_string json)
+      |> Result.ok_or_failwith
+    in
+    let full = {|{"coverage":"full","spell_effect":{"kind":"draw","amount":1}}|} in
+    let def, warnings = lower full in
+    assert (Dsl.Coverage_tier.is_full def.coverage && List.is_empty warnings);
+    let expected = if cost = 2 then Dsl.Land_etb_condition.Shock_pay_2_life else Bolt_pay_3_life in
+    assert (Dsl.Land_etb_condition.equal (Option.value_exn def.mdfc_land).etb expected);
+    let legacy =
+      sprintf
+        "As %s enters the battlefield, you may pay %d life. If you don't, it enters the battlefield tapped.\n{T}: Add {G}."
+        back.name cost
+    in
+    let old_def, _ = lower ~text:legacy full in
+    assert (Dsl.Coverage_tier.is_full old_def.coverage);
+    let text = String.substr_replace_all oracle_text ~pattern:"tapped." ~with_:"tapped. Scry 1." in
+    let omitted, _ = lower ~text full in
+    assert (not (Dsl.Coverage_tier.is_full omitted.coverage));
+    let partial, _ = lower {|{"coverage":"partial","omissions":"front effect omitted"}|} in
+    assert (Dsl.Coverage_tier.equal partial.coverage (Partial "front effect omitted")));
   (* 8. Malicious / broken LLM JSON rejections *)
   test_lowering
     ~card:beast_within

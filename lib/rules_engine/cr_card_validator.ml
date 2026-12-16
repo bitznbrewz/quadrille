@@ -70,20 +70,6 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       then add_auto_pick "keyword.Storm (targeted)"
     | _ -> ()
   in
-  let check_land_etb ~label = function
-    | Dsl.Land_etb_condition.Shock_pay_2_life ->
-      add_auto_pick (label ^ ".Shock_pay_2_life")
-    | Bolt_pay_3_life -> add_auto_pick (label ^ ".Bolt_pay_3_life")
-    | Always_untapped
-    | Always_tapped
-    | Untapped_if_two_or_more_opponents
-    | Untapped_if_two_or_more_other_lands
-    | Untapped_if_two_or_fewer_other_lands
-    | Untapped_if_controls_basic_type _
-    | Untapped_if_reveal _
-    | Untapped_if_two_or_more_basic_lands
-    | Untapped_if_three_or_more_other_islands -> ()
-  in
   let check_token_spec ~label (tok : Dsl.Token_spec.t) =
     if String.is_empty (String.strip tok.name)
     then add_error (sprintf "%s.name must not be empty" label);
@@ -426,8 +412,6 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
   in
   (* Top-level Card_def fields *)
   Option.iter def.mana_cost_override ~f:(check_mana_cost ~label:"mana_cost_override");
-  check_land_etb ~label:"land_etb" def.land_etb;
-  Option.iter def.mdfc_land ~f:(fun m -> check_land_etb ~label:"mdfc_land.etb" m.etb);
   check_len ~label:"extra_keywords" ~max:16 def.extra_keywords;
   List.iter def.extra_keywords ~f:(check_keyword ~label:"extra_keywords");
   Option.iter def.additional_life_or_discard ~f:(fun n ->
@@ -518,7 +502,10 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
             label)
      | _ -> ());
     (match tr.condition with
-     | Always | Controller_gained_three_life | Opp_lost_at_least_2_life_this_turn -> ()
+     | Always | Controller_gained_three_life | Opp_lost_at_least_2_life_this_turn
+     | Self_is_untapped | Self_power_below_mana_spent | Controller_gained_life
+     | Controller_gained_and_lost_life | Controller_controls_four_or_more_artifacts
+     | Affected_player_controls_more_lands -> ()
      | Self_has_at_least_counters (_, n) | Self_has_fewer_than_counters (_, n) ->
        check_nonneg ~label:(label ^ ".condition.count") n);
     (match tr.optional_payment with

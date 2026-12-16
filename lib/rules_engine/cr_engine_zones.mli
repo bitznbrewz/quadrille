@@ -13,9 +13,9 @@ val queue_trigger
   -> source_name:string
   -> controller:Seat.t
   -> label:string
-  -> ?target:Action.Target.t option
+  -> ?subject:Action.Target.t option
   -> ?target_spec:Target_spec.t
-  -> ?intervening_if:(Timestamp.t * Cr_card_dsl.Trigger_condition.t)
+  -> ?intervening_if:Cr_card_dsl.Trigger_condition.t
   -> ?trigger_amount:int
   -> ?affected_seat:Seat.t option
   -> ?optional_payment:Cr_card_dsl.Trigger_payment.t option
@@ -32,6 +32,14 @@ val untap_permanent : t -> Cr_object.t -> unit
 val remove_from_combat : t -> Ids.Card_instance_id.t -> unit
 val remove_from_zone : t -> Cr_object.t -> unit
 
+(** Read the controller in one layer snapshot, including surviving
+    grants on absent permanents. *)
+val battlefield_controller
+  :  t
+  -> eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t
+  -> Cr_object.t
+  -> Seat.t
+
 (** Apply a simultaneous set of layer-2 grants, including the associated
     loss-of-control triggers and combat removals. *)
 val grant_control
@@ -45,19 +53,32 @@ val grant_control
 val add_effects : t -> Cr_layers.Continuous_effect.t list -> unit
 val expire_effects : t -> f:(Cr_layers.Continuous_effect.t -> bool) -> unit
 
+(** Schedule only directly phased permanents. Indirect attachments return
+    with their host, and control is reconciled after the simultaneous event. *)
+val phase_out : t -> controller:Seat.t -> Ids.Card_instance_id.t list -> unit
+val phase_in_at_untap : t -> Seat.t -> unit
+
+val apply_entry_control : t -> Cr_object.t -> unit
+
+(** The object remains in its source zone until its entry choices finish.
+    These functions handle removal from the source zone. *)
 val enter_battlefield_object
   :  t
   -> Cr_object.t
   -> controller:Seat.t
   -> aura_target:Action.Target.t option
   -> ?force_tapped:bool
-  -> ?override_etb:Cr_card_dsl.Land_etb_condition.t
+  -> ?mdfc_land:Cr_card_dsl.Mdfc_land_side.t
   -> ?override_types:Card.Card_type.t list
   -> unit
   -> unit
 
-val check_trigger_condition
-  : t -> obj:Cr_object.t -> controller:Seat.t -> Cr_card_dsl.Trigger_condition.t -> bool
+(** Collect as-entry choices for all objects before placing any of them.
+    Supply the objects in the order in which their controllers make choices. *)
+val enter_battlefield_together
+  : t -> ?force_tapped:bool -> (Cr_object.t * Seat.t) list -> unit
+
+val condition_holds : t -> pending_trigger -> bool
 
 val fire_triggers_for_event
   :  t
@@ -66,7 +87,7 @@ val fire_triggers_for_event
   -> ?controller_filter:(Seat.t -> bool)
   -> ?trigger_amount:int
   -> ?affected_seat:Seat.t option
-  -> ?default_target:Action.Target.t option
+  -> ?event_subject:Action.Target.t option
   -> unit
   -> unit
 
@@ -77,6 +98,7 @@ val move_object_to_zone
   -> ?to_top:bool
   -> ?from_destroy:bool
   -> ?is_cost:bool
+  -> ?activating:ability_source
   -> unit
   -> Zone.t
 
@@ -122,7 +144,9 @@ val destroy_permanent
   -> unit
   -> bool
 
-val run_sbas_and_flush : t -> unit
+val optional_target : pending_trigger -> bool
 
-val land_count : t -> Seat.t -> int
-val oath_targets : t -> controller:Seat.t -> upkeep:Seat.t -> Action.Target.t list
+(** Whether state-based actions or waiting triggers require a priority
+    round during cleanup (CR 514.3a). *)
+val check_sbas_and_flush : t -> bool
+val run_sbas_and_flush : t -> unit

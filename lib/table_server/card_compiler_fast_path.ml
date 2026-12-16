@@ -506,14 +506,16 @@ let face_has_basic_land_type (face : Card_face.t) : bool =
     String.is_substring low_tl ~substring:bt)
 ;;
 
-let is_etb_tapped_or_pay_life_line (line : string) : bool =
-  let low = String.lowercase (String.strip line) in
-  (not (String.mem low ':'))
-  && (not (String.is_substring low ~substring:"unless"))
-  && (String.is_substring low ~substring:"enters tapped"
-      || String.is_substring low ~substring:"enters the battlefield tapped"
-      || String.is_substring low ~substring:"pay 2 life"
-      || String.is_substring low ~substring:"pay 3 life")
+let is_etb_tapped_or_pay_life_line ~name line =
+  (* Pay-life text is modeled only for the complete optional as-entry clause.
+     An additional instruction on the same line still requires Partial. *)
+  let low = String.lowercase line in
+  List.exists [ "this land"; String.lowercase name ] ~f:(fun subject ->
+    String.equal low (subject ^ " enters tapped.")
+    || List.exists [ 2; 3 ] ~f:(fun cost ->
+         String.equal low
+           (sprintf "as %s enters, you may pay %d life. if you don't, it enters tapped."
+              subject cost)))
 ;;
 
 let is_pure_mana_only_land_face (face : Card_face.t) : bool =
@@ -522,7 +524,12 @@ let is_pure_mana_only_land_face (face : Card_face.t) : bool =
      || String.is_substring low_tl ~substring:"creature"
   then false
   else (
-    let clean = strip_reminder_text face.oracle_text |> String.strip in
+    let clean =
+      strip_reminder_text face.oracle_text
+      |> String.strip
+      |> String.substr_replace_all ~pattern:"enters the battlefield" ~with_:"enters"
+      |> String.substr_replace_all ~pattern:"’" ~with_:"'"
+    in
     let low = String.lowercase clean in
     let has_basic = face_has_basic_land_type face in
     let has_tap_add = String.is_substring low ~substring:"{t}: add" in
@@ -554,7 +561,7 @@ let is_pure_mana_only_land_face (face : Card_face.t) : bool =
       in
       List.for_all lines ~f:(fun line ->
         Option.is_some (parse_simple_tap_mana_clause line)
-        || is_etb_tapped_or_pay_life_line line)))
+        || is_etb_tapped_or_pay_life_line ~name:face.name line)))
 ;;
 
 let multi_face_omission_reason (card : Card_ref.t) : string option =
@@ -562,14 +569,8 @@ let multi_face_omission_reason (card : Card_ref.t) : string option =
   | [] | [ _ ] -> None
   | [ _; back ] ->
     (match extract_mdfc_land_side card with
-     | Some mdfc ->
-       if is_pure_mana_only_land_face back
-       then (
-         match mdfc.etb with
-         | Dsl.Land_etb_condition.Bolt_pay_3_life ->
-           Some "MDFC 3-life bolt payment auto-decided"
-         | Shock_pay_2_life -> Some "MDFC 2-life shock payment auto-decided"
-         | _ -> None)
+     | Some _ ->
+       if is_pure_mana_only_land_face back then None
        else Some (sprintf "MDFC back land face (%s) non-mana abilities omitted" back.name)
      | None -> Some (sprintf "secondary face (%s) not modeled in CR DSL" back.name))
   | _ :: rest ->

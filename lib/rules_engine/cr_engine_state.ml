@@ -35,13 +35,37 @@ type internal_action =
       ; target : Action.Target.t option
       }
 
-type pending_trigger =
+(* A subject is fixed by the triggering event (e.g. Ghyrson or ward). It
+   is not a chosen target, even when the effect uses the same operation. *)
+type trigger_subject =
+  | Event_permanent of Ids.Card_instance_id.t * Timestamp.t
+  | Event_player of Seat.t
+  | Event_stack_item of Ids.Stack_item_id.t
+
+(* CR 113.7a, 608.2h. An ability outlives its source. Record only
+   information needed by pending abilities at the moment the source leaves.
+   [became] identifies the immediate destination object for CR 400.7e. *)
+type source_snapshot =
+  { characteristics : Evaluated_characteristics.t option
+  ; counters : int Counter_kind.Map.t
+  ; tapped : bool
+  ; was_attached_to : (Ids.Card_instance_id.t * Timestamp.t) option
+  ; became : Timestamp.t
+  }
+
+type ability_source =
   { source_id : Ids.Card_instance_id.t
+  ; source_timestamp : Timestamp.t
+  ; mutable last_known : source_snapshot option
+  }
+
+type pending_trigger =
+  { source : ability_source
   ; controller : Seat.t
   ; label : string
-  ; target : Action.Target.t option
+  ; subject : trigger_subject option
   ; target_spec : Target_spec.t
-  ; intervening_if : (Timestamp.t * Dsl.Trigger_condition.t) option
+  ; intervening_if : Dsl.Trigger_condition.t
   ; eff : Dsl.Effect.t
   ; trigger_amount : int
   ; affected_seat : Seat.t option
@@ -50,7 +74,7 @@ type pending_trigger =
 
 (* Only Additional_targets contributes to ward, retargeting and CR 608.2b.
    An empty list after filtering retains the announced split of Forked Bolt. *)
-type spell_choice =
+type stack_choice =
   | No_choice
   | Promised_gift of Seat.t
   | Additional_targets of { rule : Target_spec.t; targets : Action.Target.t list }
@@ -60,26 +84,21 @@ type stack_kind =
       { obj_id : Ids.Card_instance_id.t
       ; use_overload : bool
       ; x_value : int
-      ; choice : spell_choice
-      ; target_versions : (Ids.Card_instance_id.t * Timestamp.t) list
       ; prepared : Dsl.Effect.t option
       ; is_copy : bool
       }
-  | Triggered of
-      { source_id : Ids.Card_instance_id.t
-      ; intervening_if : (Timestamp.t * Dsl.Trigger_condition.t) option
-      ; label : string
-      ; eff : Dsl.Effect.t
-      ; trigger_amount : int
-      ; affected_seat : Seat.t option
-      ; optional_payment : Dsl.Trigger_payment.t option
-      }
+  | Triggered of pending_trigger
   | Activated of
-      { source_id : Ids.Card_instance_id.t
+      { source : ability_source
       ; label : string
       ; eff : Dsl.Effect.t
       ; x_value : int
       }
+
+type target_version =
+  { stamp : Timestamp.t
+  ; controller_at_choice : Seat.t
+  }
 
 type stack_item =
   { stack_id : Ids.Stack_item_id.t
@@ -90,6 +109,8 @@ type stack_item =
   ; source_card_id : Ids.Card_instance_id.t
   ; target : Action.Target.t option
   ; target_rule : Target_spec.t
+  ; choice : stack_choice
+  ; target_versions : (Ids.Card_instance_id.t * target_version) list
   ; kind : stack_kind
   }
 
@@ -106,14 +127,17 @@ type equipment_choice =
 type resolution_context =
   Ids.Stack_item_id.t * Seat.t * string * Event.Resolution_deed.t list ref
 
+type replacement_choice =
+  | Damage
+  | Entry of Ids.Card_instance_id.t
+
 type choice_origin =
   | Standalone
   | During_resolution of resolution_context
-  | Damage_replacement of resolution_context option
+  | Replacement of replacement_choice * resolution_context option
 
 type choice_continuation =
   | Resume_choice of { origin : choice_origin; resume : int list -> unit }
-  | Choose_search_land of Ids.Card_instance_id.t list * bool
   | Choose_library_end of Ids.Card_instance_id.t
   | Choose_waker_card of Ids.Card_instance_id.t list
   | Choose_library_order of Ids.Card_instance_id.t list list
@@ -125,16 +149,9 @@ type choice_continuation =
       ; candidates : payment_option list
       }
   | Trigger_payment_prompt of
-      { stack_id : Ids.Stack_item_id.t
-      ; card_name : string
-      ; controller : Seat.t
+      { item : stack_item
       ; payer : Seat.t
-      ; source_id : Ids.Card_instance_id.t
-      ; label : string
       ; target : Action.Target.t option
-      ; eff : Dsl.Effect.t
-      ; trigger_amount : int
-      ; affected_seat : Seat.t option
       ; payment : Dsl.Trigger_payment.t
       }
   | Choose_x_spell_cast of
@@ -186,6 +203,10 @@ module Opening = struct
   ;;
 end
 
+(* CR 702.26g-i. Only a direct return is scheduled. Its indirect
+   attachments follow it if that same object actually phases in. *)
+type phase_return = Phase_in of Ids.Card_instance_id.t * Timestamp.t * phase_return list
+
 type player_state =
   { deck_name : string
   ; deck_primer : string
@@ -211,6 +232,7 @@ type player_state =
   ; mutable life_gained_this_turn : int
   ; mutable cant_gain_life_this_turn : bool
   ; mutable life_lost_this_turn : int
+  ; mutable dealt_damage_this_turn : bool
   ; mutable noncombat_damage_dealt_to_opps_this_turn : int
   ; mutable approaches_cast_this_game : int
   ; mutable teferis_protection_active : bool
@@ -220,7 +242,7 @@ type player_state =
   ; mutable locust_returns : (Ids.Card_instance_id.t * int) list
   ; mutable hexproof_this_turn : bool
   ; mutable rad_counters : int
-  ; mutable phase_in_at_untap : (Ids.Card_instance_id.t * Timestamp.t) list
+  ; mutable phase_in_at_untap : phase_return list
   }
 
 type combat_damage_stage =
@@ -230,9 +252,13 @@ type combat_damage_stage =
   | In_regular_priority
 [@@deriving equal]
 
+type walker_target =
+  | Attacked of Ids.Card_instance_id.t
+  | Removed_from_combat
+
 type combat_state =
   { mutable attackers_declared : bool
-  ; mutable walker_targets : Ids.Card_instance_id.t Ids.Card_instance_id.Map.t
+  ; mutable walker_targets : walker_target Ids.Card_instance_id.Map.t
   ; mutable walker_choices_done : bool
   ; mutable attacks : Action.Attack_assignment.t list
   ; mutable defenders_to_block : Seat.t list
@@ -285,6 +311,7 @@ type t =
   ; mutable stack : stack_item list
   ; mutable pending_triggers : pending_trigger list
   ; mutable active_effects : Cr_layers.Continuous_effect.t list
+  ; mutable phased_static_grants : Int.Set.t Ids.Card_instance_id.Map.t
   ; mutable effect_provenance : (Seat.t * string * Ids.Stack_item_id.t option) Int.Map.t
   ; mutable commanders_pending_cz_sba : Ids.Card_instance_id.t list
   ; mutable extra_turns : Seat.t list
@@ -296,6 +323,7 @@ type t =
   ; mutable consecutive_passes : int
   ; mutable lands_played_this_turn : int
   ; mutable draw_step_done : bool
+  ; mutable cleanup_priority : bool
   ; mutable total_spells_cast_this_turn : int
   ; mutable turn_talk_done : bool
   ; mutable combat_talk_done : bool
@@ -354,6 +382,20 @@ let obj_exn t id = Hashtbl.find_exn t.objects id
 let find_obj t id = Hashtbl.find t.objects id
 let lookup_def t oracle = Dsl.lookup ~extra_defs:t.extra_defs oracle
 
+let track_source (obj : Cr_object.t) =
+  { source_id = obj.id; source_timestamp = obj.timestamp; last_known = None }
+;;
+
+let ability_source item =
+  match item.kind with
+  | Spell _ -> None
+  | Activated { source; _ } | Triggered { source; _ } -> Some source
+;;
+
+let same_source_object t source =
+  Timestamp.equal (obj_exn t source.source_id).timestamp source.source_timestamp
+;;
+
 let additional_targets = function
   | Additional_targets { targets; _ } -> targets
   | No_choice | Promised_gift _ -> []
@@ -362,16 +404,27 @@ let additional_targets = function
 (* CR 400.7. Instance IDs survive a zone change, the target does not. *)
 let target_versions t target choice =
   List.filter_map (Option.to_list target @ additional_targets choice) ~f:(function
-    | Action.Target.Permanent id -> Some (id, (obj_exn t id).timestamp)
+    | Action.Target.Permanent id ->
+      let o = obj_exn t id in
+      Some (id, { stamp = o.timestamp; controller_at_choice = o.controller })
     | Player _ | Stack_item _ -> None)
 ;;
 
+let same_target_object t item = function
+  | Action.Target.Permanent id ->
+    Option.exists (List.Assoc.find item.target_versions id ~equal:Ids.Card_instance_id.equal)
+      ~f:(fun version -> Timestamp.equal version.stamp (obj_exn t id).timestamp)
+  | Player _ | Stack_item _ -> true
+;;
+
+(* Changing one target never renews any of the other targets. *)
 let retarget t item target =
-  match item.kind with
-  | Spell sp ->
-    let target_versions = target_versions t target sp.choice in
-    { item with target; kind = Spell { sp with target_versions } }
-  | Triggered _ | Activated _ -> { item with target }
+  let others =
+    match item.target with
+    | Some (Permanent id) -> List.Assoc.remove item.target_versions id ~equal:Ids.Card_instance_id.equal
+    | _ -> item.target_versions
+  in
+  { item with target; target_versions = target_versions t target No_choice @ others }
 ;;
 
 let prune_effect_provenance t =
@@ -415,6 +468,13 @@ let next_alive_seat t from =
     else loop (Seat.next s) (steps + 1)
   in
   loop (Seat.next from) 1
+;;
+
+(* CR 800.4j. Keep the turn's seat as the turn-order anchor after
+   elimination. Only the right to receive priority passes to a survivor. *)
+let first_priority_seat t =
+  if (player t t.active_seat).alive then t.active_seat
+  else Option.value (next_alive_seat t t.active_seat) ~default:t.active_seat
 ;;
 
 let prev_alive_seat t from =
@@ -496,12 +556,12 @@ let resume_choice t origin resume indices =
     (match origin with
      | Standalone -> None
      | During_resolution context -> Some context
-     | Damage_replacement context -> context);
+     | Replacement (_, context) -> context);
   Exn.protect ~f:(fun () -> resume indices)
     ~finally:(fun () -> t.resolving_stack_context <- previous)
 ;;
 
-let choose ?(replacement = false) t seat header ~min ~max options resume =
+let choose ?replacement t seat header ~min ~max options resume =
   let max_choices = Int.min max (List.length options) in
   let min_choices = Int.min min max_choices in
   if max_choices = 0 then resume []
@@ -510,9 +570,9 @@ let choose ?(replacement = false) t seat header ~min ~max options resume =
     t.pending_prompt <- Some (seat, Choose_options { header; min_choices; max_choices; options });
     let origin =
       match replacement, t.resolving_stack_context with
-      | true, context -> Damage_replacement context
-      | false, Some context -> During_resolution context
-      | false, None -> Standalone
+      | Some event, context -> Replacement (event, context)
+      | None, Some context -> During_resolution context
+      | None, None -> Standalone
     in
     t.pending_continuation <- Some (Resume_choice { origin; resume }))
 ;;
@@ -521,12 +581,12 @@ let choose_one ?replacement t seat header options f =
   choose ?replacement t seat header ~min:1 ~max:1 options (function i :: _ -> f i | [] -> ())
 ;;
 
-let choose_cards t seat header ~min ~max ids f =
+let choose_cards ?replacement t seat header ~min ~max ids f =
   let options =
     List.map ids ~f:(fun id ->
       sprintf "%s (#%d)" (Cr_object.current_face (obj_exn t id)).name (Ids.Card_instance_id.to_int id))
   in
-  choose t seat header ~min ~max options (fun indices -> f (List.map indices ~f:(List.nth_exn ids)))
+  choose ?replacement t seat header ~min ~max options (fun indices -> f (List.map indices ~f:(List.nth_exn ids)))
 ;;
 
 let rec after_choice t f =

@@ -88,6 +88,9 @@ let invariant (t : t) : unit =
           assert (List.is_empty p.exile);
           assert (List.is_empty p.command_zone))
       done;
+      let eval = evaluate_battlefield t in
+      let controller_of = battlefield_controller t ~eval in
+      Map.iter_keys t.phased_static_grants ~f:(fun id -> assert (obj_exn t id).phased_out);
       List.iter t.battlefield ~f:(fun id ->
         let o =
           match find_obj t id with
@@ -103,13 +106,17 @@ let invariant (t : t) : unit =
         if not (player t o.controller).alive then
           failwithf "Eliminated player %s still controls permanent #%d"
             (Seat.to_string o.controller) (Ids.Card_instance_id.to_int o.id) ();
+        let expected = controller_of o in
+        if not (Seat.equal o.controller expected) then
+          failwithf "Permanent #%d has controller %s but layer 2 gives %s"
+            (Ids.Card_instance_id.to_int id) (Seat.to_string o.controller)
+            (Seat.to_string expected) ();
         record_active ~where:"battlefield" id);
       (* CR 506.4. Do not let a deterministic replay silently assign damage
          with an attacker or blocker that changed controllers. *)
       (match t.phase with
        | Declare_attackers | Declare_blockers | Combat_damage | End_combat
          when not (List.is_empty t.combat.attacks && List.is_empty t.combat.blocks) ->
-         let eval = evaluate_battlefield t in
          let check id expected =
            let ev = Map.find_exn eval id in
            if not (Seat.equal ev.controller expected) then
@@ -126,6 +133,14 @@ let invariant (t : t) : unit =
         assert (not (Set.mem !seen_stack_ids item.stack_id));
         seen_stack_ids := Set.add !seen_stack_ids item.stack_id;
         assert (Ids.Stack_item_id.(item.stack_id < t.next_stack_id));
+        (* A target may have become illegal since announcement. Its original
+           object version must still be present until the resolution check. *)
+        let cards =
+          List.filter_map (Option.to_list item.target @ additional_targets item.choice)
+            ~f:(function Action.Target.Permanent id -> Some id | Player _ | Stack_item _ -> None)
+        in
+        assert (List.equal Ids.Card_instance_id.equal cards (List.map item.target_versions ~f:fst));
+        assert (Option.is_none item.target || not (Target_spec.equal item.target_rule No_target));
         match item.kind with
         | Spell { obj_id; is_copy = false; _ } ->
           let o =
@@ -140,10 +155,21 @@ let invariant (t : t) : unit =
           assert (Zone.equal o.zone Stack);
           record_active ~where:"stack" obj_id
         | Spell { is_copy = true; _ } | Triggered _ | Activated _ -> ());
+      (* The resolving spell has been popped from [t.stack], but is still
+         in its source zone until its entry replacement choices are made. *)
+      (match pending_choice_origin t with
+       | Replacement (Entry id, context) ->
+         let obj = obj_exn t id in
+         assert (not (Zone.equal obj.zone Battlefield));
+         if Zone.equal obj.zone Stack then (
+           assert (Option.is_some context);
+           record_active ~where:"resolving permanent" id)
+       | _ -> ());
       (* @deterministic-order-ok: order-independent invariant assertion *)
       Hashtbl.iteri t.objects ~f:(fun ~key ~data:o ->
         assert (Ids.Card_instance_id.equal key o.id);
         assert (Ids.Card_instance_id.(o.id < t.next_card_id));
+        if not (Zone.equal o.zone Battlefield) then assert (Option.is_none o.control_origin);
         if Zone.equal o.zone Outside_game
         then (
           assert (not (Set.mem !active_ids o.id));
@@ -179,7 +205,6 @@ let invariant (t : t) : unit =
            | Choose_library_end _
            | Choose_waker_card _
            | Resume_choice _
-           | Choose_search_land _
            | Choose_library_order _
            | Choose_equipment _
            | Choose_vivi_mana _ )
@@ -203,24 +228,28 @@ let invariant (t : t) : unit =
         assert (List.mem t.seats t.active_seat ~equal:Seat.equal);
         assert (List.mem t.seats t.priority_seat ~equal:Seat.equal);
         (match pending_choice_origin t, prompt with
-         | Standalone, _ -> assert (List.is_empty t.pending_triggers)
-         | Damage_replacement _, Choose_options { min_choices = 1; max_choices = 1; _ }
+         | Standalone, _ ->
+           assert (List.is_empty t.pending_triggers);
+           (* CR 704.4, 704.5d. A token exiled by Path to Exile can still
+              be in exile while its controller chooses a land. *)
+           List.iter t.seats ~f:(fun s ->
+             let p = player t s in
+             let assert_no_tokens ids =
+               List.iter ids ~f:(fun id -> assert (not (obj_exn t id).is_token))
+             in
+             assert_no_tokens p.hand;
+             assert_no_tokens p.library;
+             assert_no_tokens p.graveyard;
+             assert_no_tokens p.exile;
+             assert_no_tokens p.command_zone)
+         | Replacement (Damage, _), Choose_options { min_choices = 1; max_choices = 1; _ }
+         | Replacement (Entry _, _), Choose_options { max_choices = 1; _ }
          | During_resolution _, Choose_options _ ->
            List.iter t.pending_triggers ~f:(fun tr ->
              assert (player t tr.controller).alive;
-             assert (Option.is_some (find_obj t tr.source_id)))
-         | Damage_replacement _, _ | During_resolution _, _ ->
-           failwith "Expected a suspended effect or replacement choice");
-        List.iter t.seats ~f:(fun s ->
-          let p = player t s in
-          let assert_no_tokens ids =
-            List.iter ids ~f:(fun id -> assert (not (obj_exn t id).is_token))
-          in
-          assert_no_tokens p.hand;
-          assert_no_tokens p.library;
-          assert_no_tokens p.graveyard;
-          assert_no_tokens p.exile;
-          assert_no_tokens p.command_zone)))
+             assert (Option.is_some (find_obj t tr.source.source_id)))
+         | Replacement _, _ | During_resolution _, _ ->
+           failwith "Expected a suspended effect or replacement choice")))
 ;;
 
 (* ========================================================================= *)
@@ -486,6 +515,7 @@ let empty_unseated_player () : player_state =
   ; bauble_draws = []
   ; cant_gain_life_this_turn = false; life_gained_this_turn = 0
   ; life_lost_this_turn = 0
+  ; dealt_damage_this_turn = false
   ; noncombat_damage_dealt_to_opps_this_turn = 0
   ; approaches_cast_this_game = 0
   ; teferis_protection_active = false
@@ -584,6 +614,7 @@ let create
               ; bauble_draws = []
               ; cant_gain_life_this_turn = false; life_gained_this_turn = 0
               ; life_lost_this_turn = 0
+              ; dealt_damage_this_turn = false
               ; noncombat_damage_dealt_to_opps_this_turn = 0
               ; approaches_cast_this_game = 0
               ; teferis_protection_active = false
@@ -607,6 +638,7 @@ let create
           ; stack = []
           ; pending_triggers = []
           ; active_effects = []
+          ; phased_static_grants = Ids.Card_instance_id.Map.empty
           ; effect_provenance = Int.Map.empty
           ; commanders_pending_cz_sba = []
           ; extra_turns = []
@@ -618,6 +650,7 @@ let create
           ; consecutive_passes = 0
           ; lands_played_this_turn = 0
           ; draw_step_done = false
+          ; cleanup_priority = false
           ; total_spells_cast_this_turn = 0
           ; turn_talk_done = false
           ; combat_talk_done = false
@@ -872,6 +905,7 @@ module Inspect = struct
       t.priority_seat <- a);
     t.phase <- phase;
     t.consecutive_passes <- 0;
+    t.cleanup_priority <- false;
     if Phase.equal phase Draw then t.draw_step_done <- false;
     if Phase.equal phase Declare_attackers then t.combat <- empty_combat ();
     t.pending_prompt <- None;
@@ -947,6 +981,7 @@ module Inspect = struct
     obj.tapped <- tapped;
     obj.summoning_sick <- summoning_sick;
     t.battlefield <- obj.id :: t.battlefield;
+    apply_entry_control t obj;
     obj
   ;;
 
@@ -986,6 +1021,7 @@ module Inspect = struct
       (not (List.is_empty t.stack))
       && Option.is_none t.outcome
       && Option.is_none t.pending_prompt
+      && List.is_empty t.pending_target_choices
       && !guard < 64
     do
       incr guard;

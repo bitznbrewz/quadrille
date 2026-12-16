@@ -65,6 +65,51 @@ let state_progress_hash t =
     , bf_hash )
 ;;
 
+(* Recheck the candidates when the prompt is shown. A player may have
+   left the game since this choice was queued (CR 800.4a). *)
+let prompt_for_target t (stack_id, seat, label, offered) : Engine_intf.Step_result.t option =
+  let matches item = Ids.Stack_item_id.equal item.stack_id stack_id in
+  match List.find t.stack ~f:matches with
+  | None -> None
+  | Some item ->
+    let legal = primary_candidates t item in
+    let candidates = List.filter offered ~f:(List.mem legal ~equal:Action.Target.equal) in
+    let mode =
+      match item.kind with
+      | Triggered { eff = Astarion_end_step; _ } -> `Feed_or_friends
+      | Triggered tr when optional_target tr -> `Up_to_one
+      | Spell _ -> `Copy
+      | Triggered _ | Activated _ -> `Required
+    in
+    if List.is_empty candidates || not (player t seat).alive
+    then (
+      (* CR 603.3d. Optional triggers can resolve with zero targets.
+         A spell copy with no alternatives keeps its original target. *)
+      if Poly.equal mode `Required then t.stack <- List.filter t.stack ~f:(Fn.non matches);
+      None)
+    else (
+      let describe = function
+        | Action.Target.Player s -> Seat.to_string s
+        | Permanent id ->
+          sprintf "%s (#%d)" (Cr_object.current_face (obj_exn t id)).name (Ids.Card_instance_id.to_int id)
+        | Stack_item id -> sprintf "Stack #%d" (Ids.Stack_item_id.to_int id)
+      in
+      let header, min_choices, options =
+        match mode with
+        | `Feed_or_friends ->
+          ( "Astarion — choose Feed or Friends"
+          , 1
+          , List.map candidates ~f:(fun c -> "Feed — " ^ describe c) @ [ "Friends" ] )
+        | `Up_to_one | `Required | `Copy ->
+          ( sprintf "Choose target for %s" label
+          , (match mode with `Up_to_one -> 0 | _ -> 1)
+          , List.map candidates ~f:describe )
+      in
+      let prompt = Action.Prompt_kind.Choose_options { header; min_choices; max_choices = 1; options } in
+      t.pending_prompt <- Some (seat, prompt);
+      t.pending_continuation <- Some (Choose_trigger_target { stack_id; candidates });
+      Some (Needs_decision { seat; tier = Tier_2_strategic; prompt }))
+;;
 
 let rec advance_inner t : Engine_intf.Step_result.t =
   run_sbas_and_flush t;
@@ -149,36 +194,11 @@ let rec advance_inner t : Engine_intf.Step_result.t =
            | None ->
            (* Dequeue any pending trigger target selection before giving priority *)
           (match t.pending_target_choices with
-           | (stack_id, ctrl, label, cands) :: rest_tc ->
-             t.pending_target_choices <- rest_tc;
-             let still_on_stack =
-               List.exists t.stack ~f:(fun s -> Ids.Stack_item_id.equal s.stack_id stack_id)
-             in
-             if (not still_on_stack) || not (player t ctrl).alive
-             then advance_inner t
-             else (
-               let describe_target = function
-                 | Action.Target.Player s -> Seat.to_string s
-                 | Permanent pid ->
-                   (match find_obj t pid with
-                    | Some o -> sprintf "%s (#%d)" (Cr_object.current_face o).name (Ids.Card_instance_id.to_int pid)
-                    | None -> sprintf "Permanent #%d" (Ids.Card_instance_id.to_int pid))
-                 | Stack_item sid -> sprintf "Stack #%d" (Ids.Stack_item_id.to_int sid)
-               in
-               let astarion = String.equal label "Astarion end step" in
-               let prompt =
-                 Action.Prompt_kind.Choose_options
-                   { header = (if astarion then "Astarion — choose Feed or Friends" else sprintf "Choose target for %s" label)
-                   ; min_choices = (if String.equal label "Loran destroy artifact/enchantment" || String.equal label "Witch of the Moors end step" then 0 else 1)
-                   ; max_choices = 1
-                   ; options = (if astarion then
-                       List.map cands ~f:(fun c -> "Feed — " ^ describe_target c) @ [ "Friends" ]
-                       else List.map cands ~f:describe_target)
-                   }
-               in
-               t.pending_prompt <- Some (ctrl, prompt);
-               t.pending_continuation <- Some (Choose_trigger_target { stack_id; candidates = cands });
-               Needs_decision { seat = ctrl; tier = Tier_2_strategic; prompt })
+           | choice :: rest ->
+             t.pending_target_choices <- rest;
+             (match prompt_for_target t choice with
+              | None -> advance_inner t
+              | Some decision -> decision)
            | [] ->
              let h = state_progress_hash t in
              let count = Hashtbl.find t.state_hash_counts h |> Option.value ~default:0 in
@@ -201,15 +221,19 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                  their first draw step; in 3+ player multiplayer games, they draw. *)
               let skip_first_turn_draw =
                 t.turn = 1
+                && Option.is_none t.resume_turn
                 && List.length t.seats = 2
                 && Option.equal Seat.equal (List.hd t.seats) (Some t.active_seat)
               in
-              if not skip_first_turn_draw then draw_one t t.active_seat;
-              fire_triggers_for_event
-                t
-                ~event:On_each_draw_step
-                ~default_target:(Some (Action.Target.Player t.active_seat))
-                ();
+              (* CR 800.4j. A playerless draw step has no player to
+                 draw or to satisfy “each player's draw step”. *)
+              if (player t t.active_seat).alive then (
+                if not skip_first_turn_draw then draw_one t t.active_seat;
+                fire_triggers_for_event
+                  t
+                  ~event:On_each_draw_step
+                  ~event_subject:(Some (Action.Target.Player t.active_seat))
+                  ());
               run_sbas_and_flush t;
               (match check_game_over t with
                | Some o -> Finished o
@@ -252,7 +276,7 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                 (* CR 508.8: If no creatures are declared as attackers, skip Declare_blockers & Combat_damage *)
                 t.phase <- End_combat;
                 t.consecutive_passes <- 0;
-                t.priority_seat <- t.active_seat;
+                t.priority_seat <- first_priority_seat t;
                 ignore
                   (emit t (Phase_changed { turn = t.turn; active = t.active_seat; phase = End_combat })
                    : Ids.Event_seq.t);
@@ -285,7 +309,7 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                  (* CR 509.2–509.4: All defenders finished declaring blockers -> priority round before Combat_damage! *)
                  t.combat.blockers_declared <- true;
                  t.consecutive_passes <- 0;
-                 t.priority_seat <- t.active_seat;
+                 t.priority_seat <- first_priority_seat t;
                  run_sbas_and_flush t;
                  run_priority_step t
                | def_seat :: rest ->
@@ -327,12 +351,9 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                  (* CR 510.3–510.4: Priority round after each Combat_damage step (both first-strike
                     and regular damage steps) for triggers & instants! *)
                  t.consecutive_passes <- 0;
-                 t.priority_seat
-                 <- (if (player t t.active_seat).alive
-                     then t.active_seat
-                     else Option.value (next_alive_seat t t.active_seat) ~default:t.active_seat);
+                 t.priority_seat <- first_priority_seat t;
                  run_priority_step t)
-            | Cleanup ->
+            | Cleanup when not t.cleanup_priority ->
               advance_phase t;
               advance_inner t
             | _ -> run_priority_step t)))))
@@ -343,6 +364,11 @@ and run_priority_step t =
      require a choice. Complete those decisions before offering priority. *)
   if Option.is_some t.pending_prompt || not (List.is_empty t.pending_target_choices)
   then advance_inner t
+  else if t.consecutive_passes > 0 && t.consecutive_passes >= List.length (alive_seats t)
+  then (
+    (* The last player yet to pass may have left with priority. *)
+    if List.is_empty t.stack then advance_phase t else resolve_top_of_stack t;
+    advance_inner t)
   else if not (player t seat).alive
   then (
     t.priority_seat <- Option.value (next_alive_seat t seat) ~default:t.active_seat;
@@ -541,48 +567,15 @@ let rec apply_action_inner t seat (action : Action.t) =
               (player t seat).standing_yield <- None;
               t.pending_prompt <- None;
               t.pending_internal_choices <- [];
-              remove_from_zone t obj;
-              (match mdfc_land with
-               | None ->
-                 Cr_engine_zones.enter_battlefield_object t obj ~controller:seat ~aura_target:None ()
-               | Some mdfc ->
-                 (* Play back face as a land through full ETB pipeline (replacements + landfall triggers) *)
-                 let land_oracle : Card.Oracle_card.t =
-                   { obj.oracle with
-                     name = mdfc.name
-                   ; mana_cost = Card.Mana_cost.zero
-                   ; types = [ Land ]
-                   ; keywords = []
-                   ; power = None
-                   ; toughness = None
-                   ; effect_spec = Basic_or_dual_land mdfc.colors
-                   }
-                 in
-                 obj.copy_of <- Some land_oracle;
-                 t.active_effects
-                 <- { id = next_eff_id t
-                    ; source_id = Some obj.id
-                    ; source_controller = seat
-                    ; timestamp = next_ts t
-                    ; duration = While_source_on_battlefield
-                    ; filter = Specific obj.id
-                    ; modification = Copy_oracle land_oracle
-                    ; from_static_ability = false
-                    }
-                    :: t.active_effects;
-                 Cr_engine_zones.enter_battlefield_object
-                   t
-                   obj
-                   ~controller:seat
-                   ~aura_target:None
-                   ~override_etb:mdfc.etb
-                   ~override_types:[ Land ]
-                   ());
-              t.lands_played_this_turn <- t.lands_played_this_turn + 1;
-              t.consecutive_passes <- 0;
-              ignore
-                (emit t (Land_played { seat; card_id = obj_id; card_name = obj.oracle.name })
-                 : Ids.Event_seq.t);
+              enter_battlefield_object t obj ~controller:seat ~aura_target:None ?mdfc_land ();
+              (* CR 305.1, 614.12a. The special action finishes only after
+                 the land's entry choices, before SBAs or trigger targets. *)
+              after_choice t (fun () ->
+                t.lands_played_this_turn <- t.lands_played_this_turn + 1;
+                t.consecutive_passes <- 0;
+                let card_name = (Cr_object.current_face obj).name in
+                ignore (emit t (Land_played { seat; card_id = obj_id; card_name })
+                        : Ids.Event_seq.t));
               run_sbas_and_flush t;
               Ok ())
          | Some
@@ -688,13 +681,8 @@ let rec apply_action_inner t seat (action : Action.t) =
             | Some obj ->
               let ab = ability in
               (match activation_options t seat obj ab with
-               | Some (min_choices, max_choices, options) ->
-                 t.pending_internal_choices <- [];
-                 t.pending_prompt <- Some (seat, Choose_options
-                     { header = obj.oracle.name ^ " — " ^ ab.label
-                     ; min_choices; max_choices; options = List.map options ~f:fst });
-                 t.pending_continuation <- Some (Choose_activation_payment
-                     { obj_id; ability; target; candidates = List.map options ~f:snd });
+               | Some options ->
+                 offer_activation_payment t seat obj ability ~target options;
                  Ok ()
                | None ->
                  (match ab.eff with
@@ -767,7 +755,11 @@ let rec apply_action_inner t seat (action : Action.t) =
                  Cr_mana.solve_payment
                    ~pool:(player t seat).mana_pool
                    ~sources:(untapped_mana_sources t seat)
-                   ~life_available:(player t seat).life ~cost
+                   ~life_available:
+                     (if (player t seat).teferis_protection_active
+                      then 0
+                      else Int.max 0 (player t seat).life)
+                   ~cost
                    ()
                with
                | None -> reject t seat "Cannot pay cycling cost"
@@ -775,6 +767,7 @@ let rec apply_action_inner t seat (action : Action.t) =
                  (player t seat).standing_yield <- None;
                  t.pending_prompt <- None;
                  t.pending_internal_choices <- [];
+                 let source = track_source obj in
                  execute_payment_plan t seat plan;
                  ignore (move_object_to_zone t obj ~to_zone:Graveyard ~is_cost:true () : Zone.t);
                  let stack_id = t.next_stack_id in
@@ -788,7 +781,9 @@ let rec apply_action_inner t seat (action : Action.t) =
                     ; source_card_id = obj_id
                     ; target = None
                     ; target_rule = No_target
-                    ; kind = Activated { source_id = obj_id; label = "Cycling"; eff = Draw 1; x_value = 0 }
+                    ; choice = No_choice
+                    ; target_versions = []
+                    ; kind = Activated { source; label = "Cycling"; eff = Draw 1; x_value = 0 }
                     }
                     :: t.stack;
                  t.consecutive_passes <- 0;
@@ -827,6 +822,8 @@ let rec apply_action_inner t seat (action : Action.t) =
                     (player t seat).standing_yield <- None;
                     t.pending_prompt <- None;
                     t.pending_internal_choices <- [];
+                    let source = track_source obj in
+                    let target_versions = target_versions t target No_choice in
                     execute_payment_plan t seat plan;
                     ignore (move_object_to_zone t obj ~to_zone:Graveyard ~is_cost:true () : Zone.t);
                     let stack_id = t.next_stack_id in
@@ -840,7 +837,9 @@ let rec apply_action_inner t seat (action : Action.t) =
                        ; source_card_id = obj_id
                        ; target
                        ; target_rule = ch_spec
-                       ; kind = Activated { source_id = obj_id; label = "Channel"; eff = ch_eff; x_value = 0 }
+                       ; choice = No_choice
+                       ; target_versions
+                       ; kind = Activated { source; label = "Channel"; eff = ch_eff; x_value = 0 }
                        }
                        :: t.stack;
                     t.consecutive_passes <- 0;
@@ -934,7 +933,7 @@ let rec apply_action_inner t seat (action : Action.t) =
                  (Seat.to_string a.defender :: List.map walkers ~f:(fun id -> (Map.find_exn eval id).name))
                  (fun i ->
                    if i > 0 then t.combat.walker_targets <- Map.set t.combat.walker_targets
-                     ~key:a.attacker ~data:(List.nth_exn walkers (i - 1));
+                     ~key:a.attacker ~data:(Attacked (List.nth_exn walkers (i - 1)));
                    assign rest)
            in
            assign attacks;
@@ -943,19 +942,34 @@ let rec apply_action_inner t seat (action : Action.t) =
            (* Compute & enforce Propaganda / Ghostly Prison / Sphere of Safety attack taxes *)
            let total_attack_tax =
              List.sum (module Int) (all_seats t) ~f:(fun def_seat ->
-               let n = List.count attacks ~f:(fun a -> Seat.equal a.defender def_seat && not (Map.mem t.combat.walker_targets a.attacker)) in
-               attack_tax_against t ~defender:def_seat ~num_attackers:n)
+               let player_n =
+                 List.count attacks ~f:(fun a ->
+                   Seat.equal a.defender def_seat
+                   && not (Map.mem t.combat.walker_targets a.attacker))
+               in
+               let walker_n =
+                 List.count attacks ~f:(fun a ->
+                   Seat.equal a.defender def_seat
+                   && Map.mem t.combat.walker_targets a.attacker)
+               in
+               attack_tax_against t ~defender:def_seat ~num_attackers:player_n
+               + attack_tax_against_planeswalker t ~defender:def_seat ~num_attackers:walker_n)
            in
            let tax_payment =
              if total_attack_tax = 0
              then Some None
-             else
+             else (
+               let sp = player t seat in
+               let life_available =
+                 if sp.teferis_protection_active then 0 else Int.max 0 sp.life
+               in
                Cr_mana.solve_payment
-                 ~pool:(player t seat).mana_pool
+                 ~pool:sp.mana_pool
                  ~sources:(untapped_mana_sources t seat)
+                 ~life_available
                  ~cost:(Cr_mana_cost.make ~generic:total_attack_tax [])
                  ()
-               |> Option.map ~f:Option.some
+               |> Option.map ~f:Option.some)
            in
            (match tax_payment with
             | None ->
@@ -1016,7 +1030,7 @@ let rec apply_action_inner t seat (action : Action.t) =
                  triggers (e.g. Nelly Borca) and instant removal (e.g. Swords) resolve before
                  Declare_blockers! If no attackers were declared, skip Declare_blockers & Combat_damage. *)
               t.consecutive_passes <- 0;
-              t.priority_seat <- t.active_seat;
+              t.priority_seat <- first_priority_seat t;
               if List.is_empty attacks
               then (
                 t.combat.blockers_declared <- true;
@@ -1099,20 +1113,13 @@ let rec apply_action_inner t seat (action : Action.t) =
              resume_choice t origin resume indices;
              run_sbas_and_flush t;
              Ok ()
-           | Some
-               (Trigger_payment_prompt
-                  { stack_id
-                  ; card_name
-                  ; controller
-                  ; payer
-                  ; source_id
-                  ; label
-                  ; target
-                  ; eff
-                  ; trigger_amount
-                  ; affected_seat
-                  ; payment
-                  }) ->
+           | Some (Trigger_payment_prompt { item; payer; target; payment }) ->
+             let { origin_stack_id = stack_id; controller; card_name; _ } = item in
+             let { source = { source_id; _ }; label; eff; trigger_amount; affected_seat; _ } =
+               match item.kind with
+               | Triggered tr -> tr
+               | Spell _ | Activated _ -> assert false
+             in
              let cost =
                match payment with
                | Dsl.Trigger_payment.Affected_player_may_pay_to_prevent tax
@@ -1125,7 +1132,11 @@ let rec apply_action_inner t seat (action : Action.t) =
                  Cr_mana.solve_payment
                    ~pool:(player t payer).mana_pool
                    ~sources:(untapped_mana_sources t payer)
-                   ~life_available:(player t seat).life ~cost
+                   ~life_available:
+                     (if (player t payer).teferis_protection_active
+                      then 0
+                      else Int.max 0 (player t payer).life)
+                   ~cost
                    ()
                with
                | Some plan ->
@@ -1139,7 +1150,7 @@ let rec apply_action_inner t seat (action : Action.t) =
                t.resolving_stack_context <- Some (stack_id, controller, card_name, deeds_ref);
                Exn.protect
                  ~f:(fun () ->
-                   resolve_effect
+                   resolve_effect ~item
                      t
                      ~controller
                      ~source_id
@@ -1319,15 +1330,6 @@ let rec apply_action_inner t seat (action : Action.t) =
            | Some (Choose_activation_payment { obj_id; ability; target; candidates }) ->
              let payment = List.map indices ~f:(List.nth_exn candidates) in
              finish_activate_ability t ~seat ~obj:(obj_exn t obj_id) ~ability ~target ~chosen_x:0 ~payment
-           | Some (Choose_search_land (ids, tapped)) ->
-             Option.iter (List.nth ids (List.hd_exn indices)) ~f:(fun id ->
-               let obj = obj_exn t id in
-               remove_from_zone t obj;
-               enter_battlefield_object t obj ~controller:seat ~aura_target:None ~force_tapped:tapped ());
-             let p = player t seat in
-             p.library <- shuffle_ids t.rng p.library;
-             run_sbas_and_flush t;
-             Ok ()
            | Some (Choose_library_end id) ->
              let to_top = List.hd_exn indices = 0 in
              ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Library ~to_top () : Zone.t);
@@ -1352,7 +1354,6 @@ let rec apply_action_inner t seat (action : Action.t) =
                 attach_equipment t (obj_exn t (List.nth_exn ids i)) (Some tid)
               | Put_equipment, [ i ] when i < List.length ids ->
                 let obj = obj_exn t (List.nth_exn ids i) in
-                remove_from_zone t obj;
                 enter_battlefield_object t obj ~controller:seat ~aura_target:None ()
               | _ -> ());
              run_sbas_and_flush t;

@@ -44,6 +44,10 @@ val legal_modes
   -> (string * Target_spec.t * Cr_card_dsl.Effect.t) list
   -> (string * Target_spec.t * Cr_card_dsl.Effect.t) list
 
+val land_count : t -> Seat.t -> int
+val primary_candidates : t -> stack_item -> Action.Target.t list
+val donation_rule
+  : [ `Trader | `Zedruu | `Defector | `Stiltzkin | `Yes_man ] -> Target_spec.t
 val activation_life_cost : player_state -> Cr_card_dsl.Activated_ability_def.t -> int
 val solve_activation
   : ?reserved:Ids.Card_instance_id.t list -> t -> Seat.t -> Cr_object.t -> Cr_card_dsl.Activated_ability_def.t -> x:int
@@ -53,6 +57,10 @@ val crew_power : t -> Ids.Card_instance_id.t -> int
 val activation_options
   : t -> Seat.t -> Cr_object.t -> Cr_card_dsl.Activated_ability_def.t
   -> (int * int * (string * payment_option) list) option
+
+val offer_activation_payment
+  : t -> Seat.t -> Cr_object.t -> Cr_card_dsl.Activated_ability_def.t
+  -> target:Action.Target.t option -> int * int * (string * payment_option) list -> unit
 
 val legal_priority_choices_with_internal
   :  t

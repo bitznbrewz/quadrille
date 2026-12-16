@@ -37,6 +37,9 @@ module Filter : sig
     | All_nonbasic_lands
     | All_lands
     | All_permanents_controlled_by of Seat.t
+    | Resolved_group of Timestamp.t Ids.Card_instance_id.Map.t
+        (** CR 611.2c. Fixed at resolution. Timestamps distinguish a
+            returning card from the object that left (CR 400.7). *)
   [@@deriving sexp, compare, equal]
 end
 
@@ -100,9 +103,30 @@ end
     [Subtype.equal] for non-creature subtypes. *)
 val subtype_matches : Subtype.t -> Subtype.t -> bool
 
+(** Match an effect against the supplied characteristics. The lookup
+    for an attachment source should include only present objects. *)
+val matches_filter
+  :  eff:Continuous_effect.t
+  -> find_source:(Ids.Card_instance_id.t -> Cr_object.t option)
+  -> target_obj:Cr_object.t
+  -> target_eval:Evaluated_characteristics.t
+  -> bool
+
+(** Record which static grants apply at the moment of phasing. A later
+    static effect cannot acquire an absent object (CR 702.26b,d). *)
+val static_control_grants
+  :  Cr_object.t
+  -> active_effects:Continuous_effect.t list
+  -> find_source:(Ids.Card_instance_id.t -> Cr_object.t option)
+  -> Int.Set.t
+
 (** Resolve surviving control grants without making a phased-out object
     visible to other effects, targeting, or triggers. *)
-val phased_controller : Cr_object.t -> active_effects:Continuous_effect.t list -> Seat.t
+val phased_controller
+  :  ?static_grants:Int.Set.t
+  -> Cr_object.t
+  -> active_effects:Continuous_effect.t list
+  -> Seat.t
 
 (** Evaluates all battlefield objects through Layers 1–7 in strict CR 613 order,
     respecting timestamps and CR 613.8 dependencies. *)
