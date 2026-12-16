@@ -10,6 +10,11 @@ import { springEngine } from '../engine/springs';
 import { tableStore } from '../store/tableStore';
 import { LONG_PRESS_INSPECT_MS } from '../engine/touchGestures';
 
+// A touch can cause a synthetic mouse enter when a panel opens under the tap.
+export function canHoverCard(e: React.PointerEvent): boolean {
+  return e.pointerType !== 'touch' && window.matchMedia('(any-hover: hover)').matches;
+}
+
 export type CardImageTier = 'small' | 'normal' | 'large';
 
 export interface CardTileProps {
@@ -165,7 +170,7 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
     if (isAttachedChild) classes.push('attached-child');
 
     const handlePointerEnter = (e: React.PointerEvent) => {
-      if (e.pointerType === 'touch') return;
+      if (!canHoverCard(e)) return;
       if (tableStore.getDrag()) return;
       if (card) {
         const modalEl = (e.currentTarget as HTMLElement | null)?.closest('.modal-box') as HTMLElement | null;

@@ -12,6 +12,57 @@ import {
 } from '../protocol';
 import { DragSession, tableStore } from '../store/tableStore';
 import { sfx } from './sfx';
+import { isCleanTap } from './touchGestures';
+
+/**
+ * Run `onTap` only if this pointer is released quickly without travelling.
+ * Used on touch so that swiping across, or long-pressing (to inspect), a card
+ * never accidentally casts it. Returns a cancel function (also run on window blur).
+ */
+export function runOnCleanTap(e: React.PointerEvent, onTap: () => void): () => void {
+  const tile = e.currentTarget;
+  const pointerId = e.pointerId;
+  const startX = e.clientX;
+  const startY = e.clientY;
+  const startTs = performance.now();
+  let released = false;
+  const finish = () => {
+    window.removeEventListener('pointermove', onMove, true);
+    window.removeEventListener('pointerup', onUp, true);
+    window.removeEventListener('pointercancel', onCancel, true);
+    window.removeEventListener('blur', finish);
+    window.removeEventListener('pointerdown', finish, true);
+    tile.removeEventListener('click', onClick);
+  };
+  const onMove = (ev: PointerEvent) => {
+    // Swiping out and back to the same card must not play it on release.
+    if (ev.pointerId !== pointerId) return;
+    if (!isCleanTap(ev.clientX - startX, ev.clientY - startY, performance.now() - startTs)) {
+      finish();
+    }
+  };
+  const onUp = (ev: PointerEvent) => {
+    if (ev.pointerId !== pointerId) return;
+    released = isCleanTap(ev.clientX - startX, ev.clientY - startY, performance.now() - startTs);
+    if (!released) finish();
+  };
+  // Wait for the browser's click before closing the hand. Moving the card on
+  // pointerup can retarget that click to a zone or Pass underneath it.
+  const onClick = () => {
+    finish();
+    if (released) onTap();
+  };
+  const onCancel = (ev: PointerEvent) => {
+    if (ev.pointerId === pointerId) finish();
+  };
+  window.addEventListener('pointermove', onMove, true);
+  window.addEventListener('pointerup', onUp, true);
+  window.addEventListener('pointercancel', onCancel, true);
+  window.addEventListener('blur', finish);
+  window.addEventListener('pointerdown', finish, true);
+  tile.addEventListener('click', onClick);
+  return finish;
+}
 
 const DRAG_THRESHOLD_PX = 5;
 
@@ -103,6 +154,7 @@ export function startCardPointerGesture(params: StartCardDragParams): void {
   const grabOffsetX = startX - rect.left;
   const grabOffsetY = startY - rect.top;
   const pointerId = e.pointerId;
+  const scrollingHand = sourceKind === 'hand' && targetEl.closest('.hand-arc-stage.is-scrollable');
 
   let dragging = false;
   let lastX = startX;
@@ -147,6 +199,15 @@ export function startCardPointerGesture(params: StartCardDragParams): void {
 
   const computeHandReorderIndex = (clientX: number, handEl: HTMLElement): number | null => {
     if (!handOrder || handOrder.length <= 1) return null;
+    if (scrollingHand) {
+      const slots = scrollingHand.querySelectorAll<HTMLElement>('.hand-arc-slot');
+      const first = slots[0]?.getBoundingClientRect();
+      const second = slots[1]?.getBoundingClientRect();
+      if (first && second && second.left > first.left) {
+        const index = Math.round((clientX - first.left - first.width / 2) / (second.left - first.left));
+        return Math.max(0, Math.min(slots.length - 1, index));
+      }
+    }
     const hr = handEl.getBoundingClientRect();
     const rel = Math.max(0, Math.min(1, (clientX - hr.left) / Math.max(1, hr.width)));
     return Math.min(handOrder.length - 1, Math.floor(rel * handOrder.length));
@@ -159,6 +220,11 @@ export function startCardPointerGesture(params: StartCardDragParams): void {
     if (!dragging) {
       if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
       if (mySeat === null) return; // Spectators cannot drag
+      if (scrollingHand && e.pointerType !== 'mouse' && Math.abs(dx) > Math.abs(dy)) {
+        // Native horizontal panning owns this gesture. A vertical lift still starts a drag.
+        cleanup();
+        return;
+      }
       dragging = true;
       tableStore.setHovered(null);
       sfx.pickup();

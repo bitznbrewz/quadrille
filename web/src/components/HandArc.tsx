@@ -10,18 +10,18 @@ import {
 } from '../protocol';
 import { tableStore, useDragMeta } from '../store/tableStore';
 import { springEngine } from '../engine/springs';
-import { startCardPointerGesture } from '../engine/usePointerDrag';
+import { runOnCleanTap, startCardPointerGesture } from '../engine/usePointerDrag';
+import { needsHandScroller } from '../engine/compactLayout';
 import { sfx } from '../engine/sfx';
 import {
   decideDropOutCollapse,
-  isCleanTap,
   isPeekSwipeOpen,
   isPeekTap,
   isSheetSwipeClose,
   isWithinExpandGhostGuard,
   PendingDropOut,
 } from '../engine/touchGestures';
-import { CardTile } from './CardTile';
+import { CardTile, canHoverCard } from './CardTile';
 import { ContextMenuTarget } from './ContextMenu';
 
 interface HandArcProps {
@@ -37,46 +37,6 @@ interface HandArcProps {
   onCommand: (c: Command) => number;
   onOpenContextMenu: (e: React.MouseEvent, target: ContextMenuTarget) => void;
   onOpenLibraryModal: () => void;
-}
-
-/**
- * Run `onTap` only if this pointer is released quickly without travelling.
- * Used on touch so that swiping across, or long-pressing (to inspect), a hand card
- * never accidentally casts it. Returns a cancel function (also run on window blur).
- */
-function runOnCleanTap(e: React.PointerEvent, onTap: () => void): () => void {
-  const pointerId = e.pointerId;
-  const startX = e.clientX;
-  const startY = e.clientY;
-  const startTs = performance.now();
-  const finish = () => {
-    window.removeEventListener('pointermove', onMove, true);
-    window.removeEventListener('pointerup', onUp, true);
-    window.removeEventListener('pointercancel', onCancel, true);
-    window.removeEventListener('blur', finish);
-  };
-  const onMove = (ev: PointerEvent) => {
-    // Swiping out and back to the same card must not play it on release.
-    if (ev.pointerId !== pointerId) return;
-    if (!isCleanTap(ev.clientX - startX, ev.clientY - startY, performance.now() - startTs)) {
-      finish();
-    }
-  };
-  const onUp = (ev: PointerEvent) => {
-    if (ev.pointerId !== pointerId) return;
-    finish();
-    if (isCleanTap(ev.clientX - startX, ev.clientY - startY, performance.now() - startTs)) {
-      onTap();
-    }
-  };
-  const onCancel = (ev: PointerEvent) => {
-    if (ev.pointerId === pointerId) finish();
-  };
-  window.addEventListener('pointermove', onMove, true);
-  window.addEventListener('pointerup', onUp, true);
-  window.addEventListener('pointercancel', onCancel, true);
-  window.addEventListener('blur', finish);
-  return finish;
 }
 
 interface SlotPose {
@@ -107,7 +67,7 @@ function computeArcPose(
 
   // Dynamically tighten spacing & arc as hand grows from 1 -> 15+ cards
   const padX = compactPeek ? 12 : 44;
-  const usableW = Math.max(compactPeek ? 180 : 240, containerWidth - cardW - padX);
+  const usableW = Math.max(compactPeek ? 180 : 0, containerWidth - cardW - padX);
   const idealStep = total <= 5 ? cardW * 0.96 : total <= 9 ? cardW * 0.78 : cardW * 0.56;
   const step = total <= 1 ? 0 : Math.min(idealStep, usableW / Math.max(1, total - 1));
 
@@ -254,6 +214,7 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
       return Math.min(baseCardW, Math.round(maxCardH * (63 / 88)));
     }, [isCompactPeek, isCompact, expanded, compactMode, arcSize.h, orderedHand.length]);
     const cardH = Math.round(cardW * (88 / 63));
+    const scrollable = isCompact && expanded && needsHandScroller(arcSize.w, cardW, orderedHand.length);
 
     useEffect(() => {
       const el = arcRef.current;
@@ -277,6 +238,7 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
     // Update all hand card spring targets imperatively -> zero React re-render on hover!
     const syncArcSprings = useCallback(
       (snap = false) => {
+        if (scrollable) return;
         const n = orderedHand.length;
         const hoverIdx = hoverIdxRef.current;
         for (let i = 0; i < n; i++) {
@@ -305,7 +267,7 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
           }
         }
       },
-      [orderedHand, arcSize.w, cardW, isRulesActive, castableIds, isCompactPeek],
+      [orderedHand, arcSize.w, cardW, isRulesActive, castableIds, isCompactPeek, scrollable],
     );
 
     useEffect(() => {
@@ -561,6 +523,12 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
           {isCompact && <span className="compact-hand-grabber" aria-hidden="true" />}
           <div
             className="hand-toolbar"
+            onClickCapture={(e) => {
+              // While the sheet rises, the peek tap's click can land on Draw, Shuffle or Done.
+              if (isSheetOpen && e.detail !== 0 && isWithinExpandGhostGuard(performance.now(), expandedAtRef.current)) {
+                e.stopPropagation();
+              }
+            }}
             onClick={() => {
               if (isSheetOpen) closeHandFromTap();
             }}
@@ -663,7 +631,13 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
             )}
           </div>
 
-          <div ref={arcRef} className="hand-arc-stage">
+          <div
+            ref={arcRef}
+            className={`hand-arc-stage ${scrollable ? 'is-scrollable' : ''}`}
+            role={scrollable ? 'region' : undefined}
+            aria-label={scrollable ? 'Cards in hand, scroll horizontally' : undefined}
+            tabIndex={scrollable ? 0 : undefined}
+          >
             {orderedHand.length === 0 ? (
               <div className="hand-empty-note">
                 {isRulesActive
@@ -686,6 +660,12 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
                     ref={(el) => {
                       if (el) {
                         slotRefs.current.set(obj.id, el);
+                        if (scrollable) {
+                          springEngine.detach(`hand:${obj.id}`);
+                          el.style.transform = '';
+                          el.style.zIndex = '';
+                          return;
+                        }
                         const pose = computeArcPose(
                           idx,
                           orderedHand.length,
@@ -702,8 +682,8 @@ export const HandArc: React.FC<HandArcProps> = React.memo(
                     }}
                     className={`hand-arc-slot ${isReorderSlot ? 'reorder-target' : ''}`}
                     style={{ width: cardW, height: cardH }}
-                    onPointerEnter={() => {
-                      if (isCompactPeek || tableStore.getDrag()) return;
+                    onPointerEnter={(e) => {
+                      if (isCompactPeek || scrollable || tableStore.getDrag() || !canHoverCard(e)) return;
                       hoverIdxRef.current = idx;
                       sfx.hover();
                       syncArcSprings(false);

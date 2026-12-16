@@ -21,7 +21,8 @@ import {
   useTableUi,
 } from '../store/tableStore';
 import { computeAutoStackGroups } from '../engine/autoLanes';
-import { startCardPointerGesture } from '../engine/usePointerDrag';
+import { runOnCleanTap, startCardPointerGesture } from '../engine/usePointerDrag';
+import { spreadWrappedLands } from '../engine/compactLayout';
 import { sfx } from '../engine/sfx';
 import { CardImageTier, CardTile } from './CardTile';
 import { ContextMenuTarget } from './ContextMenu';
@@ -42,6 +43,7 @@ export interface BoardSurfaceProps {
   arrowAnchorScope?: 'main' | 'drawer';
   hiddenBasicLandIds?: ReadonlySet<number>;
   isRulesActive?: boolean;
+  compact?: boolean;
   playableCardIds?: ReadonlySet<number>;
   playableCardLabels?: ReadonlyMap<number, string>;
   onRulesCardClick?: (obj: VisibleObject, card: CardRef | null, isPlayable: boolean) => void;
@@ -153,6 +155,7 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
     arrowAnchorScope = 'main',
     hiddenBasicLandIds,
     isRulesActive = false,
+    compact = false,
     playableCardIds,
     playableCardLabels,
     onRulesCardClick,
@@ -261,8 +264,9 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
       const nodes: RenderNode[] = [];
       let baseZ = 10;
 
-      for (const host of topLevel) {
-        const hostPos = resolvePos(host);
+      const positions = compact && isRulesActive ? spreadWrappedLands(topLevel.map(resolvePos)) : null;
+      for (const [index, host] of topLevel.entries()) {
+        const hostPos = positions?.[index] ?? resolvePos(host);
         const kids = childrenByHost.get(host.id);
         const stackInfo = stackSizeForRep.get(host.id);
 
@@ -307,6 +311,8 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
       ui.autoStackIdentical,
       ui.expandedStacks,
       hiddenBasicLandIds,
+      compact,
+      isRulesActive,
       attackingIds,
       blockingIds,
       playableCardIds,
@@ -321,7 +327,8 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
         return { effectiveCols: BOARD_LOGICAL_COLS, originX: 0 };
       }
       const prev = oppFitRef.current;
-      if (pendingPickMode !== 'none' || Boolean(drag) || Boolean(marquee)) {
+      // A newly opened opponent board needs its own fit even during targeting.
+      if (prev.lastTurn !== -1 && (pendingPickMode !== 'none' || drag || marquee)) {
         return { effectiveCols: prev.cols, originX: prev.originX };
       }
       if (renderNodes.length === 0) {
@@ -447,19 +454,29 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
     const objectsRef = useRef<VisibleObject[]>(objects);
     objectsRef.current = objects;
 
+    const cancelTap = useRef<(() => void) | null>(null);
+    useEffect(() => () => cancelTap.current?.(), [seat]);
+
     const handleCardPointerDown = useCallback(
       (e: React.PointerEvent, obj: VisibleObject, card: CardRef | null) => {
         e.stopPropagation();
-        if (pendingPickMode !== 'none') {
-          onPickTargetObject(obj.id);
-          return;
-        }
-        if (isRulesActive) {
-          if (e.button === 0) {
+        if (pendingPickMode !== 'none' || isRulesActive) {
+          if (e.button !== 0) return;
+          const activate = () => {
+            if (pendingPickMode !== 'none') {
+              onPickTargetObject(obj.id);
+              return;
+            }
             tableStore.selectOnly(obj.id);
             if (isSelf && playableCardIds?.has(obj.id)) {
               onRulesCardClick?.(obj, card, true);
             }
+          };
+          // A swipe between opponents or a long-press to inspect must not lock a target or pay a cost.
+          if (e.pointerType === 'mouse') activate();
+          else {
+            cancelTap.current?.();
+            cancelTap.current = runOnCleanTap(e, activate);
           }
           return;
         }
@@ -590,7 +607,7 @@ export const BoardSurface: React.FC<BoardSurfaceProps> = React.memo(
                     ? node.zIndex + 260
                     : targetHighlight === 'legal'
                       ? node.zIndex + 220
-                      : isSelected
+                      : isSelected || (compact && isPlayableOnBoard)
                         ? node.zIndex + 200
                         : node.zIndex,
               }}

@@ -6134,9 +6134,11 @@ button.bracket-badge-btn:hover:not(:disabled) {
 }
 
 .compact-stack-hud-btn {
-  height: 24px;
-  padding: 0 7px;
-  border-radius: 999px;
+  height: 30px;
+  max-width: 45%;
+  padding: 0 8px;
+  border-radius: 8px;
+  line-height: 1.1;
   background: var(--sig-vermilion);
   border: 1px solid var(--sig-vermilion);
   color: #ffffff;
@@ -6147,6 +6149,15 @@ button.bracket-badge-btn:hover:not(:disabled) {
   flex-shrink: 0;
   box-shadow: none;
   white-space: nowrap;
+}
+
+.compact-stack-preview {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--font-sans);
+  letter-spacing: normal;
+  font-size: 10px;
 }
 
 .compact-stack-hud-btn.has-legal-target {
@@ -6455,6 +6466,8 @@ button.bracket-badge-btn:hover:not(:disabled) {
   position: fixed;
   z-index: 78;
   width: 224px;
+  max-height: calc(100dvh - 112px - env(safe-area-inset-bottom, 0px));
+  overflow-y: auto;
   background: var(--bg-panel);
   border: 1px solid var(--sig-brass-border);
   border-radius: 9px;
@@ -6529,6 +6542,7 @@ button.bracket-badge-btn:hover:not(:disabled) {
 
 .compact-overflow-actions button {
   width: 100%;
+  min-height: 44px;
   text-align: left;
   padding: 5px 8px;
   font-size: 11px;
@@ -6548,8 +6562,7 @@ button.bracket-badge-btn:hover:not(:disabled) {
   gap: 0;
   overflow: hidden;
   transition: height 0.16s ease-out;
-  /* Neither the strip nor the sheet scrolls: keep iOS from claiming vertical travel as a
-   * pan (which would pointercancel card drags out of the sheet and swipe-down-to-close). */
+  /* Vertical gestures belong to the sheet. Crowded hands opt into horizontal panning below. */
   touch-action: none;
   -webkit-touch-callout: none;
   -webkit-user-select: none;
@@ -6742,56 +6755,61 @@ button.bracket-badge-btn:hover:not(:disabled) {
   bottom: 8px;
 }
 
-/* ---- Portrait Floating Seam Stack Pill & Arena-Style Pass Button ---- */
-.compact-seam-stack-pill {
-  position: absolute;
-  top: 4px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 36;
-  display: inline-flex;
+/* A crowded hand becomes a flat, natively scrolling row of full-size cards. */
+.hand-dock.is-compact.is-expanded:has(.hand-arc-stage.is-scrollable),
+.hand-dock.is-compact.is-expanded .hand-arc-stage.is-scrollable {
+  touch-action: pan-x;
+}
+
+.hand-dock.is-compact.is-expanded .hand-arc-stage.is-scrollable {
+  display: flex;
   align-items: center;
-  gap: 6px;
-  max-width: calc(100% - 20px);
-  padding: 3px 9px;
-  border-radius: 999px;
+  gap: 10px;
+  padding: 16px 6px 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scroll-padding: 6px;
+  scroll-snap-type: x proximity;
+  scrollbar-width: thin;
+}
+
+.hand-dock.is-compact.is-expanded .hand-arc-stage.is-scrollable .hand-arc-slot {
+  position: relative;
+  flex: none;
+  left: auto;
+  bottom: auto;
+  scroll-snap-align: start;
+}
+
+/* Keep priority and other zones alongside the hand, outside the battlefield. */
+.compact-hand-slot {
+  display: flex;
+  align-items: center;
   background: var(--bg-panel);
-  border: 1.5px solid var(--sig-vermilion);
-  color: var(--ink-main);
-  box-shadow: var(--panel-shadow);
-  font-size: 10.5px;
+  box-shadow: inset 0 1px var(--hairline);
 }
 
-.compact-seam-stack-pill.has-legal-target {
-  border-color: var(--sig-cobalt);
+.compact-hand-slot .hand-dock.is-compact-peek {
+  flex: 1;
+  min-width: 0;
+  container-type: inline-size;
+  isolation: isolate;
 }
 
-.compact-seam-stack-count {
-  font-family: var(--font-mono);
-  font-size: 9px;
-  font-weight: 800;
-  padding: 1px 5px;
-  border-radius: 999px;
-  background: var(--sig-vermilion);
-  color: #ffffff;
-  flex-shrink: 0;
-}
-
-.compact-seam-stack-label {
-  font-weight: 700;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+@container (max-width: 195px) {
+  .hand-dock.is-compact-peek .hand-cast-pill {
+    display: none;
+  }
 }
 
 .compact-float-priority {
-  position: absolute;
-  right: 8px;
-  bottom: 36px;
-  z-index: 38;
+  position: relative;
+  flex: 0 0 122px;
+  min-width: 0;
+  margin: 0 6px var(--q-browser-bottom-gutter) 0;
   display: flex;
-  flex-direction: column;
-  align-items: flex-end;
+  justify-content: flex-end;
 }
 
 .compact-float-priority.is-waiting {
@@ -6799,6 +6817,9 @@ button.bracket-badge-btn:hover:not(:disabled) {
 }
 
 .compact-float-wait-pill {
+  min-width: 0;
+  text-overflow: ellipsis;
+  overflow: hidden;
   padding: 4px 9px;
   border-radius: 999px;
   background: rgba(28, 26, 23, 0.78);
@@ -6815,7 +6836,8 @@ button.bracket-badge-btn:hover:not(:disabled) {
 }
 
 .compact-float-split {
-  display: inline-flex;
+  display: flex;
+  width: 100%;
   align-items: stretch;
   border-radius: 10px;
   overflow: hidden;
@@ -6823,9 +6845,10 @@ button.bracket-badge-btn:hover:not(:disabled) {
 }
 
 .compact-float-pass-btn {
-  min-width: 78px;
-  height: 42px;
-  padding: 0 14px;
+  min-width: 0;
+  flex: 1;
+  height: 44px;
+  padding: 0 5px;
   border-radius: 10px 0 0 10px;
   font-size: 13px;
   font-weight: 800;
@@ -6834,8 +6857,8 @@ button.bracket-badge-btn:hover:not(:disabled) {
 }
 
 .compact-float-chevron {
-  width: 40px;
-  height: 42px;
+  flex: 0 0 44px;
+  height: 44px;
   padding: 0;
   border-radius: 0 10px 10px 0;
   border-left: 1px solid rgba(0, 0, 0, 0.25);
@@ -6851,8 +6874,7 @@ button.bracket-badge-btn:hover:not(:disabled) {
   color: var(--on-brass);
 }
 
-/* Waiting on someone else (manual sandbox): slim, translucent pill so it never
- * blankets your battlefield cards on the narrow cover screen. Still tappable. */
+/* Manual sandbox still allows passing while another player has priority. */
 .compact-float-priority.is-manual-idle .compact-float-split {
   border-radius: 999px;
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.35);
@@ -6864,9 +6886,7 @@ button.bracket-badge-btn:hover:not(:disabled) {
   align-items: center;
   gap: 5px;
   min-width: 0;
-  max-width: 132px;
-  height: 34px;
-  padding: 0 10px 0 12px;
+  padding: 0 6px;
   border-radius: 999px 0 0 999px;
   background: rgba(28, 26, 23, 0.82);
   color: var(--ink-sub);
@@ -6895,17 +6915,11 @@ button.bracket-badge-btn:hover:not(:disabled) {
 }
 
 .compact-float-priority.is-manual-idle .compact-float-chevron {
-  width: 34px;
-  height: 34px;
   border-radius: 0 999px 999px 0;
 }
 
-.compact-float-priority.is-manual-idle .compact-yield-popover.is-float-popover {
-  bottom: 40px;
-}
-
 .compact-float-cancel-yield {
-  height: 32px;
+  height: 44px;
   padding: 0 11px;
   border-radius: 999px;
   background: var(--sig-vermilion-soft);
@@ -6960,7 +6974,7 @@ button.bracket-badge-btn:hover:not(:disabled) {
   margin: 2px 0;
 }
 
-/* ---- Portrait Collapsible Opponent Sheet, Target Strip, Phase & Stack Sheets ---- */
+/* ---- Portrait Opponent, Phase & Stack Sheets ---- */
 .compact-sheet-backdrop {
   position: absolute;
   inset: 0;
@@ -6986,11 +7000,16 @@ button.bracket-badge-btn:hover:not(:disabled) {
   overflow-y: auto;
 }
 
+.compact-pin-hint {
+  color: var(--ink-muted);
+  font-size: 11px;
+}
+
 .compact-opp-sheet-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  gap: 3px 6px;
   padding: 7px 8px;
   border-radius: 7px;
   background: var(--bg-lacquer);
@@ -7060,6 +7079,8 @@ button.bracket-badge-btn:hover:not(:disabled) {
 }
 
 .compact-opp-sheet-actions {
+  grid-column: 2;
+  grid-row: 1 / 3;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -7067,8 +7088,8 @@ button.bracket-badge-btn:hover:not(:disabled) {
 }
 
 .compact-sheet-mini-btn {
-  width: 26px;
-  height: 26px;
+  width: 44px;
+  height: 44px;
   padding: 0;
   display: inline-flex;
   align-items: center;
@@ -7080,64 +7101,6 @@ button.bracket-badge-btn:hover:not(:disabled) {
 .compact-sheet-mini-btn.is-pinned {
   background: var(--sig-brass-soft);
   border-color: var(--sig-brass);
-}
-
-/* Cross-Opponent Floating Target Strip (Portrait) */
-.compact-target-strip {
-  position: absolute;
-  top: 62px;
-  left: 6px;
-  right: 6px;
-  z-index: 44;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 5px;
-  border-radius: 8px;
-  background: rgba(20, 19, 17, 0.9);
-  border: 1px solid var(--sig-cobalt-border);
-  box-shadow: var(--panel-shadow);
-  overflow-x: auto;
-}
-
-:root[data-theme="paper"] .compact-target-strip {
-  background: rgba(234, 229, 218, 0.95);
-}
-
-.compact-target-chip {
-  flex: 1 0 auto;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  padding: 4px 7px;
-  border-radius: 6px;
-  background: var(--bg-panel);
-  border: 1px solid var(--hairline);
-  font-size: 10.5px;
-  box-shadow: none;
-  white-space: nowrap;
-}
-
-.compact-target-chip.is-viewed {
-  border-color: var(--sig-cobalt-border);
-}
-
-.compact-target-chip.is-legal {
-  border-color: var(--sig-cobalt);
-}
-
-.compact-target-chip.is-selected {
-  border-color: var(--sig-brass);
-  background: var(--sig-brass-soft);
-}
-
-.compact-target-chip-name {
-  font-family: var(--font-serif);
-  font-weight: 700;
-  max-width: 82px;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 /* Floating 12-Step Phase Popover & Stack Sheet (Portrait) */
@@ -7481,6 +7444,11 @@ button.bracket-badge-btn:hover:not(:disabled) {
   border-left-color: var(--sig-brass);
 }
 
+.compact-stack-sheet-list .stack-pill.is-legal-target,
+.compact-rail-stack-item.is-legal-target {
+  min-height: 44px;
+}
+
 .compact-rail-stack-item.is-legal-target {
   border-color: var(--sig-cobalt);
   cursor: pointer;
@@ -7627,6 +7595,11 @@ button.compact-rail-pass-btn {
   gap: 6px;
 }
 
+.compact-inspect button,
+:is(.ff-compact-portrait, .ff-compact-wide) :is(.focus-drawer-actions, .pile-card-actions) button {
+  min-height: 44px;
+}
+
 .compact-menu-label {
   font-family: var(--font-mono);
   font-size: 9.5px;
@@ -7704,20 +7677,220 @@ button.compact-rail-pass-btn {
   bottom: 6px;
 }
 
-.ff-compact-portrait .rules-dock-bar.external-plays-bar {
-  position: absolute;
-  left: 6px;
-  right: 6px;
-  bottom: 70px;
-  z-index: 37;
+/* Opening other plays temporarily replaces just the peek, never the zones or Pass. */
+.compact-other-plays {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 6px var(--q-browser-bottom-gutter);
+  min-width: 0;
+  flex: none;
 }
 
-.ff-compact-wide .rules-dock-bar.external-plays-bar {
-  position: absolute;
-  left: 74px;
-  right: 134px;
-  bottom: 78px;
-  z-index: 37;
+.compact-other-toggle {
+  flex: 0 0 auto;
+  display: grid;
+  align-content: center;
+  min-height: 44px;
+  min-width: 56px;
+  padding: 2px 6px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--sig-brass-ink);
+  background: var(--sig-brass-soft);
+  border-color: var(--sig-brass-border);
+}
+
+.compact-hand-slot:has(.external-plays-bar) .hand-dock.is-compact-peek {
+  display: none;
+}
+
+.compact-other-plays:has(.external-plays-bar) {
+  flex: 1;
+}
+
+.compact-other-plays .external-plays-bar {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  box-shadow: none;
+  overflow: hidden;
+}
+
+.compact-other-plays .external-plays-pills {
+  margin: 0;
+  padding: 3px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x mandatory;
+}
+
+.compact-other-plays .external-play-pill {
+  flex: none;
+  min-height: 44px;
+  max-width: 100%;
+  padding: 3px 6px;
+  border-radius: 8px;
+  font-size: 11px;
+  scroll-snap-align: start;
+}
+
+/* Leave the next play peeking in to signal that the list scrolls. */
+.compact-other-plays .external-play-pill:not(:only-child) {
+  max-width: calc(100% - 16px);
+}
+
+/* Give card names the full pill width on the narrowest cover screens. */
+.ff-compact-portrait .external-play-kind {
+  display: none;
+}
+
+.compact-other-plays .external-play-pill > span:nth-child(2) {
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* A rejected play must leave the controls for correcting it usable immediately. */
+:is(.ff-compact-portrait, .ff-compact-wide) .toast-bar {
+  bottom: calc(50% + 10px + var(--q-browser-bottom-gutter));
+  width: max-content;
+  max-width: min(92vw, 520px);
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
+/* Only choices scroll. The title and thumb actions stay put as assignments change. */
+:is(.ff-compact-portrait, .ff-compact-wide) .rules-dock-bar:not(.external-plays-bar) {
+  bottom: calc(4px + var(--q-browser-bottom-gutter));
+  padding: 5px 6px;
+  gap: 5px;
+  max-height: min(50%, 272px);
+  overflow: hidden;
+
+  .rules-dock-head {
+    display: contents;
+  }
+
+  .rules-dock-title {
+    flex: none;
+    flex-wrap: nowrap;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  .rules-dock-title strong {
+    text-overflow: ellipsis;
+    overflow: hidden;
+  }
+
+  .rules-dock-actions {
+    order: 1;
+    flex: none;
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+  }
+
+  button {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 5px 7px;
+    font-size: 12px;
+    box-shadow: none;
+  }
+
+  .rules-dock-actions button {
+    white-space: nowrap;
+  }
+
+  &:is(.combat-attack-bar, .combat-block-bar) .rules-dock-actions > button:last-child {
+    min-width: 92px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .compact-board-toggle {
+    margin-right: auto;
+    font-size: 19px;
+    line-height: 1;
+  }
+
+  &:has(.compact-board-toggle[aria-expanded="false"]) :is(.rules-dock-title, .combat-creature-list, .target-picker-grid) {
+    display: none;
+  }
+
+  .combat-creature-list,
+  .target-picker-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 304px), 1fr));
+    align-content: start;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+  }
+
+  .target-choice-text {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .combat-unit-card {
+    min-width: 0;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 5px;
+    padding: 4px 5px;
+  }
+
+  .combat-unit-meta {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    flex: 1;
+    gap: 6px;
+  }
+
+  .combat-unit-name {
+    font-size: 12px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .combat-unit-pt {
+    flex: none;
+    font-size: 12px;
+  }
+
+  .combat-unit-sub {
+    max-width: 45%;
+    text-align: right;
+  }
+
+  .combat-defender-pills,
+  .combat-quick-all {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    align-items: stretch;
+    overflow-wrap: anywhere;
+  }
+
+  .combat-quick-all {
+    grid-column: 1 / -1;
+  }
+
+  .is-incoming .combat-defender-pills {
+    grid-auto-flow: row;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 144px), 1fr));
+  }
+
+  .combat-def-pill.is-selected {
+    box-shadow: inset 0 0 0 2px currentColor;
+  }
 }
 
 .ff-compact-wide .rules-dock-bar.target-picker-bar,
@@ -7725,7 +7898,6 @@ button.compact-rail-pass-btn {
 .ff-compact-wide .rules-dock-bar.combat-block-bar {
   left: 74px;
   right: 134px;
-  bottom: 6px;
 }
 
 .ff-compact-portrait .game-over-banner {
@@ -8223,14 +8395,9 @@ button.compact-rail-pass-btn {
     font-size: 12px;
   }
 
-  .compact-sheet-mini-btn,
   .compact-popover-close {
     min-width: 34px;
     height: 34px;
-  }
-
-  .compact-target-chip {
-    min-height: 34px;
   }
 
   /* Inner screen right action column */

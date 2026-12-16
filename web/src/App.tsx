@@ -34,6 +34,7 @@ import {
   useTableView,
 } from './store/tableStore';
 import { sfx } from './engine/sfx';
+import { boardTargetCount, getOpponentBoards } from './engine/compactLayout';
 import { StressController, createStressController } from './engine/stressFixture';
 import { CardZoom } from './components/CardZoom';
 import { CompileJobState, INITIAL_COMPILE_JOB_STATE } from './components/CardCoverageWidget';
@@ -68,6 +69,15 @@ import {
   TurnSkeletonBar,
 } from './components/TurnSkeletonBar';
 import { VfxCanvas } from './components/VfxCanvas';
+
+const PILE_NAMES = {
+  graveyard: 'Graveyard',
+  exile: 'Exile',
+  command: 'Command Zone',
+  battlefield: 'Battlefield',
+} as const;
+
+type PileName = keyof typeof PILE_NAMES;
 
 function randomRoomCode(): string {
   const words = ['lotus', 'mox', 'mana', 'guild', 'spire', 'grove', 'vault', 'spark'];
@@ -372,7 +382,7 @@ export const App: React.FC = () => {
   const [showTokenCreator, setShowTokenCreator] = useState(false);
   const [showStackModal, setShowStackModal] = useState(false);
   const [showCheatSheet, setShowCheatSheet] = useState(false);
-  const [openPile, setOpenPile] = useState<{ seat: Seat; pile: 'graveyard' | 'exile' | 'command' } | null>(null);
+  const [openPile, setOpenPile] = useState<{ seat: Seat; pile: PileName } | null>(null);
   const [detailsSeat, setDetailsSeat] = useState<Seat | null>(null);
   const [showLibraryModal, setShowLibraryModal] = useState(true);
 
@@ -385,7 +395,6 @@ export const App: React.FC = () => {
   const [phasePopoverOpen, setPhasePopoverOpen] = useState(false);
   const [stackSheetOpen, setStackSheetOpen] = useState(false);
   const oppSwipeStartRef = useRef<{ x: number; y: number } | null>(null);
-  const prevActivePlayerRef = useRef<Seat | null>(null);
 
   const [dismissedAlertsKey, setDismissedAlertsKey] = useState<string>('');
   const [toast, setToast] = useState<string | null>(null);
@@ -947,7 +956,7 @@ export const App: React.FC = () => {
     [view, mySeat],
   );
   // Clockwise turn order starting immediately to the left of mySeat
-  const opponents = useMemo(() => {
+  const allOpponents = useMemo(() => {
     if (!view) return [];
     const sorted = [...view.players].sort((a, b) => a.seat - b.seat);
     if (mySeat === null) return sorted;
@@ -1220,6 +1229,16 @@ export const App: React.FC = () => {
   }, [viewportSize.w, viewportSize.h, ui.layoutMode]);
 
   const isCompact = formFactor !== 'desktop';
+  const { opponents, eliminatedOpponents, activeOpponent, pinnedOpponent, activeCarouselOpponent } = useMemo(
+    () => getOpponentBoards(
+      allOpponents,
+      ui.carouselOpponentSeat,
+      pinnedOpponentSeat,
+      view?.active_player,
+      isCompact && isRulesLocked ? rulesPlayerMetaBySeat : undefined,
+    ),
+    [allOpponents, ui.carouselOpponentSeat, pinnedOpponentSeat, view?.active_player, isCompact, isRulesLocked, rulesPlayerMetaBySeat],
+  );
 
   // The desktop sidebar becomes a full-height overlay when folding or resizing.
   useEffect(() => {
@@ -1238,36 +1257,29 @@ export const App: React.FC = () => {
     return 'row';
   }, [isCompact, ui.layoutMode, ui.stressMode, viewportSize.w, viewportSize.h, selfPlayer, opponents.length]);
 
-  const activeCarouselOpponent = useMemo(() => {
-    if (opponents.length === 0) return null;
-    if (ui.carouselOpponentSeat !== null) {
-      const match = opponents.find((o) => o.seat === ui.carouselOpponentSeat);
-      if (match) return match;
-    }
-    const activeOpp = view ? opponents.find((o) => o.seat === view.active_player) : null;
-    return activeOpp ?? opponents[0];
-  }, [opponents, ui.carouselOpponentSeat, view]);
+  const toggleOpponentPin = (seat: Seat) => {
+    const unpin = pinnedOpponentSeat === seat;
+    setPinnedOpponentSeat(unpin ? null : seat);
+    tableStore.setCarouselOpponentSeat(unpin ? activeOpponent?.seat ?? seat : seat);
+    setOppSwitcherOpen(false);
+  };
 
-  // Auto-follow active opponent turn in compact modes (unless user pinned a seat)
+  // Browsing is temporary. Return to the pin (or follow the active player) on the
+  // next turn, including consecutive turns by the same player. Ignore mid-turn updates.
+  const followSeat = pinnedOpponent?.seat ?? activeOpponent?.seat;
   useEffect(() => {
-    if (!view) {
-      prevActivePlayerRef.current = null;
-      return;
-    }
-    const nextActive = view.active_player;
-    const prevActive = prevActivePlayerRef.current;
-    prevActivePlayerRef.current = nextActive;
-    if (!isCompact || pinnedOpponentSeat !== null || prevActive === nextActive) return;
-    if (opponents.some((o) => o.seat === nextActive)) {
-      tableStore.setCarouselOpponentSeat(nextActive);
-    }
-  }, [isCompact, view, opponents, pinnedOpponentSeat]);
-
-  useEffect(() => {
-    if (pinnedOpponentSeat !== null && !opponents.some((o) => o.seat === pinnedOpponentSeat)) {
+    if (!isCompact || isRulesLobby || !joinedRoom) {
+      tableStore.setCarouselOpponentSeat(null);
       setPinnedOpponentSeat(null);
+    } else if (followSeat !== undefined) {
+      tableStore.setCarouselOpponentSeat(followSeat);
     }
-  }, [opponents, pinnedOpponentSeat]);
+  }, [isCompact, isRulesLobby, joinedRoom, followSeat, view?.turn_number, view?.active_player]);
+
+  useEffect(() => {
+    if (!pinnedOpponent || opponents.length <= 1) setPinnedOpponentSeat(null);
+    if (opponents.length <= 1 || formFactor !== 'compact-portrait') setOppSwitcherOpen(false);
+  }, [pinnedOpponent, opponents.length, formFactor]);
 
   useEffect(() => {
     if (!isCompact) {
@@ -1294,6 +1306,7 @@ export const App: React.FC = () => {
   const handleOppSwipeStart = useCallback(
     (e: React.TouchEvent) => {
       if (!isCompact || opponents.length <= 1 || e.touches.length !== 1 || tableStore.getDrag()) {
+        oppSwipeStartRef.current = null;
         return;
       }
       const t = e.touches[0];
@@ -1330,23 +1343,24 @@ export const App: React.FC = () => {
     [isCompact, opponents, activeCarouselOpponent],
   );
 
-  // Auto-jump the mobile carousel to the first opponent holding legal targets when a target picker opens
+  // Suggest a board once per picker. A subsequent swipe or seat selection belongs to the player.
+  const suggestedTargetsRef = useRef<typeof rulesLegalTargets>(null);
   useEffect(() => {
-    if (effectiveLayout !== 'carousel' || !rulesLegalTargets || opponents.length === 0) return;
-    const currentHasTarget =
-      activeCarouselOpponent &&
-      (rulesLegalTargets.legalSeats.has(activeCarouselOpponent.seat) ||
-        activeCarouselOpponent.battlefield.some((o) => rulesLegalTargets.legalObjectIds.has(o.id)));
-    if (currentHasTarget) return;
-    const firstWithTarget = opponents.find(
-      (opp) =>
-        rulesLegalTargets.legalSeats.has(opp.seat) ||
-        opp.battlefield.some((o) => rulesLegalTargets.legalObjectIds.has(o.id)),
-    );
+    if (!rulesLegalTargets || effectiveLayout !== 'carousel') {
+      if (suggestedTargetsRef.current && pinnedOpponent && isCompact) {
+        tableStore.setCarouselOpponentSeat(pinnedOpponent.seat);
+      }
+      suggestedTargetsRef.current = null;
+      return;
+    }
+    if (suggestedTargetsRef.current === rulesLegalTargets || opponents.length === 0) return;
+    suggestedTargetsRef.current = rulesLegalTargets;
+    if (activeCarouselOpponent && boardTargetCount(activeCarouselOpponent, rulesLegalTargets)) return;
+    const firstWithTarget = opponents.find((opp) => boardTargetCount(opp, rulesLegalTargets) > 0);
     if (firstWithTarget) {
       tableStore.setCarouselOpponentSeat(firstWithTarget.seat);
     }
-  }, [effectiveLayout, pendingCardChoices?.cardId, rulesLegalTargets, opponents, activeCarouselOpponent]);
+  }, [effectiveLayout, rulesLegalTargets, opponents, activeCarouselOpponent, pinnedOpponent, isCompact]);
 
   const totalBattlefieldObjects = useMemo(
     () => (view ? view.players.reduce((sum, p) => sum + p.battlefield.length, 0) : 0),
@@ -1666,7 +1680,7 @@ export const App: React.FC = () => {
     setContextMenu({ x: e.clientX, y: e.clientY, target });
   }, []);
 
-  const handleOpenPile = useCallback((seat: Seat, pile: 'graveyard' | 'exile' | 'command') => {
+  const handleOpenPile = useCallback((seat: Seat, pile: PileName) => {
     setOpenPile({ seat, pile });
   }, []);
 
@@ -1882,14 +1896,6 @@ export const App: React.FC = () => {
           : 'none';
 
   const openPilePlayer = openPile && view ? view.players.find((p) => p.seat === openPile.seat) ?? null : null;
-  const openPileObjects = openPilePlayer
-    ? openPile!.pile === 'graveyard'
-      ? openPilePlayer.graveyard
-      : openPile!.pile === 'exile'
-        ? openPilePlayer.exile
-        : openPilePlayer.command
-    : [];
-
   const detailsPlayer =
     detailsSeat !== null && view ? view.players.find((p) => p.seat === detailsSeat) ?? null : null;
 
@@ -1912,6 +1918,17 @@ export const App: React.FC = () => {
     ? ALL_STEPS.find((s) => s.key === view.step[0])?.short ?? view.step[0]
     : '';
 
+  const alerts = (view?.alerts ?? []).filter((message) => {
+    if (!isCompact || !isRulesLocked) return true;
+    if (rulesState?.phase[0] === 'Finished' && message === rulesState.phase[1].reason) return false;
+    return !view?.players.some((p) =>
+      rulesPlayerMetaBySeat.get(p.seat)?.alive === false && message === `${p.name} is at ${p.life} life.`,
+    );
+  });
+  const hiddenTargetCount = opponents.reduce(
+    (count, o) => o === activeCarouselOpponent ? count : count + boardTargetCount(o, rulesLegalTargets),
+    0,
+  );
   const hiddenOppAlert = Boolean(
     view &&
       activeCarouselOpponent &&
@@ -1926,27 +1943,12 @@ export const App: React.FC = () => {
         ) {
           return true;
         }
-        if (
-          rulesLegalTargets &&
-          (rulesLegalTargets.legalSeats.has(o.seat) ||
-            o.battlefield.some((obj) => rulesLegalTargets.legalObjectIds.has(obj.id)))
-        ) {
-          return true;
-        }
         return false;
       }),
   );
 
-  const showPortraitTargetStrip = Boolean(
-    formFactor === 'compact-portrait' &&
-      isTableActive &&
-      opponents.length > 0 &&
-      !oppSwitcherOpen &&
-      (rulesLegalTargets !== null || pendingPickMode === 'arrow'),
-  );
-
   const hiddenOppFallbackAnchors =
-    formFactor === 'compact-portrait' && !oppSwitcherOpen && !showPortraitTargetStrip && activeCarouselOpponent
+    formFactor === 'compact-portrait' && !oppSwitcherOpen && activeCarouselOpponent
       ? opponents
           .filter((o) => o.seat !== activeCarouselOpponent.seat)
           .flatMap((o) => [`player:${o.seat}`, ...o.battlefield.map((obj) => `obj:${obj.id}`)])
@@ -2139,12 +2141,12 @@ export const App: React.FC = () => {
         />
       )}
 
-      {view && view.alerts.length > 0 && view.alerts.join('|') !== dismissedAlertsKey && (
+      {alerts.length > 0 && alerts.join('|') !== dismissedAlertsKey && (
         <div className="alert-banner">
           <span>
-            <strong>Table Check (non-blocking):</strong> {view.alerts.join(' · ')}
+            <strong>Table Check (non-blocking):</strong> {alerts.join(' · ')}
           </span>
-          <button onClick={() => setDismissedAlertsKey(view.alerts.join('|'))}>Dismiss</button>
+          <button onClick={() => setDismissedAlertsKey(alerts.join('|'))}>Dismiss</button>
         </div>
       )}
 
@@ -2223,7 +2225,6 @@ export const App: React.FC = () => {
                     switcherActiveIndex?: number;
                     switcherOpen?: boolean;
                     switcherAlert?: boolean;
-                    switcherPinned?: boolean;
                     switcherFallbackAnchors?: string;
                     onToggleSwitcher?: () => void;
                   },
@@ -2257,7 +2258,9 @@ export const App: React.FC = () => {
                     switcherActiveIndex={opts?.switcherActiveIndex}
                     switcherOpen={opts?.switcherOpen}
                     switcherAlert={opts?.switcherAlert}
-                    switcherPinned={opts?.switcherPinned}
+                    switcherTargets={hiddenTargetCount}
+                    switcherPinned={pinnedOpponentSeat === opp.seat}
+                    onTogglePin={opts?.compactMode && opponents.length > 1 ? () => toggleOpponentPin(opp.seat) : undefined}
                     switcherFallbackAnchors={opts?.switcherFallbackAnchors}
                     onToggleSwitcher={opts?.onToggleSwitcher}
                     hideFocusButton={opts?.hideFocusButton}
@@ -2315,10 +2318,28 @@ export const App: React.FC = () => {
                     />
                   ) : null;
 
+                const externalPlays = selfPlayer && externalPriorityChoices.length > 0 && !pendingCardChoices && (
+                  <ExternalPlaysBar
+                    compact={isCompact}
+                    choices={externalPriorityChoices}
+                    onTriggerCardChoices={(cardId, cardName, items) => {
+                      if (needsTargetOrChoiceConfirmation(items)) {
+                        setPendingCardChoices({ cardId, cardName, choices: items, selectedIndex: null });
+                      } else if (items.length === 1) {
+                        if (items[0].kind[0] === 'Play_land') sfx.drop();
+                        else sfx.cast();
+                        sendRulesAction(['Choose_legal_index', { index: items[0].index }]);
+                      }
+                    }}
+                  />
+                );
+
                 const rulesPromptOverlays = selfPlayer ? (
                   <>
                     {isRulesActive && pendingCardChoices && (
                       <TargetPickerOverlay
+                        key={pendingCardChoices.cardId}
+                        compact={isCompact}
                         cardName={pendingCardChoices.cardName}
                         choices={pendingCardChoices.choices}
                         selectedIndex={pendingCardChoices.selectedIndex}
@@ -2331,30 +2352,11 @@ export const App: React.FC = () => {
                       />
                     )}
 
-                    {isRulesActive && externalPriorityChoices.length > 0 && !pendingCardChoices && (
-                      <ExternalPlaysBar
-                        choices={externalPriorityChoices}
-                        onTriggerCardChoices={(cardId, cardName, items) => {
-                          if (needsTargetOrChoiceConfirmation(items)) {
-                            setPendingCardChoices({
-                              cardId,
-                              cardName,
-                              choices: items,
-                              selectedIndex: null,
-                            });
-                          } else if (items.length === 1) {
-                            if (items[0].kind[0] === 'Play_land') sfx.drop();
-                            else sfx.cast();
-                            sendRulesAction(['Choose_legal_index', { index: items[0].index }]);
-                          }
-                        }}
-                      />
-                    )}
-
                     {isRulesActive &&
                       (rulesState?.pending_prompt ||
                         (rulesState?.mulligan_status?.length ?? 0) > 0) && (
                         <RulesPromptOverlay
+                          compact={isCompact}
                           prompt={rulesState?.pending_prompt ?? null}
                           view={view}
                           viewVersion={choicePromptEpoch}
@@ -2390,6 +2392,7 @@ export const App: React.FC = () => {
                 const promptOverlaysAndHand = selfPlayer ? (
                   <>
                     {rulesPromptOverlays}
+                    {externalPlays}
                     {renderHandArc()}
                   </>
                 ) : null;
@@ -2476,9 +2479,11 @@ export const App: React.FC = () => {
                                 setOppSwitcherOpen(false);
                                 setStackSheetOpen((v) => !v);
                               }}
-                              title="Open stack"
+                              data-arrow-anchor={!stackSheetOpen ? view.stack.map((s) => `stack:${s.id}`).join(' ') : undefined}
+                              title={`Open stack · ${topStackItem?.label}`}
                             >
                               STACK {view.stack.length}
+                              <span className="compact-stack-preview">{topStackItem?.label}</span>
                             </button>
                           )}
                         </div>
@@ -2499,6 +2504,7 @@ export const App: React.FC = () => {
                         className="compact-opp-slot"
                         onTouchStart={handleOppSwipeStart}
                         onTouchEnd={handleOppSwipeEnd}
+                        onTouchCancel={() => { oppSwipeStartRef.current = null; }}
                       >
                         {activeCarouselOpponent ? (
                           renderOpponent(activeCarouselOpponent, {
@@ -2508,7 +2514,6 @@ export const App: React.FC = () => {
                             switcherActiveIndex: activeOppIdx,
                             switcherOpen: oppSwitcherOpen,
                             switcherAlert: hiddenOppAlert,
-                            switcherPinned: pinnedOpponentSeat === activeCarouselOpponent.seat,
                             switcherFallbackAnchors: hiddenOppFallbackAnchors,
                             onToggleSwitcher: () => {
                               setPhasePopoverOpen(false);
@@ -2517,7 +2522,9 @@ export const App: React.FC = () => {
                             },
                           })
                         ) : (
-                          <div className="compact-empty-slot">Waiting for opponents…</div>
+                          <div className="compact-empty-slot">
+                            {eliminatedOpponents.length ? 'All opponents eliminated' : 'Waiting for opponents…'}
+                          </div>
                         )}
                       </div>
 
@@ -2528,33 +2535,16 @@ export const App: React.FC = () => {
                         ) : (
                           <div className="compact-empty-slot">Spectating table</div>
                         )}
+                      </div>
 
-                        {/* Floating Seam Stack Pill — ONLY when stack has items (0px when empty!) */}
-                        {view.stack.length > 0 && topStackItem && (
-                          <button
-                            type="button"
-                            className={`compact-seam-stack-pill ${
-                              rulesLegalTargets && rulesLegalTargets.legalStackIds.size > 0
-                                ? 'has-legal-target'
-                                : ''
-                            }`}
-                            data-arrow-anchor={
-                              !stackSheetOpen
-                                ? view.stack.map((s) => `stack:${s.id}`).join(' ')
-                                : undefined
-                            }
-                            onClick={() => {
-                              setPhasePopoverOpen(false);
-                              setOppSwitcherOpen(false);
-                              setStackSheetOpen((v) => !v);
-                            }}
-                          >
-                            <span className="compact-seam-stack-count">STACK {view.stack.length}</span>
-                            <span className="compact-seam-stack-label">{topStackItem.label}</span>
-                          </button>
+                      {/* Keep actions in the hand row, clear of the battlefield and zone chips. */}
+                      <div className="compact-hand-slot">
+                        {selfPlayer ? (
+                          renderHandArc('portrait')
+                        ) : (
+                          <div className="compact-empty-hand">Spectator mode</div>
                         )}
-
-                        {/* Floating Arena-Style Pass Button over bottom-right corner of YOUR battlefield */}
+                        {externalPlays}
                         <CompactFloatingPriority
                           view={view}
                           mySeat={mySeat}
@@ -2566,15 +2556,6 @@ export const App: React.FC = () => {
                         />
                       </div>
 
-                      {/* Row 6 (66px): Expandable Hand Peek Strip */}
-                      <div className="compact-hand-slot">
-                        {selfPlayer ? (
-                          renderHandArc('portrait')
-                        ) : (
-                          <div className="compact-empty-hand">Spectator mode</div>
-                        )}
-                      </div>
-
                       {/* Collapsible Opponent Switcher Top Sheet */}
                       {oppSwitcherOpen && opponents.length > 0 && (
                         <>
@@ -2583,6 +2564,7 @@ export const App: React.FC = () => {
                             onClick={() => setOppSwitcherOpen(false)}
                           />
                           <div className="compact-opp-sheet" role="dialog" aria-label="Opponents">
+                            <span className="compact-pin-hint">Pin a board to return to it each turn.</span>
                             {opponents.map((opp) => {
                               const isViewed = activeCarouselOpponent?.seat === opp.seat;
                               const isTurn = view.active_player === opp.seat;
@@ -2598,11 +2580,7 @@ export const App: React.FC = () => {
                               );
                               const isLegalPlayer = Boolean(rulesLegalTargets?.legalSeats.has(opp.seat));
                               const isSelectedPlayer = rulesSelectedTarget.selectedSeat === opp.seat;
-                              const legalPermCount = rulesLegalTargets
-                                ? opp.battlefield.filter((o) =>
-                                    rulesLegalTargets.legalObjectIds.has(o.id),
-                                  ).length
-                                : 0;
+                              const targetCount = boardTargetCount(opp, rulesLegalTargets);
                               const anchorTokens = [
                                 `player:${opp.seat}`,
                                 ...(!isViewed ? opp.battlefield.map((o) => `obj:${o.id}`) : []),
@@ -2639,10 +2617,10 @@ export const App: React.FC = () => {
                                       )}
                                       {isSelectedPlayer ? (
                                         <span className="carousel-target-badge is-picked">✓ TGT</span>
-                                      ) : isLegalPlayer ? (
+                                      ) : isLegalPlayer && targetCount === 1 ? (
                                         <span className="carousel-target-badge">TARGET</span>
-                                      ) : legalPermCount > 0 ? (
-                                        <span className="carousel-target-badge">{legalPermCount} ⌖</span>
+                                      ) : targetCount > 0 ? (
+                                        <span className="carousel-target-badge">{targetCount} ⌖</span>
                                       ) : null}
                                     </span>
                                   </div>
@@ -2660,15 +2638,13 @@ export const App: React.FC = () => {
                                     <button
                                       type="button"
                                       className={`compact-sheet-mini-btn ${isPinned ? 'is-pinned' : ''}`}
-                                      onClick={() =>
-                                        setPinnedOpponentSeat((prev) =>
-                                          prev === opp.seat ? null : opp.seat,
-                                        )
-                                      }
+                                      aria-label={`${isPinned ? 'Unpin' : 'Pin'} ${opp.name}`}
+                                      aria-pressed={isPinned}
+                                      onClick={() => toggleOpponentPin(opp.seat)}
                                       title={
                                         isPinned
                                           ? 'Unpin (resume auto-following active turn)'
-                                          : 'Pin opponent (disable auto-follow)'
+                                          : 'Pin this board for the start of each turn'
                                       }
                                     >
                                       📌
@@ -2690,55 +2666,6 @@ export const App: React.FC = () => {
                             })}
                           </div>
                         </>
-                      )}
-
-                      {/* Cross-Opponent Floating Target Strip (during spell targeting or arrow mode) */}
-                      {showPortraitTargetStrip && (
-                        <div className="compact-target-strip" role="group" aria-label="Target opponents">
-                          {opponents.map((opp) => {
-                            const isViewed = activeCarouselOpponent?.seat === opp.seat;
-                            const isLegalPlayer = Boolean(rulesLegalTargets?.legalSeats.has(opp.seat));
-                            const isSelectedPlayer = rulesSelectedTarget.selectedSeat === opp.seat;
-                            const legalPermCount = rulesLegalTargets
-                              ? opp.battlefield.filter((o) =>
-                                  rulesLegalTargets.legalObjectIds.has(o.id),
-                                ).length
-                              : 0;
-                            const anchorTokens = [
-                              `player:${opp.seat}`,
-                              ...(!isViewed ? opp.battlefield.map((o) => `obj:${o.id}`) : []),
-                            ].join(' ');
-                            return (
-                              <button
-                                key={opp.seat}
-                                type="button"
-                                data-arrow-anchor={anchorTokens}
-                                className={`compact-target-chip ${isViewed ? 'is-viewed' : ''} ${
-                                  isLegalPlayer ? 'is-legal' : ''
-                                } ${isSelectedPlayer ? 'is-selected' : ''}`}
-                                onClick={() => {
-                                  if (
-                                    pendingPickMode === 'arrow' ||
-                                    (pendingPickMode === 'rules-target' && isLegalPlayer)
-                                  ) {
-                                    handlePickTargetPlayer(opp.seat);
-                                    return;
-                                  }
-                                  tableStore.setCarouselOpponentSeat(opp.seat);
-                                }}
-                              >
-                                <span className="compact-target-chip-name">{opp.name}</span>
-                                {isSelectedPlayer ? (
-                                  <span className="carousel-target-badge is-picked">✓ TGT</span>
-                                ) : isLegalPlayer ? (
-                                  <span className="carousel-target-badge">TARGET</span>
-                                ) : legalPermCount > 0 ? (
-                                  <span className="carousel-target-badge">{legalPermCount} ⌖</span>
-                                ) : null}
-                              </button>
-                            );
-                          })}
-                        </div>
                       )}
 
                       {/* Floating 12-Step Phase Popover */}
@@ -2822,11 +2749,7 @@ export const App: React.FC = () => {
                             const isPinned = pinnedOpponentSeat === opp.seat;
                             const isLegalPlayer = Boolean(rulesLegalTargets?.legalSeats.has(opp.seat));
                             const isSelectedPlayer = rulesSelectedTarget.selectedSeat === opp.seat;
-                            const legalPermCount = rulesLegalTargets
-                              ? opp.battlefield.filter((o) =>
-                                  rulesLegalTargets.legalObjectIds.has(o.id),
-                                ).length
-                              : 0;
+                            const targetCount = boardTargetCount(opp, rulesLegalTargets);
                             const anchorTokens = [
                               `player:${opp.seat}`,
                               ...(!isViewed ? opp.battlefield.map((o) => `obj:${o.id}`) : []),
@@ -2854,12 +2777,10 @@ export const App: React.FC = () => {
                                   }
                                   tableStore.setCarouselOpponentSeat(opp.seat);
                                 }}
-                                onDoubleClick={() =>
-                                  setPinnedOpponentSeat((prev) =>
-                                    prev === opp.seat ? null : opp.seat,
-                                  )
-                                }
-                                title={`${opp.name} · ${opp.life} life · Double-click to pin`}
+                                onDoubleClick={() => {
+                                  if (pendingPickMode === 'none' && opponents.length > 1) toggleOpponentPin(opp.seat);
+                                }}
+                                title={`${opp.name} · ${opp.life} life${opponents.length > 1 ? ' · Double-click to pin or unpin' : ''}`}
                               >
                                 <span className="compact-rail-opp-head">
                                   <span className="compact-rail-opp-name">{shortName}</span>
@@ -2873,10 +2794,10 @@ export const App: React.FC = () => {
                                 </span>
                                 {isSelectedPlayer ? (
                                   <span className="carousel-target-badge is-picked">✓ TGT</span>
-                                ) : isLegalPlayer ? (
+                                ) : isLegalPlayer && targetCount === 1 ? (
                                   <span className="carousel-target-badge">TARGET</span>
-                                ) : legalPermCount > 0 ? (
-                                  <span className="carousel-target-badge">{legalPermCount} ⌖</span>
+                                ) : targetCount > 0 ? (
+                                  <span className="carousel-target-badge">{targetCount} ⌖</span>
                                 ) : null}
                               </button>
                             );
@@ -2901,6 +2822,7 @@ export const App: React.FC = () => {
                         className="compact-opp-slot"
                         onTouchStart={handleOppSwipeStart}
                         onTouchEnd={handleOppSwipeEnd}
+                        onTouchCancel={() => { oppSwipeStartRef.current = null; }}
                       >
                         {activeCarouselOpponent ? (
                           renderOpponent(activeCarouselOpponent, {
@@ -2908,7 +2830,9 @@ export const App: React.FC = () => {
                             compactMode: 'wide',
                           })
                         ) : (
-                          <div className="compact-empty-slot">Waiting for opponents…</div>
+                          <div className="compact-empty-slot">
+                            {eliminatedOpponents.length ? 'All opponents eliminated' : 'Waiting for opponents…'}
+                          </div>
                         )}
                       </div>
 
@@ -2928,6 +2852,7 @@ export const App: React.FC = () => {
                         ) : (
                           <div className="compact-empty-hand">Spectator mode</div>
                         )}
+                        {externalPlays}
                       </div>
 
                       {/* Right Column (128px): Vertical Turn, Phase List, Stack & Action Column */}
@@ -3111,6 +3036,42 @@ export const App: React.FC = () => {
                 </button>
               )}
             </div>
+
+            {isRulesLocked && (selfPlayer || activeCarouselOpponent) && (
+              <div className="compact-menu-section compact-inspect">
+                <div className="compact-menu-label">Inspect cards</div>
+                {[selfPlayer, activeCarouselOpponent].map((player) => player && (
+                  <button
+                    key={player.seat}
+                    type="button"
+                    onClick={() => {
+                      setCompactMenuOpen(false);
+                      handleOpenPile(player.seat, 'battlefield');
+                    }}
+                  >
+                    {player === selfPlayer ? 'My battlefield' : `${player.name}'s battlefield`} ({player.battlefield.length})
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {eliminatedOpponents.length > 0 && (
+              <div className="compact-menu-section compact-inspect">
+                <div className="compact-menu-label">Eliminated opponents</div>
+                {eliminatedOpponents.map((o) => (
+                  <button
+                    type="button"
+                    key={o.seat}
+                    onClick={() => {
+                      setCompactMenuOpen(false);
+                      tableStore.setFocusedOpponent(o.seat);
+                    }}
+                  >
+                    Inspect {o.name} · Out
+                  </button>
+                ))}
+              </div>
+            )}
 
             <div className="compact-menu-section">
               <div className="compact-menu-label">Layout</div>
@@ -3389,19 +3350,15 @@ export const App: React.FC = () => {
 
       {openPile && openPilePlayer && (
         <PileViewerModal
-          title={`${openPilePlayer.name}'s ${
-            openPile.pile === 'graveyard'
-              ? 'Graveyard'
-              : openPile.pile === 'exile'
-                ? 'Exile'
-                : 'Command Zone'
-          }`}
-          objects={openPileObjects}
+          title={`${openPilePlayer.name}'s ${PILE_NAMES[openPile.pile]}`}
+          objects={openPilePlayer[openPile.pile]}
           catalog={catalog}
           mySeat={mySeat}
           isRulesActive={isRulesLocked}
-          playableCardIds={isRulesActive ? playableCardSet : undefined}
+          playableCardIds={isRulesActive && !pendingCardChoices ? playableCardSet : undefined}
           onRulesCardClick={handleRulesCardClick}
+          legalTargetObjectIds={rulesLegalTargets?.legalObjectIds}
+          onPickTargetObject={handlePickTargetObject}
           onClose={() => setOpenPile(null)}
           onCommand={sendCommand}
         />
@@ -3442,7 +3399,7 @@ export const App: React.FC = () => {
         />
       )}
 
-      {toast && <div className="toast-bar">{toast}</div>}
+      {toast && <div className="toast-bar" role="status">{toast}</div>}
     </div>
   );
 };

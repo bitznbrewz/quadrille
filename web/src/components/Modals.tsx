@@ -350,6 +350,8 @@ interface PileViewerModalProps {
   mySeat: Seat | null;
   isRulesActive?: boolean;
   playableCardIds?: ReadonlySet<number>;
+  legalTargetObjectIds?: ReadonlySet<number>;
+  onPickTargetObject: (id: number) => void;
   onRulesCardClick?: (obj: VisibleObject, card: CardRef | null, isPlayable: boolean) => void;
   onClose: () => void;
   onCommand: (c: Command) => number | void;
@@ -362,6 +364,8 @@ export const PileViewerModal: React.FC<PileViewerModalProps> = ({
   mySeat,
   isRulesActive = false,
   playableCardIds,
+  legalTargetObjectIds,
+  onPickTargetObject,
   onRulesCardClick,
   onClose,
   onCommand,
@@ -401,22 +405,24 @@ export const PileViewerModal: React.FC<PileViewerModalProps> = ({
             <div className="pile-grid">
               {filtered.map((obj) => {
                 const card = resolveCard(obj, catalog);
+                const target = legalTargetObjectIds?.has(obj.id);
                 return (
                   <div key={obj.id} className="pile-card-item">
                     <CardTile obj={obj} card={card} catalog={catalog} size="normal" enableSpringTap={false} />
                     <div style={{ fontSize: 11, fontWeight: 600, textAlign: 'center' }}>
                       {obj.face_down && !card ? 'Face-down card' : card?.name}
                     </div>
-                    {mySeat !== null && isRulesActive && playableCardIds?.has(obj.id) && (
+                    {mySeat !== null && isRulesActive && (target || playableCardIds?.has(obj.id)) && (
                       <div className="pile-card-actions">
                         <button
                           className="primary"
                           onClick={() => {
-                            onRulesCardClick?.(obj, card, true);
+                            if (target) onPickTargetObject(obj.id);
+                            else onRulesCardClick?.(obj, card, true);
                             onClose();
                           }}
                         >
-                          Cast (CR)
+                          {target ? 'Choose target' : obj.zone[0] === 'Battlefield' ? 'Activate' : 'Cast (CR)'}
                         </button>
                       </div>
                     )}

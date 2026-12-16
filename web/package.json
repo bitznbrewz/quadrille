@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "test": "node --test src/__tests__/protocol.contract.test.ts src/__tests__/touch_gestures.test.ts",
+    "test": "node --test src/__tests__/protocol.contract.test.ts src/__tests__/touch_gestures.test.ts src/__tests__/compact_layout.test.ts",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview"
   },
