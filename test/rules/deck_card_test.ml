@@ -686,19 +686,7 @@ let%test_unit "Steam-Kin cannot receive a pending counter after flickering" =
     ; spell_target = Target_own_creature
     }
   in
-  let t =
-    Cr_engine.create
-      ~game_id:(Ids.Game_id.of_int 1)
-      ~seed:730
-      ~enable_talk:false
-      ~decks:Sample_decks.default_pod
-      ~extra_defs:(String.Map.singleton flicker.name flicker)
-      ()
-    |> Result.ok_or_failwith
-  in
-  Cr_engine.set_check_invariants t true;
-  I.set_phase t ~active:Seat_0 Precombat_main;
-  I.set_hold_priority t Seat_0 true;
+  let t = setup ~extra_defs:(String.Map.singleton flicker.name flicker) () in
   let kin = steam_kin t in
   let old = kin.timestamp in
   I.add_mana t Seat_0 (Color R) 1;

@@ -42,12 +42,13 @@ let mk_card
   }
 ;;
 
-let make_test_engine ?(seed = 42) ?(decks = Sample_decks.default_pod) () =
+let make_test_engine ?(seed = 42) ?(decks = Sample_decks.default_pod) ?extra_defs () =
   Cr_engine.create
     ~game_id:(Ids.Game_id.of_int 1)
     ~seed
     ~enable_talk:false
     ~decks
+    ?extra_defs
     ()
   |> Result.ok_or_failwith
 ;;
@@ -5253,8 +5254,8 @@ let%expect_test "CR 605.3b: Vivi Ornitier {0} activated mana ability shows up, p
 module Activation_test = struct
   module I = Cr_engine.Inspect
 
-  let setup () =
-    let t = make_test_engine ~seed:730 () in
+  let setup ?extra_defs () =
+    let t = make_test_engine ~seed:730 ?extra_defs () in
     Cr_engine.set_check_invariants t true;
     I.set_phase t ~active:Seat_0 Precombat_main;
     I.set_hold_priority t Seat_0 true;
@@ -6221,15 +6222,23 @@ end
 module Cast_payment_test = struct
   open Activation_test
 
-  let treasure t =
-    let obj = artifact t "Treasure" in
-    obj.subtypes <- [ Treasure ];
-    obj
+  let with_treasures count =
+    let spell =
+      { (Cr_card_dsl.Card_def.default ~name:"Test Treasures" ~coverage:Full) with
+        spell_effect =
+          Create_tokens { token = Cr_card_dsl.Token_spec.treasure; count; for_opponent = false }
+      }
+    in
+    let t = setup ~extra_defs:(String.Map.singleton spell.name spell) () in
+    Card_choice_test.cast t spell.name;
+    let tokens = List.filter (I.battlefield t) ~f:(fun o -> o.is_token) in
+    assert (List.length tokens = count);
+    t, tokens
   ;;
 
   let%test_unit "Role Reversal announces both targets before sacrificing its first target for mana" =
-    let t = setup () in
-    let first = treasure t in
+    let t, tokens = with_treasures 1 in
+    let first = List.hd_exn tokens in
     let other =
       I.put_on_battlefield t ~owner:Seat_1 (mk_card ~types:[ Artifact ] "Other artifact")
     in
@@ -6240,15 +6249,14 @@ module Cast_payment_test = struct
     activate t ~target:(Permanent first.id) spell "Role Reversal";
     assert (Zone.equal first.zone Battlefield && Zone.equal spell.zone Stack);
     choose t [ "Other artifact" ];
-    assert (Zone.equal first.zone Graveyard);
+    assert (Zone.equal first.zone Outside_game);
     I.resolve_all_stack t;
     assert (Zone.equal spell.zone Graveyard && Seat.equal (eval t other).controller Seat_1)
   ;;
 
   let%test_unit "Untimely Malfunction can target a Treasure spent on its own cost" =
-    let t = setup () in
-    let a = treasure t in
-    let b = treasure t in
+    let t, tokens = with_treasures 2 in
+    let a = List.hd_exn tokens and b = List.last_exn tokens in
     let spell =
       I.put_in_hand t ~owner:Seat_0
         (mk_card ~types:[ Instant ] ~generic:1 ~colored:[ R ] "Untimely Malfunction")
@@ -6256,8 +6264,8 @@ module Cast_payment_test = struct
     activate t spell "Untimely";
     choose t [ "Destroy target artifact" ];
     assert (Zone.equal a.zone Battlefield && Zone.equal b.zone Battlefield);
-    action t (Choose_option_indices [ 1 ]);
-    assert (Zone.equal a.zone Graveyard && Zone.equal b.zone Graveyard);
+    choose t [ sprintf "#%d)" (Ids.Card_instance_id.to_int a.id) ];
+    assert (Zone.equal a.zone Outside_game && Zone.equal b.zone Outside_game);
     let item = List.hd_exn (I.stack_entries t) in
     assert (Option.equal Action.Target.equal item.target (Some (Permanent a.id)));
     I.resolve_all_stack t;
