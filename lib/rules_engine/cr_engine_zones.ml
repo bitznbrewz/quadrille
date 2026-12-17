@@ -1647,14 +1647,20 @@ let deal_damage
 
 let execute_payment_plan t seat (plan : Cr_mana.Payment_plan.t) =
   let p = player t seat in
-  (* 1. Spend from pool *)
+  (* Spend from the pool. *)
   List.iter plan.pool_spent ~f:(fun sym ->
     ignore (Mana_pool.spend p.mana_pool sym 1 : bool));
-  (* 2. Tap / sacrifice sources *)
+  (* CR 605.3b. A payment plan budgets life and damage together, but
+     each mana ability has its own cost, source and resolution. *)
+  let remaining_life = ref plan.life_paid in
   List.iter plan.activations ~f:(fun act ->
     match find_obj t act.source_id with
     | None -> ()
     | Some obj ->
+      let source_name = (Cr_object.current_face obj).name in
+      if act.life_cost > 0 then (
+        remaining_life := !remaining_life - act.life_cost;
+        lose_life t seat act.life_cost ~reason:source_name ~is_payment:true ());
       if act.tap_self then obj.tapped <- true
       else (
         let def = lookup_def t (Cr_object.current_face obj) in
@@ -1667,36 +1673,31 @@ let execute_payment_plan t seat (plan : Cr_mana.Payment_plan.t) =
          List.exists (lookup_def t (Cr_object.current_face obj)).triggers ~f:(fun tr ->
            Dsl.Trigger_event.equal tr.event On_self_tapped_for_mana)
       then fire_triggers_for_event t ~event:On_self_tapped_for_mana ~only_source:obj.id ();
+      if act.self_damage > 0 then (
+        let lifelink =
+          Option.exists (Map.find (evaluate_battlefield t) obj.id) ~f:(fun ev ->
+            Evaluated_characteristics.has_keyword ev Lifelink)
+        in
+        ignore (deal_damage t ~source_id:(Some obj.id) ~source_controller:seat
+          ~source_name ~target:(Player seat) ~amount:act.self_damage
+          ~is_combat:false ~lifelink () : int));
       if act.sacrifice_self
       then ignore (move_object_to_zone t obj ~to_zone:Graveyard ~is_cost:true () : Zone.t));
-  (* 3. Delve exiles *)
+  (* Delve exiles *)
   List.iter plan.delve_exile ~f:(fun gid ->
     match find_obj t gid with
     | Some obj ->
       ignore (move_object_to_zone t obj ~to_zone:Exile ~is_cost:true () : Zone.t)
     | None -> ());
-  (* 4. Improvise & Convoke taps *)
+  (* Improvise and convoke taps *)
   List.iter (plan.improvise_tap @ plan.convoke_tap) ~f:(fun pid ->
     match find_obj t pid with
     | Some obj -> obj.tapped <- true
     | None -> ());
-  (* 5. Life paid & self-damage taken *)
-  if plan.life_paid > 0
-  then lose_life t seat plan.life_paid ~reason:"mana payment" ~is_payment:true ();
-  if plan.self_damage_taken > 0
-  then
-    ignore
-      (deal_damage
-         t
-         ~source_id:None
-         ~source_controller:seat
-         ~source_name:"pain land / Ancient Tomb"
-         ~target:(Player seat)
-         ~amount:plan.self_damage_taken
-         ~is_combat:false
-         ()
-       : int);
-  (* 6. Leftover mana goes into player's mana pool *)
+  (* Life paid in place of mana, including Phyrexian symbols. *)
+  if !remaining_life > 0 then
+    lose_life t seat !remaining_life ~reason:"mana payment" ~is_payment:true ();
+  (* Leftover mana goes into the player's mana pool. *)
   List.iter plan.leftover_to_pool ~f:(fun sym -> Mana_pool.add p.mana_pool sym 1)
 ;;
 
