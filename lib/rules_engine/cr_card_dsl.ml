@@ -3544,12 +3544,12 @@ let all_card_defs : Card_def.t list =
            ; min_choices = 1
            ; max_choices = 4
            ; modes =
-               [ ( "Exile all creatures"
+               [ "Exile all artifacts", No_target, Board_exile_by_type Artifact
+               ; ( "Exile all creatures"
                  , No_target
                  , Board_wipe_creatures { gain_life_per_destroyed = false; nonartifact_only = false; exile = true } )
-               ; "Exile all graveyards", No_target, Exile_all_gy
-               ; "Exile all artifacts", No_target, Board_exile_by_type Artifact
                ; "Exile all enchantments", No_target, Board_exile_by_type Enchantment
+               ; "Exile all graveyards", No_target, Exile_all_gy
                ]
            })
   ; base_def

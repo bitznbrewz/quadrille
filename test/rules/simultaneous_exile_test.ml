@@ -95,3 +95,28 @@ let%test_unit "CR 610.3d and 613.7m. Simultaneously exiled Grasps return both ca
         (if third then 0 else 1)
         (Commander_zones_test.resolved t "Farewell")))
 ;;
+
+let%test_unit "CR 608.2c. Farewell exiles artifacts before creatures regardless of \
+               selection order"
+  =
+  List.iter [ false; true ] ~f:(fun reverse ->
+    let t = engine ~active:Seat_1 () in
+    let toad, grasp = grasp_one t Seat_1 "Twenty-Toed Toad" in
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    let torque =
+      I.put_on_battlefield t ~owner:Seat_0 (from_catalog "Liquimetal Torque")
+    in
+    Cr_rules_test.Activation_test.activate
+      t
+      torque
+      "Make permanent"
+      ~target:(Permanent grasp.id);
+    settle t;
+    let modes = [ "creatures"; "artifacts" ] in
+    farewell t (if reverse then List.rev modes else modes);
+    settle t;
+    (* Exiling the artifact Grasp releases Toad. The next instruction sees it. *)
+    [%test_eq: Zone.t] Exile grasp.zone;
+    [%test_eq: Zone.t] Exile toad.zone;
+    assert (Option.is_none toad.exiled_by))
+;;
