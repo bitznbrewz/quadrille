@@ -134,6 +134,7 @@ type replacement_choice =
 
 type choice_origin =
   | Standalone
+  | Rule_action
   | During_resolution of resolution_context
   | Replacement of replacement_choice * resolution_context option
 
@@ -401,7 +402,9 @@ val is_high_leverage_card : Card.Oracle_card.t -> from_command_zone:bool -> bool
 
 val pending_choice_origin : t -> choice_origin
 val resume_choice : t -> choice_origin -> (int list -> unit) -> int list -> unit
-val choose : ?replacement:replacement_choice -> t -> Seat.t -> string -> min:int -> max:int -> string list -> (int list -> unit) -> unit
-val choose_one : ?replacement:replacement_choice -> t -> Seat.t -> string -> string list -> (int -> unit) -> unit
-val choose_cards : ?replacement:replacement_choice -> t -> Seat.t -> string -> min:int -> max:int -> Ids.Card_instance_id.t list -> (Ids.Card_instance_id.t list -> unit) -> unit
+(** Use [~suspend_sbas:true] for choices within a single rules action outside
+    resolution, such as simultaneous state-based actions (CR 704.3). *)
+val choose : ?replacement:replacement_choice -> ?suspend_sbas:bool -> t -> Seat.t -> string -> min:int -> max:int -> string list -> (int list -> unit) -> unit
+val choose_one : ?replacement:replacement_choice -> ?suspend_sbas:bool -> t -> Seat.t -> string -> string list -> (int -> unit) -> unit
+val choose_cards : ?replacement:replacement_choice -> ?suspend_sbas:bool -> t -> Seat.t -> string -> min:int -> max:int -> Ids.Card_instance_id.t list -> (Ids.Card_instance_id.t list -> unit) -> unit
 val after_choice : t -> (unit -> unit) -> unit

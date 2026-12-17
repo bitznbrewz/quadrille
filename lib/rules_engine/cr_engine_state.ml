@@ -133,6 +133,7 @@ type replacement_choice =
 
 type choice_origin =
   | Standalone
+  | Rule_action
   | During_resolution of resolution_context
   | Replacement of replacement_choice * resolution_context option
 
@@ -614,14 +615,14 @@ let resume_choice t origin resume indices =
   let previous = t.resolving_stack_context in
   t.resolving_stack_context <-
     (match origin with
-     | Standalone -> None
+     | Standalone | Rule_action -> None
      | During_resolution context -> Some context
      | Replacement (_, context) -> context);
   Exn.protect ~f:(fun () -> resume indices)
     ~finally:(fun () -> t.resolving_stack_context <- previous)
 ;;
 
-let choose ?replacement t seat header ~min ~max options resume =
+let choose ?replacement ?(suspend_sbas = false) t seat header ~min ~max options resume =
   let max_choices = Int.min max (List.length options) in
   let min_choices = Int.min min max_choices in
   if max_choices = 0 then resume []
@@ -632,21 +633,21 @@ let choose ?replacement t seat header ~min ~max options resume =
       match replacement, t.resolving_stack_context with
       | Some event, context -> Replacement (event, context)
       | None, Some context -> During_resolution context
-      | None, None -> Standalone
+      | None, None -> if suspend_sbas then Rule_action else Standalone
     in
     t.pending_continuation <- Some (Resume_choice { origin; resume }))
 ;;
 
-let choose_one ?replacement t seat header options f =
-  choose ?replacement t seat header ~min:1 ~max:1 options (function i :: _ -> f i | [] -> ())
+let choose_one ?replacement ?suspend_sbas t seat header options f =
+  choose ?replacement ?suspend_sbas t seat header ~min:1 ~max:1 options (function i :: _ -> f i | [] -> ())
 ;;
 
-let choose_cards ?replacement t seat header ~min ~max ids f =
+let choose_cards ?replacement ?suspend_sbas t seat header ~min ~max ids f =
   let options =
     List.map ids ~f:(fun id ->
       sprintf "%s (#%d)" (Cr_object.current_face (obj_exn t id)).name (Ids.Card_instance_id.to_int id))
   in
-  choose ?replacement t seat header ~min ~max options (fun indices -> f (List.map indices ~f:(List.nth_exn ids)))
+  choose ?replacement ?suspend_sbas t seat header ~min ~max options (fun indices -> f (List.map indices ~f:(List.nth_exn ids)))
 ;;
 
 let rec after_choice t f =

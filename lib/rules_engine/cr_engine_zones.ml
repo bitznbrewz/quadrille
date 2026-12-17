@@ -1791,7 +1791,8 @@ let destroy_group t victims =
   List.iter victims ~f:(fun ((obj : Cr_object.t), cause) ->
     ignore (emit t (Permanent_destroyed
       { card_id = obj.id; card_name = obj.oracle.name; owner = obj.owner
-      ; returned_to_command_zone = obj.is_commander || Zone.equal obj.zone Command
+      (* CR 903.9a is a later action. Its outcome is not known at destruction. *)
+      ; returned_to_command_zone = Zone.equal obj.zone Command
       ; cause }) : Ids.Event_seq.t))
 ;;
 
@@ -1872,7 +1873,37 @@ let equal_sba_snapshot (k1, a1, cz1, d1, z1) (k2, a2, cz2, d2, z2) =
 let event_in_progress t =
   match pending_choice_origin t with
   | Standalone -> false
-  | During_resolution _ | Replacement _ -> true
+  | Rule_action | During_resolution _ | Replacement _ -> true
+;;
+
+(* CR 903.9a, 704.6d, 101.4. Consume eligibility at the first check, even
+   when the owner declines. A flicker may already have moved the commander
+   away, or into the other public zone, before that check. Collect all
+   decisions in APNAP order before moving any of the commanders. *)
+let choose_commander_returns t finish =
+  match t.commanders_pending_cz_sba with
+  | [] -> finish []
+  | ids ->
+    t.commanders_pending_cz_sba <- [];
+    let pending =
+      List.dedup_and_sort ids ~compare:Ids.Card_instance_id.compare
+      |> List.filter_map ~f:(find_obj t)
+    in
+    let owners = apnap_order_in_game t ~active:t.active_seat in
+    let eligible = List.concat_map owners ~f:(fun seat ->
+      List.filter pending ~f:(fun (obj : Cr_object.t) ->
+        Seat.equal obj.owner seat && (Zone.equal obj.zone Graveyard || Zone.equal obj.zone Exile)))
+    in
+    let rec collect returns = function
+      | [] -> finish (List.rev returns)
+      | (obj : Cr_object.t) :: rest ->
+        let zone = Zone.to_string obj.zone in
+        choose_one ~suspend_sbas:true t obj.owner
+          (sprintf "Move %s from %s to the command zone?" obj.oracle.name zone)
+          [ "Command zone"; "Leave in " ^ zone ]
+          (fun i -> collect (if i = 0 then obj :: returns else returns) rest)
+    in
+    collect [] eligible
 ;;
 
 (** State-Based Actions (CR 704) looped to fixed point, including CR 903.9a commander
@@ -1926,18 +1957,10 @@ let run_sbas t =
       p.hand <- drop_tokens p.hand;
       p.library <- drop_tokens p.library;
       p.command_zone <- drop_tokens p.command_zone);
-    (* 3. CR 903.9a: Commanders put into graveyard or exile since last SBA return to
-       command zone *)
-    if not (List.is_empty t.commanders_pending_cz_sba)
-    then (
-      let pending = t.commanders_pending_cz_sba in
-      t.commanders_pending_cz_sba <- [];
-      List.iter pending ~f:(fun cid ->
-        match find_obj t cid with
-        | Some obj when Zone.equal obj.zone Graveyard || Zone.equal obj.zone Exile ->
-          ignore (move_object_to_zone t obj ~to_zone:Command () : Zone.t);
-          changed := true
-        | _ -> ()));
+    choose_commander_returns t (fun returns ->
+    List.iter returns ~f:(fun obj ->
+      ignore (move_object_to_zone t obj ~to_zone:Command () : Zone.t);
+      changed := true);
     (* 4. CR 704.5q: +1/+1 and -1/-1 counters annihilate *)
     List.iter t.battlefield ~f:(fun id ->
       let obj = obj_exn t id in
@@ -2114,7 +2137,7 @@ let run_sbas t =
         List.iter (List.tl_exn sorted) ~f:(fun dup ->
           ignore (move_object_to_zone t dup ~to_zone:Graveyard () : Zone.t);
           changed := true)));
-    if !changed then any_changed := true
+    if !changed then any_changed := true)
   done;
   ignore (check_game_over t : Event.Game_outcome.t option);
   !any_changed
@@ -2243,7 +2266,7 @@ let check_sbas_and_flush t =
     (* CR 117.4. Passes before a departure cannot be passes on a
        trigger that was just put onto the stack because of it. *)
     if triggered && List.length t.stack > old_depth then t.consecutive_passes <- 0;
-    performed || triggered)
+    performed || triggered || event_in_progress t)
 ;;
 
 let run_sbas_and_flush t = ignore (check_sbas_and_flush t : bool)

@@ -1391,6 +1391,12 @@ let%expect_test "Signature commanders: Liesa tax, Ghyrson Starn +2 pings, Golbez
      |> Result.ok_or_failwith;
      Cr_engine.Inspect.resolve_all_stack eng3
    | _ -> assert false);
+  [%test_eq: Zone.t] Graveyard liesa_cmd.zone;
+  (match Cr_engine.advance eng3 with
+   | Needs_decision { seat = Seat_1; prompt = Choose_options { options = "Command zone" :: _; _ }; _ } ->
+     Cr_engine.apply_action eng3 Seat_1 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
+     Cr_engine.Inspect.resolve_all_stack eng3
+   | _ -> assert false);
   printf
     "After Liesa dies: Liesa zone=%s | Sharpshooter untapped=%b | Seat_3 life=%d (2 Liesa tax + 2 Grasp)\n"
     (Zone.to_string liesa_cmd.zone)
@@ -4379,6 +4385,10 @@ let%expect_test "Cr_engine.invariant and Inspect.check_hidden_info_invariant hol
         | Needs_talk _ -> loop ()
         | Needs_decision { seat; tier; prompt } ->
           incr decisions_checked;
+          (match prompt with
+           | Choose_options { header; _ } when String.is_suffix header ~suffix:"to the command zone?" ->
+             printf "%s %s\n" (Seat.to_string seat) header
+           | _ -> ());
           Cr_engine.Inspect.check_hidden_info_invariant eng;
           let agent = Map.find_exn agents seat in
           let view = Cr_engine.project_for_seat eng seat in
@@ -4411,7 +4421,12 @@ let%expect_test "Cr_engine.invariant and Inspect.check_hidden_info_invariant hol
   assert (decisions_checked > 0);
   printf "decisions_checked=%d turns=%d invariants_ok=true\n" decisions_checked turns;
   [%expect
-    {| decisions_checked=94 turns=9 invariants_ok=true |}]
+    {|
+    Seat_3 Move Golbez, Crystal Collector from graveyard to the command zone?
+    Seat_2 Move Ghyrson Starn, Kelermorph from exile to the command zone?
+    Seat_2 Move Ghyrson Starn, Kelermorph from graveyard to the command zone?
+    decisions_checked=97 turns=9 invariants_ok=true
+    |}]
 ;;
 
 let%expect_test "Review Cycle 1 regressions: H1 (CR 800.4j active-seat elimination), H2 (Humble Defector self-mill clears prompt), M1 (Choose_options error preserves prompt), M2 (hidden-info invariant with 2 revealed + 1-card library)" =

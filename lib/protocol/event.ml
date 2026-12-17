@@ -311,7 +311,8 @@ let to_transcript_line ~reveal_private t =
          new_life
          reason)
   | Permanent_destroyed { card_name; owner; returned_to_command_zone; _ } ->
-    let dest = if returned_to_command_zone then " -> Command Zone" else " -> Graveyard" in
+    (* Exile replacements and later commander choices can change the destination. *)
+    let dest = if returned_to_command_zone then " -> Command Zone" else "" in
     Some
       (sprintf
          "%s %s's %s destroyed%s"

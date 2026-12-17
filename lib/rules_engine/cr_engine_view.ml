@@ -256,11 +256,11 @@ let invariant (t : t) : unit =
              assert_no_tokens p.command_zone)
          | Replacement (Damage, _), Choose_options { min_choices = 1; max_choices = 1; _ }
          | Replacement (Entry _, _), Choose_options { max_choices = 1; _ }
-         | During_resolution _, Choose_options _ ->
+         | (Rule_action | During_resolution _), Choose_options _ ->
            List.iter t.pending_triggers ~f:(fun tr ->
              assert (player t tr.controller).alive;
              assert (Option.is_some (find_obj t tr.source.source_id)))
-         | Replacement _, _ | During_resolution _, _ ->
+         | (Rule_action | Replacement _ | During_resolution _), _ ->
            failwith "Expected a suspended effect or replacement choice")))
 ;;
 
