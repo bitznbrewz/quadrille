@@ -253,3 +253,104 @@ let%test_unit "CR 405.2 and 608.2n. The first copy is above the resolving Storm 
   [%test_eq: string list] a b;
   [%test_eq: string list] [ copy; storm; shot ] a
 ;;
+
+let go t seat =
+  let rec f n =
+    if n = 0
+    then failwith "Missing priority"
+    else (
+      match decision t with
+      | s, Priority _ when Seat.equal s seat -> ()
+      | s, Priority _ ->
+        pass t s;
+        f (n - 1)
+      | _, p -> raise_s [%message "Prompt" (p : Action.Prompt_kind.t)])
+  in
+  f 4
+;;
+
+let seq e = Ids.Event_seq.to_int (e : Event.t).seq
+
+let as_seq t f =
+  List.find_map_exn (Cr_engine.events t) ~f:(fun e ->
+    Option.some_if (f e.payload) (seq e))
+;;
+
+let when_cast t who name =
+  as_seq t (function
+    | Spell_cast { seat; card_name; _ } ->
+      Seat.equal seat who && String.equal name card_name
+    | _ -> false)
+;;
+
+let cancel t seat response id =
+  go t seat;
+  cast t seat response ~target:(Stack_item id)
+;;
+
+let top t = (List.hd_exn (I.stack_entries t)).stack_id
+let bottom t = (List.last_exn (I.stack_entries t)).stack_id
+
+let fresh t seat =
+  I.add_mana t seat (Color U) 2;
+  hand t seat "Counterspell"
+;;
+
+let check t =
+  Cr_engine.invariant t;
+  I.check_hidden_info_invariant t
+;;
+
+let ward_countered_probe ~counter_seat =
+  let t, spell = prepare () in
+  ignore
+    (I.put_on_battlefield t ~owner:Seat_1 (card "Ghyrson Starn, Kelermorph")
+     : Cr_object.t);
+  let missed = fresh t counter_seat in
+  let reply = fresh t Seat_2 in
+  cast t Seat_0 spell ~target:(Player Seat_3);
+  cancel t counter_seat missed (bottom t);
+  let old = when_cast t counter_seat "Counterspell" in
+  cancel t Seat_2 reply (top t);
+  pick t "Ghyrson";
+  labels t [ "Ghyrson Starn, Kelermorph Ward {2}"; copy; shot ];
+  let before = seq (List.last_exn (Cr_engine.events t)) in
+  let tracker = Event.Deed_tracker.create () in
+  ignore
+    (Event.Deed_tracker.advance tracker (Cr_engine.events t)
+     : int * Table_talk.Public_deed.t list);
+  settle t;
+  check t;
+  let ward =
+    as_seq t (function
+      | Stack_countered { card_name; countered_by = Seat_1; _ } ->
+        String.equal card_name copy
+      | _ -> false)
+  in
+  let deeds =
+    snd (Event.extract_public_deeds_since ~after_seq:before (Cr_engine.events t))
+  in
+  let stamped =
+    List.find_map_exn deeds ~f:(function
+      | Countered_spell { seq; actor = Seat_1; victim = Seat_0; card_name }
+        when String.equal copy card_name -> Some seq
+      | _ -> None)
+  in
+  let _, live = Event.Deed_tracker.advance tracker (Cr_engine.events t) in
+  [%test_eq: Table_talk.Public_deed.t list] deeds live;
+  assert (old < before && before < ward);
+  [%test_eq: int] 36 (I.life t Seat_3);
+  [%test_eq: int] ward stamped
+;;
+
+let%test_unit "Ward deed uses own fallback when a different player's attempted counter \
+               was itself countered"
+  =
+  ward_countered_probe ~counter_seat:Seat_3
+;;
+
+let%test_unit "Ward deed must not borrow the failed counter cast sequence from the same \
+               seat"
+  =
+  ward_countered_probe ~counter_seat:Seat_1
+;;

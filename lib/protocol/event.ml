@@ -420,11 +420,17 @@ let to_transcript_line ~reveal_private t =
 module Deed_tracker = struct
   type event = t
 
+  type cast =
+    { caster : Seat.t
+    ; cast_seq : int
+    ; stack_target : Ids.Stack_item_id.t option
+    }
+
   type t =
     { mutable processed_count : int
     ; mutable max_seq : int
     ; mutable active_seats : Seat.t list
-    ; stack_casters : (Seat.t * int) Ids.Stack_item_id.Table.t
+    ; stack_casters : cast Ids.Stack_item_id.Table.t
     ; counter_casts_by_target : (Seat.t * int) list Ids.Stack_item_id.Table.t
     }
 
@@ -441,8 +447,21 @@ module Deed_tracker = struct
     | None -> fallback_seq
     | Some stack_id ->
       (match Hashtbl.find t.stack_casters stack_id with
-       | Some (_caster, cast_seq) -> cast_seq
+       | Some cast -> cast.cast_seq
        | None -> fallback_seq)
+  ;;
+
+  (* A failed counterspell cannot explain a later counter by the same
+     player. Retain its cast for damage and copy attribution, but remove
+     just that attempt from the target's remaining candidates. *)
+  let retire_attempt t stack_id =
+    match Hashtbl.find t.stack_casters stack_id with
+    | Some { stack_target = Some target; cast_seq; _ } ->
+      Hashtbl.change t.counter_casts_by_target target ~f:(fun attempts ->
+        Option.bind attempts ~f:(fun entries ->
+          let rest = List.filter entries ~f:(fun (_, seq) -> seq <> cast_seq) in
+          Option.some_if (not (List.is_empty rest)) rest))
+    | _ -> ()
   ;;
 
   let process_event t ~emit (ev : event) =
@@ -453,14 +472,16 @@ module Deed_tracker = struct
       let seats = List.map decks ~f:fst in
       if not (List.is_empty seats) then t.active_seats <- seats
     | Spell_cast { seat; stack_id; target; _ } ->
-      Hashtbl.set t.stack_casters ~key:stack_id ~data:(seat, seq);
-      (match target with
-       | Some (Action.Target.Stack_item target_id) ->
-         Hashtbl.add_multi t.counter_casts_by_target ~key:target_id ~data:(seat, seq)
-       | _ -> ())
+      let stack_target =
+        match target with Some (Action.Target.Stack_item id) -> Some id | _ -> None
+      in
+      Hashtbl.set t.stack_casters ~key:stack_id ~data:{ caster = seat; cast_seq = seq; stack_target };
+      Option.iter stack_target ~f:(fun id ->
+        Hashtbl.add_multi t.counter_casts_by_target ~key:id ~data:(seat, seq))
     | Stack_countered { stack_id; card_name; countered_by } ->
+      retire_attempt t stack_id;
       (match Hashtbl.find t.stack_casters stack_id with
-       | Some (victim, _victim_cast_seq) when not (Seat.equal countered_by victim) ->
+       | Some { caster = victim; _ } when not (Seat.equal countered_by victim) ->
          let rec pop_matching acc = function
            | [] -> None, List.rev acc
            | (caster, cast_seq) :: rest when Seat.equal caster countered_by ->
@@ -513,6 +534,7 @@ module Deed_tracker = struct
                 { seq = deed_seq; actor; victim; card_name; spell_name = source_name }))
        | Combat_or_sba -> ())
     | Stack_resolved { stack_id; controller = actor; card_name = spell_name; deeds; _ } ->
+      retire_attempt t stack_id;
       let deed_seq = deed_seq_for_stack t ~fallback_seq:seq (Some stack_id) in
       List.iter deeds ~f:(function
         | Resolution_deed.Damaged_player { victim; amount } ->
