@@ -1014,6 +1014,19 @@ let move_object_to_zone t (obj : Cr_object.t) ~to_zone ?to_top ?from_destroy ?is
   dest
 ;;
 
+(* A table observer can see who is deciding. Treat hand and library as
+   one hidden set so that prompt timing cannot distinguish their contents. *)
+let hidden_commander t seat =
+  let p = player t seat in
+  let find ids =
+    List.find_map ids ~f:(fun id ->
+      let obj = obj_exn t id in
+      Option.some_if obj.is_commander obj)
+  in
+  if not (List.is_empty p.command_zone) then None
+  else match find p.hand with Some _ as obj -> obj | None -> find p.library
+;;
+
 (* CR 101.4, 903.9. Gather the decisions before a simultaneous event. A
    later player knows earlier public choices, but not cards in hidden zones.
    Both the public-zone SBA and hand/library replacement use the owner. *)
@@ -1026,6 +1039,8 @@ let choose_command_zones t ~during_sba candidates finish =
       let question, alternative =
         if during_sba then
           sprintf "Move %s from %s to the command zone?" name dest, "Leave in " ^ dest
+        else if Zone.equal obj.zone Hand || Zone.equal obj.zone Library then
+          "If this move includes your commander, where should it go?", "Put into " ^ dest
         else
           sprintf "Move %s to the command zone instead of your %s?" name dest, "Put into " ^ dest
       in
@@ -1065,9 +1080,15 @@ let move_group t ~before moves ~f =
 (* CR 903.9b precedes the move, unlike the graveyard/exile choice. Keep
    every object in its old zone until all owners have answered. *)
 let move_cards t ?(to_top = true) moves =
-  let candidates = List.filter moves ~f:(fun ((obj : Cr_object.t), zone) ->
-    obj.is_commander && not (Zone.equal obj.zone zone)
-    && (Zone.equal zone Hand || Zone.equal zone Library))
+  let candidates =
+    List.filter_map moves ~f:(fun ((obj : Cr_object.t), (zone : Zone.t)) ->
+      match obj.zone, zone with
+      | Hand, Library | Library, Hand ->
+        Option.map (hidden_commander t obj.owner) ~f:(fun commander -> commander, zone)
+      | Hand, Hand | Library, Library -> None
+      | _, (Hand | Library) when obj.is_commander -> Some (obj, zone)
+      | _ -> None)
+    |> List.dedup_and_sort ~compare:(fun (a, _) (b, _) -> Ids.Card_instance_id.compare a.id b.id)
   in
   choose_command_zones t ~during_sba:false candidates (fun returns ->
     let before =
@@ -1332,48 +1353,76 @@ let create_token t ~controller (spec : Dsl.Token_spec.t) =
 (* Damage, Draw & Payment Execution *)
 (* ========================================================================= *)
 
-let rec draw_one t seat =
+let draw_one t seat =
   let p = player t seat in
-  if p.alive
-  then (
+  if p.alive then
     match p.library with
     | [] -> p.drew_from_empty_library <- true
     | top_id :: rest ->
-      p.library <- rest;
       let obj = obj_exn t top_id in
-      obj.zone <- Hand;
-      obj.visibility <- Only [ seat ];
-      obj.timestamp <- next_ts t;
-      p.hand <- top_id :: p.hand;
-      p.cards_drawn_this_turn <- p.cards_drawn_this_turn + 1;
-      ignore
-        (emit t (Card_drawn { seat; card_name_private = obj.oracle.name })
-         : Ids.Event_seq.t);
-      (* Fire draw triggers *)
-      mirror_ring t seat (Draw 1) 1;
-      fire_triggers_for_event
-        t
-        ~event:On_you_draw
-        ~controller_filter:(fun c -> Seat.equal c seat)
-        ();
-      fire_triggers_for_event
-        t
-        ~event:On_opp_draws
-        ~controller_filter:(fun c -> not (Seat.equal c seat))
-        ~affected_seat:(Some seat)
-        ~event_subject:(Some (Action.Target.Player seat))
-        ();
-      if p.cards_drawn_this_turn = 2
-      then (
+      let draw () =
+        p.library <- rest;
+        obj.zone <- Hand;
+        obj.visibility <- Only [ seat ];
+        obj.timestamp <- next_ts t;
+        p.hand <- top_id :: p.hand;
+        p.cards_drawn_this_turn <- p.cards_drawn_this_turn + 1;
+        ignore
+          (emit t (Card_drawn { seat; card_name_private = obj.oracle.name })
+           : Ids.Event_seq.t);
+        (* Fire draw triggers *)
+        mirror_ring t seat (Draw 1) 1;
         fire_triggers_for_event
           t
-          ~event:On_opp_draws_second_card
-          ~controller_filter:(fun c -> not (Seat.equal c seat))
+          ~event:On_you_draw
+          ~controller_filter:(fun c -> Seat.equal c seat)
           ();
-        if Seat.equal seat t.active_seat
-        then fire_triggers_for_event t ~event:On_any_player_draws_second_card ()))
+        fire_triggers_for_event
+          t
+          ~event:On_opp_draws
+          ~controller_filter:(fun c -> not (Seat.equal c seat))
+          ~affected_seat:(Some seat)
+          ~event_subject:(Some (Action.Target.Player seat))
+          ();
+        if p.cards_drawn_this_turn = 2
+        then (
+          fire_triggers_for_event
+            t
+            ~event:On_opp_draws_second_card
+            ~controller_filter:(fun c -> not (Seat.equal c seat))
+            ();
+          if Seat.equal seat t.active_seat
+          then fire_triggers_for_event t ~event:On_any_player_draws_second_card ())
+      in
+      (* CR 121.1, 614.6, 903.9b. Even the presence of a private decision is
+         observable. A normal draw must not give away the commander's position
+         by making the next conditional choice disappear. *)
+      if Option.is_some (hidden_commander t seat)
+      then
+        choose_one ~suspend_sbas:true t seat
+          "If this card is your commander, where should it go?"
+          [ "Draw normally"; "Command zone" ]
+          (fun i ->
+            if i = 1 && obj.is_commander then (
+              ignore (move_object_to_zone t obj ~to_zone:Command () : Zone.t);
+              Option.iter t.resolving_stack_context ~f:(fun context ->
+                context.final_summary <- Some
+                  (sprintf "%s put %s in the command zone instead of drawing it"
+                     (Seat.to_string seat) obj.oracle.name)))
+            else draw ())
+      else draw ()
+;;
 
-and deal_damage
+(* CR 121.2, 121.6b. Complete each individual draw and any replacement
+   before looking at the next card. *)
+let rec draw_cards t seat count =
+  if count > 0 && (player t seat).alive then (
+    let empty = List.is_empty (player t seat).library in
+    draw_one t seat;
+    if count > 1 && not empty then after_choice t (fun () -> draw_cards t seat (count - 1)))
+;;
+
+let deal_damage
   t
   ~(source_id : Ids.Card_instance_id.t option)
   ~(source_controller : Seat.t)
@@ -1420,8 +1469,9 @@ and deal_damage
                      ~duration:Permanent_indefinite [ oid, new_ctrl ]))
            | None -> ())
         | Sokrates_draw { attacker_controller; defender; amount = draw_n } ->
-          Fn.apply_n_times ~n:draw_n (fun () -> draw_one t attacker_controller) ();
-          Fn.apply_n_times ~n:draw_n (fun () -> draw_one t defender) ()
+          after_choice t (fun () ->
+            draw_cards t attacker_controller draw_n;
+            after_choice t (fun () -> draw_cards t defender draw_n))
         | _ -> ());
       0
     | Proceed { event = Deal_damage { amount = final_amt; _ }; _ } when final_amt > 0 ->

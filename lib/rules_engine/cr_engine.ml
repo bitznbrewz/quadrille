@@ -178,16 +178,18 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                  draw or to satisfy “each player's draw step”. *)
               if (player t t.active_seat).alive then (
                 if not skip_first_turn_draw then draw_one t t.active_seat;
-                fire_triggers_for_event
-                  t
-                  ~event:On_each_draw_step
-                  ~event_subject:(Some (Action.Target.Player t.active_seat))
-                  ());
+                after_choice t (fun () ->
+                  fire_triggers_for_event
+                    t
+                    ~event:On_each_draw_step
+                    ~event_subject:(Some (Action.Target.Player t.active_seat))
+                    ()));
               run_sbas_and_flush t;
               (match check_game_over t with
                | Some o -> Finished o
                | None ->
-                 if List.is_empty t.stack
+                 if Option.is_some t.pending_prompt then advance_inner t
+                 else if List.is_empty t.stack
                     && not (Array.exists t.players ~f:(fun p -> p.alive && p.hold_priority))
                  then (
                    advance_phase t;

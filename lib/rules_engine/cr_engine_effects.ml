@@ -72,14 +72,15 @@ let loot_discard t ~treasure seat =
 
 let pendant_land t seat =
   draw_one t seat;
-  let lands = List.filter_map (player t seat).hand ~f:(fun id ->
-    let obj = obj_exn t id in
-    Option.some_if (Card.Oracle_card.is_land obj.oracle) obj) in
-  if not (List.is_empty lands) then (
-    let options = List.map lands ~f:(fun obj -> obj.oracle.name) @ [ "Decline" ] in
-    choose_one t seat "Pendant of Prosperity — put a land onto the battlefield?" options (fun i ->
-      Option.iter (List.nth lands i) ~f:(fun obj ->
-        enter_battlefield_object t obj ~controller:seat ~aura_target:None ())))
+  after_choice t (fun () ->
+    let lands = List.filter_map (player t seat).hand ~f:(fun id ->
+      let obj = obj_exn t id in
+      Option.some_if (Card.Oracle_card.is_land obj.oracle) obj) in
+    if not (List.is_empty lands) then (
+      let options = List.map lands ~f:(fun obj -> obj.oracle.name) @ [ "Decline" ] in
+      choose_one t seat "Pendant of Prosperity — put a land onto the battlefield?" options (fun i ->
+        Option.iter (List.nth lands i) ~f:(fun obj ->
+          enter_battlefield_object t obj ~controller:seat ~aura_target:None ()))))
 ;;
 
 (* An uncounterable spell is still a legal target. Check protection at
@@ -170,7 +171,7 @@ let rec resolve_effect
     let n = List.length ids in
     if n <= 1 then f ids else choose_cards t controller header ~min:n ~max:n ids f
   in
-  let draw n = Fn.apply_n_times ~n (fun () -> draw_one t controller) () in
+  let draw = draw_cards t controller in
   let discard n ids =
     choose_cards t controller "Choose cards to discard" ~min:n ~max:n ids
       (List.iter ~f:(move Graveyard))
@@ -239,8 +240,8 @@ let rec resolve_effect
     source_name
   | Yes_man_reward ->
     draw 2;
-    let obj = obj_exn t source_id in
-    if source_present () then Cr_object.add_counters obj Quest 1;
+    after_choice t (fun () ->
+      if source_present () then Cr_object.add_counters (obj_exn t source_id) Quest 1);
     source_name
   | Yes_man_soldiers ->
     let owner = (obj_exn t source_id).owner in
@@ -286,15 +287,14 @@ let rec resolve_effect
     source_name
   | Draw n ->
     let count = if n < 0 then trigger_amount else n in
-    Fn.apply_n_times ~n:(Int.max 0 count) (fun () -> draw_one t controller) ();
+    draw count;
     sprintf "Drew %d card(s)" (Int.max 0 count)
   | Additional_land_drops_this_turn n ->
     let count = Int.max 0 n in
     p.extra_land_drops_this_turn <- p.extra_land_drops_this_turn + count;
     sprintf "Granted %d additional land play%s this turn" count (if count = 1 then "" else "s")
   | Each_player_draws n ->
-    List.iter (apnap_order_in_game t ~active:t.active_seat) ~f:(fun s ->
-      if (player t s).alive then Fn.apply_n_times ~n (fun () -> draw_one t s) ());
+    for_players t (apnap_order_in_game t ~active:t.active_seat) ~f:(fun s -> draw_cards t s n);
     sprintf "Each player drew %d card(s)" n
   | Target_player_draws n ->
     let dst =
@@ -302,18 +302,17 @@ let rec resolve_effect
       | Some (Player s) -> s
       | _ -> controller
     in
-    Fn.apply_n_times ~n (fun () -> draw_one t dst) ();
+    draw_cards t dst n;
     sprintf "%s drew %d card(s)" (Seat.to_string dst) n
   | Gain_life_x ->
     gain_life t controller x_value ~reason:source_name;
     sprintf "Gained %d life" x_value
   | Draw_x ->
-    Fn.apply_n_times ~n:(Int.max 0 x_value) (fun () -> draw_one t controller) ();
+    draw x_value;
     sprintf "Drew %d card(s)" (Int.max 0 x_value)
   | Each_player_draws_x ->
     let n = Int.max 0 x_value in
-    List.iter (apnap_order_in_game t ~active:t.active_seat) ~f:(fun s ->
-      if (player t s).alive then Fn.apply_n_times ~n (fun () -> draw_one t s) ());
+    for_players t (apnap_order_in_game t ~active:t.active_seat) ~f:(fun s -> draw_cards t s n);
     sprintf "Each player drew %d card(s)" n
   | Gain_life n ->
     let amt =
@@ -766,26 +765,27 @@ let rec resolve_effect
     sprintf "Discarded %d card(s)" (List.length to_disc)
   | Each_player_loots ->
     let seats = apnap_order_in_game t ~active:t.active_seat in
-    List.iter seats ~f:(draw_one t);
-    for_players t seats ~f:(loot_discard t ~treasure:false);
+    for_players t seats ~f:(draw_one t);
+    after_choice t (fun () -> for_players t seats ~f:(loot_discard t ~treasure:false));
     "Each player draws and discards"
   | Choose_loot { treasure } ->
     draw_one t controller;
-    loot_discard t ~treasure controller;
+    after_choice t (fun () -> loot_discard t ~treasure controller);
     "Draw and discard"
   | Loot { draw = count; discard = n } ->
     draw count;
-    discard n p.hand;
+    after_choice t (fun () -> discard n p.hand);
     source_name
   | Thirst_for_knowledge ->
     draw 3;
-    let artifacts = List.filter p.hand ~f:(fun id ->
-      let o = (obj_exn t id).oracle in
-      List.mem o.types Artifact ~equal:Card.Card_type.equal && not (Dsl.lookup o).is_planeswalker)
-    in
-    if List.is_empty artifacts then discard 2 p.hand
-    else choose_one t controller source_name [ "Discard an artifact"; "Discard two cards" ]
-      (fun i -> if i = 0 then discard 1 artifacts else discard 2 p.hand);
+    after_choice t (fun () ->
+      let artifacts = List.filter p.hand ~f:(fun id ->
+        let o = (obj_exn t id).oracle in
+        List.mem o.types Artifact ~equal:Card.Card_type.equal && not (Dsl.lookup o).is_planeswalker)
+      in
+      if List.is_empty artifacts then discard 2 p.hand
+      else choose_one t controller source_name [ "Discard an artifact"; "Discard two cards" ]
+        (fun i -> if i = 0 then discard 1 artifacts else discard 2 p.hand));
     source_name
   | Untap_lands n ->
     let ids = List.filter t.battlefield ~f:(fun id ->
@@ -1182,7 +1182,7 @@ let rec resolve_effect
     (match kind, target, selected with
      | `Defector, Some (Player recipient), _ ->
        draw 2;
-       if source_present () then transfer_to source_id recipient
+       after_choice t (fun () -> if source_present () then transfer_to source_id recipient)
      | `Yes_man, Some (Player recipient), _ ->
        if source_present () then transfer_to source_id recipient
      | (`Trader | `Zedruu | `Stiltzkin), Some (Permanent id), [ Player recipient ] ->
@@ -1344,8 +1344,9 @@ let rec resolve_effect
     source_name
   | Brainstorm ->
     draw 3;
-    choose_cards t controller "Return two cards, top first" ~min:2 ~max:2 p.hand
-      (fun ids -> moves Library (List.rev ids));
+    after_choice t (fun () ->
+      choose_cards t controller "Return two cards, top first" ~min:2 ~max:2 p.hand
+        (fun ids -> moves Library (List.rev ids)));
     source_name
   | Ponder ->
     let top, rest = split_n p.library 3 in
@@ -1363,8 +1364,8 @@ let rec resolve_effect
     source_name
   | Sea_gate_restoration ->
     let n = List.length p.hand + 1 in
-    Fn.apply_n_times ~n (fun () -> draw_one t controller) ();
-    p.no_max_hand_size_forever <- true;
+    draw n;
+    after_choice t (fun () -> p.no_max_hand_size_forever <- true);
     sprintf "Sea Gate Restoration: drew %d cards" n
   | Approach_of_the_second_sun ->
     let cast_from_hand =
@@ -1405,12 +1406,13 @@ let rec resolve_effect
     source_name
   | Dawns_truce ->
     Option.iter gift ~f:(draw_one t);
-    p.hexproof_this_turn <- true;
-    let grant kw = add_eot_effect t ~source_id:(Some source_id) ~source_controller:controller
-      ~filter:(All_permanents_controlled_by controller) ~modification:(Add_keyword kw)
-    in
-    grant Hexproof;
-    if Option.is_some gift then grant Indestructible;
+    after_choice t (fun () ->
+      p.hexproof_this_turn <- true;
+      let grant kw = add_eot_effect t ~source_id:(Some source_id) ~source_controller:controller
+        ~filter:(All_permanents_controlled_by controller) ~modification:(Add_keyword kw)
+      in
+      grant Hexproof;
+      if Option.is_some gift then grant Indestructible);
     source_name
   | Toxic_deluge ->
     let x = Int.max 0 x_value in
@@ -1429,19 +1431,20 @@ let rec resolve_effect
   | Fevered_visions_end_step ->
     let active = t.active_seat in
     draw_one t active;
-    if not (Seat.equal controller active) && List.length (player t active).hand >= 4
-    then
-      ignore
-        (deal_damage
-           t
-           ~source_id:(Some source_id)
-           ~source_controller:controller
-           ~source_name
-           ~target:(Player active)
-           ~amount:2
-           ~is_combat:false
-           ()
-         : int);
+    after_choice t (fun () ->
+      if not (Seat.equal controller active) && List.length (player t active).hand >= 4
+      then
+        ignore
+          (deal_damage
+             t
+             ~source_id:(Some source_id)
+             ~source_controller:controller
+             ~source_name
+             ~target:(Player active)
+             ~amount:2
+             ~is_combat:false
+             ()
+           : int));
     source_name
   | Debt_to_the_deathless ->
     let drain = Int.max 0 x_value * 2 in
@@ -1537,8 +1540,8 @@ let rec resolve_effect
   | Minds_aglow ->
     let rec join total = function
       | [] ->
-        List.iter (all_seats t) ~f:(fun s ->
-          if (player t s).alive then Fn.apply_n_times ~n:total (fun () -> draw_one t s) ())
+        for_players t (apnap_order_in_game t ~active:t.active_seat)
+          ~f:(fun s -> draw_cards t s total)
       | seat :: rest ->
         let sp = player t seat in
         let sources = untapped_mana_sources t seat in
@@ -1556,19 +1559,20 @@ let rec resolve_effect
     source_name
   | Starfall_invocation ->
     Option.iter gift ~f:(draw_one t);
-    let victims = List.filter t.battlefield ~f:(fun id ->
-      Option.exists (Map.find eval id) ~f:Evaluated_characteristics.is_creature) in
-    List.iter victims ~f:(fun id ->
-      ignore (destroy_permanent t (obj_exn t id) ~bypass_indestructible:false () : bool));
-    if Option.is_some gift then (
-      let ids = List.filter victims ~f:(fun id ->
-        let obj = obj_exn t id in
-        not obj.is_token && Card.Oracle_card.is_creature obj.oracle
-        && List.mem p.graveyard id ~equal:Ids.Card_instance_id.equal) in
-      choose_cards t controller "Return a creature destroyed this way" ~min:1 ~max:1 ids
-        (List.iter ~f:(fun id ->
+    after_choice t (fun () ->
+      let victims = List.filter t.battlefield ~f:(fun id ->
+        Option.exists (Map.find eval id) ~f:Evaluated_characteristics.is_creature) in
+      List.iter victims ~f:(fun id ->
+        ignore (destroy_permanent t (obj_exn t id) ~bypass_indestructible:false () : bool));
+      if Option.is_some gift then (
+        let ids = List.filter victims ~f:(fun id ->
           let obj = obj_exn t id in
-          enter_battlefield_object t obj ~controller ~aura_target:None ())));
+          not obj.is_token && Card.Oracle_card.is_creature obj.oracle
+          && List.mem p.graveyard id ~equal:Ids.Card_instance_id.equal) in
+        choose_cards t controller "Return a creature destroyed this way" ~min:1 ~max:1 ids
+          (List.iter ~f:(fun id ->
+            let obj = obj_exn t id in
+            enter_battlefield_object t obj ~controller ~aura_target:None ()))));
     source_name
   | Gray_merchant_drain ->
     let devotion =
@@ -1681,11 +1685,13 @@ let rec resolve_effect
       [ "Sell Contraband — Treasure"; "Buy Information — draw"; "Hire a Mercenary — 3/2 Shapeshifter" ]
       (fun indices ->
         List.iter (List.sort indices ~compare:Int.compare) ~f:(fun i ->
-          (match i with
-           | 0 -> ignore (create_token t ~controller Dsl.Token_spec.treasure : Cr_object.t)
-           | 1 -> draw 1
-           | _ -> ignore (create_token t ~controller Dsl.Token_spec.shapeshifter_3_2 : Cr_object.t));
-          lose_life t controller (i + 1) ~reason:source_name ()));
+          after_choice t (fun () ->
+            (match i with
+             | 0 -> ignore (create_token t ~controller Dsl.Token_spec.treasure : Cr_object.t)
+             | 1 -> draw 1
+             | _ -> ignore (create_token t ~controller Dsl.Token_spec.shapeshifter_3_2 : Cr_object.t));
+            after_choice t (fun () ->
+              lose_life t controller (i + 1) ~reason:source_name ()))));
     source_name
   | Descent_into_avernus_upkeep ->
     (match find_obj t source_id with
@@ -1721,7 +1727,7 @@ let rec resolve_effect
     if x > 0
     then (
       gain_life t controller x ~reason:"Zedruu the Greathearted";
-      Fn.apply_n_times ~n:x (fun () -> draw_one t controller) ());
+      draw x);
     sprintf "Zedruu upkeep: X=%d (gained %d life, drew %d)" x x x
   | Wound_reflection_end_step ->
     List.iter (opponents_in_game t controller) ~f:(fun opp ->
@@ -1844,7 +1850,7 @@ let rec resolve_effect
     "Looked at the top three cards"
   | Top_draw_and_tuck ->
     draw_one t controller;
-    if source_present () then move Library source_id;
+    after_choice t (fun () -> if source_present () then move Library source_id);
     "Drew a card and put Sensei's Divining Top on top of library"
   | Mystic_forge_exile_top ->
     (match p.library with
@@ -1865,8 +1871,9 @@ let rec resolve_effect
   | Reckoner_bankbuster_draw ->
     draw_one t controller;
     if source_counters Charge = 0 then (
-      ignore (create_token t ~controller Dsl.Token_spec.treasure : Cr_object.t);
-      ignore (create_token t ~controller Dsl.Token_spec.pilot_1_1 : Cr_object.t);
+      after_choice t (fun () ->
+        ignore (create_token t ~controller Dsl.Token_spec.treasure : Cr_object.t);
+        ignore (create_token t ~controller Dsl.Token_spec.pilot_1_1 : Cr_object.t));
       "Bankbuster drew a card + created Treasure & Pilot")
     else "Bankbuster drew a card"
   | Tezzeret_plus_two ->
@@ -1897,17 +1904,32 @@ let rec resolve_effect
     for_players t [ controller; (obj_exn t source_id).owner ] ~f:(pendant_land t);
     "Pendant of Prosperity activated"
   | Kwain_activate ->
+    (* The choices precede the draws (CR 101.4). Only players who actually
+       drew this way gain life, and the gains follow all draws. *)
+    let selected = ref [] in
+    let announced = ref [] in
     for_players t (apnap_order_in_game t ~active:t.active_seat) ~f:(fun seat ->
-      choose_one t seat "Kwain — draw a card and gain 1 life?" [ "Draw"; "Decline" ] (fun i ->
-        if i = 0 then (
-          draw_one t seat;
+      let header = String.concat ~sep:"\n"
+          (List.rev ("Kwain — draw a card and gain 1 life?" :: !announced)) in
+      choose_one t seat header [ "Draw"; "Decline" ] (fun i ->
+        announced := sprintf "%s %s" (Seat.to_string seat)
+          (if i = 0 then "chose to draw." else "declined.") :: !announced;
+        if i = 0 then selected := seat :: !selected));
+    after_choice t (fun () ->
+      let recipients = ref [] in
+      for_players t (List.rev !selected) ~f:(fun seat ->
+        let before = (player t seat).cards_drawn_this_turn in
+        draw_one t seat;
+        after_choice t (fun () ->
+          if (player t seat).cards_drawn_this_turn > before then recipients := seat :: !recipients));
+      after_choice t (fun () ->
+        List.iter (List.rev !recipients) ~f:(fun seat ->
           gain_life t seat 1 ~reason:"Kwain, Itinerant Meddler")));
     "Each player may draw and gain 1 life"
   | Loran_activate ->
-    draw_one t controller;
-    (match target with
-     | Some (Player opp) -> draw_one t opp
-     | _ -> ());
+    let draws = match target with Some (Player opp) -> [ controller; opp ] | _ -> [ controller ] in
+    for_players t (apnap_order_in_game t ~active:t.active_seat) ~f:(fun seat ->
+      if List.mem draws seat ~equal:Seat.equal then draw_one t seat);
     "Loran: you and opponent each drew a card"
   | Sokrates_activate ->
     (match target with
@@ -2009,11 +2031,12 @@ let rec resolve_effect
      | _ -> ());
     source_name
   | Brotherhood ->
-    let count = List.sum (module Int) (opponents_in_game t controller) ~f:(fun s ->
-      let before = (player t s).cards_drawn_this_turn in
-      draw_one t s;
-      (player t s).cards_drawn_this_turn - before) in
-    draw count;
+    let opponents = List.filter (apnap_order_in_game t ~active:t.active_seat)
+        ~f:(fun seat -> not (Seat.equal seat controller)) in
+    let total () = List.sum (module Int) opponents ~f:(fun s -> (player t s).cards_drawn_this_turn) in
+    let before = total () in
+    for_players t opponents ~f:(draw_one t);
+    after_choice t (fun () -> draw (total () - before));
     source_name
   | Radiation n ->
     (match affected_seat with
@@ -2180,7 +2203,7 @@ let rec resolve_effect
   | Wheel { each_player; draw } ->
     let seats_to_wheel =
       if each_player
-      then List.filter (all_seats t) ~f:(fun s -> (player t s).alive)
+      then apnap_order_in_game t ~active:t.active_seat
       else if (player t controller).alive
       then [ controller ]
       else []
@@ -2190,8 +2213,7 @@ let rec resolve_effect
       List.iter hand_snapshot ~f:(fun id ->
         ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Graveyard () : Zone.t)));
     let draw_n = Int.max 0 draw in
-    List.iter seats_to_wheel ~f:(fun s ->
-      Fn.apply_n_times ~n:draw_n (fun () -> draw_one t s) ());
+    for_players t seats_to_wheel ~f:(fun s -> draw_cards t s draw_n);
     sprintf
       "Wheeled %d player(s) (discard hand, draw %d)"
       (List.length seats_to_wheel)

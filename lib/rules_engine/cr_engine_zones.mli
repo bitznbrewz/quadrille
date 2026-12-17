@@ -120,7 +120,10 @@ val lose_life
   -> unit
   -> unit
 
+(** A draw may suspend for a commander replacement. Use [after_choice] for
+    any subsequent instructions. *)
 val draw_one : t -> Seat.t -> unit
+val draw_cards : t -> Seat.t -> int -> unit
 
 val deal_damage
   :  t
