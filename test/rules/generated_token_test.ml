@@ -400,6 +400,8 @@ let%test_unit "CR 111.4. Copies keep the source name" =
   [%test_eq: string * Seat.t]
     ("Wedding Ring", Seat_1)
     ((single t).oracle.name, (single t).owner);
+  [%test_eq: int] 4 (eval t (single t)).mana_value;
+  [%test_eq: Card.Oracle_card.t] ring.oracle (single t).oracle;
   let t = engine () in
   let mage = I.put_in_hand t ~owner:Seat_0 (card "Coruscation Mage") in
   I.add_mana t Seat_0 (Color R) 4;

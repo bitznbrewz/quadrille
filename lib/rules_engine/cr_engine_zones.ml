@@ -1384,23 +1384,10 @@ let phase_in_at_untap t seat =
     ignore (update_control t ~before : Ids.Card_instance_id.Set.t))
 ;;
 
-let create_token t ~controller (spec : Dsl.Token_spec.t) =
+let token_from_oracle t ~controller ~tapped ~subtypes ~intrinsic_keywords
+    (oracle : Card.Oracle_card.t) =
   let id = t.next_card_id in
   t.next_card_id <- Ids.Card_instance_id.succ id;
-  let oracle : Card.Oracle_card.t =
-    { name = spec.name
-    ; mana_cost = Card.Mana_cost.zero
-    ; types = spec.types
-    ; is_legendary = false
-    ; color_identity = spec.colors
-    ; oracle_text =
-        (if String.is_suffix spec.name ~suffix:" Token" then spec.name else spec.name ^ " token")
-    ; power = spec.power
-    ; toughness = spec.toughness
-    ; keywords = List.filter_map spec.keywords ~f:Cr_keyword.to_protocol_keyword
-    ; effect_spec = Vanilla_creature
-    }
-  in
   let obj : Cr_object.t =
     { id
     ; oracle
@@ -1412,11 +1399,9 @@ let create_token t ~controller (spec : Dsl.Token_spec.t) =
     ; refreshed_timestamp = None
     ; is_commander = false
     ; is_token = true
-    ; intrinsic_keywords =
-        List.filter spec.keywords ~f:(fun kw ->
-          Option.is_none (Cr_keyword.to_protocol_keyword kw))
+    ; intrinsic_keywords
     ; visibility = Public
-    ; tapped = spec.tapped
+    ; tapped
     ; summoning_sick = true
     ; phased_out = false
     ; face_down = false
@@ -1434,7 +1419,7 @@ let create_token t ~controller (spec : Dsl.Token_spec.t) =
     ; mana_spent_colors = []
     ; mana_spent_total = 0
     ; chosen_label = None
-    ; subtypes = spec.subtypes
+    ; subtypes
     ; copy_of = None
     ; triggered_this_turn = 0
     ; activated_this_turn = 0
@@ -1454,8 +1439,8 @@ let create_token t ~controller (spec : Dsl.Token_spec.t) =
     Cr_replacement.Event_kind.Enters_battlefield
       { obj_id = id
       ; controller
-      ; types = spec.types
-      ; tapped = spec.tapped
+      ; types = oracle.types
+      ; tapped
       ; extra_counters = []
       }
   in
@@ -1470,22 +1455,22 @@ let create_token t ~controller (spec : Dsl.Token_spec.t) =
   apply_entry_control t obj;
   equipment_entered t obj;
   (* Fire ETB triggers for entering tokens *)
-  if List.mem spec.types Creature ~equal:Card.Card_type.equal then creature_entered t obj;
-  if List.mem spec.types Artifact ~equal:Card.Card_type.equal
+  if List.mem oracle.types Creature ~equal:Card.Card_type.equal then creature_entered t obj;
+  if List.mem oracle.types Artifact ~equal:Card.Card_type.equal
   then (
     fire_triggers_for_event
       t
       ~event:On_etb_own_artifact
       ~controller_filter:(fun c -> Seat.equal c obj.controller)
       ();
-    if not (List.mem spec.types Creature ~equal:Card.Card_type.equal)
+    if not (List.mem oracle.types Creature ~equal:Card.Card_type.equal)
     then
       fire_triggers_for_event
         t
         ~event:On_etb_own_creature_or_artifact
         ~controller_filter:(fun c -> Seat.equal c obj.controller)
         ());
-  if List.mem spec.types Land ~equal:Card.Card_type.equal
+  if List.mem oracle.types Land ~equal:Card.Card_type.equal
   then (
     fire_triggers_for_event
       t
@@ -1499,6 +1484,36 @@ let create_token t ~controller (spec : Dsl.Token_spec.t) =
       ~affected_seat:(Some obj.controller)
       ());
   obj
+;;
+
+let create_token t ~controller (spec : Dsl.Token_spec.t) =
+  let oracle : Card.Oracle_card.t =
+    { name = spec.name
+    ; mana_cost = Card.Mana_cost.zero
+    ; types = spec.types
+    ; is_legendary = false
+    ; color_identity = spec.colors
+    ; oracle_text =
+        (if String.is_suffix spec.name ~suffix:" Token" then spec.name else spec.name ^ " token")
+    ; power = spec.power
+    ; toughness = spec.toughness
+    ; keywords = List.filter_map spec.keywords ~f:Cr_keyword.to_protocol_keyword
+    ; effect_spec = Vanilla_creature
+    }
+  in
+  let intrinsic_keywords =
+    List.filter spec.keywords ~f:(fun kw -> Option.is_none (Cr_keyword.to_protocol_keyword kw))
+  in
+  token_from_oracle t ~controller ~tapped:spec.tapped ~subtypes:spec.subtypes
+    ~intrinsic_keywords oracle
+;;
+
+(* CR 707.2, 707.9b. Copy the card's printed characteristics, including
+   mana cost. An offspring's 1/1 exception is itself copiable. Neither
+   of these copies was cast or paid an offspring cost. *)
+let create_token_copy t ~controller (oracle : Card.Oracle_card.t) =
+  let subtypes = (lookup_def t oracle).subtypes in
+  token_from_oracle t ~controller ~tapped:false ~subtypes ~intrinsic_keywords:[] oracle
 ;;
 
 (* ========================================================================= *)

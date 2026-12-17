@@ -93,3 +93,47 @@ let%test_unit "CR 118.8a, 702.175a. Citadel permits a separate offspring payment
 let%test_unit "CR 118.8a, 702.175a. Urza never waives the offspring payment" =
   exercise ~citadel_cast:false
 ;;
+
+let%test_unit "CR 603.6a. Dress Down suppresses the offspring trigger on entry" =
+  let t = engine () in
+  board t "Dress Down";
+  let obj = hand t mage in
+  I.add_mana t Seat_0 (Color R) 4;
+  A.activate t obj "Offspring";
+  ignore
+    (until t (fun () -> Zone.equal obj.zone Battlefield) : Seat.t * Action.Prompt_kind.t);
+  [%test_eq: string list] [] (I.stack_labels t);
+  [%test_eq: int] 4 obj.mana_spent_total;
+  assert (List.is_empty (Generated_token_test.tokens t))
+;;
+
+let%test_unit "CR 707.2, 707.9b. The token copies the mana cost even after the Mage \
+               leaves"
+  =
+  List.iter [ false; true ] ~f:(fun bounce ->
+    let t = engine () in
+    let obj = hand t mage in
+    let answer = I.put_in_hand t ~owner:Seat_1 (from_catalog "Boomerang") in
+    I.add_mana t Seat_1 (Color U) 2;
+    I.add_mana t Seat_0 (Color R) 4;
+    A.activate t obj "Offspring";
+    ignore
+      (until t (fun () -> Zone.equal obj.zone Battlefield)
+       : Seat.t * Action.Prompt_kind.t);
+    [%test_eq: string list] [ "Offspring" ] (I.stack_labels t);
+    if bounce
+    then (
+      pass t Seat_0;
+      cast t Seat_1 answer ~target:(Permanent obj.id));
+    settle t;
+    [%test_eq: Zone.t] (if bounce then Hand else Battlefield) obj.zone;
+    let token = Generated_token_test.single t in
+    let ev = Generated_token_test.eval t token in
+    [%test_eq: int] 2 ev.mana_value;
+    [%test_eq: Card.Mana_cost.t] obj.oracle.mana_cost token.oracle.mana_cost;
+    [%test_eq: int option * int option] (Some 1, Some 1) (ev.power, ev.toughness);
+    [%test_eq: Card.Color.t list] [ R ] ev.colors;
+    assert (
+      Evaluated_characteristics.has_creature_type ev "Otter"
+      && Evaluated_characteristics.has_creature_type ev "Wizard"))
+;;

@@ -1683,21 +1683,7 @@ let rec resolve_effect
   | Wedding_ring_etb ->
     (match target with
      | Some (Player opp) when (player t opp).alive ->
-       ignore
-         (create_token
-            t
-            ~controller:opp
-            { name = "Wedding Ring"
-            ; types = [ Artifact ]
-            ; subtypes = []
-            ; colors = [ W ]
-            ; power = None
-            ; toughness = None
-            ; keywords = []
-            ; tapped = false
-            ; dynamic_artifact_pt = false
-            }
-          : Cr_object.t);
+       ignore (create_token_copy t ~controller:opp (obj_exn t source_id).oracle : Cr_object.t);
        sprintf "%s created a Wedding Ring copy" (Seat.to_string opp)
      | _ -> "Wedding Ring resolved")
   | Golbez_end_step ->
@@ -2016,9 +2002,9 @@ let rec resolve_effect
      | _ -> ());
     source_name
   | Offspring_token ->
-    ignore (create_token t ~controller
-      { Dsl.Token_spec.soldier_1_1_tapped with name = "Coruscation Mage"; tapped = false
-      ; colors = [ R ]; subtypes = [ Creature_type "Otter"; Creature_type "Wizard" ] } : Cr_object.t);
+    let printed = (obj_exn t source_id).oracle in
+    ignore (create_token_copy t ~controller
+      { printed with power = Some 1; toughness = Some 1 } : Cr_object.t);
     source_name
   | Warp_exile ->
     let obj = obj_exn t source_id in

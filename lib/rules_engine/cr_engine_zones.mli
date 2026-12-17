@@ -115,6 +115,7 @@ val move_object_to_zone
   -> Zone.t
 
 val create_token : t -> controller:Seat.t -> Cr_card_dsl.Token_spec.t -> Cr_object.t
+val create_token_copy : t -> controller:Seat.t -> Card.Oracle_card.t -> Cr_object.t
 val gain_life : t -> Seat.t -> int -> reason:string -> unit
 
 val lose_life

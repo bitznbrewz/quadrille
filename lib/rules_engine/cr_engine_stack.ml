@@ -728,8 +728,13 @@ let resolve_top_of_stack t =
                 ();
               (match def.overload with
                | Some (_, Offspring_token) when use_overload ->
-                 queue_trigger t ~source_id:obj.id ~source_name:obj.oracle.name ~controller:item.controller
-                   ~label:"Offspring" Offspring_token
+                 (* CR 603.6a, 702.175a. The entering permanent must
+                    actually have the ability after replacement and layers. *)
+                 (match Map.find (evaluate_battlefield t) obj.id with
+                  | Some ev when not ev.abilities_removed && not obj.phased_out ->
+                    queue_trigger t ~source_id:obj.id ~source_name:ev.name ~controller:ev.controller
+                      ~label:"Offspring" Offspring_token
+                  | _ -> ())
                | Some (_, Warp_exile) when use_overload ->
                  queue_trigger t ~source_id:obj.id ~source_name:obj.oracle.name
                    ~controller:item.controller ~label:"Warp — exile" ~at_next_end_step:true Warp_exile
