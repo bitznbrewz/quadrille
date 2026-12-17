@@ -543,6 +543,24 @@ let shuffle_ids rng ids =
   Array.to_list arr
 ;;
 
+(* CR 701.20d. A revealed library card becomes a new, hidden object
+   when the cards containing it are shuffled or otherwise reordered.
+   Continuous permission to see the top is evaluated separately. *)
+let conceal_reordered_cards t ids =
+  List.iter ids ~f:(fun id ->
+    let obj = obj_exn t id in
+    match obj.visibility with
+    | Hidden_from_all -> ()
+    | Public | Only _ ->
+      assert (Zone.equal obj.zone Library);
+      Cr_object.reset_for_zone_change obj ~new_zone:Library ~new_timestamp:(next_ts t))
+;;
+
+let shuffled_library t ids =
+  conceal_reordered_cards t ids;
+  shuffle_ids t.rng ids
+;;
+
 (* Opening draws do not fire in-game triggers or count against the turn's draws. *)
 let draw_opening_hand t seat =
   let p = player t seat in
@@ -576,7 +594,7 @@ let advance_opening_round t (op : Opening.t) =
       | Redraw ->
         let p = player t seat in
         put_in_library p.hand;
-        p.library <- shuffle_ids t.rng (p.hand @ p.library);
+        p.library <- shuffled_library t (p.hand @ p.library);
         p.hand <- [];
         draw_opening_hand t seat;
         let count = Opening.bottom_count ~free_first:op.free_first op.mulls.(idx) in

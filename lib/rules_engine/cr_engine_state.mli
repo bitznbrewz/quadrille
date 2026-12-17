@@ -383,6 +383,8 @@ type t =
 
 val split_n : 'a list -> int -> 'a list * 'a list
 val shuffle_ids : Splittable_random.t -> 'a list -> 'a list
+val conceal_reordered_cards : t -> Ids.Card_instance_id.t list -> unit
+val shuffled_library : t -> Ids.Card_instance_id.t list -> Ids.Card_instance_id.t list
 val draw_opening_hand : t -> Seat.t -> unit
 val first_opening_prompt : t -> Opening.t -> (Seat.t * Action.Prompt_kind.t) option
 val refresh_opening_prompt : t -> Opening.t -> unit

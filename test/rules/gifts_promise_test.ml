@@ -349,3 +349,126 @@ let%test_unit "A remaining vow sustains the restrictions from both Promises" =
     [ Seat_0; Seat_2 ]
     (List.sort (restricted t bear) ~compare:Seat.compare)
 ;;
+
+let seen_in_order t seat =
+  (Cr_engine.project_for_seat t seat).privately_revealed_to_me
+  |> List.filter_map ~f:(fun (s, c) ->
+    Option.some_if (Seat.equal s Seat_0) (c.instance_id, c.oracle.name))
+;;
+
+let brain ~reverse =
+  let t = engine () in
+  let give name = I.put_in_hand t ~owner:Seat_0 (from_catalog name) in
+  let a = give "Opt" in
+  let b = give "Ponder" in
+  let brain = give "Brainstorm" in
+  let split = give "Gifts Ungiven" in
+  I.add_mana t Seat_0 (Color U) 5;
+  cast t Seat_0 brain;
+  await t;
+  let ranked = if reverse then [ b; a ] else [ a; b ] in
+  choose t Seat_0 ranked;
+  settle t;
+  [%test_eq: Ids.Card_instance_id.t list]
+    (ids ranked)
+    (ids (List.take (I.library t Seat_0) 2));
+  cast t Seat_0 split ~target:(Player Seat_3);
+  await t;
+  List.iter [ a; b ] ~f:(fun o -> choose t Seat_0 [ o ]);
+  List.iter [ Seat.Seat_1; Seat_2; Seat_3 ] ~f:(fun s ->
+    assert (List.is_empty (seen_in_order t s)));
+  choose t Seat_0 [];
+  [%test_eq: string list] (List.map [ a; b ] ~f:label) (snd (options t Seat_3));
+  let lists = List.map [ Seat.Seat_1; Seat_2; Seat_3 ] ~f:(seen_in_order t) in
+  choose t Seat_3 [ a; b ];
+  order t Seat_0 [ a; b ];
+  settle t;
+  List.iter [ Seat.Seat_1; Seat_2; Seat_3 ] ~f:(fun s ->
+    assert (List.is_empty (seen_in_order t s)));
+  lists
+;;
+
+let%test_unit "Revealing the same Gifts picks must not distinguish private Brainstorm \
+               order"
+  =
+  let left = brain ~reverse:false in
+  let right = brain ~reverse:true in
+  [%test_eq: (Ids.Card_instance_id.t * string) list list] left right
+;;
+
+let%test_unit "At shuffle a previously shown card left outside the Gifts set stops being \
+               visible"
+  =
+  let t = engine () in
+  let hidden = top t Seat_0 "Opt" in
+  let original = hidden.timestamp in
+  Cr_engine.reveal_card_to_seat t ~card_id:hidden.id ~viewer:Seat_1;
+  assert (not (List.is_empty (seen_in_order t Seat_1)));
+  ignore (gifts t Seat_0 : Cr_object.t);
+  choose t Seat_0 [];
+  settle t;
+  [%test_eq: Zone.t] Library hidden.zone;
+  assert (not (Timestamp.equal original hidden.timestamp));
+  [%test_eq: (Ids.Card_instance_id.t * string) list] [] (seen_in_order t Seat_1)
+;;
+
+let%test_unit "CR 708.9. A prior graveyard order names only the visible face until the \
+               move"
+  =
+  let t = engine () in
+  let falcon = I.put_in_hand t ~owner:Seat_0 (from_catalog "Coveted Falcon") in
+  I.add_mana t Seat_0 Colorless 3;
+  Cr_rules_test.Activation_test.activate t falcon "Disguise";
+  settle t;
+  let a = put t Seat_0 "Grizzly Bears"
+  and b = put t Seat_0 "Shivan Dragon" in
+  let c = put t Seat_1 "Llanowar Elves"
+  and d = put t Seat_1 "Grizzly Bears"
+  and e = put t Seat_1 "Shivan Dragon" in
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  ignore (promise t Seat_0 : Cr_object.t);
+  choose t Seat_0 [ a ];
+  let header, _ = options t Seat_1 in
+  assert (not (String.is_substring header ~substring:falcon.oracle.name));
+  choose t Seat_1 [ c ];
+  order t Seat_0 [ falcon; b ];
+  let header, _ = options t Seat_1 in
+  [%test_eq: Zone.t] Battlefield falcon.zone;
+  assert falcon.face_down;
+  let view = Cr_engine.project_for_seat t Seat_1 in
+  let face =
+    List.find_exn view.battlefield ~f:(fun o ->
+      Ids.Card_instance_id.equal o.instance_id falcon.id)
+  in
+  [%test_eq: string] "Face-down creature" face.oracle.name;
+  assert (String.is_substring header ~substring:face.oracle.name);
+  order t Seat_1 [ d; e ];
+  settle t;
+  [%test_eq: Zone.t] Graveyard falcon.zone;
+  assert (not (String.is_substring header ~substring:falcon.oracle.name))
+;;
+
+let%test_unit "CR 701.20d. Ponder conceals only the reordered cards unless it shuffles" =
+  List.iter [ false; true ] ~f:(fun shuffle ->
+    let t = engine () in
+    let outside = top t Seat_0 "Shivan Dragon" in
+    let a = top t Seat_0 "Grizzly Bears" in
+    let b = top t Seat_0 "Opt" in
+    let c = top t Seat_0 "Island" in
+    let ponder = I.put_in_hand t ~owner:Seat_0 (from_catalog "Ponder") in
+    List.iter [ a; outside ] ~f:(fun o ->
+      Cr_engine.reveal_card_to_seat t ~card_id:o.id ~viewer:Seat_1);
+    I.add_mana t Seat_0 (Color U) 1;
+    cast t Seat_0 ponder;
+    await t;
+    choose t Seat_0 [ b; a; c ];
+    let remaining = [ outside.id, outside.oracle.name ] in
+    [%test_eq: (Ids.Card_instance_id.t * string) list] remaining (seen_in_order t Seat_1);
+    Cr_rules_test.Activation_test.choose
+      t
+      [ (if shuffle then "Shuffle" else "Keep order") ];
+    settle t;
+    [%test_eq: (Ids.Card_instance_id.t * string) list]
+      (if shuffle then [] else remaining)
+      (seen_in_order t Seat_1))
+;;

@@ -237,7 +237,7 @@ let rec resolve_effect
   let search zone max ids =
     choose_cards t controller "Search your library" ~min:0 ~max ids (fun picks ->
       moves zone picks;
-      after_choice t (fun () -> p.library <- shuffle_ids t.rng p.library))
+      after_choice t (fun () -> p.library <- shuffled_library t p.library))
   in
   match eff with
   | Nop -> "Resolved"
@@ -750,7 +750,9 @@ let rec resolve_effect
                  else "Scry — select cards for the bottom in order" in
     choose_cards t controller header ~min:0 ~max:n top (fun picks ->
       order "Order remaining cards, top first" (remaining top picks) (fun keep ->
-        if surveil then moves Graveyard (List.rev picks);
+        if surveil then moves Graveyard (List.rev picks)
+        else conceal_reordered_cards t picks;
+        if List.length keep > 1 then conceal_reordered_cards t keep;
         p.library <- keep @ rest @ (if surveil then [] else picks)));
     source_name
   | Mill_self n | Mill_target_player n ->
@@ -1352,7 +1354,9 @@ let rec resolve_effect
       moves Hand picks;
       after_choice t (fun () ->
         order "Order remaining cards on the bottom" (remaining top picks)
-          (fun bottom -> p.library <- rest @ bottom)));
+          (fun bottom ->
+            conceal_reordered_cards t bottom;
+            p.library <- rest @ bottom)));
     source_name
   | Brainstorm ->
     draw 3;
@@ -1363,9 +1367,10 @@ let rec resolve_effect
   | Ponder ->
     let top, rest = split_n p.library 3 in
     order "Order the top three cards, top first" top (fun ids ->
+      if List.length ids > 1 then conceal_reordered_cards t ids;
       p.library <- ids @ rest;
       choose_one t controller "Ponder" [ "Keep order"; "Shuffle" ] (fun i ->
-        if i = 1 then p.library <- shuffle_ids t.rng p.library;
+        if i = 1 then p.library <- shuffled_library t p.library;
         draw 1));
     source_name
   | Valakut_awakening ->
@@ -1486,7 +1491,7 @@ let rec resolve_effect
           move Library tid;
           after_choice t (fun () ->
             let op = player t owner in
-            op.library <- shuffle_ids t.rng op.library;
+            op.library <- shuffled_library t op.library;
             match op.library with
             | top_id :: _ ->
               let top = obj_exn t top_id in
@@ -1520,7 +1525,7 @@ let rec resolve_effect
                move_revealed_cards t (List.map chosen ~f:(fun id ->
                  obj_exn t id,
                  if List.mem grave id ~equal:Ids.Card_instance_id.equal then Zone.Graveyard else Hand));
-               after_choice t (fun () -> p.library <- shuffle_ids t.rng p.library))
+               after_choice t (fun () -> p.library <- shuffled_library t p.library))
          in
          if List.length chosen = 4 then finish ()
          else choose_cards t controller "Gifts Ungiven — select another card or finish"
@@ -1864,6 +1869,7 @@ let rec resolve_effect
         List.map ids ~f:(fun id -> (obj_exn t id).oracle.name) |> String.concat ~sep:" → ") in
       choose_one t controller "Sensei's Divining Top — choose order, top first" options (fun i ->
         let order = List.nth_exn orders i in
+        if List.length order > 1 then conceal_reordered_cards t order;
         p.library <- order @ List.drop p.library (List.length order)));
     "Looked at the top three cards"
   | Top_draw_and_tuck ->
@@ -1877,7 +1883,7 @@ let rec resolve_effect
        "Mystic Forge exiled top card"
      | [] -> "Library empty")
   | Urza_spin ->
-    p.library <- shuffle_ids t.rng p.library;
+    p.library <- shuffled_library t p.library;
     (match p.library with
      | top_id :: _ ->
        let top = obj_exn t top_id in
@@ -2145,7 +2151,9 @@ let rec resolve_effect
     in
     let finish picks =
       (match to_zone with
-       | Library -> p.library <- remaining p.library picks
+       | Library ->
+         conceal_reordered_cards t picks;
+         p.library <- remaining p.library picks
        | Battlefield ->
          enter_battlefield_together t ~force_tapped:tapped
            (List.map picks ~f:(fun id -> obj_exn t id, controller))
@@ -2154,7 +2162,7 @@ let rec resolve_effect
       (* Entry replacements can suspend the search again. Shuffle only once all
          entries finish, before the next instruction or Stack_resolved. *)
       after_choice t (fun () ->
-        let shuffled = shuffle_ids t.rng p.library in
+        let shuffled = shuffled_library t p.library in
         p.library <-
           (match to_zone with
            | Library -> if to_top then picks @ shuffled else shuffled @ picks

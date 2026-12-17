@@ -1151,8 +1151,14 @@ let ask_graveyard_order t seat announced cards finish =
   let question = "Order your cards in the graveyard, top first." in
   choose_order t seat (question_with_prior announced question) (List.rev cards) ~describe
     (fun chosen ->
+      (* CR 400.6, 708.9. The owner can inspect a departing card now.
+         Other players see its face only as it changes zones. *)
+      let public_label (obj : Cr_object.t) =
+        if obj.face_down then sprintf "Face-down creature (#%d)" (Ids.Card_instance_id.to_int obj.id)
+        else describe obj
+      in
       let notice = sprintf "%s ordered %s." (Seat.to_string seat)
-        (String.concat ~sep:", " (List.map chosen ~f:describe)) in
+        (String.concat ~sep:", " (List.map chosen ~f:public_label)) in
       finish (notice :: announced) (seat, List.map chosen ~f:(fun obj -> obj.id)))
 ;;
 
