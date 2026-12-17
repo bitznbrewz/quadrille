@@ -582,8 +582,15 @@ let choose_attack_targets t seat ~eval attacks ~finish =
     | [] ->
       Set.iter taps ~f:(fun id -> (obj_exn t id).tapped <- true);
       Option.iter plan ~f:(execute_payment_plan t seat);
-      t.combat.walker_targets <- targets;
-      finish ()
+      (* CR 508.1k. A vigilance creature can be sacrificed to a mana
+         ability while paying the locked cost. It never becomes an attacker. *)
+      let current = evaluate_battlefield t in
+      let still_attacking id =
+        Option.exists (Map.find current id) ~f:(fun ev ->
+          Seat.equal ev.controller seat && Evaluated_characteristics.is_creature ev)
+      in
+      t.combat.walker_targets <- Map.filter_keys targets ~f:still_attacking;
+      finish (List.filter attacks ~f:(fun a -> still_attacking a.attacker))
     | (attacker, choices) :: rest ->
       let affordable =
         List.filter_map choices ~f:(fun (label, walker, extra) ->
@@ -1004,7 +1011,7 @@ let apply_action_inner t seat (action : Action.t) =
            t.attack_rejects_on_prompt <- t.attack_rejects_on_prompt + 1;
            reject t seat err
          | None ->
-           choose_attack_targets t seat ~eval attacks ~finish:(fun () ->
+           choose_attack_targets t seat ~eval attacks ~finish:(fun attacks ->
               t.attack_rejects_on_prompt <- 0;
               t.combat.attackers_declared <- true;
               t.combat.attacks <- attacks;

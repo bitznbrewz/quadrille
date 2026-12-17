@@ -231,3 +231,52 @@ let%test_unit "CR 508.1i: only paying the tax taps the Druid and queues its trig
       (if Option.equal Int.equal selection (Some 0) then 3 else 8)
       (Cr_object.counter_count tez Loyalty))
 ;;
+
+let%test_unit "CR 508.1i–k. A creature sacrificed for the attack tax never becomes an \
+               attacker"
+  =
+  List.iter [ false; true ] ~f:(fun spare ->
+    let name = "Goldhound" in
+    let def =
+      { (Cr_card_dsl.Card_def.default
+           ~name
+           ~coverage:(Partial "First strike and menace omitted from the test definition"))
+        with
+        subtypes = [ Treasure; Creature_type "Dog" ]
+      ; mana_abilities = [ Treasure_sac ]
+      }
+    in
+    let t = engine ~extra_defs:(String.Map.singleton name def) () in
+    let gold = put t name
+    and dragon = put t "Shivan Dragon" in
+    I.add_continuous_effect
+      t
+      { id = 5081
+      ; source_id = None
+      ; source_controller = Seat_0
+      ; timestamp = 5081
+      ; duration = Until_end_of_turn
+      ; filter = Specific gold.id
+      ; modification = Add_keyword Vigilance
+      ; from_static_ability = false
+      };
+    tax t "Propaganda";
+    mana t (if spare then 4 else 3);
+    start t;
+    act t Seat_0 (declare [ gold, Seat_1; dragon, Seat_1 ]);
+    [%test_eq: Zone.t] (if spare then Battlefield else Graveyard) gold.zone;
+    assert (Bool.equal spare (List.mem gold.used_abilities "Attacked" ~equal:String.equal));
+    let actual =
+      List.find_map_exn (Cr_engine.events t) ~f:(fun ev ->
+        match ev.payload with
+        | Combat_declared { attacks; _ } ->
+          Some (List.map attacks ~f:(fun a -> a.attacker))
+        | _ -> None)
+    in
+    [%test_eq: Ids.Card_instance_id.t list]
+      (if spare then [ gold.id; dragon.id ] else [ dragon.id ])
+      actual;
+    [%test_eq: int] (if spare then 2 else 1) (List.length (I.combat_attackers t));
+    finish t;
+    [%test_eq: int] (if spare then 34 else 35) (I.life t Seat_1))
+;;
