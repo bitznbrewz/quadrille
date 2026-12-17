@@ -1587,10 +1587,14 @@ let total_available_mana ~pool ~(sources : Mana_source.t list) =
     if base_mana <= 0
     then 0
     else
+      (* CR 118.10. A Signet nets one mana. If the same tap can produce
+         mana directly (Urza, Urborg), base_mana already counts at least
+         that much. Independent nontapping abilities can still seed it. *)
       List.count sources ~f:(fun (s : Mana_source.t) ->
         List.exists s.modes ~f:(function
           | Produce_pair { activation_generic; _ } -> activation_generic = 1
-          | _ -> false))
+          | _ -> false)
+        && List.is_empty (direct_modes s))
   in
   base_mana + signet_bonus
 ;;
