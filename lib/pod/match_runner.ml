@@ -163,7 +163,7 @@ let cast_card_id_of_action ~(prompt : Action.Prompt_kind.t) (action : Action.t) 
 let event_interrupts_plan ~(plan_seat : Seat.t) (ev : Event.t) =
   match ev.payload with
   | Spell_cast { seat; _ } -> not (Seat.equal seat plan_seat)
-  | Stack_countered _ -> true
+  | Stack_countered _ | Stack_countered_with_source _ -> true
   | Permanent_destroyed { owner; _ } -> Seat.equal owner plan_seat
   | Player_eliminated _ -> true
   | Talk_spoken { utterance; _ } -> not (Seat.equal utterance.speaker plan_seat)

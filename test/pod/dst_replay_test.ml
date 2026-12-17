@@ -1051,6 +1051,58 @@ let playgroup_agents () =
     ~f:(fun (seat, persona) -> seat, Heuristic_agent.create ~persona ())
 ;;
 
+let%test_unit "Counter sources survive replay and legacy journals keep their exact digest"
+  =
+  let module R = Replay_journal in
+  let decks =
+    Deck.load_pod_json "../../data/playgroup_pod.json" |> Result.ok_or_failwith
+  in
+  let game =
+    Async.Thread_safe.block_on_async_exn (fun () ->
+      Match_runner.run_game
+        ~game_id:(Ids.Game_id.of_int 1)
+        ~seed:42
+        ~max_turns:12
+        ~enable_talk:false
+        ~decks
+        ~agents:(playgroup_agents ())
+        ())
+    |> Result.ok_or_failwith
+  in
+  let j = game.replay_journal in
+  let rewrite f =
+    let events =
+      List.map j.events ~f:(fun (ev : Event.t) -> { ev with payload = f ev.payload })
+    in
+    { j with events; final_event_digest = R.compute_event_digest events }
+  in
+  let legacy =
+    rewrite (function
+      | Stack_countered_with_source { stack_id; card_name; countered_by; _ } ->
+        Stack_countered { stack_id; card_name; countered_by }
+      | payload -> payload)
+  in
+  let spoofed =
+    rewrite (function
+      | Stack_countered_with_source info ->
+        Stack_countered_with_source { info with counter_spell_id = None }
+      | payload -> payload)
+  in
+  assert (not (String.equal j.final_event_digest spoofed.final_event_digest));
+  assert (not (String.equal j.final_event_digest legacy.final_event_digest));
+  List.iter [ j; legacy ] ~f:(fun journal ->
+    let report = R.verify ~check_invariants:true journal |> Result.ok_or_failwith in
+    [%test_eq: string] journal.final_event_digest report.digest);
+  assert (Result.is_error (R.verify ~check_invariants:true spoofed));
+  let trace = R.engine_event_trace j.events in
+  [%test_eq: string]
+    legacy.final_event_digest
+    (R.snapshot_digest ~legacy_counters:true trace);
+  [%test_eq: string]
+    ("v2:" ^ j.final_event_digest)
+    (R.snapshot_digest ~legacy_counters:false trace)
+;;
+
 let%test_unit "playgroup replays cover Khârn after elimination and Treasure-funded Deluge" =
   let decks = Deck.load_pod_json "../../data/playgroup_pod.json" |> Result.ok_or_failwith in
   List.iter [ 79000; 79036 ] ~f:(fun base_seed ->

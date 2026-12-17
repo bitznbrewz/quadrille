@@ -45,7 +45,7 @@ end
 val compute_step_digest : Recorded_step.t list -> string
 
 (** Returns [false] only for runner-injected audit/telemetry payloads
-    ([Decision_recorded], [Deal_agreed], [Deal_status_changed]) and [true] for all 20
+    ([Decision_recorded], [Deal_agreed], [Deal_status_changed]) and [true] for all
     deterministic [Cr_engine] gameplay event payloads. *)
 val is_engine_gameplay_payload : Event.Payload.t -> bool
 
@@ -57,6 +57,10 @@ val engine_event_trace : Event.t list -> (int * Event.Payload.t) list
 
 (** Compute the hex MD5 digest over [engine_event_trace events]. *)
 val compute_event_digest : Event.t list -> string
+
+(** Snapshot digests carry a version because the room stores only a
+    checksum. Use [legacy_counters] only for unversioned historical rooms. *)
+val snapshot_digest : legacy_counters:bool -> (int * Event.Payload.t) list -> string
 
 type t =
   { game_id : Ids.Game_id.t

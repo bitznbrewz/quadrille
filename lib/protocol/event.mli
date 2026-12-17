@@ -205,6 +205,14 @@ module Payload : sig
         ; hand_size : int
         ; bottomed : int
         }
+    (* Append only. Older journals store [Stack_countered] without the cause.
+       None means an ability, e.g. ward. Spell copies refer to their cast. *)
+    | Stack_countered_with_source of
+        { stack_id : Ids.Stack_item_id.t
+        ; card_name : string
+        ; countered_by : Seat.t
+        ; counter_spell_id : Ids.Stack_item_id.t option
+        }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 

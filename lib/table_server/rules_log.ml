@@ -147,7 +147,8 @@ let event_to_log_entry_with_stack
          ~actor:(P_seat.to_int controller)
          ~kind:Log_kind.Action
          text)
-  | Stack_countered { card_name; countered_by; _ } ->
+  | Stack_countered { card_name; countered_by; _ }
+  | Stack_countered_with_source { card_name; countered_by; _ } ->
     Some
       (Log_entry.make
          ~id

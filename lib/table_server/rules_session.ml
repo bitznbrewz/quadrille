@@ -1948,11 +1948,6 @@ let export_replay_journal t =
     t.recorder
 ;;
 
-let compute_trace_prefix_digest (trace : (int * P_event.Payload.t) list) : string =
-  Md5.digest_string (Sexp.to_string_mach ([%sexp_of: (int * P_event.Payload.t) list] trace))
-  |> Md5.to_hex
-;;
-
 let export_persisted_state t : Persisted_state.t =
   let steps = Quadrille_pod.Replay_journal.Recorder.steps t.recorder in
   let expected_outcome = Cr_engine.Inspect.outcome t.engine in
@@ -1963,7 +1958,7 @@ let export_persisted_state t : Persisted_state.t =
       let trace =
         Quadrille_pod.Replay_journal.engine_event_trace (Cr_engine.events t.engine)
       in
-      Some (List.length trace), Some (compute_trace_prefix_digest trace))
+      Some (List.length trace), Some (Quadrille_pod.Replay_journal.snapshot_digest ~legacy_counters:false trace))
   in
   let seats =
     List.filter_map t.seats ~f:(fun ps ->
@@ -2190,7 +2185,9 @@ let replay_recorded_steps_into_session
                   snap_ev_cnt)
            else (
              let actual_digest =
-               compute_trace_prefix_digest (List.take trace snap_ev_cnt)
+               Quadrille_pod.Replay_journal.snapshot_digest
+                 ~legacy_counters:(not (String.is_prefix expected_digest ~prefix:"v2:"))
+                 (List.take trace snap_ev_cnt)
              in
              if String.equal actual_digest expected_digest
              then Ok ()

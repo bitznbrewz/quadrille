@@ -1087,6 +1087,12 @@ let%expect_test "sequential bargaining, anti-echo structured Accept, and retroac
                | Some (Action.Target.Stack_item tid) ->
                  Hashtbl.add_multi counter_targets ~key:tid ~data:(seat, seq)
                | _ -> ())
+            | Stack_countered_with_source { stack_id; countered_by; counter_spell_id; _ } ->
+              (match Hashtbl.find cast_info stack_id with
+               | Some (victim, _) when not (Seat.equal countered_by victim) ->
+                 let c_seq = stack_cast_seq ~fallback:seq counter_spell_id in
+                 out := (c_seq, seq, countered_by, victim) :: !out
+               | _ -> ())
             | Stack_countered { stack_id; countered_by; _ } ->
               (match Hashtbl.find cast_info stack_id with
                | Some (victim, _) when not (Seat.equal countered_by victim) ->
@@ -1962,6 +1968,18 @@ let%expect_test "RPC intent & verdicts, v1 and v2 join rejection, NDJSON structu
       ; created_seq = 1
       }
     in
+    let counter_tags =
+      let stack_id = Ids.Stack_item_id.of_int 7 in
+      [ first_byte
+          Event.Payload.bin_writer_t
+          (Stack_countered { stack_id; card_name = "Opt"; countered_by = Seat_1 })
+      ; first_byte
+          Event.Payload.bin_writer_t
+          (Stack_countered_with_source
+             { stack_id; card_name = "Opt"; countered_by = Seat_1; counter_spell_id = None })
+      ]
+    in
+    [%test_eq: int list] [ 8; 23 ] counter_tags;
     let payload_tags =
       [ first_byte
           Event.Payload.bin_writer_t

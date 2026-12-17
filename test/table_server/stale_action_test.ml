@@ -190,8 +190,14 @@ let%test_unit "A response to Expressive Iteration cannot choose the next card, e
     let player = List.find_exn (view intact).players ~f:(fun p -> p.seat = 0) in
     [%test_eq: int] 48 (List.hd_exn player.exile).id;
     S.close intact;
+    (* This prefix has no counters. Removing the version therefore gives
+       the exact pre-provenance checksum. *)
+    let original_digest =
+      String.chop_prefix_exn (Option.value_exn island.snapshot_event_digest) ~prefix:"v2:"
+    in
     let legacy =
-      match S.Persisted_state.yojson_of_t island with
+      let old = { island with snapshot_event_digest = Some original_digest } in
+      match S.Persisted_state.yojson_of_t old with
       | `Assoc fields ->
         S.Persisted_state.t_of_yojson
           (`Assoc (List.Assoc.remove fields "snapshot_step_digest" ~equal:String.equal))

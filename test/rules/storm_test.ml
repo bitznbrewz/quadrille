@@ -301,43 +301,79 @@ let check t =
   I.check_hidden_info_invariant t
 ;;
 
-let ward_countered_probe ~counter_seat =
+let verdict ~created_seq ~max_seq deeds =
+  let module L = Table_talk.Social_ledger in
+  let d : Table_talk.Deal_entry.t =
+    { proposer = Seat_0
+    ; counterparty = Seat_1
+    ; kind = Truce
+    ; summary = "no attacks"
+    ; turn_made = 1
+    ; expires_turn = 3
+    ; status = Active
+    ; created_seq
+    }
+  in
+  let ledger = L.record_deal (L.empty ~self:Seat_0) d in
+  let _, results =
+    L.reconcile_with_deeds ledger ~self:Seat_0 ~current_turn:1 ~max_seq ~deeds
+  in
+  match results with
+  | [] -> Table_talk.Deal_status.Active
+  | (d, _, _) :: _ -> d.status
+;;
+
+let checkpoint t =
+  let tr = Event.Deed_tracker.create () in
+  let before, _ = Event.Deed_tracker.advance tr (Cr_engine.events t) in
+  ( before
+  , fun () ->
+      let max_seq, deeds = Event.Deed_tracker.advance tr (Cr_engine.events t) in
+      [%test_eq: int * Table_talk.Public_deed.t list]
+        (max_seq, deeds)
+        (Event.extract_public_deeds_since ~after_seq:before (Cr_engine.events t));
+      max_seq, deeds )
+;;
+
+let sink t seat =
+  I.add_mana t seat (Color U) 3;
+  hand t seat "Sink into Stupor"
+;;
+
+let stamp deeds actor victim name =
+  List.find_map_exn deeds ~f:(function
+    | Table_talk.Public_deed.Countered_spell { seq; actor = a; victim = v; card_name }
+      when Seat.equal a actor && Seat.equal v victim && String.equal card_name name ->
+      Some seq
+    | _ -> None)
+;;
+
+let ward_countered_probe ?(bounce = false) counter_seat =
   let t, spell = prepare () in
   ignore
     (I.put_on_battlefield t ~owner:Seat_1 (card "Ghyrson Starn, Kelermorph")
      : Cr_object.t);
   let missed = fresh t counter_seat in
-  let reply = fresh t Seat_2 in
+  let reply = if bounce then sink t Seat_2 else fresh t Seat_2 in
   cast t Seat_0 spell ~target:(Player Seat_3);
   cancel t counter_seat missed (bottom t);
   let old = when_cast t counter_seat "Counterspell" in
   cancel t Seat_2 reply (top t);
   pick t "Ghyrson";
   labels t [ "Ghyrson Starn, Kelermorph Ward {2}"; copy; shot ];
-  let before = seq (List.last_exn (Cr_engine.events t)) in
-  let tracker = Event.Deed_tracker.create () in
-  ignore
-    (Event.Deed_tracker.advance tracker (Cr_engine.events t)
-     : int * Table_talk.Public_deed.t list);
+  [%test_eq: Zone.t] (if bounce then Hand else Graveyard) missed.zone;
+  let before, resume = checkpoint t in
   settle t;
   check t;
   let ward =
     as_seq t (function
-      | Stack_countered { card_name; countered_by = Seat_1; _ } ->
+      | Stack_countered_with_source { card_name; countered_by = Seat_1; _ } ->
         String.equal card_name copy
       | _ -> false)
   in
-  let deeds =
-    snd (Event.extract_public_deeds_since ~after_seq:before (Cr_engine.events t))
-  in
-  let stamped =
-    List.find_map_exn deeds ~f:(function
-      | Countered_spell { seq; actor = Seat_1; victim = Seat_0; card_name }
-        when String.equal copy card_name -> Some seq
-      | _ -> None)
-  in
-  let _, live = Event.Deed_tracker.advance tracker (Cr_engine.events t) in
-  [%test_eq: Table_talk.Public_deed.t list] deeds live;
+  let max_seq, deeds = resume () in
+  let stamped = stamp deeds Seat_1 Seat_0 copy in
+  [%test_eq: Table_talk.Deal_status.t] Broken (verdict ~created_seq:before ~max_seq deeds);
   assert (old < before && before < ward);
   [%test_eq: int] 36 (I.life t Seat_3);
   [%test_eq: int] ward stamped
@@ -346,11 +382,81 @@ let ward_countered_probe ~counter_seat =
 let%test_unit "Ward deed uses own fallback when a different player's attempted counter \
                was itself countered"
   =
-  ward_countered_probe ~counter_seat:Seat_3
+  ward_countered_probe Seat_3
 ;;
 
 let%test_unit "Ward deed must not borrow the failed counter cast sequence from the same \
                seat"
   =
-  ward_countered_probe ~counter_seat:Seat_1
+  ward_countered_probe Seat_1
+;;
+
+let%test_unit "Returning the counterspell to hand cannot backdate Ward on a copy" =
+  ward_countered_probe ~bounce:true Seat_1
+;;
+
+let%test_unit "A live counter on the original and Ward on a copy are distinct attempts" =
+  let t, spell = prepare () in
+  ignore
+    (I.put_on_battlefield t ~owner:Seat_1 (card "Ghyrson Starn, Kelermorph")
+     : Cr_object.t);
+  let trick = hand t Seat_0 "Untimely Malfunction" in
+  let counter = fresh t Seat_1 in
+  I.add_mana t Seat_0 (Color R) 2;
+  cast t Seat_0 spell ~target:(Player Seat_3);
+  pick t "Seat_2";
+  cancel t Seat_1 counter (bottom t);
+  let original_attempt = when_cast t Seat_1 "Counterspell" in
+  go t Seat_0;
+  cast t Seat_0 trick;
+  choose t "Redirect";
+  choose t copy;
+  ignore (until t (fun () -> false) : Seat.t * Action.Prompt_kind.t);
+  choose t "Ghyrson";
+  let before, resume = checkpoint t in
+  settle t;
+  check t;
+  let instant name =
+    as_seq t (function
+      | Stack_countered_with_source { card_name; countered_by = Seat_1; _ } ->
+        String.equal card_name name
+      | _ -> false)
+  in
+  let ward = instant copy
+  and countered = instant shot in
+  let max_seq, deeds = resume () in
+  let copy_stamp = stamp deeds Seat_1 Seat_0 copy
+  and orig_stamp = stamp deeds Seat_1 Seat_0 shot in
+  assert (original_attempt < before && before < ward && ward < countered);
+  [%test_eq: Table_talk.Deal_status.t] Broken (verdict ~created_seq:before ~max_seq deeds);
+  [%test_eq: int * int] (ward, original_attempt) (copy_stamp, orig_stamp)
+;;
+
+let%test_unit "Successful counter after a redirection keeps the cast timestamp" =
+  let t = engine () in
+  I.add_mana t Seat_0 (Color R) 4;
+  let bolt () = hand t Seat_0 "Lightning Bolt" in
+  let a = bolt ()
+  and b = bolt () in
+  let trick = hand t Seat_0 "Untimely Malfunction" in
+  let counter = fresh t Seat_1 in
+  cast t Seat_0 a ~target:(Player Seat_3);
+  let first = top t in
+  cast t Seat_0 b ~target:(Player Seat_2);
+  cancel t Seat_1 counter (top t);
+  let original_attempt = when_cast t Seat_1 "Counterspell" in
+  go t Seat_0;
+  cast t Seat_0 trick;
+  choose t "Redirect";
+  choose t "Counterspell";
+  ignore (until t (fun () -> false) : Seat.t * Action.Prompt_kind.t);
+  choose t ("Stack #" ^ Ids.Stack_item_id.to_string first);
+  let before, resume = checkpoint t in
+  settle t;
+  check t;
+  [%test_eq: int list] [ 40; 40; 37; 40 ] (List.map (I.seats t) ~f:(I.life t));
+  let max_seq, deeds = resume () in
+  let received = stamp deeds Seat_1 Seat_0 "Lightning Bolt" in
+  [%test_eq: Table_talk.Deal_status.t] Active (verdict ~created_seq:before ~max_seq deeds);
+  [%test_eq: int] original_attempt received
 ;;

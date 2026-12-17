@@ -45,6 +45,7 @@ let is_engine_gameplay_payload : Event.Payload.t -> bool = function
   | Spell_cast _
   | Stack_resolved _
   | Stack_countered _
+  | Stack_countered_with_source _
   | Combat_declared _
   | Blockers_declared _
   | Combat_damage_dealt _
@@ -79,10 +80,27 @@ let engine_event_trace (events : Event.t list) : (int * Event.Payload.t) list =
     else None)
 ;;
 
-let compute_event_digest (events : Event.t list) : string =
-  let trace = engine_event_trace events in
+(* Only a journal written before counter sources were recorded can
+   compare against this projection. All other payload fields and the
+   action checksum are still checked against the recorded values. *)
+let legacy_counter_trace trace =
+  List.map trace ~f:(function
+    | turn, Event.Payload.Stack_countered_with_source { stack_id; card_name; countered_by; _ } ->
+      turn, Event.Payload.Stack_countered { stack_id; card_name; countered_by }
+    | event -> event)
+;;
+
+let digest_trace trace =
   Md5.digest_string (Sexp.to_string_mach ([%sexp_of: (int * Event.Payload.t) list] trace))
   |> Md5.to_hex
+;;
+
+let compute_event_digest events = digest_trace (engine_event_trace events)
+
+let snapshot_digest ~legacy_counters trace =
+  if legacy_counters
+  then digest_trace (legacy_counter_trace trace)
+  else "v2:" ^ digest_trace trace
 ;;
 
 (* A legal choice can change the state without emitting an event. For example,
@@ -177,11 +195,7 @@ module Recorder = struct
   let finalize ?expected_outcome ?extra_defs ~events t : journal =
     let steps = steps t in
     let trace = engine_event_trace events in
-    let final_event_digest =
-      Md5.digest_string
-        (Sexp.to_string_mach ([%sexp_of: (int * Event.Payload.t) list] trace))
-      |> Md5.to_hex
-    in
+    let final_event_digest = digest_trace trace in
     { game_id = t.game_id
     ; seed = t.seed
     ; max_turns = t.max_turns
@@ -589,11 +603,19 @@ let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) 
           let replayed_events = Cr_engine.events engine in
           let replayed_trace = engine_event_trace replayed_events in
           let expected_trace = engine_event_trace journal.events in
+          let replayed_trace =
+            if List.exists expected_trace ~f:(function _, Stack_countered _ -> true | _ -> false)
+               && not (List.exists expected_trace ~f:(function
+                 | _, Stack_countered_with_source _ -> true
+                 | _ -> false))
+            then legacy_counter_trace replayed_trace
+            else replayed_trace
+          in
           (match find_first_trace_divergence expected_trace replayed_trace with
            | Some diff_msg -> Error diff_msg
            | None ->
              let actual_count = List.length replayed_trace in
-             let actual_digest = compute_event_digest replayed_events in
+             let actual_digest = digest_trace replayed_trace in
              if actual_count <> journal.engine_event_count
              then
                Error

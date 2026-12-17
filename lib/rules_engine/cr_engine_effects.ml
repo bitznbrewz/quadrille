@@ -704,10 +704,17 @@ let rec resolve_effect
               (match target_item.kind with
                | Spell { obj_id; is_copy = false; _ } -> move Graveyard obj_id
                | _ -> ());
-              ignore (emit t (Stack_countered
+              let counter_spell_id =
+                match t.resolving_stack_context with
+                | Some { resolving = { kind = Spell _; origin_stack_id; _ }; _ } ->
+                  Some origin_stack_id
+                | _ -> None
+              in
+              ignore (emit t (Stack_countered_with_source
                 { stack_id = target_item.origin_stack_id
                 ; card_name = target_item.card_name
-                ; countered_by = controller }) : Ids.Event_seq.t));
+                ; countered_by = controller
+                ; counter_spell_id }) : Ids.Event_seq.t));
             (match give_tokens with
              | Some (tok, cnt) ->
                Fn.apply_n_times

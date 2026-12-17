@@ -210,6 +210,14 @@ module Payload = struct
         ; hand_size : int
         ; bottomed : int
         }
+    (* Append only. Older journals store [Stack_countered] without the cause.
+       None means an ability, e.g. ward. Spell copies refer to their cast. *)
+    | Stack_countered_with_source of
+        { stack_id : Ids.Stack_item_id.t
+        ; card_name : string
+        ; countered_by : Seat.t
+        ; counter_spell_id : Ids.Stack_item_id.t option
+        }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
@@ -272,7 +280,8 @@ let to_transcript_line ~reveal_private t =
          card_name
          (Seat.to_string controller)
          effect_summary)
-  | Stack_countered { card_name; countered_by; _ } ->
+  | Stack_countered { card_name; countered_by; _ }
+  | Stack_countered_with_source { card_name; countered_by; _ } ->
     Some
       (sprintf
          "%s COUNTERED %s by %s"
@@ -415,7 +424,7 @@ let to_transcript_line ~reveal_private t =
 (** Incremental structured-deed extractor over [Event.t list].
 
     Relies exclusively on typed provenance fields ([Life_change_cause.t],
-    [Destroy_cause.t], [Resolution_deed.t], and [Stack_countered]) with zero
+    [Destroy_cause.t], [Resolution_deed.t] and counter events) with zero
     human-prose string parsing. *)
 module Deed_tracker = struct
   type event = t
@@ -478,7 +487,18 @@ module Deed_tracker = struct
       Hashtbl.set t.stack_casters ~key:stack_id ~data:{ caster = seat; cast_seq = seq; stack_target };
       Option.iter stack_target ~f:(fun id ->
         Hashtbl.add_multi t.counter_casts_by_target ~key:id ~data:(seat, seq))
+    | Stack_countered_with_source { stack_id; card_name; countered_by; counter_spell_id } ->
+      (* A redirected spell can counter a different target than the one it
+         was cast at. Ward is independent of a spell aimed at the original. *)
+      (match Hashtbl.find t.stack_casters stack_id with
+       | Some { caster = victim; _ } when not (Seat.equal countered_by victim) ->
+         let deed_seq = deed_seq_for_stack t ~fallback_seq:seq counter_spell_id in
+         emit seq
+           (Table_talk.Public_deed.Countered_spell
+              { seq = deed_seq; actor = countered_by; victim; card_name })
+       | _ -> ())
     | Stack_countered { stack_id; card_name; countered_by } ->
+      (* Legacy events recorded only the two seats and the target. *)
       retire_attempt t stack_id;
       (match Hashtbl.find t.stack_casters stack_id with
        | Some { caster = victim; _ } when not (Seat.equal countered_by victim) ->
