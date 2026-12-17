@@ -39,6 +39,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -80,7 +81,7 @@ COLOR_MAP = {
     "G": "Green",
 }
 
-VALID_SUPERTYPES = {"Basic", "Legendary", "Snow"}
+VALID_SUPERTYPES = {"Basic", "Legendary", "Snow", "World", "Ongoing"}
 VALID_CARD_TYPES = {
     "Land",
     "Creature",
@@ -90,6 +91,7 @@ VALID_CARD_TYPES = {
     "Sorcery",
     "Planeswalker",
     "Battle",
+    "Kindred",
 }
 
 
@@ -102,41 +104,39 @@ def sexp_atom(s: str) -> str:
     return s
 
 
-def parse_mana_cost(mana_cost_str: str) -> dict[str, int]:
-    cost = {
-        "generic": 0,
-        "white": 0,
-        "blue": 0,
-        "black": 0,
-        "red": 0,
-        "green": 0,
-        "colorless": 0,
-    }
-    for sym in re.findall(r"\{([^}]+)\}", mana_cost_str or ""):
-        u = sym.upper()
-        if u.isdigit():
-            cost["generic"] += int(u)
-        elif u == "W":
-            cost["white"] += 1
-        elif u == "U":
-            cost["blue"] += 1
-        elif u == "B":
-            cost["black"] += 1
-        elif u == "R":
-            cost["red"] += 1
-        elif u == "G":
-            cost["green"] += 1
-        elif u == "C":
-            cost["colorless"] += 1
-        elif "/" in u:
-            # Hybrid/Phyrexian simplified to generic or first color pip
-            parts = u.split("/")
-            if parts[0] in COLOR_MAP:
-                key = COLOR_MAP[parts[0]].lower()
-                cost[key] += 1
-            elif parts[0].isdigit():
-                cost["generic"] += int(parts[0])
-    return cost
+def mana_cost_to_sexp(mana_cost_str: str) -> tuple[str, int]:
+    """Match Card_metadata's first-face cost, including Mana.Cost's optional fields."""
+    counts = dict.fromkeys(("generic", "white", "blue", "black", "red", "green", "colorless"), 0)
+    special = []
+    special_value = 0
+    for sym in re.findall(r"\{([^}]+)\}", (mana_cost_str or "").split("//")[0].upper()):
+        if sym.isdigit():
+            counts["generic"] += int(sym)
+        elif sym in COLOR_MAP:
+            counts[COLOR_MAP[sym].lower()] += 1
+        elif sym in {"C", "S", "X"}:
+            field = {"C": "colorless", "S": "snow", "X": "x_count"}[sym]
+            counts[field] = counts.get(field, 0) + 1
+        elif "/" in sym:
+            parts = sym.split("/")
+            colors = [COLOR_MAP[x] for x in parts if x in COLOR_MAP]
+            # Keep the accepted shapes in sync with Mana.Cost.parse_slash_symbol.
+            single = {"P": "Phyrexian", "2": "Two_brid", "C": "Colorless_hybrid"}
+            if len(parts) == 2 and len(set(colors)) == 2:
+                kind = "Hybrid"
+            elif len(parts) == 2 and len(colors) == 1 and set(parts).intersection(single):
+                kind = single[next(p for p in parts if p in single)]
+            elif len(parts) == 3 and len(set(colors)) == 2 and "P" in (parts[0], parts[-1]):
+                kind = "Hybrid_phyrexian"
+            else:
+                raise ValueError(f"Invalid compound mana symbol: {{{sym}}}")
+            special.append(f"({kind} {' '.join(colors)})")
+            special_value += 2 if kind == "Two_brid" else 1
+
+    fields = [f"({name} {n})" for name, n in counts.items()]
+    if special:
+        fields.append(f"(special_pips ({' '.join(special)}))")
+    return "(" + " ".join(fields) + ")", sum(counts.values()) - counts.get("x_count", 0) + special_value
 
 
 def parse_type_line(type_line: str) -> tuple[list[str], list[str], list[str]]:
@@ -153,8 +153,6 @@ def parse_type_line(type_line: str) -> tuple[list[str], list[str], list[str]]:
     words = [w.strip() for w in left.split() if w.strip()]
     supertypes = [w for w in words if w in VALID_SUPERTYPES]
     card_types = [w for w in words if w in VALID_CARD_TYPES]
-    if not card_types:
-        card_types = ["Sorcery"]
     return supertypes, card_types, subtypes
 
 
@@ -245,6 +243,349 @@ def ability_to_sexp(ab: dict[str, Any]) -> str | None:
     return None
 
 
+def fetches_land(oracle: str) -> bool:
+    """Check that a library search puts a land onto the battlefield."""
+    return bool(
+        re.search(
+            r"\bsearch your library for [^.\n]*\b(?:land|plains|island|swamp|mountain|forest|gate|desert)\b"
+            r"[^.\n]*onto the battlefield",
+            oracle,
+            re.IGNORECASE,
+        )
+    )
+
+
+def implicit_mana(card_json: dict[str, Any]) -> dict[str, Any] | None:
+    """Estimate one use of an indirect mana source without an explicit 'Add' clause."""
+    if card_json.get("type_line") == "Stickers":
+        return None
+    text = (card_json.get("oracle_text") or "").lower()
+    if card_json.get("layout") == "modal_dfc":
+        text = text.split("//")[0]
+    # Model the extra mana from tapping one source for one mana. The simulator
+    # already counts the original source and has no multiplier role.
+    multiplier = re.search(
+        r"\bif you tap a (?:permanent|basic land) for mana, it produces "
+        r"(twice|three times) as much of that mana instead\.", text
+    )
+    if multiplier:
+        extra = 1 if multiplier[1] == "twice" else 2
+        return {"kind": "mana_producer", "produces": "Any", "amount": extra}
+    # Only include explicit grants of land abilities that include mana abilities.
+    if re.search(
+        r"\b(?:has|have) all activated abilities of all "
+        r"(?:lands on the battlefield|land cards in all graveyards|land cards exiled with [^.\n]+)\.",
+        text,
+    ):
+        return {"kind": "mana_producer", "produces": "Any", "amount": 1}
+    # Forest is a basic land type even on a creature token. Use one token as
+    # the estimate when the number created depends on X or prior casts.
+    if re.search(r"(?:^|, )create (?:a|x) 1/1 green forest dryad land creature tokens?\b", text, re.MULTILINE):
+        return {"kind": "mana_producer", "produces": "G", "amount": 1}
+    if "forest land" not in text or "Creature" not in parse_type_line(card_json.get("type_line", ""))[1]:
+        return None
+    # Ashaya includes herself. Yedora returns a dead creature as a new source.
+    # Changing the type of an existing land does not create another source.
+    if (
+        "nontoken creatures you control are forest lands" in text
+        or (
+            "creature you control dies" in text
+            and "face down under its owner's control. it's a forest land." in text
+        )
+    ):
+        return {"kind": "mana_producer", "produces": "G", "amount": 1}
+    return None
+
+
+def has_mana_evidence(card_json: dict[str, Any]) -> bool:
+    """Check for mana in Scryfall, including indirect sources missing produced_mana."""
+    oracle = (card_json.get("oracle_text") or "").lower()
+    produced = card_json.get("produced_mana")
+    if card_json.get("layout") == "modal_dfc":
+        # Top-level produced_mana is the union of separately playable faces.
+        front = (card_json.get("card_faces") or [{}])[0]
+        oracle = (front.get("oracle_text") or oracle.split("//")[0]).lower()
+        produced = front.get("produced_mana")
+    # The controller of the disabled permanent gets its new ability.
+    if re.search(r'\benchanted permanent is a (?:colorless land|treasure artifact) with "\{t\}', oracle):
+        return False
+    if produced or implicit_mana(card_json):
+        return True
+    if re.search(r"\badds? (?:\{[wubrgc]\}|[^.\n]{0,60}\bmana\b)", oracle):
+        return True
+    if re.search(r"\b(?:treasure|gold|powerstone|heartwood|vibranium|land|spawn|scion) tokens?\b", oracle):
+        return True
+    if re.search(r"\bfirebending (?:\d+|x)\b", oracle):
+        return True
+    if "double the amount of each type of unspent mana" in oracle:
+        return True
+    if "enter as a copy of any land on the battlefield" in oracle:
+        return True
+    _, types, subtypes = parse_type_line(card_json.get("type_line", ""))
+    return "Land" in types and (
+        bool({"Plains", "Island", "Swamp", "Mountain", "Forest"}.intersection(subtypes))
+        or "choose a basic land type" in oracle
+        or "copy of any land" in oracle
+        or fetches_land(oracle)
+    )
+
+
+def fixed_tap_mana(card_json: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Net simultaneous output. An empty list means zero gain, None means unknown."""
+    text = card_json.get("oracle_text") or ""
+    if card_json.get("type_line") == "Stickers":
+        return None
+    # The simulator already counts the enchanted or affected land. Replacing
+    # its tap with a choice of colors gives no extra mana. Count only the
+    # increase over a one-mana land, once per representative tap.
+    if (
+        text.lower().count("add ") == 1
+        and "Land" not in parse_type_line(card_json.get("type_line", ""))[1]
+        and not re.search(r"\b(?:treasure|powerstone|gold) tokens?\b", text, re.IGNORECASE)
+    ):
+        grant = re.search(
+            r'^(?:Enchanted land has|(?:Basic lands|Lands) you control have|All lands have|'
+            r'as long as enchanted permanent is a land, it has) '
+            r'"\{T\}: Add (one mana of any color|(?:two|three) mana of any one color|\{([WUBRGC])\}\{\2\})[."]',
+            text,
+            re.IGNORECASE | re.MULTILINE,
+        )
+        if grant:
+            output = grant[1].lower()
+            if output == "one mana of any color":
+                return []
+            color = grant[2].upper() if grant[2] else "Any"
+            amount = 2 if output.startswith("three ") else 1
+            return [{"kind": "mana_producer", "produces": color, "amount": amount}]
+    if "//" in text:
+        return None
+    # Shimmering Grotto and similar sources only gain mana from their colorless
+    # ability. Changing the color of existing mana gives no additional mana.
+    count = text.lower().count("add ")
+    if not count:
+        return None
+    if count > 1:
+        outputs = [line for line in text.splitlines() if "add " in line.lower()]
+        if "{T}: Add {C}." not in outputs:
+            return None
+        outputs.remove("{T}: Add {C}.")
+        for line in outputs:
+            mode = re.fullmatch(r"\{([1-9]\d*)\}, \{T\}: Add ([^.]+)\.", line)
+            if not mode:
+                return None
+            output = mode[2]
+            if output == "one mana of any color" or re.fullmatch(
+                r"\{[WUBRG]\}(?:, \{[WUBRG]\})*,? or \{[WUBRG]\}", output
+            ):
+                amount = 1
+            elif re.fullmatch(r"(?:\{[WUBRGC]\})+", output):
+                amount = output.count("{")
+            elif output == "five mana in any combination of colors":
+                amount = 5
+            else:
+                return None
+            if int(mode[1]) < amount:
+                return None
+        return [{"kind": "mana_producer", "produces": "C", "amount": 1}]
+    # Multiple Mana_producer tags add together in game.
+    match = re.search(
+        r"^\{T\}(?:, Pay \d+ life)?: Add ((?:\{[WUBRGC]\})+)\.(?! Activate only\b)", text, re.MULTILINE
+    )
+    if not match:
+        return None
+    symbols = Counter(re.findall(r"\{([WUBRGC])\}", match[1]))
+    return [
+        {"kind": "mana_producer", "produces": symbol, "amount": amount}
+        for symbol, amount in symbols.items()
+    ]
+
+
+def net_tap_choice(card_json: dict[str, Any]) -> dict[str, Any] | None:
+    """Recognize two common single-mana sources in the goldfish abstraction."""
+    text = card_json.get("oracle_text") or ""
+    # A Signet spends one mana to produce two. Talismans and painlands can
+    # tap for colorless OR one of two colors. Follow Card_db's one-mana choice.
+    match = re.fullmatch(r"\{1\}, \{T\}: Add \{([WUBRG])\}\{([WUBRG])\}\.", text)
+    if not match:
+        match = re.fullmatch(
+            r"\{T\}: Add \{C\}\.\n\{T\}: Add \{([WUBRG])\} or \{([WUBRG])\}\. "
+            r"This (?:artifact|land) deals 1 damage to you\.", text
+        )
+    if not match or match[1] == match[2]:
+        return None
+    return {"kind": "mana_producer", "produces": f"{match[1]}/{match[2]}", "amount": 1}
+
+
+def contradicted_roles(card_json: dict[str, Any]) -> dict[str, str]:
+    """Narrow exclusions for misread clauses. Leave additional effects for review."""
+    text = re.sub(r"\([^()]*\)", "", card_json.get("oracle_text") or "").lower()
+    conflicts = {}
+    if faces := card_json.get("card_faces"):
+        front = (faces[0].get("oracle_text") or "").lower()
+        other = " ".join(face.get("oracle_text") or "" for face in faces[1:]).lower()
+        if re.search(r"\bhaste\b", other) and not re.search(r"\b(?:haste|riot)\b", front):
+            conflicts["Haste"] = "Only another face has haste"
+    # Counting keywords on other creatures doesn't confer them on the source.
+    remainder = re.sub(r"\bnumber of abilities from among [^.]+ found among\b", "", text)
+    if remainder != text:
+        if not re.search(r"\b(?:haste|riot)\b", remainder):
+            conflicts["Haste"] = "Haste occurs only in a list of abilities being counted"
+        if not re.search(
+            r"\b(?:ward|hexproof|shroud|indestructible|protection|prevent|regenerate|shield)\b", remainder
+        ):
+            conflicts["Protection"] = "Counting defensive abilities does not grant them"
+    if (
+        "you would draw a card" in text
+        and "instead" in text
+        and "into" in text
+        and "hand" in text
+        and len(re.findall(r"\bdraw\b", text)) == 1
+        and not re.search(r"\b(?:investigate|discover|connive|learn|clue)\b", text)
+    ):
+        conflicts["Card_draw"] = "Replaces a draw without granting an additional draw"
+    if "collect evidence" in text and not re.search(
+        r"\b(?:draw|draws|library|investigate|clue|discover|connive|learn)\b", text
+    ):
+        conflicts["Card_draw"] = "Collect evidence measures mana value in the graveyard"
+    if "exile them in a face-down pile" in text and "shuffle that pile" in text:
+        conflicts["Tutor"] = "The shuffled, exiled pile gives no immediate access to a selected card"
+
+    # Look for a second effect before discarding either interaction role.
+    rest = re.sub(r"\bgets? -[\dx]+/-0\b", "", text)
+    # Exiling the source before the colon pays for an ability, as on Plaza of Heroes.
+    # Legendary permanents can refer to themselves by their name or short name.
+    name = (card_json.get("name") or "").lower().split("//")[0].strip()
+    sources = [r"this (?:land|artifact|creature|enchantment)"]
+    if name:
+        sources.extend([re.escape(name), re.escape(name.split(",")[0])])
+    rest = re.sub(r"\bexile (?:" + "|".join(sources) + r"):", "", rest)
+    if rest != text:
+        rest = re.sub(r"\bput an enlightened counter on target angel\.", "", rest)
+        rest = re.sub(
+            r"\bwhen it's put into a graveyard this turn, return that card to the battlefield "
+            r"under its owner's control\.", "", rest,
+        )
+    # Watching another player's sacrifice is different from causing it.
+    rest = re.sub(
+        r"\bwhenever an opponent sacrifices [^,.\n]+, "
+        r"(?:this creature deals \d+ damage to them|that player gets [\w-]+ poison counters?)\.",
+        "", rest,
+    )
+    rest = re.sub(
+        r"\bexile (?:up to \w+ )?target (?:player's |opponent's |(?:\w+ ){0,2}cards? from [^.\n]{0,24})"
+        r"graveyards?\b", "", rest
+    )
+    if rest != text:
+        rest = re.sub(r"\bcards? put into their graveyard\b", "", rest)
+    rest = re.sub(
+        r"\breturn (?:another )?target [^.\n]{0,55}you (?:both own and )?control "
+        r"to (?:its owner's|your) hand\b", "", rest
+    )
+    rest = re.sub(
+        r"\bdestroy target (?:artifact, creature, or land|artifact|creature|land|permanent) you control\b",
+        "", rest,
+    )
+    rest = re.sub(
+        r"\bthis creature fights another target creature you control\."
+        r"(?: when this creature dies this turn, return it to the battlefield transformed under your control\.)?",
+        "", rest,
+    )
+    # Twisted Reflection can apply its power penalty before switching power and toughness.
+    if rest != text and not re.search(
+        r"\b(?:destroy|exile|return|put|shuffle|sacrifice|fight|damage|airbend|remove|annihilator|flanking)\w*\b"
+        r"|/-[1-9x]|toughness 0/0|(?:and|or) (?:another )?target"
+        r"|\bswitch [^.\n]*power and toughness\b", rest
+    ):
+        for role in ("Removal", "Board_wipe"):
+            conflicts[role] = "No opposing permanent is removed, damaged or reduced in toughness"
+    return conflicts
+
+
+def required_interactions(card_json: dict[str, Any]) -> dict[str, str]:
+    """Recognize effects easily missed by literal searches for destruction or exile."""
+    if card_json.get("type_line") == "Stickers":
+        return {}
+    text = (card_json.get("oracle_text") or "").lower()
+    if card_json.get("layout") == "modal_dfc":
+        text = text.split("//")[0]
+    roles = {}
+    # Unbounded groups include older wording without "all" or "each".
+    if re.search(
+        r'(?:^|[.,:•—"\n]|\band\b)\s*'
+        r"(?:(?:all |other )?(?:non[\w-]+ |white |blue |black |red |green )?creatures"
+        r"(?: with flying)?(?: your opponents control| you don't control"
+        r"| (?:target opponent|target player|defending player|enchanted player) controls)?"
+        r"|creature tokens) get [+\-−]?(?:\d+|x)/[\-−](?:[1-9]\d*|x)\b",
+        text,
+    ):
+        roles["Board_wipe"] = "Toughness loss for an entire creature class"
+    # A clause starting with "this creature" would only damage the source.
+    for subject in re.findall(
+        r"(?:^|[.:•—\n])\s*(target|each)(?: tapped)? creature deals "
+        r"(?:(?:\d+|x) )?damage(?: equal to its power)? to itself\b",
+        text,
+    ):
+        roles["Removal" if subject == "target" else "Board_wipe"] = "Creature damages itself"
+    # Require a printed ability or an explicit grant. A card can also mention a
+    # keyword when counting abilities or causing another card to lose it.
+    if re.search(
+        r"(?:^|; |^(?:flying|haste|shroud), |\b(?:has|have|gains?) (?:trample and )?)"
+        r"(?:annihilator (?:[1-9]\d*|x)|flanking)\b",
+        text, re.MULTILINE,
+    ):
+        roles["Removal"] = "Attack forces sacrifice or a blocker loses toughness"
+    # Removing a planeswalker's last loyalty counter puts it into the graveyard.
+    if re.search(
+        r"\bremove all counters from (?:up to one )?target (?:nonland )?permanent(?: or opponent)?\.",
+        text,
+    ):
+        roles["Removal"] = "Can remove all loyalty from an opposing planeswalker"
+    if "remove all counters from all permanents" in text:
+        roles["Board_wipe"] = "Removes all loyalty from every planeswalker"
+    if "the owner of target nonland permanent puts it on their choice of the top or bottom of their library" in text:
+        roles["Removal"] = "The owner chooses where in the library the permanent goes"
+    if 'enchanted permanent has "at the beginning of your end step, sacrifice this permanent' in text:
+        roles["Removal"] = "The enchanted permanent's controller must sacrifice it"
+    if re.search(r"\b(?:target|each) opponent blights (?:[1-9]\d*|x)\b", text):
+        roles["Removal"] = "An opponent must put negative counters on a creature they control"
+    if re.search(
+        r"\b(?:that source's controller sacrifices that many permanents|"
+        r"target players each lose \d+ life and sacrifice a creature|"
+        r"each player whose coin comes up tails sacrifices a creature) of their choice\b",
+        text,
+    ):
+        roles["Removal"] = "An opposing player can be forced to sacrifice a permanent"
+    if re.search(
+        r"\beach (?:blocking|blocked) creature is sacrificed by its controller\b|"
+        r"\beach player [^.\n]+, then sacrifices all artifacts they control\b",
+        text,
+    ):
+        roles["Board_wipe"] = "A whole class of permanents is sacrificed"
+    return roles
+
+
+def shock_or_bond_land(oracle: str) -> bool:
+    """Only the entry condition matters. Paying life to activate a land is unrelated."""
+    oracle = oracle.lower().replace("enters the battlefield", "enters")
+    return (
+        "enters tapped unless you have two or more opponents" in oracle
+        or ("you may pay 2 life. if you don't," in oracle and "enters tapped" in oracle)
+    )
+
+
+def conditional_land_tapped(oracle: str) -> bool | None:
+    """Goldfish estimates the opening turns of a multiplayer game."""
+    text = oracle.split("//")[0].lower().replace("enters the battlefield", "enters")
+    if shock_or_bond_land(text):
+        return False
+    if "enters tapped unless " in text:
+        return not (
+            "unless you control two or fewer other lands" in text
+            or "unless it's your first, second, or third turn" in text
+        )
+    return None
+
+
 def deterministic_abilities(card_json: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
     """Return (abilities, needs_llm). Handles simple lands & keywords with 0 LLM tokens."""
     type_line = card_json.get("type_line", "")
@@ -253,8 +594,18 @@ def deterministic_abilities(card_json: dict[str, Any]) -> tuple[list[dict[str, A
     supertypes, card_types, _ = parse_type_line(type_line)
     abilities: list[dict[str, Any]] = []
 
+    # Sticker sheets are legal auxiliary objects, not spells or permanents.
+    if type_line == "Stickers":
+        return [], False
+
     if "haste" in keywords:
-        abilities.append({"kind": "haste"})
+        # A front face can grant haste to someone else while the back has it.
+        faces = card_json.get("card_faces")
+        if not faces or re.search(r"(?:^|, )haste\b", faces[0].get("oracle_text") or "", re.I | re.M):
+            abilities.append({"kind": "haste"})
+
+    if choice := net_tap_choice(card_json):
+        return abilities + [choice], False
 
     # Fast-path: pure basic land
     if "Basic" in supertypes and "Land" in card_types:
@@ -263,33 +614,36 @@ def deterministic_abilities(card_json: dict[str, Any]) -> tuple[list[dict[str, A
             abilities.append({"kind": "mana_producer", "produces": "/".join(produced), "amount": 1})
         return abilities, False
 
-    # Fast-path: pure fetchlands (sacrifice to search library for a land)
+    # Only skip classification when every line is accounted for. Short lands
+    # can still have protection, removal or a second activated ability.
     if "Land" in card_types:
         low = oracle.lower()
-        if (
-            "sacrifice" in low
-            and "search your library" in low
-            and "onto the battlefield" in low
-            and "{t}: add" not in low
-        ):
+        if "sacrifice" in low and fetches_land(low) and "{t}: add" not in low:
             abilities.append({"kind": "mana_producer", "produces": "Any", "amount": 1})
             if "onto the battlefield tapped" in low and "unless" not in low:
                 abilities.append({"kind": "enters_tapped"})
-            return abilities, False
+            return abilities, len(oracle.splitlines()) != 1
 
-    # Fast-path: simple tap-for-mana land with no complex triggers
-    if "Land" in card_types and len(oracle) < 120:
-        low = oracle.lower()
-        if "enters tapped" in low or "enters the battlefield tapped" in low:
-            if "unless" not in low and "pay 2 life" not in low and "two or more opponents" not in low:
-                abilities.append({"kind": "enters_tapped"})
-        produced = card_json.get("produced_mana", [])
-        if "add one mana of any color" in low:
-            abilities.append({"kind": "mana_producer", "produces": "Any", "amount": 1})
-            return abilities, False
-        if produced and "search your library" not in low and "draw" not in low:
-            abilities.append({"kind": "mana_producer", "produces": "/".join(produced), "amount": 1})
-            return abilities, False
+        lines = []
+        name = re.escape(card_json.get("name", "").split(",")[0])
+        for line in oracle.splitlines():
+            if re.fullmatch(rf"(?:This land|{name}) enters (?:the battlefield )?tapped(?: unless [^.]+)?\.", line):
+                if conditional_land_tapped(line) is not False:
+                    abilities.append({"kind": "enters_tapped"})
+            elif not shock_or_bond_land(line):
+                lines.append(line.removeprefix("(").removesuffix(")"))
+        if lines and all(re.fullmatch(
+            r"(?:\{\d+\}, )?\{T\}(?:, Pay \d+ life)?: Add [^.]+\.(?: Spend this mana [^.]+\.)?", line
+        ) for line in lines):
+            if fixed := fixed_tap_mana({"oracle_text": "\n".join(lines)}):
+                return abilities + fixed, False
+        if len(lines) == 1:
+            tap = lines[0]
+            if tap == "{T}: Add one mana of any color.":
+                return abilities + [{"kind": "mana_producer", "produces": "Any", "amount": 1}], False
+            if re.fullmatch(r"\{T\}: Add \{[WUBRG]\}(?:, \{[WUBRG]\})*,? or \{[WUBRG]\}\.", tap):
+                colors = re.findall(r"\{([WUBRG])\}", tap)
+                return abilities + [{"kind": "mana_producer", "produces": "/".join(colors), "amount": 1}], False
 
     # Fast-path: vanilla creature with empty oracle text
     if not oracle.strip():
@@ -300,8 +654,9 @@ def deterministic_abilities(card_json: dict[str, Any]) -> tuple[list[dict[str, A
 
 def card_to_sexp(card_json: dict[str, Any], abilities: list[dict[str, Any]]) -> str:
     name = card_json["name"].split("//")[0].strip()
-    mana_cost = parse_mana_cost(card_json.get("mana_cost", ""))
-    cmc = sum(mana_cost.values())
+    mana_cost, front_value = mana_cost_to_sexp(card_json.get("mana_cost", ""))
+    # Scryfall supplies the combined mana value for split cards and meld results.
+    cmc = safe_int(card_json.get("cmc"), front_value)
     supertypes, card_types, subtypes = parse_type_line(card_json.get("type_line", ""))
     power = parse_pt(card_json.get("power"))
     toughness = parse_pt(card_json.get("toughness"))
@@ -318,10 +673,7 @@ def card_to_sexp(card_json: dict[str, Any], abilities: list[dict[str, Any]]) -> 
     t_sexp = "()" if toughness is None else f"({toughness})"
     return (
         f"((name {sexp_atom(name)}) "
-        f"(mana_cost ((generic {mana_cost['generic']}) (white {mana_cost['white']}) "
-        f"(blue {mana_cost['blue']}) (black {mana_cost['black']}) "
-        f"(red {mana_cost['red']}) (green {mana_cost['green']}) "
-        f"(colorless {mana_cost['colorless']}))) "
+        f"(mana_cost {mana_cost}) "
         f"(cmc {cmc}) "
         f"(supertypes ({' '.join(supertypes)})) "
         f"(card_types ({' '.join(card_types)})) "
@@ -400,7 +752,7 @@ def classify_with_llm(
             f"reasoning_content_chars={rc_len}, max_tokens={max_tokens}); try raising --max-tokens"
         )
     parsed = extract_json_object(content)
-    abilities = parsed.get("abilities", [])
+    abilities = parsed.get("abilities")
     if not isinstance(abilities, list):
         raise ValueError(f"'abilities' is not a list: {parsed!r}")
     return abilities, tokens
@@ -592,7 +944,8 @@ def normalize_scryfall_card(card_json: dict[str, Any]) -> dict[str, Any]:
     if isinstance(faces, list) and faces:
         front = faces[0]
         merged = dict(card_json)
-        if not merged.get("mana_cost") and front.get("mana_cost"):
+        # An explicit empty cost is meaningful on a land with an Adventure.
+        if isinstance(front.get("mana_cost"), str):
             merged["mana_cost"] = front["mana_cost"]
         if not merged.get("oracle_text"):
             face_texts = [f.get("oracle_text", "") for f in faces if f.get("oracle_text")]
@@ -626,26 +979,47 @@ def sanitize_abilities(card_json: dict[str, Any], abilities: list[dict[str, Any]
     oracle = (card_json.get("oracle_text") or "").lower()
     _, card_types, _ = parse_type_line(card_json.get("type_line", ""))
     is_land = "Land" in card_types
+    tapped = conditional_land_tapped(oracle) if is_land else None
+    fixed = fixed_tap_mana(card_json)
+    choice = net_tap_choice(card_json) or implicit_mana(card_json)
+    conflicts = contradicted_roles(card_json)
     cleaned: list[dict[str, Any]] = []
     for ab in abilities:
         if not isinstance(ab, dict):
             continue
         ab = dict(ab)
         kind = str(ab.get("kind", "")).strip().lower()
+        role = ab.get("interaction_kind") if kind == "interaction" else kind
+        if str(role).strip().capitalize() in conflicts:
+            continue
+        # A sole fixed output replaces any model guesses about colors and quantity.
+        # Counters, cost reduction and unrelated library searches supply no mana.
+        if kind == "mana_producer" and (fixed is not None or choice or not has_mana_evidence(card_json)):
+            continue
         # Non-basic land ramp (Three Visits, Farseek, Skyshroud Claim) never mentions "basic"
         if kind == "ramp":
             if is_land:
                 # Lands don't resolve spell Ramp in edh-sim; convert pure fetchlands to mana_producer
                 continue
-            if ab.get("basic_only") is True and "basic" not in oracle:
+            if ab.get("basic_only") is True and not re.search(r"\bbasic\b", oracle):
                 ab["basic_only"] = False
-        # Conditional shocklands / bondlands enter untapped in Commander play
-        if kind == "enters_tapped" and ("pay 2 life" in oracle or "two or more opponents" in oracle):
+        if kind == "enters_tapped" and tapped is not None:
             continue
         cleaned.append(ab)
+    if tapped:
+        cleaned.append({"kind": "enters_tapped"})
+    if fixed is not None:
+        cleaned.extend(fixed)
+    elif choice:
+        cleaned.append(choice)
+    for interaction in required_interactions(card_json):
+        if not any(ability_to_sexp(ab) == f"(Interaction {interaction})" for ab in cleaned):
+            cleaned.append({"kind": "interaction", "interaction_kind": interaction.lower()})
     # Ensure fetchlands that somehow slipped past fast-path still produce mana
-    if is_land and "search your library" in oracle and not any(
-        str(a.get("kind", "")).lower() == "mana_producer" for a in cleaned
+    if (
+        is_land
+        and fetches_land(oracle)
+        and not any(str(a.get("kind", "")).lower() == "mana_producer" for a in cleaned)
     ):
         cleaned.append({"kind": "mana_producer", "produces": "Any", "amount": 1})
         if "onto the battlefield tapped" in oracle and "unless" not in oracle:
@@ -923,14 +1297,14 @@ def main() -> int:
                 sexp, _abs, toks, err = fut.result()
                 done_count += 1
                 total_toks += toks
-                if err:
+                if err is not None:
                     errors += 1
                     print(
-                        f"Warning ({name}): LLM error ({err}); fell back to deterministic tags",
+                        f"Skipped {name!r} after classification failed ({err}). Retry with --resume.",
                         file=sys.stderr,
                         flush=True,
                     )
-                if out_fh is not None:
+                elif out_fh is not None:
                     out_fh.write(sexp + "\n")
                     out_fh.flush()
                 else:
@@ -941,7 +1315,7 @@ def main() -> int:
                     tok_rate = total_toks / max(elapsed, 1e-6)
                     print(
                         f"Progress: {done_count}/{total} cards ({rate:.2f} cards/s, "
-                        f"{tok_rate:.1f} tok/s, {errors} fallbacks, {elapsed:.1f}s elapsed)",
+                        f"{tok_rate:.1f} tok/s, {errors} skipped, {elapsed:.1f}s elapsed)",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -952,11 +1326,11 @@ def main() -> int:
     elapsed = time.perf_counter() - t0
     if args.out:
         print(
-            f"Compiled {done_count} cards to {args.out} in {elapsed:.2f}s "
-            f"({errors} fallbacks, {total_toks} completion tokens)",
+            f"Compiled {done_count - errors} cards to {args.out} in {elapsed:.2f}s "
+            f"({errors} skipped, {total_toks} completion tokens)",
             file=sys.stderr,
         )
-    return 0
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":

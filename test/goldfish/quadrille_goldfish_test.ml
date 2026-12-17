@@ -811,8 +811,8 @@ let%expect_test "loading, validating, and goldfishing all 4 Bracket 3 playgroup 
       (commander "Zedruu the Greathearted")
       (issues ())
       (lands       34)
-      (ramp        17)
-      (draw        24)
+      (ramp        15)
+      (draw        29)
       (interaction 18)
       (cmdr_cast_turn ())
       (t5_mana 5))
@@ -821,31 +821,31 @@ let%expect_test "loading, validating, and goldfishing all 4 Bracket 3 playgroup 
       (commander "Liesa, Shroud of Dusk")
       (issues ())
       (lands       34)
-      (ramp        14)
-      (draw        15)
-      (interaction 19)
-      (cmdr_cast_turn (2))
+      (ramp        11)
+      (draw        16)
+      (interaction 24)
+      (cmdr_cast_turn (3))
       (t5_mana 7))
     (Seat_2
       (deck      "Ghyrson Starn Izzet Pingers")
       (commander "Ghyrson Starn, Kelermorph")
       (issues ())
       (lands       35)
-      (ramp        13)
-      (draw        22)
-      (interaction 17)
-      (cmdr_cast_turn (4))
-      (t5_mana 7))
+      (ramp        11)
+      (draw        23)
+      (interaction 27)
+      (cmdr_cast_turn (3))
+      (t5_mana 4))
     (Seat_3
       (deck      "Golbez Dimir Artifacts")
       (commander "Golbez, Crystal Collector")
       (issues ())
       (lands       33)
-      (ramp        15)
-      (draw        19)
-      (interaction 23)
+      (ramp        13)
+      (draw        23)
+      (interaction 24)
       (cmdr_cast_turn (2))
-      (t5_mana 5))
+      (t5_mana 4))
     |}]
 
 let%expect_test "regressions: partner surplus to mainboard, tight Creature-Elf inline spec, inferred pod warning, and multi-color hold-interaction" =
@@ -928,10 +928,37 @@ let%expect_test "regressions: partner surplus to mainboard, tight Creature-Elf i
       (tight_elf_subtypes (Elf))
       (tight_elf_ramp          true)
       (has_inferred_warning    true)
-      (zedruu_hold_cmdr_rate   0.8667)
-      (zedruu_hold_t5_cmdr_out 0.5733)
-      (zedruu_hold_t5_inter_up 0.6033))
+      (zedruu_hold_cmdr_rate   0.83)
+      (zedruu_hold_t5_cmdr_out 0.4667)
+      (zedruu_hold_t5_inter_up 0.6333))
     |}]
+
+let%expect_test "catalog mana sources contribute only their spendable output" =
+  let catalog =
+    Card_db.load_sexp_catalog "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
+  in
+  let deck =
+    Deck.of_pod_file ~catalog ~seat:0 "../../data/playgroup_pod.json" |> Or_error.ok_exn
+  in
+  let base = Game_state.init_solitaire ~seed:42 deck in
+  let available name =
+    let source = Card_db.find ~catalog name |> Option.value_exn in
+    let state = Game_state.enter_battlefield ~tapped_override:false base 0 source in
+    Game_state.potential_mana_pool state 0
+  in
+  let total name = Mana.Pool.total (available name) in
+  require_equal (module Int) 1 (total "Talisman of Creativity");
+  require_equal (module Int) 1 (total "Izzet Signet");
+  require_equal (module Int) 2 (total "Ancient Tomb");
+  require_equal (module Int) 0 (total "Eye of Ugin");
+  require_equal (module Int) 0 (total "Imprisoned in the Moon");
+  require_equal (module Int) 0 (total "Minimus Containment");
+  let chamber = available "Simic Growth Chamber" in
+  require_equal (module Int) 2 (Mana.Pool.total chamber);
+  require (Mana.Pool.can_pay chamber (Mana.Cost.of_string_exn "{G}{U}"));
+  require (not (Mana.Pool.can_pay chamber (Mana.Cost.of_string_exn "{G}{G}")));
+  [%expect {| |}]
+;;
 
 let%expect_test "Bracket_eval: goldfish velocity tie-in populates mana & combo clocks" =
   let cat = Card_db.load_sexp_catalog "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn in

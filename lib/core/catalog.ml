@@ -474,11 +474,19 @@ module Traits = struct
 end
 
 let infer_abilities_from_metadata (meta : Card_metadata.t) : Ability.t list =
-  let low = String.lowercase meta.oracle_text in
+  let front =
+    Option.value_map (Card_metadata.front_face meta) ~default:meta.oracle_text ~f:(fun f ->
+      f.oracle_text)
+    |> String.lowercase
+  in
+  let low = if Card_metadata.is_mdfc meta then front else String.lowercase meta.oracle_text in
   let has sub = String.is_substring low ~substring:sub in
   let abilities = Queue.create () in
   if
     List.mem meta.keywords Card_metadata.Keyword.Haste ~equal:Card_metadata.Keyword.equal
+    && (List.is_empty meta.faces
+        || List.exists (String.split_on_chars front ~on:[ ','; '\n' ]) ~f:(fun part ->
+          String.is_prefix (String.strip part) ~prefix:"haste"))
   then Queue.enqueue abilities Ability.Haste;
   let production_from_identity () =
     match Color_identity.to_list meta.color_identity with
@@ -495,11 +503,14 @@ let infer_abilities_from_metadata (meta : Card_metadata.t) : Ability.t list =
     in
     let amount = if has "{c}{c}" || has "two mana" then 2 else 1 in
     Queue.enqueue abilities (Ability.Mana_producer { produces = prod; amount });
+    (* Match compile_catalog's opening-board estimate for conditional lands. *)
+    let entry substring = String.is_substring front ~substring in
     if
-      (has "enters tapped" || has "enters the battlefield tapped")
-      && (not (has "unless"))
-      && (not (has "pay 2 life"))
-      && not (has "two or more opponents")
+      (entry "enters tapped" || entry "enters the battlefield tapped")
+      && not (entry "unless you control two or fewer other lands")
+      && not (entry "unless it's your first, second, or third turn")
+      && not (entry "unless you have two or more opponents")
+      && not (entry "you may pay 2 life. if you don't,")
     then Queue.enqueue abilities Ability.Enters_tapped)
   else (
     (* Nonland mana producers (rocks / dorks / rituals) *)

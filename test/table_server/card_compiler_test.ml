@@ -745,8 +745,8 @@ let%expect_test "End-to-end WS Import_deck -> Compile_missing_cards -> disk over
     return ());
   [%expect
     {|
-    Before compile: missing_catalog=3 missing_rules=2 runtime=0
-    Compile result: progress_frames>=1=true catalog_added=3 rules_compiled=2 rules_failed=0
+    Before compile: missing_catalog=2 missing_rules=2 runtime=0
+    Compile result: progress_frames>=1=true catalog_added=2 rules_compiled=2 rules_failed=0
     After compile: missing_catalog=0 missing_rules=0 runtime=2
     Overlay files persisted: catalog=true cr_dsl=true
     Reloaded manager coverage: missing_catalog=0 missing_rules=0 runtime=2

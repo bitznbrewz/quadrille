@@ -4,7 +4,7 @@
     - Exact min-cost bipartite pip solver (anti-greedy tests for hybrid, twobrid, snow, Phyrexian, {C}, {X})
     - Card_metadata parsing (type lines, MDFC, Split, Adventure, Transform, Scryfall JSON, pod JSON)
     - Decklist parsing (Moxfield, Archidekt, MTGO, partners, inline specs, playgroup_pod.json)
-    - Fast O(1) 6,026-card Catalog indexing, trait extraction, and 400-card pod coverage audit *)
+    - Fast O(1) Catalog indexing, trait extraction, and 400-card pod coverage audit *)
 
 open! Core
 open Expect_test_helpers_core
@@ -252,6 +252,25 @@ let%expect_test "Exact bipartite pip solver avoids greedy failures across hybrid
     |}]
 ;;
 
+let%expect_test "A land with an Adventure keeps its empty front-face cost" =
+  let card =
+    Yojson.Safe.from_string
+      {|
+      { "name": "Land // Adventure", "layout": "adventure", "mana_cost": "{2}{B}",
+        "card_faces": [
+          { "name": "Land", "type_line": "Land", "mana_cost": "" },
+          { "name": "Adventure", "type_line": "Sorcery — Adventure", "mana_cost": "{2}{B}" }
+        ] }
+      |}
+    |> Card_metadata.of_scryfall_json
+    |> Or_error.ok_exn
+  in
+  require_equal (module Mana_cost) Mana_cost.zero card.mana_cost;
+  require_equal (module Int) 0 card.cmc;
+  require_equal (module Int) 3 (Card_metadata.Face.mana_value (List.last_exn card.faces));
+  [%expect {| |}]
+;;
+
 let%expect_test "Card_metadata MDFC, Split, Adventure, Transform, and Extort reminder handling" =
   let mdfc_json =
     Yojson.Safe.from_string
@@ -429,11 +448,22 @@ let%expect_test "Decklist parser handles Moxfield, Archidekt, partners, sideboar
     |}]
 ;;
 
-let%expect_test "Catalog loads 10,010-card sexp, extracts traits, and audits all 400 playgroup pod cards" =
+let%expect_test "Catalog loads Commander snapshot, extracts traits, and audits all 400 playgroup pod cards" =
   let catalog =
     Catalog.load_sexp_file "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
   in
-  let sol_ring = Catalog.find catalog "sol ring" |> Option.value_exn in
+  let lookup name = Catalog.find catalog name |> Option.value_exn in
+  let discovery = lookup "Discovery // Dispersal" in
+  require_equal (module Int) 7 discovery.cmc;
+  require_equal (module String) "{1}{U/B}" (Mana.Cost.to_string discovery.mana_cost);
+  require_equal (module Int) 1 (lookup "Icehide Golem").mana_cost.snow;
+  let reaper = lookup "Reaper of Night // Harvest Fear" in
+  require_equal (module String) "{5}{B}{B}" (Mana.Cost.to_string reaper.mana_cost);
+  let wastes = Catalog.Traits.of_entry (lookup "Snow-Covered Wastes") in
+  require_equal (module Int) 1 wastes.max_mana_produced;
+  let sheet = lookup "Ancestral Hot Dog Minotaur" in
+  require (List.is_empty sheet.card_types && List.is_empty sheet.abilities);
+  let sol_ring = lookup "sol ring" in
   let sol_traits = Catalog.Traits.of_entry sol_ring in
   let pod = Decklist.Pod.of_file "../../data/playgroup_pod.json" |> Or_error.ok_exn in
   let audit = Catalog.audit_pod catalog pod in
@@ -456,7 +486,7 @@ let%expect_test "Catalog loads 10,010-card sexp, extracts traits, and audits all
         (per_seat : (string * string * int * int * int * int) list)];
   [%expect {|
     ("catalog & pod audit"
-      (catalog_size  10010)
+      (catalog_size  32654)
       (sol_ring_rock true)
       (sol_ring_mana 2)
       (sol_ring_roles (Mana_producer Ramp))
@@ -471,6 +501,185 @@ let%expect_test "Catalog loads 10,010-card sexp, extracts traits, and audits all
         (Seat_2 "Ghyrson Starn Izzet Pingers"    100 100 0 0)
         (Seat_3 "Golbez Dimir Artifacts"         100 100 0 0))))
     |}]
+;;
+
+let check_catalog_abilities catalog expected names =
+  let sorted = List.sort ~compare:Catalog.Ability.compare in
+  List.iter names ~f:(fun name ->
+    let actual = (Catalog.find catalog name |> Option.value_exn).abilities in
+    if not (List.equal Catalog.Ability.equal (sorted expected) (sorted actual))
+    then
+      print_s
+        [%message
+          (name : string)
+            (expected : Catalog.Ability.t list)
+            (actual : Catalog.Ability.t list)])
+;;
+
+let%expect_test "Reviewed catalog abilities exclude all 38 confirmed false positives" =
+  let catalog =
+    Catalog.load_sexp_file "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
+  in
+  let check = check_catalog_abilities catalog in
+  (* Energy, tickets, upkeep costs and changing another land's output produce no mana. *)
+  check
+    []
+    [ "Aerialephant"
+    ; "Aether Meltdown"
+    ; "Ambassador Blorpityblorpboop"
+    ; "Awaken the Ancient"
+    ; "Demonic Tourist Laser"
+    ; "Evil Presence"
+    ; "Glassblower's Puzzleknot"
+    ; "Harvest Mage"
+    ; "Hexgold Slith"
+    ; "Highspire Infusion"
+    ; "Hightide Hermit"
+    ; "Island of Wak-Wak"
+    ; "Janjeet Sentry"
+    ; "Phyrexian Midway Bamboozle"
+    ; "Quarum Trench Gnomes"
+    ; "Reservoir Walker"
+    ; "Sage of Shaila's Claim"
+    ; "Stiltstrider"
+    ; "Thriving Skyclaw"
+    ; "Tundra Kavu"
+    ; "Voltaic Brawler"
+    ; "Voltstorm Angel"
+    ];
+  (* Draw replacements and collecting evidence grant no extra draws. *)
+  check
+    []
+    [ "Memory Vampire"
+    ; "Parallel Thoughts"
+    ; "Pavel Chekov, First Posting"
+    ; "Tomorrow, Azami's Familiar"
+    ];
+  (* Power reduction, self-bounce and graveyard exile leave opposing permanents in play. *)
+  check [] [ "Downsize"; "Ego Erasure"; "Guardians of Koilos"; "Ravenous Trap" ];
+  check [ Interaction Removal ] [ "Cyclops Superconductor"; "Dynavolt Tower" ];
+  check
+    [ Interaction Protection ]
+    [ "Chicken Troupe"
+    ; "Consul's Shieldguard"
+    ; "Escape Routes"
+    ; "Halls of Mist"
+    ; "Narrow Escape"
+    ; "Sphinx of the Guildpact"
+    ];
+  [%expect {| |}]
+;;
+
+let%expect_test "Audit checks amounts, recipients and implicit effects in both catalog groups" =
+  let catalog =
+    Catalog.load_sexp_file "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
+  in
+  let check = check_catalog_abilities catalog in
+  let mana produces amount = Catalog.Ability.Mana_producer { produces; amount } in
+  let entry name = Catalog.find catalog name |> Option.value_exn in
+  List.iter
+    [ "Midgar, City of Mako"
+    ; "Lindblum, Industrial Regency"
+    ; "Ishgard, the Holy See"
+    ; "Jidoor, Aristocratic Capital"
+    ; "Zanarkand, Ancient Metropolis"
+    ]
+    ~f:(fun name -> require_equal (module Mana_cost) Mana_cost.zero (entry name).mana_cost);
+  check [] [ "Imprisoned in the Moon"; "Minimus Containment" ];
+  check [ mana Colorless 1; Interaction Removal ] [ "Moonsnare Prototype" ];
+  check [ Interaction Removal ] [ "Nettlevine Blight" ];
+  check [ Enters_tapped; Interaction Protection; mana Any_color 3 ] [ "Lotus Field" ];
+  (* The simulator adds simultaneous outputs. Alternatives only supply one mana. *)
+  check [ mana Colorless 2 ] [ "Ancient Tomb" ];
+  check [ mana Colorless 3 ] [ "Thran Dynamo" ];
+  check [ mana Colorless 1 ] [ "Shimmering Grotto"; "Hidden Grotto"; "Conduit Pylons" ];
+  check [ mana Any_color 1 ] [ "Mana Reflection"; "Mirran Safehouse" ];
+  check [ mana Any_color 2 ] [ "Nyxbloom Ancient"; "Virtue of Strength" ];
+  check [ Enters_tapped; mana Colorless 2 ] [ "Untaidake, the Cloud Keeper" ];
+  check
+    [ Enters_tapped; mana (Fixed Green) 1; mana (Fixed Blue) 1 ]
+    [ "Simic Growth Chamber" ];
+  List.iter [ "Cavern of Souls"; "Talisman of Curiosity" ] ~f:(fun name ->
+    require_equal (module Int) 1 (Catalog.Entry.max_mana_produced (entry name)));
+  check [] [ "Dark Depths"; "Abundance"; "Eye for an Eye"; "Whirler Virtuoso" ];
+  check [ Interaction Protection ] [ "Kruphix, God of Horizons"; "Vren, the Relentless" ];
+  check [ Tutor { target = Creature; to_hand = true } ] [ "Eye of Ugin" ];
+  check [ mana (Fixed Black) 1 ] [ "Bubbling Muck" ];
+  check
+    [ mana (Fixed Green) 1 ]
+    [ "Ashaya, Soul of the Wild"
+    ; "Yedora, Grave Gardener"
+    ; "Jyoti, Moag Ancient"
+    ; "Awaken the Woods"
+    ; "Staff of Titania"
+    ; "Jaheira, Friend of the Forest"
+    ];
+  check [ Card_draw 1 ] [ "Abundant Growth"; "Urban Utopia" ];
+  check [ mana Any_color 1 ] [ "Gift of Paradise"; "Cryptolith Rite"; "A Realm Reborn" ];
+  check [ mana Colorless 1 ] [ "Riftstone Portal"; "Nexos" ];
+  check [] [ "Joiner Adept"; "Masked Bandits" ];
+  check [ mana Any_color 1; Interaction Protection ] [ "Plaza of Heroes" ];
+  check
+    [ Interaction Protection ]
+    [ "The Book of Exalted Deeds"; "Melira, the Living Cure"; "Sacred Ground" ];
+  check
+    [ Interaction Removal ]
+    [ "Phyrexian Obliterator"; "Goblin Assassin"; "High Perfect Morcant"; "Land Equilibrium" ];
+  check [ Interaction Board_wipe ] [ "Tide of War"; "Scrap Mastery" ];
+  check [ mana (Fixed Red) 5 ] [ "Sozin's Comet" ];
+  check [ mana (Fixed Red) 2 ] [ "Fire Nation Attacks" ];
+  check [ mana Colorless 1; Interaction Removal ] [ "Dust Bowl" ];
+  check [ Card_draw 1 ] [ "Wheel and Deal"; "Odric, Blood-Cursed"; "Six" ];
+  check [ Enters_tapped; Card_draw 1 ] [ "Watcher for Tomorrow" ];
+  check [ Card_draw 7 ] [ "Game Plan" ];
+  check [ Card_draw 1; Interaction Removal ] [ "Chandra, Fire Artisan" ];
+  check [ Card_draw 1 ] [ "Jace, Architect of Thought"; "The Royal Scions" ];
+  check [ Interaction Removal ] [ "Submerge"; "Grim Poppet"; "Galvanic Discharge" ];
+  check [ Interaction Removal ] [ "Crackle with Power"; "Jaya's Immolating Inferno" ];
+  check [ Interaction Removal ] [ "Twisted Reflection" ];
+  check [ Interaction Removal ] [ "Justice Strike"; "Kiku's Shadow"; "Repentance" ];
+  check [ Interaction Removal ] [ "Circle of Flame"; "Crash Landing" ];
+  check [ Interaction Removal ] [ "Moonlight Hunt"; "Grim Contest"; "Goblin Welder" ];
+  check [ Interaction Removal ] [ "Overburden"; "Mana Breach"; "Blood Clock" ];
+  check [ Interaction Removal ] [ "Eldrazi Ravager"; "Benalish Cavalry"; "Strategic Betrayal" ];
+  check [ Interaction Removal ] [ "Bane of Bala Ged"; "Ulamog's Crusher" ];
+  check [ Card_draw 4; Interaction Removal ] [ "Kozilek, Butcher of Truth" ];
+  check [ mana Any_color 1 ] [ "Bloodroot Apothecary" ];
+  check [] [ "Vengeful Tracker" ];
+  check [ mana Any_color 2 ] [ "Golden Guardian" ];
+  check [ Interaction Removal ] [ "Vampire Hexmage"; "Hex Parasite" ];
+  check [ Interaction Board_wipe ] [ "Thief of Blood" ];
+  check [ Interaction Protection; Interaction Counterspell ] [ "Time Stop"; "Mandate of Peace" ];
+  check [ Interaction Protection ] [ "Malakir Rebirth"; "Feign Death"; "Eldrazi Displacer" ];
+  check [] [ "Soulherder"; "Reassembling Skeleton" ];
+  check [ Ramp { lands_fetched = 1; tapped = false; basic_only = false; to_hand = 0 } ]
+    [ "Deep Space 9"; "Genesis Wave" ];
+  check [ Interaction Board_wipe ] [ "Solar Blaze"; "Wave of Reckoning"; "The Akroan War" ];
+  check [ Interaction Protection ] [ "Moat"; "Magus of the Moat"; "Ensnaring Bridge" ];
+  check [] [ "Rats of Rath"; "Mogg Cannon" ];
+  check
+    [ Ramp { lands_fetched = 2; tapped = false; basic_only = true; to_hand = 0 } ]
+    [ "Rampant Rejuvenator" ];
+  check
+    [ Ramp { lands_fetched = 1; tapped = true; basic_only = false; to_hand = 0 }
+    ; Interaction Removal
+    ]
+    [ "Pir's Whim" ];
+  check [ Interaction Board_wipe ]
+    [ "Drag to the Bottom"
+    ; "Black Sun's Zenith"
+    ; "Pyrohemia"
+    ; "Crypt Rats"
+    ; "Massacre Wurm"
+    ; "Elesh Norn, Grand Cenobite"
+    ; "Stench of Decay"
+    ];
+  check [ Interaction Removal; Interaction Board_wipe ]
+    [ "Cyclonic Rift"; "Bloodline Culling" ];
+  require_equal (module Int) 1 (entry "Black Sun's Zenith").mana_cost.x_count;
+  let awakening = Catalog.Traits.of_entry (entry "Animist's Awakening") in
+  require (awakening.ramp_lands_fetched > 0);
+  [%expect {| |}]
 ;;
 
 let%expect_test "Mana parser rejects non-decimal, signed, empty {}, and same-color hybrid symbols" =
@@ -959,11 +1168,40 @@ let%expect_test "Decklist regressions: comment lookahead, mid-file Considering, 
 ;;
 
 let%expect_test "Catalog.infer_abilities_from_metadata and one-per-line Audit_report formatting" =
+  let modal_creature text =
+    sprintf
+      {|{ "name": "Front // Back", "layout": "modal_dfc", "keywords": ["Haste"],
+          "card_faces": [
+            {"name":"Front", "type_line":"Creature", "oracle_text":%S},
+            {"name":"Back", "type_line":"Creature", "oracle_text":"Haste\n{T}: Add {U}."}
+          ] }|}
+      text
+    |> Yojson.Safe.from_string
+    |> Card_metadata.of_scryfall_json
+    |> Or_error.ok_exn
+    |> Catalog.infer_abilities_from_metadata
+  in
+  require (List.is_empty (modal_creature "Flying"));
+  require (List.equal Catalog.Ability.equal [ Haste ] (modal_creature "Flying, haste"));
   let mk ~name ~card_types ?(ci = "") ?(keywords = []) ~oracle_text () =
     let color_identity = Color_identity.of_string ci |> Or_error.ok_exn in
     Card_metadata.make ~name ~card_types ~color_identity ~keywords ~oracle_text ()
     |> Catalog.infer_abilities_from_metadata
   in
+  List.iter
+    [ "Glacial Fortress", "you control a Plains or an Island", true
+    ; "Deserted Beach", "you control two or more other lands", true
+    ; "Prairie Stream", "you control two or more basic lands", true
+    ; "Seachrome Coast", "you control two or fewer other lands", false
+    ; "Sea of Clouds", "you have two or more opponents", false
+    ]
+    ~f:(fun (name, condition, expected) ->
+      let oracle_text = "This land enters tapped unless " ^ condition ^ "." in
+      let abilities = mk ~name ~card_types:[ Land ] ~ci:"WU" ~oracle_text () in
+      require_equal
+        (module Bool)
+        expected
+        (List.mem abilities Enters_tapped ~equal:Catalog.Ability.equal));
   let tapped_dual =
     mk
       ~name:"Temple of Malice"

@@ -13,3 +13,8 @@
   yojson)
  (preprocess
   (pps ppx_jane)))
+
+(rule
+ (alias runtest)
+ (deps ../../tools/compile_catalog.py ../../tools/audit_catalog.py)
+ (action (run python3 -B %{dep:catalog_compiler_test.py})))

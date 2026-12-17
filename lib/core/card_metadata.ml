@@ -601,19 +601,24 @@ let of_scryfall_json (json : Yojson.Safe.t) : t Or_error.t =
   let layout =
     Option.value_map (string_member_opt json "layout") ~default:Layout.Normal ~f:Layout.of_string
   in
-  let%bind faces =
+  let raw_faces =
     match Yojson.Safe.Util.member "card_faces" json with
-    | `List raw_faces -> List.map raw_faces ~f:parse_scryfall_face |> Or_error.combine_errors
-    | _ -> Ok []
+    | `List faces -> faces
+    | _ -> []
   in
+  let%bind faces = List.map raw_faces ~f:parse_scryfall_face |> Or_error.combine_errors in
   let front_opt = List.hd faces in
   let%bind mana_cost =
-    match string_member_opt json "mana_cost" with
-    | Some s when not (String.is_empty (String.strip s)) -> parse_mana_cost_first_face s
+    (* A land front explicitly costs nothing, even if the top-level cost
+       contains the cost of its Adventure. Fall back only for a missing field. *)
+    match List.hd raw_faces, front_opt with
+    | Some raw, Some face when Option.is_some (string_member_opt raw "mana_cost") ->
+      Ok face.mana_cost
     | _ ->
-      (match front_opt with
-       | Some f -> Ok f.mana_cost
-       | None -> Ok Mana.Cost.zero)
+      Option.value_map
+        (string_member_opt json "mana_cost")
+        ~default:(Ok Mana.Cost.zero)
+        ~f:parse_mana_cost_first_face
   in
   let top_type_line =
     match string_member_opt json "type_line" with
