@@ -1145,30 +1145,13 @@ let solve_with_life_budget
   Option.map !best ~f:fst
 ;;
 
-(** Equivalent filters need only one ordering per distinct permutation. *)
-let rec permutations_distinct ~key = function
-  | [] -> [ [] ]
-  | xs ->
-    let seen = Hash_set.create (module String) in
-    List.concat_mapi xs ~f:(fun i x ->
-      let k = key x in
-      if Hash_set.mem seen k
-      then []
-      else (
-        Hash_set.add seen k;
-        let rest = List.filteri xs ~f:(fun j _ -> j <> i) in
-        List.map (permutations_distinct ~key rest) ~f:(fun tl -> x :: tl)))
-;;
-
 let filter_pair_key (f : filter_info) =
   let a = color_idx f.color_a in
   let b = color_idx f.color_b in
   sprintf "%d:%d" (Int.min a b) (Int.max a b)
 ;;
 
-(** Compute which Filter lands have at least one color reachable from Wave 0 (+ Signet colors
-    when [include_signets] is true). *)
-let reachable_filters ~pool ~sources ~signets ~filters ~include_signets =
+let initial_filter_colors ~pool ~sources ~signets =
   let wave0_has_any = ref (Mana_pool.total pool > 0) in
   let reached = Array.create ~len:5 false in
   List.iter Card.Color.all ~f:(fun col ->
@@ -1182,11 +1165,48 @@ let reachable_filters ~pool ~sources ~signets ~filters ~include_signets =
   List.iter sources ~f:(fun src ->
     Option.iter (Mana_source.nontapping src) ~f:(fun (opts, _, _) -> reach opts);
     List.iter (direct_modes src) ~f:(fun (opts, _, _, _, _, _) -> reach (symbols opts)));
-  if include_signets && !wave0_has_any
+  if !wave0_has_any
   then
     List.iter signets ~f:(fun s ->
       reached.(color_idx s.first) <- true;
       reached.(color_idx s.second) <- true);
+  reached
+;;
+
+(* CR 605.3. A filter needs an earlier input. Reachability can rule out
+   a prefix, but only the layered network checks the actual quantities.
+   Try the existing order first. Budget 5! complete or dead-end orders,
+   enough for a five-color cycle, without building a factorial-size list. *)
+let find_filter_order ~initial filters ~f =
+  let trials = ref 120 in
+  let rec search reached rev xs =
+    let seen = Hash_set.create (module String) in
+    let ready = List.filter_mapi xs ~f:(fun i x ->
+      let key = filter_pair_key x in
+      if Hash_set.mem seen key || not (reached.(color_idx x.color_a) || reached.(color_idx x.color_b))
+      then None
+      else (
+        Hash_set.add seen key;
+        Some (i, x)))
+    in
+    match ready with
+    | [] ->
+      Int.decr trials;
+      if List.is_empty xs then f (List.rev rev) else None
+    | _ ->
+      List.find_map ready ~f:(fun (i, x) ->
+        if !trials = 0 then None
+        else (
+          let next = Array.copy reached in
+          next.(color_idx x.color_a) <- true;
+          next.(color_idx x.color_b) <- true;
+          search next (x :: rev) (List.filteri xs ~f:(fun j _ -> j <> i))))
+  in
+  search initial [] filters
+;;
+
+let reachable_filters ~pool ~sources ~signets ~filters =
+  let reached = initial_filter_colors ~pool ~sources ~signets in
   let changed = ref true in
   while !changed do
     changed := false;
@@ -1390,18 +1410,12 @@ let find_with_signets ~signets
          if not unlayered_ok
          then None
          else (
-           (* Try distinct topological orders of [flts] (at most k! for distinct color pairs,
-              typically 1-6, and only reached when unlayered check ALREADY succeeded!). *)
-           let orders =
-             if List.length flts <= 4
-             then permutations_distinct ~key:filter_pair_key flts
-             else [ flts ]
-           in
            let n = List.length flts in
+           let initial = initial_filter_colors ~pool ~sources ~signets:active_signets in
            let try_groups leading remaining positions =
              List.find_map positions ~f:(fun before ->
                let try_orders ss =
-                 List.find_map orders ~f:(fun ord ->
+                 find_filter_order ~initial flts ~f:(fun ord ->
                    let stages =
                      signet_group leading @ filter_stages (List.take ord before)
                      @ signet_group ss @ filter_stages (List.drop ord before)
@@ -1428,7 +1442,7 @@ let find_with_signets ~signets
        then None
        else (
          let reach_no_sig =
-           reachable_filters ~pool ~sources ~signets ~filters ~include_signets:false
+           reachable_filters ~pool ~sources ~signets:[] ~filters
          in
          let reach_with_sig =
            if List.is_empty signets
@@ -1440,7 +1454,7 @@ let find_with_signets ~signets
                List.map signets ~f:(fun s -> s.src.source_id) |> Ids.Card_instance_id.Set.of_list
              in
              let filters = List.filter filters ~f:(fun f -> not (Set.mem occupied f.src.source_id)) in
-             reachable_filters ~pool ~sources ~signets ~filters ~include_signets:true)
+             reachable_filters ~pool ~sources ~signets ~filters)
          in
          let max_k = Int.max (List.length reach_no_sig) (List.length reach_with_sig) in
          let rec try_size ~split k =

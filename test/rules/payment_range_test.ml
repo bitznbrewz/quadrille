@@ -173,3 +173,42 @@ let%test_unit "CR 601.2g. The first affordable X may lie above the midpoint" =
       settle t;
       [%test_eq: int] 3 (I.life t Seat_0)))
 ;;
+
+let%test_unit "CR 605.3. A five-filter chain can use its colors in either entry order" =
+  List.iter
+    [ false, false; true, false; true, true ]
+    ~f:(fun (swap, printed) ->
+      let t = engine () in
+      let red = "Fire-Lit Thicket"
+      and blue = "Cascade Bluffs" in
+      let order =
+        [ "Fetid Heath"; "Mystic Gate" ]
+        @ (if swap then [ red; blue ] else [ blue; red ])
+        @ [ "Twilight Mire" ]
+      in
+      let filters =
+        List.map (List.rev order) ~f:(fun name -> A.put t (from_catalog name))
+      in
+      let six =
+        I.put_in_hand
+          t
+          ~owner:Seat_0
+          (Cr_rules_test.mk_card
+             ~types:[ Instant ]
+             ~colored:[ W; U; R; G; B; B ]
+             "Five filters")
+      in
+      let debt = hand t "Debt to the Deathless" in
+      assert (Option.is_none (cast_index (priority t Seat_0) six));
+      I.add_mana t Seat_0 (Color B) 1;
+      I.set_phase t ~active:Seat_0 Precombat_main;
+      let spell = if printed then debt else six in
+      cast t Seat_0 spell;
+      if printed
+      then (
+        [%test_eq: string list] (x_range 2) (choices t Seat_0);
+        choose t Seat_0 0);
+      [%test_eq: int] 6 spell.mana_spent_total;
+      [%test_eq: int] 0 (Mana_pool.total (I.mana_pool t Seat_0));
+      List.iter filters ~f:(fun o -> assert o.tapped))
+;;
