@@ -126,6 +126,10 @@ let%test_unit "A response to Expressive Iteration cannot choose the next card, e
       |> S.Persisted_state.yojson_of_t
       |> S.Persisted_state.t_of_yojson
     in
+    let prefix_trace =
+      Quadrille_pod.Replay_journal.engine_event_trace (S.export_replay_journal t).events
+      |> List.drop_last_exn
+    in
     let check t index expected =
       let%bind () = S.advance_until_human_or_done t in
       List.iter [ Viewer.Seat 1; Seat 2; Spectator ] ~f:(fun viewer ->
@@ -183,6 +187,30 @@ let%test_unit "A response to Expressive Iteration cannot choose the next card, e
     in
     let%bind () = reject { mountain with steps = island.steps } in
     let%bind () = reject { mountain with steps = persisted.steps } in
+    (* A matching digest over a shorter trace cannot authorize a different engine state
+       reached by the very same last recorded action. *)
+    let%bind () =
+      Deferred.List.iter [ true; false ] ~how:`Sequential ~f:(fun legacy_counters ->
+        let digest =
+          Quadrille_pod.Replay_journal.snapshot_digest ~legacy_counters prefix_trace
+        in
+        Deferred.List.iter
+          [ persisted.steps; island.steps ]
+          ~how:`Sequential
+          ~f:(fun steps ->
+            let shortened =
+              { persisted with
+                steps
+              ; snapshot_engine_event_count = Some (List.length prefix_trace)
+              ; snapshot_event_digest = Some digest
+              }
+            in
+            match%map restore shortened with
+            | Error msg -> assert (String.is_substring msg ~substring:"event")
+            | Ok wrong ->
+              S.close wrong;
+              failwith "Restored a shorter trace for the same inputs"))
+    in
     (* A snapshot can precede a valid suffix replayed from the room log. *)
     let%bind intact =
       restore { persisted with steps = island.steps } >>| Result.ok_or_failwith

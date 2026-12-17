@@ -2082,7 +2082,22 @@ let replay_recorded_steps_into_session
   emit_chats_up_to_event_seq t.last_event_seq;
   emit_chats_at_step 0;
   let in_talk_window = ref false in
-  let rec loop idx = function
+  let rec loop idx remaining =
+    (* A snapshot may include an advance after its last recorded input.
+       It cannot have fewer events than those inputs already produced.
+       Check this boundary before replaying a legitimate room-log tail. *)
+    match snapshot_step_count, snapshot_engine_event_count with
+    | Some steps, Some limit when idx = steps ->
+      let actual =
+        Quadrille_pod.Replay_journal.engine_event_trace (Cr_engine.events t.engine)
+        |> List.length
+      in
+      if actual > limit
+      then return (Error (sprintf
+        "Replayed %d events by step %d, exceeding snapshot event count %d" actual idx limit))
+      else consume idx remaining
+    | _ -> consume idx remaining
+  and consume idx = function
     | [] -> return (Ok ())
     | step :: rest ->
       let%bind () =
