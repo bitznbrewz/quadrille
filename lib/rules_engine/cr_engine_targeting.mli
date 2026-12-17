@@ -83,6 +83,9 @@ val activation_options
   : t -> Seat.t -> Cr_object.t -> Cr_card_dsl.Activated_ability_def.t
   -> (int * int * (string * payment_option) list) option
 
+val activation_payment_valid
+  : t -> Seat.t -> Cr_object.t -> Cr_card_dsl.Activated_ability_def.t -> payment_option list -> bool
+
 val offer_activation_payment
   : t -> Seat.t -> Cr_object.t -> Cr_card_dsl.Activated_ability_def.t
   -> target:Action.Target.t option -> int * int * (string * payment_option) list -> unit

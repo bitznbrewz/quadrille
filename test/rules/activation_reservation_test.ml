@@ -1,4 +1,5 @@
 open! Core
+open Quadrille_protocol
 open Quadrille_rules
 open Cr_types
 open Audit_scenario
@@ -212,4 +213,96 @@ let%test_unit "Equivalent Treasures cannot be counted again as sacrifice payment
     List.iter (List.range 0 count) ~f:(fun _ ->
       ignore (A.artifact t "Treasure" : Cr_object.t));
     [%test_eq: bool] (count = 24) (Option.is_some (A.find t source label)))
+;;
+
+(* Only Inspect can change these resources between an offer and its answer. *)
+let stale label_ invalidate =
+  let cost =
+    { Dsl.Activation_cost.empty with
+      tap_self = true
+    ; pay_life = 3
+    ; remove_counters = Some (Charge, 1)
+    ; mana = Cr_mana_cost.make ~generic:1 []
+    ; discard_card = true
+    ; sacrifice_creatures = 1
+    ; exile_gy_cards = 1
+    }
+  in
+  let t, source = setup cost in
+  Cr_object.add_counters source Charge 1;
+  let bear = A.put t (from_catalog "Grizzly Bears") in
+  let hand = opt t
+  and yard = grave t in
+  let ring = A.put t (from_catalog "Sol Ring") in
+  A.activate t source label;
+  let index = options_for t 3 in
+  let ids = List.map [ bear; hand; yard ] ~f:index in
+  let prompt = decision t in
+  let reset = invalidate t source bear ring in
+  let result = Cr_engine.apply_action t Seat_0 (Choose_option_indices ids) in
+  if Result.is_ok result
+  then
+    failwithf
+      "%s accepted. Life %d, counters %d, source tapped %b, ring tapped %b, bear %s, \
+       hand %s, yard %s"
+      label_
+      (I.life t Seat_0)
+      (Cr_object.counter_count source Charge)
+      source.tapped
+      ring.tapped
+      (Zone.to_string bear.zone)
+      (Zone.to_string hand.zone)
+      (Zone.to_string yard.zone)
+      ();
+  [%test_eq: Seat.t * Action.Prompt_kind.t] prompt (decision t);
+  [%test_eq: Zone.t list]
+    [ Battlefield; Hand; Graveyard ]
+    [ bear.zone; hand.zone; yard.zone ];
+  assert (List.is_empty (I.stack_entries t));
+  reset ();
+  choose t ids;
+  assert (source.tapped && ring.tapped);
+  [%test_eq: int] 0 (Cr_object.counter_count source Charge);
+  [%test_eq: int] 37 (I.life t Seat_0);
+  [%test_eq: Zone.t list]
+    [ Graveyard; Graveyard; Exile ]
+    [ bear.zone; hand.zone; yard.zone ];
+  settle t;
+  [%test_eq: int] 38 (I.life t Seat_0)
+;;
+
+let%test_unit "Recheck a pending activation after a change to mana" =
+  stale "no mana" (fun _ _ _ ring ->
+    ring.tapped <- true;
+    fun () -> ring.tapped <- false)
+;;
+
+let%test_unit "Recheck a pending activation after a change to life" =
+  stale "no life" (fun t _ _ _ ->
+    I.set_life t Seat_0 2;
+    fun () -> I.set_life t Seat_0 40)
+;;
+
+let%test_unit "Recheck a pending activation after the source becomes tapped" =
+  stale "already tapped" (fun _ source _ _ ->
+    source.tapped <- true;
+    fun () -> source.tapped <- false)
+;;
+
+let%test_unit "Recheck a pending activation after a change to counters" =
+  stale "no charge" (fun _ source _ _ ->
+    ignore (Cr_object.remove_counters source Charge 1 : int);
+    fun () -> Cr_object.add_counters source Charge 1)
+;;
+
+let%test_unit "Recheck a pending activation after a change of control" =
+  stale "opponent's sacrifice" (fun _ _ bear _ ->
+    bear.controller <- Seat_1;
+    fun () -> bear.controller <- Seat_0)
+;;
+
+let%test_unit "Recheck a pending activation after phasing" =
+  stale "phased sacrifice" (fun _ _ bear _ ->
+    bear.phased_out <- true;
+    fun () -> bear.phased_out <- false)
 ;;

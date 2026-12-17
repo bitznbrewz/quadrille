@@ -354,6 +354,12 @@ let activation_life_cost p (ab : Dsl.Activated_ability_def.t) =
   ab.cost.pay_life + if ab.cost.pay_commander_colors_life then List.length p.commander_colors else 0
 ;;
 
+let activation_resources_available (obj : Cr_object.t) (ab : Dsl.Activated_ability_def.t) ~sick =
+  (not ab.cost.tap_self || (not obj.tapped && not sick))
+  && Option.value_map ab.cost.remove_counters ~default:true ~f:(fun (ck, n) ->
+    Cr_object.counter_count obj ck >= n)
+;;
+
 let solve_activation ?reserved t seat (obj : Cr_object.t) (ab : Dsl.Activated_ability_def.t) ~x =
   let p = player t seat in
   let sources = activation_sources ?reserved t seat obj ab in
@@ -517,6 +523,25 @@ let activation_options t seat (obj : Cr_object.t) (ab : Dsl.Activated_ability_de
         List.take choices n, List.drop choices n))
       in
       Some (count, count, List.concat first @ List.concat rest)
+;;
+
+(* CR 602.2b, 734.1. Check the chosen objects, including current
+   control and phasing, before paying any part of the ability. *)
+let activation_payment_valid t seat (obj : Cr_object.t) (ab : Dsl.Activated_ability_def.t) payment =
+  let ev = Map.find (evaluate_battlefield t) obj.id in
+  let sick = Option.exists ev ~f:(summoning_sick obj) in
+  Zone.equal ab.from_zone obj.zone
+  && (if Zone.equal obj.zone Battlefield
+      then not obj.phased_out && Option.exists ev ~f:(fun e ->
+        Seat.equal e.controller seat && not e.abilities_removed)
+      else Seat.equal obj.owner seat)
+  && activation_resources_available obj ab ~sick
+  && match activation_options t seat obj ab with
+     | None -> false
+     | Some (min, max, options) ->
+       let n = List.length payment in
+       n >= min && n <= max && List.for_all payment ~f:(fun choice ->
+         List.exists options ~f:(fun (_, valid) -> Poly.equal choice valid))
 ;;
 
 let offer_activation_payment t seat (obj : Cr_object.t) (ability : Dsl.Activated_ability_def.t)
@@ -973,20 +998,11 @@ let legal_priority_choices_with_internal t seat
           List.mem obj.used_abilities "Attacked" ~equal:String.equal
           && List.count obj.used_abilities ~f:(String.equal ab.label) < limit
       in
-      let tap_ok =
-        (not ab.cost.tap_self)
-        || (not obj.tapped && not sick)
-      in
       let life_cost = activation_life_cost p ab in
       let options_ok =
         match activation_options t seat obj ab with
         | None -> true
         | Some (n, _, options) -> List.length options >= n
-      in
-      let counter_ok =
-        match ab.cost.remove_counters with
-        | None -> true
-        | Some (ck, n) -> Cr_object.counter_count obj ck >= n
       in
       let power = Option.value_map ev ~default:0 ~f:Evaluated_characteristics.effective_power in
       let condition_ok =
@@ -1004,7 +1020,7 @@ let legal_priority_choices_with_internal t seat
         | Mantle_pump -> obj.tapped && not sick
         | _ -> true
       in
-      if timing_ok && tap_ok && options_ok && counter_ok && condition_ok
+      if timing_ok && activation_resources_available obj ab ~sick && options_ok && condition_ok
       then (
         let x_val =
           if ab.cost.mana.x_count > 0

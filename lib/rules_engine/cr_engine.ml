@@ -1281,7 +1281,10 @@ let apply_action_inner t seat (action : Action.t) =
              Ok ()
            | Some (Choose_activation_payment { obj_id; ability; target; candidates }) ->
              let payment = List.map indices ~f:(List.nth_exn candidates) in
-             finish_activate_ability t ~seat ~obj:(obj_exn t obj_id) ~ability ~target ~chosen_x:0 ~payment
+             let obj = obj_exn t obj_id in
+             if activation_payment_valid t seat obj ability payment
+             then finish_activate_ability t ~seat ~obj ~ability ~target ~chosen_x:0 ~payment
+             else reject t seat "The chosen activation payment is no longer available"
            | Some (Choose_vivi_mana { obj_id; splits }) ->
              (match indices with
               | idx :: _ ->
