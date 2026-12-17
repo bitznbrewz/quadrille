@@ -302,7 +302,7 @@ let solve_activation ?(reserved = []) t seat (obj : Cr_object.t) (ab : Dsl.Activ
 let crew_power t id =
   let ev = Map.find_exn (evaluate_battlefield t) id in
   Evaluated_characteristics.effective_power ev
-  + if (obj_exn t id).is_token && String.equal ev.name "Pilot" then 2 else 0
+  + if (obj_exn t id).is_token && String.equal ev.name Dsl.Token_spec.pilot_1_1.name then 2 else 0
 ;;
 
 let donation_rule = function
@@ -362,7 +362,14 @@ let activation_options t seat (obj : Cr_object.t) (ab : Dsl.Activated_ability_de
           List.map ids ~f:(fun id -> sprintf "%s — power %d" (label id) (power id), Pay_card id))
   | _ when Option.is_some ab.cost.sacrifice_token_named ->
     let name = Option.value_exn ab.cost.sacrifice_token_named in
-    cards 1 (own (fun id ev -> (not ab.cost.sacrifice_self || other id) && (obj_exn t id).is_token && String.equal ev.name name))
+    (* CR 205.3m. Foundry asks for a Servo or Thopter, including a
+       nontoken or a changeling. Keep literal named-token costs on
+       imported definitions distinct from these two subtype costs. *)
+    let foundry = String.equal (lookup_def t (Cr_object.current_face obj)).name "Retrofitter Foundry" in
+    cards 1 (own (fun id ev ->
+      (not ab.cost.sacrifice_self || other id)
+      && if foundry then Evaluated_characteristics.has_creature_type ev name
+         else (obj_exn t id).is_token && String.equal ev.name name))
   | _ when ab.cost.sacrifice_artifacts > 0 ->
     let n = ab.cost.sacrifice_artifacts in
     let artifacts = own (fun id ev -> (not ab.cost.sacrifice_self || other id) && Evaluated_characteristics.is_artifact ev) in

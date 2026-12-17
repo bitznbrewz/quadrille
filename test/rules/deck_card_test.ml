@@ -341,7 +341,7 @@ let%test_unit "Third Path Iconoclast produces a single untapped colorless artifa
   let soldier = List.hd_exn (tokens ()) in
   let ev = eval t soldier in
   assert (
-    List.length (tokens ()) = 1 && String.equal ev.name "Soldier" && not soldier.tapped);
+    List.length (tokens ()) = 1 && String.equal ev.name "Soldier Token" && not soldier.tapped);
   assert (
     Evaluated_characteristics.is_artifact ev && Evaluated_characteristics.is_creature ev);
   assert (
@@ -750,7 +750,7 @@ let artist_treasure t =
   ignore (creature t "Storm-Kiln Artist" 2 : Cr_object.t);
   cast t "Create a Treasure";
   List.find_exn (I.battlefield t) ~f:(fun o ->
-    o.is_token && String.equal o.oracle.name "Treasure")
+    o.is_token && String.equal o.oracle.name "Treasure Token")
 ;;
 
 let%test_unit "Toxic Deluge chooses X before sacrificing a Treasure token" =

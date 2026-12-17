@@ -865,7 +865,7 @@ let rec resolve_effect
       | Optional_equipment_draw -> Draw_optional, [], "Puresteel Paladin — draw a card?"
       | Nahiri_soldier ->
         let soldier = create_token t ~controller
-            { Dsl.Token_spec.soldier_1_1_tapped with tapped = false
+            { Dsl.Token_spec.soldier_1_1_tapped with name = "Kor Soldier Token"; tapped = false
             ; subtypes = [ Creature_type "Kor"; Creature_type "Soldier" ] } in
         let ids = List.filter t.battlefield ~f:(fun id ->
           Option.exists (Map.find eval id) ~f:(fun ev ->
@@ -1967,8 +1967,7 @@ let rec resolve_effect
       enter_battlefield_object t obj ~controller:obj.owner ~aura_target:None ());
     source_name
   | Sorin_food ->
-    ignore (create_token t ~controller { Dsl.Token_spec.treasure with name = "Food"; subtypes = [] }
-            : Cr_object.t);
+    ignore (create_token t ~controller Dsl.Token_spec.food : Cr_object.t);
     source_name
   | Sorin_damage ->
     resolve_effect ?item t ~controller ~source_id ~source_name ~target ~x_value ~trigger_amount

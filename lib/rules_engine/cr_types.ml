@@ -60,6 +60,7 @@ module Subtype = struct
     | Vehicle
     | Artifact_creature_type of string
     | Creature_type of string
+    | Food
   [@@deriving sexp, compare, equal, hash]
 end
 
@@ -507,7 +508,9 @@ module Evaluated_characteristics = struct
 
   let has_creature_type t kind =
     t.all_creature_types
-    || List.mem t.subtypes (Creature_type kind) ~equal:Subtype.equal
+    || List.exists t.subtypes ~f:(function
+      | Creature_type s | Artifact_creature_type s -> String.Caseless.equal s kind
+      | _ -> false)
   ;;
 
   let has_basic_land_type t blt =

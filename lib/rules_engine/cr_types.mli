@@ -38,6 +38,7 @@ module Subtype : sig
     | Vehicle
     | Artifact_creature_type of string
     | Creature_type of string
+    | Food
   [@@deriving sexp, compare, equal, hash]
 end
 

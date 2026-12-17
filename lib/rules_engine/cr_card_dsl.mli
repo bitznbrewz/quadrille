@@ -33,6 +33,7 @@ module Token_spec : sig
   [@@deriving sexp, compare, equal]
 
   val treasure : t
+  val food : t
   val bird_2_2 : t
   val elephant_3_3 : t
   val ape_3_3 : t

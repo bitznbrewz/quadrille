@@ -45,8 +45,11 @@ module Token_spec = struct
     }
   [@@deriving sexp, compare, equal]
 
+  (* CR 111.4. [name] is the final name. Unnamed tokens use the
+     printed subtypes in order plus "Token". Named and copy tokens
+     keep their specified names even when their types change. *)
   let treasure =
-    { name = "Treasure"
+    { name = "Treasure Token"
     ; types = [ Artifact ]
     ; subtypes = [ Treasure ]
     ; colors = []
@@ -58,8 +61,10 @@ module Token_spec = struct
     }
   ;;
 
+  let food = { treasure with name = "Food Token"; subtypes = [ Food ] }
+
   let bird_2_2 =
-    { name = "Bird"
+    { name = "Bird Token"
     ; types = [ Creature ]
     ; subtypes = [ Creature_type "Bird" ]
     ; colors = [ U ]
@@ -72,7 +77,7 @@ module Token_spec = struct
   ;;
 
   let elephant_3_3 =
-    { name = "Elephant"
+    { name = "Elephant Token"
     ; types = [ Creature ]
     ; subtypes = [ Creature_type "Elephant" ]
     ; colors = [ G ]
@@ -85,7 +90,7 @@ module Token_spec = struct
   ;;
 
   let ape_3_3 =
-    { name = "Ape"
+    { name = "Ape Token"
     ; types = [ Creature ]
     ; subtypes = [ Creature_type "Ape" ]
     ; colors = [ G ]
@@ -98,7 +103,7 @@ module Token_spec = struct
   ;;
 
   let elemental_4_4 =
-    { name = "Elemental"
+    { name = "Elemental Token"
     ; types = [ Creature ]
     ; subtypes = [ Creature_type "Elemental" ]
     ; colors = [ U; R ]
@@ -111,7 +116,7 @@ module Token_spec = struct
   ;;
 
   let spirit_1_1 =
-    { name = "Spirit"
+    { name = "Spirit Token"
     ; types = [ Creature ]
     ; subtypes = [ Creature_type "Spirit" ]
     ; colors = []
@@ -124,7 +129,7 @@ module Token_spec = struct
   ;;
 
   let insect_1_1_haste =
-    { name = "Insect"
+    { name = "Insect Token"
     ; types = [ Creature ]
     ; subtypes = [ Creature_type "Insect" ]
     ; colors = [ U; R ]
@@ -137,7 +142,7 @@ module Token_spec = struct
   ;;
 
   let knight_2_2 =
-    { name = "Knight"
+    { name = "Knight Token"
     ; types = [ Creature ]
     ; subtypes = [ Creature_type "Knight" ]
     ; colors = [ W ]
@@ -150,7 +155,7 @@ module Token_spec = struct
   ;;
 
   let soldier_1_1_tapped =
-    { name = "Soldier"
+    { name = "Soldier Token"
     ; types = [ Creature ]
     ; subtypes = [ Creature_type "Soldier" ]
     ; colors = [ W ]
@@ -163,7 +168,7 @@ module Token_spec = struct
   ;;
 
   let bat_1_1_flying =
-    { name = "Bat"
+    { name = "Bat Token"
     ; types = [ Creature ]
     ; subtypes = [ Creature_type "Bat" ]
     ; colors = [ B ]
@@ -189,7 +194,7 @@ module Token_spec = struct
   ;;
 
   let thopter_1_1 =
-    { name = "Thopter"
+    { name = "Thopter Token"
     ; types = [ Artifact; Creature ]
     ; subtypes = [ Artifact_creature_type "Thopter" ]
     ; colors = []
@@ -202,7 +207,7 @@ module Token_spec = struct
   ;;
 
   let servo_1_1 =
-    { name = "Servo"
+    { name = "Servo Token"
     ; types = [ Artifact; Creature ]
     ; subtypes = [ Artifact_creature_type "Servo" ]
     ; colors = []
@@ -215,7 +220,7 @@ module Token_spec = struct
   ;;
 
   let construct_4_4 =
-    { name = "Construct"
+    { name = "Construct Token"
     ; types = [ Artifact; Creature ]
     ; subtypes = [ Artifact_creature_type "Construct" ]
     ; colors = []
@@ -228,7 +233,7 @@ module Token_spec = struct
   ;;
 
   let construct_6_12_trample =
-    { name = "Construct"
+    { name = "Construct Token"
     ; types = [ Artifact; Creature ]
     ; subtypes = [ Artifact_creature_type "Construct" ]
     ; colors = []
@@ -241,9 +246,9 @@ module Token_spec = struct
   ;;
 
   let necron_2_2 =
-    { name = "Necron Warrior"
+    { name = "Necron Warrior Token"
     ; types = [ Artifact; Creature ]
-    ; subtypes = [ Artifact_creature_type "Necron" ]
+    ; subtypes = [ Artifact_creature_type "Necron"; Artifact_creature_type "Warrior" ]
     ; colors = [ B ]
     ; power = Some 2
     ; toughness = Some 2
@@ -254,7 +259,7 @@ module Token_spec = struct
   ;;
 
   let pilot_1_1 =
-    { name = "Pilot"
+    { name = "Pilot Token"
     ; types = [ Creature ]
     ; subtypes = [ Creature_type "Pilot" ]
     ; colors = []
@@ -267,7 +272,7 @@ module Token_spec = struct
   ;;
 
   let urza_construct =
-    { name = "Construct"
+    { name = "Construct Token"
     ; types = [ Artifact; Creature ]
     ; subtypes = [ Artifact_creature_type "Construct" ]
     ; colors = []
@@ -1148,7 +1153,7 @@ let guild_deck_defs =
       ~subtypes:(List.map types ~f:(fun t -> Subtype.Creature_type t))
   in
   let token ?(keywords = []) name colors size : Token_spec.t =
-    { Token_spec.soldier_1_1_tapped with name; tapped = false; colors; keywords
+    { Token_spec.soldier_1_1_tapped with name = name ^ " Token"; tapped = false; colors; keywords
     ; subtypes = String.split name ~on:' ' |> List.map ~f:(fun s -> Subtype.Creature_type s)
     ; power = Some size; toughness = Some size }
   in
@@ -2441,7 +2446,7 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig ~label:"Third Path Iconoclast" On_you_cast_noncreature
             (Create_tokens
-               { token = { Token_spec.servo_1_1 with name = "Soldier"
+               { token = { Token_spec.servo_1_1 with name = "Soldier Token"
                          ; subtypes = [ Artifact_creature_type "Soldier" ] }
                ; count = 1
                ; for_opponent = false
@@ -3892,7 +3897,7 @@ let companion_faces =
             ~cost:{ Activation_cost.empty with remove_counters = Some (Loyalty, 1) } Sorin_damage
         ; act ~label:"-6: Gain control" ~timing:Sorcery_speed ~once_per_turn:true ~target:Target_creature
             ~cost:{ Activation_cost.empty with remove_counters = Some (Loyalty, 6) } Sorin_steal ]
-  ; base_def ~coverage:Full "Food"
+  ; base_def ~coverage:Full Token_spec.food.name ~subtypes:Token_spec.food.subtypes
       ~activated:[ act ~label:"Sacrifice Food to gain 3 life"
         ~cost:{ Activation_cost.empty with mana = mc ~generic:2 []; tap_self = true; sacrifice_self = true }
         (Gain_life 3) ]

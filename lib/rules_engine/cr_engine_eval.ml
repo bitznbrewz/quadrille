@@ -68,7 +68,7 @@ let static_effects_for_object
   (* Urza Construct token dynamic +1/+1 per artifact *)
   let from_urza_token =
     if obj.is_token
-       && String.equal obj.oracle.name "Construct"
+       && String.equal obj.oracle.name Dsl.Token_spec.urza_construct.name
        && Option.equal Int.equal obj.oracle.power (Some 0)
        && Option.equal Int.equal obj.oracle.toughness (Some 0)
     then (
