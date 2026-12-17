@@ -529,6 +529,12 @@ module Evaluated_characteristics = struct
 end
 
 module Cr_object = struct
+  type stack_exit =
+    | Normal
+    | Exile_instead_of_graveyard
+    | Exile_on_exit
+  [@@deriving sexp]
+
   type t =
     { id : Ids.Card_instance_id.t
     ; oracle : Card.Oracle_card.t
@@ -568,7 +574,7 @@ module Cr_object = struct
     ; mutable dealt_damage_this_turn : bool
     ; mutable suspected : bool
     ; mutable goaded_by : Seat.t option
-    ; mutable exile_instead_of_gy : bool
+    ; mutable stack_exit : stack_exit
     ; mutable cant_be_blocked_this_turn : bool
     ; mutable cant_block_this_turn : bool
     }
@@ -618,7 +624,7 @@ module Cr_object = struct
     t.exiled_playable_by <- None;
     t.copy_of <- None;
     t.chosen_label <- None;
-    t.exile_instead_of_gy <- false;
+    t.stack_exit <- Normal;
     t.entered_this_turn <- false;
     t.triggered_this_turn <- 0;
     t.activated_this_turn <- 0;

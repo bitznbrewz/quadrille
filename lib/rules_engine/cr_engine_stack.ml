@@ -262,8 +262,11 @@ let finish_cast_spell
     p.standing_yield <- None;
     t.pending_prompt <- None;
     t.pending_internal_choices <- [];
-    if use_flashback || (Zone.equal from_zone Graveyard && p.great_work_access)
-    then obj.exile_instead_of_gy <- true;
+    (* CR 702.34a. A graveyard spell can have both permissions. Record
+       which one was actually used, even if it was cast for the same cost. *)
+    if use_flashback then obj.stack_exit <- Exile_on_exit
+    else if Zone.equal from_zone Graveyard && p.great_work_access
+    then obj.stack_exit <- Exile_instead_of_graveyard;
     if from_cz then p.commander_casts <- p.commander_casts + 1;
     obj.cast_from_hand <- Zone.equal from_zone Hand;
     remove_from_zone t obj;
@@ -648,13 +651,13 @@ let resolve_top_of_stack t =
                choose_one t item.controller "Cast the instant without paying its mana cost?"
                  ("Decline" :: List.map targets ~f:describe) (fun i ->
                    if i > 0 then (
-                     inst.exile_instead_of_gy <- true;
+                     inst.stack_exit <- Exile_instead_of_graveyard;
                      match finish_cast_spell t ~seat:item.controller ~obj:inst ~from_zone:Graveyard
                              ~target:(List.nth_exn targets (i - 1)) ~use_overload:false ~use_flashback:false
                              ~use_retrace:false ~pay_with_citadel_life:false ~free_commander:true
                              ~leave_open:[] ~chosen_x:0 with
                      | Ok () -> ()
-                     | Error _ -> inst.exile_instead_of_gy <- false))
+                     | Error _ -> inst.stack_exit <- Normal))
              | _ -> ());
             "Torrential Gearhulk"
           | Triggered { source = { source_id; _ }; label; eff; trigger_amount; affected_seat; optional_payment; subject; _ } ->

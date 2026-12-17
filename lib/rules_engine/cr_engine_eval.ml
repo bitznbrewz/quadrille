@@ -367,15 +367,20 @@ let collect_replacement_rules t ?etb_obj_id ?(return_commander = false) () : Cr_
         | Rest_in_peace_exile_gy -> add "Rest in Peace" Replace_graveyard_with_exile_all
         | _ -> ())
     | _ -> ());
-  (* Per-object exile-instead-of-GY (Flashback / Torrential Gearhulk) *)
+  (* The Great Work and Gearhulk replace only graveyard moves. *)
   (* @deterministic-order-ok: sorted by Card_instance_id below *)
   Hashtbl.fold t.objects ~init:[] ~f:(fun ~key:_ ~data:obj acc ->
-    if obj.exile_instead_of_gy then obj :: acc else acc)
+    match obj.stack_exit with Normal -> acc | Exile_on_exit | Exile_instead_of_graveyard -> obj :: acc)
   |> List.sort ~compare:(fun a b -> Ids.Card_instance_id.compare a.id b.id)
   |> List.iter ~f:(fun obj ->
-    add
-      (obj.oracle.name ^ " exile instead of GY")
-      (Replace_object_gy_with_exile { obj_id = obj.id }));
+    match obj.stack_exit with
+    | Normal -> ()
+    | Exile_on_exit ->
+      add (obj.oracle.name ^ " flashback") (Exile_on_leaving_stack { obj_id = obj.id })
+    | Exile_instead_of_graveyard ->
+      add
+        (obj.oracle.name ^ " exile instead of GY")
+        (Replace_object_gy_with_exile { obj_id = obj.id }));
   (* ETB self-replacement rules for an entering object *)
   (match etb_obj_id with
    | None -> ()

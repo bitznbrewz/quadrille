@@ -500,7 +500,7 @@ let alloc_object
     ; dealt_damage_this_turn = false
     ; suspected = false
     ; goaded_by = None
-    ; exile_instead_of_gy = false
+    ; stack_exit = Normal
     ; cant_be_blocked_this_turn = false
     ; cant_block_this_turn = false
     }
@@ -970,7 +970,7 @@ module Inspect = struct
       ; dealt_damage_this_turn = false
       ; suspected = false
       ; goaded_by = None
-      ; exile_instead_of_gy = false
+      ; stack_exit = Normal
       ; cant_be_blocked_this_turn = false
       ; cant_block_this_turn = false
       }

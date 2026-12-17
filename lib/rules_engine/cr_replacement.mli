@@ -93,6 +93,7 @@ module Rule : sig
         }
     | Replace_graveyard_with_exile_all
     | Replace_object_gy_with_exile of { obj_id : Ids.Card_instance_id.t }
+    | Exile_on_leaving_stack of { obj_id : Ids.Card_instance_id.t }
     | Commander_hand_or_library_to_cz
     | Stun_counter_replaces_untap
     | Skip_untap_step_for_object of { obj_id : Ids.Card_instance_id.t }

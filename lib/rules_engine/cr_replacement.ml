@@ -100,6 +100,7 @@ module Rule = struct
         }
     | Replace_graveyard_with_exile_all
     | Replace_object_gy_with_exile of { obj_id : Ids.Card_instance_id.t }
+    | Exile_on_leaving_stack of { obj_id : Ids.Card_instance_id.t }
     | Commander_hand_or_library_to_cz
     | Stun_counter_replaces_untap
     | Skip_untap_step_for_object of { obj_id : Ids.Card_instance_id.t }
@@ -190,6 +191,11 @@ let try_apply_rule (rule : Rule.t) (ev : Event_kind.t) : step_outcome option =
   | ( Replace_object_gy_with_exile { obj_id }
     , Zone_change ({ obj_id = zid; to_zone = Graveyard; _ } as zc) )
     when Ids.Card_instance_id.equal obj_id zid ->
+    Some (Modified (Zone_change { zc with to_zone = Exile }, []))
+  | ( Exile_on_leaving_stack { obj_id }
+    , Zone_change ({ obj_id = zid; from_zone = Stack; to_zone; _ } as zc) )
+    when Ids.Card_instance_id.equal obj_id zid
+         && not (Zone.equal to_zone Exile || Zone.equal to_zone Stack) ->
     Some (Modified (Zone_change { zc with to_zone = Exile }, []))
   | ( Commander_hand_or_library_to_cz
     , Zone_change ({ is_commander = true; to_zone = Hand | Library; _ } as zc) ) ->

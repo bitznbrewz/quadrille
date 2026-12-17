@@ -1310,7 +1310,7 @@ let create_token t ~controller (spec : Dsl.Token_spec.t) =
     ; dealt_damage_this_turn = false
     ; suspected = false
     ; goaded_by = None
-    ; exile_instead_of_gy = false
+    ; stack_exit = Normal
     ; cant_be_blocked_this_turn = false
     ; cant_block_this_turn = false
     }

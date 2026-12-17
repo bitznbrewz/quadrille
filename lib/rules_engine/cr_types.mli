@@ -271,6 +271,12 @@ module Evaluated_characteristics : sig
 end
 
 module Cr_object : sig
+  type stack_exit =
+    | Normal
+    | Exile_instead_of_graveyard
+    | Exile_on_exit
+  [@@deriving sexp]
+
   type t =
     { id : Ids.Card_instance_id.t
     ; oracle : Card.Oracle_card.t
@@ -316,7 +322,7 @@ module Cr_object : sig
     ; mutable dealt_damage_this_turn : bool
     ; mutable suspected : bool
     ; mutable goaded_by : Seat.t option
-    ; mutable exile_instead_of_gy : bool
+    ; mutable stack_exit : stack_exit
     ; mutable cant_be_blocked_this_turn : bool
     ; mutable cant_block_this_turn : bool
     }
