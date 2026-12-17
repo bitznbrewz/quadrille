@@ -1053,6 +1053,37 @@ let is_bot_seat t seat =
   seat >= 0 && seat < Array.length t.bot_configs && Option.is_some t.bot_configs.(seat)
 ;;
 
+(* Stack previews and rules-mode objects read the first face. Keep the
+   physical card and its art map intact for the next zone change. *)
+let show_face (card : Card_ref.t) (face : Card_face.t) =
+  { card with
+    name = face.name
+  ; type_line = face.type_line
+  ; mana_cost = face.mana_cost
+  ; oracle_text = face.oracle_text
+  ; power = face.power
+  ; toughness = face.toughness
+  ; loyalty = face.loyalty
+  ; faces = face :: List.filter card.faces ~f:(fun f -> not (String.equal f.name face.name))
+  }
+;;
+
+let object_card_ref t (obj : Cr_types.Cr_object.t) =
+  let lookup = Rules_deck.lookup_card_ref ~art_by_name:t.art_by_name in
+  match obj.copy_of with
+  | Some active when not obj.face_down ->
+    let physical = lookup obj.oracle in
+    (match List.find physical.faces ~f:(fun face -> String.equal face.name active.name) with
+     | Some face ->
+       { (show_face physical face) with
+         cmc = P_card.Oracle_card.mana_value active
+       ; is_land = P_card.Oracle_card.is_land active
+       ; is_permanent = P_card.Oracle_card.is_permanent active
+       }
+     | None -> lookup active)
+  | _ -> lookup obj.oracle
+;;
+
 let apply_evaluated_characteristics
       (card : Card_ref.t)
       (obj : Cr_types.Cr_object.t)
@@ -1068,9 +1099,7 @@ let apply_evaluated_characteristics
     let card =
       match List.find card.faces ~f:(fun face -> String.equal face.name ev.name) with
       | Some face when not (String.equal ev.name card.name) ->
-        { card with name = face.name; type_line = face.type_line; power = face.power
-        ; toughness = face.toughness; oracle_text = face.oracle_text
-        ; faces = face :: List.filter card.faces ~f:(fun f -> not (String.equal f.name face.name)) }
+        show_face card face
       | _ -> { card with name = ev.name }
     in
     let power =
@@ -1235,7 +1264,7 @@ let visible_object_of_cr
   let card_id =
     if can_see
     then (
-      let base_ref = Rules_deck.lookup_card_ref ~art_by_name:t.art_by_name obj.oracle in
+      let base_ref = object_card_ref t obj in
       let card_ref = apply_evaluated_characteristics base_ref obj eval_opt in
       Some (record_card card_ref))
     else None
@@ -1445,7 +1474,7 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
       let card_ref =
         match src_obj_opt with
         | Some obj when obj.face_down -> Card_ref.simple ~oracle_text:item.oracle_text item.card_name
-        | Some obj -> Rules_deck.lookup_card_ref ~art_by_name:t.art_by_name obj.oracle
+        | Some obj -> object_card_ref t obj
         | None -> Card_ref.simple ~oracle_text:item.oracle_text item.card_name
       in
       let cid = record_card card_ref in

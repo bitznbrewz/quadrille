@@ -22,7 +22,7 @@ let submit t seat wire =
   | _ -> failwith "Expected rules action"
 ;;
 
-let seats_with spell =
+let seats_with ?(card_art = String.Map.empty) spell =
   let catalog =
     Quadrille_core.Catalog.load_sexp_file "../../catalogs/edh_staples.sexp"
     |> Or_error.ok_exn
@@ -42,7 +42,7 @@ let seats_with spell =
     ; bot = None
     ; deck =
         { Rules_deck.deck
-        ; card_art = String.Map.empty
+        ; card_art
         ; commander_name = deck.commander.name
         ; deck_name = deck.name
         }
@@ -190,8 +190,8 @@ let%test_unit "A response to Expressive Iteration cannot choose the next card, e
     let player = List.find_exn (view intact).players ~f:(fun p -> p.seat = 0) in
     [%test_eq: int] 48 (List.hd_exn player.exile).id;
     S.close intact;
-    (* This prefix has no counters. Removing the version therefore gives
-       the exact pre-provenance checksum. *)
+    (* This prefix has no counters. Removing the version therefore gives the exact
+       pre-provenance checksum. *)
     let original_digest =
       String.chop_prefix_exn (Option.value_exn island.snapshot_event_digest) ~prefix:"v2:"
     in
@@ -301,10 +301,16 @@ let on_update ~new_logs:_ = ()
 let on_bots_changed () = ()
 let apply t seat action = submit t seat (frame t seat 1 action) |> Result.ok_or_failwith
 
-let reach_spell ~room_code spell =
+let reach_spell ?card_art ?label ~room_code spell =
   let open Async in
   let%bind t =
-    S.create ~room_code ~seed:15 ~seats:(seats_with spell) ~on_update ~on_bots_changed ()
+    S.create
+      ~room_code
+      ~seed:15
+      ~seats:(seats_with ?card_art spell)
+      ~on_update
+      ~on_bots_changed
+      ()
     >>| Result.ok_or_failwith
   in
   List.iter [ 0; 1; 2 ] ~f:(fun seat ->
@@ -325,7 +331,8 @@ let reach_spell ~room_code spell =
       in
       (match
          find (function
-           | Cast_spell { card_name; _ } -> String.equal card_name spell
+           | Cast_spell { card_name; _ } ->
+             String.equal card_name (Option.value label ~default:spell)
            | _ -> false)
        with
        | Some c ->
@@ -455,4 +462,92 @@ let%test_unit "Damage division survives room restore with both arrows for every 
       (S.verify_replay_journal ~check_invariants:true (S.export_replay_journal restored)
        |> Result.ok_or_failwith);
     S.close restored)
+;;
+
+let%test_unit "Card previews show the selected Harnfel face on the stack and battlefield" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let front = "Birgi, God of Storytelling" in
+    let back = "Harnfel, Horn of Bounty" in
+    let label = front ^ " [" ^ back ^ "]" in
+    let text =
+      "Discard a card: Exile the top two cards of your library. You may play those cards \
+       this turn."
+    in
+    let front_ref =
+      Card_ref.simple
+        ~image_uri:"birgi.jpg"
+        ~oracle_text:"Cast a spell"
+        ~cmc:3
+        ~power:"3"
+        ~toughness:"3"
+        front
+    in
+    let back_ref =
+      Card_ref.simple
+        ~image_uri:"harnfel.jpg"
+        ~type_line:"Legendary Artifact"
+        ~mana_cost:"{4}{R}"
+        ~oracle_text:text
+        ~cmc:5
+        back
+    in
+    let art =
+      { front_ref with
+        name = front ^ " // " ^ back
+      ; faces = front_ref.faces @ back_ref.faces
+      }
+    in
+    let run with_art =
+      let room_code = if with_art then "harnfel-art" else "harnfel" in
+      let card_art =
+        if with_art
+        then String.Map.singleton (String.lowercase front) art
+        else String.Map.empty
+      in
+      let%bind t = reach_spell ~card_art ~label ~room_code front in
+      let inspect ~stack =
+        List.iter [ Viewer.Seat 0; Seat 1; Seat 2; Spectator ] ~f:(fun viewer ->
+          let catalog = View.Card_catalog.create () in
+          let v, _ = S.project_view_interned t ~catalog ~viewer in
+          let card id =
+            View.Card_catalog.find catalog (Option.value_exn id) |> Option.value_exn
+          in
+          let shown =
+            if stack
+            then (
+              let item = List.hd_exn v.stack in
+              [%test_eq: string] back item.label;
+              card item.card_id)
+            else
+              List.find_map_exn (List.hd_exn v.players).battlefield ~f:(fun o ->
+                let c = card o.card_id in
+                Option.some_if (String.equal c.name back) c)
+          in
+          [%test_eq: string] back shown.name;
+          [%test_eq: string] text shown.oracle_text;
+          [%test_eq: int] 5 shown.cmc;
+          [%test_eq: string option] None shown.power;
+          assert (String.is_substring shown.type_line ~substring:"Artifact");
+          let face = List.hd_exn shown.faces in
+          [%test_eq: string] back face.name;
+          if with_art then [%test_eq: string option] (Some "harnfel.jpg") face.image_uri)
+      in
+      let%bind () = S.advance_until_human_or_done t in
+      inspect ~stack:true;
+      let rec resolve n =
+        if List.is_empty (view t).stack
+        then return ()
+        else (
+          assert (n > 0);
+          let seat = Option.value_exn (state t (Seat 0)).awaiting_seat in
+          apply t seat (Pass { standing_yield = None });
+          let%bind () = S.advance_until_human_or_done t in
+          resolve (n - 1))
+      in
+      let%map () = resolve 4 in
+      inspect ~stack:false;
+      S.close t
+    in
+    Deferred.List.iter [ true; false ] ~how:`Sequential ~f:run)
 ;;
