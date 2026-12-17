@@ -1504,9 +1504,15 @@ let rec resolve_effect
              String.equal (obj_exn t id).oracle.name (obj_exn t other).oracle.name)))
          in
          let finish () =
+           (* CR 701.20a. Reveal the completed search to every player through
+              the opponent's choice and the move. Zone changes reset visibility. *)
+           let found = List.rev chosen in
+           List.iter found ~f:(fun id -> (obj_exn t id).visibility <- Public);
+           let names = List.map found ~f:(fun id -> (obj_exn t id).oracle.name) in
+           if not (List.is_empty names) then report ("Revealed " ^ String.concat ~sep:", " names);
            choose_cards t opp "Gifts Ungiven — choose two for the graveyard" ~min:2 ~max:2
-             (List.rev chosen) (fun grave ->
-               move_cards t (List.map chosen ~f:(fun id ->
+             found (fun grave ->
+               move_revealed_cards t (List.map chosen ~f:(fun id ->
                  obj_exn t id,
                  if List.mem grave id ~equal:Ids.Card_instance_id.equal then Zone.Graveyard else Hand));
                after_choice t (fun () -> p.library <- shuffle_ids t.rng p.library))

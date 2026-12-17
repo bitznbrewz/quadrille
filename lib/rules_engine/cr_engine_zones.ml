@@ -1097,13 +1097,14 @@ let hidden_commander t seat =
 (* CR 101.4, 903.9. Gather the decisions before a simultaneous event. A
    later player knows earlier public choices, but not cards in hidden zones.
    Both the public-zone SBA and hand/library replacement use the owner. *)
-let ask_commander_destination t ~during_sba announced (obj : Cr_object.t) zone finish =
+let ask_commander_destination ?(revealed = false) t ~during_sba announced (obj : Cr_object.t) zone finish =
+  let hidden = not revealed && (Zone.equal obj.zone Hand || Zone.equal obj.zone Library) in
   let name = obj.oracle.name in
   let dest = Zone.to_string zone in
   let question, alternative =
     if during_sba then
       sprintf "Move %s from %s to the command zone?" name dest, "Leave in " ^ dest
-    else if Zone.equal obj.zone Hand || Zone.equal obj.zone Library then
+    else if hidden then
       "If this move includes your commander, where should it go?", "Put into " ^ dest
     else
       sprintf "Move %s to the command zone instead of your %s?" name dest, "Put into " ^ dest
@@ -1111,20 +1112,19 @@ let ask_commander_destination t ~during_sba announced (obj : Cr_object.t) zone f
   choose_one ~suspend_sbas:true t obj.owner (question_with_prior announced question)
     [ "Command zone"; alternative ] (fun i ->
       let announced =
-        match obj.zone with
-        | Hand | Library -> announced
-        | _ ->
+        if hidden then announced
+        else
           sprintf "%s chose %s for %s." (Seat.to_string obj.owner)
             (if i = 0 then "command zone" else dest) name :: announced
       in
       finish announced (i = 0))
 ;;
 
-let choose_command_zones t candidates finish =
+let choose_command_zones t ~revealed candidates finish =
   let rec collect announced selected = function
     | [] -> finish (List.rev selected)
     | (obj, zone) :: rest ->
-      ask_commander_destination t ~during_sba:false announced obj zone (fun announced return ->
+      ask_commander_destination ~revealed t ~during_sba:false announced obj zone (fun announced return ->
         collect announced (if return then obj :: selected else selected) rest)
   in
   match candidates with
@@ -1199,28 +1199,53 @@ let move_group t ~before ?on_departures ?(graveyard_orders = []) moves ~f =
 
 (* CR 903.9b precedes the move, unlike the graveyard/exile choice. Keep
    every object in its old zone until all owners have answered. *)
-let move_cards t ?(to_top = true) ?(is_cost = false) moves =
+let move_cards_internal t ~to_top ~is_cost ~revealed moves =
   let candidates =
     List.filter_map moves ~f:(fun ((obj : Cr_object.t), (zone : Zone.t)) ->
       match obj.zone, zone with
-      | Hand, Library | Library, Hand ->
+      | Hand, Library | Library, Hand when not revealed ->
         Option.map (hidden_commander t obj.owner) ~f:(fun commander -> commander, zone)
       | Hand, Hand | Library, Library -> None
       | _, (Hand | Library) when obj.is_commander -> Some (obj, zone)
       | _ -> None)
     |> List.dedup_and_sort ~compare:(fun (a, _) (b, _) -> Ids.Card_instance_id.compare a.id b.id)
   in
-  choose_command_zones t candidates (fun returns ->
+  choose_command_zones t ~revealed candidates (fun returns ->
     let before =
       if List.exists moves ~f:(fun ((obj : Cr_object.t), _) -> Zone.equal obj.zone Battlefield)
       then evaluate_battlefield t
       else Ids.Card_instance_id.Map.empty
     in
-    graveyard_departures t
-      (List.filter_map moves ~f:(fun (obj, zone) -> Option.some_if (not (Zone.equal zone Graveyard)) obj));
-    move_group t ~before moves ~f:(fun ~on_grasp_leave ~on_graveyard ((obj : Cr_object.t), to_zone) ->
-      let return_commander = List.exists returns ~f:(fun o -> Ids.Card_instance_id.equal o.id obj.id) in
-      move_one t ~before obj ~to_zone ~to_top ~is_cost ~return_commander ~on_grasp_leave ~on_graveyard ()))
+    let returning (obj : Cr_object.t) =
+      List.exists returns ~f:(fun o -> Ids.Card_instance_id.equal o.id obj.id)
+    in
+    (* CR 404.3, 614.6. For a revealed library split, determine the final
+       destinations once. Only actual graveyard arrivals need ordering. *)
+    let moves =
+      if not revealed then moves
+      else List.map moves ~f:(fun (obj, zone) ->
+        let rules = collect_replacement_rules t ~return_commander:(returning obj) () in
+        obj, destination ~rules obj zone)
+    in
+    let commit graveyard_orders =
+      graveyard_departures t
+        (List.filter_map moves ~f:(fun (obj, zone) -> Option.some_if (not (Zone.equal zone Graveyard)) obj));
+      move_group t ~before ~graveyard_orders moves
+        ~f:(fun ~on_grasp_leave ~on_graveyard (obj, to_zone) ->
+          let prepared_destination = Option.some_if revealed to_zone in
+          move_one t ~before obj ~to_zone ~to_top ~is_cost ~return_commander:(returning obj)
+            ?prepared_destination ~on_grasp_leave ~on_graveyard ())
+    in
+    if revealed then choose_graveyard_orders t moves commit
+    else commit [])
+;;
+
+let move_cards t ?(to_top = true) ?(is_cost = false) moves =
+  move_cards_internal t ~to_top ~is_cost ~revealed:false moves
+;;
+
+let move_revealed_cards t moves =
+  move_cards_internal t ~to_top:true ~is_cost:false ~revealed:true moves
 ;;
 
 let matches_filter t ~eval eff ~target_obj ~target_eval =

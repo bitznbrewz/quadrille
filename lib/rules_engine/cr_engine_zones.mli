@@ -98,6 +98,10 @@ val fire_triggers_for_event
     instructions with [after_choice]. Use for moves into a hand or library. *)
 val move_cards : t -> ?to_top:bool -> ?is_cost:bool -> (Cr_object.t * Zone.t) list -> unit
 
+(** Split publicly revealed library cards between hand and graveyard. Collect
+    actual commander replacements and graveyard orders before the group moves. *)
+val move_revealed_cards : t -> (Cr_object.t * Zone.t) list -> unit
+
 (** Synchronous moves with no optional destination replacement. *)
 val move_object_to_zone
   :  t
