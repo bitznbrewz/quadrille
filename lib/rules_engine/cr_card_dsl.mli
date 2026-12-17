@@ -657,6 +657,7 @@ module Card_def : sig
 end
 
 val free_equip : Activated_ability_def.t
+val fumarole_switch : Activated_ability_def.t
 val mantle_pump : Activated_ability_def.t
 
 val normalize_name : string -> string

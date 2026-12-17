@@ -1120,6 +1120,8 @@ let free_equip =
   act ~label:"Equip {0}" ~timing:Sorcery_speed ~target:Target_own_creature Equip_self_to_target
 ;;
 
+let fumarole_switch = act ~label:"Switch power and toughness" Switch_power_toughness
+
 let mantle_pump =
   act ~label:"{3}, Untap: +2/+2" ~cost:{ Activation_cost.empty with mana = mc ~generic:3 [] } Mantle_pump
 ;;
@@ -1515,7 +1517,6 @@ let all_card_defs : Card_def.t list =
       ~activated:
         [ act ~label:"Become a 1/4 Elemental"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:2 [ U; R ] } Animate_fumarole
-        ; act ~label:"Switch power and toughness" Switch_power_toughness
         ]
   ; base_def ~coverage:Full "Reconnaissance"
       ~activated:[ act ~label:"Remove from combat and untap" ~target:Target_own_creature Withdraw_attacker ]

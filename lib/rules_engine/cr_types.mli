@@ -261,6 +261,7 @@ module Evaluated_characteristics : sig
     ; cant_block : bool
     ; extra_mana_ability_colorless : bool
     ; sokratic_dialogue : bool [@default false] [@sexp_drop_default.equal]
+    ; can_switch_pt : bool [@default false] [@sexp_drop_default.equal]
     }
   [@@deriving sexp, compare, equal]
 

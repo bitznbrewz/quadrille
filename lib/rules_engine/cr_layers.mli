@@ -61,6 +61,7 @@ module Modification : sig
     | Add_keyword of Cr_keyword.t
     | Grant_tap_colorless
     | Grant_sokratic_dialogue
+    | Grant_switch_pt
     | Cant_attack_seat of Seat.t
     | Cant_block
     | Set_cda_pt of int * int

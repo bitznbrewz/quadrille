@@ -5696,7 +5696,11 @@ let%test_unit "registered spell and activation costs match Oracle" =
           List.map def.activated ~f:(fun ab -> ab.cost.mana)
           @ Option.to_list def.cycling
           @ Option.to_list (Option.map def.channel ~f:(fun (cost, _, _) -> cost))
-          @ if String.equal name "Umbral Mantle" then [ D.mantle_pump.cost.mana ] else []
+          (* Oracle lists the cost of an ability granted by the card too. *)
+          @ (match name with
+             | "Umbral Mantle" -> [ D.mantle_pump.cost.mana ]
+             | "Wandering Fumarole" -> [ D.fumarole_switch.cost.mana ]
+             | _ -> [])
         in
         if not (List.equal Cr_mana_cost.equal (costs printed) (costs actual))
         then report "%s activation costs differ from %s" name abilities;

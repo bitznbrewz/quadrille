@@ -830,6 +830,9 @@ let rec resolve_effect
      | Animate_fumarole ->
        apply (Set_types_and_subtypes { types = [ Land; Creature ]; subtypes = [ Creature_type "Elemental" ] });
        apply (Set_colors [ U; R ]);
+       (* CR 305.7, 613.1f. Becoming a Mountain removes printed abilities.
+          This switch ability is granted separately in layer 6. *)
+       apply Grant_switch_pt;
        apply (Set_base_pt (1, 4))
      | Switch_power_toughness -> apply Switch_pt
      | _ -> apply (Modify_pt (2, 2)));

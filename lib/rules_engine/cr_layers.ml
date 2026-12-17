@@ -58,6 +58,7 @@ module Modification = struct
     | Add_keyword of Cr_keyword.t
     | Grant_tap_colorless
     | Grant_sokratic_dialogue
+    | Grant_switch_pt
     | Cant_attack_seat of Seat.t
     | Cant_block
     | Set_cda_pt of int * int
@@ -79,6 +80,7 @@ module Modification = struct
     | Add_keyword _
     | Grant_tap_colorless
     | Grant_sokratic_dialogue
+    | Grant_switch_pt
     | Cant_attack_seat _
     | Cant_block -> L6_ability
     | Set_cda_pt _ -> L7a_cda
@@ -166,6 +168,7 @@ let base_characteristics ?extra_defs (obj : Cr_object.t) : Evaluated_characteris
   ; cant_block = obj.cant_block_this_turn
   ; extra_mana_ability_colorless = false
   ; sokratic_dialogue = false
+  ; can_switch_pt = false
   }
 ;;
 
@@ -304,6 +307,7 @@ let apply_modification ~extra_defs (c : Evaluated_characteristics.t) (m : Modifi
     ; keywords = List.filter c.keywords ~f:(Cr_keyword.equal Attack_haste)
     ; extra_mana_ability_colorless = false
     ; sokratic_dialogue = false
+    ; can_switch_pt = false
     }
   | Add_keyword kw ->
     if List.mem c.keywords kw ~equal:Cr_keyword.equal
@@ -311,6 +315,7 @@ let apply_modification ~extra_defs (c : Evaluated_characteristics.t) (m : Modifi
     else { c with keywords = kw :: c.keywords }
   | Grant_tap_colorless -> { c with extra_mana_ability_colorless = true }
   | Grant_sokratic_dialogue -> { c with sokratic_dialogue = true }
+  | Grant_switch_pt -> { c with can_switch_pt = true }
   | Cant_attack_seat seat ->
     if List.mem c.cant_attack_seats seat ~equal:Seat.equal
     then c

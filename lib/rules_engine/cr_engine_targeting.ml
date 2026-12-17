@@ -1044,10 +1044,6 @@ let legal_priority_choices_with_internal t seat
         match ab.eff with
         | Transform_urabrask -> p.instants_sorceries_cast >= 3
         | Vivi_add_mana -> power > 0
-        | Switch_power_toughness ->
-          List.exists t.active_effects ~f:(fun e ->
-            Cr_layers.Filter.equal e.filter (Specific id)
-            && Cr_layers.Modification.equal e.modification (Set_base_pt (1, 4)))
         | Tap_enchanted_to_untap ->
           Option.exists obj.attached_to ~f:(fun tid ->
             not (obj_exn t tid).tapped &&
@@ -1120,6 +1116,7 @@ let legal_priority_choices_with_internal t seat
     | Some obj, Some ev when not obj.phased_out && Seat.equal ev.controller seat ->
       let abilities = (lookup_def t (Cr_object.current_face obj)).activated in
       if not ev.abilities_removed then List.iter abilities ~f:(offer obj (Some ev));
+      if ev.can_switch_pt then offer obj (Some ev) Dsl.fumarole_switch;
       if List.mem ev.subtypes Equipment ~equal:Subtype.equal && Lazy.force metalcraft
          && (ev.abilities_removed || not (List.mem abilities Dsl.free_equip ~equal:Dsl.Activated_ability_def.equal))
       then offer obj (Some ev) Dsl.free_equip;
