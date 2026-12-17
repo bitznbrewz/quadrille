@@ -285,6 +285,7 @@ let%test_unit "Meren sees simultaneous friendly deaths including tokens regardle
     ignore (opponent t Seat_1 (mk_card ~power:2 ~toughness:2 "Opponent") : Cr_object.t);
     if not first then add_meren ();
     cast t "Supreme Verdict";
+    order_graveyard t Seat_0 2;
     order_triggers t Seat_0 3;
     I.resolve_all_stack t;
     assert (List.is_empty (I.battlefield t));

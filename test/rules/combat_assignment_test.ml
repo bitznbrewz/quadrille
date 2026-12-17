@@ -87,6 +87,8 @@ let%test_unit "CR 510.1c/e. All five splits are legal, including all four on eit
           List.iter [ a; b; c ] ~f:(fun o ->
             assert (Zone.equal o.zone Battlefield && o.damage_marked = 0)));
       act t Seat_0 (Choose_option_indices [ index ]);
+      (* Only the proposed 2/2 split kills both blockers. *)
+      if index = 0 then Cr_rules_test.order_graveyard t Seat_1 2;
       at_priority t Combat_damage;
       [%test_eq: int] 2 a.damage_marked;
       let survivor (o : Cr_object.t) =
@@ -114,6 +116,7 @@ let%test_unit "CR 510.2. No unblocked or blocked damage until every choice is co
     [%test_eq: int] 7 (List.length (I.battlefield t));
     act t Seat_0 (Cr_engine.fallback_action t prompt)
   done;
+  Cr_rules_test.order_graveyard t Seat_1 4;
   at_priority t Combat_damage;
   [%test_eq: int] 39 (I.life t Seat_1);
   [%test_eq: int] 4 (List.length (I.graveyard t Seat_1));

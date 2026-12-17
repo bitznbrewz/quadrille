@@ -1117,9 +1117,38 @@ let choose_command_zones t candidates finish =
     collect [] [] ordered
 ;;
 
+(* CR 404.3, 101.4b. Only cards arriving in the same graveyard count.
+   Offer the former insertion order first. Collect all owners' choices
+   before moving anything or creating a trigger for the event. *)
+let choose_graveyard_orders t moves finish =
+  let describe (obj : Cr_object.t) =
+    sprintf "%s (#%d)" obj.oracle.name (Ids.Card_instance_id.to_int obj.id)
+  in
+  let rec collect announced orders = function
+    | [] -> finish orders
+    | seat :: rest ->
+      let cards = List.filter_map moves ~f:(fun ((obj : Cr_object.t), zone) ->
+        Option.some_if (Zone.equal zone Graveyard && not obj.is_token && Seat.equal seat obj.owner) obj)
+      in
+      (match cards with
+       | [] | [ _ ] -> collect announced orders rest
+       | _ ->
+         let question = "Order your cards in the graveyard, top first." in
+         choose_order t seat (question_with_prior announced question) (List.rev cards) ~describe
+           (fun chosen ->
+             let notice = sprintf "%s ordered %s." (Seat.to_string seat)
+               (String.concat ~sep:", " (List.map chosen ~f:describe)) in
+             let ids = List.map chosen ~f:(fun obj -> obj.id) in
+             collect (notice :: announced) ((seat, ids) :: orders) rest))
+  in
+  match moves with
+  | [] | [ _ ] -> finish []
+  | _ -> collect [] [] (apnap_order_in_game t ~active:t.active_seat)
+;;
+
 (* CR 610.3, 303.4f. An Aura returning when Grasp leaves cannot
    enchant another permanent departing in that same event. *)
-let move_group t ~before ?on_departures moves ~f =
+let move_group t ~before ?on_departures ?(graveyard_orders = []) moves ~f =
   let grasps = ref [] in
   let on_grasp_leave id = grasps := id :: !grasps in
   let arrivals = ref [] in
@@ -1128,6 +1157,11 @@ let move_group t ~before ?on_departures moves ~f =
     let _, ended = f ~on_grasp_leave ~on_graveyard move in
     ended || changed)
   in
+  (* Keep move events and trigger discovery independent of the chosen order. *)
+  List.iter graveyard_orders ~f:(fun (seat, ids) ->
+    let p = player t seat in
+    let placed = Ids.Card_instance_id.Set.of_list ids in
+    p.graveyard <- ids @ List.filter p.graveyard ~f:(fun id -> not (Set.mem placed id)));
   (* CR 603.6c, 603.10a. "From anywhere" triggers check after the
      whole move. A dying source cannot see earlier cards in the group. *)
   List.iter (List.rev !arrivals) ~f:(graveyard_arrival t);
@@ -1954,23 +1988,27 @@ let eliminate_players t losses ~before ~grasps =
 
 (* Queue the entire group's dies triggers before detaching Equipment or
    moving any source. A replacement such as Rest in Peace prevents death. *)
-let put_in_graveyard_together t ?(returns = []) ?on_departures ~from_destroy ~is_cost victims =
+let put_in_graveyard_together t ?(returns = []) ?on_departures ?(finish = fun () -> ())
+    ~from_destroy ~is_cost victims =
   let return_commanders () =
     List.iter returns ~f:(fun obj -> ignore (move_object_to_zone t obj ~to_zone:Command () : Zone.t))
   in
-  if List.is_empty victims && Option.is_none on_departures then return_commanders ()
+  if List.is_empty victims && Option.is_none on_departures then (return_commanders (); finish ())
   else (
     let before = evaluate_battlefield t in
     let rules = collect_replacement_rules t () in
-    let moves = List.map victims ~f:(fun obj ->
-      let dest = destination ~rules obj Graveyard in
-      if Zone.equal dest Graveyard then death_triggers t ~before obj;
-      obj, dest)
+    let moves = List.map victims ~f:(fun obj -> obj, destination ~rules obj Graveyard) in
+    let commit graveyard_orders =
+      List.iter moves ~f:(fun (obj, dest) ->
+        if Zone.equal dest Graveyard then death_triggers t ~before obj);
+      return_commanders ();
+      move_group t ~before ?on_departures ~graveyard_orders moves
+        ~f:(fun ~on_grasp_leave ~on_graveyard (obj, dest) ->
+          move_one t ~before obj ~to_zone:Graveyard ~from_destroy ~is_cost
+            ~prepared_destination:dest ~on_grasp_leave ~on_graveyard ());
+      finish ()
     in
-    return_commanders ();
-    move_group t ~before ?on_departures moves ~f:(fun ~on_grasp_leave ~on_graveyard (obj, dest) ->
-      move_one t ~before obj ~to_zone:Graveyard ~from_destroy ~is_cost
-        ~prepared_destination:dest ~on_grasp_leave ~on_graveyard ()))
+    if is_cost then commit [] else choose_graveyard_orders t moves commit)
 ;;
 
 let sacrifice_together t ?(is_cost = false) victims =
@@ -1987,8 +2025,8 @@ let emit_destructions t victims =
 ;;
 
 let destroy_group t victims =
-  put_in_graveyard_together t ~from_destroy:true ~is_cost:false (List.map victims ~f:fst);
-  emit_destructions t victims
+  put_in_graveyard_together t ~from_destroy:true ~is_cost:false
+    ~finish:(fun () -> emit_destructions t victims) (List.map victims ~f:fst)
 ;;
 
 let destroy_permanents t ?(bypass_indestructible = false) ?cause objects =
@@ -2261,14 +2299,15 @@ let apply_permanent_sbas t eval losses returns losers =
     | [] -> None
     | _ -> Some (eliminate_players t losses)
   in
-  put_in_graveyard_together t ~returns ?on_departures ~from_destroy:false ~is_cost:false victims;
-  emit_destructions t deaths;
-  List.iter !detach ~f:(fun obj ->
-    if Zone.equal obj.zone Battlefield then attach_equipment t obj None);
-  List.iter !counters ~f:(fun (obj, both) ->
-    if Zone.equal obj.zone Battlefield then (
-      ignore (Cr_object.remove_counters obj Plus_one both : int);
-      ignore (Cr_object.remove_counters obj Minus_one both : int)));
+  put_in_graveyard_together t ~returns ?on_departures ~from_destroy:false ~is_cost:false victims
+    ~finish:(fun () ->
+      emit_destructions t deaths;
+      List.iter !detach ~f:(fun obj ->
+        if Zone.equal obj.zone Battlefield then attach_equipment t obj None);
+      List.iter !counters ~f:(fun (obj, both) ->
+        if Zone.equal obj.zone Battlefield then (
+          ignore (Cr_object.remove_counters obj Plus_one both : int);
+          ignore (Cr_object.remove_counters obj Minus_one both : int))));
   not (List.is_empty losses && List.is_empty returns && List.is_empty victims
        && List.is_empty !detach && List.is_empty !counters)
 ;;

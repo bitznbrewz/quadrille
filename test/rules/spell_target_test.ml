@@ -64,6 +64,7 @@ let each_pair f =
       Response.apply left a;
       Response.apply right b;
       I.run_sbas_and_flush_triggers t;
+      if Response.equal a Dies && Response.equal b Dies then order_graveyard t Seat_0 2;
       I.resolve_all_stack t;
       Cr_engine.invariant t
     in

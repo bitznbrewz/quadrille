@@ -2801,6 +2801,7 @@ let%expect_test "M4 & L1: Lord_buff tribal matching across Artifact_creature_typ
   choose_and_resolve eng Seat_0 ~f:(function
     | Cast_spell { card_name; _ } -> String.equal card_name "Bane of Artifacts"
     | _ -> false);
+  Cr_rules_test.order_graveyard eng Seat_0 3;
   let pw_survived_wipe =
     List.exists (Cr_engine.Inspect.battlefield eng) ~f:(fun o ->
       Ids.Card_instance_id.equal o.id pw_obj.id)

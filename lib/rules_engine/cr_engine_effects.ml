@@ -617,7 +617,7 @@ let rec resolve_effect
     in
     let count = wipe ~exile victims in
     if gain_life_per_destroyed && count > 0
-    then gain_life t controller count ~reason:source_name;
+    then after_choice t (fun () -> gain_life t controller count ~reason:source_name);
     sprintf "%s %d creature(s)" (if exile then "Exiled" else "Destroyed") count
   | Board_exile_by_type card_type ->
     let victims =

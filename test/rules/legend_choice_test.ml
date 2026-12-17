@@ -184,6 +184,7 @@ let%test_unit "CR 101.4c: a single controller orders two legend decisions, inclu
      in
      choose t Seat_0 j
    | _ -> failwith "missing three-way legend choice");
+  Cr_rules_test.order_graveyard t Seat_0 2;
   ignore (priority t Seat_0 : Action.Legal_choice.t list);
   [%test_eq: Zone.t list]
     [ Graveyard; Battlefield; Battlefield; Graveyard; Graveyard ]

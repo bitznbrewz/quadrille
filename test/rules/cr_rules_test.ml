@@ -79,6 +79,7 @@ let submit_order t seat count ~prefix =
 
 let order_triggers = submit_order ~prefix:"Order your triggers"
 let order_entries = submit_order ~prefix:"Order your entering permanents"
+let order_graveyard = submit_order ~prefix:"Order your cards in the graveyard"
 
 let find_choice_idx choices ~f =
   List.findi choices ~f:(fun _ c -> f c) |> Option.map ~f:fst
