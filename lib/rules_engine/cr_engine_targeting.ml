@@ -301,8 +301,14 @@ let solve_activation ?(reserved = []) t seat (obj : Cr_object.t) (ab : Dsl.Activ
 
 let crew_power t id =
   let ev = Map.find_exn (evaluate_battlefield t) id in
-  Evaluated_characteristics.effective_power ev
-  + if (obj_exn t id).is_token && String.equal ev.name Dsl.Token_spec.pilot_1_1.name then 2 else 0
+  let obj = obj_exn t id in
+  (* The Pilot's ability changes only its contribution to crew (CR 702.122a). *)
+  let bonus =
+    if obj.is_token && not ev.abilities_removed
+       && String.equal (Cr_object.current_face obj).name Dsl.Token_spec.pilot_1_1.name
+    then 2 else 0
+  in
+  Evaluated_characteristics.effective_power ev + bonus
 ;;
 
 let donation_rule = function

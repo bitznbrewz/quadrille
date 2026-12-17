@@ -167,6 +167,31 @@ let%test_unit "CR 702.73a, 613.1d. Foundry checks changeling's current types" =
       check t (single t) [ "Thopter" ]))
 ;;
 
+let%test_unit "CR 613.1f, 702.122a. A Pilot loses its crew bonus under Dress Down" =
+  let t = engine () in
+  let bank = put t "Reckoner Bankbuster" in
+  let dress = I.put_in_hand t ~owner:Seat_0 (from_catalog "Dress Down") in
+  let bounce = I.put_in_hand t ~owner:Seat_0 (from_catalog "Boomerang") in
+  Cr_object.add_counters bank Charge 1;
+  I.add_mana t Seat_0 (Color U) 6;
+  A.activate t bank "Remove charge";
+  settle t;
+  let pilot = List.find_exn (tokens t) ~f:(fun o -> E.is_creature (eval t o)) in
+  let can_crew () = Option.is_some (A.find t bank "Crew 3") in
+  assert (can_crew ());
+  cast t Seat_0 dress;
+  settle t;
+  [%test_eq: int] 1 (E.effective_power (eval t pilot));
+  assert ((eval t pilot).abilities_removed && not (can_crew ()));
+  cast t Seat_0 bounce ~target:(Permanent dress.id);
+  settle t;
+  A.activate t bank "Crew 3";
+  A.choose t [ "Pilot Token" ];
+  assert (pilot.tapped && not (E.is_creature (eval t bank)));
+  settle t;
+  assert (E.is_creature (eval t bank))
+;;
+
 let%test_unit "CR 111.4, 111.10a. Bankbuster's Pilot crews and Treasure pays once" =
   let t = engine () in
   let bank = put t "Reckoner Bankbuster" in
