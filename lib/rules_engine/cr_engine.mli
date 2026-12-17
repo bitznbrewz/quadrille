@@ -6,7 +6,7 @@ open Cr_types
     Supports CR 613 Layers 1–7, CR 614–616 Replacement Effects, APNAP priority
     & stack/trigger ordering (CR 117, 405, 603), State-Based Actions (CR 704),
     Commander rules (CR 903), exact bipartite mana solving, combat steps, and
-    the full 301-card playgroup pod DSL. *)
+    built-in cards for the playgroup pod and the four guild decks. *)
 
 include Engine_intf.S
 include Invariant.S with type t := t
@@ -93,6 +93,7 @@ module Inspect : sig
   val evaluated_object : t -> Ids.Card_instance_id.t -> Evaluated_characteristics.t option
   val commander_damage : t -> defender:Seat.t -> from_commander_owner:Seat.t -> int
   val commander_casts : t -> Seat.t -> int
+  val experience_counters : t -> Seat.t -> int
   val attack_tax_against : t -> defender:Seat.t -> num_attackers:int -> int
 
   (** Deterministic test-setup helpers (mutate engine state directly for surgical

@@ -30,12 +30,9 @@ let fire_spell_cast_triggers t ~caster (obj : Cr_object.t) =
   (* Spell colors follow the face on the stack, independently of what
      colors were actually spent to cast the spell. *)
   let has_color color =
-    let matches = Card.Color.equal color in
     match (lookup_def t face).mana_cost_override with
-    | None -> List.exists face.mana_cost.colored ~f:matches
-    | Some cost ->
-      List.exists cost.colored ~f:matches || List.exists cost.phyrexian ~f:matches
-      || List.exists cost.hybrid ~f:(fun (a, b) -> matches a || matches b)
+    | None -> List.mem face.mana_cost.colored color ~equal:Card.Color.equal
+    | Some cost -> Cr_mana_cost.has_color cost color
   in
   fire_triggers_for_event
     t
@@ -75,6 +72,7 @@ let fire_spell_cast_triggers t ~caster (obj : Cr_object.t) =
     | _ -> ());
   if not is_creature
   then (
+    fire_triggers_for_event t ~event:On_any_player_casts_noncreature ~affected_seat:(Some caster) ();
     fire_triggers_for_event
       t
       ~event:On_you_cast_noncreature
@@ -227,7 +225,7 @@ let finish_cast_spell
   let p = player t seat in
   let from_cz = Zone.equal from_zone Command in
   let def = lookup_def t obj.oracle in
-  let cost, cmd_life =
+  let { mana; life; reduction } =
     effective_spell_cost
       t
       seat
@@ -236,23 +234,18 @@ let finish_cast_spell
       ~use_overload
       ~use_flashback
       ~free_commander
+      ~pay_with_citadel_life
   in
+  let cost = Cr_mana_cost.payable mana ~x:chosen_x ~reduction in
   let discardable = List.filter p.hand ~f:(fun id ->
     not (Ids.Card_instance_id.equal id obj.id)
     && (not use_retrace || Card.Oracle_card.is_land (obj_exn t id).oracle)) in
-  let extra_life = cmd_life + (if List.is_empty discardable
+  let extra_life = life + (if List.is_empty discardable
     then Option.value def.additional_life_or_discard ~default:0 else 0) in
   let payment_res =
-    if pay_with_citadel_life
-    then (
-      let mv = Cr_mana_cost.mana_value (base_mana_cost t obj) in
-      if p.life >= mv + extra_life
-      then Ok (`Citadel (mv + extra_life))
-      else Error "Not enough life for Bolas's Citadel")
-    else (
-      match solve_spell_payment t seat obj ~cost ~extra_life ~x:chosen_x ~leave_open with
-      | Some plan -> Ok (`Mana (plan, extra_life))
-      | None -> Error "Cannot pay mana cost while satisfying leave_open constraint")
+    match solve_spell_payment t seat obj ~cost ~extra_life ~leave_open with
+    | Some plan -> Ok plan
+    | None -> Error "Cannot pay mana cost while satisfying leave_open constraint"
   in
   let is_instant = List.mem obj.oracle.types Instant ~equal:Card.Card_type.equal in
   let modal =
@@ -371,31 +364,26 @@ let finish_cast_spell
     let discard = ref None in
     let additional_life = ref 0 in
     let available_life () =
-      let reserved =
-        match !selected_payment with
-        | `Citadel life -> life
-        | `Mana (plan, life) -> life + plan.life_paid + plan.self_damage_taken
-      in
+      let plan = !selected_payment in
+      let reserved = extra_life + plan.life_paid + plan.self_damage_taken in
       if p.teferis_protection_active then 0 else Int.max 0 (p.life - reserved)
     in
     after_choice t (fun () ->
-      match payment with
-      | `Mana (_, life) when List.mem def.extra_keywords Delve ~equal:Cr_keyword.equal
-                            && not (List.is_empty p.graveyard) ->
+      if List.mem def.extra_keywords Delve ~equal:Cr_keyword.equal
+         && not (List.is_empty p.graveyard)
+      then (
         let candidates = List.filter p.graveyard ~f:(fun id ->
           not (Ids.Card_instance_id.equal id obj.id)) in
         let max = Int.min cost.generic (List.length candidates) in
         let solve count =
           let balance = Cr_mana_cost.reduce_generic cost count in
-          solve_spell_payment ~delve_options:[] t seat obj ~cost:balance ~extra_life
-            ~x:chosen_x ~leave_open
+          solve_spell_payment ~delve_options:[] t seat obj ~cost:balance ~extra_life ~leave_open
         in
         let min = List.find_exn (List.range 0 (max + 1)) ~f:(fun count ->
           Option.is_some (solve count)) in
         choose_cards t seat "Delve — exile cards for generic mana" ~min ~max candidates (fun ids ->
           let plan = Option.value_exn (solve (List.length ids)) in
-          selected_payment := `Mana ({ plan with delve_exile = ids }, life))
-      | _ -> ());
+          selected_payment := { plan with delve_exile = ids })));
     after_choice t (fun () ->
       if use_retrace || (Option.is_some def.additional_life_or_discard && not (List.is_empty discardable))
       then (
@@ -431,16 +419,13 @@ let finish_cast_spell
                 { item with kind = Spell { sp with x_value = x } }
               | _ -> item))));
     after_choice t (fun () ->
-      (match !selected_payment with
-       | `Citadel life_cost ->
-         lose_life t seat life_cost ~reason:"Bolas's Citadel cast" ~is_payment:true ();
-         obj.mana_spent_colors <- [];
-         obj.mana_spent_total <- 0
-       | `Mana (plan, life) ->
-         execute_payment_plan t seat plan;
-         additional_life := !additional_life + life;
-         obj.mana_spent_colors <- plan.colors_spent;
-         obj.mana_spent_total <- plan.total_mana_spent);
+      let plan = !selected_payment in
+      execute_payment_plan t seat plan;
+      if pay_with_citadel_life then
+        lose_life t seat extra_life ~reason:"Bolas's Citadel cast" ~is_payment:true ()
+      else additional_life := !additional_life + extra_life;
+      obj.mana_spent_colors <- plan.colors_spent;
+      obj.mana_spent_total <- plan.total_mana_spent;
       Option.iter !discard ~f:(fun id ->
         ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Graveyard ~is_cost:true () : Zone.t));
       if !additional_life > 0 then
@@ -845,6 +830,9 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
         | Tap_enchanted_to_untap ->
           Option.iter obj.attached_to ~f:(fun id -> (obj_exn t id).tapped <- true)
         | Sorin_food | Nahiri_soldier | Tezzeret_plus_two -> Cr_object.add_counters obj Loyalty 2
+        | _ when List.length cards > 1 && (ab.cost.sacrifice_creatures > 0
+                 || ab.cost.sacrifice_artifacts > 0 || ab.cost.sacrifice_nonlands > 0) ->
+          sacrifice_together t ~is_cost:true (List.map cards ~f:(obj_exn t))
         | _ ->
           let to_zone = if ab.cost.exile_gy_cards > 0 then Zone.Exile else Graveyard in
           List.iter cards ~f:(fun id ->

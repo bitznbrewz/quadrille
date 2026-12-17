@@ -241,6 +241,7 @@ type player_state =
   ; mutable locust_returns : (Ids.Card_instance_id.t * int) list
   ; mutable hexproof_this_turn : bool
   ; mutable rad_counters : int
+  ; mutable experience_counters : int
   ; mutable phase_in_at_untap : phase_return list
   }
 
@@ -314,6 +315,7 @@ type t =
   ; mutable effect_provenance : (Seat.t * string * Ids.Stack_item_id.t option) Int.Map.t
   ; mutable commanders_pending_cz_sba : Ids.Card_instance_id.t list
   ; mutable extra_turns : Seat.t list
+  ; mutable extra_combats : int
   ; mutable resume_turn : Seat.t option
   ; mutable turn : int
   ; mutable active_seat : Seat.t

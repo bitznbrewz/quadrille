@@ -80,6 +80,7 @@ let static_effects_for_object
     List.concat_mapi def.statics ~f:(fun idx st ->
       let off = 40 + (idx * 20) in
       match st with
+      | Cant_block -> [ mk off (Specific obj.id) Cant_block ]
       | Deaths_shadow_pt ->
         let x = ctx.life_of ctrl in
         [ mk off (Specific obj.id) (Modify_pt (-x, -x)) ]
@@ -1048,12 +1049,14 @@ let enumerate_targets_for_spec
       Evaluated_characteristics.is_creature ev
       && ev.mana_value <= List.length (player t ev.controller).graveyard)
   | Target_gy_card
+  | Target_own_gy_card
+  | Target_gy_creature
   | Target_own_gy_creature
   | Target_own_gy_artifact
   | Target_own_gy_instant_or_sorcery
   | Target_own_gy_enchantment ->
     let seats =
-      if Target_spec.equal spec Target_gy_card then all_seats t else [ caster ]
+      match spec with Target_gy_card | Target_gy_creature -> all_seats t | _ -> [ caster ]
     in
     List.concat_map seats ~f:(fun seat ->
       List.filter_map (player t seat).graveyard ~f:(fun id ->
@@ -1061,7 +1064,7 @@ let enumerate_targets_for_spec
         let has typ = List.mem o.types typ ~equal:Card.Card_type.equal in
         let ok =
           match spec with
-          | Target_own_gy_creature -> Card.Oracle_card.is_creature o
+          | Target_gy_creature | Target_own_gy_creature -> Card.Oracle_card.is_creature o
           | Target_own_gy_artifact ->
             has Artifact && not (lookup_def t o).is_planeswalker
           | Target_own_gy_instant_or_sorcery -> has Instant || has Sorcery

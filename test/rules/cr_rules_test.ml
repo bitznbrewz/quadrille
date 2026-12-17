@@ -1811,7 +1811,7 @@ let%expect_test "Headless 4-player Commander game on data/playgroup_pod.json wit
     Events recorded > 50: true
     Turns elapsed >= 4: true
     Tier-0 compression > 30%: true
-    Game 1001: outcome=(Winner Seat_2) | has_winner=true | turns=11 | elims=[Seat_3 -> Seat_0 -> Seat_1]
+    Game 1001: outcome=(Winner Seat_1) | has_winner=true | turns=11 | elims=[Seat_3 -> Seat_0 -> Seat_2]
     Batch games played=4 failed=0 finished_with_winner=4
       Batch[0]: (Winner Seat_1) in 14 turns | elims=[Seat_2 -> Seat_0 -> Seat_3]
       Batch[1]: (Winner Seat_3) in 8 turns | elims=[Seat_0 -> Seat_1 -> Seat_2]

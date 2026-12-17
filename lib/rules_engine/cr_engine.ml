@@ -380,19 +380,34 @@ let advance t =
 (*  Action Execution (`apply_action`)                                        *)
 (* ========================================================================= *)
 
-(* CR 508.1d, 701.38. Goad does not require paying attack taxes. *)
-let free_defenders_for t ~legal_defenders (ev : Evaluated_characteristics.t) =
-  List.filter legal_defenders ~f:(fun d ->
-    not (List.mem ev.cant_attack_seats d ~equal:Seat.equal)
-    && attack_tax_against t ~defender:d ~num_attackers:1 = 0)
-;;
-
 let kharn (ev : Evaluated_characteristics.t) =
   String.equal ev.name "Khârn the Betrayer" && not ev.abilities_removed
 ;;
 
-let attack_requirement t (o : Cr_object.t) ev =
-  Option.first_some o.goaded_by (Option.some_if (kharn ev) t.active_seat)
+let defending_planeswalkers t ~eval defender =
+  List.filter t.battlefield ~f:(fun id ->
+    let obj = obj_exn t id in
+    not obj.phased_out
+    && Option.exists (Map.find eval id) ~f:(fun (ev : Evaluated_characteristics.t) ->
+         Seat.equal ev.controller defender && (lookup_def t (Cr_object.current_face obj)).is_planeswalker))
+;;
+
+(* CR 508.1d, 701.38. Never force a player to pay to attack. A planeswalker
+   can satisfy a plain attack requirement even behind a Ghostly Prison.
+   Goad additionally requires attacking a different player if possible. *)
+let required_defenders t ~eval ~legal_defenders (o : Cr_object.t) (ev : Evaluated_characteristics.t) =
+  let must_attack =
+    Option.is_some o.goaded_by || kharn ev
+    || (not ev.abilities_removed
+        && List.mem (lookup_def t (Cr_object.current_face o)).statics Must_attack
+             ~equal:Dsl.Static_def.equal)
+  in
+  if not must_attack then [] else
+    List.filter legal_defenders ~f:(fun d ->
+      not (List.mem ev.cant_attack_seats d ~equal:Seat.equal)
+      && (attack_tax_against t ~defender:d ~num_attackers:1 = 0
+          || (Option.is_none o.goaded_by
+              && not (List.is_empty (defending_planeswalkers t ~eval d)))))
 ;;
 
 let mandatory_attacks t ~eligible_attackers ~legal_defenders =
@@ -401,10 +416,11 @@ let mandatory_attacks t ~eligible_attackers ~legal_defenders =
     let open Option.Let_syntax in
     let%bind o = find_obj t attacker in
     let%bind ev = Map.find eval attacker in
-    let%bind goader = attack_requirement t o ev in
-    let free = free_defenders_for t ~legal_defenders ev in
+    let free = required_defenders t ~eval ~legal_defenders o ev in
     let%map defender =
-      Option.first_some (List.find free ~f:(fun d -> not (Seat.equal d goader))) (List.hd free)
+      Option.first_some
+        (List.find free ~f:(fun d -> not (Option.equal Seat.equal o.goaded_by (Some d))))
+        (List.hd free)
     in
     ({ attacker; defender } : Action.Attack_assignment.t))
 ;;
@@ -617,7 +633,7 @@ let rec apply_action_inner t seat (action : Action.t) =
             | Some obj ->
               let from_cz = Zone.equal from_zone Command in
               let def = lookup_def t obj.oracle in
-              let cost, cmd_life =
+              let { mana; life; reduction } =
                 effective_spell_cost
                   t
                   seat
@@ -626,21 +642,22 @@ let rec apply_action_inner t seat (action : Action.t) =
                   ~use_overload
                   ~use_flashback
                   ~free_commander
+                  ~pay_with_citadel_life
               in
               let leave_open =
                 Option.value_map mana_constraint ~default:[] ~f:(fun m -> m.leave_open)
               in
               let extra_life =
-                cmd_life + Option.value def.additional_life_or_discard ~default:0
+                life + Option.value def.additional_life_or_discard ~default:0
               in
-              if cost.x_count > 0 && not pay_with_citadel_life && x_value >= 1
+              if mana.x_count > 0 && not pay_with_citadel_life && x_value >= 1
               then (
                 let payable_xs =
                   List.range ~start:`inclusive ~stop:`inclusive 0 x_value
                   |> List.rev
-                  |> List.filter ~f:(fun xv ->
-                       Option.is_some
-                         (solve_spell_payment t seat obj ~cost ~extra_life ~x:xv ~leave_open))
+                  |> List.filter ~f:(fun x ->
+                       let cost = Cr_mana_cost.payable mana ~x ~reduction in
+                       Option.is_some (solve_spell_payment t seat obj ~cost ~extra_life ~leave_open))
                 in
                 match payable_xs with
                 | [] -> reject t seat "Cannot pay mana cost while satisfying leave_open constraint"
@@ -892,48 +909,33 @@ let rec apply_action_inner t seat (action : Action.t) =
                 Hash_set.add seen attacker;
                 None))
         in
-        let goad_err =
-          if Option.is_some invalid
-          then invalid
-          else
+        let attack_error =
+          match invalid with
+          | Some _ -> invalid
+          | None ->
             List.find_map eligible_attackers ~f:(fun aid ->
-              match find_obj t aid, Map.find eval aid with
-              | Some o, Some ev ->
-                (match attack_requirement t o ev with
-                 | None -> None
-                 | Some goader ->
-                   let free_defs = free_defenders_for t ~legal_defenders ev in
-                   if List.is_empty free_defs
-                   then None
-                   else (
-                     let non_goaders =
-                       List.filter free_defs ~f:(fun d -> not (Seat.equal d goader))
-                     in
-                     match
-                       List.find attacks ~f:(fun a -> Ids.Card_instance_id.equal a.attacker aid)
-                     with
-                     | None -> Some (sprintf "Goaded creature %s must attack if able" ev.name)
-                     | Some { defender; _ } ->
-                       if Seat.equal defender goader && not (List.is_empty non_goaders)
-                       then
-                         Some
-                           (sprintf
-                              "Goaded creature %s must attack a player other than %s if able"
-                              ev.name
-                              (Seat.to_string goader))
-                       else None))
-              | _ -> None)
+              let o = obj_exn t aid in
+              let ev = Map.find_exn eval aid in
+              let free = required_defenders t ~eval ~legal_defenders o ev in
+              if List.is_empty free then None else
+                match List.find attacks ~f:(fun a -> Ids.Card_instance_id.equal a.attacker aid) with
+                | None ->
+                  let prefix = if Option.is_some o.goaded_by then "Goaded creature " else "" in
+                  Some (sprintf "%s%s must attack if able" prefix ev.name)
+                | Some { defender; _ } ->
+                  Option.bind o.goaded_by ~f:(fun goader ->
+                    Option.some_if
+                      (Seat.equal defender goader && List.exists free ~f:(fun d -> not (Seat.equal d goader)))
+                      (sprintf "Goaded creature %s must attack a player other than %s if able"
+                         ev.name (Seat.to_string goader))))
         in
-        (match goad_err with
+        (match attack_error with
          | Some err ->
            t.attack_rejects_on_prompt <- t.attack_rejects_on_prompt + 1;
            reject t seat err
          | None when not t.combat.walker_choices_done &&
              List.exists attacks ~f:(fun a ->
-               Map.existsi eval ~f:(fun ~key:id ~data:ev ->
-                 let obj = obj_exn t id in
-                 not obj.phased_out && Seat.equal ev.controller a.defender &&
-                 (Dsl.lookup (Cr_object.current_face obj)).is_planeswalker)) ->
+               not (List.is_empty (defending_planeswalkers t ~eval a.defender))) ->
            t.pending_prompt <- None;
            let rec assign = function
              | [] ->
@@ -945,10 +947,7 @@ let rec apply_action_inner t seat (action : Action.t) =
                   t.combat.walker_choices_done <- false;
                   t.combat.walker_targets <- Ids.Card_instance_id.Map.empty)
              | (a : Action.Attack_assignment.t) :: rest ->
-               let walkers = List.filter t.battlefield ~f:(fun id ->
-                 let obj = obj_exn t id in
-                 not obj.phased_out && Seat.equal (Map.find_exn eval id).controller a.defender
-                 && (Dsl.lookup (Cr_object.current_face obj)).is_planeswalker) in
+               let walkers = defending_planeswalkers t ~eval a.defender in
                if List.is_empty walkers || Option.is_some (obj_exn t a.attacker).goaded_by
                then assign rest
                else choose_one t seat ("Attack with " ^ (Map.find_exn eval a.attacker).name)
@@ -1008,15 +1007,21 @@ let rec apply_action_inner t seat (action : Action.t) =
               t.pending_prompt <- None;
               t.combat.attackers_declared <- true;
               t.combat.attacks <- attacks;
+              let count = List.length attacks in
               List.iter attacks ~f:(fun { attacker; _ } ->
                 match find_obj t attacker, Map.find eval attacker with
                 | Some o, Some ev ->
                   if not (Evaluated_characteristics.has_keyword ev Vigilance)
                   then o.tapped <- true;
-                  o.used_abilities <- "Attacked" :: o.used_abilities;
+                  if not (List.mem o.used_abilities "Attacked" ~equal:String.equal) then (
+                    o.used_abilities <- "Attacked" :: o.used_abilities;
+                    fire_triggers_for_event t ~event:On_self_attacks_first_time ~only_source:attacker ());
+                  if count >= 3 then fire_triggers_for_event t ~event:On_battalion ~only_source:attacker ();
                   fire_triggers_for_event t ~event:On_self_attacks ~only_source:attacker ()
                 | _ -> ());
-              if List.length attacks >= 2
+              if count >= 3 then fire_triggers_for_event t ~event:On_any_player_attacks_with_three_or_more ();
+              if count >= 5 then fire_triggers_for_event t ~event:On_any_player_attacks_with_five_or_more ();
+              if count >= 2
               then
                 fire_triggers_for_event
                   t

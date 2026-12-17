@@ -370,6 +370,7 @@ module Effect = struct
     | Each_player_draws of int
     | Target_player_draws of int
     | Draw_x
+    | Gain_life_x
     | Each_player_draws_x
     | Gain_life of int
     | Lose_life of int
@@ -385,6 +386,7 @@ module Effect = struct
     | Deal_damage_each_opponent of int
     | Deal_damage_each_opp_and_creatures of int
     | Deal_damage_each_opp_creature of int
+    | Deal_damage_each_creature of int
     | Destroy_target of { cant_regenerate : bool }
     | Exile_target
     | Exile_target_and_gain_power_life
@@ -431,6 +433,20 @@ module Effect = struct
     | Untap_lands of int
     | Untap_self
     | Untap_all_own_nonlands
+    | Aurelia_attack
+    | Battle_cry
+    | Assemble_the_legion
+    | Prevent_combat_damage_this_turn
+    | Hour_of_reckoning
+    | Heroic_intervention
+    | Gain_experience
+    | Meren_end_step
+    | Each_player_sacrifices_creature
+    | Put_creatures_from_hand
+    | Overwhelming_stampede
+    | Craterhoof_etb
+    | End_raze_etb
+    | Goreclaw_attack
     | Add_mana of Mana_symbol.t * int
     | Add_persistent_red of int
     | Tap_artifact_for_blue
@@ -460,6 +476,7 @@ module Effect = struct
     | Add_counters_self of Counter_kind.t * int
     | Add_counters_target of Counter_kind.t * int
     | Pump_target_eot of int * int
+    | Pump_self_eot of int * int
     | Pump_all_own_creatures of
         { power : int
         ; toughness : int
@@ -604,6 +621,11 @@ module Trigger_event = struct
     | On_etb_self
     | On_etb_other_creature
     | On_etb_another_own_creature
+    | On_etb_another_own_nontoken_creature
+    | On_etb_another_own_power_two_or_less
+    | On_etb_another_own_power_three_or_more
+    | On_etb_own_power_three_or_more
+    | On_etb_own_power_four_or_more
     | On_etb_own_creature_or_artifact
     | On_etb_own_equipment
     | On_etb_own_artifact
@@ -615,6 +637,10 @@ module Trigger_event = struct
     | On_dies_self
     | On_dies_any_creature
     | On_dies_own_creature
+    | On_dies_another_own_creature
+    | On_dies_another_creature
+    | On_dies_own_nontoken_creature
+    | On_equipped_creature_dies
     | On_you_cast_any_spell
     | On_you_cast_noncreature
     | On_you_cast_creature
@@ -625,6 +651,7 @@ module Trigger_event = struct
     | On_you_cast_black_spell
     | On_you_cast_red_spell
     | On_any_player_casts_spell
+    | On_any_player_casts_noncreature
     | On_cast_without_spending_mana
     | On_any_player_casts_second_spell
     | On_opp_casts_spell
@@ -646,6 +673,10 @@ module Trigger_event = struct
     | On_enchanted_deals_damage_to_player
     | On_self_combat_damage_to_player
     | On_self_attacks
+    | On_self_attacks_first_time
+    | On_battalion
+    | On_any_player_attacks_with_three_or_more
+    | On_any_player_attacks_with_five_or_more
     | On_you_attack_with_two_or_more
     | On_opp_attacks_you_with_two_or_more
     | On_your_upkeep
@@ -683,6 +714,7 @@ module Trigger_condition = struct
     | Controller_gained_life
     | Controller_gained_and_lost_life
     | Controller_controls_four_or_more_artifacts
+    | Controller_controls_power_four_or_more
     | Affected_player_controls_more_lands
   [@@deriving sexp, compare, equal]
 end
@@ -759,6 +791,14 @@ end
 module Static_def = struct
   type t =
     | Boast_twice
+    | Must_attack
+    | Cant_block
+    | Cant_be_countered
+    | Uncounterable_creatures of int option
+    | Opponent_spell_tax of int
+    | Cost_reduction_creature_count
+    | Cost_reduction_own_power
+    | Cost_reduction_power_four_or_more of int
     | Attack_tax_fixed of int
     | Attack_tax_per_enchantment
     | No_max_hand_size
@@ -1084,6 +1124,373 @@ let ping =
     (Deal_damage_to_target 1)
 ;;
 
+(* Named Commander lists use the same definitions in the table, simulator
+   and replays. Keep shared cycles and repeated effects in one place. *)
+let fetch_land name first second =
+  base_def ~coverage:Full name
+    ~activated:
+      [ act
+          ~label:(sprintf "Fetch %s or %s"
+                    (Basic_land_type.to_string first) (Basic_land_type.to_string second))
+          ~cost:{ Activation_cost.empty with tap_self = true; pay_life = 1; sacrifice_self = true }
+          (Search_land_to_battlefield
+             { basic_only = false; subtypes = Some [ first; second ]; tapped = false })
+      ]
+;;
+
+let guild_deck_defs =
+  let open Card.Color in
+  let card = base_def ~coverage:Full in
+  let creature ?extra_keywords ?triggers ?activated ?statics ?mana_abilities ?mana_cost_override name types =
+    card name ?extra_keywords ?triggers ?activated ?statics ?mana_abilities ?mana_cost_override
+      ~subtypes:(List.map types ~f:(fun t -> Subtype.Creature_type t))
+  in
+  let token ?(keywords = []) name colors size : Token_spec.t =
+    { Token_spec.soldier_1_1_tapped with name; tapped = false; colors; keywords
+    ; subtypes = String.split name ~on:' ' |> List.map ~f:(fun s -> Subtype.Creature_type s)
+    ; power = Some size; toughness = Some size }
+  in
+  let make count token : Effect.t = Create_tokens { token; count; for_opponent = false } in
+  let soldiers n = make n (token "Soldier" [ W ] 1) in
+  let goblins n = make n (token "Goblin" [ R ] 1) in
+  let zombies n = make n (token "Zombie" [ B ] 2) in
+  let saproling = make 1 (token "Saproling" [ G ] 1) in
+  let pump power toughness : Effect.t =
+    Pump_all_own_creatures { power; toughness; permanent_counters = false }
+  in
+  let lord ?(other_only = false) ?subtype ?(opp_only = false) power toughness keywords : Static_def.t =
+    Lord_buff { power; toughness; keywords; other_only; subtype; opp_only }
+  in
+  let haste = lord 0 0 [ Haste ] in
+  let other_trample = lord ~other_only:true 0 0 [ Trample ] in
+  let attack = trig ~label:"Battle cry" On_self_attacks Battle_cry in
+  let destroy : Effect.t = Destroy_target { cant_regenerate = false } in
+  let counter : Effect.t =
+    Counter_target_spell { unless_pay = None; give_tokens = None; arcane_denial = false }
+  in
+  let destroy_all : Effect.t =
+    Board_wipe_creatures { gain_life_per_destroyed = false; nonartifact_only = false; exile = false }
+  in
+  let land_search : Effect.t =
+    Search_land_to_battlefield { basic_only = true; subtypes = None; tapped = true }
+  in
+  let forest_search : Effect.t =
+    Search_land_to_battlefield { basic_only = false; subtypes = Some [ Forest ]; tapped = false }
+  in
+  let sac_self ?(mana = Cr_mana_cost.zero) ?target label eff =
+    act ~label ?target ~cost:{ Activation_cost.empty with mana; sacrifice_self = true } eff
+  in
+  let sac_creature ?(mana = Cr_mana_cost.zero) ?target label eff =
+    act ~label ?target ~cost:{ Activation_cost.empty with mana; sacrifice_creatures = 1 } eff
+  in
+  let edict : Effect.t = Each_opp_sacrifices_creature { nontoken_only = false; token_only = false } in
+  let cutthroat = trig ~label:"Each opponent loses 1, gain 1" On_dies_own_creature
+      (Sequence [ Each_opp_loses_life 1; Gain_life 1 ]) in
+  let firebreathing = act ~label:"{R}: +1/+0" ~cost:{ Activation_cost.empty with mana = mc [ R ] }
+      (Pump_self_eot (1, 0)) in
+  [ (* Commanders *)
+    base_def ~coverage:Full "Grand Arbiter Augustin IV"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Advisor" ]
+      ~statics:
+        [ Cost_reduction { card_types = []; colors = [ W ]; amount = 1 }
+        ; Cost_reduction { card_types = []; colors = [ U ]; amount = 1 }
+        ; Opponent_spell_tax 1 ]
+  ; base_def ~coverage:Full "Aurelia, the Warleader"
+      ~subtypes:[ Creature_type "Angel" ] ~extra_keywords:[ Flying; Vigilance; Haste ]
+      ~triggers:[ trig ~label:"Aurelia — untap and add a combat" On_self_attacks_first_time Aurelia_attack ]
+  ; base_def ~coverage:Full "Meren of Clan Nel Toth"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Shaman" ]
+      ~triggers:
+        [ trig ~label:"Meren — gain experience" On_dies_another_own_creature Gain_experience
+        ; trig ~label:"Meren — return a creature" ~target:Target_own_gy_creature
+            On_your_end_step Meren_end_step ]
+  ; base_def ~coverage:Full "Ruric Thar, the Unbowed"
+      ~subtypes:[ Creature_type "Ogre"; Creature_type "Warrior" ]
+      ~extra_keywords:[ Reach; Vigilance ] ~statics:[ Must_attack ]
+      ~triggers:[ trig ~label:"Ruric Thar — 6 damage to caster" On_any_player_casts_noncreature
+                    (Deal_damage_to_affected_player 6) ]
+
+  (* Mana bases *)
+  ; shock_land "Overgrown Tomb" Swamp Forest
+  ; shock_land "Stomping Ground" Mountain Forest
+  ; bond_land "Undergrowth Stadium" B G
+  ; bond_land "Spire Garden" R G
+  ; check_land "Woodland Cemetery" Swamp Forest
+  ; check_land "Rootbound Crag" Mountain Forest
+  ; pain_land "Llanowar Wastes" B G
+  ; pain_land "Karplusan Forest" R G
+  ; slow_land "Deathcap Glade" B G
+  ; slow_land "Rockfall Vale" R G
+  ; filter_land "Twilight Mire" B G
+  ; filter_land "Fire-Lit Thicket" R G
+  ; fetch_land "Flooded Strand" Plains Island
+  ; fetch_land "Arid Mesa" Mountain Plains
+  ; fetch_land "Verdant Catacombs" Swamp Forest
+  ; fetch_land "Wooded Foothills" Mountain Forest
+  ; surveil_land "Meticulous Archive" Plains Island
+  ; surveil_land "Elegant Parlor" Mountain Plains
+  ; surveil_land "Underground Mortuary" Swamp Forest
+  ; surveil_land "Commercial District" Mountain Forest
+  ; horizon_land "Sunbaked Canyon" R W
+  ; horizon_land "Nurturing Peatland" B G
+  ; signet_artifact "Azorius Signet" W U
+  ; signet_artifact "Boros Signet" R W
+
+  (* Control, card advantage and interaction *)
+  ; creature "Wall of Omens" [ "Wall" ] ~extra_keywords:[ Defender ]
+      ~triggers:[ trig ~label:"Wall of Omens — draw" On_etb_self (Draw 1) ]
+  ; card "Rhystic Study" ~triggers:
+      [ trig ~label:"Rhystic Study" ~optional_payment:(Affected_player_may_pay_to_prevent 1)
+          On_opp_casts_spell (May (Draw 1)) ]
+  ; card "Sphinx's Revelation" ~mana_cost_override:(mc ~x_count:1 [ W; U; U ])
+      ~spell_effect:(Sequence [ Gain_life_x; Draw_x ])
+  ; card "Dovin's Veto" ~statics:[ Cant_be_countered ] ~spell_target:Target_noncreature_spell
+      ~spell_effect:counter
+  ; card "Absorb" ~spell_target:Target_spell ~spell_effect:(Sequence [ counter; Gain_life 3 ])
+  ; card "Supreme Verdict" ~statics:[ Cant_be_countered ] ~spell_effect:destroy_all
+  ; creature "Windborn Muse" [ "Spirit" ] ~extra_keywords:[ Flying ] ~statics:[ Attack_tax_fixed 2 ]
+  ; creature "Cloudblazer" [ "Human"; "Scout" ] ~extra_keywords:[ Flying ]
+      ~triggers:[ trig ~label:"Cloudblazer" On_etb_self (Sequence [ Gain_life 2; Draw 2 ]) ]
+  ; creature "Azorius Skyguard" [ "Human"; "Knight" ] ~extra_keywords:[ Flying; First_strike ]
+      ~statics:[ lord ~opp_only:true (-1) 0 [] ]
+  ; creature "Drogskol Reaver" [ "Spirit" ] ~extra_keywords:[ Flying; Double_strike; Lifelink ]
+      ~triggers:[ trig ~label:"Drogskol Reaver — draw" On_you_gain_life (Draw 1) ]
+
+  (* Combat, tokens and anthems *)
+  ; card "Skullclamp" ~subtypes:[ Equipment ] ~statics:[ Equipment_bonus (1, -1) ]
+      ~activated:[ act ~label:"Equip {1}" ~cost:{ Activation_cost.empty with mana = mc ~generic:1 [] }
+                     ~timing:Sorcery_speed ~target:Target_own_creature Equip_self_to_target ]
+      ~triggers:[ trig ~label:"Skullclamp — draw two" On_equipped_creature_dies (Draw 2) ]
+  ; creature "Welcoming Vampire" [ "Vampire" ] ~extra_keywords:[ Flying ]
+      ~triggers:[ trig ~label:"Welcoming Vampire — draw" ~once_per_turn:true
+                    On_etb_another_own_power_two_or_less (Draw 1) ]
+  ; creature "Aurelia, the Law Above" [ "Angel" ] ~extra_keywords:[ Flying; Vigilance; Haste ]
+      ~triggers:
+        [ trig ~label:"Aurelia — draw" On_any_player_attacks_with_three_or_more (Draw 1)
+        ; trig ~label:"Aurelia — damage and gain life" On_any_player_attacks_with_five_or_more
+            (Sequence [ Deal_damage_each_opponent 3; Gain_life 3 ]) ]
+  ; card "Rip Apart" ~spell_effect:(Modal
+      { header = "Rip Apart"; min_choices = 1; max_choices = 1
+      ; modes =
+          [ "Deal 3 damage", Target_creature_or_planeswalker, Deal_damage_to_target 3
+          ; "Destroy an artifact or enchantment", Target_artifact_or_enchantment, destroy ] })
+  ; card "Hour of Reckoning" ~extra_keywords:[ Convoke ] ~spell_effect:Hour_of_reckoning
+  ; card "Raise the Alarm" ~spell_effect:(soldiers 2)
+  ; creature "Resolute Reinforcements" [ "Human"; "Soldier" ] ~extra_keywords:[ Flash ]
+      ~triggers:[ trig ~label:"Create a Soldier" On_etb_self (soldiers 1) ]
+  ; creature "Goblin Instigator" [ "Goblin"; "Rogue" ]
+      ~triggers:[ trig ~label:"Create a Goblin" On_etb_self (goblins 1) ]
+  ; card "Dragon Fodder" ~spell_effect:(goblins 2)
+  ; card "Krenko's Command" ~spell_effect:(goblins 2)
+  ; card "Hordeling Outburst" ~spell_effect:(goblins 3)
+  ; card "Captain's Call" ~spell_effect:(soldiers 3)
+  ; card "Heroic Reinforcements"
+      ~spell_effect:(Sequence [ soldiers 2; pump 1 1; Grant_keywords_own_creatures_eot [ Haste ] ])
+  ; creature "Captain of the Watch" [ "Human"; "Soldier" ] ~extra_keywords:[ Vigilance ]
+      ~statics:[ lord ~other_only:true ~subtype:(Creature_type "Soldier") 1 1 [ Vigilance ] ]
+      ~triggers:[ trig ~label:"Create three Soldiers" On_etb_self (soldiers 3) ]
+  ; card "Secure the Wastes" ~mana_cost_override:(mc ~x_count:1 [ W ])
+      ~spell_effect:(Create_x_tokens (token "Warrior" [ W ] 1))
+  ; creature "Swiftblade Vindicator" [ "Human"; "Soldier" ] ~extra_keywords:[ Double_strike; Vigilance; Trample ]
+  ; creature "Boros Swiftblade" [ "Human"; "Soldier" ] ~extra_keywords:[ Double_strike ]
+  ; creature "Accorder Paladin" [ "Human"; "Knight" ] ~triggers:[ attack ]
+  ; creature "Goblin Wardriver" [ "Goblin"; "Warrior" ] ~triggers:[ attack ]
+  ; creature "Honored Crop-Captain" [ "Human"; "Warrior" ] ~triggers:[ attack ]
+  ; creature "Tajic, Blade of the Legion" [ "Human"; "Soldier" ] ~extra_keywords:[ Indestructible ]
+      ~triggers:[ trig ~label:"Tajic — battalion" On_battalion (Pump_self_eot (5, 5)) ]
+  ; creature "Goldnight Commander" [ "Human"; "Cleric"; "Soldier" ]
+      ~triggers:[ trig ~label:"Goldnight Commander" On_etb_another_own_creature (pump 1 1) ]
+  ; card "Impact Tremors" ~triggers:[ trig ~label:"Impact Tremors" On_etb_own_creature (Deal_damage_each_opponent 1) ]
+  ; creature "Witty Roastmaster" [ "Devil"; "Citizen" ]
+      ~triggers:[ trig ~label:"Witty Roastmaster" On_etb_another_own_creature (Deal_damage_each_opponent 1) ]
+  ; card "Warleader's Call" ~statics:[ lord 1 1 [] ]
+      ~triggers:[ trig ~label:"Warleader's Call" On_etb_own_creature (Deal_damage_each_opponent 1) ]
+  ; card "Glorious Anthem" ~statics:[ lord 1 1 [] ]
+  ; card "Fervor" ~statics:[ haste ]
+  ; card "Rally the Peasants" ~flashback:(mc ~generic:2 [ R ]) ~spell_effect:(pump 2 0)
+  ; card "True Conviction" ~statics:[ lord 0 0 [ Double_strike; Lifelink ] ]
+  ; card "Assemble the Legion" ~triggers:[ trig ~label:"Assemble the Legion" On_your_upkeep Assemble_the_legion ]
+  ; card "Cathars' Crusade" ~triggers:[ trig ~label:"Cathars' Crusade" On_etb_own_creature
+      (Pump_all_own_creatures { power = 1; toughness = 1; permanent_counters = true }) ]
+  ; card "Make a Stand" ~spell_effect:(Sequence [ pump 1 0; Grant_keywords_own_creatures_eot [ Indestructible ] ])
+
+  (* Ramp, landfall and card draw *)
+  ; creature "Solemn Simulacrum" [ "Golem" ]
+      ~triggers:
+        [ trig ~label:"Solemn Simulacrum — find a basic" On_etb_self (May land_search)
+        ; trig ~label:"Solemn Simulacrum — draw" On_dies_self (May (Draw 1)) ]
+  ; creature "Birds of Paradise" [ "Bird" ] ~extra_keywords:[ Flying ] ~mana_abilities:[ Any_color ]
+  ; creature "Llanowar Elves" [ "Elf"; "Druid" ] ~mana_abilities:[ Simple_colors [ G ] ]
+  ; creature "Elvish Mystic" [ "Elf"; "Druid" ] ~mana_abilities:[ Simple_colors [ G ] ]
+  ; creature "Fyndhorn Elves" [ "Elf"; "Druid" ] ~mana_abilities:[ Simple_colors [ G ] ]
+  ; creature "Llanowar Tribe" [ "Elf"; "Druid" ]
+      ~mana_abilities:
+        [ Colored_amount { colors = [ G ]; amount = 3; any_color = false; life_cost = 0; sacrifice_self = false } ]
+  ; creature "Skull Prophet" [ "Human"; "Druid" ] ~mana_abilities:[ Simple_colors [ B; G ] ]
+      ~activated:[ act ~label:"Mill two" ~cost:{ Activation_cost.empty with tap_self = true } (Mill_self 2) ]
+  ; creature "Zhur-Taa Druid" [ "Human"; "Druid" ] ~mana_abilities:[ Simple_colors [ G ] ]
+      ~triggers:[ trig ~label:"Zhur-Taa Druid" On_self_tapped_for_mana (Deal_damage_each_opponent 1) ]
+  ; creature "Sakura-Tribe Elder" [ "Snake"; "Shaman" ]
+      ~activated:[ sac_self "Find a basic land" land_search ]
+  ; creature "Dawntreader Elk" [ "Elk" ]
+      ~activated:[ sac_self ~mana:(mc [ G ]) "Find a basic land" land_search ]
+  ; creature "Wood Elves" [ "Elf"; "Scout" ]
+      ~triggers:[ trig ~label:"Wood Elves — find a Forest" On_etb_self forest_search ]
+  ; creature "Farhaven Elf" [ "Elf"; "Druid" ]
+      ~triggers:[ trig ~label:"Farhaven Elf — find a basic" On_etb_self (May land_search) ]
+  ; creature "Llanowar Visionary" [ "Elf"; "Druid" ] ~mana_abilities:[ Simple_colors [ G ] ]
+      ~triggers:[ trig ~label:"Llanowar Visionary — draw" On_etb_self (Draw 1) ]
+  ; card "Nature's Lore" ~spell_effect:forest_search
+  ; card "Three Visits" ~spell_effect:forest_search
+  ; card "Skyshroud Claim" ~spell_effect:(Search_library
+      { card_types = [ Land ]; basic_only = false; land_subtypes = Some [ Forest ]
+      ; to_zone = Battlefield; to_top = false; tapped = false; count = 2 })
+  ; creature "Elvish Visionary" [ "Elf"; "Shaman" ]
+      ~triggers:[ trig ~label:"Elvish Visionary — draw" On_etb_self (Draw 1) ]
+  ; creature "Wall of Blossoms" [ "Plant"; "Wall" ] ~extra_keywords:[ Defender ]
+      ~triggers:[ trig ~label:"Wall of Blossoms — draw" On_etb_self (Draw 1) ]
+  ; card "Harmonize" ~spell_effect:(Draw 3)
+  ; creature "Beast Whisperer" [ "Elf"; "Druid" ]
+      ~triggers:[ trig ~label:"Beast Whisperer — draw" On_you_cast_creature (Draw 1) ]
+  ; creature "Primordial Sage" [ "Spirit" ]
+      ~triggers:[ trig ~label:"Primordial Sage — draw" On_you_cast_creature (May (Draw 1)) ]
+  ; creature "Soul of the Harvest" [ "Elemental" ] ~extra_keywords:[ Trample ]
+      ~triggers:[ trig ~label:"Soul of the Harvest" On_etb_another_own_nontoken_creature (May (Draw 1)) ]
+  ; creature "Garruk's Packleader" [ "Beast" ]
+      ~triggers:[ trig ~label:"Garruk's Packleader" On_etb_another_own_power_three_or_more (May (Draw 1)) ]
+  ; card "Elemental Bond" ~triggers:[ trig ~label:"Elemental Bond" On_etb_own_power_three_or_more (Draw 1) ]
+  ; card "Garruk's Uprising" ~statics:[ lord 0 0 [ Trample ] ]
+      ~triggers:
+        [ trig ~label:"Garruk's Uprising — enter" ~condition:Controller_controls_power_four_or_more On_etb_self (Draw 1)
+        ; trig ~label:"Garruk's Uprising — draw" On_etb_own_power_four_or_more (Draw 1) ]
+  ; creature "Rampaging Baloths" [ "Beast" ] ~extra_keywords:[ Trample ]
+      ~triggers:[ trig ~label:"Rampaging Baloths — landfall" On_etb_own_land (make 1 (token "Beast" [ G ] 4)) ]
+
+  (* Sacrifice, death triggers and graveyard recursion *)
+  ; creature "Viscera Seer" [ "Vampire"; "Wizard" ] ~activated:[ sac_creature "Scry 1" (Scry 1) ]
+  ; creature "Carrion Feeder" [ "Zombie" ] ~statics:[ Cant_block ]
+      ~activated:[ sac_creature "Add a +1/+1 counter" (Add_counters_self (Plus_one, 1)) ]
+  ; creature "Bloodthrone Vampire" [ "Vampire" ]
+      ~activated:[ sac_creature "Bloodthrone Vampire gets +2/+2" (Pump_self_eot (2, 2)) ]
+  ; card "Vampiric Rites"
+      ~activated:[ sac_creature ~mana:(mc ~generic:1 [ B ]) "Gain 1 life, draw" (Sequence [ Gain_life 1; Draw 1 ]) ]
+  ; card "Attrition"
+      ~activated:[ sac_creature ~mana:(mc [ B ]) ~target:Target_nonblack_creature "Destroy a nonblack creature" destroy ]
+  ; creature "Spore Frog" [ "Frog" ]
+      ~activated:[ sac_self "Prevent combat damage" Prevent_combat_damage_this_turn ]
+  ; creature "Blood Artist" [ "Vampire" ]
+      ~triggers:[ trig ~label:"Blood Artist" ~target:Any_player On_dies_any_creature
+                    (Sequence [ Target_player_loses_life 1; Gain_life 1 ]) ]
+  ; creature "Zulaport Cutthroat" [ "Human"; "Rogue"; "Ally" ] ~triggers:[ cutthroat ]
+  ; card "Bastion of Remembrance"
+      ~triggers:[ trig ~label:"Create a Human Soldier" On_etb_self (make 1 (token "Human Soldier" [ W ] 1)); cutthroat ]
+  ; creature "Poison-Tip Archer" [ "Elf"; "Archer" ] ~extra_keywords:[ Reach; Deathtouch ]
+      ~triggers:[ trig ~label:"Poison-Tip Archer" On_dies_another_creature (Each_opp_loses_life 1) ]
+  ; creature "Kokusho, the Evening Star" [ "Dragon"; "Spirit" ] ~extra_keywords:[ Flying ]
+      ~triggers:[ trig ~label:"Kokusho" On_dies_self (Drain_each_opponent 5) ]
+  ; card "Phyrexian Arena"
+      ~triggers:[ trig ~label:"Phyrexian Arena" On_your_upkeep (Sequence [ Draw 1; Lose_life 1 ]) ]
+  ; card "Moldervine Reclamation"
+      ~triggers:[ trig ~label:"Moldervine Reclamation" On_dies_own_creature (Sequence [ Gain_life 1; Draw 1 ]) ]
+  ; card "Golgari Germination" ~triggers:[ trig ~label:"Golgari Germination" On_dies_own_nontoken_creature saproling ]
+  ; creature "Deathbloom Thallid" [ "Fungus" ] ~triggers:[ trig ~label:"Create a Saproling" On_dies_self saproling ]
+  ; creature "Doomed Dissenter" [ "Human" ] ~triggers:[ trig ~label:"Create a Zombie" On_dies_self (zombies 1) ]
+  ; creature "Feral Prowler" [ "Cat" ] ~triggers:[ trig ~label:"Feral Prowler — draw" On_dies_self (Draw 1) ]
+  ; creature "Stitcher's Supplier" [ "Zombie" ]
+      ~triggers:
+        [ trig ~label:"Stitcher's Supplier — enter" On_etb_self (Mill_self 3)
+        ; trig ~label:"Stitcher's Supplier — die" On_dies_self (Mill_self 3) ]
+  ; creature "Mire Triton" [ "Zombie"; "Merfolk" ] ~extra_keywords:[ Deathtouch ]
+      ~triggers:[ trig ~label:"Mire Triton" On_etb_self (Sequence [ Mill_self 2; Gain_life 2 ]) ]
+  ; creature "Grave Titan" [ "Giant" ] ~extra_keywords:[ Deathtouch ]
+      ~triggers:
+        [ trig ~label:"Grave Titan — enter" On_etb_self (zombies 2)
+        ; trig ~label:"Grave Titan — attack" On_self_attacks (zombies 2) ]
+  ; creature "Fleshbag Marauder" [ "Zombie"; "Warrior" ]
+      ~triggers:[ trig ~label:"Fleshbag Marauder" On_etb_self Each_player_sacrifices_creature ]
+  ; creature "Merciless Executioner" [ "Orc"; "Warrior" ]
+      ~triggers:[ trig ~label:"Merciless Executioner" On_etb_self Each_player_sacrifices_creature ]
+  ; card "Grave Pact" ~triggers:[ trig ~label:"Grave Pact" On_dies_own_creature edict ]
+  ; card "Dictate of Erebos" ~extra_keywords:[ Flash ]
+      ~triggers:[ trig ~label:"Dictate of Erebos" On_dies_own_creature edict ]
+  ; creature "Butcher of Malakir" [ "Vampire"; "Warrior" ] ~extra_keywords:[ Flying ]
+      ~triggers:[ trig ~label:"Butcher of Malakir" On_dies_own_creature edict ]
+  ; card "Regrowth" ~spell_target:Target_own_gy_card ~spell_effect:(Return_gy_card_to_hand Target_own_gy_card)
+  ; creature "Eternal Witness" [ "Human"; "Shaman" ]
+      ~triggers:[ trig ~label:"Eternal Witness" ~target:Target_own_gy_card On_etb_self
+                    (May (Return_gy_card_to_hand Target_own_gy_card)) ]
+  ; creature "Gravedigger" [ "Zombie" ]
+      ~triggers:[ trig ~label:"Gravedigger" ~target:Target_own_gy_creature On_etb_self
+                    (May (Return_gy_card_to_hand Target_own_gy_creature)) ]
+  ; card "Reanimate" ~spell_target:Target_gy_creature
+      ~spell_effect:(Reanimate_gy_card { spec = Target_gy_creature; any_gy = true; tapped = false; lose_mv_life = true })
+
+  (* Removal and protection *)
+  ; card "Lightning Bolt" ~spell_target:Any_target ~spell_effect:(Deal_damage_to_target 3)
+  ; card "Beast Within" ~spell_target:Target_permanent ~spell_effect:(Destroy_target_and_give_token (token "Beast" [ G ] 3))
+  ; card "Putrefy" ~spell_target:Target_artifact_or_creature ~spell_effect:(Destroy_target { cant_regenerate = true })
+  ; card "Deathsprout" ~spell_target:Target_creature ~spell_effect:(Sequence [ destroy; land_search ])
+  ; card "Blasphemous Act" ~statics:[ Cost_reduction_creature_count ] ~spell_effect:(Deal_damage_each_creature 13)
+  ; card "Heroic Intervention" ~spell_effect:Heroic_intervention
+  ; creature "Caustic Caterpillar" [ "Insect" ]
+      ~activated:[ sac_self ~mana:(mc ~generic:1 [ G ]) ~target:Target_artifact_or_enchantment
+                     "Destroy an artifact or enchantment" destroy ]
+  ; creature "Thrashing Brontodon" [ "Dinosaur" ]
+      ~activated:[ sac_self ~mana:(mc ~generic:1 []) ~target:Target_artifact_or_enchantment
+                     "Destroy an artifact or enchantment" destroy ]
+  ; creature "Reclamation Sage" [ "Elf"; "Shaman" ]
+      ~triggers:[ trig ~label:"Reclamation Sage" ~target:Target_artifact_or_enchantment On_etb_self (May destroy) ]
+  ; creature "Ravenous Chupacabra" [ "Beast"; "Horror" ]
+      ~triggers:[ trig ~label:"Ravenous Chupacabra" ~target:Target_opponent_creature On_etb_self destroy ]
+  ; creature "Flametongue Kavu" [ "Kavu" ]
+      ~triggers:[ trig ~label:"Flametongue Kavu" ~target:Target_creature On_etb_self (Deal_damage_to_target 4) ]
+  ; creature "Tyrant of Kher Ridges" [ "Dragon" ] ~extra_keywords:[ Flying ] ~activated:[ firebreathing ]
+      ~triggers:[ trig ~label:"Tyrant of Kher Ridges" ~target:Any_target On_etb_self (Deal_damage_to_target 4) ]
+
+  (* Large creatures, combat and finishers *)
+  ; creature "Shivan Dragon" [ "Dragon" ] ~extra_keywords:[ Flying ] ~activated:[ firebreathing ]
+  ; creature "Raging Regisaur" [ "Dinosaur" ]
+      ~triggers:[ trig ~label:"Raging Regisaur" ~target:Any_target On_self_attacks (Deal_damage_to_target 1) ]
+  ; creature "Burning-Tree Emissary" [ "Human"; "Shaman" ] ~mana_cost_override:(mc ~hybrid:[ R, G; R, G ] [])
+      ~triggers:[ trig ~label:"Burning-Tree Emissary" On_etb_self (Sequence [ Add_mana (Color R, 1); Add_mana (Color G, 1) ]) ]
+  ; creature "Rumbling Slum" [ "Elemental" ]
+      ~triggers:[ trig ~label:"Rumbling Slum" On_your_upkeep (Each_player_takes_damage 1) ]
+  ; creature "Tuktuk Rubblefort" [ "Wall" ] ~extra_keywords:[ Defender; Reach ] ~statics:[ haste ]
+  ; card "Fires of Yavimaya" ~statics:[ haste ]
+      ~activated:[ sac_self ~target:Target_creature "Give +2/+2" (Pump_target_eot (2, 2)) ]
+  ; creature "Garruk's Companion" [ "Beast" ] ~extra_keywords:[ Trample ]
+  ; creature "Colossal Dreadmaw" [ "Dinosaur" ] ~extra_keywords:[ Trample ]
+  ; creature "Giant Solifuge" [ "Insect" ] ~mana_cost_override:(mc ~generic:2 ~hybrid:[ R, G; R, G ] [])
+      ~extra_keywords:[ Trample; Haste; Shroud ]
+  ; creature "Plated Crusher" [ "Beast" ] ~extra_keywords:[ Trample; Hexproof ]
+  ; creature "Khenra Charioteer" [ "Jackal"; "Warrior" ] ~extra_keywords:[ Trample ] ~statics:[ other_trample ]
+  ; creature "Aggressive Mammoth" [ "Elephant" ] ~extra_keywords:[ Trample ] ~statics:[ other_trample ]
+  ; creature "Pelakka Wurm" [ "Wurm" ] ~extra_keywords:[ Trample ]
+      ~triggers:
+        [ trig ~label:"Pelakka Wurm — gain life" On_etb_self (Gain_life 7)
+        ; trig ~label:"Pelakka Wurm — draw" On_dies_self (Draw 1) ]
+  ; creature "Prowling Serpopard" [ "Cat"; "Snake" ]
+      ~statics:[ Cant_be_countered; Uncounterable_creatures None ]
+  ; creature "Spellbreaker Behemoth" [ "Beast" ]
+      ~statics:[ Cant_be_countered; Uncounterable_creatures (Some 5) ]
+  ; creature "Carnage Tyrant" [ "Dinosaur" ] ~extra_keywords:[ Trample; Hexproof ] ~statics:[ Cant_be_countered ]
+  ; creature "Terra Stomper" [ "Beast" ] ~extra_keywords:[ Trample ] ~statics:[ Cant_be_countered ]
+  ; creature "Ghalta, Primal Hunger" [ "Elder"; "Dinosaur" ] ~extra_keywords:[ Trample ] ~statics:[ Cost_reduction_own_power ]
+  ; creature "Ghalta, Stampede Tyrant" [ "Elder"; "Dinosaur" ] ~extra_keywords:[ Trample ]
+      ~triggers:[ trig ~label:"Ghalta — put creatures onto the battlefield" On_etb_self Put_creatures_from_hand ]
+  ; creature "Goreclaw, Terror of Qal Sisma" [ "Bear" ] ~statics:[ Cost_reduction_power_four_or_more 2 ]
+      ~triggers:[ trig ~label:"Goreclaw" On_self_attacks Goreclaw_attack ]
+  ; card "Overrun" ~spell_effect:(Sequence [ pump 3 3; Grant_keywords_own_creatures_eot [ Trample ] ])
+  ; card "Overwhelming Stampede" ~spell_effect:Overwhelming_stampede
+  ; creature "Pathbreaker Ibex" [ "Goat" ]
+      ~triggers:[ trig ~label:"Pathbreaker Ibex" On_self_attacks Overwhelming_stampede ]
+  ; creature "Craterhoof Behemoth" [ "Beast" ] ~extra_keywords:[ Haste ]
+      ~triggers:[ trig ~label:"Craterhoof Behemoth" On_etb_self Craterhoof_etb ]
+  ; creature "End-Raze Forerunners" [ "Boar" ] ~extra_keywords:[ Vigilance; Trample; Haste ]
+      ~triggers:[ trig ~label:"End-Raze Forerunners" On_etb_self End_raze_etb ]
+  ]
+;;
+
 let all_card_defs : Card_def.t list =
   let open Card.Color in
   [ (* ==================== LANDS ==================== *)
@@ -1362,16 +1769,7 @@ let all_card_defs : Card_def.t list =
       ~mana_abilities:[ Colorless { amount = 1; self_damage = 0 } ]
       ~statics:[ No_max_hand_size ]
   ; base_def ~coverage:Full "River of Tears" ~mana_abilities:[ River_of_tears ]
-  ; base_def
-      ~coverage:Full
-      "Scalding Tarn"
-      ~activated:
-        [ act
-            ~label:"Fetch Island or Mountain"
-            ~cost:{ Activation_cost.empty with tap_self = true; pay_life = 1; sacrifice_self = true }
-            (Search_land_to_battlefield
-               { basic_only = false; subtypes = Some [ Island; Mountain ]; tapped = false })
-        ]
+  ; fetch_land "Scalding Tarn" Island Mountain
   ; base_def ~coverage:Full "Spire of Industry" ~mana_abilities:[ Spire_of_industry ]
   ; base_def
       ~coverage:Full
@@ -3192,6 +3590,7 @@ let all_card_defs : Card_def.t list =
       ~spell_effect:Search_nonlegendary_to_gy
   ; base_def ~coverage:Full "Wrenn's Resolve" ~spell_effect:(Impulse_exile { count = 2; until_next_turn = true })
   ]
+  @ guild_deck_defs
 ;;
 
 let normalize_name (name : string) : string =

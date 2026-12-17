@@ -94,6 +94,11 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       match eff with
       | Nop
       | Draw_x
+      | Gain_life_x
+      | Prevent_combat_damage_this_turn
+      | Gain_experience
+      | Each_player_sacrifices_creature
+      | Put_creatures_from_hand
       | Each_player_draws_x
       | Exile_target
       | Exile_target_and_gain_power_life
@@ -166,6 +171,8 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
         check_nonneg ~label:(label ^ ".Deal_damage_each_opponent") n
       | Deal_damage_each_opp_and_creatures n ->
         check_nonneg ~label:(label ^ ".Deal_damage_each_opp_and_creatures") n
+      | Deal_damage_each_creature n ->
+        check_nonneg ~label:(label ^ ".Deal_damage_each_creature") n
       | Deal_damage_each_opp_creature n ->
         check_nonneg ~label:(label ^ ".Deal_damage_each_opp_creature") n
       | Destroy_target_and_give_token tok ->
@@ -206,6 +213,9 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       | Add_counters_self (_, n) -> check_nonneg ~label:(label ^ ".Add_counters_self") n
       | Add_counters_target (_, n) ->
         check_nonneg ~label:(label ^ ".Add_counters_target") n
+      | Pump_self_eot (p, t) ->
+        check_signed_pt ~label:(label ^ ".Pump_self_eot.power") p;
+        check_signed_pt ~label:(label ^ ".Pump_self_eot.toughness") t
       | Pump_target_eot (p, t) ->
         check_signed_pt ~label:(label ^ ".Pump_target_eot.power") p;
         check_signed_pt ~label:(label ^ ".Pump_target_eot.toughness") t
@@ -310,6 +320,16 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
         | Mystic_forge_exile_top
         | Grasp_of_fate_etb
         | Golbez_end_step
+        | Aurelia_attack
+        | Battle_cry
+        | Assemble_the_legion
+        | Hour_of_reckoning
+        | Heroic_intervention
+        | Meren_end_step
+        | Overwhelming_stampede
+        | Craterhoof_etb
+        | End_raze_etb
+        | Goreclaw_attack
         | Astarion_end_step
         | Zedruu_upkeep
         | Wound_reflection_end_step
@@ -506,7 +526,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
      | Always | Controller_gained_three_life | Opp_lost_at_least_2_life_this_turn
      | Self_is_untapped | Self_power_below_mana_spent | Controller_gained_life
      | Controller_gained_and_lost_life | Controller_controls_four_or_more_artifacts
-     | Affected_player_controls_more_lands -> ()
+     | Controller_controls_power_four_or_more | Affected_player_controls_more_lands -> ()
      | Self_has_at_least_counters (_, n) | Self_has_fewer_than_counters (_, n) ->
        check_nonneg ~label:(label ^ ".condition.count") n);
     (match tr.optional_payment with
@@ -592,6 +612,13 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
            "%s uses card-specific hardcoded Static_def %s"
            label
            (Sexp.to_string (Dsl.Static_def.sexp_of_t forbidden)))
+    | Opponent_spell_tax n -> check_nonneg ~label:(label ^ ".Opponent_spell_tax") n
+    | Uncounterable_creatures min_power ->
+      Option.iter min_power ~f:(check_nonneg ~label:(label ^ ".Uncounterable_creatures"))
+    | Cost_reduction_power_four_or_more n ->
+      check_nonneg ~label:(label ^ ".Cost_reduction_power_four_or_more") n
+    | Must_attack | Cant_block | Cant_be_countered | Cost_reduction_creature_count
+    | Cost_reduction_own_power -> ()
     | Attack_tax_fixed n -> check_nonneg ~label:(label ^ ".Attack_tax_fixed") n
     | Cost_reduction_instants_sorceries n ->
       check_nonneg ~label:(label ^ ".Cost_reduction_instants_sorceries") n

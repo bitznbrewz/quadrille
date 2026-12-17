@@ -16,6 +16,12 @@ let base_mana_cost t (obj : Cr_object.t) =
     ~default:(Cr_mana_cost.of_protocol obj.oracle.mana_cost)
 ;;
 
+type spell_cost =
+  { mana : Cr_mana_cost.t
+  ; life : int
+  ; reduction : int
+  }
+
 let effective_spell_cost
   t
   seat
@@ -24,6 +30,7 @@ let effective_spell_cost
   ~use_overload
   ~use_flashback
   ~free_commander
+  ~pay_with_citadel_life
   =
   let eval = evaluate_battlefield t in
   let def = lookup_def t obj.oracle in
@@ -42,19 +49,19 @@ let effective_spell_cost
   let cmd_tax_life =
     if is_liesa_life_tax then (player t seat).commander_casts * 2 else 0
   in
+  (* Spell colors come from the printed cost regardless of the chosen alternative. *)
+  let printed = base_mana_cost t obj in
   let raw_cost =
-    if free_commander || (Zone.equal obj.zone Exile && Option.equal String.equal obj.chosen_label (Some "Urza"))
+    if pay_with_citadel_life || free_commander
+       || (Zone.equal obj.zone Exile && Option.equal String.equal obj.chosen_label (Some "Urza"))
     then Cr_mana_cost.zero
     else if use_overload
-    then (
-      match def.overload with
-      | Some (oc, _) -> oc
-      | None -> base_mana_cost t obj)
+    then Option.value_map def.overload ~default:printed ~f:fst
     else if use_flashback
-    then Option.value def.flashback ~default:(base_mana_cost t obj)
-    else base_mana_cost t obj
+    then Option.value def.flashback ~default:printed
+    else printed
   in
-  let with_tax = Cr_mana_cost.add_generic raw_cost cmd_tax_mana in
+  let tax = ref cmd_tax_mana in
   (* Apply static cost reductions *)
   let reduction = ref 0 in
   if has_active_perm_named t ~controller:seat "Heliod, the Warped Eclipse" then
@@ -64,7 +71,7 @@ let effective_spell_cost
     List.mem obj.oracle.types Instant ~equal:Card.Card_type.equal
     || List.mem obj.oracle.types Sorcery ~equal:Card.Card_type.equal
   in
-  let is_white = List.mem obj.oracle.mana_cost.colored W ~equal:Card.Color.equal in
+  let has_color = Cr_mana_cost.has_color printed in
   let is_creature = Card.Oracle_card.is_creature obj.oracle in
   let own_artifacts =
     Map.count eval ~f:(fun ev ->
@@ -74,6 +81,16 @@ let effective_spell_cost
   if List.mem def.extra_keywords Affinity_for_artifacts ~equal:Cr_keyword.equal
   then reduction := !reduction + own_artifacts;
   List.iter def.statics ~f:(function
+    | Cost_reduction_creature_count ->
+      reduction := !reduction + Map.count eval ~f:Evaluated_characteristics.is_creature
+    | Cost_reduction_own_power ->
+      let power =
+        Map.fold eval ~init:0 ~f:(fun ~key:_ ~data:ev acc ->
+          if Seat.equal ev.controller seat && Evaluated_characteristics.is_creature ev
+          then acc + Evaluated_characteristics.effective_power ev
+          else acc)
+      in
+      reduction := !reduction + Int.max 0 power
     | Cost_reduction_attacking_creatures ->
       reduction := !reduction + List.length t.combat.attacks
     | Cost_reduction_opp_noncombat_damage ->
@@ -89,19 +106,20 @@ let effective_spell_cost
       in
       reduction := !reduction + total_mv
     | _ -> ());
-  (* Battlefield static reductions controlled by [seat] *)
+  (* CR 601.2f. Increases apply before discounts, including on alternative costs. *)
   List.iter t.battlefield ~f:(fun id ->
     match find_obj t id, Map.find eval id with
-    | Some perm, Some ev
-      when (not perm.phased_out)
-           && (not ev.abilities_removed)
-           && Seat.equal ev.controller seat ->
-      List.iter
-        (lookup_def t (Option.value perm.copy_of ~default:perm.oracle)).statics
-        ~f:(function
+    | Some perm, Some ev when not perm.phased_out && not ev.abilities_removed ->
+      let own = Seat.equal ev.controller seat in
+      List.iter (lookup_def t (Cr_object.current_face perm)).statics ~f:(function
+        | Opponent_spell_tax n when not own -> tax := !tax + n
+        | _ when not own -> ()
+        | Cost_reduction_power_four_or_more n
+          when is_creature && Option.value obj.oracle.power ~default:0 >= 4 ->
+          reduction := !reduction + n
         | Cost_reduction_instants_sorceries n when is_inst_or_sorc ->
           reduction := !reduction + n
-        | Cost_reduction_white n when is_white -> reduction := !reduction + n
+        | Cost_reduction_white n when has_color W -> reduction := !reduction + n
         | Grant_affinity_to_creatures when is_creature || def.is_planeswalker ->
           reduction := !reduction + own_artifacts
         | Cost_reduction { card_types; colors; amount } ->
@@ -112,13 +130,16 @@ let effective_spell_cost
           in
           let color_ok =
             List.is_empty colors
-            || List.exists colors ~f:(fun c ->
-                 List.mem obj.oracle.mana_cost.colored c ~equal:Card.Color.equal)
+            || List.exists colors ~f:has_color
           in
           if type_ok && color_ok then reduction := !reduction + Int.max 0 amount
         | _ -> ())
     | _ -> ());
-  Cr_mana_cost.reduce_generic with_tax !reduction, cmd_tax_life
+  let life =
+    if pay_with_citadel_life then cmd_tax_life + Cr_mana_cost.mana_value printed
+    else cmd_tax_life
+  in
+  { mana = Cr_mana_cost.add_generic raw_cost !tax; life; reduction = !reduction }
 ;;
 
 let payable_life (p : player_state) =
@@ -176,7 +197,7 @@ let spell_payment_inputs ?delve_options t seat (obj : Cr_object.t) =
   krrik_active, delve_cards, improvise_artifacts, convoke_creatures
 ;;
 
-let solve_spell_payment ?delve_options t seat (obj : Cr_object.t) ~cost ~extra_life ~x ~leave_open =
+let solve_spell_payment ?delve_options t seat (obj : Cr_object.t) ~cost ~extra_life ~leave_open =
   let p = player t seat in
   let krrik_active, delve_cards, improvise_artifacts, convoke_creatures =
     spell_payment_inputs ?delve_options t seat obj
@@ -189,7 +210,6 @@ let solve_spell_payment ?delve_options t seat (obj : Cr_object.t) ~cost ~extra_l
       ~pool:p.mana_pool
       ~sources:(untapped_mana_sources t seat)
       ~cost
-      ~x
       ~leave_open
       ~life_available:life_avail
       ~krrik_active
@@ -584,7 +604,7 @@ let legal_priority_choices_with_internal t seat
           ~free_commander
           ~spec
           =
-          let cost, cmd_life =
+          let { mana; life; reduction } =
             effective_spell_cost
               t
               seat
@@ -593,12 +613,13 @@ let legal_priority_choices_with_internal t seat
               ~use_overload
               ~use_flashback
               ~free_commander
+              ~pay_with_citadel_life
           in
           let extra_life =
-            cmd_life + (if List.exists p.hand ~f:(fun id -> not (Ids.Card_instance_id.equal obj.id id)) then 0 else Option.value def.additional_life_or_discard ~default:0)
+            life + (if List.exists p.hand ~f:(fun id -> not (Ids.Card_instance_id.equal obj.id id)) then 0 else Option.value def.additional_life_or_discard ~default:0)
           in
           let x_val =
-            if cost.x_count > 0 && not pay_with_citadel_life
+            if mana.x_count > 0
             then (
               let krrik_active, delve_cards, improvise_artifacts, convoke_creatures =
                 spell_payment_inputs t seat obj
@@ -610,7 +631,7 @@ let legal_priority_choices_with_internal t seat
                 Cr_mana.max_affordable_x
                   ~pool:p.mana_pool
                   ~sources:(untapped_mana_sources t seat)
-                  ~cost
+                  ~cost:mana ~reduction
                   ~life_available:life_avail
                   ~krrik_active
                   ~delve_cards
@@ -619,17 +640,16 @@ let legal_priority_choices_with_internal t seat
                   ())
             else 0
           in
+          let cost = Cr_mana_cost.payable mana ~x:x_val ~reduction in
           let affordable =
-            if pay_with_citadel_life
-            then payable_life p >= Cr_mana_cost.mana_value (base_mana_cost t obj) + extra_life
-            else if use_retrace
+            if use_retrace
                     && not
                          (List.exists p.hand ~f:(fun hid ->
                             Card.Oracle_card.is_land (obj_exn t hid).oracle))
             then false
             else
               Option.is_some
-                (solve_spell_payment t seat obj ~cost ~extra_life ~x:x_val ~leave_open:[])
+                (solve_spell_payment t seat obj ~cost ~extra_life ~leave_open:[])
           in
           if affordable
           then (
@@ -659,7 +679,7 @@ let legal_priority_choices_with_internal t seat
                    { card_id = id
                    ; card_name = obj.oracle.name ^ label_suffix
                    ; from_command_zone = from_cz
-                   ; effective_mana_value = Cr_mana_cost.mana_value ~x:x_val cost
+                   ; effective_mana_value = Cr_mana_cost.mana_value cost
                    ; target
                    })
                 (Int_cast_spell

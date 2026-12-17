@@ -2,9 +2,8 @@ open! Core
 open Quadrille_protocol
 open Cr_types
 
-(** Composable Card Effect DSL and compiled registry for all 301 unique cards
-    in [data/playgroup_pod.json] plus fallback compilation for arbitrary
-    [Card.Oracle_card.t] cards (e.g. [Sample_decks]). *)
+(** Composable card effects and built-in registry for the playgroup pod
+    and the four guild decks, plus fallback compilation for other cards. *)
 
 module Coverage_tier : sig
   type t =
@@ -144,6 +143,7 @@ module Effect : sig
     | Each_player_draws of int
     | Target_player_draws of int
     | Draw_x
+    | Gain_life_x
     | Each_player_draws_x
     | Gain_life of int
     | Lose_life of int
@@ -159,6 +159,7 @@ module Effect : sig
     | Deal_damage_each_opponent of int
     | Deal_damage_each_opp_and_creatures of int
     | Deal_damage_each_opp_creature of int
+    | Deal_damage_each_creature of int
     | Destroy_target of { cant_regenerate : bool }
     | Exile_target
     | Exile_target_and_gain_power_life (** Swords to Plowshares *)
@@ -202,6 +203,20 @@ module Effect : sig
     | Untap_lands of int
     | Untap_self
     | Untap_all_own_nonlands
+    | Aurelia_attack
+    | Battle_cry
+    | Assemble_the_legion
+    | Prevent_combat_damage_this_turn
+    | Hour_of_reckoning
+    | Heroic_intervention
+    | Gain_experience
+    | Meren_end_step
+    | Each_player_sacrifices_creature
+    | Put_creatures_from_hand
+    | Overwhelming_stampede
+    | Craterhoof_etb
+    | End_raze_etb
+    | Goreclaw_attack
     | Add_mana of Mana_symbol.t * int
     | Add_persistent_red of int
     | Tap_artifact_for_blue
@@ -231,6 +246,7 @@ module Effect : sig
     | Add_counters_self of Counter_kind.t * int
     | Add_counters_target of Counter_kind.t * int
     | Pump_target_eot of int * int
+    | Pump_self_eot of int * int
     | Pump_all_own_creatures of
         { power : int
         ; toughness : int
@@ -369,6 +385,11 @@ module Trigger_event : sig
     | On_etb_self
     | On_etb_other_creature
     | On_etb_another_own_creature
+    | On_etb_another_own_nontoken_creature
+    | On_etb_another_own_power_two_or_less
+    | On_etb_another_own_power_three_or_more
+    | On_etb_own_power_three_or_more
+    | On_etb_own_power_four_or_more
     | On_etb_own_creature_or_artifact
     | On_etb_own_equipment
     | On_etb_own_artifact
@@ -380,6 +401,10 @@ module Trigger_event : sig
     | On_dies_self
     | On_dies_any_creature
     | On_dies_own_creature
+    | On_dies_another_own_creature
+    | On_dies_another_creature
+    | On_dies_own_nontoken_creature
+    | On_equipped_creature_dies
     | On_you_cast_any_spell
     | On_you_cast_noncreature
     | On_you_cast_creature
@@ -390,6 +415,7 @@ module Trigger_event : sig
     | On_you_cast_black_spell
     | On_you_cast_red_spell
     | On_any_player_casts_spell
+    | On_any_player_casts_noncreature
     | On_cast_without_spending_mana
     | On_any_player_casts_second_spell
     | On_opp_casts_spell
@@ -411,6 +437,10 @@ module Trigger_event : sig
     | On_enchanted_deals_damage_to_player (** Sigil of Sleep *)
     | On_self_combat_damage_to_player
     | On_self_attacks
+    | On_self_attacks_first_time
+    | On_battalion
+    | On_any_player_attacks_with_three_or_more
+    | On_any_player_attacks_with_five_or_more
     | On_you_attack_with_two_or_more
     | On_opp_attacks_you_with_two_or_more
     | On_your_upkeep
@@ -448,6 +478,7 @@ module Trigger_condition : sig
     | Controller_gained_life
     | Controller_gained_and_lost_life
     | Controller_controls_four_or_more_artifacts
+    | Controller_controls_power_four_or_more
     | Affected_player_controls_more_lands
   [@@deriving sexp, compare, equal]
 end
@@ -510,6 +541,14 @@ end
 module Static_def : sig
   type t =
     | Boast_twice
+    | Must_attack
+    | Cant_block
+    | Cant_be_countered
+    | Uncounterable_creatures of int option
+    | Opponent_spell_tax of int
+    | Cost_reduction_creature_count
+    | Cost_reduction_own_power
+    | Cost_reduction_power_four_or_more of int
     | Attack_tax_fixed of int (** Propaganda / Ghostly Prison *)
     | Attack_tax_per_enchantment (** Sphere of Safety *)
     | No_max_hand_size

@@ -8,6 +8,12 @@ open Cr_engine_state
 
 val base_mana_cost : t -> Cr_object.t -> Cr_mana_cost.t
 
+type spell_cost =
+  { mana : Cr_mana_cost.t
+  ; life : int
+  ; reduction : int
+  }
+
 val effective_spell_cost
   :  t
   -> Seat.t
@@ -16,7 +22,8 @@ val effective_spell_cost
   -> use_overload:bool
   -> use_flashback:bool
   -> free_commander:bool
-  -> Cr_mana_cost.t * int
+  -> pay_with_citadel_life:bool
+  -> spell_cost
 
 val solve_spell_payment
   :  ?delve_options:Ids.Card_instance_id.t list
@@ -25,7 +32,6 @@ val solve_spell_payment
   -> Cr_object.t
   -> cost:Cr_mana_cost.t
   -> extra_life:int
-  -> x:int
   -> leave_open:Card.Color.t list
   -> Cr_mana.Payment_plan.t option
 

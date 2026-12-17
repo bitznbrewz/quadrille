@@ -136,6 +136,10 @@ val deal_damage
 val execute_payment_plan : t -> Seat.t -> Cr_mana.Payment_plan.t -> unit
 val check_game_over : t -> Event.Game_outcome.t option
 
+val sacrifice_together : t -> ?is_cost:bool -> Cr_object.t list -> unit
+val destroy_permanents
+  : t -> ?bypass_indestructible:bool -> ?cause:Event.Destroy_cause.t -> Cr_object.t list -> int
+
 val destroy_permanent
   :  t
   -> Cr_object.t

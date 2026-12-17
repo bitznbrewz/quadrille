@@ -128,8 +128,12 @@ module Cr_mana_cost : sig
     -> t
 
   val mana_value : ?x:int -> t -> int
+  val has_color : t -> Card.Color.t -> bool
   val add_generic : t -> int -> t
   val reduce_generic : t -> int -> t
+
+  (** Add the chosen X before applying generic reductions (CR 601.2f). *)
+  val payable : t -> x:int -> reduction:int -> t
   val to_string : t -> string
 end
 
@@ -206,6 +210,8 @@ module Target_spec : sig
     | Target_spell_mv_le_gy
     | Target_creature_mv_le_gy
     | Target_gy_card
+    | Target_own_gy_card
+    | Target_gy_creature
     | Target_own_gy_creature
     | Target_own_gy_artifact
     | Target_own_gy_instant_or_sorcery

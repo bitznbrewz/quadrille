@@ -82,6 +82,21 @@ let pendant_land t seat =
         enter_battlefield_object t obj ~controller:seat ~aura_target:None ())))
 ;;
 
+(* An uncounterable spell is still a legal target. Check protection at
+   resolution and continue with any other instructions on the counterspell. *)
+let cant_be_countered t (item : stack_item) =
+  match item.kind with
+  | Triggered _ | Activated _ -> false
+  | Spell { obj_id; _ } ->
+    let face = Cr_object.current_face (obj_exn t obj_id) in
+    List.mem (lookup_def t face).statics Cant_be_countered ~equal:Dsl.Static_def.equal
+    || (Card.Oracle_card.is_creature face &&
+        has_active_static t ~controller:item.controller (function
+          | Uncounterable_creatures None -> true
+          | Uncounterable_creatures (Some n) -> Option.value face.power ~default:0 >= n
+          | _ -> false))
+;;
+
 let rec resolve_effect
   ?item
   t
@@ -132,6 +147,12 @@ let rec resolve_effect
   in
   let move ?(top = true) zone id =
     ignore (move_object_to_zone t (obj_exn t id) ~to_zone:zone ~to_top:top () : Zone.t)
+  in
+  let wipe ~exile victims =
+    if exile then (
+      List.iter victims ~f:(fun (obj : Cr_object.t) -> move Exile obj.id);
+      List.length victims)
+    else destroy_permanents t victims
   in
   let remaining ids selected =
     List.filter ids ~f:(fun id -> not (List.mem selected id ~equal:Ids.Card_instance_id.equal))
@@ -274,6 +295,9 @@ let rec resolve_effect
     in
     Fn.apply_n_times ~n (fun () -> draw_one t dst) ();
     sprintf "%s drew %d card(s)" (Seat.to_string dst) n
+  | Gain_life_x ->
+    gain_life t controller x_value ~reason:source_name;
+    sprintf "Gained %d life" x_value
   | Draw_x ->
     Fn.apply_n_times ~n:(Int.max 0 x_value) (fun () -> draw_one t controller) ();
     sprintf "Drew %d card(s)" (Int.max 0 x_value)
@@ -333,18 +357,8 @@ let rec resolve_effect
       lose_life t opp n ~reason:source_name ());
     sprintf "Each opponent lost %d life" n
   | Each_player_takes_damage n ->
-    List.iter (all_seats t) ~f:(fun s ->
-      ignore
-        (deal_damage
-           t
-           ~source_id:(Some source_id)
-           ~source_controller:controller
-           ~source_name
-           ~target:(Player s)
-           ~amount:n
-           ~is_combat:false
-           ()
-         : int));
+    List.iter (apnap_order_in_game t ~active:t.active_seat) ~f:(fun s ->
+      ignore (damage (Player s) n : int));
     sprintf "Each player took %d damage" n
   | Drain_each_opponent n ->
     let total_lost = ref 0 in
@@ -411,6 +425,11 @@ let rec resolve_effect
            : int)
       | _ -> ());
     sprintf "Dealt %d damage to each opponent and their creatures" n
+  | Deal_damage_each_creature n ->
+    Map.iteri eval ~f:(fun ~key:id ~data:ev ->
+      if Evaluated_characteristics.is_creature ev
+      then ignore (damage (Permanent id) n : int));
+    sprintf "Dealt %d damage to each creature" n
   | Deal_damage_each_opp_creature n ->
     List.iter t.battlefield ~f:(fun id ->
       match Map.find eval id with
@@ -551,6 +570,13 @@ let rec resolve_effect
           "Owner chooses top or bottom"
         | _ -> "Target left battlefield")
      | _ -> "No target")
+  | Hour_of_reckoning ->
+    let victims = List.filter_map t.battlefield ~f:(fun id ->
+      let obj = obj_exn t id in
+      Option.some_if (not obj.is_token &&
+        Option.exists (Map.find eval id) ~f:Evaluated_characteristics.is_creature) obj)
+    in
+    sprintf "Destroyed %d nontoken creatures" (destroy_permanents t victims)
   | Board_wipe_creatures { gain_life_per_destroyed; nonartifact_only; exile } ->
     let victims =
       List.filter_map t.battlefield ~f:(fun id ->
@@ -562,17 +588,10 @@ let rec resolve_effect
                    || not (Evaluated_characteristics.is_artifact ev)) -> Some obj
         | _ -> None)
     in
-    let count = ref 0 in
-    List.iter victims ~f:(fun obj ->
-      if exile
-      then (
-        ignore (move_object_to_zone t obj ~to_zone:Exile () : Zone.t);
-        incr count)
-      else if destroy_permanent t obj ~bypass_indestructible:false ()
-      then incr count);
-    if gain_life_per_destroyed && !count > 0
-    then gain_life t controller !count ~reason:source_name;
-    sprintf "%s %d creature(s)" (if exile then "Exiled" else "Destroyed") !count
+    let count = wipe ~exile victims in
+    if gain_life_per_destroyed && count > 0
+    then gain_life t controller count ~reason:source_name;
+    sprintf "%s %d creature(s)" (if exile then "Exiled" else "Destroyed") count
   | Board_exile_by_type card_type ->
     let victims =
       List.filter_map t.battlefield ~f:(fun id ->
@@ -652,23 +671,17 @@ let rec resolve_effect
           then
             "Awaiting payment choice"
           else (
-            t.stack
-            <- List.filter t.stack ~f:(fun s ->
-                 not (Ids.Stack_item_id.equal s.stack_id sid));
-            (match target_item.kind with
-             | Spell { obj_id; is_copy = false; _ } ->
-               ignore
-                 (move_object_to_zone t (obj_exn t obj_id) ~to_zone:Graveyard () : Zone.t)
-             | _ -> ());
-            ignore
-              (emit
-                 t
-                 (Stack_countered
-                    { stack_id = target_item.origin_stack_id
-                    ; card_name = target_item.card_name
-                    ; countered_by = controller
-                    })
-               : Ids.Event_seq.t);
+            let protected = cant_be_countered t target_item in
+            if not protected then (
+              t.stack <- List.filter t.stack ~f:(fun s ->
+                not (Ids.Stack_item_id.equal s.stack_id sid));
+              (match target_item.kind with
+               | Spell { obj_id; is_copy = false; _ } -> move Graveyard obj_id
+               | _ -> ());
+              ignore (emit t (Stack_countered
+                { stack_id = target_item.origin_stack_id
+                ; card_name = target_item.card_name
+                ; countered_by = controller }) : Ids.Event_seq.t));
             (match give_tokens with
              | Some (tok, cnt) ->
                Fn.apply_n_times
@@ -683,7 +696,8 @@ let rec resolve_effect
               let tp = player t target_item.controller in
               tp.denial_draws <- (source_id, true) :: tp.denial_draws;
               p.denial_draws <- (source_id, false) :: p.denial_draws);
-            sprintf "Countered %s" target_item.card_name))
+            if protected then target_item.card_name ^ " cannot be countered"
+            else sprintf "Countered %s" target_item.card_name))
      | _ -> "No target spell")
   | Create_tokens { token; count; for_opponent } ->
     let dst =
@@ -916,6 +930,44 @@ let rec resolve_effect
   | Untap_self ->
     if source_present () then untap_permanent t (obj_exn t source_id);
     "Untapped " ^ source_name
+  | Aurelia_attack ->
+    Map.iteri eval ~f:(fun ~key:id ~data:ev ->
+      if Seat.equal ev.controller controller && Evaluated_characteristics.is_creature ev
+      then untap_permanent t (obj_exn t id));
+    t.extra_combats <- t.extra_combats + 1;
+    "Untapped your creatures and added a combat phase"
+  | Prevent_combat_damage_this_turn ->
+    t.combat.prevent_all_combat_damage <- true;
+    "Prevent combat damage this turn"
+  | Assemble_the_legion ->
+    let muster = Counter_kind.Generic "Muster" in
+    if source_present () then Cr_object.add_counters (obj_exn t source_id) muster 1;
+    let token =
+      { Dsl.Token_spec.soldier_1_1_tapped with tapped = false; colors = [ R; W ]; keywords = [ Haste ] }
+    in
+    Fn.apply_n_times ~n:(source_counters muster) (fun () ->
+      ignore (create_token t ~controller token : Cr_object.t)) ();
+    source_name
+  | Gain_experience ->
+    p.experience_counters <- p.experience_counters + 1;
+    sprintf "%s has %d experience counters" (Seat.to_string controller) p.experience_counters
+  | Meren_end_step ->
+    (* The target was announced when this ability went on the stack.
+       Use its mana value and the player's experience at resolution. *)
+    (match target with
+     | Some (Permanent id) ->
+       let obj = obj_exn t id in
+       if Card.Oracle_card.mana_value obj.oracle <= p.experience_counters
+       then enter_battlefield_object t obj ~controller ~aura_target:None ()
+       else move Hand id
+     | _ -> ());
+    source_name
+  | Put_creatures_from_hand ->
+    let creatures = List.filter p.hand ~f:(fun id -> Card.Oracle_card.is_creature (obj_exn t id).oracle) in
+    choose_cards t controller "Put any number of creatures onto the battlefield"
+      ~min:0 ~max:(List.length creatures) creatures (fun ids ->
+        enter_battlefield_together t (List.map ids ~f:(fun id -> obj_exn t id, controller)));
+    source_name
   | Untap_all_own_nonlands ->
     List.iter t.battlefield ~f:(fun id ->
       match find_obj t id, Map.find eval id with
@@ -961,6 +1013,43 @@ let rec resolve_effect
           sprintf "Put %d counter(s) on %s" n o.oracle.name
         | _ -> "Target gone")
      | _ -> "No target")
+  | Pump_self_eot (dp, dt) ->
+    if source_present () then
+      add_eot_effect t ~source_id:(Some source_id) ~source_controller:controller
+        ~filter:(Specific source_id) ~modification:(Modify_pt (dp, dt));
+    source_name
+  | Heroic_intervention ->
+    List.iter [ Cr_keyword.Hexproof; Indestructible ] ~f:(fun kw ->
+      add_eot_effect t ~source_id:(Some source_id) ~source_controller:controller
+        ~filter:(All_permanents_controlled_by controller) ~modification:(Add_keyword kw));
+    source_name
+  | Battle_cry | Overwhelming_stampede | Craterhoof_etb | End_raze_etb | Goreclaw_attack ->
+    (* CR 611.2c. Resolve the power calculation and freeze membership
+       once, before granting any of these bonuses. *)
+    let own = Map.filter eval ~f:(fun ev ->
+      Seat.equal ev.controller controller && Evaluated_characteristics.is_creature ev) in
+    let power = Evaluated_characteristics.effective_power in
+    let other id _ = not (Ids.Card_instance_id.equal id source_id && same_source ()) in
+    let all _ _ = true in
+    let members, dp, dt, keywords =
+      match eff with
+      | Battle_cry -> (fun id ev -> other id ev && attacking t id), 1, 0, []
+      | End_raze_etb -> other, 2, 2, [ Cr_keyword.Vigilance; Trample ]
+      | Goreclaw_attack -> (fun _ ev -> power ev >= 4), 1, 1, [ Trample ]
+      | Craterhoof_etb -> all, Map.length own, Map.length own, [ Trample ]
+      | _ ->
+        let n = Map.fold own ~init:0 ~f:(fun ~key:_ ~data:ev n -> Int.max n (power ev)) in
+        all, n, n, [ Trample ]
+    in
+    let affected = Map.filter_mapi own ~f:(fun ~key:id ~data:ev ->
+      Option.some_if (members id ev) (obj_exn t id).timestamp) in
+    let grant modification =
+      add_eot_effect t ~source_id:(Some source_id) ~source_controller:controller
+        ~filter:(Resolved_group affected) ~modification
+    in
+    grant (Modify_pt (dp, dt));
+    List.iter keywords ~f:(fun kw -> grant (Add_keyword kw));
+    source_name
   | Pump_target_eot (dp, dt) ->
     (match target with
      | Some (Permanent tid) ->
@@ -1673,15 +1762,16 @@ let rec resolve_effect
     in
     if total > 0 then gain_life t controller total ~reason:"Tainted Sigil";
     sprintf "Tainted Sigil gained %d life" total
-  | Each_opp_sacrifices_creature _ | Sacrifice_planeswalker ->
+  | Each_player_sacrifices_creature | Each_opp_sacrifices_creature _ | Sacrifice_planeswalker ->
     let rec collect victims = function
-      | [] -> List.iter (List.rev victims) ~f:(move Graveyard)
+      | [] -> sacrifice_together t (List.rev_map victims ~f:(obj_exn t))
       | seat :: rest ->
         let options = List.filter t.battlefield ~f:(fun id ->
           let o = obj_exn t id in
           Option.value_map (Map.find eval id) ~default:false ~f:(fun ev ->
             Seat.equal ev.controller seat && not o.phased_out &&
             match eff with
+            | Each_player_sacrifices_creature -> Evaluated_characteristics.is_creature ev
             | Each_opp_sacrifices_creature { nontoken_only; token_only } ->
               Evaluated_characteristics.is_creature ev && (not nontoken_only || not o.is_token)
               && (not token_only || o.is_token)
@@ -1691,7 +1781,8 @@ let rec resolve_effect
           (fun ids -> collect (ids @ victims) rest)
     in
     collect [] (List.filter (apnap_order_in_game t ~active:t.active_seat)
-                  ~f:(fun s -> not (Seat.equal s controller)));
+                  ~f:(fun s -> Dsl.Effect.equal eff Each_player_sacrifices_creature
+                               || not (Seat.equal s controller)));
     source_name
   | Make_target_artifact_eot ->
     (match target with
@@ -1926,6 +2017,7 @@ let rec resolve_effect
   | Reanimate_gy_card { spec; any_gy; tapped; lose_mv_life } ->
     let pred (o : Card.Oracle_card.t) =
       match spec with
+      | Target_gy_creature
       | Target_own_gy_creature
       | Target_creature
       | Target_opponent_creature
@@ -1955,7 +2047,9 @@ let rec resolve_effect
     in
     let found =
       List.find_map search_seats ~f:(fun s ->
-        List.find (player t s).graveyard ~f:(fun id -> pred (obj_exn t id).oracle))
+        List.find (player t s).graveyard ~f:(fun id ->
+          (match target with Some (Permanent chosen) -> Ids.Card_instance_id.equal id chosen | _ -> true)
+          && pred (obj_exn t id).oracle))
     in
     (match found with
      | Some cid ->
@@ -1985,15 +2079,8 @@ let rec resolve_effect
           -> Some obj
         | _ -> None)
     in
-    let count = ref 0 in
-    List.iter victims ~f:(fun obj ->
-      if exile
-      then (
-        ignore (move_object_to_zone t obj ~to_zone:Exile () : Zone.t);
-        incr count)
-      else if destroy_permanent t obj ~bypass_indestructible:false ()
-      then incr count);
-    sprintf "%s %d permanent(s)" (if exile then "Exiled" else "Destroyed") !count
+    let count = wipe ~exile victims in
+    sprintf "%s %d permanent(s)" (if exile then "Exiled" else "Destroyed") count
   | Search_library { card_types; basic_only; land_subtypes; to_zone; to_top; tapped; count }
     ->
     let matches =

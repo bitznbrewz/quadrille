@@ -135,6 +135,10 @@ let check_condition t ~eval ~(obj : Cr_object.t) ~controller ~trigger_amount ~af
       | None -> Map.find (eval ()) obj.id
     in
     Option.exists source ~f:(fun ev -> Evaluated_characteristics.effective_power ev < trigger_amount)
+  | Controller_controls_power_four_or_more ->
+    Map.exists (eval ()) ~f:(fun ev ->
+      Seat.equal ev.controller controller && Evaluated_characteristics.is_creature ev
+      && Evaluated_characteristics.effective_power ev >= 4)
   | Controller_controls_four_or_more_artifacts ->
     Map.count (eval ()) ~f:(fun ev ->
       Seat.equal ev.controller controller && Evaluated_characteristics.is_artifact ev) >= 4
@@ -170,10 +174,10 @@ let remember_source t (obj : Cr_object.t) ~characteristics ~was_attached_to ~bec
   List.iter t.stack ~f:(fun item -> Option.iter (ability_source item) ~f:remember)
 ;;
 
-let fire_triggers_in
+let fire_matching_triggers
   ~(eval : Evaluated_characteristics.t Ids.Card_instance_id.Map.t)
   t
-  ~(event : Dsl.Trigger_event.t)
+  ~matches
   ?only_source
   ?(controller_filter : Seat.t -> bool = fun _ -> true)
   ?(trigger_amount = 0)
@@ -194,7 +198,7 @@ let fire_triggers_in
         then (
           let def = lookup_def t (Cr_object.current_face obj) in
           List.iter def.triggers ~f:(fun trig ->
-            if Dsl.Trigger_event.equal trig.event event
+            if matches obj ev trig.event
                && ((not trig.requires_untapped) || not obj.tapped)
                && ((not trig.once_per_turn) || obj.triggered_this_turn = 0)
                && (match trig.eff with
@@ -228,6 +232,10 @@ let fire_triggers_in
                 ~optional_payment:trig.optional_payment
                 trig.eff)))
       | _ -> ()))
+;;
+
+let fire_triggers_in t ~eval ~event =
+  fire_matching_triggers ~eval t ~matches:(fun _ _ -> Dsl.Trigger_event.equal event)
 ;;
 
 let fire_triggers_for_event t = fire_triggers_in ~eval:(evaluate_battlefield t) t
@@ -411,6 +419,44 @@ let apply_entry_control t (obj : Cr_object.t) =
       obj.controller <- controller))
 ;;
 
+(* CR 603.6a. Tokens and cards see the same battlefield, including the
+   entrant's power after continuous effects. "Another" excludes the source. *)
+let creature_entered t (obj : Cr_object.t) =
+  let eval = evaluate_battlefield t in
+  let entrant = Map.find_exn eval obj.id in
+  let power = Evaluated_characteristics.effective_power entrant in
+  fire_matching_triggers t ~eval
+    ~matches:(fun source ev event ->
+      let other = not (Ids.Card_instance_id.equal obj.id source.id) in
+      let own = Seat.equal ev.controller entrant.controller in
+      match event with
+      | On_etb_other_creature -> other
+      | On_etb_own_creature -> own
+      | On_etb_another_own_creature -> own && other
+      | On_etb_another_own_nontoken_creature -> own && other && not obj.is_token
+      | On_etb_another_own_power_two_or_less -> own && other && power <= 2
+      | On_etb_another_own_power_three_or_more -> own && other && power >= 3
+      | On_etb_own_power_three_or_more -> own && power >= 3
+      | On_etb_own_power_four_or_more -> own && power >= 4
+      | _ -> false) ();
+  List.iter t.battlefield ~f:(fun id ->
+    let source = obj_exn t id in
+    match Map.find eval id with
+    | Some ev when not (Ids.Card_instance_id.equal id obj.id)
+                   && Seat.equal ev.controller entrant.controller
+                   && not ev.abilities_removed && not source.phased_out
+                   && Evaluated_characteristics.has_keyword ev Soulbond
+                   && Option.is_none source.paired_with && Evaluated_characteristics.is_creature ev ->
+      queue_trigger t ~source_id:id ~source_name:ev.name ~controller:ev.controller
+        ~label:"Soulbond" (Soulbond_pair (Some obj.id))
+    | _ -> ());
+  fire_triggers_in t ~eval ~event:On_etb_own_creature_or_artifact
+    ~controller_filter:(Seat.equal entrant.controller) ();
+  fire_triggers_in t ~eval ~event:On_etb_opp_creature
+    ~controller_filter:(fun c -> not (Seat.equal c entrant.controller))
+    ~affected_seat:(Some entrant.controller) ()
+;;
+
 type battlefield_entry =
   { obj : Cr_object.t
   ; place : unit -> unit
@@ -565,38 +611,7 @@ let rec prepare_battlefield_entry
     (* Fire ETB triggers *)
     if Option.is_none override_types && (was_cast || not (String.equal def.name "Wedding Ring"))
     then fire_triggers_for_event t ~event:On_etb_self ~only_source:obj.id ();
-    if is_creature
-    then (
-      fire_triggers_for_event t ~event:On_etb_other_creature ();
-      fire_triggers_for_event
-        t
-        ~event:On_etb_own_creature
-        ~controller_filter:(fun c -> Seat.equal c obj.controller)
-        ();
-      let entrants = evaluate_battlefield t in
-      List.iter t.battlefield ~f:(fun other ->
-        let source = obj_exn t other in
-        if not (Ids.Card_instance_id.equal other obj.id) && not source.phased_out then
-          match Map.find entrants other with
-          | Some ev when Seat.equal ev.controller obj.controller && not ev.abilities_removed ->
-            if String.equal ev.name "Suture Priest" then
-              fire_triggers_for_event t ~event:On_etb_another_own_creature ~only_source:other ();
-            if Evaluated_characteristics.has_keyword ev Soulbond && Option.is_none source.paired_with
-               && Evaluated_characteristics.is_creature ev
-            then queue_trigger t ~source_id:other ~source_name:ev.name ~controller:ev.controller
-              ~label:"Soulbond" (Soulbond_pair (Some obj.id))
-          | _ -> ());
-      fire_triggers_for_event
-        t
-        ~event:On_etb_own_creature_or_artifact
-        ~controller_filter:(fun c -> Seat.equal c obj.controller)
-        ();
-      fire_triggers_for_event
-        t
-        ~event:On_etb_opp_creature
-        ~controller_filter:(fun c -> not (Seat.equal c obj.controller))
-        ~affected_seat:(Some obj.controller)
-        ());
+    if is_creature then creature_entered t obj;
     if is_artifact
     then (
       fire_triggers_for_event
@@ -810,6 +825,37 @@ let return_grasp_exiles t sources =
     |> return_exiled_cards t
 ;;
 
+(* CR 603.6c, 603.10a. Inspect attachments, controllers and abilities
+   before the death, including sources that die in the same event. *)
+let death_triggers t ~before (dying : Cr_object.t) =
+  let creature = Option.filter (Map.find before dying.id) ~f:Evaluated_characteristics.is_creature in
+  fire_matching_triggers t ~eval:before
+    ~matches:(fun source ev event ->
+      let self = Ids.Card_instance_id.equal source.id dying.id in
+      let own = Option.exists creature ~f:(fun c -> Seat.equal c.controller ev.controller) in
+      match event with
+      | On_dies_self -> self
+      | On_dies_any_creature -> Option.is_some creature
+      | On_dies_another_creature -> not self && Option.is_some creature
+      | On_dies_own_creature -> own
+      | On_dies_another_own_creature -> own && not self
+      | On_dies_own_nontoken_creature -> own && not dying.is_token
+      | On_equipped_creature_dies ->
+        Option.is_some creature && Option.equal Ids.Card_instance_id.equal source.attached_to (Some dying.id)
+      | _ -> false) ()
+;;
+
+let destination ~rules (obj : Cr_object.t) to_zone =
+  let ev =
+    Cr_replacement.Event_kind.Zone_change
+      { obj_id = obj.id; owner = obj.owner; is_commander = obj.is_commander
+      ; from_zone = obj.zone; to_zone }
+  in
+  match Cr_replacement.apply ~rules ev with
+  | Proceed { event = Zone_change { to_zone = tz; _ }; _ } -> tz
+  | _ -> to_zone
+;;
+
 let move_one
   t
   ~before
@@ -819,23 +865,14 @@ let move_one
   ?(from_destroy = false)
   ?(is_cost = false)
   ?activating
+  ?prepared_destination
   ()
   =
   let from_zone = obj.zone in
-  let rules = collect_replacement_rules t () in
-  let ev =
-    Cr_replacement.Event_kind.Zone_change
-      { obj_id = obj.id
-      ; owner = obj.owner
-      ; is_commander = obj.is_commander
-      ; from_zone
-      ; to_zone
-      }
-  in
   let final_to_zone =
-    match Cr_replacement.apply ~rules ev with
-    | Proceed { event = Zone_change { to_zone = tz; _ }; _ } -> tz
-    | _ -> to_zone
+    match prepared_destination with
+    | Some zone -> zone
+    | None -> destination ~rules:(collect_replacement_rules t ()) obj to_zone
   in
   (* Fire LTB / dies triggers while object is still leaving battlefield *)
   let leaving_bf = Zone.equal from_zone Battlefield in
@@ -858,16 +895,9 @@ let move_one
     | _ -> ());
   if leaving_bf
   then (
-    leaving_battlefield t ~before obj;
-    if Zone.equal final_to_zone Graveyard
-    then (
-      fire_triggers_in t ~eval:before ~event:On_dies_self ~only_source:obj.id ();
-      match Map.find before obj.id with
-      | Some ev when Evaluated_characteristics.is_creature ev ->
-        fire_triggers_in t ~eval:before ~event:On_dies_any_creature ();
-        fire_triggers_in t ~eval:before ~event:On_dies_own_creature
-          ~controller_filter:(Seat.equal ev.controller) ()
-      | _ -> ()));
+    if Option.is_none prepared_destination && Zone.equal final_to_zone Graveyard
+    then death_triggers t ~before obj;
+    leaving_battlefield t ~before obj);
   let leaving_gy_artifact =
     Zone.equal from_zone Graveyard
     && not (lookup_def t obj.oracle).is_planeswalker
@@ -1195,38 +1225,7 @@ let create_token t ~controller (spec : Dsl.Token_spec.t) =
   apply_entry_control t obj;
   equipment_entered t obj;
   (* Fire ETB triggers for entering tokens *)
-  if List.mem spec.types Creature ~equal:Card.Card_type.equal
-  then (
-    fire_triggers_for_event t ~event:On_etb_other_creature ();
-    let entrants = evaluate_battlefield t in
-    List.iter t.battlefield ~f:(fun other ->
-      let source = obj_exn t other in
-      if not (Ids.Card_instance_id.equal other obj.id) && not source.phased_out then
-        match Map.find entrants other with
-        | Some ev when Seat.equal ev.controller obj.controller && not ev.abilities_removed ->
-          if String.equal ev.name "Suture Priest" then
-            fire_triggers_for_event t ~event:On_etb_another_own_creature ~only_source:other ();
-          if Evaluated_characteristics.has_keyword ev Soulbond && Option.is_none source.paired_with
-               && Evaluated_characteristics.is_creature ev
-          then queue_trigger t ~source_id:other ~source_name:ev.name ~controller:ev.controller
-            ~label:"Soulbond" (Soulbond_pair (Some obj.id))
-        | _ -> ());
-    fire_triggers_for_event
-      t
-      ~event:On_etb_own_creature
-      ~controller_filter:(fun c -> Seat.equal c obj.controller)
-      ();
-    fire_triggers_for_event
-      t
-      ~event:On_etb_own_creature_or_artifact
-      ~controller_filter:(fun c -> Seat.equal c obj.controller)
-      ();
-    fire_triggers_for_event
-      t
-      ~event:On_etb_opp_creature
-      ~controller_filter:(fun c -> not (Seat.equal c obj.controller))
-      ~affected_seat:(Some obj.controller)
-      ());
+  if List.mem spec.types Creature ~equal:Card.Card_type.equal then creature_entered t obj;
   if List.mem spec.types Artifact ~equal:Card.Card_type.equal
   then (
     fire_triggers_for_event
@@ -1510,7 +1509,9 @@ let execute_payment_plan t seat (plan : Cr_mana.Payment_plan.t) =
 
       if String.equal obj.oracle.name "Vivi Ornitier"
       then obj.activated_this_turn <- obj.activated_this_turn + 1;
-      if String.equal obj.oracle.name "Forbidden Orchard"
+      if act.tap_self &&
+         List.exists (lookup_def t (Cr_object.current_face obj)).triggers ~f:(fun tr ->
+           Dsl.Trigger_event.equal tr.event On_self_tapped_for_mana)
       then fire_triggers_for_event t ~event:On_self_tapped_for_mana ~only_source:obj.id ();
       if act.sacrifice_self
       then ignore (move_object_to_zone t obj ~to_zone:Graveyard ~is_cost:true () : Zone.t));
@@ -1762,44 +1763,58 @@ let eliminate_losing_players t =
     true
 ;;
 
-let destroy_permanent
-  t
-  (obj : Cr_object.t)
-  ~bypass_indestructible
-  ?(cause : Event.Destroy_cause.t option)
-  ()
-  =
-  let eval = evaluate_battlefield t in
-  let is_indestructible =
-    match Map.find eval obj.id with
-    | Some ev -> Evaluated_characteristics.has_keyword ev Indestructible
-    | None -> false
-  in
-  if is_indestructible && not bypass_indestructible
-  then false
-  else (
-    let resolved_cause =
-      match cause with
-      | Some c -> c
-      | None ->
-        (match t.resolving_stack_context with
-         | Some (sid, actor, sname, _) ->
-           Event.Destroy_cause.Effect { actor; source_name = sname; stack_id = Some sid }
-         | None -> Event.Destroy_cause.Combat_or_sba)
+(* Queue the entire group's dies triggers before detaching Equipment or
+   moving any source. A replacement such as Rest in Peace prevents death. *)
+let put_in_graveyard_together t ~from_destroy ~is_cost victims =
+  if not (List.is_empty victims) then (
+    let before = evaluate_battlefield t in
+    let rules = collect_replacement_rules t () in
+    let moves = List.map victims ~f:(fun obj ->
+      let dest = destination ~rules obj Graveyard in
+      if Zone.equal dest Graveyard then death_triggers t ~before obj;
+      obj, dest)
     in
-    let dest = move_object_to_zone t obj ~to_zone:Graveyard ~from_destroy:true () in
-    ignore
-      (emit
-         t
-         (Permanent_destroyed
-            { card_id = obj.id
-            ; card_name = obj.oracle.name
-            ; owner = obj.owner
-            ; returned_to_command_zone = obj.is_commander || Zone.equal dest Command
-            ; cause = resolved_cause
-            })
-       : Ids.Event_seq.t);
-    true)
+    let changed = List.fold moves ~init:false ~f:(fun changed (obj, dest) ->
+      let _, ended = move_one t ~before obj ~to_zone:Graveyard ~from_destroy ~is_cost
+          ~prepared_destination:dest () in
+      ended || changed)
+    in
+    if changed then ignore (update_control t ~before : Ids.Card_instance_id.Set.t))
+;;
+
+let sacrifice_together t ?(is_cost = false) victims =
+  put_in_graveyard_together t ~from_destroy:false ~is_cost victims
+;;
+
+let destroy_group t victims =
+  put_in_graveyard_together t ~from_destroy:true ~is_cost:false (List.map victims ~f:fst);
+  List.iter victims ~f:(fun ((obj : Cr_object.t), cause) ->
+    ignore (emit t (Permanent_destroyed
+      { card_id = obj.id; card_name = obj.oracle.name; owner = obj.owner
+      ; returned_to_command_zone = obj.is_commander || Zone.equal obj.zone Command
+      ; cause }) : Ids.Event_seq.t))
+;;
+
+let destroy_permanents t ?(bypass_indestructible = false) ?cause objects =
+  let eval = evaluate_battlefield t in
+  let cause =
+    match cause, t.resolving_stack_context with
+    | Some cause, _ -> cause
+    | None, Some (sid, actor, sname, _) ->
+      Event.Destroy_cause.Effect { actor; source_name = sname; stack_id = Some sid }
+    | None, None -> Combat_or_sba
+  in
+  let victims = List.filter_map objects ~f:(fun (obj : Cr_object.t) ->
+    Option.bind (Map.find eval obj.id) ~f:(fun ev ->
+      Option.some_if (bypass_indestructible || not (Evaluated_characteristics.has_keyword ev Indestructible))
+        (obj, cause)))
+  in
+  destroy_group t victims;
+  List.length victims
+;;
+
+let destroy_permanent t obj ~bypass_indestructible ?cause () =
+  destroy_permanents t ~bypass_indestructible ?cause [ obj ] > 0
 ;;
 
 let sba_state_snapshot t =
@@ -1981,18 +1996,19 @@ let run_sbas t =
       List.map !dying_zero_toughness ~f:(fun (obj, ev) ->
         obj, zero_toughness_cause obj ev)
     in
-    List.iter dying_zero_toughness_with_causes ~f:(fun (obj, cause) ->
-      ignore (destroy_permanent t obj ~bypass_indestructible:true ~cause () : bool);
-      changed := true);
-    List.iter !dying_lethal_damage ~f:(fun obj ->
+    let lethal = List.map !dying_lethal_damage ~f:(fun obj ->
       let cause =
         match obj.last_noncombat_damage_source with
         | Some (actor, source_name, stack_id) when not (Seat.equal actor obj.owner) ->
           Event.Destroy_cause.Lethal_noncombat_damage { actor; source_name; stack_id }
         | _ -> Event.Destroy_cause.Combat_or_sba
       in
-      if destroy_permanent t obj ~bypass_indestructible:false ~cause ()
-      then changed := true);
+      obj, cause)
+    in
+    let deaths = dying_zero_toughness_with_causes @ lethal in
+    if not (List.is_empty deaths) then (
+      destroy_group t deaths;
+      changed := true);
     (* A Saga remains until its last chapter ability leaves the stack. *)
     List.iter t.battlefield ~f:(fun id ->
       let o = obj_exn t id in

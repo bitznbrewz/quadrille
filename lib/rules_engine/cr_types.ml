@@ -274,8 +274,20 @@ module Cr_mana_cost = struct
     + (t.x_count * Int.max 0 x)
   ;;
 
+  let has_color t color =
+    let matches = Card.Color.equal color in
+    List.exists t.colored ~f:matches
+    || List.exists t.phyrexian ~f:matches
+    || List.exists t.hybrid ~f:(fun (a, b) -> matches a || matches b)
+  ;;
+
   let add_generic t n = { t with generic = Int.max 0 (t.generic + n) }
   let reduce_generic t n = { t with generic = Int.max 0 (t.generic - Int.max 0 n) }
+
+  (* CR 601.2b, 601.2f. X is chosen before total cost reductions apply. *)
+  let payable t ~x ~reduction =
+    reduce_generic { t with generic = t.generic + (t.x_count * Int.max 0 x); x_count = 0 } reduction
+  ;;
 
   let to_string t =
     let xs = List.init t.x_count ~f:(fun _ -> "{X}") |> String.concat in
@@ -439,6 +451,8 @@ module Target_spec = struct
     | Target_spell_mv_le_gy
     | Target_creature_mv_le_gy
     | Target_gy_card
+    | Target_own_gy_card
+    | Target_gy_creature
     | Target_own_gy_creature
     | Target_own_gy_artifact
     | Target_own_gy_instant_or_sorcery

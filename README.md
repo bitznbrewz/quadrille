@@ -41,6 +41,11 @@ opam exec --switch=oxcaml -- dune exec quadrille -- pod sim -n 20 -concurrency 4
 opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
   -pod-file data/playgroup_pod.json -seed 79000 -n 4 -max-turns 24 -no-talk -verify-replays
 
+# Check the four guild decks against live Scryfall, then run the exported pod offline
+python3 tools/verify_guild_decks.py --write-pod /tmp/quadrille-guilds.json
+opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
+  -pod-file /tmp/quadrille-guilds.json -n 4 -max-turns 50 -verify-replays
+
 # Run a live 4-player Commander game with local LLM pilots (e.g., Sparky Flare)
 # Defaults: strict json_schema mode, -thinking-t1 48, -thinking-t2 128 (pass -use-json-object to opt out)
 opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
@@ -74,6 +79,10 @@ Card coverage measures which definitions are implemented. It cannot establish th
 ```bash
 # Inspect and validate a 100-card Commander decklist
 opam exec --switch=oxcaml -- dune exec quadrille -- goldfish inspect decks/aesi_simic_ramp.txt
+
+# Pass the full catalog to resolve all cards in a plain-text guild deck
+opam exec --switch=oxcaml -- dune exec quadrille -- goldfish inspect \
+  decks/meren_golgari_attrition.txt --catalog catalogs/edh_staples.sexp
 
 # Simulate 2,000 seeded games across 4 OCaml 5 domains
 opam exec --switch=oxcaml -- dune exec quadrille -- goldfish simulate decks/aesi_simic_ramp.txt \
@@ -158,9 +167,9 @@ Share the resulting `https://.../?room=<your-room>` link with your playgroup.
 | `test/pod/` | `ppx_expect` suite for protocol, hidden-info invariants, RPC round-trip, and LLM request shaping |
 | `test/goldfish/` | `ppx_expect` suite for mana solver, deck validation, London mulligans, strategies, and domain parity |
 | `catalogs/` | Pre-compiled 10,000+ card Commander S-expression catalog (`edh_staples.sexp`) |
-| `decks/` | Sample legal 100-card Commander decklists (`aesi_simic_ramp.txt`, `prosper_rakdos_treasure.txt`) |
+| `decks/` | Six 100-card Commander lists led by Aesi, Prosper, Grand Arbiter Augustin IV, Aurelia, Meren, and Ruric Thar |
 | `data/` | Exported 4-deck Bracket 3 playgroup pod (`playgroup_pod.json`); place local Scryfall `oracle-cards.jsonl.gz` here (gitignored) |
-| `tools/` | Offline Scryfall/catalog scripts (`export_playgroup_pod.py`, `compile_catalog.py`, `audit_catalog.py`) |
+| `tools/` | Catalog and pod utilities, including the optional live Scryfall audit in `verify_guild_decks.py` |
 | `docs/` | Architecture & concept doc (`CONCEPT-multi-agent-mtg.md`) and Spark hardware guides |
 
 ---

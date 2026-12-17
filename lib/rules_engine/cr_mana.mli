@@ -91,6 +91,7 @@ val max_affordable_x
   :  pool:Mana_pool.t
   -> sources:Mana_source.t list
   -> cost:Cr_mana_cost.t
+  -> ?reduction:int
   -> ?life_available:int
   -> ?krrik_active:bool
   -> ?delve_cards:Ids.Card_instance_id.t list

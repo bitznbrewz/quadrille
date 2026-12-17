@@ -25,6 +25,7 @@ let invariant (t : t) : unit =
         ; priority_seat = (t.priority_seat : Seat.t)
         }])
     (fun () ->
+      assert (t.extra_combats >= 0);
       let active_ids = ref Ids.Card_instance_id.Set.empty in
       let record_active ~where id =
         if Set.mem !active_ids id
@@ -57,6 +58,7 @@ let invariant (t : t) : unit =
       (* a) Zone partition & bijection *)
       List.iter t.seats ~f:(fun s ->
         let p = player t s in
+        assert (p.experience_counters >= 0);
         if not p.alive
         then (
           assert (List.is_empty p.library);
@@ -533,6 +535,7 @@ let empty_unseated_player () : player_state =
   ; no_max_hand_size_forever = false
   ; emry_castable_artifacts = Ids.Card_instance_id.Set.empty
   ; denial_draws = []; locust_returns = []; hexproof_this_turn = false; rad_counters = 0
+  ; experience_counters = 0
   ; phase_in_at_untap = []
   }
 ;;
@@ -633,6 +636,7 @@ let create
               ; no_max_hand_size_forever = false
               ; emry_castable_artifacts = Ids.Card_instance_id.Set.empty
               ; denial_draws = []; locust_returns = []; hexproof_this_turn = false; rad_counters = 0
+              ; experience_counters = 0
               ; phase_in_at_untap = []
               })
         in
@@ -655,6 +659,7 @@ let create
           ; effect_provenance = Int.Map.empty
           ; commanders_pending_cz_sba = []
           ; extra_turns = []
+          ; extra_combats = 0
           ; resume_turn = None
           ; turn = 1
           ; active_seat = first_seat
@@ -889,6 +894,7 @@ module Inspect = struct
   ;;
 
   let commander_casts t s = (player t s).commander_casts
+  let experience_counters t s = (player t s).experience_counters
 
   let attack_tax_against t ~defender ~num_attackers =
     attack_tax_against t ~defender ~num_attackers

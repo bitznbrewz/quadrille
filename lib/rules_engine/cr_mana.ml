@@ -1623,6 +1623,7 @@ let max_affordable_x
   ~pool
   ~sources
   ~(cost : Cr_mana_cost.t)
+  ?(reduction = 0)
   ?(life_available = 40)
   ?(krrik_active = false)
   ?(delve_cards = [])
@@ -1637,6 +1638,7 @@ let max_affordable_x
       Int.max
         0
         ((total_available_mana ~pool ~sources
+          + reduction
           + List.length delve_cards
           + List.length improvise_artifacts
           + List.length convoke_creatures
@@ -1653,8 +1655,7 @@ let max_affordable_x
           solve_payment
             ~pool
             ~sources
-            ~cost
-            ~x:mid
+            ~cost:(Cr_mana_cost.payable cost ~x:mid ~reduction)
             ~life_available
             ~krrik_active
             ~delve_cards

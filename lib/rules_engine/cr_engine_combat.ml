@@ -375,6 +375,7 @@ let finish_turn t =
      t.draw_step_done <- false;
      t.turn_talk_done <- false;
      t.combat_talk_done <- false;
+     t.extra_combats <- 0;
      t.combat <- empty_combat ();
      if t.turn > t.max_turns
      then (
@@ -405,7 +406,19 @@ let advance_phase t =
     t.consecutive_passes <- 0;
     t.priority_seat <- first_priority_seat t)
   else (
-    match Phase.next t.phase with
+    (* CR 500.8. Insert another complete combat before the postcombat main
+       phase. A new combat has its own attackers and blockers, but effects
+       lasting the whole turn (e.g. Spore Frog) still apply. *)
+    let next =
+      if Phase.equal t.phase End_combat && t.extra_combats > 0 then (
+        t.extra_combats <- t.extra_combats - 1;
+        t.combat <- { (empty_combat ()) with
+          prevent_all_combat_damage = t.combat.prevent_all_combat_damage
+        ; sokrates_protected = t.combat.sokrates_protected };
+        Some Phase.Begin_combat)
+      else Phase.next t.phase
+    in
+    match next with
     | Some next_p ->
       t.phase <- next_p;
       t.consecutive_passes <- 0;
