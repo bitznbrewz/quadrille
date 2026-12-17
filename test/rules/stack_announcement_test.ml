@@ -211,3 +211,101 @@ let%test_unit "Untimely Malfunction distinguishes two creatures with the same na
   settle t;
   [%test_eq: int * int] (0, 1) (a.damage_marked, b.damage_marked)
 ;;
+
+let%test_unit "CR 601.2b. Announce the additional cost without naming a discarded card" =
+  List.iter [ false; true ] ~f:(fun pay ->
+    let t = engine () in
+    let victim = battlefield t Seat_1 "Grizzly Bears" in
+    let discard = hand t "Opt" in
+    I.add_mana t Seat_0 (Color B) 2;
+    cast t Seat_0 ~target:(Permanent victim.id) (hand t "Bitter Triumph");
+    A.choose t [ (if pay then "Pay 3 life" else "Discard Opt") ];
+    [%test_eq: int] (if pay then 37 else 40) (I.life t Seat_0);
+    [%test_eq: Zone.t] (if pay then Hand else Graveyard) discard.zone;
+    check t "Bitter Triumph" [ (if pay then "Pay 3 life" else "Discard a card") ];
+    assert (not (String.is_substring (stack_line t Seat_1) ~substring:"Opt"));
+    settle t)
+;;
+
+let%test_unit "CR 118.9a. Exsanguinate X = 0 from hand or for life with Citadel" =
+  List.iter [ true; false ] ~f:(fun citadel ->
+    let t = engine () in
+    ignore (battlefield t Seat_0 "Bolas's Citadel" : Cr_object.t);
+    let obj =
+      if citadel then Face_timing_test.top t "Exsanguinate" else hand t "Exsanguinate"
+    in
+    if not citadel then I.add_mana t Seat_0 (Color B) 2;
+    cast t Seat_0 obj;
+    [%test_eq: int] (if citadel then 38 else 40) (I.life t Seat_0);
+    check t "Exsanguinate" [ "X = 0" ];
+    [%test_eq: bool]
+      citadel
+      (String.is_substring (stack_line t Seat_1) ~substring:"Citadel");
+    settle t)
+;;
+
+let%test_unit "CR 118.9b-d. Fierce Guardianship can still pay its mana cost, including \
+               taxes"
+  =
+  List.iter [ false; true ] ~f:(fun taxed ->
+    List.iter [ false; true ] ~f:(fun phased ->
+      let tax = Bool.to_int taxed in
+      List.iter
+        [ 3 + tax; tax; 0 ]
+        ~f:(fun available ->
+          let expect =
+            List.filter_map [ true; false ] ~f:(fun free ->
+              let cost = tax + if free then 0 else 3 in
+              Option.some_if ((not (free && phased)) && cost <= available) (free, cost))
+          in
+          let scenarios =
+            if List.is_empty expect then [ None ] else List.map expect ~f:Option.some
+          in
+          List.iter scenarios ~f:(fun pick ->
+            let t = engine ~active:Seat_2 () in
+            let commander = List.hd_exn (I.command_zone t Seat_2) in
+            I.add_mana t Seat_2 (Color U) 2;
+            I.add_mana t Seat_2 (Color R) 1;
+            cast t Seat_2 commander;
+            settle t;
+            commander.phased_out <- phased;
+            if taxed
+            then ignore (battlefield t Seat_0 Face_timing_test.arbiter : Cr_object.t);
+            let spell = hand t "Sol Ring" in
+            let guard =
+              I.put_in_hand t ~owner:Seat_2 (from_catalog "Fierce Guardianship")
+            in
+            I.add_mana t Seat_0 Colorless 1;
+            I.add_mana t Seat_2 (Color U) available;
+            I.set_phase t ~active:Seat_0 Precombat_main;
+            cast t Seat_0 spell;
+            Storm_test.go t Seat_2;
+            let choices =
+              List.filter_mapi (priority t Seat_2) ~f:(fun i -> function
+                | Cast_spell
+                    { card_id
+                    ; card_name
+                    ; effective_mana_value
+                    ; target = Some (Stack_item _)
+                    ; _
+                    }
+                  when Ids.Card_instance_id.equal card_id guard.id ->
+                  Some
+                    ( ( String.is_substring card_name ~substring:"[Free]"
+                      , effective_mana_value )
+                    , i )
+                | _ -> None)
+            in
+            [%test_eq: (bool * int) list] expect (List.map choices ~f:fst);
+            Option.iter pick ~f:(fun ((free, cost) as key) ->
+              let index = List.Assoc.find_exn choices key ~equal:[%equal: bool * int] in
+              act t Seat_2 (Choose_legal_index { index; mana_constraint = None });
+              [%test_eq: int] cost guard.mana_spent_total;
+              [%test_eq: bool]
+                free
+                (String.is_substring
+                   (stack_line t Seat_1)
+                   ~substring:"Without paying its mana cost");
+              settle t;
+              [%test_eq: Zone.t] Graveyard spell.zone)))))
+;;

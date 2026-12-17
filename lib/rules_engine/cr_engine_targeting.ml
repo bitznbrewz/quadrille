@@ -563,7 +563,7 @@ let offer_activation_payment t seat (obj : Cr_object.t) (ability : Dsl.Activated
     ~target (min_choices, max_choices, options) =
   t.pending_internal_choices <- [];
   t.pending_prompt <- Some (seat, Choose_options
-    { header = obj.oracle.name ^ " — " ^ ability.label
+    { header = (Cr_object.current_face obj).name ^ " — " ^ ability.label
     ; min_choices; max_choices; options = List.map options ~f:fst });
   t.pending_continuation <- Some (Choose_activation_payment
     { obj_id = obj.id; ability; target; candidates = List.map options ~f:snd })
@@ -907,23 +907,26 @@ let legal_priority_choices_with_internal t seat
             ~use_retrace:true
             ~free_commander:false
             ~spec:main_spec
-        else if def.free_if_commander && controls_commander && not pay_with_citadel_life
-        then
-          try_cast
-            ~label_suffix:(zone_tag ^ " [Free]")
-            ~use_overload:false
-            ~use_flashback:false
-            ~use_retrace:false
-            ~free_commander:true
-            ~spec:main_spec
-        else
+        else (
+          (* CR 118.9a–b. Keep the optional alternative first. A player
+             can still choose the full cost when both are payable. *)
+          if def.free_if_commander && controls_commander && not pay_with_citadel_life
+             && not (Zone.equal from_zone Exile && Option.equal String.equal obj.chosen_label (Some "Urza"))
+          then
+            try_cast
+              ~label_suffix:(zone_tag ^ " [Free]")
+              ~use_overload:false
+              ~use_flashback:false
+              ~use_retrace:false
+              ~free_commander:true
+              ~spec:main_spec;
           try_cast
             ~label_suffix:zone_tag
             ~use_overload:false
             ~use_flashback:false
             ~use_retrace:false
             ~free_commander:false
-            ~spec:main_spec;
+            ~spec:main_spec);
         (* Overload / alternate casting modes *)
         if Option.is_some def.overload
            && (not (String.equal def.name "Haliya, Guided by Light") || Zone.equal from_zone Hand)

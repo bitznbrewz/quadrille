@@ -321,6 +321,12 @@ let finish_cast_spell
     let announcements =
       List.filter_opt
         [ Option.some_if (printed.x_count > 0) (sprintf "X = %d" chosen_x)
+        ; Option.some_if pay_with_citadel_life
+            (sprintf "Bolas's Citadel, pay %d life" (Cr_mana_cost.mana_value printed))
+        ; Option.some_if
+            (free_commander || (Zone.equal from_zone Exile
+              && Option.equal String.equal obj.chosen_label (Some "Urza")))
+            "Without paying its mana cost"
         ; Option.some_if use_flashback "Flashback"
         ; Option.some_if use_retrace "Retrace"
         ; (match form.overlay, form.alternative, def.overload with
@@ -509,6 +515,14 @@ let finish_cast_spell
         in
         lose_life t seat amount ~reason ~is_payment:true ());
       additional_life := !additional_life + mandatory_additional_life;
+      Option.iter def.additional_life_or_discard ~f:(fun life ->
+        (* Only the payment method belongs on the stack. The discarded
+           card itself is visible subject to its destination's rules. *)
+        let label = if Option.is_some !discard then "Discard a card" else sprintf "Pay %d life" life in
+        t.stack <- List.map t.stack ~f:(fun item ->
+          if Ids.Stack_item_id.equal item.stack_id stack_id
+          then { item with announcements = item.announcements @ [ label ] }
+          else item));
       obj.mana_spent_colors <- plan.colors_spent;
       obj.mana_spent_total <- plan.total_mana_spent;
       Option.iter !discard ~f:(fun id ->
