@@ -186,3 +186,98 @@ let%test_unit "A commander outside the revealed Gifts set stays hidden without a
   settle t;
   [%test_eq: Zone.t list] [ Library; Hand ] [ liesa.zone; c.zone ]
 ;;
+
+(* Promise of Loyalty — e1d294e8-67b1-4a4a-86b8-f98f28a327d9 *)
+let promise t owner =
+  let spell = I.put_in_hand t ~owner (from_catalog "Promise of Loyalty") in
+  I.add_mana t owner (Color W) 5;
+  cast t owner spell;
+  await t;
+  spell
+;;
+
+let%test_unit "CR 101.4b, 701.21. Keep choices use current control, while the owner \
+               orders sacrifices"
+  =
+  let t = engine ~active:Seat_2 () in
+  let borrowed = put t Seat_0 "Llanowar Elves" in
+  Control_elim_test.grant t borrowed Seat_2;
+  let first = put t Seat_2 "Grizzly Bears"
+  and second = put t Seat_0 "Grizzly Bears" in
+  let dragon = put t Seat_0 "Shivan Dragon" in
+  let spell = promise t Seat_2 in
+  let choices seat = snd (options t seat) in
+  assert (List.mem (choices Seat_2) (label borrowed) ~equal:String.equal);
+  reject t Seat_0 [ 0 ];
+  reject t Seat_2 [ 0; 1 ];
+  choose t Seat_2 [ first ];
+  let header, choices = options t Seat_0 in
+  assert (String.is_substring header ~substring:(label first));
+  assert (not (List.mem choices (label borrowed) ~equal:String.equal));
+  [%test_eq: int] 0 (Cr_object.counter_count first Vow);
+  choose t Seat_0 [ second ];
+  [%test_eq: Zone.t list]
+    [ Battlefield; Battlefield; Stack ]
+    [ borrowed.zone; dragon.zone; spell.zone ];
+  order t Seat_0 [ borrowed; dragon ];
+  settle t;
+  [%test_eq: Ids.Card_instance_id.t list] (ids [ borrowed; dragon ]) (grave t Seat_0);
+  List.iter [ first; second ] ~f:(fun obj ->
+    [%test_eq: int] 1 (Cr_object.counter_count obj Vow));
+  Control_elim_test.grant t ~id:10001 second Seat_3;
+  let evaluated () = Option.value_exn (I.evaluated_object t second.id) in
+  [%test_eq: Seat.t] Seat_3 (evaluated ()).controller;
+  assert (List.mem (evaluated ()).cant_attack_seats Seat_2 ~equal:Seat.equal);
+  [%test_eq: int] 1 (Cr_object.remove_counters second Vow 1);
+  assert (List.is_empty (evaluated ()).cant_attack_seats)
+;;
+
+let%test_unit "CR 603.10a. A sacrificed Meren sees every other sacrifice, in either order"
+  =
+  List.iter [ false; true ] ~f:(fun first ->
+    List.iter [ false; true ] ~f:(fun replaced ->
+      let t = engine () in
+      if replaced then ignore (put t Seat_2 "Rest in Peace" : Cr_object.t);
+      let put name = put t Seat_0 name in
+      let meren, bear =
+        if first
+        then (
+          let m = put "Meren of Clan Nel Toth" in
+          m, put "Grizzly Bears")
+        else (
+          let b = put "Grizzly Bears" in
+          put "Meren of Clan Nel Toth", b)
+      in
+      let keep = put "Llanowar Elves" in
+      let spell = promise t Seat_0 in
+      choose t Seat_0 [ keep ];
+      let ordered = if first then [ meren; bear ] else [ bear; meren ] in
+      if not replaced then order t Seat_0 ordered;
+      settle t;
+      [%test_eq: int] (if replaced then 0 else 1) (I.experience_counters t Seat_0);
+      [%test_eq: Ids.Card_instance_id.t list]
+        (if replaced then [] else ids (spell :: ordered))
+        (grave t Seat_0);
+      if replaced
+      then List.iter (spell :: ordered) ~f:(fun o -> [%test_eq: Zone.t] Exile o.zone)))
+;;
+
+let%test_unit "A public Promise choice reveals only the displayed face of a disguised \
+               creature"
+  =
+  let t = engine () in
+  let falcon = I.put_in_hand t ~owner:Seat_0 (from_catalog "Coveted Falcon") in
+  I.add_mana t Seat_0 Colorless 3;
+  Cr_rules_test.Activation_test.activate t falcon "Disguise";
+  settle t;
+  let bear = put t Seat_1 "Grizzly Bears" in
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  ignore (promise t Seat_0 : Cr_object.t);
+  act t Seat_0 (Choose_option_indices [ 0 ]);
+  let header, _ = options t Seat_1 in
+  assert (String.is_substring header ~substring:"Face-down creature");
+  assert (not (String.is_substring header ~substring:falcon.oracle.name));
+  choose t Seat_1 [ bear ];
+  settle t;
+  assert (falcon.face_down && Cr_object.counter_count falcon Vow = 1)
+;;

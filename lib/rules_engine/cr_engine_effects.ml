@@ -1525,7 +1525,9 @@ let rec resolve_effect
      | _ -> ());
     source_name
   | Promise_of_loyalty ->
-    let rec collect choices = function
+    (* CR 101.4b, 701.21a. Controllers announce their keepers in turn
+       order. All other creatures are sacrificed in one event. *)
+    let rec collect announced choices = function
       | [] ->
         List.iter choices ~f:(fun (keep, _) ->
           Cr_object.add_counters (obj_exn t keep) Vow 1;
@@ -1533,16 +1535,22 @@ let rec resolve_effect
             { id = next_eff_id t; source_id = Some source_id; source_controller = controller
             ; timestamp = next_ts t; duration = Permanent_indefinite; filter = Specific keep
             ; modification = Cant_attack_seat controller; from_static_ability = false } :: t.active_effects);
-        List.iter (List.rev choices) ~f:(fun (_, rest) -> List.iter rest ~f:(move Graveyard))
+        sacrifice_together t
+          (List.concat_map (List.rev choices) ~f:(fun (_, rest) -> List.map rest ~f:(obj_exn t)))
       | seat :: rest ->
         let ids = List.filter t.battlefield ~f:(fun id ->
           Option.exists (Map.find eval id) ~f:(fun ev ->
             Seat.equal ev.controller seat && Evaluated_characteristics.is_creature ev)) in
-        choose_cards t seat "Choose a creature to keep" ~min:1 ~max:1 ids (function
-          | [] -> collect choices rest
-          | keep :: _ -> collect ((keep, remaining ids [ keep ]) :: choices) rest)
+        let question = question_with_prior announced "Choose a creature to keep" in
+        choose_cards t seat question ~min:1 ~max:1 ids (function
+          | [] -> collect announced choices rest
+          | keep :: _ ->
+            let notice = sprintf "%s kept %s (#%d)." (Seat.to_string seat)
+              (Cr_object.current_face (obj_exn t keep)).name (Ids.Card_instance_id.to_int keep)
+            in
+            collect (notice :: announced) ((keep, remaining ids [ keep ]) :: choices) rest)
     in
-    collect [] (apnap_order_in_game t ~active:t.active_seat);
+    collect [] [] (apnap_order_in_game t ~active:t.active_seat);
     source_name
   | Minds_aglow ->
     let rec join total = function
