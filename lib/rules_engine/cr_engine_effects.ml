@@ -1368,12 +1368,14 @@ let rec resolve_effect
     after_choice t (fun () -> p.no_max_hand_size_since <- Some (next_ts t));
     sprintf "Sea Gate Restoration: drew %d cards" n
   | Approach_of_the_second_sun ->
-    let cast_from_hand =
-      match find_obj t source_id with
-      | Some o -> o.cast_from_hand
-      | None -> true
+    (* CR 707.10. A spell copy shares the original's ID here, but was
+       never cast and has no physical card to put into a library. *)
+    let card =
+      match item with
+      | Some { kind = Spell { obj_id; is_copy = false; _ }; _ } -> Some (obj_exn t obj_id)
+      | _ -> None
     in
-    if cast_from_hand && p.approaches_cast_this_game >= 2
+    if p.approaches_cast_this_game >= 2 && Option.exists card ~f:(fun o -> o.cast_from_hand)
     then (
       let outcome = Event.Game_outcome.Winner controller in
       t.outcome <- Some outcome;
@@ -1382,15 +1384,17 @@ let rec resolve_effect
         "%s won the game via Approach of the Second Sun!"
         (Seat.to_string controller))
     else (
-      gain_life t controller 7 ~reason:"Approach of the Second Sun";
-      (match find_obj t source_id with
-       | Some obj ->
-         remove_from_zone t obj;
-         Cr_object.reset_for_zone_change obj ~new_zone:Library ~new_timestamp:(next_ts t);
-         let top6, rest = split_n p.library 6 in
-         p.library <- top6 @ (obj.id :: rest)
-       | None -> ());
-      "Gained 7 life and put Approach of the Second Sun 7th from top")
+      (* CR 400.3, 401.7, 608.2c. Finish the owner's move, including any
+         replacement, before the spell's controller gains life. *)
+      Option.iter card ~f:(fun obj -> move Library obj.id);
+      after_choice t (fun () ->
+        Option.iter card ~f:(fun obj ->
+          if Zone.equal obj.zone Library then (
+            let owner = player t obj.owner in
+            let top, rest = split_n (remaining owner.library [ obj.id ]) 6 in
+            owner.library <- top @ (obj.id :: rest)));
+        gain_life t controller 7 ~reason:source_name);
+      source_name)
   | Teferis_protection | Clever_concealment ->
     let protect = Dsl.Effect.equal eff Teferis_protection in
     if protect then (
