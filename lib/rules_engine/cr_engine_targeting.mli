@@ -10,6 +10,7 @@ type spell_form =
   { face : Card.Oracle_card.t
   ; printed : Cr_mana_cost.t
   ; alternative : Cr_mana_cost.t option
+  ; additional_generic : int
   ; overlay : [ `None | `Face | `Disguise ]
   }
 

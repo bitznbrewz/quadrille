@@ -17,6 +17,7 @@ type spell_form =
   { face : Card.Oracle_card.t
   ; printed : Cr_mana_cost.t
   ; alternative : Cr_mana_cost.t option
+  ; additional_generic : int
   ; overlay : [ `None | `Face | `Disguise ]
   }
 
@@ -26,15 +27,17 @@ let spell_form t (obj : Cr_object.t) ~use_overload =
   let printed =
     Option.value def.mana_cost_override ~default:(Cr_mana_cost.of_protocol face.mana_cost)
   in
-  let ordinary = { face; printed; alternative = None; overlay = `None } in
+  let ordinary = { face; printed; alternative = None; additional_generic = 0; overlay = `None } in
   match use_overload, def.overload with
+  | true, Some (cost, Offspring_token) ->
+    { ordinary with additional_generic = cost.generic }
   | true, Some (cost, Revenge) when String.equal def.name "Revival" ->
     let face =
       { face with name = "Revenge"
       ; mana_cost = Card.Mana_cost.make ~generic:cost.generic cost.colored
       ; oracle_text = "Double your life total. Target opponent loses half their life, rounded up." }
     in
-    { face; printed = cost; alternative = None; overlay = `Face }
+    { ordinary with face; printed = cost; overlay = `Face }
   | false, Some (_, Revenge) when String.equal def.name "Revival" ->
     let face =
       { face with name = "Revival"
@@ -50,14 +53,14 @@ let spell_form t (obj : Cr_object.t) ~use_overload =
       ; mana_cost = Card.Mana_cost.make ~generic:cost.generic cost.colored
       ; power = None; toughness = None; keywords = [] }
     in
-    { face; printed = cost; alternative = None; overlay = `Face }
+    { ordinary with face; printed = cost; overlay = `Face }
   | true, Some (cost, _) when String.equal def.name "Coveted Falcon" ->
     let face =
       { face with name = "Face-down creature"; oracle_text = "Ward {2}"
       ; mana_cost = Card.Mana_cost.zero; types = [ Creature ]; keywords = []
       ; color_identity = []; power = Some 2; toughness = Some 2 }
     in
-    { face; printed = Cr_mana_cost.zero; alternative = Some cost; overlay = `Disguise }
+    { ordinary with face; printed = Cr_mana_cost.zero; alternative = Some cost; overlay = `Disguise }
   | true, Some (cost, _) -> { ordinary with alternative = Some cost }
   | _ -> ordinary
 ;;
@@ -107,7 +110,6 @@ let effective_spell_cost
   let printed = form.printed in
   let raw_cost =
     if pay_with_citadel_life || free_commander
-       || (Zone.equal obj.zone Exile && Option.equal String.equal obj.chosen_label (Some "Urza"))
     then Cr_mana_cost.zero
     else if use_flashback
     then Option.value def.flashback ~default:printed
@@ -192,7 +194,10 @@ let effective_spell_cost
     if pay_with_citadel_life then Cr_mana_cost.mana_value printed :: life_payments
     else life_payments
   in
-  { mana = Cr_mana_cost.add_generic raw_cost !tax; life_payments; reduction = !reduction }
+  { mana = Cr_mana_cost.add_generic raw_cost (!tax + form.additional_generic)
+  ; life_payments
+  ; reduction = !reduction
+  }
 ;;
 
 let payable_life (p : player_state) =
@@ -755,8 +760,11 @@ let legal_priority_choices_with_internal t seat
     then ()
     else (
       let def = lookup_def t obj.oracle in
+      let urza =
+        Zone.equal from_zone Exile && Option.equal String.equal obj.chosen_label (Some "Urza")
+      in
       let permitted form =
-        if pay_with_citadel_life
+        if pay_with_citadel_life || urza
         then Option.is_none form.alternative (* CR 118.9a *)
         else if Zone.equal from_zone Library
         then (
@@ -782,6 +790,7 @@ let legal_priority_choices_with_internal t seat
         ~spec
         =
         let form = spell_form t obj ~use_overload in
+        let free_commander = free_commander || urza in
         if permitted form && timing_ok form
         then (
           let is_instant = List.mem form.face.types Instant ~equal:Card.Card_type.equal in
@@ -911,7 +920,7 @@ let legal_priority_choices_with_internal t seat
           (* CR 118.9a–b. Keep the optional alternative first. A player
              can still choose the full cost when both are payable. *)
           if def.free_if_commander && controls_commander && not pay_with_citadel_life
-             && not (Zone.equal from_zone Exile && Option.equal String.equal obj.chosen_label (Some "Urza"))
+             && not urza
           then
             try_cast
               ~label_suffix:(zone_tag ^ " [Free]")

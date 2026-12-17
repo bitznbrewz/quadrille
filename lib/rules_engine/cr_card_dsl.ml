@@ -2580,7 +2580,9 @@ let all_card_defs : Card_def.t list =
       ~coverage:Full
       "Coruscation Mage"
       ~subtypes:[ Creature_type "Otter"; Creature_type "Wizard" ]
-      ~overload:(mc ~generic:3 [ R ], Offspring_token)
+      (* CR 702.175a. The optional payment is in addition to the
+         spell's cost, including when cast without paying that cost. *)
+      ~overload:(mc ~generic:2 [], Offspring_token)
       ~triggers:
         [ trig ~label:"Coruscation Mage ping" On_you_cast_noncreature (Deal_damage_each_opponent 1) ]
   ; base_def
