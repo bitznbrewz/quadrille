@@ -61,6 +61,7 @@ type ability_source =
 
 type pending_trigger =
   { source : ability_source
+  ; triggered_by_trigger : bool
   ; controller : Seat.t
   ; label : string
   ; subject : trigger_subject option
@@ -71,6 +72,12 @@ type pending_trigger =
   ; affected_seat : Seat.t option
   ; optional_payment : Dsl.Trigger_payment.t option
   }
+
+(* Keep unplaced triggers separate from triggers created by announcing
+   targets. The latter wait for the next CR 603.3b round. *)
+type trigger_batch =
+  | Order_triggers of pending_trigger list
+  | Place_triggers of pending_trigger list
 
 (* Only Additional_targets contributes to ward, retargeting and CR 608.2b.
    An empty list after filtering retains the announced split of Forked Bolt. *)
@@ -319,6 +326,7 @@ type t =
   ; mutable battlefield : Ids.Card_instance_id.t list
   ; mutable stack : stack_item list
   ; mutable pending_triggers : pending_trigger list
+  ; mutable trigger_batches : trigger_batch list
   ; mutable active_effects : Cr_layers.Continuous_effect.t list
   ; mutable phased_static_grants : Int.Set.t Ids.Card_instance_id.Map.t
   ; mutable effect_provenance : (Seat.t * string * Ids.Stack_item_id.t option) Int.Map.t

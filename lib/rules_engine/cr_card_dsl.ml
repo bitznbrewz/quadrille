@@ -692,6 +692,7 @@ module Trigger_event = struct
     | On_card_put_into_opp_gy
     | On_artifact_leaves_your_gy
     | On_self_tapped_for_mana
+    | On_own_final_chapter_triggers
   [@@deriving sexp, compare, equal]
 end
 

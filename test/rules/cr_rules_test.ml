@@ -53,6 +53,22 @@ let make_test_engine ?(seed = 42) ?(decks = Sample_decks.default_pod) ?extra_def
   |> Result.ok_or_failwith
 ;;
 
+(* Legacy scenarios assert the outcomes for a particular placement order.
+   Require the actual ordering prompt, controller and exact number of triggers
+   before submitting that order. Never answer a different kind of decision. *)
+let order_triggers t seat count =
+  match Cr_engine.Inspect.pending_prompt t with
+  | Some (actual, Choose_options { header; min_choices; max_choices; options })
+    when String.is_prefix header ~prefix:"Order your triggers" ->
+    [%test_eq: Seat.t] seat actual;
+    [%test_eq: int * int * int] (count, count, count)
+      (min_choices, max_choices, List.length options);
+    Cr_engine.apply_action t seat (Choose_option_indices (List.init count ~f:Fn.id))
+    |> Result.ok_or_failwith
+  | pending ->
+    raise_s [%message "Expected trigger order" (pending : (Seat.t * Action.Prompt_kind.t) option)]
+;;
+
 let find_choice_idx choices ~f =
   List.findi choices ~f:(fun _ c -> f c) |> Option.map ~f:fst
 ;;
@@ -390,6 +406,7 @@ let%expect_test "CR 603.3b APNAP trigger ordering: active player on bottom, last
      Cr_engine.apply_action eng Seat_0 (Pass { standing_yield = None }) |> Result.ok_or_failwith
    | _ -> assert false);
   ignore (Cr_engine.advance eng : Engine_intf.Step_result.t);
+  order_triggers eng Seat_0 2;
   let stack_after_etb = (Cr_engine.project_for_seat eng Seat_0).stack in
   List.iter stack_after_etb ~f:(fun s ->
     printf "Stack (top->bottom): %s [%s]\n" s.card_name (Seat.to_string s.controller));
@@ -1319,6 +1336,8 @@ let%expect_test "Signature commanders: Liesa tax, Ghyrson Starn +2 pings, Golbez
      in
      Cr_engine.apply_action eng Seat_2 (Choose_legal_index { index = idx; mana_constraint = None })
      |> Result.ok_or_failwith;
+     Cr_engine.Inspect.resolve_all_stack eng;
+     order_triggers eng Seat_2 3;
      Cr_engine.Inspect.resolve_all_stack eng
    | _ -> assert false);
   printf
@@ -1856,6 +1875,9 @@ let pass_until_phase_or_prompt eng ~stop_on =
          | Declare_blockers _ ->
            Cr_engine.apply_action eng seat (Declare_blockers [])
            |> Result.ok_or_failwith
+         | Choose_options { header; min_choices; _ }
+           when String.is_prefix header ~prefix:"Order your triggers" ->
+           order_triggers eng seat min_choices
          | Choose_options _ ->
            Cr_engine.apply_action eng seat (Choose_option_indices [ 0 ])
            |> Result.ok_or_failwith);
@@ -2674,8 +2696,9 @@ let%expect_test "Item 15: Exquisite Blood + Sanguine Bond normal trigger resolut
   cast_card sw;
   cast_card strix;
   ignore
-    (pass_until_phase_or_prompt eng ~stop_on:(fun _ _ ->
-       List.is_empty (Cr_engine.Inspect.stack_labels eng))
+    (pass_until_phase_or_prompt eng ~stop_on:(fun _ prompt ->
+       (match prompt with Priority _ -> true | _ -> false)
+       && List.is_empty (Cr_engine.Inspect.stack_labels eng))
      : Engine_intf.Step_result.t);
   printf
     "Exquisite+Sanguine vs Seat_2 Teferi's Protection: alive=%b/%b/%b/%b | Seat_2 life=%d\n"
@@ -3118,7 +3141,7 @@ let%expect_test "Item 14: Otawara channel cost reduction accepted + randomized c
                   ignore (Cr_engine.apply_action g seat (Declare_attackers []) : (unit, string) Result.t)
                 done)
            | Declare_blockers { incoming_attackers; eligible_blockers } ->
-             (* Randomly attempt legal blocks (~50% of eligible blockers); fall back to [] if illegal (e.g. Menace/Flying) *)
+             (* Randomly attempt legal blocks (~50% of eligible blockers); use the legal compulsory block plan if illegal (e.g. Menace/Flying) *)
              let rand_blocks =
                if List.is_empty incoming_attackers
                then []
@@ -3138,7 +3161,7 @@ let%expect_test "Item 14: Otawara channel cost reduction accepted + randomized c
               | Ok () ->
                 if not (List.is_empty rand_blocks) then incr blocks_declared
               | Error _ ->
-                Cr_engine.apply_action g seat (Declare_blockers []) |> Result.ok_or_failwith)
+                Cr_engine.apply_action g seat (Cr_engine.fallback_action g prompt) |> Result.ok_or_failwith)
            | Choose_options { min_choices; max_choices; options; _ } ->
              let k =
                Int.min
@@ -4396,6 +4419,8 @@ let%expect_test "Cr_engine.invariant and Inspect.check_hidden_info_invariant hol
           (match prompt with
            | Choose_options { header; _ } when String.is_suffix header ~suffix:"to the command zone?" ->
              printf "%s %s\n" (Seat.to_string seat) header
+           | Choose_options { header; options; _ } when String.is_prefix header ~prefix:"Order your triggers" ->
+             printf "%s orders %d triggers\n" (Seat.to_string seat) (List.length options)
            | _ -> ());
           Cr_engine.Inspect.check_hidden_info_invariant eng;
           let agent = Map.find_exn agents seat in
@@ -4431,9 +4456,13 @@ let%expect_test "Cr_engine.invariant and Inspect.check_hidden_info_invariant hol
   [%expect
     {|
     Seat_3 Move Golbez, Crystal Collector from graveyard to the command zone?
+    Seat_1 orders 3 triggers
+    Seat_1 orders 3 triggers
     Seat_2 Move Ghyrson Starn, Kelermorph from exile to the command zone?
+    Seat_2 orders 2 triggers
     Seat_2 Move Ghyrson Starn, Kelermorph from graveyard to the command zone?
-    decisions_checked=97 turns=9 invariants_ok=true
+    Seat_2 orders 2 triggers
+    decisions_checked=101 turns=9 invariants_ok=true
     |}]
 ;;
 
@@ -6000,6 +6029,8 @@ module Card_mechanic_test = struct
     let token = List.find_exn (I.battlefield t) ~f:(fun o -> o.is_token) in
     assert (power t token = 1);
     cast t "Noncreature";
+    order_triggers t Seat_0 2;
+    I.resolve_all_stack t;
     assert (I.life t Seat_1 = 38)
   ;;
 
@@ -6011,6 +6042,7 @@ module Card_mechanic_test = struct
     assert (I.life t Seat_0 = 41);
     I.set_phase t ~active:Seat_0 Postcombat_main;
     advance_to t End_step;
+    order_triggers t Seat_0 2;
     assert (Option.is_none obj.exiled_playable_by);
     I.set_phase t ~active:Seat_0 End_step;
     I.resolve_all_stack t;
@@ -6085,6 +6117,7 @@ module Card_mechanic_test = struct
     activate t ~target:(Player Seat_1) shot "Grapeshot";
     choose t [ Seat.to_string Seat_2 ];
     choose t [ Seat.to_string Seat_3 ];
+    order_triggers t Seat_0 3;
     I.resolve_all_stack t;
     assert (List.length (I.hand t Seat_0) = before + 2);
     List.iter [ Seat.Seat_1; Seat_2; Seat_3 ] ~f:(fun seat -> assert (I.life t seat = 39))

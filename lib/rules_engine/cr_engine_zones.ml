@@ -21,6 +21,7 @@ let queue_trigger
   ?(trigger_amount = 0)
   ?(affected_seat = None)
   ?(optional_payment = None)
+  ?(triggered_by_trigger = false)
   eff
   =
   (* CR 400.7, 608.2k. Capture these objects at the event, before SBAs
@@ -37,6 +38,7 @@ let queue_trigger
   in
   t.pending_triggers
   <- { source = track_source (obj_exn t source_id)
+     ; triggered_by_trigger
      ; controller
      ; label
      ; subject
@@ -174,6 +176,8 @@ let remember_source t (obj : Cr_object.t) ~characteristics ~was_attached_to ~bec
   in
   Option.iter activating ~f:remember;
   List.iter t.pending_triggers ~f:(fun tr -> remember tr.source);
+  List.iter t.trigger_batches ~f:(function
+    | Order_triggers group | Place_triggers group -> List.iter group ~f:(fun tr -> remember tr.source));
   List.iter t.stack ~f:(fun item -> Option.iter (ability_source item) ~f:remember)
 ;;
 
@@ -233,6 +237,7 @@ let fire_matching_triggers
                 ~trigger_amount
                 ~affected_seat
                 ~optional_payment:trig.optional_payment
+                ~triggered_by_trigger:(Dsl.Trigger_event.equal trig.event On_own_final_chapter_triggers)
                 trig.eff)))
       | _ -> ()))
 ;;
@@ -375,7 +380,10 @@ let check_chapters t (obj : Cr_object.t) =
       | _ -> No_target, Great_work_final
     in
     queue_trigger t ~source_id:obj.id ~source_name:"The Great Work" ~controller:obj.controller
-      ~label:(sprintf "The Great Work — chapter %d" n) ~target_spec eff
+      ~label:(sprintf "The Great Work — chapter %d" n) ~target_spec eff;
+    if n = 3 then
+      fire_triggers_for_event t ~event:On_own_final_chapter_triggers
+        ~controller_filter:(Seat.equal obj.controller) ()
   done;
   obj.last_lore <- lore
 ;;
@@ -2195,7 +2203,10 @@ let apply_permanent_sbas t eval losses returns losers =
           String.is_prefix label ~prefix:"The Great Work — chapter" in
         if obj.last_lore >= 3 &&
            not (List.exists t.stack ~f:(fun i -> chapter i.source_card_id i.card_name)) &&
-           not (List.exists t.pending_triggers ~f:(fun tr -> chapter tr.source.source_id tr.label))
+           not (List.exists t.pending_triggers ~f:(fun tr -> chapter tr.source.source_id tr.label)) &&
+           not (List.exists t.trigger_batches ~f:(function
+             | Order_triggers group | Place_triggers group ->
+               List.exists group ~f:(fun tr -> chapter tr.source.source_id tr.label)))
         then leaving := obj :: !leaving);
       if List.mem ev.subtypes Subtype.Aura ~equal:Subtype.equal
       then (
@@ -2340,18 +2351,18 @@ let choose_trigger_permanents t (item : stack_item) eff =
         | opp :: rest ->
           let cards = List.filter options ~f:(fun id ->
             Seat.equal (Map.find_exn eval id).controller opp) in
-          choose_cards t seat ("Grasp of Fate — " ^ Seat.to_string opp) ~min:0 ~max:1 cards
+          choose_cards ~suspend_sbas:true t seat ("Grasp of Fate — " ^ Seat.to_string opp) ~min:0 ~max:1 cards
             (fun picks -> select (picks @ ids) rest)
       in
       select [] (opponents_in_game t seat))
   | Falcon_give _ ->
     after_choice t (fun () ->
       let ids = permanents Target_own_permanent in
-      choose_cards t seat "Give any number of permanents to the chosen opponent"
+      choose_cards ~suspend_sbas:true t seat "Give any number of permanents to the chosen opponent"
         ~min:0 ~max:(List.length ids) ids (announce ~primary:false Target_own_permanent))
   | Deathmark _ ->
     after_choice t (fun () ->
-      choose_cards t seat "Necron Deathmark — destroy up to one creature" ~min:0 ~max:1
+      choose_cards ~suspend_sbas:true t seat "Necron Deathmark — destroy up to one creature" ~min:0 ~max:1
         (permanents Target_creature) (announce ~primary:false Target_creature))
   | _ -> ()
 ;;
@@ -2362,24 +2373,28 @@ let optional_target (tr : pending_trigger) =
   || Dsl.Effect.equal tr.eff Astarion_end_step
 ;;
 
-let stack_trigger t (tr : pending_trigger) =
+let trigger_item t (tr : pending_trigger) : stack_item =
   let stack_id = t.next_stack_id in
+  { stack_id
+  ; origin_stack_id = stack_id
+  ; controller = tr.controller
+  ; card_name = tr.label
+  ; oracle_text = tr.label
+  ; source_card_id = tr.source.source_id
+  ; target = None
+  ; target_rule = tr.target_spec
+  ; choice = No_choice
+  ; target_versions = []
+  ; kind = Triggered tr
+  }
+;;
+
+let stack_trigger t (tr : pending_trigger) =
+  let item = trigger_item t tr in
+  let stack_id = item.stack_id in
   t.next_stack_id <- Ids.Stack_item_id.succ stack_id;
-  let item : stack_item =
-    { stack_id
-    ; origin_stack_id = stack_id
-    ; controller = tr.controller
-    ; card_name = tr.label
-    ; oracle_text = tr.label
-    ; source_card_id = tr.source.source_id
-    ; target = None
-    ; target_rule = tr.target_spec
-    ; choice = No_choice
-    ; target_versions = []
-    ; kind = Triggered tr
-    }
-  in
   let push item =
+    t.consecutive_passes <- 0;
     t.stack <- item :: t.stack;
     choose_trigger_permanents t item tr.eff
   in
@@ -2404,34 +2419,90 @@ let stack_trigger t (tr : pending_trigger) =
       t.pending_target_choices <- t.pending_target_choices @ [ stack_id, chooser, tr.label, candidates ])
 ;;
 
-(* CR 603.3b. Push in APNAP order, so the last player's triggers resolve first. *)
-let flush_triggers_apnap t =
-  let all_trigs = List.rev t.pending_triggers in
+(* CR 603.3b. The second pass is for abilities triggered by an ability
+   triggering. Ward, triggered by announcing a target, is instead part of
+   the next round after BOTH passes. *)
+let start_trigger_batches t =
+  let pending = List.rev t.pending_triggers in
   t.pending_triggers <- [];
-  List.iter (apnap_order_in_game t ~active:t.active_seat) ~f:(fun seat ->
-    List.iter all_trigs ~f:(fun (tr : pending_trigger) ->
-      if Seat.equal tr.controller seat then stack_trigger t tr))
+  let regular, dependent = List.partition_tf pending ~f:(fun tr -> not tr.triggered_by_trigger) in
+  let seats = apnap_order_in_game t ~active:t.active_seat in
+  let batches triggers =
+    List.filter_map seats ~f:(fun seat ->
+      match List.filter triggers ~f:(fun (tr : pending_trigger) -> Seat.equal tr.controller seat) with
+      | [] -> None
+      | [ _ ] as group -> Some (Place_triggers group)
+      | group -> Some (Order_triggers group))
+  in
+  t.trigger_batches <- batches regular @ batches dependent
+;;
+
+let trigger_description (tr : pending_trigger) =
+  let subject = match tr.subject with
+    | Some (Event_permanent (id, _)) -> sprintf "permanent #%d" (Ids.Card_instance_id.to_int id)
+    | Some (Event_stack_item id) -> sprintf "stack #%d" (Ids.Stack_item_id.to_int id)
+    | Some (Event_player seat) -> Seat.to_string seat
+    | None -> "" in
+  let details = List.filter ~f:(Fn.non String.is_empty)
+      [ subject
+      ; Option.value_map tr.affected_seat ~default:"" ~f:Seat.to_string
+      ; (if tr.trigger_amount = 0 then "" else sprintf "amount %d" tr.trigger_amount)
+      ] in
+  sprintf "%s (#%d)%s" tr.label (Ids.Card_instance_id.to_int tr.source.source_id)
+    (if List.is_empty details then "" else " — " ^ String.concat ~sep:", " details)
+;;
+
+let order_triggers t group =
+  (* CR 603.3d. Skip impossible mandatory targets rather than requiring
+     a player to order an ability that will immediately be removed. *)
+  let group = List.filter group ~f:(fun (tr : pending_trigger) ->
+    (player t tr.controller).alive
+    && (Target_spec.equal tr.target_spec No_target || optional_target tr
+        || not (List.is_empty (Cr_engine_targeting.primary_candidates t (trigger_item t tr))))) in
+  let place ordered = t.trigger_batches <- Place_triggers ordered :: t.trigger_batches in
+  match group with
+  | [] -> ()
+  | [ _ ] -> place group
+  | first :: _ ->
+    let count = List.length group in
+    choose ~suspend_sbas:true t first.controller
+      "Order your triggers from bottom to top. The last one chosen resolves first."
+      ~min:count ~max:count (List.map group ~f:trigger_description)
+      (fun indices -> place (List.map indices ~f:(List.nth_exn group)))
 ;;
 
 let check_sbas_and_flush t =
-  (* CR 603.3, 704.4. A suspended effect or replacement is still in
-     progress. Its triggers wait until the last nested choice is complete. *)
-  if event_in_progress t then false
-  else (
-    let performed = run_sbas t in
-    let triggered = not (List.is_empty t.pending_triggers) in
-    let old_depth = if triggered then List.length t.stack else 0 in
-    (* Placing a triggered ability with a target on the stack can itself
-       trigger ward. Finish those batches before returning priority. *)
-    while Option.is_none t.outcome && not (event_in_progress t)
-          && not (List.is_empty t.pending_triggers) do
-      flush_triggers_apnap t;
-      ignore (run_sbas t : bool)
-    done;
-    (* CR 117.4. Passes before a departure cannot be passes on a
-       trigger that was just put onto the stack because of it. *)
-    if triggered && List.length t.stack > old_depth then t.consecutive_passes <- 0;
-    performed || triggered || event_in_progress t)
+  let rec drive performed =
+    if Option.is_some t.outcome || event_in_progress t then performed
+    else if Option.is_some t.pending_prompt || not (List.is_empty t.pending_target_choices)
+    then (
+      (* An external departure can invalidate a pending target. Otherwise
+         finish announcing this ability before placing the next one. *)
+      if not (List.is_empty (losing_players t)) then (
+        ignore (run_sbas t : bool);
+        drive true)
+      else performed)
+    else match t.trigger_batches with
+      | Order_triggers group :: rest ->
+        t.trigger_batches <- rest;
+        order_triggers t group;
+        drive true
+      | Place_triggers [] :: rest ->
+        t.trigger_batches <- rest;
+        drive performed
+      | Place_triggers (tr :: remaining) :: rest ->
+        t.trigger_batches <- Place_triggers remaining :: rest;
+        if (player t tr.controller).alive then stack_trigger t tr;
+        drive true
+      | [] ->
+        let changed = run_sbas t in
+        if Option.is_some t.outcome || event_in_progress t || List.is_empty t.pending_triggers
+        then performed || changed || event_in_progress t
+        else (
+          start_trigger_batches t;
+          drive true)
+  in
+  drive false
 ;;
 
 let run_sbas_and_flush t = ignore (check_sbas_and_flush t : bool)

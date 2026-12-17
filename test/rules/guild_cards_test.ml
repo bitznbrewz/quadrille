@@ -101,6 +101,7 @@ let%test_unit "battle cry buffs only other attackers, battalion and both Law Abo
   let before = count_hand t in
   attackers_step t;
   attack t (paladin :: tajic :: allies);
+  order_triggers t Seat_0 4;
   I.resolve_all_stack t;
   assert (power t paladin = 3 && power t tajic = 8 && power t angel = 4);
   List.iter allies ~f:(fun obj -> assert (power t obj = 2));
@@ -163,6 +164,9 @@ let%test_unit "Skullclamp sees the equipped creature dying before detachment and
     let before = count_hand t in
     mana t [] 1;
     play t ~target:(Permanent elf.id) clamp "Equip";
+    if not replaced then (
+      order_triggers t Seat_0 2;
+      I.resolve_all_stack t);
     [%test_eq: Zone.t] (if replaced then Exile else Graveyard) elf.zone;
     assert (Option.is_none clamp.attached_to);
     [%test_eq: int] (if replaced then 0 else 1) (I.experience_counters t Seat_0);
@@ -221,6 +225,7 @@ let%test_unit "Carrion Feeder pays with the chosen nontoken or token and Golgari
   let eat name =
     activate t feeder "Add a +1/+1 counter";
     choose t [ name ];
+    if String.equal name "Feral Prowler" then order_triggers t Seat_0 3;
     I.resolve_all_stack t
   in
   eat "Feral Prowler";
@@ -299,6 +304,8 @@ let%test_unit "Power thresholds see an anthem and the Uprising's intervening con
   [%test_eq: int] (before - 1) (count_hand t);
   let big = hand t ~power:3 "Big" in
   play t big "Big";
+  order_triggers t Seat_0 2;
+  I.resolve_all_stack t;
   [%test_eq: int] (before + 1) (count_hand t)
 ;;
 

@@ -124,8 +124,9 @@ let%test_unit "Pendant finishes both land choices before stacking either land tr
       if Option.is_some (Drop.card_name first) then before_entry ();
       controller ~before_entry;
       owner ~before_entry:(fun () -> assert (only_pendant t));
-      assert (Option.is_none (I.pending_prompt t));
       let count = List.count [ first; second ] ~f:Drop.enters in
+      if count = 2 then Cr_rules_test.order_triggers t Seat_2 2;
+      assert (Option.is_none (I.pending_prompt t));
       assert (List.length (I.stack_entries t) = count);
       I.resolve_all_stack t;
       assert (I.life t Seat_0 = Drop.life first);

@@ -242,7 +242,11 @@ let invariant (t : t) : unit =
         assert (List.mem t.seats t.priority_seat ~equal:Seat.equal);
         (match pending_choice_origin t, prompt with
          | Standalone, _ ->
-           assert (List.is_empty t.pending_triggers);
+           (match t.pending_continuation with
+            | Some (Choose_trigger_target _) -> ()
+            | _ ->
+              assert (List.is_empty t.pending_triggers);
+              assert (List.is_empty t.trigger_batches));
            (* CR 704.4, 704.5d. A token exiled by Path to Exile can still
               be in exile while its controller chooses a land. *)
            List.iter t.seats ~f:(fun s ->
@@ -656,6 +660,7 @@ let create
           ; battlefield = []
           ; stack = []
           ; pending_triggers = []
+          ; trigger_batches = []
           ; active_effects = []
           ; phased_static_grants = Ids.Card_instance_id.Map.empty
           ; effect_provenance = Int.Map.empty

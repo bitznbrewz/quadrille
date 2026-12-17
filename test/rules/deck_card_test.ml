@@ -8,10 +8,11 @@ open Card_choice_test
 open Card_mechanic_test
 
 (* setup enables Cr_engine.set_check_invariants for each scenario. *)
-let ending t active =
+let ending ?(triggers = 1) t active =
   I.set_hold_priority t active true;
   I.set_phase t ~active Postcombat_main;
   advance_to t End_step;
+  if triggers > 1 then order_triggers t Seat_0 triggers;
   I.set_phase t ~active End_step;
   I.resolve_all_stack t
 ;;
@@ -53,6 +54,8 @@ let%test_unit "Blazing Volley and Ghyrson spare our own creatures and all player
   in
   let ally = put t (mk_card ~power:1 ~toughness:1 "Ally") in
   cast t "Blazing Volley";
+  order_triggers t Seat_0 2;
+  I.resolve_all_stack t;
   assert (Zone.equal enemy.zone Graveyard && Zone.equal second.zone Graveyard);
   assert (Zone.equal ghyrson.zone Battlefield && Zone.equal ally.zone Battlefield);
   assert (I.life t Seat_1 = 40 && I.life t Seat_2 = 40)
@@ -87,7 +90,7 @@ let%test_unit "Exsanguinate counts actual lost life, Gaffer on every end step, P
     choose t [ "X = 2" ];
     I.resolve_all_stack t;
     assert (I.life t Seat_0 = 46 && I.life t Seat_1 = 38 && I.life t Seat_3 = 38);
-    ending t active;
+    ending ~triggers:(if Seat.equal active Seat_0 then 2 else 1) t active;
     assert (Zone.equal next.zone Hand);
     assert (I.life t Seat_2 = if Seat.equal active Seat_0 then 35 else 38))
 ;;

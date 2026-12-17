@@ -285,6 +285,8 @@ let%test_unit "Meren sees simultaneous friendly deaths including tokens regardle
     ignore (opponent t Seat_1 (mk_card ~power:2 ~toughness:2 "Opponent") : Cr_object.t);
     if not first then add_meren ();
     cast t "Supreme Verdict";
+    order_triggers t Seat_0 3;
+    I.resolve_all_stack t;
     assert (List.is_empty (I.battlefield t));
     [%test_eq: int] 3 (I.experience_counters t Seat_0);
     [%test_eq: int] 0 (I.experience_counters t Seat_1);
@@ -438,6 +440,7 @@ let%test_unit "Meren sees all creatures sacrificed with her for Bolas's Citadel"
   ignore (put t meren : Cr_object.t);
   activate t citadel "Sacrifice 10";
   choose t (meren.name :: names);
+  order_triggers t Seat_0 9;
   I.resolve_all_stack t;
   [%test_eq: int] 9 (I.experience_counters t Seat_0);
   [%test_eq: int] 30 (I.life t Seat_2);

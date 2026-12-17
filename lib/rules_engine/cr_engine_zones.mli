@@ -19,6 +19,7 @@ val queue_trigger
   -> ?trigger_amount:int
   -> ?affected_seat:Seat.t option
   -> ?optional_payment:Cr_card_dsl.Trigger_payment.t option
+  -> ?triggered_by_trigger:bool
   -> Cr_card_dsl.Effect.t
   -> unit
 

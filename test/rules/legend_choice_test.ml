@@ -124,6 +124,7 @@ let%test_unit "CR 704.5j, 702.12: indestructible and a simultaneous dying witnes
     [ Battlefield; Graveyard; Graveyard ]
     [ a.zone; b.zone; witness.zone ];
   (* Sharpshooter sees both itself and the other creature die. *)
+  Cr_rules_test.order_triggers t Seat_1 2;
   [%test_eq: int]
     2
     (List.count (I.stack_entries t) ~f:(fun e ->

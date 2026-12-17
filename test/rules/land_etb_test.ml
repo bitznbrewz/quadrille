@@ -164,6 +164,7 @@ let%test_unit "Payment precedes the entry event and triggers see the final tappe
     let field = land_in_hand t name in
     play_land t field;
     choose t [ (if pay then "Pay 2 life" else "Enter tapped") ];
+    if pay then order_triggers t Seat_0 2;
     [%test_eq: string list]
       (I.stack_labels t |> List.sort ~compare:String.compare)
       (if pay
@@ -186,6 +187,7 @@ let%test_unit "Life and land triggers share one APNAP batch, with the actual pay
   let hand_size = List.length (I.hand t Seat_0) in
   play_land t field;
   choose t [ "Pay 2 life" ];
+  order_triggers t Seat_0 2;
   [%test_eq: Seat.t list]
     (List.map (I.stack_entries t) ~f:(fun e -> e.controller))
     [ Seat_2; Seat_1; Seat_0; Seat_0 ];
@@ -519,15 +521,18 @@ let%test_unit "Multiple tapped lands never spend the same life twice or lose a n
             choose t [ (if pay then sprintf "Pay %d life" cost else "Enter tapped") ];
             if pay then life - cost else life))
       in
-      assert (Option.is_none (I.pending_prompt t));
       [%test_eq: int] (I.life t Seat_0) remaining;
       [%test_eq: bool] (I.is_alive t Seat_0) (remaining > 0);
-      let labels = I.stack_labels t in
       let bolts =
         List.count drops ~f:(function
           | Drop.Bolt _ -> true
           | Shock _ -> false)
       in
+      let lands = List.length drops in
+      if remaining > 0 && bolts * lands > 1 then order_triggers t Seat_0 (bolts * lands);
+      if lands > 1 then order_triggers t Seat_1 lands;
+      assert (Option.is_none (I.pending_prompt t));
+      let labels = I.stack_labels t in
       let count label = List.count labels ~f:(String.equal label) in
       [%test_eq: int] (count "Premature payment") 0;
       [%test_eq: int] (count "Polluted Bonds drain 2") (List.length drops);
@@ -652,6 +657,7 @@ let%test_unit "Losing to a shock releases Grasp of Fate and waits for the return
   assert (Zone.equal vents.zone Exile && List.is_empty (I.stack_entries t));
   Cr_engine.apply_action t Seat_1 (Choose_option_indices [ 1 ]) |> Result.ok_or_failwith;
   assert (Zone.equal vents.zone Battlefield && (not vents.tapped) && I.life t Seat_1 = 38);
+  order_triggers t Seat_2 2;
   [%test_eq: string list]
     (I.stack_labels t)
     [ "Exquisite Blood gain"; "Exquisite Blood gain" ];

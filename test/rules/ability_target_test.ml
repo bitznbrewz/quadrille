@@ -1351,6 +1351,7 @@ let%test_unit "Lunar Convocation's two intervening conditions must be met as the
         2
     in
     advance_to t End_step;
+    if expected > 1 then Cr_rules_test.order_triggers t Seat_0 expected;
     [%test_eq: int] (List.length (I.stack_entries t)) expected;
     I.set_phase t ~active:Seat_0 End_step;
     cast "Lose";
