@@ -322,3 +322,24 @@ let%test_unit "CR 509.1g and 510.4. A surviving first-strike blocker still creat
     [%test_eq: int] 37 (I.life t Seat_1);
     [%test_eq: int] 0 guard.damage_marked)
 ;;
+
+let%test_unit "CR 704.5h. Losing indestructible cannot revive a past deathtouch hit" =
+  List.iter [ false; true ] ~f:(fun lethal ->
+    let t = engine () in
+    let a = put t Seat_0 ~keywords:[ First_strike; Deathtouch ] 1 6 "Viper" in
+    let b =
+      put t Seat_1 ~keywords:[ Indestructible ] 2 (if lethal then 1 else 4) "Guard"
+    in
+    let dress = I.put_in_hand t ~owner:Seat_1 (from_catalog "Dress Down") in
+    declare t [ a, [ b ] ];
+    at_priority t Combat_damage;
+    [%test_eq: Zone.t] Battlefield b.zone;
+    [%test_eq: int] 1 b.damage_marked;
+    I.add_mana t Seat_1 (Color U) 2;
+    pass t Seat_0;
+    cast t Seat_1 dress;
+    settle t;
+    [%test_eq: Zone.t] (if lethal then Graveyard else Battlefield) b.zone;
+    at_priority t End_combat;
+    [%test_eq: int] (if lethal then 0 else 2) a.damage_marked)
+;;

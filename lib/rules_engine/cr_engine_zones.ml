@@ -2187,6 +2187,9 @@ let apply_permanent_sbas t eval losses returns losers =
   let counters = ref [] in
   List.iter t.battlefield ~f:(fun id ->
     let obj = obj_exn t id in
+    (* CR 704.5h looks back only to the previous check. An indestructible
+       survivor keeps the damage, but not a deferred destruction event. *)
+    obj.deathtouch_damage_marked <- false;
     match Map.find eval id with
     | Some ev when not obj.phased_out ->
       let both = Int.min (Cr_object.counter_count obj Plus_one)
