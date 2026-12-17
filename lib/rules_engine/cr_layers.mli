@@ -96,6 +96,7 @@ module Eval_context : sig
     { active_seat : Seat.t
     ; life_of : Seat.t -> int
     ; hand_size_of : Seat.t -> int
+    ; extra_defs : Cr_card_dsl.Card_def.t String.Map.t
     }
 end
 
@@ -116,7 +117,8 @@ val matches_filter
 (** Record which static grants apply at the moment of phasing. A later
     static effect cannot acquire an absent object (CR 702.26b,d). *)
 val static_control_grants
-  :  Cr_object.t
+  :  ?extra_defs:Cr_card_dsl.Card_def.t String.Map.t
+  -> Cr_object.t
   -> active_effects:Continuous_effect.t list
   -> find_source:(Ids.Card_instance_id.t -> Cr_object.t option)
   -> Int.Set.t

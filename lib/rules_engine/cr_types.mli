@@ -237,6 +237,8 @@ module Evaluated_characteristics : sig
     ; owner : Seat.t
     ; types : Card.Card_type.t list
     ; subtypes : Subtype.t list
+    ; is_planeswalker : bool [@default false] [@sexp_drop_default.equal]
+        (** Card_type lacks a planeswalker constructor. This is its layer-4 result. *)
     ; all_creature_types : bool [@default false] [@sexp_drop_default.equal]
         (** Result of changeling in layer 4, independent of later ability loss. *)
     ; colors : Card.Color.t list
@@ -262,6 +264,7 @@ module Evaluated_characteristics : sig
   val is_artifact : t -> bool
   val is_enchantment : t -> bool
   val is_historic : t -> bool
+  val is_creature_or_planeswalker : t -> bool
   val has_keyword : t -> Cr_keyword.t -> bool
   val has_creature_type : t -> string -> bool
   val has_basic_land_type : t -> Basic_land_type.t -> bool

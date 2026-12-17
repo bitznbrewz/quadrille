@@ -12,6 +12,7 @@ let eval_context t : Cr_layers.Eval_context.t =
   { active_seat = t.active_seat
   ; life_of = (fun s -> (player t s).life)
   ; hand_size_of = (fun s -> List.length (player t s).hand)
+  ; extra_defs = t.extra_defs
   }
 ;;
 
@@ -33,13 +34,12 @@ let can_equip t eval (equipment : Cr_object.t) wearer =
 ;;
 
 let static_effects_for_object
-  ~(extra_defs : Dsl.Card_def.t String.Map.t)
   ~(ctx : Cr_layers.Eval_context.t)
   ~(obj : Cr_object.t)
   ~(eval_so_far : Evaluated_characteristics.t Ids.Card_instance_id.Map.t)
   : Cr_layers.Continuous_effect.t list
   =
-  let def = Dsl.lookup ~extra_defs (Cr_object.current_face obj) in
+  let def = Dsl.lookup ~extra_defs:ctx.extra_defs (Cr_object.current_face obj) in
   let ctrl =
     match Map.find eval_so_far obj.id with
     | Some e -> e.controller
@@ -255,7 +255,7 @@ let evaluate_objects t objects =
     ~ctx:(eval_context t)
     ~objects
     ~active_effects
-    ~static_effects_for:(static_effects_for_object ~extra_defs:t.extra_defs)
+    ~static_effects_for:static_effects_for_object
 ;;
 
 let evaluate_battlefield t =
@@ -844,44 +844,8 @@ let untapped_mana_sources
 ;;
 
 (* ========================================================================= *)
-(* Permanent Type Guards (Planeswalker Synthetic Types) & Target Enumeration *)
+(* Target Enumeration *)
 (* ========================================================================= *)
-
-let is_planeswalker_obj t (obj : Cr_object.t) =
-  (lookup_def t (Cr_object.current_face obj)).is_planeswalker
-;;
-
-let has_added_card_type t (obj : Cr_object.t) (ct : Card.Card_type.t) =
-  List.exists t.active_effects ~f:(fun eff ->
-    is_effect_currently_active t eff
-    &&
-    match eff.filter, eff.modification with
-    | Specific id, Add_type added
-      when Ids.Card_instance_id.equal id obj.id && Card.Card_type.equal added ct -> true
-    | _ -> false)
-;;
-
-let is_artifact_permanent t (obj : Cr_object.t) (ev : Evaluated_characteristics.t) =
-  Evaluated_characteristics.is_artifact ev
-  && ((not (is_planeswalker_obj t obj)) || has_added_card_type t obj Artifact)
-;;
-
-let is_enchantment_permanent t (obj : Cr_object.t) (ev : Evaluated_characteristics.t) =
-  Evaluated_characteristics.is_enchantment ev
-  && ((not (is_planeswalker_obj t obj)) || has_added_card_type t obj Enchantment)
-;;
-
-let permanent_has_card_type
-  t
-  (obj : Cr_object.t)
-  (ev : Evaluated_characteristics.t)
-  (ct : Card.Card_type.t)
-  =
-  match ct with
-  | Artifact -> is_artifact_permanent t obj ev
-  | Enchantment -> is_enchantment_permanent t obj ev
-  | _ -> List.mem ev.types ct ~equal:Card.Card_type.equal
-;;
 
 let can_target_permanent ~caster ~is_instant ~(ev : Evaluated_characteristics.t) =
   let is_opp = not (Seat.equal ev.controller caster) in
@@ -961,14 +925,14 @@ let enumerate_targets_for_spec
   | Any_target ->
     (* Offer ALL legal targets: opposing creatures/PWs, opposing players, own creatures/PWs, self *)
     let opp_creatures =
-      bf_targets (fun obj ev ->
+      bf_targets (fun _ ev ->
         (not (Seat.equal ev.controller caster))
-        && (Evaluated_characteristics.is_creature ev || is_planeswalker_obj t obj))
+        && Evaluated_characteristics.is_creature_or_planeswalker ev)
     in
     let own_creatures =
-      bf_targets (fun obj ev ->
+      bf_targets (fun _ ev ->
         Seat.equal ev.controller caster
-        && (Evaluated_characteristics.is_creature ev || is_planeswalker_obj t obj))
+        && Evaluated_characteristics.is_creature_or_planeswalker ev)
     in
     let self_player =
       if (player t caster).alive && not (player t caster).teferis_protection_active
@@ -979,7 +943,7 @@ let enumerate_targets_for_spec
   | Any_target_dealt_damage_this_turn ->
     let dmg_permanents =
       bf_targets (fun obj ev ->
-        (Evaluated_characteristics.is_creature ev || is_planeswalker_obj t obj)
+        Evaluated_characteristics.is_creature_or_planeswalker ev
         && obj.dealt_damage_this_turn)
     in
     let dmg_players =
@@ -996,8 +960,8 @@ let enumerate_targets_for_spec
     bf_targets (fun _ ev ->
       Seat.equal ev.controller caster && Evaluated_characteristics.is_creature ev)
   | Target_nonartifact_creature ->
-    bf_targets (fun obj ev ->
-      Evaluated_characteristics.is_creature ev && not (is_artifact_permanent t obj ev))
+    bf_targets (fun _ ev ->
+      Evaluated_characteristics.is_creature ev && not (Evaluated_characteristics.is_artifact ev))
   | Target_nonblack_creature ->
     bf_targets (fun _ ev ->
       Evaluated_characteristics.is_creature ev
@@ -1008,29 +972,29 @@ let enumerate_targets_for_spec
       && Evaluated_characteristics.has_keyword ev Defender)
   | Target_tapped_creature ->
     bf_targets (fun obj ev -> Evaluated_characteristics.is_creature ev && obj.tapped)
-  | Target_artifact -> bf_targets (fun obj ev -> is_artifact_permanent t obj ev)
-  | Target_enchantment -> bf_targets (fun obj ev -> is_enchantment_permanent t obj ev)
+  | Target_artifact -> bf_targets (fun _ ev -> Evaluated_characteristics.is_artifact ev)
+  | Target_enchantment -> bf_targets (fun _ ev -> Evaluated_characteristics.is_enchantment ev)
   | Target_land -> bf_targets (fun _ ev -> Evaluated_characteristics.is_land ev)
-  | Target_planeswalker -> bf_targets (fun obj _ -> is_planeswalker_obj t obj)
+  | Target_planeswalker -> bf_targets (fun _ ev -> ev.is_planeswalker)
   | Target_artifact_creature_enchantment_or_planeswalker ->
-    bf_targets (fun obj ev ->
-      is_artifact_permanent t obj ev
+    bf_targets (fun _ ev ->
+      Evaluated_characteristics.is_artifact ev
       || Evaluated_characteristics.is_creature ev
-      || is_enchantment_permanent t obj ev
-      || is_planeswalker_obj t obj)
+      || Evaluated_characteristics.is_enchantment ev
+      || ev.is_planeswalker)
   | Target_artifact_or_creature ->
-    bf_targets (fun obj ev ->
-      is_artifact_permanent t obj ev || Evaluated_characteristics.is_creature ev)
+    bf_targets (fun _ ev ->
+      Evaluated_characteristics.is_artifact ev || Evaluated_characteristics.is_creature ev)
   | Target_artifact_or_enchantment ->
-    bf_targets (fun obj ev ->
-      is_artifact_permanent t obj ev || is_enchantment_permanent t obj ev)
+    bf_targets (fun _ ev ->
+      Evaluated_characteristics.is_artifact ev || Evaluated_characteristics.is_enchantment ev)
   | Target_opponent_artifact_or_enchantment ->
-    bf_targets (fun obj ev ->
+    bf_targets (fun _ ev ->
       (not (Seat.equal ev.controller caster))
-      && (is_artifact_permanent t obj ev || is_enchantment_permanent t obj ev))
+      && (Evaluated_characteristics.is_artifact ev || Evaluated_characteristics.is_enchantment ev))
   | Target_creature_or_enchantment ->
-    bf_targets (fun obj ev ->
-      Evaluated_characteristics.is_creature ev || is_enchantment_permanent t obj ev)
+    bf_targets (fun _ ev ->
+      Evaluated_characteristics.is_creature ev || Evaluated_characteristics.is_enchantment ev)
   | Target_permanent -> bf_targets (fun _ _ -> true)
   | Target_nonland_permanent ->
     bf_targets (fun _ ev -> not (Evaluated_characteristics.is_land ev))
@@ -1044,9 +1008,9 @@ let enumerate_targets_for_spec
       Seat.equal ev.controller caster && not (Evaluated_characteristics.is_land ev))
   | Target_other_own_permanent -> bf_targets (fun _ ev -> Seat.equal ev.controller caster)
   | Target_own_artifact_creature_or_land ->
-    bf_targets (fun obj ev ->
+    bf_targets (fun _ ev ->
       Seat.equal ev.controller caster
-      && (is_artifact_permanent t obj ev
+      && (Evaluated_characteristics.is_artifact ev
           || Evaluated_characteristics.is_creature ev
           || Evaluated_characteristics.is_land ev))
   | Target_monocolored_permanent -> bf_targets (fun _ ev -> List.length ev.colors = 1)
@@ -1055,13 +1019,12 @@ let enumerate_targets_for_spec
     bf_targets (fun _ ev ->
       Seat.equal ev.owner caster && not (Seat.equal ev.controller caster))
   | Target_creature_or_planeswalker ->
-    bf_targets (fun obj ev ->
-      Evaluated_characteristics.is_creature ev || is_planeswalker_obj t obj)
+    bf_targets (fun _ ev -> Evaluated_characteristics.is_creature_or_planeswalker ev)
   | Target_creature_land_or_planeswalker ->
-    bf_targets (fun obj ev ->
+    bf_targets (fun _ ev ->
       Evaluated_characteristics.is_creature ev
       || Evaluated_characteristics.is_land ev
-      || is_planeswalker_obj t obj)
+      || ev.is_planeswalker)
   | Target_single_target_spell_or_ability ->
     List.filter_map t.stack ~f:(fun item ->
       (* CR 115.9a counts announced targets, including any now illegal. *)

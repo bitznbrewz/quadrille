@@ -391,7 +391,7 @@ let defending_planeswalkers t ~eval defender =
     let obj = obj_exn t id in
     not obj.phased_out
     && Option.exists (Map.find eval id) ~f:(fun (ev : Evaluated_characteristics.t) ->
-         Seat.equal ev.controller defender && (lookup_def t (Cr_object.current_face obj)).is_planeswalker))
+         Seat.equal ev.controller defender && ev.is_planeswalker))
 ;;
 
 (* CR 508.1d, 701.38. Never force a player to pay to attack. A planeswalker

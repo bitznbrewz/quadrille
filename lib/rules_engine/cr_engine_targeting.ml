@@ -441,7 +441,7 @@ let activation_targets t ~caster ~source_id ~(eff : Dsl.Effect.t) (spec : Target
     List.filter candidates ~f:(function
       | Some (Permanent id) ->
         let ev = Map.find_exn eval id in
-        is_artifact_permanent t (obj_exn t id) ev || Evaluated_characteristics.is_land ev
+        Evaluated_characteristics.is_artifact ev || Evaluated_characteristics.is_land ev
         || Evaluated_characteristics.is_creature ev
       | _ -> false)
   | _ -> candidates
@@ -495,7 +495,7 @@ let primary_candidates t (item : stack_item) =
              not (List.mem (lookup_def t obj.oracle).subtypes (Creature_type "God") ~equal:Subtype.equal)
            | _, "Imotekh Grand Strategist" ->
              not (Ids.Card_instance_id.equal id tr.source.source_id && same_source_object t tr.source)
-             && is_artifact_permanent t obj (ev ())
+             && Evaluated_characteristics.is_artifact (ev ())
            | Grasp_of_fate_etb, _ ->
              (match item.target with
               | Some (Permanent first) ->

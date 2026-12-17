@@ -107,6 +107,7 @@ module Eval_context = struct
     { active_seat : Seat.t
     ; life_of : Seat.t -> int
     ; hand_size_of : Seat.t -> int
+    ; extra_defs : Cr_card_dsl.Card_def.t String.Map.t
     }
 end
 
@@ -138,8 +139,9 @@ let subtype_matches (a : Subtype.t) (b : Subtype.t) =
   | _ -> Subtype.equal a b
 ;;
 
-let base_characteristics (obj : Cr_object.t) : Evaluated_characteristics.t =
+let base_characteristics ?extra_defs (obj : Cr_object.t) : Evaluated_characteristics.t =
   let oracle = Option.value obj.copy_of ~default:obj.oracle in
+  let is_planeswalker = (Cr_card_dsl.lookup ?extra_defs oracle).is_planeswalker in
   let colors =
     if obj.is_token && Option.is_none obj.copy_of
     then List.dedup_and_sort oracle.color_identity ~compare:Card.Color.compare
@@ -160,7 +162,8 @@ let base_characteristics (obj : Cr_object.t) : Evaluated_characteristics.t =
   { name = oracle.name
   ; controller = Cr_object.base_controller obj
   ; owner = obj.owner
-  ; types = (if (Cr_card_dsl.lookup oracle).is_planeswalker then [] else oracle.types)
+  ; is_planeswalker
+  ; types = (if is_planeswalker then [] else oracle.types)
   ; subtypes = obj.subtypes
   (* CR 702.73a, 613.3: changeling applies before other layer-4 effects.
      A later type-setting effect can supersede it, but layer 6 cannot undo it. *)
@@ -245,11 +248,12 @@ let matches_filter
   | All_permanents_controlled_by seat -> Seat.equal target_eval.controller seat
 ;;
 
-let apply_modification (c : Evaluated_characteristics.t) (m : Modification.t)
+let apply_modification ~extra_defs (c : Evaluated_characteristics.t) (m : Modification.t)
   : Evaluated_characteristics.t
   =
   match m with
   | Copy_oracle oracle ->
+    let is_planeswalker = (Cr_card_dsl.lookup ~extra_defs oracle).is_planeswalker in
     let colors =
       List.dedup_and_sort oracle.mana_cost.colored ~compare:Card.Color.compare
     in
@@ -260,7 +264,8 @@ let apply_modification (c : Evaluated_characteristics.t) (m : Modification.t)
     { c with
       name = oracle.name
     ; all_creature_types = false
-    ; types = (if (Cr_card_dsl.lookup oracle).is_planeswalker then [] else oracle.types)
+    ; is_planeswalker
+    ; types = (if is_planeswalker then [] else oracle.types)
     ; colors
     ; keywords
     ; base_power = oracle.power
@@ -277,7 +282,8 @@ let apply_modification (c : Evaluated_characteristics.t) (m : Modification.t)
     then c
     else { c with types = ct :: c.types }
   | Set_types_and_subtypes { types; subtypes } ->
-    { c with types; subtypes; all_creature_types = false }
+    (* CR 205.1a–b. Setting types replaces the whole type line. Add_type retains it. *)
+    { c with types; subtypes; is_planeswalker = false; all_creature_types = false }
   | Become_basic_land blt ->
     (* CR 305.7: Setting a land's subtype to a basic land type replaces its land
        subtypes and removes abilities generated from its rules text! *)
@@ -385,9 +391,9 @@ let compare_by_timestamp (a : Continuous_effect.t) (b : Continuous_effect.t) =
 
 (* Capture static membership while the object still exists. A later
    grant may mask an earlier one, so keep the entire layer-2 history. *)
-let static_control_grants obj ~(active_effects : Continuous_effect.t list) ~find_source =
+let static_control_grants ?extra_defs obj ~(active_effects : Continuous_effect.t list) ~find_source =
   List.sort active_effects ~compare:compare_by_timestamp
-  |> List.fold ~init:(base_characteristics obj, Int.Set.empty)
+  |> List.fold ~init:(base_characteristics ?extra_defs obj, Int.Set.empty)
        ~f:(fun (target_eval, grants) eff ->
          match eff.modification with
          | Set_controller controller
@@ -452,6 +458,7 @@ let evaluate_battlefield
   ~(active_effects : Continuous_effect.t list)
   ~static_effects_for
   =
+  let apply_modification = apply_modification ~extra_defs:ctx.extra_defs in
   let bf_objects =
     List.filter objects ~f:(fun o ->
       Zone.equal o.zone Battlefield && not o.phased_out)
@@ -460,7 +467,7 @@ let evaluate_battlefield
     List.map bf_objects ~f:(fun o -> o.id, o) |> Ids.Card_instance_id.Map.of_alist_exn
   in
   let init_eval =
-    List.map bf_objects ~f:(fun o -> o.id, base_characteristics o)
+    List.map bf_objects ~f:(fun o -> o.id, base_characteristics ~extra_defs:ctx.extra_defs o)
     |> Ids.Card_instance_id.Map.of_alist_exn
   in
   let apply_layer (eval_map : Evaluated_characteristics.t Ids.Card_instance_id.Map.t) (layer : Layer.t) =

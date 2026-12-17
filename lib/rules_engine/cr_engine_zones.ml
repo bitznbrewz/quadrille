@@ -787,7 +787,7 @@ let leaving_battlefield t ~before (obj : Cr_object.t) =
 
 (* CR 303.4f. Enchant restrictions apply on entry and while attached.
    Choosing what a returning Aura enchants does not target it. *)
-let can_enchant t ~controller (spec : Target_spec.t) id ev =
+let can_enchant ~controller (spec : Target_spec.t) ev =
   match spec with
   | Target_creature -> Evaluated_characteristics.is_creature ev
   | Target_own_creature ->
@@ -795,7 +795,7 @@ let can_enchant t ~controller (spec : Target_spec.t) id ev =
   | Target_creature_land_or_planeswalker ->
     Evaluated_characteristics.is_creature ev
     || Evaluated_characteristics.is_land ev
-    || is_planeswalker_obj t (obj_exn t id)
+    || ev.is_planeswalker
   | _ -> false
 ;;
 
@@ -822,8 +822,7 @@ let return_exiled_cards t cards =
     | [] -> enter attachments
     | ((card : Cr_object.t), spec) :: rest ->
       let candidates =
-        Map.filteri (evaluate_battlefield t) ~f:(fun ~key:id ~data:ev ->
-          can_enchant t ~controller:card.owner spec id ev)
+        Map.filter (evaluate_battlefield t) ~f:(can_enchant ~controller:card.owner spec)
         |> Map.keys
       in
       (match candidates with
@@ -1225,7 +1224,7 @@ let phase_out t ~controller ids =
   let rec phase id =
     let obj = obj_exn t id in
     if has_static then (
-      let static = Cr_layers.static_control_grants obj ~active_effects:grants
+      let static = Cr_layers.static_control_grants ~extra_defs:t.extra_defs obj ~active_effects:grants
           ~find_source:(fun id -> if Map.mem before id then find_obj t id else None)
       in
       if not (Set.is_empty static) then
@@ -1515,11 +1514,14 @@ let deal_damage
   =
   (* CR 120.1a. An untargeted instruction such as Ghyrson can still
      refer to a permanent after it ceases to be a creature. *)
+  let recipient =
+    match target with
+    | Permanent id -> Map.find (evaluate_battlefield t) id
+    | Player _ | Stack_item _ -> None
+  in
   let can_receive_damage = match target with
     | Player seat -> (player t seat).alive
-    | Permanent id ->
-      Option.exists (Map.find (evaluate_battlefield t) id) ~f:(fun ev ->
-        Evaluated_characteristics.is_creature ev || is_planeswalker_obj t (obj_exn t id))
+    | Permanent _ -> Option.exists recipient ~f:Evaluated_characteristics.is_creature_or_planeswalker
     | Stack_item _ -> false
   in
   if amount <= 0 || not can_receive_damage
@@ -1628,11 +1630,13 @@ let deal_damage
            final_amt)
          else 0
        | Permanent tid ->
-         (match find_obj t tid with
-          | Some victim when Zone.equal victim.zone Battlefield ->
-            if (lookup_def t (Cr_object.current_face victim)).is_planeswalker
-            then ignore (Cr_object.remove_counters victim Loyalty final_amt : int)
-            else victim.damage_marked <- victim.damage_marked + final_amt;
+         (match find_obj t tid, recipient with
+          | Some victim, Some ev when Zone.equal victim.zone Battlefield ->
+            (* CR 120.3c,e. Both results apply to a planeswalker creature. *)
+            if ev.is_planeswalker then
+              ignore (Cr_object.remove_counters victim Loyalty final_amt : int);
+            if Evaluated_characteristics.is_creature ev then
+              victim.damage_marked <- victim.damage_marked + final_amt;
             victim.dealt_damage_this_turn <- true;
             if deathtouch then victim.deathtouch_damage_marked <- true;
             if not is_combat
@@ -1649,17 +1653,12 @@ let deal_damage
               gain_life t source_controller final_amt ~reason:(source_name ^ " lifelink");
             (* Repercussion: whenever a creature is dealt damage, deal that much to its
                controller *)
-            let victim_ctrl =
-              match Map.find (evaluate_battlefield t) tid with
-              | Some ev -> ev.controller
-              | None -> victim.controller
-            in
-            if Option.exists (Map.find (evaluate_battlefield t) tid) ~f:Evaluated_characteristics.is_creature then
+            if Evaluated_characteristics.is_creature ev then
               fire_triggers_for_event
               t
               ~event:On_creature_dealt_damage
               ~trigger_amount:final_amt
-              ~affected_seat:(Some victim_ctrl)
+              ~affected_seat:(Some ev.controller)
               ();
             fire_one_damage ();
             final_amt
@@ -2209,8 +2208,7 @@ let apply_permanent_sbas t eval losses returns losers =
       let both = Int.min (Cr_object.counter_count obj Plus_one)
           (Cr_object.counter_count obj Minus_one) in
       if both > 0 then counters := (obj, both) :: !counters;
-      if (lookup_def t (Cr_object.current_face obj)).is_planeswalker
-         && Cr_object.counter_count obj Loyalty <= 0
+      if ev.is_planeswalker && Cr_object.counter_count obj Loyalty <= 0
       then leaving := obj :: !leaving;
       (* A Saga remains until its last chapter ability leaves the stack. *)
       if Option.exists obj.copy_of ~f:(fun c -> String.equal c.name "The Great Work")
@@ -2230,7 +2228,7 @@ let apply_permanent_sbas t eval losses returns losers =
         let valid = Option.exists obj.attached_to ~f:(fun tid ->
           Option.exists (Map.find eval tid) ~f:(fun target ->
             Option.value_map (lookup_def t obj.oracle).aura_target ~default:true
-              ~f:(fun spec -> can_enchant t ~controller:ev.controller spec tid target))) in
+              ~f:(fun spec -> can_enchant ~controller:ev.controller spec target))) in
         if not valid then leaving := obj :: !leaving)
       else Option.iter obj.attached_to ~f:(fun tid ->
         if not (List.mem ev.subtypes Subtype.Equipment ~equal:Subtype.equal && can_equip t eval obj tid)
@@ -2262,6 +2260,14 @@ let apply_permanent_sbas t eval losses returns losers =
 
 let permanent_sbas t losses =
   let eval = evaluate_battlefield t in
+  (* CR 506.4c–d. Losing the planeswalker type stops it being attacked.
+     Regaining the type cannot restore that attack. *)
+  if not (Map.is_empty t.combat.walker_targets) then
+    t.combat.walker_targets <-
+      Map.map t.combat.walker_targets ~f:(function
+        | Attacked id when not (Option.exists (Map.find eval id) ~f:(fun ev -> ev.is_planeswalker)) ->
+          Removed_from_combat
+        | target -> target);
   match sba_choices t eval with
   | [] -> apply_permanent_sbas t eval losses [] []
   | choices ->

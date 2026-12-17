@@ -477,6 +477,7 @@ module Evaluated_characteristics = struct
     ; owner : Seat.t
     ; types : Card.Card_type.t list
     ; subtypes : Subtype.t list
+    ; is_planeswalker : bool [@default false] [@sexp_drop_default.equal]
     ; all_creature_types : bool [@default false] [@sexp_drop_default.equal]
     ; colors : Card.Color.t list
     ; keywords : Cr_keyword.t list
@@ -500,6 +501,7 @@ module Evaluated_characteristics = struct
   let is_artifact t = List.mem t.types Artifact ~equal:Card.Card_type.equal
   let is_enchantment t = List.mem t.types Enchantment ~equal:Card.Card_type.equal
   let is_historic t = is_artifact t || t.is_legendary
+  let is_creature_or_planeswalker t = is_creature t || t.is_planeswalker
 
   let has_keyword t kw = List.mem t.keywords kw ~equal:Cr_keyword.equal
 

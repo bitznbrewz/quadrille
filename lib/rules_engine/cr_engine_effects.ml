@@ -420,7 +420,7 @@ let rec resolve_effect
       match Map.find eval id with
       | Some ev
         when (not (Seat.equal ev.controller controller))
-             && (Evaluated_characteristics.is_creature ev || (Dsl.lookup (Cr_object.current_face (obj_exn t id))).is_planeswalker) ->
+             && Evaluated_characteristics.is_creature_or_planeswalker ev ->
         ignore
           (deal_damage
              t
@@ -1802,7 +1802,7 @@ let rec resolve_effect
             | Each_opp_sacrifices_creature { nontoken_only; token_only } ->
               Evaluated_characteristics.is_creature ev && (not nontoken_only || not o.is_token)
               && (not token_only || o.is_token)
-            | _ -> (Dsl.lookup (Cr_object.current_face o)).is_planeswalker))
+            | _ -> ev.is_planeswalker))
         in
         choose_cards t seat "Choose a permanent to sacrifice" ~min:1 ~max:1 options
           (fun ids -> collect (ids @ victims) rest)
@@ -1887,13 +1887,8 @@ let rec resolve_effect
     else "Bankbuster drew a card"
   | Tezzeret_plus_two ->
     let x =
-      Map.fold eval ~init:0 ~f:(fun ~key:id ~data:ev acc ->
-        let is_pw = (lookup_def t (Cr_object.current_face (obj_exn t id))).is_planeswalker in
-        if (not is_pw)
-           && Seat.equal ev.controller controller
-           && Evaluated_characteristics.is_artifact ev
-        then acc + 1
-        else acc)
+      Map.count eval ~f:(fun ev ->
+        Seat.equal ev.controller controller && Evaluated_characteristics.is_artifact ev)
     in
     List.iter (opponents_in_game t controller) ~f:(fun opp ->
       ignore
@@ -2115,7 +2110,7 @@ let rec resolve_effect
         match find_obj t id, Map.find eval id with
         | Some obj, Some ev
           when (not obj.phased_out)
-               && List.exists types ~f:(fun ct -> permanent_has_card_type t obj ev ct)
+               && List.exists types ~f:(List.mem ev.types ~equal:Card.Card_type.equal)
                && ((not opp_only) || not (Seat.equal ev.controller controller))
                && ((not exclude_self) || not (Ids.Card_instance_id.equal obj.id source_id))
                && Option.value_map max_mv ~default:true ~f:(fun cap -> ev.mana_value <= cap)

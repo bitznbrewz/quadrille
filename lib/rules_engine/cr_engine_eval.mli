@@ -52,17 +52,6 @@ val can_equip
   -> Ids.Card_instance_id.t
   -> bool
 
-val is_planeswalker_obj : t -> Cr_object.t -> bool
-val is_artifact_permanent : t -> Cr_object.t -> Evaluated_characteristics.t -> bool
-val is_enchantment_permanent : t -> Cr_object.t -> Evaluated_characteristics.t -> bool
-
-val permanent_has_card_type
-  :  t
-  -> Cr_object.t
-  -> Evaluated_characteristics.t
-  -> Card.Card_type.t
-  -> bool
-
 val can_target_permanent
   :  caster:Seat.t
   -> is_instant:bool
