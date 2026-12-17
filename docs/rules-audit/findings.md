@@ -1,4 +1,4 @@
-# First cases for the Commander rules audit
+# Commander rules audit findings
 
 These ten cases were reproduced locally on December 17 and again after integrating `main` at `d4838e4`. The table tracks progress on [the audit](README.md). The observations came from running the engine. The expected outcomes use the [November 6, 2026 Comprehensive Rules](https://media.wizards.com/2026/downloads/MagicCompRules%2020261106.txt) (CR) and the [December 16 Oracle snapshot](../catalog-audit/full-audit.md). Record any different source edition.
 
@@ -86,6 +86,47 @@ The three consumer suites and quick gate passed at `1c015f1`. The baseline journ
 | `1c015f1` plus 8 cleanup decisions | 230 | 3,048 | `09265c96b9337c6f7694e5775b779705` |
 
 The offline evaluation stayed at 20/20 legal, 11/20 optimal and four pact violations. Next assignments cover the 506 names at fixture revision `636f26b`, beginning with an ownership assertion in a borrowed Approach of the Second Sun, printed subtypes, the four commanders, and hidden simultaneous discards. The kernel review tracks additional branches separately from these examples.
+
+## Registered definitions and import coverage
+
+The four workers split the [cost fixture](../../test/rules/oracle_costs.txt) at `636f26b` into disjoint sets. Its SHA-256 is `60f89c6fadd06ad758602fe3926319fc627a1a8161d67f6fe3472fd6729445dd`. [Registered evidence](registered.tsv) gives the fixture line, face, Oracle ID, catalog line, pod frequency, rule or behavior checked, test or probe, additional face and later work by finding number. All 506 names appeared once. The 301 in the original pod account for 400 slots. The other 205 include the Stoneforged Blade token (`0c14074c-58b0-4497-a0c3-9f2a28536964`), identified from Nahiri, the Lithomancer's related cards. It has no deck import row.
+
+| Owner's slice | Fronts | Reviewed | Gap |
+| --- | ---: | ---: | ---: |
+| Lands, including the R1b correction | 103 | 81 | 22 |
+| Creatures, including the four commanders | 174 | 82 | 92 |
+| Instants and sorceries | 115 | 80 | 35 |
+| Other permanents and Blade | 114 | 81 | 33 |
+| **First pass** | **506** | **324** | **182** |
+
+These are frozen observations. **Reviewed** means the indicated source comparison or scenario revealed no additional problem in that behavior. **Gap** includes shared causes, such as missing subtypes, and can remain after a related fix. A reference in `follow_up` identifies subsequent work. Neither status certifies every clause. None of the 506 has exhaustive behavior coverage. Keep all rows available for controls, including cards whose only existing test was a cost check. Line numbers in the TSV refer to the audit base. Native probes used invariant checks with fixed inputs. Battlefield setup alone does not test entry. For example the land review separately played 163 entry cases, exercised mana and reflection on 103 fronts and nine land backs, and returned all nine to hand. The other permanent review also exercised Harnfel, Sorin and The Great Work. The twelve back observations add no new names. Heliod's transformation is covered with R13. Face-down creature and Food are auxiliary definitions. Check their identity and abilities with the token work below.
+
+### R3 import ranges
+
+[Import ranges](import-ranges.tsv) partitions lines 1–32,654 of the [catalog](../../catalogs/edh_staples.sexp) at SHA-256 `2dc2b64209e766645756e4ebd62f5912fa86e661141ad914cd86e62bea72bcce`. Ranges are inclusive and can be joined to `catalog_row` in the integrated bundle's `card-routes.csv` for Oracle IDs. Expanding and sorting produced exactly those 32,654 rows once each. The join was checked by Oracle ID against all legal records in the December dump. Read both TSV files with literal tabs, without quote processing. A dash is inapplicable. Each of the 407 fallback groups has a pair of inferred effect specifications, three effective-definition difference flags and a count without catalog keyword annotations. The comparisons use `Card_def.equal` on the two named routes. `old` denotes the pre-reconciliation expansion in R3. The single built-in group ignores unused fallback specifications.
+
+At `636f26b`, 330 valid batches through `Rules_deck.of_card_refs` agreed with two passes of `of_preset` using pinned front names and full names and an offline resolver. Each route and direct `Deck.oracle_card_of_catalog_entry` selected **505 built-ins labeled Full, 0 Partial, 0 overlays and 32,149 unresolved fallbacks**. The direct lookup and historical difference flags matched again at `695cda3`. There is no separate unsupported tier at this boundary. No live lookup or arbitrary overlay is certified. Raw `Bot_bridge` conversion differed from the enriched table identities 1,826 times. Enrichment corrected these. The printed name SP//dr, Piloted by Peni (`722ab6e4-a2e0-4aaa-a050-7b6436e22b40`) was truncated to SP by catalog front splitting.
+
+- 20,315 catalog and 24,951 table fallbacks equaled the base definition. Type, cost and keyword metadata can still affect play. **10,691** effective definitions differed between imports. Of the 3,426 changed in R3, table definitions matched the reviewed catalog 280 times, the old one 2,039 times and neither 1,107 times. Another 7,545 diverged outside that change list.
+- In invariant-enabled games at seed 842 the table's Shock dealt three instead of two. Lightning Strike correctly dealt three. Neither catalog version could target a player. The built-in Lightning Bolt dealt three in both. A table Obliterator required a creature target and dealt no damage, while Scrap Mastery left the battlefield and graveyard unchanged. Day of Judgment worked against the same creature. These are counterexamples to relying on the selected role or agreement between imports.
+- Independently of inferred effects, 150 tested sorcery fronts mentioning flashback acquired Flash in table metadata. These produced 134 illegal upkeep offers. Removing Flash alone reduced them to zero and preserved all 134 main-phase offers. Sixteen cards with neither offer still require investigation. The Full Faithless Looting reproduced the timing error. Tormenting Voice was a negative control. See CR 307.1, 702.8 and 702.34.
+
+### R12–R19
+
+The Oracle IDs in [registered evidence](registered.tsv) apply to the fronts below unless a back is named. The source, test and integration owners reviewed R12–R14 separately. R15–R19 were referred for independent review after the combined suite.
+
+| ID and owner | Failure and change | Controls |
+| --- | --- | --- |
+| R12 · Resolution · `cd8e1c8` | [Approach](../../test/rules/approach_test.ml) borrowed via The Great Work entered the caster's library and tripped an ownership invariant. A copy could move the original. Only the spell card moves, to its owner's library, before gaining life. CR 400.3, 401.7, 608.2c, 707.10. | Short and long libraries, delayed destination choice, copy, first cast countered then a winning hand cast. |
+| R13 · Types · `fefc102` | [Creature subtypes](../../test/rules/creature_subtypes_test.ml) were missing on 85 fronts. Check all 174 registered creature fronts and 76 pod entries against the catalog. CR 205.3m, 302.3. | All four commanders, Soldier bonus with a non-Soldier, God restriction, Heliod's back, Coveted Falcon face up and down, attached Reality Chip. |
+| R14 · Zones · `fc0a225` | [Flashback](../../test/rules/stack_exit_test.ml) let Sink into Stupor return a spell to hand. Flashback replaces any stack exit. The Great Work and Torrential Gearhulk replace only graveyard destinations. CR 702.34a. | Ordinary return, two permissions on the same card, a library destination, resolution and Negate. |
+| R15 · Damage · `f5f5735` | [Ghyrson](../../test/rules/commander_front_test.ml) triggered on his own point of combat damage because the source label changed. Use the source object. CR 120.7. | Waker of Waves, a different attacker and the unblocked source. Zedruu also correctly counted donations on resolution. |
+| R16 · Characteristics · `c0aac78` | [Golbez](../../test/rules/commander_front_test.ml) drained two instead of eight for Master of Etherium and two instead of seven for Psychosis Crawler. Evaluate those two star powers outside play. CR 208.2a, 601.2f, 608.2h. | Death's Shadow stays 13 in the graveyard. Goreclaw and Spellbreaker test the spell before and after payment. Other characteristic-defining abilities need separate review. |
+| R17 · Casting · `c8ed42f` | [Liesa's third cast](../../test/rules/commander_front_test.ml) paid four life at once. Check affordability for four, then pay two twice under CR 119.4, 603.2c, 903.8 and the [Commander Legends ruling](https://magic.wizards.com/en/news/feature/commander-legends-release-notes-2020-11-06). | Insufficient life, two Vilis triggers and existing one-tax scenarios. |
+| R18 · Mana · `5ca5fed` | [Multiple activations](../../test/rules/mana_event_test.ml) collapsed damage or payments into one event. Track each activation separately. CR 119.4, 120.7, 605.3b. | All seven registered pain lands, five Talismans, four Horizon lands, Spire of Industry, Font of Agonies, K'rrik, colorless activations and Ancient Tomb's single two-damage event. |
+| R19 · Timestamps · `695cda3` | [Simultaneous return](../../test/rules/cleanup_discard_test.ml) from Grasp imposed a fixed winner between Twenty-Toed Toad and Folio. Controllers choose relative timestamps in active-player order before placement. CR 101.4, 613.7m, 613.11. | Both cleanup limits, stolen Folio, invalid indices and seat, delayed Gift token, Ghalta, multi-land searches and randomized entry payments. |
+
+At `5ca5fed` the quick gate passed and seed 42 verified with 230 identical actions and 3,049 events, digest `560a6dfd0a8921d52d7b7c749600231e`. The first change was the source name at event 190 on turn 2. Three mana damage records now identify the source and one turn-10 payment at event 2,214 became two (43 → 41 → 39). The baseline still stops at step 22. Evaluation was unchanged. The three consumer suites passed at `695cda3`. Next owners cover current planeswalker types, source-specific lifelink, table keywords and simultaneous private discards.
 
 ## Shared setup
 
