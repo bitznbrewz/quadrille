@@ -132,6 +132,9 @@ val damage_side_effects : t -> Cr_replacement.Side_effect.t list -> unit
 
 (** One recipient's actual damage after prevention. The caller applies
     lifelink once per source across the simultaneous damage event. *)
+(** The amount a single creature received from all sources in one event. *)
+val trigger_creature_damage : t -> Ids.Card_instance_id.t -> int -> unit
+
 val deal_damage
   :  t
   -> source_id:Ids.Card_instance_id.t option
@@ -143,6 +146,7 @@ val deal_damage
   -> ?trample:bool
   -> ?deathtouch:bool
   -> ?on_prevented:(Cr_replacement.Side_effect.t list -> unit)
+  -> ?on_creature_damage:(Ids.Card_instance_id.t -> int -> unit)
   -> ?is_commander:bool
   -> ?commander_owner:Seat.t
   -> unit

@@ -234,6 +234,12 @@ let resolve_combat_damage_step t ~first_strike_only =
      once. Keep separate totals even when sources share a controller
      and name. Each damage step starts a fresh event (CR 510.4). *)
   let lifelink = ref Ids.Card_instance_id.Map.empty in
+  (* CR 510.2, 603.2c, 700.1. Repercussion triggers once per damaged
+     creature. Ghyrson and prevention still see each individual hit. *)
+  let received = ref Ids.Card_instance_id.Map.empty in
+  let on_creature_damage id n =
+    received := Map.update !received id ~f:(fun old -> n + Option.value old ~default:0)
+  in
   let plan ?defender ?(trample = false)
       ((obj, ev) : Cr_object.t * Evaluated_characteristics.t) target amount =
     if amount > 0 then (
@@ -245,7 +251,7 @@ let resolve_combat_damage_step t ~first_strike_only =
         in
         let dealt =
           deal_damage t ~source_id:(Some obj.id) ~source_controller:ev.controller
-            ~source_name ~target ~amount ~is_combat:true ~trample
+            ~source_name ~target ~amount ~is_combat:true ~trample ~on_creature_damage
             ~deathtouch:(Evaluated_characteristics.has_keyword ev Deathtouch)
             ~is_commander:obj.is_commander ~commander_owner:obj.owner ()
         in
@@ -265,6 +271,7 @@ let resolve_combat_damage_step t ~first_strike_only =
       packets := (obj.id, target, amount, deal) :: !packets)
   in
   let finish effects =
+    Map.iteri !received ~f:(fun ~key:id ~data:n -> trigger_creature_damage t id n);
     Map.iteri !lifelink ~f:(fun ~key:id ~data:(name, amount) ->
       gain_life t (Map.find_exn eval id).controller amount ~reason:(name ^ " lifelink"));
     List.iter t.battlefield ~f:(fun id ->

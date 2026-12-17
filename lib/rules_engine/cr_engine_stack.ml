@@ -595,11 +595,11 @@ let trigger_argument t item subject =
   | None -> item.target
   | Some (Event_player seat) -> Some (Action.Target.Player seat)
   | Some (Event_stack_item id) -> Some (Stack_item id)
-  | Some (Event_permanent (id, stamp)) ->
-    let obj = obj_exn t id in
+  | Some (Event_permanent subject) ->
+    let obj = obj_exn t subject.source_id in
     Option.some_if
-      (Timestamp.equal obj.timestamp stamp && Zone.equal obj.zone Battlefield && not obj.phased_out)
-      (Action.Target.Permanent id)
+      (same_source_object t subject && Zone.equal obj.zone Battlefield && not obj.phased_out)
+      (Action.Target.Permanent obj.id)
 ;;
 
 let resolve_top_of_stack t =
@@ -707,6 +707,16 @@ let resolve_top_of_stack t =
             "Torrential Gearhulk"
           | Triggered { source = { source_id; _ }; label; eff; trigger_amount; affected_seat; optional_payment; subject; _ } ->
             let target = trigger_argument t item subject in
+            (* CR 608.2h. The damaged creature is fixed by the event.
+               Its controller is determined when Repercussion resolves. *)
+            let affected_seat =
+              match eff, subject with
+              | Repercussion_damage, Some (Event_permanent victim) ->
+                if same_source_object t victim then Some (obj_exn t victim.source_id).controller
+                else Option.bind victim.last_known ~f:(fun info ->
+                  Option.map info.characteristics ~f:(fun ev -> ev.controller))
+              | _ -> affected_seat
+            in
             let resolve () =
               resolve_effect ~item t ~controller:item.controller ~source_id ~source_name:label
                 ~target ~x_value:0 ~trigger_amount ~affected_seat eff

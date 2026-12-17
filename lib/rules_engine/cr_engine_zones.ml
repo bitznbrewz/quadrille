@@ -27,7 +27,7 @@ let queue_trigger
   =
   (* CR 400.7, 608.2k. Capture these objects at the event, before SBAs
      or other parts of the same effect can move them. *)
-  let permanent id = Event_permanent (id, (obj_exn t id).timestamp) in
+  let permanent id = Event_permanent (track_source (obj_exn t id)) in
   let subject =
     match (eff : Dsl.Effect.t) with
     | Sacrifice_former_wearer id | Soulbond_pair (Some id) -> Some (permanent id)
@@ -183,12 +183,22 @@ let remember_source t (obj : Cr_object.t) ~characteristics ~was_attached_to ~bec
     if Ids.Card_instance_id.equal obj.id source.source_id && same_source_object t source
     then source.last_known <- Some { characteristics; counters = obj.counters; tapped = obj.tapped; was_attached_to; became }
   in
+  let remember_trigger tr =
+    remember tr.source;
+    match tr.subject with
+    | Some (Event_permanent subject) -> remember subject
+    | _ -> ()
+  in
   Option.iter activating ~f:remember;
-  List.iter t.pending_triggers ~f:(fun tr -> remember tr.source);
-  List.iter t.next_end_step_triggers ~f:(fun tr -> remember tr.source);
+  List.iter t.pending_triggers ~f:remember_trigger;
+  List.iter t.next_end_step_triggers ~f:remember_trigger;
   List.iter t.trigger_batches ~f:(function
-    | Order_triggers group | Place_triggers group -> List.iter group ~f:(fun tr -> remember tr.source));
-  List.iter t.stack ~f:(fun item -> Option.iter (ability_source item) ~f:remember)
+    | Order_triggers group | Place_triggers group -> List.iter group ~f:remember_trigger);
+  List.iter t.stack ~f:(fun item ->
+    match item.kind with
+    | Triggered tr -> remember_trigger tr
+    | Activated { source; _ } -> remember source
+    | Spell _ -> ())
 ;;
 
 let fire_matching_triggers
@@ -235,13 +245,20 @@ let fire_matching_triggers
             then (
               if trig.once_per_turn
               then obj.triggered_this_turn <- obj.triggered_this_turn + 1;
+              (* Only Repercussion needs the damaged object. Supplying it
+                 to other effects could create an unannounced target. *)
+              let uses_subject =
+                match trig.event with
+                | On_creature_dealt_damage -> Dsl.Effect.equal trig.eff Repercussion_damage
+                | _ -> true
+              in
               queue_trigger
                 t
                 ~source_id:id
                 ~source_name:ev.name
                 ~controller:ev.controller
                 ~label:trig.label
-                ~subject:(if Target_spec.equal trig.target No_target then event_subject else None)
+                ~subject:(if uses_subject && Target_spec.equal trig.target No_target then event_subject else None)
                 ~target_spec:trig.target
                 ~intervening_if:trig.condition
                 ~trigger_amount
@@ -1557,6 +1574,13 @@ let damage_side_effects t (effects : Cr_replacement.Side_effect.t list) =
     | _ -> ())
 ;;
 
+let trigger_creature_damage t id amount =
+  let eval = evaluate_battlefield t in
+  fire_triggers_in t ~eval ~event:On_creature_dealt_damage
+    ~event_subject:(Some (Permanent id)) ~trigger_amount:amount
+    ~affected_seat:(Some (Map.find_exn eval id).controller) ()
+;;
+
 let deal_damage
   t
   ~(source_id : Ids.Card_instance_id.t option)
@@ -1568,6 +1592,7 @@ let deal_damage
   ?(trample = false)
   ?(deathtouch = false)
   ?(on_prevented = damage_side_effects t)
+  ?(on_creature_damage = trigger_creature_damage t)
   ?(is_commander = false)
   ?(commander_owner = source_controller)
   ()
@@ -1706,15 +1731,7 @@ let deal_damage
                    , Option.map t.resolving_stack_context ~f:(fun ctx -> ctx.resolving.origin_stack_id)
                    )
             else victim.last_noncombat_damage_source <- None;
-            (* Repercussion: whenever a creature is dealt damage, deal that much to its
-               controller *)
-            if Evaluated_characteristics.is_creature ev then
-              fire_triggers_for_event
-              t
-              ~event:On_creature_dealt_damage
-              ~trigger_amount:final_amt
-              ~affected_seat:(Some ev.controller)
-              ();
+            if Evaluated_characteristics.is_creature ev then on_creature_damage tid final_amt;
             fire_one_damage ();
             final_amt
           | _ -> 0)
@@ -2574,7 +2591,7 @@ let start_trigger_batches t =
 
 let trigger_description (tr : pending_trigger) =
   let subject = match tr.subject with
-    | Some (Event_permanent (id, _)) -> sprintf "permanent #%d" (Ids.Card_instance_id.to_int id)
+    | Some (Event_permanent obj) -> sprintf "permanent #%d" (Ids.Card_instance_id.to_int obj.source_id)
     | Some (Event_stack_item id) -> sprintf "stack #%d" (Ids.Stack_item_id.to_int id)
     | Some (Event_player seat) -> Seat.to_string seat
     | None -> "" in

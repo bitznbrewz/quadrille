@@ -35,13 +35,6 @@ type internal_action =
       ; target : Action.Target.t option
       }
 
-(* A subject is fixed by the triggering event (e.g. Ghyrson or ward). It
-   is not a chosen target, even when the effect uses the same operation. *)
-type trigger_subject =
-  | Event_permanent of Ids.Card_instance_id.t * Timestamp.t
-  | Event_player of Seat.t
-  | Event_stack_item of Ids.Stack_item_id.t
-
 (* CR 113.7a, 608.2h. An ability outlives its source. Record only
    information needed by pending abilities at the moment the source leaves.
    [became] identifies the immediate destination object for CR 400.7e. *)
@@ -58,6 +51,13 @@ type ability_source =
   ; source_timestamp : Timestamp.t
   ; mutable last_known : source_snapshot option
   }
+
+(* A subject is fixed by the triggering event (e.g. Ghyrson or ward). It
+   is not a chosen target, even when the effect uses the same operation. *)
+type trigger_subject =
+  | Event_permanent of ability_source
+  | Event_player of Seat.t
+  | Event_stack_item of Ids.Stack_item_id.t
 
 type pending_trigger =
   { source : ability_source
