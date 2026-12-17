@@ -195,14 +195,14 @@ let%test_unit "Sphere of Safety taxes planeswalker attacks while Propaganda does
   assert (Zone.equal walker_prop.zone Battlefield);
   (* Sphere of Safety taxes attacking the player OR planeswalkers they control *)
   let t_sphere, atk_sphere, _walker_sphere = setup_attack "Sphere of Safety" in
-  Cr_engine.apply_action
-    t_sphere
-    Seat_0
-    (Declare_attackers [ { attacker = atk_sphere.id; defender = Seat_1 } ])
-  |> Result.ok_or_failwith;
-  choose_label t_sphere Seat_0 "Nahiri";
-  (* Unpaid Sphere of Safety tax must reject the declaration and re-prompt
-     Declare_attackers *)
+  (* Reject before asking for a target when neither attack can be paid for.
+     Bots need the rejection on the declaration itself to retry safely. *)
+  assert (
+    Result.is_error
+      (Cr_engine.apply_action
+         t_sphere
+         Seat_0
+         (Declare_attackers [ { attacker = atk_sphere.id; defender = Seat_1 } ])));
   (match I.pending_prompt t_sphere with
    | Some (Seat_0, Declare_attackers _) -> ()
    | other ->

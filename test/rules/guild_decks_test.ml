@@ -348,17 +348,56 @@ let%test_unit "Soul Warden ignores its own entry and sees another player's creat
   [%test_eq: int] 42 (I.life t Seat_0)
 ;;
 
-let%test_unit "an untaxed planeswalker still requires an attack from Ruric Thar" =
+let taxed_combat enchantment =
   let t = game ruric in
   let ogre = put t ruric in
   List.iter [ Seat.Seat_1; Seat_2; Seat_3 ] ~f:(fun owner ->
-    ignore
-      (opponent t owner (mk_card ~types:[ Enchantment ] "Ghostly Prison") : Cr_object.t));
+    ignore (opponent t owner (mk_card ~types:[ Enchantment ] enchantment) : Cr_object.t));
   let walker =
     opponent t Seat_1 (mk_card ~types:[ Artifact ] "Tezzeret, Master of the Bridge")
   in
   Cr_object.add_counters walker Loyalty 8;
   attackers_step t;
+  t, ogre, walker
+;;
+
+let fallback t =
+  match Cr_engine.advance t with
+  | Needs_decision { seat = Seat_0; prompt; _ } ->
+    action t (Cr_engine.fallback_action t prompt)
+  | _ -> failwith "Expected an attacker decision"
+;;
+
+let%test_unit "Sphere of Safety also taxes planeswalkers, so Ruric Thar can stay home" =
+  let t, _, walker = taxed_combat "Sphere of Safety" in
+  attack t [];
+  advance_to t End_combat;
+  [%test_eq: int] 8 (Cr_object.counter_count walker Loyalty)
+;;
+
+let%test_unit "fallback attacks the free planeswalker behind Ghostly Prison" =
+  let t, _, walker = taxed_combat "Ghostly Prison" in
+  fallback t;
+  fallback t;
+  assert (Option.is_none (I.pending_prompt t));
+  advance_to t End_combat;
+  [%test_eq: int] 40 (I.life t Seat_1);
+  [%test_eq: int] 2 (Cr_object.counter_count walker Loyalty)
+;;
+
+let%test_unit "a player may still pay Ghostly Prison to attack the controller" =
+  let t, ogre, walker = taxed_combat "Ghostly Prison" in
+  mana t [] 2;
+  attack t [ ogre ];
+  choose t [ Seat.to_string Seat_1 ];
+  [%test_eq: int] 0 (Mana_pool.total (I.mana_pool t Seat_0));
+  advance_to t End_combat;
+  [%test_eq: int] 34 (I.life t Seat_1);
+  [%test_eq: int] 8 (Cr_object.counter_count walker Loyalty)
+;;
+
+let%test_unit "an untaxed planeswalker still requires an attack from Ruric Thar" =
+  let t, ogre, walker = taxed_combat "Ghostly Prison" in
   assert (Result.is_error (Cr_engine.apply_action t Seat_0 (Declare_attackers [])));
   attack t [ ogre ];
   choose t [ "Tezzeret" ];

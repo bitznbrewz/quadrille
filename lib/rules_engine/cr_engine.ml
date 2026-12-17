@@ -407,7 +407,8 @@ let required_defenders t ~eval ~legal_defenders (o : Cr_object.t) (ev : Evaluate
       not (List.mem ev.cant_attack_seats d ~equal:Seat.equal)
       && (attack_tax_against t ~defender:d ~num_attackers:1 = 0
           || (Option.is_none o.goaded_by
-              && not (List.is_empty (defending_planeswalkers t ~eval d)))))
+              && not (List.is_empty (defending_planeswalkers t ~eval d))
+              && attack_tax_against_planeswalker t ~defender:d ~num_attackers:1 = 0)))
 ;;
 
 let mandatory_attacks t ~eligible_attackers ~legal_defenders =
@@ -933,48 +934,49 @@ let rec apply_action_inner t seat (action : Action.t) =
          | Some err ->
            t.attack_rejects_on_prompt <- t.attack_rejects_on_prompt + 1;
            reject t seat err
-         | None when not t.combat.walker_choices_done &&
-             List.exists attacks ~f:(fun a ->
-               not (List.is_empty (defending_planeswalkers t ~eval a.defender))) ->
-           t.pending_prompt <- None;
-           let rec assign = function
-             | [] ->
-               t.combat.walker_choices_done <- true;
-               t.pending_prompt <- Some (seat, prompt);
-               (match apply_action_inner t seat action with
-                | Ok () -> ()
-                | Error _ ->
-                  t.combat.walker_choices_done <- false;
-                  t.combat.walker_targets <- Ids.Card_instance_id.Map.empty)
-             | (a : Action.Attack_assignment.t) :: rest ->
-               let walkers = defending_planeswalkers t ~eval a.defender in
-               if List.is_empty walkers || Option.is_some (obj_exn t a.attacker).goaded_by
-               then assign rest
-               else choose_one t seat ("Attack with " ^ (Map.find_exn eval a.attacker).name)
-                 (Seat.to_string a.defender :: List.map walkers ~f:(fun id -> (Map.find_exn eval id).name))
-                 (fun i ->
-                   if i > 0 then t.combat.walker_targets <- Map.set t.combat.walker_targets
-                     ~key:a.attacker ~data:(Attacked (List.nth_exn walkers (i - 1)));
-                   assign rest)
-           in
-           assign attacks;
-           Ok ()
          | None ->
-           (* Compute & enforce Propaganda / Ghostly Prison / Sphere of Safety attack taxes *)
+           (* Before target selection, check the cheapest legal declaration so
+              an unaffordable attack fails on Declare_attackers itself. Both
+              the fallback and heuristic choose the first option. *)
+           let walker_choices =
+             if t.combat.walker_choices_done then []
+             else
+               List.filter_map attacks ~f:(fun (a : Action.Attack_assignment.t) ->
+                 if Option.is_some (obj_exn t a.attacker).goaded_by then None
+                 else
+                   match defending_planeswalkers t ~eval a.defender with
+                   | [] -> None
+                   | walkers ->
+                     let defender = a.defender in
+                     let player = Seat.to_string defender, None in
+                     let targets =
+                       List.map walkers ~f:(fun id -> (Map.find_exn eval id).name, Some id)
+                     in
+                     let choices =
+                       if attack_tax_against_planeswalker t ~defender ~num_attackers:1
+                          < attack_tax_against t ~defender ~num_attackers:1
+                       then targets @ [ player ]
+                       else player :: targets
+                     in
+                     Some (a.attacker, choices))
+           in
+           let walker_targets =
+             List.fold walker_choices ~init:t.combat.walker_targets
+               ~f:(fun targets (attacker, choices) ->
+                 match List.hd_exn choices with
+                 | _, None -> targets
+                 | _, Some id -> Map.set targets ~key:attacker ~data:(Attacked id))
+           in
            let total_attack_tax =
-             List.sum (module Int) (all_seats t) ~f:(fun def_seat ->
-               let player_n =
-                 List.count attacks ~f:(fun a ->
-                   Seat.equal a.defender def_seat
-                   && not (Map.mem t.combat.walker_targets a.attacker))
+             List.sum (module Int) (all_seats t) ~f:(fun defender ->
+               let player_n, walker_n =
+                 List.fold attacks ~init:(0, 0) ~f:(fun ((p, w) as counts) a ->
+                   if not (Seat.equal a.defender defender) then counts
+                   else if Map.mem walker_targets a.attacker then p, w + 1
+                   else p + 1, w)
                in
-               let walker_n =
-                 List.count attacks ~f:(fun a ->
-                   Seat.equal a.defender def_seat
-                   && Map.mem t.combat.walker_targets a.attacker)
-               in
-               attack_tax_against t ~defender:def_seat ~num_attackers:player_n
-               + attack_tax_against_planeswalker t ~defender:def_seat ~num_attackers:walker_n)
+               attack_tax_against t ~defender ~num_attackers:player_n
+               + attack_tax_against_planeswalker t ~defender ~num_attackers:walker_n)
            in
            let tax_payment =
              if total_attack_tax = 0
@@ -1001,6 +1003,28 @@ let rec apply_action_inner t seat (action : Action.t) =
                 (sprintf
                    "Cannot pay attack tax ({%d}) required by Propaganda/Ghostly Prison/Sphere of Safety"
                    total_attack_tax)
+            | Some _ when not (List.is_empty walker_choices) ->
+              t.pending_prompt <- None;
+              let rec assign = function
+                | [] ->
+                  t.combat.walker_choices_done <- true;
+                  t.pending_prompt <- Some (seat, prompt);
+                  (match apply_action_inner t seat action with
+                   | Ok () -> ()
+                   | Error _ ->
+                     t.combat.walker_choices_done <- false;
+                     t.combat.walker_targets <- Ids.Card_instance_id.Map.empty)
+                | (attacker, choices) :: rest ->
+                  choose_one t seat ("Attack with " ^ (Map.find_exn eval attacker).name)
+                    (List.map choices ~f:fst)
+                    (fun i ->
+                      Option.iter (snd (List.nth_exn choices i)) ~f:(fun id ->
+                        t.combat.walker_targets <- Map.set t.combat.walker_targets
+                          ~key:attacker ~data:(Attacked id));
+                      assign rest)
+              in
+              assign walker_choices;
+              Ok ()
             | Some maybe_plan ->
               t.attack_rejects_on_prompt <- 0;
               Option.iter maybe_plan ~f:(execute_payment_plan t seat);
