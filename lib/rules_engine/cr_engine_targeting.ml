@@ -9,15 +9,47 @@ module Dsl = Cr_card_dsl
 (* Cost Computation & Target Enumeration *)
 (* ========================================================================= *)
 
-let base_mana_cost t (obj : Cr_object.t) =
+(* CR 601.3b,e, 708.2, 709.3a, 712.8c. Choose the proposed spell before
+   checking permissions and costs. The internal overload flag also selects
+   other faces and halves, which keep their own printed costs. Do not change
+   the object until the selected cast and payment have been accepted. *)
+type spell_form =
+  { face : Card.Oracle_card.t
+  ; printed : Cr_mana_cost.t
+  ; alternative : Cr_mana_cost.t option
+  ; overlay : [ `None | `Back | `Disguise ]
+  }
+
+let spell_form t (obj : Cr_object.t) ~use_overload =
   let face = Cr_object.current_face obj in
   let def = lookup_def t face in
-  Option.value def.mana_cost_override ~default:(Cr_mana_cost.of_protocol face.mana_cost)
+  let printed =
+    Option.value def.mana_cost_override ~default:(Cr_mana_cost.of_protocol face.mana_cost)
+  in
+  let ordinary = { face; printed; alternative = None; overlay = `None } in
+  match use_overload, def.overload with
+  | true, Some (cost, Revenge) -> { ordinary with printed = cost }
+  | true, Some (cost, _) when String.equal def.name "Birgi, God of Storytelling" ->
+    let face =
+      { face with name = "Harnfel, Horn of Bounty"; types = [ Artifact ]
+      ; mana_cost = Card.Mana_cost.make ~generic:cost.generic cost.colored
+      ; power = None; toughness = None; keywords = [] }
+    in
+    { face; printed = cost; alternative = None; overlay = `Back }
+  | true, Some (cost, _) when String.equal def.name "Coveted Falcon" ->
+    let face =
+      { face with name = "Face-down creature"; oracle_text = "Ward {2}"
+      ; mana_cost = Card.Mana_cost.zero; types = [ Creature ]; keywords = []
+      ; color_identity = []; power = Some 2; toughness = Some 2 }
+    in
+    { face; printed = Cr_mana_cost.zero; alternative = Some cost; overlay = `Disguise }
+  | true, Some (cost, _) -> { ordinary with alternative = Some cost }
+  | _ -> ordinary
 ;;
 
-let artifact_or_colorless t (obj : Cr_object.t) =
-  face_has_type t obj.oracle Artifact
-  || not (List.exists Card.Color.all ~f:(Cr_mana_cost.has_color (base_mana_cost t obj)))
+let artifact_or_colorless t form =
+  face_has_type t form.face Artifact
+  || not (List.exists Card.Color.all ~f:(Cr_mana_cost.has_color form.printed))
 ;;
 
 type spell_cost =
@@ -31,13 +63,13 @@ let effective_spell_cost
   seat
   (obj : Cr_object.t)
   ~from_command_zone
-  ~use_overload
+  ~form
   ~use_flashback
   ~free_commander
   ~pay_with_citadel_life
   =
   let eval = evaluate_battlefield t in
-  let def = lookup_def t obj.oracle in
+  let def = lookup_def t form.face in
   let is_liesa_life_tax =
     from_command_zone
     && List.mem
@@ -57,16 +89,14 @@ let effective_spell_cost
     else []
   in
   (* Spell colors come from the printed cost regardless of the chosen alternative. *)
-  let printed = base_mana_cost t obj in
+  let printed = form.printed in
   let raw_cost =
     if pay_with_citadel_life || free_commander
        || (Zone.equal obj.zone Exile && Option.equal String.equal obj.chosen_label (Some "Urza"))
     then Cr_mana_cost.zero
-    else if use_overload
-    then Option.value_map def.overload ~default:printed ~f:fst
     else if use_flashback
     then Option.value def.flashback ~default:printed
-    else printed
+    else Option.value form.alternative ~default:printed
   in
   let tax = ref cmd_tax_mana in
   (* Apply static cost reductions *)
@@ -75,11 +105,11 @@ let effective_spell_cost
     reduction := List.sum (module Int) (opponents_in_game t seat)
       ~f:(fun s -> (player t s).cards_drawn_this_turn);
   let is_inst_or_sorc =
-    List.mem obj.oracle.types Instant ~equal:Card.Card_type.equal
-    || List.mem obj.oracle.types Sorcery ~equal:Card.Card_type.equal
+    List.mem form.face.types Instant ~equal:Card.Card_type.equal
+    || List.mem form.face.types Sorcery ~equal:Card.Card_type.equal
   in
   let has_color = Cr_mana_cost.has_color printed in
-  let is_creature = Card.Oracle_card.is_creature obj.oracle in
+  let is_creature = Card.Oracle_card.is_creature form.face in
   let own_artifacts =
     Map.count eval ~f:(fun ev ->
       Seat.equal ev.controller seat && Evaluated_characteristics.is_artifact ev)
@@ -123,7 +153,7 @@ let effective_spell_cost
         | _ when not own -> ()
         | Cost_reduction_power_four_or_more n
           when is_creature && power_outside_battlefield t ~controller:seat
-                 ~casting_from_hand:(Zone.equal obj.zone Hand) obj.oracle >= 4 ->
+                 ~casting_from_hand:(Zone.equal obj.zone Hand) form.face >= 4 ->
           reduction := !reduction + n
         | Cost_reduction_instants_sorceries n when is_inst_or_sorc ->
           reduction := !reduction + n
@@ -134,7 +164,7 @@ let effective_spell_cost
           let type_ok =
             List.is_empty card_types
             || List.exists card_types ~f:(fun ct ->
-                 List.mem obj.oracle.types ct ~equal:Card.Card_type.equal)
+                 List.mem form.face.types ct ~equal:Card.Card_type.equal)
           in
           let color_ok =
             List.is_empty colors
@@ -172,10 +202,10 @@ let trigger_payment_cost = function
     Cr_mana_cost.make ~hybrid:[ c1, c2 ] []
 ;;
 
-let spell_payment_inputs ?delve_options t seat (obj : Cr_object.t) =
+let spell_payment_inputs ?delve_options t seat (obj : Cr_object.t) ~form =
   let p = player t seat in
   let eval = evaluate_battlefield t in
-  let def = lookup_def t obj.oracle in
+  let def = lookup_def t form.face in
   let krrik_active =
     has_active_static t ~controller:seat (function
       | Krrik_phyrexian_black -> true
@@ -189,7 +219,7 @@ let spell_payment_inputs ?delve_options t seat (obj : Cr_object.t) =
   in
   let has_improvise =
     List.mem def.extra_keywords Improvise ~equal:Cr_keyword.equal
-    || ((not (face_has_type t obj.oracle Artifact))
+    || ((not (face_has_type t form.face Artifact))
         && has_active_static t ~controller:seat (function
           | Grant_improvise_to_nonartifacts -> true
           | _ -> false))
@@ -223,10 +253,10 @@ let spell_payment_inputs ?delve_options t seat (obj : Cr_object.t) =
   krrik_active, delve_cards, improvise_artifacts, convoke_creatures
 ;;
 
-let solve_spell_payment ?delve_options t seat (obj : Cr_object.t) ~cost ~extra_life ~leave_open =
+let solve_spell_payment ?delve_options t seat (obj : Cr_object.t) ~form ~cost ~extra_life ~leave_open =
   let p = player t seat in
   let krrik_active, delve_cards, improvise_artifacts, convoke_creatures =
-    spell_payment_inputs ?delve_options t seat obj
+    spell_payment_inputs ?delve_options t seat obj ~form
   in
   Cr_mana.solve_payment
     ~pool:p.mana_pool
@@ -251,10 +281,11 @@ let legal_modes t ~caster ~is_instant modes =
 type top_permissions =
   { play_land : bool
   ; cast_normally : bool
+  ; cast_artifacts_or_colorless : bool
   ; cast_for_life : bool
   }
 
-let top_permissions t seat (obj : Cr_object.t) =
+let top_permissions t seat =
   let eval = evaluate_battlefield t in
   let has_citadel =
     has_active_static t ~controller:seat (function
@@ -281,7 +312,8 @@ let top_permissions t seat (obj : Cr_object.t) =
       | _ -> false)
   in
   { play_land = has_attached_chip || has_citadel
-  ; cast_normally = has_attached_chip || (has_forge && artifact_or_colorless t obj)
+  ; cast_normally = has_attached_chip
+  ; cast_artifacts_or_colorless = has_forge
   ; cast_for_life = has_citadel
   }
 ;;
@@ -587,6 +619,7 @@ let legal_priority_choices_with_internal t seat
   in
   let out = ref [] in
   let push choice internal = out := (choice, internal) :: !out in
+  let top_access = lazy (top_permissions t seat) in
   (* 1. Land plays from hand, top of library (Citadel / Reality Chip), and impulse exile *)
   let extra_land_drops =
     List.fold t.battlefield ~init:p.extra_land_drops_this_turn ~f:(fun acc id ->
@@ -625,8 +658,7 @@ let legal_priority_choices_with_internal t seat
     List.iter p.hand ~f:(consider_land Hand);
     (match p.library with
      | top_id :: _ ->
-       let top = obj_exn t top_id in
-       if (top_permissions t seat top).play_land then consider_land Library top_id
+       if (force top_access).play_land then consider_land Library top_id
      | [] -> ());
     List.iter p.exile ~f:(fun id ->
       let obj = obj_exn t id in
@@ -642,32 +674,43 @@ let legal_priority_choices_with_internal t seat
     then ()
     else (
       let def = lookup_def t obj.oracle in
-      let has_flash =
-        has_active_perm_named t ~controller:seat "Heliod, the Warped Eclipse"
-        || Card.Oracle_card.is_instant_speed obj.oracle
-        || List.mem def.extra_keywords Flash ~equal:Cr_keyword.equal
-        || (has_liberator && artifact_or_colorless t obj)
+      let permitted form =
+        if pay_with_citadel_life
+        then Option.is_none form.alternative (* CR 118.9a *)
+        else if Zone.equal from_zone Library
+        then (
+          let access = force top_access in
+          access.cast_normally
+          || (access.cast_artifacts_or_colorless && artifact_or_colorless t form))
+        else true
       in
-      let timing_ok = can_sorcery || has_flash in
-      if timing_ok
-      then (
-        let from_cz = Zone.equal from_zone Command in
-        let is_instant = List.mem obj.oracle.types Instant ~equal:Card.Card_type.equal in
-        let try_cast
-          ~label_suffix
-          ~use_overload
-          ~use_flashback
-          ~use_retrace
-          ~free_commander
-          ~spec
-          =
+      let timing_ok form =
+        can_sorcery
+        || has_active_perm_named t ~controller:seat "Heliod, the Warped Eclipse"
+        || Card.Oracle_card.is_instant_speed form.face
+        || List.mem (lookup_def t form.face).extra_keywords Flash ~equal:Cr_keyword.equal
+        || (has_liberator && artifact_or_colorless t form)
+      in
+      let from_cz = Zone.equal from_zone Command in
+      let try_cast
+        ~label_suffix
+        ~use_overload
+        ~use_flashback
+        ~use_retrace
+        ~free_commander
+        ~spec
+        =
+        let form = spell_form t obj ~use_overload in
+        if permitted form && timing_ok form
+        then (
+          let is_instant = List.mem form.face.types Instant ~equal:Card.Card_type.equal in
           let { mana; life_payments; reduction } =
             effective_spell_cost
               t
               seat
               obj
               ~from_command_zone:from_cz
-              ~use_overload
+              ~form
               ~use_flashback
               ~free_commander
               ~pay_with_citadel_life
@@ -680,7 +723,7 @@ let legal_priority_choices_with_internal t seat
             if mana.x_count > 0
             then (
               let krrik_active, delve_cards, improvise_artifacts, convoke_creatures =
-                spell_payment_inputs t seat obj
+                spell_payment_inputs t seat obj ~form
               in
               Cr_mana.max_affordable_x
                 ~pool:p.mana_pool
@@ -704,7 +747,7 @@ let legal_priority_choices_with_internal t seat
             then false
             else
               Option.is_some
-                (solve_spell_payment t seat obj ~cost ~extra_life ~leave_open:[])
+                (solve_spell_payment t seat obj ~form ~cost ~extra_life ~leave_open:[])
           in
           if affordable
           then (
@@ -747,8 +790,18 @@ let legal_priority_choices_with_internal t seat
                    ; pay_with_citadel_life
                    ; free_commander
                    ; x_value = x_val
-                   })))
-        in
+                   }))))
+      in
+      if flashback_only
+      then
+        try_cast
+          ~label_suffix:" [Flashback]"
+          ~use_overload:false
+          ~use_flashback:true
+          ~use_retrace:false
+          ~free_commander:false
+          ~spec:def.spell_target
+      else (
         let main_spec =
           match def.aura_target with
           | Some at -> at
@@ -762,64 +815,54 @@ let legal_priority_choices_with_internal t seat
           | Graveyard -> " [GY]"
           | _ -> ""
         in
-        if flashback_only
+        if Zone.equal from_zone Graveyard
+           && List.mem def.extra_keywords Retrace ~equal:Cr_keyword.equal
+           && not p.great_work_access
         then
           try_cast
-            ~label_suffix:" [Flashback]"
+            ~label_suffix:" [Retrace]"
             ~use_overload:false
-            ~use_flashback:true
+            ~use_flashback:false
+            ~use_retrace:true
+            ~free_commander:false
+            ~spec:main_spec
+        else if def.free_if_commander && controls_commander && not pay_with_citadel_life
+        then
+          try_cast
+            ~label_suffix:(zone_tag ^ " [Free]")
+            ~use_overload:false
+            ~use_flashback:false
+            ~use_retrace:false
+            ~free_commander:true
+            ~spec:main_spec
+        else
+          try_cast
+            ~label_suffix:zone_tag
+            ~use_overload:false
+            ~use_flashback:false
             ~use_retrace:false
             ~free_commander:false
-            ~spec:def.spell_target
-        else (
-          if Zone.equal from_zone Graveyard
-             && List.mem def.extra_keywords Retrace ~equal:Cr_keyword.equal
-             && not p.great_work_access
-          then
-            try_cast
-              ~label_suffix:" [Retrace]"
-              ~use_overload:false
-              ~use_flashback:false
-              ~use_retrace:true
-              ~free_commander:false
-              ~spec:main_spec
-          else if def.free_if_commander && controls_commander && not pay_with_citadel_life
-          then
-            try_cast
-              ~label_suffix:(zone_tag ^ " [Free]")
-              ~use_overload:false
-              ~use_flashback:false
-              ~use_retrace:false
-              ~free_commander:true
-              ~spec:main_spec
-          else
-            try_cast
-              ~label_suffix:zone_tag
-              ~use_overload:false
-              ~use_flashback:false
-              ~use_retrace:false
-              ~free_commander:false
-              ~spec:main_spec;
-          (* Overload / alternate casting modes *)
-          if Option.is_some def.overload && not pay_with_citadel_life
-             && (not (String.equal obj.oracle.name "Haliya, Guided by Light") || Zone.equal from_zone Hand)
-          then (
-            let label, spec =
-              match obj.oracle.name with
-              | "Coveted Falcon" -> "Disguise", Target_spec.No_target
-              | "Revival" -> "Revenge", Target_spec.Opponent_player
-              | "Haliya, Guided by Light" -> "Warp", No_target
-              | "Birgi, God of Storytelling" -> "Harnfel, Horn of Bounty", No_target
-              | "Coruscation Mage" -> "Offspring", No_target
-              | _ -> "Overload", No_target
-            in
-            try_cast
-              ~label_suffix:(zone_tag ^ " [" ^ label ^ "]")
-              ~use_overload:true
-              ~use_flashback:false
-              ~use_retrace:false
-              ~free_commander:false
-              ~spec))))
+            ~spec:main_spec;
+        (* Overload / alternate casting modes *)
+        if Option.is_some def.overload
+           && (not (String.equal def.name "Haliya, Guided by Light") || Zone.equal from_zone Hand)
+        then (
+          let label, spec =
+            match def.name with
+            | "Coveted Falcon" -> "Disguise", Target_spec.No_target
+            | "Revival" -> "Revenge", Target_spec.Opponent_player
+            | "Haliya, Guided by Light" -> "Warp", No_target
+            | "Birgi, God of Storytelling" -> "Harnfel, Horn of Bounty", No_target
+            | "Coruscation Mage" -> "Offspring", No_target
+            | _ -> "Overload", No_target
+          in
+          try_cast
+            ~label_suffix:(zone_tag ^ " [" ^ label ^ "]")
+            ~use_overload:true
+            ~use_flashback:false
+            ~use_retrace:false
+            ~free_commander:false
+            ~spec)))
   in
   List.iter
     p.command_zone
@@ -827,9 +870,8 @@ let legal_priority_choices_with_internal t seat
   List.iter p.hand ~f:(consider_spell ~from_zone:Hand ~pay_with_citadel_life:false);
   (match p.library with
    | top_id :: _ ->
-     let top = obj_exn t top_id in
-     let permissions = top_permissions t seat top in
-     if permissions.cast_normally then
+     let permissions = force top_access in
+     if permissions.cast_normally || permissions.cast_artifacts_or_colorless then
        consider_spell ~from_zone:Library ~pay_with_citadel_life:false top_id;
      if permissions.cast_for_life then
        consider_spell ~from_zone:Library ~pay_with_citadel_life:true top_id

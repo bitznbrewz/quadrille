@@ -235,13 +235,14 @@ let finish_cast_spell
   let p = player t seat in
   let from_cz = Zone.equal from_zone Command in
   let def = lookup_def t obj.oracle in
+  let form = spell_form t obj ~use_overload in
   let { mana; life_payments; reduction } =
     effective_spell_cost
       t
       seat
       obj
       ~from_command_zone:from_cz
-      ~use_overload
+      ~form
       ~use_flashback
       ~free_commander
       ~pay_with_citadel_life
@@ -256,11 +257,11 @@ let finish_cast_spell
   in
   let extra_life = List.sum (module Int) life_payments ~f:Fn.id + mandatory_additional_life in
   let payment_res =
-    match solve_spell_payment t seat obj ~cost ~extra_life ~leave_open with
+    match solve_spell_payment t seat obj ~form ~cost ~extra_life ~leave_open with
     | Some plan -> Ok plan
     | None -> Error "Cannot pay mana cost while satisfying leave_open constraint"
   in
-  let is_instant = List.mem obj.oracle.types Instant ~equal:Card.Card_type.equal in
+  let is_instant = List.mem form.face.types Instant ~equal:Card.Card_type.equal in
   let modal =
     match def.spell_effect with
     | Modal { header; min_choices; max_choices; modes } when not use_overload ->
@@ -284,15 +285,13 @@ let finish_cast_spell
     obj.cast_from_hand <- Zone.equal from_zone Hand;
     remove_from_zone t obj;
     obj.zone <- Stack;
-    if use_overload && String.equal obj.oracle.name "Birgi, God of Storytelling" then
-      obj.copy_of <- Some { obj.oracle with name = "Harnfel, Horn of Bounty"; types = [ Artifact ]
-        ; mana_cost = Card.Mana_cost.make ~generic:4 [ R ]; power = None; toughness = None; keywords = [] };
-    if use_overload && String.equal obj.oracle.name "Coveted Falcon" then (
-      obj.face_down <- true;
-      obj.copy_of <- Some { obj.oracle with name = "Face-down creature"; oracle_text = "Ward {2}"
-        ; mana_cost = Card.Mana_cost.zero; types = [ Creature ]; keywords = []; color_identity = []
-        ; power = Some 2; toughness = Some 2 });
-    let face = Cr_object.current_face obj in
+    (match form.overlay with
+     | `None -> ()
+     | `Back -> obj.copy_of <- Some form.face
+     | `Disguise ->
+       obj.face_down <- true;
+       obj.copy_of <- Some form.face);
+    let face = form.face in
     if Option.is_some obj.copy_of then obj.subtypes <- (lookup_def t face).subtypes;
     obj.visibility <- (if obj.face_down then Only [ seat ] else Public);
     obj.controller <- seat;
@@ -300,13 +299,8 @@ let finish_cast_spell
     let stack_id = t.next_stack_id in
     t.next_stack_id <- Ids.Stack_item_id.succ stack_id;
     (* CR 202.3d–e, 707.10. Preserve the chosen face and X for copies,
-       independently of the total payment. Revenge uses the alternative
-       casting path but is a separate half, with its own printed cost. *)
-    let printed =
-      match use_overload, def.overload with
-      | true, Some (cost, Revenge) -> cost
-      | _ -> base_mana_cost t obj
-    in
+       independently of the total payment. *)
+    let printed = form.printed in
     let item : stack_item =
       { stack_id
       ; origin_stack_id = stack_id
@@ -396,7 +390,7 @@ let finish_cast_spell
       else (
         let delve_exile = !selected_payment.delve_exile in
         let cost = Cr_mana_cost.reduce_generic cost (List.length delve_exile) in
-        solve_spell_payment ~delve_options:[] t seat obj ~cost
+        solve_spell_payment ~delve_options:[] t seat obj ~form ~cost
           ~extra_life:(extra_life + !additional_life + amount) ~leave_open
         |> Option.map ~f:(fun plan -> { plan with delve_exile }))
     in
@@ -409,7 +403,7 @@ let finish_cast_spell
         let max = Int.min cost.generic (List.length candidates) in
         let solve count =
           let balance = Cr_mana_cost.reduce_generic cost count in
-          solve_spell_payment ~delve_options:[] t seat obj ~cost:balance ~extra_life ~leave_open
+          solve_spell_payment ~delve_options:[] t seat obj ~form ~cost:balance ~extra_life ~leave_open
         in
         let min = List.find_exn (List.range 0 (max + 1)) ~f:(fun count ->
           Option.is_some (solve count)) in

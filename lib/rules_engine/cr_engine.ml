@@ -757,13 +757,14 @@ let apply_action_inner t seat (action : Action.t) =
             | Some obj ->
               let from_cz = Zone.equal from_zone Command in
               let def = lookup_def t obj.oracle in
+              let form = spell_form t obj ~use_overload in
               let { mana; life_payments; reduction } =
                 effective_spell_cost
                   t
                   seat
                   obj
                   ~from_command_zone:from_cz
-                  ~use_overload
+                  ~form
                   ~use_flashback
                   ~free_commander
                   ~pay_with_citadel_life
@@ -780,7 +781,7 @@ let apply_action_inner t seat (action : Action.t) =
                 let payable_xs =
                   payable_x_values t seat ~upper:x_value ~can_pay:(fun x ->
                     let cost = Cr_mana_cost.payable mana ~x ~reduction in
-                    Option.is_some (solve_spell_payment t seat obj ~cost ~extra_life ~leave_open))
+                    Option.is_some (solve_spell_payment t seat obj ~form ~cost ~extra_life ~leave_open))
                 in
                 match payable_xs with
                 | [] -> reject t seat "Cannot pay mana cost while satisfying leave_open constraint"

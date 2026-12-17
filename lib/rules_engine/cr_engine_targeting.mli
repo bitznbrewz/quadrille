@@ -6,7 +6,14 @@ open Quadrille_protocol
 open Cr_types
 open Cr_engine_state
 
-val base_mana_cost : t -> Cr_object.t -> Cr_mana_cost.t
+type spell_form =
+  { face : Card.Oracle_card.t
+  ; printed : Cr_mana_cost.t
+  ; alternative : Cr_mana_cost.t option
+  ; overlay : [ `None | `Back | `Disguise ]
+  }
+
+val spell_form : t -> Cr_object.t -> use_overload:bool -> spell_form
 
 type spell_cost =
   { mana : Cr_mana_cost.t
@@ -19,7 +26,7 @@ val effective_spell_cost
   -> Seat.t
   -> Cr_object.t
   -> from_command_zone:bool
-  -> use_overload:bool
+  -> form:spell_form
   -> use_flashback:bool
   -> free_commander:bool
   -> pay_with_citadel_life:bool
@@ -41,6 +48,7 @@ val solve_spell_payment
   -> t
   -> Seat.t
   -> Cr_object.t
+  -> form:spell_form
   -> cost:Cr_mana_cost.t
   -> extra_life:int
   -> leave_open:Card.Color.t list
