@@ -111,25 +111,11 @@ module Eval_context = struct
     }
 end
 
-let basic_land_names =
-  String.Set.of_list
-    [ "plains"
-    ; "island"
-    ; "swamp"
-    ; "mountain"
-    ; "forest"
-    ; "wastes"
-    ; "snow-covered plains"
-    ; "snow-covered island"
-    ; "snow-covered swamp"
-    ; "snow-covered mountain"
-    ; "snow-covered forest"
-    ; "snow-covered wastes"
-    ]
-;;
-
-let is_basic_land_object (obj : Cr_object.t) =
-  Set.mem basic_land_names (String.lowercase (String.strip obj.oracle.name))
+(* CR 205.4b–c, 707.2. The protocol has no Basic field. Recognize the
+   printed basics before any name or type changes, including on a copy. *)
+let has_basic_supertype oracle =
+  Card.Oracle_card.is_land oracle
+  && Quadrille_core.Card_metadata.is_basic_land_name oracle.name
 ;;
 
 let subtype_matches (a : Subtype.t) (b : Subtype.t) =
@@ -173,6 +159,7 @@ let base_characteristics ?extra_defs (obj : Cr_object.t) : Evaluated_characteris
   ; toughness = oracle.toughness
   ; abilities_removed = false
   ; basic_land_mana_removed = false
+  ; is_basic = has_basic_supertype oracle
   ; is_legendary = oracle.is_legendary
   ; mana_value = Card.Oracle_card.mana_value oracle
   ; cant_attack_seats = []
@@ -240,7 +227,7 @@ let matches_filter
     && subtype_ok
   | All_nonbasic_lands ->
     Evaluated_characteristics.is_land target_eval
-    && not (is_basic_land_object target_obj)
+    && not target_eval.is_basic
   | All_lands -> Evaluated_characteristics.is_land target_eval
   | All_permanents_controlled_by seat -> Seat.equal target_eval.controller seat
 ;;
@@ -269,6 +256,7 @@ let apply_modification ~extra_defs (c : Evaluated_characteristics.t) (m : Modifi
     ; base_toughness = oracle.toughness
     ; power = oracle.power
     ; toughness = oracle.toughness
+    ; is_basic = has_basic_supertype oracle
     ; is_legendary = oracle.is_legendary
     ; mana_value = Card.Oracle_card.mana_value oracle
     }

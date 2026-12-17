@@ -490,6 +490,7 @@ module Evaluated_characteristics = struct
     ; toughness : int option
     ; abilities_removed : bool
     ; basic_land_mana_removed : bool [@default false] [@sexp_drop_default.equal]
+    ; is_basic : bool [@default false] [@sexp_drop_default.equal]
     ; is_legendary : bool
     ; mana_value : int
     ; cant_attack_seats : Seat.t list

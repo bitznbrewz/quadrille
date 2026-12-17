@@ -594,9 +594,8 @@ let rec prepare_battlefield_entry
       | Untapped_if_two_or_more_basic_lands ->
         Map.count eval ~f:(fun ev ->
           Seat.equal ev.controller controller
-          && List.exists ev.subtypes ~f:(function
-            | Subtype.Basic _ -> true
-            | _ -> false))
+          && Evaluated_characteristics.is_land ev
+          && ev.is_basic)
         < 2
       | Untapped_if_three_or_more_other_islands ->
         Map.count eval ~f:(fun ev ->
