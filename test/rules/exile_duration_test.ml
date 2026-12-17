@@ -120,3 +120,37 @@ let%test_unit "CR 514.2–3. Cleanup priority comes after this-turn access expir
   [%test_eq: string list] [ "Khârn Sigil of Corruption" ] (I.stack_labels t);
   playable t opt forest ~expected:false
 ;;
+
+let%test_unit "CR 608.2c and 700.2. Jeska's Will lists mana first and requires a \
+               commander for both"
+  =
+  List.iter [ false; true ] ~f:(fun both ->
+    let t = engine () in
+    if both
+    then (
+      ignore (Commander_zones_test.add_zedruu t : Cr_object.t);
+      I.set_phase t ~active:Seat_0 Precombat_main);
+    let top = I.put_on_top_of_library t ~owner:Seat_0 (from_catalog "Island") in
+    let spell = I.put_in_hand t ~owner:Seat_0 (from_catalog "Jeska's Will") in
+    I.add_mana t Seat_0 (Color R) 3;
+    cast t Seat_0 spell;
+    let prompt = decision t in
+    (match prompt with
+     | Seat_0, Choose_options { min_choices = 1; max_choices; options; _ } ->
+       [%test_eq: int] (if both then 2 else 1) max_choices;
+       [%test_eq: string list]
+         [ "Add {R} per card in opponent's hand"; "Exile top 3 (playable this turn)" ]
+         options
+     | _ -> failwith "Expected Jeska's Will mode selection");
+    let modes = Action.Choose_option_indices [ 1; 0 ] in
+    assert (Result.is_error (Cr_engine.apply_action t Seat_1 modes));
+    if not both then assert (Result.is_error (Cr_engine.apply_action t Seat_0 modes));
+    [%test_eq: Seat.t * Action.Prompt_kind.t] prompt (decision t);
+    [%test_eq: int] 3 (I.mana_pool t Seat_0).r;
+    act t Seat_0 (if both then modes else Choose_option_indices [ 0 ]);
+    Cr_rules_test.Activation_test.choose t [ Seat.to_string Seat_1 ];
+    [%test_eq: int] 0 (I.mana_pool t Seat_0).r;
+    settle t;
+    [%test_eq: int] (List.length (I.hand t Seat_1)) (I.mana_pool t Seat_0).r;
+    [%test_eq: bool] both (Zone.equal top.zone Exile))
+;;

@@ -3602,8 +3602,8 @@ let all_card_defs : Card_def.t list =
            ; min_choices = 1
            ; max_choices = 2
            ; modes =
-               [ "Exile top 3 (playable this turn)", No_target, Impulse_exile { count = 3; until_next_turn = false }
-               ; "Add {R} per card in opponent's hand", Opponent_player, Jeska_mana
+               [ "Add {R} per card in opponent's hand", Opponent_player, Jeska_mana
+               ; "Exile top 3 (playable this turn)", No_target, Impulse_exile { count = 3; until_next_turn = false }
                ]
            })
   ; base_def
