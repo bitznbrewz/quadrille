@@ -126,7 +126,10 @@ type equipment_choice =
   | Put_equipment
 
 type resolution_context =
-  Ids.Stack_item_id.t * Seat.t * string * Event.Resolution_deed.t list ref
+  { resolving : stack_item
+  ; mutable deeds_rev : Event.Resolution_deed.t list
+  ; mutable final_summary : string option
+  }
 
 type replacement_choice =
   | Damage
@@ -140,10 +143,6 @@ type choice_origin =
 
 type choice_continuation =
   | Resume_choice of { origin : choice_origin; resume : int list -> unit }
-  | Choose_library_end of Ids.Card_instance_id.t
-  | Choose_waker_card of Ids.Card_instance_id.t list
-  | Choose_library_order of Ids.Card_instance_id.t list list
-  | Choose_equipment of equipment_choice * Ids.Card_instance_id.t list
   | Choose_activation_payment of
       { obj_id : Ids.Card_instance_id.t
       ; ability : Dsl.Activated_ability_def.t
@@ -408,3 +407,4 @@ val choose : ?replacement:replacement_choice -> ?suspend_sbas:bool -> t -> Seat.
 val choose_one : ?replacement:replacement_choice -> ?suspend_sbas:bool -> t -> Seat.t -> string -> string list -> (int -> unit) -> unit
 val choose_cards : ?replacement:replacement_choice -> ?suspend_sbas:bool -> t -> Seat.t -> string -> min:int -> max:int -> Ids.Card_instance_id.t list -> (Ids.Card_instance_id.t list -> unit) -> unit
 val after_choice : t -> (unit -> unit) -> unit
+val finish_resolution : t -> resolution_context -> string -> unit

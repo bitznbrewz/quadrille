@@ -41,6 +41,14 @@ module Drop = struct
   ;;
 end
 
+(* CR 608.2n. The activated ability is still resolving. No landfall trigger
+   should have reached the stack. *)
+let only_pendant t =
+  match I.stack_entries t with
+  | [ item ] -> String.is_prefix item.card_name ~prefix:"Pendant of Prosperity ("
+  | _ -> false
+;;
+
 let prepare t seat drop =
   let in_hand name = I.put_in_hand t ~owner:seat (mk_card ~types:[ Land ] name) in
   (match drop with
@@ -65,7 +73,7 @@ let prepare t seat drop =
   let play ~before_entry =
     assert (Zone.equal draw.zone Hand);
     Option.iter field ~f:(fun obj ->
-      assert (List.is_empty (I.stack_entries t));
+      assert (only_pendant t);
       choose
         (Some
            (match drop with
@@ -111,11 +119,11 @@ let%test_unit "Pendant finishes both land choices before stacking either land tr
       I.resolve_all_stack t;
       let before_entry () =
         assert (Zone.equal owner_draw.zone Library);
-        assert (List.is_empty (I.stack_entries t))
+        assert (only_pendant t)
       in
       if Option.is_some (Drop.card_name first) then before_entry ();
       controller ~before_entry;
-      owner ~before_entry:(fun () -> assert (List.is_empty (I.stack_entries t)));
+      owner ~before_entry:(fun () -> assert (only_pendant t));
       assert (Option.is_none (I.pending_prompt t));
       let count = List.count [ first; second ] ~f:Drop.enters in
       assert (List.length (I.stack_entries t) = count);

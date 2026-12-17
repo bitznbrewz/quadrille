@@ -1165,7 +1165,7 @@ let rec apply_action_inner t seat (action : Action.t) =
              run_sbas_and_flush t;
              Ok ()
            | Some (Trigger_payment_prompt { item; payer; target; payment }) ->
-             let { origin_stack_id = stack_id; controller; card_name; _ } = item in
+             let controller = item.controller in
              let { source = { source_id; _ }; label; eff; trigger_amount; affected_seat; _ } =
                match item.kind with
                | Triggered tr -> tr
@@ -1195,10 +1195,10 @@ let rec apply_action_inner t seat (action : Action.t) =
                  true
                | None -> false
              in
-             let deeds_ref = ref [] in
+             let context = { resolving = item; deeds_rev = []; final_summary = None } in
              let run_deferred_effect () =
                let prev_ctx = t.resolving_stack_context in
-               t.resolving_stack_context <- Some (stack_id, controller, card_name, deeds_ref);
+               t.resolving_stack_context <- Some context;
                Exn.protect
                  ~f:(fun () ->
                    resolve_effect ~item
@@ -1228,17 +1228,7 @@ let rec apply_action_inner t seat (action : Action.t) =
                  then run_deferred_effect ()
                  else sprintf "%s declined" label
              in
-             ignore
-               (emit
-                  t
-                  (Stack_resolved
-                     { stack_id
-                     ; card_name
-                     ; controller
-                     ; effect_summary = summary
-                     ; deeds = List.rev !deeds_ref
-                     })
-                : Ids.Event_seq.t);
+             finish_resolution t context summary;
              run_sbas_and_flush t;
              Ok ()
            | Some
@@ -1302,34 +1292,6 @@ let rec apply_action_inner t seat (action : Action.t) =
            | Some (Choose_activation_payment { obj_id; ability; target; candidates }) ->
              let payment = List.map indices ~f:(List.nth_exn candidates) in
              finish_activate_ability t ~seat ~obj:(obj_exn t obj_id) ~ability ~target ~chosen_x:0 ~payment
-           | Some (Choose_library_end id) ->
-             let to_top = List.hd_exn indices = 0 in
-             ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Library ~to_top () : Zone.t);
-             run_sbas_and_flush t;
-             Ok ()
-           | Some (Choose_waker_card ids) ->
-             List.iteri ids ~f:(fun i id ->
-               let to_zone = if i = List.hd_exn indices then Zone.Hand else Graveyard in
-               ignore (move_object_to_zone t (obj_exn t id) ~to_zone () : Zone.t));
-             run_sbas_and_flush t;
-             Ok ()
-           | Some (Choose_library_order orders) ->
-             let p = player t seat in
-             let order = List.nth_exn orders (List.hd_exn indices) in
-             p.library <- order @ List.drop p.library (List.length order);
-             run_sbas_and_flush t;
-             Ok ()
-           | Some (Choose_equipment (choice, ids)) ->
-             (match choice, indices with
-              | Draw_optional, [ 0 ] -> draw_one t seat
-              | Attach_to_soldier tid, [ i ] when i < List.length ids ->
-                attach_equipment t (obj_exn t (List.nth_exn ids i)) (Some tid)
-              | Put_equipment, [ i ] when i < List.length ids ->
-                let obj = obj_exn t (List.nth_exn ids i) in
-                enter_battlefield_object t obj ~controller:seat ~aura_target:None ()
-              | _ -> ());
-             run_sbas_and_flush t;
-             Ok ()
            | Some (Choose_vivi_mana { obj_id; splits }) ->
              (match indices with
               | idx :: _ ->
@@ -1366,9 +1328,10 @@ let rec apply_action_inner t seat (action : Action.t) =
 let apply_action t seat action =
   let had_prompt = Option.is_some t.pending_prompt in
   let res =
-    match t.opening with
-    | Some op -> apply_opening_action t op seat action
-    | None -> apply_action_inner t seat action
+    match t.outcome, t.opening with
+    | Some _, _ -> Error "The game has ended"
+    | None, Some op -> apply_opening_action t op seat action
+    | None, None -> apply_action_inner t seat action
   in
   if Result.is_ok res then t.prompt_reported <- false;
   if t.check_invariants

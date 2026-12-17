@@ -564,10 +564,9 @@ let resolve_top_of_stack t =
     <- List.filter t.pending_target_choices ~f:(fun (sid, _, _, _) ->
          not (Ids.Stack_item_id.equal sid item.stack_id));
     let targets = check_targets t item in
-    let deeds_ref = ref [] in
+    let context = { resolving = item; deeds_rev = []; final_summary = None } in
     let prev_ctx = t.resolving_stack_context in
-    t.resolving_stack_context
-    <- Some (item.origin_stack_id, item.controller, item.card_name, deeds_ref);
+    t.resolving_stack_context <- Some context;
     let summary =
       Exn.protect
         ~f:(fun () ->
@@ -621,8 +620,11 @@ let resolve_top_of_stack t =
                   ~affected_seat:None
                   eff
               in
-              if (not is_copy) && Zone.equal obj.zone Stack
-              then ignore (move_object_to_zone t obj ~to_zone:Graveyard () : Zone.t);
+              (* CR 608.2. The spell remains on the stack through its last
+                 instruction, including any nested replacement choices. *)
+              if not is_copy then after_choice t (fun () ->
+                if Zone.equal obj.zone Stack then
+                  ignore (move_object_to_zone t obj ~to_zone:Graveyard () : Zone.t));
               msg)
           | Triggered { eff = Torrential_gearhulk_etb; _ } ->
             (match item.target with
@@ -754,19 +756,7 @@ let resolve_top_of_stack t =
         Ids.Stack_item_id.equal psid item.origin_stack_id
       | _ -> false
     in
-    if not deferred_trigger_payment
-    then after_choice t (fun () ->
-      ignore
-        (emit
-           t
-           (Stack_resolved
-              { stack_id = item.origin_stack_id
-              ; card_name = item.card_name
-              ; controller = item.controller
-              ; effect_summary = summary
-              ; deeds = List.rev !deeds_ref
-              })
-         : Ids.Event_seq.t));
+    if not deferred_trigger_payment then finish_resolution t context summary;
     run_sbas_and_flush t;
     t.consecutive_passes <- 0;
     t.priority_seat

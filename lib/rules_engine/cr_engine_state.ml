@@ -125,7 +125,10 @@ type equipment_choice =
   | Put_equipment
 
 type resolution_context =
-  Ids.Stack_item_id.t * Seat.t * string * Event.Resolution_deed.t list ref
+  { resolving : stack_item
+  ; mutable deeds_rev : Event.Resolution_deed.t list
+  ; mutable final_summary : string option
+  }
 
 type replacement_choice =
   | Damage
@@ -139,10 +142,6 @@ type choice_origin =
 
 type choice_continuation =
   | Resume_choice of { origin : choice_origin; resume : int list -> unit }
-  | Choose_library_end of Ids.Card_instance_id.t
-  | Choose_waker_card of Ids.Card_instance_id.t list
-  | Choose_library_order of Ids.Card_instance_id.t list list
-  | Choose_equipment of equipment_choice * Ids.Card_instance_id.t list
   | Choose_activation_payment of
       { obj_id : Ids.Card_instance_id.t
       ; ability : Dsl.Activated_ability_def.t
@@ -659,4 +658,19 @@ let rec after_choice t f =
     in
     t.pending_continuation <- Some (Resume_choice { origin; resume })
   | _ -> f ()
+;;
+
+let finish_resolution t context summary =
+  after_choice t (fun () ->
+    let item = context.resolving in
+    ignore
+      (emit t
+         (Stack_resolved
+            { stack_id = item.origin_stack_id
+            ; card_name = item.card_name
+            ; controller = item.controller
+            ; effect_summary = Option.value context.final_summary ~default:summary
+            ; deeds = List.rev context.deeds_rev
+            })
+       : Ids.Event_seq.t))
 ;;

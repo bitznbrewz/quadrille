@@ -2009,10 +2009,12 @@ let%expect_test "Item 3: Kambal & Polluted Bonds drain only the triggering oppon
      Cr_engine.apply_action eng3 Seat_1 (Choose_legal_index { index = idx; mana_constraint = None })
      |> Result.ok_or_failwith
    | _ -> assert false);
-  ignore
-    (pass_until_phase_or_prompt eng3 ~stop_on:(fun _ _ ->
-       List.is_empty (Cr_engine.Inspect.stack_labels eng3))
-     : Engine_intf.Step_result.t);
+  (match pass_until_phase_or_prompt eng3 ~stop_on:(fun _ -> function
+           | Priority _ -> false
+           | _ -> true) with
+   | Needs_decision { seat = Seat_1; prompt = Choose_options
+         { options = [ "Decline"; "Pay 1 life and draw 1" ]; _ }; _ } -> ()
+   | _ -> assert false);
   Cr_engine.apply_action eng3 Seat_1 (Choose_option_indices [ 1 ]) |> Result.ok_or_failwith;
   printf
     "Niv-Mizzet tap (Seat_1): %d/%d/%d/%d (Seat_1 hand +%d via Niv-Mizzet trigger)\n"
@@ -2479,10 +2481,11 @@ let%expect_test "Item 11: Path to Exile only fetches true basic lands; effect/MD
      Cr_engine.apply_action eng Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
      |> Result.ok_or_failwith
    | _ -> assert false);
-  ignore
-    (pass_until_phase_or_prompt eng ~stop_on:(fun _ _ ->
-       List.is_empty (Cr_engine.Inspect.stack_labels eng))
-     : Engine_intf.Step_result.t);
+  (match pass_until_phase_or_prompt eng ~stop_on:(fun _ -> function
+           | Priority _ -> false
+           | _ -> true) with
+   | Needs_decision { seat = Seat_1; prompt = Choose_options { header = "Search for a land"; _ }; _ } -> ()
+   | _ -> assert false);
   Cr_engine.apply_action eng Seat_1 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
   let seat1_bf_lands =
     Cr_engine.Inspect.battlefield eng
@@ -3357,10 +3360,11 @@ let%expect_test "Review 2 Items 4 & 6: Dead player's Grasp-exiled permanent neve
      Cr_engine.apply_action eng2 Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
      |> Result.ok_or_failwith
    | _ -> assert false);
-  ignore
-    (pass_until_phase_or_prompt eng2 ~stop_on:(fun _ _ ->
-       List.is_empty (Cr_engine.Inspect.stack_labels eng2))
-     : Engine_intf.Step_result.t);
+  (match pass_until_phase_or_prompt eng2 ~stop_on:(fun _ -> function
+           | Priority _ -> false
+           | _ -> true) with
+   | Needs_decision { seat = Seat_0; prompt = Choose_options { header = "Choose the entering permanent's controller"; _ }; _ } -> ()
+   | _ -> assert false);
   Cr_engine.apply_action eng2 Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
   let pend_ctrl_before = pend.controller in
   Cr_engine.Inspect.set_life eng2 Seat_1 0;
@@ -5079,6 +5083,11 @@ let%expect_test "Phase 2 Review Cycle 3 regression (L1): bouncing opponent's Com
      Cr_engine.apply_action eng Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
      |> Result.ok_or_failwith;
      Cr_engine.Inspect.resolve_all_stack eng
+   | _ -> assert false);
+  [%test_eq: Zone.t] Battlefield liesa_cmd.zone;
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_1; prompt = Choose_options { options = "Command zone" :: _; _ }; _ } ->
+     Cr_engine.apply_action eng Seat_1 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith
    | _ -> assert false);
   Cr_engine.invariant eng;
   let redirected_to_cz = Zone.equal liesa_cmd.zone Command in

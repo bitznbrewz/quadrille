@@ -328,7 +328,7 @@ let lose_life
           then Event.Life_change_cause.Life_payment
           else (
             match t.resolving_stack_context with
-            | Some (sid, actor, sname, _) when not (Seat.equal actor seat) ->
+            | Some { resolving = { origin_stack_id = sid; controller = actor; card_name = sname; _ }; _ } when not (Seat.equal actor seat) ->
               Event.Life_change_cause.Effect_life_loss
                 { actor; source_name = sname; stack_id = Some sid }
             | _ -> Event.Life_change_cause.Unattributed)
@@ -866,13 +866,15 @@ let move_one
   ?(is_cost = false)
   ?activating
   ?prepared_destination
+  ?(return_commander = false)
+  ?(on_grasp_leave = fun id -> return_grasp_exiles t [ id ])
   ()
   =
   let from_zone = obj.zone in
   let final_to_zone =
     match prepared_destination with
     | Some zone -> zone
-    | None -> destination ~rules:(collect_replacement_rules t ()) obj to_zone
+    | None -> destination ~rules:(collect_replacement_rules t ~return_commander ()) obj to_zone
   in
   (* Fire LTB / dies triggers while object is still leaving battlefield *)
   let leaving_bf = Zone.equal from_zone Battlefield in
@@ -887,11 +889,11 @@ let move_one
          || Zone.equal final_to_zone Command)
   then (
     match t.resolving_stack_context with
-    | Some (_, actor, _, deeds_ref) when not (Seat.equal actor obj.owner) ->
-      deeds_ref
-      := Event.Resolution_deed.Removed_permanent
+    | Some context when not (Seat.equal context.resolving.controller obj.owner) ->
+      context.deeds_rev
+      <- Event.Resolution_deed.Removed_permanent
            { victim = obj.owner; card_name = obj.oracle.name }
-         :: !deeds_ref
+         :: context.deeds_rev
     | _ -> ());
   if leaving_bf
   then (
@@ -938,7 +940,7 @@ let move_one
    | Command -> owner_p.command_zone <- obj.id :: owner_p.command_zone
    | Stack | Outside_game -> ());
   if leaving_bf && String.equal obj.oracle.name "Grasp of Fate" then
-    return_grasp_exiles t [ obj.id ];
+    on_grasp_leave obj.id;
   (* CR 903.9a: Commander entering graveyard or exile is eligible for return to CZ on next
      SBA *)
   if obj.is_commander
@@ -1010,6 +1012,72 @@ let move_object_to_zone t (obj : Cr_object.t) ~to_zone ?to_top ?from_destroy ?is
   in
   if control_ended then ignore (update_control t ~before : Ids.Card_instance_id.Set.t);
   dest
+;;
+
+(* CR 101.4, 903.9. Gather the decisions before a simultaneous event. A
+   later player knows earlier public choices, but not cards in hidden zones.
+   Both the public-zone SBA and hand/library replacement use the owner. *)
+let choose_command_zones t ~during_sba candidates finish =
+  let rec collect announced selected = function
+    | [] -> finish (List.rev selected)
+    | ((obj : Cr_object.t), zone) :: rest ->
+      let name = obj.oracle.name in
+      let dest = Zone.to_string zone in
+      let question, alternative =
+        if during_sba then
+          sprintf "Move %s from %s to the command zone?" name dest, "Leave in " ^ dest
+        else
+          sprintf "Move %s to the command zone instead of your %s?" name dest, "Put into " ^ dest
+      in
+      let header = String.concat ~sep:"\n" (List.rev (question :: announced)) in
+      choose_one ~suspend_sbas:true t obj.owner header [ "Command zone"; alternative ] (fun i ->
+        let announced =
+          match obj.zone with
+          | Hand | Library -> announced
+          | _ ->
+            sprintf "%s chose %s for %s." (Seat.to_string obj.owner)
+              (if i = 0 then "command zone" else dest) name :: announced
+        in
+        collect announced (if i = 0 then obj :: selected else selected) rest)
+  in
+  match candidates with
+  | [] -> finish []
+  | _ ->
+    let ordered = List.concat_map (apnap_order_in_game t ~active:t.active_seat) ~f:(fun seat ->
+      List.filter candidates ~f:(fun ((obj : Cr_object.t), _) -> Seat.equal seat obj.owner))
+    in
+    collect [] [] ordered
+;;
+
+(* CR 610.3, 303.4f. An Aura returning when Grasp leaves cannot
+   enchant another permanent departing in that same event. *)
+let move_group t ~before moves ~f =
+  let grasps = ref [] in
+  let on_grasp_leave id = grasps := id :: !grasps in
+  let control_ended = List.fold moves ~init:false ~f:(fun changed move ->
+    let _, ended = f ~on_grasp_leave move in
+    ended || changed)
+  in
+  if control_ended then ignore (update_control t ~before : Ids.Card_instance_id.Set.t);
+  return_grasp_exiles t !grasps
+;;
+
+(* CR 903.9b precedes the move, unlike the graveyard/exile choice. Keep
+   every object in its old zone until all owners have answered. *)
+let move_cards t ?(to_top = true) moves =
+  let candidates = List.filter moves ~f:(fun ((obj : Cr_object.t), zone) ->
+    obj.is_commander && not (Zone.equal obj.zone zone)
+    && (Zone.equal zone Hand || Zone.equal zone Library))
+  in
+  choose_command_zones t ~during_sba:false candidates (fun returns ->
+    let before =
+      if List.exists moves ~f:(fun ((obj : Cr_object.t), _) -> Zone.equal obj.zone Battlefield)
+      then evaluate_battlefield t
+      else Ids.Card_instance_id.Map.empty
+    in
+    move_group t ~before moves ~f:(fun ~on_grasp_leave ((obj : Cr_object.t), to_zone) ->
+      let return_commander = List.exists returns ~f:(fun o -> Ids.Card_instance_id.equal o.id obj.id) in
+      move_one t ~before obj ~to_zone ~to_top ~return_commander ~on_grasp_leave ()))
 ;;
 
 let matches_filter t ~eval eff ~target_obj ~target_eval =
@@ -1368,7 +1436,7 @@ and deal_damage
                  { attacker = source_controller; trample }
              else (
                let stack_id =
-                 Option.map t.resolving_stack_context ~f:(fun (sid, _, _, _) -> sid)
+                 Option.map t.resolving_stack_context ~f:(fun ctx -> ctx.resolving.origin_stack_id)
                in
                Event.Life_change_cause.Noncombat_damage
                  { actor = source_controller; source_name; stack_id })
@@ -1461,7 +1529,7 @@ and deal_damage
               <- Some
                    ( source_controller
                    , source_name
-                   , Option.map t.resolving_stack_context ~f:(fun (sid, _, _, _) -> sid)
+                   , Option.map t.resolving_stack_context ~f:(fun ctx -> ctx.resolving.origin_stack_id)
                    )
             else victim.last_noncombat_damage_source <- None;
             if lifelink
@@ -1745,7 +1813,7 @@ let eliminate_losing_players t =
           | Some o -> Zone.equal o.zone Outside_game
         in
         if obj_removed then clear_pending_prompt ()
-      | Some (Resume_choice _ | Choose_library_order _ | Choose_equipment _ | Choose_library_end _ | Choose_waker_card _) -> ()
+      | Some (Resume_choice _) -> ()
     );
     Option.iter t.opening ~f:(fun op ->
       (* A departing player can have a private bottom choice even when a
@@ -1778,12 +1846,9 @@ let put_in_graveyard_together t ~from_destroy ~is_cost victims =
       if Zone.equal dest Graveyard then death_triggers t ~before obj;
       obj, dest)
     in
-    let changed = List.fold moves ~init:false ~f:(fun changed (obj, dest) ->
-      let _, ended = move_one t ~before obj ~to_zone:Graveyard ~from_destroy ~is_cost
-          ~prepared_destination:dest () in
-      ended || changed)
-    in
-    if changed then ignore (update_control t ~before : Ids.Card_instance_id.Set.t))
+    move_group t ~before moves ~f:(fun ~on_grasp_leave (obj, dest) ->
+      move_one t ~before obj ~to_zone:Graveyard ~from_destroy ~is_cost
+        ~prepared_destination:dest ~on_grasp_leave ()))
 ;;
 
 let sacrifice_together t ?(is_cost = false) victims =
@@ -1805,7 +1870,7 @@ let destroy_permanents t ?(bypass_indestructible = false) ?cause objects =
   let cause =
     match cause, t.resolving_stack_context with
     | Some cause, _ -> cause
-    | None, Some (sid, actor, sname, _) ->
+    | None, Some { resolving = { origin_stack_id = sid; controller = actor; card_name = sname; _ }; _ } ->
       Event.Destroy_cause.Effect { actor; source_name = sname; stack_id = Some sid }
     | None, None -> Combat_or_sba
   in
@@ -1880,34 +1945,22 @@ let event_in_progress t =
   | Rule_action | During_resolution _ | Replacement _ -> true
 ;;
 
-(* CR 903.9a, 704.6d, 101.4. Consume eligibility at the first check, even
-   when the owner declines. A flicker may already have moved the commander
-   away, or into the other public zone, before that check. Collect all
-   decisions in APNAP order before moving any of the commanders. *)
+(* Consume eligibility at the first check even if the owner declines.
+   A flicker may have moved the same card again before the check. *)
 let choose_commander_returns t finish =
   match t.commanders_pending_cz_sba with
   | [] -> finish []
   | ids ->
     t.commanders_pending_cz_sba <- [];
-    let pending =
+    let candidates =
       List.dedup_and_sort ids ~compare:Ids.Card_instance_id.compare
-      |> List.filter_map ~f:(find_obj t)
+      |> List.filter_map ~f:(fun id ->
+        match find_obj t id with
+        | Some obj when Zone.equal obj.zone Graveyard || Zone.equal obj.zone Exile ->
+          Some (obj, obj.zone)
+        | _ -> None)
     in
-    let owners = apnap_order_in_game t ~active:t.active_seat in
-    let eligible = List.concat_map owners ~f:(fun seat ->
-      List.filter pending ~f:(fun (obj : Cr_object.t) ->
-        Seat.equal obj.owner seat && (Zone.equal obj.zone Graveyard || Zone.equal obj.zone Exile)))
-    in
-    let rec collect returns = function
-      | [] -> finish (List.rev returns)
-      | (obj : Cr_object.t) :: rest ->
-        let zone = Zone.to_string obj.zone in
-        choose_one ~suspend_sbas:true t obj.owner
-          (sprintf "Move %s from %s to the command zone?" obj.oracle.name zone)
-          [ "Command zone"; "Leave in " ^ zone ]
-          (fun i -> collect (if i = 0 then obj :: returns else returns) rest)
-    in
-    collect [] eligible
+    choose_command_zones t ~during_sba:true candidates finish
 ;;
 
 (** State-Based Actions (CR 704) looped to fixed point, including CR 903.9a commander
@@ -1918,7 +1971,7 @@ let run_sbas t =
   let any_changed = ref false in
   let seen_states = ref [] in
   let iters = ref 0 in
-  while !changed && not (event_in_progress t) do
+  while !changed && Option.is_none t.outcome && not (event_in_progress t) do
     incr iters;
     List.iter t.battlefield ~f:(fun id ->
       let obj = obj_exn t id in
@@ -1939,6 +1992,9 @@ let run_sbas t =
         ();
     seen_states := snap :: !seen_states;
     changed := eliminate_losing_players t;
+    (* CR 104.2a. No surviving player makes a further choice if their last
+       opponent just lost. *)
+    if !changed then ignore (check_game_over t : Event.Game_outcome.t option);
     (* 2. CR 704.5d / CR 111.8: Tokens in non-battlefield zones cease to exist and reset
        to Outside_game so they can never be returned by LTB exile triggers. *)
     List.iter (all_seats t) ~f:(fun s ->
@@ -1961,7 +2017,9 @@ let run_sbas t =
       p.hand <- drop_tokens p.hand;
       p.library <- drop_tokens p.library;
       p.command_zone <- drop_tokens p.command_zone);
-    choose_commander_returns t (fun returns ->
+    (* A departure can return an Aura and suspend its entry. Leave any
+       commander eligibility intact until that event is complete. *)
+    if Option.is_none t.outcome && not (event_in_progress t) then choose_commander_returns t (fun returns ->
     List.iter returns ~f:(fun obj ->
       ignore (move_object_to_zone t obj ~to_zone:Command () : Zone.t);
       changed := true);

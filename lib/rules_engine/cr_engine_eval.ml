@@ -303,7 +303,7 @@ let has_active_perm_named t ?controller name =
 (* CR 614–616 Replacement Effect Collection *)
 (* ========================================================================= *)
 
-let collect_replacement_rules t ?etb_obj_id () : Cr_replacement.Rule.t list =
+let collect_replacement_rules t ?etb_obj_id ?(return_commander = false) () : Cr_replacement.Rule.t list =
   let eval = evaluate_battlefield t in
   let rules = ref [] in
   let rid = ref 1 in
@@ -313,7 +313,9 @@ let collect_replacement_rules t ?etb_obj_id () : Cr_replacement.Rule.t list =
     rules := ({ Cr_replacement.Rule.id; label; kind } : Cr_replacement.Rule.t) :: !rules
   in
   (* Built-in game rules *)
-  add "Commander hand/library to command zone (CR 903.9b)" Commander_hand_or_library_to_cz;
+  (* CR 903.9b is optional. The zone action asks the owner before applying it. *)
+  if return_commander then
+    add "Commander hand/library to command zone (CR 903.9b)" Commander_hand_or_library_to_cz;
   add "Stun counter replaces untap" Stun_counter_replaces_untap;
   (* Player-level temporary protections *)
   List.iter (all_seats t) ~f:(fun s ->

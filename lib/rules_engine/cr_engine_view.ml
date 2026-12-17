@@ -14,6 +14,18 @@ module Dsl = Cr_card_dsl
 
 let set_check_invariants t b = t.check_invariants <- b
 
+(* The pending continuation owns the item removed by resolve_top_of_stack.
+   Spells and abilities stay visible through the last instruction (CR 608.2n). *)
+let visible_stack t =
+  match pending_choice_origin t with
+  | During_resolution { resolving = item; _ } | Replacement (_, Some { resolving = item; _ }) ->
+    (match item.kind with
+     | Spell { obj_id; is_copy = false; _ } when not (Zone.equal (obj_exn t obj_id).zone Stack) ->
+       t.stack
+     | Spell _ | Triggered _ | Activated _ -> item :: t.stack)
+  | _ -> t.stack
+;;
+
 let invariant (t : t) : unit =
   Invariant.invariant
     t
@@ -131,7 +143,7 @@ let invariant (t : t) : unit =
            check b.blocker attack.defender)
        | _ -> ());
       let seen_stack_ids = ref Ids.Stack_item_id.Set.empty in
-      List.iter t.stack ~f:(fun item ->
+      List.iter (visible_stack t) ~f:(fun item ->
         assert (not (Set.mem !seen_stack_ids item.stack_id));
         seen_stack_ids := Set.add !seen_stack_ids item.stack_id;
         assert (Ids.Stack_item_id.(item.stack_id < t.next_stack_id));
@@ -157,15 +169,8 @@ let invariant (t : t) : unit =
           assert (Zone.equal o.zone Stack);
           record_active ~where:"stack" obj_id
         | Spell { is_copy = true; _ } | Triggered _ | Activated _ -> ());
-      (* The resolving spell has been popped from [t.stack], but is still
-         in its source zone until its entry replacement choices are made. *)
       (match pending_choice_origin t with
-       | Replacement (Entry id, context) ->
-         let obj = obj_exn t id in
-         assert (not (Zone.equal obj.zone Battlefield));
-         if Zone.equal obj.zone Stack then (
-           assert (Option.is_some context);
-           record_active ~where:"resolving permanent" id)
+       | Replacement (Entry id, _) -> assert (not (Zone.equal (obj_exn t id).zone Battlefield))
        | _ -> ());
       (* @deterministic-order-ok: order-independent invariant assertion *)
       Hashtbl.iteri t.objects ~f:(fun ~key ~data:o ->
@@ -214,11 +219,7 @@ let invariant (t : t) : unit =
            | Choose_x_spell_cast _
            | Choose_x_ability_activate _
            | Choose_activation_payment _
-           | Choose_library_end _
-           | Choose_waker_card _
            | Resume_choice _
-           | Choose_library_order _
-           | Choose_equipment _
            | Choose_vivi_mana _ )
        | None -> ());
       if Option.is_some t.pending_continuation && Option.is_none t.pending_prompt
@@ -373,7 +374,7 @@ let project_for_seat t for_seat : View.Seat_view.t =
       | _ -> None)
   in
   let stack =
-    List.map t.stack ~f:(fun s : View.Stack_entry_view.t ->
+    List.map (visible_stack t) ~f:(fun s : View.Stack_entry_view.t ->
       { stack_id = s.stack_id
       ; source_card_id = s.source_card_id
       ; controller = s.controller
@@ -798,10 +799,10 @@ module Inspect = struct
       Map.set acc ~key ~data)
   ;;
 
-  let stack_labels t = List.map t.stack ~f:(fun s -> s.card_name)
+  let stack_labels t = List.map (visible_stack t) ~f:(fun s -> s.card_name)
 
   let stack_entries t : Stack_item_info.t list =
-    List.map t.stack ~f:(fun s : Stack_item_info.t ->
+    List.map (visible_stack t) ~f:(fun s : Stack_item_info.t ->
       { stack_id = s.stack_id
       ; source_card_id = s.source_card_id
       ; controller = s.controller

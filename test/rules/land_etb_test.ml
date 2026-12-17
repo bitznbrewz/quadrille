@@ -512,7 +512,10 @@ let%test_unit "Multiple tapped lands never spend the same life twice or lose a n
             [%test_eq: string] header name;
             [%test_eq: Ids.Card_instance_id.t list] (library ()) before;
             List.iter fields ~f:(fun field -> assert (Zone.equal field.zone Library));
-            assert (List.is_empty (I.stack_entries t) && I.is_alive t Seat_0);
+            (* The resolving spell remains on the stack. No landfall trigger
+               can be put there during the entry choices. *)
+            [%test_eq: string list] [ ramp.name ] (I.stack_labels t);
+            assert (I.is_alive t Seat_0);
             choose t [ (if pay then sprintf "Pay %d life" cost else "Enter tapped") ];
             if pay then life - cost else life))
       in

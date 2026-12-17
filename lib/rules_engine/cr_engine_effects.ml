@@ -44,7 +44,7 @@ let add_eot_effect t ~source_id ~source_controller ~filter ~modification =
   match modification with
   | Cr_layers.Modification.Modify_pt (_, dt) when dt < 0 ->
     (match t.resolving_stack_context with
-     | Some (sid, actor, sname, _) ->
+     | Some { resolving = { origin_stack_id = sid; controller = actor; card_name = sname; _ }; _ } ->
        t.effect_provenance
        <- Map.set t.effect_provenance ~key:id ~data:(actor, sname, Some sid)
      | None -> ())
@@ -141,12 +141,21 @@ let rec resolve_effect
       ~source_controller ~source_name:name ~target ~amount ~is_combat:false
       ~deathtouch:(has Deathtouch) ~lifelink:(has Lifelink) ()
   in
+  let report text =
+    Option.iter t.resolving_stack_context ~f:(fun context -> context.final_summary <- Some text)
+  in
   let gift = match choice with Promised_gift s -> Some s | _ -> None in
   let transfer changes =
     grant_control t ~source_id ~source_controller:controller ~duration:Permanent_indefinite changes
   in
-  let move ?(top = true) zone id =
-    ignore (move_object_to_zone t (obj_exn t id) ~to_zone:zone ~to_top:top () : Zone.t)
+  let moves ?(top = true) zone ids =
+    move_cards t ~to_top:top (List.map ids ~f:(fun id -> obj_exn t id, zone))
+  in
+  let move zone id = moves zone [ id ] in
+  let return_to_hand (obj : Cr_object.t) =
+    move Hand obj.id;
+    if obj.is_commander then after_choice t (fun () ->
+      report (sprintf "Returned %s to %s" obj.oracle.name (Zone.to_string obj.zone)))
   in
   let wipe ~exile victims =
     if exile then (
@@ -168,8 +177,8 @@ let rec resolve_effect
   in
   let search zone max ids =
     choose_cards t controller "Search your library" ~min:0 ~max ids (fun picks ->
-      List.iter picks ~f:(move zone);
-      p.library <- shuffle_ids t.rng p.library)
+      moves zone picks;
+      after_choice t (fun () -> p.library <- shuffle_ids t.rng p.library))
   in
   match eff with
   | Nop -> "Resolved"
@@ -534,39 +543,34 @@ let rec resolve_effect
      | Some (Permanent tid) ->
        (match find_obj t tid with
         | Some victim when Zone.equal victim.zone Battlefield ->
-          ignore (move_object_to_zone t victim ~to_zone:Hand () : Zone.t);
+          return_to_hand victim;
           sprintf "Returned %s to hand" victim.oracle.name
         | _ -> "Target left battlefield")
      | Some (Stack_item sid) ->
        (match List.find t.stack ~f:(fun s -> Ids.Stack_item_id.equal s.stack_id sid) with
         | Some item ->
-          t.stack
-          <- List.filter t.stack ~f:(fun s ->
-               not (Ids.Stack_item_id.equal s.stack_id sid));
           (match item.kind with
-           | Spell { obj_id; is_copy = false; _ } ->
-             ignore (move_object_to_zone t (obj_exn t obj_id) ~to_zone:Hand () : Zone.t)
+           | Spell { obj_id; is_copy = false; _ } -> move Hand obj_id
            | _ -> ());
-          sprintf "Returned %s from stack to hand" item.card_name
+          after_choice t (fun () ->
+            t.stack <- List.filter t.stack ~f:(fun s -> not (Ids.Stack_item_id.equal s.stack_id sid)));
+          sprintf "Returned %s from the stack" item.card_name
         | None -> "Target spell gone")
      | _ -> "No target")
   | Waker_choose_card ->
     let ids = List.take p.library 2 in
-    if not (List.is_empty ids) then (
-      let options = List.map ids ~f:(fun id -> (obj_exn t id).oracle.name) in
-      t.pending_prompt <- Some (controller, Choose_options
-        { header = "Waker of Waves — put one card into your hand"; min_choices = 1; max_choices = 1; options });
-      t.pending_continuation <- Some (Choose_waker_card ids));
+    let options = List.map ids ~f:(fun id -> (obj_exn t id).oracle.name) in
+    choose_one t controller "Waker of Waves — put one card into your hand" options (fun chosen ->
+      move_cards t (List.mapi ids ~f:(fun i id ->
+        obj_exn t id, if i = chosen then Zone.Hand else Graveyard)));
     "Looked at the top two cards"
   | Tuck_target_to_library ->
     (match target with
      | Some (Permanent tid) ->
        (match find_obj t tid with
         | Some victim when Zone.equal victim.zone Battlefield ->
-          t.pending_prompt <- Some (victim.owner, Choose_options
-            { header = "Put " ^ victim.oracle.name ^ " on top or bottom of your library?"
-            ; min_choices = 1; max_choices = 1; options = [ "Top"; "Bottom" ] });
-          t.pending_continuation <- Some (Choose_library_end tid);
+          choose_one t victim.owner ("Put " ^ victim.oracle.name ^ " on top or bottom of your library?")
+            [ "Top"; "Bottom" ] (fun i -> moves ~top:(i = 0) Library [ tid ]);
           "Owner chooses top or bottom"
         | _ -> "Target left battlefield")
      | _ -> "No target")
@@ -610,8 +614,8 @@ let rec resolve_effect
         attacking t id && not (obj_exn t id).phased_out
         && Option.exists (Map.find eval id) ~f:Evaluated_characteristics.is_creature)
     in
-    List.iter attackers ~f:(move Hand);
-    sprintf "Returned %d attackers to hand" (List.length attackers)
+    moves Hand attackers;
+    sprintf "Returned %d attacker(s)" (List.length attackers)
   | Mana_geyser ->
     let amount = Map.counti eval ~f:(fun ~key:id ~data:ev ->
       not (Seat.equal ev.controller controller)
@@ -632,9 +636,8 @@ let rec resolve_effect
                    || not (Evaluated_characteristics.is_historic ev)) -> Some obj
         | _ -> None)
     in
-    List.iter victims ~f:(fun obj ->
-      ignore (move_object_to_zone t obj ~to_zone:Hand () : Zone.t));
-    sprintf "Returned %d permanent(s) to hand" (List.length victims)
+    move_cards t (List.map victims ~f:(fun obj -> obj, Zone.Hand));
+    sprintf "Returned %d permanent(s)" (List.length victims)
   | Counter_target_spell { unless_pay; give_tokens; arcane_denial } ->
     (match target with
      | Some (Stack_item sid) ->
@@ -817,11 +820,10 @@ let rec resolve_effect
           && not (obj_exn t id).phased_out))
     in
     choose_cards t controller "Return a land you control to its owner's hand"
-      ~min:1 ~max:1 lands (List.iter ~f:(move Hand));
+      ~min:1 ~max:1 lands (moves Hand);
     source_name
   | Return_land_to_hand ->
-    if source_present () then
-      ignore (move_object_to_zone t (obj_exn t source_id) ~to_zone:Hand () : Zone.t);
+    if source_present () then move Hand source_id;
     "Returned land to hand"
   | Untap_enchanted ->
     let enchanted =
@@ -883,9 +885,14 @@ let rec resolve_effect
           sprintf "%s (#%d, %s)" o.oracle.name (Ids.Card_instance_id.to_int id)
             (Sexp.to_string (Zone.sexp_of_t o.zone))) @ [ "Decline" ]
     in
-    if List.length options > 1 then (
-      t.pending_prompt <- Some (controller, Choose_options { header; min_choices = 1; max_choices = 1; options });
-      t.pending_continuation <- Some (Choose_equipment (choice, ids)));
+    if List.length options > 1 then
+      choose_one t controller header options (fun i ->
+        match choice, List.nth ids i with
+        | Draw_optional, _ when i = 0 -> draw_one t controller
+        | Attach_to_soldier tid, Some id -> attach_equipment t (obj_exn t id) (Some tid)
+        | Put_equipment, Some id ->
+          enter_battlefield_object t (obj_exn t id) ~controller ~aura_target:None ()
+        | _ -> ());
     header
   | Nahiri_blade ->
     ignore (create_token t ~controller
@@ -1272,13 +1279,13 @@ let rec resolve_effect
        && pred (obj_exn t id).oracle) with
      | Some gid ->
        let obj = obj_exn t gid in
-       ignore (move_object_to_zone t obj ~to_zone:Hand () : Zone.t);
+       return_to_hand obj;
        sprintf "Returned %s from graveyard to hand" obj.oracle.name
      | None -> "No matching card in graveyard")
   | Return_gy_instant_or_sorcery_to_top ->
     (match target with
      | Some (Permanent gid) when List.mem p.graveyard gid ~equal:Ids.Card_instance_id.equal ->
-       ignore (move_object_to_zone t (obj_exn t gid) ~to_zone:Library ~to_top:true () : Zone.t)
+       move Library gid
      | _ -> ());
     source_name
   | Exile_target_gy ->
@@ -1318,25 +1325,27 @@ let rec resolve_effect
   | Expressive_iteration ->
     let top = List.take p.library 3 in
     choose_cards t controller "Put one card into your hand" ~min:1 ~max:1 top (fun hand ->
-      List.iter hand ~f:(move Hand);
-      let rest = remaining top hand in
-      choose_cards t controller "Put one card on the bottom" ~min:1 ~max:1 rest (fun bottom ->
-        List.iter bottom ~f:(move ~top:false Library);
-        List.iter (remaining rest bottom) ~f:(fun id ->
-          move Exile id;
-          (obj_exn t id).exiled_playable_by <- Some (controller, t.turn))));
+      moves Hand hand;
+      after_choice t (fun () ->
+        let rest = remaining top hand in
+        choose_cards t controller "Put one card on the bottom" ~min:1 ~max:1 rest (fun bottom ->
+          moves ~top:false Library bottom;
+          List.iter (remaining rest bottom) ~f:(fun id ->
+            move Exile id;
+            (obj_exn t id).exiled_playable_by <- Some (controller, t.turn)))));
     source_name
   | Dig_through_time ->
     let top, rest = split_n p.library 7 in
     choose_cards t controller "Put two cards into your hand" ~min:2 ~max:2 top (fun picks ->
-      List.iter picks ~f:(move Hand);
-      order "Order remaining cards on the bottom" (remaining top picks)
-        (fun bottom -> p.library <- rest @ bottom));
+      moves Hand picks;
+      after_choice t (fun () ->
+        order "Order remaining cards on the bottom" (remaining top picks)
+          (fun bottom -> p.library <- rest @ bottom)));
     source_name
   | Brainstorm ->
     draw 3;
     choose_cards t controller "Return two cards, top first" ~min:2 ~max:2 p.hand
-      (fun ids -> List.iter (List.rev ids) ~f:(move Library));
+      (fun ids -> moves Library (List.rev ids));
     source_name
   | Ponder ->
     let top, rest = split_n p.library 3 in
@@ -1349,8 +1358,8 @@ let rec resolve_effect
   | Valakut_awakening ->
     choose_cards t controller "Select cards for the bottom in order" ~min:0 ~max:(List.length p.hand)
       p.hand (fun ids ->
-        List.iter ids ~f:(move ~top:false Library);
-        draw (List.length ids + 1));
+        moves ~top:false Library ids;
+        after_choice t (fun () -> draw (List.length ids + 1)));
     source_name
   | Sea_gate_restoration ->
     let n = List.length p.hand + 1 in
@@ -1465,27 +1474,21 @@ let rec resolve_effect
        (match find_obj t tid with
         | Some victim when Zone.equal victim.zone Battlefield ->
           let owner = victim.owner in
-          ignore (move_object_to_zone t victim ~to_zone:Library () : Zone.t);
-          let op = player t owner in
-          op.library <- shuffle_ids t.rng op.library;
-          (match op.library with
-           | top_id :: _ ->
-             let top = obj_exn t top_id in
-             if Card.Oracle_card.is_permanent top.oracle
-             then (
-               Cr_engine_zones.enter_battlefield_object
-                 t
-                 top
-                 ~controller:owner
-                 ~aura_target:None
-                 ();
-               sprintf "Chaos Warped %s into %s" victim.oracle.name top.oracle.name)
-             else
-               sprintf
-                 "Chaos Warped %s (revealed nonpermanent %s)"
-                 victim.oracle.name
-                 top.oracle.name
-           | [] -> "Chaos Warped (empty library)")
+          move Library tid;
+          after_choice t (fun () ->
+            let op = player t owner in
+            op.library <- shuffle_ids t.rng op.library;
+            match op.library with
+            | top_id :: _ ->
+              let top = obj_exn t top_id in
+              if Card.Oracle_card.is_permanent top.oracle then (
+                report (sprintf "Chaos Warped %s into %s" victim.oracle.name top.oracle.name);
+                enter_battlefield_object t top ~controller:owner ~aura_target:None ())
+              else
+                report (sprintf "Chaos Warped %s (revealed nonpermanent %s)"
+                          victim.oracle.name top.oracle.name)
+            | [] -> report "Chaos Warped (empty library)");
+          source_name
         | _ -> "Target left battlefield")
      | _ -> "No target")
   | Gifts_ungiven ->
@@ -1499,9 +1502,10 @@ let rec resolve_effect
          let finish () =
            choose_cards t opp "Gifts Ungiven — choose two for the graveyard" ~min:2 ~max:2
              (List.rev chosen) (fun grave ->
-               List.iter grave ~f:(move Graveyard);
-               List.iter (remaining chosen grave) ~f:(move Hand);
-               p.library <- shuffle_ids t.rng p.library)
+               move_cards t (List.map chosen ~f:(fun id ->
+                 obj_exn t id,
+                 if List.mem grave id ~equal:Ids.Card_instance_id.equal then Zone.Graveyard else Hand));
+               after_choice t (fun () -> p.library <- shuffle_ids t.rng p.library))
          in
          if List.length chosen = 4 then finish ()
          else choose_cards t controller "Gifts Ungiven — select another card or finish"
@@ -1655,14 +1659,15 @@ let rec resolve_effect
         with
         | Some cid ->
           let cobj = obj_exn t cid in
-          ignore (move_object_to_zone t cobj ~to_zone:Hand () : Zone.t);
+          move Hand cid;
           Option.value cobj.oracle.power ~default:0
         | None -> 0
       in
       if art_count >= 8 && returned_pow > 0
       then
-        List.iter (opponents_in_game t controller) ~f:(fun opp ->
-          lose_life t opp returned_pow ~reason:"Golbez, Crystal Collector" ());
+        after_choice t (fun () ->
+          List.iter (opponents_in_game t controller) ~f:(fun opp ->
+            lose_life t opp returned_pow ~reason:"Golbez, Crystal Collector" ()));
       sprintf "Golbez end step (%d artifacts; returned power %d)" art_count returned_pow)
     else sprintf "Golbez end step (%d artifacts < 4)" art_count
   | Astarion_end_step ->
@@ -1817,9 +1822,8 @@ let rec resolve_effect
        p.bauble_draws <- source_id :: p.bauble_draws;
        (match (player t s).library with
         | id :: _ ->
-          t.pending_prompt <- Some (controller, Choose_options
-            { header = "Mishra's Bauble — top card"; min_choices = 1; max_choices = 1
-            ; options = [ (obj_exn t id).oracle.name ] })
+          choose_one t controller "Mishra's Bauble — top card"
+            [ (obj_exn t id).oracle.name ] ignore
         | [] -> ())
      | _ -> ());
     "Looked at the top card"
@@ -1834,9 +1838,9 @@ let rec resolve_effect
     if not (List.is_empty orders) then (
       let options = List.map orders ~f:(fun ids ->
         List.map ids ~f:(fun id -> (obj_exn t id).oracle.name) |> String.concat ~sep:" → ") in
-      t.pending_prompt <- Some (controller, Choose_options
-        { header = "Sensei's Divining Top — choose order, top first"; min_choices = 1; max_choices = 1; options });
-      t.pending_continuation <- Some (Choose_library_order orders));
+      choose_one t controller "Sensei's Divining Top — choose order, top first" options (fun i ->
+        let order = List.nth_exn orders i in
+        p.library <- order @ List.drop p.library (List.length order)));
     "Looked at the top three cards"
   | Top_draw_and_tuck ->
     draw_one t controller;
@@ -1945,7 +1949,7 @@ let rec resolve_effect
   | Return_self_from_gy_to_hand ->
     (match find_obj t source_id with
      | Some o when same_source () && Zone.equal o.zone Graveyard ->
-       ignore (move_object_to_zone t o ~to_zone:Hand () : Zone.t);
+       return_to_hand o;
        sprintf "Returned %s to hand" o.oracle.name
      | _ -> "Card not in graveyard")
   | Revival_revenge ->
@@ -2123,7 +2127,7 @@ let rec resolve_effect
        | Battlefield ->
          enter_battlefield_together t ~force_tapped:tapped
            (List.map picks ~f:(fun id -> obj_exn t id, controller))
-       | Hand | Graveyard | Exile -> List.iter picks ~f:(move ~top:to_top to_zone)
+       | Hand | Graveyard | Exile -> moves ~top:to_top to_zone picks
        | Command | Stack | Outside_game -> ());
       (* Entry replacements can suspend the search again. Shuffle only once all
          entries finish, before the next instruction or Stack_resolved. *)

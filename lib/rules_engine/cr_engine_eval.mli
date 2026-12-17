@@ -25,6 +25,7 @@ val has_active_perm_named : t -> ?controller:Seat.t -> string -> bool
 val collect_replacement_rules
   :  t
   -> ?etb_obj_id:Ids.Card_instance_id.t
+  -> ?return_commander:bool
   -> unit
   -> Cr_replacement.Rule.t list
 
