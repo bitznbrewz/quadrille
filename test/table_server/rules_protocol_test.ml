@@ -1137,3 +1137,30 @@ let%expect_test "Rules_log.event_to_log_entry formats events cleanly and preserv
     [System] Game over — draw (turn limit 24 reached).
     |}]
 ;;
+
+let%test_unit "Revival stack preview keeps the selected cost and rules text without art" =
+  let decks =
+    Quadrille_rules.Deck.load_pod_json "../../data/playgroup_pod.json"
+    |> Result.ok_or_failwith
+  in
+  let physical =
+    List.concat_map decks ~f:(fun (_, (d : Quadrille_rules.Deck.t)) -> d.mainboard)
+    |> List.find_exn ~f:(fun c -> String.equal c.name "Revival")
+  in
+  let active =
+    { physical with
+      mana_cost = P_card.Mana_cost.make [ W; W ]
+    ; oracle_text =
+        "Return target creature card with mana value 3 or less from your graveyard to the battlefield."
+    }
+  in
+  let preview = Rules_deck.lookup_face_ref ~art_by_name:String.Map.empty ~physical in
+  let selected = preview active in
+  let face = List.hd_exn selected.faces in
+  [%test_eq: int] 2 selected.cmc;
+  [%test_eq: string] "{W/B}{W/B}" selected.mana_cost;
+  [%test_eq: string] selected.mana_cost face.mana_cost;
+  [%test_eq: string] active.oracle_text selected.oracle_text;
+  [%test_eq: string] selected.oracle_text face.oracle_text;
+  [%test_eq: int] 8 (preview physical).cmc
+;;

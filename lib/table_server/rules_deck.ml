@@ -204,3 +204,57 @@ let lookup_card_ref
     in
     if Bool.equal is_token fallback.is_token then fallback else { fallback with is_token }
 ;;
+
+(* Stack previews and rules-mode objects read the first face. Keep the
+   physical card and its art map intact for the next zone change. *)
+let show_face (card : Card_ref.t) (face : Card_face.t) =
+  { card with
+    name = face.name
+  ; type_line = face.type_line
+  ; mana_cost = face.mana_cost
+  ; oracle_text = face.oracle_text
+  ; power = face.power
+  ; toughness = face.toughness
+  ; loyalty = face.loyalty
+  ; faces = face :: List.filter card.faces ~f:(fun f -> not (String.equal f.name face.name))
+  }
+;;
+
+let lookup_face_ref ~art_by_name ~physical (active : P_card.Oracle_card.t) =
+  let lookup = lookup_card_ref ~art_by_name in
+  if P_card.Oracle_card.equal physical active
+  then lookup physical
+  else (
+    let card = lookup physical in
+    let displayed =
+      match List.find card.faces ~f:(fun face -> String.equal face.name active.name) with
+      | Some face -> show_face card face
+      | None -> lookup active
+    in
+    (* A physical split card may carry the combined value. The active
+       face has its own printed cost, including both halves of a hybrid pip. *)
+    let mana_cost =
+      match (Quadrille_rules.Cr_card_dsl.lookup active).mana_cost_override with
+      | Some cost -> Quadrille_rules.Cr_types.Cr_mana_cost.to_string cost
+      | None -> displayed.mana_cost
+    in
+    let oracle_text =
+      match card.faces with
+      | [ face ] when String.equal face.name active.name && not (String.is_empty active.oracle_text) ->
+        active.oracle_text
+      | _ -> displayed.oracle_text
+    in
+    let faces =
+      match displayed.faces with
+      | [] -> []
+      | first :: rest -> { first with mana_cost; oracle_text } :: rest
+    in
+    { displayed with
+      faces
+    ; mana_cost
+    ; oracle_text
+    ; cmc = P_card.Oracle_card.mana_value active
+    ; is_land = P_card.Oracle_card.is_land active
+    ; is_permanent = P_card.Oracle_card.is_permanent active
+    })
+;;

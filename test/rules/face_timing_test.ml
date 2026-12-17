@@ -281,6 +281,9 @@ let%test_unit "CR 709.3b. The cast half is public through resolution and the car
       in
       cast t Seat_0 ~target card;
       [%test_eq: string] name (Cr_object.current_face card).name;
+      [%test_eq: int]
+        (if back then 6 else 2)
+        (Card.Oracle_card.mana_value (Cr_object.current_face card));
       List.iter Seat.all ~f:(fun s ->
         let item = List.hd_exn (Cr_engine.project_for_seat t s).stack in
         [%test_eq: string] name item.card_name;
@@ -298,6 +301,7 @@ let%test_unit "CR 709.3b. The cast half is public through resolution and the car
       in
       [%test_eq: string list] [ name; name ] names;
       [%test_eq: string] printed (Cr_object.current_face card).name;
+      [%test_eq: int] 8 (Card.Oracle_card.mana_value (Cr_object.current_face card));
       [%test_eq: Zone.t] Graveyard card.zone;
       [%test_eq: Zone.t] (if back then Graveyard else Battlefield) bear.zone;
       [%test_eq: int] (if back then 20 else 40) (I.life t Seat_1)))

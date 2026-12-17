@@ -43,3 +43,12 @@ val lookup_card_ref
 val card_ref_to_enriched_oracle
   :  Card_ref.t
   -> Quadrille_protocol.Card.Oracle_card.t
+
+(** Put the selected face first for clients that preview face zero. *)
+val show_face : Card_ref.t -> Card_face.t -> Card_ref.t
+
+val lookup_face_ref
+  :  art_by_name:Card_ref.t String.Map.t
+  -> physical:Quadrille_protocol.Card.Oracle_card.t
+  -> Quadrille_protocol.Card.Oracle_card.t
+  -> Card_ref.t

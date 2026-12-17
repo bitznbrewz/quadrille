@@ -168,6 +168,7 @@ let%test_unit "Disguise announces a face-down creature, without the printed name
   let obj = hand t "Coveted Falcon" in
   I.add_mana t Seat_0 Colorless 3;
   A.activate t obj "Disguise";
+  assert (Option.is_none (snd (List.hd_exn (I.stack_entries_with_faces t))));
   List.iter (I.seats t) ~f:(fun seat ->
     let entry = List.hd_exn (Cr_engine.project_for_seat t seat).stack in
     [%test_eq: string] "Face-down creature — Disguise" (View.Stack_entry_view.label entry);
@@ -308,4 +309,24 @@ let%test_unit "CR 118.9b-d. Fierce Guardianship can still pay its mana cost, inc
                    ~substring:"Without paying its mana cost");
               settle t;
               [%test_eq: Zone.t] Graveyard spell.zone)))))
+;;
+
+let%test_unit "CR 113.7a. The public ability face survives a return to hand" =
+  let t = engine () in
+  let obj = hand t Face_timing_test.birgi in
+  let answer = I.put_in_hand t ~owner:Seat_1 (from_catalog "Boomerang") in
+  ignore (hand t "Grizzly Bears" : Cr_object.t);
+  I.add_mana t Seat_0 (Color R) 5;
+  I.add_mana t Seat_1 (Color U) 2;
+  A.activate t obj "Harnfel";
+  settle t;
+  A.activate t obj "Discard a card";
+  A.choose t [ "Grizzly Bears" ];
+  Storm_test.go t Seat_1;
+  cast t Seat_1 answer ~target:(Permanent obj.id);
+  ignore (until t (fun () -> Zone.equal obj.zone Hand) : Seat.t * Action.Prompt_kind.t);
+  [%test_eq: string] Face_timing_test.birgi (Cr_object.current_face obj).name;
+  let _, face = List.hd_exn (I.stack_entries_with_faces t) in
+  [%test_eq: string] Face_timing_test.harnfel (Option.value_exn face).name;
+  settle t
 ;;

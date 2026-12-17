@@ -41,6 +41,7 @@ let spell_form t (obj : Cr_object.t) ~use_overload =
   | false, Some (_, Revenge) when String.equal def.name "Revival" ->
     let face =
       { face with name = "Revival"
+      ; mana_cost = Card.Mana_cost.of_core (Cr_mana_cost.to_core printed)
       ; oracle_text =
           "Return target creature card with mana value 3 or less from your graveyard to the battlefield." }
     in

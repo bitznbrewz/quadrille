@@ -49,6 +49,7 @@ type source_snapshot =
 type ability_source =
   { source_id : Ids.Card_instance_id.t
   ; source_timestamp : Timestamp.t
+  ; public_face : Card.Oracle_card.t option
   ; mutable last_known : source_snapshot option
   }
 
@@ -85,6 +86,7 @@ type stack_kind =
       ; use_overload : bool
       ; x_value : int
       ; mana_value : int
+      ; public_face : Card.Oracle_card.t option
       ; prepared : Dsl.Effect.t option
       ; is_copy : bool
       }
@@ -417,7 +419,11 @@ let face_has_type t (face : Card.Oracle_card.t) typ =
 ;;
 
 let track_source (obj : Cr_object.t) =
-  { source_id = obj.id; source_timestamp = obj.timestamp; last_known = None }
+  { source_id = obj.id
+  ; source_timestamp = obj.timestamp
+  ; public_face = Option.some_if (not obj.face_down) (Cr_object.current_face obj)
+  ; last_known = None
+  }
 ;;
 
 let ability_source item =

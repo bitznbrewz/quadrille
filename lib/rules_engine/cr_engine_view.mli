@@ -67,6 +67,11 @@ module Inspect : sig
   val all_objects : t -> Cr_object.t Ids.Card_instance_id.Map.t
   val stack_labels : t -> string list
   val stack_entries : t -> Stack_item_info.t list
+
+  (** Face visible when the spell or ability was announced. The source may
+      have moved or changed faces since then. Face-down sources yield [None]. *)
+  val stack_entries_with_faces
+    : t -> (Stack_item_info.t * Card.Oracle_card.t option) list
   val combat_attackers : t -> (Ids.Card_instance_id.t * Seat.t) list
   val combat_blockers : t -> (Ids.Card_instance_id.t * Ids.Card_instance_id.t) list
   val standing_yield : t -> Seat.t -> Action.Standing_yield.t option

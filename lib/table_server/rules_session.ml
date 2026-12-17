@@ -1053,35 +1053,10 @@ let is_bot_seat t seat =
   seat >= 0 && seat < Array.length t.bot_configs && Option.is_some t.bot_configs.(seat)
 ;;
 
-(* Stack previews and rules-mode objects read the first face. Keep the
-   physical card and its art map intact for the next zone change. *)
-let show_face (card : Card_ref.t) (face : Card_face.t) =
-  { card with
-    name = face.name
-  ; type_line = face.type_line
-  ; mana_cost = face.mana_cost
-  ; oracle_text = face.oracle_text
-  ; power = face.power
-  ; toughness = face.toughness
-  ; loyalty = face.loyalty
-  ; faces = face :: List.filter card.faces ~f:(fun f -> not (String.equal f.name face.name))
-  }
-;;
-
 let object_card_ref t (obj : Cr_types.Cr_object.t) =
-  let lookup = Rules_deck.lookup_card_ref ~art_by_name:t.art_by_name in
-  match obj.copy_of with
-  | Some active when not obj.face_down ->
-    let physical = lookup obj.oracle in
-    (match List.find physical.faces ~f:(fun face -> String.equal face.name active.name) with
-     | Some face ->
-       { (show_face physical face) with
-         cmc = P_card.Oracle_card.mana_value active
-       ; is_land = P_card.Oracle_card.is_land active
-       ; is_permanent = P_card.Oracle_card.is_permanent active
-       }
-     | None -> lookup active)
-  | _ -> lookup obj.oracle
+  if obj.face_down then Rules_deck.lookup_card_ref ~art_by_name:t.art_by_name obj.oracle
+  else Rules_deck.lookup_face_ref ~art_by_name:t.art_by_name ~physical:obj.oracle
+         (Cr_types.Cr_object.current_face obj)
 ;;
 
 let apply_evaluated_characteristics
@@ -1099,7 +1074,7 @@ let apply_evaluated_characteristics
     let card =
       match List.find card.faces ~f:(fun face -> String.equal face.name ev.name) with
       | Some face when not (String.equal ev.name card.name) ->
-        show_face card face
+        Rules_deck.show_face card face
       | _ -> { card with name = ev.name }
     in
     let power =
@@ -1466,16 +1441,16 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
             (Cr_engine.Inspect.command_zone t.engine ps)
       })
   in
-  let stack_entries = Cr_engine.Inspect.stack_entries t.engine in
+  let stack_entries = Cr_engine.Inspect.stack_entries_with_faces t.engine in
   let stack =
-    List.map stack_entries ~f:(fun item ->
+    List.map stack_entries ~f:(fun (item, public_face) ->
       let label = P_stack.label item in
       let src_obj_opt = Cr_engine.Inspect.find_object t.engine item.source_card_id in
       let card_ref =
-        match src_obj_opt with
-        | Some obj when obj.face_down -> Card_ref.simple ~oracle_text:item.oracle_text item.card_name
-        | Some obj -> object_card_ref t obj
-        | None -> Card_ref.simple ~oracle_text:item.oracle_text item.card_name
+        match src_obj_opt, public_face with
+        | Some obj, Some face ->
+          Rules_deck.lookup_face_ref ~art_by_name:t.art_by_name ~physical:obj.oracle face
+        | _ -> Card_ref.simple ~oracle_text:item.oracle_text item.card_name
       in
       let cid = record_card card_ref in
       let src_id_int = P_ids.Card_instance_id.to_int item.source_card_id in

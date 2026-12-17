@@ -840,6 +840,16 @@ module Inspect = struct
 
   let stack_entries t = List.map (visible_stack t) ~f:stack_entry_view
 
+  let stack_entries_with_faces t =
+    List.map (visible_stack t) ~f:(fun item ->
+      let face =
+        match item.kind with
+        | Spell { public_face; _ } -> public_face
+        | Activated { source; _ } | Triggered { source; _ } -> source.public_face
+      in
+      stack_entry_view item, face)
+  ;;
+
   let combat_attackers t =
     if not (in_combat_phase t.phase)
     then []

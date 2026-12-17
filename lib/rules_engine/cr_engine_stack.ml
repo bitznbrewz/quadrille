@@ -354,6 +354,7 @@ let finish_cast_spell
             ; use_overload
             ; x_value = chosen_x
             ; mana_value = Cr_mana_cost.mana_value ~x:chosen_x printed
+            ; public_face = Option.some_if (not obj.face_down) face
             ; prepared = None
             ; is_copy = false
             }
