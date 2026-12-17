@@ -402,9 +402,13 @@ let check_decklist_bounds (deck : Quadrille_core.Decklist.t) : unit Or_error.t =
     |> Or_error.ignore_m)
 ;;
 
-let resolve_decklist t decklist_text =
+let resolve_decklist ?(allow_sideboard = true) t decklist_text =
   match Quadrille_core.Decklist.of_string decklist_text with
   | Error err -> Deferred.Or_error.fail err
+  | Ok deck when not allow_sideboard && not (List.is_empty deck.sideboard) ->
+    return
+      (Or_error.error_string
+         "Rules imports do not support a sideboard, maybeboard or outside-game companion")
   | Ok deck ->
     (match check_decklist_bounds deck with
      | Error err -> Deferred.Or_error.fail err

@@ -34,6 +34,16 @@ let sample_presets () : Bot_decks.Preset.t list =
     })
 ;;
 
+(* Rebuilding a lobby from Card_refs performs the same validation as a new import.
+   Use a singleton pod deck for this path. Sample_decks deliberately repeats spells. *)
+let importable_preset () =
+  Bot_decks.load_presets ()
+  |> List.find_exn ~f:(fun p ->
+    match p.kind with
+    | `Pod_deck _ -> true
+    | `Text_deck _ -> false)
+;;
+
 let deterministic_seed_generator ?(start = 4242) () =
   let next = ref start in
   fun () ->
@@ -1035,7 +1045,7 @@ let%expect_test "Legacy v1 snapshot (spark-273 zombie bots) surfaces recovery no
     let scryfall = offline_scryfall ~data_dir in
     let presets = sample_presets () in
     let p0_deck =
-      match (List.hd_exn presets).kind with
+      match (importable_preset ()).kind with
       | `Pod_deck d -> d
       | `Text_deck _ -> failwith "expected pod deck"
     in
@@ -3008,12 +3018,14 @@ let%expect_test "Codex Cycle 2 regressions: H1 post-corrupt survival, H2 archive
           return ok)
     in
     (* 5. M9: Manual human deck import survives restart and invalidates stale Rules deck *)
+    let imported = importable_preset () in
+    let m9_presets = imported :: presets in
     let mgr_c2_m9 =
       Room.Manager.create
         ~data_dir
         ~scryfall
         ~bot_think_delay:Time_ns.Span.zero
-        ~presets
+        ~presets:m9_presets
         ~seed_generator:(deterministic_seed_generator ~start:3500 ())
         ()
     in
@@ -3067,7 +3079,7 @@ let%expect_test "Codex Cycle 2 regressions: H1 post-corrupt survival, H2 archive
               | Some rs -> Protocol.Rules_mode.equal rs.mode Protocol.Rules_mode.Manual
               | None -> false)
           in
-          c.send (Protocol.Client_msg.Load_preset_deck { seq = 4; preset_id = p1.id });
+          c.send (Protocol.Client_msg.Load_preset_deck { seq = 4; preset_id = imported.id });
           let%bind () =
             wait_until ~label:"m9_p1" c ~f:(fun c ->
               Option.equal Int.equal c.last_ack_seq (Some 4))
@@ -3080,7 +3092,7 @@ let%expect_test "Codex Cycle 2 regressions: H1 post-corrupt survival, H2 archive
         ~data_dir
         ~scryfall
         ~bot_think_delay:Time_ns.Span.zero
-        ~presets
+        ~presets:m9_presets
         ~seed_generator:(deterministic_seed_generator ~start:3520 ())
         ()
     in
@@ -3117,7 +3129,7 @@ let%expect_test "Codex Cycle 2 regressions: H1 post-corrupt survival, H2 archive
             List.exists rs.seats_readiness ~f:(fun r ->
               r.seat = 0
               && r.deck_valid
-              && Option.equal String.equal r.commander_name (Some p1.commander))
+              && Option.equal String.equal r.commander_name (Some imported.commander))
           in
           c.close ();
           return ok)

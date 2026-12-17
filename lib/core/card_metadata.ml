@@ -411,6 +411,17 @@ let basic_land_info name =
 
 let is_basic_land_name name = Option.is_some (basic_land_info name)
 
+let basic_land_type_colors subtypes =
+  List.filter_map subtypes ~f:(fun subtype ->
+    match String.lowercase subtype with
+    | "plains" -> Some Color.White
+    | "island" -> Some Color.Blue
+    | "swamp" -> Some Color.Black
+    | "mountain" -> Some Color.Red
+    | "forest" -> Some Color.Green
+    | _ -> None)
+;;
+
 let make
       ~name
       ?(layout = Layout.Normal)
@@ -508,11 +519,30 @@ let can_be_played_as_land t =
 
 let is_commander_legal t = Legality.is_legal t.commander_legality
 
+let has_commander_ability ~name ~oracle_text =
+  let permission = front_face_name name ^ " can be your commander." in
+  strip_reminder_text oracle_text
+  |> String.split_lines
+  |> List.take_while ~f:(fun line -> not (String.equal (String.strip line) "//"))
+  |> List.exists ~f:(fun line ->
+    let line = String.strip line in
+    String.Caseless.equal line permission
+    || String.Caseless.equal line "This card can be your commander."
+    (* Grist is a creature even before the game begins (CR 113.6c). *)
+    || (String.equal name "Grist, the Hunger Tide"
+        && String.equal
+             line
+             "As long as Grist isn't on the battlefield, it's a 1/1 Insect creature in addition to its other types."))
+;;
+
 let can_be_commander t =
-  (is_legendary t && is_creature t)
-  || String.is_substring
-       (String.lowercase t.oracle_text)
-       ~substring:"can be your commander"
+  let has_subtype name = List.mem t.subtypes name ~equal:String.Caseless.equal in
+  let printed_stats = Option.is_some t.power && Option.is_some t.toughness in
+  (is_legendary t
+   && (is_creature t
+       || (is_artifact t
+           && (has_subtype "Vehicle" || (has_subtype "Spacecraft" && printed_stats)))))
+  || has_commander_ability ~name:t.name ~oracle_text:t.oracle_text
 ;;
 
 let colors t =

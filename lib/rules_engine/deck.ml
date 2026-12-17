@@ -1,6 +1,7 @@
 open! Core
 open Ppx_yojson_conv_lib.Yojson_conv.Primitives
 open Quadrille_protocol
+module Metadata = Quadrille_core.Card_metadata
 
 type t =
   { name : string
@@ -10,11 +11,115 @@ type t =
   }
 [@@deriving sexp, bin_io, compare, equal, yojson]
 
+(* Catalog.Entry omits Oracle text. These are the Commander-legal front faces
+   with the 903.3a and copy-limit abilities, plus Grist (CR 113.6c), in the catalog
+   audit's Oracle snapshot (sha256 fbb0f7447d0c74cd...). Never override supplied text. *)
+let commander_planeswalkers =
+  String.Set.of_list
+    [ "Aminatou, the Fateshifter"
+    ; "Arzakon"
+    ; "Commodore Guff"
+    ; "Daretti, Scrap Savant"
+    ; "Dihada, Binder of Wills"
+    ; "Dyfed, the Guiding Hand"
+    ; "Elminster"
+    ; "Estrid, the Masked"
+    ; "Feroz, Ulgrotha's Warden"
+    ; "Freyalise, Llanowar's Fury"
+    ; "Greensleeves"
+    ; "Grist, the Hunger Tide"
+    ; "Jace, Multiverse Architect"
+    ; "Jared Carthalion"
+    ; "Jeska, Thrice Reborn"
+    ; "Lord Windgrace"
+    ; "Minsc & Boo, Timeless Heroes"
+    ; "Nahiri, the Lithomancer"
+    ; "Ob Nixilis of the Black Oath"
+    ; "Quintorius, History Chaser"
+    ; "Rowan Kenrith"
+    ; "Saheeli, the Gifted"
+    ; "Sifa Grent"
+    ; "Sivitri, Dragon Master"
+    ; "Tasha, the Witch Queen"
+    ; "Teferi, Temporal Archmage"
+    ; "Tevesh Szat, Doom of Fools"
+    ; "The Unluckiest Planeswalker"
+    ; "Thomil, the Destroyer"
+    ; "Venser, Visionary Traveler"
+    ; "Will Kenrith"
+    ; "Worzel, the Protector"
+    ]
+;;
+
+let catalog_permission (c : Card.Oracle_card.t) =
+  c.is_legendary
+  && String.is_empty c.oracle_text
+  && (Set.mem commander_planeswalkers c.name || String.equal c.name "Ashaya's Enduring Bond")
+;;
+
+let unlimited_copies =
+  String.Set.of_list
+    [ "Cid, Timeless Artificer"
+    ; "Dragon's Approach"
+    ; "Hare Apparent"
+    ; "Persistent Petitioners"
+    ; "Rat Colony"
+    ; "Relentless Rats"
+    ; "Shadowborn Apostle"
+    ; "Slime Against Humanity"
+    ; "Sphinx's Approach"
+    ; "Tempest Hawk"
+    ; "Templar Knight"
+    ]
+;;
+
+let copy_limit (card : Card.Oracle_card.t) =
+  let name = Metadata.front_face_name card.name in
+  if Card.Oracle_card.is_land card && Metadata.is_basic_land_name name
+  then None
+  else if String.is_empty card.oracle_text
+  then (
+    if Set.mem unlimited_copies name
+    then None
+    else if String.equal name "Seven Dwarves"
+    then Some 7
+    else if String.equal name "Nazgûl"
+    then Some 9
+    else Some 1)
+  else (
+    let has_rule count =
+      let rule = sprintf "A deck can have %s cards named %s." count name in
+      String.split_lines card.oracle_text
+      |> List.exists ~f:(fun line -> String.Caseless.equal (String.strip line) rule)
+    in
+    if has_rule "any number of"
+    then None
+    else if has_rule "up to seven"
+    then Some 7
+    else if has_rule "up to nine"
+    then Some 9
+    else Some 1)
+;;
+
+let ineligible_commander name =
+  Error (sprintf "%s is not eligible to be a commander under CR 903.3" name)
+;;
+
 let validate_commander_legality t =
-  if not (t.commander.is_legendary && Card.Oracle_card.is_creature t.commander)
-  then
-    Error
-      (sprintf "Commander %s must be a legendary creature" t.commander.name)
+  let c = t.commander in
+  (* The serialized Oracle_card has no subtypes. Every eligible noncreature
+     Vehicle and Spacecraft in this snapshot is a legendary artifact with P/T.
+     Real imports also check the actual subtype before lowering. *)
+  let artifact_with_stats =
+    List.mem c.types Artifact ~equal:Card.Card_type.equal
+    && Option.is_some c.power
+    && Option.is_some c.toughness
+  in
+  if not
+       ((c.is_legendary && (Card.Oracle_card.is_creature c || artifact_with_stats))
+        || Metadata.has_commander_ability ~name:c.name ~oracle_text:c.oracle_text
+        || catalog_permission c)
+  then ineligible_commander c.name
   else (
     let allowed = Card.Color.Set.of_list t.commander.color_identity in
     let illegal_cards =
@@ -35,6 +140,37 @@ let validate_commander_legality t =
     match illegal_cards with
     | [] -> Ok ()
     | errs -> Error (String.concat ~sep:"; " errs))
+;;
+
+let validate_imported_deck ~(commander : Metadata.t) t =
+  let open Result.Let_syntax in
+  let catalog_exception =
+    catalog_permission t.commander
+    && (if String.equal t.commander.name "Ashaya's Enduring Bond"
+        then Metadata.is_sorcery commander
+        else Metadata.is_planeswalker commander)
+  in
+  if not (Metadata.can_be_commander commander || catalog_exception)
+  then ineligible_commander commander.name
+  else (
+    let%bind () = validate_commander_legality t in
+    let cards = t.commander :: t.mainboard in
+    let count = List.length cards in
+    if count <> 100
+    then
+      Error
+        (sprintf "Commander decks require exactly 100 cards including the commander (got %d)" count)
+    else (
+      let counts = String.Table.create () in
+      List.fold_result cards ~init:() ~f:(fun () card ->
+        let key = Metadata.front_face_name card.name |> String.lowercase in
+        let count = Hashtbl.find counts key |> Option.value ~default:0 |> Int.succ in
+        Hashtbl.set counts ~key ~data:count;
+        match copy_limit card with
+        | Some limit when count > limit ->
+          Error
+            (sprintf "Commander deck exceeds the copy limit for %s (%d)" card.name limit)
+        | Some _ | None -> Ok ())))
 ;;
 
 let color_of_string = function
@@ -263,12 +399,22 @@ let oracle_card_of_catalog_entry
   let mana_cost = Card.Mana_cost.of_core entry.mana_cost in
   let core_ci =
     match metadata with
-    | Some m when not (List.is_empty (Quadrille_core.Color_identity.to_list m.color_identity)) ->
-      Quadrille_core.Color_identity.to_list m.color_identity
-    | _ -> Cat.Entry.color_identity entry
+    | Some m ->
+      let face_land_colors =
+        List.concat_map m.faces ~f:(fun face ->
+          if Metadata.Face.is_land face
+          then Metadata.basic_land_type_colors face.subtypes
+          else [])
+      in
+      Quadrille_core.Color_identity.to_list (Metadata.effective_color_identity m)
+      @ face_land_colors
+    | None -> Cat.Entry.color_identity entry
   in
   let color_identity =
-    List.map core_ci ~f:Card.Color.of_core
+    let land_colors =
+      if Cat.Entry.is_land entry then Metadata.basic_land_type_colors entry.subtypes else []
+    in
+    List.map (core_ci @ land_colors) ~f:Card.Color.of_core
     |> List.dedup_and_sort ~compare:Card.Color.compare
   in
   let oracle_text =
@@ -381,51 +527,36 @@ let resolve_decklist_entry
       ~(catalog : Quadrille_core.Catalog.t option)
       ~(is_commander : bool)
       (entry : Quadrille_core.Decklist.Entry.t)
-  : Card.Oracle_card.t
+  : Quadrille_core.Catalog.Entry.t option
   =
   let module Cat = Quadrille_core.Catalog in
   let from_inline =
     Option.bind entry.inline_spec ~f:(entry_of_inline_spec ~name:entry.name)
   in
-  let cat_entry =
-    match from_inline with
-    | Some ce -> Some ce
+  let resolved =
+    match Option.bind catalog ~f:(fun cat -> Cat.find cat entry.name) with
+    | Some _ as found -> found
     | None ->
-      (match catalog with
-       | Some cat ->
-         (match Cat.find cat entry.name with
-          | Some found -> Some found
-          | None ->
-            (match entry.metadata with
-             | Some meta -> Some (Cat.resolve_metadata cat meta)
-             | None -> basic_land_entry_opt entry.name))
-       | None ->
-         (match entry.metadata with
-          | Some meta ->
-            Some (Cat.Entry.of_metadata ~abilities:(Cat.infer_abilities_from_metadata meta) meta)
-          | None -> basic_land_entry_opt entry.name))
+      (match entry.metadata with
+       | Some meta ->
+         Some (Cat.Entry.of_metadata ~abilities:(Cat.infer_abilities_from_metadata meta) meta)
+       | None -> basic_land_entry_opt entry.name)
   in
-  match cat_entry with
-  | Some ce ->
-    let card = oracle_card_of_catalog_entry ?metadata:entry.metadata ce in
-    if is_commander
-    then
-      { card with
-        is_legendary = true
-      ; types =
-          (if List.mem card.types Creature ~equal:Card.Card_type.equal
-           then card.types
-           else Creature :: card.types)
-      ; power = Some (Option.value card.power ~default:3)
-      ; toughness = Some (Option.value card.toughness ~default:3)
-      }
-    else card
+  (* An inline tag cannot turn a known commander candidate into a different card. *)
+  if is_commander
+  then Option.first_some resolved from_inline
+  else Option.first_some from_inline resolved
+;;
+
+let mainboard_card ~catalog (entry : Quadrille_core.Decklist.Entry.t) =
+  match resolve_decklist_entry ~catalog ~is_commander:false entry with
+  | Some ce -> oracle_card_of_catalog_entry ?metadata:entry.metadata ce
   | None ->
-    (* Unknown card outside catalog/metadata: safe deterministic fallback *)
+    (* Keep the simulation fallback for unknown mainboard cards only. *)
     { name = entry.name
     ; mana_cost = Card.Mana_cost.make ~generic:3 []
     ; types = [ Card.Card_type.Creature ]
-    ; is_legendary = is_commander
+    ; is_legendary = false
     ; color_identity = []
     ; oracle_text = ""
     ; power = Some 3
@@ -436,36 +567,45 @@ let resolve_decklist_entry
 ;;
 
 let of_decklist ?catalog (dl : Quadrille_core.Decklist.t) : (t, string) Result.t =
+  let open Result.Let_syntax in
   match dl.commanders with
   | [] -> Error "Decklist has no commander"
-  | primary :: extra_commanders ->
-    let commander = resolve_decklist_entry ~catalog ~is_commander:true primary in
-    let extra_cards =
-      List.concat_map extra_commanders ~f:(fun e ->
-        let c = resolve_decklist_entry ~catalog ~is_commander:false e in
-        List.init (Int.max 0 e.quantity) ~f:(fun _ -> c))
+  | _ :: _ :: _ -> Error "Multiple commanders are not supported by the rules engine"
+  | [ primary ] when primary.quantity <> 1 ->
+    Error "The rules engine requires exactly one copy of the commander"
+  | [ _ ] when not (List.is_empty dl.sideboard) ->
+    Error "Rules imports do not support a sideboard, maybeboard or outside-game companion"
+  | [ primary ] ->
+    let%bind source =
+      match resolve_decklist_entry ~catalog ~is_commander:true primary with
+      | Some source -> Ok source
+      | None -> Error (sprintf "Cannot determine commander eligibility for %s" primary.name)
     in
-    let main_cards =
-      List.concat_map dl.mainboard ~f:(fun e ->
-        let c = resolve_decklist_entry ~catalog ~is_commander:false e in
-        List.init (Int.max 0 e.quantity) ~f:(fun _ -> c))
+    let%bind () =
+      match
+        List.find (primary :: dl.mainboard) ~f:(fun e ->
+          Option.exists e.metadata ~f:(fun m -> not (Metadata.is_commander_legal m)))
+      with
+      | Some e -> Error (sprintf "%s is not legal in Commander" e.name)
+      | None -> Ok ()
     in
-    let merged_ci =
-      List.concat_map (commander :: extra_cards) ~f:(fun c -> c.color_identity)
-      |> List.dedup_and_sort ~compare:Card.Color.compare
-    in
-    let commander =
-      if List.is_empty extra_commanders
-      then commander
-      else { commander with color_identity = merged_ci }
-    in
-    let primer = Option.value dl.primer ~default:"" in
-    Ok
-      { name = dl.name
-      ; commander
-      ; mainboard = extra_cards @ main_cards
-      ; primer
-      }
+    (* Reject extreme counts before allocating an expanded list. *)
+    if List.exists dl.mainboard ~f:(fun e -> e.quantity < 1 || e.quantity > 99)
+    then Error "Commander decks require 99 mainboard cards with positive quantities"
+    else (
+      let commander = oracle_card_of_catalog_entry ?metadata:primary.metadata source in
+      let mainboard =
+        List.concat_map dl.mainboard ~f:(fun e ->
+          let card = mainboard_card ~catalog e in
+          List.init e.quantity ~f:(fun _ -> card))
+      in
+      let primer = Option.value dl.primer ~default:"" in
+      let deck = { name = dl.name; commander; mainboard; primer } in
+      let metadata =
+        Quadrille_core.Catalog.Entry.to_metadata ~oracle_text:commander.oracle_text source
+      in
+      let%map () = validate_imported_deck ~commander:metadata deck in
+      deck)
 ;;
 
 let replace_seat (pod : (Seat.t * t) list) ~seat ~deck : (Seat.t * t) list =

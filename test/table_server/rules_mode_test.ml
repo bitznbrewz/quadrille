@@ -206,13 +206,23 @@ let%test_unit "Fill bots shuffles both deck sources and prefers distinct command
     in
     let host = List.hd_exn pod in
     let text_commanders = String.Set.of_list (List.map text ~f:(fun p -> p.commander)) in
+    let module Catalog = Quadrille_core.Catalog in
+    let catalog =
+      Catalog.load_sexp_file "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
+    in
     let custom_resolver names =
-      (* Resolve text decks offline. Pod decks already carry Oracle metadata. *)
+      (* Preserve the commanders' costs and basic land subtypes for deck validation. *)
       let cards =
         List.filter_map names ~f:(fun name ->
-          if Set.mem text_commanders name
-          then Some (name, Card_ref.simple ~type_line:"Legendary Creature" name)
-          else None)
+          match Catalog.find catalog name with
+          | Some c when Set.mem text_commanders name || Catalog.Entry.is_basic_land c ->
+            let type_line =
+              Quadrille_core.Card_metadata.Type_line.to_string
+                { supertypes = c.supertypes; card_types = c.card_types; subtypes = c.subtypes }
+            in
+            let mana_cost = Quadrille_core.Mana.Cost.to_string c.mana_cost in
+            Some (name, Card_ref.simple ~type_line ~mana_cost name)
+          | _ -> None)
         |> String.Map.of_alist_exn
       in
       return (cards, [])

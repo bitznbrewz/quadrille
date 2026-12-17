@@ -322,7 +322,7 @@ let%expect_test "Rules_deck.of_card_refs validates commander legality and builds
     Rules_deck.of_card_refs
       ~name:"Ghyrson Pingers"
       ~commanders:[ ghyrson ]
-      ~mainboard:[ island; mountain; playful_shove ]
+      ~mainboard:(mountain :: playful_shove :: List.init 97 ~f:(fun _ -> island))
       ()
     |> Result.ok_or_failwith
   in
@@ -379,13 +379,88 @@ let%expect_test "Rules_deck.of_card_refs validates commander legality and builds
   printf "off_color=%s\n" (match off_color with Error e -> e | Ok _ -> "unexpected ok");
   [%expect
     {|
-    valid deck=Ghyrson Pingers commander=Ghyrson Starn, Kelermorph mainboard=3
+    valid deck=Ghyrson Pingers commander=Ghyrson Starn, Kelermorph mainboard=99
     looked_up scryfall_id=scry-ghyrson
     token name=Goblin Token is_token=true pt=1/1
     no_cmd=Deck must specify a commander
-    non_leg=Commander Grizzly Bears must be a legendary creature
+    non_leg=Grizzly Bears is not eligible to be a commander under CR 903.3
     off_color=Forest violates color identity (G)
     |}]
+;;
+
+let%test_unit "Rules imports check original subtypes, permissions and commander count" =
+  let wastes = Card_ref.simple ~type_line:"Basic Land" "Wastes" in
+  let prepare ?(copies = 99) commanders =
+    Rules_deck.of_card_refs
+      ~name:"Commanders"
+      ~commanders
+      ~mainboard:(List.init copies ~f:(fun _ -> wastes))
+      ()
+  in
+  let artifact subtype name =
+    Card_ref.simple
+      ~type_line:("Legendary Artifact — " ^ subtype)
+      ~power:"4"
+      ~toughness:"5"
+      name
+  in
+  let vehicle = artifact "Vehicle" "Weatherlight" in
+  let spacecraft = artifact "Spacecraft" "Surveyor" in
+  let walker =
+    Card_ref.simple
+      ~type_line:"Legendary Planeswalker — Explorer"
+      ~oracle_text:"Explorer can be your commander."
+      "Explorer"
+  in
+  List.iter [ vehicle; spacecraft; walker ] ~f:(fun commander ->
+    let prepared = prepare [ commander ] |> Result.ok_or_failwith in
+    [%test_eq: P_card.Oracle_card.t]
+      (Rules_deck.card_ref_to_enriched_oracle commander)
+      prepared.deck.commander;
+    assert (not (P_card.Oracle_card.is_creature prepared.deck.commander)));
+  let empty_spacecraft =
+    Card_ref.simple ~type_line:"Legendary Artifact — Spacecraft" "The Eternity Elevator"
+  in
+  let bear = Card_ref.simple ~type_line:"Creature — Bear" "Bear" in
+  let two_faces = { bear with faces = bear.faces @ walker.faces } in
+  List.iter [ empty_spacecraft; artifact "Equipment" "Blade"; two_faces ] ~f:(fun card ->
+    assert (Result.is_error (prepare [ card ])));
+  assert (Result.is_error (prepare ~copies:98 [ vehicle ]));
+  match prepare ~copies:98 [ vehicle; spacecraft ] with
+  | Error message -> assert (String.is_substring message ~substring:"Multiple commanders")
+  | Ok _ -> failwith "Second commander must not enter the library"
+;;
+
+let%test_unit "Rules imports check back-face color identity and printed copy exceptions" =
+  let commander =
+    Card_ref.simple ~type_line:"Legendary Creature" ~mana_cost:"{1}{B}" "Test commander"
+  in
+  let prepare card =
+    Rules_deck.of_card_refs
+      ~name:"Copies"
+      ~commanders:[ commander ]
+      ~mainboard:(List.init 99 ~f:(fun _ -> card))
+      ()
+  in
+  let rats =
+    Card_ref.simple
+      ~type_line:"Creature — Rat"
+      ~mana_cost:"{1}{B}"
+      ~oracle_text:"A deck can have any number of cards named Rat Colony.\n(Reminder {W}.)"
+      "Rat Colony"
+  in
+  assert (Result.is_ok (prepare rats));
+  let wrong_name =
+    Card_ref.simple
+      ~type_line:"Creature — Rat"
+      ~oracle_text:"A deck can have any number of cards named Relentless Rats."
+      "Rat Colony"
+  in
+  assert (Result.is_error (prepare wrong_name));
+  let back = Card_ref.simple ~type_line:"Land — Forest" "Back" in
+  match prepare { rats with faces = rats.faces @ back.faces } with
+  | Error message -> assert (String.is_substring message ~substring:"color identity (G)")
+  | Ok _ -> failwith "Off-color reverse face was ignored"
 ;;
 
 let%test_unit "Multiplayer presets come only from the playgroup pod and text deck files" =
@@ -514,8 +589,30 @@ let%expect_test "Rules_deck.of_preset preserves Pod_deck exactly and attaches Sc
       ; commander = "Ghyrson Starn, Kelermorph"
       ; source_label = "decks/ghyrson.txt"
       ; primer = "Pingers."
-      ; kind = `Text_deck "Commander\n1 Ghyrson Starn, Kelermorph\n\nDeck\n2 Island\n"
+      ; kind = `Text_deck "Commander\n1 Ghyrson Starn, Kelermorph\n\nDeck\n99 Island\n"
       }
+    in
+    let with_sideboard =
+      "Commander: Ghyrson Starn, Kelermorph\nDeck:\n99 Island\nSideboard:\n1 Sol Ring\n"
+    in
+    let%bind commanders, mainboard, _ =
+      Scryfall.resolve_decklist text_scryfall with_sideboard >>| Or_error.ok_exn
+    in
+    [%test_eq: int] 1 (List.length commanders);
+    [%test_eq: int] 99 (List.length mainboard);
+    let%bind () =
+      Deferred.List.iter
+        ~how:`Sequential
+        [ with_sideboard, "sideboard"
+        ; "Commander: 2 Ghyrson Starn, Kelermorph\nDeck:\n99 Island\n", "Multiple commanders"
+        ; ( "Commander: Karlov of the Ghost Council\nDeck:\n99 Plains\nCompanion: Lurrus of the Dream-Den"
+          , "outside-game companion" )
+        ]
+        ~f:(fun (text, substring) ->
+          let preset = { text_preset with kind = `Text_deck text } in
+          match%map Rules_deck.of_preset ~scryfall:text_scryfall preset with
+          | Error message -> assert (String.is_substring message ~substring)
+          | Ok _ -> failwith "Unexpectedly accepted rules preset")
     in
     let%map text_prepared =
       Rules_deck.of_preset ~scryfall:text_scryfall text_preset >>| Result.ok_or_failwith
@@ -528,7 +625,7 @@ let%expect_test "Rules_deck.of_preset preserves Pod_deck exactly and attaches Sc
   [%expect
     {|
     pod_preset exact=true has_art=true cmd=Grand Arbiter Valen
-    text_preset name=Ghyrson Text cmd=Ghyrson Starn, Kelermorph mainboard=2
+    text_preset name=Ghyrson Text cmd=Ghyrson Starn, Kelermorph mainboard=99
     |}]
 ;;
 

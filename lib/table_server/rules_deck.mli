@@ -11,8 +11,9 @@ type prepared_deck =
   ; deck_name : string
   }
 
-(** Convert Scryfall-resolved or tabletop [Card_ref.t] lists into a validated
-    [Quadrille_rules.Deck.t] paired with a lowercase card-name art lookup map. *)
+(** Validate one commander and 99 mainboard cards, checking the front-face
+    commander type before conversion and the colors of every face. Multiple
+    commanders cannot be represented by [Quadrille_rules.Deck.t]. *)
 val of_card_refs
   :  name:string
   -> ?primer:string

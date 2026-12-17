@@ -128,7 +128,8 @@ let section_kind_of_keyword raw : section_kind option =
   match String.lowercase (String.strip raw) with
   | "commander" | "commanders" -> Some Sk_commander
   | "deck" | "mainboard" | "maindeck" -> Some Sk_mainboard
-  | "sideboard" | "maybeboard" | "considering" -> Some Sk_sideboard
+  (* Keep declared companions outside the starting deck (CR 702.139). *)
+  | "sideboard" | "maybeboard" | "considering" | "companion" -> Some Sk_sideboard
   | _ -> None
 ;;
 
@@ -523,6 +524,11 @@ let of_string ?(name = "Unnamed Deck") content =
   let sideboard = Queue.create () in
   let warnings = Queue.create () in
   let parse_card_entry ~line_no ~card_part ~inline_spec ~force_commander ~default_section =
+    let card_part, default_section =
+      if String.is_prefix (String.lowercase card_part) ~prefix:"companion:"
+      then String.strip (String.drop_prefix card_part 10), Sideboard_plain
+      else card_part, default_section
+    in
     let tag_info = parse_and_strip_bracket_tags card_part in
     let tag_section = section_kind_of_bracket_tags tag_info.tags in
     let is_cmdr =
@@ -550,7 +556,7 @@ let of_string ?(name = "Unnamed Deck") content =
     let entry =
       Entry.make
         ~name:cname
-        ~quantity:(if is_cmdr then 1 else qty)
+        ~quantity:qty
         ~is_commander:is_cmdr
         ?inline_spec
         ~line_number:line_no

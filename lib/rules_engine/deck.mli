@@ -9,8 +9,16 @@ type t =
   }
 [@@deriving sexp, bin_io, compare, equal, yojson]
 
-(** Checks Commander color identity (CR 903.4) and legendary creature commander rule. *)
+(** Check eligibility and color identity on an already lowered engine deck.
+    Deliberately permits short and repeated-card scenario decks. *)
 val validate_commander_legality : t -> (unit, string) Result.t
+
+(** Validate an imported deck with the commander's actual front-face subtypes
+    before they are lost from the serialized deck. Enforces size and copy limits. *)
+val validate_imported_deck
+  :  commander:Quadrille_core.Card_metadata.t
+  -> t
+  -> (unit, string) Result.t
 
 (** Load a 4-deck pod JSON exported by [tools/export_playgroup_pod.py]. *)
 val load_pod_json : string -> ((Seat.t * t) list, string) Result.t
@@ -22,8 +30,9 @@ val oracle_card_of_catalog_entry
   -> Quadrille_core.Catalog.Entry.t
   -> Card.Oracle_card.t
 
-(** Convert a parsed [Quadrille_core.Decklist.t] into a [Deck.t] using an optional
-    compiled [Quadrille_core.Catalog.t] (with deterministic fallback for unknown cards). *)
+(** Import a single-commander list, validating eligibility, color identity, size
+    and copy limits. Unknown mainboard cards retain the simulation fallback.
+    Unknown commanders, multiple commanders and sideboards are rejected. *)
 val of_decklist
   :  ?catalog:Quadrille_core.Catalog.t
   -> Quadrille_core.Decklist.t

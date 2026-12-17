@@ -184,6 +184,10 @@ val names_match : string -> string -> bool
 val oracle_mana_colors : string -> Color.t list
 
 val is_basic_land_name : string -> bool
+
+(** Colors granted by basic land subtypes, including on nonbasic lands (CR 903.5d). *)
+val basic_land_type_colors : string list -> Color.t list
+
 val is_land : t -> bool
 val is_basic_land : t -> bool
 val is_legendary : t -> bool
@@ -209,8 +213,11 @@ val can_be_played_as_land : t -> bool
 
 val is_commander_legal : t -> bool
 
-(** True if the card is a legendary creature or explicitly states it can be your
-    commander in Oracle text. *)
+(** Front-face commander permission (CR 903.3a) or Grist's off-battlefield
+    creature ability (CR 113.6c). *)
+val has_commander_ability : name:string -> oracle_text:string -> bool
+
+(** Commander eligibility under CR 903.3 and 903.3a. Format legality is separate. *)
 val can_be_commander : t -> bool
 
 val colors : t -> Color.t list

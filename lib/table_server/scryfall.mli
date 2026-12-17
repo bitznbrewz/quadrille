@@ -22,10 +22,11 @@ val card_ref_of_scryfall_json : Yojson.Safe.t -> Card_ref.t Or_error.t
     along with any lookup warnings. *)
 val resolve_names : t -> string list -> (Card_ref.t String.Map.t * string list) Deferred.t
 
-(** Parse a decklist text with [Quadrille_core.Decklist.of_string] and resolve all commanders
-    and mainboard cards. *)
+(** Resolve all commanders and mainboard cards. Pass [~allow_sideboard:false]
+    to reject outside cards before the conversion drops that section. *)
 val resolve_decklist
-  :  t
+  :  ?allow_sideboard:bool
+  -> t
   -> string
   -> (Card_ref.t list * Card_ref.t list * string list) Deferred.Or_error.t
 

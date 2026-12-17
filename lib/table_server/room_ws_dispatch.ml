@@ -205,7 +205,8 @@ let handle_import_deck
                  }));
          return ())
        else (
-         match%map Scryfall.resolve_decklist t.scryfall decklist_text with
+         let allow_sideboard = Protocol.Rules_mode.equal room.rules_mode Manual in
+         match%map Scryfall.resolve_decklist ~allow_sideboard t.scryfall decklist_text with
          | Error err ->
            ignore
              (send_msg_bounded
@@ -376,7 +377,9 @@ let handle_add_bot
                      return (Error (sprintf "Unknown bot preset deck '%s'" preset_id))
                    | Some preset -> Rules_deck.of_preset ~scryfall:t.scryfall preset)
                 | Protocol.Bot_deck_source.Custom_decklist { decklist_text } ->
-                  (match%map Scryfall.resolve_decklist t.scryfall decklist_text with
+                  (match%map
+                     Scryfall.resolve_decklist ~allow_sideboard:false t.scryfall decklist_text
+                   with
                    | Error err -> Error (Error.to_string_hum err)
                    | Ok (commanders, mainboard, _warnings) ->
                      let deck_name =

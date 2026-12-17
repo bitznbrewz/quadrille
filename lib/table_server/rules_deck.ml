@@ -2,6 +2,7 @@ open! Core
 open Async
 open Quadrille_table
 module P_card = Quadrille_protocol.Card
+module Metadata = Quadrille_core.Card_metadata
 
 type prepared_deck =
   { deck : Quadrille_rules.Deck.t
@@ -41,84 +42,31 @@ let add_card_art map (card : Card_ref.t) =
 
 let build_art_map cards = List.fold cards ~init:String.Map.empty ~f:add_card_art
 
-let strip_parenthesized_reminder_text (s : string) : string =
-  let buf = Buffer.create (String.length s) in
-  let depth = ref 0 in
-  String.iter s ~f:(fun ch ->
-    match ch with
-    | '(' -> incr depth
-    | ')' -> if !depth > 0 then decr depth
-    | _ -> if !depth = 0 then Buffer.add_char buf ch);
-  Buffer.contents buf
-;;
-
-let colors_from_braced_symbols (text : string) : P_card.Color.t list =
-  let clean = strip_parenthesized_reminder_text text in
-  let len = String.length clean in
-  let colors = ref [] in
-  let add_char = function
-    | 'W' | 'w' -> colors := P_card.Color.W :: !colors
-    | 'U' | 'u' -> colors := P_card.Color.U :: !colors
-    | 'B' | 'b' -> colors := P_card.Color.B :: !colors
-    | 'R' | 'r' -> colors := P_card.Color.R :: !colors
-    | 'G' | 'g' -> colors := P_card.Color.G :: !colors
-    | _ -> ()
+let face_colors ~type_line ~mana_cost ~oracle_text =
+  let land_colors =
+    Metadata.Type_line.parse_faces type_line
+    |> List.concat_map ~f:(fun tl ->
+      if List.mem tl.card_types Land ~equal:Metadata.Card_type.equal
+      then Metadata.basic_land_type_colors tl.subtypes
+      else [])
   in
-  let i = ref 0 in
-  while !i < len do
-    if Char.equal clean.[!i] '{'
-    then (
-      let j = ref (!i + 1) in
-      while !j < len && not (Char.equal clean.[!j] '}') do
-        incr j
-      done;
-      if !j < len
-      then (
-        let sym = String.sub clean ~pos:(!i + 1) ~len:(!j - !i - 1) in
-        String.iter sym ~f:add_char;
-        i := !j + 1)
-      else i := len)
-    else incr i
-  done;
-  !colors
-;;
-
-let colors_from_basic_land_types (type_line : string) : P_card.Color.t list =
-  let tl = String.lowercase type_line in
-  [ "plains", P_card.Color.W
-  ; "island", P_card.Color.U
-  ; "swamp", P_card.Color.B
-  ; "mountain", P_card.Color.R
-  ; "forest", P_card.Color.G
-  ]
-  |> List.filter_map ~f:(fun (sub, c) ->
-    if String.is_substring tl ~substring:sub then Some c else None)
-;;
-
-let dedup_colors (colors : P_card.Color.t list) : P_card.Color.t list =
-  List.dedup_and_sort colors ~compare:P_card.Color.compare
+  Metadata.oracle_mana_colors mana_cost @ Metadata.oracle_mana_colors oracle_text @ land_colors
 ;;
 
 let card_ref_to_enriched_oracle (card : Card_ref.t) : P_card.Oracle_card.t =
   let base = Bot_bridge.card_ref_to_oracle card in
   let extra_colors =
-    let from_faces =
-      match card.faces with
-      | [] ->
-        colors_from_braced_symbols card.oracle_text
-        @ if card.is_land then colors_from_basic_land_types card.type_line else []
-      | faces ->
-        List.concat_map faces ~f:(fun (f : Card_face.t) ->
-          colors_from_braced_symbols f.mana_cost
-          @ colors_from_braced_symbols f.oracle_text
-          @
-          if card.is_land || String.is_substring (String.lowercase f.type_line) ~substring:"land"
-          then colors_from_basic_land_types f.type_line
-          else [])
-    in
-    from_faces
+    match card.faces with
+    | [] ->
+      face_colors ~type_line:card.type_line ~mana_cost:card.mana_cost ~oracle_text:card.oracle_text
+    | faces ->
+      List.concat_map faces ~f:(fun (f : Card_face.t) ->
+        face_colors ~type_line:f.type_line ~mana_cost:f.mana_cost ~oracle_text:f.oracle_text)
   in
-  let color_identity = dedup_colors (base.color_identity @ extra_colors) in
+  let color_identity =
+    base.color_identity @ List.map extra_colors ~f:P_card.Color.of_core
+    |> List.dedup_and_sort ~compare:P_card.Color.compare
+  in
   { base with color_identity }
 ;;
 
@@ -132,18 +80,27 @@ let of_card_refs
   =
   match commanders with
   | [] -> Error "Deck must specify a commander"
-  | primary_cmd :: extra_cmds ->
-    let primary_oracle = card_ref_to_enriched_oracle primary_cmd in
-    let extra_oracles = List.map extra_cmds ~f:card_ref_to_enriched_oracle in
-    let merged_color_identity =
-      dedup_colors
-        (primary_oracle.color_identity
-         @ List.concat_map extra_oracles ~f:(fun c -> c.color_identity))
+  | _ :: _ :: _ -> Error "Multiple commanders are not supported by the rules engine"
+  | [ primary_cmd ] ->
+    let commander = card_ref_to_enriched_oracle primary_cmd in
+    let type_line =
+      match primary_cmd.faces with
+      | front :: _ -> front.type_line
+      | [] -> primary_cmd.type_line
     in
-    let commander = { primary_oracle with color_identity = merged_color_identity } in
-    let mainboard_oracles =
-      extra_oracles @ List.map mainboard ~f:card_ref_to_enriched_oracle
+    let tl = Metadata.Type_line.parse (Metadata.front_face_name type_line) in
+    let metadata =
+      Metadata.make
+        ~name:commander.name
+        ~supertypes:tl.supertypes
+        ~card_types:tl.card_types
+        ~subtypes:tl.subtypes
+        ~oracle_text:commander.oracle_text
+        ?power:commander.power
+        ?toughness:commander.toughness
+        ()
     in
+    let mainboard_oracles = List.map mainboard ~f:card_ref_to_enriched_oracle in
     let deck_primer =
       let trimmed = String.strip primer in
       if String.is_empty trimmed
@@ -153,7 +110,7 @@ let of_card_refs
     let deck : Quadrille_rules.Deck.t =
       { name; commander; mainboard = mainboard_oracles; primer = deck_primer }
     in
-    (match Quadrille_rules.Deck.validate_commander_legality deck with
+    (match Quadrille_rules.Deck.validate_imported_deck ~commander:metadata deck with
      | Error err -> Error err
      | Ok () ->
        let card_art = build_art_map (commanders @ mainboard) in
@@ -185,8 +142,8 @@ let of_preset ~scryfall (preset : Bot_decks.Preset.t)
          ; commander_name = deck.commander.name
          ; deck_name = deck.name
          })
-  | `Text_deck _ ->
-    (match%map Bot_decks.resolve_preset ~scryfall preset with
+  | `Text_deck text ->
+    (match%map Scryfall.resolve_decklist ~allow_sideboard:false scryfall text with
      | Error err -> Error (Error.to_string_hum err)
      | Ok (commanders, mainboard, _warnings) ->
        of_card_refs ~name:preset.name ~primer:preset.primer ~commanders ~mainboard ())
