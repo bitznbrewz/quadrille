@@ -415,5 +415,7 @@ val resume_choice : t -> choice_origin -> (int list -> unit) -> int list -> unit
 val choose : ?replacement:replacement_choice -> ?suspend_sbas:bool -> t -> Seat.t -> string -> min:int -> max:int -> string list -> (int list -> unit) -> unit
 val choose_one : ?replacement:replacement_choice -> ?suspend_sbas:bool -> t -> Seat.t -> string -> string list -> (int -> unit) -> unit
 val choose_cards : ?replacement:replacement_choice -> ?suspend_sbas:bool -> t -> Seat.t -> string -> min:int -> max:int -> Ids.Card_instance_id.t list -> (Ids.Card_instance_id.t list -> unit) -> unit
+val question_with_prior : string list -> string -> string
+val choose_order : t -> Seat.t -> string -> 'a list -> describe:('a -> string) -> ('a list -> unit) -> unit
 val after_choice : t -> (unit -> unit) -> unit
 val finish_resolution : t -> resolution_context -> string -> unit

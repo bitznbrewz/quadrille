@@ -659,6 +659,23 @@ let choose_cards ?replacement ?suspend_sbas t seat header ~min ~max ids f =
   choose ?replacement ?suspend_sbas t seat header ~min ~max options (fun indices -> f (List.map indices ~f:(List.nth_exn ids)))
 ;;
 
+(* CR 101.4b–c. Public simultaneous choices can include earlier decisions.
+   A full permutation is required only when there is more than one task. *)
+let question_with_prior announced question =
+  String.concat ~sep:"\n" (List.rev (question :: announced))
+;;
+
+let choose_order t seat question choices ~describe finish =
+  match choices with
+  | [] | [ _ ] -> finish choices
+  | _ ->
+    let items = Array.of_list choices in
+    let count = Array.length items in
+    choose ~suspend_sbas:true t seat question ~min:count ~max:count
+      (List.map choices ~f:describe)
+      (fun indices -> finish (List.map indices ~f:(Array.get items)))
+;;
+
 let rec after_choice t f =
   match t.pending_continuation with
   | Some (Resume_choice { origin; resume }) ->

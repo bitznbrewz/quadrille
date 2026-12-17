@@ -1039,10 +1039,6 @@ let hidden_commander t seat =
 (* CR 101.4, 903.9. Gather the decisions before a simultaneous event. A
    later player knows earlier public choices, but not cards in hidden zones.
    Both the public-zone SBA and hand/library replacement use the owner. *)
-let question_with_prior announced question =
-  String.concat ~sep:"\n" (List.rev (question :: announced))
-;;
-
 let ask_commander_destination t ~during_sba announced (obj : Cr_object.t) zone finish =
   let name = obj.oracle.name in
   let dest = Zone.to_string zone in
@@ -2106,14 +2102,9 @@ let collect_sba_choices t choices finish =
       in
       let tasks = List.filter_map choices ~f:(fun (owner, task) ->
         Option.some_if (Seat.equal seat owner) task) in
-      match tasks with
-      | [] | [ _ ] -> ask announced returns losers tasks
-      | _ ->
-        let count = List.length tasks in
-        choose ~suspend_sbas:true t seat
-          (question_with_prior announced "Choose the order of your state-based decisions.")
-          ~min:count ~max:count (List.map tasks ~f:description)
-          (fun indices -> ask announced returns losers (List.map indices ~f:(List.nth_exn tasks)))
+      choose_order t seat
+        (question_with_prior announced "Choose the order of your state-based decisions.")
+        tasks ~describe:description (ask announced returns losers)
   in
   collect [] [] [] (apnap_order_in_game t ~active:t.active_seat)
 ;;
@@ -2465,13 +2456,10 @@ let order_triggers t group =
   let place ordered = t.trigger_batches <- Place_triggers ordered :: t.trigger_batches in
   match group with
   | [] -> ()
-  | [ _ ] -> place group
   | first :: _ ->
-    let count = List.length group in
-    choose ~suspend_sbas:true t first.controller
+    choose_order t first.controller
       "Order your triggers from bottom to top. The last one chosen resolves first."
-      ~min:count ~max:count (List.map group ~f:trigger_description)
-      (fun indices -> place (List.map indices ~f:(List.nth_exn group)))
+      group ~describe:trigger_description place
 ;;
 
 let check_sbas_and_flush t =

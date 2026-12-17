@@ -220,3 +220,61 @@ let%test_unit "CR 121.2c. Nelly draws for the active attacker before her own con
   settle t;
   [%test_eq: Seat.t list] [ Seat_0; Seat_2 ] (List.drop (draw_order t) before)
 ;;
+
+let%test_unit "CR 101.4c and 616.1. One defender orders prevention choices for themself \
+               and Khârn"
+  =
+  List.iter [ false; true ] ~f:(fun kharn_first ->
+    let t = engine () in
+    let taught = put t Seat_0 4 9 "Student" in
+    let other = put t Seat_0 2 9 "Other" in
+    let kharn = put t Seat_1 5 1 "Khârn the Betrayer" in
+    let brume = I.put_in_hand t ~owner:Seat_0 (from_catalog "Batwing Brume") in
+    teach t taught;
+    declare t [ taught, []; other, [ kharn ] ];
+    I.add_mana t Seat_0 (Color W) 2;
+    cast t Seat_0 brume;
+    settle t;
+    let before = List.length (draw_order t) in
+    let index options substring =
+      List.find_mapi_exn options ~f:(fun i s ->
+        Option.some_if (String.is_substring s ~substring) i)
+    in
+    let order = if kharn_first then [ "Khârn"; "Student" ] else [ "Student"; "Khârn" ] in
+    (match damage t with
+     | Seat_1, (Choose_options { min_choices = 2; max_choices = 2; options; _ } as prompt)
+       ->
+       [%test_eq: int] 2 (List.length options);
+       let indices = List.map order ~f:(index options) in
+       List.iter
+         [ Seat.Seat_0, indices; Seat_1, [ 0; 0 ]; Seat_1, [ 0 ] ]
+         ~f:(fun (seat, bad) ->
+           assert (
+             Result.is_error (Cr_engine.apply_action t seat (Choose_option_indices bad)));
+           [%test_eq: Seat.t * Action.Prompt_kind.t] (Seat_1, prompt) (decision t));
+       act t Seat_1 (Choose_option_indices indices)
+     | _, prompt ->
+       raise_s
+         [%message
+           "Expected defender to order two prevention decisions"
+             (prompt : Action.Prompt_kind.t)]);
+    List.iter order ~f:(fun affected ->
+      match damage t with
+      | Seat_1, Choose_options { header; min_choices = 1; max_choices = 1; options } ->
+        assert (String.is_substring header ~substring:affected);
+        [%test_eq: int] 2 (List.length options);
+        [%test_eq: int] before (List.length (draw_order t));
+        [%test_eq: Seat.t] Seat_1 (controller t kharn);
+        let label = if String.equal affected "Student" then "Sokratic" else "Khârn" in
+        act t Seat_1 (Choose_option_indices [ index options label ])
+      | _, prompt ->
+        raise_s [%message "Expected prevention choice" (prompt : Action.Prompt_kind.t)]);
+    donate t ~chooser:Seat_1 ~recipient:Seat_2;
+    at_priority t Combat_damage;
+    [%test_eq: Seat.t] Seat_2 (controller t kharn);
+    [%test_eq: int] 40 (I.life t Seat_1);
+    [%test_eq: int * int] (0, 0) (other.damage_marked, kharn.damage_marked);
+    [%test_eq: Seat.t list]
+      [ Seat_0; Seat_0; Seat_1; Seat_1 ]
+      (List.drop (draw_order t) before))
+;;

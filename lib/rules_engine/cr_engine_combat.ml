@@ -182,26 +182,36 @@ let resolve_assigned_damage t eval packets finish =
          let description = "damage to " ^ combatant_name (obj_exn t id, ev) in
          choices := (ev.controller, description, options) :: !choices
        | Permanent _ | Stack_item _ -> ()));
-  let announced = ref [] in
-  let effects = ref [] in
-  let select sfx = effects := List.rev_append sfx !effects in
-  List.iter (apnap_order_in_game t ~active:t.active_seat) ~f:(fun seat ->
-    List.iter (List.rev !choices) ~f:(fun (chooser, description, options) ->
-      if Seat.equal seat chooser then
-        match options with
-        | [ _, sfx ] -> after_choice t (fun () -> select sfx)
-        | _ ->
-          after_choice t (fun () ->
-            let question = "Choose which effect prevents " ^ description ^ "." in
-            let header = String.concat ~sep:"\n" (List.rev (question :: !announced)) in
-            choose_one ~replacement:Damage t seat header (List.map options ~f:fst) (fun i ->
+  let rec collect announced effects = function
+    | [] ->
+      List.iter (List.rev !unprevented) ~f:(fun deal -> deal ());
+      finish (List.rev effects)
+    | seat :: seats ->
+      let rec ask announced effects = function
+        | [] -> collect announced effects seats
+        | (description, options) :: rest ->
+          let question = "Choose which effect prevents " ^ description ^ "." in
+          choose_one ~replacement:Damage t seat (question_with_prior announced question)
+            (List.map options ~f:fst) (fun i ->
               let label, sfx = List.nth_exn options i in
-              announced := sprintf "%s chose %s for %s."
-                  (Seat.to_string seat) label description :: !announced;
-              select sfx))));
-  after_choice t (fun () ->
-    List.iter (List.rev !unprevented) ~f:(fun deal -> deal ());
-    finish (List.rev !effects))
+              let notice = sprintf "%s chose %s for %s." (Seat.to_string seat) label description in
+              ask (notice :: announced) (List.rev_append sfx effects) rest)
+      in
+      (* Single applicable effects are mandatory. Only the remaining
+         decisions need a player-selected order under CR 101.4c. *)
+      let effects, tasks =
+        List.fold !choices ~init:(effects, []) ~f:(fun ((effects, tasks) as acc)
+            (chooser, description, options) ->
+          if not (Seat.equal seat chooser) then acc
+          else match options with
+            | [ _, sfx ] -> List.rev_append sfx effects, tasks
+            | _ -> effects, (description, options) :: tasks)
+      in
+      choose_order t seat
+        (question_with_prior announced "Choose the order of your damage prevention decisions.")
+        tasks ~describe:fst (ask announced effects)
+  in
+  collect [] [] (apnap_order_in_game t ~active:t.active_seat)
 ;;
 
 let resolve_combat_damage_step t ~first_strike_only =
