@@ -99,6 +99,21 @@ let of_card_refs
   | [] -> Error "Deck must specify a commander"
   | _ :: _ :: _ -> Error "Multiple commanders are not supported by the rules engine"
   | [ primary_cmd ] ->
+    let open Result.Let_syntax in
+    (* Token status does not survive lowering to Oracle_card. Scryfall
+       references can carry only the layout, with [is_token] unset. *)
+    let%bind () =
+      match
+        List.find (primary_cmd :: mainboard) ~f:(fun card ->
+          card.is_token
+          || String.equal card.layout "token"
+          || String.equal card.layout "double_faced_token"
+          || String.is_prefix card.type_line ~prefix:"Token ")
+      with
+      | None -> Ok ()
+      | Some card ->
+        Error (sprintf "%s is a token and cannot be in a deck (CR 108.2b)" card.name)
+    in
     let commander = card_ref_to_enriched_oracle primary_cmd in
     let type_line =
       match primary_cmd.faces with

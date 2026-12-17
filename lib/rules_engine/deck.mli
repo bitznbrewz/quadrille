@@ -20,7 +20,9 @@ val validate_imported_deck
   -> t
   -> (unit, string) Result.t
 
-(** Load a 4-deck pod JSON exported by [tools/export_playgroup_pod.py]. *)
+(** Load pod JSON exported by [tools/export_playgroup_pod.py]. Like other
+    external imports, each expanded deck must pass eligibility, color identity,
+    size and copy checks. The format supports one commander and no sideboard. *)
 val load_pod_json : string -> ((Seat.t * t) list, string) Result.t
 
 (** Convert a [Quadrille_core.Catalog.Entry.t] (plus optional rich [Card_metadata.t])

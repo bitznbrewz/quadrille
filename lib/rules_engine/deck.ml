@@ -73,8 +73,37 @@ let unlimited_copies =
     ]
 ;;
 
-let copy_limit (card : Card.Oracle_card.t) =
-  let name = Metadata.front_face_name card.name in
+let normalize_name name =
+  String.split_on_chars name ~on:[ ' '; '\t'; '\r'; '\n' ]
+  |> List.filter ~f:(Fn.non String.is_empty)
+  |> String.concat ~sep:" "
+  |> String.substr_replace_all ~pattern:"’" ~with_:"'"
+  |> String.substr_replace_all ~pattern:"‘" ~with_:"'"
+;;
+
+let front_name name = Metadata.front_face_name name |> normalize_name
+
+(* CR 903.4b. The three printed abilities in the pinned snapshot require a
+   pregame choice even with a colorless mainboard. A Deck.t cannot store it. *)
+let requires_commander_color (card : Card.Oracle_card.t) =
+  let name = front_name card.name in
+  if String.is_empty (String.strip card.oracle_text)
+  then
+    List.mem
+      [ "Clara Oswald"; "Faceless One"; "The Prismatic Piper" ]
+      name
+      ~equal:String.Caseless.equal
+  else (
+    let ability = sprintf "If %s is your commander, choose a color before the game begins." name in
+    String.split_lines card.oracle_text
+    |> List.take_while ~f:(fun line -> not (String.equal (String.strip line) "//"))
+    |> List.exists ~f:(fun line ->
+      let line = String.strip line in
+      String.is_prefix line ~prefix:ability
+      || String.is_substring line ~substring:(" — " ^ ability)))
+;;
+
+let copy_limit ~name (card : Card.Oracle_card.t) =
   if Card.Oracle_card.is_land card && Metadata.is_basic_land_name name
   then None
   else if String.is_empty card.oracle_text
@@ -120,6 +149,9 @@ let validate_commander_legality t =
         || Metadata.has_commander_ability ~name:c.name ~oracle_text:c.oracle_text
         || catalog_permission c)
   then ineligible_commander c.name
+  else if requires_commander_color c
+  then
+    Error (sprintf "%s requires a pregame color choice, which is not supported (CR 903.4b)" c.name)
   else (
     let allowed = Card.Color.Set.of_list t.commander.color_identity in
     let illegal_cards =
@@ -142,8 +174,31 @@ let validate_commander_legality t =
     | errs -> Error (String.concat ~sep:"; " errs))
 ;;
 
-let validate_imported_deck ~(commander : Metadata.t) t =
+let validate_imported_composition t =
   let open Result.Let_syntax in
+  let%bind () = validate_commander_legality t in
+  let cards = t.commander :: t.mainboard in
+  let count = List.length cards in
+  if count <> 100
+  then
+    Error
+      (sprintf "Commander decks require exactly 100 cards including the commander (got %d)" count)
+  else (
+    let counts = String.Caseless.Table.create () in
+    List.fold_result cards ~init:() ~f:(fun () card ->
+      let key = front_name card.name in
+      let n, limit = Option.value (Hashtbl.find counts key) ~default:(0, None) in
+      (* A later copy with different metadata cannot erase an earlier limit. *)
+      let limit = Option.merge limit (copy_limit ~name:key card) ~f:Int.min in
+      let n = n + 1 in
+      Hashtbl.set counts ~key ~data:(n, limit);
+      match limit with
+      | Some limit when n > limit ->
+        Error (sprintf "Commander deck exceeds the copy limit for %s (%d)" card.name limit)
+      | Some _ | None -> Ok ()))
+;;
+
+let validate_imported_deck ~(commander : Metadata.t) t =
   let catalog_exception =
     catalog_permission t.commander
     && (if String.equal t.commander.name "Ashaya's Enduring Bond"
@@ -152,25 +207,7 @@ let validate_imported_deck ~(commander : Metadata.t) t =
   in
   if not (Metadata.can_be_commander commander || catalog_exception)
   then ineligible_commander commander.name
-  else (
-    let%bind () = validate_commander_legality t in
-    let cards = t.commander :: t.mainboard in
-    let count = List.length cards in
-    if count <> 100
-    then
-      Error
-        (sprintf "Commander decks require exactly 100 cards including the commander (got %d)" count)
-    else (
-      let counts = String.Table.create () in
-      List.fold_result cards ~init:() ~f:(fun () card ->
-        let key = Metadata.front_face_name card.name |> String.lowercase in
-        let count = Hashtbl.find counts key |> Option.value ~default:0 |> Int.succ in
-        Hashtbl.set counts ~key ~data:count;
-        match copy_limit card with
-        | Some limit when count > limit ->
-          Error
-            (sprintf "Commander deck exceeds the copy limit for %s (%d)" card.name limit)
-        | Some _ | None -> Ok ())))
+  else validate_imported_composition t
 ;;
 
 let color_of_string = function
@@ -256,6 +293,13 @@ let effect_spec_of_json (json : Yojson.Safe.t) : Card.Effect_spec.t =
 
 let oracle_card_of_json (json : Yojson.Safe.t) : Card.Oracle_card.t =
   let open Yojson.Safe.Util in
+  (match member "layout" json, member "is_token" json with
+   | `String ("token" | "double_faced_token"), _ | _, `Bool true ->
+     failwith "A token cannot be in a deck (CR 108.2b)"
+   | _ -> ());
+  (match member "quantity" json with
+   | `Null | `Int 1 -> ()
+   | _ -> failwith "Pod JSON requires one entry per card (quantity 1)");
   let mc = json |> member "mana_cost" in
   let mana_cost : Card.Mana_cost.t =
     { generic = mc |> member "generic" |> to_int
@@ -292,6 +336,17 @@ let load_pod_json filename =
       |> List.map ~f:(function
         | `List [ seat_json; deck_json ] ->
           let seat = seat_of_string (to_string seat_json) in
+          let fields = to_assoc deck_json in
+          List.iter [ "commander"; "mainboard" ] ~f:(fun key ->
+            if List.count fields ~f:(fun (name, _) -> String.equal key name) <> 1
+            then failwithf "Pod deck requires exactly one %s field" key ());
+          List.iter fields ~f:(function
+            | _, (`Null | `List []) -> ()
+            | ("commanders" | "partner" | "partners" | "background" | "second_commander"), _ ->
+              failwith "Multiple commanders are not supported by the rules engine"
+            | ("sideboard" | "maybeboard" | "companion"), _ ->
+              failwith "Rules imports do not support a sideboard, maybeboard or outside-game companion"
+            | _ -> ());
           let deck : t =
             { name = deck_json |> member "name" |> to_string
             ; commander = oracle_card_of_json (deck_json |> member "commander")
@@ -300,6 +355,7 @@ let load_pod_json filename =
             ; primer = deck_json |> member "primer" |> to_string
             }
           in
+          validate_imported_composition deck |> Result.ok_or_failwith;
           seat, deck
         | other -> failwithf "Invalid pod entry: %s" (Yojson.Safe.to_string other) ())
     in
@@ -547,7 +603,7 @@ let resolve_decklist_entry
       ce, Some (Option.value entry.metadata ~default:(Cat.Entry.to_metadata ce)))
   in
   let resolved =
-    match Option.bind catalog ~f:(fun cat -> Cat.find cat entry.name) with
+    match Option.bind catalog ~f:(fun cat -> Cat.find cat (normalize_name entry.name)) with
     | Some _ as found -> found
     | None ->
       (match entry.metadata with
@@ -596,12 +652,13 @@ let of_decklist ?catalog (dl : Quadrille_core.Decklist.t) : (t, string) Result.t
       | None -> Error (sprintf "Cannot determine commander eligibility for %s" primary.name)
     in
     let%bind () =
-      match
-        List.find (primary :: dl.mainboard) ~f:(fun e ->
-          Option.exists e.metadata ~f:(fun m -> not (Metadata.is_commander_legal m)))
-      with
-      | Some e -> Error (sprintf "%s is not legal in Commander" e.name)
-      | None -> Ok ()
+      List.fold_result (primary :: dl.mainboard) ~init:() ~f:(fun () e ->
+        match e.metadata with
+        | Some { layout = Other ("token" | "double_faced_token"); _ } ->
+          Error (sprintf "%s is a token and cannot be in a deck (CR 108.2b)" e.name)
+        | Some m when not (Metadata.is_commander_legal m) ->
+          Error (sprintf "%s is not legal in Commander" e.name)
+        | Some _ | None -> Ok ())
     in
     (* Reject extreme counts before allocating an expanded list. *)
     if List.exists dl.mainboard ~f:(fun e -> e.quantity < 1 || e.quantity > 99)

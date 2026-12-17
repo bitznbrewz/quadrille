@@ -463,6 +463,104 @@ let%test_unit "Rules imports check back-face color identity and printed copy exc
   | Ok _ -> failwith "Off-color reverse face was ignored"
 ;;
 
+let%test_unit "CR 903.4b rejects a required pregame color but permits a single partner" =
+  let wastes = Card_ref.simple ~type_line:"Basic Land" "Wastes" in
+  let prepare commanders =
+    Rules_deck.of_card_refs
+      ~name:"Partner"
+      ~commanders
+      ~mainboard:(List.init (100 - List.length commanders) ~f:(fun _ -> wastes))
+      ()
+  in
+  let partner =
+    Card_ref.simple
+      ~type_line:"Legendary Creature — Human Cleric"
+      ~mana_cost:"{1}{W}{B}"
+      ~oracle_text:"Partner"
+      "Tymna the Weaver"
+  in
+  let clara =
+    Card_ref.simple
+      ~type_line:"Legendary Creature — Human Advisor"
+      ~mana_cost:"{6}"
+      ~oracle_text:
+        "Impossible Girl — If Clara Oswald is your commander, choose a color before the \
+         game begins. Clara Oswald is the chosen color.\n\
+         Doctor's companion"
+      "Clara Oswald"
+  in
+  assert (Result.is_ok (prepare [ partner ]));
+  let reject ~substring commanders =
+    match prepare commanders with
+    | Error message -> assert (String.is_substring message ~substring)
+    | Ok _ -> failwith "Accepted an unsupported commander"
+  in
+  reject [ partner; clara ] ~substring:"Multiple commanders";
+  reject [ clara ] ~substring:"pregame color choice"
+;;
+
+let%test_unit "CR 108.2b cannot put a token into a Commander deck" =
+  let from_json json =
+    Scryfall.card_ref_of_scryfall_json (Yojson.Safe.from_string json) |> Or_error.ok_exn
+  in
+  let void =
+    from_json
+      {|{"name":"The Void","type_line":"Token Legendary Creature — Horror Villain","layout":"token","power":"5","toughness":"5"}|}
+  in
+  let treasure =
+    from_json
+      {|{"name":"Treasure","type_line":"Token Artifact — Treasure","layout":"token"}|}
+  in
+  let commander = Card_ref.simple ~type_line:"Legendary Creature" "Test commander" in
+  let wastes = Card_ref.simple ~type_line:"Basic Land" "Wastes" in
+  let reject cmd card =
+    match
+      Rules_deck.of_card_refs
+        ~name:"Tokens"
+        ~commanders:[ cmd ]
+        ~mainboard:(card :: List.init 98 ~f:(fun _ -> wastes))
+        ()
+    with
+    | Error message -> assert (String.is_substring message ~substring:"token")
+    | Ok _ -> failwith "Accepted a token as a card"
+  in
+  reject void wastes;
+  reject commander treasure;
+  reject commander (Card_ref.simple ~is_token:true "Treasure");
+  reject commander (Card_ref.simple ~type_line:"Token Artifact — Treasure" "Treasure");
+  reject commander (Card_ref.simple ~layout:"double_faced_token" "Human // Wolf")
+;;
+
+let%test_unit "CR 903.5b copy permissions apply independent of input order" =
+  let commander =
+    Card_ref.simple ~type_line:"Legendary Creature" ~mana_cost:"{B}" "Test commander"
+  in
+  let swamp = Card_ref.simple ~type_line:"Basic Land — Swamp" "Swamp" in
+  let rat name =
+    Card_ref.simple
+      ~type_line:"Creature — Rat"
+      ~mana_cost:"{1}{B}"
+      ~oracle_text:("A deck can have any number of cards named " ^ name ^ ".")
+      "Rat Colony"
+  in
+  let prepare a b =
+    Rules_deck.of_card_refs
+      ~name:"Copies"
+      ~commanders:[ commander ]
+      ~mainboard:(a :: b :: List.init 97 ~f:(fun _ -> swamp))
+      ()
+  in
+  let printed, conflicting = rat "Rat Colony", rat "Relentless Rats" in
+  assert (Result.is_ok (prepare printed printed));
+  assert (Result.is_error (prepare printed conflicting));
+  assert (Result.is_error (prepare conflicting printed));
+  let snow name = Card_ref.simple ~type_line:"Basic Snow Land — Swamp" name in
+  assert (Result.is_ok (prepare (snow "Snow-Covered Swamp") (snow "Snow-Covered  Swamp")));
+  let sphere name = Card_ref.simple ~type_line:"Artifact" name in
+  assert (
+    Result.is_error (prepare (sphere "Commander's Sphere") (sphere "Commander’s Sphere")))
+;;
+
 let%test_unit "CR 307.1, 702.8, 702.34: table imports distinguish Flash from Flashback, \
                grants and additional costs"
   =

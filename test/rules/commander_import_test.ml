@@ -197,3 +197,78 @@ let%test_unit "Aesi and Prosper presets still populate a single command zone" =
     |> Result.ok_or_failwith
     |> check_command_zone)
 ;;
+
+let%test_unit "CR 903.4b requires a pregame choice only when designated as commander" =
+  List.iter [ "The Prismatic Piper"; "Faceless One"; "Clara Oswald" ] ~f:(fun name ->
+    led_by name |> reject ~substring:"pregame color choice");
+  led_by
+    "Weatherlight"
+    ~mainboard:"96 Wastes\n1 The Prismatic Piper\n1 Faceless One\n1 Clara Oswald"
+  |> Result.ok_or_failwith
+  |> check_command_zone;
+  led_by "Tymna the Weaver" |> Result.ok_or_failwith |> check_command_zone
+;;
+
+let%test_unit "CR 903.5b internal whitespace cannot disguise a second copy" =
+  led_by "Weatherlight" ~mainboard:"97 Wastes\n1 Sol Ring\n1 Sol  Ring"
+  |> reject ~substring:"copy limit";
+  led_by "Weatherlight" ~mainboard:"98 Wastes\n1 Unrecognized Placeholder"
+  |> Result.ok_or_failwith
+  |> check_command_zone;
+  led_by "Weatherlight" ~mainboard:"98 Wastes\n1 Lightning  Bolt"
+  |> reject ~substring:"color identity"
+;;
+
+let%test_unit "CR 903.5 direct pod imports validate expanded decks before game creation" =
+  let open Yojson.Safe.Util in
+  let pods = Yojson.Safe.from_file "../../data/playgroup_pod.json" |> to_list in
+  let first = List.hd_exn pods |> to_list in
+  let seat, deck = List.hd_exn first, List.last_exn first in
+  let commander = member "commander" deck in
+  let board = member "mainboard" deck |> to_list in
+  let load ?(extra = []) mainboard =
+    let fields = List.Assoc.remove (to_assoc deck) "mainboard" ~equal:String.equal in
+    let entry =
+      `List [ seat; `Assoc ((("mainboard", `List mainboard) :: fields) @ extra) ]
+    in
+    let path = Stdlib.Filename.temp_file "quadrille_pod_" ".json" in
+    Exn.protect
+      ~finally:(fun () -> Stdlib.Sys.remove path)
+      ~f:(fun () ->
+        Yojson.Safe.to_file path (`List (entry :: List.tl_exn pods));
+        Deck.load_pod_json path |> Result.map ~f:(fun decks -> snd (List.hd_exn decks)))
+  in
+  load board |> Result.ok_or_failwith |> check_command_zone;
+  load (List.tl_exn board) |> reject ~substring:"100 cards";
+  load (commander :: board) |> reject ~substring:"100 cards";
+  load (commander :: List.tl_exn board) |> reject ~substring:"copy limit";
+  load ~extra:[ "commander", commander ] board
+  |> reject ~substring:"exactly one commander";
+  load ~extra:[ "partner", commander ] board |> reject ~substring:"Multiple commanders";
+  load ~extra:[ "sideboard", `List [ commander ] ] board |> reject ~substring:"sideboard";
+  let card = `Assoc (("quantity", `Int 2) :: to_assoc (List.hd_exn board)) in
+  load (card :: List.tl_exn board) |> reject ~substring:"quantity";
+  List.iter
+    [ "layout", `String "double_faced_token"; "is_token", `Bool true ]
+    ~f:(fun tag ->
+      let card = `Assoc (tag :: to_assoc (List.hd_exn board)) in
+      load (card :: List.tl_exn board) |> reject ~substring:"token")
+;;
+
+let%test_unit "CR 108.2b token layout survives an inline legality override" =
+  let dl =
+    Decklist.of_string "Commander: Weatherlight\nDeck:\n98 Wastes\n" |> Or_error.ok_exn
+  in
+  let name = "Treasure" in
+  let metadata =
+    Metadata.make
+      ~name
+      ~card_types:[ Artifact ]
+      ~layout:(Other "token")
+      ~commander_legality:Legal
+      ()
+  in
+  let token = Decklist.Entry.make ~name ~metadata () in
+  Deck.of_decklist ~catalog:(force catalog) { dl with mainboard = token :: dl.mainboard }
+  |> reject ~substring:"token"
+;;
