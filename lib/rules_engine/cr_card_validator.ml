@@ -569,16 +569,32 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
     check_nonneg ~label:(label ^ ".cost.exile_gy_cards") ab.cost.exile_gy_cards;
     Option.iter ab.cost.remove_counters ~f:(fun (_, n) ->
       check_nonneg ~label:(label ^ ".cost.remove_counters") n);
-    if ab.cost.discard_card then add_auto_pick "activated.cost.discard_card";
-    if ab.cost.exile_gy_cards > 0 then add_auto_pick "activated.cost.exile_gy_cards";
-    if ab.cost.sacrifice_artifacts > 0
-    then add_auto_pick "activated.cost.sacrifice_artifacts";
-    if ab.cost.sacrifice_nonlands > 0
-    then add_auto_pick "activated.cost.sacrifice_nonlands";
-    if ab.cost.sacrifice_creatures > 0
-    then add_auto_pick "activated.cost.sacrifice_creatures";
-    if Option.is_some ab.cost.sacrifice_token_named
-    then add_auto_pick "activated.cost.sacrifice_token_named";
+    let sacrifice_kinds =
+      List.count
+        [ ab.cost.sacrifice_artifacts > 0; ab.cost.sacrifice_creatures > 0
+        ; ab.cost.sacrifice_nonlands > 0; Option.is_some ab.cost.sacrifice_token_named ]
+        ~f:Fn.id
+    in
+    if sacrifice_kinds > 1 then
+      add_error (label ^ ".cost combines unsupported sacrifice categories");
+    let card_choices =
+      sacrifice_kinds + Bool.to_int ab.cost.discard_card + Bool.to_int (ab.cost.exile_gy_cards > 0)
+    in
+    if ab.cost.mana.x_count > 0 && card_choices > 0
+    then add_error (label ^ ".cost combines X and a card payment choice");
+    if card_choices + Bool.to_int ab.cost.sacrifice_self > 1
+    then add_auto_pick "activated.cost.payment_order (fixed order, cards chosen from their starting zones)"
+    else (
+      if ab.cost.discard_card then add_auto_pick "activated.cost.discard_card";
+      if ab.cost.exile_gy_cards > 0 then add_auto_pick "activated.cost.exile_gy_cards";
+      if ab.cost.sacrifice_artifacts > 0
+      then add_auto_pick "activated.cost.sacrifice_artifacts";
+      if ab.cost.sacrifice_nonlands > 0
+      then add_auto_pick "activated.cost.sacrifice_nonlands";
+      if ab.cost.sacrifice_creatures > 0
+      then add_auto_pick "activated.cost.sacrifice_creatures";
+      if Option.is_some ab.cost.sacrifice_token_named
+      then add_auto_pick "activated.cost.sacrifice_token_named");
     if is_zero_cost ab.cost && not ab.once_per_turn
     then
       add_error

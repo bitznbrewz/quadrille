@@ -803,6 +803,16 @@ let resolve_top_of_stack t =
 let finish_activate_ability t ~seat ~(obj : Cr_object.t)
     ~ability:(ab : Dsl.Activated_ability_def.t) ~payment ~target ~chosen_x =
   let cards = List.filter_map payment ~f:(function Pay_card id -> Some id | _ -> None) in
+  let selected = List.map cards ~f:(obj_exn t) in
+  let from zone = List.filter selected ~f:(fun card -> Zone.equal card.zone zone) in
+  let permanents = from Battlefield and discards = from Hand and exiles = from Graveyard in
+  let required_permanents =
+    match ab.eff with
+    | Crew _ -> List.length cards
+    | _ ->
+      ab.cost.sacrifice_creatures + ab.cost.sacrifice_artifacts + ab.cost.sacrifice_nonlands
+      + Bool.to_int (Option.is_some ab.cost.sacrifice_token_named)
+  in
   (* CR 602.2b, 601.2c. Targets are chosen before paying costs, even
      when a targeted object or the source itself will be sacrificed. *)
   let source = track_source obj in
@@ -820,6 +830,12 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
   let target_versions = target_versions t target choice in
   let eff = ab.eff in
   match ab.eff with
+  (* CR 601.2h. An equal number of cards from the wrong zone cannot
+     substitute for a cost. Validate before committing mana or life. *)
+  | _ when List.length discards <> Bool.to_int ab.cost.discard_card
+           || List.length exiles <> ab.cost.exile_gy_cards
+           || List.length permanents <> required_permanents ->
+    reject t seat "Select the required cards for each activation cost"
   | Crew required when List.sum (module Int) cards ~f:(crew_power t) < required ->
     reject t seat "Selected creatures have insufficient power to crew"
   | _ ->
@@ -851,12 +867,11 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
         | Tap_enchanted_to_untap ->
           Option.iter obj.attached_to ~f:(fun id -> (obj_exn t id).tapped <- true)
         | Sorin_food | Nahiri_soldier | Tezzeret_plus_two -> Cr_object.add_counters obj Loyalty 2
-        | _ when List.length cards > 1 && (ab.cost.sacrifice_creatures > 0
-                 || ab.cost.sacrifice_artifacts > 0 || ab.cost.sacrifice_nonlands > 0) ->
-          sacrifice_together t ~is_cost:true (List.map cards ~f:(obj_exn t))
         | _ ->
-          let to_zone = if ab.cost.exile_gy_cards > 0 then Zone.Exile else Graveyard in
-          move_cards t ~is_cost:true (List.map cards ~f:(fun id -> obj_exn t id, to_zone)));
+          sacrifice_together t ~is_cost:true permanents;
+          move_cards t ~is_cost:true
+            (List.map discards ~f:(fun card -> card, Zone.Graveyard)
+             @ List.map exiles ~f:(fun card -> card, Zone.Exile)));
        if ab.cost.sacrifice_self
        then
          ignore (move_object_to_zone t obj ~to_zone:Graveyard ~is_cost:true ~activating:source () : Zone.t);

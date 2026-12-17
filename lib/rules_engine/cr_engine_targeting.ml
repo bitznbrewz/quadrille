@@ -341,7 +341,6 @@ let activation_options t seat (obj : Cr_object.t) (ab : Dsl.Activated_ability_de
   let other id = not (Ids.Card_instance_id.equal id obj.id) in
   let untapped id = not (obj_exn t id).tapped in
   let label id = sprintf "%s (#%d)" (Cr_object.current_face (obj_exn t id)).name (Ids.Card_instance_id.to_int id) in
-  let cards n ids = Some (n, n, List.map ids ~f:(fun id -> label id, Pay_card id)) in
   let mana id sym = Pay_mana_mode (Some id, seat, sym) in
   match ab.eff with
   | Activate_donation (kind, _) ->
@@ -378,35 +377,73 @@ let activation_options t seat (obj : Cr_object.t) (ab : Dsl.Activated_ability_de
     in
     Some (minimum 0 required ids, List.length ids,
           List.map ids ~f:(fun id -> sprintf "%s — power %d" (label id) (power id), Pay_card id))
-  | _ when Option.is_some ab.cost.sacrifice_token_named ->
-    let name = Option.value_exn ab.cost.sacrifice_token_named in
-    (* CR 205.3m. Foundry asks for a Servo or Thopter, including a
-       nontoken or a changeling. Keep literal named-token costs on
-       imported definitions distinct from these two subtype costs. *)
-    let foundry = String.equal (lookup_def t (Cr_object.current_face obj)).name "Retrofitter Foundry" in
-    cards 1 (own (fun id ev ->
-      (not ab.cost.sacrifice_self || other id)
-      && if foundry then Evaluated_characteristics.has_creature_type ev name
-         else (obj_exn t id).is_token && String.equal ev.name name))
-  | _ when ab.cost.sacrifice_artifacts > 0 ->
-    let n = ab.cost.sacrifice_artifacts in
-    let artifacts = own (fun id ev -> (not ab.cost.sacrifice_self || other id) && Evaluated_characteristics.is_artifact ev) in
-    (* A rock may tap before being sacrificed, but a Treasure spent for
-       mana cannot also pay the sacrifice cost. Reserve non-Treasures first. *)
-    let treasure id = List.mem (Map.find_exn eval id).subtypes Treasure ~equal:Subtype.equal in
-    let other, treasures = List.partition_tf artifacts ~f:(fun id -> not (treasure id)) in
-    let ordered = other @ treasures in
-    if List.is_empty treasures
-       || Option.is_some (solve_activation ~reserved:(List.take ordered n) t seat obj ab ~x:0)
-    then cards n ordered
-    else cards n []
-  | _ when ab.cost.sacrifice_nonlands > 0 ->
-    cards ab.cost.sacrifice_nonlands (own (fun id ev -> (not ab.cost.sacrifice_self || other id) && not (Evaluated_characteristics.is_land ev)))
-  | _ when ab.cost.sacrifice_creatures > 0 ->
-    cards ab.cost.sacrifice_creatures (own (fun id ev -> (not ab.cost.sacrifice_self || other id) && Evaluated_characteristics.is_creature ev))
-  | _ when ab.cost.discard_card -> cards 1 (player t seat).hand
-  | _ when ab.cost.exile_gy_cards > 0 -> cards ab.cost.exile_gy_cards (player t seat).graveyard
-  | _ -> None
+  | _ ->
+    let c = ab.cost in
+    let sacrifice n pred =
+      if n <= 0 then None
+      else Some (n, own (fun id ev -> (not c.sacrifice_self || other id) && pred id ev))
+    in
+    let sacrifices = List.filter_opt
+      [ sacrifice c.sacrifice_artifacts (fun _ ev -> Evaluated_characteristics.is_artifact ev)
+      ; sacrifice c.sacrifice_nonlands (fun _ ev -> not (Evaluated_characteristics.is_land ev))
+      ; sacrifice c.sacrifice_creatures (fun _ ev -> Evaluated_characteristics.is_creature ev)
+      ; Option.bind c.sacrifice_token_named ~f:(fun name ->
+          (* CR 205.3m. Foundry asks for a subtype, including nontokens
+             and changelings. Imported named-token costs remain literal. *)
+          let foundry = String.equal (lookup_def t (Cr_object.current_face obj)).name "Retrofitter Foundry" in
+          sacrifice 1 (fun id ev ->
+            if foundry then Evaluated_characteristics.has_creature_type ev name
+            else (obj_exn t id).is_token && String.equal ev.name name))
+      ]
+    in
+    let reserve n ids =
+      (* Keep the usual artifact prompt order. A rock may tap before
+         being sacrificed, whereas spending a Treasure consumes it. *)
+      let ordered =
+        if c.sacrifice_artifacts <= 0 then ids
+        else (
+          let last, first = List.partition_tf ids ~f:(fun id ->
+            List.mem (Map.find_exn eval id).subtypes Treasure ~equal:Subtype.equal)
+          in
+          first @ last)
+      in
+      if Cr_mana_cost.equal c.mana Cr_mana_cost.zero
+         || Option.is_some (solve_activation ~reserved:(List.take ordered n) t seat obj ab ~x:0)
+      then ordered
+      else (
+        (* CR 601.2g–h. With other sacrificial mana abilities, the first
+           permanent might be the only source of a required color. *)
+        match solve_activation t seat obj ab ~x:0 with
+        | None -> []
+        | Some plan ->
+          let spent, available = List.partition_tf ordered ~f:(fun id ->
+            List.exists plan.activations ~f:(fun act ->
+              act.sacrifice_self && Ids.Card_instance_id.equal id act.source_id))
+          in
+          if List.length available >= n then available @ spent else [])
+    in
+    let p = player t seat in
+    let groups = List.filter_opt
+      [ Option.map (List.hd sacrifices) ~f:(fun (n, ids) -> "Sacrifice", n, reserve n ids)
+      ; Option.some_if c.discard_card ("Discard", 1, p.hand)
+      ; Option.some_if (c.exile_gy_cards > 0) ("Exile", c.exile_gy_cards, p.graveyard)
+      ]
+    in
+    match groups with
+    | [] -> None
+    | _ when c.mana.x_count > 0 || List.length sacrifices > 1
+             || List.exists groups ~f:(fun (_, n, ids) -> List.length ids < n) ->
+      Some (1, 1, [])
+    | _ ->
+      (* One prompt keeps every payment provisional. A default selection
+         of the first [count] options must satisfy every component. *)
+      let count = List.sum (module Int) groups ~f:(fun (_, n, _) -> n) in
+      let first, rest = List.unzip (List.map groups ~f:(fun (verb, n, ids) ->
+        let prefix = if n = count then "" else sprintf "%s %d — " verb n in
+        let choices = List.map ids ~f:(fun id -> prefix ^ label id, Pay_card id) in
+        List.take choices n, List.drop choices n))
+      in
+      Some (count, count, List.concat first @ List.concat rest)
 ;;
 
 let offer_activation_payment t seat (obj : Cr_object.t) (ability : Dsl.Activated_ability_def.t)
