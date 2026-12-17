@@ -218,6 +218,81 @@ let%test_unit "CR 111.4, 111.10a. Bankbuster's Pilot crews and Treasure pays onc
   assert (Option.is_none (cast_index (priority t Seat_0) second))
 ;;
 
+let%test_unit "CR 111.10a, 613.1f. An animated Treasure keeps its subtype but loses its \
+               mana ability"
+  =
+  let t = engine () in
+  let bank = put t "Reckoner Bankbuster" in
+  Cr_object.add_counters bank Charge 1;
+  I.add_mana t Seat_0 Colorless 2;
+  A.activate t bank "Remove charge";
+  settle t;
+  let treasure = List.find_exn (tokens t) ~f:(fun o -> E.is_artifact (eval t o)) in
+  (* Start a new turn so the animated Treasure can pay a tap cost. *)
+  I.set_phase t ~active:Seat_0 Untap;
+  Combat_assignment_test.at_priority t Precombat_main;
+  List.iteri
+    [ Cr_layers.Modification.Add_type Creature; Set_base_pt (1, 1) ]
+    ~f:(fun i modification ->
+      I.add_continuous_effect
+        t
+        { id = 1110 + i
+        ; source_id = None
+        ; source_controller = Seat_0
+        ; timestamp = 1110 + i
+        ; duration = Until_end_of_turn
+        ; filter = Specific treasure.id
+        ; modification
+        ; from_static_ability = false
+        });
+  let hand c = I.put_in_hand t ~owner:Seat_0 c in
+  let green =
+    hand (Cr_rules_test.mk_card ~types:[ Instant ] ~colored:[ G ] "One green")
+  in
+  let dress = hand (from_catalog "Dress Down") in
+  let bounce = hand (from_catalog "Boomerang") in
+  I.add_mana t Seat_0 (Color U) 4;
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  let can_pay () = Option.is_some (cast_index (priority t Seat_0) green) in
+  assert (can_pay ());
+  cast t Seat_0 dress;
+  settle t;
+  let ev = eval t treasure in
+  [%test_eq: Subtype.t list] [ Treasure ] ev.subtypes;
+  assert (E.is_creature ev && ev.abilities_removed && not (can_pay ()));
+  cast t Seat_0 bounce ~target:(Permanent dress.id);
+  settle t;
+  cast t Seat_0 green;
+  settle t;
+  [%test_eq: Zone.t] Outside_game treasure.zone
+;;
+
+let%test_unit "CR 111.10a, 301.3. A Treasure subtype alone grants no mana ability" =
+  let name = "Glittering Stockpile" in
+  let def =
+    { (Dsl.Card_def.default ~name ~coverage:(Partial "No stash counters or cash-out")) with
+      subtypes = [ Treasure ]
+    ; mana_abilities = [ Simple_colors [ R ] ]
+    }
+  in
+  let t = engine ~extra_defs:(String.Map.singleton name def) () in
+  let stock = I.put_on_battlefield t ~owner:Seat_0 (from_catalog name) in
+  let spell color label =
+    I.put_in_hand
+      t
+      ~owner:Seat_0
+      (Cr_rules_test.mk_card ~types:[ Instant ] ~colored:[ color ] label)
+  in
+  let green = spell G "One green"
+  and red = spell R "One red" in
+  let offers = priority t Seat_0 in
+  assert (Option.is_none (cast_index offers green));
+  assert (Option.is_some (cast_index offers red));
+  cast t Seat_0 red;
+  settle t;
+  assert (stock.tapped && Zone.equal stock.zone Battlefield)
+;;
+
 let%test_unit "CR 111.10b. Sorin makes Food with its own cost and ability" =
   let t = engine () in
   let sorin = A.artifact t "Sorin, Ravenous Neonate" in

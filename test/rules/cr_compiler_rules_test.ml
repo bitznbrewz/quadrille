@@ -2546,7 +2546,10 @@ let%expect_test "M2 & L4: validator honesty downgrades, forbidden Brainstorm, li
   in
   let extra_defs =
     String.Map.of_alist_exn
-      [ "Art Sac Engine", art_sac_engine_def; "Double Sac Creature", sac_self_and_cr_def ]
+      [ "Art Sac Engine", art_sac_engine_def
+      ; "Double Sac Creature", sac_self_and_cr_def
+      ; "Treasure", Cr_rules_test.treasure_def
+      ]
   in
   let has_activate_choice eng label_sub =
     match Cr_engine.advance eng with
@@ -2565,8 +2568,7 @@ let%expect_test "M2 & L4: validator honesty downgrades, forbidden Brainstorm, li
   ignore
     (Cr_engine.Inspect.put_on_battlefield eng_t1 ~owner:Seat_0 art_sac_oracle
      : Cr_object.t);
-  let t1 = Cr_engine.Inspect.put_on_battlefield eng_t1 ~owner:Seat_0 treasure_oracle in
-  t1.subtypes <- [ Subtype.Treasure ];
+  ignore (Cr_engine.Inspect.put_on_battlefield eng_t1 ~owner:Seat_0 treasure_oracle : Cr_object.t);
   let one_treasure_can_activate = has_activate_choice eng_t1 "Pay 1 and sac artifact" in
   (* 2 Treasures CAN activate *)
   let eng_t2 = make_engine ~extra_defs () in
@@ -2574,10 +2576,8 @@ let%expect_test "M2 & L4: validator honesty downgrades, forbidden Brainstorm, li
   ignore
     (Cr_engine.Inspect.put_on_battlefield eng_t2 ~owner:Seat_0 art_sac_oracle
      : Cr_object.t);
-  let t2a = Cr_engine.Inspect.put_on_battlefield eng_t2 ~owner:Seat_0 treasure_oracle in
-  t2a.subtypes <- [ Subtype.Treasure ];
-  let t2b = Cr_engine.Inspect.put_on_battlefield eng_t2 ~owner:Seat_0 treasure_oracle in
-  t2b.subtypes <- [ Subtype.Treasure ];
+  ignore (Cr_engine.Inspect.put_on_battlefield eng_t2 ~owner:Seat_0 treasure_oracle : Cr_object.t);
+  ignore (Cr_engine.Inspect.put_on_battlefield eng_t2 ~owner:Seat_0 treasure_oracle : Cr_object.t);
   let two_treasures_can_activate = has_activate_choice eng_t2 "Pay 1 and sac artifact" in
   (* sacrifice_self + sacrifice_creatures=1 requires a second creature *)
   let dsc_oracle =

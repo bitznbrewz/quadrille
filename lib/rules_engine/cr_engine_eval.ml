@@ -577,19 +577,6 @@ let untapped_mana_sources
                ; sacrifice_self = false
                ; tap_self = true
                }
-             :: !modes;
-        (* Treasure token *)
-        if List.mem ev.subtypes Subtype.Treasure ~equal:Subtype.equal
-        then
-          modes
-          := Produce_choice
-               { options = List.map Card.Color.all ~f:(fun c -> Mana_symbol.Color c)
-               ; amount = 1
-               ; life_cost = 0
-               ; self_damage = 0
-               ; sacrifice_self = true
-               ; tap_self = true
-               }
              :: !modes);
       (* Card's own mana abilities (only if abilities were NOT removed by Layer 4/6!) *)
       if not ev.abilities_removed
@@ -600,7 +587,17 @@ let untapped_mana_sources
             modes := Produce_choice
               { options = [ symbol ]; amount; life_cost = 0; self_damage = 0
               ; sacrifice_self = false; tap_self = false } :: !modes);
-        List.iter def.mana_abilities ~f:(fun spec ->
+        (* CR 111.10a. The predefined token has a printed ability, subject
+           to normal restrictions. The subtype itself grants nothing. *)
+        let abilities =
+          if obj.is_token
+             && String.equal (Cr_object.current_face obj).name Dsl.Token_spec.treasure.name
+             && List.mem obj.subtypes Subtype.Treasure ~equal:Subtype.equal
+             && not (List.mem def.mana_abilities Treasure_sac ~equal:Dsl.Mana_ability_spec.equal)
+          then Dsl.Mana_ability_spec.Treasure_sac :: def.mana_abilities
+          else def.mana_abilities
+        in
+        List.iter abilities ~f:(fun spec ->
           match spec with
           | Vivi_power_mana ->
             (* {0}: does not require tapping, works even when Vivi is tapped or summoning sick *)

@@ -8,6 +8,14 @@ open Cr_types
 (*  Test Helpers                                                             *)
 (* ========================================================================= *)
 
+(* A nontoken payment fixture. The Treasure subtype by itself grants no ability. *)
+let treasure_def =
+  { (Cr_card_dsl.Card_def.default ~name:"Treasure" ~coverage:Full) with
+    subtypes = [ Treasure ]
+  ; mana_abilities = [ Treasure_sac ]
+  }
+;;
+
 let load_playgroup_pod () =
   Deck.load_pod_json "../../data/playgroup_pod.json" |> Result.ok_or_failwith
 ;;
@@ -4773,7 +4781,8 @@ let%expect_test "Phase 2 review fixes: forced sacrifice, Toxic Deluge -X/-X, vol
   in
   (* 3. Voluntary Treasure sacrifice under Rest in Peace during opponent's Metallic Rebuke tax
         does NOT emit a false hostile Destroyed_permanent deed *)
-  let eng_tax = make_test_engine ~seed:803 () in
+  let extra_defs = String.Map.singleton "Treasure" treasure_def in
+  let eng_tax = make_test_engine ~extra_defs ~seed:803 () in
   ignore
     (Cr_engine.Inspect.put_on_battlefield
        eng_tax
@@ -4781,14 +4790,10 @@ let%expect_test "Phase 2 review fixes: forced sacrifice, Toxic Deluge -X/-X, vol
        (mk_card ~generic:1 ~colored:[ W ] ~types:[ Enchantment ] "Rest in Peace")
      : Cr_object.t);
   let mk_treasure () =
-    let obj =
-      Cr_engine.Inspect.put_on_battlefield
-        eng_tax
-        ~owner:Seat_0
-        (mk_card ~generic:0 ~colored:[] ~types:[ Artifact ] "Treasure")
-    in
-    obj.subtypes <- [ Cr_types.Subtype.Treasure ];
-    obj
+    Cr_engine.Inspect.put_on_battlefield
+      eng_tax
+      ~owner:Seat_0
+      (mk_card ~generic:0 ~colored:[] ~types:[ Artifact ] "Treasure")
   in
   let tr1 = mk_treasure () in
   let tr2 = mk_treasure () in
