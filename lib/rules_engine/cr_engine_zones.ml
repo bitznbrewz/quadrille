@@ -2572,6 +2572,7 @@ let trigger_item t (tr : pending_trigger) : stack_item =
   let stack_id = t.next_stack_id in
   { stack_id
   ; origin_stack_id = stack_id
+  ; announcements = []
   ; controller = tr.controller
   ; card_name = tr.label
   ; oracle_text = tr.label

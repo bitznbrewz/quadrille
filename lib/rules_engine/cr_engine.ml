@@ -925,6 +925,7 @@ let apply_action_inner t seat (action : Action.t) =
                  t.stack
                  <- { stack_id
                     ; origin_stack_id = stack_id
+                    ; announcements = []
                     ; controller = seat
                     ; card_name = obj.oracle.name ^ " (Cycling)"
                     ; oracle_text = "Draw a card"
@@ -975,6 +976,7 @@ let apply_action_inner t seat (action : Action.t) =
                     t.stack
                     <- { stack_id
                        ; origin_stack_id = stack_id
+                       ; announcements = []
                        ; controller = seat
                        ; card_name = obj.oracle.name ^ " (Channel)"
                        ; oracle_text = "Channel"

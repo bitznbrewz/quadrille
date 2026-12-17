@@ -679,7 +679,7 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
                       )}
 
                       <div className="stack-pill-info">
-                        <span className="stack-pill-name">{item.label}</span>
+                        <span className="stack-pill-name" title={item.label}>{item.label}</span>
                         <span className="stack-pill-sub">
                           {ctrl?.name ?? `Seat ${item.controller + 1}`}
                           {item.targets.length > 0 && (
@@ -1043,7 +1043,7 @@ export const CompactStackSheet: React.FC<{
                   <span className="stack-thumb-glyph">{isAbility ? '✦' : '❖'}</span>
                 )}
                 <div className="stack-pill-info">
-                  <span className="stack-pill-name">{item.label}</span>
+                  <span className="stack-pill-name" title={item.label}>{item.label}</span>
                   <span className="stack-pill-sub">
                     {ctrl?.name ?? `Seat ${item.controller + 1}`}
                     {item.targets.length > 0 && (

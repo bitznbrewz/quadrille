@@ -9,8 +9,13 @@ module Stack_entry_view = struct
     ; card_name : string
     ; oracle_text : string
     ; target : Action.Target.t option
+    ; additional_targets : Action.Target.t list [@sexp.default []] [@yojson.default []]
+    ; announcements : string list [@sexp.default []] [@yojson.default []]
     }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+
+  let label t = String.concat ~sep:" — " (t.card_name :: t.announcements)
+  let targets t = Option.to_list t.target @ t.additional_targets
 end
 
 module Hand_card_view = struct
@@ -130,10 +135,9 @@ module Seat_view = struct
   end
 
   let target_to_string = function
-    | None -> ""
-    | Some (Action.Target.Player s) -> sprintf " -> %s" (Seat.to_string s)
-    | Some (Permanent id) -> sprintf " -> %s" (Ids.Card_instance_id.to_string id)
-    | Some (Stack_item id) -> sprintf " -> %s" (Ids.Stack_item_id.to_string id)
+    | Action.Target.Player s -> sprintf " -> %s" (Seat.to_string s)
+    | Permanent id -> sprintf " -> %s" (Ids.Card_instance_id.to_string id)
+    | Stack_item id -> sprintf " -> %s" (Ids.Stack_item_id.to_string id)
   ;;
 
   let render_volatile_board ?(include_verbatim_talk = false) ?social_ledger t =
@@ -245,9 +249,9 @@ module Seat_view = struct
         add
           "  [%s] %s by %s%s\n"
           (Ids.Stack_item_id.to_string s.stack_id)
-          s.card_name
+          (Stack_entry_view.label s)
           (Seat.to_string s.controller)
-          (target_to_string s.target)));
+          (List.map (Stack_entry_view.targets s) ~f:target_to_string |> String.concat)));
     add "YOUR HAND (%d):\n" (List.length t.my_hand);
     List.iter t.my_hand ~f:(fun c ->
       add

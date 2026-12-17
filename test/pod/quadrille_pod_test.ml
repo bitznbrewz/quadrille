@@ -1935,7 +1935,7 @@ let%expect_test "Openai_agent mock server: out-of-range index, invalid JSON tele
     |}]
 ;;
 
-let%expect_test "RPC v2 intent & verdicts, v1 rejection, NDJSON structured intent, bin_io tags, Cr_engine typed deed contracts" =
+let%expect_test "RPC intent & verdicts, v1 and v2 join rejection, NDJSON structured intent, bin_io tags, Cr_engine typed deed contracts" =
   Async.Thread_safe.block_on_async_exn (fun () ->
     let open Async in
     (* 1. Verify bin_io variant tags match main for existing constructors & append new ones at end *)
@@ -1981,8 +1981,7 @@ let%expect_test "RPC v2 intent & verdicts, v1 rejection, NDJSON structured inten
       "RPC versions: join_seat=%d submit_speech=%d\n"
       (Rpc.Pipe_rpc.version Rpc_protocol.join_seat_rpc)
       (Rpc.Rpc.version Rpc_protocol.submit_speech_rpc);
-    (* 2. Verify live Async_rpc v2 round-trip carries Propose/Accept, Deal_agreed, Deal_status_changed,
-       AND rejects an old v1 join_seat client cleanly! *)
+    (* Live deal messages, old join versions and the NDJSON path. *)
     let%bind server =
       Rpc_server.start_single_match_server
         ~game_id:(Ids.Game_id.of_int 209)
@@ -1996,30 +1995,34 @@ let%expect_test "RPC v2 intent & verdicts, v1 rejection, NDJSON structured inten
     in
     let port = Rpc_server.Running_server.rpc_port server in
     let jport = Rpc_server.Running_server.json_port server in
-    (* 2a. Probe v1 client rejection on the live RPC server *)
-    let v1_join_rpc =
-      Rpc.Pipe_rpc.create
-        ~name:"commander.join_seat"
-        ~version:1
-        ~bin_query:[%bin_type_class: Seat.t option * string]
-        ~bin_response:String.bin_t
-        ~bin_error:String.bin_t
-        ()
+    let%bind () =
+      Deferred.List.iter [ 1; 2 ] ~how:`Sequential ~f:(fun version ->
+        let old_join_rpc =
+          Rpc.Pipe_rpc.create
+            ~name:"commander.join_seat"
+            ~version
+            ~bin_query:[%bin_type_class: Seat.t option * string]
+            ~bin_response:String.bin_t
+            ~bin_error:String.bin_t
+            ()
+        in
+        let%bind rejected =
+          match%bind
+            Rpc.Connection.client
+              (Tcp.Where_to_connect.of_host_and_port
+                 (Host_and_port.create ~host:"127.0.0.1" ~port))
+          with
+          | Error _ -> return false
+          | Ok conn ->
+            let%bind res =
+              Rpc.Pipe_rpc.dispatch old_join_rpc conn (None, sprintf "old-v%d" version)
+            in
+            let%map () = Rpc.Connection.close conn in
+            Result.is_error res
+        in
+        printf "Old v%d Async_rpc client rejected cleanly=%b\n" version rejected;
+        return ())
     in
-    let%bind v1_rejected =
-      match%bind
-        Rpc.Connection.client
-          (Tcp.Where_to_connect.of_host_and_port
-             (Host_and_port.create ~host:"127.0.0.1" ~port))
-      with
-      | Error _ -> return false
-      | Ok conn ->
-        let%bind res = Rpc.Pipe_rpc.dispatch v1_join_rpc conn (None, "old-v1") in
-        let%map () = Rpc.Connection.close conn in
-        Result.is_error res
-    in
-    printf "Old v1 Async_rpc client rejected cleanly=%b\n" v1_rejected;
-    (* 2b. Connect 3 Async_rpc v2 seats + 1 NDJSON seat (Seat_1) sending Speech_response_with_intent! *)
     let remote_deals_received = ref 0 in
     let remote_verdicts_received = ref 0 in
     let make_rpc_agent seat persona =
@@ -2133,7 +2136,7 @@ let%expect_test "RPC v2 intent & verdicts, v1 rejection, NDJSON structured inten
         | _ -> false)
     in
     printf
-      "RPC v2 + NDJSON deal: agreed=%d rpc_agreed=%d rpc_verdicts=%d ndjson_agreed=%d ndjson_verdicts=%d\n"
+      "RPC + NDJSON deal: agreed=%d rpc_agreed=%d rpc_verdicts=%d ndjson_agreed=%d ndjson_verdicts=%d\n"
       agreed
       !remote_deals_received
       !remote_verdicts_received
@@ -2521,9 +2524,10 @@ let%expect_test "RPC v2 intent & verdicts, v1 rejection, NDJSON structured inten
   [%expect
     {|
     bin_io tags: Decision_source=0,1,2,3,4 Payload(start/end/agreed/status)=0,18,19,20
-    RPC versions: join_seat=2 submit_speech=2
+    RPC versions: join_seat=3 submit_speech=2
     Old v1 Async_rpc client rejected cleanly=true
-    RPC v2 + NDJSON deal: agreed=1 rpc_agreed=3 rpc_verdicts=3 ndjson_agreed=1 ndjson_verdicts=1
+    Old v2 Async_rpc client rejected cleanly=true
+    RPC + NDJSON deal: agreed=1 rpc_agreed=3 rpc_verdicts=3 ndjson_agreed=1 ndjson_verdicts=1
     Cr_engine typed deed contracts: combat=true trample=true burn_player=true burn_creature=true effect_destroy=true hostile_exile=true counter=true pre_deal_cast_seq=true
     Legacy pre-Phase-2 Event decode: sexp=true yojson=true
     |}]

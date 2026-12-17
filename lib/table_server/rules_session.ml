@@ -7,6 +7,7 @@ module P_ids = Quadrille_protocol.Ids
 module P_card = Quadrille_protocol.Card
 module P_phase = Quadrille_protocol.Phase
 module P_action = Quadrille_protocol.Action
+module P_stack = Quadrille_protocol.View.Stack_entry_view
 module P_event = Quadrille_protocol.Event
 module P_talk = Quadrille_protocol.Table_talk
 module Cr_engine = Quadrille_rules.Cr_engine
@@ -1439,6 +1440,7 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
   let stack_entries = Cr_engine.Inspect.stack_entries t.engine in
   let stack =
     List.map stack_entries ~f:(fun item ->
+      let label = P_stack.label item in
       let src_obj_opt = Cr_engine.Inspect.find_object t.engine item.source_card_id in
       let card_ref =
         match src_obj_opt with
@@ -1453,28 +1455,24 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
         | Some obj when Cr_types.Zone.equal obj.zone Stack -> Stack_item_kind.Card src_id_int
         | _ ->
           Stack_item_kind.Placeholder
-            { label = item.card_name; source_object_id = Some src_id_int }
+            { label; source_object_id = Some src_id_int }
       in
       let targets =
-        match item.target with
-        | None -> []
-        | Some tgt -> [ action_target_to_table_target tgt ]
+        List.map (P_stack.targets item) ~f:action_target_to_table_target
       in
       { View.Visible_stack_item.id = P_ids.Stack_item_id.to_int item.stack_id
       ; controller = P_seat.to_int item.controller
       ; kind
       ; card_id = Some cid
       ; card = None
-      ; label = item.card_name
+      ; label
       ; targets
       })
   in
   let stack_arrows =
-    List.filter_map stack_entries ~f:(fun item ->
-      Option.map item.target ~f:(fun tgt ->
-        { Arrow.source = Arrow_source.Stack_item (P_ids.Stack_item_id.to_int item.stack_id)
-        ; target = action_target_to_table_target tgt
-        }))
+    List.concat_map stack ~f:(fun (item : View.Visible_stack_item.t) ->
+      List.map item.targets ~f:(fun target ->
+        { Arrow.source = Arrow_source.Stack_item item.id; target }))
   in
   let attack_arrows =
     Cr_engine.Inspect.combat_attackers t.engine

@@ -27,17 +27,7 @@ val validate_card_def
 
 (** Rich CR inspection & deterministic scenario helpers for rules testing. *)
 module Inspect : sig
-  module Stack_item_info : sig
-    type t =
-      { stack_id : Ids.Stack_item_id.t
-      ; source_card_id : Ids.Card_instance_id.t
-      ; controller : Seat.t
-      ; card_name : string
-      ; oracle_text : string
-      ; target : Action.Target.t option
-      }
-    [@@deriving sexp, compare, equal]
-  end
+  module Stack_item_info = View.Stack_entry_view
 
   module Opening_prompt : sig
     type t =

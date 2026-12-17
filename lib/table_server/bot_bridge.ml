@@ -504,8 +504,8 @@ let build_seat_view
       let oracle_text =
         Option.value_map item.card ~default:item.label ~f:(fun c -> c.oracle_text)
       in
-      let target =
-        List.find_map item.targets ~f:(function
+      let targets =
+        List.filter_map item.targets ~f:(function
           | Target.Player s ->
             Option.map (Seat_mapping.to_proto mapping s) ~f:(fun ps ->
               P_action.Target.Player ps)
@@ -520,7 +520,9 @@ let build_seat_view
         ; controller
         ; card_name = item.label
         ; oracle_text
-        ; target
+        ; target = List.hd targets
+        ; additional_targets = List.drop targets 1
+        ; announcements = []
         })
   in
   let my_hand =

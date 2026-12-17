@@ -107,6 +107,7 @@ and stack_item =
   ; target : Action.Target.t option
   ; target_rule : Target_spec.t
   ; choice : stack_choice
+  ; announcements : string list
   ; target_versions : (Ids.Card_instance_id.t * target_version) list
   ; kind : stack_kind
   }

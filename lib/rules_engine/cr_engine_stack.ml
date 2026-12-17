@@ -146,24 +146,25 @@ let fire_spell_cast_triggers t ~caster (obj : Cr_object.t) =
       ())
 ;;
 
-let announce t stack_id ?prepared ~target ~target_rule choice =
+let announce t stack_id ?prepared ?(labels = []) ~target ~target_rule choice =
   let target_versions = target_versions t target choice in
   t.stack <- List.map t.stack ~f:(fun item ->
     match item.kind with
     | Spell sp when Ids.Stack_item_id.equal item.stack_id stack_id ->
       { item with target; target_rule; choice; target_versions
+      ; announcements = item.announcements @ labels
       ; kind = Spell { sp with prepared } }
     | _ -> item)
 ;;
 
-let announce_targets t stack_id ?prepared rule targets =
+let announce_targets t stack_id ?prepared ?labels rule targets =
   let primary = List.hd targets in
   let choice =
     match List.drop targets 1 with
     | [] -> No_choice
     | targets -> Additional_targets { rule; targets }
   in
-  announce t stack_id ?prepared ~target:primary ~target_rule:rule choice
+  announce t stack_id ?prepared ?labels ~target:primary ~target_rule:rule choice
 ;;
 
 (* CR 601.2b–c. A modal spell cannot target itself. Keep the mode and its
@@ -198,7 +199,8 @@ let choose_modes t ~seat ~stack_id ~is_instant ~header ~min ~max modes =
         Option.some_if (not (Target_spec.equal spec No_target)) spec)
       |> Option.value ~default:Target_spec.No_target
     in
-    let set_targets = announce_targets t stack_id ~prepared target_rule in
+    let labels = List.map chosen ~f:(fun (label, _, _) -> label) in
+    let set_targets = announce_targets t stack_id ~prepared ~labels target_rule in
     match chosen with
     | [ _, _, Target_cant_block_eot ] ->
       let ids = List.filter_map candidates ~f:(function Permanent id -> Some id | _ -> None) in
@@ -314,9 +316,24 @@ let finish_cast_spell
     (* CR 202.3d–e, 707.10. Preserve the chosen face and X for copies,
        independently of the total payment. *)
     let printed = form.printed in
+    (* CR 601.2b-d. Store announced choices on the stack object. They
+       survive copying and a zone change of the original source. *)
+    let announcements =
+      List.filter_opt
+        [ Option.some_if (printed.x_count > 0) (sprintf "X = %d" chosen_x)
+        ; Option.some_if use_flashback "Flashback"
+        ; Option.some_if use_retrace "Retrace"
+        ; (match form.alternative, def.overload with
+           | Some _, Some (_, Offspring_token) -> Some "Offspring"
+           | Some _, Some (_, Warp_exile) -> Some "Warp"
+           | Some _, Some _ -> Some "Overload"
+           | _ -> None)
+        ]
+    in
     let item : stack_item =
       { stack_id
       ; origin_stack_id = stack_id
+      ; announcements
       ; controller = seat
       ; card_name = face.name
       ; oracle_text = face.oracle_text
@@ -352,7 +369,9 @@ let finish_cast_spell
      | (Dawns_truce | Starfall_invocation), _ ->
        let opps = opponents_in_game t seat in
        choose_one t seat "Promise a gift?" ("No gift" :: List.map opps ~f:Seat.to_string)
-         (fun i -> if i > 0 then select (Promised_gift (List.nth_exn opps (i - 1))))
+         (fun i -> if i > 0 then (
+            let recipient = List.nth_exn opps (i - 1) in
+            select ~labels:[ "Gift to " ^ Seat.to_string recipient ] (Promised_gift recipient)))
      | Donate_target_to_opponent, _ ->
        let opps = enumerate_targets_for_spec t ~caster:seat Opponent_player |> List.filter_opt in
        choose_one t seat "Choose an opponent" (List.map opps ~f:(function
@@ -374,13 +393,17 @@ let finish_cast_spell
          |> List.filter ~f:(fun c -> not (Action.Target.equal c first)) in
        let describe = function
          | Action.Target.Player s -> Seat.to_string s
-         | Permanent id -> (Cr_object.current_face (obj_exn t id)).name
+         | Permanent id ->
+           sprintf "%s (#%d)" (Cr_object.current_face (obj_exn t id)).name
+             (Ids.Card_instance_id.to_int id)
          | Stack_item _ -> assert false
        in
        choose_one t seat "Divide damage" ("Deal 2 to the first target" ::
          List.map others ~f:(fun c -> "Split with " ^ describe c))
-         (fun i -> if i > 0 then select (Additional_targets
-           { rule = Any_target; targets = [ List.nth_exn others (i - 1) ] }))
+         (fun i ->
+           if i = 0 then select ~labels:[ "2 damage" ] No_choice
+           else select ~labels:[ "1 damage each" ] (Additional_targets
+             { rule = Any_target; targets = [ List.nth_exn others (i - 1) ] }))
      | _ -> ());
     Option.iter modal ~f:(fun (header, min, max, modes) ->
       let max =
@@ -472,7 +495,8 @@ let finish_cast_spell
             t.stack <- List.map t.stack ~f:(fun item ->
               match item.kind with
               | Spell sp when Ids.Stack_item_id.equal item.stack_id stack_id ->
-                { item with kind = Spell { sp with x_value = x } }
+                { item with kind = Spell { sp with x_value = x }
+                ; announcements = item.announcements @ [ sprintf "X = %d" x ] }
               | _ -> item))));
     after_choice t (fun () ->
       let plan = !selected_payment in
@@ -969,6 +993,8 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
          let item : stack_item =
            { stack_id
            ; origin_stack_id = stack_id
+           ; announcements =
+               (if ab.cost.mana.x_count > 0 then [ sprintf "X = %d" chosen_x ] else [])
            ; controller = seat
            ; card_name = sprintf "%s (%s)" obj.oracle.name ab.label
            ; oracle_text = ab.label

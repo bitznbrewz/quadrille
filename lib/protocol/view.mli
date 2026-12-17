@@ -11,8 +11,14 @@ module Stack_entry_view : sig
     ; card_name : string
     ; oracle_text : string
     ; target : Action.Target.t option
+    ; additional_targets : Action.Target.t list [@sexp.default []] [@yojson.default []]
+    ; announcements : string list [@sexp.default []] [@yojson.default []]
     }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+
+  (** Public choices in resolution order, separate from the card's name. *)
+  val label : t -> string
+  val targets : t -> Action.Target.t list
 end
 
 module Hand_card_view : sig

@@ -34,6 +34,20 @@ let visible_stack t =
   | _ -> t.stack
 ;;
 
+(* Keep seat prompts, observers and the live table on the same public
+   projection. Do not reconstruct a choice from a possibly hidden source. *)
+let stack_entry_view (s : stack_item) : View.Stack_entry_view.t =
+  { stack_id = s.stack_id
+  ; source_card_id = s.source_card_id
+  ; controller = s.controller
+  ; card_name = s.card_name
+  ; oracle_text = s.oracle_text
+  ; target = s.target
+  ; additional_targets = additional_targets s.choice
+  ; announcements = s.announcements
+  }
+;;
+
 let invariant (t : t) : unit =
   Invariant.invariant
     t
@@ -409,16 +423,7 @@ let project_for_seat t for_seat : View.Seat_view.t =
            : Card.Permanent_view.t)
       | _ -> None)
   in
-  let stack =
-    List.map (visible_stack t) ~f:(fun s : View.Stack_entry_view.t ->
-      { stack_id = s.stack_id
-      ; source_card_id = s.source_card_id
-      ; controller = s.controller
-      ; card_name = s.card_name
-      ; oracle_text = s.oracle_text
-      ; target = s.target
-      })
-  in
+  let stack = List.map (visible_stack t) ~f:stack_entry_view in
   let my_hand =
     List.map (player t for_seat).hand ~f:(fun id ->
       let c = obj_exn t id in
@@ -777,17 +782,7 @@ let create
 (* ========================================================================= *)
 
 module Inspect = struct
-  module Stack_item_info = struct
-    type t =
-      { stack_id : Ids.Stack_item_id.t
-      ; source_card_id : Ids.Card_instance_id.t
-      ; controller : Seat.t
-      ; card_name : string
-      ; oracle_text : string
-      ; target : Action.Target.t option
-      }
-    [@@deriving sexp, compare, equal]
-  end
+  module Stack_item_info = View.Stack_entry_view
 
   module Opening_prompt = struct
     type t =
@@ -843,16 +838,7 @@ module Inspect = struct
 
   let stack_labels t = List.map (visible_stack t) ~f:(fun s -> s.card_name)
 
-  let stack_entries t : Stack_item_info.t list =
-    List.map (visible_stack t) ~f:(fun s : Stack_item_info.t ->
-      { stack_id = s.stack_id
-      ; source_card_id = s.source_card_id
-      ; controller = s.controller
-      ; card_name = s.card_name
-      ; oracle_text = s.oracle_text
-      ; target = s.target
-      })
-  ;;
+  let stack_entries t = List.map (visible_stack t) ~f:stack_entry_view
 
   let combat_attackers t =
     if not (in_combat_phase t.phase)

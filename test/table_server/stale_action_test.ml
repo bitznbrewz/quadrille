@@ -406,3 +406,47 @@ let%test_unit "Gifts Ungiven reveals the final cards to all seats and spectators
       (S.verify_replay_journal ~check_invariants:true journal |> Result.ok_or_failwith);
     S.close restored)
 ;;
+
+let%test_unit "Damage division survives room restore with both arrows for every viewer" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let room_code = "bolt-division" in
+    let%bind t = reach_spell ~room_code "Forked Bolt" in
+    let%bind seat, header, options = next_choice t in
+    assert (seat = 0 && String.equal header "Divide damage");
+    let index =
+      List.findi_exn options ~f:(fun _ s -> String.is_prefix s ~prefix:"Split with")
+      |> fst
+    in
+    apply t seat (Choose_option_indices { indices = [ index ] });
+    let%bind () = S.advance_until_human_or_done t in
+    let check t =
+      let first = List.hd_exn (view t).stack in
+      List.iter [ Viewer.Seat 0; Seat 1; Seat 2; Spectator ] ~f:(fun viewer ->
+        let v = view t ~viewer in
+        let item = List.hd_exn v.stack in
+        [%test_eq: string] "Forked Bolt — 1 damage each" item.label;
+        [%test_eq: Target.t list] first.targets item.targets;
+        [%test_eq: int]
+          2
+          (List.length (List.dedup_and_sort item.targets ~compare:Target.compare));
+        [%test_eq: Arrow.t list]
+          (List.map item.targets ~f:(fun target ->
+             { Arrow.source = Stack_item item.id; target }))
+          v.arrows);
+      first.targets
+    in
+    let before = check t in
+    let persisted = S.export_persisted_state t in
+    S.close t;
+    let%bind restored =
+      S.restore ~room_code ~persisted ~on_update ~on_bots_changed ()
+      >>| Result.ok_or_failwith
+    in
+    let%map () = S.advance_until_human_or_done restored in
+    [%test_eq: Target.t list] before (check restored);
+    ignore
+      (S.verify_replay_journal ~check_invariants:true (S.export_replay_journal restored)
+       |> Result.ok_or_failwith);
+    S.close restored)
+;;
