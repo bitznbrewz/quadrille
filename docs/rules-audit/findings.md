@@ -1,12 +1,12 @@
 # First cases for the Commander rules audit
 
-All ten cases below are **open**. Each was reproduced locally on December 17 and again after integrating `main` at `d4838e4`. They give [the audit](README.md) a starting point. The observations came from running the engine. The expected outcomes use the [November 6, 2026 Comprehensive Rules](https://media.wizards.com/2026/downloads/MagicCompRules%2020261106.txt) (CR) and the [December 16 Oracle snapshot](../catalog-audit/full-audit.md). Record any different source edition.
+These ten cases were reproduced locally on December 17 and again after integrating `main` at `d4838e4`. The table tracks progress on [the audit](README.md). The observations came from running the engine. The expected outcomes use the [November 6, 2026 Comprehensive Rules](https://media.wizards.com/2026/downloads/MagicCompRules%2020261106.txt) (CR) and the [December 16 Oracle snapshot](../catalog-audit/full-audit.md). Record any different source edition.
 
 | ID | Problem | First owner | Status |
 | --- | --- | --- | --- |
-| R1 | [Illegal mana options](#r1) | Mana evaluation | Pilot A |
-| R2 | [Two missing triggers on a Full card](#r2) | Card definitions | Pilot B |
-| R3 | [Imported roles invent effects](#r3) | Deck imports | Pilot C, recommend policy first |
+| R1 | [Illegal mana options](#r1) | Mana evaluation | Fixed in `83806b1` |
+| R2 | [Two missing triggers on a Full card](#r2) | Card definitions | Fixed in `63d2b5a` |
+| R3 | [Imported roles invent effects](#r3) | Deck imports | [Policy proposed](#r3-decision-proposal), defaults unchanged |
 | R4 | [A printed card resolves as a token](#r4) | Card lookup | Queued after B |
 | R5 | [Ineligible commander accepted](#r5) | Deck validation | Queued after C |
 | R6 | [Commander owner loses destination choices](#r6) | Zones and replacement | Queued |
@@ -14,6 +14,36 @@ All ten cases below are **open**. Each was reproduced locally on December 17 and
 | R8 | [Controller loses trigger order](#r8) | Trigger scheduling | Queued after R7 in shared file |
 | R9 | [Combat fixes a damage split](#r9) | Combat | Queued |
 | R10 | [Cleanup chooses the discard](#r10) | Cleanup | Queued after R9 in shared file |
+
+## Pilot results
+
+The starting branch was clean at `e75425c`. The integrated catalog, [Oracle snapshot](../catalog-audit/full-audit.md) and local reproduction bundle passed their SHA-256 checks. The rules text identifies November 6, 2026 as its effective date (SHA-256 `524f5195a1e5f54bb13c735edf399ac717a4458e2713f398d1a3e6877186b829`). The three baseline suites passed and the integrated probes reproduced all ten failures exactly. The seed-42 journal before and after R1–R2 was byte-identical to the integrated baseline (199 actions, 3,048 engine events, digest `c294526f0d3471926c3912f8f3db714c`). The quick cross-stack gate passed.
+
+- **R1** · [Land colors](../../test/rules/land_colors_test.ml) first found the forbidden spell at indices 3 and 2 in the blue and black cases. It also caught the missing independent color in the CR 106.7 Orchard example. The fix shares River's current color and follows an opposing Orchard back to independent land colors. Controls cover tapped sources, another seat's land play, Tainted Isle's activation restriction, no-color cycles and a rejected reservation with enough total mana. Front Oracle IDs are `8a83d284-75a0-4901-b7d9-c4b7586ee327` (River), `95560508-7ac9-4be9-8a3f-3c7d5b52807b` (Stone), `27b047e3-0d41-45e2-98e9-9391d7923a1e` (Orchard) and `0222414f-98b5-458a-a0fd-831a66cd8b07` (Isle).
+- **R2** · [Dress Down](../../test/rules/dress_down_test.ml) (`c1cbbda0-e02b-4b9c-8669-ea87ca629520`) first had no draw on the stack. Both triggers now use the normal stack. Tests check ability loss and restoration, entering Strix, removal in response, flashing in during an opponent's end step, a recast source and a change of control. See CR 113.7a, 400.7, 513.2, 603, 613 and 701.21a.
+- **Review** · One implementation pass and an adversarial check of each fix. No duplicated work or file collisions. Independent review is still outstanding. The source observations below describe the baseline and are retained for reproduction.
+
+### R3 decision proposal
+
+**Keep catalog inference for labeled simulation. Reject unresolved definitions at the boundary of a new rules-enforced match.** This is a proposal. The pilot does not change defaults or certify any card merely because it passed validation.
+
+| Caller | Current result without extra definitions | Proposed treatment |
+| --- | --- | --- |
+| [Pod CLI](../../bin/pod_cli.ml) `sim` and `serve` with a deck file | Both call `Deck.of_decklist`, replace a seat and print aggregate coverage. Pod JSON instead carries its own effect specs. | Allow approximate `sim` with named fallback warnings. Check `serve` before opening the authoritative match. Keep existing replay inputs intact. |
+| [Refine stages 0, 2 and 3](../../lib/refine/evaluator.ml) and [external pilot](../../lib/refine/external_pilot.ml) | Rules coverage and simulated opponents use the same conversion. Goldfish uses a separate deck type. | Keep estimates available and show the affected names with reported results. Leave [goldfish](../../lib/goldfish/deck.ml) roles unchanged. |
+| [Table imports and presets](../../lib/table_server/rules_deck.ml) | Text and Card_ref imports use [Bot_bridge](../../lib/table_server/bot_bridge.ml) text heuristics. A pod preset retains its original engine deck. [Readiness](../../lib/table_server/room_broadcast.ml) reports coverage separately from validity. [Start](../../lib/table_server/room_rules_lobby.ml) accepts a prepared deck regardless of coverage. | Let users load and compile. Recheck the actual prepared deck and selected overlay at readiness and on the server before starting or filling bots. Keep manual play and restoration of recorded sessions separate. |
+
+Check normalized built-ins first, then definitions accepted by `Cr_engine.validate_card_def`. An absent, invalid or fallback definition is unsupported. No text or role should implicitly count as proof of a vanilla card. A validated vanilla definition such as Grizzly Bears can qualify. Keep partial definitions and exact omissions visible, and require explicit acceptance of approximations outside strict play. Configuration and saved overlays need the same validation as a fresh compile. A check in `Cr_engine.create` alone would break synthetic fixtures and legitimate simulations.
+
+The [import controls](../../test/rules/import_routes_test.ml) use a real 100-card Prosper list. Without an overlay the two expected-outcome scenarios failed at the first zone and stack checks below. The [table controls](../../test/table_server/card_compiler_test.ml) independently check each unsupported name and a validated vanilla card. A negative draw was rejected, a partial Obliterator with trample suppressed the invented trigger, and Sol Ring retained built-in precedence. CR 113.3, 602.1, 603.1 and 608.2c distinguish the instructions involved.
+
+| Oracle front | Observed deck-file result | Table fallback | Required in enforced play |
+| --- | --- | --- | --- |
+| Scrap Mastery · `62dac700-49f7-4745-af67-37d2a81dcebc` | Ring, Stone, Warden ended in battlefield, graveyard, graveyard | External | Unsupported until the three ordered artifact instructions produce graveyard, battlefield, battlefield |
+| Phyrexian Obliterator · `41820f91-27cf-41c0-bb5e-9adf6845a6a4` | An ETB destroy trigger appeared against Strix | Direct damage 3 targeting an opponent's creature | Unsupported until it has trample and damage causes the source's controller to choose sacrifices |
+| Vampire Hexmage · `fcb2a95b-cef0-4b29-8b2b-538f380aff2b` | Same ETB destroy inference | Vanilla creature | Unsupported until it has first strike and can sacrifice itself to remove counters from a target permanent |
+
+All six text presets ran locally with the pod CLI. With no overlays, the four guild lists and the original pod have zero fallback names. **Aesi has 43 of 80 and Prosper has 51 of 81**, including their commanders. A strict launch check must explain these missing names and exclude ineligible presets from automatic fills. Do not silently replace a selected deck. The R3 exposure counts measure selection only.
 
 ## Shared setup
 

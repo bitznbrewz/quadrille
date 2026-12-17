@@ -1825,3 +1825,78 @@ let%expect_test "L-NEW-1: Switching Manual -> Rules_enforced hydrates previously
     Round-trip seat0: deck_valid=false commander=<none> has_error=true
     |}]
 ;;
+
+let%test_unit "Rules-deck import reports unsupported Oracle clauses separately from \
+               validated vanilla creatures"
+  =
+  let commander =
+    mk_card
+      ~type_line:"Legendary Creature — Tiefling Warlock"
+      ~mana_cost:"{2}{B}{R}"
+      ~power:"1"
+      ~toughness:"4"
+      "Prosper, Tome-Bound"
+  in
+  let swamp = mk_card ~type_line:"Basic Land — Swamp" ~is_land:true "Swamp" in
+  let scrap =
+    mk_card
+      ~type_line:"Sorcery"
+      ~mana_cost:"{3}{R}{R}"
+      ~is_permanent:false
+      ~oracle_text:
+        "Each player exiles all artifact cards from their graveyard, then sacrifices all \
+         artifacts they control, then puts all cards they exiled this way onto the \
+         battlefield."
+      "Scrap Mastery"
+  in
+  let obliterator =
+    mk_card
+      ~type_line:"Creature — Phyrexian Horror"
+      ~mana_cost:"{B}{B}{B}{B}"
+      ~power:"5"
+      ~toughness:"5"
+      ~oracle_text:
+        "Trample\n\
+         Whenever a source deals damage to this creature, that source's controller \
+         sacrifices that many permanents of their choice."
+      "Phyrexian Obliterator"
+  in
+  let hexmage =
+    mk_card
+      ~type_line:"Creature — Vampire Shaman"
+      ~mana_cost:"{B}{B}"
+      ~power:"2"
+      ~toughness:"1"
+      ~oracle_text:
+        "First strike\n\
+         Sacrifice this creature: Remove all counters from target permanent."
+      "Vampire Hexmage"
+  in
+  let cards = [ scrap; obliterator; hexmage ] in
+  let prepared =
+    Rules_deck.of_card_refs
+      ~name:"Audit"
+      ~commanders:[ commander ]
+      ~mainboard:(cards @ List.init 96 ~f:(fun _ -> swamp))
+      ()
+    |> Result.ok_or_failwith
+  in
+  let report = Dsl.Coverage_report.compute [ Seat_0, prepared.deck ] in
+  List.iter cards ~f:(fun c ->
+    assert (Option.is_none (Card_compiler.try_fast_path_rules c));
+    assert (List.mem report.fallback_names c.name ~equal:String.equal);
+    assert (not (Dsl.has_compiled c.name)));
+  let bears =
+    mk_card
+      ~type_line:"Creature — Bear"
+      ~mana_cost:"{1}{G}"
+      ~power:"2"
+      ~toughness:"2"
+      "Grizzly Bears"
+  in
+  let def, _ = Card_compiler.try_fast_path_rules bears |> Option.value_exn in
+  let extra_defs = String.Map.singleton bears.name def in
+  let oracle = Rules_deck.card_ref_to_enriched_oracle bears in
+  assert (Dsl.Coverage_tier.is_fallback (Dsl.lookup oracle).coverage);
+  assert (Dsl.Coverage_tier.is_full (Dsl.lookup ~extra_defs oracle).coverage)
+;;
