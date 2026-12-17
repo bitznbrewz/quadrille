@@ -433,9 +433,47 @@ type filter_info =
   ; tap_self : bool
   }
 
+type transformer_stage =
+  | Signets of signet_info list
+  | Filter of filter_info
+
 type filter_order_mode =
   | Unlayered
-  | Layered of { filters_before_signets : int }
+  | Signet_first_check
+  | Layered of transformer_stage list
+
+let signet_group = function [] -> [] | ss -> [ Signets ss ]
+let filter_stages fs = List.map fs ~f:(fun f -> Filter f)
+
+(* CR 605.3. The first Signet has an input from an earlier stage. For
+   the remaining inputs, assign the flow by color to available outputs.
+   An activation supplying at least one input can run without reducing
+   the stock of mana earmarked for this group. Keep the original order
+   whenever it works, otherwise run those suppliers first. *)
+let order_signets records inputs =
+  if Array.is_empty inputs then records
+  else (
+    let fuel = Array.map inputs ~f:Mcmf.flow_used in
+    let supplies color edge =
+      let i = color_idx color in
+      if fuel.(i) = 0 || Mcmf.flow_used edge = 0 then 0
+      else (fuel.(i) <- fuel.(i) - 1; 1)
+    in
+    let annotated =
+      List.map records ~f:(fun ((s, a, b) as record) ->
+        let first = supplies s.first a in
+        record, first + supplies s.second b)
+    in
+    let initial = 1 + Array.sum (module Int) fuel ~f:Fn.id in
+    let rec executable available = function
+      | [] -> true
+      | (_, supplied) :: tl -> available > 0 && executable (available - 1 + supplied) tl
+    in
+    if executable initial annotated then records
+    else (
+      let suppliers, rest = List.partition_tf annotated ~f:(fun (_, n) -> n > 0) in
+      List.map (suppliers @ rest) ~f:fst))
+;;
 
 let extract_signets (sources : Mana_source.t list) =
   List.filter_map sources ~f:(fun src ->
@@ -534,16 +572,12 @@ let solve_network
   let src_n = Mcmf.add_node g in
   let sink_n = Mcmf.add_node g in
   let big_cap = 10_000 in
-  let has_sig = not (List.is_empty active_signets) in
-  let has_flt = not (List.is_empty active_filters) in
-  let has_any_tr = has_sig || has_flt in
-  (* A layered graph has one step per filter and one for the Signets.
-     The same source and payment edges apply at every Signet position. *)
-  let sig_input, num_layers =
+  let stages, num_layers =
     match filter_mode with
-    | Unlayered -> 0, (if has_any_tr then 2 else 1)
-    | Layered { filters_before_signets } ->
-      filters_before_signets, 1 + Bool.to_int has_sig + List.length active_filters
+    | Unlayered | Signet_first_check ->
+      let stages = signet_group active_signets @ filter_stages active_filters in
+      stages, (if List.is_empty stages then 1 else 2)
+    | Layered stages -> stages, 1 + List.length stages
   in
   let bus = Array.init num_layers ~f:(fun _ -> Array.init 6 ~f:(fun _ -> Mcmf.add_node g)) in
   let final_bus = bus.(num_layers - 1) in
@@ -649,119 +683,60 @@ let solve_network
     List.map active_filters ~f:(fun f -> f.src.source_id) |> Ids.Card_instance_id.Set.of_list
   in
   let active_tr_ids = Set.union active_sig_ids active_flt_ids in
-  let sig_records = ref [] in
-  let flt_records = ref [] in
-  (match filter_mode with
-   | Unlayered when has_any_tr ->
-     (* With filters this graph is only a necessary-condition check. A
-        filter may feed the first Signet, so enforce the bootstrap order
-        in the subsequent layered graph. Without filters the first Signet
-        must be paid from the pool or a direct mana source. *)
-     let sig_layer = bus.(1) in
-     if has_sig
-     then (
-       let total_sig_in =
-         List.sum (module Int) active_signets ~f:(fun s -> s.activation_generic)
-       in
-       let boot_node = Mcmf.add_node g in
-       for s = 0 to 5 do
-         ignore (Mcmf.add_edge g ~from:bus.(if has_flt then 1 else 0).(s) ~to_:boot_node ~cap:1 ~cost:0 : Mcmf.edge)
-       done;
-       ignore (Mcmf.add_edge g ~from:boot_node ~to_:sink_n ~cap:1 ~cost:0 : Mcmf.edge);
-       total_demand := !total_demand + 1;
-       let rem_sig_in = total_sig_in - 1 in
-       if rem_sig_in > 0
-       then (
-         let sig_in_node = Mcmf.add_node g in
-         for s = 0 to 5 do
-           ignore (Mcmf.add_edge g ~from:bus.(1).(s) ~to_:sig_in_node ~cap:rem_sig_in ~cost:0 : Mcmf.edge)
-         done;
-         ignore (Mcmf.add_edge g ~from:sig_in_node ~to_:sink_n ~cap:rem_sig_in ~cost:0 : Mcmf.edge);
-         total_demand := !total_demand + rem_sig_in);
-       List.iter active_signets ~f:(fun s ->
-         let e1 =
-           Mcmf.add_edge g ~from:src_n ~to_:sig_layer.(color_idx s.first) ~cap:1 ~cost:15
-         in
-         let e2 =
-           Mcmf.add_edge g ~from:src_n ~to_:sig_layer.(color_idx s.second) ~cap:1 ~cost:0
-         in
-         sig_records := (s, e1, e2) :: !sig_records));
-     List.iter active_filters ~f:(fun f ->
-       let ca = color_idx f.color_a in
-       let cb = color_idx f.color_b in
-       let fin = Mcmf.add_node g in
-       let ea_in = Mcmf.add_edge g ~from:bus.(1).(ca) ~to_:fin ~cap:1 ~cost:0 in
-       let in_edges = ref [ ca, ea_in ] in
-       if ca <> cb
-       then (
-         let eb_in = Mcmf.add_edge g ~from:bus.(1).(cb) ~to_:fin ~cap:1 ~cost:0 in
-         in_edges := (cb, eb_in) :: !in_edges);
-       ignore (Mcmf.add_edge g ~from:fin ~to_:sink_n ~cap:1 ~cost:0 : Mcmf.edge);
-       total_demand := !total_demand + 1;
-       let fout = Mcmf.add_node g in
-       ignore (Mcmf.add_edge g ~from:src_n ~to_:fout ~cap:2 ~cost:20 : Mcmf.edge);
-       let ea_out = Mcmf.add_edge g ~from:fout ~to_:bus.(1).(ca) ~cap:2 ~cost:0 in
-       let eb_out =
-         if ca = cb
-         then None
-         else Some (Mcmf.add_edge g ~from:fout ~to_:bus.(1).(cb) ~cap:2 ~cost:0)
-       in
-       flt_records := (f, !in_edges, ea_out, eb_out) :: !flt_records)
-   | Layered _ ->
-     if has_sig
-     then (
-       let sig_out_layer = sig_input + 1 in
-       let total_sig_in =
-         List.sum (module Int) active_signets ~f:(fun s -> s.activation_generic)
-       in
-       (* The first Signet needs one mana from an earlier layer. *)
-       let boot = Mcmf.add_node g in
-       for s = 0 to 5 do
-         ignore (Mcmf.add_edge g ~from:bus.(sig_input).(s) ~to_:boot ~cap:1 ~cost:0 : Mcmf.edge)
-       done;
-       ignore (Mcmf.add_edge g ~from:boot ~to_:sink_n ~cap:1 ~cost:0 : Mcmf.edge);
-       total_demand := !total_demand + 1;
-       let rem = total_sig_in - 1 in
-       if rem > 0
-       then (
-         let sin_n = Mcmf.add_node g in
-         for s = 0 to 5 do
-           ignore (Mcmf.add_edge g ~from:bus.(sig_out_layer).(s) ~to_:sin_n ~cap:rem ~cost:0 : Mcmf.edge)
-         done;
-         ignore (Mcmf.add_edge g ~from:sin_n ~to_:sink_n ~cap:rem ~cost:0 : Mcmf.edge);
-         total_demand := !total_demand + rem);
-       List.iter active_signets ~f:(fun s ->
-         let e1 =
-           Mcmf.add_edge g ~from:src_n ~to_:bus.(sig_out_layer).(color_idx s.first) ~cap:1 ~cost:15
-         in
-         let e2 =
-           Mcmf.add_edge g ~from:src_n ~to_:bus.(sig_out_layer).(color_idx s.second) ~cap:1 ~cost:0
-         in
-         sig_records := (s, e1, e2) :: !sig_records));
-     List.iteri active_filters ~f:(fun i f ->
-       let lin = if has_sig && i >= sig_input then i + 1 else i in
-       let lout = lin + 1 in
-       let ca = color_idx f.color_a in
-       let cb = color_idx f.color_b in
-       let fin = Mcmf.add_node g in
-       let ea_in = Mcmf.add_edge g ~from:bus.(lin).(ca) ~to_:fin ~cap:1 ~cost:0 in
-       let in_edges = ref [ ca, ea_in ] in
-       if ca <> cb
-       then (
-         let eb_in = Mcmf.add_edge g ~from:bus.(lin).(cb) ~to_:fin ~cap:1 ~cost:0 in
-         in_edges := (cb, eb_in) :: !in_edges);
-       ignore (Mcmf.add_edge g ~from:fin ~to_:sink_n ~cap:1 ~cost:0 : Mcmf.edge);
-       total_demand := !total_demand + 1;
-       let fout = Mcmf.add_node g in
-       ignore (Mcmf.add_edge g ~from:src_n ~to_:fout ~cap:2 ~cost:20 : Mcmf.edge);
-       let ea_out = Mcmf.add_edge g ~from:fout ~to_:bus.(lout).(ca) ~cap:2 ~cost:0 in
-       let eb_out =
-         if ca = cb
-         then None
-         else Some (Mcmf.add_edge g ~from:fout ~to_:bus.(lout).(cb) ~cap:2 ~cost:0)
-       in
-       flt_records := (f, !in_edges, ea_out, eb_out) :: !flt_records)
-   | Unlayered -> ());
+  let add_signets ~input ~output ss =
+    let payment layer cap =
+      if cap = 0 then [||]
+      else (
+        let node = Mcmf.add_node g in
+        let edges = Array.map bus.(layer) ~f:(fun from ->
+          Mcmf.add_edge g ~from ~to_:node ~cap ~cost:0)
+        in
+        ignore (Mcmf.add_edge g ~from:node ~to_:sink_n ~cap ~cost:0 : Mcmf.edge);
+        total_demand := !total_demand + cap;
+        edges)
+    in
+    let required = List.sum (module Int) ss ~f:(fun s -> s.activation_generic) in
+    ignore (payment input 1 : Mcmf.edge array);
+    let fuel = payment output (required - 1) in
+    let records = List.map ss ~f:(fun s ->
+      let a = Mcmf.add_edge g ~from:src_n ~to_:bus.(output).(color_idx s.first) ~cap:1 ~cost:15 in
+      let b = Mcmf.add_edge g ~from:src_n ~to_:bus.(output).(color_idx s.second) ~cap:1 ~cost:0 in
+      s, a, b)
+    in
+    `Signets (records, fuel)
+  in
+  let add_filter ~input ~output f =
+    let ca = color_idx f.color_a in
+    let cb = color_idx f.color_b in
+    let fin = Mcmf.add_node g in
+    let pay c =
+      ignore (Mcmf.add_edge g ~from:bus.(input).(c) ~to_:fin ~cap:1 ~cost:0 : Mcmf.edge)
+    in
+    pay ca;
+    if ca <> cb then pay cb;
+    ignore (Mcmf.add_edge g ~from:fin ~to_:sink_n ~cap:1 ~cost:0 : Mcmf.edge);
+    total_demand := !total_demand + 1;
+    let fout = Mcmf.add_node g in
+    ignore (Mcmf.add_edge g ~from:src_n ~to_:fout ~cap:2 ~cost:20 : Mcmf.edge);
+    let produce c = Mcmf.add_edge g ~from:fout ~to_:bus.(output).(c) ~cap:2 ~cost:0 in
+    let a = produce ca in
+    let b = if ca = cb then None else Some (produce cb) in
+    `Filter (f, a, b)
+  in
+  let transformers =
+    List.mapi stages ~f:(fun i stage ->
+      let input, output =
+        match filter_mode with
+        | Layered _ -> i, i + 1
+        (* With filters, the unlayered relaxation only rejects infeasible
+           subsets. Every accepted filter plan uses earlier inputs. *)
+        | Unlayered -> (if List.is_empty active_filters then 0 else 1), 1
+        | Signet_first_check -> (match stage with Signets _ -> 0, 1 | Filter _ -> 1, 1)
+      in
+      match stage with
+      | Signets ss -> add_signets ~input ~output ss
+      | Filter f -> add_filter ~input ~output f)
+  in
   (* Direct 0-cost sources (both single-mana AND multi-mana!) *)
   let improvise_set = Ids.Card_instance_id.Set.of_list improvise_artifacts in
   let convoke_map =
@@ -933,23 +908,22 @@ let solve_network
               }
               : Source_activation.t)
              :: !activations)));
-    let record_signets () =
-      List.iter (List.rev !sig_records) ~f:(fun (s, e1, e2) ->
-        if Mcmf.flow_used e1 = 0 then leftover := Mana_symbol.Color s.first :: !leftover;
-        if Mcmf.flow_used e2 = 0 then leftover := Mana_symbol.Color s.second :: !leftover;
-        activations
-        := ({ Source_activation.source_id = s.src.source_id
-            ; produced = [ Color s.first; Color s.second ]
-            ; life_cost = 0
-            ; self_damage = 0
-            ; sacrifice_self = false
-            ; tap_cost = own_tap_cost s.tap_self
-            }
-            : Source_activation.t)
-           :: !activations)
-    in
-    let record_filters filters =
-      List.iter filters ~f:(fun (f, _in_edges, ea_out, eb_out_opt) ->
+    List.iter transformers ~f:(function
+      | `Signets (records, inputs) ->
+        List.iter (order_signets records inputs) ~f:(fun (s, e1, e2) ->
+          if Mcmf.flow_used e1 = 0 then leftover := Mana_symbol.Color s.first :: !leftover;
+          if Mcmf.flow_used e2 = 0 then leftover := Mana_symbol.Color s.second :: !leftover;
+          activations
+          := ({ Source_activation.source_id = s.src.source_id
+              ; produced = [ Color s.first; Color s.second ]
+              ; life_cost = 0
+              ; self_damage = 0
+              ; sacrifice_self = false
+              ; tap_cost = own_tap_cost s.tap_self
+              }
+              : Source_activation.t)
+             :: !activations)
+      | `Filter (f, ea_out, eb_out_opt) ->
         let na = Mcmf.flow_used ea_out in
         let nb = Option.value_map eb_out_opt ~default:0 ~f:Mcmf.flow_used in
         let used =
@@ -968,12 +942,7 @@ let solve_network
             ; tap_cost = own_tap_cost f.tap_self
             }
             : Source_activation.t)
-           :: !activations)
-    in
-    let filters = List.rev !flt_records in
-    record_filters (List.take filters sig_input);
-    record_signets ();
-    record_filters (List.drop filters sig_input);
+           :: !activations);
     if not (within_budget budget ~paid:!life_paid ~activations:!activations)
     then None
     else (
@@ -1308,7 +1277,9 @@ let quick_mana_upper_bound
     + generic_needed
     + List.length leave_open
   in
-  direct_cap + tr_net + extra_nonmana + max_phy_life >= total_need
+  (* No collection of transformers can supply its own initial mana. *)
+  (Set.is_empty active_tr_ids || direct_cap > 0)
+  && direct_cap + tr_net + extra_nonmana + max_phy_life >= total_need
 ;;
 
 (** Drop unneeded Signets from a feasible activation set. *)
@@ -1393,14 +1364,27 @@ let find_with_signets ~signets
      | None ->
        (* Try increasing filter subsets, placing the Signets before,
           after, or between the chosen filters. *)
-       let solve_filter_subset ~active_signets flts =
-         (* Fast unlayered necessary-condition check when |flts| >= 2 to skip unpayable subsets in 1 call *)
+       let solve_filter_subset ~split ~active_signets flts =
+         (* A leading Signet only helps when a filter can use its output.
+            Other Signets can stay in their original group. *)
+         let leads =
+           if not split then []
+           else (
+             let compare a b =
+               [%compare: Card.Color.t * Card.Color.t] (a.first, a.second) (b.first, b.second)
+             in
+             List.stable_dedup active_signets ~compare
+             |> List.filter ~f:(fun s ->
+               List.exists flts ~f:(fun f ->
+                 let accepts c = Card.Color.equal c f.color_a || Card.Color.equal c f.color_b in
+                 accepts s.first || accepts s.second)))
+         in
          let unlayered_ok =
-           if List.length flts <= 1
-           then true
+           if split && List.is_empty leads then false
+           else if List.length flts <= 1 && List.length leads <= 1 then true
            else
-             Option.is_some
-               (run_one ~active_signets ~active_filters:flts ~filter_mode:Unlayered)
+             let filter_mode = if split then Signet_first_check else Unlayered in
+             Option.is_some (run_one ~active_signets ~active_filters:flts ~filter_mode)
          in
          if not unlayered_ok
          then None
@@ -1413,17 +1397,31 @@ let find_with_signets ~signets
              else [ flts ]
            in
            let n = List.length flts in
-           let positions =
-             if List.is_empty active_signets then [ 0 ] else 0 :: n :: List.range 1 n
+           let try_groups leading remaining positions =
+             List.find_map positions ~f:(fun before ->
+               let try_orders ss =
+                 List.find_map orders ~f:(fun ord ->
+                   let stages =
+                     signet_group leading @ filter_stages (List.take ord before)
+                     @ signet_group ss @ filter_stages (List.drop ord before)
+                   in
+                   run_one ~active_signets:(leading @ ss) ~active_filters:ord
+                     ~filter_mode:(Layered stages))
+               in
+               Option.map (try_orders remaining) ~f:(fun plan ->
+                 prune_signets ~try_signets:try_orders plan remaining))
            in
-           List.find_map positions ~f:(fun filters_before_signets ->
-             let try_orders sigs =
-               List.find_map orders ~f:(fun ord ->
-                 run_one ~active_signets:sigs ~active_filters:ord
-                   ~filter_mode:(Layered { filters_before_signets }))
-             in
-             Option.map (try_orders active_signets) ~f:(fun plan ->
-               prune_signets ~try_signets:try_orders plan active_signets)))
+           if not split then (
+             let positions = if List.is_empty active_signets then [ 0 ] else 0 :: n :: List.range 1 n in
+             try_groups [] active_signets positions)
+           else (
+             (* At most one lead per distinct output pair, with no
+                permutations of the remaining Signets. *)
+             List.find_map leads ~f:(fun first ->
+               let rest = List.filter active_signets ~f:(fun s ->
+                 not (Ids.Card_instance_id.equal s.src.source_id first.src.source_id))
+               in
+               try_groups [ first ] rest (List.range 1 (n + 1)))))
        in
        if List.is_empty filters
        then None
@@ -1434,19 +1432,26 @@ let find_with_signets ~signets
          let reach_with_sig =
            if List.is_empty signets
            then []
-           else reachable_filters ~pool ~sources ~signets ~filters ~include_signets:true
+           else (
+             (* CR 118.10. Remove occupied taps before deduplicating
+                equivalent filters, so a second free copy stays eligible. *)
+             let occupied =
+               List.map signets ~f:(fun s -> s.src.source_id) |> Ids.Card_instance_id.Set.of_list
+             in
+             let filters = List.filter filters ~f:(fun f -> not (Set.mem occupied f.src.source_id)) in
+             reachable_filters ~pool ~sources ~signets ~filters ~include_signets:true)
          in
          let max_k = Int.max (List.length reach_no_sig) (List.length reach_with_sig) in
-         let rec try_size k =
+         let rec try_size ~split k =
            if k > max_k
            then None
            else (
              let from_no_sig =
-               if k <= List.length reach_no_sig
+               if not split && k <= List.length reach_no_sig
                then
                  List.find_map
                    (choose_k_distinct ~key:filter_pair_key k reach_no_sig)
-                   ~f:(solve_filter_subset ~active_signets:[])
+                   ~f:(solve_filter_subset ~split ~active_signets:[])
                else None
              in
              match from_no_sig with
@@ -1457,14 +1462,16 @@ let find_with_signets ~signets
                  then
                    List.find_map
                      (choose_k_distinct ~key:filter_pair_key k reach_with_sig)
-                     ~f:(solve_filter_subset ~active_signets:signets)
+                     ~f:(solve_filter_subset ~split ~active_signets:signets)
                  else None
                in
                (match from_with_sig with
                 | Some _ as ok -> ok
-                | None -> try_size (k + 1)))
+                | None -> try_size ~split (k + 1)))
          in
-         try_size 1))
+         match try_size ~split:false 1 with
+         | None when List.length signets >= 2 -> try_size ~split:true 1
+         | result -> result))
 ;;
 
 let find_payment
