@@ -714,6 +714,8 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
                           let si = sym_to_i sym in
                           p2.(si) <- p2.(si) + amount;
                           if dfs nmask p2 (life_left - life_cost - self_damage) then found := true))
+                  | Nontapping _ ->
+                    failwith "This tap-only DFS does not generate independent activations"
                   | Tap_without_symbol sym ->
                     let p2 = Array.copy p in
                     let i = sym_to_i sym in

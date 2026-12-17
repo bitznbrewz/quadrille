@@ -593,10 +593,9 @@ let untapped_mana_sources
       then (
         let def = lookup_def t (Cr_object.current_face obj) in
         Option.iter (counter_mana_ability def) ~f:(fun (kind, count, symbol, amount) ->
-          if Cr_object.counter_count obj kind >= count then
-            modes := Produce_choice
-              { options = [ symbol ]; amount; life_cost = 0; self_damage = 0
-              ; sacrifice_self = false; tap_self = false } :: !modes);
+          let uses = Cr_object.counter_count obj kind / count in
+          if uses > 0 then
+            modes := Nontapping { options = [ symbol ]; amount; uses } :: !modes);
         (* CR 111.10a. The predefined token has a printed ability, subject
            to normal restrictions. The subtype itself grants nothing. *)
         let abilities =
@@ -614,16 +613,8 @@ let untapped_mana_sources
             let pow = Evaluated_characteristics.effective_power ev in
             if Seat.equal seat t.active_seat && obj.activated_this_turn = 0 && pow > 0
             then
-              modes
-              := Produce_choice
-                   { options = [ Color U; Color R ]
-                   ; amount = pow
-                   ; life_cost = 0
-                   ; self_damage = 0
-                   ; sacrifice_self = false
-                   ; tap_self = false
-                   }
-                 :: !modes
+              modes := Nontapping { options = [ Color U; Color R ]; amount = pow; uses = 1 }
+                       :: !modes
           | _ when tapped || summoning_sick obj ev -> ()
           | Simple_colors cols ->
             modes
@@ -843,7 +834,7 @@ let untapped_mana_sources
             | Cr_mana.Mana_mode.Produce_choice { tap_self; _ }
             | Produce_pair { tap_self; _ }
             | Filter_pair { tap_self; _ } -> not tap_self
-            | Tap_without_symbol _ -> true)
+            | Tap_without_symbol _ | Nontapping _ -> true)
       in
       if List.is_empty final_modes
       then None

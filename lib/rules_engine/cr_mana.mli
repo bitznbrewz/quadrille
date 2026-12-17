@@ -23,6 +23,13 @@ module Mana_mode : sig
         ; color_b : Card.Color.t
         ; tap_self : bool
         }
+    | Nontapping of
+        { options : Mana_symbol.t list
+        ; amount : int
+        ; uses : int
+        }
+        (** One independent ability per source. Each of [uses] activations
+            adds [amount] mana in any combination of [options]. *)
     | Tap_without_symbol of Mana_symbol.t
         (** Tap this permanent as a cost of a mana ability without {T}, e.g. Urza. *)
   [@@deriving sexp, compare, equal]
