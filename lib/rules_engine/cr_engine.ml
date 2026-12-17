@@ -1143,6 +1143,7 @@ let rec apply_action_inner t seat (action : Action.t) =
            t.pending_prompt <- None;
            t.combat.blocks <- blocks @ t.combat.blocks;
            List.iter blocks ~f:(fun b ->
+             t.combat.blocking_creatures <- Set.add t.combat.blocking_creatures b.blocker;
              t.combat.blocked_attackers <- Set.add t.combat.blocked_attackers b.attacker);
            ignore
              (emit t (Blockers_declared { defender_seat = seat; blocks }) : Ids.Event_seq.t);

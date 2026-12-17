@@ -79,6 +79,9 @@ let remove_from_combat t id =
   t.combat.attacks <- List.filter t.combat.attacks ~f:(fun a -> not (same a.attacker));
   t.combat.blocks <- List.filter t.combat.blocks ~f:(fun b ->
     not (same b.attacker || same b.blocker));
+  (* CR 509.1g. Losing the attacker ends this pairing, not the
+     blocking creature's participation in combat. *)
+  t.combat.blocking_creatures <- Set.remove t.combat.blocking_creatures id;
   t.combat.blocked_attackers <- Set.remove t.combat.blocked_attackers id;
   (* CR 506.4c. The attack continues without a destination, even if
      the planeswalker later returns to its original controller. *)

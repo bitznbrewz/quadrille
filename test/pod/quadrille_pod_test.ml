@@ -2224,6 +2224,16 @@ let%expect_test "RPC v2 intent & verdicts, v1 rejection, NDJSON structured inten
         in
         Cr_engine.apply_action eng seat (Declare_blockers blocks) |> Result.ok_or_failwith;
         drive_combat eng
+      | Needs_decision
+          { seat = Seat_0
+          ; prompt = Choose_options { header; min_choices = 1; max_choices = 1; options }
+          ; _
+          } ->
+        assert (String.is_substring header ~substring:"assign combat damage to Seat_1");
+        let index = List.findi_exn options ~f:(fun _ amount -> String.equal amount "4") |> fst in
+        Cr_engine.apply_action eng Seat_0 (Choose_option_indices [ index ])
+        |> Result.ok_or_failwith;
+        drive_combat eng
       | Needs_decision { seat; prompt = Priority _; _ } ->
         if Phase.equal (Cr_engine.Inspect.phase eng) Postcombat_main
         then ()

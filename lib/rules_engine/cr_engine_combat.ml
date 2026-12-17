@@ -61,151 +61,149 @@ let can_block
       || Evaluated_characteristics.has_keyword blocker_ev Reach)
 ;;
 
-let has_first_strike_in_combat t =
-  let eval = evaluate_battlefield t in
-  let has_fs id =
-    match find_obj t id, Map.find eval id with
-    | Some o, Some ev when Zone.equal o.zone Battlefield && not o.phased_out ->
-      Evaluated_characteristics.has_keyword ev First_strike
-      || Evaluated_characteristics.has_keyword ev Double_strike
-    | _ -> false
+let combatant t eval id =
+  match find_obj t id, Map.find eval id with
+  | Some o, Some ev
+    when Zone.equal o.zone Battlefield
+         && not o.phased_out
+         && Evaluated_characteristics.is_creature ev -> Some (o, ev)
+  | _ -> None
+;;
+
+let first_strikers t eval =
+  let add ids id =
+    match combatant t eval id with
+    | Some (_, ev)
+      when Evaluated_characteristics.has_keyword ev First_strike
+           || Evaluated_characteristics.has_keyword ev Double_strike -> Set.add ids id
+    | _ -> ids
   in
-  List.exists t.combat.attacks ~f:(fun a -> has_fs a.attacker)
-  || List.exists t.combat.blocks ~f:(fun b -> has_fs b.blocker)
+  let ids =
+    List.fold t.combat.attacks ~init:Ids.Card_instance_id.Set.empty
+      ~f:(fun ids a -> add ids a.attacker)
+  in
+  Set.fold t.combat.blocking_creatures ~init:ids ~f:add
+;;
+
+let has_first_strike_in_combat t =
+  not (Set.is_empty (first_strikers t (evaluate_battlefield t)))
+;;
+
+(* One bounded menu at a time, even for very large powers. Index zero gives
+   deterministic pilots the old lethal-first assignment. Other amounts remain
+   reachable via strictly smaller ranges. *)
+let choose_damage t seat header ~low ~high ~preferred finish =
+  let ranges lo hi =
+    if lo > hi then []
+    else if hi - lo >= 32 then [ lo, hi ]
+    else List.init (hi - lo + 1) ~f:(fun i -> lo + i, lo + i)
+  in
+  let rec ask low high preferred =
+    if low = high then finish low
+    else (
+      let amounts =
+        (preferred, preferred)
+        :: (ranges low (preferred - 1)
+            @ if preferred = high then [] else ranges (preferred + 1) high)
+      in
+      let labels = List.map amounts ~f:(fun (lo, hi) ->
+        if lo = hi then Int.to_string lo else sprintf "%d–%d" lo hi)
+      in
+      choose_one ~suspend_sbas:true t seat header labels (fun i ->
+        let lo, hi = List.nth_exn amounts i in
+        ask lo hi (lo + ((hi - lo) / 2))))
+  in
+  ask low high preferred
+;;
+
+let combatant_name ((o, ev) : Cr_object.t * Evaluated_characteristics.t) =
+  sprintf "%s (#%d)" ev.name (Ids.Card_instance_id.to_int o.id)
+;;
+
+(* CR 510.1c/e, 702.19b. Determine how much reaches the defender, then
+   reserve lethal for every blocker only if some damage gets through.
+   A blocker can be declared against just one attacker in this engine.
+   Choosing the last amount by subtraction makes every total legal. *)
+let assign_blocked t attacker blockers ~power ~trample_target ~assign ~finish =
+  let _, ev = attacker in
+  let deathtouch = Evaluated_characteristics.has_keyword ev Deathtouch in
+  let lethal ((obj, blocker) : Cr_object.t * Evaluated_characteristics.t) =
+    let needed = Int.max 0 (Evaluated_characteristics.effective_toughness blocker - obj.damage_marked) in
+    if deathtouch then Int.min 1 needed else needed
+  in
+  let choose recipient =
+    choose_damage t ev.controller
+      (sprintf "%s — assign combat damage to %s" (combatant_name attacker) recipient)
+  in
+  let excess =
+    List.fold blockers ~init:power ~f:(fun n b -> Int.max 0 (n - lethal b))
+  in
+  let divide through =
+    let rec loop free = function
+      | [] -> finish through
+      | b :: rest ->
+        let needed = lethal b in
+        let low = if through > 0 then needed else 0 in
+        let high = low + free in
+        let next n =
+          assign b n;
+          loop (high - n) rest
+        in
+        if List.is_empty rest then next high
+        else choose (combatant_name b) ~low ~high ~preferred:(Int.min needed high) next
+    in
+    loop (if through > 0 then excess - through else power) blockers
+  in
+  match trample_target with
+  | Some recipient -> choose recipient ~low:0 ~high:excess ~preferred:excess divide
+  | None -> divide 0
 ;;
 
 let resolve_combat_damage_step t ~first_strike_only =
-  if not (List.is_empty t.combat.attacks)
-  then (
-    let cmd_events = ref [] in
-    let damaged = ref [] in
-    let summaries = ref [] in
-    let eval = evaluate_battlefield t in
-    List.iter t.combat.attacks ~f:(fun { attacker; defender } ->
-      match find_obj t attacker, Map.find eval attacker with
-      | Some atk_obj, Some atk_ev
-        when Zone.equal atk_obj.zone Battlefield && not atk_obj.phased_out ->
-        let atk_fs =
-          Evaluated_characteristics.has_keyword atk_ev First_strike
-          || Evaluated_characteristics.has_keyword atk_ev Double_strike
+  let eval = evaluate_battlefield t in
+  (* CR 510.4. A keyword gained or lost between steps cannot change which
+     creatures had first or double strike as the first step began. *)
+  if first_strike_only then t.combat.first_strikers <- first_strikers t eval;
+  let strikes ((obj, ev) : Cr_object.t * Evaluated_characteristics.t) =
+    let early = Set.mem t.combat.first_strikers obj.id in
+    if first_strike_only then early
+    else not early || Evaluated_characteristics.has_keyword ev Double_strike
+  in
+  let cmd_events = ref [] in
+  let damaged = ref [] in
+  let summaries = ref [] in
+  (* CR 510.2. Freeze every assignment before applying any damage, even
+     an unblocked hit or a hit that will require a replacement choice. *)
+  let packets = ref [] in
+  let plan ?defender ?(trample = false)
+      ((obj, ev) : Cr_object.t * Evaluated_characteristics.t) target amount =
+    if amount > 0 then (
+      let deal () =
+        let source_name =
+          match defender with
+          | None -> ev.name
+          | Some _ -> sprintf "%s (%s)" (if trample then "trample" else "combat") ev.name
         in
-        let atk_reg =
-          (not (Evaluated_characteristics.has_keyword atk_ev First_strike))
-          || Evaluated_characteristics.has_keyword atk_ev Double_strike
+        let dealt =
+          deal_damage t ~source_id:(Some obj.id) ~source_controller:ev.controller
+            ~source_name ~target ~amount ~is_combat:true ~trample
+            ~deathtouch:(Evaluated_characteristics.has_keyword ev Deathtouch)
+            ~lifelink:(Evaluated_characteristics.has_keyword ev Lifelink)
+            ~is_commander:obj.is_commander ~commander_owner:obj.owner ()
         in
-        let atk_deals = if first_strike_only then atk_fs else atk_reg in
-        let blockers =
-          List.filter_map t.combat.blocks ~f:(fun b ->
-            if Ids.Card_instance_id.equal b.attacker attacker
-            then (
-              match find_obj t b.blocker, Map.find eval b.blocker with
-              | Some bo, Some bev when Zone.equal bo.zone Battlefield && not bo.phased_out
-                -> Some (bo, bev)
-              | _ -> None)
-            else None)
-        in
-        let walker = Map.find t.combat.walker_targets attacker in
-        let destination =
-          match walker with
-          | None -> Some (Action.Target.Player defender)
-          | Some (Attacked id) -> Some (Permanent id)
-          | Some Removed_from_combat -> None
-        in
-        let pow = Evaluated_characteristics.effective_power atk_ev in
-        let atk_dt = Evaluated_characteristics.has_keyword atk_ev Deathtouch in
-        let atk_ll = Evaluated_characteristics.has_keyword atk_ev Lifelink in
-        let atk_trample = Evaluated_characteristics.has_keyword atk_ev Trample in
-        let was_blocked = Set.mem t.combat.blocked_attackers attacker in
-        let damage_defender amount ~trample =
-          match destination with
-          | Some target when amount > 0 && (player t defender).alive ->
-            let source_name = sprintf "%s (%s)" (if trample then "trample" else "combat") atk_ev.name in
-            let dealt =
-              deal_damage t ~source_id:(Some attacker) ~source_controller:atk_ev.controller
-                ~source_name ~target ~amount ~is_combat:true ~trample ~deathtouch:atk_dt
-                ~lifelink:atk_ll ~is_commander:atk_obj.is_commander ~commander_owner:atk_obj.owner ()
-            in
-            if dealt > 0 then (
-              if Option.is_none walker then damaged := defender :: !damaged;
-              if Option.is_none walker && atk_obj.is_commander then
-                cmd_events := (atk_obj.owner, defender, dealt) :: !cmd_events;
-              summaries :=
-                sprintf "%s %s %d to %s" atk_ev.name (if trample then "trampled" else "dealt")
-                  dealt (Seat.to_string defender) :: !summaries)
-          | _ -> ()
-        in
-        if (not was_blocked) && List.is_empty blockers
-        then (if atk_deals then damage_defender pow ~trample:false)
-        else (
-          (* CR 509.1h, 510.1c. An attacker stays blocked when the last
-             blocker leaves. Only trample can then reach the defender. *)
-          if atk_deals && pow > 0
-          then (
-            let remaining = ref pow in
-            let num_blockers = List.length blockers in
-            List.iteri blockers ~f:(fun idx (blk_obj, blk_ev) ->
-              if !remaining > 0
-              then (
-                let is_last = idx = num_blockers - 1 in
-                let lethal =
-                  if atk_dt
-                  then 1
-                  else
-                    Int.max
-                      0
-                      (Evaluated_characteristics.effective_toughness blk_ev
-                       - blk_obj.damage_marked)
-                in
-                let assign =
-                  if is_last && not atk_trample
-                  then !remaining
-                  else Int.min !remaining lethal
-                in
-                if assign > 0
-                then (
-                  ignore
-                    (deal_damage
-                       t
-                       ~source_id:(Some attacker)
-                       ~source_controller:atk_ev.controller
-                       ~source_name:atk_ev.name
-                       ~target:(Permanent blk_obj.id)
-                       ~amount:assign
-                       ~is_combat:true
-                       ~deathtouch:atk_dt
-                       ~lifelink:atk_ll
-                       ()
-                     : int);
-                  remaining := !remaining - assign)));
-            if atk_trample then damage_defender !remaining ~trample:true);
-          (* Blockers deal combat damage back *)
-          List.iter blockers ~f:(fun (blk_obj, blk_ev) ->
-            let blk_fs =
-              Evaluated_characteristics.has_keyword blk_ev First_strike
-              || Evaluated_characteristics.has_keyword blk_ev Double_strike
-            in
-            let blk_reg =
-              (not (Evaluated_characteristics.has_keyword blk_ev First_strike))
-              || Evaluated_characteristics.has_keyword blk_ev Double_strike
-            in
-            let blk_deals = if first_strike_only then blk_fs else blk_reg in
-            let bpow = Evaluated_characteristics.effective_power blk_ev in
-            if blk_deals && bpow > 0
-            then
-              ignore
-                (deal_damage
-                   t
-                   ~source_id:(Some blk_obj.id)
-                   ~source_controller:blk_ev.controller
-                   ~source_name:blk_ev.name
-                   ~target:(Permanent attacker)
-                   ~amount:bpow
-                   ~is_combat:true
-                   ~deathtouch:(Evaluated_characteristics.has_keyword blk_ev Deathtouch)
-                   ~lifelink:(Evaluated_characteristics.has_keyword blk_ev Lifelink)
-                   ()
-                 : int)))
-      | _ -> ());
+        if dealt > 0 then
+          Option.iter defender ~f:(fun seat ->
+            if Action.Target.equal target (Player seat) then (
+              damaged := seat :: !damaged;
+              if obj.is_commander then cmd_events := (obj.owner, seat, dealt) :: !cmd_events);
+            summaries :=
+              sprintf "%s %s %d to %s" ev.name (if trample then "trampled" else "dealt")
+                dealt (Seat.to_string seat) :: !summaries)
+      in
+      packets := deal :: !packets)
+  in
+  let finish () =
+    List.iter (List.rev !packets) ~f:(fun deal -> deal ());
     List.iter t.battlefield ~f:(fun id ->
       match Map.find eval id with
       | Some ev when String.equal ev.name "Nelly Borca, Impulsive Accuser"
@@ -215,7 +213,6 @@ let resolve_combat_damage_step t ~first_strike_only =
           ~label:"Nelly Borca draw" ~subject:(Some (Player t.active_seat))
           (Sequence [ Draw 1; Target_player_draws 1 ])
       | _ -> ());
-    run_sbas_and_flush t;
     let summary =
       if List.is_empty !summaries
       then
@@ -226,10 +223,57 @@ let resolve_combat_damage_step t ~first_strike_only =
     in
     ignore
       (emit t (Combat_damage_dealt { summary; commander_damage = !cmd_events })
-       : Ids.Event_seq.t));
-  if first_strike_only
-  then t.combat.damage_stage <- In_first_strike_priority
-  else t.combat.damage_stage <- In_regular_priority
+       : Ids.Event_seq.t);
+    run_sbas_and_flush t
+  in
+  let rec assign = function
+    | [] -> finish ()
+    | ({ attacker; defender } : Action.Attack_assignment.t) :: rest ->
+      (match combatant t eval attacker with
+       | None -> assign rest
+       | Some ((_, ev) as source) ->
+         let blockers =
+           List.filter_map t.combat.blocks ~f:(fun b ->
+             if Ids.Card_instance_id.equal b.attacker attacker
+             then combatant t eval b.blocker else None)
+         in
+         let next () =
+           List.iter blockers ~f:(fun ((_, blocker) as b) ->
+             if strikes b then plan b (Permanent attacker) (Evaluated_characteristics.effective_power blocker));
+           assign rest
+         in
+         let power = Evaluated_characteristics.effective_power ev in
+         if not (strikes source) || power <= 0 then next ()
+         else (
+           let destination =
+             if not (player t defender).alive then None
+             else
+               match Map.find t.combat.walker_targets attacker with
+               | None -> Some (Action.Target.Player defender, Seat.to_string defender)
+               | Some (Attacked id) ->
+                 Some (Permanent id, combatant_name (obj_exn t id, Map.find_exn eval id))
+               | Some Removed_from_combat -> None
+           in
+           let through ~trample amount =
+             Option.iter destination ~f:(fun (target, _) -> plan ~defender ~trample source target amount);
+             next ()
+           in
+           let trample = Evaluated_characteristics.has_keyword ev Trample in
+           match blockers with
+           | [] ->
+             (* CR 509.1h, 702.19d/f. Losing the last blocker does not
+                unblock an attacker. Losing a walker never redirects it. *)
+             let blocked = Set.mem t.combat.blocked_attackers attacker in
+             if not blocked || trample then through ~trample:blocked power else next ()
+           | _ ->
+             let trample_target = if trample then Option.map destination ~f:snd else None in
+             assign_blocked t source blockers ~power ~trample_target
+               ~assign:(fun (b, _) n -> plan source (Permanent b.id) n)
+               ~finish:(through ~trample:true)))
+  in
+  t.combat.damage_stage <-
+    (if first_strike_only then In_first_strike_priority else In_regular_priority);
+  if not (List.is_empty t.combat.attacks) then assign t.combat.attacks
 ;;
 
 (* ========================================================================= *)

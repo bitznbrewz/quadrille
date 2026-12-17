@@ -1447,7 +1447,11 @@ let%expect_test "Combat (First strike, Deathtouch+Trample, Menace), MDFCs, and M
        (Declare_blockers [ { blocker = wall.id; attacker = dt_trample.id } ])
      |> Result.ok_or_failwith
    | _ -> assert false);
-  ignore (Cr_engine.advance eng : Engine_intf.Step_result.t);
+  (match Cr_engine.advance eng with
+   | Needs_decision { seat = Seat_0; prompt = Choose_options { options; _ }; _ } ->
+     [%test_eq: int] 5 (List.length options);
+     Cr_engine.apply_action eng Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith
+   | _ -> failwith "Expected trample assignment");
   printf
     "Deathtouch+Trample 5/5 vs 0/8: wall_zone=%s Seat_1_life=%d\n"
     (Zone.to_string wall.zone)

@@ -265,6 +265,8 @@ type combat_state =
   ; mutable blockers_declared : bool
   ; mutable blocks : Action.Block_assignment.t list
   ; mutable blocked_attackers : Ids.Card_instance_id.Set.t
+  ; mutable blocking_creatures : Ids.Card_instance_id.Set.t
+  ; mutable first_strikers : Ids.Card_instance_id.Set.t
   ; mutable damage_stage : combat_damage_stage
   ; mutable prevent_all_combat_damage : bool
   ; mutable sokrates_protected : (Ids.Card_instance_id.t * Seat.t) list
