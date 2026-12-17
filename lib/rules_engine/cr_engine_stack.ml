@@ -323,10 +323,11 @@ let finish_cast_spell
         [ Option.some_if (printed.x_count > 0) (sprintf "X = %d" chosen_x)
         ; Option.some_if use_flashback "Flashback"
         ; Option.some_if use_retrace "Retrace"
-        ; (match form.alternative, def.overload with
-           | Some _, Some (_, Offspring_token) -> Some "Offspring"
-           | Some _, Some (_, Warp_exile) -> Some "Warp"
-           | Some _, Some _ -> Some "Overload"
+        ; (match form.overlay, form.alternative, def.overload with
+           | `Disguise, _, _ -> Some "Disguise"
+           | _, Some _, Some (_, Offspring_token) -> Some "Offspring"
+           | _, Some _, Some (_, Warp_exile) -> Some "Warp"
+           | _, Some _, Some _ -> Some "Overload"
            | _ -> None)
         ]
     in
@@ -897,6 +898,7 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
   (* CR 602.2b, 601.2c. Targets are chosen before paying costs, even
      when a targeted object or the source itself will be sacrificed. *)
   let source = track_source obj in
+  let source_name = (Cr_object.current_face obj).name in
   let target_rule, target, choice =
     match ab.eff, payment with
     | Activate_donation (kind, _), [ Choose_recipient recipient ] ->
@@ -996,7 +998,7 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
            ; announcements =
                (if ab.cost.mana.x_count > 0 then [ sprintf "X = %d" chosen_x ] else [])
            ; controller = seat
-           ; card_name = sprintf "%s (%s)" obj.oracle.name ab.label
+           ; card_name = sprintf "%s (%s)" source_name ab.label
            ; oracle_text = ab.label
            ; target_rule
            ; source_card_id = obj.id

@@ -1165,9 +1165,20 @@ let rec resolve_effect
              |> List.filter ~f:(fun c ->
                not (Option.equal Action.Target.equal (Some c) item.target
                     && same_target_object t item c)) in
+           let name id = (Cr_object.current_face (obj_exn t id)).name in
+           let repeated =
+             List.filter_map candidates ~f:(function
+               | Action.Target.Permanent id -> Some (name id)
+               | _ -> None)
+             |> List.find_all_dups ~compare:String.compare
+             |> String.Set.of_list
+           in
            let label = function
              | Action.Target.Player s -> Seat.to_string s
-             | Permanent id -> (Cr_object.current_face (obj_exn t id)).name
+             | Permanent id ->
+               if Set.mem repeated (name id)
+               then sprintf "%s (#%d)" (name id) (Ids.Card_instance_id.to_int id)
+               else name id
              | Stack_item id -> "Stack #" ^ Ids.Stack_item_id.to_string id
            in
            choose_one t controller "Choose a new target" (List.map candidates ~f:label) (fun i ->

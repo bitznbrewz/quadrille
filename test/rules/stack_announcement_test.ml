@@ -160,3 +160,54 @@ let%test_unit "Old stack JSON and sexps still decode with just one target" =
   [%test_eq: string] item.card_name (Entry.label item);
   settle t
 ;;
+
+let%test_unit "Disguise announces a face-down creature, without the printed name or \
+               overload"
+  =
+  let t = engine () in
+  let obj = hand t "Coveted Falcon" in
+  I.add_mana t Seat_0 Colorless 3;
+  A.activate t obj "Disguise";
+  List.iter (I.seats t) ~f:(fun seat ->
+    let entry = List.hd_exn (Cr_engine.project_for_seat t seat).stack in
+    [%test_eq: string] "Face-down creature — Disguise" (View.Stack_entry_view.label entry);
+    [%test_eq: string] "Ward {2}" entry.oracle_text);
+  settle t;
+  assert obj.face_down
+;;
+
+let%test_unit "An activated ability identifies Harnfel while its front face stays Birgi" =
+  let t = engine () in
+  let obj = hand t Face_timing_test.birgi in
+  let discard = hand t "Grizzly Bears" in
+  I.add_mana t Seat_0 (Color R) 5;
+  A.activate t obj "Harnfel";
+  settle t;
+  A.activate t obj "Discard a card";
+  A.choose t [ "Grizzly Bears" ];
+  check t "Harnfel, Horn of Bounty" [ "Discard a card" ];
+  [%test_eq: string] Face_timing_test.birgi obj.oracle.name;
+  settle t;
+  assert (Zone.equal discard.zone Graveyard)
+;;
+
+let%test_unit "Untimely Malfunction distinguishes two creatures with the same name" =
+  let open Storm_test in
+  let t, spell = prepare () in
+  let a = battlefield t Seat_1 "Grizzly Bears" in
+  let b = battlefield t Seat_2 "Grizzly Bears" in
+  let trick = hand t Seat_0 "Untimely Malfunction" in
+  I.add_mana t Seat_0 (Color R) 2;
+  cast t Seat_0 spell ~target:(Player Seat_3);
+  pick t "Seat_2";
+  cast t Seat_0 trick;
+  choose t "Redirect";
+  choose t copy;
+  ignore (until t (fun () -> false) : Seat.t * Action.Prompt_kind.t);
+  choose t (sprintf "Grizzly Bears (#%d)" (Ids.Card_instance_id.to_int b.id));
+  [%test_eq: Action.Target.t option]
+    (Some (Permanent b.id))
+    (List.hd_exn (I.stack_entries t)).target;
+  settle t;
+  [%test_eq: int * int] (0, 1) (a.damage_marked, b.damage_marked)
+;;
