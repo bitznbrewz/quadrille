@@ -57,6 +57,7 @@ module Modification = struct
     | Remove_all_abilities
     | Add_keyword of Cr_keyword.t
     | Grant_tap_colorless
+    | Grant_sokratic_dialogue
     | Cant_attack_seat of Seat.t
     | Cant_block
     | Set_cda_pt of int * int
@@ -77,6 +78,7 @@ module Modification = struct
     | Remove_all_abilities
     | Add_keyword _
     | Grant_tap_colorless
+    | Grant_sokratic_dialogue
     | Cant_attack_seat _
     | Cant_block -> L6_ability
     | Set_cda_pt _ -> L7a_cda
@@ -176,6 +178,7 @@ let base_characteristics (obj : Cr_object.t) : Evaluated_characteristics.t =
   ; cant_attack_seats = []
   ; cant_block = obj.cant_block_this_turn || obj.suspected
   ; extra_mana_ability_colorless = false
+  ; sokratic_dialogue = false
   }
 ;;
 
@@ -306,12 +309,14 @@ let apply_modification (c : Evaluated_characteristics.t) (m : Modification.t)
     ; basic_land_mana_removed = true
     ; keywords = []
     ; extra_mana_ability_colorless = false
+    ; sokratic_dialogue = false
     }
   | Add_keyword kw ->
     if List.mem c.keywords kw ~equal:Cr_keyword.equal
     then c
     else { c with keywords = kw :: c.keywords }
   | Grant_tap_colorless -> { c with extra_mana_ability_colorless = true }
+  | Grant_sokratic_dialogue -> { c with sokratic_dialogue = true }
   | Cant_attack_seat seat ->
     if List.mem c.cant_attack_seats seat ~equal:Seat.equal
     then c

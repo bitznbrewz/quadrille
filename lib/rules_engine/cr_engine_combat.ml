@@ -255,7 +255,8 @@ let resolve_combat_damage_step t ~first_strike_only =
                      && List.exists !damaged ~f:(fun seat -> not (Seat.equal seat ev.controller)) ->
         queue_trigger t ~source_id:id ~controller:ev.controller ~source_name:ev.name
           ~label:"Nelly Borca draw" ~subject:(Some (Player t.active_seat))
-          (Sequence [ Draw 1; Target_player_draws 1 ])
+          (* Same two-player draw instruction as Loran (CR 121.2c). *)
+          Loran_activate
       | _ -> ());
     let summary =
       if List.is_empty !summaries
@@ -502,8 +503,7 @@ let advance_phase t =
       if Phase.equal t.phase End_combat && t.extra_combats > 0 then (
         t.extra_combats <- t.extra_combats - 1;
         t.combat <- { (empty_combat ()) with
-          prevent_all_combat_damage = t.combat.prevent_all_combat_damage
-        ; sokrates_protected = t.combat.sokrates_protected };
+          prevent_all_combat_damage = t.combat.prevent_all_combat_damage };
         Some Phase.Begin_combat)
       else Phase.next t.phase
     in

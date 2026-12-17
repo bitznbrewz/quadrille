@@ -1930,14 +1930,14 @@ let rec resolve_effect
     let draws = match target with Some (Player opp) -> [ controller; opp ] | _ -> [ controller ] in
     for_players t (apnap_order_in_game t ~active:t.active_seat) ~f:(fun seat ->
       if List.mem draws seat ~equal:Seat.equal then draw_one t seat);
-    "Loran: you and opponent each drew a card"
+    "You and the other player each draw a card"
   | Sokrates_activate ->
     (match target with
      | Some (Permanent tid) ->
        (match Map.find eval tid with
-        | Some ev ->
-          t.combat.sokrates_protected
-          <- (tid, ev.controller) :: t.combat.sokrates_protected;
+        | Some _ ->
+          add_eot_effect t ~source_id:(Some source_id) ~source_controller:controller
+            ~filter:(Specific tid) ~modification:Grant_sokratic_dialogue;
           "Sokratic Dialogue applied"
         | None -> "Target gone")
      | _ -> "No target")

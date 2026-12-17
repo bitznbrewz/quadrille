@@ -184,3 +184,39 @@ let%test_unit "CR 616.1, 121.2c. The affected player can choose Sokratic Dialogu
       (if draw then [ Seat_0; Seat_0; Seat_1; Seat_1 ] else [])
       (List.drop (draw_order t) before))
 ;;
+
+let%test_unit "CR 611.2c, 613.1f. Dialogue is granted to the creature and uses its \
+               current controller"
+  =
+  List.iter [ false; true ] ~f:(fun remove ->
+    let t = engine () in
+    let attacker = put t Seat_2 4 6 "Attacker" in
+    teach t attacker;
+    Control_elim_test.grant t attacker Seat_0;
+    attacker.summoning_sick <- false;
+    if remove
+    then
+      ignore
+        (I.put_on_battlefield t ~owner:Seat_2 (from_catalog "Dress Down") : Cr_object.t);
+    let before = List.length (draw_order t) in
+    unblocked t attacker;
+    at_priority t Combat_damage;
+    [%test_eq: int] (if remove then 36 else 40) (I.life t Seat_1);
+    [%test_eq: Seat.t list]
+      (if remove then [] else [ Seat_0; Seat_0; Seat_1; Seat_1 ])
+      (List.drop (draw_order t) before))
+;;
+
+let%test_unit "CR 121.2c. Nelly draws for the active attacker before her own controller" =
+  let t = engine () in
+  let attacker = put t Seat_0 2 6 "Attacker" in
+  ignore
+    (I.put_on_battlefield t ~owner:Seat_2 (card "Nelly Borca, Impulsive Accuser")
+     : Cr_object.t);
+  let before = List.length (draw_order t) in
+  unblocked t attacker;
+  at_priority t Combat_damage;
+  [%test_eq: string list] [ "Nelly Borca draw" ] (I.stack_labels t);
+  settle t;
+  [%test_eq: Seat.t list] [ Seat_0; Seat_2 ] (List.drop (draw_order t) before)
+;;

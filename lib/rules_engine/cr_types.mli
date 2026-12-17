@@ -253,6 +253,7 @@ module Evaluated_characteristics : sig
     ; cant_attack_seats : Seat.t list
     ; cant_block : bool
     ; extra_mana_ability_colorless : bool
+    ; sokratic_dialogue : bool [@default false] [@sexp_drop_default.equal]
     }
   [@@deriving sexp, compare, equal]
 

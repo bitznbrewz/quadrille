@@ -269,7 +269,6 @@ type combat_state =
   ; mutable first_strikers : Ids.Card_instance_id.Set.t
   ; mutable damage_stage : combat_damage_stage
   ; mutable prevent_all_combat_damage : bool
-  ; mutable sokrates_protected : (Ids.Card_instance_id.t * Seat.t) list
   }
 
 type eval_obj_key =

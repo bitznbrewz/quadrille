@@ -327,10 +327,12 @@ let collect_replacement_rules t ?etb_obj_id ?(return_commander = false) () : Cr_
         (Prevent_all_damage_to_player { seat = s })));
   if t.combat.prevent_all_combat_damage
   then add "Batwing Brume (prevent combat damage)" Prevent_all_combat_damage;
-  List.iter t.combat.sokrates_protected ~f:(fun (obj_id, ctrl) ->
-    add
-      "Sokratic Dialogue"
-      (Prevent_combat_damage_from_object_and_draw { obj_id; controller = ctrl }));
+  (* A creature can gain this ability after it lost its printed ones.
+     Its controller is read at the damage event, not at activation. *)
+  Map.iteri eval ~f:(fun ~key:obj_id ~data:ev ->
+    if ev.sokratic_dialogue then
+      add "Sokratic Dialogue"
+        (Prevent_combat_damage_from_object_and_draw { obj_id; controller = ev.controller }));
   (* Battlefield permanent replacement effects *)
   List.iter t.battlefield ~f:(fun id ->
     match find_obj t id, Map.find eval id with

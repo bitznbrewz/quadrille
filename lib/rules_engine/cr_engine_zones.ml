@@ -918,9 +918,7 @@ let move_one
   let new_timestamp = next_ts t in
   if leaving_bf then (
     remember_source t obj ~characteristics:(Map.find before obj.id) ~was_attached_to
-      ~became:new_timestamp ~activating;
-    t.combat.sokrates_protected <- List.filter t.combat.sokrates_protected ~f:(fun (id, _) ->
-      not (Ids.Card_instance_id.equal obj.id id)));
+      ~became:new_timestamp ~activating);
   Cr_object.reset_for_zone_change obj ~new_zone:final_to_zone ~new_timestamp;
   let owner_p = player t obj.owner in
   (match final_to_zone with
@@ -1809,8 +1807,6 @@ let eliminate_players t losses ~before ~grasps =
           ~became:new_timestamp ~activating:None;
       Cr_object.reset_for_zone_change o ~new_zone:Outside_game ~new_timestamp);
     let departed_ids = Set.union all_owned_ids (update_control t ~before) in
-    t.combat.sokrates_protected <-
-      List.filter t.combat.sokrates_protected ~f:(fun (id, _) -> not (Set.mem departed_ids id));
     (* CR 800.4a. A spell cast from a surviving player's graveyard (The
        Great Work) is still represented by a card. Exile that card before
        dropping the stack entry. Copies and abilities are independent of
