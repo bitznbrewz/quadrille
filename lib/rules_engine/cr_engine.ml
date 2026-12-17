@@ -647,6 +647,29 @@ let choose_attack_targets t seat ~eval ~requirements attacks ~finish =
     Ok ()
 ;;
 
+(* CR 106.4, 107.3. X increases only the generic component. Once the
+   fixed cost and reservations are met, excess mana may stay in the pool.
+   If a mana activation can increase life, the solver may need that
+   activation to cover a separate payment even at a smaller X. *)
+let payable_x_values t seat ~upper ~can_pay =
+  let descending n = List.init (n + 1) ~f:(fun i -> n - i) in
+  let gain =
+    Cr_mana.max_mana_life_gain
+      ~damage_loss:(mana_damage_loss t seat) (untapped_mana_sources t seat)
+  in
+  if gain > 0 then List.filter (descending upper) ~f:can_pay
+  else if can_pay upper then descending upper
+  else if not (can_pay 0) then []
+  else (
+    let rec maximum lo hi =
+      if lo + 1 >= hi then lo
+      else (
+        let mid = lo + ((hi - lo) / 2) in
+        if can_pay mid then maximum mid hi else maximum lo mid)
+    in
+    descending (maximum 0 upper))
+;;
+
 let apply_action_inner t seat (action : Action.t) =
   match t.pending_prompt with
   | None -> reject t seat "No pending decision expected by engine"
@@ -755,11 +778,9 @@ let apply_action_inner t seat (action : Action.t) =
               if mana.x_count > 0 && not pay_with_citadel_life && x_value >= 1
               then (
                 let payable_xs =
-                  List.range ~start:`inclusive ~stop:`inclusive 0 x_value
-                  |> List.rev
-                  |> List.filter ~f:(fun x ->
-                       let cost = Cr_mana_cost.payable mana ~x ~reduction in
-                       Option.is_some (solve_spell_payment t seat obj ~cost ~extra_life ~leave_open))
+                  payable_x_values t seat ~upper:x_value ~can_pay:(fun x ->
+                    let cost = Cr_mana_cost.payable mana ~x ~reduction in
+                    Option.is_some (solve_spell_payment t seat obj ~cost ~extra_life ~leave_open))
                 in
                 match payable_xs with
                 | [] -> reject t seat "Cannot pay mana cost while satisfying leave_open constraint"
@@ -860,9 +881,8 @@ let apply_action_inner t seat (action : Action.t) =
                     if ab.cost.mana.x_count > 0 && x_value >= 1
                     then (
                       let payable_xs =
-                        List.range ~start:`inclusive ~stop:`inclusive 0 x_value
-                        |> List.rev
-                        |> List.filter ~f:(fun x -> Option.is_some (solve_activation t seat obj ab ~x))
+                        payable_x_values t seat ~upper:x_value ~can_pay:(fun x ->
+                          Option.is_some (solve_activation t seat obj ab ~x))
                       in
                       match payable_xs with
                       | [] -> reject t seat "Cannot pay mana cost for activated ability"
@@ -1141,10 +1161,13 @@ let apply_action_inner t seat (action : Action.t) =
           t.pending_continuation <- None;
           let res =
             match saved_cont with
-           | Some (Resume_choice { origin; resume }) ->
-             resume_choice t origin resume indices;
-             run_sbas_and_flush t;
-             Ok ()
+           | Some (Resume_choice { origin; validate; resume }) ->
+             (match validate indices with
+              | Error reason -> reject t seat reason
+              | Ok () ->
+                resume_choice t origin resume indices;
+                run_sbas_and_flush t;
+                Ok ())
            | Some (Trigger_payment_prompt { item; payer; target; payment }) ->
              let controller = item.controller in
              let { source = { source_id; _ }; label; eff; trigger_amount; affected_seat; _ } =

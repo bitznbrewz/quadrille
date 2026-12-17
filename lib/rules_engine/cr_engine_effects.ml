@@ -1543,14 +1543,22 @@ let rec resolve_effect
       | seat :: rest ->
         let sp = player t seat in
         let sources = untapped_mana_sources t seat in
-        let max = Cr_mana.total_available_mana ~pool:sp.mana_pool ~sources in
-        let plans = List.filter_map (List.range 0 (max + 1)) ~f:(fun n ->
-          Option.map (solve_mana_cost ~sources t seat (Cr_mana_cost.make ~generic:n []))
-            ~f:(fun plan -> n, plan)) in
-        choose_one t seat (sprintf "Join forces — %d contributed" total)
-          (List.map plans ~f:(fun (n, _) -> sprintf "Pay {%d}" n)) (fun i ->
-            let n, plan = List.nth_exn plans i in
-            execute_payment_plan t seat plan;
+        (* CR 106.4, 605.3a. Every smaller generic contribution is possible
+           by leaving mana unspent. Retain only the selected plan. *)
+        let max =
+          Cr_mana.max_affordable_x ~pool:sp.mana_pool ~sources
+            ~life_available:(payable_life sp) ~damage_loss:(mana_damage_loss t seat)
+            ~cost:(Cr_mana_cost.make ~x_count:1 []) ()
+        in
+        let selected = ref None in
+        let validate n =
+          match solve_mana_cost t seat (Cr_mana_cost.make ~generic:n []) with
+          | None -> Error "Cannot pay the chosen contribution"
+          | Some plan -> selected := Some plan; Ok ()
+        in
+        choose_one ~validate t seat (sprintf "Join forces — %d contributed" total)
+          (List.init (max + 1) ~f:(fun n -> sprintf "Pay {%d}" n)) (fun n ->
+            execute_payment_plan t seat (Option.value_exn !selected);
             join (total + n) rest)
     in
     join 0 (apnap_order_in_game t ~active:controller);

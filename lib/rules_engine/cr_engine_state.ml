@@ -149,7 +149,11 @@ type choice_origin =
   | Replacement of replacement_choice * resolution_context option
 
 type choice_continuation =
-  | Resume_choice of { origin : choice_origin; resume : int list -> unit }
+  | Resume_choice of
+      { origin : choice_origin
+      ; validate : int list -> (unit, string) Result.t
+      ; resume : int list -> unit
+      }
   | Choose_activation_payment of
       { obj_id : Ids.Card_instance_id.t
       ; ability : Dsl.Activated_ability_def.t
@@ -672,7 +676,8 @@ let resume_choice t origin resume indices =
     ~finally:(fun () -> t.resolving_stack_context <- previous)
 ;;
 
-let choose ?replacement ?(suspend_sbas = false) t seat header ~min ~max options resume =
+let choose ?replacement ?(suspend_sbas = false) ?(validate = fun _ -> Ok ())
+    t seat header ~min ~max options resume =
   let max_choices = Int.min max (List.length options) in
   let min_choices = Int.min min max_choices in
   if max_choices = 0 then resume []
@@ -685,11 +690,13 @@ let choose ?replacement ?(suspend_sbas = false) t seat header ~min ~max options 
       | None, Some context -> During_resolution context
       | None, None -> if suspend_sbas then Rule_action else Standalone
     in
-    t.pending_continuation <- Some (Resume_choice { origin; resume }))
+    t.pending_continuation <- Some (Resume_choice { origin; validate; resume }))
 ;;
 
-let choose_one ?replacement ?suspend_sbas t seat header options f =
-  choose ?replacement ?suspend_sbas t seat header ~min:1 ~max:1 options (function i :: _ -> f i | [] -> ())
+let choose_one ?replacement ?suspend_sbas ?validate t seat header options f =
+  let validate = Option.map validate ~f:(fun check -> function i :: _ -> check i | [] -> Ok ()) in
+  choose ?replacement ?suspend_sbas ?validate t seat header ~min:1 ~max:1 options
+    (function i :: _ -> f i | [] -> ())
 ;;
 
 let choose_cards ?replacement ?suspend_sbas t seat header ~min ~max ids f =
@@ -719,12 +726,12 @@ let choose_order t seat question choices ~describe finish =
 
 let rec after_choice t f =
   match t.pending_continuation with
-  | Some (Resume_choice { origin; resume }) ->
+  | Some (Resume_choice { origin; validate; resume }) ->
     let resume indices =
       resume indices;
       after_choice t f
     in
-    t.pending_continuation <- Some (Resume_choice { origin; resume })
+    t.pending_continuation <- Some (Resume_choice { origin; validate; resume })
   | _ -> f ()
 ;;
 

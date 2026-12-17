@@ -150,7 +150,11 @@ type choice_origin =
   | Replacement of replacement_choice * resolution_context option
 
 type choice_continuation =
-  | Resume_choice of { origin : choice_origin; resume : int list -> unit }
+  | Resume_choice of
+      { origin : choice_origin
+      ; validate : int list -> (unit, string) Result.t
+      ; resume : int list -> unit
+      }
   | Choose_activation_payment of
       { obj_id : Ids.Card_instance_id.t
       ; ability : Dsl.Activated_ability_def.t
@@ -413,9 +417,10 @@ val is_high_leverage_card : Card.Oracle_card.t -> from_command_zone:bool -> bool
 val pending_choice_origin : t -> choice_origin
 val resume_choice : t -> choice_origin -> (int list -> unit) -> int list -> unit
 (** Use [~suspend_sbas:true] for choices within a single rules action outside
-    resolution, such as simultaneous state-based actions (CR 704.3). *)
-val choose : ?replacement:replacement_choice -> ?suspend_sbas:bool -> t -> Seat.t -> string -> min:int -> max:int -> string list -> (int list -> unit) -> unit
-val choose_one : ?replacement:replacement_choice -> ?suspend_sbas:bool -> t -> Seat.t -> string -> string list -> (int -> unit) -> unit
+    resolution, such as simultaneous state-based actions (CR 704.3).
+    [validate] runs before resuming. An error preserves the pending choice. *)
+val choose : ?replacement:replacement_choice -> ?suspend_sbas:bool -> ?validate:(int list -> (unit, string) Result.t) -> t -> Seat.t -> string -> min:int -> max:int -> string list -> (int list -> unit) -> unit
+val choose_one : ?replacement:replacement_choice -> ?suspend_sbas:bool -> ?validate:(int -> (unit, string) Result.t) -> t -> Seat.t -> string -> string list -> (int -> unit) -> unit
 val choose_cards : ?replacement:replacement_choice -> ?suspend_sbas:bool -> t -> Seat.t -> string -> min:int -> max:int -> Ids.Card_instance_id.t list -> (Ids.Card_instance_id.t list -> unit) -> unit
 val question_with_prior : string list -> string -> string
 val choose_order : t -> Seat.t -> string -> 'a list -> describe:('a -> string) -> ('a list -> unit) -> unit
