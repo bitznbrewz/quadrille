@@ -115,3 +115,22 @@ let%test_unit "Mana-source life gain can make X positive without allowing a zero
   [%test_eq: int] 1 (Mana_pool.total (I.mana_pool t Seat_0));
   settle t
 ;;
+
+let%test_unit "CR 605.3. Mana crossing a Signet stage remains available above 10,000" =
+  List.iter [ 10_001; 10_002 ] ~f:(fun n ->
+    let t = engine () in
+    let rock = I.put_on_battlefield t ~owner:Seat_1 (from_catalog "Dimir Signet") in
+    I.add_mana t Seat_1 Colorless n;
+    let spell = hand t "Minds Aglow" in
+    I.add_mana t Seat_0 (Color U) 1;
+    cast t Seat_0 spell;
+    ignore (until t (fun () -> false) : Seat.t * Action.Prompt_kind.t);
+    choose t Seat_0 0;
+    let options = choices t Seat_1 in
+    [%test_eq: int] (n + 2) (List.length options);
+    [%test_eq: string] (sprintf "Pay {%d}" (n + 1)) (List.last_exn options);
+    choose t Seat_1 (n + 1);
+    assert rock.tapped;
+    [%test_eq: int] 0 (Mana_pool.total (I.mana_pool t Seat_1));
+    [%test_eq: string list] [ "Pay {0}" ] (choices t Seat_2))
+;;

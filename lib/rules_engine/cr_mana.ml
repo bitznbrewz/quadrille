@@ -571,7 +571,6 @@ let solve_network
   let g = Mcmf.create () in
   let src_n = Mcmf.add_node g in
   let sink_n = Mcmf.add_node g in
-  let big_cap = 10_000 in
   let stages, num_layers =
     match filter_mode with
     | Unlayered | Signet_first_check ->
@@ -582,9 +581,11 @@ let solve_network
   let bus = Array.init num_layers ~f:(fun _ -> Array.init 6 ~f:(fun _ -> Mcmf.add_node g)) in
   let final_bus = bus.(num_layers - 1) in
   let spend, payment = track_payment g final_bus in
+  (* Carrying mana between activation stages consumes no resource.
+     Source capacities and the requested flow already bound these edges. *)
   for l = 0 to num_layers - 2 do
     for s = 0 to 5 do
-      ignore (Mcmf.add_edge g ~from:bus.(l).(s) ~to_:bus.(l + 1).(s) ~cap:big_cap ~cost:0 : Mcmf.edge)
+      ignore (Mcmf.add_edge g ~from:bus.(l).(s) ~to_:bus.(l + 1).(s) ~cap:Int.max_value ~cost:0 : Mcmf.edge)
     done
   done;
   let total_demand = ref 0 in
