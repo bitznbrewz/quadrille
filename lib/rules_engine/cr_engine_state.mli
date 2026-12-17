@@ -53,19 +53,13 @@ type ability_source =
   ; mutable last_known : source_snapshot option
   }
 
-(* A subject is fixed by the triggering event (e.g. Ghyrson or ward). It
-   is not a chosen target, even when the effect uses the same operation. *)
-type trigger_subject =
-  | Event_permanent of ability_source
-  | Event_player of Seat.t
-  | Event_stack_item of Ids.Stack_item_id.t
-
-type pending_trigger =
+(* The subject can be the spell copied by Storm, including its cast choices. *)
+type 'subject trigger =
   { source : ability_source
   ; triggered_by_trigger : bool
   ; controller : Seat.t
   ; label : string
-  ; subject : trigger_subject option
+  ; subject : 'subject option
   ; target_spec : Target_spec.t
   ; intervening_if : Dsl.Trigger_condition.t
   ; eff : Dsl.Effect.t
@@ -74,18 +68,17 @@ type pending_trigger =
   ; optional_payment : Dsl.Trigger_payment.t option
   }
 
-(* Keep unplaced triggers separate from triggers created by announcing
-   targets. The latter wait for the next CR 603.3b round. *)
-type trigger_batch =
-  | Order_triggers of pending_trigger list
-  | Place_triggers of pending_trigger list
-
 (* Only Additional_targets contributes to ward, retargeting and CR 608.2b.
    An empty list after filtering retains the announced split of Forked Bolt. *)
 type stack_choice =
   | No_choice
   | Promised_gift of Seat.t
   | Additional_targets of { rule : Target_spec.t; targets : Action.Target.t list }
+
+type target_version =
+  { stamp : Timestamp.t
+  ; controller_at_choice : Seat.t
+  }
 
 type stack_kind =
   | Spell of
@@ -96,7 +89,7 @@ type stack_kind =
       ; prepared : Dsl.Effect.t option
       ; is_copy : bool
       }
-  | Triggered of pending_trigger
+  | Triggered of trigger_subject trigger
   | Activated of
       { source : ability_source
       ; label : string
@@ -104,12 +97,7 @@ type stack_kind =
       ; x_value : int
       }
 
-type target_version =
-  { stamp : Timestamp.t
-  ; controller_at_choice : Seat.t
-  }
-
-type stack_item =
+and stack_item =
   { stack_id : Ids.Stack_item_id.t
   ; origin_stack_id : Ids.Stack_item_id.t
   ; controller : Seat.t
@@ -122,6 +110,22 @@ type stack_item =
   ; target_versions : (Ids.Card_instance_id.t * target_version) list
   ; kind : stack_kind
   }
+
+(* A subject is fixed by the triggering event (e.g. Ghyrson or ward). It
+   is not a chosen target, even when the effect uses the same operation. *)
+and trigger_subject =
+  | Event_permanent of ability_source
+  | Event_player of Seat.t
+  | Event_stack_item of Ids.Stack_item_id.t
+  | Storm_spell of stack_item
+
+type pending_trigger = trigger_subject trigger
+
+(* Keep unplaced triggers separate from triggers created by announcing
+   targets. The latter wait for the next CR 603.3b round. *)
+type trigger_batch =
+  | Order_triggers of pending_trigger list
+  | Place_triggers of pending_trigger list
 
 type payment_option =
   | Choose_recipient of Seat.t

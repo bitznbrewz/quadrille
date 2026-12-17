@@ -4701,6 +4701,21 @@ let%expect_test "Review Cycle 1 regressions: H1 (CR 800.4j active-seat eliminati
     |}]
 ;;
 
+let resolve_grapeshot_storm eng =
+  [%test_eq: string list]
+    [ "Grapeshot (Storm)"; "Grapeshot" ] (Cr_engine.Inspect.stack_labels eng);
+  match pass_until_phase_or_prompt eng ~stop_on:(fun _ -> function
+      | Choose_options _ -> true
+      | _ -> false) with
+  | Needs_decision { seat = Seat_0; prompt = Choose_options { header; options; _ }; _ } ->
+    assert (String.is_substring header ~substring:"Grapeshot (Storm copy)");
+    let index = List.findi_exn options ~f:(fun _ s -> String.equal s (Seat.to_string Seat_1)) |> fst in
+    Cr_engine.apply_action eng Seat_0 (Choose_option_indices [ index ]) |> Result.ok_or_failwith;
+    [%test_eq: string list]
+      [ "Grapeshot (Storm copy)"; "Grapeshot" ] (Cr_engine.Inspect.stack_labels eng)
+  | _ -> failwith "Expected the Storm copy's target choice"
+;;
+
 let%expect_test "Phase 2 review fixes: forced sacrifice, Toxic Deluge -X/-X, voluntary tax sac under RIP, pre-deal Storm copy, deferred Trigger_payment_prompt" =
   let pod = load_playgroup_pod () in
   let cast_card eng seat card_id ?target () =
@@ -4880,15 +4895,9 @@ let%expect_test "Phase 2 review fixes: forced sacrifice, Toxic Deluge -X/-X, vol
       | Spell_cast { card_name = "Grapeshot"; _ } -> Some (Ids.Event_seq.to_int ev.seq)
       | _ -> None)
   in
-  let storm_copy_sid = (List.hd_exn (Cr_engine.Inspect.stack_entries eng_storm)).stack_id in
-  (* Strike a deal strictly AFTER Grapeshot was cast (while both copy & original are on the stack) *)
+  (* The deal begins after the cast, before its Storm ability resolves. *)
   let deal_agreed_seq = grapeshot_cast_seq + 1 in
-  (match Cr_engine.advance eng_storm with
-   | Needs_decision { seat = Seat_0; prompt = Choose_options { options; _ }; _ } ->
-     let index = List.findi_exn options ~f:(fun _ s -> String.equal s (Seat.to_string Seat_1)) |> fst in
-     Cr_engine.apply_action eng_storm Seat_0 (Choose_option_indices [ index ])
-     |> Result.ok_or_failwith
-   | _ -> failwith "Expected the Storm copy's target choice");
+  resolve_grapeshot_storm eng_storm;
   Cr_engine.Inspect.resolve_all_stack eng_storm;
   let _, storm_deeds = Event.extract_public_deeds_since ~after_seq:0 (Cr_engine.events eng_storm) in
   let storm_dmg_deeds =
@@ -4923,8 +4932,8 @@ let%expect_test "Phase 2 review fixes: forced sacrifice, Toxic Deluge -X/-X, vol
   cast_card eng_storm_ctr Seat_0 cantrip2.id ();
   Cr_engine.Inspect.resolve_all_stack eng_storm_ctr;
   cast_card eng_storm_ctr Seat_0 grapeshot2.id ~target:(Action.Target.Player Seat_1) ();
+  resolve_grapeshot_storm eng_storm_ctr;
   let copy_sid2 = (List.hd_exn (Cr_engine.Inspect.stack_entries eng_storm_ctr)).stack_id in
-  assert (not (Ids.Stack_item_id.equal copy_sid2 storm_copy_sid) || true);
   let _ =
     pass_until_phase_or_prompt eng_storm_ctr ~stop_on:(fun seat prompt ->
       Seat.equal seat Seat_1
@@ -5049,6 +5058,7 @@ let%expect_test "Phase 2 Review Cycle 2 regression (M1): bouncing Grapeshot Stor
      : Engine_intf.Step_result.t);
   Cr_engine.invariant eng;
   cast_card eng Seat_0 grapeshot.id ~target:(Action.Target.Player Seat_1) ();
+  resolve_grapeshot_storm eng;
   let stack_after_grapeshot = Cr_engine.Inspect.stack_entries eng in
   let copy_entry = List.hd_exn stack_after_grapeshot in
   let copy_sid = copy_entry.stack_id in
@@ -6154,9 +6164,12 @@ module Card_mechanic_test = struct
     let shot = card t "Grapeshot" in
     let before = List.length (I.hand t Seat_0) in
     activate t ~target:(Player Seat_1) shot "Grapeshot";
+    (* Cast and copy trigger magecraft in different priority rounds. *)
+    choose t [ "Archmage Emeritus"; "Grapeshot (Storm)" ];
+    I.resolve_all_stack t;
     choose t [ Seat.to_string Seat_2 ];
     choose t [ Seat.to_string Seat_3 ];
-    order_triggers t Seat_0 3;
+    order_triggers t Seat_0 2;
     I.resolve_all_stack t;
     assert (List.length (I.hand t Seat_0) = before + 2);
     List.iter [ Seat.Seat_1; Seat_2; Seat_3 ] ~f:(fun seat -> assert (I.life t seat = 39))

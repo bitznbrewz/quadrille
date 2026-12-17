@@ -480,33 +480,14 @@ let finish_cast_spell
     after_choice t (fun () ->
       let item = List.find_exn t.stack ~f:(fun s -> Ids.Stack_item_id.equal s.stack_id stack_id) in
       let target = item.target in
-      (* Storm copies! *)
-      if List.mem def.extra_keywords Storm ~equal:Cr_keyword.equal
-         && t.total_spells_cast_this_turn > 0
-      then
-        Fn.apply_n_times
-          ~n:t.total_spells_cast_this_turn
-          (fun () ->
-            let copy_id = t.next_stack_id in
-            t.next_stack_id <- Ids.Stack_item_id.succ copy_id;
-            t.stack
-            <- { item with
-                 stack_id = copy_id
-               ; card_name = obj.oracle.name ^ " (Storm copy)"
-               ; kind = (match item.kind with
-                   | Spell sp -> Spell { sp with is_copy = true }
-                   | _ -> assert false)
-               }
-               :: t.stack;
-            let candidates =
-              enumerate_targets_for_spec t ~caster:seat ~is_instant item.target_rule
-              |> List.filter_opt
-            in
-            if List.length candidates > 1 then
-              t.pending_target_choices <- t.pending_target_choices
-                @ [ copy_id, seat, obj.oracle.name ^ " (Storm copy)", candidates ];
-            fire_triggers_for_event t ~event:On_magecraft ~controller_filter:(Seat.equal seat) ())
-          ();
+      (* CR 702.40a. Count earlier casts now, even if the resulting ability
+         will have no copies to make. It stacks with other cast triggers. *)
+      List.iter def.extra_keywords ~f:(function
+        | Storm ->
+          queue_trigger t ~source_id:obj.id ~source_name:item.card_name ~controller:seat
+            ~label:(item.card_name ^ " (Storm)") ~storm_spell:item
+            ~trigger_amount:t.total_spells_cast_this_turn Nop
+        | _ -> ());
       t.consecutive_passes <- 0;
       let event_target =
         match target with
@@ -593,6 +574,7 @@ let check_targets t (item : stack_item) =
 let trigger_argument t item subject =
   match subject with
   | None -> item.target
+  | Some (Storm_spell _) -> None
   | Some (Event_player seat) -> Some (Action.Target.Player seat)
   | Some (Event_stack_item id) -> Some (Stack_item id)
   | Some (Event_permanent subject) ->
@@ -600,6 +582,62 @@ let trigger_argument t item subject =
     Option.some_if
       (same_source_object t subject && Zone.equal obj.zone Battlefield && not obj.phased_out)
       (Action.Target.Permanent obj.id)
+;;
+
+(* CR 707.10, 707.10c. A copy is placed only after its new target is
+   chosen. Keeping an illegal target preserves the original object version.
+   No cast event or cast count is generated for a copy. *)
+let resolve_storm t (original : stack_item) count =
+  let controller = original.controller in
+  let label = original.card_name ^ " (Storm copy)" in
+  let kind =
+    match original.kind with
+    | Spell sp -> Spell { sp with is_copy = true }
+    | Triggered _ | Activated _ -> assert false
+  in
+  let describe = function
+    | Action.Target.Player s -> Seat.to_string s
+    | Permanent id ->
+      sprintf "%s (#%d)" (Cr_object.current_face (obj_exn t id)).name (Ids.Card_instance_id.to_int id)
+    | Stack_item id -> sprintf "Stack #%d" (Ids.Stack_item_id.to_int id)
+  in
+  let rec create remaining =
+    if remaining > 0 then (
+      let put item =
+        let stack_id = t.next_stack_id in
+        t.next_stack_id <- Ids.Stack_item_id.succ stack_id;
+        let copy = { item with stack_id; card_name = label; kind } in
+        t.stack <- copy :: t.stack;
+        List.iter (Option.to_list copy.target @ additional_targets copy.choice) ~f:(fun target ->
+          if same_target_object t copy target then
+            check_ward_trigger t ~caster:controller ~target:(Some target) ~stack_id);
+        fire_triggers_for_event t ~event:On_magecraft ~controller_filter:(Seat.equal controller) ();
+        create (remaining - 1)
+      in
+      match original.target with
+      | None -> put original
+      | Some previous ->
+        let candidates = primary_candidates t { original with stack_id = t.next_stack_id } in
+        let choices =
+          List.map candidates ~f:(fun target ->
+            let keep = Action.Target.equal target previous && same_target_object t original target in
+            describe target, Option.some_if (not keep) target)
+        in
+        let choices =
+          if List.exists choices ~f:(fun (_, target) -> Option.is_none target)
+          then choices
+          else ("Keep the original target", None) :: choices
+        in
+        if List.length choices = 1 then put original
+        else
+          choose_one t controller ("Choose target for " ^ label) (List.map choices ~f:fst)
+            (fun i ->
+              match snd (List.nth_exn choices i) with
+              | None -> put original
+              | Some _ as target -> put (retarget t original target)))
+  in
+  create count;
+  sprintf "Storm — %d %s" count (if count = 1 then "copy" else "copies")
 ;;
 
 let resolve_top_of_stack t =
@@ -675,6 +713,8 @@ let resolve_top_of_stack t =
                 if Zone.equal obj.zone Stack then
                   ignore (move_object_to_zone t obj ~to_zone:Graveyard () : Zone.t));
               msg)
+          | Triggered { subject = Some (Storm_spell original); trigger_amount; _ } ->
+            resolve_storm t original trigger_amount
           | Triggered { eff = Torrential_gearhulk_etb; _ } ->
             (match item.target with
              | Some (Permanent id) when List.mem (player t item.controller).graveyard id

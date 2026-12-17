@@ -188,7 +188,16 @@ let%test_unit "CR 202.3e, 707.10. A copied spell retains both X symbols and the 
     settle t;
     cast t Seat_0 probe;
     A.choose t [ "X = 2" ];
-    [%test_eq: int] 2 (List.length (I.stack_entries t));
+    [%test_eq: string list]
+      [ "Double X probe (Storm)"; "Double X probe" ]
+      (I.stack_labels t);
+    ignore
+      (until t (fun () ->
+         List.equal
+           String.equal
+           (I.stack_labels t)
+           [ "Double X probe (Storm copy)"; "Double X probe" ])
+       : Seat.t * Action.Prompt_kind.t);
     match counter_mode t drown with
     | None -> [%test_eq: int] 4 count
     | Some i ->

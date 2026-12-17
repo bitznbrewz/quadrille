@@ -1,0 +1,183 @@
+open! Core
+open Quadrille_protocol
+open Quadrille_rules
+open Cr_types
+open Audit_scenario
+
+(* Grapeshot ebd2d760-5ad8-4027-b124-171822f3edfe. *)
+let shot = "Grapeshot"
+let storm = "Grapeshot (Storm)"
+let copy = "Grapeshot (Storm copy)"
+let hand t seat name = I.put_in_hand t ~owner:seat (from_catalog name)
+let labels t expected = [%test_eq: string list] expected (I.stack_labels t)
+
+let prepare ?(prior = 1) () =
+  let t = engine () in
+  let bolt = hand t Seat_0 shot in
+  let spells = List.init prior ~f:(fun _ -> hand t Seat_0 "Lightning Bolt") in
+  I.add_mana t Seat_0 (Color R) (2 + prior);
+  List.iter spells ~f:(fun spell ->
+    cast t Seat_0 ~target:(Player Seat_3) spell;
+    settle t);
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  t, bolt
+;;
+
+let pick t name =
+  match until t (fun () -> false) with
+  | Seat_0, Choose_options { header; min_choices = 1; max_choices = 1; options } ->
+    assert (String.is_substring header ~substring:copy);
+    let i = Trigger_order_test.index options name in
+    act t Seat_0 (Choose_option_indices [ i ])
+  | _, prompt -> raise_s [%message "Expected copy target" (prompt : Action.Prompt_kind.t)]
+;;
+
+let%test_unit "CR 702.40a. Storm triggers even with no previous spells, no copies" =
+  let t, spell = prepare ~prior:0 () in
+  cast t Seat_0 ~target:(Player Seat_1) spell;
+  labels t [ storm; shot ];
+  settle t;
+  [%test_eq: int] 39 (I.life t Seat_1)
+;;
+
+let%test_unit "CR 702.40a, 704.5d. Spent Treasure disappears before priority over Storm" =
+  let t = engine () in
+  let spell = hand t Seat_0 shot in
+  let bolt = hand t Seat_0 "Lightning Bolt" in
+  let vault = I.put_on_battlefield t ~owner:Seat_0 (from_catalog "Treasure Vault") in
+  I.add_mana t Seat_0 Colorless 2;
+  Cr_rules_test.Activation_test.activate t vault "Create X Treasure";
+  Cr_rules_test.Activation_test.choose t [ "X = 1" ];
+  settle t;
+  let treasure = List.find_exn (I.battlefield t) ~f:(fun o -> o.is_token) in
+  I.add_mana t Seat_0 (Color R) 2;
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  cast t Seat_0 ~target:(Player Seat_3) bolt;
+  settle t;
+  cast t Seat_0 ~target:(Player Seat_1) spell;
+  ignore (priority t Seat_0 : Action.Legal_choice.t list);
+  [%test_eq: Zone.t] Outside_game treasure.zone;
+  labels t [ storm; shot ];
+  pick t "Seat_2";
+  labels t [ copy; shot ];
+  settle t;
+  [%test_eq: int] 39 (I.life t Seat_1);
+  [%test_eq: int] 39 (I.life t Seat_2)
+;;
+
+let%test_unit "CR 113.7a. Countering the original does not counter Storm or add another \
+               copy"
+  =
+  let t, spell = prepare () in
+  let counter = hand t Seat_1 "Counterspell" in
+  I.add_mana t Seat_1 (Color U) 2;
+  cast t Seat_0 ~target:(Player Seat_1) spell;
+  let trigger, original =
+    match I.stack_entries t with
+    | [ a; b ] -> a.stack_id, b.stack_id
+    | _ -> failwith "Missing storm ability"
+  in
+  ignore (priority t Seat_0 : Action.Legal_choice.t list);
+  pass t Seat_0;
+  assert (
+    Option.is_none (cast_index ~target:(Stack_item trigger) (priority t Seat_1) counter));
+  cast t Seat_1 ~target:(Stack_item original) counter;
+  pick t "Seat_2";
+  labels t [ copy ];
+  [%test_eq: Zone.t] Graveyard spell.zone;
+  settle t;
+  [%test_eq: int] 40 (I.life t Seat_1);
+  [%test_eq: int] 39 (I.life t Seat_2);
+  [%test_eq: Zone.t] Graveyard spell.zone
+;;
+
+let%test_unit "CR 707.10c. Leave a departed target unchanged or choose a legal new one" =
+  List.iter [ false; true ] ~f:(fun keep ->
+    let t, spell = prepare () in
+    let victim = I.put_on_battlefield t ~owner:Seat_1 (from_catalog "Grizzly Bears") in
+    let bounce = hand t Seat_1 "Boomerang" in
+    I.add_mana t Seat_1 (Color U) 2;
+    cast t Seat_0 ~target:(Permanent victim.id) spell;
+    ignore (priority t Seat_0 : Action.Legal_choice.t list);
+    pass t Seat_0;
+    cast t Seat_1 ~target:(Permanent victim.id) bounce;
+    pick t (if keep then "Keep" else "Seat_2");
+    [%test_eq: Zone.t] Hand victim.zone;
+    labels t [ copy; shot ];
+    settle t;
+    [%test_eq: int] (if keep then 40 else 39) (I.life t Seat_2))
+;;
+
+let%test_unit "CR 707.10. Copy choices are independent, copies are not cast" =
+  let t, spell = prepare ~prior:2 () in
+  cast t Seat_0 ~target:(Player Seat_1) spell;
+  labels t [ storm; shot ];
+  pick t "Seat_2";
+  pick t "Seat_3";
+  labels t [ copy; copy; shot ];
+  settle t;
+  [%test_eq: int] 39 (I.life t Seat_1);
+  [%test_eq: int] 39 (I.life t Seat_2);
+  [%test_eq: int] 33 (I.life t Seat_3);
+  [%test_eq: int]
+    3
+    (List.count (Cr_engine.events t) ~f:(fun e ->
+       match e.payload with
+       | Spell_cast _ -> true
+       | _ -> false))
+;;
+
+let%test_unit "CR 603.3b. Cast magecraft and Storm can be ordered before copy magecraft" =
+  let t, spell = prepare () in
+  ignore
+    (I.put_on_battlefield t ~owner:Seat_0 (from_catalog "Storm-Kiln Artist")
+     : Cr_object.t);
+  cast t Seat_0 ~target:(Player Seat_1) spell;
+  let _, options = Trigger_order_test.order_prompt Seat_0 (decision t) in
+  Trigger_order_test.submit t Seat_0 options ~bottom:"Artist";
+  labels t [ storm; "Storm-Kiln Artist Treasure"; shot ];
+  pick t "Seat_1";
+  labels t [ "Storm-Kiln Artist Treasure"; copy; "Storm-Kiln Artist Treasure"; shot ];
+  settle t;
+  [%test_eq: int] 2 (List.count (I.battlefield t) ~f:(fun o -> o.is_token));
+  [%test_eq: int] 38 (I.life t Seat_1)
+;;
+
+let%test_unit "CR 702.21a. A copy targeting Ghyrson gets its own ward trigger" =
+  let t, spell = prepare () in
+  let ghyrson = I.put_on_battlefield t ~owner:Seat_1 (card "Ghyrson Starn, Kelermorph") in
+  cast t Seat_0 ~target:(Player Seat_2) spell;
+  pick t "Ghyrson";
+  labels t [ "Ghyrson Starn, Kelermorph Ward {2}"; copy; shot ];
+  settle t;
+  [%test_eq: int] 0 ghyrson.damage_marked;
+  [%test_eq: int] 39 (I.life t Seat_2)
+;;
+
+let%test_unit "CR 707.10c. Keep a redirected target after it leaves play" =
+  let t, spell = prepare () in
+  let victim = I.put_on_battlefield t ~owner:Seat_1 (from_catalog "Grizzly Bears") in
+  let trick = hand t Seat_0 "Untimely Malfunction" in
+  let bounce = hand t Seat_0 "Boomerang" in
+  let counter = hand t Seat_0 "Counterspell" in
+  I.add_mana t Seat_0 (Color R) 2;
+  I.add_mana t Seat_0 (Color U) 6;
+  cast t Seat_0 ~target:(Player Seat_1) spell;
+  let sid = (List.last_exn (I.stack_entries t)).stack_id in
+  cast t Seat_0 trick;
+  Cr_rules_test.Activation_test.choose t [ "Redirect" ];
+  (match until t (fun () -> false) with
+   | Seat_0, Choose_options { options; _ } ->
+     act
+       t
+       Seat_0
+       (Choose_option_indices [ Trigger_order_test.index options "Grizzly Bears" ])
+   | _ -> failwith "Missing redirect choice");
+  cast t Seat_0 ~target:(Permanent victim.id) bounce;
+  ignore (until t (fun () -> Zone.equal victim.zone Hand) : Seat.t * Action.Prompt_kind.t);
+  cast t Seat_0 ~target:(Stack_item sid) counter;
+  pick t "Keep";
+  labels t [ copy ];
+  settle t;
+  [%test_eq: int] 40 (I.life t Seat_1)
+;;

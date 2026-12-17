@@ -14,6 +14,7 @@ val queue_trigger
   -> controller:Seat.t
   -> label:string
   -> ?subject:Action.Target.t option
+  -> ?storm_spell:stack_item
   -> ?target_spec:Target_spec.t
   -> ?intervening_if:Cr_card_dsl.Trigger_condition.t
   -> ?trigger_amount:int

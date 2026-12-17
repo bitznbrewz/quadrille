@@ -16,6 +16,7 @@ let queue_trigger
   ~controller
   ~label
   ?(subject = None)
+  ?storm_spell
   ?(target_spec = Target_spec.No_target)
   ?(intervening_if = Dsl.Trigger_condition.Always)
   ?(trigger_amount = 0)
@@ -29,8 +30,9 @@ let queue_trigger
      or other parts of the same effect can move them. *)
   let permanent id = Event_permanent (track_source (obj_exn t id)) in
   let subject =
-    match (eff : Dsl.Effect.t) with
-    | Sacrifice_former_wearer id | Soulbond_pair (Some id) -> Some (permanent id)
+    match storm_spell, (eff : Dsl.Effect.t) with
+    | Some item, _ -> Some (Storm_spell item)
+    | None, (Sacrifice_former_wearer id | Soulbond_pair (Some id)) -> Some (permanent id)
     | _ ->
       Option.map subject ~f:(function
         | Action.Target.Permanent id -> permanent id
@@ -2592,7 +2594,7 @@ let start_trigger_batches t =
 let trigger_description (tr : pending_trigger) =
   let subject = match tr.subject with
     | Some (Event_permanent obj) -> sprintf "permanent #%d" (Ids.Card_instance_id.to_int obj.source_id)
-    | Some (Event_stack_item id) -> sprintf "stack #%d" (Ids.Stack_item_id.to_int id)
+    | Some (Storm_spell { stack_id = id; _ } | Event_stack_item id) -> sprintf "stack #%d" (Ids.Stack_item_id.to_int id)
     | Some (Event_player seat) -> Seat.to_string seat
     | None -> "" in
   let details = List.filter ~f:(Fn.non String.is_empty)

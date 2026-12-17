@@ -1157,11 +1157,19 @@ let rec resolve_effect
              | Stack_item id -> "Stack #" ^ Ids.Stack_item_id.to_string id
            in
            choose_one t controller "Choose a new target" (List.map candidates ~f:label) (fun i ->
-             check_ward_trigger t ~caster:item.controller ~target:(List.nth candidates i) ~stack_id:sid;
+             let changed = retarget t item (List.nth candidates i) in
+             check_ward_trigger t ~caster:item.controller ~target:changed.target ~stack_id:sid;
              t.stack <- List.map t.stack ~f:(fun current ->
                if Ids.Stack_item_id.equal current.stack_id sid
-               then retarget t current (List.nth candidates i)
-               else current)))
+               then changed
+               else
+                 (* CR 608.2h, 707.10. A pending Storm ability needs the last
+                    target even if the spell is countered after redirection. *)
+                 match current.kind with
+                 | Triggered ({ subject = Some (Storm_spell spell); _ } as tr)
+                   when Ids.Stack_item_id.equal spell.stack_id sid ->
+                   { current with kind = Triggered { tr with subject = Some (Storm_spell changed) } }
+                 | _ -> current)))
      | _ -> ());
     source_name
   | Donate_target_to_opponent ->

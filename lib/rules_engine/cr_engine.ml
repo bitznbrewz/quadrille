@@ -111,13 +111,11 @@ let prompt_for_target t (stack_id, seat, label, offered) : Engine_intf.Step_resu
       match item.kind with
       | Triggered { eff = Astarion_end_step; _ } -> `Feed_or_friends
       | Triggered tr when optional_target tr -> `Up_to_one
-      | Spell _ -> `Copy
-      | Triggered _ | Activated _ -> `Required
+      | Spell _ | Triggered _ | Activated _ -> `Required
     in
     if List.is_empty candidates || not (player t seat).alive
     then (
-      (* CR 603.3d. Optional triggers can resolve with zero targets.
-         A spell copy with no alternatives keeps its original target. *)
+      (* CR 603.3d. Optional triggers can resolve with zero targets. *)
       if Poly.equal mode `Required then t.stack <- List.filter t.stack ~f:(Fn.non matches);
       None)
     else (
@@ -133,7 +131,7 @@ let prompt_for_target t (stack_id, seat, label, offered) : Engine_intf.Step_resu
           ( "Astarion — choose Feed or Friends"
           , 1
           , List.map candidates ~f:(fun c -> "Feed — " ^ describe c) @ [ "Friends" ] )
-        | `Up_to_one | `Required | `Copy ->
+        | `Up_to_one | `Required ->
           ( sprintf "Choose target for %s" label
           , (match mode with `Up_to_one -> 0 | _ -> 1)
           , List.map candidates ~f:describe )
