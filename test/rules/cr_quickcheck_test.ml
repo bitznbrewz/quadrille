@@ -337,17 +337,16 @@ let synthesize_legal_attackers
             && Cr_engine.Inspect.attack_tax_against engine ~defender:d ~num_attackers:1
                = 0)
         in
-        let goaded_by = Option.bind obj ~f:(fun o -> o.goaded_by) in
-        match goaded_by with
-        | Some goader ->
+        match obj with
+        | Some o when not (Set.is_empty o.goaded_by) ->
           let non_goaders =
-            List.filter free_defs ~f:(fun d -> not (Seat.equal d goader))
+            List.filter free_defs ~f:(fun d -> not (Set.mem o.goaded_by d))
           in
           let pool = if List.is_empty non_goaders then free_defs else non_goaders in
           pick_mod pool (target_pick + idx)
           |> Option.map ~f:(fun defender ->
             { Action.Attack_assignment.attacker = aid; defender })
-        | None ->
+        | _ ->
           let bit = (subset_mask lsr (idx mod 30)) land 1 in
           if bit = 1
           then

@@ -506,7 +506,7 @@ let alloc_object
     ; used_abilities = []
     ; dealt_damage_this_turn = false
     ; suspected = false
-    ; goaded_by = None
+    ; goaded_by = Seat.Set.empty
     ; stack_exit = Normal
     ; cant_be_blocked_this_turn = false
     ; cant_block_this_turn = false
@@ -974,7 +974,7 @@ module Inspect = struct
       ; used_abilities = []
       ; dealt_damage_this_turn = false
       ; suspected = false
-      ; goaded_by = None
+      ; goaded_by = Seat.Set.empty
       ; stack_exit = Normal
       ; cant_be_blocked_this_turn = false
       ; cant_block_this_turn = false

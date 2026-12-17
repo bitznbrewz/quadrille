@@ -354,7 +354,7 @@ let empty_all_pools_between_steps t =
 let expire_for_turn t seat =
   List.iter t.battlefield ~f:(fun id ->
     let o = obj_exn t id in
-    if Option.equal Seat.equal o.goaded_by (Some seat) then o.goaded_by <- None);
+    o.goaded_by <- Set.remove o.goaded_by seat);
   expire_effects t ~f:(fun eff ->
     Duration.equal eff.duration Until_controllers_next_turn
     && Seat.equal eff.source_controller seat)

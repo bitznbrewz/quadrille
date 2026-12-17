@@ -1124,12 +1124,14 @@ let is_hand_obj_revealed_to ~(viewer : Viewer.t) (obj : Cr_types.Cr_object.t) =
      | Viewer.Seat v -> List.exists seats ~f:(fun s -> P_seat.to_int s = v))
 ;;
 
-let note_of_cr_object (obj : Cr_types.Cr_object.t) =
+let note_of_cr_object t (obj : Cr_types.Cr_object.t) =
   let parts = ref [] in
   if obj.damage_marked > 0 then parts := sprintf "dmg %d" obj.damage_marked :: !parts;
   if obj.phased_out then parts := "phased" :: !parts;
   if obj.suspected then parts := "suspected" :: !parts;
-  if Option.is_some obj.goaded_by then parts := "goaded" :: !parts;
+  if not (Set.is_empty obj.goaded_by) then (
+    let names = List.map (Set.to_list obj.goaded_by) ~f:(seat_name_fn t) in
+    parts := ("goaded by " ^ String.concat names ~sep:", ") :: !parts);
   String.concat ~sep:" · " (List.rev !parts)
 ;;
 
@@ -1262,7 +1264,7 @@ let visible_object_of_cr
   ; flipped = false
   ; counters = counters_of_cr_object obj
   ; attached_to = Option.map obj.attached_to ~f:P_ids.Card_instance_id.to_int
-  ; note = note_of_cr_object obj
+  ; note = note_of_cr_object t obj
   ; position
   ; z_index
   ; hand_index

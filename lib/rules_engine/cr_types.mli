@@ -330,7 +330,7 @@ module Cr_object : sig
     ; mutable used_abilities : string list
     ; mutable dealt_damage_this_turn : bool
     ; mutable suspected : bool
-    ; mutable goaded_by : Seat.t option
+    ; mutable goaded_by : Seat.Set.t
     ; mutable stack_exit : stack_exit
     ; mutable cant_be_blocked_this_turn : bool
     ; mutable cant_block_this_turn : bool

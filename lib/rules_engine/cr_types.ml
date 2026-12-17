@@ -579,7 +579,7 @@ module Cr_object = struct
     ; mutable used_abilities : string list
     ; mutable dealt_damage_this_turn : bool
     ; mutable suspected : bool
-    ; mutable goaded_by : Seat.t option
+    ; mutable goaded_by : Seat.Set.t
     ; mutable stack_exit : stack_exit
     ; mutable cant_be_blocked_this_turn : bool
     ; mutable cant_block_this_turn : bool
@@ -639,7 +639,7 @@ module Cr_object = struct
     t.used_abilities <- [];
     t.dealt_damage_this_turn <- false;
     t.suspected <- false;
-    t.goaded_by <- None;
+    t.goaded_by <- Seat.Set.empty;
     t.cant_be_blocked_this_turn <- false;
     t.cant_block_this_turn <- false;
     (match new_zone with

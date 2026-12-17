@@ -1915,7 +1915,9 @@ let rec resolve_effect
           o.suspected <- true;
           List.iter t.battlefield ~f:(fun id ->
             let suspected = obj_exn t id in
-            if suspected.suspected && not suspected.phased_out then suspected.goaded_by <- Some controller);
+            if suspected.suspected && not suspected.phased_out
+               && Option.exists (Map.find eval id) ~f:Evaluated_characteristics.is_creature
+            then suspected.goaded_by <- Set.add suspected.goaded_by controller);
           sprintf "Suspected and goaded %s" o.oracle.name
         | None -> "Target gone")
      | _ -> "No target")

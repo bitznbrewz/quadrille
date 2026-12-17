@@ -2926,7 +2926,7 @@ let%expect_test "Item 18: Goad via real Nelly Borca attack, Extort (Blind Obedie
       (Cr_engine.apply_action eng Seat_0 (Declare_attackers [ { attacker = liesa.id; defender = Seat_2 } ]))
   in
   printf
-    "Goad via Nelly Borca (CR 701.38b): empty_rejected=%b goader_rejected=%b other_accepted=%b\n"
+    "Goad via Nelly Borca (CR 701.15b): empty_rejected=%b goader_rejected=%b other_accepted=%b\n"
     empty_rejected
     goader_rejected
     other_accepted;
@@ -3055,7 +3055,7 @@ let%expect_test "Item 18: Goad via real Nelly Borca attack, Extort (Blind Obedie
     (Zone.to_string zone_at_0);
   [%expect
     {|
-    Goad via Nelly Borca (CR 701.38b): empty_rejected=true goader_rejected=true other_accepted=true
+    Goad via Nelly Borca (CR 701.15b): empty_rejected=true goader_rejected=true other_accepted=true
     Extort (Blind Obedience): prompted=true | lives=43/39/39/39
     Tezzeret loyalty SBA (real cast/abilities): etb=5 self_art_dmg=0 at_3=battlefield at_0=graveyard
     |}]
@@ -3433,7 +3433,7 @@ let%expect_test "Review 2 Items 4 & 6: Dead player's Grasp-exiled permanent neve
      Cr_engine.apply_action eng3 Seat_1 (Choose_option_indices [ index ]) |> Result.ok_or_failwith
    | _ -> assert false);
   Cr_engine.Inspect.resolve_all_stack eng3;
-  assert (Option.equal Seat.equal liesa.goaded_by (Some Seat_1));
+  assert (Set.equal liesa.goaded_by (Seat.Set.singleton Seat_1));
   Cr_engine.Inspect.set_life eng3 Seat_1 0;
   Cr_engine.Inspect.run_sbas_and_flush_triggers eng3;
   Cr_engine.Inspect.set_phase eng3 ~active:Seat_0 Declare_attackers;

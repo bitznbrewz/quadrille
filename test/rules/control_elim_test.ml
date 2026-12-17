@@ -936,7 +936,7 @@ let%test_unit "701.15a, 800.4m — Nelly's goad lasts until the absent player's 
   action t (Declare_attackers [ { attacker = nelly.id; defender = Seat_2 } ]);
   choose t [ "Loan" ];
   I.resolve_all_stack t;
-  [%test_eq: Seat.t option] loan.goaded_by (Some Seat_0);
+  [%test_eq: Seat.Set.t] loan.goaded_by (Seat.Set.singleton Seat_0);
   eliminate t Seat_0;
   advance_to t Upkeep;
   advance_to t Declare_attackers;
@@ -944,7 +944,7 @@ let%test_unit "701.15a, 800.4m — Nelly's goad lasts until the absent player's 
   assert (Result.is_error (Cr_engine.apply_action t Seat_1 (Declare_attackers [])));
   I.set_phase t ~active:Seat_3 End_step;
   advance_to t Upkeep;
-  [%test_eq: Seat.t option] loan.goaded_by None;
+  [%test_eq: Seat.Set.t] loan.goaded_by Seat.Set.empty;
   assert loan.suspected
 ;;
 

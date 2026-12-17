@@ -380,38 +380,46 @@ let defending_planeswalkers t ~eval defender =
          Seat.equal ev.controller defender && ev.is_planeswalker))
 ;;
 
-(* CR 508.1d, 701.38. Never force a player to pay to attack. A planeswalker
-   can satisfy a plain attack requirement even behind a Ghostly Prison.
-   Goad additionally requires attacking a different player if possible. *)
-let required_defenders t ~eval ~legal_defenders (o : Cr_object.t) (ev : Evaluated_characteristics.t) =
+(* CR 508.1d, 701.15b–d. Each distinct goader adds a requirement to
+   attack a player other than that goader. A planeswalker satisfies
+   the requirement to attack, but none of the player requirements. *)
+let goad_score (o : Cr_object.t) defender =
+  Set.length o.goaded_by - Bool.to_int (Set.mem o.goaded_by defender)
+;;
+
+(* No player is obliged to pay a tax. Find the most requirements that
+   can be met for free. An attack with a voluntary payment can also
+   satisfy that many or more. *)
+let attack_requirements t ~eval ~legal_defenders id =
+  let o = obj_exn t id in
+  let ev = Map.find_exn eval id in
   let must_attack =
-    Option.is_some o.goaded_by || kharn ev
+    not (Set.is_empty o.goaded_by) || kharn ev
     || (not ev.abilities_removed
         && List.mem (lookup_def t (Cr_object.current_face o)).statics Must_attack
              ~equal:Dsl.Static_def.equal)
   in
-  if not must_attack then [] else
-    List.filter legal_defenders ~f:(fun d ->
-      not (List.mem ev.cant_attack_seats d ~equal:Seat.equal)
-      && (attack_tax_against t ~defender:d ~num_attackers:1 = 0
-          || (Option.is_none o.goaded_by
-              && not (List.is_empty (defending_planeswalkers t ~eval d))
-              && attack_tax_against_planeswalker t ~defender:d ~num_attackers:1 = 0)))
+  if not must_attack then [], 0 else
+    let free =
+      List.filter_map legal_defenders ~f:(fun d ->
+        if List.mem ev.cant_attack_seats d ~equal:Seat.equal then None
+        else if attack_tax_against t ~defender:d ~num_attackers:1 = 0
+        then Some (d, goad_score o d)
+        else if not (List.is_empty (defending_planeswalkers t ~eval d))
+                && attack_tax_against_planeswalker t ~defender:d ~num_attackers:1 = 0
+        then Some (d, 0)
+        else None)
+    in
+    let best = List.fold free ~init:0 ~f:(fun n (_, score) -> Int.max n score) in
+    List.filter_map free ~f:(fun (d, score) -> Option.some_if (score = best) d), best
 ;;
 
 let mandatory_attacks t ~eligible_attackers ~legal_defenders =
   let eval = evaluate_battlefield t in
   List.filter_map eligible_attackers ~f:(fun attacker ->
-    let open Option.Let_syntax in
-    let%bind o = find_obj t attacker in
-    let%bind ev = Map.find eval attacker in
-    let free = required_defenders t ~eval ~legal_defenders o ev in
-    let%map defender =
-      Option.first_some
-        (List.find free ~f:(fun d -> not (Option.equal Seat.equal o.goaded_by (Some d))))
-        (List.hd free)
-    in
-    ({ attacker; defender } : Action.Attack_assignment.t))
+    let free, _ = attack_requirements t ~eval ~legal_defenders attacker in
+    Option.map (List.hd free) ~f:(fun defender ->
+      ({ attacker; defender } : Action.Attack_assignment.t)))
 ;;
 
 (* CR 509.1b–c. The currently supported evasion restrictions give nested
@@ -522,7 +530,7 @@ let apply_opening_action t (op : Opening.t) seat (action : Action.t) =
    The supported taxes are additive, so an option is legal exactly when its
    extra cost still leaves a payable declaration. Keep provisional choices
    local until every destination has been chosen. *)
-let choose_attack_targets t seat ~eval attacks ~finish =
+let choose_attack_targets t seat ~eval ~requirements attacks ~finish =
   let destinations defender =
     let player_tax = attack_tax_against t ~defender ~num_attackers:1 in
     match defending_planeswalkers t ~eval defender with
@@ -546,7 +554,7 @@ let choose_attack_targets t seat ~eval attacks ~finish =
       ~f:(fun ({ attacker; defender } : Action.Attack_assignment.t) (total, questions) ->
         let player_tax, options = force (List.Assoc.find_exn prices defender ~equal:Seat.equal) in
         match options with
-        | Some (cheapest, choices) when Option.is_none (obj_exn t attacker).goaded_by ->
+        | Some (cheapest, choices) when snd (Map.find_exn requirements attacker) = 0 ->
           total + cheapest, (attacker, choices) :: questions
         | _ -> total + player_tax, questions)
   in
@@ -977,6 +985,11 @@ let apply_action_inner t seat (action : Action.t) =
                 Hash_set.add seen attacker;
                 None))
         in
+        let requirements =
+          Ids.Card_instance_id.Map.of_alist_exn
+            (List.map eligible_attackers ~f:(fun id ->
+               id, attack_requirements t ~eval ~legal_defenders id))
+        in
         let attack_error =
           match invalid with
           | Some _ -> invalid
@@ -984,24 +997,22 @@ let apply_action_inner t seat (action : Action.t) =
             List.find_map eligible_attackers ~f:(fun aid ->
               let o = obj_exn t aid in
               let ev = Map.find_exn eval aid in
-              let free = required_defenders t ~eval ~legal_defenders o ev in
+              let free, best = Map.find_exn requirements aid in
               if List.is_empty free then None else
                 match List.find attacks ~f:(fun a -> Ids.Card_instance_id.equal a.attacker aid) with
                 | None ->
-                  let prefix = if Option.is_some o.goaded_by then "Goaded creature " else "" in
+                  let prefix = if Set.is_empty o.goaded_by then "" else "Goaded creature " in
                   Some (sprintf "%s%s must attack if able" prefix ev.name)
                 | Some { defender; _ } ->
-                  Option.bind o.goaded_by ~f:(fun goader ->
-                    Option.some_if
-                      (Seat.equal defender goader && List.exists free ~f:(fun d -> not (Seat.equal d goader)))
-                      (sprintf "Goaded creature %s must attack a player other than %s if able"
-                         ev.name (Seat.to_string goader))))
+                  Option.some_if (goad_score o defender < best)
+                    (sprintf "Goaded creature %s can attack a different player for free (%s)"
+                       ev.name (String.concat ~sep:", " (List.map free ~f:Seat.to_string))))
         in
         (match attack_error with
          | Some err ->
            reject t seat err
          | None ->
-           choose_attack_targets t seat ~eval attacks ~finish:(fun attacks ->
+           choose_attack_targets t seat ~eval ~requirements attacks ~finish:(fun attacks ->
               t.combat.attackers_declared <- true;
               t.combat.attacks <- attacks;
               let count = List.length attacks in
