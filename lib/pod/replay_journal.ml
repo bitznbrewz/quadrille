@@ -99,6 +99,7 @@ type t =
   ; max_turns : int
   ; enable_talk : bool
   ; opening_mulligans : bool [@sexp.default false] [@yojson.default false]
+  ; round_mulligans : bool [@default false] [@sexp_drop_default.equal] [@yojson.default false]
   ; extra_defs : (string * Cr_card_dsl.Card_def.t) list
       [@sexp.default []] [@yojson.default []]
   ; decks : (Seat.t * Deck.t) list
@@ -186,6 +187,7 @@ module Recorder = struct
     ; max_turns = t.max_turns
     ; enable_talk = t.enable_talk
     ; opening_mulligans = t.opening_mulligans
+    ; round_mulligans = t.opening_mulligans
     ; extra_defs = Option.value extra_defs ~default:t.extra_defs
     ; decks = t.decks
     ; steps
@@ -270,6 +272,7 @@ let find_first_trace_divergence
 ;;
 
 let apply_recorded_step
+  ~round_mulligans
   (engine : Cr_engine.t)
   ~(in_talk_window : bool ref)
   ~idx
@@ -358,9 +361,25 @@ let apply_recorded_step
       in_talk_window := false;
       (match Cr_engine.advance engine with
        | Needs_decision { seat = exp_seat; _ } ->
-         if expected_ok
-            && not (Seat.equal seat exp_seat)
-            && Option.is_none (Cr_engine.Inspect.opening_prompt engine seat)
+         let opening = Cr_engine.Inspect.opening_prompt engine seat in
+         (* CR 103.5. A legacy paid redraw waits for Keep, not a card
+            index. Both can be [0] and emit no event. Even a prefix ending
+            at this redraw would silently resume at the wrong decision. *)
+         let legacy_redraw =
+           (not round_mulligans)
+           && expected_ok
+           && (match opening, action with
+               | Some (Keep_or_mull { next_mulligan_free = false; _ }),
+                 Choose_option_indices [ 1 ] -> true
+               | _ -> false)
+         in
+         if legacy_redraw
+         then
+           Error
+             (sprintf
+                "Step %d: legacy paid mulligan needs the original engine to replay its opening decisions"
+                idx)
+         else if expected_ok && not (Seat.equal seat exp_seat) && Option.is_none opening
          then
            Error
              (sprintf
@@ -510,7 +529,10 @@ let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) 
     let rec run_steps idx = function
       | [] -> Ok ()
       | step :: rest ->
-        (match apply_recorded_step engine ~in_talk_window ~idx step with
+        (match
+           apply_recorded_step
+             ~round_mulligans:journal.round_mulligans engine ~in_talk_window ~idx step
+         with
          | Error _ as err -> err
          | Ok () -> run_steps (idx + 1) rest)
     in

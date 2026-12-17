@@ -155,6 +155,7 @@ module Persisted_state = struct
     ; steps : Quadrille_pod.Replay_journal.Recorded_step.t list [@yojson.default []]
     ; chat_messages : Chat_message.t list [@yojson.default []]
     ; expected_outcome : P_event.Game_outcome.t option [@yojson.default None]
+    ; round_mulligans : bool [@default false] [@sexp_drop_default.equal] [@yojson.default false]
     ; snapshot_step_count : int option [@yojson.default None]
     ; snapshot_step_digest : string option [@yojson.default None]
     ; snapshot_engine_event_count : int option [@yojson.default None]
@@ -1986,6 +1987,7 @@ let export_persisted_state t : Persisted_state.t =
   ; steps
   ; chat_messages = List.rev t.chat_messages_rev
   ; expected_outcome
+  ; round_mulligans = true
   ; snapshot_step_count = Some (List.length steps)
   ; snapshot_step_digest = Some (Quadrille_pod.Replay_journal.compute_step_digest steps)
   ; snapshot_engine_event_count
@@ -1998,6 +2000,7 @@ let replay_recorded_steps_into_session
       ~(steps : Quadrille_pod.Replay_journal.Recorded_step.t list)
       ~(chat_messages : Persisted_state.Chat_message.t list)
       ~(expected_outcome : P_event.Game_outcome.t option)
+      ~round_mulligans
       ~(snapshot_step_count : int option)
       ~(snapshot_step_digest : string option)
       ~(snapshot_engine_event_count : int option)
@@ -2049,7 +2052,8 @@ let replay_recorded_steps_into_session
       let%bind () =
         if idx > 0 && idx mod 100 = 0 then Scheduler.yield () else return ()
       in
-      (match Quadrille_pod.Replay_journal.apply_recorded_step t.engine ~in_talk_window ~idx step with
+      (match Quadrille_pod.Replay_journal.apply_recorded_step
+               ~round_mulligans t.engine ~in_talk_window ~idx step with
        | Error _ as err -> return err
        | Ok () ->
          record_step t step;
@@ -2252,6 +2256,7 @@ let restore
          ~steps:persisted.steps
          ~chat_messages:persisted.chat_messages
          ~expected_outcome:persisted.expected_outcome
+         ~round_mulligans:persisted.round_mulligans
          ~snapshot_step_count:persisted.snapshot_step_count
          ~snapshot_step_digest:persisted.snapshot_step_digest
          ~snapshot_engine_event_count:persisted.snapshot_engine_event_count

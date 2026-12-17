@@ -201,3 +201,90 @@ let%test_unit "A response to Expressive Iteration cannot choose the next card, e
     let%map old = restore legacy >>| Result.ok_or_failwith in
     S.close old)
 ;;
+
+let%test_unit "An old Keep must not silently become the first bottom choice in a duel" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let module Journal = Quadrille_pod.Replay_journal in
+    let seats =
+      List.take Quadrille_rules.Sample_decks.default_pod 2
+      |> List.mapi ~f:(fun seat (_, deck) ->
+        { S.Seat_setup.seat
+        ; name = sprintf "Seat%d" seat
+        ; bot = None
+        ; deck =
+            { Rules_deck.deck
+            ; card_art = String.Map.empty
+            ; commander_name = deck.commander.name
+            ; deck_name = deck.name
+            }
+        })
+    in
+    let room_code = "legacy-round" in
+    let on_update ~new_logs:_ = ()
+    and on_bots_changed () = () in
+    let%bind t =
+      S.create
+        ~room_code
+        ~initial_version:11
+        ~seed:103
+        ~seats
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let play seat seq i =
+      let action = P.Rules_action.Choose_option_indices { indices = [ i ] } in
+      submit t seat (frame t seat seq action) |> Result.ok_or_failwith
+    in
+    let old_state s =
+      match S.Persisted_state.yojson_of_t s with
+      | `Assoc fields ->
+        S.Persisted_state.t_of_yojson
+          (`Assoc (List.Assoc.remove fields "round_mulligans" ~equal:String.equal))
+      | _ -> failwith "Expected a room snapshot"
+    in
+    let old_journal j =
+      match Journal.sexp_of_t j with
+      | Sexp.List xs ->
+        Journal.t_of_sexp
+          (Sexp.List
+             (List.filter xs ~f:(function
+               | Sexp.List (Atom "round_mulligans" :: _) -> false
+               | _ -> true)))
+      | _ -> failwith "Expected a journal"
+    in
+    let restore persisted =
+      S.restore ~room_code ~persisted ~on_update ~on_bots_changed ()
+    in
+    let check ~compatible =
+      let saved = S.export_persisted_state t
+      and j = S.export_replay_journal t in
+      let%bind current = restore saved >>| Result.ok_or_failwith in
+      assert (P.Rules_state_view.equal (state current (Seat 1)) (state t (Seat 1)));
+      S.close current;
+      ignore (Journal.verify j |> Result.ok_or_failwith : Journal.Verify_report.t);
+      let%map old = restore (old_state saved) in
+      let check_result = function
+        | Ok _ -> assert compatible
+        | Error msg ->
+          assert ((not compatible) && String.is_substring msg ~substring:"mulligan")
+      in
+      check_result (Result.map old ~f:S.close);
+      check_result (Journal.verify (old_journal j))
+    in
+    play 0 1 0;
+    let%bind () = check ~compatible:true in
+    let base = S.export_persisted_state t in
+    play 1 2 1;
+    let%bind () = check ~compatible:false in
+    (* Legacy engines still offered a Keep here. The index and both digests match, yet its
+       seven cards and our six represent different states. *)
+    play 1 3 0;
+    let%bind () = check ~compatible:false in
+    let steps = (S.export_persisted_state t).steps in
+    let%map from_log = restore { (old_state base) with steps } in
+    assert (Result.is_error from_log);
+    S.close t)
+;;

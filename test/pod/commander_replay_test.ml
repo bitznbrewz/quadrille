@@ -99,7 +99,13 @@ let%test_unit "Replay restores a suspended commander decision after an illegal a
     let restored = create () in
     let in_talk_window = ref false in
     List.iteri prefix.steps ~f:(fun idx step ->
-      R.apply_recorded_step restored ~in_talk_window ~idx step |> Result.ok_or_failwith);
+      R.apply_recorded_step
+        ~round_mulligans:prefix.round_mulligans
+        restored
+        ~in_talk_window
+        ~idx
+        step
+      |> Result.ok_or_failwith);
     [%test_eq: Engine_intf.Step_result.t] prompt (Cr_engine.advance restored);
     let saved = I.find_object restored obj.id |> Option.value_exn in
     [%test_eq: Zone.t] before saved.zone;

@@ -168,7 +168,12 @@ let%test_unit "A printed-card overlay stays separate from the token across save 
   Cr_engine.set_check_invariants restored true;
   let in_talk_window = ref false in
   List.iteri saved.steps ~f:(fun idx step ->
-    Journal.apply_recorded_step restored ~in_talk_window ~idx step
+    Journal.apply_recorded_step
+      ~round_mulligans:saved.round_mulligans
+      restored
+      ~in_talk_window
+      ~idx
+      step
     |> Result.ok_or_failwith);
   check restored
 ;;

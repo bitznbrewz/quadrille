@@ -345,7 +345,11 @@ module Manager = struct
              Room_rules_lobby.restore_rules_session_in_room t ~room ~persisted)
          in
          (match res with
-          | Ok (Ok ()) -> return ()
+          | Ok (Ok ()) ->
+            (* Otherwise new opening actions could be appended to a legacy
+               snapshot and be misread on the next restart. *)
+            if not persisted.round_mulligans then persist_room_snapshot t room;
+            return ()
           | Ok (Error err) ->
             Log.Global.error
               "Failed to replay persisted Rules_session for room %s: %s"

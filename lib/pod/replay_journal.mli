@@ -64,6 +64,9 @@ type t =
   ; max_turns : int
   ; enable_talk : bool
   ; opening_mulligans : bool
+  ; round_mulligans : bool
+      (** Paid redraws require bottoming before the next declaration. Older
+          journals encoded a Keep at the same index as the first card. *)
   ; extra_defs : (string * Cr_card_dsl.Card_def.t) list
   ; decks : (Seat.t * Deck.t) list
   ; steps : Recorded_step.t list
@@ -162,7 +165,8 @@ end
     [in_talk_window] state across consecutive talk steps. Shared by [verify] and
     live VTT [Rules_session.restore]. *)
 val apply_recorded_step
-  :  Cr_engine.t
+  :  round_mulligans:bool
+  -> Cr_engine.t
   -> in_talk_window:bool ref
   -> idx:int
   -> Recorded_step.t
