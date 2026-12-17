@@ -47,6 +47,7 @@ val mana_source_has_lifelink : t -> Ids.Card_instance_id.t -> bool
 
 val untapped_mana_sources
   :  ?exclude_ids:Ids.Card_instance_id.Set.t
+  -> ?assume_tapped:Ids.Card_instance_id.Set.t
   -> t
   -> Seat.t
   -> Cr_mana.Mana_source.t list

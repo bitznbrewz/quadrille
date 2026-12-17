@@ -267,7 +267,6 @@ type walker_target =
 type combat_state =
   { mutable attackers_declared : bool
   ; mutable walker_targets : walker_target Ids.Card_instance_id.Map.t
-  ; mutable walker_choices_done : bool
   ; mutable attacks : Action.Attack_assignment.t list
   ; mutable defenders_to_block : Seat.t list
   ; mutable blockers_declared : bool

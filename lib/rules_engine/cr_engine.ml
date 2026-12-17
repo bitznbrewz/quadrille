@@ -523,7 +523,99 @@ let apply_opening_action t (op : Opening.t) seat (action : Action.t) =
     refresh_opening_prompt t op)
 ;;
 
-let rec apply_action_inner t seat (action : Action.t) =
+(* CR 508.1b–j. Reserve the cheapest legal destination for every attacker.
+   The supported taxes are additive, so an option is legal exactly when its
+   extra cost still leaves a payable declaration. Keep provisional choices
+   local until every destination has been chosen. *)
+let choose_attack_targets t seat ~eval attacks ~finish =
+  let destinations defender =
+    let player_tax = attack_tax_against t ~defender ~num_attackers:1 in
+    match defending_planeswalkers t ~eval defender with
+    | [] -> player_tax, None
+    | walkers ->
+      let walker_tax = attack_tax_against_planeswalker t ~defender ~num_attackers:1 in
+      let cheapest = Int.min player_tax walker_tax in
+      let player = Seat.to_string defender, None, player_tax - cheapest in
+      let targets =
+        List.map walkers ~f:(fun id ->
+          (Map.find_exn eval id).name, Some id, walker_tax - cheapest)
+      in
+      let choices =
+        if walker_tax < player_tax then targets @ [ player ] else player :: targets
+      in
+      player_tax, Some (cheapest, choices)
+  in
+  let prices = List.map (all_seats t) ~f:(fun d -> d, lazy (destinations d)) in
+  let minimum, questions =
+    List.fold_right attacks ~init:(0, [])
+      ~f:(fun ({ attacker; defender } : Action.Attack_assignment.t) (total, questions) ->
+        let player_tax, options = force (List.Assoc.find_exn prices defender ~equal:Seat.equal) in
+        match options with
+        | Some (cheapest, choices) when Option.is_none (obj_exn t attacker).goaded_by ->
+          total + cheapest, (attacker, choices) :: questions
+        | _ -> total + player_tax, questions)
+  in
+  (* CR 508.1f precedes mana abilities. Vigilant attackers may still tap
+     for mana, and an attacker like Vivi can activate without tapping. *)
+  let taps =
+    List.filter_map attacks ~f:(fun { attacker; _ } ->
+      Option.some_if
+        (not (Evaluated_characteristics.has_keyword (Map.find_exn eval attacker) Vigilance))
+        attacker)
+    |> Ids.Card_instance_id.Set.of_list
+  in
+  let sources = lazy (untapped_mana_sources ~assume_tapped:taps t seat) in
+  let payment tax =
+    if tax = 0 then Some None
+    else
+      let sp = player t seat in
+      Cr_mana.solve_payment
+        ~pool:sp.mana_pool
+        ~sources:(force sources)
+        ~life_available:(if sp.teferis_protection_active then 0 else Int.max 0 sp.life)
+        ~damage_loss:(mana_damage_loss t seat)
+        ~cost:(Cr_mana_cost.make ~generic:tax [])
+        ()
+      |> Option.map ~f:Option.some
+  in
+  let rec assign targets tax plan = function
+    | [] ->
+      Set.iter taps ~f:(fun id -> (obj_exn t id).tapped <- true);
+      Option.iter plan ~f:(execute_payment_plan t seat);
+      t.combat.walker_targets <- targets;
+      finish ()
+    | (attacker, choices) :: rest ->
+      let affordable =
+        List.filter_map choices ~f:(fun (label, walker, extra) ->
+          let cost = tax + extra in
+          let next_plan = if extra = 0 then Some plan else payment cost in
+          Option.map next_plan ~f:(fun plan -> label, (walker, cost, plan)))
+      in
+      choose_one ~suspend_sbas:true t seat ("Attack with " ^ (Map.find_exn eval attacker).name)
+        (List.map affordable ~f:fst)
+        (fun i ->
+          let walker, cost, plan = snd (List.nth_exn affordable i) in
+          let targets =
+            match walker with
+            | None -> targets
+            | Some id -> Map.set targets ~key:attacker ~data:(Attacked id)
+          in
+          assign targets cost plan rest)
+  in
+  match payment minimum with
+  | None ->
+    t.attack_rejects_on_prompt <- t.attack_rejects_on_prompt + 1;
+    reject t seat
+      (sprintf
+         "Cannot pay attack tax ({%d}) required by Propaganda/Ghostly Prison/Sphere of Safety"
+         minimum)
+  | Some plan ->
+    t.pending_prompt <- None;
+    assign Ids.Card_instance_id.Map.empty minimum plan questions;
+    Ok ()
+;;
+
+let apply_action_inner t seat (action : Action.t) =
   match t.pending_prompt with
   | None -> reject t seat "No pending decision expected by engine"
   | Some (expected_seat, prompt) ->
@@ -912,114 +1004,20 @@ let rec apply_action_inner t seat (action : Action.t) =
            t.attack_rejects_on_prompt <- t.attack_rejects_on_prompt + 1;
            reject t seat err
          | None ->
-           (* Before target selection, check the cheapest legal declaration so
-              an unaffordable attack fails on Declare_attackers itself. Both
-              the fallback and heuristic choose the first option. *)
-           let walker_choices =
-             if t.combat.walker_choices_done then []
-             else
-               List.filter_map attacks ~f:(fun (a : Action.Attack_assignment.t) ->
-                 if Option.is_some (obj_exn t a.attacker).goaded_by then None
-                 else
-                   match defending_planeswalkers t ~eval a.defender with
-                   | [] -> None
-                   | walkers ->
-                     let defender = a.defender in
-                     let player = Seat.to_string defender, None in
-                     let targets =
-                       List.map walkers ~f:(fun id -> (Map.find_exn eval id).name, Some id)
-                     in
-                     let choices =
-                       if attack_tax_against_planeswalker t ~defender ~num_attackers:1
-                          < attack_tax_against t ~defender ~num_attackers:1
-                       then targets @ [ player ]
-                       else player :: targets
-                     in
-                     Some (a.attacker, choices))
-           in
-           let walker_targets =
-             List.fold walker_choices ~init:t.combat.walker_targets
-               ~f:(fun targets (attacker, choices) ->
-                 match List.hd_exn choices with
-                 | _, None -> targets
-                 | _, Some id -> Map.set targets ~key:attacker ~data:(Attacked id))
-           in
-           let total_attack_tax =
-             List.sum (module Int) (all_seats t) ~f:(fun defender ->
-               let player_n, walker_n =
-                 List.fold attacks ~init:(0, 0) ~f:(fun ((p, w) as counts) a ->
-                   if not (Seat.equal a.defender defender) then counts
-                   else if Map.mem walker_targets a.attacker then p, w + 1
-                   else p + 1, w)
-               in
-               attack_tax_against t ~defender ~num_attackers:player_n
-               + attack_tax_against_planeswalker t ~defender ~num_attackers:walker_n)
-           in
-           let tax_payment =
-             if total_attack_tax = 0
-             then Some None
-             else (
-               let sp = player t seat in
-               let life_available =
-                 if sp.teferis_protection_active then 0 else Int.max 0 sp.life
-               in
-               Cr_mana.solve_payment
-                 ~pool:sp.mana_pool
-                 ~sources:(untapped_mana_sources t seat)
-                 ~life_available
-                 ~cost:(Cr_mana_cost.make ~generic:total_attack_tax [])
-                 ()
-               |> Option.map ~f:Option.some)
-           in
-           (match tax_payment with
-            | None ->
-              t.attack_rejects_on_prompt <- t.attack_rejects_on_prompt + 1;
-              reject
-                t
-                seat
-                (sprintf
-                   "Cannot pay attack tax ({%d}) required by Propaganda/Ghostly Prison/Sphere of Safety"
-                   total_attack_tax)
-            | Some _ when not (List.is_empty walker_choices) ->
-              t.pending_prompt <- None;
-              let rec assign = function
-                | [] ->
-                  t.combat.walker_choices_done <- true;
-                  t.pending_prompt <- Some (seat, prompt);
-                  (match apply_action_inner t seat action with
-                   | Ok () -> ()
-                   | Error _ ->
-                     t.combat.walker_choices_done <- false;
-                     t.combat.walker_targets <- Ids.Card_instance_id.Map.empty)
-                | (attacker, choices) :: rest ->
-                  choose_one t seat ("Attack with " ^ (Map.find_exn eval attacker).name)
-                    (List.map choices ~f:fst)
-                    (fun i ->
-                      Option.iter (snd (List.nth_exn choices i)) ~f:(fun id ->
-                        t.combat.walker_targets <- Map.set t.combat.walker_targets
-                          ~key:attacker ~data:(Attacked id));
-                      assign rest)
-              in
-              assign walker_choices;
-              Ok ()
-            | Some maybe_plan ->
+           choose_attack_targets t seat ~eval attacks ~finish:(fun () ->
               t.attack_rejects_on_prompt <- 0;
-              Option.iter maybe_plan ~f:(execute_payment_plan t seat);
-              t.pending_prompt <- None;
               t.combat.attackers_declared <- true;
               t.combat.attacks <- attacks;
               let count = List.length attacks in
               List.iter attacks ~f:(fun { attacker; _ } ->
-                match find_obj t attacker, Map.find eval attacker with
-                | Some o, Some ev ->
-                  if not (Evaluated_characteristics.has_keyword ev Vigilance)
-                  then o.tapped <- true;
+                match find_obj t attacker with
+                | None -> ()
+                | Some o ->
                   if not (List.mem o.used_abilities "Attacked" ~equal:String.equal) then (
                     o.used_abilities <- "Attacked" :: o.used_abilities;
                     fire_triggers_for_event t ~event:On_self_attacks_first_time ~only_source:attacker ());
                   if count >= 3 then fire_triggers_for_event t ~event:On_battalion ~only_source:attacker ();
-                  fire_triggers_for_event t ~event:On_self_attacks ~only_source:attacker ()
-                | _ -> ());
+                  fire_triggers_for_event t ~event:On_self_attacks ~only_source:attacker ());
               if count >= 3 then fire_triggers_for_event t ~event:On_any_player_attacks_with_three_or_more ();
               if count >= 5 then fire_triggers_for_event t ~event:On_any_player_attacks_with_five_or_more ();
               if count >= 2
@@ -1066,8 +1064,7 @@ let rec apply_action_inner t seat (action : Action.t) =
                 t.phase <- End_combat;
                 ignore
                   (emit t (Phase_changed { turn = t.turn; active = t.active_seat; phase = End_combat })
-                   : Ids.Event_seq.t));
-              Ok ()))
+                   : Ids.Event_seq.t))))
       | Declare_blockers { incoming_attackers; eligible_blockers }, Declare_blockers blocks ->
         let eval = evaluate_battlefield t in
         let seen = Ids.Card_instance_id.Hash_set.create () in

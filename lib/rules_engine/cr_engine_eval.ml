@@ -521,6 +521,7 @@ let mana_damage_loss t seat id amount =
 
 let untapped_mana_sources
   ?(exclude_ids = Ids.Card_instance_id.Set.empty)
+  ?(assume_tapped = Ids.Card_instance_id.Set.empty)
   t
   seat
   : Cr_mana.Mana_source.t list
@@ -555,8 +556,9 @@ let untapped_mana_sources
       match find_obj t id, Map.find eval id with
     | Some obj, Some ev
       when (not obj.phased_out) && Seat.equal ev.controller seat ->
+      let tapped = obj.tapped || Set.mem assume_tapped id in
       let modes = ref [] in
-      if not obj.tapped
+      if not tapped
       then (
         let basic_cols =
           List.map (basic_land_mana_colors ev) ~f:(fun c -> Mana_symbol.Color c)
@@ -622,7 +624,7 @@ let untapped_mana_sources
                    ; tap_self = false
                    }
                  :: !modes
-          | _ when obj.tapped || summoning_sick obj ev -> ()
+          | _ when tapped || summoning_sick obj ev -> ()
           | Simple_colors cols ->
             modes
             := Produce_choice
@@ -843,7 +845,7 @@ let untapped_mana_sources
       (* CR 302.6: Urza's "Tap an untapped artifact you control" does not use the
          {T} symbol, so summoning-sick artifact creatures can still tap for {U}. *)
       let final_modes =
-        if (not obj.tapped) && has_urza && Evaluated_characteristics.is_artifact ev
+        if (not tapped) && has_urza && Evaluated_characteristics.is_artifact ev
         then
           Cr_mana.Mana_mode.Produce_choice
             { options = [ Color U ]
