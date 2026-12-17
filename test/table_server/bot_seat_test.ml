@@ -330,8 +330,10 @@ let%expect_test "in-process Fourtop bots: Add_bot (custom & Sparky fallback), hi
              });
         let%bind () = wait_until ~pred:(fun () -> Option.is_some !latest_view) in
         (* 3. Alice adds Bot 1 (Heuristic + custom pasted Moxfield decklist with Haste creatures) *)
+        (* Any seven cards must contain both a land and a castable
+           creature, regardless of the manual room's shuffle seed. *)
         let custom_deck =
-          "Commander:\n1 Aesi, Tyrant of Gyre Strait\n\nDeck:\n20 Forest\n20 Blitz Wolf\n"
+          "Commander:\n1 Aesi, Tyrant of Gyre Strait\n\nDeck:\n6 Forest\n6 Blitz Wolf\n"
         in
         send_client
           (Protocol.Client_msg.Add_bot
