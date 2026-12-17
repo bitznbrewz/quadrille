@@ -68,6 +68,9 @@ type t =
   ; events : Event.t list
   ; engine_event_count : int
   ; final_event_digest : string
+  ; step_digest : string option
+        (** Checksum of recorded inputs, absent in legacy journals. Some choices
+            have no separate event in the gameplay digest. *)
   }
 [@@deriving sexp, yojson]
 

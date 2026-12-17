@@ -85,6 +85,14 @@ let compute_event_digest (events : Event.t list) : string =
   |> Md5.to_hex
 ;;
 
+(* A legal choice can change the state without emitting an event. For example,
+   accepting and declining a command-zone return can have identical traces.
+   Keep the input checksum separate so the gameplay digest remains comparable. *)
+let compute_step_digest steps =
+  Md5.digest_string (Sexp.to_string_mach ([%sexp_of: Recorded_step.t list] steps))
+  |> Md5.to_hex
+;;
+
 type t =
   { game_id : Ids.Game_id.t
   ; seed : int
@@ -99,6 +107,7 @@ type t =
   ; events : Event.t list
   ; engine_event_count : int
   ; final_event_digest : string
+  ; step_digest : string option [@sexp.default None] [@yojson.default None]
   }
 [@@deriving sexp, yojson]
 
@@ -165,6 +174,7 @@ module Recorder = struct
   let steps t = List.rev t.steps_rev
 
   let finalize ?expected_outcome ?extra_defs ~events t : journal =
+    let steps = steps t in
     let trace = engine_event_trace events in
     let final_event_digest =
       Md5.digest_string
@@ -178,11 +188,12 @@ module Recorder = struct
     ; opening_mulligans = t.opening_mulligans
     ; extra_defs = Option.value extra_defs ~default:t.extra_defs
     ; decks = t.decks
-    ; steps = List.rev t.steps_rev
+    ; steps
     ; expected_outcome
     ; events
     ; engine_event_count = List.length trace
     ; final_event_digest
+    ; step_digest = Some (compute_step_digest steps)
     }
   ;;
 end
@@ -575,6 +586,9 @@ let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) 
                     "Event digest mismatch: journal header has %s, replayed %s"
                     journal.final_event_digest
                     actual_digest)
+             else if Option.exists journal.step_digest ~f:(fun expected ->
+               not (String.equal expected (compute_step_digest journal.steps)))
+             then Error "Recorded step digest mismatch"
              else (
                try
                  if check_invariants then Cr_engine.invariant engine;
