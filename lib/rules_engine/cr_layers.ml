@@ -156,9 +156,6 @@ let base_characteristics ?extra_defs (obj : Cr_object.t) : Evaluated_characteris
     then Cr_keyword.Cant_be_blocked :: keywords
     else keywords
   in
-  let keywords =
-    if obj.suspected then Cr_keyword.Menace :: keywords else keywords
-  in
   { name = oracle.name
   ; controller = Cr_object.base_controller obj
   ; owner = obj.owner
@@ -179,7 +176,7 @@ let base_characteristics ?extra_defs (obj : Cr_object.t) : Evaluated_characteris
   ; is_legendary = oracle.is_legendary
   ; mana_value = Card.Oracle_card.mana_value oracle
   ; cant_attack_seats = []
-  ; cant_block = obj.cant_block_this_turn || obj.suspected
+  ; cant_block = obj.cant_block_this_turn
   ; extra_mana_ability_colorless = false
   ; sokratic_dialogue = false
   }
@@ -313,7 +310,10 @@ let apply_modification ~extra_defs (c : Evaluated_characteristics.t) (m : Modifi
     { c with
       abilities_removed = true
     ; basic_land_mana_removed = true
-    ; keywords = []
+    (* CR 609.4, 613.11. Attack_haste represents the Aura's permission
+       to attack as though the creature had haste. It is not an ability
+       of the enchanted creature. *)
+    ; keywords = List.filter c.keywords ~f:(Cr_keyword.equal Attack_haste)
     ; extra_mana_ability_colorless = false
     ; sokratic_dialogue = false
     }

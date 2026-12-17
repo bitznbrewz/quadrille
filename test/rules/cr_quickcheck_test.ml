@@ -369,8 +369,8 @@ let can_block_candidate
     , Map.find eval blocker
     , Map.find eval attacker )
   with
-  | Some blk, Some bev, Some aev ->
-    if bev.cant_block || blk.suspected
+  | Some _, Some bev, Some aev ->
+    if bev.cant_block
     then false
     else if Evaluated_characteristics.has_keyword aev Cant_be_blocked
     then false

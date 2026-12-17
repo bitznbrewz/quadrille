@@ -95,6 +95,7 @@ module Cr_keyword = struct
     | Retrace
     | Soulbond
     | Changeling
+    | Crew_power_plus_two
   [@@deriving sexp, compare, equal, hash]
 
   let of_protocol_keyword : Card.Keyword.t -> t = function
@@ -139,7 +140,8 @@ module Cr_keyword = struct
     | Convoke
     | Retrace
     | Soulbond
-    | Changeling -> None
+    | Changeling
+    | Crew_power_plus_two -> None
   ;;
 end
 

@@ -73,6 +73,7 @@ module Cr_keyword : sig
     | Retrace
     | Soulbond
     | Changeling
+    | Crew_power_plus_two
   [@@deriving sexp, compare, equal, hash]
 
   val of_protocol_keyword : Card.Keyword.t -> t

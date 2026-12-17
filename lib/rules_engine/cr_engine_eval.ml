@@ -196,7 +196,16 @@ let static_effects_for_object
       [ mk 31 (Specific obj.id) (Set_types_and_subtypes { types; subtypes }) ])
     else []
   in
-  from_extra_kws @ from_urza_token @ reconfigured @ from_statics
+  (* CR 701.60c. The designation persists through ability loss, but
+     both abilities it grants can be removed in layer six. *)
+  let from_suspect =
+    if obj.suspected then
+      [ mk 32 (Specific obj.id) (Add_keyword Menace)
+      ; mk 33 (Specific obj.id) Cant_block
+      ]
+    else []
+  in
+  from_extra_kws @ from_urza_token @ reconfigured @ from_suspect @ from_statics
 ;;
 
 let is_effect_currently_active t (eff : Cr_layers.Continuous_effect.t) =

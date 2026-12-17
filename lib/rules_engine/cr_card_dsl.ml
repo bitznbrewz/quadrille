@@ -265,7 +265,7 @@ module Token_spec = struct
     ; colors = []
     ; power = Some 1
     ; toughness = Some 1
-    ; keywords = []
+    ; keywords = [ Crew_power_plus_two ]
     ; tapped = false
     ; dynamic_artifact_pt = false
     }
