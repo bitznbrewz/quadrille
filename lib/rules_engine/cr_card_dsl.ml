@@ -2414,7 +2414,9 @@ let all_card_defs : Card_def.t list =
         [ trig ~label:"Dress Down — draw" On_etb_self (Draw 1)
         ; trig ~label:"Dress Down — sacrifice" On_each_end_step Sacrifice_self
         ]
-  ; base_def ~coverage:Full "Rest in Peace" ~statics:[ Rest_in_peace_exile_gy ]
+  ; base_def ~coverage:Full "Rest in Peace"
+      ~statics:[ Rest_in_peace_exile_gy ]
+      ~triggers:[ trig ~label:"Rest in Peace exile all graveyards" On_etb_self Exile_all_gy ]
   ; base_def ~coverage:Full "Boomerang" ~spell_target:Target_permanent ~spell_effect:Bounce_target
 
   (* ==================== CREATURES ==================== *)

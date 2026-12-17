@@ -110,3 +110,48 @@ let%test_unit "CR 602.2. Psychic Frog exiles three artifacts together for one ac
   List.iter artifacts ~f:(fun o -> [%test_eq: Zone.t] Exile o.zone);
   check_pair t Seat_0 source
 ;;
+
+let%test_unit "CR 603.6a. Rest in Peace stacks graveyard exile independently of its \
+               static ability"
+  =
+  List.iter [ false; true ] ~f:(fun bounce ->
+    let t = engine () in
+    let source = put t Seat_0 imotekh in
+    let cards =
+      [ grave t Seat_0 "Liquimetal Torque"
+      ; grave t Seat_0 "Sol Ring"
+      ; grave t Seat_1 "Opt"
+      ]
+    in
+    let rip = I.put_in_hand t ~owner:Seat_0 (from_catalog "Rest in Peace") in
+    let response =
+      I.put_in_hand t ~owner:Seat_0 (from_catalog (if bounce then "Boomerang" else "Opt"))
+    in
+    I.add_mana t Seat_0 (Color W) 2;
+    I.add_mana t Seat_0 (Color U) 2;
+    cast t Seat_0 rip;
+    (match until t (fun () -> Zone.equal rip.zone Battlefield) with
+     | Seat_0, Priority _ -> ()
+     | _ -> failwith "Expected priority over Rest in Peace's trigger");
+    let trigger = List.hd_exn (I.stack_entries t) in
+    [%test_eq: Ids.Card_instance_id.t] rip.id trigger.source_card_id;
+    List.iter cards ~f:(fun o -> [%test_eq: Zone.t] Graveyard o.zone);
+    if bounce
+    then cast t Seat_0 response ~target:(Permanent rip.id)
+    else cast t Seat_0 response;
+    if not bounce
+    then (
+      match until t (fun () -> false) with
+      | Seat_0, Choose_options { header; min_choices = 0; _ } ->
+        assert (String.is_substring (String.lowercase header) ~substring:"scry");
+        act t Seat_0 (Choose_option_indices [])
+      | _ -> failwith "Expected scry");
+    (match until t (fun () -> not (Zone.equal response.zone Stack)) with
+     | Seat_0, Priority _ -> ()
+     | _ -> failwith "Expected Rest in Peace's trigger to wait for the response");
+    [%test_eq: Zone.t] (if bounce then Hand else Battlefield) rip.zone;
+    [%test_eq: Zone.t] (if bounce then Graveyard else Exile) response.zone;
+    List.iter cards ~f:(fun o -> [%test_eq: Zone.t] Graveyard o.zone);
+    check_pair t Seat_0 source;
+    List.iter (response :: cards) ~f:(fun o -> [%test_eq: Zone.t] Exile o.zone))
+;;
