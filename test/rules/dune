@@ -16,3 +16,8 @@
   quadrille_rules)
  (preprocess
   (pps ppx_jane)))
+
+(rule
+ (alias runtest)
+ (deps export_playgroup_test.py ../../tools/export_playgroup_pod.py)
+ (action (run python3 -B %{deps})))

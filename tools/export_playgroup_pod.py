@@ -81,14 +81,19 @@ def parse_decklist(path: Path) -> tuple[str, list[tuple[int, str]]]:
             continue
         m = re.match(r"^(\d+)\s+(.+)$", line)
         if not m:
+            if in_commander:
+                raise ValueError(f"{path}: invalid commander entry {line!r}")
             continue
         qty = int(m.group(1))
         name = m.group(2).strip()
-        if in_commander and commander is None:
+        if in_commander:
+            if commander is not None or qty != 1:
+                raise ValueError(f"{path}: pod export requires exactly one commander")
             commander = name
         else:
             cards.append((qty, name))
-    assert commander is not None, f"No commander found in {path}"
+    if commander is None:
+        raise ValueError(f"No commander found in {path}")
     return commander, cards
 
 
