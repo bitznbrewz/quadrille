@@ -543,6 +543,11 @@ let advance_phase t =
         t.combat <- { (empty_combat ()) with
           prevent_all_combat_damage = t.combat.prevent_all_combat_damage };
         Some Phase.Begin_combat)
+      (* CR 103.8a,c. Skip the entire step in a duel. Entering Draw
+         would still fire its triggers and give both players priority. *)
+      else if Phase.equal t.phase Upkeep && t.turn = 1 && Option.is_none t.resume_turn
+              && List.length t.seats = 2 && Seat.equal (List.hd_exn t.seats) t.active_seat
+      then Some Phase.Precombat_main
       else Phase.next t.phase
     in
     match next with

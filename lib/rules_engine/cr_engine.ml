@@ -166,18 +166,10 @@ let rec advance_inner t : Engine_intf.Step_result.t =
               advance_inner t
             | Draw when not t.draw_step_done ->
               t.draw_step_done <- true;
-              (* CR 103.8a & 103.8c: In a 2-player game, the starting player skips
-                 their first draw step; in 3+ player multiplayer games, they draw. *)
-              let skip_first_turn_draw =
-                t.turn = 1
-                && Option.is_none t.resume_turn
-                && List.length t.seats = 2
-                && Option.equal Seat.equal (List.hd t.seats) (Some t.active_seat)
-              in
               (* CR 800.4j. A playerless draw step has no player to
                  draw or to satisfy “each player's draw step”. *)
               if (player t t.active_seat).alive then (
-                if not skip_first_turn_draw then draw_one t t.active_seat;
+                draw_one t t.active_seat;
                 after_choice t (fun () ->
                   fire_triggers_for_event
                     t
