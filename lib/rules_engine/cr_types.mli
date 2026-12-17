@@ -39,6 +39,7 @@ module Subtype : sig
     | Artifact_creature_type of string
     | Creature_type of string
     | Food
+    | Clue
   [@@deriving sexp, compare, equal, hash]
 end
 

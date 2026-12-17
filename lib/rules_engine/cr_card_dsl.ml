@@ -1717,6 +1717,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Scene of the Crime"
+      ~subtypes:[ Clue ]
       ~land_etb:Always_tapped
       ~mana_abilities:[ Colorless { amount = 1; self_damage = 0 } ]
       ~activated:

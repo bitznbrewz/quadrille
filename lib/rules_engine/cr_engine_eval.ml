@@ -471,6 +471,11 @@ let opponent_land_colors t seat =
       if not ev.abilities_removed
       then (
         let def = lookup_def t (Cr_object.current_face obj) in
+        (* Scene of the Crime's second mana ability has an explicit choice
+           of creature and color. CR 106.7 ignores both tap costs. *)
+        if List.exists def.activated ~f:(fun ab ->
+             Zone.equal ab.from_zone Battlefield && Dsl.Effect.equal ab.eff Tap_creature_for_color)
+        then cols := Card.Color.all @ !cols;
         List.iter def.mana_abilities ~f:(function
           | Simple_colors cs | Pain cs | Horizon cs -> cols := cs @ !cols
           | Fixed_pair (c1, c2) | Signet (c1, c2) | Filter (c1, c2) -> cols := c1 :: c2 :: !cols
