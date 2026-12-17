@@ -67,7 +67,7 @@ let make_test_engine ?(seed = 42) ?(decks = Sample_decks.default_pod) ?extra_def
 let submit_order t seat count ~prefix =
   match Cr_engine.Inspect.pending_prompt t with
   | Some (actual, Choose_options { header; min_choices; max_choices; options })
-    when String.is_prefix header ~prefix ->
+    when String.is_prefix (List.last_exn (String.split_lines header)) ~prefix ->
     [%test_eq: Seat.t] seat actual;
     [%test_eq: int * int * int] (count, count, count)
       (min_choices, max_choices, List.length options);

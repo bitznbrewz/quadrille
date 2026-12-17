@@ -1120,26 +1120,32 @@ let choose_command_zones t candidates finish =
 (* CR 404.3, 101.4b. Only cards arriving in the same graveyard count.
    Offer the former insertion order first. Collect all owners' choices
    before moving anything or creating a trigger for the event. *)
-let choose_graveyard_orders t moves finish =
+let graveyard_cards moves seat =
+  List.filter_map moves ~f:(fun ((obj : Cr_object.t), zone) ->
+    Option.some_if (Zone.equal zone Graveyard && not obj.is_token && Seat.equal seat obj.owner) obj)
+;;
+
+let ask_graveyard_order t seat announced cards finish =
   let describe (obj : Cr_object.t) =
     sprintf "%s (#%d)" obj.oracle.name (Ids.Card_instance_id.to_int obj.id)
   in
+  let question = "Order your cards in the graveyard, top first." in
+  choose_order t seat (question_with_prior announced question) (List.rev cards) ~describe
+    (fun chosen ->
+      let notice = sprintf "%s ordered %s." (Seat.to_string seat)
+        (String.concat ~sep:", " (List.map chosen ~f:describe)) in
+      finish (notice :: announced) (seat, List.map chosen ~f:(fun obj -> obj.id)))
+;;
+
+let choose_graveyard_orders t moves finish =
   let rec collect announced orders = function
     | [] -> finish orders
     | seat :: rest ->
-      let cards = List.filter_map moves ~f:(fun ((obj : Cr_object.t), zone) ->
-        Option.some_if (Zone.equal zone Graveyard && not obj.is_token && Seat.equal seat obj.owner) obj)
-      in
-      (match cards with
+      (match graveyard_cards moves seat with
        | [] | [ _ ] -> collect announced orders rest
-       | _ ->
-         let question = "Order your cards in the graveyard, top first." in
-         choose_order t seat (question_with_prior announced question) (List.rev cards) ~describe
-           (fun chosen ->
-             let notice = sprintf "%s ordered %s." (Seat.to_string seat)
-               (String.concat ~sep:", " (List.map chosen ~f:describe)) in
-             let ids = List.map chosen ~f:(fun obj -> obj.id) in
-             collect (notice :: announced) ((seat, ids) :: orders) rest))
+       | cards ->
+         ask_graveyard_order t seat announced cards (fun announced order ->
+           collect announced (order :: orders) rest))
   in
   match moves with
   | [] | [ _ ] -> finish []
@@ -1988,7 +1994,7 @@ let eliminate_players t losses ~before ~grasps =
 
 (* Queue the entire group's dies triggers before detaching Equipment or
    moving any source. A replacement such as Rest in Peace prevents death. *)
-let put_in_graveyard_together t ?(returns = []) ?on_departures ?(finish = fun () -> ())
+let put_in_graveyard_together t ?(returns = []) ?graveyard_orders ?on_departures ?(finish = fun () -> ())
     ~from_destroy ~is_cost victims =
   let return_commanders () =
     List.iter returns ~f:(fun obj -> ignore (move_object_to_zone t obj ~to_zone:Command () : Zone.t))
@@ -2009,7 +2015,9 @@ let put_in_graveyard_together t ?(returns = []) ?on_departures ?(finish = fun ()
             ~prepared_destination:dest ~on_grasp_leave ~on_graveyard ());
       finish ()
     in
-    if is_cost then commit [] else choose_graveyard_orders t moves commit)
+    match graveyard_orders with
+    | Some orders -> commit orders
+    | None -> if is_cost then commit [] else choose_graveyard_orders t moves commit)
 ;;
 
 (* CR 701.17. Keep the cards in their libraries until every affected
@@ -2119,6 +2127,7 @@ let event_in_progress t =
 type sba_choice =
   | Commander_return of Cr_object.t
   | Legend of string * Cr_object.t list
+  | Order_graveyard of Cr_object.t list
 
 (* CR 704.5j uses the current name and controller. The order of options is
    deterministic even for copies created in the same event. *)
@@ -2155,40 +2164,78 @@ let sba_choices t eval =
   !choices
 ;;
 
-(* CR 101.4a–c. Decisions are public, in APNAP order. A player with
-   multiple decisions chooses their order. Nothing moves between answers. *)
-let collect_sba_choices t choices finish =
+(* CR 101.4b–d, 704.3. A graveyard order is independent of a
+   commander return. If its membership depends on a legend choice,
+   schedule it as soon as that choice is known, restarting APNAP. *)
+let collect_sba_choices t choices ~victims finish =
   let description = function
     | Commander_return obj -> "Command zone for " ^ obj.oracle.name
     | Legend (name, _) -> "Legend rule for " ^ name
+    | Order_graveyard _ -> "Order cards in your graveyard"
   in
-  let rec collect announced returns losers = function
-    | [] -> finish (List.rev returns) (List.rev losers)
-    | seat :: seats ->
-      let rec ask announced returns losers = function
-        | [] -> collect announced returns losers seats
-        | Commander_return obj :: rest ->
-          ask_commander_destination t ~during_sba:true announced obj obj.zone
-            (fun announced return ->
-              ask announced (if return then obj :: returns else returns) losers rest)
-        | Legend (name, options) :: rest ->
-          let question = sprintf "Legend rule: choose one %s to keep." name in
-          let labels = List.map options ~f:(fun obj ->
-            sprintf "%s (#%d) — %s, owned by %s" name (Ids.Card_instance_id.to_int obj.id)
-              (if obj.tapped then "tapped" else "untapped") (Seat.to_string obj.owner))
-          in
-          choose_one ~suspend_sbas:true t seat (question_with_prior announced question) labels (fun i ->
-            let losing = List.filteri options ~f:(fun j _ -> i <> j) in
-            let notice = sprintf "%s chose to keep %s." (Seat.to_string seat) (List.nth_exn labels i) in
-            ask (notice :: announced) returns (List.rev_append losing losers) rest)
+  let seats = apnap_order_in_game t ~active:t.active_seat in
+  let initial = List.map seats ~f:(fun seat ->
+    let tasks = List.filter_map choices ~f:(fun (owner, task) ->
+      Option.some_if (Seat.equal seat owner) task) in
+    seat, (false, tasks)) |> Seat.Map.of_alist_exn
+  in
+  let rules = collect_replacement_rules t () in
+  let add_orders pending losers ordered =
+    let moves = List.map (victims losers) ~f:(fun obj -> obj, destination ~rules obj Graveyard) in
+    let uncertain seat =
+      Map.exists pending ~f:(fun (_, tasks) ->
+        List.exists tasks ~f:(function
+          | Legend (_, options) ->
+            List.exists options ~f:(fun obj ->
+              Seat.equal obj.owner seat && not obj.is_token
+              && not (List.exists moves ~f:(fun (o, _) -> Ids.Card_instance_id.equal o.id obj.id))
+              && Zone.equal (destination ~rules obj Graveyard) Graveyard)
+          | _ -> false))
+    in
+    Map.mapi pending ~f:(fun ~key:seat ~data:((_, tasks) as entry) ->
+      if List.Assoc.mem ordered seat ~equal:Seat.equal
+         || List.exists tasks ~f:(function Order_graveyard _ -> true | _ -> false)
+      then entry
+      else (
+        match graveyard_cards moves seat with
+        | _ :: _ :: _ as cards when not (uncertain seat) -> false, tasks @ [ Order_graveyard cards ]
+        | _ -> entry))
+  in
+  let rec collect announced returns losers orders pending =
+    match List.find seats ~f:(fun seat -> not (List.is_empty (snd (Map.find_exn pending seat)))) with
+    | None -> finish (List.rev returns) losers orders
+    | Some seat ->
+      let arranged, tasks = Map.find_exn pending seat in
+      let ask = function
+        | [] -> assert false
+        | task :: rest ->
+          let pending = Map.set pending ~key:seat ~data:(true, rest) in
+          match task with
+          | Commander_return obj ->
+            ask_commander_destination t ~during_sba:true announced obj obj.zone
+              (fun announced return ->
+                collect announced (if return then obj :: returns else returns) losers orders pending)
+          | Order_graveyard cards ->
+            ask_graveyard_order t seat announced cards (fun announced order ->
+              collect announced returns losers (order :: orders) pending)
+          | Legend (name, options) ->
+            let question = sprintf "Legend rule: choose one %s to keep." name in
+            let labels = List.map options ~f:(fun obj ->
+              sprintf "%s (#%d) — %s, owned by %s" name (Ids.Card_instance_id.to_int obj.id)
+                (if obj.tapped then "tapped" else "untapped") (Seat.to_string obj.owner))
+            in
+            choose_one ~suspend_sbas:true t seat (question_with_prior announced question) labels (fun i ->
+              let losing = List.filteri options ~f:(fun j _ -> i <> j) in
+              let losers = List.rev_append losing losers in
+              let notice = sprintf "%s chose to keep %s." (Seat.to_string seat) (List.nth_exn labels i) in
+              collect (notice :: announced) returns losers orders (add_orders pending losers orders))
       in
-      let tasks = List.filter_map choices ~f:(fun (owner, task) ->
-        Option.some_if (Seat.equal seat owner) task) in
-      choose_order t seat
+      if arranged then ask tasks
+      else choose_order t seat
         (question_with_prior announced "Choose the order of your state-based decisions.")
-        tasks ~describe:description (ask announced returns losers)
+        tasks ~describe:description ask
   in
-  collect [] [] [] (apnap_order_in_game t ~active:t.active_seat)
+  collect [] [] [] [] (add_orders initial [] [])
 ;;
 
 let creature_deaths t eval =
@@ -2253,9 +2300,9 @@ let creature_deaths t eval =
 (* CR 704.3, 704.7–8. Decide the entire set from one snapshot. In particular
    the legend chosen to stay can still die to lethal damage. Each permanent
    leaves once, and all death triggers see the same pre-departure battlefield. *)
-let apply_permanent_sbas t eval losses returns losers =
+let apply_permanent_sbas t eval losses choices =
   let deaths = creature_deaths t eval in
-  let leaving = ref losers in
+  let leaving = ref [] in
   let detach = ref [] in
   let counters = ref [] in
   List.iter t.battlefield ~f:(fun id ->
@@ -2297,8 +2344,8 @@ let apply_permanent_sbas t eval losses returns losers =
       Option.iter obj.attached_to ~f:(fun tid ->
         if not (Option.exists (find_obj t tid) ~f:(fun o -> Zone.equal o.zone Battlefield))
         then detach := obj :: !detach));
-  let victims =
-    List.stable_dedup (List.map deaths ~f:fst @ List.rev !leaving)
+  let victims losers =
+    List.stable_dedup (List.map deaths ~f:fst @ List.rev_append !leaving losers)
       ~compare:(fun a b -> Ids.Card_instance_id.compare a.id b.id)
   in
   let on_departures =
@@ -2306,17 +2353,26 @@ let apply_permanent_sbas t eval losses returns losers =
     | [] -> None
     | _ -> Some (eliminate_players t losses)
   in
-  put_in_graveyard_together t ~returns ?on_departures ~from_destroy:false ~is_cost:false victims
-    ~finish:(fun () ->
-      emit_destructions t deaths;
-      List.iter !detach ~f:(fun obj ->
-        if Zone.equal obj.zone Battlefield then attach_equipment t obj None);
-      List.iter !counters ~f:(fun (obj, both) ->
-        if Zone.equal obj.zone Battlefield then (
-          ignore (Cr_object.remove_counters obj Plus_one both : int);
-          ignore (Cr_object.remove_counters obj Minus_one both : int))));
-  not (List.is_empty losses && List.is_empty returns && List.is_empty victims
-       && List.is_empty !detach && List.is_empty !counters)
+  let commit ?graveyard_orders returns losers =
+    let victims = victims losers in
+    put_in_graveyard_together t ~returns ?graveyard_orders ?on_departures ~from_destroy:false ~is_cost:false victims
+      ~finish:(fun () ->
+        emit_destructions t deaths;
+        List.iter !detach ~f:(fun obj ->
+          if Zone.equal obj.zone Battlefield then attach_equipment t obj None);
+        List.iter !counters ~f:(fun (obj, both) ->
+          if Zone.equal obj.zone Battlefield then (
+            ignore (Cr_object.remove_counters obj Plus_one both : int);
+            ignore (Cr_object.remove_counters obj Minus_one both : int))));
+    not (List.is_empty losses && List.is_empty returns && List.is_empty victims
+         && List.is_empty !detach && List.is_empty !counters)
+  in
+  match choices with
+  | [] -> commit [] []
+  | _ ->
+    collect_sba_choices t choices ~victims (fun returns losers graveyard_orders ->
+      ignore (commit ~graveyard_orders returns losers : bool));
+    true
 ;;
 
 let permanent_sbas t losses =
@@ -2329,12 +2385,7 @@ let permanent_sbas t losses =
         | Attacked id when not (Option.exists (Map.find eval id) ~f:(fun ev -> ev.is_planeswalker)) ->
           Removed_from_combat
         | target -> target);
-  match sba_choices t eval with
-  | [] -> apply_permanent_sbas t eval losses [] []
-  | choices ->
-    collect_sba_choices t choices (fun returns losers ->
-      ignore (apply_permanent_sbas t eval losses returns losers : bool));
-    true
+  apply_permanent_sbas t eval losses (sba_choices t eval)
 ;;
 
 (** State-Based Actions (CR 704) looped to fixed point, including CR 903.9a commander
