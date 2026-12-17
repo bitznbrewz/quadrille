@@ -94,7 +94,8 @@ let cant_be_countered t (item : stack_item) =
     || (Card.Oracle_card.is_creature face &&
         has_active_static t ~controller:item.controller (function
           | Uncounterable_creatures None -> true
-          | Uncounterable_creatures (Some n) -> Option.value face.power ~default:0 >= n
+          | Uncounterable_creatures (Some n) ->
+            power_outside_battlefield t ~controller:item.controller face >= n
           | _ -> false))
 ;;
 
@@ -1668,8 +1669,11 @@ let rec resolve_effect
         with
         | Some cid ->
           let cobj = obj_exn t cid in
+          (* CR 608.2h. Remember the last public value before the
+             return can change hand size or prompt a commander owner. *)
+          let power = power_outside_battlefield t ~controller:cobj.owner cobj.oracle in
           move Hand cid;
-          Option.value cobj.oracle.power ~default:0
+          power
         | None -> 0
       in
       if art_count >= 8 && returned_pow > 0

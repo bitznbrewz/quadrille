@@ -115,7 +115,8 @@ let effective_spell_cost
         | Opponent_spell_tax n when not own -> tax := !tax + n
         | _ when not own -> ()
         | Cost_reduction_power_four_or_more n
-          when is_creature && Option.value obj.oracle.power ~default:0 >= 4 ->
+          when is_creature && power_outside_battlefield t ~controller:seat
+                 ~casting_from_hand:(Zone.equal obj.zone Hand) obj.oracle >= 4 ->
           reduction := !reduction + n
         | Cost_reduction_instants_sorceries n when is_inst_or_sorc ->
           reduction := !reduction + n

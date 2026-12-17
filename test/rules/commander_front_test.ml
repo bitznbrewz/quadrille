@@ -78,3 +78,96 @@ let%test_unit "CR 120.7. Three Autostubs sees a different attacking source, incl
       (if blocked then 40, 3 else 37, 0)
       (I.life t Seat_1, guard.damage_marked))
 ;;
+
+let%test_unit "CR 208.2a and 608.2h. Golbez uses the creature's power in the graveyard" =
+  List.iter
+    [ "Death's Shadow"; "Master of Etherium"; "Psychosis Crawler" ]
+    ~f:(fun name ->
+      let t = engine ~active:Seat_3 ~phase:Postcombat_main () in
+      ignore
+        (I.put_on_battlefield t ~owner:Seat_3 (card "Golbez, Crystal Collector")
+         : Cr_object.t);
+      for _ = 1 to 8 do
+        ignore (I.put_on_battlefield t ~owner:Seat_3 (card "Sol Ring") : Cr_object.t)
+      done;
+      let creature = I.put_in_graveyard t ~owner:Seat_3 (card name) in
+      let power =
+        match name with
+        | "Death's Shadow" -> 13
+        | "Master of Etherium" -> 8
+        | _ -> List.length (I.hand t Seat_3)
+      in
+      (match until t (fun () -> Phase.equal (I.phase t) End_step) with
+       | Seat_3, Priority _ -> ()
+       | _ -> failwith "Expected end step");
+      let ability = List.hd_exn (I.stack_entries t) in
+      [%test_eq: Action.Target.t option] (Some (Permanent creature.id)) ability.target;
+      settle t;
+      [%test_eq: Zone.t] Hand creature.zone;
+      List.iter [ Seat.Seat_0; Seat_1; Seat_2 ] ~f:(fun seat ->
+        [%test_eq: int] (40 - power) (I.life t seat)))
+;;
+
+let%test_unit "CR 208.2a and 601.2f. Goreclaw sees the power of the proposed spell" =
+  List.iter [ 3; 4 ] ~f:(fun count ->
+    List.iter [ "Master of Etherium"; "Psychosis Crawler" ] ~f:(fun name ->
+      (* Exactly [count] other cards remain in hand as Crawler moves to the stack. *)
+      let deck = List.Assoc.find_exn (force pod) Seat_0 ~equal:Seat.equal in
+      let decks =
+        Deck.replace_seat
+          (force pod)
+          ~seat:Seat_0
+          ~deck:{ deck with mainboard = List.take deck.mainboard count }
+      in
+      let t = Cr_rules_test.make_test_engine ~decks () in
+      Cr_engine.set_check_invariants t true;
+      I.set_phase t ~active:Seat_0 Precombat_main;
+      I.set_hold_priority t Seat_0 true;
+      [%test_eq: int] count (List.length (I.hand t Seat_0));
+      ignore
+        (I.put_on_battlefield
+           t
+           ~owner:Seat_0
+           (from_catalog "Goreclaw, Terror of Qal Sisma")
+         : Cr_object.t);
+      let mana =
+        if String.equal name "Master of Etherium"
+        then (
+          for _ = 1 to count do
+            ignore
+              (I.put_on_battlefield t ~tapped:true ~owner:Seat_0 (card "Sol Ring")
+               : Cr_object.t)
+          done;
+          1)
+        else 3
+      in
+      let spell = I.put_in_hand t ~owner:Seat_0 (card name) in
+      I.add_mana t Seat_0 (Color U) mana;
+      let offered = cast_index (priority t Seat_0) spell in
+      let can_pay = count = 4 in
+      [%test_eq: bool] can_pay (Option.is_some offered);
+      if can_pay
+      then (
+        cast t Seat_0 spell;
+        settle t;
+        [%test_eq: int] 0 (Mana_pool.total (I.mana_pool t Seat_0));
+        [%test_eq: Zone.t] Battlefield spell.zone)))
+;;
+
+let%test_unit "CR 208.2a and 608.2h. Spellbreaker checks current power on the stack" =
+  List.iter [ 4; 5 ] ~f:(fun count ->
+    let t = engine () in
+    ignore
+      (I.put_on_battlefield t ~owner:Seat_0 (from_catalog "Spellbreaker Behemoth")
+       : Cr_object.t);
+    let spell = I.put_in_hand t ~owner:Seat_0 (card "Master of Etherium") in
+    let counter = I.put_in_hand t ~owner:Seat_1 (card "Counterspell") in
+    for _ = 1 to count do
+      ignore (I.put_on_battlefield t ~owner:Seat_0 (card "Sol Ring") : Cr_object.t)
+    done;
+    I.add_mana t Seat_0 (Color U) 3;
+    I.add_mana t Seat_1 (Color U) 2;
+    cast t Seat_0 spell;
+    Stack_exit_test.answer_with t (List.hd_exn (I.stack_entries t)) counter;
+    [%test_eq: Zone.t] (if count = 4 then Graveyard else Battlefield) spell.zone)
+;;

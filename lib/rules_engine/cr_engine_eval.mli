@@ -10,6 +10,13 @@ val is_effect_currently_active : t -> Cr_layers.Continuous_effect.t -> bool
 val eval_cache_key_now : t -> eval_cache_key
 val evaluate_battlefield : t -> Evaluated_characteristics.t Ids.Card_instance_id.Map.t
 
+val power_outside_battlefield
+  :  t
+  -> controller:Seat.t
+  -> ?casting_from_hand:bool
+  -> Card.Oracle_card.t
+  -> int
+
 (** Evaluate a prospective entrant alongside the current battlefield, without
     changing either the game state or its cached battlefield evaluation. *)
 val evaluate_entry : t -> Cr_object.t -> Evaluated_characteristics.t

@@ -269,6 +269,22 @@ let evaluate_battlefield t =
     result
 ;;
 
+(* CR 113.6a, 208.2a. Characteristic-defining abilities work in the
+   graveyard and on the stack. Ordinary battlefield modifiers (including
+   Death's Shadow) do not. A proposed spell has already left the hand for
+   the purposes of calculating its cost under CR 601.2a,f. *)
+let power_outside_battlefield t ~controller ?(casting_from_hand = false) face =
+  let def = lookup_def t face in
+  List.find_map def.statics ~f:(function
+    | Master_of_etherium_cda_and_lord ->
+      Some (Map.count (evaluate_battlefield t) ~f:(fun ev ->
+        Seat.equal ev.controller controller && Evaluated_characteristics.is_artifact ev))
+    | Psychosis_crawler_cda ->
+      Some (List.length (player t controller).hand - Bool.to_int casting_from_hand)
+    | _ -> None)
+  |> Option.value ~default:(Option.value face.power ~default:0)
+;;
+
 (* CR 614.12. Look ahead without putting the entrant on the battlefield
    or letting a hypothetical object leak into the evaluation cache. *)
 let evaluate_entry t (obj : Cr_object.t) =
