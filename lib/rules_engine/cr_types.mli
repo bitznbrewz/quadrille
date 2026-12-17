@@ -302,6 +302,8 @@ module Cr_object : sig
     ; mutable visibility : Card.Visibility.t
     ; mutable tapped : bool
     ; mutable summoning_sick : bool
+        (** Control began after this controller’s last turn started. Track for every
+            permanent, including noncreatures and permanents with haste. *)
     ; mutable phased_out : bool
     ; mutable face_down : bool
     ; mutable counters : int Counter_kind.Map.t

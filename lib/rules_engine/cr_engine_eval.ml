@@ -8,6 +8,14 @@ module Dsl = Cr_card_dsl
 (* CR 613 Continuous Effects Layer Evaluation *)
 (* ========================================================================= *)
 
+(* CR 302.6, 702.10. Check the current type and abilities at the time
+   of attack or activation. Haste does not change the control history. *)
+let summoning_sick (obj : Cr_object.t) ev =
+  obj.summoning_sick
+  && Evaluated_characteristics.is_creature ev
+  && not (Evaluated_characteristics.has_keyword ev Haste)
+;;
+
 let eval_context t : Cr_layers.Eval_context.t =
   { active_seat = t.active_seat
   ; life_of = (fun s -> (player t s).life)
@@ -614,8 +622,7 @@ let untapped_mana_sources
                    ; tap_self = false
                    }
                  :: !modes
-          | _ when obj.tapped || (Evaluated_characteristics.is_creature ev
-                                   && obj.summoning_sick && not (Evaluated_characteristics.has_keyword ev Haste)) -> ()
+          | _ when obj.tapped || summoning_sick obj ev -> ()
           | Simple_colors cols ->
             modes
             := Produce_choice
@@ -824,13 +831,8 @@ let untapped_mana_sources
                  :: !modes)));
       (* CR 302.6: A creature cannot activate a {T} mana ability while summoning sick
          unless it has Haste. *)
-      let can_tap_for_mana =
-        (not (Evaluated_characteristics.is_creature ev))
-        || (not obj.summoning_sick)
-        || Evaluated_characteristics.has_keyword ev Haste
-      in
       let final_modes =
-        if can_tap_for_mana
+        if not (summoning_sick obj ev)
         then !modes
         else
           List.filter !modes ~f:(function

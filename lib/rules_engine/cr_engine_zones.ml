@@ -625,11 +625,7 @@ let rec prepare_battlefield_entry
     obj.tapped <- tapped || tapped_for_other_reason;
     obj.subtypes <- def.subtypes;
     obj.entered_this_turn <- true;
-    obj.summoning_sick
-    <- (is_creature || List.mem def.subtypes Vehicle ~equal:Subtype.equal
-        || String.equal face.name "Wandering Fumarole")
-       && not (List.mem face.keywords Haste ~equal:Card.Keyword.equal)
-       && not (List.mem def.extra_keywords Haste ~equal:Cr_keyword.equal);
+    obj.summoning_sick <- true;
     (match aura_target with
      | Some (Action.Target.Permanent tid) -> obj.attached_to <- Some tid
      | _ -> ());
@@ -1316,9 +1312,7 @@ let create_token t ~controller (spec : Dsl.Token_spec.t) =
           Option.is_none (Cr_keyword.to_protocol_keyword kw))
     ; visibility = Public
     ; tapped = spec.tapped
-    ; summoning_sick =
-        List.mem spec.types Creature ~equal:Card.Card_type.equal
-        && not (List.mem spec.keywords Haste ~equal:Cr_keyword.equal)
+    ; summoning_sick = true
     ; phased_out = false
     ; face_down = false
     ; counters = Counter_kind.Map.empty

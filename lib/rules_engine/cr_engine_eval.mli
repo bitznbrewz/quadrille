@@ -6,6 +6,8 @@ open Quadrille_protocol
 open Cr_types
 open Cr_engine_state
 
+val summoning_sick : Cr_object.t -> Evaluated_characteristics.t -> bool
+
 val is_effect_currently_active : t -> Cr_layers.Continuous_effect.t -> bool
 val eval_cache_key_now : t -> eval_cache_key
 val evaluate_battlefield : t -> Evaluated_characteristics.t Ids.Card_instance_id.Map.t

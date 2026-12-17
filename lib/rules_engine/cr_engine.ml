@@ -202,8 +202,7 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                          && Seat.equal ev.controller t.active_seat
                          && Evaluated_characteristics.is_creature ev
                          && (not o.tapped)
-                         && ((not o.summoning_sick)
-                             || Evaluated_characteristics.has_keyword ev Haste
+                         && (not (summoning_sick o ev)
                              || Evaluated_characteristics.has_keyword ev Attack_haste)
                          && not (Evaluated_characteristics.has_keyword ev Defender) -> Some id
                   | _ -> None)

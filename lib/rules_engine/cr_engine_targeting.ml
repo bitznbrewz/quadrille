@@ -820,8 +820,7 @@ let legal_priority_choices_with_internal t seat
   let offer (obj : Cr_object.t) (ev : Evaluated_characteristics.t option)
       (ab : Dsl.Activated_ability_def.t) =
     let id = obj.id in
-    let is_creature = Option.exists ev ~f:Evaluated_characteristics.is_creature in
-    let has kw = Option.exists ev ~f:(fun e -> Evaluated_characteristics.has_keyword e kw) in
+    let sick = Option.exists ev ~f:(summoning_sick obj) in
     let used =
       if (lookup_def t (Cr_object.current_face obj)).is_planeswalker || Dsl.Effect.equal ab.eff Vivi_add_mana
       then obj.activated_this_turn > 0
@@ -844,8 +843,7 @@ let legal_priority_choices_with_internal t seat
       in
       let tap_ok =
         (not ab.cost.tap_self)
-        || ((not obj.tapped)
-            && ((not is_creature) || not obj.summoning_sick || has Haste))
+        || (not obj.tapped && not sick)
       in
       let life_cost = activation_life_cost p ab in
       let options_ok =
@@ -871,7 +869,7 @@ let legal_priority_choices_with_internal t seat
           Option.exists obj.attached_to ~f:(fun tid ->
             not (obj_exn t tid).tapped &&
             Option.exists (Map.find eval tid) ~f:(fun e -> List.mem e.colors W ~equal:Card.Color.equal))
-        | Mantle_pump -> obj.tapped && (not obj.summoning_sick || has Haste)
+        | Mantle_pump -> obj.tapped && not sick
         | _ -> true
       in
       if timing_ok && tap_ok && options_ok && counter_ok && condition_ok

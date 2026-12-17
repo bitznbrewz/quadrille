@@ -376,7 +376,7 @@ let project_for_seat t for_seat : View.Seat_view.t =
            ; controller = ev.controller
            ; is_commander = obj.is_commander
            ; tapped = obj.tapped
-           ; summoning_sick = obj.summoning_sick
+           ; summoning_sick = summoning_sick obj ev
            ; plus_one_counters = plus_one
            ; damage_marked = obj.damage_marked
            }
