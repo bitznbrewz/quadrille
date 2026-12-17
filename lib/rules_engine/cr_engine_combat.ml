@@ -429,6 +429,11 @@ let maximum_hand_size t seat =
 let end_turn_effects t =
   (* CR 514.2. Damage and turn-limited effects end simultaneously. *)
   Array.iter t.players ~f:(fun p ->
+    List.iter p.exile ~f:(fun id ->
+      let obj = obj_exn t id in
+      match obj.exiled_playable_by with
+      | Some (_, This_turn) -> obj.exiled_playable_by <- None
+      | _ -> ());
     p.great_work_access <- false;
     p.hexproof_this_turn <- false;
     p.cant_gain_life_this_turn <- false;
@@ -463,14 +468,20 @@ let finish_turn t =
     o.activated_this_turn <- 0;
     o.used_abilities <- [];
     o.dealt_damage_this_turn <- false);
-  List.iter (all_seats t) ~f:(fun s ->
-    List.iter (player t s).exile ~f:(fun id ->
-      let obj = obj_exn t id in
-      if Option.equal String.equal obj.chosen_label (Some "Warped") then
-        obj.exiled_playable_by <- Some (s, Int.max_value)));
   (match next_turn t with
    | None -> ignore (check_game_over t : Event.Game_outcome.t option)
    | Some next_seat ->
+     (* CR 500.7, 611.2a. [turn] counts rounds. Advance permissions only
+        for the seat whose actual turn is starting, including an extra turn. *)
+     List.iter (all_seats t) ~f:(fun s ->
+       List.iter (player t s).exile ~f:(fun id ->
+         let obj = obj_exn t id in
+         match obj.exiled_playable_by with
+         | Some (seat, Through_next_turn) when Seat.equal seat next_seat ->
+           obj.exiled_playable_by <- Some (seat, This_turn)
+         | None when Option.equal String.equal obj.chosen_label (Some "Warped") ->
+           obj.exiled_playable_by <- Some (s, Indefinite)
+         | _ -> ()));
      t.active_seat <- next_seat;
      t.priority_seat <- next_seat;
      t.phase <- Untap;

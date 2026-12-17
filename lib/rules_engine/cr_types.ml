@@ -540,6 +540,12 @@ module Cr_object = struct
     | Exile_on_exit
   [@@deriving sexp]
 
+  type exile_duration =
+    | This_turn
+    | Through_next_turn
+    | Indefinite
+  [@@deriving sexp]
+
   type t =
     { id : Ids.Card_instance_id.t
     ; oracle : Card.Oracle_card.t
@@ -566,7 +572,7 @@ module Cr_object = struct
     ; mutable last_lore : int
     ; mutable paired_with : Ids.Card_instance_id.t option
     ; mutable exiled_by : Ids.Card_instance_id.t option
-    ; mutable exiled_playable_by : (Seat.t * int) option
+    ; mutable exiled_playable_by : (Seat.t * exile_duration) option
     ; mutable entered_this_turn : bool
     ; mutable cast_from_hand : bool
     ; mutable mana_spent_colors : Card.Color.t list

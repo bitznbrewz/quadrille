@@ -1302,11 +1302,11 @@ let rec resolve_effect
   | Impulse_exile { count; until_next_turn } ->
     let top, rest = split_n p.library count in
     p.library <- rest;
-    let exp_turn = if until_next_turn then t.turn + 1 else t.turn in
+    let duration = if until_next_turn then Cr_object.Through_next_turn else This_turn in
     List.iter top ~f:(fun id ->
       let obj = obj_exn t id in
       ignore (move_object_to_zone t obj ~to_zone:Exile () : Zone.t);
-      obj.exiled_playable_by <- Some (controller, exp_turn));
+      obj.exiled_playable_by <- Some (controller, duration));
     sprintf "Impulse-exiled %d card(s)" (List.length top)
   | Expressive_iteration ->
     let top = List.take p.library 3 in
@@ -1318,7 +1318,7 @@ let rec resolve_effect
           moves ~top:false Library bottom;
           List.iter (remaining rest bottom) ~f:(fun id ->
             move Exile id;
-            (obj_exn t id).exiled_playable_by <- Some (controller, t.turn)))));
+            (obj_exn t id).exiled_playable_by <- Some (controller, This_turn)))));
     source_name
   | Dig_through_time ->
     let top, rest = split_n p.library 7 in
@@ -1835,7 +1835,7 @@ let rec resolve_effect
      | top_id :: _ ->
        let top = obj_exn t top_id in
        ignore (move_object_to_zone t top ~to_zone:Exile () : Zone.t);
-       top.exiled_playable_by <- Some (controller, t.turn);
+       top.exiled_playable_by <- Some (controller, This_turn);
        top.chosen_label <- Some "Urza";
        sprintf "Urza exiled %s (playable this turn)" top.oracle.name
      | [] -> "Library empty")

@@ -599,7 +599,7 @@ let legal_priority_choices_with_internal t seat
     List.iter p.exile ~f:(fun id ->
       let obj = obj_exn t id in
       match obj.exiled_playable_by with
-      | Some (s, exp_turn) when Seat.equal s seat && t.turn <= exp_turn ->
+      | Some (s, _) when Seat.equal s seat ->
         consider_land Exile id
       | _ -> ()));
   (* 2. Casting spells from Command Zone, Hand, Top of Library, Graveyard
@@ -805,7 +805,7 @@ let legal_priority_choices_with_internal t seat
   List.iter p.exile ~f:(fun id ->
     let obj = obj_exn t id in
     match obj.exiled_playable_by with
-    | Some (s, exp_turn) when Seat.equal s seat && t.turn <= exp_turn ->
+    | Some (s, _) when Seat.equal s seat ->
       consider_spell ~from_zone:Exile ~pay_with_citadel_life:false id
     | _ -> ());
   if p.great_work_access then
