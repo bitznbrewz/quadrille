@@ -129,6 +129,8 @@ val draw_cards : t -> Seat.t -> int -> unit
 (** Additional instructions following a single damage event (CR 615.5). *)
 val damage_side_effects : t -> Cr_replacement.Side_effect.t list -> unit
 
+(** One recipient's actual damage after prevention. The caller applies
+    lifelink once per source across the simultaneous damage event. *)
 val deal_damage
   :  t
   -> source_id:Ids.Card_instance_id.t option
@@ -139,7 +141,7 @@ val deal_damage
   -> is_combat:bool
   -> ?trample:bool
   -> ?deathtouch:bool
-  -> ?lifelink:bool
+  -> ?on_prevented:(Cr_replacement.Side_effect.t list -> unit)
   -> ?is_commander:bool
   -> ?commander_owner:Seat.t
   -> unit

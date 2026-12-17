@@ -1514,7 +1514,7 @@ let deal_damage
   ~is_combat
   ?(trample = false)
   ?(deathtouch = false)
-  ?(lifelink = false)
+  ?(on_prevented = damage_side_effects t)
   ?(is_commander = false)
   ?(commander_owner = source_controller)
   ()
@@ -1540,7 +1540,7 @@ let deal_damage
     in
     match Cr_replacement.apply ~rules dmg_ev with
     | Prevented { side_effects; _ } ->
-      damage_side_effects t side_effects;
+      on_prevented side_effects;
       0
     | Proceed { event = Deal_damage { amount = final_amt; _ }; _ } when final_amt > 0 ->
       (* CR 120.7. “Another source” compares objects. Combat labels
@@ -1589,8 +1589,6 @@ let deal_damage
                ~controller_filter:(fun c -> Seat.equal c source_controller)
                ~trigger_amount:final_amt
                ());
-           if lifelink
-           then gain_life t source_controller final_amt ~reason:(source_name ^ " lifelink");
            (* Curiosity / Ophidian Eye / Sigil of Sleep / Psychic Frog *)
            (match source_id with
             | Some sid ->
@@ -1655,9 +1653,6 @@ let deal_damage
                    , Option.map t.resolving_stack_context ~f:(fun ctx -> ctx.resolving.origin_stack_id)
                    )
             else victim.last_noncombat_damage_source <- None;
-            if lifelink
-            then
-              gain_life t source_controller final_amt ~reason:(source_name ^ " lifelink");
             (* Repercussion: whenever a creature is dealt damage, deal that much to its
                controller *)
             if Evaluated_characteristics.is_creature ev then
@@ -1704,9 +1699,12 @@ let execute_payment_plan t seat (plan : Cr_mana.Payment_plan.t) =
       then fire_triggers_for_event t ~event:On_self_tapped_for_mana ~only_source:obj.id ();
       if act.self_damage > 0 then (
         let lifelink = mana_source_has_lifelink t obj.id in
-        ignore (deal_damage t ~source_id:(Some obj.id) ~source_controller:seat
-          ~source_name ~target:(Player seat) ~amount:act.self_damage
-          ~is_combat:false ~lifelink () : int));
+        let dealt =
+          deal_damage t ~source_id:(Some obj.id) ~source_controller:seat
+            ~source_name ~target:(Player seat) ~amount:act.self_damage ~is_combat:false ()
+        in
+        if dealt > 0 && lifelink then
+          gain_life t seat dealt ~reason:(source_name ^ " lifelink"));
       if act.sacrifice_self
       then ignore (move_object_to_zone t obj ~to_zone:Graveyard ~is_cost:true () : Zone.t));
   (* Delve exiles *)

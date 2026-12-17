@@ -130,18 +130,50 @@ let rec resolve_effect
     | Some info -> Option.value (Map.find info.counters kind) ~default:0
     | None -> Cr_object.counter_count (obj_exn t source_id) kind
   in
-  let damage ?(name = source_name) target amount =
-    (* CR 702.2e and 702.15c. A departed source can still deal damage,
-       but its replacement's Auras and abilities cannot see that damage. *)
+  (* CR 119.9–10, 120.3f. One instruction dealing damage simultaneously
+     gives one lifelink gain, even across players and permanents. A new
+     instruction (including another resolution) starts a fresh total. *)
+  let damage_many ?(name = source_name) targets amount =
+    (* CR 702.2e, 702.15c–d. Use the departed source's characteristics,
+       or the spell's own keywords when the source is on the stack. *)
     let ev = match last_known with
       | Some info -> info.characteristics
       | None -> Map.find eval source_id
     in
-    let has kw = Option.exists ev ~f:(fun ev -> Evaluated_characteristics.has_keyword ev kw) in
+    let has kw =
+      match ev, item with
+      | Some ev, _ -> Evaluated_characteristics.has_keyword ev kw
+      | None, Some { kind = Spell _; _ } ->
+        let face = Cr_object.current_face (obj_exn t source_id) in
+        List.exists face.keywords ~f:(fun k ->
+          Cr_keyword.equal kw (Cr_keyword.of_protocol_keyword k))
+        || List.mem (lookup_def t face).extra_keywords kw ~equal:Cr_keyword.equal
+      | _ -> false
+    in
     let source_controller = Option.value_map ev ~default:controller ~f:(fun ev -> ev.controller) in
-    deal_damage t ~source_id:(Option.some_if (same_source ()) source_id)
-      ~source_controller ~source_name:name ~target ~amount ~is_combat:false
-      ~deathtouch:(has Deathtouch) ~lifelink:(has Lifelink) ()
+    let deathtouch = has Deathtouch in
+    let lifelink = has Lifelink in
+    let packet_source = Option.some_if (same_source ()) source_id in
+    let effects = ref [] in
+    let on_prevented sfx = effects := List.rev_append sfx !effects in
+    let dealt = List.sum (module Int) targets ~f:(fun target ->
+      deal_damage t ~source_id:packet_source ~source_controller ~source_name:name ~target ~amount
+        ~is_combat:false ~deathtouch ~on_prevented ())
+    in
+    if dealt > 0 && lifelink then
+      gain_life t source_controller dealt ~reason:(name ^ " lifelink");
+    if not (List.is_empty !effects) then damage_side_effects t (List.rev !effects);
+    dealt
+  in
+  let damage ?name target amount = damage_many ?name [ target ] amount in
+  let damage_players ?name seats n =
+    ignore (damage_many ?name (List.map seats ~f:(fun seat -> Action.Target.Player seat)) n : int)
+  in
+  let creature_targets ~include_controller =
+    Map.fold_right eval ~init:[] ~f:(fun ~key:id ~data:ev acc ->
+      if Evaluated_characteristics.is_creature ev && include_controller ev.controller
+      then Action.Target.Permanent id :: acc
+      else acc)
   in
   let report text =
     Option.iter t.resolving_stack_context ~f:(fun context -> context.final_summary <- Some text)
@@ -364,8 +396,7 @@ let rec resolve_effect
       lose_life t opp n ~reason:source_name ());
     sprintf "Each opponent lost %d life" n
   | Each_player_takes_damage n ->
-    List.iter (apnap_order_in_game t ~active:t.active_seat) ~f:(fun s ->
-      ignore (damage (Player s) n : int));
+    damage_players (apnap_order_in_game t ~active:t.active_seat) n;
     sprintf "Each player took %d damage" n
   | Drain_each_opponent n ->
     let total_lost = ref 0 in
@@ -388,9 +419,7 @@ let rec resolve_effect
      | _ -> "No affected opponent")
   | Deal_damage_to_target 2 when String.equal source_name "Forked Bolt"
                                  && (match choice with Additional_targets _ -> true | _ -> false) ->
-    List.iter (Option.to_list target @ selected) ~f:(fun chosen ->
-      ignore (resolve_effect t ~controller ~source_id ~source_name ~target:(Some chosen)
-                ~x_value ~trigger_amount ~affected_seat (Deal_damage_to_target 1) : string));
+    ignore (damage_many (Option.to_list target @ selected) 1 : int);
     source_name
   | Deal_damage_to_target n ->
     let amt = if n < 0 then trigger_amount else n in
@@ -398,64 +427,33 @@ let rec resolve_effect
      | Some tgt -> sprintf "Dealt %d damage" (damage tgt amt)
      | None -> "No legal target")
   | Deal_damage_each_opponent n ->
-    List.iter (opponents_in_game t controller) ~f:(fun opp ->
-      ignore (damage (Player opp) n : int));
+    damage_players (opponents_in_game t controller) n;
     sprintf "Dealt %d damage to each opponent" n
-  | Deal_damage_each_opp_and_creatures n ->
-    List.iter (opponents_in_game t controller) ~f:(fun opp ->
-      ignore
-        (deal_damage
-           t
-           ~source_id:(Some source_id)
-           ~source_controller:controller
-           ~source_name
-           ~target:(Player opp)
-           ~amount:n
-           ~is_combat:false
-           ()
-         : int));
-    List.iter t.battlefield ~f:(fun id ->
+  | Deal_damage_each_opp_and_creatures n | Deal_damage_each_opp_creature n ->
+    let include_players =
+      match eff with Deal_damage_each_opp_and_creatures _ -> true | _ -> false
+    in
+    let players =
+      if include_players
+      then List.map (opponents_in_game t controller) ~f:(fun s -> Action.Target.Player s)
+      else []
+    in
+    let permanents = List.filter_map t.battlefield ~f:(fun id ->
       match Map.find eval id with
       | Some ev
-        when (not (Seat.equal ev.controller controller))
-             && Evaluated_characteristics.is_creature_or_planeswalker ev ->
-        ignore
-          (deal_damage
-             t
-             ~source_id:(Some source_id)
-             ~source_controller:controller
-             ~source_name
-             ~target:(Permanent id)
-             ~amount:n
-             ~is_combat:false
-             ()
-           : int)
-      | _ -> ());
-    sprintf "Dealt %d damage to each opponent and their creatures" n
+        when not (Seat.equal ev.controller controller)
+             && (Evaluated_characteristics.is_creature ev
+                 || (include_players && ev.is_planeswalker)) ->
+        Some (Action.Target.Permanent id)
+      | _ -> None)
+    in
+    ignore (damage_many (players @ permanents) n : int);
+    if include_players then sprintf "Dealt %d damage to each opponent and their creatures" n
+    else sprintf "Dealt %d damage to each opponent's creature" n
   | Deal_damage_each_creature n ->
-    Map.iteri eval ~f:(fun ~key:id ~data:ev ->
-      if Evaluated_characteristics.is_creature ev
-      then ignore (damage (Permanent id) n : int));
+    let targets = creature_targets ~include_controller:(fun _ -> true) in
+    ignore (damage_many targets n : int);
     sprintf "Dealt %d damage to each creature" n
-  | Deal_damage_each_opp_creature n ->
-    List.iter t.battlefield ~f:(fun id ->
-      match Map.find eval id with
-      | Some ev
-        when (not (Seat.equal ev.controller controller))
-             && Evaluated_characteristics.is_creature ev ->
-        ignore
-          (deal_damage
-             t
-             ~source_id:(Some source_id)
-             ~source_controller:controller
-             ~source_name
-             ~target:(Permanent id)
-             ~amount:n
-             ~is_combat:false
-             ()
-           : int)
-      | _ -> ());
-    sprintf "Dealt %d damage to each opponent's creature" n
   | Destroy_target { cant_regenerate = _ } ->
     (match target with
      | Some (Permanent tid) ->
@@ -921,14 +919,8 @@ let rec resolve_effect
   | Great_work_damage ->
     (match target with
      | Some (Player opp) ->
-       let burn target =
-         ignore (deal_damage t ~source_id:(Some source_id) ~source_controller:controller
-           ~source_name:"The Great Work" ~target ~amount:3 ~is_combat:false () : int)
-       in
-       burn (Player opp);
-       Map.iteri eval ~f:(fun ~key:id ~data:ev ->
-         if Seat.equal ev.controller opp && Evaluated_characteristics.is_creature ev
-         then burn (Permanent id))
+       let creatures = creature_targets ~include_controller:(Seat.equal opp) in
+       ignore (damage_many ~name:"The Great Work" (Player opp :: creatures) 3 : int)
      | _ -> ());
     "Dealt 3 damage to opponent and their creatures"
   | Tezzeret_ultimate ->
@@ -1432,17 +1424,7 @@ let rec resolve_effect
     after_choice t (fun () ->
       if not (Seat.equal controller active) && List.length (player t active).hand >= 4
       then
-        ignore
-          (deal_damage
-             t
-             ~source_id:(Some source_id)
-             ~source_controller:controller
-             ~source_name
-             ~target:(Player active)
-             ~amount:2
-             ~is_combat:false
-             ()
-           : int));
+        ignore (damage (Player active) 2 : int));
     source_name
   | Debt_to_the_deathless ->
     let drain = Int.max 0 x_value * 2 in
@@ -1701,25 +1683,11 @@ let rec resolve_effect
      | Some o ->
        if source_present () then Cr_object.add_counters o Descent 2;
        let x = source_counters Descent in
-       List.iter (all_seats t) ~f:(fun s ->
-         if (player t s).alive
-         then (
-           Fn.apply_n_times
-             ~n:x
-             (fun () ->
-               ignore (create_token t ~controller:s Dsl.Token_spec.treasure : Cr_object.t))
-             ();
-           ignore
-             (deal_damage
-                t
-                ~source_id:(Some source_id)
-                ~source_controller:controller
-                ~source_name:"Descent into Avernus"
-                ~target:(Player s)
-                ~amount:x
-                ~is_combat:false
-                ()
-              : int)));
+       let seats = alive_seats t in
+       List.iter seats ~f:(fun s ->
+         Fn.apply_n_times ~n:x (fun () ->
+           ignore (create_token t ~controller:s Dsl.Token_spec.treasure : Cr_object.t)) ());
+       damage_players ~name:"Descent into Avernus" seats x;
        sprintf "Descent into Avernus (X=%d): Treasures & damage to all" x
      | None -> "Source gone")
   | Zedruu_upkeep ->
@@ -1884,18 +1852,7 @@ let rec resolve_effect
       Map.count eval ~f:(fun ev ->
         Seat.equal ev.controller controller && Evaluated_characteristics.is_artifact ev)
     in
-    List.iter (opponents_in_game t controller) ~f:(fun opp ->
-      ignore
-        (deal_damage
-           t
-           ~source_id:(Some source_id)
-           ~source_controller:controller
-           ~source_name:"Tezzeret, Master of the Bridge"
-           ~target:(Player opp)
-           ~amount:x
-           ~is_combat:false
-           ()
-         : int));
+    damage_players ~name:"Tezzeret, Master of the Bridge" (opponents_in_game t controller) x;
     gain_life t controller x ~reason:"Tezzeret, Master of the Bridge";
     sprintf "Tezzeret +2: dealt %d to each opponent and gained %d life" x x
   | Pendant_of_prosperity_activate ->

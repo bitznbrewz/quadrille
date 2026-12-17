@@ -230,6 +230,10 @@ let resolve_combat_damage_step t ~first_strike_only =
   (* CR 510.2. Freeze every assignment before applying any damage, even
      an unblocked hit or a hit that will require a replacement choice. *)
   let packets = ref [] in
+  (* CR 119.9–10, 702.15e. A source may damage several recipients at
+     once. Keep separate totals even when sources share a controller
+     and name. Each damage step starts a fresh event (CR 510.4). *)
+  let lifelink = ref Ids.Card_instance_id.Map.empty in
   let plan ?defender ?(trample = false)
       ((obj, ev) : Cr_object.t * Evaluated_characteristics.t) target amount =
     if amount > 0 then (
@@ -243,9 +247,12 @@ let resolve_combat_damage_step t ~first_strike_only =
           deal_damage t ~source_id:(Some obj.id) ~source_controller:ev.controller
             ~source_name ~target ~amount ~is_combat:true ~trample
             ~deathtouch:(Evaluated_characteristics.has_keyword ev Deathtouch)
-            ~lifelink:(Evaluated_characteristics.has_keyword ev Lifelink)
             ~is_commander:obj.is_commander ~commander_owner:obj.owner ()
         in
+        if dealt > 0 && Evaluated_characteristics.has_keyword ev Lifelink then
+          lifelink := Map.update !lifelink obj.id ~f:(function
+            | None -> source_name, dealt
+            | Some (name, n) -> name, n + dealt);
         if dealt > 0 then
           Option.iter defender ~f:(fun seat ->
             if Action.Target.equal target (Player seat) then (
@@ -258,6 +265,8 @@ let resolve_combat_damage_step t ~first_strike_only =
       packets := (obj.id, target, amount, deal) :: !packets)
   in
   let finish effects =
+    Map.iteri !lifelink ~f:(fun ~key:id ~data:(name, amount) ->
+      gain_life t (Map.find_exn eval id).controller amount ~reason:(name ^ " lifelink"));
     List.iter t.battlefield ~f:(fun id ->
       match Map.find eval id with
       | Some ev when String.equal ev.name "Nelly Borca, Impulsive Accuser"
