@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
 import { act } from 'react';
-import { createRoot } from 'react-dom/client';
 import type { ServerMsg } from '../protocol';
 import { OCAML_SERVER_MSG_FIXTURES } from './ocaml_wire_fixtures.generated';
 
@@ -33,6 +32,8 @@ test('disconnect clears private choices until the reconnecting viewer receives a
   Object.defineProperty(window.HTMLCanvasElement.prototype, 'getContext', { value: () => null });
   localStorage.setItem('quadrille-table:name', 'Alice');
   localStorage.setItem('quadrille-table:token:pod-42', 'tok_abc123');
+  // React checks input-event support when the renderer first loads.
+  const { createRoot } = await import('react-dom/client');
   const { App } = await import('../App');
   const { tableStore } = await import('../store/tableStore');
   const root = createRoot(document.getElementById('root')!);
