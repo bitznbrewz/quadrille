@@ -190,6 +190,8 @@ type choice_continuation =
 module Opening = struct
   type seat_stage =
     | Decide
+    | Redraw
+    | Chosen of Ids.Card_instance_id.t list
     | Bottom of
         { hand : Ids.Card_instance_id.t list
         ; count : int
@@ -205,15 +207,11 @@ module Opening = struct
   let is_kept t seat =
     match t.stage.(Seat.to_int seat) with
     | Kept -> true
-    | Decide | Bottom _ -> false
+    | Decide | Redraw | Chosen _ | Bottom _ -> false
   ;;
 
   let bottom_count ~free_first m = if free_first then Int.max 0 (m - 1) else m
 
-  let can_mulligan ~free_first ~hand_len m =
-    let next_bottom = bottom_count ~free_first (m + 1) in
-    next_bottom < hand_len && hand_len > 0
-  ;;
 end
 
 (* CR 702.26g-i. Only a direct return is scheduled. Its indirect
@@ -551,8 +549,46 @@ let draw_opening_hand t seat =
       (emit t (Card_drawn { seat; card_name_private = o.oracle.name }) : Ids.Event_seq.t))
 ;;
 
-(* Sequential engine drivers still need one stable decision from [advance]. Each seat's
-   actual decision lives in [op.stage] independently of this prompt. *)
+(* CR 103.5, 800.6. Resolve a round after all declarations. Shuffle in
+   turn order so the shared random stream is independent of response timing.
+   Bottom selections stay private and take effect together before a player
+   may declare again. Recheck after a player leaves during setup too. *)
+let advance_opening_round t (op : Opening.t) =
+  let put_in_library ids =
+    List.iter ids ~f:(fun id ->
+      let obj = obj_exn t id in
+      obj.zone <- Library;
+      obj.visibility <- Hidden_from_all)
+  in
+  if not (Array.exists op.stage ~f:(function Decide -> true | _ -> false))
+  then
+    List.iter t.seats ~f:(fun seat ->
+      let idx = Seat.to_int seat in
+      match op.stage.(idx) with
+      | Redraw ->
+        let p = player t seat in
+        put_in_library p.hand;
+        p.library <- shuffle_ids t.rng (p.hand @ p.library);
+        p.hand <- [];
+        draw_opening_hand t seat;
+        let count = Opening.bottom_count ~free_first:op.free_first op.mulls.(idx) in
+        op.stage.(idx) <- (if count = 0 then Decide else Bottom { hand = p.hand; count })
+      | _ -> ());
+  if not (Array.exists op.stage ~f:(function Bottom _ -> true | _ -> false))
+  then
+    List.iter t.seats ~f:(fun seat ->
+      let idx = Seat.to_int seat in
+      match op.stage.(idx) with
+      | Chosen ids ->
+        let p = player t seat in
+        let chosen = Ids.Card_instance_id.Set.of_list ids in
+        p.hand <- List.filter p.hand ~f:(fun id -> not (Set.mem chosen id));
+        put_in_library ids;
+        p.library <- p.library @ ids;
+        op.stage.(idx) <- Decide
+      | _ -> ())
+;;
+
 let first_opening_prompt t (op : Opening.t) =
   List.find_map t.seats ~f:(fun seat ->
     let idx = Seat.to_int seat in
@@ -563,12 +599,9 @@ let first_opening_prompt t (op : Opening.t) =
             { header; min_choices = count; max_choices = count; options } )
     in
     match op.stage.(idx) with
-    | Kept -> None
+    | Kept | Redraw | Chosen _ -> None
     | Decide ->
-      let hand_len = List.length (player t seat).hand in
-      let can_mull =
-        Opening.can_mulligan ~free_first:op.free_first ~hand_len op.mulls.(idx)
-      in
+      let can_mull = not (List.is_empty (player t seat).hand) in
       let options = if can_mull then [ "Keep"; "Mulligan" ] else [ "Keep" ] in
       prompt "Opening hand: keep or mulligan?" 1 options
     | Bottom { hand; count } ->
@@ -579,6 +612,7 @@ let first_opening_prompt t (op : Opening.t) =
 ;;
 
 let refresh_opening_prompt t op =
+  advance_opening_round t op;
   t.pending_continuation <- None;
   t.pending_prompt <- first_opening_prompt t op;
   if Option.is_none t.pending_prompt

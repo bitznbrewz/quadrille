@@ -176,6 +176,45 @@ describe('rules prompt layers', () => {
     assert.ok(layer('.card-zoom') > layer('.opening-hand-backdrop'));
   });
 
+  it('describes a new mulligan round after bottoming, including a last mulligan to zero', () => {
+    const actions: RulesAction[] = [];
+    const show = (ids: number[]) => render(
+      <RulesPromptOverlay {...promptProps} onRulesAction={(a) => actions.push(a)}
+        prompt={['Opening_hand', {
+          stage: ['Decide'], hand_card_ids: ids, mulligans_taken: 7 - ids.length,
+          next_mulligan_free: false, can_mulligan: ids.length > 0, bottom_count: 0,
+        }]} />
+    );
+    show([11]);
+    assert.doesNotMatch(document.querySelector('.opening-hand-badge')!.textContent, /free/i);
+    assert.match(button('.opening-btn-keep').textContent, /^Keep 1/);
+    assert.match(button('.opening-btn-mull').textContent, /^Mulligan to 0/);
+    act(() => button('.opening-btn-mull').click());
+    const bottom = OCAML_RULES_PROMPT_FIXTURES.find((p) => p[0] === 'Opening_hand' && p[1].stage[0] === 'Bottom')!;
+    render(<RulesPromptOverlay {...promptProps} prompt={bottom} onRulesAction={() => {}} />);
+    assert.doesNotMatch(button('.opening-btn-keep').textContent, /keep/i);
+    assert.ok(button('.opening-btn-keep').disabled);
+    show([]);
+    assert.equal(document.querySelector('.opening-btn-mull'), null);
+    assert.match(button('.opening-btn-keep').textContent, /^Keep 0/);
+    act(() => button('.opening-btn-keep').click());
+    assert.deepEqual(actions, [
+      ['Choose_option_indices', { indices: [1] }], ['Choose_option_indices', { indices: [0] }],
+    ]);
+  });
+
+  it('names the pending opening declaration without listing players who already declared', () => {
+    const [self, other] = view.players;
+    const mulliganStatus = [
+      { seat: self.seat, mulligans_taken: 1, kept: false },
+      { seat: other.seat, mulligans_taken: 0, kept: false },
+    ];
+    render(<RulesPromptOverlay {...promptProps} view={{ ...view, priority: other.seat }}
+      mySeat={self.seat} prompt={null} mulliganStatus={mulliganStatus} onRulesAction={() => {}} />);
+    assert.equal(document.querySelector('.opening-waiting-pill')!.textContent,
+      `Opening hands · Waiting for ${other.name}…`);
+  });
+
   it('places target and combat actions above the compact stack sheet and hand', () => {
     render(
       <div className="ff-compact-portrait">

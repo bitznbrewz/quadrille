@@ -1425,7 +1425,7 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
   // an inspect zoom) is never also treated as a select / toggle on release.
   const cardPressRef = useRef<CardPress | null>(null);
 
-  // Other seats can redraw or keep while this player is choosing a bottom order.
+  // A different player's submission must not reset an unfinished bottom order.
   useEffect(() => {
     setBottomOrder([]);
     tableStore.setHovered(null);
@@ -1478,10 +1478,7 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
     return { lands, spells, avgMv, colors: Array.from(colors), buckets };
   }, [handItems]);
 
-  const keepCountAfterBottom = Math.max(0, handItems.length - bottomCount);
-  const nextMullKeepSize = nextMulliganFree
-    ? 7
-    : Math.max(1, handItems.length - (bottomCount + 1));
+  const nextMullSize = nextMulliganFree ? 7 : Math.max(0, handItems.length - 1);
 
   // Keyboard shortcuts: K = Keep, M = Mulligan, Enter = confirm bottom, Space = swallowed
   useEffect(() => {
@@ -1501,7 +1498,7 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
       const submitOnce = (indices: number[]) => {
         e.preventDefault();
         e.stopPropagation();
-        // A redraw is immediate. Holding M must not mulligan the next hand too.
+        // Holding M must not mulligan the next hand too.
         if (!e.repeat) onSubmit(indices);
       };
       if (!isBottomStage) {
@@ -1537,7 +1534,7 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
       ? nextMulliganFree
         ? 'Opening 7 · 1st Mulligan Free'
         : 'Opening 7'
-      : `Mulligan #${mulligansTaken}${bottomCount === 0 ? ' (Free)' : ` · Bottom ${bottomCount}`}`;
+      : `Mulligan #${mulligansTaken}${mulligansTaken === 1 && view.players.length >= 3 ? ' (Free)' : ''}`;
 
   const seatNameBySeat = (seat: Seat) =>
     view.players.find((p) => p.seat === seat)?.name ?? `Seat ${seat + 1}`;
@@ -1698,9 +1695,7 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
                 className="primary opening-btn-keep"
                 onClick={() => onSubmit([0])}
               >
-                {bottomCount > 0
-                  ? `Keep → choose ${bottomCount} to bottom`
-                  : `Keep ${handItems.length}`}
+                Keep {handItems.length}
                 <span className="opening-kbd-hint">K</span>
               </button>
               {canMulligan && (
@@ -1711,7 +1706,7 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
                 >
                   {nextMulliganFree
                     ? 'Mulligan (free)'
-                    : `Mulligan → keep ${nextMullKeepSize}`}
+                    : `Mulligan to ${nextMullSize}`}
                   <span className="opening-kbd-hint">M</span>
                 </button>
               )}
@@ -1723,7 +1718,7 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
               disabled={bottomOrder.length !== bottomCount}
               onClick={() => onSubmit(bottomOrder)}
             >
-              Bottom {bottomCount} · keep {keepCountAfterBottom}
+              Put {bottomCount} on bottom
             </button>
           )}
         </div>
@@ -1777,13 +1772,12 @@ export const RulesPromptOverlay: React.FC<RulesPromptOverlayProps> = ({
   }
 
   if (mulliganStatus.length > 0 && (!prompt || prompt[0] === 'Priority')) {
-    const waitingNames = mulliganStatus
-      .filter((s) => !s.kept)
-      .map((s) => view.players.find((p) => p.seat === s.seat)?.name ?? `Seat ${s.seat + 1}`);
-    if (waitingNames.length > 0) {
+    const waiting = mulliganStatus.find((s) => !s.kept && s.seat === view.priority);
+    if (waiting && waiting.seat !== mySeat) {
+      const name = view.players.find((p) => p.seat === waiting.seat)?.name ?? `Seat ${waiting.seat + 1}`;
       return (
         <div className="opening-waiting-pill" role="status">
-          <span>Opening hands · Waiting for {waitingNames.join(', ')}…</span>
+          <span>Opening hands · Waiting for {name}…</span>
         </div>
       );
     }

@@ -204,7 +204,13 @@ let invariant (t : t) : unit =
           let idx = Seat.to_int seat in
           match op.stage.(idx) with
           | Kept -> ()
-          | Decide -> assert (player t seat).alive
+          | Decide | Redraw -> assert (player t seat).alive
+          | Chosen ids ->
+            assert (player t seat).alive;
+            assert (List.length ids = Opening.bottom_count ~free_first:op.free_first op.mulls.(idx));
+            assert (not (List.contains_dup ids ~compare:Ids.Card_instance_id.compare));
+            List.iter ids ~f:(fun id ->
+              assert (List.mem (player t seat).hand id ~equal:Ids.Card_instance_id.equal))
           | Bottom { hand; count } ->
             assert (player t seat).alive;
             assert (count > 0 && count <= List.length hand);
@@ -866,23 +872,21 @@ module Inspect = struct
       let idx = Seat.to_int seat in
       let mulligans_taken = op.mulls.(idx) in
       match op.stage.(idx) with
-      | Kept -> None
+      | Kept | Redraw | Chosen _ -> None
+      | Decide when not (Option.exists t.pending_prompt ~f:(fun (s, _) -> Seat.equal s seat)) ->
+        None
       | Bottom { hand; count } ->
         Some (Opening_prompt.Bottom { mulligans_taken; bottom_count = count; hand_card_ids = hand })
       | Decide ->
         let hand_card_ids = (player t seat).hand in
-        let hand_len = List.length hand_card_ids in
-        let bottom_if_keep =
-          Int.min hand_len (Opening.bottom_count ~free_first:op.free_first mulligans_taken)
-        in
-        let can_mulligan =
-          Opening.can_mulligan ~free_first:op.free_first ~hand_len mulligans_taken
-        in
+        (* All previous mulligans, including bottoming, are complete.
+           A one-card hand may still mulligan to zero. *)
+        let can_mulligan = not (List.is_empty hand_card_ids) in
         Some
           (Opening_prompt.Keep_or_mull
              { mulligans_taken
              ; next_mulligan_free = op.free_first && mulligans_taken = 0 && can_mulligan
-             ; bottom_if_keep
+             ; bottom_if_keep = 0
              ; can_mulligan
              ; hand_card_ids
              }))

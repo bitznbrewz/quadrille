@@ -746,49 +746,50 @@ let%test_unit "Restart restores concurrent bottom choices and respects paused op
       apply_current session ~seat (Choose_option_indices { indices })
       |> Result.ok_or_failwith
     in
+    let restart session =
+      let persisted =
+        Rules_session.export_persisted_state session
+        |> Rules_session.Persisted_state.yojson_of_t
+        |> Rules_session.Persisted_state.t_of_yojson
+      in
+      Rules_session.close session;
+      let%bind restored =
+        Rules_session.restore
+          ~room_code
+          ~persisted
+          ~start_bots_auto_paused:false
+          ~on_update
+          ~on_bots_changed
+          ()
+        >>| Result.ok_or_failwith
+      in
+      let%map () = Rules_session.advance_until_human_or_done restored in
+      restored
+    in
     Rules_session.pause_bot session 2 |> Result.ok_or_failwith;
     let%bind () = Rules_session.advance_until_human_or_done session in
-    assert ((not (kept session 2)) && kept session 3);
-    List.iter [ 1; 0; 1; 0; 0 ] ~f:(fun seat -> choose session seat [ 1 ]);
-    choose session 1 [ 0 ];
-    choose session 0 [ 0 ];
-    let%bind () = Rules_session.advance_until_human_or_done session in
-    let before = List.map [ 0; 1 ] ~f:(state session) in
-    (match before with
-     | [ { pending_prompt = Some (Opening_hand { stage = Bottom; bottom_count = 2; _ })
-         ; _
-         }
-       ; { pending_prompt = Some (Opening_hand { stage = Bottom; bottom_count = 1; _ })
-         ; _
-         }
-       ] -> ()
-     | _ -> failwith "Expected two different bottom choices");
-    let persisted =
-      Rules_session.export_persisted_state session
-      |> Rules_session.Persisted_state.yojson_of_t
-      |> Rules_session.Persisted_state.t_of_yojson
-    in
-    Rules_session.close session;
-    let%bind restored =
-      Rules_session.restore
-        ~room_code
-        ~persisted
-        ~start_bots_auto_paused:false
-        ~on_update
-        ~on_bots_changed
-        ()
-      >>| Result.ok_or_failwith
-    in
-    let%bind () = Rules_session.advance_until_human_or_done restored in
+    choose session 0 [ 1 ];
+    choose session 1 [ 1 ];
+    let%bind paused = restart session in
+    assert (not (kept paused 2) && not (kept paused 3));
+    assert (Option.is_none (state paused 0).pending_prompt);
+    [%test_eq: int option] (Some 2) (state paused 0).awaiting_seat;
+    Rules_session.resume_bot paused 2 |> Result.ok_or_failwith;
+    let%bind () = Rules_session.advance_until_human_or_done paused in
+    choose paused 0 [ 1 ];
+    choose paused 1 [ 1 ];
+    let%bind () = Rules_session.advance_until_human_or_done paused in
+    let before = List.map [ 0; 1 ] ~f:(state paused) in
+    List.iter before ~f:(fun rs ->
+      match rs.pending_prompt with
+      | Some (Opening_hand { stage = Bottom; bottom_count = 1; _ }) -> ()
+      | _ -> failwith "Expected a private bottom choice");
+    let%bind restored = restart paused in
     assert (
       List.equal
         Protocol.Rules_state_view.equal
         before
         (List.map [ 0; 1 ] ~f:(state restored)));
-    assert (not (kept restored 2));
-    Rules_session.resume_bot restored 2 |> Result.ok_or_failwith;
-    let%bind () = Rules_session.advance_until_human_or_done restored in
-    assert (kept restored 2);
     choose restored 1 [ 6 ];
     assert (Option.is_none (state restored 1).pending_prompt);
     assert (
@@ -796,8 +797,19 @@ let%test_unit "Restart restores concurrent bottom choices and respects paused op
         Protocol.Rules_prompt.equal
         (state restored 0).pending_prompt
         (List.hd_exn before).pending_prompt);
+    let%bind restored = restart restored in
+    assert (Option.is_none (state restored 1).pending_prompt);
+    choose restored 0 [ 4 ];
+    let%bind () = Rules_session.advance_until_human_or_done restored in
+    choose restored 0 [ 1 ];
+    choose restored 1 [ 0 ];
+    let%bind () = Rules_session.advance_until_human_or_done restored in
+    (match (state restored 0).pending_prompt with
+     | Some (Opening_hand { stage = Bottom; bottom_count = 2; _ }) -> ()
+     | _ -> failwith "Expected two cards to bottom after the third mulligan");
     Rules_session.set_hold_priority restored ~seat:0 true |> Result.ok_or_failwith;
     choose restored 0 [ 4; 1 ];
+    choose restored 0 [ 0 ];
     let%bind () = Rules_session.advance_until_human_or_done restored in
     assert (List.is_empty (state restored 0).mulligan_status);
     let journal = Rules_session.export_replay_journal restored in

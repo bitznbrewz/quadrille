@@ -587,8 +587,8 @@ let apply_bot_fallback t (bot : bot_seat_state) action =
     t.on_bots_changed ()
 ;;
 
-(* Opening choices are independent. Drain ready bots in seat order, even when [advance] is
-   reporting a human or a paused bot as the first waiting seat. *)
+(* Declarations wait for earlier seats. Bottom choices are simultaneous,
+   so a bot can submit one even when a human has not yet chosen. *)
 let next_opening_bot t =
   Array.find_map t.bot_configs ~f:(function
     | Some bot when not bot.paused ->

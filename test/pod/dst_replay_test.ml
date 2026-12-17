@@ -928,22 +928,17 @@ let%expect_test "Replay_journal: interleaved opening mulligans round-trip and le
       ~decks
       ()
   in
-  (* Replay calls [advance] before every action. Live players can answer their
-     own prompts back-to-back while [advance] still points at Seat_0. *)
+  (* Public declarations are in turn order. Once both players have
+     redrawn, Seat 2 can answer its private bottom choice before Seat 0. *)
   let record seat action =
     Cr_engine.apply_action eng seat action |> Result.ok_or_failwith;
     Replay_journal.Recorder.record_action rec_ ~seat ~action ~expected_ok:true
   in
   List.iter
-    [ Seat.Seat_2, [ 1 ]
-    ; Seat_1, [ 1 ]
-    ; Seat_2, [ 1 ]
-    ; Seat_2, [ 0 ]
-    ; Seat_1, [ 0 ]
-    ; Seat_2, [ 4 ]
+    [ Seat.Seat_0, [ 1 ]; Seat_1, [ 0 ]; Seat_2, [ 1 ]; Seat_3, [ 0 ]
+    ; Seat_0, [ 1 ]; Seat_2, [ 1 ]; Seat_2, [ 4 ]
     ]
     ~f:(fun (seat, indices) -> record seat (Choose_option_indices indices));
-  let forced_mull_count = ref 0 in
   let rec loop () =
     match Cr_engine.advance eng with
     | Finished outcome -> outcome
@@ -959,20 +954,14 @@ let%expect_test "Replay_journal: interleaved opening mulligans round-trip and le
                ; can_mulligan
                ; hand_card_ids
                }) ->
-          (* Force Seat_0 to mulligan twice so both free + bottom-1 paths are exercised in DST *)
-          if Seat.equal seat Seat_0 && !forced_mull_count < 2 && can_mulligan
-          then (
-            incr forced_mull_count;
-            Action.Choose_option_indices [ 1 ])
-          else (
-            let view = Cr_engine.project_for_seat eng seat in
-            Heuristic_agent.decide_opening_hand
-              view
-              ~mulligans_taken
-              ~bottom_if_keep
-              ~can_mulligan
-              ~hand_card_ids
-              `Keep_or_mull)
+          let view = Cr_engine.project_for_seat eng seat in
+          Heuristic_agent.decide_opening_hand
+            view
+            ~mulligans_taken
+            ~bottom_if_keep
+            ~can_mulligan
+            ~hand_card_ids
+            `Keep_or_mull
         | Some (Bottom { mulligans_taken; bottom_count; hand_card_ids }) ->
           let view = Cr_engine.project_for_seat eng seat in
           Heuristic_agent.decide_opening_hand

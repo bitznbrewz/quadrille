@@ -2190,9 +2190,7 @@ let%expect_test "Rules_session H1: between-prompt and out-of-turn rejected human
     |}]
 ;;
 
-let%test_unit "Rules room broadcasts independent opening hands while bots finish \
-               immediately"
-  =
+let%test_unit "Rules room orders public declarations and shows each hand only to its owner" =
   Async.Thread_safe.block_on_async_exn (fun () ->
     let open Async in
     Log.Global.set_output [];
@@ -2268,39 +2266,44 @@ let%test_unit "Rules room broadcasts independent opening hands while bots finish
         first.send (Fill_bots_and_start_rules { seq = 3; engine = Heuristic });
         let%bind () =
           Deferred.List.iter clients ~how:`Sequential ~f:(fun c ->
-            wait_until ~label:"both bots kept" c ~f:(fun c ->
-              List.equal
-                Int.equal
-                (List.filter_map (state c).mulligan_status ~f:(fun s ->
-                   Option.some_if s.kept s.seat))
-                [ 2; 3 ]))
+            wait_until ~label:"first declaration" c ~f:(fun c ->
+              let rs = state c in
+              List.length rs.mulligan_status = 4
+              && Option.equal Int.equal rs.awaiting_seat (Some 0)))
         in
         let initial_first = check_hand first 0 0 in
-        let initial_second = check_hand second 1 0 in
+        let own_hand c seat =
+          let p = List.find_exn (view c).players ~f:(fun p -> p.seat = seat) in
+          List.map p.hand ~f:(fun obj -> obj.id)
+        in
+        let initial_second = own_hand second 1 in
+        assert (List.length initial_second = 7);
+        assert (Option.is_none (state second).pending_prompt);
         assert (Option.is_none (state spectator).pending_prompt);
         assert (List.for_all (view spectator).players ~f:(fun p -> List.is_empty p.hand));
+        let%bind () = choose first 4 1 in
+        let%bind () =
+          wait_until ~label:"second declaration" second ~f:(fun c ->
+            Option.is_some (state c).pending_prompt)
+        in
+        [%test_eq: int list] initial_first (own_hand first 0);
+        [%test_eq: int list] initial_second (check_hand second 1 0);
+        assert (Option.is_none (state first).pending_prompt);
+        assert (List.for_all (state second).mulligan_status ~f:(fun s ->
+          not s.kept && s.mulligans_taken = (if s.seat = 0 then 1 else 0)));
         let%bind () = choose second 3 1 in
+        let%bind () =
+          wait_until ~label:"first redraw" first ~f:(fun c ->
+            Option.is_some (state c).pending_prompt)
+        in
+        assert (not (List.equal Int.equal initial_first (check_hand first 0 1)));
+        let%bind () = choose first 5 0 in
+        let%bind () =
+          wait_until ~label:"second redraw" second ~f:(fun c ->
+            Option.is_some (state c).pending_prompt)
+        in
         assert (not (List.equal Int.equal initial_second (check_hand second 1 1)));
-        let%bind () =
-          wait_until ~label:"first sees redraw" first ~f:(fun c ->
-            List.exists (state c).mulligan_status ~f:(fun s ->
-              s.seat = 1 && s.mulligans_taken = 1 && not s.kept))
-        in
-        assert (List.equal Int.equal initial_first (check_hand first 0 0));
         let%bind () = choose second 4 0 in
-        assert (Option.is_none (state second).pending_prompt);
-        assert (Option.equal Int.equal (state second).awaiting_seat (Some 0));
-        let%bind () =
-          Deferred.List.iter clients ~how:`Sequential ~f:(fun c ->
-            wait_until ~label:"only first still deciding" c ~f:(fun c ->
-              List.equal
-                Int.equal
-                (List.filter_map (state c).mulligan_status ~f:(fun s ->
-                   Option.some_if (not s.kept) s.seat))
-                [ 0 ]))
-        in
-        assert (List.equal Int.equal initial_first (check_hand first 0 0));
-        let%bind () = choose first 4 0 in
         let%bind () =
           wait_until ~label:"turn 1 priority" first ~f:(fun c ->
             match (state c).pending_prompt with
@@ -2423,27 +2426,6 @@ let%expect_test "Rules_session London Mulligan: free #1, mulligan #2 + bottom 1,
       match rs3.pending_prompt with
       | Some
           (Opening_hand
-             { stage = Decide
-             ; mulligans_taken = 2
-             ; next_mulligan_free = false
-             ; can_mulligan = true
-             ; bottom_count = 1
-             ; hand_card_ids
-             }) -> List.length hand_card_ids = 7
-      | _ -> false
-    in
-    (* Keep -> Bottom stage with bottom_count = 1 *)
-    apply_current
-      session
-      ~seat:0
-      (Choose_option_indices { indices = [ 0 ] })
-    |> Result.ok_or_failwith;
-    let%bind () = Rules_session.advance_until_human_or_done session in
-    let rs4 = get_state () in
-    let r4_ok =
-      match rs4.pending_prompt with
-      | Some
-          (Opening_hand
              { stage = Bottom
              ; mulligans_taken = 2
              ; next_mulligan_free = false
@@ -2453,11 +2435,21 @@ let%expect_test "Rules_session London Mulligan: free #1, mulligan #2 + bottom 1,
              }) -> [%equal: int list] hand_card_ids (get_hand_ids ()) && List.length hand_card_ids = 7
       | _ -> false
     in
-    (* Bottom index 3 -> advances to Turn 1 Main 1 Priority (6 kept + 1 Turn 1 draw = 7 cards in 4p) *)
-    apply_current
-      session
-      ~seat:0
-      (Choose_option_indices { indices = [ 3 ] })
+    let hand = get_hand_ids () in
+    apply_current session ~seat:0 (Choose_option_indices { indices = [ 3 ] })
+    |> Result.ok_or_failwith;
+    let%bind () = Rules_session.advance_until_human_or_done session in
+    let rs4 = get_state () in
+    let r4_ok =
+      match rs4.pending_prompt with
+      | Some (Opening_hand { stage = Decide; mulligans_taken = 2; can_mulligan = true;
+                             bottom_count = 0; hand_card_ids; _ }) ->
+        [%equal: int list] hand_card_ids (get_hand_ids ())
+        && [%equal: int list] hand_card_ids (List.filteri hand ~f:(fun i _ -> i <> 3))
+      | _ -> false
+    in
+    (* Keeping six advances to turn one. The normal draw makes seven. *)
+    apply_current session ~seat:0 (Choose_option_indices { indices = [ 0 ] })
     |> Result.ok_or_failwith;
     let%bind () = Rules_session.advance_until_human_or_done session in
     let rs5 = get_state () in

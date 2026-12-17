@@ -191,6 +191,8 @@ type choice_continuation =
 module Opening : sig
   type seat_stage =
     | Decide
+    | Redraw
+    | Chosen of Ids.Card_instance_id.t list
     | Bottom of
         { hand : Ids.Card_instance_id.t list
         ; count : int
@@ -205,7 +207,6 @@ module Opening : sig
 
   val is_kept : t -> Seat.t -> bool
   val bottom_count : free_first:bool -> int -> int
-  val can_mulligan : free_first:bool -> hand_len:int -> int -> bool
 end
 
 (* CR 702.26g-i. Only a direct return is scheduled. Its indirect

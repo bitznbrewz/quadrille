@@ -84,8 +84,9 @@ module Inspect : sig
   val hold_priority : t -> Seat.t -> bool
   val set_hold_priority : t -> Seat.t -> bool -> unit
 
-  (** During mulligans, [pending_prompt] and [advance] report the first undecided seat
-      in seat order. Every seat with an [opening_prompt] can act immediately. *)
+  (** Declarations follow turn order. During simultaneous bottom selections
+      each seat with an [opening_prompt] may act, and [advance] reports the
+      first outstanding choice in seat order. *)
   val pending_prompt : t -> (Seat.t * Action.Prompt_kind.t) option
   val opening_prompt : t -> Seat.t -> Opening_prompt.t option
   val mulligan_status : t -> (Seat.t * int * bool) list

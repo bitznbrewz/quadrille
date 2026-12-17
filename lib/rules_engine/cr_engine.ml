@@ -480,12 +480,6 @@ let valid_option_indices ~min_choices ~max_choices ~option_count indices =
 let apply_opening_action t (op : Opening.t) seat (action : Action.t) =
   let idx = Seat.to_int seat in
   let p = player t seat in
-  let put_in_library ids =
-    List.iter ids ~f:(fun id ->
-      let o = obj_exn t id in
-      o.zone <- Library;
-      o.visibility <- Hidden_from_all)
-  in
   let keep ~bottomed =
     op.stage.(idx) <- Kept;
     ignore
@@ -495,11 +489,8 @@ let apply_opening_action t (op : Opening.t) seat (action : Action.t) =
   let result =
     match Inspect.opening_prompt t seat, action with
     | None, _ -> reject t seat "No opening decision for this seat"
-    | ( Some (Keep_or_mull { bottom_if_keep; hand_card_ids; _ })
-      , Choose_option_indices [ 0 ] ) ->
-      if bottom_if_keep = 0
-      then keep ~bottomed:0
-      else op.stage.(idx) <- Bottom { hand = hand_card_ids; count = bottom_if_keep };
+    | Some (Keep_or_mull { mulligans_taken; _ }), Choose_option_indices [ 0 ] ->
+      keep ~bottomed:(Opening.bottom_count ~free_first:op.free_first mulligans_taken);
       Ok ()
     | ( Some (Keep_or_mull { can_mulligan; mulligans_taken; next_mulligan_free; _ })
       , Choose_option_indices [ 1 ] ) ->
@@ -511,10 +502,7 @@ let apply_opening_action t (op : Opening.t) seat (action : Action.t) =
         ignore
           (emit t (Mulligan_taken { seat; mulligans_taken; free = next_mulligan_free })
            : Ids.Event_seq.t);
-        put_in_library p.hand;
-        p.library <- shuffle_ids t.rng (p.hand @ p.library);
-        p.hand <- [];
-        draw_opening_hand t seat;
+        op.stage.(idx) <- Redraw;
         Ok ())
     | Some (Bottom { hand_card_ids; bottom_count; _ }), Choose_option_indices indices
       when valid_option_indices
@@ -522,12 +510,7 @@ let apply_opening_action t (op : Opening.t) seat (action : Action.t) =
              ~max_choices:bottom_count
              ~option_count:(List.length hand_card_ids)
              indices ->
-      let chosen = List.map indices ~f:(List.nth_exn hand_card_ids) in
-      let chosen_set = Ids.Card_instance_id.Set.of_list chosen in
-      p.hand <- List.filter p.hand ~f:(fun id -> not (Set.mem chosen_set id));
-      put_in_library chosen;
-      p.library <- p.library @ chosen;
-      keep ~bottomed:bottom_count;
+      op.stage.(idx) <- Chosen (List.map indices ~f:(List.nth_exn hand_card_ids));
       Ok ()
     | Some _, Choose_option_indices _ ->
       reject t seat "Invalid option indices for Choose_options"

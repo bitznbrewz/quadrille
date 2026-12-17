@@ -83,3 +83,84 @@ let%test_unit "CR 103.8a,c and 800.7. Howling Mine triggers only in an actual dr
       [%test_eq: int] (if duel then 7 else 9) (List.length (I.hand t starter));
       I.check_hidden_info_invariant t)
 ;;
+
+let ids objects = List.map objects ~f:(fun (o : Cr_types.Cr_object.t) -> o.id)
+let choose t seat indices = act t seat (Choose_option_indices indices)
+
+let reject t seat indices =
+  let prompts = List.map (I.seats t) ~f:(I.opening_prompt t) in
+  let cards () =
+    List.map (I.seats t) ~f:(fun s -> ids (I.hand t s), ids (I.library t s))
+  in
+  let before = cards () in
+  assert (Result.is_error (Cr_engine.apply_action t seat (Choose_option_indices indices)));
+  [%test_eq: I.Opening_prompt.t option list]
+    prompts
+    (List.map (I.seats t) ~f:(I.opening_prompt t));
+  [%test_eq: (Ids.Card_instance_id.t list * Ids.Card_instance_id.t list) list]
+    before
+    (cards ());
+  I.check_hidden_info_invariant t
+;;
+
+let%test_unit "CR 103.5. In a duel only the starter declares first and nobody redraws \
+               early"
+  =
+  let t = start [ Seat_1; Seat_3 ] in
+  let before seat = ids (I.hand t seat) in
+  let h1 = before Seat_1
+  and h3 = before Seat_3 in
+  reject t Seat_3 [ 1 ];
+  choose t Seat_1 [ 1 ];
+  [%test_eq: Ids.Card_instance_id.t list] h1 (before Seat_1);
+  reject t Seat_1 [ 1 ];
+  choose t Seat_3 [ 1 ];
+  assert (not (List.equal Ids.Card_instance_id.equal h1 (before Seat_1)));
+  assert (not (List.equal Ids.Card_instance_id.equal h3 (before Seat_3)));
+  let a = before Seat_1
+  and b = before Seat_3 in
+  choose t Seat_3 [ 4 ];
+  assert (Option.is_none (I.opening_prompt t Seat_3));
+  [%test_eq: Ids.Card_instance_id.t list] b (before Seat_3);
+  reject t Seat_3 [ 0 ];
+  choose t Seat_1 [ 2 ];
+  List.iter
+    [ Seat.Seat_1, a, 2; Seat_3, b, 4 ]
+    ~f:(fun (seat, hand, index) ->
+      [%test_eq: Ids.Card_instance_id.t]
+        (List.nth_exn hand index)
+        (List.last_exn (I.library t seat)).id;
+      [%test_eq: int] 6 (List.length (I.hand t seat)));
+  choose t Seat_1 [ 0 ];
+  choose t Seat_3 [ 0 ];
+  assert (List.is_empty (I.mulligan_status t));
+  I.check_hidden_info_invariant t
+;;
+
+let%test_unit "CR 103.5, 800.6. Players may mulligan to zero and cannot go further" =
+  List.iter
+    [ [ Seat.Seat_0; Seat_2 ]; [ Seat_0; Seat_1; Seat_3 ]; Seat.all ]
+    ~f:(fun seats ->
+      let t = start seats in
+      let free = if List.length seats > 2 then 1 else 0 in
+      for n = 1 to 7 + free do
+        choose t Seat_0 [ 1 ];
+        if n = 1 then List.iter (List.tl_exn seats) ~f:(fun s -> choose t s [ 0 ]);
+        let count = n - free in
+        if count > 0
+        then (
+          let indices = List.init count ~f:(fun i -> 6 - i) in
+          let hand = ids (I.hand t Seat_0) in
+          choose t Seat_0 indices;
+          let library = ids (I.library t Seat_0) in
+          [%test_eq: Ids.Card_instance_id.t list]
+            (List.map indices ~f:(List.nth_exn hand))
+            (List.drop library (List.length library - count)));
+        [%test_eq: int] (7 - count) (List.length (I.hand t Seat_0))
+      done;
+      reject t Seat_0 [ 1 ];
+      choose t Seat_0 [ 0 ];
+      [%test_eq: int] 99 (List.length (I.library t Seat_0));
+      assert (List.is_empty (I.mulligan_status t));
+      I.check_hidden_info_invariant t)
+;;
