@@ -116,6 +116,7 @@ module Persisted_state : sig
     ; chat_messages : Chat_message.t list
     ; expected_outcome : Quadrille_protocol.Event.Game_outcome.t option
     ; snapshot_step_count : int option
+    ; snapshot_step_digest : string option
     ; snapshot_engine_event_count : int option
     ; snapshot_event_digest : string option
     }

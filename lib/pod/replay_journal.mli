@@ -40,6 +40,10 @@ module Recorded_step : sig
   [@@deriving sexp, bin_io, compare, equal, yojson]
 end
 
+(** Check the recorded inputs as well as the emitted events. Two different
+    private decisions may have an identical event trace. *)
+val compute_step_digest : Recorded_step.t list -> string
+
 (** Returns [false] only for runner-injected audit/telemetry payloads
     ([Decision_recorded], [Deal_agreed], [Deal_status_changed]) and [true] for all 20
     deterministic [Cr_engine] gameplay event payloads. *)

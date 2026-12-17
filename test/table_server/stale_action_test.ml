@@ -158,13 +158,46 @@ let%test_unit "A response to Expressive Iteration cannot choose the next card, e
         S.verify_replay_journal ~check_invariants:true journal |> Result.ok_or_failwith
       in
       [%test_eq: string] journal.final_event_digest report.digest;
+      let snapshot = S.export_persisted_state t in
       S.close t;
-      return ()
+      return snapshot
     in
-    let%bind () = check t 1 80 in
+    let%bind mountain = check t 1 80 in
     let%bind restored =
       S.restore ~room_code ~persisted ~on_update ~on_bots_changed ()
       >>| Result.ok_or_failwith
     in
-    check restored 0 48)
+    let%bind island = check restored 0 48 in
+    (* The final cards differ despite the same visible gameplay events. *)
+    assert (Option.is_some mountain.snapshot_event_digest);
+    [%test_eq: string option] mountain.snapshot_event_digest island.snapshot_event_digest;
+    let restore persisted =
+      S.restore ~room_code ~persisted ~on_update ~on_bots_changed ()
+    in
+    let reject persisted =
+      match%map restore persisted with
+      | Ok session ->
+        S.close session;
+        failwith "Restored altered choices with a matching event digest"
+      | Error msg -> assert (String.is_substring msg ~substring:"step")
+    in
+    let%bind () = reject { mountain with steps = island.steps } in
+    let%bind () = reject { mountain with steps = persisted.steps } in
+    (* A snapshot can precede a valid suffix replayed from the room log. *)
+    let%bind intact =
+      restore { persisted with steps = island.steps } >>| Result.ok_or_failwith
+    in
+    let player = List.find_exn (view intact).players ~f:(fun p -> p.seat = 0) in
+    [%test_eq: int] 48 (List.hd_exn player.exile).id;
+    S.close intact;
+    let legacy =
+      match S.Persisted_state.yojson_of_t island with
+      | `Assoc fields ->
+        S.Persisted_state.t_of_yojson
+          (`Assoc (List.Assoc.remove fields "snapshot_step_digest" ~equal:String.equal))
+      | _ -> failwith "Expected persisted room"
+    in
+    assert (Option.is_none legacy.snapshot_step_digest);
+    let%map old = restore legacy >>| Result.ok_or_failwith in
+    S.close old)
 ;;

@@ -156,6 +156,7 @@ module Persisted_state = struct
     ; chat_messages : Chat_message.t list [@yojson.default []]
     ; expected_outcome : P_event.Game_outcome.t option [@yojson.default None]
     ; snapshot_step_count : int option [@yojson.default None]
+    ; snapshot_step_digest : string option [@yojson.default None]
     ; snapshot_engine_event_count : int option [@yojson.default None]
     ; snapshot_event_digest : string option [@yojson.default None]
     }
@@ -1942,16 +1943,14 @@ let compute_trace_prefix_digest (trace : (int * P_event.Payload.t) list) : strin
 let export_persisted_state t : Persisted_state.t =
   let steps = Quadrille_pod.Replay_journal.Recorder.steps t.recorder in
   let expected_outcome = Cr_engine.Inspect.outcome t.engine in
-  let snapshot_step_count, snapshot_engine_event_count, snapshot_event_digest =
+  let snapshot_engine_event_count, snapshot_event_digest =
     if t.in_flight_talk || Option.is_some t.resumed_pending_talk
-    then None, None, None
+    then None, None
     else (
       let trace =
         Quadrille_pod.Replay_journal.engine_event_trace (Cr_engine.events t.engine)
       in
-      ( Some (List.length steps)
-      , Some (List.length trace)
-      , Some (compute_trace_prefix_digest trace) ))
+      Some (List.length trace), Some (compute_trace_prefix_digest trace))
   in
   let seats =
     List.filter_map t.seats ~f:(fun ps ->
@@ -1987,7 +1986,8 @@ let export_persisted_state t : Persisted_state.t =
   ; steps
   ; chat_messages = List.rev t.chat_messages_rev
   ; expected_outcome
-  ; snapshot_step_count
+  ; snapshot_step_count = Some (List.length steps)
+  ; snapshot_step_digest = Some (Quadrille_pod.Replay_journal.compute_step_digest steps)
   ; snapshot_engine_event_count
   ; snapshot_event_digest
   }
@@ -1999,6 +1999,7 @@ let replay_recorded_steps_into_session
       ~(chat_messages : Persisted_state.Chat_message.t list)
       ~(expected_outcome : P_event.Game_outcome.t option)
       ~(snapshot_step_count : int option)
+      ~(snapshot_step_digest : string option)
       ~(snapshot_engine_event_count : int option)
       ~(snapshot_event_digest : string option)
   : (unit, string) Deferred.Result.t
@@ -2056,7 +2057,21 @@ let replay_recorded_steps_into_session
          emit_chats_at_step (idx + 1);
          loop (idx + 1) rest)
   in
-  match%map loop 0 steps with
+  (* A room log may extend a snapshot. Check exactly its saved prefix,
+     including actions with no visible event, before replaying the tail. *)
+  let replay =
+    match snapshot_step_digest, snapshot_step_count with
+    | None, _ -> loop 0 steps (* older snapshots *)
+    | Some _, None -> return (Error "Missing snapshot step count")
+    | Some _, Some n when n < 0 || n > total_steps ->
+      return (Error (sprintf "Invalid snapshot step count %d for %d steps" n total_steps))
+    | Some digest, Some n ->
+      let prefix = if n = total_steps then steps else List.take steps n in
+      if String.equal digest (Quadrille_pod.Replay_journal.compute_step_digest prefix)
+      then loop 0 steps
+      else return (Error (sprintf "Snapshot step digest mismatch at %d steps" n))
+  in
+  match%map replay with
   | Error _ as err -> err
   | Ok () ->
     let finalize_res =
@@ -2238,6 +2253,7 @@ let restore
          ~chat_messages:persisted.chat_messages
          ~expected_outcome:persisted.expected_outcome
          ~snapshot_step_count:persisted.snapshot_step_count
+         ~snapshot_step_digest:persisted.snapshot_step_digest
          ~snapshot_engine_event_count:persisted.snapshot_engine_event_count
          ~snapshot_event_digest:persisted.snapshot_event_digest
      with
