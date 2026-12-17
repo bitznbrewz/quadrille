@@ -321,16 +321,34 @@ let visible_library_top t seat =
   else None
 ;;
 
+(* CR 119.4, 119.8. Mana abilities may cost life. Unless the available
+   life could bind, avoid running a solver on each view. Taking damage
+   alone never prevents activating a mana ability. *)
+let open_mana_sources t seat =
+  let p = player t seat in
+  let pool = p.mana_pool in
+  let sources = untapped_mana_sources t seat in
+  let life_available = Cr_engine_targeting.payable_life p in
+  let life_cost_bound =
+    List.sum (module Int) sources ~f:(fun src ->
+      List.fold src.modes ~init:0 ~f:(fun cost -> function
+        | Produce_choice { life_cost; _ } -> Int.max cost life_cost
+        | _ -> cost))
+  in
+  if life_cost_bound <= life_available
+  then Cr_mana.total_available_mana ~pool ~sources
+  else
+    Cr_mana.max_affordable_x
+      ~pool ~sources ~life_available ~damage_loss:(mana_damage_loss t seat)
+      ~cost:(Cr_mana_cost.make ~x_count:1 []) ()
+;;
+
 let project_for_seat t for_seat : View.Seat_view.t =
   let eval = evaluate_battlefield t in
   let players =
     List.map (all_seats t) ~f:(fun s ->
       let p = player t s in
-      let open_mana_sources =
-        Cr_mana.total_available_mana
-          ~pool:p.mana_pool
-          ~sources:(untapped_mana_sources t s)
-      in
+      let open_mana_sources = open_mana_sources t s in
       let command_zone =
         List.map p.command_zone ~f:(fun id ->
           let c = obj_exn t id in
@@ -790,10 +808,7 @@ module Inspect = struct
   let outcome t = t.outcome
   let mana_pool t s = (player t s).mana_pool
 
-  let open_mana_sources t s =
-    let p = player t s in
-    Cr_mana.total_available_mana ~pool:p.mana_pool ~sources:(untapped_mana_sources t s)
-  ;;
+  let open_mana_sources = open_mana_sources
 
   let hand t s = List.map (player t s).hand ~f:(obj_exn t)
   let visible_library_top = visible_library_top

@@ -25,6 +25,8 @@ val effective_spell_cost
   -> pay_with_citadel_life:bool
   -> spell_cost
 
+val payable_life : player_state -> int
+
 val solve_mana_cost
   :  ?sources:Cr_mana.Mana_source.t list
   -> t
