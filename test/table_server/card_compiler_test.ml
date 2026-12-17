@@ -51,6 +51,110 @@ let%test_unit "Opponent damage includes planeswalkers only when requested" =
       assert (Result.is_error (lower 999)))
 ;;
 
+let%test_unit "Activation costs reject dropped payments and zero counter removal" =
+  let card = mk_card ~type_line:"Artifact" "Compiled payment" in
+  let lower cost =
+    sprintf {|{"activated":[{"cost":%s,"effect":{"kind":"draw"}}]}|} cost
+    |> Yojson.Safe.from_string
+    |> Card_compiler.lower_cr_dsl_json ~card
+  in
+  let def, _ =
+    lower {|{"mana":"{0}","pay_life":0,"tap_self":true,"sacrifice_creatures":0}|}
+    |> Result.ok_or_failwith
+  in
+  [%test_eq: Dsl.Activation_cost.t]
+    { Dsl.Activation_cost.empty with tap_self = true }
+    (List.hd_exn def.activated).cost;
+  List.iter
+    [ {|{"remove_counters":{"counter":"charge","count":0}}|}
+    ; {|{"remove_counters":{"counter":"charge","count":1.2}}|}
+    ; {|{"remove_counters":true}|}
+    ; {|{"tap_self":"true","pay_life":1}|}
+    ; {|{"tap":true,"pay_life":1}|}
+    ; {|{"tap_self":true,"tap_self":false}|}
+    ; {|{"tap_self":true,"mana":{"generic":1}}|}
+    ; {|{"tap_self":true,"pay_life":"{B}"}|}
+    ; {|{"tap_self":true,"sacrifice_creatures":0.5}|}
+    ]
+    ~f:(fun cost -> if Result.is_ok (lower cost) then failwith cost)
+;;
+
+let%test_unit "Optional payments retain their payer, amount and mana requirements" =
+  let card = mk_card ~type_line:"Enchantment" "Compiled payment" in
+  let lower kind fields =
+    sprintf
+      {|{"triggers":[{"event":"on_opp_casts_spell","optional_payment":{"kind":"%s",%s},"effect":{"kind":"draw"}}]}|}
+      kind
+      fields
+    |> Yojson.Safe.from_string
+    |> Card_compiler.lower_cr_dsl_json ~card
+  in
+  let payment kind fields =
+    let def, _ = lower kind fields |> Result.ok_or_failwith in
+    (List.hd_exn def.triggers).optional_payment
+  in
+  let prevent = "affected_player_may_pay_to_prevent"
+  and resolve = "controller_may_pay_to_resolve"
+  and hybrid = "controller_may_pay_hybrid_to_resolve" in
+  [%test_eq: Dsl.Trigger_payment.t option]
+    (Some (Affected_player_may_pay_to_prevent 0))
+    (payment prevent {|"amount":0|});
+  [%test_eq: Dsl.Trigger_payment.t option]
+    (Some (Controller_may_pay_hybrid_to_resolve (W, B)))
+    (payment hybrid {|"c1":"W","c2":"B"|});
+  List.iter
+    [ prevent, {|"amount":"{B}"|}
+    ; resolve, {|"amount":"{W/B}"|}
+    ; resolve, {|"amount":1.9|}
+    ; resolve, {|"mana":"{B}"|}
+    ; resolve, {|"c1":"W","c2":"B"|}
+    ; hybrid, {|"c1":"W","c2":"B","amount":2|}
+    ; hybrid, {|"c1":"W","c2":"C"|}
+    ; hybrid, {|"c1":"B","c2":"B"|}
+    ]
+    ~f:(fun (kind, fields) -> if Result.is_ok (lower kind fields) then failwith fields)
+;;
+
+let%test_unit "An invalid counterspell payment cannot become unconditional" =
+  let card = mk_card ~type_line:"Instant" ~is_permanent:false "Compiled counter" in
+  let lower amount =
+    sprintf
+      {|{"spell_target":"target_spell","spell_effect":{"kind":"counter_target_spell","unless_pay":%s}}|}
+      amount
+    |> Yojson.Safe.from_string
+    |> Card_compiler.lower_cr_dsl_json ~card
+  in
+  assert (Result.is_ok (lower "0"));
+  assert (Result.is_error (lower {|"{U}"|}))
+;;
+
+let%test_unit "Compiled costs reject unsupported mana symbols instead of changing them" =
+  let card = mk_card ~type_line:"Instant" ~is_permanent:false "Compiled cost" in
+  let lower fields =
+    sprintf {|{"spell_effect":{"kind":"draw"},%s}|} fields
+    |> Yojson.Safe.from_string
+    |> Card_compiler.lower_cr_dsl_json ~card
+  in
+  let def, _ =
+    lower {|"flashback":"{W/B}{C}{U/P}","cycling":"{0}"|} |> Result.ok_or_failwith
+  in
+  let open Quadrille_rules.Cr_types in
+  [%test_eq: Cr_mana_cost.t option]
+    (Some (Cr_mana_cost.make ~colorless:1 ~hybrid:[ W, B ] ~phyrexian:[ U ] []))
+    def.flashback;
+  [%test_eq: Cr_mana_cost.t option] (Some Cr_mana_cost.zero) def.cycling;
+  List.iter
+    [ {|"flashback":"{S}"|}
+    ; {|"cycling":"{2/R}"|}
+    ; {|"flashback":"{C/G}"|}
+    ; {|"cycling":"{U/B/P}"|}
+    ; {|"flashback":2|}
+    ; {|"additional_life_or_discard":"{B}"|}
+    ; {|"additional_pay_x_life":"true"|}
+    ]
+    ~f:(fun fields -> if Result.is_ok (lower fields) then failwith fields)
+;;
+
 let%expect_test "Deterministic fast-path compilation for basic lands, creatures, and \
                  dual lands"
   =
@@ -1918,4 +2022,97 @@ let%test_unit "Rules-deck import reports unsupported Oracle clauses separately f
   let oracle = Rules_deck.card_ref_to_enriched_oracle bears in
   assert (Dsl.Coverage_tier.is_fallback (Dsl.lookup oracle).coverage);
   assert (Dsl.Coverage_tier.is_full (Dsl.lookup ~extra_defs oracle).coverage)
+;;
+
+let%test_unit "Outer duplicate keys cannot hide supplied costs or optional payments" =
+  let artifact = mk_card ~type_line:"Artifact" "Compiled source" in
+  let instant = mk_card ~type_line:"Instant" ~is_permanent:false "Compiled spell" in
+  let cases =
+    [ ( artifact
+      , {|{"activated":[{"cost":{"tap_self":true},"cost":{"mana":"{B}"},"effect":{"kind":"draw"}}]}|}
+      )
+    ; ( artifact
+      , {|{"triggers":[{"event":"on_etb_self","optional_payment":null,"optional_payment":{"kind":"controller_may_pay_to_resolve","amount":1},"effect":{"kind":"draw"}}]}|}
+      )
+    ; ( artifact
+      , {|{"mana_abilities":[{"kind":"colored_amount","colors":["U"],"life_cost":0,"life_cost":2}]}|}
+      )
+    ; ( instant
+      , {|{"spell_target":"target_spell","spell_effect":{"kind":"counter_target_spell","unless_pay":null,"unless_pay":"{U}"}}|}
+      )
+    ; instant, {|{"spell_effect":{"kind":"draw"},"cycling":"{0}","cycling":"{G}"}|}
+    ; ( instant
+      , {|{"spell_effect":{"kind":"draw"},"additional_life_or_discard":1,"additional_life_or_discard":3}|}
+      )
+    ]
+  in
+  List.iter cases ~f:(fun (card, raw) ->
+    match Card_compiler.lower_cr_dsl_json ~card (Yojson.Safe.from_string raw) with
+    | Error msg when String.is_substring msg ~substring:"Duplicate" -> ()
+    | _ -> failwith raw)
+;;
+
+let%test_unit "Reject lost mana source costs and fractional or colored generic modifiers" =
+  let card = mk_card ~type_line:"Artifact" "Compiled source" in
+  let lower raw = Card_compiler.lower_cr_dsl_json ~card (Yojson.Safe.from_string raw) in
+  List.iter
+    [ {|{"mana_abilities":[{"kind":"any_color","life_cost":2}]}|}
+    ; {|{"mana_abilities":[{"kind":"simple_colors","colors":["U"],"sacrifice_self":true}]}|}
+    ; {|{"mana_abilities":[{"kind":"colorless","self_damage":"{U}"}]}|}
+    ; {|{"mana_abilities":[{"kind":"colored_amount","colors":["U"],"life_cost":0.5}]}|}
+    ; {|{"statics":[{"kind":"attack_tax_fixed","amount":"{U}"}]}|}
+    ; {|{"statics":[{"kind":"attack_tax_fixed","amount":0.5}]}|}
+    ; {|{"statics":[{"kind":"cost_reduction","card_types":["Instant"],"amount":"{U}"}]}|}
+    ; {|{"statics":[{"kind":"cost_reduction_white","amount":1.5}]}|}
+    ; {|{"statics":[{"kind":"cost_reduction_instants_sorceries","amount":false}]}|}
+    ]
+    ~f:(fun raw -> if Result.is_ok (lower raw) then failwith raw);
+  let def, _ =
+    lower
+      {|{"mana_abilities":[{"kind":"colored_amount","colors":["U"],"life_cost":2,"sacrifice_self":true}],"statics":[{"kind":"attack_tax_fixed","amount":1e0},{"kind":"cost_reduction_white","amount":1.0}]}|}
+    |> Result.ok_or_failwith
+  in
+  [%test_eq: Dsl.Mana_ability_spec.t list]
+    [ Colored_amount
+        { colors = [ U ]
+        ; amount = 1
+        ; any_color = false
+        ; life_cost = 2
+        ; sacrifice_self = true
+        }
+    ]
+    def.mana_abilities;
+  [%test_eq: Dsl.Static_def.t list]
+    [ Attack_tax_fixed 1; Cost_reduction_white 1 ]
+    def.statics
+;;
+
+let%test_unit "Generic mana overflow is rejected across explicit cost routes" =
+  let artifact = mk_card ~type_line:"Artifact" "Compiled source" in
+  let instant = mk_card ~type_line:"Instant" ~is_permanent:false "Compiled spell" in
+  let check cost ~accepted =
+    let cases =
+      [ ( artifact
+        , sprintf
+            {|{"activated":[{"cost":{"tap_self":true,"mana":"%s"},"effect":{"kind":"draw"}}]}|}
+            cost )
+      ; instant, sprintf {|{"spell_effect":{"kind":"draw"},"cycling":"%s"}|} cost
+      ; instant, sprintf {|{"spell_effect":{"kind":"draw"},"flashback":"%s"}|} cost
+      ; ( instant
+        , sprintf
+            {|{"spell_effect":{"kind":"draw"},"channel":{"cost":"%s","effect":{"kind":"draw"}}}|}
+            cost )
+      ; ( instant
+        , sprintf
+            {|{"spell_effect":{"kind":"draw"},"overload":{"cost":"%s","effect":{"kind":"draw"}}}|}
+            cost )
+      ]
+    in
+    List.iter cases ~f:(fun (card, json) ->
+      let result = Card_compiler.lower_cr_dsl_json ~card (Yojson.Safe.from_string json) in
+      if Bool.(Result.is_ok result <> accepted) then failwith json)
+  in
+  check "{1}{1}" ~accepted:true;
+  check (sprintf "{%d}{1}" Int.max_value) ~accepted:false;
+  check (sprintf "{%d}{%d}{2}" Int.max_value Int.max_value) ~accepted:false
 ;;

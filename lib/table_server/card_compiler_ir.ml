@@ -231,12 +231,71 @@ let parse_mana_symbol_opt (s : string) : Cr_types.Mana_symbol.t option =
     Option.map (parse_proto_color_opt other) ~f:(fun c -> Cr_types.Mana_symbol.Color c)
 ;;
 
+(* Yojson preserves duplicate keys. Reject ambiguity before any first-match
+   lookup, including the container of a payment or a nested modal branch. *)
+let rec check_unique_fields (json : Yojson.Safe.t) =
+  match json with
+  | `Assoc fields ->
+    (match List.find_a_dup (List.map fields ~f:fst) ~compare:String.compare with
+     | Some key -> Error (sprintf "Duplicate field %S" key)
+     | None ->
+       List.fold_result fields ~init:() ~f:(fun () (_, value) -> check_unique_fields value))
+  | `List items ->
+    List.fold_result items ~init:() ~f:(fun () value -> check_unique_fields value)
+  | _ -> Ok ()
+;;
+
+(* A missing component can have a default. A supplied payment must survive
+   lowering with the same meaning. *)
+let check_payment_keys label obj allowed =
+  match obj with
+  | `Assoc fields ->
+    (match List.find fields ~f:(fun (key, _) -> not (List.mem allowed key ~equal:String.equal)) with
+     | Some (key, _) -> Error (sprintf "Unsupported %s field %S" label key)
+     | None -> Ok ())
+  | _ -> Error (label ^ " must be an object")
+;;
+
+let payment_int obj key ~default =
+  let error = key ^ " must be an integer" in
+  match json_field obj key with
+  | None -> Ok default
+  | Some (`Int n) -> Ok n
+  | Some (`Float f) when Float.is_integer f ->
+    Result.of_option (Float.iround_towards_zero f) ~error
+  | Some (`String s) when String.for_all (String.strip s) ~f:Char.is_digit ->
+    Result.of_option (Int.of_string_opt (String.strip s)) ~error
+  | _ -> Error error
+;;
+
+let payment_bool obj key =
+  match json_field obj key with
+  | None -> Ok false
+  | Some (`Bool b) -> Ok b
+  | _ -> Error (key ^ " must be a boolean")
+;;
+
+let optional_payment_int obj key =
+  match json_field obj key with
+  | None | Some `Null -> Ok None
+  | Some _ -> Result.map (payment_int obj key ~default:0) ~f:Option.some
+;;
+
 let parse_cr_mana_cost_str (s : string) : (Cr_types.Cr_mana_cost.t, string) Result.t =
   let trimmed = String.strip s in
-  if String.is_empty trimmed || String.equal trimmed "{0}" || String.equal trimmed "0"
+  if String.is_empty trimmed
+  then Error "Empty mana cost, use {0} for zero"
+  else if String.equal trimmed "{0}" || String.equal trimmed "0"
   then Ok Cr_types.Cr_mana_cost.zero
   else (
     match Core_mana.Cost.of_string trimmed with
+    (* The CR mana type cannot preserve these payment alternatives. *)
+    | Ok c
+      when c.snow > 0
+           || List.exists c.special_pips ~f:(function
+             | Two_brid _ | Colorless_hybrid _ | Hybrid_phyrexian _ -> true
+             | Hybrid _ | Phyrexian _ -> false) ->
+      Error (sprintf "Unsupported mana cost %S" trimmed)
     | Ok c -> Ok (Cr_types.Cr_mana_cost.of_core c)
     | Error err ->
       Error (sprintf "Invalid mana cost %S: %s" trimmed (Error.to_string_hum err)))
@@ -405,9 +464,12 @@ let parse_land_etb (json : Yojson.Safe.t) : (Dsl.Land_etb_condition.t, string) R
 ;;
 
 let parse_mana_ability (obj : Yojson.Safe.t) : (Dsl.Mana_ability_spec.t, string) Result.t =
+  let open Result.Let_syntax in
+  let fields keys = check_payment_keys "mana ability" obj ("kind" :: keys) in
   match json_string_opt obj "kind" |> Option.map ~f:String.lowercase with
   | None -> Error "mana_ability missing 'kind'"
   | Some "simple_colors" ->
+    let%bind () = fields [ "colors" ] in
     let colors =
       parse_string_list obj "colors"
       |> List.filter_map ~f:parse_proto_color_opt
@@ -417,10 +479,12 @@ let parse_mana_ability (obj : Yojson.Safe.t) : (Dsl.Mana_ability_spec.t, string)
     then Error "simple_colors mana ability requires at least one color"
     else Ok (Dsl.Mana_ability_spec.Simple_colors colors)
   | Some "colorless" ->
-    let amount = json_int_opt obj "amount" |> Option.value ~default:1 in
-    let self_damage = json_int_opt obj "self_damage" |> Option.value ~default:0 in
+    let%bind () = fields [ "amount"; "self_damage" ] in
+    let%bind amount = payment_int obj "amount" ~default:1 in
+    let%bind self_damage = payment_int obj "self_damage" ~default:0 in
     Ok (Dsl.Mana_ability_spec.Colorless { amount; self_damage })
   | Some "pain" ->
+    let%bind () = fields [ "colors" ] in
     let colors =
       parse_string_list obj "colors" |> List.filter_map ~f:parse_proto_color_opt
     in
@@ -428,6 +492,7 @@ let parse_mana_ability (obj : Yojson.Safe.t) : (Dsl.Mana_ability_spec.t, string)
     then Error "pain mana ability requires colors"
     else Ok (Dsl.Mana_ability_spec.Pain colors)
   | Some "horizon" ->
+    let%bind () = fields [ "colors" ] in
     let colors =
       parse_string_list obj "colors" |> List.filter_map ~f:parse_proto_color_opt
     in
@@ -435,6 +500,7 @@ let parse_mana_ability (obj : Yojson.Safe.t) : (Dsl.Mana_ability_spec.t, string)
     then Error "horizon mana ability requires colors"
     else Ok (Dsl.Mana_ability_spec.Horizon colors)
   | Some "signet" ->
+    let%bind () = fields [ "c1"; "c2" ] in
     (match
        ( Option.bind (json_string_opt obj "c1") ~f:parse_proto_color_opt
        , Option.bind (json_string_opt obj "c2") ~f:parse_proto_color_opt )
@@ -442,16 +508,24 @@ let parse_mana_ability (obj : Yojson.Safe.t) : (Dsl.Mana_ability_spec.t, string)
      | Some c1, Some c2 -> Ok (Dsl.Mana_ability_spec.Signet (c1, c2))
      | _ -> Error "signet requires valid c1 and c2 colors")
   | Some "filter" ->
+    let%bind () = fields [ "c1"; "c2" ] in
     (match
        ( Option.bind (json_string_opt obj "c1") ~f:parse_proto_color_opt
        , Option.bind (json_string_opt obj "c2") ~f:parse_proto_color_opt )
      with
      | Some c1, Some c2 -> Ok (Dsl.Mana_ability_spec.Filter (c1, c2))
      | _ -> Error "filter requires valid c1 and c2 colors")
-  | Some "command_tower" -> Ok Command_tower
-  | Some "exotic_orchard" -> Ok Exotic_orchard
-  | Some "any_color" -> Ok Any_color
+  | Some "command_tower" ->
+    let%map () = fields [] in
+    Dsl.Mana_ability_spec.Command_tower
+  | Some "exotic_orchard" ->
+    let%map () = fields [] in
+    Dsl.Mana_ability_spec.Exotic_orchard
+  | Some "any_color" ->
+    let%map () = fields [] in
+    Dsl.Mana_ability_spec.Any_color
   | Some "verge" ->
+    let%bind () = fields [ "always"; "conditional"; "requires" ] in
     let requires =
       parse_string_list obj "requires" |> List.filter_map ~f:parse_basic_land_type_opt
     in
@@ -463,6 +537,7 @@ let parse_mana_ability (obj : Yojson.Safe.t) : (Dsl.Mana_ability_spec.t, string)
        Ok (Dsl.Mana_ability_spec.Verge { always; conditional; requires })
      | _ -> Error "verge requires always, conditional, and requires basic land types")
   | Some "tainted" ->
+    let%bind () = fields [ "colors"; "requires" ] in
     let colors =
       parse_string_list obj "colors" |> List.filter_map ~f:parse_proto_color_opt
     in
@@ -470,17 +545,18 @@ let parse_mana_ability (obj : Yojson.Safe.t) : (Dsl.Mana_ability_spec.t, string)
      | Some requires when not (List.is_empty colors) ->
        Ok (Dsl.Mana_ability_spec.Tainted { colors; requires })
      | _ -> Error "tainted requires colors and requires basic land type")
-  | Some "treasure_sac" -> Ok Treasure_sac
+  | Some "treasure_sac" ->
+    let%map () = fields [] in
+    Dsl.Mana_ability_spec.Treasure_sac
   | Some "colored_amount" ->
+    let%bind () = fields [ "colors"; "amount"; "any_color"; "life_cost"; "sacrifice_self" ] in
     let colors =
       parse_string_list obj "colors" |> List.filter_map ~f:parse_proto_color_opt
     in
-    let amount = json_int_opt obj "amount" |> Option.value ~default:1 in
-    let any_color = json_bool_opt obj "any_color" |> Option.value ~default:false in
-    let life_cost = json_int_opt obj "life_cost" |> Option.value ~default:0 in
-    let sacrifice_self =
-      json_bool_opt obj "sacrifice_self" |> Option.value ~default:false
-    in
+    let%bind amount = payment_int obj "amount" ~default:1 in
+    let%bind any_color = payment_bool obj "any_color" in
+    let%bind life_cost = payment_int obj "life_cost" ~default:0 in
+    let%bind sacrifice_self = payment_bool obj "sacrifice_self" in
     Ok
       (Dsl.Mana_ability_spec.Colored_amount
          { colors; amount; any_color; life_cost; sacrifice_self })
@@ -610,7 +686,7 @@ let rec parse_effect (json : Yojson.Safe.t) : (Dsl.Effect.t, string) Result.t =
          let max_mv = json_int_opt json "max_mv" in
          Ok (Board_wipe_by_types { types; exile; opp_only; exclude_self; max_mv }))
      | Some "counter_target_spell" ->
-       let unless_pay = json_int_opt json "unless_pay" in
+       let%bind unless_pay = optional_payment_int json "unless_pay" in
        let arcane_denial =
          json_bool_opt json "arcane_denial" |> Option.value ~default:false
        in
@@ -913,21 +989,25 @@ let parse_trigger (obj : Yojson.Safe.t) : (Dsl.Trigger_def.t, string) Result.t =
     match json_field obj "optional_payment" with
     | None | Some `Null -> Ok None
     | Some (`Assoc _ as pobj) ->
+      let generic make =
+        let%bind () = check_payment_keys "optional_payment" pobj [ "kind"; "amount" ] in
+        let%map amt = payment_int pobj "amount" ~default:1 in
+        Some (make amt)
+      in
       (match json_string_opt pobj "kind" |> Option.map ~f:String.lowercase with
        | Some "affected_player_may_pay_to_prevent" ->
-         let amt = json_int_opt pobj "amount" |> Option.value ~default:1 in
-         Ok (Some (Dsl.Trigger_payment.Affected_player_may_pay_to_prevent amt))
+         generic (fun n -> Dsl.Trigger_payment.Affected_player_may_pay_to_prevent n)
        | Some "controller_may_pay_to_resolve" ->
-         let amt = json_int_opt pobj "amount" |> Option.value ~default:1 in
-         Ok (Some (Dsl.Trigger_payment.Controller_may_pay_to_resolve amt))
+         generic (fun n -> Dsl.Trigger_payment.Controller_may_pay_to_resolve n)
        | Some "controller_may_pay_hybrid_to_resolve" ->
+         let%bind () = check_payment_keys "optional_payment" pobj [ "kind"; "c1"; "c2" ] in
          (match
             ( Option.bind (json_string_opt pobj "c1") ~f:parse_proto_color_opt
             , Option.bind (json_string_opt pobj "c2") ~f:parse_proto_color_opt )
           with
-          | Some c1, Some c2 ->
+          | Some c1, Some c2 when not (P_card.Color.equal c1 c2) ->
             Ok (Some (Dsl.Trigger_payment.Controller_may_pay_hybrid_to_resolve (c1, c2)))
-          | _ -> Error "controller_may_pay_hybrid_to_resolve requires c1 and c2")
+          | _ -> Error "controller_may_pay_hybrid_to_resolve requires two distinct colors")
        | Some other -> Error (sprintf "Unknown optional_payment kind %S" other)
        | None -> Error "optional_payment missing 'kind'")
     | Some _ -> Error "optional_payment must be an object or null"
@@ -948,41 +1028,66 @@ let parse_activated (obj : Yojson.Safe.t) : (Dsl.Activated_ability_def.t, string
   let open Result.Let_syntax in
   let label = json_string_opt obj "label" |> Option.value ~default:"Activated ability" in
   let cost_json = Option.value (json_field obj "cost") ~default:(`Assoc []) in
+  let%bind () =
+    check_payment_keys
+      "activation cost"
+      cost_json
+      [ "mana"; "tap_self"; "sacrifice_self"; "sacrifice_artifacts"
+      ; "sacrifice_nonlands"; "sacrifice_creatures"; "pay_life"
+      ; "pay_commander_colors_life"; "discard_card"; "exile_gy_cards"
+      ; "remove_counters"; "sacrifice_token_named"
+      ]
+  in
   let%bind mana =
-    match json_string_opt cost_json "mana" with
+    match json_field cost_json "mana" with
     | None -> Ok Cr_types.Cr_mana_cost.zero
-    | Some s -> parse_cr_mana_cost_str s
+    | Some (`String s) -> parse_cr_mana_cost_str s
+    | Some _ -> Error "activation mana must be a string"
   in
-  let remove_counters =
+  let%bind remove_counters =
     match json_field cost_json "remove_counters" with
-    | None | Some `Null -> None
-    | Some rc_json ->
-      let ck =
-        json_string_opt rc_json "counter"
-        |> Option.value ~default:"plus_one"
-        |> parse_counter_kind
+    | None | Some `Null -> Ok None
+    | Some rc ->
+      let%bind () = check_payment_keys "remove_counters" rc [ "counter"; "count" ] in
+      let%bind kind =
+        match json_field rc "counter" with
+        | None -> Ok Cr_types.Counter_kind.Plus_one
+        | Some (`String s) when not (String.is_empty (String.strip s)) ->
+          Ok (parse_counter_kind s)
+        | Some _ -> Error "remove_counters.counter must be a nonempty string"
       in
-      let cnt = json_int_opt rc_json "count" |> Option.value ~default:1 in
-      Some (ck, cnt)
+      let%map n = payment_int rc "count" ~default:1 in
+      Some (kind, n)
   in
+  let%bind sacrifice_token_named =
+    match json_field cost_json "sacrifice_token_named" with
+    | None | Some `Null -> Ok None
+    | Some (`String s) when not (String.is_empty (String.strip s)) ->
+      Ok (Some (String.strip s))
+    | Some _ -> Error "sacrifice_token_named must be a nonempty string"
+  in
+  let%bind tap_self = payment_bool cost_json "tap_self" in
+  let%bind sacrifice_self = payment_bool cost_json "sacrifice_self" in
+  let%bind sacrifice_artifacts = payment_int cost_json "sacrifice_artifacts" ~default:0 in
+  let%bind sacrifice_nonlands = payment_int cost_json "sacrifice_nonlands" ~default:0 in
+  let%bind sacrifice_creatures = payment_int cost_json "sacrifice_creatures" ~default:0 in
+  let%bind pay_life = payment_int cost_json "pay_life" ~default:0 in
+  let%bind pay_commander_colors_life = payment_bool cost_json "pay_commander_colors_life" in
+  let%bind discard_card = payment_bool cost_json "discard_card" in
+  let%bind exile_gy_cards = payment_int cost_json "exile_gy_cards" ~default:0 in
   let cost : Dsl.Activation_cost.t =
     { mana
-    ; tap_self = json_bool_opt cost_json "tap_self" |> Option.value ~default:false
-    ; sacrifice_self =
-        json_bool_opt cost_json "sacrifice_self" |> Option.value ~default:false
-    ; sacrifice_artifacts =
-        json_int_opt cost_json "sacrifice_artifacts" |> Option.value ~default:0
-    ; sacrifice_nonlands =
-        json_int_opt cost_json "sacrifice_nonlands" |> Option.value ~default:0
-    ; sacrifice_creatures =
-        json_int_opt cost_json "sacrifice_creatures" |> Option.value ~default:0
-    ; pay_life = json_int_opt cost_json "pay_life" |> Option.value ~default:0
-    ; pay_commander_colors_life =
-        json_bool_opt cost_json "pay_commander_colors_life" |> Option.value ~default:false
-    ; discard_card = json_bool_opt cost_json "discard_card" |> Option.value ~default:false
-    ; exile_gy_cards = json_int_opt cost_json "exile_gy_cards" |> Option.value ~default:0
+    ; tap_self
+    ; sacrifice_self
+    ; sacrifice_artifacts
+    ; sacrifice_nonlands
+    ; sacrifice_creatures
+    ; pay_life
+    ; pay_commander_colors_life
+    ; discard_card
+    ; exile_gy_cards
     ; remove_counters
-    ; sacrifice_token_named = json_string_opt cost_json "sacrifice_token_named"
+    ; sacrifice_token_named
     }
   in
   let timing : Dsl.Activated_ability_def.timing =
@@ -1007,6 +1112,7 @@ let parse_activated (obj : Yojson.Safe.t) : (Dsl.Activated_ability_def.t, string
 ;;
 
 let parse_static (obj : Yojson.Safe.t) : (Dsl.Static_def.t, string) Result.t =
+  let open Result.Let_syntax in
   match obj with
   | `String s ->
     (match String.lowercase (String.strip s) with
@@ -1032,7 +1138,8 @@ let parse_static (obj : Yojson.Safe.t) : (Dsl.Static_def.t, string) Result.t =
     (match json_string_opt obj "kind" |> Option.map ~f:String.lowercase with
      | None -> Error "static missing 'kind'"
      | Some "attack_tax_fixed" ->
-       Ok (Attack_tax_fixed (json_int_opt obj "amount" |> Option.value ~default:2))
+       let%map amount = payment_int obj "amount" ~default:2 in
+       Dsl.Static_def.Attack_tax_fixed amount
      | Some "attack_tax_per_enchantment" -> Ok Attack_tax_per_enchantment
      | Some "no_max_hand_size" -> Ok No_max_hand_size
      | Some "max_hand_size_twenty" -> Ok Max_hand_size_twenty
@@ -1040,11 +1147,11 @@ let parse_static (obj : Yojson.Safe.t) : (Dsl.Static_def.t, string) Result.t =
      | Some "play_from_top_when_attached" -> Ok Play_from_top_when_attached
      | Some "play_artifacts_colorless_from_top" -> Ok Play_artifacts_colorless_from_top
      | Some "cost_reduction_instants_sorceries" ->
-       Ok
-         (Cost_reduction_instants_sorceries
-            (json_int_opt obj "amount" |> Option.value ~default:1))
+       let%map amount = payment_int obj "amount" ~default:1 in
+       Dsl.Static_def.Cost_reduction_instants_sorceries amount
      | Some "cost_reduction_white" ->
-       Ok (Cost_reduction_white (json_int_opt obj "amount" |> Option.value ~default:1))
+       let%map amount = payment_int obj "amount" ~default:1 in
+       Dsl.Static_def.Cost_reduction_white amount
      | Some "cost_reduction" ->
        let card_types =
          parse_string_list obj "card_types"
@@ -1053,8 +1160,8 @@ let parse_static (obj : Yojson.Safe.t) : (Dsl.Static_def.t, string) Result.t =
        let colors =
          parse_string_list obj "colors" |> List.filter_map ~f:parse_proto_color_opt
        in
-       let amount = json_int_opt obj "amount" |> Option.value ~default:1 in
-       Ok (Cost_reduction { card_types; colors; amount })
+       let%map amount = payment_int obj "amount" ~default:1 in
+       Dsl.Static_def.Cost_reduction { card_types; colors; amount }
      | Some "additional_land_drops" ->
        Ok (Additional_land_drops (json_int_opt obj "amount" |> Option.value ~default:1))
      | Some "enters_with_counters" ->
@@ -1113,6 +1220,7 @@ let lower_cr_dsl_json ~(card : Card_ref.t) (json : Yojson.Safe.t)
   : (Dsl.Card_def.t * string list, string) Result.t
   =
   let open Result.Let_syntax in
+  let%bind () = check_unique_fields json in
   let base_coverage : Dsl.Coverage_tier.t =
     match json_string_opt json "coverage" |> Option.map ~f:String.lowercase with
     | Some "partial" ->
@@ -1174,20 +1282,16 @@ let lower_cr_dsl_json ~(card : Card_ref.t) (json : Yojson.Safe.t)
       Some spec
     | Some _ -> Error "aura_target must be a string or null"
   in
-  let%bind flashback =
-    match json_string_opt json "flashback" with
-    | None -> Ok None
-    | Some s ->
+  let optional_mana_cost key =
+    match json_field json key with
+    | None | Some `Null -> Ok None
+    | Some (`String s) when not (String.is_empty (String.strip s)) ->
       let%map c = parse_cr_mana_cost_str s in
       Some c
+    | Some _ -> Error (key ^ " must be a mana cost or null")
   in
-  let%bind cycling =
-    match json_string_opt json "cycling" with
-    | None -> Ok None
-    | Some s ->
-      let%map c = parse_cr_mana_cost_str s in
-      Some c
-  in
+  let%bind flashback = optional_mana_cost "flashback" in
+  let%bind cycling = optional_mana_cost "cycling" in
   let%bind overload =
     match json_field json "overload" with
     | None | Some `Null -> Ok None
@@ -1236,13 +1340,9 @@ let lower_cr_dsl_json ~(card : Card_ref.t) (json : Yojson.Safe.t)
     | None -> Ok []
     | Some items -> List.map items ~f:parse_static |> Result.all
   in
-  let free_if_commander =
-    json_bool_opt json "free_if_commander" |> Option.value ~default:false
-  in
-  let additional_life_or_discard = json_int_opt json "additional_life_or_discard" in
-  let additional_pay_x_life =
-    json_bool_opt json "additional_pay_x_life" |> Option.value ~default:false
-  in
+  let%bind free_if_commander = payment_bool json "free_if_commander" in
+  let%bind additional_life_or_discard = optional_payment_int json "additional_life_or_discard" in
+  let%bind additional_pay_x_life = payment_bool json "additional_pay_x_life" in
   let mdfc_land = extract_mdfc_land_side card in
   let def : Dsl.Card_def.t =
     { name = String.strip card.name

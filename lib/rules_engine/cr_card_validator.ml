@@ -570,7 +570,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
     check_nonneg ~label:(label ^ ".cost.pay_life") ab.cost.pay_life;
     check_nonneg ~label:(label ^ ".cost.exile_gy_cards") ab.cost.exile_gy_cards;
     Option.iter ab.cost.remove_counters ~f:(fun (_, n) ->
-      check_nonneg ~label:(label ^ ".cost.remove_counters") n);
+      check_pos ~label:(label ^ ".cost.remove_counters") n);
     let sacrifice_kinds =
       List.count
         [ ab.cost.sacrifice_artifacts > 0; ab.cost.sacrifice_creatures > 0
