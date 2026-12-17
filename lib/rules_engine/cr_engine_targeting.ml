@@ -318,29 +318,45 @@ let top_permissions t seat =
   }
 ;;
 
-let activation_sources t seat (obj : Cr_object.t) (ab : Dsl.Activated_ability_def.t) =
-  List.filter (untapped_mana_sources t seat) ~f:(fun s ->
-    not (ab.cost.tap_self && Ids.Card_instance_id.equal s.source_id obj.id))
+(* CR 601.2g–h, 602.2b. Mana abilities precede payment. Protect each
+   resource still needed for the activation, without blocking unrelated
+   abilities on the same permanent. *)
+let activation_sources ?(reserved = []) t seat (obj : Cr_object.t) (ab : Dsl.Activated_ability_def.t) =
+  let cost = ab.cost in
+  let assume_tapped =
+    if cost.tap_self then Ids.Card_instance_id.Set.singleton obj.id else Ids.Card_instance_id.Set.empty
+  in
+  let reserved =
+    if cost.sacrifice_self || Option.is_some cost.remove_counters
+    then obj.id :: reserved else reserved
+  in
+  let counter_uses =
+    Option.bind cost.remove_counters ~f:(fun (kind, n) ->
+      Option.bind (counter_mana_ability (lookup_def t (Cr_object.current_face obj)))
+        ~f:(fun (spent, per_use, _, _) ->
+          Option.some_if (Counter_kind.equal kind spent) ((Cr_object.counter_count obj kind - n) / per_use)))
+  in
+  List.filter_map (untapped_mana_sources ~assume_tapped t seat) ~f:(fun source ->
+    if not (List.mem reserved source.source_id ~equal:Ids.Card_instance_id.equal)
+    then Some source
+    else (
+      let modes = List.filter_map source.modes ~f:(function
+        | Produce_choice { sacrifice_self = true; _ } -> None
+        | Nontapping m when Ids.Card_instance_id.equal obj.id source.source_id ->
+          let uses = Option.value counter_uses ~default:m.uses in
+          Option.some_if (uses > 0) (Cr_mana.Mana_mode.Nontapping { m with uses })
+        | mode -> Some mode)
+      in
+      Option.some_if (not (List.is_empty modes)) { source with modes }))
 ;;
 
 let activation_life_cost p (ab : Dsl.Activated_ability_def.t) =
   ab.cost.pay_life + if ab.cost.pay_commander_colors_life then List.length p.commander_colors else 0
 ;;
 
-let solve_activation ?(reserved = []) t seat (obj : Cr_object.t) (ab : Dsl.Activated_ability_def.t) ~x =
+let solve_activation ?reserved t seat (obj : Cr_object.t) (ab : Dsl.Activated_ability_def.t) ~x =
   let p = player t seat in
-  let reserved = if ab.cost.sacrifice_self then obj.id :: reserved else reserved in
-  let sources =
-    List.filter_map (activation_sources t seat obj ab) ~f:(fun source ->
-      if not (List.mem reserved source.source_id ~equal:Ids.Card_instance_id.equal)
-      then Some source
-      else (
-        let modes = List.filter source.modes ~f:(function
-          | Produce_choice { sacrifice_self = true; _ } -> false
-          | _ -> true)
-        in
-        Option.some_if (not (List.is_empty modes)) { source with modes }))
-  in
+  let sources = activation_sources ?reserved t seat obj ab in
   let life_due = activation_life_cost p ab in
   Cr_mana.solve_payment ~pool:p.mana_pool ~sources
     ~cost:ab.cost.mana ~x ~life_available:(payable_life p) ~life_due ~damage_loss:(mana_damage_loss t seat)
@@ -439,20 +455,45 @@ let activation_options t seat (obj : Cr_object.t) (ab : Dsl.Activated_ability_de
           in
           first @ last)
       in
-      if Cr_mana_cost.equal c.mana Cr_mana_cost.zero
+      if List.length ordered < n then []
+      else if Cr_mana_cost.equal c.mana Cr_mana_cost.zero
          || Option.is_some (solve_activation ~reserved:(List.take ordered n) t seat obj ab ~x:0)
       then ordered
       else (
-        (* CR 601.2g–h. With other sacrificial mana abilities, the first
-           permanent might be the only source of a required color. *)
-        match solve_activation t seat obj ab ~x:0 with
-        | None -> []
-        | Some plan ->
-          let spent, available = List.partition_tf ordered ~f:(fun id ->
-            List.exists plan.activations ~f:(fun act ->
-              act.sacrifice_self && Ids.Card_instance_id.equal id act.source_id))
-          in
-          if List.length available >= n then available @ spent else [])
+        (* An arbitrary mana plan may consume too many candidates, even
+           with a valid alternative. Such a plan must change at least one
+           of those sacrifices. Try protecting each distinct mode set,
+           sharing work across interchangeable sources such as Treasures. *)
+        let profiles = lazy (
+          activation_sources t seat obj ab
+          |> List.map ~f:(fun source ->
+            let losses = List.filter_map source.modes ~f:(function
+              | Produce_choice { self_damage; _ } when self_damage > 0 ->
+                Some (mana_damage_loss t seat source.source_id self_damage)
+              | _ -> None)
+            in
+            source.source_id, (source.modes, losses))
+          |> Ids.Card_instance_id.Map.of_alist_exn)
+        in
+        let seen = Hash_set.Poly.create () in
+        let rec search reserved =
+          let key = List.sort reserved ~compare:Ids.Card_instance_id.compare in
+          if Hash_set.mem seen key then None
+          else (
+            Hash_set.add seen key;
+            Option.bind (solve_activation ~reserved t seat obj ab ~x:0) ~f:(fun plan ->
+              let spent, available = List.partition_tf ordered ~f:(fun id ->
+                List.exists plan.activations ~f:(fun act ->
+                  act.sacrifice_self && Ids.Card_instance_id.equal id act.source_id))
+              in
+              if List.length available >= n then Some (available @ spent)
+              else (
+                let profile id = Map.find_exn (force profiles) id in
+                List.stable_dedup spent ~compare:(fun a b ->
+                  [%compare: Cr_mana.Mana_mode.t list * int list] (profile a) (profile b))
+                |> List.find_map ~f:(fun id -> search (id :: reserved)))))
+        in
+        Option.value (search []) ~default:[])
     in
     let p = player t seat in
     let groups = List.filter_opt
