@@ -831,8 +831,10 @@ let untapped_mana_sources
                    ; tap_self = true
                    }
                  :: !modes)));
-      (* CR 302.6: A creature cannot activate a {T} mana ability while summoning sick
-         unless it has Haste. *)
+      (* CR 302.6, 106.12. Urza can tap even a new artifact creature.
+         This does not activate a {T} ability of that artifact. *)
+      if (not tapped) && has_urza && Evaluated_characteristics.is_artifact ev
+      then modes := Cr_mana.Mana_mode.Tap_without_symbol (Color U) :: !modes;
       let final_modes =
         if not (summoning_sick obj ev)
         then !modes
@@ -840,23 +842,8 @@ let untapped_mana_sources
           List.filter !modes ~f:(function
             | Cr_mana.Mana_mode.Produce_choice { tap_self; _ }
             | Produce_pair { tap_self; _ }
-            | Filter_pair { tap_self; _ } -> not tap_self)
-      in
-      (* CR 302.6: Urza's "Tap an untapped artifact you control" does not use the
-         {T} symbol, so summoning-sick artifact creatures can still tap for {U}. *)
-      let final_modes =
-        if (not tapped) && has_urza && Evaluated_characteristics.is_artifact ev
-        then
-          Cr_mana.Mana_mode.Produce_choice
-            { options = [ Color U ]
-            ; amount = 1
-            ; life_cost = 0
-            ; self_damage = 0
-            ; sacrifice_self = false
-            ; tap_self = true
-            }
-          :: final_modes
-        else final_modes
+            | Filter_pair { tap_self; _ } -> not tap_self
+            | Tap_without_symbol _ -> true)
       in
       if List.is_empty final_modes
       then None

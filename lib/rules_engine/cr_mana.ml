@@ -23,6 +23,8 @@ module Mana_mode = struct
         ; color_b : Card.Color.t
         ; tap_self : bool
         }
+    | Tap_without_symbol of Mana_symbol.t
+        (** Tap this permanent as a cost of a mana ability without {T}, e.g. Urza. *)
   [@@deriving sexp, compare, equal]
 end
 
@@ -134,18 +136,21 @@ module Mana_source = struct
     List.fold t.modes ~init:0 ~f:(fun acc -> function
       | Produce_choice { amount; _ } -> Int.max acc amount
       | Produce_pair { activation_generic; _ } -> Int.max acc (2 - activation_generic)
-      | Filter_pair _ -> Int.max acc 1)
+      | Filter_pair _ | Tap_without_symbol _ -> Int.max acc 1)
   ;;
 end
 
 module Source_activation = struct
+  type tap_cost = No_tap | Tap_symbol | Tap_without_symbol
+  [@@deriving sexp, compare, equal]
+
   type t =
     { source_id : Ids.Card_instance_id.t
     ; produced : Mana_symbol.t list
     ; life_cost : int
     ; self_damage : int
     ; sacrifice_self : bool
-    ; tap_self : bool
+    ; tap_cost : tap_cost
     }
   [@@deriving sexp, compare, equal]
 end
@@ -388,6 +393,7 @@ let can_reserve_color (src : Mana_source.t) (col : Card.Color.t) =
       amount > 0 && List.mem options (Mana_symbol.Color col) ~equal:Mana_symbol.equal
     | Produce_pair { first; second; activation_generic = 0; _ } ->
       Card.Color.equal first col || Card.Color.equal second col
+    | Tap_without_symbol sym -> Mana_symbol.equal sym (Color col)
     | Produce_pair _ | Filter_pair _ -> false)
 ;;
 
@@ -450,13 +456,24 @@ let unused_mana output ~amount used =
     List.init (Int.max 0 (amount - List.length used)) ~f:(fun _ -> List.hd_exn choices)
 ;;
 
+(* CR 106.12. Both kinds of tap consume the same resource. Carry the
+   chosen cost through the flow graph, even for identical outputs. *)
+let own_tap_cost tap_self = if tap_self then Source_activation.Tap_symbol else No_tap
+
+let requires_tap = function
+  | Source_activation.No_tap -> false
+  | Tap_symbol | Tap_without_symbol -> true
+;;
+
 let direct_modes (src : Mana_source.t) =
   List.filter_map src.modes ~f:(function
     | Produce_choice { options; amount; life_cost; self_damage; sacrifice_self; tap_self }
       when amount > 0 && not (List.is_empty options) ->
-      Some (Flexible options, amount, life_cost, self_damage, sacrifice_self, tap_self)
+      Some (Flexible options, amount, life_cost, self_damage, sacrifice_self, own_tap_cost tap_self)
     | Produce_pair { first; second; activation_generic = 0; tap_self } ->
-      Some (Pair (Color first, Color second), 2, 0, 0, false, tap_self)
+      Some (Pair (Color first, Color second), 2, 0, 0, false, own_tap_cost tap_self)
+    | Tap_without_symbol sym ->
+      Some (Flexible [ sym ], 1, 0, 0, false, Source_activation.Tap_without_symbol)
     | _ -> None)
 ;;
 
@@ -764,20 +781,20 @@ let solve_network
           if lo_counts.(ci) > 0 && can_reserve_color src col
           then ignore (Mcmf.add_edge g ~from:snode ~to_:leave_open_sinks.(ci) ~cap:1 ~cost:0 : Mcmf.edge));
       let mode_recs =
-        List.filter_map dmodes ~f:(fun (options, amount, life_cost, self_damage, sacrifice_self, tap_self) ->
+        List.filter_map dmodes ~f:(fun (options, amount, life_cost, self_damage, sacrifice_self, tap_cost) ->
           if forbid_one_life_sources && life_cost > 0
           then None
           else (
             let pen =
               (if multi then 5 else 10 + (List.length (symbols options) * 3))
-              + (if not tap_self then 40 else 0)
+              + (if requires_tap tap_cost then 0 else 40)
               + (if sacrifice_self then 1000 else 0)
               + life_penalty budget id ~amount life_cost self_damage
             in
             let mnode = Mcmf.add_node g in
             ignore (Mcmf.add_edge g ~from:snode ~to_:mnode ~cap:amount ~cost:pen : Mcmf.edge);
             let sym_edges = production_edges g ~from:mnode ~bus:bus.(0) options amount in
-            Some (options, amount, life_cost, self_damage, sacrifice_self, tap_self, sym_edges)))
+            Some (options, amount, life_cost, self_damage, sacrifice_self, tap_cost, sym_edges)))
       in
       if not (List.is_empty mode_recs)
       then direct_records := (src, mode_recs) :: !direct_records;
@@ -785,7 +802,7 @@ let solve_network
       then (
         (* Vivi's mana ability leaves its tap available for convoke. *)
         if not (List.is_empty dmodes)
-           && List.for_all dmodes ~f:(fun (_, _, _, _, sac, tap) -> not (sac || tap))
+           && List.for_all dmodes ~f:(fun (_, _, _, _, sac, tap) -> not (sac || requires_tap tap))
         then add_tap_options ~from_node:(unit_node ()) ~id ~penalty:5
         else if not multi then add_tap_options ~from_node:snode ~id ~penalty:5)));
   let add_nonmana id =
@@ -839,7 +856,7 @@ let solve_network
               ; life_cost = lc
               ; self_damage = sd
               ; sacrifice_self = sac
-              ; tap_self = tap
+              ; tap_cost = tap
               }
               : Source_activation.t)
              :: !activations)));
@@ -853,7 +870,7 @@ let solve_network
             ; life_cost = 0
             ; self_damage = 0
             ; sacrifice_self = false
-            ; tap_self = s.tap_self
+            ; tap_cost = own_tap_cost s.tap_self
             }
             : Source_activation.t)
            :: !activations)
@@ -875,7 +892,7 @@ let solve_network
             ; life_cost = 0
             ; self_damage = 0
             ; sacrifice_self = false
-            ; tap_self = f.tap_self
+            ; tap_cost = own_tap_cost f.tap_self
             }
             : Source_activation.t)
            :: !activations)
@@ -953,7 +970,7 @@ let solve_with_life_budget
           not (List.is_empty single)
           || List.exists leave_open ~f:(can_reserve_color src)
           || ((improvise || Option.is_some convoke)
-              && List.exists multi ~f:(fun (_, _, _, _, sac, tap) -> sac || tap))
+              && List.exists multi ~f:(fun (_, _, _, _, sac, tap) -> sac || requires_tap tap))
         in
         if (not unit_option) && List.length multi = 1 then None
         else (
@@ -1492,6 +1509,7 @@ let total_available_mana ~pool ~(sources : Mana_source.t list) =
         List.fold s.modes ~init:0 ~f:(fun acc -> function
           | Produce_choice { amount; _ } -> Int.max acc amount
           | Produce_pair { activation_generic = 0; _ } -> Int.max acc 2
+          | Tap_without_symbol _ -> Int.max acc 1
           | _ -> acc))
   in
   let signet_bonus =

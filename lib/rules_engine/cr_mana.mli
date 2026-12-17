@@ -23,6 +23,8 @@ module Mana_mode : sig
         ; color_b : Card.Color.t
         ; tap_self : bool
         }
+    | Tap_without_symbol of Mana_symbol.t
+        (** Tap this permanent as a cost of a mana ability without {T}, e.g. Urza. *)
   [@@deriving sexp, compare, equal]
 end
 
@@ -44,13 +46,16 @@ module Mana_source : sig
 end
 
 module Source_activation : sig
+  type tap_cost = No_tap | Tap_symbol | Tap_without_symbol
+  [@@deriving sexp, compare, equal]
+
   type t =
     { source_id : Ids.Card_instance_id.t
     ; produced : Mana_symbol.t list
     ; life_cost : int
     ; self_damage : int
     ; sacrifice_self : bool
-    ; tap_self : bool
+    ; tap_cost : tap_cost
     }
   [@@deriving sexp, compare, equal]
 end

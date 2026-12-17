@@ -1683,18 +1683,19 @@ let execute_payment_plan t seat (plan : Cr_mana.Payment_plan.t) =
       if act.life_cost > 0 then (
         remaining_life := !remaining_life - act.life_cost;
         lose_life t seat act.life_cost ~reason:source_name ~is_payment:true ());
-      if act.tap_self then obj.tapped <- true
-      else (
-        let def = lookup_def t (Cr_object.current_face obj) in
-        Option.iter (counter_mana_ability def) ~f:(fun (kind, count, _, _) ->
-          ignore (Cr_object.remove_counters obj kind count : int)));
-
-      if String.equal obj.oracle.name "Vivi Ornitier"
-      then obj.activated_this_turn <- obj.activated_this_turn + 1;
-      if act.tap_self &&
-         List.exists (lookup_def t (Cr_object.current_face obj)).triggers ~f:(fun tr ->
-           Dsl.Trigger_event.equal tr.event On_self_tapped_for_mana)
-      then fire_triggers_for_event t ~event:On_self_tapped_for_mana ~only_source:obj.id ();
+      (match act.tap_cost with
+       | Tap_without_symbol -> obj.tapped <- true
+       | Tap_symbol ->
+         obj.tapped <- true;
+         if List.exists (lookup_def t (Cr_object.current_face obj)).triggers ~f:(fun tr ->
+              Dsl.Trigger_event.equal tr.event On_self_tapped_for_mana)
+         then fire_triggers_for_event t ~event:On_self_tapped_for_mana ~only_source:obj.id ()
+       | No_tap ->
+         let def = lookup_def t (Cr_object.current_face obj) in
+         Option.iter (counter_mana_ability def) ~f:(fun (kind, count, _, _) ->
+           ignore (Cr_object.remove_counters obj kind count : int));
+         if String.equal source_name "Vivi Ornitier"
+         then obj.activated_this_turn <- obj.activated_this_turn + 1);
       if act.self_damage > 0 then (
         let lifelink = mana_source_has_lifelink t obj.id in
         let dealt =

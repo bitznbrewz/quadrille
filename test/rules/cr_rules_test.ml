@@ -714,6 +714,11 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
                           let si = sym_to_i sym in
                           p2.(si) <- p2.(si) + amount;
                           if dfs nmask p2 (life_left - life_cost - self_damage) then found := true))
+                  | Tap_without_symbol sym ->
+                    let p2 = Array.copy p in
+                    let i = sym_to_i sym in
+                    p2.(i) <- p2.(i) + 1;
+                    if dfs nmask p2 life_left then found := true
                   | Produce_pair { first; second; activation_generic; _ } ->
                     if activation_generic = 0
                     then (
