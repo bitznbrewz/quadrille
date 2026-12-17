@@ -1620,7 +1620,7 @@ let total_available_mana ~pool ~(sources : Mana_source.t list) =
   base_mana + signet_bonus
 ;;
 
-(** Binary search for maximum affordable X (O(log X) calls instead of linear scan). *)
+(** Maximum affordable X after cost reductions and payments. *)
 let max_affordable_x
   ~pool
   ~sources
@@ -1649,25 +1649,28 @@ let max_affordable_x
           + life_symbol_count cost ~krrik_active)
          / cost.x_count)
     in
-    let rec bin_search lo hi best =
-      if lo > hi
-      then best
-      else (
-        let mid = lo + ((hi - lo) / 2) in
-        match
-          solve_payment
-            ~pool
-            ~sources
-            ~cost:(Cr_mana_cost.payable cost ~x:mid ~reduction)
-            ~life_available ~life_due ~damage_loss
-            ~krrik_active
-            ~delve_cards
-            ~improvise_artifacts
-            ~convoke_creatures
-            ()
-        with
-        | Some _ -> bin_search (mid + 1) hi mid
-        | None -> bin_search lo (mid - 1) best)
+    let can_pay ~life_available ~damage_loss x =
+      Option.is_some
+        (solve_payment
+           ~pool ~sources ~cost:(Cr_mana_cost.payable cost ~x ~reduction)
+           ~life_available ~life_due ~damage_loss ~krrik_active
+           ~delve_cards ~improvise_artifacts ~convoke_creatures ())
     in
-    bin_search 1 upper 0)
+    let rec maximum feasible lo hi =
+      if lo >= hi then lo
+      else (
+        let mid = hi - ((hi - lo) / 2) in
+        if feasible mid then maximum feasible mid hi else maximum feasible lo (mid - 1))
+    in
+    let actual = can_pay ~life_available ~damage_loss in
+    let gain = max_mana_life_gain ~damage_loss sources in
+    if gain = 0 then maximum actual 0 upper
+    else (
+      (* CR 601.2g–h. A larger X can fund a life payment by using another
+         mana ability. Binary search only the optimistic bound, granting all
+         possible life gains up front and ignoring damage. Then check the
+         actual activations from the top down, as for the X prompt. *)
+      let optimistic = can_pay ~life_available:(life_available + gain) ~damage_loss:(fun _ _ -> 0) in
+      let rec descend x = if x = 0 || actual x then x else descend (x - 1) in
+      descend (maximum optimistic 0 upper)))
 ;;

@@ -134,3 +134,42 @@ let%test_unit "CR 605.3. Mana crossing a Signet stage remains available above 10
     [%test_eq: int] 0 (Mana_pool.total (I.mana_pool t Seat_1));
     [%test_eq: string list] [ "Pay {0}" ] (choices t Seat_2))
 ;;
+
+let%test_unit "CR 601.2g. The first affordable X may lie above the midpoint" =
+  (* A second Tomb activation funds the life payment even if we keep one of its two mana.
+     Use a checked synthetic cost on Folio's activation. *)
+  let original = Cr_card_dsl.lookup (from_catalog "Folio of Fancies") in
+  let base = List.hd_exn original.activated in
+  let name = "Two Tombs" in
+  let oracle = Cr_rules_test.mk_card ~types:[ Artifact ] name in
+  let cost = { base.cost with mana = Cr_mana_cost.make ~x_count:1 []; pay_life = 5 } in
+  let ability = { base with cost; label = name; eff = Gain_life 1 } in
+  let def, _ =
+    Cr_engine.validate_card_def ~oracle { original with name; activated = [ ability ] }
+    |> Result.map_error ~f:(String.concat ~sep:" ")
+    |> Result.ok_or_failwith
+  in
+  List.iter [ 1; 2 ] ~f:(fun n ->
+    let t = engine ~extra_defs:(String.Map.singleton name def) () in
+    let put = A.put t in
+    let source = put oracle in
+    ignore (put (from_catalog "The Wind Crystal") : Cr_object.t);
+    let tombs =
+      List.init n ~f:(fun _ ->
+        let tomb = put (from_catalog "Ancient Tomb") in
+        Ability_target_test.give t tomb (Add_keyword Lifelink);
+        tomb)
+    in
+    I.set_life t Seat_0 2;
+    if n = 1
+    then assert (Option.is_none (A.find t source name))
+    else (
+      A.activate t source name;
+      [%test_eq: string list] [ "X = 4"; "X = 3" ] (choices t Seat_0);
+      choose t Seat_0 1;
+      assert (source.tapped && List.for_all tombs ~f:(fun tomb -> tomb.tapped));
+      [%test_eq: int] 1 (I.life t Seat_0);
+      [%test_eq: int] 1 (Mana_pool.total (I.mana_pool t Seat_0));
+      settle t;
+      [%test_eq: int] 3 (I.life t Seat_0)))
+;;
