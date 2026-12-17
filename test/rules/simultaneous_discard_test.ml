@@ -189,9 +189,15 @@ let%test_unit "Validated discards with real choices retain Full, negative counts
 
 let%test_unit "CR 601.2c. A target discard needs a player target, even in a sequence" =
   let oracle, def = spell (Target_player_discards 1) in
-  List.iter [ Target_spec.No_target; Target_creature ] ~f:(fun spell_target ->
-    assert (
-      Result.is_error (Cr_engine.validate_card_def ~oracle { def with spell_target })))
+  List.iter
+    [ Target_spec.No_target
+    ; Target_creature
+    ; Any_target
+    ; Any_target_dealt_damage_this_turn
+    ]
+    ~f:(fun spell_target ->
+      assert (
+        Result.is_error (Cr_engine.validate_card_def ~oracle { def with spell_target })))
 ;;
 
 let%test_unit "CR 609.3. Zero discards skip the prompt and excess discards stop at hand \
@@ -222,4 +228,36 @@ let%test_unit "CR 101.4. The active opponent chooses first on a different caster
     submit t s [ List.hd_exn (I.hand t s) ]);
   settle t;
   [%test_eq: int] 41 (I.life t Seat_2)
+;;
+
+let%test_unit "CR 601.2h. Bitter Triumph can discard either of two physical copies" =
+  List.iter [ false; true ] ~f:(fun first ->
+    let t = engine () in
+    let target = I.put_on_battlefield t ~owner:Seat_1 (from_catalog "Grizzly Bears") in
+    let add name = I.put_in_hand t ~owner:Seat_0 (from_catalog name) in
+    let a = add "Opt"
+    and b = add "Opt" in
+    let spell = add "Bitter Triumph" in
+    I.add_mana t Seat_0 (Color B) 2;
+    cast ~target:(Permanent target.id) t Seat_0 spell;
+    let pending = decision t in
+    let options =
+      match pending with
+      | Seat_0, Choose_options { options; _ } -> options
+      | _ -> failwith "Expected additional casting costs"
+    in
+    assert (not (List.contains_dup options ~compare:String.compare));
+    let chosen, other = if first then a, b else b, a in
+    let index = Cleanup_discard_test.discard_index options chosen in
+    let pay = Action.Choose_option_indices [ index ] in
+    assert (Result.is_error (Cr_engine.apply_action t Seat_1 pay));
+    [%test_eq: Seat.t * Action.Prompt_kind.t] pending (decision t);
+    assert (Zone.equal a.zone Hand && Zone.equal b.zone Hand);
+    [%test_eq: int] 2 (I.mana_pool t Seat_0).b;
+    act t Seat_0 pay;
+    assert (Zone.equal chosen.zone Graveyard && Zone.equal other.zone Hand);
+    [%test_eq: int] 0 (I.mana_pool t Seat_0).b;
+    settle t;
+    [%test_eq: int] 40 (I.life t Seat_0);
+    [%test_eq: Zone.t] Graveyard target.zone)
 ;;

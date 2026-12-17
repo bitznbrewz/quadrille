@@ -272,7 +272,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       | Target_player_discards n ->
         check_nonneg ~label:(label ^ ".Target_player_discards") n;
         (match target with
-         | Any_player | Opponent_player | Any_target | Any_target_dealt_damage_this_turn -> ()
+         | Any_player | Opponent_player -> ()
          | _ -> add_error (label ^ ".Target_player_discards requires a player target"))
       | Wheel { each_player = _; draw } ->
         check_nonneg ~label:(label ^ ".Wheel.draw") draw

@@ -408,7 +408,8 @@ let finish_cast_spell
       if use_retrace || (Option.is_some def.additional_life_or_discard && not (List.is_empty discardable))
       then (
         let life = Option.value def.additional_life_or_discard ~default:0 in
-        let options = List.map discardable ~f:(fun id -> "Discard " ^ (obj_exn t id).oracle.name) in
+        let options = List.map discardable ~f:(fun id ->
+          sprintf "Discard %s (#%d)" (obj_exn t id).oracle.name (Ids.Card_instance_id.to_int id)) in
         let payment = if use_retrace then None else payment_with_life life in
         let options = if Option.is_none payment then options
                       else options @ [ sprintf "Pay %d life" life ] in
