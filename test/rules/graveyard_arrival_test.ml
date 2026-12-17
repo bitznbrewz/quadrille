@@ -100,3 +100,57 @@ let%test_unit "CR 614.6. A replacement into exile never creates a graveyard arri
   [%test_eq: Zone.t] Exile bear.zone;
   [%test_eq: int] 40 (I.life t Seat_1)
 ;;
+
+let starfall t ~gift =
+  let spell = I.put_in_hand t ~owner:Seat_0 (from_catalog "Starfall Invocation") in
+  I.add_mana t Seat_0 (Color W) 5;
+  cast t Seat_0 spell;
+  Cr_rules_test.Activation_test.choose t [ (if gift then "Seat_1" else "No gift") ];
+  spell
+;;
+
+let observe_starfall ~archer ~gift =
+  List.iter [ false; true ] ~f:(fun first ->
+    let t = engine () in
+    let observer () =
+      if archer
+      then put t Seat_0 "Poison-Tip Archer"
+      else (
+        let asc = put t Seat_0 "Bloodchief Ascension" in
+        Cr_object.add_counters asc Quest 3;
+        animate t asc;
+        asc)
+    in
+    let victim () = put t Seat_1 "Grizzly Bears" in
+    let source, bear =
+      if first
+      then (
+        let s = observer () in
+        s, victim ())
+      else (
+        let b = victim () in
+        observer (), b)
+    in
+    let spell = starfall t ~gift in
+    ignore
+      (until t (fun () -> Zone.equal spell.zone Graveyard)
+       : Seat.t * Action.Prompt_kind.t);
+    List.iter [ source; bear; spell ] ~f:(fun obj ->
+      [%test_eq: Zone.t] Graveyard obj.zone);
+    [%test_eq: string list]
+      (if archer then [ "Poison-Tip Archer" ] else [])
+      (I.stack_labels t);
+    settle t;
+    [%test_eq: int] (if archer then 39 else 40) (I.life t Seat_1);
+    [%test_eq: int] 40 (I.life t Seat_0))
+;;
+
+let%test_unit "CR 603.10a. A dying Archer sees every other death in Starfall Invocation" =
+  observe_starfall ~archer:true ~gift:false
+;;
+
+let%test_unit "CR 603.6c. A dying Ascension sees no arrivals with or without a promised \
+               gift"
+  =
+  List.iter [ false; true ] ~f:(fun gift -> observe_starfall ~archer:false ~gift)
+;;

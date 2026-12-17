@@ -1566,15 +1566,14 @@ let rec resolve_effect
   | Starfall_invocation ->
     Option.iter gift ~f:(draw_one t);
     after_choice t (fun () ->
-      let victims = List.filter t.battlefield ~f:(fun id ->
-        Option.exists (Map.find eval id) ~f:Evaluated_characteristics.is_creature) in
-      List.iter victims ~f:(fun id ->
-        ignore (destroy_permanent t (obj_exn t id) ~bypass_indestructible:false () : bool));
-      if Option.is_some gift then (
-        let ids = List.filter victims ~f:(fun id ->
-          let obj = obj_exn t id in
-          not obj.is_token && Card.Oracle_card.is_creature obj.oracle
-          && List.mem p.graveyard id ~equal:Ids.Card_instance_id.equal) in
+      let victims = List.filter_map t.battlefield ~f:(fun id ->
+        Option.some_if (Option.exists (Map.find eval id) ~f:Evaluated_characteristics.is_creature)
+          (obj_exn t id)) in
+      ignore (destroy_permanents t victims : int);
+      if Option.is_some gift then after_choice t (fun () ->
+        let ids = List.filter_map victims ~f:(fun obj ->
+          Option.some_if (not obj.is_token && Card.Oracle_card.is_creature obj.oracle
+            && List.mem p.graveyard obj.id ~equal:Ids.Card_instance_id.equal) obj.id) in
         choose_cards t controller "Return a creature destroyed this way" ~min:1 ~max:1 ids
           (List.iter ~f:(fun id ->
             let obj = obj_exn t id in
