@@ -1,0 +1,170 @@
+open! Core
+open Quadrille_table
+open Quadrille_table_server
+module S = Rules_session
+module P = Protocol
+
+let state t viewer = S.project_rules_state t ~viewer ~seats_readiness:[]
+
+let view t =
+  S.project_view_interned t ~catalog:(View.Card_catalog.create ()) ~viewer:(Seat 0) |> fst
+;;
+
+let frame t seat seq action =
+  let decision_id = Option.value_exn (state t (Seat seat)).decision_id in
+  P.encode_client_msg (Rules_action { seq; decision_id; action })
+;;
+
+let submit t seat wire =
+  match P.decode_client_msg wire |> Or_error.ok_exn with
+  | Rules_action { seq = _; decision_id; action } ->
+    S.apply_human_action t ~seat ~decision_id action
+  | _ -> failwith "Expected rules action"
+;;
+
+let%test_unit "A response to Expressive Iteration cannot choose the next card, even \
+               after restore"
+  =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let catalog =
+      Quadrille_core.Catalog.load_sexp_file "../../catalogs/edh_staples.sexp"
+      |> Or_error.ok_exn
+    in
+    let deck =
+      Quadrille_core.Decklist.of_string
+        "Commander: Veyran, Voice of Duality\n\
+         Deck:\n\
+         49 Island\n\
+         49 Mountain\n\
+         1 Expressive Iteration\n"
+      |> Or_error.ok_exn
+      |> Quadrille_rules.Deck.of_decklist ~catalog
+      |> Result.ok_or_failwith
+    in
+    let seats =
+      List.init 3 ~f:(fun seat ->
+        { S.Seat_setup.seat
+        ; name = sprintf "Seat%d" seat
+        ; bot = None
+        ; deck =
+            { Rules_deck.deck
+            ; card_art = String.Map.empty
+            ; commander_name = deck.commander.name
+            ; deck_name = deck.name
+            }
+        })
+    in
+    let room_code = "stale-action" in
+    let on_update ~new_logs:_ = () in
+    let on_bots_changed () = () in
+    let%bind t =
+      S.create ~room_code ~seed:15 ~seats ~on_update ~on_bots_changed ()
+      >>| Result.ok_or_failwith
+    in
+    let apply seat action =
+      submit t seat (frame t seat 1 action) |> Result.ok_or_failwith
+    in
+    let first = P.Rules_action.Choose_option_indices { indices = [ 0 ] } in
+    List.iter [ 0; 1; 2 ] ~f:(fun seat ->
+      S.set_hold_priority t ~seat true |> Result.ok_or_failwith;
+      apply seat first);
+    let rec seek fuel spells =
+      if fuel = 0 then failwith "Never reached Expressive Iteration";
+      let%bind () = S.advance_until_human_or_done t in
+      let seat = (state t (Seat 0)).awaiting_seat |> Option.value_exn in
+      let continue action remaining =
+        apply seat action;
+        seek (fuel - 1) remaining
+      in
+      match (state t (Seat seat)).pending_prompt with
+      | Some (Priority { choices }) ->
+        let choice =
+          List.find choices ~f:(fun c ->
+            seat = 0
+            && (view t).active_player = 0
+            &&
+            match c.kind, spells with
+            | (Play_land { card_name; _ } | Cast_spell { card_name; _ }), name :: _ ->
+              String.equal name card_name
+            | _ -> false)
+        in
+        (match choice with
+         | None -> continue (Pass { standing_yield = None }) spells
+         | Some c ->
+           continue (Choose_legal_index { index = c.index }) (List.tl_exn spells))
+      | Some (Declare_attackers _) ->
+        continue (Declare_attackers { assignments = [] }) spells
+      | Some (Declare_blockers _) ->
+        continue (Declare_blockers { assignments = [] }) spells
+      | Some (Choose_options { header = "Put one card into your hand"; options; _ })
+        when List.is_empty spells ->
+        assert (seat = 0 && List.length options = 3);
+        return ()
+      | Some (Choose_options { min_choices; _ })
+        when seat <> 0 && not (List.is_empty spells) ->
+        (* The other two players discard to seven on their first cleanup. *)
+        continue
+          (Choose_option_indices { indices = List.init min_choices ~f:Fn.id })
+          spells
+      | prompt ->
+        raise_s
+          [%message "Unexpected decision" (seat : int) (prompt : P.Rules_prompt.t option)]
+    in
+    let%bind () = seek 500 [ "Island"; "Mountain"; "Expressive Iteration" ] in
+    let previous = frame t 0 100 first in
+    let double_click = frame t 0 101 first in
+    submit t 0 previous |> Result.ok_or_failwith;
+    let%bind () = S.advance_until_human_or_done t in
+    let before = state t (Seat 0) in
+    (match before.pending_prompt with
+     | Some (Choose_options { header = "Put one card on the bottom"; options; _ }) ->
+       [%test_eq: string list] [ "Mountain (#80)"; "Island (#48)" ] options
+     | _ -> failwith "Missing second choice");
+    let persisted =
+      S.export_persisted_state t
+      |> S.Persisted_state.yojson_of_t
+      |> S.Persisted_state.t_of_yojson
+    in
+    let check t index expected =
+      let%bind () = S.advance_until_human_or_done t in
+      List.iter [ Viewer.Seat 1; Seat 2; Spectator ] ~f:(fun viewer ->
+        let other = state t viewer in
+        assert (Option.is_none other.pending_prompt && Option.is_none other.decision_id));
+      let version = S.version t in
+      let journal = S.export_replay_journal t in
+      let fresh = frame t 0 102 (Choose_option_indices { indices = [ index ] }) in
+      List.iter
+        [ 1, fresh
+        ; 0, previous
+        ; 0, double_click
+        ; ( 0
+          , {|["Rules_action",{"seq":103,"action":["Choose_option_indices",{"indices":[0]}]}]|}
+          )
+        ]
+        ~f:(fun (seat, msg) ->
+          assert (Result.is_error (submit t seat msg));
+          [%test_eq: int] version (S.version t);
+          [%test_eq: P.Rules_state_view.t] before (state t (Seat 0)));
+      [%test_eq: int]
+        (List.length journal.steps)
+        (List.length (S.export_replay_journal t).steps);
+      submit t 0 fresh |> Result.ok_or_failwith;
+      let%bind () = S.advance_until_human_or_done t in
+      let p = List.find_exn (view t).players ~f:(fun p -> p.seat = 0) in
+      [%test_eq: int] expected (List.hd_exn p.exile).id;
+      let journal = S.export_replay_journal t in
+      let report =
+        S.verify_replay_journal ~check_invariants:true journal |> Result.ok_or_failwith
+      in
+      [%test_eq: string] journal.final_event_digest report.digest;
+      S.close t;
+      return ()
+    in
+    let%bind () = check t 1 80 in
+    let%bind restored =
+      S.restore ~room_code ~persisted ~on_update ~on_bots_changed ()
+      >>| Result.ok_or_failwith
+    in
+    check restored 0 48)
+;;

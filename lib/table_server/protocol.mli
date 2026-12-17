@@ -317,6 +317,9 @@ module Rules_state_view : sig
     ; start_blocker : string option
     ; awaiting_seat : Seat.t option
     ; pending_prompt : Rules_prompt.t option
+    ; decision_id : int option [@yojson.default None]
+          (** Echo this seat-specific value in [Rules_action]. It changes on
+              accepted actions, independently of unrelated room updates. *)
     ; playable_card_ids : int list
     ; my_standing_yield : Rules_standing_yield.t option
     ; my_hold_priority : bool
@@ -384,6 +387,7 @@ module Client_msg : sig
         }
     | Rules_action of
         { seq : int
+        ; decision_id : int [@yojson.default (-1)]
         ; action : Rules_action.t
         }
     | Set_rules_standing_yield of

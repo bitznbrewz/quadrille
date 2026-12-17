@@ -207,6 +207,9 @@ type t =
   ; mutable log_entries_rev : Log_entry.t list
   ; mutable next_log_id : int
   ; mutable next_decision_id : P_ids.Decision_id.t
+  (* A room version can change during the same decision (chat, yields,
+     another opening hand). Count accepted actions separately per seat. *)
+  ; decision_serials : int array
   ; mutable next_talk_id : P_ids.Talk_window_id.t
   ; mutable version : int
   ; mutable step_count : int
@@ -394,6 +397,11 @@ let push_step_to_recorder t (step : Quadrille_pod.Replay_journal.Recorded_step.t
    | Advance_talk { trigger } ->
      Quadrille_pod.Replay_journal.Recorder.record_advance_talk t.recorder ~trigger
    | Action_step { seat; action; expected_ok } ->
+     (* Both live submissions and restore pass here, including bot choices
+        and a pass caused by setting a standing yield. *)
+     if expected_ok then (
+       let i = P_seat.to_int seat in
+       t.decision_serials.(i) <- t.decision_serials.(i) + 1);
      Quadrille_pod.Replay_journal.Recorder.record_action
        t.recorder
        ~seat
@@ -1005,6 +1013,7 @@ let create
           ; next_talk_id = P_ids.Talk_window_id.of_int 1
           ; version = initial_version
           ; step_count = 0
+          ; decision_serials = Array.create ~len:4 initial_version
           ; chat_messages_rev = []
           ; in_flight_talk = false
           ; resumed_pending_talk = None
@@ -1568,6 +1577,10 @@ let mana_pool_to_alist (mp : Cr_types.Mana_pool.t) : (string * int) list =
   |> List.filter ~f:(fun (_, n) -> n > 0)
 ;;
 
+let current_decision_id t seat =
+  (t.decision_serials.(seat) * Array.length t.decision_serials) + seat
+;;
+
 let project_rules_state
       ~(viewer : Viewer.t)
       ~(seats_readiness : Protocol.Rules_seat_readiness.t list)
@@ -1666,6 +1679,10 @@ let project_rules_state
   ; start_blocker = None
   ; awaiting_seat
   ; pending_prompt
+  ; decision_id =
+      (match viewer, pending_prompt with
+       | Seat seat, Some _ -> Some (current_decision_id t seat)
+       | _ -> None)
   ; playable_card_ids
   ; my_standing_yield
   ; my_hold_priority
@@ -1677,7 +1694,7 @@ let project_rules_state
   }
 ;;
 
-let apply_human_action t ~seat (action : Protocol.Rules_action.t) : (unit, string) Result.t =
+let apply_human_action t ~seat ~decision_id (action : Protocol.Rules_action.t) : (unit, string) Result.t =
   if t.closed
   then Error "Rules session is closed"
   else if not (Protocol.Rules_game_phase.equal t.phase Protocol.Rules_game_phase.Active)
@@ -1685,11 +1702,14 @@ let apply_human_action t ~seat (action : Protocol.Rules_action.t) : (unit, strin
   else (
     match proto_seat_of_int seat with
     | Some proto_seat when is_seated t proto_seat ->
-      (* The engine checks the acting seat's own opening stage. Outside of
-         openings it still enforces exclusive ownership of the prompt. *)
-      (match Cr_engine.Inspect.pending_prompt t.engine with
-       | None -> Error "No pending decision expected"
-       | Some _ ->
+      (* Check the projected decision before interpreting an index. Even
+         identical successive prompts belong to different decisions. *)
+      (match decision_for_viewer t (Seat seat) with
+       | None, _, _ -> Error "No pending decision expected"
+       | Some _, None, _ -> Error "Out-of-turn rules action"
+       | _, Some _, _ when decision_id <> current_decision_id t seat ->
+         Error "Stale rules decision. Use the current prompt or reload the table."
+       | _, Some _, _ ->
          (match Protocol.Rules_action.to_protocol_or_error action with
           | Error err -> Error (Error.to_string_hum err)
           | Ok proto_action ->

@@ -1012,6 +1012,7 @@ let sample_rules_state_active : Protocol.Rules_state_view.t =
   ; can_start = false
   ; start_blocker = Some "Waiting for seat 2 deck"
   ; awaiting_seat = Some 0
+  ; decision_id = Some 12
   ; pending_prompt = Some (List.hd_exn rules_prompt_fixtures)
   ; playable_card_ids = [ 11; 12; 15 ]
   ; my_standing_yield = Some Protocol.Rules_standing_yield.Wake_on_high_leverage
@@ -1053,6 +1054,7 @@ let sample_rules_state_finished : Protocol.Rules_state_view.t =
   ; can_start = true
   ; start_blocker = None
   ; awaiting_seat = None
+  ; decision_id = None
   ; pending_prompt = None
   ; my_standing_yield = None
   ; my_hold_priority = false
@@ -1337,12 +1339,13 @@ let client_msg_fixtures : Protocol.Client_msg.t list =
   ; Fill_bots_and_start_rules { seq = 12; engine = Protocol.Bot_engine.Heuristic }
   ; Start_rules_game { seq = 13; seed = None }
   ; Start_rules_game { seq = 14; seed = Some 1337 }
-  ; Rules_action { seq = 15; action = Pass { standing_yield = None } }
+  ; Rules_action { seq = 15; decision_id = 12; action = Pass { standing_yield = None } }
   ; Rules_action
       { seq = 16
+      ; decision_id = 12
       ; action = Pass { standing_yield = Some Protocol.Rules_standing_yield.Until_combat }
       }
-  ; Rules_action { seq = 17; action = Choose_legal_index { index = 1 } }
+  ; Rules_action { seq = 17; decision_id = 12; action = Choose_legal_index { index = 1 } }
   ; Set_rules_standing_yield { seq = 18; standing_yield = None }
   ; Set_rules_standing_yield
       { seq = 19; standing_yield = Some Protocol.Rules_standing_yield.Until_my_turn }

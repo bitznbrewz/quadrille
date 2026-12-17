@@ -52,6 +52,14 @@ let deterministic_seed_generator ?(start = 4242) () =
     s
 ;;
 
+let apply_current session ~seat action =
+  let state =
+    Rules_session.project_rules_state session ~viewer:(Seat seat) ~seats_readiness:[]
+  in
+  let decision_id = Option.value state.decision_id ~default:(-1) in
+  Rules_session.apply_human_action session ~seat ~decision_id action
+;;
+
 type test_client =
   { send : Protocol.Client_msg.t -> unit
   ; reader : Protocol.Server_msg.t Async.Pipe.Reader.t
@@ -94,6 +102,10 @@ let hydrate_view (c : test_client) (v : View.t) : View.t =
     players = List.map v.players ~f:hydrate_player
   ; stack = List.map v.stack ~f:hydrate_stack
   }
+;;
+
+let decision_id (client : test_client) =
+  Option.value_exn (Option.value_exn client.latest_rules).decision_id
 ;;
 
 let connect_client (mgr : Room.Manager.t) : test_client =
@@ -207,7 +219,7 @@ let pass_until_turn (c : test_client) ~target_turn ~start_seq =
   let send_action action =
     let s = !seq in
     incr seq;
-    c.send (Protocol.Client_msg.Rules_action { seq = s; action });
+    c.send (Protocol.Client_msg.Rules_action { seq = s; decision_id = decision_id c; action });
     s
   in
   let rec loop () =
@@ -277,6 +289,7 @@ let keep_opening_hand_and_reach_priority (c : test_client) ~start_seq =
       c.send
         (Protocol.Client_msg.Rules_action
            { seq = s
+           ; decision_id = decision_id c
            ; action = Protocol.Rules_action.Choose_option_indices { indices = [ 0 ] }
            });
       wait_until ~label:"post_keep_priority" c ~f:(fun c ->
@@ -730,7 +743,7 @@ let%test_unit "Restart restores concurrent bottom choices and respects paused op
       (List.find_exn status ~f:(fun s -> s.seat = seat)).kept
     in
     let choose session seat indices =
-      Rules_session.apply_human_action session ~seat (Choose_option_indices { indices })
+      apply_current session ~seat (Choose_option_indices { indices })
       |> Result.ok_or_failwith
     in
     Rules_session.pause_bot session 2 |> Result.ok_or_failwith;
@@ -2840,6 +2853,7 @@ let%expect_test "Codex Cycle 2 regressions: H1 post-corrupt survival, H2 archive
           h0.send
             (Protocol.Client_msg.Rules_action
                { seq = 4
+               ; decision_id = decision_id h0
                ; action = Protocol.Rules_action.Choose_option_indices { indices = [ 0 ] }
                });
           let%bind () =
@@ -2851,6 +2865,7 @@ let%expect_test "Codex Cycle 2 regressions: H1 post-corrupt survival, H2 archive
           h1.send
             (Protocol.Client_msg.Rules_action
                { seq = 2
+               ; decision_id = decision_id h1
                ; action = Protocol.Rules_action.Choose_option_indices { indices = [ 0 ] }
                });
           let%bind () =
@@ -3317,7 +3332,7 @@ let%test_unit "Cleanup restores the same private choice, then replays the select
     in
     let player (view : View.t) = List.find_exn view.players ~f:(fun p -> p.seat = 0) in
     let apply t seat action =
-      Session.apply_human_action t ~seat action |> Result.ok_or_failwith
+      apply_current t ~seat action |> Result.ok_or_failwith
     in
     let verify t =
       let journal = Session.export_replay_journal t in
@@ -3423,7 +3438,7 @@ let%test_unit "Cleanup restores the same private choice, then replays the select
     [%test_eq: View.t] before_view restored_view;
     assert_private restored;
     let discard = Protocol.Rules_action.Choose_option_indices { indices = [ index ] } in
-    assert (Result.is_error (Session.apply_human_action restored ~seat:1 discard));
+    assert (Result.is_error (apply_current restored ~seat:1 discard));
     [%test_eq: Protocol.Rules_state_view.t] before (state restored (Seat 0));
     assert_private restored;
     apply restored 0 discard;

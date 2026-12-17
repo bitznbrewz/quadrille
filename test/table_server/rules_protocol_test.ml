@@ -36,6 +36,7 @@ let%expect_test "Rules protocol JSON round-trips and TypeScript wire format comp
     ; can_start = false
     ; start_blocker = Some "Waiting for seat 2 deck"
     ; awaiting_seat = Some 0
+    ; decision_id = Some 12
     ; pending_prompt =
         Some
           (Protocol.Rules_prompt.of_protocol
@@ -148,29 +149,32 @@ let%expect_test "Rules protocol JSON round-trips and TypeScript wire format comp
     ; Protocol.Client_msg.Start_rules_game { seq = 4; seed = Some 1337 }
     ; Protocol.Client_msg.Start_rules_game { seq = 5; seed = None }
     ; Protocol.Client_msg.Rules_action
-        { seq = 6; action = Protocol.Rules_action.Pass { standing_yield = None } }
+        { seq = 6; decision_id = 12; action = Protocol.Rules_action.Pass { standing_yield = None } }
     ; Protocol.Client_msg.Rules_action
         { seq = 7
+        ; decision_id = 12
         ; action =
             Protocol.Rules_action.Pass
               { standing_yield = Some Protocol.Rules_standing_yield.Until_my_turn }
         }
     ; Protocol.Client_msg.Rules_action
-        { seq = 8; action = Protocol.Rules_action.Choose_legal_index { index = 2 } }
+        { seq = 8; decision_id = 12; action = Protocol.Rules_action.Choose_legal_index { index = 2 } }
     ; Protocol.Client_msg.Rules_action
         { seq = 9
+        ; decision_id = 12
         ; action =
             Protocol.Rules_action.Declare_attackers
               { assignments = [ { attacker = 21; defender = 1 } ] }
         }
     ; Protocol.Client_msg.Rules_action
         { seq = 10
+        ; decision_id = 12
         ; action =
             Protocol.Rules_action.Declare_blockers
               { assignments = [ { blocker = 31; attacker = 21 } ] }
         }
     ; Protocol.Client_msg.Rules_action
-        { seq = 11; action = Protocol.Rules_action.Choose_option_indices { indices = [ 0 ] } }
+        { seq = 11; decision_id = 12; action = Protocol.Rules_action.Choose_option_indices { indices = [ 0 ] } }
     ; Protocol.Client_msg.Set_rules_standing_yield
         { seq = 12; standing_yield = Some Protocol.Rules_standing_yield.Until_combat }
     ; Protocol.Client_msg.Set_rules_standing_yield { seq = 13; standing_yield = None }
@@ -189,8 +193,8 @@ let%expect_test "Rules protocol JSON round-trips and TypeScript wire format comp
     ; {|["Start_rules_game",{"seq":3,"seed":null}]|}
     ; {|["Start_rules_game",{"seq":4,"seed":42}]|}
     ; {|["Rules_action",{"seq":5,"action":["Pass",{}]}]|}
-    ; {|["Rules_action",{"seq":6,"action":["Pass",{"standing_yield":null}]}]|}
-    ; {|["Rules_action",{"seq":7,"action":["Pass",{"standing_yield":["Until_my_turn"]}]}]|}
+    ; {|["Rules_action",{"seq":6,"decision_id":12,"action":["Pass",{"standing_yield":null}]}]|}
+    ; {|["Rules_action",{"seq":7,"decision_id":12,"action":["Pass",{"standing_yield":["Until_my_turn"]}]}]|}
     ; {|["Set_rules_standing_yield",{"seq":8}]|}
     ; {|["Set_rules_standing_yield",{"seq":9,"standing_yield":null}]|}
     ; {|["Set_rules_standing_yield",{"seq":10,"standing_yield":["Wake_on_high_leverage"]}]|}
@@ -236,15 +240,15 @@ let%expect_test "Rules protocol JSON round-trips and TypeScript wire format comp
          (Declare_attackers { assignments = [ { attacker = 21; defender = 9 } ] })));
   [%expect
     {|
-    Rules_state keys: mode, phase, seats_readiness, can_start, start_blocker, awaiting_seat, pending_prompt, playable_card_ids, my_standing_yield, my_hold_priority, players_meta, combat, auto_passes_compressed, mulligan_status, recovery_notice
+    Rules_state keys: mode, phase, seats_readiness, can_start, start_blocker, awaiting_seat, pending_prompt, decision_id, playable_card_ids, my_standing_yield, my_hold_priority, players_meta, combat, auto_passes_compressed, mulligan_status, recovery_notice
     OK: (Hello(room pod1)(name Alice)(token())(max_seats())(as_spectator()))
     OK: (Set_rules_mode(seq 1)(mode Rules_enforced))
     OK: (Start_rules_game(seq 2)(seed()))
     OK: (Start_rules_game(seq 3)(seed()))
     OK: (Start_rules_game(seq 4)(seed(42)))
-    OK: (Rules_action(seq 5)(action(Pass(standing_yield()))))
-    OK: (Rules_action(seq 6)(action(Pass(standing_yield()))))
-    OK: (Rules_action(seq 7)(action(Pass(standing_yield(Until_my_turn)))))
+    OK: (Rules_action(seq 5)(decision_id -1)(action(Pass(standing_yield()))))
+    OK: (Rules_action(seq 6)(decision_id 12)(action(Pass(standing_yield()))))
+    OK: (Rules_action(seq 7)(decision_id 12)(action(Pass(standing_yield(Until_my_turn)))))
     OK: (Set_rules_standing_yield(seq 8)(standing_yield()))
     OK: (Set_rules_standing_yield(seq 9)(standing_yield()))
     OK: (Set_rules_standing_yield(seq 10)(standing_yield(Wake_on_high_leverage)))

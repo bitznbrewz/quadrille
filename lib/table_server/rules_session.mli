@@ -189,9 +189,15 @@ val advance_until_human_or_done : t -> unit Deferred.t
 (** Trigger [advance_until_human_or_done] asynchronously without blocking the caller. *)
 val schedule_advance : t -> unit
 
-(** Apply a human player's [Protocol.Rules_action.t], flush resulting events, notify
-    observers, and resume the advance loop. *)
-val apply_human_action : t -> seat:Seat.t -> Protocol.Rules_action.t -> (unit, string) Result.t
+(** Apply a response to the [decision_id] from this seat's pending rules
+    prompt. Repeated or stale submissions are rejected before interpreting
+    any indices, writing replay steps or advancing the game. *)
+val apply_human_action
+  :  t
+  -> seat:Seat.t
+  -> decision_id:int
+  -> Protocol.Rules_action.t
+  -> (unit, string) Result.t
 
 (** Set or clear a seat's standing yield policy. When setting [Some y] while the seat
     is currently awaiting a [Priority] prompt, immediately passes priority with that

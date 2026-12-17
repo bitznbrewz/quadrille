@@ -41,6 +41,14 @@ let deterministic_seed_generator ?(start = 2026) () =
     s
 ;;
 
+let apply_current session ~seat action =
+  let state =
+    Rules_session.project_rules_state session ~viewer:(Seat seat) ~seats_readiness:[]
+  in
+  let decision_id = Option.value state.decision_id ~default:(-1) in
+  Rules_session.apply_human_action session ~seat ~decision_id action
+;;
+
 type test_client =
   { send : Protocol.Client_msg.t -> unit
   ; reader : Protocol.Server_msg.t Async.Pipe.Reader.t
@@ -58,6 +66,10 @@ type test_client =
   ; mutable welcome : (Viewer.t * string option) option
   ; mutable welcome_max_seats : int option
   }
+
+let decision_id (client : test_client) =
+  Option.value_exn (Option.value_exn client.latest_rules).decision_id
+;;
 
 let connect_client (mgr : Room.Manager.t) : test_client =
   let open Async in
@@ -477,6 +489,7 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
         human.send
           (Protocol.Client_msg.Rules_action
              { seq = 5
+             ; decision_id = decision_id human
              ; action = Protocol.Rules_action.Choose_option_indices { indices = [ 0 ] }
              });
         let%bind () =
@@ -579,7 +592,7 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
         in
         let send_action action =
           let s = alloc_seq () in
-          human.send (Protocol.Client_msg.Rules_action { seq = s; action });
+          human.send (Protocol.Client_msg.Rules_action { seq = s; decision_id = decision_id human; action });
           s
         in
         (* Helper: advance until human has a Play_land choice (usually Turn 1 Main1 right now!) *)
@@ -1928,7 +1941,7 @@ let%expect_test "Rules_session export_replay_journal: multi-turn human + bot gam
     Rules_session.set_hold_priority session ~seat:0 true |> Result.ok_or_failwith;
     (* Submit one intentionally invalid action to ensure rejected actions replay cleanly *)
     let illegal_rejected =
-      Rules_session.apply_human_action
+      apply_current
         session
         ~seat:0
         (Protocol.Rules_action.Choose_legal_index { index = 999 })
@@ -1964,7 +1977,7 @@ let%expect_test "Rules_session export_replay_journal: multi-turn human + bot gam
           Protocol.Rules_action.Choose_option_indices { indices }
         | None -> Protocol.Rules_action.Pass { standing_yield = None }
       in
-      Rules_session.apply_human_action session ~seat:0 action |> Result.ok_or_failwith
+      apply_current session ~seat:0 action |> Result.ok_or_failwith
     in
     play_one_human_decision ();
     let%bind () = Rules_session.advance_until_human_or_done session in
@@ -2068,7 +2081,7 @@ let%expect_test "Rules_session H1: between-prompt and out-of-turn rejected human
     in
     (* 1. Opening prompts are live at creation, but cannot be answered with a Pass. *)
     let pre_advance_err =
-      Rules_session.apply_human_action
+      apply_current
         session
         ~seat:0
         (Protocol.Rules_action.Pass { standing_yield = None })
@@ -2081,7 +2094,7 @@ let%expect_test "Rules_session H1: between-prompt and out-of-turn rejected human
     in
     let%bind () = Rules_session.advance_until_human_or_done session in
     (* Keep opening hand and enter Turn 1 Main 1 Priority. *)
-    Rules_session.apply_human_action
+    apply_current
       session
       ~seat:0
       (Protocol.Rules_action.Choose_option_indices { indices = [ 0 ] })
@@ -2091,7 +2104,7 @@ let%expect_test "Rules_session H1: between-prompt and out-of-turn rejected human
     List.iter [ 1; 2; 3 ] ~f:(fun b ->
       Rules_session.pause_bot session b |> Result.ok_or_failwith);
     (* Human passes priority until next turn; immediately submit a second pipelined action while pending_prompt = None *)
-    Rules_session.apply_human_action
+    apply_current
       session
       ~seat:0
       (Protocol.Rules_action.Pass
@@ -2099,7 +2112,7 @@ let%expect_test "Rules_session H1: between-prompt and out-of-turn rejected human
     |> Result.ok_or_failwith;
     let pipelined_between_prompt_blocked =
       match
-        Rules_session.apply_human_action
+        apply_current
           session
           ~seat:0
           (Protocol.Rules_action.Pass { standing_yield = None })
@@ -2136,7 +2149,7 @@ let%expect_test "Rules_session H1: between-prompt and out-of-turn rejected human
             Protocol.Rules_action.Pass
               { standing_yield = Some Protocol.Rules_standing_yield.Until_my_turn }
         in
-        Rules_session.apply_human_action session ~seat:0 action |> Result.ok_or_failwith;
+        apply_current session ~seat:0 action |> Result.ok_or_failwith;
         advance_to_bot (attempts - 1)
       | _ -> return false
     in
@@ -2144,7 +2157,7 @@ let%expect_test "Rules_session H1: between-prompt and out-of-turn rejected human
     (* 2. Out-of-turn human action while bot seat holds pending_prompt *)
     let out_of_turn_rejected =
       match
-        Rules_session.apply_human_action
+        apply_current
           session
           ~seat:0
           (Protocol.Rules_action.Pass { standing_yield = None })
@@ -2213,7 +2226,7 @@ let%test_unit "Rules room broadcasts independent opening hands while bots finish
     in
     let choose c seq index =
       c.send
-        (Rules_action { seq; action = Choose_option_indices { indices = [ index ] } });
+        (Rules_action { seq; decision_id = decision_id c; action = Choose_option_indices { indices = [ index ] } });
       wait_until ~label:"opening ack" c ~f:(fun c -> ack_reached c seq)
     in
     let check_hand c seat mulls =
@@ -2378,7 +2391,7 @@ let%expect_test "Rules_session London Mulligan: free #1, mulligan #2 + bottom 1,
       | _ -> false
     in
     (* Take free mulligan #1 *)
-    Rules_session.apply_human_action
+    apply_current
       session
       ~seat:0
       (Choose_option_indices { indices = [ 1 ] })
@@ -2399,7 +2412,7 @@ let%expect_test "Rules_session London Mulligan: free #1, mulligan #2 + bottom 1,
       | _ -> false
     in
     (* Take mulligan #2 (non-free) *)
-    Rules_session.apply_human_action
+    apply_current
       session
       ~seat:0
       (Choose_option_indices { indices = [ 1 ] })
@@ -2420,7 +2433,7 @@ let%expect_test "Rules_session London Mulligan: free #1, mulligan #2 + bottom 1,
       | _ -> false
     in
     (* Keep -> Bottom stage with bottom_count = 1 *)
-    Rules_session.apply_human_action
+    apply_current
       session
       ~seat:0
       (Choose_option_indices { indices = [ 0 ] })
@@ -2441,7 +2454,7 @@ let%expect_test "Rules_session London Mulligan: free #1, mulligan #2 + bottom 1,
       | _ -> false
     in
     (* Bottom index 3 -> advances to Turn 1 Main 1 Priority (6 kept + 1 Turn 1 draw = 7 cards in 4p) *)
-    Rules_session.apply_human_action
+    apply_current
       session
       ~seat:0
       (Choose_option_indices { indices = [ 3 ] })

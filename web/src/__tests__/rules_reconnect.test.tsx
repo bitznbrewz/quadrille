@@ -18,7 +18,8 @@ test('disconnect clears private choices until the reconnecting viewer receives a
     onclose?: () => void;
     onmessage?: (event: { data: string }) => void;
     constructor() { sockets.push(this); }
-    send() {}
+    readonly sent: string[] = [];
+    send(data: string) { this.sent.push(data); }
     receive(message: ServerMsg) { this.onmessage?.({ data: JSON.stringify(message) }); }
     close() { this.readyState = 3; this.onclose?.(); }
   }
@@ -103,6 +104,33 @@ test('disconnect clears private choices until the reconnecting viewer receives a
     assert.equal(privateVisible(), false);
     act(() => fresh.receive(prompt));
     assert.ok(privateVisible());
+
+    const submissions = () => fresh.sent.map(s => JSON.parse(s)).filter(m => m[0] === 'Rules_action');
+    const choose = () => {
+      act(() => document.querySelector<HTMLButtonElement>('.rules-option-btn')!.click());
+      act(() => document.querySelector<HTMLButtonElement>('.rules-choice-modal .modal-footer button')!.click());
+    };
+    choose();
+    assert.equal(submissions().length, 1);
+    const { seq, decision_id, action } = submissions()[0][1];
+    assert.equal(decision_id, prompt[1].decision_id);
+    assert.ok(decision_id != null);
+    assert.deepEqual(action, ['Choose_option_indices', { indices: [0] }]);
+    assert.equal(privateVisible(), false);
+    // An unrelated update can repeat the original prompt before the response.
+    act(() => fresh.receive(prompt));
+    assert.equal(privateVisible(), false);
+    act(() => fresh.receive(['Error', { seq, message: 'Try that decision again' }]));
+    assert.ok(privateVisible());
+    choose();
+    assert.equal(submissions().length, 2);
+    assert.equal(submissions()[1][1].decision_id, decision_id);
+    // Identical option text in the next decision must remain actionable.
+    act(() => fresh.receive(['Rules_state', { ...prompt[1], decision_id: decision_id + 4 }]));
+    assert.ok(privateVisible());
+    choose();
+    assert.equal(submissions().length, 3);
+    assert.equal(submissions()[2][1].decision_id, decision_id + 4);
   } finally {
     act(() => root.unmount());
     window.close();

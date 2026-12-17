@@ -88,6 +88,7 @@ val handle_rules_action
   -> conn_id:int
   -> writer:string Pipe.Writer.t
   -> seq:int
+  -> decision_id:int
   -> action:Protocol.Rules_action.t
   -> unit Deferred.t
 

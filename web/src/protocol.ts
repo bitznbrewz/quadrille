@@ -495,6 +495,7 @@ export interface RulesStateView {
   start_blocker: string | null;
   awaiting_seat: Seat | null;
   pending_prompt: RulesPrompt | null;
+  decision_id: number | null;
   playable_card_ids: number[];
   my_standing_yield: RulesStandingYield | null;
   my_hold_priority: boolean;
@@ -543,7 +544,7 @@ export type ClientMsg =
   | ['Load_preset_deck', { seq: number; preset_id: string }]
   | ['Fill_bots_and_start_rules', { seq: number; engine: BotEngine }]
   | ['Start_rules_game', { seq: number; seed?: number | null }]
-  | ['Rules_action', { seq: number; action: RulesAction }]
+  | ['Rules_action', { seq: number; decision_id: number; action: RulesAction }]
   | ['Set_rules_standing_yield', { seq: number; standing_yield?: RulesStandingYield | null }]
   | ['Set_rules_hold_priority', { seq: number; hold_priority: boolean }]
   | ['Set_max_seats', { seq: number; max_seats: number }]

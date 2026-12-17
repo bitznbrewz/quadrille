@@ -568,7 +568,7 @@ describe('Bidirectional TS -> OCaml ClientMsg decoding', () => {
       ['Start_rules_game', { seq: nextSeq(), seed: null }],
       ['Start_rules_game', { seq: nextSeq(), seed: 42 }],
       ...allRulesActions.map(
-        (action): ClientMsg => ['Rules_action', { seq: nextSeq(), action }],
+        (action): ClientMsg => ['Rules_action', { seq: nextSeq(), decision_id: 12, action }],
       ),
       ['Set_rules_standing_yield', { seq: nextSeq() }],
       ['Set_rules_standing_yield', { seq: nextSeq(), standing_yield: null }],

@@ -460,6 +460,7 @@ module Rules_state_view = struct
     ; start_blocker : string option
     ; awaiting_seat : Seat.t option
     ; pending_prompt : Rules_prompt.t option
+    ; decision_id : int option [@yojson.default None]
     ; playable_card_ids : int list
     ; my_standing_yield : Rules_standing_yield.t option
     ; my_hold_priority : bool
@@ -527,6 +528,7 @@ module Client_msg = struct
         }
     | Rules_action of
         { seq : int
+        ; decision_id : int [@yojson.default (-1)]
         ; action : Rules_action.t
         }
     | Set_rules_standing_yield of

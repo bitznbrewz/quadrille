@@ -1137,7 +1137,7 @@ let handle_start_rules_game (t : manager_state) ~joined ~conn_id ~writer ~seq ~s
               send_err msg))
 ;;
 
-let handle_rules_action ~joined ~conn_id ~writer ~seq ~action =
+let handle_rules_action ~joined ~conn_id ~writer ~seq ~decision_id ~action =
   match joined with
   | None ->
     ignore
@@ -1164,7 +1164,7 @@ let handle_rules_action ~joined ~conn_id ~writer ~seq ~action =
        return ()
      | Viewer.Seat actor, Some sess ->
        Hashtbl.set room.pending_rules_acks ~key:conn_id ~data:seq;
-       (match Rules_session.apply_human_action sess ~seat:actor action with
+       (match Rules_session.apply_human_action sess ~seat:actor ~decision_id action with
         | Ok () -> ()
         | Error msg ->
           Hashtbl.remove room.pending_rules_acks conn_id;

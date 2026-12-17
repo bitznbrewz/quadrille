@@ -345,8 +345,15 @@ export const App: React.FC = () => {
 
   const [joinedRoom, setJoinedRoom] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
-  const [rulesState, setRulesState] = useState<RulesStateView | null>(null);
-  const [choicePromptEpoch, setChoicePromptEpoch] = useState(0);
+  const [receivedRules, setRulesState] = useState<RulesStateView | null>(null);
+  const [submitted, setSubmitted] = useState<{ seq: number; decisionId: number } | null>(null);
+  // Hide the submitted prompt until a new decision or a matching rejection.
+  // Chat and other room updates can repeat the same decision in the meantime.
+  const rulesState = useMemo(() =>
+    receivedRules && submitted && receivedRules.decision_id === submitted.decisionId
+      ? { ...receivedRules, pending_prompt: null, playable_card_ids: [] }
+      : receivedRules,
+  [receivedRules, submitted]);
   const [pendingCardChoices, setPendingCardChoices] = useState<{
     cardId: number;
     cardName: string;
@@ -422,7 +429,6 @@ export const App: React.FC = () => {
   const compileSeqRef = useRef<number | null>(null);
   const compileTargetSeatRef = useRef<Seat | null>(null);
   const rulesStateRef = useRef<RulesStateView | null>(null);
-  rulesStateRef.current = rulesState;
 
   useEffect(() => {
     fetch('/api/bot-presets')
@@ -602,14 +608,16 @@ export const App: React.FC = () => {
 
   const sendRulesAction = useCallback(
     (action: RulesAction) => {
+      const decisionId = rulesState?.decision_id;
+      if (decisionId == null || !rulesState?.pending_prompt
+        || decisionId !== rulesStateRef.current?.decision_id
+        || wsRef.current?.readyState !== WebSocket.OPEN) return;
       const seq = seqRef.current++;
       setPendingCardChoices(null);
-      if (action[0] === 'Choose_option_indices') {
-        setChoicePromptEpoch((n) => n + 1);
-      }
-      sendMsg(['Rules_action', { seq, action }]);
+      setSubmitted({ seq, decisionId });
+      sendMsg(['Rules_action', { seq, decision_id: decisionId, action }]);
     },
-    [sendMsg],
+    [rulesState?.decision_id, rulesState?.pending_prompt, sendMsg],
   );
 
   const sendSetStandingYield = useCallback(
@@ -678,6 +686,7 @@ export const App: React.FC = () => {
   const clearViewer = useCallback(() => {
     tableStore.resetSession();
     rulesStateRef.current = null;
+    setSubmitted(null);
     setRulesState(null);
     setPendingCardChoices(null);
     setContextMenu(null);
@@ -794,6 +803,8 @@ export const App: React.FC = () => {
             } else if (msg[0] === 'Rules_state') {
               const rs = msg[1];
               if (rs.phase[0] !== 'Lobby') setPendingStartSeq(null);
+              rulesStateRef.current = rs;
+              setSubmitted(prev => prev?.decisionId === rs.decision_id ? prev : null);
               setRulesState(rs);
             } else if (msg[0] === 'Bots') {
               const b = msg[1];
@@ -916,6 +927,7 @@ export const App: React.FC = () => {
               }
             } else if (msg[0] === 'Error') {
               const failedSeq = msg[1].seq;
+              setSubmitted(prev => prev?.seq === failedSeq ? null : prev);
               setPendingStartSeq((seq) => failedSeq == null || failedSeq === seq ? null : seq);
               if (msg[1].seq !== null && msg[1].seq !== undefined) {
                 tableStore.clearOptimisticUpToSeq(msg[1].seq);
@@ -1106,10 +1118,10 @@ export const App: React.FC = () => {
     [rulesState?.pending_prompt],
   );
 
-  // Automatically close Target Picker only when the server prompt structurally changes
+  // A new decision can offer the same list of indexed choices.
   useEffect(() => {
     setPendingCardChoices(null);
-  }, [pendingPromptKey]);
+  }, [pendingPromptKey, rulesState?.decision_id]);
 
   const needsTargetOrChoiceConfirmation = useCallback((choices: RulesLegalChoice[]): boolean => {
     if (choices.length > 1) return true;
@@ -3060,7 +3072,7 @@ export const App: React.FC = () => {
                     formFactor={formFactor}
                     prompt={rulesState.pending_prompt}
                     view={view}
-                    viewVersion={choicePromptEpoch}
+                    viewVersion={rulesState.decision_id ?? 0}
                     mySeat={mySeat}
                     mulliganStatus={rulesState.mulligan_status}
                     catalog={catalog}
