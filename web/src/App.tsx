@@ -673,6 +673,20 @@ export const App: React.FC = () => {
     [sendMsg],
   );
 
+  // Every connection starts without a seat. A reconnect may join as a
+  // spectator, even in the same room, so discard the previous projection.
+  const clearViewer = useCallback(() => {
+    tableStore.resetSession();
+    rulesStateRef.current = null;
+    setRulesState(null);
+    setPendingCardChoices(null);
+    setContextMenu(null);
+    setOpenPile(null);
+    setPendingAttachSource(null);
+    setPendingArrow(null);
+    setToast(null);
+  }, []);
+
   const connectToRoom = useCallback(
     (roomCode: string, displayName: string, maxSeats: number, asSpectator: boolean) => {
       pendingStressLaunch.current = null;
@@ -692,8 +706,7 @@ export const App: React.FC = () => {
 
       botSeatsCountRef.current = 0;
       pendingAddBotRef.current = null;
-      setRulesState(null);
-      setPendingCardChoices(null);
+      clearViewer();
       setAddingBot(false);
       setHasHumanPlayers(false);
       setBotSeats([]);
@@ -709,6 +722,7 @@ export const App: React.FC = () => {
         wsRef.current = ws;
 
         ws.onopen = () => {
+          if (wsRef.current !== ws) return;
           setConnected(true);
           tableStore.clearAllOptimistic();
           const storedToken = localStorage.getItem(tokenStorageKey(cleanRoom)) ?? undefined;
@@ -735,10 +749,12 @@ export const App: React.FC = () => {
         };
 
         ws.onmessage = (ev) => {
+          if (wsRef.current !== ws) return;
           try {
             const msg = JSON.parse(ev.data) as ServerMsg;
             if (msg[0] === 'Welcome') {
               const w = msg[1];
+              clearViewer();
               tableStore.setViewer(w.viewer);
               setMaxSeats(w.max_seats);
               if (w.token) {
@@ -929,6 +945,9 @@ export const App: React.FC = () => {
         };
 
         ws.onclose = () => {
+          if (wsRef.current !== ws) return;
+          wsRef.current = null;
+          clearViewer();
           setConnected(false);
           setPendingStartSeq(null);
           pendingAddBotRef.current = null;
@@ -939,18 +958,17 @@ export const App: React.FC = () => {
             clearInterval(keepaliveTimerRef.current);
             keepaliveTimerRef.current = null;
           }
-          if (wsRef.current === ws) {
-            reconnectTimerRef.current = window.setTimeout(() => {
-              openWs();
-            }, 1500);
-          }
+          reconnectTimerRef.current = window.setTimeout(() => {
+            reconnectTimerRef.current = null;
+            openWs();
+          }, 1500);
         };
       };
 
       stopNetwork();
       openWs();
     },
-    [showToast, stopNetwork, resetCompileState],
+    [showToast, stopNetwork, resetCompileState, clearViewer],
   );
 
   // Auto-launch ?stress=6p OR auto-rejoin ?room= with saved token
