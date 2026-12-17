@@ -395,6 +395,7 @@ val same_target_object : t -> stack_item -> Action.Target.t -> bool
 val retarget : t -> stack_item -> Action.Target.t option -> stack_item
 val find_obj : t -> Ids.Card_instance_id.t -> Cr_object.t option
 val lookup_def : t -> Card.Oracle_card.t -> Dsl.Card_def.t
+val face_has_type : t -> Card.Oracle_card.t -> Card.Card_type.t -> bool
 val prune_effect_provenance : t -> unit
 val emit : t -> Event.Payload.t -> Ids.Event_seq.t
 val all_seats : t -> Seat.t list

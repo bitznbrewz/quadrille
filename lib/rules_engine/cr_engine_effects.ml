@@ -782,7 +782,7 @@ let rec resolve_effect
     after_choice t (fun () ->
       let artifacts = List.filter p.hand ~f:(fun id ->
         let o = (obj_exn t id).oracle in
-        List.mem o.types Artifact ~equal:Card.Card_type.equal && not (Dsl.lookup o).is_planeswalker)
+        face_has_type t o Artifact)
       in
       if List.is_empty artifacts then discard 2 p.hand
       else choose_one t controller source_name [ "Discard an artifact"; "Discard two cards" ]
@@ -939,8 +939,7 @@ let rec resolve_effect
     List.iter ids ~f:(fun id -> ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Exile () : Zone.t));
     List.iter ids ~f:(fun id ->
       let o = obj_exn t id in
-      if Zone.equal o.zone Exile && List.mem o.oracle.types Artifact ~equal:Card.Card_type.equal
-         && not (Dsl.lookup (Cr_object.current_face o)).is_planeswalker then (
+      if Zone.equal o.zone Exile && face_has_type t o.oracle Artifact then (
         enter_battlefield_object t o ~controller ~aura_target:None ()));
     "Exiled ten and put artifacts onto the battlefield"
   | Untap_self ->
@@ -1255,7 +1254,7 @@ let rec resolve_effect
     search Hand 1 (List.filter p.library ~f:(fun id ->
       let o = (obj_exn t id).oracle in
       let mv = Card.Oracle_card.mana_value o in
-      List.mem o.types Artifact ~equal:Card.Card_type.equal && not (Dsl.lookup o).is_planeswalker
+      face_has_type t o Artifact
       && if exact_mv then mv = max_mv else mv <= max_mv));
     source_name
   | Search_nonlegendary_to_gy ->
@@ -1266,14 +1265,12 @@ let rec resolve_effect
       match spec with
       | Target_own_gy_creature -> Card.Oracle_card.is_creature o
       | Target_own_gy_artifact ->
-        List.mem o.types Artifact ~equal:Card.Card_type.equal
-        && not (lookup_def t o).is_planeswalker
+        face_has_type t o Artifact
       | Target_own_gy_instant_or_sorcery ->
         List.mem o.types Instant ~equal:Card.Card_type.equal
         || List.mem o.types Sorcery ~equal:Card.Card_type.equal
       | Target_own_gy_enchantment ->
-        List.mem o.types Enchantment ~equal:Card.Card_type.equal
-        && not (lookup_def t o).is_planeswalker
+        face_has_type t o Enchantment
       | _ -> true
     in
     (match List.find p.graveyard ~f:(fun id ->
@@ -2061,23 +2058,18 @@ let rec resolve_effect
       | Target_opponent_creature
       | Target_own_creature -> Card.Oracle_card.is_creature o
       | Target_own_gy_artifact | Target_artifact ->
-        List.mem o.types Artifact ~equal:Card.Card_type.equal
-        && not (lookup_def t o).is_planeswalker
+        face_has_type t o Artifact
       | Target_own_gy_enchantment | Target_enchantment ->
-        List.mem o.types Enchantment ~equal:Card.Card_type.equal
-        && not (lookup_def t o).is_planeswalker
+        face_has_type t o Enchantment
       | Target_land -> Card.Oracle_card.is_land o
       | Target_planeswalker -> (lookup_def t o).is_planeswalker
       | Target_nonland_permanent | Target_opponent_nonland_permanent ->
         Card.Oracle_card.is_permanent o && not (Card.Oracle_card.is_land o)
       | Target_artifact_or_creature ->
-        (List.mem o.types Artifact ~equal:Card.Card_type.equal
-         && not (lookup_def t o).is_planeswalker)
+        face_has_type t o Artifact
         || Card.Oracle_card.is_creature o
       | Target_artifact_or_enchantment | Target_opponent_artifact_or_enchantment ->
-        (not (lookup_def t o).is_planeswalker)
-        && (List.mem o.types Artifact ~equal:Card.Card_type.equal
-            || List.mem o.types Enchantment ~equal:Card.Card_type.equal)
+        face_has_type t o Artifact || face_has_type t o Enchantment
       | _ -> Card.Oracle_card.is_permanent o
     in
     let search_seats =

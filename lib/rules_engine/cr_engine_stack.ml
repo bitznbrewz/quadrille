@@ -23,10 +23,8 @@ let fire_spell_cast_triggers t ~caster (obj : Cr_object.t) =
     || List.mem obj.oracle.types Sorcery ~equal:Card.Card_type.equal
   in
   if is_inst_or_sorc then p.instants_sorceries_cast <- p.instants_sorceries_cast + 1;
-  let is_artifact = not (lookup_def t face).is_planeswalker && List.mem face.types Artifact ~equal:Card.Card_type.equal in
-  let is_enchantment =
-    List.mem face.types Enchantment ~equal:Card.Card_type.equal
-  in
+  let is_artifact = face_has_type t face Artifact in
+  let is_enchantment = face_has_type t face Enchantment in
   (* Spell colors follow the face on the stack, independently of what
      colors were actually spent to cast the spell. *)
   let has_color color =

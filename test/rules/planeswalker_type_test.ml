@@ -211,3 +211,51 @@ let%test_unit "CR 120.3c,e. A creature planeswalker has both damage results" =
   [%test_eq: int] 2 (loyalty w);
   assert (not (E.is_artifact (eval t w)))
 ;;
+
+let tezzeret t catalog =
+  let name = "Tezzeret, Master of the Bridge" in
+  I.put_in_hand t ~owner:Seat_0 (if catalog then from_catalog name else card name)
+;;
+
+let%test_unit "CR 205, 702.8. Liberator cannot flash in a colored planeswalker" =
+  List.iter [ false; true ] ~f:(fun catalog ->
+    let t = game () in
+    ignore
+      (I.put_on_battlefield
+         t
+         ~owner:Seat_0
+         (from_catalog "Liberator, Urza's Battlethopter")
+       : Cr_object.t);
+    let tez = tezzeret t catalog in
+    let torque = hand t "Liquimetal Torque" in
+    let cre = hand t "Baleful Strix" in
+    I.set_phase t ~active:Seat_0 End_step;
+    let offers = priority t Seat_0 in
+    assert (Option.is_some (cast_index offers torque));
+    assert (Option.is_some (cast_index offers cre));
+    assert (Option.is_none (cast_index offers tez));
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    play t tez;
+    [%test_eq: int] 5 (loyalty tez))
+;;
+
+let%test_unit "CR 702.126. Inspiring Statuary lets artifacts improvise for Tezzeret" =
+  List.iter [ false; true ] ~f:(fun catalog ->
+    let t = engine () in
+    let cards =
+      List.map
+        [ "Inspiring Statuary"
+        ; "Basilisk Collar"
+        ; "Swiftfoot Boots"
+        ; "Lightning Greaves"
+        ]
+        ~f:(fun name -> I.put_on_battlefield t ~owner:Seat_0 (from_catalog name))
+    in
+    let tez = tezzeret t catalog in
+    let torque = hand t "Liquimetal Torque" in
+    I.add_mana t Seat_0 (Color U) 1;
+    I.add_mana t Seat_0 (Color B) 1;
+    play t tez;
+    assert (List.for_all cards ~f:(fun card -> card.tapped));
+    assert (Option.is_none (cast_index (priority t Seat_0) torque)))
+;;

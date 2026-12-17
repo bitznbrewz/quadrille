@@ -16,6 +16,11 @@ let base_mana_cost t (obj : Cr_object.t) =
     ~default:(Cr_mana_cost.of_protocol obj.oracle.mana_cost)
 ;;
 
+let artifact_or_colorless t (obj : Cr_object.t) =
+  face_has_type t obj.oracle Artifact
+  || not (List.exists Card.Color.all ~f:(Cr_mana_cost.has_color (base_mana_cost t obj)))
+;;
+
 type spell_cost =
   { mana : Cr_mana_cost.t
   ; life_payments : int list
@@ -167,7 +172,7 @@ let spell_payment_inputs ?delve_options t seat (obj : Cr_object.t) =
   in
   let has_improvise =
     List.mem def.extra_keywords Improvise ~equal:Cr_keyword.equal
-    || ((not (List.mem obj.oracle.types Artifact ~equal:Card.Card_type.equal))
+    || ((not (face_has_type t obj.oracle Artifact))
         && has_active_static t ~controller:seat (function
           | Grant_improvise_to_nonartifacts -> true
           | _ -> false))
@@ -262,13 +267,8 @@ let top_permissions t seat (obj : Cr_object.t) =
       | Play_artifacts_colorless_from_top -> true
       | _ -> false)
   in
-  let is_artifact_or_colorless =
-    (List.mem obj.oracle.types Artifact ~equal:Card.Card_type.equal
-     && not (lookup_def t obj.oracle).is_planeswalker)
-    || List.is_empty obj.oracle.mana_cost.colored
-  in
   { play_land = has_attached_chip || has_citadel
-  ; cast_normally = has_attached_chip || (has_forge && is_artifact_or_colorless)
+  ; cast_normally = has_attached_chip || (has_forge && artifact_or_colorless t obj)
   ; cast_for_life = has_citadel
   }
 ;;
@@ -591,9 +591,7 @@ let legal_priority_choices_with_internal t seat
         has_active_perm_named t ~controller:seat "Heliod, the Warped Eclipse"
         || Card.Oracle_card.is_instant_speed obj.oracle
         || List.mem def.extra_keywords Flash ~equal:Cr_keyword.equal
-        || (has_liberator
-            && (List.mem obj.oracle.types Artifact ~equal:Card.Card_type.equal
-                || List.is_empty obj.oracle.mana_cost.colored))
+        || (has_liberator && artifact_or_colorless t obj)
       in
       let timing_ok = can_sorcery || has_flash in
       if timing_ok

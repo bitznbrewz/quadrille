@@ -401,6 +401,14 @@ let obj_exn t id = Hashtbl.find_exn t.objects id
 let find_obj t id = Hashtbl.find t.objects id
 let lookup_def t oracle = Dsl.lookup ~extra_defs:t.extra_defs oracle
 
+(* Protocol cards encode a planeswalker as an artifact or enchantment.
+   Outside play neither placeholder is part of the actual type line.
+   Battlefield checks must use the current evaluated types instead. *)
+let face_has_type t (face : Card.Oracle_card.t) typ =
+  List.mem face.types typ ~equal:Card.Card_type.equal
+  && not (lookup_def t face).is_planeswalker
+;;
+
 let track_source (obj : Cr_object.t) =
   { source_id = obj.id; source_timestamp = obj.timestamp; last_known = None }
 ;;

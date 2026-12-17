@@ -1036,8 +1036,7 @@ let enumerate_targets_for_spec
     stack_targets (fun _ face -> not (Card.Oracle_card.is_creature face))
   | Target_enchantment_instant_or_sorcery_spell ->
     stack_targets (fun _ face ->
-      (List.mem face.types Enchantment ~equal:Card.Card_type.equal
-       && not (lookup_def t face).is_planeswalker)
+      face_has_type t face Enchantment
       || List.mem face.types Instant ~equal:Card.Card_type.equal
       || List.mem face.types Sorcery ~equal:Card.Card_type.equal)
   | Target_spell_or_opponent_nonland ->
@@ -1071,10 +1070,10 @@ let enumerate_targets_for_spec
           match spec with
           | Target_gy_creature | Target_own_gy_creature -> Card.Oracle_card.is_creature o
           | Target_own_gy_artifact ->
-            has Artifact && not (lookup_def t o).is_planeswalker
+            face_has_type t o Artifact
           | Target_own_gy_instant_or_sorcery -> has Instant || has Sorcery
           | Target_own_gy_enchantment ->
-            has Enchantment && not (lookup_def t o).is_planeswalker
+            face_has_type t o Enchantment
           | _ -> true
         in
         if ok then Some (Some (Action.Target.Permanent id)) else None))

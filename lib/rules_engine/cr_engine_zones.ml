@@ -935,8 +935,7 @@ let move_one
     leaving_battlefield t ~before obj);
   let leaving_gy_artifact =
     Zone.equal from_zone Graveyard
-    && not (lookup_def t obj.oracle).is_planeswalker
-    && List.mem obj.oracle.types Artifact ~equal:Card.Card_type.equal
+    && face_has_type t obj.oracle Artifact
   in
   remove_from_zone t obj;
   (* CR 400.7: An object that changes zones becomes a new object with no memory of
