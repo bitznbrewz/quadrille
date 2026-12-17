@@ -91,6 +91,7 @@ type stack_kind =
       { obj_id : Ids.Card_instance_id.t
       ; use_overload : bool
       ; x_value : int
+      ; mana_value : int
       ; prepared : Dsl.Effect.t option
       ; is_copy : bool
       }

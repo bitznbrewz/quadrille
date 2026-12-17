@@ -287,6 +287,14 @@ let finish_cast_spell
     obj.timestamp <- next_ts t;
     let stack_id = t.next_stack_id in
     t.next_stack_id <- Ids.Stack_item_id.succ stack_id;
+    (* CR 202.3d–e, 707.10. Preserve the chosen face and X for copies,
+       independently of the total payment. Revenge uses the alternative
+       casting path but is a separate half, with its own printed cost. *)
+    let printed =
+      match use_overload, def.overload with
+      | true, Some (cost, Revenge) -> cost
+      | _ -> base_mana_cost t obj
+    in
     let item : stack_item =
       { stack_id
       ; origin_stack_id = stack_id
@@ -305,6 +313,7 @@ let finish_cast_spell
             { obj_id = obj.id
             ; use_overload
             ; x_value = chosen_x
+            ; mana_value = Cr_mana_cost.mana_value ~x:chosen_x printed
             ; prepared = None
             ; is_copy = false
             }
@@ -611,7 +620,7 @@ let resolve_top_of_stack t =
             "No legal targets remain"
           | Resolve item ->
           match item.kind with
-          | Spell { obj_id; use_overload; x_value; prepared; is_copy } ->
+          | Spell { obj_id; use_overload; x_value; prepared; is_copy; _ } ->
             let obj = obj_exn t obj_id in
             let def = lookup_def t obj.oracle in
             if (not is_copy) && Card.Oracle_card.is_permanent obj.oracle

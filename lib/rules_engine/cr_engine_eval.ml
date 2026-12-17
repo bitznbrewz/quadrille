@@ -935,9 +935,9 @@ let enumerate_targets_for_spec
   let stack_targets pred =
     List.filter_map t.stack ~f:(fun item ->
       match item.kind with
-      | Spell { obj_id; _ } ->
+      | Spell { obj_id; mana_value; _ } ->
         let obj = obj_exn t obj_id in
-        if pred item (Cr_object.current_face obj)
+        if pred (item.controller, mana_value) (Cr_object.current_face obj)
         then Some (Some (Action.Target.Stack_item item.stack_id))
         else None
       | Triggered _ | Activated _ -> None)
@@ -1069,9 +1069,8 @@ let enumerate_targets_for_spec
       (not (Seat.equal ev.controller caster))
       && not (Evaluated_characteristics.is_land ev))
   | Target_spell_mv_le_gy ->
-    stack_targets (fun item face ->
-      Card.Oracle_card.mana_value face
-      <= List.length (player t item.controller).graveyard)
+    stack_targets (fun (controller, mana_value) _ ->
+      mana_value <= List.length (player t controller).graveyard)
   | Target_creature_mv_le_gy ->
     bf_targets (fun _ ev ->
       Evaluated_characteristics.is_creature ev

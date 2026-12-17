@@ -10,10 +10,9 @@ module Dsl = Cr_card_dsl
 (* ========================================================================= *)
 
 let base_mana_cost t (obj : Cr_object.t) =
-  let def = lookup_def t obj.oracle in
-  Option.value
-    def.mana_cost_override
-    ~default:(Cr_mana_cost.of_protocol obj.oracle.mana_cost)
+  let face = Cr_object.current_face obj in
+  let def = lookup_def t face in
+  Option.value def.mana_cost_override ~default:(Cr_mana_cost.of_protocol face.mana_cost)
 ;;
 
 let artifact_or_colorless t (obj : Cr_object.t) =
