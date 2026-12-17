@@ -125,10 +125,13 @@ let rec resolve_effect
     let obj = obj_exn t source_id in
     same_source () && Zone.equal obj.zone Battlefield && (include_phased || not obj.phased_out)
   in
-  let source_counters kind =
+  let source_counter_map () =
     match last_known with
-    | Some info -> Option.value (Map.find info.counters kind) ~default:0
-    | None -> Cr_object.counter_count (obj_exn t source_id) kind
+    | Some info -> info.counters
+    | None -> (obj_exn t source_id).counters
+  in
+  let source_counters kind =
+    Option.value (Map.find (source_counter_map ()) kind) ~default:0
   in
   (* CR 119.9–10, 120.3f. One instruction dealing damage simultaneously
      gives one lifelink gain, even across players and permanents. A new
@@ -244,8 +247,10 @@ let rec resolve_effect
     moves Exile (List.concat_map (all_seats t) ~f:(fun seat -> (player t seat).graveyard));
     "Exiled all graveyards"
   | Toad_win ->
-    let obj = obj_exn t source_id in
-    if Map.fold obj.counters ~init:0 ~f:(fun ~key:_ ~data n -> n + data) >= 20 || List.length p.hand >= 20
+    (* CR 608.2h. Check the attacking object, even if the card has returned
+       as a new permanent. The controller's hand is checked at resolution. *)
+    let total = Map.fold (source_counter_map ()) ~init:0 ~f:(fun ~key:_ ~data n -> n + data) in
+    if total >= 20 || List.length p.hand >= 20
     then (
       let outcome = Event.Game_outcome.Winner controller in
       t.outcome <- Some outcome;
