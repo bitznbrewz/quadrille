@@ -17,7 +17,7 @@ type spell_form =
   { face : Card.Oracle_card.t
   ; printed : Cr_mana_cost.t
   ; alternative : Cr_mana_cost.t option
-  ; overlay : [ `None | `Back | `Disguise ]
+  ; overlay : [ `None | `Face | `Disguise ]
   }
 
 let spell_form t (obj : Cr_object.t) ~use_overload =
@@ -28,14 +28,29 @@ let spell_form t (obj : Cr_object.t) ~use_overload =
   in
   let ordinary = { face; printed; alternative = None; overlay = `None } in
   match use_overload, def.overload with
+  | true, Some (cost, Revenge) when String.equal def.name "Revival" ->
+    let face =
+      { face with name = "Revenge"
+      ; mana_cost = Card.Mana_cost.make ~generic:cost.generic cost.colored
+      ; oracle_text = "Double your life total. Target opponent loses half their life, rounded up." }
+    in
+    { face; printed = cost; alternative = None; overlay = `Face }
+  | false, Some (_, Revenge) when String.equal def.name "Revival" ->
+    let face =
+      { face with name = "Revival"
+      ; oracle_text =
+          "Return target creature card with mana value 3 or less from your graveyard to the battlefield." }
+    in
+    { ordinary with face; overlay = `Face }
   | true, Some (cost, Revenge) -> { ordinary with printed = cost }
   | true, Some (cost, _) when String.equal def.name "Birgi, God of Storytelling" ->
     let face =
       { face with name = "Harnfel, Horn of Bounty"; types = [ Artifact ]
+      ; oracle_text = "Discard a card: Exile the top two cards of your library. You may play those cards this turn."
       ; mana_cost = Card.Mana_cost.make ~generic:cost.generic cost.colored
       ; power = None; toughness = None; keywords = [] }
     in
-    { face; printed = cost; alternative = None; overlay = `Back }
+    { face; printed = cost; alternative = None; overlay = `Face }
   | true, Some (cost, _) when String.equal def.name "Coveted Falcon" ->
     let face =
       { face with name = "Face-down creature"; oracle_text = "Ward {2}"

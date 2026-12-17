@@ -263,3 +263,54 @@ let%test_unit "Forge and Liberator allow a colorless disguise while Citadel perm
   [%test_eq: int] 3 obj.mana_spent_total;
   [%test_eq: int] 40 (I.life t Seat_0)
 ;;
+
+let%test_unit "CR 709.3b. The cast half is public through resolution and the card keeps \
+               its identity"
+  =
+  List.iter [ "Revival"; "Revival // Revenge" ] ~f:(fun printed ->
+    List.iter [ false; true ] ~f:(fun back ->
+      let t = engine () in
+      let card = I.put_in_hand t ~owner:Seat_0 { (card "Revival") with name = printed } in
+      let bear = I.put_in_graveyard t ~owner:Seat_0 (from_catalog "Grizzly Bears") in
+      I.add_mana t Seat_0 (Color W) 5;
+      I.add_mana t Seat_0 (Color B) 1;
+      let name, target, text =
+        if back
+        then "Revenge", Action.Target.Player Seat_1, "Double your life total"
+        else "Revival", Action.Target.Permanent bear.id, "Return target creature card"
+      in
+      cast t Seat_0 ~target card;
+      [%test_eq: string] name (Cr_object.current_face card).name;
+      List.iter Seat.all ~f:(fun s ->
+        let item = List.hd_exn (Cr_engine.project_for_seat t s).stack in
+        [%test_eq: string] name item.card_name;
+        assert (String.is_substring item.oracle_text ~substring:text);
+        [%test_eq: Action.Target.t option] (Some target) item.target);
+      settle t;
+      let names =
+        List.filter_map (Cr_engine.events t) ~f:(fun e ->
+          match e.payload with
+          | Spell_cast { card_name; _ } -> Some card_name
+          | Stack_resolved { card_name; effect_summary; _ } ->
+            [%test_eq: string] name effect_summary;
+            Some card_name
+          | _ -> None)
+      in
+      [%test_eq: string list] [ name; name ] names;
+      [%test_eq: string] printed (Cr_object.current_face card).name;
+      [%test_eq: Zone.t] Graveyard card.zone;
+      [%test_eq: Zone.t] (if back then Graveyard else Battlefield) bear.zone;
+      [%test_eq: int] (if back then 20 else 40) (I.life t Seat_1)))
+;;
+
+let%test_unit "CR 712.8c. Harnfel carries its back-face rules text on the stack" =
+  let t = engine () in
+  let obj = hand t birgi in
+  I.add_mana t Seat_0 (Color R) 5;
+  A.activate t obj harnfel;
+  let shown = List.hd_exn (Cr_engine.project_for_seat t Seat_1).stack in
+  [%test_eq: string] harnfel shown.card_name;
+  assert (String.is_substring shown.oracle_text ~substring:"Exile the top two cards");
+  settle t;
+  [%test_eq: string] harnfel (Cr_object.current_face obj).name
+;;

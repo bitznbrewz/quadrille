@@ -10,7 +10,7 @@ type spell_form =
   { face : Card.Oracle_card.t
   ; printed : Cr_mana_cost.t
   ; alternative : Cr_mana_cost.t option
-  ; overlay : [ `None | `Back | `Disguise ]
+  ; overlay : [ `None | `Face | `Disguise ]
   }
 
 val spell_form : t -> Cr_object.t -> use_overload:bool -> spell_form

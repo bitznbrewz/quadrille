@@ -300,7 +300,7 @@ let finish_cast_spell
     obj.zone <- Stack;
     (match form.overlay with
      | `None -> ()
-     | `Back -> obj.copy_of <- Some form.face
+     | `Face -> obj.copy_of <- Some form.face
      | `Disguise ->
        obj.face_down <- true;
        obj.copy_of <- Some form.face);
@@ -713,7 +713,7 @@ let resolve_top_of_stack t =
                   t
                   ~controller:item.controller
                   ~source_id:obj_id
-                  ~source_name:obj.oracle.name
+                  ~source_name:(if is_copy then obj.oracle.name else item.card_name)
                   ~target:item.target
                   ~x_value
                   ~trigger_amount:0
