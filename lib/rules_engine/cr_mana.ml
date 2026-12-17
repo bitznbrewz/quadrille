@@ -498,6 +498,17 @@ let direct_modes (src : Mana_source.t) =
     | _ -> None)
 ;;
 
+(* CR 107.4e, 118.13. A player can choose the black half of a hybrid
+   symbol and apply K'rrik. Each symbol can spend at most two life. *)
+let has_black (a, b) = Card.Color.equal a B || Card.Color.equal b B
+
+let life_symbol_count (cost : Cr_mana_cost.t) ~krrik_active =
+  List.length cost.phyrexian
+  + if krrik_active
+    then List.count cost.colored ~f:(Card.Color.equal B) + List.count cost.hybrid ~f:has_black
+    else 0
+;;
+
 (** Build a flow network for one choice of direct modes and transformer
     order. Life costs are checked after reconstructing activations. *)
 let solve_network
@@ -577,17 +588,25 @@ let solve_network
   (* Phyrexian + K'rrik sinks (directly in network — zero 2^P branching!) *)
   let phy_life_cap = Int.max 0 (Int.min max_phy_life_pips (budget.available / 2)) in
   let phy_life_node = Mcmf.add_node g in
-  if phy_life_cap > 0 && not (List.is_empty !phy_cols)
+  if phy_life_cap > 0
   then ignore (Mcmf.add_edge g ~from:src_n ~to_:phy_life_node ~cap:phy_life_cap ~cost:0 : Mcmf.edge);
   let phy_life_edges = ref [] in
+  let add_life_option to_ =
+    if phy_life_cap > 0
+    then (
+      let edge = Mcmf.add_edge g ~from:phy_life_node ~to_ ~cap:1 ~cost:(phyrexian_penalty budget) in
+      phy_life_edges := edge :: !phy_life_edges)
+  in
+  (* The same one-unit hybrid sink accepts either color or a life payment.
+     Only the two mana edges above contribute to colors spent. *)
+  if krrik_active
+  then List.iter hybrid_sinks ~f:(fun (a, b, node) ->
+    if has_black (a, b) then add_life_option node);
   let phy_sinks =
     List.map !phy_cols ~f:(fun col ->
       let pnode = Mcmf.add_node g in
       spend (color_idx col) ~to_:pnode ~cap:1 ~cost:0;
-      if phy_life_cap > 0
-      then (
-        let le = Mcmf.add_edge g ~from:phy_life_node ~to_:pnode ~cap:1 ~cost:(phyrexian_penalty budget) in
-        phy_life_edges := le :: !phy_life_edges);
+      add_life_option pnode;
       ignore (Mcmf.add_edge g ~from:pnode ~to_:sink_n ~cap:1 ~cost:0 : Mcmf.edge);
       total_demand := !total_demand + 1;
       col, pnode)
@@ -1055,12 +1074,9 @@ let solve_with_life_budget
           Some (key, id, choices))))
     |> List.stable_sort ~compare:(fun (a, _, _) (b, _, _) -> Sexp.compare a b)
   in
-  let has_phy =
-    (not (List.is_empty cost.Cr_mana_cost.phyrexian))
-    || (krrik_active && List.mem cost.colored Card.Color.B ~equal:Card.Color.equal)
-  in
+  let life_symbols = life_symbol_count cost ~krrik_active in
   let try_variant mode_choices =
-    let max_phy = budget.available / 2 in
+    let max_phy = Int.min life_symbols (budget.available / 2) in
     match
       solve_network
         ~pool
@@ -1082,7 +1098,7 @@ let solve_with_life_budget
     with
     | Some (plan, score, _) -> Some (plan, score)
     | None ->
-      if not has_phy
+      if life_symbols = 0
       then None
       else (
         (* If a 1-life mana source combined with Phyrexian life exceeded the budget,
@@ -1282,10 +1298,7 @@ let quick_mana_upper_bound
   let extra_nonmana =
     List.length delve_cards + List.length improvise_artifacts + List.length convoke_creatures
   in
-  let phy_count =
-    List.length cost.Cr_mana_cost.phyrexian
-    + if krrik_active then List.count cost.colored ~f:(Card.Color.equal Card.Color.B) else 0
-  in
+  let phy_count = life_symbol_count cost ~krrik_active in
   let max_phy_life = Int.min phy_count (life_available / 2) in
   let total_need =
     List.length cost.colored
@@ -1625,8 +1638,7 @@ let max_affordable_x
           + List.length delve_cards
           + List.length improvise_artifacts
           + List.length convoke_creatures
-          + List.length cost.phyrexian
-          + if krrik_active then List.length cost.colored else 0)
+          + life_symbol_count cost ~krrik_active)
          / cost.x_count)
     in
     let rec bin_search lo hi best =
