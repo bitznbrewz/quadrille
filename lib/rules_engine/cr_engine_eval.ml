@@ -401,6 +401,17 @@ let river_of_tears_color t controller =
   else Card.Color.U
 ;;
 
+(* CR 305.6, 613.1f. Both payment and reflection require the ability,
+   while conditions such as controlling a Swamp only require the subtype. *)
+let basic_land_mana_colors (ev : Evaluated_characteristics.t) =
+  if ev.basic_land_mana_removed || not (Evaluated_characteristics.is_land ev)
+  then []
+  else
+    List.filter_map ev.subtypes ~f:(function
+      | Subtype.Basic blt -> Some (Basic_land_type.color blt)
+      | _ -> None)
+;;
+
 (* CR 106.7 asks what the ability would produce on resolution now.
    Ignore costs and activation restrictions, but apply River's replacement.
    An opposing Orchard can also see our own lands. No further recursion is
@@ -414,9 +425,7 @@ let opponent_land_colors t seat =
       when not obj.phased_out && Evaluated_characteristics.is_land ev ->
       let opponent = not (Seat.equal ev.controller seat) in
       let cols = if opponent then opposing else own in
-      List.iter ev.subtypes ~f:(function
-        | Subtype.Basic blt -> cols := Basic_land_type.color blt :: !cols
-        | _ -> ());
+      cols := basic_land_mana_colors ev @ !cols;
       if not ev.abilities_removed
       then (
         let def = lookup_def t (Cr_object.current_face obj) in
@@ -495,12 +504,8 @@ let untapped_mana_sources
       let modes = ref [] in
       if not obj.tapped
       then (
-        (* Basic land subtypes always grant their intrinsic mana ability (e.g., Blood Moon /
-           Urborg!) *)
         let basic_cols =
-          List.filter_map ev.subtypes ~f:(function
-            | Subtype.Basic blt -> Some (Mana_symbol.Color (Basic_land_type.color blt))
-            | _ -> None)
+          List.map (basic_land_mana_colors ev) ~f:(fun c -> Mana_symbol.Color c)
         in
         if not (List.is_empty basic_cols)
         then

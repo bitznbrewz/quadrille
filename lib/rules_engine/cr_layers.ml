@@ -170,6 +170,7 @@ let base_characteristics (obj : Cr_object.t) : Evaluated_characteristics.t =
   ; power = oracle.power
   ; toughness = oracle.toughness
   ; abilities_removed = false
+  ; basic_land_mana_removed = false
   ; is_legendary = oracle.is_legendary
   ; mana_value = Card.Oracle_card.mana_value oracle
   ; cant_attack_seats = []
@@ -298,7 +299,14 @@ let apply_modification (c : Evaluated_characteristics.t) (m : Modification.t)
     then c
     else { c with colors = col :: c.colors }
   | Remove_all_abilities ->
-    { c with abilities_removed = true; keywords = [] }
+    (* Unlike setting a basic land type in layer 4 (CR 305.7), layer 6
+       also removes the intrinsic mana abilities of the resulting types. *)
+    { c with
+      abilities_removed = true
+    ; basic_land_mana_removed = true
+    ; keywords = []
+    ; extra_mana_ability_colorless = false
+    }
   | Add_keyword kw ->
     if List.mem c.keywords kw ~equal:Cr_keyword.equal
     then c
