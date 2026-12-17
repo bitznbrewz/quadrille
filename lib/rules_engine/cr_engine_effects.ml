@@ -161,7 +161,7 @@ let rec resolve_effect
   in
   let wipe ~exile victims =
     if exile then (
-      List.iter victims ~f:(fun (obj : Cr_object.t) -> move Exile obj.id);
+      moves Exile (List.map victims ~f:(fun (obj : Cr_object.t) -> obj.id));
       List.length victims)
     else destroy_permanents t victims
   in
@@ -605,8 +605,7 @@ let rec resolve_effect
                && List.mem ev.types card_type ~equal:Card.Card_type.equal -> Some obj
         | _ -> None)
     in
-    List.iter victims ~f:(fun obj ->
-      ignore (move_object_to_zone t obj ~to_zone:Exile () : Zone.t));
+    moves Exile (List.map victims ~f:(fun obj -> obj.id));
     sprintf "Exiled %d permanent(s)" (List.length victims)
   | Bounce_attackers ->
     let attackers =
@@ -1623,13 +1622,15 @@ let rec resolve_effect
          ~affected_seat (Mill_target_player 3)
      | _ -> source_name)
   | Grasp_of_fate_etb | Grasp_selected _ ->
-    (* CR 610.3b, 702.26d. Phasing never causes the leaves event. *)
-    if source_present ~include_phased:true () then
-      List.iter (Option.to_list target @ selected) ~f:(function
-        | Action.Target.Permanent id ->
-          move Exile id;
-          (obj_exn t id).exiled_by <- Some source_id
-        | _ -> ());
+    (* CR 610.3b,d, 702.26d. Phasing never causes the leaves event.
+       Exiling several Grasps also returns their captives together. *)
+    if source_present ~include_phased:true () then (
+      let ids = List.filter_map (Option.to_list target @ selected) ~f:(function
+        | Action.Target.Permanent id -> Some id
+        | _ -> None)
+      in
+      moves Exile ids;
+      List.iter ids ~f:(fun id -> (obj_exn t id).exiled_by <- Some source_id));
     source_name
   | Wedding_ring_etb ->
     (match target with
