@@ -751,7 +751,11 @@ let rec prepare_battlefield_entry
                    else "reveal a card to enter untapped?" in
       choose_cards ~replacement t final_ctrl (face.name ^ " — " ^ prompt)
         ~min:0 ~max:1 eligible (fun selected ->
-          List.iter selected ~f:(fun id -> (obj_exn t id).visibility <- Public);
+          List.iter selected ~f:(fun id ->
+            let card = obj_exn t id in
+            if not (Card.Visibility.equal card.visibility Public) then (
+              t.entry_reveals <- (id, card.timestamp, card.visibility) :: t.entry_reveals;
+              card.visibility <- Public));
           enter ~tapped:(List.is_empty selected)))
   | _ -> enter ~tapped:false
 ;;

@@ -1318,7 +1318,20 @@ let apply_action_inner t seat (action : Action.t) =
       | _ -> reject t seat "Action variant does not match pending prompt kind")
 ;;
 
+(* CR 701.20a. Show the chosen hand card in the entry decision's result.
+   Re-reading the decision or rejecting an input does not end that display.
+   A card that moved in the meantime is a different object (CR 400.7). *)
+let set_entry_reveals t reveals ~show =
+  List.iter reveals ~f:(fun (id, stamp, prior) ->
+    let card = obj_exn t id in
+    if Zone.equal card.zone Hand && Timestamp.equal stamp card.timestamp
+    then card.visibility <- (if show then Public else prior));
+  t.entry_reveals <- (if show then reveals else [])
+;;
+
 let apply_action t seat action =
+  let reveals = t.entry_reveals in
+  if not (List.is_empty reveals) then set_entry_reveals t reveals ~show:false;
   let prompt = t.pending_prompt in
   let priority_choices = t.pending_internal_choices in
   let res =
@@ -1327,6 +1340,8 @@ let apply_action t seat action =
     | None, Some op -> apply_opening_action t op seat action
     | None, None -> apply_action_inner t seat action
   in
+  if Result.is_error res && not (List.is_empty reveals)
+  then set_entry_reveals t reveals ~show:true;
   if Result.is_ok res then (
     t.prompt_reported <- false;
     (* CR 733.3–4. Voluntary plays and decisions with alternatives interrupt

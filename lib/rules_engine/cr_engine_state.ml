@@ -372,6 +372,7 @@ type t =
   ; mutable events_rev : Event.t list
   ; mutable recent_talk_rev : Table_talk.Public_utterance.t list
   ; mutable recent_log_rev : string list
+  ; mutable entry_reveals : (Ids.Card_instance_id.t * Timestamp.t * Card.Visibility.t) list
   ; state_hash_counts : (int * int list) Int.Table.t
   ; mutable outcome : Event.Game_outcome.t option
   ; mutable eval_cache :

@@ -325,14 +325,18 @@ let reveal_card_to_seat t ~card_id ~viewer =
   match find_obj t card_id with
   | None -> ()
   | Some obj ->
-    obj.visibility
-    <- (match obj.visibility with
-        | Public -> Public
-        | Hidden_from_all -> Only [ viewer ]
-        | Only seats ->
-          if List.mem seats viewer ~equal:Seat.equal
-          then Only seats
-          else Only (viewer :: seats))
+    let reveal : Card.Visibility.t -> Card.Visibility.t = function
+      | Public -> Public
+      | Hidden_from_all -> Only [ viewer ]
+      | Only seats ->
+        if List.mem seats viewer ~equal:Seat.equal then Only seats else Only (viewer :: seats)
+    in
+    obj.visibility <- reveal obj.visibility;
+    (* A separate private grant can outlast a brief public reveal. *)
+    t.entry_reveals <- List.map t.entry_reveals ~f:(fun (id, stamp, prior) ->
+      if Ids.Card_instance_id.equal id card_id && Timestamp.equal stamp obj.timestamp
+      then id, stamp, reveal prior
+      else id, stamp, prior)
 ;;
 
 let visible_library_top t seat =
@@ -750,6 +754,7 @@ let create
           ; events_rev = []
           ; recent_talk_rev = []
           ; recent_log_rev = []
+          ; entry_reveals = []
           ; state_hash_counts = Int.Table.create ()
           ; outcome = None
           ; eval_cache = None
