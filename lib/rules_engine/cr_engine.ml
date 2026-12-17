@@ -46,14 +46,19 @@ let standing_yield_allows_pass t seat =
 ;;
 
 let state_progress_hash t =
-  let life_sum =
+  let player_hash =
     Array.fold t.players ~init:0 ~f:(fun acc p ->
-      (acc * 131) + p.life + (List.length p.hand * 7) + (List.length p.graveyard * 3))
+      Hashtbl.hash
+        (acc, p.life, List.length p.hand, List.length p.graveyard, Hashtbl.hash p.mana_pool))
   in
   let bf_hash =
     List.fold t.battlefield ~init:17 ~f:(fun acc id ->
       let o = obj_exn t id in
-      (acc * 37) + Ids.Card_instance_id.to_int id + if o.tapped then 1 else 0)
+      (* A mandatory chain can be bounded by a counter condition even when
+         the same ability keeps returning to the stack at the same life total. *)
+      let acc = Hashtbl.hash (acc, id, o.controller, o.tapped, o.damage_marked) in
+      Map.fold o.counters ~init:acc ~f:(fun ~key ~data acc ->
+        Hashtbl.hash (acc, key, data)))
   in
   Hashtbl.hash
     ( t.turn
@@ -61,7 +66,7 @@ let state_progress_hash t =
     , Seat.to_int t.priority_seat
     , Phase.to_string t.phase
     , List.length t.stack
-    , life_sum
+    , player_hash
     , bf_hash )
 ;;
 
@@ -1263,13 +1268,23 @@ let apply_action_inner t seat (action : Action.t) =
 
 let apply_action t seat action =
   let had_prompt = Option.is_some t.pending_prompt in
+  let priority_choices = t.pending_internal_choices in
   let res =
     match t.outcome, t.opening with
     | Some _, _ -> Error "The game has ended"
     | None, Some op -> apply_opening_action t op seat action
     | None, None -> apply_action_inner t seat action
   in
-  if Result.is_ok res then t.prompt_reported <- false;
+  if Result.is_ok res then (
+    t.prompt_reported <- false;
+    (* CR 733.4. A voluntary play interrupts a sequence of mandatory actions.
+       Preserve the history on either form of passing priority, and on rejection. *)
+    match action with
+    | Choose_legal_index { index; _ } ->
+      (match List.nth priority_choices index with
+       | None | Some Int_pass -> ()
+       | Some _ -> Hashtbl.clear t.state_hash_counts)
+    | _ -> ());
   if t.check_invariants
   then (
     invariant t;
