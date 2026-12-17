@@ -1511,6 +1511,17 @@ let deal_damage
       damage_side_effects t side_effects;
       0
     | Proceed { event = Deal_damage { amount = final_amt; _ }; _ } when final_amt > 0 ->
+      (* CR 120.7. “Another source” compares objects. Combat labels
+         include the type of hit, and distinct objects can share a name. *)
+      let fire_one_damage () =
+        if final_amt = 1 then
+          fire_matching_triggers t ~eval:(evaluate_battlefield t)
+            ~matches:(fun obj _ event ->
+              Dsl.Trigger_event.equal event On_source_deals_exact_1_damage
+              && not (Option.exists source_id ~f:(Ids.Card_instance_id.equal obj.id)))
+            ~controller_filter:(Seat.equal source_controller)
+            ~event_subject:(Some target) ()
+      in
       (match target with
        | Player defender ->
          if (player t defender).alive
@@ -1590,15 +1601,7 @@ let deal_damage
                     ()
                 | _ -> ())
             | None -> ());
-           (* Ghyrson Starn: whenever ANOTHER source you control deals exactly 1 damage *)
-           if final_amt = 1 && not (String.equal source_name "Ghyrson Starn, Kelermorph")
-           then
-             fire_triggers_for_event
-               t
-               ~event:On_source_deals_exact_1_damage
-               ~controller_filter:(fun c -> Seat.equal c source_controller)
-               ~event_subject:(Some target)
-               ();
+           fire_one_damage ();
            final_amt)
          else 0
        | Permanent tid ->
@@ -1635,14 +1638,7 @@ let deal_damage
               ~trigger_amount:final_amt
               ~affected_seat:(Some victim_ctrl)
               ();
-            if final_amt = 1 && not (String.equal source_name "Ghyrson Starn, Kelermorph")
-            then
-              fire_triggers_for_event
-                t
-                ~event:On_source_deals_exact_1_damage
-                ~controller_filter:(fun c -> Seat.equal c source_controller)
-                ~event_subject:(Some target)
-                ();
+            fire_one_damage ();
             final_amt
           | _ -> 0)
        | Stack_item _ -> 0)
