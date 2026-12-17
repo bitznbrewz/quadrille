@@ -7,9 +7,9 @@ These ten cases were reproduced locally on December 17 and again after integrati
 | R1 | [Illegal mana options](#r1) | Mana evaluation | Fixed in `83806b1` |
 | R2 | [Two missing triggers on a Full card](#r2) | Card definitions | Fixed in `63d2b5a` |
 | R3 | [Imported roles invent effects](#r3) | Deck imports | [Policy proposed](#r3-decision-proposal), defaults unchanged |
-| R4 | [A printed card resolves as a token](#r4) | Card lookup | Queued after B |
-| R5 | [Ineligible commander accepted](#r5) | Deck validation | Queued after C |
-| R6 | [Commander owner loses destination choices](#r6) | Zones and replacement | Queued |
+| R4 | [A printed card resolves as a token](#r4) | Card lookup | Collision fixed in `b098069`, printed ability unsupported |
+| R5 | [Ineligible commander accepted](#r5) | Deck validation | Import guards in `0e5ce64`, color corrections in `636f26b` |
+| R6 | [Commander owner loses destination choices](#r6) | Zones and replacement | Fixed in `f476133`, `3a4207a`, `9bfd761` |
 | R7 | [Controller loses legend choice](#r7) | State-based actions | Queued after R6 in shared file |
 | R8 | [Controller loses trigger order](#r8) | Trigger scheduling | Queued after R7 in shared file |
 | R9 | [Combat fixes a damage split](#r9) | Combat | Queued |
@@ -21,7 +21,7 @@ The starting branch was clean at `e75425c`. The integrated catalog, [Oracle snap
 
 - **R1** · [Land colors](../../test/rules/land_colors_test.ml) first found the forbidden spell at indices 3 and 2 in the blue and black cases. It also caught the missing independent color in the CR 106.7 Orchard example. The fix shares River's current color and follows an opposing Orchard back to independent land colors. Controls cover tapped sources, another seat's land play, Tainted Isle's activation restriction, no-color cycles and a rejected reservation with enough total mana. Front Oracle IDs are `8a83d284-75a0-4901-b7d9-c4b7586ee327` (River), `95560508-7ac9-4be9-8a3f-3c7d5b52807b` (Stone), `27b047e3-0d41-45e2-98e9-9391d7923a1e` (Orchard) and `0222414f-98b5-458a-a0fd-831a66cd8b07` (Isle).
 - **R2** · [Dress Down](../../test/rules/dress_down_test.ml) (`c1cbbda0-e02b-4b9c-8669-ea87ca629520`) first had no draw on the stack. Both triggers now use the normal stack. Tests check ability loss and restoration, entering Strix, removal in response, flashing in during an opponent's end step, a recast source and a change of control. See CR 113.7a, 400.7, 513.2, 603, 613 and 701.21a.
-- **Review** · One implementation pass and an adversarial check of each fix. No duplicated work or file collisions. Independent review is still outstanding. The source observations below describe the baseline and are retained for reproduction.
+- **Review** · Three independent reviews covered the mana, trigger and import paths. No duplicate cases. Shared tests and Dune runs were serialized. R1 survived changes of control, Blood Moon and Urborg. An animated Island under Dress Down exposed a separate basic-land ability issue. R2 passed the removal and timing challenges. The source observations below describe the baseline and are retained for reproduction.
 
 ### R3 decision proposal
 
@@ -44,6 +44,20 @@ The [import controls](../../test/rules/import_routes_test.ml) use a real 100-car
 | Vampire Hexmage · `fcb2a95b-cef0-4b29-8b2b-538f380aff2b` | Same ETB destroy inference | Vanilla creature | Unsupported until it has first strike and can sacrifice itself to remove counters from a target permanent |
 
 All six text presets ran locally with the pod CLI. With no overlays, the four guild lists and the original pod have zero fallback names. **Aesi has 43 of 80 and Prosper has 51 of 81**, including their commanders. A strict launch check must explain these missing names and exclude ineligible presets from automatic fills. Do not silently replace a selected deck. The R3 exposure counts measure selection only.
+
+Unchanged fallbacks can fail too. Abrade (`f9db72dc-9a5b-48a4-a86e-7464d9a2166a`) can destroy an opponent's enchantment, lacks its damage mode and cannot destroy one's own artifact. Deadly Dispute (`457af74a-02b3-4659-846d-63e482667f34`) draws without a sacrifice or Treasure. Both remain outside verified play.
+
+## Identity and zones review
+
+The lookup, import and zones owners worked separately. The coordinator reviewed the first two changes and a second reviewer challenged the zone continuations. The combined quick gate and rules, pod and table server suites passed. The engine catalog file remains unchanged.
+
+- **R4** · [Token identity](../../test/rules/token_identity_test.ml) isolates the 3/2 token created by Black Market Connections (`d2664f28-49e1-46f8-a863-b217e961a57c`). Changeling applies in layer four before ability loss. Controls include a subtype bonus, Darksteel Mutation, Dress Down, an unrelated name and a printed-card overlay across reload. CR 111.3–4, 613.1d, 613.1f and 702.73a apply. A new native lookup of all 32,654 catalog names at `636f26b` gave **505 Full with matching built-ins, 0 Partial and 32,149 Fallback**. Shapeshifter now falls back. The 3,426 changed fallback definitions from R3 are unchanged as a set.
+- **R5** · [Deck imports](../../test/rules/commander_import_test.ml) and [rules lobby tests](../../test/table_server/rules_mode_test.ml) reject Sol Ring (`6ad8011d-3471-4369-9d68-b264cc027487`) before lowering. Checks cover quantity, the entire 100, finite and unlimited copy permissions, front-face eligibility, Grist (`0efb0d7e-dea0-4817-a243-15066e9ef333`), Weatherlight (`73b3682f-396a-4ebe-aaac-6ce3ee36283a`) and Dawnsire (`afc9436b-8cad-4916-929d-ff33a37b42d5`). Paired commanders, sideboards and companions produce explicit errors. Manual tables and synthetic engine fixtures remain available. A serialized deck alone lacks subtype metadata to validate arbitrary custom Vehicles or Spacecraft. See CR 702.139, 903.3–5.
+- **R5 color identity** · The [offline checker](../../test/table_server/gen_oracle_colors.ml) compared each pinned legal front to both conversions, including back-face colors. The catalog had 991 incomplete and 24 excess identities. The table path missed 33. [Sparse corrections](../../lib/rules_engine/oracle_colors.ml) require matching metadata and preserve custom definitions. Both paths now match all 32,654 identities. Loading each name with five four-color commanders and 98 Wastes found no remaining color mismatches in 163,265 combinations per path, excluding the commander itself. Eligibility and gameplay are separate checks.
+- **R6** · [Commander zones](../../test/rules/commander_zones_test.ml) covers the three original removals, Path to Exile, Rest in Peace, stolen commanders, Fumigate, Chaos Warp, Moonsnare Prototype, counters, control changes, tax and a second state-based check. The owner chooses after a graveyard or exile arrival, before a hand or library move. Players see prior public choices in turn order. An interrupted resolution stays on the stack and completes once. Liesa's front is `2270daaf-252d-40c4-bed5-bd46ae15f041`, Rift `d75b9c82-1b49-4c3e-a1b5-aeef57d6644b`, Grasp `94f0a572-e91c-4b56-a5d1-6cbbeabd210d`, Swords `b1544f21-7e98-461b-aed5-e748b0168c52`. See CR 101.4, 608.2n, 704.3, 704.6d and 903.9.
+- **R6 hidden moves** · [Draw controls](../../test/rules/commander_draw_test.ml) cover repeated draws, Brainstorm, Faerie Mastermind and Kwain. To avoid disclosing a commander's position through the deciding seat, a hidden hand/library move can ask a conditional question even if the moving card is ordinary. A replaced draw does not trigger draw abilities or earn Kwain's life. Review caught the second-draw leak and the life gain. See CR 121, 614.6 and 903.9b.
+
+The new seed-42 journal verified at `636f26b` with 211 actions, 3,048 events and digest `0c03e1a6a858c6be8fa812cbf6207999`. The original journal still decodes but lacks a seat 0 decision at step 22, before its recorded seat 2 action. Retain the matching engine revision to replay it. The evaluation scores were identical. Next assignments are the legend rule and combat damage with separate persistence review, then trigger order and cleanup.
 
 ## Shared setup
 
