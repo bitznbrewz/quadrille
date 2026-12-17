@@ -218,6 +218,11 @@ module Payload = struct
         ; countered_by : Seat.t
         ; counter_spell_id : Ids.Stack_item_id.t option
         }
+    | Sacrifice_cost_announced of
+        { seat : Seat.t
+        ; source_name : string
+        ; cards : (Ids.Card_instance_id.t * string) list
+        }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
@@ -227,6 +232,13 @@ type t =
   ; payload : Payload.t
   }
 [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+
+let sacrifice_cost_text ~actor ~source_name cards =
+  let labels = List.map cards ~f:(fun (id, name) ->
+    sprintf "%s (#%d)" name (Ids.Card_instance_id.to_int id))
+  in
+  sprintf "%s chose to sacrifice %s for %s." actor (String.concat ~sep:", " labels) source_name
+;;
 
 let to_transcript_line ~reveal_private t =
   let prefix = sprintf "[T%02d #%04d]" t.turn (Ids.Event_seq.to_int t.seq) in
@@ -280,6 +292,8 @@ let to_transcript_line ~reveal_private t =
          card_name
          (Seat.to_string controller)
          effect_summary)
+  | Sacrifice_cost_announced { seat; source_name; cards } ->
+    Some (prefix ^ " " ^ sacrifice_cost_text ~actor:(Seat.to_string seat) ~source_name cards)
   | Stack_countered { card_name; countered_by; _ }
   | Stack_countered_with_source { card_name; countered_by; _ } ->
     Some

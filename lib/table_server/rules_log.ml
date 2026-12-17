@@ -147,6 +147,9 @@ let event_to_log_entry_with_stack
          ~actor:(P_seat.to_int controller)
          ~kind:Log_kind.Action
          text)
+  | Sacrifice_cost_announced { seat; source_name; cards } ->
+    Some (Log_entry.make ~id ~actor:(P_seat.to_int seat) ~kind:Log_kind.Action
+      (P_event.sacrifice_cost_text ~actor:(seat_names seat) ~source_name cards))
   | Stack_countered { card_name; countered_by; _ }
   | Stack_countered_with_source { card_name; countered_by; _ } ->
     Some

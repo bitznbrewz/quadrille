@@ -213,6 +213,11 @@ module Payload : sig
         ; countered_by : Seat.t
         ; counter_spell_id : Ids.Stack_item_id.t option
         }
+    | Sacrifice_cost_announced of
+        { seat : Seat.t
+        ; source_name : string
+        ; cards : (Ids.Card_instance_id.t * string) list
+        }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
@@ -243,6 +248,14 @@ val extract_public_deeds_since
   :  after_seq:int
   -> t list
   -> int * Table_talk.Public_deed.t list
+
+(** Public battlefield selections awaiting graveyard orders. Names are
+    taken at announcement, including the mask on face-down cards. *)
+val sacrifice_cost_text
+  :  actor:string
+  -> source_name:string
+  -> (Ids.Card_instance_id.t * string) list
+  -> string
 
 (** Render a human-readable line for playgroup transcripts.
     Hidden card draws and private deception plans are omitted unless [reveal_private] is true. *)

@@ -566,9 +566,16 @@ let activation_payment_valid t seat (obj : Cr_object.t) (ab : Dsl.Activated_abil
 
 let offer_activation_payment t seat (obj : Cr_object.t) (ability : Dsl.Activated_ability_def.t)
     ~target (min_choices, max_choices, options) =
+  let cost = ability.cost in
+  let header = (Cr_object.current_face obj).name ^ " — " ^ ability.label in
+  let header =
+    if cost.sacrifice_creatures + cost.sacrifice_artifacts + cost.sacrifice_nonlands > 1
+    then header ^ "\nIf you own all the sacrifices, select them in graveyard order, bottom first."
+    else header
+  in
   t.pending_internal_choices <- [];
   t.pending_prompt <- Some (seat, Choose_options
-    { header = (Cr_object.current_face obj).name ^ " — " ^ ability.label
+    { header
     ; min_choices; max_choices; options = List.map options ~f:fst });
   t.pending_continuation <- Some (Choose_activation_payment
     { obj_id = obj.id; ability; target; candidates = List.map options ~f:snd })

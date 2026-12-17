@@ -940,9 +940,7 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
   | _ ->
     let p = player t seat in
     let life_cost = activation_life_cost p ab in
-    (match solve_activation ~reserved:cards t seat obj ab ~x:chosen_x with
-     | None -> reject t seat ("Cannot pay mana cost for " ^ obj.oracle.name ^ " — " ^ ab.label)
-     | Some plan ->
+    (let commit plan sacrifice =
        p.standing_yield <- None;
        t.pending_prompt <- None;
        t.pending_internal_choices <- [];
@@ -967,7 +965,7 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
           Option.iter obj.attached_to ~f:(fun id -> (obj_exn t id).tapped <- true)
         | Sorin_food | Nahiri_soldier | Tezzeret_plus_two -> Cr_object.add_counters obj Loyalty 2
         | _ ->
-          sacrifice_together t ~is_cost:true permanents;
+          sacrifice ();
           move_cards t ~is_cost:true
             (List.map discards ~f:(fun card -> card, Zone.Graveyard)
              @ List.map exiles ~f:(fun card -> card, Zone.Exile)));
@@ -988,8 +986,7 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
          t.consecutive_passes <- 0;
          queue_trigger t ~controller:seat ~source_id:obj.id ~source_name:obj.oracle.name
            ~label:"Coveted Falcon — donate" ~target_spec:Opponent_player (Falcon_give []);
-         run_sbas_and_flush t;
-         Ok ()
+         run_sbas_and_flush t
        | _, Add_mana (symbol, amount)
          when Target_spec.equal ab.target No_target
               && not (Option.exists ab.cost.remove_counters ~f:(fun (kind, _) ->
@@ -997,14 +994,12 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
          (* CR 605.3b. Mana abilities resolve immediately, without priority. *)
          Mana_pool.add p.mana_pool symbol amount;
          t.consecutive_passes <- 0;
-         run_sbas_and_flush t;
-         Ok ()
+         run_sbas_and_flush t
        | [ Pay_mana_mode (other, recipient, symbol) ], _ ->
          Option.iter other ~f:(fun id -> (obj_exn t id).tapped <- true);
          Mana_pool.add (player t recipient).mana_pool symbol 1;
          t.consecutive_passes <- 0;
-         run_sbas_and_flush t;
-         Ok ()
+         run_sbas_and_flush t
        | _ ->
          let stack_id = t.next_stack_id in
          t.next_stack_id <- Ids.Stack_item_id.succ stack_id;
@@ -1029,6 +1024,12 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
          t.stack <- item :: t.stack;
          t.consecutive_passes <- 0;
          check_ward_trigger t ~caster:seat ~target ~stack_id;
-         run_sbas_and_flush t;
-         Ok ())
+         run_sbas_and_flush t
+     in
+     match solve_activation ~reserved:cards t seat obj ab ~x:chosen_x with
+     | None -> reject t seat ("Cannot pay mana cost for " ^ obj.oracle.name ^ " — " ^ ab.label)
+     | Some plan ->
+       let victims = match eff with Crew _ -> [] | _ -> permanents in
+       prepare_sacrifice_cost t ~seat ~source_name ~plan victims (commit plan);
+       Ok ())
 ;;

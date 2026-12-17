@@ -1162,7 +1162,7 @@ let ask_graveyard_order t seat announced cards finish =
       finish (notice :: announced) (seat, List.map chosen ~f:(fun obj -> obj.id)))
 ;;
 
-let choose_graveyard_orders t moves finish =
+let choose_graveyard_orders ?(announced = []) t moves finish =
   let rec collect announced orders = function
     | [] -> finish orders
     | seat :: rest ->
@@ -1174,7 +1174,7 @@ let choose_graveyard_orders t moves finish =
   in
   match moves with
   | [] | [ _ ] -> finish []
-  | _ -> collect [] [] (apnap_order_in_game t ~active:t.active_seat)
+  | _ -> collect announced [] (apnap_order_in_game t ~active:t.active_seat)
 ;;
 
 (* CR 610.3, 303.4f. An Aura returning when Grasp leaves cannot
@@ -2057,6 +2057,11 @@ let eliminate_players t losses ~before ~grasps =
       ignore (emit t (Player_eliminated { seat; reason }) : Ids.Event_seq.t))
 ;;
 
+let graveyard_moves t victims =
+  let rules = collect_replacement_rules t () in
+  List.map victims ~f:(fun obj -> obj, destination ~rules obj Graveyard)
+;;
+
 (* Queue the entire group's dies triggers before detaching Equipment or
    moving any source. A replacement such as Rest in Peace prevents death. *)
 let put_in_graveyard_together t ?(returns = []) ?graveyard_orders ?on_departures ?(finish = fun () -> ())
@@ -2067,8 +2072,7 @@ let put_in_graveyard_together t ?(returns = []) ?graveyard_orders ?on_departures
   if List.is_empty victims && Option.is_none on_departures then (return_commanders (); finish ())
   else (
     let before = evaluate_battlefield t in
-    let rules = collect_replacement_rules t () in
-    let moves = List.map victims ~f:(fun obj -> obj, destination ~rules obj Graveyard) in
+    let moves = graveyard_moves t victims in
     let commit graveyard_orders =
       List.iter moves ~f:(fun (obj, dest) ->
         if Zone.equal obj.zone Battlefield && Zone.equal dest Graveyard
@@ -2082,7 +2086,7 @@ let put_in_graveyard_together t ?(returns = []) ?graveyard_orders ?on_departures
     in
     match graveyard_orders with
     | Some orders -> commit orders
-    | None -> if is_cost then commit [] else choose_graveyard_orders t moves commit)
+    | None -> choose_graveyard_orders t moves commit)
 ;;
 
 (* CR 701.17. Keep the cards in their libraries until every affected
@@ -2091,8 +2095,50 @@ let mill t ids =
   put_in_graveyard_together t ~from_destroy:false ~is_cost:false (List.map ids ~f:(obj_exn t))
 ;;
 
-let sacrifice_together t ?(is_cost = false) victims =
-  put_in_graveyard_together t ~from_destroy:false ~is_cost victims
+let sacrifice_together t victims =
+  put_in_graveyard_together t ~from_destroy:false ~is_cost:false victims
+;;
+
+(* CR 404.3, 601.2g–h, 602.2b. Gather owners' decisions before spending
+   anything. Keep the sacrifice itself in payment order, after mana
+   abilities, with the battlefield as it stands at that point. *)
+let prepare_sacrifice_cost t ~seat ~source_name ~(plan : Cr_mana.Payment_plan.t) victims pay =
+  let ready graveyard_orders =
+    pay (fun () ->
+      put_in_graveyard_together t ~from_destroy:false ~is_cost:true ~graveyard_orders victims)
+  in
+  match victims with
+  | [] | [ _ ] -> ready []
+  | _ when List.for_all victims ~f:(fun card -> Seat.equal card.owner seat) ->
+    (* The payment prompt requests bottom first. Each arrival is
+       prepended, preserving both the choice and historical replays. *)
+    ready []
+  | _ ->
+    (* A source sacrificed for mana can supply or suppress a graveyard
+       replacement. Preview its departure without executing any cost. *)
+    let spent = List.filter_map plan.activations ~f:(fun act ->
+      Option.some_if act.sacrifice_self act.source_id) in
+    let projected =
+      if List.is_empty spent then t
+      else (
+        let leaves id = List.mem spent id ~equal:Ids.Card_instance_id.equal in
+        { t with battlefield = List.filter t.battlefield ~f:(Fn.non leaves)
+        ; active_effects = List.filter t.active_effects ~f:(survives_departure ~leaves) })
+    in
+    let moves = graveyard_moves projected victims in
+    let needs_order owner = List.length (graveyard_cards moves owner) > 1 in
+    if List.exists (apnap_order_in_game t ~active:t.active_seat) ~f:needs_order
+    then (
+      (* CR 101.4b, 708.9. Later decision-makers see every public
+         sacrifice, never a hidden discard. Also distinguish a saved
+         unpaid cost from older prefixes which committed immediately. *)
+      let cards = List.map victims ~f:(fun card ->
+        card.id, if card.face_down then "Face-down creature" else (Cr_object.current_face card).name)
+      in
+      ignore (emit t (Sacrifice_cost_announced { seat; source_name; cards }) : Ids.Event_seq.t);
+      let notice = Event.sacrifice_cost_text ~actor:(Seat.to_string seat) ~source_name cards in
+      choose_graveyard_orders ~announced:[ notice ] t moves ready)
+    else ready []
 ;;
 
 let emit_destructions t victims =
