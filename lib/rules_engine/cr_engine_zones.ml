@@ -2442,6 +2442,16 @@ let run_sbas t =
   let iters = ref 0 in
   while !changed && Option.is_none t.outcome && not (event_in_progress t) do
     incr iters;
+    (* CR 611.2b, 702.26f. Retire an ended duration before priority.
+       A later vow or phasing back in cannot revive an old Promise. *)
+    let expired_vow (eff : Cr_layers.Continuous_effect.t) =
+      match eff.modification, eff.duration, eff.filter with
+      | Cant_attack_seat _, Permanent_indefinite, Specific _ ->
+        not (is_effect_currently_active t eff)
+      | _ -> false
+    in
+    if List.exists t.active_effects ~f:expired_vow then
+      ignore (filter_effects t ~f:(Fn.non expired_vow) : bool);
     List.iter t.battlefield ~f:(fun id ->
       let obj = obj_exn t id in
       Option.iter obj.paired_with ~f:(fun partner ->

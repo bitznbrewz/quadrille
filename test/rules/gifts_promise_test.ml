@@ -280,3 +280,72 @@ let%test_unit "A public Promise choice reveals only the displayed face of a disg
   settle t;
   assert (falcon.face_down && Cr_object.counter_count falcon Vow = 1)
 ;;
+
+let bear_with_vow () =
+  let t = engine () in
+  let bear = put t Seat_1 "Grizzly Bears" in
+  ignore (promise t Seat_0 : Cr_object.t);
+  choose t Seat_1 [ bear ];
+  settle t;
+  [%test_eq: int] 1 (Cr_object.counter_count bear Vow);
+  t, bear
+;;
+
+let restricted t (obj : Cr_object.t) =
+  (Option.value_exn (I.evaluated_object t obj.id)).cant_attack_seats
+;;
+
+let%test_unit "CR 702.26f. A vow duration ends on phasing, although its counter stays" =
+  List.iter [ false; true ] ~f:(fun phase ->
+    let t, bear = bear_with_vow () in
+    if phase
+    then (
+      let spell = I.put_in_hand t ~owner:Seat_1 (from_catalog "Teferi's Protection") in
+      I.add_mana t Seat_1 (Color W) 3;
+      I.set_phase t ~active:Seat_1 Precombat_main;
+      cast t Seat_1 spell;
+      settle t;
+      assert bear.phased_out);
+    I.set_phase t ~active:Seat_1 Untap;
+    ignore (priority t Seat_1 : Action.Legal_choice.t list);
+    assert (not bear.phased_out);
+    [%test_eq: int] 1 (Cr_object.counter_count bear Vow);
+    [%test_eq: Seat.t list] (if phase then [] else [ Seat_0 ]) (restricted t bear);
+    I.set_phase t ~active:Seat_1 Declare_attackers;
+    (match decision t with
+     | Seat_1, Declare_attackers { eligible_attackers; _ } ->
+       assert (List.mem eligible_attackers bear.id ~equal:Ids.Card_instance_id.equal)
+     | _ -> failwith "attackers");
+    let result =
+      Cr_engine.apply_action
+        t
+        Seat_1
+        (Declare_attackers [ { attacker = bear.id; defender = Seat_0 } ])
+    in
+    [%test_eq: bool] phase (Result.is_ok result))
+;;
+
+let%test_unit "After the last vow leaves, a new Promise does not restore old prohibition" =
+  let t, bear = bear_with_vow () in
+  [%test_eq: int] 1 (Cr_object.remove_counters bear Vow 1);
+  [%test_eq: Seat.t list] [] (restricted t bear);
+  I.set_phase t ~active:Seat_2 Precombat_main;
+  ignore (promise t Seat_2 : Cr_object.t);
+  choose t Seat_1 [ bear ];
+  settle t;
+  [%test_eq: int] 1 (Cr_object.counter_count bear Vow);
+  [%test_eq: Seat.t list] [ Seat_2 ] (restricted t bear)
+;;
+
+let%test_unit "A remaining vow sustains the restrictions from both Promises" =
+  let t, bear = bear_with_vow () in
+  I.set_phase t ~active:Seat_2 Precombat_main;
+  ignore (promise t Seat_2 : Cr_object.t);
+  choose t Seat_1 [ bear ];
+  settle t;
+  [%test_eq: int] 2 (Cr_object.counter_count bear Vow);
+  [%test_eq: int] 1 (Cr_object.remove_counters bear Vow 1);
+  [%test_eq: Seat.t list]
+    [ Seat_0; Seat_2 ]
+    (List.sort (restricted t bear) ~compare:Seat.compare)
+;;

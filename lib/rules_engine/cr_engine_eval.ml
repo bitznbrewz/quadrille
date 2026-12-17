@@ -220,7 +220,9 @@ let is_effect_currently_active t (eff : Cr_layers.Continuous_effect.t) =
   | Permanent_indefinite ->
     (match eff.modification, eff.filter with
      | Cant_attack_seat _, Specific id ->
-       Option.exists (find_obj t id) ~f:(fun obj -> Cr_object.counter_count obj Vow > 0)
+       Option.exists (find_obj t id) ~f:(fun obj ->
+         Zone.equal obj.zone Battlefield && not obj.phased_out
+         && Cr_object.counter_count obj Vow > 0)
      | _ -> true)
   | Until_end_of_turn | Until_controllers_next_turn -> true
 ;;
