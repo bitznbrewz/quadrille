@@ -159,6 +159,51 @@ let assign_blocked t attacker blockers ~power ~trample_target ~assign ~finish =
   | None -> divide 0
 ;;
 
+(* CR 510.2, 615.5, 616.1. Collect competing prevention decisions before
+   dealing any damage. Khârn looks at all damage to it as one event, while
+   Sokratic Dialogue cares about damage from a particular source (CR 700.1). *)
+let resolve_assigned_damage t eval packets finish =
+  let rules = collect_replacement_rules t () in
+  let unprevented = ref [] in
+  let choices = ref [] in
+  let seen = ref Ids.Card_instance_id.Set.empty in
+  List.iter packets ~f:(fun (source_id, target, amount, deal) ->
+    match Cr_replacement.combat_preventions ~rules ~source_id ~target ~amount with
+    | [] -> unprevented := deal :: !unprevented
+    | options ->
+      (match target with
+       | Player seat ->
+         let description = sprintf "damage from %s to %s"
+             (combatant_name (obj_exn t source_id, Map.find_exn eval source_id)) (Seat.to_string seat) in
+         choices := (seat, description, options) :: !choices
+       | Permanent id when not (Set.mem !seen id) ->
+         seen := Set.add !seen id;
+         let ev = Map.find_exn eval id in
+         let description = "damage to " ^ combatant_name (obj_exn t id, ev) in
+         choices := (ev.controller, description, options) :: !choices
+       | Permanent _ | Stack_item _ -> ()));
+  let announced = ref [] in
+  let effects = ref [] in
+  let select sfx = effects := List.rev_append sfx !effects in
+  List.iter (apnap_order_in_game t ~active:t.active_seat) ~f:(fun seat ->
+    List.iter (List.rev !choices) ~f:(fun (chooser, description, options) ->
+      if Seat.equal seat chooser then
+        match options with
+        | [ _, sfx ] -> after_choice t (fun () -> select sfx)
+        | _ ->
+          after_choice t (fun () ->
+            let question = "Choose which effect prevents " ^ description ^ "." in
+            let header = String.concat ~sep:"\n" (List.rev (question :: !announced)) in
+            choose_one ~replacement:Damage t seat header (List.map options ~f:fst) (fun i ->
+              let label, sfx = List.nth_exn options i in
+              announced := sprintf "%s chose %s for %s."
+                  (Seat.to_string seat) label description :: !announced;
+              select sfx))));
+  after_choice t (fun () ->
+    List.iter (List.rev !unprevented) ~f:(fun deal -> deal ());
+    finish (List.rev !effects))
+;;
+
 let resolve_combat_damage_step t ~first_strike_only =
   let eval = evaluate_battlefield t in
   (* CR 510.4. A keyword gained or lost between steps cannot change which
@@ -200,10 +245,9 @@ let resolve_combat_damage_step t ~first_strike_only =
               sprintf "%s %s %d to %s" ev.name (if trample then "trampled" else "dealt")
                 dealt (Seat.to_string seat) :: !summaries)
       in
-      packets := deal :: !packets)
+      packets := (obj.id, target, amount, deal) :: !packets)
   in
-  let finish () =
-    List.iter (List.rev !packets) ~f:(fun deal -> deal ());
+  let finish effects =
     List.iter t.battlefield ~f:(fun id ->
       match Map.find eval id with
       | Some ev when String.equal ev.name "Nelly Borca, Impulsive Accuser"
@@ -224,10 +268,11 @@ let resolve_combat_damage_step t ~first_strike_only =
     ignore
       (emit t (Combat_damage_dealt { summary; commander_damage = !cmd_events })
        : Ids.Event_seq.t);
+    damage_side_effects t effects;
     run_sbas_and_flush t
   in
   let rec assign = function
-    | [] -> finish ()
+    | [] -> resolve_assigned_damage t eval (List.rev !packets) finish
     | ({ attacker; defender } : Action.Attack_assignment.t) :: rest ->
       (match combatant t eval attacker with
        | None -> assign rest

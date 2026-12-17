@@ -121,6 +121,16 @@ module Outcome : sig
   [@@deriving sexp, compare, equal]
 end
 
+(** Distinct outcomes of the complete prevention effects applicable to an
+    assigned combat hit. The affected player or permanent's controller selects
+    among alternatives before the simultaneous damage event. *)
+val combat_preventions
+  :  rules:Rule.t list
+  -> source_id:Ids.Card_instance_id.t
+  -> target:Action.Target.t
+  -> amount:int
+  -> (string * Side_effect.t list) list
+
 (** Applies all matching replacement/prevention effects to [event] until no unapplied
     effect matches (CR 614.5 + CR 616.1).
     When multiple replacement effects apply simultaneously, [choose_next] selects

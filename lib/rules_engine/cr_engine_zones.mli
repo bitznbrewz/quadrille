@@ -125,6 +125,9 @@ val lose_life
 val draw_one : t -> Seat.t -> unit
 val draw_cards : t -> Seat.t -> int -> unit
 
+(** Additional instructions following a single damage event (CR 615.5). *)
+val damage_side_effects : t -> Cr_replacement.Side_effect.t list -> unit
+
 val deal_damage
   :  t
   -> source_id:Ids.Card_instance_id.t option

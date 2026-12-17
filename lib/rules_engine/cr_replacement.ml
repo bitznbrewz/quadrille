@@ -208,6 +208,18 @@ let try_apply_rule (rule : Rule.t) (ev : Event_kind.t) : step_outcome option =
   | _ -> None
 ;;
 
+(* All currently supported damage-prevention rules stop the hit. Once one
+   applies, none of the others can still apply to that hit (CR 616.1f).
+   Equivalent effects require no choice. *)
+let combat_preventions ~rules ~source_id ~target ~amount =
+  let hit = Event_kind.Deal_damage { source_id = Some source_id; target; amount; is_combat = true } in
+  List.filter_map rules ~f:(fun rule ->
+    match try_apply_rule rule hit with
+    | Some (Halted effects) -> Some (rule.label, effects)
+    | Some (Modified _) | None -> None)
+  |> List.stable_dedup ~compare:(fun (_, a) (_, b) -> List.compare Side_effect.compare a b)
+;;
+
 let default_chooser ~affected:_ (applicable : Rule.t list) =
   (* Prefer additive bonuses before doubling for beneficial life-gain, else lowest ID *)
   let priority (r : Rule.t) =

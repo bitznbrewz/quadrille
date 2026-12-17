@@ -1437,6 +1437,39 @@ let rec draw_cards t seat count =
     if count > 1 && not empty then after_choice t (fun () -> draw_cards t seat (count - 1)))
 ;;
 
+(* CR 615.5. One damage event may have several additional effects. Choose
+   recipients before changing control. Players can still choose an opponent
+   who is about to lose when state-based actions are next checked. *)
+let damage_side_effects t (effects : Cr_replacement.Side_effect.t list) =
+  let order = apnap_order_in_game t ~active:t.active_seat in
+  let transfers = ref [] in
+  let announced = ref [] in
+  List.iter order ~f:(fun seat ->
+    List.iter effects ~f:(function
+      | Transfer_control_to_opponent id when Seat.equal (obj_exn t id).controller seat ->
+        after_choice t (fun () ->
+          let opponents = opponents_in_game t seat in
+          let question = sprintf "Khârn (#%d) — choose an opponent to gain control"
+              (Ids.Card_instance_id.to_int id) in
+          choose_one ~replacement:Damage t seat (question_with_prior !announced question)
+            (List.map opponents ~f:Seat.to_string) (fun i ->
+              let recipient = List.nth_exn opponents i in
+              announced := sprintf "%s chose %s for Khârn (#%d)." (Seat.to_string seat)
+                  (Seat.to_string recipient) (Ids.Card_instance_id.to_int id) :: !announced;
+              transfers := (seat, id, recipient) :: !transfers))
+      | _ -> ()));
+  after_choice t (fun () ->
+    List.iter (List.rev !transfers) ~f:(fun (seat, id, recipient) ->
+      grant_control t ~source_id:id ~source_controller:seat
+        ~duration:Permanent_indefinite [ id, recipient ]));
+  List.iter effects ~f:(function
+    | Sokrates_draw { attacker_controller; defender; amount } ->
+      List.iter order ~f:(fun seat ->
+        if Seat.equal seat attacker_controller || Seat.equal seat defender
+        then after_choice t (fun () -> draw_cards t seat amount))
+    | _ -> ())
+;;
+
 let deal_damage
   t
   ~(source_id : Ids.Card_instance_id.t option)
@@ -1470,24 +1503,7 @@ let deal_damage
     in
     match Cr_replacement.apply ~rules dmg_ev with
     | Prevented { side_effects; _ } ->
-      List.iter side_effects ~f:(function
-        | Transfer_control_to_opponent oid ->
-          (match find_obj t oid with
-           | Some obj ->
-             after_choice t (fun () ->
-               let old_ctrl = obj.controller in
-               let opponents = opponents_in_game t old_ctrl in
-               choose_one ~replacement:Damage t old_ctrl "Khârn — choose an opponent to gain control"
-                 (List.map opponents ~f:Seat.to_string) (fun i ->
-                   let new_ctrl = List.nth_exn opponents i in
-                   grant_control t ~source_id:oid ~source_controller:old_ctrl
-                     ~duration:Permanent_indefinite [ oid, new_ctrl ]))
-           | None -> ())
-        | Sokrates_draw { attacker_controller; defender; amount = draw_n } ->
-          after_choice t (fun () ->
-            draw_cards t attacker_controller draw_n;
-            after_choice t (fun () -> draw_cards t defender draw_n))
-        | _ -> ());
+      damage_side_effects t side_effects;
       0
     | Proceed { event = Deal_damage { amount = final_amt; _ }; _ } when final_amt > 0 ->
       (match target with
