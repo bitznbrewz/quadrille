@@ -18,7 +18,7 @@ let base_mana_cost t (obj : Cr_object.t) =
 
 type spell_cost =
   { mana : Cr_mana_cost.t
-  ; life : int
+  ; life_payments : int list
   ; reduction : int
   }
 
@@ -46,8 +46,11 @@ let effective_spell_cost
     then (player t seat).commander_casts * 2
     else 0
   in
-  let cmd_tax_life =
-    if is_liesa_life_tax then (player t seat).commander_casts * 2 else 0
+  (* CR 119.4, 903.8. Liesa requires a separate two-life payment
+     for every earlier cast, although affordability uses their sum. *)
+  let life_payments =
+    if is_liesa_life_tax then List.init (player t seat).commander_casts ~f:(fun _ -> 2)
+    else []
   in
   (* Spell colors come from the printed cost regardless of the chosen alternative. *)
   let printed = base_mana_cost t obj in
@@ -136,11 +139,11 @@ let effective_spell_cost
           if type_ok && color_ok then reduction := !reduction + Int.max 0 amount
         | _ -> ())
     | _ -> ());
-  let life =
-    if pay_with_citadel_life then cmd_tax_life + Cr_mana_cost.mana_value printed
-    else cmd_tax_life
+  let life_payments =
+    if pay_with_citadel_life then Cr_mana_cost.mana_value printed :: life_payments
+    else life_payments
   in
-  { mana = Cr_mana_cost.add_generic raw_cost !tax; life; reduction = !reduction }
+  { mana = Cr_mana_cost.add_generic raw_cost !tax; life_payments; reduction = !reduction }
 ;;
 
 let payable_life (p : player_state) =
@@ -605,7 +608,7 @@ let legal_priority_choices_with_internal t seat
           ~free_commander
           ~spec
           =
-          let { mana; life; reduction } =
+          let { mana; life_payments; reduction } =
             effective_spell_cost
               t
               seat
@@ -617,7 +620,8 @@ let legal_priority_choices_with_internal t seat
               ~pay_with_citadel_life
           in
           let extra_life =
-            life + (if List.exists p.hand ~f:(fun id -> not (Ids.Card_instance_id.equal obj.id id)) then 0 else Option.value def.additional_life_or_discard ~default:0)
+            List.sum (module Int) life_payments ~f:Fn.id
+            + (if List.exists p.hand ~f:(fun id -> not (Ids.Card_instance_id.equal obj.id id)) then 0 else Option.value def.additional_life_or_discard ~default:0)
           in
           let x_val =
             if mana.x_count > 0

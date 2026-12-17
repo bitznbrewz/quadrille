@@ -225,7 +225,7 @@ let finish_cast_spell
   let p = player t seat in
   let from_cz = Zone.equal from_zone Command in
   let def = lookup_def t obj.oracle in
-  let { mana; life; reduction } =
+  let { mana; life_payments; reduction } =
     effective_spell_cost
       t
       seat
@@ -240,8 +240,11 @@ let finish_cast_spell
   let discardable = List.filter p.hand ~f:(fun id ->
     not (Ids.Card_instance_id.equal id obj.id)
     && (not use_retrace || Card.Oracle_card.is_land (obj_exn t id).oracle)) in
-  let extra_life = life + (if List.is_empty discardable
-    then Option.value def.additional_life_or_discard ~default:0 else 0) in
+  let mandatory_additional_life =
+    if List.is_empty discardable then Option.value def.additional_life_or_discard ~default:0
+    else 0
+  in
+  let extra_life = List.sum (module Int) life_payments ~f:Fn.id + mandatory_additional_life in
   let payment_res =
     match solve_spell_payment t seat obj ~cost ~extra_life ~leave_open with
     | Some plan -> Ok plan
@@ -425,9 +428,13 @@ let finish_cast_spell
     after_choice t (fun () ->
       let plan = !selected_payment in
       execute_payment_plan t seat plan;
-      if pay_with_citadel_life then
-        lose_life t seat extra_life ~reason:"Bolas's Citadel cast" ~is_payment:true ()
-      else additional_life := !additional_life + extra_life;
+      List.iter life_payments ~f:(fun amount ->
+        let reason =
+          if pay_with_citadel_life then "Bolas's Citadel cast"
+          else obj.oracle.name ^ " additional cost"
+        in
+        lose_life t seat amount ~reason ~is_payment:true ());
+      additional_life := !additional_life + mandatory_additional_life;
       obj.mana_spent_colors <- plan.colors_spent;
       obj.mana_spent_total <- plan.total_mana_spent;
       Option.iter !discard ~f:(fun id ->

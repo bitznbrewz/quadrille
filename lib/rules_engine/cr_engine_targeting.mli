@@ -10,7 +10,7 @@ val base_mana_cost : t -> Cr_object.t -> Cr_mana_cost.t
 
 type spell_cost =
   { mana : Cr_mana_cost.t
-  ; life : int
+  ; life_payments : int list
   ; reduction : int
   }
 

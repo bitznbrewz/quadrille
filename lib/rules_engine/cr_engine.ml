@@ -636,7 +636,7 @@ let rec apply_action_inner t seat (action : Action.t) =
             | Some obj ->
               let from_cz = Zone.equal from_zone Command in
               let def = lookup_def t obj.oracle in
-              let { mana; life; reduction } =
+              let { mana; life_payments; reduction } =
                 effective_spell_cost
                   t
                   seat
@@ -651,7 +651,8 @@ let rec apply_action_inner t seat (action : Action.t) =
                 Option.value_map mana_constraint ~default:[] ~f:(fun m -> m.leave_open)
               in
               let extra_life =
-                life + Option.value def.additional_life_or_discard ~default:0
+                List.sum (module Int) life_payments ~f:Fn.id
+                + Option.value def.additional_life_or_discard ~default:0
               in
               if mana.x_count > 0 && not pay_with_citadel_life && x_value >= 1
               then (

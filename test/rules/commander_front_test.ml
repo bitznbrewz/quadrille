@@ -171,3 +171,49 @@ let%test_unit "CR 208.2a and 608.2h. Spellbreaker checks current power on the st
     Stack_exit_test.answer_with t (List.hd_exn (I.stack_entries t)) counter;
     [%test_eq: Zone.t] (if count = 4 then Graveyard else Battlefield) spell.zone)
 ;;
+
+let%test_unit "CR 119.4, 603.2c and 903.8. Liesa's third cast has two life payments" =
+  let module Cz = Commander_zones_test in
+  let t, liesa = Cz.setup () in
+  let return_to_command () =
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    ignore (Cz.remove t liesa "Cyclonic Rift" U 2 : Cr_object.t);
+    Cz.owner_choice t liesa ~before:Battlefield ~alternative:"Put into hand";
+    Cz.answer t ~return:true;
+    settle t;
+    [%test_eq: Zone.t] Command liesa.zone;
+    I.set_phase t ~active:Seat_1 Precombat_main
+  in
+  return_to_command ();
+  Cz.cast_liesa t liesa;
+  [%test_eq: int] 38 (I.life t Seat_1);
+  return_to_command ();
+  let vilis = I.put_on_battlefield t ~owner:Seat_1 (card "Vilis, Broker of Blood") in
+  I.add_mana t Seat_1 (Color W) 3;
+  I.add_mana t Seat_1 (Color B) 2;
+  I.set_life t Seat_1 3;
+  assert (Option.is_none (cast_index (priority t Seat_1) liesa));
+  [%test_eq: int] 2 (I.commander_casts t Seat_1);
+  I.set_life t Seat_1 38;
+  I.set_phase t ~active:Seat_1 Precombat_main;
+  cast t Seat_1 liesa;
+  [%test_eq: int] 3 (I.commander_casts t Seat_1);
+  [%test_eq: int] 34 (I.life t Seat_1);
+  let payments =
+    Cr_engine.events t
+    |> List.filter_map ~f:(fun (event : Event.t) ->
+      match event.payload with
+      | Life_changed { seat = Seat_1; old_life; new_life; cause = Life_payment; _ } ->
+        Some (old_life - new_life)
+      | _ -> None)
+  in
+  [%test_eq: int list] [ 2; 2; 2 ] payments;
+  Cr_rules_test.order_triggers t Seat_1 2;
+  [%test_eq: int]
+    2
+    (List.count (I.stack_entries t) ~f:(fun item ->
+       Ids.Card_instance_id.equal item.source_card_id vilis.id));
+  let before = List.length (I.hand t Seat_1) in
+  settle t;
+  [%test_eq: int] (before + 4) (List.length (I.hand t Seat_1))
+;;
