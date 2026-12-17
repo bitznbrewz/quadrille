@@ -757,6 +757,12 @@ let%expect_test "New primitives: Search_library, Reanimate_gy_card, Board_wipe_b
   choose_and_resolve eng Seat_0 ~f:(function
     | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id disc.id
     | _ -> false);
+  (match Cr_engine.advance eng with
+   | Needs_decision
+       { seat = Seat_1; prompt = Choose_options { min_choices = 2; max_choices = 2; _ }; _ } ->
+     Cr_engine.apply_action eng Seat_1 (Choose_option_indices [ 1; 0 ])
+     |> Result.ok_or_failwith
+   | _ -> failwith "Expected two private discards");
   let opp_discarded = opp_hand_before - List.length (Cr_engine.Inspect.hand eng Seat_1) in
   (* 5. Flicker_target clears counters and re-triggers ETB draw *)
   let mull =
@@ -1050,7 +1056,7 @@ let gen_mana_cost =
 
 let gen_auto_pick_effect : Dsl.Effect.t Quickcheck.Generator.t =
   let open Quickcheck.Generator.Let_syntax in
-  let%bind tag = Int.gen_incl 0 6 in
+  let%bind tag = Int.gen_incl 0 2 in
   match tag with
   | 0 ->
     let%map n = Int.gen_incl 1 3 in
@@ -1058,7 +1064,7 @@ let gen_auto_pick_effect : Dsl.Effect.t Quickcheck.Generator.t =
   | 1 ->
     let%map n = Int.gen_incl 1 3 in
     Dsl.Effect.Surveil n
-  | 2 ->
+  | _ ->
     let%bind spec =
       Quickcheck.Generator.of_list
         [ Target_spec.Target_creature
@@ -1071,14 +1077,20 @@ let gen_auto_pick_effect : Dsl.Effect.t Quickcheck.Generator.t =
     let%bind tapped = Bool.quickcheck_generator in
     let%map lose_mv_life = Bool.quickcheck_generator in
     Dsl.Effect.Reanimate_gy_card { spec; any_gy; tapped; lose_mv_life }
-  | 3 ->
+;;
+
+let gen_discard_effect : Dsl.Effect.t Quickcheck.Generator.t =
+  let open Quickcheck.Generator.Let_syntax in
+  let%bind tag = Int.gen_incl 0 3 in
+  match tag with
+  | 0 ->
     let%bind draw = Int.gen_incl 1 2 in
     let%map discard = Int.gen_incl 1 2 in
     Dsl.Effect.Loot { draw; discard }
-  | 4 ->
+  | 1 ->
     let%map n = Int.gen_incl 1 2 in
     Dsl.Effect.Discard_self n
-  | 5 ->
+  | 2 ->
     let%map n = Int.gen_incl 1 2 in
     Dsl.Effect.Each_opp_discards n
   | _ ->
@@ -1088,8 +1100,9 @@ let gen_auto_pick_effect : Dsl.Effect.t Quickcheck.Generator.t =
 
 let gen_rich_effect : Dsl.Effect.t Quickcheck.Generator.t =
   let open Quickcheck.Generator.Let_syntax in
-  let%bind tag = Int.gen_incl 0 11 in
+  let%bind tag = Int.gen_incl 0 12 in
   match tag with
+  | 12 -> gen_discard_effect
   | 0 -> gen_auto_pick_effect
   | 1 ->
     let%map n = Int.gen_incl 1 3 in

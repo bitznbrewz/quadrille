@@ -61,13 +61,33 @@ let rec for_players t seats ~f =
     after_choice t (fun () -> for_players t rest ~f)
 ;;
 
-let loot_discard t ~treasure seat =
-  let hand = (player t seat).hand in
-  let options = List.map hand ~f:(fun id -> (obj_exn t id).oracle.name) in
-  choose_one t seat "Choose a card to discard" options (fun i ->
-    let obj = obj_exn t (List.nth_exn hand i) in
-    ignore (move_object_to_zone t obj ~to_zone:Graveyard () : Zone.t);
-    if treasure then ignore (create_token t ~controller:seat Dsl.Token_spec.treasure : Cr_object.t))
+(* CR 101.4a, 404.3, 701.9b. Collect private choices in turn order
+   without moving any cards until everyone has decided. Within each hand
+   the player specifies graveyard order, top first. *)
+let discard_together t requests =
+  let rec collect chosen = function
+    | [] ->
+      let moves = List.concat_map (List.rev chosen) ~f:(fun ids ->
+        List.rev_map ids ~f:(fun id -> obj_exn t id, Zone.Graveyard))
+      in
+      move_cards t moves
+    | (seat, n, ids) :: rest ->
+      let count = Int.min (List.length ids) n in
+      let next picks = collect (picks :: chosen) rest in
+      if count <= 0 then collect chosen rest
+      else if List.length ids = 1 then next ids
+      else
+        let header =
+          if count = 1 then "Choose a card to discard"
+          else sprintf "Discard %d cards in graveyard order, top first" count
+        in
+        choose_cards t seat header ~min:count ~max:count ids next
+  in
+  collect [] requests
+;;
+
+let discard_from_hands t seats n =
+  discard_together t (List.map seats ~f:(fun s -> s, n, (player t s).hand))
 ;;
 
 let pendant_land t seat =
@@ -213,10 +233,7 @@ let rec resolve_effect
     if n <= 1 then f ids else choose_cards t controller header ~min:n ~max:n ids f
   in
   let draw = draw_cards t controller in
-  let discard n ids =
-    choose_cards t controller "Choose cards to discard" ~min:n ~max:n ids
-      (List.iter ~f:(move Graveyard))
-  in
+  let discard n ids = discard_together t [ controller, n, ids ] in
   let search zone max ids =
     choose_cards t controller "Search your library" ~min:0 ~max ids (fun picks ->
       moves zone picks;
@@ -754,18 +771,19 @@ let rec resolve_effect
           ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Graveyard () : Zone.t))));
     "Each opponent milled equal to hand size"
   | Discard_self n ->
-    let to_disc = List.take (List.rev p.hand) n in
-    List.iter to_disc ~f:(fun id ->
-      ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Graveyard () : Zone.t));
-    sprintf "Discarded %d card(s)" (List.length to_disc)
+    discard n p.hand;
+    source_name
   | Each_player_loots ->
     let seats = apnap_order_in_game t ~active:t.active_seat in
     for_players t seats ~f:(draw_one t);
-    after_choice t (fun () -> for_players t seats ~f:(loot_discard t ~treasure:false));
+    after_choice t (fun () -> discard_from_hands t seats 1);
     "Each player draws and discards"
   | Choose_loot { treasure } ->
     draw_one t controller;
-    after_choice t (fun () -> loot_discard t ~treasure controller);
+    after_choice t (fun () -> discard 1 p.hand);
+    if treasure then
+      after_choice t (fun () ->
+        ignore (create_token t ~controller Dsl.Token_spec.treasure : Cr_object.t));
     "Draw and discard"
   | Loot { draw = count; discard = n } ->
     draw count;
@@ -2127,30 +2145,15 @@ let rec resolve_effect
          ~min:0 ~max:(Int.max 0 count) matches finish);
     source_name
   | Each_opp_discards n ->
-    let total = ref 0 in
-    let k = Int.max 0 n in
-    List.iter (opponents_in_game t controller) ~f:(fun opp ->
-      let op = player t opp in
-      if op.alive
-      then (
-        let to_disc = List.take (List.rev op.hand) k in
-        List.iter to_disc ~f:(fun id ->
-          ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Graveyard () : Zone.t);
-          incr total)));
-    sprintf "Opponents discarded %d card(s) total" !total
+    let seats = List.filter (apnap_order_in_game t ~active:t.active_seat)
+      ~f:(fun s -> not (Seat.equal s controller)) in
+    discard_from_hands t seats n;
+    source_name
   | Target_player_discards n ->
-    let dst =
-      match target with
-      | Some (Player s) -> s
-      | _ ->
-        List.find (opponents_in_game t controller) ~f:(fun s -> (player t s).alive)
-        |> Option.value ~default:controller
-    in
-    let dp = player t dst in
-    let to_disc = List.take (List.rev dp.hand) (Int.max 0 n) in
-    List.iter to_disc ~f:(fun id ->
-      ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Graveyard () : Zone.t));
-    sprintf "%s discarded %d card(s)" (Seat.to_string dst) (List.length to_disc)
+    (match target with
+     | Some (Player s) -> discard_from_hands t [ s ] n
+     | _ -> ());
+    source_name
   | Wheel { each_player; draw } ->
     let seats_to_wheel =
       if each_player
@@ -2159,12 +2162,13 @@ let rec resolve_effect
       then [ controller ]
       else []
     in
-    List.iter seats_to_wheel ~f:(fun s ->
-      let hand_snapshot = (player t s).hand in
-      List.iter hand_snapshot ~f:(fun id ->
-        ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Graveyard () : Zone.t)));
+    let hands = List.map seats_to_wheel ~f:(fun s ->
+      let ids = (player t s).hand in
+      s, List.length ids, ids) in
+    discard_together t hands;
     let draw_n = Int.max 0 draw in
-    for_players t seats_to_wheel ~f:(fun s -> draw_cards t s draw_n);
+    after_choice t (fun () ->
+      for_players t seats_to_wheel ~f:(fun s -> draw_cards t s draw_n));
     sprintf
       "Wheeled %d player(s) (discard hand, draw %d)"
       (List.length seats_to_wheel)

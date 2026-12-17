@@ -86,7 +86,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
     | Target_own_gy_enchantment -> add_auto_pick "Target_own_gy_enchantment"
     | _ -> ()
   in
-  let rec check_effect ~depth ~allow_modal ~label (eff : Dsl.Effect.t) =
+  let rec check_effect ~(target : Target_spec.t) ~depth ~allow_modal ~label (eff : Dsl.Effect.t) =
     if depth > max_sequence_depth
     then
       add_error (sprintf "%s exceeds maximum nesting depth (%d)" label max_sequence_depth)
@@ -142,7 +142,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       | Exchange_control_targets -> add_auto_pick "Exchange_control_targets"
       | Sequence effs ->
         List.iteri effs ~f:(fun i sub ->
-          check_effect
+          check_effect ~target
             ~depth:(depth + 1)
             ~allow_modal:false
             ~label:(sprintf "%s[%d]" label i)
@@ -200,12 +200,10 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       | Mill_self n -> check_nonneg ~label:(label ^ ".Mill_self") n
       | Mill_target_player n -> check_nonneg ~label:(label ^ ".Mill_target_player") n
       | Discard_self n ->
-        check_nonneg ~label:(label ^ ".Discard_self") n;
-        add_auto_pick "Discard_self"
+        check_nonneg ~label:(label ^ ".Discard_self") n
       | Loot { draw; discard } ->
         check_nonneg ~label:(label ^ ".Loot.draw") draw;
-        check_nonneg ~label:(label ^ ".Loot.discard") discard;
-        add_auto_pick "Loot"
+        check_nonneg ~label:(label ^ ".Loot.discard") discard
       | Untap_lands n ->
         check_nonneg ~label:(label ^ ".Untap_lands") n;
         if n > 0 then add_auto_pick "Untap_lands"
@@ -270,11 +268,12 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
                 Battlefield (CR 304.4 / 307.4)"
                label)
       | Each_opp_discards n ->
-        check_nonneg ~label:(label ^ ".Each_opp_discards") n;
-        add_auto_pick "Each_opp_discards"
+        check_nonneg ~label:(label ^ ".Each_opp_discards") n
       | Target_player_discards n ->
         check_nonneg ~label:(label ^ ".Target_player_discards") n;
-        add_auto_pick "Target_player_discards"
+        (match target with
+         | Any_player | Opponent_player | Any_target | Any_target_dealt_damage_this_turn -> ()
+         | _ -> add_error (label ^ ".Target_player_discards requires a player target"))
       | Wheel { each_player = _; draw } ->
         check_nonneg ~label:(label ^ ".Wheel.draw") draw
       | Each_opp_sacrifices_creature _ -> add_auto_pick "Each_opp_sacrifices_creature"
@@ -300,7 +299,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
           then add_auto_pick "targeted_Modal";
           List.iteri modes ~f:(fun i (_, mode_target, mode_eff) ->
             check_target_spec mode_target;
-            check_effect
+            check_effect ~target:mode_target
               ~depth:(depth + 1)
               ~allow_modal:false
               ~label:(sprintf "%s.Modal[%d]" label i)
@@ -443,14 +442,14 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
   Option.iter def.cycling ~f:(check_mana_cost ~label:"cycling");
   Option.iter def.overload ~f:(fun (mc, eff) ->
     check_mana_cost ~label:"overload.cost" mc;
-    check_effect ~depth:0 ~allow_modal:false ~label:"overload.effect" eff);
+    check_effect ~target:No_target ~depth:0 ~allow_modal:false ~label:"overload.effect" eff);
   Option.iter def.channel ~f:(fun (mc, tgt, eff) ->
     check_mana_cost ~label:"channel.cost" mc;
     check_target_spec tgt;
-    check_effect ~depth:0 ~allow_modal:false ~label:"channel.effect" eff);
+    check_effect ~target:tgt ~depth:0 ~allow_modal:false ~label:"channel.effect" eff);
   Option.iter def.aura_target ~f:check_target_spec;
   check_target_spec def.spell_target;
-  check_effect ~depth:0 ~allow_modal:true ~label:"spell_effect" def.spell_effect;
+  check_effect ~target:def.spell_target ~depth:0 ~allow_modal:true ~label:"spell_effect" def.spell_effect;
   (* Permanent vs non-permanent structural checks *)
   if Card.Oracle_card.is_permanent oracle
   then (
@@ -536,7 +535,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
      | Some (Controller_may_pay_to_resolve n) ->
        check_nonneg ~label:(label ^ ".optional_payment") n);
     check_target_spec tr.target;
-    check_effect ~depth:0 ~allow_modal:false ~label:(label ^ ".eff") tr.eff);
+    check_effect ~target:tr.target ~depth:0 ~allow_modal:false ~label:(label ^ ".eff") tr.eff);
   (* Activated abilities *)
   check_len ~label:"activated" ~max:16 def.activated;
   let is_zero_cost (c : Dsl.Activation_cost.t) =
@@ -587,7 +586,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
            "%s is a repeatable zero-cost activated ability (infinite loop risk)"
            label);
     check_target_spec ab.target;
-    check_effect ~depth:0 ~allow_modal:false ~label:(label ^ ".eff") ab.eff);
+    check_effect ~target:ab.target ~depth:0 ~allow_modal:false ~label:(label ^ ".eff") ab.eff);
   (* Statics *)
   check_len ~label:"statics" ~max:16 def.statics;
   List.iteri def.statics ~f:(fun i st ->
