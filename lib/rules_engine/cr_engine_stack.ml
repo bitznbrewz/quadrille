@@ -169,9 +169,21 @@ let announce_targets t stack_id ?prepared rule targets =
 (* CR 601.2b–c. A modal spell cannot target itself. Keep the mode and its
    targets together while the caster answers the prompts, before mana is spent. *)
 let choose_modes t ~seat ~stack_id ~is_instant ~header ~min ~max modes =
-  let labels = List.map modes ~f:(fun (label, _, _) -> label) in
-  choose t seat header ~min ~max labels (fun indices ->
-    let chosen = List.map (List.sort indices ~compare:Int.compare) ~f:(List.nth_exn modes) in
+  (* CR 608.2c. The definition is in printed resolution order. Preserve
+     the existing indices for Jeska's Will in recorded decisions, where
+     the exile option came first. Filtering can leave only that option. *)
+  let presented = List.mapi modes ~f:(fun i (label, _, _) -> i, label) in
+  let presented =
+    match modes with
+    | [ _, _, Dsl.Effect.Jeska_mana; _, _, Impulse_exile _ ] -> List.rev presented
+    | _ -> presented
+  in
+  choose t seat header ~min ~max (List.map presented ~f:snd) (fun indices ->
+    let chosen =
+      List.map indices ~f:(fun i -> fst (List.nth_exn presented i))
+      |> List.sort ~compare:Int.compare
+      |> List.map ~f:(List.nth_exn modes)
+    in
     let prepared = Dsl.Effect.Sequence (List.map chosen ~f:(fun (_, _, e) -> e)) in
     let candidates =
       List.concat_map chosen ~f:(fun (_, spec, _) ->
