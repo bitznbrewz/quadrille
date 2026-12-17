@@ -456,9 +456,14 @@ let rec resolve_effect
   | Deal_damage_each_opponent n ->
     damage_players (opponents_in_game t controller) n;
     sprintf "Dealt %d damage to each opponent" n
-  | Deal_damage_each_opp_and_creatures n | Deal_damage_each_opp_creature n ->
-    let include_players =
-      match eff with Deal_damage_each_opp_and_creatures _ -> true | _ -> false
+  | Deal_damage_each_opp_and_creatures n
+  | Deal_damage_each_opp_creatures_and_planeswalkers n
+  | Deal_damage_each_opp_creature n ->
+    let include_players, include_planeswalkers =
+      match eff with
+      | Deal_damage_each_opp_creature _ -> false, false
+      | Deal_damage_each_opp_creatures_and_planeswalkers _ -> true, true
+      | _ -> true, false
     in
     let players =
       if include_players
@@ -470,12 +475,14 @@ let rec resolve_effect
       | Some ev
         when not (Seat.equal ev.controller controller)
              && (Evaluated_characteristics.is_creature ev
-                 || (include_players && ev.is_planeswalker)) ->
+                 || (include_planeswalkers && ev.is_planeswalker)) ->
         Some (Action.Target.Permanent id)
       | _ -> None)
     in
     ignore (damage_many (players @ permanents) n : int);
-    if include_players then sprintf "Dealt %d damage to each opponent and their creatures" n
+    if include_planeswalkers
+    then sprintf "Dealt %d damage to each opponent and their creatures and planeswalkers" n
+    else if include_players then sprintf "Dealt %d damage to each opponent and their creatures" n
     else sprintf "Dealt %d damage to each opponent's creature" n
   | Deal_damage_each_creature n ->
     let targets = creature_targets ~include_controller:(fun _ -> true) in

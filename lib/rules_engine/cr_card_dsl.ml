@@ -390,6 +390,7 @@ module Effect = struct
     | Prevent_opponents_life_gain
     | Deal_damage_each_opponent of int
     | Deal_damage_each_opp_and_creatures of int
+    | Deal_damage_each_opp_creatures_and_planeswalkers of int
     | Deal_damage_each_opp_creature of int
     | Deal_damage_each_creature of int
     | Destroy_target of { cant_regenerate : bool }
@@ -3533,7 +3534,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "End the Festivities"
-      ~spell_effect:(Deal_damage_each_opp_and_creatures 1)
+      ~spell_effect:(Deal_damage_each_opp_creatures_and_planeswalkers 1)
   ; base_def
       ~coverage:Full
       "Expressive Iteration"

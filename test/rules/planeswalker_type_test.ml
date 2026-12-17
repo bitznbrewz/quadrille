@@ -259,3 +259,25 @@ let%test_unit "CR 702.126. Inspiring Statuary lets artifacts improvise for Tezze
     assert (List.for_all cards ~f:(fun card -> card.tapped));
     assert (Option.is_none (cast_index (priority t Seat_0) torque)))
 ;;
+
+let%test_unit "CR 608.2c. Tectonic Hazard omits planeswalkers, End the Festivities \
+               includes them"
+  =
+  List.iter
+    [ "Tectonic Hazard", 39, 3; "End the Festivities", 39, 2; "Blazing Volley", 40, 3 ]
+    ~f:(fun (spell, life, counters) ->
+      let t = game () in
+      let walker = nahiri t in
+      let bear owner controller =
+        I.put_on_battlefield t ~owner ~controller (from_catalog "Grizzly Bears")
+      in
+      let stolen = bear Seat_0 Seat_2
+      and borrowed = bear Seat_3 Seat_0 in
+      play t (hand t spell);
+      [%test_eq: int] 40 (I.life t Seat_0);
+      List.iter [ Seat.Seat_1; Seat_2; Seat_3 ] ~f:(fun s ->
+        [%test_eq: int] life (I.life t s));
+      [%test_eq: int] 1 stolen.damage_marked;
+      [%test_eq: int] 0 borrowed.damage_marked;
+      [%test_eq: int] counters (loyalty walker))
+;;

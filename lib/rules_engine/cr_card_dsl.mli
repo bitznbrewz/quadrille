@@ -159,6 +159,7 @@ module Effect : sig
     | Prevent_opponents_life_gain
     | Deal_damage_each_opponent of int
     | Deal_damage_each_opp_and_creatures of int
+    | Deal_damage_each_opp_creatures_and_planeswalkers of int
     | Deal_damage_each_opp_creature of int
     | Deal_damage_each_creature of int
     | Destroy_target of { cant_regenerate : bool }

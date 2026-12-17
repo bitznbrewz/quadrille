@@ -403,10 +403,10 @@ let%test_unit "Needle Drop requires actual damage, respects player hexproof, and
     I.put_in_hand
       t
       ~owner:Seat_0
-      (mk_card ~types:[ Sorcery ] ~colored:[ R ] "Tectonic Hazard")
+      (mk_card ~types:[ Sorcery ] ~colored:[ R ] "End the Festivities")
   in
   I.add_mana t Seat_0 (Color R) 2;
-  activate t volley "Tectonic Hazard";
+  activate t volley "End the Festivities";
   I.resolve_all_stack t;
   assert (I.life t Seat_2 = 39 && Cr_object.counter_count walker Loyalty = 2);
   let targets =
@@ -418,7 +418,7 @@ let%test_unit "Needle Drop requires actual damage, respects player hexproof, and
         | _ -> None)
     | _ -> []
   in
-  (* Seat_1 took damage from Tectonic Hazard -> legal; let's check Seat_2 is NOT legal
+  (* Seat_1 took damage from End the Festivities -> legal; let's check Seat_2 is NOT legal
      (hexproof) and walker IS legal! Also test pure life-loss seat separately below. *)
   assert (not (List.mem targets (Action.Target.Player Seat_2) ~equal:Action.Target.equal));
   assert (List.mem targets (Action.Target.Permanent walker.id) ~equal:Action.Target.equal);

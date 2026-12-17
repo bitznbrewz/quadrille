@@ -547,6 +547,8 @@ let rec parse_effect (json : Yojson.Safe.t) : (Dsl.Effect.t, string) Result.t =
      | Some "deal_damage_each_opponent" -> Ok (Deal_damage_each_opponent (int_amt ()))
      | Some "deal_damage_each_opp_and_creatures" ->
        Ok (Deal_damage_each_opp_and_creatures (int_amt ()))
+     | Some "deal_damage_each_opp_creatures_and_planeswalkers" ->
+       Ok (Deal_damage_each_opp_creatures_and_planeswalkers (int_amt ()))
      | Some "deal_damage_each_opp_creature" ->
        Ok (Deal_damage_each_opp_creature (int_amt ()))
      | Some "destroy_target" ->
@@ -1340,6 +1342,8 @@ let rec summarize_effect : Dsl.Effect.t -> string = function
   | Deal_damage_x_to_target -> "Deal X damage"
   | Deal_damage_each_opponent n -> sprintf "Deal %d to each opponent" n
   | Deal_damage_each_opp_and_creatures n -> sprintf "Deal %d to opponents & creatures" n
+  | Deal_damage_each_opp_creatures_and_planeswalkers n ->
+    sprintf "Deal %d to opponents, their creatures and planeswalkers" n
   | Deal_damage_each_opp_creature n -> sprintf "Deal %d to opp creatures" n
   | Destroy_target _ -> "Destroy target"
   | Exile_target -> "Exile target"

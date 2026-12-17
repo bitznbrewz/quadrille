@@ -172,6 +172,8 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
         check_nonneg ~label:(label ^ ".Deal_damage_each_opponent") n
       | Deal_damage_each_opp_and_creatures n ->
         check_nonneg ~label:(label ^ ".Deal_damage_each_opp_and_creatures") n
+      | Deal_damage_each_opp_creatures_and_planeswalkers n ->
+        check_nonneg ~label:(label ^ ".Deal_damage_each_opp_creatures_and_planeswalkers") n
       | Deal_damage_each_creature n ->
         check_nonneg ~label:(label ^ ".Deal_damage_each_creature") n
       | Deal_damage_each_opp_creature n ->

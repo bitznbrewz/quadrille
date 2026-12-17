@@ -32,6 +32,25 @@ let mk_card
     name
 ;;
 
+let%test_unit "Opponent damage includes planeswalkers only when requested" =
+  let card = mk_card ~type_line:"Sorcery" ~is_permanent:false "Custom Volley" in
+  List.iter
+    [ "deal_damage_each_opp_and_creatures", Dsl.Effect.Deal_damage_each_opp_and_creatures 1
+    ; "deal_damage_each_opp_creatures_and_planeswalkers", Deal_damage_each_opp_creatures_and_planeswalkers 1
+    ]
+    ~f:(fun (kind, expected) ->
+      let json amount =
+        `Assoc
+          [ "coverage", `String "full"
+          ; "spell_effect", `Assoc [ "kind", `String kind; "amount", `Int amount ]
+          ]
+      in
+      let lower amount = Card_compiler.lower_cr_dsl_json ~card (json amount) in
+      let def, _ = lower 1 |> Result.ok_or_failwith in
+      [%test_eq: Dsl.Effect.t] expected def.spell_effect;
+      assert (Result.is_error (lower 999)))
+;;
+
 let%expect_test "Deterministic fast-path compilation for basic lands, creatures, and \
                  dual lands"
   =
