@@ -970,12 +970,7 @@ let legal_priority_choices_with_internal t seat
     let def = lookup_def t obj.oracle in
     (match def.cycling with
      | Some cyc_cost ->
-       if Option.is_some
-            (Cr_mana.solve_payment
-               ~pool:p.mana_pool
-               ~sources:(untapped_mana_sources t seat)
-               ~life_available:p.life ~cost:cyc_cost
-               ())
+       if Option.is_some (solve_mana_cost t seat cyc_cost)
        then
          push
            (Cast_spell
@@ -1001,12 +996,7 @@ let legal_priority_choices_with_internal t seat
           Cr_mana_cost.reduce_generic ch_cost leg_creatures)
         else ch_cost
       in
-      if Option.is_some
-           (Cr_mana.solve_payment
-              ~pool:p.mana_pool
-              ~sources:(untapped_mana_sources t seat)
-              ~life_available:p.life ~cost:reduced
-              ())
+      if Option.is_some (solve_mana_cost t seat reduced)
       then
         List.iter (enumerate_targets_for_spec t ~caster:seat ch_spec) ~f:(fun target ->
           push

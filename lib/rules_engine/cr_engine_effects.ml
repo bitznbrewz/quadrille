@@ -654,18 +654,7 @@ let rec resolve_effect
             | None -> false
             | Some tax ->
               let tc = target_item.controller in
-              let tp = player t tc in
-              let life_available =
-                if tp.teferis_protection_active then 0 else Int.max 0 tp.life
-              in
-              (match
-                 Cr_mana.solve_payment
-                   ~pool:tp.mana_pool
-                   ~sources:(untapped_mana_sources t tc)
-                   ~life_available
-                   ~cost:(Cr_mana_cost.make ~generic:tax [])
-                   ()
-               with
+              (match solve_mana_cost t tc (Cr_mana_cost.make ~generic:tax []) with
                | Some plan ->
                  choose_one t tc source_name [ sprintf "Pay {%d}" tax; "Decline" ] (fun i ->
                    if i = 0 then execute_payment_plan t tc plan
@@ -1538,8 +1527,8 @@ let rec resolve_effect
         let sources = untapped_mana_sources t seat in
         let max = Cr_mana.total_available_mana ~pool:sp.mana_pool ~sources in
         let plans = List.filter_map (List.range 0 (max + 1)) ~f:(fun n ->
-          Option.map (Cr_mana.solve_payment ~pool:sp.mana_pool ~sources ~life_available:sp.life
-            ~cost:(Cr_mana_cost.make ~generic:n []) ()) ~f:(fun plan -> n, plan)) in
+          Option.map (solve_mana_cost ~sources t seat (Cr_mana_cost.make ~generic:n []))
+            ~f:(fun plan -> n, plan)) in
         choose_one t seat (sprintf "Join forces — %d contributed" total)
           (List.map plans ~f:(fun (n, _) -> sprintf "Pay {%d}" n)) (fun i ->
             let n, plan = List.nth_exn plans i in

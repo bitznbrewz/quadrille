@@ -571,14 +571,7 @@ let choose_attack_targets t seat ~eval ~requirements attacks ~finish =
   let payment tax =
     if tax = 0 then Some None
     else
-      let sp = player t seat in
-      Cr_mana.solve_payment
-        ~pool:sp.mana_pool
-        ~sources:(force sources)
-        ~life_available:(if sp.teferis_protection_active then 0 else Int.max 0 sp.life)
-        ~damage_loss:(mana_damage_loss t seat)
-        ~cost:(Cr_mana_cost.make ~generic:tax [])
-        ()
+      solve_mana_cost ~sources:(force sources) t seat (Cr_mana_cost.make ~generic:tax [])
       |> Option.map ~f:Option.some
   in
   let rec assign targets tax plan = function
@@ -869,17 +862,7 @@ let apply_action_inner t seat (action : Action.t) =
             | Some obj ->
               let def = lookup_def t obj.oracle in
               let cost = Option.value def.cycling ~default:(Cr_mana_cost.make ~generic:3 []) in
-              (match
-                 Cr_mana.solve_payment
-                   ~pool:(player t seat).mana_pool
-                   ~sources:(untapped_mana_sources t seat)
-                   ~life_available:
-                     (if (player t seat).teferis_protection_active
-                      then 0
-                      else Int.max 0 (player t seat).life)
-                   ~cost
-                   ()
-               with
+              (match solve_mana_cost t seat cost with
                | None -> reject t seat "Cannot pay cycling cost"
                | Some plan ->
                  (player t seat).standing_yield <- None;
@@ -928,13 +911,7 @@ let apply_action_inner t seat (action : Action.t) =
                      Cr_mana_cost.reduce_generic ch_cost leg_creatures)
                    else ch_cost
                  in
-                 (match
-                    Cr_mana.solve_payment
-                      ~pool:(player t seat).mana_pool
-                      ~sources:(untapped_mana_sources t seat)
-                      ~life_available:(player t seat).life ~cost:effective_ch_cost
-                      ()
-                  with
+                 (match solve_mana_cost t seat effective_ch_cost with
                   | None -> reject t seat "Cannot pay channel cost"
                   | Some plan ->
                     (player t seat).standing_yield <- None;
