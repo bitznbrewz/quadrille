@@ -356,9 +356,10 @@ let depends_on
   then false
   else (
     match b.modification with
-    | Become_basic_land _ ->
-      (* If [b] turns [a]'s source into a basic land (removing its text abilities),
-         then [a] depends on [b] (CR 613.8: Urborg depends on Blood Moon!). *)
+    | Become_basic_land _ | Remove_all_abilities ->
+      (* CR 613.8a. Removing the static ability that generates [a] takes
+         precedence over [a]. Removing abilities from its recipient alone
+         does not, so two effects on that recipient still use timestamps. *)
       (match a.source_id with
        | Some src_id when a.from_static_ability ->
          (match Map.find obj_map src_id, Map.find eval_map src_id with
