@@ -39,6 +39,8 @@ val collect_replacement_rules
 val counter_mana_ability
   : Cr_card_dsl.Card_def.t -> (Counter_kind.t * int * Mana_symbol.t * int) option
 
+val adjusted_life_gain : t -> Seat.t -> int -> int
+val mana_damage_loss : t -> Seat.t -> Ids.Card_instance_id.t -> int -> int
 val mana_source_has_lifelink : t -> Ids.Card_instance_id.t -> bool
 
 val untapped_mana_sources

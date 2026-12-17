@@ -370,7 +370,9 @@ let finish_cast_spell
     let additional_life = ref 0 in
     let available_life () =
       let plan = !selected_payment in
-      let damage = Cr_mana.mana_damage_loss ~has_lifelink:(mana_source_has_lifelink t) plan.activations in
+      let damage = List.sum (module Int) plan.activations ~f:(fun a ->
+        mana_damage_loss t seat a.source_id a.self_damage)
+      in
       let reserved = extra_life + plan.life_paid + damage in
       if p.teferis_protection_active then 0 else Int.max 0 (p.life - reserved)
     in

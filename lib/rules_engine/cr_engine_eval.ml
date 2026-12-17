@@ -488,9 +488,27 @@ let counter_mana_ability (def : Dsl.Card_def.t) =
     | _ -> None)
 ;;
 
+let adjusted_life_gain t seat amount =
+  let p = player t seat in
+  if not p.alive || amount <= 0 || p.cant_gain_life_this_turn then 0
+  else (
+    let rules = collect_replacement_rules t () in
+    match Cr_replacement.apply ~rules (Gain_life { seat; amount }) with
+    | Proceed { event = Gain_life { amount; _ }; _ } -> Int.max 0 amount
+    | _ -> 0)
+;;
+
 let mana_source_has_lifelink t id =
   Option.exists (Map.find (evaluate_battlefield t) id) ~f:(fun ev ->
     Evaluated_characteristics.has_keyword ev Lifelink)
+;;
+
+(* CR 120.3f, 614. Mana damage can cause a net gain or loss before
+   costs are paid. Use the same replacements as the actual life event. *)
+let mana_damage_loss t seat id amount =
+  if (player t seat).teferis_protection_active then 0
+  else if mana_source_has_lifelink t id then amount - adjusted_life_gain t seat amount
+  else amount
 ;;
 
 let untapped_mana_sources

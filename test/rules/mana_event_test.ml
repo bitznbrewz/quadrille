@@ -194,6 +194,20 @@ let%test_unit "Mana activations can pay the last life before taking lethal damag
     [%test_eq: int] (-1) (I.life t Seat_0))
 ;;
 
+let grant_lifelink t (source : Cr_object.t) =
+  I.add_continuous_effect
+    t
+    { id = 225
+    ; source_id = None
+    ; source_controller = Seat_0
+    ; timestamp = 225
+    ; duration = Until_end_of_turn
+    ; filter = Specific source.id
+    ; modification = Add_keyword Lifelink
+    ; from_static_ability = false
+    }
+;;
+
 let%test_unit "Greed can pay two after mana damage only with enough life or lifelink" =
   let module A = Cr_rules_test.Activation_test in
   List.iter
@@ -202,19 +216,7 @@ let%test_unit "Greed can pay two after mana damage only with enough life or life
       let t = engine () in
       let greed = put t "Greed" in
       let source = put t "Caves of Koilos" in
-      if lifelink
-      then
-        I.add_continuous_effect
-          t
-          { id = 224
-          ; source_id = None
-          ; source_controller = Seat_0
-          ; timestamp = 224
-          ; duration = Until_end_of_turn
-          ; filter = Specific source.id
-          ; modification = Add_keyword Lifelink
-          ; from_static_ability = false
-          };
+      if lifelink then grant_lifelink t source;
       I.set_life t Seat_0 life;
       [%test_eq: bool] legal (Option.is_some (A.find t greed "Pay B"));
       if legal
@@ -316,4 +318,61 @@ let%test_unit "A two-mana activation costs the same life even when only one mana
     |> Option.value_exn
   in
   [%test_eq: int * int] (1, 0) (low.life_paid, low.self_damage_taken)
+;;
+
+let forbid_life_gain t =
+  let vortex = I.put_on_battlefield t ~owner:Seat_1 (from_catalog "Roiling Vortex") in
+  I.add_mana t Seat_1 (Color R) 1;
+  ignore (priority t Seat_0 : Action.Legal_choice.t list);
+  pass t Seat_0;
+  let choices = priority t Seat_1 in
+  let index =
+    List.find_mapi_exn choices ~f:(fun index -> function
+      | Action.Legal_choice.Cast_spell { card_id; card_name; _ }
+        when Ids.Card_instance_id.equal card_id vortex.id
+             && String.is_substring card_name ~substring:"can't gain" -> Some index
+      | _ -> None)
+  in
+  act t Seat_1 (Choose_legal_index { index; mana_constraint = None });
+  settle t
+;;
+
+let%test_unit "CR 119.4 and 614. Greed cannot count life gain stopped by Roiling Vortex" =
+  List.iter [ 2; 3 ] ~f:(fun life ->
+    let t = engine () in
+    forbid_life_gain t;
+    let greed = put t "Greed" in
+    let source = put t "Caves of Koilos" in
+    grant_lifelink t source;
+    I.set_life t Seat_0 life;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    let module A = Cr_rules_test.Activation_test in
+    [%test_eq: bool] (life = 3) (Option.is_some (A.find t greed "Pay B"));
+    if life = 3
+    then (
+      A.activate t greed "Pay B";
+      [%test_eq: int] 0 (I.life t Seat_0))
+    else assert (not source.tapped))
+;;
+
+let%test_unit "The Wind Crystal can fund a payment with doubled mana-source lifelink" =
+  let module A = Cr_rules_test.Activation_test in
+  List.iter [ false; true ] ~f:(fun floating ->
+    let t = engine () in
+    if floating then I.add_mana t Seat_0 (Color B) 1;
+    ignore (put t "The Wind Crystal" : Cr_object.t);
+    let greed = put t "Greed" in
+    let source = put t "Caves of Koilos" in
+    grant_lifelink t source;
+    I.set_life t Seat_0 1;
+    A.activate t greed "Pay B";
+    let transitions =
+      Cr_engine.events t
+      |> List.filter_map ~f:(fun (e : Event.t) ->
+        match e.payload with
+        | Life_changed { seat = Seat_0; old_life; new_life; _ } ->
+          Some (old_life, new_life)
+        | _ -> None)
+    in
+    [%test_eq: (int * int) list] [ 1, 0; 0, 2; 2, 0 ] transitions)
 ;;

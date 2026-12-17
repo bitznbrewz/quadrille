@@ -174,14 +174,23 @@ type payment_priority = Normal | Minimize_payments | Minimize_loss
 type life_budget =
   { available : int
   ; due_after_mana : int
-  ; has_lifelink : Ids.Card_instance_id.t -> bool
+  ; initial : int
+  ; damage_loss : Ids.Card_instance_id.t -> int -> int
   ; priority : payment_priority
   ; mutable insufficient_life : bool
   }
 
-let mana_damage_loss ~has_lifelink activations =
-  List.sum (module Int) activations ~f:(fun (a : Source_activation.t) ->
-    if a.self_damage > 0 && not (has_lifelink a.source_id) then a.self_damage else 0)
+let activation_loss ~damage_loss (a : Source_activation.t) =
+  if a.self_damage = 0 then 0 else damage_loss a.source_id a.self_damage
+;;
+
+(* Optimistic bound for the flow network only. Verify actual activations below. *)
+let max_mana_life_gain ~damage_loss sources =
+  List.sum (module Int) sources ~f:(fun (src : Mana_source.t) ->
+    List.fold src.modes ~init:0 ~f:(fun gain -> function
+      | Produce_choice { self_damage; _ } when self_damage > 0 ->
+        Int.max gain (-(damage_loss src.source_id self_damage))
+      | _ -> gain))
 ;;
 
 let within_budget budget ~paid ~activations =
@@ -189,13 +198,14 @@ let within_budget budget ~paid ~activations =
     List.sum (module Int) activations ~f:(fun (a : Source_activation.t) -> a.life_cost)
   in
   let pays_later = budget.due_after_mana > 0 || paid > activation_cost in
-  let required =
-    if pays_later
-    then paid + mana_damage_loss ~has_lifelink:budget.has_lifelink activations
-    else paid
+  let damage =
+    List.sum (module Int) activations ~f:(fun a ->
+      let loss = activation_loss ~damage_loss:budget.damage_loss a in
+      if pays_later then loss else Int.min 0 loss)
   in
-  if required > budget.available then budget.insufficient_life <- true;
-  required <= budget.available
+  let required = paid + damage + budget.due_after_mana in
+  if required > budget.initial then budget.insufficient_life <- true;
+  required <= budget.initial
 ;;
 
 (* A preferred plan can be illegal when it saves a Treasure at the expense
@@ -206,9 +216,9 @@ let life_penalty budget id ~amount cost damage =
   | Normal -> (cost + damage) * 100
   | Minimize_payments -> cost * 10_000
   | Minimize_loss ->
-    let loss = if damage > 0 && budget.has_lifelink id then 0 else damage in
+    let loss = if damage > 0 then budget.damage_loss id damage else 0 in
     (* Multi-mana activations with a fixed cost are handled separately. *)
-    if amount > 1 then 0 else (cost + loss) * 10_000
+    if amount > 1 && loss >= 0 then 0 else (cost + loss) * 10_000
 ;;
 
 let phyrexian_penalty budget =
@@ -1643,7 +1653,7 @@ let find_payment
 let retry_multi_mana_sources sources budget ~find =
   let costly (src : Mana_source.t) = function
     | Mana_mode.Produce_choice { amount; life_cost; self_damage; _ } ->
-      amount > 1 && (life_cost > 0 || (self_damage > 0 && not (budget.has_lifelink src.source_id)))
+      amount > 1 && (life_cost > 0 || (self_damage > 0 && budget.damage_loss src.source_id self_damage > 0))
     | _ -> false
   in
   let candidates = List.filter sources ~f:(fun (src : Mana_source.t) -> List.exists src.modes ~f:(costly src)) in
@@ -1666,16 +1676,16 @@ let solve_payment
   ?(leave_open = [])
   ?(life_available = 40)
   ?(life_due = 0)
-  ?(has_lifelink = Fn.const false)
+  ?(damage_loss = fun _ amount -> amount)
   ?(krrik_active = false)
   ?(delve_cards = [])
   ?(improvise_artifacts = [])
   ?(convoke_creatures = [])
   ()
   =
-  let available = life_available - life_due in
+  let available = life_available - life_due + max_mana_life_gain ~damage_loss sources in
   let budget =
-    { available; due_after_mana = life_due; has_lifelink
+    { available; initial = life_available; due_after_mana = life_due; damage_loss
     ; priority = Normal; insufficient_life = false }
   in
   let find ?(sources = sources) budget =
@@ -1701,13 +1711,14 @@ let solve_payment
       | result -> result
     in
     Option.map result ~f:(fun plan ->
-      if plan.life_paid = 0 || plan.life_paid + plan.self_damage_taken <= available
+      if plan.life_paid = 0 || plan.life_paid + plan.self_damage_taken + life_due <= life_available
       then plan
       else (
-        let first, rest =
-          List.partition_tf plan.activations ~f:(fun a -> a.life_cost > 0)
+        let gains, rest =
+          List.partition_tf plan.activations ~f:(fun a -> activation_loss ~damage_loss a < 0)
         in
-        { plan with activations = first @ rest })))
+        let payments, rest = List.partition_tf rest ~f:(fun a -> a.life_cost > 0) in
+        { plan with activations = gains @ payments @ rest })))
 ;;
 
 let total_available_mana ~pool ~(sources : Mana_source.t list) =
@@ -1739,7 +1750,7 @@ let max_affordable_x
   ?(reduction = 0)
   ?(life_available = 40)
   ?(life_due = 0)
-  ?(has_lifelink = Fn.const false)
+  ?(damage_loss = fun _ amount -> amount)
   ?(krrik_active = false)
   ?(delve_cards = [])
   ?(improvise_artifacts = [])
@@ -1771,7 +1782,7 @@ let max_affordable_x
             ~pool
             ~sources
             ~cost:(Cr_mana_cost.payable cost ~x:mid ~reduction)
-            ~life_available ~life_due ~has_lifelink
+            ~life_available ~life_due ~damage_loss
             ~krrik_active
             ~delve_cards
             ~improvise_artifacts

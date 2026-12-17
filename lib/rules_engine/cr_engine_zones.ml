@@ -305,27 +305,22 @@ let mirror_ring t seat eff amount =
 
 let gain_life t seat amount ~reason =
   let p = player t seat in
-  if p.alive && amount > 0 && not p.cant_gain_life_this_turn
-  then (
-    let rules = collect_replacement_rules t () in
-    match Cr_replacement.apply ~rules (Gain_life { seat; amount }) with
-    | Prevented _ -> ()
-    | Proceed { event = Gain_life { amount = final_amt; _ }; _ } when final_amt > 0 ->
-      let old_life = p.life in
-      let new_life = old_life + final_amt in
-      p.life <- new_life;
-      mirror_ring t seat (Gain_life (-2)) final_amt;
-      p.life_gained_this_turn <- p.life_gained_this_turn + final_amt;
-      ignore
-        (emit t (Life_changed { seat; old_life; new_life; reason; cause = Life_gain })
-         : Ids.Event_seq.t);
-      fire_triggers_for_event
-        t
-        ~event:On_you_gain_life
-        ~controller_filter:(fun c -> Seat.equal c seat)
-        ~trigger_amount:final_amt
-        ()
-    | _ -> ())
+  let final_amt = adjusted_life_gain t seat amount in
+  if final_amt > 0 then (
+    let old_life = p.life in
+    let new_life = old_life + final_amt in
+    p.life <- new_life;
+    mirror_ring t seat (Gain_life (-2)) final_amt;
+    p.life_gained_this_turn <- p.life_gained_this_turn + final_amt;
+    ignore
+      (emit t (Life_changed { seat; old_life; new_life; reason; cause = Life_gain })
+       : Ids.Event_seq.t);
+    fire_triggers_for_event
+      t
+      ~event:On_you_gain_life
+      ~controller_filter:(fun c -> Seat.equal c seat)
+      ~trigger_amount:final_amt
+      ())
 ;;
 
 let lose_life

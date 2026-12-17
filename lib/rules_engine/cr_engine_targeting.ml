@@ -211,20 +211,17 @@ let solve_spell_payment ?delve_options t seat (obj : Cr_object.t) ~cost ~extra_l
   let krrik_active, delve_cards, improvise_artifacts, convoke_creatures =
     spell_payment_inputs ?delve_options t seat obj
   in
-  if payable_life p < extra_life
-  then None
-  else
-    Cr_mana.solve_payment
-      ~pool:p.mana_pool
-      ~sources:(untapped_mana_sources t seat)
-      ~cost
-      ~leave_open
-      ~life_available:(payable_life p) ~life_due:extra_life ~has_lifelink:(mana_source_has_lifelink t)
-      ~krrik_active
-      ~delve_cards
-      ~improvise_artifacts
-      ~convoke_creatures
-      ()
+  Cr_mana.solve_payment
+    ~pool:p.mana_pool
+    ~sources:(untapped_mana_sources t seat)
+    ~cost
+    ~leave_open
+    ~life_available:(payable_life p) ~life_due:extra_life ~damage_loss:(mana_damage_loss t seat)
+    ~krrik_active
+    ~delve_cards
+    ~improvise_artifacts
+    ~convoke_creatures
+    ()
 ;;
 
 let enumerate_targets_for_spec = Cr_engine_eval.enumerate_targets_for_spec
@@ -296,13 +293,10 @@ let solve_activation ?(reserved = []) t seat (obj : Cr_object.t) (ab : Dsl.Activ
         Option.some_if (not (List.is_empty modes)) { source with modes }))
   in
   let life_due = activation_life_cost p ab in
-  if payable_life p < life_due
-  then None
-  else
-    Cr_mana.solve_payment ~pool:p.mana_pool ~sources
-      ~cost:ab.cost.mana ~x ~life_available:(payable_life p) ~life_due ~has_lifelink:(mana_source_has_lifelink t)
-      ~krrik_active:(has_active_static t ~controller:seat (function Krrik_phyrexian_black -> true | _ -> false))
-      ()
+  Cr_mana.solve_payment ~pool:p.mana_pool ~sources
+    ~cost:ab.cost.mana ~x ~life_available:(payable_life p) ~life_due ~damage_loss:(mana_damage_loss t seat)
+    ~krrik_active:(has_active_static t ~controller:seat (function Krrik_phyrexian_black -> true | _ -> false))
+    ()
 ;;
 
 let crew_power t id =
@@ -626,20 +620,17 @@ let legal_priority_choices_with_internal t seat
               let krrik_active, delve_cards, improvise_artifacts, convoke_creatures =
                 spell_payment_inputs t seat obj
               in
-              if payable_life p < extra_life
-              then 0
-              else
-                Cr_mana.max_affordable_x
-                  ~pool:p.mana_pool
-                  ~sources:(untapped_mana_sources t seat)
-                  ~cost:mana ~reduction
-                  ~life_available:(payable_life p) ~life_due:extra_life
-                  ~has_lifelink:(mana_source_has_lifelink t)
-                  ~krrik_active
-                  ~delve_cards
-                  ~improvise_artifacts
-                  ~convoke_creatures
-                  ())
+              Cr_mana.max_affordable_x
+                ~pool:p.mana_pool
+                ~sources:(untapped_mana_sources t seat)
+                ~cost:mana ~reduction
+                ~life_available:(payable_life p) ~life_due:extra_life
+                ~damage_loss:(mana_damage_loss t seat)
+                ~krrik_active
+                ~delve_cards
+                ~improvise_artifacts
+                ~convoke_creatures
+                ())
             else 0
           in
           let cost = Cr_mana_cost.payable mana ~x:x_val ~reduction in
@@ -844,7 +835,6 @@ let legal_priority_choices_with_internal t seat
             && ((not is_creature) || not obj.summoning_sick || has Haste))
       in
       let life_cost = activation_life_cost p ab in
-      let life_ok = life_cost = 0 || payable_life p >= life_cost in
       let options_ok =
         match activation_options t seat obj ab with
         | None -> true
@@ -871,7 +861,7 @@ let legal_priority_choices_with_internal t seat
         | Mantle_pump -> obj.tapped && (not obj.summoning_sick || has Haste)
         | _ -> true
       in
-      if timing_ok && tap_ok && life_ok && options_ok && counter_ok && condition_ok
+      if timing_ok && tap_ok && options_ok && counter_ok && condition_ok
       then (
         let x_val =
           if ab.cost.mana.x_count > 0
@@ -886,7 +876,7 @@ let legal_priority_choices_with_internal t seat
               ~sources:(activation_sources t seat obj ab)
               ~cost:ab.cost.mana
               ~life_available:(payable_life p) ~life_due:life_cost
-              ~has_lifelink:(mana_source_has_lifelink t)
+              ~damage_loss:(mana_damage_loss t seat)
               ~krrik_active
               ())
           else 0

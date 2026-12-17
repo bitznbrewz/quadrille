@@ -71,11 +71,11 @@ module Payment_plan : sig
   [@@deriving sexp, compare, equal]
 end
 
-(** Net life lost to the damage from mana abilities before paying a spell or
-    ability's costs. A life payment for a mana ability is accounted separately. *)
-val mana_damage_loss
-  :  has_lifelink:(Ids.Card_instance_id.t -> bool)
-  -> Source_activation.t list
+(** Upper bound before choosing mana sources. A negative [damage_loss]
+    represents a net gain from lifelink. *)
+val max_mana_life_gain
+  :  damage_loss:(Ids.Card_instance_id.t -> int -> int)
+  -> Mana_source.t list
   -> int
 
 (** [life_available] includes any [life_due] after activating mana abilities. *)
@@ -87,7 +87,7 @@ val solve_payment
   -> ?leave_open:Card.Color.t list
   -> ?life_available:int
   -> ?life_due:int
-  -> ?has_lifelink:(Ids.Card_instance_id.t -> bool)
+  -> ?damage_loss:(Ids.Card_instance_id.t -> int -> int)
   -> ?krrik_active:bool
   -> ?delve_cards:Ids.Card_instance_id.t list
   -> ?improvise_artifacts:Ids.Card_instance_id.t list
@@ -104,7 +104,7 @@ val max_affordable_x
   -> ?reduction:int
   -> ?life_available:int
   -> ?life_due:int
-  -> ?has_lifelink:(Ids.Card_instance_id.t -> bool)
+  -> ?damage_loss:(Ids.Card_instance_id.t -> int -> int)
   -> ?krrik_active:bool
   -> ?delve_cards:Ids.Card_instance_id.t list
   -> ?improvise_artifacts:Ids.Card_instance_id.t list
