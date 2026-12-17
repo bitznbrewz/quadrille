@@ -1,0 +1,3 @@
+(executable
+ (name registered_families)
+ (libraries core quadrille_rules))
