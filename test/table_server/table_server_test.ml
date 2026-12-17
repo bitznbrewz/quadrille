@@ -272,6 +272,23 @@ let%expect_test "server WebSocket lifecycle: two seats + spectator, interned cat
       alice_log_has_name
       bob_log_has_name
       spec_log_has_name;
+    (* A watch link with a saved token must not inherit Alice's hand or rename her. *)
+    let%bind r_watch, w_watch = connect port1 in
+    send_client w_watch
+      (Protocol.Client_msg.Hello
+         { room = "friday"; name = "Watch"; token = Some alice_token
+         ; max_seats = None; as_spectator = Some true });
+    let%bind () =
+      match%map read_server r_watch with
+      | Protocol.Server_msg.Welcome { viewer = Spectator; token = None; _ } -> ()
+      | _ -> failwith "Explicit spectator reclaimed a seat"
+    in
+    let%bind _, _, _, _, _, watched =
+      read_until_view r_watch (create_client_state ()) ~min_version:target_ver
+    in
+    let watched_alice = List.nth_exn watched.players 0 in
+    assert (List.is_empty watched_alice.hand && String.equal watched_alice.name "Alice");
+    Pipe.close w_watch;
     (* 4. Alice disconnects and reconnects with her token *)
     Pipe.close w_a;
     let cs_a2 = create_client_state () in

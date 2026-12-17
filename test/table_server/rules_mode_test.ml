@@ -2209,14 +2209,15 @@ let%test_unit "Rules room orders public declarations and shows each hand only to
     let second = connect_client mgr in
     let spectator = connect_client mgr in
     let clients = [ first; second; spectator ] in
+    let watching = connect_client mgr in
     let state c = Option.value_exn c.latest_rules in
     let view c = Option.value_exn c.latest_view in
-    let join c name ~watch =
+    let join ?token c name ~watch =
       c.send
         (Hello
            { room = "simultaneous"
            ; name
-           ; token = None
+           ; token
            ; max_seats = Some 4
            ; as_spectator = Some watch
            });
@@ -2244,7 +2245,7 @@ let%test_unit "Rules room orders public declarations and shows each hand only to
     in
     Monitor.protect
       ~finally:(fun () ->
-        List.iter clients ~f:(fun c -> c.close ());
+        List.iter (watching :: clients) ~f:(fun c -> c.close ());
         Room.Manager.close_all_bots mgr;
         Room.Manager.flush_all mgr)
       (fun () ->
@@ -2281,6 +2282,22 @@ let%test_unit "Rules room orders public declarations and shows each hand only to
         assert (Option.is_none (state second).pending_prompt);
         assert (Option.is_none (state spectator).pending_prompt);
         assert (List.for_all (view spectator).players ~f:(fun p -> List.is_empty p.hand));
+        (* A saved seat token must not override an explicit request to watch. *)
+        let token = Option.value_exn (snd (Option.value_exn first.welcome)) in
+        let%bind () = join ~token watching "Watching" ~watch:true in
+        assert (match watching.welcome with Some (Spectator, None) -> true | _ -> false);
+        assert (Option.is_none (state watching).decision_id);
+        assert (Option.is_none (state watching).pending_prompt);
+        assert (List.for_all (view watching).players ~f:(fun p -> List.is_empty p.hand));
+        watching.send
+          (Rules_action
+             { seq = 1
+             ; decision_id = decision_id first
+             ; action = Choose_option_indices { indices = [ 1 ] }
+             });
+        let%bind () = wait_until watching ~f:(fun c ->
+          List.exists c.errors ~f:(fun (seq, _) -> [%equal: int option] seq (Some 1))) in
+        [%test_eq: int list] initial_first (check_hand first 0 0);
         let%bind () = choose first 4 1 in
         let%bind () =
           wait_until ~label:"second declaration" second ~f:(fun c ->

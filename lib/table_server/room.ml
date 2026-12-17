@@ -591,10 +591,11 @@ module Manager = struct
     let clean_name = sanitize_player_name name in
     let was_idle = is_room_idle room in
     let had_humans = has_non_bot_seated_player room in
+    let watch = Option.value as_spectator ~default:false in
     let existing_seat_by_token =
-      match token with
-      | None -> None
-      | Some tok ->
+      match watch, token with
+      | true, _ | _, None -> None
+      | false, Some tok ->
         List.find_map room.seat_tokens ~f:(fun (s, t_val) ->
           if String.equal t_val tok then Some s else None)
     in
@@ -623,7 +624,7 @@ module Manager = struct
         in
         Viewer.Seat seat, token, changed
       | None ->
-        if Option.value as_spectator ~default:false || Option.is_some room.rules_session
+        if watch || Option.is_some room.rules_session
         then Viewer.Spectator, None, false
         else (
           let current_state = History.state room.history in
