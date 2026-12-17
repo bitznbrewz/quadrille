@@ -45,29 +45,57 @@ let standing_yield_allows_pass t seat =
   | Some Wake_on_high_leverage -> List.is_empty t.stack
 ;;
 
-let state_progress_hash t =
-  let player_hash =
-    Array.fold t.players ~init:0 ~f:(fun acc p ->
-      Hashtbl.hash
-        (acc, p.life, List.length p.hand, List.length p.graveyard, Hashtbl.hash p.mana_pool))
-  in
-  let bf_hash =
-    List.fold t.battlefield ~init:17 ~f:(fun acc id ->
-      let o = obj_exn t id in
-      (* A mandatory chain can be bounded by a counter condition even when
-         the same ability keeps returning to the stack at the same life total. *)
-      let acc = Hashtbl.hash (acc, id, o.controller, o.tapped, o.damage_marked) in
-      Map.fold o.counters ~init:acc ~f:(fun ~key ~data acc ->
-        Hashtbl.hash (acc, key, data)))
-  in
-  Hashtbl.hash
-    ( t.turn
-    , Seat.to_int t.active_seat
-    , Seat.to_int t.priority_seat
-    , Phase.to_string t.phase
-    , List.length t.stack
-    , player_hash
-    , bf_hash )
+(* CR 104.4b, 733.4. Observe a new priority round on a trigger, not
+   each pass around the table. Compare recurring sequences separately from
+   progress toward a stopping condition. An unbounded gain of life or +1/+1
+   counters need not terminate, but a shrinking creature or a counter
+   threshold can bound an otherwise identical chain. *)
+let mandatory_loop t =
+  match t.stack with
+  | ({ kind = Triggered _; _ } as top) :: _ when t.consecutive_passes = 0 ->
+    let player_hash, remaining =
+      Array.fold t.players ~init:(0, []) ~f:(fun (hash, remaining) p ->
+        let hash = Hashtbl.hash (hash, p.alive, List.length p.hand, List.length p.graveyard) in
+        hash, p.life :: Mana_pool.total p.mana_pool :: List.length p.library :: remaining)
+    in
+    let board_hash, remaining =
+      Map.fold (evaluate_battlefield t) ~init:(player_hash, remaining)
+        ~f:(fun ~key:id ~data:ev (hash, remaining) ->
+          let obj = obj_exn t id in
+          let hash = Hashtbl.hash (hash, id, ev.controller, ev.name, obj.tapped) in
+          let health =
+            if Evaluated_characteristics.is_creature ev then
+              Evaluated_characteristics.effective_toughness ev - obj.damage_marked
+            else Cr_object.counter_count obj Loyalty
+          in
+          let def = lookup_def t (Cr_object.current_face obj) in
+          let remaining = List.fold def.triggers ~init:(health :: remaining)
+            ~f:(fun acc tr ->
+              match tr.condition with
+              | Self_has_at_least_counters (kind, n) | Self_has_fewer_than_counters (kind, n) ->
+                Int.abs (n - Cr_object.counter_count obj kind) :: acc
+              | _ -> acc)
+          in
+          hash, remaining)
+    in
+    let signature = Hashtbl.hash (top.source_card_id, top.controller, top.card_name, top.target) in
+    let h = Hashtbl.hash
+      (t.turn, t.active_seat, t.phase, List.length t.stack, signature, board_hash)
+    in
+    (* Keep each low-water mark, so an oscillating total is not progress
+       every other resolution. An observation with a new minimum starts
+       a fresh count. The repetition bound is a safeguard, not a proof. *)
+    let count, minima =
+      match Hashtbl.find t.state_hash_counts h with
+      | None -> 0, remaining
+      | Some (count, previous) ->
+        (match List.map2 previous remaining ~f:Int.min with
+         | Unequal_lengths -> 0, remaining
+         | Ok minima -> (if List.equal Int.equal previous minima then count else 0), minima)
+    in
+    Hashtbl.set t.state_hash_counts ~key:h ~data:(count + 1, minima);
+    Option.some_if (count >= 48) h
+  | _ -> None
 ;;
 
 (* Recheck the candidates when the prompt is shown. A player may have
@@ -154,16 +182,13 @@ let rec advance_inner t : Engine_intf.Step_result.t =
               | None -> advance_inner t
               | Some decision -> decision)
            | [] ->
-             let h = state_progress_hash t in
-             let count = Hashtbl.find t.state_hash_counts h |> Option.value ~default:0 in
-             if count >= 48
-             then (
+             (match mandatory_loop t with
+              | Some h ->
                let outcome = Event.Game_outcome.Draw_loop_detected { state_hash = h } in
                t.outcome <- Some outcome;
                ignore (emit t (Game_ended { outcome }) : Ids.Event_seq.t);
-               Finished outcome)
-             else (
-               Hashtbl.set t.state_hash_counts ~key:h ~data:(count + 1);
+               Finished outcome
+              | None ->
                match t.phase with
             | Untap ->
               perform_untap_step t;
@@ -1267,7 +1292,7 @@ let apply_action_inner t seat (action : Action.t) =
 ;;
 
 let apply_action t seat action =
-  let had_prompt = Option.is_some t.pending_prompt in
+  let prompt = t.pending_prompt in
   let priority_choices = t.pending_internal_choices in
   let res =
     match t.outcome, t.opening with
@@ -1277,10 +1302,13 @@ let apply_action t seat action =
   in
   if Result.is_ok res then (
     t.prompt_reported <- false;
-    (* CR 733.4. A voluntary play interrupts a sequence of mandatory actions.
-       Preserve the history on either form of passing priority, and on rejection. *)
-    match action with
-    | Choose_legal_index { index; _ } ->
+    (* CR 733.3–4. Voluntary plays and decisions with alternatives interrupt
+       a mandatory sequence. Preserve both forms of passing and rejected input. *)
+    match prompt, action with
+    | Some (_, Choose_options { min_choices; options; _ }), Choose_option_indices _
+      when min_choices = 0 || List.length options > 1 ->
+      Hashtbl.clear t.state_hash_counts
+    | _, Choose_legal_index { index; _ } ->
       (match List.nth priority_choices index with
        | None | Some Int_pass -> ()
        | Some _ -> Hashtbl.clear t.state_hash_counts)
@@ -1290,7 +1318,7 @@ let apply_action t seat action =
     invariant t;
     match res with
     | Ok () -> ()
-    | Error _ -> if had_prompt then assert (Option.is_some t.pending_prompt));
+    | Error _ -> if Option.is_some prompt then assert (Option.is_some t.pending_prompt));
   res
 ;;
 

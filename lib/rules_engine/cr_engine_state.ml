@@ -360,7 +360,7 @@ type t =
   ; mutable events_rev : Event.t list
   ; mutable recent_talk_rev : Table_talk.Public_utterance.t list
   ; mutable recent_log_rev : string list
-  ; state_hash_counts : int Int.Table.t
+  ; state_hash_counts : (int * int list) Int.Table.t
   ; mutable outcome : Event.Game_outcome.t option
   ; mutable eval_cache :
       (eval_cache_key * Evaluated_characteristics.t Ids.Card_instance_id.Map.t) option
