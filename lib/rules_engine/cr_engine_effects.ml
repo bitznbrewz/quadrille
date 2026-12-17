@@ -480,7 +480,12 @@ let rec resolve_effect
       | _ -> None)
     in
     ignore (damage_many (players @ permanents) n : int);
+    (* Keep the prior event text when there was no opposing walker. The
+       summary is part of the persisted replay's event digest. *)
     if include_planeswalkers
+       && List.exists permanents ~f:(function
+         | Permanent id -> (Map.find_exn eval id).is_planeswalker
+         | Player _ | Stack_item _ -> false)
     then sprintf "Dealt %d damage to each opponent and their creatures and planeswalkers" n
     else if include_players then sprintf "Dealt %d damage to each opponent and their creatures" n
     else sprintf "Dealt %d damage to each opponent's creature" n

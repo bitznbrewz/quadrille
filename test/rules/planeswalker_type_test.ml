@@ -281,3 +281,23 @@ let%test_unit "CR 608.2c. Tectonic Hazard omits planeswalkers, End the Festiviti
       [%test_eq: int] 0 borrowed.damage_marked;
       [%test_eq: int] counters (loyalty walker))
 ;;
+
+let%test_unit "End the Festivities names planeswalkers in the report only when present \
+               among recipients"
+  =
+  List.iter [ false; true ] ~f:(fun present ->
+    let t = game () in
+    if present then ignore (nahiri t : Cr_object.t);
+    play t (hand t "End the Festivities");
+    let summary =
+      List.find_map_exn (Cr_engine.events t) ~f:(fun ev ->
+        match ev.payload with
+        | Stack_resolved { card_name = "End the Festivities"; effect_summary; _ } ->
+          Some effect_summary
+        | _ -> None)
+    in
+    [%test_eq: string]
+      ("Dealt 1 damage to each opponent and their creatures"
+       ^ if present then " and planeswalkers" else "")
+      summary)
+;;
