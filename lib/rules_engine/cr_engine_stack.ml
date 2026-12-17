@@ -368,13 +368,16 @@ let finish_cast_spell
     let selected_payment = ref payment in
     let discard = ref None in
     let additional_life = ref 0 in
-    let available_life () =
-      let plan = !selected_payment in
-      let damage = List.sum (module Int) plan.activations ~f:(fun a ->
-        mana_damage_loss t seat a.source_id a.self_damage)
-      in
-      let reserved = extra_life + plan.life_paid + damage in
-      if p.teferis_protection_active then 0 else Int.max 0 (p.life - reserved)
+    (* Re-evaluate each cost alternative. The initial plan may have
+       preferred a pain land over a Treasure, masking a legal life choice. *)
+    let payment_with_life amount =
+      if amount = 0 then Some !selected_payment
+      else (
+        let delve_exile = !selected_payment.delve_exile in
+        let cost = Cr_mana_cost.reduce_generic cost (List.length delve_exile) in
+        solve_spell_payment ~delve_options:[] t seat obj ~cost
+          ~extra_life:(extra_life + !additional_life + amount) ~leave_open
+        |> Option.map ~f:(fun plan -> { plan with delve_exile }))
     in
     after_choice t (fun () ->
       if List.mem def.extra_keywords Delve ~equal:Cr_keyword.equal
@@ -397,16 +400,31 @@ let finish_cast_spell
       then (
         let life = Option.value def.additional_life_or_discard ~default:0 in
         let options = List.map discardable ~f:(fun id -> "Discard " ^ (obj_exn t id).oracle.name) in
-        let options = if use_retrace || available_life () < life then options
+        let payment = if use_retrace then None else payment_with_life life in
+        let options = if Option.is_none payment then options
                       else options @ [ sprintf "Pay %d life" life ] in
         choose_one t seat "Additional casting cost" options (fun i ->
           match List.nth discardable i with
           | Some id -> discard := Some id
-          | None -> additional_life := life)));
+          | None ->
+            selected_payment := Option.value_exn payment;
+            additional_life := life)));
     after_choice t (fun () ->
       if def.additional_pay_x_life
       then (
-        let max_x = available_life () in
+        let upper =
+          if p.teferis_protection_active then 0
+          else p.life + Cr_mana.max_mana_life_gain
+            ~damage_loss:(mana_damage_loss t seat) (untapped_mana_sources t seat)
+        in
+        let rec maximum lo hi =
+          if lo >= hi then lo
+          else (
+            let mid = lo + ((hi - lo + 1) / 2) in
+            if Option.is_some (payment_with_life mid) then maximum mid hi
+            else maximum lo (mid - 1))
+        in
+        let max_x = maximum 0 upper in
         let max_tough =
           Map.fold eval ~init:0 ~f:(fun ~key:_ ~data:ev acc ->
             if Evaluated_characteristics.is_creature ev
@@ -420,7 +438,8 @@ let finish_cast_spell
           (List.map x_options ~f:(fun x -> sprintf "Pay %d life (X=%d)" x x))
           (fun i ->
             let x = List.nth_exn x_options i in
-            additional_life := x;
+            selected_payment := Option.value_exn (payment_with_life x);
+            additional_life := !additional_life + x;
             t.stack <- List.map t.stack ~f:(fun item ->
               match item.kind with
               | Spell sp when Ids.Stack_item_id.equal item.stack_id stack_id ->

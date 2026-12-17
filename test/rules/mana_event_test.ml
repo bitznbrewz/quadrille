@@ -376,3 +376,70 @@ let%test_unit "The Wind Crystal can fund a payment with doubled mana-source life
     in
     [%test_eq: (int * int) list] [ 1, 0; 0, 2; 2, 0 ] transitions)
 ;;
+
+let%test_unit "CR 601.2b-h. Extra life options consider a Treasure instead of a painful \
+               source"
+  =
+  List.iter [ false; true ] ~f:(fun deluge ->
+    List.iter [ false; true ] ~f:(fun tomb ->
+      List.iter [ false; true ] ~f:(fun pay_life ->
+        let t = engine () in
+        let vault = put t "Treasure Vault" in
+        I.add_mana t Seat_0 Colorless 2;
+        Cr_rules_test.Activation_test.activate t vault "Treasure";
+        Cr_rules_test.Activation_test.choose t [ "X = 1" ];
+        settle t;
+        let coin = List.find_exn (I.battlefield t) ~f:(fun o -> o.is_token) in
+        let pain = put t (if tomb then "Ancient Tomb" else "Caves of Koilos") in
+        let spell =
+          I.put_in_hand
+            t
+            ~owner:Seat_0
+            (from_catalog (if deluge then "Toxic Deluge" else "Bitter Triumph"))
+        in
+        let spare = I.put_in_hand t ~owner:Seat_0 (card "Opt") in
+        let victim = I.put_on_battlefield t ~owner:Seat_1 (card "Baleful Strix") in
+        let life = if tomb then 4 else 3 in
+        I.add_mana t Seat_0 (if tomb then Color B else Colorless) 1;
+        if deluge then I.add_mana t Seat_0 Colorless 1;
+        I.set_life t Seat_0 life;
+        I.set_phase t ~active:Seat_0 Precombat_main;
+        cast t Seat_0 spell ?target:(if deluge then None else Some (Permanent victim.id));
+        (match decision t with
+         | ( Seat_0
+           , (Choose_options { options; min_choices = 1; max_choices = 1; _ } as prompt) )
+           ->
+           let index s =
+             List.find_mapi_exn options ~f:(fun i label ->
+               Option.some_if (String.is_prefix label ~prefix:s) i)
+           in
+           let three = index "Pay 3 life" in
+           if deluge then [%test_eq: int] (life + 1) (List.length options);
+           List.iter
+             [ Seat.Seat_1, [ three ]; Seat_0, [ List.length options ] ]
+             ~f:(fun (seat, ids) ->
+               assert (
+                 Result.is_error
+                   (Cr_engine.apply_action t seat (Choose_option_indices ids)));
+               [%test_eq: Seat.t * Action.Prompt_kind.t] (Seat_0, prompt) (decision t);
+               assert (Zone.equal coin.zone Battlefield && not pain.tapped);
+               [%test_eq: int] life (I.life t Seat_0));
+           let pick =
+             if pay_life
+             then three
+             else index (if deluge then "Pay 0 life" else "Discard Opt")
+           in
+           act t Seat_0 (Choose_option_indices [ pick ])
+         | _ -> failwith "Expected additional cost choice");
+        if pay_life
+        then (
+          [%test_eq: int] (life - 3) (I.life t Seat_0);
+          if tomb
+          then (
+            assert ((not pain.tapped) && Zone.equal coin.zone Outside_game);
+            assert (Zone.equal spare.zone Hand)))
+        else (
+          [%test_eq: int] (life - if tomb then 2 else 1) (I.life t Seat_0);
+          assert (pain.tapped && Zone.equal coin.zone Battlefield);
+          if not deluge then [%test_eq: Zone.t] Graveyard spare.zone))))
+;;
