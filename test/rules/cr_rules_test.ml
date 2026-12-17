@@ -4452,6 +4452,11 @@ let%expect_test "Cr_engine.invariant and Inspect.check_hidden_info_invariant hol
              printf "%s %s\n" (Seat.to_string seat) header
            | Choose_options { header; options; _ } when String.is_prefix header ~prefix:"Order your triggers" ->
              printf "%s orders %d triggers\n" (Seat.to_string seat) (List.length options)
+           | Choose_options { header; options; min_choices; max_choices }
+             when String.is_suffix header ~suffix:"in the graveyard, top first." ->
+             let n = List.length options in
+             assert (min_choices = n && max_choices = n);
+             printf "%s orders %d graveyard cards\n" (Seat.to_string seat) n
            | _ -> ());
           Cr_engine.Inspect.check_hidden_info_invariant eng;
           let agent = Map.find_exn agents seat in
@@ -4487,13 +4492,19 @@ let%expect_test "Cr_engine.invariant and Inspect.check_hidden_info_invariant hol
   [%expect
     {|
     Seat_3 Move Golbez, Crystal Collector from graveyard to the command zone?
+    Seat_1 orders 8 graveyard cards
+    Seat_2 orders 5 graveyard cards
+    Seat_3 orders 4 graveyard cards
     Seat_1 orders 3 triggers
+    Seat_0 orders 3 graveyard cards
+    Seat_1 orders 10 graveyard cards
+    Seat_2 orders 7 graveyard cards
     Seat_1 orders 3 triggers
     Seat_2 Move Ghyrson Starn, Kelermorph from exile to the command zone?
     Seat_2 orders 2 triggers
     Seat_2 Move Ghyrson Starn, Kelermorph from graveyard to the command zone?
     Seat_2 orders 2 triggers
-    decisions_checked=101 turns=9 invariants_ok=true
+    decisions_checked=107 turns=9 invariants_ok=true
     |}]
 ;;
 

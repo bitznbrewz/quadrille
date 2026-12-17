@@ -310,6 +310,7 @@ let%test_unit "Deathmark checks both roles without milling a substitute player" 
     if not mill then protect t "Dawn's Truce";
     if not kill then blink t victim;
     I.resolve_all_stack t;
+    if mill then order_graveyard t Seat_1 3;
     [%test_eq: bool] (fizzled t ability) (not (mill || kill));
     [%test_eq: bool] (Zone.equal victim.zone Graveyard) kill;
     [%test_eq: int] (mine - library Seat_0) 0;
@@ -323,6 +324,7 @@ let%test_unit "Deathmark with no chosen creature still has exactly one target" =
   redirect t (Seat.to_string Seat_2);
   eliminated t Seat_1;
   I.resolve_all_stack t;
+  order_graveyard t Seat_2 3;
   assert ((not (fizzled t ability)) && List.length (I.library t Seat_2) = before - 3)
 ;;
 

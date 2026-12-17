@@ -734,41 +734,29 @@ let rec resolve_effect
   | Scry n | Surveil n ->
     let top, rest = split_n p.library n in
     let surveil = match eff with Surveil _ -> true | _ -> false in
-    let header = if surveil then "Surveil — select cards for the graveyard"
+    let header = if surveil then "Surveil — select cards for the graveyard, top first"
                  else "Scry — select cards for the bottom in order" in
     choose_cards t controller header ~min:0 ~max:n top (fun picks ->
-      if surveil then List.iter picks ~f:(move Graveyard);
       order "Order remaining cards, top first" (remaining top picks) (fun keep ->
+        if surveil then moves Graveyard (List.rev picks);
         p.library <- keep @ rest @ (if surveil then [] else picks)));
     source_name
-  | Mill_self n ->
-    let milled, rest = split_n p.library n in
-    p.library <- rest;
-    List.iter milled ~f:(fun id ->
-      ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Graveyard () : Zone.t));
-    sprintf "Milled %d card(s)" (List.length milled)
-  | Mill_target_player n ->
-    let dst =
-      match target with
-      | Some (Player s) -> s
+  | Mill_self n | Mill_target_player n ->
+    let dst = match eff, target with
+      | Mill_target_player _, Some (Player s) -> s
       | _ -> controller
     in
-    let dp = player t dst in
-    let milled, rest = split_n dp.library n in
-    dp.library <- rest;
-    List.iter milled ~f:(fun id ->
-      ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Graveyard () : Zone.t));
-    sprintf "%s milled %d" (Seat.to_string dst) (List.length milled)
+    let milled = List.take (player t dst).library n in
+    mill t milled;
+    (match eff with
+     | Mill_self _ -> sprintf "Milled %d card(s)" (List.length milled)
+     | _ -> sprintf "%s milled %d" (Seat.to_string dst) (List.length milled))
   | Each_opp_mills_hand_size ->
-    List.iter (opponents_in_game t controller) ~f:(fun opp ->
+    let milled = List.concat_map (opponents_in_game t controller) ~f:(fun opp ->
       let op = player t opp in
-      if op.alive
-      then (
-        let n = List.length op.hand in
-        let milled, rest = split_n op.library n in
-        op.library <- rest;
-        List.iter milled ~f:(fun id ->
-          ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Graveyard () : Zone.t))));
+      if op.alive then List.take op.library (List.length op.hand) else [])
+    in
+    mill t milled;
     "Each opponent milled equal to hand size"
   | Discard_self n ->
     discard n p.hand;
@@ -2024,10 +2012,11 @@ let rec resolve_effect
      | Some s -> let sp = player t s in sp.rad_counters <- sp.rad_counters + n
      | None ->
        let milled = List.take p.library p.rad_counters in
-       List.iter milled ~f:(move Graveyard);
-       let lost = List.count milled ~f:(fun id -> not (Card.Oracle_card.is_land (obj_exn t id).oracle)) in
-       p.rad_counters <- p.rad_counters - lost;
-       lose_life t controller lost ~reason:"Radiation" ());
+       mill t milled;
+       after_choice t (fun () ->
+         let lost = List.count milled ~f:(fun id -> not (Card.Oracle_card.is_land (obj_exn t id).oracle)) in
+         p.rad_counters <- p.rad_counters - lost;
+         lose_life t controller lost ~reason:"Radiation" ()));
     source_name
   | Reanimate_gy_card { spec; any_gy; tapped; lose_mv_life } ->
     let pred (o : Card.Oracle_card.t) =

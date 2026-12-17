@@ -2000,7 +2000,8 @@ let put_in_graveyard_together t ?(returns = []) ?on_departures ?(finish = fun ()
     let moves = List.map victims ~f:(fun obj -> obj, destination ~rules obj Graveyard) in
     let commit graveyard_orders =
       List.iter moves ~f:(fun (obj, dest) ->
-        if Zone.equal dest Graveyard then death_triggers t ~before obj);
+        if Zone.equal obj.zone Battlefield && Zone.equal dest Graveyard
+        then death_triggers t ~before obj);
       return_commanders ();
       move_group t ~before ?on_departures ~graveyard_orders moves
         ~f:(fun ~on_grasp_leave ~on_graveyard (obj, dest) ->
@@ -2009,6 +2010,12 @@ let put_in_graveyard_together t ?(returns = []) ?on_departures ?(finish = fun ()
       finish ()
     in
     if is_cost then commit [] else choose_graveyard_orders t moves commit)
+;;
+
+(* CR 701.17. Keep the cards in their libraries until every affected
+   owner has ordered the cards that will actually reach a graveyard. *)
+let mill t ids =
+  put_in_graveyard_together t ~from_destroy:false ~is_cost:false (List.map ids ~f:(obj_exn t))
 ;;
 
 let sacrifice_together t ?(is_cost = false) victims =

@@ -153,3 +153,87 @@ let%test_unit "CR 614.6. Replaced cards need no graveyard order" =
   List.iter [ a; b; spell ] ~f:(fun obj -> [%test_eq: Zone.t] Exile obj.zone);
   [%test_eq: int] 42 (I.life t Seat_0)
 ;;
+
+let top t owner name = I.put_on_top_of_library t ~owner (from_catalog name)
+
+let await t =
+  ignore
+    (until t (fun () -> List.is_empty (I.stack_entries t))
+     : Seat.t * Action.Prompt_kind.t)
+;;
+
+let%test_unit "CR 701.17 and 404.3. Mire Triton mills before gaining life" =
+  List.iter [ false; true ] ~f:(fun replaced ->
+    let t = engine () in
+    if replaced then ignore (put t Seat_2 "Rest in Peace" : Cr_object.t);
+    let a = top t Seat_0 "Grizzly Bears" in
+    let b = top t Seat_0 "Opt" in
+    let triton = I.put_in_hand t ~owner:Seat_0 (from_catalog "Mire Triton") in
+    I.add_mana t Seat_0 (Color B) 2;
+    cast t Seat_0 triton;
+    if not replaced
+    then (
+      await t;
+      [%test_eq: int] 40 (I.life t Seat_0);
+      [%test_eq: Zone.t list] [ Library; Library ] [ a.zone; b.zone ];
+      order t Seat_0 [ b; a ]);
+    settle t;
+    [%test_eq: int] 42 (I.life t Seat_0);
+    [%test_eq: Ids.Card_instance_id.t list]
+      (if replaced then [] else ids [ b; a ])
+      (grave t Seat_0);
+    if replaced then [%test_eq: Zone.t list] [ Exile; Exile ] [ a.zone; b.zone ])
+;;
+
+let%test_unit "Folio of Fancies waits for all three owners in turn order" =
+  let t = engine ~active:Seat_2 () in
+  let folio = put t Seat_2 "Folio of Fancies" in
+  I.add_mana t Seat_2 (Color U) 3;
+  let seats = [ Seat.Seat_3; Seat_0; Seat_1 ] in
+  let expected seat = List.take (I.library t seat) (List.length (I.hand t seat)) in
+  let groups = List.map seats ~f:(fun s -> s, expected s) in
+  let index =
+    Cr_rules_test.find_choice_idx (priority t Seat_2) ~f:(function
+      | Action.Legal_choice.Cast_spell { card_id; card_name = label; _ } ->
+        Ids.Card_instance_id.equal card_id folio.id
+        && String.is_substring label ~substring:"mills"
+      | _ -> false)
+    |> Option.value_exn
+  in
+  act t Seat_2 (Choose_legal_index { index; mana_constraint = None });
+  await t;
+  List.iter groups ~f:(fun (seat, cards) ->
+    List.iter seats ~f:(fun owner -> assert (List.is_empty (grave t owner)));
+    order t seat cards);
+  settle t;
+  List.iter groups ~f:(fun (s, cards) ->
+    [%test_eq: Ids.Card_instance_id.t list] (ids cards) (grave t s));
+  assert (List.is_empty (grave t Seat_2))
+;;
+
+let%test_unit "CR 701.25. Surveil selects graveyard order and keeps the remaining \
+               library private"
+  =
+  let name = "Surveil four" in
+  let def =
+    { (Cr_card_dsl.Card_def.default ~name ~coverage:Full) with
+      spell_effect = Sequence [ Surveil 4; Draw 1 ]
+    }
+  in
+  let t = engine ~extra_defs:(String.Map.singleton name def) () in
+  let a = top t Seat_0 "Opt" in
+  let b = top t Seat_0 "Shivan Dragon" in
+  let c = top t Seat_0 "Llanowar Elves" in
+  let d = top t Seat_0 "Grizzly Bears" in
+  let spell =
+    I.put_in_hand t ~owner:Seat_0 (Cr_rules_test.mk_card ~types:[ Instant ] name)
+  in
+  cast t Seat_0 spell;
+  await t;
+  Cr_rules_test.Activation_test.choose t [ "Opt"; "Llanowar Elves" ];
+  Cr_rules_test.Activation_test.choose t [ "Shivan Dragon"; "Grizzly Bears" ];
+  settle t;
+  [%test_eq: Ids.Card_instance_id.t list] (ids [ spell; a; c ]) (grave t Seat_0);
+  [%test_eq: Zone.t] Hand b.zone;
+  [%test_eq: Ids.Card_instance_id.t] d.id (List.hd_exn (I.library t Seat_0)).id
+;;
