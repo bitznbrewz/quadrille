@@ -1,0 +1,183 @@
+fixture_row	name	disposition	work	evidence_or_next_check
+3	Adarkar Wastes	tested	R18	Per-activation damage or life payment checked separately in mana_event_test.
+9	Ancient Stone Idol	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+10	Ancient Tomb	tested	R18	Per-activation damage or life payment checked separately in mana_event_test.
+12	Approach of the Second Sun	tested	R12	Borrowed spell goes into the owner’s library. approach_test.
+13	Arcane Denial	open	P1 triggers	Caster should control both delayed triggers. The countered spell’s controller still chooses zero to two cards.
+15	Archaeomancer's Map	open	P1 search	Check Snow-Covered Plains and reveal the selected basic Plains cards to all players.
+16	Archmage Emeritus	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+18	Assemble the Legion	tested	R27	Token suffix verified on creation. See source scenario in tokens.tsv.
+19	Astarion, the Decadent	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+26	Baleful Strix	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+27	Basilisk Collar	shared	R26	One source splitting combat damage gives one life-gain event. lifelink_test covers the common path. Recreate each grant explicitly.
+28	Bastion of Remembrance	tested	R27	Token suffix verified on creation. See source scenario in tokens.tsv.
+29	Battlefield Forge	tested	R18	Per-activation damage or life payment checked separately in mana_event_test.
+30	Batwing Brume	tested	R11	Competing combat preventions offer the affected player a choice. combat_prevention_test. Separate hybrid payment gap in backlog.
+31	Bazaar Trader	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+35	Birgi, God of Storytelling	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+37	Black Market Connections	open	P1 triggers	Announce the trigger’s modes before priority. Keep the chosen modes fixed on resolution.
+46	Boggart Trawler	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+54	Bucknard's Everfull Purse	tested	R27	Token suffix verified on creation. See source scenario in tokens.tsv.
+56	Burning-Tree Emissary	open	P1 faces	Hybrid color was flattened on catalog import. Compare red-green versus monocolored targets for Vanishing Verse.
+57	Butcher of Malakir	open	P1 sacrifices	Later choosers need the prior public choices, with hidden identities masked. See Each_player_sacrifices_creature and Each_opp_sacrifices_creature.
+66	Caves of Koilos	tested	R18	Per-activation damage or life payment checked separately in mana_event_test.
+67	Chandra's Incinerator	open	P1 triggers	Discount still counts damage dealt by the caster. Compare the same damage to an opponent from a third seat.
+68	Chaos Warp	open	P1 attachments	Offer legal attachment choices for a revealed Aura entering via Chaos Warp, including zero legal recipients.
+69	Children of Korlis	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+70	Clever Concealment	open	P1 payment	Choose which eligible permanents to tap for convoke or improvise. Check two equivalent payments that leave different resources.
+73	Collector's Vault	tested	R27	Token suffix verified on creation. See source scenario in tokens.tsv.
+78	Consecrated Sphinx	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+80	Coruscation Mage	tested	R13,R52	Offspring is additional. Dress Down suppresses the trigger and the copy retains mana value two. offspring_test and generated_token_test.
+82	Coveted Falcon	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+87	Damn	unsupported	P2 regeneration	Regeneration and the prevention of regeneration are unmodeled. Test these clauses together once regeneration exists.
+94	Death's Shadow	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+100	Descent into Avernus	tested	R27	Token suffix verified on creation. See source scenario in tokens.tsv.
+105	Desynchronization	open	P1 faces	is_historic still omits Sagas. Test a nonlegendary, nonartifact Saga alongside a regular enchantment.
+106	Dictate of Erebos	open	P1 sacrifices	Later choosers need the prior public choices, with hidden identities masked. See Each_player_sacrifices_creature and Each_opp_sacrifices_creature.
+113	Dress Down	tested	R1b	Ability loss removes intrinsic land mana even if the subtype survives. land_ability_test.
+115	Drown in the Loch	tested	R41	Chosen X and selected half determine stack value. stack_value_test and face_timing_test.
+118	Electrostatic Field	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+121	Elenda, Saint of Dusk	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+124	Emry, Lurker of the Loch	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+127	Erebor Flamesmith	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+130	Exemplar of Light	open	P1 triggers	Compare Add_counters_self with other counter-placement paths. Check exactly one draw each turn.
+131	Exotic Orchard	tested	R52	Five colors reflected from Scene, Clue subtype and separate actual costs. scene_of_the_crime_test.
+133	Expressive Iteration	shared	R44	This-turn access is covered through Jeska’s Will. Recheck the Opt exiled by Expressive Iteration at the next upkeep.
+136	Faerie Mastermind	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+137	Faithless Looting	tested	R14	Ordinary bounce and flashback exits differ. stack_exit_test.
+138	Farewell	tested	R23	Reverse submission order still executes in printed order. simultaneous_exile_test.
+147	Fierce Guardianship	tested	R52	Keep the paid cast when the free route is available. stack_announcement_test.
+148	Fiery Islet	tested	R18	Per-activation damage or life payment checked separately in mana_event_test.
+150	Firebrand Archer	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+154	Fleshbag Marauder	open	P1 sacrifices	Later choosers need the prior public choices, with hidden identities masked. See Each_player_sacrifices_creature and Each_opp_sacrifices_creature.
+156	Folio of Fancies	open	P2 subtypes	The Book subtype remains unrepresented. Cleanup and timestamp behavior have separate R19 controls.
+159	Forbidden Orchard	tested	R27	Opponent selection and a 1/1 colorless Spirit Token in the land review. See tokens.tsv.
+163	Frostboil Snarl	tested	R52	The accepted action ends the display and private grants survive. snarl_reveal_test. Eligibility of imported lands is separate.
+169	Geier Reach Sanitarium	tested	R45	Keep other discards hidden until all players choose. simultaneous_discard_test.
+170	Gelectrode	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+176	Ghyrson Starn, Kelermorph	tested	R13,R15	Ghyrson ignores his own combat damage by source identity. commander_front_test.
+177	Giant Solifuge	open	P1 faces	Hybrid color was flattened on catalog import. Compare red-green versus monocolored targets for Vanishing Verse.
+178	Gifts Ungiven	tested	R47	Gifts reveals the final search. Promise waits for all choices and sacrifices together. gifts_promise_test.
+179	Gitaxian Probe	open	P1 payment	A payable Phyrexian symbol can have multiple legal payments. Offer both and check life, spent colors and the resulting triggers.
+183	Goblin Electromancer	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+185	Goblin Sharpshooter	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+188	Golbez, Crystal Collector	tested	R13,R16	Master and Crawler star power outside play, including Golbez, Goreclaw and Spellbreaker. commander_front_test.
+190	Golgari Germination	shared	R27	Isolated token definition checked. Repeat from the real source and verify the public name. See tokens.tsv.
+191	Goreclaw, Terror of Qal Sisma	tested	R16	Master and Crawler star power outside play, including Golbez, Goreclaw and Spellbreaker. commander_front_test.
+195	Grapeshot	tested	R51	Storm uses a respondable trigger and copies receive target choices. storm_test.
+197	Grave Pact	open	P1 sacrifices	Later choosers need the prior public choices, with hidden identities masked. See Each_player_sacrifices_creature and Each_opp_sacrifices_creature.
+200	Gray Merchant of Asphodel	open	P1 faces	Check that devotion follows the active Boggart Bog face. Verify copied faces too.
+202	Haliya, Guided by Light	shared	R44	Warp now fires once across phasing and blink. Recheck countering the delayed trigger itself. exile_duration_test.
+206	Heliod, the Radiant Dawn	open	P1 payment	God filtering and the Phyrexian God back are covered by creature_subtypes_test. Offer mana versus life for the transform.
+211	Hour of Reckoning	open	P1 payment	Choose which eligible permanents to tap for convoke or improvise. Check two equivalent payments that leave different resources.
+213	Humble Defector	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+214	Humility	tested	R1b	Ability loss removes intrinsic land mana even if the subtype survives. land_ability_test.
+216	Imotekh the Stormlord	tested	R13,R24,R27	One Imotekh trigger for the batch and two Necron Warriors. graveyard_departure_test and generated_token_test.
+218	Imprisoned in the Moon	tested	R21	A former planeswalker loses walker targeting and zero-loyalty checks. planeswalker_type_test.
+219	Indulging Patrician	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+227	Jeska's Will	tested	R44	Use actual turn boundaries, including extra turns, for exile permissions. exile_duration_test.
+228	K'rrik, Son of Yawgmoth	open	P1 payment	A payable Phyrexian symbol can have multiple legal payments. Offer both and check life, spent colors and the resulting triggers.
+229	Kambal, Consul of Allocation	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+230	Kami of the Crescent Moon	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+231	Karlov of the Ghost Council	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+232	Karplusan Forest	tested	R18	Per-activation damage or life payment checked separately in mana_event_test.
+233	Kessig Flamebreather	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+236	Khârn the Betrayer	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+239	Kwain, Itinerant Meddler	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+241	Liberator, Urza's Battlethopter	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+242	Liesa, Shroud of Dusk	tested	R13,R17	Separate life payments for the third commander cast. commander_front_test.
+249	Llanowar Wastes	tested	R18	Per-activation damage or life payment checked separately in mana_event_test.
+250	Loran of the Third Path	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+251	Lotho, Corrupt Shirriff	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+252	Lunar Convocation	shared	R27	Isolated token definition checked. Repeat from the real source and verify the public name. See tokens.tsv.
+253	Magus of the Moon	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+256	Master of Etherium	tested	R13,R16	Master and Crawler star power outside play, including Golbez, Goreclaw and Spellbreaker. commander_front_test.
+257	Merciless Executioner	open	P1 sacrifices	Later choosers need the prior public choices, with hidden identities masked. See Each_player_sacrifices_creature and Each_opp_sacrifices_creature.
+259	Metallic Rebuke	open	P1 payment	Choose which eligible permanents to tap for convoke or improvise. Check two equivalent payments that leave different resources.
+260	Metalwork Colossus	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+274	Nahiri, the Lithomancer	open	P2 subtypes	The Blade now grants double strike. Add the missing Nahiri subtype and check copies.
+276	Nature's Lore	open	P1 search	Check Forest search eligibility for Snow-Covered Forest and Breeding Pool on each import path.
+277	Necron Deathmark	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+280	Nelly Borca, Impulsive Accuser	tested	R13,R11,R40	Separate goaders and corrected draw order. attack_requirements_test and combat_prevention_test.
+282	Niv-Mizzet, Ghost Counsel	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+283	Nurturing Peatland	tested	R18	Per-activation damage or life payment checked separately in mana_event_test.
+292	Path to Exile	open	P1 search	Distinguish declining Path’s optional search from searching and finding nothing. Check for a shuffle only when searching.
+298	Pinnacle Monk	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+305	Pongify	unsupported	P2 regeneration	Regeneration and the prevention of regeneration are unmodeled. Test these clauses together once regeneration exists.
+308	Prodigal Pyromancer	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+309	Promise of Loyalty	tested	R47	Gifts reveals the final search. Promise waits for all choices and sacrifices together. gifts_promise_test.
+313	Psychic Frog	open	P1 triggers	Psychic Frog uses the player-only event. Combat damage to a planeswalker should draw too.
+314	Psychosis Crawler	tested	R13,R16	Master and Crawler star power outside play, including Golbez, Goreclaw and Spellbreaker. commander_front_test.
+315	Puresteel Paladin	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+316	Putrefy	unsupported	P2 regeneration	Regeneration and the prevention of regeneration are unmodeled. Test these clauses together once regeneration exists.
+319	Rally the Peasants	tested	R14	Ordinary bounce and flashback exits differ. stack_exit_test.
+324	Razorkin Needlehead	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+326	Reckless Impulse	tested	R44	Use actual turn boundaries, including extra turns, for exile permissions. exile_duration_test.
+327	Reckoner Bankbuster	tested	R34	Pilot crew power respects ability loss. generated_token_test and ability_loss_test.
+332	Reliquary Tower	tested	R19	Order Tower and Toad both ways before cleanup. cleanup_discard_test and the land review.
+333	Repercussion	tested	R48	Check control on resolution and last known information after departure. repercussion_test.
+336	Rest in Peace	tested	R25	The graveyard exile is a separate ETB trigger. graveyard_departure_test.
+337	Retrofitter Foundry	tested	R27	Use evaluated Servo and Thopter subtypes for sacrifice. generated_token_test.
+338	Revival	tested	R41	Chosen X and selected half determine stack value. stack_value_test and face_timing_test.
+346	Role Reversal	open	P1 faces	The common-type check omits the planeswalker flag. Check Nahiri with Tezzeret and with an enchantment.
+350	Runaway Steam-Kin	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+353	Sai, Master Thopterist	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+357	Scene of the Crime	tested	R52	Five colors reflected from Scene, Clue subtype and separate actual costs. scene_of_the_crime_test.
+358	Scrawling Crawler	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+366	Sheoldred's Edict	open	P1 sacrifices	Later choosers need the prior public choices, with hidden identities masked. See Each_player_sacrifices_creature and Each_opp_sacrifices_creature.
+369	Shivan Reef	tested	R18	Per-activation damage or life payment checked separately in mana_event_test.
+372	Silent Clearing	tested	R18	Per-activation damage or life payment checked separately in mana_event_test.
+373	Sink into Stupor	tested	R14	Ordinary bounce and flashback exits differ. stack_exit_test.
+376	Skyshroud Claim	open	P1 search	Check Forest search eligibility for Snow-Covered Forest and Breeding Pool on each import path.
+378	Smothering Tithe	shared	R27	Isolated token definition checked. Repeat from the real source and verify the public name. See tokens.tsv.
+379	Sokrates, Athenian Teacher	tested	R13,R11	Check the prevention source and controller at damage time. combat_prevention_test.
+382	Sorin of House Markov	open	P1 faces	Food now has its subtype and cost. Check the back’s white and black colors and Sorin subtype. See registered.tsv back evidence.
+383	Soul Warden	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+388	Spellbreaker Behemoth	tested	R16	Master and Crawler star power outside play, including Golbez, Goreclaw and Spellbreaker. commander_front_test.
+392	Spire of Industry	tested	R18	Per-activation damage or life payment checked separately in mana_event_test.
+395	Starfall Invocation	tested	R46	Starfall destroys the group together in either order. graveyard_arrival_test.
+397	Stiltzkin, Moogle Merchant	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+400	Stoneforged Blade	tested	R34	Equipped creature now gets double strike. generated_token_test.
+401	Storm-Kiln Artist	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+406	Sunbaked Canyon	tested	R18	Per-activation damage or life payment checked separately in mana_event_test.
+408	Sunken Hollow	tested	R52	Distinguish Basic from basic land types through copy and type changes. basic_land_entry_test.
+411	Suture Priest	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+421	Talisman of Conviction	tested	R18	Per-activation damage or life payment checked separately in mana_event_test.
+422	Talisman of Creativity	tested	R18	Per-activation damage or life payment checked separately in mana_event_test.
+423	Talisman of Dominance	tested	R18	Per-activation damage or life payment checked separately in mana_event_test.
+424	Talisman of Hierarchy	tested	R18	Per-activation damage or life payment checked separately in mana_event_test.
+425	Talisman of Progress	tested	R18	Per-activation damage or life payment checked separately in mana_event_test.
+426	Tandem Lookout	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+427	Tectonic Hazard	tested	R48	Tectonic Hazard spares planeswalkers. End the Festivities hits them. planeswalker_type_test.
+431	Tezzeret, Master of the Bridge	open	P2 subtypes	Torque now changes Tezzeret’s +2 count. Add the missing Tezzeret subtype and check copies.
+432	The Council of Four	open	P1 triggers	The second-spell event also fires off-turn. Pair the Council with Lotho and alternate who casts the second spell.
+433	The Gaffer	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+434	The Locust God	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+435	The Reality Chip	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+436	The Wind Crystal	shared	R26	One source splitting combat damage gives one life-gain event. lifelink_test covers the common path. Recreate each grant explicitly.
+438	Thermo-Alchemist	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+439	Third Path Iconoclast	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+441	Thought Monitor	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+444	Three Visits	open	P1 search	Check Forest search eligibility for Snow-Covered Forest and Breeding Pool on each import path.
+446	Torrential Gearhulk	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+450	Treasure Vault	tested	R27	Land review spent two correctly named Treasure Tokens from X=2. See tokens.tsv.
+451	Tribute Mage	open	P1 search	Allow declining the search without shuffling. Reveal a found artifact and check the mana value filter.
+452	Trinket Mage	open	P1 search	Allow declining the search without shuffling. Reveal a found artifact and check the mana value filter.
+454	True Conviction	shared	R26	One source splitting combat damage gives one life-gain event. lifelink_test covers the common path. Recreate each grant explicitly.
+456	Twenty-Toed Toad	tested	R13,R19,R30	Hand-size timestamps, selected cleanup discard and counters on the departed attacker. cleanup_discard_test and toad_test.
+459	Umbral Mantle	open	P1 attachments	Dress Down should suppress the granted untap ability when later. Exercise both timestamp orders.
+461	Underground River	tested	R18	Per-activation damage or life payment checked separately in mana_event_test.
+464	Unruly Catapult	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+468	Urabrask	open	P1 faces	The Great Work inherits legendary and lacks Saga. Verify both faces, the intervening graveyard move and chapter progression.
+471	Urza, Lord High Artificer	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+474	Vanishing Verse	open	P1 faces	Hybrid color was flattened on catalog import. Compare red-green versus monocolored targets for Vanishing Verse.
+480	Vilis, Broker of Blood	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+482	Vivi Ornitier	open	P1 payment	Vivi_add_mana still requires positive power. Offer the zero-power activation and account for once per turn.
+483	Waker of Waves	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+486	Wandering Fumarole	tested	R52	A granted switch survives Blood Moon, respects ability loss and requires real animation. fumarole_grant_test.
+491	Wedding Ring	tested	R52	The copy keeps mana value four, including after return of the original. generated_token_test.
+494	Witch Enchanter	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+495	Witch of the Moors	open	P1 sacrifices	Later choosers need the prior public choices, with hidden identities masked. See Each_player_sacrifices_creature and Each_opp_sacrifices_creature.
+502	Wrenn's Resolve	tested	R44	Use actual turn boundaries, including extra turns, for exile permissions. exile_duration_test.
+503	Yes Man, Personal Securitron	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.
+504	Zedruu the Greathearted	tested	R13	Front creature subtype list checked by creature_subtypes_test. No broader claim.

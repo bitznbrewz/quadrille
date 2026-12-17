@@ -1,10 +1,14 @@
 # Commander rules audit handoff
 
+**Continue from [the prioritized backlog](backlog.md).** The pilot and the first implementation batch are complete on `t3/implement-rules-audit-changes`. The last code revision is `e9cca04`. See [closing verification](findings.md#closing-verification), the [182 original reports](gap-review.tsv) and [two reproducible open failures](counterexamples.md). The rules audit remains open.
+
 ## First message for the next thread
 
-> Read `AGENTS.md`, `docs/rules-audit/README.md` and [the initial findings](findings.md). Lead a small, parallel audit of Quadrille's Commander rules. Check the starting revision, preserve the existing catalog work and run the baseline below. Use up to three workers for the pilot. Reproduce the first three findings, fix the first two in separate changes and propose the narrowest safe policy for the third. Review and integrate one change at a time. Then continue through the remaining queue and coverage plan. Keep the evidence and next assignments current. Leave Sparky paused until I explicitly make it available. No new engine or agent infrastructure.
+> Read `AGENTS.md` and `docs/rules-audit/backlog.md`. Continue the Commander audit on the current branch. Reproduce R43 and R49 from `docs/rules-audit/counterexamples.md`. Use up to three parallel workers with independent review. Use the typed registry report to find related cases and challenge each fix with negative controls. Keep Dune and shared-file changes coordinated. Preserve the catalog and the R3 proposal pending a launch-policy decision. Leave Sparky paused. Run the recorded gates, compare the new seed-42 journal with the handoff baseline and update the evidence.
 
-## Where to start
+## Original pilot baseline
+
+The sections below retain the initial scope, historical results and review method. Use the [current baseline and commands](backlog.md#verification) for a new run.
 
 Start from `t3/catalog-remaining-edhrec-cards` or a revision containing its integration with `main` at `d4838e4`. The original review is preserved in `2f19d8d`. Check `git status --short --branch`, `git rev-parse HEAD` and `shasum -a 256 catalogs/edh_staples.sexp` against the [integrated catalog](../catalog-audit/full-audit.md#integration-with-main) before assigning work. Use the same revision for isolated workers. Preserve unrelated edits. The earlier handoff patch and replay predate this integration. Use the integrated reproduction bundle for the updated inventory and journal.
 

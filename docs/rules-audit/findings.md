@@ -1,5 +1,7 @@
 # Commander rules audit findings
 
+For the latest disposition, use the [handoff](backlog.md), [original gap review](gap-review.tsv) and [closing verification](#closing-verification). Earlier sections record observations at their named revisions.
+
 These ten cases were reproduced locally on December 17 and again after integrating `main` at `d4838e4`. The table tracks progress on [the audit](README.md). The observations came from running the engine. The expected outcomes use the [November 6, 2026 Comprehensive Rules](https://media.wizards.com/2026/downloads/MagicCompRules%2020261106.txt) (CR) and the [December 16 Oracle snapshot](../catalog-audit/full-audit.md). Record any different source edition.
 
 | ID | Problem | First owner | Status |
@@ -260,7 +262,49 @@ The counter event was appended at tag 23. A separate build decoded and re-encode
 
 At `56e1c58` the only seed-42 event changes were Negate (47) on Gitaxian Probe (46), Fierce Guardianship (90) on Talisman of Hierarchy (88) and Swan Song (118) on Pongify (114). Both 233-action, 3,197-event journals verified with their own digests, `301d6150fec7961770b0289a6887339a` and `169066d3a22a00034901cf7eaea28138`. At `cebac60` the fresh journal still matched the latter byte for byte. The pre-audit journal still stops at action 22. The quick gate passed and the offline evaluation remained at 20/20 legal, 11/20 optimal and four pact violations.
 
-The next integration checks cover the choice of graveyard order during payment, the R49 definition compiler and the outstanding land cases. The R3 import proposal remains open.
+The following batch covered graveyard order during payment, the R49 definition compiler and the outstanding land cases. The R3 import proposal remains open.
+
+### Payment order, saved actions and face previews
+
+| Finding and change | Evidence and boundary |
+| --- | --- |
+| R47 · `184c245` · [Activation order](../../test/rules/activation_order_test.ml) | Four of five groups failed initially. When the activator owns all the sacrifices, the prompt takes them in graveyard order, bottom first. For mixed ownership, announce the public sacrifices and ask owners to order their cards, top first, in active-player then turn order. Wait to spend. Mask face-down identities and omit private discards. Check Sai, duplicate Wellsprings, Citadel, control changes, four seat rotations, replacement sources sacrificed for mana, rejection and independent trigger order. CR 101.4b, 404.3, 601.2g–h, 602.2b, 708.9. |
+| R32 · `d77bc0a` · [Restore](../../lib/table_server/rules_session.ml) and [tests](../../test/table_server/stale_action_test.ml) | The first version of R47 added a question even to a self-owned sacrifice. A saved 145-action prefix could pass verification while the payment was still pending. Preserving the ordered choice keeps Sai on the stack with Talisman above Treasure Vault. The separate restore regression accepted extra events at the saved action boundary. Verify the exact event count there, before allowing a later journal suffix, for both digest formats. Legacy saves that lack the boundary cannot prove it. |
+| R41, R50 · `3d9a40b` · [Split spells](../../test/rules/face_timing_test.ml), [ability sources](../../test/rules/stack_announcement_test.ml) and [table previews](../../test/table_server/rules_protocol_test.ml) | At `cebac60`, 65 existing checks and 21 of 23 additional probes passed. The other two showed Revival at eight in the pod and showed Birgi after Boomerang returned Harnfel with its discard ability pending. Keep the public face captured on announcement. Face-down spells expose no face. Check 2 and 6 on the stack, 8 after leaving it, hybrid cost and rules text without art. CR 113.7a, 202.3, 709.3b, 709.4, 712.8c. |
+
+The public `Sacrifice_cost_announced` event was appended at tag 24. It distinguishes a new mixed-owner decision without disclosing private payment cards. The independent review also covered four payment-order and trigger-order combinations and 29 neighboring cases. A legacy mixed-owner save may require the engine that created it. No migration was attempted.
+
+### R52 land review
+
+The land review matched all 103 registered land fronts to Oracle and retested the 22 original reports. Seventeen had passing controls by `3b47ec9`. The other five reports mapped to four changes. The [gap review](gap-review.tsv) joins the names below to their fixture rows and the [registered inventory](registered.tsv) supplies the Oracle IDs.
+
+| Change | Failure, controls and remaining scope |
+| --- | --- |
+| `be9b880` · [Sunken Hollow](../../test/rules/basic_land_entry_test.ml) | Two Wastes left it tapped and two typed nonbasics could untap it. Carry Basic through the copy layer, preserving it across name and type changes, and count only current lands. Four of six tests failed before the change. The independent matrix went from 98 failures in 171 setups to zero on each of the decklist and offline table routes. Include all 12 known basics and separate Drowned Catacomb controls. The protocol lacks a general supertype field for custom basics. CR 205.4b–c, 305.7–8, 707.2. |
+| `4c32cea` · [Scene of the Crime and Exotic Orchard](../../test/rules/scene_of_the_crime_test.ml) | A tapped Scene without another creature supplied no reflected colors. Both Orchard and Fellwar Stone can see five colors, even if the tap costs cannot be paid. Scene itself still needs both taps for the color choice and has the Clue subtype. Two of four groups failed. Blood Moon, ability loss and phasing distinguish the controls. CR 106.7, 205.3g, 605.3b. |
+| `d7f8360` · [Wandering Fumarole](../../test/rules/fumarole_grant_test.ml) | All three groups failed. Grant the switch in layer six when animation resolves. A later Blood Moon leaves it, a later Dress Down removes it and an unrelated 1/4 effect never grants it. The [cost check](../../test/rules/cr_rules_test.ml) still verifies the granted zero cost against the unchanged fixture. CR 305.7, 613.1f, 613.7. |
+| `0f74fa8` · [Frostboil Snarl](../../test/rules/snarl_reveal_test.ml) | Steam Vents stayed public in hand after another spell. The display convention shows the chosen card in the result of the reveal, then restores prior visibility on the next accepted action. Rejected input and rereading the prompt preserve the display. Independent private grants survive. The identity check prevents restoring a previous object's visibility. Missing eligible subtypes on import remain open. CR 400.7, 402.3, 701.20a. |
+
+### R49 compiled payments
+
+At `250bdd7` the compiler review exercised lowering, direct validation and actual play with invariant checks. The [compiler](../../lib/table_server/card_compiler_ir.ml) could accept a malformed payment and assign `Full` to a different action. For example, `unless_pay` set to `"{U}"` on a counterspell disappeared, and `tap_self` set to the string `"true"` with a life payment left the source untapped. A repeatable activation could also remove zero charge counters.
+
+- `996a89b`. The [core parser](../../lib/core/mana.ml) added generic amounts before checking for overflow. `{4611686018427387903}{1}` wrapped negative on this switch and the conversion clamped it to zero. [Parser tests](../../test/core/quadrille_core_test.ml) also cover wrapping to zero directly and the largest representable sum.
+- `e9cca04`. Six [compiler test groups](../../test/table_server/card_compiler_test.ml) initially failed. Validate field uniqueness throughout the submitted definition, payment shapes, integral amounts, booleans, mana-source fields and static tax or discount amounts. Require positive counter removal. Preserve `1`, `1.0`, `1e0` and decimal strings. Reject explicit snow, two-brid, colorless-hybrid and hybrid-Phyrexian symbols that the rules cost type cannot encode. Check overflow through activation, cycling, channel, flashback and overload.
+- The independent review of the first patch exposed eight duplicate-key examples and two sums that could still yield free actions. Repeating the probes on the integrated code rejected all eight duplicates. Across the five explicit cost paths, 55 of 100 spellings were accepted and 45 were rejected. All 70 supported gameplay controls passed. The remaining 15 gameplay inputs, one snow and two overflow examples per path, failed at lowering as expected. These results concern newly compiled definitions. Printed mana conversion, X binding, invalid target and effect combinations, persisted definitions and coverage warnings need separate work.
+
+### Closing verification
+
+At `e9cca04`, relative to `e75425c`, both `./scripts/verify.sh --quick` and `./scripts/verify.sh --fmt-changed` passed. The latter included explicit `--fmt-file` arguments for all 71 added OCaml files, plus repository invariants, typecheck, wire fixture drift, full Dune tests, TypeScript, all 32 Node tests and the production web build. The offline evaluation stayed byte-identical to the baseline at 20/20 legal, 11/20 optimal and four pact violations. The pinned color generator check passed. Repeating the 32,654 direct route classifications matched `695cda3` byte for byte. The catalog and Oracle cost fixture remain unchanged.
+
+| Seed 42 recording | Verification at handoff |
+| --- | --- |
+| Fresh 12-turn run and previous batch | Byte-identical. 233 actions, 3,197 events, digest `169066d3a22a00034901cf7eaea28138`. Draw at the turn limit. |
+| Prior counter event format | Verified 233 actions and 3,197 events with legacy digest `301d6150fec7961770b0289a6887339a`. |
+| Mid-game prefix after Sai's payment | Verified 145 actions and 2,176 events, digest `30f99fde7813d32c52dc1a7b41014a04`. |
+| Original `e75425c` recording | Still decodes. Stops at zero-based step 22 after Despark exiles Zedruu. Seat 0 now gets the commander destination choice before seat 2 can act. The baseline digest `c294526f0d3471926c3912f8f3db714c` belongs to its original rules revision. |
+
+See the [prioritized backlog](backlog.md) for the unresolved cases, verification commands and the scope of the [typed registry report](../../test/rules/audit/registered_families.ml).
 
 ## Shared setup
 
