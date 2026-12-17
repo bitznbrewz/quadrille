@@ -190,3 +190,67 @@ let%test_unit "Urza's U can feed Sunken Ruins, then Boros Signet, then Fire-Lit 
   List.iter [ ring; ruins; signet; thicket ] ~f:(fun o -> assert o.tapped);
   [%test_eq: int] 0 (Mana_pool.total (I.mana_pool t Seat_0))
 ;;
+
+let%test_unit "CR 605.3. Urza taps one Signet to start a second Signet" =
+  List.iter [ false; true ] ~f:(fun reverse ->
+    let t = engine () in
+    ignore (put t "Urza, Lord High Artificer" : Cr_object.t);
+    let first, second =
+      if reverse then "Boros Signet", "Orzhov Signet" else "Orzhov Signet", "Boros Signet"
+    in
+    let a = put t first in
+    let lotho = hand t "Lotho, Corrupt Shirriff" in
+    assert (not (can_cast t lotho));
+    let b = put t second in
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    cast t Seat_0 lotho;
+    assert (a.tapped && b.tapped);
+    [%test_eq: int] 0 (Mana_pool.total (I.mana_pool t Seat_0)))
+;;
+
+let%test_unit "A Signet reserved for Urza cannot also make mana for the current spell" =
+  List.iter [ 1; 0 ] ~f:(fun mana ->
+    let t = engine () in
+    ignore (put t "Urza, Lord High Artificer" : Cr_object.t);
+    let boros = put t "Boros Signet" in
+    let orzhov = put t "Orzhov Signet" in
+    let lotho = hand t "Lotho, Corrupt Shirriff" in
+    I.add_mana t Seat_0 Colorless mana;
+    let index = cast_index (priority t Seat_0) lotho |> Option.value_exn in
+    let result =
+      Cr_engine.apply_action
+        t
+        Seat_0
+        (Choose_legal_index { index; mana_constraint = Some { leave_open = [ U ] } })
+    in
+    [%test_eq: bool] (mana = 1) (Result.is_ok result);
+    assert (not boros.tapped);
+    [%test_eq: bool] (mana = 1) orzhov.tapped;
+    if mana = 0 then assert (can_cast t lotho))
+;;
+
+let%test_unit "Interleaved identical Signets support multiple direct taps and a reserved \
+               color"
+  =
+  let sources =
+    List.init 24 ~f:(fun i ->
+      let signet =
+        M.Mana_source.signet_source (id i) ~name:"Signet" W (if i mod 2 = 0 then B else R)
+      in
+      let urza = M.Mana_source.simple_land (id i) ~name:"Urza" [ U ] in
+      { signet with modes = urza.modes @ signet.modes })
+  in
+  let solve generic =
+    M.solve_payment
+      ~pool:(Mana_pool.empty ())
+      ~sources
+      ~leave_open:[ U ]
+      ~cost:(Cr_mana_cost.make ~generic [ W; B; U; U; U; U; U; U ])
+      ()
+  in
+  let plan = Option.value_exn (solve 15) in
+  let taps = List.map plan.activations ~f:(fun a -> a.source_id) in
+  [%test_eq: int] 23 (List.length taps);
+  assert (not (List.contains_dup taps ~compare:Ids.Card_instance_id.compare));
+  assert (Option.is_none (solve 16))
+;;

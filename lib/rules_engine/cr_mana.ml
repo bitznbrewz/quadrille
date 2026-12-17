@@ -1211,8 +1211,7 @@ let quick_mana_upper_bound
   direct_cap + tr_net + extra_nonmana + max_phy_life >= total_need
 ;;
 
-(** Given a feasible Signet set (by Signet Monotonicity, activating all Signets succeeded),
-    greedily drop any Signets that aren't needed so we don't tap extra Signets needlessly. *)
+(** Drop unneeded Signets from a feasible activation set. *)
 let prune_signets ~try_signets initial_plan signets =
   if List.length signets <= 1
   then initial_plan
@@ -1231,13 +1230,12 @@ let prune_signets ~try_signets initial_plan signets =
     drop initial_plan [] signets)
 ;;
 
-let find_payment
+let find_with_signets ~signets
   ~pool ~sources ~(cost : Cr_mana_cost.t) ~x ~leave_open ~budget ~krrik_active
   ~delve_cards ~improvise_artifacts ~convoke_creatures
   =
   let life_available = budget.available in
   let generic_needed = cost.generic + (cost.x_count * Int.max 0 x) in
-  let signets = extract_signets sources in
   let filters = extract_filters sources in
   let run_one ~active_signets ~active_filters ~filter_mode =
     if not
@@ -1275,7 +1273,7 @@ let find_payment
   match run_one ~active_signets:[] ~active_filters:[] ~filter_mode:Unlayered with
   | Some _ as ok -> ok
   | None ->
-    (* Step 2: All Signets enabled (exact via Signet Acyclicity + Monotonicity Theorem; 0 caps!) *)
+    (* Try the chosen Signets before adding filter activations. *)
     let step2 =
       if List.is_empty signets
       then None
@@ -1367,6 +1365,49 @@ let find_payment
                 | None -> try_size (k + 1)))
          in
          try_size 1))
+;;
+
+let find_payment
+  ~pool ~sources ~cost ~x ~leave_open ~budget ~krrik_active
+  ~delve_cards ~improvise_artifacts ~convoke_creatures
+  =
+  let signets = extract_signets sources in
+  let solve signets =
+    find_with_signets ~signets ~pool ~sources ~cost ~x ~leave_open ~budget ~krrik_active
+      ~delve_cards ~improvise_artifacts ~convoke_creatures
+  in
+  match solve signets with
+  | Some _ as plan -> plan
+  | None ->
+    (* CR 605.3. Urza can tap one Signet for the mana that starts another.
+       Keeping every Signet active removes every such direct tap from the
+       graph. Only retry Signets that have a competing use for that tap. *)
+    let optional =
+      List.filter_map signets ~f:(fun (s : signet_info) ->
+        let id = s.src.source_id in
+        let convoke = List.Assoc.find convoke_creatures id ~equal:Ids.Card_instance_id.equal in
+        let improvise = List.mem improvise_artifacts id ~equal:Ids.Card_instance_id.equal in
+        if List.is_empty (direct_modes s.src) && Option.is_none convoke && not improvise
+        then None
+        else (
+          let key =
+            Sexp.to_string
+              [%sexp
+                (s.src.modes : Mana_mode.t list),
+                (improvise : bool),
+                (convoke : Card.Color.t list option)]
+          in
+          Some (key, id)))
+      |> List.stable_sort ~compare:(fun (a, _) (b, _) -> String.compare a b)
+    in
+    (* Group equal modes before choosing. Interleaved copies then yield
+       one subset for each count, independent of their battlefield order.
+       The all-direct and all-Signet cases were already tried above. *)
+    let stop = Int.min (List.length signets) (List.length optional + 1) in
+    List.find_map (List.range 1 stop) ~f:(fun n ->
+      List.find_map (choose_k_distinct ~key:fst n optional) ~f:(fun direct ->
+        let ids = Ids.Card_instance_id.Set.of_list (List.map direct ~f:snd) in
+        solve (List.filter signets ~f:(fun s -> not (Set.mem ids s.src.source_id)))))
 ;;
 
 (* The network prices mana units, but a Tomb deals two damage even
