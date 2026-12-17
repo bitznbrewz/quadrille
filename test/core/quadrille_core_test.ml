@@ -3220,3 +3220,12 @@ let%expect_test "Quickcheck property tests: December 14, 2026 Commander Brackets
       (saw_mld       true))
     |}]
 ;;
+
+let%test_unit "Repeated generic mana symbols cannot wrap into a smaller cost" =
+  let limit = Int.max_value in
+  let cost = Mana_cost.of_string_exn (sprintf "{%d}{1}" (limit - 1)) in
+  [%test_eq: int] limit cost.generic;
+  List.iter
+    [ sprintf "{%d}{1}" limit; sprintf "{%d}{%d}{2}" limit limit ]
+    ~f:(fun raw -> assert (Or_error.is_error (Mana_cost.of_string raw)))
+;;

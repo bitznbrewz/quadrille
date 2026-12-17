@@ -343,6 +343,8 @@ module Cost = struct
         { t with special_pips = t.special_pips @ [ pip ] })
     | s ->
       (match parse_decimal_nonneg s with
+       | Some n when n > Int.max_value - t.generic ->
+         Or_error.error_s [%message "Generic mana cost is too large" (sym : string)]
        | Some n -> Ok { t with generic = t.generic + n }
        | None -> Or_error.error_s [%message "Invalid mana symbol" (sym : string)])
   ;;
