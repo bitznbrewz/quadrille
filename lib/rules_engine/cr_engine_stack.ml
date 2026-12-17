@@ -835,8 +835,7 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
           sacrifice_together t ~is_cost:true (List.map cards ~f:(obj_exn t))
         | _ ->
           let to_zone = if ab.cost.exile_gy_cards > 0 then Zone.Exile else Graveyard in
-          List.iter cards ~f:(fun id ->
-            ignore (move_object_to_zone t (obj_exn t id) ~to_zone ~is_cost:true () : Zone.t)));
+          move_cards t ~is_cost:true (List.map cards ~f:(fun id -> obj_exn t id, to_zone)));
        if ab.cost.sacrifice_self
        then
          ignore (move_object_to_zone t obj ~to_zone:Graveyard ~is_cost:true ~activating:source () : Zone.t);

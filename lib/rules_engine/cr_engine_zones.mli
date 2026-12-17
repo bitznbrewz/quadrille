@@ -94,7 +94,7 @@ val fire_triggers_for_event
 
 (** Move a group after collecting any commander replacements. Chain subsequent
     instructions with [after_choice]. Use for moves into a hand or library. *)
-val move_cards : t -> ?to_top:bool -> (Cr_object.t * Zone.t) list -> unit
+val move_cards : t -> ?to_top:bool -> ?is_cost:bool -> (Cr_object.t * Zone.t) list -> unit
 
 (** Synchronous moves with no optional destination replacement. *)
 val move_object_to_zone

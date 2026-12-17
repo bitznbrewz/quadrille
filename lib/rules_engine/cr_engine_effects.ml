@@ -209,9 +209,7 @@ let rec resolve_effect
      | _ -> ());
     "Looked at hand"
   | Exile_all_gy ->
-    List.iter (all_seats t) ~f:(fun s ->
-      List.iter (player t s).graveyard ~f:(fun id ->
-        ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Exile () : Zone.t)));
+    moves Exile (List.concat_map (all_seats t) ~f:(fun seat -> (player t seat).graveyard));
     "Exiled all graveyards"
   | Toad_win ->
     let obj = obj_exn t source_id in
@@ -1295,16 +1293,14 @@ let rec resolve_effect
         |> Option.value ~default:controller
     in
     let gy = (player t dst).graveyard in
-    List.iter gy ~f:(fun id ->
-      ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Exile () : Zone.t));
+    moves Exile gy;
     sprintf "Exiled %s's graveyard (%d cards)" (Seat.to_string dst) (List.length gy)
   | Exile_each_opp_gy ->
-    let cnt = ref 0 in
-    List.iter (opponents_in_game t controller) ~f:(fun opp ->
-      List.iter (player t opp).graveyard ~f:(fun id ->
-        ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Exile () : Zone.t);
-        incr cnt));
-    sprintf "Exiled %d cards from opponents' graveyards" !cnt
+    let cards = List.concat_map (opponents_in_game t controller) ~f:(fun opp ->
+      (player t opp).graveyard)
+    in
+    moves Exile cards;
+    sprintf "Exiled %d cards from opponents' graveyards" (List.length cards)
   | Exile_target_gy_card ->
     (match target with
      | Some (Permanent id) when Zone.equal (obj_exn t id).zone Graveyard ->
