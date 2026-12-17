@@ -106,6 +106,123 @@ let%expect_test "Deterministic fast-path compilation for basic lands, creatures,
     |}]
 ;;
 
+let%test_unit "Fast-path and JSON versions of Explore and Rampant Growth resolve interactively" =
+  let open Quadrille_rules in
+  let open Quadrille_protocol in
+  let module I = Cr_engine.Inspect in
+  let compile name oracle_text json ~abilities =
+    (* Use distinct names so the engine cannot satisfy the test via built-in precedence. *)
+    let card =
+      mk_card ~type_line:"Sorcery" ~mana_cost:"{1}{G}" ~cmc:2 ~is_permanent:false
+        ~oracle_text ("Compiled " ^ name)
+    in
+    assert (not (Dsl.has_builtin card.name));
+    let fast, fast_warnings = Card_compiler.try_fast_path_rules card |> Option.value_exn in
+    let lowered, warnings =
+      Card_compiler.lower_cr_dsl_json ~card (Yojson.Safe.from_string json)
+      |> Result.ok_or_failwith
+    in
+    let builtin = Dsl.lookup_by_name name |> Option.value_exn in
+    assert (Dsl.Effect.equal fast.spell_effect builtin.spell_effect);
+    assert (Dsl.Coverage_tier.is_full fast.coverage && List.is_empty fast_warnings);
+    assert (Dsl.Coverage_tier.is_full lowered.coverage && List.is_empty warnings);
+    let entry = Card_compiler.try_fast_path_catalog card |> Option.value_exn in
+    [%test_eq: Catalog.Ability.t list]
+      entry.abilities
+      (List.sort abilities ~compare:Catalog.Ability.compare);
+    Rules_deck.card_ref_to_enriched_oracle card, fast, lowered
+  in
+  let explore, fast_explore, ir_explore =
+    compile "Explore" "You may play an additional land this turn.\nDraw a card."
+      ~abilities:[ Extra_land_drop 1; Card_draw 1 ]
+      {|{"coverage":"full","spell_effect":{"kind":"sequence","effects":[
+          {"kind":"additional_land_drops_this_turn","amount":1},{"kind":"draw","amount":1}]}}|}
+  in
+  let growth, fast_growth, ir_growth =
+    compile "Rampant Growth"
+      "Search your library for a basic land card, put that card onto the battlefield \
+       tapped, then shuffle."
+      ~abilities:[ Ramp { lands_fetched = 1; tapped = true; basic_only = true; to_hand = 0 } ]
+      {|{"coverage":"full","spell_effect":{"kind":"search_library","card_types":["Land"],
+          "basic_only":true,"to_zone":"Battlefield","tapped":true,"count":1}}|}
+  in
+  let basic name =
+    mk_card ~type_line:("Basic Land — " ^ name) ~is_land:true name
+    |> Rules_deck.card_ref_to_enriched_oracle
+  in
+  List.iter [ fast_explore, fast_growth; ir_explore, ir_growth ] ~f:(fun (e, g) ->
+    let extra_defs = String.Map.of_alist_exn [ explore.name, e; growth.name, g ] in
+    let t =
+      Cr_engine.create ~game_id:(Ids.Game_id.of_int 91) ~seed:42 ~enable_talk:false
+        ~decks:(List.take Sample_decks.default_pod 2) ~extra_defs ()
+      |> Result.ok_or_failwith
+    in
+    Cr_engine.set_check_invariants t true;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    I.set_hold_priority t Seat_0 true;
+    I.add_mana t Seat_0 (Color G) 4;
+    let in_hand card = I.put_in_hand t ~owner:Seat_0 card in
+    let on_top name = I.put_on_top_of_library t ~owner:Seat_0 (basic name) in
+    let first = in_hand (basic "Plains") in
+    let draw_spell = in_hand explore in
+    let search_spell = in_hand growth in
+    let island = on_top "Island" in
+    let forest = on_top "Forest" in
+    let second = on_top "Mountain" in
+    let play (obj : Cr_types.Cr_object.t) =
+      let index =
+        match Cr_engine.advance t with
+        | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+          List.find_mapi_exn choices ~f:(fun i -> function
+            | Play_land { card_id; _ } | Cast_spell { card_id; _ } ->
+              Option.some_if (Ids.Card_instance_id.equal card_id obj.id) i
+            | Pass -> None)
+        | _ -> failwith ("Expected priority to play " ^ obj.oracle.name)
+      in
+      Cr_engine.apply_action t Seat_0 (Choose_legal_index { index; mana_constraint = None })
+      |> Result.ok_or_failwith;
+      I.resolve_all_stack t
+    in
+    play first;
+    play draw_spell;
+    assert (Cr_types.Zone.equal second.zone Hand);
+    play second;
+    assert (Cr_types.Zone.equal second.zone Battlefield);
+    play search_spell;
+    (match Cr_engine.advance t with
+     | Needs_decision { seat = Seat_0; prompt = Choose_options { options; _ }; _ } ->
+       [%test_eq: string list] (List.take options 2) [ "Forest"; "Island" ];
+       [%test_eq: string] (List.last_exn options) "Fail to find"
+     | _ -> failwith "Expected the controller to choose a basic land");
+    Cr_engine.apply_action t Seat_0 (Choose_option_indices [ 1 ]) |> Result.ok_or_failwith;
+    assert (Cr_types.Zone.equal forest.zone Library);
+    assert (Cr_types.Zone.equal island.zone Battlefield && island.tapped))
+;;
+
+let%test_unit "Temporary land play compilation is bounded and requires complete spell text" =
+  let spell oracle_text =
+    mk_card ~type_line:"Sorcery" ~is_permanent:false ~oracle_text "Custom land spell"
+  in
+  let grant = "You may play an additional land this turn" in
+  let card = spell grant in
+  let def, _ = Card_compiler.try_fast_path_rules card |> Option.value_exn in
+  [%test_eq: Dsl.Effect.t] def.spell_effect (Additional_land_drops_this_turn 1);
+  [%test_eq: string] (Card_compiler.summarize_card_def def) "Effect: +1 land play this turn";
+  List.iter
+    [ grant ^ ". Discard a card."
+    ; "You may play an additional land on each of your turns."
+    ; "Search your library for a basic land card, put it onto the battlefield tapped, \
+       then shuffle. You lose 1 life."
+    ]
+    ~f:(fun text -> assert (Option.is_none (Card_compiler.try_fast_path_rules (spell text))));
+  List.iter [ -1; 21 ] ~f:(fun amount ->
+    let json =
+      sprintf {|{"spell_effect":{"kind":"additional_land_drops_this_turn","amount":%d}}|} amount
+      |> Yojson.Safe.from_string
+    in
+    assert (Result.is_error (Card_compiler.lower_cr_dsl_json ~card json)))
+;;
+
 let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and \
                  malicious JSON rejection"
   =
@@ -125,7 +242,7 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
            (List.length warnings)
            (Card_compiler.summarize_card_def def))
   in
-  (* 1. Cultivate (split ramp -> Honesty Rule auto-downgrades Full -> Partial) *)
+  (* 1. Cultivate (both searches now ask the controller to choose) *)
   let cultivate =
     mk_card
       ~type_line:"Sorcery"
@@ -296,6 +413,35 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
          "%s (etb=%s)"
          m.name
          (Sexp.to_string (Dsl.Land_etb_condition.sexp_of_t m.etb))));
+  (* An optional payment is an interactive entry choice. Preserve genuine
+     omissions on the other face even when the payment itself is modeled. *)
+  let front, back = List.hd_exn mdfc_card.faces, List.last_exn mdfc_card.faces in
+  List.iter [ 2; 3 ] ~f:(fun cost ->
+    let oracle_text =
+      sprintf "As this land enters, you may pay %d life. If you don't, it enters tapped.\n{T}: Add {G}." cost
+    in
+    let lower ?(text = oracle_text) json =
+      let card = { mdfc_card with faces = [ front; { back with oracle_text = text } ] } in
+      Card_compiler.lower_cr_dsl_json ~card (Yojson.Safe.from_string json)
+      |> Result.ok_or_failwith
+    in
+    let full = {|{"coverage":"full","spell_effect":{"kind":"draw","amount":1}}|} in
+    let def, warnings = lower full in
+    assert (Dsl.Coverage_tier.is_full def.coverage && List.is_empty warnings);
+    let expected = if cost = 2 then Dsl.Land_etb_condition.Shock_pay_2_life else Bolt_pay_3_life in
+    assert (Dsl.Land_etb_condition.equal (Option.value_exn def.mdfc_land).etb expected);
+    let legacy =
+      sprintf
+        "As %s enters the battlefield, you may pay %d life. If you don't, it enters the battlefield tapped.\n{T}: Add {G}."
+        back.name cost
+    in
+    let old_def, _ = lower ~text:legacy full in
+    assert (Dsl.Coverage_tier.is_full old_def.coverage);
+    let text = String.substr_replace_all oracle_text ~pattern:"tapped." ~with_:"tapped. Scry 1." in
+    let omitted, _ = lower ~text full in
+    assert (not (Dsl.Coverage_tier.is_full omitted.coverage));
+    let partial, _ = lower {|{"coverage":"partial","omissions":"front effect omitted"}|} in
+    assert (Dsl.Coverage_tier.equal partial.coverage (Partial "front effect omitted")));
   (* 8. Malicious / broken LLM JSON rejections *)
   test_lowering
     ~card:beast_within
@@ -310,7 +456,7 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
     ~raw_json:{|{"coverage":"full","spell_effect":{"kind":"destroy_the_universe"}}|};
   [%expect
     {|
-    Cultivate: OK coverage=Partial (auto-picked choice(s): Search_library) cat_abilities=1 warnings=1 summary=Effect: Search 1 basic -> battlefield tapped; Search 1 basic -> hand
+    Cultivate: OK coverage=Full cat_abilities=1 warnings=0 summary=Effect: Search 1 basic -> battlefield tapped; Search 1 basic -> hand
     Llanowar Elves: OK coverage=Full cat_abilities=1 warnings=0 summary=Mana: {G}
     Aesi, Tyrant of Gyre Strait: OK coverage=Full cat_abilities=2 warnings=0 summary=Static: +1 land drop · Trigger: Landfall -> Draw 1
     Beast Within: OK coverage=Full cat_abilities=1 warnings=0 summary=Effect: Destroy target (+Beast token)

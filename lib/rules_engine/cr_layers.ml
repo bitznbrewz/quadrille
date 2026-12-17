@@ -34,6 +34,9 @@ module Filter = struct
     | All_nonbasic_lands
     | All_lands
     | All_permanents_controlled_by of Seat.t
+    | Resolved_group of Timestamp.t Ids.Card_instance_id.Map.t
+        (** CR 611.2c. Fixed at resolution. Timestamps distinguish a
+            returning card from the object that left (CR 400.7). *)
   [@@deriving sexp, compare, equal]
 end
 
@@ -150,7 +153,7 @@ let base_characteristics (obj : Cr_object.t) : Evaluated_characteristics.t =
     if obj.suspected then Cr_keyword.Menace :: keywords else keywords
   in
   { name = oracle.name
-  ; controller = obj.controller
+  ; controller = Cr_object.base_controller obj
   ; owner = obj.owner
   ; types = (if (Cr_card_dsl.lookup oracle).is_planeswalker then [] else oracle.types)
   ; subtypes = obj.subtypes
@@ -169,19 +172,24 @@ let base_characteristics (obj : Cr_object.t) : Evaluated_characteristics.t =
   }
 ;;
 
+let in_group members (obj : Cr_object.t) =
+  Option.exists (Map.find members obj.id) ~f:(Timestamp.equal obj.timestamp)
+;;
+
 let matches_filter
   ~(eff : Continuous_effect.t)
-  ~(obj_map : Cr_object.t Ids.Card_instance_id.Map.t)
+  ~(find_source : Ids.Card_instance_id.t -> Cr_object.t option)
   ~(target_obj : Cr_object.t)
   ~(target_eval : Evaluated_characteristics.t)
   =
   match eff.filter with
   | Specific id -> Ids.Card_instance_id.equal target_obj.id id
+  | Resolved_group members -> in_group members target_obj
   | Attached_to_source ->
     (match eff.source_id with
      | None -> false
      | Some src_id ->
-       (match Map.find obj_map src_id with
+       (match find_source src_id with
         | None -> false
         | Some src_obj ->
           Option.equal Ids.Card_instance_id.equal src_obj.attached_to (Some target_obj.id)))
@@ -326,7 +334,7 @@ let depends_on
        | Some src_id when a.from_static_ability ->
          (match Map.find obj_map src_id, Map.find eval_map src_id with
           | Some src_obj, Some src_eval ->
-            matches_filter ~eff:b ~obj_map ~target_obj:src_obj ~target_eval:src_eval
+            matches_filter ~eff:b ~find_source:(Map.find obj_map) ~target_obj:src_obj ~target_eval:src_eval
           | _ -> false)
        | _ -> false)
     | Set_types_and_subtypes _ | Add_type _ ->
@@ -346,14 +354,50 @@ let depends_on
     | _ -> false)
 ;;
 
+let compare_by_timestamp (a : Continuous_effect.t) (b : Continuous_effect.t) =
+  match Timestamp.compare a.timestamp b.timestamp with
+  | 0 -> Effect_id.compare a.id b.id
+  | c -> c
+;;
+
+(* Capture static membership while the object still exists. A later
+   grant may mask an earlier one, so keep the entire layer-2 history. *)
+let static_control_grants obj ~(active_effects : Continuous_effect.t list) ~find_source =
+  List.sort active_effects ~compare:compare_by_timestamp
+  |> List.fold ~init:(base_characteristics obj, Int.Set.empty)
+       ~f:(fun (target_eval, grants) eff ->
+         match eff.modification with
+         | Set_controller controller
+           when matches_filter ~eff ~find_source ~target_obj:obj ~target_eval ->
+           let grants = if eff.from_static_ability then Set.add grants eff.id else grants in
+           { target_eval with controller }, grants
+         | _ -> target_eval, grants)
+  |> snd
+;;
+
+(* CR 702.26f, 800.4a. Only an existing grant can survive phasing.
+   Once membership is fixed the last surviving layer-2 effect wins. *)
+let phased_controller
+  ?(static_grants = Int.Set.empty)
+  (obj : Cr_object.t)
+  ~(active_effects : Continuous_effect.t list)
+  =
+  List.filter_map active_effects ~f:(fun eff ->
+    match eff.modification, eff.filter with
+    | Set_controller seat, _ when eff.from_static_ability ->
+      Option.some_if (Set.mem static_grants eff.id) (eff, seat)
+    | Set_controller seat, Specific id when Ids.Card_instance_id.equal obj.id id ->
+      Some (eff, seat)
+    | Set_controller seat, Resolved_group members when in_group members obj ->
+      Some (eff, seat)
+    | _ -> None)
+  |> List.max_elt ~compare:(fun (a, _) (b, _) -> compare_by_timestamp a b)
+  |> Option.value_map ~default:(Cr_object.base_controller obj) ~f:snd
+;;
+
 (** Sort effects in a single layer by CR 613.8 dependency, breaking ties by timestamp. *)
 let order_effects_in_layer ~obj_map ~eval_map (effects : Continuous_effect.t list) =
-  let sorted_by_ts =
-    List.sort effects ~compare:(fun a b ->
-      match Int.compare a.timestamp b.timestamp with
-      | 0 -> Int.compare a.id b.id
-      | c -> c)
-  in
+  let sorted_by_ts = List.sort effects ~compare:compare_by_timestamp in
   let rec pick_order remaining acc =
     match remaining with
     | [] -> List.rev acc
@@ -444,7 +488,7 @@ let evaluate_battlefield
         else
           Map.mapi acc ~f:(fun ~key:id ~data:cur_eval ->
             let target_obj = Map.find_exn obj_map id in
-            if matches_filter ~eff ~obj_map ~target_obj ~target_eval:cur_eval
+            if matches_filter ~eff ~find_source:(Map.find obj_map) ~target_obj ~target_eval:cur_eval
             then apply_modification cur_eval eff.modification
             else cur_eval))
     in

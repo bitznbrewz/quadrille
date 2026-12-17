@@ -3,6 +3,8 @@
  (inline_tests
   (deps
    (file oracle_costs.txt)
+   (file ../../catalogs/edh_staples.sexp)
+   (glob_files ../../decks/*.txt)
    (file ../../data/playgroup_pod.json)))
  (libraries
   async

@@ -1,6 +1,6 @@
 # First cases for the Commander rules audit
 
-All ten cases below are **open**. Each was reproduced locally on December 17 before any rules work. They give [the audit](README.md) a starting point. The observations came from running the engine. The expected outcomes use the [November 6, 2026 Comprehensive Rules](https://media.wizards.com/2026/downloads/MagicCompRules%2020261106.txt) (CR) and the [December 16 Oracle snapshot](../catalog-audit/full-audit.md). Record any different source edition.
+All ten cases below are **open**. Each was reproduced locally on December 17 and again after integrating `main` at `d4838e4`. They give [the audit](README.md) a starting point. The observations came from running the engine. The expected outcomes use the [November 6, 2026 Comprehensive Rules](https://media.wizards.com/2026/downloads/MagicCompRules%2020261106.txt) (CR) and the [December 16 Oracle snapshot](../catalog-audit/full-audit.md). Record any different source edition.
 
 | ID | Problem | First owner | Status |
 | --- | --- | --- | --- |
@@ -40,21 +40,21 @@ Assert a draw trigger on entry, a one-card draw on resolution and a sacrifice tr
 - Cast [Scrap Mastery](https://scryfall.com/card/cm2/116/scrap-mastery) with Sol Ring in play, Fellwar Stone in your graveyard and Soul Warden opposite. The Ring stayed, the Stone stayed buried and the Warden died. Correct resolution sacrifices the Ring, returns the previously buried Stone and leaves the Warden alive.
 - Cast [Phyrexian Obliterator](https://scryfall.com/card/one/105/phyrexian-obliterator) opposite Baleful Strix. An entry trigger to destroy a creature appeared without damage. The real trigger requires damage and makes the source's controller choose permanents to sacrifice. [Vampire Hexmage](https://scryfall.com/card/2xm/112/vampire-hexmage) received that same invented entry effect on lookup.
 
-Run `Cr_card_dsl.lookup` on every converted catalog entry, with no extra definitions. The [reviewed December 17 checkpoint](../catalog-audit/full-audit.md) produced 32,333 fallback definitions, 321 labeled Full and zero Partial. Of the 321, only 320 passed `has_builtin` (see R4). Comparing `Card_def.equal` against the 32,654-row fast expansion **before reconciliation**, 3,436 fallback definitions changed. These counts measure exposure. They do not establish which definitions are correct. The base Git commit lacks the expansion and cannot reproduce the comparison alone. The comparison input is `before.sexp` in the local reproduction bundle, SHA-256 `dd2736d0a4812a5e70c4558407e8de86555467e324f3a2076a68a0884eec2c06`.
+Run `Cr_card_dsl.lookup` on every converted catalog entry, with no extra definitions. The [integrated catalog](../catalog-audit/full-audit.md#integration-with-main) produced 32,148 fallback definitions, 506 labeled Full and zero Partial. Of the 506, only 505 passed `has_builtin` (see R4). Comparing `Card_def.equal` against the 32,654-row fast expansion **before reconciliation**, 3,426 fallback definitions changed. These counts measure exposure. They do not establish which definitions are correct. The base Git commit lacks the expansion and cannot reproduce the comparison alone. The comparison input is `before.sexp` in the local reproduction bundle, SHA-256 `dd2736d0a4812a5e70c4558407e8de86555467e324f3a2076a68a0884eec2c06`.
 
-In the bundle's `card-routes.csv`, filter `changed_fallback = 1` to get 1,361 original cards and 2,075 expansion cards. Of these, 1,773 lack keyword annotations. Group by `effect_family` and claim disjoint Oracle IDs. Start with effects that can remove another player's objects. Compare unchanged examples in the same family to catch longstanding errors.
+In the bundle's `card-routes.csv`, filter `changed_fallback = 1` to get 1,351 original cards and 2,075 expansion cards. Of these, 1,765 lack keyword annotations. Group by `effect_family` and claim disjoint Oracle IDs. Start with effects that can remove another player's objects. Compare unchanged examples in the same family to catch longstanding errors.
 
 | Inferred effect | All fallbacks | Changed | First question |
 | --- | ---: | ---: | --- |
-| Destroy nonland permanent | 3,097 | 912 | Is the real target restricted or the action a sacrifice, bounce or exile? |
-| Destroy creature on entry | 1,820 | 706 | What causes the effect, who chooses and when? |
-| Destroy all creatures | 926 | 299 | Which objects and players are affected? |
-| Draw on entry | 3,057 | 830 | Is this an activation, delayed trigger or selection instead? |
-| Draw cards | 974 | 239 | Who draws and how many cards change zones? |
-| Counter spell | 512 | 31 | Does the effect require a particular spell, payment or ability? |
-| Basic or dual land | 1,077 | 84 | Can this land actually make those colors now? |
-| Mana rock | 457 | 69 | Can this permanent produce spendable mana repeatedly? |
-| Vanilla creature | 20,413 | 266 | Which instructions or noncreature types were lost? |
+| Destroy nonland permanent | 3,089 | 911 | Is the real target restricted or the action a sacrifice, bounce or exile? |
+| Destroy creature on entry | 1,808 | 700 | What causes the effect, who chooses and when? |
+| Destroy all creatures | 921 | 298 | Which objects and players are affected? |
+| Draw on entry | 3,032 | 830 | Is this an activation, delayed trigger or selection instead? |
+| Draw cards | 970 | 238 | Who draws and how many cards change zones? |
+| Counter spell | 509 | 31 | Does the effect require a particular spell, payment or ability? |
+| Basic or dual land | 1,050 | 84 | Can this land actually make those colors now? |
+| Mana rock | 455 | 68 | Can this permanent produce spendable mana repeatedly? |
+| Vanilla creature | 20,314 | 266 | Which instructions or noncreature types were lost? |
 
 Before changing a default, identify which callers promise rules enforcement, which explicitly allow approximations, and what users learn about unsupported cards. Show a safe result for each example in each supported mode. Include a known built-in, a valid overlay, an invalid overlay and a vanilla card as controls. Do not rewrite goldfish roles to patch engine behavior.
 

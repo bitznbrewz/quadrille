@@ -46,6 +46,9 @@ module Ability : sig
     | Landfall_draw of int
     | Enters_tapped
     | Haste
+    | Enters_tapped_after of int
+    | Enters_tapped_unless_reveal of string list
+    | Return_land_on_entry
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 

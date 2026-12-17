@@ -16,3 +16,5 @@ val front_face_name : string -> string @@ portable
 
 (** Case-insensitive match checking either full card name or front-face name. *)
 val names_match : string -> string -> bool @@ portable
+
+val returns_land_on_entry : t -> bool @@ portable

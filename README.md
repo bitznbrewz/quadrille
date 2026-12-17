@@ -37,6 +37,15 @@ opam exec --switch=oxcaml -- dune exec quadrille -- --help
 # Run 20 fast heuristic 4-player games with seat rotation
 opam exec --switch=oxcaml -- dune exec quadrille -- pod sim -n 20 -concurrency 4
 
+# Replay every game with invariants and compare the recorded events and outcomes
+opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
+  -pod-file data/playgroup_pod.json -seed 79000 -n 4 -max-turns 24 -no-talk -verify-replays
+
+# Check the four guild decks against live Scryfall, then run the exported pod offline
+python3 tools/verify_guild_decks.py --write-pod /tmp/quadrille-guilds.json
+opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
+  -pod-file /tmp/quadrille-guilds.json -n 4 -max-turns 50 -verify-replays
+
 # Run a live 4-player Commander game with local LLM pilots (e.g., Sparky Flare)
 # Defaults: strict json_schema mode, -thinking-t1 48, -thinking-t2 128 (pass -use-json-object to opt out)
 opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
@@ -59,11 +68,21 @@ opam exec --switch=oxcaml -- dune exec quadrille -- pod serve -rpc-port 9000 -js
 opam exec --switch=oxcaml -- dune exec quadrille -- pod agent -host 127.0.0.1 -port 9000 -seat 0 -persona politician
 ```
 
+Use `pod sim -verify-replays` or `refine run <id> --stage 2 --verify-replays` for a rules audit. The flag checks every recorded game offline and rejects the batch if any game fails, an invariant breaks, or replay diverges. It works for Stage 3 as well. Replaying decisions makes no additional model calls.
+
+A game can replay exactly and still end in a loop. Both commands report the game number and seed whenever the loop detector stops play. To reproduce a game with seat rotation, keep the original base seed and run through that game number. The reports also identify games with no survivors separately from ordinary turn-limit draws.
+
+Card coverage measures which definitions are implemented. It cannot establish that every interaction plays correctly. See the [playgroup rules audit](docs/PLAYGROUP_RULES_AUDIT.md) for a reproducible session, regression cases and the deck test results.
+
 ### Monte Carlo Goldfish Simulator (`quadrille goldfish`)
 
 ```bash
 # Inspect and validate a 100-card Commander decklist
 opam exec --switch=oxcaml -- dune exec quadrille -- goldfish inspect decks/aesi_simic_ramp.txt
+
+# Pass the full catalog to resolve all cards in a plain-text guild deck
+opam exec --switch=oxcaml -- dune exec quadrille -- goldfish inspect \
+  decks/meren_golgari_attrition.txt --catalog catalogs/edh_staples.sexp
 
 # Simulate 2,000 seeded games across 4 OCaml 5 domains
 opam exec --switch=oxcaml -- dune exec quadrille -- goldfish simulate decks/aesi_simic_ramp.txt \
@@ -141,7 +160,9 @@ opam exec --switch=oxcaml -- dune exec quadrille -- table serve -port 8080 -spar
 
 Open `http://localhost:8080/` in your browser, pick a room code, and share the link. Room state and the Scryfall card cache are stored outside the repository under `~/.local/share/quadrille-table` by default (override with `-data-dir`).
 
-**Fourtop AI Bot Seats:** Click **+ Add Bot** on any open seat in the lobby or at the table to seat an in-process OCaml bot over an in-memory `Async.Pipe` (sharing the exact same `View.for_viewer` hidden-information firewall as human players). Choose any preset deck (`data/playgroup_pod.json`, `decks/*.txt`, or built-in samples) or paste any Moxfield/plain-text decklist, pick a persona (`Politician`, `Archenemy`, `Timmy`, or `Control`), and select **Sparky LLM** (`inkling-2-mini` + `Social_ledger` table talk with automatic fast **Heuristic** fallback if Sparky is asleep) or **Fast Heuristic**. Pause/Resume or Undo anytime to fix triggers or take over a seat.
+**Fourtop AI Bot Seats** — In the Rules-Enforced lobby, choose your deck, select **Heuristic** or **Sparky LLM**, then click **Fill Bots & Start**. Each open seat gets a random deck and personality, and the game starts immediately. Bots draw from a single shuffled pool of decks from `data/playgroup_pod.json` and `decks/*.txt`, avoiding duplicate commanders whenever possible. To pick a particular deck and personality, use **Customize bot…** on an open seat. With two or more players seated, **Start Rules Game** starts with just those players.
+
+In Manual Sandbox, use **+ Add Bot** to choose a preset or paste a Moxfield/plain-text decklist and pick a persona (`Politician`, `Archenemy`, `Timmy`, or `Control`). Bots run in-process over an in-memory `Async.Pipe` and use the same `View.for_viewer` hidden-information firewall as human players. **Sparky LLM** adds `Social_ledger` table talk and falls back to **Heuristic** if Sparky is asleep. Pause/Resume or Undo anytime to fix triggers or take over a seat.
 
 **Exposing to remote players via a tunnel:** Run the server locally on port `8080` and publish it through a tunnel (neither tool is installed or configured automatically):
 
@@ -169,9 +190,9 @@ Share the resulting `https://.../?room=<your-room>` link with your playgroup.
 | `test/pod/` | `ppx_expect` suite for protocol, hidden-info invariants, RPC round-trip, and LLM request shaping |
 | `test/goldfish/` | `ppx_expect` suite for mana solver, deck validation, London mulligans, strategies, and domain parity |
 | `catalogs/` | Precompiled Commander S-expression catalog (`edh_staples.sexp`) |
-| `decks/` | Sample legal 100-card Commander decklists (`aesi_simic_ramp.txt`, `prosper_rakdos_treasure.txt`) |
+| `decks/` | Six 100-card Commander lists led by Aesi, Prosper, Grand Arbiter Augustin IV, Aurelia, Meren, and Ruric Thar |
 | `data/` | Exported 4-deck Bracket 3 playgroup pod (`playgroup_pod.json`); place local Scryfall `oracle-cards.jsonl.gz` here (gitignored) |
-| `tools/` | Offline Scryfall/catalog scripts (`export_playgroup_pod.py`, `compile_catalog.py`, `audit_catalog.py`) |
+| `tools/` | Catalog and pod utilities, including the optional live Scryfall audit in `verify_guild_decks.py` |
 | `docs/` | Architecture & concept doc (`CONCEPT-multi-agent-mtg.md`) and Spark hardware guides |
 
 ---

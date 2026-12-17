@@ -1,6 +1,10 @@
+Absorb|{W}{U}{U}|-|-
+Accorder Paladin|{1}{W}|-|-
 Adarkar Wastes|-|-|(Pain (W U))
 Aether Spellbomb|{1}|{U},{1}|-
 Aetherflux Reservoir|{4}|{0}|-
+Aetherize|{3}{U}|-|-
+Aggressive Mammoth|{3}{G}{G}{G}|-|-
 An Offer You Can't Refuse|{U}|-|-
 Ancient Stone Idol|{10}|-|-
 Ancient Tomb|-|-|(Colorless (amount 2) (self_damage 2))
@@ -10,87 +14,145 @@ Arcane Denial|{1}{U}|-|-
 Arcane Signet|{2}|-|Command_tower
 Archaeomancer's Map|{2}{W}|-|-
 Archmage Emeritus|{2}{U}{U}|-|-
+Arid Mesa|-|{0}|-
+Assemble the Legion|{3}{R}{W}|-|-
 Astarion, the Decadent|{4}{W}{B}|-|-
+Attrition|{1}{B}{B}|{B}|-
+Aurelia, the Law Above|{3}{R}{W}|-|-
+Aurelia, the Warleader|{2}{R}{R}{W}{W}|-|-
 Authority of the Consuls|{W}|-|-
+Azorius Signet|{2}|-|(Signet W U)
+Azorius Skyguard|{4}{W}{U}|-|-
 Baleful Strix|{U}{B}|-|-
 Basilisk Collar|{1}|{2}|-
+Bastion of Remembrance|{2}{B}|-|-
 Battlefield Forge|-|-|(Pain (R W))
 Batwing Brume|{1}{W/B}|-|-
 Bazaar Trader|{1}{R}|{0}|-
+Beast Whisperer|{2}{G}{G}|-|-
+Beast Within|{2}{G}|-|-
+Birds of Paradise|{G}|-|Any_color
 Birgi, God of Storytelling|{2}{R}|-|-
 Bitter Triumph|{1}{B}|-|-
 Black Market Connections|{2}{B}|-|-
+Blasphemous Act|{8}{R}|-|-
+Blazing Volley|{R}|-|-
 Bleachbone Verge|-|-|(Verge (always B) (conditional W) (requires (Plains Swamp)))
 Blind Obedience|{1}{W}|-|-
+Blood Artist|{1}{B}|-|-
 Blood Moon|{2}{R}|-|-
 Bloodchief Ascension|{B}|-|-
+Bloodthrone Vampire|{1}{B}|{0}|-
 Boggart Trawler|{2}{B}|-|-
 Bojuka Bog|-|-|(Simple_colors (B))
 Bolas's Citadel|{3}{B}{B}{B}|{0}|-
 Boomerang|{U}{U}|-|-
+Boros Signet|{2}|-|(Signet R W)
+Boros Swiftblade|{R}{W}|-|-
 Brainstorm|{U}|-|-
 Brightclimb Pathway|-|-|(Simple_colors (W))
 Bucknard's Everfull Purse|{2}|{1}|-
 Buried Ruin|-|{2}|(Colorless (amount 1) (self_damage 0))
+Burning-Tree Emissary|{R/G}{R/G}|-|-
+Butcher of Malakir|{5}{B}{B}|-|-
+Captain of the Watch|{4}{W}{W}|-|-
+Captain's Call|{3}{W}|-|-
+Carnage Tyrant|{4}{G}{G}|-|-
+Carrion Feeder|{B}|{0}|-
 Cascade Bluffs|-|-|(Filter U R)
 Castle Locthwain|-|{1}{B}{B}|(Simple_colors (B))
+Cathars' Crusade|{3}{W}{W}|-|-
+Caustic Caterpillar|{G}|{1}{G}|-
 Caves of Koilos|-|-|(Pain (W B))
 Chandra's Incinerator|{5}{R}|-|-
 Chaos Warp|{2}{R}|-|-
 Children of Korlis|{W}|{0}|-
 Clever Concealment|{2}{W}{W}|-|-
 Clifftop Retreat|-|-|(Simple_colors (R W))
+Cloudblazer|{3}{W}{U}|-|-
 Collector's Vault|{2}|{2}|-
+Colossal Dreadmaw|{4}{G}{G}|-|-
 Command Tower|-|-|Command_tower
+Commercial District|-|-|(Simple_colors (R G))
 Concealed Courtyard|-|-|(Simple_colors (W B))
 Consecrated Sphinx|{4}{U}{U}|-|-
 Consider|{U}|-|-
 Coruscation Mage|{1}{R}|-|-
 Counterspell|{U}{U}|-|-
 Coveted Falcon|{1}{U}{U}|-|-
+Craterhoof Behemoth|{5}{G}{G}{G}|-|-
 Cryogen Relic|{1}{U}|{1}{U}|-
 Curiosity|{U}|-|-
 Cyclonic Rift|{1}{U}|-|-
 Damn|{B}{B}|-|-
+Darkslick Shores|-|-|(Simple_colors (U B))
 Darksteel Citadel|-|-|(Colorless (amount 1) (self_damage 0))
 Darksteel Mutation|{1}{W}|-|-
 Darkwater Catacombs|-|-|(Signet U B)
 Dawn's Truce|{1}{W}|-|-
+Dawntreader Elk|{1}{G}|{G}|-
 Death's Shadow|{B}|-|-
+Deathbloom Thallid|{2}{B}|-|-
+Deathcap Glade|-|-|(Simple_colors (B G))
+Deathsprout|{1}{B}{B}{G}|-|-
 Debt to the Deathless|{X}{W}{W}{B}{B}|-|-
 Decanter of Endless Water|{3}|-|Any_color
 Descent into Avernus|{2}{R}|-|-
 Deserted Beach|-|-|(Simple_colors (W U))
+Desolate Lighthouse|-|{1}{U}{R}|(Colorless (amount 1) (self_damage 0))
 Desolate Mire|-|-|(Signet W B)
 Despark|{W}{B}|-|-
 Desynchronization|{2}{U}{U}|-|-
+Dictate of Erebos|{3}{B}{B}|-|-
 Dictate of Kruphix|{1}{U}{U}|-|-
 Dig Through Time|{6}{U}{U}|-|-
 Dimir Signet|{2}|-|(Signet U B)
+Doomed Dissenter|{1}{B}|-|-
+Dovin's Veto|{W}{U}|-|-
+Dragon Fodder|{1}{R}|-|-
 Dress Down|{1}{U}|-|-
+Drogskol Reaver|{5}{W}{U}|-|-
 Drown in the Loch|{U}{B}|-|-
 Drowned Catacomb|-|-|(Simple_colors (U B))
 Electrickery|{R}|-|-
 Electrostatic Field|{1}{R}|-|-
+Elegant Parlor|-|-|(Simple_colors (R W))
+Elemental Bond|{2}{G}|-|-
 Elenda, Saint of Dusk|{2}{W}{B}|-|-
+Elvish Mystic|{G}|-|(Simple_colors (G))
+Elvish Visionary|{1}{G}|-|-
 Emry, Lurker of the Loch|{2}{U}|{0}|-
 End the Festivities|{R}|-|-
+End-Raze Forerunners|{5}{G}{G}{G}|-|-
 Erebor Flamesmith|{1}{R}|-|-
+Eternal Witness|{1}{G}{G}|-|-
 Executioner's Capsule|{B}|{1}{B}|-
 Exemplar of Light|{2}{W}{W}|-|-
 Exotic Orchard|-|-|Exotic_orchard
+Explore|{1}{G}|-|-
 Expressive Iteration|{U}{R}|-|-
 Exquisite Blood|{4}{B}|-|-
+Exsanguinate|{X}{B}{B}|-|-
 Faerie Mastermind|{1}{U}|{3}{U}|-
 Faithless Looting|{R}|-|-
 Farewell|{4}{W}{W}|-|-
+Farhaven Elf|{2}{G}|-|-
 Fell the Profane|{2}{B}{B}|-|-
 Fellwar Stone|{2}|-|Exotic_orchard
+Feral Prowler|{1}{G}|-|-
+Ferrous Lake|-|-|(Signet U R)
+Fervor|{2}{R}|-|-
 Fetid Heath|-|-|(Filter W B)
+Fevered Visions|{1}{U}{R}|-|-
 Fierce Guardianship|{2}{U}|-|-
 Fiery Islet|-|{1}|(Horizon (U R))
+Fire-Lit Thicket|-|-|(Filter R G)
 Firebrand Archer|{1}{R}|-|-
+Fires of Yavimaya|{1}{R}{G}|{0}|-
 Flame Jab|{R}|-|-
+Flametongue Kavu|{3}{R}|-|-
+Fleshbag Marauder|{2}{B}|-|-
+Flooded Strand|-|{0}|-
 Folio of Fancies|{1}{U}|{X}{X},{2}{U}|-
 Font of Agonies|{B}|{1}{B}|-
 Font of Mythos|{4}|-|-
@@ -98,68 +160,112 @@ Forbidden Orchard|-|-|Forbidden_orchard
 Forest|-|-|(Simple_colors (G))
 Forked Bolt|{R}|-|-
 Frantic Search|{2}{U}|-|-
+Frostboil Snarl|-|-|(Simple_colors (U R))
 Fumigate|{3}{W}{W}|-|-
+Fyndhorn Elves|{G}|-|(Simple_colors (G))
+Garruk's Companion|{G}{G}|-|-
+Garruk's Packleader|{4}{G}|-|-
+Garruk's Uprising|{2}{G}|-|-
 Geier Reach Sanitarium|-|{2}|(Colorless (amount 1) (self_damage 0))
+Gelectrode|{1}{U}{R}|{0}|-
 Generous Gift|{2}{W}|-|-
+Ghalta, Primal Hunger|{10}{G}{G}|-|-
+Ghalta, Stampede Tyrant|{5}{G}{G}{G}|-|-
 Ghost Town|-|{0}|(Colorless (amount 1) (self_damage 0))
 Ghostly Prison|{2}{W}|-|-
 Ghyrson Starn, Kelermorph|{1}{U}{R}|-|-
+Giant Solifuge|{2}{R/G}{R/G}|-|-
 Gifts Ungiven|{3}{U}|-|-
 Gitaxian Probe|{U/P}|-|-
 Glacial Fortress|-|-|(Simple_colors (W U))
+Glorious Anthem|{1}{W}{W}|-|-
 Go for the Throat|{1}{B}|-|-
 Goblin Electromancer|{U}{R}|-|-
+Goblin Instigator|{1}{R}|-|-
 Goblin Sharpshooter|{2}{R}|{0}|-
+Goblin Wardriver|{R}{R}|-|-
 Godless Shrine|-|-|(Simple_colors (W B))
 Golbez, Crystal Collector|{U}{B}|-|-
+Goldnight Commander|{3}{W}|-|-
+Golgari Germination|{1}{B}{G}|-|-
+Goreclaw, Terror of Qal Sisma|{3}{G}|-|-
 Gorgon's Head|{1}|{2}|-
 Grafted Wargear|{3}|{0}|-
+Grand Arbiter Augustin IV|{2}{W}{U}|-|-
 Grapeshot|{1}{R}|-|-
 Grasp of Fate|{1}{W}{W}|-|-
+Grave Pact|{1}{B}{B}{B}|-|-
+Grave Titan|{4}{B}{B}|-|-
+Gravedigger|{3}{B}|-|-
 Gray Merchant of Asphodel|{3}{B}{B}|-|-
 Greed|{3}{B}|{B}|-
 Haliya, Guided by Light|{2}{W}|-|-
 Hallowed Fountain|-|-|(Simple_colors (W U))
 Harmless Offering|{2}{R}|-|-
+Harmonize|{2}{G}{G}|-|-
 Heliod, the Radiant Dawn|{2}{W}{W}|{3}{U/P}|-
+Heroic Intervention|{1}{G}|-|-
+Heroic Reinforcements|{2}{R}{W}|-|-
+Honored Crop-Captain|{R}{W}|-|-
+Hordeling Outburst|{1}{R}{R}|-|-
+Hour of Reckoning|{4}{W}{W}{W}|-|-
 Howling Mine|{2}|-|-
 Humble Defector|{1}{R}|{0}|-
 Humility|{2}{W}{W}|-|-
 Ichor Wellspring|{2}|-|-
 Imotekh the Stormlord|{2}{B}{B}|-|-
+Impact Tremors|{1}{R}|-|-
 Imprisoned in the Moon|{2}{U}|-|-
+Indulging Patrician|{1}{W}{B}|-|-
 Infernal Grasp|{1}{B}|-|-
 Inspiring Statuary|{3}|-|-
 Instill Energy|{G}|{0}|-
 Island|-|-|(Simple_colors (U))
 Isolated Chapel|-|-|(Simple_colors (W B))
+Izzet Boilerworks|-|-|(Fixed_pair U R)
 Izzet Signet|{2}|-|(Signet U R)
 Jeska's Will|{2}{R}|-|-
 K'rrik, Son of Yawgmoth|{4}{B/P}{B/P}{B/P}|-|-
 Kambal, Consul of Allocation|{1}{W}{B}|-|-
 Kami of the Crescent Moon|{U}{U}|-|-
 Karlov of the Ghost Council|{W}{B}|{W}{B}|-
+Karplusan Forest|-|-|(Pain (R G))
 Kessig Flamebreather|{1}{R}|-|-
 Key to the City|{2}|{0}|-
+Khenra Charioteer|{1}{R}{G}|-|-
 Khârn the Betrayer|{3}{R}|-|-
+Kokusho, the Evening Star|{4}{B}{B}|-|-
+Krenko's Command|{1}{R}|-|-
 Kwain, Itinerant Meddler|{W}{U}|{0}|-
 Leather Armor|{1}|{0}|-
 Liberator, Urza's Battlethopter|{3}|-|-
 Liesa, Shroud of Dusk|{2}{W}{W}{B}|-|-
+Lightning Bolt|{R}|-|-
 Lightning Greaves|{2}|{0}|-
 Liquimetal Torque|{2}|{0}|(Colorless (amount 1) (self_damage 0))
+Llanowar Elves|{G}|-|(Simple_colors (G))
+Llanowar Tribe|{G}{G}{G}|-|(Colored_amount (colors (G)) (amount 3) (any_color false) (life_cost 0) (sacrifice_self false))
+Llanowar Visionary|{2}{G}|-|(Simple_colors (G))
+Llanowar Wastes|-|-|(Pain (B G))
 Loran of the Third Path|{2}{W}|{0}|-
 Lotho, Corrupt Shirriff|{W}{B}|-|-
 Lunar Convocation|{W}{B}|{1}{B}|-
 Magus of the Moon|{2}{R}|-|-
+Make a Stand|{2}{W}|-|-
+Mana Geyser|{3}{R}{R}|-|-
 Master of Etherium|{2}{U}|-|-
+Merciless Executioner|{2}{B}|-|-
+Meren of Clan Nel Toth|{2}{B}{G}|-|-
 Metallic Rebuke|{2}{U}|-|-
 Metalwork Colossus|{11}|{0}|-
+Meticulous Archive|-|-|(Simple_colors (W U))
 Mikokoro, Center of the Sea|-|{2}|(Colorless (amount 1) (self_damage 0))
 Mind Stone|{2}|{1}|(Colorless (amount 1) (self_damage 0))
 Minds Aglow|{U}|-|-
+Mire Triton|{1}{B}|-|-
 Mishra's Bauble|{0}|{0}|-
 Mistvault Bridge|-|-|(Simple_colors (U B))
+Moldervine Reclamation|{3}{B}{G}|-|-
 Moonsnare Prototype|{U}|{0},{4}{U}|-
 Mountain|-|-|(Simple_colors (R))
 Mystic Forge|{4}|{0}|-
@@ -167,52 +273,85 @@ Mystic Gate|-|-|(Filter W U)
 Mystic Sanctuary|-|-|(Simple_colors (U))
 Nahiri, the Lithomancer|{3}{W}{W}|{0},{0},{0}|-
 Nature's Chosen|{G}|{0},{0}|-
+Nature's Lore|{1}{G}|-|-
 Necron Deathmark|{3}{B}{B}|-|-
 Needle Drop|{R}|-|-
 Negate|{1}{U}|-|-
 Nelly Borca, Impulsive Accuser|{2}{R}{W}|-|-
 Night's Whisper|{1}{B}|-|-
 Niv-Mizzet, Ghost Counsel|{2}{W}{W}{B}{B}|{0}|-
+Nurturing Peatland|-|{1}|(Horizon (B G))
 Oath of Lieges|{1}{W}|-|-
 Ophidian Eye|{2}{U}|-|-
 Opt|{U}|-|-
 Orzhov Signet|{2}|-|(Signet W B)
 Otawara, Soaring City|-|{3}{U}|(Simple_colors (U))
+Overgrown Tomb|-|-|(Simple_colors (B G))
+Overrun|{2}{G}{G}{G}|-|-
+Overwhelming Stampede|{3}{G}{G}|-|-
 Path to Exile|{W}|-|-
+Pathbreaker Ibex|{4}{G}{G}|-|-
+Pelakka Wurm|{4}{G}{G}{G}|-|-
 Pendant of Prosperity|{3}|{2}|-
+Phyrexian Arena|{1}{B}{B}|-|-
 Phyrexian Reclamation|{B}|{1}{B}|-
 Pinnacle Monk|{3}{R}{R}|-|-
 Plains|-|-|(Simple_colors (W))
+Plated Crusher|{4}{G}{G}{G}|-|-
 Playful Shove|{1}{R}|-|-
+Poison-Tip Archer|{2}{B}{G}|-|-
 Polluted Bonds|{3}{B}{B}|-|-
 Ponder|{U}|-|-
 Pongify|{U}|-|-
 Preordain|{U}|-|-
+Primordial Sage|{4}{G}{G}|-|-
+Prodigal Pyromancer|{2}{R}|{0}|-
 Promise of Loyalty|{4}{W}|-|-
 Propaganda|{2}{U}|-|-
 Prosperity|{X}{U}|-|-
+Prowling Serpopard|{1}{G}{G}|-|-
 Psychic Frog|{U}{B}|{0},{0}|-
 Psychosis Crawler|{5}|-|-
 Puresteel Paladin|{W}{W}|-|-
+Putrefy|{1}{B}{G}|-|-
+Raging Regisaur|{2}{R}{G}|-|-
+Raise the Alarm|{1}{W}|-|-
+Rally the Peasants|{2}{W}|-|-
+Rampaging Baloths|{4}{G}{G}|-|-
+Rampant Growth|{1}{G}|-|-
 Raugrin Triome|-|{3}|(Simple_colors (U R W))
+Ravenous Chupacabra|{2}{B}{B}|-|-
 Razorkin Needlehead|{R}{R}|-|-
+Reanimate|{B}|-|-
 Reckless Impulse|{1}{R}|-|-
 Reckoner Bankbuster|{2}|{2},{0}|-
+Reclamation Sage|{2}{G}|-|-
 Reconnaissance|{W}|{0}|-
+Regrowth|{1}{G}|-|-
 Reins of Power|{2}{U}{U}|-|-
 Reliquary Tower|-|-|(Colorless (amount 1) (self_damage 0))
 Repercussion|{1}{R}{R}|-|-
 Resculpt|{1}{U}|-|-
+Resolute Reinforcements|{1}{W}|-|-
 Rest in Peace|{1}{W}|-|-
 Retrofitter Foundry|{1}|{3},{2},{1},{0}|-
 Revival|{W/B}{W/B}|-|-
+Rhystic Study|{2}{U}|-|-
+Rip Apart|{R}{W}|-|-
 River of Tears|-|-|River_of_tears
 Riverglide Pathway|-|-|(Simple_colors (U))
 Riverpyre Verge|-|-|(Verge (always R) (conditional U) (requires (Island Mountain)))
+Rockfall Vale|-|-|(Simple_colors (R G))
+Roiling Vortex|{1}{R}|{R}|-
 Role Reversal|{U}{U}{R}|-|-
+Rootbound Crag|-|-|(Simple_colors (R G))
 Rugged Prairie|-|-|(Filter R W)
+Rumbling Slum|{1}{R}{G}{G}|-|-
+Runaway Steam-Kin|{1}{R}|{0}|-
+Ruric Thar, the Unbowed|{4}{R}{G}|-|-
 Sacred Foundry|-|-|(Simple_colors (R W))
 Sai, Master Thopterist|{2}{U}|{1}{U}|-
+Sakura-Tribe Elder|{1}{G}|{0}|-
 Sanguine Bond|{3}{B}{B}|-|-
 Scalding Tarn|-|{0}|-
 Scene of the Crime|-|{0},{2}|(Colorless (amount 1) (self_damage 0))
@@ -220,46 +359,65 @@ Scrawling Crawler|{3}|-|-
 Sea Gate Restoration|{4}{U}{U}{U}|-|-
 Sea of Clouds|-|-|(Simple_colors (W U))
 Seat of the Synod|-|-|(Simple_colors (U))
+Secure the Wastes|{X}{W}|-|-
 Sensei's Divining Top|{1}|{1},{0}|-
 Shadowy Backstreet|-|-|(Simple_colors (W B))
 Shattered Sanctum|-|-|(Simple_colors (W B))
 Sheoldred's Edict|{1}{B}|-|-
 Shipwreck Marsh|-|-|(Simple_colors (U B))
+Shivan Dragon|{4}{R}{R}|{R}|-
 Shivan Reef|-|-|(Pain (U R))
 Sigil of Sleep|{U}|-|-
 Sign in Blood|{B}{B}|-|-
 Silent Clearing|-|{1}|(Horizon (W B))
 Sink into Stupor|{1}{U}{U}|-|-
+Skull Prophet|{B}{G}|{0}|(Simple_colors (B G))
+Skullclamp|{1}|{1}|-
+Skyshroud Claim|{3}{G}|-|-
 Smash to Dust|{1}{R}|-|-
 Smothering Tithe|{3}{W}|-|-
 Sokrates, Athenian Teacher|{1}{W}{U}|{0}|-
 Sol Ring|{1}|-|(Colorless (amount 2) (self_damage 0))
+Solemn Simulacrum|{4}|-|-
 Sorin of House Markov|{1}{B}|-|-
 Soul Warden|{W}|-|-
+Soul of the Harvest|{4}{G}{G}|-|-
 Soul-Guide Lantern|{1}|{0},{1}|-
 Spectator Seating|-|-|(Simple_colors (R W))
+Spell Pierce|{U}|-|-
+Spellbreaker Behemoth|{1}{R}{G}{G}|-|-
 Sphere of Safety|{4}{W}|-|-
+Sphinx's Revelation|{X}{W}{U}{U}|-|-
+Spire Garden|-|-|(Simple_colors (R G))
 Spire of Industry|-|-|Spire_of_industry
 Spirebluff Canal|-|-|(Simple_colors (U R))
+Spore Frog|{G}|{0}|-
 Starfall Invocation|{3}{W}{W}|-|-
 Steam Vents|-|-|(Simple_colors (U R))
 Stiltzkin, Moogle Merchant|{W}|{2}|-
+Stitcher's Supplier|{B}|-|-
+Stomping Ground|-|-|(Simple_colors (R G))
 Stoneforged Blade|-|{0}|-
 Storm-Kiln Artist|{3}{R}|-|-
 Stormcarved Coast|-|-|(Simple_colors (U R))
 Struggle for Project Purity|{3}{U}|-|-
 Sulfur Falls|-|-|(Simple_colors (U R))
+Summer Bloom|{1}{G}|-|-
+Sunbaked Canyon|-|{1}|(Horizon (R W))
 Sundown Pass|-|-|(Simple_colors (R W))
 Sunken Hollow|-|-|(Simple_colors (U B))
 Sunken Ruins|-|-|(Filter U B)
+Supreme Verdict|{1}{W}{W}{U}|-|-
 Suture Priest|{1}{W}|-|-
 Swamp|-|-|(Simple_colors (B))
 Swan Song|{U}|-|-
+Swiftblade Vindicator|{R}{W}|-|-
 Swiftfoot Boots|{2}|{1}|-
 Swords to Plowshares|{W}|-|-
 Tainted Field|-|-|(Tainted (colors (W B)) (requires Swamp))
 Tainted Isle|-|-|(Tainted (colors (U B)) (requires Swamp))
 Tainted Sigil|{1}{W}{B}|{0}|-
+Tajic, Blade of the Legion|{2}{R}{W}|-|-
 Talisman of Conviction|{2}|-|(Pain (R W))
 Talisman of Creativity|{2}|-|(Pain (U R))
 Talisman of Dominance|{2}|-|(Pain (U B))
@@ -269,15 +427,21 @@ Tandem Lookout|{2}{U}|-|-
 Tectonic Hazard|{R}|-|-
 Teferi's Protection|{2}{W}|-|-
 Temple Bell|{3}|{0}|-
+Terra Stomper|{3}{G}{G}{G}|-|-
 Tezzeret, Master of the Bridge|{4}{U}{B}|{0},{0},{0}|-
 The Council of Four|{3}{W}{U}|-|-
+The Gaffer|{2}{W}|-|-
 The Locust God|{4}{U}{R}|{2}{U}{R}|-
 The Reality Chip|{1}{U}|{2}{U}|-
 The Wind Crystal|{2}{W}{W}|{4}{W}{W}|-
 Their Name Is Death|{3}{B}{B}{B}|-|-
 Thermo-Alchemist|{1}{R}|{0}|-
+Third Path Iconoclast|{U}{R}|-|-
 Thirst for Knowledge|{2}{U}|-|-
+Thought Monitor|{6}{U}|-|-
 Thought Vessel|{2}|-|(Colorless (amount 1) (self_damage 0))
+Thrashing Brontodon|{1}{G}{G}|{1}|-
+Three Visits|{1}{G}|-|-
 Thundering Falls|-|-|(Simple_colors (U R))
 Torrential Gearhulk|{4}{U}{U}|-|-
 Toxic Deluge|{2}{B}|-|-
@@ -287,35 +451,56 @@ Treasure Vault|-|{X}{X}|(Colorless (amount 1) (self_damage 0))
 Tribute Mage|{2}{U}|-|-
 Trinket Mage|{2}{U}|-|-
 Trouble in Pairs|{2}{W}{W}|-|-
+True Conviction|{3}{W}{W}{W}|-|-
+Tuktuk Rubblefort|{2}{R}|-|-
 Twenty-Toed Toad|{3}{U}|-|-
+Twilight Mire|-|-|(Filter B G)
+Tyrant of Kher Ridges|{4}{R}{R}|{R}|-
 Umbral Mantle|{3}|{0},{3}|-
+Underground Mortuary|-|-|(Simple_colors (B G))
 Underground River|-|-|(Pain (U B))
+Undergrowth Stadium|-|-|(Simple_colors (B G))
 Unmarked Grave|{1}{B}|-|-
 Unruly Catapult|{2}{R}|{0}|-
 Unstoppable Plan|{2}{U}|-|-
 Untimely Malfunction|{1}{R}|-|-
 Unwinding Clock|{4}|-|-
 Urabrask|{2}{R}{R}|{R}|-
+Urban Evolution|{3}{G}{U}|-|-
 Urborg, Tomb of Yawgmoth|-|-|-
 Urza, Lord High Artificer|{2}{U}{U}|{0},{5}|-
 Valakut Awakening|{2}{R}|-|-
+Vampiric Rites|{B}|{1}{B}|-
 Vanishing Verse|{W}{B}|-|-
 Vault of Champions|-|-|(Simple_colors (W B))
 Vault of Whispers|-|-|(Simple_colors (B))
 Vault of the Archangel|-|{2}{W}{B}|(Colorless (amount 1) (self_damage 0))
+Verdant Catacombs|-|{0}|-
 Victory Chimes|{3}|{0}|(Colorless (amount 1) (self_damage 0))
 Vilis, Broker of Blood|{5}{B}{B}{B}|{B}|-
+Viscera Seer|{B}|{0}|-
 Vivi Ornitier|{1}{U}{R}|{0}|Vivi_power_mana
 Waker of Waves|{5}{U}{U}|{1}{U}|-
+Wall of Blossoms|{1}{G}|-|-
+Wall of Omens|{1}{W}|-|-
 Wandering Fumarole|-|{0},{2}{U}{R}|(Simple_colors (U R))
 War Room|-|{3}|(Colorless (amount 1) (self_damage 0))
+Warleader's Call|{1}{R}{W}|-|-
 Watery Grave|-|-|(Simple_colors (U B))
 Wayfarer's Bauble|{1}|{2}|-
 Wedding Ring|{2}{W}{W}|-|-
+Welcoming Vampire|{2}{W}|-|-
+Windborn Muse|{3}{W}|-|-
 Witch Enchanter|{3}{W}|-|-
 Witch of the Moors|{3}{B}{B}|-|-
 Withering Torment|{2}{B}|-|-
+Witty Roastmaster|{2}{R}|-|-
+Wood Elves|{2}{G}|-|-
+Wooded Foothills|-|{0}|-
+Woodland Cemetery|-|-|(Simple_colors (B G))
 Wound Reflection|{5}{B}|-|-
 Wrenn's Resolve|{1}{R}|-|-
 Yes Man, Personal Securitron|{2}{W}|{0}|-
 Zedruu the Greathearted|{1}{U}{R}{W}|{U}{R}{W}|-
+Zhur-Taa Druid|{R}{G}|-|(Simple_colors (G))
+Zulaport Cutthroat|{1}{B}|-|-

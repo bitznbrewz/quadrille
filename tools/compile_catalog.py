@@ -238,6 +238,15 @@ def ability_to_sexp(ab: dict[str, Any]) -> str | None:
         return f"(Landfall_draw {max(1, safe_int(ab.get('amount'), 1))})"
     if kind == "enters_tapped":
         return "Enters_tapped"
+    if kind == "enters_tapped_after":
+        return f"(Enters_tapped_after {safe_int(ab.get('count'), 2)})"
+    if kind == "enters_tapped_unless_reveal":
+        types = ab.get("types")
+        if not isinstance(types, list) or not types or not all(isinstance(t, str) for t in types):
+            return None
+        return f"(Enters_tapped_unless_reveal ({' '.join(map(sexp_atom, types))}))"
+    if kind == "return_land_on_entry":
+        return "Return_land_on_entry"
     if kind == "haste":
         return "Haste"
     return None
@@ -586,6 +595,51 @@ def conditional_land_tapped(oracle: str) -> bool | None:
     return None
 
 
+def dual_land_abilities(name: str, oracle: str) -> list[dict[str, Any]] | None:
+    """Recognize complete fast, reveal, and bounce land templates.
+
+    Older printings use the card name, "enters the battlefield", and
+    "to your mana pool". Ignore reminder text but retain any extra rules.
+    """
+    text = " ".join(re.sub(r"\([^()]*\)", " ", oracle).split())
+    name = name.split("//")[0].strip()
+    subject = r"[Tt]his land"
+    if name:
+        subject = rf"(?:{subject}|{re.escape(name)})"
+    enters = rf"{subject} enters(?: the battlefield)?"
+    mana = r"\{T\}: Add \{([WUBRG])\} or \{([WUBRG])\}(?: to your mana pool)?\."
+    land_type = r"(Plains|Island|Swamp|Mountain|Forest)"
+    fast = re.fullmatch(
+        rf"{enters} tapped unless you control two or fewer other lands\. {mana}", text
+    )
+    if fast:
+        return [
+            {"kind": "enters_tapped_after", "count": 2},
+            {"kind": "mana_producer", "produces": "/".join(fast.groups()), "amount": 1},
+        ]
+    reveal = re.fullmatch(
+        rf"As {enters}, you may reveal an? {land_type} or {land_type} card from your hand\. "
+        rf"If you don['’]t, {enters} tapped\. {mana}", text
+    )
+    if reveal:
+        return [
+            {"kind": "enters_tapped_unless_reveal", "types": list(reveal.groups()[:2])},
+            {"kind": "mana_producer", "produces": "/".join(reveal.groups()[2:]), "amount": 1},
+        ]
+    bounce = re.fullmatch(
+        rf"{enters} tapped\. When {enters}, return a land you control to its owner['’]s hand\. "
+        r"\{T\}: Add \{([WUBRG])\}\{([WUBRG])\}(?: to your mana pool)?\.", text
+    )
+    if bounce and bounce[1] != bounce[2]:
+        return [
+            {"kind": "enters_tapped"},
+            {"kind": "return_land_on_entry"},
+            {"kind": "mana_producer", "produces": bounce[1], "amount": 1},
+            {"kind": "mana_producer", "produces": bounce[2], "amount": 1},
+        ]
+    return None
+
+
 def deterministic_abilities(card_json: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
     """Return (abilities, needs_llm). Handles simple lands & keywords with 0 LLM tokens."""
     type_line = card_json.get("type_line", "")
@@ -623,6 +677,24 @@ def deterministic_abilities(card_json: dict[str, Any]) -> tuple[list[dict[str, A
             if "onto the battlefield tapped" in low and "unless" not in low:
                 abilities.append({"kind": "enters_tapped"})
             return abilities, len(oracle.splitlines()) != 1
+
+        dual = dual_land_abilities(card_json.get("name", ""), oracle)
+        if dual:
+            return abilities + dual, False
+
+        # A tap that spends at least as many colored/colorless pips as it
+        # produces cannot increase the pool. Ignore a conditional bonus when
+        # estimating a sole tap ability on an empty board.
+        paid = re.fullmatch(r"((?:\{[WUBRGC]\})+), \{T\}: Add ((?:\{[WUBRGC]\})+)\.", oracle)
+        if paid and paid[1].count("{") >= paid[2].count("{"):
+            return abilities, False
+        base = re.fullmatch(
+            r"(\{T\}: Add (?:\{[WUBRGC]\})+\.) "
+            r"(?:This land deals \d+ damage to you|If you control an? \w+, add (?:\{[WUBRGC]\})+ instead)\.",
+            oracle,
+        )
+        if base:
+            return abilities + fixed_tap_mana({"oracle_text": base[1]}), False
 
         lines = []
         name = re.escape(card_json.get("name", "").split(",")[0])

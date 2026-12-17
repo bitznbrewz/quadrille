@@ -193,6 +193,148 @@ let has_play_land_choice (rs : Protocol.Rules_state_view.t) =
   Option.is_some (find_play_land_choice rs)
 ;;
 
+let%test_unit "Fill bots shuffles both deck sources and prefers distinct commanders" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let presets = Bot_decks.load_presets () in
+    let pod, text =
+      List.partition_tf presets ~f:(fun p ->
+        match p.kind with
+        | `Pod_deck _ -> true
+        | `Text_deck _ -> false)
+    in
+    let host = List.hd_exn pod in
+    let text_commanders = String.Set.of_list (List.map text ~f:(fun p -> p.commander)) in
+    let custom_resolver names =
+      (* Resolve text decks offline. Pod decks already carry Oracle metadata. *)
+      let cards =
+        List.filter_map names ~f:(fun name ->
+          if Set.mem text_commanders name
+          then Some (name, Card_ref.simple ~type_line:"Legendary Creature" name)
+          else None)
+        |> String.Map.of_alist_exn
+      in
+      return (cards, [])
+    in
+    let draw ?(as_spectator = false) ?presets seed =
+      let bot_count = if as_spectator then 4 else 3 in
+      let data_dir = Filename_unix.temp_dir "quadrille_rules_draw_" "" in
+      let scryfall = Scryfall.create ~cache_dir:data_dir ~custom_resolver () in
+      let mgr =
+        Room.Manager.create
+          ~data_dir
+          ~scryfall
+          ?presets
+          ~seed_generator:(fun () -> seed)
+          ()
+      in
+      let human = connect_client mgr in
+      Monitor.protect
+        ~finally:(fun () ->
+          human.close ();
+          Room.Manager.close_all_bots mgr;
+          Room.Manager.flush_all mgr)
+        (fun () ->
+          human.send
+            (Protocol.Client_msg.Hello
+               { room = "draw"
+               ; name = "Host"
+               ; token = None
+               ; max_seats = Some 4
+               ; as_spectator = Some as_spectator
+               });
+          let%bind () = wait_until human ~f:(fun c -> Option.is_some c.latest_rules) in
+          human.send
+            (Protocol.Client_msg.Init_rules_mode { seq = 1; mode = Rules_enforced });
+          let%bind () = wait_until human ~f:(fun c -> ack_reached c 1) in
+          let%bind () =
+            if as_spectator
+            then return ()
+            else (
+              human.send
+                (Protocol.Client_msg.Load_preset_deck { seq = 2; preset_id = host.id });
+              wait_until human ~f:(fun c -> not (List.is_empty c.import_results)))
+          in
+          human.send
+            (Protocol.Client_msg.Fill_bots_and_start_rules { seq = 3; engine = Heuristic });
+          let%map () =
+            wait_until ~label:"randomized_fill" human ~f:(fun c ->
+              ack_reached c 3 && List.length c.latest_bots = bot_count)
+          in
+          let state = Option.value_exn human.latest_rules in
+          assert (Protocol.Rules_game_phase.equal state.phase Active);
+          let commanders =
+            List.filter_map state.seats_readiness ~f:(fun seat ->
+              assert seat.deck_valid;
+              if seat.is_bot then seat.commander_name else None)
+          in
+          let personas = List.map human.latest_bots ~f:(fun bot -> bot.persona) in
+          assert (List.length commanders = bot_count);
+          assert (not (List.contains_dup personas ~compare:Protocol.Bot_persona.compare));
+          commanders, personas)
+    in
+    (* Keep the seeded draws stable as new text decks are added. The spectator game below
+       uses the full default catalog. *)
+    let pool = pod @ List.take text 2 in
+    let%bind draws =
+      Deferred.List.map (List.range 1 9) ~how:`Sequential ~f:(draw ~presets:pool)
+    in
+    let%bind replay = draw ~presets:pool 1 in
+    assert ([%equal: string list * Protocol.Bot_persona.t list] replay (List.hd_exn draws));
+    let decks, personas = List.unzip draws in
+    let in_pool pool name =
+      List.exists pool ~f:(fun (p : Bot_decks.Preset.t) -> String.equal p.commander name)
+    in
+    List.iter decks ~f:(fun commanders ->
+      assert (
+        not (List.contains_dup (host.commander :: commanders) ~compare:String.compare)));
+    [%test_eq: string list]
+      (List.concat decks |> List.dedup_and_sort ~compare:String.compare)
+      (List.tl_exn pool
+       |> List.map ~f:(fun p -> p.commander)
+       |> List.sort ~compare:String.compare);
+    (* Three other pod commanders could fill every seat. Both sources must still win the
+       first seat across seeds, so neither can be a reserve tier. *)
+    let first_picks = List.map decks ~f:List.hd_exn in
+    assert (List.exists first_picks ~f:(in_pool pod));
+    assert (List.exists first_picks ~f:(in_pool text));
+    let varied lists ~compare =
+      let sets = List.map lists ~f:(List.sort ~compare) in
+      List.length (List.dedup_and_sort sets ~compare:(List.compare compare)) > 1
+    in
+    assert (varied decks ~compare:String.compare);
+    assert (varied personas ~compare:Protocol.Bot_persona.compare);
+    assert (
+      List.for_all Protocol.Bot_persona.all ~f:(fun p ->
+        List.mem (List.concat personas) p ~equal:Protocol.Bot_persona.equal));
+    let%bind all_bots, _ = draw ~as_spectator:true 42 in
+    assert (not (List.contains_dup all_bots ~compare:String.compare));
+    assert (List.for_all all_bots ~f:(in_pool presets));
+    let first = List.nth_exn pod 1 in
+    let second = List.nth_exn pod 2 in
+    let third = List.hd_exn text in
+    let invalid =
+      { third with
+        id = "invalid"
+      ; commander = "Unresolvable Commander"
+      ; kind = `Text_deck "Commander:\n1 Unresolvable Commander\n\nDeck:\n99 Forest\n"
+      }
+    in
+    let%bind distinct, _ =
+      draw
+        ~presets:[ host; invalid; first; { first with id = "duplicate" }; second; third ]
+        42
+    in
+    [%test_eq: string list]
+      (List.sort distinct ~compare:String.compare)
+      (List.sort
+         [ first.commander; second.commander; third.commander ]
+         ~compare:String.compare);
+    let%map scarce, _ = draw ~presets:[ host; first ] 42 in
+    [%test_eq: string list] scarce [ first.commander; host.commander; first.commander ])
+;;
+
 let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, land play, cheat rejection, hidden-info isolation, multi-turn bot play, hold priority & standing yield" =
   Async.Thread_safe.block_on_async_exn (fun () ->
     let open Async in
@@ -321,7 +463,7 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
              "Expected initial Opening_hand Decide prompt, got %s"
              (Sexp.to_string ([%sexp_of: Protocol.Rules_prompt.t option] other))
              ());
-        (* Keep opening hand -> bots auto-resolve opening hands -> Turn 1 Main 1 Priority *)
+        (* Keep opening hand and reach Turn 1 Main 1 Priority. *)
         human.send
           (Protocol.Client_msg.Rules_action
              { seq = 5
@@ -1501,6 +1643,9 @@ let%expect_test "Variable player counts (2-player and 3-player Rules-Enforced ro
         in
         let trio_players = List.length (Option.value_exn q0.latest_view).players in
         let trio_bots = List.length q0.latest_bots in
+        let personas = List.map q0.latest_bots ~f:(fun bot -> bot.persona) in
+        assert (List.mem personas Timmy ~equal:Protocol.Bot_persona.equal);
+        assert (not (List.contains_dup personas ~compare:Protocol.Bot_persona.compare));
         q0.close ();
         printf
           "duel: players=%d meta=%d bots=%d | trio: can_start_at_2=%b rejected_5=%b players=%d bots=%d\n"
@@ -1911,7 +2056,7 @@ let%expect_test "Rules_session H1: between-prompt and out-of-turn rejected human
         ()
       >>| Result.ok_or_failwith
     in
-    (* 1. Between-prompt action before initial advance (pending_prompt = None) *)
+    (* 1. Opening prompts are live at creation, but cannot be answered with a Pass. *)
     let pre_advance_err =
       Rules_session.apply_human_action
         session
@@ -1919,12 +2064,13 @@ let%expect_test "Rules_session H1: between-prompt and out-of-turn rejected human
         (Protocol.Rules_action.Pass { standing_yield = None })
     in
     let pre_advance_blocked =
-      match pre_advance_err with
-      | Error msg -> String.equal msg "No pending decision expected"
-      | Ok () -> false
+      Result.is_error pre_advance_err
+      && (match Rules_session.project_rules_state ~viewer:(Viewer.Seat 0) ~seats_readiness:[] session with
+          | { pending_prompt = Some (Opening_hand { stage = Decide; _ }); _ } -> true
+          | _ -> false)
     in
     let%bind () = Rules_session.advance_until_human_or_done session in
-    (* Keep opening hand so bots finish mulligans and we enter Turn 1 Main 1 Priority *)
+    (* Keep opening hand and enter Turn 1 Main 1 Priority. *)
     Rules_session.apply_human_action
       session
       ~seat:0
@@ -2019,6 +2165,131 @@ let%expect_test "Rules_session H1: between-prompt and out-of-turn rejected human
     {|
     pre_advance_blocked=true pipelined_blocked=true bot_holds_prompt=true out_of_turn_rejected=true replay_ok=true
     |}]
+;;
+
+let%test_unit "Rules room broadcasts independent opening hands while bots finish \
+               immediately"
+  =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    Log.Global.set_output [];
+    let data_dir = Filename_unix.temp_dir "quadrille_simultaneous_opening_" "" in
+    let presets = sample_presets () in
+    let mgr =
+      Room.Manager.create
+        ~data_dir
+        ~scryfall:(offline_scryfall ~data_dir)
+        ~bot_think_delay:(Time_ns.Span.of_sec 30.)
+        ~presets
+        ~seed_generator:(deterministic_seed_generator ())
+        ()
+    in
+    let first = connect_client mgr in
+    let second = connect_client mgr in
+    let spectator = connect_client mgr in
+    let clients = [ first; second; spectator ] in
+    let state c = Option.value_exn c.latest_rules in
+    let view c = Option.value_exn c.latest_view in
+    let join c name ~watch =
+      c.send
+        (Hello
+           { room = "simultaneous"
+           ; name
+           ; token = None
+           ; max_seats = Some 4
+           ; as_spectator = Some watch
+           });
+      wait_until ~label:name c ~f:(fun c -> Option.is_some c.latest_rules)
+    in
+    let choose c seq index =
+      c.send
+        (Rules_action { seq; action = Choose_option_indices { indices = [ index ] } });
+      wait_until ~label:"opening ack" c ~f:(fun c -> ack_reached c seq)
+    in
+    let check_hand c seat mulls =
+      let rs = state c in
+      assert (Option.equal Int.equal rs.awaiting_seat (Some seat));
+      assert (Option.equal Int.equal (view c).priority rs.awaiting_seat);
+      assert (List.is_empty rs.playable_card_ids);
+      match rs.pending_prompt with
+      | Some (Opening_hand { stage = Decide; hand_card_ids; mulligans_taken; _ }) ->
+        assert (mulligans_taken = mulls && List.length hand_card_ids = 7);
+        List.iter (view c).players ~f:(fun p ->
+          let expected = if p.seat = seat then hand_card_ids else [] in
+          assert (List.equal Int.equal (List.map p.hand ~f:(fun obj -> obj.id)) expected);
+          assert (List.is_empty p.revealed_hand_cards));
+        hand_card_ids
+      | _ -> failwith "Expected a private opening hand"
+    in
+    Monitor.protect
+      ~finally:(fun () ->
+        List.iter clients ~f:(fun c -> c.close ());
+        Room.Manager.close_all_bots mgr;
+        Room.Manager.flush_all mgr)
+      (fun () ->
+        let%bind () = join first "First" ~watch:false in
+        first.send (Init_rules_mode { seq = 1; mode = Rules_enforced });
+        let%bind () =
+          wait_until first ~f:(fun c ->
+            Protocol.Rules_mode.equal (state c).mode Rules_enforced)
+        in
+        let%bind () = join second "Second" ~watch:false in
+        let%bind () = join spectator "Spectator" ~watch:true in
+        List.iteri [ first; second ] ~f:(fun seat c ->
+          c.send
+            (Load_preset_deck { seq = 2; preset_id = (List.nth_exn presets seat).id }));
+        let%bind () =
+          wait_until ~label:"both decks" first ~f:(fun c ->
+            List.count (state c).seats_readiness ~f:(fun r -> r.deck_valid) = 2)
+        in
+        first.send (Fill_bots_and_start_rules { seq = 3; engine = Heuristic });
+        let%bind () =
+          Deferred.List.iter clients ~how:`Sequential ~f:(fun c ->
+            wait_until ~label:"both bots kept" c ~f:(fun c ->
+              List.equal
+                Int.equal
+                (List.filter_map (state c).mulligan_status ~f:(fun s ->
+                   Option.some_if s.kept s.seat))
+                [ 2; 3 ]))
+        in
+        let initial_first = check_hand first 0 0 in
+        let initial_second = check_hand second 1 0 in
+        assert (Option.is_none (state spectator).pending_prompt);
+        assert (List.for_all (view spectator).players ~f:(fun p -> List.is_empty p.hand));
+        let%bind () = choose second 3 1 in
+        assert (not (List.equal Int.equal initial_second (check_hand second 1 1)));
+        let%bind () =
+          wait_until ~label:"first sees redraw" first ~f:(fun c ->
+            List.exists (state c).mulligan_status ~f:(fun s ->
+              s.seat = 1 && s.mulligans_taken = 1 && not s.kept))
+        in
+        assert (List.equal Int.equal initial_first (check_hand first 0 0));
+        let%bind () = choose second 4 0 in
+        assert (Option.is_none (state second).pending_prompt);
+        assert (Option.equal Int.equal (state second).awaiting_seat (Some 0));
+        let%bind () =
+          Deferred.List.iter clients ~how:`Sequential ~f:(fun c ->
+            wait_until ~label:"only first still deciding" c ~f:(fun c ->
+              List.equal
+                Int.equal
+                (List.filter_map (state c).mulligan_status ~f:(fun s ->
+                   Option.some_if (not s.kept) s.seat))
+                [ 0 ]))
+        in
+        assert (List.equal Int.equal initial_first (check_hand first 0 0));
+        let%bind () = choose first 4 0 in
+        let%bind () =
+          wait_until ~label:"turn 1 priority" first ~f:(fun c ->
+            match (state c).pending_prompt with
+            | Some (Priority _) -> true
+            | _ -> false)
+        in
+        assert ((view first).turn_number = 1);
+        Deferred.List.iter clients ~how:`Sequential ~f:(fun c ->
+          let%map () =
+            wait_until c ~f:(fun c -> List.is_empty (state c).mulligan_status)
+          in
+          assert (List.is_empty c.errors))))
 ;;
 
 let%expect_test "Rules_session London Mulligan: free #1, mulligan #2 + bottom 1, instant bot opening decisions, and replay verification" =

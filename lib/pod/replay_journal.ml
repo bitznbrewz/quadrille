@@ -203,7 +203,7 @@ module Verify_report = struct
     let outcome_str =
       match t.outcome with
       | None -> "mid-game snapshot"
-      | Some o -> Sexp.to_string (Event.Game_outcome.sexp_of_t o)
+      | Some o -> Event.Game_outcome.to_display_string o
     in
     sprintf
       "VERIFIED OK | game_id=%d seed=%d steps=%d engine_events=%d turns=%d digest=%s \
@@ -347,7 +347,9 @@ let apply_recorded_step
       in_talk_window := false;
       (match Cr_engine.advance engine with
        | Needs_decision { seat = exp_seat; _ } ->
-         if expected_ok && not (Seat.equal seat exp_seat)
+         if expected_ok
+            && not (Seat.equal seat exp_seat)
+            && Option.is_none (Cr_engine.Inspect.opening_prompt engine seat)
          then
            Error
              (sprintf

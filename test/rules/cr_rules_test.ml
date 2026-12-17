@@ -42,12 +42,13 @@ let mk_card
   }
 ;;
 
-let make_test_engine ?(seed = 42) ?(decks = Sample_decks.default_pod) () =
+let make_test_engine ?(seed = 42) ?(decks = Sample_decks.default_pod) ?extra_defs () =
   Cr_engine.create
     ~game_id:(Ids.Game_id.of_int 1)
     ~seed
     ~enable_talk:false
     ~decks
+    ?extra_defs
     ()
   |> Result.ok_or_failwith
 ;;
@@ -573,8 +574,8 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
       (Cr_mana_cost.make [ W ])
       [ plains; Cr_mana.Mana_source.simple_land (id 41) ~name:"Plains 2" [ W ] ]
   in
-  (* 4. Brute-force reference oracle on 250 small random pools with lands, Sol Ring, Ancient Tomb,
-     Signets, Filter lands, Hybrid, Phyrexian, and low life *)
+  (* 4. Brute-force reference oracle on 500 small random pools with lands, Sol Ring, Ancient Tomb,
+     Signets, fixed pairs, Filter lands, Hybrid, Phyrexian, and low life *)
   let brute_force_can_pay ~sources ~(cost : Cr_mana_cost.t) ~life_available =
     let sym_to_i = function
       | Mana_symbol.Color W -> 0
@@ -684,7 +685,13 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
                           p2.(si) <- p2.(si) + amount;
                           if dfs nmask p2 (life_left - life_cost) then found := true))
                   | Produce_pair { first; second; activation_generic; _ } ->
-                    if activation_generic = 1
+                    if activation_generic = 0
+                    then (
+                      let p2 = Array.copy p in
+                      p2.(col_to_i first) <- p2.(col_to_i first) + 1;
+                      p2.(col_to_i second) <- p2.(col_to_i second) + 1;
+                      if dfs nmask p2 life_left then found := true)
+                    else if activation_generic = 1
                     then
                       for pay_s = 0 to 5 do
                         if (not !found) && p.(pay_s) > 0
@@ -723,12 +730,17 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
   let colors4 = [| Card.Color.W; U; B; R |] in
   let pick_col () = colors4.(Splittable_random.int rng ~lo:0 ~hi:3) in
   let mismatches = ref 0 in
-  for tc = 1 to 250 do
+  for tc = 1 to 500 do
     let num_srcs = Splittable_random.int rng ~lo:1 ~hi:5 in
     let srcs =
       List.init num_srcs ~f:(fun k ->
         let sid = id (1000 + (tc * 10) + k) in
         match Splittable_random.int rng ~lo:0 ~hi:6 with
+        | _ when tc > 250 && k = 0 ->
+          { Cr_mana.Mana_source.source_id = sid
+          ; name = "Boilerworks"
+          ; modes = [ Produce_pair { first = U; second = R; activation_generic = 0; tap_self = true } ]
+          }
         | 0 -> Cr_mana.Mana_source.simple_land sid ~name:"Basic" [ pick_col () ]
         | 1 ->
           let c1 = pick_col () in
@@ -818,7 +830,7 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
     lo_unpowered_signet
     lo_two_plains;
   printf
-    "Brute-force oracle (250 random pools): mismatches=%d\n"
+    "Brute-force oracle (500 random pools): mismatches=%d\n"
     !mismatches;
   printf
     "Stress (12 duals + 8 signets + 4 filters + 3 sol rings): unpayable=%b max_x=%d under_500ms=%b\n"
@@ -830,7 +842,7 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
     Uncapped: 5_signets+plains {6}=true {7}=false | 5_sol_rings {10}=true {11}=false
     CR 119.4 life: phy@2=true phy@1=false | tomb@2=true tomb@1=true
     leave_open: unpowered_signet=false two_plains=true
-    Brute-force oracle (250 random pools): mismatches=0
+    Brute-force oracle (500 random pools): mismatches=0
     Stress (12 duals + 8 signets + 4 filters + 3 sol rings): unpayable=false max_x=26 under_500ms=true
     |}]
 ;;
@@ -1799,9 +1811,9 @@ let%expect_test "Headless 4-player Commander game on data/playgroup_pod.json wit
     Events recorded > 50: true
     Turns elapsed >= 4: true
     Tier-0 compression > 30%: true
-    Game 1001: outcome=(Winner Seat_1) | has_winner=true | turns=12 | elims=[Seat_3 -> Seat_2 -> Seat_0]
+    Game 1001: outcome=(Winner Seat_1) | has_winner=true | turns=11 | elims=[Seat_3 -> Seat_0 -> Seat_2]
     Batch games played=4 failed=0 finished_with_winner=4
-      Batch[0]: (Winner Seat_1) in 15 turns | elims=[Seat_2 -> Seat_0 -> Seat_3]
+      Batch[0]: (Winner Seat_1) in 14 turns | elims=[Seat_2 -> Seat_0 -> Seat_3]
       Batch[1]: (Winner Seat_3) in 8 turns | elims=[Seat_0 -> Seat_1 -> Seat_2]
       Batch[2]: (Winner Seat_2) in 16 turns | elims=[Seat_1 -> Seat_0 -> Seat_3]
       Batch[3]: (Winner Seat_1) in 15 turns | elims=[Seat_0 -> Seat_2 -> Seat_3]
@@ -2095,6 +2107,7 @@ let%expect_test "Item 4: CR 400.7 zone change clears Set_controller and MDFC cop
   in
   (* 4b. MDFC played as land -> bounced via Boomerang -> copy_of cleared -> recast as creature! *)
   let eng2 = make_test_engine () in
+  Cr_engine.set_check_invariants eng2 true;
   let boggart = Cr_engine.Inspect.put_in_hand eng2 ~owner:Seat_0 (find_pod_card pod "Boggart Trawler") in
   let boomerang =
     Cr_engine.Inspect.put_in_hand
@@ -2116,6 +2129,8 @@ let%expect_test "Item 4: CR 400.7 zone change clears Set_controller and MDFC cop
      Cr_engine.apply_action eng2 Seat_0 (Choose_legal_index { index = idx; mana_constraint = None })
      |> Result.ok_or_failwith
    | _ -> assert false);
+  (* Complete Boggart Bog's as-entry payment choice before inspecting its face. *)
+  Cr_engine.apply_action eng2 Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
   let is_land_on_bf =
     (Cr_engine.Inspect.evaluated_object eng2 boggart.id |> Option.value_exn)
     |> Evaluated_characteristics.is_land
@@ -2510,6 +2525,7 @@ let%expect_test "Item 11: Path to Exile only fetches true basic lands; effect/MD
 let%expect_test "Item 12: Bloodchief Ascension checks >= 2 opponent life loss and fires real On_card_put_into_opp_gy" =
   let pod = load_playgroup_pod () in
   let eng = make_test_engine () in
+  Cr_engine.set_check_invariants eng true;
   let bca = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Bloodchief Ascension") in
   (* End step with 0 life lost -> 0 quest counters *)
   Cr_engine.Inspect.set_phase eng ~active:Seat_0 Postcombat_main;
@@ -2545,6 +2561,7 @@ let%expect_test "Item 12: Bloodchief Ascension checks >= 2 opponent life loss an
   earn_quest_counter ();
   earn_quest_counter ();
   let q_after_3 = Cr_object.counter_count bca Quest in
+  assert (List.is_empty (Cr_engine.Inspect.stack_labels eng));
   let s0_before = Cr_engine.Inspect.life eng Seat_0 in
   let s1_before = Cr_engine.Inspect.life eng Seat_1 in
   let s2_before = Cr_engine.Inspect.life eng Seat_2 in
@@ -2563,10 +2580,15 @@ let%expect_test "Item 12: Bloodchief Ascension checks >= 2 opponent life loss an
      Cr_engine.apply_action eng Seat_2 (Choose_legal_index { index = idx; mana_constraint = None })
      |> Result.ok_or_failwith
    | _ -> assert false);
-  ignore
-    (pass_until_phase_or_prompt eng ~stop_on:(fun _ _ ->
-       List.is_empty (Cr_engine.Inspect.stack_labels eng))
-     : Engine_intf.Step_result.t);
+  (* Discard triggers resolved in cleanup. Finish Opt's scry and accept
+     the trigger from Opt itself after the card reaches the graveyard. *)
+  (match pass_until_phase_or_prompt eng ~stop_on:(fun _ -> function
+     | Choose_options { header; _ } -> String.equal header "Bloodchief drain 2"
+     | _ -> false) with
+   | Needs_decision { seat = Seat_0; prompt = Choose_options { options = "Accept" :: _; _ }; _ } ->
+     assert (Zone.equal opt_card.zone Graveyard);
+     Cr_engine.apply_action eng Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith
+   | _ -> assert false);
   printf
     "Bloodchief quest counters (via real end steps): no_loss=%d after_1=%d after_3=%d\n"
     q_no_loss
@@ -3248,7 +3270,7 @@ let%expect_test "Review 2 Item 1: Match_runner + Heuristic_agent with goaded cre
     |}]
 ;;
 
-let%expect_test "Review 2 Items 4 & 6: Dead player's Grasp-exiled permanent never returns, direct-control permanent exiled, and goad expires on goader death" =
+let%expect_test "Review 2 Items 4 & 6: Dead player's Grasp-exiled permanent never returns, direct-control permanent exiled, and goad survives goader death" =
   let pod = load_playgroup_pod () in
   (* 4a. Grasp of Fate exiles Seat_1's Lunar Convocation; Seat_1 dies; Grasp is bounced -> Lunar Convocation stays Outside_game *)
   let eng = make_test_engine () in
@@ -3338,18 +3360,22 @@ let%expect_test "Review 2 Items 4 & 6: Dead player's Grasp-exiled permanent neve
   Cr_engine.Inspect.set_life eng2 Seat_1 0;
   Cr_engine.Inspect.run_sbas_and_flush_triggers eng2;
   let pend_zone_after = pend.zone in
-  (* 6. Goad expires when goader is eliminated *)
+  (* 6. CR 800.4m. Goad persists until the departed goader's next turn. *)
   let eng3 = make_test_engine () in
+  Cr_engine.set_check_invariants eng3 true;
   let nelly = Cr_engine.Inspect.put_on_battlefield eng3 ~owner:Seat_1 (find_pod_card pod "Nelly Borca, Impulsive Accuser") in
-  let _liesa = Cr_engine.Inspect.put_on_battlefield eng3 ~owner:Seat_0 (find_pod_card pod "Liesa, Shroud of Dusk") in
+  let liesa = Cr_engine.Inspect.put_on_battlefield eng3 ~owner:Seat_0 (find_pod_card pod "Liesa, Shroud of Dusk") in
   Cr_engine.Inspect.set_phase eng3 ~active:Seat_1 Declare_attackers;
   ignore (Cr_engine.advance eng3 : Engine_intf.Step_result.t);
   Cr_engine.apply_action eng3 Seat_1 (Declare_attackers [ { attacker = nelly.id; defender = Seat_2 } ])
   |> Result.ok_or_failwith;
-  ignore
-    (pass_until_phase_or_prompt eng3 ~stop_on:(fun _ _ ->
-       List.is_empty (Cr_engine.Inspect.stack_labels eng3))
-     : Engine_intf.Step_result.t);
+  (match Cr_engine.advance eng3 with
+   | Needs_decision { seat = Seat_1; prompt = Choose_options { options; _ }; _ } ->
+     let index = List.findi_exn options ~f:(fun _ s -> String.is_prefix s ~prefix:"Liesa") |> fst in
+     Cr_engine.apply_action eng3 Seat_1 (Choose_option_indices [ index ]) |> Result.ok_or_failwith
+   | _ -> assert false);
+  Cr_engine.Inspect.resolve_all_stack eng3;
+  assert (Option.equal Seat.equal liesa.goaded_by (Some Seat_1));
   Cr_engine.Inspect.set_life eng3 Seat_1 0;
   Cr_engine.Inspect.run_sbas_and_flush_triggers eng3;
   Cr_engine.Inspect.set_phase eng3 ~active:Seat_0 Declare_attackers;
@@ -3368,13 +3394,13 @@ let%expect_test "Review 2 Items 4 & 6: Dead player's Grasp-exiled permanent neve
     (Seat.to_string pend_ctrl_before)
     (Zone.to_string pend_zone_after);
   printf
-    "Goad expires on goader death: empty_attack_accepted=%b\n"
+    "Goad survives goader death: empty_attack_accepted=%b\n"
     can_pass_attack_after_goader_dies;
   [%expect
     {|
     Grasp+DeadOwner: exiled=exile after_death=outside_game after_bounce=outside_game on_bf=false
     Direct-control Pendant (CR 800.4a): ctrl_before=Seat_1 zone_after_ctrl_dies=exile
-    Goad expires on goader death: empty_attack_accepted=true
+    Goad survives goader death: empty_attack_accepted=false
     |}]
 ;;
 
@@ -3457,13 +3483,19 @@ let%expect_test "Review 2 Items 7 & 10: Lossless eval_cache invalidates on -17 l
   let e2 = Cr_engine.Inspect.evaluated_object eng elenda.id |> Option.value_exn in
   let pt2 = Evaluated_characteristics.effective_power c2, Evaluated_characteristics.effective_power e2 in
   let menace2 = Evaluated_characteristics.has_keyword e2 Menace in
-  (* 10. CR 704.5p: The Reality Chip (Creature Equipment) attached to a creature, then Darksteel Mutation
-     removes its Equipment subtype -> SBA unattaches it cleanly! *)
+  (* 10. An attached Reality Chip stops being a creature (CR 702.151b).
+     Animate it before targeting it with Darksteel Mutation, which removes
+     the Equipment subtype and causes it to unattach (CR 704.5p). *)
   let eng2 = make_test_engine () in
   let chip = Cr_engine.Inspect.put_on_battlefield eng2 ~owner:Seat_0 (find_pod_card pod "The Reality Chip") in
   let bear = Cr_engine.Inspect.put_on_battlefield eng2 ~owner:Seat_0 (find_pod_card pod "Baleful Strix") in
   let mut = Cr_engine.Inspect.put_in_hand eng2 ~owner:Seat_1 (find_pod_card pod "Darksteel Mutation") in
   Cr_engine.Inspect.attach_to eng2 ~attachment_id:chip.id ~target_id:bear.id;
+  Cr_engine.Inspect.add_continuous_effect eng2
+    { id = 80031; source_id = None; source_controller = Seat_0
+    ; timestamp = chip.timestamp + 1; duration = Until_end_of_turn
+    ; filter = Specific chip.id; modification = Add_type Creature; from_static_ability = false
+    };
   Cr_engine.Inspect.add_mana eng2 Seat_1 (Color W) 2;
   Cr_engine.Inspect.set_phase eng2 ~active:Seat_1 Precombat_main;
   (match Cr_engine.advance eng2 with
@@ -4379,7 +4411,7 @@ let%expect_test "Cr_engine.invariant and Inspect.check_hidden_info_invariant hol
   assert (decisions_checked > 0);
   printf "decisions_checked=%d turns=%d invariants_ok=true\n" decisions_checked turns;
   [%expect
-    {| decisions_checked=97 turns=9 invariants_ok=true |}]
+    {| decisions_checked=94 turns=9 invariants_ok=true |}]
 ;;
 
 let%expect_test "Review Cycle 1 regressions: H1 (CR 800.4j active-seat elimination), H2 (Humble Defector self-mill clears prompt), M1 (Choose_options error preserves prompt), M2 (hidden-info invariant with 2 revealed + 1-card library)" =
@@ -4760,6 +4792,12 @@ let%expect_test "Phase 2 review fixes: forced sacrifice, Toxic Deluge -X/-X, vol
   let storm_copy_sid = (List.hd_exn (Cr_engine.Inspect.stack_entries eng_storm)).stack_id in
   (* Strike a deal strictly AFTER Grapeshot was cast (while both copy & original are on the stack) *)
   let deal_agreed_seq = grapeshot_cast_seq + 1 in
+  (match Cr_engine.advance eng_storm with
+   | Needs_decision { seat = Seat_0; prompt = Choose_options { options; _ }; _ } ->
+     let index = List.findi_exn options ~f:(fun _ s -> String.equal s (Seat.to_string Seat_1)) |> fst in
+     Cr_engine.apply_action eng_storm Seat_0 (Choose_option_indices [ index ])
+     |> Result.ok_or_failwith
+   | _ -> failwith "Expected the Storm copy's target choice");
   Cr_engine.Inspect.resolve_all_stack eng_storm;
   let _, storm_deeds = Event.extract_public_deeds_since ~after_seq:0 (Cr_engine.events eng_storm) in
   let storm_dmg_deeds =
@@ -5242,8 +5280,8 @@ let%expect_test "CR 605.3b: Vivi Ornitier {0} activated mana ability shows up, p
 module Activation_test = struct
   module I = Cr_engine.Inspect
 
-  let setup () =
-    let t = make_test_engine ~seed:730 () in
+  let setup ?extra_defs () =
+    let t = make_test_engine ~seed:730 ?extra_defs () in
     Cr_engine.set_check_invariants t true;
     I.set_phase t ~active:Seat_0 Precombat_main;
     I.set_hold_priority t Seat_0 true;
@@ -5599,9 +5637,12 @@ let%test_unit "Heliod pays Phyrexian mana and Urabrask needs three instant or so
     let card = I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Instant ] name) in
     I.set_phase t ~active:Seat_0 Precombat_main;
     activate t card name;
+    choose t [ Seat.to_string Seat_1 ];
     I.resolve_all_stack t
   done;
   activate t ura "Transform";
+  I.resolve_all_stack t;
+  choose t [ Seat.to_string Seat_1 ];
   I.resolve_all_stack t;
   assert (String.equal (eval t ura).name "The Great Work");
   assert (not (Evaluated_characteristics.is_creature (eval t ura)));
@@ -5621,6 +5662,7 @@ let%test_unit "Heliod pays Phyrexian mana and Urabrask needs three instant or so
   (* Three instants and three Treasures are one short. Cruise cannot delve itself. *)
   assert (Option.is_none (find t cruise "Treasure Cruise"));
   activate t other "Borrowed instant";
+  choose t [ Seat.to_string Seat_1 ];
   I.resolve_all_stack t;
   assert (Zone.equal other.zone Exile)
 ;;
@@ -6206,3 +6248,126 @@ module Card_mechanic_test = struct
     assert (a.cant_block_this_turn && c.cant_block_this_turn)
   ;;
 end
+
+module Cast_payment_test = struct
+  open Activation_test
+
+  let with_treasures count =
+    let spell =
+      { (Cr_card_dsl.Card_def.default ~name:"Test Treasures" ~coverage:Full) with
+        spell_effect =
+          Create_tokens { token = Cr_card_dsl.Token_spec.treasure; count; for_opponent = false }
+      }
+    in
+    let t = setup ~extra_defs:(String.Map.singleton spell.name spell) () in
+    Card_choice_test.cast t spell.name;
+    let tokens = List.filter (I.battlefield t) ~f:(fun o -> o.is_token) in
+    assert (List.length tokens = count);
+    t, tokens
+  ;;
+
+  let%test_unit "Role Reversal announces both targets before sacrificing its first target for mana" =
+    let t, tokens = with_treasures 1 in
+    let first = List.hd_exn tokens in
+    let other =
+      I.put_on_battlefield t ~owner:Seat_1 (mk_card ~types:[ Artifact ] "Other artifact")
+    in
+    let spell =
+      I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Sorcery ] ~colored:[ U; U; R ] "Role Reversal")
+    in
+    I.add_mana t Seat_0 (Color U) 2;
+    activate t ~target:(Permanent first.id) spell "Role Reversal";
+    assert (Zone.equal first.zone Battlefield && Zone.equal spell.zone Stack);
+    choose t [ "Other artifact" ];
+    assert (Zone.equal first.zone Outside_game);
+    I.resolve_all_stack t;
+    assert (Zone.equal spell.zone Graveyard && Seat.equal (eval t other).controller Seat_1)
+  ;;
+
+  let%test_unit "Untimely Malfunction can target a Treasure spent on its own cost" =
+    let t, tokens = with_treasures 2 in
+    let a = List.hd_exn tokens and b = List.last_exn tokens in
+    let spell =
+      I.put_in_hand t ~owner:Seat_0
+        (mk_card ~types:[ Instant ] ~generic:1 ~colored:[ R ] "Untimely Malfunction")
+    in
+    activate t spell "Untimely";
+    choose t [ "Destroy target artifact" ];
+    assert (Zone.equal a.zone Battlefield && Zone.equal b.zone Battlefield);
+    choose t [ sprintf "#%d)" (Ids.Card_instance_id.to_int a.id) ];
+    assert (Zone.equal a.zone Outside_game && Zone.equal b.zone Outside_game);
+    let item = List.hd_exn (I.stack_entries t) in
+    assert (Option.equal Action.Target.equal item.target (Some (Permanent a.id)));
+    I.resolve_all_stack t;
+    assert (Zone.equal spell.zone Graveyard && List.is_empty (I.stack_entries t))
+  ;;
+end
+
+let%test_unit "Emry grants one cast of this graveyard object, even for a free Bauble" =
+  let open Activation_test in
+  let t = setup () in
+  let emry = creature t "Emry, Lurker of the Loch" 1 in
+  let bauble = I.put_in_graveyard t ~owner:Seat_0 (mk_card ~types:[ Artifact ] "Mishra's Bauble") in
+  ignore (I.put_on_top_of_library t ~owner:Seat_0 (mk_card "Revealed") : Cr_object.t);
+  assert (Option.is_none (find t bauble "[GY]"));
+  activate t ~target:(Permanent bauble.id) emry "Enable casting";
+  I.resolve_all_stack t;
+  let second = I.put_in_graveyard t ~owner:Seat_0 (mk_card ~types:[ Artifact ] "Another artifact") in
+  emry.tapped <- false;
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  activate t ~target:(Permanent second.id) emry "Enable casting";
+  I.resolve_all_stack t;
+  assert (Option.is_some (find t second "[GY]"));
+  activate t bauble "[GY]";
+  I.resolve_all_stack t;
+  assert (Zone.equal bauble.zone Battlefield);
+  activate t ~target:(Player Seat_0) bauble "Sacrifice";
+  I.resolve_all_stack t;
+  choose t [ "Revealed" ];
+  assert (Zone.equal bauble.zone Graveyard && Option.is_none (find t bauble "[GY]"));
+  assert (Option.is_some (find t second "[GY]"));
+  I.set_phase t ~active:Seat_0 Cleanup;
+  ignore (Cr_engine.advance t : Engine_intf.Step_result.t);
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  assert (Option.is_none (find t second "[GY]"))
+;;
+
+let%test_unit "mandatory blocking fallback handles evasion, menace, and optional partners" =
+  let open Activation_test in
+  let check card ~helpers ~expected =
+    let t = setup () in
+    I.set_life t Seat_1 45;
+    let attacker = I.put_on_battlefield t ~owner:Seat_1 card in
+    let kharn = creature t "Khârn the Betrayer" 5 in
+    for _ = 1 to helpers do
+      ignore (put t (mk_card ~power:1 ~toughness:1 ~keywords:[ Reach ] "Ally") : Cr_object.t)
+    done;
+    I.set_hold_priority t Seat_0 false;
+    I.set_phase t ~active:Seat_1 Declare_attackers;
+    ignore (Cr_engine.advance t : Engine_intf.Step_result.t);
+    Cr_engine.apply_action t Seat_1 (Declare_attackers [ { attacker = attacker.id; defender = Seat_0 } ])
+    |> Result.ok_or_failwith;
+    let step = pass_until_phase_or_prompt t ~stop_on:(fun _ p ->
+      match p with Declare_blockers _ -> true | _ -> false)
+    in
+    match step with
+    | Needs_decision { seat = Seat_0; prompt = Declare_blockers _ as prompt; _ } ->
+      if expected > 0 then (
+        assert (Result.is_error (Cr_engine.apply_action t Seat_0 (Declare_blockers [])));
+        assert (List.is_empty (I.combat_blockers t)));
+      let fallback = Cr_engine.fallback_action t prompt in
+      assert (List.is_empty (I.combat_blockers t));
+      action t fallback;
+      let blocks = I.combat_blockers t in
+      assert (List.length blocks = expected);
+      if expected > 0 then
+        assert (List.exists blocks ~f:(fun (blocker, atk) ->
+          Ids.Card_instance_id.equal blocker kharn.id && Ids.Card_instance_id.equal atk attacker.id))
+    | _ -> failwith "Expected a declaration of blockers"
+  in
+  let menace = find_pod_card (load_playgroup_pod ()) "Elenda, Saint of Dusk" in
+  check (mk_card ~power:2 ~toughness:2 "Attacker") ~helpers:1 ~expected:1;
+  check menace ~helpers:1 ~expected:2;
+  check menace ~helpers:0 ~expected:0;
+  check (mk_card ~keywords:[ Flying ] ~power:2 ~toughness:2 "Flyer") ~helpers:1 ~expected:0
+;;

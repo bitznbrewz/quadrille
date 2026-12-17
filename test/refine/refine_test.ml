@@ -17,6 +17,46 @@ let load_aesi () =
   Decklist.of_file "../../decks/aesi_simic_ramp.txt" |> Or_error.ok_exn
 ;;
 
+let%test_unit "local and hybrid pilot diagnostics distinguish simultaneous elimination from a cap" =
+  let open Quadrille_protocol in
+  let open Quadrille_pod in
+  let capped =
+    Async.Thread_safe.block_on_async_exn (fun () ->
+      Match_runner.run_game
+        ~game_id:(Ids.Game_id.of_int 1)
+        ~seed:42
+        ~max_turns:1
+        ~enable_talk:false
+        ~decks:Quadrille_rules.Sample_decks.default_pod
+        ~agents:(List.map Seat.all ~f:(fun seat ->
+          seat, Heuristic_agent.create ~persona:Ramp_value ()))
+        ())
+    |> Result.ok_or_failwith
+  in
+  let draw =
+    { capped with outcome = Draw_turn_limit { max_turns = 1; surviving_seats = [] } }
+  in
+  let loop = { capped with outcome = Draw_loop_detected { state_hash = 7 } } in
+  let win = { capped with outcome = Winner Seat_0 } in
+  let dead : Refine.Types.Card_play_telemetry.t =
+    { card_name = "Stranded"; times_drawn = 1; times_cast = 0; times_stranded = 1 }
+  in
+  let assess ?(dead_cards = []) ?(failed_games = 0) matches =
+    Refine.Evaluator.pilot_diagnostics ~matches ~failed_games ~max_turns:1 ~dead_cards
+  in
+  let note = "No players survived in game 1 (seed 42)" in
+  let open Refine.Types.Stage_status in
+  [%test_eq: t * string list] (assess [ draw ]) (Passed, [ note ]);
+  [%test_eq: t * string list] (assess [ draw; win ]) (Passed, [ note ]);
+  [%test_eq: t * string list] (assess [ win ]) (Passed, []);
+  [%test_eq: t] (fst (assess [ capped ])) Warning;
+  [%test_eq: t] (fst (assess [ capped; draw ])) Warning;
+  [%test_eq: t] (fst (assess [ loop; draw ])) Warning;
+  [%test_eq: t] (fst (assess ~failed_games:1 [ draw ])) Warning;
+  [%test_eq: t] (fst (assess ~dead_cards:[ dead ] [ draw ])) Warning;
+  [%test_eq: t] (fst (assess ~dead_cards:(List.init 5 ~f:(Fn.const dead)) [ draw ])) Needs_refinement
+;;
+
 let%expect_test "Wilson 95% CI sanity" =
   let lo0, hi0 = Refine.Evaluator.wilson_ci95 ~wins:0 ~games:0 in
   let lo1, hi1 = Refine.Evaluator.wilson_ci95 ~wins:10 ~games:40 in
@@ -197,6 +237,7 @@ let%expect_test "Slice 1 + Stage 2 & Stage 3 on Cr_engine with injected deck + t
         ~max_turns:8
         ~base_seed:77
         ~concurrency:2
+        ~verify_replays:true
         aesi
       >>| Or_error.ok_exn
     in
@@ -210,9 +251,29 @@ let%expect_test "Slice 1 + Stage 2 & Stage 3 on Cr_engine with injected deck + t
         ~max_turns:8
         ~base_seed:88
         ~concurrency:2
+        ~verify_replays:true
         aesi
       >>| Or_error.ok_exn
     in
+    (* The default CLI output must surface warnings saved with either stage. *)
+    let warning = "Loop detector stopped game 2 (seed 78)" in
+    let revision : Refine.Types.Revision.t =
+      { version = 0; created_at_iso = ""; deck_name = aesi.name; deck_text = ""
+      ; applied_swaps = []; note = ""; stage_0 = None; stage_1 = None
+      ; stage_2 = Some { s2 with diagnostics = [ warning ] }
+      ; stage_3 = Some { s3 with diagnostics = [ "Pilot diagnostic" ] }
+      ; llm_critique = None; proposals = []
+      }
+    in
+    let summary =
+      Refine.Types.Session.format_summary
+        { id = "test"; deck_name = aesi.name; target_bracket = Bracket_3; locked_cards = []
+        ; benchmark_pod_path = None; engine = Cr_engine; primer = None; card_metadata = []
+        ; current_version = 0; revisions = [ revision ]
+        }
+    in
+    assert (String.is_substring summary ~substring:warning);
+    assert (String.is_substring summary ~substring:"Pilot diagnostic");
     printf
       "s2: engine=%s games=%d failed=%d ci_valid=%b dsl_total=%d\n"
       (Match_runner.Engine_kind.to_string s2.engine)

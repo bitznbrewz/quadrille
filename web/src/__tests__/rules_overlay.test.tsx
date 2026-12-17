@@ -1,0 +1,195 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { after, afterEach, beforeEach, describe, it } from 'node:test';
+import { JSDOM } from 'jsdom';
+import { act, type ReactNode } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { transformWithEsbuild } from 'vite';
+import { INITIAL_COMPILE_JOB_STATE } from '../components/CardCoverageWidget';
+import type { RulesLobbyPanelProps } from '../components/RulesOverlay';
+import type { BotEngine, RulesAction, RulesPrompt } from '../protocol';
+import { OCAML_RULES_PROMPT_FIXTURES, OCAML_SERVER_MSG_FIXTURES } from './ocaml_wire_fixtures.generated';
+
+// Flatten nested CSS for jsdom so layer assertions use the actual table stylesheet.
+const { code: css } = await transformWithEsbuild(
+  readFileSync(new URL('../styles.css', import.meta.url), 'utf8'),
+  'styles.css',
+  { loader: 'css', target: 'chrome100' },
+);
+const { window } = new JSDOM(`<!doctype html><style>${css}</style><div id="root"></div>`, {
+  url: 'http://localhost/',
+});
+const { document } = window;
+Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
+Object.defineProperty(globalThis, 'localStorage', { value: window.localStorage, configurable: true });
+// The table store and sound preferences read localStorage on first import.
+const { RulesLobbyPanel, RulesPromptOverlay, TargetPickerOverlay } = await import('../components/RulesOverlay');
+
+let root: Root;
+beforeEach(() => { root = createRoot(document.getElementById('root')!); });
+afterEach(() => { act(() => root.unmount()); });
+after(() => window.close());
+
+function render(node: ReactNode) {
+  act(() => root.render(node));
+}
+
+function button(selector: string) {
+  const el = document.querySelector<HTMLButtonElement>(selector);
+  assert.ok(el, `Missing button ${selector}`);
+  return el;
+}
+
+const rules = OCAML_SERVER_MSG_FIXTURES.find((msg) => msg[0] === 'Rules_state')![1];
+const view = OCAML_SERVER_MSG_FIXTURES.find((msg) => msg[0] === 'View')![1].view;
+const presets = OCAML_SERVER_MSG_FIXTURES.find((msg) => msg[0] === 'Bots')![1].presets;
+
+function lobby(seated: number, props: Partial<RulesLobbyPanelProps> = {}) {
+  const seats = Array.from({ length: seated }, (_, seat) => ({
+    ...rules.seats_readiness[0], seat, name: `Player ${seat + 1}`, coverage: null,
+  }));
+  render(
+    <RulesLobbyPanel
+      rulesState={{
+        ...rules, phase: ['Lobby'], seats_readiness: seats, can_start: seated >= 2,
+        start_blocker: seated < 2 ? 'Need at least 2 seated players' : null,
+      }}
+      maxSeats={4} mySeat={0} presets={presets} canManageBots addingBot={false} starting={false}
+      compileState={INITIAL_COMPILE_JOB_STATE}
+      onLoadPresetDeck={() => {}} onOpenDeckImport={() => {}} onAddBotSeat={() => {}}
+      onFillBotsAndStart={() => {}} onStartRulesGame={() => {}} onSwitchToManual={() => {}}
+      onCompileMissing={() => {}}
+      {...props}
+    />,
+  );
+}
+
+describe('rules lobby launch', () => {
+  it('starts solo with one click, using the chosen engine without manual bot setup', () => {
+    const fills: BotEngine[] = [];
+    const customized: number[] = [];
+    lobby(1, {
+      onFillBotsAndStart: (engine) => fills.push(engine),
+      onAddBotSeat: (seat) => customized.push(seat),
+    });
+    const fill = button('.rules-lobby-footer button.primary.rules-quickstart-btn');
+    assert.equal(window.getComputedStyle(fill.closest('.rules-lobby-footer')!).position, 'sticky');
+    assert.ok(parseFloat(window.getComputedStyle(fill).minHeight) >= 60);
+    assert.match(fill.textContent, /Fill Bots & Start/);
+    assert.match(fill.textContent, /3 open seats.*random bot decks and personalities.*immediately/);
+    assert.equal(fill.disabled, false);
+    assert.equal(document.querySelector('.rules-start-blocker, .rules-seat-open-act.primary'), null);
+    act(() => fill.click());
+    act(() => button('.rules-fill-bot-group button:last-child').click());
+    act(() => fill.click());
+    assert.deepEqual(fills, [['Heuristic'], ['Sparky_llm']]);
+    assert.deepEqual(customized, []);
+    act(() => button('.rules-seat-open-act').click());
+    assert.deepEqual(customized, [2]);
+  });
+
+  it('promotes starting with seated players only when the table is full', () => {
+    let starts = 0;
+    const onStartRulesGame = () => { starts++; };
+    lobby(3, { onStartRulesGame });
+    assert.match(button('.rules-quickstart-btn.primary').textContent, /1 open seat /);
+    act(() => button('.rules-start-btn:not(.primary)').click());
+    lobby(4, { onStartRulesGame });
+    assert.equal(document.querySelector('.rules-quickstart-btn, .rules-fill-bot-group'), null);
+    act(() => button('.rules-start-btn.primary').click());
+    assert.equal(starts, 2);
+  });
+
+  it('keeps the launch guards for missing decks, compilation and spectators', () => {
+    lobby(1, { rulesState: { ...rules, seats_readiness: [{ ...rules.seats_readiness[0], deck_valid: false }] } });
+    assert.ok(button('.rules-quickstart-btn').disabled);
+    lobby(1, { compileState: { ...INITIAL_COMPILE_JOB_STATE, active: true } });
+    assert.ok(button('.rules-quickstart-btn').disabled);
+    lobby(1, { mySeat: null, canManageBots: false });
+    assert.ok(button('.rules-quickstart-btn').disabled);
+    lobby(0, { mySeat: null });
+    assert.equal(button('.rules-quickstart-btn').disabled, false);
+  });
+
+  it('prevents a second launch or engine change while the server prepares decks', () => {
+    lobby(2, { starting: true });
+    assert.match(document.querySelector('.rules-start-blocker')!.textContent, /Starting the game/);
+    for (const selector of ['.rules-quickstart-btn', '.rules-start-btn', '.rules-fill-bot-group button', '.rules-seat-open-act']) {
+      assert.ok(button(selector).disabled);
+    }
+  });
+});
+
+function layer(selector: string) {
+  const element = document.querySelector(selector);
+  assert.ok(element, `Missing layer ${selector}`);
+  return Number(window.getComputedStyle(element).zIndex);
+}
+
+describe('rules prompt layers', () => {
+  const promptProps = { view, catalog: new Map(), mySeat: 0, formFactor: 'compact-portrait' } as const;
+  const board = (
+    <>
+      <div className="arena-mid-ribbon"><div className="stack-strip" /></div>
+      <div className="compact-hud-bar" /><div className="compact-right-rail" />
+      <div className="compact-hand-slot" /><div className="compact-stack-sheet" />
+      <div className="side-panel" /><div className="ctx-menu" /><div className="card-zoom" />
+    </>
+  );
+
+  it('portals the decision above the board and preserves the submitted card order', () => {
+    const actions: RulesAction[] = [];
+    const prompt: RulesPrompt = ['Choose_options', {
+      header: 'Order the top three cards, top first', min_choices: 3, max_choices: 3, options: ['A', 'B', 'C'],
+    }];
+    render(
+      <div className="ff-compact-portrait">
+        <div className="table-main is-table-active">
+          {board}
+          <div className="self-area-wrap">
+            <RulesPromptOverlay {...promptProps} prompt={prompt} onRulesAction={(a) => actions.push(a)} />
+          </div>
+        </div>
+      </div>,
+    );
+    assert.ok(document.querySelector('body > .modal-backdrop > .rules-choice-modal[aria-modal="true"]'));
+    const modal = layer('.modal-backdrop');
+    for (const selector of ['.arena-mid-ribbon', '.compact-hud-bar', '.compact-right-rail',
+      '.compact-hand-slot', '.compact-stack-sheet', '.side-panel', '.ctx-menu']) {
+      assert.ok(modal > layer(selector), `Decision must cover ${selector}`);
+    }
+    const confirm = button('.rules-choice-modal .modal-footer button');
+    assert.ok(confirm.disabled);
+    for (const n of [3, 1, 2]) act(() => button(`.rules-option-btn:nth-child(${n})`).click());
+    act(() => confirm.click());
+    assert.deepEqual(actions, [['Choose_option_indices', { indices: [2, 0, 1] }]]);
+  });
+
+  it('retains the compact opening hand layout and lets cards preview over it', () => {
+    const opening = OCAML_RULES_PROMPT_FIXTURES.find((p) => p[0] === 'Opening_hand')!;
+    render(<><div className="self-area-wrap">
+      <RulesPromptOverlay {...promptProps} prompt={opening} onRulesAction={() => {}} />
+    </div><div className="card-zoom" /></>);
+    const sheet = document.querySelector('body > .opening-hand-backdrop > .opening-hand-sheet');
+    assert.ok(sheet);
+    assert.equal(window.getComputedStyle(sheet).maxHeight, '100dvh');
+    assert.ok(layer('.card-zoom') > layer('.opening-hand-backdrop'));
+  });
+
+  it('places target and combat actions above the compact stack sheet and hand', () => {
+    render(
+      <div className="ff-compact-portrait">
+        <div className="table-main is-table-active">
+          {board}
+          <TargetPickerOverlay {...promptProps} compact cardName="Spell" choices={[]} selectedIndex={null}
+            onSelectIndex={() => {}} onConfirm={() => {}} onCancel={() => {}} />
+          {OCAML_RULES_PROMPT_FIXTURES.filter((p) => p[0] === 'Declare_attackers' || p[0] === 'Declare_blockers')
+            .map((p) => <RulesPromptOverlay key={p[0]} {...promptProps} prompt={p} onRulesAction={() => {}} />)}
+        </div>
+      </div>,
+    );
+    for (const bar of ['.target-picker-bar', '.combat-attack-bar', '.combat-block-bar']) {
+      assert.ok(layer(bar) > Math.max(layer('.compact-stack-sheet'), layer('.compact-hand-slot')));
+    }
+  });
+});

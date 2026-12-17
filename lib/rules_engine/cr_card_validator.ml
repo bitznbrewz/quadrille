@@ -70,19 +70,6 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       then add_auto_pick "keyword.Storm (targeted)"
     | _ -> ()
   in
-  let check_land_etb ~label = function
-    | Dsl.Land_etb_condition.Shock_pay_2_life ->
-      add_auto_pick (label ^ ".Shock_pay_2_life")
-    | Bolt_pay_3_life -> add_auto_pick (label ^ ".Bolt_pay_3_life")
-    | Always_untapped
-    | Always_tapped
-    | Untapped_if_two_or_more_opponents
-    | Untapped_if_two_or_more_other_lands
-    | Untapped_if_two_or_fewer_other_lands
-    | Untapped_if_controls_basic_type _
-    | Untapped_if_two_or_more_basic_lands
-    | Untapped_if_three_or_more_other_islands -> ()
-  in
   let check_token_spec ~label (tok : Dsl.Token_spec.t) =
     if String.is_empty (String.strip tok.name)
     then add_error (sprintf "%s.name must not be empty" label);
@@ -107,6 +94,11 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       match eff with
       | Nop
       | Draw_x
+      | Gain_life_x
+      | Prevent_combat_damage_this_turn
+      | Gain_experience
+      | Each_player_sacrifices_creature
+      | Put_creatures_from_hand
       | Each_player_draws_x
       | Exile_target
       | Exile_target_and_gain_power_life
@@ -114,6 +106,9 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       | Tuck_target_to_library
       | Board_wipe_creatures _
       | Board_exile_by_type _
+      | Return_controlled_land
+      | Bounce_attackers
+      | Mana_geyser
       | Board_bounce_nonland _
       | Each_opp_mills_hand_size
       | Untap_self
@@ -152,6 +147,8 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
             ~label:(sprintf "%s[%d]" label i)
             sub)
       | Draw n -> check_nonneg ~label:(label ^ ".Draw") n
+      | Additional_land_drops_this_turn n ->
+        check_nonneg ~label:(label ^ ".Additional_land_drops_this_turn") n
       | Each_player_draws n -> check_nonneg ~label:(label ^ ".Each_player_draws") n
       | Target_player_draws n -> check_nonneg ~label:(label ^ ".Target_player_draws") n
       | Gain_life n -> check_nonneg ~label:(label ^ ".Gain_life") n
@@ -166,12 +163,16 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       | Drain_each_opponent n -> check_nonneg ~label:(label ^ ".Drain_each_opponent") n
       | Drain_affected_player n ->
         check_nonneg ~label:(label ^ ".Drain_affected_player") n
+      | Deal_damage_to_affected_player n ->
+        check_nonneg ~label:(label ^ ".Deal_damage_to_affected_player") n
       | Deal_damage_to_target n ->
         check_nonneg ~label:(label ^ ".Deal_damage_to_target") n
       | Deal_damage_each_opponent n ->
         check_nonneg ~label:(label ^ ".Deal_damage_each_opponent") n
       | Deal_damage_each_opp_and_creatures n ->
         check_nonneg ~label:(label ^ ".Deal_damage_each_opp_and_creatures") n
+      | Deal_damage_each_creature n ->
+        check_nonneg ~label:(label ^ ".Deal_damage_each_creature") n
       | Deal_damage_each_opp_creature n ->
         check_nonneg ~label:(label ^ ".Deal_damage_each_opp_creature") n
       | Destroy_target_and_give_token tok ->
@@ -212,13 +213,16 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       | Add_counters_self (_, n) -> check_nonneg ~label:(label ^ ".Add_counters_self") n
       | Add_counters_target (_, n) ->
         check_nonneg ~label:(label ^ ".Add_counters_target") n
+      | Pump_self_eot (p, t) ->
+        check_signed_pt ~label:(label ^ ".Pump_self_eot.power") p;
+        check_signed_pt ~label:(label ^ ".Pump_self_eot.toughness") t
       | Pump_target_eot (p, t) ->
         check_signed_pt ~label:(label ^ ".Pump_target_eot.power") p;
         check_signed_pt ~label:(label ^ ".Pump_target_eot.toughness") t
       | Pump_all_own_creatures { power; toughness; permanent_counters = _ } ->
         check_signed_pt ~label:(label ^ ".Pump_all_own_creatures.power") power;
         check_signed_pt ~label:(label ^ ".Pump_all_own_creatures.toughness") toughness
-      | Search_land_to_battlefield _ -> add_auto_pick "Search_land_to_battlefield"
+      | Search_land_to_battlefield _ -> ()
       | Search_basic_to_hand (_, n) ->
         check_nonneg ~label:(label ^ ".Search_basic_to_hand") n;
         add_auto_pick "Search_basic_to_hand"
@@ -263,8 +267,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
             (sprintf
                "%s.Search_library cannot put Instant or Sorcery cards onto the \
                 Battlefield (CR 304.4 / 307.4)"
-               label);
-        add_auto_pick "Search_library"
+               label)
       | Each_opp_discards n ->
         check_nonneg ~label:(label ^ ".Each_opp_discards") n;
         add_auto_pick "Each_opp_discards"
@@ -317,10 +320,21 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
         | Mystic_forge_exile_top
         | Grasp_of_fate_etb
         | Golbez_end_step
+        | Aurelia_attack
+        | Battle_cry
+        | Assemble_the_legion
+        | Hour_of_reckoning
+        | Heroic_intervention
+        | Meren_end_step
+        | Overwhelming_stampede
+        | Craterhoof_etb
+        | End_raze_etb
+        | Goreclaw_attack
         | Astarion_end_step
         | Zedruu_upkeep
         | Wound_reflection_end_step
         | Lunar_convocation_end_step
+        | Prevent_opponents_life_gain
         | Witch_of_the_moors_end_step
         | Haliya_end_step
         | Bolas_citadel_drain
@@ -333,6 +347,8 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
         | Teferis_protection
         | Clever_concealment
         | Dawns_truce
+        | Exsanguinate
+        | Fevered_visions_end_step
         | Debt_to_the_deathless
         | Batwing_brume
         | Promise_of_loyalty
@@ -417,8 +433,6 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
   in
   (* Top-level Card_def fields *)
   Option.iter def.mana_cost_override ~f:(check_mana_cost ~label:"mana_cost_override");
-  check_land_etb ~label:"land_etb" def.land_etb;
-  Option.iter def.mdfc_land ~f:(fun m -> check_land_etb ~label:"mdfc_land.etb" m.etb);
   check_len ~label:"extra_keywords" ~max:16 def.extra_keywords;
   List.iter def.extra_keywords ~f:(check_keyword ~label:"extra_keywords");
   Option.iter def.additional_life_or_discard ~f:(fun n ->
@@ -488,6 +502,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
     | Simple_colors _
     | Pain _
     | Horizon _
+    | Fixed_pair _
     | Signet _
     | Filter _
     | Command_tower
@@ -508,8 +523,11 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
             label)
      | _ -> ());
     (match tr.condition with
-     | Always | Opp_lost_at_least_2_life_this_turn -> ()
-     | Self_has_at_least_counters (_, n) ->
+     | Always | Controller_gained_three_life | Opp_lost_at_least_2_life_this_turn
+     | Self_is_untapped | Self_power_below_mana_spent | Controller_gained_life
+     | Controller_gained_and_lost_life | Controller_controls_four_or_more_artifacts
+     | Controller_controls_power_four_or_more | Affected_player_controls_more_lands -> ()
+     | Self_has_at_least_counters (_, n) | Self_has_fewer_than_counters (_, n) ->
        check_nonneg ~label:(label ^ ".condition.count") n);
     (match tr.optional_payment with
      | None | Some (Controller_may_pay_hybrid_to_resolve _) -> ()
@@ -594,6 +612,13 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
            "%s uses card-specific hardcoded Static_def %s"
            label
            (Sexp.to_string (Dsl.Static_def.sexp_of_t forbidden)))
+    | Opponent_spell_tax n -> check_nonneg ~label:(label ^ ".Opponent_spell_tax") n
+    | Uncounterable_creatures min_power ->
+      Option.iter min_power ~f:(check_nonneg ~label:(label ^ ".Uncounterable_creatures"))
+    | Cost_reduction_power_four_or_more n ->
+      check_nonneg ~label:(label ^ ".Cost_reduction_power_four_or_more") n
+    | Must_attack | Cant_block | Cant_be_countered | Cost_reduction_creature_count
+    | Cost_reduction_own_power -> ()
     | Attack_tax_fixed n -> check_nonneg ~label:(label ^ ".Attack_tax_fixed") n
     | Cost_reduction_instants_sorceries n ->
       check_nonneg ~label:(label ^ ".Cost_reduction_instants_sorceries") n

@@ -185,7 +185,7 @@ def audit(
         has_draw = "(Card_draw " in abilities or "(Landfall_draw " in abilities
         has_tutor = "(Tutor " in abilities
         has_inter = "(Interaction " in abilities
-        has_tapped = "Enters_tapped" in abilities
+        has_tapped = bool(re.search(r"\bEnters_tapped\b", abilities))
         if abilities:
             stats["with_abilities"] += 1
         stats["mana"] += int(has_mana)
@@ -217,7 +217,10 @@ def audit(
         if is_land and "{t}: add" in olow and not has_mana:
             flags["missed_tap_add_mana_land"].append((name, snippet))
         entry = cc.conditional_land_tapped(olow) if is_land else None
-        if entry is not None and has_tapped != entry:
+        dual = cc.dual_land_abilities(name, oracle) if is_land else None
+        if dual and any(cc.ability_to_sexp(ab) not in abilities for ab in dual):
+            flags["conditional_land_entry"].append((name, snippet))
+        elif entry is not None and has_tapped != entry:
             flags["conditional_land_entry"].append((name, snippet))
         if has_ramp and "(basic_only true)" in abilities and nonbasic_search:
             flags["nonbasic_ramp_marked_basic_only"].append((name, snippet))

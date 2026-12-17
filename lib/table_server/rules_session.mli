@@ -171,8 +171,8 @@ val project_view_interned
   -> View.t * Card_catalog_entry.t list
 
 (** Project the Rules-Enforced prompt, priority, mana, and combat metadata for [viewer].
-    [pending_prompt] and [playable_card_ids] are populated ONLY when [viewer] is the
-    currently awaiting seat. *)
+    Each undecided seat receives its own opening prompt. After mulligans only
+    the currently awaiting seat receives a prompt and playable card IDs. *)
 val project_rules_state
   :  viewer:Viewer.t
   -> seats_readiness:Protocol.Rules_seat_readiness.t list
@@ -182,7 +182,8 @@ val project_rules_state
 
 (** Advance the rules engine through auto-passes, table-talk windows, and bot turns
     until a human decision is needed, a bot is paused, the session is closed, or
-    the game finishes. Serialized against re-entrancy. *)
+    the game finishes. All unpaused bots complete opening decisions independently
+    of the humans and paused bots. Serialized against re-entrancy. *)
 val advance_until_human_or_done : t -> unit Deferred.t
 
 (** Trigger [advance_until_human_or_done] asynchronously without blocking the caller. *)

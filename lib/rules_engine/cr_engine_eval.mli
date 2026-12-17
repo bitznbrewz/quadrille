@@ -10,6 +10,10 @@ val is_effect_currently_active : t -> Cr_layers.Continuous_effect.t -> bool
 val eval_cache_key_now : t -> eval_cache_key
 val evaluate_battlefield : t -> Evaluated_characteristics.t Ids.Card_instance_id.Map.t
 
+(** Evaluate a prospective entrant alongside the current battlefield, without
+    changing either the game state or its cached battlefield evaluation. *)
+val evaluate_entry : t -> Cr_object.t -> Evaluated_characteristics.t
+
 val has_active_static
   :  t
   -> ?controller:Seat.t
@@ -24,11 +28,21 @@ val collect_replacement_rules
   -> unit
   -> Cr_replacement.Rule.t list
 
+val counter_mana_ability
+  : Cr_card_dsl.Card_def.t -> (Counter_kind.t * int * Mana_symbol.t * int) option
+
 val untapped_mana_sources
   :  ?exclude_ids:Ids.Card_instance_id.Set.t
   -> t
   -> Seat.t
   -> Cr_mana.Mana_source.t list
+
+val can_equip
+  :  t
+  -> Evaluated_characteristics.t Ids.Card_instance_id.Map.t
+  -> Cr_object.t
+  -> Ids.Card_instance_id.t
+  -> bool
 
 val is_planeswalker_obj : t -> Cr_object.t -> bool
 val is_artifact_permanent : t -> Cr_object.t -> Evaluated_characteristics.t -> bool

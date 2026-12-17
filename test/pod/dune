@@ -1,6 +1,7 @@
 (library
  (name quadrille_pod_test)
- (inline_tests)
+ (inline_tests
+  (deps (file ../../data/playgroup_pod.json)))
  (libraries
   async
   core

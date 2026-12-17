@@ -65,6 +65,51 @@ let state_progress_hash t =
     , bf_hash )
 ;;
 
+(* Recheck the candidates when the prompt is shown. A player may have
+   left the game since this choice was queued (CR 800.4a). *)
+let prompt_for_target t (stack_id, seat, label, offered) : Engine_intf.Step_result.t option =
+  let matches item = Ids.Stack_item_id.equal item.stack_id stack_id in
+  match List.find t.stack ~f:matches with
+  | None -> None
+  | Some item ->
+    let legal = primary_candidates t item in
+    let candidates = List.filter offered ~f:(List.mem legal ~equal:Action.Target.equal) in
+    let mode =
+      match item.kind with
+      | Triggered { eff = Astarion_end_step; _ } -> `Feed_or_friends
+      | Triggered tr when optional_target tr -> `Up_to_one
+      | Spell _ -> `Copy
+      | Triggered _ | Activated _ -> `Required
+    in
+    if List.is_empty candidates || not (player t seat).alive
+    then (
+      (* CR 603.3d. Optional triggers can resolve with zero targets.
+         A spell copy with no alternatives keeps its original target. *)
+      if Poly.equal mode `Required then t.stack <- List.filter t.stack ~f:(Fn.non matches);
+      None)
+    else (
+      let describe = function
+        | Action.Target.Player s -> Seat.to_string s
+        | Permanent id ->
+          sprintf "%s (#%d)" (Cr_object.current_face (obj_exn t id)).name (Ids.Card_instance_id.to_int id)
+        | Stack_item id -> sprintf "Stack #%d" (Ids.Stack_item_id.to_int id)
+      in
+      let header, min_choices, options =
+        match mode with
+        | `Feed_or_friends ->
+          ( "Astarion — choose Feed or Friends"
+          , 1
+          , List.map candidates ~f:(fun c -> "Feed — " ^ describe c) @ [ "Friends" ] )
+        | `Up_to_one | `Required | `Copy ->
+          ( sprintf "Choose target for %s" label
+          , (match mode with `Up_to_one -> 0 | _ -> 1)
+          , List.map candidates ~f:describe )
+      in
+      let prompt = Action.Prompt_kind.Choose_options { header; min_choices; max_choices = 1; options } in
+      t.pending_prompt <- Some (seat, prompt);
+      t.pending_continuation <- Some (Choose_trigger_target { stack_id; candidates });
+      Some (Needs_decision { seat; tier = Tier_2_strategic; prompt }))
+;;
 
 let rec advance_inner t : Engine_intf.Step_result.t =
   run_sbas_and_flush t;
@@ -90,95 +135,19 @@ let rec advance_inner t : Engine_intf.Step_result.t =
           in
           Needs_decision { seat; tier; prompt }
         | None ->
-          (* CR 103.4–103.5c: Opening hand London Mulligan rounds before Turn 1 *)
-          (match t.opening with
-           | Some op ->
-             (match op.queue with
-              | seat :: rest ->
-                op.queue <- rest;
-                let seat_int = Seat.to_int seat in
-                let m = op.mulls.(seat_int) in
-                let hand_len = List.length (player t seat).hand in
-                let can_mull = Opening.can_mulligan ~free_first:op.free_first ~hand_len m in
-                let options = if can_mull then [ "Keep"; "Mulligan" ] else [ "Keep" ] in
-                let prompt =
-                  Action.Prompt_kind.Choose_options
-                    { header = "Opening hand: keep or mulligan?"
-                    ; min_choices = 1
-                    ; max_choices = 1
-                    ; options
-                    }
-                in
-                t.pending_prompt <- Some (seat, prompt);
-                t.pending_continuation <- Some (Opening_keep_or_mull { seat });
-                t.decisions_requested <- t.decisions_requested + 1;
-                t.tier_2_decisions <- t.tier_2_decisions + 1;
-                Needs_decision { seat; tier = Tier_2_strategic; prompt }
-              | [] ->
-                if not (List.is_empty op.to_mull)
-                then (
-                  let mulling_seats = List.rev op.to_mull in
-                  op.to_mull <- [];
-                  List.iter mulling_seats ~f:(fun s ->
-                    let p = player t s in
-                    List.iter p.hand ~f:(fun id ->
-                      let o = obj_exn t id in
-                      o.zone <- Library;
-                      o.visibility <- Hidden_from_all);
-                    let combined = p.hand @ p.library in
-                    p.hand <- [];
-                    let shuffled = shuffle_ids t.rng combined in
-                    let drawn, rest_lib = split_n shuffled 7 in
-                    p.library <- rest_lib;
-                    List.iter drawn ~f:(fun id ->
-                      let o = obj_exn t id in
-                      o.zone <- Hand;
-                      o.visibility <- Only [ s ];
-                      p.hand <- id :: p.hand;
-                      ignore
-                        (emit t (Card_drawn { seat = s; card_name_private = o.oracle.name })
-                         : Ids.Event_seq.t)));
-                  op.queue <- mulling_seats;
-                  advance_inner t)
-                else (
-                  t.opening <- None;
-                  ignore
-                    (emit t (Turn_started { turn = 1; active = t.active_seat })
-                     : Ids.Event_seq.t);
-                  advance_inner t))
-           | None ->
-           (* Dequeue any pending trigger target selection before giving priority *)
+          (* The last keep clears all opening prompts immediately. Keep the
+             Turn_started event at the next advance, before the first untap. *)
+          if t.pending_first_turn
+          then (
+            t.pending_first_turn <- false;
+            ignore (emit t (Turn_started { turn = 1; active = t.active_seat }) : Ids.Event_seq.t));
+          (* Dequeue any pending trigger target selection before giving priority *)
           (match t.pending_target_choices with
-           | (stack_id, ctrl, label, cands) :: rest_tc ->
-             t.pending_target_choices <- rest_tc;
-             let still_on_stack =
-               List.exists t.stack ~f:(fun s -> Ids.Stack_item_id.equal s.stack_id stack_id)
-             in
-             if (not still_on_stack) || not (player t ctrl).alive
-             then advance_inner t
-             else (
-               let describe_target = function
-                 | Action.Target.Player s -> Seat.to_string s
-                 | Permanent pid ->
-                   (match find_obj t pid with
-                    | Some o -> sprintf "%s (#%d)" (Cr_object.current_face o).name (Ids.Card_instance_id.to_int pid)
-                    | None -> sprintf "Permanent #%d" (Ids.Card_instance_id.to_int pid))
-                 | Stack_item sid -> sprintf "Stack #%d" (Ids.Stack_item_id.to_int sid)
-               in
-               let astarion = String.equal label "Astarion end step" in
-               let prompt =
-                 Action.Prompt_kind.Choose_options
-                   { header = (if astarion then "Astarion — choose Feed or Friends" else sprintf "Choose target for %s" label)
-                   ; min_choices = (if String.equal label "Loran destroy artifact/enchantment" || String.equal label "Witch of the Moors end step" then 0 else 1)
-                   ; max_choices = 1
-                   ; options = (if astarion then
-                       List.map cands ~f:(fun c -> "Feed — " ^ describe_target c) @ [ "Friends" ]
-                       else List.map cands ~f:describe_target)
-                   }
-               in
-               t.pending_prompt <- Some (ctrl, prompt);
-               t.pending_continuation <- Some (Choose_trigger_target { stack_id; candidates = cands });
-               Needs_decision { seat = ctrl; tier = Tier_2_strategic; prompt })
+           | choice :: rest ->
+             t.pending_target_choices <- rest;
+             (match prompt_for_target t choice with
+              | None -> advance_inner t
+              | Some decision -> decision)
            | [] ->
              let h = state_progress_hash t in
              let count = Hashtbl.find t.state_hash_counts h |> Option.value ~default:0 in
@@ -201,15 +170,19 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                  their first draw step; in 3+ player multiplayer games, they draw. *)
               let skip_first_turn_draw =
                 t.turn = 1
+                && Option.is_none t.resume_turn
                 && List.length t.seats = 2
                 && Option.equal Seat.equal (List.hd t.seats) (Some t.active_seat)
               in
-              if not skip_first_turn_draw then draw_one t t.active_seat;
-              fire_triggers_for_event
-                t
-                ~event:On_each_draw_step
-                ~default_target:(Some (Action.Target.Player t.active_seat))
-                ();
+              (* CR 800.4j. A playerless draw step has no player to
+                 draw or to satisfy “each player's draw step”. *)
+              if (player t t.active_seat).alive then (
+                if not skip_first_turn_draw then draw_one t t.active_seat;
+                fire_triggers_for_event
+                  t
+                  ~event:On_each_draw_step
+                  ~event_subject:(Some (Action.Target.Player t.active_seat))
+                  ());
               run_sbas_and_flush t;
               (match check_game_over t with
                | Some o -> Finished o
@@ -252,7 +225,7 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                 (* CR 508.8: If no creatures are declared as attackers, skip Declare_blockers & Combat_damage *)
                 t.phase <- End_combat;
                 t.consecutive_passes <- 0;
-                t.priority_seat <- t.active_seat;
+                t.priority_seat <- first_priority_seat t;
                 ignore
                   (emit t (Phase_changed { turn = t.turn; active = t.active_seat; phase = End_combat })
                    : Ids.Event_seq.t);
@@ -285,7 +258,7 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                  (* CR 509.2–509.4: All defenders finished declaring blockers -> priority round before Combat_damage! *)
                  t.combat.blockers_declared <- true;
                  t.consecutive_passes <- 0;
-                 t.priority_seat <- t.active_seat;
+                 t.priority_seat <- first_priority_seat t;
                  run_sbas_and_flush t;
                  run_priority_step t
                | def_seat :: rest ->
@@ -327,19 +300,25 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                  (* CR 510.3–510.4: Priority round after each Combat_damage step (both first-strike
                     and regular damage steps) for triggers & instants! *)
                  t.consecutive_passes <- 0;
-                 t.priority_seat
-                 <- (if (player t t.active_seat).alive
-                     then t.active_seat
-                     else Option.value (next_alive_seat t t.active_seat) ~default:t.active_seat);
+                 t.priority_seat <- first_priority_seat t;
                  run_priority_step t)
-            | Cleanup ->
+            | Cleanup when not t.cleanup_priority ->
               advance_phase t;
               advance_inner t
-            | _ -> run_priority_step t)))))
+            | _ -> run_priority_step t))))
 
 and run_priority_step t =
   let seat = t.priority_seat in
-  if not (player t seat).alive
+  (* Turn-based actions (notably combat damage to Khârn) may themselves
+     require a choice. Complete those decisions before offering priority. *)
+  if Option.is_some t.pending_prompt || not (List.is_empty t.pending_target_choices)
+  then advance_inner t
+  else if t.consecutive_passes > 0 && t.consecutive_passes >= List.length (alive_seats t)
+  then (
+    (* The last player yet to pass may have left with priority. *)
+    if List.is_empty t.stack then advance_phase t else resolve_top_of_stack t;
+    advance_inner t)
+  else if not (player t seat).alive
   then (
     t.priority_seat <- Option.value (next_alive_seat t seat) ~default:t.active_seat;
     advance_inner t)
@@ -382,9 +361,10 @@ and run_priority_step t =
 let advance t =
   let res = advance_inner t in
   (* Count a decision once when delivered, including prompts created during
-     resolution. Viewing it again or retrying a rejected action is free. *)
+     resolution. Opening decisions are offered to all seats when their hands
+     change, independently of how often a sequential driver calls [advance]. *)
   (match res with
-   | Needs_decision { tier; _ } when not t.prompt_reported ->
+   | Needs_decision { tier; _ } when Option.is_none t.opening && not t.prompt_reported ->
      t.prompt_reported <- true;
      t.decisions_requested <- t.decisions_requested + 1;
      (match tier with
@@ -399,6 +379,173 @@ let advance t =
 (* ========================================================================= *)
 (*  Action Execution (`apply_action`)                                        *)
 (* ========================================================================= *)
+
+let kharn (ev : Evaluated_characteristics.t) =
+  String.equal ev.name "Khârn the Betrayer" && not ev.abilities_removed
+;;
+
+let defending_planeswalkers t ~eval defender =
+  List.filter t.battlefield ~f:(fun id ->
+    let obj = obj_exn t id in
+    not obj.phased_out
+    && Option.exists (Map.find eval id) ~f:(fun (ev : Evaluated_characteristics.t) ->
+         Seat.equal ev.controller defender && (lookup_def t (Cr_object.current_face obj)).is_planeswalker))
+;;
+
+(* CR 508.1d, 701.38. Never force a player to pay to attack. A planeswalker
+   can satisfy a plain attack requirement even behind a Ghostly Prison.
+   Goad additionally requires attacking a different player if possible. *)
+let required_defenders t ~eval ~legal_defenders (o : Cr_object.t) (ev : Evaluated_characteristics.t) =
+  let must_attack =
+    Option.is_some o.goaded_by || kharn ev
+    || (not ev.abilities_removed
+        && List.mem (lookup_def t (Cr_object.current_face o)).statics Must_attack
+             ~equal:Dsl.Static_def.equal)
+  in
+  if not must_attack then [] else
+    List.filter legal_defenders ~f:(fun d ->
+      not (List.mem ev.cant_attack_seats d ~equal:Seat.equal)
+      && (attack_tax_against t ~defender:d ~num_attackers:1 = 0
+          || (Option.is_none o.goaded_by
+              && not (List.is_empty (defending_planeswalkers t ~eval d))
+              && attack_tax_against_planeswalker t ~defender:d ~num_attackers:1 = 0)))
+;;
+
+let mandatory_attacks t ~eligible_attackers ~legal_defenders =
+  let eval = evaluate_battlefield t in
+  List.filter_map eligible_attackers ~f:(fun attacker ->
+    let open Option.Let_syntax in
+    let%bind o = find_obj t attacker in
+    let%bind ev = Map.find eval attacker in
+    let free = required_defenders t ~eval ~legal_defenders o ev in
+    let%map defender =
+      Option.first_some
+        (List.find free ~f:(fun d -> not (Option.equal Seat.equal o.goaded_by (Some d))))
+        (List.hd free)
+    in
+    ({ attacker; defender } : Action.Attack_assignment.t))
+;;
+
+(* CR 509.1b–c. The currently supported evasion restrictions give nested
+   sets of blockers (ground, flying, unblockable). All compulsory blockers
+   that can block can therefore share one attacker. Prefer a plan needing
+   no optional creature, adding one legal partner only for menace. *)
+let block_requirements t ~incoming_attackers ~eligible_blockers =
+  let eval = evaluate_battlefield t in
+  let required = List.filter eligible_blockers ~f:(fun id ->
+    Option.exists (Map.find eval id) ~f:kharn)
+  in
+  if List.is_empty required then [], []
+  else
+    List.fold incoming_attackers ~init:([], []) ~f:(fun ((prev, plan) as best) attacker ->
+      match Map.find eval attacker with
+      | None -> best
+      | Some attacker_ev ->
+        let legal id =
+          match find_obj t id, Map.find eval id with
+          | Some blocker, Some blocker_ev -> can_block ~blocker ~blocker_ev ~attacker_ev
+          | _ -> false
+        in
+        let must = List.filter required ~f:legal in
+        let blockers =
+          match must with
+          | [ only ] when Evaluated_characteristics.has_keyword attacker_ev Menace ->
+            (match List.find eligible_blockers ~f:(fun id ->
+                     not (Ids.Card_instance_id.equal id only) && legal id) with
+             | None -> []
+             | Some partner -> [ only; partner ])
+          | _ -> must
+        in
+        if List.is_empty blockers || List.length must < List.length prev
+           || (List.length must = List.length prev && List.length blockers >= List.length plan)
+        then best
+        else
+          must, List.map blockers ~f:(fun blocker ->
+            ({ blocker; attacker } : Action.Block_assignment.t)))
+;;
+
+let fallback_action t (prompt : Action.Prompt_kind.t) : Action.t =
+  match prompt with
+  | Priority _ -> Pass { standing_yield = None }
+  | Declare_attackers { eligible_attackers; legal_defenders } ->
+    Declare_attackers (mandatory_attacks t ~eligible_attackers ~legal_defenders)
+  | Declare_blockers { incoming_attackers; eligible_blockers } ->
+    Declare_blockers (snd (block_requirements t ~incoming_attackers ~eligible_blockers))
+  | Choose_options { min_choices; options; _ } ->
+    Choose_option_indices (List.init (Int.min min_choices (List.length options)) ~f:Fn.id)
+;;
+
+let valid_option_indices ~min_choices ~max_choices ~option_count indices =
+  let n = List.length indices in
+  n >= min_choices
+  && n <= max_choices
+  && List.for_all indices ~f:(fun i -> i >= 0 && i < option_count)
+  && List.length (List.dedup_and_sort indices ~compare:Int.compare) = n
+;;
+
+let apply_opening_action t (op : Opening.t) seat (action : Action.t) =
+  let idx = Seat.to_int seat in
+  let p = player t seat in
+  let put_in_library ids =
+    List.iter ids ~f:(fun id ->
+      let o = obj_exn t id in
+      o.zone <- Library;
+      o.visibility <- Hidden_from_all)
+  in
+  let keep ~bottomed =
+    op.stage.(idx) <- Kept;
+    ignore
+      (emit t (Opening_hand_kept { seat; hand_size = List.length p.hand; bottomed })
+       : Ids.Event_seq.t)
+  in
+  let result =
+    match Inspect.opening_prompt t seat, action with
+    | None, _ -> reject t seat "No opening decision for this seat"
+    | ( Some (Keep_or_mull { bottom_if_keep; hand_card_ids; _ })
+      , Choose_option_indices [ 0 ] ) ->
+      if bottom_if_keep = 0
+      then keep ~bottomed:0
+      else op.stage.(idx) <- Bottom { hand = hand_card_ids; count = bottom_if_keep };
+      Ok ()
+    | ( Some (Keep_or_mull { can_mulligan; mulligans_taken; next_mulligan_free; _ })
+      , Choose_option_indices [ 1 ] ) ->
+      if not can_mulligan
+      then reject t seat "Cannot mulligan further"
+      else (
+        let mulligans_taken = mulligans_taken + 1 in
+        op.mulls.(idx) <- mulligans_taken;
+        ignore
+          (emit t (Mulligan_taken { seat; mulligans_taken; free = next_mulligan_free })
+           : Ids.Event_seq.t);
+        put_in_library p.hand;
+        p.library <- shuffle_ids t.rng (p.hand @ p.library);
+        p.hand <- [];
+        draw_opening_hand t seat;
+        Ok ())
+    | Some (Bottom { hand_card_ids; bottom_count; _ }), Choose_option_indices indices
+      when valid_option_indices
+             ~min_choices:bottom_count
+             ~max_choices:bottom_count
+             ~option_count:(List.length hand_card_ids)
+             indices ->
+      let chosen = List.map indices ~f:(List.nth_exn hand_card_ids) in
+      let chosen_set = Ids.Card_instance_id.Set.of_list chosen in
+      p.hand <- List.filter p.hand ~f:(fun id -> not (Set.mem chosen_set id));
+      put_in_library chosen;
+      p.library <- p.library @ chosen;
+      keep ~bottomed:bottom_count;
+      Ok ()
+    | Some _, Choose_option_indices _ ->
+      reject t seat "Invalid option indices for Choose_options"
+    | Some _, _ -> reject t seat "Action variant does not match pending prompt kind"
+  in
+  Result.map result ~f:(fun () ->
+    if not (Opening.is_kept op seat)
+    then (
+      t.decisions_requested <- t.decisions_requested + 1;
+      t.tier_2_decisions <- t.tier_2_decisions + 1);
+    refresh_opening_prompt t op)
+;;
 
 let rec apply_action_inner t seat (action : Action.t) =
   match t.pending_prompt with
@@ -459,48 +606,15 @@ let rec apply_action_inner t seat (action : Action.t) =
               (player t seat).standing_yield <- None;
               t.pending_prompt <- None;
               t.pending_internal_choices <- [];
-              remove_from_zone t obj;
-              (match mdfc_land with
-               | None ->
-                 Cr_engine_zones.enter_battlefield_object t obj ~controller:seat ~aura_target:None ()
-               | Some mdfc ->
-                 (* Play back face as a land through full ETB pipeline (replacements + landfall triggers) *)
-                 let land_oracle : Card.Oracle_card.t =
-                   { obj.oracle with
-                     name = mdfc.name
-                   ; mana_cost = Card.Mana_cost.zero
-                   ; types = [ Land ]
-                   ; keywords = []
-                   ; power = None
-                   ; toughness = None
-                   ; effect_spec = Basic_or_dual_land mdfc.colors
-                   }
-                 in
-                 obj.copy_of <- Some land_oracle;
-                 t.active_effects
-                 <- { id = next_eff_id t
-                    ; source_id = Some obj.id
-                    ; source_controller = seat
-                    ; timestamp = next_ts t
-                    ; duration = While_source_on_battlefield
-                    ; filter = Specific obj.id
-                    ; modification = Copy_oracle land_oracle
-                    ; from_static_ability = false
-                    }
-                    :: t.active_effects;
-                 Cr_engine_zones.enter_battlefield_object
-                   t
-                   obj
-                   ~controller:seat
-                   ~aura_target:None
-                   ~override_etb:mdfc.etb
-                   ~override_types:[ Land ]
-                   ());
-              t.lands_played_this_turn <- t.lands_played_this_turn + 1;
-              t.consecutive_passes <- 0;
-              ignore
-                (emit t (Land_played { seat; card_id = obj_id; card_name = obj.oracle.name })
-                 : Ids.Event_seq.t);
+              enter_battlefield_object t obj ~controller:seat ~aura_target:None ?mdfc_land ();
+              (* CR 305.1, 614.12a. The special action finishes only after
+                 the land's entry choices, before SBAs or trigger targets. *)
+              after_choice t (fun () ->
+                t.lands_played_this_turn <- t.lands_played_this_turn + 1;
+                t.consecutive_passes <- 0;
+                let card_name = (Cr_object.current_face obj).name in
+                ignore (emit t (Land_played { seat; card_id = obj_id; card_name })
+                        : Ids.Event_seq.t));
               run_sbas_and_flush t;
               Ok ())
          | Some
@@ -520,7 +634,7 @@ let rec apply_action_inner t seat (action : Action.t) =
             | Some obj ->
               let from_cz = Zone.equal from_zone Command in
               let def = lookup_def t obj.oracle in
-              let cost, cmd_life =
+              let { mana; life; reduction } =
                 effective_spell_cost
                   t
                   seat
@@ -529,21 +643,22 @@ let rec apply_action_inner t seat (action : Action.t) =
                   ~use_overload
                   ~use_flashback
                   ~free_commander
+                  ~pay_with_citadel_life
               in
               let leave_open =
                 Option.value_map mana_constraint ~default:[] ~f:(fun m -> m.leave_open)
               in
               let extra_life =
-                cmd_life + Option.value def.additional_life_or_discard ~default:0
+                life + Option.value def.additional_life_or_discard ~default:0
               in
-              if cost.x_count > 0 && not pay_with_citadel_life && x_value >= 1
+              if mana.x_count > 0 && not pay_with_citadel_life && x_value >= 1
               then (
                 let payable_xs =
                   List.range ~start:`inclusive ~stop:`inclusive 0 x_value
                   |> List.rev
-                  |> List.filter ~f:(fun xv ->
-                       Option.is_some
-                         (solve_spell_payment t seat obj ~cost ~extra_life ~x:xv ~leave_open))
+                  |> List.filter ~f:(fun x ->
+                       let cost = Cr_mana_cost.payable mana ~x ~reduction in
+                       Option.is_some (solve_spell_payment t seat obj ~cost ~extra_life ~leave_open))
                 in
                 match payable_xs with
                 | [] -> reject t seat "Cannot pay mana cost while satisfying leave_open constraint"
@@ -606,13 +721,8 @@ let rec apply_action_inner t seat (action : Action.t) =
             | Some obj ->
               let ab = ability in
               (match activation_options t seat obj ab with
-               | Some (min_choices, max_choices, options) ->
-                 t.pending_internal_choices <- [];
-                 t.pending_prompt <- Some (seat, Choose_options
-                     { header = obj.oracle.name ^ " — " ^ ab.label
-                     ; min_choices; max_choices; options = List.map options ~f:fst });
-                 t.pending_continuation <- Some (Choose_activation_payment
-                     { obj_id; ability; target; candidates = List.map options ~f:snd });
+               | Some options ->
+                 offer_activation_payment t seat obj ability ~target options;
                  Ok ()
                | None ->
                  (match ab.eff with
@@ -685,7 +795,11 @@ let rec apply_action_inner t seat (action : Action.t) =
                  Cr_mana.solve_payment
                    ~pool:(player t seat).mana_pool
                    ~sources:(untapped_mana_sources t seat)
-                   ~life_available:(player t seat).life ~cost
+                   ~life_available:
+                     (if (player t seat).teferis_protection_active
+                      then 0
+                      else Int.max 0 (player t seat).life)
+                   ~cost
                    ()
                with
                | None -> reject t seat "Cannot pay cycling cost"
@@ -693,6 +807,7 @@ let rec apply_action_inner t seat (action : Action.t) =
                  (player t seat).standing_yield <- None;
                  t.pending_prompt <- None;
                  t.pending_internal_choices <- [];
+                 let source = track_source obj in
                  execute_payment_plan t seat plan;
                  ignore (move_object_to_zone t obj ~to_zone:Graveyard ~is_cost:true () : Zone.t);
                  let stack_id = t.next_stack_id in
@@ -706,7 +821,9 @@ let rec apply_action_inner t seat (action : Action.t) =
                     ; source_card_id = obj_id
                     ; target = None
                     ; target_rule = No_target
-                    ; kind = Activated { source_id = obj_id; label = "Cycling"; eff = Draw 1; x_value = 0 }
+                    ; choice = No_choice
+                    ; target_versions = []
+                    ; kind = Activated { source; label = "Cycling"; eff = Draw 1; x_value = 0 }
                     }
                     :: t.stack;
                  t.consecutive_passes <- 0;
@@ -745,6 +862,8 @@ let rec apply_action_inner t seat (action : Action.t) =
                     (player t seat).standing_yield <- None;
                     t.pending_prompt <- None;
                     t.pending_internal_choices <- [];
+                    let source = track_source obj in
+                    let target_versions = target_versions t target No_choice in
                     execute_payment_plan t seat plan;
                     ignore (move_object_to_zone t obj ~to_zone:Graveyard ~is_cost:true () : Zone.t);
                     let stack_id = t.next_stack_id in
@@ -758,7 +877,9 @@ let rec apply_action_inner t seat (action : Action.t) =
                        ; source_card_id = obj_id
                        ; target
                        ; target_rule = ch_spec
-                       ; kind = Activated { source_id = obj_id; label = "Channel"; eff = ch_eff; x_value = 0 }
+                       ; choice = No_choice
+                       ; target_versions
+                       ; kind = Activated { source; label = "Channel"; eff = ch_eff; x_value = 0 }
                        }
                        :: t.stack;
                     t.consecutive_passes <- 0;
@@ -767,38 +888,9 @@ let rec apply_action_inner t seat (action : Action.t) =
                     Ok ()))))
       | Declare_attackers { eligible_attackers; legal_defenders }, Declare_attackers raw_attacks ->
         let eval = evaluate_battlefield t in
-        (* CR 701.38b: Goaded creatures must attack if able (without being forced to pay
-           mana taxes per CR 508.1d), and must attack a player other than their goader if able.
-           If Match_runner's safe_fallback_action sends [] after 3 rejections, auto-populate
-           mandatory goaded attacks so external runners cannot soft-lock. *)
-        let free_defenders_for ~(attacker_ev : Evaluated_characteristics.t) =
-          List.filter legal_defenders ~f:(fun d ->
-            (not (List.mem attacker_ev.cant_attack_seats d ~equal:Seat.equal))
-            && attack_tax_against t ~defender:d ~num_attackers:1 = 0)
-        in
         let attacks =
           if List.is_empty raw_attacks && t.attack_rejects_on_prompt >= 3
-          then
-            List.filter_map eligible_attackers ~f:(fun aid ->
-              match find_obj t aid, Map.find eval aid with
-              | Some o, Some ev ->
-                (match (if Option.is_none o.goaded_by && String.equal ev.name "Khârn the Betrayer"
-                            && not ev.abilities_removed then Some seat else o.goaded_by) with
-                 | None -> None
-                 | Some goader ->
-                   let free_defs = free_defenders_for ~attacker_ev:ev in
-                   let non_goaders =
-                     List.filter free_defs ~f:(fun d -> not (Seat.equal d goader))
-                   in
-                   let chosen_def =
-                     match non_goaders, free_defs with
-                     | d :: _, _ -> Some d
-                     | [], d :: _ -> Some d
-                     | [], [] -> None
-                   in
-                   Option.map chosen_def ~f:(fun defender ->
-                     ({ attacker = aid; defender } : Action.Attack_assignment.t)))
-              | _ -> None)
+          then mandatory_attacks t ~eligible_attackers ~legal_defenders
           else raw_attacks
         in
         let seen = Ids.Card_instance_id.Hash_set.create () in
@@ -818,92 +910,89 @@ let rec apply_action_inner t seat (action : Action.t) =
                 Hash_set.add seen attacker;
                 None))
         in
-        let goad_err =
-          if Option.is_some invalid
-          then invalid
-          else
+        let attack_error =
+          match invalid with
+          | Some _ -> invalid
+          | None ->
             List.find_map eligible_attackers ~f:(fun aid ->
-              match find_obj t aid, Map.find eval aid with
-              | Some o, Some ev ->
-                (match (if Option.is_none o.goaded_by && String.equal ev.name "Khârn the Betrayer"
-                            && not ev.abilities_removed then Some seat else o.goaded_by) with
-                 | None -> None
-                 | Some goader ->
-                   let free_defs = free_defenders_for ~attacker_ev:ev in
-                   if List.is_empty free_defs
-                   then None
-                   else (
-                     let non_goaders =
-                       List.filter free_defs ~f:(fun d -> not (Seat.equal d goader))
-                     in
-                     match
-                       List.find attacks ~f:(fun a -> Ids.Card_instance_id.equal a.attacker aid)
-                     with
-                     | None -> Some (sprintf "Goaded creature %s must attack if able" ev.name)
-                     | Some { defender; _ } ->
-                       if Seat.equal defender goader && not (List.is_empty non_goaders)
-                       then
-                         Some
-                           (sprintf
-                              "Goaded creature %s must attack a player other than %s if able"
-                              ev.name
-                              (Seat.to_string goader))
-                       else None))
-              | _ -> None)
+              let o = obj_exn t aid in
+              let ev = Map.find_exn eval aid in
+              let free = required_defenders t ~eval ~legal_defenders o ev in
+              if List.is_empty free then None else
+                match List.find attacks ~f:(fun a -> Ids.Card_instance_id.equal a.attacker aid) with
+                | None ->
+                  let prefix = if Option.is_some o.goaded_by then "Goaded creature " else "" in
+                  Some (sprintf "%s%s must attack if able" prefix ev.name)
+                | Some { defender; _ } ->
+                  Option.bind o.goaded_by ~f:(fun goader ->
+                    Option.some_if
+                      (Seat.equal defender goader && List.exists free ~f:(fun d -> not (Seat.equal d goader)))
+                      (sprintf "Goaded creature %s must attack a player other than %s if able"
+                         ev.name (Seat.to_string goader))))
         in
-        (match goad_err with
+        (match attack_error with
          | Some err ->
            t.attack_rejects_on_prompt <- t.attack_rejects_on_prompt + 1;
            reject t seat err
-         | None when not t.combat.walker_choices_done &&
-             List.exists attacks ~f:(fun a ->
-               Map.existsi eval ~f:(fun ~key:id ~data:ev ->
-                 let obj = obj_exn t id in
-                 not obj.phased_out && Seat.equal ev.controller a.defender &&
-                 (Dsl.lookup (Cr_object.current_face obj)).is_planeswalker)) ->
-           t.pending_prompt <- None;
-           let rec assign = function
-             | [] ->
-               t.combat.walker_choices_done <- true;
-               t.pending_prompt <- Some (seat, prompt);
-               (match apply_action_inner t seat action with
-                | Ok () -> ()
-                | Error _ ->
-                  t.combat.walker_choices_done <- false;
-                  t.combat.walker_targets <- Ids.Card_instance_id.Map.empty)
-             | (a : Action.Attack_assignment.t) :: rest ->
-               let walkers = List.filter t.battlefield ~f:(fun id ->
-                 let obj = obj_exn t id in
-                 not obj.phased_out && Seat.equal (Map.find_exn eval id).controller a.defender
-                 && (Dsl.lookup (Cr_object.current_face obj)).is_planeswalker) in
-               if List.is_empty walkers || Option.is_some (obj_exn t a.attacker).goaded_by
-               then assign rest
-               else choose_one t seat ("Attack with " ^ (Map.find_exn eval a.attacker).name)
-                 (Seat.to_string a.defender :: List.map walkers ~f:(fun id -> (Map.find_exn eval id).name))
-                 (fun i ->
-                   if i > 0 then t.combat.walker_targets <- Map.set t.combat.walker_targets
-                     ~key:a.attacker ~data:(List.nth_exn walkers (i - 1));
-                   assign rest)
-           in
-           assign attacks;
-           Ok ()
          | None ->
-           (* Compute & enforce Propaganda / Ghostly Prison / Sphere of Safety attack taxes *)
+           (* Before target selection, check the cheapest legal declaration so
+              an unaffordable attack fails on Declare_attackers itself. Both
+              the fallback and heuristic choose the first option. *)
+           let walker_choices =
+             if t.combat.walker_choices_done then []
+             else
+               List.filter_map attacks ~f:(fun (a : Action.Attack_assignment.t) ->
+                 if Option.is_some (obj_exn t a.attacker).goaded_by then None
+                 else
+                   match defending_planeswalkers t ~eval a.defender with
+                   | [] -> None
+                   | walkers ->
+                     let defender = a.defender in
+                     let player = Seat.to_string defender, None in
+                     let targets =
+                       List.map walkers ~f:(fun id -> (Map.find_exn eval id).name, Some id)
+                     in
+                     let choices =
+                       if attack_tax_against_planeswalker t ~defender ~num_attackers:1
+                          < attack_tax_against t ~defender ~num_attackers:1
+                       then targets @ [ player ]
+                       else player :: targets
+                     in
+                     Some (a.attacker, choices))
+           in
+           let walker_targets =
+             List.fold walker_choices ~init:t.combat.walker_targets
+               ~f:(fun targets (attacker, choices) ->
+                 match List.hd_exn choices with
+                 | _, None -> targets
+                 | _, Some id -> Map.set targets ~key:attacker ~data:(Attacked id))
+           in
            let total_attack_tax =
-             List.sum (module Int) (all_seats t) ~f:(fun def_seat ->
-               let n = List.count attacks ~f:(fun a -> Seat.equal a.defender def_seat && not (Map.mem t.combat.walker_targets a.attacker)) in
-               attack_tax_against t ~defender:def_seat ~num_attackers:n)
+             List.sum (module Int) (all_seats t) ~f:(fun defender ->
+               let player_n, walker_n =
+                 List.fold attacks ~init:(0, 0) ~f:(fun ((p, w) as counts) a ->
+                   if not (Seat.equal a.defender defender) then counts
+                   else if Map.mem walker_targets a.attacker then p, w + 1
+                   else p + 1, w)
+               in
+               attack_tax_against t ~defender ~num_attackers:player_n
+               + attack_tax_against_planeswalker t ~defender ~num_attackers:walker_n)
            in
            let tax_payment =
              if total_attack_tax = 0
              then Some None
-             else
+             else (
+               let sp = player t seat in
+               let life_available =
+                 if sp.teferis_protection_active then 0 else Int.max 0 sp.life
+               in
                Cr_mana.solve_payment
-                 ~pool:(player t seat).mana_pool
+                 ~pool:sp.mana_pool
                  ~sources:(untapped_mana_sources t seat)
+                 ~life_available
                  ~cost:(Cr_mana_cost.make ~generic:total_attack_tax [])
                  ()
-               |> Option.map ~f:Option.some
+               |> Option.map ~f:Option.some)
            in
            (match tax_payment with
             | None ->
@@ -914,21 +1003,49 @@ let rec apply_action_inner t seat (action : Action.t) =
                 (sprintf
                    "Cannot pay attack tax ({%d}) required by Propaganda/Ghostly Prison/Sphere of Safety"
                    total_attack_tax)
+            | Some _ when not (List.is_empty walker_choices) ->
+              t.pending_prompt <- None;
+              let rec assign = function
+                | [] ->
+                  t.combat.walker_choices_done <- true;
+                  t.pending_prompt <- Some (seat, prompt);
+                  (match apply_action_inner t seat action with
+                   | Ok () -> ()
+                   | Error _ ->
+                     t.combat.walker_choices_done <- false;
+                     t.combat.walker_targets <- Ids.Card_instance_id.Map.empty)
+                | (attacker, choices) :: rest ->
+                  choose_one t seat ("Attack with " ^ (Map.find_exn eval attacker).name)
+                    (List.map choices ~f:fst)
+                    (fun i ->
+                      Option.iter (snd (List.nth_exn choices i)) ~f:(fun id ->
+                        t.combat.walker_targets <- Map.set t.combat.walker_targets
+                          ~key:attacker ~data:(Attacked id));
+                      assign rest)
+              in
+              assign walker_choices;
+              Ok ()
             | Some maybe_plan ->
               t.attack_rejects_on_prompt <- 0;
               Option.iter maybe_plan ~f:(execute_payment_plan t seat);
               t.pending_prompt <- None;
               t.combat.attackers_declared <- true;
               t.combat.attacks <- attacks;
+              let count = List.length attacks in
               List.iter attacks ~f:(fun { attacker; _ } ->
                 match find_obj t attacker, Map.find eval attacker with
                 | Some o, Some ev ->
                   if not (Evaluated_characteristics.has_keyword ev Vigilance)
                   then o.tapped <- true;
-                  o.used_abilities <- "Attacked" :: o.used_abilities;
+                  if not (List.mem o.used_abilities "Attacked" ~equal:String.equal) then (
+                    o.used_abilities <- "Attacked" :: o.used_abilities;
+                    fire_triggers_for_event t ~event:On_self_attacks_first_time ~only_source:attacker ());
+                  if count >= 3 then fire_triggers_for_event t ~event:On_battalion ~only_source:attacker ();
                   fire_triggers_for_event t ~event:On_self_attacks ~only_source:attacker ()
                 | _ -> ());
-              if List.length attacks >= 2
+              if count >= 3 then fire_triggers_for_event t ~event:On_any_player_attacks_with_three_or_more ();
+              if count >= 5 then fire_triggers_for_event t ~event:On_any_player_attacks_with_five_or_more ();
+              if count >= 2
               then
                 fire_triggers_for_event
                   t
@@ -964,7 +1081,7 @@ let rec apply_action_inner t seat (action : Action.t) =
                  triggers (e.g. Nelly Borca) and instant removal (e.g. Swords) resolve before
                  Declare_blockers! If no attackers were declared, skip Declare_blockers & Combat_damage. *)
               t.consecutive_passes <- 0;
-              t.priority_seat <- t.active_seat;
+              t.priority_seat <- first_priority_seat t;
               if List.is_empty attacks
               then (
                 t.combat.blockers_declared <- true;
@@ -994,18 +1111,13 @@ let rec apply_action_inner t seat (action : Action.t) =
               | _ -> Some "Illegal block (Flying / Reach / Unblockable / Cant_block)"))
         in
         let invalid =
-          Option.first_some invalid
-            (List.find_map eligible_blockers ~f:(fun id ->
-               let ev = Map.find_exn eval id in
-               if String.equal ev.name "Khârn the Betrayer" && not ev.abilities_removed
-                  && not (Hash_set.mem seen id)
-                  && List.exists incoming_attackers ~f:(fun attack ->
-                       let a = Map.find_exn eval attack in
-                       let legal blocker = can_block ~blocker:(obj_exn t blocker)
-                         ~blocker_ev:(Map.find_exn eval blocker) ~attacker_ev:a in
-                       legal id && (not (Evaluated_characteristics.has_keyword a Menace)
-                         || List.count eligible_blockers ~f:legal >= 2))
-               then Some "Khârn must block if able" else None))
+          match invalid with
+          | Some _ -> invalid
+          | None ->
+            let required, _ = block_requirements t ~incoming_attackers ~eligible_blockers in
+            Option.some_if
+              (List.exists required ~f:(fun id -> not (Hash_set.mem seen id)))
+              "Khârn must block if able"
         in
         (* Menace check (CR 702.111b): attacker with Menace cannot be blocked by exactly 1 creature *)
         let menace_err =
@@ -1034,12 +1146,12 @@ let rec apply_action_inner t seat (action : Action.t) =
              (emit t (Blockers_declared { defender_seat = seat; blocks }) : Ids.Event_seq.t);
            Ok ())
       | Choose_options { min_choices; max_choices; options; _ }, Choose_option_indices indices ->
-        let n = List.length indices in
-        let in_range = List.for_all indices ~f:(fun i -> i >= 0 && i < List.length options) in
-        let unique =
-          List.length (List.dedup_and_sort indices ~compare:Int.compare) = n
-        in
-        if n < min_choices || n > max_choices || not in_range || not unique
+        if not
+             (valid_option_indices
+                ~min_choices
+                ~max_choices
+                ~option_count:(List.length options)
+                indices)
         then reject t seat "Invalid option indices for Choose_options"
         else (
           let saved_prompt = t.pending_prompt in
@@ -1048,68 +1160,17 @@ let rec apply_action_inner t seat (action : Action.t) =
           t.pending_continuation <- None;
           let res =
             match saved_cont with
-           | Some (Resume_choice resume) ->
-             resume indices;
+           | Some (Resume_choice { origin; resume }) ->
+             resume_choice t origin resume indices;
              run_sbas_and_flush t;
              Ok ()
-           | Some (Modal_spell_cast { stack_id; modes }) ->
-             let chosen = List.map (List.sort indices ~compare:Int.compare) ~f:(List.nth_exn modes) in
-             let prepared = Dsl.Effect.Sequence (List.map chosen ~f:(fun (_, _, e) -> e)) in
-             let is_instant = List.exists t.stack ~f:(fun item ->
-               Ids.Stack_item_id.equal item.stack_id stack_id &&
-               List.mem (Cr_object.current_face (obj_exn t item.source_card_id)).types Instant
-                 ~equal:Card.Card_type.equal) in
-             let candidates = List.concat_map chosen ~f:(fun (_, spec, _) ->
-               enumerate_targets_for_spec t ~caster:seat ~is_instant spec |> List.filter_opt
-               |> List.filter ~f:(function
-                 | Stack_item id -> not (Ids.Stack_item_id.equal id stack_id)
-                 | _ -> true)) in
-             let target_rule =
-               List.find_map chosen ~f:(fun (_, spec, _) ->
-                 Option.some_if (not (Target_spec.equal spec No_target)) spec)
-               |> Option.value ~default:Target_spec.No_target in
-             let set_targets targets =
-               t.stack <- List.map t.stack ~f:(fun item ->
-                 match item.kind with
-                 | Spell sp when Ids.Stack_item_id.equal item.stack_id stack_id ->
-                   { item with target = List.hd targets; target_rule
-                   ; kind = Spell { sp with prepared = Some prepared; selected = List.drop targets 1 } }
-                 | _ -> item);
-               List.iter targets ~f:(fun target ->
-                 check_ward_trigger t ~caster:seat ~target:(Some target) ~stack_id)
+           | Some (Trigger_payment_prompt { item; payer; target; payment }) ->
+             let { origin_stack_id = stack_id; controller; card_name; _ } = item in
+             let { source = { source_id; _ }; label; eff; trigger_amount; affected_seat; _ } =
+               match item.kind with
+               | Triggered tr -> tr
+               | Spell _ | Activated _ -> assert false
              in
-             (match chosen with
-              | [ _, _, Target_cant_block_eot ] ->
-                let ids = List.filter_map candidates ~f:(function Permanent id -> Some id | _ -> None) in
-                choose_cards t seat "Choose one or two creatures" ~min:1 ~max:2 ids (fun picks ->
-                  set_targets (List.map picks ~f:(fun id -> Action.Target.Permanent id)))
-              | _ ->
-                if List.length candidates > 1 then (
-                  let describe = function
-                    | Action.Target.Permanent id -> (Cr_object.current_face (obj_exn t id)).name
-                    | Player s -> Seat.to_string s
-                    | Stack_item sid ->
-                      (List.find_exn t.stack ~f:(fun i -> Ids.Stack_item_id.equal sid i.stack_id)).card_name
-                  in
-                  choose_one t seat "Choose a target for the selected mode"
-                    (List.map candidates ~f:describe) (fun i -> set_targets [ List.nth_exn candidates i ]))
-                else set_targets candidates);
-             run_sbas_and_flush t;
-             Ok ()
-           | Some
-               (Trigger_payment_prompt
-                  { stack_id
-                  ; card_name
-                  ; controller
-                  ; payer
-                  ; source_id
-                  ; label
-                  ; target
-                  ; eff
-                  ; trigger_amount
-                  ; affected_seat
-                  ; payment
-                  }) ->
              let cost =
                match payment with
                | Dsl.Trigger_payment.Affected_player_may_pay_to_prevent tax
@@ -1122,7 +1183,11 @@ let rec apply_action_inner t seat (action : Action.t) =
                  Cr_mana.solve_payment
                    ~pool:(player t payer).mana_pool
                    ~sources:(untapped_mana_sources t payer)
-                   ~life_available:(player t seat).life ~cost
+                   ~life_available:
+                     (if (player t payer).teferis_protection_active
+                      then 0
+                      else Int.max 0 (player t payer).life)
+                   ~cost
                    ()
                with
                | Some plan ->
@@ -1136,7 +1201,7 @@ let rec apply_action_inner t seat (action : Action.t) =
                t.resolving_stack_context <- Some (stack_id, controller, card_name, deeds_ref);
                Exn.protect
                  ~f:(fun () ->
-                   resolve_effect
+                   resolve_effect ~item
                      t
                      ~controller
                      ~source_id
@@ -1174,31 +1239,6 @@ let rec apply_action_inner t seat (action : Action.t) =
                      ; deeds = List.rev !deeds_ref
                      })
                 : Ids.Event_seq.t);
-             run_sbas_and_flush t;
-             Ok ()
-           | Some (Choose_toxic_deluge_x { stack_id; x_options }) ->
-             let chosen_x =
-               match indices with
-               | idx :: _ -> Option.value (List.nth x_options idx) ~default:0
-               | [] -> 0
-             in
-             if chosen_x > 0
-             then
-               lose_life
-                 t
-                 seat
-                 chosen_x
-                 ~reason:"Toxic Deluge additional cost"
-                 ~is_payment:true
-                 ();
-             t.stack
-             <- List.map t.stack ~f:(fun item ->
-                  if Ids.Stack_item_id.equal item.stack_id stack_id
-                  then (
-                    match item.kind with
-                    | Spell sp -> { item with kind = Spell { sp with x_value = chosen_x } }
-                    | _ -> item)
-                  else item);
              run_sbas_and_flush t;
              Ok ()
            | Some
@@ -1255,120 +1295,13 @@ let rec apply_action_inner t seat (action : Action.t) =
                   if Ids.Stack_item_id.equal item.stack_id stack_id
                   then (
                     check_ward_trigger t ~caster:item.controller ~target:chosen_target ~stack_id;
-                    { item with target = chosen_target })
+                    retarget t item chosen_target)
                   else item);
              run_sbas_and_flush t;
              Ok ()
-           | Some (Opening_keep_or_mull { seat = op_seat }) ->
-             (match t.opening, indices with
-              | Some op, [ idx ] when Seat.equal op_seat seat ->
-                let seat_int = Seat.to_int seat in
-                let m = op.mulls.(seat_int) in
-                let p = player t seat in
-                let hand = p.hand in
-                let hand_len = List.length hand in
-                if idx = 0
-                then (
-                  let bottom_if_keep =
-                    Int.min hand_len (Opening.bottom_count ~free_first:op.free_first m)
-                  in
-                  if bottom_if_keep = 0
-                  then (
-                    op.kept.(seat_int) <- true;
-                    ignore
-                      (emit
-                         t
-                         (Opening_hand_kept { seat; hand_size = hand_len; bottomed = 0 })
-                       : Ids.Event_seq.t);
-                    Ok ())
-                  else (
-                    let options = List.map hand ~f:(fun id -> (obj_exn t id).oracle.name) in
-                    let bottom_prompt =
-                      Action.Prompt_kind.Choose_options
-                        { header = sprintf "Put %d card(s) on bottom of library" bottom_if_keep
-                        ; min_choices = bottom_if_keep
-                        ; max_choices = bottom_if_keep
-                        ; options
-                        }
-                    in
-                    t.pending_prompt <- Some (seat, bottom_prompt);
-                    t.pending_continuation
-                    <- Some (Opening_bottom { seat; hand; count = bottom_if_keep });
-                    t.decisions_requested <- t.decisions_requested + 1;
-                    t.tier_2_decisions <- t.tier_2_decisions + 1;
-                    Ok ()))
-                else if idx = 1
-                then (
-                  let can_mull =
-                    Opening.can_mulligan ~free_first:op.free_first ~hand_len m
-                  in
-                  if not can_mull
-                  then reject t seat "Cannot mulligan further"
-                  else (
-                    let next_m = m + 1 in
-                    op.mulls.(seat_int) <- next_m;
-                    op.to_mull <- seat :: op.to_mull;
-                    let free = op.free_first && next_m = 1 in
-                    ignore
-                      (emit
-                         t
-                         (Mulligan_taken { seat; mulligans_taken = next_m; free })
-                       : Ids.Event_seq.t);
-                    Ok ()))
-                else reject t seat "Invalid opening hand option index"
-              | _ -> reject t seat "Opening mulligan state mismatch")
-           | Some (Opening_bottom { seat = op_seat; hand; count }) ->
-             (match t.opening with
-              | Some op when Seat.equal op_seat seat ->
-                let chosen_ids = List.map indices ~f:(fun idx -> List.nth_exn hand idx) in
-                let chosen_set = Ids.Card_instance_id.Set.of_list chosen_ids in
-                let p = player t seat in
-                p.hand <- List.filter p.hand ~f:(fun id -> not (Set.mem chosen_set id));
-                List.iter chosen_ids ~f:(fun id ->
-                  let o = obj_exn t id in
-                  o.zone <- Library;
-                  o.visibility <- Hidden_from_all);
-                p.library <- p.library @ chosen_ids;
-                op.kept.(Seat.to_int seat) <- true;
-                ignore
-                  (emit
-                     t
-                     (Opening_hand_kept
-                        { seat; hand_size = List.length p.hand; bottomed = count })
-                   : Ids.Event_seq.t);
-                Ok ()
-              | _ -> reject t seat "Opening bottom state mismatch")
            | Some (Choose_activation_payment { obj_id; ability; target; candidates }) ->
              let payment = List.map indices ~f:(List.nth_exn candidates) in
              finish_activate_ability t ~seat ~obj:(obj_exn t obj_id) ~ability ~target ~chosen_x:0 ~payment
-           | Some (Choose_search_land (ids, tapped)) ->
-             Option.iter (List.nth ids (List.hd_exn indices)) ~f:(fun id ->
-               let obj = obj_exn t id in
-               remove_from_zone t obj;
-               enter_battlefield_object t obj ~controller:seat ~aura_target:None ~force_tapped:tapped ());
-             let p = player t seat in
-             p.library <- shuffle_ids t.rng p.library;
-             run_sbas_and_flush t;
-             Ok ()
-           | Some (Choose_for_players (choice, rest, ids)) ->
-             let idx = List.hd_exn indices in
-             (match choice with
-              | Kwain_draw ->
-                if idx = 0 then (
-                  draw_one t seat;
-                  gain_life t seat 1 ~reason:"Kwain, Itinerant Meddler")
-              | Loot_discard { treasure } ->
-                let obj = obj_exn t (List.nth_exn ids idx) in
-                ignore (move_object_to_zone t obj ~to_zone:Graveyard () : Zone.t);
-                if treasure then ignore (create_token t ~controller:seat Dsl.Token_spec.treasure : Cr_object.t)
-              | Pendant_land ->
-                Option.iter (List.nth ids idx) ~f:(fun id ->
-                  let obj = obj_exn t id in
-                  remove_from_zone t obj;
-                  enter_battlefield_object t obj ~controller:seat ~aura_target:None ()));
-             prompt_players t choice rest;
-             run_sbas_and_flush t;
-             Ok ()
            | Some (Choose_library_end id) ->
              let to_top = List.hd_exn indices = 0 in
              ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Library ~to_top () : Zone.t);
@@ -1393,7 +1326,6 @@ let rec apply_action_inner t seat (action : Action.t) =
                 attach_equipment t (obj_exn t (List.nth_exn ids i)) (Some tid)
               | Put_equipment, [ i ] when i < List.length ids ->
                 let obj = obj_exn t (List.nth_exn ids i) in
-                remove_from_zone t obj;
                 enter_battlefield_object t obj ~controller:seat ~aura_target:None ()
               | _ -> ());
              run_sbas_and_flush t;
@@ -1433,7 +1365,11 @@ let rec apply_action_inner t seat (action : Action.t) =
 
 let apply_action t seat action =
   let had_prompt = Option.is_some t.pending_prompt in
-  let res = apply_action_inner t seat action in
+  let res =
+    match t.opening with
+    | Some op -> apply_opening_action t op seat action
+    | None -> apply_action_inner t seat action
+  in
   if Result.is_ok res then t.prompt_reported <- false;
   if t.check_invariants
   then (

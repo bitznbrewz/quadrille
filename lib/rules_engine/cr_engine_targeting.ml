@@ -16,6 +16,12 @@ let base_mana_cost t (obj : Cr_object.t) =
     ~default:(Cr_mana_cost.of_protocol obj.oracle.mana_cost)
 ;;
 
+type spell_cost =
+  { mana : Cr_mana_cost.t
+  ; life : int
+  ; reduction : int
+  }
+
 let effective_spell_cost
   t
   seat
@@ -24,6 +30,7 @@ let effective_spell_cost
   ~use_overload
   ~use_flashback
   ~free_commander
+  ~pay_with_citadel_life
   =
   let eval = evaluate_battlefield t in
   let def = lookup_def t obj.oracle in
@@ -42,19 +49,19 @@ let effective_spell_cost
   let cmd_tax_life =
     if is_liesa_life_tax then (player t seat).commander_casts * 2 else 0
   in
+  (* Spell colors come from the printed cost regardless of the chosen alternative. *)
+  let printed = base_mana_cost t obj in
   let raw_cost =
-    if free_commander || (Zone.equal obj.zone Exile && Option.equal String.equal obj.chosen_label (Some "Urza"))
+    if pay_with_citadel_life || free_commander
+       || (Zone.equal obj.zone Exile && Option.equal String.equal obj.chosen_label (Some "Urza"))
     then Cr_mana_cost.zero
     else if use_overload
-    then (
-      match def.overload with
-      | Some (oc, _) -> oc
-      | None -> base_mana_cost t obj)
+    then Option.value_map def.overload ~default:printed ~f:fst
     else if use_flashback
-    then Option.value def.flashback ~default:(base_mana_cost t obj)
-    else base_mana_cost t obj
+    then Option.value def.flashback ~default:printed
+    else printed
   in
-  let with_tax = Cr_mana_cost.add_generic raw_cost cmd_tax_mana in
+  let tax = ref cmd_tax_mana in
   (* Apply static cost reductions *)
   let reduction = ref 0 in
   if has_active_perm_named t ~controller:seat "Heliod, the Warped Eclipse" then
@@ -64,7 +71,7 @@ let effective_spell_cost
     List.mem obj.oracle.types Instant ~equal:Card.Card_type.equal
     || List.mem obj.oracle.types Sorcery ~equal:Card.Card_type.equal
   in
-  let is_white = List.mem obj.oracle.mana_cost.colored W ~equal:Card.Color.equal in
+  let has_color = Cr_mana_cost.has_color printed in
   let is_creature = Card.Oracle_card.is_creature obj.oracle in
   let own_artifacts =
     Map.count eval ~f:(fun ev ->
@@ -74,6 +81,16 @@ let effective_spell_cost
   if List.mem def.extra_keywords Affinity_for_artifacts ~equal:Cr_keyword.equal
   then reduction := !reduction + own_artifacts;
   List.iter def.statics ~f:(function
+    | Cost_reduction_creature_count ->
+      reduction := !reduction + Map.count eval ~f:Evaluated_characteristics.is_creature
+    | Cost_reduction_own_power ->
+      let power =
+        Map.fold eval ~init:0 ~f:(fun ~key:_ ~data:ev acc ->
+          if Seat.equal ev.controller seat && Evaluated_characteristics.is_creature ev
+          then acc + Evaluated_characteristics.effective_power ev
+          else acc)
+      in
+      reduction := !reduction + Int.max 0 power
     | Cost_reduction_attacking_creatures ->
       reduction := !reduction + List.length t.combat.attacks
     | Cost_reduction_opp_noncombat_damage ->
@@ -89,19 +106,20 @@ let effective_spell_cost
       in
       reduction := !reduction + total_mv
     | _ -> ());
-  (* Battlefield static reductions controlled by [seat] *)
+  (* CR 601.2f. Increases apply before discounts, including on alternative costs. *)
   List.iter t.battlefield ~f:(fun id ->
     match find_obj t id, Map.find eval id with
-    | Some perm, Some ev
-      when (not perm.phased_out)
-           && (not ev.abilities_removed)
-           && Seat.equal ev.controller seat ->
-      List.iter
-        (lookup_def t (Option.value perm.copy_of ~default:perm.oracle)).statics
-        ~f:(function
+    | Some perm, Some ev when not perm.phased_out && not ev.abilities_removed ->
+      let own = Seat.equal ev.controller seat in
+      List.iter (lookup_def t (Cr_object.current_face perm)).statics ~f:(function
+        | Opponent_spell_tax n when not own -> tax := !tax + n
+        | _ when not own -> ()
+        | Cost_reduction_power_four_or_more n
+          when is_creature && Option.value obj.oracle.power ~default:0 >= 4 ->
+          reduction := !reduction + n
         | Cost_reduction_instants_sorceries n when is_inst_or_sorc ->
           reduction := !reduction + n
-        | Cost_reduction_white n when is_white -> reduction := !reduction + n
+        | Cost_reduction_white n when has_color W -> reduction := !reduction + n
         | Grant_affinity_to_creatures when is_creature || def.is_planeswalker ->
           reduction := !reduction + own_artifacts
         | Cost_reduction { card_types; colors; amount } ->
@@ -112,16 +130,23 @@ let effective_spell_cost
           in
           let color_ok =
             List.is_empty colors
-            || List.exists colors ~f:(fun c ->
-                 List.mem obj.oracle.mana_cost.colored c ~equal:Card.Color.equal)
+            || List.exists colors ~f:has_color
           in
           if type_ok && color_ok then reduction := !reduction + Int.max 0 amount
         | _ -> ())
     | _ -> ());
-  Cr_mana_cost.reduce_generic with_tax !reduction, cmd_tax_life
+  let life =
+    if pay_with_citadel_life then cmd_tax_life + Cr_mana_cost.mana_value printed
+    else cmd_tax_life
+  in
+  { mana = Cr_mana_cost.add_generic raw_cost !tax; life; reduction = !reduction }
 ;;
 
-let solve_spell_payment ?delve_options t seat (obj : Cr_object.t) ~cost ~extra_life ~x ~leave_open =
+let payable_life (p : player_state) =
+  if p.teferis_protection_active then 0 else Int.max 0 p.life
+;;
+
+let spell_payment_inputs ?delve_options t seat (obj : Cr_object.t) =
   let p = player t seat in
   let eval = evaluate_battlefield t in
   let def = lookup_def t obj.oracle in
@@ -169,7 +194,15 @@ let solve_spell_payment ?delve_options t seat (obj : Cr_object.t) ~cost ~extra_l
         | _ -> None)
     else []
   in
-  let life_avail = p.life - extra_life in
+  krrik_active, delve_cards, improvise_artifacts, convoke_creatures
+;;
+
+let solve_spell_payment ?delve_options t seat (obj : Cr_object.t) ~cost ~extra_life ~leave_open =
+  let p = player t seat in
+  let krrik_active, delve_cards, improvise_artifacts, convoke_creatures =
+    spell_payment_inputs ?delve_options t seat obj
+  in
+  let life_avail = payable_life p - extra_life in
   if life_avail < 0
   then None
   else
@@ -177,7 +210,6 @@ let solve_spell_payment ?delve_options t seat (obj : Cr_object.t) ~cost ~extra_l
       ~pool:p.mana_pool
       ~sources:(untapped_mana_sources t seat)
       ~cost
-      ~x
       ~leave_open
       ~life_available:life_avail
       ~krrik_active
@@ -189,11 +221,9 @@ let solve_spell_payment ?delve_options t seat (obj : Cr_object.t) ~cost ~extra_l
 
 let enumerate_targets_for_spec = Cr_engine_eval.enumerate_targets_for_spec
 
-let legal_modes t ~caster ~is_instant ?exclude_spell modes =
+let legal_modes t ~caster ~is_instant modes =
   List.filter modes ~f:(fun (_, spec, _) ->
-    List.exists (enumerate_targets_for_spec t ~caster ~is_instant spec) ~f:(function
-      | Some (Stack_item id) -> not (Option.exists exclude_spell ~f:(Ids.Stack_item_id.equal id))
-      | _ -> true))
+    not (List.is_empty (enumerate_targets_for_spec t ~caster ~is_instant spec)))
 ;;
 
 type top_permissions =
@@ -262,10 +292,14 @@ let solve_activation ?(reserved = []) t seat (obj : Cr_object.t) (ab : Dsl.Activ
         in
         Option.some_if (not (List.is_empty modes)) { source with modes }))
   in
-  Cr_mana.solve_payment ~pool:p.mana_pool ~sources
-    ~cost:ab.cost.mana ~x ~life_available:(p.life - activation_life_cost p ab)
-    ~krrik_active:(has_active_static t ~controller:seat (function Krrik_phyrexian_black -> true | _ -> false))
-    ()
+  let life_avail = payable_life p - activation_life_cost p ab in
+  if life_avail < 0
+  then None
+  else
+    Cr_mana.solve_payment ~pool:p.mana_pool ~sources
+      ~cost:ab.cost.mana ~x ~life_available:life_avail
+      ~krrik_active:(has_active_static t ~controller:seat (function Krrik_phyrexian_black -> true | _ -> false))
+      ()
 ;;
 
 let crew_power t id =
@@ -274,8 +308,13 @@ let crew_power t id =
   + if (obj_exn t id).is_token && String.equal ev.name "Pilot" then 2 else 0
 ;;
 
-(* These are costs and choices, never targets. In particular, shroud and
-   summoning sickness do not prevent a creature from crewing. *)
+let donation_rule = function
+  | `Trader -> Target_spec.Any_player
+  | `Zedruu | `Defector | `Stiltzkin | `Yes_man -> Opponent_player
+;;
+
+(* A donation recipient is a second target (or the only one for Yes Man
+   and Humble Defector). Other payment choices, such as crew, do not target. *)
 let activation_options t seat (obj : Cr_object.t) (ab : Dsl.Activated_ability_def.t) =
   let eval = evaluate_battlefield t in
   let own pred =
@@ -291,12 +330,10 @@ let activation_options t seat (obj : Cr_object.t) (ab : Dsl.Activated_ability_de
   let mana id sym = Pay_mana_mode (Some id, seat, sym) in
   match ab.eff with
   | Activate_donation (kind, _) ->
-    let recipients =
-      match kind with `Trader -> all_seats t | _ -> opponents_in_game t seat
-    in
-    Some (1, 1, List.filter_map recipients ~f:(fun s ->
-      Option.some_if ((player t s).alive && not (player t s).teferis_protection_active)
-        (Seat.to_string s, Choose_recipient s)))
+    let recipients = enumerate_targets_for_spec t ~caster:seat (donation_rule kind) in
+    Some (1, 1, List.filter_map recipients ~f:(function
+      | Some (Player s) -> Some (Seat.to_string s, Choose_recipient s)
+      | _ -> None))
   | Give_colorless ->
     Some (1, 1, List.filter_map (all_seats t) ~f:(fun s ->
       Option.some_if (player t s).alive (Seat.to_string s, Pay_mana_mode (None, s, Colorless))))
@@ -350,9 +387,123 @@ let activation_options t seat (obj : Cr_object.t) (ab : Dsl.Activated_ability_de
   | _ -> None
 ;;
 
+let offer_activation_payment t seat (obj : Cr_object.t) (ability : Dsl.Activated_ability_def.t)
+    ~target (min_choices, max_choices, options) =
+  t.pending_internal_choices <- [];
+  t.pending_prompt <- Some (seat, Choose_options
+    { header = obj.oracle.name ^ " — " ^ ability.label
+    ; min_choices; max_choices; options = List.map options ~f:fst });
+  t.pending_continuation <- Some (Choose_activation_payment
+    { obj_id = obj.id; ability; target; candidates = List.map options ~f:snd })
+;;
+
 let attacking t id =
   (match t.phase with Declare_attackers | Declare_blockers | Combat_damage | End_combat -> true | _ -> false)
   && List.exists t.combat.attacks ~f:(fun a -> Ids.Card_instance_id.equal id a.attacker)
+;;
+
+let land_count t seat =
+  Map.count (evaluate_battlefield t) ~f:(fun ev ->
+    Seat.equal ev.controller seat && Evaluated_characteristics.is_land ev)
+;;
+
+(* The upkeep player chooses one of their own opponents. Targeting
+   restrictions such as hexproof still see the ability's controller. *)
+let oath_targets t ~controller ~upkeep =
+  if not (player t upkeep).alive then []
+  else (
+    let count = land_count t upkeep in
+    let legal = enumerate_targets_for_spec t ~caster:controller Any_player in
+    List.filter_map (opponents_in_game t upkeep) ~f:(fun s ->
+      let target = Action.Target.Player s in
+      Option.some_if
+        (List.mem legal (Some target) ~equal:(Option.equal Action.Target.equal)
+         && land_count t s > count)
+        target))
+;;
+
+let activation_targets t ~caster ~source_id ~(eff : Dsl.Effect.t) (spec : Target_spec.t) =
+  let exclude_id =
+    match eff, spec with
+    | Reconfigure_toggle, _ | _, Target_other_own_permanent -> source_id
+    | _ -> None
+  in
+  let candidates = enumerate_targets_for_spec t ~caster ?exclude_id spec in
+  match eff with
+  | Withdraw_attacker ->
+    List.filter candidates ~f:(function Some (Permanent id) -> attacking t id | _ -> false)
+  | Tap_enchanted_to_untap ->
+    let eval = evaluate_battlefield t in
+    List.filter candidates ~f:(function
+      | Some (Permanent id) ->
+        let ev = Map.find_exn eval id in
+        is_artifact_permanent t (obj_exn t id) ev || Evaluated_characteristics.is_land ev
+        || Evaluated_characteristics.is_creature ev
+      | _ -> false)
+  | _ -> candidates
+;;
+
+let revival_target t = function
+  | Some (Action.Target.Permanent id) -> Card.Oracle_card.mana_value (obj_exn t id).oracle <= 3
+  | _ -> false
+;;
+
+(* The same restrictions apply when announcing a trigger, changing its
+   target (CR 115.7) and resolving it (CR 608.2b). The ability's controller
+   matters for hexproof even when someone else chooses the target. *)
+let primary_candidates t (item : stack_item) =
+  let caster = item.controller in
+  let spec = item.target_rule in
+  let eligible =
+    match item.kind with
+    | Spell sp ->
+      let obj = obj_exn t sp.obj_id in
+      let is_instant = List.mem (Cr_object.current_face obj).types Instant ~equal:Card.Card_type.equal in
+      let choices = enumerate_targets_for_spec t ~caster ~is_instant spec in
+      (match (lookup_def t obj.oracle).spell_effect with
+       | Revival_revenge when not sp.use_overload ->
+         List.filter choices ~f:(revival_target t)
+       | _ -> choices)
+    | Activated { source; eff; _ } ->
+      let source_id = Option.some_if (same_source_object t source) source.source_id in
+      activation_targets t ~caster ~source_id ~eff spec
+    | Triggered { eff = Oath_land; affected_seat; _ } ->
+      Option.value_map affected_seat ~default:[] ~f:(fun upkeep ->
+        List.map (oath_targets t ~controller:caster ~upkeep) ~f:Option.some)
+    | Triggered tr ->
+      let eval = lazy (evaluate_battlefield t) in
+      let exclude_id =
+        Option.some_if
+          (Target_spec.equal spec Target_other_own_permanent && same_source_object t tr.source)
+          tr.source.source_id
+      in
+      enumerate_targets_for_spec t ~caster ?exclude_id spec
+      |> List.filter ~f:(function
+        | Some (Permanent id) ->
+          let obj = obj_exn t id in
+          let ev () = Map.find_exn (Lazy.force eval) id in
+          (match tr.eff, tr.label with
+           | Torrential_gearhulk_etb, _ ->
+             List.mem obj.oracle.types Instant ~equal:Card.Card_type.equal
+           | _, ("Chandra's Incinerator burn" | "Sigil of Sleep bounce") ->
+             Option.equal Seat.equal (Some (ev ()).controller) tr.affected_seat
+           | _, "Heliod return enchantment" ->
+             not (List.mem (lookup_def t obj.oracle).subtypes (Creature_type "God") ~equal:Subtype.equal)
+           | _, "Imotekh Grand Strategist" ->
+             not (Ids.Card_instance_id.equal id tr.source.source_id && same_source_object t tr.source)
+             && is_artifact_permanent t obj (ev ())
+           | Grasp_of_fate_etb, _ ->
+             (match item.target with
+              | Some (Permanent first) ->
+                let version = List.Assoc.find_exn item.target_versions first ~equal:Ids.Card_instance_id.equal in
+                Seat.equal (ev ()).controller version.controller_at_choice
+              | _ -> true)
+           | _ -> true)
+        | _ -> true)
+  in
+  List.filter_map eligible ~f:(function
+    | Some (Stack_item id) when Ids.Stack_item_id.equal item.stack_id id -> None
+    | candidate -> candidate)
 ;;
 
 let legal_priority_choices_with_internal t seat
@@ -379,7 +530,7 @@ let legal_priority_choices_with_internal t seat
   let push choice internal = out := (choice, internal) :: !out in
   (* 1. Land plays from hand, top of library (Citadel / Reality Chip), and impulse exile *)
   let extra_land_drops =
-    List.fold t.battlefield ~init:0 ~f:(fun acc id ->
+    List.fold t.battlefield ~init:p.extra_land_drops_this_turn ~f:(fun acc id ->
       match find_obj t id, Map.find eval id with
       | Some perm, Some ev
         when (not perm.phased_out)
@@ -453,7 +604,7 @@ let legal_priority_choices_with_internal t seat
           ~free_commander
           ~spec
           =
-          let cost, cmd_life =
+          let { mana; life; reduction } =
             effective_spell_cost
               t
               seat
@@ -462,32 +613,43 @@ let legal_priority_choices_with_internal t seat
               ~use_overload
               ~use_flashback
               ~free_commander
+              ~pay_with_citadel_life
           in
           let extra_life =
-            cmd_life + (if List.exists p.hand ~f:(fun id -> not (Ids.Card_instance_id.equal obj.id id)) then 0 else Option.value def.additional_life_or_discard ~default:0)
+            life + (if List.exists p.hand ~f:(fun id -> not (Ids.Card_instance_id.equal obj.id id)) then 0 else Option.value def.additional_life_or_discard ~default:0)
           in
           let x_val =
-            if cost.x_count > 0 && not pay_with_citadel_life
-            then
-              Cr_mana.max_affordable_x
-                ~pool:p.mana_pool
-                ~sources:(untapped_mana_sources t seat)
-                ~cost
-                ~life_available:(p.life - extra_life)
-                ()
+            if mana.x_count > 0
+            then (
+              let krrik_active, delve_cards, improvise_artifacts, convoke_creatures =
+                spell_payment_inputs t seat obj
+              in
+              let life_avail = payable_life p - extra_life in
+              if life_avail < 0
+              then 0
+              else
+                Cr_mana.max_affordable_x
+                  ~pool:p.mana_pool
+                  ~sources:(untapped_mana_sources t seat)
+                  ~cost:mana ~reduction
+                  ~life_available:life_avail
+                  ~krrik_active
+                  ~delve_cards
+                  ~improvise_artifacts
+                  ~convoke_creatures
+                  ())
             else 0
           in
+          let cost = Cr_mana_cost.payable mana ~x:x_val ~reduction in
           let affordable =
-            if pay_with_citadel_life
-            then p.life >= Cr_mana_cost.mana_value (base_mana_cost t obj) + extra_life
-            else if use_retrace
+            if use_retrace
                     && not
                          (List.exists p.hand ~f:(fun hid ->
                             Card.Oracle_card.is_land (obj_exn t hid).oracle))
             then false
             else
               Option.is_some
-                (solve_spell_payment t seat obj ~cost ~extra_life ~x:x_val ~leave_open:[])
+                (solve_spell_payment t seat obj ~cost ~extra_life ~leave_open:[])
           in
           if affordable
           then (
@@ -497,9 +659,7 @@ let legal_priority_choices_with_internal t seat
               | Modal { modes; min_choices; _ } when
                   List.length (legal_modes t ~caster:seat ~is_instant modes) < min_choices -> []
               | Revival_revenge when not use_overload ->
-                List.filter (legal spec) ~f:(function
-                  | Some (Permanent id) -> Card.Oracle_card.mana_value (obj_exn t id).oracle <= 3
-                  | _ -> false)
+                List.filter (legal spec) ~f:(revival_target t)
               | Donate_target_to_opponent when List.is_empty (legal Opponent_player) -> []
               | Exchange_control_targets ->
                 let options = legal spec in
@@ -519,7 +679,7 @@ let legal_priority_choices_with_internal t seat
                    { card_id = id
                    ; card_name = obj.oracle.name ^ label_suffix
                    ; from_command_zone = from_cz
-                   ; effective_mana_value = Cr_mana_cost.mana_value ~x:x_val cost
+                   ; effective_mana_value = Cr_mana_cost.mana_value cost
                    ; target
                    })
                 (Int_cast_spell
@@ -644,7 +804,7 @@ let legal_priority_choices_with_internal t seat
         ~from_zone:Graveyard
         ~pay_with_citadel_life:false
         id
-    else if Option.equal Ids.Card_instance_id.equal p.emry_castable_artifact (Some id)
+    else if Set.mem p.emry_castable_artifacts id
     then consider_spell ~from_zone:Graveyard ~pay_with_citadel_life:false id);
   let metalcraft =
     lazy (has_active_perm_named t ~controller:seat "Puresteel Paladin"
@@ -682,7 +842,7 @@ let legal_priority_choices_with_internal t seat
             && ((not is_creature) || not obj.summoning_sick || has Haste))
       in
       let life_cost = activation_life_cost p ab in
-      let life_ok = life_cost = 0 || p.life >= life_cost in
+      let life_ok = life_cost = 0 || payable_life p >= life_cost in
       let options_ok =
         match activation_options t seat obj ab with
         | None -> true
@@ -713,41 +873,27 @@ let legal_priority_choices_with_internal t seat
       then (
         let x_val =
           if ab.cost.mana.x_count > 0
-          then Cr_mana.max_affordable_x ~pool:p.mana_pool ~sources:(activation_sources t seat obj ab)
-                 ~cost:ab.cost.mana ~life_available:(p.life - life_cost) ()
+          then (
+            let krrik_active =
+              has_active_static t ~controller:seat (function
+                | Krrik_phyrexian_black -> true
+                | _ -> false)
+            in
+            Cr_mana.max_affordable_x
+              ~pool:p.mana_pool
+              ~sources:(activation_sources t seat obj ab)
+              ~cost:ab.cost.mana
+              ~life_available:(payable_life p - life_cost)
+              ~krrik_active
+              ())
           else 0
         in
         let mana_ok = Option.is_some (solve_activation t seat obj ab ~x:x_val) in
         if mana_ok
         then (
           let targets =
-            let exclude_id =
-              match ab.eff, ab.target with
-              | (Equip_self_to_target | Reconfigure_toggle), _ | _, Target_other_own_permanent -> Some id
-              | _ -> None
-            in
-            let targets = enumerate_targets_for_spec t ~caster:seat ?exclude_id ab.target in
+            let targets = activation_targets t ~caster:seat ~source_id:(Some id) ~eff:ab.eff ab.target in
             match ab.eff with
-            | Return_gy_card_to_hand _ | Emry_allow_cast_gy_artifact ->
-              List.filter_map p.graveyard ~f:(fun gid ->
-                let o = (obj_exn t gid).oracle in
-                let valid =
-                  match ab.target with
-                  | Target_own_gy_creature -> Card.Oracle_card.is_creature o
-                  | Target_own_gy_artifact ->
-                    List.mem o.types Artifact ~equal:Card.Card_type.equal && not (lookup_def t o).is_planeswalker
-                  | _ -> false
-                in
-                Option.some_if valid (Some (Action.Target.Permanent gid)))
-            | Withdraw_attacker ->
-              List.filter targets ~f:(function Some (Permanent tid) -> attacking t tid | _ -> false)
-            | Tap_enchanted_to_untap ->
-              List.filter targets ~f:(function
-                | Some (Permanent tid) ->
-                  let e = Map.find_exn eval tid in
-                  Evaluated_characteristics.is_artifact e || Evaluated_characteristics.is_land e
-                  || Evaluated_characteristics.is_creature e
-                | _ -> false)
             | Target_cant_be_blocked_eot | Add_counters_target (Stun, _) -> None :: targets
             | Reconfigure_toggle when Option.is_some obj.attached_to -> None :: targets
             | _ -> targets

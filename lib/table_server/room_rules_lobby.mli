@@ -1,5 +1,5 @@
 (** Rules-Enforced lobby management, Rules_session lifecycle, bracket deck evaluation,
-    preset prioritization, and rules-mode WebSocket message handlers. *)
+    bot selection, and rules-mode WebSocket message handlers. *)
 
 open! Core
 open Async
@@ -46,8 +46,6 @@ val restore_rules_session_in_room
   -> room:Room_types.room
   -> persisted:Rules_session.Persisted_state.t
   -> (unit, string) Deferred.Result.t
-
-val prioritized_rules_presets : Room_types.manager_state -> Bot_decks.Preset.t list
 
 val handle_init_rules_mode
   :  Room_types.manager_state

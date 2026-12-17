@@ -365,19 +365,63 @@ let start_rules_session_in_room (t : manager_state) ~(room : room) ~seed ~ack_fo
                   Ok ()))))))
 ;;
 
-let prioritized_rules_presets (t : manager_state) : Bot_decks.Preset.t list =
-  let playgroup, rest =
-    List.partition_tf t.presets ~f:(fun p ->
-      String.equal p.source_label "playgroup_pod.json"
-      || String.is_prefix p.id ~prefix:"playgroup_")
+let open_rules_slots (room : room) =
+  let current_count = State.player_count (History.state room.history) in
+  List.filter_map (rules_seat_indices room) ~f:(fun s ->
+    if s >= current_count
+    then Some `Add
+    else if is_vacated_rules_lobby_seat room s
+    then Some (`Reuse s)
+    else None)
+;;
+
+let resolve_fill_bots (t : manager_state) ~(room : room) ~seed ~count =
+  let random_state = Random.State.make [| seed |] in
+  let unused_personas, seated_personas =
+    List.permute Protocol.Bot_persona.all ~random_state
+    |> List.partition_tf ~f:(fun persona ->
+      not
+        (Array.exists room.rules_lobby_bots ~f:(function
+          | Some bot -> Protocol.Bot_persona.equal bot.persona persona
+          | None -> false)))
   in
-  let other_pod, text =
-    List.partition_tf rest ~f:(fun p ->
-      match p.kind with
-      | `Pod_deck _ -> true
-      | `Text_deck _ -> false)
+  let personas = Array.of_list (unused_personas @ seated_personas) in
+  let commander_key name =
+    String.lowercase (Quadrille_core.Card_metadata.front_face_name name)
   in
-  playgroup @ other_pod @ text
+  let used = String.Hash_set.create () in
+  Array.iter room.rules_lobby_decks ~f:(fun deck ->
+    Option.iter deck ~f:(fun d -> Hash_set.add used (commander_key d.commander_name)));
+  (* Shuffle all sources together, deferring only commanders already seated. *)
+  let fresh_presets, seated_presets =
+    List.permute t.presets ~random_state
+    |> List.partition_tf ~f:(fun p -> not (Hash_set.mem used (commander_key p.commander)))
+  in
+  (* Resolve only as many decks as needed. A text deck may fail validation offline, or
+     resolve to a commander already in play under a different spelling. *)
+  let rec draw chosen repeats last_error presets =
+    match presets with
+    | preset :: rest when List.length chosen < count ->
+      (match%bind Rules_deck.of_preset ~scryfall:t.scryfall preset with
+       | Error err -> draw chosen repeats err rest
+       | Ok deck ->
+         let key = commander_key deck.commander_name in
+         if Hash_set.mem used key
+         then draw chosen (deck :: repeats) last_error rest
+         else (
+           Hash_set.add used key;
+           draw (deck :: chosen) repeats last_error rest))
+    | _ ->
+      let decks = Array.of_list (List.rev chosen @ List.rev repeats) in
+      if count > 0 && Array.is_empty decks
+      then return (Error last_error)
+      else
+        return
+          (Ok
+             (List.init count ~f:(fun i ->
+                personas.(i mod Array.length personas), decks.(i mod Array.length decks))))
+  in
+  draw [] [] "No preset decks available to fill bot seats" (fresh_presets @ seated_presets)
 ;;
 
 let handle_init_rules_mode (t : manager_state) ~joined ~conn_id ~writer ~seq ~mode =
@@ -904,8 +948,7 @@ let handle_fill_bots_and_start_rules
            send_err msg;
            return ()
          | None ->
-           let ordered_presets = prioritized_rules_presets t in
-           if List.is_empty ordered_presets
+           if List.is_empty t.presets
            then (
              send_err "No preset decks available to fill bot seats";
              return ())
@@ -917,71 +960,13 @@ let handle_fill_bots_and_start_rules
                  room.rules_starting <- false;
                  return ())
                (fun () ->
-                 let used_commanders = String.Hash_set.create () in
-                 for s = 0 to 3 do
-                   Option.iter room.rules_lobby_decks.(s) ~f:(fun d ->
-                     Hash_set.add
-                       used_commanders
-                       (String.lowercase (String.strip d.commander_name)))
-                 done;
-                 let personas =
-                   [| Protocol.Bot_persona.Archenemy
-                    ; Protocol.Bot_persona.Politician
-                    ; Protocol.Bot_persona.Control
-                    ; Protocol.Bot_persona.Timmy
-                   |]
-                 in
-                 let persona_cursor = ref 0 in
-                 let pick_preset () =
-                   let chosen =
-                     List.find ordered_presets ~f:(fun p ->
-                       not
-                         (Hash_set.mem
-                            used_commanders
-                            (String.lowercase (String.strip p.commander))))
-                     |> Option.value ~default:(List.hd_exn ordered_presets)
-                   in
-                   Hash_set.add
-                     used_commanders
-                     (String.lowercase (String.strip chosen.commander));
-                   chosen
-                 in
-                 let seats_to_fill =
-                   List.filter_map (rules_seat_indices room) ~f:(fun s ->
-                     let current_count =
-                       State.player_count (History.state room.history)
-                     in
-                     if s >= current_count
-                     then Some (`Add, pick_preset ())
-                     else if (not (Hash_set.mem room.human_seats s))
-                             && Option.is_none room.rules_lobby_decks.(s)
-                     then Some (`Reuse s, pick_preset ())
-                     else None)
-                 in
-                 let%bind resolved_bots =
-                   Deferred.List.fold
-                     seats_to_fill
-                     ~init:(Ok [])
-                     ~f:(fun acc (kind, preset) ->
-                       match acc with
-                       | Error _ as e -> return e
-                       | Ok rev_list ->
-                         let%map res = Rules_deck.of_preset ~scryfall:t.scryfall preset in
-                         (match res with
-                          | Error err -> Error err
-                          | Ok prepared ->
-                            let persona =
-                              personas.(!persona_cursor mod Array.length personas)
-                            in
-                            incr persona_cursor;
-                            Ok ((kind, persona, prepared) :: rev_list)))
-                 in
-                 match resolved_bots with
+                 let seed = t.seed_generator () in
+                 let count = List.length (open_rules_slots room) in
+                 match%bind resolve_fill_bots t ~room ~seed ~count with
                  | Error msg ->
                    send_err msg;
                    return ()
-                 | Ok bots_rev ->
-                   let bots_to_seat = List.rev bots_rev in
+                 | Ok bots_to_seat ->
                    let%bind seat_all_res =
                      Throttle.enqueue t.room_op_sequencer (fun () ->
                        if not (is_active_room t room)
@@ -999,17 +984,7 @@ let handle_fill_bots_and_start_rules
                        else (
                          (* Recompute open slots dynamically inside the sequencer in case
                             humans joined or bots changed during Scryfall await. *)
-                         let current_count =
-                           State.player_count (History.state room.history)
-                         in
-                         let open_slots =
-                           List.filter_map (rules_seat_indices room) ~f:(fun s ->
-                             if s >= current_count
-                             then Some `Add
-                             else if is_vacated_rules_lobby_seat room s
-                             then Some (`Reuse s)
-                             else None)
-                         in
+                         let open_slots = open_rules_slots room in
                          let bots_needed =
                            List.take bots_to_seat (List.length open_slots)
                          in
@@ -1025,7 +1000,7 @@ let handle_fill_bots_and_start_rules
                              List.fold_result
                                pairs
                                ~init:()
-                               ~f:(fun () (slot, (_orig_kind, persona, prepared)) ->
+                               ~f:(fun () (slot, (persona, prepared)) ->
                                  let bot_name =
                                    sprintf
                                      "%s (%s)"
@@ -1069,7 +1044,7 @@ let handle_fill_bots_and_start_rules
                         start_rules_session_in_room
                           t
                           ~room
-                          ~seed:(t.seed_generator ())
+                          ~seed
                           ~ack_for_conn:(Some (conn_id, seq))
                       in
                       (match start_res with

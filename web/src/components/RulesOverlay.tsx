@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   BotEngine,
   BotEngineName,
@@ -152,6 +153,7 @@ export interface RulesLobbyPanelProps {
   presets: BotPresetDeck[];
   canManageBots: boolean;
   addingBot: boolean;
+  starting: boolean;
   onLoadPresetDeck: (presetId: string) => void;
   onOpenDeckImport: () => void;
   onAddBotSeat: (seatNumber: number) => void;
@@ -175,6 +177,7 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
   presets,
   canManageBots,
   addingBot,
+  starting,
   onLoadPresetDeck,
   onOpenDeckImport,
   onAddBotSeat,
@@ -214,7 +217,21 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
   }, [rulesState.seats_readiness]);
 
   const myReadiness = mySeat !== null ? readinessBySeat.get(mySeat) ?? null : null;
-  const openSeatsCount = Math.max(0, seatCount - rulesState.seats_readiness.length);
+  const seatedCount = rulesState.seats_readiness.length;
+  const openSeatsCount = Math.max(0, seatCount - seatedCount);
+  const hasOpenSeats = openSeatsCount > 0;
+  const getLaunchBlocker = () => {
+    if (starting) return 'Starting the game…';
+    if (!canManageBots) return 'Waiting for a seated player to start the game.';
+    if (compileState.active) return 'Card compilation in progress…';
+    if (addingBot) return 'Seating bot…';
+    if (mySeat !== null && !myReadiness?.deck_valid) return 'Choose or import your deck to start.';
+    const missingDeck = rulesState.seats_readiness.find((seat) => !seat.deck_valid);
+    if (missingDeck) return `Waiting for ${missingDeck.name} to load a valid deck.`;
+    // Filling can satisfy the two-player minimum without inviting another player.
+    return seatedCount >= 2 && !rulesState.can_start ? rulesState.start_blocker : null;
+  };
+  const launchBlocker = getLaunchBlocker();
   const quickPresets = presets.slice(0, 6);
 
   const countMissing = (cov: NonNullable<RulesSeatReadiness['coverage']>): number =>
@@ -263,13 +280,14 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
             <div className="rules-lobby-eyebrow">CR ENGINE · RULES-ENFORCED MODE</div>
             <h2>Commander Table Lobby</h2>
             <p className="rules-lobby-sub">
-              Full rules enforcement: legal phase timing, stack priority, combat prompts, and Arena-style smart auto-pass.
+              Invite friends with the room link or fill open seats with bots.
             </p>
           </div>
           {canManageBots && (
             <button
               type="button"
               className="rules-mode-back-btn"
+              disabled={starting}
               onClick={onSwitchToManual}
               title="Switch room back to freeform Manual Sandbox mode"
             >
@@ -281,7 +299,7 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
         {/* 2-4 Player Table Size Selector */}
         {canManageBots && onSetMaxSeats && (
           <div className="rules-lobby-size-row">
-            <span className="rules-fill-label">Players:</span>
+            <span className="rules-fill-label">Table size</span>
             <div className="rules-segmented-pill" role="group" aria-label="Commander player count">
               {[2, 3, 4].map((n) => {
                 const blocked = n < minAllowedSeats;
@@ -289,7 +307,7 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
                   <button
                     key={n}
                     type="button"
-                    disabled={blocked}
+                    disabled={blocked || starting}
                     className={seatCount === n ? 'is-active' : ''}
                     onClick={() => {
                       if (seatCount !== n) onSetMaxSeats(n);
@@ -305,9 +323,83 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
                 );
               })}
             </div>
-            <span className="rules-dock-sub">
-              Start any time with 2–4 seated players, or fill remaining seats with bots.
-            </span>
+          </div>
+        )}
+
+        {/* Local Human Seat Deck Picker */}
+        {mySeat !== null && (
+          <div className="rules-deck-picker-box">
+            <div className="rules-deck-picker-head">
+              <div>
+                <strong>Your Deck</strong>{' '}
+                {myReadiness?.deck_valid ? (
+                  <span className="rules-deck-ready-note">
+                    Loaded: {myReadiness.commander_name ?? myReadiness.deck_name}
+                  </span>
+                ) : (
+                  <span className="rules-deck-needed-note">
+                    Choose a preset or import a decklist
+                  </span>
+                )}
+              </div>
+              <button type="button" disabled={starting} onClick={onOpenDeckImport}>
+                Import Custom Deck…
+              </button>
+            </div>
+
+            {presets.length > 0 && (
+              <>
+                <div className="rules-preset-chips">
+                  {quickPresets.map((p) => {
+                    const isLoaded =
+                      myReadiness?.deck_name === p.name ||
+                      myReadiness?.commander_name === p.commander;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`rules-preset-chip ${isLoaded ? 'is-loaded' : ''}`}
+                        disabled={starting}
+                        onClick={() => {
+                          setSelectedPresetId(p.id);
+                          onLoadPresetDeck(p.id);
+                        }}
+                        title={`${p.name} — Commander: ${p.commander} (${p.source_label})`}
+                      >
+                        <span className="rules-preset-name">{p.name}</span>
+                        <span className="rules-preset-cmdr">{p.commander}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {presets.length > quickPresets.length && (
+                  <div className="rules-preset-select-row">
+                    <select
+                      aria-label="More preset decks"
+                      disabled={starting}
+                      value={
+                        presets.slice(quickPresets.length).some((p) => p.id === selectedPresetId)
+                          ? selectedPresetId
+                          : ''
+                      }
+                      onChange={(e) => {
+                        const id = e.target.value;
+                        setSelectedPresetId(id);
+                        if (id) onLoadPresetDeck(id);
+                      }}
+                    >
+                      <option value="">More preset decks ({presets.length - quickPresets.length})…</option>
+                      {presets.slice(quickPresets.length).map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} — {p.commander}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </>
+            )}
           </div>
         )}
 
@@ -322,22 +414,21 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
                   <div className="rules-seat-top">
                     <span className="seat-index">{String(idx + 1).padStart(2, '0')}</span>
                     <span className="rules-seat-name muted">Open Seat</span>
-                    <span className="rules-status-pill open">Open</span>
-                  </div>
-                  <div className="rules-seat-deck-line muted">
-                    Invite a friend or fill with a bot
-                  </div>
-                  {canManageBots && (
-                    <div className="rules-seat-open-act">
+                    {canManageBots && (
                       <button
                         type="button"
-                        disabled={addingBot}
+                        className="rules-seat-open-act"
+                        aria-label={`Customize bot for seat ${idx + 1}`}
+                        disabled={addingBot || starting}
                         onClick={() => onAddBotSeat(idx + 1)}
                       >
-                        {addingBot ? 'Seating…' : '+ Seat Bot'}
+                        Customize bot…
                       </button>
-                    </div>
-                  )}
+                    )}
+                  </div>
+                  <div className="rules-seat-deck-line muted">
+                    Invite a friend or let a random bot join.
+                  </div>
                 </div>
               );
             }
@@ -362,6 +453,7 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
                     <button
                       type="button"
                       className="bot-ctrl-btn danger"
+                      disabled={starting}
                       title={`Remove ${seatInfo.name} from Seat ${seatInfo.seat + 1}`}
                       onClick={() => onRemoveBot(seatInfo.seat)}
                     >
@@ -419,81 +511,6 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
           })}
         </div>
 
-        {/* Local Human Seat Deck Picker */}
-        {mySeat !== null && (
-          <div className="rules-deck-picker-box">
-            <div className="rules-deck-picker-head">
-              <div>
-                <strong>Your Deck</strong>{' '}
-                {myReadiness?.deck_valid ? (
-                  <span className="rules-deck-ready-note">
-                    Loaded: {myReadiness.commander_name ?? myReadiness.deck_name}
-                  </span>
-                ) : (
-                  <span className="rules-deck-needed-note">
-                    Pick a 1-click preset or import a custom decklist
-                  </span>
-                )}
-              </div>
-              <button type="button" onClick={onOpenDeckImport}>
-                Import Custom Deck…
-              </button>
-            </div>
-
-            {presets.length > 0 && (
-              <>
-                <div className="rules-preset-chips">
-                  {quickPresets.map((p) => {
-                    const isLoaded =
-                      myReadiness?.deck_name === p.name ||
-                      myReadiness?.commander_name === p.commander;
-                    return (
-                      <button
-                        key={p.id}
-                        type="button"
-                        className={`rules-preset-chip ${isLoaded ? 'is-loaded' : ''}`}
-                        onClick={() => {
-                          setSelectedPresetId(p.id);
-                          onLoadPresetDeck(p.id);
-                        }}
-                        title={`${p.name} — Commander: ${p.commander} (${p.source_label})`}
-                      >
-                        <span className="rules-preset-name">{p.name}</span>
-                        <span className="rules-preset-cmdr">{p.commander}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {presets.length > quickPresets.length && (
-                  <div className="rules-preset-select-row">
-                    <select
-                      aria-label="More sample decks"
-                      value={
-                        presets.slice(quickPresets.length).some((p) => p.id === selectedPresetId)
-                          ? selectedPresetId
-                          : ''
-                      }
-                      onChange={(e) => {
-                        const id = e.target.value;
-                        setSelectedPresetId(id);
-                        if (id) onLoadPresetDeck(id);
-                      }}
-                    >
-                      <option value="">More sample decks ({presets.length - quickPresets.length})…</option>
-                      {presets.slice(quickPresets.length).map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name} — {p.commander}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-              </>
-            )}
-          </div>
-        )}
-
         {/* Sparky Card Forge (Lobby Coverage & 1-Click Compilation) */}
         {activeForgeSeat && activeForgeSeat.coverage && (
           <div className="rules-lobby-forge-wrap">
@@ -526,6 +543,7 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
               compact
               coverage={activeForgeSeat.coverage}
               compileState={compileState}
+              disabledReason={starting ? 'Game starting…' : null}
               onCompileMissing={onCompileMissing}
               targetSeat={
                 mySeat !== null && activeForgeSeat.seat === mySeat ? null : activeForgeSeat.seat
@@ -539,62 +557,60 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
           </div>
         )}
 
-        {/* Launch Bar */}
         <div className="rules-lobby-footer">
-          <div className="rules-fill-bot-group">
-            <span className="rules-fill-label">Bot Engine:</span>
-            <div className="rules-segmented-pill" role="group" aria-label="Bot engine for quick start">
-              <button
-                type="button"
-                className={fillEngine === 'Heuristic' ? 'is-active' : ''}
-                onClick={() => setFillEngine('Heuristic')}
-              >
-                Heuristic
-              </button>
-              <button
-                type="button"
-                className={fillEngine === 'Sparky_llm' ? 'is-active' : ''}
-                onClick={() => setFillEngine('Sparky_llm')}
-              >
-                Sparky LLM
-              </button>
-            </div>
-            <button
-              type="button"
-              className="rules-quickstart-btn"
-              disabled={
-                !canManageBots ||
-                compileState?.active ||
-                (mySeat !== null && !myReadiness?.deck_valid)
-              }
-              onClick={() => onFillBotsAndStart([fillEngine])}
-              title={
-                compileState?.active
-                  ? 'Card compilation in progress…'
-                  : mySeat === null
-                    ? `Fill remaining open seats with bots and launch a ${seatCount}-bot CR game`
-                    : myReadiness?.deck_valid
-                      ? `Fill remaining open seats with bots and launch the ${seatCount}-player CR game immediately`
-                      : 'Pick a preset deck (or import one) for your seat above first'
-              }
-            >
-              ✦ Fill Bots &amp; Start
-              {openSeatsCount > 0 ? ` (+${openSeatsCount})` : ''}
-            </button>
-          </div>
-
-          <div className="rules-start-group">
-            {!rulesState.can_start && rulesState.start_blocker && (
-              <span className="rules-start-blocker">{rulesState.start_blocker}</span>
+          {launchBlocker && <div className="rules-start-blocker" role="status">{launchBlocker}</div>}
+          <div className="rules-launch-actions">
+            {hasOpenSeats && (
+              <div className="rules-fill-bot-group">
+                <span className="rules-fill-label">Bot engine</span>
+                <div className="rules-segmented-pill" role="group" aria-label="Bot engine for quick start">
+                  {(['Heuristic', 'Sparky_llm'] as const).map((engine) => (
+                    <button
+                      key={engine}
+                      type="button"
+                      className={fillEngine === engine ? 'is-active' : ''}
+                      aria-pressed={fillEngine === engine}
+                      disabled={!canManageBots || starting}
+                      onClick={() => setFillEngine(engine)}
+                    >
+                      {engine === 'Heuristic' ? 'Heuristic' : 'Sparky LLM'}
+                    </button>
+                  ))}
+                </div>
+              </div>
             )}
-            <button
-              type="button"
-              className="primary rules-start-btn"
-              disabled={!rulesState.can_start || !canManageBots || compileState?.active}
-              onClick={onStartRulesGame}
-            >
-              Start Rules Game
-            </button>
+            {hasOpenSeats && (
+              <button
+                type="button"
+                className="primary rules-quickstart-btn"
+                aria-labelledby="rules-quickstart-title"
+                aria-describedby="rules-quickstart-detail"
+                disabled={Boolean(launchBlocker) || presets.length === 0}
+                onClick={() => onFillBotsAndStart([fillEngine])}
+              >
+                <span id="rules-quickstart-title">
+                  <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none"
+                    stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M3 6h2c6 0 8 12 14 12h2m-3-3 3 3-3 3M3 18h2c2 0 3.5-1.5 5-3.5M14 9.5C15.5 7.5 17 6 19 6h2m-3-3 3 3-3 3" />
+                  </svg>
+                  Fill Bots &amp; Start
+                </span>
+                <span id="rules-quickstart-detail">
+                  Fills {openSeatsCount} open {openSeatsCount === 1 ? 'seat' : 'seats'} with random bot decks and personalities. Play starts immediately.
+                </span>
+              </button>
+            )}
+            {(!hasOpenSeats || seatedCount >= 2) && (
+              <button
+                type="button"
+                className={hasOpenSeats ? 'rules-start-btn' : 'primary rules-start-btn'}
+                disabled={!rulesState.can_start || Boolean(launchBlocker)}
+                onClick={onStartRulesGame}
+              >
+                Start Rules Game
+                {hasOpenSeats && <span>With {seatedCount} seated players only</span>}
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -1187,6 +1203,7 @@ const ChooseOptionsModal: React.FC<ChooseOptionsModalProps> = ({
 
   useEffect(() => {
     setSelected([]);
+    tableStore.setHovered(null);
   }, [promptKey]);
 
   const toggleIndex = (idx: number) => {
@@ -1210,9 +1227,9 @@ const ChooseOptionsModal: React.FC<ChooseOptionsModalProps> = ({
       ? `Choose exactly ${minChoices}`
       : `Choose ${minChoices} to ${maxChoices}`;
 
-  return (
+  return createPortal(
     <div className="modal-backdrop">
-      <div className="modal-box rules-choice-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="modal-box rules-choice-modal" role="dialog" aria-modal="true" aria-label={header}>
         <div className="modal-header">
           <div>
             <div className="rules-lobby-eyebrow">DECISION PROMPT</div>
@@ -1235,6 +1252,8 @@ const ChooseOptionsModal: React.FC<ChooseOptionsModalProps> = ({
                   key={idx}
                   type="button"
                   disabled={atCap}
+                  autoFocus={idx === 0}
+                  aria-pressed={isPicked}
                   className={`rules-option-btn ${isPicked ? 'is-selected' : ''}`}
                   onClick={() => toggleIndex(idx)}
                 >
@@ -1260,7 +1279,8 @@ const ChooseOptionsModal: React.FC<ChooseOptionsModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 };
 
@@ -1371,6 +1391,7 @@ export const ExternalPlaysBar: React.FC<ExternalPlaysBarProps> = ({
 /* ==================== 5B. OPENING HAND KEEP / MULLIGAN SHEET ==================== */
 
 interface OpeningHandSheetProps {
+  formFactor: RulesPromptOverlayProps['formFactor'];
   stage: OpeningHandStage;
   mulligansTaken: number;
   nextMulliganFree: boolean;
@@ -1381,11 +1402,11 @@ interface OpeningHandSheetProps {
   view: TableView;
   mySeat: Seat | null;
   catalog: ReadonlyMap<number, CardRef>;
-  promptInstanceKey: number;
   onSubmit: (indices: number[]) => void;
 }
 
 const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
+  formFactor,
   stage,
   mulligansTaken,
   nextMulliganFree,
@@ -1396,7 +1417,6 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
   view,
   mySeat,
   catalog,
-  promptInstanceKey,
   onSubmit,
 }) => {
   const isBottomStage = stage[0] === 'Bottom';
@@ -1405,10 +1425,11 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
   // an inspect zoom) is never also treated as a select / toggle on release.
   const cardPressRef = useRef<CardPress | null>(null);
 
+  // Other seats can redraw or keep while this player is choosing a bottom order.
   useEffect(() => {
     setBottomOrder([]);
     tableStore.setHovered(null);
-  }, [promptInstanceKey, stage[0], mulligansTaken, handCardIds.join(',')]);
+  }, [stage[0], mulligansTaken, handCardIds.join(',')]);
 
   const selfPlayer = useMemo(
     () => (mySeat !== null ? view.players.find((p) => p.seat === mySeat) ?? null : null),
@@ -1477,20 +1498,20 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
         e.stopPropagation();
         return;
       }
-      if (!isBottomStage) {
-        if (e.key === 'k' || e.key === 'K') {
-          e.preventDefault();
-          e.stopPropagation();
-          onSubmit([0]);
-        } else if ((e.key === 'm' || e.key === 'M') && canMulligan) {
-          e.preventDefault();
-          e.stopPropagation();
-          onSubmit([1]);
-        }
-      } else if (e.key === 'Enter' && bottomOrder.length === bottomCount) {
+      const submitOnce = (indices: number[]) => {
         e.preventDefault();
         e.stopPropagation();
-        onSubmit(bottomOrder);
+        // A redraw is immediate. Holding M must not mulligan the next hand too.
+        if (!e.repeat) onSubmit(indices);
+      };
+      if (!isBottomStage) {
+        if (e.key === 'k' || e.key === 'K') {
+          submitOnce([0]);
+        } else if ((e.key === 'm' || e.key === 'M') && canMulligan) {
+          submitOnce([1]);
+        }
+      } else if (e.key === 'Enter' && bottomOrder.length === bottomCount) {
+        submitOnce(bottomOrder);
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
@@ -1521,9 +1542,10 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
   const seatNameBySeat = (seat: Seat) =>
     view.players.find((p) => p.seat === seat)?.name ?? `Seat ${seat + 1}`;
 
-  return (
+  // The portal lives outside .table-shell, so carry its responsive styles with it.
+  return createPortal(
     <div
-      className="modal-backdrop opening-hand-backdrop"
+      className={`modal-backdrop opening-hand-backdrop ff-${formFactor}`}
       role="dialog"
       aria-modal="true"
       aria-label="Opening Hand Decision"
@@ -1706,14 +1728,15 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 };
 
 /* ==================== 6. UNIFIED RULES PROMPT BAR ==================== */
 
 export interface RulesPromptOverlayProps {
-  compact: boolean;
+  formFactor: 'desktop' | 'compact-wide' | 'compact-portrait';
   prompt: RulesPrompt | null;
   view: TableView;
   viewVersion?: number;
@@ -1724,7 +1747,7 @@ export interface RulesPromptOverlayProps {
 }
 
 export const RulesPromptOverlay: React.FC<RulesPromptOverlayProps> = ({
-  compact,
+  formFactor,
   prompt,
   view,
   viewVersion = 0,
@@ -1737,6 +1760,7 @@ export const RulesPromptOverlay: React.FC<RulesPromptOverlayProps> = ({
     const p = prompt[1];
     return (
       <OpeningHandSheet
+        formFactor={formFactor}
         stage={p.stage}
         mulligansTaken={p.mulligans_taken}
         nextMulliganFree={p.next_mulligan_free}
@@ -1747,7 +1771,6 @@ export const RulesPromptOverlay: React.FC<RulesPromptOverlayProps> = ({
         view={view}
         mySeat={mySeat}
         catalog={catalog}
-        promptInstanceKey={viewVersion}
         onSubmit={(indices) => onRulesAction(['Choose_option_indices', { indices }])}
       />
     );
@@ -1771,7 +1794,7 @@ export const RulesPromptOverlay: React.FC<RulesPromptOverlayProps> = ({
   if (prompt[0] === 'Declare_attackers') {
     return (
       <DeclareAttackersBar
-        compact={compact}
+        compact={formFactor !== 'desktop'}
         eligibleAttackers={prompt[1].eligible_attackers}
         legalDefenders={prompt[1].legal_defenders}
         view={view}
@@ -1784,7 +1807,7 @@ export const RulesPromptOverlay: React.FC<RulesPromptOverlayProps> = ({
   if (prompt[0] === 'Declare_blockers') {
     return (
       <DeclareBlockersBar
-        compact={compact}
+        compact={formFactor !== 'desktop'}
         incomingAttackers={prompt[1].incoming_attackers}
         eligibleBlockers={prompt[1].eligible_blockers}
         view={view}

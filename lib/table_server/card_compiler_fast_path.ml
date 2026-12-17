@@ -309,6 +309,10 @@ let sanitize_catalog_abilities (card : Card_ref.t) (abilities : Catalog.Ability.
       | Landfall_draw n ->
         if n <= 0 then None else Some (Landfall_draw (Int.clamp_exn n ~min:1 ~max:5))
       | Enters_tapped -> if is_permanent then Some Enters_tapped else None
+      | Enters_tapped_after n as entry -> Option.some_if (is_land && n >= 0) entry
+      | Enters_tapped_unless_reveal types as entry ->
+        Option.some_if (is_land && not (List.is_empty types)) entry
+      | Return_land_on_entry as entry -> Option.some_if is_land entry
       | Haste -> if is_creature || has_printed_haste then Some Haste else None)
   in
   let with_haste =
@@ -502,14 +506,16 @@ let face_has_basic_land_type (face : Card_face.t) : bool =
     String.is_substring low_tl ~substring:bt)
 ;;
 
-let is_etb_tapped_or_pay_life_line (line : string) : bool =
-  let low = String.lowercase (String.strip line) in
-  (not (String.mem low ':'))
-  && (not (String.is_substring low ~substring:"unless"))
-  && (String.is_substring low ~substring:"enters tapped"
-      || String.is_substring low ~substring:"enters the battlefield tapped"
-      || String.is_substring low ~substring:"pay 2 life"
-      || String.is_substring low ~substring:"pay 3 life")
+let is_etb_tapped_or_pay_life_line ~name line =
+  (* Pay-life text is modeled only for the complete optional as-entry clause.
+     An additional instruction on the same line still requires Partial. *)
+  let low = String.lowercase line in
+  List.exists [ "this land"; String.lowercase name ] ~f:(fun subject ->
+    String.equal low (subject ^ " enters tapped.")
+    || List.exists [ 2; 3 ] ~f:(fun cost ->
+         String.equal low
+           (sprintf "as %s enters, you may pay %d life. if you don't, it enters tapped."
+              subject cost)))
 ;;
 
 let is_pure_mana_only_land_face (face : Card_face.t) : bool =
@@ -518,7 +524,12 @@ let is_pure_mana_only_land_face (face : Card_face.t) : bool =
      || String.is_substring low_tl ~substring:"creature"
   then false
   else (
-    let clean = strip_reminder_text face.oracle_text |> String.strip in
+    let clean =
+      strip_reminder_text face.oracle_text
+      |> String.strip
+      |> String.substr_replace_all ~pattern:"enters the battlefield" ~with_:"enters"
+      |> String.substr_replace_all ~pattern:"’" ~with_:"'"
+    in
     let low = String.lowercase clean in
     let has_basic = face_has_basic_land_type face in
     let has_tap_add = String.is_substring low ~substring:"{t}: add" in
@@ -550,7 +561,7 @@ let is_pure_mana_only_land_face (face : Card_face.t) : bool =
       in
       List.for_all lines ~f:(fun line ->
         Option.is_some (parse_simple_tap_mana_clause line)
-        || is_etb_tapped_or_pay_life_line line)))
+        || is_etb_tapped_or_pay_life_line ~name:face.name line)))
 ;;
 
 let multi_face_omission_reason (card : Card_ref.t) : string option =
@@ -558,14 +569,8 @@ let multi_face_omission_reason (card : Card_ref.t) : string option =
   | [] | [ _ ] -> None
   | [ _; back ] ->
     (match extract_mdfc_land_side card with
-     | Some mdfc ->
-       if is_pure_mana_only_land_face back
-       then (
-         match mdfc.etb with
-         | Dsl.Land_etb_condition.Bolt_pay_3_life ->
-           Some "MDFC 3-life bolt payment auto-decided"
-         | Shock_pay_2_life -> Some "MDFC 2-life shock payment auto-decided"
-         | _ -> None)
+     | Some _ ->
+       if is_pure_mana_only_land_face back then None
        else Some (sprintf "MDFC back land face (%s) non-mana abilities omitted" back.name)
      | None -> Some (sprintf "secondary face (%s) not modeled in CR DSL" back.name))
   | _ :: rest ->
@@ -599,6 +604,45 @@ let is_pathway_land_mdfc (card : Card_ref.t) : bool =
     && is_pure_mana_only_land_face back
     && Option.is_none (multi_face_omission_reason card)
   | _ -> false
+;;
+
+(* Match complete spells so an extra cost or instruction cannot silently disappear. *)
+let simple_ramp_spell (tl : Core_meta.Type_line.t) oracle
+  : (Dsl.Effect.t * Catalog.Ability.t list) option
+  =
+  match tl.card_types with
+  | [ Sorcery ] | [ Instant ] ->
+    let text =
+      strip_reminder_text oracle
+      |> String.lowercase
+      |> String.split_on_chars ~on:[ ' '; '\t'; '\r'; '\n' ]
+      |> List.filter ~f:(Fn.non String.is_empty)
+      |> String.concat ~sep:" "
+      |> String.rstrip ~drop:(Char.equal '.')
+    in
+    (match text with
+     | "you may play an additional land this turn" ->
+       Some (Additional_land_drops_this_turn 1, [ Extra_land_drop 1 ])
+     | "you may play an additional land this turn. draw a card" ->
+       Some
+         ( Sequence [ Additional_land_drops_this_turn 1; Draw 1 ]
+         , [ Extra_land_drop 1; Card_draw 1 ] )
+     | "draw three cards. you may play an additional land this turn" ->
+       Some
+         ( Sequence [ Draw 3; Additional_land_drops_this_turn 1 ]
+         , [ Card_draw 3; Extra_land_drop 1 ] )
+     | "you may play up to three additional lands this turn"
+     | "you may play three additional lands this turn" ->
+       Some (Additional_land_drops_this_turn 3, [ Extra_land_drop 3 ])
+     | "search your library for a basic land card, put that card onto the battlefield \
+        tapped, then shuffle"
+     | "search your library for a basic land card, put it onto the battlefield tapped, \
+        then shuffle" ->
+       Some
+         ( Search_land_to_battlefield { basic_only = true; subtypes = None; tapped = true }
+         , [ Ramp { lands_fetched = 1; tapped = true; basic_only = true; to_hand = 0 } ] )
+     | _ -> None)
+  | _ -> None
 ;;
 
 let try_fast_path_catalog (card : Card_ref.t) : Catalog.Entry.t option =
@@ -721,7 +765,9 @@ let try_fast_path_catalog (card : Card_ref.t) : Catalog.Entry.t option =
          | None -> None)
        else if String.is_empty clean_oracle
        then Some (build_catalog_entry card [])
-       else None)
+       else
+         Option.map (simple_ramp_spell tl oracle) ~f:(fun (_, abilities) ->
+           build_catalog_entry card abilities))
 ;;
 
 let is_unconditional_enters_tapped_line (line : string) : bool =
@@ -837,5 +883,7 @@ let try_fast_path_rules (card : Card_ref.t) : (Dsl.Card_def.t * string list) opt
           in
           validate def
         | None -> None)
-      else None)
+      else
+        Option.bind (simple_ramp_spell tl (front_oracle_text card)) ~f:(fun (spell_effect, _) ->
+          validate { (Dsl.Card_def.default ~name:card.name ~coverage:Full) with spell_effect }))
 ;;

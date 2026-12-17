@@ -300,12 +300,33 @@ let color_idx = function
   | G -> 4
 ;;
 
+(* Count only the flow that pays the spell itself. Mana spent activating a
+   Signet or filter, floating leftovers, and non-mana payments (convoke, life,
+   delve) must not count toward "mana spent to cast" abilities. *)
+let track_payment g final_bus =
+  let edges = ref [] in
+  let spend sym ~to_ ~cap ~cost =
+    let edge = Mcmf.add_edge g ~from:final_bus.(sym) ~to_ ~cap ~cost in
+    edges := (sym, edge) :: !edges
+  in
+  let payment () =
+    let spent = Array.create ~len:6 0 in
+    List.iter !edges ~f:(fun (sym, edge) ->
+      spent.(sym) <- spent.(sym) + Mcmf.flow_used edge);
+    ( List.filter Card.Color.all ~f:(fun col -> spent.(color_idx col) > 0)
+    , Array.sum (module Int) spent ~f:Fn.id )
+  in
+  spend, payment
+;;
+
 (** Only 0-cost direct colored mana sources can be reserved standalone for [leave_open].
     Unpowered Signets and Filter lands cannot produce colored mana without external input. *)
 let can_reserve_color (src : Mana_source.t) (col : Card.Color.t) =
   List.exists src.modes ~f:(function
     | Produce_choice { options; amount; _ } ->
       amount > 0 && List.mem options (Mana_symbol.Color col) ~equal:Mana_symbol.equal
+    | Produce_pair { first; second; activation_generic = 0; _ } ->
+      Card.Color.equal first col || Card.Color.equal second col
     | Produce_pair _ | Filter_pair _ -> false)
 ;;
 
@@ -331,7 +352,7 @@ type filter_order_mode =
 let extract_signets (sources : Mana_source.t list) =
   List.filter_map sources ~f:(fun src ->
     List.find_map src.modes ~f:(function
-      | Produce_pair { first; second; activation_generic; tap_self } ->
+      | Produce_pair { first; second; activation_generic; tap_self } when activation_generic > 0 ->
         Some { src; first; second; activation_generic; tap_self }
       | _ -> None))
 ;;
@@ -343,12 +364,38 @@ let extract_filters (sources : Mana_source.t list) =
       | _ -> None))
 ;;
 
-(** Direct 0-cost modes of a source (both single-mana and multi-mana, e.g. Sol Ring, Ancient Tomb, Vivi). *)
+(* A free pair is a direct source, not a Signet. Each color has its own
+   capacity of one. Any unspent symbol must float in its actual color. *)
+type direct_output =
+  | Flexible of Mana_symbol.t list
+  | Pair of Mana_symbol.t * Mana_symbol.t
+
+let symbols = function
+  | Flexible choices -> choices
+  | Pair (a, b) -> [ a; b ]
+;;
+
+let production_edges g ~from ~bus output amount =
+  let cap = match output with Pair _ -> 1 | Flexible _ -> amount in
+  List.map (symbols output) ~f:(fun sym ->
+    sym, Mcmf.add_edge g ~from ~to_:bus.(sym_idx sym) ~cap ~cost:0)
+;;
+
+let unused_mana output ~amount used =
+  match output, used with
+  | Pair (a, b), [ sym ] -> [ if Mana_symbol.equal sym a then b else a ]
+  | Pair _, _ -> []
+  | Flexible choices, _ ->
+    List.init (Int.max 0 (amount - List.length used)) ~f:(fun _ -> List.hd_exn choices)
+;;
+
 let direct_modes (src : Mana_source.t) =
   List.filter_map src.modes ~f:(function
     | Produce_choice { options; amount; life_cost; self_damage; sacrifice_self; tap_self }
       when amount > 0 && not (List.is_empty options) ->
-      Some (options, amount, life_cost, self_damage, sacrifice_self, tap_self)
+      Some (Flexible options, amount, life_cost, self_damage, sacrifice_self, tap_self)
+    | Produce_pair { first; second; activation_generic = 0; tap_self } ->
+      Some (Pair (Color first, Color second), 2, 0, 0, false, tap_self)
     | _ -> None)
 ;;
 
@@ -407,6 +454,7 @@ let solve_network
   in
   let bus = Array.init num_layers ~f:(fun _ -> Array.init 6 ~f:(fun _ -> Mcmf.add_node g)) in
   let final_bus = bus.(num_layers - 1) in
+  let spend, payment = track_payment g final_bus in
   for l = 0 to num_layers - 2 do
     for s = 0 to 5 do
       ignore (Mcmf.add_edge g ~from:bus.(l).(s) ~to_:bus.(l + 1).(s) ~cap:big_cap ~cost:0 : Mcmf.edge)
@@ -429,7 +477,7 @@ let solve_network
   for s = 0 to 5 do
     if req_counts.(s) > 0
     then (
-      ignore (Mcmf.add_edge g ~from:final_bus.(s) ~to_:spell_sym_sinks.(s) ~cap:req_counts.(s) ~cost:0 : Mcmf.edge);
+      spend s ~to_:spell_sym_sinks.(s) ~cap:req_counts.(s) ~cost:0;
       ignore (Mcmf.add_edge g ~from:spell_sym_sinks.(s) ~to_:sink_n ~cap:req_counts.(s) ~cost:0 : Mcmf.edge);
       total_demand := !total_demand + req_counts.(s))
   done;
@@ -437,9 +485,9 @@ let solve_network
   let hybrid_sinks =
     List.map cost.hybrid ~f:(fun (c1, c2) ->
       let hnode = Mcmf.add_node g in
-      ignore (Mcmf.add_edge g ~from:final_bus.(color_idx c1) ~to_:hnode ~cap:1 ~cost:0 : Mcmf.edge);
+      spend (color_idx c1) ~to_:hnode ~cap:1 ~cost:0;
       if not (Card.Color.equal c1 c2)
-      then ignore (Mcmf.add_edge g ~from:final_bus.(color_idx c2) ~to_:hnode ~cap:1 ~cost:0 : Mcmf.edge);
+      then spend (color_idx c2) ~to_:hnode ~cap:1 ~cost:0;
       ignore (Mcmf.add_edge g ~from:hnode ~to_:sink_n ~cap:1 ~cost:0 : Mcmf.edge);
       total_demand := !total_demand + 1;
       c1, c2, hnode)
@@ -453,7 +501,7 @@ let solve_network
   let phy_sinks =
     List.map !phy_cols ~f:(fun col ->
       let pnode = Mcmf.add_node g in
-      ignore (Mcmf.add_edge g ~from:final_bus.(color_idx col) ~to_:pnode ~cap:1 ~cost:0 : Mcmf.edge);
+      spend (color_idx col) ~to_:pnode ~cap:1 ~cost:0;
       if phy_life_cap > 0
       then (
         let le = Mcmf.add_edge g ~from:phy_life_node ~to_:pnode ~cap:1 ~cost:250 in
@@ -468,7 +516,7 @@ let solve_network
   then (
     for s = 0 to 5 do
       let c = if s = 5 then 0 else 1 in
-      ignore (Mcmf.add_edge g ~from:final_bus.(s) ~to_:generic_sink ~cap:generic_needed ~cost:c : Mcmf.edge)
+      spend s ~to_:generic_sink ~cap:generic_needed ~cost:c
     done;
     ignore (Mcmf.add_edge g ~from:generic_sink ~to_:sink_n ~cap:generic_needed ~cost:0 : Mcmf.edge);
     total_demand := !total_demand + generic_needed);
@@ -680,8 +728,7 @@ let solve_network
                 let mnode = Mcmf.add_node g in
                 ignore (Mcmf.add_edge g ~from:src_n ~to_:mnode ~cap:amount ~cost:pen : Mcmf.edge);
                 let sym_edges =
-                  List.map options ~f:(fun sym ->
-                    sym, Mcmf.add_edge g ~from:mnode ~to_:bus.(0).(sym_idx sym) ~cap:amount ~cost:0)
+                  production_edges g ~from:mnode ~bus:bus.(0) options amount
                 in
                 Some (options, amount, life_cost, self_damage, sacrifice_self, tap_self, sym_edges)))
           in
@@ -704,13 +751,12 @@ let solve_network
                 + (if not tap_self then 40 else 0)
                 + (if sacrifice_self then 1000 else 0)
                 + ((life_cost + self_damage) * 100)
-                + (List.length options * 3)
+                + (List.length (symbols options) * 3)
               in
               let mnode = Mcmf.add_node g in
               ignore (Mcmf.add_edge g ~from:snode ~to_:mnode ~cap:amount ~cost:pen : Mcmf.edge);
               let sym_edges =
-                List.map options ~f:(fun sym ->
-                  sym, Mcmf.add_edge g ~from:mnode ~to_:bus.(0).(sym_idx sym) ~cap:amount ~cost:0)
+                production_edges g ~from:mnode ~bus:bus.(0) options amount
               in
               Some (options, amount, life_cost, self_damage, sacrifice_self, tap_self, sym_edges)))
         in
@@ -766,9 +812,7 @@ let solve_network
         in
         if not (List.is_empty used_syms)
         then (
-          let unused_cnt = Int.max 0 (amount - List.length used_syms) in
-          let default_sym = List.hd_exn options in
-          let extra = List.init unused_cnt ~f:(fun _ -> default_sym) in
+          let extra = unused_mana options ~amount used_syms in
           if lc > 0 then used_one_life_src := true;
           life_paid := !life_paid + lc;
           self_dmg := !self_dmg + sd;
@@ -784,9 +828,7 @@ let solve_network
               : Source_activation.t)
              :: !activations)));
     (* Reconstruct Signet activations *)
-    let tr_input_mana = ref 0 in
     List.iter (List.rev !sig_records) ~f:(fun (s, e1, e2) ->
-      tr_input_mana := !tr_input_mana + s.activation_generic;
       if Mcmf.flow_used e1 = 0 then leftover := Mana_symbol.Color s.first :: !leftover;
       if Mcmf.flow_used e2 = 0 then leftover := Mana_symbol.Color s.second :: !leftover;
       activations
@@ -801,7 +843,6 @@ let solve_network
          :: !activations);
     (* Reconstruct Filter land activations *)
     List.iter (List.rev !flt_records) ~f:(fun (f, _in_edges, ea_out, eb_out_opt) ->
-      tr_input_mana := !tr_input_mana + 1;
       let na = Mcmf.flow_used ea_out in
       let nb = Option.value_map eb_out_opt ~default:0 ~f:Mcmf.flow_used in
       let used =
@@ -841,26 +882,7 @@ let solve_network
           if Mcmf.flow_used e > 0 then Some id else None)
       in
       let acts = List.rev !activations in
-      let colors_spent =
-        let from_pool =
-          List.filter_map pool_spent ~f:(function
-            | Color c -> Some c
-            | Colorless -> None)
-        in
-        let from_acts =
-          List.concat_map acts ~f:(fun a ->
-            List.filter_map a.produced ~f:(function
-              | Color c -> Some c
-              | Colorless -> None))
-        in
-        List.dedup_and_sort (from_pool @ from_acts) ~compare:Card.Color.compare
-      in
-      let total_mana_spent =
-        List.length pool_spent
-        + List.sum (module Int) acts ~f:(fun a -> List.length a.produced)
-        - List.length !leftover
-        - !tr_input_mana
-      in
+      let colors_spent, total_mana_spent = payment () in
       let plan : Payment_plan.t =
         { pool_spent
         ; activations = acts
@@ -870,7 +892,7 @@ let solve_network
         ; life_paid = !life_paid
         ; self_damage_taken = !self_dmg
         ; colors_spent
-        ; total_mana_spent = Int.max 0 total_mana_spent
+        ; total_mana_spent
         ; leftover_to_pool = !leftover
         }
       in
@@ -903,7 +925,7 @@ let solve_with_life_budget
         List.exists (direct_modes src) ~f:(fun (opts, amt, _, _, _, _) ->
           amt >= 2
           && List.exists leave_open ~f:(fun col ->
-               List.mem opts (Mana_symbol.Color col) ~equal:Mana_symbol.equal)))
+               List.mem (symbols opts) (Mana_symbol.Color col) ~equal:Mana_symbol.equal)))
   in
   let rec subsets = function
     | [] -> [ Ids.Card_instance_id.Set.empty ]
@@ -1035,7 +1057,7 @@ let reachable_filters ~pool ~sources ~signets ~filters ~include_signets =
       if amt > 0
       then (
         wave0_has_any := true;
-        List.iter opts ~f:(function
+        List.iter (symbols opts) ~f:(function
           | Color c -> reached.(color_idx c) <- true
           | Colorless -> ()))));
   if include_signets && !wave0_has_any
@@ -1283,6 +1305,7 @@ let solve_payment
                      Array.init num_l ~f:(fun _ -> Array.init 6 ~f:(fun _ -> Mcmf.add_node g))
                    in
                    let final_bus = bus.(num_l - 1) in
+                   let spend, payment = track_payment g final_bus in
                    for l = 0 to num_l - 2 do
                      for s = 0 to 5 do
                        ignore (Mcmf.add_edge g ~from:bus.(l).(s) ~to_:bus.(l + 1).(s) ~cap:10_000 ~cost:0 : Mcmf.edge)
@@ -1300,14 +1323,14 @@ let solve_payment
                    for s = 0 to 5 do
                      if req_counts.(s) > 0
                      then (
-                       ignore (Mcmf.add_edge g ~from:final_bus.(s) ~to_:sink_n ~cap:req_counts.(s) ~cost:0 : Mcmf.edge);
+                       spend s ~to_:sink_n ~cap:req_counts.(s) ~cost:0;
                        total_demand := !total_demand + req_counts.(s))
                    done;
                    List.iter cost.hybrid ~f:(fun (c1, c2) ->
                      let hn = Mcmf.add_node g in
-                     ignore (Mcmf.add_edge g ~from:final_bus.(color_idx c1) ~to_:hn ~cap:1 ~cost:0 : Mcmf.edge);
+                     spend (color_idx c1) ~to_:hn ~cap:1 ~cost:0;
                      if not (Card.Color.equal c1 c2)
-                     then ignore (Mcmf.add_edge g ~from:final_bus.(color_idx c2) ~to_:hn ~cap:1 ~cost:0 : Mcmf.edge);
+                     then spend (color_idx c2) ~to_:hn ~cap:1 ~cost:0;
                      ignore (Mcmf.add_edge g ~from:hn ~to_:sink_n ~cap:1 ~cost:0 : Mcmf.edge);
                      total_demand := !total_demand + 1);
                    let phy_life_cap = Int.max 0 (life_available / 2) in
@@ -1317,7 +1340,7 @@ let solve_payment
                    let phy_edges =
                      List.map !phy_cols ~f:(fun col ->
                        let pn = Mcmf.add_node g in
-                       ignore (Mcmf.add_edge g ~from:final_bus.(color_idx col) ~to_:pn ~cap:1 ~cost:0 : Mcmf.edge);
+                       spend (color_idx col) ~to_:pn ~cap:1 ~cost:0;
                        let le =
                          if phy_life_cap > 0
                          then Some (Mcmf.add_edge g ~from:phy_life_node ~to_:pn ~cap:1 ~cost:250)
@@ -1331,7 +1354,7 @@ let solve_payment
                    if generic_needed > 0
                    then (
                      for s = 0 to 5 do
-                       ignore (Mcmf.add_edge g ~from:final_bus.(s) ~to_:generic_sink ~cap:generic_needed ~cost:(if s = 5 then 0 else 1) : Mcmf.edge)
+                       spend s ~to_:generic_sink ~cap:generic_needed ~cost:(if s = 5 then 0 else 1)
                      done;
                      ignore (Mcmf.add_edge g ~from:generic_sink ~to_:sink_n ~cap:generic_needed ~cost:0 : Mcmf.edge);
                      total_demand := !total_demand + generic_needed);
@@ -1424,8 +1447,7 @@ let solve_payment
                                 ~cost:(10 + ((lc + sd) * 100) + if sac then 1000 else 0)
                               : Mcmf.edge);
                            let se =
-                             List.map opts ~f:(fun sym ->
-                               sym, Mcmf.add_edge g ~from:mnode ~to_:bus.(0).(sym_idx sym) ~cap:amt ~cost:0)
+                             production_edges g ~from:mnode ~bus:bus.(0) opts amt
                            in
                            opts, amt, lc, sd, sac, tap, se)
                        in
@@ -1460,7 +1482,7 @@ let solve_payment
                          in
                          if not (List.is_empty used)
                          then (
-                           let extra = List.init (Int.max 0 (amt - List.length used)) ~f:(fun _ -> List.hd_exn opts) in
+                           let extra = unused_mana opts ~amount:amt used in
                            life_paid := !life_paid + lc;
                            self_dmg := !self_dmg + sd;
                            leftover := extra @ !leftover;
@@ -1515,19 +1537,7 @@ let solve_payment
                          | Some e -> List.take delve_cards (Mcmf.flow_used e)
                        in
                        let final_acts = List.rev !acts in
-                       let colors_spent =
-                         (List.filter_map pool_spent ~f:(function Color c -> Some c | Colorless -> None)
-                          @ List.concat_map final_acts ~f:(fun a ->
-                              List.filter_map a.produced ~f:(function Color c -> Some c | Colorless -> None)))
-                         |> List.dedup_and_sort ~compare:Card.Color.compare
-                       in
-                       let tr_in = List.length ord + tot_sig_in in
-                       let tot_spent =
-                         List.length pool_spent
-                         + List.sum (module Int) final_acts ~f:(fun a -> List.length a.produced)
-                         - List.length !leftover
-                         - tr_in
-                       in
+                       let colors_spent, total_mana_spent = payment () in
                        Some
                          { Payment_plan.pool_spent
                          ; activations = final_acts
@@ -1537,7 +1547,7 @@ let solve_payment
                          ; life_paid = !life_paid
                          ; self_damage_taken = !self_dmg
                          ; colors_spent
-                         ; total_mana_spent = Int.max 0 tot_spent
+                         ; total_mana_spent
                          ; leftover_to_pool = !leftover
                          }))
                  in
@@ -1593,6 +1603,7 @@ let total_available_mana ~pool ~(sources : Mana_source.t list) =
     + List.sum (module Int) sources ~f:(fun (s : Mana_source.t) ->
         List.fold s.modes ~init:0 ~f:(fun acc -> function
           | Produce_choice { amount; _ } -> Int.max acc amount
+          | Produce_pair { activation_generic = 0; _ } -> Int.max acc 2
           | _ -> acc))
   in
   let signet_bonus =
@@ -1601,7 +1612,7 @@ let total_available_mana ~pool ~(sources : Mana_source.t list) =
     else
       List.count sources ~f:(fun (s : Mana_source.t) ->
         List.exists s.modes ~f:(function
-          | Produce_pair { activation_generic; _ } -> activation_generic <= 1
+          | Produce_pair { activation_generic; _ } -> activation_generic = 1
           | _ -> false))
   in
   base_mana + signet_bonus
@@ -1612,8 +1623,12 @@ let max_affordable_x
   ~pool
   ~sources
   ~(cost : Cr_mana_cost.t)
+  ?(reduction = 0)
   ?(life_available = 40)
   ?(krrik_active = false)
+  ?(delve_cards = [])
+  ?(improvise_artifacts = [])
+  ?(convoke_creatures = [])
   ()
   =
   if cost.x_count <= 0
@@ -1623,6 +1638,10 @@ let max_affordable_x
       Int.max
         0
         ((total_available_mana ~pool ~sources
+          + reduction
+          + List.length delve_cards
+          + List.length improvise_artifacts
+          + List.length convoke_creatures
           + List.length cost.phyrexian
           + if krrik_active then List.length cost.colored else 0)
          / cost.x_count)
@@ -1632,7 +1651,18 @@ let max_affordable_x
       then best
       else (
         let mid = lo + ((hi - lo) / 2) in
-        match solve_payment ~pool ~sources ~cost ~x:mid ~life_available ~krrik_active () with
+        match
+          solve_payment
+            ~pool
+            ~sources
+            ~cost:(Cr_mana_cost.payable cost ~x:mid ~reduction)
+            ~life_available
+            ~krrik_active
+            ~delve_cards
+            ~improvise_artifacts
+            ~convoke_creatures
+            ()
+        with
         | Some _ -> bin_search (mid + 1) hi mid
         | None -> bin_search lo (mid - 1) best)
     in

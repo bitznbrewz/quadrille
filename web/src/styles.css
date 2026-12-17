@@ -3082,6 +3082,16 @@ button.bracket-badge-btn:hover:not(:disabled) {
   margin-bottom: 16px;
 }
 
+.lobby-seats-box summary {
+  cursor: pointer;
+  color: var(--ink-sub);
+  font-size: 12px;
+}
+
+.lobby-seats-box[open] summary {
+  margin-bottom: 8px;
+}
+
 .lobby-seats-title {
   font-family: var(--font-mono);
   font-size: 10.5px;
@@ -3411,12 +3421,13 @@ button.bracket-badge-btn:hover:not(:disabled) {
 /* ==================== RULES-ENFORCED LOBBY PANEL ==================== */
 .rules-lobby-stage {
   flex: 1;
+  scroll-padding-bottom: 200px;
   min-height: 0;
   overflow-y: auto;
   display: flex;
   align-items: safe center;
   justify-content: center;
-  padding: 18px 20px;
+  padding: 0 20px;
   background-color: var(--bg-lacquer);
   background-image:
     linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
@@ -3425,13 +3436,16 @@ button.bracket-badge-btn:hover:not(:disabled) {
 }
 
 .rules-lobby-card {
+  --lobby-inset: 22px;
+  margin-block: 18px;
+  container-type: inline-size;
   width: 860px;
   max-width: 100%;
   background: var(--bg-panel);
   border: 1px solid var(--hairline);
   border-top: 2.5px solid var(--sig-brass);
   border-radius: 11px;
-  padding: 20px 22px;
+  padding: 20px var(--lobby-inset) 0;
   box-shadow: var(--panel-shadow);
   display: flex;
   flex-direction: column;
@@ -3569,12 +3583,6 @@ button.bracket-badge-btn:hover:not(:disabled) {
   color: var(--sig-vermilion-ink);
 }
 
-.rules-status-pill.open {
-  background: var(--bg-panel);
-  border-color: var(--hairline);
-  color: var(--ink-muted);
-}
-
 .rules-seat-deck-line {
   font-size: 12px;
   color: var(--ink-sub);
@@ -3598,7 +3606,20 @@ button.bracket-badge-btn:hover:not(:disabled) {
 }
 
 .rules-seat-open-act {
-  margin-top: 2px;
+  margin-left: auto;
+  padding: 4px;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+
+.rules-seat-open-act:hover:not(:disabled) {
+  background: transparent;
+  border-color: transparent;
+  color: var(--sig-cobalt-ink);
+  text-decoration: underline;
 }
 
 /* Deck Picker Box in Rules Lobby */
@@ -3699,26 +3720,28 @@ button.bracket-badge-btn:hover:not(:disabled) {
 
 /* Rules Lobby Footer & Quick-Start Bar */
 .rules-lobby-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding-top: 10px;
+  /* Keep launch controls in reach while scrolling long deck lists and coverage. */
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  background: var(--bg-panel);
+  margin-inline: calc(-1 * var(--lobby-inset));
+  padding: 14px var(--lobby-inset) 16px;
   border-top: 1px solid var(--hairline);
-  flex-wrap: wrap;
+  border-radius: 0 0 11px 11px;
 }
 
-.rules-fill-bot-group,
-.rules-start-group {
+.rules-launch-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 16px;
 }
 
-.rules-start-group {
-  margin-left: auto;
-  justify-content: flex-end;
+.rules-fill-bot-group {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
 }
 
 .rules-fill-label {
@@ -3753,27 +3776,133 @@ button.bracket-badge-btn:hover:not(:disabled) {
   font-weight: 800;
 }
 
+.rules-fill-bot-group button {
+  padding: 7px 10px;
+}
+
+.rules-quickstart-btn,
+.rules-start-btn.primary {
+  flex: 1;
+  min-height: 60px;
+  padding: 11px 16px;
+  border-radius: 8px;
+  font-size: 17px;
+}
+
+.rules-quickstart-btn:disabled {
+  opacity: 0.65;
+}
+
 .rules-quickstart-btn {
-  background: var(--sig-brass-soft);
-  border-color: var(--sig-brass-border);
-  color: var(--sig-brass-ink);
-  font-weight: 700;
-  padding: 6px 11px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
 }
 
-.rules-quickstart-btn:hover:not(:disabled) {
-  background: var(--sig-brass);
-  border-color: var(--sig-brass);
-  color: var(--on-brass);
+#rules-quickstart-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
-.rules-start-btn {
-  padding: 6px 14px;
+#rules-quickstart-detail {
+  max-width: 46ch;
+  font-size: 12px;
+  line-height: 1.35;
+  font-weight: 500;
+  text-wrap: balance;
+}
+
+.rules-start-btn:not(.primary) {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 9px 12px;
+  font-size: 12px;
+  box-shadow: none;
+}
+
+.rules-start-btn span {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--ink-muted);
 }
 
 .rules-start-blocker {
-  font-size: 11px;
+  margin-bottom: 9px;
+  font-size: 12px;
   color: var(--sig-brass-ink);
+  text-align: center;
+}
+
+@container (max-width: 640px) {
+  .rules-launch-actions {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .rules-fill-bot-group,
+  .rules-start-btn:not(.primary) {
+    flex-direction: row;
+    justify-content: center;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .rules-lobby-footer {
+    padding-block: 10px;
+  }
+
+  .rules-launch-actions .rules-start-btn:not(.primary) {
+    padding: 6px;
+  }
+}
+
+@media (max-height: 460px) {
+  /* Landscape phones have room for a single row. Let narrower launch bars
+     scroll with the lobby so they don't cover the entire deck picker. */
+  @container (width < 500px) {
+    .rules-lobby-footer {
+      position: static;
+    }
+  }
+
+  @container (width >= 500px) {
+    .rules-lobby-footer {
+      padding-block: 6px;
+    }
+
+    .rules-launch-actions {
+      flex-direction: row;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .rules-start-btn:not(.primary),
+    .rules-fill-bot-group {
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .rules-quickstart-btn {
+      padding: 7px 8px;
+      font-size: 16px;
+      gap: 3px;
+    }
+
+    #rules-quickstart-detail {
+      font-size: 11px;
+    }
+
+    .rules-fill-bot-group button {
+      padding-inline: 6px;
+    }
+  }
 }
 
 /* ==================== PLAYABLE CARD HIGHLIGHTS & COMBAT RIMS ==================== */
@@ -4016,7 +4145,8 @@ button.bracket-badge-btn:hover:not(:disabled) {
   left: 8px;
   right: 8px;
   bottom: 6px;
-  z-index: 45;
+  /* Siblings of the desktop ribbon (5), compact hand (41) and stack sheet (56). */
+  z-index: 60;
   max-height: min(46%, 248px);
 }
 
@@ -4394,9 +4524,15 @@ button.bracket-badge-btn:hover:not(:disabled) {
 /* Choose Options Modal */
 .rules-choice-modal {
   width: 500px;
+  overflow-wrap: anywhere;
+}
+
+.rules-choice-modal .modal-header {
+  gap: 10px;
 }
 
 .rules-choice-counter {
+  white-space: nowrap;
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 800;
@@ -4585,17 +4721,29 @@ button.bracket-badge-btn:hover:not(:disabled) {
 
 @media (max-width: 720px) {
   .rules-lobby-stage {
-    padding: 10px;
+    padding-inline: 10px;
   }
 
   .rules-lobby-card {
-    padding: 14px;
+    --lobby-inset: 14px;
+    margin-block: 10px;
+    padding-top: 14px;
+    gap: 12px;
   }
 
   .rules-seat-grid,
-  .rules-seat-grid.seats-3,
-  .rules-preset-chips {
+  .rules-seat-grid.seats-3 {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .rules-preset-chips {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .rules-preset-name,
+  .rules-preset-cmdr {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 }
 
@@ -7790,12 +7938,35 @@ button.compact-rail-pass-btn {
   pointer-events: none;
 }
 
+/* Keep recent import confirmations and server errors off launch and choice buttons. */
+.table-shell:has(.rules-lobby-stage) .toast-bar,
+body:has(> .modal-backdrop) .toast-bar {
+  top: max(8px, env(safe-area-inset-top));
+  bottom: auto;
+  pointer-events: none;
+}
+
+/* Leave the last target reachable when a long stack or opponent sheet and the
+   action dock are open together. Minimizing the dock frees that space again. */
+:is(.ff-compact-portrait, .ff-compact-wide) .table-main {
+  --prompt-max-height: min(50%, 272px);
+}
+
+.ff-compact-portrait .table-main:has(> .rules-dock-bar .compact-board-toggle[aria-expanded="false"]) {
+  --prompt-max-height: 58px;
+}
+
+.ff-compact-portrait .table-main:has(> .rules-dock-bar)
+  :is(.compact-opp-sheet, .compact-phase-popover, .compact-stack-sheet) {
+  max-height: calc(100% - 76px - var(--prompt-max-height) - var(--q-browser-bottom-gutter, 0px));
+}
+
 /* Only choices scroll. The title and thumb actions stay put as assignments change. */
 :is(.ff-compact-portrait, .ff-compact-wide) .rules-dock-bar:not(.external-plays-bar) {
   bottom: calc(4px + var(--q-browser-bottom-gutter));
   padding: 5px 6px;
   gap: 5px;
-  max-height: min(50%, 272px);
+  max-height: var(--prompt-max-height);
   overflow: hidden;
 
   .rules-dock-head {
@@ -7926,7 +8097,7 @@ button.compact-rail-pass-btn {
   right: 134px;
 }
 
-.ff-compact-portrait .game-over-banner {
+.ff-compact-portrait :is(.game-over-banner, .game-over-mini-bar) {
   position: absolute;
   top: 38px;
   left: 8px;
@@ -7934,7 +8105,7 @@ button.compact-rail-pass-btn {
   z-index: 65;
 }
 
-.ff-compact-wide .game-over-banner {
+.ff-compact-wide :is(.game-over-banner, .game-over-mini-bar) {
   position: absolute;
   top: 6px;
   left: 74px;
@@ -8208,7 +8379,7 @@ button.compact-rail-pass-btn {
 }
 
 /* Cover screen (ff-compact-portrait): full-screen sheet with crisp 4+3 card grid */
-.ff-compact-portrait .opening-hand-backdrop {
+.ff-compact-portrait.opening-hand-backdrop {
   padding: 0;
 }
 
@@ -8263,7 +8434,7 @@ button.compact-rail-pass-btn {
 }
 
 /* Unfolded inner screen (ff-compact-wide): 1x7 row cleanly fitting 960x530 */
-.ff-compact-wide .opening-hand-backdrop {
+.ff-compact-wide.opening-hand-backdrop {
   padding: 8px;
 }
 

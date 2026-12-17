@@ -2,6 +2,12 @@
 
 This audit covers the original 10,010 entries and the 22,644 added later. The [catalog](../../catalogs/edh_staples.sexp) keeps its existing order and typed S-expression format. It uses the [December 16, 2026 Oracle Cards snapshot](https://data.scryfall.io/oracle-cards/oracle-cards-20261216014710.jsonl.gz), SHA-256 `fbb0f7447d0c74cdcbb2b82567754098256a31f02ea9a3c07d499349a3417191`. The snapshot has 32,654 distinct Commander-legal front names and Oracle IDs, including 48 sticker sheets with no standalone spell abilities.
 
+## Integration with main
+
+The integrated catalog has 32,654 rows and SHA-256 `2dc2b64209e766645756e4ebd62f5912fa86e661141ad914cd86e62bea72bcce`. All 22 cards added on `main` through `d4838e4` were already in the expansion. The integrated file preserves the audited front costs, including hybrid mana for Burning-Tree Emissary and Giant Solifuge, and keeps one row per name.
+
+Exactly 30 rows differ from the reviewed catalog in `2f19d8d`. Goldfish now checks the existing land count for ten fastlands, checks the hand for ten reveal lands and returns a controlled land for ten bounce lands. Each of those entries matches both `main` and the compiler output from the pinned snapshot. These specific rules supersede the early-turn estimates below. The historical counts, replay archive and sensitivity experiment describe the pre-integration checkpoint.
+
 ## December 17 checkpoint
 
 The original compiler finished all 32,654 entries. It used Inkling 2 Mini on Sparky Flare for 31,750 individual cards and its built-in rules for 904. No failed call was kept as a fallback. Every entry then went through a local review against the snapshot. The additional model checks are paused. These counts include the [independent review](#independent-review) and describe the saved catalog, SHA-256 `fe01114a0913ca9d626f4fb888c9b217cebada59c57de4f9377ae9a691d7fe53`.

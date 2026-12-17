@@ -57,6 +57,20 @@ class CatalogCompilerTest(unittest.TestCase):
                 for guess in ([], [tapped]):
                     self.assertEqual(tapped in compiler.sanitize_abilities(card, guess), expected)
 
+    def test_audit_distinguishes_conditional_and_unconditional_entry(self):
+        card = dict(name="Darkslick Shores", type_line="Land", legalities={"commander": "legal"},
+                    oracle_text="This land enters tapped unless you control two or fewer other lands.\n"
+                                "{T}: Add {U} or {B}.")
+        base, needs_model = compiler.deterministic_abilities(card)
+        self.assertFalse(needs_model)
+        self.assertEqual(base[0], {"kind": "enters_tapped_after", "count": 2})
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            source, catalog = Path(tmp) / "cards.json", Path(tmp) / "cards.sexp"
+            source.write_text(json.dumps([card]))
+            for abilities, status in ((base, 0), (base[1:], 1), (base + [{"kind": "enters_tapped"}], 1)):
+                catalog.write_text(compiler.card_to_sexp(card, abilities))
+                self.assertEqual(audit_catalog.audit(catalog, source, fix=False, complete=True), status)
+
     def test_separate_card_faces(self):
         mana = {"kind": "mana_producer", "amount": 1, "produces": "U"}
         for text, expected in (("Return target spell to its owner's hand.", []), ("{T}: Add {U}.", [mana])):

@@ -142,7 +142,7 @@ let%expect_test "Rules protocol JSON round-trips and TypeScript wire format comp
   let client_msgs =
     [ Protocol.Client_msg.Set_rules_mode
         { seq = 1; mode = Protocol.Rules_mode.Rules_enforced }
-    ; Protocol.Client_msg.Load_preset_deck { seq = 2; preset_id = "sample_0_ghyrson" }
+    ; Protocol.Client_msg.Load_preset_deck { seq = 2; preset_id = "deck_aesi_simic_ramp" }
     ; Protocol.Client_msg.Fill_bots_and_start_rules
         { seq = 3; engine = Protocol.Bot_engine.Heuristic }
     ; Protocol.Client_msg.Start_rules_game { seq = 4; seed = Some 1337 }
@@ -388,20 +388,67 @@ let%expect_test "Rules_deck.of_card_refs validates commander legality and builds
     |}]
 ;;
 
+let%test_unit "Multiplayer presets come only from the playgroup pod and text deck files" =
+  (* Dune runs this test below the root containing both declared fixture sources. *)
+  let presets = Bot_decks.load_presets () in
+  let ids = List.map ~f:(fun (p : Bot_decks.Preset.t) -> p.id) in
+  [%test_eq: string list]
+    (ids presets)
+    (ids (Bot_decks.load_presets ~repo_root:"../.." ()));
+  let fictional_commanders =
+    List.map Quadrille_rules.Sample_decks.default_pod ~f:(fun (_, deck) ->
+      deck.commander.name)
+  in
+  List.iter presets ~f:(fun p ->
+    assert (not (String.is_prefix p.id ~prefix:"sample_"));
+    assert (not (String.equal p.source_label "Built-in Sample"));
+    assert (not (List.mem fictional_commanders p.commander ~equal:String.Caseless.equal)));
+  let pod, text =
+    List.partition_tf presets ~f:(fun p ->
+      match p.kind with
+      | `Pod_deck _ -> true
+      | `Text_deck _ -> false)
+  in
+  let playgroup =
+    Quadrille_rules.Deck.load_pod_json "../../data/playgroup_pod.json"
+    |> Result.ok_or_failwith
+  in
+  [%test_eq: string list]
+    (List.map pod ~f:(fun p -> p.commander))
+    (List.map playgroup ~f:(fun (_, deck) -> deck.commander.name));
+  let text_files =
+    Sys_unix.ls_dir "../../decks"
+    |> List.filter ~f:(String.is_suffix ~suffix:".txt")
+    |> List.sort ~compare:String.compare
+    |> List.map ~f:(Filename.concat "decks")
+  in
+  assert (not (List.is_empty text_files));
+  [%test_eq: string list] (List.map text ~f:(fun p -> p.source_label)) text_files
+;;
+
+let%test_unit "An explicit empty preset root never inherits decks from its ancestors" =
+  let empty_dir = Filename_unix.temp_dir ~in_dir:"." "empty_presets" "" in
+  Exn.protect
+    ~finally:(fun () -> Core_unix.rmdir empty_dir)
+    ~f:(fun () -> assert (List.is_empty (Bot_decks.load_presets ~repo_root:empty_dir ())))
+;;
+
+let pod_fixture (deck : Quadrille_rules.Deck.t) : Bot_decks.Preset.t =
+  { id = "test_pod"
+  ; name = deck.name
+  ; commander = deck.commander.name
+  ; source_label = "test"
+  ; primer = deck.primer
+  ; kind = `Pod_deck deck
+  }
+;;
+
 let%expect_test "Rules_deck.of_preset preserves Pod_deck exactly and attaches Scryfall art" =
   Async.Thread_safe.block_on_async_exn (fun () ->
     let open Async in
     let tmp_dir = Filename_unix.temp_dir "rules_deck_test" "" in
     let _seat, sample_deck = List.hd_exn Quadrille_rules.Sample_decks.default_pod in
-    let preset : Bot_decks.Preset.t =
-      { id = "sample_test"
-      ; name = sample_deck.name
-      ; commander = sample_deck.commander.name
-      ; source_label = "test"
-      ; primer = sample_deck.primer
-      ; kind = `Pod_deck sample_deck
-      }
-    in
+    let preset = pod_fixture sample_deck in
     let custom_resolver names =
       let map =
         List.fold names ~init:String.Map.empty ~f:(fun acc name ->
@@ -425,6 +472,7 @@ let%expect_test "Rules_deck.of_preset preserves Pod_deck exactly and attaches Sc
     let cmd_ref =
       Rules_deck.lookup_card_ref ~art_by_name:prepared.card_art prepared.deck.commander
     in
+    assert (Option.equal String.equal cmd_ref.scryfall_id (Some "scry-grand arbiter valen"));
     printf
       "pod_preset exact=%b has_art=%b cmd=%s\n"
       (Quadrille_rules.Deck.equal sample_deck prepared.deck)
@@ -482,6 +530,26 @@ let%expect_test "Rules_deck.of_preset preserves Pod_deck exactly and attaches Sc
     pod_preset exact=true has_art=true cmd=Grand Arbiter Valen
     text_preset name=Ghyrson Text cmd=Ghyrson Starn, Kelermorph mainboard=2
     |}]
+;;
+
+let%test_unit "Offline pod lookups preserve Oracle metadata and resolver warnings" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let cache_dir = Filename_unix.temp_dir "pod_offline" "" in
+    let deck = { Quadrille_rules.Sample_decks.azorius_control with mainboard = [] } in
+    let custom_resolver names =
+      [%test_eq: string list] names [ deck.commander.name ];
+      return (String.Map.empty, [ "offline" ])
+    in
+    let scryfall = Scryfall.create ~cache_dir ~custom_resolver () in
+    let%map commanders, _, warnings =
+      Bot_decks.resolve_preset ~scryfall (pod_fixture deck) >>| Or_error.ok_exn
+    in
+    [%test_eq: string list] warnings [ "offline" ];
+    assert (
+      Card_ref.equal
+        (List.hd_exn commanders)
+        (Bot_decks.oracle_card_to_card_ref deck.commander)))
 ;;
 
 let%expect_test "Rules_log.event_to_log_entry formats events cleanly and preserves hidden info" =
@@ -670,6 +738,13 @@ let%expect_test "Rules_log.event_to_log_entry formats events cleanly and preserv
     ; mk 20 (Mulligan_taken { seat = Seat_0; mulligans_taken = 2; free = false })
     ; mk 21 (Opening_hand_kept { seat = Seat_1; hand_size = 7; bottomed = 0 })
     ; mk 22 (Opening_hand_kept { seat = Seat_0; hand_size = 6; bottomed = 1 })
+    ; mk 23 (Game_ended { outcome = Draw_turn_limit { max_turns = 3; surviving_seats = [] } })
+    ; mk
+        24
+        (Game_ended
+           { outcome =
+               Draw_turn_limit { max_turns = 24; surviving_seats = [ Seat_1, 5; Seat_2, 4 ] }
+           })
     ]
   in
   List.iteri sample_events ~f:(fun i ev ->
@@ -704,5 +779,7 @@ let%expect_test "Rules_log.event_to_log_entry formats events cleanly and preserv
     [Action] bitznbrewz mulligans (mulligan #2).
     [Action] Ghyrson Starn keeps 7 cards.
     [Action] bitznbrewz keeps 6 cards (bottomed 1).
+    [System] Game over — draw (all remaining players were eliminated).
+    [System] Game over — draw (turn limit 24 reached).
     |}]
 ;;

@@ -597,7 +597,7 @@ let%expect_test "Audit checks amounts, recipients and implicit effects in both c
   check [ mana Any_color 2 ] [ "Nyxbloom Ancient"; "Virtue of Strength" ];
   check [ Enters_tapped; mana Colorless 2 ] [ "Untaidake, the Cloud Keeper" ];
   check
-    [ Enters_tapped; mana (Fixed Green) 1; mana (Fixed Blue) 1 ]
+    [ Enters_tapped; Return_land_on_entry; mana (Fixed Green) 1; mana (Fixed Blue) 1 ]
     [ "Simic Growth Chamber" ];
   List.iter [ "Cavern of Souls"; "Talisman of Curiosity" ] ~f:(fun name ->
     require_equal (module Int) 1 (Catalog.Entry.max_mana_produced (entry name)));

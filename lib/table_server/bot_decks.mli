@@ -1,6 +1,4 @@
-(** Preset deck catalog for tabletop bots: loads [data/playgroup_pod.json],
-    [decks/*.txt], and built-in [Quadrille_rules.Sample_decks], and supports
-    arbitrary pasted Moxfield/plain-text decklists. *)
+(** Multiplayer preset decks from [data/playgroup_pod.json] and [decks/*.txt]. *)
 
 open! Core
 open Async
@@ -24,13 +22,13 @@ end
     [Quadrille_table.Card_ref.t] (mana cost, type line, oracle text, power/toughness). *)
 val oracle_card_to_card_ref : Quadrille_protocol.Card.Oracle_card.t -> Card_ref.t
 
-(** Discover available preset decks from [data/playgroup_pod.json], [decks/*.txt],
-    and built-in sample decks. *)
+(** Load only the presets under [repo_root], returning [[]] if none are available.
+    If omitted, search the working directory and its ancestors, then the executable
+    directory and its ancestors, for the first root with either deck source. *)
 val load_presets : ?repo_root:string -> unit -> Preset.t list
 
-(** Resolve a preset deck into [(commanders, mainboard, warnings)], enriching cards
-    with Scryfall images when available while preserving full [Oracle_card] metadata
-    for offline/fallback play. *)
+(** Resolve a preset into [(commanders, mainboard, warnings)], enriching cards with
+    Scryfall images when available. Pod decks retain Oracle metadata offline. *)
 val resolve_preset
   :  scryfall:Scryfall.t
   -> Preset.t

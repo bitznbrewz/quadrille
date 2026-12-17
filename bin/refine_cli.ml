@@ -228,6 +228,9 @@ let run_command =
          "--goldfish-games"
          (optional int)
          ~doc:"INT Stage 1 goldfish games when running --stage all (default: 1000)"
+     and verify_replays =
+       flag "--verify-replays" no_arg
+         ~doc:" verify every Stage 2/3 replay with invariants before saving the report"
      and pod_games =
        flag
          "--pod-games"
@@ -390,6 +393,7 @@ let run_command =
              ~max_turns
              ~base_seed
              ~concurrency
+             ~verify_replays
              dl
          with
          | Error err -> fail_async (Error.to_string_hum err)
@@ -430,6 +434,7 @@ let run_command =
              ~decision_timeout
              ~base_seed
              ~concurrency
+             ~verify_replays
              dl
          with
          | Error err -> fail_async (Error.to_string_hum err)

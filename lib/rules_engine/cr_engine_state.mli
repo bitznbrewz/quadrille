@@ -36,41 +36,70 @@ type internal_action =
       ; target : Action.Target.t option
       }
 
-type pending_trigger =
+(* A subject is fixed by the triggering event (e.g. Ghyrson or ward). It
+   is not a chosen target, even when the effect uses the same operation. *)
+type trigger_subject =
+  | Event_permanent of Ids.Card_instance_id.t * Timestamp.t
+  | Event_player of Seat.t
+  | Event_stack_item of Ids.Stack_item_id.t
+
+(* CR 113.7a, 608.2h. An ability outlives its source. Record only
+   information needed by pending abilities at the moment the source leaves.
+   [became] identifies the immediate destination object for CR 400.7e. *)
+type source_snapshot =
+  { characteristics : Evaluated_characteristics.t option
+  ; counters : int Counter_kind.Map.t
+  ; tapped : bool
+  ; was_attached_to : (Ids.Card_instance_id.t * Timestamp.t) option
+  ; became : Timestamp.t
+  }
+
+type ability_source =
   { source_id : Ids.Card_instance_id.t
+  ; source_timestamp : Timestamp.t
+  ; mutable last_known : source_snapshot option
+  }
+
+type pending_trigger =
+  { source : ability_source
   ; controller : Seat.t
   ; label : string
-  ; target : Action.Target.t option
+  ; subject : trigger_subject option
   ; target_spec : Target_spec.t
+  ; intervening_if : Dsl.Trigger_condition.t
   ; eff : Dsl.Effect.t
   ; trigger_amount : int
   ; affected_seat : Seat.t option
   ; optional_payment : Dsl.Trigger_payment.t option
   }
 
+(* Only Additional_targets contributes to ward, retargeting and CR 608.2b.
+   An empty list after filtering retains the announced split of Forked Bolt. *)
+type stack_choice =
+  | No_choice
+  | Promised_gift of Seat.t
+  | Additional_targets of { rule : Target_spec.t; targets : Action.Target.t list }
+
 type stack_kind =
   | Spell of
       { obj_id : Ids.Card_instance_id.t
       ; use_overload : bool
       ; x_value : int
-      ; selected : Action.Target.t list
       ; prepared : Dsl.Effect.t option
       ; is_copy : bool
       }
-  | Triggered of
-      { source_id : Ids.Card_instance_id.t
-      ; label : string
-      ; eff : Dsl.Effect.t
-      ; trigger_amount : int
-      ; affected_seat : Seat.t option
-      ; optional_payment : Dsl.Trigger_payment.t option
-      }
+  | Triggered of pending_trigger
   | Activated of
-      { source_id : Ids.Card_instance_id.t
+      { source : ability_source
       ; label : string
       ; eff : Dsl.Effect.t
       ; x_value : int
       }
+
+type target_version =
+  { stamp : Timestamp.t
+  ; controller_at_choice : Seat.t
+  }
 
 type stack_item =
   { stack_id : Ids.Stack_item_id.t
@@ -81,6 +110,8 @@ type stack_item =
   ; source_card_id : Ids.Card_instance_id.t
   ; target : Action.Target.t option
   ; target_rule : Target_spec.t
+  ; choice : stack_choice
+  ; target_versions : (Ids.Card_instance_id.t * target_version) list
   ; kind : stack_kind
   }
 
@@ -94,15 +125,20 @@ type equipment_choice =
   | Attach_to_soldier of Ids.Card_instance_id.t
   | Put_equipment
 
-type player_choice =
-  | Kwain_draw
-  | Loot_discard of { treasure : bool }
-  | Pendant_land
+type resolution_context =
+  Ids.Stack_item_id.t * Seat.t * string * Event.Resolution_deed.t list ref
+
+type replacement_choice =
+  | Damage
+  | Entry of Ids.Card_instance_id.t
+
+type choice_origin =
+  | Standalone
+  | During_resolution of resolution_context
+  | Replacement of replacement_choice * resolution_context option
 
 type choice_continuation =
-  | Resume_choice of (int list -> unit)
-  | Choose_for_players of player_choice * Seat.t list * Ids.Card_instance_id.t list
-  | Choose_search_land of Ids.Card_instance_id.t list * bool
+  | Resume_choice of { origin : choice_origin; resume : int list -> unit }
   | Choose_library_end of Ids.Card_instance_id.t
   | Choose_waker_card of Ids.Card_instance_id.t list
   | Choose_library_order of Ids.Card_instance_id.t list list
@@ -113,27 +149,11 @@ type choice_continuation =
       ; target : Action.Target.t option
       ; candidates : payment_option list
       }
-
-  | Modal_spell_cast of
-      { stack_id : Ids.Stack_item_id.t
-      ; modes : (string * Target_spec.t * Dsl.Effect.t) list
-      }
   | Trigger_payment_prompt of
-      { stack_id : Ids.Stack_item_id.t
-      ; card_name : string
-      ; controller : Seat.t
+      { item : stack_item
       ; payer : Seat.t
-      ; source_id : Ids.Card_instance_id.t
-      ; label : string
       ; target : Action.Target.t option
-      ; eff : Dsl.Effect.t
-      ; trigger_amount : int
-      ; affected_seat : Seat.t option
       ; payment : Dsl.Trigger_payment.t
-      }
-  | Choose_toxic_deluge_x of
-      { stack_id : Ids.Stack_item_id.t
-      ; x_options : int list
       }
   | Choose_x_spell_cast of
       { obj_id : Ids.Card_instance_id.t
@@ -160,25 +180,30 @@ type choice_continuation =
       { obj_id : Ids.Card_instance_id.t
       ; splits : (int * int) list
       }
-  | Opening_keep_or_mull of { seat : Seat.t }
-  | Opening_bottom of
-      { seat : Seat.t
-      ; hand : Ids.Card_instance_id.t list
-      ; count : int
-      }
 
 module Opening : sig
+  type seat_stage =
+    | Decide
+    | Bottom of
+        { hand : Ids.Card_instance_id.t list
+        ; count : int
+        }
+    | Kept
+
   type t =
-    { mutable queue : Seat.t list
-    ; mutable to_mull : Seat.t list
+    { stage : seat_stage Array.t
     ; mulls : int Array.t
-    ; kept : bool Array.t
     ; free_first : bool
     }
 
+  val is_kept : t -> Seat.t -> bool
   val bottom_count : free_first:bool -> int -> int
   val can_mulligan : free_first:bool -> hand_len:int -> int -> bool
 end
+
+(* CR 702.26g-i. Only a direct return is scheduled. Its indirect
+   attachments follow it if that same object actually phases in. *)
+type phase_return = Phase_in of Ids.Card_instance_id.t * Timestamp.t * phase_return list
 
 type player_state =
   { deck_name : string
@@ -198,22 +223,26 @@ type player_state =
   ; mutable hold_priority : bool
   ; mutable drew_from_empty_library : bool
   ; mutable cards_drawn_this_turn : int
+  ; mutable extra_land_drops_this_turn : int
   ; mutable spells_cast_this_turn : int
   ; mutable instants_sorceries_cast : int
   ; mutable great_work_access : bool
   ; mutable bauble_draws : Ids.Card_instance_id.t list
   ; mutable life_gained_this_turn : int
+  ; mutable cant_gain_life_this_turn : bool
   ; mutable life_lost_this_turn : int
+  ; mutable dealt_damage_this_turn : bool
   ; mutable noncombat_damage_dealt_to_opps_this_turn : int
   ; mutable approaches_cast_this_game : int
   ; mutable teferis_protection_active : bool
   ; mutable no_max_hand_size_forever : bool
-  ; mutable emry_castable_artifact : Ids.Card_instance_id.t option
+  ; mutable emry_castable_artifacts : Ids.Card_instance_id.Set.t
   ; mutable denial_draws : (Ids.Card_instance_id.t * bool) list
   ; mutable locust_returns : (Ids.Card_instance_id.t * int) list
   ; mutable hexproof_this_turn : bool
   ; mutable rad_counters : int
-  ; mutable phased_attachments : Ids.Card_instance_id.t list
+  ; mutable experience_counters : int
+  ; mutable phase_in_at_untap : phase_return list
   }
 
 type combat_damage_stage =
@@ -223,9 +252,13 @@ type combat_damage_stage =
   | In_regular_priority
 [@@deriving equal]
 
+type walker_target =
+  | Attacked of Ids.Card_instance_id.t
+  | Removed_from_combat
+
 type combat_state =
   { mutable attackers_declared : bool
-  ; mutable walker_targets : Ids.Card_instance_id.t Ids.Card_instance_id.Map.t
+  ; mutable walker_targets : walker_target Ids.Card_instance_id.Map.t
   ; mutable walker_choices_done : bool
   ; mutable attacks : Action.Attack_assignment.t list
   ; mutable defenders_to_block : Seat.t list
@@ -278,9 +311,11 @@ type t =
   ; mutable stack : stack_item list
   ; mutable pending_triggers : pending_trigger list
   ; mutable active_effects : Cr_layers.Continuous_effect.t list
+  ; mutable phased_static_grants : Int.Set.t Ids.Card_instance_id.Map.t
   ; mutable effect_provenance : (Seat.t * string * Ids.Stack_item_id.t option) Int.Map.t
   ; mutable commanders_pending_cz_sba : Ids.Card_instance_id.t list
   ; mutable extra_turns : Seat.t list
+  ; mutable extra_combats : int
   ; mutable resume_turn : Seat.t option
   ; mutable turn : int
   ; mutable active_seat : Seat.t
@@ -289,6 +324,7 @@ type t =
   ; mutable consecutive_passes : int
   ; mutable lands_played_this_turn : int
   ; mutable draw_step_done : bool
+  ; mutable cleanup_priority : bool
   ; mutable total_spells_cast_this_turn : int
   ; mutable turn_talk_done : bool
   ; mutable combat_talk_done : bool
@@ -297,6 +333,7 @@ type t =
   ; mutable pending_internal_choices : internal_action list
   ; mutable pending_continuation : choice_continuation option
   ; mutable opening : Opening.t option
+  ; mutable pending_first_turn : bool
   ; mutable pending_target_choices :
       (Ids.Stack_item_id.t * Seat.t * string * Action.Target.t list) list
   ; mutable attack_rejects_on_prompt : int
@@ -323,12 +360,14 @@ type t =
   ; mutable utterances_spoken : int
   ; mutable illegal_actions_rejected : int
   ; mutable check_invariants : bool
-  ; mutable resolving_stack_context :
-      (Ids.Stack_item_id.t * Seat.t * string * Event.Resolution_deed.t list ref) option
+  ; mutable resolving_stack_context : resolution_context option
   }
 
 val split_n : 'a list -> int -> 'a list * 'a list
 val shuffle_ids : Splittable_random.t -> 'a list -> 'a list
+val draw_opening_hand : t -> Seat.t -> unit
+val first_opening_prompt : t -> Opening.t -> (Seat.t * Action.Prompt_kind.t) option
+val refresh_opening_prompt : t -> Opening.t -> unit
 val empty_combat : unit -> combat_state
 val player : t -> Seat.t -> player_state
 val game_id : t -> Ids.Game_id.t
@@ -337,20 +376,32 @@ val deck_primer : t -> Seat.t -> string
 val next_ts : t -> int
 val next_eff_id : t -> int
 val obj_exn : t -> Ids.Card_instance_id.t -> Cr_object.t
+val track_source : Cr_object.t -> ability_source
+val ability_source : stack_item -> ability_source option
+val same_source_object : t -> ability_source -> bool
+val additional_targets : stack_choice -> Action.Target.t list
+val target_versions
+  : t -> Action.Target.t option -> stack_choice -> (Ids.Card_instance_id.t * target_version) list
+val same_target_object : t -> stack_item -> Action.Target.t -> bool
+val retarget : t -> stack_item -> Action.Target.t option -> stack_item
 val find_obj : t -> Ids.Card_instance_id.t -> Cr_object.t option
 val lookup_def : t -> Card.Oracle_card.t -> Dsl.Card_def.t
 val prune_effect_provenance : t -> unit
 val emit : t -> Event.Payload.t -> Ids.Event_seq.t
 val all_seats : t -> Seat.t list
+val still_playing : t -> Seat.t -> bool
 val apnap_order_in_game : t -> active:Seat.t -> Seat.t list
 val opponents_in_game : t -> Seat.t -> Seat.t list
 val alive_seats : t -> Seat.t list
 val next_alive_seat : t -> Seat.t -> Seat.t option
+val first_priority_seat : t -> Seat.t
 val prev_alive_seat : t -> Seat.t -> Seat.t option
 val reject : t -> Seat.t -> string -> ('a, string) Result.t
 val is_high_leverage_card : Card.Oracle_card.t -> from_command_zone:bool -> bool
 
-val choose : t -> Seat.t -> string -> min:int -> max:int -> string list -> (int list -> unit) -> unit
-val choose_one : t -> Seat.t -> string -> string list -> (int -> unit) -> unit
-val choose_cards : t -> Seat.t -> string -> min:int -> max:int -> Ids.Card_instance_id.t list -> (Ids.Card_instance_id.t list -> unit) -> unit
+val pending_choice_origin : t -> choice_origin
+val resume_choice : t -> choice_origin -> (int list -> unit) -> int list -> unit
+val choose : ?replacement:replacement_choice -> t -> Seat.t -> string -> min:int -> max:int -> string list -> (int list -> unit) -> unit
+val choose_one : ?replacement:replacement_choice -> t -> Seat.t -> string -> string list -> (int -> unit) -> unit
+val choose_cards : ?replacement:replacement_choice -> t -> Seat.t -> string -> min:int -> max:int -> Ids.Card_instance_id.t list -> (Ids.Card_instance_id.t list -> unit) -> unit
 val after_choice : t -> (unit -> unit) -> unit

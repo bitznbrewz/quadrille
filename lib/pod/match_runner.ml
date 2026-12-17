@@ -16,6 +16,43 @@ module Match_result = struct
     ; replay_journal : Replay_journal.t
     }
   [@@deriving sexp, yojson]
+
+  (* The journal predates simultaneous elimination. An empty survivor
+     list distinguishes it from actually reaching the turn limit. *)
+  type draw_reason = Turn_limit | No_survivors | Loop [@@deriving equal, sexp_of]
+
+  let draw_reason game =
+    match game.outcome with
+    | Winner _ -> None
+    | Draw_turn_limit { surviving_seats = []; _ } -> Some No_survivors
+    | Draw_turn_limit _ -> Some Turn_limit
+    | Draw_loop_detected _ -> Some Loop
+  ;;
+
+  let count_draws matches reason =
+    List.count matches ~f:(fun game ->
+      Option.exists (draw_reason game) ~f:(equal_draw_reason reason))
+  ;;
+
+  let describe_games matches ~label reason =
+    let ids =
+      List.filter_map matches ~f:(fun game ->
+        if Option.exists (draw_reason game) ~f:(equal_draw_reason reason)
+        then Some (sprintf "game %d (seed %d)" (Ids.Game_id.to_int game.game_id) game.seed)
+        else None)
+    in
+    match ids with
+    | [] -> None
+    | _ -> Some (label ^ " " ^ String.concat ~sep:", " ids)
+  ;;
+
+  let loop_diagnostic matches =
+    describe_games matches ~label:"Loop detector stopped" Loop
+  ;;
+
+  let no_survivors_diagnostic matches =
+    describe_games matches ~label:"No players survived in" No_survivors
+  ;;
 end
 
 module Batch_summary = struct
@@ -69,7 +106,7 @@ module Batch_summary = struct
         else 100.0 *. Float.of_int wins /. Float.of_int t.games_played
       in
       add "  %-8s %3d (%.1f%%)\n" (Seat.to_string seat) wins pct);
-    add "Draws (turn limit / loop): %d\n" t.draws;
+    add "Draws (turn limit / no survivors / loop): %d\n" t.draws;
     add
       "Averages: %.2f turns/game | %.1f%% Tier-0 priority auto-pass compression | %.1f \
        agent decisions/game (%.1f batched from turn plans) | %.1f talk utterances/game\n"
@@ -95,15 +132,6 @@ type active_turn_plan =
   ; mutable awaiting_own_spell : Ids.Card_instance_id.t option
   ; mutable last_event_count : int
   }
-
-let safe_fallback_action (prompt : Action.Prompt_kind.t) : Action.t =
-  match prompt with
-  | Priority _ -> Pass { standing_yield = None }
-  | Declare_attackers _ -> Declare_attackers []
-  | Declare_blockers _ -> Declare_blockers []
-  | Choose_options { min_choices; options; _ } ->
-    Choose_option_indices (List.init (Int.min min_choices (List.length options)) ~f:Fn.id)
-;;
 
 let prompt_choice_count (prompt : Action.Prompt_kind.t) =
   match prompt with
@@ -211,15 +239,16 @@ module Make (E : Engine_intf.S) = struct
         ~agents
         ()
     =
+    let fail reason = return (Error (sprintf "Game seed %d failed: %s" seed reason)) in
     match Seat.Map.of_alist agents with
     | `Duplicate_key s ->
-      return (Error (sprintf "Duplicate agent for %s" (Seat.to_string s)))
+      fail (sprintf "Duplicate agent for %s" (Seat.to_string s))
     | `Ok agent_map ->
       if List.exists Seat.all ~f:(fun s -> not (Map.mem agent_map s))
-      then return (Error "Exactly 4 seat agents (Seat_0..Seat_3) must be provided")
+      then fail "Exactly 4 seat agents (Seat_0..Seat_3) must be provided"
       else (
         match E.create ~game_id ~seed ~max_turns ~enable_talk ~extra_defs ~decks () with
-        | Error e -> return (Error e)
+        | Error e -> fail e
         | Ok engine ->
           let start_time = Time_ns.now () in
           let recorder =
@@ -623,7 +652,7 @@ module Make (E : Engine_intf.S) = struct
             | Finished outcome ->
               reconcile_table_deals ();
               flush_live_log ();
-              return outcome
+              return (Ok outcome)
             | Needs_talk { trigger; seats_to_ask } ->
               Replay_journal.Recorder.record_advance_talk recorder ~trigger;
               (* Sequential Offer -> Reply bargaining (bounded to <= 1 counteroffer round) *)
@@ -850,7 +879,7 @@ module Make (E : Engine_intf.S) = struct
                      | `Result res -> res
                      | `Timeout ->
                        let dt = Time_ns.diff (Time_ns.now ()) t0 |> Time_ns.Span.to_ms in
-                       safe_fallback_action prompt, Seat_agent.Decision_meta.timeout ~latency_ms:dt
+                       E.fallback_action engine prompt, Seat_agent.Decision_meta.timeout ~latency_ms:dt
                    in
                    record_decision_audit ~seat ~decision_id ~tier_label ~prompt ~action ~meta;
                    let action_res = E.apply_action engine seat action in
@@ -884,55 +913,60 @@ module Make (E : Engine_intf.S) = struct
                             ; awaiting_own_spell = cast_card_id_of_action ~prompt action
                             ; last_event_count = List.length (E.events engine)
                             };
-                     return ()
+                     return (Ok ())
                    | Error err ->
                      if retries_left > 0
                      then attempt (retries_left - 1) (Some err)
                      else (
-                       let fallback = safe_fallback_action prompt in
+                       let fallback = E.fallback_action engine prompt in
                        let fb_res = E.apply_action engine seat fallback in
                        Replay_journal.Recorder.record_action
                          recorder
                          ~seat
                          ~action:fallback
                          ~expected_ok:(Result.is_ok fb_res);
-                       return ())
+                       return fb_res)
                  in
-                 let%bind () = attempt max_retries None in
-                 loop ())
+                 match%bind attempt max_retries None with
+                 | Ok () -> loop ()
+                 | Error err ->
+                   fail (sprintf "fallback for %s rejected: %s" (Seat.to_string seat) err))
           in
-          let%bind outcome = loop () in
-          let%bind () =
-            Deferred.List.iter ~how:`Parallel Seat.all ~f:(fun seat ->
-              let (agent : Seat_agent.t) = Map.find_exn agent_map seat in
-              agent.on_game_over ~game_id ~outcome)
-          in
-          let elapsed_ms =
-            Time_ns.diff (Time_ns.now ()) start_time |> Time_ns.Span.to_ms
-          in
-          let deck_names =
-            List.map Seat.all ~f:(fun s -> s, E.deck_name engine s)
-          in
-          let events = E.events engine in
-          let replay_journal =
-            Replay_journal.Recorder.finalize ~expected_outcome:outcome ~events recorder
-          in
-          return
-            (Ok
-               ({ game_id
-                ; seed
-                ; decks = deck_names
-                ; outcome
-                ; stats = E.stats engine
-                ; events
-                ; wall_clock_ms = elapsed_ms
-                ; replay_journal
-                }
-                : Match_result.t)))
+          match%bind loop () with
+          | Error _ as err -> return err
+          | Ok outcome ->
+            let%bind () =
+              Deferred.List.iter ~how:`Parallel Seat.all ~f:(fun seat ->
+                let (agent : Seat_agent.t) = Map.find_exn agent_map seat in
+                agent.on_game_over ~game_id ~outcome)
+            in
+            let elapsed_ms =
+              Time_ns.diff (Time_ns.now ()) start_time |> Time_ns.Span.to_ms
+            in
+            let deck_names =
+              List.map Seat.all ~f:(fun s -> s, E.deck_name engine s)
+            in
+            let events = E.events engine in
+            let replay_journal =
+              Replay_journal.Recorder.finalize ~expected_outcome:outcome ~events recorder
+            in
+            return
+              (Ok
+                 ({ game_id
+                  ; seed
+                  ; decks = deck_names
+                  ; outcome
+                  ; stats = E.stats engine
+                  ; events
+                  ; wall_clock_ms = elapsed_ms
+                  ; replay_journal
+                  }
+                  : Match_result.t)))
   ;;
 
   let run_batch
         ~num_games
+        ?(verify_replays = false)
         ?(base_seed = 1000)
         ?(max_concurrency = 8)
         ?(max_turns = 25)
@@ -958,20 +992,31 @@ module Make (E : Engine_intf.S) = struct
           let offset = if rotate_seats then i mod 4 else 0 in
           let game_decks = rotate_alist ~offset decks in
           let game_agents = rotate_alist ~offset (make_agents ()) in
-          run_game
-            ~game_id:(Ids.Game_id.of_int (i + 1))
-            ~seed:(base_seed + i)
-            ~max_turns
-            ~enable_talk
-            ~extra_defs
-            ~decision_timeout
-            ~live_log:(live_log && i = 0)
-            ~decks:game_decks
-            ~agents:game_agents
-            ())
+          let seed = base_seed + i in
+          let%map result =
+            run_game
+              ~game_id:(Ids.Game_id.of_int (i + 1))
+              ~seed
+              ~max_turns
+              ~enable_talk
+              ~extra_defs
+              ~decision_timeout
+              ~live_log:(live_log && i = 0)
+              ~decks:game_decks
+              ~agents:game_agents
+              ()
+          in
+          if not verify_replays then result
+          else (
+            match result with
+            | Error _ as error -> error
+            | Ok game ->
+              match Replay_journal.verify ~check_invariants:true game.replay_journal with
+              | Ok _ -> Ok game
+              | Error err -> Error (sprintf "Replay verification failed at seed %d: %s" seed err)))
     in
     let matches, errors = List.partition_result results in
-    if List.is_empty matches && not (List.is_empty errors)
+    if (verify_replays || List.is_empty matches) && not (List.is_empty errors)
     then Error (String.concat ~sep:"; " errors)
     else (
       let total_wall_clock_ms =
@@ -1081,6 +1126,7 @@ let run_game_with_engine
 let run_batch_with_engine
       ~engine
       ~num_games
+      ?verify_replays
       ?base_seed
       ?max_concurrency
       ?max_turns
@@ -1097,6 +1143,7 @@ let run_batch_with_engine
   | Engine_kind.Cr_engine ->
     Cr.run_batch
       ~num_games
+      ?verify_replays
       ?base_seed
       ?max_concurrency
       ?max_turns

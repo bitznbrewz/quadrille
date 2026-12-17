@@ -11,10 +11,10 @@ let basic_land name subtype color =
     ~abilities:[ Mana_producer { produces = Fixed color; amount = 1 } ]
     ()
 
-let dual_land ?(tapped = false) name subtypes c1 c2 =
+let dual_land ?(tapped = false) ?(entry = []) name subtypes c1 c2 =
   let abilities =
     Card.Ability.Mana_producer { produces = Choice [ c1; c2 ]; amount = 1 }
-    :: (if tapped then [ Enters_tapped ] else [])
+    :: (if tapped then Enters_tapped :: entry else entry)
   in
   Card.make ~name ~card_types:[ Land ] ~subtypes ~abilities ()
 
@@ -55,6 +55,37 @@ let dork name mana subtypes produces ?(amount = 1) ?(power = 1) ?(toughness = 1)
     ~abilities:[ Mana_producer { produces; amount } ]
     ~power ~toughness ()
 
+(* One row per color pair. Keep the built-in cards and the offline catalog
+   in agreement even when a deck is evaluated without an overlay. *)
+let dual_land_cycles =
+  let open Mana.Color in
+  let basic = function
+    | White -> "Plains"
+    | Blue -> "Island"
+    | Black -> "Swamp"
+    | Red -> "Mountain"
+    | Green -> "Forest"
+  in
+  [ White, Blue, "Seachrome Coast", "Port Town", "Azorius Chancery"
+  ; Blue, Black, "Darkslick Shores", "Choked Estuary", "Dimir Aqueduct"
+  ; Black, Red, "Blackcleave Cliffs", "Foreboding Ruins", "Rakdos Carnarium"
+  ; Red, Green, "Copperline Gorge", "Game Trail", "Gruul Turf"
+  ; Green, White, "Razorverge Thicket", "Fortified Village", "Selesnya Sanctuary"
+  ; White, Black, "Concealed Courtyard", "Shineshadow Snarl", "Orzhov Basilica"
+  ; Blue, Red, "Spirebluff Canal", "Frostboil Snarl", "Izzet Boilerworks"
+  ; Black, Green, "Blooming Marsh", "Necroblossom Snarl", "Golgari Rot Farm"
+  ; Red, White, "Inspiring Vantage", "Furycalm Snarl", "Boros Garrison"
+  ; Green, Blue, "Botanical Sanctum", "Vineglimmer Snarl", "Simic Growth Chamber"
+  ]
+  |> List.concat_map ~f:(fun (a, b, fast, reveal, bounce) ->
+    let fixed c = Card.Ability.Mana_producer { produces = Fixed c; amount = 1 } in
+    [ dual_land ~entry:[ Enters_tapped_after 2 ] fast [] a b
+    ; dual_land ~entry:[ Enters_tapped_unless_reveal [ basic a; basic b ] ] reveal [] a b
+    ; Card.make ~name:bounce ~card_types:[ Land ]
+        ~abilities:[ Enters_tapped; Return_land_on_entry; fixed a; fixed b ] ()
+    ])
+;;
+
 let builtin_cards : Card.t list =
   let open Mana.Color in
   let open Mana.Production in
@@ -63,6 +94,7 @@ let builtin_cards : Card.t list =
   let open Card.Ability in
   let open Card.Tutor_target in
   let open Card.Interaction_kind in
+  dual_land_cycles @
   [
     (* === Basic Lands === *)
     basic_land "Plains" "Plains" White;
@@ -109,23 +141,19 @@ let builtin_cards : Card.t list =
     dual_land "Hinterland Harbor" [] Green Blue;
     dual_land "Yavimaya Coast" [] Green Blue;
     dual_land "Dreamroot Cascade" [] Green Blue;
-    dual_land "Vineglimmer Snarl" [] Green Blue;
     dual_land "Barkchannel Pathway" [] Green Blue;
-    dual_land ~tapped:true "Simic Growth Chamber" [] Green Blue;
     dual_land ~tapped:true "Temple of Mystery" [] Green Blue;
     dual_land "Luxury Suite" [] Black Red;
     dual_land "Dragonskull Summit" [] Black Red;
     dual_land "Sulfurous Springs" [] Black Red;
     dual_land "Haunted Ridge" [] Black Red;
     dual_land "Blightstep Pathway" [] Black Red;
-    dual_land ~tapped:true "Rakdos Carnarium" [] Black Red;
     dual_land ~tapped:true "Temple of Malice" [] Black Red;
     dual_land "Sea of Clouds" [] White Blue;
     dual_land "Glacial Fortress" [] White Blue;
     dual_land "Adarkar Wastes" [] White Blue;
     dual_land "Deserted Beach" [] White Blue;
     dual_land "Hengegate Pathway" [] White Blue;
-    dual_land ~tapped:true "Azorius Chancery" [] White Blue;
     dual_land "Spire Garden" [] Red Green;
     dual_land "Rootbound Crag" [] Red Green;
     dual_land "Karplusan Forest" [] Red Green;

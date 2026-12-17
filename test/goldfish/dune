@@ -2,6 +2,7 @@
  (name quadrille_goldfish_test)
  (inline_tests
   (deps
+   land_catalog.sexp
    ../../catalogs/edh_staples.sexp
    ../../data/playgroup_pod.json
    (glob_files ../../decks/*.txt)))
@@ -12,3 +13,10 @@
   quadrille_goldfish)
  (preprocess
   (pps ppx_jane)))
+
+(rule
+ (target land_catalog.sexp)
+ (action
+  (with-stdout-to
+   %{target}
+   (run python3 -B %{dep:compile_land_catalog.py} %{dep:../../tools/compile_catalog.py}))))

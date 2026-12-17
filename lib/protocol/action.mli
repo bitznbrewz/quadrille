@@ -79,6 +79,10 @@ module Prompt_kind : sig
         ; options : string list
         }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+
+  (** Shared by the engine and pilots to distinguish an optional multi-card
+      library search from other decisions that permit zero selections. *)
+  val multi_card_search_header : string
 end
 
 (** Strictly rules-side actions submitted by an agent. Cannot carry speech. *)

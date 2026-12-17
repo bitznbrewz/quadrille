@@ -27,14 +27,20 @@ let fire_spell_cast_triggers t ~caster (obj : Cr_object.t) =
   let is_enchantment =
     List.mem face.types Enchantment ~equal:Card.Card_type.equal
   in
-  let is_black =
-    List.mem obj.oracle.mana_cost.colored Card.Color.B ~equal:Card.Color.equal
+  (* Spell colors follow the face on the stack, independently of what
+     colors were actually spent to cast the spell. *)
+  let has_color color =
+    match (lookup_def t face).mana_cost_override with
+    | None -> List.mem face.mana_cost.colored color ~equal:Card.Color.equal
+    | Some cost -> Cr_mana_cost.has_color cost color
   in
   fire_triggers_for_event
     t
     ~event:On_you_cast_any_spell ~trigger_amount:obj.mana_spent_total
     ~controller_filter:(fun c -> Seat.equal c caster)
     ();
+  if obj.mana_spent_total = 0
+  then fire_triggers_for_event t ~event:On_cast_without_spending_mana ~affected_seat:(Some caster) ();
   fire_triggers_for_event
     t
     ~event:On_any_player_casts_spell
@@ -66,6 +72,7 @@ let fire_spell_cast_triggers t ~caster (obj : Cr_object.t) =
     | _ -> ());
   if not is_creature
   then (
+    fire_triggers_for_event t ~event:On_any_player_casts_noncreature ~affected_seat:(Some caster) ();
     fire_triggers_for_event
       t
       ~event:On_you_cast_noncreature
@@ -89,7 +96,7 @@ let fire_spell_cast_triggers t ~caster (obj : Cr_object.t) =
           ~source_name:ev.name
           ~controller:caster
           ~label:(ev.name ^ " Prowess")
-          ~target:(Some (Permanent id))
+          ~subject:(Some (Permanent id))
           (Pump_target_eot (1, 1))
       | _ -> ()));
   if is_creature
@@ -122,7 +129,9 @@ let fire_spell_cast_triggers t ~caster (obj : Cr_object.t) =
       ~event:On_you_cast_artifact
       ~controller_filter:(fun c -> Seat.equal c caster)
       ();
-  if is_black
+  if has_color R
+  then fire_triggers_for_event t ~event:On_you_cast_red_spell ~controller_filter:(Seat.equal caster) ();
+  if has_color B
   then
     fire_triggers_for_event
       t
@@ -137,6 +146,66 @@ let fire_spell_cast_triggers t ~caster (obj : Cr_object.t) =
       ~event:On_opp_casts_second_spell
       ~controller_filter:(fun c -> not (Seat.equal c caster))
       ())
+;;
+
+let announce t stack_id ?prepared ~target ~target_rule choice =
+  let target_versions = target_versions t target choice in
+  t.stack <- List.map t.stack ~f:(fun item ->
+    match item.kind with
+    | Spell sp when Ids.Stack_item_id.equal item.stack_id stack_id ->
+      { item with target; target_rule; choice; target_versions
+      ; kind = Spell { sp with prepared } }
+    | _ -> item)
+;;
+
+let announce_targets t stack_id ?prepared rule targets =
+  let primary = List.hd targets in
+  let choice =
+    match List.drop targets 1 with
+    | [] -> No_choice
+    | targets -> Additional_targets { rule; targets }
+  in
+  announce t stack_id ?prepared ~target:primary ~target_rule:rule choice
+;;
+
+(* CR 601.2b–c. A modal spell cannot target itself. Keep the mode and its
+   targets together while the caster answers the prompts, before mana is spent. *)
+let choose_modes t ~seat ~stack_id ~is_instant ~header ~min ~max modes =
+  let labels = List.map modes ~f:(fun (label, _, _) -> label) in
+  choose t seat header ~min ~max labels (fun indices ->
+    let chosen = List.map (List.sort indices ~compare:Int.compare) ~f:(List.nth_exn modes) in
+    let prepared = Dsl.Effect.Sequence (List.map chosen ~f:(fun (_, _, e) -> e)) in
+    let candidates =
+      List.concat_map chosen ~f:(fun (_, spec, _) ->
+        enumerate_targets_for_spec t ~caster:seat ~is_instant spec
+        |> List.filter_opt
+        |> List.filter ~f:(function
+          | Stack_item id -> not (Ids.Stack_item_id.equal id stack_id)
+          | _ -> true))
+    in
+    let target_rule =
+      List.find_map chosen ~f:(fun (_, spec, _) ->
+        Option.some_if (not (Target_spec.equal spec No_target)) spec)
+      |> Option.value ~default:Target_spec.No_target
+    in
+    let set_targets = announce_targets t stack_id ~prepared target_rule in
+    match chosen with
+    | [ _, _, Target_cant_block_eot ] ->
+      let ids = List.filter_map candidates ~f:(function Permanent id -> Some id | _ -> None) in
+      choose_cards t seat "Choose one or two creatures" ~min:1 ~max:2 ids (fun picks ->
+        set_targets (List.map picks ~f:(fun id -> Action.Target.Permanent id)))
+    | _ ->
+      if List.length candidates > 1 then (
+        let describe = function
+          | Action.Target.Permanent id ->
+            sprintf "%s (#%d)" (Cr_object.current_face (obj_exn t id)).name (Ids.Card_instance_id.to_int id)
+          | Player s -> Seat.to_string s
+          | Stack_item sid ->
+            (List.find_exn t.stack ~f:(fun i -> Ids.Stack_item_id.equal sid i.stack_id)).card_name
+        in
+        choose_one t seat "Choose a target for the selected mode"
+          (List.map candidates ~f:describe) (fun i -> set_targets [ List.nth_exn candidates i ]))
+      else set_targets candidates)
 ;;
 
 let finish_cast_spell
@@ -156,7 +225,7 @@ let finish_cast_spell
   let p = player t seat in
   let from_cz = Zone.equal from_zone Command in
   let def = lookup_def t obj.oracle in
-  let cost, cmd_life =
+  let { mana; life; reduction } =
     effective_spell_cost
       t
       seat
@@ -165,74 +234,34 @@ let finish_cast_spell
       ~use_overload
       ~use_flashback
       ~free_commander
+      ~pay_with_citadel_life
   in
+  let cost = Cr_mana_cost.payable mana ~x:chosen_x ~reduction in
   let discardable = List.filter p.hand ~f:(fun id ->
     not (Ids.Card_instance_id.equal id obj.id)
     && (not use_retrace || Card.Oracle_card.is_land (obj_exn t id).oracle)) in
-  let extra_life = cmd_life + (if List.is_empty discardable
+  let extra_life = life + (if List.is_empty discardable
     then Option.value def.additional_life_or_discard ~default:0 else 0) in
   let payment_res =
-    if pay_with_citadel_life
-    then (
-      let mv = Cr_mana_cost.mana_value (base_mana_cost t obj) in
-      if p.life >= mv + extra_life
-      then Ok (`Citadel (mv + extra_life))
-      else Error "Not enough life for Bolas's Citadel")
-    else (
-      match solve_spell_payment t seat obj ~cost ~extra_life ~x:chosen_x ~leave_open with
-      | Some plan -> Ok (`Mana (plan, extra_life))
-      | None -> Error "Cannot pay mana cost while satisfying leave_open constraint")
+    match solve_spell_payment t seat obj ~cost ~extra_life ~leave_open with
+    | Some plan -> Ok plan
+    | None -> Error "Cannot pay mana cost while satisfying leave_open constraint"
   in
-  match payment_res with
-  | Error err -> reject t seat err
-  | Ok payment ->
+  let is_instant = List.mem obj.oracle.types Instant ~equal:Card.Card_type.equal in
+  let modal =
+    match def.spell_effect with
+    | Modal { header; min_choices; max_choices; modes } when not use_overload ->
+      Some (header, min_choices, max_choices, legal_modes t ~caster:seat ~is_instant modes)
+    | _ -> None
+  in
+  match payment_res, modal with
+  | Error err, _ -> reject t seat err
+  | _, Some (_, min, _, modes) when List.length modes < min ->
+    reject t seat "Not enough legal modes to cast this spell"
+  | Ok payment, _ ->
     p.standing_yield <- None;
     t.pending_prompt <- None;
     t.pending_internal_choices <- [];
-    (match payment with
-     | `Citadel life_cost ->
-       lose_life t seat life_cost ~reason:"Bolas's Citadel cast" ~is_payment:true ();
-       obj.mana_spent_colors <- [];
-       obj.mana_spent_total <- 0
-     | `Mana (plan, add_life) ->
-       if List.mem def.extra_keywords Delve ~equal:Cr_keyword.equal && not (List.is_empty p.graveyard)
-       then (
-         let candidates = List.filter p.graveyard ~f:(fun id ->
-           not (Ids.Card_instance_id.equal id obj.id)) in
-         let max = Int.min cost.generic (List.length candidates) in
-         let solve ids =
-           let balance = Cr_mana_cost.reduce_generic cost (List.length ids) in
-           solve_spell_payment ~delve_options:[] t seat obj ~cost:balance ~extra_life ~x:chosen_x ~leave_open
-         in
-         let min = List.find_exn (List.range 0 (max + 1)) ~f:(fun count ->
-           Option.is_some (solve (List.take candidates count))) in
-         choose_cards t seat "Delve — exile cards for generic mana" ~min ~max candidates (fun ids ->
-           let selected = Option.value_exn (solve ids) in
-           execute_payment_plan t seat { selected with delve_exile = ids };
-           obj.mana_spent_colors <- selected.colors_spent;
-           obj.mana_spent_total <- selected.total_mana_spent))
-       else execute_payment_plan t seat plan;
-       if add_life > 0
-       then
-         lose_life
-           t
-           seat
-           add_life
-           ~reason:(obj.oracle.name ^ " additional cost")
-           ~is_payment:true
-           ();
-       obj.mana_spent_colors <- plan.colors_spent;
-       obj.mana_spent_total <- plan.total_mana_spent);
-    if use_retrace || (Option.is_some def.additional_life_or_discard && not (List.is_empty discardable))
-    then (
-      let life = Option.value def.additional_life_or_discard ~default:0 in
-      let options = List.map discardable ~f:(fun id -> "Discard " ^ (obj_exn t id).oracle.name) in
-      let options = if use_retrace || p.life < life || p.teferis_protection_active then options
-                    else options @ [ sprintf "Pay %d life" life ] in
-      choose_one t seat "Additional casting cost" options (fun i ->
-        match List.nth discardable i with
-        | Some id -> ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Graveyard ~is_cost:true () : Zone.t)
-        | None -> lose_life t seat life ~reason:obj.oracle.name ~is_payment:true ()));
     if use_flashback || (Zone.equal from_zone Graveyard && p.great_work_access)
     then obj.exile_instead_of_gy <- true;
     if from_cz then p.commander_casts <- p.commander_casts + 1;
@@ -264,105 +293,49 @@ let finish_cast_spell
                        else Option.value def.aura_target ~default:def.spell_target)
       ; source_card_id = obj.id
       ; target
+      ; choice = No_choice
+      ; target_versions = target_versions t target No_choice
       ; kind =
           Spell
             { obj_id = obj.id
             ; use_overload
             ; x_value = chosen_x
-            ; prepared = None; selected = []
+            ; prepared = None
             ; is_copy = false
             }
       }
     in
     t.stack <- item :: t.stack;
-    (* Storm copies! *)
-    if List.mem def.extra_keywords Storm ~equal:Cr_keyword.equal
-       && t.total_spells_cast_this_turn > 0
-    then
-      Fn.apply_n_times
-        ~n:t.total_spells_cast_this_turn
-        (fun () ->
-          let copy_id = t.next_stack_id in
-          t.next_stack_id <- Ids.Stack_item_id.succ copy_id;
-          t.stack
-          <- { item with
-               stack_id = copy_id
-             ; card_name = obj.oracle.name ^ " (Storm copy)"
-             ; kind =
-                 Spell
-                   { obj_id = obj.id
-                   ; use_overload
-                   ; x_value = chosen_x
-                   ; prepared = None; selected = []
-                   ; is_copy = true
-                   }
-             }
-             :: t.stack;
-          let candidates =
-            enumerate_targets_for_spec t ~caster:seat def.spell_target
-            |> List.filter_opt
-          in
-          if List.length candidates > 1 then
-            t.pending_target_choices <- t.pending_target_choices
-              @ [ copy_id, seat, obj.oracle.name ^ " (Storm copy)", candidates ];
-          fire_triggers_for_event t ~event:On_magecraft ~controller_filter:(Seat.equal seat) ())
-        ();
-    t.consecutive_passes <- 0;
-    let event_target =
-      match target with
-      | Some (Action.Target.Stack_item tid) ->
-        (match List.find t.stack ~f:(fun s -> Ids.Stack_item_id.equal s.stack_id tid) with
-         | Some target_item -> Some (Action.Target.Stack_item target_item.origin_stack_id)
-         | None -> target)
-      | _ -> target
-    in
-    ignore
-      (emit
-         t
-         (Spell_cast
-            { seat
-            ; stack_id
-            ; card_name = face.name
-            ; from_command_zone = from_cz
-            ; target = event_target
-            })
-       : Ids.Event_seq.t);
-    let select selected =
-      List.iter selected ~f:(fun target ->
-        check_ward_trigger t ~caster:seat ~target:(Some target) ~stack_id);
-      t.stack <- List.map t.stack ~f:(fun entry ->
-        match entry.kind with
-        | Spell sp when Ids.Stack_item_id.equal entry.stack_id stack_id ->
-          { entry with kind = Spell { sp with selected } }
-        | _ -> entry)
-    in
-    let cards header ~min ~max spec filter =
-      let ids = enumerate_targets_for_spec t ~caster:seat spec
+    let select = announce t stack_id ~target ~target_rule:item.target_rule in
+    let cards header ~min ~max spec filter finish =
+      let ids = enumerate_targets_for_spec t ~caster:seat ~is_instant spec
         |> List.filter_map ~f:(function Some (Permanent id) when filter id -> Some id | _ -> None)
       in
       choose_cards t seat header ~min ~max ids (fun picks ->
-        select (List.map picks ~f:(fun id -> Action.Target.Permanent id)))
+        finish (List.map picks ~f:(fun id -> Action.Target.Permanent id)))
     in
     let eval = evaluate_battlefield t in
     (match def.spell_effect, target with
      | (Dawns_truce | Starfall_invocation), _ ->
        let opps = opponents_in_game t seat in
        choose_one t seat "Promise a gift?" ("No gift" :: List.map opps ~f:Seat.to_string)
-         (fun i -> if i > 0 then select [ Player (List.nth_exn opps (i - 1)) ])
+         (fun i -> if i > 0 then select (Promised_gift (List.nth_exn opps (i - 1))))
      | Donate_target_to_opponent, _ ->
        let opps = enumerate_targets_for_spec t ~caster:seat Opponent_player |> List.filter_opt in
        choose_one t seat "Choose an opponent" (List.map opps ~f:(function
          | Player s -> Seat.to_string s | _ -> assert false))
-         (fun i -> select [ List.nth_exn opps i ])
+         (fun i -> select (Additional_targets { rule = Opponent_player; targets = [ List.nth_exn opps i ] }))
      | Exchange_control_targets, Some (Permanent first) ->
        let a = Map.find_exn eval first in
        cards "Choose a second permanent sharing a type" ~min:1 ~max:1 Target_permanent (fun id ->
          not (Ids.Card_instance_id.equal id first)
          && List.exists a.types ~f:(fun ty ->
              List.mem (Map.find_exn eval id).types ty ~equal:Card.Card_type.equal))
+         (fun targets -> select (Additional_targets { rule = Target_permanent; targets }))
      | Clever_concealment, _ ->
        cards "Choose nonland permanents to phase out" ~min:0 ~max:(List.length t.battlefield)
-         Target_own_permanent (fun id -> not (Evaluated_characteristics.is_land (Map.find_exn eval id)))
+         Target_own_nonland_permanent (Fn.const true)
+         (announce_targets t stack_id Target_own_nonland_permanent)
      | Deal_damage_to_target 2, Some first when String.equal obj.oracle.name "Forked Bolt" ->
        let others = enumerate_targets_for_spec t ~caster:seat Any_target |> List.filter_opt
          |> List.filter ~f:(fun c -> not (Action.Target.equal c first)) in
@@ -373,73 +346,214 @@ let finish_cast_spell
        in
        choose_one t seat "Divide damage" ("Deal 2 to the first target" ::
          List.map others ~f:(fun c -> "Split with " ^ describe c))
-         (fun i -> if i > 0 then select [ List.nth_exn others (i - 1) ])
+         (fun i -> if i > 0 then select (Additional_targets
+           { rule = Any_target; targets = [ List.nth_exn others (i - 1) ] }))
      | _ -> ());
-    (* Player-chosen X life for Toxic Deluge *)
-    if def.additional_pay_x_life
-    then (
-      let max_safe = Int.min 20 (Int.max 0 (p.life - 1)) in
-      let eval = evaluate_battlefield t in
-      let max_tough =
-        Map.fold eval ~init:0 ~f:(fun ~key:_ ~data:ev acc ->
-          if Evaluated_characteristics.is_creature ev
-          then Int.max acc (Evaluated_characteristics.effective_toughness ev)
-          else acc)
+    Option.iter modal ~f:(fun (header, min, max, modes) ->
+      let max =
+        if String.equal obj.oracle.name "Jeska's Will" &&
+           not (Map.existsi eval ~f:(fun ~key:id ~data:ev ->
+             Seat.equal ev.controller seat && (obj_exn t id).is_commander))
+        then 1 else max
       in
-      let default_x =
-        if max_safe <= 0
-        then 0
-        else Int.max 1 (Int.min max_safe (if max_tough > 0 then max_tough else 3))
-      in
-      let all_xs = List.init (max_safe + 1) ~f:Fn.id in
-      let x_options = default_x :: List.filter all_xs ~f:(fun v -> v <> default_x) in
-      let prompt =
-        Action.Prompt_kind.Choose_options
-          { header = sprintf "%s: Choose X life to pay" obj.oracle.name
-          ; min_choices = 1
-          ; max_choices = 1
-          ; options = List.map x_options ~f:(fun x -> sprintf "Pay %d life (X=%d)" x x)
-          }
-      in
-      t.pending_prompt <- Some (seat, prompt);
-      t.pending_continuation <- Some (Choose_toxic_deluge_x { stack_id; x_options }))
-    else (
-      (* Modal spell choice sub-prompt *)
-      match def.spell_effect with
-      | Modal { header; min_choices; max_choices; modes } when not use_overload ->
-        let max_choices =
-          if String.equal obj.oracle.name "Jeska's Will" &&
-             not (Map.existsi eval ~f:(fun ~key:id ~data:ev ->
-               Seat.equal ev.controller seat && (obj_exn t id).is_commander))
-          then 1 else max_choices in
-        let is_instant = List.mem face.types Instant ~equal:Card.Card_type.equal in
-        let modes = legal_modes t ~caster:seat ~is_instant ~exclude_spell:stack_id modes in
-        let max_choices = Int.min max_choices (List.length modes) in
-        assert (max_choices >= min_choices);
-        let prompt =
-          Action.Prompt_kind.Choose_options
-            { header
-            ; min_choices
-            ; max_choices
-            ; options = List.map modes ~f:(fun (lbl, _, _) -> lbl)
-            }
+      choose_modes t ~seat ~stack_id ~is_instant ~header ~min ~max modes);
+    (* CR 601.2b–h. Finish all cost choices before mutating mana sources,
+       life totals or other zones. In particular, a spent Treasure must not
+       sit in a graveyard while waiting for the player to announce X. *)
+    let selected_payment = ref payment in
+    let discard = ref None in
+    let additional_life = ref 0 in
+    let available_life () =
+      let plan = !selected_payment in
+      let reserved = extra_life + plan.life_paid + plan.self_damage_taken in
+      if p.teferis_protection_active then 0 else Int.max 0 (p.life - reserved)
+    in
+    after_choice t (fun () ->
+      if List.mem def.extra_keywords Delve ~equal:Cr_keyword.equal
+         && not (List.is_empty p.graveyard)
+      then (
+        let candidates = List.filter p.graveyard ~f:(fun id ->
+          not (Ids.Card_instance_id.equal id obj.id)) in
+        let max = Int.min cost.generic (List.length candidates) in
+        let solve count =
+          let balance = Cr_mana_cost.reduce_generic cost count in
+          solve_spell_payment ~delve_options:[] t seat obj ~cost:balance ~extra_life ~leave_open
         in
-        t.pending_prompt <- Some (seat, prompt);
-        t.pending_continuation <- Some (Modal_spell_cast { stack_id; modes })
-      | _ -> ());
-    after_choice t (fun () -> fire_spell_cast_triggers t ~caster:seat obj);
-    check_ward_trigger t ~caster:seat ~target ~stack_id;
-    run_sbas_and_flush t;
-    if t.enable_talk && is_high_leverage_card face ~from_command_zone:from_cz
-    then
-      t.pending_talk
-      <- Some
-           ( High_leverage_stack { caster = seat; spell_name = face.name }
-           , opponents_in_game t seat );
+        let min = List.find_exn (List.range 0 (max + 1)) ~f:(fun count ->
+          Option.is_some (solve count)) in
+        choose_cards t seat "Delve — exile cards for generic mana" ~min ~max candidates (fun ids ->
+          let plan = Option.value_exn (solve (List.length ids)) in
+          selected_payment := { plan with delve_exile = ids })));
+    after_choice t (fun () ->
+      if use_retrace || (Option.is_some def.additional_life_or_discard && not (List.is_empty discardable))
+      then (
+        let life = Option.value def.additional_life_or_discard ~default:0 in
+        let options = List.map discardable ~f:(fun id -> "Discard " ^ (obj_exn t id).oracle.name) in
+        let options = if use_retrace || available_life () < life then options
+                      else options @ [ sprintf "Pay %d life" life ] in
+        choose_one t seat "Additional casting cost" options (fun i ->
+          match List.nth discardable i with
+          | Some id -> discard := Some id
+          | None -> additional_life := life)));
+    after_choice t (fun () ->
+      if def.additional_pay_x_life
+      then (
+        let max_x = available_life () in
+        let max_tough =
+          Map.fold eval ~init:0 ~f:(fun ~key:_ ~data:ev acc ->
+            if Evaluated_characteristics.is_creature ev
+            then Int.max acc (Evaluated_characteristics.effective_toughness ev)
+            else acc)
+        in
+        (* Recommend a nonlethal X first, while offering the full legal range. *)
+        let default_x = Int.min (Int.max 0 (max_x - 1)) (if max_tough > 0 then max_tough else 3) in
+        let x_options = default_x :: List.filter (List.range 0 (max_x + 1)) ~f:(fun v -> v <> default_x) in
+        choose_one t seat (sprintf "%s: Choose X life to pay" obj.oracle.name)
+          (List.map x_options ~f:(fun x -> sprintf "Pay %d life (X=%d)" x x))
+          (fun i ->
+            let x = List.nth_exn x_options i in
+            additional_life := x;
+            t.stack <- List.map t.stack ~f:(fun item ->
+              match item.kind with
+              | Spell sp when Ids.Stack_item_id.equal item.stack_id stack_id ->
+                { item with kind = Spell { sp with x_value = x } }
+              | _ -> item))));
+    after_choice t (fun () ->
+      let plan = !selected_payment in
+      execute_payment_plan t seat plan;
+      if pay_with_citadel_life then
+        lose_life t seat extra_life ~reason:"Bolas's Citadel cast" ~is_payment:true ()
+      else additional_life := !additional_life + extra_life;
+      obj.mana_spent_colors <- plan.colors_spent;
+      obj.mana_spent_total <- plan.total_mana_spent;
+      Option.iter !discard ~f:(fun id ->
+        ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Graveyard ~is_cost:true () : Zone.t));
+      if !additional_life > 0 then
+        lose_life t seat !additional_life ~reason:(obj.oracle.name ^ " additional cost") ~is_payment:true ());
+    after_choice t (fun () ->
+      let item = List.find_exn t.stack ~f:(fun s -> Ids.Stack_item_id.equal s.stack_id stack_id) in
+      let target = item.target in
+      (* Storm copies! *)
+      if List.mem def.extra_keywords Storm ~equal:Cr_keyword.equal
+         && t.total_spells_cast_this_turn > 0
+      then
+        Fn.apply_n_times
+          ~n:t.total_spells_cast_this_turn
+          (fun () ->
+            let copy_id = t.next_stack_id in
+            t.next_stack_id <- Ids.Stack_item_id.succ copy_id;
+            t.stack
+            <- { item with
+                 stack_id = copy_id
+               ; card_name = obj.oracle.name ^ " (Storm copy)"
+               ; kind = (match item.kind with
+                   | Spell sp -> Spell { sp with is_copy = true }
+                   | _ -> assert false)
+               }
+               :: t.stack;
+            let candidates =
+              enumerate_targets_for_spec t ~caster:seat ~is_instant item.target_rule
+              |> List.filter_opt
+            in
+            if List.length candidates > 1 then
+              t.pending_target_choices <- t.pending_target_choices
+                @ [ copy_id, seat, obj.oracle.name ^ " (Storm copy)", candidates ];
+            fire_triggers_for_event t ~event:On_magecraft ~controller_filter:(Seat.equal seat) ())
+          ();
+      t.consecutive_passes <- 0;
+      let event_target =
+        match target with
+        | Some (Action.Target.Stack_item tid) ->
+          (match List.find t.stack ~f:(fun s -> Ids.Stack_item_id.equal s.stack_id tid) with
+           | Some target_item -> Some (Action.Target.Stack_item target_item.origin_stack_id)
+           | None -> target)
+        | _ -> target
+      in
+      ignore
+        (emit
+           t
+           (Spell_cast
+              { seat
+              ; stack_id
+              ; card_name = face.name
+              ; from_command_zone = from_cz
+              ; target = event_target
+              })
+         : Ids.Event_seq.t);
+      fire_spell_cast_triggers t ~caster:seat obj;
+      check_ward_trigger t ~caster:seat ~target ~stack_id;
+      List.iter (additional_targets item.choice) ~f:(fun target ->
+        check_ward_trigger t ~caster:seat ~target:(Some target) ~stack_id);
+      if t.enable_talk && is_high_leverage_card face ~from_command_zone:from_cz
+      then
+        t.pending_talk
+        <- Some
+             ( High_leverage_stack { caster = seat; spell_name = face.name }
+             , opponents_in_game t seat ));
+    if Option.is_none t.pending_prompt then run_sbas_and_flush t;
     Ok ()
 ;;
 
 (* Stack resolution *)
+
+type target_check =
+  | Intervening_if_failed
+  | All_targets_illegal
+  | Resolve of stack_item
+
+(* CR 608.2b. Check every announced target once before applying any effects.
+   Never promote a surviving target into a different role. *)
+let check_targets t (item : stack_item) =
+  match item.kind with
+  | Triggered tr when not (condition_holds t tr) -> Intervening_if_failed
+  | _ ->
+    let legal candidates target =
+      same_target_object t item target && List.mem candidates target ~equal:Action.Target.equal
+    in
+    let target = Option.filter item.target ~f:(fun target ->
+      legal (primary_candidates t item) target) in
+    let choice =
+      match item.choice with
+      | Additional_targets { rule; targets } ->
+        let is_instant = match item.kind with
+          | Spell sp ->
+            List.mem (Cr_object.current_face (obj_exn t sp.obj_id)).types Instant ~equal:Card.Card_type.equal
+          | _ -> false
+        in
+        let candidates = enumerate_targets_for_spec t ~caster:item.controller ~is_instant rule
+          |> List.filter_opt in
+        let targets = List.filter targets ~f:(fun target ->
+          legal candidates target
+          && match item.kind, target with
+             | Triggered { eff = Grasp_of_fate_etb; _ }, Permanent id ->
+               let version = List.Assoc.find_exn item.target_versions id ~equal:Ids.Card_instance_id.equal in
+               Seat.equal (obj_exn t id).controller version.controller_at_choice
+             | _ -> true)
+        in
+        Additional_targets { rule; targets }
+      | (No_choice | Promised_gift _) as choice -> choice
+    in
+    let has_targets primary choice =
+      Option.is_some primary || not (List.is_empty (additional_targets choice))
+    in
+    if has_targets item.target item.choice && not (has_targets target choice)
+    then All_targets_illegal
+    else Resolve { item with target; choice }
+;;
+
+(* Event references bypass targeting restrictions and do not count for
+   CR 608.2b, but a phased-out or returned permanent cannot be affected. *)
+let trigger_argument t item subject =
+  match subject with
+  | None -> item.target
+  | Some (Event_player seat) -> Some (Action.Target.Player seat)
+  | Some (Event_stack_item id) -> Some (Stack_item id)
+  | Some (Event_permanent (id, stamp)) ->
+    let obj = obj_exn t id in
+    Option.some_if
+      (Timestamp.equal obj.timestamp stamp && Zone.equal obj.zone Battlefield && not obj.phased_out)
+      (Action.Target.Permanent id)
+;;
 
 let resolve_top_of_stack t =
   match t.stack with
@@ -449,23 +563,7 @@ let resolve_top_of_stack t =
     t.pending_target_choices
     <- List.filter t.pending_target_choices ~f:(fun (sid, _, _, _) ->
          not (Ids.Stack_item_id.equal sid item.stack_id));
-    (* CR 608.2b. A response may have changed a target's zone, controller,
-       characteristics, or protection since the spell was announced. *)
-    let invalid_target =
-      match item.target, item.target_rule, item.kind with
-      | None, _, _ | _, No_target, _ -> false
-      | _, _, Spell { selected = _ :: _; _ }
-      | _, _, Triggered { eff = Deathmark (Some _); _ } -> false
-      | Some target, spec, kind ->
-        let is_instant =
-          match kind with
-          | Spell { obj_id; _ } ->
-            List.mem (Cr_object.current_face (obj_exn t obj_id)).types Instant ~equal:Card.Card_type.equal
-          | _ -> false
-        in
-        not (List.mem (enumerate_targets_for_spec t ~caster:item.controller ~is_instant spec)
-               (Some target) ~equal:(Option.equal Action.Target.equal))
-    in
+    let targets = check_targets t item in
     let deeds_ref = ref [] in
     let prev_ctx = t.resolving_stack_context in
     t.resolving_stack_context
@@ -473,14 +571,17 @@ let resolve_top_of_stack t =
     let summary =
       Exn.protect
         ~f:(fun () ->
-          if invalid_target then (
+          match targets with
+          | Intervening_if_failed -> "Intervening condition no longer met"
+          | All_targets_illegal ->
             (match item.kind with
              | Spell { obj_id; is_copy = false; _ } ->
                ignore (move_object_to_zone t (obj_exn t obj_id) ~to_zone:Graveyard () : Zone.t)
              | _ -> ());
-            "No legal targets remain")
-          else match item.kind with
-          | Spell { obj_id; use_overload; x_value; prepared; selected; is_copy } ->
+            "No legal targets remain"
+          | Resolve item ->
+          match item.kind with
+          | Spell { obj_id; use_overload; x_value; prepared; is_copy } ->
             let obj = obj_exn t obj_id in
             let def = lookup_def t obj.oracle in
             if (not is_copy) && Card.Oracle_card.is_permanent obj.oracle
@@ -509,7 +610,7 @@ let resolve_top_of_stack t =
                 else Option.value prepared ~default:def.spell_effect
               in
               let msg =
-                resolve_effect ~selected
+                resolve_effect ~item
                   t
                   ~controller:item.controller
                   ~source_id:obj_id
@@ -553,9 +654,12 @@ let resolve_top_of_stack t =
                      | Error _ -> inst.exile_instead_of_gy <- false))
              | _ -> ());
             "Torrential Gearhulk"
-          | Triggered
-              { source_id; label; eff; trigger_amount; affected_seat; optional_payment }
-            ->
+          | Triggered { source = { source_id; _ }; label; eff; trigger_amount; affected_seat; optional_payment; subject; _ } ->
+            let target = trigger_argument t item subject in
+            let resolve () =
+              resolve_effect ~item t ~controller:item.controller ~source_id ~source_name:label
+                ~target ~x_value:0 ~trigger_amount ~affected_seat eff
+            in
             let payment_cost = function
               | Dsl.Trigger_payment.Affected_player_may_pay_to_prevent tax
               | Controller_may_pay_to_resolve tax -> Cr_mana_cost.make ~generic:tax []
@@ -596,42 +700,10 @@ let resolve_top_of_stack t =
                     t.pending_prompt <- Some (payer, prompt);
                     t.pending_continuation
                     <- Some
-                         (Trigger_payment_prompt
-                            { stack_id = item.origin_stack_id
-                            ; card_name = item.card_name
-                            ; controller = item.controller
-                            ; payer
-                            ; source_id
-                            ; label
-                            ; target = item.target
-                            ; eff
-                            ; trigger_amount
-                            ; affected_seat
-                            ; payment
-                            });
+                         (Trigger_payment_prompt { item; payer; target; payment });
                     "Awaiting optional tax payment choice")
-                  else
-                    resolve_effect
-                      t
-                      ~controller:item.controller
-                      ~source_id
-                      ~source_name:label
-                      ~target:item.target
-                      ~x_value:0
-                      ~trigger_amount
-                      ~affected_seat
-                      eff
-                | _ ->
-                  resolve_effect
-                    t
-                    ~controller:item.controller
-                    ~source_id
-                    ~source_name:label
-                    ~target:item.target
-                    ~x_value:0
-                    ~trigger_amount
-                    ~affected_seat
-                    eff)
+                  else resolve ()
+                | _ -> resolve ())
              | Some
                  (( Controller_may_pay_to_resolve _
                   | Controller_may_pay_hybrid_to_resolve _ ) as payment) ->
@@ -659,37 +731,12 @@ let resolve_top_of_stack t =
                  t.pending_prompt <- Some (item.controller, prompt);
                  t.pending_continuation
                  <- Some
-                      (Trigger_payment_prompt
-                         { stack_id = item.origin_stack_id
-                         ; card_name = item.card_name
-                         ; controller = item.controller
-                         ; payer = item.controller
-                         ; source_id
-                         ; label
-                         ; target = item.target
-                         ; eff
-                         ; trigger_amount
-                         ; affected_seat
-                         ; payment
-                         });
+                      (Trigger_payment_prompt { item; payer = item.controller; target; payment });
                  sprintf "Awaiting optional %s payment choice" cost_str)
                else sprintf "%s declined (insufficient mana)" label
-             | None ->
-               let msg =
-                 resolve_effect
-                   t
-                   ~controller:item.controller
-                   ~source_id
-                   ~source_name:label
-                   ~target:item.target
-                   ~x_value:0
-                   ~trigger_amount
-                   ~affected_seat
-                   eff
-               in
-               msg)
-          | Activated { source_id; label; eff; x_value } ->
-            resolve_effect
+             | None -> resolve ())
+          | Activated { source = { source_id; _ }; label; eff; x_value; _ } ->
+            resolve_effect ~item
               t
               ~controller:item.controller
               ~source_id
@@ -703,7 +750,7 @@ let resolve_top_of_stack t =
     in
     let deferred_trigger_payment =
       match t.pending_continuation with
-      | Some (Trigger_payment_prompt { stack_id = psid; _ }) ->
+      | Some (Trigger_payment_prompt { item = { origin_stack_id = psid; _ }; _ }) ->
         Ids.Stack_item_id.equal psid item.origin_stack_id
       | _ -> false
     in
@@ -735,12 +782,22 @@ let resolve_top_of_stack t =
 let finish_activate_ability t ~seat ~(obj : Cr_object.t)
     ~ability:(ab : Dsl.Activated_ability_def.t) ~payment ~target ~chosen_x =
   let cards = List.filter_map payment ~f:(function Pay_card id -> Some id | _ -> None) in
-  let eff =
+  (* CR 602.2b, 601.2c. Targets are chosen before paying costs, even
+     when a targeted object or the source itself will be sacrificed. *)
+  let source = track_source obj in
+  let target_rule, target, choice =
     match ab.eff, payment with
-    | Activate_donation (kind, _), [ Choose_recipient seat ] ->
-      Dsl.Effect.Activate_donation (kind, Some seat)
-    | _ -> ab.eff
+    | Activate_donation (kind, _), [ Choose_recipient recipient ] ->
+      let rule = donation_rule kind in
+      let player = Action.Target.Player recipient in
+      (match kind with
+       | `Defector | `Yes_man -> rule, Some player, No_choice
+       | `Trader | `Zedruu | `Stiltzkin ->
+         ab.target, target, Additional_targets { rule; targets = [ player ] })
+    | _ -> ab.target, target, No_choice
   in
+  let target_versions = target_versions t target choice in
+  let eff = ab.eff in
   match ab.eff with
   | Crew required when List.sum (module Int) cards ~f:(crew_power t) < required ->
     reject t seat "Selected creatures have insufficient power to crew"
@@ -773,18 +830,21 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
         | Tap_enchanted_to_untap ->
           Option.iter obj.attached_to ~f:(fun id -> (obj_exn t id).tapped <- true)
         | Sorin_food | Nahiri_soldier | Tezzeret_plus_two -> Cr_object.add_counters obj Loyalty 2
+        | _ when List.length cards > 1 && (ab.cost.sacrifice_creatures > 0
+                 || ab.cost.sacrifice_artifacts > 0 || ab.cost.sacrifice_nonlands > 0) ->
+          sacrifice_together t ~is_cost:true (List.map cards ~f:(obj_exn t))
         | _ ->
           let to_zone = if ab.cost.exile_gy_cards > 0 then Zone.Exile else Graveyard in
           List.iter cards ~f:(fun id ->
             ignore (move_object_to_zone t (obj_exn t id) ~to_zone ~is_cost:true () : Zone.t)));
        if ab.cost.sacrifice_self
        then
-         ignore (move_object_to_zone t obj ~to_zone:Graveyard ~is_cost:true () : Zone.t);
+         ignore (move_object_to_zone t obj ~to_zone:Graveyard ~is_cost:true ~activating:source () : Zone.t);
        if Zone.equal obj.zone ab.from_zone then (
          obj.activated_this_turn <- obj.activated_this_turn + 1;
          if ab.once_per_turn || Dsl.Activated_ability_def.equal_timing ab.timing Boast then obj.used_abilities <- ab.label :: obj.used_abilities);
-       match payment with
-       | _ when Dsl.Effect.equal ab.eff Turn_face_up ->
+       match payment, eff with
+       | _, Turn_face_up ->
          obj.face_down <- false;
          obj.copy_of <- None;
          obj.visibility <- Public;
@@ -793,7 +853,16 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
            ~label:"Coveted Falcon — donate" ~target_spec:Opponent_player (Falcon_give []);
          run_sbas_and_flush t;
          Ok ()
-       | [ Pay_mana_mode (other, recipient, symbol) ] ->
+       | _, Add_mana (symbol, amount)
+         when Target_spec.equal ab.target No_target
+              && not (Option.exists ab.cost.remove_counters ~f:(fun (kind, _) ->
+                     Counter_kind.equal kind Loyalty)) ->
+         (* CR 605.3b. Mana abilities resolve immediately, without priority. *)
+         Mana_pool.add p.mana_pool symbol amount;
+         t.consecutive_passes <- 0;
+         run_sbas_and_flush t;
+         Ok ()
+       | [ Pay_mana_mode (other, recipient, symbol) ], _ ->
          Option.iter other ~f:(fun id -> (obj_exn t id).tapped <- true);
          Mana_pool.add (player t recipient).mana_pool symbol 1;
          t.consecutive_passes <- 0;
@@ -808,12 +877,14 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
            ; controller = seat
            ; card_name = sprintf "%s (%s)" obj.oracle.name ab.label
            ; oracle_text = ab.label
-           ; target_rule = ab.target
+           ; target_rule
            ; source_card_id = obj.id
            ; target
+           ; choice
+           ; target_versions
            ; kind =
                Activated
-                 { source_id = obj.id; label = ab.label; eff; x_value = chosen_x }
+                 { source; label = ab.label; eff; x_value = chosen_x }
            }
          in
          t.stack <- item :: t.stack;

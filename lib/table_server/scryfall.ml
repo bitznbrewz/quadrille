@@ -323,9 +323,9 @@ let chunk_list lst ~size =
 
 let resolve_names t names =
   let unique =
-    List.dedup_and_sort
-      ~compare:(fun a b -> String.compare (cache_key a) (cache_key b))
-      (List.map names ~f:String.strip |> List.filter ~f:(fun s -> not (String.is_empty s)))
+    List.map names ~f:String.strip
+    |> List.filter ~f:(fun s -> not (String.is_empty s))
+    |> List.dedup_and_sort ~compare:String.Caseless.compare
   in
   match t.custom_resolver with
   | Some custom ->
@@ -356,7 +356,7 @@ let resolve_names t names =
           | None -> acc_map, acc_miss @ [ name ])
     in
     let batches = chunk_list missing ~size:75 in
-    let%map fetched_map, warnings =
+    let%map resolved, warnings =
       Deferred.List.fold
         batches
         ~init:(cached_map, [])
@@ -371,11 +371,11 @@ let resolve_names t names =
       List.filter_map unique ~f:(fun name ->
         let k = cache_key name in
         let front_k = cache_key (Quadrille_core.Card_metadata.front_face_name name) in
-        if Map.mem fetched_map k || Map.mem fetched_map front_k
+        if Map.mem resolved k || Map.mem resolved front_k
         then None
         else Some (sprintf "Card not found on Scryfall (using plain text): %s" name))
     in
-    fetched_map, warnings @ missing_warnings
+    resolved, warnings @ missing_warnings
 ;;
 
 let max_decklist_cards = 250
