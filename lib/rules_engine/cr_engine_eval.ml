@@ -393,15 +393,25 @@ let collect_replacement_rules t ?etb_obj_id () : Cr_replacement.Rule.t list =
 (* Mana Sources & Exact Payment Solver Integration *)
 (* ========================================================================= *)
 
+let river_of_tears_color t controller =
+  if Seat.equal controller t.active_seat && t.lands_played_this_turn > 0
+  then Card.Color.B
+  else Card.Color.U
+;;
+
+(* CR 106.7 asks what the ability would produce on resolution now.
+   Ignore costs and activation restrictions, but apply River's replacement.
+   An opposing Orchard can also see our own lands. No further recursion is
+   needed: every other player's independent colors are already visible. *)
 let opponent_land_colors t seat =
   let eval = evaluate_battlefield t in
-  let cols = ref [] in
+  let own = ref [] and opposing = ref [] and mirrors_own = ref false in
   List.iter t.battlefield ~f:(fun id ->
     match find_obj t id, Map.find eval id with
     | Some obj, Some ev
-      when (not obj.phased_out)
-           && (not (Seat.equal ev.controller seat))
-           && Evaluated_characteristics.is_land ev ->
+      when not obj.phased_out && Evaluated_characteristics.is_land ev ->
+      let opponent = not (Seat.equal ev.controller seat) in
+      let cols = if opponent then opposing else own in
       List.iter ev.subtypes ~f:(function
         | Subtype.Basic blt -> cols := Basic_land_type.color blt :: !cols
         | _ -> ());
@@ -413,15 +423,21 @@ let opponent_land_colors t seat =
           | Fixed_pair (c1, c2) | Signet (c1, c2) | Filter (c1, c2) -> cols := c1 :: c2 :: !cols
           | Verge { always; conditional; _ } -> cols := always :: conditional :: !cols
           | Tainted { colors; _ } -> cols := colors @ !cols
-          | River_of_tears -> cols := Card.Color.U :: Card.Color.B :: !cols
-          | Any_color | Forbidden_orchard | Spire_of_industry ->
+          | River_of_tears -> cols := river_of_tears_color t ev.controller :: !cols
+          | Exotic_orchard -> if opponent then mirrors_own := true
+          | Any_color | Forbidden_orchard | Spire_of_industry | Treasure_sac ->
             cols := Card.Color.all @ !cols
           | Command_tower -> cols := (player t ev.controller).commander_colors @ !cols
-          | Colored_amount { colors; any_color; _ } ->
-            cols := (if any_color then Card.Color.all else colors) @ !cols
-          | _ -> ()))
+          | Colored_amount { colors; any_color; amount; _ } ->
+            if amount > 0 then cols := (if any_color then Card.Color.all else colors) @ !cols
+          | Vivi_power_mana ->
+            if Evaluated_characteristics.effective_power ev > 0
+            then cols := Card.Color.U :: Card.Color.R :: !cols
+          | Colorless _ -> ()))
     | _ -> ());
-  List.dedup_and_sort !cols ~compare:Card.Color.compare
+  List.dedup_and_sort
+    (if !mirrors_own then !opposing @ !own else !opposing)
+    ~compare:Card.Color.compare
 ;;
 
 (* Derive automatic payment from the same ability as explicit activation.
@@ -691,11 +707,7 @@ let untapped_mana_sources
                  }
                :: !modes
           | River_of_tears ->
-            let col =
-              if Seat.equal seat t.active_seat && t.lands_played_this_turn > 0
-              then Card.Color.B
-              else Card.Color.U
-            in
+            let col = river_of_tears_color t ev.controller in
             modes
             := Produce_choice
                  { options = [ Color col ]
