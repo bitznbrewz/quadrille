@@ -333,15 +333,17 @@ let%test_unit "An Aura returning on player elimination and the dead commander's 
   I.set_life t Seat_0 4;
   I.set_phase t ~active:Seat_0 Precombat_main;
   ignore (remove t liesa "Infernal Grasp" B 2 : Cr_object.t);
-  (match until t (fun () -> false) with
+  (* CR 704.3. The return to command and loss are simultaneous. The Aura can only return
+     as a consequence of the player leaving. *)
+  owner_choice t liesa ~before:Graveyard ~alternative:"Leave in graveyard";
+  answer t ~return:true;
+  (match decision t with
    | Seat_2, Choose_options { header; _ } ->
      assert (String.is_substring header ~substring:"enchants")
    | _, prompt ->
      raise_s [%message "Missing Aura attachment" (prompt : Action.Prompt_kind.t)]);
   assert (not (I.is_alive t Seat_0));
   act t Seat_2 (Choose_option_indices [ 0 ]);
-  owner_choice t liesa ~before:Graveyard ~alternative:"Leave in graveyard";
-  answer t ~return:true;
   settle t;
   [%test_eq: Zone.t] Command liesa.zone;
   [%test_eq: Zone.t] Battlefield aura.zone;

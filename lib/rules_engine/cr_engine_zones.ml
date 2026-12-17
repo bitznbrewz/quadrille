@@ -1030,30 +1030,39 @@ let hidden_commander t seat =
 (* CR 101.4, 903.9. Gather the decisions before a simultaneous event. A
    later player knows earlier public choices, but not cards in hidden zones.
    Both the public-zone SBA and hand/library replacement use the owner. *)
-let choose_command_zones t ~during_sba candidates finish =
+let question_with_prior announced question =
+  String.concat ~sep:"\n" (List.rev (question :: announced))
+;;
+
+let ask_commander_destination t ~during_sba announced (obj : Cr_object.t) zone finish =
+  let name = obj.oracle.name in
+  let dest = Zone.to_string zone in
+  let question, alternative =
+    if during_sba then
+      sprintf "Move %s from %s to the command zone?" name dest, "Leave in " ^ dest
+    else if Zone.equal obj.zone Hand || Zone.equal obj.zone Library then
+      "If this move includes your commander, where should it go?", "Put into " ^ dest
+    else
+      sprintf "Move %s to the command zone instead of your %s?" name dest, "Put into " ^ dest
+  in
+  choose_one ~suspend_sbas:true t obj.owner (question_with_prior announced question)
+    [ "Command zone"; alternative ] (fun i ->
+      let announced =
+        match obj.zone with
+        | Hand | Library -> announced
+        | _ ->
+          sprintf "%s chose %s for %s." (Seat.to_string obj.owner)
+            (if i = 0 then "command zone" else dest) name :: announced
+      in
+      finish announced (i = 0))
+;;
+
+let choose_command_zones t candidates finish =
   let rec collect announced selected = function
     | [] -> finish (List.rev selected)
-    | ((obj : Cr_object.t), zone) :: rest ->
-      let name = obj.oracle.name in
-      let dest = Zone.to_string zone in
-      let question, alternative =
-        if during_sba then
-          sprintf "Move %s from %s to the command zone?" name dest, "Leave in " ^ dest
-        else if Zone.equal obj.zone Hand || Zone.equal obj.zone Library then
-          "If this move includes your commander, where should it go?", "Put into " ^ dest
-        else
-          sprintf "Move %s to the command zone instead of your %s?" name dest, "Put into " ^ dest
-      in
-      let header = String.concat ~sep:"\n" (List.rev (question :: announced)) in
-      choose_one ~suspend_sbas:true t obj.owner header [ "Command zone"; alternative ] (fun i ->
-        let announced =
-          match obj.zone with
-          | Hand | Library -> announced
-          | _ ->
-            sprintf "%s chose %s for %s." (Seat.to_string obj.owner)
-              (if i = 0 then "command zone" else dest) name :: announced
-        in
-        collect announced (if i = 0 then obj :: selected else selected) rest)
+    | (obj, zone) :: rest ->
+      ask_commander_destination t ~during_sba:false announced obj zone (fun announced return ->
+        collect announced (if return then obj :: selected else selected) rest)
   in
   match candidates with
   | [] -> finish []
@@ -1066,15 +1075,18 @@ let choose_command_zones t ~during_sba candidates finish =
 
 (* CR 610.3, 303.4f. An Aura returning when Grasp leaves cannot
    enchant another permanent departing in that same event. *)
-let move_group t ~before moves ~f =
+let move_group t ~before ?on_departures moves ~f =
   let grasps = ref [] in
   let on_grasp_leave id = grasps := id :: !grasps in
   let control_ended = List.fold moves ~init:false ~f:(fun changed move ->
     let _, ended = f ~on_grasp_leave move in
     ended || changed)
   in
-  if control_ended then ignore (update_control t ~before : Ids.Card_instance_id.Set.t);
-  return_grasp_exiles t !grasps
+  match on_departures with
+  | Some finish -> finish ~before ~grasps:!grasps
+  | None ->
+    if control_ended then ignore (update_control t ~before : Ids.Card_instance_id.Set.t);
+    return_grasp_exiles t !grasps
 ;;
 
 (* CR 903.9b precedes the move, unlike the graveyard/exile choice. Keep
@@ -1090,7 +1102,7 @@ let move_cards t ?(to_top = true) moves =
       | _ -> None)
     |> List.dedup_and_sort ~compare:(fun (a, _) (b, _) -> Ids.Card_instance_id.compare a.id b.id)
   in
-  choose_command_zones t ~during_sba:false candidates (fun returns ->
+  choose_command_zones t candidates (fun returns ->
     let before =
       if List.exists moves ~f:(fun ((obj : Cr_object.t), _) -> Zone.equal obj.zone Battlefield)
       then evaluate_battlefield t
@@ -1695,24 +1707,25 @@ let check_game_over t =
     else None
 ;;
 
-let eliminate_losing_players t =
-  (* CR 704.3, 800.4a. All players losing in this check leave together.
-     A grant or exile return cannot briefly take effect between losses. *)
-  let losses =
-    let open Event.Elimination_reason in
-    List.filter_map (all_seats t) ~f:(fun seat ->
-      let p = player t seat in
-      if not p.alive then None
-      else if p.life <= 0 then Some (seat, Zero_life)
-      else if p.drew_from_empty_library then Some (seat, Empty_library_draw)
-      else
-        List.find_map (all_seats t) ~f:(fun from_seat ->
-          if p.commander_damage_from.(Seat.to_int from_seat) >= 21
-          then Some (seat, Commander_damage { from_seat })
-          else None))
-  in
+let losing_players t =
+  let open Event.Elimination_reason in
+  List.filter_map (all_seats t) ~f:(fun seat ->
+    let p = player t seat in
+    if not p.alive then None
+    else if p.life <= 0 then Some (seat, Zero_life)
+    else if p.drew_from_empty_library then Some (seat, Empty_library_draw)
+    else
+      List.find_map (all_seats t) ~f:(fun from_seat ->
+        if p.commander_damage_from.(Seat.to_int from_seat) >= 21
+        then Some (seat, Commander_damage { from_seat })
+        else None))
+;;
+
+(* CR 704.3, 800.4a. Clear all departing players' effects together, after
+   checking the battlefield as it was when this round of SBAs began. *)
+let eliminate_players t losses ~before ~grasps =
   match losses with
-  | [] -> false
+  | [] -> ()
   | _ ->
     let leaves_game seat = List.Assoc.mem losses seat ~equal:Seat.equal in
     (* Only passes from players still in the game count (CR 117.4). *)
@@ -1730,7 +1743,6 @@ let eliminate_losing_players t =
     (match t.pending_prompt with
      | Some (_, Priority _) -> clear_pending_prompt ()
      | _ -> ());
-    let before = evaluate_battlefield t in
     List.iter losses ~f:(fun (seat, _) -> (player t seat).alive <- false);
     if leaves_game t.priority_seat then
       Option.iter (next_alive_seat t t.priority_seat) ~f:(fun next -> t.priority_seat <- next);
@@ -1879,16 +1891,19 @@ let eliminate_losing_players t =
       let departed_grasps =
         List.filter departing ~f:(fun id -> String.equal (obj_exn t id).oracle.name "Grasp of Fate")
       in
-      return_grasp_exiles t departed_grasps);
+      return_grasp_exiles t (grasps @ departed_grasps));
     List.iter losses ~f:(fun (seat, reason) ->
-      ignore (emit t (Player_eliminated { seat; reason }) : Ids.Event_seq.t));
-    true
+      ignore (emit t (Player_eliminated { seat; reason }) : Ids.Event_seq.t))
 ;;
 
 (* Queue the entire group's dies triggers before detaching Equipment or
    moving any source. A replacement such as Rest in Peace prevents death. *)
-let put_in_graveyard_together t ~from_destroy ~is_cost victims =
-  if not (List.is_empty victims) then (
+let put_in_graveyard_together t ?(returns = []) ?on_departures ~from_destroy ~is_cost victims =
+  let return_commanders () =
+    List.iter returns ~f:(fun obj -> ignore (move_object_to_zone t obj ~to_zone:Command () : Zone.t))
+  in
+  if List.is_empty victims && Option.is_none on_departures then return_commanders ()
+  else (
     let before = evaluate_battlefield t in
     let rules = collect_replacement_rules t () in
     let moves = List.map victims ~f:(fun obj ->
@@ -1896,7 +1911,8 @@ let put_in_graveyard_together t ~from_destroy ~is_cost victims =
       if Zone.equal dest Graveyard then death_triggers t ~before obj;
       obj, dest)
     in
-    move_group t ~before moves ~f:(fun ~on_grasp_leave (obj, dest) ->
+    return_commanders ();
+    move_group t ~before ?on_departures moves ~f:(fun ~on_grasp_leave (obj, dest) ->
       move_one t ~before obj ~to_zone:Graveyard ~from_destroy ~is_cost
         ~prepared_destination:dest ~on_grasp_leave ()))
 ;;
@@ -1905,14 +1921,18 @@ let sacrifice_together t ?(is_cost = false) victims =
   put_in_graveyard_together t ~from_destroy:false ~is_cost victims
 ;;
 
-let destroy_group t victims =
-  put_in_graveyard_together t ~from_destroy:true ~is_cost:false (List.map victims ~f:fst);
+let emit_destructions t victims =
   List.iter victims ~f:(fun ((obj : Cr_object.t), cause) ->
     ignore (emit t (Permanent_destroyed
       { card_id = obj.id; card_name = obj.oracle.name; owner = obj.owner
       (* CR 903.9a is a later action. Its outcome is not known at destruction. *)
       ; returned_to_command_zone = Zone.equal obj.zone Command
       ; cause }) : Ids.Event_seq.t))
+;;
+
+let destroy_group t victims =
+  put_in_graveyard_together t ~from_destroy:true ~is_cost:false (List.map victims ~f:fst);
+  emit_destructions t victims
 ;;
 
 let destroy_permanents t ?(bypass_indestructible = false) ?cause objects =
@@ -1995,22 +2015,216 @@ let event_in_progress t =
   | Rule_action | During_resolution _ | Replacement _ -> true
 ;;
 
-(* Consume eligibility at the first check even if the owner declines.
-   A flicker may have moved the same card again before the check. *)
-let choose_commander_returns t finish =
-  match t.commanders_pending_cz_sba with
-  | [] -> finish []
-  | ids ->
-    t.commanders_pending_cz_sba <- [];
-    let candidates =
-      List.dedup_and_sort ids ~compare:Ids.Card_instance_id.compare
-      |> List.filter_map ~f:(fun id ->
-        match find_obj t id with
-        | Some obj when Zone.equal obj.zone Graveyard || Zone.equal obj.zone Exile ->
-          Some (obj, obj.zone)
-        | _ -> None)
+type sba_choice =
+  | Commander_return of Cr_object.t
+  | Legend of string * Cr_object.t list
+
+(* CR 704.5j uses the current name and controller. The order of options is
+   deterministic even for copies created in the same event. *)
+let sba_choices t eval =
+  let choices = ref [] in
+  (* Consume eligibility at this check, including when the owner declines.
+     A flicker may have moved the same card again before the check. *)
+  List.dedup_and_sort t.commanders_pending_cz_sba ~compare:Ids.Card_instance_id.compare
+  |> List.iter ~f:(fun id ->
+    match find_obj t id with
+    | Some obj when Zone.equal obj.zone Graveyard || Zone.equal obj.zone Exile ->
+      choices := (obj.owner, Commander_return obj) :: !choices
+    | _ -> ());
+  t.commanders_pending_cz_sba <- [];
+  let groups =
+    List.filter_map t.battlefield ~f:(fun id ->
+      let obj = obj_exn t id in
+      match Map.find eval id with
+      | Some (ev : Evaluated_characteristics.t) when ev.is_legendary && not obj.phased_out ->
+        Some ((ev.controller, ev.name), obj)
+      | _ -> None)
+    |> List.sort_and_group ~compare:(fun (a, _) (b, _) -> [%compare: Seat.t * string] a b)
+  in
+  List.iter groups ~f:(function
+    | (((seat, name), _) :: _ :: _ as group) ->
+      let group = List.map group ~f:snd in
+      let options = List.sort group ~compare:(fun a b ->
+        match Int.descending a.timestamp b.timestamp with
+        | 0 -> Ids.Card_instance_id.compare b.id a.id
+        | c -> c)
+      in
+      choices := (seat, Legend (name, options)) :: !choices
+    | _ -> ());
+  !choices
+;;
+
+(* CR 101.4a–c. Decisions are public, in APNAP order. A player with
+   multiple decisions chooses their order. Nothing moves between answers. *)
+let collect_sba_choices t choices finish =
+  let description = function
+    | Commander_return obj -> "Command zone for " ^ obj.oracle.name
+    | Legend (name, _) -> "Legend rule for " ^ name
+  in
+  let rec collect announced returns losers = function
+    | [] -> finish (List.rev returns) (List.rev losers)
+    | seat :: seats ->
+      let rec ask announced returns losers = function
+        | [] -> collect announced returns losers seats
+        | Commander_return obj :: rest ->
+          ask_commander_destination t ~during_sba:true announced obj obj.zone
+            (fun announced return ->
+              ask announced (if return then obj :: returns else returns) losers rest)
+        | Legend (name, options) :: rest ->
+          let question = sprintf "Legend rule: choose one %s to keep." name in
+          let labels = List.map options ~f:(fun obj ->
+            sprintf "%s (#%d) — %s, owned by %s" name (Ids.Card_instance_id.to_int obj.id)
+              (if obj.tapped then "tapped" else "untapped") (Seat.to_string obj.owner))
+          in
+          choose_one ~suspend_sbas:true t seat (question_with_prior announced question) labels (fun i ->
+            let losing = List.filteri options ~f:(fun j _ -> i <> j) in
+            let notice = sprintf "%s chose to keep %s." (Seat.to_string seat) (List.nth_exn labels i) in
+            ask (notice :: announced) returns (List.rev_append losing losers) rest)
+      in
+      let tasks = List.filter_map choices ~f:(fun (owner, task) ->
+        Option.some_if (Seat.equal seat owner) task) in
+      match tasks with
+      | [] | [ _ ] -> ask announced returns losers tasks
+      | _ ->
+        let count = List.length tasks in
+        choose ~suspend_sbas:true t seat
+          (question_with_prior announced "Choose the order of your state-based decisions.")
+          ~min:count ~max:count (List.map tasks ~f:description)
+          (fun indices -> ask announced returns losers (List.map indices ~f:(List.nth_exn tasks)))
+  in
+  collect [] [] [] (apnap_order_in_game t ~active:t.active_seat)
+;;
+
+let creature_deaths t eval =
+  (* CR 704.5f / 704.5g / 704.5h: Creature toughness <= 0 or lethal/deathtouch damage *)
+  let dying_zero_toughness = ref [] in
+  let dying_lethal_damage = ref [] in
+  List.iter t.battlefield ~f:(fun id ->
+    match find_obj t id, Map.find eval id with
+    | Some obj, Some ev
+      when (not obj.phased_out) && Evaluated_characteristics.is_creature ev ->
+      let tough = Evaluated_characteristics.effective_toughness ev in
+      if tough <= 0
+      then dying_zero_toughness := (obj, ev) :: !dying_zero_toughness
+      else if (obj.damage_marked >= tough || obj.deathtouch_damage_marked)
+              && not (Evaluated_characteristics.has_keyword ev Indestructible)
+      then dying_lethal_damage := obj :: !dying_lethal_damage
+    | _ -> ());
+  let zero_toughness_cause (obj : Cr_object.t) (ev : Evaluated_characteristics.t) =
+    let effect_matches eff = matches_filter t ~eval eff ~target_obj:obj ~target_eval:ev in
+    let best =
+      List.fold t.active_effects ~init:None ~f:(fun acc eff ->
+        match eff.modification with
+        | Modify_pt (_, dt)
+          when dt < 0 && is_effect_currently_active t eff && effect_matches eff ->
+          (match Map.find t.effect_provenance eff.id with
+           | Some (actor, source_name, stack_id) when not (Seat.equal actor obj.owner)
+             ->
+             let cand = (eff.timestamp, eff.id), (actor, source_name, stack_id) in
+             (match acc with
+              | None -> Some cand
+              | Some ((best_ts, best_id), _) ->
+                let cmp =
+                  match Int.compare eff.timestamp best_ts with
+                  | 0 -> Int.compare eff.id best_id
+                  | c -> c
+                in
+                if cmp > 0 then Some cand else acc)
+           | _ -> acc)
+        | _ -> acc)
     in
-    choose_command_zones t ~during_sba:true candidates finish
+    match best with
+    | Some (_, (actor, source_name, stack_id)) ->
+      Event.Destroy_cause.Effect { actor; source_name; stack_id }
+    | None -> Event.Destroy_cause.Combat_or_sba
+  in
+  let dying_zero_toughness_with_causes =
+    List.map !dying_zero_toughness ~f:(fun (obj, ev) ->
+      obj, zero_toughness_cause obj ev)
+  in
+  let lethal = List.map !dying_lethal_damage ~f:(fun obj ->
+    let cause =
+      match obj.last_noncombat_damage_source with
+      | Some (actor, source_name, stack_id) when not (Seat.equal actor obj.owner) ->
+        Event.Destroy_cause.Lethal_noncombat_damage { actor; source_name; stack_id }
+      | _ -> Event.Destroy_cause.Combat_or_sba
+    in
+    obj, cause)
+  in
+  dying_zero_toughness_with_causes @ lethal
+;;
+
+(* CR 704.3, 704.7–8. Decide the entire set from one snapshot. In particular
+   the legend chosen to stay can still die to lethal damage. Each permanent
+   leaves once, and all death triggers see the same pre-departure battlefield. *)
+let apply_permanent_sbas t eval losses returns losers =
+  let deaths = creature_deaths t eval in
+  let leaving = ref losers in
+  let detach = ref [] in
+  let counters = ref [] in
+  List.iter t.battlefield ~f:(fun id ->
+    let obj = obj_exn t id in
+    match Map.find eval id with
+    | Some ev when not obj.phased_out ->
+      let both = Int.min (Cr_object.counter_count obj Plus_one)
+          (Cr_object.counter_count obj Minus_one) in
+      if both > 0 then counters := (obj, both) :: !counters;
+      if (lookup_def t (Cr_object.current_face obj)).is_planeswalker
+         && Cr_object.counter_count obj Loyalty <= 0
+      then leaving := obj :: !leaving;
+      (* A Saga remains until its last chapter ability leaves the stack. *)
+      if Option.exists obj.copy_of ~f:(fun c -> String.equal c.name "The Great Work")
+      then (
+        check_chapters t obj;
+        let chapter sid label = Ids.Card_instance_id.equal id sid &&
+          String.is_prefix label ~prefix:"The Great Work — chapter" in
+        if obj.last_lore >= 3 &&
+           not (List.exists t.stack ~f:(fun i -> chapter i.source_card_id i.card_name)) &&
+           not (List.exists t.pending_triggers ~f:(fun tr -> chapter tr.source.source_id tr.label))
+        then leaving := obj :: !leaving);
+      if List.mem ev.subtypes Subtype.Aura ~equal:Subtype.equal
+      then (
+        let valid = Option.exists obj.attached_to ~f:(fun tid ->
+          Option.exists (Map.find eval tid) ~f:(fun target ->
+            Option.value_map (lookup_def t obj.oracle).aura_target ~default:true
+              ~f:(fun spec -> can_enchant t ~controller:ev.controller spec tid target))) in
+        if not valid then leaving := obj :: !leaving)
+      else Option.iter obj.attached_to ~f:(fun tid ->
+        if not (List.mem ev.subtypes Subtype.Equipment ~equal:Subtype.equal && can_equip t eval obj tid)
+        then detach := obj :: !detach)
+    | _ ->
+      Option.iter obj.attached_to ~f:(fun tid ->
+        if not (Option.exists (find_obj t tid) ~f:(fun o -> Zone.equal o.zone Battlefield))
+        then detach := obj :: !detach));
+  let victims =
+    List.stable_dedup (List.map deaths ~f:fst @ List.rev !leaving)
+      ~compare:(fun a b -> Ids.Card_instance_id.compare a.id b.id)
+  in
+  let on_departures =
+    match losses with
+    | [] -> None
+    | _ -> Some (eliminate_players t losses)
+  in
+  put_in_graveyard_together t ~returns ?on_departures ~from_destroy:false ~is_cost:false victims;
+  emit_destructions t deaths;
+  List.iter !detach ~f:(fun obj ->
+    if Zone.equal obj.zone Battlefield then attach_equipment t obj None);
+  List.iter !counters ~f:(fun (obj, both) ->
+    if Zone.equal obj.zone Battlefield then (
+      ignore (Cr_object.remove_counters obj Plus_one both : int);
+      ignore (Cr_object.remove_counters obj Minus_one both : int)));
+  not (List.is_empty losses && List.is_empty returns && List.is_empty victims
+       && List.is_empty !detach && List.is_empty !counters)
+;;
+
+let permanent_sbas t losses =
+  let eval = evaluate_battlefield t in
+  match sba_choices t eval with
+  | [] -> apply_permanent_sbas t eval losses [] []
+  | choices ->
+    collect_sba_choices t choices (fun returns losers ->
+      ignore (apply_permanent_sbas t eval losses returns losers : bool));
+    true
 ;;
 
 (** State-Based Actions (CR 704) looped to fixed point, including CR 903.9a commander
@@ -2041,10 +2255,14 @@ let run_sbas t =
         !iters
         ();
     seen_states := snap :: !seen_states;
-    changed := eliminate_losing_players t;
-    (* CR 104.2a. No surviving player makes a further choice if their last
-       opponent just lost. *)
-    if !changed then ignore (check_game_over t : Event.Game_outcome.t option);
+    changed := false;
+    let losses = losing_players t in
+    (* CR 104.2a. Do not schedule decisions after a terminal loss. *)
+    if not (List.is_empty losses) && List.length (alive_seats t) - List.length losses <= 1
+    then (
+      eliminate_players t losses ~before:(evaluate_battlefield t) ~grasps:[];
+      changed := true;
+      ignore (check_game_over t : Event.Game_outcome.t option));
     (* 2. CR 704.5d / CR 111.8: Tokens in non-battlefield zones cease to exist and reset
        to Outside_game so they can never be returned by LTB exile triggers. *)
     List.iter (all_seats t) ~f:(fun s ->
@@ -2067,189 +2285,9 @@ let run_sbas t =
       p.hand <- drop_tokens p.hand;
       p.library <- drop_tokens p.library;
       p.command_zone <- drop_tokens p.command_zone);
-    (* A departure can return an Aura and suspend its entry. Leave any
-       commander eligibility intact until that event is complete. *)
-    if Option.is_none t.outcome && not (event_in_progress t) then choose_commander_returns t (fun returns ->
-    List.iter returns ~f:(fun obj ->
-      ignore (move_object_to_zone t obj ~to_zone:Command () : Zone.t);
-      changed := true);
-    (* 4. CR 704.5q: +1/+1 and -1/-1 counters annihilate *)
-    List.iter t.battlefield ~f:(fun id ->
-      let obj = obj_exn t id in
-      let plus = Cr_object.counter_count obj Plus_one in
-      let minus = Cr_object.counter_count obj Minus_one in
-      let both = Int.min plus minus in
-      if both > 0
-      then (
-        ignore (Cr_object.remove_counters obj Plus_one both : int);
-        ignore (Cr_object.remove_counters obj Minus_one both : int);
-        changed := true));
-    let eval = evaluate_battlefield t in
-    (* 5. CR 704.5f / 704.5g / 704.5h: Creature toughness <= 0 or lethal/deathtouch damage *)
-    let dying_zero_toughness = ref [] in
-    let dying_lethal_damage = ref [] in
-    List.iter t.battlefield ~f:(fun id ->
-      match find_obj t id, Map.find eval id with
-      | Some obj, Some ev
-        when (not obj.phased_out) && Evaluated_characteristics.is_creature ev ->
-        let tough = Evaluated_characteristics.effective_toughness ev in
-        if tough <= 0
-        then dying_zero_toughness := (obj, ev) :: !dying_zero_toughness
-        else if (obj.damage_marked >= tough || obj.deathtouch_damage_marked)
-                && not (Evaluated_characteristics.has_keyword ev Indestructible)
-        then dying_lethal_damage := obj :: !dying_lethal_damage
-      | _ -> ());
-    let zero_toughness_cause (obj : Cr_object.t) (ev : Evaluated_characteristics.t) =
-      let effect_matches eff = matches_filter t ~eval eff ~target_obj:obj ~target_eval:ev in
-      let best =
-        List.fold t.active_effects ~init:None ~f:(fun acc eff ->
-          match eff.modification with
-          | Modify_pt (_, dt)
-            when dt < 0 && is_effect_currently_active t eff && effect_matches eff ->
-            (match Map.find t.effect_provenance eff.id with
-             | Some (actor, source_name, stack_id) when not (Seat.equal actor obj.owner)
-               ->
-               let cand = (eff.timestamp, eff.id), (actor, source_name, stack_id) in
-               (match acc with
-                | None -> Some cand
-                | Some ((best_ts, best_id), _) ->
-                  let cmp =
-                    match Int.compare eff.timestamp best_ts with
-                    | 0 -> Int.compare eff.id best_id
-                    | c -> c
-                  in
-                  if cmp > 0 then Some cand else acc)
-             | _ -> acc)
-          | _ -> acc)
-      in
-      match best with
-      | Some (_, (actor, source_name, stack_id)) ->
-        Event.Destroy_cause.Effect { actor; source_name; stack_id }
-      | None -> Event.Destroy_cause.Combat_or_sba
-    in
-    let dying_zero_toughness_with_causes =
-      List.map !dying_zero_toughness ~f:(fun (obj, ev) ->
-        obj, zero_toughness_cause obj ev)
-    in
-    let lethal = List.map !dying_lethal_damage ~f:(fun obj ->
-      let cause =
-        match obj.last_noncombat_damage_source with
-        | Some (actor, source_name, stack_id) when not (Seat.equal actor obj.owner) ->
-          Event.Destroy_cause.Lethal_noncombat_damage { actor; source_name; stack_id }
-        | _ -> Event.Destroy_cause.Combat_or_sba
-      in
-      obj, cause)
-    in
-    let deaths = dying_zero_toughness_with_causes @ lethal in
-    if not (List.is_empty deaths) then (
-      destroy_group t deaths;
-      changed := true);
-    (* A Saga remains until its last chapter ability leaves the stack. *)
-    List.iter t.battlefield ~f:(fun id ->
-      let o = obj_exn t id in
-      if not o.phased_out && Option.exists o.copy_of ~f:(fun c -> String.equal c.name "The Great Work")
-      then (
-        check_chapters t o;
-        let chapter sid label = Ids.Card_instance_id.equal id sid &&
-          String.is_prefix label ~prefix:"The Great Work — chapter" in
-        if o.last_lore >= 3 &&
-           not (List.exists t.stack ~f:(fun i -> chapter i.source_card_id i.card_name)) &&
-           not (List.exists t.pending_triggers ~f:(fun tr -> chapter tr.source.source_id tr.label))
-        then (
-          ignore (move_object_to_zone t o ~to_zone:Graveyard () : Zone.t);
-          changed := true)));
-    (* 5b. CR 704.5i: Planeswalkers with 0 or less loyalty go to owner's graveyard *)
-    let dying_pws =
-      List.filter_map t.battlefield ~f:(fun id ->
-        match find_obj t id with
-        | Some obj
-          when (not obj.phased_out)
-               && (lookup_def t (Cr_object.current_face obj)).is_planeswalker
-               && Cr_object.counter_count obj Loyalty <= 0 -> Some obj
-        | _ -> None)
-    in
-    List.iter dying_pws ~f:(fun obj ->
-      ignore (move_object_to_zone t obj ~to_zone:Graveyard () : Zone.t);
-      changed := true);
-    (* 6. CR 704.5m / 704.5n / 704.5p: Unattached Auras go to GY; Equipment on
-       non-creatures unattaches; objects that lose Aura/Equipment subtype or point
-       off-battlefield unattach *)
-    let eval2 = evaluate_battlefield t in
-    List.iter t.battlefield ~f:(fun id ->
-      match find_obj t id, Map.find eval2 id with
-      | Some obj, Some ev when not obj.phased_out ->
-        if List.mem ev.subtypes Subtype.Aura ~equal:Subtype.equal
-        then (
-          let attached_valid =
-            match obj.attached_to with
-            | None -> false
-            | Some tid ->
-              (match Map.find eval2 tid with
-               | None -> false
-               | Some target ->
-                 Option.value_map (lookup_def t obj.oracle).aura_target ~default:true
-                   ~f:(fun spec -> can_enchant t ~controller:ev.controller spec tid target))
-          in
-          if not attached_valid
-          then (
-            ignore (move_object_to_zone t obj ~to_zone:Graveyard () : Zone.t);
-            changed := true))
-        else if List.mem ev.subtypes Subtype.Equipment ~equal:Subtype.equal
-        then (
-          match obj.attached_to with
-          | Some tid ->
-            if not (can_equip t eval2 obj tid)
-            then (
-              attach_equipment t obj None;
-              changed := true)
-          | None -> ())
-        else (
-          (* CR 704.5p: Object that is neither an Aura nor an Equipment cannot remain
-             attached *)
-          match obj.attached_to with
-          | Some _ ->
-            attach_equipment t obj None;
-            changed := true
-          | None -> ())
-      | Some obj, _ when obj.phased_out ->
-        (* Clean any dangling attachment pointing to an object that left the battlefield
-           entirely *)
-        (match obj.attached_to with
-         | Some tid ->
-           let on_bf =
-             match find_obj t tid with
-             | Some tobj -> Zone.equal tobj.zone Battlefield
-             | None -> false
-           in
-           if not on_bf
-           then (
-             obj.attached_to <- None;
-             changed := true)
-         | None -> ())
-      | _ -> ());
-    (* 7. CR 704.5j: Legend rule (keep newest timestamp per controller + name) *)
-    let legend_groups = Hashtbl.create (module String) in
-    List.iter t.battlefield ~f:(fun id ->
-      match find_obj t id, Map.find eval2 id with
-      | Some obj, Some ev when (not obj.phased_out) && ev.is_legendary ->
-        let key = sprintf "%d:%s" (Seat.to_int ev.controller) ev.name in
-        Hashtbl.add_multi legend_groups ~key ~data:obj
-      | _ -> ());
-    Hashtbl.to_alist legend_groups
-    |> List.sort ~compare:(fun (k1, _) (k2, _) -> String.compare k1 k2)
-    |> List.iter ~f:(fun (_key, objs) ->
-      if List.length objs > 1
-      then (
-        let sorted =
-          List.sort objs ~compare:(fun a b ->
-            match Int.descending a.timestamp b.timestamp with
-            | 0 -> Ids.Card_instance_id.compare b.id a.id
-            | c -> c)
-        in
-        List.iter (List.tl_exn sorted) ~f:(fun dup ->
-          ignore (move_object_to_zone t dup ~to_zone:Graveyard () : Zone.t);
-          changed := true)));
-    if !changed then any_changed := true)
+    if Option.is_none t.outcome && permanent_sbas t losses
+    then changed := true;
+    if !changed then any_changed := true
   done;
   ignore (check_game_over t : Event.Game_outcome.t option);
   !any_changed
