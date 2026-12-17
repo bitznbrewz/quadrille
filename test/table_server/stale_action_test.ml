@@ -6,8 +6,8 @@ module P = Protocol
 
 let state t viewer = S.project_rules_state t ~viewer ~seats_readiness:[]
 
-let view t =
-  S.project_view_interned t ~catalog:(View.Card_catalog.create ()) ~viewer:(Seat 0) |> fst
+let view ?(viewer = Viewer.Seat 0) t =
+  S.project_view_interned t ~catalog:(View.Card_catalog.create ()) ~viewer |> fst
 ;;
 
 let frame t seat seq action =
@@ -22,39 +22,39 @@ let submit t seat wire =
   | _ -> failwith "Expected rules action"
 ;;
 
+let seats_with spell =
+  let catalog =
+    Quadrille_core.Catalog.load_sexp_file "../../catalogs/edh_staples.sexp"
+    |> Or_error.ok_exn
+  in
+  let deck =
+    Quadrille_core.Decklist.of_string
+      (sprintf
+         "Commander: Veyran, Voice of Duality\nDeck:\n49 Island\n49 Mountain\n1 %s\n"
+         spell)
+    |> Or_error.ok_exn
+    |> Quadrille_rules.Deck.of_decklist ~catalog
+    |> Result.ok_or_failwith
+  in
+  List.init 3 ~f:(fun seat ->
+    { S.Seat_setup.seat
+    ; name = sprintf "Seat%d" seat
+    ; bot = None
+    ; deck =
+        { Rules_deck.deck
+        ; card_art = String.Map.empty
+        ; commander_name = deck.commander.name
+        ; deck_name = deck.name
+        }
+    })
+;;
+
 let%test_unit "A response to Expressive Iteration cannot choose the next card, even \
                after restore"
   =
   Async.Thread_safe.block_on_async_exn (fun () ->
     let open Async in
-    let catalog =
-      Quadrille_core.Catalog.load_sexp_file "../../catalogs/edh_staples.sexp"
-      |> Or_error.ok_exn
-    in
-    let deck =
-      Quadrille_core.Decklist.of_string
-        "Commander: Veyran, Voice of Duality\n\
-         Deck:\n\
-         49 Island\n\
-         49 Mountain\n\
-         1 Expressive Iteration\n"
-      |> Or_error.ok_exn
-      |> Quadrille_rules.Deck.of_decklist ~catalog
-      |> Result.ok_or_failwith
-    in
-    let seats =
-      List.init 3 ~f:(fun seat ->
-        { S.Seat_setup.seat
-        ; name = sprintf "Seat%d" seat
-        ; bot = None
-        ; deck =
-            { Rules_deck.deck
-            ; card_art = String.Map.empty
-            ; commander_name = deck.commander.name
-            ; deck_name = deck.name
-            }
-        })
-    in
+    let seats = seats_with "Expressive Iteration" in
     let room_code = "stale-action" in
     let on_update ~new_logs:_ = () in
     let on_bots_changed () = () in
@@ -287,4 +287,122 @@ let%test_unit "An old Keep must not silently become the first bottom choice in a
     let%map from_log = restore { (old_state base) with steps } in
     assert (Result.is_error from_log);
     S.close t)
+;;
+
+(* Reach actual spell choices through ordinary seated actions so the replay includes every
+   step needed to restore the pending decision. *)
+let on_update ~new_logs:_ = ()
+let on_bots_changed () = ()
+let apply t seat action = submit t seat (frame t seat 1 action) |> Result.ok_or_failwith
+
+let reach_spell ~room_code spell =
+  let open Async in
+  let%bind t =
+    S.create ~room_code ~seed:15 ~seats:(seats_with spell) ~on_update ~on_bots_changed ()
+    >>| Result.ok_or_failwith
+  in
+  List.iter [ 0; 1; 2 ] ~f:(fun seat ->
+    S.set_hold_priority t ~seat true |> Result.ok_or_failwith;
+    apply t seat (Choose_option_indices { indices = [ 0 ] }));
+  let rec seek fuel =
+    if fuel = 0 then failwith ("Could not cast " ^ spell);
+    let%bind () = S.advance_until_human_or_done t in
+    let seat = (state t (Seat 0)).awaiting_seat |> Option.value_exn in
+    let continue action =
+      apply t seat action;
+      seek (fuel - 1)
+    in
+    match (state t (Seat seat)).pending_prompt with
+    | Some (Priority { choices }) ->
+      let find f =
+        List.find choices ~f:(fun c -> seat = 0 && (view t).active_player = 0 && f c.kind)
+      in
+      (match
+         find (function
+           | Cast_spell { card_name; _ } -> String.equal card_name spell
+           | _ -> false)
+       with
+       | Some c ->
+         apply t seat (Choose_legal_index { index = c.index });
+         return t
+       | None ->
+         (match
+            find (function
+              | Play_land _ -> true
+              | _ -> false)
+          with
+          | None -> continue (Pass { standing_yield = None })
+          | Some c -> continue (Choose_legal_index { index = c.index })))
+    | Some (Declare_attackers _) -> continue (Declare_attackers { assignments = [] })
+    | Some (Choose_options { header; min_choices; _ })
+      when String.is_prefix header ~prefix:"Cleanup" ->
+      continue (Choose_option_indices { indices = List.init min_choices ~f:Fn.id })
+    | prompt -> raise_s [%message "Unexpected prompt" (prompt : P.Rules_prompt.t option)]
+  in
+  seek 500
+;;
+
+let rec next_choice t =
+  let open Async in
+  let%bind () = S.advance_until_human_or_done t in
+  let seat = (state t (Seat 0)).awaiting_seat |> Option.value_exn in
+  match (state t (Seat seat)).pending_prompt with
+  | Some (Priority _) ->
+    assert (not (List.is_empty (view t).stack));
+    apply t seat (Pass { standing_yield = None });
+    next_choice t
+  | Some (Choose_options { header; options; _ }) -> return (seat, header, options)
+  | prompt ->
+    raise_s [%message "Expected spell choice" (prompt : P.Rules_prompt.t option)]
+;;
+
+let%test_unit "Gifts Ungiven reveals the final cards to all seats and spectators through \
+               restore"
+  =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let room_code = "gifts-reveal" in
+    let%bind t = reach_spell ~room_code "Gifts Ungiven" in
+    let check t expected =
+      List.iter [ Viewer.Seat 0; Seat 1; Seat 2; Spectator ] ~f:(fun viewer ->
+        let v = view t ~viewer in
+        [%test_eq: string list] expected v.alerts;
+        assert (Option.is_none v.library_view))
+    in
+    let select name =
+      let%map seat, header, options = next_choice t in
+      assert (seat = 0 && String.is_prefix header ~prefix:"Gifts Ungiven");
+      check t [];
+      let index =
+        List.findi_exn options ~f:(fun _ text -> String.is_prefix text ~prefix:name)
+        |> fst
+      in
+      apply t 0 (Choose_option_indices { indices = [ index ] })
+    in
+    let%bind () = select "Mountain" in
+    let%bind () = select "Island" in
+    let%bind seat, _, options = next_choice t in
+    assert (seat <> 0 && List.length options = 2);
+    let shown = [ "Seat0 revealed Island, Mountain." ] in
+    check t shown;
+    let snapshot = S.export_persisted_state t in
+    S.close t;
+    let%bind restored =
+      S.restore ~room_code ~persisted:snapshot ~on_update ~on_bots_changed ()
+      >>| Result.ok_or_failwith
+    in
+    let%bind again, _, same = next_choice restored in
+    [%test_eq: int * string list] (seat, options) (again, same);
+    check restored shown;
+    apply restored again (Choose_option_indices { indices = [ 0; 1 ] });
+    let%bind owner, _, order = next_choice restored in
+    assert (owner = 0 && List.length order = 2);
+    check restored shown;
+    apply restored owner (Choose_option_indices { indices = [ 1; 0 ] });
+    let%map () = S.advance_until_human_or_done restored in
+    check restored [];
+    let journal = S.export_replay_journal restored in
+    ignore
+      (S.verify_replay_journal ~check_invariants:true journal |> Result.ok_or_failwith);
+    S.close restored)
 ;;

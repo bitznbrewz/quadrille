@@ -43,7 +43,6 @@ let revealed t viewer =
   let shown = (Cr_engine.project_for_seat t viewer).privately_revealed_to_me in
   List.filter_map shown ~f:(fun (owner, c) ->
     Option.some_if (Seat.equal owner Seat_0) c.instance_id)
-  |> List.sort ~compare:Ids.Card_instance_id.compare
 ;;
 
 let%test_unit "CR 701.20, 701.23. The search stays private until all four different \
@@ -57,7 +56,7 @@ let%test_unit "CR 701.20, 701.23. The search stays private until all four differ
   and d = top t Seat_0 "Shivan Dragon" in
   let selected = [ a; b; c; d ] in
   let check cards =
-    List.iter [ Seat.Seat_1; Seat_2; Seat_3 ] ~f:(fun s ->
+    List.iter [ Seat.Seat_0; Seat_1; Seat_2; Seat_3 ] ~f:(fun s ->
       [%test_eq: Ids.Card_instance_id.t list]
         (List.sort (ids cards) ~compare:Ids.Card_instance_id.compare)
         (revealed t s))

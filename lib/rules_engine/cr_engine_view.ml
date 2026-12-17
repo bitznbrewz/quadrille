@@ -417,18 +417,25 @@ let project_for_seat t for_seat : View.Seat_view.t =
       ({ instance_id = id; oracle = c.oracle } : View.Hand_card_view.t))
   in
   let privately_revealed_to_me =
-    let top =
-      List.map (Option.to_list (visible_library_top t for_seat)) ~f:(fun obj ->
-        for_seat, ({ instance_id = obj.id; oracle = obj.oracle } : View.Hand_card_view.t))
+    let show owner (obj : Cr_object.t) =
+      owner, ({ instance_id = obj.id; oracle = obj.oracle } : View.Hand_card_view.t)
     in
-    top @
+    let top = visible_library_top t for_seat in
+    let library owner =
+      (* CR 401.2, 701.20. Reveal the cards, never their library order.
+         The player's own top card may already be visible by permission. *)
+      List.filter (player t owner).library ~f:(fun id ->
+        Card.Visibility.is_visible_to (obj_exn t id).visibility for_seat
+        && not (Option.exists top ~f:(fun obj -> Ids.Card_instance_id.equal id obj.id)))
+      |> List.sort ~compare:Ids.Card_instance_id.compare
+      |> List.map ~f:(fun id -> show owner (obj_exn t id))
+    in
+    List.map (Option.to_list top) ~f:(show for_seat) @ library for_seat @
     List.concat_map (opponents_in_game t for_seat) ~f:(fun opp ->
-      let opp_p = player t opp in
-      List.filter_map (opp_p.hand @ opp_p.library) ~f:(fun id ->
+      List.filter_map (player t opp).hand ~f:(fun id ->
         let c = obj_exn t id in
-        if Card.Visibility.is_visible_to c.visibility for_seat
-        then Some (opp, ({ instance_id = id; oracle = c.oracle } : View.Hand_card_view.t))
-        else None))
+        Option.some_if (Card.Visibility.is_visible_to c.visibility for_seat) (show opp c))
+      @ library opp)
   in
   { game_id = t.game_id
   ; for_seat

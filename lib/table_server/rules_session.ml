@@ -1528,7 +1528,19 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
                    t.commander_names.(P_seat.to_int src))
             else None)
         in
-        life_a @ cmd_a)
+        (* A reveal such as Gifts Ungiven is public until the cards move.
+           Library positions, private looks and pending searches stay hidden. *)
+        let revealed =
+          Cr_engine.Inspect.library t.engine ps
+          |> List.filter_map ~f:(fun obj ->
+            Option.some_if (P_card.Visibility.equal obj.visibility Public) obj.oracle.name)
+          |> List.sort ~compare:String.compare
+        in
+        let library_a =
+          if List.is_empty revealed then []
+          else [ sprintf "%s revealed %s." name (String.concat ~sep:", " revealed) ]
+        in
+        life_a @ cmd_a @ library_a)
     in
     finish_alert @ seat_alerts
   in
