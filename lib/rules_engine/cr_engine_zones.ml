@@ -915,6 +915,12 @@ let destination ~rules (obj : Cr_object.t) to_zone =
   | _ -> to_zone
 ;;
 
+let graveyard_arrival t owner =
+  fire_triggers_for_event t ~event:On_card_put_into_opp_gy
+    ~controller_filter:(fun c -> not (Seat.equal c owner))
+    ~affected_seat:(Some owner) ()
+;;
+
 let move_one
   t
   ~before
@@ -927,6 +933,7 @@ let move_one
   ?prepared_destination
   ?(return_commander = false)
   ?(on_grasp_leave = fun id -> return_grasp_exiles t [ id ])
+  ?(on_graveyard = graveyard_arrival t)
   ()
   =
   let from_zone = obj.zone in
@@ -983,14 +990,7 @@ let move_one
    | Battlefield -> t.battlefield <- obj.id :: t.battlefield
    | Graveyard ->
      owner_p.graveyard <- obj.id :: owner_p.graveyard;
-     if not obj.is_token
-     then
-       fire_triggers_for_event
-         t
-         ~event:On_card_put_into_opp_gy
-         ~controller_filter:(fun c -> not (Seat.equal c obj.owner))
-         ~affected_seat:(Some obj.owner)
-         ()
+     if not obj.is_token then on_graveyard obj.owner
    | Exile -> owner_p.exile <- obj.id :: owner_p.exile
    | Command -> owner_p.command_zone <- obj.id :: owner_p.command_zone
    | Stack | Outside_game -> ());
@@ -1122,10 +1122,15 @@ let choose_command_zones t candidates finish =
 let move_group t ~before ?on_departures moves ~f =
   let grasps = ref [] in
   let on_grasp_leave id = grasps := id :: !grasps in
+  let arrivals = ref [] in
+  let on_graveyard owner = arrivals := owner :: !arrivals in
   let control_ended = List.fold moves ~init:false ~f:(fun changed move ->
-    let _, ended = f ~on_grasp_leave move in
+    let _, ended = f ~on_grasp_leave ~on_graveyard move in
     ended || changed)
   in
+  (* CR 603.6c, 603.10a. "From anywhere" triggers check after the
+     whole move. A dying source cannot see earlier cards in the group. *)
+  List.iter (List.rev !arrivals) ~f:(graveyard_arrival t);
   match on_departures with
   | Some finish -> finish ~before ~grasps:!grasps
   | None ->
@@ -1154,9 +1159,9 @@ let move_cards t ?(to_top = true) ?(is_cost = false) moves =
     in
     graveyard_departures t
       (List.filter_map moves ~f:(fun (obj, zone) -> Option.some_if (not (Zone.equal zone Graveyard)) obj));
-    move_group t ~before moves ~f:(fun ~on_grasp_leave ((obj : Cr_object.t), to_zone) ->
+    move_group t ~before moves ~f:(fun ~on_grasp_leave ~on_graveyard ((obj : Cr_object.t), to_zone) ->
       let return_commander = List.exists returns ~f:(fun o -> Ids.Card_instance_id.equal o.id obj.id) in
-      move_one t ~before obj ~to_zone ~to_top ~is_cost ~return_commander ~on_grasp_leave ()))
+      move_one t ~before obj ~to_zone ~to_top ~is_cost ~return_commander ~on_grasp_leave ~on_graveyard ()))
 ;;
 
 let matches_filter t ~eval eff ~target_obj ~target_eval =
@@ -1963,9 +1968,9 @@ let put_in_graveyard_together t ?(returns = []) ?on_departures ~from_destroy ~is
       obj, dest)
     in
     return_commanders ();
-    move_group t ~before ?on_departures moves ~f:(fun ~on_grasp_leave (obj, dest) ->
+    move_group t ~before ?on_departures moves ~f:(fun ~on_grasp_leave ~on_graveyard (obj, dest) ->
       move_one t ~before obj ~to_zone:Graveyard ~from_destroy ~is_cost
-        ~prepared_destination:dest ~on_grasp_leave ()))
+        ~prepared_destination:dest ~on_grasp_leave ~on_graveyard ()))
 ;;
 
 let sacrifice_together t ?(is_cost = false) victims =
