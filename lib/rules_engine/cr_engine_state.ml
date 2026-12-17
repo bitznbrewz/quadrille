@@ -250,7 +250,7 @@ type player_state =
   ; mutable noncombat_damage_dealt_to_opps_this_turn : int
   ; mutable approaches_cast_this_game : int
   ; mutable teferis_protection_active : bool
-  ; mutable no_max_hand_size_forever : bool
+  ; mutable no_max_hand_size_since : int option
   ; mutable emry_castable_artifacts : Ids.Card_instance_id.Set.t
   ; mutable denial_draws : (Ids.Card_instance_id.t * bool) list
   ; mutable locust_returns : (Ids.Card_instance_id.t * int) list

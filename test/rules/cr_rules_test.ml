@@ -1878,6 +1878,14 @@ let pass_until_phase_or_prompt eng ~stop_on =
          | Choose_options { header; min_choices; _ }
            when String.is_prefix header ~prefix:"Order your triggers" ->
            order_triggers eng seat min_choices
+         | Choose_options { header; min_choices; max_choices; options }
+           when String.is_prefix header ~prefix:"Cleanup —" ->
+           [%test_eq: Phase.t] Cleanup (Cr_engine.Inspect.phase eng);
+           [%test_eq: Seat.t] seat (Cr_engine.Inspect.active_seat eng);
+           [%test_eq: int] min_choices max_choices;
+           [%test_eq: int] (List.length options) (List.length (Cr_engine.Inspect.hand eng seat));
+           Cr_engine.apply_action eng seat (Choose_option_indices (List.init min_choices ~f:Fn.id))
+           |> Result.ok_or_failwith
          | Choose_options _ ->
            Cr_engine.apply_action eng seat (Choose_option_indices [ 0 ])
            |> Result.ok_or_failwith);

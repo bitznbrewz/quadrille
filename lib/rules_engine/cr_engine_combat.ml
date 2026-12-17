@@ -396,33 +396,27 @@ let next_turn t =
   choose []
 ;;
 
-let cleanup t =
-  (* Max hand size check for active player *)
-  let act = t.active_seat in
-  let act_p = player t act in
-  let no_max =
-    act_p.no_max_hand_size_forever
-    || has_active_static t ~controller:act (function
-      | No_max_hand_size -> true
-      | _ -> false)
-    || has_active_perm_named t "Folio of Fancies"
+(* CR 402.2, 613.11. Setting a maximum and removing it both change
+   the game rules. The most recent applicable effect wins. *)
+let maximum_hand_size t seat =
+  let initial =
+    match (player t seat).no_max_hand_size_since with
+    | None -> -1, 7
+    | Some timestamp -> timestamp, Int.max_value
   in
-  let max_hand =
-    if no_max
-    then Int.max_value
-    else if has_active_static t ~controller:act (function
-              | Max_hand_size_twenty -> true
-              | _ -> false)
-    then 20
-    else 7
-  in
-  while List.length act_p.hand > max_hand do
-    match List.rev act_p.hand with
-    | [] -> ()
-    | dropped_id :: _ ->
-      ignore
-        (move_object_to_zone t (obj_exn t dropped_id) ~to_zone:Graveyard () : Zone.t)
-  done;
+  Map.fold (evaluate_battlefield t) ~init:initial ~f:(fun ~key:id ~data:ev ((ts, _) as prev) ->
+    let obj = obj_exn t id in
+    if obj.phased_out || ev.abilities_removed || obj.timestamp < ts then prev
+    else
+      List.fold (lookup_def t (Cr_object.current_face obj)).statics ~init:prev ~f:(fun best -> function
+        | No_max_hand_size when Seat.equal ev.controller seat || String.equal ev.name "Folio of Fancies" ->
+          obj.timestamp, Int.max_value
+        | Max_hand_size_twenty when Seat.equal ev.controller seat -> obj.timestamp, 20
+        | _ -> best))
+  |> snd
+;;
+
+let end_turn_effects t =
   (* CR 514.2. Damage and turn-limited effects end simultaneously. *)
   Array.iter t.players ~f:(fun p ->
     p.great_work_access <- false;
@@ -492,6 +486,30 @@ let finish_turn t =
        ignore
          (emit t (Turn_started { turn = t.turn; active = next_seat })
           : Ids.Event_seq.t))
+;;
+
+(* CR 514.1–3. Discard first, before expiring effects or checking SBAs.
+   If cleanup needs priority the next empty-stack pass repeats the step. *)
+let cleanup t =
+  let seat = t.active_seat in
+  let p = player t seat in
+  let excess = List.length p.hand - maximum_hand_size t seat in
+  t.cleanup_priority <- false;
+  if p.alive && excess > 0 then (
+    let header =
+      if excess = 1 then "Cleanup — choose a card to discard."
+      else sprintf "Cleanup — discard %d cards in graveyard order, top first." excess
+    in
+    (* Oldest first preserves the deterministic pilot's prior selections.
+       Every physical card remains available to the player. *)
+    choose_cards ~suspend_sbas:true t seat header ~min:excess ~max:excess (List.rev p.hand)
+      (fun ids ->
+        (* CR 404.3. Graveyard insertion puts each card on top. *)
+        move_cards t (List.rev_map ids ~f:(fun id -> obj_exn t id, Zone.Graveyard))));
+  after_choice t (fun () ->
+    t.cleanup_priority <- end_turn_effects t;
+    if t.cleanup_priority then t.priority_seat <- first_priority_seat t
+    else if Option.is_none t.outcome then finish_turn t)
 ;;
 
 let advance_phase t =
@@ -604,12 +622,8 @@ let advance_phase t =
          run_sbas_and_flush t
        | _ -> ())
     | None ->
-      (* CR 514.3a. If cleanup needed priority, passing on the empty
-         stack repeats cleanup before the next turn can begin. *)
       t.consecutive_passes <- 0;
-      t.cleanup_priority <- cleanup t;
-      if t.cleanup_priority then t.priority_seat <- first_priority_seat t
-      else if Option.is_none t.outcome then finish_turn t)
+      cleanup t)
 ;;
 
 let perform_untap_step t =

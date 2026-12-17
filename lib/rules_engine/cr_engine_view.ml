@@ -538,7 +538,7 @@ let empty_unseated_player () : player_state =
   ; noncombat_damage_dealt_to_opps_this_turn = 0
   ; approaches_cast_this_game = 0
   ; teferis_protection_active = false
-  ; no_max_hand_size_forever = false
+  ; no_max_hand_size_since = None
   ; emry_castable_artifacts = Ids.Card_instance_id.Set.empty
   ; denial_draws = []; locust_returns = []; hexproof_this_turn = false; rad_counters = 0
   ; experience_counters = 0
@@ -639,7 +639,7 @@ let create
               ; noncombat_damage_dealt_to_opps_this_turn = 0
               ; approaches_cast_this_game = 0
               ; teferis_protection_active = false
-              ; no_max_hand_size_forever = false
+              ; no_max_hand_size_since = None
               ; emry_castable_artifacts = Ids.Card_instance_id.Set.empty
               ; denial_draws = []; locust_returns = []; hexproof_this_turn = false; rad_counters = 0
               ; experience_counters = 0

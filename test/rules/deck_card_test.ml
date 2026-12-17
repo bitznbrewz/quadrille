@@ -592,7 +592,9 @@ let%test_unit "Roiling Vortex stops only opponents' life gain until cleanup, eve
     gain seat;
     assert (I.life t seat = 40));
   I.set_phase t ~active:Seat_0 Cleanup;
-  ignore (Cr_engine.advance t : Engine_intf.Step_result.t);
+  let options = Cleanup_discard_test.cleanup_options t ~count:1 in
+  action t (Choose_option_indices [ Cleanup_discard_test.discard_index options source ]);
+  [%test_eq: Zone.t] Graveyard source.zone;
   gain Seat_1;
   assert (I.life t Seat_1 = 42)
 ;;

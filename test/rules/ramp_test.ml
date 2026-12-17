@@ -73,6 +73,10 @@ let%test_unit "Explore draws one and allows exactly two land plays in either ord
     (* Let cleanup and the turn boundary actually run, with the same active seat. *)
     I.grant_extra_turn t Seat_0;
     Card_mechanic_test.advance_to t End_step;
+    let options = Cleanup_discard_test.cleanup_options t ~count:2 in
+    let fillers = List.filter_mapi options ~f:(fun i label ->
+      Option.some_if (String.is_prefix label ~prefix:"Filler") i) in
+    action t (Choose_option_indices (List.take fillers 2));
     Card_mechanic_test.advance_to t Precombat_main;
     play_land t third;
     assert (Zone.equal third.zone Battlefield);

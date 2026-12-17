@@ -1365,7 +1365,7 @@ let rec resolve_effect
   | Sea_gate_restoration ->
     let n = List.length p.hand + 1 in
     draw n;
-    after_choice t (fun () -> p.no_max_hand_size_forever <- true);
+    after_choice t (fun () -> p.no_max_hand_size_since <- Some (next_ts t));
     sprintf "Sea Gate Restoration: drew %d cards" n
   | Approach_of_the_second_sun ->
     let cast_from_hand =

@@ -918,6 +918,9 @@ let%test_unit "514.3a — Khârn lost to expiring Reins gives priority during cl
   expect_priority t Seat_0 Cleanup;
   check_controller t kharn Seat_1;
   [%test_eq: string list] (I.stack_labels t) [ "Khârn Sigil of Corruption" ];
+  let options = Cleanup_discard_test.cleanup_options t ~count:2 in
+  [%test_eq: int] 9 (List.length options);
+  action t (Choose_option_indices [ 0; 1 ]);
   advance_to t Upkeep;
   [%test_eq: Seat.t] (I.active_seat t) Seat_1;
   [%test_eq: int] (List.length (I.hand t Seat_0)) 7

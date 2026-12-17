@@ -3275,3 +3275,171 @@ let%expect_test "Codex Cycle 2 regressions: H1 post-corrupt survival, H2 archive
     c2_h1=true c2_h2_blocked=true c2_h2_retried=true c2_h3=true c2_m6_ver=true c2_m6_exact=true c2_m8=true c2_m9=true
     |}]
 ;;
+
+let%test_unit "Cleanup restores the same private choice, then replays the selected \
+               physical card"
+  =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let module Session = Rules_session in
+    let room_code = "cleanup-reconnect" in
+    let on_update ~new_logs:_ = () in
+    let on_bots_changed () = () in
+    (* Three humans give seat 0 a first draw. Identical Islands give us legal duplicate
+       names and no copies in other hands. Use only recorded actions so a new session can
+       reproduce the pending choice. *)
+    let seats =
+      List.take Quadrille_rules.Sample_decks.default_pod 3
+      |> List.mapi ~f:(fun seat (_, deck) ->
+        let deck =
+          if seat <> 0
+          then deck
+          else (
+            let island =
+              List.find_exn deck.mainboard ~f:(fun c -> String.equal c.name "Island")
+            in
+            { deck with mainboard = List.init 99 ~f:(fun _ -> island) })
+        in
+        { Session.Seat_setup.seat
+        ; name = sprintf "Seat_%d" seat
+        ; deck =
+            { Rules_deck.deck
+            ; card_art = String.Map.empty
+            ; commander_name = deck.commander.name
+            ; deck_name = deck.name
+            }
+        ; bot = None
+        })
+    in
+    let state t viewer = Session.project_rules_state ~viewer ~seats_readiness:[] t in
+    let project t viewer =
+      Session.project_view_interned ~catalog:(View.Card_catalog.create ()) ~viewer t
+    in
+    let player (view : View.t) = List.find_exn view.players ~f:(fun p -> p.seat = 0) in
+    let apply t seat action =
+      Session.apply_human_action t ~seat action |> Result.ok_or_failwith
+    in
+    let verify t =
+      let journal = Session.export_replay_journal t in
+      let report =
+        Session.verify_replay_journal ~check_invariants:true journal
+        |> Result.ok_or_failwith
+      in
+      [%test_eq: string] journal.final_event_digest report.digest;
+      report.digest
+    in
+    let rec seek_cleanup t fuel =
+      if fuel <= 0 then failwith "Did not reach the first cleanup";
+      let%bind () = Session.advance_until_human_or_done t in
+      let view, _ = project t (Seat 0) in
+      [%test_eq: int] 0 view.active_player;
+      let seat = (state t (Seat 0)).awaiting_seat |> Option.value_exn in
+      let prompt = (state t (Seat seat)).pending_prompt |> Option.value_exn in
+      let continue action =
+        apply t seat action;
+        seek_cleanup t (fuel - 1)
+      in
+      match prompt with
+      | Priority _ -> continue (Pass { standing_yield = None })
+      | Declare_attackers _ -> continue (Declare_attackers { assignments = [] })
+      | Declare_blockers _ -> continue (Declare_blockers { assignments = [] })
+      | Choose_options { min_choices = 1; max_choices = 1; options; _ } ->
+        [%test_eq: Step.t] Cleanup view.step;
+        [%test_eq: int] 0 seat;
+        [%test_eq: int] 8 (List.length options);
+        return options
+      | _ ->
+        raise_s
+          [%message
+            "Unexpected decision before cleanup" (prompt : Protocol.Rules_prompt.t)]
+    in
+    let assert_private t =
+      List.iter [ Viewer.Seat 1; Seat 2; Spectator ] ~f:(fun viewer ->
+        let rules = state t viewer in
+        [%test_eq: int option] (Some 0) rules.awaiting_seat;
+        assert (Option.is_none rules.pending_prompt);
+        assert (List.is_empty rules.playable_card_ids);
+        let view, card_catalog = project t viewer in
+        let active = player view in
+        [%test_eq: int] 8 active.hand_count;
+        assert (List.is_empty active.hand);
+        assert (List.is_empty active.revealed_hand_cards);
+        assert (List.is_empty active.graveyard);
+        let fresh_view =
+          Protocol.Server_msg.View
+            { version = Session.version t
+            ; can_undo = false
+            ; ack_seq = None
+            ; catalog_reset = true
+            ; card_catalog
+            ; log_reset = true
+            ; view
+            ; log = Session.full_log_for_viewer t viewer
+            ; events = []
+            }
+        in
+        List.iter [ fresh_view; Rules_state rules ] ~f:(fun msg ->
+          let wire = Protocol.encode_server_msg msg in
+          assert (not (String.is_substring wire ~substring:"Island"))))
+    in
+    let%bind session =
+      Session.create ~room_code ~seed:514 ~seats ~on_update ~on_bots_changed ()
+      >>| Result.ok_or_failwith
+    in
+    let%bind () = Session.advance_until_human_or_done session in
+    List.iter [ 0; 1; 2 ] ~f:(fun seat ->
+      Session.set_hold_priority session ~seat true |> Result.ok_or_failwith;
+      apply session seat (Choose_option_indices { indices = [ 0 ] }));
+    let%bind options = seek_cleanup session 100 in
+    let before = state session (Seat 0) in
+    let before_view, _ = project session (Seat 0) in
+    let hand_ids = List.map (player before_view).hand ~f:(fun obj -> obj.id) in
+    [%test_eq: int] 8 (List.length hand_ids);
+    assert (not (List.contains_dup options ~compare:String.compare));
+    let selected = List.last_exn hand_ids in
+    let index =
+      List.findi options ~f:(fun _ label ->
+        String.is_substring label ~substring:"Island"
+        && String.is_suffix label ~suffix:(sprintf "(#%d)" selected))
+      |> Option.value_exn
+      |> fst
+    in
+    assert_private session;
+    let digest = verify session in
+    let persisted =
+      Session.export_persisted_state session
+      |> Session.Persisted_state.yojson_of_t
+      |> Session.Persisted_state.t_of_yojson
+    in
+    Session.close session;
+    let%bind restored =
+      Session.restore ~room_code ~persisted ~on_update ~on_bots_changed ()
+      >>| Result.ok_or_failwith
+    in
+    let%bind () = Session.advance_until_human_or_done restored in
+    [%test_eq: string] digest (verify restored);
+    [%test_eq: Protocol.Rules_state_view.t] before (state restored (Seat 0));
+    let restored_view, _ = project restored (Seat 0) in
+    [%test_eq: View.t] before_view restored_view;
+    assert_private restored;
+    let discard = Protocol.Rules_action.Choose_option_indices { indices = [ index ] } in
+    assert (Result.is_error (Session.apply_human_action restored ~seat:1 discard));
+    [%test_eq: Protocol.Rules_state_view.t] before (state restored (Seat 0));
+    assert_private restored;
+    apply restored 0 discard;
+    let%bind () = Session.advance_until_human_or_done restored in
+    let after, _ = project restored (Seat 0) in
+    [%test_eq: int] 1 after.active_player;
+    [%test_eq: int list]
+      (List.filter hand_ids ~f:(fun id -> id <> selected))
+      (List.map (player after).hand ~f:(fun obj -> obj.id));
+    let public, _ = project restored Spectator in
+    [%test_eq: int] 7 (player public).hand_count;
+    assert (List.is_empty (player public).hand);
+    [%test_eq: int list]
+      [ selected ]
+      (List.map (player public).graveyard ~f:(fun obj -> obj.id));
+    ignore (verify restored : string);
+    Session.close restored;
+    return ())
+;;
