@@ -211,7 +211,20 @@ let choose_modes t ~seat ~stack_id ~is_instant ~header ~min ~max modes =
             sprintf "%s (#%d)" (Cr_object.current_face (obj_exn t id)).name (Ids.Card_instance_id.to_int id)
           | Player s -> Seat.to_string s
           | Stack_item sid ->
-            (List.find_exn t.stack ~f:(fun i -> Ids.Stack_item_id.equal sid i.stack_id)).card_name
+            let item = List.find_exn t.stack ~f:(fun i -> Ids.Stack_item_id.equal sid i.stack_id) in
+            if List.exists t.stack ~f:(fun other ->
+              String.equal other.card_name item.card_name
+              && not (Ids.Stack_item_id.equal other.stack_id sid))
+            then (
+              let target =
+                match item.target with
+                | Some (Player seat) -> " targeting " ^ Seat.to_string seat
+                | Some (Permanent id) -> sprintf " targeting #%d" (Ids.Card_instance_id.to_int id)
+                | Some (Stack_item id) -> sprintf " targeting stack #%d" (Ids.Stack_item_id.to_int id)
+                | None -> ""
+              in
+              sprintf "%s (stack #%d)%s" item.card_name (Ids.Stack_item_id.to_int sid) target)
+            else item.card_name
         in
         choose_one t seat "Choose a target for the selected mode"
           (List.map candidates ~f:describe) (fun i -> set_targets [ List.nth_exn candidates i ]))

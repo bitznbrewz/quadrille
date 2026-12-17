@@ -181,3 +181,75 @@ let%test_unit "CR 707.10c. Keep a redirected target after it leaves play" =
   settle t;
   [%test_eq: int] 40 (I.life t Seat_1)
 ;;
+
+let stack t seat =
+  List.map (Cr_engine.project_for_seat t seat).stack ~f:(fun o -> o.card_name)
+;;
+
+let choose t name = Cr_rules_test.Activation_test.choose t [ name ]
+
+let redirect_case index =
+  let t, spell = prepare ~prior:2 () in
+  let trick = hand t Seat_0 "Untimely Malfunction" in
+  I.add_mana t Seat_0 (Color R) 2;
+  cast t Seat_0 spell ~target:(Player Seat_1);
+  pick t "Seat_2";
+  pick t "Seat_3";
+  labels t [ copy; copy; shot ];
+  cast t Seat_0 trick;
+  choose t "Redirect";
+  let opts =
+    match decision t with
+    | Seat_0, Choose_options { options; _ } -> options
+    | _, p -> raise_s [%message "Missing selected mode" (p : Action.Prompt_kind.t)]
+  in
+  act t Seat_0 (Choose_option_indices [ index ]);
+  ignore (until t (fun () -> false) : Seat.t * Action.Prompt_kind.t);
+  choose t "Seat_0";
+  settle t;
+  Cr_engine.invariant t;
+  [%test_eq: int] 39 (I.life t Seat_0);
+  [%test_eq: int] (if index = 2 then 40 else 39) (I.life t Seat_1);
+  [%test_eq: int] (if index = 1 then 40 else 39) (I.life t Seat_2);
+  [%test_eq: int] (if index = 0 then 34 else 33) (I.life t Seat_3);
+  opts
+;;
+
+let%test_unit "Redirecting the top copy, lower copy or original changes exactly that \
+               spell."
+  =
+  List.iter [ 0; 1; 2 ] ~f:(fun i -> ignore (redirect_case i : string list))
+;;
+
+let%test_unit "Untimely Malfunction can distinguish two different copied spells by label."
+  =
+  let opts = redirect_case 0 in
+  assert (not (List.contains_dup opts ~compare:String.compare));
+  assert (String.is_substring (List.nth_exn opts 0) ~substring:"Seat_3");
+  assert (String.is_substring (List.nth_exn opts 1) ~substring:"Seat_2")
+;;
+
+let%test_unit "CR 405.2 and 608.2n. The first copy is above the resolving Storm ability \
+               while choosing the second."
+  =
+  let t, spell = prepare ~prior:2 () in
+  cast t Seat_0 spell ~target:(Player Seat_1);
+  labels t [ storm; shot ];
+  pick t "Seat_2";
+  let a = stack t Seat_0
+  and b = stack t Seat_1 in
+  let before = decision t in
+  assert (Result.is_error (Cr_engine.apply_action t Seat_1 (Choose_option_indices [ 0 ])));
+  assert (
+    Result.is_error (Cr_engine.apply_action t Seat_0 (Choose_option_indices [ 999 ])));
+  [%test_eq: Seat.t * Action.Prompt_kind.t] before (decision t);
+  [%test_eq: string list] a (stack t Seat_0);
+  pick t "Seat_3";
+  labels t [ copy; copy; shot ];
+  settle t;
+  [%test_eq: int] 39 (I.life t Seat_1);
+  [%test_eq: int] 39 (I.life t Seat_2);
+  [%test_eq: int] 33 (I.life t Seat_3);
+  [%test_eq: string list] a b;
+  [%test_eq: string list] [ copy; storm; shot ] a
+;;

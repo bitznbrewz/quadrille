@@ -22,7 +22,15 @@ let visible_stack t =
     (match item.kind with
      | Spell { obj_id; is_copy = false; _ } when not (Zone.equal (obj_exn t obj_id).zone Stack) ->
        t.stack
-     | Spell _ | Triggered _ | Activated _ -> item :: t.stack)
+     | Spell _ | Triggered _ | Activated _ ->
+       (* CR 405.2, 608.2n. New items, such as earlier Storm copies,
+          already sit above the resolving ability. Stack IDs are assigned
+          in placement order and survive retargeting. *)
+       let above, below =
+         List.split_while t.stack ~f:(fun other ->
+           Ids.Stack_item_id.(other.stack_id > item.stack_id))
+       in
+       above @ (item :: below))
   | _ -> t.stack
 ;;
 
