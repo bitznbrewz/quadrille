@@ -291,6 +291,9 @@ module Cr_object : sig
             A permanent can enter under a player other than its owner. *)
     ; mutable zone : Zone.t
     ; mutable timestamp : Timestamp.t
+        (** Time of the most recent zone change. This identifies the object
+            for pending targets, sources and resolved control effects. *)
+    ; mutable refreshed_timestamp : Timestamp.t option [@sexp.option]
     ; is_commander : bool
     ; is_token : bool
     ; intrinsic_keywords : Cr_keyword.t list [@default []] [@sexp_drop_default.equal]
@@ -332,6 +335,9 @@ module Cr_object : sig
     }
   [@@deriving sexp]
 
+  (** CR 613.7d–g. An attachment, face change or transformation can
+      update the timestamp of a permanent without changing its identity. *)
+  val layer_timestamp : t -> Timestamp.t
   val current_face : t -> Card.Oracle_card.t
   val base_controller : t -> Seat.t
   val counter_count : t -> Counter_kind.t -> int

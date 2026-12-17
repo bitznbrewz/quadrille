@@ -54,7 +54,7 @@ let static_effects_for_object
     { id = base_id + offset
     ; source_id = Some obj.id
     ; source_controller = ctrl
-    ; timestamp = obj.timestamp
+    ; timestamp = Cr_object.layer_timestamp obj
     ; duration = While_source_on_battlefield
     ; filter
     ; modification
@@ -226,7 +226,7 @@ let eval_cache_key_now t : eval_cache_key =
           { id
           ; controller = Cr_object.base_controller o
           ; owner = o.owner
-          ; timestamp = o.timestamp
+          ; timestamp = Cr_object.layer_timestamp o
           ; tapped = o.tapped
           ; phased_out = o.phased_out
           ; suspected = o.suspected

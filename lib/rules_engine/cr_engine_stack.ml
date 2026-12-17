@@ -866,6 +866,7 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
        match payment, eff with
        | _, Turn_face_up ->
          obj.face_down <- false;
+         obj.refreshed_timestamp <- Some (next_ts t);
          obj.copy_of <- None;
          (* CR 708.8. Keep any types granted while face down. *)
          obj.subtypes <- (lookup_def t obj.oracle).subtypes @ obj.subtypes;

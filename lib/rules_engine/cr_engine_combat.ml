@@ -415,12 +415,13 @@ let maximum_hand_size t seat =
   in
   Map.fold (evaluate_battlefield t) ~init:initial ~f:(fun ~key:id ~data:ev ((ts, _) as prev) ->
     let obj = obj_exn t id in
-    if obj.phased_out || ev.abilities_removed || obj.timestamp < ts then prev
+    let stamp = Cr_object.layer_timestamp obj in
+    if obj.phased_out || ev.abilities_removed || stamp < ts then prev
     else
       List.fold (lookup_def t (Cr_object.current_face obj)).statics ~init:prev ~f:(fun best -> function
         | No_max_hand_size when Seat.equal ev.controller seat || String.equal ev.name "Folio of Fancies" ->
-          obj.timestamp, Int.max_value
-        | Max_hand_size_twenty when Seat.equal ev.controller seat -> obj.timestamp, 20
+          stamp, Int.max_value
+        | Max_hand_size_twenty when Seat.equal ev.controller seat -> stamp, 20
         | _ -> best))
   |> snd
 ;;

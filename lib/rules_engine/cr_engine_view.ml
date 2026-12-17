@@ -470,6 +470,7 @@ let alloc_object
     ; control_origin = None
     ; zone
     ; timestamp = ts
+    ; refreshed_timestamp = None
     ; is_commander
     ; is_token = false
     ; intrinsic_keywords = List.filter def.extra_keywords ~f:(Cr_keyword.equal Changeling)
@@ -940,6 +941,7 @@ module Inspect = struct
       ; control_origin = None
       ; zone
       ; timestamp = ts
+      ; refreshed_timestamp = None
       ; is_commander = false
       ; is_token = false
       ; intrinsic_keywords = List.filter def.extra_keywords ~f:(Cr_keyword.equal Changeling)
@@ -1019,7 +1021,7 @@ module Inspect = struct
   ;;
 
   let attach_to t ~attachment_id ~target_id =
-    (obj_exn t attachment_id).attached_to <- Some target_id
+    attach_equipment t (obj_exn t attachment_id) (Some target_id)
   ;;
 
   let add_continuous_effect t eff = add_effects t [ eff ]

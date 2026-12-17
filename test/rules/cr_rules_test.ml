@@ -3534,16 +3534,18 @@ let%expect_test "Review 2 Items 7 & 10: Lossless eval_cache invalidates on -17 l
   let pt2 = Evaluated_characteristics.effective_power c2, Evaluated_characteristics.effective_power e2 in
   let menace2 = Evaluated_characteristics.has_keyword e2 Menace in
   (* 10. An attached Reality Chip stops being a creature (CR 702.151b).
-     Animate it before targeting it with Darksteel Mutation, which removes
-     the Equipment subtype and causes it to unattach (CR 704.5p). *)
+     Animate it after attachment to make it a creature again (CR 613.7e).
+     It must end up unattached under CR 704.5p even if Darksteel Mutation
+     then removes the Equipment subtype. *)
   let eng2 = make_test_engine () in
+  Cr_engine.set_check_invariants eng2 true;
   let chip = Cr_engine.Inspect.put_on_battlefield eng2 ~owner:Seat_0 (find_pod_card pod "The Reality Chip") in
   let bear = Cr_engine.Inspect.put_on_battlefield eng2 ~owner:Seat_0 (find_pod_card pod "Baleful Strix") in
   let mut = Cr_engine.Inspect.put_in_hand eng2 ~owner:Seat_1 (find_pod_card pod "Darksteel Mutation") in
   Cr_engine.Inspect.attach_to eng2 ~attachment_id:chip.id ~target_id:bear.id;
   Cr_engine.Inspect.add_continuous_effect eng2
     { id = 80031; source_id = None; source_controller = Seat_0
-    ; timestamp = chip.timestamp + 1; duration = Until_end_of_turn
+    ; timestamp = Cr_object.layer_timestamp chip + 1; duration = Until_end_of_turn
     ; filter = Specific chip.id; modification = Add_type Creature; from_static_ability = false
     };
   Cr_engine.Inspect.add_mana eng2 Seat_1 (Color W) 2;

@@ -548,6 +548,7 @@ module Cr_object = struct
     ; mutable control_origin : Seat.t option [@sexp.option]
     ; mutable zone : Zone.t
     ; mutable timestamp : Timestamp.t
+    ; mutable refreshed_timestamp : Timestamp.t option [@sexp.option]
     ; is_commander : bool
     ; is_token : bool
     ; intrinsic_keywords : Cr_keyword.t list [@default []] [@sexp_drop_default.equal]
@@ -585,6 +586,7 @@ module Cr_object = struct
     }
   [@@deriving sexp]
 
+  let layer_timestamp t = Option.value t.refreshed_timestamp ~default:t.timestamp
   let current_face t = Option.value t.copy_of ~default:t.oracle
   let base_controller t = Option.value t.control_origin ~default:t.controller
   let counter_count t kind = Map.find t.counters kind |> Option.value ~default:0
@@ -614,6 +616,7 @@ module Cr_object = struct
     t.control_origin <- None;
     t.zone <- new_zone;
     t.timestamp <- new_timestamp;
+    t.refreshed_timestamp <- None;
     t.tapped <- false;
     t.summoning_sick <- false;
     t.phased_out <- false;

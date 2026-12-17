@@ -425,6 +425,9 @@ let attach_equipment t (eq : Cr_object.t) target =
        queue_trigger t ~source_id:eq.id ~source_name:eq.oracle.name ~controller:eq.controller
          ~label:"Grafted Wargear — sacrifice former wearer" (Sacrifice_former_wearer old)
      | _ -> ());
+    (* CR 701.3b–c. Re-equipping the same creature or detaching
+       does not give the Equipment a new timestamp. *)
+    if Option.is_some target then eq.refreshed_timestamp <- Some (next_ts t);
     eq.attached_to <- target)
 ;;
 
@@ -1305,6 +1308,7 @@ let create_token t ~controller (spec : Dsl.Token_spec.t) =
     ; control_origin = None
     ; zone = Battlefield
     ; timestamp = next_ts t
+    ; refreshed_timestamp = None
     ; is_commander = false
     ; is_token = true
     ; intrinsic_keywords =
