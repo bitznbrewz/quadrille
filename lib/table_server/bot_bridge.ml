@@ -137,7 +137,25 @@ let parse_pt_opt (s : string option) : int option =
 ;;
 
 let extract_keywords (oracle : string) : P_card.Keyword.t list =
-  let o = String.lowercase oracle in
+  (* CR 113.2c, 207.2a. Only read keyword lines. A sentence can grant
+     a list of abilities, and the reminder for reach mentions flying. *)
+  let entries =
+    String.split_lines oracle
+    |> List.concat_map ~f:(fun raw ->
+      let line = String.strip raw |> String.lowercase in
+      (* Preserve the timing shortcut for Necromancy and similar cards.
+         The period excludes conditional permissions and extra costs. *)
+      if String.is_prefix line ~prefix:"you may cast this spell as though it had flash."
+      then [ "flash" ]
+      else (
+        let line =
+          String.take_while line ~f:(fun c -> not (Char.equal c '(')) |> String.strip
+        in
+        if String.exists line ~f:(function '.' | ':' | '|' | '"' -> true | _ -> false)
+           || String.is_substring line ~substring:"—"
+        then []
+        else String.split_on_chars line ~on:[ ','; ';' ] |> List.map ~f:String.strip))
+  in
   [ "flying", P_card.Keyword.Flying
   ; "first strike", P_card.Keyword.First_strike
   ; "deathtouch", P_card.Keyword.Deathtouch
@@ -150,7 +168,7 @@ let extract_keywords (oracle : string) : P_card.Keyword.t list =
   ; "indestructible", P_card.Keyword.Indestructible
   ]
   |> List.filter_map ~f:(fun (kw, v) ->
-    if String.is_substring o ~substring:kw then Some v else None)
+    Option.some_if (List.mem entries kw ~equal:String.equal) v)
 ;;
 
 let infer_effect_spec ~is_land ~is_creature ~type_line ~oracle_text : P_card.Effect_spec.t =

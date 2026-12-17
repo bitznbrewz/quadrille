@@ -463,6 +463,161 @@ let%test_unit "Rules imports check back-face color identity and printed copy exc
   | Ok _ -> failwith "Off-color reverse face was ignored"
 ;;
 
+let%test_unit "CR 307.1, 702.8, 702.34: table imports distinguish Flash from Flashback, \
+               grants and additional costs"
+  =
+  let module Engine = Quadrille_rules.Cr_engine in
+  let module I = Engine.Inspect in
+  let import ?pt name type_line mana_cost oracle_text =
+    let stats =
+      match pt with
+      | None -> []
+      | Some (p, t) -> [ "power", `String p; "toughness", `String t ]
+    in
+    Scryfall.card_ref_of_scryfall_json
+      (`Assoc
+        ([ "name", `String name
+         ; "type_line", `String type_line
+         ; "mana_cost", `String mana_cost
+         ; "oracle_text", `String oracle_text
+         ]
+         @ stats))
+    |> Or_error.ok_exn
+  in
+  let commander =
+    import
+      ~pt:("3", "2")
+      "Ghyrson Starn, Kelermorph"
+      "Legendary Creature — Tyranid Human"
+      "{1}{U}{R}"
+      "Ward {2}"
+  in
+  let island = import "Island" "Basic Land — Island" "" "({T}: Add {U}.)" in
+  let cases =
+    [ ( import
+          "Faithless Looting"
+          "Sorcery"
+          "{R}"
+          "Draw two cards, then discard two cards.\n\
+           Flashback {2}{R} (You may cast this card from your graveyard for its \
+           flashback cost. Then exile it.)"
+      , false )
+    ; ( import
+          ~pt:("2", "1")
+          "Faerie Mastermind"
+          "Creature — Faerie Rogue"
+          "{1}{U}"
+          "Flash\n\
+           Flying\n\
+           Whenever an opponent draws their second card each turn, you draw a card.\n\
+           {3}{U}: Each player draws a card."
+      , true )
+    ; ( import
+          "Leyline of Anticipation"
+          "Enchantment"
+          "{2}{U}{U}"
+          "If this card is in your opening hand, you may begin the game with it on the \
+           battlefield.\n\
+           You may cast spells as though they had flash."
+      , false )
+    ; ( import
+          ~pt:("2", "2")
+          "Harbinger of the Tides"
+          "Creature — Merfolk Wizard"
+          "{U}{U}"
+          "You may cast this spell as though it had flash if you pay {2} more to cast \
+           it. (You may cast it any time you could cast an instant.)\n\
+           When this creature enters, you may return target tapped creature an opponent \
+           controls to its owner's hand."
+      , false )
+    ]
+  in
+  List.iter cases ~f:(fun (card, has_flash) ->
+    let prepared =
+      Rules_deck.of_card_refs
+        ~name:"Timing"
+        ~commanders:[ commander ]
+        ~mainboard:(card :: List.init 98 ~f:(fun _ -> island))
+        ()
+      |> Result.ok_or_failwith
+    in
+    (* Seed 842 puts the imported spell in the opening hand. Give the caster only its
+       printed cost, so Harbinger cannot pay the extra two mana. *)
+    let t =
+      Engine.create
+        ~game_id:(P_ids.Game_id.of_int 1)
+        ~seed:842
+        ~enable_talk:false
+        ~decks:[ P_seat.Seat_0, prepared.deck; Seat_1, prepared.deck ]
+        ()
+      |> Result.ok_or_failwith
+    in
+    Engine.set_check_invariants t true;
+    I.set_hold_priority t Seat_0 true;
+    let spell =
+      List.find_exn (I.hand t Seat_0) ~f:(fun o -> String.equal o.oracle.name card.name)
+    in
+    let cost = spell.oracle.mana_cost in
+    List.iter cost.colored ~f:(fun color -> I.add_mana t Seat_0 (Color color) 1);
+    I.add_mana t Seat_0 Colorless cost.generic;
+    let castable phase =
+      I.set_phase t ~active:Seat_0 phase;
+      match Engine.advance t with
+      | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+        I.check_hidden_info_invariant t;
+        List.exists choices ~f:(function
+          | Cast_spell { card_id; _ } -> P_ids.Card_instance_id.equal spell.id card_id
+          | _ -> false)
+      | _ -> failwith "Expected priority"
+    in
+    [%test_eq: bool] has_flash (castable Upkeep);
+    assert (castable Precombat_main);
+    [%test_eq: bool]
+      has_flash
+      (P_card.Oracle_card.is_instant_speed (Bot_bridge.card_ref_to_oracle card)))
+;;
+
+let%test_unit "Table keywords respect lists, reminder text, grants, conditions, and \
+               active faces"
+  =
+  let check text expected =
+    let card = Card_ref.simple ~oracle_text:text "Keyword test" in
+    [%test_eq: P_card.Keyword.t list]
+      expected
+      (Bot_bridge.card_ref_to_oracle card).keywords
+  in
+  check
+    "Flash; convoke (Your creatures can help cast this spell.)\nFlying"
+    [ Flying; Flash ];
+  check
+    "Flying, first strike, vigilance, trample, haste, protection from black and from red"
+    [ Flying; First_strike; Trample; Vigilance; Haste ];
+  check
+    "Reach (This creature can block creatures with flying.)\nDeathtouch"
+    [ Deathtouch; Reach ];
+  check "Defender, reach\nCreatures you control have haste." [ Reach ];
+  check
+    "Exile three cards from your graveyard: This creature gains flying until end of turn."
+    [];
+  check "Equipped creature has first strike, trample, and haste." [];
+  check "This spell has flash as long as you control a Merfolk." [];
+  check "Station (Tap another creature you control.)\n3+ | Flying, haste" [];
+  check
+    "You may cast this spell as though it had flash. If you cast it any time a sorcery \
+     couldn't have been cast, the controller of the permanent it becomes sacrifices it \
+     at the beginning of the next cleanup step."
+    [ Flash ];
+  let front = Card_ref.simple ~oracle_text:"Haste" "Front" in
+  let back = Card_ref.simple ~oracle_text:"Flash\nLifelink" "Back" in
+  let card = { front with faces = front.faces @ back.faces } in
+  [%test_eq: P_card.Keyword.t list]
+    [ Haste ]
+    (Bot_bridge.card_ref_to_oracle card).keywords;
+  [%test_eq: P_card.Keyword.t list]
+    [ Lifelink; Flash ]
+    (Bot_bridge.card_ref_to_oracle ~active_face:1 card).keywords
+;;
+
 let%test_unit "Multiplayer presets come only from the playgroup pod and text deck files" =
   (* Dune runs this test below the root containing both declared fixture sources. *)
   let presets = Bot_decks.load_presets () in
