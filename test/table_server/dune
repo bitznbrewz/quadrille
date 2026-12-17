@@ -3,6 +3,7 @@
  (modules
   bot_seat_test
   card_compiler_test
+  oracle_colors_test
   refine_api_test
   restart_rejoin_test
   rules_mode_test
@@ -41,6 +42,20 @@
   core
   quadrille_core
   quadrille_protocol
+  quadrille_table
+  quadrille_table_server
+  yojson)
+ (preprocess
+  (pps ppx_jane)))
+
+(executable
+ (name gen_oracle_colors)
+ (modules gen_oracle_colors)
+ (libraries
+  core
+  quadrille_core
+  quadrille_protocol
+  quadrille_rules
   quadrille_table
   quadrille_table_server
   yojson)

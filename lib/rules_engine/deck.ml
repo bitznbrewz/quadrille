@@ -408,7 +408,16 @@ let oracle_card_of_catalog_entry
       in
       Quadrille_core.Color_identity.to_list (Metadata.effective_color_identity m)
       @ face_land_colors
-    | None -> Cat.Entry.color_identity entry
+    | None ->
+      (* CR 903.4. Simulated mana production can both omit colors and
+         add ones that aren't in a card's identity. Match the entire row. *)
+      (match Oracle_colors.catalog entry.name with
+       | Some (expected, colors)
+         when String.equal expected
+                (Cat.Entry.sexp_of_t entry |> Sexp.to_string_mach
+                 |> Md5.digest_string |> Md5.to_hex) ->
+         List.map colors ~f:Card.Color.to_core
+       | _ -> Cat.Entry.color_identity entry)
   in
   let color_identity =
     let land_colors =
@@ -527,11 +536,15 @@ let resolve_decklist_entry
       ~(catalog : Quadrille_core.Catalog.t option)
       ~(is_commander : bool)
       (entry : Quadrille_core.Decklist.Entry.t)
-  : Quadrille_core.Catalog.Entry.t option
+  : (Quadrille_core.Catalog.Entry.t * Metadata.t option) option
   =
   let module Cat = Quadrille_core.Catalog in
+  (* A valid inline spec is explicit metadata even if it happens to
+     reproduce the same coarse catalog row. A trailing comment is not. *)
   let from_inline =
     Option.bind entry.inline_spec ~f:(entry_of_inline_spec ~name:entry.name)
+    |> Option.map ~f:(fun ce ->
+      ce, Some (Option.value entry.metadata ~default:(Cat.Entry.to_metadata ce)))
   in
   let resolved =
     match Option.bind catalog ~f:(fun cat -> Cat.find cat entry.name) with
@@ -542,6 +555,7 @@ let resolve_decklist_entry
          Some (Cat.Entry.of_metadata ~abilities:(Cat.infer_abilities_from_metadata meta) meta)
        | None -> basic_land_entry_opt entry.name)
   in
+  let resolved = Option.map resolved ~f:(fun ce -> ce, entry.metadata) in
   (* An inline tag cannot turn a known commander candidate into a different card. *)
   if is_commander
   then Option.first_some resolved from_inline
@@ -550,7 +564,7 @@ let resolve_decklist_entry
 
 let mainboard_card ~catalog (entry : Quadrille_core.Decklist.Entry.t) =
   match resolve_decklist_entry ~catalog ~is_commander:false entry with
-  | Some ce -> oracle_card_of_catalog_entry ?metadata:entry.metadata ce
+  | Some (ce, metadata) -> oracle_card_of_catalog_entry ?metadata ce
   | None ->
     (* Keep the simulation fallback for unknown mainboard cards only. *)
     { name = entry.name
@@ -576,7 +590,7 @@ let of_decklist ?catalog (dl : Quadrille_core.Decklist.t) : (t, string) Result.t
   | [ _ ] when not (List.is_empty dl.sideboard) ->
     Error "Rules imports do not support a sideboard, maybeboard or outside-game companion"
   | [ primary ] ->
-    let%bind source =
+    let%bind source, metadata =
       match resolve_decklist_entry ~catalog ~is_commander:true primary with
       | Some source -> Ok source
       | None -> Error (sprintf "Cannot determine commander eligibility for %s" primary.name)
@@ -593,7 +607,7 @@ let of_decklist ?catalog (dl : Quadrille_core.Decklist.t) : (t, string) Result.t
     if List.exists dl.mainboard ~f:(fun e -> e.quantity < 1 || e.quantity > 99)
     then Error "Commander decks require 99 mainboard cards with positive quantities"
     else (
-      let commander = oracle_card_of_catalog_entry ?metadata:primary.metadata source in
+      let commander = oracle_card_of_catalog_entry ?metadata source in
       let mainboard =
         List.concat_map dl.mainboard ~f:(fun e ->
           let card = mainboard_card ~catalog e in

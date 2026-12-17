@@ -67,6 +67,23 @@ let card_ref_to_enriched_oracle (card : Card_ref.t) : P_card.Oracle_card.t =
     base.color_identity @ List.map extra_colors ~f:P_card.Color.of_core
     |> List.dedup_and_sort ~compare:P_card.Color.compare
   in
+  (* Color indicators and color-defining abilities do not survive the
+     table's projection. Match all faces of an actual Scryfall result, so
+     a custom card with the same name keeps its own rules text. *)
+  let color_identity =
+    match card.scryfall_id, Quadrille_rules.Oracle_colors.table base.name with
+    | Some _, Some (expected, colors) ->
+      let digest =
+        List.map card.faces ~f:(fun face ->
+          face.name, face.type_line, face.mana_cost, face.oracle_text)
+        |> [%sexp_of: (string * string * string * string) list]
+        |> Sexp.to_string_mach
+        |> Md5.digest_string
+        |> Md5.to_hex
+      in
+      if String.equal digest expected then colors else color_identity
+    | _ -> color_identity
+  in
   { base with color_identity }
 ;;
 
