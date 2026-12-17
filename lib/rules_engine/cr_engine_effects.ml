@@ -1969,7 +1969,7 @@ let rec resolve_effect
     source_name
   | Warp_exile ->
     let obj = obj_exn t source_id in
-    if source_present () && Option.equal String.equal obj.chosen_label (Some "Warp") then (
+    if source_present () then (
       move Exile source_id;
       obj.chosen_label <- Some "Warped");
     source_name

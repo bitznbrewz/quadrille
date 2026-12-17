@@ -101,9 +101,9 @@ let%test_unit "CR 611.2a. A land and spell remain playable on the first extra tu
     |> Option.value_exn
   in
   act t Seat_0 (Choose_legal_index { index; mana_constraint = None });
-  assert (Zone.equal forest.zone Battlefield);
+  assert (Zone.equal forest.zone Battlefield && Option.is_none forest.exiled_playable_by);
   cast t Seat_0 opt;
-  assert (Zone.equal opt.zone Stack);
+  assert (Zone.equal opt.zone Stack && Option.is_none opt.exiled_playable_by);
   I.check_hidden_info_invariant t
 ;;
 
@@ -153,4 +153,103 @@ let%test_unit "CR 608.2c and 700.2. Jeska's Will lists mana first and requires a
     settle t;
     [%test_eq: int] (List.length (I.hand t Seat_1)) (I.mana_pool t Seat_0).r;
     [%test_eq: bool] both (Zone.equal top.zone Exile))
+;;
+
+let warp ?(protect = false) ?(blink = false) () =
+  let name = "Blink" in
+  let def = Ability_target_test.spell name Target_permanent Flicker_target in
+  let t = engine ~extra_defs:(String.Map.singleton name def) () in
+  List.iter Seat.all ~f:(fun owner ->
+    ignore (I.put_on_battlefield t ~owner (from_catalog "Reliquary Tower") : Cr_object.t));
+  let hand name = I.put_in_hand t ~owner:Seat_0 (from_catalog name) in
+  let h = hand "Haliya, Guided by Light" in
+  let tp = if protect then Some (hand "Teferi's Protection") else None in
+  let trick =
+    if blink
+    then
+      Some (I.put_in_hand t ~owner:Seat_0 (Cr_rules_test.mk_card ~types:[ Instant ] name))
+    else None
+  in
+  I.add_mana t Seat_0 (Color W) (if protect then 4 else 1);
+  Cr_rules_test.Activation_test.activate t h "Warp";
+  settle t;
+  [%test_eq: Zone.t] Battlefield h.zone;
+  Option.iter tp ~f:(fun spell ->
+    cast t Seat_0 spell;
+    settle t);
+  Option.iter trick ~f:(fun spell ->
+    let timestamp = h.timestamp in
+    cast ~target:(Permanent h.id) t Seat_0 spell;
+    settle t;
+    assert (not (Timestamp.equal timestamp h.timestamp)));
+  [%test_eq: bool] protect h.phased_out;
+  t, h
+;;
+
+let seek t active phase =
+  let rec loop n =
+    assert (n > 0);
+    match decision t with
+    | Seat_0, Priority _
+      when Seat.equal (I.active_seat t) active && Phase.equal (I.phase t) phase -> ()
+    | seat, Priority _ ->
+      pass t seat;
+      loop (n - 1)
+    | seat, Declare_attackers _ ->
+      act t seat (Declare_attackers []);
+      loop (n - 1)
+    | seat, Choose_options { header; min_choices; _ }
+      when String.is_prefix header ~prefix:"Order your triggers" ->
+      Cr_rules_test.order_triggers t seat min_choices;
+      loop (n - 1)
+    | _, prompt ->
+      raise_s [%message "Expected priority during Warp" (prompt : Action.Prompt_kind.t)]
+  in
+  loop 500
+;;
+
+let check_warp_trigger t active expected =
+  seek t active End_step;
+  [%test_eq: bool]
+    expected
+    (List.mem (I.stack_labels t) "Warp — exile" ~equal:String.equal);
+  settle t
+;;
+
+let%test_unit "CR 603.7b, 702.185a. A phased-out Haliya misses Warp exactly once" =
+  let t, h = warp ~protect:true () in
+  check_warp_trigger t Seat_0 true;
+  assert (h.phased_out && Zone.equal h.zone Battlefield);
+  check_warp_trigger t Seat_1 false;
+  seek t Seat_0 Precombat_main;
+  assert (not h.phased_out);
+  check_warp_trigger t Seat_0 false;
+  [%test_eq: Zone.t] Battlefield h.zone
+;;
+
+let%test_unit "CR 603.7c. Warp triggers after a blink but cannot exile the new permanent" =
+  let t, h = warp ~blink:true () in
+  check_warp_trigger t Seat_0 true;
+  [%test_eq: Zone.t] Battlefield h.zone;
+  check_warp_trigger t Seat_1 false
+;;
+
+let%test_unit "CR 400.7. Warp permits a later cast and the permission ends on leaving \
+               exile"
+  =
+  let t, h = warp () in
+  check_warp_trigger t Seat_0 true;
+  assert (Zone.equal h.zone Exile && Option.is_none h.exiled_playable_by);
+  seek t Seat_1 Upkeep;
+  assert (Option.is_some h.exiled_playable_by);
+  seek t Seat_0 Precombat_main;
+  assert (Option.is_none (cast_index (priority t Seat_0) h));
+  I.add_mana t Seat_0 (Color W) 3;
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  assert (Option.is_none (Cr_rules_test.Activation_test.find t h "Warp"));
+  cast t Seat_0 h;
+  assert (Zone.equal h.zone Stack && Option.is_none h.exiled_playable_by);
+  settle t;
+  assert (Zone.equal h.zone Battlefield && Option.is_none h.exiled_playable_by);
+  check_warp_trigger t Seat_0 false
 ;;

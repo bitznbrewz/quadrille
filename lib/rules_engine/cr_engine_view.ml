@@ -685,6 +685,7 @@ let create
           ; battlefield = []
           ; stack = []
           ; pending_triggers = []
+          ; next_end_step_triggers = []
           ; trigger_batches = []
           ; active_effects = []
           ; phased_static_grants = Ids.Card_instance_id.Map.empty

@@ -22,6 +22,7 @@ let queue_trigger
   ?(affected_seat = None)
   ?(optional_payment = None)
   ?(triggered_by_trigger = false)
+  ?(at_next_end_step = false)
   eff
   =
   (* CR 400.7, 608.2k. Capture these objects at the event, before SBAs
@@ -36,8 +37,8 @@ let queue_trigger
         | Player seat -> Event_player seat
         | Stack_item id -> Event_stack_item id)
   in
-  t.pending_triggers
-  <- { source = track_source (obj_exn t source_id)
+  let trigger =
+     { source = track_source (obj_exn t source_id)
      ; triggered_by_trigger
      ; controller
      ; label
@@ -49,7 +50,10 @@ let queue_trigger
      ; affected_seat
      ; optional_payment
      }
-     :: t.pending_triggers
+  in
+  if at_next_end_step
+  then t.next_end_step_triggers <- trigger :: t.next_end_step_triggers
+  else t.pending_triggers <- trigger :: t.pending_triggers
 ;;
 
 let check_ward_trigger t ~caster ~target ~stack_id =
@@ -109,7 +113,12 @@ let unlink_from_zone t (obj : Cr_object.t) =
        though we keep its ID. Revoke permission on every exit, including exile. *)
     owner_p.emry_castable_artifacts <- Set.remove owner_p.emry_castable_artifacts id;
     owner_p.graveyard <- drop owner_p.graveyard
-  | Exile -> owner_p.exile <- drop owner_p.exile
+  | Exile ->
+    (* CR 400.7. Casting a spell and playing a land both leave exile
+       without going through reset_for_zone_change. *)
+    obj.exiled_playable_by <- None;
+    obj.chosen_label <- None;
+    owner_p.exile <- drop owner_p.exile
   | Command -> owner_p.command_zone <- drop owner_p.command_zone
   | Stack | Outside_game -> ()
 ;;
@@ -176,6 +185,7 @@ let remember_source t (obj : Cr_object.t) ~characteristics ~was_attached_to ~bec
   in
   Option.iter activating ~f:remember;
   List.iter t.pending_triggers ~f:(fun tr -> remember tr.source);
+  List.iter t.next_end_step_triggers ~f:(fun tr -> remember tr.source);
   List.iter t.trigger_batches ~f:(function
     | Order_triggers group | Place_triggers group -> List.iter group ~f:(fun tr -> remember tr.source));
   List.iter t.stack ~f:(fun item -> Option.iter (ability_source item) ~f:remember)
@@ -1859,6 +1869,8 @@ let eliminate_players t losses ~before ~grasps =
            not (leaves_game item.controller));
     t.pending_triggers
     <- List.filter t.pending_triggers ~f:(fun tr -> not (leaves_game tr.controller));
+    t.next_end_step_triggers
+    <- List.filter t.next_end_step_triggers ~f:(fun tr -> not (leaves_game tr.controller));
     t.commanders_pending_cz_sba
     <- List.filter t.commanders_pending_cz_sba ~f:(fun cid ->
          not (Set.mem all_owned_ids cid));

@@ -629,11 +629,10 @@ let advance_phase t =
            ();
          run_sbas_and_flush t
        | End_step ->
-         List.iter t.battlefield ~f:(fun id ->
-           let obj = obj_exn t id in
-           if Option.equal String.equal obj.chosen_label (Some "Warp") then
-             queue_trigger t ~source_id:id ~controller:obj.owner ~source_name:obj.oracle.name
-               ~label:"Warp — exile" Warp_exile);
+         (* CR 603.7b–c, 702.185a. The delayed trigger is due once, even
+            if its original permanent has since left or phased out. *)
+         t.pending_triggers <- t.next_end_step_triggers @ t.pending_triggers;
+         t.next_end_step_triggers <- [];
          List.iter (all_seats t) ~f:(fun s ->
            let sp = player t s in
            List.iter sp.locust_returns ~f:(fun (source_id, timestamp) ->

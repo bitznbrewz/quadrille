@@ -636,7 +636,9 @@ let resolve_top_of_stack t =
                | Some (_, Offspring_token) when use_overload ->
                  queue_trigger t ~source_id:obj.id ~source_name:obj.oracle.name ~controller:item.controller
                    ~label:"Offspring" Offspring_token
-               | Some (_, Warp_exile) when use_overload -> obj.chosen_label <- Some "Warp"
+               | Some (_, Warp_exile) when use_overload ->
+                 queue_trigger t ~source_id:obj.id ~source_name:obj.oracle.name
+                   ~controller:item.controller ~label:"Warp — exile" ~at_next_end_step:true Warp_exile
                | _ -> ());
               "Entered battlefield")
             else (

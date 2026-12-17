@@ -319,6 +319,7 @@ type t =
   ; mutable battlefield : Ids.Card_instance_id.t list
   ; mutable stack : stack_item list
   ; mutable pending_triggers : pending_trigger list
+  ; mutable next_end_step_triggers : pending_trigger list
   ; mutable trigger_batches : trigger_batch list
   ; mutable active_effects : Cr_layers.Continuous_effect.t list
   ; mutable phased_static_grants : Int.Set.t Ids.Card_instance_id.Map.t
