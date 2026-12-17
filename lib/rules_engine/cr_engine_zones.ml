@@ -927,6 +927,9 @@ let move_one
   if leaving_bf then (
     remember_source t obj ~characteristics:(Map.find before obj.id) ~was_attached_to
       ~became:new_timestamp ~activating);
+  (* CR 712.6a and 708. Face-down and alternate faces revert on leaving play. *)
+  if Option.is_some obj.copy_of && not obj.is_token then
+    obj.subtypes <- (lookup_def t obj.oracle).subtypes;
   Cr_object.reset_for_zone_change obj ~new_zone:final_to_zone ~new_timestamp;
   let owner_p = player t obj.owner in
   (match final_to_zone with

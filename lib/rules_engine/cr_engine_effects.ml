@@ -902,6 +902,7 @@ let rec resolve_effect
   | Transform_heliod ->
     let obj = obj_exn t source_id in
     if source_present () && Option.is_none obj.copy_of then (
+      obj.subtypes <- Creature_type "Phyrexian" :: obj.subtypes;
       obj.copy_of <- Some { obj.oracle with name = "Heliod, the Warped Eclipse"
         ; power = Some 4; toughness = Some 6; types = [ Enchantment; Creature ]
         ; mana_cost = Card.Mana_cost.make ~generic:2 [ W; U ] });

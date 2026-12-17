@@ -277,6 +277,7 @@ let finish_cast_spell
         ; mana_cost = Card.Mana_cost.zero; types = [ Creature ]; keywords = []; color_identity = []
         ; power = Some 2; toughness = Some 2 });
     let face = Cr_object.current_face obj in
+    if Option.is_some obj.copy_of then obj.subtypes <- (lookup_def t face).subtypes;
     obj.visibility <- (if obj.face_down then Only [ seat ] else Public);
     obj.controller <- seat;
     obj.timestamp <- next_ts t;
@@ -837,6 +838,8 @@ let finish_activate_ability t ~seat ~(obj : Cr_object.t)
        | _, Turn_face_up ->
          obj.face_down <- false;
          obj.copy_of <- None;
+         (* CR 708.8. Keep any types granted while face down. *)
+         obj.subtypes <- (lookup_def t obj.oracle).subtypes @ obj.subtypes;
          obj.visibility <- Public;
          t.consecutive_passes <- 0;
          queue_trigger t ~controller:seat ~source_id:obj.id ~source_name:obj.oracle.name

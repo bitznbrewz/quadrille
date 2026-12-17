@@ -1537,6 +1537,7 @@ let all_card_defs : Card_def.t list =
   ; base_def ~coverage:Full "Umbral Mantle"
       ~subtypes:[ Equipment ] ~activated:[ free_equip ]
   ; base_def ~coverage:Full "Puresteel Paladin"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Knight" ]
       ~triggers:[ trig ~label:"Equipment entered — draw a card?" On_etb_own_equipment Optional_equipment_draw ]
   ; base_def ~coverage:Full
       "Nahiri, the Lithomancer" ~is_planeswalker:true
@@ -2401,7 +2402,9 @@ let all_card_defs : Card_def.t list =
       ~triggers:[ trig ~label:"Wound Reflection" On_each_end_step Wound_reflection_end_step ]
   (* Classic CR Layer & Replacement test staples *)
   ; base_def ~coverage:Full "Blood Moon" ~statics:[ Blood_moon_nonbasics_mountains ]
-  ; base_def ~coverage:Full "Magus of the Moon" ~statics:[ Blood_moon_nonbasics_mountains ]
+  ; base_def ~coverage:Full "Magus of the Moon"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Wizard" ]
+      ~statics:[ Blood_moon_nonbasics_mountains ]
   ; base_def ~coverage:Full "Urborg, Tomb of Yawgmoth" ~statics:[ Urborg_all_lands_swamps ]
   ; base_def ~coverage:Full "Humility" ~statics:[ Humility_all_creatures_1_1 ]
   ; base_def ~coverage:Full "Dress Down"
@@ -2418,6 +2421,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Runaway Steam-Kin"
+      ~subtypes:[ Creature_type "Elemental" ]
       ~triggers:
         [ trig ~label:"Runaway Steam-Kin" ~condition:(Self_has_fewer_than_counters (Plus_one, 3))
             On_you_cast_red_spell (Add_counters_self (Plus_one, 1)) ]
@@ -2425,10 +2429,13 @@ let all_card_defs : Card_def.t list =
         [ act ~label:"Remove three +1/+1 counters to add {R}{R}{R}"
             ~cost:{ Activation_cost.empty with remove_counters = Some (Plus_one, 3) }
             (Add_mana (Color R, 3)) ]
-  ; base_def ~coverage:Full "Prodigal Pyromancer" ~activated:[ ping ]
+  ; base_def ~coverage:Full "Prodigal Pyromancer"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Wizard" ]
+      ~activated:[ ping ]
   ; base_def
       ~coverage:Full
       "Third Path Iconoclast"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Monk" ]
       ~triggers:
         [ trig ~label:"Third Path Iconoclast" On_you_cast_noncreature
             (Create_tokens
@@ -2441,11 +2448,13 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Thought Monitor"
+      ~subtypes:[ Creature_type "Construct" ]
       ~extra_keywords:[ Flying; Affinity_for_artifacts ]
       ~triggers:[ trig ~label:"Thought Monitor" On_etb_self (Draw 2) ]
   ; base_def
       ~coverage:Full
       "The Gaffer"
+      ~subtypes:[ Creature_type "Halfling"; Creature_type "Peasant" ]
       ~triggers:
         [ trig
             ~label:"The Gaffer"
@@ -2456,6 +2465,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Indulging Patrician"
+      ~subtypes:[ Creature_type "Vampire"; Creature_type "Noble" ]
       ~extra_keywords:[ Flying; Lifelink ]
       ~triggers:
         [ trig
@@ -2467,12 +2477,14 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Gelectrode"
+      ~subtypes:[ Creature_type "Weird" ]
       ~triggers:
         [ trig ~label:"Untap Gelectrode" On_you_cast_instant_or_sorcery (May Untap_self) ]
       ~activated:[ ping ]
   ; base_def
       ~coverage:Full
       "Ancient Stone Idol"
+      ~subtypes:[ Creature_type "Golem" ]
       ~extra_keywords:[ Flash; Trample ]
       ~statics:[ Cost_reduction_attacking_creatures ]
       ~triggers:
@@ -2485,20 +2497,24 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Archmage Emeritus"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Wizard" ]
       ~triggers:[ trig ~label:"Archmage Emeritus Magecraft" On_magecraft (Draw 1) ]
   ; base_def
       ~coverage:Full
       "Astarion, the Decadent"
+      ~subtypes:[ Creature_type "Vampire"; Creature_type "Elf"; Creature_type "Rogue" ]
       ~extra_keywords:[ Deathtouch; Lifelink ]
       ~triggers:[ trig ~label:"Astarion end step" ~target:Opponent_player On_your_end_step Astarion_end_step ]
   ; base_def
       ~coverage:Full
       "Baleful Strix"
+      ~subtypes:[ Creature_type "Bird" ]
       ~extra_keywords:[ Flying; Deathtouch ]
       ~triggers:[ trig ~label:"Baleful Strix ETB" On_etb_self (Draw 1) ]
   ; base_def
       ~coverage:Full
       "Bazaar Trader"
+      ~subtypes:[ Creature_type "Goblin" ]
       ~activated:
         [ act
             ~label:"Donate permanent"
@@ -2509,6 +2525,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Birgi, God of Storytelling"
+      ~subtypes:[ Creature_type "God" ]
       ~statics:[ Boast_twice ]
       ~overload:(mc ~generic:4 [ R ], Nop)
       ~triggers:[ trig ~label:"Birgi red mana" On_you_cast_any_spell (Add_persistent_red 1) ]
@@ -2518,11 +2535,13 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Boggart Trawler"
+      ~subtypes:[ Creature_type "Goblin" ]
       ~mdfc_land:{ name = "Boggart Bog"; colors = [ B ]; etb = Bolt_pay_3_life }
       ~triggers:[ trig ~label:"Boggart Trawler exile GY" ~target:Any_player On_etb_self Exile_target_gy ]
   ; base_def
       ~coverage:Full
       "Chandra's Incinerator"
+      ~subtypes:[ Creature_type "Elemental" ]
       ~extra_keywords:[ Trample ]
       ~statics:[ Cost_reduction_opp_noncombat_damage ]
       ~triggers:
@@ -2535,6 +2554,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Children of Korlis"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Rebel"; Creature_type "Cleric" ]
       ~activated:
         [ act
             ~label:"Sacrifice: Gain life lost this turn"
@@ -2544,17 +2564,20 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Consecrated Sphinx"
+      ~subtypes:[ Creature_type "Sphinx" ]
       ~extra_keywords:[ Flying ]
       ~triggers:[ trig ~label:"Consecrated Sphinx draw 2" On_opp_draws (May (Draw 2)) ]
   ; base_def
       ~coverage:Full
       "Coruscation Mage"
+      ~subtypes:[ Creature_type "Otter"; Creature_type "Wizard" ]
       ~overload:(mc ~generic:3 [ R ], Offspring_token)
       ~triggers:
         [ trig ~label:"Coruscation Mage ping" On_you_cast_noncreature (Deal_damage_each_opponent 1) ]
   ; base_def
       ~coverage:Full
       "Coveted Falcon"
+      ~subtypes:[ Creature_type "Bird" ]
       ~overload:(mc ~generic:3 [], Nop)
       ~extra_keywords:[ Flying ]
       ~triggers:
@@ -2564,21 +2587,26 @@ let all_card_defs : Card_def.t list =
             On_self_attacks
             Reclaim_owned_permanent
         ]
-  ; base_def ~coverage:Full "Death's Shadow" ~statics:[ Deaths_shadow_pt ]
+  ; base_def ~coverage:Full "Death's Shadow"
+      ~subtypes:[ Creature_type "Avatar" ]
+      ~statics:[ Deaths_shadow_pt ]
   ; base_def
       ~coverage:Full
       "Electrostatic Field"
+      ~subtypes:[ Creature_type "Wall" ]
       ~extra_keywords:[ Defender ]
       ~triggers:
         [ trig ~label:"Electrostatic Field ping" On_you_cast_instant_or_sorcery (Deal_damage_each_opponent 1) ]
   ; base_def
       ~coverage:Full
       "Elenda, Saint of Dusk"
+      ~subtypes:[ Creature_type "Vampire"; Creature_type "Knight" ]
       ~extra_keywords:[ Lifelink; Hexproof_from_instants ]
       ~statics:[ Elenda_life_pt ]
   ; base_def
       ~coverage:Full
       "Emry, Lurker of the Loch"
+      ~subtypes:[ Creature_type "Merfolk"; Creature_type "Wizard" ]
       ~extra_keywords:[ Affinity_for_artifacts ]
       ~triggers:[ trig ~label:"Emry mill 4" On_etb_self (Mill_self 4) ]
       ~activated:
@@ -2591,11 +2619,13 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Erebor Flamesmith"
+      ~subtypes:[ Creature_type "Dwarf"; Creature_type "Artificer" ]
       ~triggers:
         [ trig ~label:"Erebor Flamesmith ping" On_you_cast_instant_or_sorcery (Deal_damage_each_opponent 1) ]
   ; base_def
       ~coverage:Full
       "Exemplar of Light"
+      ~subtypes:[ Creature_type "Angel" ]
       ~extra_keywords:[ Flying ]
       ~triggers:
         [ trig ~label:"Exemplar +1/+1 counter" On_you_gain_life (Add_counters_self (Plus_one, 1))
@@ -2604,6 +2634,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Faerie Mastermind"
+      ~subtypes:[ Creature_type "Faerie"; Creature_type "Rogue" ]
       ~extra_keywords:[ Flash; Flying ]
       ~triggers:[ trig ~label:"Faerie Mastermind draw" On_opp_draws_second_card (Draw 1) ]
       ~activated:
@@ -2615,24 +2646,30 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Firebrand Archer"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Archer" ]
       ~triggers:
         [ trig ~label:"Firebrand Archer ping" On_you_cast_noncreature (Deal_damage_each_opponent 1) ]
   ; base_def
       ~coverage:Full
       "Ghyrson Starn, Kelermorph"
+      ~subtypes:[ Creature_type "Tyranid"; Creature_type "Human" ]
       ~extra_keywords:[ Ward 2 ]
       ~triggers:
         [ trig ~label:"Three Autostubs (+2 dmg)" On_source_deals_exact_1_damage (Deal_damage_to_target 2) ]
-  ; base_def ~coverage:Full "Goblin Electromancer" ~statics:[ Cost_reduction_instants_sorceries 1 ]
+  ; base_def ~coverage:Full "Goblin Electromancer"
+      ~subtypes:[ Creature_type "Goblin"; Creature_type "Wizard" ]
+      ~statics:[ Cost_reduction_instants_sorceries 1 ]
   ; base_def
       ~coverage:Full
       "Goblin Sharpshooter"
+      ~subtypes:[ Creature_type "Goblin" ]
       ~statics:[ Doesnt_untap_in_untap_step ]
       ~triggers:[ trig ~label:"Goblin Sharpshooter untap" On_dies_any_creature Untap_self ]
       ~activated:[ ping ]
   ; base_def
       ~coverage:Full
       "Golbez, Crystal Collector"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Wizard" ]
       ~triggers:
         [ trig ~label:"Golbez surveil 1" On_etb_own_artifact (Surveil 1)
         ; trig ~label:"Golbez end step" ~target:Target_own_gy_creature
@@ -2641,10 +2678,12 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Gray Merchant of Asphodel"
+      ~subtypes:[ Creature_type "Zombie" ]
       ~triggers:[ trig ~label:"Gray Merchant devotion drain" On_etb_self Gray_merchant_drain ]
   ; base_def
       ~coverage:Full
       "Haliya, Guided by Light"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Soldier" ]
       ~overload:(mc [ W ], Warp_exile)
       ~triggers:
         [ trig ~label:"Haliya gain 1 life" On_etb_own_creature_or_artifact (Gain_life 1)
@@ -2653,6 +2692,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Heliod, the Radiant Dawn"
+      ~subtypes:[ Creature_type "God" ]
       ~activated:[ act ~label:"Transform Heliod" ~timing:Sorcery_speed
                      ~cost:{ Activation_cost.empty with mana = mc ~generic:3 ~phyrexian:[ U ] [] }
                      Transform_heliod ]
@@ -2666,6 +2706,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Humble Defector"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Rogue" ]
       ~activated:
         [ act
             ~label:"Draw 2 and donate"
@@ -2676,6 +2717,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Imotekh the Stormlord"
+      ~subtypes:[ Creature_type "Necron" ]
       ~triggers:
         [ trig
             ~label:"Imotekh create two 2/2 Necrons"
@@ -2690,6 +2732,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "K'rrik, Son of Yawgmoth"
+      ~subtypes:[ Creature_type "Phyrexian"; Creature_type "Horror"; Creature_type "Minion" ]
       ~mana_cost_override:(mc ~generic:4 ~phyrexian:[ B; B; B ] [])
       ~extra_keywords:[ Lifelink ]
       ~statics:[ Krrik_phyrexian_black ]
@@ -2697,14 +2740,17 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Kambal, Consul of Allocation"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Advisor" ]
       ~triggers:[ trig ~label:"Kambal drain 2" On_opp_casts_noncreature (Drain_affected_player 2) ]
   ; base_def
       ~coverage:Full
       "Kami of the Crescent Moon"
+      ~subtypes:[ Creature_type "Spirit" ]
       ~triggers:[ trig ~label:"Kami draw" On_each_draw_step (Target_player_draws 1) ]
   ; base_def
       ~coverage:Full
       "Karlov of the Ghost Council"
+      ~subtypes:[ Creature_type "Spirit"; Creature_type "Advisor" ]
       ~triggers:[ trig ~label:"Karlov +2/+2 counters" On_you_gain_life (Add_counters_self (Plus_one, 2)) ]
       ~activated:
         [ act
@@ -2720,15 +2766,18 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Kessig Flamebreather"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Shaman" ]
       ~triggers:
         [ trig ~label:"Kessig Flamebreather ping" On_you_cast_noncreature (Deal_damage_each_opponent 1) ]
   ; base_def
       ~coverage:Full
       "Khârn the Betrayer"
+      ~subtypes:[ Creature_type "Astartes"; Creature_type "Berserker" ]
       ~triggers:[ trig ~label:"Khârn Sigil of Corruption" On_lose_control_of_self (Draw 2) ]
   ; base_def
       ~coverage:Full
       "Kwain, Itinerant Meddler"
+      ~subtypes:[ Creature_type "Rabbit"; Creature_type "Wizard" ]
       ~activated:
         [ act
             ~label:"Each player draws and gains 1"
@@ -2738,18 +2787,21 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Liberator, Urza's Battlethopter"
+      ~subtypes:[ Creature_type "Thopter" ]
       ~extra_keywords:[ Flash; Flying ]
       ~statics:[ Grant_flash_to_artifacts_colorless ]
       ~triggers:[ trig ~label:"Liberator grow" ~condition:Self_power_below_mana_spent On_you_cast_any_spell (Add_counters_self (Plus_one, 1)) ]
   ; base_def
       ~coverage:Full
       "Liesa, Shroud of Dusk"
+      ~subtypes:[ Creature_type "Angel" ]
       ~extra_keywords:[ Flying; Lifelink ]
       ~statics:[ Liesa_commander_life_tax ]
       ~triggers:[ trig ~label:"Liesa spell tax" On_any_player_casts_spell (Lose_life 2) ]
   ; base_def
       ~coverage:Full
       "Loran of the Third Path"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Artificer" ]
       ~extra_keywords:[ Vigilance ]
       ~triggers:
         [ trig
@@ -2768,6 +2820,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Lotho, Corrupt Shirriff"
+      ~subtypes:[ Creature_type "Halfling"; Creature_type "Rogue" ]
       ~triggers:
         [ trig
             ~label:"Lotho Treasure"
@@ -2777,10 +2830,13 @@ let all_card_defs : Card_def.t list =
                ; Create_tokens { token = Token_spec.treasure; count = 1; for_opponent = false }
                ])
         ]
-  ; base_def ~coverage:Full "Master of Etherium" ~statics:[ Master_of_etherium_cda_and_lord ]
+  ; base_def ~coverage:Full "Master of Etherium"
+      ~subtypes:[ Creature_type "Vedalken"; Creature_type "Wizard" ]
+      ~statics:[ Master_of_etherium_cda_and_lord ]
   ; base_def
       ~coverage:Full
       "Metalwork Colossus"
+      ~subtypes:[ Creature_type "Construct" ]
       ~statics:[ Cost_reduction_noncreature_artifacts_mv ]
       ~activated:
         [ act
@@ -2792,6 +2848,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Necron Deathmark"
+      ~subtypes:[ Creature_type "Necron" ]
       ~extra_keywords:[ Flash ]
       ~triggers:
         [ trig
@@ -2803,12 +2860,14 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Nelly Borca, Impulsive Accuser"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Detective" ]
       ~extra_keywords:[ Vigilance ]
       ~triggers:
         [ trig ~label:"Nelly Borca suspect & goad" ~target:Target_creature On_self_attacks Nelly_borca_attack ]
   ; base_def
       ~coverage:Full
       "Niv-Mizzet, Ghost Counsel"
+      ~subtypes:[ Creature_type "Spirit"; Creature_type "Dragon" ]
       ~extra_keywords:[ Flying ]
       ~triggers:[ trig ~label:"Niv-Mizzet life-to-cards" On_you_gain_life Niv_mizzet_pay_life_draw ]
       ~activated:
@@ -2823,6 +2882,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Pinnacle Monk"
+      ~subtypes:[ Creature_type "Djinn"; Creature_type "Monk" ]
       ~extra_keywords:[ Prowess ]
       ~mdfc_land:{ name = "Mystic Peak"; colors = [ R ]; etb = Bolt_pay_3_life }
       ~triggers:
@@ -2835,6 +2895,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Psychic Frog"
+      ~subtypes:[ Creature_type "Frog" ]
       ~triggers:[ trig ~label:"Psychic Frog draw" On_self_combat_damage_to_player (Draw 1) ]
       ~activated:
         [ act
@@ -2849,16 +2910,19 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Psychosis Crawler"
+      ~subtypes:[ Creature_type "Phyrexian"; Creature_type "Horror" ]
       ~statics:[ Psychosis_crawler_cda ]
       ~triggers:[ trig ~label:"Psychosis Crawler drain" On_you_draw (Each_opp_loses_life 1) ]
   ; base_def
       ~coverage:Full
       "Razorkin Needlehead"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Assassin" ]
       ~statics:[ Razorkin_first_strike_your_turn ]
       ~triggers:[ trig ~label:"Razorkin Needlehead ping" On_opp_draws (Deal_damage_to_target 1) ]
   ; base_def
       ~coverage:Full
       "Sai, Master Thopterist"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Artificer" ]
       ~triggers:
         [ trig
             ~label:"Sai Thopter token"
@@ -2874,6 +2938,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Scrawling Crawler"
+      ~subtypes:[ Creature_type "Phyrexian"; Creature_type "Construct" ]
       ~triggers:
         [ trig ~label:"Scrawling Crawler upkeep draw" On_your_upkeep (Each_player_draws 1)
         ; trig ~label:"Scrawling Crawler draw ping" On_opp_draws (Target_opp_loses_life 1)
@@ -2881,6 +2946,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Sokrates, Athenian Teacher"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Advisor" ]
       ~extra_keywords:[ Defender ]
       ~statics:[ Sokrates_hexproof_untapped ]
       ~activated:
@@ -2893,14 +2959,17 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Sorin of House Markov"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Noble" ]
       ~extra_keywords:[ Lifelink; Extort ]
   ; base_def
       ~coverage:Full
       "Soul Warden"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Cleric" ]
       ~triggers:[ trig ~label:"Soul Warden gain 1" On_etb_other_creature (Gain_life 1) ]
   ; base_def
       ~coverage:Full
       "Stiltzkin, Moogle Merchant"
+      ~subtypes:[ Creature_type "Moogle" ]
       ~extra_keywords:[ Lifelink ]
       ~activated:
         [ act
@@ -2912,6 +2981,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Storm-Kiln Artist"
+      ~subtypes:[ Creature_type "Dwarf"; Creature_type "Shaman" ]
       ~statics:[ Storm_kiln_artist_power ]
       ~triggers:
         [ trig
@@ -2922,6 +2992,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Suture Priest"
+      ~subtypes:[ Creature_type "Phyrexian"; Creature_type "Cleric" ]
       ~triggers:
         [ trig ~label:"Suture Priest gain 1" On_etb_another_own_creature (May (Gain_life 1))
         ; trig ~label:"Suture Priest opp loses 1" On_etb_opp_creature (May (Target_opp_loses_life 1))
@@ -2929,11 +3000,13 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Tandem Lookout"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Scout" ]
       ~extra_keywords:[ Soulbond ]
       ~triggers:[ trig ~label:"Soulbond" On_etb_self (Soulbond_pair None) ]
   ; base_def
       ~coverage:Full
       "The Council of Four"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Noble" ]
       ~triggers:
         [ trig ~label:"Council of Four draw" On_any_player_draws_second_card (Draw 1)
         ; trig
@@ -2944,6 +3017,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "The Locust God"
+      ~subtypes:[ Creature_type "God" ]
       ~extra_keywords:[ Flying ]
       ~triggers:
         [ trig
@@ -2961,7 +3035,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "The Reality Chip"
-      ~subtypes:[ Equipment ]
+      ~subtypes:[ Equipment; Creature_type "Jellyfish" ]
       ~statics:[ Play_from_top_when_attached ]
       ~activated:
         [ act
@@ -2974,6 +3048,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Thermo-Alchemist"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Shaman" ]
       ~extra_keywords:[ Defender ]
       ~triggers:[ trig ~label:"Thermo-Alchemist untap" On_you_cast_instant_or_sorcery Untap_self ]
       ~activated:
@@ -2985,21 +3060,25 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Torrential Gearhulk"
+      ~subtypes:[ Creature_type "Construct" ]
       ~extra_keywords:[ Flash ]
       ~triggers:[ trig ~label:"Torrential Gearhulk cast instant" ~target:Target_own_gy_instant_or_sorcery On_etb_self Torrential_gearhulk_etb ]
   ; base_def
       ~coverage:Full
       "Tribute Mage"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Wizard" ]
       ~triggers:
         [ trig ~label:"Tribute Mage tutor MV 2 artifact" On_etb_self (Search_artifact_to_hand { max_mv = 2; exact_mv = true }) ]
   ; base_def
       ~coverage:Full
       "Trinket Mage"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Wizard" ]
       ~triggers:
         [ trig ~label:"Trinket Mage tutor MV <= 1 artifact" On_etb_self (Search_artifact_to_hand { max_mv = 1; exact_mv = false }) ]
   ; base_def
       ~coverage:Full
       "Twenty-Toed Toad"
+      ~subtypes:[ Creature_type "Frog"; Creature_type "Wizard" ]
       ~statics:[ Max_hand_size_twenty ]
       ~triggers:
         [ trig
@@ -3011,6 +3090,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Unruly Catapult"
+      ~subtypes:[ Creature_type "Construct" ]
       ~extra_keywords:[ Defender ]
       ~triggers:[ trig ~label:"Unruly Catapult untap" On_you_cast_instant_or_sorcery Untap_self ]
       ~activated:
@@ -3022,6 +3102,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Urabrask"
+      ~subtypes:[ Creature_type "Phyrexian"; Creature_type "Praetor" ]
       ~activated:[ act ~label:"Transform into The Great Work" ~timing:Sorcery_speed
                      ~cost:{ Activation_cost.empty with mana = mc [ R ] } Transform_urabrask ]
       ~extra_keywords:[ First_strike ]
@@ -3035,6 +3116,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Urza, Lord High Artificer"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Artificer" ]
       ~statics:[ Urza_artifacts_tap_for_blue ]
       ~triggers:
         [ trig
@@ -3052,6 +3134,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Vilis, Broker of Blood"
+      ~subtypes:[ Creature_type "Demon" ]
       ~extra_keywords:[ Flying ]
       ~triggers:[ trig ~label:"Vilis draw on life loss" On_you_lose_life (Draw (-1)) ]
       ~activated:
@@ -3064,6 +3147,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Vivi Ornitier"
+      ~subtypes:[ Creature_type "Wizard" ]
       ~mana_abilities:[ Vivi_power_mana ]
       ~activated:
         [ act
@@ -3082,6 +3166,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Waker of Waves"
+      ~subtypes:[ Creature_type "Whale" ]
       ~statics:[ Waker_of_waves_debuff ]
       ~channel:(mc ~generic:1 [ U ], No_target, Waker_choose_card)
   (* Back face verified via Scryfall MH3 #239:
@@ -3090,6 +3175,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Witch Enchanter"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Warlock" ]
       ~mdfc_land:{ name = "Witch-Blessed Meadow"; colors = [ W ]; etb = Bolt_pay_3_life }
       ~triggers:
         [ trig
@@ -3101,12 +3187,14 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Witch of the Moors"
+      ~subtypes:[ Creature_type "Human"; Creature_type "Warlock" ]
       ~extra_keywords:[ Deathtouch ]
       ~triggers:[ trig ~label:"Witch of the Moors end step" ~target:Target_own_gy_creature
                     ~condition:Controller_gained_life On_your_end_step Witch_of_the_moors_end_step ]
   ; base_def
       ~coverage:Full
       "Yes Man, Personal Securitron"
+      ~subtypes:[ Creature_type "Robot" ]
       ~triggers:
         [ trig
             ~label:"Yes Man Soldiers"
@@ -3123,6 +3211,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Zedruu the Greathearted"
+      ~subtypes:[ Creature_type "Minotaur"; Creature_type "Monk" ]
       ~triggers:[ trig ~label:"Zedruu upkeep" On_your_upkeep Zedruu_upkeep ]
       ~activated:
         [ act
