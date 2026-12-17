@@ -3152,15 +3152,14 @@ let%expect_test "Item 14: Otawara channel cost reduction accepted + randomized c
                     if not (List.is_empty rand_attacks) then incr attacks_declared;
                     Ok ()
                   | Error _ ->
-                    (* Retry with empty; if goaded, fallback after 3 rejects auto-satisfies goad+tax *)
+                    (* Empty may also be illegal if a creature must attack. *)
                     Cr_engine.apply_action g seat (Declare_attackers []))
              in
              (match atk_res with
               | Ok () -> ()
               | Error _ ->
-                for _ = 1 to 3 do
-                  ignore (Cr_engine.apply_action g seat (Declare_attackers []) : (unit, string) Result.t)
-                done)
+                Cr_engine.apply_action g seat (Cr_engine.fallback_action g prompt)
+                |> Result.ok_or_failwith)
            | Declare_blockers { incoming_attackers; eligible_blockers } ->
              (* Randomly attempt legal blocks (~50% of eligible blockers); use the legal compulsory block plan if illegal (e.g. Menace/Flying) *)
              let rand_blocks =
@@ -3217,7 +3216,7 @@ let%expect_test "Review 2 Item 1: Match_runner + Heuristic_agent with goaded cre
   let pod = load_playgroup_pod () in
   (* Construct a deterministic scenario: Seat_0 has a goaded 4/4 and 0 mana,
      Seat_2 has Propaganda and is Seat_0's top threat (highest life + creature).
-     Verify both direct 4-attempt progression AND a full Match_runner game with Nelly + Propaganda terminate! *)
+     Verify both explicit fallback after three attempts and a full Match_runner game with Nelly + Propaganda terminate! *)
   let eng = make_test_engine ~decks:pod () in
   let nelly = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 (find_pod_card pod "Nelly Borca, Impulsive Accuser") in
   let _goaded = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 (find_pod_card pod "Urabrask") in
@@ -3241,7 +3240,7 @@ let%expect_test "Review 2 Item 1: Match_runner + Heuristic_agent with goaded cre
   let all_taxed_empty_ok = Result.is_ok (Cr_engine.apply_action eng Seat_0 (Declare_attackers [])) in
   (* Now the exact reviewer hang scenario: ONLY Seat_2 has Propaganda AND Seat_2 is the heuristic's top threat
      (55 life), Seat_3 is untaxed, Seat_0 has a goaded 4/4 and 0 mana. Drive REAL Heuristic_agent with
-     Match_runner's exact retry (max_retries=2) + safe_fallback_action ([]) loop — MUST resolve in 1 cycle! *)
+     Match_runner's retry (max_retries=2) + explicit fallback loop — MUST resolve in 1 cycle! *)
   let eng2 = make_test_engine ~decks:pod () in
   let nelly2 = Cr_engine.Inspect.put_on_battlefield eng2 ~owner:Seat_1 (find_pod_card pod "Nelly Borca, Impulsive Accuser") in
   let _goaded2 = Cr_engine.Inspect.put_on_battlefield eng2 ~owner:Seat_0 (find_pod_card pod "Urabrask") in
@@ -3284,7 +3283,8 @@ let%expect_test "Review 2 Item 1: Match_runner + Heuristic_agent with goaded cre
               if retries_left > 0
               then attempt (retries_left - 1) (Some err)
               else (
-                ignore (Cr_engine.apply_action eng2 Seat_0 (Declare_attackers []) : (unit, string) Result.t);
+                Cr_engine.apply_action eng2 Seat_0 (Cr_engine.fallback_action eng2 prompt)
+                |> Result.ok_or_failwith;
                 return ())
           in
           let%bind () = attempt 2 None in

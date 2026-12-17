@@ -239,7 +239,6 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                       { eligible_attackers = eligible; legal_defenders = defenders }
                   in
                   t.pending_prompt <- Some (t.active_seat, prompt);
-                  t.attack_rejects_on_prompt <- 0;
                   Needs_decision { seat = t.active_seat; tier = Tier_2_strategic; prompt }))
             | Declare_blockers when not t.combat.blockers_declared ->
               (match t.combat.defenders_to_block with
@@ -607,7 +606,6 @@ let choose_attack_targets t seat ~eval attacks ~finish =
   in
   match payment minimum with
   | None ->
-    t.attack_rejects_on_prompt <- t.attack_rejects_on_prompt + 1;
     reject t seat
       (sprintf
          "Cannot pay attack tax ({%d}) required by Propaganda/Ghostly Prison/Sphere of Safety"
@@ -958,13 +956,10 @@ let apply_action_inner t seat (action : Action.t) =
                     check_ward_trigger t ~caster:seat ~target ~stack_id;
                     run_sbas_and_flush t;
                     Ok ()))))
-      | Declare_attackers { eligible_attackers; legal_defenders }, Declare_attackers raw_attacks ->
+      | Declare_attackers { eligible_attackers; legal_defenders }, Declare_attackers attacks ->
+        (* CR 734.1. Reject the same invalid declaration on every retry.
+           A driver can separately request and submit [fallback_action]. *)
         let eval = evaluate_battlefield t in
-        let attacks =
-          if List.is_empty raw_attacks && t.attack_rejects_on_prompt >= 3
-          then mandatory_attacks t ~eligible_attackers ~legal_defenders
-          else raw_attacks
-        in
         let seen = Ids.Card_instance_id.Hash_set.create () in
         let invalid =
           List.find_map attacks ~f:(fun { attacker; defender } ->
@@ -1004,11 +999,9 @@ let apply_action_inner t seat (action : Action.t) =
         in
         (match attack_error with
          | Some err ->
-           t.attack_rejects_on_prompt <- t.attack_rejects_on_prompt + 1;
            reject t seat err
          | None ->
            choose_attack_targets t seat ~eval attacks ~finish:(fun attacks ->
-              t.attack_rejects_on_prompt <- 0;
               t.combat.attackers_declared <- true;
               t.combat.attacks <- attacks;
               let count = List.length attacks in

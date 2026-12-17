@@ -702,7 +702,6 @@ let create
                else None)
           ; pending_first_turn = false
           ; pending_target_choices = []
-          ; attack_rejects_on_prompt = 0
           ; combat = empty_combat ()
           ; next_card_id = !next_card_id
           ; next_stack_id = Ids.Stack_item_id.of_int 1

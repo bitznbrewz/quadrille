@@ -345,7 +345,6 @@ type t =
   ; mutable pending_first_turn : bool
   ; mutable pending_target_choices :
       (Ids.Stack_item_id.t * Seat.t * string * Action.Target.t list) list
-  ; mutable attack_rejects_on_prompt : int
   ; mutable combat : combat_state
   ; mutable next_card_id : Ids.Card_instance_id.t
   ; mutable next_stack_id : Ids.Stack_item_id.t
