@@ -1558,7 +1558,8 @@ let all_card_defs : Card_def.t list =
         ]
   ; base_def ~coverage:Full "Stoneforged Blade"
       ~subtypes:[ Equipment ] ~extra_keywords:[ Indestructible ]
-      ~statics:[ Equipment_bonus (5, 5) ] ~activated:[ free_equip ]
+      ~statics:[ Equipment_bonus (5, 5); Equipment_grant_keywords [ Double_strike ] ]
+      ~activated:[ free_equip ]
   ; shock_land "Godless Shrine" Plains Swamp
   ; shock_land "Hallowed Fountain" Plains Island
   ; shock_land "Sacred Foundry" Mountain Plains

@@ -330,6 +330,41 @@ let%test_unit "CR 111.4. Nahiri's Kor Soldier takes both types and her Blade kee
     else check t token [ "Kor"; "Soldier" ])
 ;;
 
+let%test_unit "CR 702.4. Stoneforged Blade grants double strike only while equipped" =
+  List.iter [ false; true ] ~f:(fun remove ->
+    let t = engine () in
+    let walker =
+      I.put_on_battlefield t ~owner:Seat_0 (from_catalog "Nahiri, the Lithomancer")
+    in
+    let bears = I.put_on_battlefield t ~owner:Seat_0 (from_catalog "Grizzly Bears") in
+    let bounce = I.put_in_hand t ~owner:Seat_0 (from_catalog "Boomerang") in
+    for _ = 1 to 2 do
+      ignore (I.put_on_battlefield t ~owner:Seat_0 (from_catalog "Island") : Cr_object.t)
+    done;
+    Cr_object.add_counters walker Loyalty 10;
+    A.activate t walker "-10";
+    settle t;
+    let blade = single t in
+    assert (E.has_keyword (eval t blade) Indestructible);
+    assert (not (E.has_keyword (eval t bears) Double_strike));
+    A.activate t blade "Equip {0}" ~target:(Permanent bears.id);
+    settle t;
+    [%test_eq: int] 7 (E.effective_power (eval t bears));
+    assert (E.has_keyword (eval t bears) Double_strike);
+    ignore
+      (I.put_on_battlefield t ~owner:Seat_1 (from_catalog "Grizzly Bears") : Cr_object.t);
+    Combat_assignment_test.declare t [ bears, [] ];
+    Combat_assignment_test.at_priority t Combat_damage;
+    [%test_eq: int] 33 (I.life t Seat_1);
+    if remove
+    then (
+      cast t Seat_0 bounce ~target:(Permanent blade.id);
+      settle t;
+      assert (not (E.has_keyword (eval t bears) Double_strike)));
+    Combat_assignment_test.at_priority t End_combat;
+    [%test_eq: int] (if remove then 33 else 26) (I.life t Seat_1))
+;;
+
 let%test_unit "CR 111.4. Guild and artifact Soldiers have distinct type lines" =
   let t = engine () in
   ignore
