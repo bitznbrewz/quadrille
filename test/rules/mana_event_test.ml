@@ -130,3 +130,190 @@ let%test_unit "K'rrik pays for the black symbol independently of a Horizon land 
   [%test_eq: int] 3 (Cr_object.counter_count font Blood);
   [%test_eq: int] 37 (I.life t Seat_0)
 ;;
+
+let check_cast t seat (spell : Cr_object.t) (source : Cr_object.t) life =
+  I.set_life t seat life;
+  let offered = Option.is_some (cast_index (priority t seat) spell) in
+  [%test_eq: bool] (life >= 3) offered;
+  if offered
+  then (
+    cast t seat spell;
+    [%test_eq: int] (life - 3) (I.life t seat);
+    [%test_eq: bool] (life > 3) (I.is_alive t seat))
+  else (
+    assert (not source.tapped);
+    [%test_eq: int] life (I.life t seat);
+    assert (List.is_empty (I.stack_entries t)))
+;;
+
+let%test_unit "CR 119.4, 601.2g-h. K'rrik pays after Adarkar Wastes deals damage" =
+  List.iter [ 1; 2; 3; 4 ] ~f:(fun life ->
+    let t = engine () in
+    ignore (put t "K'rrik, Son of Yawgmoth" : Cr_object.t);
+    let source = put t "Adarkar Wastes" in
+    let spell = I.put_in_hand t ~owner:Seat_0 (card "Baleful Strix") in
+    check_cast t Seat_0 spell source life)
+;;
+
+let%test_unit "Liesa's tax must still be payable after Caves of Koilos" =
+  let module C = Commander_zones_test in
+  List.iter [ 1; 2; 3; 4 ] ~f:(fun life ->
+    let t, liesa = C.setup () in
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    ignore (C.remove t liesa "Cyclonic Rift" U 2 : Cr_object.t);
+    C.owner_choice t liesa ~before:Battlefield ~alternative:"Put into hand";
+    C.answer t ~return:true;
+    settle t;
+    I.set_phase t ~active:Seat_1 Precombat_main;
+    I.add_mana t Seat_1 Colorless 2;
+    I.add_mana t Seat_1 (Color W) 2;
+    let caves = I.put_on_battlefield t ~owner:Seat_1 (from_catalog "Caves of Koilos") in
+    check_cast t Seat_1 liesa caves life)
+;;
+
+let%test_unit "Mana activations can pay the last life before taking lethal damage" =
+  List.iter [ false; true ] ~f:(fun reverse ->
+    let t = engine () in
+    let lands = [ "Silent Clearing"; "Adarkar Wastes" ] in
+    List.iter
+      (if reverse then List.rev lands else lands)
+      ~f:(fun name -> ignore (put t name : Cr_object.t));
+    let spell = I.put_in_hand t ~owner:Seat_0 (card "Baleful Strix") in
+    I.set_life t Seat_0 1;
+    cast t Seat_0 spell;
+    assert (not (I.is_alive t Seat_0));
+    let payments =
+      Cr_engine.events t
+      |> List.filter_map ~f:(fun (e : Event.t) ->
+        match e.payload with
+        | Life_changed { seat = Seat_0; old_life; new_life; cause = Life_payment; _ } ->
+          Some (old_life, new_life)
+        | _ -> None)
+    in
+    [%test_eq: (int * int) list] [ 1, 0 ] payments;
+    [%test_eq: int] (-1) (I.life t Seat_0))
+;;
+
+let%test_unit "Greed can pay two after mana damage only with enough life or lifelink" =
+  let module A = Cr_rules_test.Activation_test in
+  List.iter
+    [ 2, false, false; 2, true, true; 3, false, true ]
+    ~f:(fun (life, lifelink, legal) ->
+      let t = engine () in
+      let greed = put t "Greed" in
+      let source = put t "Caves of Koilos" in
+      if lifelink
+      then
+        I.add_continuous_effect
+          t
+          { id = 224
+          ; source_id = None
+          ; source_controller = Seat_0
+          ; timestamp = 224
+          ; duration = Until_end_of_turn
+          ; filter = Specific source.id
+          ; modification = Add_keyword Lifelink
+          ; from_static_ability = false
+          };
+      I.set_life t Seat_0 life;
+      [%test_eq: bool] legal (Option.is_some (A.find t greed "Pay B"));
+      if legal
+      then (
+        A.activate t greed "Pay B";
+        [%test_eq: int] 0 (I.life t Seat_0);
+        assert (not (I.is_alive t Seat_0))))
+;;
+
+let%test_unit "A player at two can use a Treasure to activate Greed instead of paying \
+               for pain mana"
+  =
+  let t = engine () in
+  let greed = put t "Greed" in
+  let source = put t "Caves of Koilos" in
+  let vault = put t "Treasure Vault" in
+  I.add_mana t Seat_0 Colorless 2;
+  Cr_rules_test.Activation_test.activate t vault "Treasure";
+  Cr_rules_test.Activation_test.choose t [ "X = 1" ];
+  settle t;
+  I.set_life t Seat_0 2;
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  Cr_rules_test.Activation_test.activate t greed "Pay B";
+  [%test_eq: int] 0 (I.life t Seat_0);
+  assert (not source.tapped)
+;;
+
+let%test_unit "Ancient Tomb can fund generic mana after Silent Clearing spends the last \
+               life"
+  =
+  List.iter [ 1; 4 ] ~f:(fun life ->
+    let t = engine () in
+    let tomb = put t "Ancient Tomb" in
+    let lands =
+      List.map [ "Silent Clearing"; "Sunbaked Canyon"; "Nurturing Peatland" ] ~f:(put t)
+    in
+    I.set_life t Seat_0 life;
+    pay t ~generic:2 [ B ];
+    if life = 1
+    then (
+      [%test_eq: (string * int) list] [ "Ancient Tomb", 2; "Paid", 1 ] (changes t);
+      [%test_eq: int] (-2) (I.life t Seat_0);
+      assert (not (I.is_alive t Seat_0));
+      List.iter (tomb :: lands) ~f:(fun o -> [%test_eq: Zone.t] Outside_game o.zone))
+    else (
+      [%test_eq: int] 1 (I.life t Seat_0);
+      assert (I.is_alive t Seat_0);
+      let tapped = List.count lands ~f:(fun o -> o.tapped) in
+      [%test_eq: int] 3 (tapped + if tomb.tapped then 2 else 0)))
+;;
+
+let%test_unit "A two-mana activation costs the same life even when only one mana is spent"
+  =
+  let module M = Cr_mana in
+  let tomb =
+    M.Mana_source.colorless_source
+      (Ids.Card_instance_id.of_int 1)
+      ~name:"Ancient Tomb"
+      ~amount:2
+      ~self_damage:2
+      ()
+  in
+  let horizon =
+    { M.Mana_source.source_id = Ids.Card_instance_id.of_int 2
+    ; name = "Silent Clearing"
+    ; modes =
+        [ Produce_choice
+            { options = [ Color B; Color W ]
+            ; amount = 1
+            ; life_cost = 1
+            ; self_damage = 0
+            ; sacrifice_self = false
+            ; tap_self = true
+            }
+        ]
+    }
+  in
+  let treasure = M.Mana_source.treasure_source (Ids.Card_instance_id.of_int 3) in
+  let solve generic =
+    M.solve_payment
+      ~pool:(Mana_pool.empty ())
+      ~sources:[ tomb; horizon; treasure ]
+      ~life_available:3
+      ~life_due:1
+      ~cost:(Cr_mana_cost.make ~generic [ B ])
+      ()
+  in
+  let plan = Option.value_exn (solve 2) in
+  [%test_eq: int * int] (0, 2) (plan.life_paid, plan.self_damage_taken);
+  assert (Option.is_none (solve 3));
+  let low =
+    M.solve_payment
+      ~pool:(Mana_pool.empty ())
+      ~sources:[ tomb; horizon; treasure ]
+      ~life_available:2
+      ~life_due:1
+      ~cost:(Cr_mana_cost.make ~generic:1 [ B ])
+      ()
+    |> Option.value_exn
+  in
+  [%test_eq: int * int] (1, 0) (low.life_paid, low.self_damage_taken)
+;;

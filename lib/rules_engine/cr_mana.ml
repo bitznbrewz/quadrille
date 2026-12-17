@@ -166,6 +166,57 @@ module Payment_plan = struct
   [@@deriving sexp, compare, equal]
 end
 
+(* CR 119.4, 601.2g-h and 605.3b. Damaging mana abilities may be
+   lethal, but the spell or ability's subsequent life costs must still
+   be payable. Life-only mana activations can happen before damage. *)
+type payment_priority = Normal | Minimize_payments | Minimize_loss
+
+type life_budget =
+  { available : int
+  ; due_after_mana : int
+  ; has_lifelink : Ids.Card_instance_id.t -> bool
+  ; priority : payment_priority
+  ; mutable insufficient_life : bool
+  }
+
+let mana_damage_loss ~has_lifelink activations =
+  List.sum (module Int) activations ~f:(fun (a : Source_activation.t) ->
+    if a.self_damage > 0 && not (has_lifelink a.source_id) then a.self_damage else 0)
+;;
+
+let within_budget budget ~paid ~activations =
+  let activation_cost =
+    List.sum (module Int) activations ~f:(fun (a : Source_activation.t) -> a.life_cost)
+  in
+  let pays_later = budget.due_after_mana > 0 || paid > activation_cost in
+  let required =
+    if pays_later
+    then paid + mana_damage_loss ~has_lifelink:budget.has_lifelink activations
+    else paid
+  in
+  if required > budget.available then budget.insufficient_life <- true;
+  required <= budget.available
+;;
+
+(* A preferred plan can be illegal when it saves a Treasure at the expense
+   of life. In a retry, prioritize the remaining life over source preferences.
+   Every candidate is checked independently of these heuristic weights. *)
+let life_penalty budget id ~amount cost damage =
+  match budget.priority with
+  | Normal -> (cost + damage) * 100
+  | Minimize_payments -> cost * 10_000
+  | Minimize_loss ->
+    let loss = if damage > 0 && budget.has_lifelink id then 0 else damage in
+    (* Multi-mana activations with a fixed cost are handled separately. *)
+    if amount > 1 then 0 else (cost + loss) * 10_000
+;;
+
+let phyrexian_penalty budget =
+  match budget.priority with
+  | Normal -> 250
+  | Minimize_payments | Minimize_loss -> 20_000
+;;
+
 (** Exact integer Min-Cost Max-Flow (SPFA) on a small directed network. *)
 module Mcmf = struct
   type edge =
@@ -405,8 +456,7 @@ let direct_modes (src : Mana_source.t) =
     - All Hybrid, Phyrexian, and K'rrik pips live directly in the network (zero 2^k expansion!).
     - Active Signets and Filter lands are modeled either unlayered (with a mandatory Wave-0
       bootstrap gate + post-flow causal acyclicity verification) or in an explicit causal layer DAG.
-    - CR 119.4: life payment is legal iff [total_life_paid <= life_available]; self-damage (e.g.
-      Ancient Tomb, Pain lands, Talismans) is never blocked by low life. *)
+    - CR 119.4: check life costs after reconstructing the chosen activations. *)
 let solve_network
   ~(pool : Mana_pool.t)
   ~(sources : Mana_source.t list)
@@ -416,7 +466,7 @@ let solve_network
   ~(cost : Cr_mana_cost.t)
   ~(generic_needed : int)
   ~(leave_open : Card.Color.t list)
-  ~(life_available : int)
+  ~budget
   ~(max_phy_life_pips : int)
   ~(forbid_one_life_sources : bool)
   ~(krrik_active : bool)
@@ -493,7 +543,7 @@ let solve_network
       c1, c2, hnode)
   in
   (* Phyrexian + K'rrik sinks (directly in network — zero 2^P branching!) *)
-  let phy_life_cap = Int.max 0 (Int.min max_phy_life_pips (life_available / 2)) in
+  let phy_life_cap = Int.max 0 (Int.min max_phy_life_pips (budget.available / 2)) in
   let phy_life_node = Mcmf.add_node g in
   if phy_life_cap > 0 && not (List.is_empty !phy_cols)
   then ignore (Mcmf.add_edge g ~from:src_n ~to_:phy_life_node ~cap:phy_life_cap ~cost:0 : Mcmf.edge);
@@ -504,7 +554,7 @@ let solve_network
       spend (color_idx col) ~to_:pnode ~cap:1 ~cost:0;
       if phy_life_cap > 0
       then (
-        let le = Mcmf.add_edge g ~from:phy_life_node ~to_:pnode ~cap:1 ~cost:250 in
+        let le = Mcmf.add_edge g ~from:phy_life_node ~to_:pnode ~cap:1 ~cost:(phyrexian_penalty budget) in
         phy_life_edges := le :: !phy_life_edges);
       ignore (Mcmf.add_edge g ~from:pnode ~to_:sink_n ~cap:1 ~cost:0 : Mcmf.edge);
       total_demand := !total_demand + 1;
@@ -723,7 +773,7 @@ let solve_network
                   5
                   + (if not tap_self then 40 else 0)
                   + (if sacrifice_self then 1000 else 0)
-                  + ((life_cost + self_damage) * 100)
+                  + life_penalty budget src.source_id ~amount life_cost self_damage
                 in
                 let mnode = Mcmf.add_node g in
                 ignore (Mcmf.add_edge g ~from:src_n ~to_:mnode ~cap:amount ~cost:pen : Mcmf.edge);
@@ -750,7 +800,7 @@ let solve_network
                 10
                 + (if not tap_self then 40 else 0)
                 + (if sacrifice_self then 1000 else 0)
-                + ((life_cost + self_damage) * 100)
+                + life_penalty budget src.source_id ~amount life_cost self_damage
                 + (List.length (symbols options) * 3)
               in
               let mnode = Mcmf.add_node g in
@@ -862,10 +912,7 @@ let solve_network
           }
           : Source_activation.t)
          :: !activations);
-    (* CR 119.4: You MAY pay life equal to your life total ([<= life_available]),
-       whereas self-damage from mana abilities (Ancient Tomb / pain lands) is NEVER a payment
-       restriction. *)
-    if !life_paid > life_available
+    if not (within_budget budget ~paid:!life_paid ~activations:!activations)
     then None
     else (
       let delve_exile =
@@ -900,7 +947,7 @@ let solve_network
 ;;
 
 (** Wrapper around [solve_network] that handles the rare interaction between 1-life mana sources
-    and 2-life Phyrexian pips when [life_available] is tight, plus colored multi-mana [leave_open]. *)
+    and 2-life Phyrexian pips when life is tight, plus colored multi-mana [leave_open]. *)
 let solve_with_life_budget
   ~pool
   ~sources
@@ -910,7 +957,7 @@ let solve_with_life_budget
   ~cost
   ~generic_needed
   ~leave_open
-  ~life_available
+  ~budget
   ~krrik_active
   ~delve_cards
   ~improvise_artifacts
@@ -939,7 +986,7 @@ let solve_with_life_budget
     || (krrik_active && List.mem cost.colored Card.Color.B ~equal:Card.Color.equal)
   in
   let try_variant reserved_multi_ids =
-    let max_phy = life_available / 2 in
+    let max_phy = budget.available / 2 in
     match
       solve_network
         ~pool
@@ -950,7 +997,7 @@ let solve_with_life_budget
         ~cost
         ~generic_needed
         ~leave_open
-        ~life_available
+        ~budget
         ~max_phy_life_pips:max_phy
         ~forbid_one_life_sources:false
         ~krrik_active
@@ -964,7 +1011,7 @@ let solve_with_life_budget
       if not has_phy
       then None
       else (
-        (* If a 1-life mana source combined with Phyrexian life exceeded [life_available],
+        (* If a 1-life mana source combined with Phyrexian life exceeded the budget,
            try forbidding 1-life sources first, then stepping down Phyrexian life cap. *)
         match
           solve_network
@@ -976,7 +1023,7 @@ let solve_with_life_budget
             ~cost
             ~generic_needed
             ~leave_open
-            ~life_available
+            ~budget
             ~max_phy_life_pips:max_phy
             ~forbid_one_life_sources:true
             ~krrik_active
@@ -1001,7 +1048,7 @@ let solve_with_life_budget
                   ~cost
                   ~generic_needed
                   ~leave_open
-                  ~life_available
+                  ~budget
                   ~max_phy_life_pips:cap
                   ~forbid_one_life_sources:false
                   ~krrik_active
@@ -1181,19 +1228,11 @@ let prune_signets ~try_signets initial_plan signets =
     drop initial_plan [] signets)
 ;;
 
-let solve_payment
-  ~pool
-  ~sources
-  ~(cost : Cr_mana_cost.t)
-  ?(x = 0)
-  ?(leave_open = [])
-  ?(life_available = 40)
-  ?(krrik_active = false)
-  ?(delve_cards = [])
-  ?(improvise_artifacts = [])
-  ?(convoke_creatures = [])
-  ()
+let find_payment
+  ~pool ~sources ~(cost : Cr_mana_cost.t) ~x ~leave_open ~budget ~krrik_active
+  ~delve_cards ~improvise_artifacts ~convoke_creatures
   =
+  let life_available = budget.available in
   let generic_needed = cost.generic + (cost.x_count * Int.max 0 x) in
   let signets = extract_signets sources in
   let filters = extract_filters sources in
@@ -1223,7 +1262,7 @@ let solve_payment
         ~cost
         ~generic_needed
         ~leave_open
-        ~life_available
+        ~budget
         ~krrik_active
         ~delve_cards
         ~improvise_artifacts
@@ -1343,7 +1382,7 @@ let solve_payment
                        spend (color_idx col) ~to_:pn ~cap:1 ~cost:0;
                        let le =
                          if phy_life_cap > 0
-                         then Some (Mcmf.add_edge g ~from:phy_life_node ~to_:pn ~cap:1 ~cost:250)
+                         then Some (Mcmf.add_edge g ~from:phy_life_node ~to_:pn ~cap:1 ~cost:(phyrexian_penalty budget))
                          else None
                        in
                        ignore (Mcmf.add_edge g ~from:pn ~to_:sink_n ~cap:1 ~cost:0 : Mcmf.edge);
@@ -1444,7 +1483,7 @@ let solve_payment
                                 ~from:snode
                                 ~to_:mnode
                                 ~cap:amt
-                                ~cost:(10 + ((lc + sd) * 100) + if sac then 1000 else 0)
+                                ~cost:(10 + life_penalty budget src.source_id ~amount:amt lc sd + if sac then 1000 else 0)
                               : Mcmf.edge);
                            let se =
                              production_edges g ~from:mnode ~bus:bus.(0) opts amt
@@ -1528,7 +1567,7 @@ let solve_payment
                            }
                            : Source_activation.t)
                           :: !acts);
-                     if !life_paid > life_available
+                     if not (within_budget budget ~paid:!life_paid ~activations:!acts)
                      then None
                      else (
                        let delve_exile =
@@ -1597,6 +1636,80 @@ let solve_payment
          try_size 1))
 ;;
 
+(* The network prices mana units, but a Tomb deals two damage even
+   when spending just one. On a life shortfall, try without costly
+   multi-mana activations, then admit distinct sets of them. The only
+   registered such source is Ancient Tomb. Its copies are interchangeable. *)
+let retry_multi_mana_sources sources budget ~find =
+  let costly (src : Mana_source.t) = function
+    | Mana_mode.Produce_choice { amount; life_cost; self_damage; _ } ->
+      amount > 1 && (life_cost > 0 || (self_damage > 0 && not (budget.has_lifelink src.source_id)))
+    | _ -> false
+  in
+  let candidates = List.filter sources ~f:(fun (src : Mana_source.t) -> List.exists src.modes ~f:(costly src)) in
+  let key (src : Mana_source.t) = Sexp.to_string ([%sexp (src.modes : Mana_mode.t list)]) in
+  let try_subset subset =
+    let allowed = Ids.Card_instance_id.Set.of_list (List.map subset ~f:(fun (s : Mana_source.t) -> s.source_id)) in
+    find (List.map sources ~f:(fun (src : Mana_source.t) ->
+      if Set.mem allowed src.source_id then src
+      else { src with modes = List.filter src.modes ~f:(Fn.non (costly src)) }))
+  in
+  List.find_map (List.range 0 (List.length candidates + 1)) ~f:(fun n ->
+    List.find_map (choose_k_distinct ~key n candidates) ~f:try_subset)
+;;
+
+let solve_payment
+  ~pool
+  ~sources
+  ~(cost : Cr_mana_cost.t)
+  ?(x = 0)
+  ?(leave_open = [])
+  ?(life_available = 40)
+  ?(life_due = 0)
+  ?(has_lifelink = Fn.const false)
+  ?(krrik_active = false)
+  ?(delve_cards = [])
+  ?(improvise_artifacts = [])
+  ?(convoke_creatures = [])
+  ()
+  =
+  let available = life_available - life_due in
+  let budget =
+    { available; due_after_mana = life_due; has_lifelink
+    ; priority = Normal; insufficient_life = false }
+  in
+  let find ?(sources = sources) budget =
+    find_payment ~pool ~sources ~cost ~x ~leave_open ~budget ~krrik_active
+      ~delve_cards ~improvise_artifacts ~convoke_creatures
+  in
+  if available < 0 then None
+  else (
+    let result =
+      match find budget with
+      | None when budget.insufficient_life ->
+        (* Without a final payment, damage alone cannot make a plan
+           illegal. First try spending mana for every Phyrexian symbol. *)
+        let without_final_payment =
+          if life_due = 0 then find { budget with priority = Minimize_payments }
+          else None
+        in
+        (match without_final_payment with
+         | Some _ as plan -> plan
+         | None ->
+           retry_multi_mana_sources sources budget ~find:(fun sources ->
+             find ~sources { budget with priority = Minimize_loss }))
+      | result -> result
+    in
+    Option.map result ~f:(fun plan ->
+      if plan.life_paid = 0 || plan.life_paid + plan.self_damage_taken <= available
+      then plan
+      else (
+        let first, rest =
+          List.partition_tf plan.activations ~f:(fun a -> a.life_cost > 0)
+        in
+        { plan with activations = first @ rest })))
+;;
+
 let total_available_mana ~pool ~(sources : Mana_source.t list) =
   let base_mana =
     Mana_pool.total pool
@@ -1625,6 +1738,8 @@ let max_affordable_x
   ~(cost : Cr_mana_cost.t)
   ?(reduction = 0)
   ?(life_available = 40)
+  ?(life_due = 0)
+  ?(has_lifelink = Fn.const false)
   ?(krrik_active = false)
   ?(delve_cards = [])
   ?(improvise_artifacts = [])
@@ -1656,7 +1771,7 @@ let max_affordable_x
             ~pool
             ~sources
             ~cost:(Cr_mana_cost.payable cost ~x:mid ~reduction)
-            ~life_available
+            ~life_available ~life_due ~has_lifelink
             ~krrik_active
             ~delve_cards
             ~improvise_artifacts

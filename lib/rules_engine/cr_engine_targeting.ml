@@ -211,8 +211,7 @@ let solve_spell_payment ?delve_options t seat (obj : Cr_object.t) ~cost ~extra_l
   let krrik_active, delve_cards, improvise_artifacts, convoke_creatures =
     spell_payment_inputs ?delve_options t seat obj
   in
-  let life_avail = payable_life p - extra_life in
-  if life_avail < 0
+  if payable_life p < extra_life
   then None
   else
     Cr_mana.solve_payment
@@ -220,7 +219,7 @@ let solve_spell_payment ?delve_options t seat (obj : Cr_object.t) ~cost ~extra_l
       ~sources:(untapped_mana_sources t seat)
       ~cost
       ~leave_open
-      ~life_available:life_avail
+      ~life_available:(payable_life p) ~life_due:extra_life ~has_lifelink:(mana_source_has_lifelink t)
       ~krrik_active
       ~delve_cards
       ~improvise_artifacts
@@ -296,12 +295,12 @@ let solve_activation ?(reserved = []) t seat (obj : Cr_object.t) (ab : Dsl.Activ
         in
         Option.some_if (not (List.is_empty modes)) { source with modes }))
   in
-  let life_avail = payable_life p - activation_life_cost p ab in
-  if life_avail < 0
+  let life_due = activation_life_cost p ab in
+  if payable_life p < life_due
   then None
   else
     Cr_mana.solve_payment ~pool:p.mana_pool ~sources
-      ~cost:ab.cost.mana ~x ~life_available:life_avail
+      ~cost:ab.cost.mana ~x ~life_available:(payable_life p) ~life_due ~has_lifelink:(mana_source_has_lifelink t)
       ~krrik_active:(has_active_static t ~controller:seat (function Krrik_phyrexian_black -> true | _ -> false))
       ()
 ;;
@@ -627,15 +626,15 @@ let legal_priority_choices_with_internal t seat
               let krrik_active, delve_cards, improvise_artifacts, convoke_creatures =
                 spell_payment_inputs t seat obj
               in
-              let life_avail = payable_life p - extra_life in
-              if life_avail < 0
+              if payable_life p < extra_life
               then 0
               else
                 Cr_mana.max_affordable_x
                   ~pool:p.mana_pool
                   ~sources:(untapped_mana_sources t seat)
                   ~cost:mana ~reduction
-                  ~life_available:life_avail
+                  ~life_available:(payable_life p) ~life_due:extra_life
+                  ~has_lifelink:(mana_source_has_lifelink t)
                   ~krrik_active
                   ~delve_cards
                   ~improvise_artifacts
@@ -886,7 +885,8 @@ let legal_priority_choices_with_internal t seat
               ~pool:p.mana_pool
               ~sources:(activation_sources t seat obj ab)
               ~cost:ab.cost.mana
-              ~life_available:(payable_life p - life_cost)
+              ~life_available:(payable_life p) ~life_due:life_cost
+              ~has_lifelink:(mana_source_has_lifelink t)
               ~krrik_active
               ())
           else 0

@@ -488,6 +488,11 @@ let counter_mana_ability (def : Dsl.Card_def.t) =
     | _ -> None)
 ;;
 
+let mana_source_has_lifelink t id =
+  Option.exists (Map.find (evaluate_battlefield t) id) ~f:(fun ev ->
+    Evaluated_characteristics.has_keyword ev Lifelink)
+;;
+
 let untapped_mana_sources
   ?(exclude_ids = Ids.Card_instance_id.Set.empty)
   t

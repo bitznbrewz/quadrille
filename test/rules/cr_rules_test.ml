@@ -694,8 +694,10 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
                 if not !found
                 then (
                   match mode with
-                  | Produce_choice { options; amount; life_cost; _ } ->
-                    if life_left >= life_cost
+                  | Produce_choice { options; amount; life_cost; self_damage; _ } ->
+                    (* CR 119.4b, 601.2g. A later activation or payment
+                       sees the damage, even when it left life negative. *)
+                    if life_cost = 0 || life_left >= life_cost
                     then
                       List.iter options ~f:(fun sym ->
                         if not !found
@@ -703,7 +705,7 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
                           let p2 = Array.copy p in
                           let si = sym_to_i sym in
                           p2.(si) <- p2.(si) + amount;
-                          if dfs nmask p2 (life_left - life_cost) then found := true))
+                          if dfs nmask p2 (life_left - life_cost - self_damage) then found := true))
                   | Produce_pair { first; second; activation_generic; _ } ->
                     if activation_generic = 0
                     then (

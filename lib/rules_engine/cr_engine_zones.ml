@@ -1695,10 +1695,7 @@ let execute_payment_plan t seat (plan : Cr_mana.Payment_plan.t) =
            Dsl.Trigger_event.equal tr.event On_self_tapped_for_mana)
       then fire_triggers_for_event t ~event:On_self_tapped_for_mana ~only_source:obj.id ();
       if act.self_damage > 0 then (
-        let lifelink =
-          Option.exists (Map.find (evaluate_battlefield t) obj.id) ~f:(fun ev ->
-            Evaluated_characteristics.has_keyword ev Lifelink)
-        in
+        let lifelink = mana_source_has_lifelink t obj.id in
         ignore (deal_damage t ~source_id:(Some obj.id) ~source_controller:seat
           ~source_name ~target:(Player seat) ~amount:act.self_damage
           ~is_combat:false ~lifelink () : int));
