@@ -10,10 +10,11 @@ These ten cases were reproduced locally on December 17 and again after integrati
 | R4 | [A printed card resolves as a token](#r4) | Card lookup | Collision fixed in `b098069`, printed ability unsupported |
 | R5 | [Ineligible commander accepted](#r5) | Deck validation | Import guards in `0e5ce64`, color corrections in `636f26b` |
 | R6 | [Commander owner loses destination choices](#r6) | Zones and replacement | Fixed in `f476133`, `3a4207a`, `9bfd761` |
-| R7 | [Controller loses legend choice](#r7) | State-based actions | Queued after R6 in shared file |
-| R8 | [Controller loses trigger order](#r8) | Trigger scheduling | Queued after R7 in shared file |
-| R9 | [Combat fixes a damage split](#r9) | Combat | Queued |
-| R10 | [Cleanup chooses the discard](#r10) | Cleanup | Queued after R9 in shared file |
+| R7 | [Controller loses legend choice](#r7) | State-based actions | Fixed in `05d920b` |
+| R8 | [Controller loses trigger order](#r8) | Trigger scheduling | Fixed in `aa36b7a` |
+| R9 | [Combat fixes a damage split](#r9) | Combat | Fixed in `0624424` |
+| R10 | [Cleanup chooses the discard](#r10) | Cleanup | Fixed in `1c015f1`, reconnect in `d29a976` |
+| R11 | [Competing preventions pick a winner](#r11) | Combat and replacement | Combat cases fixed in `80ed346`, `d12a9f6`, `ba696ca` |
 
 ## Pilot results
 
@@ -58,6 +59,33 @@ The lookup, import and zones owners worked separately. The coordinator reviewed 
 - **R6 hidden moves** · [Draw controls](../../test/rules/commander_draw_test.ml) cover repeated draws, Brainstorm, Faerie Mastermind and Kwain. To avoid disclosing a commander's position through the deciding seat, a hidden hand/library move can ask a conditional question even if the moving card is ordinary. A replaced draw does not trigger draw abilities or earn Kwain's life. Review caught the second-draw leak and the life gain. See CR 121, 614.6 and 903.9b.
 
 The new seed-42 journal verified at `636f26b` with 211 actions, 3,048 events and digest `0c03e1a6a858c6be8fa812cbf6207999`. The original journal still decodes but lacks a seat 0 decision at step 22, before its recorded seat 2 action. Retain the matching engine revision to replay it. The evaluation scores were identical. Next assignments are the legend rule and combat damage with separate persistence review, then trigger order and cleanup.
+
+## State-based actions, combat, triggers and cleanup
+
+The coordinator serialized the state machine changes, with separate reviews of simultaneous losses, combat, trigger scheduling and persistence. Review caught a control grant ending too soon, an omitted ordering choice for prevention, and two ways a changed private decision could be invisible in an event-only replay check. There were no conflicting worktree writes. Baseline examples below remain descriptions of the original failures.
+
+- **R1 follow-up** · [Land abilities](../../test/rules/land_ability_test.ml), `1f27506`, separates effects that set land types in layer four from ability removal in layer six. Both direct payment and reflection lose the intrinsic mana ability on an animated Island under Dress Down. Controls cover Urborg, Blood Moon, Humility, summoning sickness, Tainted Isle and later grants. See CR 106.7, 302.6, 305.6–7 and 613.1.
+- **R6 persistence** · An altered or omitted final commander exile answer could leave the event digest unchanged. [Replay inputs](../../test/pod/commander_replay_test.ml), `99617a7`, now have an optional step checksum. It detects those edits even when events agree. Old S-expressions and JSON still decode. This checks consistency, not authenticity.
+- **R7** · [Legend choices](../../test/rules/legend_choice_test.ml), `05d920b`, keep either Liesa, including a stolen or tapped copy. The controller makes the choice and cards go to their owners. Multi-seat and multiple-name decisions, zero toughness, lethal damage, indestructible, a simultaneous dying witness, phased copies and a departing player all use one pre-event battlefield. Review reproduced a spurious choice when control reverted to a player whose copy was already dying. See CR 101.4, 704.3, 704.5f–j, 704.7–8 and 800.4.
+- **R8** · [Trigger ordering](../../test/rules/trigger_order_test.ml), `aa36b7a`, permits both orders for Soul Warden (`f3fad295-1af2-4ecc-8546-b121ad6be27b`) and Baleful Strix (`37688720-03de-4eca-a82d-a0afe8d58adc`). At one life, reversing Zedruu (`514179c0-a50b-4565-8e71-9dad256edd85`) and Phyrexian Arena (`ee579a32-a048-4335-b966-231ba731cdea`) changes survival. A controller finishes targeting before the next placement. The Great Work's final chapter (`4b1da9aa-a30c-44b8-a10e-f9dc3fe70b6f`, reverse) exercises the second pass with an explicit partial Historian's Boon fixture (`ce1e6ae2-78c1-4bc6-bb73-bb025dd67a90`). Ward caused by those announcements waits until the following round. Review also tested two separate wards and a target becoming unavailable. See CR 117.5, 603.3b–d and 702.21.
+- **R9** · [Damage assignment](../../test/rules/combat_assignment_test.ml), `0624424` and `ae450c5`, covers all five splits, illegal submissions, departed blockers and planeswalkers, trample with marked damage or deathtouch, large powers, changing first and double strike, and a blocker whose attacker departed. The first check consumes deathtouch even if indestructible prevents destruction. Losing indestructible afterward still exposes lethal marked damage. See CR 509.1g, 510, 702.2, 702.19 and 704.5g–h.
+- **R10** · [Cleanup](../../test/rules/cleanup_discard_test.ml), `1c015f1`, lets the active player choose the discard and graveyard order before removing damage and expiring effects. Tests cover Opt (`713332c1-5bd8-400f-bfff-c1ca0697a043`), Bloodchief Ascension, another cleanup after Khârn's draw, and both timestamp orders for Twenty-Toed Toad (`cce643fb-cd88-457c-8f13-c203554df675`) with Reliquary Tower or Sea Gate Restoration. [Server restore](../../test/table_server/restart_rejoin_test.ml) retains the same private options for eight Islands and replays the physical card chosen. The [web test](../../web/src/__tests__/rules_reconnect.test.tsx), `d29a976`, caught a hand and options persisting across disconnect. It now checks reconnection as a spectator and late frames before a fresh owner prompt. See CR 402.2, 404.3, 514.1–3, 613.11 and 701.9b.
+
+### R11
+
+**Competing combat prevention effects produced different outcomes.** [Prevention tests](../../test/rules/combat_prevention_test.ml) cover Batwing Brume (`fc8247f5-f7b2-4fc4-a9ea-90babad5fa42`) against Khârn (`3246eff5-8739-469f-a401-e5de927dd6bb`) or a creature taught by Sokrates (`f4a9d567-513b-487e-afed-c6e6513a7862`). Only one selection transfers control or produces draws. The affected player chooses the effect and, if necessary, which prevention decision comes first. Damage waits for all answers. Simultaneous hits on one Khârn cause one transfer. Multiple recipients are chosen before changing control. See CR 101.4, 120.4, 510.2, 615.5, 616.1 and 700.1 (`80ed346`, `ba696ca`). Sokratic Dialogue follows ability removal and current control, and Nelly (`7ef5b2b6-86da-4e4a-9456-dcbb878936c4`) draws in active-player order under CR 121.2c (`d12a9f6`). Other replacement classes still need separate examples.
+
+### Replay comparison
+
+The three consumer suites and quick gate passed at `1c015f1`. The baseline journal still fails at step 22. Of the original 199 actions, none was removed or reordered. The first changed canonical event at the commander wave was 731, on turn 5. Nine destruction records no longer predict the owner's optional command-zone return. Five combat summaries moved ahead of lethal state-based actions at the combat wave, starting at event 1,249 on turn 7. Later scheduling changes preserved the entire combat-wave event sequence.
+
+| Seed 42, 12-turn limit | Actions | Events | Verified engine digest |
+| --- | ---: | ---: | --- |
+| `d12a9f6` through combat | 211 | 3,048 | `09265c96b9337c6f7694e5775b779705` |
+| `aa36b7a` plus 11 trigger orders | 222 | 3,048 | `09265c96b9337c6f7694e5775b779705` |
+| `1c015f1` plus 8 cleanup decisions | 230 | 3,048 | `09265c96b9337c6f7694e5775b779705` |
+
+The offline evaluation stayed at 20/20 legal, 11/20 optimal and four pact violations. Next assignments cover the 506 names at fixture revision `636f26b`, beginning with an ownership assertion in a borrowed Approach of the Second Sun, printed subtypes, the four commanders, and hidden simultaneous discards. The kernel review tracks additional branches separately from these examples.
 
 ## Shared setup
 
