@@ -467,6 +467,7 @@ let alloc_object
     ; timestamp = ts
     ; is_commander
     ; is_token = false
+    ; intrinsic_keywords = List.filter def.extra_keywords ~f:(Cr_keyword.equal Changeling)
     ; visibility
     ; tapped = false
     ; summoning_sick = false
@@ -935,6 +936,7 @@ module Inspect = struct
       ; timestamp = ts
       ; is_commander = false
       ; is_token = false
+      ; intrinsic_keywords = List.filter def.extra_keywords ~f:(Cr_keyword.equal Changeling)
       ; visibility
       ; tapped = false
       ; summoning_sick = false

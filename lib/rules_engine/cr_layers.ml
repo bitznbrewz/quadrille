@@ -145,6 +145,9 @@ let base_characteristics (obj : Cr_object.t) : Evaluated_characteristics.t =
   in
   let keywords = List.map oracle.keywords ~f:Cr_keyword.of_protocol_keyword in
   let keywords =
+    if Option.is_none obj.copy_of then obj.intrinsic_keywords @ keywords else keywords
+  in
+  let keywords =
     if obj.cant_be_blocked_this_turn
     then Cr_keyword.Cant_be_blocked :: keywords
     else keywords
@@ -157,6 +160,9 @@ let base_characteristics (obj : Cr_object.t) : Evaluated_characteristics.t =
   ; owner = obj.owner
   ; types = (if (Cr_card_dsl.lookup oracle).is_planeswalker then [] else oracle.types)
   ; subtypes = obj.subtypes
+  (* CR 702.73a, 613.3: changeling applies before other layer-4 effects.
+     A later type-setting effect can supersede it, but layer 6 cannot undo it. *)
+  ; all_creature_types = List.mem keywords Changeling ~equal:Cr_keyword.equal
   ; colors
   ; keywords = List.dedup_and_sort keywords ~compare:Cr_keyword.compare
   ; base_power = oracle.power
@@ -220,6 +226,8 @@ let matches_filter
     let subtype_ok =
       match subtype with
       | None -> true
+      | Some (Creature_type _ | Artifact_creature_type _)
+        when target_eval.all_creature_types -> true
       | Some sub -> List.exists target_eval.subtypes ~f:(subtype_matches sub)
     in
     Evaluated_characteristics.is_creature target_eval
@@ -247,6 +255,7 @@ let apply_modification (c : Evaluated_characteristics.t) (m : Modification.t)
     in
     { c with
       name = oracle.name
+    ; all_creature_types = false
     ; types = (if (Cr_card_dsl.lookup oracle).is_planeswalker then [] else oracle.types)
     ; colors
     ; keywords
@@ -263,7 +272,8 @@ let apply_modification (c : Evaluated_characteristics.t) (m : Modification.t)
     if List.mem c.types ct ~equal:Card.Card_type.equal
     then c
     else { c with types = ct :: c.types }
-  | Set_types_and_subtypes { types; subtypes } -> { c with types; subtypes }
+  | Set_types_and_subtypes { types; subtypes } ->
+    { c with types; subtypes; all_creature_types = false }
   | Become_basic_land blt ->
     (* CR 305.7: Setting a land's subtype to a basic land type replaces its land
        subtypes and removes abilities generated from its rules text! *)

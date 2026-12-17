@@ -176,13 +176,13 @@ module Token_spec = struct
   ;;
 
   let shapeshifter_3_2 =
-    { name = "Shapeshifter"
+    { name = "Shapeshifter Token"
     ; types = [ Creature ]
     ; subtypes = [ Creature_type "Shapeshifter" ]
     ; colors = []
     ; power = Some 3
     ; toughness = Some 2
-    ; keywords = []
+    ; keywords = [ Changeling ]
     ; tapped = false
     ; dynamic_artifact_pt = false
     }
@@ -3800,7 +3800,6 @@ let companion_faces =
             ~cost:{ Activation_cost.empty with remove_counters = Some (Loyalty, 1) } Sorin_damage
         ; act ~label:"-6: Gain control" ~timing:Sorcery_speed ~once_per_turn:true ~target:Target_creature
             ~cost:{ Activation_cost.empty with remove_counters = Some (Loyalty, 6) } Sorin_steal ]
-  ; base_def ~coverage:Full "Shapeshifter" ~extra_keywords:[ Changeling ]
   ; base_def ~coverage:Full "Food"
       ~activated:[ act ~label:"Sacrifice Food to gain 3 life"
         ~cost:{ Activation_cost.empty with mana = mc ~generic:2 []; tap_self = true; sacrifice_self = true }

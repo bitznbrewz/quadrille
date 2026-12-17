@@ -6178,7 +6178,7 @@ module Card_mechanic_test = struct
     assert (I.life t Seat_0 = 36 && List.length (I.hand t Seat_0) = before);
     assert (List.count (I.battlefield t) ~f:(fun o -> o.is_token) = 2);
     let mercenary = List.find_exn (I.battlefield t) ~f:(fun o ->
-      String.equal o.oracle.name "Shapeshifter") in
+      o.is_token && String.equal o.oracle.name "Shapeshifter Token") in
     assert (Evaluated_characteristics.has_creature_type (eval t mercenary) "Vampire");
     assert (Evaluated_characteristics.has_creature_type (eval t mercenary) "Wizard")
   ;;

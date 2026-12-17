@@ -237,6 +237,8 @@ module Evaluated_characteristics : sig
     ; owner : Seat.t
     ; types : Card.Card_type.t list
     ; subtypes : Subtype.t list
+    ; all_creature_types : bool [@default false] [@sexp_drop_default.equal]
+        (** Result of changeling in layer 4, independent of later ability loss. *)
     ; colors : Card.Color.t list
     ; keywords : Cr_keyword.t list
     ; base_power : int option
@@ -278,6 +280,9 @@ module Cr_object : sig
     ; mutable timestamp : Timestamp.t
     ; is_commander : bool
     ; is_token : bool
+    ; intrinsic_keywords : Cr_keyword.t list [@default []] [@sexp_drop_default.equal]
+        (** Intrinsic characteristics absent from the protocol's keyword set.
+            Includes token text (CR 111.3) and changeling on compiled cards. *)
     ; mutable visibility : Card.Visibility.t
     ; mutable tapped : bool
     ; mutable summoning_sick : bool

@@ -477,6 +477,7 @@ module Evaluated_characteristics = struct
     ; owner : Seat.t
     ; types : Card.Card_type.t list
     ; subtypes : Subtype.t list
+    ; all_creature_types : bool [@default false] [@sexp_drop_default.equal]
     ; colors : Card.Color.t list
     ; keywords : Cr_keyword.t list
     ; base_power : int option
@@ -501,7 +502,7 @@ module Evaluated_characteristics = struct
   let has_keyword t kw = List.mem t.keywords kw ~equal:Cr_keyword.equal
 
   let has_creature_type t kind =
-    has_keyword t Changeling
+    t.all_creature_types
     || List.mem t.subtypes (Creature_type kind) ~equal:Subtype.equal
   ;;
 
@@ -536,6 +537,7 @@ module Cr_object = struct
     ; mutable timestamp : Timestamp.t
     ; is_commander : bool
     ; is_token : bool
+    ; intrinsic_keywords : Cr_keyword.t list [@default []] [@sexp_drop_default.equal]
     ; mutable visibility : Card.Visibility.t
     ; mutable tapped : bool
     ; mutable summoning_sick : bool

@@ -1151,7 +1151,8 @@ let create_token t ~controller (spec : Dsl.Token_spec.t) =
     ; types = spec.types
     ; is_legendary = false
     ; color_identity = spec.colors
-    ; oracle_text = spec.name ^ " token"
+    ; oracle_text =
+        (if String.is_suffix spec.name ~suffix:" Token" then spec.name else spec.name ^ " token")
     ; power = spec.power
     ; toughness = spec.toughness
     ; keywords = List.filter_map spec.keywords ~f:Cr_keyword.to_protocol_keyword
@@ -1168,6 +1169,9 @@ let create_token t ~controller (spec : Dsl.Token_spec.t) =
     ; timestamp = next_ts t
     ; is_commander = false
     ; is_token = true
+    ; intrinsic_keywords =
+        List.filter spec.keywords ~f:(fun kw ->
+          Option.is_none (Cr_keyword.to_protocol_keyword kw))
     ; visibility = Public
     ; tapped = spec.tapped
     ; summoning_sick =
