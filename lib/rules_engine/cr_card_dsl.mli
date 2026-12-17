@@ -371,6 +371,7 @@ module Effect : sig
         }
     | Deal_damage_x_to_target
     | Flicker_target
+    | Sacrifice_self
     | Modal of
         { header : string
         ; min_choices : int

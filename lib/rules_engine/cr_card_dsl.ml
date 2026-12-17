@@ -607,6 +607,7 @@ module Effect = struct
         }
     | Deal_damage_x_to_target
     | Flicker_target
+    | Sacrifice_self
     | Modal of
         { header : string
         ; min_choices : int
@@ -2402,7 +2403,13 @@ let all_card_defs : Card_def.t list =
   ; base_def ~coverage:Full "Magus of the Moon" ~statics:[ Blood_moon_nonbasics_mountains ]
   ; base_def ~coverage:Full "Urborg, Tomb of Yawgmoth" ~statics:[ Urborg_all_lands_swamps ]
   ; base_def ~coverage:Full "Humility" ~statics:[ Humility_all_creatures_1_1 ]
-  ; base_def ~coverage:Full "Dress Down" ~extra_keywords:[ Flash ] ~statics:[ Dress_down_remove_abilities ]
+  ; base_def ~coverage:Full "Dress Down"
+      ~extra_keywords:[ Flash ]
+      ~statics:[ Dress_down_remove_abilities ]
+      ~triggers:
+        [ trig ~label:"Dress Down — draw" On_etb_self (Draw 1)
+        ; trig ~label:"Dress Down — sacrifice" On_each_end_step Sacrifice_self
+        ]
   ; base_def ~coverage:Full "Rest in Peace" ~statics:[ Rest_in_peace_exile_gy ]
   ; base_def ~coverage:Full "Boomerang" ~spell_target:Target_permanent ~spell_effect:Bounce_target
 

@@ -843,6 +843,13 @@ let rec resolve_effect
          untap_permanent t (obj_exn t id))
      | _ -> ());
     "Untapped permanent"
+  | Sacrifice_self ->
+    (* CR 400.7, 701.21a. A returned permanent is a new object, and the
+       ability's controller cannot sacrifice a permanent they no longer control. *)
+    if source_present ()
+       && Option.exists (Map.find eval source_id) ~f:(fun ev -> Seat.equal ev.controller controller)
+    then sacrifice_together t [ obj_exn t source_id ];
+    source_name
   | Sacrifice_former_wearer id ->
     (match target, Map.find eval id with
      | Some (Permanent _), Some ev when Seat.equal ev.controller controller ->

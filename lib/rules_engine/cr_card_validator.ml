@@ -126,6 +126,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       | Return_self_from_gy_to_hand
       | Deal_damage_x_to_target
       | Flicker_target
+      | Sacrifice_self
       | Destroy_target _ ->
         (match eff with
          | Grant_keywords_own_creatures_eot kws -> List.iter kws ~f:(check_keyword ~label)
