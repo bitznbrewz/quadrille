@@ -242,7 +242,16 @@ let%test_unit "CR 111.4. Guild and artifact Soldiers have distinct type lines" =
     List.partition_tf (tokens t) ~f:(fun o -> E.is_artifact (eval t o))
   in
   check t (only artifacts) [ "Soldier" ];
-  check t (only others) [ "Human"; "Soldier" ]
+  check t (only others) [ "Human"; "Soldier" ];
+  let summaries =
+    List.filter_map (Cr_engine.events t) ~f:(fun event ->
+      match event.payload with
+      | Stack_resolved { effect_summary; _ } -> Some effect_summary
+      | _ -> None)
+  in
+  [%test_eq: string list]
+    [ "Created 1 Soldier token(s)"; "Created 1 Human Soldier token(s)" ]
+    (List.filter summaries ~f:(String.is_prefix ~prefix:"Created"))
 ;;
 
 let%test_unit "CR 111.4. Copies keep the source name" =

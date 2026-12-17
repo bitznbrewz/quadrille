@@ -99,6 +99,11 @@ let cant_be_countered t (item : stack_item) =
           | _ -> false))
 ;;
 
+(* Summaries supply their own noun, including for explicitly named tokens. *)
+let token_label (token : Dsl.Token_spec.t) =
+  String.chop_suffix_if_exists token.name ~suffix:" Token"
+;;
+
 let rec resolve_effect
   ?item
   t
@@ -525,7 +530,7 @@ let rec resolve_effect
           let victim_ctrl = ev.controller in
           ignore (destroy_permanent t victim ~bypass_indestructible:false () : bool);
           after_choice t (fun () -> ignore (create_token t ~controller:victim_ctrl tok : Cr_object.t));
-          sprintf "Destroyed %s and gave %s token" victim.oracle.name tok.name
+          sprintf "Destroyed %s and gave %s token" victim.oracle.name (token_label tok)
         | _ -> "Target left battlefield")
      | _ -> "No target")
   | Exile_target_and_give_token tok ->
@@ -536,7 +541,7 @@ let rec resolve_effect
           let victim_ctrl = ev.controller in
           ignore (move_object_to_zone t victim ~to_zone:Exile () : Zone.t);
           after_choice t (fun () -> ignore (create_token t ~controller:victim_ctrl tok : Cr_object.t));
-          sprintf "Exiled %s and gave %s token" victim.oracle.name tok.name
+          sprintf "Exiled %s and gave %s token" victim.oracle.name (token_label tok)
         | _ -> "Target left battlefield")
      | _ -> "No target")
   | Bounce_target ->
@@ -712,14 +717,14 @@ let rec resolve_effect
       ~n:count
       (fun () -> ignore (create_token t ~controller:dst token : Cr_object.t))
       ();
-    sprintf "Created %d %s token(s)" count token.name
+    sprintf "Created %d %s token(s)" count (token_label token)
   | Create_x_tokens token ->
     let n = Int.max 0 x_value in
     Fn.apply_n_times
       ~n
       (fun () -> ignore (create_token t ~controller token : Cr_object.t))
       ();
-    sprintf "Created %d %s token(s)" n token.name
+    sprintf "Created %d %s token(s)" n (token_label token)
   | Scry n | Surveil n ->
     let top, rest = split_n p.library n in
     let surveil = match eff with Surveil _ -> true | _ -> false in
