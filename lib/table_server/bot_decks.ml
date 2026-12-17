@@ -59,32 +59,45 @@ let oracle_card_to_card_ref (c : Quadrille_protocol.Card.Oracle_card.t) : Card_r
     c.name
 ;;
 
-let file_exists path =
-  match Sys_unix.file_exists path with
-  | `Yes -> true
-  | `No | `Unknown -> false
+let playgroup_path root = Filename.concat root "data/playgroup_pod.json"
+let text_deck_dir root = Filename.concat root "decks"
+
+let default_repo_root () =
+  let rec find_root dir =
+    match
+      Sys_unix.is_file (playgroup_path dir), Sys_unix.is_directory (text_deck_dir dir)
+    with
+    | `Yes, _ | _, `Yes -> Some dir
+    | _ ->
+      let parent = Filename.dirname dir in
+      if String.equal parent dir then None else find_root parent
+  in
+  let cwd = Sys_unix.getcwd () in
+  let executable = Filename.to_absolute_exn Sys_unix.executable_name ~relative_to:cwd in
+  List.find_map [ cwd; Filename.dirname executable ] ~f:find_root
+  |> Option.value ~default:"."
 ;;
 
 let load_playgroup_presets ~repo_root : Preset.t list =
-  let path = Filename.concat repo_root "data/playgroup_pod.json" in
-  if not (file_exists path)
-  then []
-  else (
-    match Quadrille_rules.Deck.load_pod_json path with
-    | Error _ -> []
-    | Ok entries ->
-      List.mapi entries ~f:(fun idx (_seat, deck) ->
-        { Preset.id = sprintf "playgroup_%d_%s" idx (sanitize_id deck.commander.name)
-        ; name = deck.name
-        ; commander = deck.commander.name
-        ; source_label = "playgroup_pod.json"
-        ; primer = deck.primer
-        ; kind = `Pod_deck deck
-        }))
+  let path = playgroup_path repo_root in
+  match Sys_unix.is_file path with
+  | `No | `Unknown -> []
+  | `Yes ->
+    (match Quadrille_rules.Deck.load_pod_json path with
+     | Error _ -> []
+     | Ok entries ->
+       List.mapi entries ~f:(fun idx (_seat, deck) ->
+         { Preset.id = sprintf "playgroup_%d_%s" idx (sanitize_id deck.commander.name)
+         ; name = deck.name
+         ; commander = deck.commander.name
+         ; source_label = "playgroup_pod.json"
+         ; primer = deck.primer
+         ; kind = `Pod_deck deck
+         }))
 ;;
 
 let load_text_deck_presets ~repo_root : Preset.t list =
-  let dir = Filename.concat repo_root "decks" in
+  let dir = text_deck_dir repo_root in
   match Sys_unix.is_directory dir with
   | `No | `Unknown -> []
   | `Yes ->
@@ -126,71 +139,19 @@ let load_text_deck_presets ~repo_root : Preset.t list =
         | _ -> None))
 ;;
 
-let load_sample_presets () : Preset.t list =
-  List.mapi Quadrille_rules.Sample_decks.default_pod ~f:(fun idx (_seat, deck) ->
-    { Preset.id = sprintf "sample_%d_%s" idx (sanitize_id deck.commander.name)
-    ; name = deck.name
-    ; commander = deck.commander.name
-    ; source_label = "Built-in Sample"
-    ; primer = deck.primer
-    ; kind = `Pod_deck deck
-    })
-;;
-
-let load_presets ?(repo_root = ".") () : Preset.t list =
-  let playgroup = load_playgroup_presets ~repo_root in
-  let text_decks = load_text_deck_presets ~repo_root in
-  let samples = load_sample_presets () in
-  playgroup @ text_decks @ samples
-;;
-
-(* Sample_decks uses fictional cards with their own rules. These names supply
-   artwork only, and only when the original name didn't resolve. *)
-let sample_art_alias =
-  let aliases =
-    String.Caseless.Map.of_alist_exn
-      [ "Grand Arbiter Valen", "Grand Arbiter Augustin IV"
-      ; "Sun Titan Sentinel", "Sun Titan"
-      ; "Aurelia, Warblade", "Aurelia, the Warleader"
-      ; "Gisela's Vanguard", "Gisela, Blade of Goldnight"
-      ; "Inferno Pursuer", "Inferno Titan"
-      ; "Meren of the Rot", "Meren of Clan Nel Toth"
-      ; "Questing Viper", "Questing Beast"
-      ; "Gray Merchant", "Gray Merchant of Asphodel"
-      ; "Xenagos's Champion", "Xenagos, God of Revels"
-      ; "Ruric's Hydra", "Kalonian Hydra"
-      ; "Ghalta's Herald", "Ghalta, Primal Hunger"
-      ]
-  in
-  fun name -> Map.find aliases (String.strip name)
-;;
-
-let with_art_from (card : Card_ref.t) (source : Card_ref.t) =
-  let faces =
-    match card.faces, source.faces with
-    | face :: rest, art :: _ ->
-      { face with
-        image_uri = art.image_uri
-      ; image_uri_small = art.image_uri_small
-      ; image_uri_large = art.image_uri_large
-      ; art_crop_uri = art.art_crop_uri
-      }
-      :: rest
-    | _ -> card.faces
-  in
-  { card with scryfall_id = source.scryfall_id; faces }
+let load_presets ?repo_root () : Preset.t list =
+  let repo_root = Option.value_or_thunk repo_root ~default:default_repo_root in
+  load_playgroup_presets ~repo_root @ load_text_deck_presets ~repo_root
 ;;
 
 let merge_scryfall_and_oracle
       ~(oracle : Quadrille_protocol.Card.Oracle_card.t)
-      ~(find : string -> Card_ref.t option)
+      (resolved : Card_ref.t option)
   : Card_ref.t
   =
   let fallback = oracle_card_to_card_ref oracle in
-  match find oracle.name with
-  | None ->
-    Option.bind (sample_art_alias oracle.name) ~f:find
-    |> Option.value_map ~default:fallback ~f:(with_art_from fallback)
+  match resolved with
+  | None -> fallback
   | Some scry ->
     (* Keep Scryfall artwork & richer text when resolved, but fill any empty metadata
        (such as in test fixtures or offline fallbacks) from the Oracle_card record. *)
@@ -250,11 +211,11 @@ let resolve_preset ~scryfall (preset : Preset.t) =
   | `Text_deck text -> Scryfall.resolve_decklist scryfall text
   | `Pod_deck deck ->
     let names = deck.commander.name :: List.map deck.mainboard ~f:(fun c -> c.name) in
-    let%map resolved_map, warnings =
-      Scryfall.resolve_names ~fallback_name:sample_art_alias scryfall names
+    let%map resolved_map, warnings = Scryfall.resolve_names scryfall names in
+    let lookup (oracle : Quadrille_protocol.Card.Oracle_card.t) =
+      let key = String.lowercase (String.strip oracle.name) in
+      merge_scryfall_and_oracle ~oracle (Map.find resolved_map key)
     in
-    let find name = Map.find resolved_map (String.lowercase (String.strip name)) in
-    let lookup oracle = merge_scryfall_and_oracle ~oracle ~find in
     let commanders = [ lookup deck.commander ] in
     let mainboard = List.map deck.mainboard ~f:lookup in
     Ok (commanders, mainboard, warnings)

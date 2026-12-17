@@ -375,20 +375,6 @@ let open_rules_slots (room : room) =
     else None)
 ;;
 
-let prioritized_rules_presets (t : manager_state) ~random_state =
-  (* Shuffle the playgroup and text decks together, keeping samples in reserve. *)
-  let real, samples =
-    List.permute t.presets ~random_state
-    |> List.partition_tf ~f:(fun p ->
-      match p.kind with
-      | `Text_deck _ -> true
-      | `Pod_deck _ ->
-        String.equal p.source_label "playgroup_pod.json"
-        || String.is_prefix p.id ~prefix:"playgroup_")
-  in
-  real @ samples
-;;
-
 let resolve_fill_bots (t : manager_state) ~(room : room) ~seed ~count =
   let random_state = Random.State.make [| seed |] in
   let unused_personas, seated_personas =
@@ -406,8 +392,9 @@ let resolve_fill_bots (t : manager_state) ~(room : room) ~seed ~count =
   let used = String.Hash_set.create () in
   Array.iter room.rules_lobby_decks ~f:(fun deck ->
     Option.iter deck ~f:(fun d -> Hash_set.add used (commander_key d.commander_name)));
+  (* Shuffle all sources together, deferring only commanders already seated. *)
   let fresh_presets, seated_presets =
-    prioritized_rules_presets t ~random_state
+    List.permute t.presets ~random_state
     |> List.partition_tf ~f:(fun p -> not (Hash_set.mem used (commander_key p.commander)))
   in
   (* Resolve only as many decks as needed. A text deck may fail validation offline, or

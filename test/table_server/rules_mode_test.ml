@@ -193,38 +193,31 @@ let has_play_land_choice (rs : Protocol.Rules_state_view.t) =
   Option.is_some (find_play_land_choice rs)
 ;;
 
-let%expect_test "Fill bots shuffles all personas and prefers distinct real decks" =
+let%test_unit "Fill bots shuffles both deck sources and prefers distinct commanders" =
   Async.Thread_safe.block_on_async_exn (fun () ->
     let open Async in
     Log.Global.set_output [];
-    let host, first, second, sample =
-      match sample_presets () with
-      | [ a; b; c; d ] ->
-        a, b, c, { d with id = "sample_0"; source_label = "Built-in Sample" }
-      | _ -> failwith "expected four sample decks"
+    let presets = Bot_decks.load_presets () in
+    let pod, text =
+      List.partition_tf presets ~f:(fun p ->
+        match p.kind with
+        | `Pod_deck _ -> true
+        | `Text_deck _ -> false)
     in
-    let text commander : Bot_decks.Preset.t =
-      { id = "deck_" ^ commander
-      ; name = commander
-      ; commander
-      ; source_label = "decks/" ^ commander ^ ".txt"
-      ; primer = ""
-      ; kind = `Text_deck (sprintf "Commander:\n1 %s\n\nDeck:\n99 Forest\n" commander)
-      }
-    in
-    let aesi = text "Aesi, Tyrant of Gyre Strait" in
-    let omnath = text "Omnath, Locus of Mana" in
-    let invalid = text "Unresolvable Commander" in
-    let custom_resolver _ =
+    let host = List.hd_exn pod in
+    let text_commanders = String.Set.of_list (List.map text ~f:(fun p -> p.commander)) in
+    let custom_resolver names =
+      (* Resolve text decks offline. Pod decks already carry Oracle metadata. *)
       let cards =
-        List.map [ aesi; omnath ] ~f:(fun p ->
-          ( p.commander
-          , Card_ref.simple ~type_line:"Legendary Creature" ~mana_cost:"{G}" p.commander ))
+        List.filter_map names ~f:(fun name ->
+          if Set.mem text_commanders name
+          then Some (name, Card_ref.simple ~type_line:"Legendary Creature" name)
+          else None)
         |> String.Map.of_alist_exn
       in
       return (cards, [])
     in
-    let draw ?(as_spectator = false) presets seed =
+    let draw ?(as_spectator = false) ?presets seed =
       let bot_count = if as_spectator then 4 else 3 in
       let data_dir = Filename_unix.temp_dir "quadrille_rules_draw_" "" in
       let scryfall = Scryfall.create ~cache_dir:data_dir ~custom_resolver () in
@@ -232,7 +225,7 @@ let%expect_test "Fill bots shuffles all personas and prefers distinct real decks
         Room.Manager.create
           ~data_dir
           ~scryfall
-          ~presets
+          ?presets
           ~seed_generator:(fun () -> seed)
           ()
       in
@@ -281,18 +274,31 @@ let%expect_test "Fill bots shuffles all personas and prefers distinct real decks
           assert (not (List.contains_dup personas ~compare:Protocol.Bot_persona.compare));
           commanders, personas)
     in
-    let real = [ first; second; aesi; omnath ] in
-    let presets = host :: sample :: invalid :: { first with id = "duplicate" } :: real in
+    (* Keep the seeded draws stable as new text decks are added. The spectator game below
+       uses the full default catalog. *)
+    let pool = pod @ List.take text 2 in
     let%bind draws =
-      Deferred.List.map (List.range 1 9) ~how:`Sequential ~f:(draw presets)
+      Deferred.List.map (List.range 1 9) ~how:`Sequential ~f:(draw ~presets:pool)
     in
-    let%bind replay = draw presets 1 in
+    let%bind replay = draw ~presets:pool 1 in
     assert ([%equal: string list * Protocol.Bot_persona.t list] replay (List.hd_exn draws));
     let decks, personas = List.unzip draws in
+    let in_pool pool name =
+      List.exists pool ~f:(fun (p : Bot_decks.Preset.t) -> String.equal p.commander name)
+    in
     List.iter decks ~f:(fun commanders ->
-      assert (not (List.contains_dup commanders ~compare:String.compare));
-      List.iter commanders ~f:(fun name ->
-        assert (List.exists real ~f:(fun p -> String.equal p.commander name))));
+      assert (
+        not (List.contains_dup (host.commander :: commanders) ~compare:String.compare)));
+    [%test_eq: string list]
+      (List.concat decks |> List.dedup_and_sort ~compare:String.compare)
+      (List.tl_exn pool
+       |> List.map ~f:(fun p -> p.commander)
+       |> List.sort ~compare:String.compare);
+    (* Three other pod commanders could fill every seat. Both sources must still win the
+       first seat across seeds, so neither can be a reserve tier. *)
+    let first_picks = List.map decks ~f:List.hd_exn in
+    assert (List.exists first_picks ~f:(in_pool pod));
+    assert (List.exists first_picks ~f:(in_pool text));
     let varied lists ~compare =
       let sets = List.map lists ~f:(List.sort ~compare) in
       List.length (List.dedup_and_sort sets ~compare:(List.compare compare)) > 1
@@ -302,24 +308,31 @@ let%expect_test "Fill bots shuffles all personas and prefers distinct real decks
     assert (
       List.for_all Protocol.Bot_persona.all ~f:(fun p ->
         List.mem (List.concat personas) p ~equal:Protocol.Bot_persona.equal));
-    let%bind all_bots, _ = draw ~as_spectator:true (sample :: real) 42 in
-    assert (
-      List.equal
-        String.equal
-        (List.sort all_bots ~compare:String.compare)
-        (List.map real ~f:(fun p -> p.commander) |> List.sort ~compare:String.compare));
-    let%bind reserve, _ = draw [ host; invalid; first; second; sample ] 42 in
-    assert (
-      List.equal
-        String.equal
-        (List.sort reserve ~compare:String.compare)
-        (List.sort
-           [ first.commander; second.commander; sample.commander ]
-           ~compare:String.compare));
-    let%map scarce, _ = draw [ host; first ] 42 in
-    assert (
-      List.equal String.equal scarce [ first.commander; host.commander; first.commander ]));
-  [%expect {| |}]
+    let%bind all_bots, _ = draw ~as_spectator:true 42 in
+    assert (not (List.contains_dup all_bots ~compare:String.compare));
+    assert (List.for_all all_bots ~f:(in_pool presets));
+    let first = List.nth_exn pod 1 in
+    let second = List.nth_exn pod 2 in
+    let third = List.hd_exn text in
+    let invalid =
+      { third with
+        id = "invalid"
+      ; commander = "Unresolvable Commander"
+      ; kind = `Text_deck "Commander:\n1 Unresolvable Commander\n\nDeck:\n99 Forest\n"
+      }
+    in
+    let%bind distinct, _ =
+      draw
+        ~presets:[ host; invalid; first; { first with id = "duplicate" }; second; third ]
+        42
+    in
+    [%test_eq: string list]
+      (List.sort distinct ~compare:String.compare)
+      (List.sort
+         [ first.commander; second.commander; third.commander ]
+         ~compare:String.compare);
+    let%map scarce, _ = draw ~presets:[ host; first ] 42 in
+    [%test_eq: string list] scarce [ first.commander; host.commander; first.commander ])
 ;;
 
 let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, land play, cheat rejection, hidden-info isolation, multi-turn bot play, hold priority & standing yield" =

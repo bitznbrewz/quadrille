@@ -11,7 +11,8 @@
  (inline_tests
   (deps
    ../../catalogs/edh_staples.sexp
-   ../../decks/prosper_rakdos_treasure.txt))
+   ../../data/playgroup_pod.json
+   (glob_files ../../decks/*.txt)))
  (libraries
   async
   async_websocket

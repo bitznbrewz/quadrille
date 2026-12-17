@@ -18,15 +18,9 @@ val create : cache_dir:string -> ?custom_resolver:resolver -> unit -> t
     transform, modal DFC, split, adventure, and flip layouts). *)
 val card_ref_of_scryfall_json : Yojson.Safe.t -> Card_ref.t Or_error.t
 
-(** Batch requested names and any [fallback_name] alternatives together. The map
-    contains hits under their own lowercase keys, so callers can distinguish an
-    exact match from a fallback. Report missing requested names only if neither
-    name was found. *)
-val resolve_names
-  :  ?fallback_name:(string -> string option)
-  -> t
-  -> string list
-  -> (Card_ref.t String.Map.t * string list) Deferred.t
+(** Resolve distinct card names in batches. Return hits under lowercase keys
+    along with any lookup warnings. *)
+val resolve_names : t -> string list -> (Card_ref.t String.Map.t * string list) Deferred.t
 
 (** Parse a decklist text with [Quadrille_core.Decklist.of_string] and resolve all commanders
     and mainboard cards. *)

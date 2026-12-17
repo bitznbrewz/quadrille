@@ -376,7 +376,7 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
                 {presets.length > quickPresets.length && (
                   <div className="rules-preset-select-row">
                     <select
-                      aria-label="More sample decks"
+                      aria-label="More preset decks"
                       disabled={starting}
                       value={
                         presets.slice(quickPresets.length).some((p) => p.id === selectedPresetId)
@@ -389,7 +389,7 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
                         if (id) onLoadPresetDeck(id);
                       }}
                     >
-                      <option value="">More sample decks ({presets.length - quickPresets.length})…</option>
+                      <option value="">More preset decks ({presets.length - quickPresets.length})…</option>
                       {presets.slice(quickPresets.length).map((p) => (
                         <option key={p.id} value={p.id}>
                           {p.name} — {p.commander}

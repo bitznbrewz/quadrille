@@ -1,5 +1,5 @@
 (** Rules-Enforced lobby management, Rules_session lifecycle, bracket deck evaluation,
-    preset prioritization, and rules-mode WebSocket message handlers. *)
+    bot selection, and rules-mode WebSocket message handlers. *)
 
 open! Core
 open Async

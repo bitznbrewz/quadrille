@@ -321,13 +321,12 @@ let chunk_list lst ~size =
   loop [] lst
 ;;
 
-let unique_names names =
-  List.map names ~f:String.strip
-  |> List.filter ~f:(fun s -> not (String.is_empty s))
-  |> List.dedup_and_sort ~compare:String.Caseless.compare
-;;
-
-let resolve_unique_names t unique =
+let resolve_names t names =
+  let unique =
+    List.map names ~f:String.strip
+    |> List.filter ~f:(fun s -> not (String.is_empty s))
+    |> List.dedup_and_sort ~compare:String.Caseless.compare
+  in
   match t.custom_resolver with
   | Some custom ->
     let%map map, warnings = custom unique in
@@ -357,45 +356,26 @@ let resolve_unique_names t unique =
           | None -> acc_map, acc_miss @ [ name ])
     in
     let batches = chunk_list missing ~size:75 in
-    Deferred.List.fold
-      batches
-      ~init:(cached_map, [])
-      ~f:(fun (acc_map, acc_warn) batch ->
-        let%map batch_map, batch_warn = fetch_batch_from_scryfall t batch in
-        let merged =
-          Map.merge_skewed acc_map batch_map ~combine:(fun ~key:_ _v1 v2 -> v2)
-        in
-        merged, acc_warn @ batch_warn)
-;;
-
-let resolve_names ?(fallback_name = Fn.const None) t names =
-  let requested = unique_names names in
-  let extra = List.filter_map requested ~f:fallback_name in
-  let unique = if List.is_empty extra then requested else unique_names (requested @ extra) in
-  let%map resolved, warnings = resolve_unique_names t unique in
-  let found name =
-    Map.mem resolved (cache_key name)
-    || Map.mem resolved (cache_key (Quadrille_core.Card_metadata.front_face_name name))
-  in
-  let not_found name = sprintf "Card not found on Scryfall (using plain text): %s" name in
-  let missing_warnings =
-    List.filter_map requested ~f:(fun name ->
-      if found name || Option.exists (fallback_name name) ~f:found
-      then None
-      else Some (not_found name))
-  in
-  match t.custom_resolver with
-  | None -> resolved, warnings @ missing_warnings
-  | Some _ when List.is_empty extra || List.is_empty warnings -> resolved, warnings
-  | Some _ ->
-    (* Custom resolvers supply their own warnings. Suppress only standard misses
-       for successful lookups and names requested solely as fallbacks. *)
-    let redundant =
-      Set.diff
-        (String.Set.of_list (List.map unique ~f:not_found))
-        (String.Set.of_list missing_warnings)
+    let%map resolved, warnings =
+      Deferred.List.fold
+        batches
+        ~init:(cached_map, [])
+        ~f:(fun (acc_map, acc_warn) batch ->
+          let%map batch_map, batch_warn = fetch_batch_from_scryfall t batch in
+          let merged =
+            Map.merge_skewed acc_map batch_map ~combine:(fun ~key:_ _v1 v2 -> v2)
+          in
+          merged, acc_warn @ batch_warn)
     in
-    resolved, List.filter warnings ~f:(fun warning -> not (Set.mem redundant warning))
+    let missing_warnings =
+      List.filter_map unique ~f:(fun name ->
+        let k = cache_key name in
+        let front_k = cache_key (Quadrille_core.Card_metadata.front_face_name name) in
+        if Map.mem resolved k || Map.mem resolved front_k
+        then None
+        else Some (sprintf "Card not found on Scryfall (using plain text): %s" name))
+    in
+    resolved, warnings @ missing_warnings
 ;;
 
 let max_decklist_cards = 250
