@@ -523,7 +523,7 @@ let rec resolve_effect
         | Some victim, Some ev when Zone.equal victim.zone Battlefield ->
           let victim_ctrl = ev.controller in
           ignore (destroy_permanent t victim ~bypass_indestructible:false () : bool);
-          ignore (create_token t ~controller:victim_ctrl tok : Cr_object.t);
+          after_choice t (fun () -> ignore (create_token t ~controller:victim_ctrl tok : Cr_object.t));
           sprintf "Destroyed %s and gave %s token" victim.oracle.name tok.name
         | _ -> "Target left battlefield")
      | _ -> "No target")
@@ -534,7 +534,7 @@ let rec resolve_effect
         | Some victim, Some ev when Zone.equal victim.zone Battlefield ->
           let victim_ctrl = ev.controller in
           ignore (move_object_to_zone t victim ~to_zone:Exile () : Zone.t);
-          ignore (create_token t ~controller:victim_ctrl tok : Cr_object.t);
+          after_choice t (fun () -> ignore (create_token t ~controller:victim_ctrl tok : Cr_object.t));
           sprintf "Exiled %s and gave %s token" victim.oracle.name tok.name
         | _ -> "Target left battlefield")
      | _ -> "No target")

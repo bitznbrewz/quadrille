@@ -282,6 +282,7 @@ let%test_unit "The heuristic controller takes available cards in single and mult
             ~retry_error:None)
       in
       action t decision;
+      if count > 1 then Cr_rules_test.order_entries t Seat_0 2;
       assert (Zone.equal forest.zone Battlefield);
       [%test_eq: Zone.t] island.zone (if count = 1 then Library else Battlefield)
     | _ -> failwith "Expected a library search")

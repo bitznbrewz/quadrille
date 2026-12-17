@@ -347,6 +347,7 @@ let%test_unit "Ghalta, Stampede Tyrant puts a selected group on the battlefield 
   let elf = hand t ~power:1 "Llanowar Elves" in
   play t tyrant "Ghalta";
   choose t [ "End-Raze"; "Llanowar Elves" ];
+  order_entries t Seat_0 2;
   I.resolve_all_stack t;
   assert (Zone.equal keep.zone Hand && power t boar = 7 && power t tyrant = 14);
   assert (power t elf = 3 && has t elf Trample && has t elf Vigilance)
@@ -445,6 +446,7 @@ let%test_unit "Llanowar Tribe pays for Skyshroud Claim, which permits one or two
     play t claim "Skyshroud";
     let first = sprintf "Forest (#%d)" (Ids.Card_instance_id.to_int one.id) in
     choose t (if both then [ first; "Commercial District" ] else [ first ]);
+    if both then order_entries t Seat_0 2;
     assert (elves.tapped && Zone.equal one.zone Battlefield && not one.tapped);
     [%test_eq: Zone.t] (if both then Battlefield else Library) two.zone;
     if both

@@ -54,20 +54,23 @@ let make_test_engine ?(seed = 42) ?(decks = Sample_decks.default_pod) ?extra_def
 ;;
 
 (* Legacy scenarios assert the outcomes for a particular placement order.
-   Require the actual ordering prompt, controller and exact number of triggers
+   Require the actual ordering prompt, controller and exact number of options
    before submitting that order. Never answer a different kind of decision. *)
-let order_triggers t seat count =
+let submit_order t seat count ~prefix =
   match Cr_engine.Inspect.pending_prompt t with
   | Some (actual, Choose_options { header; min_choices; max_choices; options })
-    when String.is_prefix header ~prefix:"Order your triggers" ->
+    when String.is_prefix header ~prefix ->
     [%test_eq: Seat.t] seat actual;
     [%test_eq: int * int * int] (count, count, count)
       (min_choices, max_choices, List.length options);
     Cr_engine.apply_action t seat (Choose_option_indices (List.init count ~f:Fn.id))
     |> Result.ok_or_failwith
   | pending ->
-    raise_s [%message "Expected trigger order" (pending : (Seat.t * Action.Prompt_kind.t) option)]
+    raise_s [%message "Expected order" prefix (pending : (Seat.t * Action.Prompt_kind.t) option)]
 ;;
+
+let order_triggers = submit_order ~prefix:"Order your triggers"
+let order_entries = submit_order ~prefix:"Order your entering permanents"
 
 let find_choice_idx choices ~f =
   List.findi choices ~f:(fun _ c -> f c) |> Option.map ~f:fst

@@ -241,3 +241,66 @@ let%test_unit "CR 613.11. Sea Gate Restoration and Toad also use timestamp order
     next_upkeep t;
     [%test_eq: int] (if finite then 20 else 22) (List.length (I.hand t Seat_0)))
 ;;
+
+let%test_unit "CR 613.7m and 613.11. One controller orders conflicting limits returning \
+               together"
+  =
+  List.iter [ false; true ] ~f:(fun finite ->
+    let t = engine ~active:Seat_1 () in
+    (* A donated Folio lets Grasp exile two cards owned by the same player. *)
+    let toad = I.put_on_battlefield t ~owner:Seat_0 (from_catalog "Twenty-Toed Toad") in
+    let folio =
+      I.put_on_battlefield
+        t
+        ~owner:Seat_0
+        ~controller:Seat_2
+        (from_catalog "Folio of Fancies")
+    in
+    let grasp = I.put_in_hand t ~owner:Seat_1 (card "Grasp of Fate") in
+    let gift = I.put_in_hand t ~owner:Seat_1 (from_catalog "Generous Gift") in
+    I.add_mana t Seat_1 (Color W) 6;
+    cast t Seat_1 grasp;
+    for _ = 1 to 2 do
+      match until t (fun () -> false) with
+      | Seat_1, Choose_options { options = [ _ ]; _ } ->
+        act t Seat_1 (Choose_option_indices [ 0 ])
+      | _ -> failwith "Expected Grasp's target for each opponent"
+    done;
+    settle t;
+    assert (Zone.equal toad.zone Exile && Zone.equal folio.zone Exile);
+    cast t Seat_1 gift ~target:(Permanent grasp.id);
+    (match until t (fun () -> List.is_empty (I.stack_entries t)) with
+     | ( Seat_0
+       , (Choose_options { min_choices = 2; max_choices = 2; options; header } as prompt)
+       ) ->
+       assert (String.is_substring header ~substring:"oldest first");
+       List.iter
+         [ Seat.Seat_1, [ 0; 1 ]; Seat_0, [ 1; 1 ]; Seat_0, [ 0 ] ]
+         ~f:(fun (seat, indices) ->
+           assert (
+             Result.is_error
+               (Cr_engine.apply_action t seat (Choose_option_indices indices)));
+           [%test_eq: Seat.t * Action.Prompt_kind.t] (Seat_0, prompt) (decision t);
+           assert (Zone.equal toad.zone Exile && Zone.equal folio.zone Exile);
+           assert (not (List.exists (I.battlefield t) ~f:(fun obj -> obj.is_token))));
+       let index (o : Cr_object.t) =
+         List.findi_exn options ~f:(fun _ label ->
+           String.is_substring label ~substring:o.oracle.name)
+         |> fst
+       in
+       let order = if finite then [ folio; toad ] else [ toad; folio ] in
+       act t Seat_0 (Choose_option_indices (List.map order ~f:index))
+     | _ -> failwith "Expected the returning permanents' controller to order timestamps");
+    settle t;
+    [%test_eq: int] 1 (List.count (I.battlefield t) ~f:(fun obj -> obj.is_token));
+    assert (Seat.equal toad.controller Seat_0 && Seat.equal folio.controller Seat_0);
+    [%test_eq: bool] finite (toad.timestamp > folio.timestamp);
+    let added = List.init 14 ~f:(fun _ -> add_opt t) in
+    I.set_phase t ~active:Seat_0 End_step;
+    if finite
+    then (
+      let options = cleanup_options t ~count:1 in
+      act t Seat_0 (Choose_option_indices [ discard_index options (List.hd_exn added) ]));
+    next_upkeep t;
+    [%test_eq: int] (if finite then 20 else 21) (List.length (I.hand t Seat_0)))
+;;

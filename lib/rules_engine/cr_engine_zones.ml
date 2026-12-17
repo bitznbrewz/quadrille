@@ -470,6 +470,7 @@ let creature_entered t (obj : Cr_object.t) =
 
 type battlefield_entry =
   { obj : Cr_object.t
+  ; entering_controller : Seat.t
   ; place : unit -> unit
   ; fire : unit -> unit
   }
@@ -651,7 +652,7 @@ let rec prepare_battlefield_entry
         ~affected_seat:(Some obj.controller)
         ())
   in
-  let enter ~tapped = ready { obj; place = place ~tapped; fire = finish_entry } in
+  let enter ~tapped = ready { obj; entering_controller = final_ctrl; place = place ~tapped; fire = finish_entry } in
   let replacement = Entry obj.id in
   (* CR 614.12a–b, 119.4. Pay before this land can see the loss. Check
      affordability when presenting each choice, including a batch of lands. *)
@@ -724,12 +725,34 @@ let enter_battlefield_object t obj ~controller ~aura_target ?force_tapped ?mdfc_
 (* CR 603.6a. No member of a simultaneous group is present to see the
    payments. Once all choices finish, each sees every entry in the group. *)
 let enter_battlefield_batch t ?force_tapped objects =
-  let rec prepare rev_entries = function
+  (* CR 613.7m. Entry replacements can change the controller.
+     Collect each controller's relative timestamps before placing any
+     object. All the entrants see the same battlefield when they trigger. *)
+  let describe entry =
+    sprintf "%s (#%d)" (Cr_object.current_face entry.obj).name (Ids.Card_instance_id.to_int entry.obj.id)
+  in
+  let rec order entries announced ordered = function
     | [] ->
-      let entries = List.rev rev_entries in
+      let entries = List.rev ordered in
       List.iter entries ~f:(fun entry -> entry.place ());
       List.iter entries ~f:(fun entry -> apply_entry_control t entry.obj);
       List.iter entries ~f:(fun entry -> entry.fire ())
+    | seat :: rest ->
+      let group = List.filter entries ~f:(fun entry -> Seat.equal entry.entering_controller seat) in
+      let question = "Order your entering permanents by timestamp, oldest first." in
+      choose_order t seat (question_with_prior announced question) group ~describe (fun chosen ->
+        let announced =
+          match chosen with
+          | [] | [ _ ] -> announced
+          | _ ->
+            sprintf "%s ordered %s." (Seat.to_string seat)
+              (String.concat ~sep:", " (List.map chosen ~f:describe)) :: announced
+        in
+        order entries announced (List.rev_append chosen ordered) rest)
+  in
+  let rec prepare rev_entries = function
+    | [] ->
+      order (List.rev rev_entries) [] [] (apnap_order_in_game t ~active:t.active_seat)
     | (obj, controller, aura_target) :: rest ->
       prepare_battlefield_entry t obj ~controller ~aura_target ?force_tapped
         ~ready:(fun entry -> prepare (entry :: rev_entries) rest) ()

@@ -521,6 +521,7 @@ let%test_unit "Multiple tapped lands never spend the same life twice or lose a n
             choose t [ (if pay then sprintf "Pay %d life" cost else "Enter tapped") ];
             if pay then life - cost else life))
       in
+      if List.length drops > 1 then order_entries t Seat_0 (List.length drops);
       [%test_eq: int] (I.life t Seat_0) remaining;
       [%test_eq: bool] (I.is_alive t Seat_0) (remaining > 0);
       let bolts =
