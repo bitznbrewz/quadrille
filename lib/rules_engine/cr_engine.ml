@@ -1145,29 +1145,10 @@ let apply_action_inner t seat (action : Action.t) =
                | Triggered tr -> tr
                | Spell _ | Activated _ -> assert false
              in
-             let cost =
+             let pay_index =
                match payment with
-               | Dsl.Trigger_payment.Affected_player_may_pay_to_prevent tax
-               | Controller_may_pay_to_resolve tax -> Cr_mana_cost.make ~generic:tax []
-               | Controller_may_pay_hybrid_to_resolve (c1, c2) ->
-                 Cr_mana_cost.make ~hybrid:[ c1, c2 ] []
-             in
-             let try_pay () =
-               match
-                 Cr_mana.solve_payment
-                   ~pool:(player t payer).mana_pool
-                   ~sources:(untapped_mana_sources t payer)
-                   ~life_available:
-                     (if (player t payer).teferis_protection_active
-                      then 0
-                      else Int.max 0 (player t payer).life)
-                   ~cost
-                   ()
-               with
-               | Some plan ->
-                 execute_payment_plan t payer plan;
-                 true
-               | None -> false
+               | Dsl.Trigger_payment.Affected_player_may_pay_to_prevent _ -> 1
+               | Controller_may_pay_to_resolve _ | Controller_may_pay_hybrid_to_resolve _ -> 0
              in
              let context = { resolving = item; deeds_rev = []; final_summary = None } in
              let run_deferred_effect () =
@@ -1187,24 +1168,28 @@ let apply_action_inner t seat (action : Action.t) =
                      eff)
                  ~finally:(fun () -> t.resolving_stack_context <- prev_ctx)
              in
-             let summary =
-               match payment with
-               | Affected_player_may_pay_to_prevent _ ->
-                 (* Option 0 = Decline, Option 1 = Pay *)
-                 let paid = List.mem indices 1 ~equal:Int.equal && try_pay () in
-                 if paid
-                 then sprintf "%s paid tax to prevent %s" (Seat.to_string payer) label
-                 else run_deferred_effect ()
-               | Controller_may_pay_to_resolve _ | Controller_may_pay_hybrid_to_resolve _ ->
-                 (* Option 0 = Pay, Option 1 = Decline *)
-                 let paid = List.mem indices 0 ~equal:Int.equal && try_pay () in
-                 if paid
-                 then run_deferred_effect ()
-                 else sprintf "%s declined" label
+             let finish ~paid =
+               let summary =
+                 match payment with
+                 | Affected_player_may_pay_to_prevent _ ->
+                   if paid
+                   then sprintf "%s paid tax to prevent %s" (Seat.to_string payer) label
+                   else run_deferred_effect ()
+                 | Controller_may_pay_to_resolve _ | Controller_may_pay_hybrid_to_resolve _ ->
+                   if paid then run_deferred_effect () else sprintf "%s declined" label
+               in
+               finish_resolution t context summary;
+               run_sbas_and_flush t;
+               Ok ()
              in
-             finish_resolution t context summary;
-             run_sbas_and_flush t;
-             Ok ()
+             if not (List.mem indices pay_index ~equal:Int.equal)
+             then finish ~paid:false
+             else (
+               match solve_mana_cost t payer (trigger_payment_cost payment) with
+               | None -> reject t seat "Cannot pay the chosen trigger cost"
+               | Some plan ->
+                 execute_payment_plan t payer plan;
+                 finish ~paid:true)
            | Some
                (Choose_x_spell_cast
                   { obj_id

@@ -154,6 +154,24 @@ let payable_life (p : player_state) =
   if p.teferis_protection_active then 0 else Int.max 0 p.life
 ;;
 
+(* Costs during a resolution use the same life budget as casting.
+   Offer and execution must agree even when the mana itself costs life. *)
+let solve_mana_cost ?sources t seat cost =
+  let p = player t seat in
+  let sources = Option.value_or_thunk sources ~default:(fun () -> untapped_mana_sources t seat) in
+  Cr_mana.solve_payment ~pool:p.mana_pool ~sources ~cost
+    ~life_available:(payable_life p) ~damage_loss:(mana_damage_loss t seat)
+    ~krrik_active:(has_active_static t ~controller:seat (function Krrik_phyrexian_black -> true | _ -> false))
+    ()
+;;
+
+let trigger_payment_cost = function
+  | Dsl.Trigger_payment.Affected_player_may_pay_to_prevent tax
+  | Controller_may_pay_to_resolve tax -> Cr_mana_cost.make ~generic:tax []
+  | Controller_may_pay_hybrid_to_resolve (c1, c2) ->
+    Cr_mana_cost.make ~hybrid:[ c1, c2 ] []
+;;
+
 let spell_payment_inputs ?delve_options t seat (obj : Cr_object.t) =
   let p = player t seat in
   let eval = evaluate_battlefield t in

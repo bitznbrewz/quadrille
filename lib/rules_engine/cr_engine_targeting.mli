@@ -25,6 +25,15 @@ val effective_spell_cost
   -> pay_with_citadel_life:bool
   -> spell_cost
 
+val solve_mana_cost
+  :  ?sources:Cr_mana.Mana_source.t list
+  -> t
+  -> Seat.t
+  -> Cr_mana_cost.t
+  -> Cr_mana.Payment_plan.t option
+
+val trigger_payment_cost : Cr_card_dsl.Trigger_payment.t -> Cr_mana_cost.t
+
 val solve_spell_payment
   :  ?delve_options:Ids.Card_instance_id.t list
   -> t

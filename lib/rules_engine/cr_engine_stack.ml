@@ -702,26 +702,11 @@ let resolve_top_of_stack t =
               resolve_effect ~item t ~controller:item.controller ~source_id ~source_name:label
                 ~target ~x_value:0 ~trigger_amount ~affected_seat eff
             in
-            let payment_cost = function
-              | Dsl.Trigger_payment.Affected_player_may_pay_to_prevent tax
-              | Controller_may_pay_to_resolve tax -> Cr_mana_cost.make ~generic:tax []
-              | Controller_may_pay_hybrid_to_resolve (c1, c2) ->
-                Cr_mana_cost.make ~hybrid:[ c1, c2 ] []
-            in
             (match optional_payment with
              | Some (Affected_player_may_pay_to_prevent tax as payment) ->
                (match affected_seat with
                 | Some payer when (player t payer).alive ->
-                  let pp = player t payer in
-                  let can_pay =
-                    Option.is_some
-                      (Cr_mana.solve_payment
-                         ~pool:pp.mana_pool
-                         ~sources:(untapped_mana_sources t payer)
-                         ~cost:(payment_cost payment)
-                         ())
-                  in
-                  if can_pay
+                  if Option.is_some (solve_mana_cost t payer (trigger_payment_cost payment))
                   then (
                     let prompt =
                       Action.Prompt_kind.Choose_options
@@ -749,17 +734,8 @@ let resolve_top_of_stack t =
              | Some
                  (( Controller_may_pay_to_resolve _
                   | Controller_may_pay_hybrid_to_resolve _ ) as payment) ->
-               let cp = player t item.controller in
-               let cost = payment_cost payment in
-               let can_pay =
-                 Option.is_some
-                   (Cr_mana.solve_payment
-                      ~pool:cp.mana_pool
-                      ~sources:(untapped_mana_sources t item.controller)
-                      ~cost
-                      ())
-               in
-               if can_pay
+               let cost = trigger_payment_cost payment in
+               if Option.is_some (solve_mana_cost t item.controller cost)
                then (
                  let cost_str = Cr_mana_cost.to_string cost in
                  let prompt =
