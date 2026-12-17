@@ -214,14 +214,10 @@ let rec advance_inner t : Engine_intf.Step_result.t =
               then (
                 t.combat.attackers_declared <- true;
                 t.combat.blockers_declared <- true;
-                t.combat.damage_stage <- In_regular_priority;
-                (* CR 508.8: If no creatures are declared as attackers, skip Declare_blockers & Combat_damage *)
-                t.phase <- End_combat;
+                (* CR 508.2. No declaration to request, but players
+                   still get priority before the end of combat. *)
                 t.consecutive_passes <- 0;
                 t.priority_seat <- first_priority_seat t;
-                ignore
-                  (emit t (Phase_changed { turn = t.turn; active = t.active_seat; phase = End_combat })
-                   : Ids.Event_seq.t);
                 advance_inner t)
               else (
                 let total_power =
@@ -1059,19 +1055,11 @@ let apply_action_inner t seat (action : Action.t) =
               ignore
                 (emit t (Combat_declared { attacker_seat = seat; attacks }) : Ids.Event_seq.t);
               run_sbas_and_flush t;
-              (* CR 508.2–508.4: Stay in Declare_attackers for a full priority round so attack
-                 triggers (e.g. Nelly Borca) and instant removal (e.g. Swords) resolve before
-                 Declare_blockers! If no attackers were declared, skip Declare_blockers & Combat_damage. *)
+              (* CR 508.2, 508.8. Remember an empty declaration now.
+                 Removing all attackers during priority isn't the same thing. *)
+              t.combat.blockers_declared <- List.is_empty attacks;
               t.consecutive_passes <- 0;
-              t.priority_seat <- first_priority_seat t;
-              if List.is_empty attacks
-              then (
-                t.combat.blockers_declared <- true;
-                t.combat.damage_stage <- In_regular_priority;
-                t.phase <- End_combat;
-                ignore
-                  (emit t (Phase_changed { turn = t.turn; active = t.active_seat; phase = End_combat })
-                   : Ids.Event_seq.t))))
+              t.priority_seat <- first_priority_seat t))
       | Declare_blockers { incoming_attackers; eligible_blockers }, Declare_blockers blocks ->
         let eval = evaluate_battlefield t in
         let seen = Ids.Card_instance_id.Hash_set.create () in

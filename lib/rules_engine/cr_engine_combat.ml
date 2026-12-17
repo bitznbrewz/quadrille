@@ -534,15 +534,19 @@ let advance_phase t =
     t.consecutive_passes <- 0;
     t.priority_seat <- first_priority_seat t)
   else (
-    (* CR 500.8. Insert another complete combat before the postcombat main
-       phase. A new combat has its own attackers and blockers, but effects
-       lasting the whole turn (e.g. Spore Frog) still apply. *)
     let next =
-      if Phase.equal t.phase End_combat && t.extra_combats > 0 then (
-        t.extra_combats <- t.extra_combats - 1;
+      (* CR 511.3, 500.8. No attacker or blocker survives the end of
+         combat. Turn-long prevention also applies to any extra combat. *)
+      if Phase.equal t.phase End_combat then (
         t.combat <- { (empty_combat ()) with
           prevent_all_combat_damage = t.combat.prevent_all_combat_damage };
-        Some Phase.Begin_combat)
+        if t.extra_combats > 0 then (
+          t.extra_combats <- t.extra_combats - 1;
+          Some Phase.Begin_combat)
+        else Some Phase.Postcombat_main)
+      (* CR 508.8. Only skip these steps after the priority round. *)
+      else if Phase.equal t.phase Declare_attackers && t.combat.blockers_declared
+      then Some Phase.End_combat
       (* CR 103.8a,c. Skip the entire step in a duel. Entering Draw
          would still fire its triggers and give both players priority. *)
       else if Phase.equal t.phase Upkeep && t.turn = 1 && Option.is_none t.resume_turn
