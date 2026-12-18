@@ -70,7 +70,9 @@ opam exec --switch=oxcaml -- dune exec quadrille -- pod agent -host 127.0.0.1 -p
 
 New rules-enforced games and `pod serve` require a built-in or validated definition for every card. The synthetic sample pod includes approximations, so use the playgroup file above for strict play. The lobby lets you compile missing cards before starting. `pod sim` and Refine report the names of cards that use approximate rules.
 
-Compiled card overlays now require `schema_version = 4` for composable object filters, typed targets, and trigger events. Version 3 overlays must be recompiled. If the server reports an incompatible `cr_dsl_overlay.sexp`, move the old cache aside before restarting, then recompile those cards in the lobby. Replays and saved sessions without embedded overlays need no migration.
+Compiled card overlays require `schema_version = 5`. Recompile overlays from version 4 or earlier. If the server reports an incompatible `cr_dsl_overlay.sexp`, move that cache aside before restarting, then recompile the affected cards in the lobby. Replays and saved sessions without embedded overlays use the same file format. Changes to decision options or event descriptions can still affect verification of older replays.
+
+Sparky compiles `Core_effect` instructions and portable statics, including `Continuous_grant`. The validator rejects built-in-only effects and statics on either face. The [registry audit](docs/rules-audit/backlog.md#use-the-types-to-choose-a-batch) lists the cards that exercise each instruction.
 
 Use `pod sim -verify-replays` or `refine run <id> --stage 2 --verify-replays` for a rules audit. The flag checks every recorded game offline and rejects the batch if any game fails, an invariant breaks, or replay diverges. It works for Stage 3 as well. Replaying decisions makes no additional model calls.
 

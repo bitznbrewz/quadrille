@@ -6,13 +6,32 @@ open Cr_types
     evaluated map at that point, never a recursive evaluation. *)
 type world =
   { active : Seat.t
+  ; all_seats : Seat.t list
+  ; in_game : Seat.t -> bool
   ; life : Seat.t -> int
+  ; life_lost : Seat.t -> int
+  ; life_gained : Seat.t -> int
+  ; draws : Seat.t -> int
+  ; casts : Seat.t -> int
+  ; instants_sorceries : Seat.t -> int
+  ; experience : Seat.t -> int
+  ; rad : Seat.t -> int
   ; hand_size : Seat.t -> int
   ; graveyard_size : Seat.t -> int
   ; noncombat_damage : Seat.t -> int
   ; player_dealt_damage : Seat.t -> bool
   ; attacking : Ids.Card_instance_id.t -> bool
   ; battlefield : (Cr_object.t * Evaluated_characteristics.t) list Lazy.t
+  }
+
+(* CR 608.2h. Saved by one instruction for the following instruction,
+   including across an intervening player choice or zone change. *)
+type result =
+  { count : int
+  ; controller : Seat.t option
+  ; power : int
+  ; mana_value : int
+  ; objects : (Cr_object.t * Evaluated_characteristics.t) list
   }
 
 type context =
@@ -24,7 +43,10 @@ type context =
   ; trigger_amount : int
   }
 
+val self_only : Object_filter.t -> bool
+val when_casting : context -> from_zone:Zone.t -> owner:Seat.t -> context
 val player : context -> Player_rel.t -> Seat.t -> bool
+val compare_int : int -> Cmp.t -> int -> bool
 
 val matches
   :  context
@@ -36,4 +58,11 @@ val matches
 (** Controller quantities refer to the controller of the candidate (e.g. "the number of
     cards in its controller's graveyard"). [You] inside [Count_objects] always refers to
     the controller of the ability. *)
-val quantity : context -> controller:Seat.t -> Quantity.t -> int
+val quantity
+  :  ?previous:result
+  -> ?target_player:Seat.t
+  -> ?recipient:Seat.t
+  -> context
+  -> controller:Seat.t
+  -> Quantity.t
+  -> int

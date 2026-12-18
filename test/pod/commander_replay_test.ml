@@ -159,13 +159,13 @@ let%test_unit "Replay restores a suspended commander decision after an illegal a
   in
   List.iter [ 0; 1 ] ~f:(fun index ->
     run
-      (Exile_target (`Creature Object_filter.Any))
+      (Core (Move_object (Permanent ((`Creature Object_filter.Any), Exile))))
       ~before:Exile
       ~alternative:"Leave in exile"
       ~index
       ~after:(if index = 0 then Command else Exile);
     run
-      (Bounce_target (`Creature Object_filter.Any))
+      (Core (Move_object (Bounce (`Creature Object_filter.Any))))
       ~before:Battlefield
       ~alternative:"Put into hand"
       ~index

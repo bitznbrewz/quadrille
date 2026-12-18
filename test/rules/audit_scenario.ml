@@ -80,3 +80,10 @@ let settle t =
   | _, Priority _ -> ()
   | _, prompt -> raise_s [%message "Unexpected decision" (prompt : Action.Prompt_kind.t)]
 ;;
+
+let set_reverse_face (obj : Cr_object.t) =
+  let def = Cr_card_dsl.rules_for_face ~extra_defs:String.Map.empty obj.printed in
+  match def.faces with
+  | Transforming back -> obj.copy_of <- Some (Cr_card_dsl.Face_def.transform back obj.printed)
+  | _ -> failwithf "%s has no transforming back face" def.name ()
+;;

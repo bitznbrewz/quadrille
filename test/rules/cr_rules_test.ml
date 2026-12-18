@@ -190,7 +190,7 @@ let%expect_test "CR 613 Layers 4-7: Darksteel Mutation, Imprisoned in the Moon, 
     "Imprisoned Ghyrson: is_land=%b is_creature=%b tap_C=%b abilities_removed=%b\n"
     (Evaluated_characteristics.is_land g_ev)
     (Evaluated_characteristics.is_creature g_ev)
-    g_ev.extra_mana_ability_colorless
+    (Evaluated_characteristics.has_grant g_ev (Tap_for_mana Colorless))
     g_ev.abilities_removed;
   (* Master of Etherium CDA (7a) + Lord (7c) + +1/+1 counter + Humility (6 + 7b) *)
   let eng2 = make_test_engine () in
@@ -4735,7 +4735,7 @@ let%expect_test "Phase 2 review fixes: forced sacrifice, Toxic Deluge -X/-X, vol
       |> Result.ok_or_failwith
     | _ -> failwith "expected priority prompt for caster"
   in
-  (* 1. Forced sacrifice (Sheoldred's Edict -> Each_opp_sacrifices_creature) emits hostile Destroyed_permanent *)
+  (* 1. Forced sacrifice from Sheoldred's Edict emits a hostile Destroyed_permanent deed. *)
   let eng_sac = make_test_engine ~seed:801 () in
   Cr_engine.Inspect.add_mana eng_sac Seat_0 (Color B) 2;
   let opp_bear =
@@ -5701,10 +5701,19 @@ let%test_unit "registered spell and activation costs match Oracle" =
           @ Option.to_list def.cycling
           @ Option.to_list (Option.map def.channel ~f:fst)
           (* Oracle lists the cost of an ability granted by the card too. *)
-          @ (match name with
-             | "Umbral Mantle" -> [ D.mantle_pump.cost.mana ]
-             | "Wandering Fumarole" -> [ D.fumarole_switch.cost.mana ]
-             | _ -> [])
+          @ (let grants mods =
+               List.filter_map mods ~f:(function
+                 | D.Static_mod.Grant_ability (Untap_and_modify_pt _ | Switch_power_toughness as grant) ->
+                   Option.map (D.granted_activation grant) ~f:(fun ab -> ab.cost.mana)
+                 | _ -> None)
+             in
+             List.concat_map def.statics ~f:(function
+               | Continuous_grant { mods; _ } -> grants mods
+               | _ -> [])
+             @ List.concat_map def.activated ~f:(fun ab ->
+               match ab.body with
+               | Core (Apply_continuous { mods; _ }) -> grants mods
+               | _ -> []))
         in
         if not (List.equal Cr_mana_cost.equal (costs printed) (costs actual))
         then report "%s activation costs differ from %s" name abilities;
@@ -6102,7 +6111,7 @@ module Card_mechanic_test = struct
     I.set_phase t ~active:Seat_0 Postcombat_main;
     advance_to t End_step;
     order_triggers t Seat_0 2;
-    assert (Option.is_none obj.exiled_playable_by);
+    assert (not (I.has_play_permission t Seat_0 obj));
     I.set_phase t ~active:Seat_0 End_step;
     I.resolve_all_stack t;
     assert (Zone.equal obj.zone Exile);
@@ -6373,7 +6382,7 @@ module Card_mechanic_test = struct
     choose t [ "can't block" ];
     choose t [ "Alpha"; "Gamma" ];
     I.resolve_all_stack t;
-    assert (a.cant_block_this_turn && c.cant_block_this_turn)
+    assert ((Option.exists (I.evaluated_object t a.id) ~f:(fun ev -> ev.cant_block)) && (Option.exists (I.evaluated_object t c.id) ~f:(fun ev -> ev.cant_block)))
   ;;
 end
 
@@ -6384,7 +6393,7 @@ module Cast_payment_test = struct
     let spell =
       { (Cr_card_dsl.Card_def.default ~name:"Test Treasures" ~coverage:Full) with
         spell =
-          Resolve (Create_tokens { token = Cr_card_dsl.Token_spec.treasure; count; recipient = `Controller })
+          Resolve (Core (Create_token { who = Controller; token = Cr_card_dsl.Token_spec.treasure; count = Const count }))
       }
     in
     let t = setup ~extra_defs:(String.Map.singleton spell.name spell) () in

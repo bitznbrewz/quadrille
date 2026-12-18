@@ -104,8 +104,6 @@ let invariant (t : t) : unit =
           check_player_zone ~seat:s ~zone:Library ~zone_name:"library" p.library;
           check_player_zone ~seat:s ~zone:Hand ~zone_name:"hand" p.hand;
           check_player_zone ~seat:s ~zone:Graveyard ~zone_name:"graveyard" p.graveyard;
-          Set.iter p.emry_castable_artifacts ~f:(fun id ->
-            assert (List.mem p.graveyard id ~equal:Ids.Card_instance_id.equal));
           check_player_zone ~seat:s ~zone:Exile ~zone_name:"exile" p.exile;
           check_player_zone
             ~seat:s
@@ -126,6 +124,17 @@ let invariant (t : t) : unit =
       done;
       let eval = evaluate_battlefield t in
       let controller_of = battlefield_controller t ~eval in
+      List.iter t.play_permissions ~f:(fun permission ->
+        assert (still_playing t permission.player);
+        match permission.scope with
+        | Matching _ -> ()
+        | One (id, stamp) ->
+          let obj = obj_exn t id in
+          assert (Zone.equal obj.zone permission.zone);
+          assert (Timestamp.equal obj.timestamp stamp));
+      List.iter t.delayed_triggers ~f:(fun delayed ->
+        assert (still_playing t delayed.trigger.controller);
+        assert (Option.is_some (find_obj t delayed.trigger.source.source_id)));
       Map.iter_keys t.phased_static_grants ~f:(fun id -> assert (obj_exn t id).phased_out);
       List.iter t.battlefield ~f:(fun id ->
         let o =
@@ -257,8 +266,7 @@ let invariant (t : t) : unit =
            ( Trigger_payment_prompt _
            | Choose_x _
            | Choose_activation_payment _
-           | Resume_choice _
-           | Choose_vivi_mana _ )
+           | Resume_choice _ )
        | None -> ());
       if Option.is_some t.pending_continuation && Option.is_none t.pending_prompt
       then failwith "A suspended choice has no pending prompt";
@@ -351,7 +359,7 @@ let reveal_card_to_seat t ~card_id ~viewer =
 
 let visible_library_top t seat =
   if has_active_static t ~controller:seat (function
-    | Play_from_top_life | Play_artifacts_colorless_from_top | Play_from_top_when_attached -> true
+    | Play_from_top _ -> true
     | _ -> false)
   then Option.map (List.hd (player t seat).library) ~f:(obj_exn t)
   else None
@@ -545,12 +553,11 @@ let alloc_object
     ; last_lore = 0
     ; paired_with = None
     ; exiled_by = None
-    ; exiled_playable_by = None
     ; entered_this_turn = false
     ; cast_from_hand = false
     ; mana_spent_colors = []
     ; mana_spent_total = 0
-    ; designation = None
+    ; chosen_mode = None
 
     ; copy_of = None
     ; triggered_this_turn = Int.Set.empty
@@ -561,8 +568,6 @@ let alloc_object
     ; suspected = false
     ; goaded_by = Seat.Set.empty
     ; stack_exit = Normal
-    ; cant_be_blocked_this_turn = false
-    ; cant_block_this_turn = false
     }
   in
   Hashtbl.set objects ~key:id ~data:obj;
@@ -590,17 +595,14 @@ let empty_unseated_player () : player_state =
   ; extra_land_drops_this_turn = 0
   ; spells_cast_this_turn = 0
   ; instants_sorceries_cast = 0
-  ; great_work_access = false
-  ; bauble_draws = []
   ; cant_gain_life_this_turn = false; life_gained_this_turn = 0
   ; life_lost_this_turn = 0
   ; dealt_damage_this_turn = false
   ; noncombat_damage_dealt_to_opps_this_turn = 0
-  ; approaches_cast_this_game = 0
-  ; teferis_protection_active = false
-  ; no_max_hand_size_since = None
-  ; emry_castable_artifacts = Ids.Card_instance_id.Set.empty
-  ; denial_draws = []; locust_returns = []; hexproof_this_turn = false; rad_counters = 0
+  ; spells_cast_by_name = String.Map.empty
+  ; protected_until_next_turn = false
+  ; hand_size_rule = None
+  ; hexproof_this_turn = false; rad_counters = 0
   ; experience_counters = 0
   ; phase_in_at_untap = []
   }
@@ -710,17 +712,14 @@ let create
               ; extra_land_drops_this_turn = 0
               ; spells_cast_this_turn = 0
               ; instants_sorceries_cast = 0
-              ; great_work_access = false
-              ; bauble_draws = []
               ; cant_gain_life_this_turn = false; life_gained_this_turn = 0
               ; life_lost_this_turn = 0
               ; dealt_damage_this_turn = false
               ; noncombat_damage_dealt_to_opps_this_turn = 0
-              ; approaches_cast_this_game = 0
-              ; teferis_protection_active = false
-              ; no_max_hand_size_since = None
-              ; emry_castable_artifacts = Ids.Card_instance_id.Set.empty
-              ; denial_draws = []; locust_returns = []; hexproof_this_turn = false; rad_counters = 0
+              ; spells_cast_by_name = String.Map.empty
+              ; protected_until_next_turn = false
+              ; hand_size_rule = None
+              ; hexproof_this_turn = false; rad_counters = 0
               ; experience_counters = 0
               ; phase_in_at_untap = []
               })
@@ -739,7 +738,8 @@ let create
           ; battlefield = []
           ; stack = []
           ; pending_triggers = []
-          ; next_end_step_triggers = []
+          ; delayed_triggers = []
+          ; play_permissions = []
           ; trigger_batches = []
           ; active_effects = []
           ; phased_static_grants = Ids.Card_instance_id.Map.empty
@@ -1038,12 +1038,11 @@ module Inspect = struct
       ; last_lore = 0
     ; paired_with = None
       ; exiled_by = None
-      ; exiled_playable_by = None
       ; entered_this_turn = false
       ; cast_from_hand = false
       ; mana_spent_colors = []
       ; mana_spent_total = 0
-      ; designation = None
+      ; chosen_mode = None
 
       ; copy_of = None
       ; triggered_this_turn = Int.Set.empty
@@ -1054,8 +1053,6 @@ module Inspect = struct
       ; suspected = false
       ; goaded_by = Seat.Set.empty
       ; stack_exit = Normal
-      ; cant_be_blocked_this_turn = false
-      ; cant_block_this_turn = false
       }
     in
     Hashtbl.set t.objects ~key:id ~data:obj;
@@ -1107,6 +1104,9 @@ module Inspect = struct
 
   let add_continuous_effect t eff = add_effects t [ eff ]
   let grant_extra_turn t seat = t.extra_turns <- seat :: t.extra_turns
+  let has_play_permission = Cr_engine_eval.has_play_permission
+  let delayed_trigger_count t = List.length t.delayed_triggers
+  let play_permission_count t = List.length t.play_permissions
   let add_mana t seat sym n = Mana_pool.add (player t seat).mana_pool sym n
   let run_sbas_and_flush_triggers t = run_sbas_and_flush t
 

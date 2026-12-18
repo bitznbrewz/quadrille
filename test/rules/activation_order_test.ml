@@ -190,15 +190,13 @@ let%test_unit "CR 404.3, 614.6. No order for separate graves, a token or exiled 
     [%test_eq: Zone.t list] expected [ a.zone; b.zone ])
 ;;
 
-let%test_unit "CR 601.2g, 614.6. A source sacrificed for mana can supply or suppress a \
-               graveyard replacement"
+let%test_unit "CR 601.2g, 614.6. A source sacrificed for mana can supply or suppress a graveyard \
+               replacement"
   =
   let module D = Cr_card_dsl in
   List.iter [ false; true ] ~f:(fun suppress ->
     let payer = Cr_rules_test.mk_card ~types:[ Enchantment ] "Mana enchantment" in
-    let replacement =
-      Cr_rules_test.mk_card ~types:[ Creature ] ~power:2 ~toughness:2 "Exiler"
-    in
+    let replacement = Cr_rules_test.mk_card ~types:[ Creature ] ~power:2 ~toughness:2 "Exiler" in
     let check (card : Card.Oracle_card.t) def =
       let def, _ =
         Cr_engine.validate_card_def ~oracle:card def
@@ -221,23 +219,27 @@ let%test_unit "CR 601.2g, 614.6. A source sacrificed for mana can supply or supp
                   }
               ]
           ; statics =
-              [ (if suppress then Dress_down_remove_abilities else Rest_in_peace_exile_gy)
+              [ (if suppress
+                 then
+                   Continuous_grant
+                     { cond = Always
+                     ; filter = Has_type Creature
+                     ; mods = [ Remove_all_abilities ]
+                     }
+                 else Replace_graveyard_with_exile)
               ]
           }
       ; check
           replacement
           { (D.Card_def.default ~name:replacement.name ~coverage:Full) with
-            statics = [ Rest_in_peace_exile_gy ]
+            statics = [ Replace_graveyard_with_exile ]
           }
       ]
     in
     let t, source =
       Cost.setup
         ~sources
-        { D.Activation_cost.empty with
-          mana = Cr_mana_cost.make [ U ]
-        ; sacrifice_artifacts = 2
-        }
+        { D.Activation_cost.empty with mana = Cr_mana_cost.make [ U ]; sacrifice_artifacts = 2 }
     in
     let mana = A.put t payer in
     if suppress then ignore (A.put t replacement : Cr_object.t);

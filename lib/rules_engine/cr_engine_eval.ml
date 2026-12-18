@@ -25,14 +25,22 @@ let attacking t id =
 
 let filter_world t eval : Eval_filter.world =
   { active = t.active_seat
+  ; all_seats = all_seats t
+  ; in_game = still_playing t
+  ; life_lost = (fun s -> (player t s).life_lost_this_turn)
+  ; life_gained = (fun s -> (player t s).life_gained_this_turn)
+  ; draws = (fun s -> (player t s).cards_drawn_this_turn)
+  ; casts = (fun s -> (player t s).spells_cast_this_turn)
+  ; instants_sorceries = (fun s -> (player t s).instants_sorceries_cast)
+  ; rad = (fun s -> (player t s).rad_counters)
+  ; experience = (fun s -> (player t s).experience_counters)
   ; life = (fun s -> (player t s).life)
   ; hand_size = (fun s -> List.length (player t s).hand)
   ; graveyard_size = (fun s -> List.length (player t s).graveyard)
   ; noncombat_damage = (fun s -> (player t s).noncombat_damage_dealt_to_opps_this_turn)
   ; player_dealt_damage = (fun s -> (player t s).dealt_damage_this_turn)
   ; attacking = attacking t
-  ; battlefield = lazy (
-      Map.to_alist eval |> List.map ~f:(fun (id, ev) -> obj_exn t id, ev))
+  ; battlefield = lazy (Map.to_alist eval |> List.map ~f:(fun (id, ev) -> obj_exn t id, ev))
   }
 ;;
 
@@ -93,7 +101,7 @@ let turn_up_rules t (obj : Cr_object.t) =
 ;;
 
 let has_reconfigure (def : Dsl.Card_def.t) =
-  List.exists def.activated ~f:(fun ab -> Dsl.Effect.equal ab.body Reconfigure_toggle)
+  List.exists def.activated ~f:(fun ab -> Dsl.Effect.equal ab.body (Core (Attach_self `Reconfigure)))
 ;;
 
 (* CR 301.5c, 701.3b. Whether an Equipment can attach is a separate
@@ -109,6 +117,39 @@ let can_equip t eval (equipment : Cr_object.t) wearer =
   | _ -> false
 ;;
 
+let static_condition (ctx : Eval_filter.context) ~value (cond : Dsl.Static_condition.t) =
+  let source f = Option.exists ctx.source ~f in
+  match cond with
+  | Always -> true
+  | Your_turn -> Seat.equal ctx.world.active ctx.controller
+  | Untapped -> source (fun o -> not o.tapped)
+  | Attached -> source (fun o -> Option.is_some o.attached_to)
+  | Paired -> source (fun o -> Option.is_some o.paired_with)
+  | Compare (a, op, b) -> Eval_filter.compare_int (value a) op (value b)
+;;
+
+(* Static abilities evaluate their expressions against the current layer.
+   Resolving effects use the same lowering once, before adding a group of
+   floating effects (CR 611.2c). *)
+let concrete_mod ~value (modification : Dsl.Static_mod.t) : Cr_layers.Modification.t =
+  match modification with
+  | Add_type ty -> Add_type ty
+  | Add_subtype ty -> Add_subtype ty
+  | Set_types_and_subtypes { types; subtypes } -> Set_types_and_subtypes { types; subtypes }
+  | Become_basic_land ty -> Become_basic_land ty
+  | Add_basic_land_type ty -> Add_basic_land_type ty
+  | Set_colors colors -> Set_colors colors
+  | Add_color color -> Add_color color
+  | Remove_all_abilities -> Remove_all_abilities
+  | Add_keyword kw -> Add_keyword kw
+  | Grant_ability ability -> Grant_ability ability
+  | Cant_block -> Cant_block
+  | Set_cda_pt (p, t) -> Set_cda_pt (value p, value t)
+  | Set_base_pt (p, t) -> Set_base_pt (value p, value t)
+  | Modify_pt (p, t) -> Modify_pt (value p, value t)
+  | Switch_pt -> Switch_pt
+;;
+
 let static_effects_for_object
   ~(ctx : Cr_layers.Eval_context.t)
   ~(obj : Cr_object.t)
@@ -118,10 +159,16 @@ let static_effects_for_object
   let source = Map.find_exn eval_so_far obj.id in
   let def = Dsl.rules_for_face ~extra_defs:ctx.extra_defs source.face in
   let ctrl = source.controller in
-  let count_own_artifacts () =
-    Map.count eval_so_far ~f:(fun e ->
-      Seat.equal e.controller ctrl && Evaluated_characteristics.is_artifact e)
+  let selector : Eval_filter.context =
+    { world = ctx.world
+    ; controller = ctrl
+    ; source = Some obj
+    ; affected = None
+    ; x = 0
+    ; trigger_amount = 0
+    }
   in
+  let value q = Eval_filter.quantity selector ~controller:ctrl q in
   let base_id = -(Ids.Card_instance_id.to_int obj.id * 10000) in
   let mk offset filter modification : Cr_layers.Continuous_effect.t =
     { id = base_id + offset
@@ -135,139 +182,34 @@ let static_effects_for_object
     }
   in
   let from_statics =
-    List.concat_mapi def.statics ~f:(fun idx st ->
-      let off = 40 + (idx * 20) in
-      match st with
-      | Cant_block -> [ mk off Self Cant_block ]
-      | Artifact_count_bonus ->
-        let n = count_own_artifacts () in
-        [ mk off Self (Modify_pt (n, n)) ]
-      | Grant_attached_untap_pump ->
-        [ mk off Attached_to_source Grant_mantle_pump ]
-      | Metalcraft_free_equip when count_own_artifacts () >= 3 ->
-        [ mk off (And [ Has_subtype Equipment; Controlled_by You ]) Grant_free_equip ]
-      | Paired_damage_draw when Option.is_some obj.paired_with ->
-        [ mk off (Or [ Self; Paired_with_source ]) Grant_paired_damage_draw ]
-      | Deaths_shadow_pt ->
-        let x = ctx.world.life ctrl in
-        [ mk off (Specific obj.id) (Modify_pt (-x, -x)) ]
-      | Elenda_life_pt ->
-        let life = ctx.world.life ctrl in
-        let l1 =
-          if life > 40
-          then
-            [ mk off (Specific obj.id) (Modify_pt (1, 1))
-            ; mk (off + 1) (Specific obj.id) (Add_keyword Menace)
-            ]
-          else []
-        in
-        let l2 =
-          if life >= 50 then [ mk (off + 2) (Specific obj.id) (Modify_pt (5, 5)) ] else []
-        in
-        l1 @ l2
-      | Master_of_etherium_cda_and_lord ->
-        let n = count_own_artifacts () in
-        [ mk off (Specific obj.id) (Set_cda_pt (n, n))
-        ; mk
-            (off + 1)
-            (And [ Has_type Creature; Has_type Artifact; Controlled_by You; Not Self ])
-            (Modify_pt (1, 1))
-        ]
-      | Psychosis_crawler_cda ->
-        let h = ctx.world.hand_size ctrl in
-        [ mk off (Specific obj.id) (Set_cda_pt (h, h)) ]
-      | Storm_kiln_artist_power ->
-        let n = count_own_artifacts () in
-        [ mk off (Specific obj.id) (Modify_pt (n, 0)) ]
-      | Waker_of_waves_debuff ->
-        [ mk off (And [ Has_type Creature; Controlled_by Opponent ]) (Modify_pt (-1, 0)) ]
-      | Razorkin_first_strike_your_turn ->
-        if Seat.equal ctx.active_seat ctrl
-        then [ mk off (Specific obj.id) (Add_keyword First_strike) ]
-        else []
-      | Sokrates_hexproof_untapped ->
-        if not obj.tapped then [ mk off (Specific obj.id) (Add_keyword Hexproof) ] else []
-      | Equipment_bonus (dp, dt) -> [ mk off Attached_to_source (Modify_pt (dp, dt)) ]
-      | Equipment_grant_keywords kws ->
-        if Option.is_some obj.attached_to
-        then
-          List.mapi kws ~f:(fun j kw -> mk (off + j) Attached_to_source (Add_keyword kw))
-        else []
-      | Darksteel_mutation_aura ->
-        if Option.is_some obj.attached_to
-        then
-          (* Darksteel Mutation does NOT change color! *)
-          [ mk
-              off
-              Attached_to_source
-              (Set_types_and_subtypes
-                 { types = [ Artifact; Creature ]; subtypes = [ Creature_type "Insect" ] })
-          ; mk (off + 2) Attached_to_source Remove_all_abilities
-          ; mk (off + 3) Attached_to_source (Add_keyword Indestructible)
-          ; mk (off + 4) Attached_to_source (Set_base_pt (0, 1))
-          ]
-        else []
-      | Imprisoned_in_the_moon_aura ->
-        if Option.is_some obj.attached_to
-        then
-          [ mk
-              off
-              Attached_to_source
-              (Set_types_and_subtypes { types = [ Land ]; subtypes = [] })
-          ; mk (off + 1) Attached_to_source (Set_colors [])
-          ; mk (off + 2) Attached_to_source Remove_all_abilities
-          ; mk (off + 3) Attached_to_source Grant_tap_colorless
-          ]
-        else []
-      | Blood_moon_nonbasics_mountains ->
-        [ mk off (And [ Has_type Land; Not Basic ]) (Become_basic_land Mountain) ]
-      | Urborg_all_lands_swamps -> [ mk off (Has_type Land) (Add_basic_land_type Swamp) ]
-      | Humility_all_creatures_1_1 ->
-        [ mk off (Has_type Creature) Remove_all_abilities
-        ; mk (off + 1) (Has_type Creature) (Set_base_pt (1, 1))
-        ]
-      | Dress_down_remove_abilities -> [ mk off (Has_type Creature) Remove_all_abilities ]
-      | Lord_buff { power; toughness; keywords; other_only; subtype; opp_only } ->
-        let filter =
-          Object_filter.And
-            ([ Object_filter.Has_type Creature; Controlled_by (if opp_only then Opponent else You) ]
-             @ (if other_only then [ Object_filter.Not Self ] else [])
-             @ Option.to_list (Option.map subtype ~f:(fun ty -> Object_filter.Has_subtype ty)))
-        in
-        let pt_eff =
-          if power <> 0 || toughness <> 0
-          then [ mk off filter (Modify_pt (power, toughness)) ]
-          else []
-        in
-        let kw_effs =
-          List.mapi keywords ~f:(fun j kw ->
-            mk (off + 1 + j) filter (Add_keyword kw))
-        in
-        pt_eff @ kw_effs
-      | Attached_modify_pt (dp, dt) ->
-        if Option.is_some obj.attached_to
-        then [ mk off Attached_to_source (Modify_pt (dp, dt)) ]
-        else []
+    List.concat_mapi def.statics ~f:(fun idx -> function
+      | Continuous_grant { cond; filter; mods } when static_condition selector ~value cond ->
+        List.mapi mods ~f:(fun i m -> mk (40 + (idx * 20) + i) filter (concrete_mod ~value m))
       | _ -> [])
   in
-  (* CR 702.151b. Attaching Equipment with reconfigure stops it
-     being a creature for as long as it remains attached. *)
+  (* CR 702.151b. Attaching Equipment with reconfigure stops it being a creature for as long as it remains
+     attached. *)
   let reconfigured =
-    if Option.is_some obj.attached_to && has_reconfigure def then (
-      let types = List.filter source.types ~f:(function
-        | Creature -> false | _ -> true) in
-      let subtypes = List.filter source.subtypes ~f:(function
-        | Creature_type _ | Artifact_creature_type _ -> false | _ -> true) in
+    if Option.is_some obj.attached_to && has_reconfigure def
+    then (
+      let types =
+        List.filter source.types ~f:(function
+          | Creature -> false
+          | _ -> true)
+      in
+      let subtypes =
+        List.filter source.subtypes ~f:(function
+          | Creature_type _ | Artifact_creature_type _ -> false
+          | _ -> true)
+      in
       [ mk 31 (Specific obj.id) (Set_types_and_subtypes { types; subtypes }) ])
     else []
   in
-  (* CR 701.60c. The designation persists through ability loss, but
-     both abilities it grants can be removed in layer six. *)
+  (* CR 701.60c. The designation persists through ability loss, but both abilities it grants can be
+     removed in layer six. *)
   let from_suspect =
-    if obj.suspected then
-      [ mk 32 (Specific obj.id) (Add_keyword Menace)
-      ; mk 33 (Specific obj.id) Cant_block
-      ]
+    if obj.suspected
+    then [ mk 32 (Specific obj.id) (Add_keyword Menace); mk 33 (Specific obj.id) Cant_block ]
     else []
   in
   reconfigured @ from_suspect @ from_statics
@@ -293,10 +235,6 @@ let is_effect_currently_active t (eff : Cr_layers.Continuous_effect.t) =
 ;;
 
 let eval_cache_key_now t : eval_cache_key =
-  let p0 = t.players.(0) in
-  let p1 = t.players.(1) in
-  let p2 = t.players.(2) in
-  let p3 = t.players.(3) in
   let effect_states =
     List.map t.active_effects ~f:(fun e ->
       e.id, e.timestamp, is_effect_currently_active t e)
@@ -314,8 +252,6 @@ let eval_cache_key_now t : eval_cache_key =
           ; tapped = o.tapped
           ; phased_out = o.phased_out
           ; suspected = o.suspected
-          ; cant_be_blocked = o.cant_be_blocked_this_turn
-          ; cant_block = o.cant_block_this_turn
           ; attached_to = o.attached_to
           ; copy_of = o.copy_of
           ; paired_with = o.paired_with
@@ -325,12 +261,15 @@ let eval_cache_key_now t : eval_cache_key =
           })
   in
   { active_seat = t.active_seat
-  ; player_lives = p0.life, p1.life, p2.life, p3.life
-  ; player_hands =
-      List.length p0.hand, List.length p1.hand, List.length p2.hand, List.length p3.hand
   ; player_filter_state = List.map t.seats ~f:(fun seat ->
       let p = player t seat in
-      List.length p.graveyard, p.dealt_damage_this_turn, p.noncombat_damage_dealt_to_opps_this_turn)
+      { alive = p.alive; life = p.life; hand_size = List.length p.hand
+      ; graveyard_size = List.length p.graveyard; dealt_damage = p.dealt_damage_this_turn
+      ; noncombat_damage = p.noncombat_damage_dealt_to_opps_this_turn
+      ; lost = p.life_lost_this_turn; gained = p.life_gained_this_turn
+      ; draws = p.cards_drawn_this_turn; casts = p.spells_cast_this_turn
+      ; instants = p.instants_sorceries_cast; experience = p.experience_counters
+      ; rad = p.rad_counters })
   ; effect_states
   ; objects
   }
@@ -360,28 +299,48 @@ let evaluate_battlefield t =
    graveyard and on the stack. Ordinary battlefield modifiers (including
    Death's Shadow) do not. A proposed spell has already left the hand for
    the purposes of calculating its cost under CR 601.2a,f. *)
-let characteristic_power t ~controller ~casting_from_hand (def : Dsl.Card_def.t) =
-  List.find_map def.statics ~f:(function
-    | Master_of_etherium_cda_and_lord ->
-      Some (Map.count (evaluate_battlefield t) ~f:(fun ev ->
-        Seat.equal ev.controller controller && Evaluated_characteristics.is_artifact ev))
-    | Psychosis_crawler_cda ->
-      Some (List.length (player t controller).hand - Bool.to_int casting_from_hand)
-    | _ -> None)
-;;
-
-let power_outside_battlefield t ~controller ?(casting_from_hand = false) face =
-  characteristic_power t ~controller ~casting_from_hand (lookup_def t face)
-  |> Option.value ~default:(Option.value face.power ~default:0)
-;;
-
-let outside_characteristics t obj =
+let outside_characteristics ?casting_from t (obj : Cr_object.t) =
   let ev = Cr_layers.outside_battlefield ~extra_defs:t.extra_defs obj in
-  match characteristic_power t ~controller:ev.controller ~casting_from_hand:false
-          (active_rules t ev) with
-  | None -> ev
-  | Some n ->
-    { ev with power = Some n; toughness = Some n; base_power = Some n; base_toughness = Some n }
+  let controller = ev.controller in
+  List.fold (active_rules t ev).statics ~init:ev ~f:(fun ev -> function
+    | Continuous_grant { cond; filter = Self; mods } ->
+      let ctx = filter_context t ~eval:(evaluate_battlefield t) ~controller ~source:obj in
+      let ctx =
+        Option.value_map casting_from ~default:ctx ~f:(fun from_zone ->
+          Eval_filter.when_casting ctx ~from_zone ~owner:obj.owner)
+      in
+      let value q = Eval_filter.quantity ctx ~controller q in
+      if not (static_condition ctx ~value cond)
+      then ev
+      else
+        List.fold mods ~init:ev ~f:(fun ev -> function
+          | Set_cda_pt (power, toughness) ->
+            let power = Some (value power)
+            and toughness = Some (value toughness) in
+            { ev with power; toughness; base_power = power; base_toughness = toughness }
+          | _ -> ev)
+    | _ -> ev)
+;;
+
+(* The proposed face and casting player determine characteristics for
+   cost increases, reductions and permission filters (CR 601.2). *)
+let proposed_spell t ~controller (obj : Cr_object.t) (face : Dsl.Face_def.selected) =
+  let casting_from = obj.zone in
+  let obj =
+    { obj with
+      zone = Stack
+    ; controller
+    ; control_origin = None
+    ; copy_of = Some (Printed_characteristics.of_oracle face.oracle)
+    }
+  in
+  let ev = outside_characteristics ~casting_from t obj in
+  ( obj
+  , { ev with
+      mana_cost = face.printed
+    ; mana_value = Cr_mana_cost.mana_value face.printed
+    ; colors = List.filter Card.Color.all ~f:(Cr_mana_cost.has_color face.printed)
+    } )
 ;;
 
 let characteristics t (obj : Cr_object.t) =
@@ -421,6 +380,66 @@ let has_active_static t ?controller (pred : Dsl.Static_def.t -> bool) =
     | _ -> false)
 ;;
 
+let iter_statics t ~eval ~f =
+  List.iter t.battlefield ~f:(fun id ->
+    match Map.find eval id with
+    | Some ev when not ev.Evaluated_characteristics.abilities_removed ->
+      let source = obj_exn t id in
+      let ctx = filter_context ~source t ~eval ~controller:ev.controller in
+      List.iter (active_rules t ev).statics ~f:(f ctx)
+    | _ -> ())
+;;
+
+let grant_play t ~player ~lands ~zone ~scope ~duration ~free_cast ~stack_exit =
+  if still_playing t player
+  then
+    t.play_permissions
+    <- { player; lands; zone; scope; duration; free_cast; stack_exit } :: t.play_permissions
+;;
+
+let grant_card t ~player ~lands ~zone (obj : Cr_object.t) ~duration ~free_cast ~stack_exit =
+  if Zone.equal obj.zone zone
+  then
+    grant_play
+      t
+      ~player
+      ~lands
+      ~zone
+      ~scope:(One (obj.id, obj.timestamp))
+      ~duration
+      ~free_cast
+      ~stack_exit
+;;
+
+let permission_applies t ~seat (obj : Cr_object.t) ev (grant : Play_permission.t) =
+  Seat.equal grant.player seat
+  && Zone.equal obj.zone grant.zone
+  && (grant.lands || not (Evaluated_characteristics.is_land ev))
+  && (not (Dsl.Permission_duration.equal grant.duration Starting_next_turn))
+  &&
+  match grant.scope with
+  | One (id, stamp) -> Ids.Card_instance_id.equal id obj.id && Timestamp.equal stamp obj.timestamp
+  | Matching { filter; source; affected; x; trigger_amount } ->
+    (* Quantities refer to the announcement which created the grant. The battlefield and cards in the
+       permitted zone remain live. *)
+    let ctx =
+      filter_context
+        ~source:(filter_source t source)
+        ?affected
+        ?x
+        ~trigger_amount
+        t
+        ~eval:(evaluate_battlefield t)
+        ~controller:seat
+    in
+    Eval_filter.matches ctx filter obj ev
+;;
+
+let has_play_permission t seat obj =
+  List.exists t.play_permissions ~f:(fun grant ->
+    permission_applies t ~seat obj (characteristics t obj) grant)
+;;
+
 (* ========================================================================= *)
 (* CR 614–616 Replacement Effect Collection *)
 (* ========================================================================= *)
@@ -441,7 +460,7 @@ let collect_replacement_rules t ?entrant ?(return_commander = false) () : Cr_rep
   add "Stun counter replaces untap" Stun_counter_replaces_untap;
   (* Player-level temporary protections *)
   List.iter (all_seats t) ~f:(fun s ->
-    if (player t s).teferis_protection_active
+    if (player t s).protected_until_next_turn
     then (
       add "Teferi's Protection (life can't change)" (Prevent_life_change { seat = s });
       add
@@ -452,26 +471,29 @@ let collect_replacement_rules t ?entrant ?(return_commander = false) () : Cr_rep
   (* A creature can gain this ability after it lost its printed ones.
      Its controller is read at the damage event, not at activation. *)
   Map.iteri eval ~f:(fun ~key:obj_id ~data:ev ->
-    if ev.sokratic_dialogue then
-      add "Sokratic Dialogue"
-        (Prevent_combat_damage_from_object_and_draw { obj_id; controller = ev.controller }));
+    List.iter ev.granted_abilities ~f:(function
+      | Prevent_combat_damage_and_draw label ->
+        add label (Prevent_combat_damage_from_object_and_draw { obj_id; controller = ev.controller })
+      | _ -> ()));
   (* Battlefield permanent replacement effects *)
   List.iter t.battlefield ~f:(fun id ->
     match find_obj t id, Map.find eval id with
     | Some obj, Some ev when (not obj.phased_out) && not ev.abilities_removed ->
       let def = active_rules t ev in
       List.iter def.statics ~f:(function
-        | Prevent_damage_and_donate ->
+        | Special Prevent_damage_and_donate ->
           add (ev.name ^ " (prevent damage & donate)")
             (Prevent_damage_to_object_and_donate { obj_id = id })
         | Double_own_life_gain ->
           add
             (ev.name ^ " (double life gain)")
             (Double_life_gain { seat = ev.controller })
-        | Opps_creatures_enter_tapped ->
-          add ev.name (Opponents_creatures_enter_tapped { controller = ev.controller })
-        | Opps_artifacts_creatures_enter_tapped ->
-          add ev.name (Opponents_artifacts_and_creatures_enter_tapped { controller = ev.controller })
+        | Enters_tapped filter ->
+          Option.iter entrant ~f:(fun (obj_id, incoming) ->
+            let ctx = filter_context ~source:obj t ~eval ~controller:ev.controller in
+            let entering = { (obj_exn t obj_id) with zone = Battlefield } in
+            if Eval_filter.matches ctx filter entering incoming then
+              add ev.name (Self_enters_tapped { obj_id }))
         | Skip_opp_extra_turns ->
           add
             (ev.name ^ " (skip extra turn)")
@@ -480,7 +502,7 @@ let collect_replacement_rules t ?entrant ?(return_commander = false) () : Cr_rep
           add
             (ev.name ^ " (doesn't untap)")
             (Skip_untap_step_for_object { obj_id = id })
-        | Rest_in_peace_exile_gy -> add ev.name Replace_graveyard_with_exile_all
+        | Replace_graveyard_with_exile -> add ev.name Replace_graveyard_with_exile_all
         | _ -> ())
     | _ -> ());
   (* The Great Work and Gearhulk replace only graveyard moves. *)
@@ -501,6 +523,10 @@ let collect_replacement_rules t ?entrant ?(return_commander = false) () : Cr_rep
      characteristics, the chosen face and any loss of abilities. *)
   Option.iter entrant ~f:(fun (id, ev) ->
     List.iter (active_rules t ev).statics ~f:(function
+      | Enters_tapped filter ->
+        let obj = { (obj_exn t id) with zone = Battlefield } in
+        let ctx = filter_context ~source:obj t ~eval ~controller:ev.controller in
+        if Eval_filter.matches ctx filter obj ev then add ev.name (Self_enters_tapped { obj_id = id })
       | Enters_with_counters (kind, count) ->
         add (ev.name ^ " enters with counters")
           (Self_enters_with_counters { obj_id = id; kind; count })
@@ -549,7 +575,8 @@ let opponent_land_colors t seat =
         (* Scene of the Crime's second mana ability has an explicit choice
            of creature and color. CR 106.7 ignores both tap costs. *)
         if List.exists def.activated ~f:(fun ab ->
-             Zone.equal ab.from_zone Battlefield && Dsl.Effect.equal ab.body Tap_creature_for_color)
+             Zone.equal ab.from_zone Battlefield
+             && match ab.body with Core (Add_mana { mana = Any_color; _ }) -> true | _ -> false)
         then cols := Card.Color.all @ !cols;
         List.iter def.mana_abilities ~f:(function
           | Simple_colors cs | Pain cs | Horizon cs -> cols := cs @ !cols
@@ -578,10 +605,17 @@ let opponent_land_colors t seat =
 let counter_mana_ability (def : Dsl.Card_def.t) =
   List.find_map def.activated ~f:(fun ab ->
     match ab.body, ab.cost.remove_counters, ab.timing, Dsl.Effect.target ab.body, ab.from_zone with
-    | Add_mana (symbol, amount), Some ((kind, count) as counters), Instant_speed, `No_target, Battlefield
-      when not ab.once_per_turn && not (Counter_kind.equal kind Loyalty)
-           && count > 0 && amount > 0
-           && Dsl.Activation_cost.equal ab.cost
+    | ( Core (Add_mana { mana = Fixed symbol; amount = Const amount; retention = Until_step_end })
+      , Some ((kind, count) as counters)
+      , Instant_speed
+      , `No_target
+      , Battlefield )
+      when (not ab.once_per_turn)
+           && (not (Counter_kind.equal kind Loyalty))
+           && count > 0
+           && amount > 0
+           && Dsl.Activation_cost.equal
+                ab.cost
                 { Dsl.Activation_cost.empty with remove_counters = Some counters } ->
       Some (kind, count, symbol, amount)
     | _ -> None)
@@ -605,7 +639,7 @@ let mana_source_has_lifelink t id =
 (* CR 120.3f, 614. Mana damage can cause a net gain or loss before
    costs are paid. Use the same replacements as the actual life event. *)
 let mana_damage_loss t seat id amount =
-  if (player t seat).teferis_protection_active then 0
+  if (player t seat).protected_until_next_turn then 0
   else if mana_source_has_lifelink t id then amount - adjusted_life_gain t seat amount
   else amount
 ;;
@@ -621,7 +655,7 @@ let untapped_mana_sources
   let p = player t seat in
   let has_urza =
     has_active_static t ~controller:seat (function
-      | Urza_artifacts_tap_for_blue -> true
+      | Special Urza_artifacts_tap_for_blue -> true
       | _ -> false)
   in
   let own_basic_types =
@@ -666,19 +700,13 @@ let untapped_mana_sources
                ; tap_self = true
                }
              :: !modes;
-        (* Imprisoned in the Moon grants {T}: Add {C} *)
-        if ev.extra_mana_ability_colorless
-        then
-          modes
-          := Produce_choice
-               { options = [ Colorless ]
-               ; amount = 1
-               ; life_cost = 0
-               ; self_damage = 0
-               ; sacrifice_self = false
-               ; tap_self = true
-               }
-             :: !modes);
+        List.iter ev.granted_abilities ~f:(function
+          | Tap_for_mana symbol ->
+            modes := Produce_choice
+                { options = [ symbol ]; amount = 1; life_cost = 0; self_damage = 0
+                ; sacrifice_self = false; tap_self = true }
+              :: !modes
+          | _ -> ()));
       (* Card's own mana abilities (only if abilities were NOT removed by Layer 4/6!) *)
       if not ev.abilities_removed
       then (
@@ -992,7 +1020,7 @@ let enumerate_targets_for_spec
     List.filter_map seats ~f:(fun seat ->
       let p = player t seat in
       if p.alive && (Seat.equal caster seat || not p.hexproof_this_turn)
-         && not p.teferis_protection_active && Eval_filter.player ctx relation seat
+         && not p.protected_until_next_turn && Eval_filter.player ctx relation seat
       then Some (Some (Action.Target.Player seat))
       else None)
   in

@@ -37,16 +37,31 @@ let%test_unit "CR 733.4. Repeated mana abilities with no stack still make progre
 let check_chain kind ~pass_by_index =
   let name = "Life trigger" in
   let open Cr_card_dsl.Effect in
-  let cycle = [ Lose_life 1; Gain_life 1 ] in
+  let cycle : Cr_card_dsl.Core_effect.t list =
+    [ Lose_life (Controller, Const 1); Gain_life (Controller, Const 1) ]
+  in
   let eff =
     match kind with
-    | `Capped | `Growth -> Sequence (Add_counters_self (Plus_one, 1) :: cycle)
-    | `Shrink -> Sequence (Pump_self_eot (0, -1) :: cycle)
-    | `Optional -> May (Sequence cycle)
-    | `Gain -> Gain_life 1
-    | `Static -> Sequence cycle
+    | `Capped | `Growth ->
+      Core
+        (Sequence
+           (Add_counters { target = Matching Self; kind = Plus_one; count = Const 1 } :: cycle))
+    | `Shrink ->
+      Core
+        (Sequence
+           (Apply_continuous
+              { target = Matching Self
+              ; mods = [ Modify_pt (Const 0, Const (-1)) ]
+              ; duration = Until_end_of_turn
+              }
+            :: cycle))
+    | `Optional -> Core (May (Sequence cycle))
+    | `Gain -> Core (Gain_life (Controller, Const 1))
+    | `Static -> Core (Sequence cycle)
   in
-  let def = Ability_target_test.trigger name (Cr_card_dsl.Trigger_event.Life_change (You, `Gain)) eff in
+  let def =
+    Ability_target_test.trigger name (Cr_card_dsl.Trigger_event.Life_change (You, `Gain)) eff
+  in
   let tr = List.hd_exn def.triggers in
   let def =
     if Poly.equal kind `Capped
@@ -61,10 +76,7 @@ let check_chain kind ~pass_by_index =
     I.put_on_battlefield
       t
       ~owner:Seat_0
-      (Cr_rules_test.mk_card
-         ~power:1
-         ~toughness:(if Poly.equal kind `Shrink then 55 else 1)
-         name)
+      (Cr_rules_test.mk_card ~power:1 ~toughness:(if Poly.equal kind `Shrink then 55 else 1) name)
   in
   ignore (I.put_on_battlefield t ~owner:Seat_0 (from_catalog "Soul Warden") : Cr_object.t);
   I.add_mana t Seat_0 (Color W) 1;
@@ -80,10 +92,7 @@ let check_chain kind ~pass_by_index =
        | `Gain -> assert (I.life t Seat_0 > 41)
        | _ -> failwith "False mandatory draw")
     | Needs_decision
-        { seat = Seat_0
-        ; prompt = Choose_options { options = [ "Accept"; "Decline" ]; _ }
-        ; _
-        } ->
+        { seat = Seat_0; prompt = Choose_options { options = [ "Accept"; "Decline" ]; _ }; _ } ->
       assert (Poly.equal kind `Optional);
       let accept = !accepted < 50 in
       if accept then incr accepted;
@@ -110,8 +119,7 @@ let check_chain kind ~pass_by_index =
           act t seat (Choose_legal_index { index; mana_constraint = None }))
         else pass t seat;
         run (remaining - 1))
-    | result ->
-      raise_s [%message "Unexpected decision" (result : Engine_intf.Step_result.t)]
+    | result -> raise_s [%message "Unexpected decision" (result : Engine_intf.Step_result.t)]
   in
   run 350;
   if not (Poly.equal kind `Gain) then [%test_eq: int] 41 (I.life t Seat_0)

@@ -35,15 +35,24 @@ let mk_card
 let%test_unit "Opponent damage includes planeswalkers only when requested" =
   let card = mk_card ~type_line:"Sorcery" ~is_permanent:false "Custom Volley" in
   List.iter
-    [ "deal_damage_each_opp_and_creatures", Dsl.Effect.Deal_damage_each_opp_and_creatures 1
-    ; "deal_damage_each_opp_creatures_and_planeswalkers", Deal_damage_each_opp_creatures_and_planeswalkers 1
+    [ {|{"type":"Creature"}|}, Quadrille_rules.Cr_types.Object_filter.Has_type Creature
+    ; {|{"or":[{"type":"Creature"},"planeswalker"]}|}, Or [ Has_type Creature; Planeswalker ]
     ]
-    ~f:(fun (kind, expected) ->
+    ~f:(fun (objects, predicate) ->
+      let expected =
+        Dsl.Effect.Core
+          (Deal_damage_each
+             { players = Some (Each Opponent)
+             ; objects = Some (And [ Controlled_by Opponent; predicate ])
+             ; amount = Const 1
+             })
+      in
       let json amount =
-        `Assoc
-          [ "coverage", `String "full"
-          ; "spell", `Assoc [ "kind", `String kind; "amount", `Int amount ]
-          ]
+        sprintf
+          {|{"coverage":"full","spell":{"kind":"deal_damage_each","players":{"each":"opponent"},"objects":{"and":[{"controlled_by":"opponent"},%s]},"amount":%d}}|}
+          objects
+          amount
+        |> Yojson.Safe.from_string
       in
       let lower amount = Card_compiler.lower_cr_dsl_json ~card (json amount) in
       let def, _ = lower 1 |> Result.ok_or_failwith in
@@ -119,7 +128,7 @@ let%test_unit "An invalid counterspell payment cannot become unconditional" =
   let card = mk_card ~type_line:"Instant" ~is_permanent:false "Compiled counter" in
   let lower amount =
     sprintf
-      {|{"spell":{"target":{"domain":"spell"},"kind":"counter_target_spell","unless_pay":%s}}|}
+      {|{"spell":{"target":{"domain":"spell"},"kind":"counter_spell","unless_pay":%s}}|}
       amount
     |> Yojson.Safe.from_string
     |> Card_compiler.lower_cr_dsl_json ~card
@@ -236,8 +245,13 @@ let%test_unit "Fast-path and JSON versions of Explore and Rampant Growth resolve
   let compile name oracle_text json ~abilities =
     (* Use distinct names so the engine cannot satisfy the test via built-in precedence. *)
     let card =
-      mk_card ~type_line:"Sorcery" ~mana_cost:"{1}{G}" ~cmc:2 ~is_permanent:false
-        ~oracle_text ("Compiled " ^ name)
+      mk_card
+        ~type_line:"Sorcery"
+        ~mana_cost:"{1}{G}"
+        ~cmc:2
+        ~is_permanent:false
+        ~oracle_text
+        ("Compiled " ^ name)
     in
     assert (not (Dsl.has_builtin card.name));
     let fast, fast_warnings = Card_compiler.try_fast_path_rules card |> Option.value_exn in
@@ -256,70 +270,79 @@ let%test_unit "Fast-path and JSON versions of Explore and Rampant Growth resolve
     Rules_deck.card_ref_to_enriched_oracle card, fast, lowered
   in
   let explore, fast_explore, ir_explore =
-    compile "Explore" "You may play an additional land this turn.\nDraw a card."
+    compile
+      "Explore"
+      "You may play an additional land this turn.\nDraw a card."
       ~abilities:[ Extra_land_drop 1; Card_draw 1 ]
       {|{"coverage":"full","spell":{"kind":"sequence","effects":[
-          {"kind":"additional_land_drops_this_turn","amount":1},{"kind":"draw","amount":1}]}}|}
+          {"kind":"additional_land_drops","count":1},{"kind":"draw","count":1}]}}|}
   in
   let growth, fast_growth, ir_growth =
-    compile "Rampant Growth"
-      "Search your library for a basic land card, put that card onto the battlefield \
-       tapped, then shuffle."
+    compile
+      "Rampant Growth"
+      "Search your library for a basic land card, put that card onto the battlefield tapped, \
+       then shuffle."
       ~abilities:[ Ramp { lands_fetched = 1; tapped = true; basic_only = true; to_hand = 0 } ]
-      {|{"coverage":"full","spell":{"kind":"search_library","card_types":["Land"],
-          "basic_only":true,"to_zone":"Battlefield","tapped":true,"count":1}}|}
+      {|{"coverage":"full","spell":{"kind":"search_library","filter":{"and":[{"type":"Land"},"basic"]},"reveal":true,"to_zone":"Battlefield","tapped":true,"count":1}}|}
   in
   let basic name =
     mk_card ~type_line:("Basic Land — " ^ name) ~is_land:true name
     |> Rules_deck.card_ref_to_enriched_oracle
   in
-  List.iter [ fast_explore, fast_growth; ir_explore, ir_growth ] ~f:(fun (e, g) ->
-    let extra_defs = String.Map.of_alist_exn [ explore.name, e; growth.name, g ] in
-    let t =
-      Cr_engine.create ~game_id:(Ids.Game_id.of_int 91) ~seed:42 ~enable_talk:false
-        ~decks:(List.take Sample_decks.default_pod 2) ~extra_defs ()
-      |> Result.ok_or_failwith
-    in
-    Cr_engine.set_check_invariants t true;
-    I.set_phase t ~active:Seat_0 Precombat_main;
-    I.set_hold_priority t Seat_0 true;
-    I.add_mana t Seat_0 (Color G) 4;
-    let in_hand card = I.put_in_hand t ~owner:Seat_0 card in
-    let on_top name = I.put_on_top_of_library t ~owner:Seat_0 (basic name) in
-    let first = in_hand (basic "Plains") in
-    let draw_spell = in_hand explore in
-    let search_spell = in_hand growth in
-    let island = on_top "Island" in
-    let forest = on_top "Forest" in
-    let second = on_top "Mountain" in
-    let play (obj : Cr_types.Cr_object.t) =
-      let index =
-        match Cr_engine.advance t with
-        | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
-          List.find_mapi_exn choices ~f:(fun i -> function
-            | Play_land { card_id; _ } | Cast_spell { card_id; _ } ->
-              Option.some_if (Ids.Card_instance_id.equal card_id obj.id) i
-            | Pass -> None)
-        | _ -> failwith ("Expected priority to play " ^ (Cr_types.Cr_object.physical_name obj))
+  List.iter
+    [ fast_explore, fast_growth; ir_explore, ir_growth ]
+    ~f:(fun (e, g) ->
+      let extra_defs = String.Map.of_alist_exn [ explore.name, e; growth.name, g ] in
+      let t =
+        Cr_engine.create
+          ~game_id:(Ids.Game_id.of_int 91)
+          ~seed:42
+          ~enable_talk:false
+          ~decks:(List.take Sample_decks.default_pod 2)
+          ~extra_defs
+          ()
+        |> Result.ok_or_failwith
       in
-      Cr_engine.apply_action t Seat_0 (Choose_legal_index { index; mana_constraint = None })
-      |> Result.ok_or_failwith;
-      I.resolve_all_stack t
-    in
-    play first;
-    play draw_spell;
-    assert (Cr_types.Zone.equal second.zone Hand);
-    play second;
-    assert (Cr_types.Zone.equal second.zone Battlefield);
-    play search_spell;
-    (match Cr_engine.advance t with
-     | Needs_decision { seat = Seat_0; prompt = Choose_options { options; _ }; _ } ->
-       [%test_eq: string list] (List.take options 2) [ "Forest"; "Island" ];
-       [%test_eq: string] (List.last_exn options) "Fail to find"
-     | _ -> failwith "Expected the controller to choose a basic land");
-    Cr_engine.apply_action t Seat_0 (Choose_option_indices [ 1 ]) |> Result.ok_or_failwith;
-    assert (Cr_types.Zone.equal forest.zone Library);
-    assert (Cr_types.Zone.equal island.zone Battlefield && island.tapped))
+      Cr_engine.set_check_invariants t true;
+      I.set_phase t ~active:Seat_0 Precombat_main;
+      I.set_hold_priority t Seat_0 true;
+      I.add_mana t Seat_0 (Color G) 4;
+      let in_hand card = I.put_in_hand t ~owner:Seat_0 card in
+      let on_top name = I.put_on_top_of_library t ~owner:Seat_0 (basic name) in
+      let first = in_hand (basic "Plains") in
+      let draw_spell = in_hand explore in
+      let search_spell = in_hand growth in
+      let island = on_top "Island" in
+      let forest = on_top "Forest" in
+      let second = on_top "Mountain" in
+      let play (obj : Cr_types.Cr_object.t) =
+        let index =
+          match Cr_engine.advance t with
+          | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
+            List.find_mapi_exn choices ~f:(fun i -> function
+              | Play_land { card_id; _ } | Cast_spell { card_id; _ } ->
+                Option.some_if (Ids.Card_instance_id.equal card_id obj.id) i
+              | Pass -> None)
+          | _ -> failwith ("Expected priority to play " ^ Cr_types.Cr_object.physical_name obj)
+        in
+        Cr_engine.apply_action t Seat_0 (Choose_legal_index { index; mana_constraint = None })
+        |> Result.ok_or_failwith;
+        I.resolve_all_stack t
+      in
+      play first;
+      play draw_spell;
+      assert (Cr_types.Zone.equal second.zone Hand);
+      play second;
+      assert (Cr_types.Zone.equal second.zone Battlefield);
+      play search_spell;
+      (match Cr_engine.advance t with
+       | Needs_decision { seat = Seat_0; prompt = Choose_options { options; _ }; _ } ->
+         [%test_eq: string list] (List.take options 2) [ "Forest"; "Island" ];
+         [%test_eq: string] (List.last_exn options) "Fail to find"
+       | _ -> failwith "Expected the controller to choose a basic land");
+      Cr_engine.apply_action t Seat_0 (Choose_option_indices [ 1 ]) |> Result.ok_or_failwith;
+      assert (Cr_types.Zone.equal forest.zone Library);
+      assert (Cr_types.Zone.equal island.zone Battlefield && island.tapped))
 ;;
 
 let%test_unit "Temporary land play compilation is bounded and requires complete spell text" =
@@ -329,7 +352,7 @@ let%test_unit "Temporary land play compilation is bounded and requires complete 
   let grant = "You may play an additional land this turn" in
   let card = spell grant in
   let def, _ = Card_compiler.try_fast_path_rules card |> Option.value_exn in
-  [%test_eq: Dsl.Effect.t] (Dsl.Spell.body def.spell) (Additional_land_drops_this_turn 1);
+  [%test_eq: Dsl.Effect.t] (Dsl.Spell.body def.spell) (Core (Additional_land_drops 1));
   [%test_eq: string] (Card_compiler.summarize_card_def def) "Effect: +1 land play this turn";
   List.iter
     [ grant ^ ". Discard a card."
@@ -340,7 +363,7 @@ let%test_unit "Temporary land play compilation is bounded and requires complete 
     ~f:(fun text -> assert (Option.is_none (Card_compiler.try_fast_path_rules (spell text))));
   List.iter [ -1; 21 ] ~f:(fun amount ->
     let json =
-      sprintf {|{"spell":{"kind":"additional_land_drops_this_turn","amount":%d}}|} amount
+      sprintf {|{"spell":{"kind":"additional_land_drops","count":%d}}|} amount
       |> Yojson.Safe.from_string
     in
     assert (Result.is_error (Card_compiler.lower_cr_dsl_json ~card json)))
@@ -388,8 +411,8 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
   "spell": {
     "kind": "sequence",
     "effects": [
-      {"kind": "search_library", "card_types": ["Land"], "basic_only": true, "to_zone": "Battlefield", "tapped": true, "count": 1},
-      {"kind": "search_library", "card_types": ["Land"], "basic_only": true, "to_zone": "Hand", "tapped": false, "count": 1}
+      {"kind": "search_library", "filter":{"and":[{"type":"Land"},"basic"]},"reveal":true, "to_zone": "Battlefield", "tapped": true, "count": 1},
+      {"kind": "search_library", "filter":{"and":[{"type":"Land"},"basic"]},"reveal":true, "to_zone": "Hand", "tapped": false, "count": 1}
     ]
   },
   "catalog_abilities": [
@@ -428,7 +451,7 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
   test_lowering
     ~card:aesi
     ~raw_json:
-      {|{"coverage":"full","statics":[{"kind":"additional_land_drops","amount":1}],"triggers":[{"event":{"kind":"enters_battlefield","controller":"you","filter":{"type":"Land"}},"label":"Landfall draw","effect":{"kind":"draw","amount":1}}],"catalog_abilities":[{"kind":"extra_land_drop","amount":1},{"kind":"landfall_draw","amount":1}]}|};
+      {|{"coverage":"full","statics":[{"kind":"additional_land_drops","count":1}],"triggers":[{"event":{"kind":"enters_battlefield","controller":"you","filter":{"type":"Land"}},"label":"Landfall draw","effect":{"kind":"draw","count":1}}],"catalog_abilities":[{"kind":"extra_land_drop","amount":1},{"kind":"landfall_draw","amount":1}]}|};
   (* 4. Beast Within (destroy target permanent + 3/3 Beast token, Full) *)
   let beast_within =
     mk_card
@@ -444,7 +467,7 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
   test_lowering
     ~card:beast_within
     ~raw_json:
-      {|{"coverage":"full","spell":{"target":{"domain":"permanent"},"kind":"destroy_target_and_give_token","token":{"name":"Beast","types":["Creature"],"subtypes":["Beast"],"colors":["G"],"power":3,"toughness":3,"keywords":[],"tapped":false}},"catalog_abilities":[{"kind":"interaction","interaction_kind":"removal"}]}|};
+      {|{"coverage":"full","spell":{"kind":"sequence","effects":[{"kind":"move_object","target":{"domain":"permanent"},"destination":"destroy"},{"kind":"create_token","who":"previous_controller","token":{"name":"Beast","types":["Creature"],"subtypes":["Beast"],"colors":["G"],"power":3,"toughness":3,"keywords":[],"tapped":false}}]},"catalog_abilities":[{"kind":"interaction","interaction_kind":"removal"}]}|};
   (* 5. Reanimate (GY reanimate -> Honesty Rule downgrades Full -> Partial) *)
   let reanimate =
     mk_card
@@ -460,7 +483,7 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
   test_lowering
     ~card:reanimate
     ~raw_json:
-      {|{"coverage":"full","spell":{"kind":"reanimate_gy_card","target":{"domain":"gy_permanent","filter":{"type":"Creature"}},"tapped":false,"lose_mv_life":true},"catalog_abilities":[]}|};
+      {|{"coverage":"full","spell":{"kind":"sequence","effects":[{"kind":"move_object","destination":"reanimate","target":{"domain":"gy_permanent","filter":{"type":"Creature"}},"tapped":false},{"kind":"lose_life","amount":"previous_mana_value"}]},"catalog_abilities":[]}|};
   (* 6. Viscera Seer (sac creature -> Scry 1 -> Honesty Rule downgrades Full -> Partial) *)
   let viscera =
     mk_card
@@ -475,7 +498,7 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
   test_lowering
     ~card:viscera
     ~raw_json:
-      {|{"coverage":"full","activated":[{"label":"Sacrifice a creature: Scry 1","cost":{"mana":"{0}","sacrifice_creatures":1},"timing":"instant_speed","effect":{"kind":"scry","amount":1}}],"catalog_abilities":[]}|};
+      {|{"coverage":"full","activated":[{"label":"Sacrifice a creature: Scry 1","cost":{"mana":"{0}","sacrifice_creatures":1},"timing":"instant_speed","effect":{"kind":"look_at","action":"scry","count":1}}],"catalog_abilities":[]}|};
   (* 7. MDFC back face land populated deterministically *)
   let mdfc_card : Card_ref.t =
     let front : Card_face.t =
@@ -526,7 +549,7 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
     Card_compiler.lower_cr_dsl_json
       ~card:mdfc_card
       (Yojson.Safe.from_string
-         {|{"coverage":"full","spell":{"kind":"draw","amount":1}}|})
+         {|{"coverage":"full","spell":{"kind":"draw","count":1}}|})
     |> Result.ok_or_failwith
   in
   printf
@@ -548,7 +571,7 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
       Card_compiler.lower_cr_dsl_json ~card (Yojson.Safe.from_string json)
       |> Result.ok_or_failwith
     in
-    let full = {|{"coverage":"full","spell":{"kind":"draw","amount":1}}|} in
+    let full = {|{"coverage":"full","spell":{"kind":"draw","count":1}}|} in
     let def, warnings = lower full in
     assert (Dsl.Coverage_tier.is_full def.coverage && List.is_empty warnings);
     let expected = if cost = 2 then Dsl.Land_etb_condition.Shock_pay_2_life else Bolt_pay_3_life in
@@ -569,11 +592,11 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
   test_lowering
     ~card:beast_within
     ~raw_json:
-      {|{"coverage":"full","spell":{"target":{"domain":"damageable"},"kind":"deal_damage_to_target","amount":999}}|};
+      {|{"coverage":"full","spell":{"target":{"domain":"damageable"},"kind":"deal_damage","amount":999}}|};
   test_lowering
     ~card:viscera
     ~raw_json:
-      {|{"coverage":"full","activated":[{"label":"Infinite draw","cost":{"mana":"{0}"},"timing":"instant_speed","once_per_turn":false,"effect":{"kind":"draw","amount":1}}]}|};
+      {|{"coverage":"full","activated":[{"label":"Infinite draw","cost":{"mana":"{0}"},"timing":"instant_speed","once_per_turn":false,"effect":{"kind":"draw","count":1}}]}|};
   test_lowering
     ~card:cultivate
     ~raw_json:{|{"coverage":"full","spell":{"kind":"destroy_the_universe"}}|};
@@ -583,10 +606,10 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
     Llanowar Elves: OK coverage=Full cat_abilities=1 warnings=0 summary=Mana: {G}
     Aesi, Tyrant of Gyre Strait: OK coverage=Full cat_abilities=2 warnings=0 summary=Static: +1 land drop · Trigger: Landfall -> Draw 1
     Beast Within: OK coverage=Full cat_abilities=1 warnings=0 summary=Effect: Destroy target (+Beast token)
-    Reanimate: OK coverage=Partial (auto-picked choice(s): Reanimate_gy_card) cat_abilities=0 warnings=1 summary=Effect: Reanimate (lose MV life)
+    Reanimate: OK coverage=Partial (auto-picked choice(s): graveyard card) cat_abilities=0 warnings=1 summary=Effect: Reanimate (lose MV life)
     Viscera Seer: OK coverage=Partial (auto-picked choice(s): Scry, activated.cost.sacrifice_creatures) cat_abilities=0 warnings=1 summary=Activated: Scry 1
     MDFC land side: Custom Sanctuary (etb=Always_tapped)
-    Beast Within: REJECTED (spell.Deal_damage_to_target out of bounds (999; expected 0..20))
+    Beast Within: REJECTED (spell out of bounds (999; expected 0..20))
     Viscera Seer: REJECTED (activated[0] is a repeatable zero-cost activated ability (infinite loop risk))
     Cultivate: REJECTED (Unknown effect kind "destroy_the_universe")
     |}]
@@ -707,7 +730,7 @@ let offline_homebrew_compiler ?gate () : Card_compiler.custom_compiler =
           "spell": {
             "kind": "sequence",
             "effects": [
-              {"kind": "draw", "amount": 2},
+              {"kind": "draw", "count": 2},
               {"kind": "gain_life", "amount": 3}
             ]
           },
@@ -1236,8 +1259,11 @@ let mdfc_compiler () : Card_compiler.custom_compiler =
           "coverage": "full",
           "spell": {"kind":"permanent_aura","enchant":{"domain":"creature"}},
           "statics": [
-            {"kind": "attached_modify_pt", "power": 2, "toughness": 2},
-            {"kind": "equipment_grant_keywords", "keywords": ["flying", "lifelink"]}
+            {"kind":"continuous_grant","filter":"attached_to_source","mods":[
+              {"kind":"modify_pt","power":2,"toughness":2},
+              {"kind":"add_keyword","keyword":"flying"},
+              {"kind":"add_keyword","keyword":"lifelink"}
+            ]}
           ],
           "catalog_abilities": []
         }|}
@@ -2045,7 +2071,7 @@ let%test_unit "Outer duplicate keys cannot hide supplied costs or optional payme
       , {|{"mana_abilities":[{"kind":"colored_amount","colors":["U"],"life_cost":0,"life_cost":2}]}|}
       )
     ; ( instant
-      , {|{"spell":{"target":{"domain":"spell"},"kind":"counter_target_spell","unless_pay":null,"unless_pay":"{U}"}}|}
+      , {|{"spell":{"target":{"domain":"spell"},"kind":"counter_spell","unless_pay":null,"unless_pay":"{U}"}}|}
       )
     ; instant, {|{"spell":{"kind":"draw"},"cycling":"{0}","cycling":"{G}"}|}
     ; ( instant
@@ -2067,30 +2093,27 @@ let%test_unit "Reject lost mana source costs and fractional or colored generic m
     ; {|{"mana_abilities":[{"kind":"simple_colors","colors":["U"],"sacrifice_self":true}]}|}
     ; {|{"mana_abilities":[{"kind":"colorless","self_damage":"{U}"}]}|}
     ; {|{"mana_abilities":[{"kind":"colored_amount","colors":["U"],"life_cost":0.5}]}|}
-    ; {|{"statics":[{"kind":"attack_tax_fixed","amount":"{U}"}]}|}
-    ; {|{"statics":[{"kind":"attack_tax_fixed","amount":0.5}]}|}
-    ; {|{"statics":[{"kind":"cost_reduction","card_types":["Instant"],"amount":"{U}"}]}|}
-    ; {|{"statics":[{"kind":"cost_reduction_white","amount":1.5}]}|}
-    ; {|{"statics":[{"kind":"cost_reduction_instants_sorceries","amount":false}]}|}
+    ; {|{"statics":[{"kind":"attack_tax","amount":"{U}"}]}|}
+    ; {|{"statics":[{"kind":"attack_tax","amount":0.5}]}|}
+    ; {|{"statics":[{"kind":"cost_modifier","filter":{"type":"Instant"},"delta":"{U}"}]}|}
+    ; {|{"statics":[{"kind":"cost_modifier","filter":{"color":"W"},"delta":1.5}]}|}
+    ; {|{"statics":[{"kind":"cost_modifier","filter":{"or":[{"type":"Instant"},{"type":"Sorcery"}]},"delta":false}]}|}
     ]
     ~f:(fun raw -> if Result.is_ok (lower raw) then failwith raw);
   let def, _ =
     lower
-      {|{"mana_abilities":[{"kind":"colored_amount","colors":["U"],"life_cost":2,"sacrifice_self":true}],"statics":[{"kind":"attack_tax_fixed","amount":1e0},{"kind":"cost_reduction_white","amount":1.0}]}|}
+      {|{"mana_abilities":[{"kind":"colored_amount","colors":["U"],"life_cost":2,"sacrifice_self":true}],"statics":[{"kind":"attack_tax","amount":1e0},{"kind":"cost_modifier","filter":{"color":"W"},"delta":-1.0}]}|}
     |> Result.ok_or_failwith
   in
   [%test_eq: Dsl.Mana_ability_spec.t list]
     [ Colored_amount
-        { colors = [ U ]
-        ; amount = 1
-        ; any_color = false
-        ; life_cost = 2
-        ; sacrifice_self = true
-        }
+        { colors = [ U ]; amount = 1; any_color = false; life_cost = 2; sacrifice_self = true }
     ]
     def.mana_abilities;
   [%test_eq: Dsl.Static_def.t list]
-    [ Attack_tax_fixed 1; Cost_reduction_white 1 ]
+    [ Attack_tax { amount = Const 1; planeswalkers = false }
+    ; Cost_modifier { filter = Has_color W; delta = Const (-1); applies_to = You }
+    ]
     def.statics
 ;;
 
@@ -2124,14 +2147,13 @@ let%test_unit "Generic mana overflow is rejected across explicit cost routes" =
   check (sprintf "{%d}{%d}{2}" Int.max_value Int.max_value) ~accepted:false
 ;;
 
-let%test_unit "Compiled overlays require schema 4 on disk and in session JSON" =
+let%test_unit "Compiled overlays require schema 5 on disk and in session JSON" =
   let module Def = Dsl.Card_def in
   let def = Def.default ~name:"Test overlay" ~coverage:Full in
   let body =
     match Def.sexp_of_t def with
-    | List [ List [ Atom "schema_version"; Atom "4" ]; List [ Atom "definition"; body ] ] ->
-      body
-    | _ -> failwith "Expected a v4 envelope"
+    | List [ List [ Atom "schema_version"; Atom "5" ]; List [ Atom "definition"; body ] ] -> body
+    | _ -> failwith "Expected a v5 envelope"
   in
   let rejects f =
     match Result.try_with f with
@@ -2146,17 +2168,24 @@ let%test_unit "Compiled overlays require schema 4 on disk and in session JSON" =
   let card = mk_card ~type_line:"Artifact" def.name in
   assert (Result.is_error (Card_compiler.lower_cr_dsl_json ~card (Def.yojson_of_t def)));
   rejects (fun () -> Def.t_of_yojson encoded);
-  List.iter [ 2; 3; 5 ] ~f:(fun version ->
+  List.iter [ 2; 3; 4; 6 ] ~f:(fun version ->
     rejects (fun () ->
       Def.t_of_yojson (`Assoc [ "schema_version", `Int version; "definition", encoded ])));
   rejects (fun () ->
     Def.t_of_yojson (`Assoc [ "schema_version", `Int 2; "definition", `String "invalid" ]));
   let data_dir = make_temp_dir "quadrille_overlay_version" in
-  let scryfall = Scryfall.create ~cache_dir:data_dir ~custom_resolver:(homebrew_deck_resolver ()) () in
+  let scryfall =
+    Scryfall.create ~cache_dir:data_dir ~custom_resolver:(homebrew_deck_resolver ()) ()
+  in
   let path = Filename.concat data_dir "cr_dsl_overlay.sexp" in
-  List.iter [ body; Sexp.of_string "((schema_version 1)(definition invalid))"
-            ; Sexp.List [ List [ Atom "schema_version"; Atom "2" ]; List [ Atom "definition"; body ] ]
-            ; Sexp.List [ List [ Atom "schema_version"; Atom "3" ]; List [ Atom "definition"; body ] ] ] ~f:(fun sexp ->
-    Out_channel.write_all path ~data:(Sexp.to_string_mach sexp);
-    rejects (fun () -> Room.Manager.create ~data_dir ~scryfall ~presets:[] ()))
+  List.iter
+    [ body
+    ; Sexp.of_string "((schema_version 1)(definition invalid))"
+    ; Sexp.List [ List [ Atom "schema_version"; Atom "2" ]; List [ Atom "definition"; body ] ]
+    ; Sexp.List [ List [ Atom "schema_version"; Atom "3" ]; List [ Atom "definition"; body ] ]
+    ; Sexp.List [ List [ Atom "schema_version"; Atom "4" ]; List [ Atom "definition"; body ] ]
+    ]
+    ~f:(fun sexp ->
+      Out_channel.write_all path ~data:(Sexp.to_string_mach sexp);
+      rejects (fun () -> Room.Manager.create ~data_dir ~scryfall ~presets:[] ()))
 ;;

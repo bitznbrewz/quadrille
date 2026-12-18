@@ -59,7 +59,7 @@ module Side_effect = struct
   type t =
     | Remove_stun_counter of Ids.Card_instance_id.t
     | Transfer_control_to_opponent of Ids.Card_instance_id.t
-    | Sokrates_draw of
+    | Draw_for_prevented_damage of
         { attacker_controller : Seat.t
         ; defender : Seat.t
         ; amount : int
@@ -158,7 +158,7 @@ let try_apply_rule (rule : Rule.t) (ev : Event_kind.t) : step_outcome option =
     when Ids.Card_instance_id.equal obj_id sid && amount > 0 ->
     Some
       (Halted
-         [ Sokrates_draw
+         [ Draw_for_prevented_damage
              { attacker_controller = controller; defender; amount = amount / 2 }
          ])
   | ( Opponents_creatures_enter_tapped { controller = aura_ctrl }

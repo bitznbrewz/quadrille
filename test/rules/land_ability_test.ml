@@ -128,8 +128,8 @@ let%test_unit "CR 613.7: only a later grant of a colorless tap ability survives 
   let t = engine () in
   let creature = I.put_on_battlefield t ~owner:Seat_0 (card "Soul Warden") in
   let dress = I.put_on_battlefield t ~owner:Seat_1 (from_catalog "Dress Down") in
-  apply t creature ~timestamp:creature.timestamp 80003 Grant_tap_colorless;
+  apply t creature ~timestamp:creature.timestamp 80003 (Grant_ability (Tap_for_mana Colorless));
   [%test_eq: int] 0 (I.open_mana_sources t Seat_0);
-  apply t creature ~timestamp:(dress.timestamp + 1) 80004 Grant_tap_colorless;
+  apply t creature ~timestamp:(dress.timestamp + 1) 80004 (Grant_ability (Tap_for_mana Colorless));
   [%test_eq: int] 1 (I.open_mana_sources t Seat_0)
 ;;

@@ -95,10 +95,9 @@ let%test_unit "CR 700.1. Separate damage instructions do not merge during resolu
     { (Cr_card_dsl.Card_def.default ~name ~coverage:Full) with
       spell =
         Resolve
-          (Sequence
-             [ Deal_damage_to_target (`Creature Object_filter.Any, 1)
-             ; Deal_damage_to_target (`Creature Object_filter.Any, 2)
-             ])
+          (Core (Sequence [ Deal_damage (Target (`Creature Object_filter.Any), Const 1)
+             ; Deal_damage (Target (`Creature Object_filter.Any), Const 2)
+             ]))
     }
   in
   let t = engine ~extra_defs:(String.Map.singleton name def) () in
@@ -127,7 +126,7 @@ let redirect_after_donation exit =
   let name = "Blink" in
   let def =
     { (Cr_card_dsl.Card_def.default ~name ~coverage:Full) with
-      spell = Resolve (Flicker_target (`Permanent Object_filter.Any))
+      spell = Resolve (Core (Move_object (Flicker (`Permanent Object_filter.Any))))
     }
   in
   let t = engine ~extra_defs:(String.Map.singleton name def) () in
@@ -209,15 +208,15 @@ let%test_unit "CR 615.6. Prevented combat damage causes no redirect" =
 
 let%test_unit "An unrelated creature-damage trigger cannot acquire an unannounced target" =
   let name = "Untargeted trigger" in
-  let original =
-    List.hd_exn (Cr_card_dsl.lookup (from_catalog "Repercussion")).triggers
-  in
+  let original = List.hd_exn (Cr_card_dsl.lookup (from_catalog "Repercussion")).triggers in
   let tr =
-    { original with label = name; body = Deal_damage_to_affected_player 1; once_per_turn = true }
+    { original with
+      label = name
+    ; body = Core (Deal_damage (Affected_player, Const 1))
+    ; once_per_turn = true
+    }
   in
-  let def =
-    { (Cr_card_dsl.Card_def.default ~name ~coverage:Full) with triggers = [ tr ] }
-  in
+  let def = { (Cr_card_dsl.Card_def.default ~name ~coverage:Full) with triggers = [ tr ] } in
   let t = engine ~extra_defs:(String.Map.singleton name def) () in
   ignore (A.put t (Cr_rules_test.mk_card ~types:[ Enchantment ] name) : Cr_object.t);
   let z = put t Seat_0 "Zedruu the Greathearted" in

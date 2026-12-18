@@ -21,7 +21,8 @@ val queue_trigger
   -> ?optional_payment:Cr_card_dsl.Trigger_payment.t option
   -> ?is_chapter:bool
   -> ?triggered_by_trigger:bool
-  -> ?at_next_end_step:bool
+  -> ?delay:(Dsl.Trigger_event.step * Player_rel.t * Zone.t option)
+  -> ?source_visit:ability_source
   -> Cr_card_dsl.Effect.t
   -> unit
 

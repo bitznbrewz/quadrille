@@ -52,7 +52,7 @@ module Side_effect : sig
   type t =
     | Remove_stun_counter of Ids.Card_instance_id.t
     | Transfer_control_to_opponent of Ids.Card_instance_id.t
-    | Sokrates_draw of
+    | Draw_for_prevented_damage of
         { attacker_controller : Seat.t
         ; defender : Seat.t
         ; amount : int

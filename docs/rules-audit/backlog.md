@@ -20,21 +20,21 @@ Start with the [two failing tests](counterexamples.md) reproduced on `e9cca04`. 
 
 ## Use the types to choose a batch
 
-The [registry report](../../test/rules/audit/registered_families.ml) reads `Cr_card_dsl.registered_card_names ()` and `lookup_by_name` in stable order. It visits typed definitions directly, follows `May`, `Sequence` and `Modal`, uses the target on each mode, and records the path to each occurrence. Constructor names come from the derived S-expression at a known variant boundary. The report does no Oracle text inference.
+The [registry report](../../test/rules/audit/registered_families.ml) visits typed definitions in name order, including alternate faces, modes, conditional branches, Saga chapters and delayed triggers. Standard output is a TSV with a path to each occurrence. Standard error summarizes how many constructors and cards occur in each family. The report reads the registry directly. It does no Oracle text inference.
 
 ```sh
 audit_dir="$(mktemp -d)"
 opam exec --switch=oxcaml -- dune exec test/rules/audit/registered_families.exe > "$audit_dir/families.tsv"
-awk -F '\t' '$1 == "effect" && $2 ~ /^Each_(opp|player)_sacrifices_creature$/ {print $3, $4}' "$audit_dir/families.tsv"
+awk -F '\t' '$1 == "Core_effect" && $2 == "Sacrifice_choice" {print $3, $4}' "$audit_dir/families.tsv"
 awk -F '\t' '$1 == "coverage" {print $3}' "$audit_dir/families.tsv" > "$audit_dir/registered.txt"
 cut -d '|' -f 1 test/rules/oracle_costs.txt | cmp - "$audit_dir/registered.txt"
 ```
 
-Two runs were byte-identical. The report contained 506 registered names, 573 effect occurrences of 192 kinds, 210 triggers of 72 event kinds and 124 mana abilities of 17 kinds. It records DSL cost components and overrides. Ordinary printed costs live in the [cost fixture](../../test/rules/oracle_costs.txt). The default spell `Nop`, default untapped entry and runtime grants are outside the index. `-` means no target field at that site. The `overload` storage slot also encodes alternate faces, offspring and other variants. Check [spell_form](../../lib/rules_engine/cr_engine_targeting.ml) before assigning their actual casting rules.
+The schema 5 registry contains 506 names. Two runs produced identical TSV output. The audit found 715 `Core_effect` occurrences and 21 `Special_effect` occurrences. It indexes all 107 static abilities under `Static_def` and also breaks out the seven `Special_static` payloads. The [parser boundary](../../test/rules/boundaries/engine_boundaries.ml) counts declared constructors, including unused ones. The [cost fixture](../../test/rules/oracle_costs.txt) supplies ordinary printed costs.
 
-**Example.** The command returns seven occurrences on six names. Butcher of Malakir, Dictate of Erebos and Grave Pact use an opponent trigger. Fleshbag Marauder and Merciless Executioner include the controller. Two modes of Sheoldred's Edict select different classes of creature. The [effect handler](../../lib/rules_engine/cr_engine_effects.ml) also calls the same operation from Witch of the Moors. Search the handler and its callers for indirect paths. Include `Sacrifice_planeswalker` as a neighboring case.
+The sacrifice query returns ten occurrences on seven cards. Butcher of Malakir, Dictate of Erebos and Grave Pact affect opponents. Fleshbag Marauder and Merciless Executioner include the controller. Sheoldred's Edict has three modes with distinct filters. Witch of the Moors includes the sacrifice in both branches of an optional graveyard target. Follow the paths to identify which branches can run together.
 
-For a durable check, make the validator's match on `Effect.t` exhaustive and give each consuming operation an explicit target requirement. Keep the source of the recipient separate from the target kind. A new constructor can then cause a compiler warning until it is classified. The report prints new leaf tags automatically. A new recursive wrapper needs an explicit descent. The present record still permits a well-typed pair like `No_target` with targeted damage. Types also cannot detect an omitted Oracle clause. Compare the printed face independently, change one fact at a time, then assert the actual prompt, zones, spending, events and views.
+When adding an instruction, update the validator, compiler and registry traversal. The [typing probes](../../test/rules/boundaries/check_types.py) reject incompatible target domains. Compare each printed face independently to catch missing clauses. Exercise the actual prompts, zones, costs, events and player views.
 
 ## Next repairs after P0
 

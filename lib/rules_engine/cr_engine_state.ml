@@ -6,7 +6,7 @@ module Dsl = Cr_card_dsl
 let split_n xs n = List.take xs n, List.drop xs n
 
 (* Once-per-turn restrictions belong to an ability, independent of its label. *)
-type activation_kind = Printed of int | Granted | Cycling | Channel
+type activation_kind = Printed of int | Granted | Cycling | Channel | Turn_face_up
 
 type activation_plan =
   { obj_id : Ids.Card_instance_id.t
@@ -40,6 +40,7 @@ type source_snapshot =
   ; was_attached_to : (Ids.Card_instance_id.t * Timestamp.t) option
   ; was_paired_with : (Ids.Card_instance_id.t * Timestamp.t) option
   ; dealt_damage_this_turn : bool
+  ; chosen_mode : int option
   ; became : Timestamp.t
   }
 
@@ -86,6 +87,7 @@ type stack_kind =
   | Activated of
       { source : ability_source
       ; label : string
+      ; resolution_text : string option
       ; eff : Dsl.Effect.t
       ; chosen_x : int option
       }
@@ -115,6 +117,41 @@ and trigger_subject =
 
 type pending_trigger = trigger_subject trigger
 
+(* CR 603.7. One occurrence, with its own controller and source visit.
+   The optional zone guard is checked at the event, before announcement. *)
+module Delayed_trigger = struct
+  type t =
+    { step : Dsl.Trigger_event.step
+    ; whose : Player_rel.t
+    ; source_zone : Zone.t option
+    ; trigger : pending_trigger
+    }
+end
+
+(* A grant to one object is tied to its visit to the zone (CR 400.7).
+   A filter grant can cover cards arriving after the grant resolved. *)
+module Play_permission = struct
+  type scope =
+    | One of Ids.Card_instance_id.t * Timestamp.t
+    | Matching of
+        { filter : Object_filter.t
+        ; source : ability_source
+        ; affected : Seat.t option
+        ; x : int option
+        ; trigger_amount : int
+        }
+
+  type t =
+    { player : Seat.t
+    ; lands : bool
+    ; zone : Zone.t
+    ; scope : scope
+    ; duration : Dsl.Permission_duration.t
+    ; free_cast : bool
+    ; stack_exit : Cr_object.stack_exit
+    }
+end
+
 (* Keep unplaced triggers separate from triggers created by announcing
    targets. The latter wait for the next CR 603.3b round. *)
 type trigger_batch =
@@ -125,11 +162,6 @@ type payment_option =
   | Choose_recipient of Seat.t
   | Pay_card of Ids.Card_instance_id.t
   | Pay_mana_mode of Ids.Card_instance_id.t option * Seat.t * Mana_symbol.t
-
-type equipment_choice =
-  | Draw_optional
-  | Attach_to_soldier of Ids.Card_instance_id.t
-  | Put_equipment
 
 type resolution_context =
   { resolving : stack_item
@@ -161,16 +193,13 @@ type choice_continuation =
       { item : stack_item
       ; payer : Seat.t
       ; event_subject : Action.Target.t option
-      ; payment : Dsl.Trigger_payment.t
+      ; mana : Cr_mana_cost.t
+      ; if_paid : [ `Prevent | `Resolve ]
       }
   | Choose_x of { action : x_action; x_options : int list }
   | Choose_trigger_target of
       { stack_id : Ids.Stack_item_id.t
       ; candidates : Action.Target.t list
-      }
-  | Choose_vivi_mana of
-      { obj_id : Ids.Card_instance_id.t
-      ; splits : (int * int) list
       }
 
 module Opening = struct
@@ -225,19 +254,14 @@ type player_state =
   ; mutable extra_land_drops_this_turn : int
   ; mutable spells_cast_this_turn : int
   ; mutable instants_sorceries_cast : int
-  ; mutable great_work_access : bool
-  ; mutable bauble_draws : Ids.Card_instance_id.t list
   ; mutable life_gained_this_turn : int
   ; mutable cant_gain_life_this_turn : bool
   ; mutable life_lost_this_turn : int
   ; mutable dealt_damage_this_turn : bool
   ; mutable noncombat_damage_dealt_to_opps_this_turn : int
-  ; mutable approaches_cast_this_game : int
-  ; mutable teferis_protection_active : bool
-  ; mutable no_max_hand_size_since : int option
-  ; mutable emry_castable_artifacts : Ids.Card_instance_id.Set.t
-  ; mutable denial_draws : (Ids.Card_instance_id.t * bool) list
-  ; mutable locust_returns : (Ids.Card_instance_id.t * int) list
+  ; mutable spells_cast_by_name : int String.Map.t
+  ; mutable protected_until_next_turn : bool
+  ; mutable hand_size_rule : (Timestamp.t * int option) option
   ; mutable hexproof_this_turn : bool
   ; mutable rad_counters : int
   ; mutable experience_counters : int
@@ -277,8 +301,6 @@ type eval_obj_key =
   ; tapped : bool
   ; phased_out : bool
   ; suspected : bool
-  ; cant_be_blocked : bool
-  ; cant_block : bool
   ; attached_to : Ids.Card_instance_id.t option
   ; copy_of : Printed_characteristics.t option
   ; paired_with : Ids.Card_instance_id.t option
@@ -288,11 +310,26 @@ type eval_obj_key =
   }
 [@@deriving equal]
 
+type eval_player_key =
+  { alive : bool
+  ; life : int
+  ; hand_size : int
+  ; graveyard_size : int
+  ; dealt_damage : bool
+  ; noncombat_damage : int
+  ; lost : int
+  ; gained : int
+  ; draws : int
+  ; casts : int
+  ; instants : int
+  ; experience : int
+  ; rad : int
+  }
+[@@deriving equal]
+
 type eval_cache_key =
   { active_seat : Seat.t
-  ; player_lives : int * int * int * int
-  ; player_hands : int * int * int * int
-  ; player_filter_state : (int * bool * int) list
+  ; player_filter_state : eval_player_key list
   ; effect_states : (int * int * bool) list
   ; objects : eval_obj_key list
   }
@@ -310,7 +347,8 @@ type t =
   ; mutable battlefield : Ids.Card_instance_id.t list
   ; mutable stack : stack_item list
   ; mutable pending_triggers : pending_trigger list
-  ; mutable next_end_step_triggers : pending_trigger list
+  ; mutable delayed_triggers : Delayed_trigger.t list
+  ; mutable play_permissions : Play_permission.t list
   ; mutable trigger_batches : trigger_batch list
   ; mutable active_effects : Cr_layers.Continuous_effect.t list
   ; mutable phased_static_grants : Int.Set.t Ids.Card_instance_id.Map.t

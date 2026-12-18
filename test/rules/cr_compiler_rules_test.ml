@@ -380,8 +380,7 @@ let%expect_test "CR 302.6 mana dork summoning sickness + Haste dork + MDFC back-
     |}]
 ;;
 
-let%expect_test "New primitives: Landfall + Additional_land_drops + \
-                 Lord_buff + Attached_modify_pt + Cost_reduction"
+let%expect_test "Landfall, additional land plays, continuous grants and cost reduction"
   =
   let exploration_def =
     { (Dsl.Card_def.default ~name:"Extra Lands Aura" ~coverage:Full) with
@@ -393,7 +392,7 @@ let%expect_test "New primitives: Landfall + Additional_land_drops + \
       triggers =
         [ { event = Dsl.Trigger_event.enters ~controller:You (Has_type Land)
           ; label = "Landfall gain 2 life"
-          ; body = Gain_life 2
+          ; body = Core (Gain_life (Controller, Const 2))
           ; once_per_turn = false
           ; requires_untapped = false
           ; condition = Always
@@ -406,13 +405,16 @@ let%expect_test "New primitives: Landfall + Additional_land_drops + \
     { (Dsl.Card_def.default ~name:"Elf Archdruid Test" ~coverage:Full) with
       subtypes = [ Creature_type "Elf" ]
     ; statics =
-        [ Lord_buff
-            { power = 1
-            ; toughness = 1
-            ; keywords = [ Trample ]
-            ; other_only = true
-            ; subtype = Some (Creature_type "Elf")
-            ; opp_only = false
+        [ Continuous_grant
+            { cond = Always
+            ; filter =
+                And
+                  [ Has_type Creature
+                  ; Controlled_by You
+                  ; Not Self
+                  ; Has_subtype (Creature_type "Elf")
+                  ]
+            ; mods = Modify_pt (Const 1, Const 1) :: [ Add_keyword Trample ]
             }
         ]
     }
@@ -425,13 +427,23 @@ let%expect_test "New primitives: Landfall + Additional_land_drops + \
   let sword_def =
     { (Dsl.Card_def.default ~name:"Test Sword" ~coverage:Full) with
       subtypes = [ Equipment ]
-    ; statics = [ Attached_modify_pt (2, 3) ]
+    ; statics =
+        [ Continuous_grant
+            { cond = Always
+            ; filter = Attached_to_source
+            ; mods = [ Modify_pt (Const 2, Const 3) ]
+            }
+        ]
     }
   in
   let medallion_def =
     { (Dsl.Card_def.default ~name:"Blue Medallion Test" ~coverage:Full) with
       statics =
-        [ Cost_reduction { card_types = [ Instant; Sorcery ]; colors = [ U ]; amount = 2 }
+        [ Cost_modifier
+            { filter = And [ Or [ Has_type Instant; Has_type Sorcery ]; Has_color U ]
+            ; delta = Const (-2)
+            ; applies_to = You
+            }
         ]
     }
   in
@@ -468,7 +480,7 @@ let%expect_test "New primitives: Landfall + Additional_land_drops + \
     | Play_land { card_id; _ } -> Ids.Card_instance_id.equal card_id l2.id
     | _ -> false);
   let life_after_2_lands = Cr_engine.Inspect.life eng Seat_0 in
-  (* Lord_buff + Attached_modify_pt *)
+  (* The lord's grant and the attached equipment's grant stack. *)
   let lord =
     Cr_engine.Inspect.put_on_battlefield
       eng
@@ -490,7 +502,7 @@ let%expect_test "New primitives: Landfall + Additional_land_drops + \
   Cr_engine.Inspect.attach_to eng ~attachment_id:sword.id ~target_id:elf.id;
   let lord_ev = Cr_engine.Inspect.evaluated_object eng lord.id |> Option.value_exn in
   let elf_ev = Cr_engine.Inspect.evaluated_object eng elf.id |> Option.value_exn in
-  (* Cost_reduction: {2}{U} spell becomes {U} with Blue Medallion Test *)
+  (* Blue Medallion Test reduces {2}{U} to {U}. *)
   ignore
     (Cr_engine.Inspect.put_on_battlefield
        eng
@@ -529,60 +541,70 @@ let%expect_test "New primitives: Landfall + Additional_land_drops + \
     (Evaluated_characteristics.effective_toughness elf_ev)
     (Evaluated_characteristics.has_keyword elf_ev Trample)
     reduced_cast_ok;
-  [%expect
-    {|
+  [%expect {|
     life=44 lord_pt=2/2 elf_pt=4/5 elf_trample=true reduced_cast_ok=true
     |}]
 ;;
 
-let%expect_test "New primitives: Search_library, Reanimate_gy_card, Board_wipe_by_types, \
-                 Each_opp_discards, Flicker_target, opponent casts, \
-                 own creature deaths, sacrifice_creatures"
+let%expect_test "Search, reanimation, filtered destruction, discard, flicker, opponent \
+                 casts, own creature deaths and sacrifice"
   =
   let ramp_def =
     { (Dsl.Card_def.default ~name:"Custom Ramp" ~coverage:Full) with
       spell =
-        Resolve (Search_library
-          { card_types = [ Land ]
-          ; basic_only = true
-          ; land_subtypes = None
-          ; to_zone = Battlefield
-          ; to_top = false
-          ; tapped = true
-          ; count = 1
-          })
+        Resolve
+          (Core
+             (Search_library
+                { who = Controller
+                ; filter = And [ Has_type Land; Basic ]
+                ; to_zone = Battlefield
+                ; to_top = false
+                ; tapped = true
+                ; count = 1
+                ; reveal = true
+                ; optional = false
+                }))
     }
   in
   let reanimate_def =
     { (Dsl.Card_def.default ~name:"Custom Reanimate" ~coverage:(Partial "auto-picks gy")) with
       spell =
-        Resolve (Reanimate_gy_card
-          { target = `Gy_permanent (Object_filter.Has_type Creature); tapped = true; lose_mv_life = true })
+        Resolve
+          (Core
+             (Sequence
+                [ Move_object
+                    (Reanimate
+                       { target = `Gy_permanent (Object_filter.Has_type Creature); tapped = true })
+                ; Lose_life (Controller, Previous_mana_value)
+                ]))
     }
   in
   let wipe_def =
     { (Dsl.Card_def.default ~name:"Custom Wipe" ~coverage:Full) with
       spell =
-        Resolve (Board_wipe_by_types
-          { types = [ Artifact; Enchantment ]
-          ; exile = false
-          ; opp_only = true
-          ; exclude_self = true
-          ; max_mv = Some 3
-          })
+        Resolve
+          (Core
+             (Move_matching
+                { from_zone = `Battlefield
+                ; filter =
+                    And
+                      [ Or [ Has_type Artifact; Has_type Enchantment ]
+                      ; Controlled_by Opponent
+                      ; Not Self
+                      ; Mana_value (Le, Const 3)
+                      ]
+                ; destination = Destroy { cant_regenerate = false }
+                }))
     }
   in
   let discard_def =
-    { (Dsl.Card_def.default
-         ~name:"Custom Discard"
-         ~coverage:(Partial "auto-picks discard"))
-      with
-      spell = Resolve (Each_opp_discards 2)
+    { (Dsl.Card_def.default ~name:"Custom Discard" ~coverage:(Partial "auto-picks discard")) with
+      spell = Resolve (Core (Discard { who = Each Opponent; count = Const 2; filter = Any }))
     }
   in
   let flicker_def =
     { (Dsl.Card_def.default ~name:"Custom Flicker" ~coverage:Full) with
-      spell = Resolve (Flicker_target (`Creature (Object_filter.Controlled_by You)))
+      spell = Resolve (Core (Move_object (Flicker (`Creature (Object_filter.Controlled_by You)))))
     }
   in
   let etb_draw_creature_def =
@@ -590,7 +612,7 @@ let%expect_test "New primitives: Search_library, Reanimate_gy_card, Board_wipe_b
       triggers =
         [ { event = Dsl.Trigger_event.enters Self
           ; label = "ETB draw 1"
-          ; body = Draw 1
+          ; body = Core (Draw (Controller, Const 1))
           ; once_per_turn = false
           ; requires_untapped = false
           ; condition = Always
@@ -604,7 +626,7 @@ let%expect_test "New primitives: Search_library, Reanimate_gy_card, Board_wipe_b
       triggers =
         [ { event = Dsl.Trigger_event.cast ~caster:Opponent Any
           ; label = "Tax Watcher draw"
-          ; body = Draw 1
+          ; body = Core (Draw (Controller, Const 1))
           ; once_per_turn = false
           ; requires_untapped = false
           ; condition = Always
@@ -616,9 +638,9 @@ let%expect_test "New primitives: Search_library, Reanimate_gy_card, Board_wipe_b
   let sac_outlet_def =
     { (Dsl.Card_def.default ~name:"Sac Altar" ~coverage:Full) with
       triggers =
-        [ { event = (Dsl.Trigger_event.Dies (And [ Has_type Creature; Controlled_by You ]))
+        [ { event = Dsl.Trigger_event.Dies (And [ Has_type Creature; Controlled_by You ])
           ; label = "Death ping"
-          ; body = Each_opp_loses_life 1
+          ; body = Core (Lose_life (Each Opponent, Const 1))
           ; once_per_turn = false
           ; requires_untapped = false
           ; condition = Always
@@ -630,8 +652,9 @@ let%expect_test "New primitives: Search_library, Reanimate_gy_card, Board_wipe_b
           ; cost = { Dsl.Activation_cost.empty with sacrifice_creatures = 1 }
           ; timing = Instant_speed
           ; once_per_turn = false
+          ; resolution_text = None
           ; from_zone = Battlefield
-          ; body = Gain_life 2
+          ; body = Core (Gain_life (Controller, Const 2))
           }
         ]
     }
@@ -650,9 +673,8 @@ let%expect_test "New primitives: Search_library, Reanimate_gy_card, Board_wipe_b
   in
   let eng = make_engine ~extra_defs () in
   Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
-  List.iter
-    [ Mana_symbol.Color W; Color U; Color B; Color R; Color G; Colorless ]
-    ~f:(fun s -> Cr_engine.Inspect.add_mana eng Seat_0 s 10);
+  List.iter [ Mana_symbol.Color W; Color U; Color B; Color R; Color G; Colorless ] ~f:(fun s ->
+    Cr_engine.Inspect.add_mana eng Seat_0 s 10);
   (* 1. Search_library *)
   let bf_before = List.length (Cr_engine.Inspect.battlefield eng) in
   let ramp =
@@ -666,7 +688,7 @@ let%expect_test "New primitives: Search_library, Reanimate_gy_card, Board_wipe_b
     | _ -> false);
   Cr_engine.apply_action eng Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
   let bf_after_ramp = List.length (Cr_engine.Inspect.battlefield eng) in
-  (* 2. Reanimate_gy_card from opponent's GY with lose_mv_life=true, tapped=true *)
+  (* 2. Reanimate a creature tapped from an opponent's graveyard and lose its mana value in life. *)
   let opp_dead =
     Cr_engine.Inspect.put_in_graveyard
       eng
@@ -694,8 +716,7 @@ let%expect_test "New primitives: Search_library, Reanimate_gy_card, Board_wipe_b
     && opp_dead.tapped
     && Cr_engine.Inspect.life eng Seat_0 = 35
   in
-  (* 3. Board_wipe_by_types: destroys opp MV<=3 artifact, spares opp MV=5 artifact and own
-     artifact *)
+  (* 3. Only destroy opposing artifacts with mana value three or less. *)
   let opp_small_art =
     Cr_engine.Inspect.put_on_battlefield
       eng
@@ -740,7 +761,7 @@ let%expect_test "New primitives: Search_library, Reanimate_gy_card, Board_wipe_b
     && Zone.equal opp_big_art.zone Battlefield
     && Zone.equal own_small_art.zone Battlefield
   in
-  (* 4. Each_opp_discards *)
+  (* 4. Each opponent chooses two cards to discard. *)
   let opp_hand_before = List.length (Cr_engine.Inspect.hand eng Seat_1) in
   let disc =
     Cr_engine.Inspect.put_in_hand
@@ -754,11 +775,10 @@ let%expect_test "New primitives: Search_library, Reanimate_gy_card, Board_wipe_b
   (match Cr_engine.advance eng with
    | Needs_decision
        { seat = Seat_1; prompt = Choose_options { min_choices = 2; max_choices = 2; _ }; _ } ->
-     Cr_engine.apply_action eng Seat_1 (Choose_option_indices [ 1; 0 ])
-     |> Result.ok_or_failwith
+     Cr_engine.apply_action eng Seat_1 (Choose_option_indices [ 1; 0 ]) |> Result.ok_or_failwith
    | _ -> failwith "Expected two private discards");
   let opp_discarded = opp_hand_before - List.length (Cr_engine.Inspect.hand eng Seat_1) in
-  (* 5. Flicker_target clears counters and re-triggers ETB draw *)
+  (* 5. Flickering a permanent clears its counters and triggers the entry draw again. *)
   let mull =
     Cr_engine.Inspect.put_on_battlefield
       eng
@@ -775,8 +795,7 @@ let%expect_test "New primitives: Search_library, Reanimate_gy_card, Board_wipe_b
   in
   choose_and_resolve eng Seat_0 ~f:(function
     | Cast_spell { card_id; target = Some (Permanent tid); _ } ->
-      Ids.Card_instance_id.equal card_id flick.id
-      && Ids.Card_instance_id.equal tid mull.id
+      Ids.Card_instance_id.equal card_id flick.id && Ids.Card_instance_id.equal tid mull.id
     | _ -> false);
   let flicker_ok =
     Zone.equal mull.zone Battlefield
@@ -823,8 +842,8 @@ let%expect_test "New primitives: Search_library, Reanimate_gy_card, Board_wipe_b
   let sac_ping = s1_life_before_sac - Cr_engine.Inspect.life eng Seat_1 in
   Cr_engine.invariant eng;
   printf
-    "ramp=%d->%d reanimated=%b wipe=%b opp_disc=%d flicker=%b opp_cast_drew=%d \
-     sac_gain=%d sac_ping=%d\n"
+    "ramp=%d->%d reanimated=%b wipe=%b opp_disc=%d flicker=%b opp_cast_drew=%d sac_gain=%d \
+     sac_ping=%d\n"
     bf_before
     bf_after_ramp
     reanimated_ok
@@ -840,31 +859,32 @@ let%expect_test "New primitives: Search_library, Reanimate_gy_card, Board_wipe_b
     |}]
 ;;
 
-let%expect_test "Cr_engine.validate_card_def: valid cards, rejection rules, and \
-                 mechanical honesty downgrade"
+let%expect_test "Cr_engine.validate_card_def: valid cards, rejection rules, and mechanical \
+                 honesty downgrade"
   =
   let bolt_oracle =
-    mk_oracle
-      ~name:"Custom Bolt"
-      ~mana_cost:(Card.Mana_cost.make [ R ])
-      ~types:[ Instant ]
-      ()
+    mk_oracle ~name:"Custom Bolt" ~mana_cost:(Card.Mana_cost.make [ R ]) ~types:[ Instant ] ()
   in
   let valid_bolt =
     { (Dsl.Card_def.default ~name:"Custom Bolt" ~coverage:Full) with
-      spell = Resolve (Deal_damage_to_target (`Damageable (Player_rel.Any, Object_filter.Any), 3))
+      spell =
+        Resolve
+          (Core (Deal_damage (Target (`Damageable (Player_rel.Any, Object_filter.Any)), Const 3)))
     }
   in
   let valid_res = Cr_engine.validate_card_def ~oracle:bolt_oracle valid_bolt in
   (* Reject negative sentinel *)
   let neg_bolt =
     { valid_bolt with
-      spell = Resolve (Deal_damage_to_target (`Damageable (Player_rel.Any, Object_filter.Any), -1))
+      spell =
+        Resolve
+          (Core
+             (Deal_damage (Target (`Damageable (Player_rel.Any, Object_filter.Any)), Const (-1))))
     }
   in
   let neg_res = Cr_engine.validate_card_def ~oracle:bolt_oracle neg_bolt in
   (* Reject absurd bound *)
-  let big_bolt = { valid_bolt with spell = Resolve (Draw 50) } in
+  let big_bolt = { valid_bolt with spell = Resolve (Core (Draw (Controller, Const 50))) } in
   let big_res = Cr_engine.validate_card_def ~oracle:bolt_oracle big_bolt in
   (* Reject repeatable zero-cost activated ability *)
   let perm_oracle = mk_oracle ~name:"Loop Artifact" ~types:[ Artifact ] () in
@@ -875,8 +895,9 @@ let%expect_test "Cr_engine.validate_card_def: valid cards, rejection rules, and 
           ; cost = Dsl.Activation_cost.empty
           ; timing = Instant_speed
           ; once_per_turn = false
+          ; resolution_text = None
           ; from_zone = Battlefield
-          ; body = Draw 1
+          ; body = Core (Draw (Controller, Const 1))
           }
         ]
     }
@@ -885,37 +906,39 @@ let%expect_test "Cr_engine.validate_card_def: valid cards, rejection rules, and 
   (* Reject hardcoded card-specific constructor *)
   let hardcoded_def =
     { (Dsl.Card_def.default ~name:"Loop Artifact" ~coverage:Full) with
-      statics = [ Deaths_shadow_pt ]
+      statics = [ Special Krrik_phyrexian_black ]
     }
   in
   let hardcoded_res = Cr_engine.validate_card_def ~oracle:perm_oracle hardcoded_def in
   let hardcoded_eff_def =
     { (Dsl.Card_def.default ~name:"Custom Bolt" ~coverage:Full) with
-      spell = Resolve Grasp_of_fate_etb
+      spell = Resolve (Special Grasp_of_fate_etb)
     }
   in
-  let hardcoded_eff_res =
-    Cr_engine.validate_card_def ~oracle:bolt_oracle hardcoded_eff_def
-  in
+  let hardcoded_eff_res = Cr_engine.validate_card_def ~oracle:bolt_oracle hardcoded_eff_def in
   (* Reject unsupported from_zone and invalid Modal *)
   let bad_modal =
     { valid_bolt with
       spell =
-        Resolve (Modal { header = "Bad"; min_choices = 1; max_choices = 1; modes = [] })
+        Resolve
+          (Core
+             (Modal
+                { presentation = `Printed
+                ; header = "Bad"
+                ; min_choices = 1
+                ; max_choices = 1
+                ; modes = []
+                }))
     }
   in
   let bad_modal_res = Cr_engine.validate_card_def ~oracle:bolt_oracle bad_modal in
   (* Mechanical honesty downgrade: Full + Scry -> Partial + warning *)
   let scry_oracle =
-    mk_oracle
-      ~name:"Custom Ponder"
-      ~mana_cost:(Card.Mana_cost.make [ U ])
-      ~types:[ Sorcery ]
-      ()
+    mk_oracle ~name:"Custom Ponder" ~mana_cost:(Card.Mana_cost.make [ U ]) ~types:[ Sorcery ] ()
   in
   let dishonest_full =
     { (Dsl.Card_def.default ~name:"Custom Ponder" ~coverage:Full) with
-      spell = Resolve (Sequence [ Scry 2; Draw 1 ])
+      spell = Resolve (Core (Sequence [ Look_at (Scry 2); Draw (Controller, Const 1) ]))
     }
   in
   let downgraded_ok, downgraded_tier, warning_count =
@@ -934,7 +957,13 @@ let%expect_test "Cr_engine.validate_card_def: valid cards, rejection rules, and 
   in
   let wheel_def =
     { (Dsl.Card_def.default ~name:"Custom Wheel" ~coverage:Full) with
-      spell = Resolve (Wheel { each_player = true; draw = 7 })
+      spell =
+        Resolve
+          (Core
+             (Sequence
+                [ Discard { who = Each Any; count = Recipient_hand_size; filter = Any }
+                ; Draw (Each Any, Const 7)
+                ]))
     }
   in
   let wheel_stays_full =
@@ -944,8 +973,8 @@ let%expect_test "Cr_engine.validate_card_def: valid cards, rejection rules, and 
     | Error _ -> false
   in
   printf
-    "valid=%b neg_err=%b big_err=%b loop_err=%b hc_stat_err=%b hc_eff_err=%b \
-     modal_err=%b downgraded=%b tier=%s warnings=%d wheel_full=%b\n"
+    "valid=%b neg_err=%b big_err=%b loop_err=%b hc_stat_err=%b hc_eff_err=%b modal_err=%b \
+     downgraded=%b tier=%s warnings=%d wheel_full=%b\n"
     (Result.is_ok valid_res)
     (Result.is_error neg_res)
     (Result.is_error big_res)
@@ -1046,16 +1075,16 @@ let gen_mana_cost =
   return (Cr_mana_cost.make ~generic ~colorless colored)
 ;;
 
-let gen_auto_pick_effect : Dsl.Effect.t Quickcheck.Generator.t =
+let gen_auto_pick_effect : Dsl.Core_effect.t Quickcheck.Generator.t =
   let open Quickcheck.Generator.Let_syntax in
   let%bind tag = Int.gen_incl 0 2 in
   match tag with
   | 0 ->
     let%map n = Int.gen_incl 1 3 in
-    Dsl.Effect.Scry n
+    Dsl.Core_effect.Look_at (Scry n)
   | 1 ->
     let%map n = Int.gen_incl 1 3 in
-    Dsl.Effect.Surveil n
+    Dsl.Core_effect.Look_at (Surveil n)
   | _ ->
     let%bind target =
       Quickcheck.Generator.of_list
@@ -1067,7 +1096,10 @@ let gen_auto_pick_effect : Dsl.Effect.t Quickcheck.Generator.t =
     in
     let%bind tapped = Bool.quickcheck_generator in
     let%map lose_mv_life = Bool.quickcheck_generator in
-    Dsl.Effect.Reanimate_gy_card { target; tapped; lose_mv_life }
+    let move = Dsl.Core_effect.Move_object (Reanimate { target; tapped }) in
+    if lose_mv_life
+    then Dsl.Core_effect.Sequence [ move; Lose_life (Controller, Previous_mana_value) ]
+    else move
 ;;
 
 let gen_discard_effect : Dsl.Effect.t Quickcheck.Generator.t =
@@ -1077,16 +1109,21 @@ let gen_discard_effect : Dsl.Effect.t Quickcheck.Generator.t =
   | 0 ->
     let%bind draw = Int.gen_incl 1 2 in
     let%map discard = Int.gen_incl 1 2 in
-    Dsl.Effect.Loot { draw; discard }
+    Dsl.Effect.Core
+      (Sequence
+         [ Draw (Controller, Const draw)
+         ; Discard { who = Controller; count = Const discard; filter = Any }
+         ])
   | 1 ->
     let%map n = Int.gen_incl 1 2 in
-    Dsl.Effect.Discard_self n
+    Dsl.Effect.Core (Discard { who = Controller; count = Const n; filter = Any })
   | 2 ->
     let%map n = Int.gen_incl 1 2 in
-    Dsl.Effect.Each_opp_discards n
+    Dsl.Effect.Core (Discard { who = Each Opponent; count = Const n; filter = Any })
   | _ ->
     let%map n = Int.gen_incl 1 2 in
-    Dsl.Effect.Target_player_discards (`Player Player_rel.Opponent, n)
+    Dsl.Effect.Core
+      (Discard { who = Target (`Player Player_rel.Opponent); count = Const n; filter = Any })
 ;;
 
 let gen_rich_effect : Dsl.Effect.t Quickcheck.Generator.t =
@@ -1094,10 +1131,10 @@ let gen_rich_effect : Dsl.Effect.t Quickcheck.Generator.t =
   let%bind tag = Int.gen_incl 0 12 in
   match tag with
   | 12 -> gen_discard_effect
-  | 0 -> gen_auto_pick_effect
+  | 0 -> Quickcheck.Generator.map gen_auto_pick_effect ~f:(fun e -> Dsl.Effect.Core e)
   | 1 ->
     let%map n = Int.gen_incl 1 3 in
-    Dsl.Effect.Additional_land_drops_this_turn n
+    Dsl.Effect.Core (Additional_land_drops n)
   | 2 ->
     let%bind n_types = Int.gen_incl 0 2 in
     let%bind card_types = List.gen_with_length n_types gen_card_type in
@@ -1109,8 +1146,27 @@ let gen_rich_effect : Dsl.Effect.t Quickcheck.Generator.t =
     let%bind to_top = Bool.quickcheck_generator in
     let%bind tapped = Bool.quickcheck_generator in
     let%map count = Int.gen_incl 1 2 in
-    Dsl.Effect.Search_library
-      { card_types; basic_only; land_subtypes; to_zone; to_top; tapped; count }
+    Dsl.Effect.Core
+      (Search_library
+         { who = Controller
+         ; filter =
+             And
+               [ (if List.is_empty card_types
+                  then Any
+                  else Or (List.map card_types ~f:(fun t -> Object_filter.Has_type t)))
+               ; (if basic_only then Basic else Any)
+               ; (match land_subtypes with
+                  | None -> Any
+                  | Some types ->
+                    Or (List.map types ~f:(fun t -> Object_filter.Has_basic_land_type t)))
+               ]
+         ; to_zone
+         ; to_top
+         ; tapped
+         ; count
+         ; reveal = true
+         ; optional = false
+         })
   | 3 ->
     let%bind n_types = Int.gen_incl 1 3 in
     let%bind types = List.gen_with_length n_types gen_card_type in
@@ -1118,20 +1174,43 @@ let gen_rich_effect : Dsl.Effect.t Quickcheck.Generator.t =
     let%bind opp_only = Bool.quickcheck_generator in
     let%bind exclude_self = Bool.quickcheck_generator in
     let%map max_mv = Option.quickcheck_generator (Int.gen_incl 1 6) in
-    Dsl.Effect.Board_wipe_by_types { types; exile; opp_only; exclude_self; max_mv }
+    Dsl.Effect.Core
+      (Move_matching
+         { from_zone = `Battlefield
+         ; filter =
+             And
+               [ (if List.is_empty types
+                  then Any
+                  else Or (List.map types ~f:(fun t -> Object_filter.Has_type t)))
+               ; (if opp_only then Controlled_by Opponent else Any)
+               ; (if exclude_self then Not Self else Any)
+               ; (match max_mv with
+                  | None -> Any
+                  | Some n -> Mana_value (Le, Const n))
+               ]
+         ; destination = (if exile then Exile else Destroy { cant_regenerate = false })
+         })
   | 4 ->
     let%map target = gen_permanent_filter in
-    Dsl.Effect.Flicker_target target
+    Dsl.Effect.Core (Move_object (Flicker target))
   | 5 ->
     let%bind each_player = Bool.quickcheck_generator in
     let%map draw = Int.gen_incl 1 7 in
-    Dsl.Effect.Wheel { each_player; draw }
+    Dsl.Effect.Core
+      (Sequence
+         [ Discard
+             { who = (if each_player then Each Any else Controller)
+             ; count = Recipient_hand_size
+             ; filter = Any
+             }
+         ; Draw ((if each_player then Each Any else Controller), Const draw)
+         ])
   | 6 ->
     let%map n = Int.gen_incl 1 3 in
-    Dsl.Effect.Draw n
+    Dsl.Effect.Core (Draw (Controller, Const n))
   | 7 ->
     let%map n = Int.gen_incl 1 4 in
-    Dsl.Effect.Gain_life n
+    Dsl.Effect.Core (Gain_life (Controller, Const n))
   | 8 ->
     let%bind target =
       Quickcheck.Generator.of_list
@@ -1142,27 +1221,29 @@ let gen_rich_effect : Dsl.Effect.t Quickcheck.Generator.t =
         ]
     in
     let%map n = Int.gen_incl 1 4 in
-    Dsl.Effect.Deal_damage_to_target (target, n)
+    Dsl.Effect.Core (Deal_damage (Target target, Const n))
   | 9 ->
     let%bind ck = gen_counter_kind in
     let%map n = Int.gen_incl 1 3 in
-    Dsl.Effect.Add_counters_self (ck, n)
+    Dsl.Effect.Core (Add_counters { target = Matching Self; kind = ck; count = Const n })
   | 10 ->
     let%bind e1 = gen_auto_pick_effect in
     let%map n = Int.gen_incl 1 2 in
-    Dsl.Effect.Sequence [ e1; Dsl.Effect.Gain_life n ]
+    Dsl.Effect.Core (Sequence [ e1; Dsl.Core_effect.Gain_life (Controller, Const n) ])
   | _ ->
     let%bind to_zone = gen_any_zone in
     let%map count = Int.gen_incl 0 2 in
-    Dsl.Effect.Search_library
-      { card_types = [ Land ]
-      ; basic_only = true
-      ; land_subtypes = Some [ Forest ]
-      ; to_zone
-      ; to_top = true
-      ; tapped = false
-      ; count
-      }
+    Dsl.Effect.Core
+      (Search_library
+         { who = Controller
+         ; filter = And [ Has_type Land; Basic; Has_basic_land_type Forest ]
+         ; to_zone
+         ; to_top = true
+         ; tapped = false
+         ; count
+         ; reveal = true
+         ; optional = false
+         })
 ;;
 
 let gen_rich_card_def : Dsl.Card_def.t Quickcheck.Generator.t =
@@ -1202,10 +1283,10 @@ let gen_rich_card_def : Dsl.Card_def.t Quickcheck.Generator.t =
   let%bind body = gen_rich_effect in
   let%bind trig_event =
     Quickcheck.Generator.of_list
-      [ (Dsl.Trigger_event.enters ~controller:You (Has_type Land))
-      ; (Dsl.Trigger_event.cast ~caster:Opponent Any)
-      ; (Dsl.Trigger_event.Dies (And [ Has_type Creature; Controlled_by You ]))
-      ; (Dsl.Trigger_event.enters Self)
+      [ Dsl.Trigger_event.enters ~controller:You (Has_type Land)
+      ; Dsl.Trigger_event.cast ~caster:Opponent Any
+      ; Dsl.Trigger_event.Dies (And [ Has_type Creature; Controlled_by You ])
+      ; Dsl.Trigger_event.enters Self
       ]
   in
   let%bind trig_eff = gen_rich_effect in
@@ -1240,6 +1321,7 @@ let gen_rich_card_def : Dsl.Card_def.t Quickcheck.Generator.t =
             }
         ; timing = Instant_speed
         ; once_per_turn = false
+        ; resolution_text = None
         ; from_zone = Battlefield
         ; body = act_eff
         }
@@ -1258,19 +1340,32 @@ let gen_rich_card_def : Dsl.Card_def.t Quickcheck.Generator.t =
   let statics =
     match static_tag with
     | 0 ->
-      [ Dsl.Static_def.Lord_buff
-          { power = lord_p
-          ; toughness = lord_t
-          ; keywords = [ lord_kw ]
-          ; other_only = lord_other
-          ; subtype = lord_sub
-          ; opp_only = lord_opp
+      [ Dsl.Static_def.Continuous_grant
+          { cond = Always
+          ; filter =
+              And
+                ([ Object_filter.Has_type Creature
+                 ; Controlled_by (if lord_opp then Opponent else You)
+                 ]
+                 @ (if lord_other then [ Object_filter.Not Self ] else [])
+                 @ Option.to_list
+                     (Option.map lord_sub ~f:(fun ty -> Object_filter.Has_subtype ty)))
+          ; mods = Modify_pt (Const lord_p, Const lord_t) :: [ Add_keyword lord_kw ]
           }
       ]
-    | 1 -> [ Dsl.Static_def.Attached_modify_pt (lord_p, lord_t) ]
+    | 1 ->
+      [ Dsl.Static_def.Continuous_grant
+          { cond = Always
+          ; filter = Attached_to_source
+          ; mods = [ Modify_pt (Const lord_p, Const lord_t) ]
+          }
+      ]
     | 2 ->
-      [ Dsl.Static_def.Cost_reduction
-          { card_types = [ Instant; Sorcery ]; colors = [ U ]; amount = red_amt }
+      [ Dsl.Static_def.Cost_modifier
+          { filter = And [ Or [ Has_type Instant; Has_type Sorcery ]; Has_color U ]
+          ; delta = Scale (-1, Const red_amt)
+          ; applies_to = You
+          }
       ]
     | 3 -> [ Dsl.Static_def.Additional_land_drops add_lands ]
     | _ -> []
@@ -1355,12 +1450,12 @@ let%expect_test "Quickcheck: normalize_name & normalize_extra_defs idempotence +
         assert (String.equal n1 n2));
       let decoy name =
         { (Dsl.Card_def.default ~name ~coverage:(Partial "decoy_override_must_not_win")) with
-          spell = Resolve (Gain_life 19)
+          spell = Resolve (Core (Gain_life (Controller, Const 19)))
         }
       in
       let custom_def =
         { (Dsl.Card_def.default ~name:custom_raw ~coverage:Full) with
-          spell = Resolve (Draw 1)
+          spell = Resolve (Core (Draw (Controller, Const 1)))
         }
       in
       let raw_extra =
@@ -1420,7 +1515,7 @@ let%expect_test "Quickcheck: Mechanical Honesty Law (auto-picking effects NEVER 
           ~types:[ Sorcery ]
           ()
       in
-      let def = { (Dsl.Card_def.default ~name ~coverage) with spell = Resolve eff } in
+      let def = { (Dsl.Card_def.default ~name ~coverage) with spell = Resolve (Core eff) } in
       return (oracle, def, start_full)
     | 1 ->
       let oracle =
@@ -1432,7 +1527,7 @@ let%expect_test "Quickcheck: Mechanical Honesty Law (auto-picking effects NEVER 
       in
       let def =
         { (Dsl.Card_def.default ~name ~coverage) with
-          spell = Resolve (Sequence [ Gain_life 1; eff ])
+          spell = Resolve (Core (Sequence [ Gain_life (Controller, Const 1); eff ]))
         }
       in
       return (oracle, def, start_full)
@@ -1451,7 +1546,7 @@ let%expect_test "Quickcheck: Mechanical Honesty Law (auto-picking effects NEVER 
           triggers =
             [ { event = Dsl.Trigger_event.enters Self
               ; label = "Auto-pick ETB"
-              ; body = eff
+              ; body = Core eff
               ; once_per_turn = false
               ; requires_untapped = false
               ; condition = Always
@@ -1476,8 +1571,9 @@ let%expect_test "Quickcheck: Mechanical Honesty Law (auto-picking effects NEVER 
               ; cost = { Dsl.Activation_cost.empty with tap_self = true }
               ; timing = Instant_speed
               ; once_per_turn = false
+              ; resolution_text = None
               ; from_zone = Battlefield
-              ; body = eff
+              ; body = Core eff
               }
             ]
         }
@@ -1509,8 +1605,8 @@ let%expect_test "Quickcheck: Mechanical Honesty Law (auto-picking effects NEVER 
     |}]
 ;;
 
-let%expect_test "Quickcheck: Safety Law (negative numbers, invalid Search_library zones, \
-                 and repeatable zero-cost abilities ALWAYS rejected)"
+let%expect_test "Quickcheck: Safety Law (negative numbers, invalid Search_library zones, and \
+                 repeatable zero-cost abilities ALWAYS rejected)"
   =
   let gen_unsafe_card =
     let open Quickcheck.Generator.Let_syntax in
@@ -1523,20 +1619,35 @@ let%expect_test "Quickcheck: Safety Law (negative numbers, invalid Search_librar
       let%bind neg = Int.gen_incl (-10) (-1) in
       let%bind sub = Int.gen_incl 0 8 in
       let types = if sub <= 4 then [ Card.Card_type.Sorcery ] else [ Artifact ] in
-      let oracle =
-        mk_oracle ~name ~mana_cost:(Card.Mana_cost.make ~generic:1 []) ~types ()
-      in
+      let oracle = mk_oracle ~name ~mana_cost:(Card.Mana_cost.make ~generic:1 []) ~types () in
       let base = Dsl.Card_def.default ~name ~coverage:Full in
       let def =
         match sub with
-        | 0 -> { base with spell = Resolve (Draw neg) }
-        | 1 -> { base with spell = Resolve (Gain_life neg) }
+        | 0 -> { base with spell = Resolve (Core (Draw (Controller, Const neg))) }
+        | 1 -> { base with spell = Resolve (Core (Gain_life (Controller, Const neg))) }
         | 2 ->
           { base with
-            spell = Resolve (Deal_damage_to_target (`Damageable (Player_rel.Any, Object_filter.Any), neg))
+            spell =
+              Resolve
+                (Core
+                   (Deal_damage
+                      (Target (`Damageable (Player_rel.Any, Object_filter.Any)), Const neg)))
           }
-        | 3 -> { base with spell = Resolve (Add_mana (Color R, neg)) }
-        | 4 -> { base with spell = Resolve (Add_counters_self (Plus_one, neg)) }
+        | 3 ->
+          { base with
+            spell =
+              Resolve
+                (Core
+                   (Add_mana
+                      { mana = Fixed (Color R); amount = Const neg; retention = Until_step_end }))
+          }
+        | 4 ->
+          { base with
+            spell =
+              Resolve
+                (Core
+                   (Add_counters { target = Matching Self; kind = Plus_one; count = Const neg }))
+          }
         | 5 ->
           { base with
             mana_abilities =
@@ -1571,25 +1682,24 @@ let%expect_test "Quickcheck: Safety Law (negative numbers, invalid Search_librar
       let%bind count = Int.gen_incl 1 2 in
       let%bind nested = Bool.quickcheck_generator in
       let oracle =
-        mk_oracle
-          ~name
-          ~mana_cost:(Card.Mana_cost.make ~generic:1 [ G ])
-          ~types:[ Sorcery ]
-          ()
+        mk_oracle ~name ~mana_cost:(Card.Mana_cost.make ~generic:1 [ G ]) ~types:[ Sorcery ] ()
       in
       let search =
-        Dsl.Effect.Search_library
-          { card_types = [ Land ]
-          ; basic_only = true
-          ; land_subtypes = None
+        Dsl.Core_effect.Search_library
+          { who = Controller
+          ; filter = And [ Has_type Land; Basic ]
           ; to_zone = bad_zone
           ; to_top = false
           ; tapped = false
           ; count
+          ; reveal = true
+          ; optional = false
           }
       in
       let body =
-        if nested then Dsl.Effect.Sequence [ Gain_life 1; search ] else search
+        if nested
+        then Dsl.Effect.Core (Sequence [ Gain_life (Controller, Const 1); search ])
+        else Dsl.Effect.Core search
       in
       let def =
         { (Dsl.Card_def.default ~name ~coverage:(Partial "search")) with spell = Resolve body }
@@ -1600,16 +1710,14 @@ let%expect_test "Quickcheck: Safety Law (negative numbers, invalid Search_librar
       let%bind eff_tag = Int.gen_incl 0 2 in
       let eff =
         match eff_tag with
-        | 0 -> Dsl.Effect.Draw 1
-        | 1 -> Dsl.Effect.Gain_life 1
-        | _ -> Dsl.Effect.Add_counters_self (Plus_one, 1)
+        | 0 -> Dsl.Effect.Core (Draw (Controller, Const 1))
+        | 1 -> Dsl.Effect.Core (Gain_life (Controller, Const 1))
+        | _ ->
+          Dsl.Effect.Core
+            (Add_counters { target = Matching Self; kind = Plus_one; count = Const 1 })
       in
       let oracle =
-        mk_oracle
-          ~name
-          ~mana_cost:(Card.Mana_cost.make ~generic:1 [])
-          ~types:[ Artifact ]
-          ()
+        mk_oracle ~name ~mana_cost:(Card.Mana_cost.make ~generic:1 []) ~types:[ Artifact ] ()
       in
       let def =
         { (Dsl.Card_def.default ~name ~coverage:Full) with
@@ -1618,6 +1726,7 @@ let%expect_test "Quickcheck: Safety Law (negative numbers, invalid Search_librar
               ; cost = Dsl.Activation_cost.empty
               ; timing = Instant_speed
               ; once_per_turn = false
+              ; resolution_text = None
               ; from_zone = Battlefield
               ; body = eff
               }
@@ -1628,24 +1737,33 @@ let%expect_test "Quickcheck: Safety Law (negative numbers, invalid Search_librar
     | _ ->
       (* Permanent card with spell-only fields or non-Aura enchant filter *)
       let%bind perm_type =
-        Quickcheck.Generator.of_list
-          [ Card.Card_type.Creature; Artifact; Enchantment; Land ]
+        Quickcheck.Generator.of_list [ Card.Card_type.Creature; Artifact; Enchantment; Land ]
       in
       let%bind violation = Int.gen_incl 0 4 in
       let oracle =
-        mk_oracle
-          ~name
-          ~mana_cost:(Card.Mana_cost.make ~generic:1 [])
-          ~types:[ perm_type ]
-          ()
+        mk_oracle ~name ~mana_cost:(Card.Mana_cost.make ~generic:1 []) ~types:[ perm_type ] ()
       in
       let base = Dsl.Card_def.default ~name ~coverage:Full in
       let def =
         match violation with
-        | 0 -> { base with spell = Resolve (Draw 1) }
-        | 1 -> { base with spell = Resolve (Require_target (`Damageable (Player_rel.Any, Object_filter.Any))) }
+        | 0 -> { base with spell = Resolve (Core (Draw (Controller, Const 1))) }
+        | 1 ->
+          { base with
+            spell =
+              Resolve (Core (Require_target (`Damageable (Player_rel.Any, Object_filter.Any))))
+          }
         | 2 -> { base with alt_costs = [ Flashback (Cr_mana_cost.make [ R ]) ] }
-        | 3 -> { base with alt_costs = [ Overload { cost = Cr_mana_cost.make ~generic:2 [ U ]; body = Dsl.Untargeted_effect.create (Draw 1) |> Result.ok_or_failwith } ] }
+        | 3 ->
+          { base with
+            alt_costs =
+              [ Overload
+                  { cost = Cr_mana_cost.make ~generic:2 [ U ]
+                  ; body =
+                      Dsl.Untargeted_effect.create (Core (Draw (Controller, Const 1)))
+                      |> Result.ok_or_failwith
+                  }
+              ]
+          }
         | _ -> { base with spell = Permanent_aura { enchant = `Creature Object_filter.Any } }
       in
       return (`Perm_spell, oracle, def)
@@ -1684,9 +1802,8 @@ let%expect_test "Quickcheck: Safety Law (negative numbers, invalid Search_librar
     {| safety_trials=100 rejected_all=true (neg=24 bad_zone=18 zero_cost=28 perm_spell=30) |}]
 ;;
 
-let%expect_test "Quickcheck: randomized Cr_engine multi-turn traces with \
-                 runtime-compiled extra_defs (invariants + hidden-info + double-replay \
-                 determinism)"
+let%expect_test "Quickcheck: randomized Cr_engine multi-turn traces with runtime-compiled \
+                 extra_defs (invariants + hidden-info + double-replay determinism)"
   =
   let custom_specs =
     [ ( mk_oracle
@@ -1701,7 +1818,12 @@ let%expect_test "Quickcheck: randomized Cr_engine multi-turn traces with \
         ; triggers =
             [ { event = Dsl.Trigger_event.enters ~controller:You (Has_type Land)
               ; label = "Landfall +1/+1 & gain 1"
-              ; body = Sequence [ Gain_life 1; Add_counters_self (Plus_one, 1) ]
+              ; body =
+                  Core
+                    (Sequence
+                       [ Gain_life (Controller, Const 1)
+                       ; Add_counters { target = Matching Self; kind = Plus_one; count = Const 1 }
+                       ])
               ; once_per_turn = false
               ; requires_untapped = false
               ; condition = Always
@@ -1746,13 +1868,16 @@ let%expect_test "Quickcheck: randomized Cr_engine multi-turn traces with \
       , { (Dsl.Card_def.default ~name:"QC Elf Lord" ~coverage:Full) with
           subtypes = [ Creature_type "Elf" ]
         ; statics =
-            [ Lord_buff
-                { power = 1
-                ; toughness = 1
-                ; keywords = [ Vigilance ]
-                ; other_only = true
-                ; subtype = Some (Creature_type "Elf")
-                ; opp_only = false
+            [ Continuous_grant
+                { cond = Always
+                ; filter =
+                    And
+                      [ Has_type Creature
+                      ; Controlled_by You
+                      ; Not Self
+                      ; Has_subtype (Creature_type "Elf")
+                      ]
+                ; mods = Modify_pt (Const 1, Const 1) :: [ Add_keyword Vigilance ]
                 }
             ]
         } )
@@ -1763,15 +1888,18 @@ let%expect_test "Quickcheck: randomized Cr_engine multi-turn traces with \
           ()
       , { (Dsl.Card_def.default ~name:"QC Ramp Search" ~coverage:Full) with
           spell =
-            Resolve (Search_library
-              { card_types = [ Land ]
-              ; basic_only = true
-              ; land_subtypes = None
-              ; to_zone = Battlefield
-              ; to_top = false
-              ; tapped = true
-              ; count = 1
-              })
+            Resolve
+              (Core
+                 (Search_library
+                    { who = Controller
+                    ; filter = And [ Has_type Land; Basic ]
+                    ; to_zone = Battlefield
+                    ; to_top = false
+                    ; tapped = true
+                    ; count = 1
+                    ; reveal = true
+                    ; optional = false
+                    }))
         } )
     ; ( mk_oracle
           ~name:"QC Reanimate"
@@ -1780,11 +1908,16 @@ let%expect_test "Quickcheck: randomized Cr_engine multi-turn traces with \
           ()
       , { (Dsl.Card_def.default ~name:"QC Reanimate" ~coverage:(Partial "auto-picks gy")) with
           spell =
-            Resolve (Reanimate_gy_card
-              { target = `Gy_permanent (Object_filter.Has_type Creature)
-              ; tapped = false
-              ; lose_mv_life = true
-              })
+            Resolve
+              (Core
+                 (Sequence
+                    [ Move_object
+                        (Reanimate
+                           { target = `Gy_permanent (Object_filter.Has_type Creature)
+                           ; tapped = false
+                           })
+                    ; Lose_life (Controller, Previous_mana_value)
+                    ]))
         } )
     ; ( mk_oracle
           ~name:"QC Relic Wipe"
@@ -1793,21 +1926,24 @@ let%expect_test "Quickcheck: randomized Cr_engine multi-turn traces with \
           ()
       , { (Dsl.Card_def.default ~name:"QC Relic Wipe" ~coverage:Full) with
           spell =
-            Resolve (Board_wipe_by_types
-              { types = [ Artifact; Enchantment ]
-              ; exile = false
-              ; opp_only = true
-              ; exclude_self = true
-              ; max_mv = Some 4
-              })
+            Resolve
+              (Core
+                 (Move_matching
+                    { from_zone = `Battlefield
+                    ; filter =
+                        And
+                          [ Or [ Has_type Artifact; Has_type Enchantment ]
+                          ; Controlled_by Opponent
+                          ; Not Self
+                          ; Mana_value (Le, Const 4)
+                          ]
+                    ; destination = Destroy { cant_regenerate = false }
+                    }))
         } )
-    ; ( mk_oracle
-          ~name:"QC Flicker"
-          ~mana_cost:(Card.Mana_cost.make [ W ])
-          ~types:[ Instant ]
-          ()
+    ; ( mk_oracle ~name:"QC Flicker" ~mana_cost:(Card.Mana_cost.make [ W ]) ~types:[ Instant ] ()
       , { (Dsl.Card_def.default ~name:"QC Flicker" ~coverage:Full) with
-          spell = Resolve (Flicker_target (`Creature (Object_filter.Controlled_by You)))
+          spell =
+            Resolve (Core (Move_object (Flicker (`Creature (Object_filter.Controlled_by You)))))
         } )
     ]
   in
@@ -1866,9 +2002,7 @@ let%expect_test "Quickcheck: randomized Cr_engine multi-turn traces with \
       if (not (List.is_empty non_pass)) && Splittable_random.int rng ~lo:0 ~hi:9 < 8
       then (
         let pick =
-          List.nth_exn
-            non_pass
-            (Splittable_random.int rng ~lo:0 ~hi:(List.length non_pass - 1))
+          List.nth_exn non_pass (Splittable_random.int rng ~lo:0 ~hi:(List.length non_pass - 1))
         in
         Action.Choose_legal_index { index = pick; mana_constraint = None })
       else Action.Pass { standing_yield = None }
@@ -1881,9 +2015,7 @@ let%expect_test "Quickcheck: randomized Cr_engine multi-turn traces with \
              if Splittable_random.bool rng
              then (
                let def =
-                 List.nth_exn
-                   defs
-                   (Splittable_random.int rng ~lo:0 ~hi:(List.length defs - 1))
+                 List.nth_exn defs (Splittable_random.int rng ~lo:0 ~hi:(List.length defs - 1))
                in
                Some { Action.Attack_assignment.attacker = att; defender = def })
              else None)
@@ -1904,9 +2036,7 @@ let%expect_test "Quickcheck: randomized Cr_engine multi-turn traces with \
   let trials_run = ref 0 in
   let total_steps = ref 0 in
   let total_custom_casts = ref 0 in
-  let custom_name_set =
-    List.map custom_oracles ~f:(fun o -> o.name) |> String.Set.of_list
-  in
+  let custom_name_set = List.map custom_oracles ~f:(fun o -> o.name) |> String.Set.of_list in
   Quickcheck.test
     ~seed:(`Deterministic "quadrille-cr-engine-extra-defs-traces")
     ~trials:20
@@ -2007,8 +2137,8 @@ let%expect_test "Quickcheck: randomized Cr_engine multi-turn traces with \
     |}]
 ;;
 
-let%expect_test "H1: triggered ability targeting (Reclamation Sage, CR 603.3d skip, and \
-                 2+ target prompts)"
+let%expect_test "H1: triggered ability targeting (Reclamation Sage, CR 603.3d skip, and 2+ \
+                 target prompts)"
   =
   let rec_sage_def =
     { (Dsl.Card_def.default ~name:"Compiled Reclamation Sage" ~coverage:Full) with
@@ -2016,10 +2146,11 @@ let%expect_test "H1: triggered ability targeting (Reclamation Sage, CR 603.3d sk
         [ { event = Dsl.Trigger_event.enters Self
           ; label = "Reclamation Sage ETB"
           ; body =
-              Destroy_target
-                { target = `Permanent (Object_filter.Or [ Has_type Artifact; Has_type Enchantment ])
-                ; cant_regenerate = false
-                }
+              Core
+                (Move_object
+                   (Permanent
+                      ( `Permanent (Object_filter.Or [ Has_type Artifact; Has_type Enchantment ])
+                      , Destroy { cant_regenerate = false } )))
           ; condition = Always
           ; requires_untapped = false
           ; once_per_turn = false
@@ -2033,7 +2164,7 @@ let%expect_test "H1: triggered ability targeting (Reclamation Sage, CR 603.3d sk
       triggers =
         [ { event = Dsl.Trigger_event.enters Self
           ; label = "Ping creature ETB"
-          ; body = Deal_damage_to_target (`Creature Object_filter.Any, 2)
+          ; body = Core (Deal_damage (Target (`Creature Object_filter.Any), Const 2))
           ; condition = Always
           ; requires_untapped = false
           ; once_per_turn = false
@@ -2047,7 +2178,9 @@ let%expect_test "H1: triggered ability targeting (Reclamation Sage, CR 603.3d sk
       triggers =
         [ { event = Dsl.Trigger_event.enters Self
           ; label = "Ping any target ETB"
-          ; body = Deal_damage_to_target (`Damageable (Player_rel.Any, Object_filter.Any), 3)
+          ; body =
+              Core
+                (Deal_damage (Target (`Damageable (Player_rel.Any, Object_filter.Any)), Const 3))
           ; condition = Always
           ; requires_untapped = false
           ; once_per_turn = false
@@ -2061,7 +2194,13 @@ let%expect_test "H1: triggered ability targeting (Reclamation Sage, CR 603.3d sk
       triggers =
         [ { event = Dsl.Trigger_event.enters Self
           ; label = "Exile opp nonland ETB"
-          ; body = Exile_target (`Permanent (Object_filter.And [ Controlled_by Opponent; Not (Has_type Land) ]))
+          ; body =
+              Core
+                (Move_object
+                   (Permanent
+                      ( `Permanent
+                          (Object_filter.And [ Controlled_by Opponent; Not (Has_type Land) ])
+                      , Exile )))
           ; condition = Always
           ; requires_untapped = false
           ; once_per_turn = false
@@ -2097,8 +2236,7 @@ let%expect_test "H1: triggered ability targeting (Reclamation Sage, CR 603.3d sk
   (* 1. Single legal artifact target: Reclamation Sage ETB binds and destroys it *)
   let eng1 = make_engine ~extra_defs () in
   Cr_engine.Inspect.set_phase eng1 ~active:Seat_0 Precombat_main;
-  ignore
-    (Cr_engine.Inspect.put_on_battlefield eng1 ~owner:Seat_1 relic_oracle : Cr_object.t);
+  ignore (Cr_engine.Inspect.put_on_battlefield eng1 ~owner:Seat_1 relic_oracle : Cr_object.t);
   ignore (Cr_engine.Inspect.put_in_hand eng1 ~owner:Seat_0 sage_oracle : Cr_object.t);
   Cr_engine.Inspect.add_mana eng1 Seat_0 (Color G) 3;
   choose_and_resolve eng1 Seat_0 ~f:(function
@@ -2117,8 +2255,7 @@ let%expect_test "H1: triggered ability targeting (Reclamation Sage, CR 603.3d sk
    | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
      let idx =
        find_choice_idx choices ~f:(function
-         | Cast_spell { card_name; _ } ->
-           String.equal card_name "Compiled Reclamation Sage"
+         | Cast_spell { card_name; _ } -> String.equal card_name "Compiled Reclamation Sage"
          | _ -> false)
        |> Option.value_exn
      in
@@ -2136,8 +2273,9 @@ let%expect_test "H1: triggered ability targeting (Reclamation Sage, CR 603.3d sk
     | None -> true
     | Some _ -> false
   in
-  (* 3. 2+ legal targets prompt player for (`Creature Object_filter.Any), `Damageable (Player_rel.Any, Object_filter.Any), and
-     (`Permanent (Object_filter.And [ Controlled_by Opponent; Not (Has_type Land) ])) *)
+  (* 3. 2+ legal targets prompt player for (`Creature Object_filter.Any), `Damageable
+     (Player_rel.Any, Object_filter.Any), and (`Permanent (Object_filter.And
+     [ Controlled_by Opponent; Not (Has_type Land) ])) *)
   let check_prompt_for ~card_oracle ~setup ~pick_opt_contains =
     let eng = make_engine ~extra_defs () in
     Cr_engine.Inspect.set_phase eng ~active:Seat_0 Precombat_main;
@@ -2164,14 +2302,11 @@ let%expect_test "H1: triggered ability targeting (Reclamation Sage, CR 603.3d sk
       then failwith "too many steps waiting for trigger target prompt"
       else (
         match Cr_engine.advance eng with
-        | Needs_decision
-            { seat = Seat_0; prompt = Choose_options { header; options; _ }; _ }
+        | Needs_decision { seat = Seat_0; prompt = Choose_options { header; options; _ }; _ }
           when String.is_prefix header ~prefix:"Choose target for" ->
           let chosen_idx =
             List.find_mapi options ~f:(fun i opt ->
-              if String.is_substring opt ~substring:pick_opt_contains
-              then Some i
-              else None)
+              if String.is_substring opt ~substring:pick_opt_contains then Some i else None)
             |> Option.value ~default:0
           in
           Cr_engine.apply_action eng Seat_0 (Choose_option_indices [ chosen_idx ])
@@ -2251,9 +2386,7 @@ let%expect_test "H1: triggered ability targeting (Reclamation Sage, CR 603.3d sk
            ~toughness:1
            ())
       ~setup:(fun eng ->
-        ignore
-          (Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 relic_oracle
-           : Cr_object.t);
+        ignore (Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 relic_oracle : Cr_object.t);
         ignore (Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 bear : Cr_object.t))
       ~pick_opt_contains:"Opponent Relic"
   in
@@ -2279,35 +2412,41 @@ let%expect_test "H1: triggered ability targeting (Reclamation Sage, CR 603.3d sk
     |}]
 ;;
 
-let%expect_test "M1: Search_library permanent check (CR 304.4/307.4), Snow-Covered \
-                 basics, and validator rejection"
+let%expect_test "M1: Search_library permanent check (CR 304.4/307.4), Snow-Covered basics, and \
+                 validator rejection"
   =
   let search_bf_any_def =
     { (Dsl.Card_def.default ~name:"Battlefield Tutor" ~coverage:Full) with
       spell =
-        Resolve (Search_library
-          { card_types = []
-          ; basic_only = false
-          ; land_subtypes = None
-          ; to_zone = Battlefield
-          ; to_top = false
-          ; tapped = false
-          ; count = 1
-          })
+        Resolve
+          (Core
+             (Search_library
+                { who = Controller
+                ; filter = Any
+                ; to_zone = Battlefield
+                ; to_top = false
+                ; tapped = false
+                ; count = 1
+                ; reveal = false
+                ; optional = false
+                }))
     }
   in
   let search_basic_def =
     { (Dsl.Card_def.default ~name:"Snow Basic Fetch" ~coverage:Full) with
       spell =
-        Resolve (Search_library
-          { card_types = [ Land ]
-          ; basic_only = true
-          ; land_subtypes = None
-          ; to_zone = Battlefield
-          ; to_top = false
-          ; tapped = true
-          ; count = 1
-          })
+        Resolve
+          (Core
+             (Search_library
+                { who = Controller
+                ; filter = And [ Has_type Land; Basic ]
+                ; to_zone = Battlefield
+                ; to_top = false
+                ; tapped = true
+                ; count = 1
+                ; reveal = true
+                ; optional = false
+                }))
     }
   in
   let extra_defs =
@@ -2319,16 +2458,10 @@ let%expect_test "M1: Search_library permanent check (CR 304.4/307.4), Snow-Cover
   (* Put an Instant on top of library and a Snow-Covered Forest underneath *)
   let snow_forest = basic_land "Snow-Covered Forest" G in
   let top_instant =
-    mk_oracle
-      ~name:"Library Instant"
-      ~mana_cost:(Card.Mana_cost.make [ U ])
-      ~types:[ Instant ]
-      ()
+    mk_oracle ~name:"Library Instant" ~mana_cost:(Card.Mana_cost.make [ U ]) ~types:[ Instant ] ()
   in
-  ignore
-    (Cr_engine.Inspect.put_on_top_of_library eng ~owner:Seat_0 snow_forest : Cr_object.t);
-  ignore
-    (Cr_engine.Inspect.put_on_top_of_library eng ~owner:Seat_0 top_instant : Cr_object.t);
+  ignore (Cr_engine.Inspect.put_on_top_of_library eng ~owner:Seat_0 snow_forest : Cr_object.t);
+  ignore (Cr_engine.Inspect.put_on_top_of_library eng ~owner:Seat_0 top_instant : Cr_object.t);
   let bf_tutor =
     mk_oracle
       ~name:"Battlefield Tutor"
@@ -2357,8 +2490,7 @@ let%expect_test "M1: Search_library permanent check (CR 304.4/307.4), Snow-Cover
   (* Test basic_only=true finds Snow-Covered Forest specifically *)
   let eng2 = make_engine ~extra_defs () in
   Cr_engine.Inspect.set_phase eng2 ~active:Seat_0 Precombat_main;
-  ignore
-    (Cr_engine.Inspect.put_on_top_of_library eng2 ~owner:Seat_0 snow_forest : Cr_object.t);
+  ignore (Cr_engine.Inspect.put_on_top_of_library eng2 ~owner:Seat_0 snow_forest : Cr_object.t);
   let snow_fetch =
     mk_oracle
       ~name:"Snow Basic Fetch"
@@ -2381,20 +2513,22 @@ let%expect_test "M1: Search_library permanent check (CR 304.4/307.4), Snow-Cover
   let bad_search_def =
     { (Dsl.Card_def.default ~name:"Bad Instant Tutor" ~coverage:(Partial "search")) with
       spell =
-        Resolve (Search_library
-          { card_types = [ Instant ]
-          ; basic_only = false
-          ; land_subtypes = None
-          ; to_zone = Battlefield
-          ; to_top = false
-          ; tapped = false
-          ; count = 1
-          })
+        Resolve
+          (Core
+             (Search_library
+                { who = Controller
+                ; filter = Has_type Instant
+                ; to_zone = Battlefield
+                ; to_top = false
+                ; tapped = false
+                ; count = 1
+                ; reveal = true
+                ; optional = false
+                }))
     }
   in
   let validator_rejected =
-    Result.is_error
-      (Cr_card_validator.lint_card_def ~oracle:bad_search_oracle bad_search_def)
+    Result.is_error (Cr_card_validator.lint_card_def ~oracle:bad_search_oracle bad_search_def)
   in
   printf
     "instant_on_bf=%b snow_on_bf=%b snow_fetched=%b validator_rejected=%b\n"
@@ -2408,17 +2542,14 @@ let%expect_test "M1: Search_library permanent check (CR 304.4/307.4), Snow-Cover
     |}]
 ;;
 
-let%expect_test "M2 & L4: validator honesty downgrades, forbidden Brainstorm, list caps, \
-                 and sacrifice double-spend prevention"
+let%expect_test "M2 & L4: validator honesty downgrades, forbidden Gifts, list caps, and \
+                 sacrifice double-spend prevention"
   =
   let is_downgraded oracle def =
     match Cr_card_validator.lint_card_def ~oracle def with
     | Ok (sanitized, _warnings) -> not (Dsl.Coverage_tier.is_full sanitized.coverage)
     | Error errs ->
-      failwithf
-        "Expected Ok with downgrade, got Error: %s"
-        (String.concat ~sep:"; " errs)
-        ()
+      failwithf "Expected Ok with downgrade, got Error: %s" (String.concat ~sep:"; " errs) ()
   in
   let o_sac = mk_oracle ~name:"Sac Outlet" ~types:[ Artifact ] () in
   let d_sac =
@@ -2427,7 +2558,8 @@ let%expect_test "M2 & L4: validator honesty downgrades, forbidden Brainstorm, li
         [ { label = "Sac creature"
           ; cost = { Dsl.Activation_cost.empty with sacrifice_creatures = 1 }
           ; timing = Instant_speed
-          ; body = Draw 1
+          ; body = Core (Draw (Controller, Const 1))
+          ; resolution_text = None
           ; from_zone = Battlefield
           ; once_per_turn = false
           }
@@ -2441,7 +2573,8 @@ let%expect_test "M2 & L4: validator honesty downgrades, forbidden Brainstorm, li
         [ { label = "Discard"
           ; cost = { Dsl.Activation_cost.empty with discard_card = true }
           ; timing = Instant_speed
-          ; body = Draw 1
+          ; body = Core (Draw (Controller, Const 1))
+          ; resolution_text = None
           ; from_zone = Battlefield
           ; once_per_turn = false
           }
@@ -2452,46 +2585,58 @@ let%expect_test "M2 & L4: validator honesty downgrades, forbidden Brainstorm, li
   let d_nested_modal =
     { (Dsl.Card_def.default ~name:"Nested Modal Spell" ~coverage:Full) with
       spell =
-        Resolve (Sequence
-          [ Gain_life 1
-          ; Modal
-              { header = "Nested"
-              ; min_choices = 1
-              ; max_choices = 1
-              ; modes = [ "Draw", Draw 1; "Life", Gain_life 2 ]
-              }
-          ])
+        Resolve
+          (Core
+             (Sequence
+                [ Gain_life (Controller, Const 1)
+                ; Modal
+                    { presentation = `Printed
+                    ; header = "Nested"
+                    ; min_choices = 1
+                    ; max_choices = 1
+                    ; modes =
+                        [ "Draw", Draw (Controller, Const 1)
+                        ; "Life", Gain_life (Controller, Const 2)
+                        ]
+                    }
+                ]))
     }
   in
   let o_targeted_modal = mk_oracle ~name:"Targeted Modal Spell" ~types:[ Sorcery ] () in
   let d_targeted_modal =
     { (Dsl.Card_def.default ~name:"Targeted Modal Spell" ~coverage:Full) with
       spell =
-        Resolve (Modal
-          { header = "Targeted"
-          ; min_choices = 1
-          ; max_choices = 1
-          ; modes =
-              [ "Destroy", Destroy_target { target = `Creature Object_filter.Any; cant_regenerate = false }
-              ; "Draw", Draw 1
-              ]
-          })
+        Resolve
+          (Core
+             (Modal
+                { presentation = `Printed
+                ; header = "Targeted"
+                ; min_choices = 1
+                ; max_choices = 1
+                ; modes =
+                    [ ( "Destroy"
+                      , Move_object
+                          (Permanent
+                             (`Creature Object_filter.Any, Destroy { cant_regenerate = false })) )
+                    ; "Draw", Draw (Controller, Const 1)
+                    ]
+                }))
     }
   in
   let o_add_life = mk_oracle ~name:"Life Or Discard Spell" ~types:[ Sorcery ] () in
   let d_add_life =
     { (Dsl.Card_def.default ~name:"Life Or Discard Spell" ~coverage:Full) with
       additional_costs = [ Pay_life_or_discard { life = 3 } ]
-    ; spell = Resolve (Draw 2)
+    ; spell = Resolve (Core (Draw (Controller, Const 2)))
     }
   in
-  let o_brain = mk_oracle ~name:"Fake Brainstorm" ~types:[ Instant ] () in
-  let d_brain =
-    { (Dsl.Card_def.default ~name:"Fake Brainstorm" ~coverage:Full) with
-      spell = Resolve Brainstorm
+  let o_gifts = mk_oracle ~name:"Fake Gifts" ~types:[ Instant ] () in
+  let d_gifts =
+    { (Dsl.Card_def.default ~name:"Fake Gifts" ~coverage:Full) with
+      spell = Resolve (Special Gifts_ungiven)
     }
   in
-  (* L4: > 16 extra_keywords and > 16 Lord_buff.keywords rejected *)
+  (* L4. Reject more than 16 printed keywords or more than 16 modifications in one grant. *)
   let o_kw_cap = mk_oracle ~name:"Too Many Keywords" ~types:[ Creature ] () in
   let d_extra_kw_cap =
     { (Dsl.Card_def.default ~name:"Too Many Keywords" ~coverage:Full) with
@@ -2501,13 +2646,14 @@ let%expect_test "M2 & L4: validator honesty downgrades, forbidden Brainstorm, li
   let d_lord_kw_cap =
     { (Dsl.Card_def.default ~name:"Too Many Keywords" ~coverage:Full) with
       statics =
-        [ Lord_buff
-            { power = 1
-            ; toughness = 1
-            ; keywords = List.init 17 ~f:(fun _ -> Cr_keyword.Haste)
-            ; other_only = false
-            ; subtype = None
-            ; opp_only = false
+        [ Continuous_grant
+            { cond = Always
+            ; filter = And [ Has_type Creature; Controlled_by You ]
+            ; mods =
+                Modify_pt (Const 1, Const 1)
+                :: List.map
+                     (List.init 17 ~f:(fun _ -> Cr_keyword.Haste))
+                     ~f:(fun kw -> Dsl.Static_mod.Add_keyword kw)
             }
         ]
     }
@@ -2523,7 +2669,8 @@ let%expect_test "M2 & L4: validator honesty downgrades, forbidden Brainstorm, li
               ; sacrifice_artifacts = 1
               }
           ; timing = Instant_speed
-          ; body = Draw 1
+          ; body = Core (Draw (Controller, Const 1))
+          ; resolution_text = None
           ; from_zone = Battlefield
           ; once_per_turn = false
           }
@@ -2535,12 +2682,10 @@ let%expect_test "M2 & L4: validator honesty downgrades, forbidden Brainstorm, li
       activated =
         [ { label = "Sac self and creature"
           ; cost =
-              { Dsl.Activation_cost.empty with
-                sacrifice_self = true
-              ; sacrifice_creatures = 1
-              }
+              { Dsl.Activation_cost.empty with sacrifice_self = true; sacrifice_creatures = 1 }
           ; timing = Instant_speed
-          ; body = Draw 1
+          ; body = Core (Draw (Controller, Const 1))
+          ; resolution_text = None
           ; from_zone = Battlefield
           ; once_per_turn = false
           }
@@ -2558,8 +2703,7 @@ let%expect_test "M2 & L4: validator honesty downgrades, forbidden Brainstorm, li
     match Cr_engine.advance eng with
     | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
       List.exists choices ~f:(function
-        | Cast_spell { card_name; _ } ->
-          String.is_substring card_name ~substring:label_sub
+        | Cast_spell { card_name; _ } -> String.is_substring card_name ~substring:label_sub
         | _ -> false)
     | _ -> false
   in
@@ -2568,17 +2712,13 @@ let%expect_test "M2 & L4: validator honesty downgrades, forbidden Brainstorm, li
   (* 1 Treasure cannot pay BOTH {1} mana AND sacrifice_artifacts=1 *)
   let eng_t1 = make_engine ~extra_defs () in
   Cr_engine.Inspect.set_phase eng_t1 ~active:Seat_0 Precombat_main;
-  ignore
-    (Cr_engine.Inspect.put_on_battlefield eng_t1 ~owner:Seat_0 art_sac_oracle
-     : Cr_object.t);
+  ignore (Cr_engine.Inspect.put_on_battlefield eng_t1 ~owner:Seat_0 art_sac_oracle : Cr_object.t);
   ignore (Cr_engine.Inspect.put_on_battlefield eng_t1 ~owner:Seat_0 treasure_oracle : Cr_object.t);
   let one_treasure_can_activate = has_activate_choice eng_t1 "Pay 1 and sac artifact" in
   (* 2 Treasures CAN activate *)
   let eng_t2 = make_engine ~extra_defs () in
   Cr_engine.Inspect.set_phase eng_t2 ~active:Seat_0 Precombat_main;
-  ignore
-    (Cr_engine.Inspect.put_on_battlefield eng_t2 ~owner:Seat_0 art_sac_oracle
-     : Cr_object.t);
+  ignore (Cr_engine.Inspect.put_on_battlefield eng_t2 ~owner:Seat_0 art_sac_oracle : Cr_object.t);
   ignore (Cr_engine.Inspect.put_on_battlefield eng_t2 ~owner:Seat_0 treasure_oracle : Cr_object.t);
   ignore (Cr_engine.Inspect.put_on_battlefield eng_t2 ~owner:Seat_0 treasure_oracle : Cr_object.t);
   let two_treasures_can_activate = has_activate_choice eng_t2 "Pay 1 and sac artifact" in
@@ -2588,18 +2728,13 @@ let%expect_test "M2 & L4: validator honesty downgrades, forbidden Brainstorm, li
   in
   let eng_c1 = make_engine ~extra_defs () in
   Cr_engine.Inspect.set_phase eng_c1 ~active:Seat_0 Precombat_main;
-  ignore
-    (Cr_engine.Inspect.put_on_battlefield eng_c1 ~owner:Seat_0 dsc_oracle : Cr_object.t);
+  ignore (Cr_engine.Inspect.put_on_battlefield eng_c1 ~owner:Seat_0 dsc_oracle : Cr_object.t);
   let solo_creature_can_activate = has_activate_choice eng_c1 "Sac self and creature" in
-  let buddy_oracle =
-    mk_oracle ~name:"Sac Buddy" ~types:[ Creature ] ~power:1 ~toughness:1 ()
-  in
+  let buddy_oracle = mk_oracle ~name:"Sac Buddy" ~types:[ Creature ] ~power:1 ~toughness:1 () in
   let eng_c2 = make_engine ~extra_defs () in
   Cr_engine.Inspect.set_phase eng_c2 ~active:Seat_0 Precombat_main;
-  ignore
-    (Cr_engine.Inspect.put_on_battlefield eng_c2 ~owner:Seat_0 dsc_oracle : Cr_object.t);
-  ignore
-    (Cr_engine.Inspect.put_on_battlefield eng_c2 ~owner:Seat_0 buddy_oracle : Cr_object.t);
+  ignore (Cr_engine.Inspect.put_on_battlefield eng_c2 ~owner:Seat_0 dsc_oracle : Cr_object.t);
+  ignore (Cr_engine.Inspect.put_on_battlefield eng_c2 ~owner:Seat_0 buddy_oracle : Cr_object.t);
   let two_creatures_can_activate = has_activate_choice eng_c2 "Sac self and creature" in
   choose_and_resolve
     ~choose_option:(fun n -> List.init n ~f:Fn.id)
@@ -2616,14 +2751,14 @@ let%expect_test "M2 & L4: validator honesty downgrades, forbidden Brainstorm, li
       String.equal (Cr_object.physical_name o) "Sac Buddy")
   in
   printf
-    "dg_sac=%b dg_disc=%b dg_nested=%b dg_targeted=%b dg_addlife=%b rej_brain=%b \
-     rej_extra_kw=%b rej_lord_kw=%b t1_can=%b t2_can=%b c1_can=%b c2_can=%b both_gy=%b\n"
+    "dg_sac=%b dg_disc=%b dg_nested=%b dg_targeted=%b dg_addlife=%b rej_gifts=%b rej_extra_kw=%b \
+     rej_lord_kw=%b t1_can=%b t2_can=%b c1_can=%b c2_can=%b both_gy=%b\n"
     (is_downgraded o_sac d_sac)
     (is_downgraded o_disc d_disc)
     (is_downgraded o_nested_modal d_nested_modal)
     (is_downgraded o_targeted_modal d_targeted_modal)
     (is_downgraded o_add_life d_add_life)
-    (Result.is_error (Cr_card_validator.lint_card_def ~oracle:o_brain d_brain))
+    (Result.is_error (Cr_card_validator.lint_card_def ~oracle:o_gifts d_gifts))
     (Result.is_error (Cr_card_validator.lint_card_def ~oracle:o_kw_cap d_extra_kw_cap))
     (Result.is_error (Cr_card_validator.lint_card_def ~oracle:o_kw_cap d_lord_kw_cap))
     one_treasure_can_activate
@@ -2633,23 +2768,25 @@ let%expect_test "M2 & L4: validator honesty downgrades, forbidden Brainstorm, li
     both_in_gy;
   [%expect
     {|
-    dg_sac=true dg_disc=true dg_nested=true dg_targeted=true dg_addlife=true rej_brain=true rej_extra_kw=true rej_lord_kw=true t1_can=false t2_can=true c1_can=false c2_can=true both_gy=true
+    dg_sac=true dg_disc=true dg_nested=true dg_targeted=true dg_addlife=true rej_gifts=true rej_extra_kw=true rej_lord_kw=true t1_can=false t2_can=true c1_can=false c2_can=true both_gy=true
     |}]
 ;;
 
-let%expect_test "M4 & L1: Lord_buff tribal matching across Artifact_creature_type and \
+let%expect_test "M4 & L1: Continuous_grant subtype matching across Artifact_creature_type and \
                  Planeswalker Artifact/Enchantment guard"
   =
   let construct_lord_upper =
     { (Dsl.Card_def.default ~name:"Construct Lord Upper" ~coverage:Full) with
       statics =
-        [ Lord_buff
-            { power = 1
-            ; toughness = 1
-            ; keywords = [ Trample ]
-            ; other_only = false
-            ; subtype = Some (Creature_type "Construct")
-            ; opp_only = false
+        [ Continuous_grant
+            { cond = Always
+            ; filter =
+                And
+                  [ Has_type Creature
+                  ; Controlled_by You
+                  ; Has_subtype (Creature_type "Construct")
+                  ]
+            ; mods = Modify_pt (Const 1, Const 1) :: [ Add_keyword Trample ]
             }
         ]
     }
@@ -2657,13 +2794,15 @@ let%expect_test "M4 & L1: Lord_buff tribal matching across Artifact_creature_typ
   let construct_lord_lower =
     { (Dsl.Card_def.default ~name:"Construct Lord Lower" ~coverage:Full) with
       statics =
-        [ Lord_buff
-            { power = 2
-            ; toughness = 2
-            ; keywords = []
-            ; other_only = false
-            ; subtype = Some (Creature_type "construct")
-            ; opp_only = false
+        [ Continuous_grant
+            { cond = Always
+            ; filter =
+                And
+                  [ Has_type Creature
+                  ; Controlled_by You
+                  ; Has_subtype (Creature_type "construct")
+                  ]
+            ; mods = Modify_pt (Const 2, Const 2) :: []
             }
         ]
     }
@@ -2678,27 +2817,34 @@ let%expect_test "M4 & L1: Lord_buff tribal matching across Artifact_creature_typ
     { (Dsl.Card_def.default ~name:"Destroy Art Spell" ~coverage:Full) with
       spell =
         Resolve
-          (Destroy_target { target = `Permanent (Object_filter.Has_type Artifact); cant_regenerate = false })
+          (Core
+             (Move_object
+                (Permanent
+                   ( `Permanent (Object_filter.Has_type Artifact)
+                   , Destroy { cant_regenerate = false } ))))
     }
   in
   let destroy_ench_def =
     { (Dsl.Card_def.default ~name:"Destroy Ench Spell" ~coverage:Full) with
       spell =
         Resolve
-          (Destroy_target
-             { target = `Permanent (Object_filter.Has_type Enchantment); cant_regenerate = false })
+          (Core
+             (Move_object
+                (Permanent
+                   ( `Permanent (Object_filter.Has_type Enchantment)
+                   , Destroy { cant_regenerate = false } ))))
     }
   in
   let wipe_art_ench_def =
     { (Dsl.Card_def.default ~name:"Bane of Artifacts" ~coverage:Full) with
       spell =
-        Resolve (Board_wipe_by_types
-          { types = [ Artifact; Enchantment ]
-          ; exile = false
-          ; opp_only = false
-          ; exclude_self = false
-          ; max_mv = None
-          })
+        Resolve
+          (Core
+             (Move_matching
+                { from_zone = `Battlefield
+                ; filter = Or [ Has_type Artifact; Has_type Enchantment ]
+                ; destination = Destroy { cant_regenerate = false }
+                }))
     }
   in
   let extra_defs =
@@ -2725,9 +2871,11 @@ let%expect_test "M4 & L1: Lord_buff tribal matching across Artifact_creature_typ
          ~toughness:1
          ())
   in
-  construct.copy_of <-
-    Some (Printed_characteristics.of_oracle
-            ~subtypes:[ Artifact_creature_type "Construct" ] (Cr_object.For_view.oracle construct));
+  construct.copy_of
+  <- Some
+       (Printed_characteristics.of_oracle
+          ~subtypes:[ Artifact_creature_type "Construct" ]
+          (Cr_object.For_view.oracle construct));
   ignore
     (Cr_engine.Inspect.put_on_battlefield
        eng
@@ -2807,8 +2955,7 @@ let%expect_test "M4 & L1: Lord_buff tribal matching across Artifact_creature_typ
          Ids.Card_instance_id.equal o.id construct.id))
   in
   printf
-    "construct_pt=(%d,%d) trample=%b pw_by_art=%b pw_by_ench=%b pw_survived=%b \
-     construct_wiped=%b\n"
+    "construct_pt=(%d,%d) trample=%b pw_by_art=%b pw_by_ench=%b pw_survived=%b construct_wiped=%b\n"
     (fst construct_pt)
     (snd construct_pt)
     construct_has_trample
@@ -2946,8 +3093,8 @@ let%expect_test "M-NEW-1: Pathway Land // Land MDFC offers both front Red and ba
     |}]
 ;;
 
-let%expect_test "M-NEW-2: validate_card_def rejects permanent \
-                 spell bodies, flashback, overload and non-Aura enchant filters"
+let%expect_test "M-NEW-2: validate_card_def rejects permanent spell bodies, flashback, overload \
+                 and non-Aura enchant filters"
   =
   let perm_oracle =
     mk_oracle
@@ -2963,13 +3110,16 @@ let%expect_test "M-NEW-2: validate_card_def rejects permanent \
     Result.is_error
       (Cr_engine.validate_card_def
          ~oracle:perm_oracle
-         { base_perm with spell = Resolve (Draw 1) })
+         { base_perm with spell = Resolve (Core (Draw (Controller, Const 1))) })
   in
   let rej_tgt =
     Result.is_error
       (Cr_engine.validate_card_def
          ~oracle:perm_oracle
-         { base_perm with spell = Resolve (Require_target (`Damageable (Player_rel.Any, Object_filter.Any))) })
+         { base_perm with
+           spell =
+             Resolve (Core (Require_target (`Damageable (Player_rel.Any, Object_filter.Any))))
+         })
   in
   let rej_fb =
     Result.is_error
@@ -2981,7 +3131,16 @@ let%expect_test "M-NEW-2: validate_card_def rejects permanent \
     Result.is_error
       (Cr_engine.validate_card_def
          ~oracle:perm_oracle
-         { base_perm with alt_costs = [ Overload { cost = Cr_mana_cost.make ~generic:3 [ G ]; body = Dsl.Untargeted_effect.create (Draw 2) |> Result.ok_or_failwith } ] })
+         { base_perm with
+           alt_costs =
+             [ Overload
+                 { cost = Cr_mana_cost.make ~generic:3 [ G ]
+                 ; body =
+                     Dsl.Untargeted_effect.create (Core (Draw (Controller, Const 2)))
+                     |> Result.ok_or_failwith
+                 }
+             ]
+         })
   in
   let non_aura_ench = mk_oracle ~name:"Plain Enchantment" ~types:[ Enchantment ] () in
   let rej_non_aura_ench =
@@ -2996,7 +3155,10 @@ let%expect_test "M-NEW-2: validate_card_def rejects permanent \
     Result.is_error
       (Cr_engine.validate_card_def
          ~oracle:perm_oracle
-         { base_perm with subtypes = [ Aura ]; spell = Permanent_aura { enchant = `Creature Object_filter.Any } })
+         { base_perm with
+           subtypes = [ Aura ]
+         ; spell = Permanent_aura { enchant = `Creature Object_filter.Any }
+         })
   in
   let valid_aura_sub =
     Result.is_ok
@@ -3044,14 +3206,18 @@ let%expect_test "M-NEW-3: Instant-speed targeted Flashback (Ancient Grudge) + CR
     { (Dsl.Card_def.default ~name:"Compiled Ancient Grudge" ~coverage:Full) with
       spell =
         Resolve
-          (Destroy_target { target = `Permanent (Object_filter.Has_type Artifact); cant_regenerate = false })
+          (Core
+             (Move_object
+                (Permanent
+                   ( `Permanent (Object_filter.Has_type Artifact)
+                   , Destroy { cant_regenerate = false } ))))
     ; alt_costs = [ Flashback (Cr_mana_cost.make [ G ]) ]
     }
   in
   let x_burn_def =
     { (Dsl.Card_def.default ~name:"Compiled Flashback Blaze" ~coverage:Full) with
       mana_cost_override = Some (Cr_mana_cost.make ~x_count:1 [ R ])
-    ; spell = Resolve (Deal_damage_x_to_target (`Player Player_rel.Opponent))
+    ; spell = Resolve (Core (Deal_damage (Target (`Player Player_rel.Opponent), X)))
     ; alt_costs = [ Flashback (Cr_mana_cost.make ~x_count:1 [ R; R ]) ]
     }
   in
@@ -3074,8 +3240,7 @@ let%expect_test "M-NEW-3: Instant-speed targeted Flashback (Ancient Grudge) + CR
       [ "Compiled Ancient Grudge", grudge_def; "Compiled Flashback Blaze", x_burn_def ]
     |> Dsl.normalize_extra_defs
   in
-  (* 1. Zero artifacts on battlefield: Ancient Grudge Flashback MUST NOT be offered (CR
-        601.2c) *)
+  (* 1. Zero artifacts on battlefield: Ancient Grudge Flashback MUST NOT be offered (CR 601.2c) *)
   let eng1 = make_engine ~extra_defs () in
   Cr_engine.Inspect.set_phase eng1 ~active:Seat_0 Precombat_main;
   let gr1 = Cr_engine.Inspect.put_in_graveyard eng1 ~owner:Seat_0 grudge_oracle in
@@ -3088,8 +3253,8 @@ let%expect_test "M-NEW-3: Instant-speed targeted Flashback (Ancient Grudge) + CR
         | _ -> false)
     | _ -> failwith "expected priority"
   in
-  (* 2. On opponent's turn (active = Seat_1), after Seat_1 passes priority to Seat_0,
-     Seat_0 CAN flashback Instant Ancient Grudge targeting Seat_1's artifact! *)
+  (* 2. On opponent's turn (active = Seat_1), after Seat_1 passes priority to Seat_0, Seat_0 CAN
+     flashback Instant Ancient Grudge targeting Seat_1's artifact! *)
   let eng2 = make_engine ~extra_defs () in
   Cr_engine.Inspect.set_phase eng2 ~active:Seat_1 Precombat_main;
   let opp_art =
@@ -3103,8 +3268,7 @@ let%expect_test "M-NEW-3: Instant-speed targeted Flashback (Ancient Grudge) + CR
   (* Seat_1 passes priority so Seat_0 receives priority on opponent's turn *)
   (match Cr_engine.advance eng2 with
    | Needs_decision { seat = Seat_1; prompt = Priority _; _ } ->
-     Cr_engine.apply_action eng2 Seat_1 (Pass { standing_yield = None })
-     |> Result.ok_or_failwith
+     Cr_engine.apply_action eng2 Seat_1 (Pass { standing_yield = None }) |> Result.ok_or_failwith
    | _ -> failwith "expected Seat_1 priority");
   choose_and_resolve eng2 Seat_0 ~f:(function
     | Cast_spell { card_id; card_name; target = Some (Permanent tid); _ } ->
@@ -3137,8 +3301,7 @@ let%expect_test "M-NEW-3: Instant-speed targeted Flashback (Ancient Grudge) + CR
   (* Choose X = 3 (first option, highest X) *)
   (match Cr_engine.advance eng3 with
    | Needs_decision { seat = Seat_0; prompt = Choose_options _; _ } ->
-     Cr_engine.apply_action eng3 Seat_0 (Choose_option_indices [ 0 ])
-     |> Result.ok_or_failwith
+     Cr_engine.apply_action eng3 Seat_0 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith
    | _ -> failwith "expected Choose_options for X");
   Cr_engine.Inspect.resolve_all_stack eng3;
   let opp_life_after_x = Cr_engine.Inspect.life eng3 Seat_1 in
@@ -3147,8 +3310,7 @@ let%expect_test "M-NEW-3: Instant-speed targeted Flashback (Ancient Grudge) + CR
   Cr_engine.invariant eng2;
   Cr_engine.invariant eng3;
   printf
-    "offered_no_art=%b opp_art_destroyed=%b grudge_exiled=%b opp_life_after_x=%d \
-     xb_exiled=%b\n"
+    "offered_no_art=%b opp_art_destroyed=%b grudge_exiled=%b opp_life_after_x=%d xb_exiled=%b\n"
     offered_with_no_artifacts
     opp_art_destroyed
     grudge_exiled
@@ -3160,8 +3322,8 @@ let%expect_test "M-NEW-3: Instant-speed targeted Flashback (Ancient Grudge) + CR
     |}]
 ;;
 
-let%expect_test "M-NEW-4: residual auto-pick honesty downgrades and forbidden \
-                 card-specific Mana_ability_spec variants"
+let%expect_test "M-NEW-4: residual auto-pick honesty downgrades and forbidden card-specific \
+                 Mana_ability_spec variants"
   =
   let is_downgraded oracle def =
     match Cr_engine.validate_card_def ~oracle def with
@@ -3174,8 +3336,7 @@ let%expect_test "M-NEW-4: residual auto-pick honesty downgrades and forbidden \
     match Cr_engine.validate_card_def ~oracle def with
     | Ok (sanitized, warnings) ->
       Dsl.Coverage_tier.is_full sanitized.coverage && List.is_empty warnings
-    | Error errs ->
-      failwithf "Expected Ok full, got Error: %s" (String.concat ~sep:"; " errs) ()
+    | Error errs -> failwithf "Expected Ok full, got Error: %s" (String.concat ~sep:"; " errs) ()
   in
   let o_counter = mk_oracle ~name:"Mana Leak Test" ~types:[ Instant ] () in
   let dg_unless_pay =
@@ -3184,12 +3345,8 @@ let%expect_test "M-NEW-4: residual auto-pick honesty downgrades and forbidden \
       { (Dsl.Card_def.default ~name:"Mana Leak Test" ~coverage:Full) with
         spell =
           Resolve
-            (Counter_target_spell
-               { target = `Spell Object_filter.Any
-               ; unless_pay = Some 2
-               ; give_tokens = None
-               ; arcane_denial = false
-               })
+            (Core
+               (Counter_spell { target = `Spell Object_filter.Any; unless_pay = Some (Const 2) }))
       }
   in
   let full_hard_counter =
@@ -3197,13 +3354,7 @@ let%expect_test "M-NEW-4: residual auto-pick honesty downgrades and forbidden \
       o_counter
       { (Dsl.Card_def.default ~name:"Mana Leak Test" ~coverage:Full) with
         spell =
-          Resolve
-            (Counter_target_spell
-               { target = `Spell Object_filter.Any
-               ; unless_pay = None
-               ; give_tokens = None
-               ; arcane_denial = false
-               })
+          Resolve (Core (Counter_spell { target = `Spell Object_filter.Any; unless_pay = None }))
       }
   in
   let tok : Dsl.Token_spec.t =
@@ -3223,14 +3374,18 @@ let%expect_test "M-NEW-4: residual auto-pick honesty downgrades and forbidden \
     is_downgraded
       o_tok
       { (Dsl.Card_def.default ~name:"Give Token Test" ~coverage:Full) with
-        spell = Resolve (Create_tokens { token = tok; count = 1; recipient = `Player Player_rel.Opponent })
+        spell =
+          Resolve
+            (Core
+               (Create_token
+                  { who = Target (`Player Player_rel.Opponent); token = tok; count = Const 1 }))
       }
   in
   let full_for_self =
     stays_full
       o_tok
       { (Dsl.Card_def.default ~name:"Give Token Test" ~coverage:Full) with
-        spell = Resolve (Create_tokens { token = tok; count = 1; recipient = `Controller })
+        spell = Resolve (Core (Create_token { who = Controller; token = tok; count = Const 1 }))
       }
   in
   let o_untap = mk_oracle ~name:"Frantic Untap Test" ~types:[ Instant ] () in
@@ -3238,7 +3393,11 @@ let%expect_test "M-NEW-4: residual auto-pick honesty downgrades and forbidden \
     is_downgraded
       o_untap
       { (Dsl.Card_def.default ~name:"Frantic Untap Test" ~coverage:Full) with
-        spell = Resolve (Untap_lands 2)
+        spell =
+          Resolve
+            (Core
+               (Tap_or_untap
+                  { target = Matching (Has_type Land); action = `Untap; up_to = Some 2 }))
       }
   in
   let o_sac_tok = mk_oracle ~name:"Treasure Sac Test" ~types:[ Artifact ] () in
@@ -3248,12 +3407,12 @@ let%expect_test "M-NEW-4: residual auto-pick honesty downgrades and forbidden \
       { (Dsl.Card_def.default ~name:"Treasure Sac Test" ~coverage:Full) with
         activated =
           [ { label = "Sac Treasure"
-            ; cost =
-                { Dsl.Activation_cost.empty with sacrifice_token_named = Some "Treasure" }
+            ; cost = { Dsl.Activation_cost.empty with sacrifice_token_named = Some "Treasure" }
             ; timing = Instant_speed
             ; once_per_turn = false
+            ; resolution_text = None
             ; from_zone = Battlefield
-            ; body = Draw 1
+            ; body = Core (Draw (Controller, Const 1))
             }
           ]
       }
@@ -3323,16 +3482,21 @@ let%expect_test "M-NEW-5: shock/bolt ETB, Delve/Retrace/Soulbond/targeted Storm,
     payment_is_full
       o_mdfc
       { (Dsl.Card_def.default ~name:"Bolt MDFC Test" ~coverage:Full) with
-        spell = Resolve (Draw 1)
-      ; faces = Modal_land
-          { name = "Bolt Back"; colors = [ U ]; etb = Bolt_pay_3_life
-          ; land_types = []; is_legendary = false
-          ; oracle_text = "As this land enters, you may pay 3 life. If you don't, it enters tapped.\n{T}: Add {U}." }
+        spell = Resolve (Core (Draw (Controller, Const 1)))
+      ; faces =
+          Modal_land
+            { name = "Bolt Back"
+            ; colors = [ U ]
+            ; etb = Bolt_pay_3_life
+            ; land_types = []
+            ; is_legendary = false
+            ; oracle_text =
+                "As this land enters, you may pay 3 life. If you don't, it enters tapped.\n\
+                 {T}: Add {U}."
+            }
       }
   in
-  let o_delve =
-    mk_oracle ~name:"Gurmag Angler" ~types:[ Creature ] ~power:5 ~toughness:5 ()
-  in
+  let o_delve = mk_oracle ~name:"Gurmag Angler" ~types:[ Creature ] ~power:5 ~toughness:5 () in
   let dg_delve =
     is_downgraded
       o_delve
@@ -3346,12 +3510,10 @@ let%expect_test "M-NEW-5: shock/bolt ETB, Delve/Retrace/Soulbond/targeted Storm,
       o_retrace
       { (Dsl.Card_def.default ~name:"Retrace Test" ~coverage:Full) with
         extra_keywords = [ Retrace ]
-      ; spell = Resolve (Draw 1)
+      ; spell = Resolve (Core (Draw (Controller, Const 1)))
       }
   in
-  let o_soulbond =
-    mk_oracle ~name:"Soulbond Test" ~types:[ Creature ] ~power:2 ~toughness:2 ()
-  in
+  let o_soulbond = mk_oracle ~name:"Soulbond Test" ~types:[ Creature ] ~power:2 ~toughness:2 () in
   let dg_soulbond =
     is_downgraded
       o_soulbond
@@ -3365,7 +3527,10 @@ let%expect_test "M-NEW-5: shock/bolt ETB, Delve/Retrace/Soulbond/targeted Storm,
       o_storm
       { (Dsl.Card_def.default ~name:"Storm Test" ~coverage:Full) with
         extra_keywords = [ Storm ]
-      ; spell = Resolve (Deal_damage_to_target (`Damageable (Player_rel.Any, Object_filter.Any), 1))
+      ; spell =
+          Resolve
+            (Core
+               (Deal_damage (Target (`Damageable (Player_rel.Any, Object_filter.Any)), Const 1)))
       }
   in
   let full_untargeted_storm =
@@ -3373,7 +3538,7 @@ let%expect_test "M-NEW-5: shock/bolt ETB, Delve/Retrace/Soulbond/targeted Storm,
       o_storm
       { (Dsl.Card_def.default ~name:"Storm Test" ~coverage:Full) with
         extra_keywords = [ Storm ]
-      ; spell = Resolve (Gain_life 2)
+      ; spell = Resolve (Core (Gain_life (Controller, Const 2)))
       }
   in
   let o_exch = mk_oracle ~name:"Exchange Test" ~types:[ Sorcery ] () in
@@ -3381,7 +3546,14 @@ let%expect_test "M-NEW-5: shock/bolt ETB, Delve/Retrace/Soulbond/targeted Storm,
     is_downgraded
       o_exch
       { (Dsl.Card_def.default ~name:"Exchange Test" ~coverage:Full) with
-        spell = Resolve (Exchange_control_targets (`Permanent (Object_filter.Controlled_by You)))
+        spell =
+          Resolve
+            (Core
+               (Change_control
+                  { control = Exchange (`Permanent (Object_filter.Controlled_by You))
+                  ; duration = Permanent_indefinite
+                  ; on_change = None
+                  }))
       }
   in
   let o_perm = mk_oracle ~name:"Static Test" ~types:[ Artifact ] () in
@@ -3396,22 +3568,18 @@ let%expect_test "M-NEW-5: shock/bolt ETB, Delve/Retrace/Soulbond/targeted Storm,
     Result.is_error
       (Cr_engine.validate_card_def
          ~oracle:o_exch
-         { (Dsl.Card_def.default ~name:"Exchange Test" ~coverage:Full) with
-           spell = Resolve eff
-         })
+         { (Dsl.Card_def.default ~name:"Exchange Test" ~coverage:Full) with spell = Resolve eff })
   in
   let rej_static st =
     Result.is_error
       (Cr_engine.validate_card_def
          ~oracle:o_perm
-         { (Dsl.Card_def.default ~name:"Static Test" ~coverage:Full) with
-           statics = [ st ]
-         })
+         { (Dsl.Card_def.default ~name:"Static Test" ~coverage:Full) with statics = [ st ] })
   in
   printf
-    "full_shock=%b full_bolt_mdfc=%b dg_delve=%b dg_retrace=%b dg_soulbond=%b \
-     dg_tgt_storm=%b full_untgt_storm=%b dg_exchange=%b dg_enters_opp=%b rej_donate=%b \
-     rej_chimes=%b rej_urza=%b rej_darksteel=%b rej_moon=%b\n"
+    "full_shock=%b full_bolt_mdfc=%b dg_delve=%b dg_retrace=%b dg_soulbond=%b dg_tgt_storm=%b \
+     full_untgt_storm=%b dg_exchange=%b dg_enters_opp=%b rej_donate=%b rej_draw=%b rej_urza=%b \
+     rej_mirror=%b rej_prevent=%b\n"
     full_shock
     full_bolt_mdfc
     dg_delve
@@ -3421,14 +3589,14 @@ let%expect_test "M-NEW-5: shock/bolt ETB, Delve/Retrace/Soulbond/targeted Storm,
     full_untargeted_storm
     dg_exchange
     dg_enters_opp
-    (rej_eff Donate_self_to_right_and_roll_d4_treasures)
-    (rej_static Victory_chimes_untap)
-    (rej_static Urza_artifacts_tap_for_blue)
-    (rej_static Darksteel_mutation_aura)
-    (rej_static Imprisoned_in_the_moon_aura);
+    (rej_eff (Special Falcon_give))
+    (rej_static (Special Opponent_combat_draw))
+    (rej_static (Special Urza_artifacts_tap_for_blue))
+    (rej_static (Special Mirror_turn_draw_and_life))
+    (rej_static (Special Prevent_damage_and_donate));
   [%expect
     {|
-    full_shock=true full_bolt_mdfc=true dg_delve=true dg_retrace=true dg_soulbond=true dg_tgt_storm=true full_untgt_storm=true dg_exchange=true dg_enters_opp=true rej_donate=true rej_chimes=true rej_urza=true rej_darksteel=true rej_moon=true
+    full_shock=true full_bolt_mdfc=true dg_delve=true dg_retrace=true dg_soulbond=true dg_tgt_storm=true full_untgt_storm=true dg_exchange=true dg_enters_opp=true rej_donate=true rej_draw=true rej_urza=true rej_mirror=true rej_prevent=true
     |}]
 ;;
 

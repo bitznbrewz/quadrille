@@ -37,12 +37,7 @@ module Modification : sig
     | Add_color of Card.Color.t
     | Remove_all_abilities
     | Add_keyword of Cr_keyword.t
-    | Grant_tap_colorless
-    | Grant_sokratic_dialogue
-    | Grant_switch_pt
-    | Grant_mantle_pump
-    | Grant_free_equip
-    | Grant_paired_damage_draw
+    | Grant_ability of Granted_ability.t
     | Cant_attack_seat of Seat.t
     | Cant_block
     | Set_cda_pt of int * int

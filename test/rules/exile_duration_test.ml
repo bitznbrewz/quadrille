@@ -101,9 +101,9 @@ let%test_unit "CR 611.2a. A land and spell remain playable on the first extra tu
     |> Option.value_exn
   in
   act t Seat_0 (Choose_legal_index { index; mana_constraint = None });
-  assert (Zone.equal forest.zone Battlefield && Option.is_none forest.exiled_playable_by);
+  assert (Zone.equal forest.zone Battlefield && not (I.has_play_permission t Seat_0 forest));
   cast t Seat_0 opt;
-  assert (Zone.equal opt.zone Stack && Option.is_none opt.exiled_playable_by);
+  assert (Zone.equal opt.zone Stack && not (I.has_play_permission t Seat_0 opt));
   I.check_hidden_info_invariant t
 ;;
 
@@ -123,7 +123,9 @@ let%test_unit "CR 514.2–3. Cleanup priority comes after this-turn access expir
 
 let%test_unit "CR 608.2c. Jeska's Will keeps saved indices and resolves in printed order" =
   (match (Cr_card_dsl.lookup (from_catalog "Jeska's Will")).spell with
-   | Resolve (Modal { modes = [ (_, Jeska_mana); (_, Impulse_exile _) ]; _ }) -> ()
+   | Resolve (Core (Modal
+       { modes = [ (_, Add_mana { amount = Target_hand_size _; _ }); (_, Exile_impulse _) ]
+       ; presentation = `Reversed; _ })) -> ()
    | _ -> failwith "Expected printed order for both modes");
   List.iter [ false; true ] ~f:(fun both ->
     let t = engine () in
@@ -158,7 +160,9 @@ let%test_unit "CR 608.2c. Jeska's Will keeps saved indices and resolves in print
 
 let warp ?(protect = false) ?(blink = false) () =
   let name = "Blink" in
-  let def = Ability_target_test.spell name (Flicker_target (`Permanent Object_filter.Any)) in
+  let def =
+    Ability_target_test.spell name (Core (Move_object (Flicker (`Permanent Object_filter.Any))))
+  in
   let t = engine ~extra_defs:(String.Map.singleton name def) () in
   List.iter Seat.all ~f:(fun owner ->
     ignore (I.put_on_battlefield t ~owner (from_catalog "Reliquary Tower") : Cr_object.t));
@@ -167,8 +171,7 @@ let warp ?(protect = false) ?(blink = false) () =
   let tp = if protect then Some (hand "Teferi's Protection") else None in
   let trick =
     if blink
-    then
-      Some (I.put_in_hand t ~owner:Seat_0 (Cr_rules_test.mk_card ~types:[ Instant ] name))
+    then Some (I.put_in_hand t ~owner:Seat_0 (Cr_rules_test.mk_card ~types:[ Instant ] name))
     else None
   in
   I.add_mana t Seat_0 (Color W) (if protect then 4 else 1);
@@ -240,17 +243,17 @@ let%test_unit "CR 400.7. Warp permits a later cast and the permission ends on le
   =
   let t, h = warp () in
   check_warp_trigger t Seat_0 true;
-  assert (Zone.equal h.zone Exile && Option.is_none h.exiled_playable_by);
+  assert (Zone.equal h.zone Exile && not (I.has_play_permission t Seat_0 h));
   seek t Seat_1 Upkeep;
-  assert (Option.is_some h.exiled_playable_by);
+  assert (I.has_play_permission t Seat_0 h);
   seek t Seat_0 Precombat_main;
   assert (Option.is_none (cast_index (priority t Seat_0) h));
   I.add_mana t Seat_0 (Color W) 3;
   I.set_phase t ~active:Seat_0 Precombat_main;
   assert (Option.is_none (Cr_rules_test.Activation_test.find t h "Warp"));
   cast t Seat_0 h;
-  assert (Zone.equal h.zone Stack && Option.is_none h.exiled_playable_by);
+  assert (Zone.equal h.zone Stack && not (I.has_play_permission t Seat_0 h));
   settle t;
-  assert (Zone.equal h.zone Battlefield && Option.is_none h.exiled_playable_by);
+  assert (Zone.equal h.zone Battlefield && not (I.has_play_permission t Seat_0 h));
   check_warp_trigger t Seat_0 false
 ;;

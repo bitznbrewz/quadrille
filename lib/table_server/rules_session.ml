@@ -1585,13 +1585,10 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
 ;;
 
 let mana_pool_to_alist (mp : Cr_types.Mana_pool.t) : (string * int) list =
-  [ "W", mp.w
-  ; "U", mp.u
-  ; "B", mp.b
-  ; "R", mp.r + mp.persistent_r
-  ; "G", mp.g
-  ; "C", mp.c
-  ]
+  List.map Cr_types.Mana_symbol.[ Color W; Color U; Color B; Color R; Color G; Colorless ]
+    ~f:(fun sym ->
+      let label = match sym with Color c -> Quadrille_protocol.Card.Color.to_symbol c | Colorless -> "C" in
+      label, Cr_types.Mana_pool.get mp sym)
   |> List.filter ~f:(fun (_, n) -> n > 0)
 ;;
 

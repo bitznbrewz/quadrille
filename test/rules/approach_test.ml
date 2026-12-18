@@ -42,7 +42,7 @@ let%test_unit "CR 400.3, 401.7: The Great Work puts Approach into its owner's li
       (library t Seat_0);
     [%test_eq: int] 47 (I.life t Seat_0);
     let saga = I.put_on_battlefield t ~owner:Seat_0 (from_catalog "Urabrask") in
-    saga.copy_of <- Some (Cr_card_dsl.Face_def.transform Great_work saga.printed);
+    Audit_scenario.set_reverse_face saga;
     saga.last_lore <- 2;
     Cr_object.add_counters saga (Generic "Lore") 3;
     I.run_sbas_and_flush_triggers t;

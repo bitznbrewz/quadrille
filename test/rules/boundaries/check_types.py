@@ -9,7 +9,7 @@ import tempfile
 compiler, interfaces = sys.argv[1:]
 preamble = """open Quadrille_rules
 open Cr_types
-open Cr_card_dsl.Effect
+open Cr_card_dsl.Core_effect
 """
 
 
@@ -29,25 +29,65 @@ def check(path, source, expected=None):
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / "Probe.ml"
     check(path, """
-let _ = Deal_damage_to_target (`Creature (Controlled_by Opponent), 1)
-let _ = Target_player_draws (`Player You, 1)
-let _ = Return_gy_card_to_hand (`Own_gy_card Any)
-let _ = Reanimate_gy_card {target = `Gy_permanent Any; tapped = false; lose_mv_life = false}
+let _ = Deal_damage (Target (`Creature (Controlled_by Opponent)), Const 1)
+let _ = Draw (Target (`Player You), Const 1)
+let _ = Move_object (From_graveyard (`Own_gy_card Any, `Hand))
+let _ = Move_object (Reanimate {target = `Gy_permanent Any; tapped = false})
 let _ = Cr_card_dsl.Spell.Permanent_aura {enchant = `Permanent Any}
+let _ = Cr_card_dsl.Effect.Special Chaos_warp
+let _ = Cr_card_dsl.Effect.Core (Sequence [May (Draw (Controller, X))])
+let grant : Continuous_grant.t =
+  {cond = Always; filter = Attached_to_source;
+   mods = [Remove_all_abilities; Set_base_pt (Const 1, Const 1)]}
+let _ = Cr_card_dsl.Static_def.Continuous_grant grant
+let _ = Token_ability.Continuous_grant grant
+let _ = Schedule_delayed_trigger
+  {step = Upkeep; whose = Any; controller = Controller; source_zone = None;
+   label = "Later"; body = Draw (Controller, Const 1)}
 let read_object (o : Cr_object.t) : Printed_characteristics.t = o.printed
 let read_evaluated (e : Evaluated_characteristics.t) = e.types, e.subtypes, e.power, e.keywords
 """)
     for expression, domain in [
-        ("Deal_damage_to_target (`No_target, 2)", "damageable"),
-        ("Deal_damage_to_target (`Spell Object_filter.Any, 2)", "damageable"),
-        ("Deal_damage_to_target (`Permanent Object_filter.Any, 2)", "damageable"),
-        ("Target_player_draws (`Permanent Object_filter.Any, 1)", "player"),
-        ("Target_player_draws (`Damageable (Player_rel.Any, Object_filter.Any), 1)", "player"),
-        ("Return_gy_card_to_hand (`Gy_card Object_filter.Any)", "own_gy_card"),
-        ("Reanimate_gy_card {target = `Gy_card Object_filter.Any; tapped = false; lose_mv_life = false}", "gy_permanent"),
+        ("Deal_damage (Target `No_target, Const 2)", "damageable"),
+        ("Deal_damage (Target (`Spell Object_filter.Any), Const 2)", "damageable"),
+        ("Deal_damage (Target (`Permanent Object_filter.Any), Const 2)", "damageable"),
+        ("Draw (Target (`Permanent Object_filter.Any), Const 1)", "player"),
+        ("Draw (Target (`Damageable (Player_rel.Any, Object_filter.Any)), Const 1)", "player"),
+        ("Move_object (From_graveyard (`Gy_card Object_filter.Any, `Hand))", "own_gy_card"),
+        ("Move_object (Reanimate {target = `Gy_card Object_filter.Any; tapped = false})", "gy_permanent"),
+        ("Grant_play_permission {cards = Graveyard_card (`Gy_card Object_filter.Any); lands = false; duration = While_in_zone; free_cast = true; stack_exit = Normal}", "own_gy_card"),
+        ("Move_object (Permanent (`Player Player_rel.Any, Exile))", "permanent"),
+        ("Apply_continuous {target = Target (`Spell Object_filter.Any); mods = [Cant_block]; duration = Until_end_of_turn}", "permanent"),
+        ("Discard {who = Target (`Creature Object_filter.Any); count = Const 1; filter = Any}", "player"),
         ("Cr_card_dsl.Spell.Permanent_aura {enchant = `Player Player_rel.Any}", "permanent"),
     ]:
         check(path, "let _ = " + expression, "Target_spec." + domain)
+    check(path, "let _ = Counter_spell {target = `Creature Object_filter.Any; unless_pay = None}",
+          "does not allow tag(s) `Creature")
+    # A built-in can select the outer wrapper. An instruction, including a
+    # future trigger or Saga chapter, can never hide a quarantined operation.
+    for expression in [
+        "Cr_card_dsl.Effect.Core (Special Chaos_warp)",
+        "Sequence [Special Chaos_warp]",
+        "May (Cr_card_dsl.Special_effect.Chaos_warp)",
+        "If {cond = Check Always; then_ = Nop; else_ = Special Chaos_warp}",
+        'Modal {header = "Pick"; presentation = `Printed; min_choices = 1; max_choices = 1; modes = ["One", Special Chaos_warp]}',
+        'Schedule_delayed_trigger {step = Upkeep; whose = Any; controller = Controller; source_zone = None; label = "Later"; body = Special Chaos_warp}',
+        "Cr_card_dsl.Static_def.Saga_chapters [Special Chaos_warp]",
+    ]:
+        check(path, "let _ = " + expression, "Core_effect.t")
+    check(path, "let _ = Cr_card_dsl.Core_effect.Special Chaos_warp", "Unbound constructor")
+    check(path, "let _ = Cr_card_dsl.Static_def.Continuous_grant "
+          "{cond = Always; filter = Self; mods = [Special Krrik_phyrexian_black]}",
+          "Static_mod.t")
+    for typ, removed in [
+        ("Cr_object.t", ["exiled_playable_by", "designation", "chosen_label", "cant_block_this_turn", "cant_be_blocked_this_turn"]),
+        ("Evaluated_characteristics.t", ["mantle_pump", "free_equip", "paired_damage_draw",
+                                          "extra_mana_ability_colorless", "sokratic_dialogue", "can_switch_pt"]),
+        ("Mana_pool.t", ["persistent_r"]),
+    ]:
+        for field in removed:
+            check(path, f"let read (o : {typ}) = o.{field}", f"no field {field}")
     check(path, "let read_object (o : Cr_object.t) = o.oracle.types", "no field oracle")
     check(path, "let read_object (o : Cr_object.t) : Evaluated_characteristics.t = o.printed",
           "Printed_characteristics.t")

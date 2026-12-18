@@ -117,7 +117,7 @@ let%test_unit "CR 603.3b. Finish targeting in APNAP order, then stack the ward i
     Ability_target_test.trigger
       name
       (Cr_card_dsl.Trigger_event.enters (And [ Has_type Creature; Not Self ]))
-      (Sequence [ Require_target (`Creature Object_filter.Any); Draw 1 ])
+      (Core (Sequence [ Require_target (`Creature Object_filter.Any); Draw (Controller, Const 1) ]))
   in
   let t = engine ~active:Seat_2 ~extra_defs:(String.Map.singleton name trigger) () in
   ignore
@@ -176,14 +176,14 @@ let%test_unit "CR 603.3b. The Great Work's final chapter triggers the second APN
     Ability_target_test.trigger
       name
       (Cr_card_dsl.Trigger_event.Final_chapter You)
-      (Create_tokens { token; count = 1; recipient = `Controller })
+      (Core (Create_token { who = Controller; token; count = Const 1 }))
   in
   let def = { def with coverage = Partial "Omits the enchantment entry trigger" } in
   List.iter [ 2; 3 ] ~f:(fun chapter ->
     let t = engine ~extra_defs:(String.Map.singleton name def) () in
     ignore (I.put_on_battlefield t ~owner:Seat_0 (from_catalog name) : Cr_object.t);
     let saga = I.put_on_battlefield t ~owner:Seat_0 (from_catalog "Urabrask") in
-    saga.copy_of <- Some (Cr_card_dsl.Face_def.transform Great_work saga.printed);
+    Audit_scenario.set_reverse_face saga;
     saga.last_lore <- chapter - 1;
     Cr_object.add_counters saga (Generic "Lore") chapter;
     let shooter =
@@ -214,39 +214,35 @@ let%test_unit "CR 603.3b. The Great Work's final chapter triggers the second APN
     | _ -> failwith "The Angel belongs to the final chapter only")
 ;;
 
-let%test_unit "CR 603.3b. Final chapter listeners go above every ordinary trigger and \
-               below the ward they cause"
+let%test_unit "CR 603.3b. Final chapter listeners go above every ordinary trigger and below the \
+               ward they cause"
   =
   let listener name body =
     name, Ability_target_test.trigger name (Cr_card_dsl.Trigger_event.Final_chapter You) body
   in
   let extra_defs =
     String.Map.of_alist_exn
-      [ listener "Observer" (Sequence [ Require_target (`Creature Object_filter.Any); Draw 1 ])
-      ; listener "Listener" (Draw 1) ]
+      [ listener
+          "Observer"
+          (Core
+             (Sequence
+                [ Require_target (`Creature Object_filter.Any); Draw (Controller, Const 1) ]))
+      ; listener "Listener" (Core (Draw (Controller, Const 1)))
+      ]
   in
   let t = engine ~extra_defs () in
   let creature name =
-    I.put_on_battlefield
-      t
-      ~owner:Seat_0
-      (Cr_rules_test.mk_card ~power:1 ~toughness:3 name)
+    I.put_on_battlefield t ~owner:Seat_0 (Cr_rules_test.mk_card ~power:1 ~toughness:3 name)
   in
-  List.iter [ "Observer"; "Listener" ] ~f:(fun name ->
-    ignore (creature name : Cr_object.t));
-  ignore
-    (I.put_on_battlefield t ~owner:Seat_1 (card "Ghyrson Starn, Kelermorph")
-     : Cr_object.t);
+  List.iter [ "Observer"; "Listener" ] ~f:(fun name -> ignore (creature name : Cr_object.t));
+  ignore (I.put_on_battlefield t ~owner:Seat_1 (card "Ghyrson Starn, Kelermorph") : Cr_object.t);
   ignore (I.put_on_battlefield t ~owner:Seat_2 (card "Goblin Sharpshooter") : Cr_object.t);
   (* A second controller has an ordinary trigger waiting at the same check. *)
   (creature "Dying").damage_marked <- 3;
   let work =
-    I.put_on_battlefield
-      t
-      ~owner:Seat_0
-      (Cr_rules_test.mk_card ~types:[ Enchantment ] "Urabrask")
+    I.put_on_battlefield t ~owner:Seat_0 (Cr_rules_test.mk_card ~types:[ Enchantment ] "Urabrask")
   in
-  work.copy_of <- Some (Cr_card_dsl.Face_def.transform Great_work work.printed);
+  Audit_scenario.set_reverse_face work;
   work.last_lore <- 2;
   Cr_object.add_counters work (Generic "Lore") 3;
   let _, options = order_prompt Seat_0 (decision t) in

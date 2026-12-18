@@ -59,36 +59,39 @@ let%test_unit "Nested relations, quantities and domain predicates survive loweri
   let def =
     accept
       instant
-      {|{"spell":{"kind":"deal_damage_to_target","amount":2,"target":{"domain":"creature","filter":{"and":[{"controlled_by":"opponent"},{"not":{"keyword":"flying"}},{"power":{"cmp":"le","value":{"count_objects":{"and":[{"type":"Artifact"},{"controlled_by":"you"}]}}}},{"mana_value":{"cmp":"lt","value":"controller_graveyard_size"}}]}}}}|}
+      {|{"spell":{"kind":"deal_damage","amount":2,"target":{"domain":"creature","filter":{"and":[{"controlled_by":"opponent"},{"not":{"keyword":"flying"}},{"power":{"cmp":"le","value":{"count_objects":{"and":[{"type":"Artifact"},{"controlled_by":"you"}]}}}},{"mana_value":{"cmp":"lt","value":"controller_graveyard_size"}}]}}}}|}
   in
   [%test_eq: D.Spell.t]
     (Resolve
-       (Deal_damage_to_target
-          ( `Creature
-              (And
-                 [ Controlled_by Opponent
-                 ; Not (Has_keyword Flying)
-                 ; Power (Le, Count_objects (And [ Has_type Artifact; Controlled_by You ]))
-                 ; Mana_value (Lt, Controller_graveyard_size)
-                 ])
-          , 2 )))
+       (Core
+          (Deal_damage
+             ( Target
+                 (`Creature
+                   (And
+                      [ Controlled_by Opponent
+                      ; Not (Has_keyword Flying)
+                      ; Power (Le, Count_objects (And [ Has_type Artifact; Controlled_by You ]))
+                      ; Mana_value (Lt, Controller_graveyard_size)
+                      ]))
+             , Const 2 ))))
     def.spell;
   let def =
     accept
       instant
-      {|{"spell":{"kind":"bounce_target","target":{"domain":"spell_or_permanent","spell":{"not":{"type":"Creature"}},"permanent":{"controlled_by":"opponent"}}}}|}
+      {|{"spell":{"kind":"move_object","destination":"bounce","target":{"domain":"spell_or_permanent","spell":{"not":{"type":"Creature"}},"permanent":{"controlled_by":"opponent"}}}}|}
   in
   [%test_eq: D.Spell.t]
     (Resolve
-       (Bounce_target
-          (`Spell_or_permanent (Not (Has_type Creature), Controlled_by Opponent))))
+       (Core
+          (Move_object
+             (Bounce (`Spell_or_permanent (Not (Has_type Creature), Controlled_by Opponent))))))
     def.spell
 ;;
 
 let%test_unit "Selector parsing never silently drops an invalid restriction or legacy tag"
   =
   let damage target =
-    sprintf {|{"spell":{"kind":"deal_damage_to_target","target":%s}}|} target
+    sprintf {|{"spell":{"kind":"deal_damage","target":%s}}|} target
   in
   List.iter
     [ {|"any_target"|}
@@ -131,9 +134,9 @@ let%test_unit "Damage recipients determine the exact binding environment of a tr
     sprintf {|{"kind":"deals_damage","source":"self","target":%s}|} target
   in
   let affected =
-    {|{"kind":"target_player_draws","target":{"domain":"player","player":"affected_player"}}|}
+    {|{"kind":"draw","who":{"domain":"player","player":"affected_player"}}|}
   in
-  let subject = {|{"kind":"deal_damage_to_event_subject","amount":1}|} in
+  let subject = {|{"kind":"deal_damage","target":"event_subject","amount":1}|} in
   let check target ~player ~object_ =
     List.iter
       [ affected, player; subject, object_ ]

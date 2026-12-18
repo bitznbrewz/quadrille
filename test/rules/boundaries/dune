@@ -6,6 +6,10 @@
  (alias runtest)
  (deps
   ../../../lib/rules_engine/cr_card_dsl.ml
+  ../../../lib/rules_engine/cr_types.ml
+  ../../../lib/rules_engine/cr_card_validator.ml
+  ../../../lib/table_server/card_compiler_ir.ml
+  ../../../lib/table_server/card_compiler_fast_path.ml
   (glob_files ../../../lib/rules_engine/cr_engine*.ml))
  (action (run %{exe:engine_boundaries.exe} %{deps})))
 

@@ -30,7 +30,7 @@ let%test_unit "CR 404.3. Rejoin a simultaneous mill between the two owners' answ
       triggers =
         [ { event = Cr_card_dsl.Trigger_event.enters Self
           ; label = "Mill by hand size"
-          ; body = Each_opp_mills_hand_size
+          ; body = (Core (Mill (Each Opponent, Recipient_hand_size)))
           ; once_per_turn = false
           ; requires_untapped = false
           ; condition = Always

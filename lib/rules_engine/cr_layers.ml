@@ -34,12 +34,7 @@ module Modification = struct
     | Add_color of Card.Color.t
     | Remove_all_abilities
     | Add_keyword of Cr_keyword.t
-    | Grant_tap_colorless
-    | Grant_sokratic_dialogue
-    | Grant_switch_pt
-    | Grant_mantle_pump
-    | Grant_free_equip
-    | Grant_paired_damage_draw
+    | Grant_ability of Granted_ability.t
     | Cant_attack_seat of Seat.t
     | Cant_block
     | Set_cda_pt of int * int
@@ -60,12 +55,7 @@ module Modification = struct
     | Set_colors _ | Add_color _ -> L5_color
     | Remove_all_abilities
     | Add_keyword _
-    | Grant_tap_colorless
-    | Grant_sokratic_dialogue
-    | Grant_switch_pt
-    | Grant_mantle_pump
-    | Grant_free_equip
-    | Grant_paired_damage_draw
+    | Grant_ability _
     | Cant_attack_seat _
     | Cant_block -> L6_ability
     | Set_cda_pt _ -> L7a_cda
@@ -115,11 +105,6 @@ let base_characteristics ~extra_defs (obj : Cr_object.t) : Evaluated_characteris
   let keywords =
     def.extra_keywords @ List.map oracle.keywords ~f:Cr_keyword.of_protocol_keyword
   in
-  let keywords =
-    if obj.cant_be_blocked_this_turn
-    then Cr_keyword.Cant_be_blocked :: keywords
-    else keywords
-  in
   { name = oracle.name
   ; face
   ; controller = Cr_object.base_controller obj
@@ -142,14 +127,9 @@ let base_characteristics ~extra_defs (obj : Cr_object.t) : Evaluated_characteris
   ; is_legendary = oracle.is_legendary
   ; mana_cost
   ; mana_value = Cr_mana_cost.mana_value mana_cost
-  ; mantle_pump = false
-  ; free_equip = false
-  ; paired_damage_draw = false
+  ; granted_abilities = []
   ; cant_attack_seats = []
-  ; cant_block = obj.cant_block_this_turn
-  ; extra_mana_ability_colorless = false
-  ; sokratic_dialogue = false
-  ; can_switch_pt = false
+  ; cant_block = false
   }
 ;;
 
@@ -225,27 +205,17 @@ let apply_modification ~extra_defs ~obj (c : Evaluated_characteristics.t) (m : M
     { c with
       abilities_removed = true
     ; basic_land_mana_removed = true
+    ; granted_abilities = []
     (* CR 609.4, 613.11. Attack_haste represents the Aura's permission
        to attack as though the creature had haste. It is not an ability
        of the enchanted creature. *)
     ; keywords = List.filter c.keywords ~f:(Cr_keyword.equal Attack_haste)
-    ; extra_mana_ability_colorless = false
-    ; sokratic_dialogue = false
-    ; mantle_pump = false
-    ; free_equip = false
-    ; paired_damage_draw = false
-    ; can_switch_pt = false
     }
   | Add_keyword kw ->
     if List.mem c.keywords kw ~equal:Cr_keyword.equal
     then c
     else { c with keywords = kw :: c.keywords }
-  | Grant_tap_colorless -> { c with extra_mana_ability_colorless = true }
-  | Grant_sokratic_dialogue -> { c with sokratic_dialogue = true }
-  | Grant_switch_pt -> { c with can_switch_pt = true }
-  | Grant_mantle_pump -> { c with mantle_pump = true }
-  | Grant_free_equip -> { c with free_equip = true }
-  | Grant_paired_damage_draw -> { c with paired_damage_draw = true }
+  | Grant_ability ability -> { c with granted_abilities = ability :: c.granted_abilities }
   | Cant_attack_seat seat ->
     if List.mem c.cant_attack_seats seat ~equal:Seat.equal
     then c
@@ -390,6 +360,7 @@ let evaluate_battlefield
   in
   let apply_layer (eval_map : Evaluated_characteristics.t Ids.Card_instance_id.Map.t) (layer : Layer.t) =
     (* Gather static effects from battlefield objects whose abilities haven't been removed yet *)
+    let ctx = { ctx with world = world eval_map } in
     let static_effs =
       List.concat_map bf_objects ~f:(fun obj ->
         let source_eval = Map.find_exn eval_map obj.id in

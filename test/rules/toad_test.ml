@@ -73,7 +73,7 @@ let%test_unit "Toad counts every kind of counter at resolution or immediately be
 let%test_unit "CR 400.7: a returning Toad cannot change the old trigger's counter total" =
   let blink =
     { (Cr_card_dsl.Card_def.default ~name:"Blink" ~coverage:Full) with
-      spell = Resolve (Flicker_target (`Permanent Object_filter.Any))
+      spell = Resolve (Core (Move_object (Flicker (`Permanent Object_filter.Any))))
     }
   in
   let extra_defs = String.Map.singleton blink.name blink in

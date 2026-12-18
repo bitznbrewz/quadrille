@@ -143,7 +143,7 @@ let%test_unit "CR 601.2g. The first affordable X may lie above the midpoint" =
   let name = "Two Tombs" in
   let oracle = Cr_rules_test.mk_card ~types:[ Artifact ] name in
   let cost = { base.cost with mana = Cr_mana_cost.make ~x_count:1 []; pay_life = 5 } in
-  let ability = { base with cost; label = name; body = Gain_life 1 } in
+  let ability = { base with cost; label = name; body = (Core (Gain_life (Controller, Const 1))) } in
   let def, _ =
     Cr_engine.validate_card_def ~oracle { original with name; activated = [ ability ] }
     |> Result.map_error ~f:(String.concat ~sep:" ")

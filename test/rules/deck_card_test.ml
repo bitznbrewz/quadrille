@@ -687,7 +687,7 @@ let%test_unit "Steam-Kin auto-pay removes three counters before checking the red
 let%test_unit "Steam-Kin cannot receive a pending counter after flickering" =
   let flicker =
     { (Cr_card_dsl.Card_def.default ~name:"Test blink" ~coverage:Full) with
-      spell = Resolve (Flicker_target (`Creature (Object_filter.Controlled_by You)))
+      spell = Resolve (Core (Move_object (Flicker (`Creature (Object_filter.Controlled_by You)))))
     }
   in
   let t = setup ~extra_defs:(String.Map.singleton flicker.name flicker) () in
@@ -949,7 +949,7 @@ let%test_unit "The Great Work exiles a borrowed spell on the stack when its cast
   List.iter [ Seat.Seat_0; Seat_1 ] ~f:(fun leaving ->
     let t = setup () in
     let saga = creature t "Urabrask" 4 in
-    saga.copy_of <- Some (Cr_card_dsl.Face_def.transform Great_work saga.printed);
+    Audit_scenario.set_reverse_face saga;
     saga.last_lore <- 2;
     Cr_object.add_counters saga (Generic "Lore") 3;
     I.run_sbas_and_flush_triggers t;

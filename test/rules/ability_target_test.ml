@@ -14,11 +14,22 @@ let spell name body =
 
 let game ?(defs = []) () =
   let defs =
-    [ spell "Blink" (Flicker_target (`Permanent Object_filter.Any))
-    ; spell "Revive" Revival
+    [ spell "Blink" (Core (Move_object (Flicker (`Permanent Object_filter.Any))))
+    ; spell
+        "Revive"
+        (Core
+           (Move_object
+              (Reanimate
+                 { target =
+                     `Own_gy_permanent (And [ Has_type Creature; Mana_value (Le, Const 3) ])
+                 ; tapped = false
+                 })))
     ; spell
         "Recover"
-        (Return_gy_card_to_hand (`Own_gy_card (Object_filter.Or [ Has_type Instant; Has_type Sorcery ])))
+        (Core
+           (Move_object
+              (From_graveyard
+                 (`Own_gy_card (Object_filter.Or [ Has_type Instant; Has_type Sorcery ]), `Hand))))
     ]
     @ defs
   in
@@ -780,7 +791,7 @@ let%test_unit "An event's affected player does not override a real trigger targe
         [ trigger
             name
             (Dsl.Trigger_event.Draw_card (Opponent, None))
-            (Target_player_loses_life (`Player Player_rel.Opponent, 1))
+            (Core (Lose_life (Target (`Player Player_rel.Opponent), Const 1)))
         ]
       ()
   in
@@ -801,7 +812,7 @@ let%test_unit "A targeted trigger on the stack fails if the only targeted spell 
         [ trigger
             name
             (Dsl.Trigger_event.cast Any)
-            (Sequence [ Require_target (`Spell Object_filter.Any); Draw 1 ])
+            (Core (Sequence [ Require_target (`Spell Object_filter.Any); Draw (Controller, Const 1) ]))
         ]
       ()
   in
@@ -933,7 +944,7 @@ module Scenario = struct
           [ trigger
               name
               (Dsl.Trigger_event.enters Self)
-              (Deal_damage_to_target (`Creature Object_filter.Any, 1))
+              (Core (Deal_damage (Target (`Creature Object_filter.Any), Const 1)))
           ]
         ()
     in
@@ -1200,16 +1211,16 @@ let%test_unit "Metalwork Colossus cannot return a new graveyard object" =
     && not (fizzled t activation.card_name))
 ;;
 
-let%test_unit "CR 400.7e and 603.7c — The Locust God follows only its first graveyard \
-               object"
-  =
+let%test_unit "CR 400.7e and 603.7c — The Locust God follows only its first graveyard object" =
   List.iter [ `Pending; `Delayed; `Stay ] ~f:(fun when_ ->
     let t =
       game
         ~defs:
           [ spell
               "Recover creature"
-              (Return_gy_card_to_hand (`Own_gy_permanent (Object_filter.Has_type Creature)))
+              (Core
+                 (Move_object
+                    (From_graveyard (`Own_gy_permanent (Object_filter.Has_type Creature), `Hand))))
           ]
         ()
     in
@@ -1347,14 +1358,14 @@ let%test_unit "Descent uses its last counter count and cannot add counters to it
   assert (Cr_object.counter_count o Descent = 0 && I.life t Seat_0 = 39)
 ;;
 
-let%test_unit "Lunar Convocation's two intervening conditions must be met as the step \
-               starts"
-  =
+let%test_unit "Lunar Convocation's two intervening conditions must be met as the step starts" =
   List.iter [ `Neither; `Gained; `Both ] ~f:(fun stage ->
     let t =
       game
         ~defs:
-          [ spell "Gain" (Gain_life 1); spell "Lose" (Lose_life 1) ]
+          [ spell "Gain" (Core (Gain_life (Controller, Const 1)))
+          ; spell "Lose" (Core (Lose_life (Controller, Const 1)))
+          ]
         ()
     in
     let cast name =
@@ -1379,9 +1390,7 @@ let%test_unit "Lunar Convocation's two intervening conditions must be met as the
     I.set_phase t ~active:Seat_0 End_step;
     cast "Lose";
     [%test_eq: int] (I.life t Seat_1) (if expected > 0 then 39 else 40);
-    [%test_eq: bool]
-      (List.exists (I.battlefield t) ~f:(fun o -> o.is_token))
-      (expected = 2))
+    [%test_eq: bool] (List.exists (I.battlefield t) ~f:(fun o -> o.is_token)) (expected = 2))
 ;;
 
 let%test_unit "Sokratic Dialogue does not prevent damage from a returned attacker" =
@@ -1471,11 +1480,13 @@ let%test_unit "A player dealt damage still has hexproof from an opponent's trigg
         [ trigger
             name
             (Dsl.Trigger_event.damage ~kind:Noncombat (Controlled_by You) (Affected Opponent))
-            (Sequence
-               [ Require_target
-                   (`Damageable (Player_rel.Dealt_damage_this_turn, Object_filter.Dealt_damage_this_turn))
-               ; Draw 1
-               ])
+            (Core
+               (Sequence
+                  [ Require_target
+                      (`Damageable
+                        (Player_rel.Dealt_damage_this_turn, Object_filter.Dealt_damage_this_turn))
+                  ; Draw (Controller, Const 1)
+                  ]))
         ]
       ()
   in
@@ -1515,7 +1526,7 @@ let%test_unit "An activated Gelectrode ping fails after a blink, but phasing out
 
 let%test_unit "Witch of the Moors distinguishes zero targets from one lost target" =
   List.iter [ true; false ] ~f:(fun choose_card ->
-    let t = game ~defs:[ spell "Gain" (Gain_life 1) ] () in
+    let t = game ~defs:[ spell "Gain" (Core (Gain_life (Controller, Const 1))) ] () in
     ignore (creature t "Witch of the Moors" 4 : Cr_object.t);
     let o = opponent t Seat_1 "Sacrifice"
     and card = grave t Creature "Chosen" in

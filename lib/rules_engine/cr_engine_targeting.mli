@@ -28,8 +28,6 @@ val solve_mana_cost
   -> Cr_mana_cost.t
   -> Cr_mana.Payment_plan.t option
 
-val trigger_payment_cost : Cr_card_dsl.Trigger_payment.t -> Cr_mana_cost.t
-
 val solve_spell_payment
   :  ?delve_options:Ids.Card_instance_id.t list
   -> t
@@ -71,14 +69,12 @@ val legal_modes
   -> is_instant:bool
   -> obj_id:Ids.Card_instance_id.t
   -> ?x:int
-  -> (string * Cr_card_dsl.Effect.t) list
-  -> (string * Cr_card_dsl.Effect.t) list
+  -> (string * Cr_card_dsl.Core_effect.t) list
+  -> (string * Cr_card_dsl.Core_effect.t) list
 
 val land_count : t -> Seat.t -> int
 val candidates_for_item : t -> stack_item -> Target_spec.t -> Action.Target.t list
 val primary_candidates : t -> stack_item -> Action.Target.t list
-val donation_rule
-  : [ `Trader | `Zedruu | `Defector | `Stiltzkin | `Yes_man ] -> Target_spec.t
 val activation_life_cost : player_state -> Cr_card_dsl.Activated_ability_def.t -> int
 val solve_activation
   : ?reserved:Ids.Card_instance_id.t list -> t -> Seat.t -> Cr_object.t -> Cr_card_dsl.Activated_ability_def.t -> chosen_x:int option

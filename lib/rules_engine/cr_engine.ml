@@ -109,7 +109,7 @@ let prompt_for_target t (stack_id, seat, label, offered) : Engine_intf.Step_resu
     let candidates = List.filter offered ~f:(List.mem legal ~equal:Action.Target.equal) in
     let mode =
       match item.kind with
-      | Triggered { eff = Astarion_end_step; _ } -> `Feed_or_friends
+      | Triggered { eff = Core (Up_to_one_target { labels = Some labels; _ }); _ } -> `Alternatives labels
       | Triggered tr when optional_target tr -> `Up_to_one
       | Spell _ | Triggered _ | Activated _ -> `Required
     in
@@ -127,10 +127,10 @@ let prompt_for_target t (stack_id, seat, label, offered) : Engine_intf.Step_resu
       in
       let header, min_choices, options =
         match mode with
-        | `Feed_or_friends ->
-          ( "Astarion — choose Feed or Friends"
+        | `Alternatives (header, chosen, declined) ->
+          ( header
           , 1
-          , List.map candidates ~f:(fun c -> "Feed — " ^ describe c) @ [ "Friends" ] )
+          , List.map candidates ~f:(fun c -> chosen ^ " — " ^ describe c) @ [ declined ] )
         | `Up_to_one | `Required ->
           ( sprintf "Choose target for %s" label
           , (match mode with `Up_to_one -> 0 | _ -> 1)
@@ -709,37 +709,6 @@ let apply_action_inner t seat (action : Action.t) =
              Option.value_map mana_constraint ~default:[] ~f:(fun m -> m.leave_open)
            in
            start_x_action t ~seat (Cast (plan, leave_open))
-         | Some (Int_activate_ability
-                   { obj_id; kind = Printed _; ability = { body = Vivi_add_mana; _ }; _ }) ->
-             let obj = obj_exn t obj_id in
-             let eval = evaluate_battlefield t in
-             let pow =
-               Map.find eval obj_id
-               |> Option.value_map ~default:0 ~f:Evaluated_characteristics.effective_power
-             in
-             if pow <= 0 || obj.activated_this_turn > 0 || not (Seat.equal seat t.active_seat)
-             then reject t seat "The mana ability cannot be activated right now"
-             else (
-               let splits = List.init (pow + 1) ~f:(fun i -> pow - i, i) in
-               let format_split (u, r) =
-                 if r = 0
-                 then sprintf "%d {U}" u
-                 else if u = 0
-                 then sprintf "%d {R}" r
-                 else sprintf "%d {U}, %d {R}" u r
-               in
-               t.pending_internal_choices <- [];
-               let prompt =
-                 Action.Prompt_kind.Choose_options
-                   { header = sprintf "%s: Choose %d mana ({U}/{R})" (Cr_object.physical_name obj) pow
-                   ; min_choices = 1
-                   ; max_choices = 1
-                   ; options = List.map splits ~f:format_split
-                   }
-               in
-               t.pending_prompt <- Some (seat, prompt);
-               t.pending_continuation <- Some (Choose_vivi_mana { obj_id; splits });
-               Ok ())
          | Some (Int_activate_ability plan) -> start_x_action t ~seat (Activate plan))
       | Declare_attackers { eligible_attackers; legal_defenders }, Declare_attackers attacks ->
         (* CR 734.1. Reject the same invalid declaration on every retry.
@@ -884,18 +853,14 @@ let apply_action_inner t seat (action : Action.t) =
                 resume_choice t origin resume indices;
                 run_sbas_and_flush t;
                 Ok ())
-           | Some (Trigger_payment_prompt { item; payer; event_subject; payment }) ->
+           | Some (Trigger_payment_prompt { item; payer; event_subject; mana; if_paid }) ->
              let controller = item.controller in
              let { source = { source_id; _ }; label; eff; trigger_amount; affected_seat; _ } =
                match item.kind with
                | Triggered tr -> tr
                | Spell _ | Activated _ -> assert false
              in
-             let pay_index =
-               match payment with
-               | Dsl.Trigger_payment.Affected_player_may_pay_to_prevent _ -> 1
-               | Controller_may_pay_to_resolve _ | Controller_may_pay_hybrid_to_resolve _ -> 0
-             in
+             let pay_index = match if_paid with `Prevent -> 1 | `Resolve -> 0 in
              let context = { resolving = item; deeds_rev = []; final_summary = None } in
              let run_deferred_effect () =
                let prev_ctx = t.resolving_stack_context in
@@ -917,12 +882,12 @@ let apply_action_inner t seat (action : Action.t) =
              in
              let finish ~paid =
                let summary =
-                 match payment with
-                 | Affected_player_may_pay_to_prevent _ ->
+                 match if_paid with
+                 | `Prevent ->
                    if paid
                    then sprintf "%s paid tax to prevent %s" (Seat.to_string payer) label
                    else run_deferred_effect ()
-                 | Controller_may_pay_to_resolve _ | Controller_may_pay_hybrid_to_resolve _ ->
+                 | `Resolve ->
                    if paid then run_deferred_effect () else sprintf "%s declined" label
                in
                finish_resolution t context summary;
@@ -932,7 +897,7 @@ let apply_action_inner t seat (action : Action.t) =
              if not (List.mem indices pay_index ~equal:Int.equal)
              then finish ~paid:false
              else (
-               match solve_mana_cost t payer (trigger_payment_cost payment) with
+               match solve_mana_cost t payer mana with
                | None -> reject t seat "Cannot pay the chosen trigger cost"
                | Some plan ->
                  execute_payment_plan t payer plan;
@@ -962,26 +927,6 @@ let apply_action_inner t seat (action : Action.t) =
              if activation_payment_valid t seat obj plan.ability payment
              then finish_activate_ability t ~seat ~plan ~payment
              else reject t seat "The chosen activation payment is no longer available"
-           | Some (Choose_vivi_mana { obj_id; splits }) ->
-             (match indices with
-              | idx :: _ ->
-                (match List.nth splits idx, find_obj t obj_id with
-                 | Some (u_amt, r_amt), Some obj
-                   when Zone.equal obj.zone Battlefield
-                        && (not obj.phased_out)
-                        && obj.activated_this_turn = 0 ->
-                   let p = player t seat in
-                   p.standing_yield <- None;
-                   obj.activated_this_turn <- obj.activated_this_turn + 1;
-                   if u_amt > 0 then Mana_pool.add p.mana_pool (Color U) u_amt;
-                   if r_amt > 0 then Mana_pool.add p.mana_pool (Color R) r_amt;
-                   (* CR 605.3b: Activated mana abilities resolve immediately without
-                      using the stack, and the activating player retains priority. *)
-                   t.consecutive_passes <- 0;
-                   run_sbas_and_flush t;
-                   Ok ()
-                 | _ -> reject t seat "The source can no longer activate for mana")
-              | [] -> reject t seat "Choose a mana combination")
            | None ->
              run_sbas_and_flush t;
              Ok ()

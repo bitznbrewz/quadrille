@@ -60,63 +60,85 @@ let reject_operand def ~good ~bad =
   assert (Result.is_error (Result.try_with (fun () -> D.t_of_yojson json)))
 ;;
 
-let%test_unit "R49. Restored effects require the correct operand domain even in a wrapper"
-  =
+let%test_unit "R49. Restored effects require the correct operand domain even in a wrapper" =
   let oracle = Cr_rules_test.mk_card ~types:[ Instant ] ~colored:[ R ] "Missing target" in
   let spell body = { (base oracle) with spell = Resolve body } in
-  List.iter [ `No_target; (`Spell Object_filter.Any) ] ~f:(fun bad ->
-    reject_operand
-      (spell (Deal_damage_to_target (`Damageable (Player_rel.Any, Object_filter.Any), 3)))
-      ~good:(`Damageable (Player_rel.Any, Object_filter.Any))
-      ~bad;
-    reject_operand
-      (spell (May (Sequence [ Draw 1; Deal_damage_to_target (`Damageable (Player_rel.Any, Object_filter.Any), 3) ])))
-      ~good:(`Damageable (Player_rel.Any, Object_filter.Any))
-      ~bad);
+  List.iter
+    [ `No_target; `Spell Object_filter.Any ]
+    ~f:(fun bad ->
+      reject_operand
+        (spell
+           (Core (Deal_damage (Target (`Damageable (Player_rel.Any, Object_filter.Any)), Const 3))))
+        ~good:(`Damageable (Player_rel.Any, Object_filter.Any))
+        ~bad;
+      reject_operand
+        (spell
+           (Core
+              (May
+                 (Sequence
+                    [ Draw (Controller, Const 1)
+                    ; Deal_damage
+                        (Target (`Damageable (Player_rel.Any, Object_filter.Any)), Const 3)
+                    ]))))
+        ~good:(`Damageable (Player_rel.Any, Object_filter.Any))
+        ~bad);
   reject_operand
-    (spell (Target_player_draws (`Player Player_rel.Any, 2)))
+    (spell (Core (Draw (Target (`Player Player_rel.Any), Const 2))))
     ~good:(`Player Player_rel.Any)
     ~bad:(`Creature (Object_filter.Controlled_by Opponent));
   reject_operand
-    (spell (Return_gy_card_to_hand (`Own_gy_permanent (Object_filter.Has_type Creature))))
+    (spell
+       (Core
+          (Move_object
+             (From_graveyard (`Own_gy_permanent (Object_filter.Has_type Creature), `Hand)))))
     ~good:(`Own_gy_permanent (Object_filter.Has_type Creature))
     ~bad:(`Gy_card Object_filter.Any);
   reject_operand
     (spell
-       (Reanimate_gy_card
-          { target = `Gy_permanent (Object_filter.Has_type Creature); tapped = false; lose_mv_life = true }))
+       (Core
+          (Sequence
+             [ Move_object
+                 (Reanimate
+                    { target = `Gy_permanent (Object_filter.Has_type Creature); tapped = false })
+             ; Lose_life (Controller, Previous_mana_value)
+             ])))
     ~good:(`Gy_permanent (Object_filter.Has_type Creature))
     ~bad:(`Gy_card Object_filter.Any);
   let incompatible =
-    Dsl.Effect.Sequence
-      [ Deal_damage_to_target (`Creature (Object_filter.Controlled_by Opponent), 3)
-      ; May (Target_player_draws (`Player Player_rel.Opponent, 2))
+    Dsl.Core_effect.Sequence
+      [ Deal_damage (Target (`Creature (Object_filter.Controlled_by Opponent)), Const 3)
+      ; May (Draw (Target (`Player Player_rel.Opponent), Const 2))
       ]
   in
-  rejects oracle (spell incompatible);
+  rejects oracle (spell (Core incompatible));
   rejects
     oracle
     (spell
-       (Modal
-          { header = "Choose"
-          ; min_choices = 1
-          ; max_choices = 1
-          ; modes = [ "First", Draw 1; "Second", incompatible ]
-          }));
-  rejects oracle { (base oracle) with channel = Some (x_cost, incompatible) };
+       (Core
+          (Modal
+             { presentation = `Printed
+             ; header = "Choose"
+             ; min_choices = 1
+             ; max_choices = 1
+             ; modes = [ "First", Draw (Controller, Const 1); "Second", incompatible ]
+             })));
+  rejects oracle { (base oracle) with channel = Some (x_cost, Core incompatible) };
   assert (
     Result.is_error
       (Dsl.Untargeted_effect.create
-         (May (Deal_damage_to_target (`Damageable (Player_rel.Any, Object_filter.Any), 3)))));
+         (Core
+            (May (Deal_damage (Target (`Damageable (Player_rel.Any, Object_filter.Any)), Const 3))))));
   assert (
     Result.is_error
       (Dsl.Untargeted_effect.create
-         (Modal
-            { header = "Choose"
-            ; min_choices = 1
-            ; max_choices = 1
-            ; modes = [ "One", incompatible ]
-            })))
+         (Core
+            (Modal
+               { presentation = `Printed
+               ; header = "Choose"
+               ; min_choices = 1
+               ; max_choices = 1
+               ; modes = [ "One", incompatible ]
+               }))))
 ;;
 
 let%test_unit "R49. A red instant requires a real player or permanent and deals exactly \
@@ -126,7 +148,7 @@ let%test_unit "R49. A red instant requires a real player or permanent and deals 
   List.iter [ true; false ] ~f:(fun to_player ->
     let filter = if to_player then `Player Player_rel.Any else `Creature (Object_filter.Controlled_by Opponent) in
     let def =
-      { (base oracle) with spell = Resolve (Deal_damage_to_target (filter, 3)) }
+      { (base oracle) with spell = Resolve (Core (Deal_damage (Target filter, Const 3))) }
     in
     let t = setup oracle def in
     let victim =
@@ -171,17 +193,23 @@ let%test_unit "R49. Aura enchant is mandatory and only an Aura can declare it" =
   [%test_eq: Ids.Card_instance_id.t option] (Some creature.id) obj.attached_to
 ;;
 
-let%test_unit "R49. Graveyard effects never substitute an opponent's Swamp or a \
-               different owner"
-  =
+let%test_unit "R49. Graveyard effects never substitute an opponent's Swamp or a different owner" =
   let oracle = Cr_rules_test.mk_card ~types:[ Sorcery ] "Reanimation alias" in
   List.iter [ true; false ] ~f:(fun reanimate ->
     let body =
       if reanimate
       then
-        Dsl.Effect.Reanimate_gy_card
-          { target = `Gy_permanent (Object_filter.Has_type Creature); tapped = false; lose_mv_life = true }
-      else Return_gy_card_to_hand (`Own_gy_permanent (Object_filter.Has_type Creature))
+        Dsl.Effect.Core
+          (Sequence
+             [ Move_object
+                 (Reanimate
+                    { target = `Gy_permanent (Object_filter.Has_type Creature); tapped = false })
+             ; Lose_life (Controller, Previous_mana_value)
+             ])
+      else
+        Core
+          (Move_object
+             (From_graveyard (`Own_gy_permanent (Object_filter.Has_type Creature), `Hand)))
     in
     let t = setup oracle { (base oracle) with spell = Resolve body } in
     let put owner name = I.put_in_graveyard t ~owner (from_catalog name) in
@@ -206,14 +234,14 @@ let%test_unit "R49. Graveyard effects never substitute an opponent's Swamp or a 
 
 let%test_unit "R49. Channel, cycling and a printed activation bind X once with two mana" =
   List.iter [ `Channel; `Cycling; `Activated ] ~f:(fun kind ->
-    let oracle =
-      Cr_rules_test.mk_card ~types:[ Artifact ] ~generic:5 "Variable ability"
-    in
+    let oracle = Cr_rules_test.mk_card ~types:[ Artifact ] ~generic:5 "Variable ability" in
     let def = base oracle in
     let def, label, target =
       match kind with
       | `Channel ->
-        ( { def with channel = Some (x_cost, Deal_damage_x_to_target (`Player Player_rel.Opponent)) }
+        ( { def with
+            channel = Some (x_cost, Core (Deal_damage (Target (`Player Player_rel.Opponent), X)))
+          }
         , "[Channel]"
         , Some (Action.Target.Player Seat_1) )
       | `Cycling -> { def with cycling = Some x_cost }, "[Cycling]", None
@@ -222,9 +250,10 @@ let%test_unit "R49. Channel, cycling and a printed activation bind X once with t
           { label = "Variable activation"
           ; cost = { Dsl.Activation_cost.empty with mana = x_cost }
           ; timing = Instant_speed
+          ; resolution_text = None
           ; from_zone = Battlefield
           ; once_per_turn = true
-          ; body = Deal_damage_x_to_target (`Player Player_rel.Opponent)
+          ; body = Core (Deal_damage (Target (`Player Player_rel.Opponent), X))
           }
         in
         { def with activated = [ ability ] }, ability.label, Some (Player Seat_1)
@@ -242,8 +271,7 @@ let%test_unit "R49. Channel, cycling and a printed activation bind X once with t
       [%test_eq: string list] (Payment.x_range 2) (Payment.choices t Seat_0);
       [%test_eq: Zone.t] (if from_hand then Hand else Battlefield) obj.zone;
       [%test_eq: int] 2 (mana t);
-      assert (
-        Result.is_error (Cr_engine.apply_action t Seat_0 (Choose_option_indices [ 3 ])));
+      assert (Result.is_error (Cr_engine.apply_action t Seat_0 (Choose_option_indices [ 3 ])));
       [%test_eq: string list] (Payment.x_range 2) (Payment.choices t Seat_0);
       choose t (2 - x);
       assert_x t x;
@@ -261,10 +289,14 @@ let%test_unit "R49. Channel, cycling and a printed activation bind X once with t
 
 let%test_unit "R49. Overload mana and additional life share one X including zero" =
   let oracle = Cr_rules_test.mk_card ~types:[ Instant ] ~colored:[ R ] "One X overload" in
-  let body = Dsl.Untargeted_effect.create Draw_x |> Result.ok_or_failwith in
+  let body =
+    Dsl.Untargeted_effect.create (Core (Draw (Controller, X))) |> Result.ok_or_failwith
+  in
   let def =
     { (base oracle) with
-      spell = Resolve (Deal_damage_to_target (`Damageable (Player_rel.Any, Object_filter.Any), 1))
+      spell =
+        Resolve
+          (Core (Deal_damage (Target (`Damageable (Player_rel.Any, Object_filter.Any)), Const 1)))
     ; alt_costs = [ Overload { cost = x_cost; body } ]
     ; additional_costs = [ Pay_x_life ]
     }
@@ -303,7 +335,7 @@ let%test_unit "R49. X plus life or discard offers the affordable discard branch"
   let def =
     { (base oracle) with
       mana_cost_override = Some x_cost
-    ; spell = Resolve (Deal_damage_x_to_target (`Player Player_rel.Opponent))
+    ; spell = Resolve (Core (Deal_damage (Target (`Player Player_rel.Opponent), X)))
     ; additional_costs = [ Pay_life_or_discard { life = 3 } ]
     }
   in
@@ -331,28 +363,30 @@ let%test_unit "R49. X plus life or discard offers the affordable discard branch"
       [%test_eq: int] 38 (I.life t Seat_1))
 ;;
 
-let%test_unit "R49. No dangling X in a nested body, trigger, activation, mode, channel \
-               or overload"
+let%test_unit "R49. No dangling X in a nested body, trigger, activation, mode, channel or \
+               overload"
   =
   let oracle = Cr_rules_test.mk_card ~types:[ Instant ] "Unbound X" in
   let def = base oracle in
-  let body = Dsl.Effect.Sequence [ Draw 1; May Gain_life_x ] in
+  let x_effect =
+    Dsl.Core_effect.Sequence [ Draw (Controller, Const 1); May (Gain_life (Controller, X)) ]
+  in
+  let body = Dsl.Effect.Core x_effect in
   let modal =
-    Dsl.Effect.Modal
-      { header = "Modes"
-      ; min_choices = 1
-      ; max_choices = 1
-      ; modes = [ "Safe", Draw 1; "X", body ]
-      }
+    Dsl.Effect.Core
+      (Modal
+         { presentation = `Printed
+         ; header = "Modes"
+         ; min_choices = 1
+         ; max_choices = 1
+         ; modes = [ "Safe", Draw (Controller, Const 1); "X", x_effect ]
+         })
   in
   rejects oracle { def with spell = Resolve body };
   rejects oracle { def with spell = Resolve modal };
   rejects
     oracle
-    { def with
-      channel = Some (Cr_mana_cost.zero, body)
-    ; mana_cost_override = Some x_cost
-    };
+    { def with channel = Some (Cr_mana_cost.zero, body); mana_cost_override = Some x_cost };
   rejects
     oracle
     { def with
@@ -373,6 +407,7 @@ let%test_unit "R49. No dangling X in a nested body, trigger, activation, mode, c
         [ { label = "Unbound"
           ; cost = { Dsl.Activation_cost.empty with tap_self = true }
           ; body
+          ; resolution_text = None
           ; from_zone = Battlefield
           ; once_per_turn = true
           ; timing = Instant_speed
@@ -408,9 +443,7 @@ let%test_unit "Restore validates bindings against the real deck before dealing" 
     let deck = { deck with mainboard = oracle :: List.tl_exn deck.mainboard } in
     let decks = Deck.replace_seat (force pod) ~seat:Seat_1 ~deck in
     let module D = Dsl.Card_def in
-    let extra_defs =
-      String.Map.singleton oracle.name (D.t_of_yojson (D.yojson_of_t def))
-    in
+    let extra_defs = String.Map.singleton oracle.name (D.t_of_yojson (D.yojson_of_t def)) in
     Cr_engine.create ~game_id:(Ids.Game_id.of_int 1) ~seed:21 ~decks ~extra_defs ()
   in
   let invalid oracle def reason =
@@ -420,15 +453,18 @@ let%test_unit "Restore validates bindings against the real deck before dealing" 
   in
   let oracle = Cr_rules_test.mk_card ~types:[ Instant ] "Restored overlay" in
   let t =
-    restore oracle { (base oracle) with spell = Resolve (Draw 2) }
+    restore oracle { (base oracle) with spell = Resolve (Core (Draw (Controller, Const 2))) }
     |> Result.ok_or_failwith
   in
   Cr_engine.set_check_invariants t true;
   Cr_engine.invariant t;
-  invalid oracle { (base oracle) with spell = Resolve Draw_x } "uses X without an X cost";
   invalid
     oracle
-    { (base oracle) with spell = Resolve (Deal_damage_to_affected_player 3) }
+    { (base oracle) with spell = Resolve (Core (Draw (Controller, X))) }
+    "uses X without an X cost";
+  invalid
+    oracle
+    { (base oracle) with spell = Resolve (Core (Deal_damage (Affected_player, Const 3))) }
     "requires an affected player";
   let aura = { oracle with types = [ Enchantment ]; oracle_text = "Enchant creature" } in
   invalid aura (base aura) "Aura requires an enchant target";
@@ -472,16 +508,21 @@ let%test_unit "CR 603.3d. Only the body determines whether a trigger target is o
   let name = "Loran destroy artifact/enchantment" in
   let oracle = Cr_rules_test.mk_card ~types:[ Artifact ] name in
   List.iter [ false; true ] ~f:(fun optional ->
-    let damage = Dsl.Effect.Deal_damage_to_target (`Player Player_rel.Opponent, 3) in
-    let body = if optional then Dsl.Effect.Up_to_one_target damage else damage in
-    let t = setup oracle (Ability_target_test.trigger name (Dsl.Trigger_event.enters Self) body) in
+    let damage = Dsl.Core_effect.Deal_damage (Target (`Player Player_rel.Opponent), Const 3) in
+    let body =
+      if optional
+      then Dsl.Effect.Core (Up_to_one_target { labels = None; chosen = damage; declined = Nop })
+      else Dsl.Effect.Core damage
+    in
+    let t =
+      setup oracle (Ability_target_test.trigger name (Dsl.Trigger_event.enters Self) body)
+    in
     let source = I.put_in_hand t ~owner:Seat_0 oracle in
     cast t Seat_0 source;
     (match until t (fun () -> false) with
      | Seat_0, Choose_options { min_choices; max_choices = 1; _ } ->
        [%test_eq: int] (if optional then 0 else 1) min_choices
-     | _, prompt ->
-       raise_s [%message "Expected target choice" (prompt : Action.Prompt_kind.t)]);
+     | _, prompt -> raise_s [%message "Expected target choice" (prompt : Action.Prompt_kind.t)]);
     if optional
     then act t Seat_0 (Choose_option_indices [])
     else A.choose t [ Seat.to_string Seat_1 ];
@@ -532,16 +573,23 @@ let%test_unit "R49. A nested mode can use the damage event without choosing a ne
   let trigger =
     Ability_target_test.trigger
       name
-      (Dsl.Trigger_event.damage ~exact_amount:1 (And [ Not Self; Controlled_by You ]) Any_recipient)
+      (Dsl.Trigger_event.damage
+         ~exact_amount:1
+         (And [ Not Self; Controlled_by You ])
+         Any_recipient)
   in
   let body =
-    Dsl.Effect.Modal
-      { header = "Observe damage"
-      ; min_choices = 1
-      ; max_choices = 1
-      ; modes =
-          [ "Draw instead", Draw 1; "Repeat damage", Deal_damage_to_event_subject 2 ]
-      }
+    Dsl.Effect.Core
+      (Modal
+         { presentation = `Printed
+         ; header = "Observe damage"
+         ; min_choices = 1
+         ; max_choices = 1
+         ; modes =
+             [ "Draw instead", Draw (Controller, Const 1)
+             ; "Repeat damage", Deal_damage (Event_subject, Const 2)
+             ]
+         })
   in
   let t = setup oracle (trigger body) in
   ignore (I.put_on_battlefield t ~owner:Seat_0 oracle : Cr_object.t);
@@ -552,8 +600,7 @@ let%test_unit "R49. A nested mode can use the damage event without choosing a ne
   (match until t (fun () -> false) with
    | Seat_0, Choose_options { header = "Observe damage"; options; _ } ->
      [%test_eq: string list] [ "Draw instead"; "Repeat damage" ] options
-   | _, prompt ->
-     raise_s [%message "Expected nested mode choice" (prompt : Action.Prompt_kind.t)]);
+   | _, prompt -> raise_s [%message "Expected nested mode choice" (prompt : Action.Prompt_kind.t)]);
   [%test_eq: int] 39 (I.life t Seat_1);
   [%test_eq: Action.Target.t option] None (List.hd_exn (I.stack_entries t)).target;
   choose t 1;
@@ -563,21 +610,40 @@ let%test_unit "R49. A nested mode can use the damage event without choosing a ne
   let invalid body =
     assert (Result.is_error (Cr_card_validator.validate_bindings ~oracle (trigger body)))
   in
-  invalid (Counter_event_source (Some 2));
-  invalid (Pump_event_subject_eot (1, 1));
-  invalid (Up_to_one_target (Deal_damage_to_event_subject 2))
+  invalid (Core (Counter_spell { target = `Event_stack_item; unless_pay = Some (Const 2) }));
+  invalid
+    (Core
+       (Apply_continuous
+          { target = Event_permanent
+          ; mods = [ Modify_pt (Const 1, Const 1) ]
+          ; duration = Until_end_of_turn
+          }));
+  invalid
+    (Core
+       (Up_to_one_target
+          { labels = None; chosen = Deal_damage (Event_subject, Const 2); declined = Nop }))
 ;;
 
 let%test_unit "An announced plan binds the selected mode's domain and cannot rebind X" =
   let oracle = Cr_rules_test.mk_card ~types:[ Instant ] "Select X" in
   let modes =
-    [ "Damage", Dsl.Effect.Deal_damage_x_to_target (`Player Player_rel.Opponent); "Draw", Draw_x ]
+    [ "Damage", Dsl.Core_effect.Deal_damage (Target (`Player Player_rel.Opponent), X)
+    ; "Draw", Draw (Controller, X)
+    ]
   in
   let def =
     { (base oracle) with
       mana_cost_override = Some x_cost
     ; spell =
-        Resolve (Modal { header = "Select"; min_choices = 1; max_choices = 1; modes })
+        Resolve
+          (Core
+             (Modal
+                { presentation = `Printed
+                ; header = "Select"
+                ; min_choices = 1
+                ; max_choices = 1
+                ; modes
+                }))
     }
   in
   let t = setup oracle def in
@@ -585,15 +651,11 @@ let%test_unit "An announced plan binds the selected mode's domain and cannot reb
   let face, alt_cost = List.hd_exn (Dsl.Card_def.cast_faces def oracle) in
   let module Plan = Dsl.Cast_plan in
   let plan =
-    Plan.create
-      ~obj_id:obj.id
-      ~from_zone:Hand
-      ~face
-      ~alt_cost
-      ~additional_costs:[]
-      ~target:None
+    Plan.create ~obj_id:obj.id ~from_zone:Hand ~face ~alt_cost ~additional_costs:[] ~target:None
   in
-  let fixed_face = { face with printed = Cr_mana_cost.zero; spell = Resolve (Draw 1) } in
+  let fixed_face =
+    { face with printed = Cr_mana_cost.zero; spell = Resolve (Core (Draw (Controller, Const 1))) }
+  in
   let fixed =
     Plan.create
       ~obj_id:obj.id
@@ -633,7 +695,7 @@ let%test_unit "CR 118.8. A land discarded for retrace cannot also pay life-or-di
       mana_cost_override = Some x_cost
     ; extra_keywords = [ Retrace ]
     ; additional_costs = [ Pay_life_or_discard { life = 3 } ]
-    ; spell = Resolve (Deal_damage_x_to_target (`Player Player_rel.Opponent))
+    ; spell = Resolve (Core (Deal_damage (Target (`Player Player_rel.Opponent), X)))
     }
   in
   List.iter [ 1; 4 ] ~f:(fun life ->
@@ -687,7 +749,7 @@ let%test_unit "A new disguise uses its own turn-up cost and triggered body" =
       faces =
         Disguisable
           { turn_up_cost = Cr_mana_cost.make [ G ]
-          ; when_turned_up = Some ("Emergence", Gain_life 3)
+          ; when_turned_up = Some ("Emergence", (Core (Gain_life (Controller, Const 3))))
           }
     }
   in
@@ -711,9 +773,7 @@ let%test_unit "A new disguise uses its own turn-up cost and triggered body" =
   [%test_eq: int] 5 (A.power t obj)
 ;;
 
-let%test_unit "Back-face timing, mana, targets and abilities survive a new name and \
-               restore"
-  =
+let%test_unit "Back-face timing, mana, targets and abilities survive a new name and restore" =
   let oracle = Cr_rules_test.mk_card ~types:[ Sorcery ] ~generic:9 "Unregistered front" in
   let other builtin =
     let def = Dsl.lookup_by_name builtin |> Option.value_exn in
@@ -725,14 +785,14 @@ let%test_unit "Back-face timing, mana, targets and abilities survive a new name 
       name
     ; mana_cost = Cr_mana_cost.make [ R ]
     ; types = [ Instant ]
-    ; spell = Resolve (Deal_damage_to_target (`Player Player_rel.Opponent, 3))
+    ; spell = Resolve (Core (Deal_damage (Target (`Player Player_rel.Opponent), Const 3)))
     }
   in
   let t =
     setup
       oracle
       { (base oracle) with
-        spell = Resolve (Draw 1)
+        spell = Resolve (Core (Draw (Controller, Const 1)))
       ; faces = Split { front_text = "Draw a card."; other = half }
       }
   in
@@ -748,9 +808,10 @@ let%test_unit "Back-face timing, mana, targets and abilities survive a new name 
     { label = "Back activation"
     ; cost = { Dsl.Activation_cost.empty with tap_self = true }
     ; timing = Instant_speed
+    ; resolution_text = None
     ; from_zone = Battlefield
     ; once_per_turn = false
-    ; body = Target_player_loses_life (`Player Player_rel.Opponent, 2)
+    ; body = Core (Lose_life (Target (`Player Player_rel.Opponent), Const 2))
     }
   in
   let back =
@@ -761,7 +822,12 @@ let%test_unit "Back-face timing, mana, targets and abilities survive a new name 
     }
   in
   let t =
-    setup oracle { (base oracle) with spell = Resolve (Draw 1); faces = Modal_spell back }
+    setup
+      oracle
+      { (base oracle) with
+        spell = Resolve (Core (Draw (Controller, Const 1)))
+      ; faces = Modal_spell back
+      }
   in
   let obj = I.put_in_hand t ~owner:Seat_0 oracle in
   I.add_mana t Seat_0 (Color U) 1;
@@ -782,7 +848,12 @@ let%test_unit "Back-face timing, mana, targets and abilities survive a new name 
     }
   in
   let t =
-    setup oracle { (base oracle) with spell = Resolve (Draw 1); faces = Modal_spell back }
+    setup
+      oracle
+      { (base oracle) with
+        spell = Resolve (Core (Draw (Controller, Const 1)))
+      ; faces = Modal_spell back
+      }
   in
   let obj = I.put_in_hand t ~owner:Seat_0 oracle in
   I.set_phase t ~active:Seat_0 End_step;
@@ -802,27 +873,28 @@ let%test_unit "Back-face timing, mana, targets and abilities survive a new name 
 let%test_unit "CR 601.2a–c. A flashback spell cannot bind itself as a graveyard target" =
   let oracle = Cr_rules_test.mk_card ~types:[ Instant ] "Another instant" in
   let recover =
-    Dsl.Effect.Return_gy_card_to_hand (`Own_gy_card (Object_filter.Or [ Has_type Instant; Has_type Sorcery ]))
+    Dsl.Core_effect.Move_object
+      (From_graveyard
+         (`Own_gy_card (Object_filter.Or [ Has_type Instant; Has_type Sorcery ]), `Hand))
   in
   List.iter [ false; true ] ~f:(fun modal ->
     let body =
       if modal
       then
-        Dsl.Effect.Modal
-          { header = "Choose"
-          ; min_choices = 1
-          ; max_choices = 1
-          ; modes = [ "Recover", recover ]
-          }
-      else recover
+        Dsl.Effect.Core
+          (Modal
+             { presentation = `Printed
+             ; header = "Choose"
+             ; min_choices = 1
+             ; max_choices = 1
+             ; modes = [ "Recover", recover ]
+             })
+      else Dsl.Effect.Core recover
     in
     let t =
       setup
         oracle
-        { (base oracle) with
-          alt_costs = [ Flashback Cr_mana_cost.zero ]
-        ; spell = Resolve body
-        }
+        { (base oracle) with alt_costs = [ Flashback Cr_mana_cost.zero ]; spell = Resolve body }
     in
     let obj = I.put_in_graveyard t ~owner:Seat_0 oracle in
     let label = "Flashback" in
@@ -836,9 +908,7 @@ let%test_unit "CR 601.2a–c. A flashback spell cannot bind itself as a graveyar
       A.activate t obj label;
       A.choose t [ "Recover" ])
     else A.activate t ~target obj label;
-    [%test_eq: Action.Target.t option]
-      (Some target)
-      (List.hd_exn (I.stack_entries t)).target;
+    [%test_eq: Action.Target.t option] (Some target) (List.hd_exn (I.stack_entries t)).target;
     settle t;
     [%test_eq: Zone.t] Hand other.zone;
     [%test_eq: Zone.t] Exile obj.zone)

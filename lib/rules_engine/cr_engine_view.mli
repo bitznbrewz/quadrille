@@ -54,6 +54,9 @@ module Inspect : sig
   val life : t -> Seat.t -> int
   val is_alive : t -> Seat.t -> bool
   val outcome : t -> Event.Game_outcome.t option
+  val has_play_permission : t -> Seat.t -> Cr_object.t -> bool
+  val delayed_trigger_count : t -> int
+  val play_permission_count : t -> int
   val mana_pool : t -> Seat.t -> Mana_pool.t
   val open_mana_sources : t -> Seat.t -> int
   val hand : t -> Seat.t -> Cr_object.t list

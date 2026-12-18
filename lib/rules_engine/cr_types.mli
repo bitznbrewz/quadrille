@@ -143,6 +143,8 @@ module Cr_mana_cost : sig
 end
 
 module Mana_pool : sig
+  type retention = Until_step_end | Until_turn_end [@@deriving sexp, compare, equal]
+
   type t =
     { mutable w : int
     ; mutable u : int
@@ -150,15 +152,14 @@ module Mana_pool : sig
     ; mutable r : int
     ; mutable g : int
     ; mutable c : int
-    ; mutable persistent_r : int (** Birgi red mana that doesn't empty until EOT *)
+    ; mutable retained : (Mana_symbol.t * int) list
     }
   [@@deriving sexp, compare, equal]
 
   val empty : unit -> t
   val copy : t -> t
   val total : t -> int
-  val add : t -> Mana_symbol.t -> int -> unit
-  val add_persistent_red : t -> int -> unit
+  val add : ?retention:retention -> t -> Mana_symbol.t -> int -> unit
   val get : t -> Mana_symbol.t -> int
   val spend : t -> Mana_symbol.t -> int -> bool
   val empty_between_steps : t -> unit
@@ -214,14 +215,15 @@ module Object_filter : sig
     | Tapped
     | Attacking
     | Dealt_damage_this_turn
+    | Suspected
     | Has_keyword of Cr_keyword.t
     | Power of Cmp.t * quantity
     | Mana_value of Cmp.t * quantity
     | And of t list
     | Or of t list
     | Not of t
-    (** Runtime object identities, never accepted from a card definition.
-        CR 611.2c fixes group membership and CR 400.7 distinguishes a return. *)
+    (** Runtime object identities, never accepted from a card definition. CR 611.2c fixes group membership
+        and CR 400.7 distinguishes a return. *)
     | Specific of Ids.Card_instance_id.t
     | Resolved_group of Timestamp.t Ids.Card_instance_id.Map.t
 
@@ -235,6 +237,29 @@ module Object_filter : sig
     | Controller_graveyard_size
     | Source_counters of Counter_kind.t
     | Opponent_noncombat_damage_this_turn
+    | Scale of int * quantity
+    | Add of quantity * quantity
+    | Max of quantity * quantity
+    | Sum_power of t
+    | Greatest_power of t
+    | Total_mana_value of t
+    | Devotion of Card.Color.t
+    | Source_counter_total
+    | Spells_cast_this_turn
+    | Instants_sorceries_cast_this_turn
+    | Life_gained_this_turn
+    | Life_lost_this_turn of Player_rel.t
+    | Cards_drawn_this_turn of Player_rel.t
+    | Experience_counters
+    | Rad_counters
+    | Recipient_hand_size
+    | Recipient_life_lost_this_turn
+    | Half_recipient_life_rounded_up
+    | Target_hand_size of [ `Player of Player_rel.t ]
+    | Previous_count
+    | Previous_matching of t
+    | Previous_power
+    | Previous_mana_value
     | Attacking_creature_count
   [@@deriving sexp, compare, equal]
 end
@@ -250,6 +275,29 @@ module Quantity : sig
     | Controller_graveyard_size
     | Source_counters of Counter_kind.t
     | Opponent_noncombat_damage_this_turn
+    | Scale of int * t
+    | Add of t * t
+    | Max of t * t
+    | Sum_power of Object_filter.t
+    | Greatest_power of Object_filter.t
+    | Total_mana_value of Object_filter.t
+    | Devotion of Card.Color.t
+    | Source_counter_total
+    | Spells_cast_this_turn
+    | Instants_sorceries_cast_this_turn
+    | Life_gained_this_turn
+    | Life_lost_this_turn of Player_rel.t
+    | Cards_drawn_this_turn of Player_rel.t
+    | Experience_counters
+    | Rad_counters
+    | Recipient_hand_size
+    | Recipient_life_lost_this_turn
+    | Half_recipient_life_rounded_up
+    | Target_hand_size of [ `Player of Player_rel.t ]
+    | Previous_count
+    | Previous_matching of Object_filter.t
+    | Previous_power
+    | Previous_mana_value
     | Attacking_creature_count
   [@@deriving sexp, compare, equal]
 end
@@ -312,12 +360,77 @@ module Duration : sig
   [@@deriving sexp, compare, equal, hash]
 end
 
+(** Layer 6 grants may be static or temporary. The parameters describe
+   the granted rules, independently of which card produced them. *)
+module Granted_ability : sig
+  type t =
+    | Tap_for_mana of Mana_symbol.t
+    | Equip_zero
+    | Switch_power_toughness
+    | Untap_and_modify_pt of
+        { mana : Cr_mana_cost.t
+        ; power : int
+        ; toughness : int
+        }
+    | Draw_on_damage_to_player of
+        { label : string
+        ; count : int
+        }
+    | Prevent_combat_damage_and_draw of string
+  [@@deriving sexp, compare, equal]
+end
+
+module Static_condition : sig
+  type t =
+    | Always
+    | Your_turn
+    | Untapped
+    | Attached
+    | Paired
+    | Compare of Quantity.t * Cmp.t * Quantity.t
+  [@@deriving sexp, compare, equal]
+end
+
+(* Card definitions contain expressions, never runtime layer effects (which
+   already have identities, timestamps, controllers and concrete values). *)
+module Static_mod : sig
+  type t =
+    | Add_type of Card.Card_type.t
+    | Add_subtype of Subtype.t
+    | Set_types_and_subtypes of
+        { types : Card.Card_type.t list
+        ; subtypes : Subtype.t list
+        }
+    | Become_basic_land of Basic_land_type.t
+    | Add_basic_land_type of Basic_land_type.t
+    | Set_colors of Card.Color.t list
+    | Add_color of Card.Color.t
+    | Remove_all_abilities
+    | Add_keyword of Cr_keyword.t
+    | Grant_ability of Granted_ability.t
+    | Cant_block
+    | Set_cda_pt of Quantity.t * Quantity.t
+    | Set_base_pt of Quantity.t * Quantity.t
+    | Modify_pt of Quantity.t * Quantity.t
+    | Switch_pt
+  [@@deriving sexp, compare, equal]
+end
+
+(* Static rules are copiable values on cards and non-copy tokens alike. *)
+module Continuous_grant : sig
+  type t =
+    { cond : Static_condition.t
+    ; filter : Object_filter.t
+    ; mods : Static_mod.t list
+    }
+  [@@deriving sexp, compare, equal]
+end
+
 module Token_ability : sig
   type t =
     | Treasure_mana
     | Food_life
-    | Artifact_count_bonus
-    | Free_equip_with_bonus of int * int * Cr_keyword.t list
+    | Continuous_grant of Continuous_grant.t
   [@@deriving sexp, compare, equal]
 end
 
@@ -344,6 +457,8 @@ module Printed_characteristics : sig
     val is_basic : t -> bool
     val subtypes : t -> Subtype.t list option
     val token_text : t -> (Cr_keyword.t list * Token_ability.t list) option
+    val reverse_of : t -> string option
+    val reverse : front:t -> subtypes:Subtype.t list -> Card.Oracle_card.t -> t
   end
 end
 
@@ -374,14 +489,9 @@ module Evaluated_characteristics : sig
     ; is_legendary : bool
     ; mana_value : int
     ; mana_cost : Cr_mana_cost.t
-    ; mantle_pump : bool
-    ; free_equip : bool
-    ; paired_damage_draw : bool
+    ; granted_abilities : Granted_ability.t list
     ; cant_attack_seats : Seat.t list
     ; cant_block : bool
-    ; extra_mana_ability_colorless : bool
-    ; sokratic_dialogue : bool [@default false] [@sexp_drop_default.equal]
-    ; can_switch_pt : bool [@default false] [@sexp_drop_default.equal]
     }
   [@@deriving sexp, compare, equal]
 
@@ -391,6 +501,7 @@ module Evaluated_characteristics : sig
   val is_enchantment : t -> bool
   val is_historic : t -> bool
   val is_creature_or_planeswalker : t -> bool
+  val has_grant : t -> Granted_ability.t -> bool
   val has_keyword : t -> Cr_keyword.t -> bool
   val has_creature_type : t -> string -> bool
   val has_basic_land_type : t -> Basic_land_type.t -> bool
@@ -400,19 +511,11 @@ module Evaluated_characteristics : sig
 end
 
 module Cr_object : sig
-  type designation = Brotherhood | Enclave | Warped | Free_play [@@deriving sexp, equal]
-
   type stack_exit =
     | Normal
     | Exile_instead_of_graveyard
     | Exile_on_exit
-  [@@deriving sexp]
-
-  type exile_duration =
-    | This_turn
-    | Through_next_turn
-    | Indefinite
-  [@@deriving sexp]
+  [@@deriving sexp, compare, equal]
 
   type t =
     { id : Ids.Card_instance_id.t
@@ -445,13 +548,11 @@ module Cr_object : sig
     ; mutable last_lore : int
     ; mutable paired_with : Ids.Card_instance_id.t option
     ; mutable exiled_by : Ids.Card_instance_id.t option
-    ; mutable exiled_playable_by : (Seat.t * exile_duration) option
-        (** [Through_next_turn] becomes [This_turn] when the named seat starts its next turn. *)
     ; mutable entered_this_turn : bool
     ; mutable cast_from_hand : bool
     ; mutable mana_spent_colors : Card.Color.t list
     ; mutable mana_spent_total : int
-    ; mutable designation : designation option
+    ; mutable chosen_mode : int option
     ; mutable copy_of : Printed_characteristics.t option
     ; mutable triggered_this_turn : Int.Set.t
     ; mutable activated_this_turn : int
@@ -461,8 +562,6 @@ module Cr_object : sig
     ; mutable suspected : bool
     ; mutable goaded_by : Seat.Set.t
     ; mutable stack_exit : stack_exit
-    ; mutable cant_be_blocked_this_turn : bool
-    ; mutable cant_block_this_turn : bool
     }
   [@@deriving sexp]
 

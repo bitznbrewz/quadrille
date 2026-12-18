@@ -327,6 +327,11 @@ module Cr_mana_cost = struct
 end
 
 module Mana_pool = struct
+  type retention =
+    | Until_step_end
+    | Until_turn_end
+  [@@deriving sexp, compare, equal]
+
   type t =
     { mutable w : int
     ; mutable u : int
@@ -334,71 +339,64 @@ module Mana_pool = struct
     ; mutable r : int
     ; mutable g : int
     ; mutable c : int
-    ; mutable persistent_r : int
+    ; mutable retained : (Mana_symbol.t * int) list
     }
   [@@deriving sexp, compare, equal]
 
-  let empty () = { w = 0; u = 0; b = 0; r = 0; g = 0; c = 0; persistent_r = 0 }
+  let empty () = { w = 0; u = 0; b = 0; r = 0; g = 0; c = 0; retained = [] }
+  let copy t = { t with retained = t.retained }
+  let total t = t.w + t.u + t.b + t.r + t.g + t.c + List.sum (module Int) t.retained ~f:snd
 
-  let copy t =
-    { w = t.w
-    ; u = t.u
-    ; b = t.b
-    ; r = t.r
-    ; g = t.g
-    ; c = t.c
-    ; persistent_r = t.persistent_r
-    }
-  ;;
-
-  let total t = t.w + t.u + t.b + t.r + t.g + t.c + t.persistent_r
-
-  let add t sym n =
-    if n > 0
-    then (
-      match sym with
-      | Mana_symbol.Color W -> t.w <- t.w + n
-      | Color U -> t.u <- t.u + n
-      | Color B -> t.b <- t.b + n
-      | Color R -> t.r <- t.r + n
-      | Color G -> t.g <- t.g + n
-      | Colorless -> t.c <- t.c + n)
-  ;;
-
-  let add_persistent_red t n = if n > 0 then t.persistent_r <- t.persistent_r + n
-
-  let get t = function
+  let temporary t = function
     | Mana_symbol.Color W -> t.w
     | Color U -> t.u
     | Color B -> t.b
-    | Color R -> t.r + t.persistent_r
+    | Color R -> t.r
     | Color G -> t.g
     | Colorless -> t.c
   ;;
 
+  let set_temporary t sym n =
+    match sym with
+    | Mana_symbol.Color W -> t.w <- n
+    | Color U -> t.u <- n
+    | Color B -> t.b <- n
+    | Color R -> t.r <- n
+    | Color G -> t.g <- n
+    | Colorless -> t.c <- n
+  ;;
+
+  let retained t sym = List.Assoc.find t.retained sym ~equal:Mana_symbol.equal |> Option.value ~default:0
+
+  let set_retained t sym n =
+    let rest = List.Assoc.remove t.retained sym ~equal:Mana_symbol.equal in
+    t.retained
+    <- (if n = 0
+        then rest
+        else List.sort ((sym, n) :: rest) ~compare:(fun (a, _) (b, _) -> Mana_symbol.compare a b))
+  ;;
+
+  let add ?(retention = Until_step_end) t sym n =
+    if n > 0
+    then (
+      match retention with
+      | Until_step_end -> set_temporary t sym (temporary t sym + n)
+      | Until_turn_end -> set_retained t sym (retained t sym + n))
+  ;;
+
+  let get t sym = temporary t sym + retained t sym
+
+  (* Spend mana with the earliest expiry first. An unsuccessful payment is atomic. *)
   let spend t sym n =
     if n <= 0
     then true
+    else if get t sym < n
+    then false
     else (
-      match sym with
-      | Mana_symbol.Color W ->
-        if t.w >= n then (t.w <- t.w - n; true) else false
-      | Color U ->
-        if t.u >= n then (t.u <- t.u - n; true) else false
-      | Color B ->
-        if t.b >= n then (t.b <- t.b - n; true) else false
-      | Color R ->
-        if t.r + t.persistent_r >= n
-        then (
-          let from_temp = Int.min t.r n in
-          t.r <- t.r - from_temp;
-          t.persistent_r <- t.persistent_r - (n - from_temp);
-          true)
-        else false
-      | Color G ->
-        if t.g >= n then (t.g <- t.g - n; true) else false
-      | Colorless ->
-        if t.c >= n then (t.c <- t.c - n; true) else false)
+      let current = temporary t sym in
+      set_temporary t sym (Int.max 0 (current - n));
+      if current < n then set_retained t sym (retained t sym - (n - current));
+      true)
   ;;
 
   let empty_between_steps t =
@@ -412,7 +410,7 @@ module Mana_pool = struct
 
   let empty_end_of_turn t =
     empty_between_steps t;
-    t.persistent_r <- 0
+    t.retained <- []
   ;;
 end
 
@@ -465,14 +463,15 @@ module Object_filter = struct
     | Tapped
     | Attacking
     | Dealt_damage_this_turn
+    | Suspected
     | Has_keyword of Cr_keyword.t
     | Power of Cmp.t * quantity
     | Mana_value of Cmp.t * quantity
     | And of t list
     | Or of t list
     | Not of t
-    (** Runtime object identities, never accepted from a card definition.
-        CR 611.2c fixes group membership and CR 400.7 distinguishes a return. *)
+    (** Runtime object identities, never accepted from a card definition. CR 611.2c fixes group membership
+        and CR 400.7 distinguishes a return. *)
     | Specific of Ids.Card_instance_id.t
     | Resolved_group of Timestamp.t Ids.Card_instance_id.Map.t
 
@@ -486,6 +485,29 @@ module Object_filter = struct
     | Controller_graveyard_size
     | Source_counters of Counter_kind.t
     | Opponent_noncombat_damage_this_turn
+    | Scale of int * quantity
+    | Add of quantity * quantity
+    | Max of quantity * quantity
+    | Sum_power of t
+    | Greatest_power of t
+    | Total_mana_value of t
+    | Devotion of Card.Color.t
+    | Source_counter_total
+    | Spells_cast_this_turn
+    | Instants_sorceries_cast_this_turn
+    | Life_gained_this_turn
+    | Life_lost_this_turn of Player_rel.t
+    | Cards_drawn_this_turn of Player_rel.t
+    | Experience_counters
+    | Rad_counters
+    | Recipient_hand_size
+    | Recipient_life_lost_this_turn
+    | Half_recipient_life_rounded_up
+    | Target_hand_size of [ `Player of Player_rel.t ]
+    | Previous_count
+    | Previous_matching of t
+    | Previous_power
+    | Previous_mana_value
     | Attacking_creature_count
   [@@deriving sexp, compare, equal]
 end
@@ -501,43 +523,88 @@ module Quantity = struct
     | Controller_graveyard_size
     | Source_counters of Counter_kind.t
     | Opponent_noncombat_damage_this_turn
+    | Scale of int * t
+    | Add of t * t
+    | Max of t * t
+    | Sum_power of Object_filter.t
+    | Greatest_power of Object_filter.t
+    | Total_mana_value of Object_filter.t
+    | Devotion of Card.Color.t
+    | Source_counter_total
+    | Spells_cast_this_turn
+    | Instants_sorceries_cast_this_turn
+    | Life_gained_this_turn
+    | Life_lost_this_turn of Player_rel.t
+    | Cards_drawn_this_turn of Player_rel.t
+    | Experience_counters
+    | Rad_counters
+    | Recipient_hand_size
+    | Recipient_life_lost_this_turn
+    | Half_recipient_life_rounded_up
+    | Target_hand_size of [ `Player of Player_rel.t ]
+    | Previous_count
+    | Previous_matching of Object_filter.t
+    | Previous_power
+    | Previous_mana_value
     | Attacking_creature_count
   [@@deriving sexp, compare, equal]
 end
 
 module Target_spec = struct
-  (** A domain supplies a mandatory predicate in addition to the caller's
-      filter. Even [`Creature Any] cannot select a noncreature. The closed
-      rows are also the S-expression decoders for each effect operand. *)
+  (** A domain supplies a mandatory predicate in addition to the caller's filter. Even [`Creature Any]
+      cannot select a noncreature. The closed rows are also the S-expression decoders for each effect
+      operand. *)
   type player = [ `Player of Player_rel.t ] [@@deriving sexp, compare, equal]
+
   type creature = [ `Creature of Object_filter.t ] [@@deriving sexp, compare, equal]
 
-  type damageable_permanent = [ creature | `Damageable_permanent of Object_filter.t ]
+  type damageable_permanent =
+    [ creature
+    | `Damageable_permanent of Object_filter.t
+    ]
   [@@deriving sexp, compare, equal]
 
   type damageable =
-    [ player | damageable_permanent | `Damageable of Player_rel.t * Object_filter.t ]
+    [ player
+    | damageable_permanent
+    | `Damageable of Player_rel.t * Object_filter.t
+    ]
   [@@deriving sexp, compare, equal]
 
-  type permanent = [ damageable_permanent | `Permanent of Object_filter.t ]
+  type permanent =
+    [ damageable_permanent
+    | `Permanent of Object_filter.t
+    ]
   [@@deriving sexp, compare, equal]
 
   type spell = [ `Spell of Object_filter.t ] [@@deriving sexp, compare, equal]
 
   type bounce =
-    [ permanent | spell | `Spell_or_permanent of Object_filter.t * Object_filter.t ]
+    [ permanent
+    | spell
+    | `Spell_or_permanent of Object_filter.t * Object_filter.t
+    ]
   [@@deriving sexp, compare, equal]
 
-  type own_gy_permanent = [ `Own_gy_permanent of Object_filter.t ]
+  type own_gy_permanent = [ `Own_gy_permanent of Object_filter.t ] [@@deriving sexp, compare, equal]
+
+  type gy_permanent =
+    [ own_gy_permanent
+    | `Gy_permanent of Object_filter.t
+    ]
   [@@deriving sexp, compare, equal]
 
-  type gy_permanent = [ own_gy_permanent | `Gy_permanent of Object_filter.t ]
+  type own_gy_card =
+    [ own_gy_permanent
+    | `Own_gy_card of Object_filter.t
+    ]
   [@@deriving sexp, compare, equal]
 
-  type own_gy_card = [ own_gy_permanent | `Own_gy_card of Object_filter.t ]
-  [@@deriving sexp, compare, equal]
-
-  type gy_card = [ own_gy_card | `Gy_card of Object_filter.t | `Gy_permanent of Object_filter.t ]
+  type gy_card =
+    [ own_gy_card
+    | `Gy_card of Object_filter.t
+    | `Gy_permanent of Object_filter.t
+    ]
   [@@deriving sexp, compare, equal]
 
   type chosen =
@@ -549,31 +616,88 @@ module Target_spec = struct
     ]
   [@@deriving sexp, compare, equal]
 
-  type t = [ chosen | `No_target ] [@@deriving sexp, compare, equal]
+  type t =
+    [ chosen
+    | `No_target
+    ]
+  [@@deriving sexp, compare, equal]
 
   let uses_x (spec : t) =
     let rec filter (f : Object_filter.t) =
       match f with
       | And fs | Or fs -> List.exists fs ~f:filter
       | Not f -> filter f
-      | Mana_value (_, q) | Power (_, q) ->
-        (match q with
-         | X -> true
-         | Count_objects nested -> filter nested
-         | Const _ | Trigger_amount | Controller_life | Controller_hand_size
-         | Controller_graveyard_size | Source_counters _ | Opponent_noncombat_damage_this_turn
-         | Attacking_creature_count -> false)
-      | Any | Self | Attached_to_source | Paired_with_source | In_zone _ | Has_type _
-      | Has_subtype _ | Has_basic_land_type _ | Has_color _ | Colorless | Monocolored
-      | Legendary | Basic | Token | Historic | Planeswalker | Permanent | Tapped | Attacking
-      | Dealt_damage_this_turn | Has_keyword _ | Specific _ | Resolved_group _
-      | Controlled_by _ | Owned_by _ -> false
+      | Mana_value (_, q) | Power (_, q) -> quantity q
+      | Any
+      | Self
+      | Attached_to_source
+      | Paired_with_source
+      | In_zone _
+      | Has_type _
+      | Has_subtype _
+      | Has_basic_land_type _
+      | Has_color _
+      | Colorless
+      | Monocolored
+      | Legendary
+      | Basic
+      | Token
+      | Historic
+      | Planeswalker
+      | Permanent
+      | Tapped
+      | Attacking
+      | Dealt_damage_this_turn
+      | Suspected
+      | Has_keyword _
+      | Specific _
+      | Resolved_group _
+      | Controlled_by _
+      | Owned_by _ -> false
+    and quantity (q : Quantity.t) =
+      match q with
+      | X -> true
+      | Count_objects f | Previous_matching f | Sum_power f | Greatest_power f | Total_mana_value f ->
+        filter f
+      | Scale (_, q) -> quantity q
+      | Add (a, b) | Max (a, b) -> quantity a || quantity b
+      | Const _
+      | Trigger_amount
+      | Controller_life
+      | Controller_hand_size
+      | Controller_graveyard_size
+      | Source_counters _
+      | Opponent_noncombat_damage_this_turn
+      | Attacking_creature_count
+      | Devotion _
+      | Source_counter_total
+      | Spells_cast_this_turn
+      | Instants_sorceries_cast_this_turn
+      | Life_gained_this_turn
+      | Life_lost_this_turn _
+      | Cards_drawn_this_turn _
+      | Experience_counters
+      | Rad_counters
+      | Recipient_hand_size
+      | Recipient_life_lost_this_turn
+      | Half_recipient_life_rounded_up
+      | Target_hand_size _
+      | Previous_count
+      | Previous_power
+      | Previous_mana_value -> false
     in
     match spec with
     | `No_target | `Player _ | `Single_target_stack_item -> false
     | `Spell_or_permanent (spell, permanent) -> filter spell || filter permanent
-    | `Creature f | `Permanent f | `Damageable_permanent f | `Damageable (_, f) | `Spell f
-    | `Own_gy_card f | `Own_gy_permanent f | `Gy_card f | `Gy_permanent f -> filter f
+    | `Creature f
+    | `Permanent f
+    | `Damageable_permanent f
+    | `Damageable (_, f)
+    | `Spell f
+    | `Own_gy_card f
+    | `Own_gy_permanent f
+    | `Gy_card f
+    | `Gy_permanent f -> filter f
   ;;
 end
 
@@ -586,12 +710,77 @@ module Duration = struct
   [@@deriving sexp, compare, equal, hash]
 end
 
+(* Layer 6 grants may be static or temporary. The parameters describe
+   the granted rules, independently of which card produced them. *)
+module Granted_ability = struct
+  type t =
+    | Tap_for_mana of Mana_symbol.t
+    | Equip_zero
+    | Switch_power_toughness
+    | Untap_and_modify_pt of
+        { mana : Cr_mana_cost.t
+        ; power : int
+        ; toughness : int
+        }
+    | Draw_on_damage_to_player of
+        { label : string
+        ; count : int
+        }
+    | Prevent_combat_damage_and_draw of string
+  [@@deriving sexp, compare, equal]
+end
+
+module Static_condition = struct
+  type t =
+    | Always
+    | Your_turn
+    | Untapped
+    | Attached
+    | Paired
+    | Compare of Quantity.t * Cmp.t * Quantity.t
+  [@@deriving sexp, compare, equal]
+end
+
+(* Card definitions contain expressions, never runtime layer effects (which
+   already have identities, timestamps, controllers and concrete values). *)
+module Static_mod = struct
+  type t =
+    | Add_type of Card.Card_type.t
+    | Add_subtype of Subtype.t
+    | Set_types_and_subtypes of
+        { types : Card.Card_type.t list
+        ; subtypes : Subtype.t list
+        }
+    | Become_basic_land of Basic_land_type.t
+    | Add_basic_land_type of Basic_land_type.t
+    | Set_colors of Card.Color.t list
+    | Add_color of Card.Color.t
+    | Remove_all_abilities
+    | Add_keyword of Cr_keyword.t
+    | Grant_ability of Granted_ability.t
+    | Cant_block
+    | Set_cda_pt of Quantity.t * Quantity.t
+    | Set_base_pt of Quantity.t * Quantity.t
+    | Modify_pt of Quantity.t * Quantity.t
+    | Switch_pt
+  [@@deriving sexp, compare, equal]
+end
+
+(* Static rules are copiable values on cards and non-copy tokens alike. *)
+module Continuous_grant = struct
+  type t =
+    { cond : Static_condition.t
+    ; filter : Object_filter.t
+    ; mods : Static_mod.t list
+    }
+  [@@deriving sexp, compare, equal]
+end
+
 module Token_ability = struct
   type t =
     | Treasure_mana
     | Food_life
-    | Artifact_count_bonus
-    | Free_equip_with_bonus of int * int * Cr_keyword.t list
+    | Continuous_grant of Continuous_grant.t
   [@@deriving sexp, compare, equal]
 end
 
@@ -601,18 +790,20 @@ module Printed_characteristics = struct
     ; subtypes : Subtype.t list option
     ; basic : bool
     ; token_text : (Cr_keyword.t list * Token_ability.t list) option
+    ; reverse_of : string option
     }
   [@@deriving sexp, compare, equal]
 
-  (* The protocol has no supertype or subtype field. Recover missing
-     metadata once at import, before any copy, text or type changes. *)
+  (* The protocol has no supertype or subtype field. Recover missing metadata once at import, before any
+     copy, text or type changes. *)
   let of_oracle ?subtypes (oracle : Card.Oracle_card.t) =
     let metadata =
-      if not (Card.Oracle_card.is_land oracle) then None
-      else
+      if not (Card.Oracle_card.is_land oracle)
+      then None
+      else (
         match Quadrille_core.Card_metadata.basic_land_info oracle.name with
         | Some (_, types) -> Some (true, types)
-        | None -> Printed_land_types.find oracle.name
+        | None -> Printed_land_types.find oracle.name)
     in
     let basic, subtypes =
       match metadata with
@@ -632,12 +823,18 @@ module Printed_characteristics = struct
         in
         basic, subtypes
     in
-    { oracle; subtypes; basic; token_text = None }
+    { oracle; subtypes; basic; token_text = None; reverse_of = None }
   ;;
 
   let token ~subtypes ~keywords ~abilities oracle =
-    { oracle; basic = false; subtypes = Some subtypes; token_text = Some (keywords, abilities) }
+    { oracle
+    ; basic = false
+    ; subtypes = Some subtypes
+    ; token_text = Some (keywords, abilities)
+    ; reverse_of = None
+    }
   ;;
+
   let with_power_toughness t power toughness =
     { t with oracle = { t.oracle with power = Some power; toughness = Some toughness } }
   ;;
@@ -649,6 +846,13 @@ module Printed_characteristics = struct
     let is_basic t = t.basic
     let subtypes t = t.subtypes
     let token_text t = t.token_text
+    let reverse_of t = t.reverse_of
+
+    (* A reverse face carries its own text even when its name is also printed on an unrelated card. Copies
+       retain this provenance. *)
+    let reverse ~front ~subtypes oracle =
+      { (of_oracle ~subtypes oracle) with reverse_of = Some (name front) }
+    ;;
   end
 end
 
@@ -674,14 +878,9 @@ module Evaluated_characteristics = struct
     ; is_legendary : bool
     ; mana_value : int
     ; mana_cost : Cr_mana_cost.t
-    ; mantle_pump : bool
-    ; free_equip : bool
-    ; paired_damage_draw : bool
+    ; granted_abilities : Granted_ability.t list
     ; cant_attack_seats : Seat.t list
     ; cant_block : bool
-    ; extra_mana_ability_colorless : bool
-    ; sokratic_dialogue : bool [@default false] [@sexp_drop_default.equal]
-    ; can_switch_pt : bool [@default false] [@sexp_drop_default.equal]
     }
   [@@deriving sexp, compare, equal]
 
@@ -692,6 +891,7 @@ module Evaluated_characteristics = struct
   let is_historic t = is_artifact t || t.is_legendary || List.mem t.subtypes Saga ~equal:Subtype.equal
   let is_creature_or_planeswalker t = is_creature t || t.is_planeswalker
 
+  let has_grant t grant = List.mem t.granted_abilities grant ~equal:Granted_ability.equal
   let has_keyword t kw = List.mem t.keywords kw ~equal:Cr_keyword.equal
 
   let has_creature_type t kind =
@@ -723,19 +923,11 @@ module Evaluated_characteristics = struct
 end
 
 module Cr_object = struct
-  type designation = Brotherhood | Enclave | Warped | Free_play [@@deriving sexp, equal]
-
   type stack_exit =
     | Normal
     | Exile_instead_of_graveyard
     | Exile_on_exit
-  [@@deriving sexp]
-
-  type exile_duration =
-    | This_turn
-    | Through_next_turn
-    | Indefinite
-  [@@deriving sexp]
+  [@@deriving sexp, compare, equal]
 
   type t =
     { id : Ids.Card_instance_id.t
@@ -762,12 +954,11 @@ module Cr_object = struct
     ; mutable last_lore : int
     ; mutable paired_with : Ids.Card_instance_id.t option
     ; mutable exiled_by : Ids.Card_instance_id.t option
-    ; mutable exiled_playable_by : (Seat.t * exile_duration) option
     ; mutable entered_this_turn : bool
     ; mutable cast_from_hand : bool
     ; mutable mana_spent_colors : Card.Color.t list
     ; mutable mana_spent_total : int
-    ; mutable designation : designation option
+    ; mutable chosen_mode : int option
     ; mutable copy_of : Printed_characteristics.t option
     ; mutable triggered_this_turn : Int.Set.t
     ; mutable activated_this_turn : int
@@ -777,8 +968,6 @@ module Cr_object = struct
     ; mutable suspected : bool
     ; mutable goaded_by : Seat.Set.t
     ; mutable stack_exit : stack_exit
-    ; mutable cant_be_blocked_this_turn : bool
-    ; mutable cant_block_this_turn : bool
     }
   [@@deriving sexp]
 
@@ -833,9 +1022,8 @@ module Cr_object = struct
     t.last_lore <- 0;
     t.paired_with <- None;
     t.exiled_by <- None;
-    t.exiled_playable_by <- None;
     t.copy_of <- None;
-    t.designation <- None;
+    t.chosen_mode <- None;
     t.stack_exit <- Normal;
     t.entered_this_turn <- false;
     t.triggered_this_turn <- Int.Set.empty;
@@ -845,8 +1033,6 @@ module Cr_object = struct
     t.dealt_damage_this_turn <- false;
     t.suspected <- false;
     t.goaded_by <- Seat.Set.empty;
-    t.cant_be_blocked_this_turn <- false;
-    t.cant_block_this_turn <- false;
     (match new_zone with
      | Battlefield | Graveyard | Exile | Stack | Command -> t.visibility <- Public
      | Hand -> t.visibility <- Only [ t.owner ]

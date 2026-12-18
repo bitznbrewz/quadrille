@@ -12,12 +12,27 @@ val is_effect_currently_active : t -> Cr_layers.Continuous_effect.t -> bool
 val eval_cache_key_now : t -> eval_cache_key
 val evaluate_battlefield : t -> Evaluated_characteristics.t Ids.Card_instance_id.Map.t
 
-val power_outside_battlefield
+val static_condition
+  : Eval_filter.context -> value:(Quantity.t -> int) -> Cr_card_dsl.Static_condition.t -> bool
+val concrete_mod
+  : value:(Quantity.t -> int) -> Cr_card_dsl.Static_mod.t -> Cr_layers.Modification.t
+val proposed_spell
+  : t -> controller:Seat.t -> Cr_object.t -> Cr_card_dsl.Face_def.selected
+  -> Cr_object.t * Evaluated_characteristics.t
+val iter_statics
   :  t
-  -> controller:Seat.t
-  -> ?casting_from_hand:bool
-  -> Card.Oracle_card.t
-  -> int
+  -> eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t
+  -> f:(Eval_filter.context -> Cr_card_dsl.Static_def.t -> unit)
+  -> unit
+val grant_play
+  :  t -> player:Seat.t -> lands:bool -> zone:Zone.t -> scope:Play_permission.scope
+  -> duration:Dsl.Permission_duration.t -> free_cast:bool -> stack_exit:Cr_object.stack_exit -> unit
+val grant_card
+  :  t -> player:Seat.t -> lands:bool -> zone:Zone.t -> Cr_object.t
+  -> duration:Dsl.Permission_duration.t -> free_cast:bool -> stack_exit:Cr_object.stack_exit -> unit
+val permission_applies
+  : t -> seat:Seat.t -> Cr_object.t -> Evaluated_characteristics.t -> Play_permission.t -> bool
+val has_play_permission : t -> Seat.t -> Cr_object.t -> bool
 
 (** Evaluate a prospective entrant alongside the current battlefield, without
     changing either the game state or its cached battlefield evaluation. *)

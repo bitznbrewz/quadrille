@@ -124,12 +124,11 @@ let%test_unit "A targeted mode publishes the same two permanents to every observ
   check
     t
     "Untimely Malfunction"
-    [ "can't block"
-    ; Ids.Card_instance_id.to_string a.id
-    ; Ids.Card_instance_id.to_string b.id
-    ];
+    [ "can't block"; Ids.Card_instance_id.to_string a.id; Ids.Card_instance_id.to_string b.id ];
   settle t;
-  assert (a.cant_block_this_turn && b.cant_block_this_turn)
+  assert (
+    Option.exists (I.evaluated_object t a.id) ~f:(fun ev -> ev.cant_block)
+    && Option.exists (I.evaluated_object t b.id) ~f:(fun ev -> ev.cant_block))
 ;;
 
 let%test_unit "Old stack JSON and sexps still decode with just one target" =

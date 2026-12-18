@@ -633,7 +633,7 @@ let%expect_test "Replay_journal: multi-turn DST record-and-replay with runtime-c
       triggers =
         [ { event = Dsl.Trigger_event.enters ~controller:You (Has_type Land)
           ; label = "DST Landfall gain 2 life"
-          ; body = Gain_life 2
+          ; body = (Core (Gain_life (Controller, Const 2)))
           ; once_per_turn = false
           ; requires_untapped = false
           ; condition = Always
@@ -687,8 +687,7 @@ let%expect_test "Replay_journal: multi-turn DST record-and-replay with runtime-c
     { (Dsl.Card_def.default ~name:"DST Necro Stitch" ~coverage:(Partial "auto-picks gy"))
       with
       spell =
-        Resolve (Reanimate_gy_card
-          { target = `Gy_permanent (Object_filter.Has_type Creature); tapped = false; lose_mv_life = true })
+        Resolve (Core (Sequence [ Move_object (Reanimate { target = `Gy_permanent (Object_filter.Has_type Creature); tapped = false }); Lose_life (Controller, Previous_mana_value) ]))
     }
   in
   let extra_defs_list =

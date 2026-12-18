@@ -233,14 +233,20 @@ let%test_unit "CR 120.4, 704.5a. Damage to all players gives life before checkin
   [%test_eq: int list] [ 4; 39; 39; 39 ] (List.map (I.seats t) ~f:(I.life t))
 ;;
 
-let%test_unit "CR 608.2c, 702.2, 702.15. Two damage instructions in one spell stay \
-               separate"
-  =
+let%test_unit "CR 608.2c, 702.2, 702.15. Two damage instructions in one spell stay separate" =
   let probe = Cr_rules_test.mk_card ~types:[ Sorcery ] "Two waves" in
   let def =
     { (Cr_card_dsl.lookup probe) with
       extra_keywords = [ Lifelink; Deathtouch ]
-    ; spell = Resolve (Sequence [ Deal_damage_each_creature 1; Deal_damage_each_creature 1 ])
+    ; spell =
+        Resolve
+          (Core
+             (Sequence
+                [ Deal_damage_each
+                    { players = None; objects = Some (Has_type Creature); amount = Const 1 }
+                ; Deal_damage_each
+                    { players = None; objects = Some (Has_type Creature); amount = Const 1 }
+                ]))
     }
   in
   let t = engine ~extra_defs:(String.Map.singleton probe.name def) () in

@@ -107,7 +107,7 @@ let%test_unit "An opponent's temporary grant cannot increase the active player's
     { (Dsl.Card_def.default ~name:"Land watcher" ~coverage:Full) with
       triggers =
         [ { (Land_etb_test.trigger (Dsl.Trigger_event.enters ~controller:Opponent (Has_type Land)) label) with
-            body = Additional_land_drops_this_turn 1
+            body = (Core (Additional_land_drops 1))
           }
         ]
     }
@@ -183,15 +183,18 @@ let search_game ?(count = 2) ?(to_top = false) to_zone =
   let def =
     { (Dsl.Card_def.default ~name:"Tutor" ~coverage:Full) with
       spell =
-        Resolve (Search_library
-          { card_types = [ Land ]
-          ; basic_only = true
-          ; land_subtypes = None
-          ; to_zone
-          ; to_top
-          ; tapped = false
-          ; count
-          })
+        Resolve
+          (Core
+             (Search_library
+                { who = Controller
+                ; filter = And [ Has_type Land; Basic ]
+                ; to_zone
+                ; to_top
+                ; tapped = false
+                ; count
+                ; reveal = true
+                ; optional = false
+                }))
     }
   in
   game ~defs:[ def ] ()

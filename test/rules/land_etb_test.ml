@@ -17,7 +17,7 @@ let with_defs defs =
 ;;
 
 let trigger
-  ?(body = Dsl.Effect.Nop)
+  ?(body = Dsl.Effect.Core Nop)
   ?(requires_untapped = false)
   ?(condition = Dsl.Trigger_condition.Always)
   event
@@ -203,7 +203,7 @@ let%test_unit "Paying the last life removes the payer before landfall targets ar
     { (Dsl.Card_def.default ~name:"Targeted landfall" ~coverage:Full) with
       triggers =
         [ trigger
-            ~body:(Require_target (`Player Player_rel.Opponent))
+            ~body:(Core (Require_target (`Player Player_rel.Opponent)))
             (Dsl.Trigger_event.enters ~controller:Opponent (Has_type Land))
             "Choose a survivor"
         ]
@@ -346,18 +346,28 @@ let%test_unit "Scalding Tarn resolves after the searched shock's entry, without 
   assert (Zone.equal normal.zone Battlefield)
 ;;
 
-let%test_unit "A tapped land search may pay the last life before the next instruction \
-               saves the player"
+let%test_unit "A tapped land search may pay the last life before the next instruction saves the \
+               player"
   =
   let name = "Search then gain" in
   let def =
     { (Dsl.Card_def.default ~name ~coverage:Full) with
       spell =
-        Resolve (Sequence
-          [ Search_land_to_battlefield
-              { basic_only = false; subtypes = Some [ Swamp ]; tapped = true }
-          ; Gain_life 1
-          ])
+        Resolve
+          (Core
+             (Sequence
+                [ Search_library
+                    { who = Controller
+                    ; filter = And [ Has_type Land; Has_basic_land_type Swamp ]
+                    ; to_zone = Battlefield
+                    ; to_top = false
+                    ; tapped = true
+                    ; count = 1
+                    ; reveal = true
+                    ; optional = false
+                    }
+                ; Gain_life (Controller, Const 1)
+                ]))
     }
   in
   let t = with_defs [ def ] in
@@ -458,9 +468,7 @@ module Drop = struct
   ;;
 end
 
-let%test_unit "Multiple tapped lands never spend the same life twice or lose a nested \
-               choice"
-  =
+let%test_unit "Multiple tapped lands never spend the same life twice or lose a nested choice" =
   Quickcheck.test
     Drop.gen
     ~shrinker:Drop.shrinker
@@ -471,15 +479,18 @@ let%test_unit "Multiple tapped lands never spend the same life twice or lose a n
       let ramp =
         { (Dsl.Card_def.default ~name:"Ramp" ~coverage:Full) with
           spell =
-            Resolve (Search_library
-              { card_types = [ Land ]
-              ; basic_only = false
-              ; land_subtypes = None
-              ; to_zone = Battlefield
-              ; to_top = false
-              ; tapped = true
-              ; count = List.length drops
-              })
+            Resolve
+              (Core
+                 (Search_library
+                    { who = Controller
+                    ; filter = Has_type Land
+                    ; to_zone = Battlefield
+                    ; to_top = false
+                    ; tapped = true
+                    ; count = List.length drops
+                    ; reveal = true
+                    ; optional = false
+                    }))
         }
       in
       let bolt =
@@ -501,10 +512,7 @@ let%test_unit "Multiple tapped lands never spend the same life twice or lose a n
       let before = library () in
       I.set_life t Seat_0 5;
       ignore (enchantment t Seat_1 "Polluted Bonds" : Cr_object.t);
-      activate
-        t
-        (I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Sorcery ] ramp.name))
-        ramp.name;
+      activate t (I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Sorcery ] ramp.name)) ramp.name;
       I.resolve_all_stack t;
       (* Select the seeded lands in order before their individual entry choices. *)
       action t (Choose_option_indices (List.init (List.length drops) ~f:Fn.id));
@@ -518,8 +526,8 @@ let%test_unit "Multiple tapped lands never spend the same life twice or lose a n
             [%test_eq: string] header name;
             [%test_eq: Ids.Card_instance_id.t list] (library ()) before;
             List.iter fields ~f:(fun field -> assert (Zone.equal field.zone Library));
-            (* The resolving spell remains on the stack. No landfall trigger
-               can be put there during the entry choices. *)
+            (* The resolving spell remains on the stack. No landfall trigger can be put there
+               during the entry choices. *)
             [%test_eq: string list] [ ramp.name ] (I.stack_labels t);
             assert (I.is_alive t Seat_0);
             choose t [ (if pay then sprintf "Pay %d life" cost else "Enter tapped") ];
@@ -541,9 +549,7 @@ let%test_unit "Multiple tapped lands never spend the same life twice or lose a n
       let count label = List.count labels ~f:(String.equal label) in
       [%test_eq: int] (count "Premature payment") 0;
       [%test_eq: int] (count "Polluted Bonds drain 2") (List.length drops);
-      [%test_eq: int]
-        (count "Landfall")
-        (if remaining > 0 then bolts * List.length drops else 0);
+      [%test_eq: int] (count "Landfall") (if remaining > 0 then bolts * List.length drops else 0);
       if remaining > 0
       then
         List.iter fields ~f:(fun field ->
@@ -721,6 +727,6 @@ let%test_unit "Struggle's as-entry choice precedes placement and resolution" =
   assert (Zone.equal card.zone Stack && List.is_empty (history t));
   choose t [ "Brotherhood" ];
   assert (Zone.equal card.zone Battlefield);
-  assert (Option.equal Cr_object.equal_designation card.designation (Some Brotherhood));
+  assert (Option.equal Int.equal card.chosen_mode (Some 0));
   [%test_eq: entry_event list] (history t) [ Resolved ]
 ;;

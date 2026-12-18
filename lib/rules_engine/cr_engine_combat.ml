@@ -15,27 +15,13 @@ let attack_tax_against_target ~attacking_planeswalker t ~defender ~num_attackers
   then 0
   else (
     let eval = evaluate_battlefield t in
-    let ench_count =
-      Map.count eval ~f:(fun ev ->
-        Seat.equal ev.controller defender && Evaluated_characteristics.is_enchantment ev)
-    in
-    let per_creature_tax =
-      List.fold t.battlefield ~init:0 ~f:(fun acc id ->
-        match find_obj t id, Map.find eval id with
-        | Some o, Some ev
-          when (not o.phased_out)
-               && (not ev.abilities_removed)
-               && Seat.equal ev.controller defender ->
-          List.fold
-            (active_rules t ev).statics
-            ~init:acc
-            ~f:(fun a -> function
-            | Attack_tax_fixed n when not attacking_planeswalker -> a + n
-            | Attack_tax_per_enchantment -> a + ench_count
-            | _ -> a)
-        | _ -> acc)
-    in
-    per_creature_tax * num_attackers)
+    let tax = ref 0 in
+    iter_statics t ~eval ~f:(fun ctx -> function
+      | Attack_tax { amount; planeswalkers }
+        when Seat.equal ctx.controller defender && (planeswalkers || not attacking_planeswalker) ->
+        tax := !tax + Int.max 0 (Eval_filter.quantity ctx ~controller:defender amount)
+      | _ -> ());
+    !tax * num_attackers)
 ;;
 
 let attack_tax_against t ~defender ~num_attackers =
@@ -276,12 +262,12 @@ let resolve_combat_damage_step t ~first_strike_only =
       gain_life t (Map.find_exn eval id).controller amount ~reason:(name ^ " lifelink"));
     List.iter t.battlefield ~f:(fun id ->
       match Map.find eval id with
-      | Some ev when has_static t ev Opponent_combat_draw && not (Seat.equal ev.controller t.active_seat)
+      | Some ev when has_static t ev (Special Opponent_combat_draw) && not (Seat.equal ev.controller t.active_seat)
                      && List.exists !damaged ~f:(fun seat -> not (Seat.equal seat ev.controller)) ->
         queue_trigger t ~source_id:id ~controller:ev.controller ~source_name:ev.name
           ~label:"Nelly Borca draw" ~affected_seat:(Some t.active_seat)
           (* Same two-player draw instruction as Loran (CR 121.2c). *)
-          Draw_with_affected_player
+          (Core (Draw (You_and `Affected_player, Const 1)))
       | _ -> ());
     let summary =
       if List.is_empty !summaries
@@ -414,44 +400,27 @@ let next_turn t =
 (* CR 402.2, 613.11. Setting a maximum and removing it both change
    the game rules. The most recent applicable effect wins. *)
 let maximum_hand_size t seat =
-  let initial =
-    match (player t seat).no_max_hand_size_since with
-    | None -> -1, 7
-    | Some timestamp -> timestamp, Int.max_value
-  in
-  Map.fold (evaluate_battlefield t) ~init:initial ~f:(fun ~key:id ~data:ev ((ts, _) as prev) ->
-    let obj = obj_exn t id in
-    let stamp = Cr_object.layer_timestamp obj in
-    if obj.phased_out || ev.abilities_removed || stamp < ts then prev
-    else
-      List.fold (active_rules t ev).statics ~init:prev ~f:(fun best -> function
-        | No_max_hand_size_for_all -> stamp, Int.max_value
-        | No_max_hand_size when Seat.equal ev.controller seat ->
-          stamp, Int.max_value
-        | Max_hand_size_twenty when Seat.equal ev.controller seat -> stamp, 20
-        | _ -> best))
-  |> snd
+  let rule = ref (Option.value (player t seat).hand_size_rule ~default:(-1, Some 7)) in
+  iter_statics t ~eval:(evaluate_battlefield t) ~f:(fun ctx -> function
+    | Max_hand_size { applies_to; limit } when Eval_filter.player ctx applies_to seat ->
+      let stamp = Cr_object.layer_timestamp (Option.value_exn ctx.source) in
+      if stamp >= fst !rule then rule := stamp, limit
+    | _ -> ());
+  Option.value (snd !rule) ~default:Int.max_value
 ;;
 
 let end_turn_effects t =
   (* CR 514.2. Damage and turn-limited effects end simultaneously. *)
+  t.play_permissions <- List.filter t.play_permissions ~f:(fun grant ->
+    not (Dsl.Permission_duration.equal grant.duration Until_end_of_turn));
   Array.iter t.players ~f:(fun p ->
-    List.iter p.exile ~f:(fun id ->
-      let obj = obj_exn t id in
-      match obj.exiled_playable_by with
-      | Some (_, This_turn) -> obj.exiled_playable_by <- None
-      | _ -> ());
-    p.great_work_access <- false;
     p.hexproof_this_turn <- false;
-    p.cant_gain_life_this_turn <- false;
-    p.emry_castable_artifacts <- Ids.Card_instance_id.Set.empty);
+    p.cant_gain_life_this_turn <- false);
   List.iter t.battlefield ~f:(fun id ->
     let o = obj_exn t id in
     o.damage_marked <- 0;
     o.deathtouch_damage_marked <- false;
-    o.last_noncombat_damage_source <- None;
-    o.cant_be_blocked_this_turn <- false;
-    o.cant_block_this_turn <- false);
+    o.last_noncombat_damage_source <- None);
   expire_effects t ~f:(fun eff -> Duration.equal eff.duration Until_end_of_turn);
   check_sbas_and_flush t
 ;;
@@ -481,15 +450,12 @@ let finish_turn t =
    | Some next_seat ->
      (* CR 500.7, 611.2a. [turn] counts rounds. Advance permissions only
         for the seat whose actual turn is starting, including an extra turn. *)
-     List.iter (all_seats t) ~f:(fun s ->
-       List.iter (player t s).exile ~f:(fun id ->
-         let obj = obj_exn t id in
-         match obj.exiled_playable_by with
-         | Some (seat, Through_next_turn) when Seat.equal seat next_seat ->
-           obj.exiled_playable_by <- Some (seat, This_turn)
-         | None when Option.equal Cr_object.equal_designation obj.designation (Some Warped) ->
-           obj.exiled_playable_by <- Some (s, Indefinite)
-         | _ -> ()));
+     t.play_permissions <- List.map t.play_permissions ~f:(fun grant ->
+       match grant.duration with
+       | Until_end_of_next_turn when Seat.equal grant.player next_seat ->
+         { grant with duration = Until_end_of_turn }
+       | Starting_next_turn -> { grant with duration = While_in_zone }
+       | Until_end_of_next_turn | Until_end_of_turn | While_in_zone -> grant);
      t.active_seat <- next_seat;
      t.priority_seat <- next_seat;
      t.phase <- Untap;
@@ -584,18 +550,6 @@ let advance_phase t =
       (* Step-entry triggers *)
       (match next_p with
        | Upkeep ->
-         List.iter (all_seats t) ~f:(fun s ->
-           let sp = player t s in
-           List.iter sp.bauble_draws ~f:(fun source_id ->
-             queue_trigger t ~source_id ~source_name:(Cr_object.physical_name (obj_exn t source_id)) ~controller:s
-               ~label:"Mishra's Bauble — delayed draw" (Draw 1));
-           sp.bauble_draws <- []);
-         List.iter (all_seats t) ~f:(fun s ->
-           let sp = player t s in
-           List.iter sp.denial_draws ~f:(fun (source_id, optional) ->
-             queue_trigger t ~source_id ~source_name:(Cr_object.physical_name (obj_exn t source_id)) ~controller:s
-               ~label:"Arcane Denial draw" (if optional then Denial_draw else Draw 1));
-           sp.denial_draws <- []);
          if (player t t.active_seat).alive then fire_step t Upkeep;
          run_sbas_and_flush t
        | Postcombat_main ->
@@ -606,7 +560,13 @@ let advance_phase t =
          if active.rad_counters > 0 then
            Option.iter (List.hd active.command_zone |> Option.first_some (List.hd t.battlefield))
              ~f:(fun source_id -> queue_trigger t ~source_id ~controller:t.active_seat
-               ~source_name:"Radiation" ~label:"Radiation" (Radiation 0));
+               ~source_name:"Radiation" ~label:"Radiation"
+               (Core (Sequence
+                  [ Mill (Controller, Rad_counters)
+                  ; Add_player_counters
+                      (Controller, `Rad, Scale (-1, Previous_matching (Not (Has_type Land))))
+                  ; Lose_life (Controller, Previous_count)
+                  ])));
          let eval = evaluate_battlefield t in
          List.iter t.battlefield ~f:(fun id ->
            match Map.find eval id with
@@ -620,19 +580,6 @@ let advance_phase t =
          fire_step t Begin_combat;
          run_sbas_and_flush t
        | End_step ->
-         (* CR 603.7b–c, 702.185a. The delayed trigger is due once, even
-            if its original permanent has since left or phased out. *)
-         t.pending_triggers <- t.next_end_step_triggers @ t.pending_triggers;
-         t.next_end_step_triggers <- [];
-         List.iter (all_seats t) ~f:(fun s ->
-           let sp = player t s in
-           List.iter sp.locust_returns ~f:(fun (source_id, timestamp) ->
-             match find_obj t source_id with
-             | Some obj when Zone.equal obj.zone Graveyard && obj.timestamp = timestamp ->
-               queue_trigger t ~source_id ~source_name:(Cr_object.physical_name obj) ~controller:s
-                 ~label:"The Locust God — return" Return_self_from_gy_to_hand
-             | _ -> ());
-           sp.locust_returns <- []);
          fire_step t End_step;
          run_sbas_and_flush t
        | _ -> ())
@@ -645,7 +592,7 @@ let perform_untap_step t =
   let act = t.active_seat in
   let act_p = player t act in
   act_p.standing_yield <- None;
-  act_p.teferis_protection_active <- false;
+  act_p.protected_until_next_turn <- false;
   expire_for_turn t act;
   List.iter t.battlefield ~f:(fun id ->
     let obj = obj_exn t id in
@@ -653,25 +600,17 @@ let perform_untap_step t =
   phase_in_at_untap t act;
   let eval = evaluate_battlefield t in
   let rules = collect_replacement_rules t () in
-  let seats_with_unwinding =
-    List.filter (all_seats t) ~f:(fun s ->
-      (not (Seat.equal s act))
-      && has_active_static t ~controller:s (function
-        | Unwinding_clock -> true
-        | _ -> false))
-  in
+  let extra = ref [] in
+  iter_statics t ~eval ~f:(fun ctx -> function
+    | Untap_on_others_steps filter when not (Seat.equal ctx.controller act) ->
+      extra := (ctx, filter) :: !extra
+    | _ -> ());
   List.iter t.battlefield ~f:(fun id ->
     match find_obj t id, Map.find eval id with
     | Some obj, Some ev when not obj.phased_out ->
       let should_untap =
         Seat.equal ev.controller act
-        || (Evaluated_characteristics.is_artifact ev
-            && List.mem seats_with_unwinding ev.controller ~equal:Seat.equal)
-        || ((not (Seat.equal ev.controller act))
-            && List.mem
-                 (active_rules t ev).statics
-                 Victory_chimes_untap
-                 ~equal:Dsl.Static_def.equal)
+        || List.exists !extra ~f:(fun (ctx, filter) -> Eval_filter.matches ctx filter obj ev)
       in
       if should_untap && obj.tapped
       then (

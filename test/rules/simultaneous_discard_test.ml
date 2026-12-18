@@ -101,7 +101,7 @@ let spell eff =
   let oracle = Cr_rules_test.mk_card ~types:[ Sorcery ] name in
   let def =
     { (Dsl.Card_def.default ~name ~coverage:Full) with
-      spell = Resolve (Sequence [ eff; Gain_life 1 ])
+      spell = Resolve (Core (Sequence [ eff; Gain_life (Controller, Const 1) ]))
     }
   in
   oracle, def
@@ -136,23 +136,35 @@ let check ?targeted eff seats =
 let%test_unit "CR 101.4, 404.3. Each opponent chooses two physical cards in graveyard \
                order"
   =
-  check (Each_opp_discards 2) [ Seat_3; Seat_0; Seat_1 ]
+  check (Discard { who = Each Opponent; count = Const 2; filter = Any }) [ Seat_3; Seat_0; Seat_1 ]
 ;;
 
 let%test_unit "CR 701.9b. Target player makes the choice and the sequence resumes once" =
-  check ~targeted:true (Target_player_discards (`Player Player_rel.Opponent, 2)) [ Seat_1 ]
+  check
+    ~targeted:true
+    (Discard { who = Target (`Player Player_rel.Opponent); count = Const 2; filter = Any })
+    [ Seat_1 ]
 ;;
 
 let%test_unit "CR 701.9b. Controller chooses self-discards and graveyard order" =
-  check (Discard_self 2) [ Seat_2 ]
+  check (Discard { who = Controller; count = Const 2; filter = Any }) [ Seat_2 ]
 ;;
 
 let%test_unit "CR 404.3. Loot uses the selected graveyard order" =
-  check (Loot { draw = 2; discard = 2 }) [ Seat_2 ]
+  check
+    (Sequence
+       [ Draw (Controller, Const 2); Discard { who = Controller; count = Const 2; filter = Any } ])
+    [ Seat_2 ]
 ;;
 
 let%test_unit "CR 404.3. Wheel waits for all graveyard orders before drawing" =
-  let t, spell, _ = run (Wheel { each_player = true; draw = 3 }) in
+  let t, spell, _ =
+    run
+      (Sequence
+         [ Discard { who = Each Any; count = Recipient_hand_size; filter = Any }
+         ; Draw (Each Any, Const 3)
+         ])
+  in
   let before = List.map Seat.all ~f:(fun s -> s, List.rev (I.hand t s)) in
   List.iter [ Seat.Seat_2; Seat_3; Seat_0; Seat_1 ] ~f:(fun seat ->
     List.iter before ~f:(fun (s, cs) ->
@@ -168,11 +180,16 @@ let%test_unit "CR 404.3. Wheel waits for all graveyard orders before drawing" =
 
 let%test_unit "Validated discards with real choices retain Full, negative counts fail" =
   List.iter
-    Cr_card_dsl.Effect.
-      [ false, Discard_self 1
-      ; true, Target_player_discards (`Player Player_rel.Opponent, 1)
-      ; false, Each_opp_discards 1
-      ; false, Loot { draw = 1; discard = 1 }
+    Cr_card_dsl.Core_effect.
+      [ false, Discard { who = Controller; count = Const 1; filter = Any }
+      ; ( true
+        , Discard { who = Target (`Player Player_rel.Opponent); count = Const 1; filter = Any } )
+      ; false, Discard { who = Each Opponent; count = Const 1; filter = Any }
+      ; ( false
+        , Sequence
+            [ Draw (Controller, Const 1)
+            ; Discard { who = Controller; count = Const 1; filter = Any }
+            ] )
       ]
     ~f:(fun (targeted, eff) ->
       let oracle, def = spell eff in
@@ -183,12 +200,14 @@ let%test_unit "Validated discards with real choices retain Full, negative counts
         |> Result.ok_or_failwith
       in
       assert (List.is_empty warnings && Dsl.Coverage_tier.is_full checked.coverage));
-  let oracle, def = spell (Each_opp_discards (-1)) in
+  let oracle, def = spell (Discard { who = Each Opponent; count = Const (-1); filter = Any }) in
   assert (Result.is_error (Cr_engine.validate_card_def ~oracle def))
 ;;
 
 let%test_unit "CR 601.2c. A target discard needs a player target, even in a sequence" =
-  let _, def = spell (Target_player_discards (`Player Player_rel.Opponent, 1)) in
+  let _, def =
+    spell (Discard { who = Target (`Player Player_rel.Opponent); count = Const 1; filter = Any })
+  in
   let encoded = Dsl.Card_def.sexp_of_t def |> Sexp.to_string_mach in
   List.iter
     [ `No_target
@@ -198,20 +217,27 @@ let%test_unit "CR 601.2c. A target discard needs a player target, even in a sequ
     ]
     ~f:(fun spec ->
       let pattern = Target_spec.sexp_of_t (`Player Opponent) |> Sexp.to_string_mach in
-      let malformed = String.substr_replace_all encoded ~pattern
-          ~with_:(Target_spec.sexp_of_t spec |> Sexp.to_string_mach) in
+      let malformed =
+        String.substr_replace_all
+          encoded
+          ~pattern
+          ~with_:(Target_spec.sexp_of_t spec |> Sexp.to_string_mach)
+      in
       assert (not (String.equal malformed encoded));
-      assert (Result.is_error (Result.try_with (fun () ->
-        Dsl.Card_def.t_of_sexp (Sexp.of_string malformed)))))
+      assert (
+        Result.is_error
+          (Result.try_with (fun () -> Dsl.Card_def.t_of_sexp (Sexp.of_string malformed)))))
 ;;
 
-let%test_unit "CR 609.3. Zero discards skip the prompt and excess discards stop at hand \
-               size"
-  =
-  let t, _, _ = run (Discard_self 0) in
+let%test_unit "CR 609.3. Zero discards skip the prompt and excess discards stop at hand size" =
+  let t, _, _ = run (Discard { who = Controller; count = Const 0; filter = Any }) in
   settle t;
   [%test_eq: int] 41 (I.life t Seat_2);
-  let t, _, _ = run ~targeted:true (Target_player_discards (`Player Player_rel.Opponent, 17)) in
+  let t, _, _ =
+    run
+      ~targeted:true
+      (Discard { who = Target (`Player Player_rel.Opponent); count = Const 17; filter = Any })
+  in
   let cards = List.rev (I.hand t Seat_1) in
   assert (List.length cards < 17);
   submit t Seat_1 cards;
@@ -221,7 +247,7 @@ let%test_unit "CR 609.3. Zero discards skip the prompt and excess discards stop 
 ;;
 
 let%test_unit "CR 101.4. The active opponent chooses first on a different caster's turn" =
-  let oracle, def = spell (Each_opp_discards 1) in
+  let oracle, def = spell (Discard { who = Each Opponent; count = Const 1; filter = Any }) in
   let t = engine ~extra_defs:(String.Map.singleton oracle.name def) () in
   let spell = I.put_in_hand t ~owner:Seat_2 { oracle with types = [ Instant ] } in
   List.iter [ Seat.Seat_0; Seat_1 ] ~f:(fun s ->

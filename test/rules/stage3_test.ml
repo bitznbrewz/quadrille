@@ -78,19 +78,22 @@ let%test_unit "CR 305.7 and 613. All registered rules text obeys ability loss" =
                   (And [ Has_type Land; Not (Has_type Creature); Colorless ])
                   subject)
           then failwithf "Wrong types or color after Imprisoned on %s" name ();
-          assert ev.extra_mana_ability_colorless)))
+          assert (E.has_grant ev (Tap_for_mana Colorless)))))
 ;;
 
 let forest_search ~basic_only =
-  D.Effect.Search_library
-    { card_types = [ Land ]
-    ; basic_only
-    ; land_subtypes = Some [ Forest ]
-    ; to_zone = Hand
-    ; to_top = false
-    ; tapped = false
-    ; count = 1
-    }
+  D.Effect.Core
+    (Search_library
+       { who = Controller
+       ; filter =
+           And [ Has_type Land; (if basic_only then Basic else Any); Has_basic_land_type Forest ]
+       ; to_zone = Hand
+       ; to_top = false
+       ; tapped = false
+       ; count = 1
+       ; reveal = true
+       ; optional = false
+       })
 ;;
 
 let%test_unit "CR 205.4 and 305.6. A basic land type is independent of the basic \
@@ -131,7 +134,25 @@ let%test_unit "CR 205.4 and 305.6. A basic land type is independent of the basic
 
 let%test_unit "Basic Plains searches exclude typed nonbasics but include snowy basics" =
   let name = "Find basic Plains" in
-  let t = game ~defs:[ spell name (Search_basic_to_hand (Plains, 2)) ] () in
+  let t =
+    game
+      ~defs:
+        [ spell
+            name
+            (Core
+               (Search_library
+                  { who = Controller
+                  ; filter = And [ Basic; Has_basic_land_type Plains ]
+                  ; to_zone = Hand
+                  ; to_top = false
+                  ; tapped = false
+                  ; count = 2
+                  ; reveal = true
+                  ; optional = false
+                  }))
+        ]
+      ()
+  in
   List.iter [ "Hallowed Fountain"; "Plains"; "Snow-Covered Plains" ] ~f:(fun n ->
     ignore (I.put_on_top_of_library t ~owner:Seat_0 (from_catalog n) : Cr_object.t));
   Ramp_test.cast t name;
@@ -175,7 +196,7 @@ let%test_unit "Khârn's prevention follows the ability across name changes and d
                under Dress Down"
   =
   let name = "Damage probe" in
-  let damage = spell name (Deal_damage_to_target (`Creature Any, 1)) in
+  let damage = spell name (Core (Deal_damage (Target (`Creature Any), Const 1))) in
   List.iter [ `Real; `Blanked; `Namesake ] ~f:(fun case ->
     let t = game ~defs:[ damage ] () in
     let real = "Khârn the Betrayer" in
@@ -213,15 +234,19 @@ let%test_unit "Puresteel's metalcraft and Mantle's granted ability are layer-6 e
   let equipment = named t "Skullclamp" in
   give t paladin (Override_name "A renamed Knight");
   give t mantle (Override_name "A renamed Equipment");
-  assert (not (eval t equipment).free_equip);
+  assert (not (E.has_grant (eval t equipment) Equip_zero));
   ignore (put t (make ~types:[ Artifact ] "Third artifact") : Cr_object.t);
   attach t mantle wearer;
   wearer.tapped <- true;
   I.add_mana t Seat_0 Colorless 3;
   let check allowed =
     I.set_phase t ~active:Seat_0 Precombat_main;
-    [%test_eq: bool] allowed (eval t equipment).free_equip;
-    [%test_eq: bool] allowed (eval t wearer).mantle_pump;
+    [%test_eq: bool] allowed (E.has_grant (eval t equipment) Equip_zero);
+    [%test_eq: bool]
+      allowed
+      (E.has_grant
+         (eval t wearer)
+         (Untap_and_modify_pt { mana = Cr_mana_cost.make ~generic:3 []; power = 2; toughness = 2 }));
     [%test_eq: bool]
       allowed
       (Option.is_some (A.find t equipment ~target:(Permanent wearer.id) "Equip {0}"));
@@ -235,7 +260,7 @@ let%test_unit "Puresteel's metalcraft and Mantle's granted ability are layer-6 e
 let%test_unit "Flash from transformed Heliod uses the current rules despite a new name" =
   let t = game () in
   let heliod = put t (make ~power:4 ~toughness:4 "Heliod, the Radiant Dawn") in
-  heliod.copy_of <- Some (D.Face_def.transform Warped_eclipse heliod.printed);
+  Audit_scenario.set_reverse_face heliod;
   give t heliod (Override_name "Renamed God");
   let sorcery = I.put_in_hand t ~owner:Seat_0 (make ~types:[ Sorcery ] "Timing probe") in
   let can_cast () =
@@ -265,7 +290,7 @@ let%test_unit "An animated Folio loses its table-wide hand-size effect when blan
 ;;
 
 let%test_unit "CR 610.3. Grasp's existing exile ends even after name and ability loss" =
-  let bounce = spell "Return probe" (Bounce_target (`Permanent Any)) in
+  let bounce = spell "Return probe" (Core (Move_object (Bounce (`Permanent Any)))) in
   let t = game ~defs:[ bounce ] () in
   let victim =
     I.put_on_battlefield t ~owner:Seat_1 (make ~power:2 ~toughness:2 "Captive")
@@ -301,9 +326,8 @@ let%test_unit "CR 111.3. Treasure and Urza's Construct have copiable abilities \
         ]
     in
     let body =
-      D.Effect.Sequence
-        (List.map specs ~f:(fun token ->
-           D.Effect.Create_tokens { token; count = 1; recipient = `Controller }))
+      D.Effect.Core (Sequence (List.map specs ~f:(fun token ->
+           D.Core_effect.Create_token { who = Controller; token; count = Const 1 })))
     in
     let t = game ~defs:[ spell name body ] () in
     cast_probe t name;
@@ -332,33 +356,26 @@ let%test_unit "CR 111.3. Treasure and Urza's Construct have copiable abilities \
     assert (matches t (And [ Token; Has_type Artifact; Has_subtype Treasure ]) mana))
 ;;
 
-let%test_unit "CR 604.3. Power filters apply CDAs to hand, graveyard and stack candidates"
-  =
+let%test_unit "CR 604.3. Power filters apply CDAs to hand, graveyard and stack candidates" =
   let predicate = F.And [ Has_type Creature; Power (Eq, Controller_hand_size) ] in
-  let recover = spell "Recover" (Return_gy_card_to_hand (`Own_gy_permanent predicate)) in
+  let recover =
+    spell "Recover" (Core (Move_object (From_graveyard (`Own_gy_permanent predicate, `Hand))))
+  in
   let spell_filter = F.And [ In_zone Stack; predicate ] in
   let counter =
     spell
       "Counterprobe"
-      (Counter_target_spell
-         { target = `Spell spell_filter
-         ; unless_pay = None
-         ; give_tokens = None
-         ; arcane_denial = false
-         })
+      (Core (Counter_spell { target = `Spell spell_filter; unless_pay = None }))
   in
   let t = game ~defs:[ recover; counter ] () in
-  let crawler () =
-    make ~types:[ Artifact; Creature ] ~power:0 ~toughness:0 "Psychosis Crawler"
-  in
+  let crawler () = make ~types:[ Artifact; Creature ] ~power:0 ~toughness:0 "Psychosis Crawler" in
   let hand oracle = I.put_in_hand t ~owner:Seat_0 oracle in
   let in_hand = hand (crawler ()) in
   let in_gy = I.put_in_graveyard t ~owner:Seat_0 (crawler ()) in
   let recover = hand (make ~types:[ Sorcery ] "Recover") in
   let counter = hand (make ~types:[ Instant ] "Counterprobe") in
   assert (matches t predicate in_hand && matches t predicate in_gy);
-  assert (
-    Option.is_some (cast_index (priority t Seat_0) recover ~target:(Permanent in_gy.id)));
+  assert (Option.is_some (cast_index (priority t Seat_0) recover ~target:(Permanent in_gy.id)));
   cast t Seat_0 in_hand;
   let stack_id = (List.hd_exn (I.stack_entries t)).stack_id in
   let target = Action.Target.Stack_item stack_id in
@@ -368,8 +385,7 @@ let%test_unit "CR 604.3. Power filters apply CDAs to hand, graveyard and stack c
   [%test_eq: Zone.t] Graveyard in_hand.zone
 ;;
 
-let%test_unit "One nested filter drives a layer, an ETB trigger and a target announcement"
-  =
+let%test_unit "One nested filter drives a layer, an ETB trigger and a target announcement" =
   let count = Quantity.Count_objects (And [ Has_type Artifact; Controlled_by You ]) in
   let filter =
     F.And
@@ -381,9 +397,12 @@ let%test_unit "One nested filter drives a layer, an ETB trigger and a target ann
       ]
   in
   let watch =
-    Ability_target_test.trigger "Watcher" (D.Trigger_event.enters filter) (Gain_life 2)
+    Ability_target_test.trigger
+      "Watcher"
+      (D.Trigger_event.enters filter)
+      (Core (Gain_life (Controller, Const 2)))
   in
-  let remove = spell "Removal" (Exile_target (`Permanent filter)) in
+  let remove = spell "Removal" (Core (Move_object (Permanent (`Permanent filter, Exile)))) in
   let t = game ~defs:[ watch; remove ] () in
   let source = put t (make ~types:[ Artifact ] "Watcher") in
   I.add_continuous_effect
@@ -398,10 +417,7 @@ let%test_unit "One nested filter drives a layer, an ETB trigger and a target ann
     ; modification = Modify_pt (2, 2)
     };
   let hand ~generic name =
-    I.put_in_hand
-      t
-      ~owner:Seat_0
-      (make ~generic ~keywords:[ Flying ] ~power:2 ~toughness:2 name)
+    I.put_in_hand t ~owner:Seat_0 (make ~generic ~keywords:[ Flying ] ~power:2 ~toughness:2 name)
   in
   let eligible = hand ~generic:1 "Small flyer" in
   let other = hand ~generic:2 "Large flyer" in
@@ -413,8 +429,7 @@ let%test_unit "One nested filter drives a layer, an ETB trigger and a target ann
   [%test_eq: int] 42 (I.life t Seat_0);
   let check obj expected =
     let can_target =
-      Option.is_some
-        (cast_index (priority t Seat_0) removal ~target:(Permanent obj.Cr_object.id))
+      Option.is_some (cast_index (priority t Seat_0) removal ~target:(Permanent obj.Cr_object.id))
     in
     [%test_eq: bool] expected can_target;
     [%test_eq: int] (if expected then 4 else 2) (A.power t obj)
@@ -433,7 +448,7 @@ let%test_unit "CR 601.2b–c and 602.2b. Target filters constrain payable X valu
   let name = "Variable exile" in
   let x_cost = Cr_mana_cost.make ~x_count:1 [] in
   let filter = F.Or [ Power (Eq, X); Mana_value (Eq, X) ] in
-  let body = D.Effect.Exile_target (`Creature filter) in
+  let body = D.Effect.Core (Move_object (Permanent ((`Creature filter), Exile))) in
   List.iter [ `Spell; `Activation ] ~f:(fun kind ->
     let def =
       match kind with
@@ -445,6 +460,7 @@ let%test_unit "CR 601.2b–c and 602.2b. Target filters constrain payable X valu
               ; body
               ; once_per_turn = false
               ; timing = Instant_speed
+              ; resolution_text = None
               ; from_zone = Battlefield
               ; cost = { D.Activation_cost.empty with mana = x_cost }
               }
@@ -513,7 +529,7 @@ let%test_unit "CR 603.10a. A departing observer sees other creatures leave in ei
       Ability_target_test.trigger
         name
         (Leaves_battlefield (And [ Has_type Creature; Not Self ]))
-        (Gain_life 2)
+        (Core (Gain_life (Controller, Const 2)))
     in
     let t = game ~defs:[ def ] () in
     let watcher () = put t (make ~power:2 ~toughness:2 name) in
@@ -543,7 +559,7 @@ let%test_unit "CR 700.1. Equal source predicates observe the same damage packets
       Ability_target_test.trigger
         name
         (D.Trigger_event.damage ~exact_amount:1 source (Creature Any))
-        (Gain_life 1)
+        (Core (Gain_life (Controller, Const 1)))
     in
     let t = engine ~extra_defs:(String.Map.singleton name def) () in
     ignore (put t (make ~types:[ Enchantment ] name) : Cr_object.t);
@@ -558,15 +574,15 @@ let%test_unit "CR 700.1. Equal source predicates observe the same damage packets
     [%test_eq: int] 42 (I.life t Seat_0))
 ;;
 
-let%test_unit "CR 122.6. Counter filters see the entering creature and the result of \
-               mass placement"
+let%test_unit "CR 122.6. Counter filters see the entering creature and the result of mass \
+               placement"
   =
   let name = "Count counters" in
   let watcher =
     Ability_target_test.trigger
       name
       (Counter_added (And [ Has_type Creature; Controlled_by You; Power (Ge, Const 3) ]))
-      (Gain_life 2)
+      (Core (Gain_life (Controller, Const 2)))
   in
   let entrant =
     { (D.Card_def.default ~name:"Growing" ~coverage:Full) with
@@ -576,7 +592,12 @@ let%test_unit "CR 122.6. Counter filters see the entering creature and the resul
   let pump =
     spell
       "Group pump"
-      (Pump_all_own_creatures { power = 1; toughness = 1; permanent_counters = true })
+      (Core
+         (Add_counters
+            { target = Matching (And [ Has_type Creature; Controlled_by You ])
+            ; kind = Plus_one
+            ; count = Const 1
+            }))
   in
   List.iter [ false; true ] ~f:(fun blank ->
     let t = game ~defs:[ watcher; entrant; pump ] () in
@@ -601,8 +622,8 @@ let%test_unit "Two once-per-turn abilities on one object have independent occurr
   let watcher =
     { (D.Card_def.default ~name ~coverage:Full) with
       triggers =
-        [ once (D.Trigger_event.enters (Has_type Creature)) (Gain_life 2)
-        ; once (Life_change (You, `Gain)) (Draw 1)
+        [ once (D.Trigger_event.enters (Has_type Creature)) (Core (Gain_life (Controller, Const 2)))
+        ; once (Life_change (You, `Gain)) (Core (Draw (Controller, Const 1)))
         ]
     }
   in
@@ -627,7 +648,10 @@ let%test_unit "CR 608.2h. A death trigger uses its source's last counters and ow
   let name = "Passing the torch" in
   let spec = F.And [ Controlled_by Owner; Power (Le, Source_counters Quest) ] in
   let def =
-    Ability_target_test.trigger name (Dies Self) (Exile_target (`Creature spec))
+    Ability_target_test.trigger
+      name
+      (Dies Self)
+      (Core (Move_object (Permanent (`Creature spec, Exile))))
   in
   let t = game ~defs:[ def ] () in
   let source = put t (make ~power:1 ~toughness:1 name) in
@@ -648,7 +672,7 @@ let%test_unit "CR 608.2h. A death trigger uses its source's last counters and ow
 
 let%test_unit "CR 608.2b. Additional damage targets use X at announcement and resolution" =
   let name = "Divided shot" in
-  let body = D.Effect.Divide_two_damage (`Creature (Power (Le, X))) in
+  let body = D.Effect.Core (Deal_damage (Divide_between_two (`Creature (Power (Le, X))), Const 2)) in
   let def =
     { (spell name body) with mana_cost_override = Some (Cr_mana_cost.make ~x_count:1 []) }
   in

@@ -84,8 +84,8 @@ let%test_unit "Untimely Malfunction resolves only on surviving creature targets"
     choose t [ "Left"; "Right" ];
     respond ();
     [%test_eq: bool] (fizzled t name) (not (first || second));
-    [%test_eq: bool] left.cant_block_this_turn first;
-    [%test_eq: bool] right.cant_block_this_turn second)
+    [%test_eq: bool] (Option.exists (I.evaluated_object t left.id) ~f:(fun ev -> ev.cant_block)) first;
+    [%test_eq: bool] (Option.exists (I.evaluated_object t right.id) ~f:(fun ev -> ev.cant_block)) second)
 ;;
 
 let%test_unit "Losing either half of Forked Bolt never reallocates its point of damage" =

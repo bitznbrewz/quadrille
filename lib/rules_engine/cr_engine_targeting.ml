@@ -9,9 +9,31 @@ module Dsl = Cr_card_dsl
 (* Cost Computation & Target Enumeration *)
 (* ========================================================================= *)
 
-let artifact_or_colorless t (face : Dsl.Face_def.selected) =
-  face_has_type t face.oracle Artifact
-  || not (List.exists Card.Color.all ~f:(Cr_mana_cost.has_color face.printed))
+(* CR 601.2. Self modifiers apply on the prospective spell. Other
+   grants are relative to each active source's controller. In both cases
+   test the selected face, including its CDA and printed colors. *)
+let iter_cast_rules t ~eval seat obj face ~f =
+  let spell, ev = proposed_spell t ~controller:seat obj face in
+  let apply ~self (ctx : Eval_filter.context) (rule : Dsl.Static_def.t) =
+    match rule with
+    | Cost_modifier { filter; applies_to; _ }
+    | Grant_cast_keyword { filter; applies_to; _ }
+      when Bool.equal self (Eval_filter.self_only filter) && Eval_filter.player ctx applies_to seat ->
+      let ctx = Eval_filter.when_casting ctx ~from_zone:obj.zone ~owner:obj.owner in
+      if Eval_filter.matches ctx filter spell ev then f ctx rule
+    | _ -> ()
+  in
+  let ctx = filter_context ~source:spell t ~eval ~controller:seat in
+  List.iter (active_rules t ev).statics ~f:(apply ~self:true ctx);
+  iter_statics t ~eval ~f:(apply ~self:false)
+;;
+
+let granted_keyword t ~eval seat obj face wanted =
+  let found = ref false in
+  iter_cast_rules t ~eval seat obj face ~f:(fun _ -> function
+    | Grant_cast_keyword { keyword; _ } when Poly.equal wanted keyword -> found := true
+    | _ -> ());
+  !found
 ;;
 
 type spell_cost =
@@ -29,7 +51,7 @@ let cost_for_face t seat (obj : Cr_object.t) ~from_zone
     from_command_zone
     && List.mem
          def.statics
-         Dsl.Static_def.Liesa_commander_life_tax
+         (Dsl.Static_def.Special Liesa_commander_life_tax)
          ~equal:Dsl.Static_def.equal
   in
   let cmd_tax_mana =
@@ -52,79 +74,20 @@ let cost_for_face t seat (obj : Cr_object.t) ~from_zone
       | Pay_life_or_discard _ | Pay_x_life | Retrace_discard_land -> cost)
   in
   let tax = ref cmd_tax_mana in
-  (* Apply static cost reductions *)
   let reduction = ref 0 in
-  let is_inst_or_sorc =
-    List.mem face.oracle.types Instant ~equal:Card.Card_type.equal
-    || List.mem face.oracle.types Sorcery ~equal:Card.Card_type.equal
-  in
-  let has_color = Cr_mana_cost.has_color printed in
-  let is_creature = Card.Oracle_card.is_creature face.oracle in
-  let own_artifacts =
+  let own_artifacts = lazy (
     Map.count eval ~f:(fun ev ->
-      Seat.equal ev.controller seat && Evaluated_characteristics.is_artifact ev)
+      Seat.equal ev.controller seat && Evaluated_characteristics.is_artifact ev))
   in
-  (* Self-cost reductions *)
   if List.mem def.extra_keywords Affinity_for_artifacts ~equal:Cr_keyword.equal
-  then reduction := !reduction + own_artifacts;
-  List.iter def.statics ~f:(function
-    | Cost_reduction_creature_count ->
-      reduction := !reduction + Map.count eval ~f:Evaluated_characteristics.is_creature
-    | Cost_reduction_own_power ->
-      let power =
-        Map.fold eval ~init:0 ~f:(fun ~key:_ ~data:ev acc ->
-          if Seat.equal ev.controller seat && Evaluated_characteristics.is_creature ev
-          then acc + Evaluated_characteristics.effective_power ev
-          else acc)
-      in
-      reduction := !reduction + Int.max 0 power
-    | Cost_reduction_attacking_creatures ->
-      reduction := !reduction + List.length t.combat.attacks
-    | Cost_reduction_opp_noncombat_damage ->
-      reduction := !reduction + (player t seat).noncombat_damage_dealt_to_opps_this_turn
-    | Cost_reduction_noncreature_artifacts_mv ->
-      let total_mv =
-        Map.fold eval ~init:0 ~f:(fun ~key:_ ~data:ev acc ->
-          if Seat.equal ev.controller seat
-             && Evaluated_characteristics.is_artifact ev
-             && not (Evaluated_characteristics.is_creature ev)
-          then acc + ev.mana_value
-          else acc)
-      in
-      reduction := !reduction + total_mv
-    | _ -> ());
-  (* CR 601.2f. Increases apply before discounts, including on alternative costs. *)
-  List.iter t.battlefield ~f:(fun id ->
-    match find_obj t id, Map.find eval id with
-    | Some perm, Some ev when not perm.phased_out && not ev.abilities_removed ->
-      let own = Seat.equal ev.controller seat in
-      List.iter (active_rules t ev).statics ~f:(function
-        | Opponent_spell_tax n when not own -> tax := !tax + n
-        | _ when not own -> ()
-        | Reduce_by_opponents_draws ->
-          reduction := !reduction + List.sum (module Int) (opponents_in_game t seat)
-            ~f:(fun s -> (player t s).cards_drawn_this_turn)
-        | Cost_reduction_power_four_or_more n
-          when is_creature && power_outside_battlefield t ~controller:seat
-                 ~casting_from_hand:(Zone.equal obj.zone Hand) face.oracle >= 4 ->
-          reduction := !reduction + n
-        | Cost_reduction_instants_sorceries n when is_inst_or_sorc ->
-          reduction := !reduction + n
-        | Cost_reduction_white n when has_color W -> reduction := !reduction + n
-        | Grant_affinity_to_creatures when is_creature || def.is_planeswalker ->
-          reduction := !reduction + own_artifacts
-        | Cost_reduction { card_types; colors; amount } ->
-          let type_ok =
-            List.is_empty card_types
-            || List.exists card_types ~f:(fun ct ->
-                 List.mem face.oracle.types ct ~equal:Card.Card_type.equal)
-          in
-          let color_ok =
-            List.is_empty colors
-            || List.exists colors ~f:has_color
-          in
-          if type_ok && color_ok then reduction := !reduction + Int.max 0 amount
-        | _ -> ())
+  then reduction := Lazy.force own_artifacts;
+  (* Keep increases and reductions separate until X is bound (CR 601.2f). *)
+  iter_cast_rules t ~eval seat obj face ~f:(fun ctx -> function
+    | Cost_modifier { delta; _ } ->
+      let amount = Eval_filter.quantity ctx ~controller:ctx.controller delta in
+      if amount > 0 then tax := !tax + amount else reduction := !reduction - amount
+    | Grant_cast_keyword { keyword = `Affinity; _ } ->
+      reduction := !reduction + Lazy.force own_artifacts
     | _ -> ());
   let life_payments =
     match alt_cost with
@@ -143,7 +106,7 @@ let effective_spell_cost t seat obj (plan : Dsl.Cast_plan.t) =
 ;;
 
 let payable_life (p : player_state) =
-  if p.teferis_protection_active then 0 else Int.max 0 p.life
+  if p.protected_until_next_turn then 0 else Int.max 0 p.life
 ;;
 
 (* Costs during a resolution use the same life budget as casting.
@@ -153,15 +116,8 @@ let solve_mana_cost ?sources t seat cost =
   let sources = Option.value_or_thunk sources ~default:(fun () -> untapped_mana_sources t seat) in
   Cr_mana.solve_payment ~pool:p.mana_pool ~sources ~cost
     ~life_available:(payable_life p) ~damage_loss:(mana_damage_loss t seat)
-    ~krrik_active:(has_active_static t ~controller:seat (function Krrik_phyrexian_black -> true | _ -> false))
+    ~krrik_active:(has_active_static t ~controller:seat (function Special Krrik_phyrexian_black -> true | _ -> false))
     ()
-;;
-
-let trigger_payment_cost = function
-  | Dsl.Trigger_payment.Affected_player_may_pay_to_prevent tax
-  | Controller_may_pay_to_resolve tax -> Cr_mana_cost.make ~generic:tax []
-  | Controller_may_pay_hybrid_to_resolve (c1, c2) ->
-    Cr_mana_cost.make ~hybrid:[ c1, c2 ] []
 ;;
 
 let spell_payment_inputs ?delve_options t seat (obj : Cr_object.t) ~(face : Dsl.Face_def.selected) =
@@ -170,7 +126,7 @@ let spell_payment_inputs ?delve_options t seat (obj : Cr_object.t) ~(face : Dsl.
   let def = lookup_def t face.oracle in
   let krrik_active =
     has_active_static t ~controller:seat (function
-      | Krrik_phyrexian_black -> true
+      | Special Krrik_phyrexian_black -> true
       | _ -> false)
   in
   let delve_cards =
@@ -181,10 +137,7 @@ let spell_payment_inputs ?delve_options t seat (obj : Cr_object.t) ~(face : Dsl.
   in
   let has_improvise =
     List.mem def.extra_keywords Improvise ~equal:Cr_keyword.equal
-    || ((not (face_has_type t face.oracle Artifact))
-        && has_active_static t ~controller:seat (function
-          | Grant_improvise_to_nonartifacts -> true
-          | _ -> false))
+    || granted_keyword t ~eval seat obj face `Improvise
   in
   let improvise_artifacts =
     if has_improvise
@@ -352,48 +305,21 @@ let spell_payments t seat obj ~(face : Dsl.Face_def.selected)
    player announces targets. This applies to every mode of a graveyard cast. *)
 let legal_modes t ~caster ~is_instant ~obj_id ?x modes =
   List.filter modes ~f:(fun (_, body) ->
-    let spec = Dsl.Effect.target body in
+    let spec = Dsl.Effect.target (Core body) in
     not (List.is_empty (enumerate_targets_for_spec t ~caster ~is_instant ~exclude_id:obj_id ?x spec)))
 ;;
 
-type top_permissions =
-  { play_land : bool
-  ; cast_normally : bool
-  ; cast_artifacts_or_colorless : bool
-  ; cast_for_life : bool
-  }
-
-let top_permissions t seat =
-  let eval = evaluate_battlefield t in
-  let has_citadel =
-    has_active_static t ~controller:seat (function
-      | Play_from_top_life -> true
-      | _ -> false)
-  in
-  let has_attached_chip =
-    List.exists t.battlefield ~f:(fun id ->
-      match find_obj t id, Map.find eval id with
-      | Some o, Some ev
-        when (not o.phased_out)
-             && (not ev.abilities_removed)
-             && Seat.equal ev.controller seat
-             && Option.is_some o.attached_to ->
-        List.mem
-          (active_rules t ev).statics
-          Play_from_top_when_attached
-          ~equal:Dsl.Static_def.equal
-      | _ -> false)
-  in
-  let has_forge =
-    has_active_static t ~controller:seat (function
-      | Play_artifacts_colorless_from_top -> true
-      | _ -> false)
-  in
-  { play_land = has_attached_chip || has_citadel
-  ; cast_normally = has_attached_chip
-  ; cast_artifacts_or_colorless = has_forge
-  ; cast_for_life = has_citadel
-  }
+(* Seeing the top card and playing it are distinct permissions. The
+   condition, timing and filter are checked for each face being played. *)
+let top_permissions t ~eval seat =
+  let grants = ref [] in
+  iter_statics t ~eval ~f:(fun ctx -> function
+    | Play_from_top { cond; filter; lands; pay_life } when Seat.equal ctx.controller seat ->
+      let value q = Eval_filter.quantity ctx ~controller:seat q in
+      if static_condition ctx ~value cond then
+        grants := (ctx, filter, lands, pay_life) :: !grants
+    | _ -> ());
+  !grants
 ;;
 
 (* CR 601.2g–h, 602.2b. Mana abilities precede payment. Protect each
@@ -444,7 +370,7 @@ let solve_activation ?reserved t seat (obj : Cr_object.t) (ab : Dsl.Activated_ab
   let life_due = activation_life_cost p ab in
   Cr_mana.solve_payment ~pool:p.mana_pool ~sources
     ~cost:(mana_at ab.cost.mana ~chosen_x ~reduction:0) ~life_available:(payable_life p) ~life_due ~damage_loss:(mana_damage_loss t seat)
-    ~krrik_active:(has_active_static t ~controller:seat (function Krrik_phyrexian_black -> true | _ -> false))
+    ~krrik_active:(has_active_static t ~controller:seat (function Special Krrik_phyrexian_black -> true | _ -> false))
     ()
 ;;
 
@@ -456,7 +382,7 @@ let activation_payments t seat obj (ab : Dsl.Activated_ability_def.t) =
     else Some (Cr_mana.max_affordable_x ~pool:p.mana_pool ~sources ~cost:ab.cost.mana
       ~life_available:(payable_life p) ~life_due:(activation_life_cost p ab)
       ~damage_loss:(mana_damage_loss t seat)
-      ~krrik_active:(has_active_static t ~controller:seat (Dsl.Static_def.equal Krrik_phyrexian_black))
+      ~krrik_active:(has_active_static t ~controller:seat (Dsl.Static_def.equal (Special Krrik_phyrexian_black)))
       ())
   in
   let can_pay chosen_x = Option.is_some (solve_activation t seat obj ab ~chosen_x) in
@@ -468,11 +394,6 @@ let crew_power t id =
   (* CR 111.3, 702.122a. Only the ability changes the crew contribution. *)
   let bonus = if Evaluated_characteristics.has_keyword ev Crew_power_plus_two then 2 else 0 in
   Evaluated_characteristics.effective_power ev + bonus
-;;
-
-let donation_rule = function
-  | `Trader -> (`Player Player_rel.Any)
-  | `Zedruu | `Defector | `Stiltzkin | `Yes_man -> (`Player Player_rel.Opponent)
 ;;
 
 (* A donation recipient is a second target (or the only one for Yes Man
@@ -488,32 +409,30 @@ let activation_options t seat (obj : Cr_object.t) (ab : Dsl.Activated_ability_de
   let other id = not (Ids.Card_instance_id.equal id obj.id) in
   let untapped id = not (obj_exn t id).tapped in
   let label id = sprintf "%s (#%d)" (Cr_object.name (obj_exn t id)) (Ids.Card_instance_id.to_int id) in
-  let mana id sym = Pay_mana_mode (Some id, seat, sym) in
-  match ab.body with
-  | Activate_donation (kind, _) ->
-    let recipients = enumerate_targets_for_spec t ~caster:seat (donation_rule kind) in
+  let ctx = filter_context ~source:obj t ~eval ~controller:seat in
+  match Dsl.Effect.recipient_choice ab.body, ab.body, ab.cost.crew with
+  | Some (_, who), _, _ ->
+    let recipients = enumerate_targets_for_spec t ~caster:seat (who :> Target_spec.t) in
     Some (1, 1, List.filter_map recipients ~f:(function
       | Some (Player s) -> Some (Seat.to_string s, Choose_recipient s)
       | _ -> None))
-  | Give_colorless ->
-    Some (1, 1, List.filter_map (all_seats t) ~f:(fun s ->
-      Option.some_if (player t s).alive (Seat.to_string s, Pay_mana_mode (None, s, Colorless))))
-  | Tap_artifact_for_blue | Tap_other_for_colorless | Tap_creature_for_color ->
+  | _, Core (Add_mana { mana = Chosen_player symbol; _ }), _ ->
+    Some (1, 1, List.map (alive_seats t) ~f:(fun s ->
+      Seat.to_string s, Pay_mana_mode (None, s, symbol)))
+  | _, Core (Add_mana { mana = (Fixed _ | Any_color) as mana; _ }), _
+    when Option.is_some ab.cost.tap_matching ->
+    let filter = Option.value_exn ab.cost.tap_matching in
     let ids = own (fun id ev ->
-      untapped id &&
-      match ab.body with
-      | Tap_artifact_for_blue -> Evaluated_characteristics.is_artifact ev
-      | Tap_other_for_colorless ->
-        other id && (Evaluated_characteristics.is_creature ev || Evaluated_characteristics.is_artifact ev)
-      | _ -> other id && Evaluated_characteristics.is_creature ev)
+      untapped id && Eval_filter.matches ctx filter (obj_exn t id) ev)
     in
+    let pay id sym = Pay_mana_mode (Some id, seat, sym) in
     Some (1, 1, List.concat_map ids ~f:(fun id ->
-      match ab.body with
-      | Tap_artifact_for_blue -> [ label id, mana id (Color U) ]
-      | Tap_other_for_colorless -> [ label id, mana id Colorless ]
-      | _ -> List.map Card.Color.all ~f:(fun c ->
-          sprintf "%s — {%s}" (label id) (Card.Color.to_symbol c), mana id (Color c))))
-  | Crew required ->
+      match mana with
+      | Fixed symbol -> [ label id, pay id symbol ]
+      | Any_color -> List.map Card.Color.all ~f:(fun c ->
+          sprintf "%s — {%s}" (label id) (Card.Color.to_symbol c), pay id (Color c))
+      | Chosen_player _ | Split _ -> assert false))
+  | _, _, Some required ->
     let ids = own (fun id ev -> other id && untapped id && Evaluated_characteristics.is_creature ev) in
     let power id = crew_power t id in
     let ids = List.stable_sort ids ~compare:(fun a b -> Int.compare (power b) (power a)) in
@@ -697,10 +616,10 @@ let candidates_for_item t (item : stack_item) spec =
 
 let primary_candidates t (item : stack_item) =
   match item.kind, item.target with
-  | Triggered { eff = Oath_land; affected_seat; _ }, _ ->
+  | Triggered { eff = Special Oath_land; affected_seat; _ }, _ ->
     Option.value_map affected_seat ~default:[] ~f:(fun upkeep ->
       oath_targets t ~controller:item.controller ~upkeep)
-  | Triggered { eff = Grasp_of_fate_etb; _ }, Some (Permanent first) ->
+  | Triggered { eff = Special Grasp_of_fate_etb; _ }, Some (Permanent first) ->
     let version = List.Assoc.find_exn item.target_versions first ~equal:Ids.Card_instance_id.equal in
     let eval = evaluate_battlefield t in
     List.filter (candidates_for_item t item item.target_rule) ~f:(function
@@ -715,10 +634,10 @@ let spell_targets t ~caster ~obj_id ?x (face : Dsl.Face_def.selected) alt_cost =
   let legal spec = enumerate_targets_for_spec t ~caster ~is_instant ~exclude_id:obj_id ?x spec in
   let spec = Dsl.Spell.target spell in
   match Dsl.Spell.body spell with
-  | Modal { modes; min_choices; _ } when
+  | Core (Modal { modes; min_choices; _ }) when
       List.length (legal_modes t ~caster ~is_instant ~obj_id ?x modes) < min_choices -> []
-  | Donate_target_to_opponent when List.is_empty (legal (`Player Player_rel.Opponent)) -> []
-  | Exchange_control_targets _ ->
+  | Core (Change_control { control = Give (_, who); _ }) when List.is_empty (legal (who :> Target_spec.t)) -> []
+  | Core (Change_control { control = Exchange _; _ }) ->
     let eval = evaluate_battlefield t in
     let options = legal spec in
     List.filter options ~f:(function
@@ -756,12 +675,12 @@ let target_choices ~uses_x ~targets ~payments =
 
 let activation_choices t seat (obj : Cr_object.t) (ability : Dsl.Activated_ability_def.t) =
   let eff = ability.body in
-  let spec = Dsl.Effect.target eff in
+  let spec = Dsl.Effect.activation_target eff in
   let targets x =
     let targets = enumerate_targets_for_spec t ~caster:seat ~source:obj ?x spec in
     match eff with
-    | Up_to_one_target _ -> None :: targets
-    | Reconfigure_toggle when Option.is_some obj.attached_to -> None :: targets
+    | Core (Up_to_one_target _) -> None :: targets
+    | Core (Attach_self `Reconfigure) when Option.is_some obj.attached_to -> None :: targets
     | _ -> targets
   in
   target_choices ~uses_x:(Target_spec.uses_x spec) ~targets
@@ -777,8 +696,8 @@ let spell_choices t seat (obj : Cr_object.t) ~from_zone ~face ~alt_cost ~additio
   let spell = Dsl.Cast_plan.spell face alt_cost in
   let uses_x =
     match Dsl.Spell.body spell with
-    | Modal { modes; _ } ->
-      List.exists modes ~f:(fun (_, body) -> Target_spec.uses_x (Dsl.Effect.target body))
+    | Core (Modal { modes; _ }) ->
+      List.exists modes ~f:(fun (_, body) -> Target_spec.uses_x (Dsl.Effect.target (Core body)))
     | _ -> Target_spec.uses_x (Dsl.Spell.target spell)
   in
   let cost = lazy (cost_for_face t seat obj ~from_zone ~face ~alt_cost ~additional_costs) in
@@ -824,11 +743,6 @@ let legal_priority_choices_with_internal t seat
   let can_sorcery =
     Seat.equal seat t.active_seat && Phase.is_main t.phase && List.is_empty t.stack
   in
-  let has_liberator =
-    has_active_static t ~controller:seat (function
-      | Grant_flash_to_artifacts_colorless -> true
-      | _ -> false)
-  in
   let controls_commander =
     List.exists t.battlefield ~f:(fun id ->
       match find_obj t id, Map.find eval id with
@@ -838,7 +752,18 @@ let legal_priority_choices_with_internal t seat
   in
   let out = ref [] in
   let push choice internal = out := (choice, internal) :: !out in
-  let top_access = lazy (top_permissions t seat) in
+  let top_access = lazy (top_permissions t ~eval seat) in
+  let top_permits ~is_land ~life obj ev =
+    List.exists (Lazy.force top_access) ~f:(fun (ctx, filter, lands, pay_life) ->
+      (if is_land then lands else Bool.equal pay_life life)
+      && Eval_filter.matches ctx filter obj ev)
+  in
+  let grants = List.filter t.play_permissions ~f:(fun grant -> Seat.equal grant.player seat) in
+  let cards_in zone =
+    List.concat_map t.seats ~f:(fun owner ->
+      let p = player t owner in
+      match zone with Zone.Exile -> p.exile | Graveyard -> p.graveyard | _ -> [])
+  in
   (* 1. Land plays from hand, top of library (Citadel / Reality Chip), and impulse exile *)
   let extra_land_drops =
     List.fold t.battlefield ~init:p.extra_land_drops_this_turn ~f:(fun acc id ->
@@ -860,12 +785,21 @@ let legal_priority_choices_with_internal t seat
     let consider_land from_zone id =
       let obj = obj_exn t id in
       let def = lookup_def t (off_battlefield_face obj) in
-      if Card.Oracle_card.is_land (off_battlefield_face obj)
+      let permitted face =
+        if Zone.equal from_zone Hand then true
+        else
+          let ev = characteristics t face in
+          if Zone.equal from_zone Library then top_permits ~is_land:true ~life:false obj ev
+          else List.exists grants ~f:(permission_applies t ~seat obj ev)
+      in
+      if Card.Oracle_card.is_land (off_battlefield_face obj) && permitted obj
       then
         push
           (Action.Legal_choice.Play_land { card_id = id; card_name = Cr_object.physical_name obj })
           (Int_play_land { obj_id = id; from_zone; back_land = None });
       Option.iter (Dsl.Face_def.back_land def.faces) ~f:(fun mdfc ->
+        let face = Dsl.Face_def.land_oracle (off_battlefield_face obj) mdfc in
+        if permitted { obj with copy_of = Some (Printed_characteristics.of_oracle face) } then
         push
           (Action.Legal_choice.Play_land
              { card_id = id
@@ -875,19 +809,13 @@ let legal_priority_choices_with_internal t seat
           (Int_play_land { obj_id = id; from_zone; back_land = Some mdfc }))
     in
     List.iter p.hand ~f:(consider_land Hand);
-    (match p.library with
-     | top_id :: _ ->
-       if (force top_access).play_land then consider_land Library top_id
-     | [] -> ());
-    List.iter p.exile ~f:(fun id ->
-      let obj = obj_exn t id in
-      match obj.exiled_playable_by with
-      | Some (s, _) when Seat.equal s seat ->
-        consider_land Exile id
-      | _ -> ()));
+    if not (List.is_empty (force top_access)) then Option.iter (List.hd p.library) ~f:(consider_land Library);
+    List.iter [ Zone.Exile; Graveyard ] ~f:(fun zone ->
+      if List.exists grants ~f:(fun grant -> grant.lands && Zone.equal grant.zone zone)
+      then List.iter (cards_in zone) ~f:(consider_land zone)));
   (* 2. Casting spells from Command Zone, Hand, Top of Library, Graveyard
      (Flashback/Retrace/Emry), Impulse Exile *)
-  let consider_spell ~(from_zone : Zone.t) permission id =
+  let consider_spell ?(granted_by = []) ~(from_zone : Zone.t) permission id =
     let obj = obj_exn t id in
     let def = lookup_def t (off_battlefield_face obj) in
     let zone_tag =
@@ -903,19 +831,20 @@ let legal_priority_choices_with_internal t seat
     let consider_face ((face : Dsl.Face_def.selected), required_alt) =
       let timing_ok =
         can_sorcery
-        || has_active_static t ~controller:seat (Dsl.Static_def.equal Grant_flash)
         || Card.Oracle_card.is_instant_speed face.oracle
         || List.mem (lookup_def t face.oracle).extra_keywords Flash ~equal:Cr_keyword.equal
-        || (has_liberator && artifact_or_colorless t face)
+        || granted_keyword t ~eval seat obj face `Flash
       in
       let permitted =
-        match permission, from_zone with
-        | Forced _, _ -> Option.is_none required_alt
-        | Normal, Library ->
-          let access = force top_access in
-          access.cast_normally
-          || (access.cast_artifacts_or_colorless && artifact_or_colorless t face)
-        | _ -> true
+        (match permission with Forced _ -> Option.is_none required_alt | Normal | Retracing -> true)
+        && (if Zone.equal from_zone Library then
+              let _, ev = proposed_spell t ~controller:seat obj face in
+              let life = match permission with Forced Bolas_citadel_life -> true | _ -> false in
+              top_permits ~is_land:false ~life obj ev
+            else if List.is_empty granted_by then true
+            else
+              let _, ev = proposed_spell t ~controller:seat obj face in
+              List.exists granted_by ~f:(permission_applies t ~seat obj ev))
       in
       if permitted && timing_ok && not (Card.Oracle_card.is_land face.oracle)
       then (
@@ -936,7 +865,10 @@ let legal_priority_choices_with_internal t seat
             in
             List.iter choices ~f:(fun (target, (_, effective_mana_value)) ->
               let plan =
-                Dsl.Cast_plan.create ~obj_id:id ~from_zone ~face ~alt_cost ~additional_costs ~target
+                let plan = Dsl.Cast_plan.create ~obj_id:id ~from_zone ~face ~alt_cost ~additional_costs ~target in
+                match granted_by with
+                | [] -> plan
+                | grant :: _ -> Dsl.Cast_plan.with_stack_exit plan grant.stack_exit
               in
               push
                 (Action.Legal_choice.Cast_spell
@@ -965,39 +897,31 @@ let legal_priority_choices_with_internal t seat
   in
   List.iter p.command_zone ~f:(consider_spell ~from_zone:Command Normal);
   List.iter p.hand ~f:(consider_spell ~from_zone:Hand Normal);
-  (match p.library with
-   | top_id :: _ ->
-     let permissions = force top_access in
-     if permissions.cast_normally || permissions.cast_artifacts_or_colorless then
-       consider_spell ~from_zone:Library Normal top_id;
-     if permissions.cast_for_life then
-       consider_spell ~from_zone:Library (Forced Bolas_citadel_life) top_id
-   | [] -> ());
-  List.iter p.exile ~f:(fun id ->
-    let obj = obj_exn t id in
-    match obj.exiled_playable_by with
-    | Some (s, _) when Seat.equal s seat ->
-      let permission =
-        if Option.equal Cr_object.equal_designation obj.designation (Some Free_play)
-        then Forced Without_paying_mana_cost else Normal
-      in
-      consider_spell ~from_zone:Exile permission id
-    | _ -> ());
-  if p.great_work_access then
-    List.iter (all_seats t) ~f:(fun s ->
-      List.iter (player t s).graveyard ~f:(fun id ->
-        let types = (characteristics t (obj_exn t id)).types in
-        if List.mem types Instant ~equal:Card.Card_type.equal || List.mem types Sorcery ~equal:Card.Card_type.equal
-        then consider_spell ~from_zone:Graveyard Normal id));
+  Option.iter (List.hd p.library) ~f:(fun id ->
+    if not (List.is_empty (force top_access)) then (
+      consider_spell ~from_zone:Library Normal id;
+      consider_spell ~from_zone:Library (Forced Bolas_citadel_life) id));
+  (* Grants with identical terms describe one way to cast, even if more
+     than one source made it available. Flashback and retrace stay distinct. *)
+  List.iter [ Zone.Exile; Graveyard ] ~f:(fun from_zone ->
+    let in_zone = List.filter grants ~f:(fun g -> Zone.equal g.zone from_zone) in
+    let terms (g : Play_permission.t) = g.free_cast, g.stack_exit in
+    let ways = List.map in_zone ~f:terms
+      |> List.stable_dedup ~compare:[%compare: bool * Cr_object.stack_exit]
+    in
+    if not (List.is_empty ways) then
+      List.iter (cards_in from_zone) ~f:(fun id ->
+        List.iter ways ~f:(fun ((free, _) as way) ->
+          let granted_by = List.filter in_zone ~f:(fun grant -> Poly.equal way (terms grant)) in
+          let permission = if free then Forced Without_paying_mana_cost else Normal in
+          consider_spell ~from_zone ~granted_by permission id)));
   List.iter p.graveyard ~f:(fun id ->
     let def = lookup_def t (off_battlefield_face (obj_exn t id)) in
     if List.mem def.extra_keywords Retrace ~equal:Cr_keyword.equal
     then consider_spell ~from_zone:Graveyard Retracing id;
     List.iter def.alt_costs ~f:(function
       | Flashback _ as alt -> consider_spell ~from_zone:Graveyard (Forced alt) id
-      | _ -> ());
-    if Set.mem p.emry_castable_artifacts id
-    then consider_spell ~from_zone:Graveyard Normal id);
+      | _ -> ()));
   let offer (obj : Cr_object.t) (ev : Evaluated_characteristics.t option) kind
       (ab : Dsl.Activated_ability_def.t) =
     let id = obj.id in
@@ -1005,10 +929,11 @@ let legal_priority_choices_with_internal t seat
     let times_used =
       match kind with
       | Printed index -> List.count obj.used_abilities ~f:(Int.equal index)
-      | Granted | Cycling | Channel -> 0
+      | Granted | Cycling | Channel | Turn_face_up -> 0
     in
     let used =
-      if Option.exists ev ~f:(fun ev -> ev.is_planeswalker) || Dsl.Effect.equal ab.body Vivi_add_mana
+      if Option.exists ev ~f:(fun ev -> ev.is_planeswalker)
+         || (match ab.body with Core (Add_mana { mana = Split _; _ }) -> true | _ -> false)
       then obj.activated_this_turn > 0
       else times_used > 0
     in
@@ -1023,7 +948,7 @@ let legal_priority_choices_with_internal t seat
         | Your_turn_only -> Seat.equal seat t.active_seat
         | Boast ->
           let limit = if Seat.equal seat t.active_seat && has_active_static t ~controller:seat
-            (Dsl.Static_def.equal Boast_twice) then 2 else 1 in
+            (Dsl.Static_def.equal (Special Boast_twice)) then 2 else 1 in
           obj.attacked_this_turn && times_used < limit
       in
       let options_ok =
@@ -1031,31 +956,34 @@ let legal_priority_choices_with_internal t seat
         | None -> true
         | Some (n, _, options) -> List.length options >= n
       in
-      let power = Option.value_map ev ~default:0 ~f:Evaluated_characteristics.effective_power in
+      let ctx = filter_context ~source:obj t ~eval ~controller:seat in
+      let value q = Eval_filter.quantity ctx ~controller:seat q in
       let condition_ok =
-        match ab.body with
-        | Transform_urabrask -> p.instants_sorceries_cast >= 3
-        | Vivi_add_mana -> power > 0
-        | Tap_enchanted_to_untap ->
+        static_condition ctx ~value ab.cost.requires
+        && (not ab.cost.untap_self || (obj.tapped && not sick))
+        && Option.value_map ab.cost.tap_attached ~default:true ~f:(fun filter ->
           Option.exists obj.attached_to ~f:(fun tid ->
-            not (obj_exn t tid).tapped &&
-            Option.exists (Map.find eval tid) ~f:(fun e -> List.mem e.colors W ~equal:Card.Color.equal))
-        | Mantle_pump -> obj.tapped && not sick
-        | _ -> true
+            let card = obj_exn t tid in
+            not card.tapped && Option.exists (Map.find eval tid)
+              ~f:(fun ev -> Eval_filter.matches ctx filter card ev)))
+        && match ab.body with
+           | Core (Add_mana { mana = Split _; amount; _ }) -> value amount > 0
+           | _ -> true
       in
       if timing_ok && activation_resources_available obj ab ~sick && options_ok && condition_ok
       then (
         List.iter (activation_choices t seat obj ab) ~f:(fun (target, choices) ->
           let display_label =
             match ab.body with
-            | Dsl.Effect.Vivi_add_mana -> sprintf "Add %d mana ({U}/{R})" power
+            | Core (Add_mana { mana = Split (a, b); amount; _ }) ->
+              sprintf "Add %d mana ({%s}/{%s})" (value amount) (Card.Color.to_symbol a) (Card.Color.to_symbol b)
             | _ -> ab.label
           in
           let display_label =
             match target with
             | Some (Permanent gid) when Zone.equal (obj_exn t gid).zone Graveyard ->
               display_label ^ " — " ^ Cr_object.physical_name (obj_exn t gid)
-            | None when Dsl.Effect.equal ab.body Reconfigure_toggle -> "Unattach {2}{U}"
+            | None when Dsl.Effect.equal ab.body (Core (Attach_self `Reconfigure)) -> "Unattach {2}{U}"
             | _ -> display_label
           in
           push
@@ -1081,15 +1009,15 @@ let legal_priority_choices_with_internal t seat
         if obj.face_down then (
           match turn_up_rules t obj with
           | Disguisable { turn_up_cost; _ } -> [ Dsl.turn_face_up turn_up_cost ]
-          | Single | Split _ | Modal_spell _ | Modal_land _ -> [])
+          | Single | Split _ | Modal_spell _ | Modal_land _ | Transforming _ -> [])
         else (active_rules t ev).activated
       in
-      if not ev.abilities_removed then List.iteri abilities ~f:(fun i -> offer obj (Some ev) (Printed i));
-      if ev.can_switch_pt then offer obj (Some ev) Granted Dsl.fumarole_switch;
-      if ev.free_equip && not (List.mem abilities Dsl.free_equip ~equal:Dsl.Activated_ability_def.equal)
-      then offer obj (Some ev) Granted Dsl.free_equip;
-      if obj.tapped && Evaluated_characteristics.is_creature ev && ev.mantle_pump
-      then offer obj (Some ev) Granted Dsl.mantle_pump
+      if not ev.abilities_removed then List.iteri abilities ~f:(fun i -> offer obj (Some ev) (if obj.face_down then Turn_face_up else Printed i));
+      List.filter_map ev.granted_abilities ~f:Dsl.granted_activation
+      |> List.stable_dedup ~compare:Dsl.Activated_ability_def.compare
+      |> List.iter ~f:(fun ab ->
+        if not (List.mem abilities ab ~equal:Dsl.Activated_ability_def.equal)
+        then offer obj (Some ev) Granted ab)
     | _ -> ());
   List.iter p.hand ~f:(fun id ->
     let obj = obj_exn t id in
@@ -1100,6 +1028,7 @@ let legal_priority_choices_with_internal t seat
         ; cost = { Dsl.Activation_cost.empty with mana }
         ; timing = Instant_speed
         ; once_per_turn = false
+        ; resolution_text = None
         ; from_zone = Hand
         ; body
         }
@@ -1117,14 +1046,14 @@ let legal_priority_choices_with_internal t seat
                { obj_id = id; kind; ability
                ; targets = Dsl.Bound_targets.for_ability body target; chosen_x = None }))
     in
-    Option.iter def.cycling ~f:(fun mana -> offer_hand_ability Cycling "Cycling" mana (Draw 1));
+    Option.iter def.cycling ~f:(fun mana -> offer_hand_ability Cycling "Cycling" mana (Core (Draw (Controller, Const 1))));
     Option.iter def.channel ~f:(fun (cost, body) ->
       let mana =
         let ctx = filter_context t ~eval ~source:obj ~controller:seat in
         List.fold def.statics ~init:cost ~f:(fun mana -> function
-          | Channel_reduction filter ->
+          | Channel_reduction amount ->
             Cr_mana_cost.reduce_generic mana
-              (Eval_filter.quantity ctx ~controller:seat (Count_objects filter))
+              (Eval_filter.quantity ctx ~controller:seat amount)
           | _ -> mana)
       in
       offer_hand_ability Channel "Channel" mana body));

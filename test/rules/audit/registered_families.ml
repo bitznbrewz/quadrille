@@ -15,8 +15,9 @@ let tag sexp_of value =
 
 let child path index = sprintf "%s[%d]" path index
 
-let index (def : D.Card_def.t) =
+let index ~observe (def : D.Card_def.t) =
   let row ?(target = "-") path family constructor =
+    observe family constructor def.name;
     printf "%s\t%s\t%s\t%s\t%s\n" family constructor def.name path target
   in
   let mana path (cost : Cr_mana_cost.t) =
@@ -35,18 +36,66 @@ let index (def : D.Card_def.t) =
     | And children | Or children -> List.iteri children ~f:(fun i -> filter (child path i))
     | Not f -> filter (path ^ ".not") f
     | Controlled_by who | Owned_by who -> player path who
-    | Power (cmp, quantity) | Mana_value (cmp, quantity) ->
+    | Power (cmp, q) | Mana_value (cmp, q) ->
       row path "comparison" (tag Cmp.sexp_of_t cmp);
-      row path "quantity" (tag Quantity.sexp_of_t quantity);
-      (match quantity with
-       | Count_objects f -> filter (path ^ ".count") f
-       | Const _ | X | Trigger_amount | Controller_life | Controller_hand_size
-       | Controller_graveyard_size | Source_counters _ | Opponent_noncombat_damage_this_turn
-       | Attacking_creature_count -> ())
-    | Any | Self | Attached_to_source | Paired_with_source | In_zone _ | Has_type _
-    | Has_subtype _ | Has_basic_land_type _ | Has_color _ | Colorless | Monocolored
-    | Legendary | Basic | Token | Historic | Planeswalker | Permanent | Tapped | Attacking
-    | Dealt_damage_this_turn | Has_keyword _ | Specific _ | Resolved_group _ -> ()
+      quantity path q
+    | Any
+    | Self
+    | Attached_to_source
+    | Paired_with_source
+    | In_zone _
+    | Has_type _
+    | Has_subtype _
+    | Has_basic_land_type _
+    | Has_color _
+    | Colorless
+    | Monocolored
+    | Legendary
+    | Basic
+    | Token
+    | Historic
+    | Planeswalker
+    | Permanent
+    | Tapped
+    | Attacking
+    | Suspected
+    | Dealt_damage_this_turn
+    | Has_keyword _
+    | Specific _
+    | Resolved_group _ -> ()
+  and quantity path q =
+    row path "quantity" (tag Quantity.sexp_of_t q);
+    match q with
+    | Count_objects f | Sum_power f | Greatest_power f | Total_mana_value f | Previous_matching f
+      -> filter (path ^ ".filter") f
+    | Scale (_, n) -> quantity (path ^ ".scale") n
+    | Add (a, b) | Max (a, b) ->
+      quantity (path ^ ".left") a;
+      quantity (path ^ ".right") b
+    | Life_lost_this_turn p | Cards_drawn_this_turn p | Target_hand_size (`Player p) ->
+      player path p
+    | Const _
+    | X
+    | Trigger_amount
+    | Controller_life
+    | Controller_hand_size
+    | Controller_graveyard_size
+    | Source_counters _
+    | Opponent_noncombat_damage_this_turn
+    | Attacking_creature_count
+    | Devotion _
+    | Source_counter_total
+    | Spells_cast_this_turn
+    | Instants_sorceries_cast_this_turn
+    | Life_gained_this_turn
+    | Experience_counters
+    | Rad_counters
+    | Recipient_hand_size
+    | Recipient_life_lost_this_turn
+    | Half_recipient_life_rounded_up
+    | Previous_count
+    | Previous_power
+    | Previous_mana_value -> ()
   in
   let target_tag path spec =
     let domain = tag Target_spec.sexp_of_t spec in
@@ -54,12 +103,20 @@ let index (def : D.Card_def.t) =
     (match spec with
      | `No_target | `Single_target_stack_item -> ()
      | `Player rel -> player path rel
-     | `Damageable (rel, f) -> player path rel; filter path f
+     | `Damageable (rel, f) ->
+       player path rel;
+       filter path f
      | `Spell_or_permanent (spell, permanent) ->
        filter (path ^ ".spell") spell;
        filter (path ^ ".permanent") permanent
-     | `Creature f | `Permanent f | `Damageable_permanent f | `Spell f
-     | `Own_gy_card f | `Own_gy_permanent f | `Gy_card f | `Gy_permanent f -> filter path f);
+     | `Creature f
+     | `Permanent f
+     | `Damageable_permanent f
+     | `Spell f
+     | `Own_gy_card f
+     | `Own_gy_permanent f
+     | `Gy_card f
+     | `Gy_permanent f -> filter path f);
     domain
   in
   let event path (event : D.Trigger_event.t) =
@@ -68,8 +125,14 @@ let index (def : D.Card_def.t) =
     match event with
     | Enters_battlefield { controller; filter = f; _ }
     | Cast_spell { caster = controller; filter = f; _ }
-    | Graveyard_move (_, controller, f) -> player path controller; filter path f
-    | Leaves_battlefield f | Dies f | Counter_added f | Untaps f | Lose_control f
+    | Graveyard_move (_, controller, f) ->
+      player path controller;
+      filter path f
+    | Leaves_battlefield f
+    | Dies f
+    | Counter_added f
+    | Untaps f
+    | Lose_control f
     | Tapped_for_mana f -> filter path f
     | Draw_card (rel, _) | Life_change (rel, _) | Step_begins (_, rel) | Final_chapter rel ->
       player path rel
@@ -89,25 +152,153 @@ let index (def : D.Card_def.t) =
       Option.iter attacker ~f:(filter (path ^ ".attacker"));
       Option.iter defending ~f:(player (path ^ ".defending"))
   in
-  let rec visit_effect path (eff : D.Effect.t) =
-    let target = target_tag path (D.Effect.target eff) in
-    row ~target path "effect" (tag D.Effect.sexp_of_t eff);
+  let condition path (cond : D.Static_condition.t) =
+    row path "Static_condition" (tag D.Static_condition.sexp_of_t cond);
+    match cond with
+    | Compare (a, cmp, b) ->
+      row path "comparison" (tag Cmp.sexp_of_t cmp);
+      quantity (path ^ ".left") a;
+      quantity (path ^ ".right") b
+    | Always | Your_turn | Untapped | Attached | Paired -> ()
+  in
+  let modifications path mods =
+    List.iteri mods ~f:(fun i mod_ ->
+      let path = child (path ^ ".mods") i in
+      row path "Static_mod" (tag D.Static_mod.sexp_of_t mod_);
+      match mod_ with
+      | Modify_pt (p, t) | Set_base_pt (p, t) | Set_cda_pt (p, t) ->
+        quantity (path ^ ".power") p;
+        quantity (path ^ ".toughness") t
+      | Add_keyword kw -> row path "keyword" (tag Cr_keyword.sexp_of_t kw)
+      | Add_type _
+      | Add_subtype _
+      | Set_types_and_subtypes _
+      | Become_basic_land _
+      | Add_basic_land_type _
+      | Set_colors _
+      | Add_color _
+      | Remove_all_abilities
+      | Cant_block
+      | Switch_pt -> ()
+      | Grant_ability ability ->
+        row path "Granted_ability" (tag Granted_ability.sexp_of_t ability);
+        Option.iter (D.granted_activation ability) ~f:(fun ab -> mana path ab.cost.mana))
+  in
+  let rec core path (eff : D.Core_effect.t) =
+    let target = target_tag path (D.Effect.target (Core eff)) in
+    row ~target path "Core_effect" (tag D.Core_effect.sexp_of_t eff);
+    let who (recipient : D.Recipient.player) =
+      row path "recipient" (tag D.Recipient.sexp_of_player recipient);
+      match recipient with
+      | Each rel -> player path rel
+      | Controller | Target _ | Previous_controller | You_and _ -> ()
+    in
+    let objects (r : D.Recipient.objects) =
+      match r with
+      | Matching f -> filter path f
+      | Target _ | Event_permanent | One_or_two _ -> ()
+    in
+    let permission d = row path "Permission_duration" (tag D.Permission_duration.sexp_of_t d) in
     match eff with
-    | Create_tokens { token; _ } | Create_x_tokens token
-    | Destroy_target_and_give_token (_, token) | Exile_target_and_give_token (_, token)
-    | Counter_target_spell { give_tokens = Some (token, _); _ } ->
+    | Create_token { token; who = p; count } ->
+      who p;
+      quantity path count;
       List.iter token.abilities ~f:(fun ability ->
-        row path "token_ability" (tag Token_ability.sexp_of_t ability))
-    | May e -> visit_effect (path ^ ".may") e
-    | Up_to_one_target e -> visit_effect (path ^ ".up_to_one") e
-    | Sequence es ->
-      List.iteri es ~f:(fun i -> visit_effect (child (path ^ ".sequence") i))
+        row path "token_ability" (tag Token_ability.sexp_of_t ability);
+        match ability with
+        | Treasure_mana | Food_life -> ()
+        | Continuous_grant { cond; filter = f; mods } ->
+          condition path cond;
+          filter path f;
+          modifications path mods)
+    | May e -> core (path ^ ".may") e
+    | Up_to_one_target { chosen; declined; _ } ->
+      core (path ^ ".chosen") chosen;
+      core (path ^ ".declined") declined
+    | If { cond; then_; else_ } ->
+      (match cond with
+       | Check c -> condition path c
+       | Hand_contains f | Graveyard_target_matches (_, f) -> filter path f
+       | Active_opponent_with_cards _ | Paid_with _ -> ());
+      core (path ^ ".then") then_;
+      core (path ^ ".else") else_
+    | Sequence es -> List.iteri es ~f:(fun i -> core (child (path ^ ".sequence") i))
     | Modal { modes; _ } ->
-      List.iteri modes ~f:(fun i (_, e) -> visit_effect (child (path ^ ".mode") i) e)
-    | _ -> ()
+      List.iteri modes ~f:(fun i (_, e) -> core (child (path ^ ".mode") i) e)
+    | Schedule_delayed_trigger { whose; controller; body; _ } ->
+      player path whose;
+      who controller;
+      core (path ^ ".delayed") body
+    | Change_control { on_change; _ } ->
+      Option.iter on_change ~f:(function `Resolve body | `Trigger (_, body) ->
+        core (path ^ ".on_change") body)
+    | Apply_continuous { target; mods; _ } ->
+      objects target;
+      modifications path mods
+    | Tap_or_untap { target; _ } -> objects target
+    | Add_counters { target; count; _ } ->
+      objects target;
+      quantity path count
+    | Draw (p, q)
+    | Mill (p, q)
+    | Gain_life (p, q)
+    | Lose_life (p, q)
+    | Add_player_counters (p, _, q) ->
+      who p;
+      quantity path q
+    | Discard { who = p; count; filter = f } | Sacrifice_choice { who = p; count; filter = f } ->
+      who p;
+      quantity path count;
+      filter path f
+    | Deal_damage (_, amount) | Add_mana { amount; _ } -> quantity path amount
+    | Deal_damage_each { players; objects; amount } ->
+      Option.iter players ~f:who;
+      Option.iter objects ~f:(filter path);
+      quantity path amount
+    | Move_matching { from_zone; filter = f; _ } ->
+      filter path f;
+      (match from_zone with
+       | `Graveyards p -> who p
+       | `Battlefield -> ())
+    | Move_object movement -> row path "Movement" (tag D.Movement.sexp_of_t movement)
+    | Choose_cards { who = p; filter = f; _ } ->
+      who p;
+      filter path f
+    | Search_library { who = p; filter = f; _ } ->
+      who p;
+      filter path f
+    | Counter_spell { unless_pay; _ } -> Option.iter unless_pay ~f:(quantity path)
+    | Grant_play_permission { cards; duration; _ } ->
+      permission duration;
+      (match cards with
+       | From_graveyards f -> filter path f
+       | Graveyard_card _ | Exiled_source -> ())
+    | Exile_impulse { duration; _ } -> Option.iter duration ~f:permission
+    | Create_copy { who = p; _ } | Extra_turn p | Win_game p -> who p
+    | Prevent_life_gain rel -> player path rel
+    | Look_at action -> row path "look" (tag D.Core_effect.sexp_of_look action)
+    | Nop
+    | Require_target _
+    | Attach_self _
+    | Additional_land_drops _
+    | Prevent_damage _
+    | Extra_combat
+    | Roll_die _
+    | Set_max_hand_size _
+    | Shuffle
+    | Redirect
+    | Transform _
+    | Pair _ -> ()
+  in
+  let visit_effect path (eff : D.Effect.t) =
+    match eff with
+    | Core body -> core path body
+    | Special special ->
+      let target = target_tag path (D.Effect.target eff) in
+      row ~target path "Special_effect" (tag D.Special_effect.sexp_of_t special)
   in
   let spell path = function
-    | D.Spell.Resolve Nop -> ()
+    | D.Spell.Resolve (Core Nop) -> ()
     | Resolve body -> visit_effect path body
     | Permanent_aura { enchant } ->
       row path "enchant" (target_tag path (enchant :> Target_spec.t))
@@ -121,8 +312,12 @@ let index (def : D.Card_def.t) =
     mana path (D.Alt_cost.mana alt);
     match alt with
     | Overload { body; _ } -> visit_effect path (D.Untargeted_effect.body body)
-    | Flashback _ | Disguise _ | Warp _ | Free_if_commander
-    | Without_paying_mana_cost | Bolas_citadel_life -> ());
+    | Flashback _
+    | Disguise _
+    | Warp _
+    | Free_if_commander
+    | Without_paying_mana_cost
+    | Bolas_citadel_life -> ());
   List.iteri def.additional_costs ~f:(fun i cost ->
     let path = child "additional" i in
     row path "additional" (tag D.Additional_cost.sexp_of_t cost);
@@ -133,19 +328,36 @@ let index (def : D.Card_def.t) =
   Option.iter def.channel ~f:(fun (cost, body) ->
     mana "channel" cost;
     visit_effect "channel" body);
-  List.iteri def.triggers ~f:(fun i trigger ->
-    let path = child "trigger" i in
+  let trigger prefix i (trigger : D.Trigger_def.t) =
+    let path = child prefix i in
     event path trigger.event;
     row path "condition" (tag D.Trigger_condition.sexp_of_t trigger.condition);
     Option.iter trigger.optional_payment ~f:(fun payment ->
-      row path "payment" (tag D.Trigger_payment.sexp_of_t payment));
-    visit_effect path trigger.body);
+      row path "payment" (tag D.Trigger_payment.sexp_of_t payment);
+      match payment with
+      | Controller_may_pay_life_to_resolve q -> quantity path q
+      | Affected_player_may_pay_to_prevent _
+      | Controller_may_pay_to_resolve _
+      | Controller_may_pay_hybrid_to_resolve _ -> ());
+    visit_effect path trigger.body
+  in
+  List.iteri def.triggers ~f:(trigger "trigger");
   let activation prefix i (ability : D.Activated_ability_def.t) =
     let path = child prefix i in
     let c = ability.cost in
     let cost present name = if present then row path "cost" name in
     mana path c.mana;
     cost c.tap_self "tap_self";
+    cost c.untap_self "untap_self";
+    cost (Option.is_some c.crew) "crew";
+    cost (c.add_loyalty > 0) "add_loyalty";
+    condition path c.requires;
+    Option.iter c.tap_attached ~f:(fun f ->
+      cost true "tap_attached";
+      filter path f);
+    Option.iter c.tap_matching ~f:(fun f ->
+      cost true "tap_matching";
+      filter path f);
     cost c.sacrifice_self "sacrifice_self";
     cost (c.sacrifice_artifacts > 0) "sacrifice_artifacts";
     cost (c.sacrifice_nonlands > 0) "sacrifice_nonlands";
@@ -162,26 +374,63 @@ let index (def : D.Card_def.t) =
     visit_effect path ability.body
   in
   List.iteri def.activated ~f:(activation "activation");
-  List.iter def.statics ~f:(fun s ->
-    row "card" "static" (tag D.Static_def.sexp_of_t s);
-    match s with
-    | Channel_reduction f -> filter "card.channel_reduction" f
+  let static prefix i (st : D.Static_def.t) =
+    let path = child prefix i in
+    row path "Static_def" (tag D.Static_def.sexp_of_t st);
+    match st with
+    | Special special -> row path "Special_static" (tag D.Special_static.sexp_of_t special)
+    | Continuous_grant { cond; filter = f; mods } ->
+      condition path cond;
+      filter path f;
+      modifications path mods
+    | Cost_modifier { filter = f; delta; applies_to } ->
+      player path applies_to;
+      filter path f;
+      quantity path delta
+    | Grant_cast_keyword { filter = f; applies_to; _ } ->
+      player path applies_to;
+      filter path f
+    | Play_from_top { cond; filter = f; _ } ->
+      condition path cond;
+      filter path f
+    | Cant_be_countered f | Untap_on_others_steps f | Enters_tapped f -> filter path f
+    | Max_hand_size { applies_to; _ } -> player path applies_to
+    | Attack_tax { amount; _ } | Channel_reduction amount -> quantity path amount
     | Saga_chapters chapters ->
-      List.iteri chapters ~f:(fun i -> visit_effect (child "card.chapter" i))
-    | _ -> ());
+      List.iteri chapters ~f:(fun i -> core (child (path ^ ".chapter") i))
+    | Additional_land_drops _
+    | Enters_under_opp_control
+    | Replace_graveyard_with_exile
+    | Enters_with_counters _
+    | Doesnt_untap_in_untap_step
+    | Skip_opp_extra_turns
+    | Double_own_life_gain
+    | Extra_modes_with_commander
+    | Sacrifice_when_unattached
+    | Must_block
+    | Must_attack
+    | Choose_on_entry _ -> ()
+  in
+  List.iteri def.statics ~f:(static "static");
   List.iter def.mana_abilities ~f:(fun m ->
     row "card" "mana" (tag D.Mana_ability_spec.sexp_of_t m));
-  List.iter def.extra_keywords ~f:(fun k ->
-    row "card" "keyword" (tag Cr_keyword.sexp_of_t k));
+  List.iter def.extra_keywords ~f:(fun k -> row "card" "keyword" (tag Cr_keyword.sexp_of_t k));
   let entry path etb = row path "entry" (tag D.Land_etb_condition.sexp_of_t etb) in
-  if not (D.Land_etb_condition.equal def.land_etb Always_untapped)
-  then entry "card" def.land_etb;
+  if not (D.Land_etb_condition.equal def.land_etb Always_untapped) then entry "card" def.land_etb;
   match def.faces with
   | Single -> ()
   | faces ->
     row "back" "face" (tag D.Face_def.sexp_of_t faces);
     (match faces with
      | Single -> ()
+     | Transforming back ->
+       List.iteri back.activated ~f:(activation "back.activation");
+       List.iteri back.triggers ~f:(trigger "back.trigger");
+       List.iteri back.statics ~f:(static "back.static");
+       List.iter back.mana_abilities ~f:(fun m ->
+         row "back" "mana" (tag D.Mana_ability_spec.sexp_of_t m));
+       List.iter back.extra_keywords ~f:(fun k ->
+         row "back" "keyword" (tag Cr_keyword.sexp_of_t k))
      | Modal_land side -> entry "back" side.etb
      | Disguisable { turn_up_cost; when_turned_up } ->
        mana "disguise" D.Face_def.disguise_cost;
@@ -196,7 +445,30 @@ let index (def : D.Card_def.t) =
 ;;
 
 let () =
+  let totals = ref String.Map.empty in
+  let observe family constructor card =
+    totals
+    := Map.update !totals family ~f:(fun old ->
+         let n, tags, cards = Option.value old ~default:(0, String.Set.empty, String.Set.empty) in
+         n + 1, Set.add tags constructor, Set.add cards card)
+  in
+  let registered = D.registered_card_names () in
   printf "family\tconstructor\tname\tpath\ttarget\n";
-  List.iter (D.registered_card_names ()) ~f:(fun name ->
-    index (D.lookup_by_name name |> Option.value_exn ~message:name))
+  List.iter registered ~f:(fun name ->
+    index ~observe (D.lookup_by_name name |> Option.value_exn ~message:name));
+  (* Keep stdout machine-readable. These counts are usages in the registry. The parser boundary
+     checks also count unused constructors. *)
+  eprintf "%d registered cards\n" (List.length registered);
+  List.iter
+    [ "Core_effect"; "Special_effect"; "Static_def"; "Special_static"; "Static_mod" ]
+    ~f:(fun family ->
+      let n, tags, cards =
+        Map.find !totals family |> Option.value ~default:(0, String.Set.empty, String.Set.empty)
+      in
+      eprintf
+        "%s  %d distinct constructors, %d occurrences on %d cards\n"
+        family
+        (Set.length tags)
+        n
+        (Set.length cards))
 ;;

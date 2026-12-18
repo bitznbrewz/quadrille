@@ -628,24 +628,24 @@ let simple_ramp_spell (tl : Core_meta.Type_line.t) oracle
     in
     (match text with
      | "you may play an additional land this turn" ->
-       Some (Additional_land_drops_this_turn 1, [ Extra_land_drop 1 ])
+       Some ((Core (Additional_land_drops 1)), [ Extra_land_drop 1 ])
      | "you may play an additional land this turn. draw a card" ->
        Some
-         ( Sequence [ Additional_land_drops_this_turn 1; Draw 1 ]
+         ( (Core (Sequence [ Additional_land_drops 1; Draw (Controller, Const 1) ]))
          , [ Extra_land_drop 1; Card_draw 1 ] )
      | "draw three cards. you may play an additional land this turn" ->
        Some
-         ( Sequence [ Draw 3; Additional_land_drops_this_turn 1 ]
+         ( (Core (Sequence [ Draw (Controller, Const 3); Additional_land_drops 1 ]))
          , [ Card_draw 3; Extra_land_drop 1 ] )
      | "you may play up to three additional lands this turn"
      | "you may play three additional lands this turn" ->
-       Some (Additional_land_drops_this_turn 3, [ Extra_land_drop 3 ])
+       Some ((Core (Additional_land_drops 3)), [ Extra_land_drop 3 ])
      | "search your library for a basic land card, put that card onto the battlefield \
         tapped, then shuffle"
      | "search your library for a basic land card, put it onto the battlefield tapped, \
         then shuffle" ->
        Some
-         ( Search_land_to_battlefield { basic_only = true; subtypes = None; tapped = true }
+         ( (Core (Search_library { who = Controller; filter = And [ Has_type Land; Basic ]; to_zone = Battlefield; to_top = false; tapped = true; count = 1; reveal = true; optional = false }))
          , [ Ramp { lands_fetched = 1; tapped = true; basic_only = true; to_hand = 0 } ] )
      | _ -> None)
   | _ -> None

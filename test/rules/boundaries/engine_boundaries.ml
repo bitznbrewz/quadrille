@@ -12,7 +12,13 @@ let identities filename =
   List.iter
     (fun name ->
       add name;
-      add (Dsl.front_face_name name))
+      add (Dsl.front_face_name name);
+      let def = Option.get (Dsl.lookup_by_name name) in
+      match def.faces with
+      | Transforming back -> add back.oracle.name
+      | Split { other; _ } | Modal_spell other -> add other.name
+      | Modal_land side -> add side.name
+      | Single | Disguisable _ -> ())
     (Dsl.registered_card_names ());
   let base = Ast_iterator.default_iterator in
   let expr self expression =
@@ -21,8 +27,7 @@ let identities filename =
        List.iter
          (fun (id, value) ->
            match Longident.last id.Location.txt, value.pexp_desc with
-           | "name", Pexp_constant { pconst_desc = Pconst_string (name, _, _); _ } ->
-             add name
+           | "name", Pexp_constant { pconst_desc = Pconst_string (name, _, _); _ } -> add name
            | _ -> ())
          fields
      | _ -> ());
@@ -147,14 +152,167 @@ let check identities filename tree =
   visitor.structure visitor tree
 ;;
 
-let parse identities filename input =
+(* Inspect declarations before PPX expansion. A constructor counts even if
+   it has no registered caller. No line counting or reliance on formatting. *)
+let check_language ~portable tree =
+  let required =
+    [ "Core_effect", 45
+    ; "Special_effect", 30
+    ; "Static_def", 25
+    ; "Effect", 2
+    ; "Trigger_event", 15
+    ]
+  in
+  let seen = ref Names.empty in
+  let check_type name limit decl =
+    if decl.ptype_name.txt = "t"
+    then (
+      seen := Names.add name !seen;
+      match decl.ptype_kind with
+      | Ptype_variant constructors ->
+        if name = "Core_effect" || name = "Static_def"
+        then
+          List.iter
+            (fun c ->
+              let tag = c.pcd_name.txt in
+              if tag <> "Special" then portable := Names.add tag !portable)
+            constructors;
+        if List.length constructors > limit
+        then
+          reject
+            decl.ptype_loc
+            (Printf.sprintf
+               "%s.t has %d constructors (maximum %d)"
+               name
+               (List.length constructors)
+               limit);
+        if name = "Effect"
+           && List.map (fun c -> c.pcd_name.txt) constructors <> [ "Core"; "Special" ]
+        then reject decl.ptype_loc "Effect.t must have exactly Core and Special"
+      | _ -> reject decl.ptype_loc ("Expected a closed variant in " ^ name))
+  in
+  List.iter
+    (fun item ->
+      match item.pstr_desc with
+      | Pstr_module
+          { pmb_name = { txt = Some name; _ }
+          ; pmb_expr = { pmod_desc = Pmod_structure items; _ }
+          ; _
+          } ->
+        (match List.assoc_opt name required with
+         | None -> ()
+         | Some limit ->
+           List.iter
+             (fun item ->
+               match item.pstr_desc with
+               | Pstr_type (_, decls) -> List.iter (check_type name limit) decls
+               | _ -> ())
+             items)
+      | _ -> ())
+    tree;
+  List.iter
+    (fun (name, _) ->
+      if not (Names.mem name !seen) then failwith ("Missing declaration of " ^ name ^ ".t"))
+    required
+;;
+
+let check_state tree =
+  let retired =
+    [ "bauble_draws"
+    ; "denial_draws"
+    ; "locust_returns"
+    ; "next_end_step_triggers"
+    ; "emry_castable_artifacts"
+    ; "great_work_access"
+    ; "exiled_playable_by"
+    ; "designation"
+    ; "persistent_r"
+    ; "approaches_cast_this_game"
+    ; "teferis_protection_active"
+    ; "chosen_label"
+    ; "no_max_hand_size_since"
+    ; "cant_block_this_turn"
+    ; "cant_be_blocked_this_turn"
+    ; "mantle_pump"
+    ; "free_equip"
+    ; "paired_damage_draw"
+    ; "extra_mana_ability_colorless"
+    ; "sokratic_dialogue"
+    ; "can_switch_pt"
+    ]
+  in
+  let base = Ast_iterator.default_iterator in
+  let label_declaration self label =
+    if List.mem label.pld_name.txt retired
+    then reject label.pld_loc ("Reintroduced card state field " ^ label.pld_name.txt);
+    base.label_declaration self label
+  in
+  let visitor = { base with label_declaration } in
+  visitor.structure visitor tree
+;;
+
+let check_compiler ~constructed tree =
+  let base = Ast_iterator.default_iterator in
+  let check id =
+    let names = parts id.Location.txt in
+    if List.exists
+         (fun name -> List.mem name names)
+         [ "Special"; "Special_effect"; "Special_static" ]
+       || List.mem "t_of_sexp" names
+       || List.mem "t_of_yojson" names
+    then reject id.loc "Compiler must lower directly to portable instructions"
+  in
+  let expr self expression =
+    (match expression.pexp_desc with
+     | Pexp_construct (id, _) ->
+       check id;
+       constructed := Names.add (Longident.last id.txt) !constructed
+     | Pexp_ident id -> check id
+     | _ -> ());
+    base.expr self expression
+  in
+  let module_expr self expression =
+    (match expression.pmod_desc with
+     | Pmod_ident id -> check id
+     | _ -> ());
+    base.module_expr self expression
+  in
+  let visitor = { base with expr; module_expr } in
+  visitor.structure visitor tree
+;;
+
+let check_validator tree =
+  let base = Ast_iterator.default_iterator in
+  let case self case =
+    (match case.pc_lhs.ppat_desc with
+     | Ppat_any -> reject case.pc_lhs.ppat_loc "Validator catch-all hides new instructions"
+     | _ -> ());
+    base.case self case
+  in
+  let visitor = { base with case } in
+  visitor.structure visitor tree
+;;
+
+let parse identities ~portable ~constructed filename input =
   Location.init input filename;
-  check identities (Filename.basename filename) (Parse.implementation input)
+  let tree = Parse.implementation input in
+  match Filename.basename filename with
+  | "cr_card_dsl.ml" -> check_language ~portable tree
+  | "cr_types.ml" -> check_state tree
+  | "cr_card_validator.ml" -> check_validator tree
+  | "card_compiler_ir.ml" -> check_compiler ~constructed tree
+  | "card_compiler_fast_path.ml" -> check_compiler ~constructed:(ref Names.empty) tree
+  | "cr_engine_state.ml" as name ->
+    check_state tree;
+    check identities name tree
+  | name -> check identities name tree
 ;;
 
 let () =
   (* Fail closed if a future parser change makes these regressions invisible. *)
-  let parse = parse (identities Sys.argv.(1)) in
+  let portable = ref Names.empty
+  and constructed = ref Names.empty in
+  let parse = parse (identities Sys.argv.(1)) ~portable ~constructed in
   let probe = parse "cr_engine_effects.ml" in
   probe (Lexing.from_string "(* \"Wedding Ring\" *) let display ev = ev.name");
   List.iter
@@ -174,10 +332,23 @@ let () =
     ; "module Raw = Cr_types.Printed_characteristics.For_layers_and_view"
     ; "let view = Cr_object.For_view.oracle"
     ];
+  List.iter
+    (fun (filename, source) ->
+      match parse filename (Lexing.from_string source) with
+      | exception Violation _ -> ()
+      | () -> failwith ("Boundary checker missed " ^ source))
+    [ "cr_types.ml", "type pool = { mutable persistent_r : int }"
+    ; "cr_engine_state.ml", "type player_state = { mutable locust_returns : int }"
+    ; "card_compiler_ir.ml", "let bad = Dsl.Effect.Special Chaos_warp"
+    ; "card_compiler_fast_path.ml", "let bad = Special Prevent_damage_and_donate"
+    ; "card_compiler_ir.ml", "let bad = Dsl.Effect.t_of_sexp"
+    ; "card_compiler_ir.ml", "module Secret = Dsl.Special_effect"
+    ; "cr_card_validator.ml", "let ignores_future_effects = function _ -> ()"
+    ];
+  constructed := Names.empty;
   (* Dune includes generated binary .pp.ml files in the glob. *)
   let sources =
     Array.to_list Sys.argv
-    |> List.tl
     |> List.tl
     |> List.filter (fun filename -> not (Filename.check_suffix filename ".pp.ml"))
   in
@@ -185,11 +356,16 @@ let () =
   List.iter
     (fun filename ->
       try
-        In_channel.with_open_text filename (fun ic ->
-          parse filename (Lexing.from_channel ic))
+        In_channel.with_open_text filename (fun ic -> parse filename (Lexing.from_channel ic))
       with
       | Violation (loc, reason) ->
         Format.eprintf "%a@.Error: %s@." Location.print_loc loc reason;
         exit 1)
-    sources
+    sources;
+  (* Catch an instruction added only for the registry. Pattern matches in the compiler's summary
+     renderer do not count as lowerings. *)
+  if Names.is_empty !portable then failwith "Missing core language declarations";
+  let missing = Names.diff !portable !constructed in
+  if not (Names.is_empty missing)
+  then failwith ("Missing compiler constructors: " ^ String.concat ", " (Names.elements missing))
 ;;
