@@ -555,6 +555,7 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
     | Choose_on_entry _ ->
       if !has_entry_choice then error "duplicates Choose_on_entry";
       has_entry_choice := true
+    | Look_at_library_top _
     | Must_attack
     | Must_block
     | Sacrifice_when_unattached
@@ -1171,6 +1172,7 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
         check_core ~label:(sprintf "%s.chapter[%d]" label i) ~depth:0 ~position:`Nested chapter)
     | Grant_cast_keyword _
     | Enters_tapped _
+    | Look_at_library_top _
     | Play_from_top _
     | Cant_be_countered _
     | Untap_on_others_steps _

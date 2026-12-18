@@ -380,13 +380,17 @@ let has_active_static t ?controller (pred : Dsl.Static_def.t -> bool) =
     | _ -> false)
 ;;
 
-let iter_statics t ~eval ~f =
+let iter_statics ?controller t ~eval ~f =
   List.iter t.battlefield ~f:(fun id ->
     match Map.find eval id with
-    | Some ev when not ev.Evaluated_characteristics.abilities_removed ->
-      let source = obj_exn t id in
-      let ctx = filter_context ~source t ~eval ~controller:ev.controller in
-      List.iter (active_rules t ev).statics ~f:(f ctx)
+    | Some ev when not ev.Evaluated_characteristics.abilities_removed
+                   && Option.value_map controller ~default:true ~f:(Seat.equal ev.controller) ->
+      (match (active_rules t ev).statics with
+       | [] -> ()
+       | statics ->
+         let source = obj_exn t id in
+         let ctx = filter_context ~source t ~eval ~controller:ev.controller in
+         List.iter statics ~f:(f ctx))
     | _ -> ())
 ;;
 

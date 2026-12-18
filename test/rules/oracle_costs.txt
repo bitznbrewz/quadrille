@@ -79,6 +79,7 @@ Consecrated Sphinx|{4}{U}{U}|-|-
 Consider|{U}|-|-
 Coruscation Mage|{1}{R}|-|-
 Counterspell|{U}{U}|-|-
+Courser of Kruphix|{1}{G}{G}|-|-
 Coveted Falcon|{1}{U}{U}|-|-
 Craterhoof Behemoth|{5}{G}{G}{G}|-|-
 Cryogen Relic|{1}{U}|{1}{U}|-
@@ -162,6 +163,7 @@ Forked Bolt|{R}|-|-
 Frantic Search|{2}{U}|-|-
 Frostboil Snarl|-|-|(Simple_colors (U R))
 Fumigate|{3}{W}{W}|-|-
+Future Sight|{2}{U}{U}{U}|-|-
 Fyndhorn Elves|{G}|-|(Simple_colors (G))
 Garruk's Companion|{G}{G}|-|-
 Garruk's Packleader|{4}{G}|-|-

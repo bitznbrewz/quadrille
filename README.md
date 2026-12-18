@@ -74,6 +74,8 @@ Compiled card overlays require `schema_version = 5`. Recompile overlays from ver
 
 Sparky compiles `Core_effect` instructions and portable statics, including `Continuous_grant`. The validator rejects built-in-only effects and statics on either face. The [registry audit](docs/rules-audit/backlog.md#use-the-types-to-choose-a-batch) lists the cards that exercise each instruction.
 
+Version 5 also accepts `{"kind":"look_at_library_top","public":false}` for a continuous private look. Set `public` to `true` to reveal the top card to everyone, including spectators. Neither grants permission to play it. Add `play_from_top` for that permission. An active `play_from_top` includes a private look even if the current card fails its filter. Use a one-shot effect for a temporary look.
+
 Use `pod sim -verify-replays` or `refine run <id> --stage 2 --verify-replays` for a rules audit. The flag checks every recorded game offline and rejects the batch if any game fails, an invariant breaks, or replay diverges. It works for Stage 3 as well. Replaying decisions makes no additional model calls.
 
 A game can replay exactly and still end in a loop. Both commands report the game number and seed whenever the loop detector stops play. To reproduce a game with seat rotation, keep the original base seed and run through that game number. The reports also identify games with no survivors separately from ordinary turn-limit draws.
@@ -165,6 +167,8 @@ opam exec --switch=oxcaml -- dune exec quadrille -- table serve -port 8080 -spar
 ```
 
 Open `http://localhost:8080/` in your browser, pick a room code, and share the link. Room state and the Scryfall card cache are stored outside the repository under `~/.local/share/quadrille-table` by default (override with `-data-dir`).
+
+In Rules-Enforced games, hover over a face-up **Lib** pile or tap it to inspect the card. **PLAY** appears when you can legally use that card. Open the pile to play the land, cast the spell, or choose among available actions. The Reality Chip lets you look while unattached and play while attached. Sensei's Divining Top shows the card during its look and reorder decision.
 
 **Fourtop AI Bot Seats** — In the Rules-Enforced lobby, choose your deck, select **Heuristic** or **Sparky LLM**, then click **Fill Bots & Start**. Each open seat gets a random deck and personality, and the game starts immediately. Bots draw from a single shuffled pool of decks from `data/playgroup_pod.json` and `decks/*.txt`, avoiding duplicate commanders whenever possible. To pick a particular deck and personality, use **Customize bot…** on an open seat. With two or more players seated, **Start Rules Game** starts with just those players.
 

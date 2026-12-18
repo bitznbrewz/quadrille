@@ -23,6 +23,7 @@ import { startCardPointerGesture } from '../engine/usePointerDrag';
 import { sfx } from '../engine/sfx';
 import { BoardSurface } from './BoardSurface';
 import { ContextMenuTarget } from './ContextMenu';
+import { LibraryPlay, LibraryTop } from './LibraryTop';
 
 const SEAT_ACCENTS = ['#d4a64e', '#4ec29b', '#4f8de0', '#d64536', '#a884c8', '#c89b6e'];
 const CMDR_TICKS = Array.from({ length: 21 }, (_, i) => i);
@@ -89,6 +90,7 @@ export interface PlayerAreaProps {
   mySeat: Seat | null;
   isRulesActive?: boolean;
   libraryTop?: CardRef;
+  libraryPlay?: LibraryPlay;
   rulesPlayerMeta?: RulesPlayerMeta;
   playableCardIds?: ReadonlySet<number>;
   playableCardLabels?: ReadonlyMap<number, string>;
@@ -135,6 +137,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
     mySeat,
     isRulesActive = false,
     libraryTop,
+    libraryPlay,
     rulesPlayerMeta,
     playableCardIds,
     playableCardLabels,
@@ -334,6 +337,65 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
     const playableCmdrCard = resolveCard(playableCmdr, catalog);
     const activeManaPool = (rulesPlayerMeta?.mana_pool ?? []).filter(([, amt]) => amt > 0);
 
+    const ownLibrary = isSelf && mySeat === player.seat;
+    const visibleTop = isRulesActive
+      ? player.revealed_library_top ?? (ownLibrary ? libraryTop : undefined)
+      : undefined;
+
+    const renderLibrary = (layout: 'tile' | 'chip' | 'overflow') => {
+      const count = player.library_count;
+      if (visibleTop) {
+        return (
+          <LibraryTop
+            card={visibleTop}
+            player={player}
+            isSelf={ownLibrary}
+            compact={layout !== 'tile'}
+            play={ownLibrary ? libraryPlay : undefined}
+          />
+        );
+      }
+
+      const dropZone = isRulesActive ? undefined : `library:${player.seat}`;
+      const label = `Library (${count} cards)`;
+      const openMenu = (e: React.MouseEvent) =>
+        onOpenContextMenu(e, { kind: 'library', seat: player.seat, isSelf });
+      return (
+        <button
+          type="button"
+          className={`${layout === 'tile' ? 'zone-pile' : 'zone-chip-btn'} ${dropZone && drag?.activeDropZone === dropZone ? 'drop-hover' : ''}`}
+          data-drop-zone={dropZone}
+          onClick={(e) => {
+            if (layout === 'overflow') setOverflowPos(null);
+            if (!ownLibrary || isRulesActive) return;
+            // Compact controls sit directly above the hand. A stray tap must never draw.
+            if (compactMode) openMenu(e);
+            else {
+              sfx.draw();
+              onCommand(cmd.draw(player.seat, 1));
+            }
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            if (!isRulesActive) openMenu(e);
+          }}
+          title={isRulesActive ? label : !isSelf ? `${label} · Right-click to shuffle or mill`
+            : compactMode ? `${label} · Tap for Draw / Search`
+            : 'Click to draw 1 • Right-click for shuffle/mill/look/search/mulligan'}
+        >
+          {layout === 'tile' ? (
+            <>
+              <span className="zone-pile-title">
+                <span>Lib</span>
+                <span className="zone-pile-count">{count}</span>
+              </span>
+              <span className="zone-pile-sub">{isRulesActive ? 'Deck' : 'Draw'}</span>
+            </>
+          ) : `Lib ${count}`}
+        </button>
+      );
+    };
+
     const handleTidyBoard = () => {
       if (!canAct || player.battlefield.length === 0) return;
       const { hiddenByStack } = computeAutoStackGroups(
@@ -416,26 +478,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
             </div>
 
             <div className="compact-header-right header-pile-chips" onClick={(e) => e.stopPropagation()}>
-              <button
-                type="button"
-                className={`zone-chip-btn ${!isRulesActive && drag?.activeDropZone === `library:${player.seat}` ? 'drop-hover' : ''}`}
-                data-drop-zone={isRulesActive ? undefined : `library:${player.seat}`}
-                onClick={(e) => {
-                  if (!canAct || isRulesActive) return;
-                  // Compact (phone / foldable): this chip sits right above the hand strip, so a
-                  // stray thumb must never draw. Open the library menu (Draw 1 is its first item).
-                  onOpenContextMenu(e, { kind: 'library', seat: player.seat, isSelf: true });
-                }}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  if (!isRulesActive) {
-                    onOpenContextMenu(e, { kind: 'library', seat: player.seat, isSelf: true });
-                  }
-                }}
-                title={`Library (${player.library_count} cards) · tap for Draw / Search`}
-              >
-                Lib {player.library_count}
-              </button>
+              {renderLibrary('chip')}
               <button
                 type="button"
                 className={`zone-chip-btn ${
@@ -569,16 +612,10 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
               ⚔{maxCmdrDmg}
             </button>
 
+            {isPortrait && visibleTop && renderLibrary('chip')}
             {!isPortrait && (
               <span className="header-pile-chips">
-                <button
-                  type="button"
-                  className={`zone-chip-btn ${!isRulesActive && drag?.activeDropZone === `library:${player.seat}` ? 'drop-hover' : ''}`}
-                  data-drop-zone={isRulesActive ? undefined : `library:${player.seat}`}
-                  title={`Library (${player.library_count})`}
-                >
-                  Lib {player.library_count}
-                </button>
+                {renderLibrary('chip')}
                 <button
                   type="button"
                   className={`zone-chip-btn ${player.graveyard.length > 0 ? 'has-cards' : ''} ${
@@ -890,26 +927,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                 ))}
                 {compactPiles && (
                   <span className="header-pile-chips">
-                    <button
-                      type="button"
-                      className={`zone-chip-btn ${!isRulesActive && drag?.activeDropZone === `library:${player.seat}` ? 'drop-hover' : ''}`}
-                      data-drop-zone={isRulesActive ? undefined : `library:${player.seat}`}
-                      onClick={() => {
-                        if (canAct && !isRulesActive) {
-                          sfx.draw();
-                          onCommand(cmd.draw(player.seat, 1));
-                        }
-                      }}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        if (!isRulesActive) {
-                          onOpenContextMenu(e, { kind: 'library', seat: player.seat, isSelf: true });
-                        }
-                      }}
-                      title={`Library (${player.library_count} cards)`}
-                    >
-                      Lib {player.library_count}
-                    </button>
+                    {renderLibrary('chip')}
                     <button
                       type="button"
                       className={`zone-chip-btn ${
@@ -1150,24 +1168,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                 </div>
 
                 <div className="player-header-actions opp-pile-actions" onClick={(e) => e.stopPropagation()}>
-                  <button
-                    type="button"
-                    className={`zone-chip-btn ${!isRulesActive && drag?.activeDropZone === `library:${player.seat}` ? 'drop-hover' : ''}`}
-                    data-drop-zone={isRulesActive ? undefined : `library:${player.seat}`}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      if (!isRulesActive) {
-                        onOpenContextMenu(e, { kind: 'library', seat: player.seat, isSelf: false });
-                      }
-                    }}
-                    title={
-                      isRulesActive
-                        ? `Library (${player.library_count} cards)`
-                        : `Library (${player.library_count} cards) · Right-click to shuffle or mill`
-                    }
-                  >
-                    Lib {player.library_count}
-                  </button>
+                  {renderLibrary('chip')}
                   <button
                     type="button"
                     className={`zone-chip-btn ${player.graveyard.length > 0 ? 'has-cards' : ''} ${
@@ -1274,45 +1275,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
 
           {isSelf && !compactPiles && (
             <div className="zone-piles">
-            <div
-              className={`zone-pile ${!isRulesActive && drag?.activeDropZone === `library:${player.seat}` ? 'drop-hover' : ''}`}
-              data-drop-zone={isRulesActive ? undefined : `library:${player.seat}`}
-              onClick={() => {
-                if (isSelf && canAct && !isRulesActive) {
-                  sfx.draw();
-                  onCommand(cmd.draw(player.seat, 1));
-                }
-              }}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                if (!isRulesActive) {
-                  onOpenContextMenu(e, { kind: 'library', seat: player.seat, isSelf });
-                }
-              }}
-              onPointerEnter={(e) => {
-                if (libraryTop && !tableStore.getDrag()) {
-                  tableStore.setHovered({ card: libraryTop, activeFace: 0, anchorX: e.clientX });
-                }
-              }}
-              onPointerLeave={() => {
-                if (libraryTop) tableStore.setHovered(null);
-              }}
-              title={
-                isRulesActive
-                  ? libraryTop?.name ?? `Library (${player.library_count} cards)`
-                  : isSelf
-                    ? 'Click to draw 1 • Right-click for shuffle/mill/look/search/mulligan'
-                    : 'Right-click to shuffle or mill'
-              }
-            >
-              <div className="zone-pile-title">
-                <span>Lib</span>
-                <span className="zone-pile-count">{player.library_count}</span>
-              </div>
-              <div className="zone-pile-sub">
-                {isRulesActive ? (libraryTop?.name ?? 'Deck') : isSelf ? 'Draw' : 'Menu'}
-              </div>
-            </div>
+            {renderLibrary('tile')}
 
             <div
               className={`zone-pile ${
@@ -1480,14 +1443,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
             </div>
 
             <div className="compact-overflow-zones">
-              <button
-                type="button"
-                className="zone-chip-btn"
-                data-drop-zone={isRulesActive ? undefined : `library:${player.seat}`}
-                onClick={() => setOverflowPos(null)}
-              >
-                Lib {player.library_count}
-              </button>
+              {renderLibrary('overflow')}
               <button
                 type="button"
                 className={`zone-chip-btn ${player.graveyard.length > 0 ? 'has-cards' : ''}`}

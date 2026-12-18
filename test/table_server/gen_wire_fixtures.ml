@@ -494,6 +494,7 @@ let sample_table_view : View.t =
         ; auto_pass = Types.Auto_pass.Until_stack_changes
         ; mulligan_count = 1
         ; library_count = 85
+        ; revealed_library_top = None
         ; hand_count = 1
         ; hand = [ sample_visible_object_interned ]
         ; revealed_hand_cards = []
@@ -522,6 +523,7 @@ let sample_table_view : View.t =
         ; auto_pass = Types.Auto_pass.Off
         ; mulligan_count = 0
         ; library_count = 92
+        ; revealed_library_top = Some sample_normal_card
         ; hand_count = 7
         ; hand = []
         ; revealed_hand_cards = [ sample_normal_card ]
@@ -559,7 +561,7 @@ let sample_table_view : View.t =
         ; is_full_search = false
         ; cards = [ { index = 0; card = sample_mdfc_card } ]
         }
-  ; castable_ids = [ 43; 50 ]
+  ; castable_ids = [ 43; 50; 11 ]
   ; alerts = [ "Bob has 10 poison counters (10+)." ]
   }
 ;;
@@ -826,8 +828,8 @@ let command_fixtures : Types.Command.t list =
 let rules_legal_choices : Protocol.Rules_legal_choice.t list =
   [ { index = 0; kind = Pass; description = "Pass priority" }
   ; { index = 1
-    ; kind = Play_land { card_id = 11; card_name = "Island" }
-    ; description = "Play Island"
+    ; kind = Play_land { card_id = 11; card_name = sample_mdfc_card.name ^ " [Land]" }
+    ; description = "Play land Bala Ged Sanctuary"
     }
   ; { index = 2
     ; kind =
@@ -1015,6 +1017,7 @@ let sample_rules_state_active : Protocol.Rules_state_view.t =
   ; decision_id = Some 12
   ; pending_prompt = Some (List.hd_exn rules_prompt_fixtures)
   ; playable_card_ids = [ 11; 12; 15 ]
+  ; playable_library_top_id = Some 11
   ; my_standing_yield = Some Protocol.Rules_standing_yield.Wake_on_high_leverage
   ; my_hold_priority = true
   ; players_meta =
@@ -1056,6 +1059,8 @@ let sample_rules_state_finished : Protocol.Rules_state_view.t =
   ; awaiting_seat = None
   ; decision_id = None
   ; pending_prompt = None
+  ; playable_card_ids = []
+  ; playable_library_top_id = None
   ; my_standing_yield = None
   ; my_hold_priority = false
   ; mulligan_status = []

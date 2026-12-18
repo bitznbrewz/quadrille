@@ -1,7 +1,8 @@
 (** Strict hidden-information view projection for [quadrille.table].
 
     Hidden information is unrepresentable in [View.t]:
-    - Other players' hands and all libraries appear as counts only (never object IDs).
+    - Other players' hands and libraries appear as counts and explicitly
+      revealed cards only. Public top cards carry no object IDs.
     - Face-down objects have [card = None] for everyone except their controller and
       explicitly revealed viewers.
     - Private library looks/searches reach only the owning seat and expose indices,
@@ -79,6 +80,8 @@ module Player_view : sig
     ; auto_pass : Auto_pass.t
     ; mulligan_count : int
     ; library_count : int
+    ; revealed_library_top : Card_ref.t option
+        (** Continuous public reveal only. Private looks belong in [library_view]. *)
     ; hand_count : int
     ; hand : Visible_object.t list
     ; revealed_hand_cards : Card_ref.t list

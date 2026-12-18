@@ -1160,6 +1160,7 @@ module Static_def = struct
         { applies_to : Player_rel.t
         ; limit : int option
         }
+    | Look_at_library_top of { public : bool }
     | Play_from_top of
         { cond : Static_condition.t
         ; filter : Object_filter.t
@@ -4391,6 +4392,27 @@ let all_card_defs : Card_def.t list =
         ]
   ; base_def
       ~coverage:Full
+      "Courser of Kruphix"
+      ~subtypes:[ Creature_type "Centaur" ]
+      ~statics:
+        [ Look_at_library_top { public = true }
+        ; Play_from_top { cond = Always; filter = Has_type Land; lands = true; pay_life = false }
+        ]
+      ~triggers:
+        [ trig
+            ~label:"Courser of Kruphix — landfall"
+            (Trigger_event.enters ~controller:You (Has_type Land))
+            (Core (Gain_life (Controller, Const 1)))
+        ]
+  ; base_def
+      ~coverage:Full
+      "Future Sight"
+      ~statics:
+        [ Look_at_library_top { public = true }
+        ; Play_from_top { cond = Always; filter = Any; lands = true; pay_life = false }
+        ]
+  ; base_def
+      ~coverage:Full
       "Ghostly Prison"
       ~statics:[ Attack_tax { amount = Const 2; planeswalkers = false } ]
   ; base_def
@@ -5653,7 +5675,10 @@ let all_card_defs : Card_def.t list =
       ~coverage:Full
       "The Reality Chip"
       ~subtypes:[ Equipment; Creature_type "Jellyfish" ]
-      ~statics:[ Play_from_top { cond = Attached; filter = Any; lands = true; pay_life = false } ]
+      ~statics:
+        [ Look_at_library_top { public = false }
+        ; Play_from_top { cond = Attached; filter = Any; lands = true; pay_life = false }
+        ]
       ~activated:
         [ act
             ~label:"Reconfigure {2}{U}"

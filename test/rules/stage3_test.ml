@@ -36,7 +36,7 @@ let attach t (attachment : Cr_object.t) (target : Cr_object.t) =
    type. Blood Moon leaves basics alone. *)
 let%test_unit "CR 305.7 and 613. All registered rules text obeys ability loss" =
   let names = D.registered_card_names () in
-  [%test_eq: int] 506 (List.length names);
+  [%test_eq: int] 508 (List.length names);
   List.iter names ~f:(fun name ->
     List.iter
       [ "Dress Down"; "Humility"; "Imprisoned in the Moon"; "Blood Moon" ]

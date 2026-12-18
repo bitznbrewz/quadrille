@@ -30,7 +30,7 @@ awk -F '\t' '$1 == "coverage" {print $3}' "$audit_dir/families.tsv" > "$audit_di
 cut -d '|' -f 1 test/rules/oracle_costs.txt | cmp - "$audit_dir/registered.txt"
 ```
 
-The schema 5 registry contains 506 names. Two runs produced identical TSV output. The audit found 715 `Core_effect` occurrences and 21 `Special_effect` occurrences. It indexes all 107 static abilities under `Static_def` and also breaks out the seven `Special_static` payloads. The [parser boundary](../../test/rules/boundaries/engine_boundaries.ml) counts declared constructors, including unused ones. The [cost fixture](../../test/rules/oracle_costs.txt) supplies ordinary printed costs.
+The schema 5 registry contains 508 names, including Courser of Kruphix and Future Sight. Two runs produced identical TSV output. The audit found 716 `Core_effect` occurrences and 21 `Special_effect` occurrences. It indexes all 112 static abilities under `Static_def` and also breaks out the seven `Special_static` payloads. The [parser boundary](../../test/rules/boundaries/engine_boundaries.ml) counts declared constructors, including unused ones. The [cost fixture](../../test/rules/oracle_costs.txt) supplies ordinary printed costs.
 
 The sacrifice query returns ten occurrences on seven cards. Butcher of Malakir, Dictate of Erebos and Grave Pact affect opponents. Fleshbag Marauder and Merciless Executioner include the controller. Sheoldred's Edict has three modes with distinct filters. Witch of the Moors includes the sacrifice in both branches of an optional graveyard target. Follow the paths to identify which branches can run together.
 

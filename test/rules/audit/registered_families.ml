@@ -398,6 +398,7 @@ let index ~observe (def : D.Card_def.t) =
     | Attack_tax { amount; _ } | Channel_reduction amount -> quantity path amount
     | Saga_chapters chapters ->
       List.iteri chapters ~f:(fun i -> core (child (path ^ ".chapter") i))
+    | Look_at_library_top _
     | Additional_land_drops _
     | Enters_under_opp_control
     | Replace_graveyard_with_exile

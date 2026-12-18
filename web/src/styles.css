@@ -1155,6 +1155,11 @@ button.btn-hold:hover:not(:disabled) {
   min-width: 0;
 }
 
+.opp-header-row-sub:has(.library-pile) {
+  flex-wrap: wrap;
+  row-gap: 3px;
+}
+
 .opp-player-name {
   flex: 1;
   min-width: 0;
@@ -1651,6 +1656,10 @@ button.btn-hold:hover:not(:disabled) {
   overflow-y: auto;
 }
 
+.zone-piles:has(.library-pile) {
+  container-type: size;
+}
+
 .zone-piles.is-opp-rail {
   width: 62px;
 }
@@ -1708,6 +1717,77 @@ button.btn-hold:hover:not(:disabled) {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* The desktop rail has room for a full card. The chips use a crop beside
+   the count so a visible top doesn't displace the other zones on phones. */
+.zone-pile.library-pile {
+  position: relative;
+  isolation: isolate;
+  aspect-ratio: 63 / 88;
+  max-height: max(44px, 100cqh - 88px);
+  flex-shrink: 0;
+  flex-direction: row;
+  align-items: flex-end;
+  justify-content: space-between;
+  padding: 2px;
+  overflow: hidden;
+}
+
+.library-pile:focus-visible {
+  outline: 2px solid var(--sig-cobalt);
+  outline-offset: 1px;
+}
+
+.library-top-art {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 35%;
+  pointer-events: none;
+}
+
+.library-top-fallback {
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  text-overflow: ellipsis;
+  font-size: 10px;
+  line-height: 1.2;
+}
+
+.zone-pile.library-pile .library-top-art,
+.zone-pile.library-pile .library-top-fallback {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+}
+
+.zone-pile.library-pile .library-top-fallback {
+  inset: 3px 3px 18px;
+}
+
+.library-pile .zone-pile-title {
+  align-items: center;
+  gap: 3px;
+  line-height: 1;
+}
+
+.zone-pile.library-pile .zone-pile-title {
+  background: rgb(12 15 18 / 86%);
+  border-radius: 3px;
+  padding: 2px;
+  gap: 2px;
+  color: #fff;
+}
+
+.zone-pile.library-pile .zone-pile-count {
+  color: inherit;
+}
+
+.zone-pile.library-pile .cmd-cast-pill {
+  padding: 2px;
+  line-height: 10px;
 }
 
 .cmd-drag-handle {
@@ -2817,6 +2897,113 @@ button.btn-hold:hover:not(:disabled) {
 .modal-muted-note {
   font-size: 12px;
   color: var(--ink-muted);
+}
+
+.library-inspector {
+  background: transparent;
+  color: var(--ink-main);
+  padding: 0;
+  border: none;
+  border-radius: 10px;
+  max-width: 94vw;
+  max-height: 94dvh;
+  font: 13px var(--font-sans);
+  text-align: left;
+  white-space: normal;
+  box-shadow: var(--panel-shadow);
+}
+
+.library-inspector::backdrop {
+  background: var(--bg-backdrop);
+}
+
+.library-inspector .modal-box {
+  max-height: 94dvh;
+}
+
+.library-inspector :is(.modal-header, .modal-footer) {
+  flex-shrink: 0;
+  padding: 8px 12px;
+}
+
+.library-inspector .modal-footer {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.library-play-description {
+  flex: 1 1 160px;
+  overflow-wrap: anywhere;
+  color: var(--ink-sub);
+  font-size: 12px;
+}
+
+.library-inspector button {
+  min-height: 42px;
+  padding: 6px 14px;
+  font-size: 13px;
+}
+
+.library-inspector .modal-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 12px;
+  overscroll-behavior: contain;
+}
+
+.library-inspector img {
+  width: 48%;
+  aspect-ratio: 63 / 88;
+  max-height: max(140px, calc(94dvh - 144px));
+  object-fit: contain;
+  border-radius: 8px;
+  flex-shrink: 0;
+}
+
+.library-inspector .card-zoom-meta {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.library-inspector .card-zoom-title-row {
+  flex-wrap: wrap;
+}
+
+.library-inspector .card-zoom-type {
+  font-size: 13px;
+}
+
+.library-inspector .card-zoom-oracle {
+  font-size: 14px;
+  max-height: none;
+  overflow: visible;
+}
+
+/* The inspector's text column already carries the full name, cost and type. */
+.library-inspector .card-zoom-fallback {
+  display: none;
+}
+
+@media (max-width: 540px) and (orientation: portrait) {
+  .library-play-description {
+    flex-basis: 100%;
+  }
+
+  .library-inspector .modal-body {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .library-inspector img {
+    align-self: center;
+    width: min(100%, 35dvh);
+    max-height: 50dvh;
+  }
 }
 
 .modal-list-row {
@@ -3965,8 +4152,10 @@ button.bracket-badge-btn:hover:not(:disabled) {
   color: #ffffff;
 }
 
-/* Playable Command Zone Highlight */
-.zone-pile.cmd-pile.is-rules-playable {
+/* Playable zones share one highlight, including the compact library chip. */
+.zone-pile.is-rules-playable,
+.zone-pile.cmd-pile.is-rules-playable,
+.zone-chip-btn.library-pile.is-rules-playable {
   border-style: solid;
   border-color: var(--sig-celadon);
   background: var(--sig-celadon-soft);
@@ -4793,6 +4982,31 @@ button.bracket-badge-btn:hover:not(:disabled) {
 .external-play-count {
   opacity: 0.8;
   font-size: 11px;
+}
+
+/* On shorter desktops the stack and the extra action bar can otherwise
+   push even the first pile below the bottom of the board. */
+@media (max-height: 940px) {
+  .ff-desktop .external-plays-bar {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    padding-block: 2px;
+  }
+
+  .ff-desktop .external-plays-bar .rules-dock-sub {
+    display: none;
+  }
+
+  .ff-desktop .external-plays-pills {
+    margin-top: 0;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+  }
+
+  .ff-desktop .external-play-pill {
+    white-space: nowrap;
+  }
 }
 
 /* ==================== DECK REFINEMENT WORKBENCH ==================== */
@@ -5953,6 +6167,42 @@ button.bracket-badge-btn:hover:not(:disabled) {
   color: var(--sig-celadon-ink);
 }
 
+.zone-chip-btn.library-pile,
+.compact-header-row .zone-chip-btn.library-pile {
+  display: grid;
+  grid-template-columns: 25px auto;
+  align-items: center;
+  justify-content: center;
+  column-gap: 4px;
+  flex-shrink: 0;
+  min-height: 24px;
+  padding: 0 4px 0 0;
+  vertical-align: middle;
+}
+
+.zone-chip-btn.library-pile :is(.library-top-art, .library-top-fallback) {
+  grid-row: 1 / span 2;
+  height: 22px;
+  border-radius: 3px 0 0 3px;
+}
+
+.zone-chip-btn.library-pile .library-top-fallback {
+  line-height: 22px;
+}
+
+.zone-chip-btn.library-pile .zone-pile-title {
+  grid-row: 1 / span 2;
+}
+
+.zone-chip-btn.library-pile.is-rules-playable .zone-pile-title {
+  grid-row: 1;
+}
+
+.zone-chip-btn.library-pile .cmd-cast-pill {
+  line-height: 10px;
+  padding: 0;
+}
+
 /* 5K / Large Desktop: 2x2 Clockwise Pod Layout */
 .opponents-grid.is-pod-top {
   flex: 1 1 0;
@@ -6108,12 +6358,13 @@ button.bracket-badge-btn:hover:not(:disabled) {
   z-index: 29;
 }
 
-/* Explicit CSS Grids guaranteeing ~74–76% viewport height for Battlefields */
+/* Let the battlefields shrink before pushing the headers and zone buttons
+   out of the viewport on a short landscape screen. */
 .ff-compact-portrait .table-main.is-table-active {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows:
-    34px 28px minmax(110px, 1fr) minmax(135px, 1.2fr) 28px
+    34px 28px minmax(0, 1fr) minmax(0, 1.2fr) 28px
     calc(66px + var(--q-browser-bottom-gutter, 0px));
   gap: 0;
 }
@@ -6156,7 +6407,7 @@ button.bracket-badge-btn:hover:not(:disabled) {
   display: grid;
   grid-template-columns: 68px minmax(0, 1fr) 128px;
   grid-template-rows:
-    28px minmax(110px, 1fr) minmax(135px, 1.15fr) 28px
+    28px minmax(0, 1fr) minmax(0, 1.15fr) 28px
     calc(74px + var(--q-browser-bottom-gutter, 0px));
   gap: 0;
 }
@@ -6415,6 +6666,31 @@ button.bracket-badge-btn:hover:not(:disabled) {
 .compact-header-stats,
 .compact-header-right {
   flex: 0 0 auto;
+}
+
+/* Give the art and zone buttons their own row on narrow cover screens.
+   Life, floating mana and commander damage stay visible above them. */
+@media (max-width: 410px) {
+  .player-area.is-compact.is-self .player-header.is-compact-header:has(.library-pile) {
+    height: 56px;
+    max-height: 56px;
+  }
+
+  .compact-header-row.is-self-row:has(.library-pile) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
+
+  .is-self-row .compact-header-right:has(.library-pile) {
+    display: grid;
+    grid-template-columns: auto repeat(3, 1fr);
+    gap: 6px;
+  }
+
+  .is-self-row .compact-header-right:has(.library-pile) .zone-chip-btn {
+    min-height: 28px;
+  }
 }
 
 .compact-opp-switch-trigger {
@@ -8526,8 +8802,8 @@ body:has(> .modal-backdrop) .toast-bar {
     height: 30px;
   }
 
-  .ff-compact-portrait .compact-header-row .zone-chip-btn,
-  .ff-compact-wide .compact-header-row .zone-chip-btn {
+  .ff-compact-portrait .compact-header-row .zone-chip-btn:not(.library-pile),
+  .ff-compact-wide .compact-header-row .zone-chip-btn:not(.library-pile) {
     height: 22px;
     padding: 0 6px;
     font-size: 10px;

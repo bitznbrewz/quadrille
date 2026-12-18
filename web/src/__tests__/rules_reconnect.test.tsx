@@ -1,42 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { JSDOM } from 'jsdom';
+import { mountTable } from './mountTable';
 import { act } from 'react';
 import type { ServerMsg } from '../protocol';
 import { OCAML_SERVER_MSG_FIXTURES } from './ocaml_wire_fixtures.generated';
 
 test('disconnect clears private choices until the reconnecting viewer receives a fresh prompt', async () => {
-  const { window } = new JSDOM('<div id="root"></div>', { url: 'http://localhost/?room=pod-42' });
-  const { document, localStorage } = window;
-  const sockets: Socket[] = [];
+  const { sockets, window, document, tableStore, cleanup } = await mountTable();
   let reconnect: (() => void) | undefined;
-  class Socket {
-    static readonly OPEN = 1;
-    readyState = Socket.OPEN;
-    onopen?: () => void;
-    onclose?: () => void;
-    onmessage?: (event: { data: string }) => void;
-    constructor() { sockets.push(this); }
-    readonly sent: string[] = [];
-    send(data: string) { this.sent.push(data); }
-    receive(message: ServerMsg) { this.onmessage?.({ data: JSON.stringify(message) }); }
-    close() { this.readyState = 3; this.onclose?.(); }
-  }
-  class Observer { observe() {} disconnect() {} }
-  Object.assign(globalThis, {
-    window, document, WebSocket: Socket, IS_REACT_ACT_ENVIRONMENT: true,
-    HTMLElement: window.HTMLElement, Element: window.Element, Node: window.Node,
-    ResizeObserver: Observer, fetch: async () => new Response('null'),
-  });
-  Object.defineProperty(globalThis, 'localStorage', { value: localStorage, configurable: true });
-  Object.defineProperty(window.HTMLCanvasElement.prototype, 'getContext', { value: () => null });
-  localStorage.setItem('quadrille-table:name', 'Alice');
-  localStorage.setItem('quadrille-table:token:pod-42', 'tok_abc123');
-  // React checks input-event support when the renderer first loads.
-  const { createRoot } = await import('react-dom/client');
-  const { App } = await import('../App');
-  const { tableStore } = await import('../store/tableStore');
-  const root = createRoot(document.getElementById('root')!);
   const view = OCAML_SERVER_MSG_FIXTURES.find((m) => m[0] === 'View')!;
   const active = OCAML_SERVER_MSG_FIXTURES.find((m) => m[0] === 'Rules_state')![1];
   const prompt: ServerMsg = ['Rules_state', {
@@ -47,7 +18,6 @@ test('disconnect clears private choices until the reconnecting viewer receives a
   }];
   const privateVisible = () => Boolean(document.querySelector('.rules-choice-modal')?.textContent?.includes('Opt (#115)'));
   try {
-    await act(async () => { root.render(<App />); });
     const owner = sockets[0];
     act(() => {
       owner.onopen?.();
@@ -133,7 +103,6 @@ test('disconnect clears private choices until the reconnecting viewer receives a
     assert.equal(submissions().length, 3);
     assert.equal(submissions()[2][1].decision_id, decision_id + 4);
   } finally {
-    act(() => root.unmount());
-    window.close();
+    cleanup();
   }
 });

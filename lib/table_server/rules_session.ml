@@ -1316,6 +1316,11 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
   let mull_status = Cr_engine.Inspect.mulligan_status t.engine in
   let eval_bf = Cr_engine.Inspect.evaluated_battlefield t.engine in
   let all_bf = Cr_engine.Inspect.battlefield t.engine in
+  (* Library cards are inline Card_refs. No catalog or persistent object IDs
+     are needed to show a private look or a public reveal. *)
+  let library_card top =
+    Rules_deck.lookup_card_ref ~art_by_name:t.art_by_name (Cr_types.Cr_object.For_view.oracle top)
+  in
   let players =
     List.map t.seats ~f:(fun ps ->
       let seat_idx = P_seat.to_int ps in
@@ -1427,6 +1432,8 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
             if P_seat.equal s ps then Some m else None)
           |> Option.value ~default:0
       ; library_count
+      ; revealed_library_top =
+          Option.map (Cr_engine.Inspect.revealed_library_top t.engine ps) ~f:library_card
       ; hand_count = List.length hand_objs
       ; hand
       ; revealed_hand_cards
@@ -1553,7 +1560,7 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
       List.find t.seats ~f:(fun ps -> P_seat.to_int ps = seat)
       |> Option.bind ~f:(fun ps ->
         Option.map (Cr_engine.Inspect.visible_library_top t.engine ps) ~f:(fun top ->
-          let card = Rules_deck.lookup_card_ref ~art_by_name:t.art_by_name (Cr_types.Cr_object.For_view.oracle top) in
+          let card = library_card top in
           { View.Library_view.seat
           ; total_count = List.length (Cr_engine.Inspect.library t.engine ps)
           ; is_full_search = false
@@ -1604,6 +1611,15 @@ let project_rules_state
   : Protocol.Rules_state_view.t
   =
   let awaiting_seat, decision, playable_card_ids = decision_for_viewer t viewer in
+  let playable_library_top_id =
+    match viewer, playable_card_ids with
+    | Seat seat, _ :: _ ->
+      Option.bind (proto_seat_of_int seat) ~f:(fun ps ->
+        Option.bind (Cr_engine.Inspect.visible_library_top t.engine ps) ~f:(fun top ->
+          let id = P_ids.Card_instance_id.to_int top.id in
+          Option.some_if (List.mem playable_card_ids id ~equal:Int.equal) id))
+    | Spectator, _ | Seat _, [] -> None
+  in
   let pending_prompt =
     Option.map decision ~f:(function
       | `Regular prompt -> Protocol.Rules_prompt.of_protocol prompt
@@ -1699,6 +1715,7 @@ let project_rules_state
        | Seat seat, Some _ -> Some (current_decision_id t seat)
        | _ -> None)
   ; playable_card_ids
+  ; playable_library_top_id
   ; my_standing_yield
   ; my_hold_priority
   ; players_meta

@@ -1224,7 +1224,7 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
                controller
                (source_card_name () ^ " — top card")
                [ Cr_object.physical_name (obj_exn t id) ]
-               (ask Acknowledge)))
+               (ask (Acknowledge_top id))))
        | Scry n | Surveil n ->
          let top, rest = split_n p.library n in
          let surveil =
@@ -1952,7 +1952,7 @@ let resume_effect_choice t seat (ctx : F.context) (choice : F.choice) indices =
   in
   match choice with
   | Join_forces (total, rest) -> join_forces t ctx (total + one ()) rest
-  | Acknowledge -> ()
+  | Acknowledge | Acknowledge_top _ -> ()
   | May body -> if one () = 0 then ignore (resolve t ctx (Core body) : string)
   | Modal (modes, presented) ->
     let positions = List.sort (select presented indices) ~compare:Int.compare in

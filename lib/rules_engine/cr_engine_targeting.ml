@@ -302,18 +302,30 @@ let legal_modes t ~caster ~is_instant ~obj_id ?x modes =
     not (List.is_empty (enumerate_targets_for_spec t ~caster ~is_instant ~exclude_id:obj_id ?x spec)))
 ;;
 
-(* Seeing the top card and playing it are distinct permissions. The
-   condition, timing and filter are checked for each face being played. *)
-let top_permissions t ~eval seat =
+(* Seeing the card never grants a play. An active play permission includes
+   a private look even when no face matches or can currently be paid for.
+   Multiple sources compose, with a public reveal taking precedence. *)
+let library_top_access t ~eval seat =
+  let visibility = ref `Hidden in
+  let look ~public =
+    match !visibility, public with
+    | _, true -> visibility := `Public
+    | `Hidden, false -> visibility := `Private
+    | (`Private | `Public), false -> ()
+  in
   let grants = ref [] in
-  iter_statics t ~eval ~f:(fun ctx -> function
-    | Play_from_top { cond; filter; lands; pay_life } when Seat.equal ctx.controller seat ->
+  iter_statics ~controller:seat t ~eval ~f:(fun ctx -> function
+    | Look_at_library_top { public } -> look ~public
+    | Play_from_top { cond; filter; lands; pay_life } ->
       let value q = Eval_filter.quantity ctx ~controller:seat q in
-      if static_condition ctx ~value cond then
-        grants := (ctx, filter, lands, pay_life) :: !grants
+      if static_condition ctx ~value cond then (
+        look ~public:false;
+        grants := (ctx, filter, lands, pay_life) :: !grants)
     | _ -> ());
-  !grants
+  !visibility, !grants
 ;;
+
+let library_top_visibility t ~eval seat = fst (library_top_access t ~eval seat)
 
 (* CR 601.2g–h, 602.2b. Mana abilities precede payment. Protect each
    resource still needed for the activation, without blocking unrelated
@@ -745,7 +757,7 @@ let legal_priority_choices_with_internal t seat
   in
   let out = ref [] in
   let push choice internal = out := (choice, internal) :: !out in
-  let top_access = lazy (top_permissions t ~eval seat) in
+  let top_access = lazy (snd (library_top_access t ~eval seat)) in
   let top_permits ~is_land ~life obj ev =
     List.exists (Lazy.force top_access) ~f:(fun (ctx, filter, lands, pay_life) ->
       (if is_land then lands else Bool.equal pay_life life)

@@ -71,6 +71,7 @@ module Player_view = struct
     ; auto_pass : Auto_pass.t
     ; mulligan_count : int
     ; library_count : int
+    ; revealed_library_top : Card_ref.t option [@yojson.default None]
     ; hand_count : int
     ; hand : Visible_object.t list
     ; revealed_hand_cards : Card_ref.t list
@@ -219,6 +220,7 @@ let project_player
   ; auto_pass = p.auto_pass
   ; mulligan_count = p.mulligan_count
   ; library_count = List.length lib
+  ; revealed_library_top = None
   ; hand_count = List.length hand_objs
   ; hand
   ; revealed_hand_cards

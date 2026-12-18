@@ -462,6 +462,7 @@ module Rules_state_view = struct
     ; pending_prompt : Rules_prompt.t option
     ; decision_id : int option [@yojson.default None]
     ; playable_card_ids : int list
+    ; playable_library_top_id : int option [@yojson.default None]
     ; my_standing_yield : Rules_standing_yield.t option
     ; my_hold_priority : bool
     ; players_meta : Rules_player_meta.t list

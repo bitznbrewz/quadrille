@@ -128,6 +128,16 @@ describe('OCaml-generated wire fixture coverage', () => {
       throw new Error('expected a Spectator View fixture in OCAML_SERVER_MSG_FIXTURES');
     }
     assert.equal(spectatorView[1].view.library_view, null);
+    assert.equal(payload.view.library_view?.cards[0].card.name, mdfc.name);
+    for (const v of [payload.view, spectatorView[1].view]) {
+      assert.equal(v.players[0].revealed_library_top, null);
+      assert.equal(v.players[1].revealed_library_top?.name, 'Sol Ring');
+    }
+    const active = OCAML_SERVER_MSG_FIXTURES.find((m) => m[0] === 'Rules_state')![1];
+    const topId = active.playable_library_top_id;
+    assert.ok(topId != null && active.playable_card_ids.includes(topId));
+    assert.ok(payload.view.castable_ids.includes(topId));
+    assert.deepEqual(spectatorView[1].view.castable_ids, []);
     assert.ok(
       spectatorView[1].view.stack.some(
         (item) => item.kind[0] === 'Placeholder' && item.kind[1].source_object_id === null,

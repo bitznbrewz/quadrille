@@ -351,7 +351,7 @@ export const App: React.FC = () => {
   // Chat and other room updates can repeat the same decision in the meantime.
   const rulesState = useMemo(() =>
     receivedRules && submitted && receivedRules.decision_id === submitted.decisionId
-      ? { ...receivedRules, pending_prompt: null, playable_card_ids: [] }
+      ? { ...receivedRules, pending_prompt: null, playable_card_ids: [], playable_library_top_id: null }
       : receivedRules,
   [receivedRules, submitted]);
   const [pendingCardChoices, setPendingCardChoices] = useState<{
@@ -1188,35 +1188,53 @@ export const App: React.FC = () => {
     sendRulesAction(['Choose_legal_index', { index: chosen.index }]);
   }, [pendingCardChoices, sendRulesAction]);
 
+  const triggerCardChoices = useCallback(
+    (cardId: number, cardName: string, choices: RulesLegalChoice[]) => {
+      if (choices.length === 0) {
+        showToast('No legal play available for that card right now.');
+      } else if (needsTargetOrChoiceConfirmation(choices)) {
+        setPendingCardChoices({ cardId, cardName, choices, selectedIndex: null });
+      } else {
+        if (choices[0].kind[0] === 'Play_land') sfx.drop();
+        else sfx.cast();
+        sendRulesAction(['Choose_legal_index', { index: choices[0].index }]);
+      }
+    },
+    [needsTargetOrChoiceConfirmation, sendRulesAction, showToast],
+  );
+
+  const choicesForCard = useCallback(
+    (id: number) => priorityChoices.filter(c => c.kind[0] !== 'Pass' && c.kind[1].card_id === id),
+    [priorityChoices],
+  );
+
+  const libraryTop = isRulesActive && view?.library_view?.seat === mySeat
+    ? view.library_view.cards[0]?.card
+    : undefined;
+  const libraryPlay = useMemo(() => {
+    // A top card can share its name with a card in hand, or have several
+    // faces, targets and payments. Match the live decision by instance ID.
+    const id = rulesState?.playable_library_top_id;
+    if (!libraryTop || id == null || !castableSet.has(id) || !playableCardSet.has(id)) return;
+    const choices = choicesForCard(id);
+    if (!choices.length) return;
+    const label = needsTargetOrChoiceConfirmation(choices)
+      ? 'Choose play'
+      : choices[0].kind[0] === 'Play_land' ? 'Play land' : 'Cast spell';
+    return {
+      label,
+      description: choices.length === 1 ? choices[0].description : undefined,
+      onPlay: () => triggerCardChoices(id, libraryTop.name, choices),
+    };
+  }, [libraryTop, rulesState?.playable_library_top_id, castableSet, playableCardSet,
+      choicesForCard, needsTargetOrChoiceConfirmation, triggerCardChoices]);
+
   const handleRulesCardClick = useCallback(
     (obj: VisibleObject, card: CardRef | null, isPlayable: boolean) => {
       if (!isRulesActive || !rulesState || !view) return;
 
       if (isPlayable) {
-        const matching = priorityChoices.filter(
-          (c) =>
-            (c.kind[0] === 'Play_land' && c.kind[1].card_id === obj.id) ||
-            (c.kind[0] === 'Cast_spell' && c.kind[1].card_id === obj.id),
-        );
-        if (matching.length === 0) {
-          showToast('No legal play available for that card right now.');
-          return;
-        }
-        if (needsTargetOrChoiceConfirmation(matching)) {
-          setPendingCardChoices({
-            cardId: obj.id,
-            cardName: card?.name ?? 'Spell',
-            choices: matching,
-            selectedIndex: null,
-          });
-          return;
-        }
-        if (matching[0].kind[0] === 'Play_land') {
-          sfx.drop();
-        } else {
-          sfx.cast();
-        }
-        sendRulesAction(['Choose_legal_index', { index: matching[0].index }]);
+        triggerCardChoices(obj.id, card?.name ?? 'Spell', choicesForCard(obj.id));
         return;
       }
 
@@ -1276,9 +1294,8 @@ export const App: React.FC = () => {
       isRulesActive,
       rulesState,
       view,
-      priorityChoices,
-      needsTargetOrChoiceConfirmation,
-      sendRulesAction,
+      choicesForCard,
+      triggerCardChoices,
       mySeat,
       showToast,
     ],
@@ -2430,7 +2447,8 @@ export const App: React.FC = () => {
                   selfPlayer ? (
                     <PlayerArea
                       player={selfPlayer}
-                      libraryTop={isRulesActive ? view.library_view?.cards[0]?.card : undefined}
+                      libraryTop={libraryTop}
+                      libraryPlay={libraryPlay}
                       allPlayers={view.players}
                       catalog={catalog}
                       isSelf={true}
@@ -2471,15 +2489,7 @@ export const App: React.FC = () => {
                   <ExternalPlaysBar
                     compact={isCompact}
                     choices={externalPriorityChoices}
-                    onTriggerCardChoices={(cardId, cardName, items) => {
-                      if (needsTargetOrChoiceConfirmation(items)) {
-                        setPendingCardChoices({ cardId, cardName, choices: items, selectedIndex: null });
-                      } else if (items.length === 1) {
-                        if (items[0].kind[0] === 'Play_land') sfx.drop();
-                        else sfx.cast();
-                        sendRulesAction(['Choose_legal_index', { index: items[0].index }]);
-                      }
-                    }}
+                    onTriggerCardChoices={triggerCardChoices}
                   />
                 );
 
@@ -3501,7 +3511,9 @@ export const App: React.FC = () => {
         />
       )}
 
-      {!isRulesEnforced && view?.library_view && showLibraryModal && (
+      {/* The initial View can arrive before Rules_state. Wait for an explicit
+          manual room before offering shuffle, reorder and draw commands. */}
+      {rulesState?.mode[0] === 'Manual' && view?.library_view && showLibraryModal && (
         <LibraryViewerModal
           libraryView={view.library_view}
           onClose={() => setShowLibraryModal(false)}

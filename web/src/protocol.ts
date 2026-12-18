@@ -194,6 +194,7 @@ export interface PlayerView {
   auto_pass: AutoPassMode;
   mulligan_count: number;
   library_count: number;
+  revealed_library_top?: CardRef | null;
   hand_count: number;
   hand: VisibleObject[];
   revealed_hand_cards: CardRef[];
@@ -497,6 +498,7 @@ export interface RulesStateView {
   pending_prompt: RulesPrompt | null;
   decision_id: number | null;
   playable_card_ids: number[];
+  playable_library_top_id?: number | null;
   my_standing_yield: RulesStandingYield | null;
   my_hold_priority: boolean;
   players_meta: RulesPlayerMeta[];

@@ -53,6 +53,7 @@ let%expect_test "Rules protocol JSON round-trips and TypeScript wire format comp
                     }
                 ]))
     ; playable_card_ids = [ 11; 12 ]
+    ; playable_library_top_id = Some 11
     ; my_standing_yield = Some Protocol.Rules_standing_yield.Wake_on_high_leverage
     ; my_hold_priority = false
     ; players_meta =
@@ -240,7 +241,7 @@ let%expect_test "Rules protocol JSON round-trips and TypeScript wire format comp
          (Declare_attackers { assignments = [ { attacker = 21; defender = 9 } ] })));
   [%expect
     {|
-    Rules_state keys: mode, phase, seats_readiness, can_start, start_blocker, awaiting_seat, pending_prompt, decision_id, playable_card_ids, my_standing_yield, my_hold_priority, players_meta, combat, auto_passes_compressed, mulligan_status, recovery_notice
+    Rules_state keys: mode, phase, seats_readiness, can_start, start_blocker, awaiting_seat, pending_prompt, decision_id, playable_card_ids, playable_library_top_id, my_standing_yield, my_hold_priority, players_meta, combat, auto_passes_compressed, mulligan_status, recovery_notice
     OK: (Hello(room pod1)(name Alice)(token())(max_seats())(as_spectator()))
     OK: (Set_rules_mode(seq 1)(mode Rules_enforced))
     OK: (Start_rules_game(seq 2)(seed()))

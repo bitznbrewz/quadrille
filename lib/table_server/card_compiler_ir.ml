@@ -1655,6 +1655,10 @@ module Instruction = struct
       let%bind applies_to = applies_to () in
       let%map limit = optional obj "limit" int in
       Max_hand_size { applies_to; limit }
+    | "look_at_library_top" ->
+      let%bind () = fields [ "public" ] in
+      let%map public = payment_bool obj "public" in
+      Look_at_library_top { public }
     | "play_from_top" ->
       let%bind () = fields [ "cond"; "filter"; "lands"; "pay_life" ] in
       let%bind cond = condition () in
@@ -2369,6 +2373,8 @@ let summarize_trigger_event : Dsl.Trigger_event.t -> string = function
 ;;
 
 let summarize_static : Dsl.Static_def.t -> string = function
+  | Look_at_library_top { public = false } -> "Look at the top card of your library"
+  | Look_at_library_top { public = true } -> "Play with the top card of your library revealed"
   | Additional_land_drops n -> sprintf "+%d land drop" n
   | Max_hand_size { limit = None; _ } -> "No max hand size"
   | Attack_tax { amount; _ } -> sprintf "Attack tax {%s}" (quantity_text amount)
@@ -2532,7 +2538,8 @@ For statics use Continuous_grant, Cost_modifier and the other Static_def kinds i
 - {"kind":"continuous_grant","cond":"always","filter":"attached_to_source","mods":[{"kind":"modify_pt","power":2,"toughness":2},{"kind":"add_keyword","keyword":"haste"}]}. Conditions include always, your_turn, untapped, attached, paired and compare. Use "filter":"self" and "cond":"always" for characteristic-defining set_cda_pt. Use set_base_pt for base P/T changes. Both take "power" and "toughness".
 - Other mods include {"kind":"set_types_and_subtypes","types":["Creature"],"subtypes":["Insect"]}, {"kind":"set_colors","colors":[]}, "remove_all_abilities", "cant_block", "switch_pt", {"kind":"grant_ability","ability":{"kind":"tap_for_mana","mana":"C"}}, {"kind":"add_type","type":"Artifact"}, {"kind":"add_subtype","subtype":"Elf"}, {"kind":"add_color","color":"G"}, {"kind":"become_basic_land","type":"Mountain"} and {"kind":"add_basic_land_type","type":"Swamp"}.
 - Other granted abilities are "equip_zero", "switch_power_toughness", {"kind":"untap_and_modify_pt","mana":"{3}","power":2,"toughness":2}, {"kind":"draw_on_damage_to_player","label":"Draw","count":1} and {"kind":"prevent_combat_damage_and_draw","label":"Prevent and draw"}.
-- {"kind":"cost_modifier","filter":{"or":[{"type":"Instant"},{"type":"Sorcery"}]},"delta":-1,"applies_to":"you"}. Positive delta increases costs. Use grant_cast_keyword with filter, applies_to and keyword "flash", "affinity" or "improvise". enters_tapped, untap_on_others_steps and cant_be_countered take a filter. attack_tax takes amount and optional planeswalkers. max_hand_size takes applies_to and optional limit (omit for unlimited). play_from_top takes cond, filter, lands and pay_life. enters_with_counters takes counter and count.
+- {"kind":"cost_modifier","filter":{"or":[{"type":"Instant"},{"type":"Sorcery"}]},"delta":-1,"applies_to":"you"}. Positive delta increases costs. Use grant_cast_keyword with filter, applies_to and keyword "flash", "affinity" or "improvise". enters_tapped, untap_on_others_steps and cant_be_countered take a filter. attack_tax takes amount and optional planeswalkers. max_hand_size takes applies_to and optional limit (omit for unlimited). enters_with_counters takes counter and count.
+- Use {"kind":"look_at_library_top","public":false} for continuous private looks. Set public to true only for a continuous reveal to everyone. This grants no plays. Use look_at effects for one-time looks. Add {"kind":"play_from_top","cond":"always","filter":"any","lands":true,"pay_life":false} for play permission. An active play permission includes a private look. Use {"type":"Land"} with lands true to allow only lands. Set pay_life true only to pay life equal to mana value instead of the mana cost.
 - For an entry choice use {"kind":"choose_on_entry","choices":["Sun","Moon"]}. Refer to it in a trigger's "condition" with {"kind":"chosen_mode","index":0} for Sun or index 1 for Moon. Use one choices list per face. For a Saga use one {"kind":"saga_chapters","chapters":[...]} with one Core_effect per chapter, in order. channel_reduction takes an amount.
 - Static kinds with no other fields are must_attack, must_block, sacrifice_when_unattached, extra_modes_with_commander, double_own_life_gain, skip_opp_extra_turns, doesnt_untap_in_untap_step, enters_under_opp_control and replace_graveyard_with_exile.
 

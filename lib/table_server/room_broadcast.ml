@@ -252,6 +252,7 @@ let project_room_rules_state (t : manager_state) (room : room) ~(viewer : Viewer
        ; pending_prompt = None
        ; decision_id = None
        ; playable_card_ids = []
+       ; playable_library_top_id = None
        ; my_standing_yield = None
        ; my_hold_priority = false
        ; players_meta = []
@@ -297,6 +298,7 @@ let project_room_rules_state (t : manager_state) (room : room) ~(viewer : Viewer
        ; pending_prompt = None
        ; decision_id = None
        ; playable_card_ids = []
+       ; playable_library_top_id = None
        ; my_standing_yield = None
        ; my_hold_priority = false
        ; players_meta = []

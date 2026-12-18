@@ -28,6 +28,7 @@ import { sfx } from '../engine/sfx';
 import { CardPress, classifyCardClick } from '../engine/touchGestures';
 import { CardCoverageWidget, CompileJobState } from './CardCoverageWidget';
 import { CardTile, canHoverCard } from './CardTile';
+import { LibraryTop } from './LibraryTop';
 
 /* ==================== SHARED RESOLUTION HELPERS ==================== */
 
@@ -1196,6 +1197,7 @@ const DeclareBlockersBar: React.FC<DeclareBlockersBarProps> = ({
 
 interface ChooseOptionsModalProps {
   header: string;
+  libraryTop?: React.ReactNode;
   minChoices: number;
   maxChoices: number;
   options: string[];
@@ -1205,6 +1207,7 @@ interface ChooseOptionsModalProps {
 
 const ChooseOptionsModal: React.FC<ChooseOptionsModalProps> = ({
   header,
+  libraryTop,
   minChoices,
   maxChoices,
   options,
@@ -1248,6 +1251,7 @@ const ChooseOptionsModal: React.FC<ChooseOptionsModalProps> = ({
             <div className="rules-lobby-eyebrow">DECISION PROMPT</div>
             <h2>{header}</h2>
           </div>
+          {libraryTop}
           <span className="rules-choice-counter">
             {selected.length} / {maxChoices}
           </span>
@@ -1825,9 +1829,13 @@ export const RulesPromptOverlay: React.FC<RulesPromptOverlayProps> = ({
   }
 
   if (prompt[0] === 'Choose_options') {
+    // A one-shot look may last only while this modal covers the board.
+    const player = view.players.find(p => p.seat === mySeat);
+    const top = view.library_view?.seat === mySeat ? view.library_view.cards[0]?.card : null;
     return (
       <ChooseOptionsModal
         header={prompt[1].header}
+        libraryTop={player && top && <LibraryTop player={player} card={top} isSelf compact />}
         minChoices={prompt[1].min_choices}
         maxChoices={prompt[1].max_choices}
         options={prompt[1].options}

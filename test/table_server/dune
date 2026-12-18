@@ -3,6 +3,7 @@
  (modules
   bot_seat_test
   card_compiler_test
+  library_top_test
   oracle_colors_test
   refine_api_test
   restart_rejoin_test

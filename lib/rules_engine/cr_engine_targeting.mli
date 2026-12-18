@@ -21,6 +21,12 @@ val effective_spell_cost
 
 val payable_life : player_state -> int
 
+val library_top_visibility
+  :  t
+  -> eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t
+  -> Seat.t
+  -> [ `Hidden | `Private | `Public ]
+
 val solve_mana_cost
   :  ?sources:Cr_mana.Mana_source.t list
   -> t

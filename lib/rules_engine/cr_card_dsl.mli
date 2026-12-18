@@ -628,6 +628,10 @@ module Static_def : sig
         { applies_to : Player_rel.t
         ; limit : int option
         }
+    (** Continuous visibility of the controller's top card, independent of play permission. *)
+    | Look_at_library_top of { public : bool }
+    (** While [cond] holds, the controller can look privately and play eligible faces.
+        The filter and land restriction apply only to play. *)
     | Play_from_top of
         { cond : Static_condition.t
         ; filter : Object_filter.t

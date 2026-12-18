@@ -9,6 +9,7 @@ import {
 import { tableStore } from '../store/tableStore';
 import { BoardSurface } from './BoardSurface';
 import { ContextMenuTarget } from './ContextMenu';
+import { LibraryTop } from './LibraryTop';
 
 interface OpponentFocusDrawerProps {
   opponent: PlayerView;
@@ -60,7 +61,10 @@ export const OpponentFocusDrawer: React.FC<OpponentFocusDrawerProps> = ({
           <span className="focus-badge">FOCUSED SEAT {opponent.seat + 1}</span>
           <strong>{opponent.name}</strong>
           <span className="focus-meta">
-            Life: <strong>{opponent.life}</strong> · Permanents: <strong>{opponent.battlefield.length}</strong> · Hand: <strong>{opponent.hand_count}</strong> · Lib: <strong>{opponent.library_count}</strong>
+            Life: <strong>{opponent.life}</strong> · Permanents: <strong>{opponent.battlefield.length}</strong> · Hand: <strong>{opponent.hand_count}</strong> ·{' '}
+            {isRulesActive && opponent.revealed_library_top ? (
+              <LibraryTop card={opponent.revealed_library_top} player={opponent} compact />
+            ) : <>Lib: <strong>{opponent.library_count}</strong></>}
           </span>
         </div>
 

@@ -482,6 +482,7 @@ module Effect_frame = struct
 
   type choice =
     | Acknowledge
+    | Acknowledge_top of card_id
     | May of Dsl.Core_effect.t
     | Modal of Dsl.Core_effect.t list * int list
     | Discard of card_id list * card_id list list * (Seat.t * int * card_id list) list

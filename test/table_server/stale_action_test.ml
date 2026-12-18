@@ -329,23 +329,10 @@ let on_update ~new_logs:_ = ()
 let on_bots_changed () = ()
 let apply t seat action = submit t seat (frame t seat 1 action) |> Result.ok_or_failwith
 
-let reach_spell ?card_art ?label ~room_code spell =
+let reach_action t label =
   let open Async in
-  let%bind t =
-    S.create
-      ~room_code
-      ~seed:15
-      ~seats:(seats_with ?card_art spell)
-      ~on_update
-      ~on_bots_changed
-      ()
-    >>| Result.ok_or_failwith
-  in
-  List.iter [ 0; 1; 2 ] ~f:(fun seat ->
-    S.set_hold_priority t ~seat true |> Result.ok_or_failwith;
-    apply t seat (Choose_option_indices { indices = [ 0 ] }));
   let rec seek fuel =
-    if fuel = 0 then failwith ("Could not cast " ^ spell);
+    if fuel = 0 then failwith ("Could not reach " ^ label);
     let%bind () = S.advance_until_human_or_done t in
     let seat = (state t (Seat 0)).awaiting_seat |> Option.value_exn in
     let continue action =
@@ -360,7 +347,7 @@ let reach_spell ?card_art ?label ~room_code spell =
       (match
          find (function
            | Cast_spell { card_name; _ } ->
-             String.equal card_name (Option.value label ~default:spell)
+             String.equal card_name label
            | _ -> false)
        with
        | Some c ->
@@ -381,6 +368,25 @@ let reach_spell ?card_art ?label ~room_code spell =
     | prompt -> raise_s [%message "Unexpected prompt" (prompt : P.Rules_prompt.t option)]
   in
   seek 500
+;;
+
+let reach_spell ?card_art ?label ?seats ?extra_defs ~room_code spell =
+  let open Async in
+  let%bind t =
+    S.create
+      ~room_code
+      ~seed:15
+      ~seats:(Option.value_or_thunk seats ~default:(fun () -> seats_with ?card_art spell))
+      ?extra_defs
+      ~on_update
+      ~on_bots_changed
+      ()
+    >>| Result.ok_or_failwith
+  in
+  List.iter [ 0; 1; 2 ] ~f:(fun seat ->
+    S.set_hold_priority t ~seat true |> Result.ok_or_failwith;
+    apply t seat (Choose_option_indices { indices = [ 0 ] }));
+  reach_action t (Option.value label ~default:spell)
 ;;
 
 let rec next_choice t =

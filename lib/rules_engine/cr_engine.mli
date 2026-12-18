@@ -64,7 +64,11 @@ module Inspect : sig
   val mana_pool : t -> Seat.t -> Mana_pool.t
   val open_mana_sources : t -> Seat.t -> int
   val hand : t -> Seat.t -> Cr_object.t list
+  (** The library owner's view, including private and public looks. *)
   val visible_library_top : t -> Seat.t -> Cr_object.t option
+
+  (** Only a continuous public reveal. Safe for opponents and spectators. *)
+  val revealed_library_top : t -> Seat.t -> Cr_object.t option
   val library : t -> Seat.t -> Cr_object.t list
   val graveyard : t -> Seat.t -> Cr_object.t list
   val exile : t -> Seat.t -> Cr_object.t list

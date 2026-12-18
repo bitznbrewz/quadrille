@@ -20,7 +20,8 @@ val proposed_spell
   : t -> controller:Seat.t -> Cr_object.t -> Cr_card_dsl.Face_def.selected
   -> Cr_object.t * Evaluated_characteristics.t
 val iter_statics
-  :  t
+  :  ?controller:Seat.t
+  -> t
   -> eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t
   -> f:(Eval_filter.context -> Cr_card_dsl.Static_def.t -> unit)
   -> unit

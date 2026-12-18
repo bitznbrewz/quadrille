@@ -360,12 +360,50 @@ let reveal_card_to_seat t ~card_id ~viewer =
       else id, stamp, prior)
 ;;
 
-let visible_library_top t seat =
-  if has_active_static t ~controller:seat (function
-    | Play_from_top _ -> true
-    | _ -> false)
-  then Option.map (List.hd (player t seat).library) ~f:(obj_exn t)
-  else None
+(* CR 401.5–6. A spell leaves the library before modes, targets and costs
+   are finished. Keep the next card hidden until the cast is complete. *)
+let casting_from_library t seat =
+  let during (cast : Stack_frame.cast) =
+    Seat.equal seat cast.seat && Zone.equal cast.plan.from_zone Library
+  in
+  match t.pending_continuation with
+  | Some (Await_choice { decision = Stack_choice
+           (Delve (cast, _) | Retrace (cast, _) | Life_or_discard (cast, _, _)); _ }) ->
+    during cast
+  | _ ->
+    List.exists t.pending_steps ~f:(function
+      | Stack_step (Pay_cast cast | Announce_cast cast) -> during cast
+      | _ -> false)
+;;
+
+(* One-shot looks last only for the private choice. Check the actual card
+   to avoid exposing a successor after a draw or a look at another library. *)
+let looking_at_top t seat id =
+  let contains cards = List.mem cards id ~equal:Ids.Card_instance_id.equal in
+  match t.pending_continuation with
+  | Some (Await_choice { decision = Effect_choice (ctx, choice); _ })
+    when Seat.equal seat ctx.controller ->
+    (match choice with
+     | Acknowledge_top seen -> Ids.Card_instance_id.equal id seen
+     | Scry (_, cards, _) | Take_cards (cards, _, _) | Order_top (cards, _, _)
+     | Order_bottom (cards, _) | Iteration_hand cards | Iteration_bottom cards -> contains cards
+     | Order_kept (_, picks, keep, _) -> contains picks || contains keep
+     | Top_permutation (order :: _, _) -> contains order
+     | _ -> false)
+  | _ -> false
+;;
+
+(* Derive visibility at projection time. Never mark a library object Public
+   just because it currently occupies the top position. *)
+let library_top t ~eval ~public_only seat =
+  Option.bind (List.hd (player t seat).library) ~f:(fun id ->
+    if casting_from_library t seat then None
+    else
+      match Cr_engine_targeting.library_top_visibility t ~eval seat with
+      | `Public -> Some (obj_exn t id)
+      | `Private | `Hidden when public_only -> None
+      | `Private -> Some (obj_exn t id)
+      | `Hidden -> if looking_at_top t seat id then Some (obj_exn t id) else None)
 ;;
 
 (* CR 119.4, 119.8. Mana abilities may cost life. Unless the available
@@ -458,17 +496,20 @@ let project_for_seat t for_seat : View.Seat_view.t =
     let show owner (obj : Cr_object.t) =
       owner, ({ instance_id = obj.id; oracle = Cr_object.For_view.oracle obj } : View.Hand_card_view.t)
     in
-    let top = visible_library_top t for_seat in
     let library owner =
-      (* CR 401.2, 701.20. Reveal the cards, never their library order.
-         The player's own top card may already be visible by permission. *)
-      List.filter (player t owner).library ~f:(fun id ->
-        Card.Visibility.is_visible_to (obj_exn t id).visibility for_seat
-        && not (Option.exists top ~f:(fun obj -> Ids.Card_instance_id.equal id obj.id)))
-      |> List.sort ~compare:Ids.Card_instance_id.compare
-      |> List.map ~f:(fun id -> show owner (obj_exn t id))
+      let top = library_top t ~eval ~public_only:(not (Seat.equal owner for_seat)) owner in
+      (* CR 401.2, 701.20. Reveal other known cards in ID order, never
+         library order, without duplicating a separately revealed top. *)
+      let others =
+        List.filter (player t owner).library ~f:(fun id ->
+          Card.Visibility.is_visible_to (obj_exn t id).visibility for_seat
+          && not (Option.exists top ~f:(fun obj -> Ids.Card_instance_id.equal id obj.id)))
+        |> List.sort ~compare:Ids.Card_instance_id.compare
+        |> List.map ~f:(fun id -> show owner (obj_exn t id))
+      in
+      List.map (Option.to_list top) ~f:(show owner) @ others
     in
-    List.map (Option.to_list top) ~f:(show for_seat) @ library for_seat @
+    library for_seat @
     List.concat_map (opponents_in_game t for_seat) ~f:(fun opp ->
       List.filter_map (player t opp).hand ~f:(fun id ->
         let c = obj_exn t id in
@@ -862,7 +903,8 @@ module Inspect = struct
   let open_mana_sources = open_mana_sources
 
   let hand t s = List.map (player t s).hand ~f:(obj_exn t)
-  let visible_library_top = visible_library_top
+  let visible_library_top t = library_top t ~eval:(evaluate_battlefield t) ~public_only:false
+  let revealed_library_top t = library_top t ~eval:(evaluate_battlefield t) ~public_only:true
   let library t s = List.map (player t s).library ~f:(obj_exn t)
   let graveyard t s = List.map (player t s).graveyard ~f:(obj_exn t)
   let exile t s = List.map (player t s).exile ~f:(obj_exn t)
@@ -1201,12 +1243,12 @@ module Inspect = struct
       then (
         let baseline = project_for_seat t viewer in
         assert (List.length baseline.my_hand = List.length (player t viewer).hand);
-        let scramble_unrevealed_zone ~get_zone ~set_zone =
+        let scramble_unrevealed_zone ~top ~get_zone ~set_zone =
           let orig_ids = get_zone () in
           let is_hidden id =
             not (Card.Visibility.is_visible_to (obj_exn t id).visibility viewer)
-            && not (List.exists baseline.privately_revealed_to_me ~f:(fun (_, card) ->
-              Ids.Card_instance_id.equal id card.instance_id))
+            && not (Option.exists top ~f:(fun (card : Cr_object.t) ->
+              Ids.Card_instance_id.equal id card.id))
           in
           let hidden_ids = List.filter orig_ids ~f:is_hidden in
           if not (List.is_empty hidden_ids)
@@ -1240,6 +1282,7 @@ module Inspect = struct
         in
         let viewer_p = player t viewer in
         scramble_unrevealed_zone
+          ~top:(visible_library_top t viewer)
           ~get_zone:(fun () -> viewer_p.library)
           ~set_zone:(fun ids -> viewer_p.library <- ids);
         List.iter t.seats ~f:(fun opp ->
@@ -1247,9 +1290,11 @@ module Inspect = struct
           then (
             let opp_p = player t opp in
             scramble_unrevealed_zone
+              ~top:(revealed_library_top t opp)
               ~get_zone:(fun () -> opp_p.library)
               ~set_zone:(fun ids -> opp_p.library <- ids);
             scramble_unrevealed_zone
+              ~top:None
               ~get_zone:(fun () -> opp_p.hand)
               ~set_zone:(fun ids -> opp_p.hand <- ids)))))
   ;;

@@ -1,6 +1,6 @@
 import React from 'react';
 import { activeFace, faceImageUrl } from '../protocol';
-import { useHoveredCard } from '../store/tableStore';
+import { HoverState, useHoveredCard } from '../store/tableStore';
 
 /**
  * Isolated Hover Card Zoom Preview.
@@ -19,11 +19,7 @@ export const CardZoom: React.FC<{
   if (!hovered) return null;
 
   const isCompact = formFactor !== 'desktop';
-  const { card, activeFace: activeIdx, obj, anchorX, modalRect } = hovered;
-  const face = activeFace(card, activeIdx);
-  const largeImg = faceImageUrl(face, 'large');
-  const otherFace = card.faces.length > 1 ? card.faces[(activeIdx + 1) % card.faces.length] : null;
-  const counters = obj ? Object.entries(obj.counters) : [];
+  const { anchorX, modalRect } = hovered;
   const dockLeft = anchorX !== undefined && anchorX > window.innerWidth * 0.56;
 
   // When hovering a card inside an open modal (e.g. Graveyard / Exile / Library),
@@ -59,10 +55,26 @@ export const CardZoom: React.FC<{
       }`}
       style={modalStyle}
     >
-      {largeImg ? (
+      <CardPreview {...hovered} />
+    </div>
+  );
+};
+
+export const CardPreview: React.FC<Pick<HoverState, 'card' | 'activeFace' | 'obj'>> = ({
+  card, activeFace: activeIdx, obj,
+}) => {
+  const face = activeFace(card, activeIdx);
+  const largeImg = faceImageUrl(face, 'large') ?? face.art_crop_uri;
+  const [failed, setFailed] = React.useState<string | null>(null);
+  const otherFace = card.faces.length > 1 ? card.faces[(activeIdx + 1) % card.faces.length] : null;
+  const counters = obj ? Object.entries(obj.counters) : [];
+  return (
+    <>
+      {largeImg && largeImg !== failed ? (
         <img
           key={largeImg}
           src={largeImg}
+          onError={() => setFailed(largeImg)}
           alt={face.name}
           crossOrigin="anonymous"
           decoding="async"
@@ -97,7 +109,7 @@ export const CardZoom: React.FC<{
         </div>
         {otherFace && (
           <div className="card-zoom-other">
-            <strong>Back face:</strong> {otherFace.name} ({otherFace.type_line})
+            <strong>{activeIdx === 0 ? 'Back face' : 'Front face'}:</strong> {otherFace.name} ({otherFace.type_line})
           </div>
         )}
         {counters.length > 0 && (
@@ -107,6 +119,6 @@ export const CardZoom: React.FC<{
         )}
         {obj?.note && <div className="card-zoom-note">Note: {obj.note}</div>}
       </div>
-    </div>
+    </>
   );
 };
