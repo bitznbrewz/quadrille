@@ -40,12 +40,12 @@ let%test_unit "Every compositional event lowers into its specified AST and round
       , Step_begins (Postcombat_main, You) )
     ; ( {|{"kind":"untaps","filter":{"and":[{"type":"Land"},{"not":"basic"}]}}|}
       , Tap_change (`Untap, And [ Has_type Land; Not Basic ]) )
-    ; {|{"kind":"lose_control","filter":"self"}|}, Lose_control Self
+    ; {|{"kind":"lose_control","filter":"self"}|}, Object_action (`Lose_control, Self)
     ; ( {|{"kind":"graveyard_move","direction":"leaving","player":"you","filter":{"type":"Artifact"}}|}
       , Graveyard_move (`Leaving, You, Has_type Artifact) )
     ; ( {|{"kind":"tapped_for_mana","filter":{"basic_land_type":"Forest"}}|}
       , Tap_change (`For_mana, Has_basic_land_type Forest) )
-    ; {|{"kind":"sacrificed","filter":{"subtype":"Clue"}}|}, Sacrificed (Has_subtype Clue)
+    ; {|{"kind":"sacrificed","filter":{"subtype":"Clue"}}|}, Object_action (`Sacrificed, Has_subtype Clue)
     ; ( {|{"kind":"counter_added","filter":"self","counter":"plus_one"}|}
       , Counter_added (Self, Some Plus_one) )
     ; ( {|{"kind":"cast_spell","caster":"you","origin":"outside_hand","expend":4}|}

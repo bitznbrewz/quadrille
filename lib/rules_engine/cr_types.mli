@@ -37,10 +37,15 @@ module Subtype : sig
     | Aura
     | Vehicle
     | Artifact_creature_type of string
+    | Planeswalker_type of string
     | Creature_type of string
     | Food
     | Clue
     | Adventure
+    | Town
+    | Planet
+    | Cave
+    | Lander
     | Book
     | Lesson
     | Blood
@@ -69,6 +74,7 @@ module Cr_keyword : sig
     | Defender
     | Cant_be_blocked
     | Ward of int
+    | Ward_life of int
     | Prowess
     | Extort
     | Storm
@@ -224,6 +230,8 @@ module Object_filter : sig
     | Owned_by of Player_rel.t
     | Tapped
     | Attacking
+    | Attacked_this_turn
+    | Prepared
     | Damaged_by_source_this_turn
     | Dealt_damage_this_turn
     | Suspected
@@ -244,6 +252,13 @@ module Object_filter : sig
     | X
     | Trigger_amount
     | Count_objects of t
+    | Count_colors of t
+    | Count_basic_land_types of t
+    | Count_distinct_names of t
+    | Count_graveyard of t
+    | Commander_casts
+    | Creatures_died_this_turn
+    | Smallest_hand_size
     | Controller_life
     | Controller_hand_size
     | Controller_library_size
@@ -284,6 +299,13 @@ module Quantity : sig
     | X
     | Trigger_amount
     | Count_objects of Object_filter.t
+    | Count_colors of Object_filter.t
+    | Count_basic_land_types of Object_filter.t
+    | Count_distinct_names of Object_filter.t
+    | Count_graveyard of Object_filter.t
+    | Commander_casts
+    | Creatures_died_this_turn
+    | Smallest_hand_size
     | Controller_life
     | Controller_hand_size
     | Controller_library_size
@@ -385,6 +407,7 @@ end
 module Granted_ability : sig
   type t =
     | Tap_for_mana of Mana_symbol.t
+    | Tap_for_any_color
     | Sacrifice_for_any_color
     | Clue_draw
     | Create_on_attack of Predefined_token.t
@@ -422,6 +445,7 @@ end
 
 module Static_mod : sig
   type t =
+    | Remove_legendary
     | Add_type of Card.Card_type.t
     | Add_subtype of Subtype.t
     | Set_types_and_subtypes of
@@ -461,6 +485,10 @@ module Token_ability : sig
     | Clue_draw
     | Blood_filter
     | Dies_create of Predefined_token.t
+    | Triggered of
+        [ `Dies | `Attacks | `Cast of Object_filter.t ]
+        * [ `Gain_life of int | `Damage_opponents of int ]
+    | Search_land of { mana : Cr_mana_cost.t; filter : Object_filter.t; tapped : bool }
     | Continuous_grant of Continuous_grant.t
   [@@deriving sexp, compare, equal]
 end
@@ -574,6 +602,8 @@ module Cr_object : sig
             permanent, including noncreatures and permanents with haste. *)
     ; mutable phased_out : bool
     ; mutable face_down : bool
+    ; mutable prepared : bool
+    ; mutable prepared_from : Printed_characteristics.t option [@sexp.option]
     ; mutable counters : int Counter_kind.Map.t
     ; mutable damage_marked : int
     ; mutable deathtouch_damage_marked : bool

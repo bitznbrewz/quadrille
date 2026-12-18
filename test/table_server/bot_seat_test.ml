@@ -33,6 +33,7 @@ let make_bf_obj
   ; controller = 0
   ; zone = Zone.Battlefield 0
   ; tapped
+  ; prepared_spell = None
   ; does_not_untap = false
   ; face_down = false
   ; active_face = 0
@@ -1809,6 +1810,7 @@ let%expect_test "Bot_seat Pause/Stop during in-flight LLM decision does not clob
       ; controller = 1
       ; zone = Zone.Hand 1
       ; tapped = false
+      ; prepared_spell = None
       ; does_not_untap = false
       ; face_down = false
       ; active_face = 0
@@ -2158,6 +2160,7 @@ let%expect_test "Round 2 regressions: stale-view supersede during silent deal-re
       ; controller = 1
       ; zone = Zone.Hand 1
       ; tapped = false
+      ; prepared_spell = None
       ; does_not_untap = false
       ; face_down = false
       ; active_face = 0

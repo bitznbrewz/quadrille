@@ -310,6 +310,20 @@ let sample_normal_card : Types.Card_ref.t =
     "Sol Ring"
 ;;
 
+let sample_prepare_card : Types.Card_ref.t =
+  let creature =
+    Types.Card_ref.simple ~layout:"prepare" ~type_line:"Creature — Human Wizard"
+      ~mana_cost:"{1}{R}" ~cmc:2 ~power:"2" ~toughness:"2"
+      ~oracle_text:"First strike\nWhenever you cast your third spell each turn, this creature becomes prepared."
+      "Emeritus of Conflict"
+  in
+  let inset =
+    Types.Card_ref.simple ~type_line:"Instant" ~mana_cost:"{R}" ~cmc:1
+      ~oracle_text:"Lightning Bolt deals 3 damage to any target." "Lightning Bolt"
+  in
+  { creature with faces = creature.faces @ inset.faces }
+;;
+
 let sample_mdfc_card : Types.Card_ref.t =
   let front : Types.Card_face.t =
     { name = "Bala Ged Recovery"
@@ -408,6 +422,7 @@ let sample_visible_object_hydrated : View.Visible_object.t =
   ; controller = 0
   ; zone = Types.Zone.Battlefield 0
   ; tapped = true
+  ; prepared_spell = None
   ; does_not_untap = false
   ; face_down = false
   ; active_face = 0
@@ -433,6 +448,7 @@ let sample_visible_object_interned : View.Visible_object.t =
   ; controller = 0
   ; zone = Types.Zone.Hand 0
   ; tapped = false
+  ; prepared_spell = None
   ; does_not_untap = false
   ; face_down = false
   ; active_face = 1
@@ -458,6 +474,7 @@ let sample_visible_object_facedown : View.Visible_object.t =
   ; controller = 1
   ; zone = Types.Zone.Battlefield 1
   ; tapped = false
+  ; prepared_spell = None
   ; does_not_untap = true
   ; face_down = true
   ; active_face = 0
@@ -498,7 +515,19 @@ let sample_table_view : View.t =
         ; hand_count = 1
         ; hand = [ sample_visible_object_interned ]
         ; revealed_hand_cards = []
-        ; battlefield = [ sample_visible_object_hydrated ]
+        ; battlefield =
+            [ sample_visible_object_hydrated
+            ; { sample_visible_object_hydrated with
+                id = 51
+              ; card_id = Some 5
+              ; card = Some sample_prepare_card
+              ; tapped = false
+              ; prepared_spell = Some "Lightning Bolt"
+              ; counters = Types.Counter_map.empty
+              ; attached_to = None
+              ; note = ""
+              }
+            ]
         ; graveyard = []
         ; exile = []
         ; command =
@@ -1140,6 +1169,7 @@ let server_msg_fixtures : Protocol.Server_msg.t list =
           ; { card_id = 2; card = sample_mdfc_card }
           ; { card_id = 3; card = sample_commander_card }
           ; { card_id = 4; card = sample_token_card }
+          ; { card_id = 5; card = sample_prepare_card }
           ]
       ; log_reset = false
       ; view = sample_table_view

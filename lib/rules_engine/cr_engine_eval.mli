@@ -61,6 +61,9 @@ val filter_context
   -> Eval_filter.context
 val active_rules : t -> Evaluated_characteristics.t -> Cr_card_dsl.Card_def.t
 val has_static : t -> Evaluated_characteristics.t -> Cr_card_dsl.Static_def.t -> bool
+val prepared_spell_name : t -> Cr_object.t -> string option
+val prepared_spell : t -> Cr_object.t -> Dsl.Face_def.selected option
+val set_prepared : t -> Cr_object.t -> bool -> unit
 val turn_up_rules : t -> Cr_object.t -> Cr_card_dsl.Face_def.t
 val off_battlefield_face : Cr_object.t -> Card.Oracle_card.t
 val characteristics : t -> Cr_object.t -> Evaluated_characteristics.t
@@ -75,11 +78,15 @@ val collect_replacement_rules
   -> Cr_replacement.Rule.t list
 
 val counter_mana_ability
-  : Cr_card_dsl.Card_def.t -> (Counter_kind.t * int * Mana_symbol.t * int) option
+  : ?tap:bool -> Cr_card_dsl.Card_def.t -> (Counter_kind.t * int * Mana_symbol.t * int) option
 
 val adjusted_life_gain : t -> Seat.t -> int -> int
 val mana_damage_loss : t -> Seat.t -> Ids.Card_instance_id.t -> int -> int
 val mana_source_has_lifelink : t -> Ids.Card_instance_id.t -> bool
+
+val mana_on_tap
+  : t -> eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t
+  -> Cr_object.t -> Evaluated_characteristics.t -> Mana_symbol.t list
 
 val untapped_mana_sources
   :  ?paying_for:(Cr_object.t * Evaluated_characteristics.t)

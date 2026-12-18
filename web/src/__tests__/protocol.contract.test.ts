@@ -325,6 +325,7 @@ describe('protocol.ts helpers', () => {
       controller: 0,
       zone: ['Battlefield', 0],
       tapped: false,
+      prepared_spell: null,
       does_not_untap: false,
       face_down: false,
       active_face: 0,

@@ -682,7 +682,7 @@ let%test_unit "A controller-changing replacement precedes the entering land's pa
   let name = "Donated shock land" in
   let def =
     { (Dsl.Card_def.default ~name ~coverage:Full) with
-      statics = [ Enters_under_opp_control ]
+      statics = [ (Entry Under_opponent_control) ]
     ; land_etb = Shock_pay_2_life
     }
   in

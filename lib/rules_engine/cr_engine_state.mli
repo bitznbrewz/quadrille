@@ -62,6 +62,7 @@ type ability_source =
 type 'subject trigger =
   { source : ability_source
   ; triggered_by_trigger : bool
+  ; ability_index : int option
   ; is_chapter : bool
   ; controller : Seat.t
   ; label : string
@@ -88,10 +89,18 @@ type target_version =
   }
 [@@deriving sexp]
 
+(* A copy of a card can be cast and paid for without moving a physical
+   card to the stack. A copy of a spell was never cast (CR 707.10, 707.12). *)
+type spell_origin =
+  | Cast_card
+  | Cast_copy of Card.Color.t list
+  | Spell_copy
+[@@deriving sexp]
+
 type stack_kind =
   | Spell of
       { plan : Dsl.Cast_plan.t
-      ; is_copy : bool
+      ; origin : spell_origin
       }
   | Triggered of trigger_subject trigger
   | Activated of
@@ -124,7 +133,7 @@ and trigger_subject =
   | Event_permanent of ability_source
   | Event_player of Seat.t
   | Event_stack_item of Ids.Stack_item_id.t
-  | Storm_spell of stack_item
+  | Event_spell of stack_item * Cr_keyword.t option
 [@@deriving sexp]
 
 type pending_trigger = trigger_subject trigger
@@ -217,6 +226,7 @@ type additional_payment =
   ; life_or_discard : int option
   ; required_life : int
   ; pay_x_life : bool
+  ; sacrifice_reduction : (int * card_id list) option
   }
 [@@deriving sexp]
 
@@ -234,6 +244,7 @@ module Stack_frame : sig
     ; retrace_land : card_id option
     ; discard : card_id option
     ; additional_life : int
+    ; sacrifices : card_id list
     }
   [@@deriving sexp]
 
@@ -247,6 +258,14 @@ module Stack_frame : sig
 
   type modes = (string * Dsl.Core_effect.t) list [@@deriving sexp]
 
+  type copying =
+    { original : stack_item
+    ; remaining : int
+    ; label : string
+    ; chosen_rev : Action.Target.t option list
+    }
+  [@@deriving sexp]
+
   type choice =
     | Modes of stack_item * modes * int list
     | Mode_targets of Ids.Stack_item_id.t * modes * Target_spec.t * Action.Target.t list
@@ -255,17 +274,19 @@ module Stack_frame : sig
     | All_targets of Ids.Stack_item_id.t * Target_spec.t * Action.Target.t list
     | Activation_target of activation_plan * Target_spec.t * card_id list
     | Divide of stack_item * Target_spec.t * Action.Target.t list
+    | Sacrifice_for_cost of Dsl.Cast_plan.t * Card.Color.t list * card_id list
     | Delve of cast * card_id list
     | Improvise of cast * card_id list
     | Retrace of cast * card_id list
     | Life_or_discard of cast * card_id list * Cr_mana.Payment_plan.t option
-    | Storm of stack_item * int * Action.Target.t option list
-    | Cast_from_graveyard of Dsl.Cast_plan.t list
-    | Pay_trigger_life of stack_item * int
+    | Copy_target of copying * Action.Target.t option list
+    | Cast_during_resolution of Dsl.Cast_plan.t list
+    | Pay_trigger_life of stack_item * int * [ `Prevent | `Resolve ]
   [@@deriving sexp]
 
   type step =
     | Pay_cast of cast
+    | Commit_cast of cast * graveyard_orders
     | Announce_cast of cast
     | Pay_activation of activation * graveyard_orders
     | Permanent_entered of Seat.t * Dsl.Cast_plan.t
@@ -286,6 +307,7 @@ module Zone_frame : sig
   type entry =
     { request : entrant
     ; entering_controller : Seat.t
+    ; untap_replacement : bool
     ; back_face : Printed_characteristics.t option
     ; was_cast : bool
     ; tapped : bool
@@ -312,6 +334,7 @@ module Zone_frame : sig
     ; to_top : bool
     ; is_cost : bool
     ; revealed : bool
+    ; order_graveyard : bool
     }
   [@@deriving sexp]
 
@@ -349,10 +372,15 @@ module Zone_frame : sig
     | Sacrifice_effect
   [@@deriving sexp]
 
+  type cost =
+    | Activation of Stack_frame.activation
+    | Spell of Stack_frame.cast
+  [@@deriving sexp]
+
   type ordered_move =
     | Move of moves
     | Bury of burial * (card_id * Zone.t) list
-    | Activation_cost of Stack_frame.activation
+    | Sacrifice_payment of cost
   [@@deriving sexp]
 
   type graveyards =
@@ -387,6 +415,8 @@ module Zone_frame : sig
   [@@deriving sexp]
 
   type choice =
+    | Opening_permanent of card_id list
+    | Entry_tap_order of batch * entry
     | Entry_controller of batch * entrant * Seat.t list
     | Entry_mode of batch * entry * Dsl.Land_etb_condition.t * string
     | Entry_life of batch * entry * string * int
@@ -406,6 +436,7 @@ module Zone_frame : sig
   [@@deriving sexp]
 
   type step =
+    | Opening_actions of Seat.t list
     | Prepare_entries of batch
     | Return_auras of aura_returns
     | Draw_cards of Seat.t * int
@@ -429,12 +460,20 @@ module Effect_frame : sig
     }
   [@@deriving sexp]
 
+  type attacking_copies =
+    { face : Printed_characteristics.t
+    ; tapped : bool
+    ; defenders : Seat.t list
+    ; assignments : (Seat.t * card_id option) list
+    }
+  [@@deriving sexp]
+
   type selection =
     { from_zone : [ `Battlefield | `Hand | `Hand_or_graveyard ]
     ; filter : Object_filter.t
     ; min : int
     ; max : int option
-    ; destination : [ `Battlefield | `Hand | `Library_top | `Library_bottom ]
+    ; destination : [ `Battlefield | `Hand | `Library_top | `Library_bottom | `Discard | `Sacrifice ]
     ; prompt : string
     ; decline : string option
     }
@@ -460,6 +499,7 @@ module Effect_frame : sig
   type 'task collection =
     { task : 'task
     ; remaining : Seat.t list
+    ; picks : (Seat.t * card_id list) list
     ; count : int
     }
   [@@deriving sexp]
@@ -491,6 +531,8 @@ module Effect_frame : sig
     [ `Tap
     | `Untap
     | `Remove_from_combat_and_untap
+    | `Prepare
+    | `Unprepare
     ]
   [@@deriving sexp]
 
@@ -517,6 +559,7 @@ module Effect_frame : sig
   type choice =
     | Replace_tokens of creation * int list
     | Acknowledge
+    | Call_coin
     | Take_revealed of Seat.t * card_id list * card_id list
     | May of Dsl.Core_effect.t
     | Modal of Dsl.Core_effect.t list * int list
@@ -528,6 +571,8 @@ module Effect_frame : sig
     | Counter_unless_paid of stack_item * Cr_mana.Payment_plan.t
     | Offer_search of search collection
     | Search_cards of search collection * card_id list
+    | Choose_tap_state of card_id list
+    | Attack_copy of attacking_copies * card_id option list
     | Tap_cards of tap_action * card_id list
     | Mana of Mana_pool.retention * (Seat.t * (Mana_symbol.t * int) list) list
     | Scry of bool * card_id list * card_id list
@@ -716,6 +761,7 @@ type player_state =
   ; mutable standing_yield : Action.Standing_yield.t option
   ; mutable hold_priority : bool
   ; mutable drew_from_empty_library : bool
+  ; mutable turns_taken : int
   ; mutable cards_drawn_this_turn : int
   ; mutable extra_land_drops_this_turn : int
   ; mutable attacked_this_turn : bool
@@ -775,6 +821,8 @@ type eval_obj_key =
   ; tapped : bool
   ; phased_out : bool
   ; suspected : bool
+  ; prepared : bool
+  ; attacked_this_turn : bool
   ; attached_to : Ids.Card_instance_id.t option
   ; copy_of : Printed_characteristics.t option
   ; paired_with : Ids.Card_instance_id.t option
@@ -880,6 +928,8 @@ type t =
   ; mutable cleanup_priority : bool
   ; mutable damage_pairs_this_turn : Int.Set.t Int.Map.t
   ; mutable permanents_to_graveyard_this_turn : int
+  ; mutable creatures_died_this_turn : int
+  ; mutable ability_resolutions : int Int.Map.t Int.Map.t
   ; mutable total_spells_cast_this_turn : int
   ; mutable turn_talk_done : bool
   ; mutable combat_talk_done : bool
@@ -902,7 +952,7 @@ type t =
   ; mutable events_rev : Event.t list
   ; mutable recent_talk_rev : Table_talk.Public_utterance.t list
   ; mutable recent_log_rev : string list
-  ; mutable entry_reveals : (Ids.Card_instance_id.t * Timestamp.t * Card.Visibility.t) list
+  ; mutable temporary_reveals : (Ids.Card_instance_id.t * Timestamp.t * Card.Visibility.t) list
   ; mutable loop_history : Loop.history
   ; mutable outcome : Event.Game_outcome.t option
   ; mutable eval_cache :
@@ -969,6 +1019,7 @@ val first_priority_seat : t -> Seat.t
 val prev_alive_seat : t -> Seat.t -> Seat.t option
 val is_high_leverage_card : Card.Oracle_card.t -> from_command_zone:bool -> bool
 
+val reveal_for_decision : t -> card_id -> unit
 val last_known : t -> ability_source -> source_snapshot option
 val pending_choice_origin : t -> choice_origin
 

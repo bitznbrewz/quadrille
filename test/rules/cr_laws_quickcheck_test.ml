@@ -153,7 +153,7 @@ module Rejection = struct
     let open G.Let_syntax in
     let%bind n = Int.gen_incl 1 3 in
     G.of_list
-      ([ Roll_die (n + 1)
+      ([ Randomize (`Die (n + 1))
        ; Add_player_counters (Controller, `Experience, Const n)
        ; Create_token { who = Controller; tokens = `Batch [ D.Token_spec.bird_2_2 ]; count = Const n }
        ; Apply_continuous

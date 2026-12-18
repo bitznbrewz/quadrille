@@ -198,7 +198,7 @@ let%test_unit "A tap cost or once-per-turn restriction excludes counter mana fro
     Cr_object.add_counters o Plus_one 6;
     let spell = cost t 4 in
     assert (not (can_cast t spell));
-    [%test_eq: int] 0 (I.open_mana_sources t Seat_0);
+    [%test_eq: int] (if tap then 3 else 0) (I.open_mana_sources t Seat_0);
     A.activate t o "Remove three";
     [%test_eq: bool] tap o.tapped;
     [%test_eq: int] 3 (Cr_object.counter_count o Plus_one);

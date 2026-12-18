@@ -543,7 +543,8 @@ let apply_opening_action t (op : Opening.t) seat (action : Action.t) =
     then (
       t.decisions_requested <- t.decisions_requested + 1;
       t.tier_2_decisions <- t.tier_2_decisions + 1);
-    refresh_opening_prompt t op)
+    refresh_opening_prompt t op;
+    if Option.is_none t.opening then zone_step t (Opening_actions t.seats))
 ;;
 
 (* Each handler sees an empty work list. Its inner steps precede the
@@ -826,22 +827,23 @@ let apply_action_inner t seat (action : Action.t) =
       | _ -> Error "Action variant does not match pending prompt kind")
 ;;
 
-(* CR 701.20a. Show the chosen hand card in the entry decision's result.
+(* CR 701.20a. Keep a public reveal visible through the next decision.
    Re-reading the decision or rejecting an input does not end that display.
    A card that moved in the meantime is a different object (CR 400.7). *)
-let clear_entry_reveals t =
-  List.iter t.entry_reveals ~f:(fun (id, stamp, prior) ->
+let clear_temporary_reveals t =
+  List.iter t.temporary_reveals ~f:(fun (id, stamp, prior) ->
     let card = obj_exn t id in
-    if Zone.equal card.zone Hand && Timestamp.equal stamp card.timestamp
+    if (Zone.equal card.zone Hand || Zone.equal card.zone Library)
+       && Timestamp.equal stamp card.timestamp
     then card.visibility <- prior);
-  t.entry_reveals <- []
+  t.temporary_reveals <- []
 ;;
 
 let apply_live_action t seat action =
   let before = checkpoint t in
   let prompt = t.pending_prompt in
   let priority_choices = t.pending_internal_choices in
-  clear_entry_reveals t;
+  clear_temporary_reveals t;
   let result =
     match t.opening with
     | Some op -> apply_opening_action t op seat action
@@ -897,6 +899,7 @@ let set_check_invariants = Cr_engine_view.set_check_invariants
 
 module Inspect = struct
   include Cr_engine_view.Inspect
+  let prepared_spell_name = Cr_engine_eval.prepared_spell_name
   module Validator = Cr_card_validator
 end
 

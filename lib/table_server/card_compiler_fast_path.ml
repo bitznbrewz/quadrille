@@ -119,12 +119,18 @@ let extract_cr_subtypes (card : Card_ref.t) : Cr_types.Subtype.t list =
     | "clue" -> Some Cr_types.Subtype.Clue
     | "adventure" -> Some Cr_types.Subtype.Adventure
     | "book" -> Some Cr_types.Subtype.Book
+    | "town" -> Some Cr_types.Subtype.Town
+    | "cave" -> Some Cr_types.Subtype.Cave
+    | "planet" -> Some Cr_types.Subtype.Planet
+    | "lander" -> Some Cr_types.Subtype.Lander
     | "food" -> Some Cr_types.Subtype.Food
     | "blood" -> Some Cr_types.Subtype.Blood
     | "saga" -> Some Cr_types.Subtype.Saga
     | "equipment" -> Some Cr_types.Subtype.Equipment
     | "aura" -> Some Cr_types.Subtype.Aura
     | "vehicle" -> Some Cr_types.Subtype.Vehicle
+    | _ when List.mem tl.card_types Planeswalker ~equal:Core_meta.Card_type.equal ->
+      Some (Cr_types.Subtype.Planeswalker_type s)
     | _ when is_artifact && is_creature ->
       Some (Cr_types.Subtype.Artifact_creature_type s)
     | _ when is_creature -> Some (Cr_types.Subtype.Creature_type s)
@@ -220,7 +226,16 @@ let parse_keyword_token (raw : string) : Cr_types.Cr_keyword.t option =
         Option.bind (Int.of_string_opt cleaned) ~f:(fun n ->
           if n >= 0 && n <= 10 then Some (Cr_types.Cr_keyword.Ward n) else None)
     in
-    Option.first_some (try_ward "ward ") (try_ward "ward_")
+    let life =
+      match String.chop_prefix s ~prefix:"ward_life_" with
+      | Some amount -> Int.of_string_opt amount
+      | None ->
+        Option.bind (String.chop_prefix s ~prefix:"ward—pay ") ~f:(fun rest ->
+          Option.bind (String.chop_suffix rest ~suffix:" life") ~f:Int.of_string_opt)
+    in
+    match life with
+    | Some n when n > 0 && n <= 20 -> Some (Ward_life n)
+    | _ -> Option.first_some (try_ward "ward ") (try_ward "ward_")
 ;;
 
 let extract_printed_keywords (card : Card_ref.t) : Cr_types.Cr_keyword.t list =
@@ -635,18 +650,18 @@ let simple_ramp_spell (tl : Core_meta.Type_line.t) oracle
     in
     (match text with
      | "you may play an additional land this turn" ->
-       Some ((Core (Additional_land_drops 1)), [ Extra_land_drop 1 ])
+       Some ((Core (Extra (`Land_plays 1))), [ Extra_land_drop 1 ])
      | "you may play an additional land this turn. draw a card" ->
        Some
-         ( (Core (Sequence [ Additional_land_drops 1; Draw (Controller, Const 1) ]))
+         ( (Core (Sequence [ Extra (`Land_plays 1); Draw (Controller, Const 1) ]))
          , [ Extra_land_drop 1; Card_draw 1 ] )
      | "draw three cards. you may play an additional land this turn" ->
        Some
-         ( (Core (Sequence [ Draw (Controller, Const 3); Additional_land_drops 1 ]))
+         ( (Core (Sequence [ Draw (Controller, Const 3); Extra (`Land_plays 1) ]))
          , [ Card_draw 3; Extra_land_drop 1 ] )
      | "you may play up to three additional lands this turn"
      | "you may play three additional lands this turn" ->
-       Some ((Core (Additional_land_drops 3)), [ Extra_land_drop 3 ])
+       Some ((Core (Extra (`Land_plays 3))), [ Extra_land_drop 3 ])
      | "search your library for a basic land card, put that card onto the battlefield \
         tapped, then shuffle"
      | "search your library for a basic land card, put it onto the battlefield tapped, \

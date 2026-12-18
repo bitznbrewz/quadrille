@@ -252,7 +252,9 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
         onContextMenu={handleContextMenu}
         onPointerEnter={handlePointerEnter}
         onPointerLeave={handlePointerLeave}
-        title={faceDown && !card ? 'Face-down card' : face?.name ?? card?.name}
+        title={faceDown && !card ? 'Face-down card' : obj?.prepared_spell
+          ? `${face?.name ?? card?.name} · Prepared — ${obj.prepared_spell}`
+          : face?.name ?? card?.name}
       >
         <div ref={visualRef} className="card-tile-visual">
           {faceDown ? (
@@ -316,6 +318,11 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
         {obj && (
           <>
             <div className="card-overlay-badges">
+              {obj.prepared_spell && (
+                <span className="card-badge prepared" aria-label={`Prepared — ${obj.prepared_spell}`}>
+                  PREPARED
+                </span>
+              )}
               {targetHighlight === 'selected' && <span className="card-badge target-picked">✓ TARGET</span>}
               {targetHighlight === 'legal' && <span className="card-badge target-legal">TARGET</span>}
               {combatRole === 'attacker' && <span className="card-badge atk">ATK</span>}

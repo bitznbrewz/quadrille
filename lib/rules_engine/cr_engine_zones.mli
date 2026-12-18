@@ -14,13 +14,14 @@ val queue_trigger
   -> controller:Seat.t
   -> label:string
   -> ?subject:Action.Target.t option
-  -> ?storm_spell:stack_item
+  -> ?event_spell:(stack_item * Cr_keyword.t option)
   -> ?intervening_if:Cr_card_dsl.Trigger_condition.t
   -> ?trigger_amount:int
   -> ?affected_seat:Seat.t option
   -> ?optional_payment:Cr_card_dsl.Trigger_payment.t option
   -> ?is_chapter:bool
   -> ?triggered_by_trigger:bool
+  -> ?ability_index:int
   -> ?delay:(Dsl.Core_effect.delayed_event * Player_rel.t * Zone.t option)
   -> ?source_visit:ability_source
   -> Cr_card_dsl.Effect.t
@@ -91,12 +92,14 @@ val fire_untap : t -> Cr_object.t -> unit
 val fire_sacrificed : t -> before:Evaluated_characteristics.t Ids.Card_instance_id.Map.t -> Cr_object.t -> unit
 val add_counters : t -> Cr_object.t list -> Counter_kind.t -> int -> unit
 val fire_step : t -> Cr_card_dsl.Trigger_event.step -> unit
-val fire_spell : t -> caster:Seat.t -> is_copy:bool -> Cr_card_dsl.Cast_plan.t -> unit
+val fire_spell : t -> item:stack_item -> spent:int -> int
+val fire_library_action : t -> controller:Seat.t -> surveil:bool -> unit
 val fire_attacks : t -> controller:Seat.t -> Action.Attack_assignment.t list -> unit
 
 (** Move a group after collecting any commander replacements. Schedule subsequent
     instructions on the continuation stack. Use for moves into a hand or library. *)
-val move_cards : t -> ?to_top:bool -> ?is_cost:bool -> (Cr_object.t * Zone.t) list -> unit
+val move_cards
+  : t -> ?to_top:bool -> ?is_cost:bool -> ?order_graveyard:bool -> (Cr_object.t * Zone.t) list -> unit
 
 (** Split publicly revealed library cards between hand and graveyard. Collect
     actual commander replacements and graveyard orders before the group moves. *)
@@ -170,11 +173,11 @@ val mill : t -> Ids.Card_instance_id.t list -> unit
 
 val sacrifice_together : t -> Cr_object.t list -> unit
 
-(** Returns true if a graveyard order suspended this activation. *)
+(** Returns true if a graveyard order suspended this activation or cast. *)
 val prepare_sacrifice_cost
   :  t
   -> source_name:string
-  -> Stack_frame.activation
+  -> Zone_frame.cost
   -> Cr_object.t list
   -> bool
 

@@ -20,7 +20,7 @@ let visible_stack t =
   match t.resolving_stack_context with
   | Some { resolving = item; _ } ->
     (match item.kind with
-     | Spell { plan = { obj_id; _ }; is_copy = false; _ } when not (Zone.equal (obj_exn t obj_id).zone Stack) ->
+     | Spell { plan = { obj_id; _ }; origin = Cast_card; _ } when not (Zone.equal (obj_exn t obj_id).zone Stack) ->
        t.stack
      | Spell _ | Triggered _ | Activated _ ->
        (* CR 405.2, 608.2n. New items, such as earlier Storm copies,
@@ -206,7 +206,7 @@ let invariant (t : t) : unit =
                      (Dsl.Bound_targets.additional plan.targets))
          | Triggered _ | Activated _ -> ());
         match item.kind with
-        | Spell { plan = { obj_id; _ }; is_copy = false; _ } ->
+        | Spell { plan = { obj_id; _ }; origin = Cast_card; _ } ->
           let o =
             match find_obj t obj_id with
             | Some o -> o
@@ -218,7 +218,7 @@ let invariant (t : t) : unit =
           in
           assert (Zone.equal o.zone Stack);
           record_active ~where:"stack" obj_id
-        | Spell { is_copy = true; _ } | Triggered _ | Activated _ -> ());
+        | Spell { origin = (Cast_copy _ | Spell_copy); _ } | Triggered _ | Activated _ -> ());
       (match pending_choice_origin t with
        | Replacement (Entry id) -> assert (not (Zone.equal (obj_exn t id).zone Battlefield))
        | _ -> ());
@@ -226,7 +226,10 @@ let invariant (t : t) : unit =
       Hashtbl.iteri t.objects ~f:(fun ~key ~data:o ->
         assert (Ids.Card_instance_id.equal key o.id);
         assert (Ids.Card_instance_id.(o.id < t.next_card_id));
-        if not (Zone.equal o.zone Battlefield) then assert (Option.is_none o.control_origin);
+        assert (Bool.equal o.prepared (Option.is_some o.prepared_from));
+        if not (Zone.equal o.zone Battlefield) then (
+          assert (not o.prepared);
+          assert (Option.is_none o.control_origin));
         if Zone.equal o.zone Outside_game
         then (
           assert (not (Set.mem !active_ids o.id));
@@ -362,7 +365,7 @@ let reveal_card_to_seat t ~card_id ~viewer =
     in
     obj.visibility <- reveal obj.visibility;
     (* A separate private grant can outlast a brief public reveal. *)
-    t.entry_reveals <- List.map t.entry_reveals ~f:(fun (id, stamp, prior) ->
+    t.temporary_reveals <- List.map t.temporary_reveals ~f:(fun (id, stamp, prior) ->
       if Ids.Card_instance_id.equal id card_id && Timestamp.equal stamp obj.timestamp
       then id, stamp, reveal prior
       else id, stamp, prior)
@@ -387,7 +390,7 @@ let open_mana_sources t seat =
   let life_cost_bound =
     List.sum (module Int) sources ~f:(fun src ->
       List.fold src.modes ~init:0 ~f:(fun cost -> function
-        | Produce_choice { life_cost; _ } -> Int.max cost life_cost
+        | Produce_choice { life_cost; _ } | Produce_bundle { life_cost; _ } -> Int.max cost life_cost
         | _ -> cost))
   in
   if life_cost_bound <= life_available
@@ -463,6 +466,7 @@ let project_for_seat t for_seat : View.Seat_view.t =
            ; controller = ev.controller
            ; is_commander = obj.is_commander
            ; tapped = obj.tapped
+           ; prepared_spell = prepared_spell_name t obj
            ; summoning_sick = summoning_sick obj ev
            ; plus_one_counters = plus_one
            ; damage_marked = obj.damage_marked
@@ -570,6 +574,8 @@ let alloc_object
     ; summoning_sick = false
     ; phased_out = false
     ; face_down = false
+    ; prepared = false
+    ; prepared_from = None
     ; counters = Counter_kind.Map.empty
     ; damage_marked = 0
     ; deathtouch_damage_marked = false
@@ -617,6 +623,7 @@ let empty_unseated_player () : player_state =
   ; standing_yield = None
   ; hold_priority = false
   ; drew_from_empty_library = false
+  ; turns_taken = 0
   ; cards_drawn_this_turn = 0
   ; extra_land_drops_this_turn = 0
   ; attacked_this_turn = false
@@ -741,6 +748,7 @@ let create
               ; standing_yield = None
               ; hold_priority = false
               ; drew_from_empty_library = false
+              ; turns_taken = (if Seat.equal seat (List.hd_exn seats) then 1 else 0)
               ; cards_drawn_this_turn = 0
               ; extra_land_drops_this_turn = 0
               ; attacked_this_turn = false
@@ -796,6 +804,8 @@ let create
           ; cleanup_priority = false
           ; damage_pairs_this_turn = Int.Map.empty
           ; permanents_to_graveyard_this_turn = 0
+          ; creatures_died_this_turn = 0
+          ; ability_resolutions = Int.Map.empty
           ; total_spells_cast_this_turn = 0
           ; turn_talk_done = false
           ; combat_talk_done = false
@@ -826,7 +836,7 @@ let create
           ; events_rev = []
           ; recent_talk_rev = []
           ; recent_log_rev = []
-          ; entry_reveals = []
+          ; temporary_reveals = []
           ; loop_history = Loop.empty
           ; outcome = None
           ; eval_cache = None
@@ -850,7 +860,9 @@ let create
         (match t.opening with
          | Some op -> refresh_opening_prompt t op
          | None ->
-           ignore (emit t (Turn_started { turn = 1; active = first_seat }) : Ids.Event_seq.t));
+           zone_step t (Opening_actions seats);
+           if Option.is_some t.pending_prompt then t.pending_first_turn <- true
+           else ignore (emit t (Turn_started { turn = 1; active = first_seat }) : Ids.Event_seq.t));
         Ok t)
 ;;
 
@@ -924,18 +936,25 @@ module Inspect = struct
       | Spell _ | Activated _ | Triggered _ -> None)
   ;;
 
-  let stack_entries_with_faces t =
+  let map_stack_entries t ~f =
     List.map (visible_stack t) ~f:(fun item ->
-      let face =
+      let kind, face =
         match item.kind with
         | Spell { plan = { face; _ }; _ } ->
-          (match face.kind with
-           | Face_down_disguise -> None
-           | Primary | Mdfc_back | Split_half | Adventure_spell -> Some face.oracle)
+          let public =
+            match face.kind with
+            | Face_down_disguise -> None
+            | Primary | Mdfc_back | Split_half | Adventure_spell | Prepared_spell -> Some face.oracle
+          in
+          `Spell, public
         | Activated { source; _ } | Triggered { source; _ } ->
-          Option.map source.public_face ~f:Printed_characteristics.For_layers_and_view.to_oracle
+          `Ability, Option.map source.public_face ~f:Printed_characteristics.For_layers_and_view.to_oracle
       in
-      stack_entry_view item, face)
+      f (stack_entry_view item) ~kind ~face)
+  ;;
+
+  let stack_entries_with_faces t =
+    map_stack_entries t ~f:(fun item ~kind:_ ~face -> item, face)
   ;;
 
   let combat_attackers t =
@@ -1132,6 +1151,8 @@ module Inspect = struct
       ; summoning_sick = false
       ; phased_out = false
       ; face_down = false
+      ; prepared = false
+      ; prepared_from = None
       ; counters = Counter_kind.Map.empty
       ; damage_marked = 0
       ; deathtouch_damage_marked = false

@@ -1257,3 +1257,63 @@ let%test_unit "The Temur partner preset preserves both commanders and alternate 
     [%test_eq: View.t] before (check restored);
     Rules_session.close restored)
 ;;
+
+let%test_unit "Codie preset admits 100 cards and previews inset spells entirely offline" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let scryfall =
+      Scryfall.create
+        ~cache_dir:(Filename_unix.temp_dir "codie_preset" "")
+        ~custom_resolver:(fun _ -> return (String.Map.empty, []))
+        ()
+    in
+    let preset =
+      Bot_decks.load_presets ~repo_root:"../.." ()
+      |> List.find_exn ~f:(fun p -> String.equal p.id "deck_codie_ravenous_codex")
+    in
+    let%map prepared = Rules_deck.of_preset ~scryfall preset >>| Result.ok_or_failwith in
+    let commanders, mainboard = Rules_deck.preview_cards prepared in
+    [%test_eq: string list]
+      [ "Codie, Ravenous Codex" ]
+      (List.map commanders ~f:(fun c -> c.name));
+    [%test_eq: int] 99 (List.length mainboard);
+    [%test_eq: P_card.Color.t list]
+      [ W; U; B; R; G ]
+      (Quadrille_rules.Deck.color_identity prepared.deck);
+    let coverage =
+      Quadrille_rules.Cr_card_dsl.Coverage_report.compute [ Seat_0, prepared.deck ]
+    in
+    [%test_eq: int * int * int * int]
+      (100, 95, 0, 0)
+      ( coverage.full_cards
+      , coverage.unique_full
+      , coverage.unique_partial
+      , coverage.unique_fallback );
+    let module D = Quadrille_rules.Cr_card_dsl in
+    let module Mana = Quadrille_rules.Cr_types.Cr_mana_cost in
+    let formats =
+      List.filter_map mainboard ~f:(fun card ->
+        let front = List.hd_exn card.faces in
+        let def = D.lookup_by_name front.name |> Option.value_exn ~message:front.name in
+        let layout =
+          match def.faces with
+          | Prepare _ -> Some "prepare"
+          | Adventure _ -> Some "adventure"
+          | Modal_spell _ -> Some "modal_dfc"
+          | _ -> None
+        in
+        Option.map layout ~f:(fun expected ->
+          [%test_eq: string] expected card.layout;
+          [%test_eq: int] 2 (List.length card.faces);
+          let other = List.last_exn card.faces in
+          let spell = D.Face_def.back_spell def.faces |> Option.value_exn in
+          [%test_eq: string] other.name spell.name;
+          [%test_eq: string] other.mana_cost (Mana.to_string spell.mana_cost);
+          [%test_eq: string] other.oracle_text spell.oracle_text;
+          expected))
+    in
+    [%test_eq: int list]
+      [ 24; 4; 2 ]
+      (List.map [ "prepare"; "adventure"; "modal_dfc" ] ~f:(fun layout ->
+         List.count formats ~f:(String.equal layout))))
+;;

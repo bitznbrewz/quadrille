@@ -2098,6 +2098,16 @@ button.btn-hold:hover:not(:disabled) {
   white-space: nowrap;
 }
 
+.card-badge.prepared {
+  background: var(--sig-celadon);
+  color: var(--on-celadon);
+  border-color: var(--badge-bg);
+}
+
+.card-tile:has(.card-cast-tab) .card-overlay-badges:has(.prepared) {
+  top: 3px;
+}
+
 .card-badge.dnu {
   background: var(--sig-vermilion);
   border-color: var(--sig-vermilion);

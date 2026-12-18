@@ -208,6 +208,7 @@ module Permanent_view = struct
     ; controller : Seat.t
     ; is_commander : bool
     ; tapped : bool
+    ; prepared_spell : string option [@yojson.default None] [@sexp.default None]
     ; summoning_sick : bool
     ; plus_one_counters : int
     ; damage_marked : int

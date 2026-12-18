@@ -19,6 +19,9 @@ type world =
   ; hand_size : Seat.t -> int
   ; library_size : Seat.t -> int
   ; graveyard_size : Seat.t -> int
+  ; graveyard : Seat.t -> (Cr_object.t * Evaluated_characteristics.t) list
+  ; commander_casts : Seat.t -> int
+  ; creatures_died : int
   ; noncombat_damage : Seat.t -> int
   ; player_dealt_damage : Seat.t -> bool
   ; damaged_by : Timestamp.t -> Timestamp.t -> bool
@@ -35,6 +38,7 @@ type result =
   ; power : int
   ; mana_value : int
   ; objects : (Cr_object.t * Evaluated_characteristics.t) list
+  ; decliners : Seat.t list
   }
 [@@deriving sexp]
 

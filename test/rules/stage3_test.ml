@@ -36,7 +36,7 @@ let attach t (attachment : Cr_object.t) (target : Cr_object.t) =
    type. Blood Moon leaves basics alone. *)
 let%test_unit "CR 305.7 and 613. All registered rules text obeys ability loss" =
   let names = D.registered_card_names () in
-  [%test_eq: int] 590 (List.length names);
+  [%test_eq: int] 669 (List.length names);
   List.iter names ~f:(fun name ->
     List.iter
       [ "Dress Down"; "Humility"; "Imprisoned in the Moon"; "Blood Moon" ]
@@ -586,7 +586,7 @@ let%test_unit "CR 122.6. Counter filters see the entering creature and the resul
   in
   let entrant =
     { (D.Card_def.default ~name:"Growing" ~coverage:Full) with
-      statics = [ Enters_with_counters (Plus_one, 2) ]
+      statics = [ Entry (Counters (Plus_one, Const 2)) ]
     }
   in
   let pump =

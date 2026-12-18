@@ -156,6 +156,8 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
       onCommand(cmd.setAutoPass(mode));
     };
 
+    // Rules-mode targets distinguish stack IDs from permanent IDs. A prepared
+    // spell can share a source ID with a permanent that is itself targeted.
     const targetedObjectIds = new Set<number>();
     const targetedStackIds = new Set<number>();
     for (const st of view.stack) {
@@ -236,7 +238,7 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
                   const isAbility = item.kind[0] === 'Placeholder';
                   const isTargeted =
                     targetedStackIds.has(item.id) ||
-                    (item.kind[0] === 'Card' && targetedObjectIds.has(item.kind[1]));
+                    (!isRulesEnforced && item.kind[0] === 'Card' && targetedObjectIds.has(item.kind[1]));
                   const isLegalTargetStack = Boolean(legalTargetStackIds?.has(item.id));
                   const isSelectedTargetStack = selectedTargetStackId === item.id;
                   return (
@@ -631,7 +633,7 @@ export const TurnSkeletonBar: React.FC<TurnSkeletonBarProps> = React.memo(
                   const isAbility = item.kind[0] === 'Placeholder';
                   const isTargeted =
                     targetedStackIds.has(item.id) ||
-                    (item.kind[0] === 'Card' && targetedObjectIds.has(item.kind[1]));
+                    (!isRulesEnforced && item.kind[0] === 'Card' && targetedObjectIds.has(item.kind[1]));
                   const isLegalTargetStack = Boolean(legalTargetStackIds?.has(item.id));
                   const isSelectedTargetStack = selectedTargetStackId === item.id;
 

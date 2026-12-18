@@ -3,7 +3,22 @@ open Quadrille_protocol
 open Cr_types
 
 module Mana_mode : sig
+  type conversion =
+    { activation_generic : int
+    ; output : [ `All of Mana_symbol.t list | `One of Mana_symbol.t list ]
+    }
+  [@@deriving sexp, compare, equal]
+
   type t =
+    | Produce_bundle of
+        { symbols : Mana_symbol.t list
+        ; choice : Mana_symbol.t list (** If nonempty, choose one in addition to [symbols]. *)
+        ; life_cost : int
+        ; self_damage : int
+        ; sacrifice_self : bool
+        ; remove_counters : (Counter_kind.t * int) option
+        }
+    | Convert of conversion
     | Produce_choice of
         { options : Mana_symbol.t list
         ; amount : int
@@ -60,7 +75,7 @@ module Mana_source : sig
 end
 
 module Source_activation : sig
-  type tap_cost = No_tap | Tap_symbol | Tap_without_symbol
+  type tap_cost = No_tap | Tap_symbol | Tap_and_remove of Counter_kind.t * int | Tap_without_symbol
   [@@deriving sexp, compare, equal]
 
   type t =
@@ -112,6 +127,7 @@ val solve_payment
   -> ?life_due:int
   -> ?improvise_bound:improvise_bound
   -> ?damage_loss:(Ids.Card_instance_id.t -> int -> int)
+  -> ?as_any_color:bool
   -> ?krrik_active:bool
   -> ?delve_cards:Ids.Card_instance_id.t list
   -> ?improvise_artifacts:Ids.Card_instance_id.t list
@@ -129,6 +145,7 @@ val max_affordable_x
   -> ?life_available:int
   -> ?life_due:int
   -> ?damage_loss:(Ids.Card_instance_id.t -> int -> int)
+  -> ?as_any_color:bool
   -> ?krrik_active:bool
   -> ?delve_cards:Ids.Card_instance_id.t list
   -> ?improvise_artifacts:Ids.Card_instance_id.t list

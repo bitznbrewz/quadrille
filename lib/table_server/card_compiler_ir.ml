@@ -340,7 +340,13 @@ module Selector = struct
     | "food" -> Food
     | "clue" -> Clue
     | "adventure" -> Adventure
+    | "town" -> Town
+    | "cave" -> Cave
+    | "planet" -> Planet
+    | "lander" -> Lander
     | "book" -> Book
+    | _ when String.is_prefix (String.lowercase s) ~prefix:"planeswalker:" ->
+      Planeswalker_type (String.drop_prefix s 13)
     | "lesson" -> Lesson
     | "blood" -> Blood
     | "saga" -> Saga
@@ -390,6 +396,8 @@ module Selector = struct
       | `String "tapped" -> Ok Tapped
       | `String "suspected" -> Ok Suspected
       | `String "attacking" -> Ok Attacking
+      | `String "prepared" -> Ok Prepared
+      | `String "attacked_this_turn" -> Ok Attacked_this_turn
       | `String "damaged_by_source_this_turn" -> Ok Damaged_by_source_this_turn
       | `String "dealt_damage_this_turn" -> Ok Dealt_damage_this_turn
       | `Assoc [ ("named", x) ] ->
@@ -450,6 +458,9 @@ module Selector = struct
           Const n
         | `String "x" -> Ok X
         | `String "trigger_amount" -> Ok Trigger_amount
+        | `String "commander_casts" -> Ok Commander_casts
+        | `String "creatures_died_this_turn" -> Ok Creatures_died_this_turn
+        | `String "smallest_hand_size" -> Ok Smallest_hand_size
         | `String "controller_life" -> Ok Controller_life
         | `String "controller_hand_size" -> Ok Controller_hand_size
         | `String "controller_library_size" -> Ok Controller_library_size
@@ -478,6 +489,18 @@ module Selector = struct
           let%bind a = child a in
           let%map b = child b in
           if String.equal op "max" then Max (a, b) else Add (a, b)
+        | `Assoc [ ("count_colors", x) ] ->
+          let%map f = next x in
+          Count_colors f
+        | `Assoc [ ("count_basic_land_types", x) ] ->
+          let%map f = next x in
+          Count_basic_land_types f
+        | `Assoc [ ("count_distinct_names", x) ] ->
+          let%map f = next x in
+          Count_distinct_names f
+        | `Assoc [ ("count_graveyard", x) ] ->
+          let%map f = next x in
+          Count_graveyard f
         | `Assoc [ ("count_objects", x) ] ->
           let%map f = next x in
           Count_objects f
@@ -577,6 +600,7 @@ module Selector = struct
     | "first_main" -> Ok First_main
     | "postcombat_main" -> Ok Postcombat_main
     | "begin_combat" -> Ok Begin_combat
+    | "end_combat" -> Ok End_combat
     | "end_step" -> Ok End_step
     | s -> Error (sprintf "Unknown step %S" s)
   ;;
@@ -593,11 +617,12 @@ module Selector = struct
     in
     match%bind required obj "kind" symbol with
     | "enters_battlefield" ->
-      let%bind () = fields [ "controller"; "filter"; "cast_only" ] in
+      let%bind () = fields [ "controller"; "filter"; "cast_only"; "once_per_batch" ] in
       let%bind controller = default obj "controller" player Player_rel.Any in
       let%bind cast_only = payment_bool obj "cast_only" in
+      let%bind once_per_batch = payment_bool obj "once_per_batch" in
       let%map f = pred () in
-      enters ~controller ~cast_only f
+      enters ~controller ~cast_only ~once_per_batch f
     | "leaves_battlefield" -> occurrence (fun f -> Leaves_battlefield f)
     | "dies" -> occurrence (fun f -> Dies f)
     | "counter_added" ->
@@ -605,12 +630,23 @@ module Selector = struct
       let%bind counter = optional obj "counter" text in
       let%map f = pred () in
       Counter_added (f, Option.map counter ~f:parse_counter_kind)
-    | "sacrificed" -> occurrence (fun f -> Sacrificed f)
+    | "sacrificed" -> occurrence (fun f -> Object_action (`Sacrificed, f))
     | "untaps" -> occurrence (fun f -> Tap_change (`Untap, f))
-    | "lose_control" -> occurrence (fun f -> Lose_control f)
+    | "lose_control" -> occurrence (fun f -> Object_action (`Lose_control, f))
     | "tapped_for_mana" -> occurrence (fun f -> Tap_change (`For_mana, f))
+    | "library_action" ->
+      let%bind () = fields [ "action"; "player" ] in
+      let%bind action =
+        match%bind required obj "action" symbol with
+        | "scry" -> Ok `Scry
+        | "surveil" -> Ok `Surveil
+        | "either" -> Ok `Either
+        | _ -> Error "Expected scry, surveil or either"
+      in
+      let%map player = who () in
+      Library_action (action, player)
     | "cast_spell" ->
-      let%bind () = fields [ "caster"; "filter"; "nth_this_turn"; "origin"; "expend"; "without_mana"; "include_copies" ] in
+      let%bind () = fields [ "caster"; "filter"; "nth_this_turn"; "origin"; "expend"; "without_mana"; "include_copies"; "amount" ] in
       let%bind caster = required obj "caster" player in
       let%bind nth_this_turn = optional obj "nth_this_turn" int in
       let%bind expend = optional obj "expend" int in
@@ -618,14 +654,21 @@ module Selector = struct
         match%bind optional obj "origin" symbol with
         | None | Some "anywhere" -> Ok `Anywhere
         | Some "outside_hand" -> Ok `Outside_hand
+        | Some "prepared" -> Ok `Prepared
         | Some s ->
           let%map zone = enum "zone" parse_zone_opt (`String s) in
           `From zone
       in
       let%bind without_mana = payment_bool obj "without_mana" in
       let%bind include_copies = payment_bool obj "include_copies" in
+      let%bind amount =
+        match%bind optional obj "amount" symbol with
+        | Some "mana_value" -> Ok `Mana_value
+        | None | Some "mana_spent" -> Ok `Mana_spent
+        | _ -> Error "Expected mana_value or mana_spent"
+      in
       let%map f = pred () in
-      cast ~caster ?nth_this_turn ~origin ?expend ~without_mana ~include_copies f
+      cast ~caster ?nth_this_turn ~origin ?expend ~without_mana ~include_copies ~amount f
     | "draw_card" ->
       let%bind () = fields [ "player"; "nth_this_turn" ] in
       let%bind p = who () in
@@ -635,6 +678,7 @@ module Selector = struct
       let%bind () = fields [ "player"; "change" ] in
       let%bind p = who () in
       (match%bind required obj "change" symbol with
+       | "first_gain" -> Ok (Life_change (p, `First_gain))
        | "gain" -> Ok (Life_change (p, `Gain))
        | "lose" -> Ok (Life_change (p, `Lose))
        | "pay" -> Ok (Life_change (p, `Pay))
@@ -661,13 +705,14 @@ module Selector = struct
                       ; kind; exact_amount }
        | _, Some target -> damage ~kind ?exact_amount (Option.value source ~default:Object_filter.Any) target)
     | "attacks" ->
-      let%bind () = fields [ "attacker"; "player"; "minimum"; "first_time"; "defending" ] in
+      let%bind () = fields [ "attacker"; "player"; "minimum"; "first_time"; "per_player"; "defending" ] in
       let%bind attacker = optional obj "attacker" filter in
       let%bind player_rel = who () in
       let%bind minimum = default obj "minimum" int 1 in
       let%bind first_time = payment_bool obj "first_time" in
+      let%bind per_player = payment_bool obj "per_player" in
       let%map defending = optional obj "defending" player in
-      attacks ?attacker ~player:player_rel ~minimum ~first_time ?defending ()
+      attacks ?attacker ~player:player_rel ~minimum ~first_time ~per_player ?defending ()
     | "step_begins" ->
       let%bind () = fields [ "step"; "player" ] in
       let%bind p = who () in
@@ -716,6 +761,11 @@ let parse_land_etb (json : Yojson.Safe.t) : (Dsl.Land_etb_condition.t, string) R
      | other -> Error (sprintf "Unknown land_etb %S" other))
   | Some (`Assoc _ as obj) ->
     (match json_string_opt obj "kind" |> Option.map ~f:String.lowercase with
+     | Some "untapped_first_turns" ->
+       let open Result.Let_syntax in
+       let%bind () = check_fields "untapped_first_turns" obj [ "kind"; "count" ] in
+       let%map n = payment_int obj "count" ~default:1 in
+       Dsl.Land_etb_condition.Untapped_first_turns n
      | Some "untapped_if_control" ->
        let open Result.Let_syntax in
        let%bind () = check_fields "untapped_if_control" obj [ "kind"; "filter"; "count" ] in
@@ -739,6 +789,20 @@ let parse_mana_ability (obj : Yojson.Safe.t) : (Dsl.Mana_ability_spec.t, string)
   let fields keys = check_fields "mana ability" obj ("kind" :: keys) in
   match json_string_opt obj "kind" |> Option.map ~f:String.lowercase with
   | None -> Error "mana_ability missing 'kind'"
+  | Some "chosen_color" ->
+    let%map () = fields [] in
+    Dsl.Mana_ability_spec.Chosen_color
+  | Some "colors_among" ->
+    let%bind () = fields [ "filter" ] in
+    let%map filter = Selector.required obj "filter" Selector.filter in
+    Dsl.Mana_ability_spec.Colors_among filter
+  | Some "produce_colors" ->
+    let%bind () = fields [ "colors"; "all"; "activation_generic" ] in
+    let%bind colors = List.map (parse_string_list obj "colors") ~f:(fun c ->
+      Result.of_option (parse_proto_color_opt c) ~error:("Unknown color " ^ c)) |> Result.all in
+    let%bind all = payment_bool obj "all" in
+    let%map activation_generic = payment_int obj "activation_generic" ~default:0 in
+    Dsl.Mana_ability_spec.Produce_colors { colors; all; activation_generic }
   | Some "counted" ->
     let%bind () = fields [ "symbol"; "amount" ] in
     let%bind symbol = Selector.required obj "symbol" (Selector.enum "mana symbol" parse_mana_symbol_opt) in
@@ -910,6 +974,7 @@ module Instruction = struct
     match json with
     | `String "controller" -> Ok Controller
     | `String "previous_controller" -> Ok Previous_controller
+    | `String "previous_decliners" -> Ok Previous_decliners
     | `Assoc [ ("each", x) ] ->
       let%map p = player x in
       Each p
@@ -953,6 +1018,7 @@ module Instruction = struct
     | `String "affected_player" -> Ok Affected_player
     | `String "event_subject" -> Ok Event_subject
     | `String "event_controller" -> Ok Event_controller
+    | `Assoc [ ("random_player", p) ] -> let%map who = player p in Random_player who
     | `Assoc [ ("from_creature", pair) ] ->
       let%bind () = check_fields "from_creature" pair [ "source"; "target" ] in
       let creature x =
@@ -1039,6 +1105,9 @@ module Instruction = struct
   let test json : (Dsl.Core_effect.condition, string) Result.t =
     let open Dsl.Core_effect in
     match json with
+    | `Assoc [ ("resolution_number", n) ] ->
+      let%map n = int n in
+      Resolution_number n
     | `String "kicked" -> Ok Kicked
     | `String "dealt_excess_damage" -> Ok Dealt_excess_damage
     | `Assoc [ ("cast_from", x) ] ->
@@ -1082,6 +1151,7 @@ module Instruction = struct
     let obj = as_object json in
     let fields keys = fields obj keys in
     match%bind kind obj with
+    | "tap_for_any_color" -> Result.map (fields []) ~f:(fun () -> Tap_for_any_color)
     | "tap_for_mana" ->
       let%bind () = fields [ "mana" ] in
       let%map symbol = required obj "mana" mana_symbol in
@@ -1130,6 +1200,7 @@ module Instruction = struct
     let basic = enum "basic land type" parse_basic_land_type_opt in
     let open Dsl.Static_mod in
     match%bind kind obj with
+    | "remove_legendary" -> no_args Remove_legendary
     | "add_type" ->
       let%map t = only "type" (enum "card type" parse_proto_card_type_opt) in
       Add_type t
@@ -1191,6 +1262,28 @@ module Instruction = struct
     | "treasure_mana" ->
       let%map () = fields obj [] in
       Treasure_mana
+    | "triggered" ->
+      let%bind () = fields obj [ "event"; "filter"; "effect"; "amount" ] in
+      let%bind event = match%bind required obj "event" symbol with
+        | "dies" -> Ok `Dies
+        | "attacks" -> Ok `Attacks
+        | "cast" -> let%map f = required obj "filter" filter in `Cast f
+        | _ -> Error "Invalid token trigger event"
+      in
+      let%bind amount = required obj "amount" int in
+      let%map instruction = match%bind required obj "effect" symbol with
+        | "gain_life" -> Ok (`Gain_life amount)
+        | "damage_opponents" -> Ok (`Damage_opponents amount)
+        | _ -> Error "Invalid token trigger effect"
+      in
+      Triggered (event, instruction)
+    | "search_land" ->
+      let%bind () = fields obj [ "mana"; "filter"; "tapped" ] in
+      let%bind cost = required obj "mana" text in
+      let%bind mana = parse_cr_mana_cost_str cost in
+      let%bind filter = required obj "filter" filter in
+      let%map tapped = payment_bool obj "tapped" in
+      Search_land { mana; filter; tapped }
     | "dies_create" ->
       let%bind () = fields obj [ "token" ] in
       let%map token = required obj "token" predefined in
@@ -1307,11 +1400,12 @@ module Instruction = struct
          match dest with
          | "destroy" -> [ "cant_regenerate" ]
          | "reanimate" -> [ "tapped" ]
+         | "hand" -> [ "up_to" ]
          | _ -> [])
     in
     match%bind required obj "target" Result.return with
-    | `String (("source" | "source_in_graveyard") as zone) ->
-      let zone = if String.equal zone "source" then `Battlefield else `Graveyard in
+    | `String (("source" | "source_in_graveyard" | "source_on_stack") as zone) ->
+      let zone = match zone with "source" -> `Battlefield | "source_on_stack" -> `Stack | _ -> `Graveyard in
       (match dest with
        | "hand" -> Ok (Source (zone, `Hand))
        | "library_top" -> Ok (Source (zone, `Library_top))
@@ -1331,7 +1425,9 @@ module Instruction = struct
        | (#Target.permanent as t), _ ->
          let%map dest = destination obj dest in
          Permanent (t, dest)
-       | (#Target.own_gy_card as t), "hand" -> Ok (From_graveyard (t, `Hand))
+       | (#Target.own_gy_card as t), "hand" ->
+         let%map limit = optional obj "up_to" int in
+         (match limit with Some max -> From_graveyard_up_to (t, max) | None -> From_graveyard (t, `Hand))
        | (#Target.own_gy_card as t), "library_top" -> Ok (From_graveyard (t, `Library_top))
        | (#Target.gy_permanent as target), "reanimate" ->
          let%map tapped = payment_bool obj "tapped" in
@@ -1537,6 +1633,7 @@ module Instruction = struct
             "from_zone"
             (function
               | `String "battlefield" -> Ok `Battlefield
+              | `String "previous_cards" -> Ok `Previous_cards
               | `Assoc [ ("graveyards", x) ] ->
                 let%map p = recipient x in
                 `Graveyards p
@@ -1564,6 +1661,8 @@ module Instruction = struct
           | "hand" -> Ok `Hand
           | "library_top" -> Ok `Library_top
           | "library_bottom" -> Ok `Library_bottom
+          | "discard" -> Ok `Discard
+          | "sacrifice" -> Ok `Sacrifice
           | _ -> Error "Invalid card destination"
         in
         let%bind filter = pred () in
@@ -1600,10 +1699,15 @@ module Instruction = struct
         let%map count = count () in
         Create_token { who; tokens; count }
       | "create_copy" ->
-        let%bind () = fields [ "base_pt"; "who"; "target"; "tapped"; "nonlegendary" ] in
+        let%bind () = fields [ "base_pt"; "who"; "target"; "tapped"; "nonlegendary"; "attacking_other_opponents" ] in
         let%bind target = optional obj "target" permanent_target in
-        let copy =
-          match target with None -> `Source | Some t -> (t :> [ `Source | Target.permanent ])
+        let%bind attacking = payment_bool obj "attacking_other_opponents" in
+        let%bind copy =
+          match target, attacking with
+          | None, false -> Ok `Source
+          | None, true -> Ok `Attacking_other_opponents
+          | Some _, true -> Error "Attacking copies must copy the source"
+          | Some t, false -> Ok (t :> [ `Source | `Attacking_other_opponents | Target.permanent ])
         in
         let%bind tapped = payment_bool obj "tapped" in
         let%bind nonlegendary = payment_bool obj "nonlegendary" in
@@ -1642,17 +1746,46 @@ module Instruction = struct
         let%bind free_cast = payment_bool obj "free_cast" in
         let%map stack_exit = default obj "stack_exit" stack_exit Cr_object.Normal in
         Grant_play_permission { cards; lands; duration; free_cast; stack_exit }
+      | "copy_spell" ->
+        let%bind () = fields [ "spell"; "count" ] in
+        let%bind spell = required obj "spell" (function
+          | `String "event_spell" -> Ok `Event_spell
+          | json ->
+            (match%bind target json with
+             | `Spell f -> Ok (`Spell f)
+             | _ -> wrong "spell")) in
+        let%map count = default obj "count" value (Quantity.Const 1) in
+        Copy_spell { spell; count }
+      | "cast_now" ->
+        let%bind () = fields [ "from_zone"; "filter"; "cost"; "put_lands" ] in
+        let%bind from_zone =
+          match%bind required obj "from_zone" symbol with
+          | "hand" -> Ok `Hand
+          | "reveal_top" -> Ok `Reveal_top
+          | _ -> Error "Expected hand or reveal_top"
+        in
+        let%bind filter = required obj "filter" filter in
+        let%bind cost = required obj "cost" (fun json ->
+          let%bind text = text json in parse_cr_mana_cost_str text) in
+        let%map put_lands = payment_bool obj "put_lands" in
+        Cast_now { from_zone; filter; cost; put_lands }
       | "schedule_delayed_trigger" ->
-        let%bind () = fields [ "step"; "attacks_until_next_turn"; "whose"; "controller"; "source_zone"; "label"; "body" ] in
+        let%bind () = fields [ "step"; "next_cast_this_turn"; "tapped_for_mana_this_turn"; "combat_damage_this_combat"; "attacks_until_next_turn"; "whose"; "controller"; "source_zone"; "label"; "body" ] in
         let%bind phase = optional obj "step" step in
         let%bind attacks = optional obj "attacks_until_next_turn" (fun a ->
           let%bind () = check_fields "attacks" a [ "include_planeswalkers" ] in
           payment_bool a "include_planeswalkers") in
         let%bind event =
-          match phase, attacks with
-          | Some s, None -> Ok (Step s)
-          | None, Some include_planeswalkers -> Ok (Attacks_until_next_turn { include_planeswalkers })
-          | _ -> Error "Supply exactly one of step or attacks_until_next_turn"
+          let%bind cast = optional obj "next_cast_this_turn" filter in
+          let%bind mana = optional obj "tapped_for_mana_this_turn" filter in
+          let%bind damage = optional obj "combat_damage_this_combat" filter in
+          match phase, attacks, cast, mana, damage with
+          | None, None, None, None, Some f -> Ok (Combat_damage_this_combat (`Creature f))
+          | None, None, None, Some f, None -> Ok (Tapped_for_mana_this_turn f)
+          | None, None, Some f, None, None -> Ok (Next_cast_this_turn f)
+          | Some s, None, None, None, None -> Ok (Step s)
+          | None, Some include_planeswalkers, None, None, None -> Ok (Attacks_until_next_turn { include_planeswalkers })
+          | _ -> Error "Supply exactly one delayed event"
         in
         let%bind whose = required obj "whose" player in
         let%bind controller = default obj "controller" recipient Dsl.Recipient.Controller in
@@ -1677,18 +1810,21 @@ module Instruction = struct
         in
         let%map count = count () in
         Add_player_counters (who, kind, count)
-      | "tap_or_untap" ->
+      | "tap_or_untap" | "set_status" ->
         let%bind () = fields [ "target"; "action"; "up_to" ] in
         let%bind target = required obj "target" objects in
         let%bind action =
           match%bind required obj "action" symbol with
           | "tap" -> Ok `Tap
           | "untap" -> Ok `Untap
+          | "prepare" -> Ok `Prepare
+          | "unprepare" -> Ok `Unprepare
+          | "choose_tap_state" -> Ok `Choose_tap_state
           | "remove_from_combat_and_untap" -> Ok `Remove_from_combat_and_untap
-          | _ -> Error "Unknown tap/untap action"
+          | _ -> Error "Unknown status action"
         in
         let%map up_to = optional obj "up_to" int in
-        Tap_or_untap { target; action; up_to }
+        Set_status { target; action; up_to }
       | "apply_continuous" ->
         let%bind () = fields [ "target"; "mods"; "duration" ] in
         let%bind target = required obj "target" objects in
@@ -1731,7 +1867,7 @@ module Instruction = struct
       | "additional_land_drops" ->
         let%bind () = fields [ "count" ] in
         let%map count = default obj "count" int 1 in
-        Additional_land_drops count
+        Extra (`Land_plays count)
       | "prevent_damage" ->
         let%bind () = fields [ "scope" ] in
         (match%bind required obj "scope" symbol with
@@ -1757,7 +1893,8 @@ module Instruction = struct
       | "roll_die" ->
         let%bind () = fields [ "sides" ] in
         let%map sides = required obj "sides" int in
-        Roll_die sides
+        Randomize (`Die sides)
+      | "flip_coin" -> no_args (Randomize `Coin)
       | "set_max_hand_size" ->
         let%bind () = fields [ "limit"; "emblem" ] in
         let%bind limit = optional obj "limit" int in
@@ -1766,7 +1903,7 @@ module Instruction = struct
       | "look_at" ->
         let%map look = look obj in
         Look_at look
-      | "shuffle" -> no_args Shuffle
+      | "shuffle" -> no_args (Randomize `Shuffle)
       | "redirect" -> no_args Redirect
       | "pair" -> no_args (Pair `Another)
       | "transform" ->
@@ -1811,15 +1948,32 @@ module Instruction = struct
       let%bind () = fields [ "filter"; "keyword"; "applies_to" ] in
       let%bind filter = pred () in
       let%bind applies_to = applies_to () in
-      let%map keyword = cast_keyword obj in
+      let%map keyword =
+        match json_string_opt obj "keyword" with
+        | Some "storm" -> Ok `Storm
+        | _ -> cast_keyword obj
+      in
       Grant_cast_keyword { filter; keyword; applies_to }
-    | "enters_tapped" -> filtered (fun f -> Enters_tapped f)
+    | "enters_tapped" -> filtered (fun f -> Entry (Tapped f))
+    | "enters_untapped" -> filtered (fun f -> Entry (Untapped f))
+    | "enters_prepared" -> no_args (Entry Prepared)
+    | "additional_spell_triggers" -> filtered (fun f -> Additional_spell_triggers f)
+    | "opening_hand_battlefield" -> no_args Opening_hand_battlefield
+    | "spend_as_any_color" -> no_args (Mana_rule `Spend_as_any_color)
+    | "retain_mana" ->
+      let%bind () = fields [ "mana" ] in
+      let%map mana = required obj "mana" mana_symbol in
+      Mana_rule (`Retain mana)
+    | "additional_copies" ->
+      let%bind () = fields [ "count" ] in
+      let%map n = default obj "count" int 1 in
+      Replace (`Additional_copies n)
     | "cant_be_countered" -> filtered (fun f -> Cant_be_countered f)
     | "untap_on_others_steps" -> filtered (fun f -> Untap_on_others_steps f)
     | "choose_on_entry" ->
       let%bind () = fields [ "choices" ] in
       let%map choices = required obj "choices" (list text) in
-      Choose_on_entry choices
+      Entry (Choose choices)
     | "max_hand_size" ->
       let%bind () = fields [ "applies_to"; "limit" ] in
       let%bind applies_to = applies_to () in
@@ -1844,8 +1998,8 @@ module Instruction = struct
     | "enters_with_counters" ->
       let%bind () = fields [ "counter"; "count" ] in
       let%bind kind = required obj "counter" counter in
-      let%map count = required obj "count" int in
-      Enters_with_counters (kind, count)
+      let%map count = required obj "count" value in
+      Entry (Counters (kind, count))
     | "additional_land_drops" ->
       let%bind () = fields [ "count" ] in
       let%map n = default obj "count" int 1 in
@@ -1860,7 +2014,7 @@ module Instruction = struct
     | "activation_cost_modifier" ->
       let%bind () = fields [ "filter"; "reduction"; "minimum" ] in
       let%bind filter = pred () in
-      let%bind reduction = required obj "reduction" int in
+      let%bind reduction = required obj "reduction" value in
       let%map minimum = default obj "minimum" int 0 in
       Activation_cost_modifier { filter; reduction; minimum }
     | "replace_tokens" ->
@@ -1870,10 +2024,10 @@ module Instruction = struct
       Replace_tokens { subtypes = List.map names ~f:subtype; instead }
     | "sacrifice_when_unattached" -> no_args Sacrifice_when_unattached
     | "extra_modes_with_commander" -> no_args Extra_modes_with_commander
-    | "double_own_life_gain" -> no_args Double_own_life_gain
+    | "double_own_life_gain" -> no_args (Replace `Double_life_gain)
     | "skip_opp_extra_turns" -> no_args Skip_opp_extra_turns
     | "doesnt_untap_in_untap_step" -> no_args Doesnt_untap_in_untap_step
-    | "enters_under_opp_control" -> no_args Enters_under_opp_control
+    | "enters_under_opp_control" -> no_args (Entry Under_opponent_control)
     | "replace_graveyard_with_exile" -> no_args Replace_graveyard_with_exile
     | s -> Error (sprintf "Unknown static kind %S" s)
   ;;
@@ -1914,6 +2068,9 @@ let parse_trigger (obj : Yojson.Safe.t) : (Dsl.Trigger_def.t, string) Result.t =
   let%bind condition =
     match json_field obj "condition" with
     | None | Some `Null | Some (`String ("always" | "Always" | "")) -> Ok Dsl.Trigger_condition.Always
+    | Some (`Assoc [ ("check", cond) ]) ->
+      let%map cond = Instruction.condition cond in
+      Dsl.Trigger_condition.Check cond
     | Some (`String "controllers_turn") -> Ok Dsl.Trigger_condition.Controllers_turn
     | Some (`String "controller_attacked") -> Ok Dsl.Trigger_condition.Controller_attacked
     | Some (`String "controller_cast_creature_and_noncreature") ->
@@ -1952,6 +2109,8 @@ let parse_trigger (obj : Yojson.Safe.t) : (Dsl.Trigger_def.t, string) Result.t =
         Some (make amt)
       in
       (match json_string_opt pobj "kind" |> Option.map ~f:String.lowercase with
+       | Some "affected_player_may_pay_life_to_prevent" ->
+         generic (fun n -> Dsl.Trigger_payment.Affected_player_may_pay_life_to_prevent n)
        | Some "affected_player_may_pay_to_prevent" ->
          generic (fun n -> Dsl.Trigger_payment.Affected_player_may_pay_to_prevent n)
        | Some "controller_may_pay_to_resolve" ->
@@ -2000,6 +2159,7 @@ let parse_activated (obj : Yojson.Safe.t) : (Dsl.Activated_ability_def.t, string
       ; "pay_commander_colors_life"
       ; "discard_card"
       ; "exile_gy_cards"
+      ; "exile_gy_filter"
       ; "remove_counters"
       ; "sacrifice_token_named"
       ; "sacrifice_matching"
@@ -2067,6 +2227,7 @@ let parse_activated (obj : Yojson.Safe.t) : (Dsl.Activated_ability_def.t, string
   let%bind pay_commander_colors_life = payment_bool cost_json "pay_commander_colors_life" in
   let%bind discard_card = payment_bool cost_json "discard_card" in
   let%bind exile_gy_cards = payment_int cost_json "exile_gy_cards" ~default:0 in
+  let%bind exile_gy_filter = Selector.default cost_json "exile_gy_filter" Selector.filter Cr_types.Object_filter.Any in
   let cost : Dsl.Activation_cost.t =
     { mana
     ; tap_self
@@ -2084,6 +2245,7 @@ let parse_activated (obj : Yojson.Safe.t) : (Dsl.Activated_ability_def.t, string
     ; pay_commander_colors_life
     ; discard_card
     ; exile_gy_cards
+    ; exile_gy_filter
     ; remove_counters
     ; sacrifice_token_named
     ; sacrifice_matching
@@ -2194,6 +2356,11 @@ let parse_additional obj : (Dsl.Additional_cost.t, string) Result.t =
     let%bind () = check_fields "pay_life_or_discard" obj [ "kind"; "life" ] in
     let%map life = payment_int obj "life" ~default:0 in
     Dsl.Additional_cost.Pay_life_or_discard { life }
+  | Some "sacrifice_for_reduction" ->
+    let%bind () = check_fields "sacrifice_for_reduction" obj [ "kind"; "filter"; "generic" ] in
+    let%bind filter = Selector.required obj "filter" Selector.filter in
+    let%map generic = payment_int obj "generic" ~default:1 in
+    Dsl.Additional_cost.Sacrifice_for_reduction { filter; generic }
   | Some "pay_x_life" ->
     let%map () = check_fields "pay_x_life" obj [ "kind" ] in
     Dsl.Additional_cost.Pay_x_life
@@ -2277,8 +2444,8 @@ let parse_faces (card : Card_ref.t) json =
          ; statics
          ; mana_abilities
          }
-     | (("split" | "modal_dfc" | "adventure") as layout), [ front; back ] ->
-       let%bind () = check_fields "other_face" obj [ "spell"; "activated" ] in
+     | (("split" | "modal_dfc" | "adventure" | "prepare") as layout), [ front; back ] ->
+       let%bind () = check_fields "other_face" obj [ "spell"; "activated"; "additional_costs" ] in
        let oracle = Bot_bridge.card_ref_to_oracle ~active_face:1 card in
        let other =
          { card with faces = [ back ]; type_line = back.type_line; oracle_text = back.oracle_text }
@@ -2288,6 +2455,7 @@ let parse_faces (card : Card_ref.t) json =
        let subtypes = extract_cr_subtypes other in
        let%bind () = check_enchant subtypes spell in
        let%bind activated = parse_list obj "activated" parse_activated in
+       let%bind additional_costs = parse_list obj "additional_costs" parse_additional in
        let side : Dsl.Face_def.spell =
          { name = back.name
          ; mana_cost
@@ -2299,6 +2467,7 @@ let parse_faces (card : Card_ref.t) json =
          ; is_legendary = oracle.is_legendary
          ; oracle_text = back.oracle_text
          ; spell
+         ; additional_costs
          ; activated
          }
        in
@@ -2307,6 +2476,11 @@ let parse_faces (card : Card_ref.t) json =
        then Error "Unsupported second spell face. Land faces are inferred from card metadata."
        else if (not permanent) && Dsl.Spell.equal spell (Resolve (Core Nop))
        then Error "A second instant or sorcery requires a spell body"
+       else if String.equal layout "prepare"
+       then
+         if permanent || not (List.is_empty activated)
+         then Error "A prepare spell must be an instant or sorcery with no activated abilities"
+         else Ok (Dsl.Face_def.Prepare side)
        else if String.equal layout "adventure"
        then
          if permanent then Error "An Adventure must be an instant or sorcery"
@@ -2317,7 +2491,7 @@ let parse_faces (card : Card_ref.t) json =
          then Error "A split half must be an instant or sorcery"
          else Ok (Dsl.Face_def.Split { front_text = front.oracle_text; other = side })
        else Ok (Dsl.Face_def.Modal_spell side)
-     | _ -> Error "other_face needs two printed faces on an Adventure, split card or modal or transforming DFC")
+     | _ -> Error "other_face needs two printed faces on a prepare card, Adventure, split card or modal or transforming DFC")
   | None, None ->
     Ok
       (Option.value_map (extract_back_land card) ~default:Dsl.Face_def.Single ~f:(fun side ->
@@ -2359,7 +2533,7 @@ let lower_cr_dsl_json ~(card : Card_ref.t) (json : Yojson.Safe.t)
   let coverage : Dsl.Coverage_tier.t =
     let omission =
       match faces with
-      | Split _ | Modal_spell _ | Adventure _ | Transforming _ -> None
+      | Split _ | Modal_spell _ | Adventure _ | Prepare _ | Transforming _ -> None
       | Single | Modal_land _ | Disguisable _ -> multi_face_omission_reason card
     in
     match omission with
@@ -2457,6 +2631,11 @@ let summarize_mana_ability : Dsl.Mana_ability_spec.t -> string = function
   | Pain cols -> sprintf "%s (pain)" (String.concat ~sep:"/" (List.map cols ~f:color_sym))
   | Horizon cols ->
     sprintf "%s (horizon)" (String.concat ~sep:"/" (List.map cols ~f:color_sym))
+  | Chosen_color -> "Chosen color"
+  | Colors_among _ -> "One mana of each matching color"
+  | Produce_colors { colors; all; activation_generic } ->
+    let input = if activation_generic = 0 then "" else sprintf "{%d} → " activation_generic in
+    input ^ String.concat ~sep:(if all then "" else "/") (List.map colors ~f:color_sym)
   | Fixed_pair (a, b) -> sprintf "%s%s" (color_sym a) (color_sym b)
   | Signet (a, b) -> sprintf "%s%s (signet)" (color_sym a) (color_sym b)
   | Filter (a, b) -> sprintf "%s/%s (filter)" (color_sym a) (color_sym b)
@@ -2548,7 +2727,7 @@ let rec summarize_core : Dsl.Core_effect.t -> string = function
   | Mill (Controller, q) -> "Mill " ^ quantity_text q
   | Discard { who = Controller; count; _ } -> "Discard " ^ quantity_text count
   | Add_mana { amount; _ } -> sprintf "Add %s mana" (quantity_text amount)
-  | Additional_land_drops n -> sprintf "+%d land play%s this turn" n (if n = 1 then "" else "s")
+  | Extra (`Land_plays n) -> sprintf "+%d land play%s this turn" n (if n = 1 then "" else "s")
   | Search_library { filter; to_zone; tapped; count; _ } ->
     let basic =
       match filter with
@@ -2575,20 +2754,20 @@ let summarize_effect : Dsl.Effect.t -> string = function
 ;;
 
 let summarize_trigger_event : Dsl.Trigger_event.t -> string = function
-  | Enters_battlefield { filter = Self; cast_only = false; controller = Any } -> "ETB"
-  | Enters_battlefield { filter = Has_type Land; cast_only = false; controller = You } -> "Landfall"
-  | Enters_battlefield { filter = Has_type Creature; cast_only = false; controller = You } -> "Own creature ETB"
-  | Enters_battlefield { filter = And [ Has_type Creature; Not Self ]; cast_only = false; controller = Any } -> "Creature ETB"
+  | Enters_battlefield { filter = Self; cast_only = false; once_per_batch = false; controller = Any } -> "ETB"
+  | Enters_battlefield { filter = Has_type Land; cast_only = false; once_per_batch = false; controller = You } -> "Landfall"
+  | Enters_battlefield { filter = Has_type Creature; cast_only = false; once_per_batch = false; controller = You } -> "Own creature ETB"
+  | Enters_battlefield { filter = And [ Has_type Creature; Not Self ]; cast_only = false; once_per_batch = false; controller = Any } -> "Creature ETB"
   | Dies Self -> "Dies"
   | Dies (Has_type Creature) -> "Any creature dies"
   | Dies (And [ Has_type Creature; Controlled_by You ]) -> "Own creature dies"
-  | Cast_spell { caster; filter; nth_this_turn = None; origin = `Anywhere; expend = None; without_mana = false; include_copies = false } as event ->
+  | Cast_spell { caster; filter; nth_this_turn = None; origin = `Anywhere; expend = None; without_mana = false; include_copies = false; _ } as event ->
     (match caster, filter with
      | Opponent, Any -> "Opp casts spell"
      | You, Any -> "You cast spell"
      | You, Or [ Has_type Instant; Has_type Sorcery ] -> "Cast instant/sorcery"
      | _ -> Sexp.to_string (Dsl.Trigger_event.sexp_of_t event))
-  | Attacks { attacker = Some Self; player = Any; minimum = 1; first_time = false; defending = None } -> "Attacks"
+  | Attacks { attacker = Some Self; player = Any; minimum = 1; first_time = false; per_player = false; defending = None } -> "Attacks"
   | Deals_damage { pattern = From_source (Self, Player Any); kind = Combat; exact_amount = None } -> "Combat damage"
   | Step_begins (Upkeep, You) -> "Your upkeep"
   | Step_begins (End_step, You) -> "Your end step"
@@ -2603,7 +2782,7 @@ let summarize_static : Dsl.Static_def.t -> string = function
   | Cost_modifier { delta; _ } -> sprintf "Cost modifier %s" (quantity_text delta)
   | Continuous_grant { filter; mods; _ } ->
     describe (Cr_types.Object_filter.sexp_of_t filter) ^ " — " ^ mods_text mods
-  | Enters_with_counters (_, n) -> sprintf "Enters w/ %d counters" n
+  | Entry (Counters (_, n)) -> sprintf "Enters w/ %s counters" (quantity_text n)
   | Replace_graveyard_with_exile -> "Exile graveyards"
   | st -> describe (Dsl.Static_def.sexp_of_t st)
 ;;
@@ -2635,7 +2814,7 @@ let summarize_card_def (def : Dsl.Card_def.t) : string =
   (match def.faces with
    | Single | Modal_land _ -> ()
    | Transforming back -> add ("Transforms into " ^ back.oracle.name)
-   | Split { other; _ } | Modal_spell other | Adventure other ->
+   | Split { other; _ } | Modal_spell other | Adventure other | Prepare other ->
      let abilities = List.map other.activated ~f:(fun ab -> summarize_effect ab.body) in
      let details = List.filter (spell_summary other.spell :: abilities) ~f:(Fn.non String.is_empty) in
      add (String.concat ~sep:" — " ((other.name ^ " " ^ mana other.mana_cost) :: details))
@@ -2650,6 +2829,7 @@ let summarize_card_def (def : Dsl.Card_def.t) : string =
       | Warp cost -> "Warp " ^ mana cost
       | Free_if_commander -> "Free if you control a commander"
       | Disguise cost -> "Face down for " ^ mana cost
+      | For_mana cost -> "For " ^ mana cost
       | Without_paying_mana_cost -> "Without paying its mana cost"
       | Bolas_citadel_life -> "Pay life equal to mana value"));
   List.iter def.additional_costs ~f:(fun cost ->
@@ -2657,6 +2837,7 @@ let summarize_card_def (def : Dsl.Card_def.t) : string =
       | Kicker cost -> "Kicker " ^ mana cost
       | Offspring cost -> "Offspring " ^ mana cost
       | Pay_life_or_discard { life } -> sprintf "Pay %d life or discard a card" life
+      | Sacrifice_for_reduction { generic; _ } -> sprintf "Sacrifice for {%d} reduction each" generic
       | Pay_x_life -> "Pay X life"
       | Retrace_discard_land -> "Retrace"));
   Option.iter def.cycling ~f:(fun cost -> add ("Cycling " ^ mana cost));
@@ -2720,10 +2901,12 @@ Top-level keys:
 - "mana_abilities": [{"kind":"simple_colors","colors":["G"]}|{"kind":"colorless","amount":2,"self_damage":0}|{"kind":"any_color"}|{"kind":"pain","colors":["W","U"]}|{"kind":"command_tower"}|{"kind":"colored_amount","colors":["B"],"amount":3,"any_color":false,"life_cost":0,"sacrifice_self":false}]
 - "spell" is a single effect object for instants and sorceries. For an Aura use {"kind":"permanent_aura","enchant":{"domain":"creature"}} with its exact permanent filter. Omit spell for other permanents.
 - For a transforming double-faced permanent, use {"kind":"transform","action":"in_place"} on either side or "exile_return" on the front and "return_front" on the back for exile and return. Put the back's "triggers", "activated", "statics" and "mana_abilities" in "other_face". Printed metadata comes from the card.
+- For layout "prepare" use "other_face":{"spell":EFFECT} for the printed instant or sorcery. Use {"kind":"enters_prepared"} in statics only if the creature enters prepared. Use {"kind":"set_status","target":{"matching":"self"},"action":"prepare"} to prepare it. Other actions include unprepare and choose_tap_state.
 - For Adventures (with any permanent front), split cards and modal DFCs with a second instant, sorcery, artifact, enchantment or creature with fixed power and toughness, put that side's "spell" or "activated" in "other_face". Never duplicate the printed metadata. Back lands are inferred. Mark any unmodeled second face partial.
 - For Disguise use "disguise":{"turn_up_cost":"{1}{U}","when_turned_up":{"kind":"draw","count":1}}. Omit "when_turned_up" when there is no such trigger.
 - "alt_costs" lists alternatives such as [{"kind":"flashback","cost":"{3}{R}"}], [{"kind":"free_if_commander"}], [{"kind":"warp","cost":"{W}"}] or [{"kind":"overload","cost":"{6}{U}","effect":{"kind":"move_matching","filter":{"and":[{"controlled_by":"opponent"},{"not":{"type":"Land"}}]},"destination":"hand"}}]. An overload effect never targets.
 - "additional_costs" lists costs such as [{"kind":"pay_x_life"}], [{"kind":"pay_life_or_discard","life":3}] [{"kind":"kicker","cost":"{2}"}] or [{"kind":"offspring","cost":"{2}"}]. All occurrences of X in one spell or ability share one value. Copy printed costs exactly. Never supply a mana cost override.
+- An alternate spell can have its own "additional_costs". To allow sacrificing any number of permanents to reduce a spell's cost, use {"kind":"sacrifice_for_reduction","filter":{"type":"Creature"},"generic":2}.
 - "cycling" is a mana cost like "{2}". "channel" is {"cost":"{1}{U}","effect":{"kind":"move_object","destination":"bounce","target":{"domain":"creature"}}}.
 - "triggers" is a list like [{"event":{"kind":"enters_battlefield","filter":"self"},"label":"Draw on entry","effect":{"kind":"draw","count":1},"once_per_turn":false}].
 - "activated": [{"label":"...","cost":{"mana":"{0}","tap_self":false,"sacrifice_self":false,"sacrifice_creatures":0,"sacrifice_artifacts":0,"pay_life":0,"discard_card":false},"timing":"instant_speed"|"sorcery_speed","once_per_turn":false ,"effect":{...}}]
@@ -2735,10 +2918,10 @@ Put each target on the consuming instruction in its "target" or "who" field. Omi
 - For damage to any target use {"domain":"damageable"}. Damage also accepts player, creature or damageable_permanent (creature or planeswalker). Use {"domain":"damageable_permanent","filter":"planeswalker"} for a planeswalker alone. Removal accepts permanent, damageable_permanent or creature. A filter can only narrow the domain. For a counterspell use {"domain":"spell","filter":{"not":{"type":"Creature"}}} for noncreature spells or omit the filter for any spell. For bounce of either kind use {"domain":"spell_or_permanent","spell":"any","permanent":{"not":{"type":"Land"}}}.
 - Reanimate a creature from any graveyard with {"domain":"gy_permanent","filter":{"type":"Creature"}}. Use "own_gy_permanent" for yours. Return to hand requires "own_gy_card" or "own_gy_permanent". Exile can use "gy_card". Never add a separate spec or any_gy flag.
 - Omit "filter" for any object within the domain. Compose filters with {"and":[...]}, {"or":[...]} and {"not":...}. Each node has just one key. Example for a tapped creature an opponent controls with power at most three is {"domain":"creature","filter":{"and":["tapped",{"controlled_by":"opponent"},{"power":{"cmp":"le","value":3}}]}}.
-- Filter atoms are "any", "self", "attached_to_source", "paired_with_source", "token", "basic", "legendary", "historic", "colorless", "monocolored", "tapped", "attacking", "suspected", "dealt_damage_this_turn", "planeswalker", "permanent". Other predicates include {"type":"Artifact"}, {"subtype":"Equipment"}, {"basic_land_type":"Forest"}, {"color":"B"}, {"keyword":"flying"}, {"in_zone":"graveyard"}, {"controlled_by":"you"}, {"owned_by":"you"}.
+- Filter atoms are "any", "self", "attached_to_source", "paired_with_source", "token", "basic", "legendary", "historic", "colorless", "monocolored", "tapped", "attacking", "attacked_this_turn", "prepared", "suspected", "dealt_damage_this_turn", "planeswalker", "permanent". Other predicates include {"type":"Artifact"}, {"subtype":"Equipment"}, {"basic_land_type":"Forest"}, {"color":"B"}, {"keyword":"flying"}, {"in_zone":"graveyard"}, {"controlled_by":"you"}, {"owned_by":"you"}.
 - Compare "power", "toughness" or "mana_value" with "cmp" (eq, ne, lt, le, gt, ge) and "value". Values include integers, "x" when paid, "trigger_amount" when bound, "controller_life", "controller_hand_size", {"half_rounded_up":"controller_library_size"}, "controller_graveyard_size", "opponent_noncombat_damage_this_turn", "attacking_creature_count", {"source_counters":"charge"} or {"count_objects":{"type":"Artifact"}}. Counts use the battlefield.
-- An event object has a kind. enters_battlefield takes optional filter, controller and cast_only. leaves_battlefield, dies, sacrificed, counter_added, untaps, lose_control and tapped_for_mana take a filter. counter_added can specify a "counter" like "plus_one". Use "self" for the source. For other creatures dying use {"kind":"dies","filter":{"and":[{"type":"Creature"},{"not":"self"}]}}.
-- Use {"kind":"cast_spell","caster":"you","filter":{"or":[{"type":"Instant"},{"type":"Sorcery"}]},"include_copies":true} for magecraft. Use without_mana for free casts. For casts without copies use nth_this_turn, expend (a mana threshold) or origin ("outside_hand" or a zone). draw_card takes player and optional nth_this_turn. life_change takes player and change (gain, lose, pay). graveyard_move takes player, direction (entering, leaving) and optional filter.
+- An event object has a kind. enters_battlefield takes optional filter, controller, cast_only and once_per_batch. Attacks with per_player true counts distinct attacked players. Use {"kind":"library_action","action":"either","player":"you"} for scry or surveil. Use scry or surveil for only one. leaves_battlefield, dies, sacrificed, counter_added, untaps, lose_control and tapped_for_mana take a filter. counter_added can specify a "counter" like "plus_one". Use "self" for the source. For other creatures dying use {"kind":"dies","filter":{"and":[{"type":"Creature"},{"not":"self"}]}}.
+- Use {"kind":"cast_spell","caster":"you","filter":{"or":[{"type":"Instant"},{"type":"Sorcery"}]},"include_copies":true} for magecraft. Use without_mana for free casts. For casts without copies use nth_this_turn, expend (a mana threshold) or origin ("outside_hand", "prepared" or a zone). Set "amount":"mana_value" to bind trigger_amount to the spell’s mana value, including X. The default is mana_spent. draw_card takes player and optional nth_this_turn. life_change takes player and change (gain, first_gain, lose, pay). graveyard_move takes player, direction (entering, leaving) and optional filter.
 - Use {"kind":"deals_damage","source":"self","damage_kind":"combat","target":{"player":"any"}}. Damage kinds are either, combat and noncombat. exact_amount is optional. Use "one_or_more_creatures" for a single trigger per source regardless of how many creatures it damaged simultaneously. The event target is "any" to bind the damageable subject, {"creature":"any"} to bind the damaged creature and its controller, {"affected":"opponent"} to bind a player or {"player":"any"} for a player restriction alone. For a creature being dealt damage, omit source to observe the combined amount. Set source to a filter, including "any", to observe each source separately.
 - Use {"kind":"attacks","player":"you","attacker":"self"} per matching attacker. Omit attacker for one trigger per declaration. Optional fields are minimum, defending and first_time. Use {"kind":"step_begins","step":"upkeep","player":"any"} with upkeep, draw, first_main, postcombat_main, begin_combat or end_step. final_chapter takes player.
 - Use "treasure", "food", "clue", "blood" or "urza_construct" token presets for their abilities. A custom token gets only its listed abilities. Use "treasure_mana", "food_life", "clue_draw", "blood_filter" or a continuous_grant object in its "abilities" array. The grant uses the same filter, condition and modifications as a card static. An activation cost can use "sacrifice_matching":{"filter":FILTER,"count":3,"different_names":true}. Use "x" as count for any number.
@@ -2749,7 +2932,7 @@ Use a Quantity for amounts, counts and P/T. Besides the values above, use {"scal
 - "who" defaults to "controller". Use {"each":"opponent"}, {"each":"any"}, {"each":"affected_player"} or a domain object like {"domain":"player","player":"opponent"}. Only domain objects target. Use affected_player only where bound by the event. Only per-player amounts or counts with "who" can use "recipient_hand_size", "recipient_life_lost_this_turn" or "half_recipient_life_rounded_up". win_game requires one winner.
 - draw, mill and discard take "who" and "count". discard and sacrifice_choice may include a "filter". gain_life and lose_life take "who" and "amount". Use {"kind":"deal_damage","target":{"domain":"damageable"},"amount":3} or target "event_subject", "event_controller" or "affected_player" where bound. For simultaneous damage use deal_damage_each with "amount" and either or both of "players" (same syntax as who) and "objects" (a filter).
 - Use {"kind":"sequence","effects":[...]} for ordered instructions. "previous_count" reads the preceding instruction's total, including life actually lost or permanents destroyed. A moved object supplies "previous_power", "previous_mana_value" and "who":"previous_controller". A counterspell supplies previous_controller. Each mode and delayed trigger binds its own targets.
-- Use {"kind":"if","cond":{"compare":["controller_life","ge",30]},"then":...,"else":...}, {"kind":"may","effect":...} or {"kind":"modal","header":"Choose one","min_choices":1,"max_choices":1,"modes":[{"label":"Draw","effect":{"kind":"draw"}},...]}. The condition {"hand_contains":{"type":"Artifact"}} checks your hand at resolution. Only a top-level spell can have targeted modes. To do nothing use nop.
+- Use {"kind":"if","cond":{"compare":["controller_life","ge",30]},"then":...,"else":...}, {"kind":"may","effect":...} or {"kind":"modal","header":"Choose one","min_choices":1,"max_choices":1,"modes":[{"label":"Draw","effect":{"kind":"draw"}},...]}. The condition {"hand_contains":{"type":"Artifact"}} checks your hand at resolution. Announce targeted modes on a top-level spell or a top-level trigger. A trigger with targeted modes must choose a single mode. To do nothing use nop.
 - move_object takes "target" and "destination". Use destroy (optional cant_regenerate), exile, hand, sacrifice, flicker, tuck, bounce (also accepts spells) or reanimate (optional tapped). "source" and "source_in_graveyard" are untargeted sources. Use move_matching with "filter" and "destination" (destroy, exile, hand or sacrifice) for a group. Its "from_zone" defaults to "battlefield" or can be {"graveyards":{"each":"any"}}. Use counter_spell with "target":{"domain":"spell"} and optional "unless_pay".
 - create_token takes "who", "token", "count". For simultaneous tokens use {"kind":"create_tokens","tokens":["food","clue"]}. Use {"kind":"investigate","count":1} for investigate. create_copy copies the source or a permanent "target" with optional "base_pt":[1,1], "tapped" and "nonlegendary". search_library takes "who", "filter", "to_zone", integer "count", and booleans "reveal", "optional", "tapped", "to_top". Use look_at with "action":"scry" or "surveil" and integer "count", or "action":"choose_from_top", "look":3,"take":1,"rest":"bottom" or "graveyard". Use choose_cards with "who", "from_zone":"hand", "filter", "min", "max", "destination":"library_top" or "library_bottom" and a clear "prompt". For min 0 and max 1 optionally name the "decline" choice.
 - For add_counters, tap_or_untap and apply_continuous use a "target" domain object, {"matching":"self"} or {"matching":FILTER}. Supply "counter" and "count", "action":"tap" or "untap" with optional "up_to", or "mods" and "duration":"until_end_of_turn" respectively. attach_self takes "action":"equip" or "reconfigure". change_control accepts "action":"take", a permanent "target" and "duration":"permanent" or "until_end_of_turn".
@@ -2757,6 +2940,10 @@ Use a Quantity for amounts, counts and P/T. Besides the values above, use {"scal
 - Optional life payments on triggers use "optional_payment":{"kind":"controller_may_pay_life_to_resolve","amount":"trigger_amount"} with a bound amount, or a fixed amount.
 - {"kind":"schedule_delayed_trigger","step":"upkeep","whose":"any","controller":"controller","label":"Delayed draw","body":{"kind":"draw"}}. Optionally require "source_zone":"graveyard" or "battlefield". exile_impulse takes integer "count", optional "free_cast" and "duration" ("until_end_of_turn", "until_end_of_next_turn", "starting_next_turn" or "while_in_zone"). Omit duration to exile without permission. grant_play_permission takes "cards" (own_gy_card domain, "exiled_source" after moving the source, or {"from_graveyards":FILTER}), "duration", "lands" (true to also permit land plays), "free_cast" and "stack_exit" (normal, exile_on_exit or exile_instead_of_graveyard).
 - Use {"kind":"grant_next_cast_keyword","keyword":"improvise"} for the next spell this turn. A reflexive_sacrifice takes "filter", "count" (integer or "x"), "label" and "body". The body chooses its own targets after the sacrifice and may use trigger_amount.
+- To copy a spell use {"kind":"copy_spell","spell":"event_spell","count":1} on a cast trigger, or replace event_spell with a {"domain":"spell","filter":FILTER} target. For next-spell triggers use "next_cast_this_turn":FILTER instead of step. Use "tapped_for_mana_this_turn":FILTER with a fixed add_mana body, or "combat_damage_this_combat":FILTER for a targeted combat damage listener.
+- For a casting permission during resolution use {"kind":"cast_now","from_zone":"hand","filter":"permanent","cost":"{0}"}. With "from_zone":"reveal_top", put_lands true puts a revealed land onto the battlefield. For a copied attacking creature use {"kind":"create_copy","attacking_other_opponents":true,"tapped":true}.
+- Use {"one_or_two":{"domain":"creature"}} for one or two creature targets, "up_to":2 for move_object from your graveyard to hand, and "previous_cards" for move_matching after mill. Choose_cards can also discard from hand or sacrifice from the battlefield. Use "previous_decliners" as the recipient for players who declined.
+- Other quantities include commander_casts, creatures_died_this_turn, smallest_hand_size and {"count_colors":FILTER}, count_basic_land_types, count_distinct_names or count_graveyard. Use {"resolution_number":2} as an if condition in a permanent trigger. Use flip_coin followed by previous_count for a won flip.
 - Other instructions include shuffle, extra_turn (who), extra_combat, prevent_damage (scope "all_combat"), prevent_life_gain (player), roll_die (sides), set_max_hand_size (optional limit), win_game (who), add_player_counters (who, counter "rad" or "experience", count), pair and redirect. Use require_target with "target" only for an explicit target that no other instruction consumes.
 
 For statics use Continuous_grant, Cost_modifier and the other Static_def kinds in lower case.
@@ -2764,6 +2951,8 @@ For statics use Continuous_grant, Cost_modifier and the other Static_def kinds i
 - Other mods include {"kind":"set_types_and_subtypes","types":["Creature"],"subtypes":["Insect"]}, {"kind":"set_colors","colors":[]}, "remove_all_abilities", "cant_block", "cant_be_blocked", "switch_pt", {"kind":"grant_ability","ability":{"kind":"tap_for_mana","mana":"C"}}, {"kind":"add_type","type":"Artifact"}, {"kind":"add_subtype","subtype":"Elf"}, {"kind":"add_color","color":"G"}, {"kind":"become_basic_land","type":"Mountain"} and {"kind":"add_basic_land_type","type":"Swamp"}.
 - Other granted abilities are "equip_zero", "switch_power_toughness", {"kind":"untap_and_modify_pt","mana":"{3}","power":2,"toughness":2}, {"kind":"draw_on_damage_to_player","label":"Draw","count":1} and {"kind":"prevent_combat_damage_and_draw","label":"Prevent and draw"}.
 - {"kind":"cost_modifier","filter":{"or":[{"type":"Instant"},{"type":"Sorcery"}]},"delta":-1,"applies_to":"you"}. Positive delta increases costs. Use grant_cast_keyword with filter, applies_to and keyword "flash", "affinity" or "improvise". enters_tapped, untap_on_others_steps and cant_be_countered take a filter. attack_tax takes amount and optional planeswalkers. max_hand_size takes applies_to and optional limit (omit for unlimited). play_from_top takes cond, filter, lands and pay_life. enters_with_counters takes counter and count.
+- Spell statics include {"kind":"additional_spell_triggers","filter":FILTER}, {"kind":"additional_copies","count":1} and grant_cast_keyword with keyword "storm". For lands entering untapped use {"kind":"enters_untapped","filter":FILTER}. Also available are opening_hand_battlefield, spend_as_any_color and {"kind":"retain_mana","mana":"R"}.
+- Mana outputs include {"kind":"produce_colors","colors":["U","R"],"all":true,"activation_generic":2}, {"kind":"colors_among","filter":{"controlled_by":"you"}} and chosen_color after a white, blue, black, red, green entry choice. Use tap_for_any_color as a granted ability.
 - For an entry choice use {"kind":"choose_on_entry","choices":["Sun","Moon"]}. Refer to it in a trigger's "condition" with {"kind":"chosen_mode","index":0} for Sun or index 1 for Moon. Use one choices list per face. For a Saga use one {"kind":"saga_chapters","chapters":[...]} with one Core_effect per chapter, in order. channel_reduction takes an amount.
 - Use {"kind":"replace_tokens","subtypes":["Food"],"instead":["food","clue"]} for token replacement, {"kind":"activation_cost_modifier","filter":{"type":"Artifact"},"reduction":1,"minimum":1} for generic activation discounts.
 - Static kinds with no other fields are must_attack, must_block, must_be_blocked, sacrifice_when_unattached, extra_modes_with_commander, double_own_life_gain, skip_opp_extra_turns, doesnt_untap_in_untap_step, enters_under_opp_control and replace_graveyard_with_exile.

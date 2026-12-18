@@ -22,6 +22,7 @@ module Modification = struct
     | Copy_oracle of Card.Oracle_card.t
     | Set_controller of Seat.t
     | Override_name of string
+    | Remove_legendary
     | Add_type of Card.Card_type.t
     | Add_subtype of Subtype.t
     | Set_types_and_subtypes of
@@ -48,6 +49,7 @@ module Modification = struct
     | Copy_oracle _ -> L1_copy
     | Set_controller _ -> L2_control
     | Override_name _ -> L3_text
+    | Remove_legendary
     | Add_type _
     | Add_subtype _
     | Set_types_and_subtypes _
@@ -169,6 +171,7 @@ let apply_modification ~extra_defs ~obj (c : Evaluated_characteristics.t) (m : M
       { obj with copy_of = Some (Printed_characteristics.of_oracle oracle) }
   | Set_controller seat -> { c with controller = seat }
   | Override_name name -> { c with name }
+  | Remove_legendary -> { c with is_legendary = false }
   | Add_type ct ->
     if List.mem c.types ct ~equal:Card.Card_type.equal
     then c

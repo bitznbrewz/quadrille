@@ -131,6 +131,7 @@ export interface VisibleObject {
   controller: Seat;
   zone: Zone;
   tapped: boolean;
+  prepared_spell: string | null;
   does_not_untap: boolean;
   face_down: boolean;
   active_face: number;
@@ -404,6 +405,35 @@ export interface RulesLegalChoice {
   index: number;
   kind: RulesLegalChoiceKind;
   description: string;
+}
+
+// Additional costs append bracketed annotations to the spell's name.
+export function isPreparedCast(kind: RulesLegalChoice['kind'], spell?: string | null): boolean {
+  return !!spell && kind[0] === 'Cast_spell'
+    && (kind[1].card_name === spell || kind[1].card_name.startsWith(`${spell} [`));
+}
+
+// A single permanent may offer both a prepared spell and one or more
+// activations. Keep all choices in the picker, with CAST taking precedence.
+export function rulesPlayLabels(
+  choices: readonly RulesLegalChoice[],
+  battlefield: readonly VisibleObject[],
+): Map<number, string> {
+  const prepared = new Map(battlefield.map((o) => [o.id, o.prepared_spell]));
+  const labels = new Map<number, string>();
+  for (const { kind } of choices) {
+    if (kind[0] === 'Play_land') {
+      labels.set(kind[1].card_id, 'LAND');
+    } else if (kind[0] === 'Cast_spell') {
+      const { card_id } = kind[1];
+      if (!prepared.has(card_id) || isPreparedCast(kind, prepared.get(card_id))) {
+        labels.set(card_id, 'CAST');
+      } else if (!labels.has(card_id)) {
+        labels.set(card_id, 'ACT');
+      }
+    }
+  }
+  return labels;
 }
 
 export type OpeningHandStage = ['Decide'] | ['Bottom'];

@@ -660,16 +660,30 @@ let resume_combat_choice t seat (choice : C.choice) indices =
 (* Phase & Turn Progression *)
 (* ========================================================================= *)
 
-let empty_all_pools_between_steps t =
-  Array.iter t.players ~f:(fun p -> Mana_pool.empty_between_steps p.mana_pool)
+(* Retention depends on the current controller and abilities at each
+   boundary. Mana already marked "until end of turn" is never duplicated. *)
+let empty_pools t ~end_of_turn =
+  let keep = ref [] in
+  iter_statics t ~eval:(evaluate_battlefield t) ~f:(fun ctx -> function
+    | Mana_rule (`Retain symbol) ->
+      let pool = (player t ctx.controller).mana_pool in
+      keep := (pool, symbol, Mana_pool.get pool symbol) :: !keep
+    | _ -> ());
+  Array.iter t.players ~f:(fun p ->
+    if end_of_turn then Mana_pool.empty_end_of_turn p.mana_pool
+    else Mana_pool.empty_between_steps p.mana_pool);
+  List.iter !keep ~f:(fun (pool, symbol, before) ->
+    Mana_pool.add pool symbol (before - Mana_pool.get pool symbol))
 ;;
+
+let empty_all_pools_between_steps t = empty_pools t ~end_of_turn:false
 
 (* CR 701.15a, 800.4m. This boundary also exists for the turn a
    departed player would have taken. *)
 let expire_for_turn t seat =
   t.delayed_triggers <- List.filter t.delayed_triggers ~f:(fun delayed ->
     match delayed.event with
-    | Step _ -> true
+    | Next_cast_this_turn _ | Tapped_for_mana_this_turn _ | Combat_damage_this_combat _ | Step _ -> true
     | Attacks_until_next_turn _ -> not (Seat.equal delayed.trigger.controller seat));
   List.iter t.battlefield ~f:(fun id ->
     let o = obj_exn t id in
@@ -757,8 +771,10 @@ let end_turn_effects t =
 ;;
 
 let finish_turn t =
+  t.delayed_triggers <- List.filter t.delayed_triggers ~f:(fun d ->
+    match d.event with Next_cast_this_turn _ | Tapped_for_mana_this_turn _ | Combat_damage_this_combat _ -> false | _ -> true);
+  empty_pools t ~end_of_turn:true;
   Array.iter t.players ~f:(fun p ->
-    Mana_pool.empty_end_of_turn p.mana_pool;
     p.cards_drawn_this_turn <- 0;
     p.extra_land_drops_this_turn <- 0;
     p.attacked_this_turn <- false;
@@ -774,6 +790,8 @@ let finish_turn t =
     p.noncombat_damage_dealt_to_opps_this_turn <- 0);
   t.damage_pairs_this_turn <- Int.Map.empty;
   t.permanents_to_graveyard_this_turn <- 0;
+  t.creatures_died_this_turn <- 0;
+  t.ability_resolutions <- Int.Map.empty;
   t.total_spells_cast_this_turn <- 0;
   (* @deterministic-order-ok: independent in-place per-object counter reset *)
   Hashtbl.iter t.objects ~f:(fun o ->
@@ -795,6 +813,7 @@ let finish_turn t =
        | Starting_next_turn -> { grant with duration = While_in_zone }
        | Until_end_of_next_turn | Until_end_of_turn | While_in_zone -> grant);
      t.active_seat <- next_seat;
+     (player t next_seat).turns_taken <- (player t next_seat).turns_taken + 1;
      t.priority_seat <- next_seat;
      t.phase <- Untap;
      t.consecutive_passes <- 0;
@@ -867,6 +886,8 @@ let advance_phase t =
       (* CR 511.3, 500.8. No attacker or blocker survives the end of
          combat. Turn-long prevention also applies to any extra combat. *)
       if Phase.equal t.phase End_combat then (
+        t.delayed_triggers <- List.filter t.delayed_triggers ~f:(fun d ->
+          match d.event with Combat_damage_this_combat _ -> false | _ -> true);
         t.combat <- { (empty_combat ()) with
           prevent_all_combat_damage = t.combat.prevent_all_combat_damage };
         if t.extra_combats > 0 then (
@@ -922,6 +943,9 @@ let advance_phase t =
          run_sbas_and_flush t
        | Begin_combat ->
          fire_step t Begin_combat;
+         run_sbas_and_flush t
+       | End_combat ->
+         fire_step t End_combat;
          run_sbas_and_flush t
        | End_step ->
          fire_step t End_step;

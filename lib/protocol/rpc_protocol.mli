@@ -81,7 +81,8 @@ end
     Version 2 added structured deal intents and verdicts. [submit_speech_rpc]
     stays at v2. [join_seat_rpc] v3 includes public announcements and additional
     targets in the seat view. Version 4 tracks casts and damage separately for each
-    commander and includes emblems. Clients with older response layouts fail with a
+    commander and includes emblems. Version 5 adds prepared spells to battlefield
+    views. Clients with older response layouts fail with a
     version error. Bump this version whenever [Server_message.t] changes. *)
 val join_seat_rpc
   : ( Seat.t option * string

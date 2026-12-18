@@ -16,7 +16,7 @@ let identities filename =
       let def = Option.get (Dsl.lookup_by_name name) in
       match def.faces with
       | Transforming back -> add back.oracle.name
-      | Split { other; _ } | Modal_spell other | Adventure other -> add other.name
+      | Split { other; _ } | Modal_spell other | Adventure other | Prepare other -> add other.name
       | Modal_land side -> add side.name
       | Single | Disguisable _ -> ())
     (Dsl.registered_card_names ());

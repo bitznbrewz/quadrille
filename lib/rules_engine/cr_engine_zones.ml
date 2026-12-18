@@ -17,13 +17,14 @@ let queue_trigger
   ~controller
   ~label
   ?(subject = None)
-  ?storm_spell
+  ?event_spell
   ?(intervening_if = Dsl.Trigger_condition.Always)
   ?(trigger_amount = 0)
   ?(affected_seat = None)
   ?(optional_payment = None)
   ?(is_chapter = false)
   ?(triggered_by_trigger = false)
+  ?ability_index
   ?delay
   ?source_visit
   eff
@@ -32,8 +33,8 @@ let queue_trigger
      or other parts of the same effect can move them. *)
   let permanent id = Event_permanent (track_source (obj_exn t id)) in
   let subject =
-    match storm_spell with
-    | Some item -> Some (Storm_spell item)
+    match event_spell with
+    | Some (item, keyword) -> Some (Event_spell (item, keyword))
     | None ->
       Option.map subject ~f:(function
         | Action.Target.Permanent id -> permanent id
@@ -44,6 +45,7 @@ let queue_trigger
      { source = Option.value_or_thunk source_visit ~default:(fun () -> track_source (obj_exn t source_id))
      ; is_chapter
      ; triggered_by_trigger
+     ; ability_index
      ; controller
      ; label
      ; subject
@@ -67,6 +69,12 @@ let check_ward_trigger t ~caster ~target ~stack_id =
     (match Map.find eval tid with
      | Some ev when not (Seat.equal ev.controller caster) ->
        List.iter ev.keywords ~f:(function
+         | Ward_life life ->
+           queue_trigger t ~source_id:tid ~source_name:ev.name ~controller:ev.controller
+             ~label:(sprintf "%s Ward — pay %d life" ev.name life)
+             ~subject:(Some (Stack_item stack_id)) ~affected_seat:(Some caster)
+             ~optional_payment:(Some (Affected_player_may_pay_life_to_prevent life))
+             (Core (Counter_spell { target = `Event_stack_item; unless_pay = None }))
          | Ward n ->
            queue_trigger
              t
@@ -135,6 +143,9 @@ let check_condition t ~eval ~(obj : Cr_object.t) ~controller ~trigger_amount ~af
   in
   match condition with
   | Always -> true
+  | Check condition ->
+    let ctx = filter_context t ~eval:(eval ()) ~controller ~source:obj ?affected:affected_seat ~trigger_amount in
+    static_condition ctx ~value:(fun q -> Eval_filter.quantity ctx ~controller q) condition
   | Controllers_turn -> Seat.equal t.active_seat controller
   | Controller_attacked -> (player t controller).attacked_this_turn
   | Controller_cast_creature_and_noncreature ->
@@ -291,6 +302,8 @@ let fire_matching_triggers
   ?(affected_seat = None)
   ?(event_subject = None)
   ?casting
+  ?spell_event
+  ?(additional_triggers = 0)
   ()
   =
   let observers =
@@ -347,19 +360,30 @@ let fire_matching_triggers
           if trig.once_per_turn
           then obj.triggered_this_turn <- Set.add obj.triggered_this_turn index;
           let uses_subject = evolve || Dsl.Effect.uses_event_subject trig.body in
-          queue_trigger
-            t
-            ~source_id:id
-            ~source_name:ev.name
-            ~controller:ev.controller
-            ~label:trig.label
-            ~subject:(if uses_subject then event_subject else None)
-            ~intervening_if:trig.condition
-            ~trigger_amount
-            ~affected_seat
-            ~optional_payment:trig.optional_payment
-            ~triggered_by_trigger:(match trig.event with Final_chapter _ -> true | _ -> false)
-            trig.body))
+          let extra =
+            match spell_event with
+            | Some (item : stack_item)
+              when not on_stack && not trig.once_per_turn
+                   && Seat.equal item.controller ev.controller -> additional_triggers
+            | _ -> 0
+          in
+          for _ = 0 to extra do
+            queue_trigger
+              t
+              ?event_spell:(if uses_subject then Option.map spell_event ~f:(fun item -> item, None) else None)
+              ~source_id:id
+              ~source_name:ev.name
+              ~controller:ev.controller
+              ~label:trig.label
+              ~ability_index:index
+              ~subject:(if uses_subject then event_subject else None)
+              ~intervening_if:trig.condition
+              ~trigger_amount
+              ~affected_seat
+              ~optional_payment:trig.optional_payment
+              ~triggered_by_trigger:(match trig.event with Final_chapter _ -> true | _ -> false)
+              trig.body
+          done))
     | _ -> ())
 ;;
 
@@ -399,7 +423,7 @@ let fire_sacrificed t ~before (obj : Cr_object.t) =
   let p = player t ev.controller in
   p.sacrificed_this_turn <- ev.subtypes :: p.sacrificed_this_turn;
   fire_object_event t ~eval:before obj
-    ~filter_of:(function Sacrificed filter -> Some filter | _ -> None) ()
+    ~filter_of:(function Object_action (`Sacrificed, filter) -> Some filter | _ -> None) ()
 ;;
 
 (* CR 603.2c. One occurrence per object, after every member of the
@@ -412,7 +436,7 @@ let add_counters t objects kind n =
 
 let fire_lose_control t ~eval obj =
   fire_object_event t ~eval obj
-    ~filter_of:(function Lose_control filter -> Some filter | _ -> None) ()
+    ~filter_of:(function Object_action (`Lose_control, filter) -> Some filter | _ -> None) ()
 ;;
 
 let delayed_eligible t (delayed : Delayed_trigger.t) =
@@ -452,31 +476,116 @@ let fire_step t step =
       | _ -> false) ()
 ;;
 
-let fire_spell t ~caster ~is_copy (plan : Dsl.Cast_plan.t) =
+let fire_spell t ~(item : stack_item) ~spent =
+  let caster = item.controller in
+  let plan, is_copy =
+    match item.kind with
+    | Spell { plan; origin = Cast_card | Cast_copy _ } -> plan, false
+    | Spell { plan; origin = Spell_copy } -> plan, true
+    | _ -> assert false
+  in
   let obj, ev = spell_characteristics t ~controller:caster plan in
-  let spent = if is_copy then 0 else obj.mana_spent_total in
+  let eval = evaluate_battlefield t in
+  let additional_triggers = ref 0 in
+  iter_statics t ~eval ~f:(fun ctx -> function
+    | Additional_spell_triggers filter
+      when Seat.equal ctx.controller caster && Eval_filter.matches ctx filter obj ev ->
+      Int.incr additional_triggers
+    | _ -> ());
+  let prepared =
+    match plan.face.kind with
+    | Prepared_spell -> true
+    | _ -> false
+  in
   let p = player t caster in
   let previous = p.mana_spent_casting_this_turn in
   p.mana_spent_casting_this_turn <- previous + spent;
-  if not is_copy && Evaluated_characteristics.is_creature ev
+  if (not is_copy) && Evaluated_characteristics.is_creature ev
   then p.creature_spells_cast_this_turn <- p.creature_spells_cast_this_turn + 1;
-  fire_matching_triggers t ~eval:(evaluate_battlefield t)
-    ?casting:(Option.some_if (not is_copy) (obj, ev))
-    ~trigger_amount:spent ~affected_seat:(Some caster)
+  (* A delayed ability is independent of the permanent that made it. Only an actual cast
+     consumes a next-spell trigger. *)
+  if not is_copy
+  then (
+    let due, waiting =
+      List.partition_tf t.delayed_triggers ~f:(fun d ->
+        match d.event with
+        | Next_cast_this_turn filter ->
+          let tr = d.trigger in
+          let ctx =
+            filter_context
+              ~source:(filter_source t tr.source)
+              t
+              ~eval
+              ~controller:tr.controller
+          in
+          Eval_filter.player ctx d.whose caster && Eval_filter.matches ctx filter obj ev
+        | _ -> false)
+    in
+    t.delayed_triggers <- waiting;
+    List.iter due ~f:(fun d ->
+      if delayed_eligible t d
+      then
+        t.pending_triggers
+        <- { d.trigger with subject = Some (Event_spell (item, None)) }
+           :: t.pending_triggers));
+  fire_matching_triggers
+    t
+    ~eval
+    ~spell_event:item
+    ~additional_triggers:!additional_triggers
+    ?casting:(Option.some_if ((not is_copy) && not prepared) (obj, ev))
+    ~trigger_amount:spent
+    ~affected_seat:(Some caster)
+    ~amount_for:(fun _ -> function
+      | Cast_spell { amount = `Mana_value; _ } -> ev.mana_value
+      | _ -> spent)
     ~matches:(fun ctx -> function
-      | Cast_spell { caster = who; filter; nth_this_turn; origin; expend; without_mana; include_copies } ->
-        (not is_copy || include_copies)
+      | Cast_spell
+          { caster = who
+          ; filter
+          ; nth_this_turn
+          ; origin
+          ; expend
+          ; without_mana
+          ; include_copies
+          ; _
+          } ->
+        ((not is_copy) || include_copies)
         && (match origin with
             | `Anywhere -> true
-            | `Outside_hand -> not is_copy && not (Zone.equal plan.from_zone Hand)
-            | `From zone -> not is_copy && Zone.equal plan.from_zone zone)
-        && Option.value_map expend ~default:true ~f:(fun n -> previous < n && n <= previous + spent)
-        && (not without_mana || spent = 0)
-        && Option.value_map nth_this_turn ~default:true
-             ~f:(fun nth -> not is_copy && (player t caster).spells_cast_this_turn = nth)
+            | `Prepared -> (not is_copy) && prepared
+            | `Outside_hand -> (not is_copy) && not (Zone.equal plan.from_zone Hand)
+            | `From zone -> (not is_copy) && Zone.equal plan.from_zone zone)
+        && Option.value_map expend ~default:true ~f:(fun n ->
+          previous < n && n <= previous + spent)
+        && ((not without_mana) || spent = 0)
+        && Option.value_map nth_this_turn ~default:true ~f:(fun nth ->
+          (not is_copy) && (player t caster).spells_cast_this_turn = nth)
         && Eval_filter.player ctx who caster
-        && Eval_filter.matches { ctx with x = Option.value plan.chosen_x ~default:0 } filter obj ev
-      | _ -> false) ()
+        && Eval_filter.matches
+             { ctx with x = Option.value plan.chosen_x ~default:0 }
+             filter
+             obj
+             ev
+      | _ -> false)
+    ();
+  !additional_triggers
+;;
+
+let fire_library_action t ~controller ~surveil =
+  fire_matching_triggers
+    t
+    ~eval:(evaluate_battlefield t)
+    ~matches:(fun ctx -> function
+      | Library_action (action, who) ->
+        Eval_filter.player ctx who controller
+        &&
+          (match action with
+          | `Either -> true
+          | `Scry -> not surveil
+          | `Surveil -> surveil)
+      | _ -> false)
+    ()
 ;;
 
 let fire_attacks t ~controller attacks =
@@ -499,7 +608,7 @@ let fire_attacks t ~controller attacks =
        generates a separate trigger bound to that battlefield visit. *)
     List.iter t.delayed_triggers ~f:(fun delayed ->
       match delayed.event with
-      | Step _ -> ()
+      | Step _ | Next_cast_this_turn _ | Tapped_for_mana_this_turn _ | Combat_damage_this_combat _ -> ()
       | Attacks_until_next_turn { include_planeswalkers } ->
         let tr = delayed.trigger in
         if (include_planeswalkers || defending_player attack)
@@ -519,8 +628,8 @@ let fire_attacks t ~controller attacks =
           ~label:("Create " ^ token.name)
           (Core (Create_token { who = Controller; tokens = `Batch [ token ]; count = Const 1 }))
       | _ -> ());
-    fire_matching_triggers t ~eval ~matches:(fun ctx -> function
-      | Attacks { attacker = Some filter; player; minimum; first_time; defending } ->
+    fire_matching_triggers t ~eval ~affected_seat:(Some attack.defender) ~matches:(fun ctx -> function
+      | Attacks { attacker = Some filter; player; minimum; first_time; defending; _ } ->
         (not first_time || first)
         && Eval_filter.player ctx player controller
         && Option.value_map defending ~default:true ~f:(fun who ->
@@ -528,12 +637,22 @@ let fire_attacks t ~controller attacks =
         && count ctx defending >= minimum
         && Eval_filter.matches ctx filter obj ev
       | _ -> false) ());
+  List.filter attacks ~f:defending_player
+  |> List.map ~f:(fun attack -> attack.defender)
+  |> List.stable_dedup ~compare:Seat.compare
+  |> List.iter ~f:(fun defender ->
+    fire_matching_triggers t ~eval ~affected_seat:(Some defender) ~matches:(fun ctx -> function
+      | Attacks { attacker = None; per_player = true; player; defending; minimum; _ } ->
+        Eval_filter.player ctx player controller
+        && Option.value_map defending ~default:true ~f:(fun who -> Eval_filter.player ctx who defender)
+        && count ctx defending >= minimum
+      | _ -> false) ());
   fire_matching_triggers t ~eval ~affected_seat:(Some controller)
     ~amount_for:(fun ctx -> function
       | Attacks { attacker = None; defending; _ } -> count ctx defending
       | _ -> 0)
     ~matches:(fun ctx -> function
-      | Attacks { attacker = None; player; minimum; defending; _ } ->
+      | Attacks { attacker = None; per_player = false; player; minimum; defending; _ } ->
         Eval_filter.player ctx player controller && count ctx defending >= minimum
       | _ -> false) ()
 ;;
@@ -602,7 +721,10 @@ let fire_life_change t seat kind amount =
   fire_matching_triggers t ~eval:(evaluate_battlefield t) ~trigger_amount:amount
     ~affected_seat:(Some seat) ~matches:(fun ctx -> function
       | Life_change (who, change) ->
-        Poly.equal kind change && Eval_filter.player ctx who seat
+        (Poly.equal kind change ||
+         (Poly.equal change `First_gain && Poly.equal kind `Gain &&
+          (player t seat).life_gained_this_turn = amount))
+        && Eval_filter.player ctx who seat
       | _ -> false) ()
 ;;
 
@@ -731,18 +853,23 @@ let apply_entry_control t (obj : Cr_object.t) =
 
 (* CR 603.6a. Tokens and cards see the same battlefield, including the
    entrant's power after continuous effects. "Another" excludes the source. *)
-let entered t (obj : Cr_object.t) ~was_cast =
+let entered t (obj : Cr_object.t) ~was_cast ~earlier =
   let eval = evaluate_battlefield t in
   let entrant = Map.find_exn eval obj.id in
+  if has_static t entrant (Entry Prepared) then set_prepared t obj true;
   (* CR 122.6. Entering with counters is putting counters on the object.
      Wait for the whole group, including its static effects, to be present. *)
   if not (Map.is_empty obj.counters) then fire_counter_added t obj (Map.to_alist obj.counters);
   fire_matching_triggers t ~eval ~affected_seat:(Some entrant.controller) ~event_subject:(Some (Permanent obj.id))
     ~matches:(fun ctx -> function
-      | Enters_battlefield { controller; filter; cast_only } ->
-        (not cast_only || was_cast)
-        && Eval_filter.player ctx controller entrant.controller
-        && Eval_filter.matches ctx filter obj entrant
+      | Enters_battlefield { controller; filter; cast_only; once_per_batch } ->
+        let matches (obj : Cr_object.t) was_cast =
+          let ev = Map.find_exn eval obj.id in
+          (not cast_only || was_cast) && Eval_filter.player ctx controller ev.controller
+          && Eval_filter.matches ctx filter obj ev
+        in
+        matches obj was_cast
+        && not (once_per_batch && List.exists earlier ~f:(fun (o, cast) -> matches o cast))
       | _ -> false) ();
   if Evaluated_characteristics.is_creature entrant then
   List.iter t.battlefield ~f:(fun id ->
@@ -756,6 +883,12 @@ let entered t (obj : Cr_object.t) ~was_cast =
       queue_trigger t ~source_id:id ~source_name:ev.name ~controller:ev.controller
         ~label:"Soulbond" ~subject:(Some (Permanent obj.id)) (Core (Pair `Event_subject))
     | _ -> ())
+;;
+
+let entered_together t entries =
+  ignore (List.fold entries ~init:[] ~f:(fun earlier ((obj, was_cast) as pair) ->
+    entered t obj ~was_cast ~earlier;
+    pair :: earlier) : (Cr_object.t * bool) list)
 ;;
 
 (* CR 603.6a, 613.7m. Prepare replacements for every entrant, then
@@ -781,7 +914,7 @@ let place_entries t entries =
     List.iter entry.extra_counters ~f:(fun (k, n) -> Cr_object.add_counters obj k n);
     t.battlefield <- obj.id :: t.battlefield);
   List.iter entries ~f:(fun entry -> apply_entry_control t (object_of entry));
-  List.iter entries ~f:(fun entry -> entered t (object_of entry) ~was_cast:entry.was_cast)
+  entered_together t (List.map entries ~f:(fun entry -> object_of entry, entry.was_cast))
 ;;
 
 let describe_entry t (entry : Z.entry) =
@@ -829,8 +962,16 @@ let rec prepare_entries t (batch : Z.batch) =
          in
          order_entries t { groups; announced = []; ordered_rev = [] }))
 
-and finish_entry t (batch : Z.batch) entry =
-  prepare_entries t { batch with prepared_rev = entry :: batch.prepared_rev }
+and finish_entry t (batch : Z.batch) (entry : Z.entry) =
+  (* CR 616.1. The controller may order a tap replacement before or
+     after an untap replacement. A plain instruction to put the card
+     onto the battlefield tapped isn't a competing replacement. *)
+  if entry.untap_replacement && entry.tapped then
+    choose_one ~replacement:(Entry entry.request.card) t entry.entering_controller
+      ("Order entry effects for " ^ Cr_object.name (obj_exn t entry.request.card))
+      [ "Enter untapped"; "Enter tapped" ]
+      (Zone_choice (Entry_tap_order (batch, entry)))
+  else prepare_entries t { batch with prepared_rev = entry :: batch.prepared_rev }
 
 and prepare_entry t batch (request : Z.entrant) ~controller_chosen =
   let { Z.card; controller; attach_to; force_tapped; back_land } = request in
@@ -866,12 +1007,23 @@ and prepare_entry t batch (request : Z.entrant) ~controller_chosen =
   let eff_types, removed = entrant.types, entrant.abilities_removed in
   let etb_cond = if removed then Dsl.Land_etb_condition.Always_untapped else etb_cond in
   let eval = evaluate_battlefield t in
+  let untap = ref false in
+  let entering = { obj with zone = Battlefield; controller } in
+  let check_untap ctx (rule : Dsl.Static_def.t) =
+    match rule with
+    | Entry (Untapped f) when Eval_filter.matches ctx f entering entrant -> untap := true
+    | _ -> ()
+  in
+  iter_statics t ~eval ~f:check_untap;
+  List.iter def.statics ~f:(check_untap (filter_context ~source:entering t ~eval ~controller));
   let base_tapped =
-    force_tapped
+    (force_tapped && not !untap)
     ||
     match etb_cond with
     | Always_untapped | Untapped_if_reveal _ | Shock_pay_2_life | Bolt_pay_3_life -> false
     | Always_tapped -> true
+    | Untapped_first_turns n ->
+      not (Seat.equal controller t.active_seat) || (player t controller).turns_taken > n
     | Untapped_if_two_or_more_opponents ->
       List.length (opponents_in_game t controller) < 2
     | Untapped_if_two_or_more_other_lands ->
@@ -922,6 +1074,7 @@ and prepare_entry t batch (request : Z.entrant) ~controller_chosen =
   let entry : Z.entry =
     { request
     ; entering_controller = final_ctrl
+    ; untap_replacement = !untap
     ; back_face = Option.some_if (Option.is_some back_land) face
     ; was_cast
     ; tapped = tapped_for_other_reason
@@ -933,7 +1086,7 @@ and prepare_entry t batch (request : Z.entrant) ~controller_chosen =
   let replacement = Entry obj.id in
   if (not controller_chosen)
      && (not removed)
-     && List.mem def.statics Enters_under_opp_control ~equal:Dsl.Static_def.equal
+     && List.mem def.statics (Entry Under_opponent_control) ~equal:Dsl.Static_def.equal
   then (
     let opponents = opponents_in_game t controller in
     choose_one
@@ -1169,6 +1322,8 @@ let return_linked_exiles t sources =
    before the death, including sources that die in the same event. *)
 let death_triggers t ~before (dying : Cr_object.t) =
   t.permanents_to_graveyard_this_turn <- t.permanents_to_graveyard_this_turn + 1;
+  if Evaluated_characteristics.is_creature (Map.find_exn before dying.id)
+  then t.creatures_died_this_turn <- t.creatures_died_this_turn + 1;
   fire_object_event t ~eval:before dying
     ~filter_of:(function Dies filter -> Some filter | _ -> None) ()
 ;;
@@ -1531,7 +1686,7 @@ let command_zones t (round : Z.commanders) =
     in
     let batch = { round.moves with cards } in
     if not
-         (batch.revealed
+         (batch.order_graveyard
           && order_graveyards
                t
                { action = Move batch
@@ -1542,7 +1697,7 @@ let command_zones t (round : Z.commanders) =
     then commit_moves t batch []
 ;;
 
-let move_cards_internal t ~to_top ~is_cost ~revealed moves =
+let move_cards_internal t ~to_top ~is_cost ~revealed ~order_graveyard moves =
   let candidates =
     List.concat_map moves ~f:(fun ((obj : Cr_object.t), (zone : Zone.t)) ->
       match obj.zone, zone with
@@ -1564,19 +1719,19 @@ let move_cards_internal t ~to_top ~is_cost ~revealed moves =
   let cards = List.map moves ~f:(fun (obj, zone) -> obj.id, zone) in
   command_zones
     t
-    { moves = { cards; to_top; is_cost; revealed }
+    { moves = { cards; to_top; is_cost; revealed; order_graveyard }
     ; candidates
     ; announced = []
     ; selected = []
     }
 ;;
 
-let move_cards t ?(to_top = true) ?(is_cost = false) moves =
-  move_cards_internal t ~to_top ~is_cost ~revealed:false moves
+let move_cards t ?(to_top = true) ?(is_cost = false) ?(order_graveyard = false) moves =
+  move_cards_internal t ~to_top ~is_cost ~revealed:false ~order_graveyard moves
 ;;
 
 let move_revealed_cards t moves =
-  move_cards_internal t ~to_top:true ~is_cost:false ~revealed:true moves
+  move_cards_internal t ~to_top:true ~is_cost:false ~revealed:true ~order_graveyard:true moves
 ;;
 
 let matches_filter t ~eval eff ~target_obj ~target_eval =
@@ -1728,6 +1883,8 @@ let prepare_token t ~controller (printed, tapped) =
     ; summoning_sick = true
     ; phased_out = false
     ; face_down = false
+    ; prepared = false
+    ; prepared_from = None
     ; counters = Counter_kind.Map.empty
     ; damage_marked = 0
     ; deathtouch_damage_marked = false
@@ -1779,7 +1936,7 @@ let enter_tokens t ~controller batch =
   let entrants = List.map batch ~f:(prepare_token t ~controller) in
   List.iter entrants ~f:(fun obj -> t.battlefield <- obj.id :: t.battlefield);
   List.iter entrants ~f:(apply_entry_control t);
-  List.iter entrants ~f:(fun obj -> entered t obj ~was_cast:false);
+  entered_together t (List.map entrants ~f:(fun obj -> obj, false));
   entrants
 ;;
 
@@ -2046,6 +2203,18 @@ let deal_damage
            (* CR 903.10a follows the physical commander, even under changed control. *)
            if is_combat then
              Option.iter source_id ~f:(fun id ->
+               List.iter t.delayed_triggers ~f:(fun d ->
+                 let tr = d.trigger in
+                 match d.event, tr.subject with
+                 | Combat_damage_this_combat _, Some (Event_permanent witness)
+                   when Ids.Card_instance_id.equal witness.source_id id && same_source_object t witness
+                        && delayed_eligible t d ->
+                   let ctx = filter_context t ~eval:(evaluate_battlefield t)
+                       ~controller:tr.controller ~source:(filter_source t tr.source) in
+                   if Eval_filter.player ctx d.whose defender then
+                     t.pending_triggers <- { tr with affected_seat = Some defender; trigger_amount = final_amt }
+                       :: t.pending_triggers
+                 | _ -> ());
                if (obj_exn t id).is_commander then (
                  let p = player t defender in
                  p.commander_damage_from <- Map.set p.commander_damage_from ~key:id
@@ -2118,7 +2287,10 @@ let execute_payment_plan t seat (plan : Cr_mana.Payment_plan.t) =
         lose_life t seat act.life_cost ~reason:source_name ~is_payment:true ());
       (match act.tap_cost with
        | Tap_without_symbol -> obj.tapped <- true
-       | Tap_symbol ->
+       | (Tap_symbol | Tap_and_remove _) as cost ->
+         (match cost with
+          | Tap_and_remove (kind, count) -> ignore (Cr_object.remove_counters obj kind count : int)
+          | _ -> ());
          obj.tapped <- true;
          fire_object_event t ~eval:(evaluate_battlefield t) obj
            ~filter_of:(function Tap_change (`For_mana, filter) -> Some filter | _ -> None) ()
@@ -2284,14 +2456,14 @@ let eliminate_players t losses ~before ~departures =
     t.stack
     <- List.filter t.stack ~f:(fun item ->
          match item.kind with
-         | Spell { plan = { obj_id; _ }; is_copy = false; _ } ->
+         | Spell { plan = { obj_id; _ }; origin = Cast_card; _ } ->
            if Set.mem all_owned_ids obj_id then false
            else if leaves_game item.controller then (
              ignore (move_object_to_zone t (obj_exn t obj_id) ~to_zone:Exile () : Zone.t);
              false)
            else true
          | Triggered _ when abandoned item.stack_id -> false
-         | Spell { is_copy = true; _ } | Triggered _ | Activated _ ->
+         | Spell { origin = (Cast_copy _ | Spell_copy); _ } | Triggered _ | Activated _ ->
            not (leaves_game item.controller));
     t.pending_triggers
     <- List.filter t.pending_triggers ~f:(fun tr -> not (leaves_game tr.controller));
@@ -2473,15 +2645,21 @@ let put_in_graveyard_together t ?graveyard_orders action ids =
 let mill t ids = put_in_graveyard_together t To_graveyard ids
 let card_ids cards = List.map cards ~f:(fun (obj : Cr_object.t) -> obj.id)
 
-let sacrifice_together t victims = put_in_graveyard_together t Sacrifice_effect (card_ids victims)
+let sacrifice_together t victims =
+  put_in_graveyard_together t Sacrifice_effect (card_ids victims)
+;;
 let pay_sacrifices t victims graveyard_orders =
   put_in_graveyard_together t ~graveyard_orders Sacrifice_cost (card_ids victims)
 ;;
 
 (* CR 404.3, 601.2g–h, 602.2b. Order before spending anything. The paid sacrifices
    themselves see the battlefield after activating mana abilities. *)
-let prepare_sacrifice_cost t ~source_name (activation : Stack_frame.activation) victims =
-  let seat = activation.seat in
+let prepare_sacrifice_cost t ~source_name (cost : Zone_frame.cost) victims =
+  let seat, payment =
+    match cost with
+    | Activation activation -> activation.seat, activation.mana
+    | Spell cast -> cast.seat, cast.payment
+  in
   match victims with
   | [] | [ _ ] -> false
   | _
@@ -2491,7 +2669,7 @@ let prepare_sacrifice_cost t ~source_name (activation : Stack_frame.activation) 
     false
   | _ ->
     let spent =
-      List.filter_map activation.mana.activations ~f:(fun act ->
+      List.filter_map payment.activations ~f:(fun act ->
         Option.some_if act.sacrifice_self act.source_id)
     in
     let projected =
@@ -2520,7 +2698,7 @@ let prepare_sacrifice_cost t ~source_name (activation : Stack_frame.activation) 
       in
       order_graveyards
         t
-        { action = Activation_cost activation
+        { action = Sacrifice_payment cost
         ; groups
         ; orders = []
         ; announced = [ notice ]
@@ -3100,7 +3278,7 @@ let choose_trigger_permanents t (item : stack_item) eff =
   match (eff : Dsl.Effect.t) with
   | Core (Apply_continuous { target = Up_to (spec, limit); _ }
          | Add_counters { target = Up_to (spec, limit); _ }
-         | Tap_or_untap { target = Up_to (spec, limit); _ }) ->
+         | Set_status { target = Up_to (spec, limit); _ }) ->
     let source, trigger_amount =
       match item.kind with
       | Triggered tr -> filter_source t tr.source, tr.trigger_amount
@@ -3125,7 +3303,7 @@ let group_targets (eff : Dsl.Effect.t) =
   match eff with
   | Core (Apply_continuous { target = Up_to _; _ }
          | Add_counters { target = Up_to _; _ }
-         | Tap_or_untap { target = Up_to _; _ }) -> true
+         | Set_status { target = Up_to _; _ }) -> true
   | _ -> false
 ;;
 
@@ -3219,7 +3397,7 @@ let start_trigger_batches t =
 let trigger_description (tr : pending_trigger) =
   let subject = match tr.subject with
     | Some (Event_permanent obj) -> sprintf "permanent #%d" (Ids.Card_instance_id.to_int obj.source_id)
-    | Some (Storm_spell { stack_id = id; _ } | Event_stack_item id) -> sprintf "stack #%d" (Ids.Stack_item_id.to_int id)
+    | Some (Event_spell ({ stack_id = id; _ }, _) | Event_stack_item id) -> sprintf "stack #%d" (Ids.Stack_item_id.to_int id)
     | Some (Event_player seat) -> Seat.to_string seat
     | None -> "" in
   (* Two abilities from the same spell can have the same label and
@@ -3297,6 +3475,11 @@ let run_sbas_and_flush t = ignore (check_sbas_and_flush t : bool)
 let resume_zone_choice t seat (choice : Z.choice) indices =
   let index () = List.hd_exn indices in
   match choice with
+  | Opening_permanent cards ->
+    List.iter (select cards indices) ~f:(fun id ->
+      enter_battlefield_object t (obj_exn t id) ~controller:seat ())
+  | Entry_tap_order (batch, entry) ->
+    finish_entry t batch { entry with tapped = index () = 1; untap_replacement = false }
   | Entry_controller (batch, request, opponents) ->
     let controller = List.nth_exn opponents (index ()) in
     prepare_entry t batch { request with controller } ~controller_chosen:true
@@ -3307,12 +3490,7 @@ let resume_zone_choice t seat (choice : Z.choice) indices =
     if paid then lose_life t seat amount ~reason:name ~is_payment:true ();
     finish_entry t batch { entry with tapped = entry.tapped || not paid }
   | Entry_reveal (batch, entry, eligible) ->
-    List.iter (select eligible indices) ~f:(fun id ->
-      let card = obj_exn t id in
-      if not (Card.Visibility.equal card.visibility Public)
-      then (
-        t.entry_reveals <- (id, card.timestamp, card.visibility) :: t.entry_reveals;
-        card.visibility <- Public));
+    List.iter (select eligible indices) ~f:(reveal_for_decision t);
     finish_entry t batch { entry with tapped = entry.tapped || List.is_empty indices }
   | Order_entries (order, seat, group) ->
     let chosen = select group indices in
@@ -3355,9 +3533,13 @@ let resume_zone_choice t seat (choice : Z.choice) indices =
       match round.action with
       | Move moves -> commit_moves t moves orders
       | Bury (action, cards) -> commit_burial t action cards orders
-      | Activation_cost activation ->
-        t.pending_steps
-        <- Stack_step (Pay_activation (activation, orders)) :: t.pending_steps)
+      | Sacrifice_payment cost ->
+        let step : Stack_frame.step =
+          match cost with
+          | Activation activation -> Pay_activation (activation, orders)
+          | Spell cast -> Commit_cast (cast, orders)
+        in
+        t.pending_steps <- Stack_step step :: t.pending_steps)
   | State_order (round, tasks) -> ask_state_task t round seat (select tasks indices)
   | State_choice (round, task) -> answer_state_task t seat round task indices
   | Draw_replacement -> complete_draw t seat ~return_commander:(index () = 1)
@@ -3387,10 +3569,22 @@ let resume_zone_choice t seat (choice : Z.choice) indices =
     t.trigger_batches <- Place_triggers (select group indices) :: t.trigger_batches
 ;;
 
-let zone_step t (step : Z.step) =
+let rec zone_step t (step : Z.step) =
   if not (defer_if_suspended t (Zone_step step))
   then (
     match step with
+    | Opening_actions [] -> ()
+    | Opening_actions (seat :: rest) ->
+      (* CR 103.6. Only kept hands qualify. Taking an action does not
+         count as casting a spell or using the first land play. *)
+      let cards = List.filter (player t seat).hand ~f:(fun id ->
+        let def = lookup_def t (off_battlefield_face (obj_exn t id)) in
+        List.mem def.statics Opening_hand_battlefield ~equal:Dsl.Static_def.equal)
+      in
+      if not (List.is_empty cards) then
+        choose_cards ~suspend_sbas:true t seat "Begin with permanents on the battlefield?"
+          ~min:0 ~max:(List.length cards) cards (Zone_choice (Opening_permanent cards));
+      zone_step t (Opening_actions rest)
     | Prepare_entries batch -> prepare_entries t batch
     | Return_auras returns -> return_auras t returns
     | Draw_cards (seat, count) -> draw_cards t seat count

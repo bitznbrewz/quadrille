@@ -1941,7 +1941,7 @@ let%expect_test "Openai_agent mock server: out-of-range index, invalid JSON tele
     |}]
 ;;
 
-let%expect_test "RPC intent & verdicts, v1–v3 join rejection, NDJSON structured intent, bin_io tags, Cr_engine typed deed contracts" =
+let%expect_test "RPC intent & verdicts, v1–v4 join rejection, NDJSON structured intent, bin_io tags, Cr_engine typed deed contracts" =
   Async.Thread_safe.block_on_async_exn (fun () ->
     let open Async in
     (* 1. Verify bin_io variant tags match main for existing constructors & append new ones at end *)
@@ -2014,7 +2014,7 @@ let%expect_test "RPC intent & verdicts, v1–v3 join rejection, NDJSON structure
     let port = Rpc_server.Running_server.rpc_port server in
     let jport = Rpc_server.Running_server.json_port server in
     let%bind () =
-      Deferred.List.iter [ 1; 2; 3 ] ~how:`Sequential ~f:(fun version ->
+      Deferred.List.iter [ 1; 2; 3; 4 ] ~how:`Sequential ~f:(fun version ->
         let old_join_rpc =
           Rpc.Pipe_rpc.create
             ~name:"commander.join_seat"
@@ -2542,10 +2542,11 @@ let%expect_test "RPC intent & verdicts, v1–v3 join rejection, NDJSON structure
   [%expect
     {|
     bin_io tags: Decision_source=0,1,2,3,4 Payload(start/end/agreed/status)=0,18,19,20
-    RPC versions: join_seat=4 submit_speech=2
+    RPC versions: join_seat=5 submit_speech=2
     Old v1 Async_rpc client rejected cleanly=true
     Old v2 Async_rpc client rejected cleanly=true
     Old v3 Async_rpc client rejected cleanly=true
+    Old v4 Async_rpc client rejected cleanly=true
     RPC + NDJSON deal: agreed=1 rpc_agreed=3 rpc_verdicts=3 ndjson_agreed=1 ndjson_verdicts=1
     Cr_engine typed deed contracts: combat=true trample=true burn_player=true burn_creature=true effect_destroy=true hostile_exile=true counter=true pre_deal_cast_seq=true
     Legacy pre-Phase-2 Event decode: sexp=true yojson=true

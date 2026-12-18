@@ -11,6 +11,7 @@ module Visible_object = struct
     ; controller : Seat.t
     ; zone : Zone.t
     ; tapped : bool
+    ; prepared_spell : string option [@yojson.default None] [@sexp.default None]
     ; does_not_untap : bool
     ; face_down : bool
     ; active_face : int
@@ -162,6 +163,7 @@ let visible_object_of
   ; controller = obj.controller
   ; zone = obj.zone
   ; tapped = obj.tapped
+  ; prepared_spell = None
   ; does_not_untap = obj.does_not_untap
   ; face_down = obj.face_down
   ; active_face = if can_see then obj.active_face else 0

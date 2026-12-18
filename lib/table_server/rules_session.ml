@@ -1257,6 +1257,7 @@ let visible_object_of_cr
   ; controller = P_seat.to_int eff_controller
   ; zone
   ; tapped = obj.tapped
+  ; prepared_spell = if can_see then Cr_engine.Inspect.prepared_spell_name t.engine obj else None
   ; does_not_untap =
       Cr_types.Cr_object.counter_count obj Stun > 0
       || Option.exists eval_opt ~f:(fun ev -> Cr_types.Evaluated_characteristics.restricted ev Untap_step)
@@ -1434,9 +1435,8 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
             (Cr_engine.Inspect.command_zone t.engine ps)
       })
   in
-  let stack_entries = Cr_engine.Inspect.stack_entries_with_faces t.engine in
   let stack =
-    List.map stack_entries ~f:(fun (item, public_face) ->
+    Cr_engine.Inspect.map_stack_entries t.engine ~f:(fun item ~kind ~face:public_face ->
       let label = P_stack.label item in
       let src_obj_opt = Cr_engine.Inspect.find_object t.engine item.source_card_id in
       let card_ref =
@@ -1448,9 +1448,9 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
       let cid = record_card card_ref in
       let src_id_int = P_ids.Card_instance_id.to_int item.source_card_id in
       let kind =
-        match src_obj_opt with
-        | Some obj when Cr_types.Zone.equal obj.zone Stack -> Stack_item_kind.Card src_id_int
-        | _ ->
+        match kind with
+        | `Spell -> Stack_item_kind.Card src_id_int
+        | `Ability ->
           Stack_item_kind.Placeholder
             { label; source_object_id = Some src_id_int }
       in

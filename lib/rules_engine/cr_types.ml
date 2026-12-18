@@ -59,10 +59,15 @@ module Subtype = struct
     | Aura
     | Vehicle
     | Artifact_creature_type of string
+    | Planeswalker_type of string
     | Creature_type of string
     | Food
     | Clue
     | Adventure
+    | Town
+    | Planet
+    | Cave
+    | Lander
     | Book
     | Lesson
     | Blood
@@ -91,6 +96,7 @@ module Cr_keyword = struct
     | Defender
     | Cant_be_blocked
     | Ward of int
+    | Ward_life of int
     | Prowess
     | Extort
     | Storm
@@ -137,7 +143,7 @@ module Cr_keyword = struct
     | Menace
     | Defender
     | Cant_be_blocked
-    | Ward _
+    | Ward _ | Ward_life _
     | Prowess
     | Extort
     | Storm
@@ -478,6 +484,8 @@ module Object_filter = struct
     | Owned_by of Player_rel.t
     | Tapped
     | Attacking
+    | Attacked_this_turn
+    | Prepared
     | Damaged_by_source_this_turn
     | Dealt_damage_this_turn
     | Suspected
@@ -498,6 +506,13 @@ module Object_filter = struct
     | X
     | Trigger_amount
     | Count_objects of t
+    | Count_colors of t
+    | Count_basic_land_types of t
+    | Count_distinct_names of t
+    | Count_graveyard of t
+    | Commander_casts
+    | Creatures_died_this_turn
+    | Smallest_hand_size
     | Controller_life
     | Controller_hand_size
     | Controller_library_size
@@ -538,6 +553,13 @@ module Quantity = struct
     | X
     | Trigger_amount
     | Count_objects of Object_filter.t
+    | Count_colors of Object_filter.t
+    | Count_basic_land_types of Object_filter.t
+    | Count_distinct_names of Object_filter.t
+    | Count_graveyard of Object_filter.t
+    | Commander_casts
+    | Creatures_died_this_turn
+    | Smallest_hand_size
     | Controller_life
     | Controller_hand_size
     | Controller_library_size
@@ -668,7 +690,7 @@ module Target_spec = struct
       | Planeswalker
       | Permanent
       | Tapped
-      | Attacking
+      | Attacking | Attacked_this_turn | Prepared
       | Damaged_by_source_this_turn
       | Dealt_damage_this_turn
       | Suspected
@@ -680,7 +702,7 @@ module Target_spec = struct
     and quantity (q : Quantity.t) =
       match q with
       | X -> true
-      | Count_objects f | Previous_matching f | Sum_power f | Greatest_power f | Total_mana_value f ->
+      | Count_objects f | Count_colors f | Count_basic_land_types f | Count_distinct_names f | Count_graveyard f | Previous_matching f | Sum_power f | Greatest_power f | Total_mana_value f ->
         filter f
       | Half_rounded_up q | Scale (_, q) -> quantity q
       | Add (a, b) | Max (a, b) -> quantity a || quantity b
@@ -689,6 +711,7 @@ module Target_spec = struct
       | Controller_life
       | Controller_hand_size
       | Controller_library_size
+    | Commander_casts | Creatures_died_this_turn | Smallest_hand_size
       | Controller_graveyard_size
       | Source_counters _
       | Opponent_noncombat_damage_this_turn
@@ -743,6 +766,7 @@ end
 module Granted_ability = struct
   type t =
     | Tap_for_mana of Mana_symbol.t
+    | Tap_for_any_color
     | Sacrifice_for_any_color
     | Clue_draw
     | Create_on_attack of Predefined_token.t
@@ -780,6 +804,7 @@ end
 
 module Static_mod = struct
   type t =
+    | Remove_legendary
     | Add_type of Card.Card_type.t
     | Add_subtype of Subtype.t
     | Set_types_and_subtypes of
@@ -819,6 +844,10 @@ module Token_ability = struct
     | Clue_draw
     | Blood_filter
     | Dies_create of Predefined_token.t
+    | Triggered of
+        [ `Dies | `Attacks | `Cast of Object_filter.t ]
+        * [ `Gain_life of int | `Damage_opponents of int ]
+    | Search_land of { mana : Cr_mana_cost.t; filter : Object_filter.t; tapped : bool }
     | Continuous_grant of Continuous_grant.t
   [@@deriving sexp, compare, equal]
 end
@@ -992,6 +1021,8 @@ module Cr_object = struct
     ; mutable summoning_sick : bool
     ; mutable phased_out : bool
     ; mutable face_down : bool
+    ; mutable prepared : bool
+    ; mutable prepared_from : Printed_characteristics.t option [@sexp.option]
     ; mutable counters : int Counter_kind.Map.t
     ; mutable damage_marked : int
     ; mutable deathtouch_damage_marked : bool
@@ -1070,6 +1101,8 @@ module Cr_object = struct
     t.summoning_sick <- false;
     t.phased_out <- false;
     t.face_down <- false;
+    t.prepared <- false;
+    t.prepared_from <- None;
     t.counters <- Counter_kind.Map.empty;
     t.damage_marked <- 0;
     t.deathtouch_damage_marked <- false;

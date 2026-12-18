@@ -19,6 +19,9 @@ type world =
   ; hand_size : Seat.t -> int
   ; library_size : Seat.t -> int
   ; graveyard_size : Seat.t -> int
+  ; graveyard : Seat.t -> (Cr_object.t * Evaluated_characteristics.t) list
+  ; commander_casts : Seat.t -> int
+  ; creatures_died : int
   ; noncombat_damage : Seat.t -> int
   ; player_dealt_damage : Seat.t -> bool
   ; damaged_by : Timestamp.t -> Timestamp.t -> bool
@@ -35,6 +38,7 @@ type result =
   ; power : int
   ; mana_value : int
   ; objects : (Cr_object.t * Evaluated_characteristics.t) list
+  ; decliners : Seat.t list
   }
 [@@deriving sexp]
 
@@ -135,6 +139,8 @@ let rec matches ctx (filter : Object_filter.t) (obj : Cr_object.t) (ev : Evaluat
   | Controlled_by rel -> player ctx rel ev.controller
   | Owned_by rel -> player ctx rel ev.owner
   | Tapped -> obj.tapped
+  | Attacked_this_turn -> obj.attacked_this_turn
+  | Prepared -> obj.prepared
   | Attacking -> ctx.world.attacking obj.id
   | Dealt_damage_this_turn -> obj.dealt_damage_this_turn
   | Damaged_by_source_this_turn ->
@@ -203,6 +209,26 @@ and quantity ?previous ?target_player ?recipient ctx ~controller (expr : Quantit
       Map.fold obj.counters ~init:0 ~f:(fun ~key:_ ~data n -> n + data))
   | X -> ctx.x
   | Trigger_amount -> ctx.trigger_amount
+  | Commander_casts -> ctx.world.commander_casts controller
+  | Creatures_died_this_turn -> ctx.world.creatures_died
+  | Smallest_hand_size ->
+    List.filter ctx.world.all_seats ~f:ctx.world.in_game
+    |> List.map ~f:ctx.world.hand_size
+    |> List.min_elt ~compare:Int.compare |> Option.value ~default:0
+  | Count_graveyard filter ->
+    List.count (ctx.world.graveyard controller) ~f:(fun (obj, ev) -> matches ctx filter obj ev)
+  | Count_distinct_names filter ->
+    List.filter_map (Lazy.force ctx.world.battlefield) ~f:(fun (obj, ev) ->
+      Option.some_if (matches ctx filter obj ev) ev.name)
+    |> String.Set.of_list |> Set.length
+  | Count_colors filter ->
+    List.count Card.Color.all ~f:(fun color ->
+      List.exists (Lazy.force ctx.world.battlefield) ~f:(fun (obj, ev) ->
+        matches ctx filter obj ev && List.mem ev.colors color ~equal:Card.Color.equal))
+  | Count_basic_land_types filter ->
+    List.count Basic_land_type.all ~f:(fun kind ->
+      List.exists (Lazy.force ctx.world.battlefield) ~f:(fun (obj, ev) ->
+        matches ctx filter obj ev && Evaluated_characteristics.has_basic_land_type ev kind))
   | Count_objects filter ->
     List.count (Lazy.force ctx.world.battlefield) ~f:(fun (obj, ev) -> matches ctx filter obj ev)
   | Controller_life -> ctx.world.life controller

@@ -76,6 +76,14 @@ module Inspect : sig
       have moved or changed faces since then. Face-down sources yield [None]. *)
   val stack_entries_with_faces
     : t -> (Stack_item_info.t * Card.Oracle_card.t option) list
+
+  (** Project the public stack in one pass. Copies can be spells while
+      their source remains on the battlefield or has already left play. *)
+  val map_stack_entries
+    :  t
+    -> f:(Stack_item_info.t -> kind:[ `Spell | `Ability ] -> face:Card.Oracle_card.t option -> 'a)
+    -> 'a list
+
   val combat_attackers : t -> (Ids.Card_instance_id.t * Seat.t) list
   val combat_blockers : t -> (Ids.Card_instance_id.t * Ids.Card_instance_id.t) list
   val standing_yield : t -> Seat.t -> Action.Standing_yield.t option

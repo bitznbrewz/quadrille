@@ -19,6 +19,7 @@ module Visible_object : sig
     ; controller : Seat.t
     ; zone : Zone.t
     ; tapped : bool
+    ; prepared_spell : string option
     ; does_not_untap : bool
     ; face_down : bool
     ; active_face : int

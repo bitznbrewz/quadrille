@@ -278,6 +278,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
           tl.includes('basic') &&
           !o.face_down &&
           !o.is_commander &&
+          !o.prepared_spell &&
           !o.does_not_untap &&
           !legalTargetObjectIds?.has(o.id) &&
           o.attached_to === null &&

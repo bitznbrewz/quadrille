@@ -125,12 +125,14 @@ let set_result t previous =
 
 (* CR 608.2h. Freeze the inputs to previous-result predicates. A zone change, or
    round-tripping a decision, cannot change what was measured. *)
-let record t ?(excess_damage = false) ?(objects = []) ?controller ?(power = 0) ?(mana_value = 0) count =
+let record t ?(decliners = []) ?(excess_damage = false) ?(objects = []) ?controller ?(power = 0) ?(mana_value = 0) count =
   let objects =
     List.map objects ~f:(fun ((obj : Cr_object.t), ev) -> { obj with id = obj.id }, ev)
   in
-  set_result t (Some { Eval_filter.count; excess_damage; controller; power; mana_value; objects })
+  set_result t (Some { Eval_filter.count; excess_damage; controller; power; mana_value; objects; decliners })
 ;;
+
+let record_cast t = record t 1
 
 (* CR 614.5, 616.1. Replace a whole event at once. The affected player
    chooses among applicable rules, then we recompute which rules apply.
@@ -190,6 +192,71 @@ and apply_token_rule t ctx (event : F.creation) i =
   replace_tokens t ctx { event with batch; rules }
 ;;
 
+(* CR 702.116. Choose all defenders before the tokens enter together. They enter
+   attacking, so they don't trigger attack declarations again. The delayed exile is one
+   trigger, tracking just these battlefield visits. *)
+let attacking_copies t (ctx : F.context) (state : F.attacking_copies) =
+  let controller = ctx.controller in
+  match state.defenders with
+  | defender :: _ ->
+    let eval = evaluate_battlefield t in
+    let walkers =
+      List.filter_map t.battlefield ~f:(fun id ->
+        Option.bind (Map.find eval id) ~f:(fun ev ->
+          Option.some_if
+            (Seat.equal ev.controller defender && ev.is_planeswalker)
+            ("Attack " ^ public_permanent t id, Some id)))
+    in
+    let choices = ("Attack " ^ Seat.to_string defender, None) :: walkers in
+    choose_one
+      t
+      controller
+      ("Create an attacking copy for " ^ Seat.to_string defender ^ "?")
+      ("Decline" :: List.map choices ~f:fst)
+      (Effect_choice (ctx, Attack_copy (state, List.map choices ~f:snd)))
+  | [] ->
+    let assignments = List.rev state.assignments in
+    let tokens =
+      enter_tokens
+        t
+        ~controller
+        (List.map assignments ~f:(fun _ -> state.face, state.tapped))
+    in
+    let group =
+      List.fold2_exn
+        tokens
+        assignments
+        ~init:Ids.Card_instance_id.Map.empty
+        ~f:(fun group token (defender, walker) ->
+          let id = token.id in
+          t.combat.attacks
+          <- { Action.Attack_assignment.attacker = id; defender } :: t.combat.attacks;
+          Option.iter walker ~f:(fun target ->
+            t.combat.walker_targets
+            <- Map.set t.combat.walker_targets ~key:id ~data:(Attacked target));
+          Map.set group ~key:id ~data:token.timestamp)
+    in
+    if not (Map.is_empty group)
+    then (
+      t.combat.defenders_to_block
+      <- List.filter (apnap_order_in_game t ~active:t.active_seat) ~f:(fun seat ->
+           List.exists t.combat.attacks ~f:(fun a -> Seat.equal a.defender seat));
+      queue_trigger
+        t
+        ~source_id:ctx.source_id
+        ~source_name:ctx.source_name
+        ~controller
+        ?source_visit:(Option.bind ctx.item ~f:ability_source)
+        ~delay:(Step End_combat, Any, None)
+        ~label:"Exile the attacking tokens"
+        (Core
+           (Move_matching
+              { from_zone = `Battlefield
+              ; filter = Resolved_group group
+              ; destination = Exile
+              })))
+;;
+
 let selector_for t (ctx : F.context) eval =
   let source =
     match Option.bind ctx.item ~f:ability_source with
@@ -222,6 +289,8 @@ let tap_cards t action ids =
   List.iter ids ~f:(fun id ->
     let obj = obj_exn t id in
     match (action : F.tap_action) with
+    | `Prepare -> set_prepared t obj true
+    | `Unprepare -> set_prepared t obj false
     | `Tap -> obj.tapped <- true
     | `Untap -> untap_permanent t obj
     | `Remove_from_combat_and_untap ->
@@ -238,7 +307,7 @@ let counter t controller (target_item : stack_item) =
     <- List.filter t.stack ~f:(fun s ->
          not (Ids.Stack_item_id.equal s.stack_id target_item.stack_id));
     (match target_item.kind with
-     | Spell { plan = { obj_id; _ }; is_copy = false; _ } -> moves t Graveyard [ obj_id ]
+     | Spell { plan = { obj_id; _ }; origin = Cast_card; _ } -> moves t Graveyard [ obj_id ]
      | _ -> ());
     let counter_spell_id =
       match t.resolving_stack_context with
@@ -269,7 +338,8 @@ let rec collect_sacrifices t ctx (state : F.sacrifice) =
   | (seat, n) :: rest ->
     let eval = evaluate_battlefield t in
     let ids =
-      matching_in t eval (selector_for t ctx eval) state.filter
+      let selector = selector_for t ctx eval in
+      matching_in t eval { selector with affected = Some seat } state.filter
       |> List.filter_map ~f:(fun obj ->
         Option.some_if (Seat.equal (Map.find_exn eval obj.id).controller seat) obj.id)
     in
@@ -430,10 +500,10 @@ let redirect t sid target =
          (* CR 608.2h, 707.10. A pending Storm ability needs the last target even if the
             spell is countered after redirection. *)
          match current.kind with
-         | Triggered ({ subject = Some (Storm_spell spell); _ } as tr)
+         | Triggered ({ subject = Some (Event_spell (spell, keyword)); _ } as tr)
            when Ids.Stack_item_id.equal spell.stack_id sid ->
            { current with
-             kind = Triggered { tr with subject = Some (Storm_spell changed) }
+             kind = Triggered { tr with subject = Some (Event_spell (changed, keyword)) }
            }
          | _ -> current))
 ;;
@@ -587,6 +657,7 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
     match who with
     | Controller -> one (Some controller)
     | Previous_controller -> one (Option.bind previous ~f:(fun r -> r.controller))
+    | Previous_decliners -> Option.value_map previous ~default:[] ~f:(fun r -> r.decliners)
     | Target _ -> one target_player
     | Each relation -> List.filter (seats ()) ~f:(Eval_filter.player (Lazy.force selector) relation)
     | You_and other ->
@@ -652,7 +723,14 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
       Cr_engine_loop.observe_condition t ~source_id cond ~left ~right;
       Eval_filter.compare_int left op right
     | Check cond -> static_condition (Lazy.force selector) ~value cond
-    | Paid_with color -> List.mem (obj_exn t source_id).mana_spent_colors color ~equal:Card.Color.equal
+    | Paid_with color ->
+      let spent =
+        match item with
+        | Some { kind = Spell { origin = Cast_copy colors; _ }; _ } -> colors
+        | Some { kind = Spell { origin = Spell_copy; _ }; _ } -> []
+        | _ -> (obj_exn t source_id).mana_spent_colors
+      in
+      List.mem spent color ~equal:Card.Color.equal
     | Graveyard_target_matches (_, filter) ->
       Option.exists (graveyard_target ()) ~f:(fun obj -> matches_card filter obj.id)
     | Hand_contains filter -> List.exists p.hand ~f:(matches_card filter)
@@ -661,7 +739,7 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
     | Cast_from zone ->
       Option.exists item ~f:(fun i ->
         match i.kind with
-        | Spell { plan; is_copy = false } -> Zone.equal plan.from_zone zone
+        | Spell { plan; origin = (Cast_card | Cast_copy _) } -> Zone.equal plan.from_zone zone
         | _ -> false)
     | Kicked ->
       Option.exists item ~f:(fun i ->
@@ -669,6 +747,12 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
         | Spell { plan; _ } ->
           List.exists plan.additional_costs ~f:(function Kicker _ -> true | _ -> false)
         | _ -> false)
+    | Resolution_number n ->
+      (match item with
+       | Some { kind = Triggered { ability_index = Some index; source; _ }; _ } ->
+         Option.bind (Map.find t.ability_resolutions source.source_timestamp) ~f:(fun by_slot ->
+           Map.find by_slot index) |> Option.exists ~f:(Int.equal n)
+       | _ -> false)
     | Active_opponent_with_cards minimum ->
       (not (Seat.equal controller t.active_seat)) && List.length (player t t.active_seat).hand >= minimum
   in
@@ -830,6 +914,13 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
         match recipient with
         | Target _ -> Option.to_list target, n
         | From_creature _ -> (if Option.is_some by then selected else []), n
+        | Random_player who ->
+          let players = recipients (Each who) in
+          (match players with
+           | [] -> [], n
+           | _ ->
+             let index = Splittable_random.int t.rng ~lo:0 ~hi:(List.length players - 1) in
+             [ Player (List.nth_exn players index) ], n)
         | Divide_between_two _ ->
           ( targets
           , (match choice with
@@ -939,6 +1030,9 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
            match zone with
            | `Battlefield -> source_present ()
            | `Graveyard -> same_source () && Zone.equal obj.zone Graveyard
+           | `Stack ->
+             Zone.equal obj.zone Stack
+             && (match item with Some {kind=Spell {origin=Cast_card; _}; _} -> true | _ -> false)
          in
          if present
          then (
@@ -950,6 +1044,14 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
            | `Library_bottom -> moves ~top:false Library [ source_id ]
            | `Sacrifice -> ignore (permanent Sacrifice (Some obj) : string))
          else record 0;
+         source_name
+       | From_graveyard_up_to _ ->
+         let ids = List.filter_map targets ~f:(function
+           | Permanent id when Zone.equal (obj_exn t id).zone Graveyard -> Some id
+           | _ -> None)
+         in
+         record (List.length ids);
+         moves Hand ids;
          source_name
        | From_graveyard (_, destination) ->
          graveyard (fun obj ->
@@ -974,14 +1076,14 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
             (match List.find t.stack ~f:(fun s -> Ids.Stack_item_id.equal s.stack_id sid) with
              | Some item ->
                (match item.kind with
-                | Spell { plan; is_copy; _ } ->
+                | Spell { plan; origin } ->
                   let _, ev = spell_characteristics t ~controller:item.controller plan in
                   record
                     ~controller:item.controller
                     ~mana_value:ev.mana_value
                     ~power:(Evaluated_characteristics.effective_power ev)
                     1;
-                  if not is_copy then move Hand plan.obj_id
+                  (match origin with Cast_card -> move Hand plan.obj_id | Cast_copy _ | Spell_copy -> ())
                 | _ -> ());
                next (Remove_spell sid);
                sprintf "Returned %s from the stack" item.card_name
@@ -1014,6 +1116,14 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
       let victims =
         match from_zone with
         | `Battlefield -> matching filter
+        | `Previous_cards ->
+          Option.value_map previous ~default:[] ~f:(fun result ->
+            List.filter_map result.objects ~f:(fun (saved, _) ->
+              let current = obj_exn t saved.id in
+              Option.some_if
+                (saved.timestamp = current.timestamp && Zone.equal current.zone Graveyard
+                 && matches_card filter current.id)
+                current))
         | `Graveyards who ->
           List.concat_map (recipients who) ~f:(fun s ->
             List.filter_map (player t s).graveyard ~f:(fun id ->
@@ -1037,7 +1147,7 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
       record count;
       let noun =
         match from_zone, filter with
-        | `Graveyards _, _ -> "card"
+        | (`Previous_cards | `Graveyards _), _ -> "card"
         | `Battlefield, Has_type Creature -> "creature"
         | `Battlefield, _ -> "permanent"
       in
@@ -1046,10 +1156,10 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
       let filter =
         match destination with
         | `Battlefield -> Object_filter.And [ Permanent; filter ]
-        | `Hand | `Library_top | `Library_bottom -> filter
+        | `Discard | `Sacrifice | `Hand | `Library_top | `Library_bottom -> filter
       in
       let task = F.Select { from_zone; filter; min; max; destination; prompt; decline } in
-      next (Collect_players { task; remaining = recipients who; count = 0 });
+      next (Collect_players { task; remaining = recipients who; count = 0; picks = [] });
       source_name
     | Sacrifice_choice { who; filter; count } ->
       collect_sacrifices t ctx
@@ -1101,10 +1211,85 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
       create_events t ctx 0 events;
       let total = List.sum (module Int) requests ~f:snd in
       sprintf "Created %d %s token(s)" total (String.concat ~sep:", " (List.map specs ~f:token_label))
+    | Cast_now { from_zone; filter; cost; put_lands } ->
+      record 0;
+      let ids =
+        match from_zone with
+        | `Hand -> p.hand
+        | `Reveal_top ->
+          let top = List.take p.library 1 in
+          List.iter top ~f:(fun id ->
+            let card = obj_exn t id in
+            report_resolution t ("Revealed " ^ Cr_object.physical_name card));
+          top
+      in
+      (* CR 608.2g. This permission is used right now. The announcement
+         still checks the chosen face, alternative cost and legal targets. *)
+      let alt_cost = Some (if Cr_mana_cost.equal cost Cr_mana_cost.zero
+                           then Dsl.Alt_cost.Without_paying_mana_cost else For_mana cost) in
+      let choices =
+        List.concat_map ids ~f:(fun id ->
+          let card = obj_exn t id in
+          let oracle = off_battlefield_face card in
+          if put_lands && Card.Oracle_card.is_land oracle then (
+            enter_battlefield_object t card ~controller ();
+            [])
+          else (
+            let def = lookup_def t oracle in
+            List.concat_map (Dsl.Card_def.cast_faces def oracle) ~f:(fun (face, required) ->
+              let spell, ev = proposed_spell t ~controller card face in
+              if Option.is_some required || Card.Oracle_card.is_land face.oracle
+                 || not (Eval_filter.matches (Lazy.force selector) filter spell ev)
+              then []
+              else (
+                List.concat_map (additional_options face.additional_costs) ~f:(fun (additional_costs, tag) ->
+                  List.filter_map (spell_targets t ~caster:controller ~obj_id:id face alt_cost)
+                    ~f:(fun target ->
+                      let plan = Dsl.Cast_plan.create ~obj_id:id ~from_zone:card.zone
+                          ~face ~alt_cost ~additional_costs ~target in
+                      let suffix = match target with
+                        | None -> ""
+                        | Some (Player seat) -> " targeting " ^ Seat.to_string seat
+                        | Some (Stack_item sid) -> " targeting stack #" ^ Ids.Stack_item_id.to_string sid
+                        | Some (Permanent id) -> " targeting " ^ public_permanent t id
+                      in
+                      let label = sprintf "Cast %s (#%d)%s%s" face.oracle.name
+                          (Ids.Card_instance_id.to_int id) tag suffix in
+                      Option.map (spell_x_choices t controller plan ~leave_open:[])
+                        ~f:(fun _ -> label, plan)))))))
+      in
+      if not (List.is_empty choices) then (
+        if Poly.equal from_zone `Reveal_top then List.iter ids ~f:(reveal_for_decision t);
+        let header = if Cr_mana_cost.equal cost Cr_mana_cost.zero
+          then "Cast without paying its mana cost?"
+          else "Cast for " ^ Cr_mana_cost.to_string cost ^ "?"
+        in
+        choose_one t controller header ("Decline" :: List.map choices ~f:fst)
+          (Stack_choice (Cast_during_resolution (List.map choices ~f:snd))));
+      source_name
+    | Copy_spell { spell; count } ->
+      let original, storm =
+        match spell with
+        | `Event_spell ->
+          (match item with
+           | Some { kind = Triggered { subject = Some (Event_spell (original, keyword)); _ }; _ } ->
+             Some original, Option.is_some keyword
+           | _ -> None, false)
+        | `Spell _ ->
+          (match target with
+           | Some (Stack_item sid) ->
+             List.find t.stack ~f:(fun item -> Ids.Stack_item_id.equal item.stack_id sid), false
+           | _ -> None, false)
+      in
+      let copies = Option.value_map original ~default:0 ~f:(fun original ->
+        Cr_engine_copies.start t ~controller ~storm original (number count))
+      in
+      if storm then sprintf "Storm — %d %s" copies (if copies = 1 then "copy" else "copies")
+      else sprintf "Made %d spell copies" copies
     | Create_copy { who; copy; base_pt; tapped; nonlegendary } ->
       let face =
         match copy, target with
-        | `Source, _ -> Some (copiable_face ())
+        | (`Source | `Attacking_other_opponents), _ -> Some (copiable_face ())
         | #Target_spec.permanent, Some (Permanent id) -> Option.map (Map.find eval id) ~f:(fun ev -> ev.face)
         | _ -> None
       in
@@ -1114,11 +1299,16 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
           Option.value_map base_pt ~default:face ~f:(fun (p, t) ->
             Printed_characteristics.with_power_toughness face p t)
         in
-        create_events t ctx 0 (List.map (recipients who) ~f:(fun seat -> seat, [ face, tapped ])));
+        match copy with
+        | `Attacking_other_opponents ->
+          let defenders = List.filter (opponents_in_game t controller)
+              ~f:(fun s -> not (Option.exists affected_seat ~f:(Seat.equal s))) in
+          attacking_copies t ctx { face; tapped; defenders; assignments = [] }
+        | _ -> create_events t ctx 0 (List.map (recipients who) ~f:(fun seat -> seat, [ face, tapped ])));
       source_name
     | Search_library { who; filter; to_zone; to_top; tapped; count; reveal; optional; shuffle } ->
       let task = F.Search { filter; to_zone; to_top; tapped; count; reveal; optional; shuffle } in
-      next (Collect_players { task; remaining = recipients who; count = 0 });
+      next (Collect_players { task; remaining = recipients who; count = 0; picks = [] });
       source_name
     | Exile_impulse { count; duration; free_cast } ->
       let top = List.take p.library count in
@@ -1159,6 +1349,10 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
           && (same_source ()
               || Option.exists known ~f:(fun info -> Timestamp.equal info.became obj.timestamp)))
       in
+      let subject = match event with
+        | Combat_damage_this_combat _ -> target
+        | _ -> None
+      in
       if eligible
       then (
         let source_visit = if Option.is_some source_zone then None else source in
@@ -1170,6 +1364,7 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
             ~controller
             ~label
             ?source_visit
+            ~subject
             ~delay:(event, whose, source_zone)
             (Core body)));
       source_name
@@ -1200,15 +1395,18 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
       in
       record changed;
       source_name
-    | Tap_or_untap { target = who; action; up_to } ->
+    | Set_status { target = who; action; up_to } ->
       let ids = List.map (permanents who) ~f:(fun obj -> obj.id) in
-      (match up_to with
-       | None -> tap_cards t action ids
-       | Some max when max > 0 && not (List.is_empty ids) ->
+      (match action, up_to with
+       | `Choose_tap_state, _ ->
+         choose_one t controller "Change tap state?" [ "Leave as is"; "Tap"; "Untap" ]
+           (ask (Choose_tap_state ids))
+       | (#F.tap_action as action), None -> tap_cards t action ids
+       | (#F.tap_action as action), Some max when max > 0 && not (List.is_empty ids) ->
          let label = match action with `Tap -> "Tap" | _ -> "Untap" in
          choose_cards t controller (sprintf "%s up to %d permanents" label max) ~min:0 ~max ids
            (ask (Tap_cards (action, ids)))
-       | Some _ -> ());
+       | _, Some _ -> ());
       (match who, action with
        | Matching Self, `Untap -> "Untapped " ^ source_name
        | _ -> source_name)
@@ -1308,7 +1506,7 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
              (List.init (n + 1) ~f:(fun i ->
                 controller, [ Mana_symbol.Color a, n - i; Mana_symbol.Color b, i ])));
       sprintf "Added %d mana" n
-    | Additional_land_drops n ->
+    | Extra (`Land_plays n) ->
       p.extra_land_drops_this_turn <- p.extra_land_drops_this_turn + Int.max 0 n;
       sprintf "Granted %d additional land play%s this turn" n (if n = 1 then "" else "s")
     | Prevent `All_combat ->
@@ -1335,14 +1533,17 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
          ignore (emit t (Game_ended { outcome }) : Ids.Event_seq.t)
        | _ -> invalid_arg "Win_game requires a single winner");
       source_name
-    | Roll_die sides ->
+    | Randomize `Coin ->
+      choose_one t controller "Call the coin flip" [ "Heads"; "Tails" ] (ask Call_coin);
+      source_name
+    | Randomize (`Die sides) ->
       record (Splittable_random.int t.rng ~lo:1 ~hi:sides);
       source_name
     | Set_max_hand_size { limit; emblem } ->
       let name = Option.some_if emblem (source_card_name ()) in
       p.hand_size_rules <- (next_ts t, limit, name) :: p.hand_size_rules;
       source_name
-    | Shuffle ->
+    | Randomize `Shuffle ->
       p.library <- shuffled_library t p.library;
       source_name
     | Look_at look ->
@@ -1383,6 +1584,7 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
            | Surveil _ -> true
            | _ -> false
          in
+         if n > 0 then fire_library_action t ~controller ~surveil;
          let header =
            if surveil
            then "Surveil — select cards for the graveyard, top first"
@@ -1637,7 +1839,7 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
          card to put into a library. *)
       let card =
         match item with
-        | Some { kind = Spell { plan = { obj_id; _ }; is_copy = false; _ }; _ } -> Some (obj_exn t obj_id)
+        | Some { kind = Spell { plan = { obj_id; _ }; origin = Cast_card; _ }; _ } -> Some (obj_exn t obj_id)
         | _ -> None
       in
       if Option.value (Map.find p.spells_cast_by_name (source_card_name ())) ~default:0 >= 2
@@ -1828,8 +2030,20 @@ and effect_step t (ctx : F.context) (step : F.step) =
     | Remove_spell sid ->
       t.stack
       <- List.filter t.stack ~f:(fun s -> not (Ids.Stack_item_id.equal s.stack_id sid))
-    | Collect_players { remaining = []; count; _ } -> record t count
-    | Collect_players { remaining = seat :: remaining; count; task } ->
+    | Collect_players { remaining = []; count; task = Search _; _ } -> record t count
+    | Collect_players { remaining = []; picks; count; task = Select task } ->
+      let decliners = List.filter_map (List.rev picks) ~f:(fun (s, ids) ->
+        Option.some_if (List.is_empty ids) s) in
+      let objects = List.concat_map (List.rev picks) ~f:(fun (_, ids) ->
+        List.map ids ~f:(fun id -> let obj = obj_exn t id in obj, characteristics t obj)) in
+      record t ~decliners ~objects count;
+      (* CR 101.4. Don't expose a private discard until every player
+         has decided. Sacrifices are simultaneous too. *)
+      (match task.destination with
+       | `Discard -> discard_together t ctx (List.map picks ~f:snd) []
+       | `Sacrifice -> sacrifice_together t (List.map objects ~f:fst)
+       | _ -> ())
+    | Collect_players { remaining = seat :: remaining; count; task; picks } ->
       let owner = player t seat in
       let eval = evaluate_battlefield t in
       let selector = selector_for t ctx eval in
@@ -1840,15 +2054,17 @@ and effect_step t (ctx : F.context) (step : F.step) =
          let ids =
            match task.from_zone with
            | `Battlefield ->
-             List.map (matching_in t eval selector task.filter) ~f:(fun obj -> obj.id)
+             List.filter_map (matching_in t eval selector task.filter) ~f:(fun obj ->
+               Option.some_if (not (Poly.equal task.destination `Sacrifice)
+                 || Seat.equal (Map.find_exn eval obj.id).controller seat) obj.id)
            | `Hand -> List.filter owner.hand ~f:(matches_card task.filter)
            | `Hand_or_graveyard ->
              List.filter (owner.hand @ owner.graveyard) ~f:(matches_card task.filter)
          in
          let max = Option.value task.max ~default:(List.length ids) in
-         let decision = ask (Select_cards ({ task; remaining; count }, ids)) in
+         let decision = ask (Select_cards ({ task; remaining; count; picks }, ids)) in
          if List.is_empty ids || max <= 0
-         then next (Collect_players { task = Select task; remaining; count })
+         then next (Collect_players { task = Select task; remaining; count; picks = (seat, []) :: picks })
          else (
            match task.decline with
            | Some label ->
@@ -1867,7 +2083,7 @@ and effect_step t (ctx : F.context) (step : F.step) =
              choose_one t seat task.prompt (options @ [ label ]) decision
            | None -> choose_cards t seat task.prompt ~min:task.min ~max ids decision)
        | Search task ->
-         let state = { F.task; remaining; count } in
+         let state = { F.task; remaining; count; picks } in
          (* CR 701.19. A player decides to search before seeing either
             the contents of the library or whether a match exists. *)
          if task.optional
@@ -2047,6 +2263,7 @@ and take_cards t (ctx : F.context) top rest destination picks =
   | `Graveyard ->
     move_cards
       t
+      ~order_graveyard:true
       (List.map top ~f:(fun id ->
          ( obj_exn t id
          , if List.mem picks id ~equal:Ids.Card_instance_id.equal
@@ -2100,6 +2317,12 @@ let resume_effect_choice t seat (ctx : F.context) (choice : F.choice) indices =
   | Join_forces (total, rest) -> join_forces t ctx (total + one ()) rest
   | Replace_tokens (event, options) -> apply_token_rule t ctx event (List.nth_exn options (one ()))
   | Acknowledge -> ()
+  | Call_coin ->
+    let heads = Splittable_random.bool t.rng in
+    let won = Bool.equal (one () = 0) heads in
+    record t (Bool.to_int won);
+    report_resolution t (sprintf "%s — %s the flip"
+      (if heads then "Heads" else "Tails") (if won then "won" else "lost"))
   | Take_revealed (owner, revealed, eligible) ->
     let chosen = select eligible indices in
     record t (List.length chosen);
@@ -2125,12 +2348,13 @@ let resume_effect_choice t seat (ctx : F.context) (choice : F.choice) indices =
     (match state.task.destination with
      | `Battlefield ->
        enter_battlefield_together t (List.map picks ~f:(fun id -> obj_exn t id, seat))
+     | `Sacrifice | `Discard -> ()
      | `Hand -> moves t Hand picks
      | `Library_top -> moves t Library (List.rev picks)
      | `Library_bottom -> moves t ~top:false Library picks);
     next
       (Collect_players
-         { state with task = Select state.task; count = state.count + List.length picks })
+         { state with task = Select state.task; picks = (seat, picks) :: state.picks; count = state.count + List.length picks })
   | Sacrifice (state, ids) ->
     let picks = select ids indices in
     let names = String.concat ~sep:", " (List.map picks ~f:(public_permanent t)) in
@@ -2150,6 +2374,15 @@ let resume_effect_choice t seat (ctx : F.context) (choice : F.choice) indices =
     if one () = 0 then search_cards t ctx seat state else skip state
   | Search_cards (state, ids) ->
     finish_search t ctx seat state (List.filter_map indices ~f:(List.nth ids))
+  | Attack_copy (state, choices) ->
+    let defender = List.hd_exn state.defenders in
+    let assignments = match one () with
+      | 0 -> state.assignments
+      | n -> (defender, List.nth_exn choices (n - 1)) :: state.assignments
+    in
+    attacking_copies t ctx { state with defenders = List.tl_exn state.defenders; assignments }
+  | Choose_tap_state ids ->
+    (match one () with 0 -> () | 1 -> tap_cards t `Tap ids | _ -> tap_cards t `Untap ids)
   | Tap_cards (action, ids) -> tap_cards t action (select ids indices)
   | Mana (retention, payments) ->
     let seat, amounts = List.nth_exn payments (one ()) in

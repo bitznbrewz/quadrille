@@ -594,3 +594,76 @@ let%test_unit "CR 614.12. A compiled entry mode and an independent life payment 
       [%test_eq: int] (40 - (2 * pay) + (3 * mode)) (I.life t Seat_0);
       Cr_engine.invariant t)
 ;;
+
+let%test_unit "A compiled prepare face casts from the battlefield, copies on a prepared \
+               cast, and pays its own costs"
+  =
+  let front =
+    card
+      ~type_line:"Creature — Wizard"
+      ~power:"2"
+      ~toughness:"2"
+      ~oracle_text:"This creature enters prepared."
+      ~mana_cost:"{0}"
+      "Campus Poet"
+  in
+  let back = instant ~mana_cost:"{G/W}" "Quick Rhyme" in
+  let source =
+    { front with
+      name = front.name ^ " // " ^ back.name
+    ; layout = "prepare"
+    ; faces = front.faces @ back.faces
+    }
+  in
+  let listener = card ~type_line:"Artifact" "Refrain" in
+  let t =
+    game
+      [ compile
+          source
+          {|{"statics":[{"kind":"enters_prepared"}],
+             "other_face":{"spell":{"kind":"sequence","effects":[
+               {"kind":"if","cond":"kicked","then":{"kind":"gain_life","amount":2}},
+               {"kind":"if","cond":{"cast_from":"exile"},"then":{"kind":"gain_life","amount":3}},
+               {"kind":"if","cond":{"paid_with":"G"},"then":{"kind":"gain_life","amount":5}}]},
+                           "additional_costs":[{"kind":"kicker","cost":"{1}"}]}}|}
+      ; compile
+          listener
+          {|{"triggers":[{"event":{"kind":"cast_spell","caster":"you","origin":"prepared"},
+                           "effect":{"kind":"copy_spell","spell":"event_spell"}}],
+             "statics":[{"kind":"additional_copies","count":1}]}|}
+      ]
+  in
+  let poet = in_hand t source in
+  ignore (put t listener : Cr_object.t);
+  cast t poet;
+  assert poet.prepared;
+  [%test_eq: string option] (Some back.name) (I.prepared_spell_name t poet);
+  I.add_mana t Seat_0 (Color G) 1;
+  I.add_mana t Seat_0 Colorless 1;
+  I.set_phase t ~active:Seat_0 Upkeep;
+  let _, choices = priority t in
+  let names =
+    List.filter_map choices ~f:(function
+      | Cast_spell { card_id; card_name; _ }
+        when Ids.Card_instance_id.equal card_id poet.id -> Some card_name
+      | _ -> None)
+  in
+  [%test_eq: string list] [ back.name; back.name ^ " [Kicked]" ] names;
+  let index =
+    List.find_mapi choices ~f:(fun i -> function
+      | Cast_spell { card_name; _ } when String.is_suffix card_name ~suffix:"[Kicked]" ->
+        Some i
+      | _ -> None)
+    |> Option.value_exn
+  in
+  Cr_engine.apply_action t Seat_0 (Choose_legal_index { index; mana_constraint = None })
+  |> Result.ok_or_failwith;
+  [%test_eq: Zone.t] Battlefield poet.zone;
+  assert (not poet.prepared);
+  [%test_eq: int] 0 (Mana_pool.total (I.mana_pool t Seat_0));
+  I.resolve_all_stack t;
+  Cr_engine.invariant t;
+  (* Kicker applies to the original and both copies. Only the prepared cast originated in
+     exile and spent a green mana. *)
+  [%test_eq: int] (40 + (3 * 2) + 3 + 5) (I.life t Seat_0)
+;;

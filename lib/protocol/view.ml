@@ -239,6 +239,7 @@ module Seat_view = struct
               List.filter_opt
                 [ (if perm.is_commander then Some "CMDR" else None)
                 ; (if perm.tapped then Some "TAPPED" else None)
+                ; Option.map perm.prepared_spell ~f:(sprintf "PREPARED=%s")
                 ; (if perm.summoning_sick then Some "SICK" else None)
                 ; (if perm.damage_marked > 0
                    then Some (sprintf "DMG=%d" perm.damage_marked)

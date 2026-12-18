@@ -8,7 +8,7 @@ from pathlib import Path
 
 from export_playgroup_pod import ORACLE_GZ, REPO_ROOT, parse_decklist
 
-PRESETS = ["lesbian_mukbang"]
+PRESETS = ["lesbian_mukbang", "codie_ravenous_codex"]
 OUTPUT = REPO_ROOT / "data" / "preset_oracle.json"
 FIELDS = "id layout name type_line mana_cost oracle_text cmc power toughness loyalty".split()
 

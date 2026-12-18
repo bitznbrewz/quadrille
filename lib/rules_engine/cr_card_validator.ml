@@ -11,10 +11,12 @@ let max_sequence_depth = 8
 type scope =
   { has_x : bool
   ; has_amount : bool
+  ; has_spell : bool
+  ; has_ability : bool
   ; recipients : Dsl.Trigger_event.recipients
   }
 
-let unbound = { has_x = false; has_amount = false; recipients = Neither }
+let unbound = { has_x = false; has_amount = false; has_spell = false; has_ability = false; recipients = Neither }
 
 let check_player ~error scope (relation : Player_rel.t) =
   match relation with
@@ -50,7 +52,7 @@ let rec check_selector ~error scope depth (filter : Object_filter.t) =
     | Planeswalker
     | Permanent
     | Tapped
-    | Attacking
+    | Attacking | Attacked_this_turn | Prepared
     | Dealt_damage_this_turn
     | Damaged_by_source_this_turn
     | Suspected
@@ -76,6 +78,7 @@ and check_quantity ~error scope depth (qty : Quantity.t) =
     | Controller_life
     | Controller_hand_size
     | Controller_library_size
+    | Commander_casts | Creatures_died_this_turn | Smallest_hand_size
     | Controller_graveyard_size
     | Source_counters _
     | Opponent_noncombat_damage_this_turn
@@ -100,7 +103,7 @@ and check_quantity ~error scope depth (qty : Quantity.t) =
       child a;
       child b
     | Life_lost_this_turn rel | Cards_drawn_this_turn rel -> check_player ~error scope rel
-    | Count_objects f | Sum_power f | Greatest_power f | Total_mana_value f ->
+    | Count_objects f | Count_colors f | Count_basic_land_types f | Count_distinct_names f | Count_graveyard f | Sum_power f | Greatest_power f | Total_mana_value f ->
       check_selector ~error scope (depth + 1) f
     | X -> if not scope.has_x then error "uses X without an X cost"
     | Trigger_amount -> if not scope.has_amount then error "requires a trigger amount")
@@ -129,6 +132,7 @@ let check_grant ~error ({ cond; filter; mods } : Continuous_grant.t) =
     | Set_base_pt (p, t) | Modify_pt (p, t) ->
       value p;
       value t
+    | Remove_legendary
     | Add_type _
     | Add_subtype _
     | Set_types_and_subtypes _
@@ -157,22 +161,22 @@ let check_target ~error scope (target : Target_spec.chosen) =
 ;;
 
 let check_event ~error (event : Dsl.Trigger_event.t) =
-  let has_amount =
+  let has_amount, has_spell =
     match event with
-    | Cast_spell _ | Leaves_battlefield _ | Life_change _ | Deals_damage _ | Counter_added _
-    | Attacks { attacker = None; _ } -> true
+    | Cast_spell _ -> true, true
+    | Leaves_battlefield _ | Life_change _ | Deals_damage _ | Counter_added _
+    | Attacks { attacker = None; _ } -> true, false
     | Enters_battlefield _ | Dies _ | Draw_card _ | Attacks _
-    | Step_begins _ | Tap_change _ | Lose_control _ | Graveyard_move _ | Sacrificed _
-    | Final_chapter _ -> false
+    | Step_begins _ | Tap_change _ | Object_action _ | Graveyard_move _ | Library_action _
+    | Final_chapter _ -> false, false
   in
-  let scope = { unbound with has_amount } in
+  let scope = { unbound with has_amount; has_spell } in
   let player = check_player ~error scope in
   let check = check_filter ~error scope in
   let positive n = if n < 1 then error "requires a positive event count" in
   (match event with
    | Enters_battlefield { controller; filter; _ } -> player controller; check filter
-   | Leaves_battlefield f | Dies f | Counter_added (f, _) | Tap_change (_, f) | Lose_control f
-   | Sacrificed f -> check f
+   | Leaves_battlefield f | Dies f | Counter_added (f, _) | Tap_change (_, f) | Object_action (_, f) -> check f
    | Cast_spell { caster; filter; nth_this_turn; expend; origin; include_copies; _ } ->
      player caster;
      check_filter ~error { scope with has_x = true } filter;
@@ -182,7 +186,7 @@ let check_event ~error (event : Dsl.Trigger_event.t) =
         && (Option.is_some nth_this_turn || Option.is_some expend || not (Poly.equal origin `Anywhere))
      then error "spell copies have no cast number, mana spent or cast origin"
    | Draw_card (who, nth) -> player who; Option.iter nth ~f:positive
-   | Life_change (who, _) | Step_begins (_, who) | Final_chapter who -> player who
+   | Library_action (_, who) | Life_change (who, _) | Step_begins (_, who) | Final_chapter who -> player who
    | Deals_damage { pattern; exact_amount; _ } ->
      Option.iter exact_amount ~f:positive;
      (match pattern with
@@ -193,14 +197,15 @@ let check_event ~error (event : Dsl.Trigger_event.t) =
          | Any_recipient -> ()
          | Creature f -> check f
          | Player who | Affected who -> player who))
-   | Attacks { attacker; player = who; minimum; first_time; defending } ->
+   | Attacks { attacker; player = who; minimum; first_time; per_player; defending } ->
+     if per_player && Option.is_some attacker then error "per_player counts defending players, not attackers";
      player who;
      positive minimum;
      Option.iter defending ~f:player;
      Option.iter attacker ~f:check;
      if first_time && Option.is_none attacker then error "first_time requires an attacker"
    | Graveyard_move (_, who, filter) -> player who; check filter);
-  { scope with recipients = Dsl.Trigger_event.recipients event }
+  { scope with recipients = Dsl.Trigger_event.recipients event; has_ability = true }
 ;;
 
 let iter_activations (def : Dsl.Card_def.t) ~f =
@@ -218,6 +223,7 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
     | Dsl.Land_etb_condition.Untapped_if_control (filter, minimum) ->
       check_filter ~error:(error "entry") unbound filter;
       if minimum < 1 then error "entry" "requires a positive count"
+    | Untapped_first_turns n -> if n < 1 then error "entry" "requires a positive turn count"
     | Always_untapped | Always_tapped | Shock_pay_2_life | Bolt_pay_3_life
     | Untapped_if_two_or_more_opponents | Untapped_if_two_or_more_other_lands
     | Untapped_if_two_or_fewer_other_lands | Untapped_if_controls_basic_type _
@@ -225,8 +231,12 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
   in
   List.iter def.mana_abilities ~f:(function
     | Counted (_, value) -> check_quantity ~error:(error "mana amount") unbound 0 value
-    | Restricted (_, filter) -> check_filter ~error:(error "mana spending") unbound filter
+    | Colors_among filter | Restricted (_, filter) -> check_filter ~error:(error "mana spending") unbound filter
+    | Chosen_color ->
+      if entry_mode_count <> List.length Card.Color.all
+      then add_error "chosen_color needs a five-color choice on entry in WUBRG order"
     | Commander_color_scry _ | Command_tower | Simple_colors _ | Pain _ | Horizon _
+    | Produce_colors _
     | Colorless _ | Fixed_pair _ | Signet _ | Filter _ | Exotic_orchard | Any_color
     | Verge _ | Tainted _ | Treasure_sac | Colored_amount _ | Vivi_power_mana
     | Forbidden_orchard | River_of_tears | Spire_of_industry -> ());
@@ -245,7 +255,8 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
       | Previous kind ->
         if not (List.mem previous kind ~equal:Poly.equal)
         then error "requires a compatible previous result"
-      | Event_subject domain ->
+      | Event_subject `Spell -> if not scope.has_spell then error "requires a spell event"
+      | Event_subject ((`Stack_item | `Damageable | `Permanent) as domain) ->
         (match scope.recipients, domain with
          | Creature_and_controller, (`Permanent | `Damageable) | Damageable, `Damageable -> ()
          | (Creature_and_controller | Damageable), `Stack_item
@@ -296,6 +307,12 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
           branch ".May" sub;
           []
         | If { cond; then_; else_ } ->
+          (match cond with
+           | Resolution_number _ when not scope.has_ability ->
+             add_error (label ^ " resolution_number needs a permanent trigger")
+           | Resolution_number _ | Check _ | Graveyard_target_matches _ | Dealt_excess_damage
+           | Hand_contains _ | Graveyard_contains _ | Paid_with _ | Cast_from _
+           | Kicked | Active_opponent_with_cards _ -> ());
           check (If { cond; then_ = Nop; else_ = Nop });
           branch ".then" then_;
           branch ".else" else_;
@@ -320,7 +337,7 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
             List.count modes ~f:(fun (_, mode) -> Dsl.Effect.has_chosen_target (Core mode))
           in
           if targeted > 0 && not allow_modal
-          then add_error (label ^ ".Modal must announce targets on a top-level spell");
+          then add_error (label ^ ".Modal must announce targets on a top-level spell or trigger");
           if (targeted > 1 || (ability && targeted > 0)) && max_choices > 1
           then add_error (label ^ ".Modal cannot combine separately targeted modes");
           List.iteri modes ~f:(fun i (_, mode) ->
@@ -344,6 +361,15 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
           let scope =
             match event with
             | Step _ -> unbound
+            | Combat_damage_this_combat _ -> { unbound with recipients = Affected_player; has_amount = true }
+            | Tapped_for_mana_this_turn filter ->
+              check_filter ~error:(error label) unbound filter;
+              if Option.is_none (Dsl.Core_effect.triggered_mana future)
+              then add_error (label ^ " triggered mana needs a fixed positive mana output");
+              unbound
+            | Next_cast_this_turn f ->
+              check_filter ~error:(error label) unbound f;
+              { unbound with has_spell = true }
             | Attacks_until_next_turn _ -> { unbound with recipients = Creature_and_controller }
           in
           independent ~scope ~label:(label ^ ".delayed") future;
@@ -361,6 +387,13 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
         | Move_object _ ->
           check body;
           [ `Count; `Controller; `Object ]
+        | Choose_cards _ ->
+          check body;
+          [ `Count; `Cards; `Decliners ]
+        | Sacrifice_choice { who; count; filter } ->
+          check (Sacrifice_choice { who; count; filter = Any });
+          check_filter ~error:(error label) { scope with recipients = Affected_player } filter;
+          [ `Count ]
         | Mill _ ->
           check body;
           [ `Count; `Cards ]
@@ -377,6 +410,8 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
           check body;
           let tokens = match tokens with `Batch ts -> ts | `Investigate -> [ Dsl.Token_spec.clue ] in
           List.iter tokens ~f:(fun token -> List.iter token.abilities ~f:(function
+            | Triggered (`Cast filter, _) | Search_land { filter; _ } -> check_filter ~error:(error label) unbound filter
+            | Triggered ((`Dies | `Attacks), _)
             | Treasure_mana | Food_life | Clue_draw | Blood_filter | Dies_create _ -> ()
             | Continuous_grant grant -> check_grant ~error:(error label) grant));
           [ `Count ]
@@ -387,13 +422,12 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
         | Lose_life _
         | Deal_damage_each _
         | Move_matching _
-        | Choose_cards _
-        | Sacrifice_choice _
         | Search_library _
         | Exile_impulse _
         | Add_counters _
         | Add_player_counters _
-        | Roll_die _
+        | Cast_now _
+        | Randomize (`Die _ | `Coin)
         | Look_at (Choose_from_top _ | Reveal_for_battlefield _) ->
           check body;
           [ `Count ]
@@ -401,7 +435,7 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
           (match def.faces, reverse, action with
            | Transforming _, false, (`In_place | `Exile_return) | Single, true, (`In_place | `Return_front)
              -> ()
-           | (Single | Transforming _ | Modal_spell _ | Adventure _ | Modal_land _ | Split _ | Disguisable _), _, _ ->
+           | (Single | Transforming _ | Modal_spell _ | Adventure _ | Prepare _ | Modal_land _ | Split _ | Disguisable _), _, _ ->
              add_error (label ^ " requires a compatible transforming face"));
           []
         | Win_game (You_and _ | Each (Any | Opponent | Dealt_damage_this_turn)) ->
@@ -411,17 +445,17 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
         | Require_target _
         | Create_copy _
         | Grant_play_permission _
-        | Tap_or_untap _
+        | Set_status _
         | Apply_continuous _
         | Attach_self _
         | Add_mana _
-        | Additional_land_drops _
+        | Copy_spell _
         | Prevent _
         | Extra _
         | Grant_next_cast_keyword _
         | Win_game _
         | Set_max_hand_size _
-        | Shuffle
+        | Randomize `Shuffle
         | Redirect
         | Pair _
         | Look_at (Hand _ | Top_card _ | Scry _ | Surveil _ | Reorder_top _) ->
@@ -471,29 +505,36 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
      if not creature then add_error "Disguise requires a creature";
      Option.iter when_turned_up ~f:(fun (_, body) ->
        check_body ~ability:true ~has_x:false ~label:"when_turned_up" body)
-   | Split { other; _ } | Modal_spell other | Adventure other ->
-     let face, _ = List.last_exn (Dsl.Card_def.cast_faces def oracle) in
+   | Split { other; _ } | Modal_spell other | Adventure other | Prepare other ->
+     let face = Dsl.Face_def.alternate oracle Mdfc_back other in
      if String.is_empty (String.strip other.name) then add_error "Missing second face name";
      if Card.Oracle_card.is_land face.oracle then add_error "Use a land face for a back land";
      if Card.Oracle_card.is_creature face.oracle
         && (Option.is_none other.power || Option.is_none other.toughness)
      then add_error "Second creature face needs printed power and toughness";
      (match def.faces with
+      | Prepare _ when not creature || Card.Oracle_card.is_permanent face.oracle ->
+        add_error "Only a creature can have an instant or sorcery prepare spell"
       | Adventure _ when Card.Oracle_card.is_permanent face.oracle || not permanent ->
         add_error "Only a permanent can have an instant or sorcery Adventure"
       | Split _ when Card.Oracle_card.is_permanent face.oracle || permanent ->
         add_error "Split halves must be instants or sorceries"
-      | Split _ | Modal_spell _ | Adventure _ | Single | Disguisable _ | Modal_land _ | Transforming _ -> ());
+      | Split _ | Modal_spell _ | Adventure _ | Prepare _ | Single | Disguisable _ | Modal_land _ | Transforming _ -> ());
      check_spell
        ~label:"other.spell"
-       ~has_x:(other.mana_cost.x_count > 0)
+       ~has_x:(other.mana_cost.x_count > 0 || List.mem other.additional_costs Pay_x_life ~equal:Dsl.Additional_cost.equal)
        face.oracle
        ~subtypes:other.subtypes
        other.spell);
   let check_distinct ~label tags =
     if List.contains_dup tags ~compare:String.compare then add_error (label ^ " contains duplicate costs")
   in
-  List.map def.additional_costs ~f:(function
+  let check_additional creature (costs : Dsl.Additional_cost.t list) =
+  List.map costs ~f:(function
+    | Sacrifice_for_reduction { filter; generic } ->
+      check_filter ~error:(error "additional_costs") unbound filter;
+      if generic < 1 then add_error "Sacrifice reduction must be positive";
+      "Sacrifice_for_reduction"
     | Pay_life_or_discard _ -> "Pay_life_or_discard"
     | Kicker _ -> "Kicker"
     | Offspring _ ->
@@ -503,7 +544,11 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
     | Retrace_discard_land ->
       add_error "Retrace discard is added only when using retrace";
       "Retrace_discard_land")
-  |> check_distinct ~label:"additional_costs";
+  |> check_distinct ~label:"additional_costs"
+  in
+  check_additional creature def.additional_costs;
+  Option.iter (Dsl.Face_def.back_spell def.faces) ~f:(fun other ->
+    check_additional (List.mem other.types Creature ~equal:Card.Card_type.equal) other.additional_costs);
   List.map def.alt_costs ~f:(function
     | Overload { cost; body } ->
       if permanent then add_error "permanent card cannot have overload";
@@ -519,7 +564,7 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
       if not permanent then add_error "Warp requires a permanent";
       "Warp"
     | Free_if_commander -> "Free_if_commander"
-    | Disguise _ | Bolas_citadel_life | Without_paying_mana_cost ->
+    | Disguise _ | Bolas_citadel_life | Without_paying_mana_cost | For_mana _ ->
       add_error "The selected face or casting permission must supply this alternative cost";
       "permission")
   |> check_distinct ~label:"alt_costs";
@@ -528,7 +573,7 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
   iter_activations def ~f:(fun ~label ab ->
     check_condition ~error:(error label) unbound ab.cost.requires;
     List.iter
-      [ Option.map ab.cost.sacrifice_matching ~f:(fun s -> s.filter); ab.cost.tap_attached; ab.cost.tap_matching ]
+      [ Option.map ab.cost.sacrifice_matching ~f:(fun s -> s.filter); ab.cost.tap_attached; ab.cost.tap_matching; Some ab.cost.exile_gy_filter ]
       ~f:(Option.iter ~f:(check_filter ~error:(error label) unbound));
     let previous, variable =
       match ab.cost.sacrifice_matching with
@@ -542,13 +587,14 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
     let scope = check_event ~error:(error label) tr.event in
     let condition_needs_affected =
       match tr.condition with
+      | Check cond -> check_condition ~error:(error label) scope cond; false
       | Affected_player_controls_more_lands -> true
       | Greater_power_or_toughness ->
         (match tr.event with
          | Enters_battlefield _ -> ()
          | Cast_spell _ | Leaves_battlefield _ | Life_change _ | Deals_damage _ | Counter_added _
-         | Dies _ | Draw_card _ | Attacks _ | Step_begins _ | Tap_change _ | Lose_control _
-         | Graveyard_move _ | Sacrificed _ | Final_chapter _ ->
+         | Dies _ | Draw_card _ | Attacks _ | Step_begins _ | Tap_change _ | Object_action _
+         | Graveyard_move _ | Library_action _ | Final_chapter _ ->
            error label "comparison requires an entering permanent");
         false
       | Controllers_turn | Controller_attacked | Controller_cast_creature_and_noncreature
@@ -572,7 +618,7 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
     let needs_affected =
       condition_needs_affected ||
       match tr.optional_payment with
-      | Some (Affected_player_may_pay_to_prevent _) -> true
+      | Some (Affected_player_may_pay_to_prevent _ | Affected_player_may_pay_life_to_prevent _) -> true
       | Some (Controller_may_pay_life_to_resolve _)
       | None
       | Some (Controller_may_pay_to_resolve _ | Controller_may_pay_hybrid_to_resolve _) -> false
@@ -582,6 +628,7 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
      | None
      | Some
          ( Affected_player_may_pay_to_prevent _
+         | Affected_player_may_pay_life_to_prevent _
          | Controller_may_pay_to_resolve _
          | Controller_may_pay_hybrid_to_resolve _ ) -> ());
     if Option.is_some (Dsl.Effect.secondary_target tr.body)
@@ -600,16 +647,18 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
       selector filter;
       value delta;
       check_player ~error unbound applies_to
-    | Activation_cost_modifier { filter; _ } -> selector filter
+    | Activation_cost_modifier { filter; reduction; _ } -> selector filter; value reduction
     | Replace_tokens { instead; _ } ->
       List.iter instead ~f:(fun tok ->
         List.iter tok.abilities ~f:(function
           | Continuous_grant grant -> check_grant ~error grant
+          | Triggered (`Cast filter, _) | Search_land { filter; _ } -> selector filter
+          | Triggered ((`Dies | `Attacks), _)
           | Treasure_mana | Food_life | Clue_draw | Blood_filter | Dies_create _ -> ()))
     | Grant_cast_keyword { filter; applies_to; _ } ->
       selector filter;
       check_player ~error unbound applies_to
-    | Enters_tapped f | Cant_be_countered f | Untap_on_others_steps f -> selector f
+    | Additional_spell_triggers f | Entry (Tapped f | Untapped f) | Cant_be_countered f | Untap_on_others_steps f -> selector f
     | Max_hand_size { applies_to; _ } -> check_player ~error unbound applies_to
     | Play_from_top { cond; filter; _ } ->
       check_condition ~error unbound cond;
@@ -620,17 +669,22 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
       has_chapters := true;
       List.iteri chapters ~f:(fun i body ->
         check_body ~ability:true ~has_x:false ~label:(sprintf "%s.chapter[%d]" label i) (Core body))
-    | Choose_on_entry _ ->
+    | Entry (Choose _) ->
       if !has_entry_choice then error "duplicates Choose_on_entry";
       has_entry_choice := true
+    | Entry Prepared ->
+      (match def.faces with
+       | Prepare _ -> ()
+       | Single | Split _ | Modal_spell _ | Adventure _ | Modal_land _
+       | Disguisable _ | Transforming _ -> error "enters_prepared requires a prepare spell")
+    | Entry (Counters (_, n)) -> value n
     | Combat_requirement _
     | Sacrifice_when_unattached
     | Extra_modes_with_commander
-    | Double_own_life_gain
+    | Mana_rule _ | Opening_hand_battlefield | Replace _
     | Skip_opp_extra_turns
     | Doesnt_untap_in_untap_step
-    | Enters_with_counters _
-    | Enters_under_opp_control
+    | Entry Under_opponent_control
     | Replace_graveyard_with_exile
     | Additional_land_drops _
     | Special _ -> ());
@@ -651,11 +705,11 @@ let check_both_faces ~oracle (def : Dsl.Card_def.t) ~check ~combine =
   let entry_mode_count =
     match def.faces with
     | Transforming back -> Int.max (modes def.statics) (modes back.statics)
-    | Single | Split _ | Modal_spell _ | Adventure _ | Modal_land _ | Disguisable _ -> modes def.statics
+    | Single | Split _ | Modal_spell _ | Adventure _ | Prepare _ | Modal_land _ | Disguisable _ -> modes def.statics
   in
   let%bind front = check ~reverse:false ~entry_mode_count ~oracle def in
   match def.faces with
-  | Single | Split _ | Modal_spell _ | Adventure _ | Modal_land _ | Disguisable _ -> Ok front
+  | Single | Split _ | Modal_spell _ | Adventure _ | Prepare _ | Modal_land _ | Disguisable _ -> Ok front
   | Transforming back ->
     let side = Dsl.Card_def.transformed_side ~coverage:def.coverage back in
     let%map reverse =
@@ -718,13 +772,11 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
     check_nonneg ~label:(label ^ ".hybrid.length") (List.length mc.hybrid)
   in
   let check_keyword ~label = function
-    | Cr_keyword.Ward n -> check_nonneg ~label:(label ^ ".Ward") n
+    | Cr_keyword.Ward n | Ward_life n -> check_nonneg ~label:(label ^ ".Ward") n
     | Cr_keyword.Delve -> add_auto_pick "keyword.Delve"
     | Cr_keyword.Retrace -> add_auto_pick "keyword.Retrace"
     | Cr_keyword.Soulbond -> add_auto_pick "keyword.Soulbond"
-    | Cr_keyword.Gravestorm | Cr_keyword.Storm ->
-      if Dsl.Effect.has_chosen_target (Dsl.Spell.body def.spell)
-      then add_auto_pick "keyword.Storm (targeted)"
+    | Cr_keyword.Gravestorm | Cr_keyword.Storm
     | Flying
     | First_strike
     | Double_strike
@@ -751,13 +803,6 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
     | Changeling
     | Crew_power_plus_two -> ()
   in
-  let check_target_spec (spec : Target_spec.chosen) =
-    match spec with
-    | `Gy_card _ -> add_auto_pick "graveyard card"
-    | `Own_gy_card Any | `Gy_permanent _ -> ()
-    | `Own_gy_card _ | `Own_gy_permanent _ -> add_auto_pick "own graveyard card"
-    | #Target_spec.player | #Target_spec.bounce | `Damageable _ | `Single_target_stack_item -> ()
-  in
   let check_value ?(signed = false) ~label q =
     (* Cap the entire expression, not just its literals. Otherwise nested scaling bypasses the limit on
        e.g. the number of tokens to create. A dynamic term has weight one, independent of the game state. *)
@@ -779,10 +824,11 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
         | Scale (factor, qty) -> literal factor * weight (depth + 1) qty
         | X
         | Trigger_amount
-        | Count_objects _
+        | Count_objects _ | Count_colors _ | Count_basic_land_types _ | Count_distinct_names _ | Count_graveyard _
         | Controller_life
         | Controller_hand_size
         | Controller_library_size
+    | Commander_casts | Creatures_died_this_turn | Smallest_hand_size
         | Controller_graveyard_size
         | Source_counters _
         | Opponent_noncombat_damage_this_turn
@@ -819,6 +865,7 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
       | Set_cda_pt (p, t) | Set_base_pt (p, t) | Modify_pt (p, t) ->
         check_value ~signed:true ~label:(label ^ ".power") p;
         check_value ~signed:true ~label:(label ^ ".toughness") t
+      | Remove_legendary
       | Add_type _
       | Add_subtype _
       | Set_types_and_subtypes _
@@ -829,7 +876,7 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
       | Remove_all_abilities
       | Grant_ability
           (Sacrifice_for_any_color | Clue_draw | Create_on_attack _
-          | Tap_for_mana _ | Equip_zero | Switch_power_toughness | Prevent_combat_damage_and_draw _)
+          | Tap_for_any_color | Tap_for_mana _ | Equip_zero | Switch_power_toughness | Prevent_combat_damage_and_draw _)
       | Restrict _ | Cant_block | Switch_pt -> ()
       | Grant_ability (Draw_on_damage_to_player { count; _ }) -> check_pos ~label count
       | Grant_ability (Untap_and_modify_pt { mana; power; toughness }) ->
@@ -844,6 +891,8 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
     Option.iter tok.toughness ~f:(check_nonneg ~label:(label ^ ".toughness"));
     List.iter tok.keywords ~f:(check_keyword ~label:(label ^ ".keywords"));
     List.iter tok.abilities ~f:(function
+      | Triggered (_, (`Gain_life n | `Damage_opponents n)) -> check_pos ~label n
+      | Search_land { mana; _ } -> check_mana_cost ~label mana
       | Treasure_mana | Food_life | Clue_draw | Blood_filter | Dies_create _ -> ()
       | Continuous_grant grant -> check_mods ~label ~continuous:true grant.mods)
   in
@@ -870,7 +919,7 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
     | Controlled_by _
     | Owned_by _
     | Tapped
-    | Attacking
+    | Attacking | Attacked_this_turn | Prepared
     | Dealt_damage_this_turn
     | Damaged_by_source_this_turn
     | Suspected
@@ -886,10 +935,6 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
     if depth > max_sequence_depth
     then add_error (sprintf "%s exceeds maximum nesting depth (%d)" label max_sequence_depth)
     else (
-      List.iter (Dsl.Effect.requirements (Core eff)) ~f:(function
-        | Chosen spec -> check_target_spec spec
-        | Secondary spec -> check_target_spec (spec :> Target_spec.chosen)
-        | Relation _ | Filter _ | Event_subject _ | X | Amount | Recipient | Previous _ -> ());
       let child = check_core ~depth:(depth + 1) in
       let nested = child ~position:`Nested in
       (* Multi-target instructions require a corresponding announcement. Do not accept them in a position
@@ -900,8 +945,8 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
           check_value ~label limit;
           if not (Poly.equal position `Trigger) then add_error (label ^ " expects a triggered ability")
         | One_or_two _ ->
-          if not (Poly.equal position `Single_mode)
-          then add_error (label ^ " requires a spell mode chosen alone")
+          if not (Poly.equal position `Single_mode || Poly.equal position `Spell)
+          then add_error (label ^ " requires a spell or a spell mode chosen alone")
         | Matching _ | Target _ | Event_permanent -> ()
       in
       let count = check_value ~label in
@@ -910,10 +955,10 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
       | Require_target _
       | Prevent _
       | Attach_self _
-      | Extra _
+      | Extra (`Turn _ | `Combat)
       | Grant_next_cast_keyword _
       | Win_game _
-      | Shuffle
+      | Randomize (`Shuffle | `Coin)
       | Redirect
       | Pair _
       | Grant_play_permission _
@@ -924,6 +969,7 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
       | May sub -> nested ~label:(label ^ ".May") sub
       | If { cond; then_; else_ } ->
         (match cond with
+         | Resolution_number n -> check_pos ~label n
          | Active_opponent_with_cards n -> check_nonneg ~label n
          | Cast_from _ | Kicked | Dealt_excess_damage | Graveyard_contains _ | Paid_with _ | Hand_contains _ | Graveyard_target_matches _ | Check _ -> ());
         nested ~label:(label ^ ".then") then_;
@@ -935,8 +981,11 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
       | Modal { modes; max_choices; _ } ->
         check_len ~label ~max:max_bound modes;
         let spell = Poly.equal position `Spell in
-        if not spell then add_auto_pick "non_top_level_Modal (modes chosen during resolution)";
-        if Dsl.Effect.has_chosen_target (Core eff) then add_auto_pick "targeted_Modal";
+        let announced_trigger =
+          Poly.equal position `Trigger && max_choices = 1 && Dsl.Effect.has_chosen_target (Core eff)
+        in
+        if not (spell || announced_trigger)
+        then add_auto_pick "non_top_level_Modal (modes chosen during resolution)";
         let position = if spell && max_choices = 1 then `Single_mode else `Nested in
         List.iteri modes ~f:(fun i (_, sub) ->
           child ~position ~label:(sprintf "%s.Modal[%d]" label i) sub)
@@ -959,15 +1008,21 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
       | Deal_damage_each { players; objects; amount } ->
         if Option.is_none players && Option.is_none objects then add_error (label ^ " needs a recipient");
         count amount
-      | Move_object (From_graveyard _ | Reanimate _ | Exile_card _) -> add_auto_pick "graveyard card"
-      | Move_object (Source (`Graveyard, `Sacrifice)) ->
+      | Move_object (From_graveyard_up_to (_, max)) ->
+        if max < 1 || not (Poly.equal position `Spell)
+        then add_error (label ^ " requires an up-to limit on a spell")
+      | Move_object (From_graveyard _ | Reanimate _ | Exile_card _) -> ()
+      | Move_object (Source ((`Graveyard | `Stack), `Sacrifice)) ->
         add_error (label ^ " cannot sacrifice a card in a graveyard")
       | Move_object (Permanent _ | Bounce _ | Tuck _ | Flicker _ | Source _ | Event_permanent _) -> ()
-      | Move_matching { from_zone = `Graveyards _; destination = Destroy _ | Sacrifice; _ } ->
+      | Move_matching { from_zone = `Graveyards _ | `Previous_cards; destination = Destroy _ | Sacrifice; _ } ->
         add_error (label ^ " cannot destroy or sacrifice cards in graveyards")
       | Move_matching { from_zone = `Battlefield; _ } | Move_matching { destination = Exile | Hand; _ } ->
         ()
       | Choose_cards { min; max; from_zone; destination; filter; decline; _ } ->
+        if (Poly.equal destination `Discard && not (Poly.equal from_zone `Hand))
+           || (Poly.equal destination `Sacrifice && not (Poly.equal from_zone `Battlefield))
+        then add_error (label ^ " needs a legal source zone for discard or sacrifice");
         if Option.is_some decline && (min <> 0 || not (Option.equal Int.equal max (Some 1)))
         then add_error (label ^ ".Choose_cards decline label requires min=0 and max=1");
         if Poly.equal destination `Battlefield && includes_spell_type filter
@@ -976,9 +1031,7 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
         Option.iter max ~f:(fun n -> check_range ~label ~lo:min ~hi:max_bound n);
         if Poly.equal from_zone `Battlefield && Poly.equal destination `Battlefield
         then add_error (label ^ " permanent is already on the battlefield")
-      | Sacrifice_choice { count = q; _ } ->
-        count q;
-        add_auto_pick "Sacrifice_choice"
+      | Sacrifice_choice { count = q; _ } -> count q
       | Counter_spell { unless_pay; _ } ->
         Option.iter unless_pay ~f:(fun q ->
           count q;
@@ -992,7 +1045,7 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
            List.iter tokens ~f:(check_token_spec ~label:(label ^ ".token")));
         count q;
         (match who with
-         | Controller | Previous_controller | Each _ -> ()
+         | Controller | Previous_controller | Previous_decliners | Each _ -> ()
          | Target _ | You_and _ -> add_auto_pick "Create_token.recipient")
       | Create_copy { base_pt; _ } ->
         Option.iter base_pt ~f:(fun (p, t) ->
@@ -1007,12 +1060,12 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
              (sprintf "%s.Search_library has unsupported to_zone %s" label (Zone.to_string to_zone)));
         if Zone.equal to_zone Battlefield && includes_spell_type filter
         then add_error (label ^ ".Search_library cannot put Instant or Sorcery cards onto the Battlefield")
-      | Exile_impulse { count; _ } | Additional_land_drops count -> check_nonneg ~label count
-      | Tap_or_untap { target; up_to; _ } ->
+      | Exile_impulse { count; _ } | Extra (`Land_plays count) -> check_nonneg ~label count
+      | Set_status { target; up_to; _ } ->
         objects target;
         Option.iter up_to ~f:(fun n ->
           check_nonneg ~label n;
-          if n > 0 then add_auto_pick "Tap_or_untap.up_to")
+          if n > 0 then add_auto_pick "Set_status.up_to")
       | Apply_continuous { target; mods; _ } ->
         objects target;
         check_mods ~label ~continuous:false mods
@@ -1035,16 +1088,17 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
         (match on_change with
          | None -> ()
          | Some (`Resolve sub | `Trigger (_, sub)) -> nested ~label:(label ^ ".on_change") sub)
-      | Roll_die sides -> check_pos ~label sides
+      | Copy_spell { count = q; _ } -> count q
+      | Cast_now { cost; from_zone; put_lands; _ } ->
+        if put_lands && Poly.equal from_zone `Hand
+        then add_error (label ^ " putting a land directly requires a revealed top card");
+        check_mana_cost ~label cost;
+        if cost.x_count <> 0 then add_error (label ^ " requires a fixed alternative cost")
+      | Randomize (`Die sides) -> check_pos ~label sides
       | Set_max_hand_size { limit; _ } -> Option.iter limit ~f:(check_nonneg ~label)
       | Look_at look ->
         (match look with
-         | Scry n ->
-           check_nonneg ~label n;
-           add_auto_pick "Scry"
-         | Surveil n ->
-           check_nonneg ~label n;
-           add_auto_pick "Surveil"
+         | Scry n | Surveil n -> check_nonneg ~label n
          | Hand _ | Top_card _ -> ()
          | Reveal_for_battlefield { count = n; _ } -> count n
          | Reorder_top { count; _ } -> check_nonneg ~label count
@@ -1068,13 +1122,16 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
    | Disguisable { turn_up_cost; when_turned_up } ->
      check_mana_cost ~label:"turn_up_cost" turn_up_cost;
      Option.iter when_turned_up ~f:(fun (_, body) -> check_body ~label:"when_turned_up" body)
-   | Split { other; _ } | Modal_spell other | Adventure other ->
+   | Split { other; _ } | Modal_spell other | Adventure other | Prepare other ->
      check_mana_cost ~label:"other.mana_cost" other.mana_cost;
      check_len ~label:"other.activated" ~max:16 other.activated;
      check_len ~label:"other.extra_keywords" ~max:16 other.extra_keywords;
      List.iter other.extra_keywords ~f:(check_keyword ~label:"other.extra_keywords");
      check_body ~label:"other.spell" ~position:`Spell (Dsl.Spell.body other.spell));
-  List.iter def.additional_costs ~f:(function
+  let extra_costs = Option.value_map (Dsl.Face_def.back_spell def.faces) ~default:[]
+      ~f:(fun spell -> spell.additional_costs) in
+  List.iter (def.additional_costs @ extra_costs) ~f:(function
+    | Sacrifice_for_reduction { generic; _ } -> check_pos ~label:"sacrifice_for_reduction" generic
     | Pay_life_or_discard { life } ->
       check_pos ~label:"Pay_life_or_discard.life" life;
       add_auto_pick "Pay_life_or_discard"
@@ -1087,7 +1144,7 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
       check_body ~label:"overload.body" ~position:`Spell (Dsl.Untargeted_effect.body body)
     | Flashback cost -> check_mana_cost ~label:"flashback" cost
     | Warp cost -> check_mana_cost ~label:"warp" cost
-    | Free_if_commander | Disguise _ | Bolas_citadel_life | Without_paying_mana_cost -> ());
+    | Free_if_commander | Disguise _ | Bolas_citadel_life | Without_paying_mana_cost | For_mana _ -> ());
   Option.iter def.cycling ~f:(check_mana_cost ~label:"cycling");
   Option.iter def.channel ~f:(fun (cost, body) ->
     check_mana_cost ~label:"channel.cost" cost;
@@ -1113,6 +1170,13 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
     | Colored_amount { colors = _; amount; any_color = _; life_cost; sacrifice_self = _ } ->
       check_pos ~label:(label ^ ".amount") amount;
       check_nonneg ~label:(label ^ ".life_cost") life_cost
+    | Produce_colors { colors; all; activation_generic } ->
+      if List.is_empty colors then add_error (label ^ " needs at least one color");
+      check_nonneg ~label:(label ^ ".activation_generic") activation_generic;
+      if activation_generic > 0 && activation_generic < (if all then List.length colors else 1)
+      then add_error (label ^ " use a Signet for net-positive conversions")
+    | Chosen_color
+    | Colors_among _
     | Simple_colors _
     | Pain _
     | Horizon _
@@ -1138,7 +1202,7 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
      | Controller_gained_life
      | Controller_gained_and_lost_life
      | Controller_controls_four_or_more_artifacts
-     | Controller_controls_power_four_or_more -> ()
+     | Check _ | Controller_controls_power_four_or_more -> ()
      | Controllers_turn | Controller_attacked | Controller_cast_creature_and_noncreature
      | Greater_power_or_toughness | Affected_player_controls_more_lands | Chosen_mode _ -> ()
      | Controller_sacrificed (_, n) -> check_pos ~label n
@@ -1147,7 +1211,8 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
     (match tr.optional_payment with
      | Some (Controller_may_pay_life_to_resolve q) -> check_value ~label q
      | None | Some (Controller_may_pay_hybrid_to_resolve _) -> ()
-     | Some (Affected_player_may_pay_to_prevent n | Controller_may_pay_to_resolve n) ->
+     | Some (Affected_player_may_pay_to_prevent n | Affected_player_may_pay_life_to_prevent n
+            | Controller_may_pay_to_resolve n) ->
        check_nonneg ~label:(label ^ ".optional_payment") n);
     check_body ~position:`Trigger ~label:(label ^ ".body") tr.body);
   (* Activated abilities *)
@@ -1229,17 +1294,11 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
     if prompts > 1 then add_error (label ^ ".cost combines incompatible choice prompts");
     if ab.cost.mana.x_count > 0 && card_choices > 0
     then add_error (label ^ ".cost combines X and a card payment choice");
+    (* A single payment group, including multi-card sacrifices, is
+       selected explicitly by the controller. Payment order across
+       different groups is still fixed. *)
     if card_choices + Bool.to_int ab.cost.sacrifice_self > 1
-    then
-      add_auto_pick "activated.cost.payment_order (fixed order, cards chosen from their starting zones)"
-    else (
-      if ab.cost.discard_card then add_auto_pick "activated.cost.discard_card";
-      if ab.cost.exile_gy_cards > 0 then add_auto_pick "activated.cost.exile_gy_cards";
-      if ab.cost.sacrifice_artifacts > 0 then add_auto_pick "activated.cost.sacrifice_artifacts";
-      if ab.cost.sacrifice_nonlands > 0 then add_auto_pick "activated.cost.sacrifice_nonlands";
-      if ab.cost.sacrifice_creatures > 0 then add_auto_pick "activated.cost.sacrifice_creatures";
-      if Option.is_some ab.cost.sacrifice_token_named
-      then add_auto_pick "activated.cost.sacrifice_token_named");
+    then add_auto_pick "activated.cost.payment_order (fixed order, cards chosen from their starting zones)";
     if is_zero_cost ab.cost && not ab.once_per_turn
     then add_error (sprintf "%s is a repeatable zero-cost activated ability (infinite loop risk)" label);
     check_body ~position:`Activation ~label:(label ^ ".body") ab.body);
@@ -1251,7 +1310,7 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
     | Special _ -> add_error (label ^ " uses a built-in-only static ability")
     | Continuous_grant { mods; _ } -> check_mods ~label ~continuous:true mods
     | Activation_cost_modifier { reduction; minimum; _ } ->
-      check_nonneg ~label reduction;
+      check_value ~label reduction;
       check_nonneg ~label minimum
     | Replace_tokens { subtypes; instead } ->
       if List.is_empty subtypes || List.is_empty instead then add_error (label ^ " requires token types and replacements");
@@ -1259,29 +1318,32 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
       List.iter instead ~f:(check_token_spec ~label)
     | Cost_modifier { delta; _ } -> check_value ~signed:true ~label delta
     | Attack_tax { amount; _ } | Channel_reduction amount -> check_value ~label amount
-    | Choose_on_entry choices ->
+    | Entry (Choose choices) ->
       check_len ~label ~max:max_bound choices;
       if List.is_empty choices then add_error (label ^ " requires at least one choice")
     | Max_hand_size { limit; _ } -> Option.iter limit ~f:(check_nonneg ~label)
-    | Additional_land_drops n | Enters_with_counters (_, n) -> check_nonneg ~label n
+    | Additional_land_drops n | Entry (Counters (_, Const n)) -> check_nonneg ~label n
+    | Entry (Counters (_, q)) -> check_value ~label q
+    | Replace (`Additional_copies n) -> check_pos ~label n
     | Saga_chapters chapters ->
       check_len ~label ~max:max_bound chapters;
       if List.is_empty chapters then add_error (label ^ " requires at least one chapter");
       List.iteri chapters ~f:(fun i chapter ->
         check_core ~label:(sprintf "%s.chapter[%d]" label i) ~depth:0 ~position:`Trigger chapter)
     | Grant_cast_keyword _
-    | Enters_tapped _
+    | Entry (Tapped _ | Untapped _ | Prepared)
+    | Additional_spell_triggers _ | Mana_rule _ | Opening_hand_battlefield
     | Play_from_top _
     | Cant_be_countered _
     | Untap_on_others_steps _
     | Combat_requirement _
     | Sacrifice_when_unattached
     | Extra_modes_with_commander
-    | Double_own_life_gain
+    | Replace `Double_life_gain
     | Skip_opp_extra_turns
     | Doesnt_untap_in_untap_step
     | Replace_graveyard_with_exile -> ()
-    | Enters_under_opp_control -> add_auto_pick "Static_def.Enters_under_opp_control");
+    | Entry Under_opponent_control -> add_auto_pick "Static_def.Enters_under_opp_control");
   match List.rev !errors with
   | _ :: _ as errs -> Error errs
   | [] ->

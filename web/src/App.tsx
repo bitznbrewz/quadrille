@@ -23,6 +23,8 @@ import {
   VisibleLogEntry,
   VisibleObject,
   cmd,
+  isPreparedCast,
+  rulesPlayLabels,
   viewerSeat,
 } from './protocol';
 import {
@@ -1064,23 +1066,10 @@ export const App: React.FC = () => {
     return rulesState.pending_prompt[1].choices;
   }, [isRulesActive, rulesState?.pending_prompt]);
 
-  const selfBattlefieldIds = useMemo(
-    () => new Set((selfPlayer?.battlefield ?? []).map((o) => o.id)),
-    [selfPlayer?.battlefield],
+  const playableCardLabels = useMemo(
+    () => rulesPlayLabels(priorityChoices, selfPlayer?.battlefield ?? []),
+    [priorityChoices, selfPlayer?.battlefield],
   );
-
-  const playableCardLabels = useMemo(() => {
-    const map = new Map<number, string>();
-    for (const c of priorityChoices) {
-      if (c.kind[0] === 'Play_land') {
-        map.set(c.kind[1].card_id, 'LAND');
-      } else if (c.kind[0] === 'Cast_spell') {
-        const cid = c.kind[1].card_id;
-        map.set(cid, selfBattlefieldIds.has(cid) ? 'ACT' : 'CAST');
-      }
-    }
-    return map;
-  }, [priorityChoices, selfBattlefieldIds]);
 
   const externalPriorityChoices = useMemo<RulesLegalChoice[]>(() => {
     if (!isRulesActive || !selfPlayer || priorityChoices.length === 0) return [];
@@ -1205,7 +1194,10 @@ export const App: React.FC = () => {
         if (needsTargetOrChoiceConfirmation(matching)) {
           setPendingCardChoices({
             cardId: obj.id,
-            cardName: card?.name ?? 'Spell',
+            cardName:
+              obj.prepared_spell && matching.every((c) => isPreparedCast(c.kind, obj.prepared_spell))
+                ? obj.prepared_spell
+                : card?.name ?? 'Spell',
             choices: matching,
             selectedIndex: null,
           });

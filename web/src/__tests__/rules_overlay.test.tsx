@@ -7,7 +7,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { transformWithEsbuild } from 'vite';
 import { INITIAL_COMPILE_JOB_STATE } from '../components/CardCoverageWidget';
 import type { RulesLobbyPanelProps } from '../components/RulesOverlay';
-import type { BotEngine, RulesAction, RulesPrompt } from '../protocol';
+import { rulesPlayLabels, type BotEngine, type RulesAction, type RulesLegalChoice, type RulesPrompt } from '../protocol';
 import { OCAML_RULES_PROMPT_FIXTURES, OCAML_SERVER_MSG_FIXTURES } from './ocaml_wire_fixtures.generated';
 
 // Flatten nested CSS for jsdom so layer assertions use the actual table stylesheet.
@@ -26,6 +26,7 @@ Object.assign(globalThis, {
 });
 Object.defineProperty(globalThis, 'localStorage', { value: window.localStorage, configurable: true });
 // The table store and sound preferences read localStorage on first import.
+const { CardTile } = await import('../components/CardTile');
 const { RulesLobbyPanel, RulesPromptOverlay, TargetPickerOverlay } = await import('../components/RulesOverlay');
 
 let root: Root;
@@ -46,6 +47,39 @@ function button(selector: string) {
 const rules = OCAML_SERVER_MSG_FIXTURES.find((msg) => msg[0] === 'Rules_state')![1];
 const view = OCAML_SERVER_MSG_FIXTURES.find((msg) => msg[0] === 'View')![1].view;
 const presets = OCAML_SERVER_MSG_FIXTURES.find((msg) => msg[0] === 'Bots')![1].presets;
+
+describe('prepared battlefield spells', () => {
+  it('shows the inset spell between priority windows and keeps cast separate from activations', () => {
+    const obj = view.players[0].battlefield.find((o) => o.prepared_spell);
+    assert.ok(obj);
+    assert.equal(obj.card?.name, 'Emeritus of Conflict');
+    assert.equal(obj.prepared_spell, 'Lightning Bolt');
+    assert.equal(obj.card.faces[1].name, obj.prepared_spell);
+    assert.equal(view.players[0].command[0].prepared_spell, null);
+    const choice = (card_name: string, index: number): RulesLegalChoice => ({
+      index,
+      kind: ['Cast_spell', {
+        card_id: obj.id, card_name, from_command_zone: false, effective_mana_value: 1, target: null,
+      }],
+      description: card_name,
+    });
+    const spell = choice('Lightning Bolt', 1);
+    const ability = choice('Activate ability', 2);
+    assert.equal(rulesPlayLabels([], [obj]).has(obj.id), false);
+    assert.equal(rulesPlayLabels([ability], [obj]).get(obj.id), 'ACT');
+    assert.equal(rulesPlayLabels([spell, ability], [obj]).get(obj.id), 'CAST');
+    assert.equal(rulesPlayLabels([choice('Lightning Bolt [Kicked]', 3)], [obj]).get(obj.id), 'CAST');
+    assert.equal(rulesPlayLabels([ability, spell], [obj]).get(obj.id), 'CAST');
+    render(<CardTile obj={obj} enableSpringTap={false} />);
+    assert.equal(document.querySelector('.card-badge.prepared')?.textContent, 'PREPARED');
+    assert.match(document.querySelector('.card-tile')!.getAttribute('title')!, /Lightning Bolt/);
+    assert.equal(document.querySelector('.card-cast-tab'), null);
+    render(<CardTile obj={obj} castableHint enableSpringTap={false} />);
+    assert.equal(document.querySelector('.card-cast-tab')?.textContent, 'CAST');
+    render(<CardTile obj={{ ...obj, prepared_spell: null }} enableSpringTap={false} />);
+    assert.equal(document.querySelector('.card-badge.prepared'), null);
+  });
+});
 
 function lobby(seated: number, props: Partial<RulesLobbyPanelProps> = {}) {
   const seats = Array.from({ length: seated }, (_, seat) => ({

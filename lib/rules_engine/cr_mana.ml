@@ -3,7 +3,22 @@ open Quadrille_protocol
 open Cr_types
 
 module Mana_mode = struct
+  type conversion =
+    { activation_generic : int
+    ; output : [ `All of Mana_symbol.t list | `One of Mana_symbol.t list ]
+    }
+  [@@deriving sexp, compare, equal]
+
   type t =
+    | Produce_bundle of
+        { symbols : Mana_symbol.t list
+        ; choice : Mana_symbol.t list (** If nonempty, choose one in addition to [symbols]. *)
+        ; life_cost : int
+        ; self_damage : int
+        ; sacrifice_self : bool
+        ; remove_counters : (Counter_kind.t * int) option
+        }
+    | Convert of conversion
     | Produce_choice of
         { options : Mana_symbol.t list
         ; amount : int
@@ -40,6 +55,10 @@ module Mana_mode = struct
     | Tap_without_symbol of Mana_symbol.t
         (** Tap this permanent as a cost of a mana ability without {T}, e.g. Urza. *)
   [@@deriving sexp, compare, equal]
+
+  let bundle_size symbols choice =
+    List.length symbols + Bool.to_int (not (List.is_empty choice))
+  ;;
 end
 
 module Mana_source = struct
@@ -162,6 +181,9 @@ module Mana_source = struct
     nontapping_output t
     + List.fold t.modes ~init:0 ~f:(fun acc -> function
       | Nontapping _ -> acc
+      | Produce_bundle { symbols; choice; _ } -> Int.max acc (Mana_mode.bundle_size symbols choice)
+      | Convert { activation_generic; output } ->
+        Int.max acc ((match output with `All xs -> List.length xs | `One _ -> 1) - activation_generic)
       | Produce_choice { amount; _ } -> Int.max acc amount
       | Produce_pair { activation_generic; _ } -> Int.max acc (2 - activation_generic)
       | Filter_pair _ | Conditional _ | Tap_without_symbol _ -> Int.max acc 1)
@@ -169,7 +191,7 @@ module Mana_source = struct
 end
 
 module Source_activation = struct
-  type tap_cost = No_tap | Tap_symbol | Tap_without_symbol
+  type tap_cost = No_tap | Tap_symbol | Tap_and_remove of Counter_kind.t * int | Tap_without_symbol
   [@@deriving sexp, compare, equal]
 
   type t =
@@ -214,6 +236,8 @@ type payment_limits =
   ; damage_loss : Ids.Card_instance_id.t -> int -> int
   ; priority : payment_priority
   ; improvise_bound : improvise_bound option
+  ; as_any_color : bool
+  ; conversions : (Ids.Card_instance_id.t * Mana_mode.conversion) list
   ; mutable insufficient_life : bool
   }
 
@@ -225,7 +249,8 @@ let activation_loss ~damage_loss (a : Source_activation.t) =
 let max_mana_life_gain ~damage_loss sources =
   List.sum (module Int) sources ~f:(fun (src : Mana_source.t) ->
     List.fold src.modes ~init:0 ~f:(fun gain -> function
-      | Produce_choice { self_damage; _ } when self_damage > 0 ->
+      | Produce_choice { self_damage; _ } | Produce_bundle { self_damage; _ }
+        when self_damage > 0 ->
         Int.max gain (-(damage_loss src.source_id self_damage))
       | _ -> gain))
 ;;
@@ -429,7 +454,8 @@ let can_reserve_color (src : Mana_source.t) (col : Card.Color.t) =
       List.mem options (Color col) ~equal:Mana_symbol.equal
     | Conditional _ -> false
     | Tap_without_symbol sym -> Mana_symbol.equal sym (Color col)
-    | Produce_pair _ | Filter_pair _ | Nontapping _ -> false)
+    | Produce_bundle { symbols; choice; _ } -> List.mem (symbols @ choice) (Color col) ~equal:Mana_symbol.equal
+    | Convert _ | Produce_pair _ | Filter_pair _ | Nontapping _ -> false)
 ;;
 
 type signet_info =
@@ -450,6 +476,7 @@ type filter_info =
 type transformer_stage =
   | Signets of signet_info list
   | Filter of filter_info
+  | Conversion of Ids.Card_instance_id.t * Mana_mode.conversion
 
 type filter_order_mode =
   | Unlayered
@@ -510,23 +537,44 @@ type direct_output =
   | Flexible of Mana_symbol.t list
   | Cost_only of Mana_symbol.t list * int
   | Ability_only of Mana_symbol.t list * Ids.Card_instance_id.t list
-  | Pair of Mana_symbol.t * Mana_symbol.t
+  | Bundle of { fixed : Mana_symbol.t list; choice : Mana_symbol.t list }
 
 let symbols = function
   | Flexible choices | Cost_only (choices, _) | Ability_only (choices, _) -> choices
-  | Pair (a, b) -> [ a; b ]
+  | Bundle { fixed; choice } -> fixed @ choice
 ;;
 
 let production_edges g ~from ~bus output amount =
-  let cap = match output with Pair _ -> 1 | Flexible _ | Cost_only _ | Ability_only _ -> amount in
-  List.map (symbols output) ~f:(fun sym ->
-    sym, Mcmf.add_edge g ~from ~to_:bus.(sym_idx sym) ~cap ~cost:0)
+  let edges from cap syms =
+    List.map syms ~f:(fun sym ->
+      sym, Mcmf.add_edge g ~from ~to_:bus.(sym_idx sym) ~cap ~cost:0)
+  in
+  match output with
+  | Bundle { fixed; choice } ->
+    let base = edges from 1 fixed in
+    if List.is_empty choice then base
+    else (
+      let select = Mcmf.add_node g in
+      ignore (Mcmf.add_edge g ~from ~to_:select ~cap:1 ~cost:0 : Mcmf.edge);
+      base @ edges select 1 choice)
+  | Flexible _ | Cost_only _ | Ability_only _ -> edges from amount (symbols output)
 ;;
 
 let unused_mana output ~amount used =
   match output, used with
-  | Pair (a, b), [ sym ] -> [ if Mana_symbol.equal sym a then b else a ]
-  | (Pair _ | Cost_only _ | Ability_only _), _ -> []
+  | Bundle { fixed; choice }, _ ->
+    (* Fixed and flexible production of the same symbol are interchangeable.
+       Consume fixed units first, leaving exactly one choice if unused. *)
+    let remaining, choice =
+      List.fold used ~init:(fixed, choice) ~f:(fun (remaining, choice) sym ->
+        match List.findi remaining ~f:(fun _ -> Mana_symbol.equal sym) with
+        | None ->
+          assert (List.mem choice sym ~equal:Mana_symbol.equal);
+          remaining, []
+        | Some (i, _) -> List.filteri remaining ~f:(fun j _ -> i <> j), choice)
+    in
+    remaining @ Option.to_list (List.hd choice)
+  | (Cost_only _ | Ability_only _), _ -> []
   | Flexible choices, _ ->
     List.init (Int.max 0 (amount - List.length used)) ~f:(fun _ -> List.hd_exn choices)
 ;;
@@ -537,7 +585,7 @@ let own_tap_cost tap_self = if tap_self then Source_activation.Tap_symbol else N
 
 let requires_tap = function
   | Source_activation.No_tap -> false
-  | Tap_symbol | Tap_without_symbol -> true
+  | Tap_symbol | Tap_and_remove _ | Tap_without_symbol -> true
 ;;
 
 let direct_modes (src : Mana_source.t) =
@@ -546,7 +594,15 @@ let direct_modes (src : Mana_source.t) =
       when amount > 0 && not (List.is_empty options) ->
       Some (Flexible options, amount, life_cost, self_damage, sacrifice_self, own_tap_cost tap_self)
     | Produce_pair { first; second; activation_generic = 0; tap_self } ->
-      Some (Pair (Color first, Color second), 2, 0, 0, false, own_tap_cost tap_self)
+      Some (Bundle { fixed = [ Color first; Color second ]; choice = [] }, 2, 0, 0, false, own_tap_cost tap_self)
+    | Produce_bundle { symbols; choice; life_cost; self_damage; sacrifice_self; remove_counters } ->
+      let tap = match remove_counters with
+        | None -> Source_activation.Tap_symbol
+        | Some (kind, n) -> Tap_and_remove (kind, n)
+      in
+      let amount = Mana_mode.bundle_size symbols choice in
+      Option.some_if (amount > 0)
+        (Bundle { fixed = symbols; choice }, amount, life_cost, self_damage, sacrifice_self, tap)
     | Tap_without_symbol sym ->
       Some (Flexible [ sym ], 1, 0, 0, false, Source_activation.Tap_without_symbol)
     | _ -> None
@@ -601,7 +657,10 @@ let solve_network
   let stages, num_layers =
     match filter_mode with
     | Unlayered | Signet_first_check ->
-      let stages = signet_group active_signets @ filter_stages active_filters in
+      let stages =
+        signet_group active_signets @ filter_stages active_filters
+        @ List.map budget.conversions ~f:(fun (id, conversion) -> Conversion (id, conversion))
+      in
       stages, (if List.is_empty stages then 1 else 2)
     | Layered stages -> stages, 1 + List.length stages
   in
@@ -610,7 +669,7 @@ let solve_network
   (* A marked or restricted unit must enter the graph at the actual
      consumer. Feeding a transformer is not spending its input on a spell. *)
   let cost_bus =
-    if List.is_empty stages ||
+    if num_layers = 1 ||
        not (List.exists sources ~f:(fun src ->
          List.exists src.modes ~f:(function Conditional _ -> true | _ -> false)))
     then final_bus
@@ -621,6 +680,13 @@ let solve_network
   in
   let ability_inputs = ref [] in
   let spend, payment = track_payment g cost_bus in
+  (* CR 609.4. Route actual mana to colored requirements, never to a
+     colorless requirement. Keep the original color for spend triggers. *)
+  let spend_colored index ~to_ ~cap =
+    if budget.as_any_color && index <> 5 then
+      for sym = 0 to 5 do spend sym ~to_ ~cap ~cost:0 done
+    else spend index ~to_ ~cap ~cost:0
+  in
   (* Carrying mana between activation stages consumes no resource.
      Source capacities and the requested flow already bound these edges. *)
   for l = 0 to num_layers - 2 do
@@ -645,7 +711,7 @@ let solve_network
   for s = 0 to 5 do
     if req_counts.(s) > 0
     then (
-      spend s ~to_:spell_sym_sinks.(s) ~cap:req_counts.(s) ~cost:0;
+      spend_colored s ~to_:spell_sym_sinks.(s) ~cap:req_counts.(s);
       ignore (Mcmf.add_edge g ~from:spell_sym_sinks.(s) ~to_:sink_n ~cap:req_counts.(s) ~cost:0 : Mcmf.edge);
       total_demand := !total_demand + req_counts.(s))
   done;
@@ -653,8 +719,8 @@ let solve_network
   let hybrid_sinks =
     List.map cost.hybrid ~f:(fun (c1, c2) ->
       let hnode = Mcmf.add_node g in
-      spend (color_idx c1) ~to_:hnode ~cap:1 ~cost:0;
-      if not (Card.Color.equal c1 c2)
+      spend_colored (color_idx c1) ~to_:hnode ~cap:1;
+      if not (budget.as_any_color || Card.Color.equal c1 c2)
       then spend (color_idx c2) ~to_:hnode ~cap:1 ~cost:0;
       ignore (Mcmf.add_edge g ~from:hnode ~to_:sink_n ~cap:1 ~cost:0 : Mcmf.edge);
       total_demand := !total_demand + 1;
@@ -680,7 +746,7 @@ let solve_network
   let phy_sinks =
     List.map !phy_cols ~f:(fun col ->
       let pnode = Mcmf.add_node g in
-      spend (color_idx col) ~to_:pnode ~cap:1 ~cost:0;
+      spend_colored (color_idx col) ~to_:pnode ~cap:1;
       add_life_option pnode;
       ignore (Mcmf.add_edge g ~from:pnode ~to_:sink_n ~cap:1 ~cost:0 : Mcmf.edge);
       total_demand := !total_demand + 1;
@@ -773,8 +839,8 @@ let solve_network
     let pay c =
       ignore (Mcmf.add_edge g ~from:bus.(input).(c) ~to_:fin ~cap:1 ~cost:0 : Mcmf.edge)
     in
-    pay ca;
-    if ca <> cb then pay cb;
+    if budget.as_any_color then (for i = 0 to 5 do pay i done)
+    else (pay ca; if ca <> cb then pay cb);
     ignore (Mcmf.add_edge g ~from:fin ~to_:sink_n ~cap:1 ~cost:0 : Mcmf.edge);
     total_demand := !total_demand + 1;
     let fout = Mcmf.add_node g in
@@ -784,6 +850,24 @@ let solve_network
     let b = if ca = cb then None else Some (produce cb) in
     `Filter (f, a, b)
   in
+  let add_conversion ~input ~output id (convert : Mana_mode.conversion) =
+    let fuel = Mcmf.add_node g in
+    let cap = convert.activation_generic in
+    ability_inputs := ([ id ], Fn.const true, fuel) :: !ability_inputs;
+    Array.iter bus.(input) ~f:(fun from ->
+      ignore (Mcmf.add_edge g ~from ~to_:fuel ~cap ~cost:0 : Mcmf.edge));
+    ignore (Mcmf.add_edge g ~from:fuel ~to_:sink_n ~cap ~cost:0 : Mcmf.edge);
+    total_demand := !total_demand + cap;
+    let production, amount =
+      match convert.output with
+      | `One options -> Flexible options, 1
+      | `All symbols -> Bundle { fixed = symbols; choice = [] }, List.length symbols
+    in
+    let from = Mcmf.add_node g in
+    ignore (Mcmf.add_edge g ~from:src_n ~to_:from ~cap:amount ~cost:5 : Mcmf.edge);
+    let edges = production_edges g ~from ~bus:bus.(output) production amount in
+    `Conversion (id, production, amount, edges)
+  in
   let transformers =
     List.mapi stages ~f:(fun i stage ->
       let input, output =
@@ -792,11 +876,15 @@ let solve_network
         (* With filters, the unlayered relaxation only rejects infeasible
            subsets. Every accepted filter plan uses earlier inputs. *)
         | Unlayered -> (if List.is_empty active_filters then 0 else 1), 1
-        | Signet_first_check -> (match stage with Signets _ -> 0, 1 | Filter _ -> 1, 1)
+        | Signet_first_check ->
+          (match stage with
+           | Signets _ when List.is_empty budget.conversions -> 0, 1
+           | Signets _ | Filter _ | Conversion _ -> 1, 1)
       in
       match stage with
       | Signets ss -> add_signets ~input ~output ss
-      | Filter f -> add_filter ~input ~output f)
+      | Filter f -> add_filter ~input ~output f
+      | Conversion (id, mode) -> add_conversion ~input ~output id mode)
   in
   (* Direct 0-cost sources (both single-mana AND multi-mana!) *)
   let improvise_set = Ids.Card_instance_id.Set.of_list improvise_artifacts in
@@ -900,7 +988,7 @@ let solve_network
                       Some (sym, Mcmf.add_edge g ~from:mnode ~to_ ~cap:1 ~cost:0)
                     else None)
                   else [])
-              | Flexible _ | Pair _ -> production_edges g ~from:mnode ~bus:bus.(0) options amount
+              | Flexible _ | Bundle _ -> production_edges g ~from:mnode ~bus:bus.(0) options amount
             in
             Some (options, amount, life_cost, self_damage, sacrifice_self, tap_cost, sym_edges)))
       in
@@ -1018,7 +1106,22 @@ let solve_network
             ; scry_on_spend = 0
             }
             : Source_activation.t)
-           :: !activations);
+           :: !activations
+      | `Conversion (id, output, amount, edges) ->
+        let used =
+          List.filter_map edges ~f:(fun (sym, e) -> Option.some_if (Mcmf.flow_used e > 0) sym)
+        in
+        let extra = unused_mana output ~amount used in
+        leftover := extra @ !leftover;
+        activations :=
+          { Source_activation.source_id = id
+          ; produced = used @ extra
+          ; life_cost = 0
+          ; self_damage = 0
+          ; sacrifice_self = false
+          ; tap_cost = Tap_symbol
+          ; scry_on_spend = 0
+          } :: !activations);
     if not (within_budget budget ~paid:!life_paid ~activations:!activations)
     then None
     else (
@@ -1226,7 +1329,7 @@ let filter_pair_key (f : filter_info) =
   sprintf "%d:%d" (Int.min a b) (Int.max a b)
 ;;
 
-let initial_filter_colors ~pool ~sources ~signets =
+let initial_filter_colors ~budget ~pool ~sources ~signets =
   let wave0_has_any = ref (Mana_pool.total pool > 0) in
   let reached = Array.create ~len:5 false in
   List.iter Card.Color.all ~f:(fun col ->
@@ -1241,10 +1344,13 @@ let initial_filter_colors ~pool ~sources ~signets =
     Option.iter (Mana_source.nontapping src) ~f:(fun (opts, _, _) -> reach opts);
     List.iter (direct_modes src) ~f:(fun (opts, _, _, _, _, _) -> reach (symbols opts)));
   if !wave0_has_any
-  then
+  then (
+    if budget.as_any_color then Array.fill reached ~pos:0 ~len:5 true;
+    List.iter budget.conversions ~f:(fun (_, converter) ->
+      match converter.output with `All syms | `One syms -> reach syms);
     List.iter signets ~f:(fun s ->
       reached.(color_idx s.first) <- true;
-      reached.(color_idx s.second) <- true);
+      reached.(color_idx s.second) <- true));
   reached
 ;;
 
@@ -1280,8 +1386,8 @@ let find_filter_order ~initial filters ~f =
   search initial [] filters
 ;;
 
-let reachable_filters ~pool ~sources ~signets ~filters =
-  let reached = initial_filter_colors ~pool ~sources ~signets in
+let reachable_filters ~budget ~pool ~sources ~signets ~filters =
+  let reached = initial_filter_colors ~budget ~pool ~sources ~signets in
   let changed = ref true in
   while !changed do
     changed := false;
@@ -1329,6 +1435,7 @@ let rec choose_k_distinct ~key k xs =
 (** Quick O(N) necessary upper bound: total available mana + delve + improvise + convoke +
     Phyrexian life pips must cover total spell demand + leave_open. *)
 let quick_mana_upper_bound
+  ~conversion_mana
   ~pool
   ~sources
   ~(active_signets : signet_info list)
@@ -1358,7 +1465,7 @@ let quick_mana_upper_bound
   in
   let tr_net =
     List.sum (module Int) active_signets ~f:(fun s -> 2 - s.activation_generic)
-    + List.length active_filters
+    + List.length active_filters + conversion_mana
   in
   let extra_nonmana =
     List.length delve_cards + List.length improvise_artifacts + List.length convoke_creatures
@@ -1397,6 +1504,32 @@ let prune_signets ~try_signets initial_plan signets =
     drop initial_plan [] signets)
 ;;
 
+(* CR 605.3. Conversions can consume a filter's output or supply its input. Keep each
+   payment in a strictly earlier layer than its production. Try existing stages first and
+   avoid permuting identical conversions. *)
+let find_conversion_order ~stages ~conversions ~f =
+  let rec search rev stages = function
+    | [] -> f (Layered (List.rev_append rev stages))
+    | conversions ->
+      let next_stage =
+        match stages with
+        | [] -> None
+        | stage :: rest -> search (stage :: rev) rest conversions
+      in
+      (match next_stage with
+       | Some _ -> next_stage
+       | None ->
+         List.find_mapi conversions ~f:(fun i (id, mode) ->
+           if List.exists (List.take conversions i) ~f:(fun (_, other) ->
+                Mana_mode.equal_conversion other mode)
+           then None
+           else (
+             let rest = List.filteri conversions ~f:(fun j _ -> i <> j) in
+             search (Conversion (id, mode) :: rev) stages rest)))
+  in
+  search [] stages conversions
+;;
+
 let find_with_signets ~signets
   ~pool ~sources ~(cost : Cr_mana_cost.t) ~x ~leave_open ~budget ~krrik_active
   ~delve_cards ~improvise_artifacts ~convoke_creatures
@@ -1407,6 +1540,8 @@ let find_with_signets ~signets
   let run_one ~active_signets ~active_filters ~filter_mode =
     if not
          (quick_mana_upper_bound
+            ~conversion_mana:(List.sum (module Int) budget.conversions ~f:(fun (_, c) ->
+              (match c.output with `One _ -> 1 | `All xs -> List.length xs) - c.activation_generic))
             ~pool
             ~sources
             ~active_signets
@@ -1420,21 +1555,30 @@ let find_with_signets ~signets
             ~improvise_artifacts
             ~convoke_creatures)
     then None
-    else
-      solve_with_life_budget
-        ~pool
-        ~sources
-        ~active_signets
-        ~active_filters
-        ~filter_mode
-        ~cost
-        ~generic_needed
-        ~leave_open
-        ~budget
-        ~krrik_active
-        ~delve_cards
-        ~improvise_artifacts
-        ~convoke_creatures
+    else (
+      let solve filter_mode =
+        solve_with_life_budget
+          ~pool
+          ~sources
+          ~active_signets
+          ~active_filters
+          ~filter_mode
+          ~cost
+          ~generic_needed
+          ~leave_open
+          ~budget
+          ~krrik_active
+          ~delve_cards
+          ~improvise_artifacts
+          ~convoke_creatures
+      in
+      match budget.conversions, filter_mode with
+      | [], _ -> solve filter_mode
+      | conversions, Layered stages -> find_conversion_order ~stages ~conversions ~f:solve
+      | conversions, Unlayered when List.is_empty active_filters ->
+        find_conversion_order ~stages:(signet_group active_signets) ~conversions ~f:solve
+      (* Filter subsets use a relaxed graph only to rule out infeasible sets. *)
+      | _, (Signet_first_check | Unlayered) -> solve filter_mode)
   in
   (* Step 1: Fast path — 0 Signets, 0 Filter-mode activations (all filters still work as {T}: Add {C}) *)
   match run_one ~active_signets:[] ~active_filters:[] ~filter_mode:Unlayered with
@@ -1486,7 +1630,7 @@ let find_with_signets ~signets
          then None
          else (
            let n = List.length flts in
-           let initial = initial_filter_colors ~pool ~sources ~signets:active_signets in
+           let initial = initial_filter_colors ~budget ~pool ~sources ~signets:active_signets in
            let try_groups leading remaining positions =
              List.find_map positions ~f:(fun before ->
                let try_orders ss =
@@ -1517,7 +1661,7 @@ let find_with_signets ~signets
        then None
        else (
          let reach_no_sig =
-           reachable_filters ~pool ~sources ~signets:[] ~filters
+           reachable_filters ~budget ~pool ~sources ~signets:[] ~filters
          in
          let reach_with_sig =
            if List.is_empty signets
@@ -1529,7 +1673,7 @@ let find_with_signets ~signets
                List.map signets ~f:(fun s -> s.src.source_id) |> Ids.Card_instance_id.Set.of_list
              in
              let filters = List.filter filters ~f:(fun f -> not (Set.mem occupied f.src.source_id)) in
-             reachable_filters ~pool ~sources ~signets ~filters)
+             reachable_filters ~budget ~pool ~sources ~signets ~filters)
          in
          let max_k = Int.max (List.length reach_no_sig) (List.length reach_with_sig) in
          let rec try_size ~split k =
@@ -1564,7 +1708,7 @@ let find_with_signets ~signets
          | result -> result))
 ;;
 
-let find_payment
+let find_direct_payment
   ~pool ~sources ~cost ~x ~leave_open ~budget ~krrik_active
   ~delve_cards ~improvise_artifacts ~convoke_creatures
   =
@@ -1607,14 +1751,101 @@ let find_payment
         solve (List.filter signets ~f:(fun s -> not (Set.mem ids s.src.source_id)))))
 ;;
 
+(* Prefer direct payments. When a color conversion is necessary, reserve its tap first and
+   add both the activation demand and its actual outputs to the network. Sources with the
+   same modes are interchangeable. *)
+let find_payment
+  ~pool
+  ~sources
+  ~cost
+  ~x
+  ~leave_open
+  ~budget
+  ~krrik_active
+  ~delve_cards
+  ~improvise_artifacts
+  ~convoke_creatures
+  =
+  let solve conversions =
+    let ids = Ids.Card_instance_id.Set.of_list (List.map conversions ~f:fst) in
+    let remaining id = not (Set.mem ids id) in
+    let sources =
+      List.filter (sources : Mana_source.t list) ~f:(fun src -> remaining src.source_id)
+    in
+    let attempt = { budget with conversions } in
+    let result =
+      find_direct_payment
+        ~pool
+        ~sources
+        ~cost
+        ~x
+        ~leave_open
+        ~budget:attempt
+        ~krrik_active
+        ~delve_cards
+        ~improvise_artifacts:(List.filter improvise_artifacts ~f:remaining)
+        ~convoke_creatures:
+          (List.filter convoke_creatures ~f:(fun (id, _) -> remaining id))
+    in
+    if attempt.insufficient_life then budget.insufficient_life <- true;
+    result
+  in
+  match
+    find_direct_payment
+      ~pool
+      ~sources
+      ~cost
+      ~x
+      ~leave_open
+      ~budget
+      ~krrik_active
+      ~delve_cards
+      ~improvise_artifacts
+      ~convoke_creatures
+  with
+  | Some _ as plan -> plan
+  | None ->
+    let choices =
+      List.filter_map sources ~f:(fun src ->
+        let modes =
+          List.filter_map src.modes ~f:(function
+            | Convert c -> Some c
+            | _ -> None)
+        in
+        if List.is_empty modes
+        then None
+        else
+          Some
+            ( Sexp.to_string ([%sexp_of: Mana_mode.t list] src.modes)
+            , (src.source_id, modes) ))
+    in
+    let rec try_modes selected = function
+      | [] -> solve (List.rev selected)
+      | (_, (id, modes)) :: rest ->
+        List.find_map modes ~f:(fun mode -> try_modes ((id, mode) :: selected) rest)
+    in
+    List.find_map
+      (List.range 1 (List.length choices + 1))
+      ~f:(fun k ->
+        List.find_map (choose_k_distinct ~key:fst k choices) ~f:(fun subset ->
+          try_modes [] subset))
+;;
+
 (* The network prices mana units, but a Tomb deals two damage even
    when spending just one. On a life shortfall, try without costly
-   multi-mana activations, then admit distinct sets of them. The only
-   registered such source is Ancient Tomb. Its copies are interchangeable. *)
+   multi-mana activations, then admit distinct sets of them. Damage
+   and life costs also apply to bundled production. *)
 let retry_multi_mana_sources sources budget ~find =
-  let costly (src : Mana_source.t) = function
+  let costly (src : Mana_source.t) mode =
+    let costs_life life_cost damage =
+      life_cost > 0 || (damage > 0 && budget.damage_loss src.source_id damage > 0)
+    in
+    match mode with
     | Mana_mode.Produce_choice { amount; life_cost; self_damage; _ } ->
-      amount > 1 && (life_cost > 0 || (self_damage > 0 && budget.damage_loss src.source_id self_damage > 0))
+      amount > 1 && costs_life life_cost self_damage
+    | Produce_bundle { symbols; choice; life_cost; self_damage; _ } ->
+      Mana_mode.bundle_size symbols choice > 1
+      && costs_life life_cost self_damage
     | _ -> false
   in
   let candidates = List.filter sources ~f:(fun (src : Mana_source.t) -> List.exists src.modes ~f:(costly src)) in
@@ -1639,6 +1870,7 @@ let solve_payment
   ?(life_due = 0)
   ?improvise_bound
   ?(damage_loss = fun _ amount -> amount)
+  ?(as_any_color = false)
   ?(krrik_active = false)
   ?(delve_cards = [])
   ?(improvise_artifacts = [])
@@ -1648,7 +1880,7 @@ let solve_payment
   let available = life_available - life_due + max_mana_life_gain ~damage_loss sources in
   let budget =
     { available; initial = life_available; due_after_mana = life_due; damage_loss
-    ; priority = Normal; improvise_bound; insufficient_life = false }
+    ; priority = Normal; improvise_bound; as_any_color; conversions = []; insufficient_life = false }
   in
   let find ?(sources = sources) budget =
     find_payment ~pool ~sources ~cost ~x ~leave_open ~budget ~krrik_active
@@ -1696,6 +1928,9 @@ let total_available_mana ~pool ~(sources : Mana_source.t list) =
         Mana_source.nontapping_output s
         + List.fold s.modes ~init:0 ~f:(fun acc -> function
           | Produce_choice { amount; _ } -> Int.max acc amount
+          | Convert { activation_generic; output } ->
+            Int.max acc ((match output with `One _ -> 1 | `All xs -> List.length xs) - activation_generic)
+          | Produce_bundle { symbols; choice; _ } -> Int.max acc (Mana_mode.bundle_size symbols choice)
           | Produce_pair { activation_generic = 0; _ } -> Int.max acc 2
           | Conditional _ | Tap_without_symbol _ -> Int.max acc 1
           | _ -> acc))
@@ -1725,6 +1960,7 @@ let max_affordable_x
   ?(life_available = 40)
   ?(life_due = 0)
   ?(damage_loss = fun _ amount -> amount)
+  ?(as_any_color = false)
   ?(krrik_active = false)
   ?(delve_cards = [])
   ?(improvise_artifacts = [])
@@ -1749,7 +1985,7 @@ let max_affordable_x
       Option.is_some
         (solve_payment
            ~pool ~sources ~cost:(Cr_mana_cost.payable cost ~x ~reduction)
-           ~life_available ~life_due ~damage_loss ~krrik_active
+           ~life_available ~life_due ~damage_loss ~as_any_color ~krrik_active
            ~delve_cards ~improvise_artifacts ~convoke_creatures ())
     in
     let rec maximum feasible lo hi =

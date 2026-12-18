@@ -380,6 +380,7 @@ let visible_obj_to_permanent
     ; controller
     ; is_commander = obj.is_commander
     ; tapped = obj.tapped
+    ; prepared_spell = obj.prepared_spell
     ; summoning_sick = Set.mem summoning_sick_ids obj.id
     ; plus_one_counters = plus_one - minus_one
     ; damage_marked = 0

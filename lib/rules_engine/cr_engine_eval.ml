@@ -38,6 +38,11 @@ let filter_world t eval : Eval_filter.world =
   ; hand_size = (fun s -> List.length (player t s).hand)
   ; library_size = (fun s -> List.length (player t s).library)
   ; graveyard_size = (fun s -> List.length (player t s).graveyard)
+  ; graveyard = (fun s -> List.map (player t s).graveyard ~f:(fun id ->
+      let obj = obj_exn t id in obj, Cr_layers.outside_battlefield ~extra_defs:t.extra_defs obj))
+  ; commander_casts = (fun s -> Map.fold (player t s).commander_casts ~init:0
+      ~f:(fun ~key:_ ~data n -> n + data))
+  ; creatures_died = t.creatures_died_this_turn
   ; noncombat_damage = (fun s -> (player t s).noncombat_damage_dealt_to_opps_this_turn)
   ; player_dealt_damage = (fun s -> (player t s).dealt_damage_this_turn)
   ; damaged_by = (fun source victim ->
@@ -98,6 +103,21 @@ let off_battlefield_face (obj : Cr_object.t) =
   Printed_characteristics.For_layers_and_view.to_oracle (Cr_object.current_face obj)
 ;;
 
+(* The alternative characteristics are not an ability. Remember the face that
+   created the copy in exile, even if the permanent later changes its face. *)
+let prepared_spell t (obj : Cr_object.t) =
+  Option.bind obj.prepared_from ~f:(fun face ->
+    match (Dsl.rules_for_face ~extra_defs:t.extra_defs face).faces with
+    | Prepare spell ->
+      let card = Printed_characteristics.For_layers_and_view.to_oracle face in
+      Some (Dsl.Face_def.alternate card Prepared_spell spell)
+    | _ -> None)
+;;
+
+let prepared_spell_name t obj =
+  Option.map (prepared_spell t obj) ~f:(fun face -> face.oracle.name)
+;;
+
 let turn_up_rules t (obj : Cr_object.t) =
   if obj.face_down then (Dsl.rules_for_face ~extra_defs:t.extra_defs obj.printed).faces
   else Dsl.Face_def.Single
@@ -136,6 +156,7 @@ let static_condition (ctx : Eval_filter.context) ~value (cond : Dsl.Static_condi
    floating effects (CR 611.2c). *)
 let concrete_mod ~value (modification : Dsl.Static_mod.t) : Cr_layers.Modification.t =
   match modification with
+  | Remove_legendary -> Remove_legendary
   | Add_type ty -> Add_type ty
   | Add_subtype ty -> Add_subtype ty
   | Set_types_and_subtypes { types; subtypes } -> Set_types_and_subtypes { types; subtypes }
@@ -256,6 +277,8 @@ let eval_cache_key_now t : eval_cache_key =
           ; tapped = o.tapped
           ; phased_out = o.phased_out
           ; suspected = o.suspected
+          ; prepared = o.prepared
+          ; attacked_this_turn = o.attacked_this_turn
           ; attached_to = o.attached_to
           ; copy_of = o.copy_of
           ; paired_with = o.paired_with
@@ -299,6 +322,21 @@ let evaluate_battlefield t =
     let result = evaluate_objects t (List.filter_map t.battlefield ~f:(find_obj t)) in
     t.eval_cache <- Some (key_now, result);
     result
+;;
+
+let set_prepared t (obj : Cr_object.t) prepared =
+  if not prepared then (
+    obj.prepared <- false;
+    obj.prepared_from <- None)
+  else if not obj.prepared && Zone.equal obj.zone Battlefield && not obj.phased_out then
+    match Map.find (evaluate_battlefield t) obj.id with
+    | Some ev when Evaluated_characteristics.is_creature ev ->
+      (match (Dsl.rules_for_face ~extra_defs:t.extra_defs ev.face).faces with
+       | Prepare _ ->
+         obj.prepared <- true;
+         obj.prepared_from <- Some ev.face
+       | _ -> ())
+    | _ -> ()
 ;;
 
 (* CR 113.6a, 208.2a. Characteristic-defining abilities work in the
@@ -491,11 +529,11 @@ let collect_replacement_rules t ?entrant ?(return_commander = false) () : Cr_rep
         | Special Prevent_damage_and_donate ->
           add (ev.name ^ " (prevent damage & donate)")
             (Prevent_damage_to_object_and_donate { obj_id = id })
-        | Double_own_life_gain ->
+        | Replace `Double_life_gain ->
           add
             (ev.name ^ " (double life gain)")
             (Double_life_gain { seat = ev.controller })
-        | Enters_tapped filter ->
+        | Entry (Tapped filter) ->
           Option.iter entrant ~f:(fun (obj_id, incoming) ->
             let ctx = filter_context ~source:obj t ~eval ~controller:ev.controller in
             let entering = { (obj_exn t obj_id) with zone = Battlefield } in
@@ -535,11 +573,13 @@ let collect_replacement_rules t ?entrant ?(return_commander = false) () : Cr_rep
       add (ev.name ^ " enters with lore")
         (Self_enters_with_counters { obj_id = id; kind = Generic "Lore"; count = 1 });
     List.iter (active_rules t ev).statics ~f:(function
-      | Enters_tapped filter ->
+      | Entry (Tapped filter) ->
         let obj = { (obj_exn t id) with zone = Battlefield } in
         let ctx = filter_context ~source:obj t ~eval ~controller:ev.controller in
         if Eval_filter.matches ctx filter obj ev then add ev.name (Self_enters_tapped { obj_id = id })
-      | Enters_with_counters (kind, count) ->
+      | Entry (Counters (kind, amount)) ->
+        let ctx = filter_context ~source:(obj_exn t id) t ~eval ~controller:ev.controller in
+        let count = Int.max 0 (Eval_filter.quantity ctx ~controller:ev.controller amount) in
         add (ev.name ^ " enters with counters")
           (Self_enters_with_counters { obj_id = id; kind; count })
       | _ -> ()));
@@ -571,6 +611,18 @@ let basic_land_mana_colors (ev : Evaluated_characteristics.t) =
    Ignore costs and activation restrictions, but apply River's replacement.
    An opposing Orchard can also see our own lands. No further recursion is
    needed: every other player's independent colors are already visible. *)
+let colors_among t ~eval ~source ~controller filter =
+  let ctx = filter_context ~source t ~eval ~controller in
+  List.filter Card.Color.all ~f:(fun color ->
+    Map.existsi eval ~f:(fun ~key:id ~data:ev ->
+      List.mem ev.colors color ~equal:Card.Color.equal
+      && Eval_filter.matches ctx filter (obj_exn t id) ev))
+;;
+
+let chosen_color (obj : Cr_object.t) =
+  Option.bind obj.chosen_mode ~f:(List.nth Card.Color.all)
+;;
+
 let opponent_land_colors t seat =
   let eval = evaluate_battlefield t in
   let own = ref [] and opposing = ref [] and mirrors_own = ref false in
@@ -581,6 +633,7 @@ let opponent_land_colors t seat =
       let opponent = not (Seat.equal ev.controller seat) in
       let cols = if opponent then opposing else own in
       cols := basic_land_mana_colors ev @ !cols;
+      if Evaluated_characteristics.has_grant ev Tap_for_any_color then cols := Card.Color.all;
       if not ev.abilities_removed
       then (
         let def = active_rules t ev in
@@ -591,7 +644,9 @@ let opponent_land_colors t seat =
              && match ab.body with Core (Add_mana { mana = Any_color; _ }) -> true | _ -> false)
         then cols := Card.Color.all @ !cols;
         List.iter def.mana_abilities ~f:(function
-          | Simple_colors cs | Pain cs | Horizon cs -> cols := cs @ !cols
+          | Simple_colors cs | Pain cs | Horizon cs | Produce_colors { colors = cs; _ } -> cols := cs @ !cols
+          | Chosen_color -> cols := Option.to_list (chosen_color obj) @ !cols
+          | Colors_among f -> cols := colors_among t ~eval ~source:obj ~controller:ev.controller f @ !cols
           | Fixed_pair (c1, c2) | Signet (c1, c2) | Filter (c1, c2) -> cols := c1 :: c2 :: !cols
           | Verge { always; conditional; _ } -> cols := always :: conditional :: !cols
           | Tainted { colors; _ } -> cols := colors @ !cols
@@ -620,7 +675,7 @@ let opponent_land_colors t seat =
 
 (* Derive automatic payment from the same ability as explicit activation.
    Only untargeted, repeatable, counter-only mana abilities qualify. *)
-let counter_mana_ability (def : Dsl.Card_def.t) =
+let counter_mana_ability ?(tap = false) (def : Dsl.Card_def.t) =
   List.find_map def.activated ~f:(fun ab ->
     match ab.body, ab.cost.remove_counters, ab.timing, Dsl.Effect.target ab.body, ab.from_zone with
     | ( Core (Add_mana { mana = Fixed symbol; amount = Const amount; retention = Until_step_end })
@@ -634,7 +689,7 @@ let counter_mana_ability (def : Dsl.Card_def.t) =
            && amount > 0
            && Dsl.Activation_cost.equal
                 ab.cost
-                { Dsl.Activation_cost.empty with remove_counters = Some counters } ->
+                { Dsl.Activation_cost.empty with tap_self = tap; remove_counters = Some counters } ->
       Some (kind, count, symbol, amount)
     | _ -> None)
 ;;
@@ -660,6 +715,124 @@ let mana_damage_loss t seat id amount =
   if (player t seat).protected_until_next_turn then 0
   else if mana_source_has_lifelink t id then amount - adjusted_life_gain t seat amount
   else amount
+;;
+
+(* CR 605.1b, 605.4. Triggered mana is available during the same payment. Evaluate the
+   permanent when tapped, so lands that enter after a delayed trigger was set up also
+   qualify. *)
+let mana_on_tap t ~eval (obj : Cr_object.t) (ev : Evaluated_characteristics.t) =
+  List.concat_map t.delayed_triggers ~f:(fun d ->
+    let tr = d.trigger in
+    match d.event, tr.eff with
+    | Tapped_for_mana_this_turn filter, Core body
+      when Seat.equal tr.controller ev.controller
+           && still_playing t tr.controller
+           && Option.value_map d.source_zone ~default:true ~f:(fun zone ->
+             same_source_object t tr.source
+             && Zone.equal (obj_exn t tr.source.source_id).zone zone) ->
+      let ctx =
+        filter_context
+          t
+          ~eval
+          ~controller:tr.controller
+          ~source:(filter_source t tr.source)
+      in
+      if Eval_filter.player ctx d.whose ev.controller
+         && Eval_filter.matches ctx filter obj ev
+      then
+        Option.value_map
+          (Dsl.Core_effect.triggered_mana body)
+          ~default:[]
+          ~f:(fun (symbol, n) -> List.init n ~f:(fun _ -> symbol))
+      else []
+    | _ -> [])
+;;
+
+let with_triggered_mana modes bonus =
+  let open Cr_mana.Mana_mode in
+  match bonus with
+  | [] -> modes
+  | bonus ->
+    (* A land can have overlapping basic, printed and granted tap abilities. A single
+       choice edge for the free one-mana modes avoids enumerating every assignment of
+       colors across the battlefield. *)
+    let free, others =
+      List.partition_map modes ~f:(function
+        | Cr_mana.Mana_mode.Produce_choice
+            { options
+            ; amount = 1
+            ; life_cost = 0
+            ; self_damage = 0
+            ; sacrifice_self = false
+            ; tap_self = true
+            } -> Either.First options
+        | mode -> Either.Second mode)
+    in
+    let choice = List.concat free |> List.stable_dedup ~compare:Mana_symbol.compare in
+    let free =
+      if List.is_empty choice
+      then []
+      else
+        [ Cr_mana.Mana_mode.Produce_bundle
+            { symbols = bonus
+            ; choice
+            ; life_cost = 0
+            ; self_damage = 0
+            ; sacrifice_self = false
+            ; remove_counters = None
+            }
+        ]
+    in
+    free
+    @ List.concat_map others ~f:(function
+      | Cr_mana.Mana_mode.Produce_choice
+          { options; amount = 1; life_cost; self_damage; sacrifice_self; tap_self = true }
+        ->
+        [ Produce_bundle
+            { symbols = bonus
+            ; choice = options
+            ; life_cost
+            ; self_damage
+            ; sacrifice_self
+            ; remove_counters = None
+            }
+        ]
+      | Produce_choice
+          { options; amount; life_cost; self_damage; sacrifice_self; tap_self = true } ->
+        List.map options ~f:(fun chosen ->
+          let symbols = List.init amount ~f:(fun _ -> chosen) @ bonus in
+          Cr_mana.Mana_mode.Produce_bundle
+            { symbols
+            ; choice = []
+            ; life_cost
+            ; self_damage
+            ; sacrifice_self
+            ; remove_counters = None
+            })
+      | Produce_bundle m -> [ Produce_bundle { m with symbols = m.symbols @ bonus } ]
+      | Produce_pair { first; second; activation_generic; tap_self = true } ->
+        let symbols = [ Mana_symbol.Color first; Color second ] @ bonus in
+        if activation_generic = 0
+        then
+          [ Produce_bundle
+              { symbols
+              ; choice = []
+              ; life_cost = 0
+              ; self_damage = 0
+              ; sacrifice_self = false
+              ; remove_counters = None
+              }
+          ]
+        else [ Convert { activation_generic; output = `All symbols } ]
+      | Convert c ->
+        let outputs =
+          match c.output with
+          | `All syms -> [ syms ]
+          | `One syms -> List.map syms ~f:List.return
+        in
+        List.map outputs ~f:(fun base ->
+          Cr_mana.Mana_mode.Convert { c with output = `All (base @ bonus) })
+      | mode -> [ mode ])
 ;;
 
 let untapped_mana_sources
@@ -721,11 +894,11 @@ let untapped_mana_sources
                }
              :: !modes;
         List.iter ev.granted_abilities ~f:(function
-          | Sacrifice_for_any_color ->
+          | (Tap_for_any_color | Sacrifice_for_any_color) as grant ->
             modes := Produce_choice
                 { options = List.map Card.Color.all ~f:(fun c -> Mana_symbol.Color c)
                 ; amount = 1; life_cost = 0; self_damage = 0
-                ; sacrifice_self = true; tap_self = true }
+                ; sacrifice_self = Granted_ability.equal grant Sacrifice_for_any_color; tap_self = true }
               :: !modes
           | Tap_for_mana symbol ->
             modes := Produce_choice
@@ -737,6 +910,12 @@ let untapped_mana_sources
       if not ev.abilities_removed
       then (
         let def = active_rules t ev in
+        if not tapped && not (summoning_sick obj ev) then
+          Option.iter (counter_mana_ability ~tap:true def) ~f:(fun (kind, count, symbol, amount) ->
+            if Cr_object.counter_count obj kind >= count then
+              modes := Produce_bundle { symbols = List.init amount ~f:(fun _ -> symbol)
+                       ; choice = []; life_cost = 0; self_damage = 0; sacrifice_self = false
+                       ; remove_counters = Some (kind, count) } :: !modes);
         Option.iter (counter_mana_ability def) ~f:(fun (kind, count, symbol, amount) ->
           let uses = Cr_object.counter_count obj kind / count in
           if uses > 0 then
@@ -751,6 +930,28 @@ let untapped_mana_sources
               modes := Nontapping { options = [ Color U; Color R ]; amount = pow; uses = 1 }
                        :: !modes
           | _ when tapped || summoning_sick obj ev -> ()
+          | Chosen_color ->
+            Option.iter (chosen_color obj) ~f:(fun color ->
+              modes := Produce_choice { options = [ Color color ]; amount = 1; life_cost = 0
+                ; self_damage = 0; tap_self = true; sacrifice_self = false } :: !modes)
+          | (Colors_among _ | Produce_colors _) as ability ->
+            let colors, all, activation_generic =
+              match ability with
+              | Colors_among filter -> colors_among t ~eval ~source:obj ~controller:seat filter, true, 0
+              | Produce_colors { colors; all; activation_generic } -> colors, all, activation_generic
+              | _ -> assert false
+            in
+            let symbols = List.map colors ~f:(fun c -> Mana_symbol.Color c) in
+            if not (List.is_empty symbols) then (
+              let mode : Cr_mana.Mana_mode.t =
+                if activation_generic > 0 then Convert { activation_generic;
+                  output = (if all then `All symbols else `One symbols) }
+                else if all then Produce_bundle { symbols; choice = []; life_cost = 0; self_damage = 0
+                       ; sacrifice_self = false; remove_counters = None }
+                else Produce_choice { options = symbols; amount = 1; life_cost = 0
+                       ; self_damage = 0; tap_self = true; sacrifice_self = false }
+              in
+              modes := mode :: !modes)
           | Simple_colors cols ->
             modes
             := Produce_choice
@@ -988,9 +1189,10 @@ let untapped_mana_sources
             | Cr_mana.Mana_mode.Produce_choice { tap_self; _ }
             | Produce_pair { tap_self; _ }
             | Filter_pair { tap_self; _ } -> not tap_self
-            | Conditional _ -> false
+            | Conditional _ | Convert _ | Produce_bundle _ -> false
             | Tap_without_symbol _ | Nontapping _ -> true)
       in
+      let final_modes = with_triggered_mana final_modes (mana_on_tap t ~eval obj ev) in
       if List.is_empty final_modes
       then None
       else

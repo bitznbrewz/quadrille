@@ -432,7 +432,7 @@ let%test_unit "Token creation, replacement, costs and mana retain their typed op
   [%test_eq: D.Static_def.t list]
     [ Replace_tokens
         { subtypes = [ Food ]; instead = [ D.Token_spec.clue; D.Token_spec.blood ] }
-    ; Activation_cost_modifier { filter = Has_type Artifact; reduction = 1; minimum = 1 }
+    ; Activation_cost_modifier { filter = Has_type Artifact; reduction = Const 1; minimum = 1 }
     ; Combat_requirement `Be_blocked
     ]
     def.statics;
@@ -474,4 +474,60 @@ let%test_unit "Token creation, replacement, costs and mana retain their typed op
     ]
     ~f:(reject artifact);
   reject instant {|{"spell":{"kind":"create_tokens","tokens":[]}}|}
+;;
+
+let%test_unit "Spell events, delayed listeners and entry abilities preserve their \
+               operands"
+  =
+  let def =
+    accept
+      artifact
+      {|{"statics":[{"kind":"additional_spell_triggers","filter":{"type":"Instant"}},
+                   {"kind":"grant_cast_keyword","filter":{"type":"Sorcery"},"keyword":"storm","applies_to":"you"},
+                   {"kind":"spend_as_any_color"},{"kind":"retain_mana","mana":"R"},
+                   {"kind":"enters_untapped","filter":{"type":"Land"}}],
+         "triggers":[{"event":{"kind":"cast_spell","caster":"you","amount":"mana_value","include_copies":true},
+            "effect":{"kind":"if","cond":{"resolution_number":2},
+                      "then":{"kind":"gain_life","amount":"trigger_amount"}}}],
+         "mana_abilities":[{"kind":"produce_colors","colors":["U","R"],"all":true,"activation_generic":2},
+                           {"kind":"colors_among","filter":{"controlled_by":"you"}}]}|}
+  in
+  [%test_eq: D.Static_def.t list]
+    [ Additional_spell_triggers (Has_type Instant)
+    ; Grant_cast_keyword { filter = Has_type Sorcery; keyword = `Storm; applies_to = You }
+    ; Mana_rule `Spend_as_any_color
+    ; Mana_rule (`Retain (Color R))
+    ; Entry (Untapped (Has_type Land))
+    ]
+    def.statics;
+  [%test_eq: D.Mana_ability_spec.t list]
+    [ Produce_colors { colors = [ U; R ]; all = true; activation_generic = 2 }
+    ; Colors_among (Controlled_by You)
+    ]
+    def.mana_abilities;
+  [%test_eq: D.Trigger_event.t]
+    (D.Trigger_event.cast ~amount:`Mana_value ~include_copies:true Any)
+    (List.hd_exn def.triggers).event;
+  let delayed =
+    accept
+      instant
+      {|{"spell":{"kind":"schedule_delayed_trigger","next_cast_this_turn":{"type":"Sorcery"},
+                "whose":"you","label":"Echo","body":{"kind":"copy_spell","spell":"event_spell","count":"commander_casts"}}}|}
+  in
+  [%test_eq: D.Card_def.t]
+    delayed
+    (D.Card_def.t_of_yojson (D.Card_def.yojson_of_t delayed));
+  reject artifact {|{"statics":[{"kind":"enters_prepared"}]}|};
+  reject artifact {|{"mana_abilities":[{"kind":"chosen_color"}]}|};
+  List.iter
+    [ {|{"spell":{"kind":"copy_spell","spell":"event_spell"}}|}
+    ; {|{"spell":{"kind":"copy_spell","spell":{"domain":"creature"}}}|}
+    ; {|{"spell":{"kind":"cast_now","from_zone":"hand","filter":"any","cost":"{0}","put_lands":true}}|}
+    ; {|{"spell":{"kind":"schedule_delayed_trigger","tapped_for_mana_this_turn":"any",
+                  "whose":"you","label":"Invalid","body":{"kind":"draw"}}}|}
+    ; {|{"spell":{"kind":"if","cond":{"resolution_number":1},"then":{"kind":"draw"}}}|}
+    ; {|{"triggers":[{"event":{"kind":"cast_spell","caster":"you","include_copies":true,"origin":"prepared"},
+                      "effect":{"kind":"draw"}}]}|}
+    ]
+    ~f:(reject instant)
 ;;

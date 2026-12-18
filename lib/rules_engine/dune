@@ -8,6 +8,7 @@
   cr_engine_eval
   cr_engine_zones
   cr_engine_targeting
+  cr_engine_copies
   cr_engine_effects
   cr_engine_stack
   cr_engine_combat

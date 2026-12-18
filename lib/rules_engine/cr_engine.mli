@@ -17,7 +17,7 @@ val set_check_invariants : t -> bool -> unit
 
 (** Deterministic two-stage validator for runtime-compiled [Cr_card_dsl.Card_def.t]
     definitions: Stage 1 runs static semantic/bound/honesty linting (auto-downgrading
-    [Full] to [Partial] when auto-picking effects or GY target specs are used); Stage 2
+    [Full] to [Partial] when the engine fixes a meaningful choice); Stage 2
     exercises the compiled card inside a 2-seat [Cr_engine] sandbox with runtime
     invariants and hidden-info firewall checks enabled. *)
 val validate_card_def
@@ -30,6 +30,9 @@ module Inspect : sig
   (** Test individual validation passes without depending on a private
       compilation unit. Deck admission still uses [validate_card_def]. *)
   module Validator : module type of Cr_card_validator
+
+  (** Name of the spell copy in exile associated with this permanent. *)
+  val prepared_spell_name : t -> Cr_object.t -> string option
 
   module Stack_item_info = View.Stack_entry_view
 
@@ -80,6 +83,14 @@ module Inspect : sig
       have moved or changed faces since then. Face-down sources yield [None]. *)
   val stack_entries_with_faces
     : t -> (Stack_item_info.t * Card.Oracle_card.t option) list
+
+  (** Project the public stack in one pass. Copies can be spells while
+      their source remains on the battlefield or has already left play. *)
+  val map_stack_entries
+    :  t
+    -> f:(Stack_item_info.t -> kind:[ `Spell | `Ability ] -> face:Card.Oracle_card.t option -> 'a)
+    -> 'a list
+
   val combat_attackers : t -> (Ids.Card_instance_id.t * Seat.t) list
   val combat_blockers : t -> (Ids.Card_instance_id.t * Ids.Card_instance_id.t) list
   val standing_yield : t -> Seat.t -> Action.Standing_yield.t option

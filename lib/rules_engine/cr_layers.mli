@@ -25,6 +25,7 @@ module Modification : sig
     | Copy_oracle of Card.Oracle_card.t
     | Set_controller of Seat.t
     | Override_name of string
+    | Remove_legendary
     | Add_type of Card.Card_type.t
     | Add_subtype of Subtype.t
     | Set_types_and_subtypes of
