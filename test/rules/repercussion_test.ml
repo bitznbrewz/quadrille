@@ -93,8 +93,7 @@ let%test_unit "CR 700.1. Separate damage instructions do not merge during resolu
   let name = "Two hits" in
   let def =
     { (Cr_card_dsl.Card_def.default ~name ~coverage:Full) with
-      spell_target = Target_creature
-    ; spell_effect = Sequence [ Deal_damage_to_target 1; Deal_damage_to_target 2 ]
+      spell = Resolve (Sequence [ Deal_damage_to_target (`Target_creature, 1); Deal_damage_to_target (`Target_creature, 2) ])
     }
   in
   let t = engine ~extra_defs:(String.Map.singleton name def) () in
@@ -123,8 +122,7 @@ let redirect_after_donation exit =
   let name = "Blink" in
   let def =
     { (Cr_card_dsl.Card_def.default ~name ~coverage:Full) with
-      spell_target = Target_permanent
-    ; spell_effect = Flicker_target
+      spell = Resolve (Flicker_target `Target_permanent)
     }
   in
   let t = engine ~extra_defs:(String.Map.singleton name def) () in
@@ -210,7 +208,7 @@ let%test_unit "An unrelated creature-damage trigger cannot acquire an unannounce
     List.hd_exn (Cr_card_dsl.lookup (from_catalog "Repercussion")).triggers
   in
   let tr =
-    { original with label = name; eff = Deal_damage_to_target 1; once_per_turn = true }
+    { original with label = name; body = Deal_damage_to_affected_player 1; once_per_turn = true }
   in
   let def =
     { (Cr_card_dsl.Card_def.default ~name ~coverage:Full) with triggers = [ tr ] }
@@ -222,5 +220,6 @@ let%test_unit "An unrelated creature-damage trigger cannot acquire an unannounce
   cast t Seat_0 (hand t "Lightning Bolt") ~target:(target z);
   settle t;
   [%test_eq: Zone.t] Battlefield z.zone;
-  [%test_eq: int] 3 z.damage_marked
+  [%test_eq: int] 3 z.damage_marked;
+  [%test_eq: int] 39 (I.life t Seat_0)
 ;;

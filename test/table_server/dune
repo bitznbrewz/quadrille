@@ -9,7 +9,8 @@
   rules_mode_test
   rules_protocol_test
   stale_action_test
-  table_server_test)
+  table_server_test
+  typed_card_ir_test)
  (inline_tests
   (deps
    ../../catalogs/edh_staples.sexp

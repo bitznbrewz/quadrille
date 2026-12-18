@@ -6,35 +6,29 @@ open Quadrille_protocol
 open Cr_types
 module Dsl = Cr_card_dsl
 
+type activation_kind = Printed | Cycling | Channel
+
+type activation_plan =
+  { obj_id : Ids.Card_instance_id.t
+  ; kind : activation_kind
+  ; ability : Dsl.Activated_ability_def.t
+  ; targets : Dsl.Bound_targets.t
+  ; chosen_x : int option
+  }
+
 type internal_action =
   | Int_pass
   | Int_play_land of
       { obj_id : Ids.Card_instance_id.t
       ; from_zone : Zone.t
-      ; mdfc_land : Dsl.Mdfc_land_side.t option
+      ; back_land : Dsl.Face_def.land_face option
       }
-  | Int_cast_spell of
-      { obj_id : Ids.Card_instance_id.t
-      ; from_zone : Zone.t
-      ; target : Action.Target.t option
-      ; use_overload : bool
-      ; use_flashback : bool
-      ; use_retrace : bool
-      ; pay_with_citadel_life : bool
-      ; free_commander : bool
-      ; x_value : int
-      }
-  | Int_activate_ability of
-      { obj_id : Ids.Card_instance_id.t
-      ; ability : Dsl.Activated_ability_def.t
-      ; target : Action.Target.t option
-      ; x_value : int
-      }
-  | Int_cycle of { obj_id : Ids.Card_instance_id.t }
-  | Int_channel of
-      { obj_id : Ids.Card_instance_id.t
-      ; target : Action.Target.t option
-      }
+  | Int_cast_spell of Dsl.Cast_plan.t
+  | Int_activate_ability of activation_plan
+
+type x_action =
+  | Cast of Dsl.Cast_plan.t * Card.Color.t list
+  | Activate of activation_plan
 
 (* CR 113.7a, 608.2h. An ability outlives its source. Record only
    information needed by pending abilities at the moment the source leaves.
@@ -61,7 +55,6 @@ type 'subject trigger =
   ; controller : Seat.t
   ; label : string
   ; subject : 'subject option
-  ; target_spec : Target_spec.t
   ; intervening_if : Dsl.Trigger_condition.t
   ; eff : Dsl.Effect.t
   ; trigger_amount : int
@@ -83,12 +76,7 @@ type target_version =
 
 type stack_kind =
   | Spell of
-      { obj_id : Ids.Card_instance_id.t
-      ; use_overload : bool
-      ; x_value : int
-      ; mana_value : int
-      ; public_face : Card.Oracle_card.t option
-      ; prepared : Dsl.Effect.t option
+      { plan : Dsl.Cast_plan.t
       ; is_copy : bool
       }
   | Triggered of trigger_subject trigger
@@ -96,7 +84,7 @@ type stack_kind =
       { source : ability_source
       ; label : string
       ; eff : Dsl.Effect.t
-      ; x_value : int
+      ; chosen_x : int option
       }
 
 and stack_item =
@@ -163,34 +151,16 @@ type choice_continuation =
       ; resume : int list -> unit
       }
   | Choose_activation_payment of
-      { obj_id : Ids.Card_instance_id.t
-      ; ability : Dsl.Activated_ability_def.t
-      ; target : Action.Target.t option
+      { plan : activation_plan
       ; candidates : payment_option list
       }
   | Trigger_payment_prompt of
       { item : stack_item
       ; payer : Seat.t
-      ; target : Action.Target.t option
+      ; event_subject : Action.Target.t option
       ; payment : Dsl.Trigger_payment.t
       }
-  | Choose_x_spell_cast of
-      { obj_id : Ids.Card_instance_id.t
-      ; from_zone : Zone.t
-      ; target : Action.Target.t option
-      ; use_overload : bool
-      ; use_flashback : bool
-      ; use_retrace : bool
-      ; free_commander : bool
-      ; leave_open : Card.Color.t list
-      ; x_options : int list
-      }
-  | Choose_x_ability_activate of
-      { obj_id : Ids.Card_instance_id.t
-      ; ability : Dsl.Activated_ability_def.t
-      ; target : Action.Target.t option
-      ; x_options : int list
-      }
+  | Choose_x of { action : x_action; x_options : int list }
   | Choose_trigger_target of
       { stack_id : Ids.Stack_item_id.t
       ; candidates : Action.Target.t list

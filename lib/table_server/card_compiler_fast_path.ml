@@ -456,7 +456,7 @@ let is_non_mdfc_layout (layout : string) : bool =
   | _ -> false
 ;;
 
-let extract_mdfc_land_side (card : Card_ref.t) : Dsl.Mdfc_land_side.t option =
+let extract_back_land (card : Card_ref.t) : Dsl.Face_def.land_face option =
   if is_non_mdfc_layout card.layout
   then None
   else (
@@ -496,7 +496,13 @@ let extract_mdfc_land_side (card : Card_ref.t) : Dsl.Mdfc_land_side.t option =
           in
           List.dedup_and_sort (from_syms @ from_basics) ~compare:P_card.Color.compare
         in
-        Some { Dsl.Mdfc_land_side.name = back.name; colors; etb })
+        let line = Core_meta.Type_line.parse back.type_line in
+        let land_types = List.filter_map line.subtypes ~f:parse_basic_land_type_opt in
+        Some
+          { Dsl.Face_def.name = back.name; colors; land_types; etb
+          ; oracle_text = back.oracle_text
+          ; is_legendary = List.mem line.supertypes Legendary ~equal:Core_meta.Supertype.equal
+          })
     | _ -> None)
 ;;
 
@@ -568,7 +574,7 @@ let multi_face_omission_reason (card : Card_ref.t) : string option =
   match card.faces with
   | [] | [ _ ] -> None
   | [ _; back ] ->
-    (match extract_mdfc_land_side card with
+    (match extract_back_land card with
      | Some _ ->
        if is_pure_mana_only_land_face back then None
        else Some (sprintf "MDFC back land face (%s) non-mana abilities omitted" back.name)
@@ -599,7 +605,7 @@ let face_core_mana_colors (face : Card_face.t) : Core_color.t list =
 let is_pathway_land_mdfc (card : Card_ref.t) : bool =
   match card.faces with
   | [ front; back ] ->
-    Option.is_some (extract_mdfc_land_side card)
+    Option.is_some (extract_back_land card)
     && is_pure_mana_only_land_face front
     && is_pure_mana_only_land_face back
     && Option.is_none (multi_face_omission_reason card)
@@ -802,11 +808,14 @@ let try_fast_path_rules (card : Card_ref.t) : (Dsl.Card_def.t * string list) opt
            Core_meta.Card_type.Sorcery
            ~equal:Core_meta.Card_type.equal
     in
-    let mdfc_land = extract_mdfc_land_side card in
-    let validate def =
-      match Cr_engine.validate_card_def ~oracle:oracle_card def with
-      | Ok pair -> Some pair
+    let faces = Option.value_map (extract_back_land card) ~default:Dsl.Face_def.Single
+      ~f:(fun side -> Dsl.Face_def.Modal_land side) in
+    let validate (def : Dsl.Card_def.t) =
+      match Rules_deck.printed_cost_override card with
       | Error _ -> None
+      | Ok mana_cost_override ->
+        Cr_engine.validate_card_def ~oracle:oracle_card { def with mana_cost_override; faces }
+        |> Result.ok
     in
     match basic_land_production card with
     | Some (ma_spec, _, basic_subs) ->
@@ -815,7 +824,6 @@ let try_fast_path_rules (card : Card_ref.t) : (Dsl.Card_def.t * string list) opt
           subtypes = basic_subs
         ; land_etb = Always_untapped
         ; mana_abilities = [ ma_spec ]
-        ; mdfc_land
         }
       in
       validate def
@@ -865,7 +873,6 @@ let try_fast_path_rules (card : Card_ref.t) : (Dsl.Card_def.t * string list) opt
                   subtypes = extract_cr_subtypes card
                 ; land_etb = (if !tapped then Always_tapped else Always_untapped)
                 ; mana_abilities = List.rev !mana_specs
-                ; mdfc_land
                 }
               in
               validate def)
@@ -878,12 +885,11 @@ let try_fast_path_rules (card : Card_ref.t) : (Dsl.Card_def.t * string list) opt
             { (Dsl.Card_def.default ~name:card.name ~coverage:Full) with
               extra_keywords = kws
             ; subtypes = extract_cr_subtypes card
-            ; mdfc_land
             }
           in
           validate def
         | None -> None)
       else
-        Option.bind (simple_ramp_spell tl (front_oracle_text card)) ~f:(fun (spell_effect, _) ->
-          validate { (Dsl.Card_def.default ~name:card.name ~coverage:Full) with spell_effect }))
+        Option.bind (simple_ramp_spell tl (front_oracle_text card)) ~f:(fun (body, _) ->
+          validate { (Dsl.Card_def.default ~name:card.name ~coverage:Full) with spell = Resolve body }))
 ;;

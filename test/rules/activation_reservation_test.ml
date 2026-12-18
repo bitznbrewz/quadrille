@@ -89,7 +89,7 @@ let counter_source ~tap_self ~sac_as_mana ~charge_count ~reserve ~floating =
     { ab with
       label = "Make mana"
     ; cost = { Dsl.Activation_cost.empty with remove_counters = Some (Charge, 1) }
-    ; eff = Add_mana (Color R, 1)
+    ; body = Add_mana (Color R, 1)
     }
   in
   let def =

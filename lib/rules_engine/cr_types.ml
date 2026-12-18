@@ -285,6 +285,16 @@ module Cr_mana_cost = struct
     || List.exists t.hybrid ~f:(fun (a, b) -> matches a || matches b)
   ;;
 
+  let add a b =
+    { generic = a.generic + b.generic
+    ; colorless = a.colorless + b.colorless
+    ; colored = a.colored @ b.colored
+    ; phyrexian = a.phyrexian @ b.phyrexian
+    ; hybrid = a.hybrid @ b.hybrid
+    ; x_count = a.x_count + b.x_count
+    }
+  ;;
+
   let add_generic t n = { t with generic = Int.max 0 (t.generic + n) }
   let reduce_generic t n = { t with generic = Int.max 0 (t.generic - Int.max 0 n) }
 
@@ -414,54 +424,91 @@ module Effect_id = struct
 end
 
 module Target_spec = struct
-  type t =
-    | No_target
-    | Any_target
-    | Any_target_dealt_damage_this_turn
-    | Opponent_player
-    | Any_player
-    | Target_creature
-    | Target_opponent_creature
-    | Target_own_creature
-    | Target_nonartifact_creature
-    | Target_nonblack_creature
-    | Target_creature_with_defender
-    | Target_tapped_creature
-    | Target_artifact
-    | Target_enchantment
-    | Target_land
-    | Target_planeswalker
-    | Target_artifact_or_creature
-    | Target_artifact_creature_enchantment_or_planeswalker
-    | Target_artifact_or_enchantment
-    | Target_opponent_artifact_or_enchantment
-    | Target_creature_or_enchantment
-    | Target_permanent
-    | Target_nonland_permanent
-    | Target_opponent_nonland_permanent
-    | Target_own_permanent
-    | Target_other_own_permanent
-    | Target_own_artifact_creature_or_land
-    | Target_monocolored_permanent
-    | Target_permanent_mv_ge_4
-    | Target_permanent_owned_not_controlled
-    | Target_creature_or_planeswalker
-    | Target_creature_land_or_planeswalker
-    | Target_single_target_spell_or_ability
-    | Target_spell
-    | Target_noncreature_spell
-    | Target_enchantment_instant_or_sorcery_spell
-    | Target_spell_or_opponent_nonland
-    | Target_spell_mv_le_gy
-    | Target_creature_mv_le_gy
-    | Target_gy_card
-    | Target_own_gy_card
-    | Target_gy_creature
-    | Target_own_gy_creature
-    | Target_own_gy_artifact
-    | Target_own_gy_instant_or_sorcery
-    | Target_own_gy_enchantment
-    | Target_own_nonland_permanent
+  (** The closed subsets are the legal operands for each targeting instruction.
+      [No_target] is only a result of projecting a body with no chosen target. *)
+  type player = [ `Any_player | `Opponent_player ]
+  [@@deriving sexp, compare, equal, hash]
+
+  type creature =
+    [ `Target_creature
+    | `Target_opponent_creature
+    | `Target_own_creature
+    | `Target_nonartifact_creature
+    | `Target_nonblack_creature
+    | `Target_creature_with_defender
+    | `Target_tapped_creature
+    | `Target_creature_mv_le_gy
+    ]
+  [@@deriving sexp, compare, equal, hash]
+
+  type damageable_permanent =
+    [ creature | `Target_planeswalker | `Target_creature_or_planeswalker ]
+  [@@deriving sexp, compare, equal, hash]
+
+  type damageable =
+    [ player | damageable_permanent | `Any_target | `Any_target_dealt_damage_this_turn ]
+  [@@deriving sexp, compare, equal, hash]
+
+  type permanent =
+    [ damageable_permanent
+    | `Target_artifact
+    | `Target_enchantment
+    | `Target_land
+    | `Target_artifact_or_creature
+    | `Target_artifact_creature_enchantment_or_planeswalker
+    | `Target_artifact_or_enchantment
+    | `Target_opponent_artifact_or_enchantment
+    | `Target_creature_or_enchantment
+    | `Target_permanent
+    | `Target_nonland_permanent
+    | `Target_opponent_nonland_permanent
+    | `Target_own_permanent
+    | `Target_own_nonland_permanent
+    | `Target_other_own_permanent
+    | `Target_own_artifact_creature_or_land
+    | `Target_monocolored_permanent
+    | `Target_permanent_mv_ge_4
+    | `Target_permanent_owned_not_controlled
+    | `Target_creature_land_or_planeswalker
+    ]
+  [@@deriving sexp, compare, equal, hash]
+
+  type spell =
+    [ `Target_spell
+    | `Target_noncreature_spell
+    | `Target_enchantment_instant_or_sorcery_spell
+    | `Target_spell_mv_le_gy
+    ]
+  [@@deriving sexp, compare, equal, hash]
+
+  type bounce = [ permanent | spell | `Target_spell_or_opponent_nonland ]
+  [@@deriving sexp, compare, equal, hash]
+
+  type own_gy_permanent =
+    [ `Target_own_gy_creature | `Target_own_gy_artifact | `Target_own_gy_enchantment ]
+  [@@deriving sexp, compare, equal, hash]
+
+  type gy_permanent = [ own_gy_permanent | `Target_gy_creature ]
+  [@@deriving sexp, compare, equal, hash]
+
+  type own_gy_card =
+    [ own_gy_permanent | `Target_own_gy_card | `Target_own_gy_instant_or_sorcery ]
+  [@@deriving sexp, compare, equal, hash]
+
+  type gy_card = [ own_gy_card | `Target_gy_card | `Target_gy_creature ]
+  [@@deriving sexp, compare, equal, hash]
+
+  type chosen =
+    [ player
+    | bounce
+    | gy_card
+    | `Any_target
+    | `Any_target_dealt_damage_this_turn
+    | `Target_single_target_spell_or_ability
+    ]
+  [@@deriving sexp, compare, equal, hash]
+
+  type t = [ chosen | `No_target ]
   [@@deriving sexp, compare, equal, hash]
 end
 

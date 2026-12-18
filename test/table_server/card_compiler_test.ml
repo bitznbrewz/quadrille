@@ -42,12 +42,12 @@ let%test_unit "Opponent damage includes planeswalkers only when requested" =
       let json amount =
         `Assoc
           [ "coverage", `String "full"
-          ; "spell_effect", `Assoc [ "kind", `String kind; "amount", `Int amount ]
+          ; "spell", `Assoc [ "kind", `String kind; "amount", `Int amount ]
           ]
       in
       let lower amount = Card_compiler.lower_cr_dsl_json ~card (json amount) in
       let def, _ = lower 1 |> Result.ok_or_failwith in
-      [%test_eq: Dsl.Effect.t] expected def.spell_effect;
+      [%test_eq: Dsl.Effect.t] expected (Dsl.Spell.body def.spell);
       assert (Result.is_error (lower 999)))
 ;;
 
@@ -119,7 +119,7 @@ let%test_unit "An invalid counterspell payment cannot become unconditional" =
   let card = mk_card ~type_line:"Instant" ~is_permanent:false "Compiled counter" in
   let lower amount =
     sprintf
-      {|{"spell_target":"target_spell","spell_effect":{"kind":"counter_target_spell","unless_pay":%s}}|}
+      {|{"spell":{"target":"target_spell","kind":"counter_target_spell","unless_pay":%s}}|}
       amount
     |> Yojson.Safe.from_string
     |> Card_compiler.lower_cr_dsl_json ~card
@@ -131,26 +131,26 @@ let%test_unit "An invalid counterspell payment cannot become unconditional" =
 let%test_unit "Compiled costs reject unsupported mana symbols instead of changing them" =
   let card = mk_card ~type_line:"Instant" ~is_permanent:false "Compiled cost" in
   let lower fields =
-    sprintf {|{"spell_effect":{"kind":"draw"},%s}|} fields
+    sprintf {|{"spell":{"kind":"draw"},%s}|} fields
     |> Yojson.Safe.from_string
     |> Card_compiler.lower_cr_dsl_json ~card
   in
   let def, _ =
-    lower {|"flashback":"{W/B}{C}{U/P}","cycling":"{0}"|} |> Result.ok_or_failwith
+    lower {|"alt_costs":[{"kind":"flashback","cost":"{W/B}{C}{U/P}"}],"cycling":"{0}"|} |> Result.ok_or_failwith
   in
   let open Quadrille_rules.Cr_types in
-  [%test_eq: Cr_mana_cost.t option]
-    (Some (Cr_mana_cost.make ~colorless:1 ~hybrid:[ W, B ] ~phyrexian:[ U ] []))
-    def.flashback;
+  [%test_eq: Dsl.Alt_cost.t list]
+    [ Flashback (Cr_mana_cost.make ~colorless:1 ~hybrid:[ W, B ] ~phyrexian:[ U ] []) ]
+    def.alt_costs;
   [%test_eq: Cr_mana_cost.t option] (Some Cr_mana_cost.zero) def.cycling;
   List.iter
-    [ {|"flashback":"{S}"|}
+    [ {|"alt_costs":[{"kind":"flashback","cost":"{S}"}]|}
     ; {|"cycling":"{2/R}"|}
-    ; {|"flashback":"{C/G}"|}
+    ; {|"alt_costs":[{"kind":"flashback","cost":"{C/G}"}]|}
     ; {|"cycling":"{U/B/P}"|}
-    ; {|"flashback":2|}
-    ; {|"additional_life_or_discard":"{B}"|}
-    ; {|"additional_pay_x_life":"true"|}
+    ; {|"alt_costs":[{"kind":"flashback","cost":2}]|}
+    ; {|"additional_costs":[{"kind":"pay_life_or_discard","life":"{B}"}]|}
+    ; {|"additional_costs":[{"kind":"pay_x_life","amount":"true"}]|}
     ]
     ~f:(fun fields -> if Result.is_ok (lower fields) then failwith fields)
 ;;
@@ -246,7 +246,7 @@ let%test_unit "Fast-path and JSON versions of Explore and Rampant Growth resolve
       |> Result.ok_or_failwith
     in
     let builtin = Dsl.lookup_by_name name |> Option.value_exn in
-    assert (Dsl.Effect.equal fast.spell_effect builtin.spell_effect);
+    assert (Dsl.Spell.equal fast.spell builtin.spell);
     assert (Dsl.Coverage_tier.is_full fast.coverage && List.is_empty fast_warnings);
     assert (Dsl.Coverage_tier.is_full lowered.coverage && List.is_empty warnings);
     let entry = Card_compiler.try_fast_path_catalog card |> Option.value_exn in
@@ -258,7 +258,7 @@ let%test_unit "Fast-path and JSON versions of Explore and Rampant Growth resolve
   let explore, fast_explore, ir_explore =
     compile "Explore" "You may play an additional land this turn.\nDraw a card."
       ~abilities:[ Extra_land_drop 1; Card_draw 1 ]
-      {|{"coverage":"full","spell_effect":{"kind":"sequence","effects":[
+      {|{"coverage":"full","spell":{"kind":"sequence","effects":[
           {"kind":"additional_land_drops_this_turn","amount":1},{"kind":"draw","amount":1}]}}|}
   in
   let growth, fast_growth, ir_growth =
@@ -266,7 +266,7 @@ let%test_unit "Fast-path and JSON versions of Explore and Rampant Growth resolve
       "Search your library for a basic land card, put that card onto the battlefield \
        tapped, then shuffle."
       ~abilities:[ Ramp { lands_fetched = 1; tapped = true; basic_only = true; to_hand = 0 } ]
-      {|{"coverage":"full","spell_effect":{"kind":"search_library","card_types":["Land"],
+      {|{"coverage":"full","spell":{"kind":"search_library","card_types":["Land"],
           "basic_only":true,"to_zone":"Battlefield","tapped":true,"count":1}}|}
   in
   let basic name =
@@ -329,7 +329,7 @@ let%test_unit "Temporary land play compilation is bounded and requires complete 
   let grant = "You may play an additional land this turn" in
   let card = spell grant in
   let def, _ = Card_compiler.try_fast_path_rules card |> Option.value_exn in
-  [%test_eq: Dsl.Effect.t] def.spell_effect (Additional_land_drops_this_turn 1);
+  [%test_eq: Dsl.Effect.t] (Dsl.Spell.body def.spell) (Additional_land_drops_this_turn 1);
   [%test_eq: string] (Card_compiler.summarize_card_def def) "Effect: +1 land play this turn";
   List.iter
     [ grant ^ ". Discard a card."
@@ -340,7 +340,7 @@ let%test_unit "Temporary land play compilation is bounded and requires complete 
     ~f:(fun text -> assert (Option.is_none (Card_compiler.try_fast_path_rules (spell text))));
   List.iter [ -1; 21 ] ~f:(fun amount ->
     let json =
-      sprintf {|{"spell_effect":{"kind":"additional_land_drops_this_turn","amount":%d}}|} amount
+      sprintf {|{"spell":{"kind":"additional_land_drops_this_turn","amount":%d}}|} amount
       |> Yojson.Safe.from_string
     in
     assert (Result.is_error (Card_compiler.lower_cr_dsl_json ~card json)))
@@ -384,8 +384,8 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
 ```json
 {
   "coverage": "full",
-  "spell_target": "no_target",
-  "spell_effect": {
+
+  "spell": {
     "kind": "sequence",
     "effects": [
       {"kind": "search_library", "card_types": ["Land"], "basic_only": true, "to_zone": "Battlefield", "tapped": true, "count": 1},
@@ -428,7 +428,7 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
   test_lowering
     ~card:aesi
     ~raw_json:
-      {|{"coverage":"full","statics":[{"kind":"additional_land_drops","amount":1}],"triggers":[{"event":"on_etb_own_land","label":"Landfall draw","target":"no_target","effect":{"kind":"draw","amount":1}}],"catalog_abilities":[{"kind":"extra_land_drop","amount":1},{"kind":"landfall_draw","amount":1}]}|};
+      {|{"coverage":"full","statics":[{"kind":"additional_land_drops","amount":1}],"triggers":[{"event":"on_etb_own_land","label":"Landfall draw","effect":{"kind":"draw","amount":1}}],"catalog_abilities":[{"kind":"extra_land_drop","amount":1},{"kind":"landfall_draw","amount":1}]}|};
   (* 4. Beast Within (destroy target permanent + 3/3 Beast token, Full) *)
   let beast_within =
     mk_card
@@ -444,7 +444,7 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
   test_lowering
     ~card:beast_within
     ~raw_json:
-      {|{"coverage":"full","spell_target":"target_permanent","spell_effect":{"kind":"destroy_target_and_give_token","token":{"name":"Beast","types":["Creature"],"subtypes":["Beast"],"colors":["G"],"power":3,"toughness":3,"keywords":[],"tapped":false}},"catalog_abilities":[{"kind":"interaction","interaction_kind":"removal"}]}|};
+      {|{"coverage":"full","spell":{"target":"target_permanent","kind":"destroy_target_and_give_token","token":{"name":"Beast","types":["Creature"],"subtypes":["Beast"],"colors":["G"],"power":3,"toughness":3,"keywords":[],"tapped":false}},"catalog_abilities":[{"kind":"interaction","interaction_kind":"removal"}]}|};
   (* 5. Reanimate (GY reanimate -> Honesty Rule downgrades Full -> Partial) *)
   let reanimate =
     mk_card
@@ -460,7 +460,7 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
   test_lowering
     ~card:reanimate
     ~raw_json:
-      {|{"coverage":"full","spell_target":"target_gy_card","spell_effect":{"kind":"reanimate_gy_card","spec":"target_gy_card","any_gy":true,"tapped":false,"lose_mv_life":true},"catalog_abilities":[]}|};
+      {|{"coverage":"full","spell":{"kind":"reanimate_gy_card","target":"target_gy_creature","tapped":false,"lose_mv_life":true},"catalog_abilities":[]}|};
   (* 6. Viscera Seer (sac creature -> Scry 1 -> Honesty Rule downgrades Full -> Partial) *)
   let viscera =
     mk_card
@@ -475,7 +475,7 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
   test_lowering
     ~card:viscera
     ~raw_json:
-      {|{"coverage":"full","activated":[{"label":"Sacrifice a creature: Scry 1","cost":{"mana":"{0}","sacrifice_creatures":1},"timing":"instant_speed","target":"no_target","effect":{"kind":"scry","amount":1}}],"catalog_abilities":[]}|};
+      {|{"coverage":"full","activated":[{"label":"Sacrifice a creature: Scry 1","cost":{"mana":"{0}","sacrifice_creatures":1},"timing":"instant_speed","effect":{"kind":"scry","amount":1}}],"catalog_abilities":[]}|};
   (* 7. MDFC back face land populated deterministically *)
   let mdfc_card : Card_ref.t =
     let front : Card_face.t =
@@ -526,12 +526,12 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
     Card_compiler.lower_cr_dsl_json
       ~card:mdfc_card
       (Yojson.Safe.from_string
-         {|{"coverage":"full","spell_effect":{"kind":"draw","amount":1}}|})
+         {|{"coverage":"full","spell":{"kind":"draw","amount":1}}|})
     |> Result.ok_or_failwith
   in
   printf
     "MDFC land side: %s\n"
-    (Option.value_map mdfc_def.mdfc_land ~default:"none" ~f:(fun m ->
+    (Option.value_map (Dsl.Face_def.back_land mdfc_def.faces) ~default:"none" ~f:(fun m ->
        sprintf
          "%s (etb=%s)"
          m.name
@@ -548,11 +548,11 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
       Card_compiler.lower_cr_dsl_json ~card (Yojson.Safe.from_string json)
       |> Result.ok_or_failwith
     in
-    let full = {|{"coverage":"full","spell_effect":{"kind":"draw","amount":1}}|} in
+    let full = {|{"coverage":"full","spell":{"kind":"draw","amount":1}}|} in
     let def, warnings = lower full in
     assert (Dsl.Coverage_tier.is_full def.coverage && List.is_empty warnings);
     let expected = if cost = 2 then Dsl.Land_etb_condition.Shock_pay_2_life else Bolt_pay_3_life in
-    assert (Dsl.Land_etb_condition.equal (Option.value_exn def.mdfc_land).etb expected);
+    assert (Dsl.Land_etb_condition.equal (Option.value_exn (Dsl.Face_def.back_land def.faces)).etb expected);
     let legacy =
       sprintf
         "As %s enters the battlefield, you may pay %d life. If you don't, it enters the battlefield tapped.\n{T}: Add {G}."
@@ -569,24 +569,24 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
   test_lowering
     ~card:beast_within
     ~raw_json:
-      {|{"coverage":"full","spell_target":"any_target","spell_effect":{"kind":"deal_damage_to_target","amount":999}}|};
+      {|{"coverage":"full","spell":{"target":"any_target","kind":"deal_damage_to_target","amount":999}}|};
   test_lowering
     ~card:viscera
     ~raw_json:
-      {|{"coverage":"full","activated":[{"label":"Infinite draw","cost":{"mana":"{0}"},"timing":"instant_speed","once_per_turn":false,"target":"no_target","effect":{"kind":"draw","amount":1}}]}|};
+      {|{"coverage":"full","activated":[{"label":"Infinite draw","cost":{"mana":"{0}"},"timing":"instant_speed","once_per_turn":false,"effect":{"kind":"draw","amount":1}}]}|};
   test_lowering
     ~card:cultivate
-    ~raw_json:{|{"coverage":"full","spell_effect":{"kind":"destroy_the_universe"}}|};
+    ~raw_json:{|{"coverage":"full","spell":{"kind":"destroy_the_universe"}}|};
   [%expect
     {|
     Cultivate: OK coverage=Full cat_abilities=1 warnings=0 summary=Effect: Search 1 basic -> battlefield tapped; Search 1 basic -> hand
     Llanowar Elves: OK coverage=Full cat_abilities=1 warnings=0 summary=Mana: {G}
     Aesi, Tyrant of Gyre Strait: OK coverage=Full cat_abilities=2 warnings=0 summary=Static: +1 land drop · Trigger: Landfall -> Draw 1
     Beast Within: OK coverage=Full cat_abilities=1 warnings=0 summary=Effect: Destroy target (+Beast token)
-    Reanimate: OK coverage=Partial (auto-picked choice(s): Reanimate_gy_card, Target_gy_card) cat_abilities=0 warnings=1 summary=Effect: Reanimate (lose MV life)
+    Reanimate: OK coverage=Partial (auto-picked choice(s): Reanimate_gy_card) cat_abilities=0 warnings=1 summary=Effect: Reanimate (lose MV life)
     Viscera Seer: OK coverage=Partial (auto-picked choice(s): Scry, activated.cost.sacrifice_creatures) cat_abilities=0 warnings=1 summary=Activated: Scry 1
     MDFC land side: Custom Sanctuary (etb=Always_tapped)
-    Beast Within: REJECTED (spell_effect.Deal_damage_to_target out of bounds (999; expected 0..20))
+    Beast Within: REJECTED (spell.Deal_damage_to_target out of bounds (999; expected 0..20))
     Viscera Seer: REJECTED (activated[0] is a repeatable zero-cost activated ability (infinite loop risk))
     Cultivate: REJECTED (Unknown effect kind "destroy_the_universe")
     |}]
@@ -703,8 +703,8 @@ let offline_homebrew_compiler ?gate () : Card_compiler.custom_compiler =
         Yojson.Safe.from_string
           {|{
           "coverage": "full",
-          "spell_target": "no_target",
-          "spell_effect": {
+
+          "spell": {
             "kind": "sequence",
             "effects": [
               {"kind": "draw", "amount": 2},
@@ -1234,7 +1234,7 @@ let mdfc_compiler () : Card_compiler.custom_compiler =
         Yojson.Safe.from_string
           {|{
           "coverage": "full",
-          "aura_target": "target_creature",
+          "spell": {"kind":"permanent_aura","enchant":"target_creature"},
           "statics": [
             {"kind": "attached_modify_pt", "power": 2, "toughness": 2},
             {"kind": "equipment_grant_keywords", "keywords": ["flying", "lifelink"]}
@@ -1810,7 +1810,7 @@ let%expect_test "M-NEW-1 & M-NEW-4: Multi-face fast-path guards, Pathway MDFC, p
     "Pathway rules: coverage=%s summary=%s mdfc=%s\n"
     (Dsl.Coverage_tier.to_string pathway_def.coverage)
     (Card_compiler.summarize_card_def pathway_def)
-    (Option.value_map pathway_def.mdfc_land ~default:"none" ~f:(fun m ->
+    (Option.value_map (Dsl.Face_def.back_land pathway_def.faces) ~default:"none" ~f:(fun m ->
        sprintf
          "%s (%s)"
          m.name
@@ -2045,11 +2045,11 @@ let%test_unit "Outer duplicate keys cannot hide supplied costs or optional payme
       , {|{"mana_abilities":[{"kind":"colored_amount","colors":["U"],"life_cost":0,"life_cost":2}]}|}
       )
     ; ( instant
-      , {|{"spell_target":"target_spell","spell_effect":{"kind":"counter_target_spell","unless_pay":null,"unless_pay":"{U}"}}|}
+      , {|{"spell":{"target":"target_spell","kind":"counter_target_spell","unless_pay":null,"unless_pay":"{U}"}}|}
       )
-    ; instant, {|{"spell_effect":{"kind":"draw"},"cycling":"{0}","cycling":"{G}"}|}
+    ; instant, {|{"spell":{"kind":"draw"},"cycling":"{0}","cycling":"{G}"}|}
     ; ( instant
-      , {|{"spell_effect":{"kind":"draw"},"additional_life_or_discard":1,"additional_life_or_discard":3}|}
+      , {|{"spell":{"kind":"draw"},"additional_costs":[{"kind":"pay_life_or_discard","life":1,"life":3}]}|}
       )
     ]
   in
@@ -2103,15 +2103,15 @@ let%test_unit "Generic mana overflow is rejected across explicit cost routes" =
         , sprintf
             {|{"activated":[{"cost":{"tap_self":true,"mana":"%s"},"effect":{"kind":"draw"}}]}|}
             cost )
-      ; instant, sprintf {|{"spell_effect":{"kind":"draw"},"cycling":"%s"}|} cost
-      ; instant, sprintf {|{"spell_effect":{"kind":"draw"},"flashback":"%s"}|} cost
+      ; instant, sprintf {|{"spell":{"kind":"draw"},"cycling":"%s"}|} cost
+      ; instant, sprintf {|{"spell":{"kind":"draw"},"alt_costs":[{"kind":"flashback","cost":"%s"}]}|} cost
       ; ( instant
         , sprintf
-            {|{"spell_effect":{"kind":"draw"},"channel":{"cost":"%s","effect":{"kind":"draw"}}}|}
+            {|{"spell":{"kind":"draw"},"channel":{"cost":"%s","effect":{"kind":"draw"}}}|}
             cost )
       ; ( instant
         , sprintf
-            {|{"spell_effect":{"kind":"draw"},"overload":{"cost":"%s","effect":{"kind":"draw"}}}|}
+            {|{"spell":{"kind":"draw"},"alt_costs":[{"kind":"overload","cost":"%s","effect":{"kind":"draw"}}]}|}
             cost )
       ]
     in
@@ -2124,14 +2124,14 @@ let%test_unit "Generic mana overflow is rejected across explicit cost routes" =
   check (sprintf "{%d}{%d}{2}" Int.max_value Int.max_value) ~accepted:false
 ;;
 
-let%test_unit "Compiled overlays require schema 2 on disk and in session JSON" =
+let%test_unit "Compiled overlays require schema 3 on disk and in session JSON" =
   let module Def = Dsl.Card_def in
   let def = Def.default ~name:"Test overlay" ~coverage:Full in
   let body =
     match Def.sexp_of_t def with
-    | List [ List [ Atom "schema_version"; Atom "2" ]; List [ Atom "definition"; body ] ] ->
+    | List [ List [ Atom "schema_version"; Atom "3" ]; List [ Atom "definition"; body ] ] ->
       body
-    | _ -> failwith "Expected a v2 envelope"
+    | _ -> failwith "Expected a v3 envelope"
   in
   let rejects f =
     match Result.try_with f with
@@ -2146,12 +2146,16 @@ let%test_unit "Compiled overlays require schema 2 on disk and in session JSON" =
   let card = mk_card ~type_line:"Artifact" def.name in
   assert (Result.is_error (Card_compiler.lower_cr_dsl_json ~card (Def.yojson_of_t def)));
   rejects (fun () -> Def.t_of_yojson encoded);
+  List.iter [ 2; 4 ] ~f:(fun version ->
+    rejects (fun () ->
+      Def.t_of_yojson (`Assoc [ "schema_version", `Int version; "definition", encoded ])));
   rejects (fun () ->
-    Def.t_of_yojson (`Assoc [ "schema_version", `Int 3; "definition", `String "invalid" ]));
+    Def.t_of_yojson (`Assoc [ "schema_version", `Int 2; "definition", `String "invalid" ]));
   let data_dir = make_temp_dir "quadrille_overlay_version" in
   let scryfall = Scryfall.create ~cache_dir:data_dir ~custom_resolver:(homebrew_deck_resolver ()) () in
   let path = Filename.concat data_dir "cr_dsl_overlay.sexp" in
-  List.iter [ body; Sexp.of_string "((schema_version 1)(definition invalid))" ] ~f:(fun sexp ->
+  List.iter [ body; Sexp.of_string "((schema_version 1)(definition invalid))"
+            ; Sexp.List [ List [ Atom "schema_version"; Atom "2" ]; List [ Atom "definition"; body ] ] ] ~f:(fun sexp ->
     Out_channel.write_all path ~data:(Sexp.to_string_mach sexp);
     rejects (fun () -> Room.Manager.create ~data_dir ~scryfall ~presets:[] ()))
 ;;

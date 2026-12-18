@@ -632,8 +632,7 @@ let%expect_test "Replay_journal: multi-turn DST record-and-replay with runtime-c
       triggers =
         [ { event = On_etb_own_land
           ; label = "DST Landfall gain 2 life"
-          ; target = No_target
-          ; eff = Gain_life 2
+          ; body = Gain_life 2
           ; once_per_turn = false
           ; requires_untapped = false
           ; condition = Always
@@ -686,9 +685,9 @@ let%expect_test "Replay_journal: multi-turn DST record-and-replay with runtime-c
   let reanimate_def =
     { (Dsl.Card_def.default ~name:"DST Necro Stitch" ~coverage:(Partial "auto-picks gy"))
       with
-      spell_effect =
-        Reanimate_gy_card
-          { spec = Target_creature; any_gy = true; tapped = false; lose_mv_life = true }
+      spell =
+        Resolve (Reanimate_gy_card
+          { target = `Target_gy_creature; tapped = false; lose_mv_life = true })
     }
   in
   let extra_defs_list =

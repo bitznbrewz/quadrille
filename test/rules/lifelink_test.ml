@@ -240,7 +240,7 @@ let%test_unit "CR 608.2c, 702.2, 702.15. Two damage instructions in one spell st
   let def =
     { (Cr_card_dsl.lookup probe) with
       extra_keywords = [ Lifelink; Deathtouch ]
-    ; spell_effect = Sequence [ Deal_damage_each_creature 1; Deal_damage_each_creature 1 ]
+    ; spell = Resolve (Sequence [ Deal_damage_each_creature 1; Deal_damage_each_creature 1 ])
     }
   in
   let t = engine ~extra_defs:(String.Map.singleton probe.name def) () in

@@ -111,7 +111,15 @@ end
 module Effect : sig
   type t =
     | Nop
+    | Require_target of Target_spec.chosen
+    | Affected_player_draws of int
+    | Draw_with_affected_player
+    | Affected_player_loses_life of int
+    | Deal_damage_to_event_subject of int
+    | Counter_event_source of int option
+    | Pump_event_subject_eot of int * int
     | May of t
+    | Up_to_one_target of t
     | Look_at_hand
     | Exile_all_gy
     | Toad_win
@@ -142,19 +150,18 @@ module Effect : sig
     | Additional_land_drops_this_turn of int
     (** Increase the controller's land play limit for the current turn (CR 305.2). *)
     | Each_player_draws of int
-    | Target_player_draws of int
+    | Target_player_draws of Target_spec.player * int
     | Draw_x
     | Gain_life_x
     | Each_player_draws_x
     | Gain_life of int
     | Lose_life of int
-    | Target_player_loses_life of int
-    | Target_opp_loses_life of int
+    | Target_player_loses_life of Target_spec.player * int
     | Each_opp_loses_life of int
     | Each_player_takes_damage of int
     | Drain_each_opponent of int
     | Drain_affected_player of int
-    | Deal_damage_to_target of int
+    | Deal_damage_to_target of Target_spec.damageable * int
     | Deal_damage_to_affected_player of int
     | Prevent_opponents_life_gain
     | Deal_damage_each_opponent of int
@@ -162,17 +169,17 @@ module Effect : sig
     | Deal_damage_each_opp_creatures_and_planeswalkers of int
     | Deal_damage_each_opp_creature of int
     | Deal_damage_each_creature of int
-    | Destroy_target of { cant_regenerate : bool }
-    | Exile_target
+    | Destroy_target of { target : Target_spec.permanent; cant_regenerate : bool }
+    | Exile_target of Target_spec.permanent
     | Exile_target_and_gain_power_life (** Swords to Plowshares *)
     | Exile_target_and_fetch_basic (** Path to Exile *)
-    | Destroy_target_and_give_token of Token_spec.t (** Generous Gift / Pongify *)
-    | Exile_target_and_give_token of Token_spec.t (** Resculpt *)
-    | Bounce_target
+    | Destroy_target_and_give_token of Target_spec.permanent * Token_spec.t (** Generous Gift / Pongify *)
+    | Exile_target_and_give_token of Target_spec.permanent * Token_spec.t (** Resculpt *)
+    | Bounce_target of Target_spec.bounce
     | Bounce_attackers
     | Mana_geyser
     | Waker_choose_card
-    | Tuck_target_to_library
+    | Tuck_target_to_library of Target_spec.permanent
     | Board_wipe_creatures of
         { gain_life_per_destroyed : bool
         ; nonartifact_only : bool
@@ -181,20 +188,21 @@ module Effect : sig
     | Board_exile_by_type of Card.Card_type.t
     | Board_bounce_nonland of { opp_only : bool; nonhistoric_only : bool }
     | Counter_target_spell of
-        { unless_pay : int option
+        { target : Target_spec.spell
+        ; unless_pay : int option
         ; give_tokens : (Token_spec.t * int) option
         ; arcane_denial : bool
         }
     | Create_tokens of
         { token : Token_spec.t
         ; count : int
-        ; for_opponent : bool
+        ; recipient : [ `Controller | Target_spec.player ]
         }
     | Create_x_tokens of Token_spec.t
     | Scry of int
     | Surveil of int
     | Mill_self of int
-    | Mill_target_player of int
+    | Mill_target_player of Target_spec.player * int
     | Each_opp_mills_hand_size
     | Discard_self of int
     | Loot of
@@ -246,8 +254,8 @@ module Effect : sig
     | Tezzeret_ultimate
     | Vivi_add_mana
     | Add_counters_self of Counter_kind.t * int
-    | Add_counters_target of Counter_kind.t * int
-    | Pump_target_eot of int * int
+    | Add_counters_target of Target_spec.permanent * Counter_kind.t * int
+    | Pump_target_eot of Target_spec.creature * int * int
     | Pump_self_eot of int * int
     | Pump_all_own_creatures of
         { power : int
@@ -256,14 +264,14 @@ module Effect : sig
         }
     | Grant_keywords_own_creatures_eot of Cr_keyword.t list
     | Grant_self_keyword_eot of Cr_keyword.t
-    | Target_cant_be_blocked_eot
-    | Target_cant_block_eot
+    | Target_cant_be_blocked_eot of Target_spec.creature
+    | Target_cant_block_eot of Target_spec.creature
     | Donate_target_to_opponent
     | Activate_donation of [ `Trader | `Zedruu | `Defector | `Stiltzkin | `Yes_man ] * Seat.t option
     | Each_player_loots
     | Choose_loot of { treasure : bool }
     | Donate_self_to_right_and_roll_d4_treasures
-    | Exchange_control_targets
+    | Exchange_control_targets of Target_spec.permanent
     | Reclaim_owned_permanent
     | Reins_of_power
     | Search_land_to_battlefield of
@@ -274,11 +282,11 @@ module Effect : sig
     | Search_basic_to_hand of Basic_land_type.t * int
     | Search_artifact_to_hand of { max_mv : int; exact_mv : bool }
     | Search_nonlegendary_to_gy
-    | Return_gy_card_to_hand of Target_spec.t
+    | Return_gy_card_to_hand of Target_spec.own_gy_card
     | Return_gy_instant_or_sorcery_to_top
-    | Exile_target_gy
+    | Exile_target_gy of Target_spec.player
     | Exile_each_opp_gy
-    | Exile_target_gy_card
+    | Exile_target_gy_card of Target_spec.gy_card
     | Impulse_exile of
         { count : int
         ; until_next_turn : bool
@@ -323,7 +331,7 @@ module Effect : sig
     | Children_of_korlis_gain
     | Tainted_sigil_gain
     | Each_opp_sacrifices_creature of { nontoken_only : bool; token_only : bool }
-    | Make_target_artifact_eot
+    | Make_target_artifact_eot of Target_spec.permanent
     | Equip_self_to_target
     | Reconfigure_toggle
     | Bauble_peek
@@ -342,10 +350,9 @@ module Effect : sig
     | Emry_allow_cast_gy_artifact
     | Torrential_gearhulk_etb
     | Return_self_from_gy_to_hand
-    | Revival_revenge
+    | Revival
     | Reanimate_gy_card of
-        { spec : Target_spec.t
-        ; any_gy : bool
+        { target : Target_spec.gy_permanent
         ; tapped : bool
         ; lose_mv_life : bool
         }
@@ -366,21 +373,35 @@ module Effect : sig
         ; count : int
         }
     | Each_opp_discards of int
-    | Target_player_discards of int
+    | Target_player_discards of Target_spec.player * int
     | Wheel of
         { each_player : bool
         ; draw : int
         }
-    | Deal_damage_x_to_target
-    | Flicker_target
+    | Deal_damage_x_to_target of Target_spec.damageable
+    | Flicker_target of Target_spec.permanent
     | Sacrifice_self
     | Modal of
         { header : string
         ; min_choices : int
         ; max_choices : int
-        ; modes : (string * Target_spec.t * t) list
+        ; modes : (string * t) list
         }
   [@@deriving sexp, compare, equal]
+
+  type requirement =
+    | Chosen of Target_spec.chosen
+    | Affected_player
+    | Event_subject of [ `Damageable | `Permanent | `Stack_item ]
+    | X
+
+  (** A body binds one primary target. [May] and [Sequence] share that binding.
+      Each mode is a separate body, checked and announced independently. *)
+  val requirements : t -> requirement list
+  val has_chosen_target : t -> bool
+  val uses_event_subject : t -> bool
+  val target_result : t -> (Target_spec.t, string) Result.t
+  val target : t -> Target_spec.t
 end
 
 module Trigger_event : sig
@@ -491,8 +512,7 @@ module Trigger_def : sig
   type t =
     { event : Trigger_event.t
     ; label : string
-    ; target : Target_spec.t
-    ; eff : Effect.t
+    ; body : Effect.t
     ; once_per_turn : bool
     ; requires_untapped : bool
     ; condition : Trigger_condition.t
@@ -536,8 +556,7 @@ module Activated_ability_def : sig
     ; timing : timing
     ; once_per_turn : bool
     ; from_zone : Zone.t
-    ; target : Target_spec.t
-    ; eff : Effect.t
+    ; body : Effect.t
     }
   [@@deriving sexp, compare, equal]
 end
@@ -615,13 +634,99 @@ module Static_def : sig
   [@@deriving sexp, compare, equal]
 end
 
-module Mdfc_land_side : sig
+module Spell : sig
   type t =
+    | Resolve of Effect.t
+    | Permanent_aura of { enchant : Target_spec.permanent }
+  [@@deriving sexp, compare, equal]
+
+  val body : t -> Effect.t
+  val enchant : t -> Target_spec.permanent option
+  val target : t -> Target_spec.t
+end
+
+module Untargeted_effect : sig
+  type t [@@deriving sexp, compare, equal]
+
+  val create : Effect.t -> (t, string) Result.t
+  val body : t -> Effect.t
+end
+
+module Alt_cost : sig
+  type t =
+    | Overload of { cost : Cr_mana_cost.t; body : Untargeted_effect.t }
+    | Flashback of Cr_mana_cost.t
+    | Warp of Cr_mana_cost.t
+    | Disguise of Cr_mana_cost.t
+    | Free_if_commander
+    | Without_paying_mana_cost
+    | Bolas_citadel_life
+  [@@deriving sexp, compare, equal]
+
+  val mana : t -> Cr_mana_cost.t
+end
+
+module Additional_cost : sig
+  type t =
+    | Offspring of Cr_mana_cost.t
+    | Pay_life_or_discard of { life : int }
+    | Pay_x_life
+    | Retrace_discard_land
+  [@@deriving sexp, compare, equal]
+end
+
+module Face_def : sig
+  type land_face =
     { name : string
     ; colors : Card.Color.t list
+    ; land_types : Basic_land_type.t list
+    ; is_legendary : bool
+    ; oracle_text : string
     ; etb : Land_etb_condition.t
     }
   [@@deriving sexp, compare, equal]
+
+  type spell =
+    { name : string
+    ; mana_cost : Cr_mana_cost.t
+    ; types : Card.Card_type.t list
+    ; subtypes : Subtype.t list
+    ; extra_keywords : Cr_keyword.t list
+    ; power : int option
+    ; toughness : int option
+    ; is_legendary : bool
+    ; oracle_text : string
+    ; spell : Spell.t
+    ; activated : Activated_ability_def.t list
+    }
+  [@@deriving sexp, compare, equal]
+
+  type t =
+    | Single
+    | Split of { front_text : string; other : spell }
+    | Modal_spell of spell
+    | Modal_land of land_face
+    | Disguisable of
+        { turn_up_cost : Cr_mana_cost.t
+        ; when_turned_up : (string * Effect.t) option
+        }
+  [@@deriving sexp, compare, equal]
+
+  type kind = Primary | Split_half | Mdfc_back | Face_down_disguise
+
+  (** Selected before checking timing, permissions, reductions or targets.
+      The protocol projection cannot preserve hybrid pips or X. *)
+  type selected =
+    { kind : kind
+    ; oracle : Card.Oracle_card.t
+    ; printed : Cr_mana_cost.t
+    ; spell : Spell.t
+    }
+
+  val disguise_cost : Cr_mana_cost.t
+  val back_spell : t -> spell option
+  val back_land : t -> land_face option
+  val land_oracle : Card.Oracle_card.t -> land_face -> Card.Oracle_card.t
 end
 
 module Card_def : sig
@@ -634,22 +739,24 @@ module Card_def : sig
     ; subtypes : Subtype.t list
     ; land_etb : Land_etb_condition.t
     ; mana_abilities : Mana_ability_spec.t list
-    ; spell_target : Target_spec.t
-    ; spell_effect : Effect.t
-    ; overload : (Cr_mana_cost.t * Effect.t) option
-    ; flashback : Cr_mana_cost.t option
+    ; spell : Spell.t
+    ; faces : Face_def.t
+    ; alt_costs : Alt_cost.t list
+    ; additional_costs : Additional_cost.t list
     ; cycling : Cr_mana_cost.t option
-    ; channel : (Cr_mana_cost.t * Target_spec.t * Effect.t) option
-    ; free_if_commander : bool
-    ; additional_life_or_discard : int option (** Bitter Triumph *)
-    ; additional_pay_x_life : bool (** Toxic Deluge *)
-    ; aura_target : Target_spec.t option
-    ; mdfc_land : Mdfc_land_side.t option
+    ; channel : (Cr_mana_cost.t * Effect.t) option
     ; triggers : Trigger_def.t list
     ; activated : Activated_ability_def.t list
     ; statics : Static_def.t list
     }
   [@@deriving sexp, compare, equal]
+
+  (** Apply after checking the spell against the printed card. *)
+  val with_spell_subtypes : t -> t
+  val cast_faces
+    :  t
+    -> Card.Oracle_card.t
+    -> (Face_def.selected * Alt_cost.t option) list
 
   val schema_version : int
   val yojson_of_t : t -> Yojson.Safe.t
@@ -657,6 +764,55 @@ module Card_def : sig
   val default : name:string -> coverage:Coverage_tier.t -> t
 end
 
+(** A chosen recipient, retaining the distinction between battlefield and
+    graveyard objects that share the same protocol representation. *)
+module Bound_targets : sig
+  type t
+
+  val for_ability : Effect.t -> Action.Target.t option -> t
+  val rule : t -> Target_spec.t
+  val primary : t -> Action.Target.t option
+  val additional : t -> Action.Target.t list
+end
+
+(** [create] binds the selected face and cost. [announce] completes mode
+    and target choices before payment. [choose_x] assigns X once, including
+    zero. The immutable announcement survives redirection and copying. *)
+module Cast_plan : sig
+  type t = private
+    { obj_id : Ids.Card_instance_id.t
+    ; from_zone : Zone.t
+    ; face : Face_def.selected
+    ; spell : Spell.t
+    ; alt_cost : Alt_cost.t option
+    ; additional_costs : Additional_cost.t list
+    ; chosen_x : int option
+    ; targets : Bound_targets.t
+    }
+
+  val create
+    :  obj_id:Ids.Card_instance_id.t
+    -> from_zone:Zone.t
+    -> face:Face_def.selected
+    -> alt_cost:Alt_cost.t option
+    -> additional_costs:Additional_cost.t list
+    -> target:Action.Target.t option
+    -> t
+
+  val announce
+    :  ?modes:(string * Effect.t) list
+    -> t
+    -> target:Action.Target.t option
+    -> additional:(Target_spec.t * Action.Target.t list) option
+    -> t
+
+  val requires_x : t -> bool
+  val choose_x : t -> int -> t
+  val spell : Face_def.selected -> Alt_cost.t option -> Spell.t
+  val mana_value : t -> int
+end
+
+val turn_face_up : Cr_mana_cost.t -> Activated_ability_def.t
 val free_equip : Activated_ability_def.t
 val fumarole_switch : Activated_ability_def.t
 val mantle_pump : Activated_ability_def.t

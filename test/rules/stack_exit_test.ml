@@ -68,7 +68,7 @@ let%test_unit "CR 702.34a: flashback replaces the library move, and later instru
   let def =
     { (Cr_card_dsl.lookup (card "Approach of the Second Sun")) with
       name = probe.name
-    ; flashback = Some (Cr_mana_cost.make [ W ])
+    ; alt_costs = [ Flashback (Cr_mana_cost.make [ W ]) ]
     }
   in
   let t = engine ~extra_defs:(String.Map.singleton probe.name def) () in

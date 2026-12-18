@@ -17,7 +17,6 @@ let queue_trigger
   ~label
   ?(subject = None)
   ?storm_spell
-  ?(target_spec = Target_spec.No_target)
   ?(intervening_if = Dsl.Trigger_condition.Always)
   ?(trigger_amount = 0)
   ?(affected_seat = None)
@@ -45,7 +44,6 @@ let queue_trigger
      ; controller
      ; label
      ; subject
-     ; target_spec
      ; intervening_if
      ; eff
      ; trigger_amount
@@ -73,8 +71,7 @@ let check_ward_trigger t ~caster ~target ~stack_id =
              ~controller:ev.controller
              ~label:(sprintf "%s Ward {%d}" ev.name n)
              ~subject:(Some (Stack_item stack_id))
-             (Counter_target_spell
-                { unless_pay = Some n; give_tokens = None; arcane_denial = false })
+             (Counter_event_source (Some n))
          | _ -> ())
      | _ -> ())
   | _ -> ()
@@ -230,7 +227,7 @@ let fire_matching_triggers
             if matches obj ev trig.event
                && ((not trig.requires_untapped) || not obj.tapped)
                && ((not trig.once_per_turn) || obj.triggered_this_turn = 0)
-               && (match trig.eff with
+               && (match trig.body with
                    | Soulbond_pair None ->
                      Option.is_none obj.paired_with && Evaluated_characteristics.is_creature ev
                      && Map.existsi eval ~f:(fun ~key:other ~data:ally ->
@@ -247,27 +244,20 @@ let fire_matching_triggers
             then (
               if trig.once_per_turn
               then obj.triggered_this_turn <- obj.triggered_this_turn + 1;
-              (* Only Repercussion needs the damaged object. Supplying it
-                 to other effects could create an unannounced target. *)
-              let uses_subject =
-                match trig.event with
-                | On_creature_dealt_damage -> Dsl.Effect.equal trig.eff Repercussion_damage
-                | _ -> true
-              in
+              let uses_subject = Dsl.Effect.uses_event_subject trig.body in
               queue_trigger
                 t
                 ~source_id:id
                 ~source_name:ev.name
                 ~controller:ev.controller
                 ~label:trig.label
-                ~subject:(if uses_subject && Target_spec.equal trig.target No_target then event_subject else None)
-                ~target_spec:trig.target
+                ~subject:(if uses_subject then event_subject else None)
                 ~intervening_if:trig.condition
                 ~trigger_amount
                 ~affected_seat
                 ~optional_payment:trig.optional_payment
                 ~triggered_by_trigger:(Dsl.Trigger_event.equal trig.event On_own_final_chapter_triggers)
-                trig.eff)))
+                trig.body)))
       | _ -> ()))
 ;;
 
@@ -417,14 +407,14 @@ let lose_life
 let check_chapters t (obj : Cr_object.t) =
   let lore = Cr_object.counter_count obj (Generic "Lore") in
   for n = obj.last_lore + 1 to Int.min 3 lore do
-    let (target_spec, eff : Target_spec.t * Dsl.Effect.t) =
+    let eff : Dsl.Effect.t =
       match n with
-      | 1 -> Opponent_player, Great_work_damage
-      | 2 -> No_target, Create_tokens { token = Dsl.Token_spec.treasure; count = 3; for_opponent = false }
-      | _ -> No_target, Great_work_final
+      | 1 -> Great_work_damage
+      | 2 -> Create_tokens { token = Dsl.Token_spec.treasure; count = 3; recipient = `Controller }
+      | _ -> Great_work_final
     in
     queue_trigger t ~source_id:obj.id ~source_name:"The Great Work" ~controller:obj.controller
-      ~label:(sprintf "The Great Work — chapter %d" n) ~target_spec eff;
+      ~label:(sprintf "The Great Work — chapter %d" n) eff;
     if n = 3 then
       fire_triggers_for_event t ~event:On_own_final_chapter_triggers
         ~controller_filter:(Seat.equal obj.controller) ()
@@ -526,9 +516,9 @@ let rec prepare_battlefield_entry
   t
   (obj : Cr_object.t)
   ~controller
-  ~aura_target
+  ~attach_to
   ?(force_tapped = false)
-  ?(mdfc_land : Dsl.Mdfc_land_side.t option)
+  ?(back_land : Dsl.Face_def.land_face option)
   ?override_types
   ?(controller_chosen = false)
   ~ready
@@ -537,22 +527,17 @@ let rec prepare_battlefield_entry
   (* CR 712.9. Choose the face before applying entry replacements. The
      actual card still has its front face in the source zone. *)
   let face =
-    match mdfc_land with
+    match back_land with
     | None -> Cr_object.current_face obj
-    | Some side ->
-      { obj.oracle with
-        name = side.name
-      ; mana_cost = Card.Mana_cost.zero
-      ; types = [ Land ]
-      ; keywords = []
-      ; power = None
-      ; toughness = None
-      ; effect_spec = Basic_or_dual_land side.colors
-      }
+    | Some side -> Dsl.Face_def.land_oracle obj.oracle side
   in
   let def = lookup_def t face in
   let types = Option.value override_types ~default:face.types in
-  let etb_cond = Option.value_map mdfc_land ~default:def.land_etb ~f:(fun side -> side.etb) in
+  let etb_cond, subtypes =
+    match back_land with
+    | None -> def.land_etb, def.subtypes
+    | Some side -> side.etb, List.map side.land_types ~f:(fun ty -> Subtype.Basic ty)
+  in
   let eff_types, removed =
     if List.mem types Land ~equal:Card.Card_type.equal then (
       let entrant =
@@ -561,7 +546,7 @@ let rec prepare_battlefield_entry
             zone = Battlefield
           ; controller
           ; timestamp = t.next_timestamp
-          ; subtypes = def.subtypes
+          ; subtypes
           ; copy_of = Some face
           }
       in
@@ -613,7 +598,7 @@ let rec prepare_battlefield_entry
   in
   (* A payment or reveal only avoids this land's own tap instruction.
      Keep any independent tap from the putting effect or a replacement. *)
-  let etb_obj_id = Option.some_if (not removed && Option.is_none mdfc_land) obj.id in
+  let etb_obj_id = Option.some_if (not removed && Option.is_none back_land) obj.id in
   let rules = collect_replacement_rules t ?etb_obj_id () in
   let etb_ev =
     Cr_replacement.Event_kind.Enters_battlefield
@@ -633,7 +618,7 @@ let rec prepare_battlefield_entry
   let place ~tapped () =
     unlink_from_zone t obj;
     obj.exiled_by <- None;
-    if Option.is_some mdfc_land then (
+    if Option.is_some back_land then (
       obj.copy_of <- Some face;
       t.active_effects
       <- { Cr_layers.Continuous_effect.id = next_eff_id t
@@ -651,12 +636,10 @@ let rec prepare_battlefield_entry
     obj.visibility <- (if obj.face_down then Only [ final_ctrl ] else Public);
     obj.timestamp <- next_ts t;
     obj.tapped <- tapped || tapped_for_other_reason;
-    obj.subtypes <- def.subtypes;
+    obj.subtypes <- subtypes;
     obj.entered_this_turn <- true;
     obj.summoning_sick <- true;
-    (match aura_target with
-     | Some (Action.Target.Permanent tid) -> obj.attached_to <- Some tid
-     | _ -> ());
+    obj.attached_to <- attach_to;
     List.iter extra_counters ~f:(fun (k, n) -> Cr_object.add_counters obj k n);
     t.battlefield <- obj.id :: t.battlefield
   in
@@ -727,7 +710,7 @@ let rec prepare_battlefield_entry
       choose_one ~replacement t controller "Choose the entering permanent's controller"
         (List.map opponents ~f:Seat.to_string) (fun i ->
           prepare_battlefield_entry t obj ~controller:(List.nth_exn opponents i)
-            ~controller_chosen:true ~aura_target ~force_tapped ?mdfc_land ?override_types ~ready ())))
+            ~controller_chosen:true ~attach_to ~force_tapped ?back_land ?override_types ~ready ())))
   else if String.equal def.name "Struggle for Project Purity" then
     after_choice t (fun () ->
       choose_one ~replacement t final_ctrl def.name [ "Brotherhood"; "Enclave" ] (fun i ->
@@ -760,8 +743,8 @@ let rec prepare_battlefield_entry
   | _ -> enter ~tapped:false
 ;;
 
-let enter_battlefield_object t obj ~controller ~aura_target ?force_tapped ?mdfc_land ?override_types () =
-  prepare_battlefield_entry t obj ~controller ~aura_target ?force_tapped ?mdfc_land ?override_types
+let enter_battlefield_object t obj ~controller ?attach_to ?force_tapped ?back_land ?override_types () =
+  prepare_battlefield_entry t obj ~controller ~attach_to ?force_tapped ?back_land ?override_types
     ~ready:(fun entry ->
       graveyard_departures t [ entry.obj ];
       entry.place ();
@@ -801,8 +784,8 @@ let enter_battlefield_batch t ?force_tapped objects =
   let rec prepare rev_entries = function
     | [] ->
       order (List.rev rev_entries) [] [] (apnap_order_in_game t ~active:t.active_seat)
-    | (obj, controller, aura_target) :: rest ->
-      prepare_battlefield_entry t obj ~controller ~aura_target ?force_tapped
+    | (obj, controller, attach_to) :: rest ->
+      prepare_battlefield_entry t obj ~controller ~attach_to ?force_tapped
         ~ready:(fun entry -> prepare (entry :: rev_entries) rest) ()
   in
   prepare [] objects
@@ -835,18 +818,6 @@ let leaving_battlefield t ~before (obj : Cr_object.t) =
 
 (* CR 303.4f. Enchant restrictions apply on entry and while attached.
    Choosing what a returning Aura enchants does not target it. *)
-let can_enchant ~controller (spec : Target_spec.t) ev =
-  match spec with
-  | Target_creature -> Evaluated_characteristics.is_creature ev
-  | Target_own_creature ->
-    Evaluated_characteristics.is_creature ev && Seat.equal ev.controller controller
-  | Target_creature_land_or_planeswalker ->
-    Evaluated_characteristics.is_creature ev
-    || Evaluated_characteristics.is_land ev
-    || ev.is_planeswalker
-  | _ -> false
-;;
-
 let return_exiled_cards t cards =
   (* Choose in APNAP order before any of these cards enters. A returning
      Aura cannot enchant a creature returning with it (CR 303.4f-g). *)
@@ -854,15 +825,15 @@ let return_exiled_cards t cards =
     List.concat_map (apnap_order_in_game t ~active:t.active_seat) ~f:(fun seat ->
       List.filter_map cards ~f:(fun (card : Cr_object.t) ->
         if Seat.equal seat card.owner then
-          Option.map (lookup_def t card.oracle).aura_target ~f:(fun spec -> card, spec)
+          Option.map (Dsl.Spell.enchant (lookup_def t card.oracle).spell) ~f:(fun spec -> card, spec)
         else None))
   in
   List.iter cards ~f:(fun card -> card.exiled_by <- None);
   let enter attachments =
     List.filter_map cards ~f:(fun card ->
-      let aura_target = Map.find attachments card.id in
-      if Option.is_some aura_target || Option.is_none (lookup_def t card.oracle).aura_target
-      then Some (card, card.owner, aura_target)
+      let attach_to = Map.find attachments card.id in
+      if Option.is_some attach_to || Option.is_none (Dsl.Spell.enchant (lookup_def t card.oracle).spell)
+      then Some (card, card.owner, attach_to)
       else None)
     |> enter_battlefield_batch t
   in
@@ -870,7 +841,8 @@ let return_exiled_cards t cards =
     | [] -> enter attachments
     | ((card : Cr_object.t), spec) :: rest ->
       let candidates =
-        Map.filter (evaluate_battlefield t) ~f:(can_enchant ~controller:card.owner spec)
+        Map.filteri (evaluate_battlefield t) ~f:(fun ~key:id ~data:ev ->
+          matches_permanent t ~caster:card.owner spec (obj_exn t id) ev)
         |> Map.keys
       in
       (match candidates with
@@ -879,7 +851,7 @@ let return_exiled_cards t cards =
          choose_cards ~replacement:(Entry card.id) t card.owner
            ("Choose what " ^ card.oracle.name ^ " enchants")
            ~min:1 ~max:1 candidates (fun ids ->
-             let target = Action.Target.Permanent (List.hd_exn ids) in
+             let target = List.hd_exn ids in
              select (Map.set attachments ~key:card.id ~data:target) rest))
   in
   after_choice t (fun () -> select Ids.Card_instance_id.Map.empty auras)
@@ -1552,7 +1524,6 @@ let draw_one t seat =
           ~event:On_opp_draws
           ~controller_filter:(fun c -> not (Seat.equal c seat))
           ~affected_seat:(Some seat)
-          ~event_subject:(Some (Action.Target.Player seat))
           ();
         if p.cards_drawn_this_turn = 2
         then (
@@ -1971,7 +1942,7 @@ let eliminate_players t losses ~before ~grasps =
     t.stack
     <- List.filter t.stack ~f:(fun item ->
          match item.kind with
-         | Spell { obj_id; is_copy = false; _ } ->
+         | Spell { plan = { obj_id; _ }; is_copy = false; _ } ->
            if Set.mem all_owned_ids obj_id then false
            else if leaves_game item.controller then (
              ignore (move_object_to_zone t (obj_exn t obj_id) ~to_zone:Exile () : Zone.t);
@@ -2011,25 +1982,25 @@ let eliminate_players t losses ~before ~grasps =
           t.pending_target_choices <-
             (stack_id, chooser, item.card_name, candidates) :: t.pending_target_choices)
       | Some (Choose_activation_payment
-                { obj_id; ability; target; candidates = Choose_recipient _ :: _ }) ->
+                { plan = ({ obj_id; ability; targets; _ } as plan); candidates = Choose_recipient _ :: _ }) ->
+        let target = Dsl.Bound_targets.primary targets in
         let chooser, _ = Option.value_exn t.pending_prompt in
         clear_pending_prompt ();
         let obj = obj_exn t obj_id in
         if not (Set.mem departed_ids obj_id)
-           && List.mem (enumerate_targets_for_spec t ~caster:chooser ability.target)
+           && List.mem (enumerate_targets_for_spec t ~caster:chooser (Dsl.Effect.target ability.body))
                 target ~equal:(Option.equal Action.Target.equal)
         then (
           match Cr_engine_targeting.activation_options t chooser obj ability with
           | Some ((min, _, choices) as options) when List.length choices >= min ->
-            Cr_engine_targeting.offer_activation_payment t chooser obj ability ~target options
+            Cr_engine_targeting.offer_activation_payment t chooser obj plan options
           | _ -> ())
       | Some (Trigger_payment_prompt { item = { controller; _ }; payer; _ }) ->
         if (not (player t controller).alive) || not (player t payer).alive
         then clear_pending_prompt ()
       | Some
-          ( Choose_x_spell_cast { obj_id; _ }
-          | Choose_x_ability_activate { obj_id; _ }
-          | Choose_activation_payment { obj_id; _ }
+          ( Choose_x { action = Cast ({ obj_id; _ }, _) | Activate { obj_id; _ }; _ }
+          | Choose_activation_payment { plan = { obj_id; _ }; _ }
           | Choose_vivi_mana { obj_id; _ } ) ->
         let obj_removed =
           Set.mem departed_ids obj_id
@@ -2448,8 +2419,9 @@ let apply_permanent_sbas t eval losses choices =
       then (
         let valid = Option.exists obj.attached_to ~f:(fun tid ->
           Option.exists (Map.find eval tid) ~f:(fun target ->
-            Option.value_map (lookup_def t obj.oracle).aura_target ~default:true
-              ~f:(fun spec -> can_enchant ~controller:ev.controller spec target))) in
+            let spell = (lookup_def t (Cr_object.current_face obj)).spell in
+            Option.exists (Dsl.Spell.enchant spell) ~f:(fun spec ->
+              matches_permanent t ~caster:ev.controller spec (obj_exn t tid) target))) in
         if not valid then leaving := obj :: !leaving)
       else Option.iter obj.attached_to ~f:(fun tid ->
         if not (List.mem ev.subtypes Subtype.Equipment ~equal:Subtype.equal && can_equip t eval obj tid)
@@ -2604,9 +2576,9 @@ let choose_trigger_permanents t (item : stack_item) eff =
   | Grasp_of_fate_etb ->
     after_choice t (fun () ->
       let eval = evaluate_battlefield t in
-      let options = permanents Target_opponent_nonland_permanent in
+      let options = permanents `Target_opponent_nonland_permanent in
       let rec select ids = function
-        | [] -> announce ~primary:true Target_opponent_nonland_permanent (List.rev ids)
+        | [] -> announce ~primary:true `Target_opponent_nonland_permanent (List.rev ids)
         | opp :: rest ->
           let cards = List.filter options ~f:(fun id ->
             Seat.equal (Map.find_exn eval id).controller opp) in
@@ -2616,20 +2588,20 @@ let choose_trigger_permanents t (item : stack_item) eff =
       select [] (opponents_in_game t seat))
   | Falcon_give _ ->
     after_choice t (fun () ->
-      let ids = permanents Target_own_permanent in
+      let ids = permanents `Target_own_permanent in
       choose_cards ~suspend_sbas:true t seat "Give any number of permanents to the chosen opponent"
-        ~min:0 ~max:(List.length ids) ids (announce ~primary:false Target_own_permanent))
+        ~min:0 ~max:(List.length ids) ids (announce ~primary:false `Target_own_permanent))
   | Deathmark _ ->
     after_choice t (fun () ->
       choose_cards ~suspend_sbas:true t seat "Necron Deathmark — destroy up to one creature" ~min:0 ~max:1
-        (permanents Target_creature) (announce ~primary:false Target_creature))
+        (permanents `Target_creature) (announce ~primary:false `Target_creature))
   | _ -> ()
 ;;
 
 let optional_target (tr : pending_trigger) =
-  String.equal tr.label "Loran destroy artifact/enchantment"
-  || Dsl.Effect.equal tr.eff Witch_of_the_moors_end_step
-  || Dsl.Effect.equal tr.eff Astarion_end_step
+  match tr.eff with
+  | Up_to_one_target _ | Witch_of_the_moors_end_step | Astarion_end_step -> true
+  | _ -> false
 ;;
 
 let trigger_item t (tr : pending_trigger) : stack_item =
@@ -2642,7 +2614,7 @@ let trigger_item t (tr : pending_trigger) : stack_item =
   ; oracle_text = tr.label
   ; source_card_id = tr.source.source_id
   ; target = None
-  ; target_rule = tr.target_spec
+  ; target_rule = (Dsl.Effect.target tr.eff)
   ; choice = No_choice
   ; target_versions = []
   ; kind = Triggered tr
@@ -2658,7 +2630,7 @@ let stack_trigger t (tr : pending_trigger) =
     t.stack <- item :: t.stack;
     choose_trigger_permanents t item tr.eff
   in
-  if Target_spec.equal tr.target_spec No_target then push item
+  if Target_spec.equal (Dsl.Effect.target tr.eff) `No_target then push item
   else (
     let optional = optional_target tr in
     match Cr_engine_targeting.primary_candidates t item with
@@ -2717,7 +2689,7 @@ let order_triggers t group =
      a player to order an ability that will immediately be removed. *)
   let group = List.filter group ~f:(fun (tr : pending_trigger) ->
     (player t tr.controller).alive
-    && (Target_spec.equal tr.target_spec No_target || optional_target tr
+    && (Target_spec.equal (Dsl.Effect.target tr.eff) `No_target || optional_target tr
         || not (List.is_empty (Cr_engine_targeting.primary_candidates t (trigger_item t tr))))) in
   let place ordered = t.trigger_batches <- Place_triggers ordered :: t.trigger_batches in
   match group with

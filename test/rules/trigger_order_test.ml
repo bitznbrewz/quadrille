@@ -114,7 +114,7 @@ let%test_unit "CR 603.3b and 704.5a. Ordering Zedruu and Arena at one life deter
 let%test_unit "CR 603.3b. Finish targeting in APNAP order, then stack the ward it caused" =
   let name = "Mark" in
   let trigger =
-    Ability_target_test.trigger name On_etb_other_creature Target_creature (Draw 1)
+    Ability_target_test.trigger name On_etb_other_creature (Sequence [ Require_target `Target_creature; Draw 1 ])
   in
   let t = engine ~active:Seat_2 ~extra_defs:(String.Map.singleton name trigger) () in
   ignore
@@ -173,8 +173,7 @@ let%test_unit "CR 603.3b. The Great Work's final chapter triggers the second APN
     Ability_target_test.trigger
       name
       On_own_final_chapter_triggers
-      No_target
-      (Create_tokens { token; count = 1; for_opponent = false })
+      (Create_tokens { token; count = 1; recipient = `Controller })
   in
   let def = { def with coverage = Partial "Omits the enchantment entry trigger" } in
   List.iter [ 2; 3 ] ~f:(fun chapter ->
@@ -223,12 +222,13 @@ let%test_unit "CR 603.3b. The Great Work's final chapter triggers the second APN
 let%test_unit "CR 603.3b. Final chapter listeners go above every ordinary trigger and \
                below the ward they cause"
   =
-  let listener name target =
-    name, Ability_target_test.trigger name On_own_final_chapter_triggers target (Draw 1)
+  let listener name body =
+    name, Ability_target_test.trigger name On_own_final_chapter_triggers body
   in
   let extra_defs =
     String.Map.of_alist_exn
-      [ listener "Observer" Target_creature; listener "Listener" No_target ]
+      [ listener "Observer" (Sequence [ Require_target `Target_creature; Draw 1 ])
+      ; listener "Listener" (Draw 1) ]
   in
   let t = engine ~extra_defs () in
   let creature name =

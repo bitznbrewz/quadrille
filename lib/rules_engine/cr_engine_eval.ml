@@ -25,7 +25,7 @@ let eval_context t : Cr_layers.Eval_context.t =
 ;;
 
 let has_reconfigure (def : Dsl.Card_def.t) =
-  List.exists def.activated ~f:(fun ab -> Dsl.Effect.equal ab.eff Reconfigure_toggle)
+  List.exists def.activated ~f:(fun ab -> Dsl.Effect.equal ab.body Reconfigure_toggle)
 ;;
 
 (* CR 301.5c, 701.3b. Whether an Equipment can attach is a separate
@@ -474,7 +474,7 @@ let opponent_land_colors t seat =
         (* Scene of the Crime's second mana ability has an explicit choice
            of creature and color. CR 106.7 ignores both tap costs. *)
         if List.exists def.activated ~f:(fun ab ->
-             Zone.equal ab.from_zone Battlefield && Dsl.Effect.equal ab.eff Tap_creature_for_color)
+             Zone.equal ab.from_zone Battlefield && Dsl.Effect.equal ab.body Tap_creature_for_color)
         then cols := Card.Color.all @ !cols;
         List.iter def.mana_abilities ~f:(function
           | Simple_colors cs | Pain cs | Horizon cs -> cols := cs @ !cols
@@ -502,8 +502,8 @@ let opponent_land_colors t seat =
    Only untargeted, repeatable, counter-only mana abilities qualify. *)
 let counter_mana_ability (def : Dsl.Card_def.t) =
   List.find_map def.activated ~f:(fun ab ->
-    match ab.eff, ab.cost.remove_counters, ab.timing, ab.target, ab.from_zone with
-    | Add_mana (symbol, amount), Some ((kind, count) as counters), Instant_speed, No_target, Battlefield
+    match ab.body, ab.cost.remove_counters, ab.timing, Dsl.Effect.target ab.body, ab.from_zone with
+    | Add_mana (symbol, amount), Some ((kind, count) as counters), Instant_speed, `No_target, Battlefield
       when not ab.once_per_turn && not (Counter_kind.equal kind Loyalty)
            && count > 0 && amount > 0
            && Dsl.Activation_cost.equal ab.cost
@@ -877,14 +877,76 @@ let can_target_permanent ~caster ~is_instant ~(ev : Evaluated_characteristics.t)
   else true
 ;;
 
-let is_gy_auto_pick_spec (spec : Target_spec.t) =
+(* CR 303.4. The same filter applies when announcing, resolving and
+   maintaining an Aura. Only an actual target is checked for hexproof
+   and shroud. *)
+let matches_permanent
+  t
+  ~caster
+  (spec : Target_spec.permanent)
+  (obj : Cr_object.t)
+  (ev : Evaluated_characteristics.t)
+  =
   match spec with
-  | Target_gy_card
-  | Target_own_gy_creature
-  | Target_own_gy_artifact
-  | Target_own_gy_instant_or_sorcery
-  | Target_own_gy_enchantment -> true
-  | _ -> false
+  | `Target_creature -> Evaluated_characteristics.is_creature ev
+  | `Target_opponent_creature ->
+    (not (Seat.equal ev.controller caster)) && Evaluated_characteristics.is_creature ev
+  | `Target_own_creature ->
+    Seat.equal ev.controller caster && Evaluated_characteristics.is_creature ev
+  | `Target_nonartifact_creature ->
+    Evaluated_characteristics.is_creature ev && not (Evaluated_characteristics.is_artifact ev)
+  | `Target_nonblack_creature ->
+    Evaluated_characteristics.is_creature ev
+    && not (List.mem ev.colors Card.Color.B ~equal:Card.Color.equal)
+  | `Target_creature_with_defender ->
+    Evaluated_characteristics.is_creature ev
+    && Evaluated_characteristics.has_keyword ev Defender
+  | `Target_tapped_creature -> Evaluated_characteristics.is_creature ev && obj.tapped
+  | `Target_artifact -> Evaluated_characteristics.is_artifact ev
+  | `Target_enchantment -> Evaluated_characteristics.is_enchantment ev
+  | `Target_land -> Evaluated_characteristics.is_land ev
+  | `Target_planeswalker -> ev.is_planeswalker
+  | `Target_artifact_creature_enchantment_or_planeswalker ->
+    Evaluated_characteristics.is_artifact ev
+    || Evaluated_characteristics.is_creature ev
+    || Evaluated_characteristics.is_enchantment ev
+    || ev.is_planeswalker
+  | `Target_artifact_or_creature ->
+    Evaluated_characteristics.is_artifact ev || Evaluated_characteristics.is_creature ev
+  | `Target_artifact_or_enchantment ->
+    Evaluated_characteristics.is_artifact ev || Evaluated_characteristics.is_enchantment ev
+  | `Target_opponent_artifact_or_enchantment ->
+    (not (Seat.equal ev.controller caster))
+    && (Evaluated_characteristics.is_artifact ev || Evaluated_characteristics.is_enchantment ev)
+  | `Target_creature_or_enchantment ->
+    Evaluated_characteristics.is_creature ev || Evaluated_characteristics.is_enchantment ev
+  | `Target_permanent -> true
+  | `Target_nonland_permanent -> not (Evaluated_characteristics.is_land ev)
+  | `Target_opponent_nonland_permanent ->
+    (not (Seat.equal ev.controller caster))
+    && not (Evaluated_characteristics.is_land ev)
+  | `Target_own_permanent -> Seat.equal ev.controller caster
+  | `Target_own_nonland_permanent ->
+    Seat.equal ev.controller caster && not (Evaluated_characteristics.is_land ev)
+  | `Target_other_own_permanent -> Seat.equal ev.controller caster
+  | `Target_own_artifact_creature_or_land ->
+    Seat.equal ev.controller caster
+    && (Evaluated_characteristics.is_artifact ev
+        || Evaluated_characteristics.is_creature ev
+        || Evaluated_characteristics.is_land ev)
+  | `Target_monocolored_permanent -> List.length ev.colors = 1
+  | `Target_permanent_mv_ge_4 -> ev.mana_value >= 4
+  | `Target_permanent_owned_not_controlled ->
+    Seat.equal ev.owner caster && not (Seat.equal ev.controller caster)
+  | `Target_creature_or_planeswalker ->
+    Evaluated_characteristics.is_creature_or_planeswalker ev
+  | `Target_creature_land_or_planeswalker ->
+    Evaluated_characteristics.is_creature ev
+    || Evaluated_characteristics.is_land ev
+    || ev.is_planeswalker
+  | `Target_creature_mv_le_gy ->
+    Evaluated_characteristics.is_creature ev
+    && ev.mana_value <= List.length (player t ev.controller).graveyard
 ;;
 
 let enumerate_targets_for_spec
@@ -896,15 +958,14 @@ let enumerate_targets_for_spec
   : Action.Target.t option list
   =
   let eval = evaluate_battlefield t in
+  let not_excluded id =
+    not (Option.exists exclude_id ~f:(Ids.Card_instance_id.equal id))
+  in
   let bf_targets pred =
     List.filter_map t.battlefield ~f:(fun id ->
-      let not_excluded =
-        Option.value_map exclude_id ~default:true ~f:(fun ex ->
-          not (Ids.Card_instance_id.equal ex id))
-      in
       match find_obj t id, Map.find eval id with
       | Some obj, Some ev
-        when not_excluded
+        when not_excluded id
              && (not obj.phased_out)
              && can_target_permanent ~caster ~is_instant ~ev
              && pred obj ev -> Some (Some (Action.Target.Permanent id))
@@ -929,18 +990,17 @@ let enumerate_targets_for_spec
   let stack_targets pred =
     List.filter_map t.stack ~f:(fun item ->
       match item.kind with
-      | Spell { obj_id; mana_value; _ } ->
-        let obj = obj_exn t obj_id in
-        if pred (item.controller, mana_value) (Cr_object.current_face obj)
+      | Spell { plan; _ } ->
+        if pred (item.controller, Dsl.Cast_plan.mana_value plan) plan.face.oracle
         then Some (Some (Action.Target.Stack_item item.stack_id))
         else None
       | Triggered _ | Activated _ -> None)
   in
   match spec with
-  | No_target -> [ None ]
-  | Opponent_player -> opp_players
-  | Any_player -> all_players
-  | Any_target ->
+  | `No_target -> [ None ]
+  | `Opponent_player -> opp_players
+  | `Any_player -> all_players
+  | `Any_target ->
     (* Offer ALL legal targets: opposing creatures/PWs, opposing players, own creatures/PWs, self *)
     let opp_creatures =
       bf_targets (fun _ ev ->
@@ -958,7 +1018,7 @@ let enumerate_targets_for_spec
       else []
     in
     opp_creatures @ opp_players @ own_creatures @ self_player
-  | Any_target_dealt_damage_this_turn ->
+  | `Any_target_dealt_damage_this_turn ->
     let dmg_permanents =
       bf_targets (fun obj ev ->
         Evaluated_characteristics.is_creature_or_planeswalker ev
@@ -970,114 +1030,34 @@ let enumerate_targets_for_spec
         | _ -> false)
     in
     dmg_permanents @ dmg_players
-  | Target_creature -> bf_targets (fun _ ev -> Evaluated_characteristics.is_creature ev)
-  | Target_opponent_creature ->
-    bf_targets (fun _ ev ->
-      (not (Seat.equal ev.controller caster)) && Evaluated_characteristics.is_creature ev)
-  | Target_own_creature ->
-    bf_targets (fun _ ev ->
-      Seat.equal ev.controller caster && Evaluated_characteristics.is_creature ev)
-  | Target_nonartifact_creature ->
-    bf_targets (fun _ ev ->
-      Evaluated_characteristics.is_creature ev && not (Evaluated_characteristics.is_artifact ev))
-  | Target_nonblack_creature ->
-    bf_targets (fun _ ev ->
-      Evaluated_characteristics.is_creature ev
-      && not (List.mem ev.colors Card.Color.B ~equal:Card.Color.equal))
-  | Target_creature_with_defender ->
-    bf_targets (fun _ ev ->
-      Evaluated_characteristics.is_creature ev
-      && Evaluated_characteristics.has_keyword ev Defender)
-  | Target_tapped_creature ->
-    bf_targets (fun obj ev -> Evaluated_characteristics.is_creature ev && obj.tapped)
-  | Target_artifact -> bf_targets (fun _ ev -> Evaluated_characteristics.is_artifact ev)
-  | Target_enchantment -> bf_targets (fun _ ev -> Evaluated_characteristics.is_enchantment ev)
-  | Target_land -> bf_targets (fun _ ev -> Evaluated_characteristics.is_land ev)
-  | Target_planeswalker -> bf_targets (fun _ ev -> ev.is_planeswalker)
-  | Target_artifact_creature_enchantment_or_planeswalker ->
-    bf_targets (fun _ ev ->
-      Evaluated_characteristics.is_artifact ev
-      || Evaluated_characteristics.is_creature ev
-      || Evaluated_characteristics.is_enchantment ev
-      || ev.is_planeswalker)
-  | Target_artifact_or_creature ->
-    bf_targets (fun _ ev ->
-      Evaluated_characteristics.is_artifact ev || Evaluated_characteristics.is_creature ev)
-  | Target_artifact_or_enchantment ->
-    bf_targets (fun _ ev ->
-      Evaluated_characteristics.is_artifact ev || Evaluated_characteristics.is_enchantment ev)
-  | Target_opponent_artifact_or_enchantment ->
-    bf_targets (fun _ ev ->
-      (not (Seat.equal ev.controller caster))
-      && (Evaluated_characteristics.is_artifact ev || Evaluated_characteristics.is_enchantment ev))
-  | Target_creature_or_enchantment ->
-    bf_targets (fun _ ev ->
-      Evaluated_characteristics.is_creature ev || Evaluated_characteristics.is_enchantment ev)
-  | Target_permanent -> bf_targets (fun _ _ -> true)
-  | Target_nonland_permanent ->
-    bf_targets (fun _ ev -> not (Evaluated_characteristics.is_land ev))
-  | Target_opponent_nonland_permanent ->
-    bf_targets (fun _ ev ->
-      (not (Seat.equal ev.controller caster))
-      && not (Evaluated_characteristics.is_land ev))
-  | Target_own_permanent -> bf_targets (fun _ ev -> Seat.equal ev.controller caster)
-  | Target_own_nonland_permanent ->
-    bf_targets (fun _ ev ->
-      Seat.equal ev.controller caster && not (Evaluated_characteristics.is_land ev))
-  | Target_other_own_permanent -> bf_targets (fun _ ev -> Seat.equal ev.controller caster)
-  | Target_own_artifact_creature_or_land ->
-    bf_targets (fun _ ev ->
-      Seat.equal ev.controller caster
-      && (Evaluated_characteristics.is_artifact ev
-          || Evaluated_characteristics.is_creature ev
-          || Evaluated_characteristics.is_land ev))
-  | Target_monocolored_permanent -> bf_targets (fun _ ev -> List.length ev.colors = 1)
-  | Target_permanent_mv_ge_4 -> bf_targets (fun _ ev -> ev.mana_value >= 4)
-  | Target_permanent_owned_not_controlled ->
-    bf_targets (fun _ ev ->
-      Seat.equal ev.owner caster && not (Seat.equal ev.controller caster))
-  | Target_creature_or_planeswalker ->
-    bf_targets (fun _ ev -> Evaluated_characteristics.is_creature_or_planeswalker ev)
-  | Target_creature_land_or_planeswalker ->
-    bf_targets (fun _ ev ->
-      Evaluated_characteristics.is_creature ev
-      || Evaluated_characteristics.is_land ev
-      || ev.is_planeswalker)
-  | Target_single_target_spell_or_ability ->
+  | #Target_spec.permanent as filter -> bf_targets (matches_permanent t ~caster filter)
+  | `Target_single_target_spell_or_ability ->
     List.filter_map t.stack ~f:(fun item ->
       (* CR 115.9a counts announced targets, including any now illegal. *)
       if Option.is_some item.target && List.is_empty (additional_targets item.choice)
       then Some (Some (Action.Target.Stack_item item.stack_id))
       else None)
-  | Target_spell -> stack_targets (fun _ _ -> true)
-  | Target_noncreature_spell ->
+  | `Target_spell -> stack_targets (fun _ _ -> true)
+  | `Target_noncreature_spell ->
     stack_targets (fun _ face -> not (Card.Oracle_card.is_creature face))
-  | Target_enchantment_instant_or_sorcery_spell ->
+  | `Target_enchantment_instant_or_sorcery_spell ->
     stack_targets (fun _ face ->
       face_has_type t face Enchantment
       || List.mem face.types Instant ~equal:Card.Card_type.equal
       || List.mem face.types Sorcery ~equal:Card.Card_type.equal)
-  | Target_spell_or_opponent_nonland ->
+  | `Target_spell_or_opponent_nonland ->
     stack_targets (fun _ _ -> true)
     @ bf_targets (fun _ ev ->
       (not (Seat.equal ev.controller caster))
       && not (Evaluated_characteristics.is_land ev))
-  | Target_spell_mv_le_gy ->
+  | `Target_spell_mv_le_gy ->
     stack_targets (fun (controller, mana_value) _ ->
       mana_value <= List.length (player t controller).graveyard)
-  | Target_creature_mv_le_gy ->
-    bf_targets (fun _ ev ->
-      Evaluated_characteristics.is_creature ev
-      && ev.mana_value <= List.length (player t ev.controller).graveyard)
-  | Target_gy_card
-  | Target_own_gy_card
-  | Target_gy_creature
-  | Target_own_gy_creature
-  | Target_own_gy_artifact
-  | Target_own_gy_instant_or_sorcery
-  | Target_own_gy_enchantment ->
+  | #Target_spec.gy_card as spec ->
     let seats =
-      match spec with Target_gy_card | Target_gy_creature -> all_seats t | _ -> [ caster ]
+      match spec with
+      | `Target_gy_card | `Target_gy_creature -> all_seats t
+      | #Target_spec.own_gy_card -> [ caster ]
     in
     List.concat_map seats ~f:(fun seat ->
       List.filter_map (player t seat).graveyard ~f:(fun id ->
@@ -1085,13 +1065,12 @@ let enumerate_targets_for_spec
         let has typ = List.mem o.types typ ~equal:Card.Card_type.equal in
         let ok =
           match spec with
-          | Target_gy_creature | Target_own_gy_creature -> Card.Oracle_card.is_creature o
-          | Target_own_gy_artifact ->
+          | `Target_gy_creature | `Target_own_gy_creature -> Card.Oracle_card.is_creature o
+          | `Target_own_gy_artifact ->
             face_has_type t o Artifact
-          | Target_own_gy_instant_or_sorcery -> has Instant || has Sorcery
-          | Target_own_gy_enchantment ->
-            face_has_type t o Enchantment
-          | _ -> true
+          | `Target_own_gy_instant_or_sorcery -> has Instant || has Sorcery
+          | `Target_own_gy_enchantment -> face_has_type t o Enchantment
+          | `Target_gy_card | `Target_own_gy_card -> true
         in
-        if ok then Some (Some (Action.Target.Permanent id)) else None))
+        if ok && not_excluded id then Some (Some (Action.Target.Permanent id)) else None))
 ;;

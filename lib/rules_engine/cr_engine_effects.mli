@@ -6,12 +6,13 @@ open Cr_engine_state
 
 val resolve_effect
   :  ?item:stack_item
+  -> ?event_subject:Action.Target.t
   -> t
   -> controller:Seat.t
   -> source_id:Ids.Card_instance_id.t
   -> source_name:string
   -> target:Action.Target.t option
-  -> x_value:int
+  -> chosen_x:int option
   -> trigger_amount:int
   -> affected_seat:Seat.t option
   -> Cr_card_dsl.Effect.t

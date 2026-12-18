@@ -46,7 +46,7 @@ let check_chain kind ~pass_by_index =
     | `Gain -> Gain_life 1
     | `Static -> Sequence cycle
   in
-  let def = Ability_target_test.trigger name On_you_gain_life No_target eff in
+  let def = Ability_target_test.trigger name On_you_gain_life eff in
   let tr = List.hd_exn def.triggers in
   let def =
     if Poly.equal kind `Capped

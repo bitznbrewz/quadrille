@@ -217,7 +217,7 @@ let%test_unit "CR 701.25. Surveil selects graveyard order and keeps the remainin
   let name = "Surveil four" in
   let def =
     { (Cr_card_dsl.Card_def.default ~name ~coverage:Full) with
-      spell_effect = Sequence [ Surveil 4; Draw 1 ]
+      spell = Resolve (Sequence [ Surveil 4; Draw 1 ])
     }
   in
   let t = engine ~extra_defs:(String.Map.singleton name def) () in

@@ -96,20 +96,19 @@ let%test_unit "CR 101.4a and 701.9. Earlier Geier Reach selections stay hidden u
   assert (View.Seat_view.equal v1 v2)
 ;;
 
-let spell ?(targeted = false) eff =
+let spell eff =
   let name = "Custom discard probe" in
   let oracle = Cr_rules_test.mk_card ~types:[ Sorcery ] name in
   let def =
     { (Dsl.Card_def.default ~name ~coverage:Full) with
-      spell_target = (if targeted then Opponent_player else No_target)
-    ; spell_effect = Sequence [ eff; Gain_life 1 ]
+      spell = Resolve (Sequence [ eff; Gain_life 1 ])
     }
   in
   oracle, def
 ;;
 
 let run ?(targeted = false) eff =
-  let oracle, def = spell ~targeted eff in
+  let oracle, def = spell eff in
   let t = engine ~active:Seat_2 ~extra_defs:(String.Map.singleton oracle.name def) () in
   let spell = I.put_in_hand t ~owner:Seat_2 oracle in
   let opt s = I.put_in_hand t ~owner:s (from_catalog "Opt") in
@@ -141,7 +140,7 @@ let%test_unit "CR 101.4, 404.3. Each opponent chooses two physical cards in grav
 ;;
 
 let%test_unit "CR 701.9b. Target player makes the choice and the sequence resumes once" =
-  check ~targeted:true (Target_player_discards 2) [ Seat_1 ]
+  check ~targeted:true (Target_player_discards (`Opponent_player, 2)) [ Seat_1 ]
 ;;
 
 let%test_unit "CR 701.9b. Controller chooses self-discards and graveyard order" =
@@ -171,12 +170,13 @@ let%test_unit "Validated discards with real choices retain Full, negative counts
   List.iter
     Cr_card_dsl.Effect.
       [ false, Discard_self 1
-      ; true, Target_player_discards 1
+      ; true, Target_player_discards (`Opponent_player, 1)
       ; false, Each_opp_discards 1
       ; false, Loot { draw = 1; discard = 1 }
       ]
     ~f:(fun (targeted, eff) ->
-      let oracle, def = spell ~targeted eff in
+      let oracle, def = spell eff in
+      [%test_eq: bool] targeted (not (Target_spec.equal (Dsl.Spell.target def.spell) `No_target));
       let checked, warnings =
         Cr_engine.validate_card_def ~oracle def
         |> Result.map_error ~f:(String.concat ~sep:", ")
@@ -188,16 +188,15 @@ let%test_unit "Validated discards with real choices retain Full, negative counts
 ;;
 
 let%test_unit "CR 601.2c. A target discard needs a player target, even in a sequence" =
-  let oracle, def = spell (Target_player_discards 1) in
+  let _, def = spell (Target_player_discards (`Opponent_player, 1)) in
+  let encoded = Dsl.Card_def.sexp_of_t def |> Sexp.to_string_mach in
   List.iter
-    [ Target_spec.No_target
-    ; Target_creature
-    ; Any_target
-    ; Any_target_dealt_damage_this_turn
-    ]
-    ~f:(fun spell_target ->
-      assert (
-        Result.is_error (Cr_engine.validate_card_def ~oracle { def with spell_target })))
+    [ `No_target; `Target_creature; `Any_target; `Any_target_dealt_damage_this_turn ]
+    ~f:(fun spec ->
+      let malformed = String.substr_replace_all encoded ~pattern:"Opponent_player"
+          ~with_:(Target_spec.sexp_of_t spec |> Sexp.to_string_mach) in
+      assert (Result.is_error (Result.try_with (fun () ->
+        Dsl.Card_def.t_of_sexp (Sexp.of_string malformed)))))
 ;;
 
 let%test_unit "CR 609.3. Zero discards skip the prompt and excess discards stop at hand \
@@ -206,7 +205,7 @@ let%test_unit "CR 609.3. Zero discards skip the prompt and excess discards stop 
   let t, _, _ = run (Discard_self 0) in
   settle t;
   [%test_eq: int] 41 (I.life t Seat_2);
-  let t, _, _ = run ~targeted:true (Target_player_discards 17) in
+  let t, _, _ = run ~targeted:true (Target_player_discards (`Opponent_player, 17)) in
   let cards = List.rev (I.hand t Seat_1) in
   assert (List.length cards < 17);
   submit t Seat_1 cards;

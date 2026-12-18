@@ -70,7 +70,7 @@ opam exec --switch=oxcaml -- dune exec quadrille -- pod agent -host 127.0.0.1 -p
 
 New rules-enforced games and `pod serve` require a built-in or validated definition for every card. The synthetic sample pod includes approximations, so use the playgroup file above for strict play. The lobby lets you compile missing cards before starting. `pod sim` and Refine report the names of cards that use approximate rules.
 
-Compiled card overlays now require `schema_version = 2`. If the server reports an incompatible `cr_dsl_overlay.sexp`, move the old cache aside before restarting, then recompile those cards in the lobby. Replays and saved sessions without embedded overlays need no migration.
+Compiled card overlays now require `schema_version = 3` for typed spell targets, faces, and casting costs. If the server reports an incompatible `cr_dsl_overlay.sexp`, move the old cache aside before restarting, then recompile those cards in the lobby. Replays and saved sessions without embedded overlays need no migration.
 
 Use `pod sim -verify-replays` or `refine run <id> --stage 2 --verify-replays` for a rules audit. The flag checks every recorded game offline and rejects the batch if any game fails, an invariant breaks, or replay diverges. It works for Stage 3 as well. Replaying decisions makes no additional model calls.
 

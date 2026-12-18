@@ -107,7 +107,7 @@ let%test_unit "An opponent's temporary grant cannot increase the active player's
     { (Dsl.Card_def.default ~name:"Land watcher" ~coverage:Full) with
       triggers =
         [ { (Land_etb_test.trigger On_etb_opp_land label) with
-            eff = Additional_land_drops_this_turn 1
+            body = Additional_land_drops_this_turn 1
           }
         ]
     }
@@ -182,8 +182,8 @@ let%test_unit "Rampant Growth offers each basic, waits for a choice, and shuffle
 let search_game ?(count = 2) ?(to_top = false) to_zone =
   let def =
     { (Dsl.Card_def.default ~name:"Tutor" ~coverage:Full) with
-      spell_effect =
-        Search_library
+      spell =
+        Resolve (Search_library
           { card_types = [ Land ]
           ; basic_only = true
           ; land_subtypes = None
@@ -191,7 +191,7 @@ let search_game ?(count = 2) ?(to_top = false) to_zone =
           ; to_top
           ; tapped = false
           ; count
-          }
+          })
     }
   in
   game ~defs:[ def ] ()

@@ -687,8 +687,7 @@ let%test_unit "Steam-Kin auto-pay removes three counters before checking the red
 let%test_unit "Steam-Kin cannot receive a pending counter after flickering" =
   let flicker =
     { (Cr_card_dsl.Card_def.default ~name:"Test blink" ~coverage:Full) with
-      spell_effect = Flicker_target
-    ; spell_target = Target_own_creature
+      spell = Resolve (Flicker_target `Target_own_creature)
     }
   in
   let t = setup ~extra_defs:(String.Map.singleton flicker.name flicker) () in

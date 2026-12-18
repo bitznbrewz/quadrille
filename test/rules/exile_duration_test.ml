@@ -122,8 +122,8 @@ let%test_unit "CR 514.2–3. Cleanup priority comes after this-turn access expir
 ;;
 
 let%test_unit "CR 608.2c. Jeska's Will keeps saved indices and resolves in printed order" =
-  (match (Cr_card_dsl.lookup (from_catalog "Jeska's Will")).spell_effect with
-   | Modal { modes = [ (_, _, Jeska_mana); (_, _, Impulse_exile _) ]; _ } -> ()
+  (match (Cr_card_dsl.lookup (from_catalog "Jeska's Will")).spell with
+   | Resolve (Modal { modes = [ (_, Jeska_mana); (_, Impulse_exile _) ]; _ }) -> ()
    | _ -> failwith "Expected printed order for both modes");
   List.iter [ false; true ] ~f:(fun both ->
     let t = engine () in
@@ -158,7 +158,7 @@ let%test_unit "CR 608.2c. Jeska's Will keeps saved indices and resolves in print
 
 let warp ?(protect = false) ?(blink = false) () =
   let name = "Blink" in
-  let def = Ability_target_test.spell name Target_permanent Flicker_target in
+  let def = Ability_target_test.spell name (Flicker_target `Target_permanent) in
   let t = engine ~extra_defs:(String.Map.singleton name def) () in
   List.iter Seat.all ~f:(fun owner ->
     ignore (I.put_on_battlefield t ~owner (from_catalog "Reliquary Tower") : Cr_object.t));

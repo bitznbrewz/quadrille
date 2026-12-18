@@ -202,7 +202,7 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                   fire_triggers_for_event
                     t
                     ~event:On_each_draw_step
-                    ~event_subject:(Some (Action.Target.Player t.active_seat))
+                    ~affected_seat:(Some t.active_seat)
                     ()));
               run_sbas_and_flush t;
               (match check_game_over t with
@@ -645,29 +645,6 @@ let choose_attack_targets t seat ~eval ~requirements attacks ~finish =
     Ok ()
 ;;
 
-(* CR 106.4, 107.3. X increases only the generic component. Once the
-   fixed cost and reservations are met, excess mana may stay in the pool.
-   If a mana activation can increase life, the solver may need that
-   activation to cover a separate payment even at a smaller X. *)
-let payable_x_values t seat ~upper ~can_pay =
-  let descending n = List.init (n + 1) ~f:(fun i -> n - i) in
-  let gain =
-    Cr_mana.max_mana_life_gain
-      ~damage_loss:(mana_damage_loss t seat) (untapped_mana_sources t seat)
-  in
-  if gain > 0 then List.filter (descending upper) ~f:can_pay
-  else if can_pay upper then descending upper
-  else if not (can_pay 0) then []
-  else (
-    let rec maximum lo hi =
-      if lo + 1 >= hi then lo
-      else (
-        let mid = lo + ((hi - lo) / 2) in
-        if can_pay mid then maximum mid hi else maximum lo mid)
-    in
-    descending (maximum 0 upper))
-;;
-
 let apply_action_inner t seat (action : Action.t) =
   match t.pending_prompt with
   | None -> reject t seat "No pending decision expected by engine"
@@ -720,14 +697,14 @@ let apply_action_inner t seat (action : Action.t) =
              else advance_phase t
            else t.priority_seat <- Option.value (next_alive_seat t seat) ~default:t.active_seat;
            Ok ()
-         | Some (Int_play_land { obj_id; from_zone = _; mdfc_land }) ->
+         | Some (Int_play_land { obj_id; from_zone = _; back_land }) ->
            (match find_obj t obj_id with
             | None -> reject t seat "Land object no longer exists"
             | Some obj ->
               (player t seat).standing_yield <- None;
               t.pending_prompt <- None;
               t.pending_internal_choices <- [];
-              enter_battlefield_object t obj ~controller:seat ~aura_target:None ?mdfc_land ();
+              enter_battlefield_object t obj ~controller:seat ?back_land ();
               (* CR 305.1, 614.12a. The special action finishes only after
                  the land's entry choices, before SBAs or trigger targets. *)
               after_choice t (fun () ->
@@ -738,260 +715,43 @@ let apply_action_inner t seat (action : Action.t) =
                         : Ids.Event_seq.t));
               run_sbas_and_flush t;
               Ok ())
-         | Some
-             (Int_cast_spell
-                { obj_id
-                ; from_zone
-                ; target
-                ; use_overload
-                ; use_flashback
-                ; use_retrace
-                ; pay_with_citadel_life
-                ; free_commander
-                ; x_value
-                }) ->
-           (match find_obj t obj_id with
-            | None -> reject t seat "Spell object not found"
-            | Some obj ->
-              let from_cz = Zone.equal from_zone Command in
-              let def = lookup_def t obj.oracle in
-              let form = spell_form t obj ~use_overload in
-              let { mana; life_payments; reduction } =
-                effective_spell_cost
-                  t
-                  seat
-                  obj
-                  ~from_command_zone:from_cz
-                  ~form
-                  ~use_flashback
-                  ~free_commander
-                  ~pay_with_citadel_life
-              in
-              let leave_open =
-                Option.value_map mana_constraint ~default:[] ~f:(fun m -> m.leave_open)
-              in
-              let extra_life =
-                List.sum (module Int) life_payments ~f:Fn.id
-                + Option.value def.additional_life_or_discard ~default:0
-              in
-              if mana.x_count > 0 && not pay_with_citadel_life && x_value >= 1
-              then (
-                let payable_xs =
-                  payable_x_values t seat ~upper:x_value ~can_pay:(fun x ->
-                    let cost = Cr_mana_cost.payable mana ~x ~reduction in
-                    Option.is_some (solve_spell_payment t seat obj ~form ~cost ~extra_life ~leave_open))
-                in
-                match payable_xs with
-                | [] -> reject t seat "Cannot pay mana cost while satisfying leave_open constraint"
-                | [ single_x ] ->
-                  finish_cast_spell
-                    t
-                    ~seat
-                    ~obj
-                    ~from_zone
-                    ~target
-                    ~use_overload
-                    ~use_flashback
-                    ~use_retrace
-                    ~pay_with_citadel_life
-                    ~free_commander
-                    ~leave_open
-                    ~chosen_x:single_x
-                | x_options ->
-                  t.pending_internal_choices <- [];
-                  let prompt =
-                    Action.Prompt_kind.Choose_options
-                      { header = sprintf "%s: Choose value for X" obj.oracle.name
-                      ; min_choices = 1
-                      ; max_choices = 1
-                      ; options = List.map x_options ~f:(fun x -> sprintf "X = %d" x)
-                      }
-                  in
-                  t.pending_prompt <- Some (seat, prompt);
-                  t.pending_continuation
-                  <- Some
-                       (Choose_x_spell_cast
-                          { obj_id
-                          ; from_zone
-                          ; target
-                          ; use_overload
-                          ; use_flashback
-                          ; use_retrace
-                          ; free_commander
-                          ; leave_open
-                          ; x_options
-                          });
-                  Ok ())
-              else
-                finish_cast_spell
-                  t
-                  ~seat
-                  ~obj
-                  ~from_zone
-                  ~target
-                  ~use_overload
-                  ~use_flashback
-                  ~use_retrace
-                  ~pay_with_citadel_life
-                  ~free_commander
-                  ~leave_open
-                  ~chosen_x:(if pay_with_citadel_life then 0 else x_value))
-         | Some (Int_activate_ability { obj_id; ability; target; x_value }) ->
-           (match find_obj t obj_id with
-            | None -> reject t seat "Ability source no longer exists"
-            | Some obj ->
-              let ab = ability in
-              (match activation_options t seat obj ab with
-               | Some options ->
-                 offer_activation_payment t seat obj ability ~target options;
-                 Ok ()
-               | None ->
-                 (match ab.eff with
-                  | Dsl.Effect.Vivi_add_mana ->
-                    let eval = evaluate_battlefield t in
-                    let pow =
-                      Map.find eval obj_id
-                      |> Option.value_map ~default:0 ~f:Evaluated_characteristics.effective_power
-                    in
-                    if pow <= 0 || obj.activated_this_turn > 0 || not (Seat.equal seat t.active_seat)
-                    then reject t seat "Vivi Ornitier's mana ability cannot be activated right now"
-                    else (
-                      let splits = List.init (pow + 1) ~f:(fun i -> pow - i, i) in
-                      let format_split (u, r) =
-                        if r = 0
-                        then sprintf "%d {U}" u
-                        else if u = 0
-                        then sprintf "%d {R}" r
-                        else sprintf "%d {U}, %d {R}" u r
-                      in
-                      t.pending_internal_choices <- [];
-                      let prompt =
-                        Action.Prompt_kind.Choose_options
-                          { header = sprintf "%s: Choose %d mana ({U}/{R})" obj.oracle.name pow
-                          ; min_choices = 1
-                          ; max_choices = 1
-                          ; options = List.map splits ~f:format_split
-                          }
-                      in
-                      t.pending_prompt <- Some (seat, prompt);
-                      t.pending_continuation <- Some (Choose_vivi_mana { obj_id; splits });
-                      Ok ())
-                  | _ ->
-                    if ab.cost.mana.x_count > 0 && x_value >= 1
-                    then (
-                      let payable_xs =
-                        payable_x_values t seat ~upper:x_value ~can_pay:(fun x ->
-                          Option.is_some (solve_activation t seat obj ab ~x))
-                      in
-                      match payable_xs with
-                      | [] -> reject t seat "Cannot pay mana cost for activated ability"
-                      | [ single_x ] ->
-                        finish_activate_ability t ~payment:[] ~seat ~obj ~ability ~target ~chosen_x:single_x
-                      | x_options ->
-                        t.pending_internal_choices <- [];
-                        let prompt =
-                          Action.Prompt_kind.Choose_options
-                            { header = sprintf "%s (%s): Choose value for X" obj.oracle.name ab.label
-                            ; min_choices = 1
-                            ; max_choices = 1
-                            ; options = List.map x_options ~f:(fun x -> sprintf "X = %d" x)
-                            }
-                        in
-                        t.pending_prompt <- Some (seat, prompt);
-                        t.pending_continuation
-                        <- Some
-                             (Choose_x_ability_activate
-                                { obj_id; ability; target; x_options });
-                        Ok ())
-                    else
-                      finish_activate_ability t ~payment:[] ~seat ~obj ~ability ~target ~chosen_x:x_value)))
-         | Some (Int_cycle { obj_id }) ->
-           (match find_obj t obj_id with
-            | None -> reject t seat "Card to cycle no longer exists"
-            | Some obj ->
-              let def = lookup_def t obj.oracle in
-              let cost = Option.value def.cycling ~default:(Cr_mana_cost.make ~generic:3 []) in
-              (match solve_mana_cost t seat cost with
-               | None -> reject t seat "Cannot pay cycling cost"
-               | Some plan ->
-                 (player t seat).standing_yield <- None;
-                 t.pending_prompt <- None;
-                 t.pending_internal_choices <- [];
-                 let source = track_source obj in
-                 execute_payment_plan t seat plan;
-                 ignore (move_object_to_zone t obj ~to_zone:Graveyard ~is_cost:true () : Zone.t);
-                 let stack_id = t.next_stack_id in
-                 t.next_stack_id <- Ids.Stack_item_id.succ stack_id;
-                 t.stack
-                 <- { stack_id
-                    ; origin_stack_id = stack_id
-                    ; announcements = []
-                    ; controller = seat
-                    ; card_name = obj.oracle.name ^ " (Cycling)"
-                    ; oracle_text = "Draw a card"
-                    ; source_card_id = obj_id
-                    ; target = None
-                    ; target_rule = No_target
-                    ; choice = No_choice
-                    ; target_versions = []
-                    ; kind = Activated { source; label = "Cycling"; eff = Draw 1; x_value = 0 }
-                    }
-                    :: t.stack;
-                 t.consecutive_passes <- 0;
-                 run_sbas_and_flush t;
-                 Ok ()))
-         | Some (Int_channel { obj_id; target }) ->
-           (match find_obj t obj_id with
-            | None -> reject t seat "Card to channel no longer exists"
-            | Some obj ->
-              let def = lookup_def t obj.oracle in
-              (match def.channel with
-               | None -> reject t seat "Card has no channel ability"
-               | Some (ch_cost, ch_spec, ch_eff) ->
-                 let effective_ch_cost =
-                   if String.equal obj.oracle.name "Otawara, Soaring City"
-                   then (
-                     let eval = evaluate_battlefield t in
-                     let leg_creatures =
-                       Map.count eval ~f:(fun ev ->
-                         Seat.equal ev.controller seat
-                         && ev.is_legendary
-                         && Evaluated_characteristics.is_creature ev)
-                     in
-                     Cr_mana_cost.reduce_generic ch_cost leg_creatures)
-                   else ch_cost
-                 in
-                 (match solve_mana_cost t seat effective_ch_cost with
-                  | None -> reject t seat "Cannot pay channel cost"
-                  | Some plan ->
-                    (player t seat).standing_yield <- None;
-                    t.pending_prompt <- None;
-                    t.pending_internal_choices <- [];
-                    let source = track_source obj in
-                    let target_versions = target_versions t target No_choice in
-                    execute_payment_plan t seat plan;
-                    ignore (move_object_to_zone t obj ~to_zone:Graveyard ~is_cost:true () : Zone.t);
-                    let stack_id = t.next_stack_id in
-                    t.next_stack_id <- Ids.Stack_item_id.succ stack_id;
-                    t.stack
-                    <- { stack_id
-                       ; origin_stack_id = stack_id
-                       ; announcements = []
-                       ; controller = seat
-                       ; card_name = obj.oracle.name ^ " (Channel)"
-                       ; oracle_text = "Channel"
-                       ; source_card_id = obj_id
-                       ; target
-                       ; target_rule = ch_spec
-                       ; choice = No_choice
-                       ; target_versions
-                       ; kind = Activated { source; label = "Channel"; eff = ch_eff; x_value = 0 }
-                       }
-                       :: t.stack;
-                    t.consecutive_passes <- 0;
-                    check_ward_trigger t ~caster:seat ~target ~stack_id;
-                    run_sbas_and_flush t;
-                    Ok ()))))
+         | Some (Int_cast_spell plan) ->
+           let leave_open =
+             Option.value_map mana_constraint ~default:[] ~f:(fun m -> m.leave_open)
+           in
+           start_x_action t ~seat (Cast (plan, leave_open))
+         | Some (Int_activate_ability
+                   { obj_id; kind = Printed; ability = { body = Vivi_add_mana; _ }; _ }) ->
+             let obj = obj_exn t obj_id in
+             let eval = evaluate_battlefield t in
+             let pow =
+               Map.find eval obj_id
+               |> Option.value_map ~default:0 ~f:Evaluated_characteristics.effective_power
+             in
+             if pow <= 0 || obj.activated_this_turn > 0 || not (Seat.equal seat t.active_seat)
+             then reject t seat "Vivi Ornitier's mana ability cannot be activated right now"
+             else (
+               let splits = List.init (pow + 1) ~f:(fun i -> pow - i, i) in
+               let format_split (u, r) =
+                 if r = 0
+                 then sprintf "%d {U}" u
+                 else if u = 0
+                 then sprintf "%d {R}" r
+                 else sprintf "%d {U}, %d {R}" u r
+               in
+               t.pending_internal_choices <- [];
+               let prompt =
+                 Action.Prompt_kind.Choose_options
+                   { header = sprintf "%s: Choose %d mana ({U}/{R})" obj.oracle.name pow
+                   ; min_choices = 1
+                   ; max_choices = 1
+                   ; options = List.map splits ~f:format_split
+                   }
+               in
+               t.pending_prompt <- Some (seat, prompt);
+               t.pending_continuation <- Some (Choose_vivi_mana { obj_id; splits });
+               Ok ())
+         | Some (Int_activate_ability plan) -> start_x_action t ~seat (Activate plan))
       | Declare_attackers { eligible_attackers; legal_defenders }, Declare_attackers attacks ->
         (* CR 734.1. Reject the same invalid declaration on every retry.
            A driver can separately request and submit [fallback_action]. *)
@@ -1169,7 +929,7 @@ let apply_action_inner t seat (action : Action.t) =
                 resume_choice t origin resume indices;
                 run_sbas_and_flush t;
                 Ok ())
-           | Some (Trigger_payment_prompt { item; payer; target; payment }) ->
+           | Some (Trigger_payment_prompt { item; payer; event_subject; payment }) ->
              let controller = item.controller in
              let { source = { source_id; _ }; label; eff; trigger_amount; affected_seat; _ } =
                match item.kind with
@@ -1192,8 +952,9 @@ let apply_action_inner t seat (action : Action.t) =
                      ~controller
                      ~source_id
                      ~source_name:label
-                     ~target
-                     ~x_value:0
+                     ~target:item.target
+                     ?event_subject
+                     ~chosen_x:None
                      ~trigger_amount
                      ~affected_seat
                      eff)
@@ -1221,49 +982,10 @@ let apply_action_inner t seat (action : Action.t) =
                | Some plan ->
                  execute_payment_plan t payer plan;
                  finish ~paid:true)
-           | Some
-               (Choose_x_spell_cast
-                  { obj_id
-                  ; from_zone
-                  ; target
-                  ; use_overload
-                  ; use_flashback
-                  ; use_retrace
-                  ; free_commander
-                  ; leave_open
-                  ; x_options
-                  }) ->
-             let chosen_x =
-               match indices with
-               | idx :: _ -> Option.value (List.nth x_options idx) ~default:1
-               | [] -> 1
-             in
-             (match find_obj t obj_id with
-              | None -> reject t seat "Spell object no longer exists"
-              | Some obj ->
-                finish_cast_spell
-                  t
-                  ~seat
-                  ~obj
-                  ~from_zone
-                  ~target
-                  ~use_overload
-                  ~use_flashback
-                  ~use_retrace
-                  ~pay_with_citadel_life:false
-                  ~free_commander
-                  ~leave_open
-                  ~chosen_x)
-           | Some (Choose_x_ability_activate { obj_id; ability; target; x_options }) ->
-             let chosen_x =
-               match indices with
-               | idx :: _ -> Option.value (List.nth x_options idx) ~default:1
-               | [] -> 1
-             in
-             (match find_obj t obj_id with
-              | None -> reject t seat "Ability source no longer exists"
-              | Some obj ->
-                finish_activate_ability t ~payment:[] ~seat ~obj ~ability ~target ~chosen_x)
+           | Some (Choose_x { action; x_options }) ->
+             (match indices with
+              | [ i ] -> finish_x_action t ~seat action (Some (List.nth_exn x_options i))
+              | _ -> reject t seat "Choose exactly one value for X")
            | Some (Choose_trigger_target { stack_id; candidates }) ->
              let chosen_target =
                match indices with
@@ -1279,11 +1001,11 @@ let apply_action_inner t seat (action : Action.t) =
                   else item);
              run_sbas_and_flush t;
              Ok ()
-           | Some (Choose_activation_payment { obj_id; ability; target; candidates }) ->
+           | Some (Choose_activation_payment { plan; candidates }) ->
              let payment = List.map indices ~f:(List.nth_exn candidates) in
-             let obj = obj_exn t obj_id in
-             if activation_payment_valid t seat obj ability payment
-             then finish_activate_ability t ~seat ~obj ~ability ~target ~chosen_x:0 ~payment
+             let obj = obj_exn t plan.obj_id in
+             if activation_payment_valid t seat obj plan.ability payment
+             then finish_activate_ability t ~seat ~plan ~payment
              else reject t seat "The chosen activation payment is no longer available"
            | Some (Choose_vivi_mana { obj_id; splits }) ->
              (match indices with

@@ -30,8 +30,7 @@ let%test_unit "CR 404.3. Rejoin a simultaneous mill between the two owners' answ
       triggers =
         [ { event = On_etb_self
           ; label = "Mill by hand size"
-          ; target = No_target
-          ; eff = Each_opp_mills_hand_size
+          ; body = Each_opp_mills_hand_size
           ; once_per_turn = false
           ; requires_untapped = false
           ; condition = Always

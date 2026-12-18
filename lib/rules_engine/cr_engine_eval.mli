@@ -65,7 +65,13 @@ val can_target_permanent
   -> ev:Evaluated_characteristics.t
   -> bool
 
-val is_gy_auto_pick_spec : Target_spec.t -> bool
+val matches_permanent
+  :  t
+  -> caster:Seat.t
+  -> Target_spec.permanent
+  -> Cr_object.t
+  -> Evaluated_characteristics.t
+  -> bool
 
 val enumerate_targets_for_spec
   :  t

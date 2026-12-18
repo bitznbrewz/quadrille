@@ -8,18 +8,17 @@ open Card_mechanic_test
 open Spell_target_test
 module Dsl = Cr_card_dsl
 
-let spell name spell_target spell_effect =
-  { (Dsl.Card_def.default ~name ~coverage:Full) with spell_target; spell_effect }
+let spell name body =
+  { (Dsl.Card_def.default ~name ~coverage:Full) with spell = Resolve body }
 ;;
 
 let game ?(defs = []) () =
   let defs =
-    [ spell "Blink" Target_permanent Flicker_target
-    ; spell "Revive" Target_own_gy_creature Revival_revenge
+    [ spell "Blink" (Flicker_target `Target_permanent)
+    ; spell "Revive" Revival
     ; spell
         "Recover"
-        Target_own_gy_instant_or_sorcery
-        (Return_gy_card_to_hand Target_own_gy_instant_or_sorcery)
+        (Return_gy_card_to_hand `Target_own_gy_instant_or_sorcery)
     ]
     @ defs
   in
@@ -758,13 +757,12 @@ let%test_unit "A redirected instant cannot target Elenda through hexproof from i
   assert (Zone.equal right.zone Exile)
 ;;
 
-let trigger name event target eff =
+let trigger name event body =
   { (Dsl.Card_def.default ~name ~coverage:Full) with
     triggers =
       [ { label = name
         ; event
-        ; target
-        ; eff
+        ; body
         ; once_per_turn = false
         ; requires_untapped = false
         ; condition = Always
@@ -777,7 +775,7 @@ let trigger name event target eff =
 let%test_unit "An event's affected player does not override a real trigger target" =
   let name = "Draw trigger" in
   let t =
-    game ~defs:[ trigger name On_opp_draws Opponent_player (Target_opp_loses_life 1) ] ()
+    game ~defs:[ trigger name On_opp_draws (Target_player_loses_life (`Opponent_player, 1)) ] ()
   in
   ignore (artifact t name : Cr_object.t);
   let loran = creature t "Loran of the Third Path" 2 in
@@ -790,7 +788,7 @@ let%test_unit "An event's affected player does not override a real trigger targe
 
 let%test_unit "A targeted trigger on the stack fails if the only targeted spell is gone" =
   let name = "Counter trigger" in
-  let t = game ~defs:[ trigger name On_you_cast_any_spell Target_spell (Draw 1) ] () in
+  let t = game ~defs:[ trigger name On_you_cast_any_spell (Sequence [ Require_target `Target_spell; Draw 1 ]) ] () in
   ignore (artifact t name : Cr_object.t);
   let spell = instant t "Original" in
   activate t spell "Original";
@@ -914,7 +912,7 @@ module Scenario = struct
   let run { kind; before_redirects; final } =
     let name = "Pinger" in
     let t =
-      game ~defs:[ trigger name On_etb_self Target_creature (Deal_damage_to_target 1) ] ()
+      game ~defs:[ trigger name On_etb_self (Deal_damage_to_target (`Target_creature, 1)) ] ()
     in
     let victim i = opponent t Seat_1 (sprintf "Victim-%d" i) in
     let first = victim 0 in
@@ -1187,8 +1185,7 @@ let%test_unit "CR 400.7e and 603.7c — The Locust God follows only its first gr
         ~defs:
           [ spell
               "Recover creature"
-              Target_own_gy_creature
-              (Return_gy_card_to_hand Target_own_gy_creature)
+              (Return_gy_card_to_hand `Target_own_gy_creature)
           ]
         ()
     in
@@ -1333,7 +1330,7 @@ let%test_unit "Lunar Convocation's two intervening conditions must be met as the
     let t =
       game
         ~defs:
-          [ spell "Gain" No_target (Gain_life 1); spell "Lose" No_target (Lose_life 1) ]
+          [ spell "Gain" (Gain_life 1); spell "Lose" (Lose_life 1) ]
         ()
     in
     let cast name =
@@ -1450,8 +1447,7 @@ let%test_unit "A player dealt damage still has hexproof from an opponent's trigg
         [ trigger
             name
             On_noncombat_damage_to_opp
-            Any_target_dealt_damage_this_turn
-            (Draw 1)
+            (Sequence [ Require_target `Any_target_dealt_damage_this_turn; Draw 1 ])
         ]
       ()
   in
@@ -1491,7 +1487,7 @@ let%test_unit "An activated Gelectrode ping fails after a blink, but phasing out
 
 let%test_unit "Witch of the Moors distinguishes zero targets from one lost target" =
   List.iter [ true; false ] ~f:(fun choose_card ->
-    let t = game ~defs:[ spell "Gain" No_target (Gain_life 1) ] () in
+    let t = game ~defs:[ spell "Gain" (Gain_life 1) ] () in
     ignore (creature t "Witch of the Moors" 4 : Cr_object.t);
     let o = opponent t Seat_1 "Sacrifice"
     and card = grave t Creature "Chosen" in

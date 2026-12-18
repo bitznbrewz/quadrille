@@ -17,7 +17,7 @@ let with_defs defs =
 ;;
 
 let trigger
-  ?(target = Target_spec.No_target)
+  ?(body = Dsl.Effect.Nop)
   ?(requires_untapped = false)
   ?(condition = Dsl.Trigger_condition.Always)
   event
@@ -26,8 +26,7 @@ let trigger
   =
   { event
   ; label
-  ; target
-  ; eff = Nop
+  ; body
   ; once_per_turn = false
   ; requires_untapped
   ; condition
@@ -202,7 +201,7 @@ let%test_unit "Life and land triggers share one APNAP batch, with the actual pay
 let%test_unit "Paying the last life removes the payer before landfall targets are chosen" =
   let watcher =
     { (Dsl.Card_def.default ~name:"Targeted landfall" ~coverage:Full) with
-      triggers = [ trigger ~target:Opponent_player On_etb_opp_land "Choose a survivor" ]
+      triggers = [ trigger ~body:(Require_target `Opponent_player) On_etb_opp_land "Choose a survivor" ]
     }
   in
   List.iter
@@ -348,12 +347,12 @@ let%test_unit "A tapped land search may pay the last life before the next instru
   let name = "Search then gain" in
   let def =
     { (Dsl.Card_def.default ~name ~coverage:Full) with
-      spell_effect =
-        Sequence
+      spell =
+        Resolve (Sequence
           [ Search_land_to_battlefield
               { basic_only = false; subtypes = Some [ Swamp ]; tapped = true }
           ; Gain_life 1
-          ]
+          ])
     }
   in
   let t = with_defs [ def ] in
@@ -466,8 +465,8 @@ let%test_unit "Multiple tapped lands never spend the same life twice or lose a n
     ~f:(fun drops ->
       let ramp =
         { (Dsl.Card_def.default ~name:"Ramp" ~coverage:Full) with
-          spell_effect =
-            Search_library
+          spell =
+            Resolve (Search_library
               { card_types = [ Land ]
               ; basic_only = false
               ; land_subtypes = None
@@ -475,7 +474,7 @@ let%test_unit "Multiple tapped lands never spend the same life twice or lose a n
               ; to_top = false
               ; tapped = true
               ; count = List.length drops
-              }
+              })
         }
       in
       let bolt =

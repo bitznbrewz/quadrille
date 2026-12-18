@@ -58,7 +58,7 @@ let%test_unit "A validated partial definition supersedes the inferred effect and
       extra_keywords = [ Trample ]
     }
   in
-  let invalid = { def with spell_effect = Draw (-1) } in
+  let invalid = { def with spell = Resolve (Draw (-1)) } in
   assert (Result.is_error (Cr_engine.validate_card_def ~oracle invalid));
   let validated, _ =
     Cr_engine.validate_card_def ~oracle def |> Result.ok |> Option.value_exn

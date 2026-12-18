@@ -38,6 +38,12 @@ val lookup_card_ref
   -> Quadrille_protocol.Card.Oracle_card.t
   -> Card_ref.t
 
+(** Reject unsupported printed symbols. Store a precise override whenever the
+    public mana projection would change the payable cost, including X. *)
+val parse_cr_mana_cost_str : string -> (Quadrille_rules.Cr_types.Cr_mana_cost.t, string) Result.t
+val printed_cost_override
+  : Card_ref.t -> (Quadrille_rules.Cr_types.Cr_mana_cost.t option, string) Result.t
+
 (** Convert a tabletop [Card_ref.t] to an enriched [Oracle_card.t] with full color
     identity parsed from all faces, oracle symbols, and basic land subtypes. *)
 val card_ref_to_enriched_oracle

@@ -54,9 +54,9 @@ let%test_unit "CR 111.3–4. Each preset uses its printed subtypes in order" =
   let spell = Cr_rules_test.mk_card ~types:[ Sorcery ] "Token probe" in
   let effects =
     List.map specs ~f:(fun (token, _) ->
-      Dsl.Effect.Create_tokens { token; count = 1; for_opponent = false })
+      Dsl.Effect.Create_tokens { token; count = 1; recipient = `Controller })
   in
-  let def = { (Dsl.lookup spell) with spell_effect = Sequence effects } in
+  let def = { (Dsl.lookup spell) with spell = Resolve (Sequence effects) } in
   let t = engine ~extra_defs:(String.Map.singleton spell.name def) () in
   cast t Seat_0 (I.put_in_hand t ~owner:Seat_0 spell);
   settle t;
@@ -426,8 +426,8 @@ let%test_unit "A custom named-token cost still requires its literal name" =
       [ probe.name, { (Dsl.lookup probe) with activated = [ ability ] }
       ; ( spell.name
         , { (Dsl.lookup spell) with
-            spell_effect =
-              Create_tokens { token = named; count = 1; for_opponent = false }
+            spell =
+              Resolve (Create_tokens { token = named; count = 1; recipient = `Controller })
           } )
       ]
   in

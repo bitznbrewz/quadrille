@@ -4,6 +4,11 @@
 open! Core
 open Quadrille_protocol
 
+(** Structural invariants shared by the engine, replay, and the compiler.
+    This does not apply the compiler's narrower set of permitted effects. *)
+val validate_bindings
+  : oracle:Card.Oracle_card.t -> Cr_card_dsl.Card_def.t -> (unit, string list) Result.t
+
 (** Validates a runtime-compiled [Card_def.t] against [oracle]:
     - Sexp round-trip equality
     - Normalized name match (exact or front-face)

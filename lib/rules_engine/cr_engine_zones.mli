@@ -15,7 +15,6 @@ val queue_trigger
   -> label:string
   -> ?subject:Action.Target.t option
   -> ?storm_spell:stack_item
-  -> ?target_spec:Target_spec.t
   -> ?intervening_if:Cr_card_dsl.Trigger_condition.t
   -> ?trigger_amount:int
   -> ?affected_seat:Seat.t option
@@ -69,9 +68,9 @@ val enter_battlefield_object
   :  t
   -> Cr_object.t
   -> controller:Seat.t
-  -> aura_target:Action.Target.t option
+  -> ?attach_to:Ids.Card_instance_id.t
   -> ?force_tapped:bool
-  -> ?mdfc_land:Cr_card_dsl.Mdfc_land_side.t
+  -> ?back_land:Cr_card_dsl.Face_def.land_face
   -> ?override_types:Card.Card_type.t list
   -> unit
   -> unit

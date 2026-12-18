@@ -14,8 +14,7 @@ let definition cost =
     { label
     ; cost
     ; timing = Instant_speed
-    ; target = No_target
-    ; eff = Gain_life 1
+    ; body = Gain_life 1
     ; from_zone = Battlefield
     ; once_per_turn = false
     }

@@ -20,7 +20,7 @@ let visible_stack t =
   match pending_choice_origin t with
   | During_resolution { resolving = item; _ } | Replacement (_, Some { resolving = item; _ }) ->
     (match item.kind with
-     | Spell { obj_id; is_copy = false; _ } when not (Zone.equal (obj_exn t obj_id).zone Stack) ->
+     | Spell { plan = { obj_id; _ }; is_copy = false; _ } when not (Zone.equal (obj_exn t obj_id).zone Stack) ->
        t.stack
      | Spell _ | Triggered _ | Activated _ ->
        (* CR 405.2, 608.2n. New items, such as earlier Storm copies,
@@ -176,9 +176,20 @@ let invariant (t : t) : unit =
             ~f:(function Action.Target.Permanent id -> Some id | Player _ | Stack_item _ -> None)
         in
         assert (List.equal Ids.Card_instance_id.equal cards (List.map item.target_versions ~f:fst));
-        assert (Option.is_none item.target || not (Target_spec.equal item.target_rule No_target));
+        assert (Option.is_none item.target || not (Target_spec.equal item.target_rule `No_target));
+        (match item.kind with
+         | Spell { plan; _ } ->
+           assert (Bool.equal (Dsl.Cast_plan.requires_x plan) (Option.is_some plan.chosen_x));
+           (* A redirect may replace the primary recipient but never its
+              domain, target count or the other announced recipients. *)
+           assert (Target_spec.equal item.target_rule (Dsl.Bound_targets.rule plan.targets));
+           assert (Bool.equal (Option.is_some item.target)
+                     (Option.is_some (Dsl.Bound_targets.primary plan.targets)));
+           assert (List.equal Action.Target.equal (additional_targets item.choice)
+                     (Dsl.Bound_targets.additional plan.targets))
+         | Triggered _ | Activated _ -> ());
         match item.kind with
-        | Spell { obj_id; is_copy = false; _ } ->
+        | Spell { plan = { obj_id; _ }; is_copy = false; _ } ->
           let o =
             match find_obj t obj_id with
             | Some o -> o
@@ -244,8 +255,7 @@ let invariant (t : t) : unit =
            List.exists t.stack ~f:(fun s -> Ids.Stack_item_id.equal s.stack_id stack_id))
        | Some
            ( Trigger_payment_prompt _
-           | Choose_x_spell_cast _
-           | Choose_x_ability_activate _
+           | Choose_x _
            | Choose_activation_payment _
            | Resume_choice _
            | Choose_vivi_mana _ )
@@ -606,6 +616,25 @@ let create
   ()
   =
   let extra_defs = Dsl.normalize_extra_defs extra_defs in
+  (* Session restore and pod replay can materialize a deck without going
+     through lobby admission. Recheck cross-field contracts against the
+     actual Oracle card before allocating any game objects. *)
+  let overlay_error (deck : Deck.t) =
+    if Map.is_empty extra_defs then None
+    else
+      List.find_map (deck.commander :: deck.mainboard) ~f:(fun oracle ->
+        if Dsl.has_builtin oracle.name then None
+        else
+          Option.bind (Dsl.lookup_by_name ~extra_defs oracle.name) ~f:(fun def ->
+            match Cr_card_validator.validate_bindings ~oracle def with
+            | Ok () -> None
+            | Error errors ->
+              Some
+                (sprintf
+                   "Invalid overlay for %s: %s"
+                   oracle.name
+                   (String.concat ~sep:", " errors))))
+  in
   match Seat.Map.of_alist decks with
   | `Duplicate_key s -> Error (sprintf "Duplicate deck for %s" (Seat.to_string s))
   | `Ok map ->
@@ -618,7 +647,7 @@ let create
         List.find_map seats ~f:(fun s ->
           let deck = Map.find_exn map s in
           match Deck.validate_commander_legality deck with
-          | Ok () -> None
+          | Ok () -> overlay_error deck
           | Error e -> Some (sprintf "%s (%s): %s" (Seat.to_string s) deck.name e))
       in
       match legality_err with
@@ -849,7 +878,10 @@ module Inspect = struct
     List.map (visible_stack t) ~f:(fun item ->
       let face =
         match item.kind with
-        | Spell { public_face; _ } -> public_face
+        | Spell { plan = { face; _ }; _ } ->
+          (match face.kind with
+           | Face_down_disguise -> None
+           | Primary | Mdfc_back | Split_half -> Some face.oracle)
         | Activated { source; _ } | Triggered { source; _ } -> source.public_face
       in
       stack_entry_view item, face)

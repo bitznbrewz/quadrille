@@ -53,6 +53,41 @@ let face_colors ~type_line ~mana_cost ~oracle_text =
   Metadata.oracle_mana_colors mana_cost @ Metadata.oracle_mana_colors oracle_text @ land_colors
 ;;
 
+(* The protocol's mana projection has only generic and colored pips.
+   Parse the original printed cost before that information is lost. *)
+let parse_cr_mana_cost_str (s : string) : (Quadrille_rules.Cr_types.Cr_mana_cost.t, string) Result.t =
+  let trimmed = String.strip s in
+  if String.is_empty trimmed
+  then Error "Empty mana cost, use {0} for zero"
+  else if String.equal trimmed "{0}" || String.equal trimmed "0"
+  then Ok Quadrille_rules.Cr_types.Cr_mana_cost.zero
+  else (
+    match Quadrille_core.Mana.Cost.of_string trimmed with
+    (* The CR mana type cannot preserve these payment alternatives. *)
+    | Ok c
+      when c.snow > 0
+           || List.exists c.special_pips ~f:(function
+             | Two_brid _ | Colorless_hybrid _ | Hybrid_phyrexian _ -> true
+             | Hybrid _ | Phyrexian _ -> false) ->
+      Error (sprintf "Unsupported mana cost %S" trimmed)
+    | Ok c -> Ok (Quadrille_rules.Cr_types.Cr_mana_cost.of_core c)
+    | Error err ->
+      Error (sprintf "Invalid mana cost %S: %s" trimmed (Error.to_string_hum err)))
+;;
+
+let printed_cost_override (card : Card_ref.t) =
+  let text =
+    match card.faces with
+    | front :: _ when not (String.is_empty (String.strip front.mana_cost)) -> front.mana_cost
+    | _ -> Metadata.front_face_name card.mana_cost
+  in
+  if String.is_empty (String.strip text) then Ok None
+  else Result.map (parse_cr_mana_cost_str text) ~f:(fun cost ->
+    let module Cost = Quadrille_rules.Cr_types.Cr_mana_cost in
+    let projected = Cost.of_protocol (Bot_bridge.card_ref_to_oracle card).mana_cost in
+    Option.some_if (not (Cost.equal cost projected)) cost)
+;;
+
 let card_ref_to_enriched_oracle (card : Card_ref.t) : P_card.Oracle_card.t =
   let base = Bot_bridge.card_ref_to_oracle card in
   let extra_colors =

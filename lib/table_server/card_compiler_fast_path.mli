@@ -4,6 +4,7 @@
 open! Core
 open Quadrille_table
 
+val parse_pt_opt : string option -> int option
 val front_oracle_text : Card_ref.t -> string
 val parse_front_type_line : Card_ref.t -> Quadrille_core.Card_metadata.Type_line.t
 
@@ -17,9 +18,9 @@ val parse_core_color_opt : string -> Quadrille_core.Color.t option
 val parse_keyword_token : string -> Quadrille_rules.Cr_types.Cr_keyword.t option
 val extract_printed_keywords : Card_ref.t -> Quadrille_rules.Cr_types.Cr_keyword.t list
 
-val extract_mdfc_land_side
+val extract_back_land
   :  Card_ref.t
-  -> Quadrille_rules.Cr_card_dsl.Mdfc_land_side.t option
+  -> Quadrille_rules.Cr_card_dsl.Face_def.land_face option
 
 val is_pure_mana_only_land_face : Card_face.t -> bool
 val multi_face_omission_reason : Card_ref.t -> string option

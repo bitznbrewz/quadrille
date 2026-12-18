@@ -5695,7 +5695,7 @@ let%test_unit "registered spell and activation costs match Oracle" =
         let actual =
           List.map def.activated ~f:(fun ab -> ab.cost.mana)
           @ Option.to_list def.cycling
-          @ Option.to_list (Option.map def.channel ~f:(fun (cost, _, _) -> cost))
+          @ Option.to_list (Option.map def.channel ~f:fst)
           (* Oracle lists the cost of an ability granted by the card too. *)
           @ (match name with
              | "Umbral Mantle" -> [ D.mantle_pump.cost.mana ]
@@ -6372,8 +6372,8 @@ module Cast_payment_test = struct
   let with_treasures count =
     let spell =
       { (Cr_card_dsl.Card_def.default ~name:"Test Treasures" ~coverage:Full) with
-        spell_effect =
-          Create_tokens { token = Cr_card_dsl.Token_spec.treasure; count; for_opponent = false }
+        spell =
+          Resolve (Create_tokens { token = Cr_card_dsl.Token_spec.treasure; count; recipient = `Controller })
       }
     in
     let t = setup ~extra_defs:(String.Map.singleton spell.name spell) () in

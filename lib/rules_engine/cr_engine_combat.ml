@@ -280,9 +280,9 @@ let resolve_combat_damage_step t ~first_strike_only =
                      && not ev.abilities_removed && not (Seat.equal ev.controller t.active_seat)
                      && List.exists !damaged ~f:(fun seat -> not (Seat.equal seat ev.controller)) ->
         queue_trigger t ~source_id:id ~controller:ev.controller ~source_name:ev.name
-          ~label:"Nelly Borca draw" ~subject:(Some (Player t.active_seat))
+          ~label:"Nelly Borca draw" ~affected_seat:(Some t.active_seat)
           (* Same two-player draw instruction as Loran (CR 121.2c). *)
-          Loran_activate
+          Draw_with_affected_player
       | _ -> ());
     let summary =
       if List.is_empty !summaries
