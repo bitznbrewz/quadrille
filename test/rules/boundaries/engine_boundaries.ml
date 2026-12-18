@@ -82,6 +82,8 @@ let reject loc reason = raise (Violation (loc, reason))
 let check identities filename tree =
   let base = Ast_iterator.default_iterator in
   let check_path loc names =
+    if List.mem "after_choice" names || List.mem "Resume_choice" names
+    then reject loc "retired closure-based continuation";
     if List.mem "has_active_perm_named" names then reject loc "named permanent lookup";
     if filename <> "cr_engine_view.ml"
        && filename <> "cr_engine_eval.ml"
@@ -97,11 +99,16 @@ let check identities filename tree =
      | _ -> ());
     base.module_expr self expression
   in
+  let constructor_declaration self ctor =
+    check_path ctor.pcd_loc [ ctor.pcd_name.txt ];
+    base.constructor_declaration self ctor
+  in
   let pat self pattern =
     (match pattern.ppat_desc with
      | Ppat_constant { pconst_desc = Pconst_string _; _ } ->
        reject pattern.ppat_loc "string pattern dispatch"
      | Ppat_var name -> check_path name.loc [ name.txt ]
+     | Ppat_construct (id, _) -> check_path id.loc (parts id.txt)
      | _ -> ());
     base.pat self pattern
   in
@@ -126,6 +133,9 @@ let check identities filename tree =
           ] )
       when path fn = [ "String"; "is_suffix" ] && filename = "cr_engine_zones.ml" ->
       self.expr self name
+    | Pexp_construct (id, _) ->
+      check_path id.loc (parts id.txt);
+      base.expr self expression
     | Pexp_ident id ->
       let names = parts id.txt in
       check_path id.loc names;
@@ -148,7 +158,7 @@ let check identities filename tree =
       reject expression.pexp_loc ("card identity literal " ^ literal)
     | _ -> base.expr self expression
   in
-  let visitor = { base with module_expr; pat; expr } in
+  let visitor = { base with module_expr; constructor_declaration; pat; expr } in
   visitor.structure visitor tree
 ;;
 
@@ -251,6 +261,23 @@ let check_state tree =
   visitor.structure visitor tree
 ;;
 
+(* Sexp conversion of an OCaml function can emit a placeholder. Reject
+   arrow types in every state declaration, including aliases and frames in
+   nested modules. Ordinary function definitions are outside this check. *)
+let check_data_types tree =
+  let base = Ast_iterator.default_iterator in
+  let typ self ty =
+    (match ty.ptyp_desc with
+     | Ptyp_arrow _ -> reject ty.ptyp_loc "function in engine state"
+     | _ -> ());
+    base.typ self ty
+  in
+  let data = { base with typ } in
+  let type_declaration _ decl = data.type_declaration data decl in
+  let visitor = { base with type_declaration } in
+  visitor.structure visitor tree
+;;
+
 let check_compiler ~constructed tree =
   let base = Ast_iterator.default_iterator in
   let check id =
@@ -304,6 +331,7 @@ let parse identities ~portable ~constructed filename input =
   | "card_compiler_fast_path.ml" -> check_compiler ~constructed:(ref Names.empty) tree
   | "cr_engine_state.ml" as name ->
     check_state tree;
+    check_data_types tree;
     check identities name tree
   | name -> check identities name tree
 ;;
@@ -321,6 +349,9 @@ let () =
       | exception Violation _ -> ()
       | () -> failwith ("Boundary checker missed " ^ source))
     [ "let bad obj = let n = obj.name in String.equal n \"Custom name\""
+    ; "let after_choice t f = f ()"
+    ; "let wait = State.after_choice"
+    ; "let resume = State.Resume_choice 0"
     ; "let same = String.equal"
     ; "let cmp = String.compare"
     ; "module Text = String"
@@ -339,6 +370,10 @@ let () =
       | () -> failwith ("Boundary checker missed " ^ source))
     [ "cr_types.ml", "type pool = { mutable persistent_r : int }"
     ; "cr_engine_state.ml", "type player_state = { mutable locust_returns : int }"
+    ; "cr_engine_state.ml", "type choice_continuation = Resume_choice of int"
+    ; "cr_engine_state.ml", "type t = { pending : (int list -> unit) option }"
+    ; "cr_engine_state.ml", "module Step = struct type t = Continue of (unit -> unit) end"
+    ; "cr_engine_state.ml", "type hidden = int list -> unit"
     ; "card_compiler_ir.ml", "let bad = Dsl.Effect.Special Chaos_warp"
     ; "card_compiler_fast_path.ml", "let bad = Special Prevent_damage_and_donate"
     ; "card_compiler_ir.ml", "let bad = Dsl.Effect.t_of_sexp"

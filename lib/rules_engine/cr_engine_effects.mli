@@ -17,3 +17,13 @@ val resolve_effect
   -> affected_seat:Seat.t option
   -> Cr_card_dsl.Effect.t
   -> string
+
+val effect_step : t -> Effect_frame.context -> Effect_frame.step -> unit
+
+val resume_effect_choice
+  :  t
+  -> Seat.t
+  -> Effect_frame.context
+  -> Effect_frame.choice
+  -> int list
+  -> (unit, string) Result.t

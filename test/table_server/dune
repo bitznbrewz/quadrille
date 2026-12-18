@@ -8,6 +8,7 @@
   restart_rejoin_test
   rules_mode_test
   rules_protocol_test
+  rules_visibility_law_test
   stale_action_test
   table_server_test
   selector_ir_test

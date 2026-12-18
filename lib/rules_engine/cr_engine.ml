@@ -45,59 +45,6 @@ let standing_yield_allows_pass t seat =
   | Some Wake_on_high_leverage -> List.is_empty t.stack
 ;;
 
-(* CR 104.4b, 733.4. Observe a new priority round on a trigger, not
-   each pass around the table. Compare recurring sequences separately from
-   progress toward a stopping condition. An unbounded gain of life or +1/+1
-   counters need not terminate, but a shrinking creature or a counter
-   threshold can bound an otherwise identical chain. *)
-let mandatory_loop t =
-  match t.stack with
-  | ({ kind = Triggered _; _ } as top) :: _ when t.consecutive_passes = 0 ->
-    let player_hash, remaining =
-      Array.fold t.players ~init:(0, []) ~f:(fun (hash, remaining) p ->
-        let hash = Hashtbl.hash (hash, p.alive, List.length p.hand, List.length p.graveyard) in
-        hash, p.life :: Mana_pool.total p.mana_pool :: List.length p.library :: remaining)
-    in
-    let board_hash, remaining =
-      Map.fold (evaluate_battlefield t) ~init:(player_hash, remaining)
-        ~f:(fun ~key:id ~data:ev (hash, remaining) ->
-          let obj = obj_exn t id in
-          let hash = Hashtbl.hash (hash, id, ev.controller, ev.name, obj.tapped) in
-          let health =
-            if Evaluated_characteristics.is_creature ev then
-              Evaluated_characteristics.effective_toughness ev - obj.damage_marked
-            else Cr_object.counter_count obj Loyalty
-          in
-          let def = active_rules t ev in
-          let remaining = List.fold def.triggers ~init:(health :: remaining)
-            ~f:(fun acc tr ->
-              match tr.condition with
-              | Self_has_at_least_counters (kind, n) | Self_has_fewer_than_counters (kind, n) ->
-                Int.abs (n - Cr_object.counter_count obj kind) :: acc
-              | _ -> acc)
-          in
-          hash, remaining)
-    in
-    let signature = Hashtbl.hash (top.source_card_id, top.controller, top.card_name, top.target) in
-    let h = Hashtbl.hash
-      (t.turn, t.active_seat, t.phase, List.length t.stack, signature, board_hash)
-    in
-    (* Keep each low-water mark, so an oscillating total is not progress
-       every other resolution. An observation with a new minimum starts
-       a fresh count. The repetition bound is a safeguard, not a proof. *)
-    let count, minima =
-      match Hashtbl.find t.state_hash_counts h with
-      | None -> 0, remaining
-      | Some (count, previous) ->
-        (match List.map2 previous remaining ~f:Int.min with
-         | Unequal_lengths -> 0, remaining
-         | Ok minima -> (if List.equal Int.equal previous minima then count else 0), minima)
-    in
-    Hashtbl.set t.state_hash_counts ~key:h ~data:(count + 1, minima);
-    Option.some_if (count >= 48) h
-  | _ -> None
-;;
-
 (* Recheck the candidates when the prompt is shown. A player may have
    left the game since this choice was queued (CR 800.4a). *)
 let prompt_for_target t (stack_id, seat, label, offered) : Engine_intf.Step_result.t option =
@@ -180,7 +127,7 @@ let rec advance_inner t : Engine_intf.Step_result.t =
               | None -> advance_inner t
               | Some decision -> decision)
            | [] ->
-             (match mandatory_loop t with
+             (match Cr_engine_loop.observe t with
               | Some h ->
                let outcome = Event.Game_outcome.Draw_loop_detected { state_hash = h } in
                t.outcome <- Some outcome;
@@ -198,8 +145,7 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                  draw or to satisfy “each player's draw step”. *)
               if (player t t.active_seat).alive then (
                 draw_one t t.active_seat;
-                after_choice t (fun () ->
-                  fire_step t Draw));
+                zone_step t Draw_step);
               run_sbas_and_flush t;
               (match check_game_over t with
                | Some o -> Finished o
@@ -392,14 +338,6 @@ let advance t =
 (*  Action Execution (`apply_action`)                                        *)
 (* ========================================================================= *)
 
-let defending_planeswalkers t ~eval defender =
-  List.filter t.battlefield ~f:(fun id ->
-    let obj = obj_exn t id in
-    not obj.phased_out
-    && Option.exists (Map.find eval id) ~f:(fun (ev : Evaluated_characteristics.t) ->
-         Seat.equal ev.controller defender && ev.is_planeswalker))
-;;
-
 (* CR 508.1d, 701.15b–d. Each distinct goader adds a requirement to
    attack a player other than that goader. A planeswalker satisfies
    the requirement to attack, but none of the player requirements. *)
@@ -507,14 +445,14 @@ let apply_opening_action t (op : Opening.t) seat (action : Action.t) =
   in
   let result =
     match Inspect.opening_prompt t seat, action with
-    | None, _ -> reject t seat "No opening decision for this seat"
+    | None, _ -> Error "No opening decision for this seat"
     | Some (Keep_or_mull { mulligans_taken; _ }), Choose_option_indices [ 0 ] ->
       keep ~bottomed:(Opening.bottom_count ~free_first:op.free_first mulligans_taken);
       Ok ()
     | ( Some (Keep_or_mull { can_mulligan; mulligans_taken; next_mulligan_free; _ })
       , Choose_option_indices [ 1 ] ) ->
       if not can_mulligan
-      then reject t seat "Cannot mulligan further"
+      then Error "Cannot mulligan further"
       else (
         let mulligans_taken = mulligans_taken + 1 in
         op.mulls.(idx) <- mulligans_taken;
@@ -532,8 +470,8 @@ let apply_opening_action t (op : Opening.t) seat (action : Action.t) =
       op.stage.(idx) <- Chosen (List.map indices ~f:(List.nth_exn hand_card_ids));
       Ok ()
     | Some _, Choose_option_indices _ ->
-      reject t seat "Invalid option indices for Choose_options"
-    | Some _, _ -> reject t seat "Action variant does not match pending prompt kind"
+      Error "Invalid option indices for Choose_options"
+    | Some _, _ -> Error "Action variant does not match pending prompt kind"
   in
   Result.map result ~f:(fun () ->
     if not (Opening.is_kept op seat)
@@ -543,106 +481,110 @@ let apply_opening_action t (op : Opening.t) seat (action : Action.t) =
     refresh_opening_prompt t op)
 ;;
 
-(* CR 508.1b–j. Reserve the cheapest legal destination for every attacker.
-   The supported taxes are additive, so an option is legal exactly when its
-   extra cost still leaves a payable declaration. Keep provisional choices
-   local until every destination has been chosen. *)
-let choose_attack_targets t seat ~eval ~requirements attacks ~finish =
-  let destinations defender =
-    let player_tax = attack_tax_against t ~defender ~num_attackers:1 in
-    match defending_planeswalkers t ~eval defender with
-    | [] -> player_tax, None
-    | walkers ->
-      let walker_tax = attack_tax_against_planeswalker t ~defender ~num_attackers:1 in
-      let cheapest = Int.min player_tax walker_tax in
-      let player = Seat.to_string defender, None, player_tax - cheapest in
-      let targets =
-        List.map walkers ~f:(fun id ->
-          (Map.find_exn eval id).name, Some id, walker_tax - cheapest)
-      in
-      let choices =
-        if walker_tax < player_tax then targets @ [ player ] else player :: targets
-      in
-      player_tax, Some (cheapest, choices)
-  in
-  let prices = List.map (all_seats t) ~f:(fun d -> d, lazy (destinations d)) in
-  let minimum, questions =
-    List.fold_right attacks ~init:(0, [])
-      ~f:(fun ({ attacker; defender } : Action.Attack_assignment.t) (total, questions) ->
-        let player_tax, options = force (List.Assoc.find_exn prices defender ~equal:Seat.equal) in
-        match options with
-        | Some (cheapest, choices) when snd (Map.find_exn requirements attacker) = 0 ->
-          total + cheapest, (attacker, choices) :: questions
-        | _ -> total + player_tax, questions)
-  in
-  (* CR 508.1f precedes mana abilities. Vigilant attackers may still tap
-     for mana, and an attacker like Vivi can activate without tapping. *)
-  let taps =
-    List.filter_map attacks ~f:(fun { attacker; _ } ->
-      Option.some_if
-        (not (Evaluated_characteristics.has_keyword (Map.find_exn eval attacker) Vigilance))
-        attacker)
-    |> Ids.Card_instance_id.Set.of_list
-  in
-  let sources = lazy (untapped_mana_sources ~assume_tapped:taps t seat) in
-  let payment tax =
-    if tax = 0 then Some None
-    else
-      solve_mana_cost ~sources:(force sources) t seat (Cr_mana_cost.make ~generic:tax [])
-      |> Option.map ~f:Option.some
-  in
-  let rec assign targets tax plan = function
-    | [] ->
-      Set.iter taps ~f:(fun id -> (obj_exn t id).tapped <- true);
-      Option.iter plan ~f:(execute_payment_plan t seat);
-      (* CR 508.1k. A vigilance creature can be sacrificed to a mana
-         ability while paying the locked cost. It never becomes an attacker. *)
-      let current = evaluate_battlefield t in
-      let still_attacking id =
-        Option.exists (Map.find current id) ~f:(fun ev ->
-          Seat.equal ev.controller seat && Evaluated_characteristics.is_creature ev)
-      in
-      t.combat.walker_targets <- Map.filter_keys targets ~f:still_attacking;
-      finish (List.filter attacks ~f:(fun a -> still_attacking a.attacker))
-    | (attacker, choices) :: rest ->
-      let affordable =
-        List.filter_map choices ~f:(fun (label, walker, extra) ->
-          let cost = tax + extra in
-          let next_plan = if extra = 0 then Some plan else payment cost in
-          Option.map next_plan ~f:(fun plan -> label, (walker, cost, plan)))
-      in
-      choose_one ~suspend_sbas:true t seat ("Attack with " ^ (Map.find_exn eval attacker).name)
-        (List.map affordable ~f:fst)
-        (fun i ->
-          let walker, cost, plan = snd (List.nth_exn affordable i) in
-          let targets =
-            match walker with
-            | None -> targets
-            | Some id -> Map.set targets ~key:attacker ~data:(Attacked id)
-          in
-          assign targets cost plan rest)
-  in
-  match payment minimum with
-  | None ->
-    reject t seat
-      (sprintf
-         "Cannot pay attack tax ({%d}) required by Propaganda/Ghostly Prison/Sphere of Safety"
-         minimum)
-  | Some plan ->
-    t.pending_prompt <- None;
-    assign Ids.Card_instance_id.Map.empty minimum plan questions;
+(* Each handler sees an empty work list. Its inner steps precede the
+   saved outer tail, even if it asks another question before returning. *)
+let rec resume_steps t outer =
+  let steps = t.pending_steps @ outer in
+  match t.pending_continuation, steps with
+  | Some _, _ | None, [] -> t.pending_steps <- steps
+  | None, step :: rest ->
+    t.pending_steps <- [];
+    (match step with
+     | Zone_step step -> zone_step t step
+     | Stack_step step -> stack_step t step
+     | Effect_step (ctx, step) -> effect_step t ctx step
+     | Finish_cleanup -> finish_cleanup t
+     | Finish_resolution summary -> finish_resolution t summary);
+    resume_steps t rest
+;;
+
+let resume_decision t seat decision indices =
+  match decision with
+  | Zone_choice choice ->
+    resume_zone_choice t seat choice indices;
     Ok ()
+  | Combat_choice choice ->
+    resume_combat_choice t seat choice indices;
+    Ok ()
+  | Stack_choice choice -> resume_stack_choice t seat choice indices
+  | Effect_choice (ctx, choice) -> resume_effect_choice t seat ctx choice indices
+;;
+
+let answer_choice t seat indices =
+  let continuation = t.pending_continuation in
+  let outer = t.pending_steps in
+  t.pending_prompt <- None;
+  t.pending_continuation <- None;
+  t.pending_steps <- [];
+  let result =
+    match continuation with
+    | Some (Await_choice { decision; _ }) -> resume_decision t seat decision indices
+    | Some (Trigger_payment_prompt { item; payer; event_subject; mana; if_paid }) ->
+      let label =
+        match item.kind with
+        | Triggered tr -> tr.label
+        | Spell _ | Activated _ -> assert false
+      in
+      let pay_index =
+        match if_paid with
+        | `Prevent -> 1
+        | `Resolve -> 0
+      in
+      let paid = List.mem indices pay_index ~equal:Int.equal in
+      let payment =
+        if not paid
+        then Ok ()
+        else (
+          match solve_mana_cost t payer mana with
+          | None -> Error "Cannot pay the chosen trigger cost"
+          | Some plan ->
+            execute_payment_plan t payer plan;
+            Ok ())
+      in
+      Result.map payment ~f:(fun () ->
+        start_resolution t item;
+        let summary =
+          match if_paid, paid with
+          | `Prevent, true ->
+            sprintf "%s paid tax to prevent %s" (Seat.to_string payer) label
+          | `Resolve, false -> sprintf "%s declined" label
+          | `Prevent, false | `Resolve, true -> resolve_trigger t item event_subject
+        in
+        finish_resolution t summary)
+    | Some (Choose_x { action; x_options }) ->
+      (match indices with
+       | [ i ] -> finish_x_action t ~seat action (Some (List.nth_exn x_options i))
+       | _ -> Error "Choose exactly one value for X")
+    | Some (Choose_trigger_target { stack_id; candidates }) ->
+      let chosen_target = Option.bind (List.hd indices) ~f:(List.nth candidates) in
+      t.stack
+      <- List.map t.stack ~f:(fun item ->
+           if Ids.Stack_item_id.equal item.stack_id stack_id
+           then (
+             check_ward_trigger t ~caster:item.controller ~target:chosen_target ~stack_id;
+             retarget t item chosen_target)
+           else item);
+      Ok ()
+    | Some (Choose_activation_payment { plan; candidates }) ->
+      let payment = select candidates indices in
+      let obj = obj_exn t plan.obj_id in
+      if activation_payment_valid t seat obj plan.ability payment
+      then finish_activate_ability t ~seat ~plan ~payment
+      else Error "The chosen activation payment is no longer available"
+    | None -> Error "No choice is pending"
+  in
+  Result.map result ~f:(fun () ->
+    resume_steps t outer;
+    run_sbas_and_flush t)
 ;;
 
 let apply_action_inner t seat (action : Action.t) =
   match t.pending_prompt with
-  | None -> reject t seat "No pending decision expected by engine"
+  | None -> Error "No pending decision expected by engine"
   | Some (expected_seat, prompt) ->
     if not (Seat.equal seat expected_seat)
     then
-      reject
-        t
-        seat
+      Error
         (sprintf
            "Out-of-turn action: expected %s, got %s"
            (Seat.to_string expected_seat)
@@ -667,9 +609,7 @@ let apply_action_inner t seat (action : Action.t) =
       | Priority _, Choose_legal_index { index; mana_constraint } ->
         (match List.nth t.pending_internal_choices index with
          | None ->
-           reject
-             t
-             seat
+           Error
              (sprintf
                 "Choice index %d out of range (0..%d)"
                 index
@@ -688,7 +628,7 @@ let apply_action_inner t seat (action : Action.t) =
            Ok ()
          | Some (Int_play_land { obj_id; from_zone = _; back_land }) ->
            (match find_obj t obj_id with
-            | None -> reject t seat "Land object no longer exists"
+            | None -> Error "Land object no longer exists"
             | Some obj ->
               (player t seat).standing_yield <- None;
               t.pending_prompt <- None;
@@ -696,12 +636,7 @@ let apply_action_inner t seat (action : Action.t) =
               enter_battlefield_object t obj ~controller:seat ?back_land ();
               (* CR 305.1, 614.12a. The special action finishes only after
                  the land's entry choices, before SBAs or trigger targets. *)
-              after_choice t (fun () ->
-                t.lands_played_this_turn <- t.lands_played_this_turn + 1;
-                t.consecutive_passes <- 0;
-                let card_name = Cr_object.name obj in
-                ignore (emit t (Land_played { seat; card_id = obj_id; card_name })
-                        : Ids.Event_seq.t));
+              zone_step t (Land_played (seat, obj_id));
               run_sbas_and_flush t;
               Ok ())
          | Some (Int_cast_spell plan) ->
@@ -756,26 +691,9 @@ let apply_action_inner t seat (action : Action.t) =
         in
         (match attack_error with
          | Some err ->
-           reject t seat err
+           Error err
          | None ->
-           choose_attack_targets t seat ~eval ~requirements attacks ~finish:(fun attacks ->
-              t.combat.attackers_declared <- true;
-              t.combat.attacks <- attacks;
-              fire_attacks t ~controller:seat attacks;
-              let attacked_defenders =
-                apnap_order_in_game t ~active:t.active_seat
-                |> List.filter ~f:(fun s ->
-                     List.exists attacks ~f:(fun a -> Seat.equal a.defender s))
-              in
-              t.combat.defenders_to_block <- attacked_defenders;
-              ignore
-                (emit t (Combat_declared { attacker_seat = seat; attacks }) : Ids.Event_seq.t);
-              run_sbas_and_flush t;
-              (* CR 508.2, 508.8. Remember an empty declaration now.
-                 Removing all attackers during priority isn't the same thing. *)
-              t.combat.blockers_declared <- List.is_empty attacks;
-              t.consecutive_passes <- 0;
-              t.priority_seat <- first_priority_seat t))
+           choose_attack_targets t seat ~eval ~requirements attacks)
       | Declare_blockers { incoming_attackers; eligible_blockers }, Declare_blockers blocks ->
         let eval = evaluate_battlefield t in
         let seen = Ids.Card_instance_id.Hash_set.create () in
@@ -821,7 +739,7 @@ let apply_action_inner t seat (action : Action.t) =
               | _ -> None)
         in
         (match menace_err with
-         | Some err -> reject t seat err
+         | Some err -> Error err
          | None ->
            t.pending_prompt <- None;
            t.combat.blocks <- blocks @ t.combat.blocks;
@@ -838,157 +756,65 @@ let apply_action_inner t seat (action : Action.t) =
                 ~max_choices
                 ~option_count:(List.length options)
                 indices)
-        then reject t seat "Invalid option indices for Choose_options"
-        else (
-          let saved_prompt = t.pending_prompt in
-          let saved_cont = t.pending_continuation in
-          t.pending_prompt <- None;
-          t.pending_continuation <- None;
-          let res =
-            match saved_cont with
-           | Some (Resume_choice { origin; validate; resume }) ->
-             (match validate indices with
-              | Error reason -> reject t seat reason
-              | Ok () ->
-                resume_choice t origin resume indices;
-                run_sbas_and_flush t;
-                Ok ())
-           | Some (Trigger_payment_prompt { item; payer; event_subject; mana; if_paid }) ->
-             let controller = item.controller in
-             let { source = { source_id; _ }; label; eff; trigger_amount; affected_seat; _ } =
-               match item.kind with
-               | Triggered tr -> tr
-               | Spell _ | Activated _ -> assert false
-             in
-             let pay_index = match if_paid with `Prevent -> 1 | `Resolve -> 0 in
-             let context = { resolving = item; deeds_rev = []; final_summary = None } in
-             let run_deferred_effect () =
-               let prev_ctx = t.resolving_stack_context in
-               t.resolving_stack_context <- Some context;
-               Exn.protect
-                 ~f:(fun () ->
-                   resolve_effect ~item
-                     t
-                     ~controller
-                     ~source_id
-                     ~source_name:label
-                     ~target:item.target
-                     ?event_subject
-                     ~chosen_x:None
-                     ~trigger_amount
-                     ~affected_seat
-                     eff)
-                 ~finally:(fun () -> t.resolving_stack_context <- prev_ctx)
-             in
-             let finish ~paid =
-               let summary =
-                 match if_paid with
-                 | `Prevent ->
-                   if paid
-                   then sprintf "%s paid tax to prevent %s" (Seat.to_string payer) label
-                   else run_deferred_effect ()
-                 | `Resolve ->
-                   if paid then run_deferred_effect () else sprintf "%s declined" label
-               in
-               finish_resolution t context summary;
-               run_sbas_and_flush t;
-               Ok ()
-             in
-             if not (List.mem indices pay_index ~equal:Int.equal)
-             then finish ~paid:false
-             else (
-               match solve_mana_cost t payer mana with
-               | None -> reject t seat "Cannot pay the chosen trigger cost"
-               | Some plan ->
-                 execute_payment_plan t payer plan;
-                 finish ~paid:true)
-           | Some (Choose_x { action; x_options }) ->
-             (match indices with
-              | [ i ] -> finish_x_action t ~seat action (Some (List.nth_exn x_options i))
-              | _ -> reject t seat "Choose exactly one value for X")
-           | Some (Choose_trigger_target { stack_id; candidates }) ->
-             let chosen_target =
-               match indices with
-               | idx :: _ -> List.nth candidates idx
-               | [] -> None
-             in
-             t.stack
-             <- List.map t.stack ~f:(fun item ->
-                  if Ids.Stack_item_id.equal item.stack_id stack_id
-                  then (
-                    check_ward_trigger t ~caster:item.controller ~target:chosen_target ~stack_id;
-                    retarget t item chosen_target)
-                  else item);
-             run_sbas_and_flush t;
-             Ok ()
-           | Some (Choose_activation_payment { plan; candidates }) ->
-             let payment = List.map indices ~f:(List.nth_exn candidates) in
-             let obj = obj_exn t plan.obj_id in
-             if activation_payment_valid t seat obj plan.ability payment
-             then finish_activate_ability t ~seat ~plan ~payment
-             else reject t seat "The chosen activation payment is no longer available"
-           | None ->
-             run_sbas_and_flush t;
-             Ok ()
-          in
-          match res with
-          | Ok () -> Ok ()
-          | Error _ as err ->
-            t.pending_prompt <- saved_prompt;
-            t.pending_continuation <- saved_cont;
-            err)
-      | _ -> reject t seat "Action variant does not match pending prompt kind")
+        then Error "Invalid option indices for Choose_options"
+        else answer_choice t seat indices
+      | _ -> Error "Action variant does not match pending prompt kind")
 ;;
 
 (* CR 701.20a. Show the chosen hand card in the entry decision's result.
    Re-reading the decision or rejecting an input does not end that display.
    A card that moved in the meantime is a different object (CR 400.7). *)
-let set_entry_reveals t reveals ~show =
-  List.iter reveals ~f:(fun (id, stamp, prior) ->
+let clear_entry_reveals t =
+  List.iter t.entry_reveals ~f:(fun (id, stamp, prior) ->
     let card = obj_exn t id in
     if Zone.equal card.zone Hand && Timestamp.equal stamp card.timestamp
-    then card.visibility <- (if show then Public else prior));
-  t.entry_reveals <- (if show then reveals else [])
+    then card.visibility <- prior);
+  t.entry_reveals <- []
+;;
+
+let apply_live_action t seat action =
+  let before = checkpoint t in
+  let prompt = t.pending_prompt in
+  let priority_choices = t.pending_internal_choices in
+  clear_entry_reveals t;
+  let result =
+    match t.opening with
+    | Some op -> apply_opening_action t op seat action
+    | None -> apply_action_inner t seat action
+  in
+  (match result with
+   | Error reason ->
+     rollback t before;
+     record_rejection t seat reason;
+     (* Invariant checking can populate the evaluation cache. Check a shallow
+        copy so even a cold cache stays identical after a rejected action. *)
+     if t.check_invariants then invariant { t with eval_cache = t.eval_cache }
+   | Ok () ->
+     t.prompt_reported <- false;
+     (* CR 733.3–4. Voluntary decisions interrupt a mandatory sequence. Both forms of
+        passing and rejected inputs preserve its history. *)
+     (match prompt, action with
+      | Some (_, Choose_options { min_choices; options; _ }), Choose_option_indices _
+        when min_choices = 0 || List.length options > 1 -> t.loop_history <- Loop.empty
+      | _, Choose_legal_index { index; _ } ->
+        (match List.nth priority_choices index with
+         | None | Some Int_pass -> ()
+         | Some _ -> t.loop_history <- Loop.empty)
+      | _ -> ());
+     if t.check_invariants then invariant t);
+  result
 ;;
 
 let apply_action t seat action =
-  let reveals = t.entry_reveals in
-  if not (List.is_empty reveals) then set_entry_reveals t reveals ~show:false;
-  let prompt = t.pending_prompt in
-  let priority_choices = t.pending_internal_choices in
-  let res =
-    match t.outcome, t.opening with
-    | Some _, _ -> Error "The game has ended"
-    | None, Some op -> apply_opening_action t op seat action
-    | None, None -> apply_action_inner t seat action
-  in
-  if Result.is_error res && not (List.is_empty reveals)
-  then set_entry_reveals t reveals ~show:true;
-  if Result.is_ok res then (
-    t.prompt_reported <- false;
-    (* CR 733.3–4. Voluntary plays and decisions with alternatives interrupt
-       a mandatory sequence. Preserve both forms of passing and rejected input. *)
-    match prompt, action with
-    | Some (_, Choose_options { min_choices; options; _ }), Choose_option_indices _
-      when min_choices = 0 || List.length options > 1 ->
-      Hashtbl.clear t.state_hash_counts
-    | _, Choose_legal_index { index; _ } ->
-      (match List.nth priority_choices index with
-       | None | Some Int_pass -> ()
-       | Some _ -> Hashtbl.clear t.state_hash_counts)
-    | _ -> ());
-  if t.check_invariants
-  then (
-    invariant t;
-    match res with
-    | Ok () -> ()
-    | Error _ -> if Option.is_some prompt then assert (Option.is_some t.pending_prompt));
-  res
+  (* A finished journal is sealed. A late client request cannot append even an audit event
+     after Game_ended (CR 104.2a). *)
+  match t.outcome with
+  | Some _ -> Error "The game has ended"
+  | None -> apply_live_action t seat action
 ;;
 
-
 (* ========================================================================= *)
-(*  Public Facade Re-exports                                                 *)
+(* Public Facade Re-exports *)
 (* ========================================================================= *)
 
 let create = Cr_engine_view.create
@@ -1004,7 +830,10 @@ let stats = Cr_engine_view.stats
 let invariant = Cr_engine_view.invariant
 let set_check_invariants = Cr_engine_view.set_check_invariants
 
-module Inspect = Cr_engine_view.Inspect
+module Inspect = struct
+  include Cr_engine_view.Inspect
+  module Validator = Cr_card_validator
+end
 
 (* ========================================================================= *)
 (*  Deterministic Two-Stage Runtime Card_def Validator                       *)

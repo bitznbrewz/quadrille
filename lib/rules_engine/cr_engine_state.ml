@@ -7,6 +7,7 @@ let split_n xs n = List.take xs n, List.drop xs n
 
 (* Once-per-turn restrictions belong to an ability, independent of its label. *)
 type activation_kind = Printed of int | Granted | Cycling | Channel | Turn_face_up
+[@@deriving sexp]
 
 type activation_plan =
   { obj_id : Ids.Card_instance_id.t
@@ -15,6 +16,7 @@ type activation_plan =
   ; targets : Dsl.Bound_targets.t
   ; chosen_x : int option
   }
+[@@deriving sexp]
 
 type internal_action =
   | Int_pass
@@ -25,10 +27,12 @@ type internal_action =
       }
   | Int_cast_spell of Dsl.Cast_plan.t
   | Int_activate_ability of activation_plan
+[@@deriving sexp]
 
 type x_action =
   | Cast of Dsl.Cast_plan.t * Card.Color.t list
   | Activate of activation_plan
+[@@deriving sexp]
 
 (* CR 113.7a, 608.2h. An ability outlives its source. Record only
    information needed by pending abilities at the moment the source leaves.
@@ -43,13 +47,14 @@ type source_snapshot =
   ; chosen_mode : int option
   ; became : Timestamp.t
   }
+[@@deriving sexp]
 
 type ability_source =
   { source_id : Ids.Card_instance_id.t
   ; source_timestamp : Timestamp.t
   ; public_face : Printed_characteristics.t option
-  ; mutable last_known : source_snapshot option
   }
+[@@deriving sexp]
 
 (* The subject can be the spell copied by Storm, including its cast choices. *)
 type 'subject trigger =
@@ -65,6 +70,7 @@ type 'subject trigger =
   ; affected_seat : Seat.t option
   ; optional_payment : Dsl.Trigger_payment.t option
   }
+[@@deriving sexp]
 
 (* Only Additional_targets contributes to ward, retargeting and CR 608.2b.
    An empty list after filtering retains the announced split of Forked Bolt. *)
@@ -72,11 +78,13 @@ type stack_choice =
   | No_choice
   | Promised_gift of Seat.t
   | Additional_targets of { rule : Target_spec.t; targets : Action.Target.t list }
+[@@deriving sexp]
 
 type target_version =
   { stamp : Timestamp.t
   ; controller_at_choice : Seat.t
   }
+[@@deriving sexp]
 
 type stack_kind =
   | Spell of
@@ -114,8 +122,10 @@ and trigger_subject =
   | Event_player of Seat.t
   | Event_stack_item of Ids.Stack_item_id.t
   | Storm_spell of stack_item
+[@@deriving sexp]
 
 type pending_trigger = trigger_subject trigger
+[@@deriving sexp]
 
 (* CR 603.7. One occurrence, with its own controller and source visit.
    The optional zone guard is checked at the event, before announcement. *)
@@ -126,6 +136,7 @@ module Delayed_trigger = struct
     ; source_zone : Zone.t option
     ; trigger : pending_trigger
     }
+  [@@deriving sexp]
 end
 
 (* A grant to one object is tied to its visit to the zone (CR 400.7).
@@ -140,6 +151,7 @@ module Play_permission = struct
         ; x : int option
         ; trigger_amount : int
         }
+  [@@deriving sexp]
 
   type t =
     { player : Seat.t
@@ -150,6 +162,7 @@ module Play_permission = struct
     ; free_cast : bool
     ; stack_exit : Cr_object.stack_exit
     }
+  [@@deriving sexp]
 end
 
 (* Keep unplaced triggers separate from triggers created by announcing
@@ -157,34 +170,449 @@ end
 type trigger_batch =
   | Order_triggers of pending_trigger list
   | Place_triggers of pending_trigger list
+[@@deriving sexp]
 
 type payment_option =
   | Choose_recipient of Seat.t
   | Pay_card of Ids.Card_instance_id.t
   | Pay_mana_mode of Ids.Card_instance_id.t option * Seat.t * Mana_symbol.t
+[@@deriving sexp]
+
+(* Only data crosses a decision boundary. A reference to a live card is an
+   instance ID. Frozen facts (an assignment, a cost, a previous result) are
+   values, never aliases to a mutable player, pool or battlefield object. *)
+type card_id = Ids.Card_instance_id.t [@@deriving sexp, equal]
+type graveyard_orders = (Seat.t * card_id list) list [@@deriving sexp]
 
 type resolution_context =
   { resolving : stack_item
-  ; mutable deeds_rev : Event.Resolution_deed.t list
-  ; mutable final_summary : string option
+  ; deeds_rev : Event.Resolution_deed.t list
+  ; final_summary : string option
+  ; previous : Eval_filter.result option
   }
+[@@deriving sexp]
 
 type replacement_choice =
   | Damage
-  | Entry of Ids.Card_instance_id.t
+  | Entry of card_id
+[@@deriving sexp]
 
 type choice_origin =
   | Standalone
   | Rule_action
-  | During_resolution of resolution_context
-  | Replacement of replacement_choice * resolution_context option
+  | During_resolution
+  | Replacement of replacement_choice
+[@@deriving sexp]
+
+type additional_payment =
+  { retrace_lands : card_id list option
+  ; discardable : card_id list
+  ; life_or_discard : int option
+  ; required_life : int
+  ; pay_x_life : bool
+  }
+[@@deriving sexp]
+
+module Stack_frame = struct
+  type cast =
+    { seat : Seat.t
+    ; stack_id : Ids.Stack_item_id.t
+    ; plan : Dsl.Cast_plan.t
+    ; cost : Cr_mana_cost.t
+    ; leave_open : Card.Color.t list
+    ; payment : Cr_mana.Payment_plan.t
+    ; life_payments : int list
+    ; extra : additional_payment
+    ; x_life : int
+    ; retrace_land : card_id option
+    ; discard : card_id option
+    ; additional_life : int
+    }
+  [@@deriving sexp]
+
+  type activation =
+    { seat : Seat.t
+    ; plan : activation_plan
+    ; payment : payment_option list
+    ; mana : Cr_mana.Payment_plan.t
+    }
+  [@@deriving sexp]
+
+  type modes = (string * Dsl.Core_effect.t) list [@@deriving sexp]
+
+  type choice =
+    | Modes of stack_item * modes * int list
+    | Mode_targets of Ids.Stack_item_id.t * modes * Target_spec.t * Action.Target.t list
+    | Gift of stack_item * Seat.t list
+    | Other_targets of stack_item * Target_spec.t * Action.Target.t list
+    | All_targets of Ids.Stack_item_id.t * Target_spec.t * Action.Target.t list
+    | Divide of stack_item * Target_spec.t * Action.Target.t list
+    | Delve of cast * card_id list
+    | Retrace of cast * card_id list
+    | Life_or_discard of cast * card_id list * Cr_mana.Payment_plan.t option
+    | Storm of stack_item * int * Action.Target.t option list
+    | Cast_from_graveyard of Dsl.Cast_plan.t list
+    | Pay_trigger_life of stack_item * int
+  [@@deriving sexp]
+
+  type step =
+    | Pay_cast of cast
+    | Announce_cast of cast
+    | Pay_activation of activation * graveyard_orders
+    | Permanent_entered of Seat.t * Dsl.Cast_plan.t
+    | Leave_stack of card_id
+  [@@deriving sexp]
+end
+
+module Zone_frame = struct
+  type entrant =
+    { card : card_id
+    ; controller : Seat.t
+    ; attach_to : card_id option
+    ; force_tapped : bool
+    ; back_land : Dsl.Face_def.land_face option
+    }
+  [@@deriving sexp]
+
+  type entry =
+    { request : entrant
+    ; entering_controller : Seat.t
+    ; back_face : Printed_characteristics.t option
+    ; was_cast : bool
+    ; tapped : bool
+    ; extra_counters : (Counter_kind.t * int) list
+    ; chosen_mode : int option
+    }
+  [@@deriving sexp]
+
+  type batch =
+    { prepared_rev : entry list
+    ; remaining : entrant list
+    }
+  [@@deriving sexp]
+
+  type entry_order =
+    { groups : (Seat.t * entry list) list
+    ; ordered_rev : entry list
+    ; announced : string list
+    }
+  [@@deriving sexp]
+
+  type moves =
+    { cards : (card_id * Zone.t) list
+    ; to_top : bool
+    ; is_cost : bool
+    ; revealed : bool
+    }
+  [@@deriving sexp]
+
+  type sba =
+    { losses : (Seat.t * Event.Elimination_reason.t) list
+    ; deaths : (card_id * Event.Destroy_cause.t) list
+    ; leaving : card_id list
+    ; detach : card_id list
+    ; counters : (card_id * int) list
+    }
+  [@@deriving sexp]
+
+  type sba_task =
+    | Commander_return of card_id
+    | Legend of string * card_id list
+    | Order_graveyard of card_id list
+  [@@deriving sexp]
+
+  type sba_round =
+    { actions : sba
+    ; announced : string list
+    ; returns : card_id list
+    ; losers : card_id list
+    ; orders : graveyard_orders
+    ; pending : (bool * sba_task list) Seat.Map.t
+    }
+  [@@deriving sexp]
+
+  type burial =
+    | To_graveyard
+    | Destroy of (card_id * Event.Destroy_cause.t) list
+    | State_based of sba * card_id list
+    | Sacrifice_cost
+  [@@deriving sexp]
+
+  type ordered_move =
+    | Move of moves
+    | Bury of burial * (card_id * Zone.t) list
+    | Activation_cost of Stack_frame.activation
+  [@@deriving sexp]
+
+  type graveyards =
+    { action : ordered_move
+    ; announced : string list
+    ; orders : graveyard_orders
+    ; groups : (Seat.t * card_id list) list
+    }
+  [@@deriving sexp]
+
+  type commanders =
+    { moves : moves
+    ; announced : string list
+    ; selected : card_id list
+    ; candidates : (card_id * Zone.t) list
+    }
+  [@@deriving sexp]
+
+  type transfers =
+    { announced : string list
+    ; selected : (Seat.t * card_id * Seat.t) list
+    ; remaining : (Seat.t * card_id) list
+    }
+  [@@deriving sexp]
+
+  type aura_returns =
+    { cards : card_id list
+    ; auras : (card_id * Target_spec.permanent) list
+    ; attachments : card_id Ids.Card_instance_id.Map.t
+    }
+  [@@deriving sexp]
+
+  type choice =
+    | Entry_controller of batch * entrant * Seat.t list
+    | Entry_mode of batch * entry * Dsl.Land_etb_condition.t * string
+    | Entry_life of batch * entry * string * int
+    | Entry_reveal of batch * entry * card_id list
+    | Order_entries of entry_order * Seat.t * entry list
+    | Aura_attachment of aura_returns * card_id * card_id list
+    | Commander of commanders * card_id * Zone.t * bool
+    | Graveyard of graveyards * card_id list
+    | State_order of sba_round * sba_task list
+    | State_choice of sba_round * sba_task
+    | Draw_replacement
+    | Transfer_damage of transfers * card_id * Seat.t list
+    | Trigger_permanents of Ids.Stack_item_id.t * Target_spec.t * card_id list
+    | Per_opponent of Ids.Stack_item_id.t * card_id list * Seat.t list * card_id list
+    | Trigger_order of pending_trigger list
+  [@@deriving sexp]
+
+  type step =
+    | Prepare_entries of batch
+    | Return_auras of aura_returns
+    | Draw_cards of Seat.t * int
+    | Transfer of transfers
+    | Draw_step
+    | Land_played of Seat.t * card_id
+  [@@deriving sexp]
+end
+
+module Effect_frame = struct
+  type context =
+    { item : stack_item option
+    ; event_subject : Action.Target.t option
+    ; controller : Seat.t
+    ; source_id : card_id
+    ; source_name : string
+    ; target : Action.Target.t option
+    ; chosen_x : int option
+    ; trigger_amount : int
+    ; affected_seat : Seat.t option
+    }
+  [@@deriving sexp]
+
+  type selection =
+    { from_zone : [ `Battlefield | `Hand | `Hand_or_graveyard ]
+    ; filter : Object_filter.t
+    ; min : int
+    ; max : int option
+    ; destination : [ `Battlefield | `Hand | `Library_top | `Library_bottom ]
+    ; prompt : string
+    ; decline : string option
+    }
+  [@@deriving sexp]
+
+  type search =
+    { filter : Object_filter.t
+    ; to_zone : Zone.t
+    ; to_top : bool
+    ; tapped : bool
+    ; count : int
+    ; reveal : bool
+    ; optional : bool
+    }
+  [@@deriving sexp]
+
+  type player_task =
+    | Select of selection
+    | Search of search
+  [@@deriving sexp]
+
+  type 'task collection =
+    { task : 'task
+    ; remaining : Seat.t list
+    ; count : int
+    }
+  [@@deriving sexp]
+
+  type sacrifice =
+    { filter : Object_filter.t
+    ; announced : string list
+    ; victims : card_id list
+    ; remaining : (Seat.t * int) list
+    }
+  [@@deriving sexp]
+
+  type keepers =
+    { announced : string list
+    ; choices : (card_id * card_id list) list
+    ; remaining : Seat.t list
+    }
+  [@@deriving sexp]
+
+  type draws =
+    { reason : string
+    ; announced : string list
+    ; selected : Seat.t list
+    ; remaining : Seat.t list
+    }
+  [@@deriving sexp]
+
+  type tap_action =
+    [ `Tap
+    | `Untap
+    | `Remove_from_combat_and_untap
+    ]
+  [@@deriving sexp]
+
+  type choice =
+    | Acknowledge
+    | May of Dsl.Core_effect.t
+    | Modal of Dsl.Core_effect.t list * int list
+    | Discard of card_id list * card_id list list * (Seat.t * int * card_id list) list
+    | Tuck of card_id
+    | Select_cards of selection collection * card_id list
+    | Sacrifice of sacrifice * card_id list
+    | Counter_unless_paid of stack_item * Cr_mana.Payment_plan.t
+    | Offer_search of search collection * card_id list
+    | Search_cards of search collection * card_id list * int option
+    | Tap_cards of tap_action * card_id list
+    | Mana of Mana_pool.retention * (Seat.t * (Mana_symbol.t * int) list) list
+    | Scry of bool * card_id list * card_id list
+    | Order_kept of bool * card_id list * card_id list * card_id list
+    | Take_cards of card_id list * card_id list * [ `Graveyard | `Bottom ]
+    | Order_bottom of card_id list * card_id list
+    | Order_top of card_id list * card_id list * bool
+    | Top_permutation of card_id list list * card_id list
+    | Shuffle
+    | Pair of card_id list
+    | Redirect of Ids.Stack_item_id.t * Action.Target.t list
+    | Equip_token of card_id * card_id list
+    | Iteration_hand of card_id list
+    | Iteration_bottom of card_id list
+    | Gifts_pick of Seat.t * card_id list * card_id list
+    | Gifts_split of card_id list
+    | Keep_creature of keepers * card_id list
+    | Join_forces of int * Seat.t list
+    | Return_destroyed of card_id list
+    | Optional_draw of draws
+  [@@deriving sexp]
+
+  type step =
+    | Resolve_sequence of Dsl.Core_effect.t list
+    | Report_return of card_id
+    | Record_draws of Seat.t list * int
+    | Record_mill of card_id list
+    | Remove_spell of Ids.Stack_item_id.t
+    | Collect_players of player_task collection
+    | Shuffle_search of Seat.t * card_id list * [ `Top | `Bottom | `None ]
+    | Grant_exile of card_id list * Dsl.Permission_duration.t option * bool
+    | Bottom of card_id list * card_id list
+    | Advance_saga of card_id
+    | Iteration of card_id list
+    | Approach of card_id option
+    | Truce of bool
+    | Warp of card_id
+    | Sweep of bool
+    | Return_after_sweep of card_id list
+    | Draw_then_gain of string * (Seat.t * int) list
+  [@@deriving sexp]
+end
+
+module Combat_frame = struct
+  type attacks =
+    { assignments : Action.Attack_assignment.t list
+    ; destinations : (card_id * (string * card_id option * int) list) list
+    ; taps : Ids.Card_instance_id.Set.t
+    ; walkers : card_id Ids.Card_instance_id.Map.t
+    }
+  [@@deriving sexp]
+
+  type packet =
+    { source_id : card_id
+    ; target : Action.Target.t
+    ; amount : int
+    ; defender : Seat.t option
+    ; trample : bool
+    }
+  [@@deriving sexp]
+
+  type assignment =
+    { first_strike_only : bool
+    ; packets_rev : packet list
+    ; attacks : Action.Attack_assignment.t list
+    }
+  [@@deriving sexp]
+
+  type division =
+    { assignment : assignment
+    ; attacker : card_id
+    ; defender : Seat.t
+    ; destination : Action.Target.t option
+    ; blockers : card_id list
+    ; remaining : (card_id * int) list
+    }
+  [@@deriving sexp]
+
+  type allocation =
+    | Trample of division * int * int
+    | Blocker of division * int * card_id * int
+  [@@deriving sexp]
+
+  type prevention = string * (string * Cr_replacement.Side_effect.t list) list
+  [@@deriving sexp]
+
+  type damage =
+    { first_strike_only : bool
+    ; unprevented : packet list
+    ; groups : (Seat.t * prevention list) list
+    ; announced : string list
+    ; effects_rev : Cr_replacement.Side_effect.t list
+    }
+  [@@deriving sexp]
+
+  type choice =
+    | Attack_destination of
+        attacks * card_id * (card_id option * int * Cr_mana.Payment_plan.t option) list
+    | Damage_amount of string * (int * int) list * allocation
+    | Order_prevention of damage * prevention list
+    | Prevent of damage * prevention * prevention list
+    | Cleanup_discard of card_id list
+  [@@deriving sexp]
+end
+
+type decision =
+  | Zone_choice of Zone_frame.choice
+  | Effect_choice of Effect_frame.context * Effect_frame.choice
+  | Stack_choice of Stack_frame.choice
+  | Combat_choice of Combat_frame.choice
+[@@deriving sexp]
+
+type step_frame =
+  | Zone_step of Zone_frame.step
+  | Effect_step of Effect_frame.context * Effect_frame.step
+  | Stack_step of Stack_frame.step
+  | Finish_cleanup
+  | Finish_resolution of string
+[@@deriving sexp]
 
 type choice_continuation =
-  | Resume_choice of
-      { origin : choice_origin
-      ; validate : int list -> (unit, string) Result.t
-      ; resume : int list -> unit
-      }
+  | Await_choice of { origin : choice_origin; decision : decision }
   | Choose_activation_payment of
       { plan : activation_plan
       ; candidates : payment_option list
@@ -201,6 +629,7 @@ type choice_continuation =
       { stack_id : Ids.Stack_item_id.t
       ; candidates : Action.Target.t list
       }
+[@@deriving sexp]
 
 module Opening = struct
   type seat_stage =
@@ -212,12 +641,14 @@ module Opening = struct
         ; count : int
         }
     | Kept
+  [@@deriving sexp]
 
   type t =
     { stage : seat_stage Array.t
     ; mulls : int Array.t
     ; free_first : bool
     }
+  [@@deriving sexp]
 
   let is_kept t seat =
     match t.stage.(Seat.to_int seat) with
@@ -232,6 +663,7 @@ end
 (* CR 702.26g-i. Only a direct return is scheduled. Its indirect
    attachments follow it if that same object actually phases in. *)
 type phase_return = Phase_in of Ids.Card_instance_id.t * Timestamp.t * phase_return list
+[@@deriving sexp]
 
 type player_state =
   { deck_name : string
@@ -267,17 +699,19 @@ type player_state =
   ; mutable experience_counters : int
   ; mutable phase_in_at_untap : phase_return list
   }
+[@@deriving sexp, fields ~iterators:map_poly]
 
 type combat_damage_stage =
   | Pending_first_strike
   | In_first_strike_priority
   | Pending_regular
   | In_regular_priority
-[@@deriving equal]
+[@@deriving sexp, equal]
 
 type walker_target =
   | Attacked of Ids.Card_instance_id.t
   | Removed_from_combat
+[@@deriving sexp]
 
 type combat_state =
   { mutable attackers_declared : bool
@@ -292,6 +726,7 @@ type combat_state =
   ; mutable damage_stage : combat_damage_stage
   ; mutable prevent_all_combat_damage : bool
   }
+[@@deriving sexp]
 
 type eval_obj_key =
   { id : Ids.Card_instance_id.t
@@ -308,7 +743,7 @@ type eval_obj_key =
   ; attacking : bool
   ; dealt_damage : bool
   }
-[@@deriving equal]
+[@@deriving sexp, equal]
 
 type eval_player_key =
   { alive : bool
@@ -325,7 +760,44 @@ type eval_player_key =
   ; experience : int
   ; rad : int
   }
-[@@deriving equal]
+[@@deriving sexp, equal]
+
+(* Compare recurrences by value. A hash is needed only for the public
+   draw event, never to decide whether two game positions are alike. *)
+module Loop = struct
+  type key =
+    { round : int * Seat.t * Phase.t
+    ; stack_depth : int
+    ; source : card_id
+    ; controller : Seat.t
+    ; target : Action.Target.t option
+    ; affected : Seat.t option
+    ; trigger_effect : Dsl.Effect.t
+    ; guard : Dsl.Trigger_condition.t
+    ; players : (bool * int * int) list
+    ; permanents :
+        (card_id * Evaluated_characteristics.t * bool * int list * Counter_kind.t list)
+          list
+    ; tokens : (Evaluated_characteristics.t * bool) list
+    }
+  [@@deriving sexp, equal]
+
+  type progress =
+    { repetitions : int
+    ; minima : int list
+    }
+  [@@deriving sexp]
+
+  type guard = card_id * Static_condition.t [@@deriving sexp, equal]
+
+  type history =
+    { positions : (key * progress) list
+    ; closest : (guard * int) list
+    }
+  [@@deriving sexp]
+
+  let empty = { positions = []; closest = [] }
+end
 
 type eval_cache_key =
   { active_seat : Seat.t
@@ -333,7 +805,28 @@ type eval_cache_key =
   ; effect_states : (int * int * bool) list
   ; objects : eval_obj_key list
   }
-[@@deriving equal]
+[@@deriving sexp, equal]
+
+type object_table = Cr_object.t Ids.Card_instance_id.Table.t
+
+let sexp_of_object_table objects =
+  (* @deterministic-order-ok: sorted by card id before serializing. *)
+  Hashtbl.to_alist objects
+  |> Ids.Card_instance_id.Map.of_alist_exn
+  |> [%sexp_of: Cr_object.t Ids.Card_instance_id.Map.t]
+;;
+
+type random_stream = Splittable_random.t
+
+let sexp_of_random_stream rng =
+  (* Both the current position and the increment determine a SplitMix stream. Two
+     consecutive full-width outputs identify both because the 64-bit mixing function is
+     bijective. Do not consume the stream. *)
+  let copy = Splittable_random.copy rng in
+  let draw () = Splittable_random.int64 copy ~lo:Int64.min_value ~hi:Int64.max_value in
+  let first = draw () in
+  [%sexp (first : int64), (draw () : int64)]
+;;
 
 type t =
   { game_id : Ids.Game_id.t
@@ -341,8 +834,8 @@ type t =
   ; enable_talk : bool
   ; seats : Seat.t list
   ; extra_defs : Dsl.Card_def.t String.Map.t
-  ; rng : Splittable_random.t
-  ; objects : Cr_object.t Ids.Card_instance_id.Table.t
+  ; mutable rng : random_stream
+  ; objects : object_table
   ; players : player_state Array.t
   ; mutable battlefield : Ids.Card_instance_id.t list
   ; mutable stack : stack_item list
@@ -372,6 +865,8 @@ type t =
   ; mutable pending_prompt : (Seat.t * Action.Prompt_kind.t) option
   ; mutable pending_internal_choices : internal_action list
   ; mutable pending_continuation : choice_continuation option
+  ; mutable pending_steps : step_frame list
+  ; mutable source_history : source_snapshot Int.Map.t
   ; mutable opening : Opening.t option
   ; mutable pending_first_turn : bool
   ; mutable pending_target_choices :
@@ -386,7 +881,7 @@ type t =
   ; mutable recent_talk_rev : Table_talk.Public_utterance.t list
   ; mutable recent_log_rev : string list
   ; mutable entry_reveals : (Ids.Card_instance_id.t * Timestamp.t * Card.Visibility.t) list
-  ; state_hash_counts : (int * int list) Int.Table.t
+  ; mutable loop_history : Loop.history
   ; mutable outcome : Event.Game_outcome.t option
   ; mutable eval_cache :
       (eval_cache_key * Evaluated_characteristics.t Ids.Card_instance_id.Map.t) option
@@ -402,6 +897,80 @@ type t =
   ; mutable check_invariants : bool
   ; mutable resolving_stack_context : resolution_context option
   }
+[@@deriving sexp_of, fields ~iterators:map_poly]
+
+(* CR 734.1. A shallow record copy captures every persistent field, including
+   the suspended instruction stack. Copy the mutable leaves separately.
+   Rollback preserves object and player identities for callers of Inspect. *)
+type snapshot =
+  { state : t
+  ; cards : (Cr_object.t * Cr_object.t) list
+  }
+
+let checkpoint t =
+  let players =
+    Array.map t.players ~f:(fun p ->
+      { p with
+        mana_pool = Mana_pool.copy p.mana_pool
+      ; commander_damage_from = Array.copy p.commander_damage_from
+      })
+  in
+  let opening =
+    Option.map t.opening ~f:(fun op ->
+      { op with stage = Array.copy op.stage; mulls = Array.copy op.mulls })
+  in
+  let combat = { t.combat with attacks = t.combat.attacks } in
+  let state = { t with rng = Splittable_random.copy t.rng; players; opening; combat } in
+  (* @deterministic-order-ok: independent backups indexed by immutable card ID. *)
+  let cards =
+    Hashtbl.fold t.objects ~init:[] ~f:(fun ~key:_ ~data:card acc ->
+      (card, { card with id = card.id }) :: acc)
+  in
+  { state; cards }
+;;
+
+let rollback t { state; cards } =
+  ignore
+    (Fields.map_poly
+       { f =
+           (fun field ->
+             Option.iter (Field.setter field) ~f:(fun set ->
+               set t (Field.get field state)))
+       }
+     : unit list);
+  Array.iter2_exn t.players state.players ~f:(fun p saved ->
+    ignore
+      (Fields_of_player_state.map_poly
+         { f =
+             (fun field ->
+               Option.iter (Field.setter field) ~f:(fun set ->
+                 set p (Field.get field saved)))
+         }
+       : unit list);
+    Mana_pool.restore p.mana_pool ~from:saved.mana_pool;
+    Array.blit
+      ~src:saved.commander_damage_from
+      ~src_pos:0
+      ~dst:p.commander_damage_from
+      ~dst_pos:0
+      ~len:(Array.length p.commander_damage_from));
+  Hashtbl.clear t.objects;
+  List.iter cards ~f:(fun (card, from) ->
+    Cr_object.restore card ~from;
+    Hashtbl.set t.objects ~key:card.id ~data:card)
+;;
+
+let gameplay_snapshot t =
+  (* Peel only the trailing rejection records, rewinding their sequence numbers. All
+     earlier event history and the next game event are checked. *)
+  let rec without_rejections next_seq = function
+    | { Event.seq; payload = Illegal_action_rejected _; _ } :: rest ->
+      without_rejections seq rest
+    | events_rev -> next_seq, events_rev
+  in
+  let next_seq, events_rev = without_rejections t.next_seq t.events_rev in
+  sexp_of_t { t with next_seq; events_rev; illegal_actions_rejected = 0 }
+;;
 
 let player t seat = t.players.(Seat.to_int seat)
 let game_id t = t.game_id
@@ -436,7 +1005,6 @@ let track_source (obj : Cr_object.t) =
   { source_id = obj.id
   ; source_timestamp = obj.timestamp
   ; public_face = Option.some_if (not obj.face_down) (Cr_object.current_face obj)
-  ; last_known = None
   }
 ;;
 
@@ -492,15 +1060,27 @@ let prune_effect_provenance t =
     <- Map.filter_keys t.effect_provenance ~f:(fun id -> Set.mem active_ids id))
 ;;
 
-let emit t payload =
+let append_event t payload =
   let seq = t.next_seq in
   t.next_seq <- Ids.Event_seq.succ seq;
   let ev : Event.t = { seq; turn = t.turn; payload } in
   t.events_rev <- ev :: t.events_rev;
+  ev
+;;
+
+let emit t payload =
+  let ev = append_event t payload in
   (match Event.to_transcript_line ~reveal_private:false ev with
    | Some line -> t.recent_log_rev <- line :: List.take t.recent_log_rev 19
    | None -> ());
-  seq
+  ev.seq
+;;
+
+(* The rejection belongs to the audit journal alone. It must not displace
+   a gameplay event in a player's recent public log. *)
+let record_rejection t seat reason =
+  t.illegal_actions_rejected <- t.illegal_actions_rejected + 1;
+  ignore (append_event t (Illegal_action_rejected { seat; reason }) : Event.t)
 ;;
 
 let all_seats t = t.seats
@@ -692,94 +1272,96 @@ let is_high_leverage_card (oracle : Card.Oracle_card.t) ~from_command_zone =
   | _ -> false
 ;;
 
-let reject t seat reason =
-  t.illegal_actions_rejected <- t.illegal_actions_rejected + 1;
-  ignore (emit t (Illegal_action_rejected { seat; reason }) : Ids.Event_seq.t);
-  Error reason
-;;
+let last_known t source = Map.find t.source_history source.source_timestamp
 
-(* Decisions suspend resolution locally. Only the ordered option indices travel
-   over the wire and into the replay. Never capture an external source of state. *)
 let pending_choice_origin t =
   match t.pending_continuation with
-  | Some (Resume_choice { origin; _ }) -> origin
+  | Some (Await_choice { origin; _ }) -> origin
+  | _ when Option.is_some t.resolving_stack_context -> During_resolution
   | _ -> Standalone
 ;;
 
-(* Restore the stack context around the entire chain, including subsequent
-   players and any decisions caused by their actions. *)
-let resume_choice t origin resume indices =
-  let previous = t.resolving_stack_context in
-  t.resolving_stack_context <-
-    (match origin with
-     | Standalone | Rule_action -> None
-     | During_resolution context -> Some context
-     | Replacement (_, context) -> context);
-  Exn.protect ~f:(fun () -> resume indices)
-    ~finally:(fun () -> t.resolving_stack_context <- previous)
-;;
-
-let choose ?replacement ?(suspend_sbas = false) ?(validate = fun _ -> Ok ())
-    t seat header ~min ~max options resume =
+(* The wire carries only indices. All authority to interpret them stays in
+   the engine, including ordered candidates and any provisional payments. *)
+let choose ?replacement ?(suspend_sbas = false) t seat header ~min ~max options decision =
   let max_choices = Int.min max (List.length options) in
   let min_choices = Int.min min max_choices in
-  if max_choices = 0 then resume []
-  else (
-    assert (Option.is_none t.pending_prompt && Option.is_none t.pending_continuation);
-    t.pending_prompt <- Some (seat, Choose_options { header; min_choices; max_choices; options });
-    let origin =
-      match replacement, t.resolving_stack_context with
-      | Some event, context -> Replacement (event, context)
-      | None, Some context -> During_resolution context
-      | None, None -> if suspend_sbas then Rule_action else Standalone
-    in
-    t.pending_continuation <- Some (Resume_choice { origin; validate; resume }))
+  assert (max_choices > 0);
+  assert (Option.is_none t.pending_prompt && Option.is_none t.pending_continuation);
+  let origin =
+    match replacement, t.resolving_stack_context with
+    | Some event, _ -> Replacement event
+    | None, Some _ -> During_resolution
+    | None, None -> if suspend_sbas then Rule_action else Standalone
+  in
+  t.pending_prompt
+  <- Some (seat, Choose_options { header; min_choices; max_choices; options });
+  t.pending_continuation <- Some (Await_choice { origin; decision })
 ;;
 
-let choose_one ?replacement ?suspend_sbas ?validate t seat header options f =
-  let validate = Option.map validate ~f:(fun check -> function i :: _ -> check i | [] -> Ok ()) in
-  choose ?replacement ?suspend_sbas ?validate t seat header ~min:1 ~max:1 options
-    (function i :: _ -> f i | [] -> ())
+let choose_one ?replacement ?suspend_sbas t seat header options decision =
+  if not (List.is_empty options)
+  then choose ?replacement ?suspend_sbas t seat header ~min:1 ~max:1 options decision
 ;;
 
-let choose_cards ?replacement ?suspend_sbas t seat header ~min ~max ids f =
+let choose_cards ?replacement ?suspend_sbas t seat header ~min ~max ids decision =
   let options =
     List.map ids ~f:(fun id ->
       sprintf "%s (#%d)" (Cr_object.name (obj_exn t id)) (Ids.Card_instance_id.to_int id))
   in
-  choose ?replacement ?suspend_sbas t seat header ~min ~max options (fun indices -> f (List.map indices ~f:(List.nth_exn ids)))
+  choose ?replacement ?suspend_sbas t seat header ~min ~max options decision
 ;;
 
-(* CR 101.4b–c. Public simultaneous choices can include earlier decisions.
-   A full permutation is required only when there is more than one task. *)
+let select choices indices =
+  let items = Array.of_list choices in
+  List.map indices ~f:(Array.get items)
+;;
+
 let question_with_prior announced question =
   String.concat ~sep:"\n" (List.rev (question :: announced))
 ;;
 
-let choose_order t seat question choices ~describe finish =
-  match choices with
-  | [] | [ _ ] -> finish choices
-  | _ ->
-    let items = Array.of_list choices in
-    let count = Array.length items in
-    choose ~suspend_sbas:true t seat question ~min:count ~max:count
-      (List.map choices ~f:describe)
-      (fun indices -> finish (List.map indices ~f:(Array.get items)))
+let choose_order t seat question choices ~describe decision =
+  let count = List.length choices in
+  assert (count > 1);
+  choose
+    ~suspend_sbas:true
+    t
+    seat
+    question
+    ~min:count
+    ~max:count
+    (List.map choices ~f:describe)
+    decision
 ;;
 
-let rec after_choice t f =
-  match t.pending_continuation with
-  | Some (Resume_choice { origin; validate; resume }) ->
-    let resume indices =
-      resume indices;
-      after_choice t f
-    in
-    t.pending_continuation <- Some (Resume_choice { origin; validate; resume })
-  | _ -> f ()
+(* Unwinding a suspended operation saves its innermost unfinished step first. When
+   resuming, the dispatcher detaches the outer steps so that a second suspension always
+   finishes its own work before returning to them. *)
+let defer_if_suspended t frame =
+  if Option.is_none t.pending_continuation
+  then false
+  else (
+    t.pending_steps <- t.pending_steps @ [ frame ];
+    true)
 ;;
 
-let finish_resolution t context summary =
-  after_choice t (fun () ->
+let start_resolution t resolving =
+  assert (Option.is_none t.resolving_stack_context);
+  t.resolving_stack_context
+  <- Some { resolving; deeds_rev = []; final_summary = None; previous = None }
+;;
+
+let report_resolution t text =
+  t.resolving_stack_context
+  <- Option.map t.resolving_stack_context ~f:(fun ctx ->
+       { ctx with final_summary = Some text })
+;;
+
+let finish_resolution t summary =
+  if not (defer_if_suspended t (Finish_resolution summary)) then (
+    let context = Option.value_exn t.resolving_stack_context in
+    t.resolving_stack_context <- None;
     let item = context.resolving in
     ignore
       (emit t

@@ -89,8 +89,8 @@ val fire_step : t -> Cr_card_dsl.Trigger_event.step -> unit
 val fire_spell : t -> caster:Seat.t -> is_copy:bool -> Cr_card_dsl.Cast_plan.t -> unit
 val fire_attacks : t -> controller:Seat.t -> Action.Attack_assignment.t list -> unit
 
-(** Move a group after collecting any commander replacements. Chain subsequent
-    instructions with [after_choice]. Use for moves into a hand or library. *)
+(** Move a group after collecting any commander replacements. Schedule subsequent
+    instructions on the continuation stack. Use for moves into a hand or library. *)
 val move_cards : t -> ?to_top:bool -> ?is_cost:bool -> (Cr_object.t * Zone.t) list -> unit
 
 (** Split publicly revealed library cards between hand and graveyard. Collect
@@ -123,19 +123,19 @@ val lose_life
   -> unit
   -> unit
 
-(** A draw may suspend for a commander replacement. Use [after_choice] for
-    any subsequent instructions. *)
+(** A draw may suspend for a commander replacement. Schedule subsequent
+    instructions on the continuation stack. *)
 val draw_one : t -> Seat.t -> unit
 val draw_cards : t -> Seat.t -> int -> unit
 
 (** Additional instructions following a single damage event (CR 615.5). *)
 val damage_side_effects : t -> Cr_replacement.Side_effect.t list -> unit
 
-(** One recipient's actual damage after prevention. The caller applies
-    lifelink once per source across the simultaneous damage event. *)
 (** The amount a single creature received from all sources in one event. *)
 val trigger_creature_damage : t -> is_combat:bool -> Ids.Card_instance_id.t -> int -> unit
 
+(** One recipient's actual damage after prevention. The caller applies
+    lifelink once per source across the simultaneous damage event. *)
 val deal_damage
   :  t
   -> source_id:Ids.Card_instance_id.t option
@@ -162,16 +162,17 @@ val mill : t -> Ids.Card_instance_id.t list -> unit
 
 val sacrifice_together : t -> Cr_object.t list -> unit
 
-(** Once all affected owners have chosen their graveyard orders, pass the
-    sacrifice action to the caller to execute within its cost payment. *)
+(** Returns true if a graveyard order suspended this activation. *)
 val prepare_sacrifice_cost
   :  t
-  -> seat:Seat.t
   -> source_name:string
-  -> plan:Cr_mana.Payment_plan.t
+  -> Stack_frame.activation
   -> Cr_object.t list
-  -> ((unit -> unit) -> unit)
-  -> unit
+  -> bool
+
+val pay_sacrifices : t -> Cr_object.t list -> graveyard_orders -> unit
+val resume_zone_choice : t -> Seat.t -> Zone_frame.choice -> int list -> unit
+val zone_step : t -> Zone_frame.step -> unit
 
 val destroy_permanents
   : t -> ?bypass_indestructible:bool -> ?cause:Event.Destroy_cause.t -> Cr_object.t list -> int

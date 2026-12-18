@@ -166,3 +166,230 @@ let%test_unit "CR 733.4. Unbounded growth does not prevent a mandatory draw" =
 let%test_unit "CR 733.4. Unbounded life gain does not prevent a mandatory draw" =
   check_chain `Gain ~pass_by_index:true
 ;;
+
+module Dsl = Cr_card_dsl
+
+let checked_trigger oracle (def : Dsl.Card_def.t) =
+  let checked, _ =
+    Cr_engine.validate_card_def ~oracle def
+    |> Result.map_error ~f:(String.concat ~sep:" ")
+    |> Result.ok_or_failwith
+  in
+  String.Map.singleton def.name checked
+;;
+
+let start_life_chain t =
+  let warden = A.put t (from_catalog "Soul Warden") in
+  I.add_mana t Seat_0 (Color W) 1;
+  cast t Seat_0 (I.put_in_hand t ~owner:Seat_0 (card "Children of Korlis"));
+  warden
+;;
+
+(* R43. No counter is removed. Only the evaluated power changes, and the relevant creature
+   need not be the source of the ability. *)
+let power_countdown ~team start =
+  let name = "Power countdown" in
+  let creature = Cr_rules_test.mk_card ~power:2 ~toughness:2 in
+  let oracle =
+    if team then Cr_rules_test.mk_card ~types:[ Enchantment ] name else creature name
+  in
+  let filter : Object_filter.t =
+    if team then And [ Has_type Creature; Controlled_by You ] else Self
+  in
+  let def =
+    Ability_target_test.trigger
+      name
+      (Life_change (You, `Gain))
+      (Core
+         (Sequence
+            [ Apply_continuous
+                { target = Matching filter
+                ; mods = [ Modify_pt (Const (-1), Const 0) ]
+                ; duration = Until_end_of_turn
+                }
+            ; Gain_life (Controller, Const 1)
+            ]))
+  in
+  let tr = List.hd_exn def.triggers in
+  let def =
+    { def with
+      triggers = [ { tr with condition = Controller_controls_power_four_or_more } ]
+    }
+  in
+  let t = engine ~extra_defs:(checked_trigger oracle def) () in
+  let source = A.put t oracle in
+  let subject = if team then A.put t (creature "Power provider") else source in
+  Cr_object.add_counters subject Plus_one (start - 2);
+  ignore (start_life_chain t : Cr_object.t);
+  let rec run n =
+    if n = 0 then failwith "Power countdown exceeded its finite bound";
+    match Cr_engine.advance t with
+    | Needs_decision { seat; prompt = Priority _; _ } ->
+      I.check_hidden_info_invariant t;
+      if not (List.is_empty (I.stack_entries t))
+      then (
+        pass t seat;
+        run (n - 1))
+    | Finished (Draw_loop_detected _) ->
+      failwithf "False draw from %d with power %d" start (A.power t subject) ()
+    | result ->
+      raise_s [%message "Unexpected decision" (result : Engine_intf.Step_result.t)]
+  in
+  run (4 * (start + 2));
+  [%test_eq: int] 3 (A.power t subject);
+  [%test_eq: int] (41 + start - 3) (I.life t Seat_0);
+  [%test_eq: int] (start - 2) (Cr_object.counter_count subject Plus_one)
+;;
+
+let%test_unit "R43, CR 603.4. Power 51 and 52 both count down to three" =
+  List.iter [ 51; 52 ] ~f:(power_countdown ~team:false)
+;;
+
+let%test_unit "R43, CR 608.2a. A team debuff reads another creature's evaluated power" =
+  List.iter [ 51; 52 ] ~f:(power_countdown ~team:true)
+;;
+
+(* The life trigger and the entry trigger alternate. A bound on either side must be
+   respected by observations of both halves of the cycle. *)
+let bird_chain kind =
+  let name = "Life creates a Bird" in
+  let oracle = Cr_rules_test.mk_card ~types:[ Enchantment ] name in
+  let create : Dsl.Core_effect.t =
+    Create_token { who = Controller; token = Dsl.Token_spec.bird_2_2; count = Const 1 }
+  in
+  let body : Dsl.Core_effect.t =
+    match kind with
+    | (`Bound _ | `Bound_amount _ | `Bound_life _) as bound ->
+      let condition : Static_condition.t =
+        match bound with
+        | `Bound n -> Compare (Count_objects Token, Lt, Const n)
+        | `Bound_amount n -> Compare (Count_objects Token, Lt, Scale (n, Trigger_amount))
+        | `Bound_life n -> Compare (Controller_life, Lt, Const (41 + n))
+      in
+      If { cond = Check condition; then_ = create; else_ = Nop }
+    | `Optional -> May create
+    | `Lethal ->
+      Sequence
+        [ Deal_damage_each
+            { players = Some (Each Opponent); objects = None; amount = Const 1 }
+        ; create
+        ]
+    | `Draw -> Sequence [ create; Draw (Controller, Const 1) ]
+    | `Mandatory | `Other | `Once | `Respond -> create
+  in
+  let other = Poly.equal kind `Other in
+  let owner = if other then Seat.Seat_1 else Seat_0 in
+  let event = Dsl.Trigger_event.Life_change ((if other then Opponent else You), `Gain) in
+  let def = Ability_target_test.trigger name event (Core body) in
+  let tr = List.hd_exn def.triggers in
+  let def =
+    { def with triggers = [ { tr with once_per_turn = Poly.equal kind `Once } ] }
+  in
+  let t = engine ~extra_defs:(checked_trigger oracle def) () in
+  ignore (I.put_on_battlefield t ~owner oracle : Cr_object.t);
+  let response =
+    if Poly.equal kind `Respond
+    then (
+      I.add_mana t Seat_0 (Color B) 2;
+      Some (I.put_in_hand t ~owner:Seat_0 (card "Infernal Grasp")))
+    else None
+  in
+  if Poly.equal kind `Lethal
+  then List.iter [ Seat.Seat_1; Seat_2; Seat_3 ] ~f:(fun seat -> I.set_life t seat 55);
+  let warden = start_life_chain t in
+  let birds () =
+    List.count (I.battlefield t) ~f:(fun obj ->
+      obj.is_token && Seat.equal obj.controller owner)
+  in
+  let rec run n =
+    if n = 0 then failwithf "No draw after %d Birds" (birds ()) ();
+    match Cr_engine.advance t with
+    | Finished (Draw_loop_detected _) ->
+      assert (Poly.equal kind `Mandatory || other);
+      assert (birds () > 1);
+      assert (I.life t Seat_0 > 41)
+    | Finished (Winner Seat_0) when Poly.equal kind `Lethal ->
+      [%test_eq: int] 55 (birds ())
+    | Needs_decision { seat; prompt = Priority _; _ } ->
+      I.check_hidden_info_invariant t;
+      if List.is_empty (I.stack_entries t)
+      then (
+        match kind with
+        | `Once -> [%test_eq: int] 1 (birds ())
+        | `Bound limit | `Bound_amount limit | `Bound_life limit ->
+          [%test_eq: int] limit (birds ())
+        | `Optional -> [%test_eq: int] 55 (birds ())
+        | `Respond ->
+          [%test_eq: Zone.t] Graveyard warden.zone;
+          (* The Warden trigger already on the stack survives removal. *)
+          [%test_eq: int] 4 (birds ())
+        | `Draw -> assert (not (I.is_alive t Seat_0))
+        | _ -> failwith "Lost a mandatory trigger")
+      else (
+        (match response with
+         | Some spell
+           when Seat.equal seat Seat_0 && birds () = 3 && Zone.equal spell.zone Hand ->
+           cast t seat spell ~target:(Permanent warden.id)
+         | _ ->
+           (* A rejected input cannot reset the recurrence history. *)
+           if other && Seat.equal seat Seat_0
+           then
+             assert (
+               Result.is_error (Cr_engine.apply_action t seat (Choose_option_indices [])));
+           pass t seat);
+        run (n - 1))
+    | Needs_decision
+        { seat; prompt = Choose_options { options = [ "Accept"; "Decline" ]; _ }; _ }
+      when Poly.equal kind `Optional ->
+      act t seat (Choose_option_indices [ (if birds () < 55 then 0 else 1) ]);
+      run (n - 1)
+    | result ->
+      raise_s [%message "Unexpected decision" (result : Engine_intf.Step_result.t)]
+  in
+  run 850
+;;
+
+let%test_unit "R43, CR 104.4b. An expanding Bird loop draws across either controller" =
+  List.iter [ `Mandatory; `Other ] ~f:bird_chain
+;;
+
+let%test_unit "R43. Token count thresholds, optional exits and responses remain \
+               observable"
+  =
+  List.iter
+    [ `Bound 49; `Bound 55; `Bound_life 55; `Bound_amount 55; `Once; `Optional; `Respond ]
+    ~f:bird_chain
+;;
+
+let%test_unit "R43. Lethal damage and finite libraries outrank repetition" =
+  List.iter [ `Lethal; `Draw ] ~f:bird_chain
+;;
+
+let%test_unit "Law 5. R43 distinguishes bounded progress from mandatory recurrence" =
+  let open Quickcheck in
+  let generator =
+    let open Generator.Let_syntax in
+    let%map distance = Int.gen_incl 44 62
+    and team = Bool.quickcheck_generator
+    and bounded = Bool.quickcheck_generator in
+    distance, team, bounded
+  in
+  let shrinker =
+    Shrinker.create (fun (distance, team, bounded) ->
+      Sequence.of_list
+        ((if distance > 1
+          then [ distance / 2, team, bounded; distance - 1, team, bounded ]
+          else [])
+         @ if team then [ distance, false, bounded ] else []))
+  in
+  test
+    ~seed:(`Deterministic "R43 finite progress")
+    ~trials:12
+    ~shrinker
+    ~sexp_of:[%sexp_of: int * bool * bool]
+    generator
+    ~f:(fun (distance, team, bounded) ->
+      power_countdown ~team (distance + 3);
+      bird_chain
+        (if bounded then `Bound distance else if team then `Other else `Mandatory))
+;;

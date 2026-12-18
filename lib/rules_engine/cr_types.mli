@@ -157,6 +157,10 @@ module Mana_pool : sig
   [@@deriving sexp, compare, equal]
 
   val empty : unit -> t
+
+  (** Restore all mutable fields in place, preserving references held by observers. *)
+  val restore : t -> from:t -> unit
+
   val copy : t -> t
   val total : t -> int
   val add : ?retention:retention -> t -> Mana_symbol.t -> int -> unit
@@ -564,6 +568,9 @@ module Cr_object : sig
     ; mutable stack_exit : stack_exit
     }
   [@@deriving sexp]
+
+  (** Restore all mutable fields in place, preserving references held by observers. *)
+  val restore : t -> from:t -> unit
 
   (** CR 613.7d–g. An attachment, face change or transformation can
       update the timestamp of a permanent without changing its identity. *)

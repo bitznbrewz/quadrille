@@ -4,6 +4,7 @@ open Cr_types
 open Cr_engine_state
 open Cr_engine_eval
 module Dsl = Cr_card_dsl
+module Z = Zone_frame
 
 (* ========================================================================= *)
 (* Trigger Queue & Zone Movement Helpers *)
@@ -171,7 +172,7 @@ let condition_holds t (tr : pending_trigger) =
   check_condition t ~eval:(fun () -> evaluate_battlefield t)
     ~obj:(obj_exn t tr.source.source_id) ~controller:tr.controller
     ~trigger_amount:tr.trigger_amount ~affected_seat:tr.affected_seat
-    ~last_known:tr.source.last_known tr.intervening_if
+    ~last_known:(last_known t tr.source) tr.intervening_if
 ;;
 
 let attachment t (obj : Cr_object.t) =
@@ -180,25 +181,13 @@ let attachment t (obj : Cr_object.t) =
 
 (* Keep the last known battlefield information with the abilities that
    need it. Never look up a later incarnation of the source (CR 608.2h). *)
-let remember_source t (obj : Cr_object.t) ~characteristics ~was_attached_to ~became ~activating =
-  let remember source =
-    if Ids.Card_instance_id.equal obj.id source.source_id && same_source_object t source
-    then (
-      let was_paired_with =
-        Option.map obj.paired_with ~f:(fun id -> id, (obj_exn t id).timestamp)
-      in
-      source.last_known <-
-        Some { characteristics; counters = obj.counters; tapped = obj.tapped
-             ; was_attached_to; was_paired_with; dealt_damage_this_turn = obj.dealt_damage_this_turn
-             ; chosen_mode = obj.chosen_mode; became })
-  in
+let iter_sources t ~f:remember =
   let remember_trigger tr =
     remember tr.source;
     match tr.subject with
     | Some (Event_permanent subject) -> remember subject
     | _ -> ()
   in
-  Option.iter activating ~f:remember;
   List.iter t.pending_triggers ~f:remember_trigger;
   List.iter t.delayed_triggers ~f:(fun delayed -> remember_trigger delayed.trigger);
   List.iter t.play_permissions ~f:(fun grant ->
@@ -214,9 +203,53 @@ let remember_source t (obj : Cr_object.t) ~characteristics ~was_attached_to ~bec
     | Spell _ -> ()
   in
   List.iter t.stack ~f:remember_item;
-  (* The resolving ability is already off the stack. Later instructions
-     may still need the source's last characteristics or immediate destination. *)
+  (* The resolving ability is already off the stack. Later instructions may still need the
+     source's last characteristics or immediate destination. *)
   Option.iter t.resolving_stack_context ~f:(fun ctx -> remember_item ctx.resolving)
+;;
+
+(* Timestamps identify visits, including different visits by one physical card. Keep one
+   immutable snapshot for all uses of the same source. This also preserves last-known
+   information across a serialized continuation. *)
+let remember_source
+  t
+  (obj : Cr_object.t)
+  ~characteristics
+  ~was_attached_to
+  ~became
+  ~activating
+  =
+  let remember source =
+    if Ids.Card_instance_id.equal obj.id source.source_id
+       && same_source_object t source
+       && not (Map.mem t.source_history obj.timestamp)
+    then (
+      let was_paired_with =
+        Option.map obj.paired_with ~f:(fun id -> id, (obj_exn t id).timestamp)
+      in
+      let data =
+        { characteristics
+        ; counters = obj.counters
+        ; tapped = obj.tapped
+        ; was_attached_to
+        ; was_paired_with
+        ; dealt_damage_this_turn = obj.dealt_damage_this_turn
+        ; chosen_mode = obj.chosen_mode
+        ; became
+        }
+      in
+      t.source_history <- Map.set t.source_history ~key:obj.timestamp ~data)
+  in
+  Option.iter activating ~f:remember;
+  iter_sources t ~f:remember
+;;
+
+let prune_source_history t =
+  if (not (Map.is_empty t.source_history)) && Option.is_none t.pending_continuation
+  then (
+    let live = ref Int.Set.empty in
+    iter_sources t ~f:(fun source -> live := Set.add !live source.source_timestamp);
+    t.source_history <- Map.filter_keys t.source_history ~f:(Set.mem !live))
 ;;
 
 let fire_matching_triggers
@@ -616,80 +649,151 @@ let entered t (obj : Cr_object.t) ~was_cast =
     | _ -> ())
 ;;
 
-type battlefield_entry =
-  { obj : Cr_object.t
-  ; entering_controller : Seat.t
-  ; place : unit -> unit
-  ; fire : unit -> unit
-  }
+(* CR 603.6a, 613.7m. Prepare replacements for every entrant, then
+   collect relative timestamps. Nothing enters until the group is ready. *)
+let place_entries t entries =
+  let object_of (entry : Z.entry) = obj_exn t entry.request.card in
+  graveyard_departures t (List.map entries ~f:object_of);
+  List.iter entries ~f:(fun entry ->
+    let obj = object_of entry in
+    unlink_from_zone t obj;
+    obj.exiled_by <- None;
+    if Option.is_some entry.back_face then obj.copy_of <- entry.back_face;
+    obj.chosen_mode <- entry.chosen_mode;
+    obj.zone <- Battlefield;
+    obj.stack_exit <- Normal;
+    obj.controller <- entry.entering_controller;
+    obj.visibility <- (if obj.face_down then Only [ obj.controller ] else Public);
+    obj.timestamp <- next_ts t;
+    obj.tapped <- entry.tapped;
+    obj.entered_this_turn <- true;
+    obj.summoning_sick <- true;
+    obj.attached_to <- entry.request.attach_to;
+    List.iter entry.extra_counters ~f:(fun (k, n) -> Cr_object.add_counters obj k n);
+    t.battlefield <- obj.id :: t.battlefield);
+  List.iter entries ~f:(fun entry -> apply_entry_control t (object_of entry));
+  List.iter entries ~f:(fun entry -> entered t (object_of entry) ~was_cast:entry.was_cast)
+;;
 
-let rec prepare_battlefield_entry
-  t
-  (obj : Cr_object.t)
-  ~controller
-  ~attach_to
-  ?(force_tapped = false)
-  ?(back_land : Dsl.Face_def.land_face option)
-  ?(controller_chosen = false)
-  ~ready
-  ()
-  =
-  (* CR 712.9. Choose the face before applying entry replacements. The
-     actual card still has its front face in the source zone. *)
+let describe_entry t (entry : Z.entry) =
+  let id = entry.request.card in
+  sprintf "%s (#%d)" (Cr_object.name (obj_exn t id)) (Ids.Card_instance_id.to_int id)
+;;
+
+let rec order_entries t (order : Z.entry_order) =
+  match order.groups with
+  | [] -> place_entries t (List.rev order.ordered_rev)
+  | (seat, group) :: groups ->
+    let order = { order with groups } in
+    (match group with
+     | [] | [ _ ] ->
+       order_entries
+         t
+         { order with ordered_rev = List.rev_append group order.ordered_rev }
+     | _ ->
+       let question = "Order your entering permanents by timestamp, oldest first." in
+       choose_order
+         t
+         seat
+         (question_with_prior order.announced question)
+         group
+         ~describe:(describe_entry t)
+         (Zone_choice (Order_entries (order, seat, group))))
+;;
+
+let rec prepare_entries t (batch : Z.batch) =
+  if not (defer_if_suspended t (Zone_step (Prepare_entries batch)))
+  then (
+    match batch.remaining with
+    | request :: remaining ->
+      prepare_entry t { batch with remaining } request ~controller_chosen:false
+    | [] ->
+      (match List.rev batch.prepared_rev with
+       | [] -> ()
+       | [ _ ] as entries -> place_entries t entries
+       | entries ->
+         let groups =
+           List.map (apnap_order_in_game t ~active:t.active_seat) ~f:(fun seat ->
+             ( seat
+             , List.filter entries ~f:(fun entry ->
+                 Seat.equal entry.entering_controller seat) ))
+         in
+         order_entries t { groups; announced = []; ordered_rev = [] }))
+
+and finish_entry t (batch : Z.batch) entry =
+  prepare_entries t { batch with prepared_rev = entry :: batch.prepared_rev }
+
+and prepare_entry t batch (request : Z.entrant) ~controller_chosen =
+  let { Z.card; controller; attach_to; force_tapped; back_land } = request in
+  let obj = obj_exn t card in
+  (* CR 712.9. Choose the face before applying entry replacements. The actual card still
+     has its front face in the source zone. *)
   let face =
     match back_land with
     | None -> Cr_object.current_face obj
     | Some side ->
       let subtypes = List.map side.land_types ~f:(fun ty -> Subtype.Basic ty) in
-      Printed_characteristics.of_oracle ~subtypes
+      Printed_characteristics.of_oracle
+        ~subtypes
         (Dsl.Face_def.land_oracle (off_battlefield_face obj) side)
   in
   let entrant =
-    evaluate_entry t
-      { obj with zone = Battlefield; controller; timestamp = t.next_timestamp
-               ; attached_to = attach_to; copy_of = Some face }
+    evaluate_entry
+      t
+      { obj with
+        zone = Battlefield
+      ; controller
+      ; timestamp = t.next_timestamp
+      ; attached_to = attach_to
+      ; copy_of = Some face
+      }
   in
   let def = active_rules t entrant in
-  let etb_cond = match back_land with None -> def.land_etb | Some side -> side.etb in
+  let etb_cond =
+    match back_land with
+    | None -> def.land_etb
+    | Some side -> side.etb
+  in
   let eff_types, removed = entrant.types, entrant.abilities_removed in
   let etb_cond = if removed then Dsl.Land_etb_condition.Always_untapped else etb_cond in
   let eval = evaluate_battlefield t in
   let base_tapped =
     force_tapped
-    || (match etb_cond with
-      | Always_untapped | Untapped_if_reveal _ | Shock_pay_2_life | Bolt_pay_3_life -> false
-      | Always_tapped -> true
-      | Untapped_if_two_or_more_opponents ->
-        List.length (opponents_in_game t controller) < 2
-      | Untapped_if_two_or_more_other_lands ->
-        Map.count eval ~f:(fun ev ->
-          Seat.equal ev.controller controller && Evaluated_characteristics.is_land ev)
-        < 2
-      | Untapped_if_two_or_fewer_other_lands ->
-        Map.count eval ~f:(fun ev ->
-          Seat.equal ev.controller controller && Evaluated_characteristics.is_land ev)
-        > 2
-      | Untapped_if_controls_basic_type reqs ->
-        not
-          (Map.exists eval ~f:(fun ev ->
-             Seat.equal ev.controller controller
-             && List.exists reqs ~f:(fun blt ->
-               Evaluated_characteristics.has_basic_land_type ev blt)))
-      | Untapped_if_two_or_more_basic_lands ->
-        Map.count eval ~f:(fun ev ->
-          Seat.equal ev.controller controller
-          && Evaluated_characteristics.is_land ev
-          && ev.is_basic)
-        < 2
-      | Untapped_if_three_or_more_other_islands ->
-        Map.count eval ~f:(fun ev ->
-          Seat.equal ev.controller controller
-          && Evaluated_characteristics.has_basic_land_type ev Island)
-        < 3)
+    ||
+    match etb_cond with
+    | Always_untapped | Untapped_if_reveal _ | Shock_pay_2_life | Bolt_pay_3_life -> false
+    | Always_tapped -> true
+    | Untapped_if_two_or_more_opponents ->
+      List.length (opponents_in_game t controller) < 2
+    | Untapped_if_two_or_more_other_lands ->
+      Map.count eval ~f:(fun ev ->
+        Seat.equal ev.controller controller && Evaluated_characteristics.is_land ev)
+      < 2
+    | Untapped_if_two_or_fewer_other_lands ->
+      Map.count eval ~f:(fun ev ->
+        Seat.equal ev.controller controller && Evaluated_characteristics.is_land ev)
+      > 2
+    | Untapped_if_controls_basic_type reqs ->
+      not
+        (Map.exists eval ~f:(fun ev ->
+           Seat.equal ev.controller controller
+           && List.exists reqs ~f:(fun blt ->
+             Evaluated_characteristics.has_basic_land_type ev blt)))
+    | Untapped_if_two_or_more_basic_lands ->
+      Map.count eval ~f:(fun ev ->
+        Seat.equal ev.controller controller
+        && Evaluated_characteristics.is_land ev
+        && ev.is_basic)
+      < 2
+    | Untapped_if_three_or_more_other_islands ->
+      Map.count eval ~f:(fun ev ->
+        Seat.equal ev.controller controller
+        && Evaluated_characteristics.has_basic_land_type ev Island)
+      < 3
   in
   let was_cast = Zone.equal obj.zone Stack in
-  (* A payment or reveal only avoids this land's own tap instruction.
-     Keep any independent tap from the putting effect or a replacement. *)
+  (* A payment or reveal only avoids this land's own tap instruction. Keep any independent
+     tap from the putting effect or a replacement. *)
   let rules = collect_replacement_rules t ~entrant:(obj.id, entrant) () in
   let etb_ev =
     Cr_replacement.Event_kind.Enters_battlefield
@@ -702,146 +806,135 @@ let rec prepare_battlefield_entry
   in
   let tapped_for_other_reason, final_ctrl, extra_counters =
     match Cr_replacement.apply ~rules etb_ev with
-    | Proceed { event = Enters_battlefield { tapped; controller; extra_counters; _ }; _ } ->
-      tapped, controller, extra_counters
+    | Proceed { event = Enters_battlefield { tapped; controller; extra_counters; _ }; _ }
+      -> tapped, controller, extra_counters
     | _ -> base_tapped, controller, []
   in
-  let chosen_mode = ref None in
-  let place ~tapped () =
-    unlink_from_zone t obj;
-    obj.exiled_by <- None;
-    if Option.is_some back_land then obj.copy_of <- Some face;
-    obj.chosen_mode <- !chosen_mode;
-    obj.zone <- Battlefield;
-    obj.stack_exit <- Normal;
-    obj.controller <- final_ctrl;
-    obj.visibility <- (if obj.face_down then Only [ final_ctrl ] else Public);
-    obj.timestamp <- next_ts t;
-    obj.tapped <- tapped || tapped_for_other_reason;
-    obj.entered_this_turn <- true;
-    obj.summoning_sick <- true;
-    obj.attached_to <- attach_to;
-    List.iter extra_counters ~f:(fun (k, n) -> Cr_object.add_counters obj k n);
-    t.battlefield <- obj.id :: t.battlefield
+  let entry : Z.entry =
+    { request
+    ; entering_controller = final_ctrl
+    ; back_face = Option.some_if (Option.is_some back_land) face
+    ; was_cast
+    ; tapped = tapped_for_other_reason
+    ; extra_counters
+    ; chosen_mode = None
+    }
   in
-  let finish_entry () = entered t obj ~was_cast in
-  let enter ~tapped = ready { obj; entering_controller = final_ctrl; place = place ~tapped; fire = finish_entry } in
+  (* CR 616.1b, 616.1f. The chosen controller determines subsequent replacements. *)
   let replacement = Entry obj.id in
-  (* CR 614.12a–b, 119.4. Pay before this land can see the loss. Check
-     affordability when presenting each choice, including a batch of lands. *)
-  let offer_payment amount =
-    after_choice t (fun () ->
-      let p = player t final_ctrl in
-      let can_pay =
-        p.alive && p.life >= amount
-        && match Cr_replacement.apply ~rules (Lose_life { seat = final_ctrl; amount }) with
-           | Proceed _ -> true
-           | Prevented _ -> false
-      in
-      if not can_pay then enter ~tapped:true
-      else (
-        let pay =
-          if tapped_for_other_reason then sprintf "Pay %d life (still enters tapped)" amount
-          else sprintf "Pay %d life to enter untapped" amount
-        in
-        choose_one ~replacement t final_ctrl entrant.name [ "Enter tapped"; pay ] (fun i ->
-          if i = 1 then lose_life t final_ctrl amount ~reason:entrant.name ~is_payment:true ();
-          enter ~tapped:(i <> 1))))
-  in
-  let resolve_land_entry () =
-    match etb_cond with
-    | Shock_pay_2_life -> offer_payment 2
-    | Bolt_pay_3_life -> offer_payment 3
-    | Untapped_if_reveal types ->
-      after_choice t (fun () ->
-        let eligible =
-          List.filter (player t final_ctrl).hand ~f:(fun id ->
-            let card = obj_exn t id in
-            not (Ids.Card_instance_id.equal id obj.id)
-            && Eval_filter.matches (filter_context t ~eval ~controller:final_ctrl ~source:obj)
-                 (And [ Has_type Land; Or (List.map types ~f:(fun ty ->
-                          Object_filter.Has_basic_land_type ty)) ])
-                 card (characteristics t card))
-        in
-        let prompt = if tapped_for_other_reason then "reveal a card? (still enters tapped)"
-                     else "reveal a card to enter untapped?" in
-        choose_cards ~replacement t final_ctrl (entrant.name ^ " — " ^ prompt)
-          ~min:0 ~max:1 eligible (fun selected ->
-            List.iter selected ~f:(fun id ->
-              let card = obj_exn t id in
-              if not (Card.Visibility.equal card.visibility Public) then (
-                t.entry_reveals <- (id, card.timestamp, card.visibility) :: t.entry_reveals;
-                card.visibility <- Public));
-            enter ~tapped:(List.is_empty selected)))
-    | _ -> enter ~tapped:false
-  in
-  (* CR 616.1b, 616.1f. The chosen controller determines which other
-     replacements apply and who makes any subsequent entry choices. *)
-  if not controller_chosen && not removed
+  if (not controller_chosen)
+     && (not removed)
      && List.mem def.statics Enters_under_opp_control ~equal:Dsl.Static_def.equal
   then (
     let opponents = opponents_in_game t controller in
-    after_choice t (fun () ->
-      choose_one ~replacement t controller "Choose the entering permanent's controller"
-        (List.map opponents ~f:Seat.to_string) (fun i ->
-          prepare_battlefield_entry t obj ~controller:(List.nth_exn opponents i)
-            ~controller_chosen:true ~attach_to ~force_tapped ?back_land ~ready ())))
-  else
+    choose_one
+      ~replacement
+      t
+      controller
+      "Choose the entering permanent's controller"
+      (List.map opponents ~f:Seat.to_string)
+      (Zone_choice (Entry_controller (batch, request, opponents))))
+  else (
     match if removed then None else Dsl.Static_def.entry_choices def.statics with
-    | None -> resolve_land_entry ()
+    | None -> land_entry t batch entry etb_cond entrant.name
     | Some options ->
-      after_choice t (fun () ->
-        choose_one ~replacement t final_ctrl entrant.name options (fun i ->
-          chosen_mode := Some i;
-          resolve_land_entry ()))
+      choose_one
+        ~replacement
+        t
+        final_ctrl
+        entrant.name
+        options
+        (Zone_choice (Entry_mode (batch, entry, etb_cond, entrant.name))))
+
+and land_entry t batch (entry : Z.entry) (cond : Dsl.Land_etb_condition.t) name =
+  let obj = obj_exn t entry.request.card in
+  let replacement = Entry obj.id in
+  let seat = entry.entering_controller in
+  let p = player t seat in
+  (* CR 614.12a–b, 119.4. Check affordability just before asking. Paying does not remove
+     any independent effect making this land enter tapped. *)
+  match cond with
+  | Shock_pay_2_life | Bolt_pay_3_life ->
+    let amount =
+      match cond with
+      | Shock_pay_2_life -> 2
+      | _ -> 3
+    in
+    let can_pay =
+      p.alive
+      && p.life >= amount
+      &&
+      match
+        Cr_replacement.apply
+          ~rules:(collect_replacement_rules t ())
+          (Lose_life { seat; amount })
+      with
+      | Proceed _ -> true
+      | Prevented _ -> false
+    in
+    if not can_pay
+    then finish_entry t batch { entry with tapped = true }
+    else (
+      let pay =
+        if entry.tapped
+        then sprintf "Pay %d life (still enters tapped)" amount
+        else sprintf "Pay %d life to enter untapped" amount
+      in
+      choose_one
+        ~replacement
+        t
+        seat
+        name
+        [ "Enter tapped"; pay ]
+        (Zone_choice (Entry_life (batch, entry, name, amount))))
+  | Untapped_if_reveal types ->
+    let ctx =
+      filter_context t ~eval:(evaluate_battlefield t) ~controller:seat ~source:obj
+    in
+    let eligible =
+      List.filter p.hand ~f:(fun id ->
+        let card = obj_exn t id in
+        (not (Ids.Card_instance_id.equal id obj.id))
+        && Eval_filter.matches
+             ctx
+             (And
+                [ Has_type Land
+                ; Or (List.map types ~f:(fun ty -> Object_filter.Has_basic_land_type ty))
+                ])
+             card
+             (characteristics t card))
+    in
+    let prompt =
+      if entry.tapped
+      then "reveal a card? (still enters tapped)"
+      else "reveal a card to enter untapped?"
+    in
+    if List.is_empty eligible
+    then finish_entry t batch { entry with tapped = true }
+    else
+      choose_cards
+        ~replacement
+        t
+        seat
+        (name ^ " — " ^ prompt)
+        ~min:0
+        ~max:1
+        eligible
+        (Zone_choice (Entry_reveal (batch, entry, eligible)))
+  | _ -> finish_entry t batch entry
 ;;
 
-let enter_battlefield_object t obj ~controller ?attach_to ?force_tapped ?back_land () =
-  prepare_battlefield_entry t obj ~controller ~attach_to ?force_tapped ?back_land
-    ~ready:(fun entry ->
-      graveyard_departures t [ entry.obj ];
-      entry.place ();
-      apply_entry_control t entry.obj;
-      entry.fire ()) ()
+let enter_battlefield_object t (obj : Cr_object.t) ~controller ?attach_to ?(force_tapped = false) ?back_land () =
+  let request : Z.entrant = { card = obj.id; controller; attach_to; force_tapped; back_land } in
+  prepare_entries t { prepared_rev = []; remaining = [ request ] }
 ;;
 
-(* CR 603.6a. No member of a simultaneous group is present to see the
-   payments. Once all choices finish, each sees every entry in the group. *)
-let enter_battlefield_batch t ?force_tapped objects =
-  (* CR 613.7m. Entry replacements can change the controller.
-     Collect each controller's relative timestamps before placing any
-     object. All the entrants see the same battlefield when they trigger. *)
-  let describe entry =
-    sprintf "%s (#%d)" (Cr_object.name entry.obj) (Ids.Card_instance_id.to_int entry.obj.id)
+let enter_battlefield_batch t ?(force_tapped = false) objects =
+  let remaining =
+    List.map objects ~f:(fun ((obj : Cr_object.t), controller, attach_to) ->
+      { Z.card = obj.id; controller; attach_to; force_tapped; back_land = None })
   in
-  let rec order entries announced ordered = function
-    | [] ->
-      let entries = List.rev ordered in
-      graveyard_departures t (List.map entries ~f:(fun entry -> entry.obj));
-      List.iter entries ~f:(fun entry -> entry.place ());
-      List.iter entries ~f:(fun entry -> apply_entry_control t entry.obj);
-      List.iter entries ~f:(fun entry -> entry.fire ())
-    | seat :: rest ->
-      let group = List.filter entries ~f:(fun entry -> Seat.equal entry.entering_controller seat) in
-      let question = "Order your entering permanents by timestamp, oldest first." in
-      choose_order t seat (question_with_prior announced question) group ~describe (fun chosen ->
-        let announced =
-          match chosen with
-          | [] | [ _ ] -> announced
-          | _ ->
-            sprintf "%s ordered %s." (Seat.to_string seat)
-              (String.concat ~sep:", " (List.map chosen ~f:describe)) :: announced
-        in
-        order entries announced (List.rev_append chosen ordered) rest)
-  in
-  let rec prepare rev_entries = function
-    | [] ->
-      order (List.rev rev_entries) [] [] (apnap_order_in_game t ~active:t.active_seat)
-    | (obj, controller, attach_to) :: rest ->
-      prepare_battlefield_entry t obj ~controller ~attach_to ?force_tapped
-        ~ready:(fun entry -> prepare (entry :: rev_entries) rest) ()
-  in
-  prepare [] objects
+  prepare_entries t { prepared_rev = []; remaining }
 ;;
 
 let enter_battlefield_together t ?force_tapped objects =
@@ -874,51 +967,66 @@ let leaving_battlefield t ~before (obj : Cr_object.t) =
 
 (* CR 303.4f. Enchant restrictions apply on entry and while attached.
    Choosing what a returning Aura enchants does not target it. *)
-let return_exiled_cards t cards =
-  (* Choose in APNAP order before any of these cards enters. A returning
-     Aura cannot enchant a creature returning with it (CR 303.4f-g). *)
-  let auras =
-    List.concat_map (apnap_order_in_game t ~active:t.active_seat) ~f:(fun seat ->
-      List.filter_map cards ~f:(fun (card : Cr_object.t) ->
-        if Seat.equal seat card.owner
-        then
-          Option.map (Dsl.Spell.enchant (lookup_def t (off_battlefield_face card)).spell) ~f:(fun spec ->
-            card, spec)
-        else None))
-  in
-  List.iter cards ~f:(fun card -> card.exiled_by <- None);
-  let enter attachments =
-    List.filter_map cards ~f:(fun card ->
-      let attach_to = Map.find attachments card.id in
-      if Option.is_some attach_to
-         || Option.is_none (Dsl.Spell.enchant (lookup_def t (off_battlefield_face card)).spell)
-      then Some (card, card.owner, attach_to)
-      else None)
-    |> enter_battlefield_batch t
-  in
-  let rec select attachments = function
-    | [] -> enter attachments
-    | ((card : Cr_object.t), spec) :: rest ->
+let rec return_auras t (returns : Z.aura_returns) =
+  if not (defer_if_suspended t (Zone_step (Return_auras returns)))
+  then (
+    match returns.auras with
+    | [] ->
+      List.filter_map returns.cards ~f:(fun id ->
+        let card = obj_exn t id in
+        let attach_to = Map.find returns.attachments id in
+        if Option.is_some attach_to
+           || Option.is_none
+                (Dsl.Spell.enchant (lookup_def t (off_battlefield_face card)).spell)
+        then Some (card, card.owner, attach_to)
+        else None)
+      |> enter_battlefield_batch t
+    | (id, spec) :: auras ->
+      let card = obj_exn t id in
       let candidates =
         Map.filteri (evaluate_battlefield t) ~f:(fun ~key:id ~data:ev ->
           matches_permanent t ~caster:card.owner ~source:card spec (obj_exn t id) ev)
         |> Map.keys
       in
+      let returns = { returns with auras } in
       (match candidates with
-       | [] -> select attachments rest
+       | [] -> return_auras t returns
        | _ ->
-         choose_cards ~replacement:(Entry card.id) t card.owner
+         choose_cards
+           ~replacement:(Entry id)
+           t
+           card.owner
            ("Choose what " ^ Cr_object.physical_name card ^ " enchants")
-           ~min:1 ~max:1 candidates (fun ids ->
-             let target = List.hd_exn ids in
-             select (Map.set attachments ~key:card.id ~data:target) rest))
-  in
-  after_choice t (fun () -> select Ids.Card_instance_id.Map.empty auras)
+           ~min:1
+           ~max:1
+           candidates
+           (Zone_choice (Aura_attachment (returns, id, candidates)))))
 ;;
 
-(* CR 610.3, 111.8. Return the surviving cards together, including
-   when Grasp leaves the game along with its owner (CR 800.4a).
-   Each owner makes entry choices in APNAP order (CR 616.1). *)
+let return_exiled_cards t cards =
+  (* CR 303.4f–g. Choose before any of the cards enter. *)
+  let auras =
+    List.concat_map (apnap_order_in_game t ~active:t.active_seat) ~f:(fun seat ->
+      List.filter_map cards ~f:(fun (card : Cr_object.t) ->
+        if Seat.equal seat card.owner
+        then
+          Option.map
+            (Dsl.Spell.enchant (lookup_def t (off_battlefield_face card)).spell)
+            ~f:(fun spec -> card.id, spec)
+        else None))
+  in
+  List.iter cards ~f:(fun card -> card.exiled_by <- None);
+  return_auras
+    t
+    { cards = List.map cards ~f:(fun card -> card.id)
+    ; auras
+    ; attachments = Ids.Card_instance_id.Map.empty
+    }
+;;
+
+(* CR 610.3, 111.8. Return the surviving cards together, including when Grasp leaves the
+   game along with its owner (CR 800.4a). Each owner makes entry choices in APNAP order
+   (CR 616.1). *)
 let return_linked_exiles t sources =
   if not (List.is_empty sources) then
     apnap_order_in_game t ~active:t.active_seat
@@ -1000,10 +1108,9 @@ let move_one
   then (
     match t.resolving_stack_context with
     | Some context when not (Seat.equal context.resolving.controller obj.owner) ->
-      context.deeds_rev
-      <- Event.Resolution_deed.Removed_permanent
-           { victim = obj.owner; card_name = Cr_object.physical_name obj }
-         :: context.deeds_rev
+      let deed = Event.Resolution_deed.Removed_permanent
+          { victim = obj.owner; card_name = Cr_object.physical_name obj } in
+      t.resolving_stack_context <- Some { context with deeds_rev = deed :: context.deeds_rev }
     | _ -> ());
   if leaving_bf
   then (
@@ -1123,8 +1230,7 @@ let hidden_commander t seat =
 (* CR 101.4, 903.9. Gather the decisions before a simultaneous event. A
    later player knows earlier public choices, but not cards in hidden zones.
    Both the public-zone SBA and hand/library replacement use the owner. *)
-let ask_commander_destination ?(revealed = false) t ~during_sba announced (obj : Cr_object.t) zone finish =
-  let hidden = not revealed && (Zone.equal obj.zone Hand || Zone.equal obj.zone Library) in
+let ask_commander_destination t ~hidden ~during_sba announced (obj : Cr_object.t) zone decision =
   let name = Cr_object.physical_name obj in
   let dest = Zone.to_string zone in
   let question, alternative =
@@ -1136,75 +1242,88 @@ let ask_commander_destination ?(revealed = false) t ~during_sba announced (obj :
       sprintf "Move %s to the command zone instead of your %s?" name dest, "Put into " ^ dest
   in
   choose_one ~suspend_sbas:true t obj.owner (question_with_prior announced question)
-    [ "Command zone"; alternative ] (fun i ->
-      let announced =
-        if hidden then announced
-        else
-          sprintf "%s chose %s for %s." (Seat.to_string obj.owner)
-            (if i = 0 then "command zone" else dest) name :: announced
-      in
-      finish announced (i = 0))
+    [ "Command zone"; alternative ] (Zone_choice decision)
 ;;
 
-let choose_command_zones t ~revealed candidates finish =
-  let rec collect announced selected = function
-    | [] -> finish (List.rev selected)
-    | (obj, zone) :: rest ->
-      ask_commander_destination ~revealed t ~during_sba:false announced obj zone (fun announced return ->
-        collect announced (if return then obj :: selected else selected) rest)
-  in
-  match candidates with
-  | [] -> finish []
-  | _ ->
-    let ordered = List.concat_map (apnap_order_in_game t ~active:t.active_seat) ~f:(fun seat ->
-      List.filter candidates ~f:(fun ((obj : Cr_object.t), _) -> Seat.equal seat obj.owner))
-    in
-    collect [] [] ordered
+let commander_notice (obj : Cr_object.t) zone return =
+  sprintf
+    "%s chose %s for %s."
+    (Seat.to_string obj.owner)
+    (if return then "command zone" else Zone.to_string zone)
+    (Cr_object.physical_name obj)
 ;;
 
-(* CR 404.3, 101.4b. Only cards arriving in the same graveyard count.
-   Offer the former insertion order first. Collect all owners' choices
-   before moving anything or creating a trigger for the event. *)
-let graveyard_cards moves seat =
-  List.filter_map moves ~f:(fun ((obj : Cr_object.t), zone) ->
-    Option.some_if (Zone.equal zone Graveyard && not obj.is_token && Seat.equal seat obj.owner) obj)
+(* CR 404.3, 101.4b. Only cards arriving in the same graveyard count. Offer the former
+   insertion order first. Collect all owners' choices before moving anything or creating a
+   trigger for the event. *)
+let graveyard_cards t moves seat =
+  List.filter_map moves ~f:(fun (id, zone) ->
+    let obj = obj_exn t id in
+    Option.some_if
+      (Zone.equal zone Graveyard && (not obj.is_token) && Seat.equal seat obj.owner)
+      id)
 ;;
 
-let ask_graveyard_order t seat announced cards finish =
-  let describe (obj : Cr_object.t) =
-    sprintf "%s (#%d)" (Cr_object.physical_name obj) (Ids.Card_instance_id.to_int obj.id)
-  in
+let graveyard_label t id =
+  sprintf
+    "%s (#%d)"
+    (Cr_object.physical_name (obj_exn t id))
+    (Ids.Card_instance_id.to_int id)
+;;
+
+let ask_graveyard_order t seat announced cards decision =
   let question = "Order your cards in the graveyard, top first." in
-  choose_order t seat (question_with_prior announced question) (List.rev cards) ~describe
-    (fun chosen ->
-      (* CR 400.6, 708.9. The owner can inspect a departing card now.
-         Other players see its face only as it changes zones. *)
-      let public_label (obj : Cr_object.t) =
-        if obj.face_down then sprintf "Face-down creature (#%d)" (Ids.Card_instance_id.to_int obj.id)
-        else describe obj
-      in
-      let notice = sprintf "%s ordered %s." (Seat.to_string seat)
-        (String.concat ~sep:", " (List.map chosen ~f:public_label)) in
-      finish (notice :: announced) (seat, List.map chosen ~f:(fun obj -> obj.id)))
+  choose_order
+    t
+    seat
+    (question_with_prior announced question)
+    (List.rev cards)
+    ~describe:(graveyard_label t)
+    (Zone_choice decision)
 ;;
 
-let choose_graveyard_orders ?(announced = []) t moves finish =
-  let rec collect announced orders = function
-    | [] -> finish orders
-    | seat :: rest ->
-      (match graveyard_cards moves seat with
-       | [] | [ _ ] -> collect announced orders rest
-       | cards ->
-         ask_graveyard_order t seat announced cards (fun announced order ->
-           collect announced (order :: orders) rest))
+let graveyard_order t seat cards indices =
+  let chosen = select (List.rev cards) indices in
+  (* CR 400.6, 708.9. Other players see a departing face only on the move. *)
+  let public_label id =
+    if (obj_exn t id).face_down
+    then sprintf "Face-down creature (#%d)" (Ids.Card_instance_id.to_int id)
+    else graveyard_label t id
   in
-  match moves with
-  | [] | [ _ ] -> finish []
-  | _ -> collect announced [] (apnap_order_in_game t ~active:t.active_seat)
+  let notice =
+    sprintf
+      "%s ordered %s."
+      (Seat.to_string seat)
+      (String.concat ~sep:", " (List.map chosen ~f:public_label))
+  in
+  notice, (seat, chosen)
 ;;
 
-(* CR 610.3, 303.4f. An Aura returning when Grasp leaves cannot
-   enchant another permanent departing in that same event. *)
+let graveyard_groups t moves =
+  match moves with
+  | [] | [ _ ] -> []
+  | _ ->
+    List.filter_map (apnap_order_in_game t ~active:t.active_seat) ~f:(fun seat ->
+      match graveyard_cards t moves seat with
+      | [] | [ _ ] -> None
+      | cards -> Some (seat, cards))
+;;
+
+let order_graveyards t (round : Z.graveyards) =
+  match round.groups with
+  | [] -> false
+  | (seat, cards) :: groups ->
+    ask_graveyard_order
+      t
+      seat
+      round.announced
+      cards
+      (Graveyard ({ round with groups }, cards));
+    true
+;;
+
+(* CR 610.3, 303.4f. An Aura returning when Grasp leaves cannot enchant another permanent
+   departing in that same event. *)
 let move_group t ~before ?on_departures ?(graveyard_orders = []) moves ~f =
   (* CR 603.10a. Look back before changing ANY member of the group. The
      evaluated map alone cannot restore a departed observer or an attachment. *)
@@ -1238,43 +1357,102 @@ let move_group t ~before ?on_departures ?(graveyard_orders = []) moves ~f =
 
 (* CR 903.9b precedes the move, unlike the graveyard/exile choice. Keep
    every object in its old zone until all owners have answered. *)
+let commit_moves t (batch : Z.moves) graveyard_orders =
+  let moves = List.map batch.cards ~f:(fun (id, zone) -> obj_exn t id, zone) in
+  let before =
+    if List.exists moves ~f:(fun (obj, _) -> Zone.equal obj.zone Battlefield)
+    then evaluate_battlefield t
+    else Ids.Card_instance_id.Map.empty
+  in
+  graveyard_departures
+    t
+    (List.filter_map moves ~f:(fun (obj, zone) ->
+       Option.some_if (not (Zone.equal zone Graveyard)) obj));
+  move_group
+    t
+    ~before
+    ~graveyard_orders
+    moves
+    ~f:(fun ~on_departure ~on_graveyard (obj, to_zone) ->
+      move_one
+        t
+        ~before
+        obj
+        ~to_zone
+        ~to_top:batch.to_top
+        ~is_cost:batch.is_cost
+        ~prepared_destination:to_zone
+        ~on_departure
+        ~on_graveyard
+        ())
+;;
+
+let command_zones t (round : Z.commanders) =
+  match round.candidates with
+  | (id, zone) :: candidates ->
+    let obj = obj_exn t id in
+    let hidden =
+      (not round.moves.revealed)
+      && (Zone.equal obj.zone Hand || Zone.equal obj.zone Library)
+    in
+    ask_commander_destination
+      t
+      ~hidden
+      ~during_sba:false
+      round.announced
+      obj
+      zone
+      (Commander ({ round with candidates }, id, zone, hidden))
+  | [] ->
+    (* CR 404.3, 614.6. Only actual graveyard arrivals need ordering. *)
+    let cards =
+      List.map round.moves.cards ~f:(fun (id, zone) ->
+        let return_commander =
+          List.mem round.selected id ~equal:Ids.Card_instance_id.equal
+        in
+        let rules = collect_replacement_rules t ~return_commander () in
+        id, destination ~rules (obj_exn t id) zone)
+    in
+    let batch = { round.moves with cards } in
+    if not
+         (batch.revealed
+          && order_graveyards
+               t
+               { action = Move batch
+               ; announced = []
+               ; orders = []
+               ; groups = graveyard_groups t cards
+               })
+    then commit_moves t batch []
+;;
+
 let move_cards_internal t ~to_top ~is_cost ~revealed moves =
   let candidates =
     List.filter_map moves ~f:(fun ((obj : Cr_object.t), (zone : Zone.t)) ->
       match obj.zone, zone with
-      | Hand, Library | Library, Hand when not revealed ->
-        Option.map (hidden_commander t obj.owner) ~f:(fun commander -> commander, zone)
+      | (Hand, Library | Library, Hand) when not revealed ->
+        Option.map (hidden_commander t obj.owner) ~f:(fun commander -> commander.id, zone)
       | Hand, Hand | Library, Library -> None
-      | _, (Hand | Library) when obj.is_commander -> Some (obj, zone)
+      | _, (Hand | Library) when obj.is_commander -> Some (obj.id, zone)
       | _ -> None)
-    |> List.dedup_and_sort ~compare:(fun (a, _) (b, _) -> Ids.Card_instance_id.compare a.id b.id)
+    |> List.dedup_and_sort ~compare:(fun (a, _) (b, _) ->
+      Ids.Card_instance_id.compare a b)
   in
-  choose_command_zones t ~revealed candidates (fun returns ->
-    let before =
-      if List.exists moves ~f:(fun ((obj : Cr_object.t), _) -> Zone.equal obj.zone Battlefield)
-      then evaluate_battlefield t
-      else Ids.Card_instance_id.Map.empty
-    in
-    let returning (obj : Cr_object.t) =
-      List.exists returns ~f:(fun o -> Ids.Card_instance_id.equal o.id obj.id)
-    in
-    (* CR 404.3, 614.6. Resolve replacements before the simultaneous
-       event. Only actual graveyard arrivals need ordering. *)
-    let moves =
-      List.map moves ~f:(fun (obj, zone) ->
-        let rules = collect_replacement_rules t ~return_commander:(returning obj) () in
-        obj, destination ~rules obj zone)
-    in
-    let commit graveyard_orders =
-      graveyard_departures t
-        (List.filter_map moves ~f:(fun (obj, zone) -> Option.some_if (not (Zone.equal zone Graveyard)) obj));
-      move_group t ~before ~graveyard_orders moves
-        ~f:(fun ~on_departure ~on_graveyard (obj, to_zone) ->
-          move_one t ~before obj ~to_zone ~to_top ~is_cost
-            ~prepared_destination:to_zone ~on_departure ~on_graveyard ())
-    in
-    if revealed then choose_graveyard_orders t moves commit
-    else commit [])
+  let candidates =
+    match candidates with
+    | [] -> []
+    | _ ->
+      List.concat_map (apnap_order_in_game t ~active:t.active_seat) ~f:(fun seat ->
+        List.filter candidates ~f:(fun (id, _) -> Seat.equal seat (obj_exn t id).owner))
+  in
+  let cards = List.map moves ~f:(fun (obj, zone) -> obj.id, zone) in
+  command_zones
+    t
+    { moves = { cards; to_top; is_cost; revealed }
+    ; candidates
+    ; announced = []
+    ; selected = []
+    }
 ;;
 
 let move_cards t ?(to_top = true) ?(is_cost = false) moves =
@@ -1512,96 +1690,125 @@ let create_token_copy t ~controller face =
 (* Damage, Draw & Payment Execution *)
 (* ========================================================================= *)
 
+let complete_draw t seat ~return_commander =
+  let p = player t seat in
+  match p.library with
+  | [] -> p.drew_from_empty_library <- true
+  | top_id :: rest ->
+    let obj = obj_exn t top_id in
+    if return_commander && obj.is_commander
+    then (
+      ignore (move_object_to_zone t obj ~to_zone:Command () : Zone.t);
+      report_resolution
+        t
+        (sprintf
+           "%s put %s in the command zone instead of drawing it"
+           (Seat.to_string seat)
+           (Cr_object.physical_name obj)))
+    else (
+      p.library <- rest;
+      obj.zone <- Hand;
+      obj.visibility <- Only [ seat ];
+      obj.timestamp <- next_ts t;
+      p.hand <- top_id :: p.hand;
+      p.cards_drawn_this_turn <- p.cards_drawn_this_turn + 1;
+      ignore
+        (emit t (Card_drawn { seat; card_name_private = Cr_object.physical_name obj })
+         : Ids.Event_seq.t);
+      (* Fire draw triggers *)
+      mirror_ring t seat (Core (Draw (Controller, Const 1))) 1;
+      fire_matching_triggers
+        t
+        ~eval:(evaluate_battlefield t)
+        ~affected_seat:(Some seat)
+        ~matches:(fun ctx -> function
+          | Draw_card (who, nth) ->
+            Eval_filter.player ctx who seat
+            && Option.value_map nth ~default:true ~f:(Int.equal p.cards_drawn_this_turn)
+          | _ -> false)
+        ())
+;;
+
 let draw_one t seat =
   let p = player t seat in
-  if p.alive then
-    match p.library with
-    | [] -> p.drew_from_empty_library <- true
-    | top_id :: rest ->
-      let obj = obj_exn t top_id in
-      let draw () =
-        p.library <- rest;
-        obj.zone <- Hand;
-        obj.visibility <- Only [ seat ];
-        obj.timestamp <- next_ts t;
-        p.hand <- top_id :: p.hand;
-        p.cards_drawn_this_turn <- p.cards_drawn_this_turn + 1;
-        ignore
-          (emit t (Card_drawn { seat; card_name_private = Cr_object.physical_name obj })
-           : Ids.Event_seq.t);
-        (* Fire draw triggers *)
-        mirror_ring t seat (Core (Draw (Controller, Const 1))) 1;
-        fire_matching_triggers t ~eval:(evaluate_battlefield t) ~affected_seat:(Some seat)
-          ~matches:(fun ctx -> function
-            | Draw_card (who, nth) ->
-              Eval_filter.player ctx who seat
-              && Option.value_map nth ~default:true ~f:(Int.equal p.cards_drawn_this_turn)
-            | _ -> false) ()
-      in
-      (* CR 121.1, 614.6, 903.9b. Even the presence of a private decision is
-         observable. A normal draw must not give away the commander's position
-         by making the next conditional choice disappear. *)
-      if Option.is_some (hidden_commander t seat)
-      then
-        choose_one ~suspend_sbas:true t seat
-          "If this card is your commander, where should it go?"
-          [ "Draw normally"; "Command zone" ]
-          (fun i ->
-            if i = 1 && obj.is_commander then (
-              ignore (move_object_to_zone t obj ~to_zone:Command () : Zone.t);
-              Option.iter t.resolving_stack_context ~f:(fun context ->
-                context.final_summary <- Some
-                  (sprintf "%s put %s in the command zone instead of drawing it"
-                     (Seat.to_string seat) (Cr_object.physical_name obj))))
-            else draw ())
-      else draw ()
+  if p.alive
+  then
+    if (* CR 121.1, 614.6, 903.9b. Prompt timing must not reveal the commander's position
+          within the hidden hand/library set. *)
+       (not (List.is_empty p.library)) && Option.is_some (hidden_commander t seat)
+    then
+      choose_one
+        ~suspend_sbas:true
+        t
+        seat
+        "If this card is your commander, where should it go?"
+        [ "Draw normally"; "Command zone" ]
+        (Zone_choice Draw_replacement)
+    else complete_draw t seat ~return_commander:false
 ;;
 
-(* CR 121.2, 121.6b. Complete each individual draw and any replacement
-   before looking at the next card. *)
+(* CR 121.2, 121.6b. Complete each individual draw and any replacement before looking at
+   the next card. *)
 let rec draw_cards t seat count =
-  if count > 0 && (player t seat).alive then (
+  if count > 0
+     && (player t seat).alive
+     && not (defer_if_suspended t (Zone_step (Draw_cards (seat, count))))
+  then (
     let empty = List.is_empty (player t seat).library in
     draw_one t seat;
-    if count > 1 && not empty then after_choice t (fun () -> draw_cards t seat (count - 1)))
+    if not empty then draw_cards t seat (count - 1))
 ;;
 
-(* CR 615.5. One damage event may have several additional effects. Choose
-   recipients before changing control. Players can still choose an opponent
-   who is about to lose when state-based actions are next checked. *)
+(* CR 615.5. Choose all recipients before changing control. *)
+let transfer_damage t (round : Z.transfers) =
+  if not (defer_if_suspended t (Zone_step (Transfer round)))
+  then (
+    match round.remaining with
+    | [] ->
+      List.iter (List.rev round.selected) ~f:(fun (seat, id, recipient) ->
+        grant_control
+          t
+          ~source_id:id
+          ~source_controller:seat
+          ~duration:Permanent_indefinite
+          [ id, recipient ])
+    | (seat, id) :: remaining ->
+      let opponents = opponents_in_game t seat in
+      let question =
+        sprintf
+          "Khârn (#%d) — choose an opponent to gain control"
+          (Ids.Card_instance_id.to_int id)
+      in
+      choose_one
+        ~replacement:Damage
+        t
+        seat
+        (question_with_prior round.announced question)
+        (List.map opponents ~f:Seat.to_string)
+        (Zone_choice (Transfer_damage ({ round with remaining }, id, opponents))))
+;;
+
 let damage_side_effects t (effects : Cr_replacement.Side_effect.t list) =
   let order = apnap_order_in_game t ~active:t.active_seat in
-  let transfers = ref [] in
-  let announced = ref [] in
-  List.iter order ~f:(fun seat ->
-    List.iter effects ~f:(function
-      | Transfer_control_to_opponent id when Seat.equal (obj_exn t id).controller seat ->
-        after_choice t (fun () ->
-          let opponents = opponents_in_game t seat in
-          let question = sprintf "Khârn (#%d) — choose an opponent to gain control"
-              (Ids.Card_instance_id.to_int id) in
-          choose_one ~replacement:Damage t seat (question_with_prior !announced question)
-            (List.map opponents ~f:Seat.to_string) (fun i ->
-              let recipient = List.nth_exn opponents i in
-              announced := sprintf "%s chose %s for Khârn (#%d)." (Seat.to_string seat)
-                  (Seat.to_string recipient) (Ids.Card_instance_id.to_int id) :: !announced;
-              transfers := (seat, id, recipient) :: !transfers))
-      | _ -> ()));
-  after_choice t (fun () ->
-    List.iter (List.rev !transfers) ~f:(fun (seat, id, recipient) ->
-      grant_control t ~source_id:id ~source_controller:seat
-        ~duration:Permanent_indefinite [ id, recipient ]));
+  let remaining =
+    List.concat_map order ~f:(fun seat ->
+      List.filter_map effects ~f:(function
+        | Transfer_control_to_opponent id when Seat.equal (obj_exn t id).controller seat
+          -> Some (seat, id)
+        | _ -> None))
+  in
+  transfer_damage t { announced = []; selected = []; remaining };
   List.iter effects ~f:(function
     | Draw_for_prevented_damage { attacker_controller; defender; amount } ->
       List.iter order ~f:(fun seat ->
         if Seat.equal seat attacker_controller || Seat.equal seat defender
-        then after_choice t (fun () -> draw_cards t seat amount))
+        then draw_cards t seat amount)
     | _ -> ())
 ;;
 
-(* CR 510.2, 603.2c. "A creature is dealt damage" aggregates a
-   simultaneous event by recipient. A predicate on a particular source
-   instead observes each source's packet. Prevention happens before both. *)
+(* CR 510.2, 603.2c. "A creature is dealt damage" aggregates a simultaneous event by
+   recipient. A predicate on a particular source instead observes each source's packet.
+   Prevention happens before both. *)
 let fire_damage t ~packet ~is_combat ~(target : Action.Target.t) amount =
   let eval = evaluate_battlefield t in
   let affected_seat =
@@ -1863,6 +2070,8 @@ let eliminate_players t losses ~before ~departures =
       t.prompt_reported <- false;
       t.pending_prompt <- None;
       t.pending_continuation <- None;
+      t.pending_steps <- [];
+      t.resolving_stack_context <- None;
       t.pending_internal_choices <- []
     in
     (* Rebuild priority choices for the changed battlefield after resolving
@@ -2005,7 +2214,7 @@ let eliminate_players t losses ~before ~departures =
           | Some o -> Zone.equal o.zone Outside_game
         in
         if obj_removed then clear_pending_prompt ()
-      | Some (Resume_choice _) -> ()
+      | Some (Await_choice _) -> ()
     );
     Option.iter t.opening ~f:(fun op ->
       (* A departing player can have a private bottom choice even when a
@@ -2023,99 +2232,155 @@ let eliminate_players t losses ~before ~departures =
       ignore (emit t (Player_eliminated { seat; reason }) : Ids.Event_seq.t))
 ;;
 
-let graveyard_moves t victims =
+let graveyard_moves t ids =
   let rules = collect_replacement_rules t () in
-  List.map victims ~f:(fun obj -> obj, destination ~rules obj Graveyard)
-;;
-
-(* Queue the entire group's dies triggers before detaching Equipment or
-   moving any source. A replacement such as Rest in Peace prevents death. *)
-let put_in_graveyard_together t ?(returns = []) ?graveyard_orders ?on_departures ?(finish = fun () -> ())
-    ~from_destroy ~is_cost victims =
-  let return_commanders () =
-    List.iter returns ~f:(fun obj -> ignore (move_object_to_zone t obj ~to_zone:Command () : Zone.t))
-  in
-  if List.is_empty victims && Option.is_none on_departures then (return_commanders (); finish ())
-  else (
-    let before = evaluate_battlefield t in
-    let moves = graveyard_moves t victims in
-    let commit graveyard_orders =
-      return_commanders ();
-      move_group t ~before ?on_departures ~graveyard_orders moves
-        ~f:(fun ~on_departure ~on_graveyard (obj, dest) ->
-          move_one t ~before obj ~to_zone:Graveyard ~from_destroy ~is_cost
-            ~prepared_destination:dest ~on_departure ~on_graveyard ());
-      finish ()
-    in
-    match graveyard_orders with
-    | Some orders -> commit orders
-    | None -> choose_graveyard_orders t moves commit)
-;;
-
-(* CR 701.17. Keep the cards in their libraries until every affected
-   owner has ordered the cards that will actually reach a graveyard. *)
-let mill t ids =
-  put_in_graveyard_together t ~from_destroy:false ~is_cost:false (List.map ids ~f:(obj_exn t))
-;;
-
-let sacrifice_together t victims =
-  put_in_graveyard_together t ~from_destroy:false ~is_cost:false victims
-;;
-
-(* CR 404.3, 601.2g–h, 602.2b. Gather owners' decisions before spending
-   anything. Keep the sacrifice itself in payment order, after mana
-   abilities, with the battlefield as it stands at that point. *)
-let prepare_sacrifice_cost t ~seat ~source_name ~(plan : Cr_mana.Payment_plan.t) victims pay =
-  let ready graveyard_orders =
-    pay (fun () ->
-      put_in_graveyard_together t ~from_destroy:false ~is_cost:true ~graveyard_orders victims)
-  in
-  match victims with
-  | [] | [ _ ] -> ready []
-  | _ when List.for_all victims ~f:(fun card -> Seat.equal card.owner seat) ->
-    (* The payment prompt requests bottom first. Each arrival is
-       prepended, preserving both the choice and historical replays. *)
-    ready []
-  | _ ->
-    (* A source sacrificed for mana can supply or suppress a graveyard
-       replacement. Preview its departure without executing any cost. *)
-    let spent = List.filter_map plan.activations ~f:(fun act ->
-      Option.some_if act.sacrifice_self act.source_id) in
-    let projected =
-      if List.is_empty spent then t
-      else (
-        let leaves id = List.mem spent id ~equal:Ids.Card_instance_id.equal in
-        { t with battlefield = List.filter t.battlefield ~f:(Fn.non leaves)
-        ; active_effects = List.filter t.active_effects ~f:(survives_departure ~leaves) })
-    in
-    let moves = graveyard_moves projected victims in
-    let needs_order owner = List.length (graveyard_cards moves owner) > 1 in
-    if List.exists (apnap_order_in_game t ~active:t.active_seat) ~f:needs_order
-    then (
-      (* CR 101.4b, 708.9. Later decision-makers see every public
-         sacrifice, never a hidden discard. Also distinguish a saved
-         unpaid cost from older prefixes which committed immediately. *)
-      let cards = List.map victims ~f:(fun card ->
-        card.id, if card.face_down then "Face-down creature" else Cr_object.name card)
-      in
-      ignore (emit t (Sacrifice_cost_announced { seat; source_name; cards }) : Ids.Event_seq.t);
-      let notice = Event.sacrifice_cost_text ~actor:(Seat.to_string seat) ~source_name cards in
-      choose_graveyard_orders ~announced:[ notice ] t moves ready)
-    else ready []
+  List.map ids ~f:(fun id -> id, destination ~rules (obj_exn t id) Graveyard)
 ;;
 
 let emit_destructions t victims =
-  List.iter victims ~f:(fun ((obj : Cr_object.t), cause) ->
+  List.iter victims ~f:(fun (id, cause) ->
+    let obj = obj_exn t id in
     ignore (emit t (Permanent_destroyed
-      { card_id = obj.id; card_name = Cr_object.physical_name obj; owner = obj.owner
+      { card_id = id; card_name = Cr_object.physical_name obj; owner = obj.owner
       (* CR 903.9a is a later action. Its outcome is not known at destruction. *)
       ; returned_to_command_zone = Zone.equal obj.zone Command
       ; cause }) : Ids.Event_seq.t))
 ;;
 
+(* Queue the entire group's dies triggers before detaching Equipment or
+   moving any source. A replacement such as Rest in Peace prevents death. *)
+let commit_burial t (action : Z.burial) cards graveyard_orders =
+  let before = evaluate_battlefield t in
+  let from_destroy, is_cost, on_departures =
+    match action with
+    | Destroy _ -> true, false, None
+    | To_graveyard -> false, false, None
+    | Sacrifice_cost -> false, true, None
+    | State_based (actions, returns) ->
+      List.iter returns ~f:(fun id ->
+        ignore (move_object_to_zone t (obj_exn t id) ~to_zone:Command () : Zone.t));
+      let elimination =
+        match actions.losses with
+        | [] -> None
+        | losses -> Some (eliminate_players t losses)
+      in
+      false, false, elimination
+  in
+  let moves = List.map cards ~f:(fun (id, zone) -> obj_exn t id, zone) in
+  if not (List.is_empty moves && Option.is_none on_departures)
+  then
+    move_group
+      t
+      ~before
+      ?on_departures
+      ~graveyard_orders
+      moves
+      ~f:(fun ~on_departure ~on_graveyard (obj, dest) ->
+        move_one
+          t
+          ~before
+          obj
+          ~to_zone:Graveyard
+          ~from_destroy
+          ~is_cost
+          ~prepared_destination:dest
+          ~on_departure
+          ~on_graveyard
+          ());
+  match action with
+  | To_graveyard | Sacrifice_cost -> ()
+  | Destroy victims -> emit_destructions t victims
+  | State_based (actions, _) ->
+    emit_destructions t actions.deaths;
+    List.iter actions.detach ~f:(fun id ->
+      let obj = obj_exn t id in
+      if Zone.equal obj.zone Battlefield then attach_equipment t obj None);
+    List.iter actions.counters ~f:(fun (id, both) ->
+      let obj = obj_exn t id in
+      if Zone.equal obj.zone Battlefield
+      then (
+        ignore (Cr_object.remove_counters obj Plus_one both : int);
+        ignore (Cr_object.remove_counters obj Minus_one both : int)))
+;;
+
+let put_in_graveyard_together t ?graveyard_orders action ids =
+  let cards = graveyard_moves t ids in
+  match graveyard_orders with
+  | Some orders -> commit_burial t action cards orders
+  | None ->
+    if not
+         (order_graveyards
+            t
+            { action = Bury (action, cards)
+            ; announced = []
+            ; orders = []
+            ; groups = graveyard_groups t cards
+            })
+    then commit_burial t action cards []
+;;
+
+(* CR 701.17. Keep the cards in their libraries until every affected owner has ordered the
+   cards that will actually reach a graveyard. *)
+let mill t ids = put_in_graveyard_together t To_graveyard ids
+let card_ids cards = List.map cards ~f:(fun (obj : Cr_object.t) -> obj.id)
+
+let sacrifice_together t victims = put_in_graveyard_together t To_graveyard (card_ids victims)
+let pay_sacrifices t victims graveyard_orders =
+  put_in_graveyard_together t ~graveyard_orders Sacrifice_cost (card_ids victims)
+;;
+
+(* CR 404.3, 601.2g–h, 602.2b. Order before spending anything. The paid sacrifices
+   themselves see the battlefield after activating mana abilities. *)
+let prepare_sacrifice_cost t ~source_name (activation : Stack_frame.activation) victims =
+  let seat = activation.seat in
+  match victims with
+  | [] | [ _ ] -> false
+  | _
+    when List.for_all victims ~f:(fun (card : Cr_object.t) -> Seat.equal card.owner seat)
+    ->
+    (* The payment prompt requests bottom first, preserving historical replays. *)
+    false
+  | _ ->
+    let spent =
+      List.filter_map activation.mana.activations ~f:(fun act ->
+        Option.some_if act.sacrifice_self act.source_id)
+    in
+    let projected =
+      if List.is_empty spent
+      then t
+      else (
+        let leaves id = List.mem spent id ~equal:Ids.Card_instance_id.equal in
+        { t with
+          battlefield = List.filter t.battlefield ~f:(Fn.non leaves)
+        ; active_effects = List.filter t.active_effects ~f:(survives_departure ~leaves)
+        })
+    in
+    let groups = graveyard_groups t (graveyard_moves projected (card_ids victims)) in
+    if List.is_empty groups
+    then false
+    else (
+      (* CR 101.4b, 708.9. Announce public sacrifices, never hidden discards. *)
+      let cards =
+        List.map victims ~f:(fun card ->
+          card.id, if card.face_down then "Face-down creature" else Cr_object.name card)
+      in
+      ignore
+        (emit t (Sacrifice_cost_announced { seat; source_name; cards }) : Ids.Event_seq.t);
+      let notice =
+        Event.sacrifice_cost_text ~actor:(Seat.to_string seat) ~source_name cards
+      in
+      order_graveyards
+        t
+        { action = Activation_cost activation
+        ; groups
+        ; orders = []
+        ; announced = [ notice ]
+        })
+;;
+
 let destroy_group t victims =
-  put_in_graveyard_together t ~from_destroy:true ~is_cost:false
-    ~finish:(fun () -> emit_destructions t victims) (List.map victims ~f:fst)
+  let deaths = List.map victims ~f:(fun ((obj : Cr_object.t), cause) -> obj.id, cause) in
+  put_in_graveyard_together t (Destroy deaths) (List.map deaths ~f:fst)
 ;;
 
 let destroy_permanents t ?(bypass_indestructible = false) ?cause objects =
@@ -2195,13 +2460,8 @@ let equal_sba_snapshot (k1, a1, cz1, d1, z1) (k2, a2, cz2, d2, z2) =
 let event_in_progress t =
   match pending_choice_origin t with
   | Standalone -> false
-  | Rule_action | During_resolution _ | Replacement _ -> true
+  | Rule_action | During_resolution | Replacement _ -> true
 ;;
-
-type sba_choice =
-  | Commander_return of Cr_object.t
-  | Legend of string * Cr_object.t list
-  | Order_graveyard of Cr_object.t list
 
 (* CR 704.5j uses the current name and controller. The order of options is
    deterministic even for copies created in the same event. *)
@@ -2213,7 +2473,7 @@ let sba_choices t eval =
   |> List.iter ~f:(fun id ->
     match find_obj t id with
     | Some obj when Zone.equal obj.zone Graveyard || Zone.equal obj.zone Exile ->
-      choices := (obj.owner, Commander_return obj) :: !choices
+      choices := (obj.owner, Z.Commander_return obj.id) :: !choices
     | _ -> ());
   t.commanders_pending_cz_sba <- [];
   let groups =
@@ -2233,7 +2493,7 @@ let sba_choices t eval =
         | 0 -> Ids.Card_instance_id.compare b.id a.id
         | c -> c)
       in
-      choices := (seat, Legend (name, options)) :: !choices
+      choices := (seat, Z.Legend (name, card_ids options)) :: !choices
     | _ -> ());
   !choices
 ;;
@@ -2241,75 +2501,141 @@ let sba_choices t eval =
 (* CR 101.4b–d, 704.3. A graveyard order is independent of a
    commander return. If its membership depends on a legend choice,
    schedule it as soon as that choice is known, restarting APNAP. *)
-let collect_sba_choices t choices ~victims finish =
+let sba_victims (actions : Z.sba) losers =
+  List.stable_dedup
+    (List.map actions.deaths ~f:fst @ actions.leaving @ losers)
+    ~compare:Ids.Card_instance_id.compare
+;;
+
+let add_graveyard_tasks t (round : Z.sba_round) =
+  let rules = collect_replacement_rules t () in
+  let dest id = destination ~rules (obj_exn t id) Graveyard in
+  let moves =
+    List.map (sba_victims round.actions round.losers) ~f:(fun id -> id, dest id)
+  in
+  let uncertain seat =
+    Map.exists round.pending ~f:(fun (_, tasks) ->
+      List.exists tasks ~f:(function
+        | Z.Legend (_, options) ->
+          List.exists options ~f:(fun id ->
+            let obj = obj_exn t id in
+            Seat.equal obj.owner seat
+            && (not obj.is_token)
+            && (not (List.Assoc.mem moves id ~equal:Ids.Card_instance_id.equal))
+            && Zone.equal (dest id) Graveyard)
+        | _ -> false))
+  in
+  let pending =
+    Map.mapi round.pending ~f:(fun ~key:seat ~data:((_, tasks) as entry) ->
+      if List.Assoc.mem round.orders seat ~equal:Seat.equal
+         || List.exists tasks ~f:(function
+           | Z.Order_graveyard _ -> true
+           | _ -> false)
+      then entry
+      else (
+        match graveyard_cards t moves seat with
+        | _ :: _ :: _ as cards when not (uncertain seat) ->
+          false, tasks @ [ Z.Order_graveyard cards ]
+        | _ -> entry))
+  in
+  { round with pending }
+;;
+
+let legend_labels t name options =
+  List.map options ~f:(fun id ->
+    let obj = obj_exn t id in
+    sprintf
+      "%s (#%d) — %s, owned by %s"
+      name
+      (Ids.Card_instance_id.to_int id)
+      (if obj.tapped then "tapped" else "untapped")
+      (Seat.to_string obj.owner))
+;;
+
+let ask_state_task t (round : Z.sba_round) seat = function
+  | [] -> assert false
+  | task :: rest ->
+    let pending = Map.set round.pending ~key:seat ~data:(true, rest) in
+    let decision = Z.State_choice ({ round with pending }, task) in
+    (match task with
+     | Commander_return id ->
+       let obj = obj_exn t id in
+       ask_commander_destination
+         t
+         ~hidden:false
+         ~during_sba:true
+         round.announced
+         obj
+         obj.zone
+         decision
+     | Order_graveyard cards -> ask_graveyard_order t seat round.announced cards decision
+     | Legend (name, options) ->
+       let question = sprintf "Legend rule: choose one %s to keep." name in
+       choose_one
+         ~suspend_sbas:true
+         t
+         seat
+         (question_with_prior round.announced question)
+         (legend_labels t name options)
+         (Zone_choice decision))
+;;
+
+let collect_sba_choices t (round : Z.sba_round) =
   let description = function
-    | Commander_return obj -> "Command zone for " ^ Cr_object.physical_name obj
+    | Z.Commander_return id ->
+      "Command zone for " ^ Cr_object.physical_name (obj_exn t id)
     | Legend (name, _) -> "Legend rule for " ^ name
     | Order_graveyard _ -> "Order cards in your graveyard"
   in
   let seats = apnap_order_in_game t ~active:t.active_seat in
-  let initial = List.map seats ~f:(fun seat ->
-    let tasks = List.filter_map choices ~f:(fun (owner, task) ->
-      Option.some_if (Seat.equal seat owner) task) in
-    seat, (false, tasks)) |> Seat.Map.of_alist_exn
+  match
+    List.find seats ~f:(fun seat ->
+      not (List.is_empty (snd (Map.find_exn round.pending seat))))
+  with
+  | None ->
+    put_in_graveyard_together
+      t
+      ~graveyard_orders:round.orders
+      (State_based (round.actions, List.rev round.returns))
+      (sba_victims round.actions round.losers)
+  | Some seat ->
+    let arranged, tasks = Map.find_exn round.pending seat in
+    if arranged || List.length tasks = 1
+    then ask_state_task t round seat tasks
+    else
+      choose_order
+        t
+        seat
+        (question_with_prior
+           round.announced
+           "Choose the order of your state-based decisions.")
+        tasks
+        ~describe:description
+        (Zone_choice (State_order (round, tasks)))
+;;
+
+let answer_state_task t seat (round : Z.sba_round) task indices =
+  let round =
+    match (task : Z.sba_task) with
+    | Commander_return id ->
+      let obj = obj_exn t id in
+      let return = List.hd_exn indices = 0 in
+      { round with
+        announced = commander_notice obj obj.zone return :: round.announced
+      ; returns = (if return then id :: round.returns else round.returns)
+      }
+    | Order_graveyard cards ->
+      let notice, order = graveyard_order t seat cards indices in
+      { round with announced = notice :: round.announced; orders = order :: round.orders }
+    | Legend (name, options) ->
+      let i = List.hd_exn indices in
+      let losing = List.filteri options ~f:(fun j _ -> i <> j) in
+      let losers = List.rev_append losing round.losers in
+      let label = List.nth_exn (legend_labels t name options) i in
+      let notice = sprintf "%s chose to keep %s." (Seat.to_string seat) label in
+      add_graveyard_tasks t { round with announced = notice :: round.announced; losers }
   in
-  let rules = collect_replacement_rules t () in
-  let add_orders pending losers ordered =
-    let moves = List.map (victims losers) ~f:(fun obj -> obj, destination ~rules obj Graveyard) in
-    let uncertain seat =
-      Map.exists pending ~f:(fun (_, tasks) ->
-        List.exists tasks ~f:(function
-          | Legend (_, options) ->
-            List.exists options ~f:(fun obj ->
-              Seat.equal obj.owner seat && not obj.is_token
-              && not (List.exists moves ~f:(fun (o, _) -> Ids.Card_instance_id.equal o.id obj.id))
-              && Zone.equal (destination ~rules obj Graveyard) Graveyard)
-          | _ -> false))
-    in
-    Map.mapi pending ~f:(fun ~key:seat ~data:((_, tasks) as entry) ->
-      if List.Assoc.mem ordered seat ~equal:Seat.equal
-         || List.exists tasks ~f:(function Order_graveyard _ -> true | _ -> false)
-      then entry
-      else (
-        match graveyard_cards moves seat with
-        | _ :: _ :: _ as cards when not (uncertain seat) -> false, tasks @ [ Order_graveyard cards ]
-        | _ -> entry))
-  in
-  let rec collect announced returns losers orders pending =
-    match List.find seats ~f:(fun seat -> not (List.is_empty (snd (Map.find_exn pending seat)))) with
-    | None -> finish (List.rev returns) losers orders
-    | Some seat ->
-      let arranged, tasks = Map.find_exn pending seat in
-      let ask = function
-        | [] -> assert false
-        | task :: rest ->
-          let pending = Map.set pending ~key:seat ~data:(true, rest) in
-          match task with
-          | Commander_return obj ->
-            ask_commander_destination t ~during_sba:true announced obj obj.zone
-              (fun announced return ->
-                collect announced (if return then obj :: returns else returns) losers orders pending)
-          | Order_graveyard cards ->
-            ask_graveyard_order t seat announced cards (fun announced order ->
-              collect announced returns losers (order :: orders) pending)
-          | Legend (name, options) ->
-            let question = sprintf "Legend rule: choose one %s to keep." name in
-            let labels = List.map options ~f:(fun obj ->
-              sprintf "%s (#%d) — %s, owned by %s" name (Ids.Card_instance_id.to_int obj.id)
-                (if obj.tapped then "tapped" else "untapped") (Seat.to_string obj.owner))
-            in
-            choose_one ~suspend_sbas:true t seat (question_with_prior announced question) labels (fun i ->
-              let losing = List.filteri options ~f:(fun j _ -> i <> j) in
-              let losers = List.rev_append losing losers in
-              let notice = sprintf "%s chose to keep %s." (Seat.to_string seat) (List.nth_exn labels i) in
-              collect (notice :: announced) returns losers orders (add_orders pending losers orders))
-      in
-      if arranged then ask tasks
-      else choose_order t seat
-        (question_with_prior announced "Choose the order of your state-based decisions.")
-        tasks ~describe:description ask
-  in
-  collect [] [] [] [] (add_orders initial [] [])
+  collect_sba_choices t round
 ;;
 
 let creature_deaths t eval =
@@ -2419,35 +2745,30 @@ let apply_permanent_sbas t eval losses choices =
       Option.iter obj.attached_to ~f:(fun tid ->
         if not (Option.exists (find_obj t tid) ~f:(fun o -> Zone.equal o.zone Battlefield))
         then detach := obj :: !detach));
-  let victims losers =
-    List.stable_dedup (List.map deaths ~f:fst @ List.rev_append !leaving losers)
-      ~compare:(fun a b -> Ids.Card_instance_id.compare a.id b.id)
-  in
-  let on_departures =
-    match losses with
-    | [] -> None
-    | _ -> Some (eliminate_players t losses)
-  in
-  let commit ?graveyard_orders returns losers =
-    let victims = victims losers in
-    put_in_graveyard_together t ~returns ?graveyard_orders ?on_departures ~from_destroy:false ~is_cost:false victims
-      ~finish:(fun () ->
-        emit_destructions t deaths;
-        List.iter !detach ~f:(fun obj ->
-          if Zone.equal obj.zone Battlefield then attach_equipment t obj None);
-        List.iter !counters ~f:(fun (obj, both) ->
-          if Zone.equal obj.zone Battlefield then (
-            ignore (Cr_object.remove_counters obj Plus_one both : int);
-            ignore (Cr_object.remove_counters obj Minus_one both : int))));
-    not (List.is_empty losses && List.is_empty returns && List.is_empty victims
-         && List.is_empty !detach && List.is_empty !counters)
-  in
-  match choices with
-  | [] -> commit [] []
-  | _ ->
-    collect_sba_choices t choices ~victims (fun returns losers graveyard_orders ->
-      ignore (commit ~graveyard_orders returns losers : bool));
-    true
+  if List.is_empty losses && List.is_empty choices && List.is_empty deaths
+     && List.is_empty !leaving && List.is_empty !detach && List.is_empty !counters
+  then false
+  else (
+    let by_id = List.map ~f:(fun ((obj : Cr_object.t), cause) -> obj.id, cause) in
+    let actions : Z.sba =
+      { losses; deaths = by_id deaths; leaving = List.rev (card_ids !leaving)
+      ; detach = card_ids !detach
+      ; counters = List.map !counters ~f:(fun (obj, n) -> obj.id, n) }
+    in
+    (match choices with
+     | [] -> put_in_graveyard_together t (State_based (actions, [])) (sba_victims actions [])
+     | _ ->
+       let pending =
+         apnap_order_in_game t ~active:t.active_seat
+         |> List.map ~f:(fun seat ->
+           let tasks = List.filter_map choices ~f:(fun (owner, task) ->
+             Option.some_if (Seat.equal seat owner) task) in
+           seat, (false, tasks))
+         |> Seat.Map.of_alist_exn
+       in
+       collect_sba_choices t (add_graveyard_tasks t
+         { actions; announced = []; returns = []; losers = []; orders = []; pending }));
+    true)
 ;;
 
 let permanent_sbas t losses =
@@ -2541,60 +2862,98 @@ let run_sbas t =
 
 (* Deathmark and Falcon have a required player target in addition to
    optional permanents. Grasp chooses each opponent's permanent separately. *)
-let choose_trigger_permanents t (item : stack_item) eff =
-  let seat = item.controller in
-  let permanents spec =
-    Cr_engine_targeting.candidates_for_item t item spec
-    |> List.filter_map ~f:(function Permanent id -> Some id | _ -> None)
+let announce_trigger_targets t seat stack_id ~primary rule ids =
+  let selected = List.map ids ~f:(fun id -> Action.Target.Permanent id) in
+  t.stack
+  <- List.map t.stack ~f:(fun entry ->
+       if not (Ids.Stack_item_id.equal entry.stack_id stack_id)
+       then entry
+       else (
+         let target, targets =
+           if primary
+           then List.hd selected, List.drop selected 1
+           else entry.target, selected
+         in
+         let choice =
+           match targets with
+           | [] -> No_choice
+           | _ -> Additional_targets { rule; targets }
+         in
+         let target_rule = if primary then rule else entry.target_rule in
+         List.iter selected ~f:(fun target ->
+           check_ward_trigger t ~caster:seat ~target:(Some target) ~stack_id);
+         { entry with
+           target
+         ; target_rule
+         ; choice
+         ; target_versions = target_versions t target choice
+         }))
+;;
+
+let rec per_opponent t seat stack_id ids opponents =
+  let rule =
+    `Permanent (Object_filter.And [ Controlled_by Opponent; Not (Has_type Land) ])
   in
-  let announce ~primary rule ids =
-    let selected = List.map ids ~f:(fun id -> Action.Target.Permanent id) in
-    t.stack <- List.map t.stack ~f:(fun entry ->
-      if not (Ids.Stack_item_id.equal entry.stack_id item.stack_id) then entry
-      else (
-        let target, targets =
-          if primary then List.hd selected, List.drop selected 1 else entry.target, selected
-        in
-        let choice = match targets with [] -> No_choice | _ -> Additional_targets { rule; targets } in
-        let target_rule = if primary then rule else entry.target_rule in
-        List.iter selected ~f:(fun target ->
-          check_ward_trigger t ~caster:seat ~target:(Some target) ~stack_id:item.stack_id);
-        { entry with target; target_rule; choice; target_versions = target_versions t target choice }))
-  in
-  match (eff : Dsl.Effect.t) with
-  | Special Grasp_of_fate_etb ->
-    after_choice t (fun () ->
-      let eval = evaluate_battlefield t in
-      let options = permanents (`Permanent (Object_filter.And [ Controlled_by Opponent; Not (Has_type Land) ])) in
-      let rec select ids = function
-        | [] ->
-          announce
-            ~primary:true
-            (`Permanent (Object_filter.And [ Controlled_by Opponent; Not (Has_type Land) ]))
-            (List.rev ids)
-        | opp :: rest ->
-          let cards = List.filter options ~f:(fun id ->
-            Seat.equal (Map.find_exn eval id).controller opp) in
-          choose_cards ~suspend_sbas:true t seat ("Grasp of Fate — " ^ Seat.to_string opp) ~min:0 ~max:1 cards
-            (fun picks -> select (picks @ ids) rest)
-      in
-      select [] (opponents_in_game t seat))
-  | Special Falcon_give ->
-    after_choice t (fun () ->
-      let ids = permanents (`Permanent (Object_filter.Controlled_by You)) in
+  match opponents with
+  | [] -> announce_trigger_targets t seat stack_id ~primary:true rule (List.rev ids)
+  | opp :: rest ->
+    let item =
+      List.find_exn t.stack ~f:(fun item ->
+        Ids.Stack_item_id.equal item.stack_id stack_id)
+    in
+    let eval = evaluate_battlefield t in
+    let cards =
+      Cr_engine_targeting.candidates_for_item t item rule
+      |> List.filter_map ~f:(function
+        | Permanent id when Seat.equal (Map.find_exn eval id).controller opp -> Some id
+        | _ -> None)
+    in
+    if List.is_empty cards
+    then per_opponent t seat stack_id ids rest
+    else
       choose_cards
         ~suspend_sbas:true
         t
         seat
-        "Give any number of permanents to the chosen opponent"
+        ("Grasp of Fate — " ^ Seat.to_string opp)
         ~min:0
-        ~max:(List.length ids)
+        ~max:1
+        cards
+        (Zone_choice (Per_opponent (stack_id, ids, rest, cards)))
+;;
+
+let choose_trigger_permanents t (item : stack_item) eff =
+  let seat = item.controller in
+  let ask header max rule =
+    let ids =
+      Cr_engine_targeting.candidates_for_item t item rule
+      |> List.filter_map ~f:(function
+        | Permanent id -> Some id
+        | _ -> None)
+    in
+    if not (List.is_empty ids)
+    then
+      choose_cards
+        ~suspend_sbas:true
+        t
+        seat
+        header
+        ~min:0
+        ~max
         ids
-        (announce ~primary:false (`Permanent (Object_filter.Controlled_by You))))
+        (Zone_choice (Trigger_permanents (item.stack_id, rule, ids)))
+  in
+  (* The trigger batch driver stops before placing any subsequent trigger. *)
+  match (eff : Dsl.Effect.t) with
+  | Special Grasp_of_fate_etb ->
+    per_opponent t seat item.stack_id [] (opponents_in_game t seat)
+  | Special Falcon_give ->
+    ask
+      "Give any number of permanents to the chosen opponent"
+      (List.length t.battlefield)
+      (`Permanent (Object_filter.Controlled_by You))
   | Special Deathmark ->
-    after_choice t (fun () ->
-      choose_cards ~suspend_sbas:true t seat "Necron Deathmark — destroy up to one creature" ~min:0 ~max:1
-        (permanents (`Creature Object_filter.Any)) (announce ~primary:false (`Creature Object_filter.Any)))
+    ask "Necron Deathmark — destroy up to one creature" 1 (`Creature Object_filter.Any)
   | _ -> ()
 ;;
 
@@ -2699,13 +3058,13 @@ let order_triggers t group =
     (player t tr.controller).alive
     && (Target_spec.equal (Dsl.Effect.target tr.eff) `No_target || optional_target tr
         || not (List.is_empty (Cr_engine_targeting.primary_candidates t (trigger_item t tr))))) in
-  let place ordered = t.trigger_batches <- Place_triggers ordered :: t.trigger_batches in
   match group with
   | [] -> ()
+  | [ _ ] -> t.trigger_batches <- Place_triggers group :: t.trigger_batches
   | first :: _ ->
     choose_order t first.controller
       "Order your triggers from bottom to top. The last one chosen resolves first."
-      group ~describe:trigger_description place
+      group ~describe:trigger_description (Zone_choice (Trigger_order group))
 ;;
 
 let check_sbas_and_flush t =
@@ -2739,8 +3098,116 @@ let check_sbas_and_flush t =
           start_trigger_batches t;
           drive true)
   in
-  drive false
+  let performed = drive false in
+  prune_source_history t;
+  performed
 ;;
 
 let run_sbas_and_flush t = ignore (check_sbas_and_flush t : bool)
+;;
+
+let resume_zone_choice t seat (choice : Z.choice) indices =
+  let index () = List.hd_exn indices in
+  match choice with
+  | Entry_controller (batch, request, opponents) ->
+    let controller = List.nth_exn opponents (index ()) in
+    prepare_entry t batch { request with controller } ~controller_chosen:true
+  | Entry_mode (batch, entry, condition, name) ->
+    land_entry t batch { entry with chosen_mode = Some (index ()) } condition name
+  | Entry_life (batch, entry, name, amount) ->
+    let paid = index () = 1 in
+    if paid then lose_life t seat amount ~reason:name ~is_payment:true ();
+    finish_entry t batch { entry with tapped = entry.tapped || not paid }
+  | Entry_reveal (batch, entry, eligible) ->
+    List.iter (select eligible indices) ~f:(fun id ->
+      let card = obj_exn t id in
+      if not (Card.Visibility.equal card.visibility Public)
+      then (
+        t.entry_reveals <- (id, card.timestamp, card.visibility) :: t.entry_reveals;
+        card.visibility <- Public));
+    finish_entry t batch { entry with tapped = entry.tapped || List.is_empty indices }
+  | Order_entries (order, seat, group) ->
+    let chosen = select group indices in
+    let notice =
+      sprintf
+        "%s ordered %s."
+        (Seat.to_string seat)
+        (String.concat ~sep:", " (List.map chosen ~f:(describe_entry t)))
+    in
+    order_entries
+      t
+      { order with
+        announced = notice :: order.announced
+      ; ordered_rev = List.rev_append chosen order.ordered_rev
+      }
+  | Aura_attachment (returns, id, candidates) ->
+    let target = List.nth_exn candidates (index ()) in
+    return_auras
+      t
+      { returns with attachments = Map.set returns.attachments ~key:id ~data:target }
+  | Commander (round, id, zone, hidden) ->
+    let return = index () = 0 in
+    let announced =
+      if hidden
+      then round.announced
+      else commander_notice (obj_exn t id) zone return :: round.announced
+    in
+    command_zones
+      t
+      { round with
+        announced
+      ; selected = (if return then id :: round.selected else round.selected)
+      }
+  | Graveyard (round, cards) ->
+    let notice, order = graveyard_order t seat cards indices in
+    let orders = order :: round.orders in
+    if not
+         (order_graveyards t { round with orders; announced = notice :: round.announced })
+    then (
+      match round.action with
+      | Move moves -> commit_moves t moves orders
+      | Bury (action, cards) -> commit_burial t action cards orders
+      | Activation_cost activation ->
+        t.pending_steps
+        <- Stack_step (Pay_activation (activation, orders)) :: t.pending_steps)
+  | State_order (round, tasks) -> ask_state_task t round seat (select tasks indices)
+  | State_choice (round, task) -> answer_state_task t seat round task indices
+  | Draw_replacement -> complete_draw t seat ~return_commander:(index () = 1)
+  | Transfer_damage (round, id, opponents) ->
+    let recipient = List.nth_exn opponents (index ()) in
+    let notice =
+      sprintf
+        "%s chose %s for Khârn (#%d)."
+        (Seat.to_string seat)
+        (Seat.to_string recipient)
+        (Ids.Card_instance_id.to_int id)
+    in
+    transfer_damage
+      t
+      { round with
+        announced = notice :: round.announced
+      ; selected = (seat, id, recipient) :: round.selected
+      }
+  | Trigger_permanents (stack_id, rule, ids) ->
+    announce_trigger_targets t seat stack_id ~primary:false rule (select ids indices)
+  | Per_opponent (stack_id, ids, rest, cards) ->
+    per_opponent t seat stack_id (select cards indices @ ids) rest
+  | Trigger_order group ->
+    t.trigger_batches <- Place_triggers (select group indices) :: t.trigger_batches
+;;
+
+let zone_step t (step : Z.step) =
+  if not (defer_if_suspended t (Zone_step step))
+  then (
+    match step with
+    | Prepare_entries batch -> prepare_entries t batch
+    | Return_auras returns -> return_auras t returns
+    | Draw_cards (seat, count) -> draw_cards t seat count
+    | Transfer round -> transfer_damage t round
+    | Draw_step -> fire_step t Draw
+    | Land_played (seat, card_id) ->
+      t.lands_played_this_turn <- t.lands_played_this_turn + 1;
+      t.consecutive_passes <- 0;
+      let card_name = Cr_object.name (obj_exn t card_id) in
+      ignore (emit t (Land_played { seat; card_id; card_name }) : Ids.Event_seq.t))
 ;;

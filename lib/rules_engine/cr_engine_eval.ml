@@ -58,7 +58,7 @@ let filter_source t (source : ability_source) =
     Option.bind link ~f:(fun (id, stamp) ->
       Option.some_if (Timestamp.equal (obj_exn t id).timestamp stamp) id)
   in
-  match source.last_known with
+  match last_known t source with
   | Some info ->
     { obj with timestamp = source.source_timestamp; zone = Battlefield
              ; tapped = info.tapped; counters = info.counters

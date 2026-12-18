@@ -2528,7 +2528,7 @@ let%expect_test "M1: Search_library permanent check (CR 304.4/307.4), Snow-Cover
     }
   in
   let validator_rejected =
-    Result.is_error (Cr_card_validator.lint_card_def ~oracle:bad_search_oracle bad_search_def)
+    Result.is_error (Cr_engine.Inspect.Validator.lint_card_def ~oracle:bad_search_oracle bad_search_def)
   in
   printf
     "instant_on_bf=%b snow_on_bf=%b snow_fetched=%b validator_rejected=%b\n"
@@ -2546,7 +2546,7 @@ let%expect_test "M2 & L4: validator honesty downgrades, forbidden Gifts, list ca
                  sacrifice double-spend prevention"
   =
   let is_downgraded oracle def =
-    match Cr_card_validator.lint_card_def ~oracle def with
+    match Cr_engine.Inspect.Validator.lint_card_def ~oracle def with
     | Ok (sanitized, _warnings) -> not (Dsl.Coverage_tier.is_full sanitized.coverage)
     | Error errs ->
       failwithf "Expected Ok with downgrade, got Error: %s" (String.concat ~sep:"; " errs) ()
@@ -2758,9 +2758,9 @@ let%expect_test "M2 & L4: validator honesty downgrades, forbidden Gifts, list ca
     (is_downgraded o_nested_modal d_nested_modal)
     (is_downgraded o_targeted_modal d_targeted_modal)
     (is_downgraded o_add_life d_add_life)
-    (Result.is_error (Cr_card_validator.lint_card_def ~oracle:o_gifts d_gifts))
-    (Result.is_error (Cr_card_validator.lint_card_def ~oracle:o_kw_cap d_extra_kw_cap))
-    (Result.is_error (Cr_card_validator.lint_card_def ~oracle:o_kw_cap d_lord_kw_cap))
+    (Result.is_error (Cr_engine.Inspect.Validator.lint_card_def ~oracle:o_gifts d_gifts))
+    (Result.is_error (Cr_engine.Inspect.Validator.lint_card_def ~oracle:o_kw_cap d_extra_kw_cap))
+    (Result.is_error (Cr_engine.Inspect.Validator.lint_card_def ~oracle:o_kw_cap d_lord_kw_cap))
     one_treasure_can_activate
     two_treasures_can_activate
     solo_creature_can_activate

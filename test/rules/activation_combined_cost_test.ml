@@ -243,7 +243,7 @@ let%test_unit "The validator reports the prepayment-zone constraint on compound 
   let def =
     definition { Dsl.Activation_cost.empty with discard_card = true; exile_gy_cards = 1 }
   in
-  match Cr_card_validator.lint_card_def ~oracle def with
+  match Cr_engine.Inspect.Validator.lint_card_def ~oracle def with
   | Ok ({ coverage = Partial reason; _ }, _) ->
     assert (String.is_substring reason ~substring:"starting zones")
   | _ -> failwith "Expected the compiler to describe the payment order limit"

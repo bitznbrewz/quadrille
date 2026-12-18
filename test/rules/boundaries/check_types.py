@@ -1,4 +1,4 @@
-"""Compile against the public interfaces, without linking or executing a game."""
+"""Check public DSL types and private continuation codecs without running a game."""
 
 from pathlib import Path
 import subprocess
@@ -6,7 +6,7 @@ import sys
 import tempfile
 
 
-compiler, interfaces = sys.argv[1:]
+compiler, interfaces, sexplib = sys.argv[1:]
 preamble = """open Quadrille_rules
 open Cr_types
 open Cr_card_dsl.Core_effect
@@ -16,7 +16,7 @@ open Cr_card_dsl.Core_effect
 def check(path, source, expected=None):
     path.write_text(preamble + source + "\n")
     result = subprocess.run(
-        [compiler, "-stop-after", "typing", "-I", interfaces, str(path)],
+        [compiler, "-stop-after", "typing", "-I", interfaces, "-I", str(Path(sexplib).parent), str(path)],
         capture_output=True, text=True, check=False,
     )
     if expected is None:
@@ -47,6 +47,20 @@ let _ = Schedule_delayed_trigger
 let read_object (o : Cr_object.t) : Printed_characteristics.t = o.printed
 let read_evaluated (e : Evaluated_characteristics.t) = e.types, e.subtypes, e.power, e.keywords
 """)
+    # Require working encoders AND decoders, including nested frames. A sexp_of
+    # annotation by itself would not guarantee a resumable representation.
+    check(path, """
+module State = Quadrille_rules__Cr_engine_state
+let resume (c : State.choice_continuation) : State.choice_continuation =
+  State.choice_continuation_of_sexp (State.sexp_of_choice_continuation c)
+let step (s : State.step_frame) : State.step_frame =
+  State.step_frame_of_sexp (State.sexp_of_step_frame s)
+let context (r : State.resolution_context) : State.resolution_context =
+  State.resolution_context_of_sexp (State.sexp_of_resolution_context r)
+let pending (s : State.t) : State.step_frame list = s.pending_steps
+""")
+    check(path, "let _ = Quadrille_rules__Cr_engine_state.after_choice", "Unbound value")
+    check(path, "let _ = Quadrille_rules__Cr_engine_state.Resume_choice", "Unbound constructor")
     for expression, domain in [
         ("Deal_damage (Target `No_target, Const 2)", "damageable"),
         ("Deal_damage (Target (`Spell Object_filter.Any), Const 2)", "damageable"),

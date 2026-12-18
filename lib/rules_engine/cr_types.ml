@@ -341,7 +341,16 @@ module Mana_pool = struct
     ; mutable c : int
     ; mutable retained : (Mana_symbol.t * int) list
     }
-  [@@deriving sexp, compare, equal]
+  [@@deriving sexp, compare, equal, fields ~iterators:map_poly]
+
+  let restore t ~from =
+    ignore
+      (Fields.map_poly
+         { f = (fun field ->
+             Option.iter (Field.setter field) ~f:(fun set -> set t (Field.get field from)))
+         }
+       : unit list)
+  ;;
 
   let empty () = { w = 0; u = 0; b = 0; r = 0; g = 0; c = 0; retained = [] }
   let copy t = { t with retained = t.retained }
@@ -969,7 +978,16 @@ module Cr_object = struct
     ; mutable goaded_by : Seat.Set.t
     ; mutable stack_exit : stack_exit
     }
-  [@@deriving sexp]
+  [@@deriving sexp, fields ~iterators:map_poly]
+
+  let restore t ~from =
+    ignore
+      (Fields.map_poly
+         { f = (fun field ->
+             Option.iter (Field.setter field) ~f:(fun set -> set t (Field.get field from)))
+         }
+       : unit list)
+  ;;
 
   let layer_timestamp t = Option.value t.refreshed_timestamp ~default:t.timestamp
   let current_face t = Option.value t.copy_of ~default:t.printed

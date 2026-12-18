@@ -70,6 +70,7 @@ module Inspect : sig
   val all_objects : t -> Cr_object.t Ids.Card_instance_id.Map.t
   val stack_labels : t -> string list
   val stack_entries : t -> Stack_item_info.t list
+  val stack_cast_plan : t -> Ids.Stack_item_id.t -> Cr_card_dsl.Cast_plan.t option
 
   (** Face visible when the spell or ability was announced. The source may
       have moved or changed faces since then. Face-down sources yield [None]. *)
@@ -81,6 +82,19 @@ module Inspect : sig
   val set_standing_yield : t -> Seat.t -> Action.Standing_yield.t option -> unit
   val hold_priority : t -> Seat.t -> bool
   val set_hold_priority : t -> Seat.t -> bool -> unit
+
+  (** Complete, deterministic gameplay state, including hidden cards, RNG,
+      and suspended decisions. Excludes only the rejection count and trailing
+      rejection events. For tests only. Never expose this in a player view. *)
+  val gameplay_snapshot : t -> Sexp.t
+
+  (** Run a synchronous scenario and unconditionally restore the action
+      checkpoint, including object identities and the random stream. *)
+  val with_saved_state : t -> f:(t -> 'a) -> 'a
+
+  (** Replace a live suspension by the decoded form of its S-expression.
+      Tests can resume it through the normal action API. *)
+  val round_trip_suspension : t -> unit
 
   (** Declarations follow turn order. During simultaneous bottom selections
       each seat with an [opening_prompt] may act, and [advance] reports the

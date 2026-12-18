@@ -594,6 +594,9 @@ let run_trace ?(check_invariants = true) ?(check_hidden_info = false) (trace : C
       if check_invariants then Cr_engine.invariant engine;
       advance_past_talk ~step_idx ~speak_on_talk
     | Needs_decision { seat; prompt; tier = _ } ->
+      (* Only the first run decodes the suspension. Compare its complete
+         event stream with an otherwise identical uninterrupted replay. *)
+      if check_invariants then Cr_engine.Inspect.round_trip_suspension engine;
       check_hidden ();
       Some (seat, prompt)
   in
@@ -639,12 +642,22 @@ let run_trace ?(check_invariants = true) ?(check_hidden_info = false) (trace : C
          | None -> ()
          | Some (expected_seat, prompt) ->
            let prompt_before = Cr_engine.Inspect.pending_prompt engine in
+           let before = Cr_engine.Inspect.gameplay_snapshot engine in
            let submit_seat, bad_action =
              synthesize_illegal ~expected_seat ~prompt ~kind
            in
            (match Cr_engine.apply_action engine submit_seat bad_action with
             | Error _ ->
               incr illegal_rejected;
+              if not (Sexp.equal before (Cr_engine.Inspect.gameplay_snapshot engine))
+              then
+                raise_s
+                  [%message
+                    "Illegal action changed gameplay state"
+                      (step_idx : int)
+                      (kind : Illegal_kind.t)
+                      (submit_seat : Seat.t)
+                      (bad_action : Action.t)];
               let prompt_after = Cr_engine.Inspect.pending_prompt engine in
               if not
                    ([%equal: (Seat.t * Action.Prompt_kind.t) option]

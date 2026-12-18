@@ -18,8 +18,9 @@
  (deps
   check_types.py
   ../../../lib/rules_engine/.quadrille_rules.objs/byte/quadrille_rules.cmi
+  ../../../lib/rules_engine/.quadrille_rules.objs/byte/quadrille_rules__Cr_engine_state.cmi
   ../../../lib/rules_engine/.quadrille_rules.objs/byte/quadrille_rules__Cr_types.cmi
   ../../../lib/rules_engine/.quadrille_rules.objs/byte/quadrille_rules__Cr_card_dsl.cmi)
  (action
   (run python3 -B %{dep:check_types.py} %{ocamlc}
-   ../../../lib/rules_engine/.quadrille_rules.objs/byte)))
+   ../../../lib/rules_engine/.quadrille_rules.objs/byte %{lib:sexplib0:sexplib0.cmi})))

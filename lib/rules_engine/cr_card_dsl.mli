@@ -762,6 +762,7 @@ module Face_def : sig
     | Split_half
     | Mdfc_back
     | Face_down_disguise
+  [@@deriving sexp]
 
   (** Selected before checking timing, permissions, reductions or targets. The protocol projection cannot
       preserve hybrid pips or X. *)
@@ -771,6 +772,7 @@ module Face_def : sig
     ; printed : Cr_mana_cost.t
     ; spell : Spell.t
     }
+  [@@deriving sexp]
 
   val disguise_cost : Cr_mana_cost.t
   val back_spell : t -> spell option
@@ -817,7 +819,7 @@ end
 (** A chosen recipient, retaining the distinction between battlefield and
     graveyard objects that share the same protocol representation. *)
 module Bound_targets : sig
-  type t
+  type t [@@deriving sexp]
 
   val for_ability : Effect.t -> Action.Target.t option -> t
   val rule : t -> Target_spec.t
@@ -840,6 +842,7 @@ module Cast_plan : sig
     ; targets : Bound_targets.t
     ; stack_exit : Cr_object.stack_exit
     }
+  [@@deriving sexp]
 
   val create
     :  obj_id:Ids.Card_instance_id.t

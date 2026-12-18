@@ -14,11 +14,11 @@ module Dsl = Cr_card_dsl
 
 let set_check_invariants t b = t.check_invariants <- b
 
-(* The pending continuation owns the item removed by resolve_top_of_stack.
+(* The resolution context owns the item removed by resolve_top_of_stack.
    Spells and abilities stay visible through the last instruction (CR 608.2n). *)
 let visible_stack t =
-  match pending_choice_origin t with
-  | During_resolution { resolving = item; _ } | Replacement (_, Some { resolving = item; _ }) ->
+  match t.resolving_stack_context with
+  | Some { resolving = item; _ } ->
     (match item.kind with
      | Spell { plan = { obj_id; _ }; is_copy = false; _ } when not (Zone.equal (obj_exn t obj_id).zone Stack) ->
        t.stack
@@ -212,7 +212,7 @@ let invariant (t : t) : unit =
           record_active ~where:"stack" obj_id
         | Spell { is_copy = true; _ } | Triggered _ | Activated _ -> ());
       (match pending_choice_origin t with
-       | Replacement (Entry id, _) -> assert (not (Zone.equal (obj_exn t id).zone Battlefield))
+       | Replacement (Entry id) -> assert (not (Zone.equal (obj_exn t id).zone Battlefield))
        | _ -> ());
       (* @deterministic-order-ok: order-independent invariant assertion *)
       Hashtbl.iteri t.objects ~f:(fun ~key ~data:o ->
@@ -266,8 +266,11 @@ let invariant (t : t) : unit =
            ( Trigger_payment_prompt _
            | Choose_x _
            | Choose_activation_payment _
-           | Resume_choice _ )
+           | Await_choice _ )
        | None -> ());
+      if Option.is_none t.pending_continuation then (
+        assert (List.is_empty t.pending_steps);
+        assert (Option.is_none t.resolving_stack_context));
       if Option.is_some t.pending_continuation && Option.is_none t.pending_prompt
       then failwith "A suspended choice has no pending prompt";
       (* c) Decision-boundary quiescence *)
@@ -305,13 +308,13 @@ let invariant (t : t) : unit =
              assert_no_tokens p.graveyard;
              assert_no_tokens p.exile;
              assert_no_tokens p.command_zone)
-         | Replacement (Damage, _), Choose_options { min_choices = 1; max_choices = 1; _ }
-         | Replacement (Entry _, _), Choose_options { max_choices = 1; _ }
-         | (Rule_action | During_resolution _), Choose_options _ ->
+         | Replacement Damage, Choose_options { min_choices = 1; max_choices = 1; _ }
+         | Replacement (Entry _), Choose_options { max_choices = 1; _ }
+         | (Rule_action | During_resolution), Choose_options _ ->
            List.iter t.pending_triggers ~f:(fun tr ->
              assert (player t tr.controller).alive;
              assert (Option.is_some (find_obj t tr.source.source_id)))
-         | (Rule_action | Replacement _ | During_resolution _), _ ->
+         | (Rule_action | Replacement _ | During_resolution), _ ->
            failwith "Expected a suspended effect or replacement choice")))
 ;;
 
@@ -763,6 +766,8 @@ let create
           ; pending_prompt = None
           ; pending_internal_choices = []
           ; pending_continuation = None
+          ; pending_steps = []
+          ; source_history = Int.Map.empty
           ; opening =
               (if opening_mulligans
                then
@@ -785,7 +790,7 @@ let create
           ; recent_talk_rev = []
           ; recent_log_rev = []
           ; entry_reveals = []
-          ; state_hash_counts = Int.Table.create ()
+          ; loop_history = Loop.empty
           ; outcome = None
           ; eval_cache = None
           ; raw_priority_checks = 0
@@ -875,6 +880,13 @@ module Inspect = struct
 
   let stack_entries t = List.map (visible_stack t) ~f:stack_entry_view
 
+  let stack_cast_plan t id =
+    List.find_map (visible_stack t) ~f:(fun item ->
+      match item.kind with
+      | Spell { plan; _ } when Ids.Stack_item_id.equal id item.stack_id -> Some plan
+      | Spell _ | Activated _ | Triggered _ -> None)
+  ;;
+
   let stack_entries_with_faces t =
     List.map (visible_stack t) ~f:(fun item ->
       let face =
@@ -928,6 +940,49 @@ module Inspect = struct
     let p = player t s in
     p.hold_priority <- b;
     if b then p.standing_yield <- None
+  ;;
+
+  let gameplay_snapshot = Cr_engine_state.gameplay_snapshot
+
+  let with_saved_state t ~f =
+    let saved = checkpoint t in
+    Exn.protect ~f:(fun () -> f t) ~finally:(fun () -> rollback t saved)
+  ;;
+
+  type suspension =
+    { prompt : (Seat.t * Action.Prompt_kind.t) option
+    ; actions : internal_action list
+    ; mulligans : Opening.t option
+    ; continuation : choice_continuation option
+    ; steps : step_frame list
+    ; resolution : resolution_context option
+    ; items : stack_item list
+    ; known_sources : source_snapshot Int.Map.t
+    }
+  [@@deriving sexp]
+
+  let round_trip_suspension t =
+    let saved =
+      { prompt = t.pending_prompt
+      ; actions = t.pending_internal_choices
+      ; mulligans = t.opening
+      ; continuation = t.pending_continuation
+      ; steps = t.pending_steps
+      ; resolution = t.resolving_stack_context
+      ; items = t.stack
+      ; known_sources = t.source_history
+      }
+      |> sexp_of_suspension
+      |> suspension_of_sexp
+    in
+    t.pending_prompt <- saved.prompt;
+    t.pending_internal_choices <- saved.actions;
+    t.opening <- saved.mulligans;
+    t.pending_continuation <- saved.continuation;
+    t.pending_steps <- saved.steps;
+    t.resolving_stack_context <- saved.resolution;
+    t.stack <- saved.items;
+    t.source_history <- saved.known_sources
   ;;
 
   let pending_prompt t = t.pending_prompt
@@ -1002,6 +1057,8 @@ module Inspect = struct
     t.pending_prompt <- None;
     t.prompt_reported <- false;
     t.pending_continuation <- None;
+    t.pending_steps <- [];
+    t.resolving_stack_context <- None;
     t.pending_internal_choices <- [];
     t.pending_talk <- None;
     t.pending_first_turn <- false;

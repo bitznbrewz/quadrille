@@ -231,13 +231,6 @@ let maximum_mana_value cost ~reduction choices =
   Cr_mana_cost.mana_value (mana_at cost ~chosen_x ~reduction)
 ;;
 
-type additional_payment =
-  { retrace_lands : Ids.Card_instance_id.t list option
-  ; discardable : Ids.Card_instance_id.t list
-  ; life_or_discard : int option
-  ; required_life : int
-  ; pay_x_life : bool
-  }
 
 (* A card can pay only one discard. Reserve one land for retrace before
    checking whether a second discard can replace the life payment. *)

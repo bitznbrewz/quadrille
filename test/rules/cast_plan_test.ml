@@ -431,7 +431,7 @@ let%test_unit "Every registered card round-trips and its body binds its own reci
         Cr_rules_test.mk_card ~types:[ Artifact ] name
       | None -> card name
     in
-    match Cr_card_validator.validate_bindings ~oracle def with
+    match Cr_engine.Inspect.Validator.validate_bindings ~oracle def with
     | Ok () -> ()
     | Error issues -> errors := (name, issues) :: !errors);
   [%test_eq: (string * string list) list] [] !errors
@@ -608,7 +608,7 @@ let%test_unit "R49. A nested mode can use the damage event without choosing a ne
   [%test_eq: int] 37 (I.life t Seat_1);
   [%test_eq: int] (before - 1) (List.length (I.hand t Seat_0));
   let invalid body =
-    assert (Result.is_error (Cr_card_validator.validate_bindings ~oracle (trigger body)))
+    assert (Result.is_error (Cr_engine.Inspect.Validator.validate_bindings ~oracle (trigger body)))
   in
   invalid (Core (Counter_spell { target = `Event_stack_item; unless_pay = Some (Const 2) }));
   invalid

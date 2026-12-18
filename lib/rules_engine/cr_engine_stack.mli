@@ -16,3 +16,14 @@ val finish_activate_ability
   -> plan:activation_plan
   -> payment:payment_option list
   -> (unit, string) Result.t
+
+val stack_step : t -> Stack_frame.step -> unit
+
+val resume_stack_choice
+  :  t
+  -> Seat.t
+  -> Stack_frame.choice
+  -> int list
+  -> (unit, string) Result.t
+
+val resolve_trigger : t -> stack_item -> Action.Target.t option -> string

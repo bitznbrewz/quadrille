@@ -10,6 +10,7 @@
   cr_engine_effects
   cr_engine_stack
   cr_engine_combat
+  cr_engine_loop
   cr_engine_view
   cr_card_validator)
  (libraries

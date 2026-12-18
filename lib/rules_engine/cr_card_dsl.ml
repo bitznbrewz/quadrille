@@ -1319,6 +1319,7 @@ module Face_def = struct
     | Split_half
     | Mdfc_back
     | Face_down_disguise
+  [@@deriving sexp]
 
   (** Selected before checking timing, permissions, reductions or targets. The protocol projection cannot
       preserve hybrid pips or X. *)
@@ -1328,6 +1329,7 @@ module Face_def = struct
     ; printed : Cr_mana_cost.t
     ; spell : Spell.t
     }
+  [@@deriving sexp]
 
   let back_spell = function
     | Split { other; _ } | Modal_spell other -> Some other
@@ -1526,12 +1528,14 @@ module Bound_targets = struct
     | Permanent of Ids.Card_instance_id.t
     | Graveyard_card of Ids.Card_instance_id.t
     | Stack_item of Ids.Stack_item_id.t
+  [@@deriving sexp, equal]
 
   type t =
     { rule : Target_spec.t
     ; first : recipient option
-    ; others : recipient list
+    ; others : (Target_spec.t * recipient list) option
     }
+  [@@deriving sexp, equal]
 
   let recipient (spec : Target_spec.t) (target : Action.Target.t) =
     match spec, target with
@@ -1552,8 +1556,8 @@ module Bound_targets = struct
       | _, Some target -> Some (recipient rule target)
     in
     let others =
-      Option.value_map additional ~default:[] ~f:(fun (filter, targets) ->
-        List.map targets ~f:(recipient filter))
+      Option.map additional ~f:(fun (filter, targets) ->
+        filter, List.map targets ~f:(recipient filter))
     in
     { rule; first; others }
   ;;
@@ -1572,7 +1576,19 @@ module Bound_targets = struct
 
   let rule t = t.rule
   let primary t = Option.map t.first ~f:to_action
-  let additional t = List.map t.others ~f:to_action
+  let additional t =
+    Option.value_map t.others ~default:[] ~f:(fun (_, others) -> List.map others ~f:to_action)
+  ;;
+
+  (* Do not let the suspension decoder bypass the recipient-domain checks.
+     In particular the wire representation erases the permanent/graveyard distinction. *)
+  let t_of_sexp sexp =
+    let t = t_of_sexp sexp in
+    let additional = Option.map t.others ~f:(fun (rule, _) -> rule, additional t) in
+    let rebound = bind ?additional t.rule (primary t) in
+    if not (equal t rebound) then invalid_arg "Incorrect target zone in suspended choice";
+    rebound
+  ;;
 end
 
 module Cast_plan = struct
@@ -1587,6 +1603,7 @@ module Cast_plan = struct
     ; targets : Bound_targets.t
     ; stack_exit : Cr_object.stack_exit
     }
+  [@@deriving sexp]
 
   let spell (face : Face_def.selected) = function
     | Some (Alt_cost.Overload { body; _ }) -> Spell.Resolve (Untargeted_effect.body body)
@@ -1655,6 +1672,33 @@ module Cast_plan = struct
     if (not (requires_x t)) || Option.is_some t.chosen_x || x < 0
     then invalid_arg "Invalid or duplicate X binding";
     { t with chosen_x = Some x }
+  ;;
+
+  (* A private plan decoded from a frame must obey the same X, mode and
+     target constraints as a newly announced spell. *)
+  let t_of_sexp sexp =
+    let t = t_of_sexp sexp in
+    let original = spell t.face t.alt_cost in
+    let modes =
+      if Spell.equal original t.spell
+      then None
+      else (
+        match original, t.spell with
+        | Resolve (Core (Modal { modes; _ })), Resolve (Core (Sequence bodies)) ->
+          Some
+            (List.map bodies ~f:(fun chosen ->
+               List.find_exn modes ~f:(fun (_, body) -> Core_effect.equal body chosen)))
+        | _ -> invalid_arg "Invalid spell in suspended cast")
+    in
+    let announced =
+      announce ?modes { t with spell = original }
+        ~target:(Bound_targets.primary t.targets) ~additional:None
+    in
+    if not (Target_spec.equal (Bound_targets.rule announced.targets) (Bound_targets.rule t.targets))
+    then invalid_arg "Incorrect target domain in suspended cast";
+    match t.chosen_x with
+    | None -> t
+    | Some x -> choose_x { t with chosen_x = None } x
   ;;
 
   let mana_value t =

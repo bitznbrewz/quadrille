@@ -33,6 +33,7 @@ type result =
   ; mana_value : int
   ; objects : (Cr_object.t * Evaluated_characteristics.t) list
   }
+[@@deriving sexp]
 
 type context =
   { world : world

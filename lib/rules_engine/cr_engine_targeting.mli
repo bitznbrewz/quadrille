@@ -41,13 +41,6 @@ val solve_spell_payment
 
 type x_choices = Fixed | Variable of int list
 
-type additional_payment =
-  { retrace_lands : Ids.Card_instance_id.t list option
-  ; discardable : Ids.Card_instance_id.t list
-  ; life_or_discard : int option
-  ; required_life : int
-  ; pay_x_life : bool
-  }
 
 val additional_payment : t -> Seat.t -> Cr_card_dsl.Cast_plan.t -> additional_payment
 val mana_at : Cr_mana_cost.t -> chosen_x:int option -> reduction:int -> Cr_mana_cost.t
