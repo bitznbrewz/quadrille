@@ -125,6 +125,15 @@ let validate_commander_deck_legality ~catalog (dl : Decklist.t) : string list =
   Queue.to_list issues
 ;;
 
+let fallback_diagnostics = function
+  | [] -> []
+  | names -> [ "Approximate rules fallback for " ^ String.concat ~sep:", " names ]
+;;
+
+let pod_fallback_diagnostics ?extra_defs decks =
+  fallback_diagnostics (R_dsl.Coverage_report.compute ?extra_defs decks).fallback_names
+;;
+
 let run_stage_0
       ~catalog
       ~(target_bracket : Bracket.Tier.t)
@@ -233,7 +242,7 @@ let run_stage_0
   ; dsl_coverage
   ; legality_issues
   ; status
-  ; diagnostics = Queue.to_list diagnostics
+  ; diagnostics = fallback_diagnostics dsl_coverage.fallback_names @ Queue.to_list diagnostics
   }
 ;;
 
@@ -723,7 +732,7 @@ let run_stage_2
          ; wins_by_deck = summary.wins_by_deck
          ; dsl_coverage
          ; status
-         ; diagnostics = Queue.to_list diagnostics
+         ; diagnostics = pod_fallback_diagnostics ~extra_defs decks @ Queue.to_list diagnostics
          })
 ;;
 
@@ -878,6 +887,6 @@ let run_stage_3
          ; llm_critique = None
          ; sample_transcript_lines
          ; status
-         ; diagnostics
+         ; diagnostics = pod_fallback_diagnostics ~extra_defs decks @ diagnostics
          })
 ;;

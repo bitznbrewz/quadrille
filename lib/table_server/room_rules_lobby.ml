@@ -263,6 +263,23 @@ let restore_rules_session_in_room
     Ok ()
 ;;
 
+let support_error t decks =
+  let module Support = Quadrille_rules.Deck_support in
+  match
+    List.concat_map decks ~f:(fun (d : Rules_deck.prepared_deck) ->
+      Support.unsupported_names ~extra_defs:t.cr_dsl_overlay d.deck)
+    |> List.dedup_and_sort ~compare:String.compare
+  with
+  | [] -> None
+  | names -> Some (Support.error_message names)
+;;
+
+let seated_decks room =
+  rules_seat_indices room
+  |> List.filter_map ~f:(fun seat ->
+    if is_rules_lobby_occupied_seat room seat then room.rules_lobby_decks.(seat) else None)
+;;
+
 let start_rules_session_in_room (t : manager_state) ~(room : room) ~seed ~ack_for_conn
   : (unit, string) Deferred.Result.t
   =
@@ -332,17 +349,21 @@ let start_rules_session_in_room (t : manager_state) ~(room : room) ~seed ~ack_fo
                make_rules_session_callbacks t room session_ref
              in
              let%map res =
-               Rules_session.create
-                 ~room_code:room.room_code
-                 ~seed
-                 ~initial_version
-                 ~bot_think_delay:t.bot_think_delay
-                 ~extra_defs:t.cr_dsl_overlay
-                 ~seats
-                 ~on_update
-                 ~on_bots_changed
-                 ~on_persist_event
-                 ()
+               (* Recheck the exact decks and overlay after awaiting the archive. *)
+               match support_error t (List.map seats ~f:(fun s -> s.deck)) with
+               | Some message -> return (Error message)
+               | None ->
+                 Rules_session.create
+                   ~room_code:room.room_code
+                   ~seed
+                   ~initial_version
+                   ~bot_think_delay:t.bot_think_delay
+                   ~extra_defs:t.cr_dsl_overlay
+                   ~seats
+                   ~on_update
+                   ~on_bots_changed
+                   ~on_persist_event
+                   ()
              in
              (match res with
               | Error _ as err -> err
@@ -405,12 +426,15 @@ let resolve_fill_bots (t : manager_state) ~(room : room) ~seed ~count =
       (match%bind Rules_deck.of_preset ~scryfall:t.scryfall preset with
        | Error err -> draw chosen repeats err rest
        | Ok deck ->
-         let key = commander_key deck.commander_name in
-         if Hash_set.mem used key
-         then draw chosen (deck :: repeats) last_error rest
-         else (
-           Hash_set.add used key;
-           draw (deck :: chosen) repeats last_error rest))
+         match support_error t [ deck ] with
+         | Some err -> draw chosen repeats err rest
+         | None ->
+           let key = commander_key deck.commander_name in
+           if Hash_set.mem used key
+           then draw chosen (deck :: repeats) last_error rest
+           else (
+             Hash_set.add used key;
+             draw (deck :: chosen) repeats last_error rest))
     | _ ->
       let decks = Array.of_list (List.rev chosen @ List.rev repeats) in
       if count > 0 && Array.is_empty decks
@@ -943,7 +967,7 @@ let handle_fill_bots_and_start_rules
               then Some (sprintf "Seat %d must load a deck before starting." (s + 1))
               else None)
         in
-        (match human_deck_err with
+        (match Option.first_some human_deck_err (support_error t (seated_decks room)) with
          | Some msg ->
            send_err msg;
            return ()
@@ -995,8 +1019,15 @@ let handle_fill_bots_and_start_rules
                                 "Open seats changed while resolving bot decks; please \
                                  try again")
                          else (
+                           let decks = seated_decks room @ List.map bots_needed ~f:snd in
                            let pairs = List.zip_exn open_slots bots_needed in
                            let res =
+                             let open Result.Let_syntax in
+                             let%bind () =
+                               match support_error t decks with
+                               | Some message -> Error message
+                               | None -> Ok ()
+                             in
                              List.fold_result
                                pairs
                                ~init:()

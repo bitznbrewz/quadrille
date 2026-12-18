@@ -100,6 +100,21 @@ describe('rules lobby launch', () => {
     assert.equal(starts, 2);
   });
 
+  it('keeps an unsupported deck loaded and distinguishes missing rules from partial support', () => {
+    const host = rules.seats_readiness[0];
+    const coverage = {
+      ...host.coverage!, rules_fallback: 1, missing_rules_cards: ['Abrade'],
+      rules_partial: 1, partial_rules_cards: [['Custom spell', 'Missing optional payment'] as [string, string]],
+    };
+    const seat = { ...host, coverage, deck_valid: false, deck_error: 'Unsupported rules cards (1): Abrade' };
+    lobby(1, { rulesState: { ...rules, phase: ['Lobby'], seats_readiness: [seat], can_start: false } });
+    assert.match(document.querySelector('.rules-deck-ready-note')!.textContent, /Prosper, Tome-Bound/);
+    assert.match(document.querySelector('.rules-start-blocker')!.textContent, /1 unsupported card/);
+    assert.match(document.querySelector('.rules-seat-error')!.textContent, /Abrade/);
+    assert.match(document.querySelector('.rules-seat-tile details')!.textContent, /Missing optional payment/);
+    assert.ok(button('.rules-quickstart-btn').disabled);
+  });
+
   it('keeps the launch guards for missing decks, compilation and spectators', () => {
     lobby(1, { rulesState: { ...rules, seats_readiness: [{ ...rules.seats_readiness[0], deck_valid: false }] } });
     assert.ok(button('.rules-quickstart-btn').disabled);

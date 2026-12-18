@@ -225,6 +225,11 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
     if (!canManageBots) return 'Waiting for a seated player to start the game.';
     if (compileState.active) return 'Card compilation in progress…';
     if (addingBot) return 'Seating bot…';
+    const blocked = rulesState.seats_readiness.find((seat) => !seat.deck_valid && seat.coverage?.rules_fallback);
+    if (blocked?.coverage && blocked.deck_name) {
+      const count = blocked.coverage.rules_fallback;
+      return `${blocked.name} has ${count} unsupported ${count === 1 ? 'card' : 'cards'}. Compile missing cards or choose another deck.`;
+    }
     if (mySeat !== null && !myReadiness?.deck_valid) return 'Choose or import your deck to start.';
     const missingDeck = rulesState.seats_readiness.find((seat) => !seat.deck_valid);
     if (missingDeck) return `Waiting for ${missingDeck.name} to load a valid deck.`;
@@ -332,7 +337,7 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
             <div className="rules-deck-picker-head">
               <div>
                 <strong>Your Deck</strong>{' '}
-                {myReadiness?.deck_valid ? (
+                {myReadiness?.deck_name ? (
                   <span className="rules-deck-ready-note">
                     Loaded: {myReadiness.commander_name ?? myReadiness.deck_name}
                   </span>
@@ -494,15 +499,23 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
                         className={`rules-cov-pill ${isComplete ? 'complete' : 'missing'}`}
                         title={
                           isComplete
-                            ? `100% CR rules & catalog coverage (${cov.total_unique} unique cards)`
+                            ? `All cards have rules and catalog entries (${cov.total_unique} unique cards)`
                             : `${missingCount} card(s) missing from Catalog or CR Rules (${cov.rules_full} full, ${cov.rules_partial} partial, ${cov.rules_fallback} fallback)`
                         }
                       >
-                        {isComplete ? '✓ 100% CR' : `✦ ${missingCount} uncompiled`}
+                        {isComplete ? '✓ Compiled' : `✦ ${missingCount} uncompiled`}
                       </span>
                     );
                   })()}
                 </div>
+                {!!seatInfo.coverage?.partial_rules_cards.length && (
+                  <details>
+                    <summary>{seatInfo.coverage.rules_partial} partially supported</summary>
+                    {seatInfo.coverage.partial_rules_cards.map(([name, reason]) => (
+                      <div key={name}>{name} — {reason}</div>
+                    ))}
+                  </details>
+                )}
                 {seatInfo.deck_error && (
                   <div className="rules-seat-error">{seatInfo.deck_error}</div>
                 )}

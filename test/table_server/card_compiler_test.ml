@@ -769,14 +769,11 @@ let%expect_test "End-to-end WS Import_deck -> Compile_missing_cards -> disk over
         ()
     in
     let presets =
-      List.mapi Quadrille_rules.Sample_decks.default_pod ~f:(fun idx (_, deck) ->
-        { Bot_decks.Preset.id = sprintf "preset_%d" idx
-        ; name = deck.name
-        ; commander = deck.commander.name
-        ; source_label = "playgroup_pod.json"
-        ; primer = deck.primer
-        ; kind = `Pod_deck deck
-        })
+      Bot_decks.load_presets ()
+      |> List.filter ~f:(fun p ->
+        match p.kind with
+        | `Pod_deck _ -> true
+        | `Text_deck _ -> false)
     in
     let mgr1 =
       Room.Manager.create
@@ -927,7 +924,7 @@ let%expect_test "End-to-end WS Import_deck -> Compile_missing_cards -> disk over
          ; name = Some "Opponent Bot"
          ; persona = Protocol.Bot_persona.Timmy
          ; engine = Protocol.Bot_engine.Heuristic
-         ; deck = Protocol.Bot_deck_source.Preset { preset_id = "preset_0" }
+         ; deck = Protocol.Bot_deck_source.Preset { preset_id = (List.hd_exn presets).id }
          ; spark_host = None
          });
     let%bind () =
@@ -1422,14 +1419,11 @@ let%expect_test "M3: Reject Start_rules_game and Fill_bots_and_start_rules while
         ()
     in
     let presets =
-      List.mapi Quadrille_rules.Sample_decks.default_pod ~f:(fun idx (_, deck) ->
-        { Bot_decks.Preset.id = sprintf "preset_%d" idx
-        ; name = deck.name
-        ; commander = deck.commander.name
-        ; source_label = "playgroup_pod.json"
-        ; primer = deck.primer
-        ; kind = `Pod_deck deck
-        })
+      Bot_decks.load_presets ()
+      |> List.filter ~f:(fun p ->
+        match p.kind with
+        | `Pod_deck _ -> true
+        | `Text_deck _ -> false)
     in
     let gate = Ivar.create () in
     let mgr =
@@ -1486,12 +1480,18 @@ let%expect_test "M3: Reject Start_rules_game and Fill_bots_and_start_rules while
          ; name = Some "Opponent Bot"
          ; persona = Protocol.Bot_persona.Timmy
          ; engine = Protocol.Bot_engine.Heuristic
-         ; deck = Protocol.Bot_deck_source.Preset { preset_id = "preset_0" }
+         ; deck = Protocol.Bot_deck_source.Preset { preset_id = (List.hd_exn presets).id }
          ; spark_host = None
          });
     let%bind () =
       read_until c ~f:(function
-        | Protocol.Server_msg.Rules_state rs when rs.can_start -> Some ()
+        | Protocol.Server_msg.Rules_state rs when List.length rs.seats_readiness = 2 ->
+          let seat = List.hd_exn rs.seats_readiness in
+          assert (not rs.can_start && not seat.deck_valid);
+          let error = Option.value_exn seat.deck_error in
+          assert (String.is_substring error ~substring:"Homebrew Sylvan Leader");
+          assert (String.is_substring error ~substring:"Homebrew Verdant Ritual");
+          Some ()
         | _ -> None)
     in
     (* Kick off gated compilation — server must immediately broadcast can_start=false *)
@@ -2021,7 +2021,14 @@ let%test_unit "Rules-deck import reports unsupported Oracle clauses separately f
   let extra_defs = String.Map.singleton bears.name def in
   let oracle = Rules_deck.card_ref_to_enriched_oracle bears in
   assert (Dsl.Coverage_tier.is_fallback (Dsl.lookup oracle).coverage);
-  assert (Dsl.Coverage_tier.is_full (Dsl.lookup ~extra_defs oracle).coverage)
+  assert (Dsl.Coverage_tier.is_full (Dsl.lookup ~extra_defs oracle).coverage);
+  let deck = { prepared.deck with mainboard = [ oracle ] } in
+  [%test_eq: string list]
+    (Quadrille_rules.Deck_support.unsupported_names deck)
+    [ bears.name; commander.name ];
+  [%test_eq: string list]
+    (Quadrille_rules.Deck_support.unsupported_names ~extra_defs deck)
+    [ commander.name ]
 ;;
 
 let%test_unit "Outer duplicate keys cannot hide supplied costs or optional payments" =
@@ -2115,4 +2122,36 @@ let%test_unit "Generic mana overflow is rejected across explicit cost routes" =
   check "{1}{1}" ~accepted:true;
   check (sprintf "{%d}{1}" Int.max_value) ~accepted:false;
   check (sprintf "{%d}{%d}{2}" Int.max_value Int.max_value) ~accepted:false
+;;
+
+let%test_unit "Compiled overlays require schema 2 on disk and in session JSON" =
+  let module Def = Dsl.Card_def in
+  let def = Def.default ~name:"Test overlay" ~coverage:Full in
+  let body =
+    match Def.sexp_of_t def with
+    | List [ List [ Atom "schema_version"; Atom "2" ]; List [ Atom "definition"; body ] ] ->
+      body
+    | _ -> failwith "Expected a v2 envelope"
+  in
+  let rejects f =
+    match Result.try_with f with
+    | Ok _ -> failwith "Accepted incompatible overlay"
+    | Error exn ->
+      let msg = String.lowercase (Exn.to_string exn) in
+      assert (String.is_substring msg ~substring:"schema_version");
+      assert (String.is_substring msg ~substring:"recompile")
+  in
+  let encoded = `String (Sexp.to_string_mach body) in
+  assert (Def.equal def (Def.t_of_yojson (Def.yojson_of_t def)));
+  let card = mk_card ~type_line:"Artifact" def.name in
+  assert (Result.is_error (Card_compiler.lower_cr_dsl_json ~card (Def.yojson_of_t def)));
+  rejects (fun () -> Def.t_of_yojson encoded);
+  rejects (fun () ->
+    Def.t_of_yojson (`Assoc [ "schema_version", `Int 3; "definition", `String "invalid" ]));
+  let data_dir = make_temp_dir "quadrille_overlay_version" in
+  let scryfall = Scryfall.create ~cache_dir:data_dir ~custom_resolver:(homebrew_deck_resolver ()) () in
+  let path = Filename.concat data_dir "cr_dsl_overlay.sexp" in
+  List.iter [ body; Sexp.of_string "((schema_version 1)(definition invalid))" ] ~f:(fun sexp ->
+    Out_channel.write_all path ~data:(Sexp.to_string_mach sexp);
+    rejects (fun () -> Room.Manager.create ~data_dir ~scryfall ~presets:[] ()))
 ;;

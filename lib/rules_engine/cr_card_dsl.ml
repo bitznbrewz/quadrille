@@ -905,17 +905,40 @@ module Card_def = struct
     }
   [@@deriving sexp, compare, equal]
 
-  let yojson_of_t (t : t) : Yojson.Safe.t =
-    `String (Sexp.to_string_mach (sexp_of_t t))
+  (* Check the envelope before decoding any constructors from a cached AST. *)
+  let schema_version = 2
+  let encode = sexp_of_t
+  let decode = t_of_sexp
+
+  let incompatible () =
+    failwithf
+      "Missing or incompatible Card_def schema_version (expected %d). Recompile the card overlay."
+      schema_version
+      ()
+  ;;
+
+  let sexp_of_t def : Sexp.t =
+    List [ List [ Atom "schema_version"; Int.sexp_of_t schema_version ]
+         ; List [ Atom "definition"; encode def ] ]
+  ;;
+
+  let t_of_sexp (sexp : Sexp.t) =
+    match sexp with
+    | List [ List [ Atom "schema_version"; Atom version ]; List [ Atom "definition"; body ] ]
+      when String.equal version (Int.to_string schema_version) -> decode body
+    | _ -> incompatible ()
+  ;;
+
+  let yojson_of_t def : Yojson.Safe.t =
+    `Assoc [ "schema_version", `Int schema_version
+           ; "definition", `String (Sexp.to_string_mach (encode def)) ]
   ;;
 
   let t_of_yojson : Yojson.Safe.t -> t = function
-    | `String s -> t_of_sexp (Sexp.of_string s)
-    | other ->
-      failwithf
-        "Card_def.t_of_yojson: expected string Sexp, got %s"
-        (Yojson.Safe.to_string other)
-        ()
+    | `Assoc [ "schema_version", `Int version; "definition", `String body ]
+    | `Assoc [ "definition", `String body; "schema_version", `Int version ]
+      when version = schema_version -> decode (Sexp.of_string body)
+    | _ -> incompatible ()
   ;;
 
   let default ~name ~coverage : t =
@@ -3910,6 +3933,25 @@ let companion_faces =
   ]
 ;;
 
+module Resolution = struct
+  type t =
+    | Builtin of Card_def.t
+    | Compiled of Card_def.t
+    | Fallback of Card_def.t
+end
+
+let resolve ?extra_defs (oracle : Card.Oracle_card.t) : Resolution.t =
+  match lookup_builtin_by_name oracle.name with
+  | Some def -> Builtin def
+  | None ->
+    (match Option.bind extra_defs ~f:(fun defs -> lookup_in_extra defs oracle.name) with
+     | Some def when not (Coverage_tier.is_fallback def.coverage) -> Compiled def
+     | Some def -> Fallback def
+     | None -> Fallback (fallback_def oracle))
+;;
+
+(* Gameplay also looks up generated objects and alternate faces. These are
+   deliberately not registered as independent cards for deck admission. *)
 let lookup ?extra_defs (oracle : Card.Oracle_card.t) =
   match lookup_by_name ?extra_defs oracle.name with
   | Some def -> def
@@ -3945,7 +3987,10 @@ module Coverage_report = struct
     let fallback_cards = ref 0 in
     let unique_tbl = String.Table.create () in
     List.iter all_cards ~f:(fun oracle ->
-      let def = lookup ?extra_defs oracle in
+      let def =
+        match resolve ?extra_defs oracle with
+        | Builtin d | Compiled d | Fallback d -> d
+      in
       (match def.coverage with
        | Full -> incr full_cards
        | Partial _ -> incr partial_cards

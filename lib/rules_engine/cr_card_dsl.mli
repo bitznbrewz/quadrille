@@ -651,6 +651,7 @@ module Card_def : sig
     }
   [@@deriving sexp, compare, equal]
 
+  val schema_version : int
   val yojson_of_t : t -> Yojson.Safe.t
   val t_of_yojson : Yojson.Safe.t -> t
   val default : name:string -> coverage:Coverage_tier.t -> t
@@ -663,6 +664,17 @@ val mantle_pump : Activated_ability_def.t
 val normalize_name : string -> string
 val front_face_name : string -> string
 val normalize_extra_defs : Card_def.t String.Map.t -> Card_def.t String.Map.t
+module Resolution : sig
+  type t =
+    | Builtin of Card_def.t
+    | Compiled of Card_def.t
+    | Fallback of Card_def.t
+end
+
+(** Resolve a deck card against validated overlays. For untrusted definitions use
+    [Deck_support] to run the engine validator before admission. *)
+val resolve : ?extra_defs:Card_def.t String.Map.t -> Card.Oracle_card.t -> Resolution.t
+
 val lookup : ?extra_defs:Card_def.t String.Map.t -> Card.Oracle_card.t -> Card_def.t
 val lookup_by_name : ?extra_defs:Card_def.t String.Map.t -> string -> Card_def.t option
 val has_builtin : string -> bool

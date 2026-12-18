@@ -726,6 +726,6 @@ let run_hybrid_remote_stage_3
          ; llm_critique = None
          ; sample_transcript_lines
          ; status
-         ; diagnostics
+         ; diagnostics = Evaluator.pod_fallback_diagnostics decks @ diagnostics
          })
 ;;

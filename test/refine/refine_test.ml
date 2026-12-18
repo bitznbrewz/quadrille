@@ -157,6 +157,9 @@ let%expect_test "Stage 0 + Stage 1 + Programmatic Proposer respects locked cards
   let s0 =
     Refine.Evaluator.run_stage_0 ~catalog ~target_bracket:Bracket_2 prosper
   in
+  assert (List.exists s0.diagnostics ~f:(fun line ->
+    String.is_substring line ~substring:"Abrade"
+    && String.is_substring line ~substring:"Prosper, Tome-Bound"));
   let s1 =
     Refine.Evaluator.run_stage_1
       ~catalog

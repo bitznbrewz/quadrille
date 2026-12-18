@@ -23,14 +23,11 @@ let offline_scryfall ~data_dir =
 ;;
 
 let sample_presets () : Bot_decks.Preset.t list =
-  List.mapi Quadrille_rules.Sample_decks.default_pod ~f:(fun idx (_seat, deck) ->
-    { Bot_decks.Preset.id = sprintf "playgroup_%d_%d" idx (String.hash deck.commander.name |> Int.abs)
-    ; name = deck.name
-    ; commander = deck.commander.name
-    ; source_label = "playgroup_pod.json"
-    ; primer = deck.primer
-    ; kind = `Pod_deck deck
-    })
+  Bot_decks.load_presets ()
+  |> List.filter ~f:(fun p ->
+    match p.kind with
+    | `Pod_deck _ -> true
+    | `Text_deck _ -> false)
 ;;
 
 let deterministic_seed_generator ?(start = 2026) () =
@@ -298,7 +295,13 @@ let%test_unit "Fill bots shuffles both deck sources and prefers distinct command
     in
     (* Keep the seeded draws stable as new text decks are added. The spectator game below
        uses the full default catalog. *)
-    let pool = pod @ List.take text 2 in
+    let unsupported, supported =
+      List.partition_tf text ~f:(fun p ->
+        List.mem [ "Aesi, Tyrant of Gyre Strait"; "Prosper, Tome-Bound" ]
+          p.commander ~equal:String.equal)
+    in
+    assert (List.length unsupported = 2);
+    let pool = pod @ List.take supported 2 in
     let%bind draws =
       Deferred.List.map (List.range 1 9) ~how:`Sequential ~f:(draw ~presets:pool)
     in
@@ -335,7 +338,9 @@ let%test_unit "Fill bots shuffles both deck sources and prefers distinct command
     assert (List.for_all all_bots ~f:(in_pool presets));
     let first = List.nth_exn pod 1 in
     let second = List.nth_exn pod 2 in
-    let third = List.hd_exn text in
+    let%bind strict, _ = draw ~presets:(host :: first :: unsupported) 42 in
+    [%test_eq: string list] strict [ first.commander; host.commander; first.commander ];
+    let third = List.hd_exn supported in
     let invalid =
       { third with
         id = "invalid"
@@ -370,7 +375,7 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
         ~scryfall
         ~bot_think_delay:Time_ns.Span.zero
         ~presets
-        ~seed_generator:(deterministic_seed_generator ())
+        ~seed_generator:(deterministic_seed_generator ~start:42 ())
         ()
     in
     let human = connect_client mgr in
@@ -2508,4 +2513,72 @@ let%expect_test "Rules_session London Mulligan: free #1, mulligan #2 + bottom 1,
     {|
     r1=true r2=true r3=true r4=true priority=true t1_hand=7 logs=(true,true,true) replay_ok=true
     |}]
+;;
+
+let%test_unit "Strict readiness, direct start and fill reject the selected deck by name" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let data_dir = Filename_unix.temp_dir "quadrille_strict_import_" "" in
+    let catalog =
+      Quadrille_core.Catalog.load_sexp_file "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
+    in
+    let deck =
+      Quadrille_core.Decklist.of_string
+        "Commander: Prosper, Tome-Bound\nDeck:\n96 Swamp\n1 Abrade\n1 Scrap Mastery\n1 Phyrexian Obliterator\n"
+      |> Or_error.ok_exn
+      |> Quadrille_rules.Deck.of_decklist ~catalog
+      |> Result.ok_or_failwith
+    in
+    let opponent = List.hd_exn (sample_presets ()) in
+    let preset =
+      { opponent with id = "strict"; name = deck.name; commander = deck.commander.name
+                    ; kind = `Pod_deck deck }
+    in
+    let mgr =
+      Room.Manager.create ~data_dir ~scryfall:(offline_scryfall ~data_dir)
+        ~presets:[ preset; opponent ] ()
+    in
+    let c = connect_client mgr in
+    let state () = Option.value_exn c.latest_rules in
+    Monitor.protect
+      ~finally:(fun () ->
+        c.close ();
+        Room.Manager.close_all_bots mgr;
+        Room.Manager.flush_all mgr)
+      (fun () ->
+        c.send (Hello { room = "strict"; name = "Host"; token = None; max_seats = Some 4
+                      ; as_spectator = None });
+        let%bind () = wait_until c ~f:(fun c -> Option.is_some c.latest_rules) in
+        c.send (Init_rules_mode { seq = 1; mode = Rules_enforced });
+        let%bind () = wait_until c ~f:(fun c -> ack_reached c 1) in
+        c.send (Load_preset_deck { seq = 2; preset_id = preset.id });
+        let%bind () = wait_until c ~f:(fun c -> not (List.is_empty c.import_results)) in
+        c.send (Add_bot { seq = 3; name = None; persona = Timmy; engine = Heuristic
+                        ; deck = Preset { preset_id = opponent.id }; spark_host = None });
+        let%bind () =
+          wait_until c ~f:(fun _ -> List.length (state ()).seats_readiness = 2)
+        in
+        let host = List.hd_exn (state ()).seats_readiness in
+        assert (not (state ()).can_start && not host.deck_valid);
+        let names = [ "Abrade"; "Phyrexian Obliterator"; "Prosper, Tome-Bound"; "Scrap Mastery" ] in
+        [%test_eq: string list]
+          (List.sort (Option.value_exn host.coverage).missing_rules_cards ~compare:String.compare)
+          names;
+        let check message =
+          List.iter names ~f:(fun name -> assert (String.is_substring message ~substring:name))
+        in
+        check (Option.value_exn host.deck_error);
+        check (Option.value_exn (state ()).start_blocker);
+        let reject seq command =
+          c.send command;
+          let error c = List.Assoc.find c.errors (Some seq) ~equal:(Option.equal Int.equal) in
+          let%map () = wait_until c ~f:(fun c -> Option.is_some (error c)) in
+          check (Option.value_exn (error c));
+          assert (Protocol.Rules_game_phase.equal (state ()).phase Lobby);
+          [%test_eq: int] 2 (List.length (state ()).seats_readiness);
+          [%test_eq: string option] (Some preset.commander)
+            (List.hd_exn (state ()).seats_readiness).commander_name
+        in
+        let%bind () = reject 4 (Start_rules_game { seq = 4; seed = Some 42 }) in
+        reject 5 (Fill_bots_and_start_rules { seq = 5; engine = Heuristic })))
 ;;

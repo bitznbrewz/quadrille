@@ -23,26 +23,14 @@ let offline_scryfall ~data_dir =
 ;;
 
 let sample_presets () : Bot_decks.Preset.t list =
-  List.mapi Quadrille_rules.Sample_decks.default_pod ~f:(fun idx (_seat, deck) ->
-    { Bot_decks.Preset.id =
-        sprintf "playgroup_%d_%d" idx (String.hash deck.commander.name |> Int.abs)
-    ; name = deck.name
-    ; commander = deck.commander.name
-    ; source_label = "playgroup_pod.json"
-    ; primer = deck.primer
-    ; kind = `Pod_deck deck
-    })
-;;
-
-(* Rebuilding a lobby from Card_refs performs the same validation as a new import.
-   Use a singleton pod deck for this path. Sample_decks deliberately repeats spells. *)
-let importable_preset () =
   Bot_decks.load_presets ()
-  |> List.find_exn ~f:(fun p ->
+  |> List.filter ~f:(fun p ->
     match p.kind with
     | `Pod_deck _ -> true
     | `Text_deck _ -> false)
 ;;
+
+let importable_preset () = List.hd_exn (sample_presets ())
 
 let deterministic_seed_generator ?(start = 4242) () =
   let next = ref start in
@@ -705,6 +693,11 @@ let%test_unit "Restart restores concurrent bottom choices and respects paused op
   Async.Thread_safe.block_on_async_exn (fun () ->
     let open Async in
     let room_code = "opening-restart" in
+    (* This recorded game uses approximate cards. Admission checks for new games
+       must never prevent replaying it or resuming a pending choice. *)
+    assert (
+      List.exists Quadrille_rules.Sample_decks.default_pod ~f:(fun (_, deck) ->
+        not (List.is_empty (Quadrille_rules.Deck_support.unsupported_names deck))));
     let seats =
       List.mapi Quadrille_rules.Sample_decks.default_pod ~f:(fun seat (_, deck) ->
         let bot =

@@ -56,7 +56,10 @@ let seat_deck_cards (room : room) (seat : Seat.t)
     else None
 ;;
 
-let compute_deck_coverage (t : manager_state) (cards : Card_ref.t list)
+let compute_oracle_coverage
+      (t : manager_state)
+      ~resolve
+      (cards : Quadrille_protocol.Card.Oracle_card.t list)
   : Protocol.Deck_coverage_summary.t
   =
   let module Dsl = Quadrille_rules.Cr_card_dsl in
@@ -82,18 +85,14 @@ let compute_deck_coverage (t : manager_state) (cards : Card_ref.t list)
     if Quadrille_core.Catalog.mem t.bracket_catalog c.name
     then incr catalog_covered
     else Queue.enqueue missing_catalog c.name;
-    let oracle = Rules_deck.card_ref_to_enriched_oracle c in
-    let def =
-      match Dsl.lookup_by_name ~extra_defs:t.cr_dsl_overlay c.name with
-      | Some d -> d
-      | None -> Dsl.lookup ~extra_defs:t.cr_dsl_overlay oracle
+    let coverage =
+      match (resolve ~extra_defs:t.cr_dsl_overlay c : Dsl.Resolution.t) with
+      | Builtin def | Fallback def -> def.coverage
+      | Compiled def ->
+        incr rules_runtime_compiled;
+        def.coverage
     in
-    let from_overlay =
-      (not (Dsl.has_builtin c.name))
-      && Dsl.has_compiled ~extra_defs:t.cr_dsl_overlay c.name
-    in
-    if from_overlay then incr rules_runtime_compiled;
-    match def.coverage with
+    match coverage with
     | Full -> incr rules_full
     | Partial reason ->
       incr rules_partial;
@@ -112,6 +111,11 @@ let compute_deck_coverage (t : manager_state) (cards : Card_ref.t list)
   ; partial_rules_cards = Queue.to_list partial_rules
   ; sparky_configured = Card_compiler.sparky_configured t.card_compiler
   }
+;;
+
+let compute_deck_coverage t cards =
+  compute_oracle_coverage t ~resolve:Quadrille_rules.Deck_support.resolve
+    (List.map cards ~f:Rules_deck.card_ref_to_enriched_oracle)
 ;;
 
 let compute_seats_readiness (t : manager_state) (room : room)
@@ -136,16 +140,34 @@ let compute_seats_readiness (t : manager_state) (room : room)
         | None ->
           Option.is_some room.rules_lobby_bots.(p.seat) || Hashtbl.mem room.bots p.seat
       in
-      let deck_name, commander_name, deck_valid, deck_error =
+      let deck_name, commander_name, deck_error, coverage =
         match room.rules_lobby_decks.(p.seat) with
         | Some prepared ->
-          Some prepared.deck_name, Some prepared.commander_name, true, None
-        | None -> None, None, false, room.rules_lobby_deck_errors.(p.seat)
+          let strict =
+            Option.is_none room.rules_session
+            && Protocol.Rules_mode.equal room.rules_mode Rules_enforced
+          in
+          let resolve ~extra_defs oracle =
+            if strict
+            then Quadrille_rules.Deck_support.resolve ~extra_defs oracle
+            else Quadrille_rules.Cr_card_dsl.resolve ~extra_defs oracle
+          in
+          let deck = prepared.deck in
+          let coverage = compute_oracle_coverage t ~resolve (deck.commander :: deck.mainboard) in
+          let error =
+            match coverage.missing_rules_cards with
+            | _ :: _ as names when strict -> Some (Quadrille_rules.Deck_support.error_message names)
+            | _ -> None
+          in
+          Some prepared.deck_name, Some prepared.commander_name, error, Some coverage
+        | None ->
+          let coverage =
+            Option.map (seat_deck_cards room p.seat) ~f:(fun (commanders, mainboard) ->
+              compute_deck_coverage t (commanders @ mainboard))
+          in
+          None, None, room.rules_lobby_deck_errors.(p.seat), coverage
       in
-      let coverage =
-        Option.map (seat_deck_cards room p.seat) ~f:(fun (commanders, mainboard) ->
-          compute_deck_coverage t (commanders @ mainboard))
-      in
+      let deck_valid = Option.is_some deck_name && Option.is_none deck_error in
       Some
         { Protocol.Rules_seat_readiness.seat = p.seat
         ; name = p.name

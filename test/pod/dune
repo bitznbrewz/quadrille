@@ -12,3 +12,9 @@
   yojson)
  (preprocess
   (pps ppx_jane)))
+
+(cram
+ (deps
+  ../../bin/main.exe
+  ../../data/playgroup_pod.json
+  ../../catalogs/edh_staples.sexp))

@@ -8,7 +8,8 @@ let import () =
   Quadrille_core.Decklist.of_string
     "Commander: Prosper, Tome-Bound\n\
      Deck:\n\
-     95 Swamp\n\
+     94 Swamp\n\
+     1 Abrade\n\
      1 Sol Ring\n\
      1 Scrap Mastery\n\
      1 Phyrexian Obliterator\n\
@@ -29,11 +30,20 @@ let%test_unit "Deck import separates catalog resolution from CR definition cover
   let report = Dsl.Coverage_report.compute [ Seat_0, deck ] in
   [%test_eq: int] 100 report.total_cards;
   List.iter
-    [ "Scrap Mastery"; "Phyrexian Obliterator"; "Vampire Hexmage" ]
+    [ "Scrap Mastery"; "Phyrexian Obliterator"; "Vampire Hexmage"; "Abrade" ]
     ~f:(fun name ->
       assert (Quadrille_core.Catalog.mem (force catalog) name);
       assert (List.mem report.fallback_names name ~equal:String.equal);
       assert (not (Dsl.has_compiled name)));
+  [%test_eq: string list]
+    (Deck_support.unsupported_names deck)
+    [ "Abrade"; "Phyrexian Obliterator"; "Prosper, Tome-Bound"; "Scrap Mastery"; "Vampire Hexmage" ];
+  List.iter [ "Sol Ring"; "Lightning Bolt" ] ~f:(fun name ->
+    let oracle = from_catalog name in
+    let extra_defs = String.Map.singleton name (Dsl.Card_def.default ~name ~coverage:Fallback) in
+    match Dsl.resolve ~extra_defs oracle with
+    | Builtin def -> assert (Dsl.Coverage_tier.is_full def.coverage)
+    | _ -> failwith name);
   assert (Dsl.has_builtin "Sol Ring");
   assert (not (List.mem report.fallback_names "Sol Ring" ~equal:String.equal))
 ;;
@@ -54,6 +64,16 @@ let%test_unit "A validated partial definition supersedes the inferred effect and
     Cr_engine.validate_card_def ~oracle def |> Result.ok |> Option.value_exn
   in
   let extra_defs = String.Map.singleton oracle.name validated in
+  let unsupported def =
+    Deck_support.unsupported_names ~extra_defs:(String.Map.singleton oracle.name def) (import ())
+    |> List.exists ~f:(String.equal oracle.name)
+  in
+  assert (unsupported invalid);
+  assert (unsupported (Dsl.lookup oracle));
+  assert (not (unsupported validated));
+  (match Dsl.resolve ~extra_defs oracle, Dsl.resolve oracle with
+   | Compiled d, Fallback _ -> assert (Dsl.Card_def.equal d validated)
+   | _ -> failwith "Expected an overlay to supersede inference");
   let report = Dsl.Coverage_report.compute ~extra_defs [ Seat_0, import () ] in
   [%test_eq: (string * string) list] [ oracle.name, reason ] report.partial_entries;
   let t = engine ~extra_defs () in

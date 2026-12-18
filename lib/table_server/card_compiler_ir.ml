@@ -1221,6 +1221,13 @@ let lower_cr_dsl_json ~(card : Card_ref.t) (json : Yojson.Safe.t)
   =
   let open Result.Let_syntax in
   let%bind () = check_unique_fields json in
+  (* Live proposals are not stored definitions. Never silently lower a cached
+     envelope as an empty, full-coverage proposal. *)
+  let%bind () =
+    match json_field json "schema_version", json_field json "definition" with
+    | None, None -> Ok ()
+    | _ -> Error "Expected fresh compiler IR, received a card overlay. Recompile the card."
+  in
   let base_coverage : Dsl.Coverage_tier.t =
     match json_string_opt json "coverage" |> Option.map ~f:String.lowercase with
     | Some "partial" ->

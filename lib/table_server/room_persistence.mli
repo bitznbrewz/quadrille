@@ -69,7 +69,7 @@ val try_load_room
 val flush_room : Room_types.room -> unit Deferred.t
 val flush_all : Room_types.manager_state -> unit Deferred.t
 
-(** Defensively load persisted catalog / CR DSL overlays (skipping any corrupt entries). *)
+(** Skip corrupt catalog entries. Incompatible compiled overlays raise with a recompile diagnostic. *)
 val load_catalog_overlay : string -> Quadrille_core.Catalog.Entry.t String.Map.t
 val load_cr_dsl_overlay : string -> Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t
 

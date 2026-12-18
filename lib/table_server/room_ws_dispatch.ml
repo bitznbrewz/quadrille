@@ -1049,9 +1049,11 @@ let handle_compile_missing_cards
                    if not compile_rules
                    then false
                    else (
-                     match Dsl.lookup_by_name ~extra_defs:t.cr_dsl_overlay card.name with
-                     | None -> true
-                     | Some def -> Dsl.Coverage_tier.is_fallback def.coverage)
+                     match Quadrille_rules.Deck_support.resolve
+                             ~extra_defs:t.cr_dsl_overlay
+                             (Rules_deck.card_ref_to_enriched_oracle card) with
+                     | Fallback _ -> true
+                     | Builtin _ | Compiled _ -> false)
                  in
                  if need_cat || need_rul then Some (card, need_cat, need_rul) else None))
            in

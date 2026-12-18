@@ -899,16 +899,19 @@ let load_catalog_overlay (path : string) : Quadrille_core.Catalog.Entry.t String
 let load_cr_dsl_overlay (path : string)
   : Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t
   =
-  load_sexps_defensive path
-  |> List.fold ~init:String.Map.empty ~f:(fun acc sexp ->
-    match
-      Or_error.try_with (fun () -> Quadrille_rules.Cr_card_dsl.Card_def.t_of_sexp sexp)
-    with
-    | Error _ -> acc
-    | Ok def ->
-      let key = Quadrille_rules.Cr_card_dsl.normalize_name def.name in
-      if String.is_empty key then acc else Map.set acc ~key ~data:def)
-  |> Quadrille_rules.Cr_card_dsl.normalize_extra_defs
+  let module Dsl = Quadrille_rules.Cr_card_dsl in
+  match Sys_unix.file_exists path with
+  | `No -> String.Map.empty
+  | `Yes | `Unknown ->
+    (try
+       Sexp.load_sexps path
+       |> List.map ~f:(fun sexp ->
+         let def = Dsl.Card_def.t_of_sexp sexp in
+         Dsl.normalize_name def.name, def)
+       |> String.Map.of_alist_exn
+       |> Dsl.normalize_extra_defs
+     with exn ->
+       failwithf "Cannot load %s. Recompile the card overlay. %s" path (Exn.to_string exn) ())
 ;;
 
 let write_sexp_lines_atomic ~path (sexps : Sexp.t list) : unit Deferred.t =

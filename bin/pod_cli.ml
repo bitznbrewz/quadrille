@@ -60,14 +60,22 @@ let load_decks ~pod_file ~deck_file ~seat_override ~catalog_path =
               | Ok deck -> Ok (Deck.replace_seat pod ~seat ~deck)))))
 ;;
 
-let print_cr_coverage_summary decks =
+let check_cr_coverage ~allow_fallback decks =
   let cov = Cr_card_dsl.Coverage_report.compute decks in
   printf
     "Cr_engine DSL coverage: %d/%d unique cards full (%d partial, %d fallback)\n%!"
     cov.unique_full
     cov.unique_cards
     cov.unique_partial
-    cov.unique_fallback
+    cov.unique_fallback;
+  match cov.fallback_names with
+  | [] -> return ()
+  | names when allow_fallback ->
+    eprintf "Warning: approximate rules fallback for %s\n%!" (String.concat ~sep:", " names);
+    return ()
+  | names ->
+    eprintf "Cannot serve. %s\n%!" (Deck_support.error_message names);
+    exit 1
 ;;
 
 let make_pod_agents
@@ -230,8 +238,7 @@ let sim_command =
          eprintf "Failed to load pod: %s\n%!" e;
          exit 1
        | Ok decks ->
-         if Match_runner.Engine_kind.equal engine Cr_engine
-         then print_cr_coverage_summary decks;
+         let%bind () = check_cr_coverage ~allow_fallback:true decks in
          let enable_talk = not no_talk in
          let rotate_seats = not no_rotate in
          let telemetry =
@@ -414,8 +421,7 @@ let serve_command =
          eprintf "Failed to load pod: %s\n%!" e;
          exit 1
        | Ok decks ->
-         if Match_runner.Engine_kind.equal engine Cr_engine
-         then print_cr_coverage_summary decks;
+         let%bind () = check_cr_coverage ~allow_fallback:false decks in
          let telemetry =
            if Option.is_some spark_host
            then Some (Openai_agent.Telemetry.create ())

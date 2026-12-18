@@ -71,6 +71,12 @@ val compare_swap_goldfish
   -> unit
   -> Types.Swap_delta.t Or_error.t
 
+(** Named approximations for the entire simulated pod, including opponents. *)
+val pod_fallback_diagnostics
+  :  ?extra_defs:Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t
+  -> (Quadrille_protocol.Seat.t * Quadrille_rules.Deck.t) list
+  -> string list
+
 (** Stage 2: Fourtop 4-player heuristic bot simulation with seat rotation and
     Wilson 95% confidence interval on candidate win rate. *)
 val run_stage_2
