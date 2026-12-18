@@ -36,6 +36,7 @@ module Modification = struct
     | Add_keyword of Cr_keyword.t
     | Grant_ability of Granted_ability.t
     | Cant_attack_seat of Seat.t
+    | Restrict of Restriction.t
     | Cant_block
     | Set_cda_pt of int * int
     | Set_base_pt of int * int
@@ -57,6 +58,7 @@ module Modification = struct
     | Add_keyword _
     | Grant_ability _
     | Cant_attack_seat _
+    | Restrict _
     | Cant_block -> L6_ability
     | Set_cda_pt _ -> L7a_cda
     | Set_base_pt _ -> L7b_set_pt
@@ -129,6 +131,7 @@ let base_characteristics ~extra_defs (obj : Cr_object.t) : Evaluated_characteris
   ; mana_value = Cr_mana_cost.mana_value mana_cost
   ; granted_abilities = []
   ; cant_attack_seats = []
+  ; restrictions = []
   ; cant_block = false
   }
 ;;
@@ -220,6 +223,9 @@ let apply_modification ~extra_defs ~obj (c : Evaluated_characteristics.t) (m : M
     if List.mem c.cant_attack_seats seat ~equal:Seat.equal
     then c
     else { c with cant_attack_seats = seat :: c.cant_attack_seats }
+  (* CR 611.1, 613.11. An external restriction changes the rules, not
+     the object's abilities. Removing abilities cannot remove it. *)
+  | Restrict action -> { c with restrictions = action :: c.restrictions }
   | Cant_block -> { c with cant_block = true }
   | Set_cda_pt (p, t) ->
     { c with base_power = Some p; base_toughness = Some t; power = Some p; toughness = Some t }
@@ -295,11 +301,23 @@ let apply_in_dependency_order ~obj_map ~world ~apply_modification eval_map effec
   in
   let rec loop eval remaining =
     let before = world eval in
-    let probe eff =
-      Map.mapi eval ~f:(fun ~key:id ~data:ev ->
+    let probe (eff : Continuous_effect.t) =
+      let apply ~key:id ~data:ev =
         if matches before eff id ev
         then apply_modification ~obj:(Map.find_exn obj_map id) ev eff.modification
-        else ev)
+        else ev
+      in
+      (* Resolved grants often refer to one of many tokens. Share the rest
+         of the snapshot, still checking the visit timestamp on each id. *)
+      let update map id =
+        Map.change map id ~f:(Option.map ~f:(fun ev -> apply ~key:id ~data:ev))
+      in
+      match eff.filter with
+      | Specific id -> update eval id
+      | Self -> Option.value_map eff.source_id ~default:eval ~f:(update eval)
+      | Resolved_group members when Map.length members < Map.length eval / 2 ->
+        Map.fold members ~init:eval ~f:(fun ~key ~data:_ acc -> update acc key)
+      | _ -> Map.mapi eval ~f:apply
     in
     let pending =
       List.filter_map remaining ~f:(fun eff ->
@@ -312,16 +330,21 @@ let apply_in_dependency_order ~obj_map ~world ~apply_modification eval_map effec
       let depends_on (eff : Continuous_effect.t) ((other : Continuous_effect.t), next) =
         if Effect_id.equal eff.id other.id
         then false
-        else (
-          let after = Lazy.force next in
-          not (enabled after eff)
-          || match eff.filter with
-             | Any | Self | Attached_to_source | Paired_with_source | Specific _ | Resolved_group _ ->
-               false
-             | _ ->
-               let projected = world after in
-               Map.existsi eval ~f:(fun ~key:id ~data:ev ->
-                 not (Bool.equal (matches before eff id ev) (matches projected eff id (Map.find_exn after id)))))
+        else
+          match eff.filter with
+          | Any | Self | Attached_to_source | Paired_with_source | Specific _ | Resolved_group _ ->
+            (* These selectors use only identities and links. The only
+               possible dependency is removal of the source ability. *)
+            eff.from_static_ability
+            && (match other.modification with
+                | Become_basic_land _ | Remove_all_abilities -> not (enabled (Lazy.force next) eff)
+                | _ -> false)
+          | _ ->
+            let after = Lazy.force next in
+            let projected = world after in
+            not (enabled after eff)
+            || Map.existsi eval ~f:(fun ~key:id ~data:ev ->
+                 not (Bool.equal (matches before eff id ev) (matches projected eff id (Map.find_exn after id))))
       in
       (* Timestamp order also breaks dependency loops (CR 613.8b). *)
       let chosen, next =

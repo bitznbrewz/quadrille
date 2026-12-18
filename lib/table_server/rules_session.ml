@@ -193,7 +193,6 @@ type t =
   ; recorder : Quadrille_pod.Replay_journal.Recorder.t
   ; seats : P_seat.t list
   ; seat_names : string array
-  ; commander_names : string array
   ; seat_decks : Rules_deck.prepared_deck option array
   ; extra_defs_alist : (string * Quadrille_rules.Cr_card_dsl.Card_def.t) list
   ; bot_configs : bot_seat_state option array
@@ -891,10 +890,6 @@ let create
             let default_name = P_seat.to_string (Option.value_exn (P_seat.of_int idx)) in
             Option.value_map by_seat.(idx) ~default:default_name ~f:(fun s -> s.name))
         in
-        let commander_names =
-          Array.init 4 ~f:(fun idx ->
-            Option.value_map by_seat.(idx) ~default:"" ~f:(fun s -> s.deck.commander_name))
-        in
         let seat_decks =
           Array.init 4 ~f:(fun idx -> Option.map by_seat.(idx) ~f:(fun s -> s.deck))
         in
@@ -996,7 +991,6 @@ let create
           ; recorder
           ; seats = seats_list
           ; seat_names
-          ; commander_names
           ; seat_decks
           ; extra_defs_alist
           ; bot_configs = Array.of_list bot_list
@@ -1263,7 +1257,9 @@ let visible_object_of_cr
   ; controller = P_seat.to_int eff_controller
   ; zone
   ; tapped = obj.tapped
-  ; does_not_untap = Cr_types.Cr_object.counter_count obj Stun > 0
+  ; does_not_untap =
+      Cr_types.Cr_object.counter_count obj Stun > 0
+      || Option.exists eval_opt ~f:(fun ev -> Cr_types.Evaluated_characteristics.restricted ev Untap_step)
   ; face_down = obj.face_down
   ; active_face = 0
   ; flipped = false
@@ -1302,6 +1298,17 @@ let decision_for_viewer t (viewer : Viewer.t) =
        then Some idx, Some (`Regular prompt), playable_card_ids_of_prompt prompt
        else Some idx, None, []
      | None, None -> None, None, [])
+;;
+
+let commander_damage_entries t defender =
+  List.concat_map t.seats ~f:(fun src ->
+    List.filter_map (Cr_engine.Inspect.commanders t.engine src) ~f:(fun obj ->
+      let damage = Cr_engine.Inspect.commander_damage_by_id t.engine ~defender obj.id in
+      Option.some_if (damage > 0)
+        { Commander_damage_entry.from_seat = P_seat.to_int src
+        ; commander_name = Cr_types.Cr_object.physical_name obj
+        ; damage
+        }))
 ;;
 
 let project_view_interned ~catalog ~(viewer : Viewer.t) t
@@ -1387,28 +1394,13 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
             ~eval_opt:None
             obj)
       in
-      let commander_damage =
-        List.filter_map t.seats ~f:(fun src ->
-          let dmg =
-            Cr_engine.Inspect.commander_damage
-              t.engine
-              ~defender:ps
-              ~from_commander_owner:src
-          in
-          if dmg > 0
-          then
-            Some
-              { Commander_damage_entry.from_seat = P_seat.to_int src
-              ; commander_name = t.commander_names.(P_seat.to_int src)
-              ; damage = dmg
-              }
-          else None)
-      in
+      let commander_damage = commander_damage_entries t ps in
       let commander_casts =
-        let count = Cr_engine.Inspect.commander_casts t.engine ps in
-        if count > 0
-        then [ { Commander_cast_entry.commander_name = t.commander_names.(seat_idx); count } ]
-        else []
+        let commanders = Cr_engine.Inspect.commanders t.engine ps in
+        List.filter_map commanders ~f:(fun obj ->
+          let count = Cr_engine.Inspect.commander_casts_by_id t.engine obj.id in
+          Option.some_if (count > 0 || List.length commanders > 1)
+            { Commander_cast_entry.commander_name = Cr_types.Cr_object.physical_name obj; count })
       in
       let library_count = List.length (Cr_engine.Inspect.library t.engine ps) in
       { View.Player_view.seat = seat_idx
@@ -1417,6 +1409,7 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
       ; commander_damage
       ; counters = Counter_map.empty
       ; commander_casts
+      ; emblems = Cr_engine.Inspect.emblems t.engine ps
       ; auto_pass =
           (match viewer with
            | Viewer.Seat v when v = seat_idx ->
@@ -1513,22 +1506,10 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
           if life <= 0 then [ sprintf "%s is at %d life." name life ] else []
         in
         let cmd_a =
-          List.filter_map t.seats ~f:(fun src ->
-            let dmg =
-              Cr_engine.Inspect.commander_damage
-                t.engine
-                ~defender:ps
-                ~from_commander_owner:src
-            in
-            if dmg >= 21
-            then
-              Some
-                (sprintf
-                   "%s has taken %d commander damage from %s (21+)."
-                   name
-                   dmg
-                   t.commander_names.(P_seat.to_int src))
-            else None)
+          List.filter_map (commander_damage_entries t ps) ~f:(fun entry ->
+            Option.some_if (entry.damage >= 21)
+              (sprintf "%s has taken %d commander damage from %s (21+)."
+                 name entry.damage entry.commander_name))
         in
         (* A reveal such as Gifts Ungiven is public until the cards move.
            Library positions, private looks and pending searches stay hidden. *)

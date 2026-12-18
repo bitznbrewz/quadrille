@@ -20,7 +20,10 @@ const { window } = new JSDOM(`<!doctype html><style>${css}</style><div id="root"
   url: 'http://localhost/',
 });
 const { document } = window;
-Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
+Object.assign(globalThis, {
+  window, document, IS_REACT_ACT_ENVIRONMENT: true,
+  ResizeObserver: class { observe() {} disconnect() {} },
+});
 Object.defineProperty(globalThis, 'localStorage', { value: window.localStorage, configurable: true });
 // The table store and sound preferences read localStorage on first import.
 const { RulesLobbyPanel, RulesPromptOverlay, TargetPickerOverlay } = await import('../components/RulesOverlay');
@@ -245,5 +248,81 @@ describe('rules prompt layers', () => {
     for (const bar of ['.target-picker-bar', '.combat-attack-bar', '.combat-block-bar']) {
       assert.ok(layer(bar) > Math.max(layer('.compact-stack-sheet'), layer('.compact-hand-slot')));
     }
+  });
+});
+
+const { PlayerArea } = await import('../components/PlayerArea');
+const { PlayerDetailsModal, PileViewerModal } = await import('../components/Modals');
+
+describe('two commanders', () => {
+  const catalog = new Map();
+  const [self, other] = view.players;
+  const template = self.battlefield[0];
+  const partners = ['Jenny Flint', 'Madame Vastra'].map((name, i) => ({
+    ...template, id: 300 + i, owner: self.seat, controller: self.seat, is_commander: true,
+    card_id: null, card: { ...template.card!, name }, zone: ['Command', self.seat] as ['Command', number],
+  }));
+  const player = {
+    ...self, command: partners, battlefield: [], hand: [], graveyard: [], exile: [],
+    commander_casts: partners.map((o, i) => ({ commander_name: o.card.name, count: i + 1 })),
+    emblems: ['Tamiyo, Seasoned Scholar — No maximum hand size'],
+  };
+  const opponent = { ...other, command: [], commander_casts: [], battlefield: [] };
+  const playableCardIds = new Set(partners.map((o) => o.id));
+
+  it('renders both leaders at mulligan time, including compact names', () => {
+    const opening = OCAML_RULES_PROMPT_FIXTURES.find((p) => p[0] === 'Opening_hand')!;
+    render(<RulesPromptOverlay view={{ ...view, players: [player, opponent] }} catalog={catalog}
+      mySeat={player.seat} prompt={opening} onRulesAction={() => {}} formFactor="compact-portrait" />);
+    const tiles = Array.from(document.querySelectorAll<HTMLElement>('.opening-cmdr-tile'));
+    assert.deepEqual(tiles.map((tile) => tile.title), ['Jenny Flint', 'Madame Vastra']);
+    assert.equal(document.querySelector('.opening-cmdr-names')?.textContent, 'Jenny Flint & Madame Vastra');
+  });
+
+  it('shows each tax and sends the clicked physical card, with a picker for compact piles', () => {
+    const clicks: number[] = [];
+    const piles: string[] = [];
+    const props = {
+      player, allPlayers: [player, opponent], catalog, mySeat: player.seat,
+      isSelf: true, hasPriority: true, isActiveTurn: true, isRulesActive: true, playableCardIds,
+      pendingPickMode: 'none' as const, onCommand: () => 0, onOpenContextMenu: () => {},
+      onOpenPlayerDetails: () => {}, onPickTargetObject: () => {}, onPickTargetPlayer: () => {},
+      onRulesCardClick: (obj: {id: number}) => clicks.push(obj.id),
+      onOpenPile: (_seat: number, pile: string) => piles.push(pile),
+    };
+    render(<PlayerArea {...props} />);
+    const cast = document.querySelectorAll<HTMLElement>('.cmd-pile .is-castable');
+    assert.equal(cast.length, 2);
+    act(() => cast[1].click());
+    act(() => cast[0].click());
+    assert.deepEqual(clicks, [301, 300]);
+    const taxes = Array.from(document.querySelectorAll('[title*="command zone casts"]'));
+    assert.deepEqual(taxes.map((node) => node.textContent), ['Jenny Flint +2', 'Madame Vastra +4']);
+    assert.equal(document.querySelector('[title*="No maximum hand size"]')?.textContent, 'Emblem');
+    render(<PlayerArea {...props} compactPiles />);
+    act(() => button('.cmd-chip.is-playable').click());
+    assert.deepEqual(clicks, [301, 300]);
+    assert.deepEqual(piles, ['command']);
+    render(<PileViewerModal title="Command Zone" objects={partners} catalog={catalog} mySeat={0}
+      isRulesActive playableCardIds={playableCardIds} onRulesCardClick={props.onRulesCardClick}
+      onCommand={() => 0} onClose={() => {}} onPickTargetObject={() => {}} />);
+    act(() => button('.pile-card-item:nth-child(2) .primary').click());
+    assert.deepEqual(clicks, [301, 300, 301]);
+  });
+
+  it('keeps 11 and 10 separate and credits a stolen commander to its owner', () => {
+    const target = { ...player, command: [partners[0]], commander_damage: [
+      { commander_name: 'Madame Vastra', from_seat: player.seat, damage: 11 },
+      { commander_name: 'Other commander', from_seat: other.seat, damage: 10 },
+    ] };
+    const thief = { ...opponent, battlefield: [{ ...partners[1], controller: other.seat }] };
+    render(<PlayerDetailsModal player={target} allPlayers={[target, thief]} catalog={catalog}
+      canEdit={false} onClose={() => {}} onCommand={() => {}} />);
+    const rows = Array.from(document.querySelectorAll('.modal-list-row'), (r) => r.textContent ?? '');
+    const stolen = rows.filter((text) => text.includes('Vastra'));
+    assert.equal(stolen.length, 1);
+    assert.ok(stolen[0].includes(target.name) && stolen[0].includes('11'));
+    assert.ok(rows.some((row) => row.includes('Other commander') && row.includes('10')));
+    assert.equal(document.querySelector('.modal-list-row.is-lethal'), null);
   });
 });

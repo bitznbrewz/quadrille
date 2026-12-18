@@ -130,7 +130,7 @@ let%test_unit "CR 603.7c. A delayed trigger remembers a particular visit to the 
           (Dies Self)
           (Core
              (Schedule_delayed_trigger
-                { step = End_step
+                { event = Step End_step
                 ; whose = Any
                 ; controller = Controller
                 ; source_zone = Some Graveyard
@@ -186,7 +186,7 @@ let%test_unit "Only the immediately preceding compatible result can be consumed"
     ; Sequence
         [ exile
         ; Schedule_delayed_trigger
-            { step = Upkeep
+            { event = Step Upkeep
             ; whose = Any
             ; controller = Controller
             ; source_zone = None
@@ -319,7 +319,7 @@ let%test_unit "CR 400.7, 603.7. An ability can move its source then schedule tha
              (Sequence
                 [ Move_object (Source (`Battlefield, `Sacrifice))
                 ; Schedule_delayed_trigger
-                    { step = End_step
+                    { event = Step End_step
                     ; whose = Any
                     ; controller = Controller
                     ; source_zone = Some Graveyard
@@ -483,9 +483,16 @@ let%test_unit "CR 701.19. Declining Path to Exile differs from searching and fai
      | Seat_0, Choose_options { options; min_choices = 1; max_choices = 1; _ } ->
        [%test_eq: Zone.t] Exile creature.zone;
        [%test_eq: Zone.t] Stack source.zone;
-       [%test_eq: string list] [ "Forest"; "Fail to find"; "Decline" ] options;
+       [%test_eq: string list] [ "Search"; "Decline" ] options;
        [%test_eq: int list] before (Ramp_test.library_ids t);
-       act t Seat_0 (Choose_option_indices [ Trigger_order_test.index options answer ])
+       let decline = String.equal answer "Decline" in
+       act t Seat_0 (Choose_option_indices [ Bool.to_int decline ]);
+       if not decline then (
+         match decision t with
+         | Seat_0, Choose_options { options; _ } ->
+           [%test_eq: string list] [ "Forest"; "Fail to find" ] options;
+           act t Seat_0 (Choose_option_indices [ Trigger_order_test.index options answer ])
+         | _ -> failwith "Missing land choice")
      | _, prompt ->
        raise_s [%message "Missing search decision" (prompt : Action.Prompt_kind.t)]);
     settle t;
@@ -594,7 +601,7 @@ let%test_unit "CR 404.3. A revealed search lets the owner order graveyard arriva
                  ; tapped = false
                  ; count = 2
                  ; reveal = true
-                 ; optional = false
+                 ; optional = false; shuffle = true
                  }
              ; Gain_life (Controller, Previous_count)
              ])

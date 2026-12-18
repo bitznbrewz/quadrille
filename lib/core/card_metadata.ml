@@ -271,12 +271,20 @@ module Type_line = struct
        | _ -> s, "")
   ;;
 
+  (* CR 205.3m. The two words form a single creature type, including in
+     older catalogs that split every word of the printed type line. *)
+  let rec normalize_subtypes = function
+    | "Time" :: "Lord" :: rest -> "Time Lord" :: normalize_subtypes rest
+    | first :: rest -> first :: normalize_subtypes rest
+    | [] -> []
+  ;;
+
   let parse raw =
     let left, right = split_type_and_subtype raw in
     let left_words = split_words left in
     let supertypes = List.filter_map left_words ~f:Supertype.of_string_opt in
     let card_types = List.filter_map left_words ~f:Card_type.of_string_opt in
-    let subtypes = split_words right in
+    let subtypes = normalize_subtypes (split_words right) in
     { supertypes; card_types; subtypes }
   ;;
 
@@ -768,7 +776,8 @@ let of_pod_card_json (json : Yojson.Safe.t) : t Or_error.t =
         List.dedup_and_sort (base_supertypes @ basic_supers) ~compare:Supertype.compare
       in
       supers, basic_subs
-    | None -> base_supertypes, []
+    | None ->
+      base_supertypes, Type_line.normalize_subtypes (string_list_member json "subtypes")
   in
   let%bind color_identity =
     string_list_member json "color_identity"

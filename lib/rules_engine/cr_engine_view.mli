@@ -118,7 +118,15 @@ module Inspect : sig
     -> Ids.Card_instance_id.t
     -> bool
 
+  val emblems : t -> Seat.t -> string list
+  val commanders : t -> Seat.t -> Cr_object.t list
+  val commander_damage_by_id : t -> defender:Seat.t -> Ids.Card_instance_id.t -> int
+  val commander_casts_by_id : t -> Ids.Card_instance_id.t -> int
+
+  (** Highest damage from one commander of the given owner. *)
   val commander_damage : t -> defender:Seat.t -> from_commander_owner:Seat.t -> int
+
+  (** Total number of casts across this seat’s commanders. *)
   val commander_casts : t -> Seat.t -> int
   val experience_counters : t -> Seat.t -> int
   val attack_tax_against : t -> defender:Seat.t -> num_attackers:int -> int

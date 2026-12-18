@@ -11,9 +11,8 @@ type prepared_deck =
   ; deck_name : string
   }
 
-(** Validate one commander and 99 mainboard cards, checking the front-face
-    commander type before conversion and the colors of every face. Multiple
-    commanders cannot be represented by [Quadrille_rules.Deck.t]. *)
+(** Validate 100 cards including one commander or a compatible pair, checking
+    original front-face types and the color identity of every face. *)
 val of_card_refs
   :  name:string
   -> ?primer:string
@@ -58,3 +57,5 @@ val lookup_face_ref
   -> physical:Quadrille_protocol.Card.Oracle_card.t
   -> Quadrille_protocol.Card.Oracle_card.t
   -> Card_ref.t
+
+val preview_cards : prepared_deck -> Card_ref.t list * Card_ref.t list

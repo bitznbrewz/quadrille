@@ -2147,13 +2147,13 @@ let%test_unit "Generic mana overflow is rejected across explicit cost routes" =
   check (sprintf "{%d}{%d}{2}" Int.max_value Int.max_value) ~accepted:false
 ;;
 
-let%test_unit "Compiled overlays require schema 5 on disk and in session JSON" =
+let%test_unit "Compiled overlays require schema 6 on disk and in session JSON" =
   let module Def = Dsl.Card_def in
   let def = Def.default ~name:"Test overlay" ~coverage:Full in
   let body =
     match Def.sexp_of_t def with
-    | List [ List [ Atom "schema_version"; Atom "5" ]; List [ Atom "definition"; body ] ] -> body
-    | _ -> failwith "Expected a v5 envelope"
+    | List [ List [ Atom "schema_version"; Atom "6" ]; List [ Atom "definition"; body ] ] -> body
+    | _ -> failwith "Expected a v6 envelope"
   in
   let rejects f =
     match Result.try_with f with
@@ -2168,7 +2168,7 @@ let%test_unit "Compiled overlays require schema 5 on disk and in session JSON" =
   let card = mk_card ~type_line:"Artifact" def.name in
   assert (Result.is_error (Card_compiler.lower_cr_dsl_json ~card (Def.yojson_of_t def)));
   rejects (fun () -> Def.t_of_yojson encoded);
-  List.iter [ 2; 3; 4; 6 ] ~f:(fun version ->
+  List.iter [ 2; 3; 4; 5; 7 ] ~f:(fun version ->
     rejects (fun () ->
       Def.t_of_yojson (`Assoc [ "schema_version", `Int version; "definition", encoded ])));
   rejects (fun () ->
@@ -2184,6 +2184,7 @@ let%test_unit "Compiled overlays require schema 5 on disk and in session JSON" =
     ; Sexp.List [ List [ Atom "schema_version"; Atom "2" ]; List [ Atom "definition"; body ] ]
     ; Sexp.List [ List [ Atom "schema_version"; Atom "3" ]; List [ Atom "definition"; body ] ]
     ; Sexp.List [ List [ Atom "schema_version"; Atom "4" ]; List [ Atom "definition"; body ] ]
+    ; Sexp.List [ List [ Atom "schema_version"; Atom "5" ]; List [ Atom "definition"; body ] ]
     ]
     ~f:(fun sexp ->
       Out_channel.write_all path ~data:(Sexp.to_string_mach sexp);

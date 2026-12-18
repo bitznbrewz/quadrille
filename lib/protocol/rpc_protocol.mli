@@ -80,7 +80,8 @@ end
 (** Jane Street [Async_rpc] typed RPC definitions (Bin_prot wire format).
     Version 2 added structured deal intents and verdicts. [submit_speech_rpc]
     stays at v2. [join_seat_rpc] v3 includes public announcements and additional
-    targets in the seat view. Clients with older response layouts fail with a
+    targets in the seat view. Version 4 tracks casts and damage separately for each
+    commander and includes emblems. Clients with older response layouts fail with a
     version error. Bump this version whenever [Server_message.t] changes. *)
 val join_seat_rpc
   : ( Seat.t option * string

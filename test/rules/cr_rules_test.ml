@@ -715,7 +715,7 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
                           let si = sym_to_i sym in
                           p2.(si) <- p2.(si) + amount;
                           if dfs nmask p2 (life_left - life_cost - self_damage) then found := true))
-                  | Nontapping _ ->
+                  | Nontapping _ | Conditional _ ->
                     failwith "This tap-only DFS does not generate independent activations"
                   | Tap_without_symbol sym ->
                     let p2 = Array.copy p in
@@ -2539,6 +2539,10 @@ let%expect_test "Item 11: Path to Exile only fetches true basic lands; effect/MD
   (match pass_until_phase_or_prompt eng ~stop_on:(fun _ -> function
            | Priority _ -> false
            | _ -> true) with
+   | Needs_decision { seat = Seat_1; prompt = Choose_options { options = [ "Search"; "Decline" ]; _ }; _ } ->
+     Cr_engine.apply_action eng Seat_1 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith
+   | _ -> assert false);
+  (match Cr_engine.advance eng with
    | Needs_decision { seat = Seat_1; prompt = Choose_options { header = "Search for a land"; _ }; _ } -> ()
    | _ -> assert false);
   Cr_engine.apply_action eng Seat_1 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
@@ -4505,7 +4509,7 @@ let%expect_test "Cr_engine.invariant and Inspect.check_hidden_info_invariant hol
     Seat_2 orders 2 triggers
     Seat_2 Move Ghyrson Starn, Kelermorph from graveyard to the command zone?
     Seat_2 orders 2 triggers
-    decisions_checked=107 turns=9 invariants_ok=true
+    decisions_checked=108 turns=9 invariants_ok=true
     |}]
 ;;
 
@@ -5703,7 +5707,7 @@ let%test_unit "registered spell and activation costs match Oracle" =
           (* Oracle lists the cost of an ability granted by the card too. *)
           @ (let grants mods =
                List.filter_map mods ~f:(function
-                 | D.Static_mod.Grant_ability (Untap_and_modify_pt _ | Switch_power_toughness as grant) ->
+                 | D.Static_mod.Grant_ability (Untap_and_modify_pt _ | Switch_power_toughness | Clue_draw as grant) ->
                    Option.map (D.granted_activation grant) ~f:(fun ab -> ab.cost.mana)
                  | _ -> None)
              in
@@ -6393,7 +6397,7 @@ module Cast_payment_test = struct
     let spell =
       { (Cr_card_dsl.Card_def.default ~name:"Test Treasures" ~coverage:Full) with
         spell =
-          Resolve (Core (Create_token { who = Controller; token = Cr_card_dsl.Token_spec.treasure; count = Const count }))
+          Resolve (Core (Create_token { who = Controller; tokens = `Batch [ Cr_card_dsl.Token_spec.treasure ]; count = Const count }))
       }
     in
     let t = setup ~extra_defs:(String.Map.singleton spell.name spell) () in

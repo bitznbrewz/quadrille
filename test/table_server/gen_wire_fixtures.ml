@@ -491,6 +491,7 @@ let sample_table_view : View.t =
             [ { from_seat = 1; commander_name = "Prosper, Tome-Bound"; damage = 4 } ]
         ; counters = sample_counters_player
         ; commander_casts = [ { commander_name = "Prosper, Tome-Bound"; count = 1 } ]
+        ; emblems = []
         ; auto_pass = Types.Auto_pass.Until_stack_changes
         ; mulligan_count = 1
         ; library_count = 85
@@ -519,6 +520,7 @@ let sample_table_view : View.t =
         ; commander_damage = []
         ; counters = Types.Counter_map.empty
         ; commander_casts = []
+        ; emblems = []
         ; auto_pass = Types.Auto_pass.Off
         ; mulligan_count = 0
         ; library_count = 92

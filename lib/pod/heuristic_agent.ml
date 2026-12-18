@@ -351,7 +351,8 @@ let create_with_ledger_inspector ?name ?initial_ledger ~persona ()
           else min_choices
         in
         let n = Int.min count (List.length options) in
-        Action.Choose_option_indices (List.init n ~f:Fn.id)
+        let suggested = Action.Prompt_kind.suggested_options ~min_choices ~max_choices options in
+        Action.Choose_option_indices (Option.value suggested ~default:(List.init n ~f:Fn.id))
     in
     return (action, Seat_agent.Decision_meta.heuristic ())
   in

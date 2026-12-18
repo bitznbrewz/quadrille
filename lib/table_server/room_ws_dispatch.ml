@@ -47,16 +47,8 @@ let resolve_bot_deck (t : manager_state) (deck : Protocol.Bot_deck_source.t) =
     (match%map Scryfall.resolve_decklist t.scryfall decklist_text with
      | Error err -> Error err
      | Ok (commanders, mainboard, _warnings) ->
-       let commander_name =
-         match commanders with
-         | first :: _ -> first.name
-         | [] -> "Custom Deck"
-       in
-       let deck_name =
-         match commanders with
-         | first :: _ -> first.name
-         | [] -> "Custom Deck"
-       in
+       let commander_name = Bot_decks.commander_label commanders in
+       let deck_name = commander_name in
        let primer = sprintf "Custom Commander deck led by %s." commander_name in
        Ok (deck_name, commander_name, primer, commanders, mainboard))
 ;;
@@ -254,11 +246,7 @@ let handle_import_deck
                   && actor >= 0
                   && actor < 4
                then (
-                 let deck_name =
-                   match commanders with
-                   | first :: _ -> first.name
-                   | [] -> "Custom Deck"
-                 in
+                 let deck_name = Bot_decks.commander_label commanders in
                  (match
                     Rules_deck.of_card_refs ~name:deck_name ~commanders ~mainboard ()
                   with
@@ -382,11 +370,7 @@ let handle_add_bot
                    with
                    | Error err -> Error (Error.to_string_hum err)
                    | Ok (commanders, mainboard, _warnings) ->
-                     let deck_name =
-                       match commanders with
-                       | first :: _ -> first.name
-                       | [] -> "Custom Deck"
-                     in
+                     let deck_name = Bot_decks.commander_label commanders in
                      Rules_deck.of_card_refs ~name:deck_name ~commanders ~mainboard ())
               in
               match prepared_res with

@@ -17,9 +17,11 @@ type world =
   ; experience : Seat.t -> int
   ; rad : Seat.t -> int
   ; hand_size : Seat.t -> int
+  ; library_size : Seat.t -> int
   ; graveyard_size : Seat.t -> int
   ; noncombat_damage : Seat.t -> int
   ; player_dealt_damage : Seat.t -> bool
+  ; damaged_by : Timestamp.t -> Timestamp.t -> bool
   ; attacking : Ids.Card_instance_id.t -> bool
   ; battlefield : (Cr_object.t * Evaluated_characteristics.t) list Lazy.t
   }
@@ -28,6 +30,7 @@ type world =
    including across an intervening player choice or zone change. *)
 type result =
   { count : int
+  ; excess_damage : bool
   ; controller : Seat.t option
   ; power : int
   ; mana_value : int

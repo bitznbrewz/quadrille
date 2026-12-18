@@ -305,12 +305,12 @@ let decklist_of_preset (preset : Bot_decks.Preset.t) : (Decklist.t, string) Resu
   | `Text_deck text ->
     Decklist.of_string ~name:preset.name text |> Result.map_error ~f:Error.to_string_hum
   | `Pod_deck (deck : Quadrille_rules.Deck.t) ->
-    let cmd_entry =
+    let cmd_entry (card : Quadrille_protocol.Card.Oracle_card.t) =
       Decklist.Entry.make
-        ~name:deck.commander.name
+        ~name:card.name
         ~quantity:1
         ~is_commander:true
-        ~metadata:(metadata_of_oracle deck.commander)
+        ~metadata:(metadata_of_oracle card)
         ()
     in
     let counts = String.Table.create () in
@@ -335,7 +335,7 @@ let decklist_of_preset (preset : Bot_decks.Preset.t) : (Decklist.t, string) Resu
     in
     Ok
       { Decklist.name = deck.name
-      ; commanders = [ cmd_entry ]
+      ; commanders = List.map (Quadrille_rules.Deck.commanders deck) ~f:cmd_entry
       ; mainboard
       ; sideboard = []
       ; primer = (if String.is_empty (String.strip deck.primer) then None else Some deck.primer)

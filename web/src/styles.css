@@ -8312,8 +8312,13 @@ body:has(> .modal-backdrop) .toast-bar {
   color: var(--sig-brass-ink);
 }
 
+.opening-cmdr-cards {
+  display: flex;
+  gap: 5px;
+}
+
 .opening-cmdr-tile {
-  width: 112px;
+  width: clamp(68px, 8vw, 112px);
   aspect-ratio: 63 / 88;
 }
 
@@ -8417,8 +8422,21 @@ body:has(> .modal-backdrop) .toast-bar {
   width: 100%;
 }
 
-.ff-compact-portrait .opening-hand-cmdr {
+.opening-cmdr-names,
+.ff-compact-portrait .opening-cmdr-cards {
   display: none;
+}
+
+.ff-compact-portrait .opening-hand-cmdr {
+  flex-direction: row;
+  border-left: 0;
+  padding-left: 0;
+}
+
+.ff-compact-portrait .opening-cmdr-names {
+  display: inline;
+  font-size: 11px;
+  font-weight: 600;
 }
 
 .ff-compact-portrait .opening-hand-footer {

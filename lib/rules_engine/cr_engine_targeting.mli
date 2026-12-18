@@ -28,8 +28,13 @@ val solve_mana_cost
   -> Cr_mana_cost.t
   -> Cr_mana.Payment_plan.t option
 
+val improvise_candidates
+  :  t -> Seat.t -> Cr_object.t -> face:Cr_card_dsl.Face_def.selected -> Ids.Card_instance_id.t list
+
 val solve_spell_payment
   :  ?delve_options:Ids.Card_instance_id.t list
+  -> ?improvise:Ids.Card_instance_id.t list
+  -> ?improvise_bound:Cr_mana.improvise_bound
   -> t
   -> Seat.t
   -> Cr_object.t

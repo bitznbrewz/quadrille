@@ -384,3 +384,94 @@ let%test_unit "Stage 2. Split, modal back spell and disguise use the printed fac
     {|{"disguise":{"turn_up_cost":"{G}","when_turned_up":{"kind":"draw","who":{"domain":"creature"}}}}|};
   reject instant {|{"disguise":{"turn_up_cost":"{1}"}}|}
 ;;
+
+let%test_unit "Adventures lower from printed land, artifact and creature fronts" =
+  let side =
+    card ~type_line:"Sorcery — Adventure" ~is_permanent:false ~mana_cost:"{G}" "Journey"
+  in
+  List.iter [ "Land"; "Artifact"; "Creature" ] ~f:(fun type_line ->
+    let is_land = String.equal type_line "Land" in
+    let front =
+      card ~type_line ~is_land ~mana_cost:(if is_land then "" else "{1}") "Destination"
+    in
+    let card =
+      { front with
+        name = front.name ^ " // " ^ side.name
+      ; layout = "adventure"
+      ; faces = front.faces @ side.faces
+      }
+    in
+    let def = accept card {|{"other_face":{"spell":{"kind":"investigate"}}}|} in
+    (match def.faces with
+     | Adventure { name; spell; mana_cost; _ } ->
+       [%test_eq: string] side.name name;
+       [%test_eq: Cr_mana_cost.t] (Cr_mana_cost.make [ G ]) mana_cost;
+       [%test_eq: D.Spell.t]
+         (Resolve
+            (Core
+               (Create_token { who = Controller; tokens = `Investigate; count = Const 1 })))
+         spell
+     | _ -> failwith "Adventure was not preserved");
+    reject card {|{"other_face":{"spell":{"kind":"nop"}}}|})
+;;
+
+let%test_unit "Token creation, replacement, costs and mana retain their typed operands" =
+  let def =
+    accept
+      artifact
+      {|{
+        "statics":[{"kind":"replace_tokens","subtypes":["Food"],"instead":["clue","blood"]},
+                   {"kind":"activation_cost_modifier","filter":{"type":"Artifact"},"reduction":1,"minimum":1},
+                   {"kind":"must_be_blocked"}],
+        "mana_abilities":[{"kind":"restricted","symbol":"C","filter":{"type":"Artifact"}},
+                          {"kind":"counted","symbol":"U","amount":{"count_objects":{"subtype":"Clue"}}}],
+        "activated":[{"cost":{"tap_self":true,"sacrifice_matching":{"filter":"token","count":3,"different_names":true}},
+                      "effect":{"kind":"grant_next_cast_keyword","keyword":"improvise"}}]
+      }|}
+  in
+  [%test_eq: D.Static_def.t list]
+    [ Replace_tokens
+        { subtypes = [ Food ]; instead = [ D.Token_spec.clue; D.Token_spec.blood ] }
+    ; Activation_cost_modifier { filter = Has_type Artifact; reduction = 1; minimum = 1 }
+    ; Combat_requirement `Be_blocked
+    ]
+    def.statics;
+  [%test_eq: D.Mana_ability_spec.t list]
+    [ Restricted (Colorless, Has_type Artifact)
+    ; Counted (Color U, Count_objects (Has_subtype Clue))
+    ]
+    def.mana_abilities;
+  assert (D.Coverage_tier.is_full def.coverage);
+  let activation = List.hd_exn def.activated in
+  [%test_eq: D.Activation_cost.sacrifice option]
+    (D.Activation_cost.sacrifice ~count:(`Fixed 3) ~different_names:true Token)
+    activation.cost.sacrifice_matching;
+  [%test_eq: D.Effect.t] (Core (Grant_next_cast_keyword `Improvise)) activation.body;
+  let spell =
+    accept
+      instant
+      {|{"additional_costs":[{"kind":"kicker","cost":"{2}"}],
+          "extra_keywords":["gravestorm"],"spell":{"kind":"create_tokens","tokens":["clue","food"]}}|}
+  in
+  [%test_eq: Cr_keyword.t list] [ Gravestorm ] spell.extra_keywords;
+  [%test_eq: D.Additional_cost.t list]
+    [ Kicker (Cr_mana_cost.make ~generic:2 []) ]
+    spell.additional_costs;
+  [%test_eq: D.Spell.t]
+    (Resolve
+       (Core
+          (Create_token
+             { who = Controller
+             ; tokens = `Batch [ D.Token_spec.clue; D.Token_spec.food ]
+             ; count = Const 1
+             })))
+    spell.spell;
+  List.iter
+    [ {|{"mana_abilities":[{"kind":"counted","symbol":"U","amount":"x"}]}|}
+    ; {|{"mana_abilities":[{"kind":"counted","symbol":"U","amount":1000}]}|}
+    ; {|{"statics":[{"kind":"replace_tokens","subtypes":[],"instead":["clue"]}]}|}
+    ; {|{"statics":[{"kind":"activation_cost_modifier","filter":"any","reduction":2,"minimum":-1}]}|}
+    ]
+    ~f:(reject artifact);
+  reject instant {|{"spell":{"kind":"create_tokens","tokens":[]}}|}
+;;

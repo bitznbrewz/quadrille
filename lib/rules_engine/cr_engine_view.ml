@@ -71,7 +71,8 @@ let invariant (t : t) : unit =
             ();
         active_ids := Set.add !active_ids id
       in
-      let check_player_zone ~seat ~zone ~zone_name ?(require_commander = false) ids =
+      let check_player_zone ~seat ~zone ?(require_commander = false) ids =
+        let zone_name = Zone.to_string zone in
         List.iter ids ~f:(fun id ->
           let o =
             match find_obj t id with
@@ -93,6 +94,14 @@ let invariant (t : t) : unit =
       List.iter t.seats ~f:(fun s ->
         let p = player t s in
         assert (p.experience_counters >= 0);
+        assert (List.length p.commanders >= 1 && List.length p.commanders <= 2);
+        List.iter p.commanders ~f:(fun (id, _) ->
+          let commander = obj_exn t id in
+          assert (commander.is_commander && Seat.equal commander.owner s));
+        Map.iteri p.commander_casts ~f:(fun ~key ~data ->
+          assert (data > 0 && List.Assoc.mem p.commanders key ~equal:Ids.Card_instance_id.equal));
+        Map.iteri p.commander_damage_from ~f:(fun ~key ~data ->
+          assert (data > 0 && (obj_exn t key).is_commander));
         if not p.alive
         then (
           assert (List.is_empty p.library);
@@ -101,14 +110,13 @@ let invariant (t : t) : unit =
           assert (List.is_empty p.exile);
           assert (List.is_empty p.command_zone))
         else (
-          check_player_zone ~seat:s ~zone:Library ~zone_name:"library" p.library;
-          check_player_zone ~seat:s ~zone:Hand ~zone_name:"hand" p.hand;
-          check_player_zone ~seat:s ~zone:Graveyard ~zone_name:"graveyard" p.graveyard;
-          check_player_zone ~seat:s ~zone:Exile ~zone_name:"exile" p.exile;
+          check_player_zone ~seat:s ~zone:Library p.library;
+          check_player_zone ~seat:s ~zone:Hand p.hand;
+          check_player_zone ~seat:s ~zone:Graveyard p.graveyard;
+          check_player_zone ~seat:s ~zone:Exile p.exile;
           check_player_zone
             ~seat:s
             ~zone:Command
-            ~zone_name:"command_zone"
             ~require_commander:true
             p.command_zone));
       for idx = 0 to 3 do
@@ -390,6 +398,14 @@ let open_mana_sources t seat =
       ~cost:(Cr_mana_cost.make ~x_count:1 []) ()
 ;;
 
+let emblems t seat =
+  List.filter_map (player t seat).hand_size_rules ~f:(fun (_, limit, name) ->
+    Option.map name ~f:(fun name ->
+      let rule = Option.value_map limit ~default:"No maximum hand size"
+          ~f:(sprintf "Maximum hand size of %d") in
+      name ^ " — " ^ rule))
+;;
+
 let project_for_seat t for_seat : View.Seat_view.t =
   let eval = evaluate_battlefield t in
   let players =
@@ -401,9 +417,14 @@ let project_for_seat t for_seat : View.Seat_view.t =
           let c = obj_exn t id in
           ({ instance_id = id; oracle = Cr_object.For_view.oracle c } : View.Hand_card_view.t))
       in
+      let commander_casts =
+        List.map p.commanders ~f:(fun (id, printed) ->
+          Printed_characteristics.name printed, casts_from_command p id)
+      in
       let commander_damage_taken =
-        List.map (all_seats t) ~f:(fun src ->
-          src, p.commander_damage_from.(Seat.to_int src))
+        List.concat_map (all_seats t) ~f:(fun src ->
+          List.map (player t src).commanders ~f:(fun (id, printed) ->
+            src, Printed_characteristics.name printed, damage_from_commander p id))
       in
       ({ seat = s
        ; deck_name = p.deck_name
@@ -414,7 +435,8 @@ let project_for_seat t for_seat : View.Seat_view.t =
        ; graveyard_top =
            List.take p.graveyard 5 |> List.map ~f:(fun id -> Cr_object.physical_name (obj_exn t id))
        ; command_zone
-       ; commander_casts = p.commander_casts
+       ; commander_casts
+       ; emblems = emblems t s
        ; commander_damage_taken
        ; open_mana_sources
        }
@@ -589,13 +611,19 @@ let empty_unseated_player () : player_state =
   ; graveyard = []
   ; exile = []
   ; command_zone = []
-  ; commander_casts = 0
-  ; commander_damage_from = Array.create ~len:4 0
+  ; commanders = []
+  ; commander_casts = Ids.Card_instance_id.Map.empty
+  ; commander_damage_from = Ids.Card_instance_id.Map.empty
   ; standing_yield = None
   ; hold_priority = false
   ; drew_from_empty_library = false
   ; cards_drawn_this_turn = 0
   ; extra_land_drops_this_turn = 0
+  ; attacked_this_turn = false
+  ; creature_spells_cast_this_turn = 0
+  ; mana_spent_casting_this_turn = 0
+  ; sacrificed_this_turn = []
+  ; next_cast_keywords = []
   ; spells_cast_this_turn = 0
   ; instants_sorceries_cast = 0
   ; cant_gain_life_this_turn = false; life_gained_this_turn = 0
@@ -604,7 +632,7 @@ let empty_unseated_player () : player_state =
   ; noncombat_damage_dealt_to_opps_this_turn = 0
   ; spells_cast_by_name = String.Map.empty
   ; protected_until_next_turn = false
-  ; hand_size_rule = None
+  ; hand_size_rules = []
   ; hexproof_this_turn = false; rad_counters = 0
   ; experience_counters = 0
   ; phase_in_at_untap = []
@@ -628,7 +656,7 @@ let create
   let overlay_error (deck : Deck.t) =
     if Map.is_empty extra_defs then None
     else
-      List.find_map (deck.commander :: deck.mainboard) ~f:(fun oracle ->
+      List.find_map (Deck.cards deck) ~f:(fun oracle ->
         if Dsl.has_builtin oracle.name then None
         else
           Option.bind (Dsl.lookup_by_name ~extra_defs oracle.name) ~f:(fun def ->
@@ -669,8 +697,9 @@ let create
             match Map.find map seat with
             | None -> empty_unseated_player ()
             | Some deck ->
-              let cmd_id =
-                alloc_object
+              let commander_ids =
+                List.map (Deck.commanders deck) ~f:(fun oracle ->
+                  alloc_object
                   ~extra_defs
                   ~objects
                   ~next_card_id
@@ -679,7 +708,7 @@ let create
                   ~zone:Command
                   ~is_commander:true
                   ~visibility:Public
-                  deck.commander
+                  oracle)
               in
               let lib_ids =
                 List.map deck.mainboard ~f:(fun oracle ->
@@ -697,7 +726,7 @@ let create
               in
               { deck_name = deck.name
               ; deck_primer = deck.primer
-              ; commander_colors = deck.commander.color_identity
+              ; commander_colors = Deck.color_identity deck
               ; alive = true
               ; life = 40
               ; mana_pool = Mana_pool.empty ()
@@ -705,14 +734,20 @@ let create
               ; hand = []
               ; graveyard = []
               ; exile = []
-              ; command_zone = [ cmd_id ]
-              ; commander_casts = 0
-              ; commander_damage_from = Array.create ~len:4 0
+              ; command_zone = commander_ids
+              ; commanders = List.map commander_ids ~f:(fun id -> id, (Hashtbl.find_exn objects id).printed)
+              ; commander_casts = Ids.Card_instance_id.Map.empty
+              ; commander_damage_from = Ids.Card_instance_id.Map.empty
               ; standing_yield = None
               ; hold_priority = false
               ; drew_from_empty_library = false
               ; cards_drawn_this_turn = 0
               ; extra_land_drops_this_turn = 0
+              ; attacked_this_turn = false
+              ; creature_spells_cast_this_turn = 0
+              ; mana_spent_casting_this_turn = 0
+              ; sacrificed_this_turn = []
+              ; next_cast_keywords = []
               ; spells_cast_this_turn = 0
               ; instants_sorceries_cast = 0
               ; cant_gain_life_this_turn = false; life_gained_this_turn = 0
@@ -721,7 +756,7 @@ let create
               ; noncombat_damage_dealt_to_opps_this_turn = 0
               ; spells_cast_by_name = String.Map.empty
               ; protected_until_next_turn = false
-              ; hand_size_rule = None
+              ; hand_size_rules = []
               ; hexproof_this_turn = false; rad_counters = 0
               ; experience_counters = 0
               ; phase_in_at_untap = []
@@ -759,6 +794,8 @@ let create
           ; lands_played_this_turn = 0
           ; draw_step_done = false
           ; cleanup_priority = false
+          ; damage_pairs_this_turn = Int.Map.empty
+          ; permanents_to_graveyard_this_turn = 0
           ; total_spells_cast_this_turn = 0
           ; turn_talk_done = false
           ; combat_talk_done = false
@@ -894,7 +931,7 @@ module Inspect = struct
         | Spell { plan = { face; _ }; _ } ->
           (match face.kind with
            | Face_down_disguise -> None
-           | Primary | Mdfc_back | Split_half -> Some face.oracle)
+           | Primary | Mdfc_back | Split_half | Adventure_spell -> Some face.oracle)
         | Activated { source; _ } | Triggered { source; _ } ->
           Option.map source.public_face ~f:Printed_characteristics.For_layers_and_view.to_oracle
       in
@@ -1032,11 +1069,19 @@ module Inspect = struct
 
 
 
+  let emblems = emblems
+  let commanders t seat = List.map (player t seat).commanders ~f:(fun (id, _) -> obj_exn t id)
+  let commander_damage_by_id t ~defender id = damage_from_commander (player t defender) id
+  let commander_casts_by_id t id = casts_from_command (player t (obj_exn t id).owner) id
+
   let commander_damage t ~defender ~from_commander_owner =
-    (player t defender).commander_damage_from.(Seat.to_int from_commander_owner)
+    List.fold (player t from_commander_owner).commanders ~init:0 ~f:(fun n (id, _) ->
+      Int.max n (commander_damage_by_id t ~defender id))
   ;;
 
-  let commander_casts t s = (player t s).commander_casts
+  let commander_casts t s =
+    List.sum (module Int) (player t s).commanders ~f:(fun (id, _) -> commander_casts_by_id t id)
+  ;;
   let experience_counters t s = (player t s).experience_counters
 
   let attack_tax_against t ~defender ~num_attackers =

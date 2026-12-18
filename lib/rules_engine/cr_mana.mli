@@ -12,6 +12,13 @@ module Mana_mode : sig
         ; sacrifice_self : bool
         ; tap_self : bool
         }
+    | Conditional of
+        { options : Mana_symbol.t list
+        ; spend : [ `Cost | `Scry of int | `Ineligible ]
+        ; abilities : Ids.Card_instance_id.t list
+        }
+        (** One mana. Keep the cost being paid separate from inputs
+            to other mana abilities, including chained Signets. *)
     | Produce_pair of
         { first : Card.Color.t
         ; second : Card.Color.t
@@ -63,6 +70,7 @@ module Source_activation : sig
     ; self_damage : int
     ; sacrifice_self : bool
     ; tap_cost : tap_cost
+    ; scry_on_spend : int [@default 0] [@sexp_drop_default.equal]
     }
   [@@deriving sexp, compare, equal]
 end
@@ -90,7 +98,10 @@ val max_mana_life_gain
   -> Mana_source.t list
   -> int
 
-(** [life_available] includes any [life_due] after activating mana abilities. *)
+type improvise_bound = [ `At_least of int | `At_most of int ]
+
+(** [life_available] includes any [life_due] after activating mana abilities.
+    [improvise_bound] constrains taps without fixing which artifacts pay. *)
 val solve_payment
   :  pool:Mana_pool.t
   -> sources:Mana_source.t list
@@ -99,6 +110,7 @@ val solve_payment
   -> ?leave_open:Card.Color.t list
   -> ?life_available:int
   -> ?life_due:int
+  -> ?improvise_bound:improvise_bound
   -> ?damage_loss:(Ids.Card_instance_id.t -> int -> int)
   -> ?krrik_active:bool
   -> ?delve_cards:Ids.Card_instance_id.t list

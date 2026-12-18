@@ -3,6 +3,7 @@
  (public_name quadrille.rules)
  (private_modules
   printed_land_types
+  partner_abilities
   cr_engine_state
   cr_engine_eval
   cr_engine_zones

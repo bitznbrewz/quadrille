@@ -97,6 +97,15 @@ module Prompt_kind = struct
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 
   let multi_card_search_header = "Choose cards from your library"
+  let suggested_prefix = "[Suggested] "
+  let suggested_options ~min_choices ~max_choices options =
+    let suggested =
+      List.filter_mapi options ~f:(fun i label ->
+        Option.some_if (String.is_prefix label ~prefix:suggested_prefix) i)
+    in
+    let n = List.length suggested in
+    Option.some_if (n > 0 && n >= min_choices && n <= max_choices) suggested
+  ;;
 end
 
 type t =

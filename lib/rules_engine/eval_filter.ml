@@ -17,9 +17,11 @@ type world =
   ; experience : Seat.t -> int
   ; rad : Seat.t -> int
   ; hand_size : Seat.t -> int
+  ; library_size : Seat.t -> int
   ; graveyard_size : Seat.t -> int
   ; noncombat_damage : Seat.t -> int
   ; player_dealt_damage : Seat.t -> bool
+  ; damaged_by : Timestamp.t -> Timestamp.t -> bool
   ; attacking : Ids.Card_instance_id.t -> bool
   ; battlefield : (Cr_object.t * Evaluated_characteristics.t) list Lazy.t
   }
@@ -28,6 +30,7 @@ type world =
    including across an intervening player choice or zone change. *)
 type result =
   { count : int
+  ; excess_damage : bool
   ; controller : Seat.t option
   ; power : int
   ; mana_value : int
@@ -64,7 +67,8 @@ let when_casting ctx ~from_zone ~owner =
   | Hand -> { ctx with world = { world with hand_size = subtract_card world.hand_size } }
   | Graveyard ->
     { ctx with world = { world with graveyard_size = subtract_card world.graveyard_size } }
-  | Library | Battlefield | Exile | Stack | Command | Outside_game -> ctx
+  | Library -> { ctx with world = { world with library_size = subtract_card world.library_size } }
+  | Battlefield | Exile | Stack | Command | Outside_game -> ctx
 ;;
 
 let player ctx (relation : Player_rel.t) seat =
@@ -108,6 +112,7 @@ let rec matches ctx (filter : Object_filter.t) (obj : Cr_object.t) (ev : Evaluat
     Option.exists ctx.source ~f:(fun source -> Option.exists source.attached_to ~f:linked_to)
   | Paired_with_source ->
     Option.exists ctx.source ~f:(fun source -> Option.exists source.paired_with ~f:linked_to)
+  | Named name -> String.Caseless.equal ev.name name
   | In_zone zone -> Zone.equal zone obj.zone
   | Has_type ty -> List.mem ev.types ty ~equal:Card.Card_type.equal
   | Has_subtype (Creature_type kind | Artifact_creature_type kind) ->
@@ -132,8 +137,11 @@ let rec matches ctx (filter : Object_filter.t) (obj : Cr_object.t) (ev : Evaluat
   | Tapped -> obj.tapped
   | Attacking -> ctx.world.attacking obj.id
   | Dealt_damage_this_turn -> obj.dealt_damage_this_turn
+  | Damaged_by_source_this_turn ->
+    Option.exists ctx.source ~f:(fun source -> ctx.world.damaged_by source.timestamp obj.timestamp)
   | Suspected -> obj.suspected
   | Has_keyword kw -> Evaluated_characteristics.has_keyword ev kw
+  | Toughness (cmp, qty) -> Option.exists ev.toughness ~f:(value cmp qty)
   | Power (cmp, qty) -> Option.exists ev.power ~f:(value cmp qty)
   | Mana_value (cmp, qty) -> value cmp qty ev.mana_value
   | And filters -> List.for_all filters ~f:recur
@@ -155,12 +163,17 @@ and quantity ?previous ?target_player ?recipient ctx ~controller (expr : Quantit
   in
   match expr with
   | Const n -> n
+  | Half_rounded_up q ->
+    let n = recur q in
+    (n / 2) + Bool.to_int (n > 0 && n % 2 = 1)
   | Scale (n, q) -> n * recur q
   | Add (a, b) -> recur a + recur b
   | Max (a, b) -> Int.max (recur a) (recur b)
   | Sum_power filter -> fold filter (fun n ev -> n + Evaluated_characteristics.effective_power ev)
   | Greatest_power filter ->
-    fold filter (fun n ev -> Int.max n (Evaluated_characteristics.effective_power ev))
+    List.filter_map (Lazy.force ctx.world.battlefield) ~f:(fun (obj, ev) ->
+      Option.some_if (matches ctx filter obj ev) (Evaluated_characteristics.effective_power ev))
+    |> List.max_elt ~compare:Int.compare |> Option.value ~default:0
   | Total_mana_value filter -> fold filter (fun n ev -> n + ev.mana_value)
   | Devotion color ->
     let same = Card.Color.equal color in
@@ -194,6 +207,7 @@ and quantity ?previous ?target_player ?recipient ctx ~controller (expr : Quantit
     List.count (Lazy.force ctx.world.battlefield) ~f:(fun (obj, ev) -> matches ctx filter obj ev)
   | Controller_life -> ctx.world.life controller
   | Controller_hand_size -> ctx.world.hand_size controller
+  | Controller_library_size -> ctx.world.library_size controller
   | Controller_graveyard_size -> ctx.world.graveyard_size controller
   | Source_counters kind ->
     Option.value_map ctx.source ~default:0 ~f:(fun obj -> Cr_object.counter_count obj kind)

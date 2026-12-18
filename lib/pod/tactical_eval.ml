@@ -440,6 +440,7 @@ let make_deck ~name ~commander : Deck.t =
   { name
   ; primer = sprintf "Eval scenario deck (%s)" name
   ; commander
+  ; partner = None
   ; mainboard = List.init 24 ~f:(fun _ -> dormant_relic)
   }
 ;;

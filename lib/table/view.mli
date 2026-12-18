@@ -76,6 +76,7 @@ module Player_view : sig
     ; commander_damage : Commander_damage_entry.t list
     ; counters : Counter_map.t
     ; commander_casts : Commander_cast_entry.t list
+    ; emblems : string list [@default []] [@sexp.default []]
     ; auto_pass : Auto_pass.t
     ; mulligan_count : int
     ; library_count : int

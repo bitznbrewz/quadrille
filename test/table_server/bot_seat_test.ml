@@ -532,6 +532,7 @@ let%expect_test "Bot_bridge 6-seat projection stays sticky across life changes a
     ; commander_damage = []
     ; counters = Counter_map.empty
     ; commander_casts = []
+    ; emblems = []
     ; auto_pass = Auto_pass.Off
     ; mulligan_count = 0
     ; library_count = 50
@@ -933,6 +934,7 @@ let%expect_test "Bot_bridge.Deed_extractor.of_events & Social_ledger truce recon
     ; commander_damage = []
     ; counters = Counter_map.empty
     ; commander_casts = []
+    ; emblems = []
     ; auto_pass = Auto_pass.Off
     ; mulligan_count = 0
     ; library_count = 50
@@ -1199,6 +1201,7 @@ let%expect_test "Bot_macros.solve_mana_payment edge cases (empty vs {0}, X=0 vs 
     ; commander_damage = []
     ; counters = Counter_map.empty
     ; commander_casts = []
+    ; emblems = []
     ; auto_pass = Auto_pass.Off
     ; mulligan_count = 0
     ; library_count = 50
@@ -1830,6 +1833,7 @@ let%expect_test "Bot_seat Pause/Stop during in-flight LLM decision does not clob
         ; commander_damage = []
         ; counters = Counter_map.empty
         ; commander_casts = []
+        ; emblems = []
         ; auto_pass = Auto_pass.Off
         ; mulligan_count = 0
         ; library_count = 40
@@ -1849,6 +1853,7 @@ let%expect_test "Bot_seat Pause/Stop during in-flight LLM decision does not clob
         ; commander_damage = []
         ; counters = Counter_map.empty
         ; commander_casts = []
+        ; emblems = []
         ; auto_pass = Auto_pass.Off
         ; mulligan_count = 0
         ; library_count = 40
@@ -2177,6 +2182,7 @@ let%expect_test "Round 2 regressions: stale-view supersede during silent deal-re
         ; commander_damage = []
         ; counters = Counter_map.empty
         ; commander_casts = []
+        ; emblems = []
         ; auto_pass = Auto_pass.Off
         ; mulligan_count = 0
         ; library_count = 40
@@ -2196,6 +2202,7 @@ let%expect_test "Round 2 regressions: stale-view supersede during silent deal-re
         ; commander_damage = []
         ; counters = Counter_map.empty
         ; commander_casts = []
+        ; emblems = []
         ; auto_pass = Auto_pass.Off
         ; mulligan_count = 0
         ; library_count = 40

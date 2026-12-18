@@ -1461,8 +1461,7 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
     });
   }, [handCardIds, view, catalog]);
 
-  const commanderObj = selfPlayer?.command[0] ?? null;
-  const commanderCard = commanderObj ? resolveCard(commanderObj, catalog) : null;
+  const commanders = selfPlayer?.command ?? [];
 
   const stats = useMemo(() => {
     let lands = 0;
@@ -1683,18 +1682,28 @@ const OpeningHandSheet: React.FC<OpeningHandSheetProps> = ({
             })}
           </div>
 
-          {commanderCard && (
-            <div className="opening-hand-cmdr" title={`Commander: ${commanderCard.name}`}>
-              <span className="opening-cmdr-label">Commander</span>
-              <div className="opening-cmdr-tile">
-                <CardTile
-                  obj={commanderObj ?? undefined}
-                  card={commanderCard}
-                  catalog={catalog}
-                  size="fill"
-                  imageTier="normal"
-                  enableSpringTap={false}
-                />
+          {commanders.length > 0 && (
+            <div className="opening-hand-cmdr">
+              <span className="opening-cmdr-label">{commanders.length === 1 ? 'Commander' : 'Commanders'}</span>
+              <span className="opening-cmdr-names">
+                {commanders.map((obj) => resolveCard(obj, catalog)?.name).filter(Boolean).join(' & ')}
+              </span>
+              <div className="opening-cmdr-cards">
+                {commanders.map((obj) => {
+                  const card = resolveCard(obj, catalog);
+                  return card && (
+                    <div key={obj.id} className="opening-cmdr-tile" title={card.name}>
+                      <CardTile
+                        obj={obj}
+                        card={card}
+                        catalog={catalog}
+                        size="fill"
+                        imageTier="normal"
+                        enableSpringTap={false}
+                      />
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}

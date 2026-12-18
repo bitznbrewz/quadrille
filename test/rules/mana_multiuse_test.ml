@@ -171,6 +171,7 @@ let%test_unit "CR 702.126. An artifact can spend counters, but Urza and improvis
     artifact t kin;
     assert (not (can_cast t too_much));
     cast t Seat_0 enough;
+    if urza then Mana_mode_test.select_improviser t "Inspiring Statuary";
     assert (kin.tapped && statuary.tapped);
     [%test_eq: int] 0 (Cr_object.counter_count kin Plus_one);
     [%test_eq: int] 0 (pool t))

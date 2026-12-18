@@ -439,7 +439,8 @@ let build_seat_view
         ; library_count = 0
         ; graveyard_top = []
         ; command_zone = []
-        ; commander_casts = 0
+        ; commander_casts = []
+        ; emblems = []
         ; commander_damage_taken = []
         ; open_mana_sources = 0
         }
@@ -449,12 +450,12 @@ let build_seat_view
           |> List.length
         in
         let commander_casts =
-          List.sum (module Int) p.commander_casts ~f:(fun c -> c.count)
+          List.map p.commander_casts ~f:(fun c -> c.commander_name, c.count)
         in
         let commander_damage_taken =
           List.filter_map p.commander_damage ~f:(fun entry ->
             Option.map (Seat_mapping.to_proto mapping entry.from_seat) ~f:(fun from_ps ->
-              from_ps, entry.damage))
+              from_ps, entry.commander_name, entry.damage))
         in
         let graveyard_top =
           List.take p.graveyard 5
@@ -465,11 +466,9 @@ let build_seat_view
           if p.seat = my_seat
           then deck_name
           else (
-            match p.command with
-            | cmd_obj :: _ ->
-              Option.value_map cmd_obj.card ~default:p.name ~f:(fun c ->
-                sprintf "%s (%s)" p.name c.name)
-            | [] -> p.name)
+            match List.filter_map p.command ~f:(fun obj -> obj.card) with
+            | [] -> p.name
+            | cards -> sprintf "%s (%s)" p.name (Bot_decks.commander_label cards))
         in
         { P_view.Public_player_summary.seat = ps
         ; deck_name = p_deck_name
@@ -480,6 +479,7 @@ let build_seat_view
         ; graveyard_top
         ; command_zone
         ; commander_casts
+        ; emblems = p.emblems
         ; commander_damage_taken
         ; open_mana_sources
         })

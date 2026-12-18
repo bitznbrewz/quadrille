@@ -1164,3 +1164,96 @@ let%test_unit "Revival stack preview keeps the selected cost and rules text with
   [%test_eq: string] selected.oracle_text face.oracle_text;
   [%test_eq: int] 8 (preview physical).cmc
 ;;
+
+let%test_unit "The Temur partner preset preserves both commanders and alternate faces \
+               offline"
+  =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let custom_resolver _ = return (String.Map.empty, []) in
+    let scryfall =
+      Scryfall.create
+        ~cache_dir:(Filename_unix.temp_dir "partner_preset" "")
+        ~custom_resolver
+        ()
+    in
+    let preset =
+      Bot_decks.load_presets ~repo_root:"../.." ()
+      |> List.find_exn ~f:(fun p -> String.equal p.id "deck_lesbian_mukbang")
+    in
+    let%bind prepared = Rules_deck.of_preset ~scryfall preset >>| Result.ok_or_failwith in
+    let commanders, mainboard = Rules_deck.preview_cards prepared in
+    [%test_eq: string] "Jenny Flint & Madame Vastra" prepared.commander_name;
+    [%test_eq: string] preset.commander prepared.commander_name;
+    [%test_eq: string] prepared.commander_name (Bot_decks.commander_label commanders);
+    [%test_eq: string list]
+      [ "Jenny Flint"; "Madame Vastra" ]
+      (List.map commanders ~f:(fun c -> c.name));
+    [%test_eq: int] 98 (List.length mainboard);
+    [%test_eq: int] 4 (List.count mainboard ~f:(fun c -> List.length c.faces = 2));
+    [%test_eq: P_card.Color.t list]
+      [ U; R; G ]
+      (Quadrille_rules.Deck.color_identity prepared.deck);
+    let coverage =
+      Quadrille_rules.Cr_card_dsl.Coverage_report.compute [ Seat_0, prepared.deck ]
+    in
+    [%test_eq: int * int * int * int]
+      (100, 92, 0, 0)
+      ( coverage.full_cards
+      , coverage.unique_full
+      , coverage.unique_partial
+      , coverage.unique_fallback );
+    let room_code = "partner-restore" in
+    let on_update ~new_logs:_ = ()
+    and on_bots_changed () = () in
+    let seats =
+      List.init 2 ~f:(fun seat ->
+        { Rules_session.Seat_setup.seat
+        ; deck = prepared
+        ; name = Int.to_string seat
+        ; bot = None
+        })
+    in
+    let%bind session =
+      Rules_session.create ~room_code ~seed:2026 ~seats ~on_update ~on_bots_changed ()
+      >>| Result.ok_or_failwith
+    in
+    let%bind () = Rules_session.advance_until_human_or_done session in
+    let check session =
+      let catalog = View.Card_catalog.create () in
+      let view, _ =
+        Rules_session.project_view_interned ~catalog ~viewer:(Viewer.Seat 1) session
+      in
+      let p = List.hd_exn view.players in
+      [%test_eq: int * int * int]
+        (91, 7, 0)
+        (p.library_count, p.hand_count, List.length p.hand);
+      [%test_eq: string list]
+        [ "Jenny Flint"; "Madame Vastra" ]
+        (List.map p.command ~f:(fun obj ->
+           assert obj.is_commander;
+           let card =
+             View.Card_catalog.find catalog (Option.value_exn obj.card_id)
+             |> Option.value_exn
+           in
+           card.name));
+      [%test_eq: (string * int) list]
+        [ "Jenny Flint", 0; "Madame Vastra", 0 ]
+        (List.map p.commander_casts ~f:(fun entry -> entry.commander_name, entry.count));
+      assert (List.is_empty p.commander_damage);
+      view
+    in
+    let before = check session in
+    let persisted =
+      Rules_session.export_persisted_state session
+      |> Rules_session.Persisted_state.yojson_of_t
+      |> Rules_session.Persisted_state.t_of_yojson
+    in
+    Rules_session.close session;
+    let%map restored =
+      Rules_session.restore ~room_code ~persisted ~on_update ~on_bots_changed ()
+      >>| Result.ok_or_failwith
+    in
+    [%test_eq: View.t] before (check restored);
+    Rules_session.close restored)
+;;

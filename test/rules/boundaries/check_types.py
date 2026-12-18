@@ -42,8 +42,16 @@ let grant : Continuous_grant.t =
 let _ = Cr_card_dsl.Static_def.Continuous_grant grant
 let _ = Token_ability.Continuous_grant grant
 let _ = Schedule_delayed_trigger
-  {step = Upkeep; whose = Any; controller = Controller; source_zone = None;
+  {event = Step Upkeep; whose = Any; controller = Controller; source_zone = None;
    label = "Later"; body = Draw (Controller, Const 1)}
+let _ = Schedule_delayed_trigger
+  {event = Attacks_until_next_turn {include_planeswalkers = true}; whose = You;
+   controller = Controller; source_zone = None; label = "Attack";
+   body = Apply_continuous {target = Event_permanent; duration = Until_end_of_turn;
+   mods = [Modify_pt (Const (-1), Const 0)]}}
+let _ = Create_token {who = Controller; tokens = `Investigate; count = Const 1}
+let _ = Cr_card_dsl.Static_def.Replace_tokens
+  {subtypes = [Clue]; instead = Cr_card_dsl.Token_spec.[food; clue]}
 let read_object (o : Cr_object.t) : Printed_characteristics.t = o.printed
 let read_evaluated (e : Evaluated_characteristics.t) = e.types, e.subtypes, e.power, e.keywords
 """)
@@ -86,7 +94,8 @@ let pending (s : State.t) : State.step_frame list = s.pending_steps
         "May (Cr_card_dsl.Special_effect.Chaos_warp)",
         "If {cond = Check Always; then_ = Nop; else_ = Special Chaos_warp}",
         'Modal {header = "Pick"; presentation = `Printed; min_choices = 1; max_choices = 1; modes = ["One", Special Chaos_warp]}',
-        'Schedule_delayed_trigger {step = Upkeep; whose = Any; controller = Controller; source_zone = None; label = "Later"; body = Special Chaos_warp}',
+        'Schedule_delayed_trigger {event = Step Upkeep; whose = Any; controller = Controller; source_zone = None; label = "Later"; body = Special Chaos_warp}',
+        'Reflexive_sacrifice {filter = Any; count = `X; label = "Next"; body = Special Chaos_warp}',
         "Cr_card_dsl.Static_def.Saga_chapters [Special Chaos_warp]",
     ]:
         check(path, "let _ = " + expression, "Core_effect.t")

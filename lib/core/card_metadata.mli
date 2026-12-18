@@ -101,6 +101,8 @@ module Type_line : sig
     }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 
+  val normalize_subtypes : string list -> string list
+
   (** Parse a single face type line (supports UTF-8 em-dash [—], en-dash [–],
       and ASCII [ - ] subtype separators). *)
   val parse : string -> t

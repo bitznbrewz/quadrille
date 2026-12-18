@@ -12,6 +12,13 @@ module Mana_mode = struct
         ; sacrifice_self : bool
         ; tap_self : bool
         }
+    | Conditional of
+        { options : Mana_symbol.t list
+        ; spend : [ `Cost | `Scry of int | `Ineligible ]
+        ; abilities : Ids.Card_instance_id.t list
+        }
+        (** One mana. Keep the cost being paid separate from inputs
+            to other mana abilities, including chained Signets. *)
     | Produce_pair of
         { first : Card.Color.t
         ; second : Card.Color.t
@@ -157,7 +164,7 @@ module Mana_source = struct
       | Nontapping _ -> acc
       | Produce_choice { amount; _ } -> Int.max acc amount
       | Produce_pair { activation_generic; _ } -> Int.max acc (2 - activation_generic)
-      | Filter_pair _ | Tap_without_symbol _ -> Int.max acc 1)
+      | Filter_pair _ | Conditional _ | Tap_without_symbol _ -> Int.max acc 1)
   ;;
 end
 
@@ -172,6 +179,7 @@ module Source_activation = struct
     ; self_damage : int
     ; sacrifice_self : bool
     ; tap_cost : tap_cost
+    ; scry_on_spend : int [@default 0] [@sexp_drop_default.equal]
     }
   [@@deriving sexp, compare, equal]
 end
@@ -197,12 +205,15 @@ end
    be payable. Life-only mana activations can happen before damage. *)
 type payment_priority = Normal | Minimize_payments | Minimize_loss
 
-type life_budget =
+type improvise_bound = [ `At_least of int | `At_most of int ]
+
+type payment_limits =
   { available : int
   ; due_after_mana : int
   ; initial : int
   ; damage_loss : Ids.Card_instance_id.t -> int -> int
   ; priority : payment_priority
+  ; improvise_bound : improvise_bound option
   ; mutable insufficient_life : bool
   }
 
@@ -414,6 +425,9 @@ let can_reserve_color (src : Mana_source.t) (col : Card.Color.t) =
       amount > 0 && List.mem options (Mana_symbol.Color col) ~equal:Mana_symbol.equal
     | Produce_pair { first; second; activation_generic = 0; _ } ->
       Card.Color.equal first col || Card.Color.equal second col
+    | Conditional { options; spend = `Scry _; _ } ->
+      List.mem options (Color col) ~equal:Mana_symbol.equal
+    | Conditional _ -> false
     | Tap_without_symbol sym -> Mana_symbol.equal sym (Color col)
     | Produce_pair _ | Filter_pair _ | Nontapping _ -> false)
 ;;
@@ -494,15 +508,17 @@ let extract_filters (sources : Mana_source.t list) =
    capacity of one. Any unspent symbol must float in its actual color. *)
 type direct_output =
   | Flexible of Mana_symbol.t list
+  | Cost_only of Mana_symbol.t list * int
+  | Ability_only of Mana_symbol.t list * Ids.Card_instance_id.t list
   | Pair of Mana_symbol.t * Mana_symbol.t
 
 let symbols = function
-  | Flexible choices -> choices
+  | Flexible choices | Cost_only (choices, _) | Ability_only (choices, _) -> choices
   | Pair (a, b) -> [ a; b ]
 ;;
 
 let production_edges g ~from ~bus output amount =
-  let cap = match output with Pair _ -> 1 | Flexible _ -> amount in
+  let cap = match output with Pair _ -> 1 | Flexible _ | Cost_only _ | Ability_only _ -> amount in
   List.map (symbols output) ~f:(fun sym ->
     sym, Mcmf.add_edge g ~from ~to_:bus.(sym_idx sym) ~cap ~cost:0)
 ;;
@@ -510,7 +526,7 @@ let production_edges g ~from ~bus output amount =
 let unused_mana output ~amount used =
   match output, used with
   | Pair (a, b), [ sym ] -> [ if Mana_symbol.equal sym a then b else a ]
-  | Pair _, _ -> []
+  | (Pair _ | Cost_only _ | Ability_only _), _ -> []
   | Flexible choices, _ ->
     List.init (Int.max 0 (amount - List.length used)) ~f:(fun _ -> List.hd_exn choices)
 ;;
@@ -525,7 +541,7 @@ let requires_tap = function
 ;;
 
 let direct_modes (src : Mana_source.t) =
-  List.filter_map src.modes ~f:(function
+  let mode (m : Mana_mode.t) = match m with
     | Produce_choice { options; amount; life_cost; self_damage; sacrifice_self; tap_self }
       when amount > 0 && not (List.is_empty options) ->
       Some (Flexible options, amount, life_cost, self_damage, sacrifice_self, own_tap_cost tap_self)
@@ -533,7 +549,18 @@ let direct_modes (src : Mana_source.t) =
       Some (Pair (Color first, Color second), 2, 0, 0, false, own_tap_cost tap_self)
     | Tap_without_symbol sym ->
       Some (Flexible [ sym ], 1, 0, 0, false, Source_activation.Tap_without_symbol)
-    | _ -> None)
+    | _ -> None
+  in
+  List.concat_map src.modes ~f:(function
+    | Conditional { options; spend; abilities } ->
+      let one output = output, 1, 0, 0, false, Source_activation.Tap_symbol in
+      let direct = match spend with
+        | `Cost -> [ one (Cost_only (options, 0)) ]
+        | `Scry n -> [ one (Cost_only (options, n)) ]
+        | `Ineligible -> []
+      in
+      if List.is_empty abilities then direct else one (Ability_only (options, abilities)) :: direct
+    | m -> Option.to_list (mode m))
 ;;
 
 (* CR 107.4e, 118.13. A player can choose the black half of a hybrid
@@ -580,7 +607,20 @@ let solve_network
   in
   let bus = Array.init num_layers ~f:(fun _ -> Array.init 6 ~f:(fun _ -> Mcmf.add_node g)) in
   let final_bus = bus.(num_layers - 1) in
-  let spend, payment = track_payment g final_bus in
+  (* A marked or restricted unit must enter the graph at the actual
+     consumer. Feeding a transformer is not spending its input on a spell. *)
+  let cost_bus =
+    if List.is_empty stages ||
+       not (List.exists sources ~f:(fun src ->
+         List.exists src.modes ~f:(function Conditional _ -> true | _ -> false)))
+    then final_bus
+    else Array.map final_bus ~f:(fun from ->
+      let to_ = Mcmf.add_node g in
+      ignore (Mcmf.add_edge g ~from ~to_ ~cap:Int.max_value ~cost:0 : Mcmf.edge);
+      to_)
+  in
+  let ability_inputs = ref [] in
+  let spend, payment = track_payment g cost_bus in
   (* Carrying mana between activation stages consumes no resource.
      Source capacities and the requested flow already bound these edges. *)
   for l = 0 to num_layers - 2 do
@@ -646,15 +686,32 @@ let solve_network
       total_demand := !total_demand + 1;
       col, pnode)
   in
-  (* Generic sink *)
+  (* Keep artifact taps together when proving the range of a payment
+     prompt. The lower bound is a demand only improvise can satisfy. The
+     remaining taps share the ordinary generic sink up to the upper bound.
+     This respects both mana-producing artifacts and shared tap costs. *)
   let generic_sink = Mcmf.add_node g in
+  let min_taps, max_taps =
+    match budget.improvise_bound with
+    | None -> 0, generic_needed
+    | Some (`At_most n) -> 0, Int.min n generic_needed
+    | Some (`At_least n) -> n, generic_needed
+  in
+  let improvise_sink =
+    if min_taps = 0 && max_taps = generic_needed then generic_sink
+    else (
+      let node = Mcmf.add_node g in
+      ignore (Mcmf.add_edge g ~from:node ~to_:sink_n ~cap:min_taps ~cost:0 : Mcmf.edge);
+      ignore (Mcmf.add_edge g ~from:node ~to_:generic_sink ~cap:(max_taps - min_taps) ~cost:0 : Mcmf.edge);
+      node)
+  in
   if generic_needed > 0
   then (
     for s = 0 to 5 do
       let c = if s = 5 then 0 else 1 in
       spend s ~to_:generic_sink ~cap:generic_needed ~cost:c
     done;
-    ignore (Mcmf.add_edge g ~from:generic_sink ~to_:sink_n ~cap:generic_needed ~cost:0 : Mcmf.edge);
+    ignore (Mcmf.add_edge g ~from:generic_sink ~to_:sink_n ~cap:(generic_needed - min_taps) ~cost:0 : Mcmf.edge);
     total_demand := !total_demand + generic_needed);
   (* Leave-open sinks *)
   let lo_counts = Array.create ~len:5 0 in
@@ -689,6 +746,8 @@ let solve_network
       if cap = 0 then [||]
       else (
         let node = Mcmf.add_node g in
+        let group = List.map ss ~f:(fun (s : signet_info) -> s.src.source_id) in
+        ability_inputs := (group, Fn.const true, node) :: !ability_inputs;
         let edges = Array.map bus.(layer) ~f:(fun from ->
           Mcmf.add_edge g ~from ~to_:node ~cap ~cost:0)
         in
@@ -710,6 +769,7 @@ let solve_network
     let ca = color_idx f.color_a in
     let cb = color_idx f.color_b in
     let fin = Mcmf.add_node g in
+    ability_inputs := ([ f.src.source_id ], (fun i -> i = ca || i = cb), fin) :: !ability_inputs;
     let pay c =
       ignore (Mcmf.add_edge g ~from:bus.(input).(c) ~to_:fin ~cap:1 ~cost:0 : Mcmf.edge)
     in
@@ -777,7 +837,7 @@ let solve_network
   let add_tap_options ~from_node ~id ~penalty =
     if Set.mem improvise_set id && generic_needed > 0
     then (
-      let e = Mcmf.add_edge g ~from:from_node ~to_:generic_sink ~cap:1 ~cost:penalty in
+      let e = Mcmf.add_edge g ~from:from_node ~to_:improvise_sink ~cap:1 ~cost:penalty in
       improvise_edges := (id, e) :: !improvise_edges);
     add_convoke_edges ~from_node ~id
   in
@@ -829,7 +889,19 @@ let solve_network
             in
             let mnode = Mcmf.add_node g in
             ignore (Mcmf.add_edge g ~from:snode ~to_:mnode ~cap:amount ~cost:pen : Mcmf.edge);
-            let sym_edges = production_edges g ~from:mnode ~bus:bus.(0) options amount in
+            let sym_edges =
+              match options with
+              | Cost_only _ -> production_edges g ~from:mnode ~bus:cost_bus options amount
+              | Ability_only (symbols, allowed) ->
+                List.concat_map !ability_inputs ~f:(fun (ids, accepts, to_) ->
+                  if List.for_all ids ~f:(List.mem allowed ~equal:Ids.Card_instance_id.equal)
+                  then List.filter_map symbols ~f:(fun sym ->
+                    if accepts (sym_idx sym) then
+                      Some (sym, Mcmf.add_edge g ~from:mnode ~to_ ~cap:1 ~cost:0)
+                    else None)
+                  else [])
+              | Flexible _ | Pair _ -> production_edges g ~from:mnode ~bus:bus.(0) options amount
+            in
             Some (options, amount, life_cost, self_damage, sacrifice_self, tap_cost, sym_edges)))
       in
       if not (List.is_empty mode_recs)
@@ -906,6 +978,7 @@ let solve_network
               ; self_damage = sd
               ; sacrifice_self = sac
               ; tap_cost = tap
+              ; scry_on_spend = (match options with Cost_only (_, n) -> n | _ -> 0)
               }
               : Source_activation.t)
              :: !activations)));
@@ -921,6 +994,7 @@ let solve_network
               ; self_damage = 0
               ; sacrifice_self = false
               ; tap_cost = own_tap_cost s.tap_self
+              ; scry_on_spend = 0
               }
               : Source_activation.t)
              :: !activations)
@@ -941,6 +1015,7 @@ let solve_network
             ; self_damage = 0
             ; sacrifice_self = false
             ; tap_cost = own_tap_cost f.tap_self
+            ; scry_on_spend = 0
             }
             : Source_activation.t)
            :: !activations);
@@ -1562,6 +1637,7 @@ let solve_payment
   ?(leave_open = [])
   ?(life_available = 40)
   ?(life_due = 0)
+  ?improvise_bound
   ?(damage_loss = fun _ amount -> amount)
   ?(krrik_active = false)
   ?(delve_cards = [])
@@ -1572,13 +1648,19 @@ let solve_payment
   let available = life_available - life_due + max_mana_life_gain ~damage_loss sources in
   let budget =
     { available; initial = life_available; due_after_mana = life_due; damage_loss
-    ; priority = Normal; insufficient_life = false }
+    ; priority = Normal; improvise_bound; insufficient_life = false }
   in
   let find ?(sources = sources) budget =
     find_payment ~pool ~sources ~cost ~x ~leave_open ~budget ~krrik_active
       ~delve_cards ~improvise_artifacts ~convoke_creatures
   in
-  if available < 0 then None
+  let invalid_bound =
+    match improvise_bound with
+    | None -> false
+    | Some (`At_most n) -> n < 0
+    | Some (`At_least n) -> n < 0 || n > cost.generic + (cost.x_count * Int.max 0 x)
+  in
+  if available < 0 || invalid_bound then None
   else (
     let result =
       match find budget with
@@ -1615,7 +1697,7 @@ let total_available_mana ~pool ~(sources : Mana_source.t list) =
         + List.fold s.modes ~init:0 ~f:(fun acc -> function
           | Produce_choice { amount; _ } -> Int.max acc amount
           | Produce_pair { activation_generic = 0; _ } -> Int.max acc 2
-          | Tap_without_symbol _ -> Int.max acc 1
+          | Conditional _ | Tap_without_symbol _ -> Int.max acc 1
           | _ -> acc))
   in
   let signet_bonus =

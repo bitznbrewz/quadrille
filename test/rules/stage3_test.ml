@@ -36,7 +36,7 @@ let attach t (attachment : Cr_object.t) (target : Cr_object.t) =
    type. Blood Moon leaves basics alone. *)
 let%test_unit "CR 305.7 and 613. All registered rules text obeys ability loss" =
   let names = D.registered_card_names () in
-  [%test_eq: int] 506 (List.length names);
+  [%test_eq: int] 590 (List.length names);
   List.iter names ~f:(fun name ->
     List.iter
       [ "Dress Down"; "Humility"; "Imprisoned in the Moon"; "Blood Moon" ]
@@ -92,7 +92,7 @@ let forest_search ~basic_only =
        ; tapped = false
        ; count = 1
        ; reveal = true
-       ; optional = false
+       ; optional = false; shuffle = true
        })
 ;;
 
@@ -148,7 +148,7 @@ let%test_unit "Basic Plains searches exclude typed nonbasics but include snowy b
                   ; tapped = false
                   ; count = 2
                   ; reveal = true
-                  ; optional = false
+                  ; optional = false; shuffle = true
                   }))
         ]
       ()
@@ -327,7 +327,7 @@ let%test_unit "CR 111.3. Treasure and Urza's Construct have copiable abilities \
     in
     let body =
       D.Effect.Core (Sequence (List.map specs ~f:(fun token ->
-           D.Core_effect.Create_token { who = Controller; token; count = Const 1 })))
+           D.Core_effect.Create_token { who = Controller; tokens = `Batch [ token ]; count = Const 1 })))
     in
     let t = game ~defs:[ spell name body ] () in
     cast_probe t name;
@@ -581,7 +581,7 @@ let%test_unit "CR 122.6. Counter filters see the entering creature and the resul
   let watcher =
     Ability_target_test.trigger
       name
-      (Counter_added (And [ Has_type Creature; Controlled_by You; Power (Ge, Const 3) ]))
+      (Counter_added (And [ Has_type Creature; Controlled_by You; Power (Ge, Const 3) ], None))
       (Core (Gain_life (Controller, Const 2)))
   in
   let entrant =

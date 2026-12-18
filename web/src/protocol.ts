@@ -191,6 +191,7 @@ export interface PlayerView {
   commander_damage: CommanderDamageEntry[];
   counters: CounterMap;
   commander_casts: CommanderCastEntry[];
+  emblems?: string[];
   auto_pass: AutoPassMode;
   mulligan_count: number;
   library_count: number;

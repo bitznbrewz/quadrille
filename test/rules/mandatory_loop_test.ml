@@ -255,7 +255,7 @@ let bird_chain kind =
   let name = "Life creates a Bird" in
   let oracle = Cr_rules_test.mk_card ~types:[ Enchantment ] name in
   let create : Dsl.Core_effect.t =
-    Create_token { who = Controller; token = Dsl.Token_spec.bird_2_2; count = Const 1 }
+    Create_token { who = Controller; tokens = `Batch [ Dsl.Token_spec.bird_2_2 ]; count = Const 1 }
   in
   let body : Dsl.Core_effect.t =
     match kind with

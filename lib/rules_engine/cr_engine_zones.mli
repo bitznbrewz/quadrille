@@ -21,7 +21,7 @@ val queue_trigger
   -> ?optional_payment:Cr_card_dsl.Trigger_payment.t option
   -> ?is_chapter:bool
   -> ?triggered_by_trigger:bool
-  -> ?delay:(Dsl.Trigger_event.step * Player_rel.t * Zone.t option)
+  -> ?delay:(Dsl.Core_effect.delayed_event * Player_rel.t * Zone.t option)
   -> ?source_visit:ability_source
   -> Cr_card_dsl.Effect.t
   -> unit
@@ -81,9 +81,14 @@ val enter_battlefield_object
 val enter_battlefield_together
   : t -> ?force_tapped:bool -> (Cr_object.t * Seat.t) list -> unit
 
+(** Noncast entry from another zone. An Aura's controller chooses
+    what it enchants without targeting. *)
+val put_permanent_under_control : t -> controller:Seat.t -> Cr_object.t -> unit
+
 val condition_holds : t -> pending_trigger -> bool
 
 val fire_untap : t -> Cr_object.t -> unit
+val fire_sacrificed : t -> before:Evaluated_characteristics.t Ids.Card_instance_id.Map.t -> Cr_object.t -> unit
 val add_counters : t -> Cr_object.t list -> Counter_kind.t -> int -> unit
 val fire_step : t -> Cr_card_dsl.Trigger_event.step -> unit
 val fire_spell : t -> caster:Seat.t -> is_copy:bool -> Cr_card_dsl.Cast_plan.t -> unit
@@ -110,7 +115,8 @@ val move_object_to_zone
   -> Zone.t
 
 val create_token : t -> controller:Seat.t -> Cr_card_dsl.Token_spec.t -> Cr_object.t
-val create_token_copy : t -> controller:Seat.t -> Printed_characteristics.t -> Cr_object.t
+val token_face : Cr_card_dsl.Token_spec.t -> Effect_frame.token
+val enter_tokens : t -> controller:Seat.t -> Effect_frame.token list -> Cr_object.t list
 val gain_life : t -> Seat.t -> int -> reason:string -> unit
 
 val lose_life
@@ -136,6 +142,9 @@ val trigger_creature_damage : t -> is_combat:bool -> Ids.Card_instance_id.t -> i
 
 (** One recipient's actual damage after prevention. The caller applies
     lifelink once per source across the simultaneous damage event. *)
+val trigger_source_damage
+  : t -> is_combat:bool -> Cr_object.t * Evaluated_characteristics.t -> int -> unit
+
 val deal_damage
   :  t
   -> source_id:Ids.Card_instance_id.t option
@@ -149,8 +158,7 @@ val deal_damage
   -> ?on_prevented:(Cr_replacement.Side_effect.t list -> unit)
   -> ?damage_source:(Cr_object.t * Evaluated_characteristics.t)
   -> ?on_creature_damage:(Ids.Card_instance_id.t -> int -> unit)
-  -> ?is_commander:bool
-  -> ?commander_owner:Seat.t
+  -> ?on_source_damage:(Cr_object.t * Evaluated_characteristics.t -> int -> unit)
   -> unit
   -> int
 

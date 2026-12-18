@@ -54,7 +54,7 @@ let%test_unit "CR 111.3–4. Each preset uses its printed subtypes in order" =
   let spell = Cr_rules_test.mk_card ~types:[ Sorcery ] "Token probe" in
   let effects =
     List.map specs ~f:(fun (token, _) ->
-      Dsl.Core_effect.Create_token { who = Controller; token; count = Const 1 })
+      Dsl.Core_effect.Create_token { who = Controller; tokens = `Batch [ token ]; count = Const 1 })
   in
   let def = { (Dsl.lookup spell) with spell = Resolve (Core (Sequence effects)) } in
   let t = engine ~extra_defs:(String.Map.singleton spell.name def) () in
@@ -417,8 +417,8 @@ let%test_unit "A custom named-token cost still requires its literal name" =
   let foundry = Dsl.lookup (card "Retrofitter Foundry") in
   let ability =
     List.find_exn foundry.activated ~f:(fun a ->
-      Option.equal Object_filter.equal a.cost.sacrifice_matching
-        (Some (Has_subtype (Creature_type "Thopter"))))
+      Option.equal Dsl.Activation_cost.equal_sacrifice a.cost.sacrifice_matching
+        (Dsl.Activation_cost.sacrifice (Has_subtype (Creature_type "Thopter"))))
   in
   let ability =
     { ability with cost =
@@ -432,7 +432,7 @@ let%test_unit "A custom named-token cost still requires its literal name" =
       ; ( spell.name
         , { (Dsl.lookup spell) with
             spell =
-              Resolve (Core (Create_token { who = Controller; token = named; count = Const 1 }))
+              Resolve (Core (Create_token { who = Controller; tokens = `Batch [ named ]; count = Const 1 }))
           } )
       ]
   in

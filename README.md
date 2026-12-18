@@ -41,6 +41,11 @@ opam exec --switch=oxcaml -- dune exec quadrille -- pod sim -n 20 -concurrency 4
 opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
   -pod-file data/playgroup_pod.json -seed 79000 -n 4 -max-turns 24 -no-talk -verify-replays
 
+# Seat the Jenny Flint and Madame Vastra preset in a local playgroup game
+opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
+  -pod-file data/playgroup_pod.json -deck-file decks/lesbian_mukbang.txt \
+  -catalog catalogs/edh_staples.sexp -seed 3000 -n 1 -no-talk -verify-replays
+
 # Check the four guild decks against live Scryfall, then run the exported pod offline
 python3 tools/verify_guild_decks.py --write-pod /tmp/quadrille-guilds.json
 opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
@@ -70,7 +75,11 @@ opam exec --switch=oxcaml -- dune exec quadrille -- pod agent -host 127.0.0.1 -p
 
 New rules-enforced games and `pod serve` require a built-in or validated definition for every card. The synthetic sample pod includes approximations, so use the playgroup file above for strict play. The lobby lets you compile missing cards before starting. `pod sim` and Refine report the names of cards that use approximate rules.
 
-Compiled card overlays require `schema_version = 5`. Recompile overlays from version 4 or earlier. If the server reports an incompatible `cr_dsl_overlay.sexp`, move that cache aside before restarting, then recompile the affected cards in the lobby. Replays and saved sessions without embedded overlays use the same file format. Changes to decision options or event descriptions can still affect verification of older replays.
+Compiled card overlays require `schema_version = 6`. Recompile overlays from version 5 or earlier. If the server reports an incompatible `cr_dsl_overlay.sexp`, move that cache aside before restarting, then recompile the affected cards in the lobby. Replays and saved sessions without embedded overlays use the same file format. Changes to decision options or event descriptions can still affect verification of older replays.
+
+The [Jenny Flint and Madame Vastra preset](decks/lesbian_mukbang.txt) has two commanders and 98 mainboard cards. Put both names on separate lines in the Commander section. Pod JSON uses one `commander` object and an optional `partner` object. Include each commander's front-face `subtypes` for Background and Doctor's companion pairs. The rules engine combines color identities and tracks each physical commander's casts and combat damage separately. Binary seat clients need `commander.join_seat` version 4.
+
+The server embeds the preset's card and face metadata for offline play. Cached and online printings take precedence. To verify the bundled fields against the [catalog audit snapshot](docs/catalog-audit/full-audit.md), run `python3 tools/export_preset_oracle.py --check` with the bulk file at `data/oracle-cards.jsonl.gz`. Add future offline decks to `PRESETS` in that script and run it without `--check` to regenerate the file.
 
 Sparky compiles `Core_effect` instructions and portable statics, including `Continuous_grant`. The validator rejects built-in-only effects and statics on either face. The [registry audit](docs/rules-audit/backlog.md#use-the-types-to-choose-a-batch) lists the cards that exercise each instruction.
 

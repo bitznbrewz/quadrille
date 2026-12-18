@@ -36,9 +36,12 @@ let filter_world t eval : Eval_filter.world =
   ; experience = (fun s -> (player t s).experience_counters)
   ; life = (fun s -> (player t s).life)
   ; hand_size = (fun s -> List.length (player t s).hand)
+  ; library_size = (fun s -> List.length (player t s).library)
   ; graveyard_size = (fun s -> List.length (player t s).graveyard)
   ; noncombat_damage = (fun s -> (player t s).noncombat_damage_dealt_to_opps_this_turn)
   ; player_dealt_damage = (fun s -> (player t s).dealt_damage_this_turn)
+  ; damaged_by = (fun source victim ->
+      Option.exists (Map.find t.damage_pairs_this_turn source) ~f:(fun ids -> Set.mem ids victim))
   ; attacking = attacking t
   ; battlefield = lazy (Map.to_alist eval |> List.map ~f:(fun (id, ev) -> obj_exn t id, ev))
   }
@@ -143,6 +146,7 @@ let concrete_mod ~value (modification : Dsl.Static_mod.t) : Cr_layers.Modificati
   | Remove_all_abilities -> Remove_all_abilities
   | Add_keyword kw -> Add_keyword kw
   | Grant_ability ability -> Grant_ability ability
+  | Restrict action -> Restrict action
   | Cant_block -> Cant_block
   | Set_cda_pt (p, t) -> Set_cda_pt (value p, value t)
   | Set_base_pt (p, t) -> Set_base_pt (value p, value t)
@@ -264,12 +268,14 @@ let eval_cache_key_now t : eval_cache_key =
   ; player_filter_state = List.map t.seats ~f:(fun seat ->
       let p = player t seat in
       { alive = p.alive; life = p.life; hand_size = List.length p.hand
+      ; library_size = List.length p.library
       ; graveyard_size = List.length p.graveyard; dealt_damage = p.dealt_damage_this_turn
       ; noncombat_damage = p.noncombat_damage_dealt_to_opps_this_turn
       ; lost = p.life_lost_this_turn; gained = p.life_gained_this_turn
       ; draws = p.cards_drawn_this_turn; casts = p.spells_cast_this_turn
       ; instants = p.instants_sorceries_cast; experience = p.experience_counters
       ; rad = p.rad_counters })
+  ; damage_history = t.damage_pairs_this_turn
   ; effect_states
   ; objects
   }
@@ -390,17 +396,18 @@ let iter_statics t ~eval ~f =
     | _ -> ())
 ;;
 
-let grant_play t ~player ~lands ~zone ~scope ~duration ~free_cast ~stack_exit =
+let grant_play ?(mode = Play_permission.Normal) t ~player ~lands ~zone ~scope ~duration ~free_cast ~stack_exit =
   if still_playing t player
   then
     t.play_permissions
-    <- { player; lands; zone; scope; duration; free_cast; stack_exit } :: t.play_permissions
+    <- { player; lands; zone; scope; mode; duration; free_cast; stack_exit } :: t.play_permissions
 ;;
 
-let grant_card t ~player ~lands ~zone (obj : Cr_object.t) ~duration ~free_cast ~stack_exit =
+let grant_card ?mode t ~player ~lands ~zone (obj : Cr_object.t) ~duration ~free_cast ~stack_exit =
   if Zone.equal obj.zone zone
   then
     grant_play
+      ?mode
       t
       ~player
       ~lands
@@ -521,7 +528,12 @@ let collect_replacement_rules t ?entrant ?(return_commander = false) () : Cr_rep
         (Replace_object_gy_with_exile { obj_id = obj.id }));
   (* The prospective battlefield snapshot already accounts for copied
      characteristics, the chosen face and any loss of abilities. *)
-  Option.iter entrant ~f:(fun (id, ev) ->
+  Option.iter entrant ~f:(fun (id, (ev : Evaluated_characteristics.t)) ->
+    (* CR 714.3a. An ordinary Saga enters with its first lore
+       counter, regardless of whether it was cast, returned or copied. *)
+    if List.mem ev.subtypes Saga ~equal:Subtype.equal then
+      add (ev.name ^ " enters with lore")
+        (Self_enters_with_counters { obj_id = id; kind = Generic "Lore"; count = 1 });
     List.iter (active_rules t ev).statics ~f:(function
       | Enters_tapped filter ->
         let obj = { (obj_exn t id) with zone = Battlefield } in
@@ -587,7 +599,13 @@ let opponent_land_colors t seat =
           | Exotic_orchard -> if opponent then mirrors_own := true
           | Any_color | Forbidden_orchard | Spire_of_industry | Treasure_sac ->
             cols := Card.Color.all @ !cols
-          | Command_tower -> cols := (player t ev.controller).commander_colors @ !cols
+          | Counted (sym, qty) ->
+            let ctx = filter_context ~source:obj t ~eval ~controller:ev.controller in
+            if Eval_filter.quantity ctx ~controller:ev.controller qty > 0
+            then (match sym with Color c -> cols := c :: !cols | Colorless -> ())
+          | Restricted (Color c, _) -> cols := c :: !cols
+          | Restricted (Colorless, _) -> ()
+          | Command_tower | Commander_color_scry _ -> cols := (player t ev.controller).commander_colors @ !cols
           | Colored_amount { colors; any_color; amount; _ } ->
             if amount > 0 then cols := (if any_color then Card.Color.all else colors) @ !cols
           | Vivi_power_mana ->
@@ -645,6 +663,7 @@ let mana_damage_loss t seat id amount =
 ;;
 
 let untapped_mana_sources
+  ?paying_for
   ?(exclude_ids = Ids.Card_instance_id.Set.empty)
   ?(assume_tapped = Ids.Card_instance_id.Set.empty)
   t
@@ -680,10 +699,11 @@ let untapped_mana_sources
     else (
       match find_obj t id, Map.find eval id with
     | Some obj, Some ev
-      when (not obj.phased_out) && Seat.equal ev.controller seat ->
+      when (not obj.phased_out) && Seat.equal ev.controller seat
+           && not (Evaluated_characteristics.restricted ev Activate) ->
       let tapped = obj.tapped || Set.mem assume_tapped id in
       let modes = ref [] in
-      if not tapped
+      if not tapped && not (summoning_sick obj ev)
       then (
         let basic_cols =
           List.map (basic_land_mana_colors ev) ~f:(fun c -> Mana_symbol.Color c)
@@ -701,6 +721,12 @@ let untapped_mana_sources
                }
              :: !modes;
         List.iter ev.granted_abilities ~f:(function
+          | Sacrifice_for_any_color ->
+            modes := Produce_choice
+                { options = List.map Card.Color.all ~f:(fun c -> Mana_symbol.Color c)
+                ; amount = 1; life_cost = 0; self_damage = 0
+                ; sacrifice_self = true; tap_self = true }
+              :: !modes
           | Tap_for_mana symbol ->
             modes := Produce_choice
                 { options = [ symbol ]; amount = 1; life_cost = 0; self_damage = 0
@@ -794,6 +820,25 @@ let untapped_mana_sources
                  }
                :: Filter_pair { color_a = c1; color_b = c2; tap_self = true }
                :: !modes
+          | Counted (symbol, qty) ->
+            let ctx = filter_context ~source:obj t ~eval ~controller:seat in
+            let amount = Eval_filter.quantity ctx ~controller:seat qty in
+            if amount > 0 then
+              modes := Produce_choice { options = [ symbol ]; amount; life_cost = 0; self_damage = 0
+                                      ; sacrifice_self = false; tap_self = true } :: !modes
+          | Restricted (symbol, filter) ->
+            let ctx = filter_context ~source:obj t ~eval ~controller:seat in
+            let matches (o, e) = Eval_filter.matches ctx filter o e in
+            let abilities = List.filter t.battlefield ~f:(fun id ->
+              Option.exists (Map.find eval id) ~f:(fun e -> matches (obj_exn t id, e))) in
+            let spend = if Option.exists paying_for ~f:matches then `Cost else `Ineligible in
+            if not (List.is_empty abilities && Poly.equal spend `Ineligible) then
+              modes := Conditional { options = [ symbol ]; spend; abilities } :: !modes
+          | Commander_color_scry n ->
+            if not (List.is_empty p.commander_colors) then
+              modes := Conditional
+                { options = List.map p.commander_colors ~f:(fun c -> Mana_symbol.Color c)
+                ; spend = `Scry n; abilities = t.battlefield } :: !modes
           | Command_tower ->
             if not (List.is_empty p.commander_colors)
             then
@@ -943,6 +988,7 @@ let untapped_mana_sources
             | Cr_mana.Mana_mode.Produce_choice { tap_self; _ }
             | Produce_pair { tap_self; _ }
             | Filter_pair { tap_self; _ } -> not tap_self
+            | Conditional _ -> false
             | Tap_without_symbol _ | Nontapping _ -> true)
       in
       if List.is_empty final_modes

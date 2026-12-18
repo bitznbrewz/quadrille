@@ -744,6 +744,13 @@ module Pod = struct
         Card_metadata.of_pod_card_json (member "commander" deck_json)
         |> Or_error.tag_s ~tag:[%message "parsing commander" (seat_name : string)]
       in
+      let%bind partner_metas =
+        match member "partner" deck_json with
+        | `Null | `List [] -> Ok []
+        | json ->
+          let%map meta = Card_metadata.of_pod_card_json json in
+          [ meta ]
+      in
       let%bind main_metas =
         match member "mainboard" deck_json with
         | `List items ->
@@ -754,7 +761,7 @@ module Pod = struct
           Or_error.error_s
             [%message "Pod deck missing 'mainboard' array" (seat_name : string)]
       in
-      let cmd_entry =
+      let cmd_entry (cmd_meta : Card_metadata.t) =
         Entry.make
           ~name:cmd_meta.name
           ~quantity:1
@@ -764,7 +771,7 @@ module Pod = struct
       in
       let deck : Pod_seat.decklist =
         { name = deck_name
-        ; commanders = [ cmd_entry ]
+        ; commanders = List.map (cmd_meta :: partner_metas) ~f:cmd_entry
         ; mainboard = compress_entries main_metas
         ; sideboard = []
         ; primer = Option.some_if (not (String.is_empty primer)) primer
@@ -829,7 +836,9 @@ module Pod = struct
 
   let format_seat_label (s : Pod_seat.t) =
     let cmdr =
-      Option.value_map (List.hd s.deck.commanders) ~default:"?" ~f:(fun c -> c.name)
+      match s.deck.commanders with
+      | [] -> "?"
+      | commanders -> List.map commanders ~f:(fun c -> c.name) |> String.concat ~sep:" & "
     in
     sprintf "%s (%s — %s)" s.seat_name cmdr s.deck.name
   ;;

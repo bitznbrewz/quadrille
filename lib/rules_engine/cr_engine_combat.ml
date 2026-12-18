@@ -186,7 +186,7 @@ let can_block
   && (not blocker.phased_out)
   && Evaluated_characteristics.is_creature blocker_ev
   && (not blocker_ev.cant_block)
-  && (not (Evaluated_characteristics.has_keyword attacker_ev Cant_be_blocked))
+  && Evaluated_characteristics.can_be_blocked attacker_ev
   && ((not (Evaluated_characteristics.has_keyword attacker_ev Flying))
       || Evaluated_characteristics.has_keyword blocker_ev Flying
       || Evaluated_characteristics.has_keyword blocker_ev Reach)
@@ -239,6 +239,10 @@ let deal_packets t (damage : C.damage) =
   let lifelink = ref Ids.Card_instance_id.Map.empty in
   (* CR 510.2, 603.2c, 700.1. Repercussion triggers once per damaged creature. Ghyrson and
      prevention still see each individual hit. *)
+  let by_source = ref Ids.Card_instance_id.Map.empty in
+  let on_source_damage ((obj : Cr_object.t), _) n =
+    by_source := Map.update !by_source obj.id ~f:(fun old -> n + Option.value old ~default:0)
+  in
   let received = ref Ids.Card_instance_id.Map.empty in
   let on_creature_damage id n =
     received := Map.update !received id ~f:(fun old -> n + Option.value old ~default:0)
@@ -261,10 +265,8 @@ let deal_packets t (damage : C.damage) =
         ~amount
         ~is_combat:true
         ~trample
-        ~on_creature_damage
+        ~on_source_damage ~on_creature_damage
         ~deathtouch:(Evaluated_characteristics.has_keyword ev Deathtouch)
-        ~is_commander:obj.is_commander
-        ~commander_owner:obj.owner
         ()
     in
     if dealt > 0 && Evaluated_characteristics.has_keyword ev Lifelink
@@ -288,6 +290,8 @@ let deal_packets t (damage : C.damage) =
              dealt
              (Seat.to_string seat)
            :: !summaries));
+  Map.iteri !by_source ~f:(fun ~key:id ~data:n ->
+    trigger_source_damage t ~is_combat:true (obj_exn t id, Map.find_exn eval id) n);
   Map.iteri !received ~f:(fun ~key:id ~data:n ->
     trigger_creature_damage t ~is_combat:true id n);
   Map.iteri !lifelink ~f:(fun ~key:id ~data:(name, amount) ->
@@ -663,6 +667,10 @@ let empty_all_pools_between_steps t =
 (* CR 701.15a, 800.4m. This boundary also exists for the turn a
    departed player would have taken. *)
 let expire_for_turn t seat =
+  t.delayed_triggers <- List.filter t.delayed_triggers ~f:(fun delayed ->
+    match delayed.event with
+    | Step _ -> true
+    | Attacks_until_next_turn _ -> not (Seat.equal delayed.trigger.controller seat));
   List.iter t.battlefield ~f:(fun id ->
     let o = obj_exn t id in
     o.goaded_by <- Set.remove o.goaded_by seat);
@@ -719,7 +727,11 @@ let next_turn t =
 (* CR 402.2, 613.11. Setting a maximum and removing it both change
    the game rules. The most recent applicable effect wins. *)
 let maximum_hand_size t seat =
-  let rule = ref (Option.value (player t seat).hand_size_rule ~default:(-1, Some 7)) in
+  let rule =
+    match (player t seat).hand_size_rules with
+    | [] -> ref (-1, Some 7)
+    | (stamp, limit, _) :: _ -> ref (stamp, limit)
+  in
   iter_statics t ~eval:(evaluate_battlefield t) ~f:(fun ctx -> function
     | Max_hand_size { applies_to; limit } when Eval_filter.player ctx applies_to seat ->
       let stamp = Cr_object.layer_timestamp (Option.value_exn ctx.source) in
@@ -749,12 +761,19 @@ let finish_turn t =
     Mana_pool.empty_end_of_turn p.mana_pool;
     p.cards_drawn_this_turn <- 0;
     p.extra_land_drops_this_turn <- 0;
+    p.attacked_this_turn <- false;
+    p.creature_spells_cast_this_turn <- 0;
+    p.mana_spent_casting_this_turn <- 0;
+    p.sacrificed_this_turn <- [];
     p.spells_cast_this_turn <- 0;
+    p.next_cast_keywords <- [];
     p.instants_sorceries_cast <- 0;
     p.life_gained_this_turn <- 0;
     p.life_lost_this_turn <- 0;
     p.dealt_damage_this_turn <- false;
     p.noncombat_damage_dealt_to_opps_this_turn <- 0);
+  t.damage_pairs_this_turn <- Int.Map.empty;
+  t.permanents_to_graveyard_this_turn <- 0;
   t.total_spells_cast_this_turn <- 0;
   (* @deterministic-order-ok: independent in-place per-object counter reset *)
   Hashtbl.iter t.objects ~f:(fun o ->
@@ -937,7 +956,10 @@ let perform_untap_step t =
         Seat.equal ev.controller act
         || List.exists !extra ~f:(fun (ctx, filter) -> Eval_filter.matches ctx filter obj ev)
       in
+      (* CR 502.3. A restriction excludes a permanent before there
+         is an untap event for a stun counter to replace. *)
       if should_untap && obj.tapped
+         && not (Seat.equal ev.controller act && Evaluated_characteristics.restricted ev Untap_step)
       then (
         let untap_ev =
           Cr_replacement.Event_kind.Untap_permanent

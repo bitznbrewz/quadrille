@@ -73,7 +73,7 @@ let make_two_seat_decks () =
         ()
     ]
   in
-  let deck : Deck.t = { name = "Test"; commander = cmd; mainboard; primer = "Test" } in
+  let deck : Deck.t = { name = "Test"; commander = cmd; partner = None; mainboard; primer = "Test" } in
   [ Seat.Seat_0, deck; Seat.Seat_1, deck ]
 ;;
 
@@ -197,7 +197,7 @@ let%expect_test "extra_defs overlay lookup: normalization, front-face, built-in 
       ()
   in
   let cov_deck : Deck.t =
-    { name = "Cov"; commander = cmd; mainboard = [ custom_oracle ]; primer = "" }
+    { name = "Cov"; commander = cmd; partner = None; mainboard = [ custom_oracle ]; primer = "" }
   in
   let cov_without = Dsl.Coverage_report.compute [ Seat_0, cov_deck ] in
   let cov_with = Dsl.Coverage_report.compute ~extra_defs [ Seat_0, cov_deck ] in
@@ -562,7 +562,7 @@ let%expect_test "Search, reanimation, filtered destruction, discard, flicker, op
                 ; tapped = true
                 ; count = 1
                 ; reveal = true
-                ; optional = false
+                ; optional = false; shuffle = true
                 }))
     }
   in
@@ -1165,7 +1165,7 @@ let gen_rich_effect : Dsl.Effect.t Quickcheck.Generator.t =
          ; tapped
          ; count
          ; reveal = true
-         ; optional = false
+         ; optional = false; shuffle = true
          })
   | 3 ->
     let%bind n_types = Int.gen_incl 1 3 in
@@ -1242,7 +1242,7 @@ let gen_rich_effect : Dsl.Effect.t Quickcheck.Generator.t =
          ; tapped = false
          ; count
          ; reveal = true
-         ; optional = false
+         ; optional = false; shuffle = true
          })
 ;;
 
@@ -1693,7 +1693,7 @@ let%expect_test "Quickcheck: Safety Law (negative numbers, invalid Search_librar
           ; tapped = false
           ; count
           ; reveal = true
-          ; optional = false
+          ; optional = false; shuffle = true
           }
       in
       let body =
@@ -1898,7 +1898,7 @@ let%expect_test "Quickcheck: randomized Cr_engine multi-turn traces with runtime
                     ; tapped = true
                     ; count = 1
                     ; reveal = true
-                    ; optional = false
+                    ; optional = false; shuffle = true
                     }))
         } )
     ; ( mk_oracle
@@ -1987,7 +1987,7 @@ let%expect_test "Quickcheck: randomized Cr_engine multi-turn traces with runtime
     @ custom_oracles
   in
   let deck : Deck.t =
-    { name = "QC Extra Defs Deck"; commander = cmd; mainboard; primer = "QC" }
+    { name = "QC Extra Defs Deck"; commander = cmd; partner = None; mainboard; primer = "QC" }
   in
   let decks = [ Seat.Seat_0, deck; Seat.Seat_1, deck ] in
   let pick_action rng (prompt : Action.Prompt_kind.t) : Action.t =
@@ -2428,7 +2428,7 @@ let%expect_test "M1: Search_library permanent check (CR 304.4/307.4), Snow-Cover
                 ; tapped = false
                 ; count = 1
                 ; reveal = false
-                ; optional = false
+                ; optional = false; shuffle = true
                 }))
     }
   in
@@ -2445,7 +2445,7 @@ let%expect_test "M1: Search_library permanent check (CR 304.4/307.4), Snow-Cover
                 ; tapped = true
                 ; count = 1
                 ; reveal = true
-                ; optional = false
+                ; optional = false; shuffle = true
                 }))
     }
   in
@@ -2523,7 +2523,7 @@ let%expect_test "M1: Search_library permanent check (CR 304.4/307.4), Snow-Cover
                 ; tapped = false
                 ; count = 1
                 ; reveal = true
-                ; optional = false
+                ; optional = false; shuffle = true
                 }))
     }
   in
@@ -3378,14 +3378,14 @@ let%expect_test "M-NEW-4: residual auto-pick honesty downgrades and forbidden ca
           Resolve
             (Core
                (Create_token
-                  { who = Target (`Player Player_rel.Opponent); token = tok; count = Const 1 }))
+                  { who = Target (`Player Player_rel.Opponent); tokens = `Batch [ tok ]; count = Const 1 }))
       }
   in
   let full_for_self =
     stays_full
       o_tok
       { (Dsl.Card_def.default ~name:"Give Token Test" ~coverage:Full) with
-        spell = Resolve (Core (Create_token { who = Controller; token = tok; count = Const 1 }))
+        spell = Resolve (Core (Create_token { who = Controller; tokens = `Batch [ tok ]; count = Const 1 }))
       }
   in
   let o_untap = mk_oracle ~name:"Frantic Untap Test" ~types:[ Instant ] () in
@@ -3464,7 +3464,7 @@ let%expect_test "M-NEW-5: shock/bolt ETB, Delve/Retrace/Soulbond/targeted Storm,
     | Error _ -> false
     | Ok (validated, warnings) ->
       let extra_defs = String.Map.singleton validated.name validated in
-      let deck : Deck.t = { name = "ETB"; commander = oracle; mainboard = []; primer = "" } in
+      let deck : Deck.t = { name = "ETB"; commander = oracle; partner = None; mainboard = []; primer = "" } in
       let report = Dsl.Coverage_report.compute ~extra_defs [ Seat_0, deck ] in
       List.is_empty warnings && report.full_cards = 1 && List.is_empty report.partial_entries
   in

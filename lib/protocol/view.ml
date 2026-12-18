@@ -36,8 +36,9 @@ module Public_player_summary = struct
     ; library_count : int
     ; graveyard_top : string list
     ; command_zone : Hand_card_view.t list
-    ; commander_casts : int
-    ; commander_damage_taken : (Seat.t * int) list
+    ; commander_casts : (string * int) list
+    ; emblems : string list
+    ; commander_damage_taken : (Seat.t * string * int) list
     ; open_mana_sources : int
     }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
@@ -170,22 +171,31 @@ module Seat_view = struct
           else c.oracle.name)
         |> String.concat ~sep:", "
       in
+      let cmd_tax =
+        match p.commander_casts with
+        | [] -> "+0"
+        | [ _, casts ] -> sprintf "+%d" (casts * 2)
+        | casts ->
+          List.map casts ~f:(fun (name, n) -> sprintf "%s +%d" name (2 * n))
+          |> String.concat ~sep:", "
+      in
       let cmd_dmg =
-        List.filter_map p.commander_damage_taken ~f:(fun (src, dmg) ->
-          if dmg > 0 then Some (sprintf "%s:%d" (Seat.to_string src) dmg) else None)
+        List.filter_map p.commander_damage_taken ~f:(fun (src, name, dmg) ->
+          if dmg > 0 then Some (sprintf "%s %s:%d" (Seat.to_string src) name dmg) else None)
         |> String.concat ~sep:", "
       in
       add
-        "  %s (%s): %s | Hand=%d | Lib=%d | OpenMana=%d | CmdTax=+%d | CZ=[%s]%s\n"
+        "  %s (%s): %s | Hand=%d | Lib=%d | OpenMana=%d | CmdTax=%s | CZ=[%s]%s\n"
         (Seat.to_string p.seat)
         p.deck_name
         status
         p.hand_count
         p.library_count
         p.open_mana_sources
-        (p.commander_casts * 2)
+        cmd_tax
         cz
-        (if String.is_empty cmd_dmg then "" else sprintf " | CmdDmg=[%s]" cmd_dmg));
+        (if String.is_empty cmd_dmg then "" else sprintf " | CmdDmg=[%s]" cmd_dmg);
+      List.iter p.emblems ~f:(fun text -> add "    Emblem: %s\n" text));
     add "BATTLEFIELD:\n";
     List.iter t.players ~f:(fun p ->
       let perms =

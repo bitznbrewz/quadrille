@@ -34,6 +34,9 @@ module Token_spec : sig
 
   val treasure : t
   val food : t
+  val clue : t
+  val blood : t
+  val predefined : Predefined_token.t -> t
   val stoneforged_blade : t
   val bird_2_2 : t
   val elephant_3_3 : t
@@ -66,7 +69,7 @@ module Land_etb_condition : sig
     | Untapped_if_controls_basic_type of Basic_land_type.t list
     | Untapped_if_reveal of Basic_land_type.t list
     | Untapped_if_two_or_more_basic_lands
-    | Untapped_if_three_or_more_other_islands
+    | Untapped_if_control of Object_filter.t * int
   [@@deriving sexp, compare, equal]
 end
 
@@ -83,6 +86,9 @@ module Mana_ability_spec : sig
     | Fixed_pair of Card.Color.t * Card.Color.t
     | Filter of Card.Color.t * Card.Color.t
     | Command_tower
+    | Commander_color_scry of int
+    | Counted of Mana_symbol.t * Quantity.t
+    | Restricted of Mana_symbol.t * Object_filter.t
     | Exotic_orchard
     | Any_color
     | Forbidden_orchard
@@ -131,6 +137,7 @@ module Trigger_event : sig
   type damage_pattern =
     | From_source of Object_filter.t * damage_target
     | To_creature of Object_filter.t
+    | To_one_or_more_creatures_from of Object_filter.t
   [@@deriving sexp, compare, equal]
 
   type t =
@@ -142,12 +149,14 @@ module Trigger_event : sig
         { caster : Player_rel.t
         ; filter : Object_filter.t
         ; nth_this_turn : int option
+        ; origin : [ `Anywhere | `Outside_hand | `From of Zone.t ]
+        ; expend : int option
         ; without_mana : bool
         ; include_copies : bool
         }
     | Draw_card of Player_rel.t * int option
     | Life_change of Player_rel.t * [ `Gain | `Lose | `Pay ]
-    | Counter_added of Object_filter.t
+    | Counter_added of Object_filter.t * Counter_kind.t option
     | Deals_damage of
         { pattern : damage_pattern
         ; kind : damage_kind
@@ -163,19 +172,21 @@ module Trigger_event : sig
         ; defending : Player_rel.t option
         }
     | Step_begins of step * Player_rel.t
-    | Untaps of Object_filter.t
+    | Tap_change of [ `Untap | `For_mana ] * Object_filter.t
     | Lose_control of Object_filter.t
     | Graveyard_move of [ `Entering | `Leaving ] * Player_rel.t * Object_filter.t
-    | Tapped_for_mana of Object_filter.t
+    | Sacrificed of Object_filter.t
     | Final_chapter of Player_rel.t
   [@@deriving sexp, compare, equal]
 
-  type recipients = Neither | Affected_player | Damageable | Damaged_creature
+  type recipients = Neither | Affected_player | Damageable | Creature_and_controller
   val recipients : t -> recipients
   val enters : ?controller:Player_rel.t -> ?cast_only:bool -> Object_filter.t -> t
   val cast
     :  ?caster:Player_rel.t
     -> ?nth_this_turn:int
+    -> ?origin:[ `Anywhere | `Outside_hand | `From of Zone.t ]
+    -> ?expend:int
     -> ?without_mana:bool
     -> ?include_copies:bool
     -> Object_filter.t
@@ -224,6 +235,7 @@ module Recipient : sig
     | Event_controller
     | Affected_player
     | Divide_between_two of Target_spec.damageable
+    | From_creature of Target_spec.creature * Target_spec.creature
   [@@deriving sexp, compare, equal]
 
   type objects =
@@ -231,6 +243,7 @@ module Recipient : sig
     | Target of Target_spec.permanent
     | Event_permanent
     | One_or_two of Target_spec.creature
+    | Up_to of Target_spec.creature * Quantity.t
   [@@deriving sexp, compare, equal]
 end
 
@@ -255,7 +268,7 @@ module Movement : sig
         ; tapped : bool
         }
     | Exile_card of Target_spec.gy_card
-    | Source of [ `Battlefield | `Graveyard ] * [ `Hand | `Library_top | `Sacrifice | `Exile ]
+    | Source of [ `Battlefield | `Graveyard ] * [ `Hand | `Library_top | `Library_bottom | `Sacrifice | `Exile ]
     | Event_permanent of destination
   [@@deriving sexp, compare, equal]
 end
@@ -270,10 +283,19 @@ module Mana_output : sig
 end
 
 module Core_effect : sig
+  type delayed_event =
+    | Step of Trigger_event.step
+    | Attacks_until_next_turn of { include_planeswalkers : bool }
+  [@@deriving sexp, compare, equal]
+
   type condition =
     | Check of Static_condition.t
     | Paid_with of Card.Color.t
-    | Graveyard_target_matches of Target_spec.gy_permanent * Object_filter.t
+    | Cast_from of Zone.t
+    | Kicked
+    | Dealt_excess_damage
+    | Graveyard_contains of Object_filter.t
+    | Graveyard_target_matches of Target_spec.gy_card * Object_filter.t
     | Hand_contains of Object_filter.t
     | Active_opponent_with_cards of int
   [@@deriving sexp, compare, equal]
@@ -282,6 +304,7 @@ module Core_effect : sig
     | Give of [ `Self | Target_spec.permanent ] * Target_spec.player
     | Take of Target_spec.permanent
     | Exchange of Target_spec.permanent
+    | Exchange_between of Target_spec.permanent * Target_spec.permanent
     | Pass_right
   [@@deriving sexp, compare, equal]
 
@@ -290,6 +313,11 @@ module Core_effect : sig
     | Surveil of int
     | Hand of Target_spec.player
     | Top_card of Target_spec.player
+    | Reveal_for_battlefield of
+        { target : Target_spec.player
+        ; count : Quantity.t
+        ; filter : Object_filter.t
+        }
     | Reorder_top of
         { count : int
         ; may_shuffle : bool
@@ -304,6 +332,7 @@ module Core_effect : sig
   type permission =
     | From_graveyards of Object_filter.t
     | Graveyard_card of Target_spec.own_gy_card
+    | Flashback_card of Target_spec.own_gy_card * Cr_mana_cost.t
     | Exiled_source
   [@@deriving sexp, compare, equal]
 
@@ -372,11 +401,14 @@ module Core_effect : sig
         }
     | Create_token of
         { who : Recipient.player
-        ; token : Token_spec.t
+        ; tokens : [ `Batch of Token_spec.t list | `Investigate ]
         ; count : Quantity.t
         }
     | Create_copy of
         { who : Recipient.player
+        ; copy : [ `Source | Target_spec.permanent ]
+        ; tapped : bool
+        ; nonlegendary : bool
         ; base_pt : (int * int) option
         }
     | Search_library of
@@ -388,6 +420,7 @@ module Core_effect : sig
         ; count : int
         ; reveal : bool
         ; optional : bool
+        ; shuffle : bool
         }
     | Exile_impulse of
         { count : int
@@ -402,7 +435,7 @@ module Core_effect : sig
         ; stack_exit : Cr_object.stack_exit
         }
     | Schedule_delayed_trigger of
-        { step : Trigger_event.step
+        { event : delayed_event
         ; whose : Player_rel.t
         ; controller : Recipient.player
         ; source_zone : Zone.t option
@@ -437,13 +470,18 @@ module Core_effect : sig
         ; retention : Mana_pool.retention
         }
     | Additional_land_drops of int
-    | Prevent_damage of [ `All_combat ]
-    | Prevent_life_gain of Player_rel.t
-    | Extra_turn of Recipient.player
-    | Extra_combat
+    | Prevent of [ `All_combat | `Life_gain of Player_rel.t ]
+    | Reflexive_sacrifice of
+        { filter : Object_filter.t
+        ; count : [ `Fixed of int | `X ]
+        ; label : string
+        ; body : t
+        }
+    | Extra of [ `Turn of Recipient.player | `Combat ]
+    | Grant_next_cast_keyword of [ `Flash | `Affinity | `Improvise ]
     | Win_game of Recipient.player
     | Roll_die of int
-    | Set_max_hand_size of int option
+    | Set_max_hand_size of { limit : int option; emblem : bool }
     | Look_at of look
     | Shuffle
     | Redirect
@@ -486,13 +524,14 @@ module Effect : sig
 
   type requirement =
     | Chosen of Target_spec.chosen
+    | Secondary of Target_spec.permanent
     | Relation of Player_rel.t
     | Filter of Object_filter.t
     | Event_subject of [ `Damageable | `Permanent | `Stack_item ]
     | X
     | Amount
     | Recipient
-    | Previous of [ `Count | `Controller | `Object | `Cards | `Exiled_source ]
+    | Previous of [ `Count | `Damage | `Controller | `Object | `Cards | `Exiled_source ]
 
   (** Each mode and each delayed trigger is a separate announcement. No recursive constructor of
       [Core_effect.t] can contain a [Special]. *)
@@ -503,6 +542,7 @@ module Effect : sig
   val target_result : t -> (Target_spec.t, string) Result.t
   val target : t -> Target_spec.t
   val activation_target : t -> Target_spec.t
+  val secondary_target : t -> Target_spec.t option
   val recipient_choice : t -> ([ `Self | Target_spec.permanent ] * Target_spec.player) option
 end
 
@@ -518,6 +558,11 @@ end
 module Trigger_condition : sig
   type t =
     | Always
+    | Controllers_turn
+    | Controller_attacked
+    | Controller_cast_creature_and_noncreature
+    | Controller_sacrificed of Subtype.t * int
+    | Greater_power_or_toughness
     | Opp_lost_at_least_2_life_this_turn
     | Controller_gained_three_life
     | Self_has_at_least_counters of Counter_kind.t * int
@@ -547,6 +592,13 @@ module Trigger_def : sig
 end
 
 module Activation_cost : sig
+  type sacrifice =
+    { filter : Object_filter.t
+    ; count : [ `Fixed of int | `X ]
+    ; different_names : bool
+    }
+  [@@deriving sexp, compare, equal]
+
   type t =
     { mana : Cr_mana_cost.t
     ; tap_self : bool
@@ -566,11 +618,12 @@ module Activation_cost : sig
     ; exile_gy_cards : int
     ; remove_counters : (Counter_kind.t * int) option
     ; sacrifice_token_named : string option
-    ; sacrifice_matching : Object_filter.t option
+    ; sacrifice_matching : sacrifice option
     }
   [@@deriving sexp, compare, equal]
 
   val empty : t
+  val sacrifice : ?count:[ `Fixed of int | `X ] -> ?different_names:bool -> Object_filter.t -> sacrifice option
 end
 
 module Activated_ability_def : sig
@@ -641,8 +694,16 @@ module Static_def : sig
     | Cant_be_countered of Object_filter.t
     | Channel_reduction of Quantity.t
     | Untap_on_others_steps of Object_filter.t
-    | Must_attack
-    | Must_block
+    | Combat_requirement of [ `Attack | `Block | `Be_blocked ]
+    | Replace_tokens of
+        { subtypes : Subtype.t list
+        ; instead : Token_spec.t list
+        }
+    | Activation_cost_modifier of
+        { filter : Object_filter.t
+        ; reduction : int
+        ; minimum : int
+        }
     | Sacrifice_when_unattached
     | Extra_modes_with_commander
     | Double_own_life_gain
@@ -696,6 +757,7 @@ end
 module Additional_cost : sig
   type t =
     | Offspring of Cr_mana_cost.t
+    | Kicker of Cr_mana_cost.t
     | Pay_life_or_discard of { life : int }
     | Pay_x_life
     | Retrace_discard_land
@@ -750,6 +812,9 @@ module Face_def : sig
         ; other : spell
         }
     | Modal_spell of spell
+    (** CR 715. The ordinary characteristics can belong to any permanent,
+        including a land. Only the inset is cast as an Adventure. *)
+    | Adventure of spell
     | Modal_land of land_face
     | Disguisable of
         { turn_up_cost : Cr_mana_cost.t
@@ -760,6 +825,7 @@ module Face_def : sig
   type kind =
     | Primary
     | Split_half
+    | Adventure_spell
     | Mdfc_back
     | Face_down_disguise
   [@@deriving sexp]
@@ -822,6 +888,7 @@ module Bound_targets : sig
   type t [@@deriving sexp]
 
   val for_ability : Effect.t -> Action.Target.t option -> t
+  val with_secondary : t -> Target_spec.t -> Action.Target.t -> t
   val rule : t -> Target_spec.t
   val primary : t -> Action.Target.t option
   val additional : t -> Action.Target.t list

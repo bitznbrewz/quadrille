@@ -729,7 +729,7 @@ let%expect_test "Replay_journal: multi-turn DST record-and-replay with runtime-c
     @ custom_oracles
   in
   let deck : Deck.t =
-    { name = "DST Extra Defs Deck"; commander = cmd; mainboard; primer = "DST" }
+    { name = "DST Extra Defs Deck"; commander = cmd; partner = None; mainboard; primer = "DST" }
   in
   let decks = [ Seat.Seat_0, deck; Seat.Seat_1, deck ] in
   let run_recorded_game ~game_id ~seed ~max_turns ~extra_defs_list ~extra_defs_map ~decks

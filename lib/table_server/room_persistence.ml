@@ -437,18 +437,7 @@ let finalize_persisted_rules (acc : mutable_persisted_rules)
   }
 ;;
 
-let preview_cards_of_prepared (prepared : Rules_deck.prepared_deck)
-  : Card_ref.t list * Card_ref.t list
-  =
-  let cmdr =
-    Rules_deck.lookup_card_ref ~art_by_name:prepared.card_art prepared.deck.commander
-  in
-  let main =
-    List.map
-      prepared.deck.mainboard
-      ~f:(Rules_deck.lookup_card_ref ~art_by_name:prepared.card_art)
-  in
-  [ cmdr ], main
+let preview_cards_of_prepared = Rules_deck.preview_cards
 ;;
 
 let quarantine_if_exists path =

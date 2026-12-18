@@ -576,6 +576,7 @@ let empty () =
 ;;
 
 let add t (entry : Entry.t) =
+  let entry = { entry with subtypes = Card_metadata.Type_line.normalize_subtypes entry.subtypes } in
   let exact = String.strip entry.name in
   let front = Card_metadata.front_face_name exact in
   Hashtbl.set t.by_exact ~key:exact ~data:entry;

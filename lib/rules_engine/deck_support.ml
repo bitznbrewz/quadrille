@@ -15,7 +15,7 @@ let resolve ~extra_defs oracle =
 
 let unsupported_names ?(extra_defs = String.Map.empty) (deck : Deck.t) =
   let extra_defs = Dsl.normalize_extra_defs extra_defs in
-  deck.commander :: deck.mainboard
+  Deck.cards deck
   |> List.filter_map ~f:(fun oracle ->
     match resolve ~extra_defs oracle with
     | Builtin _ | Compiled _ -> None

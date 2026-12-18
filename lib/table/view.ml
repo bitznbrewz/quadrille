@@ -68,6 +68,7 @@ module Player_view = struct
     ; commander_damage : Commander_damage_entry.t list
     ; counters : Counter_map.t
     ; commander_casts : Commander_cast_entry.t list
+    ; emblems : string list [@default []] [@sexp.default []]
     ; auto_pass : Auto_pass.t
     ; mulligan_count : int
     ; library_count : int
@@ -216,6 +217,7 @@ let project_player
   ; commander_damage = p.commander_damage
   ; counters = p.counters
   ; commander_casts = p.commander_casts
+  ; emblems = []
   ; auto_pass = p.auto_pass
   ; mulligan_count = p.mulligan_count
   ; library_count = List.length lib

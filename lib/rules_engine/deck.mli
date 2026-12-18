@@ -1,13 +1,28 @@
 open! Core
 open Quadrille_protocol
 
+(** The protocol projection omits subtypes. Keep the front-face evidence
+    for Background and Doctor's companion through save and replay. *)
+type partner =
+  { card : Card.Oracle_card.t
+  ; primary_subtypes : string list
+  ; subtypes : string list
+  }
+[@@deriving sexp, bin_io, compare, equal, yojson]
+
 type t =
   { name : string
   ; commander : Card.Oracle_card.t
+  ; partner : partner option [@sexp.default None] [@yojson.default None]
   ; mainboard : Card.Oracle_card.t list
   ; primer : string
   }
 [@@deriving sexp, bin_io, compare, equal, yojson]
+
+val commanders : t -> Card.Oracle_card.t list
+val cards : t -> Card.Oracle_card.t list
+val commander_name : t -> string
+val color_identity : t -> Card.Color.t list
 
 (** Check eligibility and color identity on an already lowered engine deck.
     Deliberately permits short and repeated-card scenario decks. *)
@@ -22,7 +37,7 @@ val validate_imported_deck
 
 (** Load pod JSON exported by [tools/export_playgroup_pod.py]. Like other
     external imports, each expanded deck must pass eligibility, color identity,
-    size and copy checks. The format supports one commander and no sideboard. *)
+    size and copy checks. A second commander can be supplied in [partner]. *)
 val load_pod_json : string -> ((Seat.t * t) list, string) Result.t
 
 (** Convert a [Quadrille_core.Catalog.Entry.t] (plus optional rich [Card_metadata.t])
@@ -32,9 +47,9 @@ val oracle_card_of_catalog_entry
   -> Quadrille_core.Catalog.Entry.t
   -> Card.Oracle_card.t
 
-(** Import a single-commander list, validating eligibility, color identity, size
+(** Import a Commander list, validating eligibility, color identity, size
     and copy limits. Unknown mainboard cards retain the simulation fallback.
-    Unknown commanders, multiple commanders and sideboards are rejected. *)
+    Unknown commanders, incompatible pairs and sideboards are rejected. *)
 val of_decklist
   :  ?catalog:Quadrille_core.Catalog.t
   -> Quadrille_core.Decklist.t

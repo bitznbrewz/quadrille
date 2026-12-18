@@ -18,7 +18,7 @@ let%test_unit "Every compositional event lowers into its specified AST and round
       , Draw_card (Opponent, Some 2) )
     ; {|{"kind":"life_change","player":"you","change":"pay"}|}, Life_change (You, `Pay)
     ; ( {|{"kind":"counter_added","filter":{"controlled_by":"you"}}|}
-      , Counter_added (Controlled_by You) )
+      , Counter_added (Controlled_by You, None) )
     ; ( {|{"kind":"deals_damage","damage_kind":"noncombat","exact_amount":1,"source":{"controlled_by":"you"},"target":{"affected":"opponent"}}|}
       , Event.damage
           ~kind:Noncombat
@@ -39,12 +39,22 @@ let%test_unit "Every compositional event lowers into its specified AST and round
     ; ( {|{"kind":"step_begins","step":"postcombat_main","player":"you"}|}
       , Step_begins (Postcombat_main, You) )
     ; ( {|{"kind":"untaps","filter":{"and":[{"type":"Land"},{"not":"basic"}]}}|}
-      , Untaps (And [ Has_type Land; Not Basic ]) )
+      , Tap_change (`Untap, And [ Has_type Land; Not Basic ]) )
     ; {|{"kind":"lose_control","filter":"self"}|}, Lose_control Self
     ; ( {|{"kind":"graveyard_move","direction":"leaving","player":"you","filter":{"type":"Artifact"}}|}
       , Graveyard_move (`Leaving, You, Has_type Artifact) )
     ; ( {|{"kind":"tapped_for_mana","filter":{"basic_land_type":"Forest"}}|}
-      , Tapped_for_mana (Has_basic_land_type Forest) )
+      , Tap_change (`For_mana, Has_basic_land_type Forest) )
+    ; {|{"kind":"sacrificed","filter":{"subtype":"Clue"}}|}, Sacrificed (Has_subtype Clue)
+    ; ( {|{"kind":"counter_added","filter":"self","counter":"plus_one"}|}
+      , Counter_added (Self, Some Plus_one) )
+    ; ( {|{"kind":"cast_spell","caster":"you","origin":"outside_hand","expend":4}|}
+      , Event.cast ~origin:`Outside_hand ~expend:4 Any )
+    ; ( {|{"kind":"cast_spell","caster":"you","origin":"exile"}|}
+      , Event.cast ~origin:(`From Exile) Any )
+    ; ( {|{"kind":"deals_damage","source":"self","target":"one_or_more_creatures"}|}
+      , Deals_damage
+          { pattern = To_one_or_more_creatures_from Self; kind = Either; exact_amount = None } )
     ; {|{"kind":"final_chapter","player":"you"}|}, Final_chapter You
     ]
   in
@@ -121,6 +131,10 @@ let%test_unit "Selector parsing never silently drops an invalid restriction or l
     ; {|{"kind":"dies","filter":"self","controller":"opponent"}|}
     ; {|{"kind":"draw_card","player":"you","nth_this_turn":0}|}
     ; {|{"kind":"cast_spell","caster":"you","include_copies":true,"nth_this_turn":2}|}
+    ; {|{"kind":"cast_spell","caster":"you","include_copies":true,"origin":"exile"}|}
+    ; {|{"kind":"cast_spell","caster":"you","include_copies":true,"expend":4}|}
+    ; {|{"kind":"cast_spell","caster":"you","expend":0}|}
+    ; {|{"kind":"cast_spell","caster":"you","origin":"unknown"}|}
     ; {|{"kind":"attacks","player":"you","first_time":true}|}
     ; {|{"kind":"deals_damage","source":"self","target":{"affected":"opponent"},"exact_amount":-2}|}
     ; {|{"kind":"enters_battlefield","controller":"affected_player"}|}

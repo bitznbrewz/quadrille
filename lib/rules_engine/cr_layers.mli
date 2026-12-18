@@ -39,6 +39,7 @@ module Modification : sig
     | Add_keyword of Cr_keyword.t
     | Grant_ability of Granted_ability.t
     | Cant_attack_seat of Seat.t
+    | Restrict of Restriction.t
     | Cant_block
     | Set_cda_pt of int * int
     | Set_base_pt of int * int

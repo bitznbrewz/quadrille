@@ -157,7 +157,7 @@ let%test_unit "CR 903.5 counts the commander and rejects excess, missing and sid
   prosper ~mainboard:"97 Swamp\n1 Sol Ring\n1 SOL RING" |> reject ~substring:"copy limit";
   prosper ~mainboard:"97 Swamp\n1 Malakir Rebirth // Malakir Mire\n1 Malakir Rebirth"
   |> reject ~substring:"copy limit";
-  import "Commander:\n1 Tymna the Weaver\n1 Thrasios, Triton Hero\nDeck:\n98 Forest\n"
+  import "Commander:\n1 Tymna the Weaver\n1 Prosper, Tome-Bound\nDeck:\n98 Forest\n"
   |> reject ~substring:"Multiple commanders";
   import "Commander:\n2 Prosper, Tome-Bound\nDeck:\n98 Swamp\n"
   |> reject ~substring:"exactly one"

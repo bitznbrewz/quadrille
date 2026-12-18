@@ -178,6 +178,17 @@ let card_ref_of_scryfall_json json =
       }
 ;;
 
+let preset_oracle =
+  lazy (
+    Yojson.Safe.from_string Preset_oracle.json
+    |> Yojson.Safe.Util.to_list
+    |> List.fold ~init:String.Map.empty ~f:(fun acc json ->
+      let card = card_ref_of_scryfall_json json |> Or_error.ok_exn in
+      let front = Quadrille_core.Card_metadata.front_face_name card.name in
+      Map.set (Map.set acc ~key:(cache_key front) ~data:card)
+        ~key:(cache_key card.name) ~data:card))
+;;
+
 let cache_path t name =
   Filename.concat t.cache_dir (normalize_key name ^ ".json")
 ;;
@@ -321,7 +332,7 @@ let chunk_list lst ~size =
   loop [] lst
 ;;
 
-let resolve_names t names =
+let resolve_remote_names t names =
   let unique =
     List.map names ~f:String.strip
     |> List.filter ~f:(fun s -> not (String.is_empty s))
@@ -371,11 +382,29 @@ let resolve_names t names =
       List.filter_map unique ~f:(fun name ->
         let k = cache_key name in
         let front_k = cache_key (Quadrille_core.Card_metadata.front_face_name name) in
-        if Map.mem resolved k || Map.mem resolved front_k
+        if Map.mem resolved k || Map.mem resolved front_k || Map.mem (force preset_oracle) front_k
         then None
         else Some (sprintf "Card not found on Scryfall (using plain text): %s" name))
     in
     resolved, warnings @ missing_warnings
+;;
+
+(* Keep the cached/online printing (including art) when available. A
+   bundled preset can still be loaded into a fully typed rules game
+   without network access, on both decklist and individual lookup paths. *)
+let resolve_names t names =
+  let%map resolved, warnings = resolve_remote_names t names in
+  let cards =
+    List.fold names ~init:resolved ~f:(fun cards name ->
+      let key = cache_key name in
+      let front = cache_key (Quadrille_core.Card_metadata.front_face_name name) in
+      if Map.mem cards key || Map.mem cards front then cards
+      else
+        match Map.find (force preset_oracle) front with
+        | None -> cards
+        | Some card -> Map.set (Map.set cards ~key ~data:card) ~key:front ~data:card)
+  in
+  cards, warnings
 ;;
 
 let max_decklist_cards = 250

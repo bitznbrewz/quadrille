@@ -352,7 +352,7 @@ let attack_requirements t ~eval ~legal_defenders id =
   let o = obj_exn t id in
   let ev = Map.find_exn eval id in
   let must_attack =
-    not (Set.is_empty o.goaded_by) || has_static t ev Must_attack
+    not (Set.is_empty o.goaded_by) || has_static t ev (Combat_requirement `Attack)
   in
   if not must_attack then [], 0 else
     let free =
@@ -377,42 +377,105 @@ let mandatory_attacks t ~eligible_attackers ~legal_defenders =
       ({ attacker; defender } : Action.Attack_assignment.t)))
 ;;
 
-(* CR 509.1b–c. The currently supported evasion restrictions give nested
-   sets of blockers (ground, flying, unblockable). All compulsory blockers
-   that can block can therefore share one attacker. Prefer a plan needing
-   no optional creature, adding one legal partner only for menace. *)
+(* CR 509.1b–c. A blocker required to block and an attacker required to
+   be blocked each contribute one requirement, independently of how many
+   creatures block the latter. Multiple assignments may tie for the best
+   score. Only the timeout fallback needs a concrete witness. *)
+let block_score t eval blocks =
+  let required rule id =
+    Option.exists (Map.find eval id) ~f:(fun ev ->
+      has_static t ev (Combat_requirement rule))
+  in
+  let attackers =
+    List.map blocks ~f:(fun (b : Action.Block_assignment.t) -> b.attacker)
+    |> Ids.Card_instance_id.Set.of_list
+  in
+  Set.count attackers ~f:(required `Be_blocked)
+  + List.count blocks ~f:(fun b -> required `Block b.blocker)
+;;
+
 let block_requirements t ~incoming_attackers ~eligible_blockers =
   let eval = evaluate_battlefield t in
-  let required = List.filter eligible_blockers ~f:(fun id ->
-    Option.exists (Map.find eval id) ~f:(fun ev -> has_static t ev Must_block))
+  let module E = Evaluated_characteristics in
+  let ev id = Map.find_exn eval id in
+  let needs_block id = has_static t (ev id) (Combat_requirement `Be_blocked) in
+  let must_block id = has_static t (ev id) (Combat_requirement `Block) in
+  let flying id = E.has_keyword (ev id) Flying in
+  let air id = flying id || E.has_keyword (ev id) Reach in
+  let cost id = if E.has_keyword (ev id) Menace then 2 else 1 in
+  let blockers =
+    List.filter eligible_blockers ~f:(fun id ->
+      let obj = obj_exn t id in
+      not (obj.tapped || obj.phased_out || (ev id).cant_block))
+    |> List.stable_sort ~compare:(fun a b -> Bool.compare (must_block b) (must_block a))
   in
-  if List.is_empty required then [], []
+  let total = List.length blockers
+  and aerial = List.count blockers ~f:air in
+  let candidates =
+    List.filter incoming_attackers ~f:(fun id -> E.can_be_blocked (ev id))
+    |> List.stable_sort ~compare:(fun a b -> Int.compare (cost a) (cost b))
+  in
+  let required = List.filter candidates ~f:needs_block in
+  (* Current restrictions give nested sets (ground and flying). For each possible class of
+     first blocked attacker, the cheapest representative dominates. Fill other required
+     slots in increasing order of minimum blockers, reserving airborne blockers for flyers
+     first. Once a ground slot is filled, all remaining compulsory creatures can join that
+     block. *)
+  let plan first =
+    let space = ref total
+    and flyers = ref aerial in
+    let selected = ref [] in
+    let add id =
+      let n = cost id in
+      if n <= !space && ((not (flying id)) || n <= !flyers)
+      then (
+        space := !space - n;
+        if flying id then flyers := !flyers - n;
+        selected := id :: !selected)
+    in
+    add first;
+    List.iter required ~f:(fun id ->
+      if not (Ids.Card_instance_id.equal first id) then add id);
+    let airborne, ground = List.partition_tf !selected ~f:flying in
+    let remaining = ref blockers in
+    let assigned = ref [] in
+    let assign attacker blocker =
+      assigned := { Action.Block_assignment.blocker; attacker } :: !assigned
+    in
+    List.iter (airborne @ ground) ~f:(fun attacker ->
+      let available, rest =
+        List.partition_tf !remaining ~f:(fun id -> (not (flying attacker)) || air id)
+      in
+      let #(group, reserve) = List.split_n available (cost attacker) in
+      List.iter group ~f:(assign attacker);
+      remaining := reserve @ rest);
+    Option.iter
+      (List.hd (ground @ airborne))
+      ~f:(fun attacker ->
+        List.iter !remaining ~f:(fun blocker ->
+          if must_block blocker && ((not (flying attacker)) || air blocker)
+          then assign attacker blocker));
+    List.rev !assigned
+  in
+  if List.is_empty blockers
+     || (List.is_empty required && not (List.exists blockers ~f:must_block))
+  then 0, []
   else
-    List.fold incoming_attackers ~init:([], []) ~f:(fun ((prev, plan) as best) attacker ->
-      match Map.find eval attacker with
-      | None -> best
-      | Some attacker_ev ->
-        let legal id =
-          match find_obj t id, Map.find eval id with
-          | Some blocker, Some blocker_ev -> can_block ~blocker ~blocker_ev ~attacker_ev
-          | _ -> false
-        in
-        let must = List.filter required ~f:legal in
-        let blockers =
-          match must with
-          | [ only ] when Evaluated_characteristics.has_keyword attacker_ev Menace ->
-            (match List.find eligible_blockers ~f:(fun id ->
-                     not (Ids.Card_instance_id.equal id only) && legal id) with
-             | None -> []
-             | Some partner -> [ only; partner ])
-          | _ -> must
-        in
-        if List.is_empty blockers || List.length must < List.length prev
-           || (List.length must = List.length prev && List.length blockers >= List.length plan)
-        then best
-        else
-          must, List.map blockers ~f:(fun blocker ->
-            ({ blocker; attacker } : Action.Block_assignment.t)))
+    List.fold
+      [ true, true; true, false; false, true; false, false ]
+      ~init:(0, [])
+      ~f:(fun ((score, witness) as best) (mandatory, flies) ->
+        match
+          List.find candidates ~f:(fun id ->
+            Bool.equal (needs_block id) mandatory && Bool.equal (flying id) flies)
+        with
+        | None -> best
+        | Some first ->
+          let blocks = plan first in
+          let n = block_score t eval blocks in
+          if n > score || (n = score && List.length blocks < List.length witness)
+          then n, blocks
+          else best)
 ;;
 
 let fallback_action t (prompt : Action.Prompt_kind.t) : Action.t =
@@ -422,8 +485,10 @@ let fallback_action t (prompt : Action.Prompt_kind.t) : Action.t =
     Declare_attackers (mandatory_attacks t ~eligible_attackers ~legal_defenders)
   | Declare_blockers { incoming_attackers; eligible_blockers } ->
     Declare_blockers (snd (block_requirements t ~incoming_attackers ~eligible_blockers))
-  | Choose_options { min_choices; options; _ } ->
-    Choose_option_indices (List.init (Int.min min_choices (List.length options)) ~f:Fn.id)
+  | Choose_options { min_choices; max_choices; options; _ } ->
+    let suggested = Action.Prompt_kind.suggested_options ~min_choices ~max_choices options in
+    Choose_option_indices
+      (Option.value suggested ~default:(List.init (Int.min min_choices (List.length options)) ~f:Fn.id))
 ;;
 
 let valid_option_indices ~min_choices ~max_choices ~option_count indices =
@@ -719,8 +784,8 @@ let apply_action_inner t seat (action : Action.t) =
           | None ->
             let required, _ = block_requirements t ~incoming_attackers ~eligible_blockers in
             Option.some_if
-              (List.exists required ~f:(fun id -> not (Hash_set.mem seen id)))
-              "Khârn must block if able"
+              (block_score t eval blocks < required)
+              "The declaration must satisfy as many blocking requirements as possible"
         in
         (* Menace check (CR 702.111b): attacker with Menace cannot be blocked by exactly 1 creature *)
         let menace_err =
@@ -925,7 +990,7 @@ let smoke_test_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       ]
     in
     let deck : Deck.t =
-      { name = "Sandbox"; commander; mainboard; primer = "Sandbox smoke-test deck" }
+      { name = "Sandbox"; commander; partner = None; mainboard; primer = "Sandbox smoke-test deck" }
     in
     let extra_defs = String.Map.singleton oracle.name def in
     match

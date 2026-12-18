@@ -8,6 +8,16 @@ let put t name = I.put_on_battlefield t ~owner:Seat_0 (from_catalog name)
 let hand t name = I.put_in_hand t ~owner:Seat_0 (from_catalog name)
 let can_cast t spell = Option.is_some (cast_index (priority t Seat_0) spell)
 
+let select_improviser t name =
+  match decision t with
+  | Seat_0, Choose_options { header; options; _ } ->
+    assert (String.is_substring header ~substring:"Improvise");
+    let i = List.find_mapi_exn options ~f:(fun i label ->
+      Option.some_if (String.is_substring label ~substring:name) i) in
+    act t Seat_0 (Choose_option_indices [i])
+  | _ -> failwith "Expected an improvise payment"
+;;
+
 let setup () =
   let t = engine () in
   ignore (put t "Urza, Lord High Artificer" : Cr_object.t);
@@ -76,6 +86,7 @@ let%test_unit "CR 702.51 and 702.126. An artifact creature may convoke for W or 
        | Seat_0, Choose_options { min_choices = 0; _ } ->
          act t Seat_0 (Choose_option_indices [])
        | _ -> assert false);
+      select_improviser t "Inspiring Statuary";
       assert (statuary.tapped && sentinel.tapped)))
 ;;
 
@@ -109,6 +120,7 @@ let%test_unit "A filter can fuel a Signet while another artifact improvises" =
     if generic <= 1
     then (
       cast t Seat_0 spell;
+      if generic = 1 then select_improviser t "Inspiring Statuary";
       assert (filter.tapped && signet.tapped);
       [%test_eq: bool] (generic = 1) statuary.tapped))
 ;;

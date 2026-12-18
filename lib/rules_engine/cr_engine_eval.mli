@@ -25,10 +25,10 @@ val iter_statics
   -> f:(Eval_filter.context -> Cr_card_dsl.Static_def.t -> unit)
   -> unit
 val grant_play
-  :  t -> player:Seat.t -> lands:bool -> zone:Zone.t -> scope:Play_permission.scope
+  :  ?mode:Play_permission.mode -> t -> player:Seat.t -> lands:bool -> zone:Zone.t -> scope:Play_permission.scope
   -> duration:Dsl.Permission_duration.t -> free_cast:bool -> stack_exit:Cr_object.stack_exit -> unit
 val grant_card
-  :  t -> player:Seat.t -> lands:bool -> zone:Zone.t -> Cr_object.t
+  :  ?mode:Play_permission.mode -> t -> player:Seat.t -> lands:bool -> zone:Zone.t -> Cr_object.t
   -> duration:Dsl.Permission_duration.t -> free_cast:bool -> stack_exit:Cr_object.stack_exit -> unit
 val permission_applies
   : t -> seat:Seat.t -> Cr_object.t -> Evaluated_characteristics.t -> Play_permission.t -> bool
@@ -82,7 +82,8 @@ val mana_damage_loss : t -> Seat.t -> Ids.Card_instance_id.t -> int -> int
 val mana_source_has_lifelink : t -> Ids.Card_instance_id.t -> bool
 
 val untapped_mana_sources
-  :  ?exclude_ids:Ids.Card_instance_id.Set.t
+  :  ?paying_for:(Cr_object.t * Evaluated_characteristics.t)
+  -> ?exclude_ids:Ids.Card_instance_id.Set.t
   -> ?assume_tapped:Ids.Card_instance_id.Set.t
   -> t
   -> Seat.t

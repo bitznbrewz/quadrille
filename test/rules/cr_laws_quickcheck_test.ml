@@ -155,14 +155,14 @@ module Rejection = struct
     G.of_list
       ([ Roll_die (n + 1)
        ; Add_player_counters (Controller, `Experience, Const n)
-       ; Create_token { who = Controller; token = D.Token_spec.bird_2_2; count = Const n }
+       ; Create_token { who = Controller; tokens = `Batch [ D.Token_spec.bird_2_2 ]; count = Const n }
        ; Apply_continuous
            { target = Matching (And [ Token; Controlled_by You ])
            ; mods = [ Modify_pt (Const n, Const n) ]
            ; duration = Until_end_of_turn
            }
        ; Schedule_delayed_trigger
-           { step = End_step
+           { event = Step End_step
            ; whose = Any
            ; controller = Controller
            ; source_zone = None
@@ -316,7 +316,7 @@ module Rejection = struct
             ; tapped = false
             ; count = 1
             ; reveal = true
-            ; optional = false
+            ; optional = false; shuffle = true
             }
         ; Gain_life (Controller, Const amount)
         ]

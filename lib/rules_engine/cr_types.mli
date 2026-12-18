@@ -40,6 +40,10 @@ module Subtype : sig
     | Creature_type of string
     | Food
     | Clue
+    | Adventure
+    | Book
+    | Lesson
+    | Blood
     | Saga
   [@@deriving sexp, compare, equal, hash]
 end
@@ -68,6 +72,7 @@ module Cr_keyword : sig
     | Prowess
     | Extort
     | Storm
+    | Gravestorm
     | Affinity_for_artifacts
     | Improvise
     | Delve
@@ -201,6 +206,7 @@ module Object_filter : sig
     | Self
     | Attached_to_source
     | Paired_with_source
+    | Named of string
     | In_zone of Zone.t
     | Has_type of Card.Card_type.t
     | Has_subtype of Subtype.t
@@ -218,10 +224,12 @@ module Object_filter : sig
     | Owned_by of Player_rel.t
     | Tapped
     | Attacking
+    | Damaged_by_source_this_turn
     | Dealt_damage_this_turn
     | Suspected
     | Has_keyword of Cr_keyword.t
     | Power of Cmp.t * quantity
+    | Toughness of Cmp.t * quantity
     | Mana_value of Cmp.t * quantity
     | And of t list
     | Or of t list
@@ -238,9 +246,11 @@ module Object_filter : sig
     | Count_objects of t
     | Controller_life
     | Controller_hand_size
+    | Controller_library_size
     | Controller_graveyard_size
     | Source_counters of Counter_kind.t
     | Opponent_noncombat_damage_this_turn
+    | Half_rounded_up of quantity
     | Scale of int * quantity
     | Add of quantity * quantity
     | Max of quantity * quantity
@@ -276,9 +286,11 @@ module Quantity : sig
     | Count_objects of Object_filter.t
     | Controller_life
     | Controller_hand_size
+    | Controller_library_size
     | Controller_graveyard_size
     | Source_counters of Counter_kind.t
     | Opponent_noncombat_damage_this_turn
+    | Half_rounded_up of t
     | Scale of int * t
     | Add of t * t
     | Max of t * t
@@ -366,9 +378,16 @@ end
 
 (** Layer 6 grants may be static or temporary. The parameters describe
    the granted rules, independently of which card produced them. *)
+module Predefined_token : sig
+  type t = Treasure | Clue | Food | Blood [@@deriving sexp, compare, equal]
+end
+
 module Granted_ability : sig
   type t =
     | Tap_for_mana of Mana_symbol.t
+    | Sacrifice_for_any_color
+    | Clue_draw
+    | Create_on_attack of Predefined_token.t
     | Equip_zero
     | Switch_power_toughness
     | Untap_and_modify_pt of
@@ -397,6 +416,10 @@ end
 
 (* Card definitions contain expressions, never runtime layer effects (which
    already have identities, timestamps, controllers and concrete values). *)
+module Restriction : sig
+  type t = Activate | Untap_step | Be_blocked [@@deriving sexp, compare, equal]
+end
+
 module Static_mod : sig
   type t =
     | Add_type of Card.Card_type.t
@@ -412,6 +435,7 @@ module Static_mod : sig
     | Remove_all_abilities
     | Add_keyword of Cr_keyword.t
     | Grant_ability of Granted_ability.t
+    | Restrict of Restriction.t
     | Cant_block
     | Set_cda_pt of Quantity.t * Quantity.t
     | Set_base_pt of Quantity.t * Quantity.t
@@ -434,6 +458,9 @@ module Token_ability : sig
   type t =
     | Treasure_mana
     | Food_life
+    | Clue_draw
+    | Blood_filter
+    | Dies_create of Predefined_token.t
     | Continuous_grant of Continuous_grant.t
   [@@deriving sexp, compare, equal]
 end
@@ -454,6 +481,7 @@ module Printed_characteristics : sig
     -> t
 
   val name : t -> string
+  val without_legendary : t -> t
   val with_power_toughness : t -> int -> int -> t
 
   module For_layers_and_view : sig
@@ -495,6 +523,7 @@ module Evaluated_characteristics : sig
     ; mana_cost : Cr_mana_cost.t
     ; granted_abilities : Granted_ability.t list
     ; cant_attack_seats : Seat.t list
+    ; restrictions : Restriction.t list
     ; cant_block : bool
     }
   [@@deriving sexp, compare, equal]
@@ -507,6 +536,8 @@ module Evaluated_characteristics : sig
   val is_creature_or_planeswalker : t -> bool
   val has_grant : t -> Granted_ability.t -> bool
   val has_keyword : t -> Cr_keyword.t -> bool
+  val restricted : t -> Restriction.t -> bool
+  val can_be_blocked : t -> bool
   val has_creature_type : t -> string -> bool
   val has_basic_land_type : t -> Basic_land_type.t -> bool
   val effective_power : t -> int

@@ -62,6 +62,10 @@ module Subtype = struct
     | Creature_type of string
     | Food
     | Clue
+    | Adventure
+    | Book
+    | Lesson
+    | Blood
     | Saga
   [@@deriving sexp, compare, equal, hash]
 end
@@ -90,6 +94,7 @@ module Cr_keyword = struct
     | Prowess
     | Extort
     | Storm
+    | Gravestorm
     | Affinity_for_artifacts
     | Improvise
     | Delve
@@ -136,6 +141,7 @@ module Cr_keyword = struct
     | Prowess
     | Extort
     | Storm
+    | Gravestorm
     | Affinity_for_artifacts
     | Improvise
     | Delve
@@ -454,6 +460,7 @@ module Object_filter = struct
     | Self
     | Attached_to_source
     | Paired_with_source
+    | Named of string
     | In_zone of Zone.t
     | Has_type of Card.Card_type.t
     | Has_subtype of Subtype.t
@@ -471,10 +478,12 @@ module Object_filter = struct
     | Owned_by of Player_rel.t
     | Tapped
     | Attacking
+    | Damaged_by_source_this_turn
     | Dealt_damage_this_turn
     | Suspected
     | Has_keyword of Cr_keyword.t
     | Power of Cmp.t * quantity
+    | Toughness of Cmp.t * quantity
     | Mana_value of Cmp.t * quantity
     | And of t list
     | Or of t list
@@ -491,9 +500,11 @@ module Object_filter = struct
     | Count_objects of t
     | Controller_life
     | Controller_hand_size
+    | Controller_library_size
     | Controller_graveyard_size
     | Source_counters of Counter_kind.t
     | Opponent_noncombat_damage_this_turn
+    | Half_rounded_up of quantity
     | Scale of int * quantity
     | Add of quantity * quantity
     | Max of quantity * quantity
@@ -529,9 +540,11 @@ module Quantity = struct
     | Count_objects of Object_filter.t
     | Controller_life
     | Controller_hand_size
+    | Controller_library_size
     | Controller_graveyard_size
     | Source_counters of Counter_kind.t
     | Opponent_noncombat_damage_this_turn
+    | Half_rounded_up of t
     | Scale of int * t
     | Add of t * t
     | Max of t * t
@@ -636,12 +649,12 @@ module Target_spec = struct
       match f with
       | And fs | Or fs -> List.exists fs ~f:filter
       | Not f -> filter f
-      | Mana_value (_, q) | Power (_, q) -> quantity q
+      | Mana_value (_, q) | Power (_, q) | Toughness (_, q) -> quantity q
       | Any
       | Self
       | Attached_to_source
       | Paired_with_source
-      | In_zone _
+      | Named _ | In_zone _
       | Has_type _
       | Has_subtype _
       | Has_basic_land_type _
@@ -656,6 +669,7 @@ module Target_spec = struct
       | Permanent
       | Tapped
       | Attacking
+      | Damaged_by_source_this_turn
       | Dealt_damage_this_turn
       | Suspected
       | Has_keyword _
@@ -668,12 +682,13 @@ module Target_spec = struct
       | X -> true
       | Count_objects f | Previous_matching f | Sum_power f | Greatest_power f | Total_mana_value f ->
         filter f
-      | Scale (_, q) -> quantity q
+      | Half_rounded_up q | Scale (_, q) -> quantity q
       | Add (a, b) | Max (a, b) -> quantity a || quantity b
       | Const _
       | Trigger_amount
       | Controller_life
       | Controller_hand_size
+      | Controller_library_size
       | Controller_graveyard_size
       | Source_counters _
       | Opponent_noncombat_damage_this_turn
@@ -721,9 +736,16 @@ end
 
 (* Layer 6 grants may be static or temporary. The parameters describe
    the granted rules, independently of which card produced them. *)
+module Predefined_token = struct
+  type t = Treasure | Clue | Food | Blood [@@deriving sexp, compare, equal]
+end
+
 module Granted_ability = struct
   type t =
     | Tap_for_mana of Mana_symbol.t
+    | Sacrifice_for_any_color
+    | Clue_draw
+    | Create_on_attack of Predefined_token.t
     | Equip_zero
     | Switch_power_toughness
     | Untap_and_modify_pt of
@@ -752,6 +774,10 @@ end
 
 (* Card definitions contain expressions, never runtime layer effects (which
    already have identities, timestamps, controllers and concrete values). *)
+module Restriction = struct
+  type t = Activate | Untap_step | Be_blocked [@@deriving sexp, compare, equal]
+end
+
 module Static_mod = struct
   type t =
     | Add_type of Card.Card_type.t
@@ -767,6 +793,7 @@ module Static_mod = struct
     | Remove_all_abilities
     | Add_keyword of Cr_keyword.t
     | Grant_ability of Granted_ability.t
+    | Restrict of Restriction.t
     | Cant_block
     | Set_cda_pt of Quantity.t * Quantity.t
     | Set_base_pt of Quantity.t * Quantity.t
@@ -789,6 +816,9 @@ module Token_ability = struct
   type t =
     | Treasure_mana
     | Food_life
+    | Clue_draw
+    | Blood_filter
+    | Dies_create of Predefined_token.t
     | Continuous_grant of Continuous_grant.t
   [@@deriving sexp, compare, equal]
 end
@@ -844,6 +874,8 @@ module Printed_characteristics = struct
     }
   ;;
 
+  let without_legendary t = { t with oracle = { t.oracle with is_legendary = false } }
+
   let with_power_toughness t power toughness =
     { t with oracle = { t.oracle with power = Some power; toughness = Some toughness } }
   ;;
@@ -889,6 +921,7 @@ module Evaluated_characteristics = struct
     ; mana_cost : Cr_mana_cost.t
     ; granted_abilities : Granted_ability.t list
     ; cant_attack_seats : Seat.t list
+    ; restrictions : Restriction.t list
     ; cant_block : bool
     }
   [@@deriving sexp, compare, equal]
@@ -902,6 +935,11 @@ module Evaluated_characteristics = struct
 
   let has_grant t grant = List.mem t.granted_abilities grant ~equal:Granted_ability.equal
   let has_keyword t kw = List.mem t.keywords kw ~equal:Cr_keyword.equal
+  let restricted t action = List.mem t.restrictions action ~equal:Restriction.equal
+
+  let can_be_blocked t =
+    not (restricted t Be_blocked || has_keyword t Cant_be_blocked)
+  ;;
 
   let has_creature_type t kind =
     t.all_creature_types
