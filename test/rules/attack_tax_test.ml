@@ -265,7 +265,7 @@ let%test_unit "CR 508.1i–k. A creature sacrificed for the attack tax never bec
     start t;
     act t Seat_0 (declare [ gold, Seat_1; dragon, Seat_1 ]);
     [%test_eq: Zone.t] (if spare then Battlefield else Graveyard) gold.zone;
-    assert (Bool.equal spare (List.mem gold.used_abilities "Attacked" ~equal:String.equal));
+    assert (Bool.equal spare gold.attacked_this_turn);
     let actual =
       List.find_map_exn (Cr_engine.events t) ~f:(fun ev ->
         match ev.payload with

@@ -68,7 +68,7 @@ let mandatory_loop t =
               Evaluated_characteristics.effective_toughness ev - obj.damage_marked
             else Cr_object.counter_count obj Loyalty
           in
-          let def = lookup_def t (Cr_object.current_face obj) in
+          let def = active_rules t ev in
           let remaining = List.fold def.triggers ~init:(health :: remaining)
             ~f:(fun acc tr ->
               match tr.condition with
@@ -122,7 +122,7 @@ let prompt_for_target t (stack_id, seat, label, offered) : Engine_intf.Step_resu
       let describe = function
         | Action.Target.Player s -> Seat.to_string s
         | Permanent id ->
-          sprintf "%s (#%d)" (Cr_object.current_face (obj_exn t id)).name (Ids.Card_instance_id.to_int id)
+          sprintf "%s (#%d)" (Cr_object.name (obj_exn t id)) (Ids.Card_instance_id.to_int id)
         | Stack_item id -> sprintf "Stack #%d" (Ids.Stack_item_id.to_int id)
       in
       let header, min_choices, options =
@@ -199,11 +199,7 @@ let rec advance_inner t : Engine_intf.Step_result.t =
               if (player t t.active_seat).alive then (
                 draw_one t t.active_seat;
                 after_choice t (fun () ->
-                  fire_triggers_for_event
-                    t
-                    ~event:On_each_draw_step
-                    ~affected_seat:(Some t.active_seat)
-                    ()));
+                  fire_step t Draw));
               run_sbas_and_flush t;
               (match check_game_over t with
                | Some o -> Finished o
@@ -396,10 +392,6 @@ let advance t =
 (*  Action Execution (`apply_action`)                                        *)
 (* ========================================================================= *)
 
-let kharn (ev : Evaluated_characteristics.t) =
-  String.equal ev.name "Khârn the Betrayer" && not ev.abilities_removed
-;;
-
 let defending_planeswalkers t ~eval defender =
   List.filter t.battlefield ~f:(fun id ->
     let obj = obj_exn t id in
@@ -422,10 +414,7 @@ let attack_requirements t ~eval ~legal_defenders id =
   let o = obj_exn t id in
   let ev = Map.find_exn eval id in
   let must_attack =
-    not (Set.is_empty o.goaded_by) || kharn ev
-    || (not ev.abilities_removed
-        && List.mem (lookup_def t (Cr_object.current_face o)).statics Must_attack
-             ~equal:Dsl.Static_def.equal)
+    not (Set.is_empty o.goaded_by) || has_static t ev Must_attack
   in
   if not must_attack then [], 0 else
     let free =
@@ -457,7 +446,7 @@ let mandatory_attacks t ~eligible_attackers ~legal_defenders =
 let block_requirements t ~incoming_attackers ~eligible_blockers =
   let eval = evaluate_battlefield t in
   let required = List.filter eligible_blockers ~f:(fun id ->
-    Option.exists (Map.find eval id) ~f:kharn)
+    Option.exists (Map.find eval id) ~f:(fun ev -> has_static t ev Must_block))
   in
   if List.is_empty required then [], []
   else
@@ -710,7 +699,7 @@ let apply_action_inner t seat (action : Action.t) =
               after_choice t (fun () ->
                 t.lands_played_this_turn <- t.lands_played_this_turn + 1;
                 t.consecutive_passes <- 0;
-                let card_name = (Cr_object.current_face obj).name in
+                let card_name = Cr_object.name obj in
                 ignore (emit t (Land_played { seat; card_id = obj_id; card_name })
                         : Ids.Event_seq.t));
               run_sbas_and_flush t;
@@ -721,7 +710,7 @@ let apply_action_inner t seat (action : Action.t) =
            in
            start_x_action t ~seat (Cast (plan, leave_open))
          | Some (Int_activate_ability
-                   { obj_id; kind = Printed; ability = { body = Vivi_add_mana; _ }; _ }) ->
+                   { obj_id; kind = Printed _; ability = { body = Vivi_add_mana; _ }; _ }) ->
              let obj = obj_exn t obj_id in
              let eval = evaluate_battlefield t in
              let pow =
@@ -729,7 +718,7 @@ let apply_action_inner t seat (action : Action.t) =
                |> Option.value_map ~default:0 ~f:Evaluated_characteristics.effective_power
              in
              if pow <= 0 || obj.activated_this_turn > 0 || not (Seat.equal seat t.active_seat)
-             then reject t seat "Vivi Ornitier's mana ability cannot be activated right now"
+             then reject t seat "The mana ability cannot be activated right now"
              else (
                let splits = List.init (pow + 1) ~f:(fun i -> pow - i, i) in
                let format_split (u, r) =
@@ -742,7 +731,7 @@ let apply_action_inner t seat (action : Action.t) =
                t.pending_internal_choices <- [];
                let prompt =
                  Action.Prompt_kind.Choose_options
-                   { header = sprintf "%s: Choose %d mana ({U}/{R})" obj.oracle.name pow
+                   { header = sprintf "%s: Choose %d mana ({U}/{R})" (Cr_object.physical_name obj) pow
                    ; min_choices = 1
                    ; max_choices = 1
                    ; options = List.map splits ~f:format_split
@@ -803,41 +792,7 @@ let apply_action_inner t seat (action : Action.t) =
            choose_attack_targets t seat ~eval ~requirements attacks ~finish:(fun attacks ->
               t.combat.attackers_declared <- true;
               t.combat.attacks <- attacks;
-              let count = List.length attacks in
-              List.iter attacks ~f:(fun { attacker; _ } ->
-                match find_obj t attacker with
-                | None -> ()
-                | Some o ->
-                  if not (List.mem o.used_abilities "Attacked" ~equal:String.equal) then (
-                    o.used_abilities <- "Attacked" :: o.used_abilities;
-                    fire_triggers_for_event t ~event:On_self_attacks_first_time ~only_source:attacker ());
-                  if count >= 3 then fire_triggers_for_event t ~event:On_battalion ~only_source:attacker ();
-                  fire_triggers_for_event t ~event:On_self_attacks ~only_source:attacker ());
-              if count >= 3 then fire_triggers_for_event t ~event:On_any_player_attacks_with_three_or_more ();
-              if count >= 5 then fire_triggers_for_event t ~event:On_any_player_attacks_with_five_or_more ();
-              if count >= 2
-              then
-                fire_triggers_for_event
-                  t
-                  ~event:On_you_attack_with_two_or_more
-                  ~controller_filter:(fun c -> Seat.equal c seat)
-                  ();
-              List.iter (all_seats t) ~f:(fun def_seat ->
-                let n = List.count attacks ~f:(fun a -> Seat.equal a.defender def_seat && not (Map.mem t.combat.walker_targets a.attacker)) in
-                if n > 0 then
-                  List.iter t.battlefield ~f:(fun id ->
-                    let o = obj_exn t id in
-                    if Seat.equal o.controller def_seat && not o.phased_out
-                       && Option.equal String.equal o.chosen_label (Some "Enclave")
-                    then queue_trigger t ~source_id:id ~controller:def_seat ~source_name:o.oracle.name
-                           ~affected_seat:(Some seat) ~label:"Enclave" (Radiation (2 * n)));
-                if n >= 2
-                then
-                  fire_triggers_for_event
-                    t
-                    ~event:On_opp_attacks_you_with_two_or_more
-                    ~controller_filter:(fun c -> Seat.equal c def_seat)
-                    ());
+              fire_attacks t ~controller:seat attacks;
               let attacked_defenders =
                 apnap_order_in_game t ~active:t.active_seat
                 |> List.filter ~f:(fun s ->
@@ -1025,8 +980,8 @@ let apply_action_inner t seat (action : Action.t) =
                    t.consecutive_passes <- 0;
                    run_sbas_and_flush t;
                    Ok ()
-                 | _ -> reject t seat "Vivi Ornitier is no longer able to activate for mana")
-              | [] -> reject t seat "Must choose a mana combination for Vivi Ornitier")
+                 | _ -> reject t seat "The source can no longer activate for mana")
+              | [] -> reject t seat "Choose a mana combination")
            | None ->
              run_sbas_and_flush t;
              Ok ()
@@ -1150,8 +1105,9 @@ let smoke_test_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
         ~toughness:4
         ()
     in
-    let dummy_land name col =
-      sandbox_oracle ~name ~types:[ Land ] ~effect_spec:(Basic_or_dual_land [ col ]) ()
+    let dummy_land kind =
+      sandbox_oracle ~name:(Basic_land_type.to_string kind) ~types:[ Land ]
+        ~effect_spec:(Basic_or_dual_land [ Basic_land_type.color kind ]) ()
     in
     let dummy_creature =
       sandbox_oracle
@@ -1185,17 +1141,9 @@ let smoke_test_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
         ()
     in
     let mainboard =
-      [ dummy_land "Plains" W
-      ; dummy_land "Island" U
-      ; dummy_land "Swamp" B
-      ; dummy_land "Mountain" R
-      ; dummy_land "Forest" G
-      ; dummy_land "Plains" W
-      ; dummy_land "Island" U
-      ; dummy_land "Swamp" B
-      ; dummy_land "Mountain" R
-      ; dummy_land "Forest" G
-      ; dummy_creature
+      let basics = List.map Basic_land_type.all ~f:dummy_land in
+      basics @ basics @
+      [ dummy_creature
       ; dummy_creature
       ; dummy_artifact
       ; dummy_enchantment
@@ -1226,7 +1174,7 @@ let smoke_test_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
         ignore (Inspect.put_on_battlefield engine ~owner dummy_artifact : Cr_object.t);
         ignore (Inspect.put_on_battlefield engine ~owner dummy_enchantment : Cr_object.t);
         ignore
-          (Inspect.put_on_battlefield engine ~owner (dummy_land "Plains" W) : Cr_object.t);
+          (Inspect.put_on_battlefield engine ~owner (dummy_land Plains) : Cr_object.t);
         ignore (Inspect.put_in_graveyard engine ~owner dummy_creature : Cr_object.t);
         ignore (Inspect.put_in_graveyard engine ~owner dummy_artifact : Cr_object.t);
         ignore (Inspect.put_in_graveyard engine ~owner dummy_enchantment : Cr_object.t);
@@ -1250,32 +1198,20 @@ let smoke_test_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
             | Needs_decision { seat; prompt; _ } ->
               let action =
                 match prompt with
-                | Priority legal_choices ->
+                | Priority _ ->
                   let matching_idx =
                     if Seat.equal seat Seat_0
                     then
-                      List.find_mapi legal_choices ~f:(fun idx ch ->
-                        match ch with
-                        | Play_land { card_id = cid; _ }
-                          when Ids.Card_instance_id.equal cid card_id
-                               && not !card_played ->
+                      List.find_mapi engine.pending_internal_choices ~f:(fun idx -> function
+                        | Int_play_land { obj_id; _ } | Int_cast_spell { obj_id; _ }
+                          when Ids.Card_instance_id.equal obj_id card_id && not !card_played ->
                           card_played := true;
                           Some idx
-                        | Cast_spell { card_id = cid; card_name; _ }
-                          when Ids.Card_instance_id.equal cid card_id ->
-                          if String.is_prefix card_name ~prefix:"Activate:"
-                          then
-                            if !card_activations < 2
-                            then (
-                              incr card_activations;
-                              Some idx)
-                            else None
-                          else if not !card_played
-                          then (
-                            card_played := true;
-                            Some idx)
-                          else None
-                        | _ -> None)
+                        | Int_activate_ability { obj_id; _ }
+                          when Ids.Card_instance_id.equal obj_id card_id && !card_activations < 2 ->
+                          incr card_activations;
+                          Some idx
+                        | Int_pass | Int_play_land _ | Int_cast_spell _ | Int_activate_ability _ -> None)
                     else None
                   in
                   (match matching_idx with

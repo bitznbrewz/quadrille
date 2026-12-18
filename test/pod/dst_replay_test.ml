@@ -1,6 +1,7 @@
 open! Core
 open Quadrille_protocol
 open Quadrille_rules
+open Cr_types
 open Quadrille_pod
 
 let make_scripted_bargain_and_plan_agents () : (Seat.t * Seat_agent.t) list =
@@ -630,7 +631,7 @@ let%expect_test "Replay_journal: multi-turn DST record-and-replay with runtime-c
   let landfall_def =
     { (Dsl.Card_def.default ~name:"DST Landfall Druid" ~coverage:Full) with
       triggers =
-        [ { event = On_etb_own_land
+        [ { event = Dsl.Trigger_event.enters ~controller:You (Has_type Land)
           ; label = "DST Landfall gain 2 life"
           ; body = Gain_life 2
           ; once_per_turn = false
@@ -687,7 +688,7 @@ let%expect_test "Replay_journal: multi-turn DST record-and-replay with runtime-c
       with
       spell =
         Resolve (Reanimate_gy_card
-          { target = `Target_gy_creature; tapped = false; lose_mv_life = true })
+          { target = `Gy_permanent (Object_filter.Has_type Creature); tapped = false; lose_mv_life = true })
     }
   in
   let extra_defs_list =

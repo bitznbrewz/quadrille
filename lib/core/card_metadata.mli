@@ -183,6 +183,8 @@ val names_match : string -> string -> bool
     reminder text (e.g. Extort's [{W/B}] reminder does not alter color identity). *)
 val oracle_mana_colors : string -> Color.t list
 
+(** Recover missing printed metadata when importing a protocol card. *)
+val basic_land_info : string -> (Supertype.t list * string list) option
 val is_basic_land_name : string -> bool
 
 (** Colors granted by basic land subtypes, including on nonbasic lands (CR 903.5d). *)

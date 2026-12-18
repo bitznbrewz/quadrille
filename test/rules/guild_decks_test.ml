@@ -122,9 +122,9 @@ let mana t colored generic =
 
 let cast_commander t =
   let obj = List.hd_exn (I.command_zone t Seat_0) in
-  let cost = obj.oracle.mana_cost in
+  let cost = (Cr_object.For_view.oracle obj).mana_cost in
   mana t cost.colored (cost.generic + (2 * I.commander_casts t Seat_0));
-  play t obj obj.oracle.name;
+  play t obj (Cr_object.physical_name obj);
   assert (Zone.equal obj.zone Battlefield);
   obj
 ;;

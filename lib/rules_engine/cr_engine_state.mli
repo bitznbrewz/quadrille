@@ -6,7 +6,8 @@ open Quadrille_protocol
 open Cr_types
 module Dsl = Cr_card_dsl
 
-type activation_kind = Printed | Cycling | Channel
+(* Once-per-turn restrictions belong to an ability, independent of its label. *)
+type activation_kind = Printed of int | Granted | Cycling | Channel
 
 type activation_plan =
   { obj_id : Ids.Card_instance_id.t
@@ -38,13 +39,15 @@ type source_snapshot =
   ; counters : int Counter_kind.Map.t
   ; tapped : bool
   ; was_attached_to : (Ids.Card_instance_id.t * Timestamp.t) option
+  ; was_paired_with : (Ids.Card_instance_id.t * Timestamp.t) option
+  ; dealt_damage_this_turn : bool
   ; became : Timestamp.t
   }
 
 type ability_source =
   { source_id : Ids.Card_instance_id.t
   ; source_timestamp : Timestamp.t
-  ; public_face : Card.Oracle_card.t option
+  ; public_face : Printed_characteristics.t option
   ; mutable last_known : source_snapshot option
   }
 
@@ -52,6 +55,7 @@ type ability_source =
 type 'subject trigger =
   { source : ability_source
   ; triggered_by_trigger : bool
+  ; is_chapter : bool
   ; controller : Seat.t
   ; label : string
   ; subject : 'subject option
@@ -271,11 +275,11 @@ type eval_obj_key =
   ; cant_be_blocked : bool
   ; cant_block : bool
   ; attached_to : Ids.Card_instance_id.t option
-  ; copy_of : Card.Oracle_card.t option
-  ; subtypes : Subtype.t list
-  ; plus_one : int
-  ; minus_one : int
-  ; vow : int
+  ; copy_of : Printed_characteristics.t option
+  ; paired_with : Ids.Card_instance_id.t option
+  ; counter_state : int Counter_kind.Map.t
+  ; attacking : bool
+  ; dealt_damage : bool
   }
 [@@deriving equal]
 
@@ -283,6 +287,7 @@ type eval_cache_key =
   { active_seat : Seat.t
   ; player_lives : int * int * int * int
   ; player_hands : int * int * int * int
+  ; player_filter_state : (int * bool * int) list
   ; effect_states : (int * int * bool) list
   ; objects : eval_obj_key list
   }

@@ -124,7 +124,7 @@ let%test_unit "Fevered Visions checks hand size after drawing and only damages o
       for _ = 1 to List.length (I.hand t Seat_0) - n do
         let first = List.hd_exn (I.hand t Seat_0) in
         activate t frog "Discard";
-        choose t [ first.oracle.name ];
+        choose t [ Cr_object.physical_name first ];
         I.resolve_all_stack t
       done;
       assert (List.length (I.hand t Seat_0) = n);
@@ -169,7 +169,7 @@ let cast_for t seat (spell : Cr_object.t) =
         | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id spell.id
         | _ -> false)
       |> Option.value_exn
-    | _ -> failwith ("Expected priority to cast " ^ spell.oracle.name)
+    | _ -> failwith ("Expected priority to cast " ^ Cr_object.physical_name spell)
   in
   Cr_engine.apply_action t seat (Choose_legal_index { index; mana_constraint = None })
   |> Result.ok_or_failwith
@@ -426,7 +426,7 @@ let%test_unit "Snarl reveals only a chosen Island or Mountain, even a nonbasic o
             Bool.equal
               (List.exists seen ~f:(fun (_, card) ->
                  Ids.Card_instance_id.equal card.instance_id c.id))
-              (Option.exists selection ~f:(String.equal c.oracle.name)))));
+              (Option.exists selection ~f:(String.equal (Cr_object.physical_name c))))));
       I.check_hidden_info_invariant t)
 ;;
 
@@ -687,7 +687,7 @@ let%test_unit "Steam-Kin auto-pay removes three counters before checking the red
 let%test_unit "Steam-Kin cannot receive a pending counter after flickering" =
   let flicker =
     { (Cr_card_dsl.Card_def.default ~name:"Test blink" ~coverage:Full) with
-      spell = Resolve (Flicker_target `Target_own_creature)
+      spell = Resolve (Flicker_target (`Creature (Object_filter.Controlled_by You)))
     }
   in
   let t = setup ~extra_defs:(String.Map.singleton flicker.name flicker) () in
@@ -749,7 +749,7 @@ let artist_treasure t =
   ignore (creature t "Storm-Kiln Artist" 2 : Cr_object.t);
   cast t "Create a Treasure";
   List.find_exn (I.battlefield t) ~f:(fun o ->
-    o.is_token && String.equal o.oracle.name "Treasure Token")
+    o.is_token && String.equal (Cr_object.physical_name o) "Treasure Token")
 ;;
 
 let%test_unit "Toxic Deluge chooses X before sacrificing a Treasure token" =
@@ -949,15 +949,7 @@ let%test_unit "The Great Work exiles a borrowed spell on the stack when its cast
   List.iter [ Seat.Seat_0; Seat_1 ] ~f:(fun leaving ->
     let t = setup () in
     let saga = creature t "Urabrask" 4 in
-    saga.copy_of
-    <- Some
-         { saga.oracle with
-           name = "The Great Work"
-         ; types = [ Enchantment ]
-         ; power = None
-         ; toughness = None
-         ; keywords = []
-         };
+    saga.copy_of <- Some (Cr_card_dsl.Face_def.transform Great_work saga.printed);
     saga.last_lore <- 2;
     Cr_object.add_counters saga (Generic "Lore") 3;
     I.run_sbas_and_flush_triggers t;

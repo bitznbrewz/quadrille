@@ -41,7 +41,7 @@ module Token_spec = struct
     ; toughness : int option
     ; keywords : Cr_keyword.t list
     ; tapped : bool
-    ; dynamic_artifact_pt : bool
+    ; abilities : Token_ability.t list
     }
   [@@deriving sexp, compare, equal]
 
@@ -57,11 +57,17 @@ module Token_spec = struct
     ; toughness = None
     ; keywords = []
     ; tapped = false
-    ; dynamic_artifact_pt = false
+    ; abilities = [ Treasure_mana ]
     }
   ;;
 
-  let food = { treasure with name = "Food Token"; subtypes = [ Food ] }
+  let food = { treasure with name = "Food Token"; subtypes = [ Food ]; abilities = [ Food_life ] }
+
+  let stoneforged_blade =
+    { treasure with name = "Stoneforged Blade"; subtypes = [ Equipment ]
+    ; abilities = [ Free_equip_with_bonus (5, 5, [ Double_strike ]) ]
+    ; keywords = [ Indestructible ] }
+  ;;
 
   let bird_2_2 =
     { name = "Bird Token"
@@ -72,7 +78,7 @@ module Token_spec = struct
     ; toughness = Some 2
     ; keywords = [ Flying ]
     ; tapped = false
-    ; dynamic_artifact_pt = false
+    ; abilities = []
     }
   ;;
 
@@ -85,7 +91,7 @@ module Token_spec = struct
     ; toughness = Some 3
     ; keywords = []
     ; tapped = false
-    ; dynamic_artifact_pt = false
+    ; abilities = []
     }
   ;;
 
@@ -98,7 +104,7 @@ module Token_spec = struct
     ; toughness = Some 3
     ; keywords = []
     ; tapped = false
-    ; dynamic_artifact_pt = false
+    ; abilities = []
     }
   ;;
 
@@ -111,7 +117,7 @@ module Token_spec = struct
     ; toughness = Some 4
     ; keywords = []
     ; tapped = false
-    ; dynamic_artifact_pt = false
+    ; abilities = []
     }
   ;;
 
@@ -124,7 +130,7 @@ module Token_spec = struct
     ; toughness = Some 1
     ; keywords = []
     ; tapped = false
-    ; dynamic_artifact_pt = false
+    ; abilities = []
     }
   ;;
 
@@ -137,7 +143,7 @@ module Token_spec = struct
     ; toughness = Some 1
     ; keywords = [ Flying; Haste ]
     ; tapped = false
-    ; dynamic_artifact_pt = false
+    ; abilities = []
     }
   ;;
 
@@ -150,7 +156,7 @@ module Token_spec = struct
     ; toughness = Some 2
     ; keywords = []
     ; tapped = false
-    ; dynamic_artifact_pt = false
+    ; abilities = []
     }
   ;;
 
@@ -163,7 +169,7 @@ module Token_spec = struct
     ; toughness = Some 1
     ; keywords = []
     ; tapped = true
-    ; dynamic_artifact_pt = false
+    ; abilities = []
     }
   ;;
 
@@ -176,7 +182,7 @@ module Token_spec = struct
     ; toughness = Some 1
     ; keywords = [ Flying ]
     ; tapped = false
-    ; dynamic_artifact_pt = false
+    ; abilities = []
     }
   ;;
 
@@ -189,7 +195,7 @@ module Token_spec = struct
     ; toughness = Some 2
     ; keywords = [ Changeling ]
     ; tapped = false
-    ; dynamic_artifact_pt = false
+    ; abilities = []
     }
   ;;
 
@@ -202,7 +208,7 @@ module Token_spec = struct
     ; toughness = Some 1
     ; keywords = [ Flying ]
     ; tapped = false
-    ; dynamic_artifact_pt = false
+    ; abilities = []
     }
   ;;
 
@@ -215,7 +221,7 @@ module Token_spec = struct
     ; toughness = Some 1
     ; keywords = []
     ; tapped = false
-    ; dynamic_artifact_pt = false
+    ; abilities = []
     }
   ;;
 
@@ -228,7 +234,7 @@ module Token_spec = struct
     ; toughness = Some 4
     ; keywords = []
     ; tapped = false
-    ; dynamic_artifact_pt = false
+    ; abilities = []
     }
   ;;
 
@@ -241,7 +247,7 @@ module Token_spec = struct
     ; toughness = Some 12
     ; keywords = [ Trample ]
     ; tapped = false
-    ; dynamic_artifact_pt = false
+    ; abilities = []
     }
   ;;
 
@@ -254,7 +260,7 @@ module Token_spec = struct
     ; toughness = Some 2
     ; keywords = []
     ; tapped = false
-    ; dynamic_artifact_pt = false
+    ; abilities = []
     }
   ;;
 
@@ -267,7 +273,7 @@ module Token_spec = struct
     ; toughness = Some 1
     ; keywords = [ Crew_power_plus_two ]
     ; tapped = false
-    ; dynamic_artifact_pt = false
+    ; abilities = []
     }
   ;;
 
@@ -280,7 +286,7 @@ module Token_spec = struct
     ; toughness = Some 0
     ; keywords = []
     ; tapped = false
-    ; dynamic_artifact_pt = true
+    ; abilities = [ Artifact_count_bonus ]
     }
   ;;
 end
@@ -376,7 +382,8 @@ module Effect = struct
     | Yes_man_soldiers
     | Jeska_mana
     | Sacrifice_planeswalker
-    | Grant_menace
+    | Grant_menace of Target_spec.creature
+    | Divide_two_damage of Target_spec.damageable
     | Sequence of t list
     | Draw of int
     | Additional_land_drops_this_turn of int
@@ -647,11 +654,16 @@ module Effect = struct
       [ Chosen (target :> Target_spec.chosen) ]
     | Activate_donation (kind, _) ->
       (match kind with
-       | `Trader -> [ Chosen `Target_own_artifact_creature_or_land ]
-       | `Zedruu -> [ Chosen `Target_own_permanent ]
-       | `Stiltzkin -> [ Chosen `Target_other_own_permanent ]
+       | `Trader ->
+         [ Chosen
+             (`Permanent
+               (Object_filter.And
+                  [ Controlled_by You; Or [ Has_type Artifact; Has_type Creature; Has_type Land ] ]))
+         ]
+       | `Zedruu -> [ Chosen (`Permanent (Object_filter.Controlled_by You)) ]
+       | `Stiltzkin -> [ Chosen (`Permanent (Object_filter.And [ Controlled_by You; Not Self ])) ]
        | `Defector | `Yes_man -> []) (* Recipient chosen during activation. *)
-    | Oath_land -> [ Chosen `Opponent_player; Affected_player ]
+    | Oath_land -> [ Chosen (`Player Player_rel.Opponent); Affected_player ]
     | Require_target target -> [ Chosen (target :> Target_spec.chosen) ]
     | Exile_target target -> [ Chosen (target :> Target_spec.chosen) ]
     | Bounce_target target -> [ Chosen (target :> Target_spec.chosen) ]
@@ -684,33 +696,40 @@ module Effect = struct
     | Gifts_ungiven
     | Wedding_ring_etb
     | Astarion_end_step
-    | Loran_activate -> [ Chosen `Opponent_player ]
+    | Loran_activate -> [ Chosen (`Player Player_rel.Opponent) ]
     | Look_at_hand
     | Deathmark _
-    | Bauble_peek -> [ Chosen `Any_player ]
+    | Bauble_peek -> [ Chosen (`Player Player_rel.Any) ]
     | Exile_target_and_gain_power_life
     | Exile_target_and_fetch_basic
     | Sorin_steal
     | Sokrates_activate
-    | Nelly_borca_attack -> [ Chosen `Target_creature ]
-    | Equip_self_to_target
-    | Reconfigure_toggle
-    | Withdraw_attacker
-    | Grant_menace -> [ Chosen `Target_own_creature ]
-    | Donate_target_to_opponent -> [ Chosen `Target_own_permanent ]
-    | Tap_enchanted_to_untap
-    | Chaos_warp -> [ Chosen `Target_permanent ]
-    | Reclaim_owned_permanent -> [ Chosen `Target_permanent_owned_not_controlled ]
-    | Redirect -> [ Chosen `Target_single_target_spell_or_ability ]
+    | Nelly_borca_attack -> [ Chosen (`Creature Object_filter.Any) ]
+    | Equip_self_to_target -> [ Chosen (`Creature (Controlled_by You)) ]
+    | Reconfigure_toggle -> [ Chosen (`Creature (And [ Controlled_by You; Not Self ])) ]
+    | Withdraw_attacker ->
+      [ Chosen (`Creature (And [ Controlled_by You; Attacking ])) ]
+    | Grant_menace target -> [ Chosen (target :> Target_spec.chosen) ]
+    | Divide_two_damage target -> [ Chosen (target :> Target_spec.chosen) ]
+    | Donate_target_to_opponent -> [ Chosen (`Permanent (Object_filter.Controlled_by You)) ]
+    | Tap_enchanted_to_untap ->
+      [ Chosen (`Permanent (Or [ Has_type Artifact; Has_type Land; Has_type Creature ])) ]
+    | Chaos_warp -> [ Chosen (`Permanent Object_filter.Any) ]
+    | Reclaim_owned_permanent ->
+      [ Chosen (`Permanent (Object_filter.And [ Owned_by You; Controlled_by Opponent ])) ]
+    | Redirect -> [ Chosen `Single_target_stack_item ]
     | Aetherflux_beam
-    | Sorin_damage -> [ Chosen `Any_target ]
+    | Sorin_damage -> [ Chosen (`Damageable (Player_rel.Any, Object_filter.Any)) ]
     | Meren_end_step
     | Golbez_end_step
     | Witch_of_the_moors_end_step
-    | Revival -> [ Chosen `Target_own_gy_creature ]
+      -> [ Chosen (`Own_gy_permanent (Object_filter.Has_type Creature)) ]
+    | Revival ->
+      [ Chosen (`Own_gy_permanent (And [ Has_type Creature; Mana_value (Le, Const 3) ])) ]
     | Return_gy_instant_or_sorcery_to_top
-    | Torrential_gearhulk_etb -> [ Chosen `Target_own_gy_instant_or_sorcery ]
-    | Emry_allow_cast_gy_artifact -> [ Chosen `Target_own_gy_artifact ]
+      -> [ Chosen (`Own_gy_card (Object_filter.Or [ Has_type Instant; Has_type Sorcery ])) ]
+    | Torrential_gearhulk_etb -> [ Chosen (`Own_gy_card (Has_type Instant)) ]
+    | Emry_allow_cast_gy_artifact -> [ Chosen (`Own_gy_permanent (Object_filter.Has_type Artifact)) ]
     | Draw_x
     | Gain_life_x
     | Each_player_draws_x
@@ -909,82 +928,109 @@ module Effect = struct
 end
 
 module Trigger_event = struct
-  type t =
-    | On_etb_self
-    | On_etb_other_creature
-    | On_etb_another_own_creature
-    | On_etb_another_own_nontoken_creature
-    | On_etb_another_own_power_two_or_less
-    | On_etb_another_own_power_three_or_more
-    | On_etb_own_power_three_or_more
-    | On_etb_own_power_four_or_more
-    | On_etb_own_creature_or_artifact
-    | On_etb_own_equipment
-    | On_etb_own_artifact
-    | On_etb_opp_creature
-    | On_etb_opp_land
-    | On_etb_own_land
-    | On_etb_own_creature
-    | On_ltb_self
-    | On_dies_self
-    | On_dies_any_creature
-    | On_dies_own_creature
-    | On_dies_another_own_creature
-    | On_dies_another_creature
-    | On_dies_own_nontoken_creature
-    | On_equipped_creature_dies
-    | On_you_cast_any_spell
-    | On_you_cast_noncreature
-    | On_you_cast_creature
-    | On_you_cast_enchantment
-    | On_magecraft
-    | On_you_cast_instant_or_sorcery
-    | On_you_cast_artifact
-    | On_you_cast_black_spell
-    | On_you_cast_red_spell
-    | On_any_player_casts_spell
-    | On_any_player_casts_noncreature
-    | On_cast_without_spending_mana
-    | On_any_player_casts_second_spell
-    | On_opp_casts_spell
-    | On_opp_casts_noncreature
-    | On_opp_casts_second_spell
-    | On_you_draw
-    | On_opp_draws
-    | On_opp_draws_second_card
-    | On_any_player_draws_second_card
-    | On_you_gain_life
-    | On_you_lose_life
-    | On_opp_loses_life
-    | On_you_pay_life
-    | On_counter_put_on_self
-    | On_source_deals_exact_1_damage
-    | On_noncombat_damage_to_opp
-    | On_creature_dealt_damage
-    | On_enchanted_deals_damage_to_opp
-    | On_enchanted_deals_damage_to_player
-    | On_self_combat_damage_to_player
-    | On_self_attacks
-    | On_self_attacks_first_time
-    | On_battalion
-    | On_any_player_attacks_with_three_or_more
-    | On_any_player_attacks_with_five_or_more
-    | On_you_attack_with_two_or_more
-    | On_opp_attacks_you_with_two_or_more
-    | On_your_upkeep
-    | On_each_upkeep
-    | On_each_draw_step
-    | On_your_first_main
-    | On_your_begin_combat
-    | On_your_end_step
-    | On_each_end_step
-    | On_self_untaps
-    | On_lose_control_of_self
-    | On_card_put_into_opp_gy
-    | On_artifact_leaves_your_gy
-    | On_self_tapped_for_mana
-    | On_own_final_chapter_triggers
+  type step = Upkeep | Draw | First_main | Postcombat_main | Begin_combat | End_step
   [@@deriving sexp, compare, equal]
+
+  type damage_kind = Either | Combat | Noncombat [@@deriving sexp, compare, equal]
+
+  (** [Affected] binds the damaged player for the body and its target
+      filters. [Player] only restricts the event. [Creature] captures the
+      damaged object and its controller, [Any_recipient] only the object
+      or player. These are not chosen targets. *)
+  type damage_target =
+    | Any_recipient
+    | Creature of Object_filter.t
+    | Player of Player_rel.t
+    | Affected of Player_rel.t
+  [@@deriving sexp, compare, equal]
+
+  (** CR 700.1. "A creature is dealt damage" can observe several
+      sources at once. "A source deals damage" observes each one. *)
+  type damage_pattern =
+    | From_source of Object_filter.t * damage_target
+    | To_creature of Object_filter.t
+  [@@deriving sexp, compare, equal]
+
+  type t =
+    | Enters_battlefield of
+        { controller : Player_rel.t; filter : Object_filter.t; cast_only : bool }
+    | Leaves_battlefield of Object_filter.t
+    | Dies of Object_filter.t
+    | Cast_spell of
+        { caster : Player_rel.t
+        ; filter : Object_filter.t
+        ; nth_this_turn : int option
+        ; without_mana : bool
+        ; include_copies : bool
+        }
+    | Draw_card of Player_rel.t * int option
+    | Life_change of Player_rel.t * [ `Gain | `Lose | `Pay ]
+    | Counter_added of Object_filter.t
+    | Deals_damage of
+        { pattern : damage_pattern
+        ; kind : damage_kind
+        ; exact_amount : int option
+        }
+    (** [Some attacker] fires once per matching attacker. [None] fires
+        once for the declaration, even when several creatures attack. *)
+    | Attacks of
+        { attacker : Object_filter.t option
+        ; player : Player_rel.t
+        ; minimum : int
+        ; first_time : bool
+        ; defending : Player_rel.t option
+        }
+    | Step_begins of step * Player_rel.t
+    | Untaps of Object_filter.t
+    | Lose_control of Object_filter.t
+    | Graveyard_move of [ `Entering | `Leaving ] * Player_rel.t * Object_filter.t
+    | Tapped_for_mana of Object_filter.t
+    | Final_chapter of Player_rel.t
+  [@@deriving sexp, compare, equal]
+
+  type recipients = Neither | Affected_player | Damageable | Damaged_creature
+
+  (* Shared by validation and the event producer. A declaration which
+     doesn't bind a participant cannot acquire one by choosing a target. *)
+  let recipients = function
+    | Deals_damage { pattern = (To_creature _ | From_source (_, Creature _)); _ } ->
+      Damaged_creature
+    | Deals_damage { pattern = From_source (_, Any_recipient); _ } -> Damageable
+    | Deals_damage { pattern = From_source (_, Affected _); _ }
+    | Enters_battlefield { controller = Opponent; _ }
+    | Cast_spell { caster = (Any | Opponent); nth_this_turn = None; _ }
+    | Draw_card (Opponent, None)
+    | Life_change (Opponent, `Lose)
+    | Graveyard_move (`Entering, Opponent, _)
+    | Step_begins ((Upkeep | Draw), Any) -> Affected_player
+    | Enters_battlefield _ | Leaves_battlefield _ | Dies _ | Cast_spell _
+    | Draw_card _ | Life_change _ | Counter_added _
+    | Deals_damage { pattern = From_source (_, Player _); _ } | Attacks _ | Step_begins _
+    | Untaps _ | Lose_control _ | Graveyard_move _ | Tapped_for_mana _
+    | Final_chapter _ -> Neither
+  ;;
+
+  let enters ?(controller = Player_rel.Any) ?(cast_only = false) filter =
+    Enters_battlefield { controller; filter; cast_only }
+  ;;
+
+  let cast ?(caster = Player_rel.You) ?nth_this_turn ?(without_mana = false)
+      ?(include_copies = false) filter =
+    Cast_spell { caster; filter; nth_this_turn; without_mana; include_copies }
+  ;;
+
+  let damage ?(kind = Either) ?exact_amount source target =
+    Deals_damage { pattern = From_source (source, target); kind; exact_amount }
+  ;;
+
+  let damage_received ?(kind = Either) ?exact_amount filter =
+    Deals_damage { pattern = To_creature filter; kind; exact_amount }
+  ;;
+
+  let attacks ?attacker ?(player = Player_rel.Any) ?(minimum = 1)
+      ?(first_time = false) ?defending () =
+    Attacks { attacker; player; minimum; first_time; defending }
+  ;;
 end
 
 module Trigger_payment = struct
@@ -1039,6 +1085,7 @@ module Activation_cost = struct
     ; exile_gy_cards : int
     ; remove_counters : (Counter_kind.t * int) option
     ; sacrifice_token_named : string option
+    ; sacrifice_matching : Object_filter.t option
     }
   [@@deriving sexp, compare, equal]
 
@@ -1055,6 +1102,7 @@ module Activation_cost = struct
     ; exile_gy_cards = 0
     ; remove_counters = None
     ; sacrifice_token_named = None
+    ; sacrifice_matching = None
     }
   ;;
 end
@@ -1083,6 +1131,22 @@ module Static_def = struct
   type t =
     | Boast_twice
     | Must_attack
+    | Must_block
+    | Prevent_damage_and_donate
+    | Mirror_turn_draw_and_life
+    | No_max_hand_size_for_all
+    | Grant_flash
+    | Reduce_by_opponents_draws
+    | Metalcraft_free_equip
+    | Grant_attached_untap_pump
+    | Paired_damage_draw
+    | Sacrifice_when_unattached
+    | Opponent_combat_draw
+    | Choose_faction_on_entry
+    | Channel_reduction of Object_filter.t
+    | Extra_modes_with_commander
+    | Saga_chapters of Effect.t list
+    | Artifact_count_bonus
     | Cant_block
     | Cant_be_countered
     | Uncounterable_creatures of int option
@@ -1206,6 +1270,23 @@ module Additional_cost = struct
 end
 
 module Face_def = struct
+  type transformation = Warped_eclipse | Great_work | Ravenous_neonate
+
+  let transform back front =
+    let oracle = Printed_characteristics.For_layers_and_view.to_oracle front in
+    Printed_characteristics.of_oracle
+      (match back with
+       | Warped_eclipse ->
+         { oracle with name = "Heliod, the Warped Eclipse"; power = Some 4; toughness = Some 6
+         ; types = [ Enchantment; Creature ]; mana_cost = Card.Mana_cost.make ~generic:2 [ W; U ] }
+       | Great_work ->
+         { oracle with name = "The Great Work"; types = [ Enchantment ]
+         ; power = None; toughness = None; keywords = [] }
+       | Ravenous_neonate ->
+         { oracle with name = "Sorin, Ravenous Neonate"; types = []
+         ; power = None; toughness = None; keywords = [] })
+  ;;
+
   type land_face =
     { name : string
     ; colors : Card.Color.t list
@@ -1337,7 +1418,7 @@ module Card_def = struct
   [@@deriving sexp, compare, equal]
 
   (* Check the envelope before decoding any constructors from a cached AST. *)
-  let schema_version = 3
+  let schema_version = 4
   let encode = sexp_of_t
   let decode = t_of_sexp
 
@@ -1444,13 +1525,12 @@ module Bound_targets = struct
 
   let recipient (spec : Target_spec.t) (target : Action.Target.t) =
     match spec, target with
-    | (#Target_spec.player | `Any_target | `Any_target_dealt_damage_this_turn),
-      Player seat -> Player seat
+    | (#Target_spec.player | `Damageable _), Player seat -> Player seat
     | #Target_spec.gy_card, Permanent id -> Graveyard_card id
-    | (#Target_spec.permanent | `Any_target | `Any_target_dealt_damage_this_turn
-      | `Target_spell_or_opponent_nonland), Permanent id -> Permanent id
-    | (#Target_spec.spell | `Target_single_target_spell_or_ability
-      | `Target_spell_or_opponent_nonland), Stack_item id -> Stack_item id
+    | (#Target_spec.permanent | `Damageable _ | `Spell_or_permanent _), Permanent id ->
+      Permanent id
+    | (#Target_spec.spell | `Single_target_stack_item | `Spell_or_permanent _), Stack_item id ->
+      Stack_item id
     | _ -> invalid_arg "Chosen target does not belong to the binding domain"
   ;;
 
@@ -1526,7 +1606,8 @@ module Cast_plan = struct
     in
     let rule =
       match spell, target with
-      | Resolve Clever_concealment, Some _ -> `Target_own_nonland_permanent
+      | Resolve Clever_concealment, Some _ ->
+        `Permanent (Object_filter.And [ Controlled_by You; Not (Has_type Land) ])
       | _ -> Spell.target spell
     in
     let targets = Bound_targets.bind ?additional rule target in
@@ -1721,7 +1802,7 @@ let surveil_land name b1 b2 =
     ~subtypes:[ Basic b1; Basic b2 ]
     ~land_etb:Always_tapped
     ~mana_abilities:[ Simple_colors [ Basic_land_type.color b1; Basic_land_type.color b2 ] ]
-    ~triggers:[ trig ~label:(name ^ " surveil 1") On_etb_self (Surveil 1) ]
+    ~triggers:[ trig ~label:(name ^ " surveil 1") (Trigger_event.enters Self) (Surveil 1) ]
 ;;
 
 let talisman name c1 c2 =
@@ -1750,7 +1831,7 @@ let ping =
   act
     ~label:"Deal 1 damage"
     ~cost:{ Activation_cost.empty with tap_self = true }
-    (Deal_damage_to_target (`Any_target, 1))
+    (Deal_damage_to_target (`Damageable (Player_rel.Any, Object_filter.Any), 1))
 ;;
 
 (* Named Commander lists use the same definitions in the table, simulator
@@ -1792,7 +1873,7 @@ let guild_deck_defs =
   in
   let haste = lord 0 0 [ Haste ] in
   let other_trample = lord ~other_only:true 0 0 [ Trample ] in
-  let attack = trig ~label:"Battle cry" On_self_attacks Battle_cry in
+  let attack = trig ~label:"Battle cry" (Trigger_event.attacks ~attacker:Self ()) Battle_cry in
   let destroy target : Effect.t = Destroy_target { target; cant_regenerate = false } in
   let counter target : Effect.t =
     Counter_target_spell { target; unless_pay = None; give_tokens = None; arcane_denial = false }
@@ -1813,7 +1894,7 @@ let guild_deck_defs =
     act ~label ~cost:{ Activation_cost.empty with mana; sacrifice_creatures = 1 } eff
   in
   let edict : Effect.t = Each_opp_sacrifices_creature { nontoken_only = false; token_only = false } in
-  let cutthroat = trig ~label:"Each opponent loses 1, gain 1" On_dies_own_creature
+  let cutthroat = trig ~label:"Each opponent loses 1, gain 1" (Trigger_event.Dies (And [ Has_type Creature; Controlled_by You ]))
       (Sequence [ Each_opp_loses_life 1; Gain_life 1 ]) in
   let firebreathing = act ~label:"{R}: +1/+0" ~cost:{ Activation_cost.empty with mana = mc [ R ] }
       (Pump_self_eot (1, 0)) in
@@ -1826,17 +1907,17 @@ let guild_deck_defs =
         ; Opponent_spell_tax 1 ]
   ; base_def ~coverage:Full "Aurelia, the Warleader"
       ~subtypes:[ Creature_type "Angel" ] ~extra_keywords:[ Flying; Vigilance; Haste ]
-      ~triggers:[ trig ~label:"Aurelia — untap and add a combat" On_self_attacks_first_time Aurelia_attack ]
+      ~triggers:[ trig ~label:"Aurelia — untap and add a combat" (Trigger_event.attacks ~attacker:Self ~first_time:true ()) Aurelia_attack ]
   ; base_def ~coverage:Full "Meren of Clan Nel Toth"
       ~subtypes:[ Creature_type "Human"; Creature_type "Shaman" ]
       ~triggers:
-        [ trig ~label:"Meren — gain experience" On_dies_another_own_creature Gain_experience
+        [ trig ~label:"Meren — gain experience" (Trigger_event.Dies (And [ Has_type Creature; Controlled_by You; Not Self ])) Gain_experience
         ; trig ~label:"Meren — return a creature"
-            On_your_end_step Meren_end_step ]
+            (Trigger_event.Step_begins (End_step, You)) Meren_end_step ]
   ; base_def ~coverage:Full "Ruric Thar, the Unbowed"
       ~subtypes:[ Creature_type "Ogre"; Creature_type "Warrior" ]
       ~extra_keywords:[ Reach; Vigilance ] ~statics:[ Must_attack ]
-      ~triggers:[ trig ~label:"Ruric Thar — 6 damage to caster" On_any_player_casts_noncreature
+      ~triggers:[ trig ~label:"Ruric Thar — 6 damage to caster" (Trigger_event.cast ~caster:Any (Not (Has_type Creature)))
                     (Deal_damage_to_affected_player 6) ]
 
   (* Mana bases *)
@@ -1867,48 +1948,48 @@ let guild_deck_defs =
 
   (* Control, card advantage and interaction *)
   ; creature "Wall of Omens" [ "Wall" ] ~extra_keywords:[ Defender ]
-      ~triggers:[ trig ~label:"Wall of Omens — draw" On_etb_self (Draw 1) ]
+      ~triggers:[ trig ~label:"Wall of Omens — draw" (Trigger_event.enters Self) (Draw 1) ]
   ; card "Rhystic Study" ~triggers:
       [ trig ~label:"Rhystic Study" ~optional_payment:(Affected_player_may_pay_to_prevent 1)
-          On_opp_casts_spell (May (Draw 1)) ]
+          (Trigger_event.cast ~caster:Opponent Any) (May (Draw 1)) ]
   ; card "Sphinx's Revelation" ~mana_cost_override:(mc ~x_count:1 [ W; U; U ])
       ~spell:(Resolve (Sequence [ Gain_life_x; Draw_x ]))
   ; card "Dovin's Veto" ~statics:[ Cant_be_countered ]
-      ~spell:(Resolve (counter `Target_noncreature_spell))
-  ; card "Absorb" ~spell:(Resolve (Sequence [ counter `Target_spell; Gain_life 3 ]))
+      ~spell:(Resolve (counter (`Spell (Object_filter.Not (Has_type Creature)))))
+  ; card "Absorb" ~spell:(Resolve (Sequence [ counter (`Spell Object_filter.Any); Gain_life 3 ]))
   ; card "Supreme Verdict" ~statics:[ Cant_be_countered ] ~spell:(Resolve destroy_all)
   ; creature "Windborn Muse" [ "Spirit" ] ~extra_keywords:[ Flying ] ~statics:[ Attack_tax_fixed 2 ]
   ; creature "Cloudblazer" [ "Human"; "Scout" ] ~extra_keywords:[ Flying ]
-      ~triggers:[ trig ~label:"Cloudblazer" On_etb_self (Sequence [ Gain_life 2; Draw 2 ]) ]
+      ~triggers:[ trig ~label:"Cloudblazer" (Trigger_event.enters Self) (Sequence [ Gain_life 2; Draw 2 ]) ]
   ; creature "Azorius Skyguard" [ "Human"; "Knight" ] ~extra_keywords:[ Flying; First_strike ]
       ~statics:[ lord ~opp_only:true (-1) 0 [] ]
   ; creature "Drogskol Reaver" [ "Spirit" ] ~extra_keywords:[ Flying; Double_strike; Lifelink ]
-      ~triggers:[ trig ~label:"Drogskol Reaver — draw" On_you_gain_life (Draw 1) ]
+      ~triggers:[ trig ~label:"Drogskol Reaver — draw" (Trigger_event.Life_change (You, `Gain)) (Draw 1) ]
 
   (* Combat, tokens and anthems *)
   ; card "Skullclamp" ~subtypes:[ Equipment ] ~statics:[ Equipment_bonus (1, -1) ]
       ~activated:[ act ~label:"Equip {1}" ~cost:{ Activation_cost.empty with mana = mc ~generic:1 [] }
                      ~timing:Sorcery_speed Equip_self_to_target ]
-      ~triggers:[ trig ~label:"Skullclamp — draw two" On_equipped_creature_dies (Draw 2) ]
+      ~triggers:[ trig ~label:"Skullclamp — draw two" (Trigger_event.Dies (And [ Has_type Creature; Attached_to_source ])) (Draw 2) ]
   ; creature "Welcoming Vampire" [ "Vampire" ] ~extra_keywords:[ Flying ]
       ~triggers:[ trig ~label:"Welcoming Vampire — draw" ~once_per_turn:true
-                    On_etb_another_own_power_two_or_less (Draw 1) ]
+                    (Trigger_event.enters ~controller:You (And [ Has_type Creature; Not Self; Power (Le, Const 2) ])) (Draw 1) ]
   ; creature "Aurelia, the Law Above" [ "Angel" ] ~extra_keywords:[ Flying; Vigilance; Haste ]
       ~triggers:
-        [ trig ~label:"Aurelia — draw" On_any_player_attacks_with_three_or_more (Draw 1)
-        ; trig ~label:"Aurelia — damage and gain life" On_any_player_attacks_with_five_or_more
+        [ trig ~label:"Aurelia — draw" (Trigger_event.attacks ~minimum:3 ()) (Draw 1)
+        ; trig ~label:"Aurelia — damage and gain life" (Trigger_event.attacks ~minimum:5 ())
             (Sequence [ Deal_damage_each_opponent 3; Gain_life 3 ]) ]
   ; card "Rip Apart" ~spell:(Resolve (Modal
       { header = "Rip Apart"; min_choices = 1; max_choices = 1
       ; modes =
-          [ "Deal 3 damage", Deal_damage_to_target (`Target_creature_or_planeswalker, 3)
-          ; "Destroy an artifact or enchantment", (destroy `Target_artifact_or_enchantment) ] }))
+          [ "Deal 3 damage", Deal_damage_to_target (`Damageable_permanent Object_filter.Any, 3)
+          ; "Destroy an artifact or enchantment", (destroy (`Permanent (Object_filter.Or [ Has_type Artifact; Has_type Enchantment ]))) ] }))
   ; card "Hour of Reckoning" ~extra_keywords:[ Convoke ] ~spell:(Resolve Hour_of_reckoning)
   ; card "Raise the Alarm" ~spell:(Resolve (soldiers 2))
   ; creature "Resolute Reinforcements" [ "Human"; "Soldier" ] ~extra_keywords:[ Flash ]
-      ~triggers:[ trig ~label:"Create a Soldier" On_etb_self (soldiers 1) ]
+      ~triggers:[ trig ~label:"Create a Soldier" (Trigger_event.enters Self) (soldiers 1) ]
   ; creature "Goblin Instigator" [ "Goblin"; "Rogue" ]
-      ~triggers:[ trig ~label:"Create a Goblin" On_etb_self (goblins 1) ]
+      ~triggers:[ trig ~label:"Create a Goblin" (Trigger_event.enters Self) (goblins 1) ]
   ; card "Dragon Fodder" ~spell:(Resolve (goblins 2))
   ; card "Krenko's Command" ~spell:(Resolve (goblins 2))
   ; card "Hordeling Outburst" ~spell:(Resolve (goblins 3))
@@ -1917,7 +1998,7 @@ let guild_deck_defs =
       ~spell:(Resolve (Sequence [ soldiers 2; pump 1 1; Grant_keywords_own_creatures_eot [ Haste ] ]))
   ; creature "Captain of the Watch" [ "Human"; "Soldier" ] ~extra_keywords:[ Vigilance ]
       ~statics:[ lord ~other_only:true ~subtype:(Creature_type "Soldier") 1 1 [ Vigilance ] ]
-      ~triggers:[ trig ~label:"Create three Soldiers" On_etb_self (soldiers 3) ]
+      ~triggers:[ trig ~label:"Create three Soldiers" (Trigger_event.enters Self) (soldiers 3) ]
   ; card "Secure the Wastes" ~mana_cost_override:(mc ~x_count:1 [ W ])
       ~spell:(Resolve (Create_x_tokens (token "Warrior" [ W ] 1)))
   ; creature "Swiftblade Vindicator" [ "Human"; "Soldier" ] ~extra_keywords:[ Double_strike; Vigilance; Trample ]
@@ -1926,28 +2007,28 @@ let guild_deck_defs =
   ; creature "Goblin Wardriver" [ "Goblin"; "Warrior" ] ~triggers:[ attack ]
   ; creature "Honored Crop-Captain" [ "Human"; "Warrior" ] ~triggers:[ attack ]
   ; creature "Tajic, Blade of the Legion" [ "Human"; "Soldier" ] ~extra_keywords:[ Indestructible ]
-      ~triggers:[ trig ~label:"Tajic — battalion" On_battalion (Pump_self_eot (5, 5)) ]
+      ~triggers:[ trig ~label:"Tajic — battalion" (Trigger_event.attacks ~attacker:Self ~minimum:3 ()) (Pump_self_eot (5, 5)) ]
   ; creature "Goldnight Commander" [ "Human"; "Cleric"; "Soldier" ]
-      ~triggers:[ trig ~label:"Goldnight Commander" On_etb_another_own_creature (pump 1 1) ]
-  ; card "Impact Tremors" ~triggers:[ trig ~label:"Impact Tremors" On_etb_own_creature (Deal_damage_each_opponent 1) ]
+      ~triggers:[ trig ~label:"Goldnight Commander" (Trigger_event.enters ~controller:You (And [ Has_type Creature; Not Self ])) (pump 1 1) ]
+  ; card "Impact Tremors" ~triggers:[ trig ~label:"Impact Tremors" (Trigger_event.enters ~controller:You (Has_type Creature)) (Deal_damage_each_opponent 1) ]
   ; creature "Witty Roastmaster" [ "Devil"; "Citizen" ]
-      ~triggers:[ trig ~label:"Witty Roastmaster" On_etb_another_own_creature (Deal_damage_each_opponent 1) ]
+      ~triggers:[ trig ~label:"Witty Roastmaster" (Trigger_event.enters ~controller:You (And [ Has_type Creature; Not Self ])) (Deal_damage_each_opponent 1) ]
   ; card "Warleader's Call" ~statics:[ lord 1 1 [] ]
-      ~triggers:[ trig ~label:"Warleader's Call" On_etb_own_creature (Deal_damage_each_opponent 1) ]
+      ~triggers:[ trig ~label:"Warleader's Call" (Trigger_event.enters ~controller:You (Has_type Creature)) (Deal_damage_each_opponent 1) ]
   ; card "Glorious Anthem" ~statics:[ lord 1 1 [] ]
   ; card "Fervor" ~statics:[ haste ]
   ; card "Rally the Peasants" ~alt_costs:[ Flashback (mc ~generic:2 [ R ]) ] ~spell:(Resolve (pump 2 0))
   ; card "True Conviction" ~statics:[ lord 0 0 [ Double_strike; Lifelink ] ]
-  ; card "Assemble the Legion" ~triggers:[ trig ~label:"Assemble the Legion" On_your_upkeep Assemble_the_legion ]
-  ; card "Cathars' Crusade" ~triggers:[ trig ~label:"Cathars' Crusade" On_etb_own_creature
+  ; card "Assemble the Legion" ~triggers:[ trig ~label:"Assemble the Legion" (Trigger_event.Step_begins (Upkeep, You)) Assemble_the_legion ]
+  ; card "Cathars' Crusade" ~triggers:[ trig ~label:"Cathars' Crusade" (Trigger_event.enters ~controller:You (Has_type Creature))
       (Pump_all_own_creatures { power = 1; toughness = 1; permanent_counters = true }) ]
   ; card "Make a Stand" ~spell:(Resolve (Sequence [ pump 1 0; Grant_keywords_own_creatures_eot [ Indestructible ] ]))
 
   (* Ramp, landfall and card draw *)
   ; creature "Solemn Simulacrum" [ "Golem" ]
       ~triggers:
-        [ trig ~label:"Solemn Simulacrum — find a basic" On_etb_self (May land_search)
-        ; trig ~label:"Solemn Simulacrum — draw" On_dies_self (May (Draw 1)) ]
+        [ trig ~label:"Solemn Simulacrum — find a basic" (Trigger_event.enters Self) (May land_search)
+        ; trig ~label:"Solemn Simulacrum — draw" (Trigger_event.Dies Self) (May (Draw 1)) ]
   ; creature "Birds of Paradise" [ "Bird" ] ~extra_keywords:[ Flying ] ~mana_abilities:[ Any_color ]
   ; creature "Llanowar Elves" [ "Elf"; "Druid" ] ~mana_abilities:[ Simple_colors [ G ] ]
   ; creature "Elvish Mystic" [ "Elf"; "Druid" ] ~mana_abilities:[ Simple_colors [ G ] ]
@@ -1958,42 +2039,42 @@ let guild_deck_defs =
   ; creature "Skull Prophet" [ "Human"; "Druid" ] ~mana_abilities:[ Simple_colors [ B; G ] ]
       ~activated:[ act ~label:"Mill two" ~cost:{ Activation_cost.empty with tap_self = true } (Mill_self 2) ]
   ; creature "Zhur-Taa Druid" [ "Human"; "Druid" ] ~mana_abilities:[ Simple_colors [ G ] ]
-      ~triggers:[ trig ~label:"Zhur-Taa Druid" On_self_tapped_for_mana (Deal_damage_each_opponent 1) ]
+      ~triggers:[ trig ~label:"Zhur-Taa Druid" (Trigger_event.Tapped_for_mana Self) (Deal_damage_each_opponent 1) ]
   ; creature "Sakura-Tribe Elder" [ "Snake"; "Shaman" ]
       ~activated:[ sac_self "Find a basic land" land_search ]
   ; creature "Dawntreader Elk" [ "Elk" ]
       ~activated:[ sac_self ~mana:(mc [ G ]) "Find a basic land" land_search ]
   ; creature "Wood Elves" [ "Elf"; "Scout" ]
-      ~triggers:[ trig ~label:"Wood Elves — find a Forest" On_etb_self forest_search ]
+      ~triggers:[ trig ~label:"Wood Elves — find a Forest" (Trigger_event.enters Self) forest_search ]
   ; creature "Farhaven Elf" [ "Elf"; "Druid" ]
-      ~triggers:[ trig ~label:"Farhaven Elf — find a basic" On_etb_self (May land_search) ]
+      ~triggers:[ trig ~label:"Farhaven Elf — find a basic" (Trigger_event.enters Self) (May land_search) ]
   ; creature "Llanowar Visionary" [ "Elf"; "Druid" ] ~mana_abilities:[ Simple_colors [ G ] ]
-      ~triggers:[ trig ~label:"Llanowar Visionary — draw" On_etb_self (Draw 1) ]
+      ~triggers:[ trig ~label:"Llanowar Visionary — draw" (Trigger_event.enters Self) (Draw 1) ]
   ; card "Nature's Lore" ~spell:(Resolve forest_search)
   ; card "Three Visits" ~spell:(Resolve forest_search)
   ; card "Skyshroud Claim" ~spell:(Resolve (Search_library
       { card_types = [ Land ]; basic_only = false; land_subtypes = Some [ Forest ]
       ; to_zone = Battlefield; to_top = false; tapped = false; count = 2 }))
   ; creature "Elvish Visionary" [ "Elf"; "Shaman" ]
-      ~triggers:[ trig ~label:"Elvish Visionary — draw" On_etb_self (Draw 1) ]
+      ~triggers:[ trig ~label:"Elvish Visionary — draw" (Trigger_event.enters Self) (Draw 1) ]
   ; creature "Wall of Blossoms" [ "Plant"; "Wall" ] ~extra_keywords:[ Defender ]
-      ~triggers:[ trig ~label:"Wall of Blossoms — draw" On_etb_self (Draw 1) ]
+      ~triggers:[ trig ~label:"Wall of Blossoms — draw" (Trigger_event.enters Self) (Draw 1) ]
   ; card "Harmonize" ~spell:(Resolve (Draw 3))
   ; creature "Beast Whisperer" [ "Elf"; "Druid" ]
-      ~triggers:[ trig ~label:"Beast Whisperer — draw" On_you_cast_creature (Draw 1) ]
+      ~triggers:[ trig ~label:"Beast Whisperer — draw" (Trigger_event.cast (Has_type Creature)) (Draw 1) ]
   ; creature "Primordial Sage" [ "Spirit" ]
-      ~triggers:[ trig ~label:"Primordial Sage — draw" On_you_cast_creature (May (Draw 1)) ]
+      ~triggers:[ trig ~label:"Primordial Sage — draw" (Trigger_event.cast (Has_type Creature)) (May (Draw 1)) ]
   ; creature "Soul of the Harvest" [ "Elemental" ] ~extra_keywords:[ Trample ]
-      ~triggers:[ trig ~label:"Soul of the Harvest" On_etb_another_own_nontoken_creature (May (Draw 1)) ]
+      ~triggers:[ trig ~label:"Soul of the Harvest" (Trigger_event.enters ~controller:You (And [ Has_type Creature; Not Self; Not Token ])) (May (Draw 1)) ]
   ; creature "Garruk's Packleader" [ "Beast" ]
-      ~triggers:[ trig ~label:"Garruk's Packleader" On_etb_another_own_power_three_or_more (May (Draw 1)) ]
-  ; card "Elemental Bond" ~triggers:[ trig ~label:"Elemental Bond" On_etb_own_power_three_or_more (Draw 1) ]
+      ~triggers:[ trig ~label:"Garruk's Packleader" (Trigger_event.enters ~controller:You (And [ Has_type Creature; Not Self; Power (Ge, Const 3) ])) (May (Draw 1)) ]
+  ; card "Elemental Bond" ~triggers:[ trig ~label:"Elemental Bond" (Trigger_event.enters ~controller:You (And [ Has_type Creature; Power (Ge, Const 3) ])) (Draw 1) ]
   ; card "Garruk's Uprising" ~statics:[ lord 0 0 [ Trample ] ]
       ~triggers:
-        [ trig ~label:"Garruk's Uprising — enter" ~condition:Controller_controls_power_four_or_more On_etb_self (Draw 1)
-        ; trig ~label:"Garruk's Uprising — draw" On_etb_own_power_four_or_more (Draw 1) ]
+        [ trig ~label:"Garruk's Uprising — enter" ~condition:Controller_controls_power_four_or_more (Trigger_event.enters Self) (Draw 1)
+        ; trig ~label:"Garruk's Uprising — draw" (Trigger_event.enters ~controller:You (And [ Has_type Creature; Power (Ge, Const 4) ])) (Draw 1) ]
   ; creature "Rampaging Baloths" [ "Beast" ] ~extra_keywords:[ Trample ]
-      ~triggers:[ trig ~label:"Rampaging Baloths — landfall" On_etb_own_land (make 1 (token "Beast" [ G ] 4)) ]
+      ~triggers:[ trig ~label:"Rampaging Baloths — landfall" (Trigger_event.enters ~controller:You (Has_type Land)) (make 1 (token "Beast" [ G ] 4)) ]
 
   (* Sacrifice, death triggers and graveyard recursion *)
   ; creature "Viscera Seer" [ "Vampire"; "Wizard" ] ~activated:[ sac_creature "Scry 1" (Scry 1) ]
@@ -2004,89 +2085,89 @@ let guild_deck_defs =
   ; card "Vampiric Rites"
       ~activated:[ sac_creature ~mana:(mc ~generic:1 [ B ]) "Gain 1 life, draw" (Sequence [ Gain_life 1; Draw 1 ]) ]
   ; card "Attrition"
-      ~activated:[ sac_creature ~mana:(mc [ B ]) "Destroy a nonblack creature" (destroy `Target_nonblack_creature) ]
+      ~activated:[ sac_creature ~mana:(mc [ B ]) "Destroy a nonblack creature" (destroy (`Creature (Object_filter.Not (Has_color B)))) ]
   ; creature "Spore Frog" [ "Frog" ]
       ~activated:[ sac_self "Prevent combat damage" Prevent_combat_damage_this_turn ]
   ; creature "Blood Artist" [ "Vampire" ]
-      ~triggers:[ trig ~label:"Blood Artist" On_dies_any_creature
-                    (Sequence [ Target_player_loses_life (`Any_player, 1); Gain_life 1 ]) ]
+      ~triggers:[ trig ~label:"Blood Artist" (Trigger_event.Dies (Has_type Creature))
+                    (Sequence [ Target_player_loses_life (`Player Player_rel.Any, 1); Gain_life 1 ]) ]
   ; creature "Zulaport Cutthroat" [ "Human"; "Rogue"; "Ally" ] ~triggers:[ cutthroat ]
   ; card "Bastion of Remembrance"
-      ~triggers:[ trig ~label:"Create a Human Soldier" On_etb_self (make 1 (token "Human Soldier" [ W ] 1)); cutthroat ]
+      ~triggers:[ trig ~label:"Create a Human Soldier" (Trigger_event.enters Self) (make 1 (token "Human Soldier" [ W ] 1)); cutthroat ]
   ; creature "Poison-Tip Archer" [ "Elf"; "Archer" ] ~extra_keywords:[ Reach; Deathtouch ]
-      ~triggers:[ trig ~label:"Poison-Tip Archer" On_dies_another_creature (Each_opp_loses_life 1) ]
+      ~triggers:[ trig ~label:"Poison-Tip Archer" (Trigger_event.Dies (And [ Has_type Creature; Not Self ])) (Each_opp_loses_life 1) ]
   ; creature "Kokusho, the Evening Star" [ "Dragon"; "Spirit" ] ~extra_keywords:[ Flying ]
-      ~triggers:[ trig ~label:"Kokusho" On_dies_self (Drain_each_opponent 5) ]
+      ~triggers:[ trig ~label:"Kokusho" (Trigger_event.Dies Self) (Drain_each_opponent 5) ]
   ; card "Phyrexian Arena"
-      ~triggers:[ trig ~label:"Phyrexian Arena" On_your_upkeep (Sequence [ Draw 1; Lose_life 1 ]) ]
+      ~triggers:[ trig ~label:"Phyrexian Arena" (Trigger_event.Step_begins (Upkeep, You)) (Sequence [ Draw 1; Lose_life 1 ]) ]
   ; card "Moldervine Reclamation"
-      ~triggers:[ trig ~label:"Moldervine Reclamation" On_dies_own_creature (Sequence [ Gain_life 1; Draw 1 ]) ]
-  ; card "Golgari Germination" ~triggers:[ trig ~label:"Golgari Germination" On_dies_own_nontoken_creature saproling ]
-  ; creature "Deathbloom Thallid" [ "Fungus" ] ~triggers:[ trig ~label:"Create a Saproling" On_dies_self saproling ]
-  ; creature "Doomed Dissenter" [ "Human" ] ~triggers:[ trig ~label:"Create a Zombie" On_dies_self (zombies 1) ]
-  ; creature "Feral Prowler" [ "Cat" ] ~triggers:[ trig ~label:"Feral Prowler — draw" On_dies_self (Draw 1) ]
+      ~triggers:[ trig ~label:"Moldervine Reclamation" (Trigger_event.Dies (And [ Has_type Creature; Controlled_by You ])) (Sequence [ Gain_life 1; Draw 1 ]) ]
+  ; card "Golgari Germination" ~triggers:[ trig ~label:"Golgari Germination" (Trigger_event.Dies (And [ Has_type Creature; Controlled_by You; Not Token ])) saproling ]
+  ; creature "Deathbloom Thallid" [ "Fungus" ] ~triggers:[ trig ~label:"Create a Saproling" (Trigger_event.Dies Self) saproling ]
+  ; creature "Doomed Dissenter" [ "Human" ] ~triggers:[ trig ~label:"Create a Zombie" (Trigger_event.Dies Self) (zombies 1) ]
+  ; creature "Feral Prowler" [ "Cat" ] ~triggers:[ trig ~label:"Feral Prowler — draw" (Trigger_event.Dies Self) (Draw 1) ]
   ; creature "Stitcher's Supplier" [ "Zombie" ]
       ~triggers:
-        [ trig ~label:"Stitcher's Supplier — enter" On_etb_self (Mill_self 3)
-        ; trig ~label:"Stitcher's Supplier — die" On_dies_self (Mill_self 3) ]
+        [ trig ~label:"Stitcher's Supplier — enter" (Trigger_event.enters Self) (Mill_self 3)
+        ; trig ~label:"Stitcher's Supplier — die" (Trigger_event.Dies Self) (Mill_self 3) ]
   ; creature "Mire Triton" [ "Zombie"; "Merfolk" ] ~extra_keywords:[ Deathtouch ]
-      ~triggers:[ trig ~label:"Mire Triton" On_etb_self (Sequence [ Mill_self 2; Gain_life 2 ]) ]
+      ~triggers:[ trig ~label:"Mire Triton" (Trigger_event.enters Self) (Sequence [ Mill_self 2; Gain_life 2 ]) ]
   ; creature "Grave Titan" [ "Giant" ] ~extra_keywords:[ Deathtouch ]
       ~triggers:
-        [ trig ~label:"Grave Titan — enter" On_etb_self (zombies 2)
-        ; trig ~label:"Grave Titan — attack" On_self_attacks (zombies 2) ]
+        [ trig ~label:"Grave Titan — enter" (Trigger_event.enters Self) (zombies 2)
+        ; trig ~label:"Grave Titan — attack" (Trigger_event.attacks ~attacker:Self ()) (zombies 2) ]
   ; creature "Fleshbag Marauder" [ "Zombie"; "Warrior" ]
-      ~triggers:[ trig ~label:"Fleshbag Marauder" On_etb_self Each_player_sacrifices_creature ]
+      ~triggers:[ trig ~label:"Fleshbag Marauder" (Trigger_event.enters Self) Each_player_sacrifices_creature ]
   ; creature "Merciless Executioner" [ "Orc"; "Warrior" ]
-      ~triggers:[ trig ~label:"Merciless Executioner" On_etb_self Each_player_sacrifices_creature ]
-  ; card "Grave Pact" ~triggers:[ trig ~label:"Grave Pact" On_dies_own_creature edict ]
+      ~triggers:[ trig ~label:"Merciless Executioner" (Trigger_event.enters Self) Each_player_sacrifices_creature ]
+  ; card "Grave Pact" ~triggers:[ trig ~label:"Grave Pact" (Trigger_event.Dies (And [ Has_type Creature; Controlled_by You ])) edict ]
   ; card "Dictate of Erebos" ~extra_keywords:[ Flash ]
-      ~triggers:[ trig ~label:"Dictate of Erebos" On_dies_own_creature edict ]
+      ~triggers:[ trig ~label:"Dictate of Erebos" (Trigger_event.Dies (And [ Has_type Creature; Controlled_by You ])) edict ]
   ; creature "Butcher of Malakir" [ "Vampire"; "Warrior" ] ~extra_keywords:[ Flying ]
-      ~triggers:[ trig ~label:"Butcher of Malakir" On_dies_own_creature edict ]
-  ; card "Regrowth" ~spell:(Resolve (Return_gy_card_to_hand `Target_own_gy_card))
+      ~triggers:[ trig ~label:"Butcher of Malakir" (Trigger_event.Dies (And [ Has_type Creature; Controlled_by You ])) edict ]
+  ; card "Regrowth" ~spell:(Resolve (Return_gy_card_to_hand (`Own_gy_card Object_filter.Any)))
   ; creature "Eternal Witness" [ "Human"; "Shaman" ]
-      ~triggers:[ trig ~label:"Eternal Witness" On_etb_self
-                    (May (Return_gy_card_to_hand `Target_own_gy_card)) ]
+      ~triggers:[ trig ~label:"Eternal Witness" (Trigger_event.enters Self)
+                    (May (Return_gy_card_to_hand (`Own_gy_card Object_filter.Any))) ]
   ; creature "Gravedigger" [ "Zombie" ]
-      ~triggers:[ trig ~label:"Gravedigger" On_etb_self
-                    (May (Return_gy_card_to_hand `Target_own_gy_creature)) ]
+      ~triggers:[ trig ~label:"Gravedigger" (Trigger_event.enters Self)
+                    (May (Return_gy_card_to_hand (`Own_gy_permanent (Object_filter.Has_type Creature)))) ]
   ; card "Reanimate"
-      ~spell:(Resolve (Reanimate_gy_card { target = `Target_gy_creature; tapped = false; lose_mv_life = true }))
+      ~spell:(Resolve (Reanimate_gy_card { target = `Gy_permanent (Object_filter.Has_type Creature); tapped = false; lose_mv_life = true }))
 
   (* Removal and protection *)
-  ; card "Lightning Bolt" ~spell:(Resolve (Deal_damage_to_target (`Any_target, 3)))
-  ; card "Beast Within" ~spell:(Resolve (Destroy_target_and_give_token (`Target_permanent, (token "Beast" [ G ] 3))))
-  ; card "Putrefy" ~spell:(Resolve (Destroy_target { target = `Target_artifact_or_creature; cant_regenerate = true }))
-  ; card "Deathsprout" ~spell:(Resolve (Sequence [ (destroy `Target_creature); land_search ]))
+  ; card "Lightning Bolt" ~spell:(Resolve (Deal_damage_to_target (`Damageable (Player_rel.Any, Object_filter.Any), 3)))
+  ; card "Beast Within" ~spell:(Resolve (Destroy_target_and_give_token (`Permanent Object_filter.Any, (token "Beast" [ G ] 3))))
+  ; card "Putrefy" ~spell:(Resolve (Destroy_target { target = `Permanent (Object_filter.Or [ Has_type Artifact; Has_type Creature ]); cant_regenerate = true }))
+  ; card "Deathsprout" ~spell:(Resolve (Sequence [ (destroy (`Creature Object_filter.Any)); land_search ]))
   ; card "Blasphemous Act" ~statics:[ Cost_reduction_creature_count ] ~spell:(Resolve (Deal_damage_each_creature 13))
   ; card "Heroic Intervention" ~spell:(Resolve Heroic_intervention)
   ; creature "Caustic Caterpillar" [ "Insect" ]
       ~activated:[ sac_self ~mana:(mc ~generic:1 [ G ])
-                     "Destroy an artifact or enchantment" (destroy `Target_artifact_or_enchantment) ]
+                     "Destroy an artifact or enchantment" (destroy (`Permanent (Object_filter.Or [ Has_type Artifact; Has_type Enchantment ]))) ]
   ; creature "Thrashing Brontodon" [ "Dinosaur" ]
       ~activated:[ sac_self ~mana:(mc ~generic:1 [])
-                     "Destroy an artifact or enchantment" (destroy `Target_artifact_or_enchantment) ]
+                     "Destroy an artifact or enchantment" (destroy (`Permanent (Object_filter.Or [ Has_type Artifact; Has_type Enchantment ]))) ]
   ; creature "Reclamation Sage" [ "Elf"; "Shaman" ]
-      ~triggers:[ trig ~label:"Reclamation Sage" On_etb_self (May (destroy `Target_artifact_or_enchantment)) ]
+      ~triggers:[ trig ~label:"Reclamation Sage" (Trigger_event.enters Self) (May (destroy (`Permanent (Object_filter.Or [ Has_type Artifact; Has_type Enchantment ])))) ]
   ; creature "Ravenous Chupacabra" [ "Beast"; "Horror" ]
-      ~triggers:[ trig ~label:"Ravenous Chupacabra" On_etb_self (destroy `Target_opponent_creature) ]
+      ~triggers:[ trig ~label:"Ravenous Chupacabra" (Trigger_event.enters Self) (destroy (`Creature (Object_filter.Controlled_by Opponent))) ]
   ; creature "Flametongue Kavu" [ "Kavu" ]
-      ~triggers:[ trig ~label:"Flametongue Kavu" On_etb_self (Deal_damage_to_target (`Target_creature, 4)) ]
+      ~triggers:[ trig ~label:"Flametongue Kavu" (Trigger_event.enters Self) (Deal_damage_to_target (`Creature Object_filter.Any, 4)) ]
   ; creature "Tyrant of Kher Ridges" [ "Dragon" ] ~extra_keywords:[ Flying ] ~activated:[ firebreathing ]
-      ~triggers:[ trig ~label:"Tyrant of Kher Ridges" On_etb_self (Deal_damage_to_target (`Any_target, 4)) ]
+      ~triggers:[ trig ~label:"Tyrant of Kher Ridges" (Trigger_event.enters Self) (Deal_damage_to_target (`Damageable (Player_rel.Any, Object_filter.Any), 4)) ]
 
   (* Large creatures, combat and finishers *)
   ; creature "Shivan Dragon" [ "Dragon" ] ~extra_keywords:[ Flying ] ~activated:[ firebreathing ]
   ; creature "Raging Regisaur" [ "Dinosaur" ]
-      ~triggers:[ trig ~label:"Raging Regisaur" On_self_attacks (Deal_damage_to_target (`Any_target, 1)) ]
+      ~triggers:[ trig ~label:"Raging Regisaur" (Trigger_event.attacks ~attacker:Self ()) (Deal_damage_to_target (`Damageable (Player_rel.Any, Object_filter.Any), 1)) ]
   ; creature "Burning-Tree Emissary" [ "Human"; "Shaman" ] ~mana_cost_override:(mc ~hybrid:[ R, G; R, G ] [])
-      ~triggers:[ trig ~label:"Burning-Tree Emissary" On_etb_self (Sequence [ Add_mana (Color R, 1); Add_mana (Color G, 1) ]) ]
+      ~triggers:[ trig ~label:"Burning-Tree Emissary" (Trigger_event.enters Self) (Sequence [ Add_mana (Color R, 1); Add_mana (Color G, 1) ]) ]
   ; creature "Rumbling Slum" [ "Elemental" ]
-      ~triggers:[ trig ~label:"Rumbling Slum" On_your_upkeep (Each_player_takes_damage 1) ]
+      ~triggers:[ trig ~label:"Rumbling Slum" (Trigger_event.Step_begins (Upkeep, You)) (Each_player_takes_damage 1) ]
   ; creature "Tuktuk Rubblefort" [ "Wall" ] ~extra_keywords:[ Defender; Reach ] ~statics:[ haste ]
   ; card "Fires of Yavimaya" ~statics:[ haste ]
-      ~activated:[ sac_self "Give +2/+2" (Pump_target_eot (`Target_creature, 2, 2)) ]
+      ~activated:[ sac_self "Give +2/+2" (Pump_target_eot (`Creature Object_filter.Any, 2, 2)) ]
   ; creature "Garruk's Companion" [ "Beast" ] ~extra_keywords:[ Trample ]
   ; creature "Colossal Dreadmaw" [ "Dinosaur" ] ~extra_keywords:[ Trample ]
   ; creature "Giant Solifuge" [ "Insect" ] ~mana_cost_override:(mc ~generic:2 ~hybrid:[ R, G; R, G ] [])
@@ -2096,8 +2177,8 @@ let guild_deck_defs =
   ; creature "Aggressive Mammoth" [ "Elephant" ] ~extra_keywords:[ Trample ] ~statics:[ other_trample ]
   ; creature "Pelakka Wurm" [ "Wurm" ] ~extra_keywords:[ Trample ]
       ~triggers:
-        [ trig ~label:"Pelakka Wurm — gain life" On_etb_self (Gain_life 7)
-        ; trig ~label:"Pelakka Wurm — draw" On_dies_self (Draw 1) ]
+        [ trig ~label:"Pelakka Wurm — gain life" (Trigger_event.enters Self) (Gain_life 7)
+        ; trig ~label:"Pelakka Wurm — draw" (Trigger_event.Dies Self) (Draw 1) ]
   ; creature "Prowling Serpopard" [ "Cat"; "Snake" ]
       ~statics:[ Cant_be_countered; Uncounterable_creatures None ]
   ; creature "Spellbreaker Behemoth" [ "Beast" ]
@@ -2106,17 +2187,17 @@ let guild_deck_defs =
   ; creature "Terra Stomper" [ "Beast" ] ~extra_keywords:[ Trample ] ~statics:[ Cant_be_countered ]
   ; creature "Ghalta, Primal Hunger" [ "Elder"; "Dinosaur" ] ~extra_keywords:[ Trample ] ~statics:[ Cost_reduction_own_power ]
   ; creature "Ghalta, Stampede Tyrant" [ "Elder"; "Dinosaur" ] ~extra_keywords:[ Trample ]
-      ~triggers:[ trig ~label:"Ghalta — put creatures onto the battlefield" On_etb_self Put_creatures_from_hand ]
+      ~triggers:[ trig ~label:"Ghalta — put creatures onto the battlefield" (Trigger_event.enters Self) Put_creatures_from_hand ]
   ; creature "Goreclaw, Terror of Qal Sisma" [ "Bear" ] ~statics:[ Cost_reduction_power_four_or_more 2 ]
-      ~triggers:[ trig ~label:"Goreclaw" On_self_attacks Goreclaw_attack ]
+      ~triggers:[ trig ~label:"Goreclaw" (Trigger_event.attacks ~attacker:Self ()) Goreclaw_attack ]
   ; card "Overrun" ~spell:(Resolve (Sequence [ pump 3 3; Grant_keywords_own_creatures_eot [ Trample ] ]))
   ; card "Overwhelming Stampede" ~spell:(Resolve Overwhelming_stampede)
   ; creature "Pathbreaker Ibex" [ "Goat" ]
-      ~triggers:[ trig ~label:"Pathbreaker Ibex" On_self_attacks Overwhelming_stampede ]
+      ~triggers:[ trig ~label:"Pathbreaker Ibex" (Trigger_event.attacks ~attacker:Self ()) Overwhelming_stampede ]
   ; creature "Craterhoof Behemoth" [ "Beast" ] ~extra_keywords:[ Haste ]
-      ~triggers:[ trig ~label:"Craterhoof Behemoth" On_etb_self Craterhoof_etb ]
+      ~triggers:[ trig ~label:"Craterhoof Behemoth" (Trigger_event.enters Self) Craterhoof_etb ]
   ; creature "End-Raze Forerunners" [ "Boar" ] ~extra_keywords:[ Vigilance; Trample; Haste ]
-      ~triggers:[ trig ~label:"End-Raze Forerunners" On_etb_self End_raze_etb ]
+      ~triggers:[ trig ~label:"End-Raze Forerunners" (Trigger_event.enters Self) End_raze_etb ]
   ]
 ;;
 
@@ -2140,11 +2221,11 @@ let all_card_defs : Card_def.t list =
   ; base_def ~coverage:Full "Reconnaissance"
       ~activated:[ act ~label:"Remove from combat and untap" Withdraw_attacker ]
   ; base_def ~coverage:Full "Instill Energy"
-      ~subtypes:[ Aura ] ~spell:(Permanent_aura { enchant = `Target_creature })
+      ~subtypes:[ Aura ] ~spell:(Permanent_aura { enchant = `Creature Object_filter.Any })
       ~statics:[ Equipment_grant_keywords [ Attack_haste ] ]
       ~activated:[ act ~label:"Untap enchanted creature" ~timing:Your_turn_only ~once_per_turn:true Untap_enchanted ]
   ; base_def ~coverage:Full "Nature's Chosen"
-      ~subtypes:[ Aura ] ~spell:(Permanent_aura { enchant = `Target_own_creature })
+      ~subtypes:[ Aura ] ~spell:(Permanent_aura { enchant = `Creature (Object_filter.Controlled_by You) })
       ~activated:
         [ act ~label:"Untap enchanted creature" ~timing:Your_turn_only ~once_per_turn:true Untap_enchanted
         ; act ~label:"Tap enchanted creature to untap permanent" ~once_per_turn:true
@@ -2154,17 +2235,19 @@ let all_card_defs : Card_def.t list =
       ~subtypes:[ Equipment ] ~statics:[ Equipment_grant_keywords [ Haste; Shroud ] ]
       ~activated:[ free_equip ]
   ; base_def ~coverage:Full "Grafted Wargear"
-      ~subtypes:[ Equipment ] ~statics:[ Equipment_bonus (3, 2) ]
+      ~subtypes:[ Equipment ] ~statics:[ Equipment_bonus (3, 2); Sacrifice_when_unattached ]
       ~activated:[ free_equip ]
   ; base_def ~coverage:Full "Leather Armor"
       ~subtypes:[ Equipment ]
       ~statics:[ Equipment_bonus (0, 1); Equipment_grant_keywords [ Ward 1 ] ]
       ~activated:[ { free_equip with once_per_turn = true } ]
   ; base_def ~coverage:Full "Umbral Mantle"
+      ~statics:[ Grant_attached_untap_pump ]
       ~subtypes:[ Equipment ] ~activated:[ free_equip ]
   ; base_def ~coverage:Full "Puresteel Paladin"
+      ~statics:[ Metalcraft_free_equip ]
       ~subtypes:[ Creature_type "Human"; Creature_type "Knight" ]
-      ~triggers:[ trig ~label:"Equipment entered — draw a card?" On_etb_own_equipment Optional_equipment_draw ]
+      ~triggers:[ trig ~label:"Equipment entered — draw a card?" (Trigger_event.enters ~controller:You (Has_subtype Equipment)) Optional_equipment_draw ]
   ; base_def ~coverage:Full
       "Nahiri, the Lithomancer" ~is_planeswalker:true
       ~statics:[ Enters_with_counters (Loyalty, 3) ]
@@ -2223,7 +2306,7 @@ let all_card_defs : Card_def.t list =
       "Izzet Boilerworks"
       ~land_etb:Always_tapped
       ~mana_abilities:[ Fixed_pair (U, R) ]
-      ~triggers:[ trig ~label:"Izzet Boilerworks" On_etb_self Return_controlled_land ]
+      ~triggers:[ trig ~label:"Izzet Boilerworks" (Trigger_event.enters Self) Return_controlled_land ]
   ; signet_land "Ferrous Lake" U R
   ; base_def
       ~coverage:Full
@@ -2289,8 +2372,8 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Forbidden Orchard spirit"
-            On_self_tapped_for_mana
-            (Create_tokens { token = Token_spec.spirit_1_1; count = 1; recipient = `Opponent_player })
+            (Trigger_event.Tapped_for_mana Self)
+            (Create_tokens { token = Token_spec.spirit_1_1; count = 1; recipient = `Player Player_rel.Opponent })
         ]
   ; base_def ~coverage:Full "Ancient Tomb" ~mana_abilities:[ Colorless { amount = 2; self_damage = 2 } ]
   ; base_def
@@ -2298,7 +2381,12 @@ let all_card_defs : Card_def.t list =
       "Bojuka Bog"
       ~land_etb:Always_tapped
       ~mana_abilities:[ Simple_colors [ B ] ]
-      ~triggers:[ trig ~label:"Bojuka Bog exile GY" On_etb_self (Exile_target_gy `Any_player) ]
+      ~triggers:
+        [ trig
+            ~label:"Bojuka Bog exile GY"
+            (Trigger_event.enters Self)
+            (Exile_target_gy (`Player Player_rel.Any))
+        ]
   ; base_def
       ~coverage:Full
       "Buried Ruin"
@@ -2307,7 +2395,7 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Return artifact from GY"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:2 []; tap_self = true; sacrifice_self = true }
-            (Return_gy_card_to_hand `Target_own_gy_artifact)
+            (Return_gy_card_to_hand (`Own_gy_permanent (Object_filter.Has_type Artifact)))
         ]
   ; base_def
       ~coverage:Full
@@ -2386,13 +2474,19 @@ let all_card_defs : Card_def.t list =
         [ trig
             ~label:"Mystic Sanctuary reclaim spell"
             ~requires_untapped:true
-            On_etb_self (May Return_gy_instant_or_sorcery_to_top)
+            (Trigger_event.enters Self) (May Return_gy_instant_or_sorcery_to_top)
         ]
   ; base_def
       ~coverage:Full
       "Otawara, Soaring City"
+      ~statics:[ Channel_reduction (And [ Controlled_by You; Legendary; Has_type Creature ]) ]
       ~mana_abilities:[ Simple_colors [ U ] ]
-      ~channel:(mc ~generic:3 [ U ], (Bounce_target `Target_artifact_creature_enchantment_or_planeswalker))
+      ~channel:
+        ( mc ~generic:3 [ U ]
+        , Bounce_target
+            (`Permanent
+              (Object_filter.Or [ Has_type Artifact; Has_type Creature; Has_type Enchantment; Planeswalker ]))
+        )
   ; base_def
       ~coverage:Full
       "Reliquary Tower"
@@ -2462,13 +2556,13 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Make permanent an artifact"
             ~cost:{ Activation_cost.empty with tap_self = true }
-            (Make_target_artifact_eot `Target_nonland_permanent)
+            (Make_target_artifact_eot (`Permanent (Object_filter.Not (Has_type Land))))
         ]
   ; base_def
       ~coverage:Full
       "Moonsnare Prototype"
       ~activated:[ act ~label:"Tap another artifact or creature: Add {C}" ~cost:{ Activation_cost.empty with tap_self = true } Tap_other_for_colorless ]
-      ~channel:(mc ~generic:4 [ U ], (Tuck_target_to_library `Target_nonland_permanent))
+      ~channel:(mc ~generic:4 [ U ], (Tuck_target_to_library (`Permanent (Object_filter.Not (Has_type Land)))))
   ; base_def
       ~coverage:Full
       "Victory Chimes"
@@ -2518,7 +2612,7 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Bounce creature"
             ~cost:{ Activation_cost.empty with mana = mc [ U ]; sacrifice_self = true }
-            (Bounce_target `Target_creature)
+            (Bounce_target (`Creature Object_filter.Any))
         ; act
             ~label:"Draw a card"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:1 []; sacrifice_self = true }
@@ -2528,7 +2622,7 @@ let all_card_defs : Card_def.t list =
       ~coverage:Full
       "Aetherflux Reservoir"
       ~triggers:
-        [ trig ~label:"Aetherflux storm life" On_you_cast_any_spell (Gain_life (-1)) ]
+        [ trig ~label:"Aetherflux storm life" (Trigger_event.cast Any) (Gain_life (-1)) ]
       ~activated:
         [ act
             ~label:"Pay 50 life: Deal 50 damage"
@@ -2539,8 +2633,16 @@ let all_card_defs : Card_def.t list =
       ~coverage:Full
       "Archaeomancer's Map"
       ~triggers:
-        [ trig ~label:"Archaeomancer's Map search Plains" On_etb_self (Search_basic_to_hand (Plains, 2))
-        ; trig ~label:"Map — land" ~condition:Affected_player_controls_more_lands On_etb_opp_land Map_land ]
+        [ trig
+            ~label:"Archaeomancer's Map search Plains"
+            (Trigger_event.enters Self)
+            (Search_basic_to_hand (Plains, 2))
+        ; trig
+            ~label:"Map — land"
+            ~condition:Affected_player_controls_more_lands
+            (Trigger_event.enters ~controller:Opponent (Has_type Land))
+            Map_land
+        ]
   ; base_def
       ~coverage:Full
       "Bolas's Citadel"
@@ -2573,14 +2675,14 @@ let all_card_defs : Card_def.t list =
       ~coverage:Full
       "Cryogen Relic"
       ~triggers:
-        [ trig ~label:"Cryogen Relic ETB draw" On_etb_self (Draw 1)
-        ; trig ~label:"Cryogen Relic LTB draw" On_ltb_self (Draw 1)
+        [ trig ~label:"Cryogen Relic ETB draw" (Trigger_event.enters Self) (Draw 1)
+        ; trig ~label:"Cryogen Relic LTB draw" (Trigger_event.Leaves_battlefield Self) (Draw 1)
         ]
       ~activated:
         [ act
             ~label:"Put stun counter on tapped creature"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:1 [ U ]; sacrifice_self = true }
-            (Up_to_one_target (Add_counters_target (`Target_tapped_creature, Stun, 1)))
+            (Up_to_one_target (Add_counters_target (`Creature Object_filter.Tapped, Stun, 1)))
         ]
   ; base_def
       ~coverage:Full
@@ -2589,12 +2691,12 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Destroy nonblack creature"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:1 [ B ]; tap_self = true; sacrifice_self = true }
-            (Destroy_target { target = `Target_nonblack_creature; cant_regenerate = false })
+            (Destroy_target { target = `Creature (Object_filter.Not (Has_color B)); cant_regenerate = false })
         ]
   ; base_def
       ~coverage:Full
       "Folio of Fancies"
-      ~statics:[ No_max_hand_size ]
+      ~statics:[ No_max_hand_size_for_all ]
       ~activated:
         [ act
             ~label:"Each player draws X"
@@ -2608,17 +2710,28 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Font of Mythos"
-      ~triggers:[ trig ~label:"Font of Mythos draw 2" On_each_draw_step (Affected_player_draws 2) ]
+      ~triggers:
+        [ trig
+            ~label:"Font of Mythos draw 2"
+            (Trigger_event.Step_begins (Draw, Any))
+            (Affected_player_draws 2)
+        ]
   ; base_def
       ~coverage:Full
       "Howling Mine"
-      ~triggers:[ trig ~label:"Howling Mine draw" ~condition:Self_is_untapped On_each_draw_step (Affected_player_draws 1) ]
+      ~triggers:
+        [ trig
+            ~label:"Howling Mine draw"
+            ~condition:Self_is_untapped
+            (Trigger_event.Step_begins (Draw, Any))
+            (Affected_player_draws 1)
+        ]
   ; base_def
       ~coverage:Full
       "Ichor Wellspring"
       ~triggers:
-        [ trig ~label:"Ichor Wellspring ETB draw" On_etb_self (Draw 1)
-        ; trig ~label:"Ichor Wellspring dies draw" On_dies_self (Draw 1)
+        [ trig ~label:"Ichor Wellspring ETB draw" (Trigger_event.enters Self) (Draw 1)
+        ; trig ~label:"Ichor Wellspring dies draw" (Trigger_event.Dies Self) (Draw 1)
         ]
   ; base_def ~coverage:Full "Inspiring Statuary" ~statics:[ Grant_improvise_to_nonartifacts ]
   ; base_def
@@ -2628,14 +2741,14 @@ let all_card_defs : Card_def.t list =
         [ trig
             ~label:"Key to the City untap draw"
             ~optional_payment:(Controller_may_pay_to_resolve 2)
-            On_self_untaps
+            (Trigger_event.Untaps Self)
             (Draw 1)
         ]
       ~activated:
         [ act
             ~label:"Make creature unblockable"
             ~cost:{ Activation_cost.empty with tap_self = true; discard_card = true }
-            (Up_to_one_target (Target_cant_be_blocked_eot `Target_creature))
+            (Up_to_one_target (Target_cant_be_blocked_eot (`Creature Object_filter.Any)))
         ]
   ; base_def
       ~coverage:Full
@@ -2697,7 +2810,7 @@ let all_card_defs : Card_def.t list =
               { Activation_cost.empty with
                 mana = mc ~generic:1 []
               ; tap_self = true
-              ; sacrifice_token_named = Some "Servo"
+              ; sacrifice_matching = Some (Has_subtype (Creature_type "Servo"))
               }
             (Create_tokens { token = Token_spec.thopter_1_1; count = 1; recipient = `Controller })
         ; act
@@ -2705,7 +2818,7 @@ let all_card_defs : Card_def.t list =
             ~cost:
               { Activation_cost.empty with
                 tap_self = true
-              ; sacrifice_token_named = Some "Thopter"
+              ; sacrifice_matching = Some (Has_subtype (Creature_type "Thopter"))
               }
             (Create_tokens { token = Token_spec.construct_4_4; count = 1; recipient = `Controller })
         ; act
@@ -2729,7 +2842,12 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Soul-Guide Lantern"
-      ~triggers:[ trig ~label:"Soul-Guide Lantern ETB" On_etb_self (Exile_target_gy_card `Target_gy_card) ]
+      ~triggers:
+        [ trig
+            ~label:"Soul-Guide Lantern ETB"
+            (Trigger_event.enters Self)
+            (Exile_target_gy_card (`Gy_card Object_filter.Any))
+        ]
       ~activated:
         [ act
             ~label:"Exile opponents' graveyards"
@@ -2777,7 +2895,7 @@ let all_card_defs : Card_def.t list =
             ~cost:{ Activation_cost.empty with remove_counters = Some (Loyalty, 3) }
             ~timing:Sorcery_speed
             ~once_per_turn:true
-            (Return_gy_card_to_hand `Target_own_gy_artifact)
+            (Return_gy_card_to_hand (`Own_gy_permanent (Object_filter.Has_type Artifact)))
         ]
   ; base_def
       ~coverage:Full
@@ -2802,15 +2920,21 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Wedding Ring"
-      ~triggers:[ trig ~label:"Wedding Ring copy" On_etb_self Wedding_ring_etb ]
+      ~statics:[ Mirror_turn_draw_and_life ]
+      ~triggers:[ trig ~label:"Wedding Ring copy" (Trigger_event.enters ~cast_only:true Self) Wedding_ring_etb ]
 
   (* ==================== ENCHANTMENTS + CR STAPLES ==================== *)
   ; base_def
       ~coverage:Full
       "Roiling Vortex"
       ~triggers:
-        [ trig ~label:"Roiling Vortex upkeep" On_each_upkeep (Deal_damage_to_affected_player 1)
-        ; trig ~label:"Roiling Vortex free spell" On_cast_without_spending_mana
+        [ trig
+            ~label:"Roiling Vortex upkeep"
+            (Trigger_event.Step_begins (Upkeep, Any))
+            (Deal_damage_to_affected_player 1)
+        ; trig
+            ~label:"Roiling Vortex free spell"
+            (Trigger_event.cast ~caster:Any ~without_mana:true Any)
             (Deal_damage_to_affected_player 5)
         ]
       ~activated:
@@ -2820,16 +2944,27 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Fevered Visions"
-      ~triggers:[ trig ~label:"Fevered Visions" On_each_end_step Fevered_visions_end_step ]
+      ~triggers:
+        [ trig ~label:"Fevered Visions" (Trigger_event.Step_begins (End_step, Any)) Fevered_visions_end_step ]
   ; base_def
       ~coverage:Full
       "Authority of the Consuls"
       ~statics:[ Opps_creatures_enter_tapped ]
-      ~triggers:[ trig ~label:"Authority of the Consuls gain 1" On_etb_opp_creature (Gain_life 1) ]
+      ~triggers:
+        [ trig
+            ~label:"Authority of the Consuls gain 1"
+            (Trigger_event.enters ~controller:Opponent (Has_type Creature))
+            (Gain_life 1)
+        ]
   ; base_def
       ~coverage:Full
       "Black Market Connections"
-      ~triggers:[ trig ~label:"Black Market Connections" On_your_first_main Black_market_connections ]
+      ~triggers:
+        [ trig
+            ~label:"Black Market Connections"
+            (Trigger_event.Step_begins (First_main, You))
+            Black_market_connections
+        ]
   ; base_def
       ~coverage:Full
       "Blind Obedience"
@@ -2842,43 +2977,64 @@ let all_card_defs : Card_def.t list =
         [ trig
             ~label:"Bloodchief quest counter"
             ~condition:Opp_lost_at_least_2_life_this_turn
-            On_each_end_step
+            (Trigger_event.Step_begins (End_step, Any))
             (May (Add_counters_self (Quest, 1)))
         ; trig
             ~label:"Bloodchief drain 2"
             ~condition:(Self_has_at_least_counters (Quest, 3))
-            On_card_put_into_opp_gy
+            (Trigger_event.Graveyard_move (`Entering, Opponent, Any))
             (May (Drain_affected_player 2))
         ]
   ; base_def
       ~coverage:Full
       "Curiosity"
       ~subtypes:[ Aura ]
-      ~spell:(Permanent_aura { enchant = `Target_creature })
-      ~triggers:[ trig ~label:"Curiosity draw" On_enchanted_deals_damage_to_opp (May (Draw 1)) ]
+      ~spell:(Permanent_aura { enchant = `Creature Object_filter.Any })
+      ~triggers:
+        [ trig
+            ~label:"Curiosity draw"
+            (Trigger_event.damage Attached_to_source (Player Opponent))
+            (May (Draw 1))
+        ]
   ; base_def
       ~coverage:Full
       "Darksteel Mutation"
       ~subtypes:[ Aura ]
-      ~spell:(Permanent_aura { enchant = `Target_creature })
+      ~spell:(Permanent_aura { enchant = `Creature Object_filter.Any })
       ~statics:[ Darksteel_mutation_aura ]
   ; base_def
       ~coverage:Full
       "Descent into Avernus"
-      ~triggers:[ trig ~label:"Descent into Avernus" On_your_upkeep Descent_into_avernus_upkeep ]
+      ~triggers:
+        [ trig
+            ~label:"Descent into Avernus"
+            (Trigger_event.Step_begins (Upkeep, You))
+            Descent_into_avernus_upkeep
+        ]
   ; base_def
       ~coverage:Full
       "Dictate of Kruphix"
       ~extra_keywords:[ Flash ]
-      ~triggers:[ trig ~label:"Dictate of Kruphix draw" On_each_draw_step (Affected_player_draws 1) ]
+      ~triggers:
+        [ trig
+            ~label:"Dictate of Kruphix draw"
+            (Trigger_event.Step_begins (Draw, Any))
+            (Affected_player_draws 1)
+        ]
   ; base_def
       ~coverage:Full
       "Exquisite Blood"
-      ~triggers:[ trig ~label:"Exquisite Blood gain" On_opp_loses_life (Gain_life (-2)) ]
+      ~triggers:
+        [ trig ~label:"Exquisite Blood gain" (Trigger_event.Life_change (Opponent, `Lose)) (Gain_life (-2)) ]
   ; base_def
       ~coverage:Full
       "Font of Agonies"
-      ~triggers:[ trig ~label:"Font of Agonies blood counters" On_you_pay_life (Add_counters_self (Blood, 1)) ]
+      ~triggers:
+        [ trig
+            ~label:"Font of Agonies blood counters"
+            (Trigger_event.Life_change (You, `Pay))
+            (Add_counters_self (Blood, 1))
+        ]
       ~activated:
         [ act
             ~label:"Remove 4 blood counters: Destroy creature"
@@ -2887,13 +3043,13 @@ let all_card_defs : Card_def.t list =
                 mana = mc ~generic:1 [ B ]
               ; remove_counters = Some (Blood, 4)
               }
-            (Destroy_target { target = `Target_creature; cant_regenerate = false })
+            (Destroy_target { target = `Creature Object_filter.Any; cant_regenerate = false })
         ]
   ; base_def ~coverage:Full "Ghostly Prison" ~statics:[ Attack_tax_fixed 2 ]
   ; base_def
       ~coverage:Full
       "Grasp of Fate"
-      ~triggers:[ trig ~label:"Grasp of Fate ETB exile" On_etb_self Grasp_of_fate_etb ]
+      ~triggers:[ trig ~label:"Grasp of Fate ETB exile" (Trigger_event.enters Self) Grasp_of_fate_etb ]
   ; base_def
       ~coverage:Full
       "Greed"
@@ -2907,16 +3063,18 @@ let all_card_defs : Card_def.t list =
       ~coverage:Full
       "Imprisoned in the Moon"
       ~subtypes:[ Aura ]
-      ~spell:(Permanent_aura { enchant = `Target_creature_land_or_planeswalker })
+      ~spell:
+        (Permanent_aura
+           { enchant = `Permanent (Object_filter.Or [ Has_type Creature; Has_type Land; Planeswalker ]) })
       ~statics:[ Imprisoned_in_the_moon_aura ]
   ; base_def
       ~coverage:Full
       "Lunar Convocation"
       ~triggers:
         [ trig ~label:"Lunar Convocation end step" ~condition:Controller_gained_life
-            On_your_end_step (Each_opp_loses_life 1)
+            (Trigger_event.Step_begins (End_step, You)) (Each_opp_loses_life 1)
         ; trig ~label:"Lunar Convocation Bat" ~condition:Controller_gained_and_lost_life
-            On_your_end_step
+            (Trigger_event.Step_begins (End_step, You))
             (Create_tokens { token = Token_spec.bat_1_1_flying; count = 1; recipient = `Controller })
         ]
       ~activated:
@@ -2931,7 +3089,7 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Oath of Lieges land fetch"
-            On_each_upkeep
+            (Trigger_event.Step_begins (Upkeep, Any))
             Oath_land
         ]
   ; base_def
@@ -2939,8 +3097,13 @@ let all_card_defs : Card_def.t list =
       "Ophidian Eye"
       ~extra_keywords:[ Flash ]
       ~subtypes:[ Aura ]
-      ~spell:(Permanent_aura { enchant = `Target_creature })
-      ~triggers:[ trig ~label:"Ophidian Eye draw" On_enchanted_deals_damage_to_opp (May (Draw 1)) ]
+      ~spell:(Permanent_aura { enchant = `Creature Object_filter.Any })
+      ~triggers:
+        [ trig
+            ~label:"Ophidian Eye draw"
+            (Trigger_event.damage Attached_to_source (Player Opponent))
+            (May (Draw 1))
+        ]
   ; base_def
       ~coverage:Full
       "Phyrexian Reclamation"
@@ -2948,34 +3111,38 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Return creature from GY"
             ~cost:{ Activation_cost.empty with mana = mc ~generic:1 [ B ]; pay_life = 2 }
-            (Return_gy_card_to_hand `Target_own_gy_creature)
+            (Return_gy_card_to_hand (`Own_gy_permanent (Object_filter.Has_type Creature)))
         ]
   ; base_def
       ~coverage:Full
       "Polluted Bonds"
       (* CR 609.3. The gain is independent of whether the opponent can lose life. *)
-      ~triggers:[ trig ~label:"Polluted Bonds drain 2" On_etb_opp_land
+      ~triggers:[ trig ~label:"Polluted Bonds drain 2" (Trigger_event.enters ~controller:Opponent (Has_type Land))
                     (Sequence [ Affected_player_loses_life 2; Gain_life 2 ]) ]
   ; base_def ~coverage:Full "Propaganda" ~statics:[ Attack_tax_fixed 2 ]
   ; base_def
       ~coverage:Full
       "Repercussion"
-      ~triggers:[ trig ~label:"Repercussion redirect" On_creature_dealt_damage Repercussion_damage ]
+      ~triggers:[ trig ~label:"Repercussion redirect" (Trigger_event.damage_received Any) Repercussion_damage ]
   ; base_def
       ~coverage:Full
       "Sanguine Bond"
       ~triggers:
-        [ trig ~label:"Sanguine Bond drain" On_you_gain_life (Target_player_loses_life (`Opponent_player, -2)) ]
+        [ trig
+            ~label:"Sanguine Bond drain"
+            (Trigger_event.Life_change (You, `Gain))
+            (Target_player_loses_life (`Player Player_rel.Opponent, -2))
+        ]
   ; base_def
       ~coverage:Full
       "Sigil of Sleep"
       ~subtypes:[ Aura ]
-      ~spell:(Permanent_aura { enchant = `Target_creature })
+      ~spell:(Permanent_aura { enchant = `Creature Object_filter.Any })
       ~triggers:
         [ trig
             ~label:"Sigil of Sleep bounce"
-            On_enchanted_deals_damage_to_player
-            (Bounce_target `Target_creature)
+            (Trigger_event.damage Attached_to_source (Affected Any))
+            (Bounce_target (`Creature (Controlled_by Affected_player)))
         ]
   ; base_def
       ~coverage:Full
@@ -2984,17 +3151,18 @@ let all_card_defs : Card_def.t list =
         [ trig
             ~label:"Smothering Tithe"
             ~optional_payment:(Affected_player_may_pay_to_prevent 2)
-            On_opp_draws
+            (Trigger_event.Draw_card (Opponent, None))
             (Create_tokens { token = Token_spec.treasure; count = 1; recipient = `Controller })
         ]
   ; base_def ~coverage:Full "Sphere of Safety" ~statics:[ Attack_tax_per_enchantment ]
   ; base_def
       ~coverage:Full
       "Struggle for Project Purity"
+      ~statics:[ Choose_faction_on_entry ]
       ~triggers:
         [ trig
             ~label:"Struggle for Project Purity Brotherhood"
-            On_your_upkeep
+            (Trigger_event.Step_begins (Upkeep, You))
             Brotherhood
         ]
   ; base_def
@@ -3002,18 +3170,29 @@ let all_card_defs : Card_def.t list =
       "Trouble in Pairs"
       ~statics:[ Skip_opp_extra_turns ]
       ~triggers:
-        [ trig ~label:"Trouble in Pairs (2nd draw)" On_opp_draws_second_card (Draw 1)
-        ; trig ~label:"Trouble in Pairs (2nd spell)" On_opp_casts_second_spell (Draw 1)
-        ; trig ~label:"Trouble in Pairs (2+ attackers)" On_opp_attacks_you_with_two_or_more (Draw 1)
+        [ trig ~label:"Trouble in Pairs (2nd draw)" (Trigger_event.Draw_card (Opponent, Some 2)) (Draw 1)
+        ; trig
+            ~label:"Trouble in Pairs (2nd spell)"
+            (Trigger_event.cast ~caster:Opponent ~nth_this_turn:2 Any)
+            (Draw 1)
+        ; trig
+            ~label:"Trouble in Pairs (2+ attackers)"
+            (Trigger_event.attacks ~player:Opponent ~defending:You ~minimum:2 ())
+            (Draw 1)
         ]
   ; base_def
       ~coverage:Full
       "Unstoppable Plan"
-      ~triggers:[ trig ~label:"Unstoppable Plan untap" On_your_end_step Untap_all_own_nonlands ]
+      ~triggers:
+        [ trig
+            ~label:"Unstoppable Plan untap"
+            (Trigger_event.Step_begins (End_step, You))
+            Untap_all_own_nonlands
+        ]
   ; base_def
       ~coverage:Full
       "Wound Reflection"
-      ~triggers:[ trig ~label:"Wound Reflection" On_each_end_step Wound_reflection_end_step ]
+      ~triggers:[ trig ~label:"Wound Reflection" (Trigger_event.Step_begins (End_step, Any)) Wound_reflection_end_step ]
   (* Classic CR Layer & Replacement test staples *)
   ; base_def ~coverage:Full "Blood Moon" ~statics:[ Blood_moon_nonbasics_mountains ]
   ; base_def ~coverage:Full "Magus of the Moon"
@@ -3025,13 +3204,13 @@ let all_card_defs : Card_def.t list =
       ~extra_keywords:[ Flash ]
       ~statics:[ Dress_down_remove_abilities ]
       ~triggers:
-        [ trig ~label:"Dress Down — draw" On_etb_self (Draw 1)
-        ; trig ~label:"Dress Down — sacrifice" On_each_end_step Sacrifice_self
+        [ trig ~label:"Dress Down — draw" (Trigger_event.enters Self) (Draw 1)
+        ; trig ~label:"Dress Down — sacrifice" (Trigger_event.Step_begins (End_step, Any)) Sacrifice_self
         ]
   ; base_def ~coverage:Full "Rest in Peace"
       ~statics:[ Rest_in_peace_exile_gy ]
-      ~triggers:[ trig ~label:"Rest in Peace exile all graveyards" On_etb_self Exile_all_gy ]
-  ; base_def ~coverage:Full "Boomerang" ~spell:(Resolve (Bounce_target `Target_permanent))
+      ~triggers:[ trig ~label:"Rest in Peace exile all graveyards" (Trigger_event.enters Self) Exile_all_gy ]
+  ; base_def ~coverage:Full "Boomerang" ~spell:(Resolve (Bounce_target (`Permanent Object_filter.Any)))
 
   (* ==================== CREATURES ==================== *)
   ; base_def
@@ -3040,7 +3219,7 @@ let all_card_defs : Card_def.t list =
       ~subtypes:[ Creature_type "Elemental" ]
       ~triggers:
         [ trig ~label:"Runaway Steam-Kin" ~condition:(Self_has_fewer_than_counters (Plus_one, 3))
-            On_you_cast_red_spell (Add_counters_self (Plus_one, 1)) ]
+            (Trigger_event.cast (Has_color R)) (Add_counters_self (Plus_one, 1)) ]
       ~activated:
         [ act ~label:"Remove three +1/+1 counters to add {R}{R}{R}"
             ~cost:{ Activation_cost.empty with remove_counters = Some (Plus_one, 3) }
@@ -3053,7 +3232,7 @@ let all_card_defs : Card_def.t list =
       "Third Path Iconoclast"
       ~subtypes:[ Creature_type "Human"; Creature_type "Monk" ]
       ~triggers:
-        [ trig ~label:"Third Path Iconoclast" On_you_cast_noncreature
+        [ trig ~label:"Third Path Iconoclast" (Trigger_event.cast (Not (Has_type Creature)))
             (Create_tokens
                { token = { Token_spec.servo_1_1 with name = "Soldier Token"
                          ; subtypes = [ Artifact_creature_type "Soldier" ] }
@@ -3066,7 +3245,7 @@ let all_card_defs : Card_def.t list =
       "Thought Monitor"
       ~subtypes:[ Creature_type "Construct" ]
       ~extra_keywords:[ Flying; Affinity_for_artifacts ]
-      ~triggers:[ trig ~label:"Thought Monitor" On_etb_self (Draw 2) ]
+      ~triggers:[ trig ~label:"Thought Monitor" (Trigger_event.enters Self) (Draw 2) ]
   ; base_def
       ~coverage:Full
       "The Gaffer"
@@ -3075,7 +3254,7 @@ let all_card_defs : Card_def.t list =
         [ trig
             ~label:"The Gaffer"
             ~condition:Controller_gained_three_life
-            On_each_end_step
+            (Trigger_event.Step_begins (End_step, Any))
             (Draw 1)
         ]
   ; base_def
@@ -3087,7 +3266,7 @@ let all_card_defs : Card_def.t list =
         [ trig
             ~label:"Indulging Patrician"
             ~condition:Controller_gained_three_life
-            On_your_end_step
+            (Trigger_event.Step_begins (End_step, You))
             (Each_opp_loses_life 3)
         ]
   ; base_def
@@ -3095,7 +3274,11 @@ let all_card_defs : Card_def.t list =
       "Gelectrode"
       ~subtypes:[ Creature_type "Weird" ]
       ~triggers:
-        [ trig ~label:"Untap Gelectrode" On_you_cast_instant_or_sorcery (May Untap_self) ]
+        [ trig
+            ~label:"Untap Gelectrode"
+            (Trigger_event.cast (Or [ Has_type Instant; Has_type Sorcery ]))
+            (May Untap_self)
+        ]
       ~activated:[ ping ]
   ; base_def
       ~coverage:Full
@@ -3106,7 +3289,7 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Ancient Stone Idol Construct token"
-            On_dies_self
+            (Trigger_event.Dies Self)
             (Create_tokens
                { token = Token_spec.construct_6_12_trample; count = 1; recipient = `Controller })
         ]
@@ -3114,19 +3297,24 @@ let all_card_defs : Card_def.t list =
       ~coverage:Full
       "Archmage Emeritus"
       ~subtypes:[ Creature_type "Human"; Creature_type "Wizard" ]
-      ~triggers:[ trig ~label:"Archmage Emeritus Magecraft" On_magecraft (Draw 1) ]
+      ~triggers:
+        [ trig
+            ~label:"Archmage Emeritus Magecraft"
+            (Trigger_event.cast ~include_copies:true (Or [ Has_type Instant; Has_type Sorcery ]))
+            (Draw 1)
+        ]
   ; base_def
       ~coverage:Full
       "Astarion, the Decadent"
       ~subtypes:[ Creature_type "Vampire"; Creature_type "Elf"; Creature_type "Rogue" ]
       ~extra_keywords:[ Deathtouch; Lifelink ]
-      ~triggers:[ trig ~label:"Astarion end step" On_your_end_step Astarion_end_step ]
+      ~triggers:[ trig ~label:"Astarion end step" (Trigger_event.Step_begins (End_step, You)) Astarion_end_step ]
   ; base_def
       ~coverage:Full
       "Baleful Strix"
       ~subtypes:[ Creature_type "Bird" ]
       ~extra_keywords:[ Flying; Deathtouch ]
-      ~triggers:[ trig ~label:"Baleful Strix ETB" On_etb_self (Draw 1) ]
+      ~triggers:[ trig ~label:"Baleful Strix ETB" (Trigger_event.enters Self) (Draw 1) ]
   ; base_def
       ~coverage:Full
       "Bazaar Trader"
@@ -3159,7 +3347,7 @@ let all_card_defs : Card_def.t list =
                 (Impulse_exile { count = 2; until_next_turn = false })
             ]
         })
-      ~triggers:[ trig ~label:"Birgi red mana" On_you_cast_any_spell (Add_persistent_red 1) ]
+      ~triggers:[ trig ~label:"Birgi red mana" (Trigger_event.cast Any) (Add_persistent_red 1) ]
   (* Back face verified via Scryfall MH3 #243:
      https://scryfall.com/card/mh3/243/boggart-trawler-boggart-bog
      "As this land enters, you may pay 3 life. If you don't, it enters tapped. {T}: Add {B}." *)
@@ -3168,7 +3356,12 @@ let all_card_defs : Card_def.t list =
       "Boggart Trawler"
       ~subtypes:[ Creature_type "Goblin" ]
       ~faces:(mana_land_face "Boggart Bog" B `Pay_three)
-      ~triggers:[ trig ~label:"Boggart Trawler exile GY" On_etb_self (Exile_target_gy `Any_player) ]
+      ~triggers:
+        [ trig
+            ~label:"Boggart Trawler exile GY"
+            (Trigger_event.enters Self)
+            (Exile_target_gy (`Player Player_rel.Any))
+        ]
   ; base_def
       ~coverage:Full
       "Chandra's Incinerator"
@@ -3178,8 +3371,8 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Chandra's Incinerator burn"
-            On_noncombat_damage_to_opp
-            (Deal_damage_to_target (`Target_creature_or_planeswalker, (-1)))
+            (Trigger_event.damage ~kind:Noncombat (Controlled_by You) (Affected Opponent))
+            (Deal_damage_to_target (`Damageable_permanent (Controlled_by Affected_player), -1))
         ]
   ; base_def
       ~coverage:Full
@@ -3196,7 +3389,8 @@ let all_card_defs : Card_def.t list =
       "Consecrated Sphinx"
       ~subtypes:[ Creature_type "Sphinx" ]
       ~extra_keywords:[ Flying ]
-      ~triggers:[ trig ~label:"Consecrated Sphinx draw 2" On_opp_draws (May (Draw 2)) ]
+      ~triggers:
+        [ trig ~label:"Consecrated Sphinx draw 2" (Trigger_event.Draw_card (Opponent, None)) (May (Draw 2)) ]
   ; base_def
       ~coverage:Full
       "Coruscation Mage"
@@ -3205,7 +3399,11 @@ let all_card_defs : Card_def.t list =
          spell's cost, including when cast without paying that cost. *)
       ~additional_costs:[ Offspring (mc ~generic:2 []) ]
       ~triggers:
-        [ trig ~label:"Coruscation Mage ping" On_you_cast_noncreature (Deal_damage_each_opponent 1) ]
+        [ trig
+            ~label:"Coruscation Mage ping"
+            (Trigger_event.cast (Not (Has_type Creature)))
+            (Deal_damage_each_opponent 1)
+        ]
   ; base_def
       ~coverage:Full
       "Coveted Falcon"
@@ -3219,7 +3417,7 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Coveted Falcon reclaim"
-            On_self_attacks
+            (Trigger_event.attacks ~attacker:Self ())
             Reclaim_owned_permanent
         ]
   ; base_def ~coverage:Full "Death's Shadow"
@@ -3231,7 +3429,11 @@ let all_card_defs : Card_def.t list =
       ~subtypes:[ Creature_type "Wall" ]
       ~extra_keywords:[ Defender ]
       ~triggers:
-        [ trig ~label:"Electrostatic Field ping" On_you_cast_instant_or_sorcery (Deal_damage_each_opponent 1) ]
+        [ trig
+            ~label:"Electrostatic Field ping"
+            (Trigger_event.cast (Or [ Has_type Instant; Has_type Sorcery ]))
+            (Deal_damage_each_opponent 1)
+        ]
   ; base_def
       ~coverage:Full
       "Elenda, Saint of Dusk"
@@ -3243,7 +3445,7 @@ let all_card_defs : Card_def.t list =
       "Emry, Lurker of the Loch"
       ~subtypes:[ Creature_type "Merfolk"; Creature_type "Wizard" ]
       ~extra_keywords:[ Affinity_for_artifacts ]
-      ~triggers:[ trig ~label:"Emry mill 4" On_etb_self (Mill_self 4) ]
+      ~triggers:[ trig ~label:"Emry mill 4" (Trigger_event.enters Self) (Mill_self 4) ]
       ~activated:
         [ act
             ~label:"Enable casting GY artifact"
@@ -3255,22 +3457,29 @@ let all_card_defs : Card_def.t list =
       "Erebor Flamesmith"
       ~subtypes:[ Creature_type "Dwarf"; Creature_type "Artificer" ]
       ~triggers:
-        [ trig ~label:"Erebor Flamesmith ping" On_you_cast_instant_or_sorcery (Deal_damage_each_opponent 1) ]
+        [ trig
+            ~label:"Erebor Flamesmith ping"
+            (Trigger_event.cast (Or [ Has_type Instant; Has_type Sorcery ]))
+            (Deal_damage_each_opponent 1)
+        ]
   ; base_def
       ~coverage:Full
       "Exemplar of Light"
       ~subtypes:[ Creature_type "Angel" ]
       ~extra_keywords:[ Flying ]
       ~triggers:
-        [ trig ~label:"Exemplar +1/+1 counter" On_you_gain_life (Add_counters_self (Plus_one, 1))
-        ; trig ~label:"Exemplar draw" ~once_per_turn:true On_counter_put_on_self (Draw 1)
+        [ trig
+            ~label:"Exemplar +1/+1 counter"
+            (Trigger_event.Life_change (You, `Gain))
+            (Add_counters_self (Plus_one, 1))
+        ; trig ~label:"Exemplar draw" ~once_per_turn:true (Trigger_event.Counter_added Self) (Draw 1)
         ]
   ; base_def
       ~coverage:Full
       "Faerie Mastermind"
       ~subtypes:[ Creature_type "Faerie"; Creature_type "Rogue" ]
       ~extra_keywords:[ Flash; Flying ]
-      ~triggers:[ trig ~label:"Faerie Mastermind draw" On_opp_draws_second_card (Draw 1) ]
+      ~triggers:[ trig ~label:"Faerie Mastermind draw" (Trigger_event.Draw_card (Opponent, Some 2)) (Draw 1) ]
       ~activated:
         [ act
             ~label:"Each player draws"
@@ -3282,15 +3491,25 @@ let all_card_defs : Card_def.t list =
       "Firebrand Archer"
       ~subtypes:[ Creature_type "Human"; Creature_type "Archer" ]
       ~triggers:
-        [ trig ~label:"Firebrand Archer ping" On_you_cast_noncreature (Deal_damage_each_opponent 1) ]
+        [ trig
+            ~label:"Firebrand Archer ping"
+            (Trigger_event.cast (Not (Has_type Creature)))
+            (Deal_damage_each_opponent 1)
+        ]
   ; base_def
       ~coverage:Full
       "Ghyrson Starn, Kelermorph"
       ~subtypes:[ Creature_type "Tyranid"; Creature_type "Human" ]
       ~extra_keywords:[ Ward 2 ]
       ~triggers:
-        [ trig ~label:"Three Autostubs (+2 dmg)" On_source_deals_exact_1_damage (Deal_damage_to_event_subject 2) ]
-  ; base_def ~coverage:Full "Goblin Electromancer"
+        [ trig
+            ~label:"Three Autostubs (+2 dmg)"
+            (Trigger_event.damage ~exact_amount:1 (And [ Not Self; Controlled_by You ]) Any_recipient)
+            (Deal_damage_to_event_subject 2)
+        ]
+  ; base_def
+      ~coverage:Full
+      "Goblin Electromancer"
       ~subtypes:[ Creature_type "Goblin"; Creature_type "Wizard" ]
       ~statics:[ Cost_reduction_instants_sorceries 1 ]
   ; base_def
@@ -3298,30 +3517,39 @@ let all_card_defs : Card_def.t list =
       "Goblin Sharpshooter"
       ~subtypes:[ Creature_type "Goblin" ]
       ~statics:[ Doesnt_untap_in_untap_step ]
-      ~triggers:[ trig ~label:"Goblin Sharpshooter untap" On_dies_any_creature Untap_self ]
+      ~triggers:[ trig ~label:"Goblin Sharpshooter untap" (Trigger_event.Dies (Has_type Creature)) Untap_self ]
       ~activated:[ ping ]
   ; base_def
       ~coverage:Full
       "Golbez, Crystal Collector"
       ~subtypes:[ Creature_type "Human"; Creature_type "Wizard" ]
       ~triggers:
-        [ trig ~label:"Golbez surveil 1" On_etb_own_artifact (Surveil 1)
-        ; trig ~label:"Golbez end step"
-            ~condition:Controller_controls_four_or_more_artifacts On_your_end_step Golbez_end_step
+        [ trig
+            ~label:"Golbez surveil 1"
+            (Trigger_event.enters ~controller:You (Has_type Artifact))
+            (Surveil 1)
+        ; trig
+            ~label:"Golbez end step"
+            ~condition:Controller_controls_four_or_more_artifacts
+            (Trigger_event.Step_begins (End_step, You))
+            Golbez_end_step
         ]
   ; base_def
       ~coverage:Full
       "Gray Merchant of Asphodel"
       ~subtypes:[ Creature_type "Zombie" ]
-      ~triggers:[ trig ~label:"Gray Merchant devotion drain" On_etb_self Gray_merchant_drain ]
+      ~triggers:[ trig ~label:"Gray Merchant devotion drain" (Trigger_event.enters Self) Gray_merchant_drain ]
   ; base_def
       ~coverage:Full
       "Haliya, Guided by Light"
       ~subtypes:[ Creature_type "Human"; Creature_type "Soldier" ]
       ~alt_costs:[ Warp (mc [ W ]) ]
       ~triggers:
-        [ trig ~label:"Haliya gain 1 life" On_etb_own_creature_or_artifact (Gain_life 1)
-        ; trig ~label:"Haliya end step draw" On_your_end_step Haliya_end_step
+        [ trig
+            ~label:"Haliya gain 1 life"
+            (Trigger_event.enters ~controller:You (Or [ Has_type Creature; Has_type Artifact ]))
+            (Gain_life 1)
+        ; trig ~label:"Haliya end step draw" (Trigger_event.Step_begins (End_step, You)) Haliya_end_step
         ]
   ; base_def
       ~coverage:Full
@@ -3333,8 +3561,9 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Heliod return enchantment"
-            On_etb_self
-            (Return_gy_card_to_hand `Target_own_gy_enchantment)
+            (Trigger_event.enters Self)
+            (Return_gy_card_to_hand
+               (`Own_gy_permanent (And [ Has_type Enchantment; Not (Has_subtype (Creature_type "God")) ])))
         ]
   ; base_def
       ~coverage:Full
@@ -3354,12 +3583,15 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Imotekh create two 2/2 Necrons"
-            On_artifact_leaves_your_gy
+            (Trigger_event.Graveyard_move (`Leaving, You, Has_type Artifact))
             (Create_tokens { token = Token_spec.necron_2_2; count = 2; recipient = `Controller })
         ; trig
             ~label:"Imotekh Grand Strategist"
-            On_your_begin_combat
-            (Sequence [ Pump_target_eot (`Target_own_creature, 2, 2); Grant_menace ])
+            (Trigger_event.Step_begins (Begin_combat, You))
+            (let target : Target_spec.creature =
+               `Creature (And [ Controlled_by You; Has_type Artifact; Not Self ])
+             in
+             Sequence [ Pump_target_eot (target, 2, 2); Grant_menace target ])
         ]
   ; base_def
       ~coverage:Full
@@ -3368,22 +3600,33 @@ let all_card_defs : Card_def.t list =
       ~mana_cost_override:(mc ~generic:4 ~phyrexian:[ B; B; B ] [])
       ~extra_keywords:[ Lifelink ]
       ~statics:[ Krrik_phyrexian_black ]
-      ~triggers:[ trig ~label:"K'rrik +1/+1" On_you_cast_black_spell (Add_counters_self (Plus_one, 1)) ]
+      ~triggers:
+        [ trig ~label:"K'rrik +1/+1" (Trigger_event.cast (Has_color B)) (Add_counters_self (Plus_one, 1)) ]
   ; base_def
       ~coverage:Full
       "Kambal, Consul of Allocation"
       ~subtypes:[ Creature_type "Human"; Creature_type "Advisor" ]
-      ~triggers:[ trig ~label:"Kambal drain 2" On_opp_casts_noncreature (Drain_affected_player 2) ]
+      ~triggers:
+        [ trig
+            ~label:"Kambal drain 2"
+            (Trigger_event.cast ~caster:Opponent (Not (Has_type Creature)))
+            (Drain_affected_player 2)
+        ]
   ; base_def
       ~coverage:Full
       "Kami of the Crescent Moon"
       ~subtypes:[ Creature_type "Spirit" ]
-      ~triggers:[ trig ~label:"Kami draw" On_each_draw_step (Affected_player_draws 1) ]
+      ~triggers:[ trig ~label:"Kami draw" (Trigger_event.Step_begins (Draw, Any)) (Affected_player_draws 1) ]
   ; base_def
       ~coverage:Full
       "Karlov of the Ghost Council"
       ~subtypes:[ Creature_type "Spirit"; Creature_type "Advisor" ]
-      ~triggers:[ trig ~label:"Karlov +2/+2 counters" On_you_gain_life (Add_counters_self (Plus_one, 2)) ]
+      ~triggers:
+        [ trig
+            ~label:"Karlov +2/+2 counters"
+            (Trigger_event.Life_change (You, `Gain))
+            (Add_counters_self (Plus_one, 2))
+        ]
       ~activated:
         [ act
             ~label:"Exile target creature"
@@ -3392,19 +3635,24 @@ let all_card_defs : Card_def.t list =
                 mana = mc [ W; B ]
               ; remove_counters = Some (Plus_one, 6)
               }
-            (Exile_target `Target_creature)
+            (Exile_target (`Creature Object_filter.Any))
         ]
   ; base_def
       ~coverage:Full
       "Kessig Flamebreather"
       ~subtypes:[ Creature_type "Human"; Creature_type "Shaman" ]
       ~triggers:
-        [ trig ~label:"Kessig Flamebreather ping" On_you_cast_noncreature (Deal_damage_each_opponent 1) ]
+        [ trig
+            ~label:"Kessig Flamebreather ping"
+            (Trigger_event.cast (Not (Has_type Creature)))
+            (Deal_damage_each_opponent 1)
+        ]
   ; base_def
       ~coverage:Full
       "Khârn the Betrayer"
+      ~statics:[ Must_attack; Must_block; Prevent_damage_and_donate ]
       ~subtypes:[ Creature_type "Astartes"; Creature_type "Berserker" ]
-      ~triggers:[ trig ~label:"Khârn Sigil of Corruption" On_lose_control_of_self (Draw 2) ]
+      ~triggers:[ trig ~label:"Khârn Sigil of Corruption" (Trigger_event.Lose_control Self) (Draw 2) ]
   ; base_def
       ~coverage:Full
       "Kwain, Itinerant Meddler"
@@ -3421,14 +3669,21 @@ let all_card_defs : Card_def.t list =
       ~subtypes:[ Creature_type "Thopter" ]
       ~extra_keywords:[ Flash; Flying ]
       ~statics:[ Grant_flash_to_artifacts_colorless ]
-      ~triggers:[ trig ~label:"Liberator grow" ~condition:Self_power_below_mana_spent On_you_cast_any_spell (Add_counters_self (Plus_one, 1)) ]
+      ~triggers:
+        [ trig
+            ~label:"Liberator grow"
+            ~condition:Self_power_below_mana_spent
+            (Trigger_event.cast Any)
+            (Add_counters_self (Plus_one, 1))
+        ]
   ; base_def
       ~coverage:Full
       "Liesa, Shroud of Dusk"
       ~subtypes:[ Creature_type "Angel" ]
       ~extra_keywords:[ Flying; Lifelink ]
       ~statics:[ Liesa_commander_life_tax ]
-      ~triggers:[ trig ~label:"Liesa spell tax" On_any_player_casts_spell (Affected_player_loses_life 2) ]
+      ~triggers:
+        [ trig ~label:"Liesa spell tax" (Trigger_event.cast ~caster:Any Any) (Affected_player_loses_life 2) ]
   ; base_def
       ~coverage:Full
       "Loran of the Third Path"
@@ -3437,9 +3692,12 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Loran destroy artifact/enchantment"
-            On_etb_self
+            (Trigger_event.enters Self)
             (Up_to_one_target
-               (Destroy_target { target = `Target_artifact_or_enchantment; cant_regenerate = false }))
+               (Destroy_target
+                  { target = `Permanent (Object_filter.Or [ Has_type Artifact; Has_type Enchantment ])
+                  ; cant_regenerate = false
+                  }))
         ]
       ~activated:
         [ act
@@ -3454,7 +3712,7 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Lotho Treasure"
-            On_any_player_casts_second_spell
+            (Trigger_event.cast ~caster:Any ~nth_this_turn:2 Any)
             (Sequence
                [ Lose_life 1
                ; Create_tokens { token = Token_spec.treasure; count = 1; recipient = `Controller }
@@ -3483,22 +3741,28 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Necron Deathmark destroy + mill 3"
-            On_etb_self
+            (Trigger_event.enters Self)
             (Deathmark None)
         ]
   ; base_def
       ~coverage:Full
       "Nelly Borca, Impulsive Accuser"
+      ~statics:[ Opponent_combat_draw ]
       ~subtypes:[ Creature_type "Human"; Creature_type "Detective" ]
       ~extra_keywords:[ Vigilance ]
       ~triggers:
-        [ trig ~label:"Nelly Borca suspect & goad" On_self_attacks Nelly_borca_attack ]
+        [ trig ~label:"Nelly Borca suspect & goad" (Trigger_event.attacks ~attacker:Self ()) Nelly_borca_attack ]
   ; base_def
       ~coverage:Full
       "Niv-Mizzet, Ghost Counsel"
       ~subtypes:[ Creature_type "Spirit"; Creature_type "Dragon" ]
       ~extra_keywords:[ Flying ]
-      ~triggers:[ trig ~label:"Niv-Mizzet life-to-cards" On_you_gain_life Niv_mizzet_pay_life_draw ]
+      ~triggers:
+        [ trig
+            ~label:"Niv-Mizzet life-to-cards"
+            (Trigger_event.Life_change (You, `Gain))
+            Niv_mizzet_pay_life_draw
+        ]
       ~activated:
         [ act
             ~label:"Each opponent loses 1, you gain 1"
@@ -3517,14 +3781,14 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Pinnacle Monk return spell"
-            On_etb_self
-            (Return_gy_card_to_hand `Target_own_gy_instant_or_sorcery)
+            (Trigger_event.enters Self)
+            (Return_gy_card_to_hand (`Own_gy_card (Object_filter.Or [ Has_type Instant; Has_type Sorcery ])))
         ]
   ; base_def
       ~coverage:Full
       "Psychic Frog"
       ~subtypes:[ Creature_type "Frog" ]
-      ~triggers:[ trig ~label:"Psychic Frog draw" On_self_combat_damage_to_player (Draw 1) ]
+      ~triggers:[ trig ~label:"Psychic Frog draw" (Trigger_event.damage ~kind:Combat Self (Player Any)) (Draw 1) ]
       ~activated:
         [ act
             ~label:"Discard: +1/+1 counter"
@@ -3540,13 +3804,20 @@ let all_card_defs : Card_def.t list =
       "Psychosis Crawler"
       ~subtypes:[ Creature_type "Phyrexian"; Creature_type "Horror" ]
       ~statics:[ Psychosis_crawler_cda ]
-      ~triggers:[ trig ~label:"Psychosis Crawler drain" On_you_draw (Each_opp_loses_life 1) ]
+      ~triggers:
+        [ trig ~label:"Psychosis Crawler drain" (Trigger_event.Draw_card (You, None)) (Each_opp_loses_life 1)
+        ]
   ; base_def
       ~coverage:Full
       "Razorkin Needlehead"
       ~subtypes:[ Creature_type "Human"; Creature_type "Assassin" ]
       ~statics:[ Razorkin_first_strike_your_turn ]
-      ~triggers:[ trig ~label:"Razorkin Needlehead ping" On_opp_draws (Deal_damage_to_affected_player 1) ]
+      ~triggers:
+        [ trig
+            ~label:"Razorkin Needlehead ping"
+            (Trigger_event.Draw_card (Opponent, None))
+            (Deal_damage_to_affected_player 1)
+        ]
   ; base_def
       ~coverage:Full
       "Sai, Master Thopterist"
@@ -3554,7 +3825,7 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Sai Thopter token"
-            On_you_cast_artifact
+            (Trigger_event.cast (Has_type Artifact))
             (Create_tokens { token = Token_spec.thopter_1_1; count = 1; recipient = `Controller })
         ]
       ~activated:
@@ -3568,8 +3839,14 @@ let all_card_defs : Card_def.t list =
       "Scrawling Crawler"
       ~subtypes:[ Creature_type "Phyrexian"; Creature_type "Construct" ]
       ~triggers:
-        [ trig ~label:"Scrawling Crawler upkeep draw" On_your_upkeep (Each_player_draws 1)
-        ; trig ~label:"Scrawling Crawler draw ping" On_opp_draws (Affected_player_loses_life 1)
+        [ trig
+            ~label:"Scrawling Crawler upkeep draw"
+            (Trigger_event.Step_begins (Upkeep, You))
+            (Each_player_draws 1)
+        ; trig
+            ~label:"Scrawling Crawler draw ping"
+            (Trigger_event.Draw_card (Opponent, None))
+            (Affected_player_loses_life 1)
         ]
   ; base_def
       ~coverage:Full
@@ -3586,13 +3863,20 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Sorin of House Markov"
+      ~triggers:[ trig ~label:"Transform Sorin" ~condition:Controller_gained_three_life
+                    (Trigger_event.Step_begins (Postcombat_main, You)) Sorin_transform ]
       ~subtypes:[ Creature_type "Human"; Creature_type "Noble" ]
       ~extra_keywords:[ Lifelink; Extort ]
   ; base_def
       ~coverage:Full
       "Soul Warden"
       ~subtypes:[ Creature_type "Human"; Creature_type "Cleric" ]
-      ~triggers:[ trig ~label:"Soul Warden gain 1" On_etb_other_creature (Gain_life 1) ]
+      ~triggers:
+        [ trig
+            ~label:"Soul Warden gain 1"
+            (Trigger_event.enters (And [ Has_type Creature; Not Self ]))
+            (Gain_life 1)
+        ]
   ; base_def
       ~coverage:Full
       "Stiltzkin, Moogle Merchant"
@@ -3612,7 +3896,7 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Storm-Kiln Artist Treasure"
-            On_magecraft
+            (Trigger_event.cast ~include_copies:true (Or [ Has_type Instant; Has_type Sorcery ]))
             (Create_tokens { token = Token_spec.treasure; count = 1; recipient = `Controller })
         ]
   ; base_def
@@ -3620,24 +3904,31 @@ let all_card_defs : Card_def.t list =
       "Suture Priest"
       ~subtypes:[ Creature_type "Phyrexian"; Creature_type "Cleric" ]
       ~triggers:
-        [ trig ~label:"Suture Priest gain 1" On_etb_another_own_creature (May (Gain_life 1))
-        ; trig ~label:"Suture Priest opp loses 1" On_etb_opp_creature (May (Affected_player_loses_life 1))
+        [ trig
+            ~label:"Suture Priest gain 1"
+            (Trigger_event.enters ~controller:You (And [ Has_type Creature; Not Self ]))
+            (May (Gain_life 1))
+        ; trig
+            ~label:"Suture Priest opp loses 1"
+            (Trigger_event.enters ~controller:Opponent (Has_type Creature))
+            (May (Affected_player_loses_life 1))
         ]
   ; base_def
       ~coverage:Full
       "Tandem Lookout"
+      ~statics:[ Paired_damage_draw ]
       ~subtypes:[ Creature_type "Human"; Creature_type "Scout" ]
       ~extra_keywords:[ Soulbond ]
-      ~triggers:[ trig ~label:"Soulbond" On_etb_self (Soulbond_pair None) ]
+      ~triggers:[ trig ~label:"Soulbond" (Trigger_event.enters Self) (Soulbond_pair None) ]
   ; base_def
       ~coverage:Full
       "The Council of Four"
       ~subtypes:[ Creature_type "Human"; Creature_type "Noble" ]
       ~triggers:
-        [ trig ~label:"Council of Four draw" On_any_player_draws_second_card (Draw 1)
+        [ trig ~label:"Council of Four draw" (Trigger_event.Draw_card (Active_player, Some 2)) (Draw 1)
         ; trig
             ~label:"Council of Four Knight"
-            On_any_player_casts_second_spell
+            (Trigger_event.cast ~caster:Any ~nth_this_turn:2 Any)
             (Create_tokens { token = Token_spec.knight_2_2; count = 1; recipient = `Controller })
         ]
   ; base_def
@@ -3648,9 +3939,9 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Locust God Insect token"
-            On_you_draw
+            (Trigger_event.Draw_card (You, None))
             (Create_tokens { token = Token_spec.insect_1_1_haste; count = 1; recipient = `Controller })
-        ; trig ~label:"Locust God return to hand" On_dies_self Schedule_locust
+        ; trig ~label:"Locust God return to hand" (Trigger_event.Dies Self) Schedule_locust
         ]
       ~activated:
         [ act
@@ -3675,7 +3966,12 @@ let all_card_defs : Card_def.t list =
       "Thermo-Alchemist"
       ~subtypes:[ Creature_type "Human"; Creature_type "Shaman" ]
       ~extra_keywords:[ Defender ]
-      ~triggers:[ trig ~label:"Thermo-Alchemist untap" On_you_cast_instant_or_sorcery Untap_self ]
+      ~triggers:
+        [ trig
+            ~label:"Thermo-Alchemist untap"
+            (Trigger_event.cast (Or [ Has_type Instant; Has_type Sorcery ]))
+            Untap_self
+        ]
       ~activated:
         [ act
             ~label:"Deal 1 damage to each opponent"
@@ -3687,19 +3983,28 @@ let all_card_defs : Card_def.t list =
       "Torrential Gearhulk"
       ~subtypes:[ Creature_type "Construct" ]
       ~extra_keywords:[ Flash ]
-      ~triggers:[ trig ~label:"Torrential Gearhulk cast instant" On_etb_self Torrential_gearhulk_etb ]
+      ~triggers:
+        [ trig ~label:"Torrential Gearhulk cast instant" (Trigger_event.enters Self) Torrential_gearhulk_etb ]
   ; base_def
       ~coverage:Full
       "Tribute Mage"
       ~subtypes:[ Creature_type "Human"; Creature_type "Wizard" ]
       ~triggers:
-        [ trig ~label:"Tribute Mage tutor MV 2 artifact" On_etb_self (Search_artifact_to_hand { max_mv = 2; exact_mv = true }) ]
+        [ trig
+            ~label:"Tribute Mage tutor MV 2 artifact"
+            (Trigger_event.enters Self)
+            (Search_artifact_to_hand { max_mv = 2; exact_mv = true })
+        ]
   ; base_def
       ~coverage:Full
       "Trinket Mage"
       ~subtypes:[ Creature_type "Human"; Creature_type "Wizard" ]
       ~triggers:
-        [ trig ~label:"Trinket Mage tutor MV <= 1 artifact" On_etb_self (Search_artifact_to_hand { max_mv = 1; exact_mv = false }) ]
+        [ trig
+            ~label:"Trinket Mage tutor MV <= 1 artifact"
+            (Trigger_event.enters Self)
+            (Search_artifact_to_hand { max_mv = 1; exact_mv = false })
+        ]
   ; base_def
       ~coverage:Full
       "Twenty-Toed Toad"
@@ -3708,16 +4013,21 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Twenty-Toed Toad grow & draw"
-            On_you_attack_with_two_or_more
+            (Trigger_event.attacks ~player:You ~minimum:2 ())
             (Sequence [ Add_counters_self (Plus_one, 1); Draw 1 ])
-        ; trig ~label:"Twenty-Toed Toad win check" On_self_attacks Toad_win
+        ; trig ~label:"Twenty-Toed Toad win check" (Trigger_event.attacks ~attacker:Self ()) Toad_win
         ]
   ; base_def
       ~coverage:Full
       "Unruly Catapult"
       ~subtypes:[ Creature_type "Construct" ]
       ~extra_keywords:[ Defender ]
-      ~triggers:[ trig ~label:"Unruly Catapult untap" On_you_cast_instant_or_sorcery Untap_self ]
+      ~triggers:
+        [ trig
+            ~label:"Unruly Catapult untap"
+            (Trigger_event.cast (Or [ Has_type Instant; Has_type Sorcery ]))
+            Untap_self
+        ]
       ~activated:
         [ act
             ~label:"Deal 1 damage to each opponent"
@@ -3734,8 +4044,8 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Urabrask ping + R"
-            On_you_cast_instant_or_sorcery
-            (Sequence [ Deal_damage_to_target (`Opponent_player, 1); Add_mana (Color R, 1) ])
+            (Trigger_event.cast (Or [ Has_type Instant; Has_type Sorcery ]))
+            (Sequence [ Deal_damage_to_target (`Player Player_rel.Opponent, 1); Add_mana (Color R, 1) ])
         ]
   ; base_def
       ~coverage:Full
@@ -3745,7 +4055,7 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Urza Construct token"
-            On_etb_self
+            (Trigger_event.enters Self)
             (Create_tokens { token = Token_spec.urza_construct; count = 1; recipient = `Controller })
         ]
       ~activated:
@@ -3760,12 +4070,12 @@ let all_card_defs : Card_def.t list =
       "Vilis, Broker of Blood"
       ~subtypes:[ Creature_type "Demon" ]
       ~extra_keywords:[ Flying ]
-      ~triggers:[ trig ~label:"Vilis draw on life loss" On_you_lose_life (Draw (-1)) ]
+      ~triggers:[ trig ~label:"Vilis draw on life loss" (Trigger_event.Life_change (You, `Lose)) (Draw (-1)) ]
       ~activated:
         [ act
             ~label:"Give creature -1/-1"
             ~cost:{ Activation_cost.empty with mana = mc [ B ]; pay_life = 2 }
-            (Pump_target_eot (`Target_creature, -1, -1))
+            (Pump_target_eot (`Creature Object_filter.Any, -1, -1))
         ]
   ; base_def
       ~coverage:Full
@@ -3783,7 +4093,7 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Vivi grow + ping"
-            On_you_cast_noncreature
+            (Trigger_event.cast (Not (Has_type Creature)))
             (Sequence [ Add_counters_self (Plus_one, 1); Deal_damage_each_opponent 1 ])
         ]
   ; base_def
@@ -3803,16 +4113,27 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Witch Enchanter destroy artifact/enchantment"
-            On_etb_self
-            (Destroy_target { target = `Target_opponent_artifact_or_enchantment; cant_regenerate = false })
+            (Trigger_event.enters Self)
+            (Destroy_target
+               { target =
+                   `Permanent
+                     (Object_filter.And
+                        [ Controlled_by Opponent; Or [ Has_type Artifact; Has_type Enchantment ] ])
+               ; cant_regenerate = false
+               })
         ]
   ; base_def
       ~coverage:Full
       "Witch of the Moors"
       ~subtypes:[ Creature_type "Human"; Creature_type "Warlock" ]
       ~extra_keywords:[ Deathtouch ]
-      ~triggers:[ trig ~label:"Witch of the Moors end step"
-                    ~condition:Controller_gained_life On_your_end_step Witch_of_the_moors_end_step ]
+      ~triggers:
+        [ trig
+            ~label:"Witch of the Moors end step"
+            ~condition:Controller_gained_life
+            (Trigger_event.Step_begins (End_step, You))
+            Witch_of_the_moors_end_step
+        ]
   ; base_def
       ~coverage:Full
       "Yes Man, Personal Securitron"
@@ -3820,7 +4141,7 @@ let all_card_defs : Card_def.t list =
       ~triggers:
         [ trig
             ~label:"Yes Man Soldiers"
-            On_ltb_self
+            (Trigger_event.Leaves_battlefield Self)
             Yes_man_soldiers
         ]
       ~activated:
@@ -3834,7 +4155,7 @@ let all_card_defs : Card_def.t list =
       ~coverage:Full
       "Zedruu the Greathearted"
       ~subtypes:[ Creature_type "Minotaur"; Creature_type "Monk" ]
-      ~triggers:[ trig ~label:"Zedruu upkeep" On_your_upkeep Zedruu_upkeep ]
+      ~triggers:[ trig ~label:"Zedruu upkeep" (Trigger_event.Step_begins (Upkeep, You)) Zedruu_upkeep ]
       ~activated:
         [ act
             ~label:"Donate target permanent to opponent"
@@ -3848,25 +4169,37 @@ let all_card_defs : Card_def.t list =
       ~coverage:Full
       "Spell Pierce"
       ~spell:
-        (Resolve (Counter_target_spell { target = `Target_noncreature_spell; unless_pay = Some 2; give_tokens = None; arcane_denial = false }))
+        (Resolve
+           (Counter_target_spell
+              { target = `Spell (Object_filter.Not (Has_type Creature))
+              ; unless_pay = Some 2
+              ; give_tokens = None
+              ; arcane_denial = false
+              }))
   ; base_def
       ~coverage:Full
       "An Offer You Can't Refuse"
       ~spell:
         (Resolve (Counter_target_spell
-           { target = `Target_noncreature_spell; unless_pay = None
+           { target = `Spell (Object_filter.Not (Has_type Creature)); unless_pay = None
            ; give_tokens = Some (Token_spec.treasure, 2)
            ; arcane_denial = false
            }))
   ; base_def
       ~coverage:Full
       "Anguished Unmaking"
-      ~spell:(Resolve (Sequence [ (Exile_target `Target_nonland_permanent); Lose_life 3 ]))
+      ~spell:(Resolve (Sequence [ (Exile_target (`Permanent (Object_filter.Not (Has_type Land)))); Lose_life 3 ]))
   ; base_def
       ~coverage:Full
       "Arcane Denial"
       ~spell:
-        (Resolve (Counter_target_spell { target = `Target_spell; unless_pay = None; give_tokens = None; arcane_denial = true }))
+        (Resolve
+           (Counter_target_spell
+              { target = `Spell Object_filter.Any
+              ; unless_pay = None
+              ; give_tokens = None
+              ; arcane_denial = true
+              }))
   ; base_def
       ~coverage:Full
       "Batwing Brume"
@@ -3876,7 +4209,7 @@ let all_card_defs : Card_def.t list =
       ~coverage:Full
       "Bitter Triumph"
       ~additional_costs:[ Pay_life_or_discard { life = 3 } ]
-      ~spell:(Resolve (Destroy_target { target = `Target_creature_or_planeswalker; cant_regenerate = false }))
+      ~spell:(Resolve (Destroy_target { target = `Damageable_permanent Object_filter.Any; cant_regenerate = false }))
   ; base_def
       ~coverage:Full
       "Brainstorm"
@@ -3898,17 +4231,23 @@ let all_card_defs : Card_def.t list =
       ~coverage:Full
       "Counterspell"
       ~spell:
-        (Resolve (Counter_target_spell { target = `Target_spell; unless_pay = None; give_tokens = None; arcane_denial = false }))
+        (Resolve
+           (Counter_target_spell
+              { target = `Spell Object_filter.Any
+              ; unless_pay = None
+              ; give_tokens = None
+              ; arcane_denial = false
+              }))
   ; base_def
       ~coverage:Full
       "Cyclonic Rift"
-      ~spell:(Resolve (Bounce_target `Target_opponent_nonland_permanent))
+      ~spell:(Resolve (Bounce_target (`Permanent (Object_filter.And [ Controlled_by Opponent; Not (Has_type Land) ]))))
       ~alt_costs:[ overload (mc ~generic:6 [ U ]) (Board_bounce_nonland { opp_only = true; nonhistoric_only = false }) ]
   ; base_def
       ~coverage:Full
       "Dawn's Truce"
       ~spell:(Resolve Dawns_truce)
-  ; base_def ~coverage:Full "Despark" ~spell:(Resolve (Exile_target `Target_permanent_mv_ge_4))
+  ; base_def ~coverage:Full "Despark" ~spell:(Resolve (Exile_target (`Permanent (Object_filter.Mana_value (Ge, Const 4)))))
   ; base_def
       ~coverage:Full
       "Desynchronization"
@@ -3928,15 +4267,15 @@ let all_card_defs : Card_def.t list =
            ; max_choices = 1
            ; modes =
                [ ( "Counter target spell (MV <= controller GY)"
-                 , Counter_target_spell { target = `Target_spell_mv_le_gy; unless_pay = None; give_tokens = None; arcane_denial = false } )
+                 , Counter_target_spell { target = `Spell (Object_filter.Mana_value (Le, Controller_graveyard_size)); unless_pay = None; give_tokens = None; arcane_denial = false } )
                ; ( "Destroy target creature (MV <= controller GY)"
-                 , Destroy_target { target = `Target_creature_mv_le_gy; cant_regenerate = false } )
+                 , Destroy_target { target = `Creature (Object_filter.Mana_value (Le, Controller_graveyard_size)); cant_regenerate = false } )
                ]
            }))
   ; base_def
       ~coverage:Full
       "Electrickery"
-      ~spell:(Resolve (Deal_damage_to_target (`Target_opponent_creature, 1)))
+      ~spell:(Resolve (Deal_damage_to_target (`Creature (Object_filter.Controlled_by Opponent), 1)))
       ~alt_costs:[ overload (mc ~generic:1 [ R ]) (Deal_damage_each_opp_creature 1) ]
   (* Back face verified via Scryfall MH3 #244:
      https://scryfall.com/card/mh3/244/fell-the-profane-fell-mire
@@ -3945,13 +4284,21 @@ let all_card_defs : Card_def.t list =
       ~coverage:Full
       "Fell the Profane"
       ~faces:(mana_land_face "Fell Mire" B `Pay_three)
-      ~spell:(Resolve (Destroy_target { target = `Target_creature_or_planeswalker; cant_regenerate = false }))
+      ~spell:
+        (Resolve
+           (Destroy_target { target = `Damageable_permanent Object_filter.Any; cant_regenerate = false }))
   ; base_def
       ~coverage:Full
       "Fierce Guardianship"
       ~alt_costs:[ Free_if_commander ]
       ~spell:
-        (Resolve (Counter_target_spell { target = `Target_noncreature_spell; unless_pay = None; give_tokens = None; arcane_denial = false }))
+        (Resolve
+           (Counter_target_spell
+              { target = `Spell (Object_filter.Not (Has_type Creature))
+              ; unless_pay = None
+              ; give_tokens = None
+              ; arcane_denial = false
+              }))
   ; base_def
       ~coverage:Full
       "Frantic Search"
@@ -3959,7 +4306,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Generous Gift"
-      ~spell:(Resolve (Destroy_target_and_give_token (`Target_permanent, Token_spec.elephant_3_3)))
+      ~spell:(Resolve (Destroy_target_and_give_token (`Permanent Object_filter.Any, Token_spec.elephant_3_3)))
   ; base_def
       ~coverage:Full
       "Gifts Ungiven"
@@ -3967,26 +4314,46 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Go for the Throat"
-      ~spell:(Resolve (Destroy_target { target = `Target_nonartifact_creature; cant_regenerate = false }))
+      ~spell:
+        (Resolve
+           (Destroy_target
+              { target = `Creature (Object_filter.Not (Has_type Artifact)); cant_regenerate = false }))
   ; base_def
       ~coverage:Full
       "Infernal Grasp"
-      ~spell:(Resolve (Sequence [ Destroy_target { target = `Target_creature; cant_regenerate = false }; Lose_life 2 ]))
+      ~spell:
+        (Resolve
+           (Sequence
+              [ Destroy_target { target = `Creature Object_filter.Any; cant_regenerate = false }
+              ; Lose_life 2
+              ]))
   ; base_def
       ~coverage:Full
       "Metallic Rebuke"
       ~extra_keywords:[ Improvise ]
       ~spell:
-        (Resolve (Counter_target_spell { target = `Target_spell; unless_pay = Some 3; give_tokens = None; arcane_denial = false }))
+        (Resolve
+           (Counter_target_spell
+              { target = `Spell Object_filter.Any
+              ; unless_pay = Some 3
+              ; give_tokens = None
+              ; arcane_denial = false
+              }))
   ; base_def
       ~coverage:Full
       "Needle Drop"
-      ~spell:(Resolve (Sequence [ Deal_damage_to_target (`Any_target_dealt_damage_this_turn, 1); Draw 1 ]))
+      ~spell:
+        (Resolve
+           (Sequence
+              [ Deal_damage_to_target
+                  (`Damageable (Player_rel.Dealt_damage_this_turn, Object_filter.Dealt_damage_this_turn), 1)
+              ; Draw 1
+              ]))
   ; base_def
       ~coverage:Full
       "Negate"
       ~spell:
-        (Resolve (Counter_target_spell { target = `Target_noncreature_spell; unless_pay = None; give_tokens = None; arcane_denial = false }))
+        (Resolve (Counter_target_spell { target = `Spell (Object_filter.Not (Has_type Creature)); unless_pay = None; give_tokens = None; arcane_denial = false }))
   ; base_def
       ~coverage:Full
       "Opt"
@@ -3998,12 +4365,16 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Pongify"
-      ~spell:(Resolve (Destroy_target_and_give_token (`Target_creature, Token_spec.ape_3_3)))
+      ~spell:(Resolve (Destroy_target_and_give_token (`Creature Object_filter.Any, Token_spec.ape_3_3)))
   ; base_def ~coverage:Full "Reins of Power" ~spell:(Resolve Reins_of_power)
   ; base_def
       ~coverage:Full
       "Resculpt"
-      ~spell:(Resolve (Exile_target_and_give_token (`Target_artifact_or_creature, Token_spec.elemental_4_4)))
+      ~spell:
+        (Resolve
+           (Exile_target_and_give_token
+              ( `Permanent (Object_filter.Or [ Has_type Artifact; Has_type Creature ])
+              , Token_spec.elemental_4_4 )))
   ; base_def
       ~coverage:Full
       "Sheoldred's Edict"
@@ -4028,13 +4399,17 @@ let all_card_defs : Card_def.t list =
       ~coverage:Full
       "Sink into Stupor"
       ~faces:(mana_land_face "Soporific Springs" U `Pay_three)
-      ~spell:(Resolve (Bounce_target `Target_spell_or_opponent_nonland))
+      ~spell:
+        (Resolve
+           (Bounce_target
+              (`Spell_or_permanent
+                (Object_filter.Any, Object_filter.And [ Controlled_by Opponent; Not (Has_type Land) ]))))
   ; base_def
       ~coverage:Full
       "Swan Song"
       ~spell:
         (Resolve (Counter_target_spell
-           { target = `Target_enchantment_instant_or_sorcery_spell; unless_pay = None
+           { target = `Spell (Object_filter.Or [ Has_type Enchantment; Has_type Instant; Has_type Sorcery ]); unless_pay = None
            ; give_tokens = Some (Token_spec.bird_2_2, 1)
            ; arcane_denial = false
            }))
@@ -4059,8 +4434,8 @@ let all_card_defs : Card_def.t list =
            ; min_choices = 1
            ; max_choices = 1
            ; modes =
-               [ "Destroy target artifact", Destroy_target { target = `Target_artifact; cant_regenerate = false }
-               ; "One or two target creatures can't block this turn", (Target_cant_block_eot `Target_creature)
+               [ "Destroy target artifact", Destroy_target { target = `Permanent (Object_filter.Has_type Artifact); cant_regenerate = false }
+               ; "One or two target creatures can't block this turn", (Target_cant_block_eot (`Creature Object_filter.Any))
                ; "Redirect target spell/ability", Redirect
                ]
            }))
@@ -4072,11 +4447,14 @@ let all_card_defs : Card_def.t list =
       "Valakut Awakening"
       ~faces:(mana_land_face "Valakut Stoneforge" R `Tapped)
       ~spell:(Resolve Valakut_awakening)
-  ; base_def ~coverage:Full "Vanishing Verse" ~spell:(Resolve (Exile_target `Target_monocolored_permanent))
+  ; base_def
+      ~coverage:Full
+      "Vanishing Verse"
+      ~spell:(Resolve (Exile_target (`Permanent Object_filter.Monocolored)))
   ; base_def
       ~coverage:Full
       "Withering Torment"
-      ~spell:(Resolve (Sequence [ Destroy_target { target = `Target_creature_or_enchantment; cant_regenerate = false }; Lose_life 2 ]))
+      ~spell:(Resolve (Sequence [ Destroy_target { target = `Permanent (Object_filter.Or [ Has_type Creature; Has_type Enchantment ]); cant_regenerate = false }; Lose_life 2 ]))
 
   (* ==================== SORCERIES ==================== *)
   ; base_def
@@ -4104,7 +4482,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Damn"
-      ~spell:(Resolve (Destroy_target { target = `Target_creature; cant_regenerate = true }))
+      ~spell:(Resolve (Destroy_target { target = `Creature Object_filter.Any; cant_regenerate = true }))
       ~alt_costs:[ overload (mc ~generic:2 [ W; W ]) (Board_wipe_creatures { gain_life_per_destroyed = false; nonartifact_only = false; exile = false }) ]
   ; base_def
       ~coverage:Full
@@ -4144,11 +4522,11 @@ let all_card_defs : Card_def.t list =
       ~coverage:Full
       "Flame Jab"
       ~extra_keywords:[ Retrace ]
-      ~spell:(Resolve (Deal_damage_to_target (`Any_target, 1)))
+      ~spell:(Resolve (Deal_damage_to_target (`Damageable (Player_rel.Any, Object_filter.Any), 1)))
   ; base_def
       ~coverage:Full
       "Forked Bolt"
-      ~spell:(Resolve (Deal_damage_to_target (`Any_target, 2)))
+      ~spell:(Resolve (Divide_two_damage (`Damageable (Player_rel.Any, Object_filter.Any))))
   ; base_def
       ~coverage:Full
       "Fumigate"
@@ -4163,7 +4541,7 @@ let all_card_defs : Card_def.t list =
       ~coverage:Full
       "Grapeshot"
       ~extra_keywords:[ Storm ]
-      ~spell:(Resolve (Deal_damage_to_target (`Any_target, 1)))
+      ~spell:(Resolve (Deal_damage_to_target (`Damageable (Player_rel.Any, Object_filter.Any), 1)))
   ; base_def
       ~coverage:Full
       "Harmless Offering"
@@ -4171,6 +4549,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Jeska's Will"
+      ~statics:[ Extra_modes_with_commander ]
       ~spell:
         (Resolve (Modal
            { header = "Jeska's Will — choose one (or both with commander)"
@@ -4189,7 +4568,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Playful Shove"
-      ~spell:(Resolve (Sequence [ Deal_damage_to_target (`Any_target, 1); Draw 1 ]))
+      ~spell:(Resolve (Sequence [ Deal_damage_to_target (`Damageable (Player_rel.Any, Object_filter.Any), 1); Draw 1 ]))
   ; base_def
       ~coverage:Full
       "Ponder"
@@ -4232,7 +4611,7 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Role Reversal"
-      ~spell:(Resolve (Exchange_control_targets `Target_permanent))
+      ~spell:(Resolve (Exchange_control_targets (`Permanent Object_filter.Any)))
   (* Back face verified via Scryfall ZNR #76:
      https://scryfall.com/card/znr/76/sea-gate-restoration-sea-gate-reborn
      "As this land enters, you may pay 3 life. If you don't, it enters tapped. {T}: Add {U}." *)
@@ -4244,7 +4623,12 @@ let all_card_defs : Card_def.t list =
   ; base_def
       ~coverage:Full
       "Sign in Blood"
-      ~spell:(Resolve (Sequence [ Target_player_draws (`Any_player, 2); Target_player_loses_life (`Any_player, 2) ]))
+      ~spell:
+        (Resolve
+           (Sequence
+              [ Target_player_draws (`Player Player_rel.Any, 2)
+              ; Target_player_loses_life (`Player Player_rel.Any, 2)
+              ]))
   ; base_def
       ~coverage:Full
       "Smash to Dust"
@@ -4255,8 +4639,8 @@ let all_card_defs : Card_def.t list =
            ; max_choices = 1
            ; modes =
                [ "Deal 1 damage to each opponent's creature", Deal_damage_each_opp_creature 1
-               ; "Destroy target artifact", Destroy_target { target = `Target_artifact; cant_regenerate = false }
-               ; "Destroy target creature with defender", Destroy_target { target = `Target_creature_with_defender; cant_regenerate = false }
+               ; "Destroy target artifact", Destroy_target { target = `Permanent (Object_filter.Has_type Artifact); cant_regenerate = false }
+               ; "Destroy target creature with defender", Destroy_target { target = `Creature (Object_filter.Has_keyword Defender); cant_regenerate = false }
                ]
            }))
   ; base_def
@@ -4400,12 +4784,17 @@ let fallback_def (oracle : Card.Oracle_card.t) : Card_def.t =
     base_def
       ~coverage:Fallback
       oracle.name
-      ~triggers:[ trig ~label:(oracle.name ^ " ETB draw") On_etb_self (Draw n) ]
+      ~triggers:[ trig ~label:(oracle.name ^ " ETB draw") (Trigger_event.enters Self) (Draw n) ]
   | Etb_damage_each_opponent dmg ->
     base_def
       ~coverage:Fallback
       oracle.name
-      ~triggers:[ trig ~label:(oracle.name ^ " ETB damage") On_etb_self (Deal_damage_each_opponent dmg) ]
+      ~triggers:
+        [ trig
+            ~label:(oracle.name ^ " ETB damage")
+            (Trigger_event.enters Self)
+            (Deal_damage_each_opponent dmg)
+        ]
   | Etb_destroy_target_creature ->
     base_def
       ~coverage:Fallback
@@ -4413,13 +4802,16 @@ let fallback_def (oracle : Card.Oracle_card.t) : Card_def.t =
       ~triggers:
         [ trig
             ~label:(oracle.name ^ " ETB destroy")
-            On_etb_self
-            (Destroy_target { target = `Target_opponent_creature; cant_regenerate = false })
+            (Trigger_event.enters Self)
+            (Destroy_target
+               { target = `Creature (Object_filter.Controlled_by Opponent); cant_regenerate = false })
         ]
   | Draw_cards n -> base_def ~coverage:Fallback oracle.name ~spell:(Resolve (Draw n))
   | Direct_damage { amount; can_target_player } ->
     let target =
-      if can_target_player then `Any_target else `Target_opponent_creature
+      if can_target_player
+      then `Damageable (Player_rel.Any, Object_filter.Any)
+      else `Creature (Object_filter.Controlled_by Opponent)
     in
     base_def
       ~coverage:Fallback
@@ -4428,10 +4820,10 @@ let fallback_def (oracle : Card.Oracle_card.t) : Card_def.t =
   | Destroy_target_permanent { nonland_only; creatures_only } ->
     let target =
       if creatures_only
-      then `Target_opponent_creature
+      then `Creature (Object_filter.Controlled_by Opponent)
       else if nonland_only
-      then `Target_opponent_nonland_permanent
-      else `Target_permanent
+      then (`Permanent (Object_filter.And [ Controlled_by Opponent; Not (Has_type Land) ]))
+      else `Permanent Object_filter.Any
     in
     base_def
       ~coverage:Fallback
@@ -4445,7 +4837,7 @@ let fallback_def (oracle : Card.Oracle_card.t) : Card_def.t =
         (Resolve (Board_wipe_creatures { gain_life_per_destroyed = false; nonartifact_only = false; exile = false }))
   | Counter_target_spell { noncreature_only } ->
     let target =
-      if noncreature_only then `Target_noncreature_spell else `Target_spell
+      if noncreature_only then (`Spell (Object_filter.Not (Has_type Creature))) else `Spell Object_filter.Any
     in
     base_def
       ~coverage:Fallback
@@ -4482,10 +4874,14 @@ let companion_faces =
             ~cost:{ Activation_cost.empty with remove_counters = Some (Loyalty, 1) } Sorin_damage
         ; act ~label:"-6: Gain control" ~timing:Sorcery_speed ~once_per_turn:true
             ~cost:{ Activation_cost.empty with remove_counters = Some (Loyalty, 6) } Sorin_steal ]
-  ; base_def ~coverage:Full Token_spec.food.name ~subtypes:Token_spec.food.subtypes
-      ~activated:[ act ~label:"Sacrifice Food to gain 3 life"
-        ~cost:{ Activation_cost.empty with mana = mc ~generic:2 []; tap_self = true; sacrifice_self = true }
-        (Gain_life 3) ]
+  ; base_def ~coverage:Full "Heliod, the Warped Eclipse"
+      ~subtypes:[ Creature_type "Phyrexian"; Creature_type "God" ]
+      ~statics:[ Grant_flash; Reduce_by_opponents_draws ]
+  ; base_def ~coverage:Full "The Great Work" ~subtypes:[ Saga ]
+      ~statics:[ Saga_chapters
+        [ Great_work_damage
+        ; Create_tokens { token = Token_spec.treasure; count = 3; recipient = `Controller }
+        ; Great_work_final ] ]
   ]
 ;;
 
@@ -4523,6 +4919,30 @@ let lookup ?extra_defs (oracle : Card.Oracle_card.t) =
              | None | Some _ -> None))
        in
        Option.value_or_thunk compiled_face ~default:(fun () -> fallback_def oracle))
+;;
+
+let rules_for_face ~extra_defs face =
+  let module Printed = Printed_characteristics.For_layers_and_view in
+  match Printed.token_text face with
+  | None -> lookup ~extra_defs (Printed.to_oracle face)
+  | Some (keywords, abilities) ->
+    let def =
+      base_def ~coverage:Full (Printed_characteristics.name face)
+        ~extra_keywords:keywords ~subtypes:(Option.value (Printed.subtypes face) ~default:[])
+    in
+    List.fold abilities ~init:def ~f:(fun def -> function
+      | Token_ability.Treasure_mana -> { def with mana_abilities = Treasure_sac :: def.mana_abilities }
+      | Artifact_count_bonus -> { def with statics = Artifact_count_bonus :: def.statics }
+      | Free_equip_with_bonus (power, toughness, keywords) ->
+        { def with activated = free_equip :: def.activated
+        ; statics = Equipment_bonus (power, toughness) :: Equipment_grant_keywords keywords :: def.statics }
+      | Food_life ->
+        let ability =
+          act ~label:"Sacrifice Food to gain 3 life"
+            ~cost:{ Activation_cost.empty with mana = mc ~generic:2 []; tap_self = true; sacrifice_self = true }
+            (Gain_life 3)
+        in
+        { def with activated = ability :: def.activated })
 ;;
 
 module Coverage_report = struct

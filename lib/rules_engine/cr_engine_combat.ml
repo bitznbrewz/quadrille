@@ -27,7 +27,7 @@ let attack_tax_against_target ~attacking_planeswalker t ~defender ~num_attackers
                && (not ev.abilities_removed)
                && Seat.equal ev.controller defender ->
           List.fold
-            (lookup_def t (Option.value o.copy_of ~default:o.oracle)).statics
+            (active_rules t ev).statics
             ~init:acc
             ~f:(fun a -> function
             | Attack_tax_fixed n when not attacking_planeswalker -> a + n
@@ -271,13 +271,12 @@ let resolve_combat_damage_step t ~first_strike_only =
       packets := (obj.id, target, amount, deal) :: !packets)
   in
   let finish effects =
-    Map.iteri !received ~f:(fun ~key:id ~data:n -> trigger_creature_damage t id n);
+    Map.iteri !received ~f:(fun ~key:id ~data:n -> trigger_creature_damage t ~is_combat:true id n);
     Map.iteri !lifelink ~f:(fun ~key:id ~data:(name, amount) ->
       gain_life t (Map.find_exn eval id).controller amount ~reason:(name ^ " lifelink"));
     List.iter t.battlefield ~f:(fun id ->
       match Map.find eval id with
-      | Some ev when String.equal ev.name "Nelly Borca, Impulsive Accuser"
-                     && not ev.abilities_removed && not (Seat.equal ev.controller t.active_seat)
+      | Some ev when has_static t ev Opponent_combat_draw && not (Seat.equal ev.controller t.active_seat)
                      && List.exists !damaged ~f:(fun seat -> not (Seat.equal seat ev.controller)) ->
         queue_trigger t ~source_id:id ~controller:ev.controller ~source_name:ev.name
           ~label:"Nelly Borca draw" ~affected_seat:(Some t.active_seat)
@@ -425,8 +424,9 @@ let maximum_hand_size t seat =
     let stamp = Cr_object.layer_timestamp obj in
     if obj.phased_out || ev.abilities_removed || stamp < ts then prev
     else
-      List.fold (lookup_def t (Cr_object.current_face obj)).statics ~init:prev ~f:(fun best -> function
-        | No_max_hand_size when Seat.equal ev.controller seat || String.equal ev.name "Folio of Fancies" ->
+      List.fold (active_rules t ev).statics ~init:prev ~f:(fun best -> function
+        | No_max_hand_size_for_all -> stamp, Int.max_value
+        | No_max_hand_size when Seat.equal ev.controller seat ->
           stamp, Int.max_value
         | Max_hand_size_twenty when Seat.equal ev.controller seat -> stamp, 20
         | _ -> best))
@@ -471,8 +471,9 @@ let finish_turn t =
   (* @deterministic-order-ok: independent in-place per-object counter reset *)
   Hashtbl.iter t.objects ~f:(fun o ->
     o.entered_this_turn <- false;
-    o.triggered_this_turn <- 0;
+    o.triggered_this_turn <- Int.Set.empty;
     o.activated_this_turn <- 0;
+    o.attacked_this_turn <- false;
     o.used_abilities <- [];
     o.dealt_damage_this_turn <- false);
   (match next_turn t with
@@ -486,7 +487,7 @@ let finish_turn t =
          match obj.exiled_playable_by with
          | Some (seat, Through_next_turn) when Seat.equal seat next_seat ->
            obj.exiled_playable_by <- Some (seat, This_turn)
-         | None when Option.equal String.equal obj.chosen_label (Some "Warped") ->
+         | None when Option.equal Cr_object.equal_designation obj.designation (Some Warped) ->
            obj.exiled_playable_by <- Some (s, Indefinite)
          | _ -> ()));
      t.active_seat <- next_seat;
@@ -586,30 +587,19 @@ let advance_phase t =
          List.iter (all_seats t) ~f:(fun s ->
            let sp = player t s in
            List.iter sp.bauble_draws ~f:(fun source_id ->
-             queue_trigger t ~source_id ~source_name:"Mishra's Bauble" ~controller:s
+             queue_trigger t ~source_id ~source_name:(Cr_object.physical_name (obj_exn t source_id)) ~controller:s
                ~label:"Mishra's Bauble — delayed draw" (Draw 1));
            sp.bauble_draws <- []);
          List.iter (all_seats t) ~f:(fun s ->
            let sp = player t s in
            List.iter sp.denial_draws ~f:(fun (source_id, optional) ->
-             queue_trigger t ~source_id ~source_name:"Arcane Denial" ~controller:s
+             queue_trigger t ~source_id ~source_name:(Cr_object.physical_name (obj_exn t source_id)) ~controller:s
                ~label:"Arcane Denial draw" (if optional then Denial_draw else Draw 1));
            sp.denial_draws <- []);
-         fire_triggers_for_event
-           t
-           ~event:On_your_upkeep
-           ~controller_filter:(fun c -> Seat.equal c t.active_seat)
-           ();
-         if (player t t.active_seat).alive then
-           fire_triggers_for_event t ~event:On_each_upkeep ~affected_seat:(Some t.active_seat) ();
+         if (player t t.active_seat).alive then fire_step t Upkeep;
          run_sbas_and_flush t
        | Postcombat_main ->
-         if (player t t.active_seat).life_gained_this_turn >= 3 then
-           Map.iteri (evaluate_battlefield t) ~f:(fun ~key:id ~data:ev ->
-             if Seat.equal ev.controller t.active_seat && String.equal ev.name "Sorin of House Markov"
-                && not ev.abilities_removed then
-               queue_trigger t ~source_id:id ~controller:t.active_seat ~source_name:ev.name
-                 ~label:"Transform Sorin" Sorin_transform);
+         fire_step t Postcombat_main;
          run_sbas_and_flush t
        | Precombat_main ->
          let active = player t t.active_seat in
@@ -617,23 +607,17 @@ let advance_phase t =
            Option.iter (List.hd active.command_zone |> Option.first_some (List.hd t.battlefield))
              ~f:(fun source_id -> queue_trigger t ~source_id ~controller:t.active_seat
                ~source_name:"Radiation" ~label:"Radiation" (Radiation 0));
+         let eval = evaluate_battlefield t in
          List.iter t.battlefield ~f:(fun id ->
-           let obj = obj_exn t id in
-           if Seat.equal obj.controller t.active_seat && not obj.phased_out
-              && Option.exists obj.copy_of ~f:(fun c -> String.equal c.name "The Great Work")
-           then advance_great_work t obj);
-         fire_triggers_for_event
-           t
-           ~event:On_your_first_main
-           ~controller_filter:(fun c -> Seat.equal c t.active_seat)
-           ();
+           match Map.find eval id with
+           | Some ev when Seat.equal ev.controller t.active_seat
+                          && List.mem ev.subtypes Saga ~equal:Subtype.equal ->
+             advance_saga t (obj_exn t id)
+           | _ -> ());
+         fire_step t First_main;
          run_sbas_and_flush t
        | Begin_combat ->
-         fire_triggers_for_event
-           t
-           ~event:On_your_begin_combat
-           ~controller_filter:(fun c -> Seat.equal c t.active_seat)
-           ();
+         fire_step t Begin_combat;
          run_sbas_and_flush t
        | End_step ->
          (* CR 603.7b–c, 702.185a. The delayed trigger is due once, even
@@ -645,16 +629,11 @@ let advance_phase t =
            List.iter sp.locust_returns ~f:(fun (source_id, timestamp) ->
              match find_obj t source_id with
              | Some obj when Zone.equal obj.zone Graveyard && obj.timestamp = timestamp ->
-               queue_trigger t ~source_id ~source_name:obj.oracle.name ~controller:s
+               queue_trigger t ~source_id ~source_name:(Cr_object.physical_name obj) ~controller:s
                  ~label:"The Locust God — return" Return_self_from_gy_to_hand
              | _ -> ());
            sp.locust_returns <- []);
-         fire_triggers_for_event
-           t
-           ~event:On_your_end_step
-           ~controller_filter:(fun c -> Seat.equal c t.active_seat)
-           ();
-         fire_triggers_for_event t ~event:On_each_end_step ();
+         fire_step t End_step;
          run_sbas_and_flush t
        | _ -> ())
     | None ->
@@ -690,7 +669,7 @@ let perform_untap_step t =
             && List.mem seats_with_unwinding ev.controller ~equal:Seat.equal)
         || ((not (Seat.equal ev.controller act))
             && List.mem
-                 (lookup_def t (Option.value obj.copy_of ~default:obj.oracle)).statics
+                 (active_rules t ev).statics
                  Victory_chimes_untap
                  ~equal:Dsl.Static_def.equal)
       in
@@ -712,6 +691,6 @@ let perform_untap_step t =
             | _ -> ())
         | Proceed _ ->
           obj.tapped <- false;
-          fire_triggers_for_event t ~event:On_self_untaps ~only_source:id ())
+          fire_untap t obj)
     | _ -> ())
 ;;

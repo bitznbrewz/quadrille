@@ -83,7 +83,7 @@ let%test_unit "Optional payments retain their payer, amount and mana requirement
   let card = mk_card ~type_line:"Enchantment" "Compiled payment" in
   let lower kind fields =
     sprintf
-      {|{"triggers":[{"event":"on_opp_casts_spell","optional_payment":{"kind":"%s",%s},"effect":{"kind":"draw"}}]}|}
+      {|{"triggers":[{"event":{"kind":"cast_spell","caster":"opponent"},"optional_payment":{"kind":"%s",%s},"effect":{"kind":"draw"}}]}|}
       kind
       fields
     |> Yojson.Safe.from_string
@@ -119,7 +119,7 @@ let%test_unit "An invalid counterspell payment cannot become unconditional" =
   let card = mk_card ~type_line:"Instant" ~is_permanent:false "Compiled counter" in
   let lower amount =
     sprintf
-      {|{"spell":{"target":"target_spell","kind":"counter_target_spell","unless_pay":%s}}|}
+      {|{"spell":{"target":{"domain":"spell"},"kind":"counter_target_spell","unless_pay":%s}}|}
       amount
     |> Yojson.Safe.from_string
     |> Card_compiler.lower_cr_dsl_json ~card
@@ -300,7 +300,7 @@ let%test_unit "Fast-path and JSON versions of Explore and Rampant Growth resolve
             | Play_land { card_id; _ } | Cast_spell { card_id; _ } ->
               Option.some_if (Ids.Card_instance_id.equal card_id obj.id) i
             | Pass -> None)
-        | _ -> failwith ("Expected priority to play " ^ obj.oracle.name)
+        | _ -> failwith ("Expected priority to play " ^ (Cr_types.Cr_object.physical_name obj))
       in
       Cr_engine.apply_action t Seat_0 (Choose_legal_index { index; mana_constraint = None })
       |> Result.ok_or_failwith;
@@ -428,7 +428,7 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
   test_lowering
     ~card:aesi
     ~raw_json:
-      {|{"coverage":"full","statics":[{"kind":"additional_land_drops","amount":1}],"triggers":[{"event":"on_etb_own_land","label":"Landfall draw","effect":{"kind":"draw","amount":1}}],"catalog_abilities":[{"kind":"extra_land_drop","amount":1},{"kind":"landfall_draw","amount":1}]}|};
+      {|{"coverage":"full","statics":[{"kind":"additional_land_drops","amount":1}],"triggers":[{"event":{"kind":"enters_battlefield","controller":"you","filter":{"type":"Land"}},"label":"Landfall draw","effect":{"kind":"draw","amount":1}}],"catalog_abilities":[{"kind":"extra_land_drop","amount":1},{"kind":"landfall_draw","amount":1}]}|};
   (* 4. Beast Within (destroy target permanent + 3/3 Beast token, Full) *)
   let beast_within =
     mk_card
@@ -444,7 +444,7 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
   test_lowering
     ~card:beast_within
     ~raw_json:
-      {|{"coverage":"full","spell":{"target":"target_permanent","kind":"destroy_target_and_give_token","token":{"name":"Beast","types":["Creature"],"subtypes":["Beast"],"colors":["G"],"power":3,"toughness":3,"keywords":[],"tapped":false}},"catalog_abilities":[{"kind":"interaction","interaction_kind":"removal"}]}|};
+      {|{"coverage":"full","spell":{"target":{"domain":"permanent"},"kind":"destroy_target_and_give_token","token":{"name":"Beast","types":["Creature"],"subtypes":["Beast"],"colors":["G"],"power":3,"toughness":3,"keywords":[],"tapped":false}},"catalog_abilities":[{"kind":"interaction","interaction_kind":"removal"}]}|};
   (* 5. Reanimate (GY reanimate -> Honesty Rule downgrades Full -> Partial) *)
   let reanimate =
     mk_card
@@ -460,7 +460,7 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
   test_lowering
     ~card:reanimate
     ~raw_json:
-      {|{"coverage":"full","spell":{"kind":"reanimate_gy_card","target":"target_gy_creature","tapped":false,"lose_mv_life":true},"catalog_abilities":[]}|};
+      {|{"coverage":"full","spell":{"kind":"reanimate_gy_card","target":{"domain":"gy_permanent","filter":{"type":"Creature"}},"tapped":false,"lose_mv_life":true},"catalog_abilities":[]}|};
   (* 6. Viscera Seer (sac creature -> Scry 1 -> Honesty Rule downgrades Full -> Partial) *)
   let viscera =
     mk_card
@@ -569,7 +569,7 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
   test_lowering
     ~card:beast_within
     ~raw_json:
-      {|{"coverage":"full","spell":{"target":"any_target","kind":"deal_damage_to_target","amount":999}}|};
+      {|{"coverage":"full","spell":{"target":{"domain":"damageable"},"kind":"deal_damage_to_target","amount":999}}|};
   test_lowering
     ~card:viscera
     ~raw_json:
@@ -1234,7 +1234,7 @@ let mdfc_compiler () : Card_compiler.custom_compiler =
         Yojson.Safe.from_string
           {|{
           "coverage": "full",
-          "spell": {"kind":"permanent_aura","enchant":"target_creature"},
+          "spell": {"kind":"permanent_aura","enchant":{"domain":"creature"}},
           "statics": [
             {"kind": "attached_modify_pt", "power": 2, "toughness": 2},
             {"kind": "equipment_grant_keywords", "keywords": ["flying", "lifelink"]}
@@ -2039,13 +2039,13 @@ let%test_unit "Outer duplicate keys cannot hide supplied costs or optional payme
       , {|{"activated":[{"cost":{"tap_self":true},"cost":{"mana":"{B}"},"effect":{"kind":"draw"}}]}|}
       )
     ; ( artifact
-      , {|{"triggers":[{"event":"on_etb_self","optional_payment":null,"optional_payment":{"kind":"controller_may_pay_to_resolve","amount":1},"effect":{"kind":"draw"}}]}|}
+      , {|{"triggers":[{"event":{"kind":"enters_battlefield","filter":"self"},"optional_payment":null,"optional_payment":{"kind":"controller_may_pay_to_resolve","amount":1},"effect":{"kind":"draw"}}]}|}
       )
     ; ( artifact
       , {|{"mana_abilities":[{"kind":"colored_amount","colors":["U"],"life_cost":0,"life_cost":2}]}|}
       )
     ; ( instant
-      , {|{"spell":{"target":"target_spell","kind":"counter_target_spell","unless_pay":null,"unless_pay":"{U}"}}|}
+      , {|{"spell":{"target":{"domain":"spell"},"kind":"counter_target_spell","unless_pay":null,"unless_pay":"{U}"}}|}
       )
     ; instant, {|{"spell":{"kind":"draw"},"cycling":"{0}","cycling":"{G}"}|}
     ; ( instant
@@ -2124,14 +2124,14 @@ let%test_unit "Generic mana overflow is rejected across explicit cost routes" =
   check (sprintf "{%d}{%d}{2}" Int.max_value Int.max_value) ~accepted:false
 ;;
 
-let%test_unit "Compiled overlays require schema 3 on disk and in session JSON" =
+let%test_unit "Compiled overlays require schema 4 on disk and in session JSON" =
   let module Def = Dsl.Card_def in
   let def = Def.default ~name:"Test overlay" ~coverage:Full in
   let body =
     match Def.sexp_of_t def with
-    | List [ List [ Atom "schema_version"; Atom "3" ]; List [ Atom "definition"; body ] ] ->
+    | List [ List [ Atom "schema_version"; Atom "4" ]; List [ Atom "definition"; body ] ] ->
       body
-    | _ -> failwith "Expected a v3 envelope"
+    | _ -> failwith "Expected a v4 envelope"
   in
   let rejects f =
     match Result.try_with f with
@@ -2146,7 +2146,7 @@ let%test_unit "Compiled overlays require schema 3 on disk and in session JSON" =
   let card = mk_card ~type_line:"Artifact" def.name in
   assert (Result.is_error (Card_compiler.lower_cr_dsl_json ~card (Def.yojson_of_t def)));
   rejects (fun () -> Def.t_of_yojson encoded);
-  List.iter [ 2; 4 ] ~f:(fun version ->
+  List.iter [ 2; 3; 5 ] ~f:(fun version ->
     rejects (fun () ->
       Def.t_of_yojson (`Assoc [ "schema_version", `Int version; "definition", encoded ])));
   rejects (fun () ->
@@ -2155,7 +2155,8 @@ let%test_unit "Compiled overlays require schema 3 on disk and in session JSON" =
   let scryfall = Scryfall.create ~cache_dir:data_dir ~custom_resolver:(homebrew_deck_resolver ()) () in
   let path = Filename.concat data_dir "cr_dsl_overlay.sexp" in
   List.iter [ body; Sexp.of_string "((schema_version 1)(definition invalid))"
-            ; Sexp.List [ List [ Atom "schema_version"; Atom "2" ]; List [ Atom "definition"; body ] ] ] ~f:(fun sexp ->
+            ; Sexp.List [ List [ Atom "schema_version"; Atom "2" ]; List [ Atom "definition"; body ] ]
+            ; Sexp.List [ List [ Atom "schema_version"; Atom "3" ]; List [ Atom "definition"; body ] ] ] ~f:(fun sexp ->
     Out_channel.write_all path ~data:(Sexp.to_string_mach sexp);
     rejects (fun () -> Room.Manager.create ~data_dir ~scryfall ~presets:[] ()))
 ;;

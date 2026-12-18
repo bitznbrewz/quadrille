@@ -5,7 +5,8 @@ module Dsl = Cr_card_dsl
 
 let split_n xs n = List.take xs n, List.drop xs n
 
-type activation_kind = Printed | Cycling | Channel
+(* Once-per-turn restrictions belong to an ability, independent of its label. *)
+type activation_kind = Printed of int | Granted | Cycling | Channel
 
 type activation_plan =
   { obj_id : Ids.Card_instance_id.t
@@ -37,13 +38,15 @@ type source_snapshot =
   ; counters : int Counter_kind.Map.t
   ; tapped : bool
   ; was_attached_to : (Ids.Card_instance_id.t * Timestamp.t) option
+  ; was_paired_with : (Ids.Card_instance_id.t * Timestamp.t) option
+  ; dealt_damage_this_turn : bool
   ; became : Timestamp.t
   }
 
 type ability_source =
   { source_id : Ids.Card_instance_id.t
   ; source_timestamp : Timestamp.t
-  ; public_face : Card.Oracle_card.t option
+  ; public_face : Printed_characteristics.t option
   ; mutable last_known : source_snapshot option
   }
 
@@ -51,6 +54,7 @@ type ability_source =
 type 'subject trigger =
   { source : ability_source
   ; triggered_by_trigger : bool
+  ; is_chapter : bool
   ; controller : Seat.t
   ; label : string
   ; subject : 'subject option
@@ -276,11 +280,11 @@ type eval_obj_key =
   ; cant_be_blocked : bool
   ; cant_block : bool
   ; attached_to : Ids.Card_instance_id.t option
-  ; copy_of : Card.Oracle_card.t option
-  ; subtypes : Subtype.t list
-  ; plus_one : int
-  ; minus_one : int
-  ; vow : int
+  ; copy_of : Printed_characteristics.t option
+  ; paired_with : Ids.Card_instance_id.t option
+  ; counter_state : int Counter_kind.Map.t
+  ; attacking : bool
+  ; dealt_damage : bool
   }
 [@@deriving equal]
 
@@ -288,6 +292,7 @@ type eval_cache_key =
   { active_seat : Seat.t
   ; player_lives : int * int * int * int
   ; player_hands : int * int * int * int
+  ; player_filter_state : (int * bool * int) list
   ; effect_states : (int * int * bool) list
   ; objects : eval_obj_key list
   }
@@ -550,7 +555,7 @@ let draw_opening_hand t seat =
     o.visibility <- Only [ seat ];
     p.hand <- id :: p.hand;
     ignore
-      (emit t (Card_drawn { seat; card_name_private = o.oracle.name }) : Ids.Event_seq.t))
+      (emit t (Card_drawn { seat; card_name_private = Cr_object.physical_name o }) : Ids.Event_seq.t))
 ;;
 
 (* CR 103.5, 800.6. Resolve a round after all declarations. Shuffle in
@@ -612,7 +617,7 @@ let first_opening_prompt t (op : Opening.t) =
       prompt
         (sprintf "Put %d card(s) on bottom of library" count)
         count
-        (List.map hand ~f:(fun id -> (obj_exn t id).oracle.name)))
+        (List.map hand ~f:(fun id -> Cr_object.physical_name (obj_exn t id))))
 ;;
 
 let refresh_opening_prompt t op =
@@ -702,7 +707,7 @@ let choose_one ?replacement ?suspend_sbas ?validate t seat header options f =
 let choose_cards ?replacement ?suspend_sbas t seat header ~min ~max ids f =
   let options =
     List.map ids ~f:(fun id ->
-      sprintf "%s (#%d)" (Cr_object.current_face (obj_exn t id)).name (Ids.Card_instance_id.to_int id))
+      sprintf "%s (#%d)" (Cr_object.name (obj_exn t id)) (Ids.Card_instance_id.to_int id))
   in
   choose ?replacement ?suspend_sbas t seat header ~min ~max options (fun indices -> f (List.map indices ~f:(List.nth_exn ids)))
 ;;

@@ -79,7 +79,7 @@ let%test_unit "CR 610.3d and 613.7m. Simultaneously exiled Grasps return both ca
          [%test_eq: int] 0 (Commander_zones_test.resolved t "Farewell");
          let index (obj : Cr_object.t) =
            List.find_mapi_exn options ~f:(fun i label ->
-             Option.some_if (String.is_substring label ~substring:obj.oracle.name) i)
+             Option.some_if (String.is_substring label ~substring:(Cr_object.physical_name obj)) i)
          in
          let order = if reverse then [ folio; toad ] else [ toad; folio ] in
          act t Seat_0 (Choose_option_indices (List.map order ~f:index))

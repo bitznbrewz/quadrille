@@ -114,7 +114,10 @@ let%test_unit "CR 603.3b and 704.5a. Ordering Zedruu and Arena at one life deter
 let%test_unit "CR 603.3b. Finish targeting in APNAP order, then stack the ward it caused" =
   let name = "Mark" in
   let trigger =
-    Ability_target_test.trigger name On_etb_other_creature (Sequence [ Require_target `Target_creature; Draw 1 ])
+    Ability_target_test.trigger
+      name
+      (Cr_card_dsl.Trigger_event.enters (And [ Has_type Creature; Not Self ]))
+      (Sequence [ Require_target (`Creature Object_filter.Any); Draw 1 ])
   in
   let t = engine ~active:Seat_2 ~extra_defs:(String.Map.singleton name trigger) () in
   ignore
@@ -172,7 +175,7 @@ let%test_unit "CR 603.3b. The Great Work's final chapter triggers the second APN
   let def =
     Ability_target_test.trigger
       name
-      On_own_final_chapter_triggers
+      (Cr_card_dsl.Trigger_event.Final_chapter You)
       (Create_tokens { token; count = 1; recipient = `Controller })
   in
   let def = { def with coverage = Partial "Omits the enchantment entry trigger" } in
@@ -180,15 +183,7 @@ let%test_unit "CR 603.3b. The Great Work's final chapter triggers the second APN
     let t = engine ~extra_defs:(String.Map.singleton name def) () in
     ignore (I.put_on_battlefield t ~owner:Seat_0 (from_catalog name) : Cr_object.t);
     let saga = I.put_on_battlefield t ~owner:Seat_0 (from_catalog "Urabrask") in
-    saga.copy_of
-    <- Some
-         { saga.oracle with
-           name = "The Great Work"
-         ; types = [ Enchantment ]
-         ; power = None
-         ; toughness = None
-         ; keywords = []
-         };
+    saga.copy_of <- Some (Cr_card_dsl.Face_def.transform Great_work saga.printed);
     saga.last_lore <- chapter - 1;
     Cr_object.add_counters saga (Generic "Lore") chapter;
     let shooter =
@@ -207,7 +202,7 @@ let%test_unit "CR 603.3b. The Great Work's final chapter triggers the second APN
     assert (not shooter.tapped);
     let angels =
       List.filter (I.battlefield t) ~f:(fun (o : Cr_object.t) ->
-        String.equal o.oracle.name token.name)
+        String.equal (Cr_object.physical_name o) token.name)
     in
     match chapter, angels with
     | 2, [] -> ()
@@ -223,11 +218,11 @@ let%test_unit "CR 603.3b. Final chapter listeners go above every ordinary trigge
                below the ward they cause"
   =
   let listener name body =
-    name, Ability_target_test.trigger name On_own_final_chapter_triggers body
+    name, Ability_target_test.trigger name (Cr_card_dsl.Trigger_event.Final_chapter You) body
   in
   let extra_defs =
     String.Map.of_alist_exn
-      [ listener "Observer" (Sequence [ Require_target `Target_creature; Draw 1 ])
+      [ listener "Observer" (Sequence [ Require_target (`Creature Object_filter.Any); Draw 1 ])
       ; listener "Listener" (Draw 1) ]
   in
   let t = engine ~extra_defs () in
@@ -251,7 +246,7 @@ let%test_unit "CR 603.3b. Final chapter listeners go above every ordinary trigge
       ~owner:Seat_0
       (Cr_rules_test.mk_card ~types:[ Enchantment ] "Urabrask")
   in
-  work.copy_of <- Some { work.oracle with name = "The Great Work" };
+  work.copy_of <- Some (Cr_card_dsl.Face_def.transform Great_work work.printed);
   work.last_lore <- 2;
   Cr_object.add_counters work (Generic "Lore") 3;
   let _, options = order_prompt Seat_0 (decision t) in

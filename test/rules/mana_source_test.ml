@@ -105,7 +105,7 @@ let%test_unit "Urza tapping Vivi leaves Vivi's own activation available" =
     let bear = opponent t in
     let spell = hand t "Pongify" in
     artifact t vivi;
-    if explicit then manual t urza vivi.oracle.name;
+    if explicit then manual t urza (Cr_object.physical_name vivi);
     cast t Seat_0 spell ~target:(Permanent bear.id);
     settle t;
     assert vivi.tapped;
@@ -131,7 +131,7 @@ let%test_unit "A Treasure paying through Urza stays in play and cannot tap twice
     settle t;
     let treasure =
       List.find_exn (I.battlefield t) ~f:(fun o ->
-        o.is_token && String.equal o.oracle.name "Treasure Token")
+        o.is_token && String.equal (Cr_object.physical_name o) "Treasure Token")
     in
     let target = Option.some_if blue (Action.Target.Permanent bear.id) in
     cast ?target t Seat_0 spell;

@@ -187,7 +187,7 @@ let%test_unit "An activated ability identifies Harnfel while its front face stay
   A.activate t obj "Discard a card";
   A.choose t [ "Grizzly Bears" ];
   check t "Harnfel, Horn of Bounty" [ "Discard a card" ];
-  [%test_eq: string] Face_timing_test.birgi obj.oracle.name;
+  [%test_eq: string] Face_timing_test.birgi (Cr_object.physical_name obj);
   settle t;
   assert (Zone.equal discard.zone Graveyard)
 ;;
@@ -325,7 +325,7 @@ let%test_unit "CR 113.7a. The public ability face survives a return to hand" =
   Storm_test.go t Seat_1;
   cast t Seat_1 answer ~target:(Permanent obj.id);
   ignore (until t (fun () -> Zone.equal obj.zone Hand) : Seat.t * Action.Prompt_kind.t);
-  [%test_eq: string] Face_timing_test.birgi (Cr_object.current_face obj).name;
+  [%test_eq: string] Face_timing_test.birgi (Cr_object.name obj);
   let _, face = List.hd_exn (I.stack_entries_with_faces t) in
   [%test_eq: string] Face_timing_test.harnfel (Option.value_exn face).name;
   settle t

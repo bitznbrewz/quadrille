@@ -46,7 +46,7 @@ let%test_unit "CR 103.8a. A duel skips the starter's entire first draw step" =
   keep_all t;
   let pact =
     List.find_exn (I.hand t Seat_1) ~f:(fun c ->
-      String.equal c.oracle.name "Pact of the Titan")
+      String.equal (Cr_types.Cr_object.physical_name c) "Pact of the Titan")
   in
   let choices = after_upkeep t in
   assert (Option.is_some (cast_index choices pact));

@@ -111,7 +111,7 @@ let%test_unit "Clever Concealment permits zero targets and rechecks every nonlan
       choose t names;
       let item = List.hd_exn (I.stack_entries t) in
       assert (Bool.equal (Option.is_some item.target) (not (List.is_empty names)));
-      left.copy_of <- Some (mk_card ~types:[ Land ] "Island");
+      left.copy_of <- Some (Printed_characteristics.of_oracle (mk_card ~types:[ Land ] "Island"));
       I.resolve_all_stack t;
       [%test_eq: bool] (fizzled t name) (List.length names = 1);
       assert (not left.phased_out);
@@ -157,7 +157,7 @@ let%test_unit "Clever Concealment phases exactly the surviving subset of any tar
       in
       let names =
         List.filter_map objects ~f:(fun (o, change) ->
-          Option.some_if (not (equal change Unchosen)) o.oracle.name)
+          Option.some_if (not (equal change Unchosen)) (Cr_object.physical_name o))
       in
       let name = "Clever Concealment" in
       activate game (instant game name) name;
@@ -165,7 +165,7 @@ let%test_unit "Clever Concealment phases exactly the surviving subset of any tar
       List.iteri objects ~f:(fun i (o, change) ->
         match change with
         | Unchosen | Legal -> ()
-        | Becomes_land -> o.copy_of <- Some (mk_card ~types:[ Land ] "Island")
+        | Becomes_land -> o.copy_of <- Some (Printed_characteristics.of_oracle (mk_card ~types:[ Land ] "Island"))
         | Blinks -> Response.apply o Returns
         | Donated ->
           I.add_continuous_effect

@@ -88,7 +88,7 @@ let%test_unit "CR 701.20, 701.23. The search stays private until all four differ
       | _ -> None)
   in
   List.iter selected ~f:(fun o ->
-    assert (String.is_substring summary ~substring:o.oracle.name))
+    assert (String.is_substring summary ~substring:(Cr_object.physical_name o)))
 ;;
 
 let%test_unit "CR 404.3. The Gifts owner can stop early and order both graveyard cards \
@@ -275,7 +275,7 @@ let%test_unit "A public Promise choice reveals only the displayed face of a disg
   act t Seat_0 (Choose_option_indices [ 0 ]);
   let header, _ = options t Seat_1 in
   assert (String.is_substring header ~substring:"Face-down creature");
-  assert (not (String.is_substring header ~substring:falcon.oracle.name));
+  assert (not (String.is_substring header ~substring:(Cr_object.physical_name falcon)));
   choose t Seat_1 [ bear ];
   settle t;
   assert (falcon.face_down && Cr_object.counter_count falcon Vow = 1)
@@ -429,7 +429,7 @@ let%test_unit "CR 708.9. A prior graveyard order names only the visible face unt
   ignore (promise t Seat_0 : Cr_object.t);
   choose t Seat_0 [ a ];
   let header, _ = options t Seat_1 in
-  assert (not (String.is_substring header ~substring:falcon.oracle.name));
+  assert (not (String.is_substring header ~substring:(Cr_object.physical_name falcon)));
   choose t Seat_1 [ c ];
   order t Seat_0 [ falcon; b ];
   let header, _ = options t Seat_1 in
@@ -445,7 +445,7 @@ let%test_unit "CR 708.9. A prior graveyard order names only the visible face unt
   order t Seat_1 [ d; e ];
   settle t;
   [%test_eq: Zone.t] Graveyard falcon.zone;
-  assert (not (String.is_substring header ~substring:falcon.oracle.name))
+  assert (not (String.is_substring header ~substring:(Cr_object.physical_name falcon)))
 ;;
 
 let%test_unit "CR 701.20d. Ponder conceals only the reordered cards unless it shuffles" =
@@ -462,7 +462,7 @@ let%test_unit "CR 701.20d. Ponder conceals only the reordered cards unless it sh
     cast t Seat_0 ponder;
     await t;
     choose t Seat_0 [ b; a; c ];
-    let remaining = [ outside.id, outside.oracle.name ] in
+    let remaining = [ outside.id, (Cr_object.physical_name outside) ] in
     [%test_eq: (Ids.Card_instance_id.t * string) list] remaining (seen_in_order t Seat_1);
     Cr_rules_test.Activation_test.choose
       t

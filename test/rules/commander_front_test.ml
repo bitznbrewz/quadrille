@@ -18,7 +18,7 @@ let%test_unit "CR 205.3m. Creature subtypes printed on the original commanders" 
   let actual =
     List.map types ~f:(fun (seat, kinds) ->
       let commander = List.hd_exn (I.command_zone t seat) in
-      let permanent = I.put_on_battlefield t ~owner:seat commander.oracle in
+      let permanent = I.put_on_battlefield t ~owner:seat (Cr_object.For_view.oracle commander) in
       let ev = eval t permanent in
       seat, List.filter kinds ~f:(Evaluated_characteristics.has_creature_type ev))
   in

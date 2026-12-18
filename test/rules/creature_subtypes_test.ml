@@ -56,7 +56,9 @@ let%test_unit "CR 205.3m, 302.3 — registered creature fronts, pod cards and co
      repair a missing subtype in the command zone, hand or library. *)
   let t = engine () in
   Map.iter (I.all_objects t) ~f:(fun o ->
-    if creature_front o.oracle then check_front o.oracle o.subtypes)
+    let oracle = Cr_object.For_view.oracle o in
+    if creature_front oracle then
+      check_front oracle (Option.value_exn (Printed_characteristics.For_layers_and_view.subtypes o.printed)))
 ;;
 
 (* Haliya, Guided by Light — 9b0af3ad-1b4d-4480-af91-fe9baee5d1c5. *)
@@ -104,7 +106,9 @@ let%test_unit "Heliod excludes Gods in the graveyard and has Phyrexian only on i
   cast t Seat_0 removal ~target:(Permanent source.id);
   settle t;
   [%test_eq: Zone.t] Graveyard source.zone;
-  [%test_eq: Subtype.t list] [ Creature_type "God" ] source.subtypes
+  [%test_eq: Subtype.t list]
+    [ Creature_type "God" ]
+    (Cr_layers.outside_battlefield ~extra_defs:String.Map.empty source).subtypes
 ;;
 
 (* Coveted Falcon — 4c495e94-3194-47c7-8129-dd0a0f915daa. *)
@@ -114,7 +118,7 @@ let%test_unit "CR 708.2, 708.8 — Coveted Falcon regains Bird only as it turns 
   I.add_mana t Seat_0 Colorless 4;
   I.add_mana t Seat_0 (Color U) 1;
   activate t falcon "Disguise";
-  [%test_eq: Subtype.t list] [] falcon.subtypes;
+  [%test_eq: Subtype.t list] [] (Cr_layers.outside_battlefield ~extra_defs:String.Map.empty falcon).subtypes;
   settle t;
   [%test_eq: Subtype.t list] [] (eval t falcon).subtypes;
   activate t falcon "Turn face up";

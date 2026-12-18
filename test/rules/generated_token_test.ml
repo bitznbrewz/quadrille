@@ -20,7 +20,7 @@ let put t name = I.put_on_battlefield t ~owner:Seat_0 (card name)
 let check t (obj : Cr_object.t) subtypes =
   let ev = eval t obj in
   let name = String.concat ~sep:" " (subtypes @ [ "Token" ]) in
-  [%test_eq: string * string] (name, name) (obj.oracle.name, ev.name);
+  [%test_eq: string * string] (name, name) ((Cr_object.physical_name obj), ev.name);
   if E.is_creature ev
   then List.iter subtypes ~f:(fun subtype -> assert (E.has_creature_type ev subtype))
 ;;
@@ -81,7 +81,7 @@ let pay t (sacrifice : Cr_object.t) =
     [%test_eq: string list]
       [ sprintf
           "%s (#%d)"
-          sacrifice.oracle.name
+          (Cr_object.physical_name sacrifice)
           (Ids.Card_instance_id.to_int sacrifice.id)
       ]
       options;
@@ -325,7 +325,7 @@ let%test_unit "CR 111.4. Nahiri's Kor Soldier takes both types and her Blade kee
     let token = single t in
     if blade
     then (
-      [%test_eq: string] "Stoneforged Blade" token.oracle.name;
+      [%test_eq: string] "Stoneforged Blade" (Cr_object.physical_name token);
       [%test_eq: Subtype.t list] [ Equipment ] (eval t token).subtypes)
     else check t token [ "Kor"; "Soldier" ])
 ;;
@@ -399,9 +399,9 @@ let%test_unit "CR 111.4. Copies keep the source name" =
   settle t;
   [%test_eq: string * Seat.t]
     ("Wedding Ring", Seat_1)
-    ((single t).oracle.name, (single t).owner);
+    (Cr_object.physical_name (single t), (single t).owner);
   [%test_eq: int] 4 (eval t (single t)).mana_value;
-  [%test_eq: Card.Oracle_card.t] ring.oracle (single t).oracle;
+  [%test_eq: Card.Oracle_card.t] (Cr_object.For_view.oracle ring) (Cr_object.For_view.oracle (single t));
   let t = engine () in
   let mage = I.put_in_hand t ~owner:Seat_0 (card "Coruscation Mage") in
   I.add_mana t Seat_0 (Color R) 4;
@@ -417,7 +417,12 @@ let%test_unit "A custom named-token cost still requires its literal name" =
   let foundry = Dsl.lookup (card "Retrofitter Foundry") in
   let ability =
     List.find_exn foundry.activated ~f:(fun a ->
-      Option.equal String.equal a.cost.sacrifice_token_named (Some "Thopter"))
+      Option.equal Object_filter.equal a.cost.sacrifice_matching
+        (Some (Has_subtype (Creature_type "Thopter"))))
+  in
+  let ability =
+    { ability with cost =
+        { ability.cost with sacrifice_matching = None; sacrifice_token_named = Some "Thopter" } }
   in
   let named = { Dsl.Token_spec.soldier_1_1_tapped with name = "Thopter" } in
   let spell = Cr_rules_test.mk_card ~types:[ Sorcery ] "Make namesake" in

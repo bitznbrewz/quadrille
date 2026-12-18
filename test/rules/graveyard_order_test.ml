@@ -9,7 +9,7 @@ let ids cards = List.map cards ~f:(fun (o : Cr_object.t) -> o.id)
 let grave t seat = ids (I.graveyard t seat)
 
 let label (o : Cr_object.t) =
-  sprintf "%s (#%d)" o.oracle.name (Ids.Card_instance_id.to_int o.id)
+  sprintf "%s (#%d)" (Cr_object.physical_name o) (Ids.Card_instance_id.to_int o.id)
 ;;
 
 let order ?prior t seat cards =
@@ -70,7 +70,7 @@ let%test_unit "CR 101.4b and 404.3. Owners order simultaneous deaths before anyt
     let older = I.put_in_graveyard t ~owner:Seat_1 (from_catalog "Opt") in
     ignore (sweep t : Seat.t * Action.Prompt_kind.t);
     let act_spell = List.hd_exn (I.graveyard t Seat_0) in
-    [%test_eq: string] "Blasphemous Act" act_spell.oracle.name;
+    [%test_eq: string] "Blasphemous Act" (Cr_object.physical_name act_spell);
     let first = if reverse then [ a; b ] else [ b; a ] in
     order t Seat_0 first;
     List.iter [ a; b; c; d ] ~f:(fun obj -> [%test_eq: Zone.t] Battlefield obj.zone);

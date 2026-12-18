@@ -10,7 +10,7 @@ let add_opt t = I.put_in_hand t ~owner:Seat_0 (card "Opt")
 let discard_index options (obj : Cr_object.t) =
   let suffix = sprintf "(#%d)" (Ids.Card_instance_id.to_int obj.id) in
   List.findi options ~f:(fun _ option -> String.is_suffix option ~suffix)
-  |> Option.value_exn ~message:("Missing discard choice for " ^ obj.oracle.name)
+  |> Option.value_exn ~message:("Missing discard choice for " ^ Cr_object.physical_name obj)
   |> fst
 ;;
 
@@ -285,7 +285,7 @@ let%test_unit "CR 613.7m and 613.11. One controller orders conflicting limits re
            assert (not (List.exists (I.battlefield t) ~f:(fun obj -> obj.is_token))));
        let index (o : Cr_object.t) =
          List.findi_exn options ~f:(fun _ label ->
-           String.is_substring label ~substring:o.oracle.name)
+           String.is_substring label ~substring:(Cr_object.physical_name o))
          |> fst
        in
        let order = if finite then [ folio; toad ] else [ toad; folio ] in

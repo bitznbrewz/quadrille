@@ -31,7 +31,7 @@ let hire options =
 
 let check_token (token : Cr_object.t) ev =
   assert token.is_token;
-  [%test_eq: string] "Shapeshifter Token" token.oracle.name;
+  [%test_eq: string] "Shapeshifter Token" (Cr_object.physical_name token);
   [%test_eq: Card.Color.t list] [] ev.E.colors;
   [%test_eq: int * int] (3, 2) (E.effective_power ev, E.effective_toughness ev);
   assert (E.has_keyword ev Changeling && E.has_creature_type ev "Soldier");
@@ -48,7 +48,7 @@ let%test_unit "CR 111.3–4, 702.73a and 613.1d,f: changeling acts before abilit
      raise_s [%message "Expected the market's modes" (prompt : Action.Prompt_kind.t)]);
   let token = List.find_exn (I.battlefield t) ~f:(fun obj -> obj.is_token) in
   check_token token (eval t token);
-  let copycat = put { (printed ()) with name = token.oracle.name } in
+  let copycat = put { (printed ()) with name = Cr_object.physical_name token } in
   assert (not (E.has_keyword (eval t copycat) Changeling));
   ignore (put (from_catalog "Captain of the Watch") : Cr_object.t);
   let soldier = eval t token in
@@ -121,7 +121,7 @@ let record_game () =
     if not
          (List.exists battlefield ~f:(fun obj -> obj.is_token)
           && List.exists battlefield ~f:(fun obj ->
-            (not obj.is_token) && String.equal obj.oracle.name "Shapeshifter"))
+            (not obj.is_token) && String.equal (Cr_object.physical_name obj) "Shapeshifter"))
     then play (remaining - 1)
   in
   play 300;
@@ -138,7 +138,7 @@ let%test_unit "A printed-card overlay stays separate from the token across save 
   let check t =
     let printed =
       List.find_exn (I.battlefield t) ~f:(fun obj ->
-        (not obj.is_token) && String.equal obj.oracle.name "Shapeshifter")
+        (not obj.is_token) && String.equal (Cr_object.physical_name obj) "Shapeshifter")
       |> eval t
     in
     assert (E.has_keyword printed Flying && not (E.has_keyword printed Changeling));

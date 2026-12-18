@@ -388,7 +388,7 @@ let project_for_seat t for_seat : View.Seat_view.t =
       let command_zone =
         List.map p.command_zone ~f:(fun id ->
           let c = obj_exn t id in
-          ({ instance_id = id; oracle = c.oracle } : View.Hand_card_view.t))
+          ({ instance_id = id; oracle = Cr_object.For_view.oracle c } : View.Hand_card_view.t))
       in
       let commander_damage_taken =
         List.map (all_seats t) ~f:(fun src ->
@@ -401,7 +401,7 @@ let project_for_seat t for_seat : View.Seat_view.t =
        ; hand_count = List.length p.hand
        ; library_count = List.length p.library
        ; graveyard_top =
-           List.take p.graveyard 5 |> List.map ~f:(fun id -> (obj_exn t id).oracle.name)
+           List.take p.graveyard 5 |> List.map ~f:(fun id -> Cr_object.physical_name (obj_exn t id))
        ; command_zone
        ; commander_casts = p.commander_casts
        ; commander_damage_taken
@@ -417,7 +417,7 @@ let project_for_seat t for_seat : View.Seat_view.t =
         (* Adjust oracle base P/T so Permanent_view.effective_power/toughness (=
            oracle.power + plus_one_counters) matches exact Layer-7 evaluated P/T! *)
         let proj_oracle =
-          let o = Evaluated_characteristics.to_protocol_oracle ~base:(Cr_object.current_face obj) ev in
+          let o = Evaluated_characteristics.to_protocol_oracle ev in
           { o with
             power = Option.map o.power ~f:(fun pw -> pw - plus_one)
           ; toughness = Option.map o.toughness ~f:(fun tg -> tg - plus_one)
@@ -441,11 +441,11 @@ let project_for_seat t for_seat : View.Seat_view.t =
   let my_hand =
     List.map (player t for_seat).hand ~f:(fun id ->
       let c = obj_exn t id in
-      ({ instance_id = id; oracle = c.oracle } : View.Hand_card_view.t))
+      ({ instance_id = id; oracle = Cr_object.For_view.oracle c } : View.Hand_card_view.t))
   in
   let privately_revealed_to_me =
     let show owner (obj : Cr_object.t) =
-      owner, ({ instance_id = obj.id; oracle = obj.oracle } : View.Hand_card_view.t)
+      owner, ({ instance_id = obj.id; oracle = Cr_object.For_view.oracle obj } : View.Hand_card_view.t)
     in
     let top = visible_library_top t for_seat in
     let library owner =
@@ -522,7 +522,7 @@ let alloc_object
   let def = Dsl.lookup ~extra_defs oracle in
   let obj : Cr_object.t =
     { id
-    ; oracle
+    ; printed = Printed_characteristics.of_oracle ~subtypes:def.subtypes oracle
     ; owner
     ; controller = owner
     ; control_origin = None
@@ -531,7 +531,7 @@ let alloc_object
     ; refreshed_timestamp = None
     ; is_commander
     ; is_token = false
-    ; intrinsic_keywords = List.filter def.extra_keywords ~f:(Cr_keyword.equal Changeling)
+
     ; visibility
     ; tapped = false
     ; summoning_sick = false
@@ -550,11 +550,12 @@ let alloc_object
     ; cast_from_hand = false
     ; mana_spent_colors = []
     ; mana_spent_total = 0
-    ; chosen_label = None
-    ; subtypes = def.subtypes
+    ; designation = None
+
     ; copy_of = None
-    ; triggered_this_turn = 0
+    ; triggered_this_turn = Int.Set.empty
     ; activated_this_turn = 0
+    ; attacked_this_turn = false
     ; used_abilities = []
     ; dealt_damage_this_turn = false
     ; suspected = false
@@ -882,7 +883,8 @@ module Inspect = struct
           (match face.kind with
            | Face_down_disguise -> None
            | Primary | Mdfc_back | Split_half -> Some face.oracle)
-        | Activated { source; _ } | Triggered { source; _ } -> source.public_face
+        | Activated { source; _ } | Triggered { source; _ } ->
+          Option.map source.public_face ~f:Printed_characteristics.For_layers_and_view.to_oracle
       in
       stack_entry_view item, face)
   ;;
@@ -963,6 +965,17 @@ module Inspect = struct
   ;;
   let evaluated_battlefield t = evaluate_battlefield t
   let evaluated_object t id = Map.find (evaluate_battlefield t) id
+  let evaluated_rules t id = Option.map (evaluated_object t id) ~f:(active_rules t)
+
+  let matches_filter t ~controller ?source filter id =
+    let eval = evaluate_battlefield t in
+    let source = Option.bind source ~f:(find_obj t) in
+    let ctx = filter_context t ~eval ~controller ?source in
+    Option.exists (find_obj t id) ~f:(fun obj ->
+      not obj.phased_out && Eval_filter.matches ctx filter obj (characteristics t obj))
+  ;;
+
+
 
   let commander_damage t ~defender ~from_commander_owner =
     (player t defender).commander_damage_from.(Seat.to_int from_commander_owner)
@@ -1002,7 +1015,7 @@ module Inspect = struct
     let def = lookup_def t oracle in
     let obj : Cr_object.t =
       { id
-      ; oracle
+      ; printed = Printed_characteristics.of_oracle ~subtypes:def.subtypes oracle
       ; owner
       ; controller = owner
       ; control_origin = None
@@ -1011,7 +1024,7 @@ module Inspect = struct
       ; refreshed_timestamp = None
       ; is_commander = false
       ; is_token = false
-      ; intrinsic_keywords = List.filter def.extra_keywords ~f:(Cr_keyword.equal Changeling)
+
       ; visibility
       ; tapped = false
       ; summoning_sick = false
@@ -1030,11 +1043,12 @@ module Inspect = struct
       ; cast_from_hand = false
       ; mana_spent_colors = []
       ; mana_spent_total = 0
-      ; chosen_label = None
-      ; subtypes = def.subtypes
+      ; designation = None
+
       ; copy_of = None
-      ; triggered_this_turn = 0
+      ; triggered_this_turn = Int.Set.empty
       ; activated_this_turn = 0
+      ; attacked_this_turn = false
       ; used_abilities = []
       ; dealt_damage_this_turn = false
       ; suspected = false
@@ -1160,7 +1174,7 @@ module Inspect = struct
                   Hashtbl.set
                     t.objects
                     ~key:id
-                    ~data:{ orig_obj with oracle = hidden_sentinel_oracle });
+                    ~data:{ orig_obj with printed = Printed_characteristics.of_oracle hidden_sentinel_oracle });
                 assert (View.Seat_view.equal baseline (project_for_seat t viewer)))
               ~finally:(fun () ->
                 set_zone orig_ids;

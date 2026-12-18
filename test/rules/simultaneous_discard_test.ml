@@ -74,7 +74,7 @@ let%test_unit "CR 101.4a and 701.9. Earlier Geier Reach selections stay hidden u
       List.find_mapi_exn (I.hand t Seat_0) ~f:(fun i obj ->
         Option.some_if (Ids.Card_instance_id.equal obj.id chosen.id) i)
     in
-    assert (String.is_prefix (List.nth_exn options index) ~prefix:chosen.oracle.name);
+    assert (String.is_prefix (List.nth_exn options index) ~prefix:(Cr_object.physical_name chosen));
     act t Seat_0 (Choose_option_indices [ index ]);
     unchanged ();
     let next = decision t, Cr_engine.project_for_seat t Seat_1 in
@@ -140,7 +140,7 @@ let%test_unit "CR 101.4, 404.3. Each opponent chooses two physical cards in grav
 ;;
 
 let%test_unit "CR 701.9b. Target player makes the choice and the sequence resumes once" =
-  check ~targeted:true (Target_player_discards (`Opponent_player, 2)) [ Seat_1 ]
+  check ~targeted:true (Target_player_discards (`Player Player_rel.Opponent, 2)) [ Seat_1 ]
 ;;
 
 let%test_unit "CR 701.9b. Controller chooses self-discards and graveyard order" =
@@ -170,7 +170,7 @@ let%test_unit "Validated discards with real choices retain Full, negative counts
   List.iter
     Cr_card_dsl.Effect.
       [ false, Discard_self 1
-      ; true, Target_player_discards (`Opponent_player, 1)
+      ; true, Target_player_discards (`Player Player_rel.Opponent, 1)
       ; false, Each_opp_discards 1
       ; false, Loot { draw = 1; discard = 1 }
       ]
@@ -188,13 +188,19 @@ let%test_unit "Validated discards with real choices retain Full, negative counts
 ;;
 
 let%test_unit "CR 601.2c. A target discard needs a player target, even in a sequence" =
-  let _, def = spell (Target_player_discards (`Opponent_player, 1)) in
+  let _, def = spell (Target_player_discards (`Player Player_rel.Opponent, 1)) in
   let encoded = Dsl.Card_def.sexp_of_t def |> Sexp.to_string_mach in
   List.iter
-    [ `No_target; `Target_creature; `Any_target; `Any_target_dealt_damage_this_turn ]
+    [ `No_target
+    ; `Creature Object_filter.Any
+    ; `Damageable (Player_rel.Any, Object_filter.Any)
+    ; `Damageable (Player_rel.Dealt_damage_this_turn, Object_filter.Dealt_damage_this_turn)
+    ]
     ~f:(fun spec ->
-      let malformed = String.substr_replace_all encoded ~pattern:"Opponent_player"
+      let pattern = Target_spec.sexp_of_t (`Player Opponent) |> Sexp.to_string_mach in
+      let malformed = String.substr_replace_all encoded ~pattern
           ~with_:(Target_spec.sexp_of_t spec |> Sexp.to_string_mach) in
+      assert (not (String.equal malformed encoded));
       assert (Result.is_error (Result.try_with (fun () ->
         Dsl.Card_def.t_of_sexp (Sexp.of_string malformed)))))
 ;;
@@ -205,7 +211,7 @@ let%test_unit "CR 609.3. Zero discards skip the prompt and excess discards stop 
   let t, _, _ = run (Discard_self 0) in
   settle t;
   [%test_eq: int] 41 (I.life t Seat_2);
-  let t, _, _ = run ~targeted:true (Target_player_discards (`Opponent_player, 17)) in
+  let t, _, _ = run ~targeted:true (Target_player_discards (`Player Player_rel.Opponent, 17)) in
   let cards = List.rev (I.hand t Seat_1) in
   assert (List.length cards < 17);
   submit t Seat_1 cards;

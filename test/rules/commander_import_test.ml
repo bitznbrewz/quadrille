@@ -15,7 +15,7 @@ let check_command_zone (deck : Deck.t) =
   Cr_engine.set_check_invariants t true;
   [%test_eq: int] 1 (List.length (I.command_zone t Seat_0));
   let commander = List.hd_exn (I.command_zone t Seat_0) in
-  [%test_eq: Card.Oracle_card.t] deck.commander commander.oracle;
+  [%test_eq: Card.Oracle_card.t] deck.commander (Cr_types.Cr_object.For_view.oracle commander);
   I.check_hidden_info_invariant t
 ;;
 

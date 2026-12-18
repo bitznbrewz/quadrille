@@ -93,7 +93,12 @@ let%test_unit "CR 700.1. Separate damage instructions do not merge during resolu
   let name = "Two hits" in
   let def =
     { (Cr_card_dsl.Card_def.default ~name ~coverage:Full) with
-      spell = Resolve (Sequence [ Deal_damage_to_target (`Target_creature, 1); Deal_damage_to_target (`Target_creature, 2) ])
+      spell =
+        Resolve
+          (Sequence
+             [ Deal_damage_to_target (`Creature Object_filter.Any, 1)
+             ; Deal_damage_to_target (`Creature Object_filter.Any, 2)
+             ])
     }
   in
   let t = engine ~extra_defs:(String.Map.singleton name def) () in
@@ -122,7 +127,7 @@ let redirect_after_donation exit =
   let name = "Blink" in
   let def =
     { (Cr_card_dsl.Card_def.default ~name ~coverage:Full) with
-      spell = Resolve (Flicker_target `Target_permanent)
+      spell = Resolve (Flicker_target (`Permanent Object_filter.Any))
     }
   in
   let t = engine ~extra_defs:(String.Map.singleton name def) () in

@@ -29,11 +29,32 @@ val has_active_static
   -> (Cr_card_dsl.Static_def.t -> bool)
   -> bool
 
-val has_active_perm_named : t -> ?controller:Seat.t -> string -> bool
+val attacking : t -> Ids.Card_instance_id.t -> bool
+val filter_world
+  : t -> Evaluated_characteristics.t Ids.Card_instance_id.Map.t -> Eval_filter.world
+val eval_context
+  : t -> Evaluated_characteristics.t Ids.Card_instance_id.Map.t -> Cr_layers.Eval_context.t
+val filter_source : t -> ability_source -> Cr_object.t
+val filter_context
+  :  ?source:Cr_object.t
+  -> ?affected:Seat.t
+  -> ?x:int
+  -> ?trigger_amount:int
+  -> t
+  -> eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t
+  -> controller:Seat.t
+  -> Eval_filter.context
+val active_rules : t -> Evaluated_characteristics.t -> Cr_card_dsl.Card_def.t
+val has_static : t -> Evaluated_characteristics.t -> Cr_card_dsl.Static_def.t -> bool
+val turn_up_rules : t -> Cr_object.t -> Cr_card_dsl.Face_def.t
+val off_battlefield_face : Cr_object.t -> Card.Oracle_card.t
+val characteristics : t -> Cr_object.t -> Evaluated_characteristics.t
+val spell_characteristics
+  : t -> controller:Seat.t -> Cr_card_dsl.Cast_plan.t -> Cr_object.t * Evaluated_characteristics.t
 
 val collect_replacement_rules
   :  t
-  -> ?etb_obj_id:Ids.Card_instance_id.t
+  -> ?entrant:(Ids.Card_instance_id.t * Evaluated_characteristics.t)
   -> ?return_commander:bool
   -> unit
   -> Cr_replacement.Rule.t list
@@ -68,6 +89,7 @@ val can_target_permanent
 val matches_permanent
   :  t
   -> caster:Seat.t
+  -> ?source:Cr_object.t
   -> Target_spec.permanent
   -> Cr_object.t
   -> Evaluated_characteristics.t
@@ -78,5 +100,9 @@ val enumerate_targets_for_spec
   -> caster:Seat.t
   -> ?is_instant:bool
   -> ?exclude_id:Ids.Card_instance_id.t
+  -> ?source:Cr_object.t
+  -> ?affected:Seat.t
+  -> ?x:int
+  -> ?trigger_amount:int
   -> Target_spec.t
   -> Action.Target.t option list

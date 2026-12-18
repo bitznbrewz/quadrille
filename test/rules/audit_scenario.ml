@@ -70,7 +70,7 @@ let cast_index ?target choices (obj : Cr_object.t) =
 
 let cast ?target t seat (obj : Cr_object.t) =
   let index =
-    cast_index ?target (priority t seat) obj |> Option.value_exn ~message:obj.oracle.name
+    cast_index ?target (priority t seat) obj |> Option.value_exn ~message:(Cr_object.physical_name obj)
   in
   act t seat (Choose_legal_index { index; mana_constraint = None })
 ;;

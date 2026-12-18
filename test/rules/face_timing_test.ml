@@ -87,7 +87,7 @@ let%test_unit "CR 601.3b. Liberator permits only Harnfel during an end step" =
     if flash
     then (
       A.activate t obj harnfel;
-      [%test_eq: string] harnfel (Cr_object.current_face obj).name;
+      [%test_eq: string] harnfel (Cr_object.name obj);
       [%test_eq: int] 5 obj.mana_spent_total))
 ;;
 
@@ -136,7 +136,7 @@ let%test_unit "A rejected Harnfel submission preserves both library permissions 
   A.activate t obj (label "Citadel");
   [%test_eq: int] 35 (I.life t Seat_0);
   [%test_eq: int] 5 (money t);
-  [%test_eq: string] harnfel (Cr_object.current_face obj).name
+  [%test_eq: string] harnfel (Cr_object.name obj)
 ;;
 
 let%test_unit "CR 712.8b. Citadel uses each printed face value and still charges \
@@ -233,7 +233,7 @@ let%test_unit "Joined Oracle names still select Harnfel and the correct Revenge 
   in
   I.add_mana t Seat_0 (Color R) 5;
   A.activate t obj ("[" ^ harnfel ^ "]");
-  [%test_eq: string] harnfel (Cr_object.current_face obj).name;
+  [%test_eq: string] harnfel (Cr_object.name obj);
   let t = engine () in
   board t arbiter;
   let obj =
@@ -280,10 +280,10 @@ let%test_unit "CR 709.3b. The cast half is public through resolution and the car
         else "Revival", Action.Target.Permanent bear.id, "Return target creature card"
       in
       cast t Seat_0 ~target card;
-      [%test_eq: string] name (Cr_object.current_face card).name;
+      [%test_eq: string] name (Cr_object.name card);
       [%test_eq: int]
         (if back then 6 else 2)
-        (Card.Oracle_card.mana_value (Cr_object.current_face card));
+        (Card.Oracle_card.mana_value (Cr_object.For_view.face card));
       List.iter Seat.all ~f:(fun s ->
         let item = List.hd_exn (Cr_engine.project_for_seat t s).stack in
         [%test_eq: string] name item.card_name;
@@ -300,8 +300,8 @@ let%test_unit "CR 709.3b. The cast half is public through resolution and the car
           | _ -> None)
       in
       [%test_eq: string list] [ name; name ] names;
-      [%test_eq: string] printed (Cr_object.current_face card).name;
-      [%test_eq: int] 8 (Card.Oracle_card.mana_value (Cr_object.current_face card));
+      [%test_eq: string] printed (Cr_object.name card);
+      [%test_eq: int] 8 (Card.Oracle_card.mana_value (Cr_object.For_view.face card));
       [%test_eq: Zone.t] Graveyard card.zone;
       [%test_eq: Zone.t] (if back then Graveyard else Battlefield) bear.zone;
       [%test_eq: int] (if back then 20 else 40) (I.life t Seat_1)))
@@ -316,5 +316,5 @@ let%test_unit "CR 712.8c. Harnfel carries its back-face rules text on the stack"
   [%test_eq: string] harnfel shown.card_name;
   assert (String.is_substring shown.oracle_text ~substring:"Exile the top two cards");
   settle t;
-  [%test_eq: string] harnfel (Cr_object.current_face obj).name
+  [%test_eq: string] harnfel (Cr_object.name obj)
 ;;

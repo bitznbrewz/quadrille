@@ -40,42 +40,42 @@ let%test_unit "R49. Every consuming position rejects missing and incompatible op
     ; (instant, fun e -> sprintf {|{"channel":{"cost":"{X}","effect":%s}}|} e)
     ; ( artifact
       , fun e -> sprintf {|{"activated":[{"cost":{"tap_self":true},"effect":%s}]}|} e )
-    ; (artifact, fun e -> sprintf {|{"triggers":[{"event":"on_etb_self","effect":%s}]}|} e)
+    ; (artifact, fun e -> sprintf {|{"triggers":[{"event":{"kind":"enters_battlefield","filter":"self"},"effect":%s}]}|} e)
     ]
   in
   List.iter routes ~f:(fun (card, wrap) ->
     List.iter
       [ {|{"kind":"deal_damage_to_target","amount":3}|}
-      ; {|{"kind":"deal_damage_to_target","target":"no_target","amount":3}|}
-      ; {|{"kind":"deal_damage_to_target","target":"target_spell","amount":3}|}
-      ; {|{"kind":"deal_damage_to_target","target":"target_artifact","amount":3}|}
-      ; {|{"kind":"target_player_draws","target":"target_opponent_creature","amount":2}|}
-      ; {|{"kind":"target_player_discards","target":"any_target","amount":1}|}
-      ; {|{"kind":"destroy_target","target":"opponent_player"}|}
-      ; {|{"kind":"counter_target_spell","target":"target_permanent"}|}
-      ; {|{"kind":"flicker_target","target":"target_gy_creature"}|}
-      ; {|{"kind":"reanimate_gy_card","target":"target_gy_card","lose_mv_life":true}|}
-      ; {|{"kind":"reanimate_gy_card","target":"target_gy_creature","spec":"target_gy_card","any_gy":true}|}
-      ; {|{"kind":"return_gy_card_to_hand","target":"target_gy_creature"}|}
-      ; {|{"kind":"return_gy_card_to_hand","target":"target_own_gy_creature","spec":"target_land"}|}
-      ; {|{"kind":"draw","target":"any_player","amount":2}|}
-      ; {|{"kind":"sequence","effects":[{"kind":"deal_damage_to_target","target":"target_creature","amount":3},{"kind":"target_player_draws","target":"opponent_player","amount":2}]}|}
+      ; {|{"kind":"deal_damage_to_target","target":{"domain":"no_target"},"amount":3}|}
+      ; {|{"kind":"deal_damage_to_target","target":{"domain":"spell"},"amount":3}|}
+      ; {|{"kind":"deal_damage_to_target","target":{"domain":"permanent","filter":{"type":"Artifact"}},"amount":3}|}
+      ; {|{"kind":"target_player_draws","target":{"domain":"creature","filter":{"controlled_by":"opponent"}},"amount":2}|}
+      ; {|{"kind":"target_player_discards","target":{"domain":"damageable"},"amount":1}|}
+      ; {|{"kind":"destroy_target","target":{"domain":"player","player":"opponent"}}|}
+      ; {|{"kind":"counter_target_spell","target":{"domain":"permanent"}}|}
+      ; {|{"kind":"flicker_target","target":{"domain":"gy_permanent","filter":{"type":"Creature"}}}|}
+      ; {|{"kind":"reanimate_gy_card","target":{"domain":"gy_card"},"lose_mv_life":true}|}
+      ; {|{"kind":"reanimate_gy_card","target":{"domain":"gy_permanent","filter":{"type":"Creature"}},"spec":"target_gy_card","any_gy":true}|}
+      ; {|{"kind":"return_gy_card_to_hand","target":{"domain":"gy_permanent","filter":{"type":"Creature"}}}|}
+      ; {|{"kind":"return_gy_card_to_hand","target":{"domain":"own_gy_permanent","filter":{"type":"Creature"}},"spec":"target_land"}|}
+      ; {|{"kind":"draw","target":{"domain":"player"},"amount":2}|}
+      ; {|{"kind":"sequence","effects":[{"kind":"deal_damage_to_target","target":{"domain":"creature"},"amount":3},{"kind":"target_player_draws","target":{"domain":"player","player":"opponent"},"amount":2}]}|}
       ]
       ~f:(fun raw -> reject card (wrap raw));
     List.iter
-      [ {|{"kind":"deal_damage_to_target","target":"opponent_player","amount":3}|}
-      ; {|{"kind":"deal_damage_to_target","target":"target_opponent_creature","amount":3}|}
-      ; {|{"kind":"target_player_draws","target":"any_player","amount":2}|}
-      ; {|{"kind":"reanimate_gy_card","target":"target_gy_creature","lose_mv_life":true}|}
-      ; {|{"kind":"return_gy_card_to_hand","target":"target_own_gy_creature"}|}
+      [ {|{"kind":"deal_damage_to_target","target":{"domain":"player","player":"opponent"},"amount":3}|}
+      ; {|{"kind":"deal_damage_to_target","target":{"domain":"creature","filter":{"controlled_by":"opponent"}},"amount":3}|}
+      ; {|{"kind":"target_player_draws","target":{"domain":"player"},"amount":2}|}
+      ; {|{"kind":"reanimate_gy_card","target":{"domain":"gy_permanent","filter":{"type":"Creature"}},"lose_mv_life":true}|}
+      ; {|{"kind":"return_gy_card_to_hand","target":{"domain":"own_gy_permanent","filter":{"type":"Creature"}}}|}
       ]
       ~f:(fun raw -> ignore (accept card (wrap raw) : D.Card_def.t)));
   reject
     instant
-    {|{"spell":{"kind":"draw"},"alt_costs":[{"kind":"overload","cost":"{X}","effect":{"kind":"may","effect":{"kind":"deal_damage_to_target","target":"any_target"}}}]}|};
+    {|{"spell":{"kind":"draw"},"alt_costs":[{"kind":"overload","cost":"{X}","effect":{"kind":"may","effect":{"kind":"deal_damage_to_target","target":{"domain":"damageable"}}}}]}|};
   reject
     instant
-    {|{"spell":{"kind":"modal","max_choices":2,"modes":[{"effect":{"kind":"target_player_draws","target":"any_player"}},{"effect":{"kind":"destroy_target","target":"target_artifact"}}]}}|}
+    {|{"spell":{"kind":"modal","max_choices":2,"modes":[{"effect":{"kind":"target_player_draws","target":{"domain":"player"}}},{"effect":{"kind":"destroy_target","target":{"domain":"permanent","filter":{"type":"Artifact"}}}}]}}|}
 ;;
 
 let%test_unit "R49. An enchant filter is mandatory for an Aura and illegal on other cards"
@@ -83,14 +83,14 @@ let%test_unit "R49. An enchant filter is mandatory for an Aura and illegal on ot
   let aura =
     card ~type_line:"Enchantment — Aura" ~oracle_text:"Enchant creature" "New Aura"
   in
-  let spell = {|{"spell":{"kind":"permanent_aura","enchant":"target_creature"}}|} in
+  let spell = {|{"spell":{"kind":"permanent_aura","enchant":{"domain":"creature"}}}|} in
   reject aura {|{"coverage":"full"}|};
   reject aura {|{"spell":{"kind":"permanent_aura"}}|};
-  reject aura {|{"spell":{"kind":"permanent_aura","enchant":"opponent_player"}}|};
+  reject aura {|{"spell":{"kind":"permanent_aura","enchant":{"domain":"player","player":"opponent"}}}|};
   reject artifact spell;
   reject (card ~type_line:"Enchantment" "Ordinary enchantment") spell;
   [%test_eq: D.Spell.t]
-    (Permanent_aura { enchant = `Target_creature })
+    (Permanent_aura { enchant = `Creature Object_filter.Any })
     (accept aura spell).spell
 ;;
 
@@ -98,15 +98,15 @@ let%test_unit "R49. Only events supplying the recipient may consume one or ask i
                payment"
   =
   let trigger event body =
-    sprintf {|{"triggers":[{"event":"%s","effect":{"kind":"%s","amount":1}}]}|} event body
+    sprintf {|{"triggers":[{"event":%s,"effect":{"kind":"%s","amount":1}}]}|} event body
   in
   let payment event =
     sprintf
-      {|{"triggers":[{"event":"%s","optional_payment":{"kind":"affected_player_may_pay_to_prevent","amount":1},"effect":{"kind":"draw"}}]}|}
+      {|{"triggers":[{"event":%s,"optional_payment":{"kind":"affected_player_may_pay_to_prevent","amount":1},"effect":{"kind":"draw"}}]}|}
       event
   in
-  reject artifact (payment "on_etb_self");
-  ignore (accept artifact (payment "on_opp_casts_spell") : D.Card_def.t);
+  reject artifact (payment {|{"kind":"enters_battlefield","filter":"self"}|});
+  ignore (accept artifact (payment {|{"kind":"cast_spell","caster":"opponent"}|}) : D.Card_def.t);
   List.iter
     [ "drain_affected_player"
     ; "deal_damage_to_affected_player"
@@ -114,13 +114,13 @@ let%test_unit "R49. Only events supplying the recipient may consume one or ask i
     ; "affected_player_draws"
     ]
     ~f:(fun kind ->
-      reject artifact (trigger "on_etb_self" kind);
-      ignore (accept artifact (trigger "on_opp_draws" kind) : D.Card_def.t));
-  reject artifact (trigger "on_opp_draws" "deal_damage_to_event_subject");
+      reject artifact (trigger {|{"kind":"enters_battlefield","filter":"self"}|} kind);
+      ignore (accept artifact (trigger {|{"kind":"draw_card","player":"opponent"}|} kind) : D.Card_def.t));
+  reject artifact (trigger {|{"kind":"draw_card","player":"opponent"}|} "deal_damage_to_event_subject");
   ignore
     (accept
        artifact
-       (trigger "on_source_deals_exact_1_damage" "deal_damage_to_event_subject")
+       (trigger {|{"kind":"deals_damage","exact_amount":1,"source":{"and":[{"not":"self"},{"controlled_by":"you"}]},"target":"any"}|} "deal_damage_to_event_subject")
      : D.Card_def.t);
   reject instant {|{"spell":{"kind":"may","effect":{"kind":"drain_affected_player"}}}|}
 ;;
@@ -141,12 +141,12 @@ let%test_unit "R49. X comes from this body's cost only and payment structures ar
   let def =
     accept
       instant
-      {|{"spell":{"kind":"draw"},"alt_costs":[{"kind":"overload","cost":"{X}","effect":{"kind":"draw_x"}}],"additional_costs":[{"kind":"pay_x_life"}],"cycling":"{X}","channel":{"cost":"{X}","effect":{"kind":"deal_damage_x_to_target","target":"any_target"}}}|}
+      {|{"spell":{"kind":"draw"},"alt_costs":[{"kind":"overload","cost":"{X}","effect":{"kind":"draw_x"}}],"additional_costs":[{"kind":"pay_x_life"}],"cycling":"{X}","channel":{"cost":"{X}","effect":{"kind":"deal_damage_x_to_target","target":{"domain":"damageable"}}}}|}
   in
   let mana = Cr_mana_cost.make ~x_count:1 [] in
   [%test_eq: Cr_mana_cost.t option] (Some mana) def.cycling;
   [%test_eq: (Cr_mana_cost.t * D.Effect.t) option]
-    (Some (mana, Deal_damage_x_to_target `Any_target))
+    (Some (mana, Deal_damage_x_to_target (`Damageable (Player_rel.Any, Object_filter.Any))))
     def.channel;
   [%test_eq: D.Additional_cost.t list] [ Pay_x_life ] def.additional_costs;
   let summary = Card_compiler.summarize_card_def def in
@@ -236,7 +236,7 @@ let%test_unit "R49. Printed colorless, hybrid and Phyrexian pips survive both co
     card ~mana_cost:"{X}{R}" ~is_permanent:false ~type_line:"Sorcery" "Variable spell"
   in
   let def =
-    accept raw {|{"spell":{"kind":"deal_damage_x_to_target","target":"any_target"}}|}
+    accept raw {|{"spell":{"kind":"deal_damage_x_to_target","target":{"domain":"damageable"}}}|}
   in
   [%test_eq: Cr_mana_cost.t option]
     (Some (Cr_mana_cost.make ~x_count:1 [ R ]))
@@ -251,18 +251,18 @@ let%test_unit "R49. Only explicit up-to-one abilities can omit an otherwise requ
   in
   let optional body = sprintf {|{"kind":"up_to_one_target","effect":%s}|} body in
   let damage =
-    {|{"kind":"deal_damage_to_target","target":"target_creature","amount":3}|}
+    {|{"kind":"deal_damage_to_target","target":{"domain":"creature"},"amount":3}|}
   in
   ignore (accept artifact (ability (optional damage)) : D.Card_def.t);
   reject artifact (ability (optional {|{"kind":"draw"}|}));
   reject
     artifact
-    (ability (optional {|{"kind":"deal_damage_to_target","target":"target_spell"}|}));
+    (ability (optional {|{"kind":"deal_damage_to_target","target":{"domain":"spell"}}|}));
   reject artifact (ability (optional (optional damage)));
   reject instant (sprintf {|{"spell":%s}|} (optional damage));
   reject
     instant
-    {|{"spell":{"kind":"deal_damage_to_target","target":"any_target","amount":"X"}}|};
+    {|{"spell":{"kind":"deal_damage_to_target","target":{"domain":"damageable"},"amount":"X"}}|};
   reject
     artifact
     {|{"activated":[{"timing":"unknown","cost":{"tap_self":true},"effect":"draw"}]}|};
@@ -290,7 +290,7 @@ let%test_unit "Stage 2. Split, modal back spell and disguise use the printed fac
   let def =
     accept
       split
-      {|{"spell":{"kind":"draw"},"other_face":{"spell":{"kind":"deal_damage_x_to_target","target":"opponent_player"}}}|}
+      {|{"spell":{"kind":"draw"},"other_face":{"spell":{"kind":"deal_damage_x_to_target","target":{"domain":"player","player":"opponent"}}}}|}
   in
   let face, alt =
     List.last_exn
@@ -299,10 +299,10 @@ let%test_unit "Stage 2. Split, modal back spell and disguise use the printed fac
   assert (Option.is_none alt && D.Coverage_tier.is_full def.coverage);
   [%test_eq: string] "Second" face.oracle.name;
   [%test_eq: Cr_mana_cost.t] (Cr_mana_cost.make ~x_count:1 [ B ]) face.printed;
-  [%test_eq: D.Spell.t] (Resolve (Deal_damage_x_to_target `Opponent_player)) face.spell;
+  [%test_eq: D.Spell.t] (Resolve (Deal_damage_x_to_target (`Player Player_rel.Opponent))) face.spell;
   reject
     split
-    {|{"spell":{"kind":"draw"},"other_face":{"spell":{"kind":"deal_damage_to_target","target":"target_spell"}}}|};
+    {|{"spell":{"kind":"draw"},"other_face":{"spell":{"kind":"deal_damage_to_target","target":{"domain":"spell"}}}}|};
   reject
     split
     {|{"spell":{"kind":"draw"},"other_face":{"mana_cost":"{0}","spell":{"kind":"draw"}}}|};
@@ -312,13 +312,13 @@ let%test_unit "Stage 2. Split, modal back spell and disguise use the printed fac
   let def =
     accept
       modal
-      {|{"spell":{"kind":"draw"},"other_face":{"activated":[{"cost":{"tap_self":true},"effect":{"kind":"target_player_draws","target":"any_player"}}]}}|}
+      {|{"spell":{"kind":"draw"},"other_face":{"activated":[{"cost":{"tap_self":true},"effect":{"kind":"target_player_draws","target":{"domain":"player"}}}]}}|}
   in
   let other = D.Face_def.back_spell def.faces |> Option.value_exn in
   assert other.is_legendary;
   [%test_eq: Cr_mana_cost.t] (Cr_mana_cost.make ~colorless:1 []) other.mana_cost;
   [%test_eq: D.Effect.t]
-    (Target_player_draws (`Any_player, 1))
+    (Target_player_draws (`Player Player_rel.Any, 1))
     (List.hd_exn other.activated).body;
   reject
     modal
@@ -351,7 +351,7 @@ let%test_unit "Stage 2. Split, modal back spell and disguise use the printed fac
   ignore
     (accept
        aura
-       {|{"spell":{"kind":"draw"},"other_face":{"spell":{"kind":"permanent_aura","enchant":"target_creature"}}}|}
+       {|{"spell":{"kind":"draw"},"other_face":{"spell":{"kind":"permanent_aura","enchant":{"domain":"creature"}}}}|}
      : D.Card_def.t);
   let forest =
     two_faces
@@ -385,6 +385,6 @@ let%test_unit "Stage 2. Split, modal back spell and disguise use the printed fac
   [%test_eq: D.Alt_cost.t option] (Some (Disguise (Cr_mana_cost.make ~generic:3 []))) alt;
   reject
     creature
-    {|{"disguise":{"turn_up_cost":"{G}","when_turned_up":{"kind":"target_player_draws","target":"target_creature"}}}|};
+    {|{"disguise":{"turn_up_cost":"{G}","when_turned_up":{"kind":"target_player_draws","target":{"domain":"creature"}}}}|};
   reject instant {|{"disguise":{"turn_up_cost":"{1}"}}|}
 ;;

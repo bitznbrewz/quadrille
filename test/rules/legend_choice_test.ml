@@ -19,7 +19,7 @@ let expect_keep ?previous t seat (keep : Cr_object.t) (other : Cr_object.t) =
   [%test_eq: Seat.t] seat actual;
   match prompt with
   | Choose_options { header; options; min_choices = 1; max_choices = 1 } ->
-    assert (String.is_substring header ~substring:keep.oracle.name);
+    assert (String.is_substring header ~substring:(Cr_object.physical_name keep));
     Option.iter previous ~f:(fun obj ->
       assert (String.is_substring header ~substring:(tag obj)));
     [%test_eq: int] 2 (List.length options);

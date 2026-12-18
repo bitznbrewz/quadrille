@@ -6,84 +6,108 @@ module Dsl = Cr_card_dsl
 let max_bound = 20
 let max_sequence_depth = 8
 
-(* Keep this exhaustive with the event producers in Cr_engine. A chosen
-   target never supplies a missing event participant, or vice versa. *)
-let event_recipients (event : Dsl.Trigger_event.t) =
-  match event with
-  | On_creature_dealt_damage -> `Damaged_creature
-  | On_source_deals_exact_1_damage -> `Damageable
-  | On_etb_opp_creature
-  | On_etb_opp_land
-  | On_any_player_casts_spell
-  | On_opp_casts_spell
-  | On_any_player_casts_noncreature
-  | On_opp_casts_noncreature
-  | On_cast_without_spending_mana
-  | On_opp_draws
-  | On_opp_loses_life
-  | On_card_put_into_opp_gy
-  | On_each_upkeep
-  | On_each_draw_step
-  | On_noncombat_damage_to_opp
-  | On_enchanted_deals_damage_to_player -> `Affected
-  | On_etb_self
-  | On_etb_other_creature
-  | On_etb_another_own_creature
-  | On_etb_another_own_nontoken_creature
-  | On_etb_another_own_power_two_or_less
-  | On_etb_another_own_power_three_or_more
-  | On_etb_own_power_three_or_more
-  | On_etb_own_power_four_or_more
-  | On_etb_own_creature_or_artifact
-  | On_etb_own_equipment
-  | On_etb_own_artifact
-  | On_etb_own_land
-  | On_etb_own_creature
-  | On_ltb_self
-  | On_dies_self
-  | On_dies_any_creature
-  | On_dies_own_creature
-  | On_dies_another_own_creature
-  | On_dies_another_creature
-  | On_dies_own_nontoken_creature
-  | On_equipped_creature_dies
-  | On_you_cast_any_spell
-  | On_you_cast_noncreature
-  | On_you_cast_creature
-  | On_you_cast_enchantment
-  | On_magecraft
-  | On_you_cast_instant_or_sorcery
-  | On_you_cast_artifact
-  | On_you_cast_black_spell
-  | On_you_cast_red_spell
-  | On_any_player_casts_second_spell
-  | On_opp_casts_second_spell
-  | On_you_draw
-  | On_opp_draws_second_card
-  | On_any_player_draws_second_card
-  | On_you_gain_life
-  | On_you_lose_life
-  | On_you_pay_life
-  | On_counter_put_on_self
-  | On_enchanted_deals_damage_to_opp
-  | On_self_combat_damage_to_player
-  | On_self_attacks
-  | On_self_attacks_first_time
-  | On_battalion
-  | On_any_player_attacks_with_three_or_more
-  | On_any_player_attacks_with_five_or_more
-  | On_you_attack_with_two_or_more
-  | On_opp_attacks_you_with_two_or_more
-  | On_your_upkeep
-  | On_your_first_main
-  | On_your_begin_combat
-  | On_your_end_step
-  | On_each_end_step
-  | On_self_untaps
-  | On_lose_control_of_self
-  | On_artifact_leaves_your_gy
-  | On_self_tapped_for_mana
-  | On_own_final_chapter_triggers -> `Neither
+(* A declaration is portable. Runtime identities and values without a
+   binding must be rejected before an overlay reaches the engine. *)
+type scope =
+  { has_x : bool
+  ; has_amount : bool
+  ; recipients : Dsl.Trigger_event.recipients
+  }
+
+let unbound = { has_x = false; has_amount = false; recipients = Neither }
+
+let check_player ~error scope (relation : Player_rel.t) =
+  match relation with
+  | Any | You | Opponent | Owner | Active_player | Dealt_damage_this_turn -> ()
+  | Seat _ -> error "cannot reference a runtime seat"
+  | Affected_player ->
+    (match scope.recipients with
+     | Affected_player | Damaged_creature -> ()
+     | Neither | Damageable -> error "requires an affected player")
+;;
+
+let check_filter ~error scope =
+  let rec visit depth (filter : Object_filter.t) =
+    if depth > max_sequence_depth then error "exceeds maximum object filter depth"
+    else
+      match filter with
+      | Any | Self | Attached_to_source | Paired_with_source | In_zone _
+      | Has_type _ | Has_subtype _ | Has_basic_land_type _ | Has_color _
+      | Colorless | Monocolored | Legendary | Basic | Token | Historic
+      | Planeswalker | Permanent | Tapped | Attacking | Dealt_damage_this_turn
+      | Has_keyword _ -> ()
+      | Controlled_by who | Owned_by who -> check_player ~error scope who
+      | Specific _ | Resolved_group _ -> error "cannot reference runtime object identities"
+      | Not child -> visit (depth + 1) child
+      | And children | Or children ->
+        if List.is_empty children || List.length children > max_bound
+        then error "invalid number of filter operands";
+        List.iter children ~f:(visit (depth + 1))
+      | Power (_, qty) | Mana_value (_, qty) ->
+        (match qty with
+         | Const _ | Controller_life | Controller_hand_size | Controller_graveyard_size
+         | Source_counters _ | Opponent_noncombat_damage_this_turn | Attacking_creature_count -> ()
+         | Count_objects child -> visit (depth + 1) child
+         | X -> if not scope.has_x then error "uses X without an X cost"
+         | Trigger_amount -> if not scope.has_amount then error "requires a trigger amount")
+  in
+  visit 0
+;;
+
+let check_target ~error scope (target : Target_spec.chosen) =
+  let player = check_player ~error scope in
+  let filter = check_filter ~error scope in
+  match target with
+  | `Player who -> player who
+  | `Damageable (who, f) -> player who; filter f
+  | `Spell_or_permanent (spell, permanent) -> filter spell; filter permanent
+  | `Creature f | `Damageable_permanent f | `Permanent f | `Spell f
+  | `Own_gy_permanent f | `Gy_permanent f | `Own_gy_card f | `Gy_card f -> filter f
+  | `Single_target_stack_item -> ()
+;;
+
+let check_event ~error (event : Dsl.Trigger_event.t) =
+  let has_amount =
+    match event with
+    | Cast_spell _ | Leaves_battlefield _ | Life_change _ | Deals_damage _ -> true
+    | Enters_battlefield _ | Dies _ | Draw_card _ | Counter_added _ | Attacks _
+    | Step_begins _ | Untaps _ | Lose_control _ | Graveyard_move _ | Tapped_for_mana _
+    | Final_chapter _ -> false
+  in
+  let scope = { unbound with has_amount } in
+  let player = check_player ~error scope in
+  let check = check_filter ~error scope in
+  let positive n = if n < 1 then error "requires a positive event count" in
+  (match event with
+   | Enters_battlefield { controller; filter; _ } -> player controller; check filter
+   | Leaves_battlefield f | Dies f | Counter_added f | Untaps f | Lose_control f
+   | Tapped_for_mana f -> check f
+   | Cast_spell { caster; filter; nth_this_turn; include_copies; _ } ->
+     player caster;
+     check_filter ~error { scope with has_x = true } filter;
+     Option.iter nth_this_turn ~f:positive;
+     if include_copies && Option.is_some nth_this_turn
+     then error "spell copies do not count as casts"
+   | Draw_card (who, nth) -> player who; Option.iter nth ~f:positive
+   | Life_change (who, _) | Step_begins (_, who) | Final_chapter who -> player who
+   | Deals_damage { pattern; exact_amount; _ } ->
+     Option.iter exact_amount ~f:positive;
+     (match pattern with
+      | To_creature f -> check f
+      | From_source (source, target) ->
+        check source;
+        (match target with
+         | Any_recipient -> ()
+         | Creature f -> check f
+         | Player who | Affected who -> player who))
+   | Attacks { attacker; player = who; minimum; first_time; defending } ->
+     player who;
+     positive minimum;
+     Option.iter defending ~f:player;
+     Option.iter attacker ~f:check;
+     if first_time && Option.is_none attacker then error "first_time requires an attacker"
+   | Graveyard_move (_, who, filter) -> player who; check filter);
+  { scope with recipients = Dsl.Trigger_event.recipients event }
 ;;
 
 let iter_activations (def : Dsl.Card_def.t) ~f =
@@ -96,28 +120,26 @@ let iter_activations (def : Dsl.Card_def.t) ~f =
 let validate_bindings ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t) =
   let errors = ref [] in
   let add_error message = errors := message :: !errors in
-  let check_requirements ~has_x ~recipients ~label body =
+  let error label message = add_error (label ^ " " ^ message) in
+  let check_requirements ~scope ~label body =
     (match Dsl.Effect.target_result body with
      | Error reason -> add_error (label ^ ": " ^ reason)
      | Ok _ -> ());
     List.iter (Dsl.Effect.requirements body) ~f:(function
-      | Chosen _ -> ()
-      | X -> if not has_x then add_error (label ^ " uses X without an X cost")
-      | Affected_player ->
-        (match recipients with
-         | `Damaged_creature | `Affected -> ()
-         | `Damageable | `Neither -> add_error (label ^ " requires an affected player"))
+      | Chosen spec -> check_target ~error:(error label) scope spec
+      | X -> if not scope.has_x then error label "uses X without an X cost"
+      | Affected_player -> check_player ~error:(error label) scope Affected_player
       | Event_subject domain ->
-        (match recipients, domain with
-         | `Damaged_creature, (`Permanent | `Damageable)
-         | `Damageable, `Damageable -> ()
-         | (`Damaged_creature | `Damageable), `Stack_item
-         | `Damageable, `Permanent
-         | (`Affected | `Neither), _ ->
-           add_error (label ^ " requires a compatible event subject")))
+        (match scope.recipients, domain with
+         | Damaged_creature, (`Permanent | `Damageable)
+         | Damageable, `Damageable -> ()
+         | (Damaged_creature | Damageable), `Stack_item
+         | Damageable, `Permanent
+         | (Affected_player | Neither), _ ->
+           error label "requires a compatible event subject"))
   in
   let check_body
-    ?(recipients = `Neither)
+    ?(scope = unbound)
     ?(allow_modal = false)
     ?(ability = false)
     ~has_x
@@ -155,7 +177,7 @@ let validate_bindings ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t) =
             add_error (label ^ ".Modal cannot combine separately targeted modes");
           List.iteri modes ~f:(fun i (_, mode) ->
             nested ~label:(sprintf "%s.Modal[%d]" label i) mode)
-        | leaf -> check_requirements ~has_x ~recipients ~label leaf)
+        | leaf -> check_requirements ~scope:{ scope with has_x } ~label leaf)
     in
     visit ~depth:0 ~allow_modal ~label body
   in
@@ -170,7 +192,8 @@ let validate_bindings ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t) =
         String.is_prefix (String.lowercase (String.strip line)) ~prefix:"enchant "))
     in
     match spell with
-    | Dsl.Spell.Permanent_aura _ ->
+    | Dsl.Spell.Permanent_aura { enchant } ->
+      check_target ~error:(error label) unbound (enchant :> Target_spec.chosen);
       if not (enchantment && aura) then add_error (label ^ " requires an Aura enchantment")
     | Resolve body ->
       if aura then add_error (label ^ " Aura requires an enchant target");
@@ -234,21 +257,19 @@ let validate_bindings ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t) =
   Option.iter def.channel ~f:(fun (cost, body) ->
     check_body ~ability:true ~has_x:(cost.x_count > 0) ~label:"channel.body" body);
   iter_activations def ~f:(fun ~label ab ->
+    Option.iter ab.cost.sacrifice_matching ~f:(check_filter ~error:(error label) unbound);
     check_body ~ability:true ~has_x:(ab.cost.mana.x_count > 0) ~label:(label ^ ".body") ab.body);
   List.iteri def.triggers ~f:(fun i tr ->
     let label = sprintf "triggers[%d]" i in
-    let recipients = event_recipients tr.event in
+    let scope = check_event ~error:(error label) tr.event in
     let needs_affected =
       Dsl.Trigger_condition.equal tr.condition Affected_player_controls_more_lands
       || match tr.optional_payment with
          | Some (Affected_player_may_pay_to_prevent _) -> true
          | None | Some (Controller_may_pay_to_resolve _ | Controller_may_pay_hybrid_to_resolve _) -> false
     in
-    (match recipients with
-     | `Damaged_creature | `Affected -> ()
-     | `Neither | `Damageable ->
-       if needs_affected then add_error (label ^ " requires an affected player"));
-    check_body ~ability:true ~has_x:false ~recipients ~label:(label ^ ".body") tr.body);
+    if needs_affected then check_player ~error:(error label) scope Affected_player;
+    check_body ~ability:true ~has_x:false ~scope ~label:(label ^ ".body") tr.body);
   match List.rev !errors with [] -> Ok () | errors -> Error errors
 ;;
 
@@ -328,18 +349,20 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
     then add_error (sprintf "%s.name must not be empty" label);
     Option.iter tok.power ~f:(check_nonneg ~label:(label ^ ".power"));
     Option.iter tok.toughness ~f:(check_nonneg ~label:(label ^ ".toughness"));
-    List.iter tok.keywords ~f:(check_keyword ~label:(label ^ ".keywords"))
+    List.iter tok.keywords ~f:(check_keyword ~label:(label ^ ".keywords"));
+    List.iter tok.abilities ~f:(function
+      | Treasure_mana | Food_life | Artifact_count_bonus -> ()
+      | Free_equip_with_bonus (power, toughness, keywords) ->
+        check_signed_pt ~label:(label ^ ".bonus.power") power;
+        check_signed_pt ~label:(label ^ ".bonus.toughness") toughness;
+        List.iter keywords ~f:(check_keyword ~label:(label ^ ".bonus.keywords")))
   in
   let check_target_spec (spec : Target_spec.chosen) =
     match spec with
-    | `Target_gy_card -> add_auto_pick "Target_gy_card"
-    | `Target_own_gy_creature -> add_auto_pick "Target_own_gy_creature"
-    | `Target_own_gy_artifact -> add_auto_pick "Target_own_gy_artifact"
-    | `Target_own_gy_instant_or_sorcery -> add_auto_pick "Target_own_gy_instant_or_sorcery"
-    | `Target_own_gy_enchantment -> add_auto_pick "Target_own_gy_enchantment"
-    | `Target_own_gy_card | `Target_gy_creature
-    | #Target_spec.player | #Target_spec.bounce | `Any_target
-    | `Any_target_dealt_damage_this_turn | `Target_single_target_spell_or_ability -> ()
+    | `Gy_card _ -> add_auto_pick "graveyard card"
+    | `Own_gy_card Any | `Gy_permanent _ -> ()
+    | `Own_gy_card _ | `Own_gy_permanent _ -> add_auto_pick "own graveyard card"
+    | #Target_spec.player | #Target_spec.bounce | `Damageable _ | `Single_target_stack_item -> ()
   in
   let rec check_effect ~depth ~allow_modal ~label (eff : Dsl.Effect.t) =
     if depth > max_sequence_depth
@@ -631,7 +654,8 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
         | Yes_man_soldiers
         | Jeska_mana
         | Sacrifice_planeswalker
-        | Grant_menace
+        | Grant_menace _
+        | Divide_two_damage _
         | Waker_choose_card
         | Tap_artifact_for_blue
         | Tap_other_for_colorless
@@ -750,8 +774,6 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
   check_len ~label:"triggers" ~max:16 def.triggers;
   List.iteri def.triggers ~f:(fun i tr ->
     let label = sprintf "triggers[%d]" i in
-    if Dsl.Trigger_event.equal tr.event On_self_tapped_for_mana then
-      add_error (label ^ " uses card-specific hardcoded Trigger_event On_self_tapped_for_mana");
     (match tr.condition with
      | Always | Controller_gained_three_life | Opp_lost_at_least_2_life_this_turn
      | Self_is_untapped | Self_power_below_mana_spent | Controller_gained_life
@@ -779,6 +801,7 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
     && (not c.discard_card)
     && c.exile_gy_cards = 0
     && Option.is_none c.remove_counters
+    && Option.is_none c.sacrifice_matching
     && Option.is_none c.sacrifice_token_named
   in
   iter_activations def ~f:(fun ~label ab ->
@@ -800,7 +823,8 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
     let sacrifice_kinds =
       List.count
         [ ab.cost.sacrifice_artifacts > 0; ab.cost.sacrifice_creatures > 0
-        ; ab.cost.sacrifice_nonlands > 0; Option.is_some ab.cost.sacrifice_token_named ]
+        ; ab.cost.sacrifice_nonlands > 0; Option.is_some ab.cost.sacrifice_token_named
+        ; Option.is_some ab.cost.sacrifice_matching ]
         ~f:Fn.id
     in
     if sacrifice_kinds > 1 then
@@ -821,6 +845,8 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       then add_auto_pick "activated.cost.sacrifice_nonlands";
       if ab.cost.sacrifice_creatures > 0
       then add_auto_pick "activated.cost.sacrifice_creatures";
+      if Option.is_some ab.cost.sacrifice_matching
+      then add_auto_pick "activated.cost.sacrifice_matching";
       if Option.is_some ab.cost.sacrifice_token_named
       then add_auto_pick "activated.cost.sacrifice_token_named");
     if is_zero_cost ab.cost && not ab.once_per_turn
@@ -849,6 +875,13 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       | Urza_artifacts_tap_for_blue
       | Darksteel_mutation_aura
       | Imprisoned_in_the_moon_aura
+      | Mirror_turn_draw_and_life
+      | Prevent_damage_and_donate
+      | Grant_attached_untap_pump
+      | Paired_damage_draw
+      | Opponent_combat_draw
+      | Choose_faction_on_entry
+      | Saga_chapters _
       | Boast_twice ) as forbidden ->
       add_error
         (sprintf
@@ -860,6 +893,10 @@ let lint_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       Option.iter min_power ~f:(check_nonneg ~label:(label ^ ".Uncounterable_creatures"))
     | Cost_reduction_power_four_or_more n ->
       check_nonneg ~label:(label ^ ".Cost_reduction_power_four_or_more") n
+    | Channel_reduction filter -> check_filter ~error:(fun s -> add_error (label ^ " " ^ s)) unbound filter
+    | Must_block | No_max_hand_size_for_all | Grant_flash | Reduce_by_opponents_draws
+    | Metalcraft_free_equip | Sacrifice_when_unattached | Extra_modes_with_commander
+    | Artifact_count_bonus
     | Must_attack | Cant_block | Cant_be_countered | Cost_reduction_creature_count
     | Cost_reduction_own_power -> ()
     | Attack_tax_fixed n -> check_nonneg ~label:(label ^ ".Attack_tax_fixed") n

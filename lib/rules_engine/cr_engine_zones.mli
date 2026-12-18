@@ -19,6 +19,7 @@ val queue_trigger
   -> ?trigger_amount:int
   -> ?affected_seat:Seat.t option
   -> ?optional_payment:Cr_card_dsl.Trigger_payment.t option
+  -> ?is_chapter:bool
   -> ?triggered_by_trigger:bool
   -> ?at_next_end_step:bool
   -> Cr_card_dsl.Effect.t
@@ -27,8 +28,8 @@ val queue_trigger
 val check_ward_trigger
   : t -> caster:Seat.t -> target:Action.Target.t option -> stack_id:Ids.Stack_item_id.t -> unit
 
-val advance_great_work : t -> Cr_object.t -> unit
-val attach_equipment : t -> Cr_object.t -> Ids.Card_instance_id.t option -> unit
+val advance_saga : t -> Cr_object.t -> unit
+val attach_equipment : ?before:Evaluated_characteristics.t Ids.Card_instance_id.Map.t -> t -> Cr_object.t -> Ids.Card_instance_id.t option -> unit
 val untap_permanent : t -> Cr_object.t -> unit
 
 val remove_from_combat : t -> Ids.Card_instance_id.t -> unit
@@ -71,7 +72,6 @@ val enter_battlefield_object
   -> ?attach_to:Ids.Card_instance_id.t
   -> ?force_tapped:bool
   -> ?back_land:Cr_card_dsl.Face_def.land_face
-  -> ?override_types:Card.Card_type.t list
   -> unit
   -> unit
 
@@ -82,16 +82,11 @@ val enter_battlefield_together
 
 val condition_holds : t -> pending_trigger -> bool
 
-val fire_triggers_for_event
-  :  t
-  -> event:Cr_card_dsl.Trigger_event.t
-  -> ?only_source:Ids.Card_instance_id.t
-  -> ?controller_filter:(Seat.t -> bool)
-  -> ?trigger_amount:int
-  -> ?affected_seat:Seat.t option
-  -> ?event_subject:Action.Target.t option
-  -> unit
-  -> unit
+val fire_untap : t -> Cr_object.t -> unit
+val add_counters : t -> Cr_object.t list -> Counter_kind.t -> int -> unit
+val fire_step : t -> Cr_card_dsl.Trigger_event.step -> unit
+val fire_spell : t -> caster:Seat.t -> is_copy:bool -> Cr_card_dsl.Cast_plan.t -> unit
+val fire_attacks : t -> controller:Seat.t -> Action.Attack_assignment.t list -> unit
 
 (** Move a group after collecting any commander replacements. Chain subsequent
     instructions with [after_choice]. Use for moves into a hand or library. *)
@@ -114,7 +109,7 @@ val move_object_to_zone
   -> Zone.t
 
 val create_token : t -> controller:Seat.t -> Cr_card_dsl.Token_spec.t -> Cr_object.t
-val create_token_copy : t -> controller:Seat.t -> Card.Oracle_card.t -> Cr_object.t
+val create_token_copy : t -> controller:Seat.t -> Printed_characteristics.t -> Cr_object.t
 val gain_life : t -> Seat.t -> int -> reason:string -> unit
 
 val lose_life
@@ -138,7 +133,7 @@ val damage_side_effects : t -> Cr_replacement.Side_effect.t list -> unit
 (** One recipient's actual damage after prevention. The caller applies
     lifelink once per source across the simultaneous damage event. *)
 (** The amount a single creature received from all sources in one event. *)
-val trigger_creature_damage : t -> Ids.Card_instance_id.t -> int -> unit
+val trigger_creature_damage : t -> is_combat:bool -> Ids.Card_instance_id.t -> int -> unit
 
 val deal_damage
   :  t
@@ -151,6 +146,7 @@ val deal_damage
   -> ?trample:bool
   -> ?deathtouch:bool
   -> ?on_prevented:(Cr_replacement.Side_effect.t list -> unit)
+  -> ?damage_source:(Cr_object.t * Evaluated_characteristics.t)
   -> ?on_creature_damage:(Ids.Card_instance_id.t -> int -> unit)
   -> ?is_commander:bool
   -> ?commander_owner:Seat.t

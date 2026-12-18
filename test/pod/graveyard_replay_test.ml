@@ -28,7 +28,7 @@ let%test_unit "CR 404.3. Rejoin a simultaneous mill between the two owners' answ
   let def =
     { (Cr_card_dsl.Card_def.default ~name ~coverage:Full) with
       triggers =
-        [ { event = On_etb_self
+        [ { event = Cr_card_dsl.Trigger_event.enters Self
           ; label = "Mill by hand size"
           ; body = Each_opp_mills_hand_size
           ; once_per_turn = false

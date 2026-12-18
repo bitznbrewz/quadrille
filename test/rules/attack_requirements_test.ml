@@ -53,7 +53,7 @@ let goad t owner =
   let nelly =
     match
       List.find (I.battlefield t) ~f:(fun o ->
-        Seat.equal o.controller owner && String.equal o.oracle.name name)
+        Seat.equal o.controller owner && String.equal (Cr_object.physical_name o) name)
     with
     | Some o -> o
     | None -> put ~owner t name

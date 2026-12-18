@@ -106,7 +106,7 @@ let%test_unit "An opponent's temporary grant cannot increase the active player's
   let watcher =
     { (Dsl.Card_def.default ~name:"Land watcher" ~coverage:Full) with
       triggers =
-        [ { (Land_etb_test.trigger On_etb_opp_land label) with
+        [ { (Land_etb_test.trigger (Dsl.Trigger_event.enters ~controller:Opponent (Has_type Land)) label) with
             body = Additional_land_drops_this_turn 1
           }
         ]

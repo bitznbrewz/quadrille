@@ -57,20 +57,12 @@ val spell_x_choices
   : t -> Seat.t -> Cr_card_dsl.Cast_plan.t -> leave_open:Card.Color.t list
   -> (x_choices * int) option
 val activation_x_choices
-  : t -> Seat.t -> Cr_object.t -> Cr_card_dsl.Activated_ability_def.t -> x_choices option
+  : t -> Seat.t -> activation_plan -> x_choices option
 val additional_options
   : Cr_card_dsl.Additional_cost.t list -> (Cr_card_dsl.Additional_cost.t list * string) list
 val spell_targets
   : t -> caster:Seat.t -> obj_id:Ids.Card_instance_id.t
-  -> Cr_card_dsl.Face_def.selected -> Cr_card_dsl.Alt_cost.t option
-  -> Action.Target.t option list
-
-val enumerate_targets_for_spec
-  :  t
-  -> caster:Seat.t
-  -> ?is_instant:bool
-  -> ?exclude_id:Ids.Card_instance_id.t
-  -> Target_spec.t
+  -> ?x:int -> Cr_card_dsl.Face_def.selected -> Cr_card_dsl.Alt_cost.t option
   -> Action.Target.t option list
 
 val legal_modes
@@ -78,10 +70,12 @@ val legal_modes
   -> caster:Seat.t
   -> is_instant:bool
   -> obj_id:Ids.Card_instance_id.t
+  -> ?x:int
   -> (string * Cr_card_dsl.Effect.t) list
   -> (string * Cr_card_dsl.Effect.t) list
 
 val land_count : t -> Seat.t -> int
+val candidates_for_item : t -> stack_item -> Target_spec.t -> Action.Target.t list
 val primary_candidates : t -> stack_item -> Action.Target.t list
 val donation_rule
   : [ `Trader | `Zedruu | `Defector | `Stiltzkin | `Yes_man ] -> Target_spec.t
@@ -89,7 +83,6 @@ val activation_life_cost : player_state -> Cr_card_dsl.Activated_ability_def.t -
 val solve_activation
   : ?reserved:Ids.Card_instance_id.t list -> t -> Seat.t -> Cr_object.t -> Cr_card_dsl.Activated_ability_def.t -> chosen_x:int option
   -> Cr_mana.Payment_plan.t option
-val attacking : t -> Ids.Card_instance_id.t -> bool
 val crew_power : t -> Ids.Card_instance_id.t -> int
 val activation_options
   : t -> Seat.t -> Cr_object.t -> Cr_card_dsl.Activated_ability_def.t

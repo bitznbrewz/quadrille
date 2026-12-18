@@ -28,12 +28,13 @@ module Token_spec : sig
     ; toughness : int option
     ; keywords : Cr_keyword.t list
     ; tapped : bool
-    ; dynamic_artifact_pt : bool (** Urza Construct: +1/+1 for each artifact you control *)
+    ; abilities : Token_ability.t list
     }
   [@@deriving sexp, compare, equal]
 
   val treasure : t
   val food : t
+  val stoneforged_blade : t
   val bird_2_2 : t
   val elephant_3_3 : t
   val ape_3_3 : t
@@ -144,7 +145,8 @@ module Effect : sig
     | Yes_man_soldiers
     | Jeska_mana
     | Sacrifice_planeswalker
-    | Grant_menace
+    | Grant_menace of Target_spec.creature
+    | Divide_two_damage of Target_spec.damageable
     | Sequence of t list
     | Draw of int
     | Additional_land_drops_this_turn of int
@@ -405,82 +407,91 @@ module Effect : sig
 end
 
 module Trigger_event : sig
-  type t =
-    | On_etb_self
-    | On_etb_other_creature
-    | On_etb_another_own_creature
-    | On_etb_another_own_nontoken_creature
-    | On_etb_another_own_power_two_or_less
-    | On_etb_another_own_power_three_or_more
-    | On_etb_own_power_three_or_more
-    | On_etb_own_power_four_or_more
-    | On_etb_own_creature_or_artifact
-    | On_etb_own_equipment
-    | On_etb_own_artifact
-    | On_etb_opp_creature
-    | On_etb_opp_land
-    | On_etb_own_land
-    | On_etb_own_creature
-    | On_ltb_self
-    | On_dies_self
-    | On_dies_any_creature
-    | On_dies_own_creature
-    | On_dies_another_own_creature
-    | On_dies_another_creature
-    | On_dies_own_nontoken_creature
-    | On_equipped_creature_dies
-    | On_you_cast_any_spell
-    | On_you_cast_noncreature
-    | On_you_cast_creature
-    | On_you_cast_enchantment
-    | On_magecraft
-    | On_you_cast_instant_or_sorcery
-    | On_you_cast_artifact
-    | On_you_cast_black_spell
-    | On_you_cast_red_spell
-    | On_any_player_casts_spell
-    | On_any_player_casts_noncreature
-    | On_cast_without_spending_mana
-    | On_any_player_casts_second_spell
-    | On_opp_casts_spell
-    | On_opp_casts_noncreature
-    | On_opp_casts_second_spell
-    | On_you_draw
-    | On_opp_draws
-    | On_opp_draws_second_card
-    | On_any_player_draws_second_card
-    | On_you_gain_life
-    | On_you_lose_life
-    | On_opp_loses_life
-    | On_you_pay_life
-    | On_counter_put_on_self
-    | On_source_deals_exact_1_damage (** Ghyrson Starn *)
-    | On_noncombat_damage_to_opp (** Chandra's Incinerator *)
-    | On_creature_dealt_damage (** Repercussion *)
-    | On_enchanted_deals_damage_to_opp (** Curiosity / Ophidian Eye *)
-    | On_enchanted_deals_damage_to_player (** Sigil of Sleep *)
-    | On_self_combat_damage_to_player
-    | On_self_attacks
-    | On_self_attacks_first_time
-    | On_battalion
-    | On_any_player_attacks_with_three_or_more
-    | On_any_player_attacks_with_five_or_more
-    | On_you_attack_with_two_or_more
-    | On_opp_attacks_you_with_two_or_more
-    | On_your_upkeep
-    | On_each_upkeep
-    | On_each_draw_step
-    | On_your_first_main
-    | On_your_begin_combat
-    | On_your_end_step
-    | On_each_end_step
-    | On_self_untaps
-    | On_lose_control_of_self
-    | On_card_put_into_opp_gy
-    | On_artifact_leaves_your_gy
-    | On_self_tapped_for_mana
-    | On_own_final_chapter_triggers
+  type step = Upkeep | Draw | First_main | Postcombat_main | Begin_combat | End_step
   [@@deriving sexp, compare, equal]
+
+  type damage_kind = Either | Combat | Noncombat [@@deriving sexp, compare, equal]
+
+  (** [Affected] binds the damaged player for the body and its target
+      filters. [Player] only restricts the event. [Creature] captures the
+      damaged object and its controller, [Any_recipient] only the object
+      or player. These are not chosen targets. *)
+  type damage_target =
+    | Any_recipient
+    | Creature of Object_filter.t
+    | Player of Player_rel.t
+    | Affected of Player_rel.t
+  [@@deriving sexp, compare, equal]
+
+  (** CR 700.1. "A creature is dealt damage" can observe several
+      sources at once. "A source deals damage" observes each one. *)
+  type damage_pattern =
+    | From_source of Object_filter.t * damage_target
+    | To_creature of Object_filter.t
+  [@@deriving sexp, compare, equal]
+
+  type t =
+    | Enters_battlefield of
+        { controller : Player_rel.t; filter : Object_filter.t; cast_only : bool }
+    | Leaves_battlefield of Object_filter.t
+    | Dies of Object_filter.t
+    | Cast_spell of
+        { caster : Player_rel.t
+        ; filter : Object_filter.t
+        ; nth_this_turn : int option
+        ; without_mana : bool
+        ; include_copies : bool
+        }
+    | Draw_card of Player_rel.t * int option
+    | Life_change of Player_rel.t * [ `Gain | `Lose | `Pay ]
+    | Counter_added of Object_filter.t
+    | Deals_damage of
+        { pattern : damage_pattern
+        ; kind : damage_kind
+        ; exact_amount : int option
+        }
+    (** [Some attacker] fires once per matching attacker. [None] fires
+        once for the declaration, even when several creatures attack. *)
+    | Attacks of
+        { attacker : Object_filter.t option
+        ; player : Player_rel.t
+        ; minimum : int
+        ; first_time : bool
+        ; defending : Player_rel.t option
+        }
+    | Step_begins of step * Player_rel.t
+    | Untaps of Object_filter.t
+    | Lose_control of Object_filter.t
+    | Graveyard_move of [ `Entering | `Leaving ] * Player_rel.t * Object_filter.t
+    | Tapped_for_mana of Object_filter.t
+    | Final_chapter of Player_rel.t
+  [@@deriving sexp, compare, equal]
+
+  type recipients = Neither | Affected_player | Damageable | Damaged_creature
+  val recipients : t -> recipients
+  val enters : ?controller:Player_rel.t -> ?cast_only:bool -> Object_filter.t -> t
+  val cast
+    :  ?caster:Player_rel.t
+    -> ?nth_this_turn:int
+    -> ?without_mana:bool
+    -> ?include_copies:bool
+    -> Object_filter.t
+    -> t
+  val damage
+    :  ?kind:damage_kind
+    -> ?exact_amount:int
+    -> Object_filter.t
+    -> damage_target
+    -> t
+  val damage_received : ?kind:damage_kind -> ?exact_amount:int -> Object_filter.t -> t
+  val attacks
+    :  ?attacker:Object_filter.t
+    -> ?player:Player_rel.t
+    -> ?minimum:int
+    -> ?first_time:bool
+    -> ?defending:Player_rel.t
+    -> unit
+    -> t
 end
 
 module Trigger_payment : sig
@@ -535,6 +546,7 @@ module Activation_cost : sig
     ; exile_gy_cards : int
     ; remove_counters : (Counter_kind.t * int) option
     ; sacrifice_token_named : string option
+    ; sacrifice_matching : Object_filter.t option
     }
   [@@deriving sexp, compare, equal]
 
@@ -565,6 +577,22 @@ module Static_def : sig
   type t =
     | Boast_twice
     | Must_attack
+    | Must_block
+    | Prevent_damage_and_donate
+    | Mirror_turn_draw_and_life
+    | No_max_hand_size_for_all
+    | Grant_flash
+    | Reduce_by_opponents_draws
+    | Metalcraft_free_equip
+    | Grant_attached_untap_pump
+    | Paired_damage_draw
+    | Sacrifice_when_unattached
+    | Opponent_combat_draw
+    | Choose_faction_on_entry
+    | Channel_reduction of Object_filter.t
+    | Extra_modes_with_commander
+    | Saga_chapters of Effect.t list
+    | Artifact_count_bonus
     | Cant_block
     | Cant_be_countered
     | Uncounterable_creatures of int option
@@ -676,6 +704,10 @@ module Additional_cost : sig
 end
 
 module Face_def : sig
+  type transformation = Warped_eclipse | Great_work | Ravenous_neonate
+
+  val transform : transformation -> Printed_characteristics.t -> Printed_characteristics.t
+
   type land_face =
     { name : string
     ; colors : Card.Color.t list
@@ -832,6 +864,10 @@ end
 val resolve : ?extra_defs:Card_def.t String.Map.t -> Card.Oracle_card.t -> Resolution.t
 
 val lookup : ?extra_defs:Card_def.t String.Map.t -> Card.Oracle_card.t -> Card_def.t
+
+(** Includes the intrinsic text of a generated token, independent of its name. *)
+val rules_for_face : extra_defs:Card_def.t String.Map.t -> Printed_characteristics.t -> Card_def.t
+
 val lookup_by_name : ?extra_defs:Card_def.t String.Map.t -> string -> Card_def.t option
 val has_builtin : string -> bool
 val has_compiled : ?extra_defs:Card_def.t String.Map.t -> string -> bool

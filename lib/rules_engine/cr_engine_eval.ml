@@ -16,12 +16,80 @@ let summoning_sick (obj : Cr_object.t) ev =
   && not (Evaluated_characteristics.has_keyword ev Haste)
 ;;
 
-let eval_context t : Cr_layers.Eval_context.t =
-  { active_seat = t.active_seat
-  ; life_of = (fun s -> (player t s).life)
-  ; hand_size_of = (fun s -> List.length (player t s).hand)
-  ; extra_defs = t.extra_defs
+let attacking t id =
+  (match t.phase with
+   | Declare_attackers | Declare_blockers | Combat_damage | End_combat -> true
+   | _ -> false)
+  && List.exists t.combat.attacks ~f:(fun attack -> Ids.Card_instance_id.equal id attack.attacker)
+;;
+
+let filter_world t eval : Eval_filter.world =
+  { active = t.active_seat
+  ; life = (fun s -> (player t s).life)
+  ; hand_size = (fun s -> List.length (player t s).hand)
+  ; graveyard_size = (fun s -> List.length (player t s).graveyard)
+  ; noncombat_damage = (fun s -> (player t s).noncombat_damage_dealt_to_opps_this_turn)
+  ; player_dealt_damage = (fun s -> (player t s).dealt_damage_this_turn)
+  ; attacking = attacking t
+  ; battlefield = lazy (
+      Map.to_alist eval |> List.map ~f:(fun (id, ev) -> obj_exn t id, ev))
   }
+;;
+
+let filter_context ?source ?affected ?(x = 0) ?(trigger_amount = 0) t ~eval ~controller
+  : Eval_filter.context =
+  { world = filter_world t eval; controller; source; affected; x; trigger_amount }
+;;
+
+(* CR 608.2h. A filter on a pending ability can still refer to the
+   owner, counters and attachments of its departed source. Use the same
+   visit for damage packets, announcement and target rechecks. *)
+let filter_source t (source : ability_source) =
+  let obj = obj_exn t source.source_id in
+  let same_visit link =
+    Option.bind link ~f:(fun (id, stamp) ->
+      Option.some_if (Timestamp.equal (obj_exn t id).timestamp stamp) id)
+  in
+  match source.last_known with
+  | Some info ->
+    { obj with timestamp = source.source_timestamp; zone = Battlefield
+             ; tapped = info.tapped; counters = info.counters
+             ; dealt_damage_this_turn = info.dealt_damage_this_turn
+             ; attached_to = same_visit info.was_attached_to
+             ; paired_with = same_visit info.was_paired_with }
+  | None when same_source_object t source -> obj
+  | None ->
+    (* A Channel or graveyard activation may have left its original
+       zone as a cost. Don't inherit a later visit's counters or links. *)
+    { obj with timestamp = source.source_timestamp; zone = Outside_game
+             ; counters = Counter_kind.Map.empty; tapped = false
+             ; dealt_damage_this_turn = false; attached_to = None; paired_with = None }
+;;
+
+let eval_context t eval : Cr_layers.Eval_context.t =
+  { active_seat = t.active_seat; world = filter_world t eval; extra_defs = t.extra_defs }
+;;
+
+(* Only the layer-1 face supplies rules. A name change has no bearing
+   on those rules and a blanked permanent has no intrinsic abilities. *)
+let active_rules t (ev : Evaluated_characteristics.t) =
+  if ev.abilities_removed
+  then Dsl.Card_def.default ~name:ev.name ~coverage:Full
+  else Dsl.rules_for_face ~extra_defs:t.extra_defs ev.face
+;;
+
+let has_static t ev ability =
+  List.mem (active_rules t ev).statics ability ~equal:Dsl.Static_def.equal
+;;
+
+let off_battlefield_face (obj : Cr_object.t) =
+  if Zone.equal obj.zone Battlefield then invalid_arg "Expected a card outside the battlefield";
+  Printed_characteristics.For_layers_and_view.to_oracle (Cr_object.current_face obj)
+;;
+
+let turn_up_rules t (obj : Cr_object.t) =
+  if obj.face_down then (Dsl.rules_for_face ~extra_defs:t.extra_defs obj.printed).faces
+  else Dsl.Face_def.Single
 ;;
 
 let has_reconfigure (def : Dsl.Card_def.t) =
@@ -37,7 +105,7 @@ let can_equip t eval (equipment : Cr_object.t) wearer =
     && List.mem eq.subtypes Equipment ~equal:Subtype.equal
     && Evaluated_characteristics.is_creature creature
     && (not (Evaluated_characteristics.is_creature eq)
-        || (not eq.abilities_removed && has_reconfigure (lookup_def t (Cr_object.current_face equipment))))
+        || (not eq.abilities_removed && has_reconfigure (active_rules t eq)))
   | _ -> false
 ;;
 
@@ -47,12 +115,9 @@ let static_effects_for_object
   ~(eval_so_far : Evaluated_characteristics.t Ids.Card_instance_id.Map.t)
   : Cr_layers.Continuous_effect.t list
   =
-  let def = Dsl.lookup ~extra_defs:ctx.extra_defs (Cr_object.current_face obj) in
-  let ctrl =
-    match Map.find eval_so_far obj.id with
-    | Some e -> e.controller
-    | None -> obj.controller
-  in
+  let source = Map.find_exn eval_so_far obj.id in
+  let def = Dsl.rules_for_face ~extra_defs:ctx.extra_defs source.face in
+  let ctrl = source.controller in
   let count_own_artifacts () =
     Map.count eval_so_far ~f:(fun e ->
       Seat.equal e.controller ctrl && Evaluated_characteristics.is_artifact e)
@@ -69,31 +134,25 @@ let static_effects_for_object
     ; from_static_ability = true
     }
   in
-  let from_extra_kws =
-    List.mapi def.extra_keywords ~f:(fun i kw ->
-      mk (1 + i) (Specific obj.id) (Add_keyword kw))
-  in
-  (* Urza Construct token dynamic +1/+1 per artifact *)
-  let from_urza_token =
-    if obj.is_token
-       && String.equal obj.oracle.name Dsl.Token_spec.urza_construct.name
-       && Option.equal Int.equal obj.oracle.power (Some 0)
-       && Option.equal Int.equal obj.oracle.toughness (Some 0)
-    then (
-      let n = count_own_artifacts () in
-      [ mk 30 (Specific obj.id) (Modify_pt (n, n)) ])
-    else []
-  in
   let from_statics =
     List.concat_mapi def.statics ~f:(fun idx st ->
       let off = 40 + (idx * 20) in
       match st with
-      | Cant_block -> [ mk off (Specific obj.id) Cant_block ]
+      | Cant_block -> [ mk off Self Cant_block ]
+      | Artifact_count_bonus ->
+        let n = count_own_artifacts () in
+        [ mk off Self (Modify_pt (n, n)) ]
+      | Grant_attached_untap_pump ->
+        [ mk off Attached_to_source Grant_mantle_pump ]
+      | Metalcraft_free_equip when count_own_artifacts () >= 3 ->
+        [ mk off (And [ Has_subtype Equipment; Controlled_by You ]) Grant_free_equip ]
+      | Paired_damage_draw when Option.is_some obj.paired_with ->
+        [ mk off (Or [ Self; Paired_with_source ]) Grant_paired_damage_draw ]
       | Deaths_shadow_pt ->
-        let x = ctx.life_of ctrl in
+        let x = ctx.world.life ctrl in
         [ mk off (Specific obj.id) (Modify_pt (-x, -x)) ]
       | Elenda_life_pt ->
-        let life = ctx.life_of ctrl in
+        let life = ctx.world.life ctrl in
         let l1 =
           if life > 40
           then
@@ -109,15 +168,19 @@ let static_effects_for_object
       | Master_of_etherium_cda_and_lord ->
         let n = count_own_artifacts () in
         [ mk off (Specific obj.id) (Set_cda_pt (n, n))
-        ; mk (off + 1) (Other_own_artifact_creatures ctrl) (Modify_pt (1, 1))
+        ; mk
+            (off + 1)
+            (And [ Has_type Creature; Has_type Artifact; Controlled_by You; Not Self ])
+            (Modify_pt (1, 1))
         ]
       | Psychosis_crawler_cda ->
-        let h = ctx.hand_size_of ctrl in
+        let h = ctx.world.hand_size ctrl in
         [ mk off (Specific obj.id) (Set_cda_pt (h, h)) ]
       | Storm_kiln_artist_power ->
         let n = count_own_artifacts () in
         [ mk off (Specific obj.id) (Modify_pt (n, 0)) ]
-      | Waker_of_waves_debuff -> [ mk off (Opponent_creatures ctrl) (Modify_pt (-1, 0)) ]
+      | Waker_of_waves_debuff ->
+        [ mk off (And [ Has_type Creature; Controlled_by Opponent ]) (Modify_pt (-1, 0)) ]
       | Razorkin_first_strike_your_turn ->
         if Seat.equal ctx.active_seat ctrl
         then [ mk off (Specific obj.id) (Add_keyword First_strike) ]
@@ -157,17 +220,19 @@ let static_effects_for_object
           ]
         else []
       | Blood_moon_nonbasics_mountains ->
-        [ mk off All_nonbasic_lands (Become_basic_land Mountain) ]
-      | Urborg_all_lands_swamps -> [ mk off All_lands (Add_basic_land_type Swamp) ]
+        [ mk off (And [ Has_type Land; Not Basic ]) (Become_basic_land Mountain) ]
+      | Urborg_all_lands_swamps -> [ mk off (Has_type Land) (Add_basic_land_type Swamp) ]
       | Humility_all_creatures_1_1 ->
-        [ mk off All_creatures Remove_all_abilities
-        ; mk (off + 1) All_creatures (Set_base_pt (1, 1))
+        [ mk off (Has_type Creature) Remove_all_abilities
+        ; mk (off + 1) (Has_type Creature) (Set_base_pt (1, 1))
         ]
-      | Dress_down_remove_abilities -> [ mk off All_creatures Remove_all_abilities ]
+      | Dress_down_remove_abilities -> [ mk off (Has_type Creature) Remove_all_abilities ]
       | Lord_buff { power; toughness; keywords; other_only; subtype; opp_only } ->
         let filter =
-          Cr_layers.Filter.Creatures_matching
-            { controller = ctrl; other_only; subtype; opp_only }
+          Object_filter.And
+            ([ Object_filter.Has_type Creature; Controlled_by (if opp_only then Opponent else You) ]
+             @ (if other_only then [ Object_filter.Not Self ] else [])
+             @ Option.to_list (Option.map subtype ~f:(fun ty -> Object_filter.Has_subtype ty)))
         in
         let pt_eff =
           if power <> 0 || toughness <> 0
@@ -189,9 +254,9 @@ let static_effects_for_object
      being a creature for as long as it remains attached. *)
   let reconfigured =
     if Option.is_some obj.attached_to && has_reconfigure def then (
-      let types = List.filter (Cr_object.current_face obj).types ~f:(function
+      let types = List.filter source.types ~f:(function
         | Creature -> false | _ -> true) in
-      let subtypes = List.filter obj.subtypes ~f:(function
+      let subtypes = List.filter source.subtypes ~f:(function
         | Creature_type _ | Artifact_creature_type _ -> false | _ -> true) in
       [ mk 31 (Specific obj.id) (Set_types_and_subtypes { types; subtypes }) ])
     else []
@@ -205,7 +270,7 @@ let static_effects_for_object
       ]
     else []
   in
-  from_extra_kws @ from_urza_token @ reconfigured @ from_suspect @ from_statics
+  reconfigured @ from_suspect @ from_statics
 ;;
 
 let is_effect_currently_active t (eff : Cr_layers.Continuous_effect.t) =
@@ -253,16 +318,19 @@ let eval_cache_key_now t : eval_cache_key =
           ; cant_block = o.cant_block_this_turn
           ; attached_to = o.attached_to
           ; copy_of = o.copy_of
-          ; subtypes = o.subtypes
-          ; plus_one = Cr_object.counter_count o Plus_one
-          ; minus_one = Cr_object.counter_count o Minus_one
-          ; vow = Cr_object.counter_count o Vow
+          ; paired_with = o.paired_with
+          ; counter_state = o.counters
+          ; attacking = attacking t id
+          ; dealt_damage = o.dealt_damage_this_turn
           })
   in
   { active_seat = t.active_seat
   ; player_lives = p0.life, p1.life, p2.life, p3.life
   ; player_hands =
       List.length p0.hand, List.length p1.hand, List.length p2.hand, List.length p3.hand
+  ; player_filter_state = List.map t.seats ~f:(fun seat ->
+      let p = player t seat in
+      List.length p.graveyard, p.dealt_damage_this_turn, p.noncombat_damage_dealt_to_opps_this_turn)
   ; effect_states
   ; objects
   }
@@ -271,7 +339,7 @@ let eval_cache_key_now t : eval_cache_key =
 let evaluate_objects t objects =
   let active_effects = List.filter t.active_effects ~f:(is_effect_currently_active t) in
   Cr_layers.evaluate_battlefield
-    ~ctx:(eval_context t)
+    ~ctx:(eval_context t Ids.Card_instance_id.Map.empty)
     ~objects
     ~active_effects
     ~static_effects_for:static_effects_for_object
@@ -292,8 +360,7 @@ let evaluate_battlefield t =
    graveyard and on the stack. Ordinary battlefield modifiers (including
    Death's Shadow) do not. A proposed spell has already left the hand for
    the purposes of calculating its cost under CR 601.2a,f. *)
-let power_outside_battlefield t ~controller ?(casting_from_hand = false) face =
-  let def = lookup_def t face in
+let characteristic_power t ~controller ~casting_from_hand (def : Dsl.Card_def.t) =
   List.find_map def.statics ~f:(function
     | Master_of_etherium_cda_and_lord ->
       Some (Map.count (evaluate_battlefield t) ~f:(fun ev ->
@@ -301,7 +368,38 @@ let power_outside_battlefield t ~controller ?(casting_from_hand = false) face =
     | Psychosis_crawler_cda ->
       Some (List.length (player t controller).hand - Bool.to_int casting_from_hand)
     | _ -> None)
+;;
+
+let power_outside_battlefield t ~controller ?(casting_from_hand = false) face =
+  characteristic_power t ~controller ~casting_from_hand (lookup_def t face)
   |> Option.value ~default:(Option.value face.power ~default:0)
+;;
+
+let outside_characteristics t obj =
+  let ev = Cr_layers.outside_battlefield ~extra_defs:t.extra_defs obj in
+  match characteristic_power t ~controller:ev.controller ~casting_from_hand:false
+          (active_rules t ev) with
+  | None -> ev
+  | Some n ->
+    { ev with power = Some n; toughness = Some n; base_power = Some n; base_toughness = Some n }
+;;
+
+let characteristics t (obj : Cr_object.t) =
+  if Zone.equal obj.zone Battlefield then Map.find_exn (evaluate_battlefield t) obj.id
+  else outside_characteristics t obj
+;;
+
+(* Stack copies need the announced face, controller and X of this item
+   even after the physical card has moved elsewhere. *)
+let spell_characteristics t ~controller (plan : Dsl.Cast_plan.t) =
+  let obj = obj_exn t plan.obj_id in
+  let obj =
+    { obj with zone = Stack; controller; control_origin = None
+    ; copy_of = Some (Printed_characteristics.of_oracle plan.face.oracle) }
+  in
+  let ev = outside_characteristics t obj in
+  obj, { ev with mana_cost = plan.face.printed; mana_value = Dsl.Cast_plan.mana_value plan
+               ; colors = List.filter Card.Color.all ~f:(Cr_mana_cost.has_color plan.face.printed) }
 ;;
 
 (* CR 614.12. Look ahead without putting the entrant on the battlefield
@@ -319,18 +417,7 @@ let has_active_static t ?controller (pred : Dsl.Static_def.t -> bool) =
       let ctrl_ok =
         Option.value_map controller ~default:true ~f:(fun c -> Seat.equal ev.controller c)
       in
-      ctrl_ok && List.exists (lookup_def t (Cr_object.current_face obj)).statics ~f:pred
-    | _ -> false)
-;;
-
-let has_active_perm_named t ?controller name =
-  let eval = evaluate_battlefield t in
-  List.exists t.battlefield ~f:(fun id ->
-    match find_obj t id, Map.find eval id with
-    | Some obj, Some ev when (not obj.phased_out) && not ev.abilities_removed ->
-      String.equal ev.name name
-      && Option.value_map controller ~default:true ~f:(fun c ->
-        Seat.equal ev.controller c)
+      ctrl_ok && List.exists (active_rules t ev).statics ~f:pred
     | _ -> false)
 ;;
 
@@ -338,7 +425,7 @@ let has_active_perm_named t ?controller name =
 (* CR 614–616 Replacement Effect Collection *)
 (* ========================================================================= *)
 
-let collect_replacement_rules t ?etb_obj_id ?(return_commander = false) () : Cr_replacement.Rule.t list =
+let collect_replacement_rules t ?entrant ?(return_commander = false) () : Cr_replacement.Rule.t list =
   let eval = evaluate_battlefield t in
   let rules = ref [] in
   let rid = ref 1 in
@@ -372,34 +459,28 @@ let collect_replacement_rules t ?etb_obj_id ?(return_commander = false) () : Cr_
   List.iter t.battlefield ~f:(fun id ->
     match find_obj t id, Map.find eval id with
     | Some obj, Some ev when (not obj.phased_out) && not ev.abilities_removed ->
-      let def = lookup_def t (Option.value obj.copy_of ~default:obj.oracle) in
-      if String.equal ev.name "Khârn the Betrayer"
-      then
-        add
-          "Khârn the Betrayer (prevent damage & donate)"
-          (Prevent_damage_to_object_and_donate { obj_id = id });
+      let def = active_rules t ev in
       List.iter def.statics ~f:(function
+        | Prevent_damage_and_donate ->
+          add (ev.name ^ " (prevent damage & donate)")
+            (Prevent_damage_to_object_and_donate { obj_id = id })
         | Double_own_life_gain ->
           add
-            "The Wind Crystal (double life gain)"
+            (ev.name ^ " (double life gain)")
             (Double_life_gain { seat = ev.controller })
         | Opps_creatures_enter_tapped ->
-          add
-            "Authority of the Consuls"
-            (Opponents_creatures_enter_tapped { controller = ev.controller })
+          add ev.name (Opponents_creatures_enter_tapped { controller = ev.controller })
         | Opps_artifacts_creatures_enter_tapped ->
-          add
-            "Blind Obedience"
-            (Opponents_artifacts_and_creatures_enter_tapped { controller = ev.controller })
+          add ev.name (Opponents_artifacts_and_creatures_enter_tapped { controller = ev.controller })
         | Skip_opp_extra_turns ->
           add
-            "Trouble in Pairs (skip extra turn)"
+            (ev.name ^ " (skip extra turn)")
             (Skip_opponent_extra_turns { controller = ev.controller })
         | Doesnt_untap_in_untap_step ->
           add
-            "Goblin Sharpshooter (doesn't untap)"
+            (ev.name ^ " (doesn't untap)")
             (Skip_untap_step_for_object { obj_id = id })
-        | Rest_in_peace_exile_gy -> add "Rest in Peace" Replace_graveyard_with_exile_all
+        | Rest_in_peace_exile_gy -> add ev.name Replace_graveyard_with_exile_all
         | _ -> ())
     | _ -> ());
   (* The Great Work and Gearhulk replace only graveyard moves. *)
@@ -411,25 +492,19 @@ let collect_replacement_rules t ?etb_obj_id ?(return_commander = false) () : Cr_
     match obj.stack_exit with
     | Normal -> ()
     | Exile_on_exit ->
-      add (obj.oracle.name ^ " flashback") (Exile_on_leaving_stack { obj_id = obj.id })
+      add ((Cr_object.physical_name obj) ^ " flashback") (Exile_on_leaving_stack { obj_id = obj.id })
     | Exile_instead_of_graveyard ->
       add
-        (obj.oracle.name ^ " exile instead of GY")
+        ((Cr_object.physical_name obj) ^ " exile instead of GY")
         (Replace_object_gy_with_exile { obj_id = obj.id }));
-  (* ETB self-replacement rules for an entering object *)
-  (match etb_obj_id with
-   | None -> ()
-   | Some eid ->
-     (match find_obj t eid with
-      | None -> ()
-      | Some obj ->
-        let def = lookup_def t (Cr_object.current_face obj) in
-        List.iter def.statics ~f:(function
-          | Enters_with_counters (kind, count) ->
-            add
-              (obj.oracle.name ^ " enters with counters")
-              (Self_enters_with_counters { obj_id = eid; kind; count })
-          | _ -> ())));
+  (* The prospective battlefield snapshot already accounts for copied
+     characteristics, the chosen face and any loss of abilities. *)
+  Option.iter entrant ~f:(fun (id, ev) ->
+    List.iter (active_rules t ev).statics ~f:(function
+      | Enters_with_counters (kind, count) ->
+        add (ev.name ^ " enters with counters")
+          (Self_enters_with_counters { obj_id = id; kind; count })
+      | _ -> ()));
   List.rev !rules
 ;;
 
@@ -470,7 +545,7 @@ let opponent_land_colors t seat =
       cols := basic_land_mana_colors ev @ !cols;
       if not ev.abilities_removed
       then (
-        let def = lookup_def t (Cr_object.current_face obj) in
+        let def = active_rules t ev in
         (* Scene of the Crime's second mana ability has an explicit choice
            of creature and color. CR 106.7 ignores both tap costs. *)
         if List.exists def.activated ~f:(fun ab ->
@@ -607,22 +682,12 @@ let untapped_mana_sources
       (* Card's own mana abilities (only if abilities were NOT removed by Layer 4/6!) *)
       if not ev.abilities_removed
       then (
-        let def = lookup_def t (Cr_object.current_face obj) in
+        let def = active_rules t ev in
         Option.iter (counter_mana_ability def) ~f:(fun (kind, count, symbol, amount) ->
           let uses = Cr_object.counter_count obj kind / count in
           if uses > 0 then
             modes := Nontapping { options = [ symbol ]; amount; uses } :: !modes);
-        (* CR 111.10a. The predefined token has a printed ability, subject
-           to normal restrictions. The subtype itself grants nothing. *)
-        let abilities =
-          if obj.is_token
-             && String.equal (Cr_object.current_face obj).name Dsl.Token_spec.treasure.name
-             && List.mem obj.subtypes Subtype.Treasure ~equal:Subtype.equal
-             && not (List.mem def.mana_abilities Treasure_sac ~equal:Dsl.Mana_ability_spec.equal)
-          then Dsl.Mana_ability_spec.Treasure_sac :: def.mana_abilities
-          else def.mana_abilities
-        in
-        List.iter abilities ~f:(fun spec ->
+        List.iter def.mana_abilities ~f:(fun spec ->
           match spec with
           | Vivi_power_mana ->
             (* {0}: does not require tapping, works even when Vivi is tapped or summoning sick *)
@@ -880,197 +945,99 @@ let can_target_permanent ~caster ~is_instant ~(ev : Evaluated_characteristics.t)
 (* CR 303.4. The same filter applies when announcing, resolving and
    maintaining an Aura. Only an actual target is checked for hexproof
    and shroud. *)
-let matches_permanent
-  t
-  ~caster
-  (spec : Target_spec.permanent)
-  (obj : Cr_object.t)
-  (ev : Evaluated_characteristics.t)
-  =
-  match spec with
-  | `Target_creature -> Evaluated_characteristics.is_creature ev
-  | `Target_opponent_creature ->
-    (not (Seat.equal ev.controller caster)) && Evaluated_characteristics.is_creature ev
-  | `Target_own_creature ->
-    Seat.equal ev.controller caster && Evaluated_characteristics.is_creature ev
-  | `Target_nonartifact_creature ->
-    Evaluated_characteristics.is_creature ev && not (Evaluated_characteristics.is_artifact ev)
-  | `Target_nonblack_creature ->
-    Evaluated_characteristics.is_creature ev
-    && not (List.mem ev.colors Card.Color.B ~equal:Card.Color.equal)
-  | `Target_creature_with_defender ->
-    Evaluated_characteristics.is_creature ev
-    && Evaluated_characteristics.has_keyword ev Defender
-  | `Target_tapped_creature -> Evaluated_characteristics.is_creature ev && obj.tapped
-  | `Target_artifact -> Evaluated_characteristics.is_artifact ev
-  | `Target_enchantment -> Evaluated_characteristics.is_enchantment ev
-  | `Target_land -> Evaluated_characteristics.is_land ev
-  | `Target_planeswalker -> ev.is_planeswalker
-  | `Target_artifact_creature_enchantment_or_planeswalker ->
-    Evaluated_characteristics.is_artifact ev
-    || Evaluated_characteristics.is_creature ev
-    || Evaluated_characteristics.is_enchantment ev
-    || ev.is_planeswalker
-  | `Target_artifact_or_creature ->
-    Evaluated_characteristics.is_artifact ev || Evaluated_characteristics.is_creature ev
-  | `Target_artifact_or_enchantment ->
-    Evaluated_characteristics.is_artifact ev || Evaluated_characteristics.is_enchantment ev
-  | `Target_opponent_artifact_or_enchantment ->
-    (not (Seat.equal ev.controller caster))
-    && (Evaluated_characteristics.is_artifact ev || Evaluated_characteristics.is_enchantment ev)
-  | `Target_creature_or_enchantment ->
-    Evaluated_characteristics.is_creature ev || Evaluated_characteristics.is_enchantment ev
-  | `Target_permanent -> true
-  | `Target_nonland_permanent -> not (Evaluated_characteristics.is_land ev)
-  | `Target_opponent_nonland_permanent ->
-    (not (Seat.equal ev.controller caster))
-    && not (Evaluated_characteristics.is_land ev)
-  | `Target_own_permanent -> Seat.equal ev.controller caster
-  | `Target_own_nonland_permanent ->
-    Seat.equal ev.controller caster && not (Evaluated_characteristics.is_land ev)
-  | `Target_other_own_permanent -> Seat.equal ev.controller caster
-  | `Target_own_artifact_creature_or_land ->
-    Seat.equal ev.controller caster
-    && (Evaluated_characteristics.is_artifact ev
-        || Evaluated_characteristics.is_creature ev
-        || Evaluated_characteristics.is_land ev)
-  | `Target_monocolored_permanent -> List.length ev.colors = 1
-  | `Target_permanent_mv_ge_4 -> ev.mana_value >= 4
-  | `Target_permanent_owned_not_controlled ->
-    Seat.equal ev.owner caster && not (Seat.equal ev.controller caster)
-  | `Target_creature_or_planeswalker ->
-    Evaluated_characteristics.is_creature_or_planeswalker ev
-  | `Target_creature_land_or_planeswalker ->
-    Evaluated_characteristics.is_creature ev
-    || Evaluated_characteristics.is_land ev
-    || ev.is_planeswalker
-  | `Target_creature_mv_le_gy ->
-    Evaluated_characteristics.is_creature ev
-    && ev.mana_value <= List.length (player t ev.controller).graveyard
+let permanent_filter : Target_spec.permanent -> Object_filter.t = function
+  | `Creature filter -> And [ Has_type Creature; filter ]
+  | `Damageable_permanent filter -> And [ Or [ Has_type Creature; Planeswalker ]; filter ]
+  | `Permanent filter -> filter
+;;
+
+let matches_permanent t ~caster ?source spec obj ev =
+  let ctx = filter_context t ~eval:(evaluate_battlefield t) ~controller:caster ?source in
+  Eval_filter.matches ctx (permanent_filter spec) obj ev
 ;;
 
 let enumerate_targets_for_spec
   t
   ~caster
   ?(is_instant = false)
-  ?(exclude_id : Ids.Card_instance_id.t option)
+  ?exclude_id
+  ?source
+  ?affected
+  ?x
+  ?trigger_amount
   (spec : Target_spec.t)
   : Action.Target.t option list
   =
   let eval = evaluate_battlefield t in
+  let source = Option.first_some source (Option.bind exclude_id ~f:(find_obj t)) in
+  let ctx = filter_context t ~eval ~controller:caster ?source ?affected ?x ?trigger_amount in
   let not_excluded id =
     not (Option.exists exclude_id ~f:(Ids.Card_instance_id.equal id))
   in
-  let bf_targets pred =
+  let battlefield filter =
     List.filter_map t.battlefield ~f:(fun id ->
       match find_obj t id, Map.find eval id with
       | Some obj, Some ev
-        when not_excluded id
-             && (not obj.phased_out)
-             && can_target_permanent ~caster ~is_instant ~ev
-             && pred obj ev -> Some (Some (Action.Target.Permanent id))
+        when not_excluded id && can_target_permanent ~caster ~is_instant ~ev
+             && Eval_filter.matches ctx filter obj ev ->
+        Some (Some (Action.Target.Permanent id))
       | _ -> None)
   in
-  let opp_players =
-    List.filter_map (opponents_in_game t caster) ~f:(fun opp ->
-      let op = player t opp in
-      if op.alive && not op.hexproof_this_turn && not op.teferis_protection_active
-      then Some (Some (Action.Target.Player opp))
+  let players relation =
+    let seats =
+      match relation with
+      | Player_rel.Opponent -> opponents_in_game t caster
+      | Any | You | Owner | Affected_player | Seat _ | Active_player | Dealt_damage_this_turn -> all_seats t
+    in
+    List.filter_map seats ~f:(fun seat ->
+      let p = player t seat in
+      if p.alive && (Seat.equal caster seat || not p.hexproof_this_turn)
+         && not p.teferis_protection_active && Eval_filter.player ctx relation seat
+      then Some (Some (Action.Target.Player seat))
       else None)
   in
-  let all_players =
-    List.filter_map (all_seats t) ~f:(fun s ->
-      let sp = player t s in
-      if sp.alive
-         && (Seat.equal caster s || not sp.hexproof_this_turn)
-         && not sp.teferis_protection_active
-      then Some (Some (Action.Target.Player s))
-      else None)
-  in
-  let stack_targets pred =
+  let spells filter =
     List.filter_map t.stack ~f:(fun item ->
       match item.kind with
       | Spell { plan; _ } ->
-        if pred (item.controller, Dsl.Cast_plan.mana_value plan) plan.face.oracle
-        then Some (Some (Action.Target.Stack_item item.stack_id))
-        else None
+        let obj, ev = spell_characteristics t ~controller:item.controller plan in
+        Option.some_if (Eval_filter.matches ctx filter obj ev)
+          (Some (Action.Target.Stack_item item.stack_id))
       | Triggered _ | Activated _ -> None)
   in
   match spec with
   | `No_target -> [ None ]
-  | `Opponent_player -> opp_players
-  | `Any_player -> all_players
-  | `Any_target ->
-    (* Offer ALL legal targets: opposing creatures/PWs, opposing players, own creatures/PWs, self *)
-    let opp_creatures =
-      bf_targets (fun _ ev ->
-        (not (Seat.equal ev.controller caster))
-        && Evaluated_characteristics.is_creature_or_planeswalker ev)
-    in
-    let own_creatures =
-      bf_targets (fun _ ev ->
-        Seat.equal ev.controller caster
-        && Evaluated_characteristics.is_creature_or_planeswalker ev)
-    in
-    let self_player =
-      if (player t caster).alive && not (player t caster).teferis_protection_active
-      then [ Some (Action.Target.Player caster) ]
-      else []
-    in
-    opp_creatures @ opp_players @ own_creatures @ self_player
-  | `Any_target_dealt_damage_this_turn ->
-    let dmg_permanents =
-      bf_targets (fun obj ev ->
-        Evaluated_characteristics.is_creature_or_planeswalker ev
-        && obj.dealt_damage_this_turn)
-    in
-    let dmg_players =
-      List.filter all_players ~f:(function
-        | Some (Player s) -> (player t s).dealt_damage_this_turn
-        | _ -> false)
-    in
-    dmg_permanents @ dmg_players
-  | #Target_spec.permanent as filter -> bf_targets (matches_permanent t ~caster filter)
-  | `Target_single_target_spell_or_ability ->
+  | `Player rel -> players rel
+  | `Damageable (rel, filter) ->
+    let objects = permanent_filter (`Damageable_permanent filter) in
+    (* Keep opponent-first prompt order for unrestricted damage. *)
+    (match rel with
+     | Any ->
+       battlefield (And [ Controlled_by Opponent; objects ]) @ players Opponent
+       @ battlefield (And [ Controlled_by You; objects ]) @ players You
+     | You | Opponent | Owner | Affected_player | Seat _ | Active_player | Dealt_damage_this_turn ->
+       battlefield objects @ players rel)
+  | #Target_spec.permanent as spec -> battlefield (permanent_filter spec)
+  | `Single_target_stack_item ->
     List.filter_map t.stack ~f:(fun item ->
       (* CR 115.9a counts announced targets, including any now illegal. *)
       if Option.is_some item.target && List.is_empty (additional_targets item.choice)
       then Some (Some (Action.Target.Stack_item item.stack_id))
       else None)
-  | `Target_spell -> stack_targets (fun _ _ -> true)
-  | `Target_noncreature_spell ->
-    stack_targets (fun _ face -> not (Card.Oracle_card.is_creature face))
-  | `Target_enchantment_instant_or_sorcery_spell ->
-    stack_targets (fun _ face ->
-      face_has_type t face Enchantment
-      || List.mem face.types Instant ~equal:Card.Card_type.equal
-      || List.mem face.types Sorcery ~equal:Card.Card_type.equal)
-  | `Target_spell_or_opponent_nonland ->
-    stack_targets (fun _ _ -> true)
-    @ bf_targets (fun _ ev ->
-      (not (Seat.equal ev.controller caster))
-      && not (Evaluated_characteristics.is_land ev))
-  | `Target_spell_mv_le_gy ->
-    stack_targets (fun (controller, mana_value) _ ->
-      mana_value <= List.length (player t controller).graveyard)
+  | `Spell filter -> spells filter
+  | `Spell_or_permanent (spell, permanent) -> spells spell @ battlefield permanent
   | #Target_spec.gy_card as spec ->
-    let seats =
+    let seats, filter =
       match spec with
-      | `Target_gy_card | `Target_gy_creature -> all_seats t
-      | #Target_spec.own_gy_card -> [ caster ]
+      | `Gy_card filter -> all_seats t, filter
+      | `Gy_permanent filter -> all_seats t, Object_filter.And [ Permanent; filter ]
+      | `Own_gy_card filter -> [ caster ], filter
+      | `Own_gy_permanent filter -> [ caster ], Object_filter.And [ Permanent; filter ]
     in
     List.concat_map seats ~f:(fun seat ->
       List.filter_map (player t seat).graveyard ~f:(fun id ->
-        let o = (obj_exn t id).oracle in
-        let has typ = List.mem o.types typ ~equal:Card.Card_type.equal in
-        let ok =
-          match spec with
-          | `Target_gy_creature | `Target_own_gy_creature -> Card.Oracle_card.is_creature o
-          | `Target_own_gy_artifact ->
-            face_has_type t o Artifact
-          | `Target_own_gy_instant_or_sorcery -> has Instant || has Sorcery
-          | `Target_own_gy_enchantment -> face_has_type t o Enchantment
-          | `Target_gy_card | `Target_own_gy_card -> true
-        in
-        if ok && not_excluded id then Some (Some (Action.Target.Permanent id)) else None))
+        let obj = obj_exn t id in
+        Option.some_if
+          (not_excluded id && Eval_filter.matches ctx filter obj (outside_characteristics t obj))
+          (Some (Action.Target.Permanent id))))
 ;;

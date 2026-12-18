@@ -87,6 +87,20 @@ module Inspect : sig
   val mulligan_status : t -> (Seat.t * int * bool) list
   val evaluated_battlefield : t -> Evaluated_characteristics.t Ids.Card_instance_id.Map.t
   val evaluated_object : t -> Ids.Card_instance_id.t -> Evaluated_characteristics.t option
+
+  (** Rules text on the current layer-1 face, after ability loss. Separately
+      granted abilities are flags on [evaluated_object]. *)
+  val evaluated_rules : t -> Ids.Card_instance_id.t -> Cr_card_dsl.Card_def.t option
+
+  (** Use the same zone snapshot and predicates as targeting and triggers. *)
+  val matches_filter
+    :  t
+    -> controller:Seat.t
+    -> ?source:Ids.Card_instance_id.t
+    -> Object_filter.t
+    -> Ids.Card_instance_id.t
+    -> bool
+
   val commander_damage : t -> defender:Seat.t -> from_commander_owner:Seat.t -> int
   val commander_casts : t -> Seat.t -> int
   val experience_counters : t -> Seat.t -> int

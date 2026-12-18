@@ -31,7 +31,7 @@ let%test_unit "Replay restores a suspended commander decision after an illegal a
     let def =
       { (Cr_card_dsl.Card_def.default ~name ~coverage:Full) with
         triggers =
-          [ { event = On_etb_self
+          [ { event = Cr_card_dsl.Trigger_event.enters Self
             ; label = "Move commander"
             ; body
             ; once_per_turn = false
@@ -159,13 +159,13 @@ let%test_unit "Replay restores a suspended commander decision after an illegal a
   in
   List.iter [ 0; 1 ] ~f:(fun index ->
     run
-      (Exile_target `Target_creature)
+      (Exile_target (`Creature Object_filter.Any))
       ~before:Exile
       ~alternative:"Leave in exile"
       ~index
       ~after:(if index = 0 then Command else Exile);
     run
-      (Bounce_target `Target_creature)
+      (Bounce_target (`Creature Object_filter.Any))
       ~before:Battlefield
       ~alternative:"Put into hand"
       ~index

@@ -20,35 +20,13 @@ module Layer : sig
   [@@deriving sexp, compare, equal, enumerate]
 end
 
-module Filter : sig
-  type t =
-    | Specific of Ids.Card_instance_id.t
-    | Attached_to_source
-    | All_creatures
-    | Own_creatures of Seat.t
-    | Opponent_creatures of Seat.t
-    | Other_own_artifact_creatures of Seat.t
-    | Creatures_matching of
-        { controller : Seat.t
-        ; other_only : bool
-        ; subtype : Subtype.t option
-        ; opp_only : bool
-        }
-    | All_nonbasic_lands
-    | All_lands
-    | All_permanents_controlled_by of Seat.t
-    | Resolved_group of Timestamp.t Ids.Card_instance_id.Map.t
-        (** CR 611.2c. Fixed at resolution. Timestamps distinguish a
-            returning card from the object that left (CR 400.7). *)
-  [@@deriving sexp, compare, equal]
-end
-
 module Modification : sig
   type t =
     | Copy_oracle of Card.Oracle_card.t
     | Set_controller of Seat.t
     | Override_name of string
     | Add_type of Card.Card_type.t
+    | Add_subtype of Subtype.t
     | Set_types_and_subtypes of
         { types : Card.Card_type.t list
         ; subtypes : Subtype.t list
@@ -62,6 +40,9 @@ module Modification : sig
     | Grant_tap_colorless
     | Grant_sokratic_dialogue
     | Grant_switch_pt
+    | Grant_mantle_pump
+    | Grant_free_equip
+    | Grant_paired_damage_draw
     | Cant_attack_seat of Seat.t
     | Cant_block
     | Set_cda_pt of int * int
@@ -80,7 +61,7 @@ module Continuous_effect : sig
     ; source_controller : Seat.t
     ; timestamp : Timestamp.t
     ; duration : Duration.t
-    ; filter : Filter.t
+    ; filter : Object_filter.t
     ; modification : Modification.t
     ; from_static_ability : bool
         (** If [true], suppressed in later layers if [source_id] lost all abilities
@@ -95,21 +76,23 @@ end
 module Eval_context : sig
   type t =
     { active_seat : Seat.t
-    ; life_of : Seat.t -> int
-    ; hand_size_of : Seat.t -> int
+    ; world : Eval_filter.world
     ; extra_defs : Cr_card_dsl.Card_def.t String.Map.t
     }
 end
 
-(** Case-insensitive tribal subtype matching that treats [Creature_type s] and
-    [Artifact_creature_type s] as equivalent creature subtypes, falling back to
-    [Subtype.equal] for non-creature subtypes. *)
-val subtype_matches : Subtype.t -> Subtype.t -> bool
+(** Start with the copiable face. The engine applies zone-specific CDAs
+    and stack choices to this projection outside the battlefield. *)
+val outside_battlefield
+  :  extra_defs:Cr_card_dsl.Card_def.t String.Map.t
+  -> Cr_object.t
+  -> Evaluated_characteristics.t
 
 (** Match an effect against the supplied characteristics. The lookup
     for an attachment source should include only present objects. *)
 val matches_filter
-  :  eff:Continuous_effect.t
+  :  world:Eval_filter.world
+  -> eff:Continuous_effect.t
   -> find_source:(Ids.Card_instance_id.t -> Cr_object.t option)
   -> target_obj:Cr_object.t
   -> target_eval:Evaluated_characteristics.t
@@ -118,7 +101,7 @@ val matches_filter
 (** Record which static grants apply at the moment of phasing. A later
     static effect cannot acquire an absent object (CR 702.26b,d). *)
 val static_control_grants
-  :  ?extra_defs:Cr_card_dsl.Card_def.t String.Map.t
+  :  ctx:Eval_context.t
   -> Cr_object.t
   -> active_effects:Continuous_effect.t list
   -> find_source:(Ids.Card_instance_id.t -> Cr_object.t option)

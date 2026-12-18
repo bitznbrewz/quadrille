@@ -139,19 +139,19 @@ let%test_unit "Payment precedes the entry event and triggers see the final tappe
     { (Dsl.Card_def.default ~name ~coverage:Full) with
       land_etb = Shock_pay_2_life
     ; triggers =
-        [ trigger On_you_pay_life "Cannot see its own payment"
-        ; trigger On_you_lose_life "Cannot see its own loss"
-        ; trigger ~requires_untapped:true On_etb_self "Entered untapped"
+        [ trigger (Dsl.Trigger_event.Life_change (You, `Pay)) "Cannot see its own payment"
+        ; trigger (Dsl.Trigger_event.Life_change (You, `Lose)) "Cannot see its own loss"
+        ; trigger ~requires_untapped:true (Dsl.Trigger_event.enters Self) "Entered untapped"
         ]
     }
   in
   let witness =
     { (Dsl.Card_def.default ~name:"Witness" ~coverage:Full) with
       triggers =
-        [ trigger On_etb_own_land "Landfall"
+        [ trigger (Dsl.Trigger_event.enters ~controller:You (Has_type Land)) "Landfall"
         ; trigger
             ~condition:Opp_lost_at_least_2_life_this_turn
-            On_etb_opp_land
+            (Dsl.Trigger_event.enters ~controller:Opponent (Has_type Land))
             "Paid before entry"
         ]
     }
@@ -201,7 +201,12 @@ let%test_unit "Life and land triggers share one APNAP batch, with the actual pay
 let%test_unit "Paying the last life removes the payer before landfall targets are chosen" =
   let watcher =
     { (Dsl.Card_def.default ~name:"Targeted landfall" ~coverage:Full) with
-      triggers = [ trigger ~body:(Require_target `Opponent_player) On_etb_opp_land "Choose a survivor" ]
+      triggers =
+        [ trigger
+            ~body:(Require_target (`Player Player_rel.Opponent))
+            (Dsl.Trigger_event.enters ~controller:Opponent (Has_type Land))
+            "Choose a survivor"
+        ]
     }
   in
   List.iter
@@ -307,7 +312,7 @@ let%test_unit "Blind Obedience sees a shock land made an artifact as it enters" 
     ; source_id = None
     ; source_controller = Seat_1
     ; duration = Permanent_indefinite
-    ; filter = All_lands
+    ; filter = Has_type Land
     ; modification = Add_type Artifact
     ; from_static_ability = true
     };
@@ -481,8 +486,8 @@ let%test_unit "Multiple tapped lands never spend the same life twice or lose a n
         { (Dsl.Card_def.default ~name:"Bolt land" ~coverage:Full) with
           land_etb = Bolt_pay_3_life
         ; triggers =
-            [ trigger On_you_pay_life "Premature payment"
-            ; trigger On_etb_own_land "Landfall"
+            [ trigger (Dsl.Trigger_event.Life_change (You, `Pay)) "Premature payment"
+            ; trigger (Dsl.Trigger_event.enters ~controller:You (Has_type Land)) "Landfall"
             ]
         }
       in
@@ -578,7 +583,7 @@ let%test_unit "Path detaches Sigil before searching, but the Aura waits for SBAs
     (I.put_on_top_of_library t ~owner:Seat_0 (mk_card ~types:[ Land ] "Plains")
      : Cr_object.t);
   let path = I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Instant ] "Path to Exile") in
-  activate t ~target:(Permanent ghyrson.id) path path.oracle.name;
+  activate t ~target:(Permanent ghyrson.id) path (Cr_object.physical_name path);
   I.resolve_all_stack t;
   let header, _ = choice t Seat_0 in
   [%test_eq: string] header "Search for a land";
@@ -625,13 +630,13 @@ let%test_unit "Grasp returns lands together, with payment choices in APNAP order
   let vents = nonland_until_exiled t ~owner:Seat_1 ~controller:Seat_2 "Steam Vents" in
   let grasp = cast_grasp t [ "Godless Shrine"; "Steam Vents" ] in
   let bounce = I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Instant ] "Boomerang") in
-  activate t ~target:(Permanent grasp.id) bounce bounce.oracle.name;
+  activate t ~target:(Permanent grasp.id) bounce (Cr_object.physical_name bounce);
   I.resolve_all_stack t;
   List.iter
     [ Seat.Seat_1, vents; Seat_2, shrine ]
     ~f:(fun (seat, field) ->
       let header, _ = choice t seat in
-      [%test_eq: string] header field.oracle.name;
+      [%test_eq: string] header (Cr_object.physical_name field);
       assert (
         Zone.equal grasp.zone Hand
         && Zone.equal shrine.zone Exile
@@ -716,6 +721,6 @@ let%test_unit "Struggle's as-entry choice precedes placement and resolution" =
   assert (Zone.equal card.zone Stack && List.is_empty (history t));
   choose t [ "Brotherhood" ];
   assert (Zone.equal card.zone Battlefield);
-  [%test_eq: string option] card.chosen_label (Some "Brotherhood");
+  assert (Option.equal Cr_object.equal_designation card.designation (Some Brotherhood));
   [%test_eq: entry_event list] (history t) [ Resolved ]
 ;;

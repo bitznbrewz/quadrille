@@ -958,7 +958,7 @@ let%expect_test "Noncreature-only counterspells reject creature spells and count
   Cr_engine.Inspect.resolve_all_stack eng;
   let bird_exists =
     List.exists (Cr_engine.Inspect.battlefield eng) ~f:(fun o ->
-      o.is_token && String.equal o.oracle.name "Bird Token" && Seat.equal o.controller Seat_0)
+      o.is_token && String.equal (Cr_object.physical_name o) "Bird Token" && Seat.equal o.controller Seat_0)
   in
   printf
     "After Swan Song: Night's Whisper in GY=%b | Seat_0 got 2/2 Bird=%b\n"
@@ -1265,7 +1265,7 @@ let%expect_test "Bolas's Citadel casts from top paying life, Reality Chip reconf
   resolve_tithe_choice ~pay:true;
   let treasures_after_pay =
     List.count (Cr_engine.Inspect.battlefield eng3) ~f:(fun o ->
-      o.is_token && String.equal o.oracle.name "Treasure Token")
+      o.is_token && String.equal (Cr_object.physical_name o) "Treasure Token")
   in
   (* Now Seat_1 has tapped lands and draws again -> auto-decline -> Seat_0 gets Treasure! *)
   Cr_engine.Inspect.set_phase eng3 ~active:Seat_1 Draw;
@@ -1273,7 +1273,7 @@ let%expect_test "Bolas's Citadel casts from top paying life, Reality Chip reconf
   Cr_engine.Inspect.resolve_all_stack eng3;
   let treasures_after_decline =
     List.count (Cr_engine.Inspect.battlefield eng3) ~f:(fun o ->
-      o.is_token && String.equal o.oracle.name "Treasure Token")
+      o.is_token && String.equal (Cr_object.physical_name o) "Treasure Token")
   in
   printf
     "Smothering Tithe Treasures: after pay=%d, after tapped decline=%d\n"
@@ -2544,9 +2544,10 @@ let%expect_test "Item 11: Path to Exile only fetches true basic lands; effect/MD
   Cr_engine.apply_action eng Seat_1 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
   let seat1_bf_lands =
     Cr_engine.Inspect.battlefield eng
-    |> List.filter ~f:(fun o -> Seat.equal o.controller Seat_1 && Card.Oracle_card.is_land o.oracle)
+    |> List.filter ~f:(fun o ->
+      Seat.equal o.controller Seat_1 && Card.Oracle_card.is_land (Cr_object.For_view.oracle o))
   in
-  let fetched_names = List.map seat1_bf_lands ~f:(fun o -> o.oracle.name) in
+  let fetched_names = List.map seat1_bf_lands ~f:(fun o -> Cr_object.physical_name o) in
   let all_tapped = List.for_all seat1_bf_lands ~f:(fun o -> o.tapped) in
   (* 11b. Playing MDFC Boggart Trawler as Boggart Bog triggers opponent's Polluted Bonds! *)
   let eng2 = make_test_engine () in
@@ -2586,7 +2587,7 @@ let%expect_test "Item 11: Path to Exile only fetches true basic lands; effect/MD
     |}]
 ;;
 
-let%expect_test "Item 12: Bloodchief Ascension checks >= 2 opponent life loss and fires real On_card_put_into_opp_gy" =
+let%expect_test "Item 12: Bloodchief Ascension checks >= 2 opponent life loss and fires on opponent graveyard entry" =
   let pod = load_playgroup_pod () in
   let eng = make_test_engine () in
   Cr_engine.set_check_invariants eng true;
@@ -3630,7 +3631,7 @@ let%expect_test "Inspect helpers: stack_entries, combat_attackers/blockers, open
   let m2 = Cr_engine.Inspect.open_mana_sources eng Seat_0 in
   let found_ok =
     match Cr_engine.Inspect.find_object eng mountain.id with
-    | Some o -> String.equal o.oracle.name "Mountain"
+    | Some o -> String.equal (Cr_object.physical_name o) "Mountain"
     | None -> false
   in
   let missing_ok =
@@ -4221,7 +4222,7 @@ let%expect_test "Non-contiguous seats (Seat_0 + Seat_2), token color targeting, 
   Cr_engine.Inspect.resolve_all_stack eng_tok;
   let elephant =
     List.find_exn (Cr_engine.Inspect.battlefield eng_tok) ~f:(fun o ->
-      o.is_token && String.equal o.oracle.name "Elephant Token")
+      o.is_token && String.equal (Cr_object.physical_name o) "Elephant Token")
   in
   (* Verify Vanishing Verse sees the monocolored Elephant token, and a rejected cast keeps standing_yield! *)
   let token_targetable, yield_kept_on_reject =
@@ -4308,7 +4309,7 @@ let%expect_test "CR 111.8 & CR 704.5d: Grasp of Fate exiled token ceases to exis
   Cr_engine.invariant eng;
   let elephant =
     List.find_exn (Cr_engine.Inspect.battlefield eng) ~f:(fun o ->
-      o.is_token && Seat.equal o.owner Seat_3 && String.equal o.oracle.name "Elephant Token")
+      o.is_token && Seat.equal o.owner Seat_3 && String.equal (Cr_object.physical_name o) "Elephant Token")
   in
   (* Non-token permanents for Seat_1 and Seat_2 *)
   let s1_perm =
@@ -4669,7 +4670,7 @@ let%expect_test "Review Cycle 1 regressions: H1 (CR 800.4j active-seat eliminati
   Cr_engine.Inspect.resolve_all_stack eng_m;
   let s0_lib = Cr_engine.Inspect.library eng_m Seat_0 in
   let s0_lib_len = List.length s0_lib in
-  let s0_lib_orig_name = (List.hd_exn s0_lib).oracle.name in
+  let s0_lib_orig_name = Cr_object.physical_name (List.hd_exn s0_lib) in
   let s1_hand = Cr_engine.Inspect.hand eng_m Seat_1 in
   let c1 = List.nth_exn s1_hand 0 in
   let c2 = List.nth_exn s1_hand 1 in
@@ -4680,7 +4681,7 @@ let%expect_test "Review Cycle 1 regressions: H1 (CR 800.4j active-seat eliminati
   in
   Cr_engine.Inspect.check_hidden_info_invariant eng_m;
   let s0_lib_restored =
-    String.equal (List.hd_exn (Cr_engine.Inspect.library eng_m Seat_0)).oracle.name s0_lib_orig_name
+    String.equal (Cr_object.physical_name (List.hd_exn (Cr_engine.Inspect.library eng_m Seat_0))) s0_lib_orig_name
   in
   printf
     "M1 Choose_options reject: rejected=%b prompt_preserved=%b retry_ok=%b\n"
@@ -4926,7 +4927,7 @@ let%expect_test "Phase 2 review fixes: forced sacrifice, Toxic Deluge -X/-X, vol
     Cr_engine.Inspect.put_in_hand eng_storm_ctr ~owner:Seat_0 (find_pod_card pod "Grapeshot")
   in
   let cs2 =
-    Cr_engine.Inspect.put_in_hand eng_storm_ctr ~owner:Seat_1 cs.oracle
+    Cr_engine.Inspect.put_in_hand eng_storm_ctr ~owner:Seat_1 (Cr_object.For_view.oracle cs)
   in
   Cr_engine.Inspect.set_phase eng_storm_ctr ~active:Seat_0 Precombat_main;
   cast_card eng_storm_ctr Seat_0 cantrip2.id ();
@@ -5187,7 +5188,7 @@ let%expect_test "Phase 2 Review Cycle 3 regression (L1): bouncing opponent's Com
       | Stack_resolved { controller = Seat_0; card_name = "Cyclonic Rift"; deeds; _ } ->
         List.exists deeds ~f:(function
           | Event.Resolution_deed.Removed_permanent { victim = Seat_1; card_name } ->
-            String.equal card_name liesa_cmd.oracle.name
+            String.equal card_name (Cr_object.physical_name liesa_cmd)
           | _ -> false)
       | _ -> false)
   in
@@ -5197,7 +5198,7 @@ let%expect_test "Phase 2 Review Cycle 3 regression (L1): bouncing opponent's Com
     List.count public_deeds ~f:(function
       | Table_talk.Public_deed.Destroyed_permanent
           { seq; actor = Seat_0; victim = Seat_1; card_name; spell_name = "Cyclonic Rift" } ->
-        seq = rift_cast_seq && String.equal card_name liesa_cmd.oracle.name
+        seq = rift_cast_seq && String.equal card_name (Cr_object.physical_name liesa_cmd)
       | _ -> false)
     = 1
   in
@@ -5417,7 +5418,7 @@ module Activation_test = struct
   let activate t ?target o label =
     match find t ?target o label with
     | Some index -> action t (Choose_legal_index { index; mana_constraint = None })
-    | None -> failwith ("Missing activation for " ^ o.oracle.name ^ " " ^ label)
+    | None -> failwith ("Missing activation for " ^ Cr_object.physical_name o ^ " " ^ label)
   ;;
 
   let choose t names =
@@ -5586,7 +5587,10 @@ module Activation_test = struct
     activate t nahiri "-10";
     I.resolve_all_stack t;
     choose t [ "Decline" ];
-    let blade = List.find_exn (I.battlefield t) ~f:(fun o -> String.equal o.oracle.name "Stoneforged Blade") in
+    let blade =
+      List.find_exn (I.battlefield t) ~f:(fun o ->
+        String.equal (Cr_object.physical_name o) "Stoneforged Blade")
+    in
     equip t blade paladin;
     assert (power t paladin = 7);
     let t = setup () in
@@ -5766,7 +5770,9 @@ let%test_unit "Heliod pays Phyrexian mana and Urabrask needs three instant or so
     I.resolve_all_stack t;
     if chapter = 2 then (
       assert (Cr_object.counter_count ura (Generic "Lore") = 2);
-      assert (List.count (I.battlefield t) ~f:(fun o -> String.equal o.oracle.name "Treasure Token") = 3))
+      assert (
+        List.count (I.battlefield t) ~f:(fun o -> String.equal (Cr_object.physical_name o) "Treasure Token")
+        = 3))
   done;
   assert (String.equal (eval t ura).name "Urabrask");
   (* Three instants and three Treasures are one short. Cruise cannot delve itself. *)
@@ -5882,7 +5888,7 @@ let%test_unit "land search and looting respect chosen cards" =
   I.resolve_all_stack t;
   choose t [ "Discard this" ];
   assert (Zone.equal old.zone Graveyard);
-  assert (List.exists (I.battlefield t) ~f:(fun o -> String.equal o.oracle.name "Treasure Token"))
+  assert (List.exists (I.battlefield t) ~f:(fun o -> String.equal (Cr_object.physical_name o) "Treasure Token"))
 ;;
 
 let%test_unit "Tezzeret pays loyalty before resolving the ultimate" =
@@ -6226,8 +6232,13 @@ module Card_mechanic_test = struct
     Cr_object.add_counters robot Quest 2;
     let exile = card t "Swords to Plowshares" in
     play t ~target:(Permanent robot.id) exile "Swords";
-    assert (List.count (I.battlefield t) ~f:(fun o ->
-      o.tapped && o.is_token && Seat.equal o.controller Seat_0 && String.equal o.oracle.name "Soldier Token") = 3)
+    assert (
+      List.count (I.battlefield t) ~f:(fun o ->
+        o.tapped
+        && o.is_token
+        && Seat.equal o.controller Seat_0
+        && String.equal (Cr_object.physical_name o) "Soldier Token")
+      = 3)
   ;;
 
   let%test_unit "Harmless Offering gives Khârn to the named opponent, the donor draws" =
@@ -6280,7 +6291,7 @@ module Card_mechanic_test = struct
     assert (I.life t Seat_0 = 36 && List.length (I.hand t Seat_0) = before);
     assert (List.count (I.battlefield t) ~f:(fun o -> o.is_token) = 2);
     let mercenary = List.find_exn (I.battlefield t) ~f:(fun o ->
-      o.is_token && String.equal o.oracle.name "Shapeshifter Token") in
+      o.is_token && String.equal (Cr_object.physical_name o) "Shapeshifter Token") in
     assert (Evaluated_characteristics.has_creature_type (eval t mercenary) "Vampire");
     assert (Evaluated_characteristics.has_creature_type (eval t mercenary) "Wizard")
   ;;

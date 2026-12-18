@@ -23,7 +23,7 @@ let declare ?walker t attacks =
     | Seat_0, Choose_options { options; _ } ->
       let i =
         List.find_mapi_exn options ~f:(fun i s ->
-          Option.some_if (String.equal s w.oracle.name) i)
+          Option.some_if (String.equal s (Cr_object.physical_name w)) i)
       in
       act t Seat_0 (Choose_option_indices [ i ])
     | _ -> failwith "Expected planeswalker attack choice");

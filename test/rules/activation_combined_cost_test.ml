@@ -228,7 +228,7 @@ let%test_unit "CR 601.2g. Reserve the artifact that does not supply the required
       let stones = List.map order ~f:(fun (name, _) -> A.artifact t name) in
       A.activate t source label;
       let red =
-        List.find_exn stones ~f:(fun stone -> String.equal stone.oracle.name "Red stone")
+        List.find_exn stones ~f:(fun stone -> String.equal (Cr_object.physical_name stone) "Red stone")
       in
       let index = options_for t 1 in
       reject t [ index red ];

@@ -657,9 +657,9 @@ let%test_unit "CR 307.1, 702.8, 702.34: table imports distinguish Flash from Fla
     Engine.set_check_invariants t true;
     I.set_hold_priority t Seat_0 true;
     let spell =
-      List.find_exn (I.hand t Seat_0) ~f:(fun o -> String.equal o.oracle.name card.name)
+      List.find_exn (I.hand t Seat_0) ~f:(fun o -> String.equal (Quadrille_rules.Cr_types.Cr_object.physical_name o) card.name)
     in
-    let cost = spell.oracle.mana_cost in
+    let cost = (Quadrille_rules.Cr_types.Cr_object.For_view.oracle spell).mana_cost in
     List.iter cost.colored ~f:(fun color -> I.add_mana t Seat_0 (Color color) 1);
     I.add_mana t Seat_0 Colorless cost.generic;
     let castable phase =

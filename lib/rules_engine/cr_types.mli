@@ -40,6 +40,7 @@ module Subtype : sig
     | Creature_type of string
     | Food
     | Clue
+    | Saga
   [@@deriving sexp, compare, equal, hash]
 end
 
@@ -172,93 +173,134 @@ module Effect_id : sig
   type t = int [@@deriving sexp, compare, equal, hash]
 end
 
+module Player_rel : sig
+  type t =
+    | Any
+    | You
+    | Opponent
+    | Owner
+    | Affected_player
+    | Seat of Seat.t
+    | Active_player
+    | Dealt_damage_this_turn
+  [@@deriving sexp, compare, equal]
+end
+
+module Cmp : sig
+  type t = Eq | Ne | Lt | Le | Gt | Ge [@@deriving sexp, compare, equal]
+end
+
+module Object_filter : sig
+  type t =
+    | Any
+    | Self
+    | Attached_to_source
+    | Paired_with_source
+    | In_zone of Zone.t
+    | Has_type of Card.Card_type.t
+    | Has_subtype of Subtype.t
+    | Has_basic_land_type of Basic_land_type.t
+    | Has_color of Card.Color.t
+    | Colorless
+    | Monocolored
+    | Legendary
+    | Basic
+    | Token
+    | Historic
+    | Planeswalker
+    | Permanent
+    | Controlled_by of Player_rel.t
+    | Owned_by of Player_rel.t
+    | Tapped
+    | Attacking
+    | Dealt_damage_this_turn
+    | Has_keyword of Cr_keyword.t
+    | Power of Cmp.t * quantity
+    | Mana_value of Cmp.t * quantity
+    | And of t list
+    | Or of t list
+    | Not of t
+    (** Runtime object identities, never accepted from a card definition.
+        CR 611.2c fixes group membership and CR 400.7 distinguishes a return. *)
+    | Specific of Ids.Card_instance_id.t
+    | Resolved_group of Timestamp.t Ids.Card_instance_id.Map.t
+
+  and quantity =
+    | Const of int
+    | X
+    | Trigger_amount
+    | Count_objects of t
+    | Controller_life
+    | Controller_hand_size
+    | Controller_graveyard_size
+    | Source_counters of Counter_kind.t
+    | Opponent_noncombat_damage_this_turn
+    | Attacking_creature_count
+  [@@deriving sexp, compare, equal]
+end
+
+module Quantity : sig
+  type t = Object_filter.quantity =
+    | Const of int
+    | X
+    | Trigger_amount
+    | Count_objects of Object_filter.t
+    | Controller_life
+    | Controller_hand_size
+    | Controller_graveyard_size
+    | Source_counters of Counter_kind.t
+    | Opponent_noncombat_damage_this_turn
+    | Attacking_creature_count
+  [@@deriving sexp, compare, equal]
+end
+
 module Target_spec : sig
-  (** The closed subsets are the legal operands for each targeting instruction.
-      [No_target] is only a result of projecting a body with no chosen target. *)
-  type player = [ `Any_player | `Opponent_player ]
-  [@@deriving sexp, compare, equal, hash]
+  (** A domain supplies a mandatory predicate in addition to the caller's
+      filter. Even [`Creature Any] cannot select a noncreature. The closed
+      rows are also the S-expression decoders for each effect operand. *)
+  type player = [ `Player of Player_rel.t ] [@@deriving sexp, compare, equal]
+  type creature = [ `Creature of Object_filter.t ] [@@deriving sexp, compare, equal]
 
-  type creature =
-    [ `Target_creature
-    | `Target_opponent_creature
-    | `Target_own_creature
-    | `Target_nonartifact_creature
-    | `Target_nonblack_creature
-    | `Target_creature_with_defender
-    | `Target_tapped_creature
-    | `Target_creature_mv_le_gy
-    ]
-  [@@deriving sexp, compare, equal, hash]
-
-  type damageable_permanent =
-    [ creature | `Target_planeswalker | `Target_creature_or_planeswalker ]
-  [@@deriving sexp, compare, equal, hash]
+  type damageable_permanent = [ creature | `Damageable_permanent of Object_filter.t ]
+  [@@deriving sexp, compare, equal]
 
   type damageable =
-    [ player | damageable_permanent | `Any_target | `Any_target_dealt_damage_this_turn ]
-  [@@deriving sexp, compare, equal, hash]
+    [ player | damageable_permanent | `Damageable of Player_rel.t * Object_filter.t ]
+  [@@deriving sexp, compare, equal]
 
-  type permanent =
-    [ damageable_permanent
-    | `Target_artifact
-    | `Target_enchantment
-    | `Target_land
-    | `Target_artifact_or_creature
-    | `Target_artifact_creature_enchantment_or_planeswalker
-    | `Target_artifact_or_enchantment
-    | `Target_opponent_artifact_or_enchantment
-    | `Target_creature_or_enchantment
-    | `Target_permanent
-    | `Target_nonland_permanent
-    | `Target_opponent_nonland_permanent
-    | `Target_own_permanent
-    | `Target_own_nonland_permanent
-    | `Target_other_own_permanent
-    | `Target_own_artifact_creature_or_land
-    | `Target_monocolored_permanent
-    | `Target_permanent_mv_ge_4
-    | `Target_permanent_owned_not_controlled
-    | `Target_creature_land_or_planeswalker
-    ]
-  [@@deriving sexp, compare, equal, hash]
+  type permanent = [ damageable_permanent | `Permanent of Object_filter.t ]
+  [@@deriving sexp, compare, equal]
 
-  type spell =
-    [ `Target_spell
-    | `Target_noncreature_spell
-    | `Target_enchantment_instant_or_sorcery_spell
-    | `Target_spell_mv_le_gy
-    ]
-  [@@deriving sexp, compare, equal, hash]
+  type spell = [ `Spell of Object_filter.t ] [@@deriving sexp, compare, equal]
 
-  type bounce = [ permanent | spell | `Target_spell_or_opponent_nonland ]
-  [@@deriving sexp, compare, equal, hash]
+  type bounce =
+    [ permanent | spell | `Spell_or_permanent of Object_filter.t * Object_filter.t ]
+  [@@deriving sexp, compare, equal]
 
-  type own_gy_permanent =
-    [ `Target_own_gy_creature | `Target_own_gy_artifact | `Target_own_gy_enchantment ]
-  [@@deriving sexp, compare, equal, hash]
+  type own_gy_permanent = [ `Own_gy_permanent of Object_filter.t ]
+  [@@deriving sexp, compare, equal]
 
-  type gy_permanent = [ own_gy_permanent | `Target_gy_creature ]
-  [@@deriving sexp, compare, equal, hash]
+  type gy_permanent = [ own_gy_permanent | `Gy_permanent of Object_filter.t ]
+  [@@deriving sexp, compare, equal]
 
-  type own_gy_card =
-    [ own_gy_permanent | `Target_own_gy_card | `Target_own_gy_instant_or_sorcery ]
-  [@@deriving sexp, compare, equal, hash]
+  type own_gy_card = [ own_gy_permanent | `Own_gy_card of Object_filter.t ]
+  [@@deriving sexp, compare, equal]
 
-  type gy_card = [ own_gy_card | `Target_gy_card | `Target_gy_creature ]
-  [@@deriving sexp, compare, equal, hash]
+  type gy_card = [ own_gy_card | `Gy_card of Object_filter.t | `Gy_permanent of Object_filter.t ]
+  [@@deriving sexp, compare, equal]
 
   type chosen =
     [ player
     | bounce
     | gy_card
-    | `Any_target
-    | `Any_target_dealt_damage_this_turn
-    | `Target_single_target_spell_or_ability
+    | `Damageable of Player_rel.t * Object_filter.t
+    | `Single_target_stack_item
     ]
-  [@@deriving sexp, compare, equal, hash]
+  [@@deriving sexp, compare, equal]
 
-  type t = [ chosen | `No_target ]
-  [@@deriving sexp, compare, equal, hash]
+  type t = [ chosen | `No_target ] [@@deriving sexp, compare, equal]
+
+  val uses_x : t -> bool
 end
 
 module Duration : sig
@@ -270,10 +312,46 @@ module Duration : sig
   [@@deriving sexp, compare, equal, hash]
 end
 
+module Token_ability : sig
+  type t =
+    | Treasure_mana
+    | Food_life
+    | Artifact_count_bonus
+    | Free_equip_with_bonus of int * int * Cr_keyword.t list
+  [@@deriving sexp, compare, equal]
+end
+
+module Printed_characteristics : sig
+  (** Copiable values, including text on a non-copy token (CR 111.3).
+      Only the layer evaluator, card-definition lookup and presentation
+      need access to the underlying protocol record. *)
+  type t [@@deriving sexp, compare, equal]
+
+  val of_oracle : ?subtypes:Subtype.t list -> Card.Oracle_card.t -> t
+
+  val token
+    :  subtypes:Subtype.t list
+    -> keywords:Cr_keyword.t list
+    -> abilities:Token_ability.t list
+    -> Card.Oracle_card.t
+    -> t
+
+  val name : t -> string
+  val with_power_toughness : t -> int -> int -> t
+
+  module For_layers_and_view : sig
+    val to_oracle : t -> Card.Oracle_card.t
+    val is_basic : t -> bool
+    val subtypes : t -> Subtype.t list option
+    val token_text : t -> (Cr_keyword.t list * Token_ability.t list) option
+  end
+end
+
 (** Characteristics after evaluating CR 613 Layers 1–7. *)
 module Evaluated_characteristics : sig
   type t =
     { name : string
+    ; face : Printed_characteristics.t
     ; controller : Seat.t
     ; owner : Seat.t
     ; types : Card.Card_type.t list
@@ -295,6 +373,10 @@ module Evaluated_characteristics : sig
         (** CR 205.4b–c. Basic is a supertype, independent of current types and name. *)
     ; is_legendary : bool
     ; mana_value : int
+    ; mana_cost : Cr_mana_cost.t
+    ; mantle_pump : bool
+    ; free_equip : bool
+    ; paired_damage_draw : bool
     ; cant_attack_seats : Seat.t list
     ; cant_block : bool
     ; extra_mana_ability_colorless : bool
@@ -314,10 +396,12 @@ module Evaluated_characteristics : sig
   val has_basic_land_type : t -> Basic_land_type.t -> bool
   val effective_power : t -> int
   val effective_toughness : t -> int
-  val to_protocol_oracle : base:Card.Oracle_card.t -> t -> Card.Oracle_card.t
+  val to_protocol_oracle : t -> Card.Oracle_card.t
 end
 
 module Cr_object : sig
+  type designation = Brotherhood | Enclave | Warped | Free_play [@@deriving sexp, equal]
+
   type stack_exit =
     | Normal
     | Exile_instead_of_graveyard
@@ -332,7 +416,7 @@ module Cr_object : sig
 
   type t =
     { id : Ids.Card_instance_id.t
-    ; oracle : Card.Oracle_card.t
+    ; printed : Printed_characteristics.t
     ; owner : Seat.t
     ; mutable controller : Seat.t
     ; mutable control_origin : Seat.t option [@sexp.option]
@@ -345,9 +429,6 @@ module Cr_object : sig
     ; mutable refreshed_timestamp : Timestamp.t option [@sexp.option]
     ; is_commander : bool
     ; is_token : bool
-    ; intrinsic_keywords : Cr_keyword.t list [@default []] [@sexp_drop_default.equal]
-        (** Intrinsic characteristics absent from the protocol's keyword set.
-            Includes token text (CR 111.3) and changeling on compiled cards. *)
     ; mutable visibility : Card.Visibility.t
     ; mutable tapped : bool
     ; mutable summoning_sick : bool
@@ -370,13 +451,12 @@ module Cr_object : sig
     ; mutable cast_from_hand : bool
     ; mutable mana_spent_colors : Card.Color.t list
     ; mutable mana_spent_total : int
-    ; mutable chosen_label : string option
-        (** e.g., Brotherhood / Enclave on Struggle for Project Purity *)
-    ; mutable subtypes : Subtype.t list
-    ; mutable copy_of : Card.Oracle_card.t option
-    ; mutable triggered_this_turn : int
+    ; mutable designation : designation option
+    ; mutable copy_of : Printed_characteristics.t option
+    ; mutable triggered_this_turn : Int.Set.t
     ; mutable activated_this_turn : int
-    ; mutable used_abilities : string list
+    ; mutable attacked_this_turn : bool
+    ; mutable used_abilities : int list
     ; mutable dealt_damage_this_turn : bool
     ; mutable suspected : bool
     ; mutable goaded_by : Seat.Set.t
@@ -389,7 +469,14 @@ module Cr_object : sig
   (** CR 613.7d–g. An attachment, face change or transformation can
       update the timestamp of a permanent without changing its identity. *)
   val layer_timestamp : t -> Timestamp.t
-  val current_face : t -> Card.Oracle_card.t
+  val current_face : t -> Printed_characteristics.t
+  val name : t -> string
+  val physical_name : t -> string
+
+  module For_view : sig
+    val oracle : t -> Card.Oracle_card.t
+    val face : t -> Card.Oracle_card.t
+  end
   val base_controller : t -> Seat.t
   val counter_count : t -> Counter_kind.t -> int
   val add_counters : t -> Counter_kind.t -> int -> unit

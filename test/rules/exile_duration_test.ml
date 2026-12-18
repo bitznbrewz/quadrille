@@ -158,7 +158,7 @@ let%test_unit "CR 608.2c. Jeska's Will keeps saved indices and resolves in print
 
 let warp ?(protect = false) ?(blink = false) () =
   let name = "Blink" in
-  let def = Ability_target_test.spell name (Flicker_target `Target_permanent) in
+  let def = Ability_target_test.spell name (Flicker_target (`Permanent Object_filter.Any)) in
   let t = engine ~extra_defs:(String.Map.singleton name def) () in
   List.iter Seat.all ~f:(fun owner ->
     ignore (I.put_on_battlefield t ~owner (from_catalog "Reliquary Tower") : Cr_object.t));

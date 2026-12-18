@@ -51,7 +51,7 @@ let%test_unit "CR 118.9a. Urza permits a choice of faces but excludes a second \
         A.activate t card mode;
         [%test_eq: int] 0 card.mana_spent_total;
         settle t;
-        [%test_eq: string] harnfel (Cr_object.current_face card).name))
+        [%test_eq: string] harnfel (Cr_object.name card)))
 ;;
 
 let cast_for_extra ~citadel_cast ~extra ~pay =
@@ -130,7 +130,9 @@ let%test_unit "CR 707.2, 707.9b. The token copies the mana cost even after the M
     let token = Generated_token_test.single t in
     let ev = Generated_token_test.eval t token in
     [%test_eq: int] 2 ev.mana_value;
-    [%test_eq: Card.Mana_cost.t] obj.oracle.mana_cost token.oracle.mana_cost;
+    [%test_eq: Card.Mana_cost.t]
+      (Cr_object.For_view.oracle obj).mana_cost
+      (Cr_object.For_view.oracle token).mana_cost;
     [%test_eq: int option * int option] (Some 1, Some 1) (ev.power, ev.toughness);
     [%test_eq: Card.Color.t list] [ R ] ev.colors;
     assert (

@@ -14,11 +14,11 @@ let spell name body =
 
 let game ?(defs = []) () =
   let defs =
-    [ spell "Blink" (Flicker_target `Target_permanent)
+    [ spell "Blink" (Flicker_target (`Permanent Object_filter.Any))
     ; spell "Revive" Revival
     ; spell
         "Recover"
-        (Return_gy_card_to_hand `Target_own_gy_instant_or_sorcery)
+        (Return_gy_card_to_hand (`Own_gy_card (Object_filter.Or [ Has_type Instant; Has_type Sorcery ])))
     ]
     @ defs
   in
@@ -185,7 +185,7 @@ let%test_unit "Equip needs both the original equipment and the original legal cr
 let discard t (o : Cr_object.t) =
   assert (Zone.equal o.zone Hand);
   activate t (artifact t "Key to the City") "Make creature unblockable";
-  choose t [ o.oracle.name ];
+  choose t [ Cr_object.physical_name o ];
   resolve_one t;
   assert (Zone.equal o.zone Graveyard)
 ;;
@@ -640,7 +640,7 @@ let%test_unit "Imotekh rechecks artifact status at resolution" =
   advance_to t Begin_combat;
   let ability = (top t).card_name in
   I.set_phase t ~active:Seat_0 Begin_combat;
-  o.copy_of <- Some (mk_card ~power:2 ~toughness:3 "Creature");
+  o.copy_of <- Some (Printed_characteristics.of_oracle (mk_card ~power:2 ~toughness:3 "Creature"));
   I.resolve_all_stack t;
   assert (fizzled t ability && power t o = 2)
 ;;
@@ -775,7 +775,14 @@ let trigger name event body =
 let%test_unit "An event's affected player does not override a real trigger target" =
   let name = "Draw trigger" in
   let t =
-    game ~defs:[ trigger name On_opp_draws (Target_player_loses_life (`Opponent_player, 1)) ] ()
+    game
+      ~defs:
+        [ trigger
+            name
+            (Dsl.Trigger_event.Draw_card (Opponent, None))
+            (Target_player_loses_life (`Player Player_rel.Opponent, 1))
+        ]
+      ()
   in
   ignore (artifact t name : Cr_object.t);
   let loran = creature t "Loran of the Third Path" 2 in
@@ -788,7 +795,16 @@ let%test_unit "An event's affected player does not override a real trigger targe
 
 let%test_unit "A targeted trigger on the stack fails if the only targeted spell is gone" =
   let name = "Counter trigger" in
-  let t = game ~defs:[ trigger name On_you_cast_any_spell (Sequence [ Require_target `Target_spell; Draw 1 ]) ] () in
+  let t =
+    game
+      ~defs:
+        [ trigger
+            name
+            (Dsl.Trigger_event.cast Any)
+            (Sequence [ Require_target (`Spell Object_filter.Any); Draw 1 ])
+        ]
+      ()
+  in
   ignore (artifact t name : Cr_object.t);
   let spell = instant t "Original" in
   activate t spell "Original";
@@ -912,7 +928,14 @@ module Scenario = struct
   let run { kind; before_redirects; final } =
     let name = "Pinger" in
     let t =
-      game ~defs:[ trigger name On_etb_self (Deal_damage_to_target (`Target_creature, 1)) ] ()
+      game
+        ~defs:
+          [ trigger
+              name
+              (Dsl.Trigger_event.enters Self)
+              (Deal_damage_to_target (`Creature Object_filter.Any, 1))
+          ]
+        ()
     in
     let victim i = opponent t Seat_1 (sprintf "Victim-%d" i) in
     let first = victim 0 in
@@ -921,7 +944,7 @@ module Scenario = struct
      | Triggered ->
        activate t (hand t name) name;
        resolve_one t;
-       choose t [ first.oracle.name ]);
+       choose t [ Cr_object.physical_name first ]);
     let ability = (top t).card_name in
     let respond (o : Cr_object.t) = function
       | Remains -> ()
@@ -932,13 +955,14 @@ module Scenario = struct
       | Phases -> o.phased_out <- true
       | Hexproof -> give t o (Add_keyword Hexproof)
       | Shroud -> give t o (Add_keyword Shroud)
-      | Becomes_artifact -> o.copy_of <- Some (mk_card ~types:[ Artifact ] "Artifact")
+      | Becomes_artifact ->
+        o.copy_of <- Some (Printed_characteristics.of_oracle (mk_card ~types:[ Artifact ] "Artifact"))
     in
     let objects =
       List.foldi before_redirects ~init:[ first ] ~f:(fun i objects response ->
         respond (List.hd_exn objects) response;
         let o = victim (i + 1) in
-        redirect t o.oracle.name;
+        redirect t (Cr_object.physical_name o);
         o :: objects)
     in
     respond (List.hd_exn objects) final;
@@ -1185,7 +1209,7 @@ let%test_unit "CR 400.7e and 603.7c — The Locust God follows only its first gr
         ~defs:
           [ spell
               "Recover creature"
-              (Return_gy_card_to_hand `Target_own_gy_creature)
+              (Return_gy_card_to_hand (`Own_gy_permanent (Object_filter.Has_type Creature)))
           ]
         ()
     in
@@ -1273,7 +1297,7 @@ let%test_unit "Nature's Chosen loses a target that becomes only an enchantment" 
   o.tapped <- true;
   activate t chosen "Tap enchanted" ~target:(target_of o);
   let name = (top t).card_name in
-  o.copy_of <- Some (mk_card ~types:[ Enchantment ] "Enchantment");
+  o.copy_of <- Some (Printed_characteristics.of_oracle (mk_card ~types:[ Enchantment ] "Enchantment"));
   I.resolve_all_stack t;
   assert (o.tapped && fizzled t name)
 ;;
@@ -1414,7 +1438,7 @@ let%test_unit "Ghyrson cannot deal damage to a permanent that stopped being a cr
   ping t victim;
   resolve_one t;
   assert (victim.damage_marked = 1);
-  victim.copy_of <- Some (mk_card ~types:[ Artifact ] "Artifact");
+  victim.copy_of <- Some (Printed_characteristics.of_oracle (mk_card ~types:[ Artifact ] "Artifact"));
   I.resolve_all_stack t;
   [%test_eq: int] victim.damage_marked 1
 ;;
@@ -1446,8 +1470,12 @@ let%test_unit "A player dealt damage still has hexproof from an opponent's trigg
       ~defs:
         [ trigger
             name
-            On_noncombat_damage_to_opp
-            (Sequence [ Require_target `Any_target_dealt_damage_this_turn; Draw 1 ])
+            (Dsl.Trigger_event.damage ~kind:Noncombat (Controlled_by You) (Affected Opponent))
+            (Sequence
+               [ Require_target
+                   (`Damageable (Player_rel.Dealt_damage_this_turn, Object_filter.Dealt_damage_this_turn))
+               ; Draw 1
+               ])
         ]
       ()
   in

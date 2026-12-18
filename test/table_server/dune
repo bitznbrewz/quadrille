@@ -10,6 +10,7 @@
   rules_protocol_test
   stale_action_test
   table_server_test
+  selector_ir_test
   typed_card_ir_test)
  (inline_tests
   (deps

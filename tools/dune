@@ -1,0 +1,3 @@
+(executable
+ (name gen_land_types)
+ (libraries core quadrille_core))

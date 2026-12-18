@@ -62,6 +62,7 @@ module Subtype = struct
     | Creature_type of string
     | Food
     | Clue
+    | Saga
   [@@deriving sexp, compare, equal, hash]
 end
 
@@ -423,93 +424,157 @@ module Effect_id = struct
   type t = int [@@deriving sexp, compare, equal, hash]
 end
 
+module Player_rel = struct
+  type t =
+    | Any
+    | You
+    | Opponent
+    | Owner
+    | Affected_player
+    | Seat of Seat.t
+    | Active_player
+    | Dealt_damage_this_turn
+  [@@deriving sexp, compare, equal]
+end
+
+module Cmp = struct
+  type t = Eq | Ne | Lt | Le | Gt | Ge [@@deriving sexp, compare, equal]
+end
+
+module Object_filter = struct
+  type t =
+    | Any
+    | Self
+    | Attached_to_source
+    | Paired_with_source
+    | In_zone of Zone.t
+    | Has_type of Card.Card_type.t
+    | Has_subtype of Subtype.t
+    | Has_basic_land_type of Basic_land_type.t
+    | Has_color of Card.Color.t
+    | Colorless
+    | Monocolored
+    | Legendary
+    | Basic
+    | Token
+    | Historic
+    | Planeswalker
+    | Permanent
+    | Controlled_by of Player_rel.t
+    | Owned_by of Player_rel.t
+    | Tapped
+    | Attacking
+    | Dealt_damage_this_turn
+    | Has_keyword of Cr_keyword.t
+    | Power of Cmp.t * quantity
+    | Mana_value of Cmp.t * quantity
+    | And of t list
+    | Or of t list
+    | Not of t
+    (** Runtime object identities, never accepted from a card definition.
+        CR 611.2c fixes group membership and CR 400.7 distinguishes a return. *)
+    | Specific of Ids.Card_instance_id.t
+    | Resolved_group of Timestamp.t Ids.Card_instance_id.Map.t
+
+  and quantity =
+    | Const of int
+    | X
+    | Trigger_amount
+    | Count_objects of t
+    | Controller_life
+    | Controller_hand_size
+    | Controller_graveyard_size
+    | Source_counters of Counter_kind.t
+    | Opponent_noncombat_damage_this_turn
+    | Attacking_creature_count
+  [@@deriving sexp, compare, equal]
+end
+
+module Quantity = struct
+  type t = Object_filter.quantity =
+    | Const of int
+    | X
+    | Trigger_amount
+    | Count_objects of Object_filter.t
+    | Controller_life
+    | Controller_hand_size
+    | Controller_graveyard_size
+    | Source_counters of Counter_kind.t
+    | Opponent_noncombat_damage_this_turn
+    | Attacking_creature_count
+  [@@deriving sexp, compare, equal]
+end
+
 module Target_spec = struct
-  (** The closed subsets are the legal operands for each targeting instruction.
-      [No_target] is only a result of projecting a body with no chosen target. *)
-  type player = [ `Any_player | `Opponent_player ]
-  [@@deriving sexp, compare, equal, hash]
+  (** A domain supplies a mandatory predicate in addition to the caller's
+      filter. Even [`Creature Any] cannot select a noncreature. The closed
+      rows are also the S-expression decoders for each effect operand. *)
+  type player = [ `Player of Player_rel.t ] [@@deriving sexp, compare, equal]
+  type creature = [ `Creature of Object_filter.t ] [@@deriving sexp, compare, equal]
 
-  type creature =
-    [ `Target_creature
-    | `Target_opponent_creature
-    | `Target_own_creature
-    | `Target_nonartifact_creature
-    | `Target_nonblack_creature
-    | `Target_creature_with_defender
-    | `Target_tapped_creature
-    | `Target_creature_mv_le_gy
-    ]
-  [@@deriving sexp, compare, equal, hash]
-
-  type damageable_permanent =
-    [ creature | `Target_planeswalker | `Target_creature_or_planeswalker ]
-  [@@deriving sexp, compare, equal, hash]
+  type damageable_permanent = [ creature | `Damageable_permanent of Object_filter.t ]
+  [@@deriving sexp, compare, equal]
 
   type damageable =
-    [ player | damageable_permanent | `Any_target | `Any_target_dealt_damage_this_turn ]
-  [@@deriving sexp, compare, equal, hash]
+    [ player | damageable_permanent | `Damageable of Player_rel.t * Object_filter.t ]
+  [@@deriving sexp, compare, equal]
 
-  type permanent =
-    [ damageable_permanent
-    | `Target_artifact
-    | `Target_enchantment
-    | `Target_land
-    | `Target_artifact_or_creature
-    | `Target_artifact_creature_enchantment_or_planeswalker
-    | `Target_artifact_or_enchantment
-    | `Target_opponent_artifact_or_enchantment
-    | `Target_creature_or_enchantment
-    | `Target_permanent
-    | `Target_nonland_permanent
-    | `Target_opponent_nonland_permanent
-    | `Target_own_permanent
-    | `Target_own_nonland_permanent
-    | `Target_other_own_permanent
-    | `Target_own_artifact_creature_or_land
-    | `Target_monocolored_permanent
-    | `Target_permanent_mv_ge_4
-    | `Target_permanent_owned_not_controlled
-    | `Target_creature_land_or_planeswalker
-    ]
-  [@@deriving sexp, compare, equal, hash]
+  type permanent = [ damageable_permanent | `Permanent of Object_filter.t ]
+  [@@deriving sexp, compare, equal]
 
-  type spell =
-    [ `Target_spell
-    | `Target_noncreature_spell
-    | `Target_enchantment_instant_or_sorcery_spell
-    | `Target_spell_mv_le_gy
-    ]
-  [@@deriving sexp, compare, equal, hash]
+  type spell = [ `Spell of Object_filter.t ] [@@deriving sexp, compare, equal]
 
-  type bounce = [ permanent | spell | `Target_spell_or_opponent_nonland ]
-  [@@deriving sexp, compare, equal, hash]
+  type bounce =
+    [ permanent | spell | `Spell_or_permanent of Object_filter.t * Object_filter.t ]
+  [@@deriving sexp, compare, equal]
 
-  type own_gy_permanent =
-    [ `Target_own_gy_creature | `Target_own_gy_artifact | `Target_own_gy_enchantment ]
-  [@@deriving sexp, compare, equal, hash]
+  type own_gy_permanent = [ `Own_gy_permanent of Object_filter.t ]
+  [@@deriving sexp, compare, equal]
 
-  type gy_permanent = [ own_gy_permanent | `Target_gy_creature ]
-  [@@deriving sexp, compare, equal, hash]
+  type gy_permanent = [ own_gy_permanent | `Gy_permanent of Object_filter.t ]
+  [@@deriving sexp, compare, equal]
 
-  type own_gy_card =
-    [ own_gy_permanent | `Target_own_gy_card | `Target_own_gy_instant_or_sorcery ]
-  [@@deriving sexp, compare, equal, hash]
+  type own_gy_card = [ own_gy_permanent | `Own_gy_card of Object_filter.t ]
+  [@@deriving sexp, compare, equal]
 
-  type gy_card = [ own_gy_card | `Target_gy_card | `Target_gy_creature ]
-  [@@deriving sexp, compare, equal, hash]
+  type gy_card = [ own_gy_card | `Gy_card of Object_filter.t | `Gy_permanent of Object_filter.t ]
+  [@@deriving sexp, compare, equal]
 
   type chosen =
     [ player
     | bounce
     | gy_card
-    | `Any_target
-    | `Any_target_dealt_damage_this_turn
-    | `Target_single_target_spell_or_ability
+    | `Damageable of Player_rel.t * Object_filter.t
+    | `Single_target_stack_item
     ]
-  [@@deriving sexp, compare, equal, hash]
+  [@@deriving sexp, compare, equal]
 
-  type t = [ chosen | `No_target ]
-  [@@deriving sexp, compare, equal, hash]
+  type t = [ chosen | `No_target ] [@@deriving sexp, compare, equal]
+
+  let uses_x (spec : t) =
+    let rec filter (f : Object_filter.t) =
+      match f with
+      | And fs | Or fs -> List.exists fs ~f:filter
+      | Not f -> filter f
+      | Mana_value (_, q) | Power (_, q) ->
+        (match q with
+         | X -> true
+         | Count_objects nested -> filter nested
+         | Const _ | Trigger_amount | Controller_life | Controller_hand_size
+         | Controller_graveyard_size | Source_counters _ | Opponent_noncombat_damage_this_turn
+         | Attacking_creature_count -> false)
+      | Any | Self | Attached_to_source | Paired_with_source | In_zone _ | Has_type _
+      | Has_subtype _ | Has_basic_land_type _ | Has_color _ | Colorless | Monocolored
+      | Legendary | Basic | Token | Historic | Planeswalker | Permanent | Tapped | Attacking
+      | Dealt_damage_this_turn | Has_keyword _ | Specific _ | Resolved_group _
+      | Controlled_by _ | Owned_by _ -> false
+    in
+    match spec with
+    | `No_target | `Player _ | `Single_target_stack_item -> false
+    | `Spell_or_permanent (spell, permanent) -> filter spell || filter permanent
+    | `Creature f | `Permanent f | `Damageable_permanent f | `Damageable (_, f) | `Spell f
+    | `Own_gy_card f | `Own_gy_permanent f | `Gy_card f | `Gy_permanent f -> filter f
+  ;;
 end
 
 module Duration = struct
@@ -521,9 +586,76 @@ module Duration = struct
   [@@deriving sexp, compare, equal, hash]
 end
 
+module Token_ability = struct
+  type t =
+    | Treasure_mana
+    | Food_life
+    | Artifact_count_bonus
+    | Free_equip_with_bonus of int * int * Cr_keyword.t list
+  [@@deriving sexp, compare, equal]
+end
+
+module Printed_characteristics = struct
+  type t =
+    { oracle : Card.Oracle_card.t
+    ; subtypes : Subtype.t list option
+    ; basic : bool
+    ; token_text : (Cr_keyword.t list * Token_ability.t list) option
+    }
+  [@@deriving sexp, compare, equal]
+
+  (* The protocol has no supertype or subtype field. Recover missing
+     metadata once at import, before any copy, text or type changes. *)
+  let of_oracle ?subtypes (oracle : Card.Oracle_card.t) =
+    let metadata =
+      if not (Card.Oracle_card.is_land oracle) then None
+      else
+        match Quadrille_core.Card_metadata.basic_land_info oracle.name with
+        | Some (_, types) -> Some (true, types)
+        | None -> Printed_land_types.find oracle.name
+    in
+    let basic, subtypes =
+      match metadata with
+      | None -> false, subtypes
+      | Some (basic, names) ->
+        let types =
+          List.filter_map names ~f:(fun name ->
+            List.find_map Basic_land_type.all ~f:(fun ty ->
+              Option.some_if
+                (String.Caseless.equal name (Basic_land_type.to_string ty))
+                (Subtype.Basic ty)))
+        in
+        let subtypes =
+          match subtypes with
+          | Some (_ :: _) -> subtypes
+          | None | Some [] -> Some types
+        in
+        basic, subtypes
+    in
+    { oracle; subtypes; basic; token_text = None }
+  ;;
+
+  let token ~subtypes ~keywords ~abilities oracle =
+    { oracle; basic = false; subtypes = Some subtypes; token_text = Some (keywords, abilities) }
+  ;;
+  let with_power_toughness t power toughness =
+    { t with oracle = { t.oracle with power = Some power; toughness = Some toughness } }
+  ;;
+
+  let name t = t.oracle.name
+
+  module For_layers_and_view = struct
+    let to_oracle t = t.oracle
+    let is_basic t = t.basic
+    let subtypes t = t.subtypes
+    let token_text t = t.token_text
+  end
+end
+
 module Evaluated_characteristics = struct
   type t =
     { name : string
+    ; face : Printed_characteristics.t
     ; controller : Seat.t
     ; owner : Seat.t
     ; types : Card.Card_type.t list
@@ -541,6 +673,10 @@ module Evaluated_characteristics = struct
     ; is_basic : bool [@default false] [@sexp_drop_default.equal]
     ; is_legendary : bool
     ; mana_value : int
+    ; mana_cost : Cr_mana_cost.t
+    ; mantle_pump : bool
+    ; free_equip : bool
+    ; paired_damage_draw : bool
     ; cant_attack_seats : Seat.t list
     ; cant_block : bool
     ; extra_mana_ability_colorless : bool
@@ -553,7 +689,7 @@ module Evaluated_characteristics = struct
   let is_land t = List.mem t.types Land ~equal:Card.Card_type.equal
   let is_artifact t = List.mem t.types Artifact ~equal:Card.Card_type.equal
   let is_enchantment t = List.mem t.types Enchantment ~equal:Card.Card_type.equal
-  let is_historic t = is_artifact t || t.is_legendary
+  let is_historic t = is_artifact t || t.is_legendary || List.mem t.subtypes Saga ~equal:Subtype.equal
   let is_creature_or_planeswalker t = is_creature t || t.is_planeswalker
 
   let has_keyword t kw = List.mem t.keywords kw ~equal:Cr_keyword.equal
@@ -572,7 +708,8 @@ module Evaluated_characteristics = struct
   let effective_power t = Option.value t.power ~default:0
   let effective_toughness t = Option.value t.toughness ~default:0
 
-  let to_protocol_oracle ~(base : Card.Oracle_card.t) (t : t) : Card.Oracle_card.t =
+  let to_protocol_oracle (t : t) : Card.Oracle_card.t =
+    let base = Printed_characteristics.For_layers_and_view.to_oracle t.face in
     let keywords = List.filter_map t.keywords ~f:Cr_keyword.to_protocol_keyword in
     { base with
       name = t.name
@@ -586,6 +723,8 @@ module Evaluated_characteristics = struct
 end
 
 module Cr_object = struct
+  type designation = Brotherhood | Enclave | Warped | Free_play [@@deriving sexp, equal]
+
   type stack_exit =
     | Normal
     | Exile_instead_of_graveyard
@@ -600,7 +739,7 @@ module Cr_object = struct
 
   type t =
     { id : Ids.Card_instance_id.t
-    ; oracle : Card.Oracle_card.t
+    ; printed : Printed_characteristics.t
     ; owner : Seat.t
     ; mutable controller : Seat.t
     ; mutable control_origin : Seat.t option [@sexp.option]
@@ -609,7 +748,6 @@ module Cr_object = struct
     ; mutable refreshed_timestamp : Timestamp.t option [@sexp.option]
     ; is_commander : bool
     ; is_token : bool
-    ; intrinsic_keywords : Cr_keyword.t list [@default []] [@sexp_drop_default.equal]
     ; mutable visibility : Card.Visibility.t
     ; mutable tapped : bool
     ; mutable summoning_sick : bool
@@ -629,12 +767,12 @@ module Cr_object = struct
     ; mutable cast_from_hand : bool
     ; mutable mana_spent_colors : Card.Color.t list
     ; mutable mana_spent_total : int
-    ; mutable chosen_label : string option
-    ; mutable subtypes : Subtype.t list
-    ; mutable copy_of : Card.Oracle_card.t option
-    ; mutable triggered_this_turn : int
+    ; mutable designation : designation option
+    ; mutable copy_of : Printed_characteristics.t option
+    ; mutable triggered_this_turn : Int.Set.t
     ; mutable activated_this_turn : int
-    ; mutable used_abilities : string list
+    ; mutable attacked_this_turn : bool
+    ; mutable used_abilities : int list
     ; mutable dealt_damage_this_turn : bool
     ; mutable suspected : bool
     ; mutable goaded_by : Seat.Set.t
@@ -645,7 +783,15 @@ module Cr_object = struct
   [@@deriving sexp]
 
   let layer_timestamp t = Option.value t.refreshed_timestamp ~default:t.timestamp
-  let current_face t = Option.value t.copy_of ~default:t.oracle
+  let current_face t = Option.value t.copy_of ~default:t.printed
+  let name t = Printed_characteristics.name (current_face t)
+  let physical_name t = Printed_characteristics.name t.printed
+
+  module For_view = struct
+    let oracle t = Printed_characteristics.For_layers_and_view.to_oracle t.printed
+    let face t = Printed_characteristics.For_layers_and_view.to_oracle (current_face t)
+  end
+
   let base_controller t = Option.value t.control_origin ~default:t.controller
   let counter_count t kind = Map.find t.counters kind |> Option.value ~default:0
 
@@ -689,11 +835,12 @@ module Cr_object = struct
     t.exiled_by <- None;
     t.exiled_playable_by <- None;
     t.copy_of <- None;
-    t.chosen_label <- None;
+    t.designation <- None;
     t.stack_exit <- Normal;
     t.entered_this_turn <- false;
-    t.triggered_this_turn <- 0;
+    t.triggered_this_turn <- Int.Set.empty;
     t.activated_this_turn <- 0;
+    t.attacked_this_turn <- false;
     t.used_abilities <- [];
     t.dealt_damage_this_turn <- false;
     t.suspected <- false;

@@ -34,7 +34,7 @@ let owner_choice ?prior t (obj : Cr_object.t) ~before ~alternative =
   [%test_eq: Seat.t] obj.owner seat;
   (match prompt with
    | Choose_options { header; min_choices = 1; max_choices = 1; options } ->
-     assert (String.is_substring header ~substring:obj.oracle.name);
+     assert (String.is_substring header ~substring:(Cr_object.physical_name obj));
      Option.iter prior ~f:(fun substring ->
        assert (String.is_substring header ~substring));
      [%test_eq: string list] [ "Command zone"; alternative ] options
@@ -375,7 +375,7 @@ let%test_unit "CR 610.3 and 303.4f–g. A returning Aura can enchant only creatu
        | Seat_2, Choose_options { header; options; _ } ->
          assert (String.is_substring header ~substring:"enchants");
          [%test_eq: string list]
-           [ sprintf "%s (#%d)" victim.oracle.name (Ids.Card_instance_id.to_int victim.id)
+           [ sprintf "%s (#%d)" (Cr_object.physical_name victim) (Ids.Card_instance_id.to_int victim.id)
            ]
            options
        | _, prompt ->

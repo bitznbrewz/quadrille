@@ -2,6 +2,7 @@
  (name quadrille_rules)
  (public_name quadrille.rules)
  (private_modules
+  printed_land_types
   cr_engine_state
   cr_engine_eval
   cr_engine_zones
@@ -20,3 +21,10 @@
   yojson)
  (preprocess
   (pps ppx_jane ppx_yojson_conv)))
+
+(rule
+ (targets printed_land_types.ml)
+ (deps ../../catalogs/edh_staples.sexp)
+ (action
+  (with-stdout-to %{targets}
+   (run %{exe:../../tools/gen_land_types.exe} %{deps}))))

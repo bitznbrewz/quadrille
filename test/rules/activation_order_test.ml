@@ -84,7 +84,7 @@ let%test_unit "CR 101.4b, 117.3c, 708.9. Citadel waits for each owner in turn or
   let check_public text =
     assert (String.is_substring text ~substring:"Face-down creature");
     assert (String.is_substring text ~substring:"Bolas's Citadel");
-    assert (not (String.is_substring text ~substring:falcon.oracle.name));
+    assert (not (String.is_substring text ~substring:(Cr_object.physical_name falcon)));
     List.iter (last @ first) ~f:(fun card ->
       assert (String.is_substring text ~substring:(label card)))
   in
@@ -98,7 +98,7 @@ let%test_unit "CR 101.4b, 117.3c, 708.9. Citadel waits for each owner in turn or
   (match decision t with
    | Seat_2, Choose_options { header; _ } ->
      assert (String.is_substring header ~substring:"Face-down creature");
-     assert (not (String.is_substring header ~substring:falcon.oracle.name))
+     assert (not (String.is_substring header ~substring:(Cr_object.physical_name falcon)))
    | _ -> failwith "Expected final owner");
   assert (falcon.face_down && (not source.tapped) && List.is_empty (I.stack_entries t));
   List.iter costs ~f:(fun o -> [%test_eq: Zone.t] Battlefield o.zone);
@@ -142,7 +142,7 @@ let%test_unit "CR 601.2h, 602.2b. A compound activation remains unpaid during th
   let prompt = decision t in
   (match prompt with
    | Seat_2, Choose_options { header; _ } ->
-     assert (not (String.is_substring header ~substring:discard.oracle.name))
+     assert (not (String.is_substring header ~substring:(Cr_object.physical_name discard)))
    | _ -> failwith "Expected owner's choice");
   assert (
     Result.is_error (Cr_engine.apply_action t Seat_2 (Choose_option_indices [ 0; 0 ])));

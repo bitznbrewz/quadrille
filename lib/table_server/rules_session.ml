@@ -333,7 +333,7 @@ let flush_events ?on_after_event_seq t : Log_entry.t list =
   in
   let object_name id =
     Cr_engine.Inspect.find_object t.engine id
-    |> Option.bind ~f:(fun o -> if o.face_down then None else Some o.oracle.name)
+    |> Option.bind ~f:(fun o -> if o.face_down then None else Some (Cr_types.Cr_object.physical_name o))
   in
   let stack_name sid = Hashtbl.find t.stack_names (P_ids.Stack_item_id.to_int sid) in
   let seat_names = seat_name_fn t in
@@ -1054,9 +1054,9 @@ let is_bot_seat t seat =
 ;;
 
 let object_card_ref t (obj : Cr_types.Cr_object.t) =
-  if obj.face_down then Rules_deck.lookup_card_ref ~art_by_name:t.art_by_name obj.oracle
-  else Rules_deck.lookup_face_ref ~art_by_name:t.art_by_name ~physical:obj.oracle
-         (Cr_types.Cr_object.current_face obj)
+  if obj.face_down then Rules_deck.lookup_card_ref ~art_by_name:t.art_by_name (Cr_types.Cr_object.For_view.oracle obj)
+  else Rules_deck.lookup_face_ref ~art_by_name:t.art_by_name ~physical:(Cr_types.Cr_object.For_view.oracle obj)
+         (Cr_types.Cr_object.For_view.face obj)
 ;;
 
 let apply_evaluated_characteristics
@@ -1171,7 +1171,7 @@ let compute_battlefield_positions
       | Some ev ->
         ( Cr_types.Evaluated_characteristics.is_land ev
         , Cr_types.Evaluated_characteristics.is_creature ev )
-      | None -> P_card.Oracle_card.is_land o.oracle, P_card.Oracle_card.is_creature o.oracle
+      | None -> P_card.Oracle_card.is_land (Cr_types.Cr_object.For_view.oracle o), P_card.Oracle_card.is_creature (Cr_types.Cr_object.For_view.oracle o)
     in
     if is_land
     then lands := o :: !lands
@@ -1347,7 +1347,7 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
         else
           List.filter_map hand_objs ~f:(fun obj ->
             if is_hand_obj_revealed_to ~viewer obj
-            then Some (Rules_deck.lookup_card_ref ~art_by_name:t.art_by_name obj.oracle)
+            then Some (Rules_deck.lookup_card_ref ~art_by_name:t.art_by_name (Cr_types.Cr_object.For_view.oracle obj))
             else None)
       in
       let eff_controller_of (o : Cr_types.Cr_object.t) =
@@ -1449,7 +1449,7 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
       let card_ref =
         match src_obj_opt, public_face with
         | Some obj, Some face ->
-          Rules_deck.lookup_face_ref ~art_by_name:t.art_by_name ~physical:obj.oracle face
+          Rules_deck.lookup_face_ref ~art_by_name:t.art_by_name ~physical:(Cr_types.Cr_object.For_view.oracle obj) face
         | _ -> Card_ref.simple ~oracle_text:item.oracle_text item.card_name
       in
       let cid = record_card card_ref in
@@ -1535,7 +1535,7 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
         let revealed =
           Cr_engine.Inspect.library t.engine ps
           |> List.filter_map ~f:(fun obj ->
-            Option.some_if (P_card.Visibility.equal obj.visibility Public) obj.oracle.name)
+            Option.some_if (P_card.Visibility.equal obj.visibility Public) (Cr_types.Cr_object.physical_name obj))
           |> List.sort ~compare:String.compare
         in
         let library_a =
@@ -1553,7 +1553,7 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
       List.find t.seats ~f:(fun ps -> P_seat.to_int ps = seat)
       |> Option.bind ~f:(fun ps ->
         Option.map (Cr_engine.Inspect.visible_library_top t.engine ps) ~f:(fun top ->
-          let card = Rules_deck.lookup_card_ref ~art_by_name:t.art_by_name top.oracle in
+          let card = Rules_deck.lookup_card_ref ~art_by_name:t.art_by_name (Cr_types.Cr_object.For_view.oracle top) in
           { View.Library_view.seat
           ; total_count = List.length (Cr_engine.Inspect.library t.engine ps)
           ; is_full_search = false

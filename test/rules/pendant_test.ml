@@ -78,7 +78,7 @@ let prepare t seat drop =
         (Some
            (match drop with
             | Decline -> "Decline"
-            | _ -> obj.oracle.name));
+            | _ -> Cr_object.physical_name obj));
       (match drop with
        | Snarl { reveal } ->
          assert (Zone.equal obj.zone Hand);

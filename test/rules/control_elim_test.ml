@@ -42,7 +42,7 @@ let grant_group t (source : Cr_object.t) ~from_static_ability =
     ; source_controller = Seat_0
     ; timestamp = 20000
     ; duration = While_source_on_battlefield
-    ; filter = Own_creatures Seat_1
+    ; filter = And [ Has_type Creature; Controlled_by (Seat Seat_1) ]
     ; modification = Set_controller Seat_0
     ; from_static_ability
     }

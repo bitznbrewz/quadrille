@@ -18,7 +18,7 @@ let%test_unit "CR 903.4 and 903.5c distinguish color identity from mana producti
     let t = Cr_rules_test.make_test_engine ~decks () in
     Cr_engine.set_check_invariants t true;
     I.check_hidden_info_invariant t;
-    (List.hd_exn (I.command_zone t Seat_0)).oracle.color_identity
+    (Cr_types.Cr_object.For_view.oracle (List.hd_exn (I.command_zone t Seat_0))).color_identity
   in
   [%test_eq: Card.Color.t list] [] (allowed "Weatherlight" "Urborg, Tomb of Yawgmoth");
   [%test_eq: Card.Color.t list] [ R ] (allowed "Rograkh, Son of Rohgahh" "Mountain");
