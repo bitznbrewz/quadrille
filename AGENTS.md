@@ -9,7 +9,7 @@ Quadrille is an OCaml 5 / Jane Street Core & Async monorepo (`quadrille`) with a
 - Fast package test loop during iteration:
   `opam exec --switch=oxcaml -- dune runtest test/<pkg>`
   (packages: `core`, `goldfish`, `pod`, `refine`, `rules`, `table`, `table_server`).
-- Quick cross-stack gate during iteration (invariants, `@check`, wire drift, TS typecheck, Node tests):
+- Quick cross-stack gate during iteration (invariants, `@check`, `test/rules/boundaries`, wire drift, TS typecheck, Node tests):
   `./scripts/verify.sh --quick`
 - Full pre-handoff gate (adds `ocamlformat` on newly added files, full `dune runtest`, and `npm run build`):
   `./scripts/verify.sh --fmt-changed`
@@ -19,6 +19,22 @@ Quadrille is an OCaml 5 / Jane Street Core & Async monorepo (`quadrille`) with a
 
 - `Cr_engine` (`lib/rules_engine/cr_engine.ml`) is the sole authoritative Commander rules engine.
 - Legacy `Core_engine` is permanently deleted. Never reintroduce a `Core_engine` module or reference; `tools/check_repo_invariants.py` rejects any occurrence across `lib/`, `bin/`, `test/`, and `web/src/`.
+
+## Jane Street OCaml, Rules AST & Type-First Design
+
+- **Make illegal states unrepresentable first:** Prefer abstract `.mli` types, closed algebraic/polymorphic variants, labeled arguments, and exhaustive `match` expressions (no `_ ->` catch-alls on AST or validator types) over runtime checks, booleans, or string dispatch.
+- **Compose before adding opcodes:** Build cards from `Core_effect.t`, `Continuous_grant`, `Object_filter.t`, `Trigger_event.t`, and `Face_def.t`.
+  - For a genuinely reusable mechanic, add a `Core_effect` / `Static_def` brick, wire it into `card_compiler_ir.ml` and `cr_card_validator.ml` (so Sparky learns it), bump `schema_version` when serialized shapes change, and raise the speedbump cap in `test/rules/boundaries/engine_boundaries.ml` deliberately.
+  - Reserve `Special_effect` / `Special_static` strictly for idiosyncratic one-off cards—never as a shortcut for standard mechanics.
+- **Pure data at engine boundaries; local mutation only when local:**
+  - Gameplay modules must read Layer 1–7 `Evaluated_characteristics.t` (never `Printed_characteristics` escapes or card-name string checks).
+  - Suspended engine state (`Cr_engine_state`) must remain serializable data (`[@@deriving sexp]`, zero closures) using generic containers (`delayed_triggers`, `play_permissions`)—never card-specific mutable fields on `player_state` or `Cr_object.t`.
+  - Self-contained local mutation in isolated deterministic helpers/hot loops is fine when it keeps code simpler.
+- **Right tool from the OCaml / OxCaml stack:**
+  - **Enforcing invariants & structural gates:** Use module opacity + `ocamlc -stop-after typing` (`test/rules/boundaries/check_types.py`) and `compiler-libs` AST checks (`test/rules/boundaries/engine_boundaries.ml`)—never regex/`ripgrep` as an acceptance gate (`rg` is fine for quick exploratory reading).
+  - **Universal engine laws:** Add shrinking `Core_quickcheck` properties in `test/rules/cr_laws_quickcheck_test.ml` for cross-cutting invariants (rollback, layers, hidden info, costs).
+  - **OxCaml modes (`local_`, `portable`):** Reserve for allocation/performance hot paths (e.g., `lib/goldfish/`); don't add mode annotations to cold rules/UI plumbing without a measurable need.
+- **Scoped clean-sheet edits:** Within your task's seam, replace awkward internal types cleanly instead of adding backwards-compatibility shims or extra flags, while keeping external contracts (`Event.Payload.t` tags, `Async_rpc` versions, wire fixtures, `catalogs/edh_staples.sexp`, and rules test outcomes) sacred and leaving unrelated modules alone.
 
 ## `Cr_card_dsl` Honesty & Rules Testing
 

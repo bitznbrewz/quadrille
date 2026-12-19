@@ -29,9 +29,10 @@ while [[ $# -gt 0 ]]; do
 Usage: scripts/verify.sh [--quick] [--fmt-changed] [--fmt-file <path>]...
 
 Local-only verification runner for Quadrille.
-  --quick            Skip `dune runtest` and `npm run build` (keep invariant check,
-                     `dune build @check`, wire fixture drift check, TS typecheck,
-                     and Node protocol contract tests).
+  --quick            Skip full `dune runtest` and `npm run build` (keep invariant
+                     check, `dune build @check`, `test/rules/boundaries`, wire
+                     fixture drift check, TS typecheck, and Node protocol
+                     contract tests).
   --fmt-changed      Check ocamlformat on newly added .ml/.mli files (relative to
                      HEAD plus untracked files). Modified legacy files are skipped
                      while `(formatting disabled)` is active in dune-project.
@@ -114,6 +115,9 @@ fi
 if [[ "$QUICK" -eq 0 ]]; then
   step "5. OCaml test suite (dune runtest)"
   opam exec --switch=oxcaml -- dune runtest
+else
+  step "5. Rules engine AST & type boundaries (test/rules/boundaries)"
+  opam exec --switch=oxcaml -- dune runtest test/rules/boundaries
 fi
 
 step "6. Web frontend verification"
