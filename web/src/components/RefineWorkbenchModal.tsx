@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BotPresetDeck } from '../protocol';
 
 type BracketTierTag =
@@ -193,7 +193,6 @@ interface RefineSession {
 interface RefineWorkbenchModalProps {
   onClose: () => void;
   presets: BotPresetDeck[];
-  sparkyDefaultHost: string;
   onLoadDeckIntoSeat?: (deckText: string) => void;
 }
 
@@ -274,19 +273,153 @@ function signedNum(x: number): string {
   return `${x >= 0 ? '+' : ''}${x.toFixed(2)}`;
 }
 
-export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = ({
+interface SessionIndex {
+  sessions: RefineSession[];
+  sparky_default_model?: string;
+}
+
+// Scope the bearer to this modal and these same-origin API requests. Keep the
+// Access cookie for the tunnel, but never follow a redirect with the bearer.
+function ownerClient(token: string, signal: AbortSignal, lock: (reason: string) => void) {
+  return async function apiJson<T>(
+    url: `/api/refine/${string}`,
+    init?: Pick<RequestInit, 'method' | 'body'>,
+  ): Promise<T> {
+    const resp = await fetch(url, {
+      ...init,
+      signal,
+      mode: 'same-origin',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    if (resp.status === 401 || resp.status === 403) {
+      const reason = resp.status === 401
+        ? 'The server rejected the owner token. Try again.'
+        : 'Refinement is disabled or this browser origin is not allowed.';
+      lock(reason);
+      throw new Error(reason);
+    }
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok) {
+      throw new Error(typeof data?.error === 'string' ? data.error : `Request failed (${resp.status})`);
+    }
+    if (!data) throw new Error('Invalid response from the refinement server.');
+    return data as T;
+  };
+}
+
+interface OwnerAccess {
+  index: SessionIndex;
+  apiJson: ReturnType<typeof ownerClient>;
+}
+
+export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = (props) => {
+  const [access, setAccess] = useState<OwnerAccess | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
+
+  const { protocol, hostname } = window.location;
+  const secure = protocol === 'https:' ||
+    (protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(hostname));
+
+  async function unlock(event: React.FormEvent) {
+    event.preventDefault();
+    if (!secure || checking || !input.current) return;
+    const token = input.current.value.trim();
+    input.current.value = '';
+    if (!/^[0-9a-f]{64}$/i.test(token)) {
+      setError('Enter the 64 hexadecimal characters from the owner token file.');
+      return;
+    }
+    setError(null);
+    setChecking(true);
+    const controller = new AbortController();
+    pending.current = controller;
+    const apiJson = ownerClient(token, controller.signal, (reason) => {
+      setAccess(null);
+      setError(reason);
+    });
+    try {
+      const index = await apiJson<SessionIndex>('/api/refine/sessions');
+      if (!Array.isArray(index.sessions)) throw new Error('Invalid session list.');
+      if (!controller.signal.aborted) setAccess({ index, apiJson });
+    } catch (err) {
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : 'Unable to unlock.');
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  if (access) return <Workbench {...props} {...access} />;
+  return (
+    <div className="modal-backdrop" onClick={props.onClose}>
+      <form
+        className="modal-box"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="refine-title"
+        autoComplete="off"
+        onSubmit={unlock}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="modal-header">
+          <h2 id="refine-title">Deck Refinement Workbench</h2>
+          <button type="button" aria-label="Close" onClick={props.onClose}>✕</button>
+        </div>
+        <div className="modal-body">
+          {secure ? (
+            <>
+              <div className="form-field">
+                <label htmlFor="refine-token">Owner token</label>
+                <input ref={input} id="refine-token" type="password" autoComplete="off"
+                  autoFocus required spellCheck={false} disabled={checking} />
+              </div>
+              <p className="modal-muted-note">
+                Use the private token configured with <code>-refine-token-file</code>.
+                Closing the workbench locks it again.
+              </p>
+              {error && <div role="alert" className="refine-banner is-error">{error}</div>}
+            </>
+          ) : (
+            <div role="alert" className="refine-banner is-error">
+              Open the table over HTTPS or on localhost to enter an owner token.
+            </div>
+          )}
+        </div>
+        <div className="modal-footer">
+          <button type="button" onClick={props.onClose}>Cancel</button>
+          {secure && <button type="submit" className="primary" disabled={checking}>
+            {checking ? 'Checking…' : 'Unlock workbench'}
+          </button>}
+        </div>
+      </form>
+    </div>
+  );
+};
+
+const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
   onClose,
   presets,
-  sparkyDefaultHost,
   onLoadDeckIntoSeat,
+  index,
+  apiJson,
 }) => {
-  const [sessions, setSessions] = useState<RefineSession[]>([]);
-  const [activeId, setActiveId] = useState<string | null>(null);
-  const [showNewForm, setShowNewForm] = useState(false);
+  const [sessions, setSessions] = useState(index.sessions);
+  const [activeId, setActiveId] = useState<string | null>(index.sessions[0]?.id ?? null);
+  const [showNewForm, setShowNewForm] = useState(index.sessions.length === 0);
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
-  const [sparkyInfo, setSparkyInfo] = useState({ host: sparkyDefaultHost, port: 8000, model: 'inkling-2-mini' });
+  const model = index.sparky_default_model ?? 'inkling-2-mini';
 
   // New session form
   const [newSource, setNewSource] = useState<'preset' | 'paste'>(presets.length > 0 ? 'preset' : 'paste');
@@ -337,73 +470,6 @@ export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = ({
     if (select) {
       setActiveId(sess.id);
     }
-  }, []);
-
-  async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
-    const resp = await fetch(url, {
-      ...init,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(init?.headers ?? {}),
-      },
-    });
-    const raw = await resp.text();
-    let parsed: Record<string, unknown> | null = null;
-    if (raw.trim()) {
-      try {
-        parsed = JSON.parse(raw) as Record<string, unknown>;
-      } catch {
-        parsed = null;
-      }
-    }
-    if (!resp.ok) {
-      const errField =
-        parsed && typeof parsed.error === 'string'
-          ? parsed.error
-          : raw.trim().slice(0, 180) || `Request failed (${resp.status})`;
-      throw new Error(errField);
-    }
-    if (parsed === null) {
-      throw new Error(`Invalid JSON response from server (${resp.status})`);
-    }
-    return parsed as unknown as T;
-  }
-
-  useEffect(() => {
-    const controller = new AbortController();
-    let cancelled = false;
-    (async () => {
-      try {
-        const data = await apiJson<{
-          sessions?: RefineSession[];
-          sparky_default_host?: string;
-          sparky_default_port?: number;
-          sparky_default_model?: string;
-        }>('/api/refine/sessions', { signal: controller.signal });
-        if (cancelled) return;
-        const list = data.sessions ?? [];
-        setSessions(list);
-        setSparkyInfo((prev) => ({
-          host: data.sparky_default_host ?? prev.host,
-          port: data.sparky_default_port ?? prev.port,
-          model: data.sparky_default_model ?? prev.model,
-        }));
-        if (list.length > 0) {
-          setActiveId((prev) => prev ?? list[0].id);
-          setShowNewForm(false);
-        } else {
-          setShowNewForm(true);
-        }
-      } catch (err) {
-        if (!cancelled && !(err instanceof DOMException && err.name === 'AbortError')) {
-          setErrorMsg(err instanceof Error ? err.message : String(err));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
   }, []);
 
   // Sync preset selection when presets arrive asynchronously from /api/bot-presets
@@ -517,7 +583,7 @@ export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = ({
       0: 'Running Stage 0 static & bracket audit…',
       1: `Running Stage 1 goldfish Monte Carlo (${stage1Games} games)…`,
       2: `Running Stage 2 Fourtop 4-player heuristic pod (${stage2Games} games on Cr_engine)…`,
-      3: `Running Stage 3 Fourtop 4-player ${stage3UseSparky ? `Sparky (${sparkyInfo.model})` : 'heuristic dry-run'} pod (${stage3Games} games)…`,
+      3: `Running Stage 3 Fourtop 4-player ${stage3UseSparky ? `Sparky (${model})` : 'heuristic dry-run'} pod (${stage3Games} games)…`,
     };
     setBusyLabel(labels[stage]);
     try {
@@ -547,7 +613,7 @@ export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = ({
     setInfoMsg(null);
     setBusyLabel(
       withLlm
-        ? `Generating programmatic swaps + querying Sparky Flare (${sparkyInfo.model})…`
+        ? `Generating programmatic swaps + querying Sparky Flare (${model})…`
         : 'Generating catalog-grounded swap proposals & CRN goldfish deltas…',
     );
     try {
@@ -637,10 +703,10 @@ export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = ({
           <div>
             <h2 style={{ margin: 0 }}>Deck Refinement Workbench</h2>
             <div className="refine-subtitle">
-              Multi-stage bracket targeting · Goldfish Monte Carlo → Fourtop Cr_engine → Sparky Flare ({sparkyInfo.model})
+              Multi-stage bracket targeting · Goldfish Monte Carlo → Fourtop Cr_engine → Sparky Flare ({model})
             </div>
           </div>
-          <button onClick={onClose}>✕</button>
+          <button aria-label="Close and lock workbench" onClick={onClose}>✕</button>
         </div>
 
         <div className="refine-layout">
@@ -1137,7 +1203,7 @@ export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = ({
                       </div>
                     ) : (
                       <div className="refine-empty-hint">
-                        Playtest with 4 distinct LLM personas ({sparkyInfo.model} on Sparky Flare).
+                        Playtest with 4 distinct LLM personas ({model} on Sparky Flare).
                       </div>
                     )}
                     <div className="refine-stage-actions">

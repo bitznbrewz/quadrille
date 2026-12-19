@@ -4,10 +4,22 @@
 open! Core
 open Async
 
+module Owner_token : sig
+  (** A digest of a random 32-byte credential encoded as 64 hex digits. *)
+  type t
+
+  val of_string : string -> t Or_error.t
+
+  (** Read one private, owner-only file once at startup. *)
+  val load : string -> t Or_error.t
+end
+
 type t
 
+(** Without [owner_token], all refinement requests are denied. *)
 val create
   :  data_dir:string
+  -> ?owner_token:Owner_token.t
   -> ?catalog_path:string
   -> ?catalog_snapshot:(unit -> Quadrille_core.Catalog.t)
   -> ?extra_defs_snapshot:(unit -> Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t)

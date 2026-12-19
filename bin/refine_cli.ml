@@ -263,12 +263,12 @@ let run_command =
        flag
          "--spark-host"
          (optional string)
-         ~doc:"HOST Sparky Flare host for Stage 3 LLM pilots (e.g., 192.168.1.179)"
+         ~doc:"HOST Sparky Flare host for Stage 3 LLM pilots (HTTPS for remote hosts)"
      and spark_port =
        flag
          "--spark-port"
          (optional_with_default 8000 int)
-         ~doc:"PORT Flare HTTP port (default: 8000)"
+         ~doc:"PORT Flare port (default: 8000)"
      and model =
        flag
          "--model"
@@ -501,13 +501,13 @@ let propose_command =
      and spark_host =
        flag
          "--spark-host"
-         (optional_with_default "192.168.1.179" string)
-         ~doc:"HOST Sparky Flare host when --with-llm is set"
+         (optional_with_default "127.0.0.1" string)
+         ~doc:"HOST Sparky Flare host for --with-llm (default 127.0.0.1, HTTPS for remote hosts)"
      and spark_port =
        flag
          "--spark-port"
          (optional_with_default 8000 int)
-         ~doc:"PORT Flare HTTP port (default: 8000)"
+         ~doc:"PORT Flare port (default: 8000)"
      and model =
        flag
          "--model"
@@ -837,7 +837,7 @@ let pilot_command =
          (optional string)
          ~doc:"HOST Sparky Flare host for opponent Seats 1-3 (optional; heuristic fallback if unset)"
      and spark_port =
-       flag "--spark-port" (optional_with_default 8000 int) ~doc:"PORT Flare HTTP port (default: 8000)"
+       flag "--spark-port" (optional_with_default 8000 int) ~doc:"PORT Flare port (default: 8000)"
      and model =
        flag
          "--model"
@@ -889,7 +889,7 @@ let pilot_command =
               (Option.value_map
                  spark_host
                  ~default:"Fast Heuristic bots"
-                 ~f:(fun h -> sprintf "Sparky Flare (%s:%d, %s)" h spark_port model)));
+                 ~f:(fun _ -> sprintf "Sparky Flare (%s)" model)));
          Out_channel.flush ch
        in
        match%bind

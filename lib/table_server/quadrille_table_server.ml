@@ -63,18 +63,29 @@ let content_type_for_path path =
   | _ -> "application/octet-stream"
 ;;
 
+(* Only serve the Vite output. Even an accidentally shared static/data
+   directory must not make room journals, refinement files or dotfiles public. *)
 let static_relative_path url_path =
-  let clean =
-    String.lstrip url_path ~drop:(Char.equal '/')
-    |> String.split ~on:'/'
-    |> List.filter ~f:(fun seg ->
-      (not (String.is_empty seg))
-      && (not (String.equal seg "."))
-      && (not (String.equal seg "..")))
-  in
-  match clean with
-  | [] -> "index.html"
-  | parts -> String.concat ~sep:"/" parts
+  match String.split url_path ~on:'/' with
+  | [ ""; "manifest.webmanifest" ] -> "manifest.webmanifest"
+  | [ ""; (("assets" | "icons") as dir); file ]
+    when not (String.is_prefix file ~prefix:".")
+         && List.mem
+              [ "js"; "mjs"; "css"; "svg"; "png"; "jpg"; "jpeg"; "webp"; "woff2"; "ico" ]
+              (Filename.split_extension file |> snd |> Option.value ~default:"")
+              ~equal:String.equal ->
+    Filename.concat dir file
+  | _ -> "index.html"
+;;
+
+let static_file_exists ~static_dir relative_path =
+  In_thread.run (fun () ->
+    try
+      let candidate = Filename.concat (Filename_unix.realpath static_dir) relative_path in
+      String.equal (Filename_unix.realpath candidate) candidate
+      && Poly.equal (Core_unix.stat candidate).st_kind Core_unix.S_REG
+    with
+    | _ -> false)
 ;;
 
 let is_hashed_asset relative_path =
@@ -95,7 +106,13 @@ let static_headers relative_path =
     else "no-cache"
   in
   Cohttp.Header.of_list
-    [ "content-type", content_type_for_path relative_path; "cache-control", cache_control ]
+    [ "content-type", content_type_for_path relative_path
+    ; "cache-control", cache_control
+    ; "x-content-type-options", "nosniff"
+    ; "referrer-policy", "no-referrer"
+    ; ( "content-security-policy"
+      , "script-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" )
+    ]
 ;;
 
 let serve_static ~static_dir ~room_manager req =
@@ -118,78 +135,19 @@ let serve_static ~static_dir ~room_manager req =
   else (
     let relative_path = static_relative_path url_path in
     let candidate = Filename.concat static_dir relative_path in
-    let%bind exists =
-      match%map Sys.file_exists candidate with
-      | `Yes -> true
-      | `No | `Unknown -> false
-    in
-    let%bind is_dir =
-      if not exists
-      then return false
-      else (
-        match%map Sys.is_directory candidate with
-        | `Yes -> true
-        | `No | `Unknown -> false)
-    in
-    if exists && not is_dir
+    let%bind exists = static_file_exists ~static_dir relative_path in
+    if exists
     then Cohttp_async.Server.respond_with_file ~headers:(static_headers relative_path) candidate
     else (
       let index_path = Filename.concat static_dir "index.html" in
       let headers = static_headers "index.html" in
-      match%bind Sys.file_exists index_path with
-      | `Yes -> Cohttp_async.Server.respond_with_file ~headers index_path
-      | `No | `Unknown ->
+      match%bind static_file_exists ~static_dir "index.html" with
+      | true -> Cohttp_async.Server.respond_with_file ~headers index_path
+      | false ->
         Cohttp_async.Server.respond_string ~headers ~status:`OK fallback_html))
 ;;
 
-let normalize_origin raw =
-  String.strip raw
-  |> String.rstrip ~drop:(Char.equal '/')
-  |> String.lowercase
-;;
-
-let extract_host_name host_header =
-  let s = String.strip host_header |> String.lowercase in
-  if String.is_prefix s ~prefix:"["
-  then (
-    match String.index s ']' with
-    | Some idx -> String.sub s ~pos:1 ~len:(idx - 1)
-    | None -> s)
-  else (
-    match String.lsplit2 s ~on:':' with
-    | Some (h, _port) -> h
-    | None -> s)
-;;
-
-let is_loopback_host host =
-  match String.lowercase host with
-  | "localhost" | "127.0.0.1" | "::1" -> true
-  | _ -> false
-;;
-
-let check_origin ~allowed_origins headers =
-  match Cohttp.Header.get headers "origin" with
-  | None -> Ok ()
-  | Some raw_origin ->
-    let trimmed = String.strip raw_origin in
-    let normalized = normalize_origin trimmed in
-    let normalized_allowed = List.map allowed_origins ~f:normalize_origin in
-    if List.mem normalized_allowed normalized ~equal:String.equal
-    then Ok ()
-    else (
-      let uri = Uri.of_string trimmed in
-      match Uri.scheme uri, Uri.host uri with
-      | Some ("http" | "https"), Some origin_host ->
-        let origin_host_l = String.lowercase origin_host in
-        if is_loopback_host origin_host_l
-        then Ok ()
-        else (
-          match Cohttp.Header.get headers "host" with
-          | Some host_hdr
-            when String.equal origin_host_l (extract_host_name host_hdr) -> Ok ()
-          | _ -> Or_error.errorf "Forbidden WebSocket Origin: %s" raw_origin)
-      | _ -> Or_error.errorf "Invalid WebSocket Origin: %s" raw_origin)
-;;
+let check_origin = Browser_origin.check
 
 let bind_address_of_host host =
   match String.strip host |> String.lowercase with
@@ -204,6 +162,7 @@ let start
       ~static_dir
       ~data_dir
       ?(allowed_origins = [])
+      ?refine_token
       ?max_rooms
       ?snapshot_interval
       ?scryfall_resolver
@@ -239,6 +198,7 @@ let start
   let refine_api =
     Refine_api.create
       ~data_dir
+      ?owner_token:refine_token
       ?catalog_path
       ~catalog_snapshot:(fun () -> Room.Manager.catalog_snapshot room_manager)
       ~extra_defs_snapshot:(fun () -> Room.Manager.cr_dsl_overlay_snapshot room_manager)
@@ -251,20 +211,40 @@ let start
   let ws_handler =
     Cohttp_async_websocket.Server.create
       ~opcode:`Text
-      ~should_process_request:(fun _inet headers ~is_websocket_request ->
-        if is_websocket_request
-        then return (check_origin ~allowed_origins headers)
-        else Deferred.Or_error.return ())
-      ~non_ws_request:(fun ~body _inet req ->
-        let url_path = Cohttp.Request.uri req |> Uri.path in
-        if Refine_api.handles_path url_path
-        then Refine_api.handle_request refine_api ~body req
-        else serve_static ~static_dir ~room_manager req)
+      (* Origin rejection is handled below before entering the upgrade library,
+         whose default denial path logs the entire request including cookies. *)
+      ~should_process_request:(fun _ _ ~is_websocket_request:_ -> Deferred.Or_error.return ())
+      ~non_ws_request:(fun ~body:_ _ _ ->
+        Cohttp_async.Server.respond_string ~status:`Bad_request "WebSocket upgrade required")
       (fun ~inet:_ ~subprotocol:_ _req ->
         return
           (Cohttp_async_websocket.Server.On_connection.create (fun ws ->
              let reader, writer = Websocket.pipes ws in
              Room.Manager.handle_connection room_manager ~reader ~writer)))
+  in
+  let handler ~body inet req =
+    let path = Cohttp.Request.uri req |> Uri.path in
+    let headers = Cohttp.Request.headers req in
+    let respond deferred = Deferred.map deferred ~f:(fun response -> `Response response) in
+    let reject status =
+      respond (Cohttp_async.Server.respond_string ~status "Request rejected")
+    in
+    (* Route refinement first, even on apparent WebSocket upgrades. A proxy
+       policy scoped to /ws must cover every way to open a game socket. *)
+    if Refine_api.handles_path path
+    then respond (Refine_api.handle_request refine_api ~body req)
+    else if Cohttp.Header.mem headers "sec-websocket-key"
+    then (
+      match Cohttp.Request.meth req, path, Cohttp.Header.get_multi headers "upgrade" with
+      | `GET, "/ws", [ upgrade ] when String.Caseless.equal upgrade "websocket" ->
+        (match check_origin ~allowed_origins headers with
+         | Error _ -> reject `Forbidden
+         | Ok () -> ws_handler ~body inet req)
+      | _ -> reject `Bad_request)
+    else (
+      match Cohttp.Request.meth req with
+      | `GET | `HEAD -> respond (serve_static ~static_dir ~room_manager req)
+      | _ -> reject `Method_not_allowed)
   in
   let bind_addr = bind_address_of_host host in
   let bind_port =
@@ -277,7 +257,7 @@ let start
     Cohttp_async.Server.create_expert
       ~on_handler_error:`Ignore
       where_to_listen
-      ws_handler
+      handler
   in
   let actual_port = Cohttp_async.Server.listening_on server in
   let inet_addr =

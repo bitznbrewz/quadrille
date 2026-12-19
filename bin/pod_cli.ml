@@ -174,12 +174,12 @@ let sim_command =
        flag
          "-spark-host"
          (optional string)
-         ~doc:"HOST LAN IP/hostname of Sparky Flare / llama-server (e.g., 192.168.1.179)"
+         ~doc:"HOST Sparky Flare / llama-server host (HTTPS for remote hosts)"
      and spark_port =
        flag
          "-spark-port"
          (optional_with_default 8000 int)
-         ~doc:"PORT Flare / OpenAI HTTP port (default: 8000)"
+         ~doc:"PORT Flare / OpenAI port (default: 8000)"
      and model =
        flag
          "-model"
@@ -364,7 +364,7 @@ let serve_command =
        flag
          "-spark-port"
          (optional_with_default 8000 int)
-         ~doc:"PORT Flare HTTP port for fallback seats (default: 8000)"
+         ~doc:"PORT Flare port for fallback seats (default: 8000)"
      and model =
        flag
          "-model"
@@ -505,12 +505,12 @@ let agent_command =
        flag
          "-spark-host"
          (optional string)
-         ~doc:"HOST optional Sparky Flare LAN IP (e.g., 192.168.1.179)"
+         ~doc:"HOST optional Sparky Flare host (HTTPS for remote hosts)"
      and spark_port =
        flag
          "-spark-port"
          (optional_with_default 8000 int)
-         ~doc:"PORT Flare HTTP port (default: 8000)"
+         ~doc:"PORT Flare port (default: 8000)"
      and model =
        flag "-model" (optional_with_default "inkling-2-mini" string) ~doc:"NAME model ID"
      and use_json_object =

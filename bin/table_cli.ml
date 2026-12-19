@@ -13,7 +13,7 @@ let default_data_dir () =
 let default_spark_host () =
   match Sys.getenv "SPARK_HOST" with
   | Some h when not (String.is_empty (String.strip h)) -> String.strip h
-  | _ -> "192.168.1.179"
+  | _ -> "127.0.0.1"
 ;;
 
 let default_spark_port () =
@@ -60,15 +60,20 @@ let serve_command =
          "-allowed-origin"
          (listed string)
          ~doc:
-           "ORIGIN additional allowed WebSocket Origin (repeatable, e.g. \
+           "ORIGIN allowed HTTPS browser origin for WebSocket and refinement (repeatable, e.g. \
             https://table.example.com)"
+     and refine_token_file =
+       flag
+         "-refine-token-file"
+         (optional string)
+         ~doc:"FILE private file with a 64-hex owner token (default: refinement disabled)"
      and spark_host =
        flag
          "-spark-host"
          (optional string)
          ~doc:
            "HOST default Sparky Flare / OpenAI-compatible host for LLM bots (default: \
-            $SPARK_HOST or 192.168.1.179)"
+            $SPARK_HOST or 127.0.0.1)"
      and spark_port =
        flag
          "-spark-port"
@@ -89,16 +94,14 @@ let serve_command =
      in
      fun () ->
        let data_dir = Option.value data_dir ~default:(default_data_dir ()) in
-       let raw_spark_host = Option.value spark_host ~default:(default_spark_host ()) in
+       let refine_token =
+         Option.map refine_token_file ~f:(fun path ->
+           Quadrille_table_server.Refine_api.Owner_token.load path |> Or_error.ok_exn)
+       in
        let valid_spark_host =
-         match Quadrille_table_server.Bot_seat.Sparky_config.validate_host raw_spark_host with
-         | Ok h -> h
-         | Error err ->
-           failwithf
-             "Invalid -spark-host / SPARK_HOST (%s): %s"
-             raw_spark_host
-             (Error.to_string_hum err)
-             ()
+         Option.value spark_host ~default:(default_spark_host ())
+         |> Quadrille_table_server.Bot_seat.Sparky_config.validate_host
+         |> Or_error.ok_exn
        in
        let sparky_config =
          Quadrille_table_server.Bot_seat.Sparky_config.default
@@ -114,6 +117,7 @@ let serve_command =
            ~static_dir
            ~data_dir
            ~allowed_origins
+           ?refine_token
            ~sparky_config
            ~allow_spark_host_override
            ()
@@ -121,14 +125,9 @@ let serve_command =
        let actual_port = Quadrille_table_server.listening_port server in
        printf "Quadrille Table listening at http://%s:%d/\n%!" host actual_port;
        printf
-         "Default Sparky Flare endpoint for AI bots: http://%s:%d (%s)\n%!"
-         sparky_config.host
-         sparky_config.port
-         sparky_config.model;
-       printf
-         "Note: To let remote friends join, expose this port through a tunnel (e.g. \
-          Tailscale Funnel or Cloudflare Tunnel) and pass -allowed-origin if needed.\n\
-          %!";
+         "Deck refinement: %s. Protect the entire tunnel hostname with access control, \
+          including /ws. An allowed origin does not authenticate players.\n%!"
+         (if Option.is_some refine_token then "owner token required" else "disabled");
        Quadrille_table_server.close_finished server)
 ;;
 
