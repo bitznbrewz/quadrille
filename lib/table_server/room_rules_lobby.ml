@@ -51,11 +51,7 @@ let evaluate_imported_deck_bracket (t : manager_state) ~commanders ~mainboard =
       ?metadata
       ()
   in
-  let deck_name =
-    match commanders with
-    | (first : Card_ref.t) :: _ -> first.name
-    | [] -> "Imported Deck"
-  in
+  let deck_name = Bot_decks.commander_label ~default:"Imported Deck" commanders in
   let inputs =
     List.map commanders ~f:(to_input ~is_commander:true)
     @ List.map mainboard ~f:(to_input ~is_commander:false)
@@ -77,18 +73,7 @@ let close_active_rules_session (room : room) =
     Hashtbl.iter room.clients ~f:(fun c -> c.has_sent_initial_view <- false)
 ;;
 
-let preview_cards_of_prepared (prepared : Rules_deck.prepared_deck)
-  : Card_ref.t list * Card_ref.t list
-  =
-  let cmdr =
-    Rules_deck.lookup_card_ref ~art_by_name:prepared.card_art prepared.deck.commander
-  in
-  let main =
-    List.map
-      prepared.deck.mainboard
-      ~f:(Rules_deck.lookup_card_ref ~art_by_name:prepared.card_art)
-  in
-  [ cmdr ], main
+let preview_cards_of_prepared = Rules_deck.preview_cards
 ;;
 
 let seat_rules_lobby_bot
@@ -411,8 +396,12 @@ let resolve_fill_bots (t : manager_state) ~(room : room) ~seed ~count =
     String.lowercase (Quadrille_core.Card_metadata.front_face_name name)
   in
   let used = String.Hash_set.create () in
-  Array.iter room.rules_lobby_decks ~f:(fun deck ->
-    Option.iter deck ~f:(fun d -> Hash_set.add used (commander_key d.commander_name)));
+  let keys (deck : Rules_deck.prepared_deck) =
+    Quadrille_rules.Deck.commanders deck.deck
+    |> List.map ~f:(fun commander -> commander_key commander.name)
+  in
+  let remember deck = List.iter (keys deck) ~f:(Hash_set.add used) in
+  Array.iter room.rules_lobby_decks ~f:(Option.iter ~f:remember);
   (* Shuffle all sources together, deferring only commanders already seated. *)
   let fresh_presets, seated_presets =
     List.permute t.presets ~random_state
@@ -429,11 +418,10 @@ let resolve_fill_bots (t : manager_state) ~(room : room) ~seed ~count =
          match support_error t [ deck ] with
          | Some err -> draw chosen repeats err rest
          | None ->
-           let key = commander_key deck.commander_name in
-           if Hash_set.mem used key
+           if List.exists (keys deck) ~f:(Hash_set.mem used)
            then draw chosen (deck :: repeats) last_error rest
            else (
-             Hash_set.add used key;
+             remember deck;
              draw (deck :: chosen) repeats last_error rest))
     | _ ->
       let decks = Array.of_list (List.rev chosen @ List.rev repeats) in
@@ -622,11 +610,7 @@ let handle_set_rules_mode (t : manager_state) ~joined ~conn_id ~writer ~seq ~mod
                        match room.last_imported_decks.(s) with
                        | None -> ()
                        | Some (commanders, mainboard) ->
-                         let deck_name =
-                           match commanders with
-                           | (first : Card_ref.t) :: _ -> first.name
-                           | [] -> "Custom Deck"
-                         in
+                         let deck_name = Bot_decks.commander_label commanders in
                          (match
                             Rules_deck.of_card_refs ~name:deck_name ~commanders ~mainboard ()
                           with
@@ -854,11 +838,7 @@ let handle_reset_to_rules_lobby (t : manager_state) ~joined ~conn_id ~writer ~se
                    in
                    Option.iter deck_cards_opt ~f:(fun (commanders, mainboard) ->
                      room.last_imported_decks.(s) <- Some (commanders, mainboard);
-                     let deck_name =
-                       match commanders with
-                       | (first : Card_ref.t) :: _ -> first.name
-                       | [] -> "Custom Deck"
-                     in
+                     let deck_name = Bot_decks.commander_label commanders in
                      match
                        Rules_deck.of_card_refs ~name:deck_name ~commanders ~mainboard ()
                      with

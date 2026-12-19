@@ -33,6 +33,8 @@ let make_bf_obj
   ; controller = 0
   ; zone = Zone.Battlefield 0
   ; tapped
+  ; prepared_spell = None
+  ; rules_status = None
   ; does_not_untap = false
   ; face_down = false
   ; active_face = 0
@@ -532,6 +534,8 @@ let%expect_test "Bot_bridge 6-seat projection stays sticky across life changes a
     ; commander_damage = []
     ; counters = Counter_map.empty
     ; commander_casts = []
+    ; emblems = []
+    ; rules_status = None
     ; auto_pass = Auto_pass.Off
     ; mulligan_count = 0
     ; library_count = 50
@@ -933,6 +937,8 @@ let%expect_test "Bot_bridge.Deed_extractor.of_events & Social_ledger truce recon
     ; commander_damage = []
     ; counters = Counter_map.empty
     ; commander_casts = []
+    ; emblems = []
+    ; rules_status = None
     ; auto_pass = Auto_pass.Off
     ; mulligan_count = 0
     ; library_count = 50
@@ -1199,6 +1205,8 @@ let%expect_test "Bot_macros.solve_mana_payment edge cases (empty vs {0}, X=0 vs 
     ; commander_damage = []
     ; counters = Counter_map.empty
     ; commander_casts = []
+    ; emblems = []
+    ; rules_status = None
     ; auto_pass = Auto_pass.Off
     ; mulligan_count = 0
     ; library_count = 50
@@ -1806,6 +1814,8 @@ let%expect_test "Bot_seat Pause/Stop during in-flight LLM decision does not clob
       ; controller = 1
       ; zone = Zone.Hand 1
       ; tapped = false
+      ; prepared_spell = None
+      ; rules_status = None
       ; does_not_untap = false
       ; face_down = false
       ; active_face = 0
@@ -1830,6 +1840,8 @@ let%expect_test "Bot_seat Pause/Stop during in-flight LLM decision does not clob
         ; commander_damage = []
         ; counters = Counter_map.empty
         ; commander_casts = []
+        ; emblems = []
+        ; rules_status = None
         ; auto_pass = Auto_pass.Off
         ; mulligan_count = 0
         ; library_count = 40
@@ -1849,6 +1861,8 @@ let%expect_test "Bot_seat Pause/Stop during in-flight LLM decision does not clob
         ; commander_damage = []
         ; counters = Counter_map.empty
         ; commander_casts = []
+        ; emblems = []
+        ; rules_status = None
         ; auto_pass = Auto_pass.Off
         ; mulligan_count = 0
         ; library_count = 40
@@ -2153,6 +2167,8 @@ let%expect_test "Round 2 regressions: stale-view supersede during silent deal-re
       ; controller = 1
       ; zone = Zone.Hand 1
       ; tapped = false
+      ; prepared_spell = None
+      ; rules_status = None
       ; does_not_untap = false
       ; face_down = false
       ; active_face = 0
@@ -2177,6 +2193,8 @@ let%expect_test "Round 2 regressions: stale-view supersede during silent deal-re
         ; commander_damage = []
         ; counters = Counter_map.empty
         ; commander_casts = []
+        ; emblems = []
+        ; rules_status = None
         ; auto_pass = Auto_pass.Off
         ; mulligan_count = 0
         ; library_count = 40
@@ -2196,6 +2214,8 @@ let%expect_test "Round 2 regressions: stale-view supersede during silent deal-re
         ; commander_damage = []
         ; counters = Counter_map.empty
         ; commander_casts = []
+        ; emblems = []
+        ; rules_status = None
         ; auto_pass = Auto_pass.Off
         ; mulligan_count = 0
         ; library_count = 40

@@ -13,9 +13,16 @@ let resolve ~extra_defs oracle =
      | Ok _ | Error _ -> Dsl.resolve oracle)
 ;;
 
+let wishboard_enabled (deck : Quadrille_core.Decklist.t) =
+  not (List.is_empty deck.sideboard)
+  && Quadrille_core.Decklist.supports_wishboard deck
+  && List.exists (deck.commanders @ deck.mainboard) ~f:(fun entry ->
+    Dsl.uses_wishboard entry.name)
+;;
+
 let unsupported_names ?(extra_defs = String.Map.empty) (deck : Deck.t) =
   let extra_defs = Dsl.normalize_extra_defs extra_defs in
-  deck.commander :: deck.mainboard
+  Deck.cards deck
   |> List.filter_map ~f:(fun oracle ->
     match resolve ~extra_defs oracle with
     | Builtin _ | Compiled _ -> None

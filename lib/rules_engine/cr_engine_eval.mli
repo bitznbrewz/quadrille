@@ -12,6 +12,8 @@ val is_effect_currently_active : t -> Cr_layers.Continuous_effect.t -> bool
 val eval_cache_key_now : t -> eval_cache_key
 val evaluate_battlefield : t -> Evaluated_characteristics.t Ids.Card_instance_id.Map.t
 
+val controls_attraction : eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t -> Seat.t -> bool
+
 val static_condition
   : Eval_filter.context -> value:(Quantity.t -> int) -> Cr_card_dsl.Static_condition.t -> bool
 val concrete_mod
@@ -25,10 +27,10 @@ val iter_statics
   -> f:(Eval_filter.context -> Cr_card_dsl.Static_def.t -> unit)
   -> unit
 val grant_play
-  :  t -> player:Seat.t -> lands:bool -> zone:Zone.t -> scope:Play_permission.scope
+  :  ?mode:Play_permission.mode -> t -> player:Seat.t -> lands:bool -> zone:Zone.t -> scope:Play_permission.scope
   -> duration:Dsl.Permission_duration.t -> free_cast:bool -> stack_exit:Cr_object.stack_exit -> unit
 val grant_card
-  :  t -> player:Seat.t -> lands:bool -> zone:Zone.t -> Cr_object.t
+  :  ?mode:Play_permission.mode -> t -> player:Seat.t -> lands:bool -> zone:Zone.t -> Cr_object.t
   -> duration:Dsl.Permission_duration.t -> free_cast:bool -> stack_exit:Cr_object.stack_exit -> unit
 val permission_applies
   : t -> seat:Seat.t -> Cr_object.t -> Evaluated_characteristics.t -> Play_permission.t -> bool
@@ -61,6 +63,9 @@ val filter_context
   -> Eval_filter.context
 val active_rules : t -> Evaluated_characteristics.t -> Cr_card_dsl.Card_def.t
 val has_static : t -> Evaluated_characteristics.t -> Cr_card_dsl.Static_def.t -> bool
+val prepared_spell_name : t -> Cr_object.t -> string option
+val prepared_spell : t -> Cr_object.t -> Dsl.Face_def.selected option
+val set_prepared : t -> Cr_object.t -> bool -> unit
 val turn_up_rules : t -> Cr_object.t -> Cr_card_dsl.Face_def.t
 val off_battlefield_face : Cr_object.t -> Card.Oracle_card.t
 val characteristics : t -> Cr_object.t -> Evaluated_characteristics.t
@@ -75,14 +80,19 @@ val collect_replacement_rules
   -> Cr_replacement.Rule.t list
 
 val counter_mana_ability
-  : Cr_card_dsl.Card_def.t -> (Counter_kind.t * int * Mana_symbol.t * int) option
+  : ?tap:bool -> Cr_card_dsl.Card_def.t -> (Counter_kind.t * int * Mana_symbol.t * int) option
 
 val adjusted_life_gain : t -> Seat.t -> int -> int
 val mana_damage_loss : t -> Seat.t -> Ids.Card_instance_id.t -> int -> int
 val mana_source_has_lifelink : t -> Ids.Card_instance_id.t -> bool
 
+val mana_on_tap
+  : t -> eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t
+  -> Cr_object.t -> Evaluated_characteristics.t -> Mana_symbol.t list
+
 val untapped_mana_sources
-  :  ?exclude_ids:Ids.Card_instance_id.Set.t
+  :  ?paying_for:(Cr_object.t * Evaluated_characteristics.t)
+  -> ?exclude_ids:Ids.Card_instance_id.Set.t
   -> ?assume_tapped:Ids.Card_instance_id.Set.t
   -> t
   -> Seat.t

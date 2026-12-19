@@ -11,6 +11,8 @@ module Visible_object = struct
     ; controller : Seat.t
     ; zone : Zone.t
     ; tapped : bool
+    ; prepared_spell : string option [@yojson.default None] [@sexp.default None]
+    ; rules_status : Quadrille_core.Rules_view.object_status option [@yojson.default None] [@sexp.default None]
     ; does_not_untap : bool
     ; face_down : bool
     ; active_face : int
@@ -68,6 +70,8 @@ module Player_view = struct
     ; commander_damage : Commander_damage_entry.t list
     ; counters : Counter_map.t
     ; commander_casts : Commander_cast_entry.t list
+    ; emblems : string list [@default []] [@sexp.default []]
+    ; rules_status : Quadrille_core.Rules_view.player_status option [@yojson.default None] [@sexp.default None]
     ; auto_pass : Auto_pass.t
     ; mulligan_count : int
     ; library_count : int
@@ -161,6 +165,8 @@ let visible_object_of
   ; controller = obj.controller
   ; zone = obj.zone
   ; tapped = obj.tapped
+  ; prepared_spell = None
+  ; rules_status = None
   ; does_not_untap = obj.does_not_untap
   ; face_down = obj.face_down
   ; active_face = if can_see then obj.active_face else 0
@@ -216,6 +222,8 @@ let project_player
   ; commander_damage = p.commander_damage
   ; counters = p.counters
   ; commander_casts = p.commander_casts
+  ; emblems = []
+  ; rules_status = None
   ; auto_pass = p.auto_pass
   ; mulligan_count = p.mulligan_count
   ; library_count = List.length lib

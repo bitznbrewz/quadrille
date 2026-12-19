@@ -1,7 +1,7 @@
 open! Core
 open Quadrille_core
 
-let%test_unit "each shipped deck has one commander, 99 mainboard cards and only basic \
+let%test_unit "each shipped deck has one or two commanders, 100 cards and only basic \
                repeats"
   =
   let basics =
@@ -20,12 +20,16 @@ let%test_unit "each shipped deck has one commander, 99 mainboard cards and only 
     let deck = Decklist.of_string ~name contents |> Or_error.ok_exn in
     let fail message = failwithf "%s: %s" name message () in
     (match deck.commanders with
-     | [ { quantity = 1; _ } ] -> ()
-     | _ -> fail "expected a single commander");
+     | [ { quantity = 1; _ } ] | [ { quantity = 1; _ }; { quantity = 1; _ } ] -> ()
+     | _ -> fail "expected one or two commanders");
     if not (List.is_empty deck.warnings) then fail (String.concat ~sep:", " deck.warnings);
-    if not (List.is_empty deck.sideboard) then fail "unexpected sideboard";
-    if Decklist.mainboard_count deck <> 99 || Decklist.total_cards deck <> 100
-    then fail "expected exactly 99 mainboard cards";
+    let expected_auxiliary = if String.equal name "circus_of_value.txt" then 22, 23 else 0, 0 in
+    if not (Poly.equal expected_auxiliary (List.length deck.attractions, List.length deck.sideboard))
+    then fail "unexpected Attraction deck or sideboard";
+    List.iter (deck.attractions @ deck.sideboard) ~f:(fun entry ->
+      if entry.quantity <> 1 then fail ("expected singleton " ^ entry.name));
+    if Decklist.mainboard_count deck <> 100 - List.length deck.commanders || Decklist.total_cards deck <> 100
+    then fail "expected 100 cards including commanders";
     Decklist.expanded_names deck
     |> List.map ~f:String.lowercase
     |> List.filter ~f:(fun card -> not (Set.mem basics card))

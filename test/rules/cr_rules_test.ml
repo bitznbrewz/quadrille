@@ -715,7 +715,38 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
                           let si = sym_to_i sym in
                           p2.(si) <- p2.(si) + amount;
                           if dfs nmask p2 (life_left - life_cost - self_damage) then found := true))
-                  | Nontapping _ ->
+                  | Produce_bundle { symbols; choice; life_cost; self_damage; _ } ->
+                    if life_cost = 0 || life_left >= life_cost
+                    then (
+                      let outputs =
+                        if List.is_empty choice
+                        then [ symbols ]
+                        else List.map choice ~f:(fun extra -> extra :: symbols)
+                      in
+                      List.iter outputs ~f:(fun output ->
+                        let p2 = Array.copy p in
+                        List.iter output ~f:(fun sym ->
+                          let i = sym_to_i sym in
+                          p2.(i) <- p2.(i) + 1);
+                        if dfs nmask p2 (life_left - life_cost - self_damage)
+                        then found := true))
+                  | Convert { activation_generic; output } ->
+                    let rec fuel p n first =
+                      if n = 0 then (
+                        let outputs = match output with `One symbols -> List.map symbols ~f:List.return | `All symbols -> [ symbols ] in
+                        List.iter outputs ~f:(fun symbols ->
+                          let p2 = Array.copy p in
+                          List.iter symbols ~f:(fun sym -> let i = sym_to_i sym in p2.(i) <- p2.(i) + 1);
+                          if dfs nmask p2 life_left then found := true))
+                      else for i = first to 5 do
+                        if p.(i) > 0 then (
+                          let p2 = Array.copy p in
+                          p2.(i) <- p2.(i) - 1;
+                          fuel p2 (n - 1) i)
+                      done
+                    in
+                    fuel p activation_generic 0
+                  | Nontapping _ | Conditional _ ->
                     failwith "This tap-only DFS does not generate independent activations"
                   | Tap_without_symbol sym ->
                     let p2 = Array.copy p in
@@ -768,12 +799,32 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
   let colors4 = [| Card.Color.W; U; B; R |] in
   let pick_col () = colors4.(Splittable_random.int rng ~lo:0 ~hi:3) in
   let mismatches = ref 0 in
-  for tc = 1 to 500 do
+  for tc = 1 to 12000 do
     let num_srcs = Splittable_random.int rng ~lo:1 ~hi:5 in
     let srcs =
       List.init num_srcs ~f:(fun k ->
         let sid = id (1000 + (tc * 10) + k) in
         match Splittable_random.int rng ~lo:0 ~hi:6 with
+        | _ when tc > 500 && (k = 0 || (tc > 6000 && k = 1)) ->
+          (* Exercise the new modes against an independent activation search while
+             preserving the original 500 pools and their random stream. *)
+          let src = Cr_mana.Mana_source.colorless_source sid ~name:"Converter" ~amount:1 () in
+          let options : Mana_symbol.t list = [ Color (pick_col ()); Color (pick_col ()) ] in
+          let mode : Cr_mana.Mana_mode.t =
+            match (tc + k) % 3 with
+            | 0 -> Convert { activation_generic = 1; output = `One options }
+            | 1 -> Convert { activation_generic = 2; output = `All options }
+            | _ ->
+              Produce_bundle
+                { symbols = [ Color (pick_col ()) ]
+                ; choice = options
+                ; life_cost = 0
+                ; self_damage = 0
+                ; sacrifice_self = false
+                ; remove_counters = None
+                }
+          in
+          { src with modes = mode :: src.modes }
         | _ when tc > 250 && k = 0 ->
           { Cr_mana.Mana_source.source_id = sid
           ; name = "Boilerworks"
@@ -807,6 +858,7 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
     if Bool.(solver_ans <> oracle_ans)
     then (
       incr mismatches;
+      print_s [%sexp (srcs : Cr_mana.Mana_source.t list)];
       printf
         "MISMATCH tc=%d solver=%b oracle=%b life=%d cost=%s\n"
         tc
@@ -868,7 +920,7 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
     lo_unpowered_signet
     lo_two_plains;
   printf
-    "Brute-force oracle (500 random pools): mismatches=%d\n"
+    "Brute-force oracle (12000 random pools): mismatches=%d\n"
     !mismatches;
   printf
     "Stress (12 duals + 8 signets + 4 filters + 3 sol rings): unpayable=%b max_x=%d under_500ms=%b\n"
@@ -880,7 +932,7 @@ let%expect_test "Item 3 (Review 2): Uncapped mana solver, brute-force oracle agr
     Uncapped: 5_signets+plains {6}=true {7}=false | 5_sol_rings {10}=true {11}=false
     CR 119.4 life: phy@2=true phy@1=false | tomb@2=true tomb@1=true
     leave_open: unpowered_signet=false two_plains=true
-    Brute-force oracle (500 random pools): mismatches=0
+    Brute-force oracle (12000 random pools): mismatches=0
     Stress (12 duals + 8 signets + 4 filters + 3 sol rings): unpayable=false max_x=26 under_500ms=true
     |}]
 ;;
@@ -2539,6 +2591,10 @@ let%expect_test "Item 11: Path to Exile only fetches true basic lands; effect/MD
   (match pass_until_phase_or_prompt eng ~stop_on:(fun _ -> function
            | Priority _ -> false
            | _ -> true) with
+   | Needs_decision { seat = Seat_1; prompt = Choose_options { options = [ "Search"; "Decline" ]; _ }; _ } ->
+     Cr_engine.apply_action eng Seat_1 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith
+   | _ -> assert false);
+  (match Cr_engine.advance eng with
    | Needs_decision { seat = Seat_1; prompt = Choose_options { header = "Search for a land"; _ }; _ } -> ()
    | _ -> assert false);
   Cr_engine.apply_action eng Seat_1 (Choose_option_indices [ 0 ]) |> Result.ok_or_failwith;
@@ -4505,7 +4561,7 @@ let%expect_test "Cr_engine.invariant and Inspect.check_hidden_info_invariant hol
     Seat_2 orders 2 triggers
     Seat_2 Move Ghyrson Starn, Kelermorph from graveyard to the command zone?
     Seat_2 orders 2 triggers
-    decisions_checked=107 turns=9 invariants_ok=true
+    decisions_checked=108 turns=9 invariants_ok=true
     |}]
 ;;
 
@@ -5703,7 +5759,7 @@ let%test_unit "registered spell and activation costs match Oracle" =
           (* Oracle lists the cost of an ability granted by the card too. *)
           @ (let grants mods =
                List.filter_map mods ~f:(function
-                 | D.Static_mod.Grant_ability (Untap_and_modify_pt _ | Switch_power_toughness as grant) ->
+                 | D.Static_mod.Grant_ability (Untap_and_modify_pt _ | Switch_power_toughness | Clue_draw as grant) ->
                    Option.map (D.granted_activation grant) ~f:(fun ab -> ab.cost.mana)
                  | _ -> None)
              in
@@ -5720,7 +5776,7 @@ let%test_unit "registered spell and activation costs match Oracle" =
         let sources =
           if String.equal mana "-"
           then []
-          else [ D.Mana_ability_spec.t_of_sexp (Sexp.of_string mana) ]
+          else String.split mana ~on:';' |> List.map ~f:(fun spec -> D.Mana_ability_spec.t_of_sexp (Sexp.of_string spec))
         in
         if not (List.equal D.Mana_ability_spec.equal def.mana_abilities sources)
         then report "%s automatic mana ability differs from %s" name mana;
@@ -6393,7 +6449,7 @@ module Cast_payment_test = struct
     let spell =
       { (Cr_card_dsl.Card_def.default ~name:"Test Treasures" ~coverage:Full) with
         spell =
-          Resolve (Core (Create_token { who = Controller; token = Cr_card_dsl.Token_spec.treasure; count = Const count }))
+          Resolve (Core (Create_token { who = Controller; tokens = `Batch [ Cr_card_dsl.Token_spec.treasure ]; count = Const count }))
       }
     in
     let t = setup ~extra_defs:(String.Map.singleton spell.name spell) () in

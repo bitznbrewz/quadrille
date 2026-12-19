@@ -40,6 +40,12 @@ module Legal_choice : sig
         ; effective_mana_value : int
         ; target : Target.t option
         }
+    | Special_action of
+        { card_id : Ids.Card_instance_id.t
+        ; card_name : string
+        ; action : [ `Foretell | `Suspend of int ]
+        ; cost : string
+        }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 
   val describe : t -> string
@@ -83,6 +89,11 @@ module Prompt_kind : sig
   (** Shared by the engine and pilots to distinguish an optional multi-card
       library search from other decisions that permit zero selections. *)
   val multi_card_search_header : string
+
+  (** A feasible set of indices for constrained multi-card payments.
+      The suggestion is public to the choosing player and never binding. *)
+  val suggested_prefix : string
+  val suggested_options : min_choices:int -> max_choices:int -> string list -> int list option
 end
 
 (** Strictly rules-side actions submitted by an agent. Cannot carry speech. *)

@@ -157,7 +157,7 @@ let%test_unit "CR 903.5 counts the commander and rejects excess, missing and sid
   prosper ~mainboard:"97 Swamp\n1 Sol Ring\n1 SOL RING" |> reject ~substring:"copy limit";
   prosper ~mainboard:"97 Swamp\n1 Malakir Rebirth // Malakir Mire\n1 Malakir Rebirth"
   |> reject ~substring:"copy limit";
-  import "Commander:\n1 Tymna the Weaver\n1 Thrasios, Triton Hero\nDeck:\n98 Forest\n"
+  import "Commander:\n1 Tymna the Weaver\n1 Prosper, Tome-Bound\nDeck:\n98 Forest\n"
   |> reject ~substring:"Multiple commanders";
   import "Commander:\n2 Prosper, Tome-Bound\nDeck:\n98 Swamp\n"
   |> reject ~substring:"exactly one"
@@ -226,7 +226,7 @@ let%test_unit "CR 903.5 direct pod imports validate expanded decks before game c
   let seat, deck = List.hd_exn first, List.last_exn first in
   let commander = member "commander" deck in
   let board = member "mainboard" deck |> to_list in
-  let load ?(extra = []) mainboard =
+  let load ?(extra = []) ?(allow_wishboard = false) mainboard =
     let fields = List.Assoc.remove (to_assoc deck) "mainboard" ~equal:String.equal in
     let entry =
       `List [ seat; `Assoc ((("mainboard", `List mainboard) :: fields) @ extra) ]
@@ -236,7 +236,8 @@ let%test_unit "CR 903.5 direct pod imports validate expanded decks before game c
       ~finally:(fun () -> Stdlib.Sys.remove path)
       ~f:(fun () ->
         Yojson.Safe.to_file path (`List (entry :: List.tl_exn pods));
-        Deck.load_pod_json path |> Result.map ~f:(fun decks -> snd (List.hd_exn decks)))
+        Deck.load_pod_json ~allow_wishboard path
+        |> Result.map ~f:(fun decks -> snd (List.hd_exn decks)))
   in
   load board |> Result.ok_or_failwith |> check_command_zone;
   load (List.tl_exn board) |> reject ~substring:"100 cards";
@@ -246,6 +247,54 @@ let%test_unit "CR 903.5 direct pod imports validate expanded decks before game c
   |> reject ~substring:"exactly one commander";
   load ~extra:[ "partner", commander ] board |> reject ~substring:"Multiple commanders";
   load ~extra:[ "sideboard", `List [ commander ] ] board |> reject ~substring:"sideboard";
+  let auxiliary name typ =
+    `Assoc
+      [ "name", `String name
+      ; "types", `List [ `String typ ]
+      ; "is_legendary", `Bool false
+      ; "oracle_text", `String ""
+      ; "mana_cost", `Assoc [ "generic", `Int 0; "colored", `List [] ]
+      ; "color_identity", `List []
+      ; "keywords", `List []
+      ; "effect_spec", member "effect_spec" (List.hd_exn board)
+      ]
+  in
+  let attractions =
+    List.map
+      [ "Balloon Stand"
+      ; "Bounce Chamber"
+      ; "Bumper Cars"
+      ; "Clown Extruder"
+      ; "Concession Stand"
+      ; "Costume Shop"
+      ; "Drop Tower"
+      ; "Ferris Wheel"
+      ; "Foam Weapons Kiosk"
+      ; "Fortune Teller"
+      ]
+      ~f:(fun name -> auxiliary name "Artifact")
+  in
+  let wishes = `List [ auxiliary "Boltwave" "Sorcery" ] in
+  List.iter [ "wishboard"; "sideboard" ] ~f:(fun section ->
+    let extra = [ "attractions", `List attractions; section, wishes ] in
+    load ~extra board |> reject ~substring:"sideboard";
+    load ~allow_wishboard:true ~extra:((section, wishes) :: extra) board
+    |> reject ~substring:"Duplicate";
+    let d = load ~allow_wishboard:true ~extra board |> Result.ok_or_failwith in
+    [%test_eq: int * int * int]
+      (99, 10, 1)
+      (List.length d.mainboard, List.length d.attractions, List.length d.wishboard);
+    [%test_eq: string] "Boltwave" (List.hd_exn d.wishboard).name;
+    check_command_zone d;
+    let entry = `List [ seat; `Assoc (extra @ to_assoc deck) ] in
+    let parsed =
+      Decklist.Pod.of_json (`List [ entry ]) |> Or_error.ok_exn |> List.hd_exn
+    in
+    [%test_eq: int * int]
+      (10, 1)
+      (List.length parsed.deck.attractions, List.length parsed.deck.sideboard));
+  load ~allow_wishboard:true ~extra:[ "maybeboard", wishes ] board
+  |> reject ~substring:"sideboard";
   let card = `Assoc (("quantity", `Int 2) :: to_assoc (List.hd_exn board)) in
   load (card :: List.tl_exn board) |> reject ~substring:"quantity";
   List.iter

@@ -62,6 +62,17 @@ module Inspect : sig
   val hand : t -> Seat.t -> Cr_object.t list
   val visible_library_top : t -> Seat.t -> Cr_object.t option
   val library : t -> Seat.t -> Cr_object.t list
+  val attraction_deck : t -> Seat.t -> Cr_object.t list
+  val junkyard : t -> Seat.t -> Cr_object.t list
+  val wishboard : t -> Seat.t -> Cr_object.t list
+  val level : t -> Cr_object.t -> int
+  val object_status : t -> Cr_object.t -> Quadrille_core.Rules_view.object_status option
+  val player_status : t -> Seat.t -> Quadrille_core.Rules_view.player_status option
+  val visit_links : t -> Cr_object.t -> Cr_object.t list
+  val visits_this_turn : t -> Seat.t -> int
+  val ring_level : t -> Seat.t -> int
+  val ring_bearer : t -> Seat.t -> Cr_object.t option
+  val tickets : t -> Seat.t -> int
   val graveyard : t -> Seat.t -> Cr_object.t list
   val exile : t -> Seat.t -> Cr_object.t list
   val command_zone : t -> Seat.t -> Cr_object.t list
@@ -76,6 +87,14 @@ module Inspect : sig
       have moved or changed faces since then. Face-down sources yield [None]. *)
   val stack_entries_with_faces
     : t -> (Stack_item_info.t * Card.Oracle_card.t option) list
+
+  (** Project the public stack in one pass. Copies can be spells while
+      their source remains on the battlefield or has already left play. *)
+  val map_stack_entries
+    :  t
+    -> f:(Stack_item_info.t -> kind:[ `Spell | `Ability ] -> face:Card.Oracle_card.t option -> 'a)
+    -> 'a list
+
   val combat_attackers : t -> (Ids.Card_instance_id.t * Seat.t) list
   val combat_blockers : t -> (Ids.Card_instance_id.t * Ids.Card_instance_id.t) list
   val standing_yield : t -> Seat.t -> Action.Standing_yield.t option
@@ -118,7 +137,15 @@ module Inspect : sig
     -> Ids.Card_instance_id.t
     -> bool
 
+  val emblems : t -> Seat.t -> string list
+  val commanders : t -> Seat.t -> Cr_object.t list
+  val commander_damage_by_id : t -> defender:Seat.t -> Ids.Card_instance_id.t -> int
+  val commander_casts_by_id : t -> Ids.Card_instance_id.t -> int
+
+  (** Highest damage from one commander of the given owner. *)
   val commander_damage : t -> defender:Seat.t -> from_commander_owner:Seat.t -> int
+
+  (** Total number of casts across this seat’s commanders. *)
   val commander_casts : t -> Seat.t -> int
   val experience_counters : t -> Seat.t -> int
   val attack_tax_against : t -> defender:Seat.t -> num_attackers:int -> int

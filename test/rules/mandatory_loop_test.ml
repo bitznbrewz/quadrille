@@ -45,7 +45,7 @@ let check_chain kind ~pass_by_index =
     | `Capped | `Growth ->
       Core
         (Sequence
-           (Add_counters { target = Matching Self; kind = Plus_one; count = Const 1 } :: cycle))
+           (Counters (On_permanents (Matching Self, Plus_one), Const 1) :: cycle))
     | `Shrink ->
       Core
         (Sequence
@@ -255,7 +255,7 @@ let bird_chain kind =
   let name = "Life creates a Bird" in
   let oracle = Cr_rules_test.mk_card ~types:[ Enchantment ] name in
   let create : Dsl.Core_effect.t =
-    Create_token { who = Controller; token = Dsl.Token_spec.bird_2_2; count = Const 1 }
+    Create_token { who = Controller; tokens = `Batch [ Dsl.Token_spec.bird_2_2 ]; count = Const 1 }
   in
   let body : Dsl.Core_effect.t =
     match kind with

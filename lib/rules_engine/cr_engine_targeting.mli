@@ -12,6 +12,8 @@ type spell_cost =
   ; reduction : int
   }
 
+val granted_storm_instances : t -> Seat.t -> Cr_object.t -> Dsl.Face_def.selected -> int
+
 val effective_spell_cost
   :  t
   -> Seat.t
@@ -23,13 +25,20 @@ val payable_life : player_state -> int
 
 val solve_mana_cost
   :  ?sources:Cr_mana.Mana_source.t list
+  -> ?leave_open:Card.Color.t list
   -> t
   -> Seat.t
   -> Cr_mana_cost.t
   -> Cr_mana.Payment_plan.t option
 
+val improvise_candidates
+  :  t -> Seat.t -> Cr_object.t -> face:Cr_card_dsl.Face_def.selected -> Ids.Card_instance_id.t list
+
 val solve_spell_payment
-  :  ?delve_options:Ids.Card_instance_id.t list
+  :  ?reserved:Ids.Card_instance_id.t list
+  -> ?delve_options:Ids.Card_instance_id.t list
+  -> ?improvise:Ids.Card_instance_id.t list
+  -> ?improvise_bound:Cr_mana.improvise_bound
   -> t
   -> Seat.t
   -> Cr_object.t
@@ -38,6 +47,12 @@ val solve_spell_payment
   -> extra_life:int
   -> leave_open:Card.Color.t list
   -> Cr_mana.Payment_plan.t option
+
+(** The first [min] cards form a valid cost payment. *)
+val spell_sacrifice_range
+  : t -> Seat.t -> Cr_object.t -> face:Cr_card_dsl.Face_def.selected
+  -> cost:Cr_mana_cost.t -> extra_life:int -> leave_open:Card.Color.t list
+  -> generic:int -> cards:card_id list -> (int * int * card_id list) option
 
 type x_choices = Fixed | Variable of int list
 

@@ -120,7 +120,7 @@ let%test_unit "CR 111.3–4, 702.122a. Crew bonus comes from the token's printed
       let spell = Cr_rules_test.mk_card ~types:[ Sorcery ] "Create pilot" in
       let def =
         { (Cr_card_dsl.lookup spell) with
-          spell = Resolve (Core (Create_token { who = Controller; token; count = Const 1 }))
+          spell = Resolve (Core (Create_token { who = Controller; tokens = `Batch [ token ]; count = Const 1 }))
         }
       in
       let t = engine ~extra_defs:(String.Map.singleton spell.name def) () in

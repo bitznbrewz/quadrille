@@ -153,23 +153,23 @@ module Rejection = struct
     let open G.Let_syntax in
     let%bind n = Int.gen_incl 1 3 in
     G.of_list
-      ([ Roll_die (n + 1)
-       ; Add_player_counters (Controller, `Experience, Const n)
-       ; Create_token { who = Controller; token = D.Token_spec.bird_2_2; count = Const n }
+      ([ Randomize (`Die (n + 1))
+       ; Counters (On_player (Controller, `Experience), Const n)
+       ; Create_token { who = Controller; tokens = `Batch [ D.Token_spec.bird_2_2 ]; count = Const n }
        ; Apply_continuous
            { target = Matching (And [ Token; Controlled_by You ])
            ; mods = [ Modify_pt (Const n, Const n) ]
            ; duration = Until_end_of_turn
            }
        ; Schedule_delayed_trigger
-           { step = End_step
+           { event = Step End_step
            ; whose = Any
            ; controller = Controller
            ; source_zone = None
            ; label = "Delayed life"
            ; body = Gain_life (Controller, Const n)
            }
-       ; Exile_impulse { count = 1; duration = Some Until_end_of_turn; free_cast = false }
+       ; Exile_impulse { count = Const 1; duration = Some Until_end_of_turn; free_cast = false }
        ]
        : D.Core_effect.t list)
   ;;
@@ -316,7 +316,7 @@ module Rejection = struct
             ; tapped = false
             ; count = 1
             ; reveal = true
-            ; optional = false
+            ; optional = false; shuffle = true; by_controller = false
             }
         ; Gain_life (Controller, Const amount)
         ]
@@ -477,7 +477,7 @@ module Casting = struct
         (D.Trigger_event.cast
            ~caster:You
            (And [ Has_type Instant; Mana_value (Eq, Const value) ]))
-        (Core (Add_player_counters (Controller, `Experience, Const 1)))
+        (Core (Counters (On_player (Controller, `Experience), Const 1)))
     in
     let t = make 118 ~defs:[ spell, def; watcher, observe ] in
     pay_for_commander t;
@@ -770,7 +770,7 @@ module Layers = struct
       Ability_target_test.trigger
         oracle.name
         (D.Trigger_event.cast ~caster:You (Has_type Instant))
-        (Core (Add_player_counters (Controller, `Experience, Const gain)))
+        (Core (Counters (On_player (Controller, `Experience), Const gain)))
     in
     let def =
       { trigger with

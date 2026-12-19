@@ -73,7 +73,16 @@ let make_two_seat_decks () =
         ()
     ]
   in
-  let deck : Deck.t = { name = "Test"; commander = cmd; mainboard; primer = "Test" } in
+  let deck : Deck.t =
+    { name = "Test"
+    ; commander = cmd
+    ; partner = None
+    ; attractions = []
+    ; wishboard = []
+    ; mainboard
+    ; primer = "Test"
+    }
+  in
   [ Seat.Seat_0, deck; Seat.Seat_1, deck ]
 ;;
 
@@ -197,7 +206,14 @@ let%expect_test "extra_defs overlay lookup: normalization, front-face, built-in 
       ()
   in
   let cov_deck : Deck.t =
-    { name = "Cov"; commander = cmd; mainboard = [ custom_oracle ]; primer = "" }
+    { name = "Cov"
+    ; commander = cmd
+    ; partner = None
+    ; attractions = []
+    ; wishboard = []
+    ; mainboard = [ custom_oracle ]
+    ; primer = ""
+    }
   in
   let cov_without = Dsl.Coverage_report.compute [ Seat_0, cov_deck ] in
   let cov_with = Dsl.Coverage_report.compute ~extra_defs [ Seat_0, cov_deck ] in
@@ -563,6 +579,8 @@ let%expect_test "Search, reanimation, filtered destruction, discard, flicker, op
                 ; count = 1
                 ; reveal = true
                 ; optional = false
+                ; shuffle = true
+                ; by_controller = false
                 }))
     }
   in
@@ -932,17 +950,17 @@ let%expect_test "Cr_engine.validate_card_def: valid cards, rejection rules, and 
     }
   in
   let bad_modal_res = Cr_engine.validate_card_def ~oracle:bolt_oracle bad_modal in
-  (* Mechanical honesty downgrade: Full + Scry -> Partial + warning *)
+  (* Scry explicitly asks which cards to put on the bottom and how to order the rest. *)
   let scry_oracle =
     mk_oracle ~name:"Custom Ponder" ~mana_cost:(Card.Mana_cost.make [ U ]) ~types:[ Sorcery ] ()
   in
-  let dishonest_full =
+  let scry_full =
     { (Dsl.Card_def.default ~name:"Custom Ponder" ~coverage:Full) with
       spell = Resolve (Core (Sequence [ Look_at (Scry 2); Draw (Controller, Const 1) ]))
     }
   in
-  let downgraded_ok, downgraded_tier, warning_count =
-    match Cr_engine.validate_card_def ~oracle:scry_oracle dishonest_full with
+  let scry_ok, scry_tier, warning_count =
+    match Cr_engine.validate_card_def ~oracle:scry_oracle scry_full with
     | Ok (sanitized, warnings) ->
       true, Dsl.Coverage_tier.to_string sanitized.coverage, List.length warnings
     | Error _ -> false, "error", 0
@@ -974,7 +992,7 @@ let%expect_test "Cr_engine.validate_card_def: valid cards, rejection rules, and 
   in
   printf
     "valid=%b neg_err=%b big_err=%b loop_err=%b hc_stat_err=%b hc_eff_err=%b modal_err=%b \
-     downgraded=%b tier=%s warnings=%d wheel_full=%b\n"
+     scry_ok=%b tier=%s warnings=%d wheel_full=%b\n"
     (Result.is_ok valid_res)
     (Result.is_error neg_res)
     (Result.is_error big_res)
@@ -982,13 +1000,13 @@ let%expect_test "Cr_engine.validate_card_def: valid cards, rejection rules, and 
     (Result.is_error hardcoded_res)
     (Result.is_error hardcoded_eff_res)
     (Result.is_error bad_modal_res)
-    downgraded_ok
-    downgraded_tier
+    scry_ok
+    scry_tier
     warning_count
     wheel_stays_full;
   [%expect
     {|
-    valid=true neg_err=true big_err=true loop_err=true hc_stat_err=true hc_eff_err=true modal_err=true downgraded=true tier=Partial (auto-picked choice(s): Scry) warnings=1 wheel_full=true
+    valid=true neg_err=true big_err=true loop_err=true hc_stat_err=true hc_eff_err=true modal_err=true scry_ok=true tier=Full warnings=0 wheel_full=true
     |}]
 ;;
 
@@ -1075,7 +1093,7 @@ let gen_mana_cost =
   return (Cr_mana_cost.make ~generic ~colorless colored)
 ;;
 
-let gen_auto_pick_effect : Dsl.Core_effect.t Quickcheck.Generator.t =
+let gen_prompted_effect : Dsl.Core_effect.t Quickcheck.Generator.t =
   let open Quickcheck.Generator.Let_syntax in
   let%bind tag = Int.gen_incl 0 2 in
   match tag with
@@ -1131,10 +1149,10 @@ let gen_rich_effect : Dsl.Effect.t Quickcheck.Generator.t =
   let%bind tag = Int.gen_incl 0 12 in
   match tag with
   | 12 -> gen_discard_effect
-  | 0 -> Quickcheck.Generator.map gen_auto_pick_effect ~f:(fun e -> Dsl.Effect.Core e)
+  | 0 -> Quickcheck.Generator.map gen_prompted_effect ~f:(fun e -> Dsl.Effect.Core e)
   | 1 ->
     let%map n = Int.gen_incl 1 3 in
-    Dsl.Effect.Core (Additional_land_drops n)
+    Dsl.Effect.Core (Extra (`Land_plays n))
   | 2 ->
     let%bind n_types = Int.gen_incl 0 2 in
     let%bind card_types = List.gen_with_length n_types gen_card_type in
@@ -1166,6 +1184,8 @@ let gen_rich_effect : Dsl.Effect.t Quickcheck.Generator.t =
          ; count
          ; reveal = true
          ; optional = false
+         ; shuffle = true
+         ; by_controller = false
          })
   | 3 ->
     let%bind n_types = Int.gen_incl 1 3 in
@@ -1225,9 +1245,9 @@ let gen_rich_effect : Dsl.Effect.t Quickcheck.Generator.t =
   | 9 ->
     let%bind ck = gen_counter_kind in
     let%map n = Int.gen_incl 1 3 in
-    Dsl.Effect.Core (Add_counters { target = Matching Self; kind = ck; count = Const n })
+    Dsl.Effect.Core (Counters (On_permanents (Matching Self, ck), Const n))
   | 10 ->
-    let%bind e1 = gen_auto_pick_effect in
+    let%bind e1 = gen_prompted_effect in
     let%map n = Int.gen_incl 1 2 in
     Dsl.Effect.Core (Sequence [ e1; Dsl.Core_effect.Gain_life (Controller, Const n) ])
   | _ ->
@@ -1243,6 +1263,8 @@ let gen_rich_effect : Dsl.Effect.t Quickcheck.Generator.t =
          ; count
          ; reveal = true
          ; optional = false
+         ; shuffle = true
+         ; by_controller = false
          })
 ;;
 
@@ -1491,14 +1513,12 @@ let%expect_test "Quickcheck: normalize_name & normalize_extra_defs idempotence +
     |}]
 ;;
 
-let%expect_test "Quickcheck: Mechanical Honesty Law (auto-picking effects NEVER validate \
-                 as Full)"
-  =
-  let gen_auto_pick_card =
+let%expect_test "Quickcheck: explicit choices preserve coverage and fixed payment order requires Partial" =
+  let gen_prompted_card =
     let open Quickcheck.Generator.Let_syntax in
     let%bind idx = Int.gen_incl 1 500 in
     let name = sprintf "Honesty Test Card %d" idx in
-    let%bind eff = gen_auto_pick_effect in
+    let%bind eff = gen_prompted_effect in
     let%bind placement = Int.gen_incl 0 3 in
     let%bind start_full = Bool.quickcheck_generator in
     let coverage =
@@ -1545,7 +1565,7 @@ let%expect_test "Quickcheck: Mechanical Honesty Law (auto-picking effects NEVER 
         { (Dsl.Card_def.default ~name ~coverage) with
           triggers =
             [ { event = Dsl.Trigger_event.enters Self
-              ; label = "Auto-pick ETB"
+              ; label = "Prompted ETB"
               ; body = Core eff
               ; once_per_turn = false
               ; requires_untapped = false
@@ -1567,7 +1587,7 @@ let%expect_test "Quickcheck: Mechanical Honesty Law (auto-picking effects NEVER 
       let def =
         { (Dsl.Card_def.default ~name ~coverage) with
           activated =
-            [ { label = "Auto-pick activate"
+            [ { label = "Prompted activation"
               ; cost = { Dsl.Activation_cost.empty with tap_self = true }
               ; timing = Instant_speed
               ; once_per_turn = false
@@ -1585,24 +1605,44 @@ let%expect_test "Quickcheck: Mechanical Honesty Law (auto-picking effects NEVER 
   Quickcheck.test
     ~seed:(`Deterministic "quadrille-mechanical-honesty-law")
     ~trials:100
-    gen_auto_pick_card
+    gen_prompted_card
     ~f:(fun (oracle, def, start_full) ->
       incr trials_run;
-      match Cr_engine.validate_card_def ~oracle def with
-      | Error errs ->
-        failwithf
-          "Expected valid auto-picking card to pass validation, got errors: %s"
-          (String.concat ~sep:"; " errs)
-          ()
+      (match Cr_engine.validate_card_def ~oracle def with
+       | Error errs -> failwith (String.concat ~sep:", " errs)
+       | Ok (validated, warnings) ->
+         assert (Dsl.Coverage_tier.equal validated.coverage def.coverage);
+         assert (List.is_empty warnings));
+      (* The same choice inside an activation with two different groups of
+         card payments still has a fixed payment order. *)
+      let body = match def.triggers, def.activated with
+        | tr :: _, _ -> tr.body
+        | _, ab :: _ -> ab.body
+        | _ -> Dsl.Spell.body def.spell
+      in
+      let constrained =
+        { (Dsl.Card_def.default ~name:oracle.name ~coverage:def.coverage) with
+          activated =
+            [ { label = "Discard and sacrifice"
+              ; cost = { Dsl.Activation_cost.empty with discard_card = true; sacrifice_self = true }
+              ; timing = Instant_speed
+              ; once_per_turn = false
+              ; resolution_text = None
+              ; from_zone = Battlefield
+              ; body
+              }
+            ]
+        }
+      in
+      let artifact = mk_oracle ~name:oracle.name ~types:[ Artifact ] () in
+      match Cr_engine.validate_card_def ~oracle:artifact constrained with
+      | Error errs -> failwith (String.concat ~sep:", " errs)
       | Ok (validated, warnings) ->
         incr passed;
         assert (Dsl.Coverage_tier.is_partial validated.coverage);
-        assert (not (Dsl.Coverage_tier.is_full validated.coverage));
         if start_full then assert (not (List.is_empty warnings)));
-  printf "honesty_trials=%d passed=%d all_partial=true\n" !trials_run !passed;
-  [%expect {|
-    honesty_trials=100 passed=100 all_partial=true
-    |}]
+  printf "prompted_trials=%d fixed_order_partial=%d\n" !trials_run !passed;
+  [%expect {| prompted_trials=100 fixed_order_partial=100 |}]
 ;;
 
 let%expect_test "Quickcheck: Safety Law (negative numbers, invalid Search_library zones, and \
@@ -1646,7 +1686,7 @@ let%expect_test "Quickcheck: Safety Law (negative numbers, invalid Search_librar
             spell =
               Resolve
                 (Core
-                   (Add_counters { target = Matching Self; kind = Plus_one; count = Const neg }))
+                   (Counters (On_permanents (Matching Self, Plus_one), Const neg)))
           }
         | 5 ->
           { base with
@@ -1672,7 +1712,7 @@ let%expect_test "Quickcheck: Safety Law (negative numbers, invalid Search_librar
                   }
               ]
           }
-        | 7 -> { base with statics = [ Enters_with_counters (Plus_one, neg) ] }
+        | 7 -> { base with statics = [ Entry (Counters (Plus_one, Const neg)) ] }
         | _ -> { base with statics = [ Additional_land_drops neg ] }
       in
       return (`Neg, oracle, def)
@@ -1694,6 +1734,8 @@ let%expect_test "Quickcheck: Safety Law (negative numbers, invalid Search_librar
           ; count
           ; reveal = true
           ; optional = false
+          ; shuffle = true
+          ; by_controller = false
           }
       in
       let body =
@@ -1714,7 +1756,7 @@ let%expect_test "Quickcheck: Safety Law (negative numbers, invalid Search_librar
         | 1 -> Dsl.Effect.Core (Gain_life (Controller, Const 1))
         | _ ->
           Dsl.Effect.Core
-            (Add_counters { target = Matching Self; kind = Plus_one; count = Const 1 })
+            (Counters (On_permanents (Matching Self, Plus_one), Const 1))
       in
       let oracle =
         mk_oracle ~name ~mana_cost:(Card.Mana_cost.make ~generic:1 []) ~types:[ Artifact ] ()
@@ -1822,7 +1864,7 @@ let%expect_test "Quickcheck: randomized Cr_engine multi-turn traces with runtime
                   Core
                     (Sequence
                        [ Gain_life (Controller, Const 1)
-                       ; Add_counters { target = Matching Self; kind = Plus_one; count = Const 1 }
+                       ; Counters (On_permanents (Matching Self, Plus_one), Const 1)
                        ])
               ; once_per_turn = false
               ; requires_untapped = false
@@ -1899,6 +1941,8 @@ let%expect_test "Quickcheck: randomized Cr_engine multi-turn traces with runtime
                     ; count = 1
                     ; reveal = true
                     ; optional = false
+                    ; shuffle = true
+                    ; by_controller = false
                     }))
         } )
     ; ( mk_oracle
@@ -1987,7 +2031,14 @@ let%expect_test "Quickcheck: randomized Cr_engine multi-turn traces with runtime
     @ custom_oracles
   in
   let deck : Deck.t =
-    { name = "QC Extra Defs Deck"; commander = cmd; mainboard; primer = "QC" }
+    { name = "QC Extra Defs Deck"
+    ; commander = cmd
+    ; partner = None
+    ; attractions = []
+    ; wishboard = []
+    ; mainboard
+    ; primer = "QC"
+    }
   in
   let decks = [ Seat.Seat_0, deck; Seat.Seat_1, deck ] in
   let pick_action rng (prompt : Action.Prompt_kind.t) : Action.t =
@@ -1997,7 +2048,7 @@ let%expect_test "Quickcheck: randomized Cr_engine multi-turn traces with runtime
         List.filter_mapi choices ~f:(fun i ch ->
           match ch with
           | Action.Legal_choice.Pass -> None
-          | Play_land _ | Cast_spell _ -> Some i)
+          | Play_land _ | Cast_spell _ | Special_action _ -> Some i)
       in
       if (not (List.is_empty non_pass)) && Splittable_random.int rng ~lo:0 ~hi:9 < 8
       then (
@@ -2429,6 +2480,8 @@ let%expect_test "M1: Search_library permanent check (CR 304.4/307.4), Snow-Cover
                 ; count = 1
                 ; reveal = false
                 ; optional = false
+                ; shuffle = true
+                ; by_controller = false
                 }))
     }
   in
@@ -2446,6 +2499,8 @@ let%expect_test "M1: Search_library permanent check (CR 304.4/307.4), Snow-Cover
                 ; count = 1
                 ; reveal = true
                 ; optional = false
+                ; shuffle = true
+                ; by_controller = false
                 }))
     }
   in
@@ -2524,6 +2579,8 @@ let%expect_test "M1: Search_library permanent check (CR 304.4/307.4), Snow-Cover
                 ; count = 1
                 ; reveal = true
                 ; optional = false
+                ; shuffle = true
+                ; by_controller = false
                 }))
     }
   in
@@ -2768,7 +2825,7 @@ let%expect_test "M2 & L4: validator honesty downgrades, forbidden Gifts, list ca
     both_in_gy;
   [%expect
     {|
-    dg_sac=true dg_disc=true dg_nested=true dg_targeted=true dg_addlife=true rej_gifts=true rej_extra_kw=true rej_lord_kw=true t1_can=false t2_can=true c1_can=false c2_can=true both_gy=true
+    dg_sac=false dg_disc=false dg_nested=true dg_targeted=false dg_addlife=true rej_gifts=true rej_extra_kw=true rej_lord_kw=true t1_can=false t2_can=true c1_can=false c2_can=true both_gy=true
     |}]
 ;;
 
@@ -2810,7 +2867,7 @@ let%expect_test "M4 & L1: Continuous_grant subtype matching across Artifact_crea
   let pw_def =
     { (Dsl.Card_def.default ~name:"Synthetic Planeswalker" ~coverage:Full) with
       is_planeswalker = true
-    ; statics = [ Enters_with_counters (Loyalty, 4) ]
+    ; statics = [ Entry (Counters (Loyalty, Const 4)) ]
     }
   in
   let destroy_art_def =
@@ -3322,7 +3379,7 @@ let%expect_test "M-NEW-3: Instant-speed targeted Flashback (Ancient Grudge) + CR
     |}]
 ;;
 
-let%expect_test "M-NEW-4: residual auto-pick honesty downgrades and forbidden card-specific \
+let%expect_test "M-NEW-4: interactive payment, token and untap choices and forbidden card-specific \
                  Mana_ability_spec variants"
   =
   let is_downgraded oracle def =
@@ -3339,8 +3396,8 @@ let%expect_test "M-NEW-4: residual auto-pick honesty downgrades and forbidden ca
     | Error errs -> failwithf "Expected Ok full, got Error: %s" (String.concat ~sep:"; " errs) ()
   in
   let o_counter = mk_oracle ~name:"Mana Leak Test" ~types:[ Instant ] () in
-  let dg_unless_pay =
-    is_downgraded
+  let full_unless_pay =
+    stays_full
       o_counter
       { (Dsl.Card_def.default ~name:"Mana Leak Test" ~coverage:Full) with
         spell =
@@ -3370,33 +3427,33 @@ let%expect_test "M-NEW-4: residual auto-pick honesty downgrades and forbidden ca
     }
   in
   let o_tok = mk_oracle ~name:"Give Token Test" ~types:[ Sorcery ] () in
-  let dg_for_opp =
-    is_downgraded
+  let full_for_opp =
+    stays_full
       o_tok
       { (Dsl.Card_def.default ~name:"Give Token Test" ~coverage:Full) with
         spell =
           Resolve
             (Core
                (Create_token
-                  { who = Target (`Player Player_rel.Opponent); token = tok; count = Const 1 }))
+                  { who = Target (`Player Player_rel.Opponent); tokens = `Batch [ tok ]; count = Const 1 }))
       }
   in
   let full_for_self =
     stays_full
       o_tok
       { (Dsl.Card_def.default ~name:"Give Token Test" ~coverage:Full) with
-        spell = Resolve (Core (Create_token { who = Controller; token = tok; count = Const 1 }))
+        spell = Resolve (Core (Create_token { who = Controller; tokens = `Batch [ tok ]; count = Const 1 }))
       }
   in
   let o_untap = mk_oracle ~name:"Frantic Untap Test" ~types:[ Instant ] () in
-  let dg_untap =
-    is_downgraded
+  let full_untap =
+    stays_full
       o_untap
       { (Dsl.Card_def.default ~name:"Frantic Untap Test" ~coverage:Full) with
         spell =
           Resolve
             (Core
-               (Tap_or_untap
+               (Set_status
                   { target = Matching (Has_type Land); action = `Untap; up_to = Some 2 }))
       }
   in
@@ -3427,13 +3484,13 @@ let%expect_test "M-NEW-4: residual auto-pick honesty downgrades and forbidden ca
          })
   in
   printf
-    "dg_unless=%b full_hard=%b dg_opp_tok=%b full_self_tok=%b dg_untap=%b dg_sac_tok=%b \
+    "full_unless=%b full_hard=%b full_opp_tok=%b full_self_tok=%b full_untap=%b dg_sac_tok=%b \
      rej_orchard=%b rej_moonsnare=%b rej_river=%b rej_spire=%b\n"
-    dg_unless_pay
+    full_unless_pay
     full_hard_counter
-    dg_for_opp
+    full_for_opp
     full_for_self
-    dg_untap
+    full_untap
     dg_sac_tok
     (rej_mana Forbidden_orchard)
     (rej_mana Vivi_power_mana)
@@ -3441,7 +3498,7 @@ let%expect_test "M-NEW-4: residual auto-pick honesty downgrades and forbidden ca
     (rej_mana Spire_of_industry);
   [%expect
     {|
-    dg_unless=true full_hard=true dg_opp_tok=true full_self_tok=true dg_untap=true dg_sac_tok=true rej_orchard=true rej_moonsnare=true rej_river=true rej_spire=true
+    full_unless=true full_hard=true full_opp_tok=true full_self_tok=true full_untap=true dg_sac_tok=false rej_orchard=true rej_moonsnare=true rej_river=true rej_spire=true
     |}]
 ;;
 
@@ -3464,7 +3521,16 @@ let%expect_test "M-NEW-5: shock/bolt ETB, Delve/Retrace/Soulbond/targeted Storm,
     | Error _ -> false
     | Ok (validated, warnings) ->
       let extra_defs = String.Map.singleton validated.name validated in
-      let deck : Deck.t = { name = "ETB"; commander = oracle; mainboard = []; primer = "" } in
+      let deck : Deck.t =
+        { name = "ETB"
+        ; commander = oracle
+        ; partner = None
+        ; attractions = []
+        ; wishboard = []
+        ; mainboard = []
+        ; primer = ""
+        }
+      in
       let report = Dsl.Coverage_report.compute ~extra_defs [ Seat_0, deck ] in
       List.is_empty warnings && report.full_cards = 1 && List.is_empty report.partial_entries
   in
@@ -3522,8 +3588,8 @@ let%expect_test "M-NEW-5: shock/bolt ETB, Delve/Retrace/Soulbond/targeted Storm,
       }
   in
   let o_storm = mk_oracle ~name:"Storm Test" ~types:[ Sorcery ] () in
-  let dg_targeted_storm =
-    is_downgraded
+  let full_targeted_storm =
+    payment_is_full
       o_storm
       { (Dsl.Card_def.default ~name:"Storm Test" ~coverage:Full) with
         extra_keywords = [ Storm ]
@@ -3561,7 +3627,7 @@ let%expect_test "M-NEW-5: shock/bolt ETB, Delve/Retrace/Soulbond/targeted Storm,
     is_downgraded
       o_perm
       { (Dsl.Card_def.default ~name:"Static Test" ~coverage:Full) with
-        statics = [ Enters_under_opp_control ]
+        statics = [ (Entry Under_opponent_control) ]
       }
   in
   let rej_eff eff =
@@ -3577,7 +3643,7 @@ let%expect_test "M-NEW-5: shock/bolt ETB, Delve/Retrace/Soulbond/targeted Storm,
          { (Dsl.Card_def.default ~name:"Static Test" ~coverage:Full) with statics = [ st ] })
   in
   printf
-    "full_shock=%b full_bolt_mdfc=%b dg_delve=%b dg_retrace=%b dg_soulbond=%b dg_tgt_storm=%b \
+    "full_shock=%b full_bolt_mdfc=%b dg_delve=%b dg_retrace=%b dg_soulbond=%b full_tgt_storm=%b \
      full_untgt_storm=%b dg_exchange=%b dg_enters_opp=%b rej_donate=%b rej_draw=%b rej_urza=%b \
      rej_mirror=%b rej_prevent=%b\n"
     full_shock
@@ -3585,7 +3651,7 @@ let%expect_test "M-NEW-5: shock/bolt ETB, Delve/Retrace/Soulbond/targeted Storm,
     dg_delve
     dg_retrace
     dg_soulbond
-    dg_targeted_storm
+    full_targeted_storm
     full_untargeted_storm
     dg_exchange
     dg_enters_opp
@@ -3596,7 +3662,7 @@ let%expect_test "M-NEW-5: shock/bolt ETB, Delve/Retrace/Soulbond/targeted Storm,
     (rej_static (Special Prevent_damage_and_donate));
   [%expect
     {|
-    full_shock=true full_bolt_mdfc=true dg_delve=true dg_retrace=true dg_soulbond=true dg_tgt_storm=true full_untgt_storm=true dg_exchange=true dg_enters_opp=true rej_donate=true rej_draw=true rej_urza=true rej_mirror=true rej_prevent=true
+    full_shock=true full_bolt_mdfc=true dg_delve=true dg_retrace=true dg_soulbond=true full_tgt_storm=true full_untgt_storm=true dg_exchange=true dg_enters_opp=true rej_donate=true rej_draw=true rej_urza=true rej_mirror=true rej_prevent=true
     |}]
 ;;
 

@@ -1,0 +1,100 @@
+// We put spells on your spells so you could cast spells while casting spells — Codie, Ravenous Codex (5C Prepare & Magecraft, Archidekt 29117778)
+
+Commander:
+1 Codie, Ravenous Codex
+
+Deck:
+1 Adventurer's Inn
+1 Aeve, Progenitor Ooze
+1 Arcane Signet
+1 Ashling, Flame Dancer
+1 Biblioplex Tomekeeper
+1 Blazing Firesinger // Seething Song
+1 Bloom Tender
+1 Blossom-Blessed Angel // Seed Suture
+1 Campus Composer // Aqueous Aria
+1 Capital City
+1 Cheerful Osteomancer // Raise Dead
+1 Chromatic Lantern
+1 Chromatic Orrery
+1 Clever Lumimancer
+1 Coalition Victory
+1 Command Tower
+1 Crossroads Village
+1 Crystal Quarry
+1 Defacing Duskmage // Vandal's Edit
+1 Demonic Tutor
+1 Dirgur Focusmage // Braingeyser
+1 Diviner of Victory // Unwind History
+1 Dragonsguard Elite
+1 Elite Interceptor // Rejoinder
+1 Emeritus of Conflict // Lightning Bolt
+1 Emeritus of Woe // Demonic Tutor
+1 Exotic Orchard
+1 Extus, Oriq Overlord // Awaken the Blood Avatar
+2 Forest
+1 Glamdring, Foe-hammer // Gleam of Death
+1 Goblin Glasswright // Craft with Pride
+1 Gohn, Town of Ruin
+1 Gongaga, Reactor Town
+1 Grapeshot
+1 Grave Researcher // Reanimate
+1 Guadosalam, Farplane Gateway
+1 Hexhaven Dueling Arena
+1 Horizon Explorer
+1 Humility
+1 Infirmary Healer // Stream of Life
+1 Insomnia, Crown City
+1 Ishgard, the Holy See // Faith & Grief
+2 Island
+1 Jadzi, Oracle of Arcavios // Journey to the Oracle
+1 Kellan, the Kid
+1 Leech Collector // Bloodletting
+1 Leonin Lightscribe
+1 Leyline of the Guildpact
+1 Lightning Greaves
+1 Lindblum, Industrial Regency // Mage Siege
+1 Lluwen, Exchange Student // Pest Friend
+1 Maelstrom Artisan // Rocket Volley
+1 Midgar, City of Mako // Reactor Raid
+2 Mountain
+1 Naktamun Lorespinner // Wheel of Fortune
+1 Pigment Wrangler // Striking Palette
+2 Plains
+1 Prismari, the Inspiration
+1 Professor Onyx
+1 Pyre Rhymer // Molten Tide
+1 Rabanastre, Royal City
+1 Ral, Storm Conduit
+1 Reliquary Tower
+1 Rhystic Study
+1 Scheming Silvertongue // Sign in Blood
+1 Sedgemoor Witch
+1 Sharlayan, Nation of Scholars
+1 Skycoach Conductor // All Aboard
+1 Skycoach Waypoint
+1 Sol Ring
+1 Spell Satchel
+1 Spelunking
+1 Spiritcall Enthusiast // Scrollboost
+1 Starting Town
+1 Stensian Sanguinist // Exsanguinate
+1 Stingerquill Voxmancer // Vicious Verse
+1 Storm Skreelix
+1 Storm-Kiln Artist
+1 Stormcatch Mentor
+2 Swamp
+1 Swiftfoot Boots
+1 Tendrils of Agony
+1 The Gold Saucer
+1 The Wandering Minstrel
+1 Thunderclap Drake
+1 Timeless Lotus
+1 Treno, Dark City
+1 Twinning Staff
+1 Veyran, Voice of Duality
+1 Warp Speed
+1 Witherbloom Apprentice
+1 Witherbloom Pledgemage
+1 Wizards of Thay
+1 Zaffai, Thunder Conductor

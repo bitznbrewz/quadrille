@@ -41,6 +41,21 @@ opam exec --switch=oxcaml -- dune exec quadrille -- pod sim -n 20 -concurrency 4
 opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
   -pod-file data/playgroup_pod.json -seed 79000 -n 4 -max-turns 24 -no-talk -verify-replays
 
+# Seat the Jenny Flint and Madame Vastra preset in a local playgroup game
+opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
+  -pod-file data/playgroup_pod.json -deck-file decks/lesbian_mukbang.txt \
+  -catalog catalogs/edh_staples.sexp -seed 3000 -n 1 -no-talk -verify-replays
+
+# Run four local games with the five-color Codie preset and verify every replay
+opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
+  -pod-file data/playgroup_pod.json -deck-file decks/codie_ravenous_codex.txt \
+  -catalog catalogs/edh_staples.sexp -seed 29117778 -n 4 -max-turns 24 -no-talk -verify-replays
+
+# Play Myra with the optional Rule 0 wishboard
+opam exec --switch=oxcaml -- dune exec quadrille -- pod sim -allow-wishboard \
+  -pod-file data/playgroup_pod.json -deck-file decks/circus_of_value.txt \
+  -catalog catalogs/edh_staples.sexp -seed 29165419 -n 4 -max-turns 24 -no-talk -verify-replays
+
 # Check the four guild decks against live Scryfall, then run the exported pod offline
 python3 tools/verify_guild_decks.py --write-pod /tmp/quadrille-guilds.json
 opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
@@ -70,7 +85,15 @@ opam exec --switch=oxcaml -- dune exec quadrille -- pod agent -host 127.0.0.1 -p
 
 New rules-enforced games and `pod serve` require a built-in or validated definition for every card. The synthetic sample pod includes approximations, so use the playgroup file above for strict play. The lobby lets you compile missing cards before starting. `pod sim` and Refine report the names of cards that use approximate rules.
 
-Compiled card overlays require `schema_version = 5`. Recompile overlays from version 4 or earlier. If the server reports an incompatible `cr_dsl_overlay.sexp`, move that cache aside before restarting, then recompile the affected cards in the lobby. Replays and saved sessions without embedded overlays use the same file format. Changes to decision options or event descriptions can still affect verification of older replays.
+Compiled card overlays require `schema_version = 8`. Recompile overlays from version 7 or earlier. If the server reports an incompatible `cr_dsl_overlay.sexp`, move that cache aside before restarting, then recompile the affected cards in the lobby. Replays and saved sessions without embedded overlays use the same file format. Changes to decision options or event descriptions can still affect verification of older replays.
+
+The [Jenny Flint and Madame Vastra preset](decks/lesbian_mukbang.txt) has two commanders and 98 mainboard cards. Put both names on separate lines in the Commander section. Pod JSON uses one `commander` object and an optional `partner` object. Include each commander's front-face `subtypes` for Background and Doctor's companion pairs. The rules engine combines color identities and tracks each physical commander's casts and combat damage separately. Binary seat clients need `commander.join_seat` version 6.
+
+The [Codie, Ravenous Codex preset](decks/codie_ravenous_codex.txt) has one commander and 99 mainboard cards. In Rules-Enforced mode, a `PREPARED` badge shows that a creature has a spell ready. Hover over the creature to see the spell name. When `CAST` appears, select the creature to cast the spell or choose between casting and activating its other abilities. The creature stays on the battlefield. Only the spell goes on the stack.
+
+The [Myra the Magnificent preset](decks/circus_of_value.txt) includes a separate 22-card Attraction deck and a 23-card Rule 0 wishboard. In Rules-Enforced mode, include a Wish in the starting deck to enable the `Sideboard:` or `Wishboard:` section. Both `pod sim` and `pod serve` reject sideboards by default. Use `-allow-wishboard` to opt in. The [rules notes](docs/circus-of-value.md) cover the visit roll, private choices and the two cards with unsupported sticker placement.
+
+The server embeds card and face metadata for all three presets for offline play. Cached and online printings take precedence except for the Attraction variants pinned in [preset_attractions.json](data/preset_attractions.json). To verify the bundled fields against the [catalog audit snapshot](docs/catalog-audit/full-audit.md), run `python3 tools/export_preset_oracle.py --check` with the bulk file at `data/oracle-cards.jsonl.gz`. Add future offline decks to `PRESETS` in that script and run it without `--check` to regenerate the file.
 
 Sparky compiles `Core_effect` instructions and portable statics, including `Continuous_grant`. The validator rejects built-in-only effects and statics on either face. The [registry audit](docs/rules-audit/backlog.md#use-the-types-to-choose-a-batch) lists the cards that exercise each instruction.
 

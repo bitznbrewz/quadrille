@@ -14,14 +14,17 @@ val queue_trigger
   -> controller:Seat.t
   -> label:string
   -> ?subject:Action.Target.t option
-  -> ?storm_spell:stack_item
+  -> ?linked:ability_source list
+  -> ?event_spell:(stack_item * Cr_keyword.t option)
   -> ?intervening_if:Cr_card_dsl.Trigger_condition.t
   -> ?trigger_amount:int
   -> ?affected_seat:Seat.t option
   -> ?optional_payment:Cr_card_dsl.Trigger_payment.t option
   -> ?is_chapter:bool
   -> ?triggered_by_trigger:bool
-  -> ?delay:(Dsl.Trigger_event.step * Player_rel.t * Zone.t option)
+  -> ?ability_index:int
+  -> ?delay:(Dsl.Core_effect.delayed_event * Player_rel.t * Zone.t option)
+  -> ?extra_combat:bool
   -> ?source_visit:ability_source
   -> Cr_card_dsl.Effect.t
   -> unit
@@ -59,7 +62,7 @@ val expire_effects : t -> f:(Cr_layers.Continuous_effect.t -> bool) -> unit
 
 (** Schedule only directly phased permanents. Indirect attachments return
     with their host, and control is reconciled after the simultaneous event. *)
-val phase_out : t -> controller:Seat.t -> Ids.Card_instance_id.t list -> unit
+val phase_out : ?until_visit:(Timestamp.t * int) -> t -> controller:Seat.t -> Ids.Card_instance_id.t list -> unit
 val phase_in_at_untap : t -> Seat.t -> unit
 
 val apply_entry_control : t -> Cr_object.t -> unit
@@ -81,17 +84,28 @@ val enter_battlefield_object
 val enter_battlefield_together
   : t -> ?force_tapped:bool -> (Cr_object.t * Seat.t) list -> unit
 
+(** Noncast entry from another zone. An Aura's controller chooses
+    what it enchants without targeting. *)
+val put_permanent_under_control : t -> controller:Seat.t -> Cr_object.t -> unit
+
 val condition_holds : t -> pending_trigger -> bool
 
 val fire_untap : t -> Cr_object.t -> unit
+val fire_sacrificed : t -> before:Evaluated_characteristics.t Ids.Card_instance_id.Map.t -> Cr_object.t -> unit
+val suspended : t -> Cr_object.t -> bool
+val remove_counters : t -> Cr_object.t -> Counter_kind.t -> int -> int
 val add_counters : t -> Cr_object.t list -> Counter_kind.t -> int -> unit
 val fire_step : t -> Cr_card_dsl.Trigger_event.step -> unit
-val fire_spell : t -> caster:Seat.t -> is_copy:bool -> Cr_card_dsl.Cast_plan.t -> unit
+val fire_spell : t -> item:stack_item -> spent:int -> int
+val roll_die : t -> roller:Seat.t -> visit:bool -> sides:int -> unit
+val fire_library_action : t -> controller:Seat.t -> surveil:bool -> unit
+val fire_blocks : t -> Action.Block_assignment.t list -> unit
 val fire_attacks : t -> controller:Seat.t -> Action.Attack_assignment.t list -> unit
 
 (** Move a group after collecting any commander replacements. Schedule subsequent
     instructions on the continuation stack. Use for moves into a hand or library. *)
-val move_cards : t -> ?to_top:bool -> ?is_cost:bool -> (Cr_object.t * Zone.t) list -> unit
+val move_cards
+  : t -> ?to_top:bool -> ?is_cost:bool -> ?order_graveyard:bool -> (Cr_object.t * Zone.t) list -> unit
 
 (** Split publicly revealed library cards between hand and graveyard. Collect
     actual commander replacements and graveyard orders before the group moves. *)
@@ -110,7 +124,8 @@ val move_object_to_zone
   -> Zone.t
 
 val create_token : t -> controller:Seat.t -> Cr_card_dsl.Token_spec.t -> Cr_object.t
-val create_token_copy : t -> controller:Seat.t -> Printed_characteristics.t -> Cr_object.t
+val token_face : Cr_card_dsl.Token_spec.t -> Effect_frame.token
+val enter_tokens : t -> controller:Seat.t -> Effect_frame.token list -> Cr_object.t list
 val gain_life : t -> Seat.t -> int -> reason:string -> unit
 
 val lose_life
@@ -132,10 +147,20 @@ val draw_cards : t -> Seat.t -> int -> unit
 val damage_side_effects : t -> Cr_replacement.Side_effect.t list -> unit
 
 (** The amount a single creature received from all sources in one event. *)
+val trigger_player_damage
+  :  t
+  -> eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t
+  -> Seat.t
+  -> (Ids.Card_instance_id.t * int) list
+  -> unit
+
 val trigger_creature_damage : t -> is_combat:bool -> Ids.Card_instance_id.t -> int -> unit
 
 (** One recipient's actual damage after prevention. The caller applies
     lifelink once per source across the simultaneous damage event. *)
+val trigger_source_damage
+  : t -> is_combat:bool -> Cr_object.t * Evaluated_characteristics.t -> int -> unit
+
 val deal_damage
   :  t
   -> source_id:Ids.Card_instance_id.t option
@@ -149,8 +174,7 @@ val deal_damage
   -> ?on_prevented:(Cr_replacement.Side_effect.t list -> unit)
   -> ?damage_source:(Cr_object.t * Evaluated_characteristics.t)
   -> ?on_creature_damage:(Ids.Card_instance_id.t -> int -> unit)
-  -> ?is_commander:bool
-  -> ?commander_owner:Seat.t
+  -> ?on_source_damage:(Cr_object.t * Evaluated_characteristics.t -> int -> unit)
   -> unit
   -> int
 
@@ -162,11 +186,11 @@ val mill : t -> Ids.Card_instance_id.t list -> unit
 
 val sacrifice_together : t -> Cr_object.t list -> unit
 
-(** Returns true if a graveyard order suspended this activation. *)
+(** Returns true if a graveyard order suspended this activation or cast. *)
 val prepare_sacrifice_cost
   :  t
   -> source_name:string
-  -> Stack_frame.activation
+  -> Zone_frame.cost
   -> Cr_object.t list
   -> bool
 

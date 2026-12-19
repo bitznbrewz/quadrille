@@ -22,6 +22,7 @@ let check_front (oracle : Card.Oracle_card.t) actual =
   let expected =
     List.map entry.subtypes ~f:(function
       | "Equipment" -> Subtype.Equipment
+      | "Book" -> Subtype.Book
       | name -> Creature_type name)
   in
   if not (List.equal Subtype.equal expected actual)
@@ -51,7 +52,7 @@ let%test_unit "CR 205.3m, 302.3 — registered creature fronts, pod cards and co
           let t = engine () in
           let o = I.put_on_battlefield t ~owner:Seat_0 oracle in
           check_front oracle (eval t o).subtypes)));
-  [%test_eq: int] 174 !checked;
+  [%test_eq: int] 270 !checked;
   (* Also check the actual objects created at game setup, before battlefield entry can
      repair a missing subtype in the command zone, hand or library. *)
   let t = engine () in

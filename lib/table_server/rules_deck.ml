@@ -3,6 +3,7 @@ open Async
 open Quadrille_table
 module P_card = Quadrille_protocol.Card
 module Metadata = Quadrille_core.Card_metadata
+module Deck = Quadrille_rules.Deck
 
 type prepared_deck =
   { deck : Quadrille_rules.Deck.t
@@ -126,20 +127,22 @@ let of_card_refs
       ~name
       ?(primer = "")
       ~(commanders : Card_ref.t list)
+      ?(attractions = [])
+      ?(wishboard = [])
       ~(mainboard : Card_ref.t list)
       ()
   : (prepared_deck, string) Result.t
   =
   match commanders with
   | [] -> Error "Deck must specify a commander"
-  | _ :: _ :: _ -> Error "Multiple commanders are not supported by the rules engine"
-  | [ primary_cmd ] ->
+  | _ :: _ :: _ :: _ -> Error "Multiple commanders are limited to two"
+  | primary_cmd :: rest ->
     let open Result.Let_syntax in
     (* Token status does not survive lowering to Oracle_card. Scryfall
        references can carry only the layout, with [is_token] unset. *)
     let%bind () =
       match
-        List.find (primary_cmd :: mainboard) ~f:(fun card ->
+        List.find (commanders @ mainboard @ attractions @ wishboard) ~f:(fun card ->
           card.is_token
           || String.equal card.layout "token"
           || String.equal card.layout "double_faced_token"
@@ -150,12 +153,18 @@ let of_card_refs
         Error (sprintf "%s is a token and cannot be in a deck (CR 108.2b)" card.name)
     in
     let commander = card_ref_to_enriched_oracle primary_cmd in
-    let type_line =
-      match primary_cmd.faces with
-      | front :: _ -> front.type_line
-      | [] -> primary_cmd.type_line
+    let front_type (c : Card_ref.t) =
+      let type_line = match c.faces with front :: _ -> front.type_line | [] -> c.type_line in
+      Metadata.Type_line.parse (Metadata.front_face_name type_line)
     in
-    let tl = Metadata.Type_line.parse (Metadata.front_face_name type_line) in
+    let tl = front_type primary_cmd in
+    let partner =
+      Option.map (List.hd rest) ~f:(fun other ->
+        { Deck.card = card_ref_to_enriched_oracle other
+        ; primary_subtypes = tl.subtypes
+        ; subtypes = (front_type other).subtypes
+        })
+    in
     let metadata =
       Metadata.make
         ~name:commander.name
@@ -168,20 +177,27 @@ let of_card_refs
         ()
     in
     let mainboard_oracles = List.map mainboard ~f:card_ref_to_enriched_oracle in
-    let deck_primer =
-      let trimmed = String.strip primer in
-      if String.is_empty trimmed
-      then sprintf "Commander deck led by %s." commander.name
-      else trimmed
+    let deck : Deck.t =
+      { name
+      ; commander
+      ; partner
+      ; mainboard = mainboard_oracles
+      ; attractions = List.map attractions ~f:card_ref_to_enriched_oracle
+      ; wishboard = List.map wishboard ~f:card_ref_to_enriched_oracle
+      ; primer = String.strip primer
+      }
     in
-    let deck : Quadrille_rules.Deck.t =
-      { name; commander; mainboard = mainboard_oracles; primer = deck_primer }
+    let commander_name = Deck.commander_name deck in
+    let deck =
+      if String.is_empty deck.primer
+      then { deck with primer = sprintf "Commander deck led by %s." commander_name }
+      else deck
     in
     (match Quadrille_rules.Deck.validate_imported_deck ~commander:metadata deck with
      | Error err -> Error err
      | Ok () ->
-       let card_art = build_art_map (commanders @ mainboard) in
-       Ok { deck; card_art; commander_name = commander.name; deck_name = name })
+       let card_art = build_art_map (commanders @ mainboard @ attractions @ wishboard) in
+       Ok { deck; card_art; commander_name; deck_name = name })
 ;;
 
 let of_preset ~scryfall (preset : Bot_decks.Preset.t)
@@ -193,8 +209,7 @@ let of_preset ~scryfall (preset : Bot_decks.Preset.t)
      | Error err -> return (Error err)
      | Ok () ->
        let fallback_cards =
-         Bot_decks.oracle_card_to_card_ref deck.commander
-         :: List.map deck.mainboard ~f:Bot_decks.oracle_card_to_card_ref
+         List.map (Deck.cards deck) ~f:Bot_decks.oracle_card_to_card_ref
        in
        let%map card_art =
          match%map Bot_decks.resolve_preset ~scryfall preset with
@@ -206,14 +221,21 @@ let of_preset ~scryfall (preset : Bot_decks.Preset.t)
        Ok
          { deck
          ; card_art
-         ; commander_name = deck.commander.name
+         ; commander_name = Deck.commander_name deck
          ; deck_name = deck.name
          })
   | `Text_deck text ->
-    (match%map Scryfall.resolve_decklist ~allow_sideboard:false scryfall text with
+    (match%map Scryfall.resolve_sections ~auxiliary:`Rules scryfall text with
      | Error err -> Error (Error.to_string_hum err)
-     | Ok (commanders, mainboard, _warnings) ->
-       of_card_refs ~name:preset.name ~primer:preset.primer ~commanders ~mainboard ())
+     | Ok (commanders, mainboard, attractions, wishboard, _warnings) ->
+       of_card_refs
+         ~name:preset.name
+         ~primer:preset.primer
+         ~commanders
+         ~mainboard
+         ~attractions
+         ~wishboard
+         ())
 ;;
 
 let lookup_card_ref
@@ -292,4 +314,9 @@ let lookup_face_ref ~art_by_name ~physical (active : P_card.Oracle_card.t) =
     ; is_land = P_card.Oracle_card.is_land active
     ; is_permanent = P_card.Oracle_card.is_permanent active
     })
+;;
+
+let preview_cards (prepared : prepared_deck) =
+  let lookup = lookup_card_ref ~art_by_name:prepared.card_art in
+  List.map (Deck.commanders prepared.deck) ~f:lookup, List.map prepared.deck.mainboard ~f:lookup
 ;;

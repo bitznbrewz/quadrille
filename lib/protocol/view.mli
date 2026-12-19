@@ -39,8 +39,10 @@ module Public_player_summary : sig
     ; library_count : int
     ; graveyard_top : string list
     ; command_zone : Hand_card_view.t list
-    ; commander_casts : int
-    ; commander_damage_taken : (Seat.t * int) list
+    ; commander_casts : (string * int) list
+    ; emblems : string list
+    ; rules_status : Quadrille_core.Rules_view.player_status option [@yojson.default None] [@sexp.default None]
+    ; commander_damage_taken : (Seat.t * string * int) list
     ; open_mana_sources : int
     }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]

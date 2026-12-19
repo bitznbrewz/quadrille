@@ -72,6 +72,9 @@ let position t (top : stack_item) (tr : pending_trigger) =
         :: mana.g
         :: mana.c
         :: List.length p.library
+        :: List.length p.attraction_deck
+        :: List.length p.wishboard
+        :: p.tickets
         :: p.experience_counters
         :: p.rad_counters
         :: remaining ))

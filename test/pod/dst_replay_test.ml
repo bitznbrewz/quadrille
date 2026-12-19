@@ -729,7 +729,7 @@ let%expect_test "Replay_journal: multi-turn DST record-and-replay with runtime-c
     @ custom_oracles
   in
   let deck : Deck.t =
-    { name = "DST Extra Defs Deck"; commander = cmd; mainboard; primer = "DST" }
+    { name = "DST Extra Defs Deck"; commander = cmd; partner = None; attractions = []; wishboard = []; mainboard; primer = "DST" }
   in
   let decks = [ Seat.Seat_0, deck; Seat.Seat_1, deck ] in
   let run_recorded_game ~game_id ~seed ~max_turns ~extra_defs_list ~extra_defs_map ~decks
@@ -770,7 +770,7 @@ let%expect_test "Replay_journal: multi-turn DST record-and-replay with runtime-c
               List.filter_mapi choices ~f:(fun i ch ->
                 match ch with
                 | Action.Legal_choice.Pass -> None
-                | Play_land _ | Cast_spell _ -> Some i)
+                | Play_land _ | Cast_spell _ | Special_action _ -> Some i)
             in
             (match non_pass with
              | [] -> Action.Pass { standing_yield = None }

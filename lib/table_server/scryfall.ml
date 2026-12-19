@@ -178,6 +178,17 @@ let card_ref_of_scryfall_json json =
       }
 ;;
 
+let preset_oracle =
+  lazy (
+    Yojson.Safe.from_string Quadrille_rules.Preset_oracle.json
+    |> Yojson.Safe.Util.to_list
+    |> List.fold ~init:String.Map.empty ~f:(fun acc json ->
+      let card = card_ref_of_scryfall_json json |> Or_error.ok_exn in
+      let front = Quadrille_core.Card_metadata.front_face_name card.name in
+      Map.set (Map.set acc ~key:(cache_key front) ~data:card)
+        ~key:(cache_key card.name) ~data:card))
+;;
+
 let cache_path t name =
   Filename.concat t.cache_dir (normalize_key name ^ ".json")
 ;;
@@ -321,7 +332,7 @@ let chunk_list lst ~size =
   loop [] lst
 ;;
 
-let resolve_names t names =
+let resolve_remote_names t names =
   let unique =
     List.map names ~f:String.strip
     |> List.filter ~f:(fun s -> not (String.is_empty s))
@@ -371,18 +382,46 @@ let resolve_names t names =
       List.filter_map unique ~f:(fun name ->
         let k = cache_key name in
         let front_k = cache_key (Quadrille_core.Card_metadata.front_face_name name) in
-        if Map.mem resolved k || Map.mem resolved front_k
+        if Map.mem resolved k || Map.mem resolved front_k || Map.mem (force preset_oracle) front_k
         then None
         else Some (sprintf "Card not found on Scryfall (using plain text): %s" name))
     in
     resolved, warnings @ missing_warnings
 ;;
 
+(* Keep the cached/online printing (including art) when available. A
+   bundled preset can still be loaded into a fully typed rules game
+   without network access, on both decklist and individual lookup paths. *)
+let resolve_names t names =
+  let%map resolved, warnings = resolve_remote_names t names in
+  let cards =
+    List.fold names ~init:resolved ~f:(fun cards name ->
+      let key = cache_key name in
+      let front = cache_key (Quadrille_core.Card_metadata.front_face_name name) in
+      (* A different Unfinity printing can have different lights. Never show a randomly
+         resolved variant while playing the pinned one. *)
+      let pinned = not (List.is_empty (Quadrille_rules.Deck.attraction_lights front)) in
+      if not pinned && (Map.mem cards key || Map.mem cards front) then cards
+      else
+        match Map.find (force preset_oracle) front with
+        | None -> cards
+        | Some card -> Map.set (Map.set cards ~key ~data:card) ~key:front ~data:card)
+  in
+  cards, warnings
+;;
+
 let max_decklist_cards = 250
 let max_decklist_unique_cards = 150
 
 let check_decklist_bounds (deck : Quadrille_core.Decklist.t) : unit Or_error.t =
-  let unique_count = List.length (Quadrille_core.Decklist.unique_names deck) in
+  let all_entries =
+    deck.commanders @ deck.mainboard @ deck.attractions @ deck.sideboard
+  in
+  let unique_count =
+    List.map all_entries ~f:(fun entry -> entry.name)
+    |> List.dedup_and_sort ~compare:String.Caseless.compare
+    |> List.length
+  in
   if unique_count > max_decklist_unique_cards
   then
     Or_error.errorf
@@ -390,7 +429,6 @@ let check_decklist_bounds (deck : Quadrille_core.Decklist.t) : unit Or_error.t =
       max_decklist_unique_cards
       unique_count
   else (
-    let all_entries = deck.commanders @ deck.mainboard in
     List.fold_result all_entries ~init:0 ~f:(fun acc (e : Quadrille_core.Decklist.Entry.t) ->
       let q = Int.max 1 e.quantity in
       if q > max_decklist_cards || acc > max_decklist_cards - q
@@ -402,18 +440,32 @@ let check_decklist_bounds (deck : Quadrille_core.Decklist.t) : unit Or_error.t =
     |> Or_error.ignore_m)
 ;;
 
-let resolve_decklist ?(allow_sideboard = true) t decklist_text =
+let resolve_sections ~auxiliary t decklist_text =
+  let accepts_sideboard deck =
+    match auxiliary with
+    | `Ignore -> true
+    | `Reject -> false
+    | `Rules -> Quadrille_rules.Deck_support.wishboard_enabled deck
+  in
   match Quadrille_core.Decklist.of_string decklist_text with
   | Error err -> Deferred.Or_error.fail err
-  | Ok deck when not allow_sideboard && not (List.is_empty deck.sideboard) ->
+  | Ok deck when not (List.is_empty deck.sideboard || accepts_sideboard deck) ->
     return
       (Or_error.error_string
          "Rules imports do not support a sideboard, maybeboard or outside-game companion")
   | Ok deck ->
+    let deck =
+      match auxiliary with
+      | `Rules -> deck
+      | `Ignore | `Reject -> { deck with attractions = []; sideboard = [] }
+    in
     (match check_decklist_bounds deck with
      | Error err -> Deferred.Or_error.fail err
      | Ok () ->
-       let all_names = Quadrille_core.Decklist.unique_names deck in
+       let all_names =
+         Quadrille_core.Decklist.unique_names deck
+         @ List.map (deck.attractions @ deck.sideboard) ~f:(fun entry -> entry.name)
+       in
        let%map resolved_map, resolve_warnings = resolve_names t all_names in
        let lookup name =
          let k = cache_key name in
@@ -429,7 +481,19 @@ let resolve_decklist ?(allow_sideboard = true) t decklist_text =
        in
        let commanders = expand deck.commanders in
        let mainboard = expand deck.mainboard in
-       Ok (commanders, mainboard, deck.warnings @ resolve_warnings))
+       Ok
+         ( commanders
+         , mainboard
+         , expand deck.attractions
+         , expand deck.sideboard
+         , deck.warnings @ resolve_warnings ))
+;;
+
+let resolve_decklist ?(allow_sideboard = true) t text =
+  let auxiliary = if allow_sideboard then `Ignore else `Reject in
+  let%map result = resolve_sections ~auxiliary t text in
+  Or_error.map result ~f:(fun (commanders, mainboard, _, _, warnings) ->
+    commanders, mainboard, warnings)
 ;;
 
 let sanitize_scryfall_id raw =

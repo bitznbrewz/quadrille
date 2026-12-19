@@ -33,6 +33,20 @@ module Callbacks = struct
     }
 end
 
+(* Coverage and compilation include auxiliary cards. Brackets and the manual table preview
+   continue to use only the starting Commander deck. *)
+let coverage_cards (room : room) seat commanders mainboard =
+  let auxiliary =
+    match Array.get room.rules_lobby_decks seat with
+    | None -> []
+    | Some prepared ->
+      List.map
+        (prepared.deck.attractions @ prepared.deck.wishboard)
+        ~f:(Rules_deck.lookup_card_ref ~art_by_name:prepared.card_art)
+  in
+  commanders @ mainboard @ auxiliary
+;;
+
 let resolve_bot_deck (t : manager_state) (deck : Protocol.Bot_deck_source.t) =
   match deck with
   | Protocol.Bot_deck_source.Preset { preset_id } ->
@@ -47,16 +61,8 @@ let resolve_bot_deck (t : manager_state) (deck : Protocol.Bot_deck_source.t) =
     (match%map Scryfall.resolve_decklist t.scryfall decklist_text with
      | Error err -> Error err
      | Ok (commanders, mainboard, _warnings) ->
-       let commander_name =
-         match commanders with
-         | first :: _ -> first.name
-         | [] -> "Custom Deck"
-       in
-       let deck_name =
-         match commanders with
-         | first :: _ -> first.name
-         | [] -> "Custom Deck"
-       in
+       let commander_name = Bot_decks.commander_label commanders in
+       let deck_name = commander_name in
        let primer = sprintf "Custom Commander deck led by %s." commander_name in
        Ok (deck_name, commander_name, primer, commanders, mainboard))
 ;;
@@ -205,15 +211,17 @@ let handle_import_deck
                  }));
          return ())
        else (
-         let allow_sideboard = Protocol.Rules_mode.equal room.rules_mode Manual in
-         match%map Scryfall.resolve_decklist ~allow_sideboard t.scryfall decklist_text with
+         let auxiliary =
+           if Protocol.Rules_mode.equal room.rules_mode Manual then `Ignore else `Rules
+         in
+         match%map Scryfall.resolve_sections ~auxiliary t.scryfall decklist_text with
          | Error err ->
            ignore
              (send_msg_bounded
                 writer
                 (Protocol.Server_msg.Error
                    { seq = Some seq; message = Error.to_string_hum err }))
-         | Ok (commanders, mainboard, warnings) ->
+         | Ok (commanders, mainboard, attractions, wishboard, warnings) ->
            if not (is_active_room t room)
            then
              ignore
@@ -254,13 +262,15 @@ let handle_import_deck
                   && actor >= 0
                   && actor < 4
                then (
-                 let deck_name =
-                   match commanders with
-                   | first :: _ -> first.name
-                   | [] -> "Custom Deck"
-                 in
+                 let deck_name = Bot_decks.commander_label commanders in
                  (match
-                    Rules_deck.of_card_refs ~name:deck_name ~commanders ~mainboard ()
+                    Rules_deck.of_card_refs
+                      ~name:deck_name
+                      ~commanders
+                      ~mainboard
+                      ~attractions
+                      ~wishboard
+                      ()
                   with
                   | Ok prepared ->
                     room.rules_lobby_decks.(actor) <- Some prepared;
@@ -277,7 +287,12 @@ let handle_import_deck
                let bracket =
                  Some (evaluate_imported_deck_bracket t ~commanders ~mainboard)
                in
-               let coverage = Some (compute_deck_coverage t (commanders @ mainboard)) in
+               let coverage =
+                 Some
+                   (compute_deck_coverage
+                      t
+                      (commanders @ mainboard @ attractions @ wishboard))
+               in
                ignore
                  (send_msg_bounded
                     writer
@@ -378,16 +393,18 @@ let handle_add_bot
                    | Some preset -> Rules_deck.of_preset ~scryfall:t.scryfall preset)
                 | Protocol.Bot_deck_source.Custom_decklist { decklist_text } ->
                   (match%map
-                     Scryfall.resolve_decklist ~allow_sideboard:false t.scryfall decklist_text
+                     Scryfall.resolve_sections ~auxiliary:`Rules t.scryfall decklist_text
                    with
                    | Error err -> Error (Error.to_string_hum err)
-                   | Ok (commanders, mainboard, _warnings) ->
-                     let deck_name =
-                       match commanders with
-                       | first :: _ -> first.name
-                       | [] -> "Custom Deck"
-                     in
-                     Rules_deck.of_card_refs ~name:deck_name ~commanders ~mainboard ())
+                   | Ok (commanders, mainboard, attractions, wishboard, _warnings) ->
+                     let deck_name = Bot_decks.commander_label commanders in
+                     Rules_deck.of_card_refs
+                       ~name:deck_name
+                       ~commanders
+                       ~mainboard
+                       ~attractions
+                       ~wishboard
+                       ())
               in
               match prepared_res with
               | Error msg ->
@@ -791,7 +808,10 @@ let handle_load_preset_deck
                        Some (evaluate_imported_deck_bracket t ~commanders ~mainboard)
                      in
                      let coverage =
-                       Some (compute_deck_coverage t (commanders @ mainboard))
+                       Some
+                         (compute_deck_coverage
+                            t
+                            (coverage_cards room actor commanders mainboard))
                      in
                      ignore
                        (send_msg_bounded
@@ -1035,7 +1055,7 @@ let handle_compile_missing_cards
            let module Dsl = Quadrille_rules.Cr_card_dsl in
            let seen = String.Hash_set.create () in
            let candidates =
-             List.filter_map (commanders @ mainboard) ~f:(fun card ->
+             List.filter_map (coverage_cards room seat commanders mainboard) ~f:(fun card ->
                let key = Dsl.normalize_name card.name in
                if String.is_empty key || Hash_set.mem seen key
                then None
@@ -1076,7 +1096,8 @@ let handle_compile_missing_cards
                Some (evaluate_imported_deck_bracket t ~commanders ~mainboard)
              in
              let updated_coverage =
-               Some (compute_deck_coverage t (commanders @ mainboard))
+               Some
+                 (compute_deck_coverage t (coverage_cards room seat commanders mainboard))
              in
              ignore
                (send_msg_bounded
@@ -1208,7 +1229,10 @@ let handle_compile_missing_cards
                                  t
                                  ~commanders:cur_cmd
                                  ~mainboard:cur_main)
-                          , Some (compute_deck_coverage t (cur_cmd @ cur_main)) )
+                          , Some
+                              (compute_deck_coverage
+                                 t
+                                 (coverage_cards room seat cur_cmd cur_main)) )
                         | None -> None, None
                       in
                       let results = List.map outcomes ~f:report_of_compile_outcome in

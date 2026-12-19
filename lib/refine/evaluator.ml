@@ -49,13 +49,18 @@ let load_benchmark_pod ?benchmark_pod_path () =
     else Ok ("sample_default_pod", Quadrille_rules.Sample_decks.default_pod)
 ;;
 
+let rules_deck ~catalog dl =
+  let allow_wishboard = Quadrille_rules.Deck_support.wishboard_enabled dl in
+  R_deck.of_decklist ~allow_wishboard ~catalog dl
+;;
+
 let candidate_dsl_coverage
       ~catalog
       ?(extra_defs = String.Map.empty)
       (dl : Decklist.t)
   : Types.Dsl_coverage.t
   =
-  match R_deck.of_decklist ~catalog dl with
+  match rules_deck ~catalog dl with
   | Error _ ->
     { total_cards = 0
     ; unique_cards = 0
@@ -77,6 +82,11 @@ let validate_commander_deck_legality ~catalog (dl : Decklist.t) : string list =
   let issues = Queue.create () in
   if List.is_empty dl.commanders
   then Queue.enqueue issues "Decklist has no commander";
+  if not (List.is_empty dl.attractions && List.is_empty dl.sideboard)
+  then (
+    match rules_deck ~catalog dl with
+    | Error message -> Queue.enqueue issues message
+    | Ok _ -> ());
   let total = Decklist.total_cards dl in
   if total <> 100
   then Queue.enqueue issues (sprintf "Deck has %d cards (expected 100 for Commander)" total);
@@ -602,7 +612,7 @@ let run_stage_2
       (dl : Decklist.t)
   : Types.Stage_2_report.t Deferred.Or_error.t
   =
-  match load_benchmark_pod ?benchmark_pod_path (), R_deck.of_decklist ~catalog dl with
+  match load_benchmark_pod ?benchmark_pod_path (), rules_deck ~catalog dl with
   | Error e, _ | _, Error e -> return (Or_error.error_string e)
   | Ok (pod_label, base_pod), Ok raw_candidate ->
     let cand_name = unique_candidate_name ~pod:base_pod raw_candidate.name in
@@ -759,7 +769,7 @@ let run_stage_3
       (dl : Decklist.t)
   : Types.Stage_3_report.t Deferred.Or_error.t
   =
-  match load_benchmark_pod ?benchmark_pod_path (), R_deck.of_decklist ~catalog dl with
+  match load_benchmark_pod ?benchmark_pod_path (), rules_deck ~catalog dl with
   | Error e, _ | _, Error e -> return (Or_error.error_string e)
   | Ok (pod_label, base_pod), Ok raw_candidate ->
     let cand_name = unique_candidate_name ~pod:base_pod raw_candidate.name in

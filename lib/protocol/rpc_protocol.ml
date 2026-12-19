@@ -100,7 +100,7 @@ end
 let join_seat_rpc =
   Rpc.Pipe_rpc.create
     ~name:"commander.join_seat"
-    ~version:3
+    ~version:6
     ~bin_query:Join_query.bin_t
     ~bin_response:Server_message.bin_t
     ~bin_error:String.bin_t

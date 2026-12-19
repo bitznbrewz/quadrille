@@ -75,9 +75,16 @@ let%test_unit "R49. Every consuming position rejects missing and incompatible op
   reject
     instant
     {|{"spell":{"kind":"draw"},"alt_costs":[{"kind":"overload","cost":"{X}","effect":{"kind":"may","effect":{"kind":"deal_damage","target":{"domain":"damageable"}}}}]}|};
+  (* Two independent modal targets are legal. A third targeting slot is not representable
+     and must not silently reuse an earlier target. *)
+  ignore
+    (accept
+       instant
+       {|{"spell":{"kind":"modal","max_choices":2,"modes":[{"label":"Draw","effect":{"kind":"draw","who":{"domain":"player"}}},{"label":"Destroy","effect":{"kind":"move_object","destination":"destroy","target":{"domain":"permanent","filter":{"type":"Artifact"}}}}]}}|}
+     : D.Card_def.t);
   reject
     instant
-    {|{"spell":{"kind":"modal","max_choices":2,"modes":[{"label":"Draw","effect":{"kind":"draw","who":{"domain":"player"}}},{"label":"Destroy","effect":{"kind":"move_object","destination":"destroy","target":{"domain":"permanent","filter":{"type":"Artifact"}}}}]}}|}
+    {|{"spell":{"kind":"modal","max_choices":3,"modes":[{"label":"Damage","effect":{"kind":"deal_damage","target":{"domain":"creature"},"amount":3}},{"label":"Draw","effect":{"kind":"draw","who":{"domain":"player"}}},{"label":"Destroy","effect":{"kind":"move_object","destination":"destroy","target":{"domain":"permanent","filter":{"type":"Artifact"}}}}]}}|}
 ;;
 
 let%test_unit "R49. An enchant filter is mandatory for an Aura and illegal on other cards"
@@ -383,4 +390,212 @@ let%test_unit "Stage 2. Split, modal back spell and disguise use the printed fac
     creature
     {|{"disguise":{"turn_up_cost":"{G}","when_turned_up":{"kind":"draw","who":{"domain":"creature"}}}}|};
   reject instant {|{"disguise":{"turn_up_cost":"{1}"}}|}
+;;
+
+let%test_unit "Adventures lower from printed land, artifact and creature fronts" =
+  let side =
+    card ~type_line:"Sorcery — Adventure" ~is_permanent:false ~mana_cost:"{G}" "Journey"
+  in
+  List.iter [ "Land"; "Artifact"; "Creature" ] ~f:(fun type_line ->
+    let is_land = String.equal type_line "Land" in
+    let front =
+      card ~type_line ~is_land ~mana_cost:(if is_land then "" else "{1}") "Destination"
+    in
+    let card =
+      { front with
+        name = front.name ^ " // " ^ side.name
+      ; layout = "adventure"
+      ; faces = front.faces @ side.faces
+      }
+    in
+    let def = accept card {|{"other_face":{"spell":{"kind":"investigate"}}}|} in
+    (match def.faces with
+     | Adventure { name; spell; mana_cost; _ } ->
+       [%test_eq: string] side.name name;
+       [%test_eq: Cr_mana_cost.t] (Cr_mana_cost.make [ G ]) mana_cost;
+       [%test_eq: D.Spell.t]
+         (Resolve
+            (Core
+               (Create_token { who = Controller; tokens = `Investigate; count = Const 1 })))
+         spell
+     | _ -> failwith "Adventure was not preserved");
+    reject card {|{"other_face":{"spell":{"kind":"nop"}}}|})
+;;
+
+let%test_unit "Token creation, replacement, costs and mana retain their typed operands" =
+  let def =
+    accept
+      artifact
+      {|{
+        "statics":[{"kind":"replace_tokens","subtypes":["Food"],"instead":["clue","blood"]},
+                   {"kind":"activation_cost_modifier","filter":{"type":"Artifact"},"reduction":1,"minimum":1},
+                   {"kind":"must_be_blocked"}],
+        "mana_abilities":[{"kind":"restricted","symbol":"C","filter":{"type":"Artifact"}},
+                          {"kind":"counted","symbol":"U","amount":{"count_objects":{"subtype":"Clue"}}}],
+        "activated":[{"cost":{"tap_self":true,"sacrifice_matching":{"filter":"token","count":3,"different_names":true}},
+                      "effect":{"kind":"grant_next_cast_keyword","keyword":"improvise"}}]
+      }|}
+  in
+  [%test_eq: D.Static_def.t list]
+    [ Replace_tokens
+        { subtypes = [ Food ]; instead = [ D.Token_spec.clue; D.Token_spec.blood ] }
+    ; Activation_cost_modifier { filter = Has_type Artifact; reduction = Const 1; minimum = 1 }
+    ; Combat_requirement `Be_blocked
+    ]
+    def.statics;
+  [%test_eq: D.Mana_ability_spec.t list]
+    [ Restricted (Colorless, Has_type Artifact)
+    ; Counted (Color U, Count_objects (Has_subtype Clue))
+    ]
+    def.mana_abilities;
+  assert (D.Coverage_tier.is_full def.coverage);
+  let activation = List.hd_exn def.activated in
+  [%test_eq: D.Activation_cost.sacrifice option]
+    (D.Activation_cost.sacrifice ~count:(`Fixed 3) ~different_names:true Token)
+    activation.cost.sacrifice_matching;
+  [%test_eq: D.Effect.t] (Core (Grant_next_cast_keyword `Improvise)) activation.body;
+  let spell =
+    accept
+      instant
+      {|{"additional_costs":[{"kind":"kicker","cost":"{2}"}],
+          "extra_keywords":["gravestorm"],"spell":{"kind":"create_tokens","tokens":["clue","food"]}}|}
+  in
+  [%test_eq: Cr_keyword.t list] [ Gravestorm ] spell.extra_keywords;
+  [%test_eq: D.Additional_cost.t list]
+    [ Kicker (Cr_mana_cost.make ~generic:2 []) ]
+    spell.additional_costs;
+  [%test_eq: D.Spell.t]
+    (Resolve
+       (Core
+          (Create_token
+             { who = Controller
+             ; tokens = `Batch [ D.Token_spec.clue; D.Token_spec.food ]
+             ; count = Const 1
+             })))
+    spell.spell;
+  List.iter
+    [ {|{"mana_abilities":[{"kind":"counted","symbol":"U","amount":"x"}]}|}
+    ; {|{"mana_abilities":[{"kind":"counted","symbol":"U","amount":1000}]}|}
+    ; {|{"statics":[{"kind":"replace_tokens","subtypes":[],"instead":["clue"]}]}|}
+    ; {|{"statics":[{"kind":"activation_cost_modifier","filter":"any","reduction":2,"minimum":-1}]}|}
+    ]
+    ~f:(reject artifact);
+  reject instant {|{"spell":{"kind":"create_tokens","tokens":[]}}|}
+;;
+
+let%test_unit "Spell events, delayed listeners and entry abilities preserve their \
+               operands"
+  =
+  let def =
+    accept
+      artifact
+      {|{"statics":[{"kind":"additional_spell_triggers","filter":{"type":"Instant"}},
+                   {"kind":"grant_cast_keyword","filter":{"type":"Sorcery"},"keyword":"storm","applies_to":"you"},
+                   {"kind":"spend_as_any_color"},{"kind":"retain_mana","mana":"R"},
+                   {"kind":"enters_untapped","filter":{"type":"Land"}}],
+         "triggers":[{"event":{"kind":"cast_spell","caster":"you","amount":"mana_value","include_copies":true},
+            "effect":{"kind":"if","cond":{"resolution_number":2},
+                      "then":{"kind":"gain_life","amount":"trigger_amount"}}}],
+         "mana_abilities":[{"kind":"produce_colors","colors":["U","R"],"all":true,"activation_generic":2},
+                           {"kind":"colors_among","filter":{"controlled_by":"you"}}]}|}
+  in
+  [%test_eq: D.Static_def.t list]
+    [ Additional_spell_triggers (Has_type Instant)
+    ; Grant_cast_keyword { filter = Has_type Sorcery; keyword = `Storm; applies_to = You }
+    ; Mana_rule `Spend_as_any_color
+    ; Mana_rule (`Retain (Color R))
+    ; Entry (Untapped (Has_type Land))
+    ]
+    def.statics;
+  [%test_eq: D.Mana_ability_spec.t list]
+    [ Produce_colors { colors = [ U; R ]; all = true; activation_generic = 2 }
+    ; Colors_among (Controlled_by You)
+    ]
+    def.mana_abilities;
+  [%test_eq: D.Trigger_event.t]
+    (D.Trigger_event.cast ~amount:`Mana_value ~include_copies:true Any)
+    (List.hd_exn def.triggers).event;
+  let delayed =
+    accept
+      instant
+      {|{"spell":{"kind":"schedule_delayed_trigger","next_cast_this_turn":{"type":"Sorcery"},
+                "whose":"you","label":"Echo","body":{"kind":"copy_spell","spell":"event_spell","count":"commander_casts"}}}|}
+  in
+  [%test_eq: D.Card_def.t]
+    delayed
+    (D.Card_def.t_of_yojson (D.Card_def.yojson_of_t delayed));
+  reject artifact {|{"statics":[{"kind":"enters_prepared"}]}|};
+  reject artifact {|{"mana_abilities":[{"kind":"chosen_color"}]}|};
+  List.iter
+    [ {|{"spell":{"kind":"copy_spell","spell":"event_spell"}}|}
+    ; {|{"spell":{"kind":"copy_spell","spell":{"domain":"creature"}}}|}
+    ; {|{"spell":{"kind":"cast_now","from_zone":"hand","filter":"any","cost":"{0}","put_lands":true}}|}
+    ; {|{"spell":{"kind":"schedule_delayed_trigger","tapped_for_mana_this_turn":"any",
+                  "whose":"you","label":"Invalid","body":{"kind":"draw"}}}|}
+    ; {|{"spell":{"kind":"if","cond":{"resolution_number":1},"then":{"kind":"draw"}}}|}
+    ; {|{"triggers":[{"event":{"kind":"cast_spell","caster":"you","include_copies":true,"origin":"prepared"},
+                      "effect":{"kind":"draw"}}]}|}
+    ]
+    ~f:(reject instant)
+;;
+
+let%test_unit "Circus effects lower without built-in names and require valid choice \
+               bindings"
+  =
+  List.iter
+    [ {|{"spell":{"kind":"choose_in_turn","who":{"each":"opponent"},"header":"Choose",
+          "choices":[{"label":"First","effect":{"kind":"draw","who":{"each":"affected_player"}}},
+                     {"label":"Second","effect":{"kind":"random_discard"}}]}}|}
+    ; {|{"spell":{"kind":"choose_cards","from_zone":"wishboard","destination":"hand",
+          "filter":{"and":[{"type":"Instant"},{"in_zone":"wishboard"}]},"min":0,"max":1}}|}
+    ; {|{"spell":{"kind":"choose_cards","from_zone":"wishboard","destination":"hand",
+          "filter":{"not":{"or":[{"in_zone":"attraction_deck"},{"in_zone":"junkyard"}]}},"min":0,"max":1}}|}
+    ; {|{"spell":{"kind":"copy_onto_others","target":{"domain":"creature"},
+          "filter":{"type":"Creature"},"duration":"until_end_of_turn","nonlegendary":true}}|}
+    ; {|{"spell":{"kind":"sequence","effects":[{"kind":"exile_top","count":1},
+          {"kind":"schedule_delayed_trigger","whose":"you","label":"Repeat",
+           "visit_chosen":{"filter":{"subtype":"Attraction"},"counter":"midway"},
+           "body":{"kind":"cast_now","from_zone":"copies_of_linked","filter":{"type":"Instant"},"cost":"{0}"}}]}}|}
+    ; {|{"spell":{"kind":"apply_continuous","target":{"domain":"creature"},
+          "mods":[{"kind":"set_base_power","value":2},{"kind":"grant_ability","ability":"must_be_blocked"}],
+          "duration":{"until_end_of_turn_or_roll":1}}}|}
+    ; {|{"spell":{"kind":"draw"},"additional_costs":[{"kind":"discard_card"}],
+          "alt_costs":[{"kind":"foretell","cost":"{R}"}]}|}
+    ; {|{"spell":{"kind":"draw"},"alt_costs":[{"kind":"suspend","time":2,"cost":"{U}"}]}|}
+    ]
+    ~f:(fun raw ->
+      let def = accept instant raw in
+      [%test_eq: D.Card_def.t] def (D.Card_def.t_of_yojson (D.Card_def.yojson_of_t def)));
+  List.iter
+    [ {|{"spell":{"kind":"choose_in_turn","header":"Choose","choices":[]}}|}
+    ; {|{"spell":{"kind":"choose_cards","from_zone":"wishboard","destination":"battlefield"}}|}
+    ; {|{"spell":{"kind":"search_library","filter":"any","to_zone":"attraction_deck"}}|}
+    ; {|{"spell":{"kind":"search_library","filter":"any","to_zone":"junkyard"}}|}
+    ; {|{"spell":{"kind":"search_library","filter":"any","to_zone":"wishboard"}}|}
+    ; {|{"spell":{"kind":"exile_top","count":3,"until":{"type":"Land"}}}|}
+    ; {|{"spell":{"kind":"cast_now","from_zone":"copies_of_linked","filter":"any","cost":"{0}"}}|}
+    ; {|{"spell":{"kind":"cast_now","from_zone":"hand_sharing_type","filter":"any","cost":"{0}"}}|}
+    ; {|{"spell":{"kind":"sequence","effects":[{"kind":"exile_top","count":2},
+          {"kind":"cast_now","from_zone":"copies_of_previous","filter":"any","cost":"{1}"}]}}|}
+    ; {|{"spell":{"kind":"add_player_counters","counter":"ticket","count":"trigger_amount"}}|}
+    ; {|{"spell":{"kind":"schedule_delayed_trigger","whose":"you","label":"No link",
+          "visit_chosen":{"filter":"self","counter":"midway"},"body":{"kind":"draw"}}}|}
+    ; {|{"spell":{"kind":"schedule_delayed_trigger","step":"end_step","whose":"you","label":"Missing zone",
+          "if_links_remain":true,"body":{"kind":"draw"}}}|}
+    ; {|{"spell":{"kind":"set_status","target":{"matching":"self"},"action":"untap","threshold":3}}|}
+    ; {|{"spell":{"kind":"set_status","target":{"domain":"creature"},"action":"phase_until_visit","threshold":0}}|}
+    ; {|{"spell":{"kind":"apply_continuous","target":{"domain":"creature"},
+          "mods":["cant_block"],"duration":{"until_end_of_turn_or_roll":-1}}}|}
+    ; {|{"spell":{"kind":"draw"},"alt_costs":[{"kind":"suspend","time":0,"cost":"{U}"}]}|}
+    ; {|{"spell":{"kind":"draw"},"alt_costs":[{"kind":"suspend","time":3,"cost":"{X}"}]}|}
+    ]
+    ~f:(reject instant);
+  List.iter
+    [ {|{"statics":[{"kind":"roll_base_pt","sides":0}]}|}
+    ; {|{"statics":[{"kind":"exchange_base_pt","sides":0}]}|}
+    ; {|{"statics":[{"kind":"reroll","cost":"{X}"}]}|}
+    ; {|{"statics":[{"kind":"continuous_grant","filter":"self","cond":"always","mods":[
+          {"kind":"grant_ability","ability":{"kind":"tap_for_spells","amount":0,"types":["Instant"]}}]}]}|}
+    ]
+    ~f:(reject artifact)
 ;;

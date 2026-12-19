@@ -23,6 +23,8 @@ import {
   VisibleLogEntry,
   VisibleObject,
   cmd,
+  isPreparedCast,
+  rulesPlayLabels,
   viewerSeat,
 } from './protocol';
 import {
@@ -1064,23 +1066,10 @@ export const App: React.FC = () => {
     return rulesState.pending_prompt[1].choices;
   }, [isRulesActive, rulesState?.pending_prompt]);
 
-  const selfBattlefieldIds = useMemo(
-    () => new Set((selfPlayer?.battlefield ?? []).map((o) => o.id)),
-    [selfPlayer?.battlefield],
+  const playableCardLabels = useMemo(
+    () => rulesPlayLabels(priorityChoices, selfPlayer?.battlefield ?? []),
+    [priorityChoices, selfPlayer?.battlefield],
   );
-
-  const playableCardLabels = useMemo(() => {
-    const map = new Map<number, string>();
-    for (const c of priorityChoices) {
-      if (c.kind[0] === 'Play_land') {
-        map.set(c.kind[1].card_id, 'LAND');
-      } else if (c.kind[0] === 'Cast_spell') {
-        const cid = c.kind[1].card_id;
-        map.set(cid, selfBattlefieldIds.has(cid) ? 'ACT' : 'CAST');
-      }
-    }
-    return map;
-  }, [priorityChoices, selfBattlefieldIds]);
 
   const externalPriorityChoices = useMemo<RulesLegalChoice[]>(() => {
     if (!isRulesActive || !selfPlayer || priorityChoices.length === 0) return [];
@@ -1091,7 +1080,7 @@ export const App: React.FC = () => {
     ]);
     return priorityChoices.filter(
       (c) =>
-        (c.kind[0] === 'Play_land' || c.kind[0] === 'Cast_spell') &&
+        c.kind[0] !== 'Pass' &&
         !directIds.has(c.kind[1].card_id),
     );
   }, [isRulesActive, selfPlayer, priorityChoices]);
@@ -1127,7 +1116,7 @@ export const App: React.FC = () => {
     if (choices.length > 1) return true;
     if (choices.length === 1) {
       const only = choices[0];
-      return only.kind[0] === 'Cast_spell' && only.kind[1].target !== null;
+      return only.kind[0] === 'Special_action' || (only.kind[0] === 'Cast_spell' && only.kind[1].target !== null);
     }
     return false;
   }, []);
@@ -1195,8 +1184,7 @@ export const App: React.FC = () => {
       if (isPlayable) {
         const matching = priorityChoices.filter(
           (c) =>
-            (c.kind[0] === 'Play_land' && c.kind[1].card_id === obj.id) ||
-            (c.kind[0] === 'Cast_spell' && c.kind[1].card_id === obj.id),
+            c.kind[0] !== 'Pass' && c.kind[1].card_id === obj.id,
         );
         if (matching.length === 0) {
           showToast('No legal play available for that card right now.');
@@ -1205,7 +1193,10 @@ export const App: React.FC = () => {
         if (needsTargetOrChoiceConfirmation(matching)) {
           setPendingCardChoices({
             cardId: obj.id,
-            cardName: card?.name ?? 'Spell',
+            cardName:
+              obj.prepared_spell && matching.every((c) => isPreparedCast(c.kind, obj.prepared_spell))
+                ? obj.prepared_spell
+                : card?.name ?? 'Spell',
             choices: matching,
             selectedIndex: null,
           });
@@ -3511,6 +3502,7 @@ export const App: React.FC = () => {
       {detailsPlayer && view && (
         <PlayerDetailsModal
           player={detailsPlayer}
+          wishboard={rulesPlayerMetaBySeat.get(detailsPlayer.seat)?.wishboard}
           allPlayers={view.players}
           catalog={catalog}
           canEdit={mySeat !== null && !isRulesLocked}

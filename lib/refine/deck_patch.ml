@@ -33,20 +33,27 @@ let format_entry (e : Decklist.Entry.t) =
 
 let render_decklist (dl : Decklist.t) =
   let buf = Buffer.create 2048 in
-  Buffer.add_string buf "Commander:\n";
-  List.iter dl.commanders ~f:(fun e ->
-    Buffer.add_string buf (format_entry e);
-    Buffer.add_char buf '\n');
-  Buffer.add_string buf "\nDeck:\n";
-  List.iter dl.mainboard ~f:(fun e ->
-    Buffer.add_string buf (format_entry e);
-    Buffer.add_char buf '\n');
+  let section label entries =
+    if Buffer.length buf > 0 then Buffer.add_char buf '\n';
+    Buffer.add_string buf (label ^ ":\n");
+    List.iter entries ~f:(fun e ->
+      Buffer.add_string buf (format_entry e);
+      Buffer.add_char buf '\n')
+  in
+  section "Commander" dl.commanders;
+  section "Deck" dl.mainboard;
+  if not (List.is_empty dl.attractions) then section "Attractions" dl.attractions;
+  let excluded, sideboard =
+    List.partition_tf dl.sideboard ~f:(fun entry -> entry.excluded_from_wishboard)
+  in
+  if not (List.is_empty sideboard) then section "Sideboard" sideboard;
+  if not (List.is_empty excluded) then section "Maybeboard" excluded;
   Buffer.contents buf
 ;;
 
 let extract_metadata (dl : Decklist.t) =
   let tbl = String.Table.create () in
-  List.iter (dl.commanders @ dl.mainboard) ~f:(fun e ->
+  List.iter (dl.commanders @ dl.mainboard @ dl.attractions @ dl.sideboard) ~f:(fun e ->
     Option.iter e.metadata ~f:(fun m ->
       let k = normalize_name e.name in
       if not (Hashtbl.mem tbl k) then Hashtbl.set tbl ~key:k ~data:m));
@@ -70,6 +77,8 @@ let attach_metadata ?primer ~card_metadata (dl : Decklist.t) =
   { dl with
     commanders = List.map dl.commanders ~f:enrich_entry
   ; mainboard = List.map dl.mainboard ~f:enrich_entry
+  ; attractions = List.map dl.attractions ~f:enrich_entry
+  ; sideboard = List.map dl.sideboard ~f:enrich_entry
   ; primer = Option.first_some dl.primer primer
   }
 ;;
@@ -105,7 +114,10 @@ let commander_color_identity ~catalog (dl : Decklist.t) : Color.Set.t option =
 
 let deck_has_card (dl : Decklist.t) name =
   let target = normalize_name name in
-  List.exists (dl.commanders @ dl.mainboard) ~f:(fun e ->
+  let wishboard =
+    if Quadrille_rules.Deck_support.wishboard_enabled dl then dl.sideboard else []
+  in
+  List.exists (dl.commanders @ dl.mainboard @ dl.attractions @ wishboard) ~f:(fun e ->
     e.quantity > 0 && String.equal (normalize_name e.name) target)
 ;;
 

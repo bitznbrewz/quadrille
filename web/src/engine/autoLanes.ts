@@ -15,7 +15,7 @@ export function isAutoStackable(
 ): boolean {
   if (!card) return false;
   if (obj.tapped || obj.face_down || obj.is_commander || obj.attached_to !== null) return false;
-  if (hasAttachments) return false;
+  if (hasAttachments || obj.prepared_spell) return false;
   if (obj.note.trim().length > 0) return false;
   if (Object.keys(obj.counters).length > 0) return false;
   if ((obj.stack_count ?? 1) > 1) return false;

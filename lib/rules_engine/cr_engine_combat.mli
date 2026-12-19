@@ -27,7 +27,9 @@ val resume_combat_choice : t -> Seat.t -> Combat_frame.choice -> int list -> uni
 val finish_cleanup : t -> unit
 
 val can_block
-  :  blocker:Cr_object.t
+  :  t
+  -> attacker:card_id
+  -> blocker:Cr_object.t
   -> blocker_ev:Evaluated_characteristics.t
   -> attacker_ev:Evaluated_characteristics.t
   -> bool
