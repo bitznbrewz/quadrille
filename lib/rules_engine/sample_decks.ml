@@ -199,6 +199,9 @@ let azorius_control : Deck.t =
   in
   { name = "Azorius Stack Control"
   ; commander
+  ; partner = None
+  ; attractions = []
+  ; wishboard = []
   ; mainboard
   ; primer =
       "Play patiently, hold up {U}{U} for Counterspell against game-ending threats, use \
@@ -299,6 +302,9 @@ let boros_aggro : Deck.t =
   in
   { name = "Boros Commander Aggro"
   ; commander
+  ; partner = None
+  ; attractions = []
+  ; wishboard = []
   ; mainboard
   ; primer =
       "Curve out early with hasty attackers, pressure the greediest value deck first, and \
@@ -399,6 +405,9 @@ let golgari_attrition : Deck.t =
   in
   { name = "Golgari Attrition"
   ; commander
+  ; partner = None
+  ; attractions = []
+  ; wishboard = []
   ; mainboard
   ; primer =
       "Grind the table down with deathtouch blockers, ETB creature removal, and Gray \
@@ -497,6 +506,9 @@ let gruul_stompy : Deck.t =
   in
   { name = "Gruul Big Mana"
   ; commander
+  ; partner = None
+  ; attractions = []
+  ; wishboard = []
   ; mainboard
   ; primer =
       "Ramp early with mana rocks, deploy oversized tramplers that punish chump blockers, \

@@ -8,6 +8,16 @@ let put t name = I.put_on_battlefield t ~owner:Seat_0 (from_catalog name)
 let hand t name = I.put_in_hand t ~owner:Seat_0 (from_catalog name)
 let can_cast t spell = Option.is_some (cast_index (priority t Seat_0) spell)
 
+let select_improviser t name =
+  match decision t with
+  | Seat_0, Choose_options { header; options; _ } ->
+    assert (String.is_substring header ~substring:"Improvise");
+    let i = List.find_mapi_exn options ~f:(fun i label ->
+      Option.some_if (String.is_substring label ~substring:name) i) in
+    act t Seat_0 (Choose_option_indices [i])
+  | _ -> failwith "Expected an improvise payment"
+;;
+
 let setup () =
   let t = engine () in
   ignore (put t "Urza, Lord High Artificer" : Cr_object.t);
@@ -76,6 +86,7 @@ let%test_unit "CR 702.51 and 702.126. An artifact creature may convoke for W or 
        | Seat_0, Choose_options { min_choices = 0; _ } ->
          act t Seat_0 (Choose_option_indices [])
        | _ -> assert false);
+      select_improviser t "Inspiring Statuary";
       assert (statuary.tapped && sentinel.tapped)))
 ;;
 
@@ -109,6 +120,7 @@ let%test_unit "A filter can fuel a Signet while another artifact improvises" =
     if generic <= 1
     then (
       cast t Seat_0 spell;
+      if generic = 1 then select_improviser t "Inspiring Statuary";
       assert (filter.tapped && signet.tapped);
       [%test_eq: bool] (generic = 1) statuary.tapped))
 ;;
@@ -253,4 +265,62 @@ let%test_unit "Interleaved identical Signets support multiple direct taps and a 
   [%test_eq: int] 23 (List.length taps);
   assert (not (List.contains_dup taps ~compare:Ids.Card_instance_id.compare));
   assert (Option.is_none (solve 16))
+;;
+
+let%test_unit "Spell-only surplus cannot pay a Signet activation or a filter input" =
+  let mana = [ Mana_symbol.Color U, [ Card.Card_type.Instant; Sorcery ] ] in
+  List.iter
+    [ M.Mana_source.signet_source (id 1) ~name:"Signet" U R
+    ; M.Mana_source.filter_land_source (id 1) ~name:"Filter" U R
+    ]
+    ~f:(fun src ->
+      let solve ~pool ~restricted_pool =
+        M.solve_payment
+          ~pool
+          ~sources:[ src ]
+          ~restricted_pool
+          ~cost:(Cr_mana_cost.make [ U; R ])
+          ()
+      in
+      assert (Option.is_none (solve ~pool:(Mana_pool.empty ()) ~restricted_pool:mana));
+      let pool = Mana_pool.empty () in
+      Mana_pool.add pool (Color U) 1;
+      assert (Option.is_some (solve ~pool ~restricted_pool:[])))
+;;
+
+let%test_unit "Interchangeable two-mana modes preserve the choice to improvise" =
+  let types = [ Card.Card_type.Instant; Sorcery ] in
+  let mode : M.Mana_mode.t =
+    Conditional
+      { options = List.map Card.Color.all ~f:(fun c -> Mana_symbol.Color c)
+      ; spend = `Spell (2, types)
+      ; abilities = []
+      }
+  in
+  let sources =
+    List.init 24 ~f:(fun i ->
+      let colors =
+        List.filteri Card.Color.all ~f:(fun j _ -> (i + 1) land (1 lsl j) <> 0)
+      in
+      let src = M.Mana_source.simple_land (id i) ~name:"Land" colors in
+      { src with modes = mode :: src.modes })
+  in
+  let solve generic =
+    M.solve_payment
+      ~pool:(Mana_pool.empty ())
+      ~sources
+      ~cost:(Cr_mana_cost.make ~generic [ U; R ])
+      ~improvise_artifacts:[ id 1 ]
+      ~improvise_bound:(`At_least 1)
+      ()
+  in
+  let plan = Option.value_exn (solve 45) in
+  [%test_eq: Ids.Card_instance_id.t list] [ id 1 ] plan.improvise_tap;
+  [%test_eq: int] 23 (List.length plan.activations);
+  List.iter plan.activations ~f:(fun a ->
+    assert (not (Ids.Card_instance_id.equal a.source_id (id 1)));
+    match a.produced with
+    | [ x; y ] -> [%test_eq: Mana_symbol.t] x y
+    | _ -> failwith "Expected two of one color");
+  assert (Option.is_none (solve 46))
 ;;

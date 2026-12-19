@@ -176,7 +176,7 @@ let%test_unit "CR 603.3b. The Great Work's final chapter triggers the second APN
     Ability_target_test.trigger
       name
       (Cr_card_dsl.Trigger_event.Final_chapter You)
-      (Core (Create_token { who = Controller; token; count = Const 1 }))
+      (Core (Create_token { who = Controller; tokens = `Batch [ token ]; count = Const 1 }))
   in
   let def = { def with coverage = Partial "Omits the enchantment entry trigger" } in
   List.iter [ 2; 3 ] ~f:(fun chapter ->

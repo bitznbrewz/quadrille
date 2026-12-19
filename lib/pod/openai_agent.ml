@@ -8,7 +8,7 @@ module Endpoint_config = struct
     ; port : int
     ; path : string
     ; model : string
-    ; api_key : string option
+    ; api_key : string option [@default None] [@sexp_drop_if fun _ -> true]
     ; reasoning_effort : string option
     ; thinking_token_budget : int option
     ; use_json_object : bool
@@ -18,12 +18,12 @@ module Endpoint_config = struct
     }
   [@@deriving sexp]
 
-  let rtx_spark_default ~host ?(port = 8080) ?(model = "local") () =
+  let rtx_spark_default ~host ?(port = 8080) ?(model = "local") ?api_key () =
     { host
     ; port
     ; path = "/v1/chat/completions"
     ; model
-    ; api_key = None
+    ; api_key
     ; reasoning_effort = Some "off"
     ; thinking_token_budget = None
     ; use_json_object = false
@@ -34,9 +34,10 @@ module Endpoint_config = struct
   ;;
 
   let sparky_flare_default
-        ?(host = "192.168.1.179")
+        ?(host = "127.0.0.1")
         ?(port = 8000)
         ?(model = "inkling-2-mini")
+        ?api_key
         ?(thinking_token_budget = 48)
         ?(max_tokens = 384)
         ?(use_json_object = false)
@@ -46,7 +47,7 @@ module Endpoint_config = struct
     ; port
     ; path = "/v1/chat/completions"
     ; model
-    ; api_key = None
+    ; api_key
     ; reasoning_effort = None
     ; thinking_token_budget = Some thinking_token_budget
     ; use_json_object
@@ -220,85 +221,6 @@ let parse_usage (resp : Yojson.Safe.t) : usage_info =
       int_or_0 (fun () ->
         usage |> member "completion_tokens_details" |> member "reasoning_tokens" |> to_int)
   }
-;;
-
-let http_post_json ~(cfg : Endpoint_config.t) ~timeout ~body_json
-  : (Yojson.Safe.t, string) Result.t Deferred.t
-  =
-  let payload = Yojson.Safe.to_string body_json in
-  let auth_header =
-    match cfg.api_key with
-    | None -> ""
-    | Some k -> sprintf "Authorization: Bearer %s\r\n" k
-  in
-  let host_header =
-    if String.mem cfg.host ':'
-    then sprintf "[%s]:%d" cfg.host cfg.port
-    else sprintf "%s:%d" cfg.host cfg.port
-  in
-  let request =
-    sprintf
-      "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n%s"
-      cfg.path
-      host_header
-      auth_header
-      (String.length payload)
-      payload
-  in
-  let do_req () =
-    Monitor.try_with (fun () ->
-      Tcp.with_connection
-        ~timeout:(Time_ns.Span.to_span_float_round_nearest timeout)
-        (Tcp.Where_to_connect.of_host_and_port
-           (Host_and_port.create ~host:cfg.host ~port:cfg.port))
-        (fun _sock reader writer ->
-          Writer.write writer request;
-          let%bind () = Writer.flushed writer in
-          Reader.contents reader))
-  in
-  match%map Clock_ns.with_timeout timeout (do_req ()) with
-  | `Timeout -> Error "HTTP request timed out"
-  | `Result (Error exn) -> Error (Exn.to_string exn)
-  | `Result (Ok raw_response) ->
-    (match String.substr_index raw_response ~pattern:"\r\n\r\n" with
-     | None -> Error "Malformed HTTP response (missing header separator)"
-     | Some idx ->
-       let headers = String.prefix raw_response idx in
-       let body = String.drop_prefix raw_response (idx + 4) in
-       let is_chunked =
-         String.is_substring
-           (String.lowercase headers)
-           ~substring:"transfer-encoding: chunked"
-       in
-       let decoded_body =
-         if not is_chunked
-         then body
-         else (
-           let buf = Buffer.create (String.length body) in
-           let rec read_chunks pos =
-             match String.substr_index body ~pos ~pattern:"\r\n" with
-             | None -> ()
-             | Some crlf ->
-               let hex_len = String.sub body ~pos ~len:(crlf - pos) |> String.strip in
-               (match Int.of_string_opt ("0x" ^ hex_len) with
-                | Some chunk_len when chunk_len > 0 ->
-                  let data_start = crlf + 2 in
-                  if data_start + chunk_len <= String.length body
-                  then (
-                    Buffer.add_substring buf body ~pos:data_start ~len:chunk_len;
-                    read_chunks (data_start + chunk_len + 2))
-                | _ -> ())
-           in
-           read_chunks 0;
-           Buffer.contents buf)
-       in
-       (try Ok (Yojson.Safe.from_string decoded_body) with
-        | exn ->
-          Error
-            (sprintf
-               "JSON parse error: %s (body=%s)"
-               (Exn.to_string exn)
-               (String.prefix decoded_body 200))))
 ;;
 
 let extract_assistant_content (json : Yojson.Safe.t) : (string, string) Result.t =
@@ -668,7 +590,16 @@ let call_structured_chat
   in
   let body_json = `Assoc full_fields in
   let t0 = Time_ns.now () in
-  let%map res = http_post_json ~cfg ~timeout ~body_json in
+  let%map res =
+    Llm_http.post_json
+      ~host:cfg.host
+      ~port:cfg.port
+      ~path:cfg.path
+      ?api_key:cfg.api_key
+      ~timeout
+      ~body_json
+      ()
+  in
   let latency_ms = Time_ns.diff (Time_ns.now ()) t0 |> Time_ns.Span.to_ms in
   match res with
   | Error e ->
@@ -918,11 +849,9 @@ let create
       name
       ~default:
         (sprintf
-           "llm:%s@%s:%d/%s"
+           "llm:%s/%s"
            (Heuristic_agent.Persona.to_string persona)
-           tier_1.Endpoint_config.host
-           tier_1.port
-           tier_1.model)
+           tier_1.Endpoint_config.model)
   in
   let fallback = Heuristic_agent.create ~name:(agent_name ^ ":fallback") ~persona () in
   let system_prefix_ref = ref shared_rules_prefix in
@@ -1146,7 +1075,7 @@ let create
                 (* Avoid duplicating the immediate choice if the model repeated its card_id at head of plan *)
                 let immediate_card_id =
                   match List.nth choices idx with
-                  | Some (Play_land { card_id; _ } | Cast_spell { card_id; _ }) -> Some card_id
+                  | Some (Special_action { card_id; _ } | Play_land { card_id; _ } | Cast_spell { card_id; _ }) -> Some card_id
                   | _ -> None
                 in
                 let deduped_plan =

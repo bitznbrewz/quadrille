@@ -61,6 +61,13 @@ let%test_unit "Inspiring Statuary lets Improvise pay for X on Exsanguinate" =
   in
   activate t exsang "Exsanguinate";
   choose_label t Seat_0 "X = 3";
+  let indices = match I.pending_prompt t with
+    | Some (Seat_0, Choose_options { options; _ }) ->
+      List.filter_mapi options ~f:(fun i opt ->
+        Option.some_if (String.is_substring opt ~substring:"Blank Relic") i)
+    | _ -> failwith "Expected to choose three of four artifacts"
+  in
+  Cr_engine.apply_action t Seat_0 (Choose_option_indices indices) |> Result.ok_or_failwith;
   assert (r1.tapped && r2.tapped && r3.tapped);
   I.resolve_all_stack t;
   assert (I.life t Seat_1 = 37 && I.life t Seat_2 = 37 && I.life t Seat_3 = 37);

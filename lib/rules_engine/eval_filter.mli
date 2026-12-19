@@ -16,10 +16,18 @@ type world =
   ; instants_sorceries : Seat.t -> int
   ; experience : Seat.t -> int
   ; rad : Seat.t -> int
+  ; visits : Seat.t -> int
+  ; level : Timestamp.t -> int
+  ; phased_by : Timestamp.t -> Timestamp.t -> bool
   ; hand_size : Seat.t -> int
+  ; library_size : Seat.t -> int
   ; graveyard_size : Seat.t -> int
+  ; graveyard : Seat.t -> (Cr_object.t * Evaluated_characteristics.t) list
+  ; commander_casts : Seat.t -> int
+  ; creatures_died : int
   ; noncombat_damage : Seat.t -> int
   ; player_dealt_damage : Seat.t -> bool
+  ; damaged_by : Timestamp.t -> Timestamp.t -> bool
   ; attacking : Ids.Card_instance_id.t -> bool
   ; battlefield : (Cr_object.t * Evaluated_characteristics.t) list Lazy.t
   }
@@ -28,10 +36,13 @@ type world =
    including across an intervening player choice or zone change. *)
 type result =
   { count : int
+  ; maximum : int
+  ; excess_damage : bool
   ; controller : Seat.t option
   ; power : int
   ; mana_value : int
   ; objects : (Cr_object.t * Evaluated_characteristics.t) list
+  ; decliners : Seat.t list
   }
 [@@deriving sexp]
 

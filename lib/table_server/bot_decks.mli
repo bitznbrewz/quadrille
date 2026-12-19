@@ -4,6 +4,9 @@ open! Core
 open Async
 open Quadrille_table
 
+(** Keep the physical command-zone order for deck names and lobby previews. *)
+val commander_label : ?default:string -> Card_ref.t list -> string
+
 module Preset : sig
   type t =
     { id : string

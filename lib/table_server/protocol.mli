@@ -118,6 +118,12 @@ module Rules_legal_choice : sig
         ; effective_mana_value : int
         ; target : Rules_target.t option
         }
+    | Special_action of
+        { card_id : int
+        ; card_name : string
+        ; action : [ `Foretell | `Suspend of int ]
+        ; cost : string
+        }
   [@@deriving sexp, compare, equal, yojson]
 
   type t =
@@ -276,6 +282,7 @@ module Rules_player_meta : sig
     ; alive : bool
     ; open_mana_sources : int
     ; mana_pool : (string * int) list
+    ; wishboard : string list [@yojson.default []] [@sexp.default []]
     ; standing_yield : Rules_standing_yield.t option
     ; hold_priority : bool
     }

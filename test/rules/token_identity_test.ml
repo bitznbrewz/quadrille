@@ -71,6 +71,9 @@ let record_game () =
   let deck : Deck.t =
     { name = "Tokens"
     ; commander = card "Liesa, Shroud of Dusk"
+    ; partner = None
+  ; attractions = []
+  ; wishboard = []
     ; mainboard = swamps
     ; primer = ""
     }

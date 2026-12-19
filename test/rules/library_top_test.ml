@@ -36,7 +36,7 @@ let playable t obj =
   List.exists (priority t Seat_0) ~f:(function
     | Play_land { card_id = id; _ } | Cast_spell { card_id = id; _ } ->
       Ids.Card_instance_id.equal id (card_id obj)
-    | Pass -> false)
+    | Pass | Special_action _ -> false)
 ;;
 
 let%test_unit "Citadel follows spells and lands, with timing, life and land limits" =

@@ -16,8 +16,8 @@ val validate_bindings
     - Structural bounds ([Modal], [Sequence] depth <= 8, no zero-cost infinite loops,
       [from_zone = Battlefield] on activated abilities)
     - Rejection of card-specific hardcoded DSL constructors
-    - Mechanical honesty downgrade ([Full] -> [Partial]) when auto-picking effects or
-      auto-picking graveyard target specs are used. *)
+    - Mechanical honesty downgrade ([Full] -> [Partial]) when the engine fixes a
+      meaningful choice such as the order of separate payment groups. *)
 val lint_card_def
   :  oracle:Card.Oracle_card.t
   -> Cr_card_dsl.Card_def.t

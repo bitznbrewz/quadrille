@@ -585,3 +585,116 @@ let%test_unit "Card previews show the selected Harnfel face on the stack and bat
     in
     Deferred.List.iter [ true; false ] ~how:`Sequential ~f:run)
 ;;
+
+let%test_unit "Prepared spell uses the creature ID, survives restore and replays as an \
+               independent cast"
+  =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let seats = seats_with "Blazing Firesinger // Seething Song" in
+    let room_code = "prepared" in
+    let on_update ~new_logs:_ = ()
+    and on_bots_changed () = () in
+    let%bind t =
+      S.create ~room_code ~seed:15 ~seats ~on_update ~on_bots_changed ()
+      >>| Result.ok_or_failwith
+    in
+    let apply t seat action =
+      submit t seat (frame t seat 1 action) |> Result.ok_or_failwith
+    in
+    List.iter [ 0; 1; 2 ] ~f:(fun seat ->
+      S.set_hold_priority t ~seat true |> Result.ok_or_failwith;
+      apply t seat (Choose_option_indices { indices = [ 0 ] }));
+    let rec seek fuel lands =
+      if fuel = 0 then failwith "Never offered the prepared instant";
+      let%bind () = S.advance_until_human_or_done t in
+      let seat = (state t (Seat 0)).awaiting_seat |> Option.value_exn in
+      let continue action lands =
+        apply t seat action;
+        seek (fuel - 1) lands
+      in
+      match (state t (Seat seat)).pending_prompt with
+      | Some (Priority { choices }) ->
+        let priority_choice =
+          List.find_map choices ~f:(fun c ->
+            if seat <> 0
+            then None
+            else (
+              match c.kind with
+              | Cast_spell { card_name = "Seething Song"; card_id; _ } ->
+                Some (`Ready card_id)
+              | Cast_spell { card_name = "Blazing Firesinger"; _ } ->
+                Some (`Play (c.index, lands))
+              | Play_land { card_name; _ }
+                when lands < 3 && (lands > 0 || String.equal card_name "Mountain") ->
+                Some (`Play (c.index, lands + 1))
+              | _ -> None))
+        in
+        (match priority_choice with
+         | Some (`Ready id) -> return id
+         | Some (`Play (index, lands)) -> continue (Choose_legal_index { index }) lands
+         | None -> continue (Pass { standing_yield = None }) lands)
+      | Some (Declare_attackers _) ->
+        continue (Declare_attackers { assignments = [] }) lands
+      | Some (Declare_blockers _) ->
+        continue (Declare_blockers { assignments = [] }) lands
+      | Some (Choose_options { min_choices; options; _ }) ->
+        let indices =
+          List.filter_mapi options ~f:(fun i opt ->
+            Option.some_if (not (String.is_substring opt ~substring:"Firesinger")) i)
+        in
+        continue (Choose_option_indices { indices = List.take indices min_choices }) lands
+      | prompt ->
+        raise_s [%message "Unexpected prompt" (prompt : P.Rules_prompt.t option)]
+    in
+    let%bind id = seek 800 0 in
+    let check t expected =
+      List.iter [ Viewer.Spectator; Seat 0; Seat 1 ] ~f:(fun viewer ->
+        let p = List.find_exn (view ~viewer t).players ~f:(fun p -> p.seat = 0) in
+        let obj = List.find_exn p.battlefield ~f:(fun o -> o.id = id) in
+        [%test_eq: string option] expected obj.prepared_spell)
+    in
+    check t (Some "Seething Song");
+    let persisted = S.export_persisted_state t in
+    S.close t;
+    let%bind t =
+      S.restore ~room_code ~persisted ~on_update ~on_bots_changed ()
+      >>| Result.ok_or_failwith
+    in
+    let%bind () = S.advance_until_human_or_done t in
+    check t (Some "Seething Song");
+    let player = state t (Seat 0) in
+    assert (List.mem player.playable_card_ids id ~equal:Int.equal);
+    assert (List.is_empty (state t Spectator).playable_card_ids);
+    let index =
+      match player.pending_prompt with
+      | Some (Priority { choices }) ->
+        List.find_map_exn choices ~f:(fun c ->
+          match c.kind with
+          | Cast_spell { card_name = "Seething Song"; card_id; _ } when id = card_id ->
+            Some c.index
+          | _ -> None)
+      | _ -> failwith "Expected a priority prompt"
+    in
+    apply t 0 (Choose_legal_index { index });
+    let%map () = S.advance_until_human_or_done t in
+    check t None;
+    List.iter [ Viewer.Seat 0; Seat 1; Spectator ] ~f:(fun viewer ->
+      let catalog = View.Card_catalog.create () in
+      let v, _ = S.project_view_interned t ~catalog ~viewer in
+      let song = List.hd_exn v.stack in
+      [%test_eq: Stack_item_kind.t] (Card id) song.kind;
+      assert (String.is_substring song.label ~substring:"Seething Song");
+      let face =
+        View.Card_catalog.find catalog (Option.value_exn song.card_id) |> Option.value_exn
+      in
+      [%test_eq: string] "Seething Song" face.name;
+      [%test_eq: int] 3 face.cmc;
+      assert (not face.is_permanent));
+    let journal = S.export_replay_journal t in
+    let report =
+      S.verify_replay_journal ~check_invariants:true journal |> Result.ok_or_failwith
+    in
+    [%test_eq: string] journal.final_event_digest report.digest;
+    S.close t)
+;;

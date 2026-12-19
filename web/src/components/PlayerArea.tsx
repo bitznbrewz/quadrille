@@ -21,6 +21,7 @@ import {
 import { computeAutoLaneMoves, computeAutoStackGroups } from '../engine/autoLanes';
 import { startCardPointerGesture } from '../engine/usePointerDrag';
 import { sfx } from '../engine/sfx';
+import { RulesStatusChip } from './RulesStatus';
 import { BoardSurface } from './BoardSurface';
 import { ContextMenuTarget } from './ContextMenu';
 import { LibraryPlay, LibraryTop } from './LibraryTop';
@@ -50,6 +51,25 @@ interface CollapsedLandGroup {
   repCard: CardRef;
   memberIds: number[];
 }
+
+const CommandStatus = ({ player }: { player: PlayerView }) => (
+  <>
+    {player.commander_casts.map((c) => (
+      <span
+        key={c.commander_name}
+        className="counter-chip static-chip"
+        title={`${c.commander_name} · ${c.count} command zone casts · tax +${c.count * 2}`}
+      >
+        {player.commander_casts.length > 1 ? c.commander_name.split(',')[0] : 'Tax'} +{c.count * 2}
+      </span>
+    ))}
+    {player.emblems?.map((text, index) => (
+      <span key={index} className="counter-chip static-chip" title={text} aria-label={text}>
+        Emblem
+      </span>
+    ))}
+  </>
+);
 
 const CmdrDamageTrack: React.FC<{
   maxDamage: number;
@@ -262,6 +282,8 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
           tl.includes('basic') &&
           !o.face_down &&
           !o.is_commander &&
+          !o.prepared_spell &&
+          !o.rules_status &&
           !o.does_not_untap &&
           !legalTargetObjectIds?.has(o.id) &&
           o.attached_to === null &&
@@ -328,7 +350,9 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
     const topGyCard = resolveCard(topGy, catalog);
     const topExile = player.exile[player.exile.length - 1];
     const topExileCard = resolveCard(topExile, catalog);
-    const firstCmdr = player.command[0];
+    const commandTitle = player.command.map((obj) => resolveCard(obj, catalog)?.name)
+      .filter(Boolean).join(' & ') || 'Command Zone';
+    const firstCmdr = player.command.length === 1 ? player.command[0] : undefined;
     const firstCmdrCard = resolveCard(firstCmdr, catalog);
     const playableCmdr =
       isRulesActive && isSelf && playableCardIds
@@ -462,6 +486,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                   )}
                 </span>
               )}
+              <RulesStatusChip player={player} compact onOpen={onOpenPlayerDetails} />
               {(compactMode === 'wide' || maxCmdrDmg > 0) && (
                 <button
                   type="button"
@@ -510,13 +535,13 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                 }`}
                 data-drop-zone={isRulesActive ? undefined : `command:${player.seat}`}
                 onClick={() => {
-                  if (isRulesActive && playableCmdr) {
+                  if (isRulesActive && playableCmdr && player.command.length === 1) {
                     onRulesCardClick?.(playableCmdr, playableCmdrCard, true);
                     return;
                   }
                   onOpenPile(player.seat, 'command');
                 }}
-                title={firstCmdrCard ? `Commander: ${firstCmdrCard.name}` : 'Command Zone'}
+                title={commandTitle}
               >
                 {playableCmdr ? '✦ Cmd' : `Cmd ${player.command.length}`}
               </button>
@@ -603,6 +628,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                 ◇{rulesPlayerMeta.open_mana_sources}
               </span>
             )}
+            <RulesStatusChip player={player} compact onOpen={onOpenPlayerDetails} />
             <button
               type="button"
               className={`compact-stat-btn ${maxCmdrDmg >= 15 ? 'warn-chip' : ''}`}
@@ -916,15 +942,8 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                     {k}: {v}
                   </button>
                 ))}
-                {player.commander_casts.map((c) => (
-                  <span
-                    key={c.commander_name}
-                    className="counter-chip static-chip"
-                    title="Commander cast tax (+2 per cast)"
-                  >
-                    Tax +{c.count * 2}
-                  </span>
-                ))}
+                <RulesStatusChip player={player} onOpen={onOpenPlayerDetails} />
+                <CommandStatus player={player} />
                 {compactPiles && (
                   <span className="header-pile-chips">
                     {renderLibrary('chip')}
@@ -959,13 +978,13 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                       }`}
                       data-drop-zone={isRulesActive ? undefined : `command:${player.seat}`}
                       onClick={() => {
-                        if (isRulesActive && playableCmdr) {
+                        if (isRulesActive && playableCmdr && player.command.length === 1) {
                           onRulesCardClick?.(playableCmdr, playableCmdrCard, true);
                           return;
                         }
                         onOpenPile(player.seat, 'command');
                       }}
-                      title={firstCmdrCard ? `Commander: ${firstCmdrCard.name}` : 'Command Zone'}
+                      title={commandTitle}
                     >
                       {playableCmdr ? '✦ Cast Cmd' : `Cmd ${player.command.length}`}
                     </button>
@@ -1126,15 +1145,8 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                       {k}: {v}
                     </button>
                   ))}
-                  {player.commander_casts.map((c) => (
-                    <span
-                      key={c.commander_name}
-                      className="counter-chip static-chip"
-                      title="Commander cast tax (+2 per cast)"
-                    >
-                      Tax +{c.count * 2}
-                    </span>
-                  ))}
+                  <RulesStatusChip player={player} onOpen={onOpenPlayerDetails} />
+                  <CommandStatus player={player} />
                   {botInfo && (
                     <span
                       className={`tag bot opp-bot-tag ${botInfo.paused ? 'paused' : ''}`}
@@ -1223,11 +1235,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                         tableStore.setHovered(null);
                       }
                     }}
-                    title={
-                      firstCmdrCard
-                        ? `Command Zone: ${firstCmdrCard.name} (click to inspect)`
-                        : `Command Zone (${player.command.length})`
-                    }
+                    title={commandTitle}
                   >
                     Cmd {player.command.length}
                   </button>
@@ -1323,7 +1331,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
               } ${!isRulesActive && drag?.activeDropZone === `command:${player.seat}` ? 'drop-hover' : ''}`}
               data-drop-zone={isRulesActive ? undefined : `command:${player.seat}`}
               onClick={() => {
-                if (isRulesActive && isSelf && playableCmdr) {
+                if (isRulesActive && isSelf && playableCmdr && player.command.length === 1) {
                   onRulesCardClick?.(playableCmdr, playableCmdrCard, true);
                   return;
                 }
@@ -1338,85 +1346,86 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                   <span className="zone-pile-count">{player.command.length}</span>
                 )}
               </div>
-              {firstCmdr && (
-                <div
-                  className={`zone-pile-sub cmd-drag-handle ${playableCmdr ? 'is-castable' : ''}`}
-                  title={
-                    isRulesActive
-                      ? playableCmdr
-                        ? `Click to cast ${playableCmdrCard?.name ?? 'Commander'} from Command Zone`
-                        : 'Click to inspect Command Zone'
-                      : 'Drag to stack/battlefield • Double-click to cast • Click to open pile • Right-click for actions'
-                  }
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (isRulesActive) {
-                      if (isSelf && playableCmdr) {
-                        onRulesCardClick?.(playableCmdr, playableCmdrCard, true);
-                      } else if (isSelf && firstCmdr) {
-                        onRulesCardClick?.(firstCmdr, firstCmdrCard, false);
-                      } else {
+              {player.command.map((commander) => {
+                const card = resolveCard(commander, catalog);
+                const playable = Boolean(isRulesActive && isSelf && playableCardIds?.has(commander.id));
+                return (
+                  <div
+                    key={commander.id}
+                    className={`zone-pile-sub cmd-drag-handle ${playable ? 'is-castable' : ''}`}
+                    title={
+                      isRulesActive
+                        ? playable
+                          ? `Click to cast ${card?.name ?? 'Commander'} from Command Zone`
+                          : 'Click to inspect Command Zone'
+                        : 'Drag to stack/battlefield • Double-click to cast • Click to open pile • Right-click for actions'
+                    }
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (isRulesActive) {
+                        if (isSelf) {
+                          onRulesCardClick?.(commander, card, playable);
+                        } else {
+                          onOpenPile(player.seat, 'command');
+                        }
+                        return;
+                      }
+                      if (!canAct) {
                         onOpenPile(player.seat, 'command');
                       }
-                      return;
-                    }
-                    if (!canAct) {
-                      onOpenPile(player.seat, 'command');
-                    }
-                  }}
-                  onPointerEnter={(e) => {
-                    if (tableStore.getDrag()) return;
-                    const hoverTarget = playableCmdr ?? firstCmdr;
-                    const hoverCard = playableCmdr ? playableCmdrCard : firstCmdrCard;
-                    if (hoverCard) {
-                      tableStore.setHovered({
-                        card: hoverCard,
-                        activeFace: hoverTarget.active_face,
-                        obj: hoverTarget,
-                        anchorX: e.clientX,
+                    }}
+                    onPointerEnter={(e) => {
+                      if (tableStore.getDrag()) return;
+                      if (card) {
+                        tableStore.setHovered({
+                          card,
+                          activeFace: commander.active_face,
+                          obj: commander,
+                          anchorX: e.clientX,
+                        });
+                      }
+                    }}
+                    onPointerLeave={() => tableStore.setHovered(null)}
+                    onPointerDown={(e) => {
+                      if (!canAct || isRulesActive) return;
+                      e.stopPropagation();
+                      startCardPointerGesture({
+                        e,
+                        sourceKind: 'command',
+                        sourceSeat: player.seat,
+                        obj: commander,
+                        card,
+                        mySeat,
+                        sendCommand: onCommand,
+                        onQuickClick: () => {
+                          if (cmdClickTimerRef.current !== null) {
+                            clearTimeout(cmdClickTimerRef.current);
+                          }
+                          cmdClickTimerRef.current = window.setTimeout(() => {
+                            cmdClickTimerRef.current = null;
+                            onOpenPile(player.seat, 'command');
+                          }, 320);
+                        },
+                        onDoubleClick: () => {
+                          if (cmdClickTimerRef.current !== null) {
+                            clearTimeout(cmdClickTimerRef.current);
+                            cmdClickTimerRef.current = null;
+                          }
+                          sfx.cast();
+                          onCommand(cmd.cast(commander.id));
+                        },
                       });
-                    }
-                  }}
-                  onPointerLeave={() => tableStore.setHovered(null)}
-                  onPointerDown={(e) => {
-                    if (!canAct || isRulesActive) return;
-                    e.stopPropagation();
-                    startCardPointerGesture({
-                      e,
-                      sourceKind: 'command',
-                      sourceSeat: player.seat,
-                      obj: firstCmdr,
-                      card: firstCmdrCard,
-                      mySeat,
-                      sendCommand: onCommand,
-                      onQuickClick: () => {
-                        if (cmdClickTimerRef.current !== null) {
-                          clearTimeout(cmdClickTimerRef.current);
-                        }
-                        cmdClickTimerRef.current = window.setTimeout(() => {
-                          cmdClickTimerRef.current = null;
-                          onOpenPile(player.seat, 'command');
-                        }, 320);
-                      },
-                      onDoubleClick: () => {
-                        if (cmdClickTimerRef.current !== null) {
-                          clearTimeout(cmdClickTimerRef.current);
-                          cmdClickTimerRef.current = null;
-                        }
-                        sfx.cast();
-                        onCommand(cmd.cast(firstCmdr.id));
-                      },
-                    });
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onOpenContextMenu(e, { kind: 'object', obj: firstCmdr });
-                  }}
-                >
-                  {(playableCmdr ? playableCmdrCard : firstCmdrCard)?.name ?? 'Commander'}
-                </div>
-              )}
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onOpenContextMenu(e, { kind: 'object', obj: commander });
+                    }}
+                  >
+                    {card?.name ?? 'Commander'}
+                  </div>
+                );
+              })}
             </div>
           </div>
           )}

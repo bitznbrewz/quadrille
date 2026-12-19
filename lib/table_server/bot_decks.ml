@@ -78,6 +78,12 @@ let default_repo_root () =
   |> Option.value ~default:"."
 ;;
 
+let commander_label ?(default = "Custom Deck") (cards : Card_ref.t list) =
+  match cards with
+  | [] -> default
+  | cards -> List.map cards ~f:(fun card -> card.name) |> String.concat ~sep:" & "
+;;
+
 let load_playgroup_presets ~repo_root : Preset.t list =
   let path = playgroup_path repo_root in
   match Sys_unix.is_file path with
@@ -89,7 +95,7 @@ let load_playgroup_presets ~repo_root : Preset.t list =
        List.mapi entries ~f:(fun idx (_seat, deck) ->
          { Preset.id = sprintf "playgroup_%d_%s" idx (sanitize_id deck.commander.name)
          ; name = deck.name
-         ; commander = deck.commander.name
+         ; commander = Quadrille_rules.Deck.commander_name deck
          ; source_label = "playgroup_pod.json"
          ; primer = deck.primer
          ; kind = `Pod_deck deck
@@ -117,11 +123,12 @@ let load_text_deck_presets ~repo_root : Preset.t list =
           | Ok parsed ->
             let commander =
               match parsed.commanders with
-              | first :: _ -> first.name
               | [] -> Filename.chop_extension fname
+              | cards -> List.map cards ~f:(fun c -> c.name) |> String.concat ~sep:" & "
             in
             let pretty_name =
-              Filename.chop_extension fname
+              if String.equal fname "circus_of_value.txt" then "IT'S A CIRCUS OF VALUE"
+              else Filename.chop_extension fname
               |> String.tr ~target:'_' ~replacement:' '
               |> String.split ~on:' '
               |> List.map ~f:String.capitalize
@@ -210,13 +217,13 @@ let resolve_preset ~scryfall (preset : Preset.t) =
   match preset.kind with
   | `Text_deck text -> Scryfall.resolve_decklist scryfall text
   | `Pod_deck deck ->
-    let names = deck.commander.name :: List.map deck.mainboard ~f:(fun c -> c.name) in
+    let names = List.map (Quadrille_rules.Deck.cards deck) ~f:(fun c -> c.name) in
     let%map resolved_map, warnings = Scryfall.resolve_names scryfall names in
     let lookup (oracle : Quadrille_protocol.Card.Oracle_card.t) =
       let key = String.lowercase (String.strip oracle.name) in
       merge_scryfall_and_oracle ~oracle (Map.find resolved_map key)
     in
-    let commanders = [ lookup deck.commander ] in
+    let commanders = List.map (Quadrille_rules.Deck.commanders deck) ~f:lookup in
     let mainboard = List.map deck.mainboard ~f:lookup in
     Ok (commanders, mainboard, warnings)
 ;;

@@ -20,7 +20,7 @@ let visible_stack t =
   match t.resolving_stack_context with
   | Some { resolving = item; _ } ->
     (match item.kind with
-     | Spell { plan = { obj_id; _ }; is_copy = false; _ } when not (Zone.equal (obj_exn t obj_id).zone Stack) ->
+     | Spell { plan = { obj_id; _ }; origin = Cast_card; _ } when not (Zone.equal (obj_exn t obj_id).zone Stack) ->
        t.stack
      | Spell _ | Triggered _ | Activated _ ->
        (* CR 405.2, 608.2n. New items, such as earlier Storm copies,
@@ -59,7 +59,7 @@ let invariant (t : t) : unit =
         ; priority_seat = (t.priority_seat : Seat.t)
         }])
     (fun () ->
-      assert (t.extra_combats >= 0);
+      assert (t.combats_started >= 0);
       let active_ids = ref Ids.Card_instance_id.Set.empty in
       let record_active ~where id =
         if Set.mem !active_ids id
@@ -71,7 +71,8 @@ let invariant (t : t) : unit =
             ();
         active_ids := Set.add !active_ids id
       in
-      let check_player_zone ~seat ~zone ~zone_name ?(require_commander = false) ids =
+      let check_player_zone ~seat ~zone ?(require_commander = false) ids =
+        let zone_name = Zone.to_string zone in
         List.iter ids ~f:(fun id ->
           let o =
             match find_obj t id with
@@ -93,22 +94,38 @@ let invariant (t : t) : unit =
       List.iter t.seats ~f:(fun s ->
         let p = player t s in
         assert (p.experience_counters >= 0);
+        assert (p.tickets >= 0 && p.visits_this_turn >= 0);
+        assert (List.length p.commanders >= 1 && List.length p.commanders <= 2);
+        List.iter p.commanders ~f:(fun (id, _) ->
+          let commander = obj_exn t id in
+          assert (commander.is_commander && Seat.equal commander.owner s));
+        Map.iteri p.commander_casts ~f:(fun ~key ~data ->
+          assert (data > 0 && List.Assoc.mem p.commanders key ~equal:Ids.Card_instance_id.equal));
+        Map.iteri p.commander_damage_from ~f:(fun ~key ~data ->
+          assert (data > 0 && (obj_exn t key).is_commander));
         if not p.alive
         then (
           assert (List.is_empty p.library);
+          assert (List.is_empty p.attraction_deck);
+          assert (List.is_empty p.junkyard);
+          assert (List.is_empty p.wishboard);
           assert (List.is_empty p.hand);
           assert (List.is_empty p.graveyard);
           assert (List.is_empty p.exile);
           assert (List.is_empty p.command_zone))
         else (
-          check_player_zone ~seat:s ~zone:Library ~zone_name:"library" p.library;
-          check_player_zone ~seat:s ~zone:Hand ~zone_name:"hand" p.hand;
-          check_player_zone ~seat:s ~zone:Graveyard ~zone_name:"graveyard" p.graveyard;
-          check_player_zone ~seat:s ~zone:Exile ~zone_name:"exile" p.exile;
+          check_player_zone ~seat:s ~zone:Library p.library;
+          check_player_zone ~seat:s ~zone:Attraction_deck p.attraction_deck;
+          check_player_zone ~seat:s ~zone:Junkyard p.junkyard;
+          check_player_zone ~seat:s ~zone:Wishboard p.wishboard;
+          List.iter (p.attraction_deck @ p.junkyard) ~f:(fun id ->
+            assert (Cr_object.is_attraction_card (obj_exn t id)));
+          check_player_zone ~seat:s ~zone:Hand p.hand;
+          check_player_zone ~seat:s ~zone:Graveyard p.graveyard;
+          check_player_zone ~seat:s ~zone:Exile p.exile;
           check_player_zone
             ~seat:s
             ~zone:Command
-            ~zone_name:"command_zone"
             ~require_commander:true
             p.command_zone));
       for idx = 0 to 3 do
@@ -117,6 +134,9 @@ let invariant (t : t) : unit =
         then (
           let p = t.players.(idx) in
           assert (List.is_empty p.library);
+          assert (List.is_empty p.attraction_deck);
+          assert (List.is_empty p.junkyard);
+          assert (List.is_empty p.wishboard);
           assert (List.is_empty p.hand);
           assert (List.is_empty p.graveyard);
           assert (List.is_empty p.exile);
@@ -198,7 +218,7 @@ let invariant (t : t) : unit =
                      (Dsl.Bound_targets.additional plan.targets))
          | Triggered _ | Activated _ -> ());
         match item.kind with
-        | Spell { plan = { obj_id; _ }; is_copy = false; _ } ->
+        | Spell { plan = { obj_id; _ }; origin = Cast_card; _ } ->
           let o =
             match find_obj t obj_id with
             | Some o -> o
@@ -210,7 +230,7 @@ let invariant (t : t) : unit =
           in
           assert (Zone.equal o.zone Stack);
           record_active ~where:"stack" obj_id
-        | Spell { is_copy = true; _ } | Triggered _ | Activated _ -> ());
+        | Spell { origin = (Cast_copy _ | Spell_copy); _ } | Triggered _ | Activated _ -> ());
       (match pending_choice_origin t with
        | Replacement (Entry id) -> assert (not (Zone.equal (obj_exn t id).zone Battlefield))
        | _ -> ());
@@ -218,7 +238,10 @@ let invariant (t : t) : unit =
       Hashtbl.iteri t.objects ~f:(fun ~key ~data:o ->
         assert (Ids.Card_instance_id.equal key o.id);
         assert (Ids.Card_instance_id.(o.id < t.next_card_id));
-        if not (Zone.equal o.zone Battlefield) then assert (Option.is_none o.control_origin);
+        assert (Bool.equal o.prepared (Option.is_some o.prepared_from));
+        if not (Zone.equal o.zone Battlefield) then (
+          assert (not o.prepared);
+          assert (Option.is_none o.control_origin));
         if Zone.equal o.zone Outside_game
         then (
           assert (not (Set.mem !active_ids o.id));
@@ -354,7 +377,7 @@ let reveal_card_to_seat t ~card_id ~viewer =
     in
     obj.visibility <- reveal obj.visibility;
     (* A separate private grant can outlast a brief public reveal. *)
-    t.entry_reveals <- List.map t.entry_reveals ~f:(fun (id, stamp, prior) ->
+    t.temporary_reveals <- List.map t.temporary_reveals ~f:(fun (id, stamp, prior) ->
       if Ids.Card_instance_id.equal id card_id && Timestamp.equal stamp obj.timestamp
       then id, stamp, reveal prior
       else id, stamp, prior)
@@ -417,7 +440,7 @@ let open_mana_sources t seat =
   let life_cost_bound =
     List.sum (module Int) sources ~f:(fun src ->
       List.fold src.modes ~init:0 ~f:(fun cost -> function
-        | Produce_choice { life_cost; _ } -> Int.max cost life_cost
+        | Produce_choice { life_cost; _ } | Produce_bundle { life_cost; _ } -> Int.max cost life_cost
         | _ -> cost))
   in
   if life_cost_bound <= life_available
@@ -427,6 +450,111 @@ let open_mana_sources t seat =
       ~pool ~sources ~life_available ~damage_loss:(mana_damage_loss t seat)
       ~cost:(Cr_mana_cost.make ~x_count:1 []) ()
 ;;
+
+let emblems t seat =
+  let level = (player t seat).ring_level in
+  let ring = if level = 0 then [] else [ sprintf "The Ring — level %d" level ] in
+  ring
+  @ List.filter_map (player t seat).hand_size_rules ~f:(fun (_, limit, name) ->
+    Option.map name ~f:(fun name ->
+      let rule = Option.value_map limit ~default:"No maximum hand size"
+          ~f:(sprintf "Maximum hand size of %d") in
+      name ^ " — " ^ rule))
+;;
+
+let level t (obj : Cr_object.t) =
+  Option.value (Map.find t.permanent_levels obj.timestamp) ~default:1
+;;
+
+let visit_links t (obj : Cr_object.t) =
+  List.concat_map t.delayed_triggers ~f:(fun d ->
+    match d.event, d.trigger.subject with
+    | Visit_chosen _, Some (Event_cards links)
+      when Ids.Card_instance_id.equal d.trigger.source.source_id obj.id
+           && Timestamp.equal d.trigger.source.source_timestamp obj.timestamp ->
+      List.filter_map links ~f:(fun link ->
+        Option.some_if (same_source_object t link) (obj_exn t link.source_id))
+    | _ -> [])
+;;
+
+let object_status t (obj : Cr_object.t) : Quadrille_core.Rules_view.object_status option =
+  let on_field = Zone.equal obj.zone Battlefield in
+  let in_exile = Zone.equal obj.zone Exile in
+  let ev = if on_field then Map.find (evaluate_battlefield t) obj.id else None in
+  let has ty =
+    Option.exists ev ~f:(fun card -> List.mem card.subtypes ty ~equal:Subtype.equal)
+  in
+  let attraction_lights =
+    match ev with
+    | Some c when has Attraction -> Deck.attraction_lights c.name
+    | _ -> []
+  in
+  let midway =
+    if (not on_field) || obj.face_down
+    then []
+    else List.map (visit_links t obj) ~f:Cr_object.physical_name
+  in
+  let ring_bearer = on_field && is_bearer t obj in
+  let class_level = Option.some_if (has Class) (level t obj) in
+  let foretold =
+    in_exile
+    && obj.face_down
+    && List.exists t.play_permissions ~f:(fun grant ->
+      match grant.mode, grant.scope with
+      | Foretold _, One (id, stamp) ->
+        Ids.Card_instance_id.equal id obj.id && Timestamp.equal stamp obj.timestamp
+      | _ -> false)
+  in
+  let suspended =
+    Option.some_if (suspended t obj) (Cr_object.counter_count obj (Generic "time"))
+  in
+  if List.is_empty attraction_lights
+     && List.is_empty midway
+     && (not ring_bearer)
+     && Option.is_none class_level
+     && (not foretold)
+     && Option.is_none suspended
+  then None
+  else Some { attraction_lights; midway; ring_bearer; class_level; foretold; suspended }
+;;
+
+let player_status_with_eval t ~eval seat : Quadrille_core.Rules_view.player_status option =
+  let p = player t seat in
+  let attraction_deck_count = List.length p.attraction_deck in
+  let wishboard_count = List.length p.wishboard in
+  if attraction_deck_count = 0
+     && List.is_empty p.junkyard
+     && wishboard_count = 0
+     && Option.is_none p.last_visit
+     && p.tickets = 0
+     && p.ring_level = 0
+     && List.is_empty p.restricted_mana
+     && not (controls_attraction ~eval seat)
+  then None
+  else (
+    let restricted_mana =
+      List.map p.restricted_mana ~f:(fun (symbol, types) ->
+        let color =
+          match symbol with
+          | Color c -> Card.Color.to_symbol c
+          | Colorless -> "C"
+        in
+        color, List.map types ~f:(fun ty -> Sexp.to_string (Card.Card_type.sexp_of_t ty)))
+    in
+    Some
+      { attraction_deck_count
+      ; wishboard_count
+      ; restricted_mana
+      ; tickets = p.tickets
+      ; ring_level = p.ring_level
+      ; last_visit = p.last_visit
+      ; visits_this_turn = p.visits_this_turn
+      ; junkyard =
+          List.map p.junkyard ~f:(fun id -> Cr_object.physical_name (obj_exn t id))
+      })
+;;
+
+let player_status t seat = player_status_with_eval t ~eval:(evaluate_battlefield t) seat
 
 let project_for_seat t for_seat : View.Seat_view.t =
   let eval = evaluate_battlefield t in
@@ -439,9 +567,14 @@ let project_for_seat t for_seat : View.Seat_view.t =
           let c = obj_exn t id in
           ({ instance_id = id; oracle = Cr_object.For_view.oracle c } : View.Hand_card_view.t))
       in
+      let commander_casts =
+        List.map p.commanders ~f:(fun (id, printed) ->
+          Printed_characteristics.name printed, casts_from_command p id)
+      in
       let commander_damage_taken =
-        List.map (all_seats t) ~f:(fun src ->
-          src, p.commander_damage_from.(Seat.to_int src))
+        List.concat_map (all_seats t) ~f:(fun src ->
+          List.map (player t src).commanders ~f:(fun (id, printed) ->
+            src, Printed_characteristics.name printed, damage_from_commander p id))
       in
       ({ seat = s
        ; deck_name = p.deck_name
@@ -452,7 +585,9 @@ let project_for_seat t for_seat : View.Seat_view.t =
        ; graveyard_top =
            List.take p.graveyard 5 |> List.map ~f:(fun id -> Cr_object.physical_name (obj_exn t id))
        ; command_zone
-       ; commander_casts = p.commander_casts
+       ; commander_casts
+       ; emblems = emblems t s
+       ; rules_status = player_status_with_eval t ~eval s
        ; commander_damage_taken
        ; open_mana_sources
        }
@@ -479,6 +614,8 @@ let project_for_seat t for_seat : View.Seat_view.t =
            ; controller = ev.controller
            ; is_commander = obj.is_commander
            ; tapped = obj.tapped
+           ; prepared_spell = prepared_spell_name t obj
+           ; rules_status = object_status t obj
            ; summoning_sick = summoning_sick obj ev
            ; plus_one_counters = plus_one
            ; damage_marked = obj.damage_marked
@@ -589,6 +726,8 @@ let alloc_object
     ; summoning_sick = false
     ; phased_out = false
     ; face_down = false
+    ; prepared = false
+    ; prepared_from = None
     ; counters = Counter_kind.Map.empty
     ; damage_marked = 0
     ; deathtouch_damage_marked = false
@@ -625,18 +764,34 @@ let empty_unseated_player () : player_state =
   ; alive = false
   ; life = 0
   ; mana_pool = Mana_pool.empty ()
+  ; restricted_mana = []
   ; library = []
+  ; attraction_deck = []
+  ; junkyard = []
+  ; wishboard = []
+  ; visits_this_turn = 0
+  ; last_visit = None
+  ; tickets = 0
+  ; ring_level = 0
+  ; ring_bearer = None
   ; hand = []
   ; graveyard = []
   ; exile = []
   ; command_zone = []
-  ; commander_casts = 0
-  ; commander_damage_from = Array.create ~len:4 0
+  ; commanders = []
+  ; commander_casts = Ids.Card_instance_id.Map.empty
+  ; commander_damage_from = Ids.Card_instance_id.Map.empty
   ; standing_yield = None
   ; hold_priority = false
   ; drew_from_empty_library = false
+  ; turns_taken = 0
   ; cards_drawn_this_turn = 0
   ; extra_land_drops_this_turn = 0
+  ; attacked_this_turn = false
+  ; creature_spells_cast_this_turn = 0
+  ; mana_spent_casting_this_turn = 0
+  ; sacrificed_this_turn = []
+  ; next_cast_keywords = []
   ; spells_cast_this_turn = 0
   ; instants_sorceries_cast = 0
   ; cant_gain_life_this_turn = false; life_gained_this_turn = 0
@@ -645,9 +800,11 @@ let empty_unseated_player () : player_state =
   ; noncombat_damage_dealt_to_opps_this_turn = 0
   ; spells_cast_by_name = String.Map.empty
   ; protected_until_next_turn = false
-  ; hand_size_rule = None
+  ; hand_size_rules = []
   ; hexproof_this_turn = false; rad_counters = 0
   ; experience_counters = 0
+  ; phase_in_on_visit = []
+  ; ignore_next_roll = []
   ; phase_in_at_untap = []
   }
 ;;
@@ -669,7 +826,7 @@ let create
   let overlay_error (deck : Deck.t) =
     if Map.is_empty extra_defs then None
     else
-      List.find_map (deck.commander :: deck.mainboard) ~f:(fun oracle ->
+      List.find_map (Deck.cards deck) ~f:(fun oracle ->
         if Dsl.has_builtin oracle.name then None
         else
           Option.bind (Dsl.lookup_by_name ~extra_defs oracle.name) ~f:(fun def ->
@@ -710,8 +867,9 @@ let create
             match Map.find map seat with
             | None -> empty_unseated_player ()
             | Some deck ->
-              let cmd_id =
-                alloc_object
+              let commander_ids =
+                List.map (Deck.commanders deck) ~f:(fun oracle ->
+                  alloc_object
                   ~extra_defs
                   ~objects
                   ~next_card_id
@@ -720,7 +878,7 @@ let create
                   ~zone:Command
                   ~is_commander:true
                   ~visibility:Public
-                  deck.commander
+                  oracle)
               in
               let lib_ids =
                 List.map deck.mainboard ~f:(fun oracle ->
@@ -736,24 +894,58 @@ let create
                     oracle)
                 |> shuffle_ids rng
               in
+              let auxiliary zone visibility cards =
+                List.map cards ~f:(fun oracle ->
+                  alloc_object
+                    ~extra_defs
+                    ~objects
+                    ~next_card_id
+                    ~next_timestamp
+                    ~owner:seat
+                    ~zone
+                    ~is_commander:false
+                    ~visibility
+                    oracle)
+              in
+              let attraction_deck =
+                auxiliary Attraction_deck Hidden_from_all deck.attractions
+                |> shuffle_ids rng
+              in
+              let wishboard = auxiliary Wishboard (Only [ seat ]) deck.wishboard in
               { deck_name = deck.name
               ; deck_primer = deck.primer
-              ; commander_colors = deck.commander.color_identity
+              ; commander_colors = Deck.color_identity deck
               ; alive = true
               ; life = 40
               ; mana_pool = Mana_pool.empty ()
+              ; restricted_mana = []
               ; library = lib_ids
+              ; attraction_deck
+              ; junkyard = []
+              ; wishboard
+              ; visits_this_turn = 0
+              ; last_visit = None
+              ; tickets = 0
+              ; ring_level = 0
+              ; ring_bearer = None
               ; hand = []
               ; graveyard = []
               ; exile = []
-              ; command_zone = [ cmd_id ]
-              ; commander_casts = 0
-              ; commander_damage_from = Array.create ~len:4 0
+              ; command_zone = commander_ids
+              ; commanders = List.map commander_ids ~f:(fun id -> id, (Hashtbl.find_exn objects id).printed)
+              ; commander_casts = Ids.Card_instance_id.Map.empty
+              ; commander_damage_from = Ids.Card_instance_id.Map.empty
               ; standing_yield = None
               ; hold_priority = false
               ; drew_from_empty_library = false
+              ; turns_taken = (if Seat.equal seat (List.hd_exn seats) then 1 else 0)
               ; cards_drawn_this_turn = 0
               ; extra_land_drops_this_turn = 0
+              ; attacked_this_turn = false
+              ; creature_spells_cast_this_turn = 0
+              ; mana_spent_casting_this_turn = 0
+              ; sacrificed_this_turn = []
+              ; next_cast_keywords = []
               ; spells_cast_this_turn = 0
               ; instants_sorceries_cast = 0
               ; cant_gain_life_this_turn = false; life_gained_this_turn = 0
@@ -762,9 +954,11 @@ let create
               ; noncombat_damage_dealt_to_opps_this_turn = 0
               ; spells_cast_by_name = String.Map.empty
               ; protected_until_next_turn = false
-              ; hand_size_rule = None
+              ; hand_size_rules = []
               ; hexproof_this_turn = false; rad_counters = 0
               ; experience_counters = 0
+              ; phase_in_on_visit = []
+              ; ignore_next_roll = []
               ; phase_in_at_untap = []
               })
         in
@@ -790,7 +984,8 @@ let create
           ; effect_provenance = Int.Map.empty
           ; commanders_pending_cz_sba = []
           ; extra_turns = []
-          ; extra_combats = 0
+          ; combats_started = 0
+          ; extra_combats = []
           ; resume_turn = None
           ; turn = 1
           ; active_seat = first_seat
@@ -800,6 +995,12 @@ let create
           ; lands_played_this_turn = 0
           ; draw_step_done = false
           ; cleanup_priority = false
+          ; permanent_levels = Int.Map.empty
+          ; phased_pairs = Int.Map.empty
+          ; damage_pairs_this_turn = Int.Map.empty
+          ; permanents_to_graveyard_this_turn = 0
+          ; creatures_died_this_turn = 0
+          ; ability_resolutions = Int.Map.empty
           ; total_spells_cast_this_turn = 0
           ; turn_talk_done = false
           ; combat_talk_done = false
@@ -830,7 +1031,7 @@ let create
           ; events_rev = []
           ; recent_talk_rev = []
           ; recent_log_rev = []
-          ; entry_reveals = []
+          ; temporary_reveals = []
           ; loop_history = Loop.empty
           ; outcome = None
           ; eval_cache = None
@@ -854,7 +1055,9 @@ let create
         (match t.opening with
          | Some op -> refresh_opening_prompt t op
          | None ->
-           ignore (emit t (Turn_started { turn = 1; active = first_seat }) : Ids.Event_seq.t));
+           zone_step t (Opening_actions seats);
+           if Option.is_some t.pending_prompt then t.pending_first_turn <- true
+           else ignore (emit t (Turn_started { turn = 1; active = first_seat }) : Ids.Event_seq.t));
         Ok t)
 ;;
 
@@ -906,6 +1109,27 @@ module Inspect = struct
   let visible_library_top t = library_top t ~eval:(evaluate_battlefield t) ~public_only:false
   let revealed_library_top t = library_top t ~eval:(evaluate_battlefield t) ~public_only:true
   let library t s = List.map (player t s).library ~f:(obj_exn t)
+  let attraction_deck t s = List.map (player t s).attraction_deck ~f:(obj_exn t)
+  let junkyard t s = List.map (player t s).junkyard ~f:(obj_exn t)
+  let wishboard t s = List.map (player t s).wishboard ~f:(obj_exn t)
+  let level = level
+  let visit_links = visit_links
+  let object_status = object_status
+  let player_status = player_status
+  let visits_this_turn t s = (player t s).visits_this_turn
+  let ring_level t seat = (player t seat).ring_level
+
+  let ring_bearer t seat =
+    Option.bind (player t seat).ring_bearer ~f:(fun (id, _) ->
+      let obj = obj_exn t id in
+      Option.some_if
+        (is_bearer t obj
+         && Seat.equal obj.controller seat
+         && Zone.equal obj.zone Battlefield)
+        obj)
+  ;;
+
+  let tickets t s = (player t s).tickets
   let graveyard t s = List.map (player t s).graveyard ~f:(obj_exn t)
   let exile t s = List.map (player t s).exile ~f:(obj_exn t)
   let command_zone t s = List.map (player t s).command_zone ~f:(obj_exn t)
@@ -929,18 +1153,25 @@ module Inspect = struct
       | Spell _ | Activated _ | Triggered _ -> None)
   ;;
 
-  let stack_entries_with_faces t =
+  let map_stack_entries t ~f =
     List.map (visible_stack t) ~f:(fun item ->
-      let face =
+      let kind, face =
         match item.kind with
         | Spell { plan = { face; _ }; _ } ->
-          (match face.kind with
-           | Face_down_disguise -> None
-           | Primary | Mdfc_back | Split_half -> Some face.oracle)
+          let public =
+            match face.kind with
+            | Face_down_disguise -> None
+            | Primary | Mdfc_back | Split_half | Adventure_spell | Prepared_spell -> Some face.oracle
+          in
+          `Spell, public
         | Activated { source; _ } | Triggered { source; _ } ->
-          Option.map source.public_face ~f:Printed_characteristics.For_layers_and_view.to_oracle
+          `Ability, Option.map source.public_face ~f:Printed_characteristics.For_layers_and_view.to_oracle
       in
-      stack_entry_view item, face)
+      f (stack_entry_view item) ~kind ~face)
+  ;;
+
+  let stack_entries_with_faces t =
+    map_stack_entries t ~f:(fun item ~kind:_ ~face -> item, face)
   ;;
 
   let combat_attackers t =
@@ -1074,11 +1305,19 @@ module Inspect = struct
 
 
 
+  let emblems = emblems
+  let commanders t seat = List.map (player t seat).commanders ~f:(fun (id, _) -> obj_exn t id)
+  let commander_damage_by_id t ~defender id = damage_from_commander (player t defender) id
+  let commander_casts_by_id t id = casts_from_command (player t (obj_exn t id).owner) id
+
   let commander_damage t ~defender ~from_commander_owner =
-    (player t defender).commander_damage_from.(Seat.to_int from_commander_owner)
+    List.fold (player t from_commander_owner).commanders ~init:0 ~f:(fun n (id, _) ->
+      Int.max n (commander_damage_by_id t ~defender id))
   ;;
 
-  let commander_casts t s = (player t s).commander_casts
+  let commander_casts t s =
+    List.sum (module Int) (player t s).commanders ~f:(fun (id, _) -> commander_casts_by_id t id)
+  ;;
   let experience_counters t s = (player t s).experience_counters
 
   let attack_tax_against t ~defender ~num_attackers =
@@ -1129,6 +1368,8 @@ module Inspect = struct
       ; summoning_sick = false
       ; phased_out = false
       ; face_down = false
+      ; prepared = false
+      ; prepared_from = None
       ; counters = Counter_kind.Map.empty
       ; damage_marked = 0
       ; deathtouch_damage_marked = false
@@ -1280,6 +1521,20 @@ module Inspect = struct
                 List.iter saved_objs ~f:(fun (id, orig_obj) ->
                   Hashtbl.set t.objects ~key:id ~data:orig_obj)))
         in
+        List.iter t.seats ~f:(fun seat ->
+          let p = player t seat in
+          scramble_unrevealed_zone
+            ~top:None
+            ~get_zone:(fun () -> p.exile)
+            ~set_zone:(fun ids -> p.exile <- ids);
+          scramble_unrevealed_zone
+            ~top:None
+            ~get_zone:(fun () -> p.attraction_deck)
+            ~set_zone:(fun ids -> p.attraction_deck <- ids);
+          scramble_unrevealed_zone
+            ~top:None
+            ~get_zone:(fun () -> p.wishboard)
+            ~set_zone:(fun ids -> p.wishboard <- ids));
         let viewer_p = player t viewer in
         scramble_unrevealed_zone
           ~top:(visible_library_top t viewer)

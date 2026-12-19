@@ -320,7 +320,8 @@ let%test_unit "Fast-path and JSON versions of Explore and Rampant Growth resolve
           match Cr_engine.advance t with
           | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
             List.find_mapi_exn choices ~f:(fun i -> function
-              | Play_land { card_id; _ } | Cast_spell { card_id; _ } ->
+              | Play_land { card_id; _ } | Cast_spell { card_id; _ }
+              | Special_action { card_id; _ } ->
                 Option.some_if (Ids.Card_instance_id.equal card_id obj.id) i
               | Pass -> None)
           | _ -> failwith ("Expected priority to play " ^ Cr_types.Cr_object.physical_name obj)
@@ -352,7 +353,7 @@ let%test_unit "Temporary land play compilation is bounded and requires complete 
   let grant = "You may play an additional land this turn" in
   let card = spell grant in
   let def, _ = Card_compiler.try_fast_path_rules card |> Option.value_exn in
-  [%test_eq: Dsl.Effect.t] (Dsl.Spell.body def.spell) (Core (Additional_land_drops 1));
+  [%test_eq: Dsl.Effect.t] (Dsl.Spell.body def.spell) (Core (Extra (`Land_plays 1)));
   [%test_eq: string] (Card_compiler.summarize_card_def def) "Effect: +1 land play this turn";
   List.iter
     [ grant ^ ". Discard a card."
@@ -468,7 +469,7 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
     ~card:beast_within
     ~raw_json:
       {|{"coverage":"full","spell":{"kind":"sequence","effects":[{"kind":"move_object","target":{"domain":"permanent"},"destination":"destroy"},{"kind":"create_token","who":"previous_controller","token":{"name":"Beast","types":["Creature"],"subtypes":["Beast"],"colors":["G"],"power":3,"toughness":3,"keywords":[],"tapped":false}}]},"catalog_abilities":[{"kind":"interaction","interaction_kind":"removal"}]}|};
-  (* 5. Reanimate (GY reanimate -> Honesty Rule downgrades Full -> Partial) *)
+  (* 5. Reanimate lets the caster select a graveyard target. *)
   let reanimate =
     mk_card
       ~type_line:"Sorcery"
@@ -484,7 +485,7 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
     ~card:reanimate
     ~raw_json:
       {|{"coverage":"full","spell":{"kind":"sequence","effects":[{"kind":"move_object","destination":"reanimate","target":{"domain":"gy_permanent","filter":{"type":"Creature"}},"tapped":false},{"kind":"lose_life","amount":"previous_mana_value"}]},"catalog_abilities":[]}|};
-  (* 6. Viscera Seer (sac creature -> Scry 1 -> Honesty Rule downgrades Full -> Partial) *)
+  (* 6. Viscera Seer prompts for both the sacrifice cost and the scry. *)
   let viscera =
     mk_card
       ~type_line:"Creature — Vampire Wizard"
@@ -606,8 +607,8 @@ let%expect_test "JSON IR lowering, mechanical Honesty Rule, MDFC back face, and 
     Llanowar Elves: OK coverage=Full cat_abilities=1 warnings=0 summary=Mana: {G}
     Aesi, Tyrant of Gyre Strait: OK coverage=Full cat_abilities=2 warnings=0 summary=Static: +1 land drop · Trigger: Landfall -> Draw 1
     Beast Within: OK coverage=Full cat_abilities=1 warnings=0 summary=Effect: Destroy target (+Beast token)
-    Reanimate: OK coverage=Partial (auto-picked choice(s): graveyard card) cat_abilities=0 warnings=1 summary=Effect: Reanimate (lose MV life)
-    Viscera Seer: OK coverage=Partial (auto-picked choice(s): Scry, activated.cost.sacrifice_creatures) cat_abilities=0 warnings=1 summary=Activated: Scry 1
+    Reanimate: OK coverage=Full cat_abilities=0 warnings=0 summary=Effect: Reanimate (lose MV life)
+    Viscera Seer: OK coverage=Full cat_abilities=0 warnings=0 summary=Activated: Scry 1
     MDFC land side: Custom Sanctuary (etb=Always_tapped)
     Beast Within: REJECTED (spell out of bounds (999; expected 0..20))
     Viscera Seer: REJECTED (activated[0] is a repeatable zero-cost activated ability (infinite loop risk))
@@ -1672,9 +1673,11 @@ let%expect_test "M5: Evaluator.run_stage_0 and Refine_api respect runtime-compil
       s0_after.dsl_coverage.unique_fallback
       s0_after.dsl_coverage.unique_full;
     (* Also verify Refine_api threads extra_defs_snapshot into POST /api/refine/sessions *)
+    let token = String.make 64 'b' in
     let api =
       Refine_api.create
         ~data_dir
+        ~owner_token:(Refine_api.Owner_token.of_string token |> Or_error.ok_exn)
         ~catalog_snapshot:(fun () -> Room.Manager.catalog_snapshot mgr)
         ~extra_defs_snapshot:(fun () -> Room.Manager.cr_dsl_overlay_snapshot mgr)
         ()
@@ -1691,6 +1694,7 @@ let%expect_test "M5: Evaluator.run_stage_0 and Refine_api respect runtime-compil
     let req =
       Cohttp.Request.make
         ~meth:`POST
+        ~headers:(Cohttp.Header.init_with "authorization" ("Bearer " ^ token))
         (Uri.of_string "http://localhost/api/refine/sessions")
     in
     let%bind resp, resp_body = Refine_api.handle_request api ~body:req_body req in
@@ -2147,13 +2151,13 @@ let%test_unit "Generic mana overflow is rejected across explicit cost routes" =
   check (sprintf "{%d}{%d}{2}" Int.max_value Int.max_value) ~accepted:false
 ;;
 
-let%test_unit "Compiled overlays require schema 5 on disk and in session JSON" =
+let%test_unit "Compiled overlays require schema 8 on disk and in session JSON" =
   let module Def = Dsl.Card_def in
   let def = Def.default ~name:"Test overlay" ~coverage:Full in
   let body =
     match Def.sexp_of_t def with
-    | List [ List [ Atom "schema_version"; Atom "5" ]; List [ Atom "definition"; body ] ] -> body
-    | _ -> failwith "Expected a v5 envelope"
+    | List [ List [ Atom "schema_version"; Atom "8" ]; List [ Atom "definition"; body ] ] -> body
+    | _ -> failwith "Expected a v8 envelope"
   in
   let rejects f =
     match Result.try_with f with
@@ -2168,7 +2172,7 @@ let%test_unit "Compiled overlays require schema 5 on disk and in session JSON" =
   let card = mk_card ~type_line:"Artifact" def.name in
   assert (Result.is_error (Card_compiler.lower_cr_dsl_json ~card (Def.yojson_of_t def)));
   rejects (fun () -> Def.t_of_yojson encoded);
-  List.iter [ 2; 3; 4; 6 ] ~f:(fun version ->
+  List.iter [ 2; 3; 4; 5; 6; 7; 9 ] ~f:(fun version ->
     rejects (fun () ->
       Def.t_of_yojson (`Assoc [ "schema_version", `Int version; "definition", encoded ])));
   rejects (fun () ->
@@ -2184,6 +2188,9 @@ let%test_unit "Compiled overlays require schema 5 on disk and in session JSON" =
     ; Sexp.List [ List [ Atom "schema_version"; Atom "2" ]; List [ Atom "definition"; body ] ]
     ; Sexp.List [ List [ Atom "schema_version"; Atom "3" ]; List [ Atom "definition"; body ] ]
     ; Sexp.List [ List [ Atom "schema_version"; Atom "4" ]; List [ Atom "definition"; body ] ]
+    ; Sexp.List [ List [ Atom "schema_version"; Atom "5" ]; List [ Atom "definition"; body ] ]
+    ; Sexp.List [ List [ Atom "schema_version"; Atom "6" ]; List [ Atom "definition"; body ] ]
+    ; Sexp.List [ List [ Atom "schema_version"; Atom "7" ]; List [ Atom "definition"; body ] ]
     ]
     ~f:(fun sexp ->
       Out_channel.write_all path ~data:(Sexp.to_string_mach sexp);

@@ -178,6 +178,8 @@ let choose_attack_targets t seat ~eval ~requirements attacks =
 ;;
 
 let can_block
+  t
+  ~attacker
   ~(blocker : Cr_object.t)
   ~(blocker_ev : Evaluated_characteristics.t)
   ~(attacker_ev : Evaluated_characteristics.t)
@@ -186,7 +188,13 @@ let can_block
   && (not blocker.phased_out)
   && Evaluated_characteristics.is_creature blocker_ev
   && (not blocker_ev.cant_block)
-  && (not (Evaluated_characteristics.has_keyword attacker_ev Cant_be_blocked))
+  && Evaluated_characteristics.can_be_blocked attacker_ev
+  && (not (Evaluated_characteristics.protected_from attacker_ev blocker_ev))
+  && ((not (is_bearer t (obj_exn t attacker)))
+      || Evaluated_characteristics.effective_power blocker_ev
+         <= Evaluated_characteristics.effective_power attacker_ev)
+  && ((not (Evaluated_characteristics.has_keyword attacker_ev Horsemanship))
+      || Evaluated_characteristics.has_keyword blocker_ev Horsemanship)
   && ((not (Evaluated_characteristics.has_keyword attacker_ev Flying))
       || Evaluated_characteristics.has_keyword blocker_ev Flying
       || Evaluated_characteristics.has_keyword blocker_ev Reach)
@@ -239,10 +247,15 @@ let deal_packets t (damage : C.damage) =
   let lifelink = ref Ids.Card_instance_id.Map.empty in
   (* CR 510.2, 603.2c, 700.1. Repercussion triggers once per damaged creature. Ghyrson and
      prevention still see each individual hit. *)
+  let by_source = ref Ids.Card_instance_id.Map.empty in
+  let on_source_damage ((obj : Cr_object.t), _) n =
+    by_source := Map.update !by_source obj.id ~f:(fun old -> n + Option.value old ~default:0)
+  in
   let received = ref Ids.Card_instance_id.Map.empty in
   let on_creature_damage id n =
     received := Map.update !received id ~f:(fun old -> n + Option.value old ~default:0)
   in
+  let to_players = ref Seat.Map.empty in
   List.iter damage.unprevented ~f:(fun { source_id; target; amount; defender; trample } ->
     let obj = obj_exn t source_id in
     let ev = Map.find_exn eval source_id in
@@ -261,10 +274,8 @@ let deal_packets t (damage : C.damage) =
         ~amount
         ~is_combat:true
         ~trample
-        ~on_creature_damage
+        ~on_source_damage ~on_creature_damage
         ~deathtouch:(Evaluated_characteristics.has_keyword ev Deathtouch)
-        ~is_commander:obj.is_commander
-        ~commander_owner:obj.owner
         ()
     in
     if dealt > 0 && Evaluated_characteristics.has_keyword ev Lifelink
@@ -279,6 +290,7 @@ let deal_packets t (damage : C.damage) =
         if Action.Target.equal target (Player seat)
         then (
           damaged := seat :: !damaged;
+          to_players := Map.add_multi !to_players ~key:seat ~data:(source_id, dealt);
           if obj.is_commander then cmd_events := (obj.owner, seat, dealt) :: !cmd_events);
         summaries
         := sprintf
@@ -288,6 +300,9 @@ let deal_packets t (damage : C.damage) =
              dealt
              (Seat.to_string seat)
            :: !summaries));
+  Map.iteri !by_source ~f:(fun ~key:id ~data:n ->
+    trigger_source_damage t ~is_combat:true (obj_exn t id, Map.find_exn eval id) n);
+  Map.iteri !to_players ~f:(fun ~key ~data -> trigger_player_damage t ~eval key data);
   Map.iteri !received ~f:(fun ~key:id ~data:n ->
     trigger_creature_damage t ~is_combat:true id n);
   Map.iteri !lifelink ~f:(fun ~key:id ~data:(name, amount) ->
@@ -656,13 +671,33 @@ let resume_combat_choice t seat (choice : C.choice) indices =
 (* Phase & Turn Progression *)
 (* ========================================================================= *)
 
-let empty_all_pools_between_steps t =
-  Array.iter t.players ~f:(fun p -> Mana_pool.empty_between_steps p.mana_pool)
+(* Retention depends on the current controller and abilities at each
+   boundary. Mana already marked "until end of turn" is never duplicated. *)
+let empty_pools t ~end_of_turn =
+  let keep = ref [] in
+  iter_statics t ~eval:(evaluate_battlefield t) ~f:(fun ctx -> function
+    | Mana_rule (`Retain symbol) ->
+      let pool = (player t ctx.controller).mana_pool in
+      keep := (pool, symbol, Mana_pool.get pool symbol) :: !keep
+    | _ -> ());
+  Array.iter t.players ~f:(fun p ->
+    p.restricted_mana <- List.filter p.restricted_mana ~f:(fun (sym, _) ->
+      List.exists !keep ~f:(fun (pool, retained, _) -> phys_equal p.mana_pool pool && Mana_symbol.equal sym retained));
+    if end_of_turn then Mana_pool.empty_end_of_turn p.mana_pool
+    else Mana_pool.empty_between_steps p.mana_pool);
+  List.iter !keep ~f:(fun (pool, symbol, before) ->
+    Mana_pool.add pool symbol (before - Mana_pool.get pool symbol))
 ;;
+
+let empty_all_pools_between_steps t = empty_pools t ~end_of_turn:false
 
 (* CR 701.15a, 800.4m. This boundary also exists for the turn a
    departed player would have taken. *)
 let expire_for_turn t seat =
+  t.delayed_triggers <- List.filter t.delayed_triggers ~f:(fun delayed ->
+    match delayed.event with
+    | Visit_chosen _ | Linked_step _ | Next_cast_this_turn _ | Tapped_for_mana_this_turn _ | Combat_damage_this_combat _ | Step _ -> true
+    | Attacks_until_next_turn _ -> not (Seat.equal delayed.trigger.controller seat));
   List.iter t.battlefield ~f:(fun id ->
     let o = obj_exn t id in
     o.goaded_by <- Set.remove o.goaded_by seat);
@@ -719,7 +754,11 @@ let next_turn t =
 (* CR 402.2, 613.11. Setting a maximum and removing it both change
    the game rules. The most recent applicable effect wins. *)
 let maximum_hand_size t seat =
-  let rule = ref (Option.value (player t seat).hand_size_rule ~default:(-1, Some 7)) in
+  let rule =
+    match (player t seat).hand_size_rules with
+    | [] -> ref (-1, Some 7)
+    | (stamp, limit, _) :: _ -> ref (stamp, limit)
+  in
   iter_statics t ~eval:(evaluate_battlefield t) ~f:(fun ctx -> function
     | Max_hand_size { applies_to; limit } when Eval_filter.player ctx applies_to seat ->
       let stamp = Cr_object.layer_timestamp (Option.value_exn ctx.source) in
@@ -740,21 +779,37 @@ let end_turn_effects t =
     o.damage_marked <- 0;
     o.deathtouch_damage_marked <- false;
     o.last_noncombat_damage_source <- None);
-  expire_effects t ~f:(fun eff -> Duration.equal eff.duration Until_end_of_turn);
+  expire_effects t ~f:(fun eff ->
+    match eff.duration with
+    | Until_end_of_turn | Until_end_of_turn_or_roll _ -> true
+    | _ -> false);
   check_sbas_and_flush t
 ;;
 
 let finish_turn t =
+  t.delayed_triggers <- List.filter t.delayed_triggers ~f:(fun d ->
+    match d.event with Next_cast_this_turn _ | Tapped_for_mana_this_turn _ | Combat_damage_this_combat _ -> false | _ -> true);
+  empty_pools t ~end_of_turn:true;
   Array.iter t.players ~f:(fun p ->
-    Mana_pool.empty_end_of_turn p.mana_pool;
     p.cards_drawn_this_turn <- 0;
     p.extra_land_drops_this_turn <- 0;
+    p.attacked_this_turn <- false;
+    p.creature_spells_cast_this_turn <- 0;
+    p.mana_spent_casting_this_turn <- 0;
+    p.sacrificed_this_turn <- [];
     p.spells_cast_this_turn <- 0;
+    p.next_cast_keywords <- [];
     p.instants_sorceries_cast <- 0;
+    p.visits_this_turn <- 0;
+    p.ignore_next_roll <- [];
     p.life_gained_this_turn <- 0;
     p.life_lost_this_turn <- 0;
     p.dealt_damage_this_turn <- false;
     p.noncombat_damage_dealt_to_opps_this_turn <- 0);
+  t.damage_pairs_this_turn <- Int.Map.empty;
+  t.permanents_to_graveyard_this_turn <- 0;
+  t.creatures_died_this_turn <- 0;
+  t.ability_resolutions <- Int.Map.empty;
   t.total_spells_cast_this_turn <- 0;
   (* @deterministic-order-ok: independent in-place per-object counter reset *)
   Hashtbl.iter t.objects ~f:(fun o ->
@@ -776,6 +831,7 @@ let finish_turn t =
        | Starting_next_turn -> { grant with duration = While_in_zone }
        | Until_end_of_next_turn | Until_end_of_turn | While_in_zone -> grant);
      t.active_seat <- next_seat;
+     (player t next_seat).turns_taken <- (player t next_seat).turns_taken + 1;
      t.priority_seat <- next_seat;
      t.phase <- Untap;
      t.consecutive_passes <- 0;
@@ -783,7 +839,8 @@ let finish_turn t =
      t.draw_step_done <- false;
      t.turn_talk_done <- false;
      t.combat_talk_done <- false;
-     t.extra_combats <- 0;
+     t.combats_started <- 0;
+     t.extra_combats <- [];
      t.combat <- empty_combat ();
      if t.turn > t.max_turns
      then (
@@ -848,12 +905,17 @@ let advance_phase t =
       (* CR 511.3, 500.8. No attacker or blocker survives the end of
          combat. Turn-long prevention also applies to any extra combat. *)
       if Phase.equal t.phase End_combat then (
+        t.delayed_triggers <- List.filter t.delayed_triggers ~f:(fun d ->
+          match d.event with Combat_damage_this_combat _ -> false | _ -> true);
         t.combat <- { (empty_combat ()) with
           prevent_all_combat_damage = t.combat.prevent_all_combat_damage };
-        if t.extra_combats > 0 then (
-          t.extra_combats <- t.extra_combats - 1;
+        match t.extra_combats with
+        | [] -> Some Phase.Postcombat_main
+        | trigger :: rest ->
+          t.extra_combats <- rest;
+          Option.iter trigger ~f:(fun tr ->
+            if still_playing t tr.controller then t.pending_triggers <- tr :: t.pending_triggers);
           Some Phase.Begin_combat)
-        else Some Phase.Postcombat_main)
       (* CR 508.8. Only skip these steps after the priority round. *)
       else if Phase.equal t.phase Declare_attackers && t.combat.blockers_declared
       then Some Phase.End_combat
@@ -888,8 +950,7 @@ let advance_phase t =
                ~source_name:"Radiation" ~label:"Radiation"
                (Core (Sequence
                   [ Mill (Controller, Rad_counters)
-                  ; Add_player_counters
-                      (Controller, `Rad, Scale (-1, Previous_matching (Not (Has_type Land))))
+                  ; Counters (On_player (Controller, `Rad), Scale (-1, Previous_matching (Not (Has_type Land))))
                   ; Lose_life (Controller, Previous_count)
                   ])));
          let eval = evaluate_battlefield t in
@@ -900,9 +961,15 @@ let advance_phase t =
              advance_saga t (obj_exn t id)
            | _ -> ());
          fire_step t First_main;
+         if controls_attraction ~eval t.active_seat
+         then roll_die t ~roller:t.active_seat ~visit:true ~sides:6;
          run_sbas_and_flush t
        | Begin_combat ->
+         t.combats_started <- t.combats_started + 1;
          fire_step t Begin_combat;
+         run_sbas_and_flush t
+       | End_combat ->
+         fire_step t End_combat;
          run_sbas_and_flush t
        | End_step ->
          fire_step t End_step;
@@ -937,7 +1004,10 @@ let perform_untap_step t =
         Seat.equal ev.controller act
         || List.exists !extra ~f:(fun (ctx, filter) -> Eval_filter.matches ctx filter obj ev)
       in
+      (* CR 502.3. A restriction excludes a permanent before there
+         is an untap event for a stun counter to replace. *)
       if should_untap && obj.tapped
+         && not (Seat.equal ev.controller act && Evaluated_characteristics.restricted ev Untap_step)
       then (
         let untap_ev =
           Cr_replacement.Event_kind.Untap_permanent

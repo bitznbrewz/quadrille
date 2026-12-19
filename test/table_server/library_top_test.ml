@@ -144,7 +144,7 @@ let play_top t ~is_land =
       match c.kind with
       | Play_land { card_id; _ } -> is_land && id = card_id
       | Cast_spell { card_id; _ } -> (not is_land) && id = card_id
-      | Pass -> false)
+      | Pass | Special_action _ -> false)
   in
   Game.apply t 0 (Choose_legal_index { index = choice.index })
 ;;

@@ -301,7 +301,14 @@ let%test_unit "Fill bots shuffles both deck sources and prefers distinct command
           p.commander ~equal:String.equal)
     in
     assert (List.length unsupported = 2);
-    let pool = pod @ List.take supported 2 in
+    (* Use the same two commander fixtures regardless of directory order.
+       The mock resolver above preserves printed costs but omits rules text,
+       including colored mana symbols in abilities. *)
+    let fixtures =
+      List.map [ "deck_aurelia_boros_aggro"; "deck_grand_arbiter_azorius_control" ]
+        ~f:(fun id -> List.find_exn supported ~f:(fun p -> String.equal id p.id))
+    in
+    let pool = pod @ fixtures in
     let%bind draws =
       Deferred.List.map (List.range 1 9) ~how:`Sequential ~f:(draw ~presets:pool)
     in
@@ -340,7 +347,7 @@ let%test_unit "Fill bots shuffles both deck sources and prefers distinct command
     let second = List.nth_exn pod 2 in
     let%bind strict, _ = draw ~presets:(host :: first :: unsupported) 42 in
     [%test_eq: string list] strict [ first.commander; host.commander; first.commander ];
-    let third = List.hd_exn supported in
+    let third = List.hd_exn fixtures in
     let invalid =
       { third with
         id = "invalid"
@@ -2560,7 +2567,7 @@ let%test_unit "Strict readiness, direct start and fill reject the selected deck 
         in
         let host = List.hd_exn (state ()).seats_readiness in
         assert (not (state ()).can_start && not host.deck_valid);
-        let names = [ "Abrade"; "Phyrexian Obliterator"; "Prosper, Tome-Bound"; "Scrap Mastery" ] in
+        let names = [ "Phyrexian Obliterator"; "Prosper, Tome-Bound"; "Scrap Mastery" ] in
         [%test_eq: string list]
           (List.sort (Option.value_exn host.coverage).missing_rules_cards ~compare:String.compare)
           names;

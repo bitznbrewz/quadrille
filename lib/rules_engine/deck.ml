@@ -3,13 +3,59 @@ open Ppx_yojson_conv_lib.Yojson_conv.Primitives
 open Quadrille_protocol
 module Metadata = Quadrille_core.Card_metadata
 
+(** The protocol projection omits subtypes. Keep the front-face evidence
+    for Background and Doctor's companion through save and replay. *)
+type partner =
+  { card : Card.Oracle_card.t
+  ; primary_subtypes : string list
+  ; subtypes : string list
+  }
+[@@deriving sexp, bin_io, compare, equal, yojson]
+
 type t =
   { name : string
   ; commander : Card.Oracle_card.t
+  ; partner : partner option [@sexp.default None] [@yojson.default None]
   ; mainboard : Card.Oracle_card.t list
+  ; attractions : Card.Oracle_card.t list [@sexp.default []] [@yojson.default []]
+  ; wishboard : Card.Oracle_card.t list [@sexp.default []] [@yojson.default []]
   ; primer : string
   }
 [@@deriving sexp, bin_io, compare, equal, yojson]
+
+let commanders t = t.commander :: List.map (Option.to_list t.partner) ~f:(fun p -> p.card)
+let starting_deck t = commanders t @ t.mainboard
+let cards t = starting_deck t @ t.attractions @ t.wishboard
+
+(* The Oracle bulk file is pinned per printing, including the alternate light patterns. A
+   physical Attraction stays one even after a copy or type-changing effect (CR 717.6). *)
+let attraction_printings =
+  lazy
+    (let open Yojson.Safe.Util in
+     Yojson.Safe.from_string Preset_oracle.json
+     |> to_list
+     |> List.filter_map ~f:(fun card ->
+       match member "attraction_lights" card with
+       | `List lights ->
+         Some
+           (String.lowercase (member "name" card |> to_string), List.map lights ~f:to_int)
+       | _ -> None)
+     |> String.Map.of_alist_exn)
+;;
+
+let attraction_lights name =
+  Map.find (force attraction_printings) (String.lowercase (String.strip name))
+  |> Option.value ~default:[]
+;;
+
+let commander_name t =
+  List.map (commanders t) ~f:(fun c -> c.name) |> String.concat ~sep:" & "
+;;
+
+let color_identity t =
+  List.concat_map (commanders t) ~f:(fun c -> c.color_identity)
+  |> List.dedup_and_sort ~compare:Card.Color.compare
+;;
 
 (* Catalog.Entry omits Oracle text. These are the Commander-legal front faces
    with the 903.3a and copy-limit abilities, plus Grist (CR 113.6c), in the catalog
@@ -134,8 +180,7 @@ let ineligible_commander name =
   Error (sprintf "%s is not eligible to be a commander under CR 903.3" name)
 ;;
 
-let validate_commander_legality t =
-  let c = t.commander in
+let eligible_alone (c : Card.Oracle_card.t) =
   (* The serialized Oracle_card has no subtypes. Every eligible noncreature
      Vehicle and Spacecraft in this snapshot is a legendary artifact with P/T.
      Real imports also check the actual subtype before lowering. *)
@@ -144,18 +189,37 @@ let validate_commander_legality t =
     && Option.is_some c.power
     && Option.is_some c.toughness
   in
-  if not
-       ((c.is_legendary && (Card.Oracle_card.is_creature c || artifact_with_stats))
-        || Metadata.has_commander_ability ~name:c.name ~oracle_text:c.oracle_text
-        || catalog_permission c)
-  then ineligible_commander c.name
-  else if requires_commander_color c
-  then
+  (c.is_legendary && (Card.Oracle_card.is_creature c || artifact_with_stats))
+  || Metadata.has_commander_ability ~name:c.name ~oracle_text:c.oracle_text
+  || catalog_permission c
+;;
+
+let validate_commander_legality t =
+  let open Result.Let_syntax in
+  let%bind () =
+    match t.partner with
+    | None -> if eligible_alone t.commander then Ok () else ineligible_commander t.commander.name
+    | Some p ->
+      let eligible (card : Card.Oracle_card.t) subtypes =
+        eligible_alone card
+        || (card.is_legendary
+            && List.mem card.types Enchantment ~equal:Card.Card_type.equal
+            && List.mem subtypes "Background" ~equal:String.Caseless.equal)
+      in
+      if eligible t.commander p.primary_subtypes && eligible p.card p.subtypes
+         && Partner_abilities.compatible t.commander ~subtypes_a:p.primary_subtypes
+              p.card ~subtypes_b:p.subtypes
+      then Ok ()
+      else Error (sprintf "Multiple commanders require compatible partner abilities (CR 702.124): %s"
+                    (commander_name t))
+  in
+  match List.find (commanders t) ~f:requires_commander_color with
+  | Some c ->
     Error (sprintf "%s requires a pregame color choice, which is not supported (CR 903.4b)" c.name)
-  else (
-    let allowed = Card.Color.Set.of_list t.commander.color_identity in
+  | None ->
+    let allowed = Card.Color.Set.of_list (color_identity t) in
     let illegal_cards =
-      List.filter_map t.mainboard ~f:(fun card ->
+      List.filter_map (t.mainboard @ t.attractions @ t.wishboard) ~f:(fun card ->
         let bad_colors =
           List.filter card.color_identity ~f:(fun c -> not (Set.mem allowed c))
         in
@@ -171,13 +235,28 @@ let validate_commander_legality t =
     in
     match illegal_cards with
     | [] -> Ok ()
-    | errs -> Error (String.concat ~sep:"; " errs))
+    | errs -> Error (String.concat ~sep:"; " errs)
 ;;
 
 let validate_imported_composition t =
   let open Result.Let_syntax in
   let%bind () = validate_commander_legality t in
-  let cards = t.commander :: t.mainboard in
+  let cards = starting_deck t in
+  let is_attraction (card : Card.Oracle_card.t) =
+    not (List.is_empty (attraction_lights card.name))
+  in
+  let%bind () =
+    match
+      ( List.find (cards @ t.wishboard) ~f:is_attraction
+      , List.find t.attractions ~f:(Fn.non is_attraction) )
+    with
+    | Some c, _ -> Error (sprintf "%s belongs in the separate Attraction deck" c.name)
+    | _, Some c -> Error (sprintf "%s is not a supported Attraction printing" c.name)
+    | None, None ->
+      if (not (List.is_empty t.attractions)) && List.length t.attractions < 10
+      then Error "An Attraction deck requires at least 10 unique Attractions"
+      else Ok ()
+  in
   let count = List.length cards in
   if count <> 100
   then
@@ -185,7 +264,7 @@ let validate_imported_composition t =
       (sprintf "Commander decks require exactly 100 cards including the commander (got %d)" count)
   else (
     let counts = String.Caseless.Table.create () in
-    List.fold_result cards ~init:() ~f:(fun () card ->
+    List.fold_result (cards @ t.attractions @ t.wishboard) ~init:() ~f:(fun () card ->
       let key = front_name card.name in
       let n, limit = Option.value (Hashtbl.find counts key) ~default:(0, None) in
       (* A later copy with different metadata cannot erase an earlier limit. *)
@@ -205,7 +284,7 @@ let validate_imported_deck ~(commander : Metadata.t) t =
         then Metadata.is_sorcery commander
         else Metadata.is_planeswalker commander)
   in
-  if not (Metadata.can_be_commander commander || catalog_exception)
+  if Option.is_none t.partner && not (Metadata.can_be_commander commander || catalog_exception)
   then ineligible_commander commander.name
   else validate_imported_composition t
 ;;
@@ -326,7 +405,7 @@ let oracle_card_of_json (json : Yojson.Safe.t) : Card.Oracle_card.t =
   }
 ;;
 
-let load_pod_json filename =
+let load_pod_json ?(allow_wishboard = false) filename =
   try
     let open Yojson.Safe.Util in
     let json = Yojson.Safe.from_file filename in
@@ -340,18 +419,45 @@ let load_pod_json filename =
           List.iter [ "commander"; "mainboard" ] ~f:(fun key ->
             if List.count fields ~f:(fun (name, _) -> String.equal key name) <> 1
             then failwithf "Pod deck requires exactly one %s field" key ());
+          if List.count fields ~f:(fun (key, _) -> String.equal key "partner") > 1
+          then failwith "Multiple commanders require at most one partner field";
+          List.iter [ "attractions"; "wishboard"; "sideboard" ] ~f:(fun key ->
+            if List.count fields ~f:(fun (name, _) -> String.equal key name) > 1
+            then failwithf "Duplicate %s section in pod deck" key ());
+          let collection name =
+            match member name deck_json with
+            | `Null -> []
+            | cards -> List.map (to_list cards) ~f:oracle_card_of_json
+          in
           List.iter fields ~f:(function
             | _, (`Null | `List []) -> ()
-            | ("commanders" | "partner" | "partners" | "background" | "second_commander"), _ ->
-              failwith "Multiple commanders are not supported by the rules engine"
-            | ("sideboard" | "maybeboard" | "companion"), _ ->
+            | ("sideboard" | "wishboard"), _ when allow_wishboard -> ()
+            | ("commanders" | "partners" | "background" | "second_commander"), _ ->
+              failwith "Multiple commanders must be specified as commander and partner"
+            | ("sideboard" | "wishboard" | "maybeboard" | "considering" | "companion"), _ ->
               failwith "Rules imports do not support a sideboard, maybeboard or outside-game companion"
             | _ -> ());
+          let subtypes json =
+            match member "subtypes" json with
+            | `List xs -> List.map xs ~f:to_string
+            | _ -> []
+          in
+          let partner =
+            match member "partner" deck_json with
+            | `Null | `List [] -> None
+            | json ->
+              Some { card = oracle_card_of_json json
+                   ; primary_subtypes = subtypes (member "commander" deck_json)
+                   ; subtypes = subtypes json }
+          in
           let deck : t =
             { name = deck_json |> member "name" |> to_string
+            ; partner
             ; commander = oracle_card_of_json (deck_json |> member "commander")
             ; mainboard =
                 deck_json |> member "mainboard" |> to_list |> List.map ~f:oracle_card_of_json
+            ; attractions = collection "attractions"
+            ; wishboard = collection "sideboard" @ collection "wishboard"
             ; primer = deck_json |> member "primer" |> to_string
             }
           in
@@ -636,23 +742,38 @@ let mainboard_card ~catalog (entry : Quadrille_core.Decklist.Entry.t) =
     }
 ;;
 
-let of_decklist ?catalog (dl : Quadrille_core.Decklist.t) : (t, string) Result.t =
+let of_decklist ?catalog ?(allow_wishboard = false) (dl : Quadrille_core.Decklist.t)
+  : (t, string) Result.t
+  =
   let open Result.Let_syntax in
   match dl.commanders with
   | [] -> Error "Decklist has no commander"
-  | _ :: _ :: _ -> Error "Multiple commanders are not supported by the rules engine"
-  | [ primary ] when primary.quantity <> 1 ->
-    Error "The rules engine requires exactly one copy of the commander"
-  | [ _ ] when not (List.is_empty dl.sideboard) ->
+  | _ :: _ :: _ :: _ -> Error "Multiple commanders are limited to two (CR 702.124)"
+  | _ when List.exists dl.commanders ~f:(fun e -> e.quantity <> 1) ->
+    Error "The rules engine requires exactly one copy of each commander"
+  | _
+    when (not (List.is_empty dl.sideboard))
+         && not (allow_wishboard && Quadrille_core.Decklist.supports_wishboard dl) ->
     Error "Rules imports do not support a sideboard, maybeboard or outside-game companion"
-  | [ primary ] ->
-    let%bind source, metadata =
-      match resolve_decklist_entry ~catalog ~is_commander:true primary with
-      | Some source -> Ok source
-      | None -> Error (sprintf "Cannot determine commander eligibility for %s" primary.name)
+  | primary :: rest ->
+    let resolve e =
+      match resolve_decklist_entry ~catalog ~is_commander:true e with
+      | None -> Error (sprintf "Cannot determine commander eligibility for %s" e.name)
+      | Some (source, metadata) ->
+        let card = oracle_card_of_catalog_entry ?metadata source in
+        let meta = Quadrille_core.Catalog.Entry.to_metadata ~oracle_text:card.oracle_text source in
+        Ok (card, meta)
+    in
+    let%bind commander, metadata = resolve primary in
+    let%bind partner =
+      match rest with
+      | [] -> Ok None
+      | second :: _ ->
+        let%map card, other = resolve second in
+        Some { card; primary_subtypes = metadata.subtypes; subtypes = other.subtypes }
     in
     let%bind () =
-      List.fold_result (primary :: dl.mainboard) ~init:() ~f:(fun () e ->
+      List.fold_result (dl.commanders @ dl.mainboard @ dl.attractions @ dl.sideboard) ~init:() ~f:(fun () e ->
         match e.metadata with
         | Some { layout = Other ("token" | "double_faced_token"); _ } ->
           Error (sprintf "%s is a token and cannot be in a deck (CR 108.2b)" e.name)
@@ -661,19 +782,24 @@ let of_decklist ?catalog (dl : Quadrille_core.Decklist.t) : (t, string) Result.t
         | Some _ | None -> Ok ())
     in
     (* Reject extreme counts before allocating an expanded list. *)
-    if List.exists dl.mainboard ~f:(fun e -> e.quantity < 1 || e.quantity > 99)
-    then Error "Commander decks require 99 mainboard cards with positive quantities"
+    if List.exists (dl.mainboard @ dl.attractions @ dl.sideboard) ~f:(fun e -> e.quantity < 1 || e.quantity > 99)
+    then Error "Commander decks require positive quantities and at most 99 mainboard cards"
     else (
-      let commander = oracle_card_of_catalog_entry ?metadata source in
-      let mainboard =
-        List.concat_map dl.mainboard ~f:(fun e ->
+      let expand entries =
+        List.concat_map entries ~f:(fun (e : Quadrille_core.Decklist.Entry.t) ->
           let card = mainboard_card ~catalog e in
           List.init e.quantity ~f:(fun _ -> card))
       in
       let primer = Option.value dl.primer ~default:"" in
-      let deck = { name = dl.name; commander; mainboard; primer } in
-      let metadata =
-        Quadrille_core.Catalog.Entry.to_metadata ~oracle_text:commander.oracle_text source
+      let deck =
+        { name = dl.name
+        ; commander
+        ; partner
+        ; mainboard = expand dl.mainboard
+        ; attractions = expand dl.attractions
+        ; wishboard = expand dl.sideboard
+        ; primer
+        }
       in
       let%map () = validate_imported_deck ~commander:metadata deck in
       deck)

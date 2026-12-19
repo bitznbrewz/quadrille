@@ -3,6 +3,7 @@
  (modules
   bot_seat_test
   card_compiler_test
+  circus_session_test
   library_top_test
   oracle_colors_test
   refine_api_test
@@ -19,6 +20,7 @@
   (deps
    ../../catalogs/edh_staples.sexp
    ../../data/playgroup_pod.json
+   ../../data/preset_attractions.json
    (glob_files ../../decks/*.txt)))
  (libraries
   async

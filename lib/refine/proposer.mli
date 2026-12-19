@@ -43,7 +43,8 @@ val build_validated_proposal
   -> unit
   -> (Types.Swap_proposal.t, string) Result.t
 
-(** Ask an OpenAI-compatible local LLM endpoint (defaulting to Sparky Flare
+(** Uses verified HTTPS for remote hosts or when [api_key] is supplied.
+    Ask an OpenAI-compatible LLM endpoint (defaulting to Sparky Flare
     [inkling-2-mini]) to review the current stage telemetry and suggest swaps
     grounded in legal shortlisted catalog candidates. Every returned swap is
     validated against [Deck_patch.validate_swap] before being returned. *)

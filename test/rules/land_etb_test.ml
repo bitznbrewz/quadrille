@@ -364,7 +364,7 @@ let%test_unit "A tapped land search may pay the last life before the next instru
                     ; tapped = true
                     ; count = 1
                     ; reveal = true
-                    ; optional = false
+                    ; optional = false; shuffle = true; by_controller = false
                     }
                 ; Gain_life (Controller, Const 1)
                 ]))
@@ -489,7 +489,7 @@ let%test_unit "Multiple tapped lands never spend the same life twice or lose a n
                     ; tapped = true
                     ; count = List.length drops
                     ; reveal = true
-                    ; optional = false
+                    ; optional = false; shuffle = true; by_controller = false
                     }))
         }
       in
@@ -570,6 +570,7 @@ let%test_unit "Path to Exile's token ceases to exist only after its controller s
     I.put_on_top_of_library t ~owner:Seat_0 (mk_card ~types:[ Land ] "Island")
   in
   spell "Path to Exile" token.id;
+  choose t [ "Search" ];
   let header, _ = choice t Seat_0 in
   [%test_eq: string] header "Search for a land";
   assert (Zone.equal token.zone Exile);
@@ -591,6 +592,7 @@ let%test_unit "Path detaches Sigil before searching, but the Aura waits for SBAs
   let path = I.put_in_hand t ~owner:Seat_0 (mk_card ~types:[ Instant ] "Path to Exile") in
   activate t ~target:(Permanent ghyrson.id) path (Cr_object.physical_name path);
   I.resolve_all_stack t;
+  choose t [ "Search" ];
   let header, _ = choice t Seat_0 in
   [%test_eq: string] header "Search for a land";
   assert (Zone.equal ghyrson.zone Exile && Zone.equal sigil.zone Battlefield);
@@ -680,7 +682,7 @@ let%test_unit "A controller-changing replacement precedes the entering land's pa
   let name = "Donated shock land" in
   let def =
     { (Dsl.Card_def.default ~name ~coverage:Full) with
-      statics = [ Enters_under_opp_control ]
+      statics = [ (Entry Under_opponent_control) ]
     ; land_etb = Shock_pay_2_life
     }
   in

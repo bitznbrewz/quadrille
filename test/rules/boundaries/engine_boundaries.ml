@@ -16,7 +16,7 @@ let identities filename =
       let def = Option.get (Dsl.lookup_by_name name) in
       match def.faces with
       | Transforming back -> add back.oracle.name
-      | Split { other; _ } | Modal_spell other -> add other.name
+      | Split { other; _ } | Modal_spell other | Adventure other | Prepare other -> add other.name
       | Modal_land side -> add side.name
       | Single | Disguisable _ -> ())
     (Dsl.registered_card_names ());
@@ -168,7 +168,7 @@ let check_language ~portable tree =
   let required =
     [ "Core_effect", 45
     ; "Special_effect", 30
-    ; "Static_def", 25
+    ; "Static_def", 26
     ; "Effect", 2
     ; "Trigger_event", 15
     ]

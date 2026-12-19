@@ -68,16 +68,26 @@ VALID_TYPES = {
 }
 
 
-def parse_decklist(path: Path) -> tuple[str, list[tuple[int, str]]]:
-    commander = None
+def parse_decklist(path: Path, *, auxiliary: dict[str, list[tuple[int, str]]] | None = None) -> tuple[list[str], list[tuple[int, str]]]:
+    # The deck loader validates pairing and combined color identity with
+    # actual Oracle metadata. Retain both names and their physical order.
+    commanders: list[str] = []
     cards: list[tuple[int, str]] = []
     in_commander = False
+    destination = cards
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line:
             continue
-        if line.startswith("//"):
-            in_commander = "commander" in line.lower()
+        if line.startswith("//") or line.endswith(":"):
+            section = line.removeprefix("//").strip().rstrip(":").casefold()
+            if section in {"attractions", "sideboard", "wishboard"}:
+                if auxiliary is None:
+                    raise ValueError(f"{path}: unexpected {section} section")
+                destination = auxiliary.setdefault(section, [])
+            elif section in {"deck", "mainboard"}:
+                destination = cards
+            in_commander = bool(re.fullmatch(r"commanders?(?:\s*\(\d+\))?", section))
             continue
         m = re.match(r"^(\d+)\s+(.+)$", line)
         if not m:
@@ -87,14 +97,14 @@ def parse_decklist(path: Path) -> tuple[str, list[tuple[int, str]]]:
         qty = int(m.group(1))
         name = m.group(2).strip()
         if in_commander:
-            if commander is not None or qty != 1:
-                raise ValueError(f"{path}: pod export requires exactly one commander")
-            commander = name
+            if len(commanders) >= 2 or qty != 1 or name.casefold() in {c.casefold() for c in commanders}:
+                raise ValueError(f"{path}: expected one or two distinct commanders, one copy each")
+            commanders.append(name)
         else:
-            cards.append((qty, name))
-    if commander is None:
+            destination.append((qty, name))
+    if not commanders:
         raise ValueError(f"No commander found in {path}")
-    return commander, cards
+    return commanders, cards
 
 
 def parse_mana_cost(mana_str: str) -> dict:
@@ -211,10 +221,11 @@ def classify_effect(card: dict, types: list[str], oracle_text: str) -> list | st
 
 
 def to_oracle_card(scry: dict, force_land: bool = False) -> dict:
-    # Handle double-faced / split cards by reading front face if top-level fields absent
+    # An Adventure's top-level cost combines the two faces. Outside the stack
+    # the primary face supplies all characteristics except color identity.
     face = scry
     if "card_faces" in scry and scry["card_faces"]:
-        if not scry.get("oracle_text") and not scry.get("mana_cost"):
+        if scry.get("layout") == "adventure" or not (scry.get("oracle_text") or scry.get("mana_cost")):
             face = scry["card_faces"][0]
         # For MDFC lands put in the MDFC lands section, still keep front face or land side
         if force_land and len(scry["card_faces"]) > 1 and "Land" in scry["card_faces"][1].get("type_line", ""):
@@ -231,7 +242,7 @@ def to_oracle_card(scry: dict, force_land: bool = False) -> dict:
     # Keep oracle text crisp for LLM context
     if len(oracle_text) > 260:
         oracle_text = oracle_text[:257] + "..."
-    mana_cost = parse_mana_cost(face.get("mana_cost") or scry.get("mana_cost") or "")
+    mana_cost = parse_mana_cost(face.get("mana_cost", ""))
     color_identity = [COLOR_MAP[c] for c in scry.get("color_identity", []) if c in COLOR_MAP]
     kws = []
     for kw in scry.get("keywords", []):
@@ -260,10 +271,11 @@ def main() -> None:
     parsed_decks = []
     needed_names: set[str] = set()
     for seat, folder, deck_name, primer in POD_SPEC:
-        cmd, cards = parse_decklist(DECKS_ROOT / folder / "decklist.txt")
-        parsed_decks.append((seat, deck_name, primer, cmd, cards))
-        needed_names.add(cmd.lower())
-        needed_names.add(cmd.split(" // ")[0].strip().lower())
+        commanders, cards = parse_decklist(DECKS_ROOT / folder / "decklist.txt")
+        parsed_decks.append((seat, deck_name, primer, commanders, cards))
+        for cmd in commanders:
+            needed_names.add(cmd.lower())
+            needed_names.add(cmd.split(" // ")[0].strip().lower())
         for _, cname in cards:
             needed_names.add(cname.lower())
             needed_names.add(cname.split(" // ")[0].strip().lower())
@@ -287,12 +299,23 @@ def main() -> None:
 
     missing: list[str] = []
     out_pod = []
-    for seat, deck_name, primer, cmd, cards in parsed_decks:
-        cmd_scry = by_name.get(cmd.lower()) or by_name.get(cmd.split(" // ")[0].strip().lower())
-        if not cmd_scry:
-            missing.append(cmd)
+    for seat, deck_name, primer, commanders, cards in parsed_decks:
+        leaders = []
+        for cmd in commanders:
+            cmd_scry = by_name.get(cmd.lower()) or by_name.get(cmd.split(" // ")[0].strip().lower())
+            if not cmd_scry:
+                missing.append(cmd)
+                continue
+            leader = to_oracle_card(cmd_scry)
+            if len(commanders) == 2:
+                # Abilities such as Doctor's companion can occur beyond the
+                # display excerpt. Use complete front-face rules and subtypes.
+                face = (cmd_scry.get("card_faces") or [cmd_scry])[0]
+                leader["oracle_text"] = face.get("oracle_text", "")
+                leader["subtypes"] = face["type_line"].partition("—")[2].split()
+            leaders.append(leader)
+        if len(leaders) != len(commanders):
             continue
-        cmd_card = to_oracle_card(cmd_scry)
         mainboard = []
         for qty, cname in cards:
             scry = by_name.get(cname.lower()) or by_name.get(cname.split(" // ")[0].strip().lower())
@@ -306,12 +329,13 @@ def main() -> None:
             seat,
             {
                 "name": deck_name,
-                "commander": cmd_card,
+                "commander": leaders[0],
+                **({"partner": leaders[1]} if len(leaders) == 2 else {}),
                 "mainboard": mainboard,
                 "primer": primer,
             },
         ])
-        print(f"  {seat}: {deck_name} — Commander={cmd_card['name']}, mainboard={len(mainboard)} cards")
+        print(f"  {seat}: {deck_name} — Commander={' & '.join(commanders)}, mainboard={len(mainboard)} cards")
 
     if missing:
         raise SystemExit(f"Missing cards in Scryfall cache: {missing}")

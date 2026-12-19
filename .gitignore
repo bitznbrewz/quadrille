@@ -13,3 +13,44 @@ pilot_game_*.sexp
 # Quadrille Table frontend build artifacts and dependencies
 web/dist/
 web/node_modules/
+
+# Local configuration, bearer tokens, private keys and provider credentials
+.env
+.env.*
+*.env
+*.env.*
+.envrc
+*.key
+*.pem
+*.p8
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.token
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
+.credentials
+credentials
+credentials.*
+*.credentials.json
+client_secret*.json
+service-account*.json
+secrets.*
+.secrets/
+*.secret
+
+# Placeholder-only templates are safe to track
+!.env.example
+!.env.sample
+!.env.template
+!.env.*.example
+!.env.*.sample
+!.env.*.template
+!*.env.example
+!*.env.sample
+!*.env.template
+!credentials.example.json
+!secrets.example.json

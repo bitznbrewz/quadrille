@@ -30,15 +30,15 @@ let%test_unit "Deck import separates catalog resolution from CR definition cover
   let report = Dsl.Coverage_report.compute [ Seat_0, deck ] in
   [%test_eq: int] 100 report.total_cards;
   List.iter
-    [ "Scrap Mastery"; "Phyrexian Obliterator"; "Vampire Hexmage"; "Abrade" ]
+    [ "Scrap Mastery"; "Phyrexian Obliterator"; "Vampire Hexmage" ]
     ~f:(fun name ->
       assert (Quadrille_core.Catalog.mem (force catalog) name);
       assert (List.mem report.fallback_names name ~equal:String.equal);
       assert (not (Dsl.has_compiled name)));
   [%test_eq: string list]
     (Deck_support.unsupported_names deck)
-    [ "Abrade"; "Phyrexian Obliterator"; "Prosper, Tome-Bound"; "Scrap Mastery"; "Vampire Hexmage" ];
-  List.iter [ "Sol Ring"; "Lightning Bolt" ] ~f:(fun name ->
+    [ "Phyrexian Obliterator"; "Prosper, Tome-Bound"; "Scrap Mastery"; "Vampire Hexmage" ];
+  List.iter [ "Sol Ring"; "Lightning Bolt"; "Abrade" ] ~f:(fun name ->
     let oracle = from_catalog name in
     let extra_defs = String.Map.singleton name (Dsl.Card_def.default ~name ~coverage:Fallback) in
     match Dsl.resolve ~extra_defs oracle with

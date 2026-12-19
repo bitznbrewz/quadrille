@@ -33,6 +33,8 @@ let make_bf_obj
   ; controller = 0
   ; zone = Zone.Battlefield 0
   ; tapped
+  ; prepared_spell = None
+  ; rules_status = None
   ; does_not_untap = false
   ; face_down = false
   ; active_face = 0
@@ -532,6 +534,8 @@ let%expect_test "Bot_bridge 6-seat projection stays sticky across life changes a
     ; commander_damage = []
     ; counters = Counter_map.empty
     ; commander_casts = []
+    ; emblems = []
+    ; rules_status = None
     ; auto_pass = Auto_pass.Off
     ; mulligan_count = 0
     ; library_count = 50
@@ -934,6 +938,8 @@ let%expect_test "Bot_bridge.Deed_extractor.of_events & Social_ledger truce recon
     ; commander_damage = []
     ; counters = Counter_map.empty
     ; commander_casts = []
+    ; emblems = []
+    ; rules_status = None
     ; auto_pass = Auto_pass.Off
     ; mulligan_count = 0
     ; library_count = 50
@@ -1201,6 +1207,8 @@ let%expect_test "Bot_macros.solve_mana_payment edge cases (empty vs {0}, X=0 vs 
     ; commander_damage = []
     ; counters = Counter_map.empty
     ; commander_casts = []
+    ; emblems = []
+    ; rules_status = None
     ; auto_pass = Auto_pass.Off
     ; mulligan_count = 0
     ; library_count = 50
@@ -1296,7 +1304,7 @@ let%expect_test "security: spark_host validation & override gating, spectator Ad
     let open Async in
     Log.Global.set_output [];
     (* 1. Direct spark_host validator checks *)
-    let valid_hosts = [ "192.168.1.179"; "127.0.0.1"; "::1"; "sparky.local"; "my-spark-1.lan" ] in
+    let valid_hosts = [ "192.0.2.1"; "127.0.0.1"; "::1"; "sparky.local"; "my-spark-1.lan" ] in
     let invalid_hosts =
       [ ""
       ; "127.0.0.1\r\nX-Injected: 1"
@@ -1809,6 +1817,8 @@ let%expect_test "Bot_seat Pause/Stop during in-flight LLM decision does not clob
       ; controller = 1
       ; zone = Zone.Hand 1
       ; tapped = false
+      ; prepared_spell = None
+      ; rules_status = None
       ; does_not_untap = false
       ; face_down = false
       ; active_face = 0
@@ -1833,6 +1843,8 @@ let%expect_test "Bot_seat Pause/Stop during in-flight LLM decision does not clob
         ; commander_damage = []
         ; counters = Counter_map.empty
         ; commander_casts = []
+        ; emblems = []
+        ; rules_status = None
         ; auto_pass = Auto_pass.Off
         ; mulligan_count = 0
         ; library_count = 40
@@ -1853,6 +1865,8 @@ let%expect_test "Bot_seat Pause/Stop during in-flight LLM decision does not clob
         ; commander_damage = []
         ; counters = Counter_map.empty
         ; commander_casts = []
+        ; emblems = []
+        ; rules_status = None
         ; auto_pass = Auto_pass.Off
         ; mulligan_count = 0
         ; library_count = 40
@@ -2158,6 +2172,8 @@ let%expect_test "Round 2 regressions: stale-view supersede during silent deal-re
       ; controller = 1
       ; zone = Zone.Hand 1
       ; tapped = false
+      ; prepared_spell = None
+      ; rules_status = None
       ; does_not_untap = false
       ; face_down = false
       ; active_face = 0
@@ -2182,6 +2198,8 @@ let%expect_test "Round 2 regressions: stale-view supersede during silent deal-re
         ; commander_damage = []
         ; counters = Counter_map.empty
         ; commander_casts = []
+        ; emblems = []
+        ; rules_status = None
         ; auto_pass = Auto_pass.Off
         ; mulligan_count = 0
         ; library_count = 40
@@ -2202,6 +2220,8 @@ let%expect_test "Round 2 regressions: stale-view supersede during silent deal-re
         ; commander_damage = []
         ; counters = Counter_map.empty
         ; commander_casts = []
+        ; emblems = []
+        ; rules_status = None
         ; auto_pass = Auto_pass.Off
         ; mulligan_count = 0
         ; library_count = 40

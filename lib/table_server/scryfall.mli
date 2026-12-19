@@ -22,6 +22,14 @@ val card_ref_of_scryfall_json : Yojson.Safe.t -> Card_ref.t Or_error.t
     along with any lookup warnings. *)
 val resolve_names : t -> string list -> (Card_ref.t String.Map.t * string list) Deferred.t
 
+(** Keep auxiliary cards separate for rules imports. Rule-0 wishboards
+    require a Wish in the starting deck. *)
+val resolve_sections
+  :  auxiliary:[ `Rules | `Ignore | `Reject ]
+  -> t
+  -> string
+  -> (Card_ref.t list * Card_ref.t list * Card_ref.t list * Card_ref.t list * string list) Deferred.Or_error.t
+
 (** Resolve all commanders and mainboard cards. Pass [~allow_sideboard:false]
     to reject outside cards before the conversion drops that section. *)
 val resolve_decklist

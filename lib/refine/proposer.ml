@@ -796,60 +796,6 @@ let propose_programmatic
 
 (* === Optional Sparky Flare / OpenAI-compatible LLM Critic === *)
 
-let parse_http_status_code (headers : string) : int option =
-  let first_line =
-    match String.lsplit2 headers ~on:'\n' with
-    | Some (line, _) -> String.strip line
-    | None -> String.strip headers
-  in
-  match String.split first_line ~on:' ' |> List.filter ~f:(fun s -> not (String.is_empty s)) with
-  | proto :: code_str :: _ when String.is_prefix (String.uppercase proto) ~prefix:"HTTP/" ->
-    Int.of_string_opt code_str
-  | _ -> None
-;;
-
-let headers_indicate_chunked (headers : string) : bool =
-  String.split_lines headers
-  |> List.exists ~f:(fun line ->
-       match String.lsplit2 line ~on:':' with
-       | Some (k, v)
-         when String.Caseless.equal (String.strip k) "transfer-encoding" ->
-         String.split v ~on:','
-         |> List.exists ~f:(fun tok -> String.Caseless.equal (String.strip tok) "chunked")
-       | _ -> false)
-;;
-
-let decode_chunked_body (body : string) : string =
-  let total_len = String.length body in
-  let buf = Buffer.create total_len in
-  let rec loop pos =
-    if pos >= total_len
-    then ()
-    else (
-      match String.substr_index body ~pos ~pattern:"\r\n" with
-      | None -> ()
-      | Some crlf ->
-        let raw_header = String.sub body ~pos ~len:(crlf - pos) in
-        let hex_len =
-          (match String.lsplit2 raw_header ~on:';' with
-           | Some (len_part, _) -> len_part
-           | None -> raw_header)
-          |> String.strip
-        in
-        (match Int.of_string_opt ("0x" ^ hex_len) with
-         | Some len when len > 0 ->
-           let start = crlf + 2 in
-           if start + len <= total_len
-           then (
-             Buffer.add_substring buf body ~pos:start ~len;
-             let next_pos = start + len + 2 in
-             if next_pos < total_len then loop next_pos)
-         | _ -> ()))
-  in
-  loop 0;
-  Buffer.contents buf
-;;
-
 let strip_markdown_json_fences (raw : string) : string =
   let s = String.strip raw in
   if not (String.is_prefix s ~prefix:"```")
@@ -883,71 +829,6 @@ let extract_assistant_content (json : Yojson.Safe.t) : (string, string) Result.t
          Error (sprintf "Null/empty message.content (finish_reason=%s)" finish))
   with
   | exn -> Error (sprintf "Unexpected LLM response shape: %s" (Exn.to_string exn))
-;;
-
-let http_post_json ~host ~port ~path ?api_key ~timeout ~body_json ()
-  : (Yojson.Safe.t, string) Result.t Deferred.t
-  =
-  let payload = Yojson.Safe.to_string body_json in
-  let auth_header =
-    match api_key with
-    | None -> ""
-    | Some k -> sprintf "Authorization: Bearer %s\r\n" k
-  in
-  let host_header =
-    if String.mem host ':' then sprintf "[%s]:%d" host port else sprintf "%s:%d" host port
-  in
-  let request =
-    sprintf
-      "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n%s"
-      path
-      host_header
-      auth_header
-      (String.length payload)
-      payload
-  in
-  let%map result =
-    Monitor.try_with (fun () ->
-      Tcp.with_connection
-        ~timeout:(Time_ns.Span.to_span_float_round_nearest timeout)
-        (Tcp.Where_to_connect.of_host_and_port (Host_and_port.create ~host ~port))
-        (fun _sock reader writer ->
-          match%map
-            Clock_ns.with_timeout timeout (
-              Writer.write writer request;
-              let%bind () = Writer.flushed writer in
-              Reader.contents reader)
-          with
-          | `Timeout -> Error "Sparky Flare HTTP request timed out"
-          | `Result raw_response -> Ok raw_response))
-  in
-  match result with
-  | Error exn -> Error (Exn.to_string exn)
-  | Ok (Error e) -> Error e
-  | Ok (Ok raw_response) ->
-    (match String.substr_index raw_response ~pattern:"\r\n\r\n" with
-     | None -> Error "Malformed HTTP response from LLM endpoint"
-     | Some idx ->
-       let headers = String.prefix raw_response idx in
-       let body = String.drop_prefix raw_response (idx + 4) in
-       let decoded =
-         if headers_indicate_chunked headers then decode_chunked_body body else body
-       in
-       (match parse_http_status_code headers with
-        | Some code when code < 200 || code >= 300 ->
-          Error
-            (sprintf
-               "HTTP %d from LLM endpoint: %s"
-               code
-               (String.prefix (String.strip decoded) 300))
-        | _ ->
-          (try Ok (Yojson.Safe.from_string decoded) with
-           | exn ->
-             Error
-               (sprintf
-                  "LLM JSON parse error: %s (body=%s)"
-                  (Exn.to_string exn)
-                  (String.prefix decoded 200)))))
 ;;
 
 let shortlist_catalog_candidates
@@ -1160,7 +1041,7 @@ let critique_with_llm
       ]
   in
   match%bind
-    http_post_json
+    Quadrille_pod.Llm_http.post_json
       ~host
       ~port
       ~path:"/v1/chat/completions"

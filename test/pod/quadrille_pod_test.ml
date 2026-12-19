@@ -3,6 +3,43 @@ open Quadrille_protocol
 open Quadrille_rules
 open Quadrille_pod
 
+let%test_unit "model requests select TLS before building headers and redact key material" =
+  let key = String.make 32 'q' in
+  let endpoint ?api_key ?(port = 8000) ?(path = "/v1/chat/completions") host =
+    Llm_http.endpoint ~host ~port ~path ~api_key
+  in
+  let scheme result = result |> Result.ok_or_failwith |> Uri.scheme |> Option.value_exn in
+  List.iter [ "127.0.0.1"; "localhost"; "::1" ] ~f:(fun host ->
+    assert (String.equal (scheme (endpoint host)) "http");
+    assert (String.equal (scheme (endpoint ~api_key:key host)) "https"));
+  List.iter [ "models.example.com"; "192.0.2.1"; "10.0.0.1"; "localhost.example" ] ~f:(fun host ->
+    assert (String.equal (scheme (endpoint host)) "https");
+    let uri = endpoint ~api_key:key host |> Result.ok_or_failwith in
+    assert (String.equal (Option.value_exn (Uri.scheme uri)) "https");
+    assert (not (String.is_substring (Uri.to_string uri) ~substring:key)));
+  List.iter
+    [ endpoint "http://127.0.0.1"
+    ; endpoint "user@localhost"
+    ; endpoint "localhost\r\nX-Test: header"
+    ; endpoint ~path:"//host/v1" "localhost"
+    ; endpoint ~path:"/v1?api_key=bad" "localhost"
+    ; endpoint ~port:65536 "localhost"
+    ; endpoint ~api_key:"" "localhost"
+    ; endpoint ~api_key:"bad\nkey" "localhost"
+    ]
+    ~f:(fun result -> assert (Result.is_error result));
+  let cfg = Openai_agent.Endpoint_config.sparky_flare_default ~api_key:key () in
+  assert (String.equal cfg.host "127.0.0.1");
+  let printed = Openai_agent.Endpoint_config.sexp_of_t cfg |> Sexp.to_string in
+  assert (not (String.is_substring printed ~substring:key));
+  let parsed = Openai_agent.Endpoint_config.t_of_sexp (Sexp.of_string printed) in
+  assert (Option.is_none parsed.api_key);
+  assert (String.equal parsed.model cfg.model);
+  let tier_1 = { cfg with host = "models.example.com" } in
+  let agent = Openai_agent.create ~persona:Politician ~tier_1 () in
+  assert (not (String.is_substring agent.name ~substring:tier_1.host))
+;;
+
 let%expect_test "hidden-information firewall strictly isolates hands and supports private reveals" =
   let engine =
     Cr_engine.create
@@ -1941,7 +1978,7 @@ let%expect_test "Openai_agent mock server: out-of-range index, invalid JSON tele
     |}]
 ;;
 
-let%expect_test "RPC intent & verdicts, v1 and v2 join rejection, NDJSON structured intent, bin_io tags, Cr_engine typed deed contracts" =
+let%expect_test "RPC intent & verdicts, v1–v4 join rejection, NDJSON structured intent, bin_io tags, Cr_engine typed deed contracts" =
   Async.Thread_safe.block_on_async_exn (fun () ->
     let open Async in
     (* 1. Verify bin_io variant tags match main for existing constructors & append new ones at end *)
@@ -2014,7 +2051,7 @@ let%expect_test "RPC intent & verdicts, v1 and v2 join rejection, NDJSON structu
     let port = Rpc_server.Running_server.rpc_port server in
     let jport = Rpc_server.Running_server.json_port server in
     let%bind () =
-      Deferred.List.iter [ 1; 2 ] ~how:`Sequential ~f:(fun version ->
+      Deferred.List.iter [ 1; 2; 3; 4 ] ~how:`Sequential ~f:(fun version ->
         let old_join_rpc =
           Rpc.Pipe_rpc.create
             ~name:"commander.join_seat"
@@ -2542,9 +2579,11 @@ let%expect_test "RPC intent & verdicts, v1 and v2 join rejection, NDJSON structu
   [%expect
     {|
     bin_io tags: Decision_source=0,1,2,3,4 Payload(start/end/agreed/status)=0,18,19,20
-    RPC versions: join_seat=3 submit_speech=2
+    RPC versions: join_seat=6 submit_speech=2
     Old v1 Async_rpc client rejected cleanly=true
     Old v2 Async_rpc client rejected cleanly=true
+    Old v3 Async_rpc client rejected cleanly=true
+    Old v4 Async_rpc client rejected cleanly=true
     RPC + NDJSON deal: agreed=1 rpc_agreed=3 rpc_verdicts=3 ndjson_agreed=1 ndjson_verdicts=1
     Cr_engine typed deed contracts: combat=true trample=true burn_player=true burn_creature=true effect_destroy=true hostile_exile=true counter=true pre_deal_cast_seq=true
     Legacy pre-Phase-2 Event decode: sexp=true yojson=true

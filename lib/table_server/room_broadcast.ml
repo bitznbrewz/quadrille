@@ -43,16 +43,7 @@ let seat_deck_cards (room : room) (seat : Seat.t)
   | None ->
     if seat >= 0 && seat < Array.length room.rules_lobby_decks
     then
-      Option.map room.rules_lobby_decks.(seat) ~f:(fun prepared ->
-        let cmdr =
-          Rules_deck.lookup_card_ref ~art_by_name:prepared.card_art prepared.deck.commander
-        in
-        let main =
-          List.map
-            prepared.deck.mainboard
-            ~f:(Rules_deck.lookup_card_ref ~art_by_name:prepared.card_art)
-        in
-        [ cmdr ], main)
+      Option.map room.rules_lobby_decks.(seat) ~f:Rules_deck.preview_cards
     else None
 ;;
 
@@ -153,7 +144,7 @@ let compute_seats_readiness (t : manager_state) (room : room)
             else Quadrille_rules.Cr_card_dsl.resolve ~extra_defs oracle
           in
           let deck = prepared.deck in
-          let coverage = compute_oracle_coverage t ~resolve (deck.commander :: deck.mainboard) in
+          let coverage = compute_oracle_coverage t ~resolve (Quadrille_rules.Deck.cards deck) in
           let error =
             match coverage.missing_rules_cards with
             | _ :: _ as names when strict -> Some (Quadrille_rules.Deck_support.error_message names)

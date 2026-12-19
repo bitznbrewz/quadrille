@@ -18,6 +18,7 @@ import {
   resolveCard,
 } from '../protocol';
 import { CardCoverageWidget, CompileJobState } from './CardCoverageWidget';
+import { RulesDetails } from './RulesStatus';
 import { CardTile } from './CardTile';
 import { tableStore } from '../store/tableStore';
 
@@ -608,6 +609,7 @@ export const LibraryViewerModal: React.FC<LibraryViewerModalProps> = ({
 };
 
 interface PlayerDetailsModalProps {
+  wishboard?: string[];
   player: PlayerView;
   allPlayers: PlayerView[];
   catalog: ReadonlyMap<number, CardRef>;
@@ -619,6 +621,7 @@ interface PlayerDetailsModalProps {
 export const PlayerDetailsModal: React.FC<PlayerDetailsModalProps> = ({
   player,
   allPlayers,
+  wishboard,
   catalog,
   canEdit,
   onClose,
@@ -632,32 +635,40 @@ export const PlayerDetailsModal: React.FC<PlayerDetailsModalProps> = ({
     new Set([...standardCounters, ...Object.keys(player.counters)]),
   );
 
-  const opposingCommanders: { seat: Seat; playerName: string; commanderName: string }[] = [];
-  for (const opp of allPlayers) {
-    if (opp.seat === player.seat) continue;
+  // The damage designation follows the physical card through control
+  // changes. A stolen commander can even deal damage to its owner.
+  const publicCommanders = allPlayers.flatMap((p) =>
+    [...p.command, ...p.battlefield, ...p.graveyard, ...p.exile].filter((o) => o.is_commander),
+  );
+  const damageSources = allPlayers.flatMap((owner) => {
     const names = new Set<string>();
-    for (const o of [...opp.command, ...opp.battlefield, ...opp.graveyard, ...opp.exile]) {
-      const c = resolveCard(o, catalog);
-      if (o.is_commander && c) names.add(c.name);
+    const self = owner.seat === player.seat;
+    if (!self) {
+      for (const c of owner.commander_casts) names.add(c.commander_name);
     }
-    for (const c of opp.commander_casts) names.add(c.commander_name);
+    for (const obj of publicCommanders) {
+      if (obj.owner !== owner.seat || (self && obj.controller === owner.seat)) continue;
+      const card = resolveCard(obj, catalog);
+      if (card) names.add(card.name);
+    }
     for (const d of player.commander_damage) {
-      if (d.from_seat === opp.seat) names.add(d.commander_name);
+      if (d.from_seat === owner.seat) names.add(d.commander_name);
     }
-    if (names.size === 0) names.add(`${opp.name}'s Commander`);
-    for (const commanderName of names) {
-      opposingCommanders.push({ seat: opp.seat, playerName: opp.name, commanderName });
-    }
-  }
+    if (!self && names.size === 0) names.add(`${owner.name}'s Commander`);
+    return Array.from(names, (commanderName) => ({
+      seat: owner.seat, playerName: owner.name, commanderName,
+    }));
+  });
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-box" style={{ width: 540 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <h2>{player.name} — Counters &amp; Commander Damage</h2>
+          <h2>{player.name} — {player.rules_status ? 'Player Details' : 'Counters & Commander Damage'}</h2>
           <button onClick={onClose}>✕</button>
         </div>
         <div className="modal-body">
+          <RulesDetails player={player} wishboard={wishboard} catalog={catalog} />
           <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>Player Counters</h3>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 14 }}>
             {allCounterNames.map((cname) => {
@@ -717,11 +728,11 @@ export const PlayerDetailsModal: React.FC<PlayerDetailsModalProps> = ({
             />
             Also adjust life total when changing commander damage
           </label>
-          {opposingCommanders.length === 0 ? (
+          {damageSources.length === 0 ? (
             <div className="modal-muted-note">No other players at the table yet.</div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {opposingCommanders.map((item) => {
+              {damageSources.map((item) => {
                 const entry = player.commander_damage.find(
                   (d) => d.from_seat === item.seat && d.commander_name === item.commanderName,
                 );

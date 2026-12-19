@@ -631,8 +631,18 @@ let%expect_test "Phase 1 & 2 security, network hygiene, Origin check, WS size ca
       Result.is_ok
         (Quadrille_table_server.check_origin
            ~allowed_origins:[]
-           (hdr "http://localhost:5173" "127.0.0.1:8080"))
+           (hdr "http://localhost:5173" "localhost:5173"))
     in
+    List.iter
+      [ hdr "https://table.example.com" "table.example.com"
+      ; hdr "http://localhost:5173" "127.0.0.1:8080"
+      ; hdr "http://localhost:8080" "table.example.com"
+      ; hdr "http://localhost:8081" "localhost:8080"
+      ; hdr "null" "localhost:8080"
+      ; Cohttp.Header.of_list [ "origin", "http://localhost"; "origin", "null"; "host", "localhost" ]
+      ]
+      ~f:(fun headers ->
+        assert (Result.is_error (Quadrille_table_server.check_origin ~allowed_origins:[] headers)));
     let ok_allowed =
       Result.is_ok
         (Quadrille_table_server.check_origin
@@ -655,10 +665,20 @@ let%expect_test "Phase 1 & 2 security, network hygiene, Origin check, WS size ca
             ws_uri
         in
         let reject_evil_live = Result.is_error evil_ws_res in
+        let%bind () =
+          Deferred.List.iter [ "/"; "/api/health"; "/api/refine/sessions" ] ~how:`Sequential
+            ~f:(fun path ->
+              let%map result =
+                Cohttp_async_websocket.Client.create
+                  ~headers:(Cohttp.Header.init_with "origin" "https://tunnel.example.com")
+                  (Uri.with_path ws_uri path)
+              in
+              assert (Result.is_error result))
+        in
         let%bind _, ws =
           Cohttp_async_websocket.Client.create
             ~opcode:`Text
-            ~headers:(Cohttp.Header.init_with "origin" "http://localhost:5173")
+            ~headers:(Cohttp.Header.init_with "origin" (sprintf "http://127.0.0.1:%d" port))
             ws_uri
           >>| Or_error.ok_exn
         in
@@ -984,7 +1004,7 @@ let%expect_test "exact JSON wire format shapes for frontend cross-check" =
     Server_msg.View keys: version, can_undo, ack_seq, catalog_reset, card_catalog, log_reset, view, log, events
     Card_catalog_entry keys: card_id, card
     Card_face keys: name, image_uri, image_uri_small, image_uri_large, art_crop_uri, type_line, mana_cost, oracle_text, power, toughness, loyalty
-    Visible_object keys: id, card_id, card, owner, controller, zone, tapped, does_not_untap, face_down, active_face, flipped, counters, attached_to, note, position, z_index, hand_index, stack_count, is_commander, revealed_to_all, revealed_to_seats
+    Visible_object keys: id, card_id, card, owner, controller, zone, tapped, prepared_spell, rules_status, does_not_untap, face_down, active_face, flipped, counters, attached_to, note, position, z_index, hand_index, stack_count, is_commander, revealed_to_all, revealed_to_seats
     Visible_stack_item keys: id, controller, kind, card_id, card, label, targets
     Sample events JSON: [["Moved",{"object_id":2,"old_object_id":2,"from_zone":["Hand",0],"to_zone":["Stack"],"seat":0}],["Spell_cast",{"stack_item_id":1,"object_id":2,"seat":0,"label":"Grizzly Bears","targets":[["Player",1]]}],["Arrow_added",{"arrow":{"source":["Stack_item",1],"target":["Player",1]}}],["Priority_changed",{"priority":0}]]
     Client_cmd: ["Command",{"seq":1,"command":["Move_positions",{"moves":[[1,{"x":2.5,"y":1.0}]]}]}]
@@ -1696,6 +1716,8 @@ let%expect_test "static caching follows the served file, including SPA fallbacks
       Deferred.List.iter
         [ "index.html", "shell"
         ; "manifest.webmanifest", "manifest"
+        ; ".env", "private"
+        ; "assets/private.json", "private"
         ; "assets/react-vendor-CAH2-Xdv.js", "vendor"
         ; "assets/index-CPKlt_Wa.css", "styles"
         ; "assets/plain.js", "plain"
@@ -1704,6 +1726,9 @@ let%expect_test "static caching follows the served file, including SPA fallbacks
         ~how:`Sequential
         ~f:(fun (path, contents) -> Writer.save (Filename.concat static_dir path) ~contents)
     in
+    Core_unix.symlink
+      ~target:(Filename.concat static_dir ".env")
+      ~link_name:(Filename.concat static_dir "assets/linked.js");
     let%bind server = Quadrille_table_server.start ~port:0 ~static_dir ~data_dir () in
     let port = Quadrille_table_server.listening_port server in
     Monitor.protect
@@ -1714,6 +1739,9 @@ let%expect_test "static caching follows the served file, including SPA fallbacks
           ; "/index.html"
           ; "/room/example"
           ; "/manifest.webmanifest"
+          ; "/.env"
+          ; "/assets/private.json"
+          ; "/assets/linked.js"
           ; "/assets/react-vendor-CAH2-Xdv.js"
           ; "/assets/index-CPKlt_Wa.css"
           ; "/assets/plain.js"
@@ -1726,6 +1754,10 @@ let%expect_test "static caching follows the served file, including SPA fallbacks
             let%bind response, body = Cohttp_async.Client.get uri in
             let%map body = Cohttp_async.Body.to_string body in
             let headers = Cohttp.Response.headers response in
+            let csp = Cohttp.Header.get headers "content-security-policy" |> Option.value_exn in
+            assert (String.is_substring csp ~substring:"script-src 'self'");
+            assert (String.is_substring csp ~substring:"frame-ancestors 'none'");
+            assert (Poly.equal (Cohttp.Header.get headers "referrer-policy") (Some "no-referrer"));
             let cache = Cohttp.Header.get headers "cache-control" |> Option.value_exn in
             printf "%s -> %s (%s)\n" path body cache)));
   [%expect
@@ -1734,6 +1766,9 @@ let%expect_test "static caching follows the served file, including SPA fallbacks
     /index.html -> shell (no-cache)
     /room/example -> shell (no-cache)
     /manifest.webmanifest -> manifest (no-cache)
+    /.env -> shell (no-cache)
+    /assets/private.json -> shell (no-cache)
+    /assets/linked.js -> shell (no-cache)
     /assets/react-vendor-CAH2-Xdv.js -> vendor (public, max-age=31536000, immutable)
     /assets/index-CPKlt_Wa.css -> styles (public, max-age=31536000, immutable)
     /assets/plain.js -> plain (no-cache)

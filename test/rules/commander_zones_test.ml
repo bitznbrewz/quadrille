@@ -266,6 +266,10 @@ let%test_unit "Path to Exile lets the stolen commander's controller search befor
   =
   let t, liesa = setup ~stolen:true () in
   ignore (remove t liesa "Path to Exile" W 1 : Cr_object.t);
+  (match until t (Fn.const false) with
+   | Seat_2, Choose_options { options = [ "Search"; "Decline" ]; _ } ->
+     act t Seat_2 (Choose_option_indices [ 0 ])
+   | _ -> failwith "Expected the controller's search decision");
   (match until t (fun () -> false) with
    | Seat_2, Choose_options { header = "Search for a land"; _ } -> ()
    | _, prompt ->

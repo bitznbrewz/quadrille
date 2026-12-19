@@ -2178,6 +2178,43 @@ button.btn-hold:hover:not(:disabled) {
   white-space: nowrap;
 }
 
+.card-badge.attraction-lights {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  border-color: var(--sig-brass-border);
+}
+
+.attraction-lights b {
+  display: grid;
+  place-items: center;
+  width: 1.25em;
+  height: 1.25em;
+  border-radius: 50%;
+  background: var(--sig-brass);
+  color: var(--on-brass);
+  font-size: 10px;
+}
+
+.card-badge.rules-badge {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-color: var(--sig-brass-border);
+  color: var(--sig-brass-ink);
+}
+
+.card-badge.prepared {
+  background: var(--sig-celadon);
+  color: var(--on-celadon);
+  border-color: var(--badge-bg);
+}
+
+.card-tile:has(.card-cast-tab) .card-overlay-badges:has(.prepared) {
+  top: 3px;
+}
+
 .card-badge.dnu {
   background: var(--sig-vermilion);
   border-color: var(--sig-vermilion);
@@ -4190,6 +4227,80 @@ button.bracket-badge-btn:hover:not(:disabled) {
 
 .life-val.is-locked {
   cursor: default;
+}
+
+button.rules-status-chip {
+  display: inline-flex;
+  max-width: 100%;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  color: var(--sig-brass-ink);
+  border-color: var(--sig-brass-border);
+  background: var(--sig-brass-soft);
+}
+
+.rules-status-chip.compact-stat-btn {
+  flex-wrap: nowrap;
+  gap: 3px;
+}
+
+.rules-status-chip b,
+.rules-midway {
+  color: var(--sig-celadon-ink);
+}
+
+.player-rules-details {
+  display: grid;
+  gap: 7px;
+  font-size: 13px;
+  margin-bottom: 16px;
+}
+
+.player-rules-details h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.player-rules-details summary {
+  cursor: pointer;
+  color: var(--sig-brass-ink);
+  font-weight: 600;
+}
+
+.player-rules-details ul {
+  margin: 6px 0;
+  padding-left: 20px;
+  columns: 12em;
+}
+
+.player-rules-details li {
+  break-inside: avoid;
+  padding: 2px;
+}
+
+.player-rules-details .attraction-lights b {
+  font-size: 13px;
+}
+
+.rules-visit, .rules-deck-counts {
+  display: flex;
+  gap: 5px 14px;
+  flex-wrap: wrap;
+  align-items: baseline;
+}
+
+.rules-visit {
+  padding: 8px;
+  border-left: 2px solid var(--sig-brass);
+  background: var(--sig-brass-soft);
+}
+
+.rules-midway {
+  margin-top: 2px;
+  font-size: 12px;
 }
 
 .counter-chip.mana-chip {
@@ -8588,8 +8699,13 @@ body:has(> .modal-backdrop) .toast-bar {
   color: var(--sig-brass-ink);
 }
 
+.opening-cmdr-cards {
+  display: flex;
+  gap: 5px;
+}
+
 .opening-cmdr-tile {
-  width: 112px;
+  width: clamp(68px, 8vw, 112px);
   aspect-ratio: 63 / 88;
 }
 
@@ -8693,8 +8809,21 @@ body:has(> .modal-backdrop) .toast-bar {
   width: 100%;
 }
 
-.ff-compact-portrait .opening-hand-cmdr {
+.opening-cmdr-names,
+.ff-compact-portrait .opening-cmdr-cards {
   display: none;
+}
+
+.ff-compact-portrait .opening-hand-cmdr {
+  flex-direction: row;
+  border-left: 0;
+  padding-left: 0;
+}
+
+.ff-compact-portrait .opening-cmdr-names {
+  display: inline;
+  font-size: 11px;
+  font-weight: 600;
 }
 
 .ff-compact-portrait .opening-hand-footer {

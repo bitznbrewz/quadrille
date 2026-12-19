@@ -36,12 +36,23 @@ module Legal_choice = struct
         ; effective_mana_value : int
         ; target : Target.t option
         }
+    | Special_action of
+        { card_id : Ids.Card_instance_id.t
+        ; card_name : string
+        ; action : [ `Foretell | `Suspend of int ]
+        ; cost : string
+        }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 
   let describe = function
     | Pass -> "Pass priority"
     | Play_land { card_id; card_name } ->
       sprintf "Play land %s (%s)" card_name (Ids.Card_instance_id.to_string card_id)
+    | Special_action { card_name; action; cost; _ } ->
+      (match action with
+       | `Suspend time ->
+         sprintf "Suspend %s for %s with %d time counters" card_name cost time
+       | `Foretell -> sprintf "Foretell %s for %s" card_name cost)
     | Cast_spell { card_id; card_name; from_command_zone; effective_mana_value; target } ->
       let cz = if from_command_zone then " [Commander]" else "" in
       let tgt =
@@ -97,6 +108,15 @@ module Prompt_kind = struct
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 
   let multi_card_search_header = "Choose cards from your library"
+  let suggested_prefix = "[Suggested] "
+  let suggested_options ~min_choices ~max_choices options =
+    let suggested =
+      List.filter_mapi options ~f:(fun i label ->
+        Option.some_if (String.is_prefix label ~prefix:suggested_prefix) i)
+    in
+    let n = List.length suggested in
+    Option.some_if (n > 0 && n >= min_choices && n <= max_choices) suggested
+  ;;
 end
 
 type t =

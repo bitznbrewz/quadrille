@@ -4,10 +4,15 @@
  (libraries
   async
   async_rpc_kernel
+  async_ssl
+  cohttp
+  cohttp-async
+  conduit-async
   core
   ppx_yojson_conv_lib
   quadrille_protocol
   quadrille_rules
+  uri
   yojson)
  (preprocess
   (pps ppx_jane ppx_yojson_conv)))

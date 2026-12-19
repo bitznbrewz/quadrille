@@ -7,7 +7,7 @@ module Color = Quadrille_core.Color
 module Decklist = Quadrille_core.Decklist
 
 (** Render a [Decklist.t] back into clean, Moxfield-compatible plain text
-    preserving commander and mainboard sections (and any inline specs). *)
+    preserving commanders, mainboard, Attractions, sideboard and inline specs. *)
 val render_decklist : Decklist.t -> string
 
 (** Case-insensitive canonical key normalized to front-face name (matching

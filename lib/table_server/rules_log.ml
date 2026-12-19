@@ -147,6 +147,25 @@ let event_to_log_entry_with_stack
          ~actor:(P_seat.to_int controller)
          ~kind:Log_kind.Action
          text)
+  | Card_foretold {seat} ->
+    Some (Log_entry.make ~id ~actor:(P_seat.to_int seat) ~kind:Log_kind.Action
+      (sprintf "%s foretells a card face down." (seat_names seat)))
+  | Card_suspended {seat;card_name;time} ->
+    Some (Log_entry.make ~id ~actor:(P_seat.to_int seat) ~kind:Log_kind.Action
+      (sprintf "%s suspends %s with %d time counters." (seat_names seat) card_name time))
+  | Dice_rolled { seat; sides; rolls; result; visit; attractions } ->
+    Some
+      (Log_entry.make
+         ~id
+         ~actor:(P_seat.to_int seat)
+         ~kind:Log_kind.Action
+         (P_event.dice_text
+            ~actor:(seat_names seat)
+            ~sides
+            ~rolls
+            ~result
+            ~visit
+            ~attractions))
   | Sacrifice_cost_announced { seat; source_name; cards } ->
     Some (Log_entry.make ~id ~actor:(P_seat.to_int seat) ~kind:Log_kind.Action
       (P_event.sacrifice_cost_text ~actor:(seat_names seat) ~source_name cards))

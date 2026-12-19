@@ -72,6 +72,8 @@ let score_choice (view : View.Seat_view.t) (persona : Persona.t) (choice : Actio
   match choice with
   | Pass -> 0
   | Play_land _ -> 100
+  | Special_action { action = `Suspend _; _ } -> 55
+  | Special_action { action = `Foretell; _ } -> 30
   | Cast_spell { card_name; from_command_zone; effective_mana_value; target; _ } ->
     let my_creatures =
       List.count view.battlefield ~f:(fun p ->
@@ -351,7 +353,8 @@ let create_with_ledger_inspector ?name ?initial_ledger ~persona ()
           else min_choices
         in
         let n = Int.min count (List.length options) in
-        Action.Choose_option_indices (List.init n ~f:Fn.id)
+        let suggested = Action.Prompt_kind.suggested_options ~min_choices ~max_choices options in
+        Action.Choose_option_indices (Option.value suggested ~default:(List.init n ~f:Fn.id))
     in
     return (action, Seat_agent.Decision_meta.heuristic ())
   in

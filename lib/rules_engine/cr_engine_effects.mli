@@ -4,6 +4,8 @@ open! Core
 open Quadrille_protocol
 open Cr_engine_state
 
+val record_cast : t -> unit
+
 val resolve_effect
   :  ?item:stack_item
   -> ?event_subject:Action.Target.t
