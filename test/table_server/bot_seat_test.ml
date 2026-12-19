@@ -1293,7 +1293,7 @@ let%expect_test "security: spark_host validation & override gating, spectator Ad
     let open Async in
     Log.Global.set_output [];
     (* 1. Direct spark_host validator checks *)
-    let valid_hosts = [ "192.168.1.179"; "127.0.0.1"; "::1"; "sparky.local"; "my-spark-1.lan" ] in
+    let valid_hosts = [ "192.0.2.1"; "127.0.0.1"; "::1"; "sparky.local"; "my-spark-1.lan" ] in
     let invalid_hosts =
       [ ""
       ; "127.0.0.1\r\nX-Injected: 1"

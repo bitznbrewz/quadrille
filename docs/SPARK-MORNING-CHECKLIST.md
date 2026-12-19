@@ -47,18 +47,9 @@ Get-ChildItem C:\llama.cpp -Recurse -Filter cudart64_*.dll | Select-Object -Expa
 
 - **Verify:** `llama-server.exe` and `cudart64_*.dll` sit in the **same directory** (flatten nested subfolders if `Expand-Archive` created one).
 
-### Step 3 — Get Your LAN IP & Open Port 8080 for Your Mac
+### Step 3 — Keep inference private
 
-```powershell
-Get-NetIPAddress -AddressFamily IPv4 |
-  Where-Object { $_.IPAddress -notlike "127.*" -and $_.PrefixOrigin -ne "WellKnown" } |
-  Select-Object IPAddress, InterfaceAlias
-
-New-NetFirewallRule -DisplayName "llama-server 8080" -Direction Inbound -Protocol TCP -LocalPort 8080 -Action Allow
-```
-
-- Note the `IPAddress` (e.g., `192.168.x.y`).
-- **Security note:** Never pass `--tools` or `--agent` to `llama-server.exe`.
+Run `llama-server.exe` only on loopback. Keep inbound port 8080 closed and leave `--tools` and `--agent` off. Step 6 uses an authenticated SSH forward from the client machine.
 
 ### Step 4 — Launch Inkling 2 Mini NVFP4 (Recommended First Model)
 
@@ -70,7 +61,7 @@ cd C:\llama.cpp
   -hf "ggml-org/Inkling-2-Mini-GGUF" `
   -hff "Inkling-2-Mini-NVFP4.gguf" `
   -ngl 999 `
-  --host 0.0.0.0 `
+  --host 127.0.0.1 `
   --port 8080 `
   --jinja `
   --parallel 4 `
@@ -114,25 +105,24 @@ cd C:\llama.cpp
    } -ThrottleLimit 2
    ```
 
-### Step 6 — Connect From Your Mac & Run a Real Commander Game!
+### Step 6 — Connect from your Mac
 
-On your Mac (inside this workspace):
+With SSH already configured and the host key verified, start a local forward in its own terminal. Replace the example user and host. Port 18080 avoids a conflict with Quadrille Table.
 
 ```bash
-# 1. Verify LAN reachability
-curl http://<WINDOWS_LAN_IP>:8080/v1/models
-
-# 2. Run 1 live 4-player Commander game with all 4 seats talking to your RTX Spark + full transcript (including secret bluff plans!)
-opam exec --switch=oxcaml -- dune exec bin/main.exe -- \
-  sim -n 1 -concurrency 1 -seed 2026 \
-  -spark-host <WINDOWS_LAN_IP> -spark-port 8080 \
-  -transcript -reveal-private -save-replay game1.sexp
-
-# 3. Or run 4 concurrent pods in parallel (matching --parallel 4 on llama-server):
-opam exec --switch=oxcaml -- dune exec bin/main.exe -- \
-  sim -n 4 -concurrency 4 -seed 1000 \
-  -spark-host <WINDOWS_LAN_IP> -spark-port 8080
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18080:127.0.0.1:8080 user@spark.example.com
 ```
+
+In the Quadrille checkout, check the forward and run a pod. Direct connections to non-loopback model hosts require verified HTTPS.
+
+```bash
+curl -q --noproxy '*' -fsS http://127.0.0.1:18080/v1/models
+opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
+  -n 1 -concurrency 1 -seed 2026 -pod-file data/playgroup_pod.json \
+  -spark-host 127.0.0.1 -spark-port 18080 -model local -save-replay game1.replay.sexp
+```
+
+To match four parallel slots on the server, change to `-n 4 -concurrency 4`. Keep replay files private because they include hidden information.
 
 ### Step 7 — Optional: Try Qwen4-35B-A3B (`UD-Q4_K_XL`, 36.24 GB)
 
@@ -144,7 +134,7 @@ cd C:\llama.cpp
   -hf "unsloth/Qwen4-35B-A3B-GGUF" `
   -hff "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf" `
   -ngl 999 `
-  --host 0.0.0.0 `
+  --host 127.0.0.1 `
   --port 8080 `
   --jinja `
   --parallel 2 `

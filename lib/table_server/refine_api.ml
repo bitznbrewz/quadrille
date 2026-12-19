@@ -18,8 +18,46 @@ let default_catalog_candidates =
 
 let max_request_body_bytes = 512 * 1024
 
+(* Store only a digest of the random owner credential. It is independent of
+   seat tokens and never part of a room, snapshot, or API response. *)
+module Owner_token = struct
+  type t = string
+
+  let digest token = Cryptokit.hash_string (Cryptokit.Hash.sha256 ()) token
+
+  let of_string token =
+    if String.length token = 64 && String.for_all token ~f:Char.is_hex_digit
+    then Ok (digest token)
+    else Or_error.error_string "Expected a 64-digit hexadecimal refinement token"
+  ;;
+
+  let load path =
+    Or_error.try_with_join (fun () ->
+      In_channel.with_file path ~f:(fun input ->
+        let stat = Core_unix.fstat (Core_unix.descr_of_in_channel input) in
+        if not (Poly.equal stat.st_kind Core_unix.S_REG)
+           || stat.st_uid <> Core_unix.geteuid ()
+           || stat.st_perm land 0o077 <> 0
+        then Or_error.error_string "Refinement token must be a private file owned by the server user (chmod 600)"
+        else if Int64.(stat.st_size > 66L)
+        then Or_error.error_string "Refinement token file is too large"
+        else of_string (String.strip (In_channel.input_all input))))
+  ;;
+
+  let authorizes expected headers =
+    match Cohttp.Header.get_multi headers "authorization" with
+    | [ header ] ->
+      (match String.lsplit2 header ~on:' ' with
+       | Some (scheme, token) when String.Caseless.equal scheme "bearer" ->
+         String.length token = 64 && Cryptokit.string_equal expected (digest token)
+       | _ -> false)
+    | _ -> false
+  ;;
+end
+
 type t =
   { store_dir : string
+  ; owner_token : Owner_token.t option
   ; catalog : Catalog.t Lazy_deferred.t
   ; catalog_snapshot : (unit -> Catalog.t) option
   ; extra_defs_snapshot :
@@ -48,6 +86,7 @@ let load_catalog catalog_path =
 
 let create
       ~data_dir
+      ?owner_token
       ?catalog_path
       ?catalog_snapshot
       ?extra_defs_snapshot
@@ -58,6 +97,7 @@ let create
       ()
   =
   { store_dir = Filename.concat data_dir "refine"
+  ; owner_token
   ; catalog = Lazy_deferred.create (fun () -> In_thread.run (fun () -> load_catalog catalog_path))
   ; catalog_snapshot
   ; extra_defs_snapshot
@@ -94,89 +134,28 @@ let handles_path path =
 ;;
 
 let json_headers =
-  Cohttp.Header.init_with "content-type" "application/json; charset=utf-8"
+  Cohttp.Header.of_list
+    [ "content-type", "application/json; charset=utf-8"
+    ; "cache-control", "private, no-store"
+    ; "x-content-type-options", "nosniff"
+    ]
 ;;
 
 let respond_json ~status (json : Yojson.Safe.t) =
+  let headers =
+    match status with
+    | `Unauthorized ->
+      Cohttp.Header.add json_headers "www-authenticate" {|Bearer realm="Quadrille refinement"|}
+    | _ -> json_headers
+  in
   Cohttp_async.Server.respond_string
-    ~headers:json_headers
+    ~headers
     ~status
     (Yojson.Safe.to_string json)
 ;;
 
 let respond_error ~status msg =
   respond_json ~status (`Assoc [ "error", `String msg ])
-;;
-
-let normalize_origin raw =
-  String.strip raw |> String.rstrip ~drop:(Char.equal '/') |> String.lowercase
-;;
-
-let parse_host_and_port host_header =
-  let s = String.strip host_header |> String.lowercase in
-  if String.is_prefix s ~prefix:"["
-  then (
-    match String.index s ']' with
-    | Some idx ->
-      let h = String.sub s ~pos:1 ~len:(idx - 1) in
-      let rest = String.drop_prefix s (idx + 1) in
-      let port =
-        match String.chop_prefix rest ~prefix:":" with
-        | Some p -> Int.of_string_opt p
-        | None -> None
-      in
-      h, port
-    | None -> s, None)
-  else (
-    match String.lsplit2 s ~on:':' with
-    | Some (h, p) -> h, Int.of_string_opt p
-    | None -> s, None)
-;;
-
-let is_loopback_host host =
-  match String.lowercase host with
-  | "localhost" | "127.0.0.1" | "::1" -> true
-  | _ -> false
-;;
-
-let check_origin ~allowed_origins headers =
-  match Cohttp.Header.get headers "origin" with
-  | None -> Ok ()
-  | Some raw_origin ->
-    let trimmed = String.strip raw_origin in
-    let normalized = normalize_origin trimmed in
-    let normalized_allowed = List.map allowed_origins ~f:normalize_origin in
-    if List.mem normalized_allowed normalized ~equal:String.equal
-    then Ok ()
-    else (
-      let uri = Uri.of_string trimmed in
-      match Uri.scheme uri, Uri.host uri with
-      | Some (("http" | "https") as scheme), Some origin_host ->
-        let origin_host_l = String.lowercase origin_host in
-        let origin_port =
-          match Uri.port uri with
-          | Some p -> Some p
-          | None -> Some (if String.equal scheme "https" then 443 else 80)
-        in
-        (match Cohttp.Header.get headers "host" with
-         | Some host_hdr ->
-           let hdr_host, hdr_port_opt = parse_host_and_port host_hdr in
-           let hdr_port =
-             match hdr_port_opt with
-             | Some p -> Some p
-             | None -> Some (if String.equal scheme "https" then 443 else 80)
-           in
-           if is_loopback_host origin_host_l && is_loopback_host hdr_host
-           then Ok ()
-           else if String.equal origin_host_l hdr_host
-                   && Option.equal Int.equal origin_port hdr_port
-           then Ok ()
-           else Error (sprintf "Forbidden Origin: %s" raw_origin)
-         | None ->
-           if is_loopback_host origin_host_l
-           then Ok ()
-           else Error (sprintf "Forbidden Origin: %s" raw_origin))
-      | _ -> Error (sprintf "Invalid Origin: %s" raw_origin))
 ;;
 
 type body_result =
@@ -996,14 +975,15 @@ let handle_apply t ~id body =
 let handle_request t ~body req =
   let meth = Cohttp.Request.meth req in
   let headers = Cohttp.Request.headers req in
-  let is_mutating =
-    match meth with
-    | `GET | `HEAD | `OPTIONS -> false
-    | _ -> true
-  in
-  match is_mutating, check_origin ~allowed_origins:t.allowed_origins headers with
-  | true, Error msg -> respond_error ~status:`Forbidden msg
-  | _ ->
+  (* Authenticate before origin checks, body parsing, route/ID validation,
+     catalog snapshots, disk access or any computation, on every method. *)
+  match t.owner_token with
+  | None -> respond_error ~status:`Forbidden "Refinement is disabled on this server"
+  | Some token when not (Owner_token.authorizes token headers) ->
+    respond_error ~status:`Unauthorized "Refinement owner token required"
+  | Some _ when Result.is_error (Browser_origin.check ~allowed_origins:t.allowed_origins headers) ->
+    respond_error ~status:`Forbidden "Forbidden browser origin"
+  | Some _ ->
     let url_path = Cohttp.Request.uri req |> Uri.path in
     let segments =
       String.lstrip url_path ~drop:(Char.equal '/')

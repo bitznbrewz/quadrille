@@ -1672,9 +1672,11 @@ let%expect_test "M5: Evaluator.run_stage_0 and Refine_api respect runtime-compil
       s0_after.dsl_coverage.unique_fallback
       s0_after.dsl_coverage.unique_full;
     (* Also verify Refine_api threads extra_defs_snapshot into POST /api/refine/sessions *)
+    let token = String.make 64 'b' in
     let api =
       Refine_api.create
         ~data_dir
+        ~owner_token:(Refine_api.Owner_token.of_string token |> Or_error.ok_exn)
         ~catalog_snapshot:(fun () -> Room.Manager.catalog_snapshot mgr)
         ~extra_defs_snapshot:(fun () -> Room.Manager.cr_dsl_overlay_snapshot mgr)
         ()
@@ -1691,6 +1693,7 @@ let%expect_test "M5: Evaluator.run_stage_0 and Refine_api respect runtime-compil
     let req =
       Cohttp.Request.make
         ~meth:`POST
+        ~headers:(Cohttp.Header.init_with "authorization" ("Bearer " ^ token))
         (Uri.of_string "http://localhost/api/refine/sessions")
     in
     let%bind resp, resp_body = Refine_api.handle_request api ~body:req_body req in

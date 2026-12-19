@@ -32,8 +32,10 @@
   cohttp
   cohttp-async
   cohttp_async_websocket
+  conduit-async
   core
   core_unix
+  cryptokit
   ppx_jane
   ppx_yojson_conv
   ppx_yojson_conv_lib

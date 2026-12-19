@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Scryfall -> edh-sim Card.t S-expression compiler & RTX Spark (Flare) benchmark.
 
-Zero external Python dependencies (stdlib only). Configured by default for
-`sparky` (Windows 11 ARM64 RTX Spark N1X) running native NVIDIA Flare v0.7.3
-serving `inkling-2-mini` at http://192.168.1.179:8000/v1.
+Zero external Python dependencies (stdlib only). Defaults to keyless Flare on
+http://127.0.0.1:8000/v1. Remote or authenticated endpoints require HTTPS.
 
 Key design:
   1. Deterministic extraction from Scryfall JSON handles mana_cost, cmc,
@@ -32,8 +31,11 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import gzip
+import http.client
 import json
+import os
 import re
+import ssl
 import sys
 import time
 import urllib.error
@@ -771,6 +773,57 @@ def extract_json_object(text: str) -> dict[str, Any]:
     return json.loads(text[start : end + 1])
 
 
+def model_endpoint(base_url: str, api_key: str | None) -> tuple[str, str, int | None, str]:
+    """Validate before any I/O. Return the only destination allowed to receive the request."""
+    invalid = "Expected a model base URL with a host, optional port and path only"
+    if not re.fullmatch(r"[!-~]+", base_url):
+        raise ValueError(invalid)
+    try:
+        url = urllib.parse.urlsplit(base_url)
+        host, port = url.hostname, url.port
+    except ValueError:
+        raise ValueError(invalid) from None
+    if (url.scheme not in {"http", "https"} or not host or port == 0
+            or not re.fullmatch(r"(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:.]+\])(?::[0-9]+)?", url.netloc)
+            or "?" in base_url or "#" in base_url or "\\" in base_url
+            or url.path.startswith("//")):
+        raise ValueError(invalid)
+    if api_key is not None and not re.fullmatch(r"[a-zA-Z0-9._~+/=-]+", api_key):
+        raise ValueError("Invalid model bearer token")
+    if url.scheme == "http":
+        if api_key is not None or host not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError("HTTPS is required except for keyless loopback models")
+        if host == "localhost":
+            host = "127.0.0.1"
+    return url.scheme, host, port, url.path.rstrip("/") + "/chat/completions"
+
+
+def post_model_json(base_url: str, api_key: str | None, timeout: float, payload: dict[str, Any]) -> dict[str, Any]:
+    scheme, host, port, path = model_endpoint(base_url, api_key)
+    headers = {"Content-Type": "application/json"}
+    # Direct connections avoid environment proxies on loopback and never follow
+    # a redirect to another endpoint. Add credentials only on the TLS branch.
+    if scheme == "https":
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl.create_default_context())
+        if api_key is not None:
+            headers["Authorization"] = f"Bearer {api_key}"
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("POST", path, body=json.dumps(payload).encode("utf-8"), headers=headers)
+        with conn.getresponse() as response:
+            if not 200 <= response.status < 300:
+                raise ValueError(f"Model returned HTTP {response.status}")
+            raw = response.read()
+    except (OSError, http.client.HTTPException):
+        raise ValueError("Model connection or certificate verification failed") from None
+    finally:
+        conn.close()
+    if api_key and api_key.encode() in raw:
+        raise ValueError("Model endpoint echoed a credential")
+    return json.loads(raw)
+
+
 def classify_with_llm(
     card_json: dict[str, Any],
     *,
@@ -800,18 +853,7 @@ def classify_with_llm(
     if reasoning_effort and reasoning_effort.lower() != "none":
         payload["reasoning_effort"] = reasoning_effort
 
-    url = base_url.rstrip("/") + "/chat/completions"
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    data = post_model_json(base_url, api_key, timeout, payload)
     choice = data["choices"][0]
     msg = choice.get("message", {})
     content = msg.get("content")
@@ -1183,7 +1225,11 @@ def run_benchmark(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Compile Scryfall cards into edh-sim Card.t sexps")
+    parser = argparse.ArgumentParser(description="Compile Scryfall cards into edh-sim Card.t sexps",
+                                     allow_abbrev=False)
+    # Avoid argparse echoing the old inline secret in its invalid-argument error.
+    if any(arg == "--api-key" or arg.startswith("--api-key=") for arg in sys.argv[1:]):
+        parser.error("Use --api-key-env NAME instead of putting an API key on the command line")
     parser.add_argument("--benchmark", action="store_true", help="Run built-in 12-card Commander benchmark")
     parser.add_argument("--deck", type=Path, action="append", help="Compile all cards from one or more plain-text decklists (uses --scryfall-bulk if provided, else Scryfall API)")
     parser.add_argument("--pod", type=Path, action="append", help="Compile all cards from one or more Quadrille pod JSON files (e.g. data/playgroup_pod.json)")
@@ -1195,15 +1241,15 @@ def main() -> int:
     parser.add_argument("--rules-only", action="store_true", help="Skip LLM; run deterministic fast-path only")
     parser.add_argument(
         "--base-url",
-        default="http://192.168.1.179:8000/v1",
-        help="OpenAI-compatible base URL (default: sparky Flare http://192.168.1.179:8000/v1)",
+        default="http://127.0.0.1:8000/v1",
+        help="OpenAI-compatible HTTPS base URL (default: keyless http://127.0.0.1:8000/v1)",
     )
     parser.add_argument(
         "--model",
         default="inkling-2-mini",
         help="Model ID served by Flare / OpenAI-compatible server (default: inkling-2-mini)",
     )
-    parser.add_argument("--api-key", default=None, help="Optional API key (not needed for Flare)")
+    parser.add_argument("--api-key-env", metavar="NAME", help="Read an optional API key from this environment variable (HTTPS only)")
     parser.add_argument(
         "--concurrency",
         type=int,
@@ -1223,6 +1269,16 @@ def main() -> int:
         help="Reasoning effort sent to server (default: low; pass 'none' to omit)",
     )
     args = parser.parse_args()
+    args.api_key = None
+    if not args.rules_only:
+        if args.api_key_env is not None:
+            args.api_key = os.environ.get(args.api_key_env)
+            if not args.api_key:
+                parser.error("The selected API key environment variable is missing or empty")
+        try:
+            model_endpoint(args.base_url, args.api_key)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     if args.concurrency < 1:
         parser.error("--concurrency must be >= 1")

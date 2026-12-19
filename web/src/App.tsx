@@ -3461,7 +3461,6 @@ export const App: React.FC = () => {
           <RefineWorkbenchModal
             onClose={() => setShowRefineWorkbench(false)}
             presets={botPresets}
-            sparkyDefaultHost={sparkyDefaultHost}
             onLoadDeckIntoSeat={
               mySeat !== null && !isRulesLocked
                 ? (deckText) => handleImportDeck(deckText, true)

@@ -86,17 +86,6 @@ let call_sparky_json t ~system_prompt ~user_prompt
       | Some until_ts when Time_ns.(now () < until_ts) ->
         return (Error "Sparky unreachable")
       | _ ->
-        let endpoint =
-          sprintf
-            "http://%s:%d/v1/chat/completions"
-            t.sparky_config.host
-            t.sparky_config.port
-        in
-        let headers =
-          Cohttp.Header.of_list
-            [ "Content-Type", "application/json"; "Accept", "application/json" ]
-        in
-        let uri = Uri.of_string endpoint in
         let post_once ~thinking_budget ~max_tokens =
           let payload : Yojson.Safe.t =
             `Assoc
@@ -113,55 +102,39 @@ let call_sparky_json t ~system_prompt ~user_prompt
                     ] )
               ]
           in
-          let body_str = Yojson.Safe.to_string payload in
           let%map res =
-            Clock_ns.with_timeout
-              (Time_ns.Span.of_sec 45.0)
-              (Monitor.try_with (fun () ->
-                 let%bind resp, resp_body =
-                   Cohttp_async.Client.post
-                     ~headers
-                     ~body:(Cohttp_async.Body.of_string body_str)
-                     uri
-                 in
-                 let status = Cohttp.Response.status resp |> Cohttp.Code.code_of_status in
-                 let%map text = Cohttp_async.Body.to_string resp_body in
-                 status, text))
+            Quadrille_pod.Llm_http.post_json
+              ~host:t.sparky_config.host
+              ~port:t.sparky_config.port
+              ~path:"/v1/chat/completions"
+              ~timeout:(Time_ns.Span.of_sec 45.0)
+              ~body_json:payload
+              ()
           in
           match res with
-          | `Timeout ->
+          | Error reason ->
             t.sparky_backoff_until
             <- Some (Time_ns.add (Time_ns.now ()) (Time_ns.Span.of_sec 15.0));
-            `Fatal "Sparky request timed out after 45s"
-          | `Result (Error _exn) ->
-            t.sparky_backoff_until
-            <- Some (Time_ns.add (Time_ns.now ()) (Time_ns.Span.of_sec 15.0));
-            `Fatal "Sparky unreachable"
-          | `Result (Ok (status, _)) when status < 200 || status >= 300 ->
-            `Fatal (sprintf "Sparky returned HTTP %d" status)
-          | `Result (Ok (_, text)) ->
+            `Fatal reason
+          | Ok outer ->
             t.sparky_backoff_until <- None;
-            (match Or_error.try_with (fun () -> Yojson.Safe.from_string text) with
-             | Error err ->
-               `Fatal (sprintf "Invalid Sparky HTTP JSON: %s" (Error.to_string_hum err))
-             | Ok outer ->
-               let content_opt =
-                 match Card_compiler_ir.json_field outer "choices" with
-                 | Some (`List (first :: _)) ->
-                   Option.bind
-                     (Card_compiler_ir.json_field first "message")
-                     ~f:(fun msg -> Card_compiler_ir.json_string_opt msg "content")
-                 | _ -> None
-               in
-               (match content_opt with
-                | None -> `Empty_content
-                | Some content ->
-                  if String.is_empty (String.strip content)
-                  then `Empty_content
-                  else (
-                    match extract_json_object content with
-                    | Ok json -> `Ok json
-                    | Error err -> `Fatal (Error.to_string_hum err))))
+            let content_opt =
+              match Card_compiler_ir.json_field outer "choices" with
+              | Some (`List (first :: _)) ->
+                Option.bind
+                  (Card_compiler_ir.json_field first "message")
+                  ~f:(fun msg -> Card_compiler_ir.json_string_opt msg "content")
+              | _ -> None
+            in
+            (match content_opt with
+             | None -> `Empty_content
+             | Some content ->
+               if String.is_empty (String.strip content)
+               then `Empty_content
+               else (
+                 match extract_json_object content with
+                 | Ok json -> `Ok json
+                 | Error err -> `Fatal (Error.to_string_hum err)))
         in
         (match%bind post_once ~thinking_budget:192 ~max_tokens:1536 with
          | `Ok json -> return (Ok json)

@@ -18,7 +18,7 @@ module Sparky_config = struct
   [@@deriving sexp]
 
   let default
-        ?(host = "192.168.1.179")
+        ?(host = "127.0.0.1")
         ?(port = 8000)
         ?(model = "inkling-2-mini")
         ?(http_timeout = Time_ns.Span.of_sec 8.0)
@@ -28,72 +28,7 @@ module Sparky_config = struct
     { host; port; model; http_timeout; cooldown }
   ;;
 
-  let is_ascii_alnum = function
-    | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' -> true
-    | _ -> false
-  ;;
-
-  let is_valid_ip s =
-    let is_ip_char = function
-      | '0' .. '9' | 'a' .. 'f' | 'A' .. 'F' | '.' | ':' -> true
-      | _ -> false
-    in
-    if not (String.for_all s ~f:is_ip_char)
-    then false
-    else (
-      try
-        let addr = Core_unix.Inet_addr.of_string s in
-        let canonical = Core_unix.Inet_addr.to_string addr in
-        Bool.equal (String.mem s ':') (String.mem canonical ':')
-      with
-      | _ -> false)
-  ;;
-
-  let is_valid_hostname s =
-    let len = String.length s in
-    if len = 0 || len > 253
-    then false
-    else if
-      Char.equal s.[0] '.'
-      || Char.equal s.[0] '-'
-      || Char.equal s.[len - 1] '.'
-      || Char.equal s.[len - 1] '-'
-    then false
-    else if
-      not
-        (String.for_all s ~f:(fun c ->
-           is_ascii_alnum c || Char.equal c '.' || Char.equal c '-'))
-    then false
-    else (
-      let labels = String.split s ~on:'.' in
-      List.for_all labels ~f:(fun lbl ->
-        let l = String.length lbl in
-        l >= 1
-        && l <= 63
-        && (not (Char.equal lbl.[0] '-'))
-        && not (Char.equal lbl.[l - 1] '-')))
-  ;;
-
-  let validate_host raw =
-    let len = String.length raw in
-    if len = 0
-    then Or_error.error_string "Invalid spark_host: host must not be empty"
-    else if len > 253
-    then Or_error.error_string "Invalid spark_host: exceeds maximum length of 253 characters"
-    else if
-      String.exists raw ~f:(fun c ->
-        let code = Char.to_int c in
-        code < 33 || code >= 127 || Char.equal c '/' || Char.equal c '@')
-    then
-      Or_error.error_string
-        "Invalid spark_host: contains disallowed whitespace, control, or URL characters"
-    else if is_valid_ip raw || is_valid_hostname raw
-    then Ok raw
-    else
-      Or_error.errorf
-        "Invalid spark_host '%s': must be a valid hostname or IP address without port or path"
-        raw
-  ;;
+  let validate_host = Quadrille_pod.Llm_http.validate_host
 end
 
 module Transport = struct

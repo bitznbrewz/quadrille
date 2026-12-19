@@ -3,6 +3,43 @@ open Quadrille_protocol
 open Quadrille_rules
 open Quadrille_pod
 
+let%test_unit "model requests select TLS before building headers and redact key material" =
+  let key = String.make 32 'q' in
+  let endpoint ?api_key ?(port = 8000) ?(path = "/v1/chat/completions") host =
+    Llm_http.endpoint ~host ~port ~path ~api_key
+  in
+  let scheme result = result |> Result.ok_or_failwith |> Uri.scheme |> Option.value_exn in
+  List.iter [ "127.0.0.1"; "localhost"; "::1" ] ~f:(fun host ->
+    assert (String.equal (scheme (endpoint host)) "http");
+    assert (String.equal (scheme (endpoint ~api_key:key host)) "https"));
+  List.iter [ "models.example.com"; "192.0.2.1"; "10.0.0.1"; "localhost.example" ] ~f:(fun host ->
+    assert (String.equal (scheme (endpoint host)) "https");
+    let uri = endpoint ~api_key:key host |> Result.ok_or_failwith in
+    assert (String.equal (Option.value_exn (Uri.scheme uri)) "https");
+    assert (not (String.is_substring (Uri.to_string uri) ~substring:key)));
+  List.iter
+    [ endpoint "http://127.0.0.1"
+    ; endpoint "user@localhost"
+    ; endpoint "localhost\r\nX-Test: header"
+    ; endpoint ~path:"//host/v1" "localhost"
+    ; endpoint ~path:"/v1?api_key=bad" "localhost"
+    ; endpoint ~port:65536 "localhost"
+    ; endpoint ~api_key:"" "localhost"
+    ; endpoint ~api_key:"bad\nkey" "localhost"
+    ]
+    ~f:(fun result -> assert (Result.is_error result));
+  let cfg = Openai_agent.Endpoint_config.sparky_flare_default ~api_key:key () in
+  assert (String.equal cfg.host "127.0.0.1");
+  let printed = Openai_agent.Endpoint_config.sexp_of_t cfg |> Sexp.to_string in
+  assert (not (String.is_substring printed ~substring:key));
+  let parsed = Openai_agent.Endpoint_config.t_of_sexp (Sexp.of_string printed) in
+  assert (Option.is_none parsed.api_key);
+  assert (String.equal parsed.model cfg.model);
+  let tier_1 = { cfg with host = "models.example.com" } in
+  let agent = Openai_agent.create ~persona:Politician ~tier_1 () in
+  assert (not (String.is_substring agent.name ~substring:tier_1.host))
+;;
+
 let%expect_test "hidden-information firewall strictly isolates hands and supports private reveals" =
   let engine =
     Cr_engine.create

@@ -2,6 +2,7 @@
  (name quadrille_table_server)
  (public_name quadrille.table_server)
  (private_modules
+  browser_origin
   card_compiler_fast_path
   card_compiler_ir
   room_types
@@ -18,6 +19,8 @@
   cohttp_async_websocket
   core
   core_unix
+  cryptokit
+  core_unix.filename_unix
   core_unix.sys_unix
   ppx_yojson_conv_lib
   quadrille_core

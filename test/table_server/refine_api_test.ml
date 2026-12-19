@@ -1,5 +1,10 @@
 open! Core
 
+module Owner_token = Quadrille_table_server.Refine_api.Owner_token
+
+let test_token = String.make 64 'a'
+let owner_header = "authorization", "Bearer " ^ test_token
+
 let http_req ~meth ~port ~path ?(headers = []) ?body () =
   let open Async in
   let uri = Uri.of_string (sprintf "http://127.0.0.1:%d%s" port path) in
@@ -13,18 +18,56 @@ let http_req ~meth ~port ~path ?(headers = []) ?body () =
   in
   let%map raw = Cohttp_async.Body.to_string resp_body in
   let code = Cohttp.Response.status resp |> Cohttp.Code.code_of_status in
+  let headers = Cohttp.Response.headers resp in
+  assert (Option.equal String.equal
+            (Cohttp.Header.get headers "cache-control")
+            (Some "private, no-store"));
+  if code = 401 then assert (Cohttp.Header.mem headers "www-authenticate");
+  assert (not (String.is_substring raw ~substring:test_token));
   code, Yojson.Safe.from_string raw
+;;
+
+let owner_req ~meth ~port ~path ?(headers = []) ?body () =
+  http_req ~meth ~port ~path ~headers:(owner_header :: headers) ?body ()
+;;
+
+let%test_unit "refinement credentials must be private and well formed" =
+  let path = Filename_unix.temp_file "quadrille_test_token_" "" in
+  Exn.protect ~finally:(fun () -> Core_unix.unlink path) ~f:(fun () ->
+    List.iter [ ""; " "; "short"; String.make 64 'z'; test_token ^ "x" ] ~f:(fun contents ->
+      Out_channel.write_all path ~data:contents;
+      assert (Result.is_error (Owner_token.load path)));
+    Out_channel.write_all path ~data:(test_token ^ "\n");
+    Core_unix.chmod path ~perm:0o600;
+    assert (Result.is_ok (Owner_token.load path));
+    Core_unix.chmod path ~perm:0o644;
+    assert (Result.is_error (Owner_token.load path)))
+;;
+
+let%test_unit "refinement defaults closed even with a supplied bearer and no Origin" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let data_dir = Filename_unix.temp_dir "quadrille_disabled_" "" in
+    let%bind server =
+      Quadrille_table_server.start ~port:0 ~static_dir:data_dir ~data_dir ~presets:[] ()
+    in
+    Monitor.protect
+      ~finally:(fun () -> Quadrille_table_server.close server)
+      (fun () ->
+        let port = Quadrille_table_server.listening_port server in
+        let path = "/api/refine/sessions" in
+        let%bind code, _ = http_req ~meth:`GET ~port ~path () in
+        assert (code = 403);
+        let%bind code, _ = owner_req ~meth:`POST ~port ~path ~body:"{}" () in
+        assert (code = 403);
+        let%map code, _ = owner_req ~meth:`POST ~port ~path:(path ^ "/test/run") () in
+        assert (code = 403)))
 ;;
 
 let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & origin protection" =
   Async.Thread_safe.block_on_async_exn (fun () ->
     let open Async in
-    let tmp_dir =
-      Filename.concat
-        Filename.temp_dir_name
-        (sprintf "quadrille_refine_api_test_%d" (Core_unix.getpid () |> Pid.to_int))
-    in
-    Core_unix.mkdir_p tmp_dir;
+    let tmp_dir = Filename_unix.temp_dir "quadrille_refine_api_test_" "" in
     let deck_text = In_channel.read_all "../../decks/prosper_rakdos_treasure.txt" in
     let sample_pod_deck = snd (List.hd_exn Quadrille_rules.Sample_decks.default_pod) in
     let test_presets : Quadrille_table_server.Bot_decks.Preset.t list =
@@ -55,6 +98,8 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
             ~port:0
             ~static_dir:tmp_dir
             ~data_dir:tmp_dir
+            ~allowed_origins:[ "https://table.example.com" ]
+            ~refine_token:(Owner_token.of_string test_token |> Or_error.ok_exn)
             ~presets:test_presets
             ()
         in
@@ -63,8 +108,38 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
           ~finally:(fun () -> Quadrille_table_server.close srv)
           (fun () ->
             let open Yojson.Safe.Util in
+            let list_path = "/api/refine/sessions" in
+            let saved = list_path ^ "/prosper_api_test" in
+            let public_origin = "origin", "https://table.example.com" in
+            let%bind () =
+              Deferred.List.iter
+                [ [ public_origin ]
+                ; [ public_origin
+                  ; "x-forwarded-for", "127.0.0.1"
+                  ; "x-forwarded-proto", "https"
+                  ; "cf-access-authenticated-user-email", "guest@example.com"
+                  ; "cookie", "seat=guest"
+                  ]
+                ; [ "authorization", "Bearer " ^ String.make 64 'b' ]
+                ; [ "authorization", "Basic " ^ test_token ]
+                ; [ owner_header; owner_header ]
+                ; [ "sec-websocket-key", "ignored"; "upgrade", "websocket" ]
+                ]
+                ~how:`Sequential
+                ~f:(fun headers ->
+                  let%map code, _ = http_req ~meth:`GET ~port ~path:list_path ~headers () in
+                  assert (code = 401))
+            in
+            let%bind code, _ =
+              owner_req ~meth:`GET ~port ~path:list_path ~headers:[ public_origin ] ()
+            in
+            assert (code = 200);
+            let%bind code, _ =
+              owner_req ~meth:`GET ~port ~path:list_path ~headers:[ "origin", "https://evil.example" ] ()
+            in
+            assert (code = 403);
             (* 1. Initial empty sessions list + sparky host hidden when override disabled *)
-            let%bind c1, j1 = http_req ~meth:`GET ~port ~path:"/api/refine/sessions" () in
+            let%bind c1, j1 = owner_req ~meth:`GET ~port ~path:"/api/refine/sessions" () in
             printf
               "list_init: code=%d count=%d host_hidden=%b\n"
               c1
@@ -72,7 +147,7 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
               (String.is_empty (j1 |> member "sparky_default_host" |> to_string));
             (* 2. Cross-origin POST is rejected with 403 *)
             let%bind c_csrf, _ =
-              http_req
+              owner_req
                 ~meth:`POST
                 ~port
                 ~path:"/api/refine/sessions"
@@ -82,18 +157,18 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
             in
             (* Non-object JSON body returns 400 cleanly *)
             let%bind c_nonobj, _ =
-              http_req ~meth:`POST ~port ~path:"/api/refine/sessions" ~body:"[]" ()
+              owner_req ~meth:`POST ~port ~path:"/api/refine/sessions" ~body:"[]" ()
             in
             (* Oversized body (>512 KiB) returns 413 *)
             let huge_body =
               sprintf "{\"deck_text\":\"%s\"}" (String.make (520 * 1024) 'a')
             in
             let%bind c_huge, _ =
-              http_req ~meth:`POST ~port ~path:"/api/refine/sessions" ~body:huge_body ()
+              owner_req ~meth:`POST ~port ~path:"/api/refine/sessions" ~body:huge_body ()
             in
             (* Path traversal percent-encoded ID returns 400 *)
             let%bind c_trav, _ =
-              http_req ~meth:`GET ~port ~path:"/api/refine/sessions/..%2Fetc" ()
+              owner_req ~meth:`GET ~port ~path:"/api/refine/sessions/..%2Fetc" ()
             in
             printf
               "guards: csrf=%d non_obj=%d oversized=%d traversal=%d\n"
@@ -103,7 +178,7 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
               c_trav;
             (* 3. Create sessions from BOTH `Text_deck and `Pod_deck presets *)
             let%bind c_txt_preset, _ =
-              http_req
+              owner_req
                 ~meth:`POST
                 ~port
                 ~path:"/api/refine/sessions"
@@ -111,7 +186,7 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
                 ()
             in
             let%bind c_pod_preset, _ =
-              http_req
+              owner_req
                 ~meth:`POST
                 ~port
                 ~path:"/api/refine/sessions"
@@ -120,7 +195,7 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
             in
             (* Duplicate explicit ID returns 409 Conflict *)
             let%bind c_dup, _ =
-              http_req
+              owner_req
                 ~meth:`POST
                 ~port
                 ~path:"/api/refine/sessions"
@@ -144,7 +219,7 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
               |> Yojson.Safe.to_string
             in
             let%bind c2, j2 =
-              http_req ~meth:`POST ~port ~path:"/api/refine/sessions" ~body:create_body ()
+              owner_req ~meth:`POST ~port ~path:"/api/refine/sessions" ~body:create_body ()
             in
             let rev0 = j2 |> member "revisions" |> index 0 in
             printf
@@ -152,17 +227,51 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
               c2
               (j2 |> member "current_version" |> to_int)
               (not (Poly.equal (rev0 |> member "stage_0") `Null));
+            (* Exercise every route without Origin or a credential, against an
+               existing session. No request may reach the store or stage runner. *)
+            let%bind () =
+              Deferred.List.iter
+                [ `GET, "/api/refine"
+                ; `GET, list_path
+                ; `POST, list_path
+                ; `GET, saved
+                ; `DELETE, saved
+                ; `POST, saved ^ "/config"
+                ; `POST, saved ^ "/run"
+                ; `POST, saved ^ "/propose"
+                ; `POST, saved ^ "/proposals"
+                ; `POST, saved ^ "/apply"
+                ; `POST, saved ^ "/unknown"
+                ]
+                ~how:`Sequential
+                ~f:(fun (meth, path) ->
+                  let%map code, body =
+                    http_req ~meth ~port ~path ~body:{|{"stage":1,"num_games":50}|} ()
+                  in
+                  assert (code = 401);
+                  assert (Poly.equal (member "sessions" body) `Null))
+            in
+            let%bind code, unchanged = owner_req ~meth:`GET ~port ~path:saved () in
+            assert (code = 200 && Poly.equal j2 unchanged);
+            (* Even if the static directory accidentally includes server state. *)
+            let%bind _, static_body =
+              Cohttp_async.Client.get
+                (Uri.of_string (sprintf "http://127.0.0.1:%d/refine/prosper_api_test.json" port))
+            in
+            let%bind static_body = Cohttp_async.Body.to_string static_body in
+            assert (not (String.is_substring static_body ~substring:"prosper_api_test"));
             (* 4b. Config update + forbidden spark_host override *)
             let%bind c_cfg, j_cfg =
-              http_req
+              owner_req
                 ~meth:`POST
                 ~port
                 ~path:"/api/refine/sessions/prosper_api_test/config"
+                ~headers:[ public_origin ]
                 ~body:{|{"target_bracket":2,"locked_cards":["Jeska's Will","Sol Ring"]}|}
                 ()
             in
             let%bind c_ssrf, _ =
-              http_req
+              owner_req
                 ~meth:`POST
                 ~port
                 ~path:"/api/refine/sessions/prosper_api_test/propose"
@@ -176,7 +285,7 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
               c_ssrf;
             (* 5. Run Stage 1 Goldfish *)
             let%bind c3, j3 =
-              http_req
+              owner_req
                 ~meth:`POST
                 ~port
                 ~path:"/api/refine/sessions/prosper_api_test/run"
@@ -187,7 +296,7 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
             printf "stage1: code=%d games=%d\n" c3 (rev0_s1 |> member "num_games" |> to_int);
             (* 6. Propose swaps *)
             let%bind c4, j4 =
-              http_req
+              owner_req
                 ~meth:`POST
                 ~port
                 ~path:"/api/refine/sessions/prosper_api_test/propose"
@@ -198,7 +307,7 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
             printf "propose: code=%d proposals_gt0=%b\n" c4 (List.length props > 0);
             (* 7. Add invalid off-color custom swap -> 400 *)
             let%bind c_bad, _ =
-              http_req
+              owner_req
                 ~meth:`POST
                 ~port
                 ~path:"/api/refine/sessions/prosper_api_test/proposals"
@@ -212,7 +321,7 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
               `Assoc [ "proposal_ids", `List [ `String first_id ] ] |> Yojson.Safe.to_string
             in
             let%bind c5, j5 =
-              http_req
+              owner_req
                 ~meth:`POST
                 ~port
                 ~path:"/api/refine/sessions/prosper_api_test/apply"
@@ -228,7 +337,7 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
               (not (Poly.equal (rev1 |> member "stage_0") `Null));
             (* 9. Cross-origin DELETE rejected with 403; valid DELETE -> 200, then GET -> 404 *)
             let%bind c_del_csrf, _ =
-              http_req
+              owner_req
                 ~meth:`DELETE
                 ~port
                 ~path:"/api/refine/sessions/prosper_api_test"
@@ -236,10 +345,10 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
                 ()
             in
             let%bind c6, _ =
-              http_req ~meth:`DELETE ~port ~path:"/api/refine/sessions/prosper_api_test" ()
+              owner_req ~meth:`DELETE ~port ~path:"/api/refine/sessions/prosper_api_test" ()
             in
             let%map c7, _ =
-              http_req ~meth:`GET ~port ~path:"/api/refine/sessions/prosper_api_test" ()
+              owner_req ~meth:`GET ~port ~path:"/api/refine/sessions/prosper_api_test" ()
             in
             printf
               "delete_csrf=%d delete_code=%d get_after_delete_code=%d\n"
