@@ -75,9 +75,16 @@ let%test_unit "R49. Every consuming position rejects missing and incompatible op
   reject
     instant
     {|{"spell":{"kind":"draw"},"alt_costs":[{"kind":"overload","cost":"{X}","effect":{"kind":"may","effect":{"kind":"deal_damage","target":{"domain":"damageable"}}}}]}|};
+  (* Two independent modal targets are legal. A third targeting slot is not representable
+     and must not silently reuse an earlier target. *)
+  ignore
+    (accept
+       instant
+       {|{"spell":{"kind":"modal","max_choices":2,"modes":[{"label":"Draw","effect":{"kind":"draw","who":{"domain":"player"}}},{"label":"Destroy","effect":{"kind":"move_object","destination":"destroy","target":{"domain":"permanent","filter":{"type":"Artifact"}}}}]}}|}
+     : D.Card_def.t);
   reject
     instant
-    {|{"spell":{"kind":"modal","max_choices":2,"modes":[{"label":"Draw","effect":{"kind":"draw","who":{"domain":"player"}}},{"label":"Destroy","effect":{"kind":"move_object","destination":"destroy","target":{"domain":"permanent","filter":{"type":"Artifact"}}}}]}}|}
+    {|{"spell":{"kind":"modal","max_choices":3,"modes":[{"label":"Damage","effect":{"kind":"deal_damage","target":{"domain":"creature"},"amount":3}},{"label":"Draw","effect":{"kind":"draw","who":{"domain":"player"}}},{"label":"Destroy","effect":{"kind":"move_object","destination":"destroy","target":{"domain":"permanent","filter":{"type":"Artifact"}}}}]}}|}
 ;;
 
 let%test_unit "R49. An enchant filter is mandatory for an Aura and illegal on other cards"
@@ -530,4 +537,65 @@ let%test_unit "Spell events, delayed listeners and entry abilities preserve thei
                       "effect":{"kind":"draw"}}]}|}
     ]
     ~f:(reject instant)
+;;
+
+let%test_unit "Circus effects lower without built-in names and require valid choice \
+               bindings"
+  =
+  List.iter
+    [ {|{"spell":{"kind":"choose_in_turn","who":{"each":"opponent"},"header":"Choose",
+          "choices":[{"label":"First","effect":{"kind":"draw","who":{"each":"affected_player"}}},
+                     {"label":"Second","effect":{"kind":"random_discard"}}]}}|}
+    ; {|{"spell":{"kind":"choose_cards","from_zone":"wishboard","destination":"hand",
+          "filter":{"and":[{"type":"Instant"},{"in_zone":"wishboard"}]},"min":0,"max":1}}|}
+    ; {|{"spell":{"kind":"choose_cards","from_zone":"wishboard","destination":"hand",
+          "filter":{"not":{"or":[{"in_zone":"attraction_deck"},{"in_zone":"junkyard"}]}},"min":0,"max":1}}|}
+    ; {|{"spell":{"kind":"copy_onto_others","target":{"domain":"creature"},
+          "filter":{"type":"Creature"},"duration":"until_end_of_turn","nonlegendary":true}}|}
+    ; {|{"spell":{"kind":"sequence","effects":[{"kind":"exile_top","count":1},
+          {"kind":"schedule_delayed_trigger","whose":"you","label":"Repeat",
+           "visit_chosen":{"filter":{"subtype":"Attraction"},"counter":"midway"},
+           "body":{"kind":"cast_now","from_zone":"copies_of_linked","filter":{"type":"Instant"},"cost":"{0}"}}]}}|}
+    ; {|{"spell":{"kind":"apply_continuous","target":{"domain":"creature"},
+          "mods":[{"kind":"set_base_power","value":2},{"kind":"grant_ability","ability":"must_be_blocked"}],
+          "duration":{"until_end_of_turn_or_roll":1}}}|}
+    ; {|{"spell":{"kind":"draw"},"additional_costs":[{"kind":"discard_card"}],
+          "alt_costs":[{"kind":"foretell","cost":"{R}"}]}|}
+    ; {|{"spell":{"kind":"draw"},"alt_costs":[{"kind":"suspend","time":2,"cost":"{U}"}]}|}
+    ]
+    ~f:(fun raw ->
+      let def = accept instant raw in
+      [%test_eq: D.Card_def.t] def (D.Card_def.t_of_yojson (D.Card_def.yojson_of_t def)));
+  List.iter
+    [ {|{"spell":{"kind":"choose_in_turn","header":"Choose","choices":[]}}|}
+    ; {|{"spell":{"kind":"choose_cards","from_zone":"wishboard","destination":"battlefield"}}|}
+    ; {|{"spell":{"kind":"search_library","filter":"any","to_zone":"attraction_deck"}}|}
+    ; {|{"spell":{"kind":"search_library","filter":"any","to_zone":"junkyard"}}|}
+    ; {|{"spell":{"kind":"search_library","filter":"any","to_zone":"wishboard"}}|}
+    ; {|{"spell":{"kind":"exile_top","count":3,"until":{"type":"Land"}}}|}
+    ; {|{"spell":{"kind":"cast_now","from_zone":"copies_of_linked","filter":"any","cost":"{0}"}}|}
+    ; {|{"spell":{"kind":"cast_now","from_zone":"hand_sharing_type","filter":"any","cost":"{0}"}}|}
+    ; {|{"spell":{"kind":"sequence","effects":[{"kind":"exile_top","count":2},
+          {"kind":"cast_now","from_zone":"copies_of_previous","filter":"any","cost":"{1}"}]}}|}
+    ; {|{"spell":{"kind":"add_player_counters","counter":"ticket","count":"trigger_amount"}}|}
+    ; {|{"spell":{"kind":"schedule_delayed_trigger","whose":"you","label":"No link",
+          "visit_chosen":{"filter":"self","counter":"midway"},"body":{"kind":"draw"}}}|}
+    ; {|{"spell":{"kind":"schedule_delayed_trigger","step":"end_step","whose":"you","label":"Missing zone",
+          "if_links_remain":true,"body":{"kind":"draw"}}}|}
+    ; {|{"spell":{"kind":"set_status","target":{"matching":"self"},"action":"untap","threshold":3}}|}
+    ; {|{"spell":{"kind":"set_status","target":{"domain":"creature"},"action":"phase_until_visit","threshold":0}}|}
+    ; {|{"spell":{"kind":"apply_continuous","target":{"domain":"creature"},
+          "mods":["cant_block"],"duration":{"until_end_of_turn_or_roll":-1}}}|}
+    ; {|{"spell":{"kind":"draw"},"alt_costs":[{"kind":"suspend","time":0,"cost":"{U}"}]}|}
+    ; {|{"spell":{"kind":"draw"},"alt_costs":[{"kind":"suspend","time":3,"cost":"{X}"}]}|}
+    ]
+    ~f:(reject instant);
+  List.iter
+    [ {|{"statics":[{"kind":"roll_base_pt","sides":0}]}|}
+    ; {|{"statics":[{"kind":"exchange_base_pt","sides":0}]}|}
+    ; {|{"statics":[{"kind":"reroll","cost":"{X}"}]}|}
+    ; {|{"statics":[{"kind":"continuous_grant","filter":"self","cond":"always","mods":[
+          {"kind":"grant_ability","ability":{"kind":"tap_for_spells","amount":0,"types":["Instant"]}}]}]}|}
+    ]
+    ~f:(reject artifact)
 ;;

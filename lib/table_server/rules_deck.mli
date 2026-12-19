@@ -17,6 +17,8 @@ val of_card_refs
   :  name:string
   -> ?primer:string
   -> commanders:Card_ref.t list
+  -> ?attractions:Card_ref.t list
+  -> ?wishboard:Card_ref.t list
   -> mainboard:Card_ref.t list
   -> unit
   -> (prepared_deck, string) Result.t

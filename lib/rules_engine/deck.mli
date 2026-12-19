@@ -15,12 +15,19 @@ type t =
   ; commander : Card.Oracle_card.t
   ; partner : partner option [@sexp.default None] [@yojson.default None]
   ; mainboard : Card.Oracle_card.t list
+  ; attractions : Card.Oracle_card.t list [@sexp.default []] [@yojson.default []]
+  ; wishboard : Card.Oracle_card.t list [@sexp.default []] [@yojson.default []]
   ; primer : string
   }
 [@@deriving sexp, bin_io, compare, equal, yojson]
 
 val commanders : t -> Card.Oracle_card.t list
+
+(** All physical cards, including auxiliary decks, for coverage and validation. *)
 val cards : t -> Card.Oracle_card.t list
+
+(** The lights of the pinned printing, or [] for a non-Attraction. *)
+val attraction_lights : string -> int list
 val commander_name : t -> string
 val color_identity : t -> Card.Color.t list
 
@@ -37,8 +44,9 @@ val validate_imported_deck
 
 (** Load pod JSON exported by [tools/export_playgroup_pod.py]. Like other
     external imports, each expanded deck must pass eligibility, color identity,
-    size and copy checks. A second commander can be supplied in [partner]. *)
-val load_pod_json : string -> ((Seat.t * t) list, string) Result.t
+    size and copy checks. A second commander can be supplied in [partner].
+    Pass [~allow_wishboard:true] to opt into a Rule 0 wishboard. *)
+val load_pod_json : ?allow_wishboard:bool -> string -> ((Seat.t * t) list, string) Result.t
 
 (** Convert a [Quadrille_core.Catalog.Entry.t] (plus optional rich [Card_metadata.t])
     into a [Card.Oracle_card.t] playable by [Cr_engine]. *)
@@ -49,9 +57,11 @@ val oracle_card_of_catalog_entry
 
 (** Import a Commander list, validating eligibility, color identity, size
     and copy limits. Unknown mainboard cards retain the simulation fallback.
-    Unknown commanders, incompatible pairs and sideboards are rejected. *)
+    Unknown commanders and incompatible pairs are rejected. Sideboards require
+    explicit Rule-0 opt-in and never count toward the starting hundred. *)
 val of_decklist
   :  ?catalog:Quadrille_core.Catalog.t
+  -> ?allow_wishboard:bool
   -> Quadrille_core.Decklist.t
   -> (t, string) Result.t
 

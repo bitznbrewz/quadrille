@@ -45,7 +45,7 @@ let check_chain kind ~pass_by_index =
     | `Capped | `Growth ->
       Core
         (Sequence
-           (Add_counters { target = Matching Self; kind = Plus_one; count = Const 1 } :: cycle))
+           (Counters (On_permanents (Matching Self, Plus_one), Const 1) :: cycle))
     | `Shrink ->
       Core
         (Sequence

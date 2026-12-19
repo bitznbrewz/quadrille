@@ -72,6 +72,8 @@ let record_game () =
     { name = "Tokens"
     ; commander = card "Liesa, Shroud of Dusk"
     ; partner = None
+  ; attractions = []
+  ; wishboard = []
     ; mainboard = swamps
     ; primer = ""
     }

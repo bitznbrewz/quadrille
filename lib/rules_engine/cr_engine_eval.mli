@@ -12,6 +12,8 @@ val is_effect_currently_active : t -> Cr_layers.Continuous_effect.t -> bool
 val eval_cache_key_now : t -> eval_cache_key
 val evaluate_battlefield : t -> Evaluated_characteristics.t Ids.Card_instance_id.Map.t
 
+val controls_attraction : eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t -> Seat.t -> bool
+
 val static_condition
   : Eval_filter.context -> value:(Quantity.t -> int) -> Cr_card_dsl.Static_condition.t -> bool
 val concrete_mod

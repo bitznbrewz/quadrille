@@ -123,6 +123,26 @@ export const ALL_STEPS: { key: StepName; label: string; short: string }[] = [
   { key: 'Cleanup', label: 'Cleanup', short: 'Cln' },
 ];
 
+export interface RulesObjectStatus {
+  attraction_lights: number[];
+  midway: string[];
+  ring_bearer: boolean;
+  class_level: number | null;
+  foretold: boolean;
+  suspended: number | null;
+}
+
+export interface RulesPlayerStatus {
+  attraction_deck_count: number;
+  junkyard: string[];
+  visits_this_turn: number;
+  last_visit: { rolls: number[]; result: number; attractions: string[] } | null;
+  wishboard_count: number;
+  tickets: number;
+  ring_level: number;
+  restricted_mana: [string, string[]][];
+}
+
 export interface VisibleObject {
   id: number;
   card: CardRef | null;
@@ -132,6 +152,7 @@ export interface VisibleObject {
   zone: Zone;
   tapped: boolean;
   prepared_spell: string | null;
+  rules_status?: RulesObjectStatus | null;
   does_not_untap: boolean;
   face_down: boolean;
   active_face: number;
@@ -193,6 +214,7 @@ export interface PlayerView {
   counters: CounterMap;
   commander_casts: CommanderCastEntry[];
   emblems?: string[];
+  rules_status?: RulesPlayerStatus | null;
   auto_pass: AutoPassMode;
   mulligan_count: number;
   library_count: number;
@@ -399,6 +421,15 @@ export type RulesLegalChoiceKind =
         effective_mana_value: number;
         target: RulesTarget | null;
       },
+    ]
+  | [
+      'Special_action',
+      {
+        card_id: number;
+        card_name: string;
+        action: ['Foretell'] | ['Suspend', number];
+        cost: string;
+      },
     ];
 
 export interface RulesLegalChoice {
@@ -424,6 +455,8 @@ export function rulesPlayLabels(
   for (const { kind } of choices) {
     if (kind[0] === 'Play_land') {
       labels.set(kind[1].card_id, 'LAND');
+    } else if (kind[0] === 'Special_action' && !labels.has(kind[1].card_id)) {
+      labels.set(kind[1].card_id, kind[1].action[0].toUpperCase());
     } else if (kind[0] === 'Cast_spell') {
       const { card_id } = kind[1];
       if (!prepared.has(card_id) || isPreparedCast(kind, prepared.get(card_id))) {
@@ -497,6 +530,8 @@ export interface RulesPlayerMeta {
   alive: boolean;
   open_mana_sources: number;
   mana_pool: [string, number][];
+  // Only the owner receives identities. Counts are public in RulesPlayerStatus.
+  wishboard?: string[];
   standing_yield: RulesStandingYield | null;
   hold_priority: boolean;
 }

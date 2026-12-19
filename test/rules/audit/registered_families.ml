@@ -57,7 +57,11 @@ let index ~observe (def : D.Card_def.t) =
     | Planeswalker
     | Permanent
     | Tapped
-    | Attacking | Attacked_this_turn | Prepared
+    | Attacking
+    | Attacked_this_turn
+    | Phased_by_source
+    | Has_counter _
+    | Prepared
     | Damaged_by_source_this_turn
     | Suspected
     | Dealt_damage_this_turn
@@ -67,7 +71,7 @@ let index ~observe (def : D.Card_def.t) =
   and quantity path q =
     row path "quantity" (tag Quantity.sexp_of_t q);
     match q with
-    | Count_objects f | Count_colors f | Count_basic_land_types f | Count_distinct_names f | Count_graveyard f | Sum_power f | Greatest_power f | Total_mana_value f | Previous_matching f
+    | Count_objects f | Count_colors f | Count_basic_land_types f | Count_distinct_names f | Count_graveyard f | Sum_power f | Least_toughness f | Greatest_power f | Total_mana_value f | Previous_matching f
       -> filter (path ^ ".filter") f
     | Half_rounded_up n -> quantity (path ^ ".half") n
     | Scale (_, n) -> quantity (path ^ ".scale") n
@@ -80,6 +84,8 @@ let index ~observe (def : D.Card_def.t) =
     | X
     | Trigger_amount
     | Controller_life
+    | Source_level
+    | Visits_this_turn
     | Controller_hand_size
     | Controller_library_size
     | Commander_casts | Creatures_died_this_turn | Smallest_hand_size
@@ -97,6 +103,7 @@ let index ~observe (def : D.Card_def.t) =
     | Recipient_hand_size
     | Recipient_life_lost_this_turn
     | Half_recipient_life_rounded_up
+    | Previous_max_count
     | Previous_count
     | Previous_power
     | Previous_mana_value -> ()
@@ -105,7 +112,7 @@ let index ~observe (def : D.Card_def.t) =
     let domain = tag Target_spec.sexp_of_t spec in
     let path = path ^ ".target" in
     (match spec with
-     | `No_target | `Single_target_stack_item -> ()
+     | `No_target | `Single_target_stack_item | `Stack_item -> ()
      | `Player rel -> player path rel
      | `Damageable (rel, f) ->
        player path rel;
@@ -137,12 +144,13 @@ let index ~observe (def : D.Card_def.t) =
     | Counter_added (f, _)
     | Tap_change (_, f)
     | Object_action (_, f) -> filter path f
-    | Library_action (_, rel) | Draw_card (rel, _) | Life_change (rel, _) | Step_begins (_, rel) | Final_chapter rel ->
+    | Player_action (_, rel) | Draw_card (rel, _) | Life_change (rel, _) | Step_begins (_, rel) | Final_chapter rel ->
       player path rel
     | Deals_damage { pattern; _ } ->
       row path "damage_pattern" (tag D.Trigger_event.sexp_of_damage_pattern pattern);
       (match pattern with
-       | To_one_or_more_creatures_from f -> filter (path ^ ".source") f
+       | To_player_from_group f | To_one_or_more_creatures_from f ->
+         filter (path ^ ".source") f
        | To_creature f -> filter (path ^ ".target") f
        | From_source (source, target) ->
          filter (path ^ ".source") source;
@@ -170,10 +178,12 @@ let index ~observe (def : D.Card_def.t) =
       let path = child (path ^ ".mods") i in
       row path "Static_mod" (tag D.Static_mod.sexp_of_t mod_);
       match mod_ with
+      | Set_base_stat (_, q) -> quantity (path ^ ".value") q
       | Modify_pt (p, t) | Set_base_pt (p, t) | Set_cda_pt (p, t) ->
         quantity (path ^ ".power") p;
         quantity (path ^ ".toughness") t
       | Add_keyword kw -> row path "keyword" (tag Cr_keyword.sexp_of_t kw)
+      | Add_legendary
       | Remove_legendary
       | Add_type _
       | Add_subtype _
@@ -205,14 +215,14 @@ let index ~observe (def : D.Card_def.t) =
       match r with
       | Matching f -> filter path f
       | Up_to (_, limit) -> quantity path limit
-      | Target _ | Event_permanent | One_or_two _ -> ()
+      | Target _ | Event_permanent | Previous_permanents | One_or_two _ -> ()
     in
     let permission d = row path "Permission_duration" (tag D.Permission_duration.sexp_of_t d) in
     match eff with
     | Create_token { tokens; who = p; count } ->
       who p;
       quantity path count;
-      let tokens = match tokens with `Batch ts -> ts | `Investigate -> [ D.Token_spec.clue ] in
+      let tokens = match tokens with `Batch ts -> ts | `Legendary token -> [token] | `Investigate -> [ D.Token_spec.clue ] in
       List.iter tokens ~f:(fun token -> List.iter token.abilities ~f:(fun ability ->
         row path "token_ability" (tag Token_ability.sexp_of_t ability);
         match ability with
@@ -234,18 +244,21 @@ let index ~observe (def : D.Card_def.t) =
       (match cond with
        | Check c -> condition path c
        | Graveyard_contains f | Hand_contains f | Graveyard_target_matches (_, f) -> filter path f
-       | Cast_from _ | Kicked | Dealt_excess_damage | Active_opponent_with_cards _ | Resolution_number _ | Paid_with _ -> ());
+       | Cast_outside_hand | Cast_from _ | Kicked | Dealt_excess_damage | Active_opponent_with_cards _ | Resolution_number _ | Paid_with _ -> ());
       core (path ^ ".then") then_;
       core (path ^ ".else") else_
     | Sequence es -> List.iteri es ~f:(fun i -> core (child (path ^ ".sequence") i))
+    | Choose_in_turn {choices=modes;_}
     | Modal { modes; _ } ->
       List.iteri modes ~f:(fun i (_, e) -> core (child (path ^ ".mode") i) e)
     | Reflexive_sacrifice { filter=f; body; _ } -> filter path f; core (path ^ ".reflexive") body
     | Schedule_delayed_trigger { event; whose; controller; body; _ } ->
       row path "delayed_event" (tag D.Core_effect.sexp_of_delayed_event event);
       (match event with
-       | Next_cast_this_turn f | Tapped_for_mana_this_turn f -> filter (path ^ ".event") f
-       | Combat_damage_this_combat _ | Step _ | Attacks_until_next_turn _ -> ());
+       | Visit_chosen (f, _) | Next_cast_this_turn f | Tapped_for_mana_this_turn f ->
+         filter (path ^ ".event") f
+       | Combat_damage_this_combat _ | Linked_step _ | Step _ | Attacks_until_next_turn _
+         -> ());
       player path whose;
       who controller;
       core (path ^ ".delayed") body
@@ -256,14 +269,15 @@ let index ~observe (def : D.Card_def.t) =
       objects target;
       modifications path mods
     | Set_status { target; _ } -> objects target
-    | Add_counters { target; count; _ } ->
+    | Counters (On_source _, q) -> quantity path q
+    | Counters (On_permanents (target, _), count) ->
       objects target;
       quantity path count
     | Draw (p, q)
     | Mill (p, q)
     | Gain_life (p, q)
     | Lose_life (p, q)
-    | Add_player_counters (p, _, q) ->
+    | Counters (On_player (p, _), q) ->
       who p;
       quantity path q
     | Discard { who = p; count; filter = f } | Sacrifice_choice { who = p; count; filter = f } ->
@@ -295,7 +309,11 @@ let index ~observe (def : D.Card_def.t) =
        | From_graveyards f -> filter path f
        | Flashback_card (_, cost) -> mana path cost
        | Graveyard_card _ | Exiled_source -> ())
-    | Exile_impulse { duration; _ } -> Option.iter duration ~f:permission
+    | Exile_impulse { count; duration; _ } ->
+      quantity path count;
+      Option.iter duration ~f:permission
+    | Extra (`After_first_combat (_, body)) -> core (path ^ ".combat") body
+    | Create_copy { copy = `Onto_others (_, f, _); _ } -> filter path f
     | Create_copy { who = p; _ } | Extra (`Turn p) | Win_game p -> who p
     | Prevent (`Life_gain rel) -> player path rel
     | Look_at action ->
@@ -315,8 +333,8 @@ let index ~observe (def : D.Card_def.t) =
     | Extra `Combat
     | Grant_next_cast_keyword _
     | Randomize _
-    | Set_max_hand_size _
-    | Redirect
+    | Player_rule _
+    | Redirect _
     | Transform _
     | Pair _ -> ()
   in
@@ -342,6 +360,8 @@ let index ~observe (def : D.Card_def.t) =
     mana path (D.Alt_cost.mana alt);
     match alt with
     | Overload { body; _ } -> visit_effect path (D.Untargeted_effect.body body)
+    | Suspend _
+    | Foretell _
     | Flashback _
     | Disguise _
     | Warp _
@@ -355,7 +375,7 @@ let index ~observe (def : D.Card_def.t) =
     match cost with
     | Sacrifice_for_reduction { filter = f; _ } -> filter path f
     | Kicker cost | Offspring cost -> mana path cost
-    | Pay_life_or_discard _ | Pay_x_life | Retrace_discard_land -> ()
+    | Pay_life_or_discard _ | Discard_card | Pay_x_life | Retrace_discard_land -> ()
   in
   List.iteri def.additional_costs ~f:(additional "additional");
   Option.iter def.cycling ~f:(mana "cycling");
@@ -367,7 +387,7 @@ let index ~observe (def : D.Card_def.t) =
     event path trigger.event;
     row path "condition" (tag D.Trigger_condition.sexp_of_t trigger.condition);
     (match trigger.condition with
-     | Check c -> condition (path ^ ".condition") c
+     | Enabled c | Check c -> condition (path ^ ".condition") c
      | _ -> ());
     Option.iter trigger.optional_payment ~f:(fun payment ->
       row path "payment" (tag D.Trigger_payment.sexp_of_t payment);
@@ -456,7 +476,7 @@ let index ~observe (def : D.Card_def.t) =
       (match e with
        | Tapped f | Untapped f -> filter path f
        | Counters (_, n) -> quantity path n
-       | Under_opponent_control | Prepared | Choose _ -> ())
+       | Roll_base_pt _ | Under_opponent_control | Prepared | Choose _ -> ())
   in
   List.iteri def.statics ~f:(static "static");
   let mana_ability path m =

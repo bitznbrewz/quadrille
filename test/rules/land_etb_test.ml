@@ -364,7 +364,7 @@ let%test_unit "A tapped land search may pay the last life before the next instru
                     ; tapped = true
                     ; count = 1
                     ; reveal = true
-                    ; optional = false; shuffle = true
+                    ; optional = false; shuffle = true; by_controller = false
                     }
                 ; Gain_life (Controller, Const 1)
                 ]))
@@ -489,7 +489,7 @@ let%test_unit "Multiple tapped lands never spend the same life twice or lose a n
                     ; tapped = true
                     ; count = List.length drops
                     ; reveal = true
-                    ; optional = false; shuffle = true
+                    ; optional = false; shuffle = true; by_controller = false
                     }))
         }
       in

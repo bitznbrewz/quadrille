@@ -60,6 +60,7 @@ let%expect_test "Rules protocol JSON round-trips and TypeScript wire format comp
           ; alive = true
           ; open_mana_sources = 3
           ; mana_pool = [ "R", 1; "U", 1 ]
+          ; wishboard = []
           ; standing_yield = Some Protocol.Rules_standing_yield.Wake_on_high_leverage
           ; hold_priority = false
           }

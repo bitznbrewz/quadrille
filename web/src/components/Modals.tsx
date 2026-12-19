@@ -18,6 +18,7 @@ import {
   resolveCard,
 } from '../protocol';
 import { CardCoverageWidget, CompileJobState } from './CardCoverageWidget';
+import { RulesDetails } from './RulesStatus';
 import { CardTile } from './CardTile';
 import { tableStore } from '../store/tableStore';
 
@@ -608,6 +609,7 @@ export const LibraryViewerModal: React.FC<LibraryViewerModalProps> = ({
 };
 
 interface PlayerDetailsModalProps {
+  wishboard?: string[];
   player: PlayerView;
   allPlayers: PlayerView[];
   catalog: ReadonlyMap<number, CardRef>;
@@ -619,6 +621,7 @@ interface PlayerDetailsModalProps {
 export const PlayerDetailsModal: React.FC<PlayerDetailsModalProps> = ({
   player,
   allPlayers,
+  wishboard,
   catalog,
   canEdit,
   onClose,
@@ -661,10 +664,11 @@ export const PlayerDetailsModal: React.FC<PlayerDetailsModalProps> = ({
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-box" style={{ width: 540 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <h2>{player.name} — Counters &amp; Commander Damage</h2>
+          <h2>{player.name} — {player.rules_status ? 'Player Details' : 'Counters & Commander Damage'}</h2>
           <button onClick={onClose}>✕</button>
         </div>
         <div className="modal-body">
+          <RulesDetails player={player} wishboard={wishboard} catalog={catalog} />
           <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>Player Counters</h3>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 14 }}>
             {allCounterNames.map((cname) => {

@@ -29,10 +29,11 @@ module Mana_mode = struct
         }
     | Conditional of
         { options : Mana_symbol.t list
-        ; spend : [ `Cost | `Scry of int | `Ineligible ]
+        ; spend :
+            [ `Cost | `Scry of int | `Ineligible | `Spell of int * Card.Card_type.t list ]
         ; abilities : Ids.Card_instance_id.t list
         }
-        (** One mana. Keep the cost being paid separate from inputs
+        (** Keep the cost being paid separate from inputs
             to other mana abilities, including chained Signets. *)
     | Produce_pair of
         { first : Card.Color.t
@@ -186,6 +187,7 @@ module Mana_source = struct
         Int.max acc ((match output with `All xs -> List.length xs | `One _ -> 1) - activation_generic)
       | Produce_choice { amount; _ } -> Int.max acc amount
       | Produce_pair { activation_generic; _ } -> Int.max acc (2 - activation_generic)
+      | Conditional { spend = `Spell (amount, _); _ } -> Int.max acc amount
       | Filter_pair _ | Conditional _ | Tap_without_symbol _ -> Int.max acc 1)
   ;;
 end
@@ -218,6 +220,10 @@ module Payment_plan = struct
     ; colors_spent : Card.Color.t list
     ; total_mana_spent : int
     ; leftover_to_pool : Mana_symbol.t list
+    ; restricted_spent : (Mana_symbol.t * Card.Card_type.t list) list
+         [@sexp.default []] [@sexp_drop_default.equal]
+    ; restricted_leftover : (Mana_symbol.t * Card.Card_type.t list) list
+         [@sexp.default []] [@sexp_drop_default.equal]
     }
   [@@deriving sexp, compare, equal]
 end
@@ -232,6 +238,7 @@ type improvise_bound = [ `At_least of int | `At_most of int ]
 type payment_limits =
   { available : int
   ; due_after_mana : int
+  ; restricted_pool : (Mana_symbol.t * Card.Card_type.t list) list
   ; initial : int
   ; damage_loss : Ids.Card_instance_id.t -> int -> int
   ; priority : payment_priority
@@ -536,10 +543,12 @@ let extract_filters (sources : Mana_source.t list) =
 type direct_output =
   | Flexible of Mana_symbol.t list
   | Cost_only of Mana_symbol.t list * int
+  | Spell_only of Mana_symbol.t * Card.Card_type.t list
   | Ability_only of Mana_symbol.t list * Ids.Card_instance_id.t list
   | Bundle of { fixed : Mana_symbol.t list; choice : Mana_symbol.t list }
 
 let symbols = function
+  | Spell_only (symbol, _) -> [ symbol ]
   | Flexible choices | Cost_only (choices, _) | Ability_only (choices, _) -> choices
   | Bundle { fixed; choice } -> fixed @ choice
 ;;
@@ -557,7 +566,8 @@ let production_edges g ~from ~bus output amount =
       let select = Mcmf.add_node g in
       ignore (Mcmf.add_edge g ~from ~to_:select ~cap:1 ~cost:0 : Mcmf.edge);
       base @ edges select 1 choice)
-  | Flexible _ | Cost_only _ | Ability_only _ -> edges from amount (symbols output)
+  | Flexible _ | Cost_only _ | Spell_only _ | Ability_only _ ->
+    edges from amount (symbols output)
 ;;
 
 let unused_mana output ~amount used =
@@ -575,6 +585,8 @@ let unused_mana output ~amount used =
     in
     remaining @ Option.to_list (List.hd choice)
   | (Cost_only _ | Ability_only _), _ -> []
+  | Spell_only (symbol, _), _ ->
+    List.init (amount - List.length used) ~f:(fun _ -> symbol)
   | Flexible choices, _ ->
     List.init (Int.max 0 (amount - List.length used)) ~f:(fun _ -> List.hd_exn choices)
 ;;
@@ -611,7 +623,11 @@ let direct_modes (src : Mana_source.t) =
     | Conditional { options; spend; abilities } ->
       let one output = output, 1, 0, 0, false, Source_activation.Tap_symbol in
       let direct = match spend with
-        | `Cost -> [ one (Cost_only (options, 0)) ]
+        | `Cost | `Spell (1, _) -> [ one (Cost_only (options, 0)) ]
+        | `Spell (amount, types) ->
+          (* One activation makes a single color, never a split payment. *)
+          List.map options ~f:(fun symbol ->
+            Spell_only (symbol, types), amount, 0, 0, false, Source_activation.Tap_symbol)
         | `Scry n -> [ one (Cost_only (options, n)) ]
         | `Ineligible -> []
       in
@@ -670,8 +686,8 @@ let solve_network
      consumer. Feeding a transformer is not spending its input on a spell. *)
   let cost_bus =
     if num_layers = 1 ||
-       not (List.exists sources ~f:(fun src ->
-         List.exists src.modes ~f:(function Conditional _ -> true | _ -> false)))
+       (List.is_empty budget.restricted_pool && not (List.exists sources ~f:(fun src ->
+         List.exists src.modes ~f:(function Conditional _ -> true | _ -> false))))
     then final_bus
     else Array.map final_bus ~f:(fun from ->
       let to_ = Mcmf.add_node g in
@@ -792,6 +808,10 @@ let solve_network
       total_demand := !total_demand + lo_counts.(c))
   done;
   (* Floating mana pool enters Wave 0 (cost = 0) *)
+  let restricted_edges =
+    List.map budget.restricted_pool ~f:(fun ((symbol, _) as mana) ->
+      mana, Mcmf.add_edge g ~from:src_n ~to_:cost_bus.(sym_idx symbol) ~cap:1 ~cost:0)
+  in
   let pool_edges =
     List.filter_map all_symbols ~f:(fun sym ->
       let avail = Mana_pool.get pool sym in
@@ -979,7 +999,8 @@ let solve_network
             ignore (Mcmf.add_edge g ~from:snode ~to_:mnode ~cap:amount ~cost:pen : Mcmf.edge);
             let sym_edges =
               match options with
-              | Cost_only _ -> production_edges g ~from:mnode ~bus:cost_bus options amount
+              | Spell_only _ | Cost_only _ ->
+                production_edges g ~from:mnode ~bus:cost_bus options amount
               | Ability_only (symbols, allowed) ->
                 List.concat_map !ability_inputs ~f:(fun (ids, accepts, to_) ->
                   if List.for_all ids ~f:(List.mem allowed ~equal:Ids.Card_instance_id.equal)
@@ -1041,6 +1062,7 @@ let solve_network
     in
     let activations = ref [] in
     let leftover = ref [] in
+    let restricted_leftover = ref [] in
     let life_paid = ref phy_life_paid in
     let self_dmg = ref 0 in
     let used_one_life_src = ref false in
@@ -1058,7 +1080,11 @@ let solve_network
           if lc > 0 then used_one_life_src := true;
           life_paid := !life_paid + lc;
           self_dmg := !self_dmg + sd;
-          leftover := extra @ !leftover;
+          (match options with
+           | Spell_only (_, types) ->
+             List.iter extra ~f:(fun symbol ->
+               restricted_leftover := (symbol, types) :: !restricted_leftover)
+           | _ -> leftover := extra @ !leftover);
           activations
           := ({ Source_activation.source_id = src.source_id
               ; produced = used_syms @ extra
@@ -1151,6 +1177,10 @@ let solve_network
         ; colors_spent
         ; total_mana_spent
         ; leftover_to_pool = !leftover
+        ; restricted_spent =
+            List.filter_map restricted_edges ~f:(fun (mana, e) ->
+              Option.some_if (Mcmf.flow_used e > 0) mana)
+        ; restricted_leftover = !restricted_leftover
         }
       in
       Some (plan, cost_score, !used_one_life_src)))
@@ -1173,6 +1203,63 @@ let solve_with_life_budget
   ~improvise_artifacts
   ~convoke_creatures
   =
+  (* A spell-only source can't pay for a filter or Signet. A color not requested by this
+     spell is interchangeable with any other for generic symbols. Keep otherwise-identical
+     lands interchangeable for the search. *)
+  let sources =
+    (* Improvise and convoke can still use the source's tap through [unit_option] below.
+       An unrelated artifact should not force a separate search branch for every land's
+       printed one-mana mode. *)
+    let pays_only_spell =
+      (cost : Cr_mana_cost.t).colorless = 0
+      && List.is_empty leave_open
+      && List.is_empty active_signets
+      && List.is_empty active_filters
+      && List.is_empty budget.conversions
+    in
+    let colors =
+      lazy
+        (cost.colored
+         @ cost.phyrexian
+         @ List.concat_map cost.hybrid ~f:(fun (a, b) -> [ a; b ]))
+    in
+    List.map sources ~f:(fun (src : Mana_source.t) ->
+      match
+        List.find_map src.modes ~f:(function
+          | Conditional { options; spend = `Spell (n, types); _ } when n > 1 ->
+            Some (options, n, types)
+          | _ -> None)
+      with
+      | None -> src
+      | Some (options, n, types) ->
+        let covers_one_mana =
+          pays_only_spell
+          && List.for_all Card.Color.all ~f:(fun c ->
+            List.mem options (Mana_symbol.Color c) ~equal:Mana_symbol.equal)
+        in
+        let requested =
+          List.filter options ~f:(function
+            | Mana_symbol.Color c -> List.mem (force colors) c ~equal:Card.Color.equal
+            | Colorless -> false)
+        in
+        let options =
+          if budget.as_any_color || List.is_empty requested
+          then List.take options 1
+          else requested
+        in
+        let modes =
+          List.filter src.modes ~f:(function
+            | Conditional { spend = `Spell (m, ts); _ }
+              when n = m && List.equal Card.Card_type.equal types ts -> false
+            | Produce_choice { amount = 1; self_damage = 0; tap_self = true; _ }
+              when covers_one_mana -> false
+            | _ -> true)
+        in
+        { src with
+          modes =
+            Conditional { options; spend = `Spell (n, types); abilities = [] } :: modes
+        })
+  in
   (* CR 118.3, 605.3. A tap can either generate a whole multi-mana output
      or be used once for one of the unit options (including leave_open).
      A capacity of two on a shared edge would still allow mixing CC with U. *)
@@ -1435,6 +1522,7 @@ let rec choose_k_distinct ~key k xs =
 (** Quick O(N) necessary upper bound: total available mana + delve + improvise + convoke +
     Phyrexian life pips must cover total spell demand + leave_open. *)
 let quick_mana_upper_bound
+  ~restricted
   ~conversion_mana
   ~pool
   ~sources
@@ -1455,7 +1543,8 @@ let quick_mana_upper_bound
     |> Ids.Card_instance_id.Set.of_list
   in
   let direct_cap =
-    Mana_pool.total pool
+    restricted
+    + Mana_pool.total pool
     + List.sum (module Int) sources ~f:(fun (src : Mana_source.t) ->
         Mana_source.nontapping_output src
         + if Set.mem active_tr_ids src.source_id
@@ -1540,6 +1629,7 @@ let find_with_signets ~signets
   let run_one ~active_signets ~active_filters ~filter_mode =
     if not
          (quick_mana_upper_bound
+            ~restricted:(List.length budget.restricted_pool)
             ~conversion_mana:(List.sum (module Int) budget.conversions ~f:(fun (_, c) ->
               (match c.output with `One _ -> 1 | `All xs -> List.length xs) - c.activation_generic))
             ~pool
@@ -1864,6 +1954,7 @@ let solve_payment
   ~pool
   ~sources
   ~(cost : Cr_mana_cost.t)
+  ?(restricted_pool = [])
   ?(x = 0)
   ?(leave_open = [])
   ?(life_available = 40)
@@ -1879,7 +1970,7 @@ let solve_payment
   =
   let available = life_available - life_due + max_mana_life_gain ~damage_loss sources in
   let budget =
-    { available; initial = life_available; due_after_mana = life_due; damage_loss
+    { available; restricted_pool; initial = life_available; due_after_mana = life_due; damage_loss
     ; priority = Normal; improvise_bound; as_any_color; conversions = []; insufficient_life = false }
   in
   let find ?(sources = sources) budget =
@@ -1932,6 +2023,7 @@ let total_available_mana ~pool ~(sources : Mana_source.t list) =
             Int.max acc ((match output with `One _ -> 1 | `All xs -> List.length xs) - activation_generic)
           | Produce_bundle { symbols; choice; _ } -> Int.max acc (Mana_mode.bundle_size symbols choice)
           | Produce_pair { activation_generic = 0; _ } -> Int.max acc 2
+          | Conditional { spend = `Spell (amount, _); _ } -> Int.max acc amount
           | Conditional _ | Tap_without_symbol _ -> Int.max acc 1
           | _ -> acc))
   in
@@ -1956,6 +2048,7 @@ let max_affordable_x
   ~pool
   ~sources
   ~(cost : Cr_mana_cost.t)
+  ?(restricted_pool = [])
   ?(reduction = 0)
   ?(life_available = 40)
   ?(life_due = 0)
@@ -1974,6 +2067,7 @@ let max_affordable_x
       Int.max
         0
         ((total_available_mana ~pool ~sources
+          + List.length restricted_pool
           + reduction
           + List.length delve_cards
           + List.length improvise_artifacts
@@ -1984,7 +2078,7 @@ let max_affordable_x
     let can_pay ~life_available ~damage_loss x =
       Option.is_some
         (solve_payment
-           ~pool ~sources ~cost:(Cr_mana_cost.payable cost ~x ~reduction)
+           ~pool ~sources ~restricted_pool ~cost:(Cr_mana_cost.payable cost ~x ~reduction)
            ~life_available ~life_due ~damage_loss ~as_any_color ~krrik_active
            ~delve_cards ~improvise_artifacts ~convoke_creatures ())
     in

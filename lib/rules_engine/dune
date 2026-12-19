@@ -7,6 +7,7 @@
   cr_engine_state
   cr_engine_eval
   cr_engine_zones
+  cr_engine_dice
   cr_engine_targeting
   cr_engine_copies
   cr_engine_effects
@@ -31,3 +32,15 @@
  (action
   (with-stdout-to %{targets}
    (run %{exe:../../tools/gen_land_types.exe} %{deps}))))
+
+; Embed the pinned face metadata so a cold/offline server can still admit
+; the preset without relying on the repo root at runtime.
+(rule
+ (targets preset_oracle.ml)
+ (deps ../../data/preset_oracle.json)
+ (action
+  (with-stdout-to %{targets}
+   (progn
+    (echo "let json = {|")
+    (cat %{deps})
+    (echo "|}")))))

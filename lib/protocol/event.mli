@@ -218,6 +218,20 @@ module Payload : sig
         ; source_name : string
         ; cards : (Ids.Card_instance_id.t * string) list
         }
+    | Dice_rolled of
+        { seat : Seat.t
+        ; sides : int
+        ; rolls : int list
+        ; result : int
+        ; visit : bool
+        ; attractions : string list
+        }
+    | Card_foretold of { seat : Seat.t }
+    | Card_suspended of
+        { seat : Seat.t
+        ; card_name : string
+        ; time : int
+        }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
@@ -251,6 +265,15 @@ val extract_public_deeds_since
 
 (** Public battlefield selections awaiting graveyard orders. Names are
     taken at announcement, including the mask on face-down cards. *)
+val dice_text
+  :  actor:string
+  -> sides:int
+  -> rolls:int list
+  -> result:int
+  -> visit:bool
+  -> attractions:string list
+  -> string
+
 val sacrifice_cost_text
   :  actor:string
   -> source_name:string

@@ -20,6 +20,7 @@ module Visible_object : sig
     ; zone : Zone.t
     ; tapped : bool
     ; prepared_spell : string option
+    ; rules_status : Quadrille_core.Rules_view.object_status option [@yojson.default None] [@sexp.default None]
     ; does_not_untap : bool
     ; face_down : bool
     ; active_face : int
@@ -78,6 +79,7 @@ module Player_view : sig
     ; counters : Counter_map.t
     ; commander_casts : Commander_cast_entry.t list
     ; emblems : string list [@default []] [@sexp.default []]
+    ; rules_status : Quadrille_core.Rules_view.player_status option [@yojson.default None] [@sexp.default None]
     ; auto_pass : Auto_pass.t
     ; mulligan_count : int
     ; library_count : int

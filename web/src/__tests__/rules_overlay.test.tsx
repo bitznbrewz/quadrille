@@ -288,6 +288,97 @@ describe('rules prompt layers', () => {
 const { PlayerArea } = await import('../components/PlayerArea');
 const { PlayerDetailsModal, PileViewerModal } = await import('../components/Modals');
 
+const { RulesStatusChip } = await import('../components/RulesStatus');
+
+describe('Attractions and alternative plays', () => {
+  const player = view.players[0];
+  const catalog = new Map();
+  const attraction = player.battlefield.find((obj) => obj.rules_status?.attraction_lights.length)!;
+  const priority = OCAML_RULES_PROMPT_FIXTURES.find((p) => p[0] === 'Priority')![1];
+  const specials = priority.choices.filter((c) => c.kind[0] === 'Special_action');
+
+  it('uses printed lights, shows each midway card and keeps public counts separate from owner names', () => {
+    assert.deepEqual(attraction.rules_status?.attraction_lights, [2, 6]);
+    render(<CardTile obj={attraction} enableSpringTap={false} />);
+    assert.deepEqual([...document.querySelectorAll('.attraction-lights b')].map((el) => el.textContent), ['2', '6']);
+    assert.match(document.querySelector<HTMLElement>('.card-tile')!.title, /Midway — Ancestral Vision/);
+    const opened: number[] = [];
+    for (const compact of [true, false]) {
+      render(<RulesStatusChip player={player} compact={compact} onOpen={(s) => opened.push(s)} />);
+      const chip = button('.rules-status-chip');
+      assert.match(chip.title, /Attraction deck 20 · Junkyard 1/);
+      assert.match(chip.title, /Last Visit 6 — Balloon Stand/);
+      act(() => chip.click());
+    }
+    assert.deepEqual(opened, [player.seat, player.seat]);
+    const props = { player, catalog, allPlayers: view.players, onCommand: () => {}, onClose: () => {}, canEdit: false };
+    render(<PlayerDetailsModal {...props} />);
+    const panel = () => document.querySelector('.player-rules-details')!.textContent!;
+    assert.match(panel(), /Rolled 1, 6 · Balloon Stand/);
+    assert.match(panel(), /Information Booth/);
+    assert.match(panel(), /Tickets · 2/);
+    assert.match(panel(), /Wishboard · 2/);
+    assert.doesNotMatch(panel(), /Cunning Wish/);
+    render(<PlayerDetailsModal {...props} wishboard={rules.players_meta[0].wishboard} />);
+    assert.match(panel(), /Cunning Wish/);
+  });
+
+  it('labels suspend and foretell separately and confirms each original wire index', () => {
+    const labels = rulesPlayLabels(specials, []);
+    assert.deepEqual([...labels], [[16, 'SUSPEND'], [17, 'FORETELL']]);
+    for (const choice of specials) {
+      assert.ok(choice.kind[0] === 'Special_action');
+      const { card_name: cardName, action, cost } = choice.kind[1];
+      const selected: number[] = [];
+      let confirmed = false;
+      const props = {
+        choices: [choice], cardName, catalog, view, compact: false, mySeat: 0,
+        onSelectIndex: (index: number) => selected.push(index),
+        onConfirm: () => { confirmed = true; }, onCancel: () => {},
+      };
+      render(<TargetPickerOverlay {...props} selectedIndex={null} />);
+      assert.equal(button('.target-confirm-btn').disabled, true);
+      const option = button('.target-choice-btn');
+      assert.ok(option.textContent?.includes(cost));
+      assert.ok(option.textContent?.includes(action[0] === 'Suspend' ? '4 time counters' : 'face down'));
+      act(() => option.click());
+      assert.deepEqual(selected, [choice.index]);
+      render(<TargetPickerOverlay {...props} selectedIndex={selected[0]} />);
+      assert.equal(button('.target-confirm-btn').textContent, `✓ Confirm ${action[0]}`);
+      act(() => button('.target-confirm-btn').click());
+      assert.ok(confirmed);
+    }
+  });
+
+  it('can choose a normal cast alongside Foretell and shows the face-down status without an identity', () => {
+    const foretell = specials[1];
+    const cast: RulesLegalChoice = {
+      index: 8, description: 'Cast Delayed Blast Fireball',
+      kind: ['Cast_spell', { card_id: 17, card_name: 'Delayed Blast Fireball', from_command_zone: false,
+        effective_mana_value: 3, target: null }],
+    };
+    for (const choices of [[cast, foretell], [foretell, cast]]) {
+      assert.equal(rulesPlayLabels(choices, []).get(17), 'CAST');
+      render(<TargetPickerOverlay choices={choices} cardName="Delayed Blast Fireball" catalog={catalog}
+        view={view} compact mySeat={0} onSelectIndex={() => {}} onConfirm={() => {}} onCancel={() => {}}
+        selectedIndex={cast.index} />);
+      assert.equal(button('.target-confirm-btn').textContent, '✓ Confirm Cast');
+      assert.equal(document.querySelectorAll('.target-choice-btn').length, 2);
+    }
+    const status = { ...attraction.rules_status!, midway: [], attraction_lights: [], foretold: true };
+    render(<CardTile obj={{ ...attraction, face_down: true, card: null, card_id: null, rules_status: status }}
+      enableSpringTap={false} />);
+    const hidden = document.querySelector<HTMLElement>('.card-tile')!;
+    assert.equal(hidden.title, 'Face-down card · Foretold');
+    assert.doesNotMatch(hidden.outerHTML, /Balloon Stand|Delayed Blast/);
+    render(<CardTile obj={{ ...attraction, rules_status: { ...status, foretold: false, suspended: 3 },
+      counters: { time: 3 } }} enableSpringTap={false} />);
+    assert.equal(document.querySelector('.rules-badge')?.textContent, 'Suspended · 3 time');
+    assert.equal(document.querySelector('.counter'), null);
+  });
+});
+
+
 describe('two commanders', () => {
   const catalog = new Map();
   const [self, other] = view.players;

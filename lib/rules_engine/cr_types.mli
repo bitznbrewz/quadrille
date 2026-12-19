@@ -11,6 +11,9 @@ module Zone : sig
     | Exile
     | Command
     | Outside_game
+    | Attraction_deck
+    | Junkyard
+    | Wishboard
   [@@deriving sexp, compare, equal, hash]
 
   val to_string : t -> string
@@ -50,6 +53,8 @@ module Subtype : sig
     | Lesson
     | Blood
     | Saga
+    | Attraction
+    | Class
   [@@deriving sexp, compare, equal, hash]
 end
 
@@ -86,6 +91,8 @@ module Cr_keyword : sig
     | Retrace
     | Soulbond
     | Changeling
+    | Horsemanship
+    | Protection_from_creature_type of string
     | Crew_power_plus_two
   [@@deriving sexp, compare, equal, hash]
 
@@ -233,8 +240,10 @@ module Object_filter : sig
     | Attacked_this_turn
     | Prepared
     | Damaged_by_source_this_turn
+    | Phased_by_source
     | Dealt_damage_this_turn
     | Suspected
+    | Has_counter of Counter_kind.t
     | Has_keyword of Cr_keyword.t
     | Power of Cmp.t * quantity
     | Toughness of Cmp.t * quantity
@@ -261,6 +270,8 @@ module Object_filter : sig
     | Smallest_hand_size
     | Controller_life
     | Controller_hand_size
+    | Source_level
+    | Visits_this_turn
     | Controller_library_size
     | Controller_graveyard_size
     | Source_counters of Counter_kind.t
@@ -271,6 +282,7 @@ module Object_filter : sig
     | Max of quantity * quantity
     | Sum_power of t
     | Greatest_power of t
+    | Least_toughness of t
     | Total_mana_value of t
     | Devotion of Card.Color.t
     | Source_counter_total
@@ -285,6 +297,7 @@ module Object_filter : sig
     | Recipient_life_lost_this_turn
     | Half_recipient_life_rounded_up
     | Target_hand_size of [ `Player of Player_rel.t ]
+    | Previous_max_count
     | Previous_count
     | Previous_matching of t
     | Previous_power
@@ -308,6 +321,8 @@ module Quantity : sig
     | Smallest_hand_size
     | Controller_life
     | Controller_hand_size
+    | Source_level
+    | Visits_this_turn
     | Controller_library_size
     | Controller_graveyard_size
     | Source_counters of Counter_kind.t
@@ -318,6 +333,7 @@ module Quantity : sig
     | Max of t * t
     | Sum_power of Object_filter.t
     | Greatest_power of Object_filter.t
+    | Least_toughness of Object_filter.t
     | Total_mana_value of Object_filter.t
     | Devotion of Card.Color.t
     | Source_counter_total
@@ -332,6 +348,7 @@ module Quantity : sig
     | Recipient_life_lost_this_turn
     | Half_recipient_life_rounded_up
     | Target_hand_size of [ `Player of Player_rel.t ]
+    | Previous_max_count
     | Previous_count
     | Previous_matching of Object_filter.t
     | Previous_power
@@ -381,6 +398,7 @@ module Target_spec : sig
     | gy_card
     | `Damageable of Player_rel.t * Object_filter.t
     | `Single_target_stack_item
+    | `Stack_item
     ]
   [@@deriving sexp, compare, equal]
 
@@ -393,6 +411,7 @@ module Duration : sig
   type t =
     | While_source_on_battlefield
     | Until_end_of_turn
+    | Until_end_of_turn_or_roll of int
     | Until_controllers_next_turn
     | Permanent_indefinite
   [@@deriving sexp, compare, equal, hash]
@@ -408,6 +427,11 @@ module Granted_ability : sig
   type t =
     | Tap_for_mana of Mana_symbol.t
     | Tap_for_any_color
+    | Tap_for_spells of
+        { amount : int
+        ; types : Card.Card_type.t list
+        }
+    | Must_be_blocked
     | Sacrifice_for_any_color
     | Clue_draw
     | Create_on_attack of Predefined_token.t
@@ -445,6 +469,7 @@ end
 
 module Static_mod : sig
   type t =
+    | Add_legendary
     | Remove_legendary
     | Add_type of Card.Card_type.t
     | Add_subtype of Subtype.t
@@ -463,6 +488,7 @@ module Static_mod : sig
     | Cant_block
     | Set_cda_pt of Quantity.t * Quantity.t
     | Set_base_pt of Quantity.t * Quantity.t
+    | Set_base_stat of [ `Power | `Toughness ] * Quantity.t
     | Modify_pt of Quantity.t * Quantity.t
     | Switch_pt
   [@@deriving sexp, compare, equal]
@@ -509,6 +535,7 @@ module Printed_characteristics : sig
     -> t
 
   val name : t -> string
+  val legendary : t -> t
   val without_legendary : t -> t
   val with_power_toughness : t -> int -> int -> t
 
@@ -567,6 +594,7 @@ module Evaluated_characteristics : sig
   val restricted : t -> Restriction.t -> bool
   val can_be_blocked : t -> bool
   val has_creature_type : t -> string -> bool
+  val protected_from : t -> t -> bool
   val has_basic_land_type : t -> Basic_land_type.t -> bool
   val effective_power : t -> int
   val effective_toughness : t -> int
@@ -639,6 +667,7 @@ module Cr_object : sig
   val current_face : t -> Printed_characteristics.t
   val name : t -> string
   val physical_name : t -> string
+  val is_attraction_card : t -> bool
 
   module For_view : sig
     val oracle : t -> Card.Oracle_card.t

@@ -223,6 +223,20 @@ module Payload = struct
         ; source_name : string
         ; cards : (Ids.Card_instance_id.t * string) list
         }
+    | Dice_rolled of
+        { seat : Seat.t
+        ; sides : int
+        ; rolls : int list
+        ; result : int
+        ; visit : bool
+        ; attractions : string list
+        }
+    | Card_foretold of { seat : Seat.t }
+    | Card_suspended of
+        { seat : Seat.t
+        ; card_name : string
+        ; time : int
+        }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
@@ -232,6 +246,28 @@ type t =
   ; payload : Payload.t
   }
 [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+
+let dice_text ~actor ~sides ~rolls ~result ~visit ~attractions =
+  let raw =
+    match rolls with
+    | [ n ] when Int.equal n result -> ""
+    | _ -> " (rolled " ^ String.concat ~sep:", " (List.map rolls ~f:Int.to_string) ^ ")"
+  in
+  let visits =
+    match attractions with
+    | [] when visit -> " — no Attractions visited"
+    | [] -> ""
+    | names -> " — visits " ^ String.concat ~sep:", " names
+  in
+  sprintf
+    "%s rolls a d%d%s for %d%s%s"
+    actor
+    sides
+    (if visit then " to visit Attractions" else "")
+    result
+    raw
+    visits
+;;
 
 let sacrifice_cost_text ~actor ~source_name cards =
   let labels = List.map cards ~f:(fun (id, name) ->
@@ -292,6 +328,22 @@ let to_transcript_line ~reveal_private t =
          card_name
          (Seat.to_string controller)
          effect_summary)
+  | Card_foretold { seat } ->
+    Some (sprintf "%s %s foretold a card." prefix (Seat.to_string seat))
+  | Card_suspended { seat; card_name; time } ->
+    Some
+      (sprintf
+         "%s %s suspended %s with %d time counters."
+         prefix
+         (Seat.to_string seat)
+         card_name
+         time)
+  | Dice_rolled { seat; sides; rolls; result; visit; attractions } ->
+    Some
+      (prefix
+       ^ " "
+       ^ dice_text ~actor:(Seat.to_string seat) ~sides ~rolls ~result ~visit ~attractions
+      )
   | Sacrifice_cost_announced { seat; source_name; cards } ->
     Some (prefix ^ " " ^ sacrifice_cost_text ~actor:(Seat.to_string seat) ~source_name cards)
   | Stack_countered { card_name; countered_by; _ }

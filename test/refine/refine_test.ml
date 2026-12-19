@@ -158,8 +158,9 @@ let%expect_test "Stage 0 + Stage 1 + Programmatic Proposer respects locked cards
     Refine.Evaluator.run_stage_0 ~catalog ~target_bracket:Bracket_2 prosper
   in
   assert (List.exists s0.diagnostics ~f:(fun line ->
-    String.is_substring line ~substring:"Abrade"
-    && String.is_substring line ~substring:"Prosper, Tome-Bound"));
+    String.is_prefix line ~prefix:"Approximate rules fallback for "
+    && String.is_substring line ~substring:"Prosper, Tome-Bound"
+    && not (String.is_substring line ~substring:"Abrade")));
   let s1 =
     Refine.Evaluator.run_stage_1
       ~catalog
@@ -1060,3 +1061,29 @@ let%expect_test "Dec 14, 2026 Brackets: PFM GC cap, B3 no 2-card combos, B4 no M
 
 
 
+
+let%test_unit "Circus revisions retain both auxiliary decks and their coverage" =
+  let catalog = load_catalog () in
+  let deck = Decklist.of_file "../../decks/circus_of_value.txt" |> Or_error.ok_exn in
+  let apply add =
+    Refine.Deck_patch.apply_swaps ~locked_cards:[] deck [ "Snap", add ]
+  in
+  assert (Result.is_error (apply "Big Score"));
+  let patched = apply "Island" |> Result.ok_or_failwith in
+  let restored =
+    Refine.Deck_patch.render_decklist patched |> Decklist.of_string |> Or_error.ok_exn
+  in
+  let names entries = List.map entries ~f:(fun (e : Decklist.Entry.t) -> e.name) in
+  [%test_eq: int] 100 (Decklist.total_cards restored);
+  [%test_eq: string list] (names deck.attractions) (names restored.attractions);
+  [%test_eq: string list] (names deck.sideboard) (names restored.sideboard);
+  let stage = Refine.Evaluator.run_stage_0 ~catalog ~target_bracket:Bracket_4 restored in
+  [%test_eq: string list] [] stage.legality_issues;
+  let coverage = stage.dsl_coverage in
+  [%test_eq: int * int * int * int]
+    (145, 143, 2, 0)
+    ( coverage.total_cards
+    , coverage.full_cards
+    , coverage.partial_cards
+    , coverage.fallback_cards )
+;;

@@ -9,6 +9,7 @@ module Entry = struct
     ; inline_spec : string option
     ; metadata : Card_metadata.t option
     ; line_number : int option
+    ; excluded_from_wishboard : bool [@sexp.default false] [@yojson.default false]
     }
   [@@deriving sexp, bin_io, compare, equal, yojson]
 
@@ -19,9 +20,17 @@ module Entry = struct
         ?inline_spec
         ?metadata
         ?line_number
+        ?(excluded_from_wishboard = false)
         ()
     =
-    { name; quantity; is_commander; inline_spec; metadata; line_number }
+    { name
+    ; quantity
+    ; is_commander
+    ; inline_spec
+    ; metadata
+    ; line_number
+    ; excluded_from_wishboard
+    }
   ;;
 end
 
@@ -29,11 +38,16 @@ type t =
   { name : string
   ; commanders : Entry.t list
   ; mainboard : Entry.t list
+  ; attractions : Entry.t list [@sexp.default []] [@yojson.default []]
   ; sideboard : Entry.t list
   ; primer : string option
   ; warnings : string list
   }
 [@@deriving sexp, bin_io, compare, equal, yojson]
+
+let supports_wishboard t =
+  not (List.exists t.sideboard ~f:(fun entry -> entry.excluded_from_wishboard))
+;;
 
 let commander t = List.hd t.commanders
 
@@ -121,15 +135,18 @@ let strip_substr_caseless s ~pattern =
 type section_kind =
   | Sk_commander
   | Sk_mainboard
+  | Sk_attractions
   | Sk_sideboard
+  | Sk_excluded
 
 (* One shared keyword table used across plain headers, comment headers, and bracket tags. *)
 let section_kind_of_keyword raw : section_kind option =
   match String.lowercase (String.strip raw) with
   | "commander" | "commanders" -> Some Sk_commander
   | "deck" | "mainboard" | "maindeck" -> Some Sk_mainboard
-  (* Keep declared companions outside the starting deck (CR 702.139). *)
-  | "sideboard" | "maybeboard" | "considering" | "companion" -> Some Sk_sideboard
+  | "attractions" | "attraction deck" -> Some Sk_attractions
+  | "sideboard" | "wishboard" -> Some Sk_sideboard
+  | "maybeboard" | "considering" | "companion" -> Some Sk_excluded
   | _ -> None
 ;;
 
@@ -192,12 +209,16 @@ let section_kind_of_bracket_tags (tags : bracket_tag list) : section_kind option
     List.filter_map tags ~f:(fun tag ->
       match section_kind_of_keyword tag.base with
       | Some _ as sk -> sk
-      | None -> if tag.has_nodeck_modifier then Some Sk_sideboard else None)
+      | None -> if tag.has_nodeck_modifier then Some Sk_excluded else None)
   in
   if List.exists kinds ~f:(Poly.equal Sk_commander)
   then Some Sk_commander
+  else if List.exists kinds ~f:(Poly.equal Sk_excluded)
+  then Some Sk_excluded
   else if List.exists kinds ~f:(Poly.equal Sk_sideboard)
   then Some Sk_sideboard
+  else if List.exists kinds ~f:(Poly.equal Sk_attractions)
+  then Some Sk_attractions
   else if List.exists kinds ~f:(Poly.equal Sk_mainboard)
   then Some Sk_mainboard
   else None
@@ -419,20 +440,25 @@ let classify_line raw_line : line_kind =
 ;;
 
 type section =
+  | Attractions
   | Mainboard
   | Commander of
       { has_entries : bool
       ; saw_blank_after_entry : bool
       ; expected_count : int option
       }
-  | Sideboard_plain
-  | Sideboard_comment
+  | Sideboard of
+      { from_comment : bool
+      ; excluded_from_wishboard : bool
+      }
 
 let section_of_kind ~from_comment ?expected_count = function
   | Sk_commander ->
     Commander { has_entries = false; saw_blank_after_entry = false; expected_count }
   | Sk_mainboard -> Mainboard
-  | Sk_sideboard -> if from_comment then Sideboard_comment else Sideboard_plain
+  | Sk_attractions -> Attractions
+  | Sk_sideboard -> Sideboard { from_comment; excluded_from_wishboard = false }
+  | Sk_excluded -> Sideboard { from_comment; excluded_from_wishboard = true }
 ;;
 
 (* Single exhaustive transition function for all section state changes on
@@ -448,28 +474,29 @@ let transition (sec : section) (kind : line_kind) : section =
      otherwise stay in the current section. *)
   | _, Bracket_header (Some sk) -> section_of_kind ~from_comment:false sk
   | Commander { has_entries = true; _ }, Bracket_header None -> Mainboard
-  | ( (Mainboard | Commander { has_entries = false; _ } | Sideboard_plain | Sideboard_comment)
+  | ( (Attractions | Mainboard | Commander { has_entries = false; _ } | Sideboard _)
     , Bracket_header None ) -> sec
   (* Inside a plain Sideboard:/Maybeboard:/Considering: section, EVERY comment
      (including // Deck:, // Sideboard (2), // Counterspells (2)) is just a comment. *)
-  | Sideboard_plain, (Comment_header _ | Counted_category_comment | Free_comment) ->
-    Sideboard_plain
+  | Sideboard { from_comment = false; _ }, (Comment_header _ | Counted_category_comment | Free_comment) ->
+    sec
   (* Comment headers outside a plain sideboard switch section *)
   | _, Comment_header (sk, expected_count) ->
     section_of_kind ~from_comment:true ?expected_count sk
   (* Counted category comments ("// Lands (98)") end a comment-style sideboard or
      a populated commander section, returning to Mainboard. *)
-  | Sideboard_comment, Counted_category_comment -> Mainboard
+  | Sideboard { from_comment = true; _ }, Counted_category_comment -> Mainboard
   | Commander { has_entries = true; _ }, Counted_category_comment -> Mainboard
-  | (Mainboard | Commander { has_entries = false; _ }), Counted_category_comment -> sec
+  | ( (Attractions | Mainboard | Commander { has_entries = false; _ })
+    , Counted_category_comment ) -> sec
   (* Free-text comments end a populated Commander section, never a sideboard *)
   | Commander { has_entries = true; _ }, Free_comment -> Mainboard
-  | (Mainboard | Commander { has_entries = false; _ } | Sideboard_comment), Free_comment ->
+  | (Attractions | Mainboard | Commander { has_entries = false; _ } | Sideboard { from_comment = true; _ }), Free_comment ->
     sec
   (* Blank lines mark a boundary after entries in a Commander section *)
   | Commander ({ has_entries = true; _ } as c), Blank ->
     Commander { c with saw_blank_after_entry = true }
-  | ( (Mainboard | Commander { has_entries = false; _ } | Sideboard_plain | Sideboard_comment)
+  | ( (Attractions | Mainboard | Commander { has_entries = false; _ } | Sideboard _)
     , Blank ) -> sec
   (* Card lines are handled separately with entry routing *)
   | _, Card_line _ -> sec
@@ -521,12 +548,15 @@ let of_string ?(name = "Unnamed Deck") content =
   in
   let commanders = Queue.create () in
   let mainboard = Queue.create () in
+  let attractions = Queue.create () in
   let sideboard = Queue.create () in
   let warnings = Queue.create () in
   let parse_card_entry ~line_no ~card_part ~inline_spec ~force_commander ~default_section =
     let card_part, default_section =
       if String.is_prefix (String.lowercase card_part) ~prefix:"companion:"
-      then String.strip (String.drop_prefix card_part 10), Sideboard_plain
+      then
+        ( String.strip (String.drop_prefix card_part 10)
+        , Sideboard { from_comment = false; excluded_from_wishboard = true } )
       else card_part, default_section
     in
     let tag_info = parse_and_strip_bracket_tags card_part in
@@ -538,15 +568,23 @@ let of_string ?(name = "Unnamed Deck") content =
       ||
       match default_section with
       | Commander _ -> true
-      | Mainboard | Sideboard_plain | Sideboard_comment -> false
+      | Attractions | Mainboard | Sideboard _ -> false
+    in
+    let excluded_from_wishboard =
+      Poly.equal tag_section (Some Sk_excluded)
+      ||
+      match default_section with
+      | Sideboard { excluded_from_wishboard; _ } -> excluded_from_wishboard
+      | Attractions | Mainboard | Commander _ -> false
     in
     let is_sb =
       (not is_cmdr)
-      && (Poly.equal tag_section (Some Sk_sideboard)
+      && (excluded_from_wishboard
+          || Poly.equal tag_section (Some Sk_sideboard)
           ||
           match default_section with
-          | Sideboard_plain | Sideboard_comment -> true
-          | Mainboard | Commander _ -> false)
+          | Sideboard _ -> true
+          | Attractions | Mainboard | Commander _ -> false)
     in
     let cleaned = strip_substr_caseless tag_info.cleaned ~pattern:"*CMDR*" in
     let%map qty, cname =
@@ -560,16 +598,21 @@ let of_string ?(name = "Unnamed Deck") content =
         ~is_commander:is_cmdr
         ?inline_spec
         ~line_number:line_no
+        ~excluded_from_wishboard
         ()
     in
-    entry, is_cmdr, is_sb
+    let is_attraction =
+      Poly.equal tag_section (Some Sk_attractions)
+      || Poly.equal default_section Attractions
+    in
+    entry, is_cmdr, is_sb, is_attraction
   in
   let rec process sec cmdrs_in_sec = function
     | [] -> Ok ()
     | (line_no, kind) :: rest ->
       (match kind with
        | Inline_commander { card_part; inline_spec } ->
-         let%bind entry, _, _ =
+         let%bind entry, _, _, _ =
            parse_card_entry
              ~line_no
              ~card_part
@@ -588,7 +631,7 @@ let of_string ?(name = "Unnamed Deck") content =
              Mainboard
            | other -> other
          in
-         let%bind entry, is_cmdr, is_sb =
+         let%bind entry, is_cmdr, is_sb, is_attraction =
            parse_card_entry
              ~line_no
              ~card_part
@@ -616,6 +659,8 @@ let of_string ?(name = "Unnamed Deck") content =
          else (
            if is_sb
            then Queue.enqueue sideboard entry
+           else if is_attraction
+           then Queue.enqueue attractions entry
            else Queue.enqueue mainboard entry;
            process effective_sec 0 rest)
        | Blank
@@ -672,6 +717,7 @@ let of_string ?(name = "Unnamed Deck") content =
       { name
       ; commanders = commanders_list
       ; mainboard = mainboard_list
+      ; attractions = Queue.to_list attractions
       ; sideboard = sideboard_list
       ; primer = None
       ; warnings = Queue.to_list warnings
@@ -715,13 +761,21 @@ module Pod = struct
     | None -> Option.value (Int.of_string_opt s) ~default:fallback_idx
   ;;
 
-  let compress_entries (metas : Card_metadata.t list) : Entry.t list =
+  let compress_entries ?(excluded_from_wishboard = false) (metas : Card_metadata.t list)
+    : Entry.t list
+    =
     (* Preserve exact deck order while grouping identical consecutive or repeated cards?
        Keep individual entries (quantity = 1) or group? Wait: keeping exact card order
        with quantity = 1 preserves exact mainboard order for deterministic RNG parity
        and keeps each card's metadata directly attached! *)
     List.map metas ~f:(fun meta ->
-      Entry.make ~name:meta.name ~quantity:1 ~is_commander:false ~metadata:meta ())
+      Entry.make
+        ~excluded_from_wishboard
+        ~name:meta.name
+        ~quantity:1
+        ~is_commander:false
+        ~metadata:meta
+        ())
   ;;
 
   let parse_pod_entry idx (entry_json : Yojson.Safe.t) : Pod_seat.t Or_error.t =
@@ -761,6 +815,27 @@ module Pod = struct
           Or_error.error_s
             [%message "Pod deck missing 'mainboard' array" (seat_name : string)]
       in
+      let collection name =
+        match member name deck_json with
+        | `Null -> Ok []
+        | `Assoc _ as json when String.equal name "companion" ->
+          let%map meta = Card_metadata.of_pod_card_json json in
+          [ meta ]
+        | `List cards ->
+          List.map cards ~f:Card_metadata.of_pod_card_json
+          |> Or_error.combine_errors
+          |> Or_error.tag_s
+               ~tag:
+                 [%message "parsing auxiliary deck" (name : string) (seat_name : string)]
+        | _ -> Or_error.errorf "Expected an array for %s in %s" name seat_name
+      in
+      let%bind attractions = collection "attractions" in
+      let%bind sideboard = collection "sideboard" in
+      let%bind wishboard = collection "wishboard" in
+      let%bind excluded =
+        List.map [ "maybeboard"; "considering"; "companion" ] ~f:collection
+        |> Or_error.combine_errors
+      in
       let cmd_entry (cmd_meta : Card_metadata.t) =
         Entry.make
           ~name:cmd_meta.name
@@ -773,7 +848,10 @@ module Pod = struct
         { name = deck_name
         ; commanders = List.map (cmd_meta :: partner_metas) ~f:cmd_entry
         ; mainboard = compress_entries main_metas
-        ; sideboard = []
+        ; attractions = compress_entries attractions
+        ; sideboard =
+            compress_entries (sideboard @ wishboard)
+            @ compress_entries ~excluded_from_wishboard:true (List.concat excluded)
         ; primer = Option.some_if (not (String.is_empty primer)) primer
         ; warnings = []
         }

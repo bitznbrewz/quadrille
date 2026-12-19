@@ -1146,7 +1146,7 @@ let create
                 (* Avoid duplicating the immediate choice if the model repeated its card_id at head of plan *)
                 let immediate_card_id =
                   match List.nth choices idx with
-                  | Some (Play_land { card_id; _ } | Cast_spell { card_id; _ }) -> Some card_id
+                  | Some (Special_action { card_id; _ } | Play_land { card_id; _ } | Cast_spell { card_id; _ }) -> Some card_id
                   | _ -> None
                 in
                 let deduped_plan =

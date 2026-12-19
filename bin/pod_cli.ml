@@ -36,11 +36,11 @@ let load_optional_catalog catalog_path =
     else Ok None
 ;;
 
-let load_decks ~pod_file ~deck_file ~seat_override ~catalog_path =
+let load_decks ~pod_file ~deck_file ~seat_override ~catalog_path ~allow_wishboard =
   let base_pod =
     match pod_file with
     | None -> Ok Sample_decks.default_pod
-    | Some path -> Deck.load_pod_json path
+    | Some path -> Deck.load_pod_json ~allow_wishboard path
   in
   match base_pod, deck_file with
   | Error e, _ -> Error e
@@ -55,7 +55,7 @@ let load_decks ~pod_file ~deck_file ~seat_override ~catalog_path =
           (match Quadrille_core.Decklist.of_file deck_path with
            | Error err -> Error (Error.to_string_hum err)
            | Ok dl ->
-             (match Deck.of_decklist ?catalog dl with
+             (match Deck.of_decklist ?catalog ~allow_wishboard dl with
               | Error e -> Error e
               | Ok deck -> Ok (Deck.replace_seat pod ~seat ~deck)))))
 ;;
@@ -155,6 +155,11 @@ let sim_command =
          "-deck-file"
          (optional string)
          ~doc:"FILE optional plain-text decklist to inject into a pod seat"
+     and allow_wishboard =
+       flag
+         "-allow-wishboard"
+         no_arg
+         ~doc:" opt into Rule 0 wishes from Sideboard or Wishboard sections"
      and seat_override =
        flag
          "-seat-override"
@@ -233,7 +238,7 @@ let sim_command =
          eprintf "Error: -spark-port must be in 1..65535 (got %d)\n%!" spark_port;
          exit 1)
        else (
-       match load_decks ~pod_file ~deck_file ~seat_override ~catalog_path with
+       match load_decks ~pod_file ~deck_file ~seat_override ~catalog_path ~allow_wishboard with
        | Error e ->
          eprintf "Failed to load pod: %s\n%!" e;
          exit 1
@@ -335,6 +340,11 @@ let serve_command =
          "-deck-file"
          (optional string)
          ~doc:"FILE optional plain-text decklist to inject into a pod seat"
+     and allow_wishboard =
+       flag
+         "-allow-wishboard"
+         no_arg
+         ~doc:" opt into Rule 0 wishes from Sideboard or Wishboard sections"
      and seat_override =
        flag
          "-seat-override"
@@ -416,7 +426,7 @@ let serve_command =
          eprintf "Error: -decision-timeout must be > 0 (got %.2f)\n%!" decision_timeout_sec;
          exit 1)
        else (
-       match load_decks ~pod_file ~deck_file ~seat_override ~catalog_path with
+       match load_decks ~pod_file ~deck_file ~seat_override ~catalog_path ~allow_wishboard with
        | Error e ->
          eprintf "Failed to load pod: %s\n%!" e;
          exit 1

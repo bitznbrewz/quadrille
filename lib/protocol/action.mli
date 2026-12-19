@@ -40,6 +40,12 @@ module Legal_choice : sig
         ; effective_mana_value : int
         ; target : Target.t option
         }
+    | Special_action of
+        { card_id : Ids.Card_instance_id.t
+        ; card_name : string
+        ; action : [ `Foretell | `Suspend of int ]
+        ; cost : string
+        }
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 
   val describe : t -> string

@@ -398,6 +398,7 @@ module Trigger_event = struct
     | From_source of Object_filter.t * damage_target
     | To_creature of Object_filter.t
     | To_one_or_more_creatures_from of Object_filter.t
+    | To_player_from_group of Object_filter.t
   [@@deriving sexp, compare, equal]
 
   type t =
@@ -413,7 +414,7 @@ module Trigger_event = struct
         ; expend : int option
         ; without_mana : bool
         ; include_copies : bool
-        ; amount : [ `Mana_spent | `Mana_value ]
+        ; amount : [ `Mana_spent | `Mana_value | `Earlier_instants_sorceries ]
         }
     | Draw_card of Player_rel.t * int option
     | Life_change of Player_rel.t * [ `Gain | `First_gain | `Lose | `Pay ]
@@ -435,9 +436,10 @@ module Trigger_event = struct
         }
     | Step_begins of step * Player_rel.t
     | Tap_change of [ `Untap | `For_mana ] * Object_filter.t
-    | Object_action of [ `Lose_control | `Sacrificed ] * Object_filter.t
+    | Object_action of [ `Lose_control | `Sacrificed | `Visit ] * Object_filter.t
     | Graveyard_move of [ `Entering | `Leaving ] * Player_rel.t * Object_filter.t
-    | Library_action of [ `Scry | `Surveil | `Either ] * Player_rel.t
+    | Player_action of
+        [ `Scry | `Surveil | `Either | `Roll | `Roll_to_visit ] * Player_rel.t
     | Final_chapter of Player_rel.t
   [@@deriving sexp, compare, equal]
 
@@ -449,9 +451,10 @@ module Trigger_event = struct
     | Deals_damage { pattern = (To_creature _ | From_source (_, Creature _)); _ } ->
       Creature_and_controller
     | Deals_damage { pattern = From_source (_, Any_recipient); _ } -> Damageable
-    | Deals_damage { pattern = From_source (_, Affected _); _ }
+    | Deals_damage { pattern = From_source (_, Affected _) | To_player_from_group _; _ }
     | Enters_battlefield { controller = Opponent; _ }
     | Cast_spell { caster = (Any | Opponent); nth_this_turn = None; _ }
+    | Player_action ((`Roll | `Roll_to_visit), _)
     | Draw_card (Opponent, None)
     | Life_change (Opponent, `Lose)
     | Graveyard_move (`Entering, Opponent, _)
@@ -462,7 +465,10 @@ module Trigger_event = struct
     | Draw_card _ | Life_change _ | Counter_added _
     | Deals_damage { pattern = From_source (_, Player _) | To_one_or_more_creatures_from _; _ }
     | Step_begins _
-    | Tap_change _ | Object_action _ | Graveyard_move _ | Library_action _
+    | Tap_change _
+    | Object_action _
+    | Graveyard_move _
+    | Player_action _
     | Final_chapter _ -> Neither
   ;;
 
@@ -525,6 +531,7 @@ module Recipient = struct
     | Matching of Object_filter.t
     | Target of Target_spec.permanent
     | Event_permanent
+    | Previous_permanents
     | One_or_two of Target_spec.creature
     | Up_to of Target_spec.creature * Quantity.t
   [@@deriving sexp, compare, equal]
@@ -554,6 +561,10 @@ module Movement = struct
     | Exile_card of Target_spec.gy_card
     | Source of [ `Battlefield | `Graveyard | `Stack ] * [ `Hand | `Library_top | `Library_bottom | `Sacrifice | `Exile ]
     | Event_permanent of destination
+    | Linked of [ `Exile | `Return | `Bottom | `Sacrifice ]
+    | Open_attraction
+    | Exile_top of Recipient.player * [ `Count of Quantity.t | `Until of Object_filter.t ]
+    | Random_card of [ `Discard | `Graveyard_to_hand ]
   [@@deriving sexp, compare, equal]
 end
 
@@ -569,6 +580,9 @@ end
 module Core_effect = struct
   type delayed_event =
     | Step of Trigger_event.step
+    | Linked_step of
+        Trigger_event.step * Zone.t * [ `Previous | `Previous_if_present | `Event ]
+    | Visit_chosen of Object_filter.t * Counter_kind.t
     | Attacks_until_next_turn of { include_planeswalkers : bool }
     | Next_cast_this_turn of Object_filter.t
     | Tapped_for_mana_this_turn of Object_filter.t
@@ -579,6 +593,7 @@ module Core_effect = struct
     | Check of Static_condition.t
     | Paid_with of Card.Color.t
     | Cast_from of Zone.t
+    | Cast_outside_hand
     | Kicked
     | Dealt_excess_damage
     | Graveyard_contains of Object_filter.t
@@ -624,6 +639,12 @@ module Core_effect = struct
     | Exiled_source
   [@@deriving sexp, compare, equal]
 
+  type counter_subject =
+    | On_permanents of Recipient.objects * Counter_kind.t
+    | On_player of Recipient.player * [ `Experience | `Rad | `Ticket ]
+    | On_source of Zone.t * Counter_kind.t
+  [@@deriving sexp, compare, equal]
+
   type t =
     | Nop
     | Require_target of Target_spec.chosen
@@ -638,6 +659,11 @@ module Core_effect = struct
         { cond : condition
         ; then_ : t
         ; else_ : t
+        }
+    | Choose_in_turn of
+        { who : Recipient.player
+        ; header : string
+        ; choices : (string * t) list
         }
     | Modal of
         { header : string
@@ -669,7 +695,7 @@ module Core_effect = struct
         }
     | Choose_cards of
         { who : Recipient.player
-        ; from_zone : [ `Battlefield | `Hand | `Hand_or_graveyard ]
+        ; from_zone : [ `Battlefield | `Hand | `Hand_or_graveyard | `Wishboard ]
         ; filter : Object_filter.t
         ; min : int
         ; max : int option
@@ -689,12 +715,18 @@ module Core_effect = struct
         }
     | Create_token of
         { who : Recipient.player
-        ; tokens : [ `Batch of Token_spec.t list | `Investigate ]
+        ; tokens :
+            [ `Batch of Token_spec.t list | `Investigate | `Legendary of Token_spec.t ]
         ; count : Quantity.t
         }
     | Create_copy of
         { who : Recipient.player
-        ; copy : [ `Source | `Attacking_other_opponents | Target_spec.permanent ]
+        ; copy :
+            [ `Source
+            | `Attacking_other_opponents
+            | Target_spec.permanent
+            | `Onto_others of Target_spec.permanent * Object_filter.t * Duration.t
+            ]
         ; tapped : bool
         ; nonlegendary : bool
         ; base_pt : (int * int) option
@@ -709,9 +741,10 @@ module Core_effect = struct
         ; reveal : bool
         ; optional : bool
         ; shuffle : bool
+        ; by_controller : bool
         }
     | Exile_impulse of
-        { count : int
+        { count : Quantity.t
         ; duration : Permission_duration.t option
         ; free_cast : bool
         }
@@ -730,15 +763,19 @@ module Core_effect = struct
         ; label : string
         ; body : t
         }
-    | Add_counters of
-        { target : Recipient.objects
-        ; kind : Counter_kind.t
-        ; count : Quantity.t
-        }
-    | Add_player_counters of Recipient.player * [ `Experience | `Rad ] * Quantity.t
+    | Counters of counter_subject * Quantity.t
     | Set_status of
         { target : Recipient.objects
-        ; action : [ `Tap | `Untap | `Choose_tap_state | `Remove_from_combat_and_untap | `Prepare | `Unprepare ]
+        ; action :
+            [ `Tap
+            | `Untap
+            | `Choose_tap_state
+            | `Remove_from_combat_and_untap
+            | `Prepare
+            | `Unprepare
+            | `Gain_level
+            | `Phase_until_visit of int
+            ]
         ; up_to : int option
         }
     | Apply_continuous of
@@ -768,19 +805,33 @@ module Core_effect = struct
         ; label : string
         ; body : t
         }
-    | Extra of [ `Turn of Recipient.player | `Combat | `Land_plays of int ]
+    | Extra of
+        [ `Turn of Recipient.player
+        | `Combat
+        | `After_first_combat of string * t
+        | `Land_plays of int
+        ]
     | Grant_next_cast_keyword of [ `Flash | `Affinity | `Improvise ]
     | Win_game of Recipient.player
-    | Randomize of [ `Die of int | `Coin | `Shuffle ]
-    | Set_max_hand_size of { limit : int option; emblem : bool }
+    | Randomize of
+        [ `Die of int | `Coin | `Shuffle | `Visit | `Next_ignore of Recipient.player ]
+    | Player_rule of [ `Max_hand_size of int option * bool | `Ring_tempts ]
     | Look_at of look
     | Cast_now of
-        { from_zone : [ `Hand | `Reveal_top ]
+        { from_zone :
+            [ `Hand
+            | `Reveal_top
+            | `Hand_sharing_type
+            | `Source_in_exile
+            | `Copies_of_previous
+            | `Copies_of_linked
+            | `Last_exiled
+            ]
         ; filter : Object_filter.t
         ; cost : Cr_mana_cost.t
         ; put_lands : bool
         }
-    | Redirect
+    | Redirect of [ `Single | `Any ]
     | Transform of [ `In_place | `Exile_return | `Return_front ]
     | Pair of [ `Another | `Event_subject ]
   [@@deriving sexp, compare, equal]
@@ -799,6 +850,7 @@ module Special_effect = struct
     | Approach_of_the_second_sun
     | Gifts_ungiven
     | Chaos_warp
+    | Tunnel_of_love
     | Reins_of_power
     | Promise_of_loyalty
     | Teferis_protection
@@ -831,7 +883,7 @@ module Effect = struct
     | Secondary of Target_spec.permanent
     | Relation of Player_rel.t
     | Filter of Object_filter.t
-    | Event_subject of [ `Damageable | `Permanent | `Stack_item | `Spell ]
+    | Event_subject of [ `Damageable | `Permanent | `Stack_item | `Spell | `Cards ]
     | X
     | Amount
     | Recipient
@@ -854,15 +906,25 @@ module Effect = struct
     | Target_hand_size p -> chosen p
     | Half_rounded_up q | Scale (_, q) -> recur q
     | Add (a, b) | Max (a, b) -> recur a @ recur b
-    | Count_objects f | Count_colors f | Count_basic_land_types f | Count_distinct_names f | Count_graveyard f | Sum_power f | Greatest_power f | Total_mana_value f -> [ Filter f ]
+    | Count_objects f
+    | Count_colors f
+    | Count_basic_land_types f
+    | Count_distinct_names f
+    | Count_graveyard f
+    | Sum_power f
+    | Least_toughness f
+    | Greatest_power f
+    | Total_mana_value f -> [ Filter f ]
     | Life_lost_this_turn rel | Cards_drawn_this_turn rel -> [ Relation rel ]
     | Previous_matching f -> [ Previous `Cards; Filter f ]
-    | Previous_count -> [ Previous `Count ]
+    | Previous_max_count | Previous_count -> [ Previous `Count ]
     | Previous_power | Previous_mana_value -> [ Previous `Object ]
     | X -> [ X ]
     | Trigger_amount -> [ Amount ]
     | Const _
     | Controller_life
+    | Source_level
+    | Visits_this_turn
     | Controller_hand_size
     | Controller_library_size
     | Commander_casts | Creatures_died_this_turn | Smallest_hand_size
@@ -882,6 +944,7 @@ module Effect = struct
   ;;
 
   let objects : Recipient.objects -> requirement list = function
+    | Previous_permanents -> [ Previous `Cards ]
     | Matching f -> [ Filter f ]
     | Target t -> chosen t
     | One_or_two t -> chosen t
@@ -894,6 +957,8 @@ module Effect = struct
   let modifications mods =
     List.concat_map mods ~f:(function
       | Static_mod.Modify_pt (p, t) | Set_base_pt (p, t) | Set_cda_pt (p, t) -> pair p t
+      | Set_base_stat (_, q) -> quantity q
+      | Add_legendary
       | Remove_legendary
       | Add_type _
       | Add_subtype _
@@ -918,20 +983,28 @@ module Effect = struct
     | Nop
     | Extra (`Land_plays _)
     | Prevent `All_combat
-    | Randomize _
-    | Set_max_hand_size _
-    | Extra `Combat
+    | Randomize (`Die _ | `Coin | `Visit | `Shuffle)
+    | Player_rule _
+    | Extra (`Combat | `After_first_combat _)
     | Grant_next_cast_keyword _
     | Transform _
-    | Exile_impulse _
     | Pair `Another
     | Modal _ -> []
+    | Choose_in_turn { who; _ } -> player who
     | Copy_spell { spell; count } ->
       (match spell with
        | `Event_spell -> [ Event_subject `Spell ]
        | #Target_spec.spell as target -> chosen target)
       @ quantity count
-    | Cast_now { filter; _ } -> [ Filter filter ]
+    | Exile_impulse { count; _ } -> quantity count
+    | Cast_now { filter; from_zone; _ } ->
+      Filter filter
+      ::
+      (match from_zone with
+       | `Copies_of_previous | `Last_exiled -> [ Previous `Cards ]
+       | `Copies_of_linked -> [ Event_subject `Cards ]
+       | `Hand_sharing_type -> [ Event_subject `Spell ]
+       | `Hand | `Reveal_top | `Source_in_exile -> [])
     | Require_target target -> chosen target
     | May e -> recur e
     | Up_to_one_target { chosen; declined; _ } -> recur chosen @ recur declined
@@ -944,15 +1017,21 @@ module Effect = struct
         | Dealt_excess_damage -> [ Previous `Damage ]
         | Hand_contains f | Graveyard_contains f -> [ Filter f ]
         | Check (Always | Your_turn | Untapped | Attached | Paired)
-        | Paid_with _ | Cast_from _ | Kicked | Active_opponent_with_cards _ | Resolution_number _ -> []
+        | Paid_with _
+        | Cast_from _
+        | Cast_outside_hand
+        | Kicked
+        | Active_opponent_with_cards _
+        | Resolution_number _ -> []
       in
       test @ recur then_ @ recur else_
+    | Randomize (`Next_ignore who) -> player who
     | Draw (who, q)
     | Mill (who, q)
     | Gain_life (who, q)
     | Lose_life (who, q)
     | Create_token { who; count = q; _ }
-    | Add_player_counters (who, _, q) -> player who @ quantity ~recipient:true q
+    | Counters (On_player (who, _), q) -> player who @ quantity ~recipient:true q
     | Discard { who; count; filter } | Sacrifice_choice { who; count; filter } ->
       (Filter filter :: player who) @ quantity ~recipient:true count
     | Search_library { who; filter; _ } -> Filter filter :: player who
@@ -961,6 +1040,7 @@ module Effect = struct
       player who @ (match copy with
         | `Source -> []
         | `Attacking_other_opponents -> [ Relation Affected_player ]
+        | `Onto_others (target, filter, _) -> Filter filter :: chosen target
         | #Target_spec.permanent as target -> chosen target)
     | Deal_damage (recipient, q) ->
       let target =
@@ -985,7 +1065,10 @@ module Effect = struct
        | From_graveyard_up_to (t, _) | From_graveyard (t, _) -> chosen t
        | Reanimate { target; _ } -> chosen target
        | Exile_card t -> chosen t
-       | Source _ -> []
+       | Exile_top (who, `Count q) -> player who @ quantity q
+       | Exile_top (who, `Until f) -> Filter f :: player who
+       | Source _ | Open_attraction | Random_card _ -> []
+       | Linked _ -> [ Event_subject `Cards ]
        | Event_permanent _ -> [ Event_subject `Permanent ])
     | Move_matching { from_zone; filter; _ } ->
       Filter filter
@@ -1007,8 +1090,14 @@ module Effect = struct
        | Exiled_source -> [ Previous `Exiled_source ])
     | Schedule_delayed_trigger { event; controller; whose; _ } ->
       Relation whose :: player controller
-      @ (match event with Combat_damage_this_combat spec -> chosen spec | _ -> [])
-    | Add_counters { target; count; _ } -> objects target @ quantity count
+      @ (match event with
+         | Combat_damage_this_combat spec -> chosen spec
+         | Visit_chosen (filter,_) -> [ Filter filter; Previous `Cards ]
+         | Linked_step (_,_,(`Previous | `Previous_if_present)) -> [ Previous `Cards ]
+         | Linked_step (_,_,`Event) -> [ Event_subject `Cards ]
+         | _ -> [])
+    | Counters (On_permanents (target,_), count) -> objects target @ quantity count
+    | Counters (On_source _, q) -> quantity q
     | Set_status { target; _ } -> objects target
     | Apply_continuous { target; mods; _ } -> objects target @ modifications mods
     | Change_control { control; on_change; _ } ->
@@ -1031,7 +1120,8 @@ module Effect = struct
       Filter filter :: chosen target @ quantity count
     | Look_at (Top_card target | Hand target) -> chosen target
     | Look_at (Reorder_top _ | Choose_from_top _ | Scry _ | Surveil _) -> []
-    | Redirect -> chosen `Single_target_stack_item
+    | Redirect `Single -> chosen `Single_target_stack_item
+    | Redirect `Any -> chosen `Stack_item
     | Pair `Event_subject -> [ Event_subject `Permanent ]
   ;;
 
@@ -1047,6 +1137,7 @@ module Effect = struct
        | Torrential_gearhulk_etb -> chosen (`Own_gy_card (Object_filter.Has_type Instant))
        | Approach_of_the_second_sun
        | Promise_of_loyalty
+       | Tunnel_of_love
        | Teferis_protection
        | Minds_aglow
        | Starfall_invocation
@@ -1142,6 +1233,7 @@ module Trigger_condition = struct
   type t =
     | Always
     | Controllers_turn
+    | Enabled of Static_condition.t
     | Check of Static_condition.t
     | Controller_attacked
     | Controller_cast_creature_and_noncreature
@@ -1277,6 +1369,7 @@ module Static_def = struct
     | Counters of Counter_kind.t * Quantity.t
     | Choose of string list
     | Under_opponent_control
+    | Roll_base_pt of int
     | Prepared
   [@@deriving sexp, compare, equal]
 
@@ -1327,7 +1420,13 @@ module Static_def = struct
         }
     | Sacrifice_when_unattached
     | Extra_modes_with_commander
-    | Replace of [ `Double_life_gain | `Additional_copies of int ]
+    | Replace of
+        [ `Double_life_gain
+        | `Additional_copies of int
+        | `Ignore_lowest
+        | `Reroll of Cr_mana_cost.t
+        | `Exchange_base_pt of int
+        ]
     | Skip_opp_extra_turns
     | Doesnt_untap_in_untap_step
     | Replace_graveyard_with_exile
@@ -1375,6 +1474,12 @@ module Alt_cost = struct
   type t =
     | Overload of { cost : Cr_mana_cost.t; body : Untargeted_effect.t }
     | Flashback of Cr_mana_cost.t
+    | Suspend of
+        { time : int
+        ; cost : Cr_mana_cost.t
+        ; no_mana_cost : bool
+        }
+    | Foretell of Cr_mana_cost.t
     | Warp of Cr_mana_cost.t
     | Disguise of Cr_mana_cost.t
     | Free_if_commander
@@ -1384,7 +1489,7 @@ module Alt_cost = struct
   [@@deriving sexp, compare, equal]
 
   let mana = function
-    | For_mana cost | Overload { cost; _ } | Flashback cost | Warp cost | Disguise cost -> cost
+    | Suspend { cost; _ } | Foretell cost | For_mana cost | Overload { cost; _ } | Flashback cost | Warp cost | Disguise cost -> cost
     | Free_if_commander | Without_paying_mana_cost | Bolas_citadel_life -> Cr_mana_cost.zero
   ;;
 end
@@ -1394,6 +1499,7 @@ module Additional_cost = struct
     | Offspring of Cr_mana_cost.t
     | Kicker of Cr_mana_cost.t
     | Pay_life_or_discard of { life : int }
+    | Discard_card
     | Pay_x_life
     | Retrace_discard_land
     | Sacrifice_for_reduction of { filter : Object_filter.t; generic : int }
@@ -1574,7 +1680,7 @@ module Card_def = struct
   [@@deriving sexp, compare, equal]
 
   (* Check the envelope before decoding any constructors from a cached AST. *)
-  let schema_version = 7
+  let schema_version = 8
   let encode = sexp_of_t
   let decode = t_of_sexp
 
@@ -1703,7 +1809,7 @@ module Bound_targets = struct
     | #Target_spec.gy_card, Permanent id -> Graveyard_card id
     | (#Target_spec.permanent | `Damageable _ | `Spell_or_permanent _), Permanent id ->
       Permanent id
-    | (#Target_spec.spell | `Single_target_stack_item | `Spell_or_permanent _), Stack_item id ->
+    | (#Target_spec.spell | `Stack_item | `Single_target_stack_item | `Spell_or_permanent _), Stack_item id ->
       Stack_item id
     | _ -> invalid_arg "Chosen target does not belong to the binding domain"
   ;;
@@ -1766,6 +1872,7 @@ module Cast_plan = struct
     ; chosen_x : int option
     ; targets : Bound_targets.t
     ; stack_exit : Cr_object.stack_exit
+    ; copy_card : bool
     }
   [@@deriving sexp]
 
@@ -1773,6 +1880,8 @@ module Cast_plan = struct
     | Some (Alt_cost.Overload { body; _ }) -> Spell.Resolve (Untargeted_effect.body body)
     | Some
         ( Flashback _
+        | Suspend _
+        | Foretell _
         | Warp _
         | Disguise _
         | Free_if_commander
@@ -1781,6 +1890,18 @@ module Cast_plan = struct
         | Bolas_citadel_life )
     | None -> face.spell
   ;;
+
+  (* CR 700.2, 115.3. A mode's text is a distinct occurrence of the word target. In
+     particular, two modes may target the same player. *)
+  let mode_pair original selected =
+    match original, selected with
+    | Spell.Resolve (Core (Modal _)), Spell.Resolve (Core (Sequence [ first; second ]))
+      when Effect.has_chosen_target (Core first) && Effect.has_chosen_target (Core second)
+      -> Some (first, second)
+    | _ -> None
+  ;;
+
+  let independent_modes t = mode_pair (spell t.face t.alt_cost) t.spell
 
   let announced_rule spell target =
     match spell, target with
@@ -1800,12 +1921,14 @@ module Cast_plan = struct
     ; chosen_x = None
     ; targets
     ; stack_exit = Normal
+    ; copy_card = false
     }
   ;;
 
   (* CR 601.2b–c. Resolve the mode before binding its targets. Copies inherit this announcement even if
      their targets subsequently change. *)
   let announce ?modes t ~target ~additional =
+    let original = spell t.face t.alt_cost in
     let spell =
       match modes, t.spell with
       | None, spell -> spell
@@ -1822,12 +1945,21 @@ module Cast_plan = struct
       match spell, target with
       | Resolve (Special Clever_concealment), Some _ ->
         `Permanent (Object_filter.And [ Controlled_by You; Not (Has_type Land) ])
-      | _ -> announced_rule spell target
+      | _ ->
+        (match mode_pair original spell with
+         | None -> announced_rule spell target
+         | Some (first, second) ->
+           let second_rule = Effect.target (Core second) in
+           (match additional with
+            | Some (rule, [ _ ]) when Target_spec.equal rule second_rule -> ()
+            | _ -> invalid_arg "Missing or invalid target for the second mode");
+           Effect.target (Core first))
     in
     let targets = Bound_targets.bind ?additional rule target in
     { t with spell; targets }
   ;;
 
+  let as_card_copy t = { t with copy_card = true }
   let with_stack_exit t stack_exit = { t with stack_exit }
 
   let requires_x t =
@@ -1836,7 +1968,10 @@ module Cast_plan = struct
     || List.exists t.additional_costs ~f:(function
       | Pay_x_life -> true
       | Offspring cost | Kicker cost -> cost.x_count > 0
-      | Pay_life_or_discard _ | Retrace_discard_land | Sacrifice_for_reduction _ -> false)
+      | Pay_life_or_discard _
+      | Discard_card
+      | Retrace_discard_land
+      | Sacrifice_for_reduction _ -> false)
   ;;
 
   let choose_x t x =
@@ -1862,8 +1997,12 @@ module Cast_plan = struct
         | _ -> invalid_arg "Invalid spell in suspended cast")
     in
     let announced =
+      let additional =
+        Option.map t.targets.others ~f:(fun (rule, _) ->
+          rule, Bound_targets.additional t.targets)
+      in
       announce ?modes { t with spell = original }
-        ~target:(Bound_targets.primary t.targets) ~additional:None
+        ~target:(Bound_targets.primary t.targets) ~additional
     in
     if not (Target_spec.equal (Bound_targets.rule announced.targets) (Bound_targets.rule t.targets))
     then invalid_arg "Incorrect target domain in suspended cast";
@@ -2135,8 +2274,14 @@ let granted_activation (ability : Granted_ability.t) =
          ~cost:{ Activation_cost.empty with untap_self = true; mana }
          (apply (Modify_pt (Const power, Const toughness))))
   | Clue_draw -> Some (sacrifice_draw ~blood:false)
-  | Tap_for_any_color | Sacrifice_for_any_color | Create_on_attack _
-  | Tap_for_mana _ | Draw_on_damage_to_player _ | Prevent_combat_damage_and_draw _ -> None
+  | Tap_for_spells _
+  | Tap_for_any_color
+  | Sacrifice_for_any_color
+  | Create_on_attack _
+  | Must_be_blocked
+  | Tap_for_mana _
+  | Draw_on_damage_to_player _
+  | Prevent_combat_damage_and_draw _ -> None
 ;;
 
 let ping =
@@ -2170,7 +2315,7 @@ let create_token ?(who = Recipient.Controller) ?(count = Quantity.Const 1) token
 
 let search_and_reveal ?(who = Recipient.Controller) ?(count = 1)
     ?(optional = false) ?(tapped = false) ?(shuffle = true) ~to_zone filter : Core_effect.t =
-  Search_library { who; filter; to_zone; to_top = false; tapped; count; reveal = true; optional; shuffle }
+  Search_library { who; filter; to_zone; to_top = false; tapped; count; reveal = true; optional; shuffle; by_controller = false }
 ;;
 
 (* CR 702.124j. The controller announces the player. That player decides
@@ -2191,7 +2336,7 @@ let damage_each ?players ?objects amount : Core_effect.t =
 let untap target : Core_effect.t = Set_status { target; action = `Untap; up_to = None }
 
 let add_counters ?(target = Recipient.Matching Self) kind count : Core_effect.t =
-  Add_counters { target; kind; count }
+  Counters (On_permanents (target, kind), count)
 ;;
 
 
@@ -2346,7 +2491,7 @@ let guild_deck_defs =
         [ trig
             ~label:"Meren — gain experience"
             (Trigger_event.Dies (And [ Has_type Creature; Controlled_by You; Not Self ]))
-            (Core (Add_player_counters (Controller, `Experience, Const 1)))
+            (Core (Counters (On_player (Controller, `Experience), Const 1)))
         ; trig
             ~label:"Meren — return a creature"
             (Trigger_event.Step_begins (End_step, You))
@@ -3774,7 +3919,7 @@ let investigation_defs =
                   "Draw half your library and get an emblem"
                   (Sequence
                      [ Draw (Controller, Half_rounded_up Controller_library_size)
-                     ; Set_max_hand_size { limit = None; emblem = true }
+                     ; Player_rule (`Max_hand_size (None, true))
                      ])
               ]))
   ; creature
@@ -4273,6 +4418,7 @@ let investigation_defs =
                   ; reveal = false
                   ; optional = false
                   ; shuffle = true
+                  ; by_controller = false
                   }))
         ]
   ; card
@@ -4514,6 +4660,7 @@ let spellcraft_defs =
       ; reveal = false
       ; optional = false
       ; shuffle = true
+      ; by_controller = false
       }
   in
   let put_lands max =
@@ -4768,7 +4915,7 @@ let spellcraft_defs =
       ~triggers:
         [ trig
             ~label:"Scry or surveil"
-            (Library_action (`Either, You))
+            (Player_action (`Either, You))
             (Core (pump self 1 1))
         ]
   ; card
@@ -5672,6 +5819,733 @@ let spellcraft_defs =
   ]
 ;;
 
+(* One set of portable instructions serves the preset, imported lists, and copies cast by
+   a different player. The printing controls the Visit lights. *)
+let circus_defs =
+  let open Card.Color in
+  let open Core_effect in
+  let card = base_def ~coverage:Full in
+  let spell ?alt_costs ?additional_costs name body =
+    card ?alt_costs ?additional_costs name ~spell:(resolves body)
+  in
+  let spells = Object_filter.Or [ Has_type Instant; Has_type Sorcery ] in
+  let yours filter = Object_filter.And [ Controlled_by You; filter ] in
+  let on_spell label body = trig ~label (Trigger_event.cast spells) (Core body) in
+  let etb label body = trig ~label (Trigger_event.enters Self) (Core body) in
+  let creature ?(extra_keywords = []) ?statics ?activated ?triggers name types =
+    card
+      name
+      ~subtypes:(List.map types ~f:(fun s -> Subtype.Creature_type s))
+      ~extra_keywords
+      ?statics
+      ?activated
+      ?triggers
+  in
+  let token ?(types = [ Card.Card_type.Creature ]) ?(keywords = []) subtypes colors p t
+    : Token_spec.t
+    =
+    { name = String.concat ~sep:" " subtypes ^ " Token"
+    ; types
+    ; subtypes = List.map subtypes ~f:(fun s -> Subtype.Creature_type s)
+    ; colors
+    ; power = Some p
+    ; toughness = Some t
+    ; keywords
+    ; tapped = false
+    ; abilities = []
+    }
+  in
+  let treasure = create_token Token_spec.treasure in
+  let draw n = Draw (Controller, Const n) in
+  let loot who =
+    Sequence [ Draw (who, Const 2); Discard { who; count = Const 2; filter = Any } ]
+  in
+  let rummage name n =
+    spell
+      ~additional_costs:[ Discard_card ]
+      name
+      (if Int.equal n 0
+       then draw 2
+       else Sequence [ draw 2; create_token ~count:(Const n) Token_spec.treasure ])
+  in
+  let modal n header modes =
+    Modal { header; presentation = `Printed; min_choices = n; max_choices = n; modes }
+  in
+  let player : Recipient.player = Target (`Player Any) in
+  let creature_target = `Creature Object_filter.Any in
+  let damage n = Deal_damage (Target (`Damageable (Any, Any)), Const n) in
+  let damage_creature n = Deal_damage (Target creature_target, Const n) in
+  let destroy_artifact = destroy (`Permanent (Has_type Artifact)) in
+  let opponents n = damage_each ~players:(Each Opponent) (Const n) in
+  let ritual n =
+    Add_mana { mana = Fixed (Color R); amount = Const n; retention = Until_step_end }
+  in
+  let extra_turn = Extra (`Turn Controller) in
+  let select look take = Look_at (Choose_from_top { look; take; rest = `Bottom }) in
+  let search
+    ?(who = Recipient.Controller)
+    ?(by_controller = false)
+    ?(shuffle = true)
+    ?(reveal = true)
+    filter
+    to_zone
+    =
+    Search_library
+      { who
+      ; filter
+      ; to_zone
+      ; to_top = true
+      ; tapped = false
+      ; count = 1
+      ; reveal
+      ; optional = false
+      ; shuffle
+      ; by_controller
+      }
+  in
+  let wish ty prompt =
+    Sequence
+      [ Choose_cards
+          { who = Controller
+          ; from_zone = `Wishboard
+          ; filter = Has_type ty
+          ; min = 0
+          ; max = Some 1
+          ; destination = `Hand
+          ; prompt
+          ; decline = Some "Decline"
+          }
+      ; Move_object (Source (`Stack, `Exile))
+      ]
+  in
+  let gain = Effect.Core (Gain_life (Controller, Const 1)) in
+  let owned_creatures = yours (Has_type Creature) in
+  let foe_creatures = Object_filter.And [ Has_type Creature; Controlled_by Opponent ] in
+  let your_target = Recipient.Target (`Creature (Controlled_by You)) in
+  let open_ride = Move_object Open_attraction in
+  let sticker =
+    Coverage_tier.Partial
+      "Sticker placement requires Unfinity sticker sheets (not modeled)"
+  in
+  let visit ?(coverage = Coverage_tier.Full) name body =
+    base_def
+      ~coverage
+      name
+      ~subtypes:[ Attraction ]
+      ~triggers:
+        [ trig ~label:("Visit — " ^ name) (Object_action (`Visit, Self)) (Core body) ]
+  in
+  let pump n = this_turn (Matching owned_creatures) [ Modify_pt (Const n, Const 0) ] in
+  let on_roll ?condition label body =
+    trig ~label ?condition (Player_action (`Roll, You)) (Core body)
+  in
+  let level cost n =
+    act
+      ~label:(sprintf "Level %d" n)
+      ~timing:Sorcery_speed
+      ~cost:
+        { Activation_cost.empty with
+          mana = cost
+        ; requires = Compare (Source_level, Eq, Const (n - 1))
+        }
+      (Core (Set_status { target = Matching Self; action = `Gain_level; up_to = None }))
+  in
+  let advantage = Static_def.Replace `Ignore_lowest in
+  let luck = Counter_kind.Generic "luck" in
+  let when_at_least q n body =
+    If { cond = Check (Compare (q, Ge, Const n)); then_ = body; else_ = Nop }
+  in
+  let midway = Counter_kind.Generic "midway" in
+  let cast_now from_zone filter =
+    Cast_now { from_zone; filter; cost = Cr_mana_cost.zero; put_lands = false }
+  in
+  let mastery exile =
+    Sequence
+      [ exile
+      ; cast_now `Copies_of_previous spells
+      ; Move_object (Source (`Stack, `Exile))
+      ]
+  in
+  let animate target =
+    Sequence
+      [ Apply_continuous
+          { target
+          ; mods = [ Add_type Creature; Set_base_pt (Const 0, Const 0) ]
+          ; duration = Permanent_indefinite
+          }
+      ; add_counters ~target:Previous_permanents Plus_one (Const 4)
+      ]
+  in
+  let noncreature_artifact = yours (And [ Has_type Artifact; Not (Has_type Creature) ]) in
+  let delayed_move ?(if_present = false) ~whose ~zone ~label action =
+    let links = if if_present then `Previous_if_present else `Previous in
+    Schedule_delayed_trigger
+      { event = Linked_step (End_step, zone, links)
+      ; whose
+      ; controller = Controller
+      ; source_zone = None
+      ; label
+      ; body = Move_object (Linked action)
+      }
+  in
+  let first_mate =
+    { (token [ "Monkey"; "Pirate" ] [ R ] 2 1) with name = "First Mate Ragavan" }
+  in
+  let tap_for_spells kind amount =
+    grant
+      (yours (Has_type kind))
+      [ Grant_ability (Tap_for_spells { amount; types = [ Instant; Sorcery ] }) ]
+  in
+  let suspend time cost = Alt_cost.Suspend { time; cost; no_mana_cost = true } in
+  let blast n = damage_each ~players:(Each Opponent) ~objects:foe_creatures (Const n) in
+  [ spell ~alt_costs:[ suspend 4 (mc [ U ]) ] "Ancestral Vision" (Draw (player, Const 3))
+  ; spell
+      ~alt_costs:[ suspend 3 (mc ~generic:1 [ U; U ]) ]
+      "Inevitable Betrayal"
+      (search
+         ~who:(Target (`Player Opponent))
+         ~by_controller:true
+         ~reveal:false
+         (Has_type Creature)
+         Battlefield)
+  ; spell
+      ~alt_costs:[ Foretell (mc ~generic:4 [ R; R ]) ]
+      "Delayed Blast Fireball"
+      (If { cond = Cast_from Exile; then_ = blast 5; else_ = blast 2 })
+  ; spell
+      "Ensnared by the Mara"
+      (Choose_in_turn
+         { who = Each Opponent
+         ; header = "Face a villainous choice"
+         ; choices =
+             [ ( "Exile through the first nonland card. The caster may cast it for free."
+               , Sequence
+                   [ Move_object
+                       (Exile_top (Each Affected_player, `Until (Not (Has_type Land))))
+                   ; cast_now `Last_exiled (Not (Has_type Land))
+                   ] )
+             ; ( "Exile four cards and take damage equal to their total mana value."
+               , Sequence
+                   [ Move_object (Exile_top (Each Affected_player, `Count (Const 4)))
+                   ; Deal_damage (Affected_player, Previous_mana_value)
+                   ] )
+             ]
+         })
+  ; card
+      "Fiery Inscription"
+      ~triggers:
+        [ etb "The Ring tempts you" (Player_rule `Ring_tempts)
+        ; on_spell "Deal 2 damage to each opponent" (opponents 2)
+        ]
+  ; creature
+      "Galazeth Prismari"
+      [ "Elder"; "Dragon" ]
+      ~extra_keywords:[ Flying ]
+      ~triggers:[ etb "Create a Treasure" treasure ]
+      ~statics:[ tap_for_spells Artifact 1 ]
+  ; card
+      "Resonating Lute"
+      ~statics:[ tap_for_spells Land 2 ]
+      ~activated:
+        [ act
+            ~label:"Draw a card"
+            ~cost:
+              { Activation_cost.empty with
+                tap_self = true
+              ; requires = Compare (Controller_hand_size, Ge, Const 7)
+              }
+            (Core (draw 1))
+        ]
+  ; creature
+      "Baral and Kari Zev"
+      [ "Human" ]
+      ~extra_keywords:[ First_strike; Menace ]
+      ~triggers:
+        [ trig
+            ~label:"Cast a lesser spell or create First Mate Ragavan"
+            ~condition:
+              (Enabled (Compare (Instants_sorceries_cast_this_turn, Eq, Const 1)))
+            (Trigger_event.cast ~amount:`Mana_value spells)
+            (Core
+               (Sequence
+                  [ cast_now `Hand_sharing_type (Mana_value (Lt, Trigger_amount))
+                  ; If
+                      { cond = Check (Compare (Previous_count, Eq, Const 0))
+                      ; else_ = Nop
+                      ; then_ =
+                          Sequence
+                            [ Create_token
+                                { who = Controller
+                                ; tokens = `Legendary first_mate
+                                ; count = Const 1
+                                }
+                            ; this_turn Previous_permanents [ Add_keyword Haste ]
+                            ]
+                      }
+                  ]))
+        ]
+  ; creature
+      "Knuckles the Echidna"
+      [ "Echidna"; "Warrior" ]
+      ~extra_keywords:[ Double_strike; Trample; Haste ]
+      ~triggers:
+        [ trig
+            ~label:"Create a Treasure"
+            (Deals_damage
+               { pattern = To_player_from_group owned_creatures
+               ; kind = Combat
+               ; exact_amount = None
+               })
+            (Core treasure)
+        ; trig
+            ~label:"Treasure Hunter"
+            ~condition:
+              (Check (Compare (Count_objects (yours (Has_type Artifact)), Ge, Const 30)))
+            (Step_begins (Upkeep, You))
+            (Core (Win_game Controller))
+        ]
+  ; visit
+      "Hall of Mirrors"
+      (Create_copy
+         { who = Controller
+         ; copy =
+             `Onto_others
+               (`Creature (Controlled_by You), owned_creatures, Until_end_of_turn)
+         ; tapped = false
+         ; nonlegendary = true
+         ; base_pt = None
+         })
+  ; visit
+      "Swinging Ship"
+      (Extra
+         (`After_first_combat
+           ( "Untap creatures that attacked this turn"
+           , untap (Matching (And [ Has_type Creature; Attacked_this_turn ])) )))
+  ; card
+      "Tunnel of Love"
+      ~subtypes:[ Attraction ]
+      ~triggers:
+        [ trig
+            ~label:"Visit — Tunnel of Love"
+            (Object_action (`Visit, Self))
+            (Special Tunnel_of_love)
+        ]
+  ; creature
+      "Myra the Magnificent"
+      [ "Human"; "Performer" ]
+      ~triggers:
+        [ trig
+            ~label:"Open an Attraction"
+            (Trigger_event.cast ~origin:(`From Hand) spells)
+            (Core open_ride)
+        ]
+      ~activated:
+        [ act
+            ~label:"Exile a spell and put a midway counter on an Attraction"
+            ~cost:{ Activation_cost.empty with mana = mc ~x_count:1 []; tap_self = true }
+            (Core
+               (Sequence
+                  [ Move_object
+                      (Exile_card (`Own_gy_card (And [ spells; Mana_value (Eq, X) ])))
+                  ; Schedule_delayed_trigger
+                      { event =
+                          Visit_chosen
+                            ( yours
+                                (And [ Has_subtype Attraction; Not (Has_counter midway) ])
+                            , midway )
+                      ; whose = You
+                      ; controller = Controller
+                      ; source_zone = Some Battlefield
+                      ; label = "Copy the exiled card"
+                      ; body = cast_now `Copies_of_linked spells
+                      }
+                  ]))
+        ]
+  ; visit
+      "Storybook Ride"
+      (Sequence
+         [ Exile_impulse
+             { count = Visits_this_turn
+             ; duration = Some Until_end_of_turn
+             ; free_cast = false
+             }
+         ; delayed_move
+             ~if_present:true
+             ~whose:Any
+             ~zone:Exile
+             ~label:"Put the remaining cards on the bottom"
+             `Bottom
+         ])
+  ; visit
+      "Haunted House"
+      (Sequence
+         [ Move_object
+             (Reanimate { target = `Own_gy_permanent (Has_type Creature); tapped = false })
+         ; Apply_continuous
+             { target = Previous_permanents
+             ; mods = [ Add_keyword Haste ]
+             ; duration = Permanent_indefinite
+             }
+         ; delayed_move
+             ~whose:You
+             ~zone:Battlefield
+             ~label:"Exile the returned creature"
+             `Exile
+         ])
+  ; spell
+      "Mizzix's Mastery"
+      ~alt_costs:
+        [ overload
+            (mc ~generic:5 [ R; R; R ])
+            (Core
+               (mastery (move_matching ~from_zone:(`Graveyards Controller) spells Exile)))
+        ]
+      (mastery (Move_object (Exile_card (`Own_gy_card spells))))
+  ; spell
+      "Rise and Shine"
+      ~alt_costs:
+        [ overload
+            (mc ~generic:4 [ U; U ])
+            (Core (animate (Matching noncreature_artifact)))
+        ]
+      (animate (Target (`Permanent noncreature_artifact)))
+  ; creature
+      "Bamboozling Beeble"
+      [ "Beeble" ]
+      ~extra_keywords:[ Protection_from_creature_type "Robot" ]
+      ~activated:
+        [ act
+            ~label:"Choose a die to ignore on the next roll"
+            ~cost:{ Activation_cost.empty with mana = mc ~generic:1 []; tap_self = true }
+            (Core (Randomize (`Next_ignore player)))
+        ]
+  ; card
+      "Barbarian Class"
+      ~subtypes:[ Class ]
+      ~statics:
+        [ advantage
+        ; grant
+            ~cond:(Compare (Source_level, Ge, Const 3))
+            owned_creatures
+            [ Add_keyword Haste ]
+        ]
+      ~activated:[ level (mc ~generic:1 [ R ]) 2; level (mc ~generic:2 [ R ]) 3 ]
+      ~triggers:
+        [ on_roll
+            ~condition:(Enabled (Compare (Source_level, Ge, Const 2)))
+            "Grant +2/+0 and menace"
+            (this_turn your_target [ Modify_pt (Const 2, Const 0); Add_keyword Menace ])
+        ]
+  ; base_def
+      ~coverage:sticker
+      "Command Performance"
+      ~spell:
+        (resolves
+           (modal
+              2
+              "Choose two"
+              [ "Open an Attraction", open_ride
+              ; "Roll to visit your Attractions", Randomize `Visit
+              ; "Get two tickets", Counters (On_player (Controller, `Ticket), Const 2)
+              ; "Put a sticker on a nonland permanent you own (not modeled)", Nop
+              ]))
+  ; creature
+      "Monitor Monitor"
+      [ "Human"; "Employee" ]
+      ~statics:[ Replace (`Reroll (mc ~generic:1 [])) ]
+      ~triggers:[ etb "Open an Attraction" open_ride ]
+  ; creature "Pixie Guide" [ "Faerie" ] ~extra_keywords:[ Flying ] ~statics:[ advantage ]
+  ; creature
+      "Vedalken Squirrel-Whacker"
+      [ "Vedalken"; "Guest" ]
+      ~statics:[ Entry (Roll_base_pt 6); Replace (`Exchange_base_pt 6) ]
+  ; creature
+      "Wyll, Blade of Frontiers"
+      [ "Human"; "Warlock" ]
+      ~statics:[ advantage ]
+      ~triggers:
+        [ on_roll "Put a +1/+1 counter on this creature" (add_counters Plus_one (Const 1))
+        ]
+  ; visit
+      "Balloon Stand"
+      (modal
+         1
+         "Choose one"
+         [ ( "Create a Balloon"
+           , create_token (token ~keywords:[ Flying ] [ "Balloon" ] [ R ] 1 1) )
+         ; ( "Sacrifice a Balloon to give target creature flying"
+           , Sequence
+               [ Choose_cards
+                   { who = Controller
+                   ; from_zone = `Battlefield
+                   ; filter = Has_subtype (Creature_type "Balloon")
+                   ; min = 1
+                   ; max = Some 1
+                   ; destination = `Sacrifice
+                   ; prompt = "Sacrifice a Balloon"
+                   ; decline = None
+                   }
+               ; when_at_least
+                   Previous_count
+                   1
+                   (this_turn (Target creature_target) [ Add_keyword Flying ])
+               ] )
+         ])
+  ; visit
+      "Bounce Chamber"
+      (Choose_cards
+         { who = Controller
+         ; from_zone = `Battlefield
+         ; filter = And [ foe_creatures; Toughness (Eq, Least_toughness foe_creatures) ]
+         ; min = 1
+         ; max = Some 1
+         ; destination = `Hand
+         ; prompt = "Return a creature with the lowest toughness"
+         ; decline = None
+         })
+  ; visit
+      "Bumper Cars"
+      (this_turn (Target creature_target) [ Grant_ability Must_be_blocked ])
+  ; visit
+      "Clown Extruder"
+      (create_token (token ~types:[ Artifact; Creature ] [ "Clown"; "Robot" ] [ W ] 1 1))
+  ; visit "Concession Stand" (create_token Token_spec.food)
+  ; visit ~coverage:sticker "Costume Shop" Nop
+  ; visit
+      "Drop Tower"
+      (Apply_continuous
+         { target = Target creature_target
+         ; mods = [ Add_keyword Flying ]
+         ; duration = Until_end_of_turn_or_roll 1
+         })
+  ; visit
+      "Ferris Wheel"
+      (Set_status
+         { target = Target (`Creature (Not Phased_by_source))
+         ; action = `Phase_until_visit 3
+         ; up_to = None
+         })
+  ; visit
+      "Foam Weapons Kiosk"
+      (Sequence
+         [ add_counters ~target:your_target Plus_one (Const 1)
+         ; this_turn your_target [ Add_keyword Vigilance ]
+         ])
+  ; visit "Fortune Teller" (Look_at (Scry 1))
+  ; visit "Information Booth" (draw 1)
+  ; visit "Kiddie Coaster" (pump 1)
+  ; visit
+      "Merry-Go-Round"
+      (this_turn
+         (Matching (And [ owned_creatures; Power (Le, Const 2) ]))
+         [ Add_keyword Horsemanship ])
+  ; visit
+      "Pick-a-Beeble"
+      (Sequence
+         [ Randomize (`Die 6)
+         ; add_counters luck Previous_count
+         ; treasure
+         ; when_at_least
+             (Source_counters luck)
+             6
+             (Sequence
+                [ create_token ~count:(Const 2) Token_spec.treasure
+                ; Move_object (Source (`Battlefield, `Sacrifice))
+                ; open_ride
+                ])
+         ])
+  ; visit "Roller Coaster" (pump 2)
+  ; visit
+      "Spinny Ride"
+      (Set_status
+         { target = Target (`Creature (Controlled_by Opponent))
+         ; action = `Tap
+         ; up_to = None
+         })
+  ; visit
+      "Trash Bin"
+      (Sequence
+         [ Mill (Controller, Const 2); Move_object (Random_card `Graveyard_to_hand) ])
+  ; spell
+      "Abrade"
+      (modal
+         1
+         "Choose one"
+         [ "Deal 3 damage to target creature", damage_creature 3
+         ; "Destroy target artifact", destroy_artifact
+         ])
+  ; spell "Burning Wish" (wish Sorcery "Reveal a sorcery from your wishboard?")
+  ; spell "Cunning Wish" (wish Instant "Reveal an instant from your wishboard?")
+  ; spell ~alt_costs:[ Free_if_commander ] "Deflecting Swat" (Redirect `Any)
+  ; spell
+      "Gamble"
+      (Sequence
+         [ search ~shuffle:false ~reveal:false Any Hand
+         ; Move_object (Random_card `Discard)
+         ; Randomize `Shuffle
+         ])
+  ; creature
+      "Guttersnipe"
+      [ "Goblin"; "Shaman" ]
+      ~triggers:[ on_spell "Deal 2 to each opponent" (opponents 2) ]
+  ; spell
+      "Izzet Charm"
+      (modal
+         1
+         "Choose one"
+         [ ( "Counter a noncreature spell unless its controller pays {2}"
+           , counter ~unless_pay:(Const 2) (`Spell (Not (Has_type Creature))) )
+         ; "Deal 2 damage to target creature", damage_creature 2
+         ; "Draw two cards, then discard two cards", loot Controller
+         ])
+  ; creature
+      "Niv-Mizzet, Parun"
+      [ "Dragon"; "Wizard" ]
+      ~extra_keywords:[ Flying ]
+      ~statics:[ Cant_be_countered Self ]
+      ~triggers:
+        [ trig
+            ~label:"Deal 1 damage to any target"
+            (Draw_card (You, None))
+            (Core (damage 1))
+        ; trig
+            ~label:"Draw a card"
+            (Trigger_event.cast ~caster:Any spells)
+            (Core (draw 1))
+        ]
+  ; spell
+      "Prismari Command"
+      (modal
+         2
+         "Choose two"
+         [ "Deal 2 damage to any target", damage 2
+         ; "Target player draws two, then discards two", loot player
+         ; ( "Target player creates a Treasure"
+           , create_token ~who:player Token_spec.treasure )
+         ; "Destroy target artifact", destroy_artifact
+         ])
+  ; card
+      "Scorched Geyser"
+      ~subtypes:[ Basic Island; Basic Mountain ]
+      ~land_etb:Untapped_if_two_or_more_basic_lands
+      ~mana_abilities:[ Simple_colors [ U; R ] ]
+  ; spell
+      "See the Truth"
+      (If { cond = Cast_outside_hand; then_ = select 3 3; else_ = select 3 1 })
+  ; spell "Seething Song" (ritual 5)
+  ; rummage "Seize the Spoils" 1
+  ; spell "Serum Visions" (Sequence [ draw 1; Look_at (Scry 2) ])
+  ; spell
+      "Snap"
+      (Sequence
+         [ Move_object (Bounce creature_target)
+         ; Set_status
+             { target = Matching (Has_type Land); action = `Untap; up_to = Some 2 }
+         ])
+  ; spell "Solve the Equation" (search spells Hand)
+  ; card
+      "Staff of the Flame Magus"
+      ~triggers:
+        [ trig ~label:"Gain 1 life" (Trigger_event.cast (Has_color R)) gain
+        ; trig
+            ~label:"Gain 1 life"
+            (Trigger_event.enters ~controller:You (Has_basic_land_type Mountain))
+            gain
+        ]
+  ; creature
+      "Talrand, Sky Summoner"
+      [ "Merfolk"; "Wizard" ]
+      ~triggers:
+        [ on_spell
+            "Create a Drake"
+            (create_token (token ~keywords:[ Flying ] [ "Drake" ] [ U ] 2 2))
+        ]
+  ; card
+      "Temple of Epiphany"
+      ~land_etb:Always_tapped
+      ~mana_abilities:[ Simple_colors [ U; R ] ]
+      ~triggers:[ etb "Scry 1" (Look_at (Scry 1)) ]
+  ; card
+      "Thousand-Year Storm"
+      ~triggers:
+        [ trig
+            ~label:"Copy for each earlier instant or sorcery"
+            (Trigger_event.cast ~amount:`Earlier_instants_sorceries spells)
+            (Core (Copy_spell { spell = `Event_spell; count = Trigger_amount }))
+        ]
+  ; rummage "Thrill of Possibility" 0
+  ; rummage "Unexpected Windfall" 2
+  ; spell
+      "Windfall"
+      (Sequence
+         [ Discard { who = Each Any; count = Recipient_hand_size; filter = Any }
+         ; Draw (Each Any, Previous_max_count)
+         ])
+  ; creature
+      "Young Pyromancer"
+      [ "Human"; "Shaman" ]
+      ~triggers:
+        [ on_spell "Create an Elemental" (create_token (token [ "Elemental" ] [ R ] 1 1))
+        ]
+  ; rummage "Big Score" 2
+  ; spell "Boltwave" (opponents 3)
+  ; spell
+      "Brass's Bounty"
+      (create_token ~count:(Count_objects (yours (Has_type Land))) Token_spec.treasure)
+  ; spell "Capture of Jingzhou" extra_turn
+  ; spell "Dramatic Reversal" (untap (Matching (yours (Not (Has_type Land)))))
+  ; card
+      "Elemental Eruption"
+      ~extra_keywords:[ Storm ]
+      ~spell:
+        (resolves
+           (create_token
+              (token ~keywords:[ Flying; Prowess ] [ "Dragon"; "Elemental" ] [ R ] 4 4)))
+  ; spell
+      "Flow State"
+      (If
+         { cond = Graveyard_contains (Has_type Instant)
+         ; then_ =
+             If
+               { cond = Graveyard_contains (Has_type Sorcery)
+               ; then_ = select 3 2
+               ; else_ = select 3 1
+               }
+         ; else_ = select 3 1
+         })
+  ; spell "Mystical Tutor" (search spells Library)
+  ; rummage "Pirate's Pillage" 2
+  ; spell "Pyretic Ritual" (ritual 3)
+  ; spell
+      "Stitch in Time"
+      (Sequence
+         [ Randomize `Coin
+         ; If
+             { cond = Check (Compare (Previous_count, Eq, Const 1))
+             ; then_ = extra_turn
+             ; else_ = Nop
+             }
+         ])
+  ; spell "Stock Up" (select 5 2)
+  ; spell ~alt_costs:[ Flashback (mc ~generic:2 [ R ]) ] "Strike It Rich" treasure
+  ; spell "Temporal Manipulation" extra_turn
+  ; card
+      "Thoughtcast"
+      ~extra_keywords:[ Affinity_for_artifacts ]
+      ~spell:(resolves (draw 2))
+  ; spell "Time Warp" (Extra (`Turn player))
+  ; (let filter = Object_filter.And [ Has_type Artifact; Controlled_by Opponent ] in
+     spell
+       ~alt_costs:
+         [ overload
+             (mc ~generic:4 [ R ])
+             (Core (move_matching filter (Destroy { cant_regenerate = false })))
+         ]
+       "Vandalblast"
+       (destroy (`Permanent filter)))
+  ]
+;;
+
 let all_card_defs : Card_def.t list =
   let open Card.Color in
   [ (* ==================== LANDS ==================== *)
@@ -6502,7 +7376,7 @@ let all_card_defs : Card_def.t list =
         [ act
             ~label:"Exile top card"
             ~cost:{ Activation_cost.empty with tap_self = true; pay_life = 1 }
-            (Core (Exile_impulse { count = 1; duration = None; free_cast = false }))
+            (Core (Exile_impulse { count = Const 1; duration = None; free_cast = false }))
         ]
   ; base_def
       ~coverage:Full
@@ -7060,7 +7934,9 @@ let all_card_defs : Card_def.t list =
             ~label:"Enclave"
             ~condition:(Chosen_mode 1)
             (Trigger_event.attacks ~player:Opponent ~defending:You ())
-            (Core (Add_player_counters (Each Affected_player, `Rad, Scale (2, Trigger_amount))))
+            (Core
+               (Counters
+                  (On_player (Each Affected_player, `Rad), Scale (2, Trigger_amount))))
         ]
   ; base_def
       ~coverage:Full
@@ -7316,7 +8192,11 @@ let all_card_defs : Card_def.t list =
                    ~label:"Discard a card to exile two"
                    ~cost:{ Activation_cost.empty with discard_card = true }
                    (Core
-                      (Exile_impulse { count = 2; duration = Some Until_end_of_turn; free_cast = false }))
+                      (Exile_impulse
+                         { count = Const 2
+                         ; duration = Some Until_end_of_turn
+                         ; free_cast = false
+                         }))
                ]
            })
       ~triggers:
@@ -8330,7 +9210,11 @@ let all_card_defs : Card_def.t list =
             (Core
                (Sequence
                   [ Randomize `Shuffle
-                  ; Exile_impulse { count = 1; duration = Some Until_end_of_turn; free_cast = true }
+                  ; Exile_impulse
+                      { count = Const 1
+                      ; duration = Some Until_end_of_turn
+                      ; free_cast = true
+                      }
                   ]))
         ; act
             ~label:"Tap an artifact: Add {U}"
@@ -8847,7 +9731,7 @@ let all_card_defs : Card_def.t list =
                   [ "Destroy target artifact", destroy (`Permanent (Object_filter.Has_type Artifact))
                   ; ( "One or two target creatures can't block this turn"
                     , this_turn (One_or_two (`Creature Object_filter.Any)) [ Cant_block ] )
-                  ; "Redirect target spell/ability", Redirect
+                  ; "Redirect target spell/ability", Redirect `Single
                   ]
               }))
     (* Back face verified via Scryfall ZNR #174:
@@ -9035,7 +9919,11 @@ let all_card_defs : Card_def.t list =
                         ; retention = Until_step_end
                         } )
                   ; ( "Exile top 3 (playable this turn)"
-                    , Exile_impulse { count = 3; duration = Some Until_end_of_turn; free_cast = false } )
+                    , Exile_impulse
+                        { count = Const 3
+                        ; duration = Some Until_end_of_turn
+                        ; free_cast = false
+                        } )
                   ]
               }))
   ; base_def ~coverage:Full "Minds Aglow" ~spell:(Resolve (Special Minds_aglow))
@@ -9074,7 +9962,11 @@ let all_card_defs : Card_def.t list =
       "Reckless Impulse"
       ~spell:
         (resolves
-           (Exile_impulse { count = 2; duration = Some Until_end_of_next_turn; free_cast = false }))
+           (Exile_impulse
+              { count = Const 2
+              ; duration = Some Until_end_of_next_turn
+              ; free_cast = false
+              }))
   ; base_def
       ~coverage:Full
       "Revival"
@@ -9131,7 +10023,10 @@ let all_card_defs : Card_def.t list =
       ~faces:(mana_land_face "Sea Gate, Reborn" U `Pay_three)
       ~spell:
         (resolves
-           (Sequence [ Draw (Controller, Add (Controller_hand_size, Const 1)); Set_max_hand_size { limit = None; emblem = false } ]))
+           (Sequence
+              [ Draw (Controller, Add (Controller_hand_size, Const 1))
+              ; Player_rule (`Max_hand_size (None, false))
+              ]))
   ; base_def
       ~coverage:Full
       "Sign in Blood"
@@ -9197,11 +10092,16 @@ let all_card_defs : Card_def.t list =
       "Wrenn's Resolve"
       ~spell:
         (resolves
-           (Exile_impulse { count = 2; duration = Some Until_end_of_next_turn; free_cast = false }))
+           (Exile_impulse
+              { count = Const 2
+              ; duration = Some Until_end_of_next_turn
+              ; free_cast = false
+              }))
   ]
   @ guild_deck_defs
   @ investigation_defs
   @ spellcraft_defs
+  @ circus_defs
 ;;
 
 let normalize_name (name : string) : string =
@@ -9285,6 +10185,22 @@ let lookup_by_name ?extra_defs (name : string) : Card_def.t option =
     (match extra_defs with
      | None -> None
      | Some extra -> lookup_in_extra extra name)
+;;
+
+let uses_wishboard name =
+  let rec uses (body : Core_effect.t) =
+    match body with
+    | Choose_cards { from_zone = `Wishboard; _ } -> true
+    | Sequence bodies -> List.exists bodies ~f:uses
+    | May body -> uses body
+    | Choose_in_turn { choices = modes; _ } | Modal { modes; _ } ->
+      List.exists modes ~f:(fun (_, body) -> uses body)
+    | If { then_; else_; _ } -> uses then_ || uses else_
+    | _ -> false
+  in
+  match lookup_by_name name with
+  | Some { spell = Resolve (Core body); _ } -> uses body
+  | _ -> false
 ;;
 
 let has_builtin (name : string) : bool = Option.is_some (lookup_builtin_by_name name)

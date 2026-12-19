@@ -1080,7 +1080,7 @@ export const App: React.FC = () => {
     ]);
     return priorityChoices.filter(
       (c) =>
-        (c.kind[0] === 'Play_land' || c.kind[0] === 'Cast_spell') &&
+        c.kind[0] !== 'Pass' &&
         !directIds.has(c.kind[1].card_id),
     );
   }, [isRulesActive, selfPlayer, priorityChoices]);
@@ -1116,7 +1116,7 @@ export const App: React.FC = () => {
     if (choices.length > 1) return true;
     if (choices.length === 1) {
       const only = choices[0];
-      return only.kind[0] === 'Cast_spell' && only.kind[1].target !== null;
+      return only.kind[0] === 'Special_action' || (only.kind[0] === 'Cast_spell' && only.kind[1].target !== null);
     }
     return false;
   }, []);
@@ -1184,8 +1184,7 @@ export const App: React.FC = () => {
       if (isPlayable) {
         const matching = priorityChoices.filter(
           (c) =>
-            (c.kind[0] === 'Play_land' && c.kind[1].card_id === obj.id) ||
-            (c.kind[0] === 'Cast_spell' && c.kind[1].card_id === obj.id),
+            c.kind[0] !== 'Pass' && c.kind[1].card_id === obj.id,
         );
         if (matching.length === 0) {
           showToast('No legal play available for that card right now.');
@@ -3504,6 +3503,7 @@ export const App: React.FC = () => {
       {detailsPlayer && view && (
         <PlayerDetailsModal
           player={detailsPlayer}
+          wishboard={rulesPlayerMetaBySeat.get(detailsPlayer.seat)?.wishboard}
           allPlayers={view.players}
           catalog={catalog}
           canEdit={mySeat !== null && !isRulesLocked}

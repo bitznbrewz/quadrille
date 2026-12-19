@@ -193,7 +193,7 @@ let search_game ?(count = 2) ?(to_top = false) to_zone =
                 ; tapped = false
                 ; count
                 ; reveal = true
-                ; optional = false; shuffle = true
+                ; optional = false; shuffle = true; by_controller = false
                 }))
     }
   in

@@ -25,6 +25,7 @@ val payable_life : player_state -> int
 
 val solve_mana_cost
   :  ?sources:Cr_mana.Mana_source.t list
+  -> ?leave_open:Card.Color.t list
   -> t
   -> Seat.t
   -> Cr_mana_cost.t

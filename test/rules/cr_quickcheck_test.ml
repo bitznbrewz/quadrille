@@ -280,19 +280,19 @@ let synthesize_legal_priority
     List.filter indexed ~f:(fun (_, c) ->
       match c with
       | Action.Legal_choice.Play_land _ -> true
-      | Pass | Cast_spell _ -> false)
+      | Pass | Cast_spell _ | Special_action _ -> false)
   in
   let spells =
     List.filter indexed ~f:(fun (_, c) ->
       match c with
       | Action.Legal_choice.Cast_spell _ -> true
-      | Pass | Play_land _ -> false)
+      | Pass | Play_land _ | Special_action _ -> false)
   in
   let non_pass =
     List.filter indexed ~f:(fun (_, c) ->
       match c with
       | Action.Legal_choice.Pass -> false
-      | Play_land _ | Cast_spell _ -> true)
+      | Play_land _ | Cast_spell _ | Special_action _ -> true)
   in
   let choose_from ~pick pool fallback =
     match pick_mod pool pick with

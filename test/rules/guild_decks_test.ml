@@ -106,7 +106,7 @@ let game commander =
         | G -> "Forest"
       in
       let mainboard = List.init 99 ~f:(fun _ -> mk_card ~types:[ Land ] basic_land) in
-      seat, { Deck.name; commander; partner = None; mainboard; primer = "" })
+      seat, { Deck.name; commander; partner = None; attractions = []; wishboard = []; mainboard; primer = "" })
   in
   let t = make_test_engine ~seed:2434 ~decks () in
   Cr_engine.set_check_invariants t true;

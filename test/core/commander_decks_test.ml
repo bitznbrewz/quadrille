@@ -23,7 +23,11 @@ let%test_unit "each shipped deck has one or two commanders, 100 cards and only b
      | [ { quantity = 1; _ } ] | [ { quantity = 1; _ }; { quantity = 1; _ } ] -> ()
      | _ -> fail "expected one or two commanders");
     if not (List.is_empty deck.warnings) then fail (String.concat ~sep:", " deck.warnings);
-    if not (List.is_empty deck.sideboard) then fail "unexpected sideboard";
+    let expected_auxiliary = if String.equal name "circus_of_value.txt" then 22, 23 else 0, 0 in
+    if not (Poly.equal expected_auxiliary (List.length deck.attractions, List.length deck.sideboard))
+    then fail "unexpected Attraction deck or sideboard";
+    List.iter (deck.attractions @ deck.sideboard) ~f:(fun entry ->
+      if entry.quantity <> 1 then fail ("expected singleton " ^ entry.name));
     if Decklist.mainboard_count deck <> 100 - List.length deck.commanders || Decklist.total_cards deck <> 100
     then fail "expected 100 cards including commanders";
     Decklist.expanded_names deck

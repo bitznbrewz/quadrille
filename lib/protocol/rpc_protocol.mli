@@ -82,7 +82,8 @@ end
     stays at v2. [join_seat_rpc] v3 includes public announcements and additional
     targets in the seat view. Version 4 tracks casts and damage separately for each
     commander and includes emblems. Version 5 adds prepared spells to battlefield
-    views. Clients with older response layouts fail with a
+    views. Version 6 adds auxiliary deck counts, Visit results and object status to
+    the seat view. Clients with older response layouts fail with a
     version error. Bump this version whenever [Server_message.t] changes. *)
 val join_seat_rpc
   : ( Seat.t option * string

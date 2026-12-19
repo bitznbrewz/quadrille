@@ -47,6 +47,8 @@ let is_engine_gameplay_payload : Event.Payload.t -> bool = function
   | Stack_countered _
   | Stack_countered_with_source _
   | Sacrifice_cost_announced _
+  | Card_foretold _ | Card_suspended _
+  | Dice_rolled _
   | Combat_declared _
   | Blockers_declared _
   | Combat_damage_dealt _

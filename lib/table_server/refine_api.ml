@@ -333,11 +333,16 @@ let decklist_of_preset (preset : Bot_decks.Preset.t) : (Decklist.t, string) Resu
           ~metadata:(metadata_of_oracle c)
           ())
     in
+    let auxiliary cards =
+      List.map cards ~f:(fun (card : Quadrille_protocol.Card.Oracle_card.t) ->
+        Decklist.Entry.make ~name:card.name ~metadata:(metadata_of_oracle card) ())
+    in
     Ok
       { Decklist.name = deck.name
       ; commanders = List.map (Quadrille_rules.Deck.commanders deck) ~f:cmd_entry
       ; mainboard
-      ; sideboard = []
+      ; attractions = auxiliary deck.attractions
+      ; sideboard = auxiliary deck.wishboard
       ; primer = (if String.is_empty (String.strip deck.primer) then None else Some deck.primer)
       ; warnings = []
       }

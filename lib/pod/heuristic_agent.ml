@@ -72,6 +72,8 @@ let score_choice (view : View.Seat_view.t) (persona : Persona.t) (choice : Actio
   match choice with
   | Pass -> 0
   | Play_land _ -> 100
+  | Special_action { action = `Suspend _; _ } -> 55
+  | Special_action { action = `Foretell; _ } -> 30
   | Cast_spell { card_name; from_command_zone; effective_mana_value; target; _ } ->
     let my_creatures =
       List.count view.battlefield ~f:(fun p ->

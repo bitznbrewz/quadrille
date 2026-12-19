@@ -16,5 +16,6 @@
 (cram
  (deps
   ../../bin/main.exe
+  ../../decks/circus_of_value.txt
   ../../data/playgroup_pod.json
   ../../catalogs/edh_staples.sexp))

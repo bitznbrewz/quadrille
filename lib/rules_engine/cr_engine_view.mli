@@ -62,6 +62,17 @@ module Inspect : sig
   val hand : t -> Seat.t -> Cr_object.t list
   val visible_library_top : t -> Seat.t -> Cr_object.t option
   val library : t -> Seat.t -> Cr_object.t list
+  val attraction_deck : t -> Seat.t -> Cr_object.t list
+  val junkyard : t -> Seat.t -> Cr_object.t list
+  val wishboard : t -> Seat.t -> Cr_object.t list
+  val level : t -> Cr_object.t -> int
+  val object_status : t -> Cr_object.t -> Quadrille_core.Rules_view.object_status option
+  val player_status : t -> Seat.t -> Quadrille_core.Rules_view.player_status option
+  val visit_links : t -> Cr_object.t -> Cr_object.t list
+  val visits_this_turn : t -> Seat.t -> int
+  val ring_level : t -> Seat.t -> int
+  val ring_bearer : t -> Seat.t -> Cr_object.t option
+  val tickets : t -> Seat.t -> int
   val graveyard : t -> Seat.t -> Cr_object.t list
   val exile : t -> Seat.t -> Cr_object.t list
   val command_zone : t -> Seat.t -> Cr_object.t list

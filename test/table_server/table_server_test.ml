@@ -984,7 +984,7 @@ let%expect_test "exact JSON wire format shapes for frontend cross-check" =
     Server_msg.View keys: version, can_undo, ack_seq, catalog_reset, card_catalog, log_reset, view, log, events
     Card_catalog_entry keys: card_id, card
     Card_face keys: name, image_uri, image_uri_small, image_uri_large, art_crop_uri, type_line, mana_cost, oracle_text, power, toughness, loyalty
-    Visible_object keys: id, card_id, card, owner, controller, zone, tapped, prepared_spell, does_not_untap, face_down, active_face, flipped, counters, attached_to, note, position, z_index, hand_index, stack_count, is_commander, revealed_to_all, revealed_to_seats
+    Visible_object keys: id, card_id, card, owner, controller, zone, tapped, prepared_spell, rules_status, does_not_untap, face_down, active_face, flipped, counters, attached_to, note, position, z_index, hand_index, stack_count, is_commander, revealed_to_all, revealed_to_seats
     Visible_stack_item keys: id, controller, kind, card_id, card, label, targets
     Sample events JSON: [["Moved",{"object_id":2,"old_object_id":2,"from_zone":["Hand",0],"to_zone":["Stack"],"seat":0}],["Spell_cast",{"stack_item_id":1,"object_id":2,"seat":0,"label":"Grizzly Bears","targets":[["Player",1]]}],["Arrow_added",{"arrow":{"source":["Stack_item",1],"target":["Player",1]}}],["Priority_changed",{"priority":0}]]
     Client_cmd: ["Command",{"seq":1,"command":["Move_positions",{"moves":[[1,{"x":2.5,"y":1.0}]]}]}]

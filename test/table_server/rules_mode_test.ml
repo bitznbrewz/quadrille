@@ -2567,7 +2567,7 @@ let%test_unit "Strict readiness, direct start and fill reject the selected deck 
         in
         let host = List.hd_exn (state ()).seats_readiness in
         assert (not (state ()).can_start && not host.deck_valid);
-        let names = [ "Abrade"; "Phyrexian Obliterator"; "Prosper, Tome-Bound"; "Scrap Mastery" ] in
+        let names = [ "Phyrexian Obliterator"; "Prosper, Tome-Bound"; "Scrap Mastery" ] in
         [%test_eq: string list]
           (List.sort (Option.value_exn host.coverage).missing_rules_cards ~compare:String.compare)
           names;

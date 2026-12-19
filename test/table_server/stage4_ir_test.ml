@@ -60,7 +60,7 @@ let index ?target choices (obj : Cr_object.t) =
         (Ids.Card_instance_id.equal card_id obj.id
          && Option.equal Action.Target.equal selected target)
         index
-    | Pass | Play_land _ -> None)
+    | Pass | Play_land _ | Special_action _ -> None)
 ;;
 
 let cast ?target t obj =
@@ -565,7 +565,7 @@ let%test_unit "CR 614.12. A compiled entry mode and an independent life payment 
       let index =
         List.findi_exn choices ~f:(fun _ -> function
           | Play_land { card_id; _ } -> Ids.Card_instance_id.equal card_id obj.id
-          | Pass | Cast_spell _ -> false)
+          | Pass | Cast_spell _ | Special_action _ -> false)
         |> fst
       in
       let act a = Cr_engine.apply_action t seat a |> Result.ok_or_failwith in
@@ -666,4 +666,37 @@ let%test_unit "A compiled prepare face casts from the battlefield, copies on a p
   (* Kicker applies to the original and both copies. Only the prepared cast originated in
      exile and spent a green mana. *)
   [%test_eq: int] (40 + (3 * 2) + 3 + 5) (I.life t Seat_0)
+;;
+
+let%test_unit "A compiled roll trigger sees the final die and the player who rolled" =
+  let house = card ~type_line:"Enchantment — Class" "Festival School" in
+  let prize = instant "Try the Big Wheel" in
+  let t =
+    game
+      [ compile
+          house
+          {|{"statics":[{"kind":"ignore_lowest"}],
+             "triggers":[{"event":{"kind":"roll","player":"you"},
+               "condition":{"enabled":{"compare":["source_level","ge",1]}},
+               "effect":{"kind":"add_player_counters","counter":"ticket",
+                         "who":{"each":"affected_player"},"count":"trigger_amount"}}]}|}
+      ; compile
+          prize
+          {|{"spell":{"kind":"sequence","effects":[{"kind":"open_attraction"},
+                                                    {"kind":"roll_to_visit"}]}}|}
+      ]
+  in
+  ignore (put t house : Cr_object.t);
+  cast t (in_hand t prize);
+  let rolls =
+    List.filter_map (Cr_engine.events t) ~f:(fun e ->
+      match e.payload with
+      | Dice_rolled { visit = true; rolls = [ a; b ]; result; _ } -> Some (a, b, result)
+      | _ -> None)
+  in
+  let a, b, result = List.hd_exn rolls in
+  [%test_eq: int] 1 (List.length rolls);
+  [%test_eq: int] (Int.max a b) result;
+  [%test_eq: int] result (I.tickets t Seat_0);
+  [%test_eq: int] 0 (I.tickets t Seat_1)
 ;;

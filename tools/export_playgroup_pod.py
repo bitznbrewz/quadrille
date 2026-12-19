@@ -68,18 +68,25 @@ VALID_TYPES = {
 }
 
 
-def parse_decklist(path: Path) -> tuple[list[str], list[tuple[int, str]]]:
+def parse_decklist(path: Path, *, auxiliary: dict[str, list[tuple[int, str]]] | None = None) -> tuple[list[str], list[tuple[int, str]]]:
     # The deck loader validates pairing and combined color identity with
     # actual Oracle metadata. Retain both names and their physical order.
     commanders: list[str] = []
     cards: list[tuple[int, str]] = []
     in_commander = False
+    destination = cards
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line:
             continue
         if line.startswith("//") or line.endswith(":"):
             section = line.removeprefix("//").strip().rstrip(":").casefold()
+            if section in {"attractions", "sideboard", "wishboard"}:
+                if auxiliary is None:
+                    raise ValueError(f"{path}: unexpected {section} section")
+                destination = auxiliary.setdefault(section, [])
+            elif section in {"deck", "mainboard"}:
+                destination = cards
             in_commander = bool(re.fullmatch(r"commanders?(?:\s*\(\d+\))?", section))
             continue
         m = re.match(r"^(\d+)\s+(.+)$", line)
@@ -94,7 +101,7 @@ def parse_decklist(path: Path) -> tuple[list[str], list[tuple[int, str]]]:
                 raise ValueError(f"{path}: expected one or two distinct commanders, one copy each")
             commanders.append(name)
         else:
-            cards.append((qty, name))
+            destination.append((qty, name))
     if not commanders:
         raise ValueError(f"No commander found in {path}")
     return commanders, cards

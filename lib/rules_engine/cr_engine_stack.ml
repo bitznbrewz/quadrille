@@ -117,6 +117,32 @@ let choose_modes t (item : stack_item) ~header ~min ~max ~presentation modes =
     (Stack_choice (Modes (item, modes, List.map presented ~f:fst)))
 ;;
 
+let rec choose_independent_target t (item : stack_item) (modes : S.modes) first =
+  let label, body = List.nth_exn modes (Bool.to_int (Option.is_some first)) in
+  let rule = Dsl.Effect.target (Core body) in
+  let candidates = candidates_for_item t item rule in
+  match candidates with
+  | [] -> invalid_arg "No remaining legal targets for a chosen mode"
+  | [ target ] -> bind_independent_target t item modes first target
+  | _ ->
+    choose_one t item.controller ("Choose a target — " ^ label)
+      (List.map candidates ~f:(Cr_engine_copies.describe t))
+      (Stack_choice (Independent_target (item, modes, first, candidates)))
+
+and bind_independent_target t item modes first target =
+  match first with
+  | None -> choose_independent_target t item modes (Some target)
+  | Some primary ->
+    let rule = Dsl.Effect.target (Core (snd (List.nth_exn modes 1))) in
+    announce
+      t
+      item.stack_id
+      ~modes
+      ~labels:(List.map modes ~f:fst)
+      ~target:(Some primary)
+      (Additional_targets { rule; targets = [ target ] })
+;;
+
 let choose_mode_targets t (item : stack_item) (modes : S.modes) presented indices =
   let seat = item.controller
   and stack_id = item.stack_id in
@@ -125,6 +151,10 @@ let choose_mode_targets t (item : stack_item) (modes : S.modes) presented indice
     |> List.sort ~compare:Int.compare
     |> List.map ~f:(List.nth_exn modes)
   in
+  if List.length chosen = 2
+     && List.for_all chosen ~f:(fun (_, body) -> Dsl.Effect.has_chosen_target (Core body))
+  then choose_independent_target t item chosen None
+  else
   let prepared = Dsl.Effect.Core (Sequence (List.map chosen ~f:snd)) in
   let target_rule = Dsl.Effect.target prepared in
   let candidates = candidates_for_item t item target_rule in
@@ -134,7 +164,7 @@ let choose_mode_targets t (item : stack_item) (modes : S.modes) presented indice
   match chosen with
   | [ ( _
       , ( Apply_continuous { target = One_or_two _; _ }
-        | Add_counters { target = One_or_two _; _ }
+        | Counters (On_permanents (One_or_two _, _), _)
         | Set_status { target = One_or_two _; _ } ) )
     ] ->
     let ids =
@@ -252,8 +282,8 @@ let announce_cast t (cast : S.cast) =
           })
      : Ids.Event_seq.t);
   fire_spell_cast_triggers t ~caster:seat ~item ~spent:cast.payment.total_mana_spent plan;
-  check_ward_trigger t ~caster:seat ~target ~stack_id;
-  List.iter (additional_targets item.choice) ~f:(fun target ->
+  List.stable_dedup (Option.to_list target @ additional_targets item.choice) ~compare:Action.Target.compare
+  |> List.iter ~f:(fun target ->
     check_ward_trigger t ~caster:seat ~target:(Some target) ~stack_id);
   if t.enable_talk && is_high_leverage_card face ~from_command_zone:from_cz
   then
@@ -322,8 +352,8 @@ let commit_cast t (cast : S.cast) orders =
          if Ids.Stack_item_id.equal item.stack_id stack_id
          then { item with announcements = item.announcements @ [ label ] }
          else item));
-  (match plan.face.kind with
-   | Prepared_spell ->
+  (match plan.face.kind, plan.copy_card with
+   | Prepared_spell, _ | _, true ->
      t.stack <- List.map t.stack ~f:(fun item ->
        match item.kind with
        | Spell { plan; _ } when Ids.Stack_item_id.equal item.stack_id stack_id ->
@@ -386,6 +416,9 @@ let pay_life_or_discard t (cast : S.cast) =
       not (Option.exists cast.retrace_land ~f:(Ids.Card_instance_id.equal id)))
   in
   match cast.extra.life_or_discard, candidates with
+  | None, _ :: _ when cast.extra.discard_required ->
+    choose_one t cast.seat "Additional casting cost" (discard_options t candidates)
+      (Stack_choice (Life_or_discard (cast, candidates, None)))
   | Some life, _ :: _ ->
     let delve_exile = cast.payment.delve_exile in
     let payment =
@@ -519,7 +552,7 @@ let finish_cast_spell t ~seat ~(plan : Dsl.Cast_plan.t) ~leave_open ~sacrifices 
     t.pending_internal_choices <- [];
     let prepared = match selected.kind with Prepared_spell -> true | _ -> false in
     if prepared then set_prepared t obj false
-    else (
+    else if not plan.copy_card then (
       (* CR 702.34a. A graveyard spell can have both permissions. Record
          which one was actually used, even if it was cast for the same cost. *)
       (match plan.alt_cost with
@@ -531,6 +564,8 @@ let finish_cast_spell t ~seat ~(plan : Dsl.Cast_plan.t) ~leave_open ~sacrifices 
       obj.cast_from_hand <- Zone.equal from_zone Hand;
       remove_from_zone t obj;
       obj.zone <- Stack;
+      obj.face_down <- false;
+      obj.counters <- Counter_kind.Map.empty;
       (* A decoded primary face need not share storage with the original.
          Split front faces still supply their own characteristics. *)
       (match selected.kind with
@@ -554,15 +589,18 @@ let finish_cast_spell t ~seat ~(plan : Dsl.Cast_plan.t) ~leave_open ~sacrifices 
           sprintf "Bolas's Citadel, pay %d life" (Cr_mana_cost.mana_value printed)
         | For_mana cost -> "For " ^ Cr_mana_cost.to_string cost
         | Free_if_commander | Without_paying_mana_cost -> "Without paying its mana cost"
+        | Suspend _ -> "Suspend"
+        | Foretell _ -> "Foretell"
         | Flashback _ -> "Flashback"
         | Disguise _ -> "Disguise"
         | Warp _ -> "Warp"
         | Overload _ -> "Overload")
       in
-      List.filter_opt [ Option.some_if prepared "Prepared"; Option.map plan.chosen_x ~f:(sprintf "X = %d"); alternative ]
+      List.filter_opt [ Option.some_if plan.copy_card "Card copy"; Option.some_if prepared "Prepared"; Option.map plan.chosen_x ~f:(sprintf "X = %d"); alternative ]
       @ List.filter_map plan.additional_costs ~f:(function
           | Offspring _ -> Some "Offspring"
           | Kicker _ -> Some "Kicked"
+          | Discard_card -> Some "Discard a card"
           | Retrace_discard_land -> Some "Retrace"
           | Sacrifice_for_reduction _ -> Some (sprintf "Sacrificed %d" (List.length sacrifices))
           | Pay_x_life | Pay_life_or_discard _ -> None)
@@ -579,7 +617,7 @@ let finish_cast_spell t ~seat ~(plan : Dsl.Cast_plan.t) ~leave_open ~sacrifices 
       ; target
       ; choice = No_choice
       ; target_versions = target_versions t target No_choice
-      ; kind = Spell { plan; origin = (if prepared then Cast_copy [] else Cast_card) }
+      ; kind = Spell { plan; origin = (if prepared || plan.copy_card then Cast_copy [] else Cast_card) }
       }
     in
     t.stack <- item :: t.stack;
@@ -621,7 +659,7 @@ let finish_cast_spell t ~seat ~(plan : Dsl.Cast_plan.t) ~leave_open ~sacrifices 
        cards (sprintf "Return up to %d cards from your graveyard" max)
          ~primary:true ~min:0 ~max (spec :> Target_spec.t) (Fn.const true)
      | Core (Apply_continuous { target = One_or_two spec; _ }
-            | Add_counters { target = One_or_two spec; _ }
+            | Counters (On_permanents (One_or_two spec, _), _)
             | Set_status { target = One_or_two spec; _ }), Some (Permanent first) ->
        cards "Choose a second creature, or keep just the first" ~primary:false ~min:0 ~max:1
          (spec :> Target_spec.t) (fun id -> not (Ids.Card_instance_id.equal id first))
@@ -755,7 +793,7 @@ let commit_activation t (activation : S.activation) orders =
       let objects = List.map permanents ~f:(fun card ->
         { card with id = card.id }, Map.find_exn before card.id)
       in
-      Some { Eval_filter.objects; decliners = []; excess_damage = false; count = List.length objects; controller = None; mana_value = 0; power = 0 }
+      Some { Eval_filter.objects; decliners = []; maximum = 0; excess_damage = false; count = List.length objects; controller = None; mana_value = 0; power = 0 }
   in
   if not taps then pay_sacrifices t permanents orders;
   move_cards
@@ -1076,7 +1114,7 @@ let check_targets t (item : stack_item) =
 let trigger_argument t subject =
   match subject with
   | None -> None
-  | Some (Event_spell _) -> None
+  | Some (Event_cards _ | Event_spell _) -> None
   | Some (Event_player seat) -> Some (Action.Target.Player seat)
   | Some (Event_stack_item id) -> Some (Stack_item id)
   | Some (Event_permanent subject) ->
@@ -1137,6 +1175,7 @@ let stack_step t (step : S.step) =
     | Announce_cast cast -> announce_cast t cast
     | Pay_activation (activation, orders) -> commit_activation t activation orders
     | Permanent_entered (controller, plan) -> permanent_entered t controller plan
+    | Offer_copies (player,links) -> Cr_engine_copies.offer_copies t player links
     | Leave_stack (id, adventurer) ->
       let obj = obj_exn t id in
       if Zone.equal obj.zone Stack then
@@ -1462,6 +1501,9 @@ let resume_stack_choice t seat (choice : S.choice) indices =
   | Modes (item, modes, presented) ->
     choose_mode_targets t item modes presented indices;
     Ok ()
+  | Independent_target (item, modes, first, candidates) ->
+    bind_independent_target t item modes first (List.nth_exn candidates (index ()));
+    Ok ()
   | Mode_targets (id, modes, rule, candidates) ->
     announce_targets
       t
@@ -1548,6 +1590,15 @@ let resume_stack_choice t seat (choice : S.choice) indices =
   | Copy_target (state, choices) ->
     Cr_engine_copies.resume t state (List.nth_exn choices (index ()));
     Ok ()
+  | Choose_copy_to_cast (choices, links) ->
+    if index () = 0
+    then Ok ()
+    else (
+      let plan = List.nth_exn choices (index () - 1) in
+      let rest = List.filter links ~f:(fun link -> not (Ids.Card_instance_id.equal link.source_id plan.obj_id)) in
+      Cr_engine_effects.record_cast t;
+      let%map.Result () = start_x_action t ~seat (Cast (plan, [])) in
+      if not (List.is_empty rest) then stack_step t (Offer_copies (seat,rest)))
   | Cast_during_resolution choices ->
     if index () = 0
     then Ok ()

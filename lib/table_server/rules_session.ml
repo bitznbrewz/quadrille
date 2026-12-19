@@ -296,7 +296,7 @@ let playable_card_ids_of_prompt (prompt : P_action.Prompt_kind.t) : int list =
     let seen = Int.Hash_set.create () in
     List.filter_map choices ~f:(function
       | P_action.Legal_choice.Pass -> None
-      | Play_land { card_id; _ } | Cast_spell { card_id; _ } ->
+      | Special_action { card_id; _ } | Play_land { card_id; _ } | Cast_spell { card_id; _ } ->
         let id = P_ids.Card_instance_id.to_int card_id in
         if Hash_set.mem seen id
         then None
@@ -1257,6 +1257,7 @@ let visible_object_of_cr
   ; controller = P_seat.to_int eff_controller
   ; zone
   ; tapped = obj.tapped
+  ; rules_status = Cr_engine.Inspect.object_status t.engine obj
   ; prepared_spell = if can_see then Cr_engine.Inspect.prepared_spell_name t.engine obj else None
   ; does_not_untap =
       Cr_types.Cr_object.counter_count obj Stun > 0
@@ -1411,6 +1412,7 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
       ; counters = Counter_map.empty
       ; commander_casts
       ; emblems = Cr_engine.Inspect.emblems t.engine ps
+      ; rules_status = Cr_engine.Inspect.player_status t.engine ps
       ; auto_pass =
           (match viewer with
            | Viewer.Seat v when v = seat_idx ->
@@ -1637,6 +1639,10 @@ let project_rules_state
       ; alive = Cr_engine.Inspect.is_alive t.engine ps
       ; open_mana_sources = Cr_engine.Inspect.open_mana_sources t.engine ps
       ; mana_pool = mana_pool_to_alist (Cr_engine.Inspect.mana_pool t.engine ps)
+      ; wishboard =
+          if is_owner then
+            List.map (Cr_engine.Inspect.wishboard t.engine ps) ~f:Cr_types.Cr_object.physical_name
+          else []
       ; standing_yield =
           if is_owner
           then

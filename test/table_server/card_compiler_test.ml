@@ -320,7 +320,8 @@ let%test_unit "Fast-path and JSON versions of Explore and Rampant Growth resolve
           match Cr_engine.advance t with
           | Needs_decision { seat = Seat_0; prompt = Priority choices; _ } ->
             List.find_mapi_exn choices ~f:(fun i -> function
-              | Play_land { card_id; _ } | Cast_spell { card_id; _ } ->
+              | Play_land { card_id; _ } | Cast_spell { card_id; _ }
+              | Special_action { card_id; _ } ->
                 Option.some_if (Ids.Card_instance_id.equal card_id obj.id) i
               | Pass -> None)
           | _ -> failwith ("Expected priority to play " ^ Cr_types.Cr_object.physical_name obj)
@@ -2147,13 +2148,13 @@ let%test_unit "Generic mana overflow is rejected across explicit cost routes" =
   check (sprintf "{%d}{%d}{2}" Int.max_value Int.max_value) ~accepted:false
 ;;
 
-let%test_unit "Compiled overlays require schema 7 on disk and in session JSON" =
+let%test_unit "Compiled overlays require schema 8 on disk and in session JSON" =
   let module Def = Dsl.Card_def in
   let def = Def.default ~name:"Test overlay" ~coverage:Full in
   let body =
     match Def.sexp_of_t def with
-    | List [ List [ Atom "schema_version"; Atom "7" ]; List [ Atom "definition"; body ] ] -> body
-    | _ -> failwith "Expected a v7 envelope"
+    | List [ List [ Atom "schema_version"; Atom "8" ]; List [ Atom "definition"; body ] ] -> body
+    | _ -> failwith "Expected a v8 envelope"
   in
   let rejects f =
     match Result.try_with f with
@@ -2168,7 +2169,7 @@ let%test_unit "Compiled overlays require schema 7 on disk and in session JSON" =
   let card = mk_card ~type_line:"Artifact" def.name in
   assert (Result.is_error (Card_compiler.lower_cr_dsl_json ~card (Def.yojson_of_t def)));
   rejects (fun () -> Def.t_of_yojson encoded);
-  List.iter [ 2; 3; 4; 5; 6; 8 ] ~f:(fun version ->
+  List.iter [ 2; 3; 4; 5; 6; 7; 9 ] ~f:(fun version ->
     rejects (fun () ->
       Def.t_of_yojson (`Assoc [ "schema_version", `Int version; "definition", encoded ])));
   rejects (fun () ->
@@ -2186,6 +2187,7 @@ let%test_unit "Compiled overlays require schema 7 on disk and in session JSON" =
     ; Sexp.List [ List [ Atom "schema_version"; Atom "4" ]; List [ Atom "definition"; body ] ]
     ; Sexp.List [ List [ Atom "schema_version"; Atom "5" ]; List [ Atom "definition"; body ] ]
     ; Sexp.List [ List [ Atom "schema_version"; Atom "6" ]; List [ Atom "definition"; body ] ]
+    ; Sexp.List [ List [ Atom "schema_version"; Atom "7" ]; List [ Atom "definition"; body ] ]
     ]
     ~f:(fun sexp ->
       Out_channel.write_all path ~data:(Sexp.to_string_mach sexp);

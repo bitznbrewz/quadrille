@@ -12,6 +12,7 @@ module Entry : sig
     ; inline_spec : string option
     ; metadata : Card_metadata.t option
     ; line_number : int option
+    ; excluded_from_wishboard : bool [@sexp.default false] [@yojson.default false]
     }
   [@@deriving sexp, bin_io, compare, equal, yojson]
 
@@ -22,6 +23,7 @@ module Entry : sig
     -> ?inline_spec:string
     -> ?metadata:Card_metadata.t
     -> ?line_number:int
+    -> ?excluded_from_wishboard:bool
     -> unit
     -> t
 end
@@ -30,11 +32,17 @@ type t =
   { name : string
   ; commanders : Entry.t list
   ; mainboard : Entry.t list
+  ; attractions : Entry.t list [@sexp.default []] [@yojson.default []]
   ; sideboard : Entry.t list
   ; primer : string option
   ; warnings : string list
   }
 [@@deriving sexp, bin_io, compare, equal, yojson]
+
+(** [sideboard] also holds maybeboard entries, companions and other excluded cards from
+    text exports. Only explicit sideboard and wishboard entries may be included in a Rule
+    0 wishboard. *)
+val supports_wishboard : t -> bool
 
 (** Primary commander entry (head of [commanders]). *)
 val commander : t -> Entry.t option
@@ -53,7 +61,8 @@ val unique_names : t -> string list
 
 (** Parse a plain-text Commander decklist supporting:
     - [Commander:], [[Commander]], [// Commander], [# Commander], [Commander: Name]
-    - [Deck:], [Mainboard:], [99:], [Sideboard:], [Maybeboard:] section headers
+    - [Deck:], [Mainboard:], [99:], [Attractions:], [Sideboard:], [Wishboard:],
+      [Maybeboard:] section headers
     - [*CMDR*] and [[Commander]] trailing markers
     - [1 Card], [1x Card], or bare [Card]
     - Moxfield/Archidekt set codes, collector numbers, foil flags ([*F*]), and category tags

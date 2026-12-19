@@ -601,7 +601,7 @@ let%test_unit "CR 404.3. A revealed search lets the owner order graveyard arriva
                  ; tapped = false
                  ; count = 2
                  ; reveal = true
-                 ; optional = false; shuffle = true
+                 ; optional = false; shuffle = true; by_controller = false
                  }
              ; Gain_life (Controller, Previous_count)
              ])

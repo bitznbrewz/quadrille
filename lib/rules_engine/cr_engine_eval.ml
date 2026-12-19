@@ -32,6 +32,11 @@ let filter_world t eval : Eval_filter.world =
   ; draws = (fun s -> (player t s).cards_drawn_this_turn)
   ; casts = (fun s -> (player t s).spells_cast_this_turn)
   ; instants_sorceries = (fun s -> (player t s).instants_sorceries_cast)
+  ; visits = (fun s -> (player t s).visits_this_turn)
+  ; level = (fun stamp -> Option.value (Map.find t.permanent_levels stamp) ~default:1)
+  ; phased_by =
+      (fun source victim ->
+        Option.exists (Map.find t.phased_pairs source) ~f:(fun ids -> Set.mem ids victim))
   ; rad = (fun s -> (player t s).rad_counters)
   ; experience = (fun s -> (player t s).experience_counters)
   ; life = (fun s -> (player t s).life)
@@ -133,6 +138,7 @@ let can_equip t eval (equipment : Cr_object.t) wearer =
   match Map.find eval equipment.id, Map.find eval wearer with
   | Some (eq : Evaluated_characteristics.t), Some creature ->
     not (Ids.Card_instance_id.equal equipment.id wearer)
+    && not (Evaluated_characteristics.protected_from creature eq)
     && List.mem eq.subtypes Equipment ~equal:Subtype.equal
     && Evaluated_characteristics.is_creature creature
     && (not (Evaluated_characteristics.is_creature eq)
@@ -156,6 +162,7 @@ let static_condition (ctx : Eval_filter.context) ~value (cond : Dsl.Static_condi
    floating effects (CR 611.2c). *)
 let concrete_mod ~value (modification : Dsl.Static_mod.t) : Cr_layers.Modification.t =
   match modification with
+  | Add_legendary -> Add_legendary
   | Remove_legendary -> Remove_legendary
   | Add_type ty -> Add_type ty
   | Add_subtype ty -> Add_subtype ty
@@ -170,6 +177,7 @@ let concrete_mod ~value (modification : Dsl.Static_mod.t) : Cr_layers.Modificati
   | Restrict action -> Restrict action
   | Cant_block -> Cant_block
   | Set_cda_pt (p, t) -> Set_cda_pt (value p, value t)
+  | Set_base_stat (stat, q) -> Set_base_stat (stat, value q)
   | Set_base_pt (p, t) -> Set_base_pt (value p, value t)
   | Modify_pt (p, t) -> Modify_pt (value p, value t)
   | Switch_pt -> Switch_pt
@@ -256,7 +264,7 @@ let is_effect_currently_active t (eff : Cr_layers.Continuous_effect.t) =
          Zone.equal obj.zone Battlefield && not obj.phased_out
          && Cr_object.counter_count obj Vow > 0)
      | _ -> true)
-  | Until_end_of_turn | Until_controllers_next_turn -> true
+  | Until_end_of_turn | Until_end_of_turn_or_roll _ | Until_controllers_next_turn -> true
 ;;
 
 let eval_cache_key_now t : eval_cache_key =
@@ -297,7 +305,8 @@ let eval_cache_key_now t : eval_cache_key =
       ; lost = p.life_lost_this_turn; gained = p.life_gained_this_turn
       ; draws = p.cards_drawn_this_turn; casts = p.spells_cast_this_turn
       ; instants = p.instants_sorceries_cast; experience = p.experience_counters
-      ; rad = p.rad_counters })
+      ; bearer = p.ring_bearer; visits = p.visits_this_turn; rad = p.rad_counters })
+  ; levels = t.permanent_levels; phase_history = t.phased_pairs
   ; damage_history = t.damage_pairs_this_turn
   ; effect_states
   ; objects
@@ -305,7 +314,25 @@ let eval_cache_key_now t : eval_cache_key =
 ;;
 
 let evaluate_objects t objects =
-  let active_effects = List.filter t.active_effects ~f:(is_effect_currently_active t) in
+  (* The emblem is independent of the bearer's abilities. Apply its supertype change in
+     layer four, after copiable values are fixed. *)
+  let emblems =
+    List.filter_map t.seats ~f:(fun seat ->
+      Option.map (player t seat).ring_bearer ~f:(fun (id, timestamp) ->
+        { Cr_layers.Continuous_effect.id =
+            -((Ids.Card_instance_id.to_int id * 10000) + 9900)
+        ; source_id = None
+        ; source_controller = seat
+        ; timestamp
+        ; duration = Permanent_indefinite
+        ; filter = Resolved_group (Ids.Card_instance_id.Map.singleton id timestamp)
+        ; modification = Add_legendary
+        ; from_static_ability = false
+        }))
+  in
+  let active_effects =
+    emblems @ List.filter t.active_effects ~f:(is_effect_currently_active t)
+  in
   Cr_layers.evaluate_battlefield
     ~ctx:(eval_context t Ids.Card_instance_id.Map.empty)
     ~objects
@@ -322,6 +349,11 @@ let evaluate_battlefield t =
     let result = evaluate_objects t (List.filter_map t.battlefield ~f:(find_obj t)) in
     t.eval_cache <- Some (key_now, result);
     result
+;;
+
+let controls_attraction ~eval seat =
+  Map.exists eval ~f:(fun (ev : Evaluated_characteristics.t) ->
+    Seat.equal ev.controller seat && List.mem ev.subtypes Attraction ~equal:Subtype.equal)
 ;;
 
 let set_prepared t (obj : Cr_object.t) prepared =
@@ -894,6 +926,12 @@ let untapped_mana_sources
                }
              :: !modes;
         List.iter ev.granted_abilities ~f:(function
+          | Tap_for_spells { amount; types } ->
+            if Option.exists paying_for ~f:(fun (_, (spell : Evaluated_characteristics.t)) ->
+              List.exists spell.types ~f:(List.mem types ~equal:Card.Card_type.equal))
+            then modes := Conditional
+                { options = List.map Card.Color.all ~f:(fun c -> Mana_symbol.Color c)
+                ; spend = `Spell (amount, types); abilities = [] } :: !modes
           | (Tap_for_any_color | Sacrifice_for_any_color) as grant ->
             modes := Produce_choice
                 { options = List.map Card.Color.all ~f:(fun c -> Mana_symbol.Color c)
@@ -1227,9 +1265,25 @@ let permanent_filter : Target_spec.permanent -> Object_filter.t = function
   | `Permanent filter -> filter
 ;;
 
+let protection_allows t ~eval source (ev : Evaluated_characteristics.t) =
+  not
+    (List.exists ev.keywords ~f:(function
+       | Protection_from_creature_type _ -> true
+       | _ -> false)
+     && Option.exists source ~f:(fun (o : Cr_object.t) ->
+       let current =
+         match last_known t (track_source o) with
+         | Some info -> info.characteristics
+         | None when Zone.equal o.zone Battlefield -> Map.find eval o.id
+         | None -> Some (Cr_layers.outside_battlefield ~extra_defs:t.extra_defs o)
+       in
+       Option.exists current ~f:(Evaluated_characteristics.protected_from ev)))
+;;
+
 let matches_permanent t ~caster ?source spec obj ev =
   let ctx = filter_context t ~eval:(evaluate_battlefield t) ~controller:caster ?source in
-  Eval_filter.matches ctx (permanent_filter spec) obj ev
+  protection_allows t ~eval:(evaluate_battlefield t) source ev
+  && Eval_filter.matches ctx (permanent_filter spec) obj ev
 ;;
 
 let enumerate_targets_for_spec
@@ -1255,6 +1309,7 @@ let enumerate_targets_for_spec
       match find_obj t id, Map.find eval id with
       | Some obj, Some ev
         when not_excluded id && can_target_permanent ~caster ~is_instant ~ev
+             && protection_allows t ~eval source ev
              && Eval_filter.matches ctx filter obj ev ->
         Some (Some (Action.Target.Permanent id))
       | _ -> None)
@@ -1294,6 +1349,8 @@ let enumerate_targets_for_spec
      | You | Opponent | Owner | Affected_player | Seat _ | Active_player | Dealt_damage_this_turn ->
        battlefield objects @ players rel)
   | #Target_spec.permanent as spec -> battlefield (permanent_filter spec)
+  | `Stack_item ->
+    List.map t.stack ~f:(fun item -> Some (Action.Target.Stack_item item.stack_id))
   | `Single_target_stack_item ->
     List.filter_map t.stack ~f:(fun item ->
       (* CR 115.9a counts announced targets, including any now illegal. *)

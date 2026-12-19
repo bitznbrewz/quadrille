@@ -441,6 +441,8 @@ let make_deck ~name ~commander : Deck.t =
   ; primer = sprintf "Eval scenario deck (%s)" name
   ; commander
   ; partner = None
+  ; attractions = []
+  ; wishboard = []
   ; mainboard = List.init 24 ~f:(fun _ -> dormant_relic)
   }
 ;;
@@ -636,6 +638,7 @@ let describe_action
     (match List.nth choices index with
      | None -> sprintf "Choose_legal_index(%d)" index
      | Some Pass -> "Pass"
+     | Some (Special_action _ as choice) -> Action.Legal_choice.describe choice
      | Some (Play_land { card_name; _ }) -> sprintf "Play %s" card_name
      | Some (Cast_spell { card_name; from_command_zone; target; _ }) ->
        sprintf

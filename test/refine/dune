@@ -5,6 +5,7 @@
    ../../catalogs/edh_staples.sexp
    ../../decks/prosper_rakdos_treasure.txt
    ../../decks/aesi_simic_ramp.txt
+   ../../decks/circus_of_value.txt
    ../../data/playgroup_pod.json))
  (libraries
   async

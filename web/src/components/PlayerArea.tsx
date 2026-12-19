@@ -21,6 +21,7 @@ import {
 import { computeAutoLaneMoves, computeAutoStackGroups } from '../engine/autoLanes';
 import { startCardPointerGesture } from '../engine/usePointerDrag';
 import { sfx } from '../engine/sfx';
+import { RulesStatusChip } from './RulesStatus';
 import { BoardSurface } from './BoardSurface';
 import { ContextMenuTarget } from './ContextMenu';
 
@@ -279,6 +280,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
           !o.face_down &&
           !o.is_commander &&
           !o.prepared_spell &&
+          !o.rules_status &&
           !o.does_not_untap &&
           !legalTargetObjectIds?.has(o.id) &&
           o.attached_to === null &&
@@ -422,6 +424,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                   )}
                 </span>
               )}
+              <RulesStatusChip player={player} compact onOpen={onOpenPlayerDetails} />
               {(compactMode === 'wide' || maxCmdrDmg > 0) && (
                 <button
                   type="button"
@@ -582,6 +585,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                 ◇{rulesPlayerMeta.open_mana_sources}
               </span>
             )}
+            <RulesStatusChip player={player} compact onOpen={onOpenPlayerDetails} />
             <button
               type="button"
               className={`compact-stat-btn ${maxCmdrDmg >= 15 ? 'warn-chip' : ''}`}
@@ -901,6 +905,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                     {k}: {v}
                   </button>
                 ))}
+                <RulesStatusChip player={player} onOpen={onOpenPlayerDetails} />
                 <CommandStatus player={player} />
                 {compactPiles && (
                   <span className="header-pile-chips">
@@ -1122,6 +1127,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
                       {k}: {v}
                     </button>
                   ))}
+                  <RulesStatusChip player={player} onOpen={onOpenPlayerDetails} />
                   <CommandStatus player={player} />
                   {botInfo && (
                     <span

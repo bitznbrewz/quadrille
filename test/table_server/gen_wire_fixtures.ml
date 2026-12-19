@@ -145,6 +145,7 @@ let rules_legal_choice_kind_tag : Protocol.Rules_legal_choice.kind -> string = f
   | Pass -> "Pass"
   | Play_land _ -> "Play_land"
   | Cast_spell _ -> "Cast_spell"
+  | Special_action _ -> "Special_action"
 ;;
 
 let zone_tag : Types.Zone.t -> string = function
@@ -423,6 +424,7 @@ let sample_visible_object_hydrated : View.Visible_object.t =
   ; zone = Types.Zone.Battlefield 0
   ; tapped = true
   ; prepared_spell = None
+  ; rules_status = None
   ; does_not_untap = false
   ; face_down = false
   ; active_face = 0
@@ -449,6 +451,7 @@ let sample_visible_object_interned : View.Visible_object.t =
   ; zone = Types.Zone.Hand 0
   ; tapped = false
   ; prepared_spell = None
+  ; rules_status = None
   ; does_not_untap = false
   ; face_down = false
   ; active_face = 1
@@ -475,6 +478,7 @@ let sample_visible_object_facedown : View.Visible_object.t =
   ; zone = Types.Zone.Battlefield 1
   ; tapped = false
   ; prepared_spell = None
+  ; rules_status = None
   ; does_not_untap = true
   ; face_down = true
   ; active_face = 0
@@ -509,6 +513,18 @@ let sample_table_view : View.t =
         ; counters = sample_counters_player
         ; commander_casts = [ { commander_name = "Prosper, Tome-Bound"; count = 1 } ]
         ; emblems = []
+        ; rules_status =
+            Some
+              { attraction_deck_count = 20
+              ; junkyard = [ "Information Booth" ]
+              ; visits_this_turn = 1
+              ; last_visit =
+                  Some { rolls = [ 1; 6 ]; result = 6; attractions = [ "Balloon Stand" ] }
+              ; wishboard_count = 2
+              ; tickets = 2
+              ; ring_level = 1
+              ; restricted_mana = [ "R", [ "Instant"; "Sorcery" ] ]
+              }
         ; auto_pass = Types.Auto_pass.Until_stack_changes
         ; mulligan_count = 1
         ; library_count = 85
@@ -523,6 +539,29 @@ let sample_table_view : View.t =
               ; card = Some sample_prepare_card
               ; tapped = false
               ; prepared_spell = Some "Lightning Bolt"
+              ; counters = Types.Counter_map.empty
+              ; attached_to = None
+              ; note = ""
+              }
+            ; { sample_visible_object_hydrated with
+                id = 52
+              ; card_id = None
+              ; card =
+                  Some
+                    (Types.Card_ref.simple
+                       ~scryfall_id:"2e9eaed8-e956-4fb2-a23d-3d442cd2fa5c"
+                       ~type_line:"Artifact — Attraction"
+                       "Balloon Stand")
+              ; tapped = false
+              ; rules_status =
+                  Some
+                    { attraction_lights = [ 2; 6 ]
+                    ; midway = [ "Ancestral Vision" ]
+                    ; ring_bearer = false
+                    ; class_level = None
+                    ; foretold = false
+                    ; suspended = None
+                    }
               ; counters = Types.Counter_map.empty
               ; attached_to = None
               ; note = ""
@@ -550,6 +589,7 @@ let sample_table_view : View.t =
         ; counters = Types.Counter_map.empty
         ; commander_casts = []
         ; emblems = []
+        ; rules_status = None
         ; auto_pass = Types.Auto_pass.Off
         ; mulligan_count = 0
         ; library_count = 92
@@ -904,6 +944,26 @@ let rules_legal_choices : Protocol.Rules_legal_choice.t list =
           }
     ; description = "Cast Prosper, Tome-Bound from command zone"
     }
+  ; { index = 6
+    ; kind =
+        Special_action
+          { card_id = 16
+          ; card_name = "Ancestral Vision"
+          ; action = `Suspend 4
+          ; cost = "{U}"
+          }
+    ; description = "Suspend Ancestral Vision for {U} with 4 time counters"
+    }
+  ; { index = 7
+    ; kind =
+        Special_action
+          { card_id = 17
+          ; card_name = "Delayed Blast Fireball"
+          ; action = `Foretell
+          ; cost = "{2}"
+          }
+    ; description = "Foretell Delayed Blast Fireball for {2}"
+    }
   ]
 ;;
 
@@ -1054,6 +1114,7 @@ let sample_rules_state_active : Protocol.Rules_state_view.t =
         ; open_mana_sources = 4
         ; mana_pool = [ "R", 2; "B", 1; "C", 2 ]
         ; standing_yield = Some Protocol.Rules_standing_yield.Until_combat
+        ; wishboard = [ "Ancestral Vision"; "Cunning Wish" ]
         ; hold_priority = true
         }
       ; { seat = 1
@@ -1061,6 +1122,7 @@ let sample_rules_state_active : Protocol.Rules_state_view.t =
         ; open_mana_sources = 3
         ; mana_pool = []
         ; standing_yield = None
+        ; wishboard = []
         ; hold_priority = false
         }
       ]
@@ -1451,7 +1513,7 @@ let verify_self_consistency () =
     rules_action_fixtures;
   assert_unique_tag_count
     ~label:"Rules_legal_choice.kind"
-    ~expected:3
+    ~expected:4
     ~tag_of:(fun (c : Protocol.Rules_legal_choice.t) ->
       rules_legal_choice_kind_tag c.kind)
     rules_legal_choices;
@@ -1719,7 +1781,7 @@ let verify_self_consistency () =
     List.filter_map rules_legal_choices ~f:(fun (c : Protocol.Rules_legal_choice.t) ->
       match c.kind with
       | Cast_spell { target; _ } -> target
-      | Pass | Play_land _ -> None)
+      | Pass | Play_land _ | Special_action _ -> None)
   in
   assert_unique_tag_count
     ~label:"Rules_target"

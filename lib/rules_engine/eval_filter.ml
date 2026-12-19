@@ -16,6 +16,9 @@ type world =
   ; instants_sorceries : Seat.t -> int
   ; experience : Seat.t -> int
   ; rad : Seat.t -> int
+  ; visits : Seat.t -> int
+  ; level : Timestamp.t -> int
+  ; phased_by : Timestamp.t -> Timestamp.t -> bool
   ; hand_size : Seat.t -> int
   ; library_size : Seat.t -> int
   ; graveyard_size : Seat.t -> int
@@ -33,6 +36,7 @@ type world =
    including across an intervening player choice or zone change. *)
 type result =
   { count : int
+  ; maximum : int
   ; excess_damage : bool
   ; controller : Seat.t option
   ; power : int
@@ -72,7 +76,7 @@ let when_casting ctx ~from_zone ~owner =
   | Graveyard ->
     { ctx with world = { world with graveyard_size = subtract_card world.graveyard_size } }
   | Library -> { ctx with world = { world with library_size = subtract_card world.library_size } }
-  | Battlefield | Exile | Stack | Command | Outside_game -> ctx
+  | Battlefield | Exile | Stack | Command | Outside_game | Attraction_deck | Junkyard | Wishboard -> ctx
 ;;
 
 let player ctx (relation : Player_rel.t) seat =
@@ -140,6 +144,10 @@ let rec matches ctx (filter : Object_filter.t) (obj : Cr_object.t) (ev : Evaluat
   | Owned_by rel -> player ctx rel ev.owner
   | Tapped -> obj.tapped
   | Attacked_this_turn -> obj.attacked_this_turn
+  | Has_counter kind -> Cr_object.counter_count obj kind > 0
+  | Phased_by_source ->
+    Option.exists ctx.source ~f:(fun source ->
+      ctx.world.phased_by source.timestamp obj.timestamp)
   | Prepared -> obj.prepared
   | Attacking -> ctx.world.attacking obj.id
   | Dealt_damage_this_turn -> obj.dealt_damage_this_turn
@@ -176,6 +184,13 @@ and quantity ?previous ?target_player ?recipient ctx ~controller (expr : Quantit
   | Add (a, b) -> recur a + recur b
   | Max (a, b) -> Int.max (recur a) (recur b)
   | Sum_power filter -> fold filter (fun n ev -> n + Evaluated_characteristics.effective_power ev)
+  | Least_toughness filter ->
+    List.filter_map (Lazy.force ctx.world.battlefield) ~f:(fun (obj, ev) ->
+      Option.some_if
+        (matches ctx filter obj ev)
+        (Evaluated_characteristics.effective_toughness ev))
+    |> List.min_elt ~compare:Int.compare
+    |> Option.value ~default:0
   | Greatest_power filter ->
     List.filter_map (Lazy.force ctx.world.battlefield) ~f:(fun (obj, ev) ->
       Option.some_if (matches ctx filter obj ev) (Evaluated_characteristics.effective_power ev))
@@ -201,6 +216,7 @@ and quantity ?previous ?target_player ?recipient ctx ~controller (expr : Quantit
   | Previous_matching filter ->
     Option.value_map previous ~default:0 ~f:(fun r ->
       List.count r.objects ~f:(fun (obj, ev) -> matches ctx filter obj ev))
+  | Previous_max_count -> Option.value_map previous ~default:0 ~f:(fun r -> r.maximum)
   | Previous_count -> Option.value_map previous ~default:0 ~f:(fun r -> r.count)
   | Previous_power -> Option.value_map previous ~default:0 ~f:(fun r -> r.power)
   | Previous_mana_value -> Option.value_map previous ~default:0 ~f:(fun r -> r.mana_value)
@@ -233,6 +249,10 @@ and quantity ?previous ?target_player ?recipient ctx ~controller (expr : Quantit
     List.count (Lazy.force ctx.world.battlefield) ~f:(fun (obj, ev) -> matches ctx filter obj ev)
   | Controller_life -> ctx.world.life controller
   | Controller_hand_size -> ctx.world.hand_size controller
+  | Source_level ->
+    Option.value_map ctx.source ~default:0 ~f:(fun source ->
+      ctx.world.level source.timestamp)
+  | Visits_this_turn -> ctx.world.visits controller
   | Controller_library_size -> ctx.world.library_size controller
   | Controller_graveyard_size -> ctx.world.graveyard_size controller
   | Source_counters kind ->

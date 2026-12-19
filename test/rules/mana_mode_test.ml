@@ -266,3 +266,61 @@ let%test_unit "Interleaved identical Signets support multiple direct taps and a 
   assert (not (List.contains_dup taps ~compare:Ids.Card_instance_id.compare));
   assert (Option.is_none (solve 16))
 ;;
+
+let%test_unit "Spell-only surplus cannot pay a Signet activation or a filter input" =
+  let mana = [ Mana_symbol.Color U, [ Card.Card_type.Instant; Sorcery ] ] in
+  List.iter
+    [ M.Mana_source.signet_source (id 1) ~name:"Signet" U R
+    ; M.Mana_source.filter_land_source (id 1) ~name:"Filter" U R
+    ]
+    ~f:(fun src ->
+      let solve ~pool ~restricted_pool =
+        M.solve_payment
+          ~pool
+          ~sources:[ src ]
+          ~restricted_pool
+          ~cost:(Cr_mana_cost.make [ U; R ])
+          ()
+      in
+      assert (Option.is_none (solve ~pool:(Mana_pool.empty ()) ~restricted_pool:mana));
+      let pool = Mana_pool.empty () in
+      Mana_pool.add pool (Color U) 1;
+      assert (Option.is_some (solve ~pool ~restricted_pool:[])))
+;;
+
+let%test_unit "Interchangeable two-mana modes preserve the choice to improvise" =
+  let types = [ Card.Card_type.Instant; Sorcery ] in
+  let mode : M.Mana_mode.t =
+    Conditional
+      { options = List.map Card.Color.all ~f:(fun c -> Mana_symbol.Color c)
+      ; spend = `Spell (2, types)
+      ; abilities = []
+      }
+  in
+  let sources =
+    List.init 24 ~f:(fun i ->
+      let colors =
+        List.filteri Card.Color.all ~f:(fun j _ -> (i + 1) land (1 lsl j) <> 0)
+      in
+      let src = M.Mana_source.simple_land (id i) ~name:"Land" colors in
+      { src with modes = mode :: src.modes })
+  in
+  let solve generic =
+    M.solve_payment
+      ~pool:(Mana_pool.empty ())
+      ~sources
+      ~cost:(Cr_mana_cost.make ~generic [ U; R ])
+      ~improvise_artifacts:[ id 1 ]
+      ~improvise_bound:(`At_least 1)
+      ()
+  in
+  let plan = Option.value_exn (solve 45) in
+  [%test_eq: Ids.Card_instance_id.t list] [ id 1 ] plan.improvise_tap;
+  [%test_eq: int] 23 (List.length plan.activations);
+  List.iter plan.activations ~f:(fun a ->
+    assert (not (Ids.Card_instance_id.equal a.source_id (id 1)));
+    match a.produced with
+    | [ x; y ] -> [%test_eq: Mana_symbol.t] x y
+    | _ -> failwith "Expected two of one color");
+  assert (Option.is_none (solve 46))
+;;

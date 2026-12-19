@@ -17,12 +17,36 @@ type t =
   ; commander : Card.Oracle_card.t
   ; partner : partner option [@sexp.default None] [@yojson.default None]
   ; mainboard : Card.Oracle_card.t list
+  ; attractions : Card.Oracle_card.t list [@sexp.default []] [@yojson.default []]
+  ; wishboard : Card.Oracle_card.t list [@sexp.default []] [@yojson.default []]
   ; primer : string
   }
 [@@deriving sexp, bin_io, compare, equal, yojson]
 
 let commanders t = t.commander :: List.map (Option.to_list t.partner) ~f:(fun p -> p.card)
-let cards t = commanders t @ t.mainboard
+let starting_deck t = commanders t @ t.mainboard
+let cards t = starting_deck t @ t.attractions @ t.wishboard
+
+(* The Oracle bulk file is pinned per printing, including the alternate light patterns. A
+   physical Attraction stays one even after a copy or type-changing effect (CR 717.6). *)
+let attraction_printings =
+  lazy
+    (let open Yojson.Safe.Util in
+     Yojson.Safe.from_string Preset_oracle.json
+     |> to_list
+     |> List.filter_map ~f:(fun card ->
+       match member "attraction_lights" card with
+       | `List lights ->
+         Some
+           (String.lowercase (member "name" card |> to_string), List.map lights ~f:to_int)
+       | _ -> None)
+     |> String.Map.of_alist_exn)
+;;
+
+let attraction_lights name =
+  Map.find (force attraction_printings) (String.lowercase (String.strip name))
+  |> Option.value ~default:[]
+;;
 
 let commander_name t =
   List.map (commanders t) ~f:(fun c -> c.name) |> String.concat ~sep:" & "
@@ -195,7 +219,7 @@ let validate_commander_legality t =
   | None ->
     let allowed = Card.Color.Set.of_list (color_identity t) in
     let illegal_cards =
-      List.filter_map t.mainboard ~f:(fun card ->
+      List.filter_map (t.mainboard @ t.attractions @ t.wishboard) ~f:(fun card ->
         let bad_colors =
           List.filter card.color_identity ~f:(fun c -> not (Set.mem allowed c))
         in
@@ -217,7 +241,22 @@ let validate_commander_legality t =
 let validate_imported_composition t =
   let open Result.Let_syntax in
   let%bind () = validate_commander_legality t in
-  let cards = cards t in
+  let cards = starting_deck t in
+  let is_attraction (card : Card.Oracle_card.t) =
+    not (List.is_empty (attraction_lights card.name))
+  in
+  let%bind () =
+    match
+      ( List.find (cards @ t.wishboard) ~f:is_attraction
+      , List.find t.attractions ~f:(Fn.non is_attraction) )
+    with
+    | Some c, _ -> Error (sprintf "%s belongs in the separate Attraction deck" c.name)
+    | _, Some c -> Error (sprintf "%s is not a supported Attraction printing" c.name)
+    | None, None ->
+      if (not (List.is_empty t.attractions)) && List.length t.attractions < 10
+      then Error "An Attraction deck requires at least 10 unique Attractions"
+      else Ok ()
+  in
   let count = List.length cards in
   if count <> 100
   then
@@ -225,7 +264,7 @@ let validate_imported_composition t =
       (sprintf "Commander decks require exactly 100 cards including the commander (got %d)" count)
   else (
     let counts = String.Caseless.Table.create () in
-    List.fold_result cards ~init:() ~f:(fun () card ->
+    List.fold_result (cards @ t.attractions @ t.wishboard) ~init:() ~f:(fun () card ->
       let key = front_name card.name in
       let n, limit = Option.value (Hashtbl.find counts key) ~default:(0, None) in
       (* A later copy with different metadata cannot erase an earlier limit. *)
@@ -366,7 +405,7 @@ let oracle_card_of_json (json : Yojson.Safe.t) : Card.Oracle_card.t =
   }
 ;;
 
-let load_pod_json filename =
+let load_pod_json ?(allow_wishboard = false) filename =
   try
     let open Yojson.Safe.Util in
     let json = Yojson.Safe.from_file filename in
@@ -382,11 +421,20 @@ let load_pod_json filename =
             then failwithf "Pod deck requires exactly one %s field" key ());
           if List.count fields ~f:(fun (key, _) -> String.equal key "partner") > 1
           then failwith "Multiple commanders require at most one partner field";
+          List.iter [ "attractions"; "wishboard"; "sideboard" ] ~f:(fun key ->
+            if List.count fields ~f:(fun (name, _) -> String.equal key name) > 1
+            then failwithf "Duplicate %s section in pod deck" key ());
+          let collection name =
+            match member name deck_json with
+            | `Null -> []
+            | cards -> List.map (to_list cards) ~f:oracle_card_of_json
+          in
           List.iter fields ~f:(function
             | _, (`Null | `List []) -> ()
+            | ("sideboard" | "wishboard"), _ when allow_wishboard -> ()
             | ("commanders" | "partners" | "background" | "second_commander"), _ ->
               failwith "Multiple commanders must be specified as commander and partner"
-            | ("sideboard" | "maybeboard" | "companion"), _ ->
+            | ("sideboard" | "wishboard" | "maybeboard" | "considering" | "companion"), _ ->
               failwith "Rules imports do not support a sideboard, maybeboard or outside-game companion"
             | _ -> ());
           let subtypes json =
@@ -408,6 +456,8 @@ let load_pod_json filename =
             ; commander = oracle_card_of_json (deck_json |> member "commander")
             ; mainboard =
                 deck_json |> member "mainboard" |> to_list |> List.map ~f:oracle_card_of_json
+            ; attractions = collection "attractions"
+            ; wishboard = collection "sideboard" @ collection "wishboard"
             ; primer = deck_json |> member "primer" |> to_string
             }
           in
@@ -692,14 +742,18 @@ let mainboard_card ~catalog (entry : Quadrille_core.Decklist.Entry.t) =
     }
 ;;
 
-let of_decklist ?catalog (dl : Quadrille_core.Decklist.t) : (t, string) Result.t =
+let of_decklist ?catalog ?(allow_wishboard = false) (dl : Quadrille_core.Decklist.t)
+  : (t, string) Result.t
+  =
   let open Result.Let_syntax in
   match dl.commanders with
   | [] -> Error "Decklist has no commander"
   | _ :: _ :: _ :: _ -> Error "Multiple commanders are limited to two (CR 702.124)"
   | _ when List.exists dl.commanders ~f:(fun e -> e.quantity <> 1) ->
     Error "The rules engine requires exactly one copy of each commander"
-  | _ when not (List.is_empty dl.sideboard) ->
+  | _
+    when (not (List.is_empty dl.sideboard))
+         && not (allow_wishboard && Quadrille_core.Decklist.supports_wishboard dl) ->
     Error "Rules imports do not support a sideboard, maybeboard or outside-game companion"
   | primary :: rest ->
     let resolve e =
@@ -719,7 +773,7 @@ let of_decklist ?catalog (dl : Quadrille_core.Decklist.t) : (t, string) Result.t
         Some { card; primary_subtypes = metadata.subtypes; subtypes = other.subtypes }
     in
     let%bind () =
-      List.fold_result (dl.commanders @ dl.mainboard) ~init:() ~f:(fun () e ->
+      List.fold_result (dl.commanders @ dl.mainboard @ dl.attractions @ dl.sideboard) ~init:() ~f:(fun () e ->
         match e.metadata with
         | Some { layout = Other ("token" | "double_faced_token"); _ } ->
           Error (sprintf "%s is a token and cannot be in a deck (CR 108.2b)" e.name)
@@ -728,16 +782,25 @@ let of_decklist ?catalog (dl : Quadrille_core.Decklist.t) : (t, string) Result.t
         | Some _ | None -> Ok ())
     in
     (* Reject extreme counts before allocating an expanded list. *)
-    if List.exists dl.mainboard ~f:(fun e -> e.quantity < 1 || e.quantity > 99)
+    if List.exists (dl.mainboard @ dl.attractions @ dl.sideboard) ~f:(fun e -> e.quantity < 1 || e.quantity > 99)
     then Error "Commander decks require positive quantities and at most 99 mainboard cards"
     else (
-      let mainboard =
-        List.concat_map dl.mainboard ~f:(fun e ->
+      let expand entries =
+        List.concat_map entries ~f:(fun (e : Quadrille_core.Decklist.Entry.t) ->
           let card = mainboard_card ~catalog e in
           List.init e.quantity ~f:(fun _ -> card))
       in
       let primer = Option.value dl.primer ~default:"" in
-      let deck = { name = dl.name; commander; partner; mainboard; primer } in
+      let deck =
+        { name = dl.name
+        ; commander
+        ; partner
+        ; mainboard = expand dl.mainboard
+        ; attractions = expand dl.attractions
+        ; wishboard = expand dl.sideboard
+        ; primer
+        }
+      in
       let%map () = validate_imported_deck ~commander:metadata deck in
       deck)
 ;;

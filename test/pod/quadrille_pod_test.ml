@@ -2542,7 +2542,7 @@ let%expect_test "RPC intent & verdicts, v1–v4 join rejection, NDJSON structure
   [%expect
     {|
     bin_io tags: Decision_source=0,1,2,3,4 Payload(start/end/agreed/status)=0,18,19,20
-    RPC versions: join_seat=5 submit_speech=2
+    RPC versions: join_seat=6 submit_speech=2
     Old v1 Async_rpc client rejected cleanly=true
     Old v2 Async_rpc client rejected cleanly=true
     Old v3 Async_rpc client rejected cleanly=true

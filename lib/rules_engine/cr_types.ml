@@ -11,6 +11,9 @@ module Zone = struct
     | Exile
     | Command
     | Outside_game
+    | Attraction_deck
+    | Junkyard
+    | Wishboard
   [@@deriving sexp, compare, equal, hash]
 
   let to_string = function
@@ -22,6 +25,9 @@ module Zone = struct
     | Exile -> "exile"
     | Command -> "command zone"
     | Outside_game -> "outside_game"
+    | Attraction_deck -> "Attraction deck"
+    | Junkyard -> "junkyard"
+    | Wishboard -> "wishboard"
   ;;
 end
 
@@ -72,6 +78,8 @@ module Subtype = struct
     | Lesson
     | Blood
     | Saga
+    | Attraction
+    | Class
   [@@deriving sexp, compare, equal, hash]
 end
 
@@ -108,6 +116,8 @@ module Cr_keyword = struct
     | Retrace
     | Soulbond
     | Changeling
+    | Horsemanship
+    | Protection_from_creature_type of string
     | Crew_power_plus_two
   [@@deriving sexp, compare, equal, hash]
 
@@ -155,6 +165,8 @@ module Cr_keyword = struct
     | Retrace
     | Soulbond
     | Changeling
+    | Horsemanship
+    | Protection_from_creature_type _
     | Crew_power_plus_two -> None
   ;;
 end
@@ -487,8 +499,10 @@ module Object_filter = struct
     | Attacked_this_turn
     | Prepared
     | Damaged_by_source_this_turn
+    | Phased_by_source
     | Dealt_damage_this_turn
     | Suspected
+    | Has_counter of Counter_kind.t
     | Has_keyword of Cr_keyword.t
     | Power of Cmp.t * quantity
     | Toughness of Cmp.t * quantity
@@ -515,6 +529,8 @@ module Object_filter = struct
     | Smallest_hand_size
     | Controller_life
     | Controller_hand_size
+    | Source_level
+    | Visits_this_turn
     | Controller_library_size
     | Controller_graveyard_size
     | Source_counters of Counter_kind.t
@@ -525,6 +541,7 @@ module Object_filter = struct
     | Max of quantity * quantity
     | Sum_power of t
     | Greatest_power of t
+    | Least_toughness of t
     | Total_mana_value of t
     | Devotion of Card.Color.t
     | Source_counter_total
@@ -539,6 +556,7 @@ module Object_filter = struct
     | Recipient_life_lost_this_turn
     | Half_recipient_life_rounded_up
     | Target_hand_size of [ `Player of Player_rel.t ]
+    | Previous_max_count
     | Previous_count
     | Previous_matching of t
     | Previous_power
@@ -562,6 +580,8 @@ module Quantity = struct
     | Smallest_hand_size
     | Controller_life
     | Controller_hand_size
+    | Source_level
+    | Visits_this_turn
     | Controller_library_size
     | Controller_graveyard_size
     | Source_counters of Counter_kind.t
@@ -572,6 +592,7 @@ module Quantity = struct
     | Max of t * t
     | Sum_power of Object_filter.t
     | Greatest_power of Object_filter.t
+    | Least_toughness of Object_filter.t
     | Total_mana_value of Object_filter.t
     | Devotion of Card.Color.t
     | Source_counter_total
@@ -586,6 +607,7 @@ module Quantity = struct
     | Recipient_life_lost_this_turn
     | Half_recipient_life_rounded_up
     | Target_hand_size of [ `Player of Player_rel.t ]
+    | Previous_max_count
     | Previous_count
     | Previous_matching of Object_filter.t
     | Previous_power
@@ -657,6 +679,7 @@ module Target_spec = struct
     | gy_card
     | `Damageable of Player_rel.t * Object_filter.t
     | `Single_target_stack_item
+    | `Stack_item
     ]
   [@@deriving sexp, compare, equal]
 
@@ -690,7 +713,11 @@ module Target_spec = struct
       | Planeswalker
       | Permanent
       | Tapped
-      | Attacking | Attacked_this_turn | Prepared
+      | Attacking
+      | Attacked_this_turn
+      | Phased_by_source
+      | Has_counter _
+      | Prepared
       | Damaged_by_source_this_turn
       | Dealt_damage_this_turn
       | Suspected
@@ -702,7 +729,7 @@ module Target_spec = struct
     and quantity (q : Quantity.t) =
       match q with
       | X -> true
-      | Count_objects f | Count_colors f | Count_basic_land_types f | Count_distinct_names f | Count_graveyard f | Previous_matching f | Sum_power f | Greatest_power f | Total_mana_value f ->
+      | Count_objects f | Count_colors f | Count_basic_land_types f | Count_distinct_names f | Count_graveyard f | Previous_matching f | Sum_power f | Least_toughness f | Greatest_power f | Total_mana_value f ->
         filter f
       | Half_rounded_up q | Scale (_, q) -> quantity q
       | Add (a, b) | Max (a, b) -> quantity a || quantity b
@@ -710,6 +737,8 @@ module Target_spec = struct
       | Trigger_amount
       | Controller_life
       | Controller_hand_size
+      | Source_level
+      | Visits_this_turn
       | Controller_library_size
     | Commander_casts | Creatures_died_this_turn | Smallest_hand_size
       | Controller_graveyard_size
@@ -729,12 +758,13 @@ module Target_spec = struct
       | Recipient_life_lost_this_turn
       | Half_recipient_life_rounded_up
       | Target_hand_size _
+      | Previous_max_count
       | Previous_count
       | Previous_power
       | Previous_mana_value -> false
     in
     match spec with
-    | `No_target | `Player _ | `Single_target_stack_item -> false
+    | `No_target | `Player _ | `Single_target_stack_item | `Stack_item -> false
     | `Spell_or_permanent (spell, permanent) -> filter spell || filter permanent
     | `Creature f
     | `Permanent f
@@ -752,6 +782,7 @@ module Duration = struct
   type t =
     | While_source_on_battlefield
     | Until_end_of_turn
+    | Until_end_of_turn_or_roll of int
     | Until_controllers_next_turn
     | Permanent_indefinite
   [@@deriving sexp, compare, equal, hash]
@@ -767,6 +798,11 @@ module Granted_ability = struct
   type t =
     | Tap_for_mana of Mana_symbol.t
     | Tap_for_any_color
+    | Tap_for_spells of
+        { amount : int
+        ; types : Card.Card_type.t list
+        }
+    | Must_be_blocked
     | Sacrifice_for_any_color
     | Clue_draw
     | Create_on_attack of Predefined_token.t
@@ -804,6 +840,7 @@ end
 
 module Static_mod = struct
   type t =
+    | Add_legendary
     | Remove_legendary
     | Add_type of Card.Card_type.t
     | Add_subtype of Subtype.t
@@ -822,6 +859,7 @@ module Static_mod = struct
     | Cant_block
     | Set_cda_pt of Quantity.t * Quantity.t
     | Set_base_pt of Quantity.t * Quantity.t
+    | Set_base_stat of [ `Power | `Toughness ] * Quantity.t
     | Modify_pt of Quantity.t * Quantity.t
     | Switch_pt
   [@@deriving sexp, compare, equal]
@@ -903,6 +941,7 @@ module Printed_characteristics = struct
     }
   ;;
 
+  let legendary t = { t with oracle = { t.oracle with is_legendary = true } }
   let without_legendary t = { t with oracle = { t.oracle with is_legendary = false } }
 
   let with_power_toughness t power toughness =
@@ -974,6 +1013,12 @@ module Evaluated_characteristics = struct
     t.all_creature_types
     || List.exists t.subtypes ~f:(function
       | Creature_type s | Artifact_creature_type s -> String.Caseless.equal s kind
+      | _ -> false)
+  ;;
+
+  let protected_from t other =
+    List.exists t.keywords ~f:(function
+      | Protection_from_creature_type ty -> has_creature_type other ty
       | _ -> false)
   ;;
 
@@ -1063,6 +1108,10 @@ module Cr_object = struct
   let name t = Printed_characteristics.name (current_face t)
   let physical_name t = Printed_characteristics.name t.printed
 
+  let is_attraction_card t =
+    (not t.is_token) && not (List.is_empty (Deck.attraction_lights (physical_name t)))
+  ;;
+
   module For_view = struct
     let oracle t = Printed_characteristics.For_layers_and_view.to_oracle t.printed
     let face t = Printed_characteristics.For_layers_and_view.to_oracle (current_face t)
@@ -1123,9 +1172,10 @@ module Cr_object = struct
     t.suspected <- false;
     t.goaded_by <- Seat.Set.empty;
     (match new_zone with
-     | Battlefield | Graveyard | Exile | Stack | Command -> t.visibility <- Public
-     | Hand -> t.visibility <- Only [ t.owner ]
-     | Library | Outside_game -> t.visibility <- Hidden_from_all);
+     | Battlefield | Graveyard | Exile | Stack | Command | Junkyard ->
+       t.visibility <- Public
+     | Hand | Wishboard -> t.visibility <- Only [ t.owner ]
+     | Library | Attraction_deck | Outside_game -> t.visibility <- Hidden_from_all);
     if not (Zone.equal new_zone Battlefield) then t.controller <- t.owner
   ;;
 end

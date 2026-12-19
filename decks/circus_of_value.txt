@@ -1,0 +1,147 @@
+// IT'S A CIRCUS OF VALUE — Myra the Magnificent (Izzet Attractions & Spellslinger, Archidekt 29165419)
+
+Commander:
+1 Myra the Magnificent
+
+Deck:
+1 Abrade
+1 An Offer You Can't Refuse
+1 Arcane Denial
+1 Arcane Signet
+1 Archway of Innovation
+1 Bamboozling Beeble
+1 Baral and Kari Zev
+1 Barbarian Class
+1 Brainstorm
+1 Burning Wish
+1 Cascade Bluffs
+1 Chaos Warp
+1 Command Performance
+1 Command Tower
+1 Consider
+1 Coruscation Mage
+1 Counterspell
+1 Cunning Wish
+1 Deflecting Swat
+1 Delayed Blast Fireball
+1 Exotic Orchard
+1 Expressive Iteration
+1 Faithless Looting
+1 Fellwar Stone
+1 Ferrous Lake
+1 Fiery Inscription
+1 Fiery Islet
+1 Frantic Search
+1 Frostboil Snarl
+1 Galazeth Prismari
+1 Gamble
+1 Gitaxian Probe
+1 Goblin Electromancer
+1 Grapeshot
+1 Guttersnipe
+1 Inspiring Statuary
+5 Island
+1 Izzet Boilerworks
+1 Izzet Charm
+1 Izzet Signet
+1 Jeska's Will
+1 Knuckles the Echidna
+1 Lightning Bolt
+1 Lightning Greaves
+1 Mana Geyser
+1 Mind Stone
+1 Monitor Monitor
+4 Mountain
+1 Mystic Sanctuary
+1 Negate
+1 Niv-Mizzet, Parun
+1 Opt
+1 Otawara, Soaring City
+1 Pixie Guide
+1 Ponder
+1 Pongify
+1 Preordain
+1 Prismari Command
+1 Reliquary Tower
+1 Resonating Lute
+1 Rhystic Study
+1 Riverpyre Verge
+1 Scorched Geyser
+1 Seat of the Synod
+1 See the Truth
+1 Seething Song
+1 Seize the Spoils
+1 Serum Visions
+1 Shivan Reef
+1 Snap
+1 Solve the Equation
+1 Staff of the Flame Magus
+1 Steam Vents
+1 Storm-Kiln Artist
+1 Stormcarved Coast
+1 Stormcatch Mentor
+1 Sulfur Falls
+1 Swiftfoot Boots
+1 Talrand, Sky Summoner
+1 Temple of Epiphany
+1 Third Path Iconoclast
+1 Thought Vessel
+1 Thousand-Year Storm
+1 Thrill of Possibility
+1 Thundering Falls
+1 Training Center
+1 Unexpected Windfall
+1 Vedalken Squirrel-Whacker
+1 Veyran, Voice of Duality
+1 Windfall
+1 Wyll, Blade of Frontiers
+1 Young Pyromancer
+
+Attractions:
+1 Balloon Stand
+1 Bounce Chamber
+1 Bumper Cars
+1 Clown Extruder
+1 Concession Stand
+1 Costume Shop
+1 Drop Tower
+1 Ferris Wheel
+1 Foam Weapons Kiosk
+1 Fortune Teller
+1 Hall of Mirrors
+1 Haunted House
+1 Information Booth
+1 Kiddie Coaster
+1 Merry-Go-Round
+1 Pick-a-Beeble
+1 Roller Coaster
+1 Spinny Ride
+1 Storybook Ride
+1 Swinging Ship
+1 Trash Bin
+1 Tunnel of Love
+
+Sideboard:
+1 Ancestral Vision
+1 Big Score
+1 Boltwave
+1 Brass's Bounty
+1 Capture of Jingzhou
+1 Dramatic Reversal
+1 Elemental Eruption
+1 Ensnared by the Mara
+1 Flow State
+1 Inevitable Betrayal
+1 Mizzix's Mastery
+1 Mystical Tutor
+1 Pirate's Pillage
+1 Prismari, the Inspiration
+1 Pyretic Ritual
+1 Rise and Shine
+1 Stitch in Time
+1 Stock Up
+1 Strike It Rich
+1 Temporal Manipulation
+1 Thoughtcast
+1 Time Warp
+1 Vandalblast

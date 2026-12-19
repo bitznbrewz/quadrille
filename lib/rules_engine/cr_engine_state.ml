@@ -25,6 +25,11 @@ type internal_action =
       ; from_zone : Zone.t
       ; back_land : Dsl.Face_def.land_face option
       }
+  | Int_exile_from_hand of
+      { obj_id : Ids.Card_instance_id.t
+      ; action : [ `Suspend of int | `Foretell of Cr_mana_cost.t ]
+      ; cost : Cr_mana_cost.t
+      }
   | Int_cast_spell of Dsl.Cast_plan.t
   | Int_activate_ability of activation_plan
 [@@deriving sexp]
@@ -130,6 +135,7 @@ and stack_item =
    is not a chosen target, even when the effect uses the same operation. *)
 and trigger_subject =
   | Event_permanent of ability_source
+  | Event_cards of ability_source list
   | Event_player of Seat.t
   | Event_stack_item of Ids.Stack_item_id.t
   | Event_spell of stack_item * Cr_keyword.t option
@@ -153,7 +159,11 @@ end
 (* A grant to one object is tied to its visit to the zone (CR 400.7).
    A filter grant can cover cards arriving after the grant resolved. *)
 module Play_permission = struct
-  type mode = Normal | On_adventure | Flashback of Cr_mana_cost.t
+  type mode =
+    | Normal
+    | On_adventure
+    | Flashback of Cr_mana_cost.t
+    | Foretold of Cr_mana_cost.t
   [@@deriving sexp, compare, equal]
 
   type scope =
@@ -223,6 +233,7 @@ type additional_payment =
   { retrace_lands : card_id list option
   ; discardable : card_id list
   ; life_or_discard : int option
+  ; discard_required : bool
   ; required_life : int
   ; pay_x_life : bool
   ; sacrifice_reduction : (int * card_id list) option
@@ -261,12 +272,15 @@ module Stack_frame = struct
     { original : stack_item
     ; remaining : int
     ; label : string
+    ; retarget_by : Seat.t option
     ; chosen_rev : Action.Target.t option list
     }
   [@@deriving sexp]
 
   type choice =
     | Modes of stack_item * modes * int list
+    | Independent_target of
+        stack_item * modes * Action.Target.t option * Action.Target.t list
     | Mode_targets of Ids.Stack_item_id.t * modes * Target_spec.t * Action.Target.t list
     | Gift of stack_item * Seat.t list
     | Other_targets of stack_item * Target_spec.t * Action.Target.t list
@@ -280,6 +294,7 @@ module Stack_frame = struct
     | Life_or_discard of cast * card_id list * Cr_mana.Payment_plan.t option
     | Copy_target of copying * Action.Target.t option list
     | Cast_during_resolution of Dsl.Cast_plan.t list
+    | Choose_copy_to_cast of Dsl.Cast_plan.t list * ability_source list
     | Pay_trigger_life of stack_item * int * [ `Prevent | `Resolve ]
   [@@deriving sexp]
 
@@ -289,6 +304,7 @@ module Stack_frame = struct
     | Announce_cast of cast
     | Pay_activation of activation * graveyard_orders
     | Permanent_entered of Seat.t * Dsl.Cast_plan.t
+    | Offer_copies of Seat.t * ability_source list
     | Leave_stack of card_id * Seat.t option
   [@@deriving sexp]
 end
@@ -318,6 +334,24 @@ module Zone_frame = struct
   type batch =
     { prepared_rev : entry list
     ; remaining : entrant list
+    }
+  [@@deriving sexp]
+
+  type roll_purpose =
+    | Effect_result
+    | Visit
+    | Entering of batch * entry * int option
+  [@@deriving sexp]
+
+  type roll =
+    { roller : Seat.t
+    ; sides : int
+    ; purpose : roll_purpose
+    ; ignores : Seat.t option list
+    ; rolls : int list
+    ; remaining_results : int list
+    ; rerolls : (card_id * Cr_mana_cost.t) list
+    ; exchanges : card_id list
     }
   [@@deriving sexp]
 
@@ -414,6 +448,10 @@ module Zone_frame = struct
   [@@deriving sexp]
 
   type choice =
+    | Roll_order of roll
+    | Ignore_roll of roll
+    | Reroll of roll * (card_id * Cr_mana.Payment_plan.t) list
+    | Exchange_roll of roll * (card_id * [ `Power | `Toughness ]) list
     | Opening_permanent of card_id list
     | Entry_tap_order of batch * entry
     | Entry_controller of batch * entrant * Seat.t list
@@ -468,7 +506,7 @@ module Effect_frame = struct
   [@@deriving sexp]
 
   type selection =
-    { from_zone : [ `Battlefield | `Hand | `Hand_or_graveyard ]
+    { from_zone : [ `Battlefield | `Hand | `Hand_or_graveyard | `Wishboard ]
     ; filter : Object_filter.t
     ; min : int
     ; max : int option
@@ -487,6 +525,7 @@ module Effect_frame = struct
     ; reveal : bool
     ; optional : bool
     ; shuffle : bool
+    ; by_controller : bool
     }
   [@@deriving sexp]
 
@@ -551,7 +590,7 @@ module Effect_frame = struct
     ; batch : token list
     ; rules : token_rule list
     ; remaining_events : (Seat.t * token list) list
-    ; created : int
+    ; created : card_id list
     }
   [@@deriving sexp]
 
@@ -561,6 +600,8 @@ module Effect_frame = struct
     | Call_coin
     | Take_revealed of Seat.t * card_id list * card_id list
     | May of Dsl.Core_effect.t
+    | Designate_bearer of card_id list
+    | Choose_branch of Seat.t list * string * (string * Dsl.Core_effect.t) list
     | Modal of Dsl.Core_effect.t list * int list
     | Discard of card_id list * card_id list list * (Seat.t * int * card_id list) list
     | Tuck of card_id
@@ -569,7 +610,7 @@ module Effect_frame = struct
     | Sacrifice_for_trigger of card_id list * string * Dsl.Core_effect.t
     | Counter_unless_paid of stack_item * Cr_mana.Payment_plan.t
     | Offer_search of search collection
-    | Search_cards of search collection * card_id list
+    | Search_cards of Seat.t * search collection * card_id list
     | Choose_tap_state of card_id list
     | Attack_copy of attacking_copies * card_id option list
     | Tap_cards of tap_action * card_id list
@@ -577,6 +618,20 @@ module Effect_frame = struct
     | Scry of bool * card_id list * card_id list
     | Order_kept of bool * card_id list * card_id list * card_id list
     | Take_cards of card_id list * card_id list * [ `Graveyard | `Bottom ]
+    | Choose_opponent of Seat.t list
+    | Opposing_creature of card_id list
+    | Your_creature of card_id option * card_id list
+    | Exile_or_fight of card_id list
+    | Bottom_linked of card_id list
+    | Link_permanent of
+        { candidates : card_id list
+        ; links : ability_source list
+        ; event : Dsl.Core_effect.delayed_event
+        ; whose : Player_rel.t
+        ; counter : Counter_kind.t
+        ; label : string
+        ; body : Dsl.Core_effect.t
+        }
     | Order_bottom of card_id list * card_id list
     | Order_top of card_id list * card_id list * bool
     | Top_permutation of card_id list list * card_id list
@@ -595,12 +650,15 @@ module Effect_frame = struct
   [@@deriving sexp]
 
   type step =
+    | Next_chooser of Seat.t list * string * (string * Dsl.Core_effect.t) list
     | Resolve_sequence of Dsl.Core_effect.t list
     | Bottom_random of Seat.t * card_id list
     | Queue_reflexive of int * string * Dsl.Core_effect.t
     | Report_return of card_id
     | Record_draws of Seat.t list * int
-    | Record_mill of card_id list
+    | Return_at_end_step of card_id list
+    | Refresh_card of card_id
+    | Record_cards of card_id list
     | Remove_spell of Ids.Stack_item_id.t
     | Collect_players of player_task collection
     | Shuffle_search of Seat.t * card_id list * [ `Top | `Bottom | `None ]
@@ -754,7 +812,16 @@ type player_state =
   ; mutable alive : bool
   ; mutable life : int
   ; mana_pool : Mana_pool.t
+  ; mutable restricted_mana : (Mana_symbol.t * Card.Card_type.t list) list
   ; mutable library : Ids.Card_instance_id.t list
+  ; mutable attraction_deck : card_id list
+  ; mutable junkyard : card_id list
+  ; mutable wishboard : card_id list
+  ; mutable visits_this_turn : int
+  ; mutable last_visit : Quadrille_core.Rules_view.visit option
+  ; mutable tickets : int
+  ; mutable ring_level : int
+  ; mutable ring_bearer : (card_id * Timestamp.t) option
   ; mutable hand : Ids.Card_instance_id.t list
   ; mutable graveyard : Ids.Card_instance_id.t list
   ; mutable exile : Ids.Card_instance_id.t list
@@ -788,6 +855,8 @@ type player_state =
   ; mutable rad_counters : int
   ; mutable experience_counters : int
   ; mutable phase_in_at_untap : phase_return list
+  ; mutable phase_in_on_visit : (int * phase_return list) list
+  ; mutable ignore_next_roll : Seat.t list
   }
 [@@deriving sexp, fields ~iterators:map_poly]
 
@@ -851,6 +920,8 @@ type eval_player_key =
   ; casts : int
   ; instants : int
   ; experience : int
+  ; visits : int
+  ; bearer : (card_id * Timestamp.t) option
   ; rad : int
   }
 [@@deriving sexp, equal]
@@ -895,6 +966,8 @@ end
 type eval_cache_key =
   { active_seat : Seat.t
   ; player_filter_state : eval_player_key list
+  ; levels : int Int.Map.t
+  ; phase_history : Int.Set.t Int.Map.t
   ; damage_history : Int.Set.t Int.Map.t
   ; effect_states : (int * int * bool) list
   ; objects : eval_obj_key list
@@ -942,7 +1015,8 @@ type t =
   ; mutable effect_provenance : (Seat.t * string * Ids.Stack_item_id.t option) Int.Map.t
   ; mutable commanders_pending_cz_sba : Ids.Card_instance_id.t list
   ; mutable extra_turns : Seat.t list
-  ; mutable extra_combats : int
+  ; mutable combats_started : int
+  ; mutable extra_combats : pending_trigger option list
   ; mutable resume_turn : Seat.t option
   ; mutable turn : int
   ; mutable active_seat : Seat.t
@@ -952,6 +1026,8 @@ type t =
   ; mutable lands_played_this_turn : int
   ; mutable draw_step_done : bool
   ; mutable cleanup_priority : bool
+  ; mutable permanent_levels : int Int.Map.t
+  ; mutable phased_pairs : Int.Set.t Int.Map.t
   ; mutable damage_pairs_this_turn : Int.Set.t Int.Map.t
   ; mutable permanents_to_graveyard_this_turn : int
   ; mutable creatures_died_this_turn : int
@@ -1086,6 +1162,11 @@ let next_eff_id t =
 
 let obj_exn t id = Hashtbl.find_exn t.objects id
 let find_obj t id = Hashtbl.find t.objects id
+
+let is_bearer t (obj : Cr_object.t) =
+  Option.exists (player t obj.controller).ring_bearer ~f:(fun (id, timestamp) ->
+    Ids.Card_instance_id.equal obj.id id && Timestamp.equal obj.timestamp timestamp)
+;;
 let lookup_def t oracle = Dsl.lookup ~extra_defs:t.extra_defs oracle
 
 (* Protocol cards encode a planeswalker as an artifact or enchantment.

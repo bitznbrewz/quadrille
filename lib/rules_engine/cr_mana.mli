@@ -29,10 +29,10 @@ module Mana_mode : sig
         }
     | Conditional of
         { options : Mana_symbol.t list
-        ; spend : [ `Cost | `Scry of int | `Ineligible ]
+        ; spend : [ `Cost | `Scry of int | `Ineligible | `Spell of int * Card.Card_type.t list ]
         ; abilities : Ids.Card_instance_id.t list
         }
-        (** One mana. Keep the cost being paid separate from inputs
+        (** Keep the cost being paid separate from inputs
             to other mana abilities, including chained Signets. *)
     | Produce_pair of
         { first : Card.Color.t
@@ -102,6 +102,10 @@ module Payment_plan : sig
     ; colors_spent : Card.Color.t list
     ; total_mana_spent : int
     ; leftover_to_pool : Mana_symbol.t list
+    ; restricted_spent : (Mana_symbol.t * Card.Card_type.t list) list
+        [@sexp.default []] [@sexp_drop_default.equal]
+    ; restricted_leftover : (Mana_symbol.t * Card.Card_type.t list) list
+        [@sexp.default []] [@sexp_drop_default.equal]
     }
   [@@deriving sexp, compare, equal]
 end
@@ -121,6 +125,7 @@ val solve_payment
   :  pool:Mana_pool.t
   -> sources:Mana_source.t list
   -> cost:Cr_mana_cost.t
+  -> ?restricted_pool:(Mana_symbol.t * Card.Card_type.t list) list
   -> ?x:int
   -> ?leave_open:Card.Color.t list
   -> ?life_available:int
@@ -141,6 +146,7 @@ val max_affordable_x
   :  pool:Mana_pool.t
   -> sources:Mana_source.t list
   -> cost:Cr_mana_cost.t
+  -> ?restricted_pool:(Mana_symbol.t * Card.Card_type.t list) list
   -> ?reduction:int
   -> ?life_available:int
   -> ?life_due:int

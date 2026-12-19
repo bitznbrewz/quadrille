@@ -225,14 +225,14 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                    List.filter_map t.combat.attacks ~f:(fun a ->
                      if Seat.equal a.defender def_seat then Some a.attacker else None)
                  in
-                 let incoming_evs = List.filter_map incoming ~f:(Map.find eval) in
+                 let incoming_evs = List.filter_map incoming ~f:(fun id -> Option.map (Map.find eval id) ~f:(fun ev -> id,ev)) in
                  let eligible_blockers =
                    List.filter_map t.battlefield ~f:(fun id ->
                      match find_obj t id, Map.find eval id with
                      | Some blk, Some bev
                        when Seat.equal bev.controller def_seat
-                            && List.exists incoming_evs ~f:(fun aev ->
-                                 can_block ~blocker:blk ~blocker_ev:bev ~attacker_ev:aev) -> Some id
+                            && List.exists incoming_evs ~f:(fun (attacker,aev) ->
+                                 can_block t ~attacker ~blocker:blk ~blocker_ev:bev ~attacker_ev:aev) -> Some id
                      | _ -> None)
                  in
                  t.combat.defenders_to_block <- rest;
@@ -384,7 +384,9 @@ let mandatory_attacks t ~eligible_attackers ~legal_defenders =
 let block_score t eval blocks =
   let required rule id =
     Option.exists (Map.find eval id) ~f:(fun ev ->
-      has_static t ev (Combat_requirement rule))
+      has_static t ev (Combat_requirement rule)
+      || (Poly.equal rule `Be_blocked
+          && Evaluated_characteristics.has_grant ev Must_be_blocked))
   in
   let attackers =
     List.map blocks ~f:(fun (b : Action.Block_assignment.t) -> b.attacker)
@@ -398,84 +400,114 @@ let block_requirements t ~incoming_attackers ~eligible_blockers =
   let eval = evaluate_battlefield t in
   let module E = Evaluated_characteristics in
   let ev id = Map.find_exn eval id in
-  let needs_block id = has_static t (ev id) (Combat_requirement `Be_blocked) in
+  let needs_block id =
+    has_static t (ev id) (Combat_requirement `Be_blocked)
+    || Evaluated_characteristics.has_grant (ev id) Must_be_blocked
+  in
   let must_block id = has_static t (ev id) (Combat_requirement `Block) in
-  let flying id = E.has_keyword (ev id) Flying in
-  let air id = flying id || E.has_keyword (ev id) Reach in
-  let cost id = if E.has_keyword (ev id) Menace then 2 else 1 in
-  let blockers =
-    List.filter eligible_blockers ~f:(fun id ->
-      let obj = obj_exn t id in
-      not (obj.tapped || obj.phased_out || (ev id).cant_block))
-    |> List.stable_sort ~compare:(fun a b -> Bool.compare (must_block b) (must_block a))
-  in
-  let total = List.length blockers
-  and aerial = List.count blockers ~f:air in
-  let candidates =
-    List.filter incoming_attackers ~f:(fun id -> E.can_be_blocked (ev id))
-    |> List.stable_sort ~compare:(fun a b -> Int.compare (cost a) (cost b))
-  in
-  let required = List.filter candidates ~f:needs_block in
-  (* Current restrictions give nested sets (ground and flying). For each possible class of
-     first blocked attacker, the cheapest representative dominates. Fill other required
-     slots in increasing order of minimum blockers, reserving airborne blockers for flyers
-     first. Once a ground slot is filled, all remaining compulsory creatures can join that
-     block. *)
-  let plan first =
-    let space = ref total
-    and flyers = ref aerial in
-    let selected = ref [] in
-    let add id =
-      let n = cost id in
-      if n <= !space && ((not (flying id)) || n <= !flyers)
-      then (
-        space := !space - n;
-        if flying id then flyers := !flyers - n;
-        selected := id :: !selected)
-    in
-    add first;
-    List.iter required ~f:(fun id ->
-      if not (Ids.Card_instance_id.equal first id) then add id);
-    let airborne, ground = List.partition_tf !selected ~f:flying in
-    let remaining = ref blockers in
-    let assigned = ref [] in
-    let assign attacker blocker =
-      assigned := { Action.Block_assignment.blocker; attacker } :: !assigned
-    in
-    List.iter (airborne @ ground) ~f:(fun attacker ->
-      let available, rest =
-        List.partition_tf !remaining ~f:(fun id -> (not (flying attacker)) || air id)
-      in
-      let #(group, reserve) = List.split_n available (cost attacker) in
-      List.iter group ~f:(assign attacker);
-      remaining := reserve @ rest);
-    Option.iter
-      (List.hd (ground @ airborne))
-      ~f:(fun attacker ->
-        List.iter !remaining ~f:(fun blocker ->
-          if must_block blocker && ((not (flying attacker)) || air blocker)
-          then assign attacker blocker));
-    List.rev !assigned
-  in
+  let required, optional = List.partition_tf eligible_blockers ~f:must_block in
+  let blockers = required @ optional in
   if List.is_empty blockers
-     || (List.is_empty required && not (List.exists blockers ~f:must_block))
+     || (List.is_empty required && not (List.exists incoming_attackers ~f:needs_block))
   then 0, []
-  else
-    List.fold
-      [ true, true; true, false; false, true; false, false ]
-      ~init:(0, [])
-      ~f:(fun ((score, witness) as best) (mandatory, flies) ->
-        match
-          List.find candidates ~f:(fun id ->
-            Bool.equal (needs_block id) mandatory && Bool.equal (flying id) flies)
-        with
-        | None -> best
-        | Some first ->
-          let blocks = plan first in
-          let n = block_score t eval blocks in
-          if n > score || (n = score && List.length blocks < List.length witness)
-          then n, blocks
-          else best)
+  else (
+    (* Flying, horsemanship, protection and power limits need not give nested sets of
+       blockers. Use the same edges as declaration legality. *)
+    let compatible attacker =
+      List.filter blockers ~f:(fun blocker ->
+        can_block
+          t
+          ~attacker
+          ~blocker:(obj_exn t blocker)
+          ~blocker_ev:(ev blocker)
+          ~attacker_ev:(ev attacker))
+    in
+    let edges =
+      Ids.Card_instance_id.Map.of_alist_exn
+        (List.map incoming_attackers ~f:(fun id -> id, compatible id))
+    in
+    let options id = Map.find_exn edges id in
+    let menace, singles =
+      List.partition_tf incoming_attackers ~f:(fun id -> E.has_keyword (ev id) Menace)
+    in
+    (* Augmenting paths preserve every slot already filled. An enabled menace attacker has
+       two slots, a required ordinary one has one. Other compulsory blockers can join an
+       enabled block for free. *)
+    let add assignment attacker =
+      let seen = Ids.Card_instance_id.Hash_set.create () in
+      let rec place id =
+        List.find_map (options id) ~f:(fun blocker ->
+          if Hash_set.mem seen blocker
+          then None
+          else (
+            Hash_set.add seen blocker;
+            let moved =
+              match Map.find assignment blocker with
+              | None -> Some assignment
+              | Some prior -> place prior
+            in
+            Option.map moved ~f:(Map.set ~key:blocker ~data:id)))
+      in
+      place attacker
+    in
+    let solution enabled assignment =
+      let assignment =
+        List.fold singles ~init:assignment ~f:(fun m id ->
+          if needs_block id then Option.value (add m id) ~default:m else m)
+      in
+      let assignment =
+        List.fold required ~init:assignment ~f:(fun m blocker ->
+          if Map.mem m blocker
+          then m
+          else (
+            match
+              List.find (singles @ enabled) ~f:(fun id ->
+                List.mem (options id) blocker ~equal:Ids.Card_instance_id.equal)
+            with
+            | None -> m
+            | Some attacker -> Map.set m ~key:blocker ~data:attacker))
+      in
+      let blocks =
+        Map.to_alist assignment
+        |> List.map ~f:(fun (blocker, attacker) ->
+          { Action.Block_assignment.blocker; attacker })
+      in
+      block_score t eval blocks, blocks
+    in
+    let compare a b =
+      match Bool.compare (needs_block a) (needs_block b) with
+      | 0 -> List.compare Ids.Card_instance_id.compare (options a) (options b)
+      | c -> c
+    in
+    (* Identical attackers are interchangeable. Explore counts per compatibility class,
+       not permutations of creatures or tokens. *)
+    let groups =
+      List.filter menace ~f:(fun id ->
+        List.length (options id) >= 2
+        && (needs_block id || List.exists (options id) ~f:must_block))
+      |> List.stable_sort ~compare
+      |> List.group ~break:(fun a b -> compare a b <> 0)
+    in
+    let better ((n, blocks) as a) ((m, other) as b) =
+      if n > m || (n = m && List.length blocks <= List.length other) then a else b
+    in
+    let rec search enabled assignment = function
+      | [] -> solution enabled assignment
+      | group :: groups ->
+        let rec prefix enabled assignment group =
+          let best = search enabled assignment groups in
+          match group with
+          | [] -> best
+          | id :: rest ->
+            (match Option.bind (add assignment id) ~f:(fun m -> add m id) with
+             | None -> best
+             | Some m ->
+               let rest = if needs_block id then rest else [] in
+               better best (prefix (id :: enabled) m rest))
+        in
+        prefix enabled assignment group
+    in
+    search [] Ids.Card_instance_id.Map.empty groups)
 ;;
 
 let fallback_action t (prompt : Action.Prompt_kind.t) : Action.t =
@@ -705,6 +737,50 @@ let apply_action_inner t seat (action : Action.t) =
               zone_step t (Land_played (seat, obj_id));
               run_sbas_and_flush t;
               Ok ())
+         | Some (Int_exile_from_hand { obj_id; action; cost }) ->
+           let leave_open =
+             Option.value_map mana_constraint ~default:[] ~f:(fun m -> m.leave_open)
+           in
+           let open Result.Let_syntax in
+           let%map payment =
+             Result.of_option
+               (solve_mana_cost t seat cost ~leave_open)
+               ~error:
+                 "Cannot pay for the special action with the requested mana left open"
+           in
+           let obj = obj_exn t obj_id in
+           (player t seat).standing_yield <- None;
+           t.pending_prompt <- None;
+           t.pending_internal_choices <- [];
+           t.consecutive_passes <- 0;
+           execute_payment_plan t seat payment;
+           let destination = move_object_to_zone t obj ~to_zone:Exile () in
+           if Zone.equal destination Exile
+           then (
+             match action with
+             | `Suspend time ->
+               add_counters t [ obj ] (Generic "time") time;
+               ignore
+                 (emit
+                    t
+                    (Card_suspended
+                       { seat; card_name = Cr_object.physical_name obj; time })
+                  : Ids.Event_seq.t)
+             | `Foretell cost ->
+               obj.face_down <- true;
+               obj.visibility <- Only [ seat ];
+               ignore (emit t (Card_foretold { seat }) : Ids.Event_seq.t);
+               grant_card
+                 ~mode:(Foretold cost)
+                 t
+                 ~player:seat
+                 ~lands:false
+                 ~zone:Exile
+                 obj
+                 ~duration:Starting_next_turn
+                 ~free_cast:false
+                 ~stack_exit:Normal);
+           run_sbas_and_flush t
          | Some (Int_cast_spell plan) ->
            let leave_open =
              Option.value_map mana_constraint ~default:[] ~f:(fun m -> m.leave_open)
@@ -774,7 +850,8 @@ let apply_action_inner t seat (action : Action.t) =
             else (
               match find_obj t blocker, Map.find eval blocker, Map.find eval attacker with
               | Some blk, Some bev, Some aev
-                when can_block ~blocker:blk ~blocker_ev:bev ~attacker_ev:aev ->
+                when can_block t ~attacker ~blocker:blk ~blocker_ev:bev ~attacker_ev:aev
+                ->
                 Hash_set.add seen blocker;
                 None
               | _ -> Some "Illegal block (Flying / Reach / Unblockable / Cant_block)"))
@@ -809,6 +886,7 @@ let apply_action_inner t seat (action : Action.t) =
          | None ->
            t.pending_prompt <- None;
            t.combat.blocks <- blocks @ t.combat.blocks;
+           fire_blocks t blocks;
            List.iter blocks ~f:(fun b ->
              t.combat.blocking_creatures <- Set.add t.combat.blocking_creatures b.blocker;
              t.combat.blocked_attackers <- Set.add t.combat.blocked_attackers b.attacker);
@@ -993,7 +1071,14 @@ let smoke_test_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
       ]
     in
     let deck : Deck.t =
-      { name = "Sandbox"; commander; partner = None; mainboard; primer = "Sandbox smoke-test deck" }
+      { name = "Sandbox"
+      ; commander
+      ; partner = None
+      ; attractions = []
+      ; wishboard = []
+      ; mainboard
+      ; primer = "Sandbox smoke-test deck"
+      }
     in
     let extra_defs = String.Map.singleton oracle.name def in
     match
@@ -1045,7 +1130,7 @@ let smoke_test_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
                     if Seat.equal seat Seat_0
                     then
                       List.find_mapi engine.pending_internal_choices ~f:(fun idx -> function
-                        | Int_play_land { obj_id; _ } | Int_cast_spell { obj_id; _ }
+                        | Int_exile_from_hand { obj_id; _ } | Int_play_land { obj_id; _ } | Int_cast_spell { obj_id; _ }
                           when Ids.Card_instance_id.equal obj_id card_id && not !card_played ->
                           card_played := true;
                           Some idx
@@ -1053,7 +1138,11 @@ let smoke_test_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
                           when Ids.Card_instance_id.equal obj_id card_id && !card_activations < 2 ->
                           incr card_activations;
                           Some idx
-                        | Int_pass | Int_play_land _ | Int_cast_spell _ | Int_activate_ability _ -> None)
+                        | Int_pass
+                        | Int_exile_from_hand _
+                        | Int_play_land _
+                        | Int_cast_spell _
+                        | Int_activate_ability _ -> None)
                     else None
                   in
                   (match matching_idx with

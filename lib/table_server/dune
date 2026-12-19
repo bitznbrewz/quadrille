@@ -2,7 +2,6 @@
  (name quadrille_table_server)
  (public_name quadrille.table_server)
  (private_modules
-  preset_oracle
   card_compiler_fast_path
   card_compiler_ir
   room_types
@@ -31,15 +30,3 @@
   yojson)
  (preprocess
   (pps ppx_jane ppx_yojson_conv)))
-
-; Embed the pinned face metadata so a cold/offline server can still admit
-; the preset without relying on the repo root at runtime.
-(rule
- (targets preset_oracle.ml)
- (deps ../../data/preset_oracle.json)
- (action
-  (with-stdout-to %{targets}
-   (progn
-    (echo "let json = {|")
-    (cat %{deps})
-    (echo "|}")))))

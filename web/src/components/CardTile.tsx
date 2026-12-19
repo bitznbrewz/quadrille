@@ -6,6 +6,7 @@ import {
   faceImageUrl,
   resolveCard,
 } from '../protocol';
+import { objectStatusLabels, RulesBadges } from './RulesStatus';
 import { springEngine } from '../engine/springs';
 import { tableStore } from '../store/tableStore';
 import { LONG_PRESS_INSPECT_MS } from '../engine/touchGestures';
@@ -147,7 +148,11 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
     }, [enableSpringTap, obj?.id, uid]);
 
     const effectiveStackCount = stackCount ?? obj?.stack_count ?? 1;
-    const counterEntries = obj ? Object.entries(obj.counters) : [];
+    const status = obj?.rules_status;
+    const counterEntries = obj ? Object.entries(obj.counters).filter(([name]) =>
+      !(name.toLowerCase() === 'time' && status?.suspended != null)
+      && !(name.toLowerCase() === 'midway' && status?.midway.length),
+    ) : [];
 
     const classes = ['card-tile', faceDown ? 'tone-A' : getFrameToneClass(card)];
     if (faceDown) classes.push('is-face-down');
@@ -252,9 +257,11 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
         onContextMenu={handleContextMenu}
         onPointerEnter={handlePointerEnter}
         onPointerLeave={handlePointerLeave}
-        title={faceDown && !card ? 'Face-down card' : obj?.prepared_spell
-          ? `${face?.name ?? card?.name} · Prepared — ${obj.prepared_spell}`
-          : face?.name ?? card?.name}
+        title={[
+          faceDown && !card ? 'Face-down card' : face?.name ?? card?.name,
+          obj?.prepared_spell && `Prepared — ${obj.prepared_spell}`,
+          ...objectStatusLabels(status),
+        ].filter(Boolean).join(' · ')}
       >
         <div ref={visualRef} className="card-tile-visual">
           {faceDown ? (
@@ -318,6 +325,7 @@ export const CardTile: React.FC<CardTileProps> = React.memo(
         {obj && (
           <>
             <div className="card-overlay-badges">
+              {status && <RulesBadges status={status} />}
               {obj.prepared_spell && (
                 <span className="card-badge prepared" aria-label={`Prepared — ${obj.prepared_spell}`}>
                   PREPARED

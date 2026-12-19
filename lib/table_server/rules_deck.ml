@@ -127,6 +127,8 @@ let of_card_refs
       ~name
       ?(primer = "")
       ~(commanders : Card_ref.t list)
+      ?(attractions = [])
+      ?(wishboard = [])
       ~(mainboard : Card_ref.t list)
       ()
   : (prepared_deck, string) Result.t
@@ -140,7 +142,7 @@ let of_card_refs
        references can carry only the layout, with [is_token] unset. *)
     let%bind () =
       match
-        List.find (commanders @ mainboard) ~f:(fun card ->
+        List.find (commanders @ mainboard @ attractions @ wishboard) ~f:(fun card ->
           card.is_token
           || String.equal card.layout "token"
           || String.equal card.layout "double_faced_token"
@@ -176,7 +178,14 @@ let of_card_refs
     in
     let mainboard_oracles = List.map mainboard ~f:card_ref_to_enriched_oracle in
     let deck : Deck.t =
-      { name; commander; partner; mainboard = mainboard_oracles; primer = String.strip primer }
+      { name
+      ; commander
+      ; partner
+      ; mainboard = mainboard_oracles
+      ; attractions = List.map attractions ~f:card_ref_to_enriched_oracle
+      ; wishboard = List.map wishboard ~f:card_ref_to_enriched_oracle
+      ; primer = String.strip primer
+      }
     in
     let commander_name = Deck.commander_name deck in
     let deck =
@@ -187,7 +196,7 @@ let of_card_refs
     (match Quadrille_rules.Deck.validate_imported_deck ~commander:metadata deck with
      | Error err -> Error err
      | Ok () ->
-       let card_art = build_art_map (commanders @ mainboard) in
+       let card_art = build_art_map (commanders @ mainboard @ attractions @ wishboard) in
        Ok { deck; card_art; commander_name; deck_name = name })
 ;;
 
@@ -216,10 +225,17 @@ let of_preset ~scryfall (preset : Bot_decks.Preset.t)
          ; deck_name = deck.name
          })
   | `Text_deck text ->
-    (match%map Scryfall.resolve_decklist ~allow_sideboard:false scryfall text with
+    (match%map Scryfall.resolve_sections ~auxiliary:`Rules scryfall text with
      | Error err -> Error (Error.to_string_hum err)
-     | Ok (commanders, mainboard, _warnings) ->
-       of_card_refs ~name:preset.name ~primer:preset.primer ~commanders ~mainboard ())
+     | Ok (commanders, mainboard, attractions, wishboard, _warnings) ->
+       of_card_refs
+         ~name:preset.name
+         ~primer:preset.primer
+         ~commanders
+         ~mainboard
+         ~attractions
+         ~wishboard
+         ())
 ;;
 
 let lookup_card_ref

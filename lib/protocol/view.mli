@@ -41,6 +41,7 @@ module Public_player_summary : sig
     ; command_zone : Hand_card_view.t list
     ; commander_casts : (string * int) list
     ; emblems : string list
+    ; rules_status : Quadrille_core.Rules_view.player_status option [@yojson.default None] [@sexp.default None]
     ; commander_damage_taken : (Seat.t * string * int) list
     ; open_mana_sources : int
     }

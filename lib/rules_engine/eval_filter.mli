@@ -16,6 +16,9 @@ type world =
   ; instants_sorceries : Seat.t -> int
   ; experience : Seat.t -> int
   ; rad : Seat.t -> int
+  ; visits : Seat.t -> int
+  ; level : Timestamp.t -> int
+  ; phased_by : Timestamp.t -> Timestamp.t -> bool
   ; hand_size : Seat.t -> int
   ; library_size : Seat.t -> int
   ; graveyard_size : Seat.t -> int
@@ -33,6 +36,7 @@ type world =
    including across an intervening player choice or zone change. *)
 type result =
   { count : int
+  ; maximum : int
   ; excess_damage : bool
   ; controller : Seat.t option
   ; power : int

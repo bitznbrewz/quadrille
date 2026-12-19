@@ -381,6 +381,7 @@ let visible_obj_to_permanent
     ; is_commander = obj.is_commander
     ; tapped = obj.tapped
     ; prepared_spell = obj.prepared_spell
+    ; rules_status = obj.rules_status
     ; summoning_sick = Set.mem summoning_sick_ids obj.id
     ; plus_one_counters = plus_one - minus_one
     ; damage_marked = 0
@@ -442,6 +443,7 @@ let build_seat_view
         ; command_zone = []
         ; commander_casts = []
         ; emblems = []
+        ; rules_status = None
         ; commander_damage_taken = []
         ; open_mana_sources = 0
         }
@@ -481,6 +483,7 @@ let build_seat_view
         ; command_zone
         ; commander_casts
         ; emblems = p.emblems
+        ; rules_status = p.rules_status
         ; commander_damage_taken
         ; open_mana_sources
         })

@@ -20,8 +20,10 @@ end
 module Modification = struct
   type t =
     | Copy_oracle of Card.Oracle_card.t
+    | Copy_face of Printed_characteristics.t
     | Set_controller of Seat.t
     | Override_name of string
+    | Add_legendary
     | Remove_legendary
     | Add_type of Card.Card_type.t
     | Add_subtype of Subtype.t
@@ -41,14 +43,16 @@ module Modification = struct
     | Cant_block
     | Set_cda_pt of int * int
     | Set_base_pt of int * int
+    | Set_base_stat of [ `Power | `Toughness ] * int
     | Modify_pt of int * int
     | Switch_pt
   [@@deriving sexp, compare, equal]
 
   let layer : t -> Layer.t = function
-    | Copy_oracle _ -> L1_copy
+    | Copy_oracle _ | Copy_face _ -> L1_copy
     | Set_controller _ -> L2_control
     | Override_name _ -> L3_text
+    | Add_legendary
     | Remove_legendary
     | Add_type _
     | Add_subtype _
@@ -63,7 +67,7 @@ module Modification = struct
     | Restrict _
     | Cant_block -> L6_ability
     | Set_cda_pt _ -> L7a_cda
-    | Set_base_pt _ -> L7b_set_pt
+    | Set_base_pt _ | Set_base_stat _ -> L7b_set_pt
     | Modify_pt _ -> L7c_modify_pt
     | Switch_pt -> L7d_switch_pt
   ;;
@@ -166,11 +170,13 @@ let apply_modification ~extra_defs ~obj (c : Evaluated_characteristics.t) (m : M
   : Evaluated_characteristics.t
   =
   match m with
+  | Copy_face face -> base_characteristics ~extra_defs { obj with copy_of = Some face }
   | Copy_oracle oracle ->
     base_characteristics ~extra_defs
       { obj with copy_of = Some (Printed_characteristics.of_oracle oracle) }
   | Set_controller seat -> { c with controller = seat }
   | Override_name name -> { c with name }
+  | Add_legendary -> { c with is_legendary = true }
   | Remove_legendary -> { c with is_legendary = false }
   | Add_type ct ->
     if List.mem c.types ct ~equal:Card.Card_type.equal
@@ -232,6 +238,9 @@ let apply_modification ~extra_defs ~obj (c : Evaluated_characteristics.t) (m : M
   | Cant_block -> { c with cant_block = true }
   | Set_cda_pt (p, t) ->
     { c with base_power = Some p; base_toughness = Some t; power = Some p; toughness = Some t }
+  | Set_base_stat (`Power, p) -> { c with base_power = Some p; power = Some p }
+  | Set_base_stat (`Toughness, t) ->
+    { c with base_toughness = Some t; toughness = Some t }
   | Set_base_pt (p, t) ->
     { c with base_power = Some p; base_toughness = Some t; power = Some p; toughness = Some t }
   | Modify_pt (dp, dt) ->

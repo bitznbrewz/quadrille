@@ -115,6 +115,8 @@ let extract_cr_subtypes (card : Card_ref.t) : Cr_types.Subtype.t list =
     | "swamp" -> Some (Cr_types.Subtype.Basic Swamp)
     | "mountain" -> Some (Cr_types.Subtype.Basic Mountain)
     | "forest" -> Some (Cr_types.Subtype.Basic Forest)
+    | "attraction" -> Some Cr_types.Subtype.Attraction
+    | "class" -> Some Cr_types.Subtype.Class
     | "treasure" -> Some Cr_types.Subtype.Treasure
     | "clue" -> Some Cr_types.Subtype.Clue
     | "adventure" -> Some Cr_types.Subtype.Adventure
@@ -187,6 +189,9 @@ let parse_keyword_token (raw : string) : Cr_types.Cr_keyword.t option =
     |> String.lowercase
   in
   match s with
+  | "horsemanship" -> Some Horsemanship
+  | s when String.is_prefix s ~prefix:"protection_from_creature_type_" ->
+    Some (Protection_from_creature_type (String.chop_prefix_exn s ~prefix:"protection_from_creature_type_"))
   | "flying" -> Some Flying
   | "first strike" | "first_strike" -> Some First_strike
   | "double strike" | "double_strike" -> Some Double_strike
@@ -667,7 +672,7 @@ let simple_ramp_spell (tl : Core_meta.Type_line.t) oracle
      | "search your library for a basic land card, put it onto the battlefield tapped, \
         then shuffle" ->
        Some
-         ( (Core (Search_library { who = Controller; filter = And [ Has_type Land; Basic ]; to_zone = Battlefield; to_top = false; tapped = true; count = 1; reveal = true; optional = false; shuffle = true }))
+         ( (Core (Search_library { who = Controller; filter = And [ Has_type Land; Basic ]; to_zone = Battlefield; to_top = false; tapped = true; count = 1; reveal = true; optional = false; shuffle = true; by_controller = false }))
          , [ Ramp { lands_fetched = 1; tapped = true; basic_only = true; to_hand = 0 } ] )
      | _ -> None)
   | _ -> None

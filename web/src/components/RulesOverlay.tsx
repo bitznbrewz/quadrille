@@ -662,6 +662,39 @@ export interface TargetPickerOverlayProps {
   onCancel: () => void;
 }
 
+function playDisplay(
+  { kind, description }: RulesLegalChoice,
+  cardName: string,
+  includesSpecial: boolean,
+  view: TableView,
+  catalog: ReadonlyMap<number, CardRef>,
+  mySeat: Seat | null,
+): ResolvedTargetDisplay {
+  if (kind[0] === 'Special_action') {
+    const { action, cost } = kind[1];
+    const suspend = action[0] === 'Suspend';
+    return {
+      badge: 'ACTION',
+      tone: 'neutral',
+      label: `${suspend ? `Suspend ${action[1]}` : 'Foretell'} · ${cost}`,
+      sub: suspend ? `Exile with ${action[1]} time counters` : 'Exile face down. Cast on a later turn.',
+    };
+  }
+  const target = kind[0] === 'Cast_spell' ? kind[1].target : null;
+  const display = resolveRulesTargetDisplay(target, description, view, catalog, mySeat);
+  if (kind[0] === 'Pass') return display;
+  if (kind[0] === 'Play_land') return { ...display, badge: 'LAND', label: `Play ${kind[1].card_name}`, sub: description };
+
+  const spell = kind[1];
+  const name = includesSpecial ? `Cast ${spell.card_name}` : spell.card_name;
+  if (name.trim().toLowerCase() === cardName.trim().toLowerCase()) return display;
+  return {
+    ...display,
+    label: target ? `${name} → ${display.label}` : name,
+    sub: target ? `${display.sub} · MV ${spell.effective_mana_value}` : description,
+  };
+}
+
 export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
   compact,
   cardName,
@@ -684,20 +717,17 @@ export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
   );
   const selectedChoice =
     selectedIndex !== null ? choices.find((c) => c.index === selectedIndex) ?? null : null;
-  const selectedDisplay = selectedChoice
-    ? resolveRulesTargetDisplay(
-        selectedChoice.kind[0] === 'Cast_spell' ? selectedChoice.kind[1].target : null,
-        selectedChoice.description,
-        view,
-        catalog,
-        mySeat,
-      )
-    : null;
-  const confirmLabel =
-    selectedChoice?.kind[0] === 'Play_land' ? '✓ Confirm Land' : '✓ Confirm Cast';
+  const includesSpecial = choices.some((c) => c.kind[0] === 'Special_action');
+  const displayFor = (choice: RulesLegalChoice) =>
+    playDisplay(choice, cardName, includesSpecial, view, catalog, mySeat);
+  const selectedDisplay = selectedChoice && displayFor(selectedChoice);
+  const action = selectedChoice?.kind[0] === 'Special_action'
+    ? selectedChoice.kind[1].action[0]
+    : selectedChoice?.kind[0] === 'Play_land' ? 'Land' : 'Cast';
+  const confirmLabel = includesSpecial && !selectedChoice ? 'Confirm' : `✓ Confirm ${action}`;
 
   return (
-    <div className="rules-dock-bar target-picker-bar" role="dialog" aria-label={`Choose target for ${cardName}`}>
+    <div className="rules-dock-bar target-picker-bar" role="dialog" aria-label={`Choose ${hasAnyTarget ? 'target' : 'play'} for ${cardName}`}>
       <div className="rules-dock-head">
         <div className="rules-dock-title">
           <span className="rules-dock-badge cobalt">
@@ -709,7 +739,7 @@ export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
             {compact
               ? selectedDisplay ? 'Selected' : `${choices.length} options`
               : selectedDisplay
-              ? `Selected: ${selectedDisplay.label} — click Confirm to cast (Enter)`
+              ? `Selected: ${selectedDisplay.label} — click Confirm (Enter)`
               : hasAnyTarget
                 ? `Click a highlighted target on the board or select below (${choices.length} legal ${choices.length === 1 ? 'target' : 'targets'})`
                 : `Select an option below, then click Confirm (${choices.length} options)`}
@@ -727,8 +757,8 @@ export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
             }}
             title={
               selectedChoice
-                ? `Cast ${cardName} (Shortcut: Enter)`
-                : 'Select a valid target first'
+                ? `${action} ${cardName} (Shortcut: Enter)`
+                : hasAnyTarget ? 'Select a valid target first' : 'Select a play first'
             }
           >
             {confirmLabel}
@@ -740,33 +770,7 @@ export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
       </div>
       <div className="target-picker-grid">
         {choices.map((choice) => {
-          const target = choice.kind[0] === 'Cast_spell' ? choice.kind[1].target : null;
-          const choiceActionName =
-            choice.kind[0] === 'Cast_spell'
-              ? choice.kind[1].card_name
-              : choice.kind[0] === 'Play_land'
-                ? `Play ${choice.kind[1].card_name}`
-                : choice.description;
-          const hasDistinctActionLabel =
-            choiceActionName.trim().toLowerCase() !== cardName.trim().toLowerCase();
-          const display = resolveRulesTargetDisplay(
-            target,
-            choice.description,
-            view,
-            catalog,
-            mySeat,
-          );
-          const primaryLabel = hasDistinctActionLabel
-            ? target
-              ? `${choiceActionName} → ${display.label}`
-              : choiceActionName
-            : display.label;
-          const secondaryLabel =
-            hasDistinctActionLabel && target
-              ? `${display.sub}${choice.kind[0] === 'Cast_spell' ? ` · MV ${choice.kind[1].effective_mana_value}` : ''}`
-              : hasDistinctActionLabel
-                ? choice.description
-                : display.sub;
+          const display = displayFor(choice);
           const isPicked = selectedIndex === choice.index;
           return (
             <button
@@ -794,8 +798,8 @@ export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
                 {display.badge}
               </span>
               <span className="target-choice-text">
-                <strong>{primaryLabel}</strong>
-                <span>{secondaryLabel}</span>
+                <strong>{display.label}</strong>
+                <span>{display.sub}</span>
               </span>
             </button>
           );

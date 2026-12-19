@@ -38,6 +38,8 @@ module Public_player_summary = struct
     ; command_zone : Hand_card_view.t list
     ; commander_casts : (string * int) list
     ; emblems : string list
+    ; rules_status : Quadrille_core.Rules_view.player_status option
+         [@yojson.default None] [@sexp.default None]
     ; commander_damage_taken : (Seat.t * string * int) list
     ; open_mana_sources : int
     }
@@ -195,6 +197,21 @@ module Seat_view = struct
         cmd_tax
         cz
         (if String.is_empty cmd_dmg then "" else sprintf " | CmdDmg=[%s]" cmd_dmg);
+      Option.iter p.rules_status ~f:(fun status ->
+        add
+          "    Attractions=%d Junkyard=%d Visits=%d Wishboard=%d Tickets=%d\n"
+          status.attraction_deck_count
+          (List.length status.junkyard)
+          status.visits_this_turn
+          status.wishboard_count
+          status.tickets;
+        Option.iter status.last_visit ~f:(fun roll ->
+          add
+            "    Last visit roll=%d [%s]\n"
+            roll.result
+            (String.concat ~sep:", " roll.attractions));
+        List.iter status.restricted_mana ~f:(fun (symbol, types) ->
+          add "    Floating %s for %s spells only\n" symbol (String.concat ~sep:"/" types)));
       List.iter p.emblems ~f:(fun text -> add "    Emblem: %s\n" text));
     add "BATTLEFIELD:\n";
     List.iter t.players ~f:(fun p ->
@@ -240,6 +257,21 @@ module Seat_view = struct
                 [ (if perm.is_commander then Some "CMDR" else None)
                 ; (if perm.tapped then Some "TAPPED" else None)
                 ; Option.map perm.prepared_spell ~f:(sprintf "PREPARED=%s")
+                ; Option.map perm.rules_status ~f:(fun status ->
+                    List.filter_opt
+                      [ Option.some_if status.ring_bearer "RING-BEARER"
+                      ; Option.map status.class_level ~f:(sprintf "CLASS=%d")
+                      ; Option.some_if
+                          (not (List.is_empty status.attraction_lights))
+                          ("LIGHTS="
+                           ^ String.concat
+                               ~sep:"/"
+                               (List.map status.attraction_lights ~f:Int.to_string))
+                      ; Option.some_if
+                          (not (List.is_empty status.midway))
+                          ("MIDWAY=" ^ String.concat ~sep:"/" status.midway)
+                      ]
+                    |> String.concat ~sep:",")
                 ; (if perm.summoning_sick then Some "SICK" else None)
                 ; (if perm.damage_marked > 0
                    then Some (sprintf "DMG=%d" perm.damage_marked)

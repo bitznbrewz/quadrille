@@ -14,6 +14,7 @@ val queue_trigger
   -> controller:Seat.t
   -> label:string
   -> ?subject:Action.Target.t option
+  -> ?linked:ability_source list
   -> ?event_spell:(stack_item * Cr_keyword.t option)
   -> ?intervening_if:Cr_card_dsl.Trigger_condition.t
   -> ?trigger_amount:int
@@ -23,6 +24,7 @@ val queue_trigger
   -> ?triggered_by_trigger:bool
   -> ?ability_index:int
   -> ?delay:(Dsl.Core_effect.delayed_event * Player_rel.t * Zone.t option)
+  -> ?extra_combat:bool
   -> ?source_visit:ability_source
   -> Cr_card_dsl.Effect.t
   -> unit
@@ -60,7 +62,7 @@ val expire_effects : t -> f:(Cr_layers.Continuous_effect.t -> bool) -> unit
 
 (** Schedule only directly phased permanents. Indirect attachments return
     with their host, and control is reconciled after the simultaneous event. *)
-val phase_out : t -> controller:Seat.t -> Ids.Card_instance_id.t list -> unit
+val phase_out : ?until_visit:(Timestamp.t * int) -> t -> controller:Seat.t -> Ids.Card_instance_id.t list -> unit
 val phase_in_at_untap : t -> Seat.t -> unit
 
 val apply_entry_control : t -> Cr_object.t -> unit
@@ -90,10 +92,14 @@ val condition_holds : t -> pending_trigger -> bool
 
 val fire_untap : t -> Cr_object.t -> unit
 val fire_sacrificed : t -> before:Evaluated_characteristics.t Ids.Card_instance_id.Map.t -> Cr_object.t -> unit
+val suspended : t -> Cr_object.t -> bool
+val remove_counters : t -> Cr_object.t -> Counter_kind.t -> int -> int
 val add_counters : t -> Cr_object.t list -> Counter_kind.t -> int -> unit
 val fire_step : t -> Cr_card_dsl.Trigger_event.step -> unit
 val fire_spell : t -> item:stack_item -> spent:int -> int
+val roll_die : t -> roller:Seat.t -> visit:bool -> sides:int -> unit
 val fire_library_action : t -> controller:Seat.t -> surveil:bool -> unit
+val fire_blocks : t -> Action.Block_assignment.t list -> unit
 val fire_attacks : t -> controller:Seat.t -> Action.Attack_assignment.t list -> unit
 
 (** Move a group after collecting any commander replacements. Schedule subsequent
@@ -141,6 +147,13 @@ val draw_cards : t -> Seat.t -> int -> unit
 val damage_side_effects : t -> Cr_replacement.Side_effect.t list -> unit
 
 (** The amount a single creature received from all sources in one event. *)
+val trigger_player_damage
+  :  t
+  -> eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t
+  -> Seat.t
+  -> (Ids.Card_instance_id.t * int) list
+  -> unit
+
 val trigger_creature_damage : t -> is_combat:bool -> Ids.Card_instance_id.t -> int -> unit
 
 (** One recipient's actual damage after prevention. The caller applies

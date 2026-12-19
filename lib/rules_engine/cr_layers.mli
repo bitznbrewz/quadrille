@@ -23,8 +23,10 @@ end
 module Modification : sig
   type t =
     | Copy_oracle of Card.Oracle_card.t
+    | Copy_face of Printed_characteristics.t
     | Set_controller of Seat.t
     | Override_name of string
+    | Add_legendary
     | Remove_legendary
     | Add_type of Card.Card_type.t
     | Add_subtype of Subtype.t
@@ -44,6 +46,7 @@ module Modification : sig
     | Cant_block
     | Set_cda_pt of int * int
     | Set_base_pt of int * int
+    | Set_base_stat of [ `Power | `Toughness ] * int
     | Modify_pt of int * int
     | Switch_pt
   [@@deriving sexp, compare, equal]
