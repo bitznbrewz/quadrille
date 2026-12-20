@@ -200,7 +200,7 @@ and quantity ?previous ?target_player ?recipient ctx ~controller (expr : Quantit
     let same = Card.Color.equal color in
     fold (Controlled_by You) (fun n ev ->
       n
-      + List.count (ev.mana_cost.colored @ ev.mana_cost.phyrexian) ~f:same
+      + List.count (ev.mana_cost.colored @ ev.mana_cost.phyrexian @ ev.mana_cost.colorless_hybrid) ~f:same
       + List.count ev.mana_cost.hybrid ~f:(fun (a, b) -> same a || same b))
   | Spells_cast_this_turn -> ctx.world.casts controller
   | Instants_sorceries_cast_this_turn -> ctx.world.instants_sorceries controller

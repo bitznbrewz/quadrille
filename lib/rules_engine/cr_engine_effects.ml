@@ -584,6 +584,14 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
   let matches_card filter id = matches_in t (Lazy.force selector) filter id in
   let known = Option.bind source ~f:(last_known t) in
   let same_source () = Option.value_map source ~default:true ~f:(same_source_object t) in
+  (* CR 400.7e. A leaves trigger can refer to the immediate destination object, but never
+     to a card that has left that zone and returned. An activation has no such exception. *)
+  let same_source_or_destination (obj : Cr_object.t) =
+    same_source ()
+    || match item, known with
+       | Some { kind = Triggered _; _ }, Some info -> Timestamp.equal info.became obj.timestamp
+       | _ -> false
+  in
   let source_present ?(include_phased = false) () =
     let obj = obj_exn t source_id in
     same_source () && Zone.equal obj.zone Battlefield && (include_phased || not obj.phased_out)
@@ -1163,7 +1171,7 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
          let present =
            match zone with
            | `Battlefield -> source_present ()
-           | `Graveyard -> same_source () && Zone.equal obj.zone Graveyard
+           | `Graveyard -> same_source_or_destination obj && Zone.equal obj.zone Graveyard
            | `Stack ->
              Zone.equal obj.zone Stack
              && (match item with Some {kind=Spell {origin=Cast_card; _}; _} -> true | _ -> false)
@@ -1377,11 +1385,12 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
         match from_zone with
         | `Hand | `Hand_sharing_type -> p.hand
         | `Copies_of_previous | `Copies_of_linked -> assert false
-        | `Last_exiled ->
-          Option.to_list
-            (Option.map
-               (List.last (previous_cards Exile))
-               ~f:(fun link -> link.source_id))
+        | `Last_exiled | `Last_exiled_bottom_rest ->
+          (* Check the card as it existed in exile as well as the spell face
+             below. A failed search must not offer a cheap back face. *)
+          (match List.last (previous_cards Exile) with
+           | Some link when matches_card filter link.source_id -> [ link.source_id ]
+           | Some _ | None -> [])
         | `Source_in_exile ->
           if same_source () && Zone.equal (obj_exn t source_id).zone Exile
           then [ source_id ]
@@ -1430,8 +1439,22 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
         in
         choose_one t controller header ("Decline" :: List.map choices ~f:fst)
           (Stack_choice (Cast_during_resolution (List.map choices ~f:snd))));
+      if Poly.equal from_zone `Last_exiled_bottom_rest
+      then (
+        let batch = previous_cards Exile in
+        (* This batch was public, but its new order in the library is hidden. *)
+        let names =
+          List.map batch ~f:(fun link -> Cr_object.physical_name (obj_exn t link.source_id))
+        in
+        report_resolution
+          t
+          (if List.is_empty names then "No cards to exile" else "Exiled " ^ String.concat ~sep:", " names);
+        next (Bottom_exiled_randomly batch));
       source_name
-    | Copy_spell { spell; count } ->
+    | Copy_spell { spell = `Controlled_stack; count } ->
+      Cr_engine_copies.copy_controlled_stack t ~controller (number count);
+      "Copied controlled spells, then activated and triggered abilities"
+    | Copy_spell { spell = (`Event_spell | `Spell _) as spell; count } ->
       let original, storm =
         match spell with
         | `Event_spell ->
@@ -1574,13 +1597,9 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
       source_name
     | Schedule_delayed_trigger { event; whose; controller = who; source_zone; label; body } ->
       let obj = obj_exn t source_id in
-      (* CR 400.7e. A leaves trigger can refer to the immediate destination object, but never to a card
-         that has left that zone and returned. *)
       let eligible =
         Option.value_map source_zone ~default:true ~f:(fun zone ->
-          Zone.equal obj.zone zone
-          && (same_source ()
-              || Option.exists known ~f:(fun info -> Timestamp.equal info.became obj.timestamp)))
+          Zone.equal obj.zone zone && same_source_or_destination obj)
       in
       let subject = match event with
         | Combat_damage_this_combat _ -> target
@@ -2387,6 +2406,15 @@ and effect_step t (ctx : F.context) (step : F.step) =
       let obj = obj_exn t id in
       let objects = [ { obj with id = obj.id }, characteristics t obj ] in
       set_result t (Option.map (previous_result t) ~f:(fun r -> { r with objects }))
+    | Bottom_exiled_randomly links ->
+      (* Capture this exile batch before suspending and exclude cards which
+         left exile during casting, even if the card has since returned. *)
+      let remaining = List.filter_map links ~f:(fun link ->
+        Option.some_if
+          (same_source_object t link && Zone.equal (obj_exn t link.source_id).zone Exile)
+          link.source_id)
+      in
+      moves t ~top:false Library (shuffle_ids t.rng remaining)
     | Record_cards ids ->
       let objects =
         List.map ids ~f:(fun id ->

@@ -229,6 +229,9 @@ let%test_unit "R49. Printed colorless, hybrid and Phyrexian pips survive both co
   List.iter
     [ "{C}", Some (Mana_symbol.Color R), false, 40
     ; "{C}", Some Colorless, true, 40
+    ; "{C/G}", Some Colorless, true, 40
+    ; "{C/G}", Some (Color G), true, 40
+    ; "{C/G}", Some (Color U), false, 40
     ; "{W/B}", Some (Color B), true, 40
     ; "{W/B}", Some (Color W), true, 40
     ; "{W/B}", Some (Color R), false, 40
@@ -242,7 +245,7 @@ let%test_unit "R49. Printed colorless, hybrid and Phyrexian pips survive both co
       List.iter [ fast; lowered ] ~f:(fun def ->
         assert (Option.is_some def.mana_cost_override);
         exercise_payment raw def mana ~should_cast ~life));
-  List.iter [ "{S}"; "{2/W}"; "{U/B/P}"; "{C/G}" ] ~f:(fun cost ->
+  List.iter [ "{S}"; "{2/W}"; "{U/B/P}" ] ~f:(fun cost ->
     let raw = variable_card cost in
     assert (Option.is_none (Card_compiler.try_fast_path_rules raw));
     reject raw rules);
@@ -537,6 +540,88 @@ let%test_unit "Spell events, delayed listeners and entry abilities preserve thei
                       "effect":{"kind":"draw"}}]}|}
     ]
     ~f:(reject instant)
+;;
+
+let%test_unit "A generated Spawn can sacrifice itself for colorless mana without tapping" =
+  let spawn symbol =
+    sprintf
+      {|{"spell":{"kind":"create_token","token":{"name":"Eldrazi Spawn","types":["Creature"],
+         "subtypes":["Eldrazi","Spawn"],"power":0,"toughness":1,
+         "abilities":[{"kind":"sacrifice_for_mana","symbol":"%s"}]}}}|}
+      symbol
+  in
+  let def = accept instant (spawn "C") in
+  let token : D.Token_spec.t =
+    { name = "Eldrazi Spawn"
+    ; types = [ Creature ]
+    ; subtypes = [ Creature_type "Eldrazi"; Creature_type "Spawn" ]
+    ; colors = []
+    ; power = Some 0
+    ; toughness = Some 1
+    ; keywords = []
+    ; tapped = false
+    ; abilities = [ Sacrifice_for_mana Colorless ]
+    }
+  in
+  [%test_eq: D.Spell.t]
+    (Resolve
+       (Core
+          (Create_token { who = Controller; tokens = `Batch [ token ]; count = Const 1 })))
+    def.spell;
+  reject instant (spawn "X")
+;;
+
+let%test_unit "Cast grants, colorless payments and stack copies round-trip through typed IR" =
+  let def =
+    accept
+      artifact
+      {|{"statics":[{"kind":"grant_cast_keyword","keyword":"cascade","from_zone":"hand","filter":"any","applies_to":"you"},
+                    {"kind":"grant_cast_keyword","keyword":"casualty","power":1,"filter":{"type":"Instant"},"applies_to":"you"}],
+         "activated":[{"cost":{"sacrifice_self":true},"effect":{"kind":"add_mana","mana":"C","amount":1}}],
+         "triggers":[{"event":{"kind":"cast_spell","caster":"you"},
+            "optional_payment":{"kind":"controller_may_pay_mana_to_resolve","mana":"{C}{C}"},
+            "effect":{"kind":"copy_spell","spell":"controlled_stack","count":1}}]}|}
+  in
+  [%test_eq: D.Static_def.t list]
+    [ Grant_cast_keyword { filter = Any; keyword = `Cascade (Some Hand); applies_to = You }
+    ; Grant_cast_keyword { filter = Has_type Instant; keyword = `Casualty 1; applies_to = You }
+    ]
+    def.statics;
+  let ability = List.hd_exn def.activated in
+  [%test_eq: (Mana_symbol.t * int) option]
+    (Some (Colorless, 1))
+    (D.Activated_ability_def.sacrifice_mana ability);
+  (* The payment solver cannot spend this mana if doing so would bypass
+     an additional tap cost, timing restriction or activation limit. *)
+  List.iter
+    [ { ability with cost = { ability.cost with tap_self = true } }
+    ; { ability with once_per_turn = true }
+    ; { ability with from_zone = Graveyard }
+    ; { ability with timing = Sorcery_speed }
+    ]
+    ~f:(fun conditional ->
+      [%test_eq: (Mana_symbol.t * int) option]
+        None
+        (D.Activated_ability_def.sacrifice_mana conditional));
+  let trigger = List.hd_exn def.triggers in
+  [%test_eq: D.Trigger_payment.t option]
+    (Some (Controller_may_pay_mana_to_resolve (Cr_mana_cost.make ~colorless:2 [])))
+    trigger.optional_payment;
+  [%test_eq: D.Effect.t]
+    (Core (Copy_spell { spell = `Controlled_stack; count = Const 1 }))
+    trigger.body;
+  [%test_eq: D.Card_def.t]
+    def
+    (D.Card_def.t_of_yojson (D.Card_def.yojson_of_t def));
+  List.iter
+    [ {|{"statics":[{"kind":"grant_cast_keyword","keyword":"casualty","filter":"any","applies_to":"you"}]}|}
+    ; {|{"statics":[{"kind":"grant_cast_keyword","keyword":"casualty","power":-1,"filter":"any","applies_to":"you"}]}|}
+    ; {|{"statics":[{"kind":"grant_cast_keyword","keyword":"cascade","power":1,"filter":"any","applies_to":"you"}]}|}
+    ; {|{"triggers":[{"event":{"kind":"cast_spell","caster":"you"},
+          "optional_payment":{"kind":"controller_may_pay_mana_to_resolve","mana":"{X}"},
+          "effect":{"kind":"draw"}}]}|}
+    ]
+    ~f:(reject artifact)
 ;;
 
 let%test_unit "Circus effects lower without built-in names and require valid choice \

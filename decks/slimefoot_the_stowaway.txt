@@ -1,0 +1,97 @@
+// Slimefoot, the Stowaway — Saproling aristocrats
+Commander:
+1 Slimefoot, the Stowaway
+
+Deck:
+// Saprolings
+1 Tukatongue Thallid
+1 Fungal Infection
+1 Sporecrown Thallid
+1 Saproling Migration
+1 Jade Mage
+1 Necrogenesis
+1 Shroofus Sproutsire
+1 Undercellar Myconid
+1 Golgari Germination
+1 Deathbloom Thallid
+1 Yavimaya Sapherd
+1 Fungal Sprouting
+1 Spore Swarm
+1 Spontaneous Generation
+1 Sporemound
+1 Nemata, Grove Guardian
+1 Verdant Force
+
+// Sacrifice and death triggers
+1 Viscera Seer
+1 Carrion Feeder
+1 Vampiric Rites
+1 Bloodthrone Vampire
+1 Blood Artist
+1 Zulaport Cutthroat
+1 Bastion of Remembrance
+1 Attrition
+1 Poison-Tip Archer
+1 Moldervine Reclamation
+1 Skullclamp
+
+// Mana
+1 Sol Ring
+1 Arcane Signet
+1 Golgari Signet
+1 Talisman of Resilience
+1 Llanowar Elves
+1 Elvish Mystic
+1 Fyndhorn Elves
+1 Birds of Paradise
+1 Nature's Lore
+1 Rampant Growth
+1 Sakura-Tribe Elder
+1 Three Visits
+1 Wood Elves
+1 Seedborn Muse
+
+// Draw and recursion
+1 Night's Whisper
+1 Sign in Blood
+1 Phyrexian Arena
+1 Black Market Connections
+1 Demonic Tutor
+1 Eternal Witness
+1 Regrowth
+1 Phyrexian Reclamation
+1 Beast Whisperer
+
+// Answers and finishers
+1 Beast Within
+1 Putrefy
+1 Infernal Grasp
+1 Withering Torment
+1 Reclamation Sage
+1 Toxic Deluge
+1 Heroic Intervention
+1 Overrun
+1 Overwhelming Stampede
+1 Craterhoof Behemoth
+1 Exsanguinate
+
+// Lands
+1 Command Tower
+1 Exotic Orchard
+1 Overgrown Tomb
+1 Woodland Cemetery
+1 Undergrowth Stadium
+1 Llanowar Wastes
+1 Nurturing Peatland
+1 Deathcap Glade
+1 Twilight Mire
+1 Underground Mortuary
+1 Bojuka Bog
+1 Castle Locthwain
+1 High Market
+1 Verdant Catacombs
+1 Wooded Foothills
+1 Misty Rainforest
+1 Marsh Flats
+11 Forest
+9 Swamp

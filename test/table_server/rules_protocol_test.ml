@@ -729,6 +729,11 @@ let%test_unit "Multiplayer presets come only from the playgroup pod and text dec
   [%test_eq: string list]
     (ids presets)
     (ids (Bot_decks.load_presets ~repo_root:"../.." ()));
+  (* Neither the player picker nor random bot selection may serve import examples. *)
+  let preset_ids = ids presets in
+  List.iter
+    [ "deck_lesbian_mukbang"; "deck_codie_ravenous_codex"; "deck_circus_of_value" ]
+    ~f:(fun id -> assert (not (List.mem preset_ids id ~equal:String.equal)));
   let fictional_commanders =
     List.map Quadrille_rules.Sample_decks.default_pod ~f:(fun (_, deck) ->
       deck.commander.name)
@@ -1167,7 +1172,24 @@ let%test_unit "Revival stack preview keeps the selected cost and rules text with
   [%test_eq: int] 8 (preview physical).cmc
 ;;
 
-let%test_unit "The Temur partner preset preserves both commanders and alternate faces \
+(* Import the same text a player would paste into a rules-enforced room. *)
+let import_example ~scryfall filename =
+  let open Async in
+  let text = In_channel.read_all (Filename.concat "../../decks/examples" filename) in
+  let%map resolved = Scryfall.resolve_sections ~auxiliary:`Rules scryfall text in
+  let commanders, mainboard, attractions, wishboard, warnings = Or_error.ok_exn resolved in
+  [%test_eq: string list] [] warnings;
+  Rules_deck.of_card_refs
+    ~name:(Bot_decks.commander_label commanders)
+    ~commanders
+    ~mainboard
+    ~attractions
+    ~wishboard
+    ()
+  |> Result.ok_or_failwith
+;;
+
+let%test_unit "The Temur partner import preserves both commanders and alternate faces \
                offline"
   =
   Async.Thread_safe.block_on_async_exn (fun () ->
@@ -1175,18 +1197,13 @@ let%test_unit "The Temur partner preset preserves both commanders and alternate 
     let custom_resolver _ = return (String.Map.empty, []) in
     let scryfall =
       Scryfall.create
-        ~cache_dir:(Filename_unix.temp_dir "partner_preset" "")
+        ~cache_dir:(Filename_unix.temp_dir "partner_import" "")
         ~custom_resolver
         ()
     in
-    let preset =
-      Bot_decks.load_presets ~repo_root:"../.." ()
-      |> List.find_exn ~f:(fun p -> String.equal p.id "deck_lesbian_mukbang")
-    in
-    let%bind prepared = Rules_deck.of_preset ~scryfall preset >>| Result.ok_or_failwith in
+    let%bind prepared = import_example ~scryfall "lesbian_mukbang.txt" in
     let commanders, mainboard = Rules_deck.preview_cards prepared in
     [%test_eq: string] "Jenny Flint & Madame Vastra" prepared.commander_name;
-    [%test_eq: string] preset.commander prepared.commander_name;
     [%test_eq: string] prepared.commander_name (Bot_decks.commander_label commanders);
     [%test_eq: string list]
       [ "Jenny Flint"; "Madame Vastra" ]
@@ -1260,20 +1277,16 @@ let%test_unit "The Temur partner preset preserves both commanders and alternate 
     Rules_session.close restored)
 ;;
 
-let%test_unit "Codie preset admits 100 cards and previews inset spells entirely offline" =
+let%test_unit "Codie import admits 100 cards and previews inset spells entirely offline" =
   Async.Thread_safe.block_on_async_exn (fun () ->
     let open Async in
     let scryfall =
       Scryfall.create
-        ~cache_dir:(Filename_unix.temp_dir "codie_preset" "")
+        ~cache_dir:(Filename_unix.temp_dir "codie_import" "")
         ~custom_resolver:(fun _ -> return (String.Map.empty, []))
         ()
     in
-    let preset =
-      Bot_decks.load_presets ~repo_root:"../.." ()
-      |> List.find_exn ~f:(fun p -> String.equal p.id "deck_codie_ravenous_codex")
-    in
-    let%map prepared = Rules_deck.of_preset ~scryfall preset >>| Result.ok_or_failwith in
+    let%map prepared = import_example ~scryfall "codie_ravenous_codex.txt" in
     let commanders, mainboard = Rules_deck.preview_cards prepared in
     [%test_eq: string list]
       [ "Codie, Ravenous Codex" ]

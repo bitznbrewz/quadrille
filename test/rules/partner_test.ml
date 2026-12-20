@@ -5,7 +5,7 @@ open Cr_types
 open Audit_scenario
 
 let deck () =
-  Quadrille_core.Decklist.of_file "../../decks/lesbian_mukbang.txt"
+  Quadrille_core.Decklist.of_file "../../decks/examples/lesbian_mukbang.txt"
   |> Or_error.ok_exn
   |> Deck.of_decklist ~catalog:(force catalog)
   |> Result.ok_or_failwith
@@ -193,7 +193,7 @@ let%test_unit "Partner with targets a player who can decline or find only the na
       [%test_eq: Ids.Card_instance_id.t] vastra.id (List.hd_exn (I.library t Seat_2)).id)
 ;;
 
-let%test_unit "The Jenny and Vastra preset has exactly 100 Full cards and 92 distinct \
+let%test_unit "The Jenny and Vastra example has exactly 100 Full cards and 92 distinct \
                built-ins"
   =
   let deck = deck () in
@@ -216,7 +216,7 @@ let%test_unit "The Jenny and Vastra preset has exactly 100 Full cards and 92 dis
     | Ok () -> ()
     | Error errors ->
       raise_s
-        [%message "Invalid preset card" (oracle.name : string) (errors : string list)]);
+        [%message "Invalid partner deck card" (oracle.name : string) (errors : string list)]);
   let t = with_deck deck in
   List.iter2_exn
     (I.command_zone t Seat_0)

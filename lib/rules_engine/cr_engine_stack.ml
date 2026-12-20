@@ -40,7 +40,7 @@ let fire_spell_cast_triggers t ~caster ~item ~spent (plan : Dsl.Cast_plan.t) =
         ~source_name:ev.name
         ~controller:caster
         ~label:(ev.name ^ " Extort")
-        ~optional_payment:(Some (Controller_may_pay_hybrid_to_resolve (W, B)))
+        ~optional_payment:(Some (Controller_may_pay_mana_to_resolve (Cr_mana_cost.make ~hybrid:[ W, B ] [])))
         (Core (Sequence [ Lose_life (Each Opponent, Const 1); Gain_life (Controller, Previous_count) ])))
     | _ -> ());
   if not is_creature
@@ -235,16 +235,25 @@ let announce_cast t (cast : S.cast) =
   let obj = obj_exn t plan.obj_id in
   let face = plan.face.oracle in
   let from_cz = Zone.equal plan.from_zone Command in
-  let def = lookup_def t face in
   let item =
     List.find_exn t.stack ~f:(fun s -> Ids.Stack_item_id.equal s.stack_id stack_id)
   in
   let target = item.target in
   (* CR 702.40a. Count earlier casts now, even if the resulting ability will have no
      copies to make. It stacks with other cast triggers. *)
-  let granted = granted_storm_instances t seat obj plan.face in
-  let keywords = def.extra_keywords @ List.init granted ~f:(fun _ -> Cr_keyword.Storm) in
-  List.iter keywords ~f:(function
+  List.iter (cast_keywords t seat plan) ~f:(function
+    | Cascade ->
+      (* CR 702.85. Each trigger uses the original mana value even if the
+         spell has left the stack. The spell cast here resolves before the
+         next cascade trigger, and it was cast from exile. *)
+      let filter = Object_filter.And [ Not (Has_type Land); Mana_value (Lt, Trigger_amount) ] in
+      queue_trigger t ~source_id:obj.id ~source_name:item.card_name ~controller:seat
+        ~label:(item.card_name ^ " (Cascade)") ~trigger_amount:(Dsl.Cast_plan.mana_value plan)
+        (Core (Sequence
+          [ Move_object (Exile_top (Controller, `Until filter))
+          ; Cast_now { from_zone = `Last_exiled_bottom_rest; filter
+                     ; cost = Cr_mana_cost.zero; put_lands = false }
+          ]))
     | (Storm | Gravestorm) as keyword ->
       let label, count =
         if Cr_keyword.equal keyword Gravestorm
@@ -261,6 +270,13 @@ let announce_cast t (cast : S.cast) =
         ~trigger_amount:count
         (Core (Copy_spell { spell = `Event_spell; count = Trigger_amount }))
     | _ -> ());
+  (* CR 702.153. A paid casualty trigger survives sacrificing the
+     permanent that granted the ability, and keeps the announced spell. *)
+  for _ = 1 to cast.casualty_paid do
+    queue_trigger t ~source_id:obj.id ~source_name:item.card_name ~controller:seat
+      ~label:(item.card_name ^ " (Casualty)") ~event_spell:(item, None)
+      (Core (Copy_spell { spell = `Event_spell; count = Const 1 }))
+  done;
   t.consecutive_passes <- 0;
   let event_target =
     match target with
@@ -478,9 +494,7 @@ let pay_improvise t (cast : S.cast) =
       ~min ~max candidates (Stack_choice (Improvise (cast, candidates)))
 ;;
 
-let pay_cast t (cast : S.cast) =
-  if not (defer_if_suspended t (Stack_step (Pay_cast cast)))
-  then (
+let pay_delve t (cast : S.cast) =
     let def = lookup_def t cast.plan.face.oracle in
     let candidates = (player t cast.seat).graveyard in
     if List.mem def.extra_keywords Delve ~equal:Cr_keyword.equal
@@ -501,7 +515,50 @@ let pay_cast t (cast : S.cast) =
         ~max
         candidates
         (Stack_choice (Delve (cast, candidates))))
-    else pay_improvise t cast)
+    else pay_improvise t cast
+;;
+
+(* The creature is reserved for this additional cost. It can tap to pay
+   mana first but cannot be sacrificed again, including for mana. *)
+let casualty_payment t (cast : S.cast) id =
+  let extra_life =
+    List.sum (module Int) cast.life_payments ~f:Fn.id + cast.extra.required_life + cast.x_life
+  in
+  solve_spell_payment ~reserved:(id :: cast.sacrifices) t cast.seat (obj_exn t cast.plan.obj_id)
+    ~face:cast.plan.face ~cost:cast.cost ~extra_life ~leave_open:cast.leave_open
+;;
+
+let rec offer_casualty t (cast : S.cast) = function
+  | [] -> pay_delve t cast
+  | power :: rest ->
+    let eval = evaluate_battlefield t in
+    let candidates =
+      List.filter t.battlefield ~f:(fun id ->
+        let obj = obj_exn t id in
+        let ev = Map.find_exn eval id in
+        not obj.phased_out
+        && Seat.equal ev.controller cast.seat
+        && Evaluated_characteristics.is_creature ev
+        && Evaluated_characteristics.effective_power ev >= power
+        && not (List.mem cast.sacrifices id ~equal:Ids.Card_instance_id.equal)
+        && Option.is_some (casualty_payment t cast id))
+    in
+    if List.is_empty candidates then offer_casualty t cast rest
+    else
+      choose_cards t cast.seat
+        (sprintf "Casualty %d — sacrifice a creature to copy %s, or choose none"
+           power cast.plan.face.oracle.name)
+        ~min:0 ~max:1 candidates (Stack_choice (Pay_casualty (cast, rest, candidates)))
+;;
+
+let pay_cast t (cast : S.cast) =
+  if not (defer_if_suspended t (Stack_step (Pay_cast cast)))
+  then
+    let instances = List.filter_map (cast_keywords t cast.seat cast.plan) ~f:(function
+      | Casualty power -> Some power
+      | _ -> None)
+    in
+    offer_casualty t cast instances
 ;;
 
 let finish_cast_spell t ~seat ~(plan : Dsl.Cast_plan.t) ~leave_open ~sacrifices =
@@ -692,7 +749,7 @@ let finish_cast_spell t ~seat ~(plan : Dsl.Cast_plan.t) ~leave_open ~sacrifices 
     (* CR 601.2b–h. Finish all cost choices before mutating mana sources,
        life totals or other zones. In particular, a spent Treasure must not
        sit in a graveyard while waiting for the player to announce X. *)
-    pay_cast t { seat; stack_id; plan; cost; sacrifices; leave_open; payment; life_payments; extra; x_life
+    pay_cast t { seat; stack_id; plan; cost; sacrifices; casualty_paid = 0; leave_open; payment; life_payments; extra; x_life
                ; retrace_land = None; discard = None; additional_life = extra.required_life };
     if Option.is_none t.pending_prompt then run_sbas_and_flush t;
     Ok ()
@@ -1124,8 +1181,8 @@ let trigger_argument t subject =
       (Action.Target.Permanent obj.id)
 ;;
 
-let permanent_entered t controller (plan : Dsl.Cast_plan.t) =
-  let obj = obj_exn t plan.obj_id in
+let permanent_entered t controller id (plan : Dsl.Cast_plan.t) =
+  let obj = obj_exn t id in
   (* CR 603.6a, 702.175a. Offspring is independent of the alternative cost used to cast
      the spell. *)
   if List.exists plan.additional_costs ~f:(function
@@ -1174,7 +1231,8 @@ let stack_step t (step : S.step) =
     | Commit_cast (cast, orders) -> commit_cast t cast orders
     | Announce_cast cast -> announce_cast t cast
     | Pay_activation (activation, orders) -> commit_activation t activation orders
-    | Permanent_entered (controller, plan) -> permanent_entered t controller plan
+    | Permanent_entered (controller, id, plan) -> permanent_entered t controller id plan
+    | Copy_group (phase, items, count) -> Cr_engine_copies.copy_group t phase items count
     | Offer_copies (player,links) -> Cr_engine_copies.offer_copies t player links
     | Leave_stack (id, adventurer) ->
       let obj = obj_exn t id in
@@ -1192,8 +1250,16 @@ let stack_step t (step : S.step) =
 (* CR 608.3. The exit replacement is for this visit to the stack. Do not run entry
    replacements, or create entry triggers, if it exiles the spell. Entry itself can
    suspend for a choice before the new visit exists. *)
-let resolve_permanent t (item : stack_item) (plan : Dsl.Cast_plan.t) =
-  let obj = obj_exn t plan.obj_id in
+let resolve_permanent t (item : stack_item) (plan : Dsl.Cast_plan.t) origin =
+  let obj, was_cast =
+    match origin with
+    | Cast_card -> obj_exn t plan.obj_id, true
+    | Cast_copy colors ->
+      let token = permanent_copy t ~controller:item.controller plan.face.oracle in
+      token.mana_spent_colors <- colors;
+      token, true
+    | Spell_copy -> permanent_copy t ~controller:item.controller plan.face.oracle, false
+  in
   match obj.stack_exit with
   | Exile_on_exit ->
     ignore (move_object_to_zone t obj ~to_zone:Battlefield () : Zone.t);
@@ -1206,8 +1272,8 @@ let resolve_permanent t (item : stack_item) (plan : Dsl.Cast_plan.t) =
         failwith "An Aura resolved without its bound permanent"
       | Resolve _, _ -> None
     in
-    enter_battlefield_object t obj ~controller:item.controller ?attach_to ();
-    stack_step t (Permanent_entered (item.controller, plan));
+    enter_battlefield_object t obj ~controller:item.controller ?attach_to ~was_cast ();
+    stack_step t (Permanent_entered (item.controller, obj.id, plan));
     "Entered battlefield"
 ;;
 
@@ -1249,14 +1315,7 @@ let resolve_top_of_stack t =
            let obj = obj_exn t obj_id in
            let spell = plan.spell in
            if Card.Oracle_card.is_permanent plan.face.oracle
-           then (
-             if is_copy then (
-               (* CR 707.10f. The copy becomes a token as it resolves.
-                  It was neither cast nor created by a token-creation effect. *)
-               let face = Printed_characteristics.of_oracle plan.face.oracle in
-               ignore (enter_tokens t ~controller:item.controller [ face, false ] : Cr_object.t list);
-               "Entered as a token")
-             else resolve_permanent t item plan)
+           then resolve_permanent t item plan origin
            else (
              let eff = Dsl.Spell.body spell in
              let msg =
@@ -1415,10 +1474,7 @@ let resolve_top_of_stack t =
                         tax)
                    [ sprintf "Decline (%s resolves)" label; sprintf "Pay {%d}" tax ]
                | _ -> resolve ())
-            | Some (Controller_may_pay_to_resolve n) ->
-              pay_to_resolve (Cr_mana_cost.make ~generic:n [])
-            | Some (Controller_may_pay_hybrid_to_resolve (a, b)) ->
-              pay_to_resolve (Cr_mana_cost.make ~hybrid:[ a, b ] [])
+            | Some (Controller_may_pay_mana_to_resolve cost) -> pay_to_resolve cost
             | Some (Controller_may_pay_life_to_resolve quantity) ->
               let controller = item.controller in
               let ctx =
@@ -1551,6 +1607,22 @@ let resume_stack_choice t seat (choice : S.choice) indices =
     Ok ()
   | Sacrifice_for_cost (plan, leave_open, cards) ->
     finish_cast_spell t ~seat ~plan ~leave_open ~sacrifices:(select cards indices)
+  | Pay_casualty (cast, rest, candidates) ->
+    (match select candidates indices with
+     | [] -> offer_casualty t cast rest; Ok ()
+     | [ id ] ->
+       (match casualty_payment t cast id with
+        | None -> Error "Cannot pay mana and sacrifice this creature for casualty"
+        | Some payment ->
+          let cast = { cast with payment; sacrifices = cast.sacrifices @ [id]
+                               ; casualty_paid = cast.casualty_paid + 1 } in
+          t.stack <- List.map t.stack ~f:(fun item ->
+            if Ids.Stack_item_id.equal item.stack_id cast.stack_id
+            then { item with announcements = item.announcements @ [ "Casualty" ] }
+            else item);
+          offer_casualty t cast rest;
+          Ok ())
+     | _ -> Error "Choose at most one creature for casualty")
   | Delve (cast, candidates) ->
     let delve_exile = select candidates indices in
     (match solve_cast t cast ~delve:(List.length delve_exile) ~life:0 with
@@ -1586,6 +1658,9 @@ let resume_stack_choice t seat (choice : S.choice) indices =
         }
     in
     finish_cost_choices t cast;
+    Ok ()
+  | Order_copies (items, count) ->
+    Cr_engine_copies.copy_group t `Copy (select items indices) count;
     Ok ()
   | Copy_target (state, choices) ->
     Cr_engine_copies.resume t state (List.nth_exn choices (index ()));

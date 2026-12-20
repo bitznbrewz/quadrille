@@ -12,7 +12,7 @@ type spell_cost =
   ; reduction : int
   }
 
-val granted_storm_instances : t -> Seat.t -> Cr_object.t -> Dsl.Face_def.selected -> int
+val cast_keywords : t -> Seat.t -> Dsl.Cast_plan.t -> Cr_keyword.t list
 
 val effective_spell_cost
   :  t

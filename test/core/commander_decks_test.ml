@@ -7,16 +7,18 @@ let%test_unit "each shipped deck has one or two commanders, 100 cards and only b
   let basics =
     String.Set.of_list [ "plains"; "island"; "swamp"; "mountain"; "forest"; "wastes" ]
   in
-  let dir = "../../decks" in
   let files =
-    Stdlib.Sys.readdir dir
-    |> Array.to_list
-    |> List.filter ~f:(String.is_suffix ~suffix:".txt")
-    |> List.sort ~compare:String.compare
+    List.concat_map [ "../../decks"; "../../decks/examples" ] ~f:(fun dir ->
+      Stdlib.Sys.readdir dir
+      |> Array.to_list
+      |> List.filter ~f:(String.is_suffix ~suffix:".txt")
+      |> List.sort ~compare:String.compare
+      |> List.map ~f:(Filename.concat dir))
   in
   assert (not (List.is_empty files));
-  List.iter files ~f:(fun name ->
-    let contents = In_channel.read_all (Filename.concat dir name) in
+  List.iter files ~f:(fun path ->
+    let name = Filename.basename path in
+    let contents = In_channel.read_all path in
     let deck = Decklist.of_string ~name contents |> Or_error.ok_exn in
     let fail message = failwithf "%s: %s" name message () in
     (match deck.commanders with

@@ -602,8 +602,14 @@ let%test_unit "R49. A nested mode can use the damage event without choosing a ne
      [%test_eq: string list] [ "Draw instead"; "Repeat damage" ] options
    | _, prompt -> raise_s [%message "Expected nested mode choice" (prompt : Action.Prompt_kind.t)]);
   [%test_eq: int] 39 (I.life t Seat_1);
-  [%test_eq: Action.Target.t option] None (List.hd_exn (I.stack_entries t)).target;
+  (* Choose the mode as the trigger goes on the stack (CR 603.3c).
+     The resulting ability reuses the damage recipient without targeting. *)
+  assert (List.is_empty (I.stack_entries t));
   choose t 1;
+  let entry = List.hd_exn (I.stack_entries t) in
+  [%test_eq: Action.Target.t option] None entry.target;
+  [%test_eq: string list] [ "Repeat damage" ] entry.announcements;
+  [%test_eq: int] 39 (I.life t Seat_1);
   settle t;
   [%test_eq: int] 37 (I.life t Seat_1);
   [%test_eq: int] (before - 1) (List.length (I.hand t Seat_0));

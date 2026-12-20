@@ -429,9 +429,7 @@ export const PlayerArea: React.FC<PlayerAreaProps> = React.memo(
         ui.autoStackIdentical,
         ui.expandedStacks,
       );
-      const moves = computeAutoLaneMoves(player.battlefield, catalog, {
-        stackedHiddenIds: hiddenByStack,
-      });
+      const moves = computeAutoLaneMoves(player.battlefield, catalog, hiddenByStack);
       if (moves.length === 0) return;
       const seq = onCommand(cmd.movePositions(moves));
       tableStore.setOptimisticPositions(moves, seq);

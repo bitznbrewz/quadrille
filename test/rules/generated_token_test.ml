@@ -146,6 +146,7 @@ let%test_unit "CR 702.73a, 613.1d. Foundry checks changeling's current types" =
      | Seat_0, Choose_options { options; _ } ->
        act t Seat_0 (Token_identity_test.hire options)
      | _ -> failwith "Expected market modes");
+    settle t;
     let token = single t in
     ignore
       (I.put_on_battlefield t ~owner:Seat_0 (from_catalog "Dress Down") : Cr_object.t);

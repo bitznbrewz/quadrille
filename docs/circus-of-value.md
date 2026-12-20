@@ -1,6 +1,6 @@
 # IT'S A CIRCUS OF VALUE
 
-The [Myra the Magnificent list](../decks/circus_of_value.txt) follows [Archidekt 29165419](https://archidekt.com/decks/29165419). The starting deck has one commander and 99 mainboard cards. Two sections follow the mainboard.
+The [Myra the Magnificent list](../decks/examples/circus_of_value.txt) follows [Archidekt 29165419](https://archidekt.com/decks/29165419). The starting deck has one commander and 99 mainboard cards. Two sections follow the mainboard.
 
 * `Attractions:` contains 22 singleton cards. The [printing data](../data/preset_attractions.json) pins each Scryfall ID, collector number, Visit text and set of lit numbers. A name-only lookup can return a different set of lights. The offline bundle and engine therefore use the same pinned printings.
 * `Sideboard:` contains 23 cards for Burning Wish and Cunning Wish. In a Rules-Enforced lobby, a Wish in the starting deck enables this section. Local `pod sim` and `pod serve` use the explicit `-allow-wishboard` option. Without opt-in, rules imports still reject sideboards. Maybeboards, considering lists and outside-game companions remain excluded even with opt-in.
@@ -19,7 +19,7 @@ Wishboard names appear only to the owner until a Wish reveals a card. Foretell a
 
 The registry adds 38 starting-deck definitions, 22 Attractions and 22 Wish targets. Across all 145 physical cards the [scenario suite](../test/rules/circus_test.ml) asserts 143 Full, two Partial and zero Fallback. Both Partial entries use the reason `Sticker placement requires Unfinity sticker sheets (not modeled)`. This affects Costume Shop and the fourth mode of Command Performance. Opening an Attraction, rolling to visit and gaining two tickets are implemented.
 
-The compiler accepts the reusable instructions through [card_compiler_ir.ml](../lib/table_server/card_compiler_ir.ml). Recompile overlays for schema version 8. Binary seat clients use `commander.join_seat` version 6. The three new event constructors are appended after all existing journal tags. The [session tests](../test/table_server/circus_session_test.ml) cover offline admission, pinned images, private choices and replay.
+The compiler accepts the reusable instructions through [card_compiler_ir.ml](../lib/table_server/card_compiler_ir.ml). Use the [current overlay schema](../README.md#quick-start) when recompiling. Binary seat clients use `commander.join_seat` version 6. The three new event constructors are appended after all existing journal tags. The [session tests](../test/table_server/circus_session_test.ml) cover offline admission, pinned images, private choices and replay.
 
 ## Constructor changes from `a35ec86`
 

@@ -407,7 +407,7 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
             | Combat_damage_this_combat _ -> { unbound with recipients = Affected_player; has_amount = true }
             | Tapped_for_mana_this_turn filter ->
               check_filter ~error:(error label) unbound filter;
-              if Option.is_none (Dsl.Core_effect.triggered_mana future)
+              if Option.is_none (Dsl.Core_effect.fixed_mana_output future)
               then add_error (label ^ " triggered mana needs a fixed positive mana output");
               unbound
             | Next_cast_this_turn f ->
@@ -455,7 +455,7 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
           List.iter tokens ~f:(fun token -> List.iter token.abilities ~f:(function
             | Triggered (`Cast filter, _) | Search_land { filter; _ } -> check_filter ~error:(error label) unbound filter
             | Triggered ((`Dies | `Attacks), _)
-            | Treasure_mana | Food_life | Clue_draw | Blood_filter | Dies_create _ -> ()
+            | Treasure_mana | Sacrifice_for_mana _ | Food_life | Clue_draw | Blood_filter | Dies_create _ -> ()
             | Continuous_grant grant -> check_grant ~error:(error label) grant));
           [ `Count; `Cards ]
         | Deal_damage _ -> check body; [ `Damage; `Count ]
@@ -667,7 +667,7 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
       | Some (Affected_player_may_pay_to_prevent _ | Affected_player_may_pay_life_to_prevent _) -> true
       | Some (Controller_may_pay_life_to_resolve _)
       | None
-      | Some (Controller_may_pay_to_resolve _ | Controller_may_pay_hybrid_to_resolve _) -> false
+      | Some (Controller_may_pay_mana_to_resolve _) -> false
     in
     (match tr.optional_payment with
      | Some (Controller_may_pay_life_to_resolve q) -> check_quantity ~error:(error label) scope 0 q
@@ -675,8 +675,7 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
      | Some
          ( Affected_player_may_pay_to_prevent _
          | Affected_player_may_pay_life_to_prevent _
-         | Controller_may_pay_to_resolve _
-         | Controller_may_pay_hybrid_to_resolve _ ) -> ());
+         | Controller_may_pay_mana_to_resolve _ ) -> ());
     if Option.is_some (Dsl.Effect.secondary_target tr.body)
     then error label "paired targets require a spell or activated ability";
     if needs_affected then check_player ~error:(error label) scope Affected_player;
@@ -700,7 +699,7 @@ let validate_face_bindings ~reverse ~entry_mode_count ~(oracle : Card.Oracle_car
           | Continuous_grant grant -> check_grant ~error grant
           | Triggered (`Cast filter, _) | Search_land { filter; _ } -> selector filter
           | Triggered ((`Dies | `Attacks), _)
-          | Treasure_mana | Food_life | Clue_draw | Blood_filter | Dies_create _ -> ()))
+          | Treasure_mana | Sacrifice_for_mana _ | Food_life | Clue_draw | Blood_filter | Dies_create _ -> ()))
     | Grant_cast_keyword { filter; applies_to; _ } ->
       selector filter;
       check_player ~error unbound applies_to
@@ -816,14 +815,16 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
     check_range ~label:(label ^ ".x_count") ~lo:0 ~hi:3 mc.x_count;
     check_nonneg ~label:(label ^ ".colored.length") (List.length mc.colored);
     check_nonneg ~label:(label ^ ".phyrexian.length") (List.length mc.phyrexian);
-    check_nonneg ~label:(label ^ ".hybrid.length") (List.length mc.hybrid)
+    check_nonneg ~label:(label ^ ".hybrid.length") (List.length mc.hybrid);
+    check_nonneg ~label:(label ^ ".colorless_hybrid.length") (List.length mc.colorless_hybrid)
   in
   let check_keyword ~label = function
     | Cr_keyword.Ward n | Ward_life n -> check_nonneg ~label:(label ^ ".Ward") n
     | Cr_keyword.Delve -> add_auto_pick "keyword.Delve"
     | Cr_keyword.Retrace -> add_auto_pick "keyword.Retrace"
     | Cr_keyword.Soulbond -> add_auto_pick "keyword.Soulbond"
-    | Cr_keyword.Gravestorm | Cr_keyword.Storm
+    | Cr_keyword.Casualty n -> check_nonneg ~label:(label ^ ".Casualty") n
+    | Cr_keyword.Gravestorm | Cr_keyword.Storm | Cr_keyword.Cascade
     | Flying
     | First_strike
     | Double_strike
@@ -848,6 +849,7 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
     | Improvise
     | Convoke
     | Changeling
+    | Devoid
     | Horsemanship
     | Protection_from_creature_type _
     | Crew_power_plus_two -> ()
@@ -951,7 +953,7 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
     List.iter tok.abilities ~f:(function
       | Triggered (_, (`Gain_life n | `Damage_opponents n)) -> check_pos ~label n
       | Search_land { mana; _ } -> check_mana_cost ~label mana
-      | Treasure_mana | Food_life | Clue_draw | Blood_filter | Dies_create _ -> ()
+      | Treasure_mana | Sacrifice_for_mana _ | Food_life | Clue_draw | Blood_filter | Dies_create _ -> ()
       | Continuous_grant grant -> check_mods ~label ~continuous:true grant.mods)
   in
   let rec includes_spell_type = function
@@ -1055,9 +1057,8 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
       | Modal { modes; max_choices; _ } ->
         check_len ~label ~max:max_bound modes;
         let spell = Poly.equal position `Spell in
-        let announced_trigger =
-          Poly.equal position `Trigger && max_choices = 1 && Dsl.Effect.has_chosen_target (Core eff)
-        in
+        (* Binding validation already rejects a trigger combining targeted modes. *)
+        let announced_trigger = Poly.equal position `Trigger in
         if not (spell || announced_trigger)
         then add_auto_pick "non_top_level_Modal (modes chosen during resolution)";
         let position = if spell && max_choices = 1 then `Single_mode else `Nested in
@@ -1320,9 +1321,11 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
        check_nonneg ~label:(label ^ ".condition.count") n);
     (match tr.optional_payment with
      | Some (Controller_may_pay_life_to_resolve q) -> check_value ~label q
-     | None | Some (Controller_may_pay_hybrid_to_resolve _) -> ()
-     | Some (Affected_player_may_pay_to_prevent n | Affected_player_may_pay_life_to_prevent n
-            | Controller_may_pay_to_resolve n) ->
+     | None -> ()
+     | Some (Controller_may_pay_mana_to_resolve cost) ->
+       check_mana_cost ~label:(label ^ ".optional_payment") cost;
+       if cost.x_count <> 0 then add_error (label ^ ": variable trigger payments are unsupported")
+     | Some (Affected_player_may_pay_to_prevent n | Affected_player_may_pay_life_to_prevent n) ->
        check_nonneg ~label:(label ^ ".optional_payment") n);
     check_body ~position:`Trigger ~label:(label ^ ".body") tr.body);
   (* Activated abilities *)
@@ -1445,6 +1448,7 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
       if List.is_empty chapters then add_error (label ^ " requires at least one chapter");
       List.iteri chapters ~f:(fun i chapter ->
         check_core ~label:(sprintf "%s.chapter[%d]" label i) ~depth:0 ~position:`Trigger chapter)
+    | Grant_cast_keyword { keyword = `Casualty n; _ } -> check_nonneg ~label:(label ^ ".Casualty") n
     | Grant_cast_keyword _
     | Look_at_library_top _
     | Entry (Tapped _ | Untapped _ | Prepared)

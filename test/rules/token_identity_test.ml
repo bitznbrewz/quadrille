@@ -46,6 +46,7 @@ let%test_unit "CR 111.3–4, 702.73a and 613.1d,f: changeling acts before abilit
    | Seat_0, Choose_options { options; _ } -> act t Seat_0 (hire options)
    | _, prompt ->
      raise_s [%message "Expected the market's modes" (prompt : Action.Prompt_kind.t)]);
+  settle t;
   let token = List.find_exn (I.battlefield t) ~f:(fun obj -> obj.is_token) in
   check_token token (eval t token);
   let copycat = put { (printed ()) with name = Cr_object.physical_name token } in

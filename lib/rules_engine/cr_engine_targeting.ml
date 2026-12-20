@@ -12,14 +12,13 @@ module Dsl = Cr_card_dsl
 (* CR 601.2. Self modifiers apply on the prospective spell. Other
    grants are relative to each active source's controller. In both cases
    test the selected face, including its CDA and printed colors. *)
-let iter_cast_rules t ~eval seat obj face ~f =
-  let spell, ev = proposed_spell t ~controller:seat obj face in
+let iter_spell_rules t ~eval seat ~from_zone (spell, ev) ~f =
   let apply ~self (ctx : Eval_filter.context) (rule : Dsl.Static_def.t) =
     match rule with
     | Cost_modifier { filter; applies_to; _ }
     | Grant_cast_keyword { filter; applies_to; _ }
       when Bool.equal self (Eval_filter.self_only filter) && Eval_filter.player ctx applies_to seat ->
-      let ctx = Eval_filter.when_casting ctx ~from_zone:obj.zone ~owner:obj.owner in
+      let ctx = Eval_filter.when_casting ctx ~from_zone ~owner:spell.Cr_object.owner in
       if Eval_filter.matches ctx filter spell ev then f ctx rule
     | _ -> ()
   in
@@ -28,18 +27,33 @@ let iter_cast_rules t ~eval seat obj face ~f =
   iter_statics t ~eval ~f:(apply ~self:false)
 ;;
 
-let granted_storm_instances t seat obj face =
-  let count = ref 0 in
-  iter_cast_rules t ~eval:(evaluate_battlefield t) seat obj face ~f:(fun _ -> function
-    | Grant_cast_keyword { keyword = `Storm; _ } -> Int.incr count
+let iter_cast_rules t ~eval seat (obj : Cr_object.t) face ~f =
+  iter_spell_rules t ~eval seat ~from_zone:obj.zone (proposed_spell t ~controller:seat obj face) ~f
+;;
+
+(* CR 601.2i. Use the announced spell's mana value (including X) and actual
+   origin even after it has moved onto the stack. Each instance triggers separately. *)
+let cast_keywords t seat (plan : Dsl.Cast_plan.t) =
+  let eval = evaluate_battlefield t in
+  let spell, ev = spell_characteristics t ~controller:seat plan in
+  let keywords = ref (active_rules t ev).extra_keywords in
+  iter_spell_rules t ~eval seat ~from_zone:plan.from_zone (spell, ev) ~f:(fun _ -> function
+    | Grant_cast_keyword { keyword; _ } ->
+      (match keyword with
+       | `Storm -> keywords := Cr_keyword.Storm :: !keywords
+       | `Cascade zone ->
+         if Option.for_all zone ~f:(Zone.equal plan.from_zone)
+         then keywords := Cascade :: !keywords
+       | `Casualty n -> keywords := Casualty n :: !keywords
+       | `Improvise | `Flash | `Affinity -> ())
     | _ -> ());
-  !count
+  !keywords
 ;;
 
 let granted_keyword t ~eval seat obj face wanted =
   let found = ref (List.mem (player t seat).next_cast_keywords wanted ~equal:Poly.equal) in
   iter_cast_rules t ~eval seat obj face ~f:(fun _ -> function
-    | Grant_cast_keyword { keyword; _ } when Poly.equal (wanted :> [ `Flash | `Affinity | `Improvise | `Storm ]) keyword -> found := true
+    | Grant_cast_keyword { keyword; _ } when Poly.equal (wanted :> [ `Flash | `Affinity | `Improvise | `Storm | `Cascade of Zone.t option | `Casualty of int ]) keyword -> found := true
     | _ -> ());
   !found
 ;;

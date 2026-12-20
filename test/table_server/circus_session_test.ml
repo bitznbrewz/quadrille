@@ -29,14 +29,8 @@ let check_printings (prepared : Rules_deck.prepared_deck) =
       (Deck.attraction_lights card.name))
 ;;
 
-let offline_preset () =
+let offline_import () =
   let open Async in
-  let preset =
-    List.find_exn (Bot_decks.load_presets ()) ~f:(fun p ->
-      String.equal p.id "deck_circus_of_value")
-  in
-  [%test_eq: string] "IT'S A CIRCUS OF VALUE" preset.name;
-  [%test_eq: string] "Myra the Magnificent" preset.commander;
   (* Simulate an unrelated printing from the name resolver. All other metadata, including
      the alternate costs, must come from the bundle. *)
   let custom_resolver _ =
@@ -44,7 +38,11 @@ let offline_preset () =
     return (String.Map.singleton "balloon stand" wrong, [])
   in
   let scryfall = Scryfall.create ~cache_dir:"." ~custom_resolver () in
-  Rules_deck.of_preset ~scryfall preset >>| Result.ok_or_failwith
+  let%map prepared =
+    Rules_protocol_test.import_example ~scryfall "circus_of_value.txt"
+  in
+  [%test_eq: string] "Myra the Magnificent" prepared.commander_name;
+  prepared
 ;;
 
 let state t viewer = S.project_rules_state t ~viewer ~seats_readiness:[]
@@ -83,12 +81,12 @@ let create room_code prepared =
   >>| Result.ok_or_failwith
 ;;
 
-let%test_unit "Bundled Circus preset admits the complete deck offline with all 22 pinned \
+let%test_unit "Myra import admits the complete deck offline with all 22 pinned \
                variants"
   =
   Async.Thread_safe.block_on_async_exn (fun () ->
     let open Async in
-    let%bind prepared = offline_preset () in
+    let%bind prepared = offline_import () in
     let deck = prepared.deck in
     [%test_eq: string list] [] (Quadrille_rules.Deck_support.unsupported_names deck);
     let report = Quadrille_rules.Cr_card_dsl.Coverage_report.compute [ Seat_0, deck ] in
@@ -121,7 +119,7 @@ let apply t seat action =
    the human seat reach the relevant plays in a few turns. *)
 let scenario room_code cards =
   let open Async in
-  let%bind prepared = offline_preset () in
+  let%bind prepared = offline_import () in
   let card name =
     List.find_exn prepared.deck.mainboard ~f:(fun card -> String.equal card.name name)
   in

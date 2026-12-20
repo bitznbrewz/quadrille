@@ -5,6 +5,7 @@
    (file oracle_costs.txt)
    (file ../../catalogs/edh_staples.sexp)
    (glob_files ../../decks/*.txt)
+   (glob_files ../../decks/examples/*.txt)
    (file ../../data/playgroup_pod.json)))
  (libraries
   async

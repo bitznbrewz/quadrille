@@ -106,7 +106,10 @@ let base_characteristics ~extra_defs (obj : Cr_object.t) : Evaluated_characteris
       ~default:(fun () -> Cr_mana_cost.of_protocol oracle.mana_cost)
   in
   let colors =
-    if Option.is_some (Printed.token_text face)
+    (* CR 702.114. Devoid defines color in every zone. Its mana symbols
+       still count towards devotion and Commander color identity. *)
+    if List.mem def.extra_keywords Devoid ~equal:Cr_keyword.equal then []
+    else if Option.is_some (Printed.token_text face)
     then List.dedup_and_sort oracle.color_identity ~compare:Card.Color.compare
     else List.filter Card.Color.all ~f:(Cr_mana_cost.has_color mana_cost)
   in

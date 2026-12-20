@@ -10,9 +10,9 @@ The same legal import must be refused before serving and remain replayable in si
   $ grep 'Verified 1 deterministic' sim.out
   Verified 1 deterministic replays with invariants.
 
-A Rule 0 wishboard requires an explicit opt-in, including in the Myra preset.
+A Rule 0 wishboard requires an explicit opt-in, including in the Myra example.
 
-  $ cp ../../decks/circus_of_value.txt import.txt
+  $ cp ../../decks/examples/circus_of_value.txt import.txt
   $ pod sim -n 1 -max-turns 1 -seed 42 -verify-replays >blocked.out
   Failed to load pod: Rules imports do not support a sideboard, maybeboard or outside-game companion
   [1]

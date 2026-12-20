@@ -41,19 +41,19 @@ opam exec --switch=oxcaml -- dune exec quadrille -- pod sim -n 20 -concurrency 4
 opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
   -pod-file data/playgroup_pod.json -seed 79000 -n 4 -max-turns 24 -no-talk -verify-replays
 
-# Seat the Jenny Flint and Madame Vastra preset in a local playgroup game
+# Seat the Jenny Flint and Madame Vastra example in a local playgroup game
 opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
-  -pod-file data/playgroup_pod.json -deck-file decks/lesbian_mukbang.txt \
+  -pod-file data/playgroup_pod.json -deck-file decks/examples/lesbian_mukbang.txt \
   -catalog catalogs/edh_staples.sexp -seed 3000 -n 1 -no-talk -verify-replays
 
-# Run four local games with the five-color Codie preset and verify every replay
+# Run four local games with the five-color Codie example and verify every replay
 opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
-  -pod-file data/playgroup_pod.json -deck-file decks/codie_ravenous_codex.txt \
+  -pod-file data/playgroup_pod.json -deck-file decks/examples/codie_ravenous_codex.txt \
   -catalog catalogs/edh_staples.sexp -seed 29117778 -n 4 -max-turns 24 -no-talk -verify-replays
 
 # Play Myra with the optional Rule 0 wishboard
 opam exec --switch=oxcaml -- dune exec quadrille -- pod sim -allow-wishboard \
-  -pod-file data/playgroup_pod.json -deck-file decks/circus_of_value.txt \
+  -pod-file data/playgroup_pod.json -deck-file decks/examples/circus_of_value.txt \
   -catalog catalogs/edh_staples.sexp -seed 29165419 -n 4 -max-turns 24 -no-talk -verify-replays
 
 # Check the four guild decks against live Scryfall, then run the exported pod offline
@@ -85,15 +85,24 @@ opam exec --switch=oxcaml -- dune exec quadrille -- pod agent -host 127.0.0.1 -p
 
 New rules-enforced games and `pod serve` require a built-in or validated definition for every card. The synthetic sample pod includes approximations, so use the playgroup file above for strict play. The lobby lets you compile missing cards before starting. `pod sim` and Refine report the names of cards that use approximate rules.
 
-Compiled card overlays require `schema_version = 8`. Recompile overlays from version 7 or earlier. If the server reports an incompatible `cr_dsl_overlay.sexp`, move that cache aside before restarting, then recompile the affected cards in the lobby. Replays and saved sessions without embedded overlays use the same file format. Changes to decision options or event descriptions can still affect verification of older replays.
+Compiled card overlays require `schema_version = 9`. Recompile overlays from version 8 or earlier. If the server reports an incompatible `cr_dsl_overlay.sexp`, move that cache aside before restarting, then recompile the affected cards in the lobby. Replays and saved sessions without embedded overlays use the same file format. Changes to decision options or event descriptions can still affect verification of older replays.
 
-The [Jenny Flint and Madame Vastra preset](decks/lesbian_mukbang.txt) has two commanders and 98 mainboard cards. Put both names on separate lines in the Commander section. Pod JSON uses one `commander` object and an optional `partner` object. Include each commander's front-face `subtypes` for Background and Doctor's companion pairs. The rules engine combines color identities and tracks each physical commander's casts and combat damage separately. Binary seat clients need `commander.join_seat` version 6.
+The three lists in [decks/examples](decks/examples/) are available through **Import Custom Deck…** and the CLI. The lobby and random bot pool skip this directory.
 
-The [Codie, Ravenous Codex preset](decks/codie_ravenous_codex.txt) has one commander and 99 mainboard cards. In Rules-Enforced mode, a `PREPARED` badge shows that a creature has a spell ready. Hover over the creature to see the spell name. When `CAST` appears, select the creature to cast the spell or choose between casting and activating its other abilities. The creature stays on the battlefield. Only the spell goes on the stack.
+The [Jenny Flint and Madame Vastra example](decks/examples/lesbian_mukbang.txt) has two commanders and 98 mainboard cards. Put both names on separate lines in the Commander section. Pod JSON uses one `commander` object and an optional `partner` object. Include each commander's front-face `subtypes` for Background and Doctor's companion pairs. The rules engine combines color identities and tracks each physical commander's casts and combat damage separately. Binary seat clients need `commander.join_seat` version 6.
 
-The [Myra the Magnificent preset](decks/circus_of_value.txt) includes a separate 22-card Attraction deck and a 23-card Rule 0 wishboard. In Rules-Enforced mode, include a Wish in the starting deck to enable the `Sideboard:` or `Wishboard:` section. Both `pod sim` and `pod serve` reject sideboards by default. Use `-allow-wishboard` to opt in. The [rules notes](docs/circus-of-value.md) cover the visit roll, private choices and the two cards with unsupported sticker placement.
+The [Codie, Ravenous Codex example](decks/examples/codie_ravenous_codex.txt) has one commander and 99 mainboard cards. In Rules-Enforced mode, a `PREPARED` badge shows that a creature has a spell ready. Hover over the creature to see the spell name. When `CAST` appears, select the creature to cast the spell or choose between casting and activating its other abilities. The creature stays on the battlefield. Only the spell goes on the stack.
 
-The server embeds card and face metadata for all three presets for offline play. Cached and online printings take precedence except for the Attraction variants pinned in [preset_attractions.json](data/preset_attractions.json). To verify the bundled fields against the [catalog audit snapshot](docs/catalog-audit/full-audit.md), run `python3 tools/export_preset_oracle.py --check` with the bulk file at `data/oracle-cards.jsonl.gz`. Add future offline decks to `PRESETS` in that script and run it without `--check` to regenerate the file.
+The [Myra the Magnificent example](decks/examples/circus_of_value.txt) includes a separate 22-card Attraction deck and a 23-card Rule 0 wishboard. In Rules-Enforced mode, include a Wish in the starting deck to enable the `Sideboard:` or `Wishboard:` section. Both `pod sim` and `pod serve` reject sideboards by default. Use `-allow-wishboard` to opt in. The [rules notes](docs/circus-of-value.md) cover the visit roll, private choices and the two cards with unsupported sticker placement.
+
+The **Clash pod** adds four 100-card presets with built-in rules for every card. In a Rules-Enforced room, open **Your Deck → More preset decks**, pick a commander and wait for the other seats before choosing **Start Rules Game**. Each list also works with **Import Custom Deck…**. Keep the `Commander:` section.
+
+- [Ulalek, Fused Atrocity](decks/ulalek_fused_atrocity.txt) — Cast Eldrazi and keep two colorless mana for a copy. Order a cast trigger below Ulalek if you want to copy it. To sacrifice a Spawn or Scion for mana before a spell resolves, switch to **Full Control** and confirm the token’s mana ability.
+- [Zhulodok, Void Gorger](decks/zhulodok_void_gorger.txt) — Cast a colorless spell of mana value seven or more from hand. Decide whether to cast each cascade hit separately.
+- [Silverquill, the Disputant](decks/silverquill_the_disputant.txt) — Sacrifice a creature with at least one power to copy an instant or sorcery. Confirm with no selection to decline.
+- [Slimefoot, the Stowaway](decks/slimefoot_the_stowaway.txt) — Grow Saprolings and sacrifice them to damage each opponent. Leave priority stops on to activate abilities during other turns.
+
+The server embeds card and face metadata for the four Clash presets and three import examples for offline play. Cached and online printings take precedence except for the Attraction variants pinned in [preset_attractions.json](data/preset_attractions.json). To verify the bundled fields against the [catalog audit snapshot](docs/catalog-audit/full-audit.md), run `python3 tools/export_preset_oracle.py --check` with the bulk file at `data/oracle-cards.jsonl.gz`. Add future offline decks to `OFFLINE_DECKS` in that script and run it without `--check` to regenerate the file.
 
 Sparky compiles `Core_effect` instructions and portable statics, including `Continuous_grant`. The validator rejects built-in-only effects and statics on either face. The [registry audit](docs/rules-audit/backlog.md#use-the-types-to-choose-a-batch) lists the cards that exercise each instruction.
 
@@ -246,7 +255,7 @@ Table itself lets reachable clients join rooms and request game actions, includi
 
 In Rules-Enforced games, hover over a face-up **Lib** pile or tap it to inspect the card. **PLAY** appears when you can legally use that card. Open the pile to play the land, cast the spell, or choose among available actions. The Reality Chip lets you look while unattached and play while attached. Sensei's Divining Top shows the card during its look and reorder decision.
 
-**Fourtop AI Bot Seats** — In the Rules-Enforced lobby, choose your deck, select **Heuristic** or **Sparky LLM**, then click **Fill Bots & Start**. Each open seat gets a random deck and personality, and the game starts immediately. Bots draw from a single shuffled pool of decks from `data/playgroup_pod.json` and `decks/*.txt`, avoiding duplicate commanders whenever possible. To pick a particular deck and personality, use **Customize bot…** on an open seat. With two or more players seated, **Start Rules Game** starts with just those players.
+**Fourtop AI Bot Seats** — In the Rules-Enforced lobby, choose your deck, select **Heuristic** or **Sparky LLM**, then click **Fill Bots & Start**. Each open seat gets a random deck and personality, and the game starts immediately. Bots draw from a single shuffled pool of decks from `data/playgroup_pod.json` and top-level `decks/*.txt` files, avoiding duplicate commanders whenever possible. To pick a particular deck and personality, use **Customize bot…** on an open seat. With two or more players seated, **Start Rules Game** starts with just those players.
 
 In Manual Sandbox, use **+ Add Bot** to choose a preset or paste a Moxfield/plain-text decklist and pick a persona (`Politician`, `Archenemy`, `Timmy`, or `Control`). Bots run in-process over an in-memory `Async.Pipe` and use the same `View.for_viewer` hidden-information firewall as human players. **Sparky LLM** adds `Social_ledger` table talk and falls back to **Heuristic** if Sparky is asleep. Pause/Resume or Undo anytime to fix triggers or take over a seat.
 

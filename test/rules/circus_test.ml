@@ -26,7 +26,7 @@ let top t name = I.put_on_top_of_library t ~owner:Seat_0 (from_catalog name)
 let same (a : Cr_object.t) (b : Cr_object.t) = Ids.Card_instance_id.equal a.id b.id
 
 let parsed () =
-  Quadrille_core.Decklist.of_file "../../decks/circus_of_value.txt" |> Or_error.ok_exn
+  Quadrille_core.Decklist.of_file "../../decks/examples/circus_of_value.txt" |> Or_error.ok_exn
 ;;
 
 let import list = Deck.of_decklist ~catalog:(force catalog) ~allow_wishboard:true list
@@ -73,7 +73,7 @@ let%test_unit "Attraction deck and Rule-0 wishboard are disjoint from the hundre
 ;;
 
 let%test_unit "Wishboard opt-in excludes companion and maybeboard cards" =
-  let text = In_channel.read_all "../../decks/circus_of_value.txt" in
+  let text = In_channel.read_all "../../decks/examples/circus_of_value.txt" in
   let replacing section =
     String.substr_replace_all text ~pattern:"Sideboard:" ~with_:section
     |> Quadrille_core.Decklist.of_string
@@ -838,7 +838,7 @@ let%test_unit "Villainous choices finish in turn order and the caster announces 
     ~f:(fun o -> [%test_eq: Zone.t] Exile o.zone)
 ;;
 
-let%test_unit "All 145 preset cards have built-in rules. Only the two sticker \
+let%test_unit "All 145 Myra cards have built-in rules. Only the two sticker \
                instructions are partial"
   =
   let d = deck () in
@@ -856,14 +856,13 @@ let%test_unit "All 145 preset cards have built-in rules. Only the two sticker \
     (145, 143, 2, 0)
     (report.total_cards, report.full_cards, report.partial_cards, report.fallback_cards);
   (* The public compiler excludes quarantined effects and is deliberately stricter than
-     the registry about free equip and delayed modal abilities. *)
+     the registry about free equip. *)
   let builtin_only =
     String.Set.of_list
       [ "Tunnel of Love"
       ; "Chaos Warp"
       ; "Expressive Iteration"
       ; "Lightning Greaves"
-      ; "Arcane Denial"
       ]
   in
   List.iter (Deck.cards d) ~f:(fun oracle ->

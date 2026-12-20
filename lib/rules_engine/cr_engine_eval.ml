@@ -400,6 +400,11 @@ let outside_characteristics ?casting_from t (obj : Cr_object.t) =
 
 (* The proposed face and casting player determine characteristics for
    cost increases, reductions and permission filters (CR 601.2). *)
+let spell_colors (ev : Evaluated_characteristics.t) cost =
+  if Evaluated_characteristics.has_keyword ev Devoid then []
+  else List.filter Card.Color.all ~f:(Cr_mana_cost.has_color cost)
+;;
+
 let proposed_spell t ~controller (obj : Cr_object.t) (face : Dsl.Face_def.selected) =
   let casting_from = obj.zone in
   let obj =
@@ -415,7 +420,7 @@ let proposed_spell t ~controller (obj : Cr_object.t) (face : Dsl.Face_def.select
   , { ev with
       mana_cost = face.printed
     ; mana_value = Cr_mana_cost.mana_value face.printed
-    ; colors = List.filter Card.Color.all ~f:(Cr_mana_cost.has_color face.printed)
+    ; colors = spell_colors ev face.printed
     } )
 ;;
 
@@ -434,7 +439,7 @@ let spell_characteristics t ~controller (plan : Dsl.Cast_plan.t) =
   in
   let ev = outside_characteristics t obj in
   obj, { ev with mana_cost = plan.face.printed; mana_value = Dsl.Cast_plan.mana_value plan
-               ; colors = List.filter Card.Color.all ~f:(Cr_mana_cost.has_color plan.face.printed) }
+               ; colors = spell_colors ev plan.face.printed }
 ;;
 
 (* CR 614.12. Look ahead without putting the entrant on the battlefield
@@ -675,10 +680,15 @@ let opponent_land_colors t seat =
         let def = active_rules t ev in
         (* Scene of the Crime's second mana ability has an explicit choice
            of creature and color. CR 106.7 ignores both tap costs. *)
-        if List.exists def.activated ~f:(fun ab ->
-             Zone.equal ab.from_zone Battlefield
-             && match ab.body with Core (Add_mana { mana = Any_color; _ }) -> true | _ -> false)
-        then cols := Card.Color.all @ !cols;
+        List.iter def.activated ~f:(fun ab ->
+          if Zone.equal ab.from_zone Battlefield then
+            match ab.body with
+            | Core (Add_mana { mana = Any_color; _ }) -> cols := Card.Color.all @ !cols
+            | Core body ->
+              (match Dsl.Core_effect.fixed_mana_output body with
+               | Some (Color c, _) -> cols := c :: !cols
+               | Some (Colorless, _) | None -> ())
+            | Special _ -> ());
         List.iter def.mana_abilities ~f:(function
           | Simple_colors cs | Pain cs | Horizon cs | Produce_colors { colors = cs; _ } -> cols := cs @ !cols
           | Chosen_color -> cols := Option.to_list (chosen_color obj) @ !cols
@@ -777,7 +787,7 @@ let mana_on_tap t ~eval (obj : Cr_object.t) (ev : Evaluated_characteristics.t) =
          && Eval_filter.matches ctx filter obj ev
       then
         Option.value_map
-          (Dsl.Core_effect.triggered_mana body)
+          (Dsl.Core_effect.fixed_mana_output body)
           ~default:[]
           ~f:(fun (symbol, n) -> List.init n ~f:(fun _ -> symbol))
       else []
@@ -952,6 +962,13 @@ let untapped_mana_sources
       if not ev.abilities_removed
       then (
         let def = active_rules t ev in
+        (* CR 605.3a. Use the same nontapping ability a player may
+           activate while holding priority, even on a new or tapped token. *)
+        List.iter def.activated ~f:(fun ab ->
+          Option.iter (Dsl.Activated_ability_def.sacrifice_mana ab) ~f:(fun (symbol, amount) ->
+            modes := Produce_choice
+              { options = [ symbol ]; amount; life_cost = 0; self_damage = 0
+              ; sacrifice_self = true; tap_self = false } :: !modes));
         if not tapped && not (summoning_sick obj ev) then
           Option.iter (counter_mana_ability ~tap:true def) ~f:(fun (kind, count, symbol, amount) ->
             if Cr_object.counter_count obj kind >= count then

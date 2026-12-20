@@ -1309,6 +1309,10 @@ module Instruction = struct
     let open Token_ability in
     let obj = as_object json in
     match%bind kind obj with
+    | "sacrifice_for_mana" ->
+      let%bind () = fields obj [ "symbol" ] in
+      let%map symbol = required obj "symbol" mana_symbol in
+      Sacrifice_for_mana symbol
     | "treasure_mana" ->
       let%map () = fields obj [] in
       Treasure_mana
@@ -1880,6 +1884,7 @@ module Instruction = struct
         let%bind () = fields [ "spell"; "count" ] in
         let%bind spell = required obj "spell" (function
           | `String "event_spell" -> Ok `Event_spell
+          | `String "controlled_stack" -> Ok `Controlled_stack
           | json ->
             (match%bind target json with
              | `Spell f -> Ok (`Spell f)
@@ -1897,6 +1902,7 @@ module Instruction = struct
           | "hand_sharing_type" -> Ok `Hand_sharing_type
           | "source_in_exile" -> Ok `Source_in_exile
           | "last_exiled" -> Ok `Last_exiled
+          | "last_exiled_bottom_rest" -> Ok `Last_exiled_bottom_rest
           | _ -> Error "Unknown cast permission"
         in
         let%bind filter = required obj "filter" filter in
@@ -2156,12 +2162,25 @@ module Instruction = struct
       let%map applies_to = applies_to () in
       Cost_modifier { filter; delta; applies_to }
     | "grant_cast_keyword" ->
-      let%bind () = fields [ "filter"; "keyword"; "applies_to" ] in
+      let keyword = json_string_opt obj "keyword" in
+      let extras =
+        match keyword with
+        | Some "cascade" -> [ "from_zone" ]
+        | Some "casualty" -> [ "power" ]
+        | _ -> []
+      in
+      let%bind () = fields ([ "filter"; "keyword"; "applies_to" ] @ extras) in
       let%bind filter = pred () in
       let%bind applies_to = applies_to () in
       let%map keyword =
-        match json_string_opt obj "keyword" with
+        match keyword with
         | Some "storm" -> Ok `Storm
+        | Some "cascade" ->
+          let%map from_zone = optional obj "from_zone" zone in
+          `Cascade from_zone
+        | Some "casualty" ->
+          let%map n = required obj "power" int in
+          `Casualty n
         | _ -> cast_keyword obj
       in
       Grant_cast_keyword { filter; keyword; applies_to }
@@ -2344,7 +2363,13 @@ let parse_trigger (obj : Yojson.Safe.t) : (Dsl.Trigger_def.t, string) Result.t =
        | Some "affected_player_may_pay_to_prevent" ->
          generic (fun n -> Dsl.Trigger_payment.Affected_player_may_pay_to_prevent n)
        | Some "controller_may_pay_to_resolve" ->
-         generic (fun n -> Dsl.Trigger_payment.Controller_may_pay_to_resolve n)
+         generic (fun n -> Dsl.Trigger_payment.Controller_may_pay_mana_to_resolve
+           (Cr_types.Cr_mana_cost.make ~generic:n []))
+       | Some "controller_may_pay_mana_to_resolve" ->
+         let%bind () = check_fields "optional_payment" pobj [ "kind"; "mana" ] in
+         let%bind cost = Selector.required pobj "mana" Selector.text in
+         let%map mana = parse_cr_mana_cost_str cost in
+         Some (Dsl.Trigger_payment.Controller_may_pay_mana_to_resolve mana)
        | Some "controller_may_pay_life_to_resolve" ->
          let%bind () = check_fields "optional_payment" pobj [ "kind"; "amount" ] in
          let%map q = Selector.required pobj "amount" Instruction.value in
@@ -2356,7 +2381,8 @@ let parse_trigger (obj : Yojson.Safe.t) : (Dsl.Trigger_def.t, string) Result.t =
             , Option.bind (json_string_opt pobj "c2") ~f:parse_proto_color_opt )
           with
           | Some c1, Some c2 when not (P_card.Color.equal c1 c2) ->
-            Ok (Some (Dsl.Trigger_payment.Controller_may_pay_hybrid_to_resolve (c1, c2)))
+            Ok (Some (Dsl.Trigger_payment.Controller_may_pay_mana_to_resolve
+              (Cr_types.Cr_mana_cost.make ~hybrid:[ c1, c2 ] [])))
           | _ -> Error "controller_may_pay_hybrid_to_resolve requires two distinct colors")
        | Some other -> Error (sprintf "Unknown optional_payment kind %S" other)
        | None -> Error "optional_payment missing 'kind'")
@@ -2895,7 +2921,7 @@ let summarize_mana_ability : Dsl.Mana_ability_spec.t -> string = function
     sprintf "%s (tainted)" (String.concat ~sep:"/" (List.map colors ~f:color_sym))
   | River_of_tears -> "{U}/{B}"
   | Spire_of_industry -> "{C} / Any color"
-  | Treasure_sac -> "Sac: Any color"
+  | Treasure_sac -> "Tap, sacrifice: Any color"
   | Vivi_power_mana -> "Dynamic mana"
   | Colored_amount { colors; amount; any_color; _ } ->
     if any_color
@@ -3175,6 +3201,8 @@ Put each target on the consuming instruction in its "target" or "who" field. Omi
 - Use {"kind":"cast_spell","caster":"you","filter":{"or":[{"type":"Instant"},{"type":"Sorcery"}]},"include_copies":true} for magecraft. Use without_mana for free casts. For casts without copies use nth_this_turn, expend (a mana threshold) or origin ("outside_hand", "prepared" or a zone). Set "amount":"mana_value" to bind trigger_amount to the spell’s mana value, including X. The default is mana_spent. draw_card takes player and optional nth_this_turn. life_change takes player and change (gain, first_gain, lose, pay). graveyard_move takes player, direction (entering, leaving) and optional filter.
 - Use {"kind":"deals_damage","source":"self","damage_kind":"combat","target":{"player":"any"}}. Damage kinds are either, combat and noncombat. exact_amount is optional. Use "one_or_more_creatures" for a single trigger per source regardless of how many creatures it damaged simultaneously. The event target is "any" to bind the damageable subject, {"creature":"any"} to bind the damaged creature and its controller, {"affected":"opponent"} to bind a player or {"player":"any"} for a player restriction alone. For a creature being dealt damage, omit source to observe the combined amount. Set source to a filter, including "any", to observe each source separately.
 - Use {"kind":"attacks","player":"you","attacker":"self"} per matching attacker. Omit attacker for one trigger per declaration. Optional fields are minimum, defending and first_time. Use {"kind":"step_begins","step":"upkeep","player":"any"} with upkeep, draw, first_main, postcombat_main, begin_combat or end_step. final_chapter takes player.
+- A "grant_cast_keyword" static can grant "casualty" with a minimum "power", or "cascade" with an optional "from_zone" such as "hand". Repeat the static for multiple instances. A "cast_now" from "last_exiled_bottom_rest" returns all uncast exiled cards from that instruction to the bottom in random order.
+- For an optional fixed mana payment by a trigger's controller, use "optional_payment":{"kind":"controller_may_pay_mana_to_resolve","mana":"{C}{C}"}. For a generated token's nontapping mana sacrifice, use "abilities":[{"kind":"sacrifice_for_mana","symbol":"C"}] in its token spec. For a card with that ability use "activated":[{"cost":{"sacrifice_self":true},"effect":{"kind":"add_mana","mana":"C","amount":1}}].
 - Use "treasure", "food", "clue", "blood" or "urza_construct" token presets for their abilities. A custom token gets only its listed abilities. Use "treasure_mana", "food_life", "clue_draw", "blood_filter" or a continuous_grant object in its "abilities" array. The grant uses the same filter, condition and modifications as a card static. An activation cost can use "sacrifice_matching":{"filter":FILTER,"count":3,"different_names":true}. Use "x" as count for any number.
 - Mana abilities also include {"kind":"counted","symbol":"U","amount":{"count_objects":{"subtype":"Clue"}}}, {"kind":"restricted","symbol":"C","filter":{"type":"Artifact"}} and {"kind":"commander_color_scry","count":1}.
 Write only Core_effect instructions. Each object has a lower-case "kind". Omit unsupported mechanics and describe them under "omissions". Never use card names as operations or output serialized Card_def, runtime identities or private built-in operations.
@@ -3195,6 +3223,7 @@ Use a Quantity for amounts, counts and P/T. Besides the values above, use {"scal
 - Optional life payments on triggers use "optional_payment":{"kind":"controller_may_pay_life_to_resolve","amount":"trigger_amount"} with a bound amount, or a fixed amount.
 - {"kind":"schedule_delayed_trigger","step":"upkeep","whose":"any","controller":"controller","label":"Delayed draw","body":{"kind":"draw"}}. Optionally require "source_zone":"graveyard" or "battlefield". To track previously moved cards, use "link_zone" and optionally "if_links_remain":true to trigger only if at least one is still there. exile_impulse takes "count", optional "free_cast" and "duration" ("until_end_of_turn", "until_end_of_next_turn", "starting_next_turn" or "while_in_zone"). Omit duration to exile without permission. grant_play_permission takes "cards" (own_gy_card domain, "exiled_source" after moving the source, or {"from_graveyards":FILTER}), "duration", "lands" (true to also permit land plays), "free_cast" and "stack_exit" (normal, exile_on_exit or exile_instead_of_graveyard).
 - Use {"kind":"grant_next_cast_keyword","keyword":"improvise"} for the next spell this turn. A reflexive_sacrifice takes "filter", "count" (integer or "x"), "label" and "body". The body chooses its own targets after the sacrifice and may use trigger_amount.
+- To copy all controlled spells followed by other controlled activated and triggered abilities use {"kind":"copy_spell","spell":"controlled_stack","count":1}.
 - To copy a spell use {"kind":"copy_spell","spell":"event_spell","count":1} on a cast trigger, or replace event_spell with a {"domain":"spell","filter":FILTER} target. For next-spell triggers use "next_cast_this_turn":FILTER instead of step. Use "tapped_for_mana_this_turn":FILTER with a fixed add_mana body, or "combat_damage_this_combat":FILTER for a targeted combat damage listener.
 - For a casting permission during resolution use {"kind":"cast_now","from_zone":"hand","filter":"permanent","cost":"{0}"}. With "from_zone":"reveal_top", put_lands true puts a revealed land onto the battlefield. For a copied attacking creature use {"kind":"create_copy","attacking_other_opponents":true,"tapped":true}.
 - Use {"one_or_two":{"domain":"creature"}} for one or two creature targets, "up_to":2 for move_object from your graveyard to hand, and "previous_cards" for move_matching after mill. Choose_cards can also discard from hand or sacrifice from the battlefield. Use "previous_decliners" as the recipient for players who declined.

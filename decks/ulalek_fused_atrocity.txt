@@ -1,0 +1,112 @@
+// Ulalek, Fused Atrocity — Eldrazi and the second wave
+Commander:
+1 Ulalek, Fused Atrocity
+
+Deck:
+// Eldrazi
+1 Blisterpod
+1 Nest Invader
+1 It That Heralds the End
+1 Emrakul's Messenger
+1 Snapping Voidcraw
+1 Herald of Kozilek
+1 Eldrazi Repurposer
+1 Nettle Drone
+1 Glaring Fleshraker
+1 Eldrazi Skyspawner
+1 Hope-Ender Coatl
+1 Scion Summoner
+1 Catacomb Sifter
+1 Eyeless Watcher
+1 Kozilek's Predator
+1 Sifter of Skulls
+1 Titans' Vanguard
+1 Emrakul's Hatcher
+1 Broodwarden
+1 Rapacious One
+1 Kozilek's Channeler
+1 Brood Monitor
+1 Drowner of Hope
+1 Sire of Stagnation
+1 Sire of Seven Deaths
+1 Spawnbed Protector
+1 Ulamog's Crusher
+1 Eldrazi Devastator
+1 Artisan of Kozilek
+1 Desolation Twin
+1 Skittering Invasion
+1 All Is Dust
+
+// Mana and setup
+1 Sol Ring
+1 Arcane Signet
+1 Talisman of Curiosity
+1 Talisman of Impulse
+1 Talisman of Resilience
+1 Talisman of Creativity
+1 Nature's Lore
+1 Three Visits
+1 Farseek
+1 Awakening Zone
+1 From Beyond
+1 Thran Dynamo
+
+// Cards and finishers
+1 Skullclamp
+1 Rhystic Study
+1 Kozilek's Unsealing
+1 Garruk's Uprising
+1 Elemental Bond
+1 Beast Whisperer
+1 Overwhelming Stampede
+1 Craterhoof Behemoth
+
+// Interaction
+1 Swords to Plowshares
+1 Beast Within
+1 Generous Gift
+1 Anguished Unmaking
+1 Cyclonic Rift
+1 Heroic Intervention
+1 Counterspell
+1 Arcane Denial
+1 Scour from Existence
+
+// Lands
+1 Command Tower
+1 Exotic Orchard
+1 Path of Ancestry
+1 Mana Confluence
+1 Yavimaya Coast
+1 Llanowar Wastes
+1 Karplusan Forest
+1 Brushland
+1 Caves of Koilos
+1 Shivan Reef
+1 Underground River
+1 Adarkar Wastes
+1 Battlefield Forge
+1 Sulfurous Springs
+1 Breeding Pool
+1 Stomping Ground
+1 Overgrown Tomb
+1 Hallowed Fountain
+1 Watery Grave
+1 Steam Vents
+1 Temple Garden
+1 Ketria Triome
+1 Wooded Foothills
+1 Verdant Catacombs
+1 Flooded Strand
+1 Scalding Tarn
+1 Arid Mesa
+1 Spawning Bed
+1 Tomb of the Spirit Dragon
+1 Bonders' Enclave
+1 Reliquary Tower
+1 Wastes
+2 Forest
+1 Island
+1 Swamp
+1 Mountain
+1 Plains

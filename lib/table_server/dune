@@ -5,6 +5,7 @@
   browser_origin
   card_compiler_fast_path
   card_compiler_ir
+  rules_token
   room_types
   room_persistence
   room_broadcast

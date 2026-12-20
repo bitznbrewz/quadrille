@@ -108,7 +108,7 @@ let score_choice (view : View.Seat_view.t) (persona : Persona.t) (choice : Actio
     else if String.is_prefix card_name ~prefix:"Activate:"
             && List.exists
                  [ "Vivi Ornitier"; "Tap an artifact: Add"; "Choose a player to add"
-                 ; "Equip {0}"; "Switch power and toughness"; "Remove from combat"
+                 ; "Sacrifice: Add "; "Equip {0}"; "Switch power and toughness"; "Remove from combat"
                  ; "Ghost Town"; "Tap another artifact or creature"; "Tap a creature: Add"
                  ]
                  ~f:(fun substring -> String.is_substring card_name ~substring)

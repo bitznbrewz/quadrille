@@ -360,7 +360,7 @@ let%test_unit "Glamdring recovers only the instants and sorceries just milled. E
 ;;
 
 let codie_deck () =
-  Quadrille_core.Decklist.of_file "../../decks/codie_ravenous_codex.txt"
+  Quadrille_core.Decklist.of_file "../../decks/examples/codie_ravenous_codex.txt"
   |> Or_error.ok_exn
   |> Deck.of_decklist ~catalog:(force catalog)
   |> Result.ok_or_failwith
@@ -385,7 +385,7 @@ let%test_unit "Codie imports all 100 cards with full definitions and all alterna
     | Error errors ->
       raise_s
         [%message
-          "Invalid Codie preset definition" (oracle.name : string) (errors : string list)]);
+          "Invalid Codie deck definition" (oracle.name : string) (errors : string list)]);
   let t = Partner_test.with_deck deck in
   [%test_eq: string list]
     [ Deck.commander_name deck ]

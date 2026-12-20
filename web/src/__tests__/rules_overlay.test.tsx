@@ -5,9 +5,10 @@ import { JSDOM } from 'jsdom';
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { transformWithEsbuild } from 'vite';
+import { computeAutoLaneMoves, computeAutoStackGroups } from '../engine/autoLanes';
 import { INITIAL_COMPILE_JOB_STATE } from '../components/CardCoverageWidget';
 import type { RulesLobbyPanelProps } from '../components/RulesOverlay';
-import { rulesPlayLabels, type BotEngine, type RulesAction, type RulesLegalChoice, type RulesPrompt } from '../protocol';
+import { needsTargetOrChoiceConfirmation, rulesPlayLabels, type BotEngine, type RulesAction, type RulesLegalChoice, type RulesPrompt } from '../protocol';
 import { OCAML_RULES_PROMPT_FIXTURES, OCAML_SERVER_MSG_FIXTURES } from './ocaml_wire_fixtures.generated';
 
 // Flatten nested CSS for jsdom so layer assertions use the actual table stylesheet.
@@ -27,7 +28,7 @@ Object.assign(globalThis, {
 Object.defineProperty(globalThis, 'localStorage', { value: window.localStorage, configurable: true });
 // The table store and sound preferences read localStorage on first import.
 const { CardTile } = await import('../components/CardTile');
-const { RulesLobbyPanel, RulesPromptOverlay, TargetPickerOverlay } = await import('../components/RulesOverlay');
+const { RulesLobbyPanel, RulesPromptOverlay, TargetPickerOverlay, resolveRulesTargetDisplay } = await import('../components/RulesOverlay');
 
 let root: Root;
 beforeEach(() => { root = createRoot(document.getElementById('root')!); });
@@ -78,6 +79,105 @@ describe('prepared battlefield spells', () => {
     assert.equal(document.querySelector('.card-cast-tab')?.textContent, 'CAST');
     render(<CardTile obj={{ ...obj, prepared_spell: null }} enableSpringTap={false} />);
     assert.equal(document.querySelector('.card-badge.prepared'), null);
+  });
+});
+
+describe('generated token identities', () => {
+  const base = view.players[0].battlefield.find((obj) => obj.prepared_spell)!;
+  const token = (keyword: string) => ({
+    ...base.card!, layout: 'token', name: 'Phyrexian Wurm Token', is_token: true,
+    is_land: false, type_line: 'Token Artifact Creature — Phyrexian Wurm',
+    power: '3', toughness: '3', oracle_text: keyword + '\nColorless', faces: [],
+  });
+  const touch = token('Deathtouch');
+  const life = token('Lifelink');
+  const catalog = new Map([[9, touch], [10, life]]);
+  const wurm = (id: number, card_id: number) => ({
+    ...base, id, card: null, card_id, tapped: false, is_commander: false, rules_status: null,
+    note: '', prepared_spell: null, counters: {}, attached_to: null, stack_count: 1,
+  });
+  const objects = [wurm(51, 9), wurm(52, 10), { ...wurm(53, 9), card: touch }, wurm(54, 10)];
+
+  it('stacks matching inline and catalog faces and keeps each group together when tidying', () => {
+    const board = [
+      { ...wurm(50, 10), counters: { '+1/+1': 1 } }, ...objects,
+      { ...wurm(55, 9), card: { ...touch, power: '4' } },
+      { ...wurm(56, 10), face_down: true }, { ...wurm(57, 9), tapped: true },
+    ];
+    const groups = computeAutoStackGroups(board, catalog, 0, true, new Set());
+    assert.deepEqual([...groups.hiddenByStack], [[53, 51], [54, 52]]);
+    const positions = new Map(computeAutoLaneMoves(board, catalog, groups.hiddenByStack));
+    assert.deepEqual(positions.get(53), positions.get(51));
+    assert.deepEqual(positions.get(54), positions.get(52));
+    assert.notDeepEqual(positions.get(51), positions.get(52));
+    assert.notDeepEqual(positions.get(50), positions.get(52));
+    const expanded = new Set([groups.stackSizeForRep.get(51)!.key]);
+    const reset = objects.map((o) => ({ ...o, card_id: o.card_id + 20 }));
+    const again = computeAutoStackGroups(reset, new Map([[29, touch], [30, life]]), 0, true, expanded);
+    assert.deepEqual([...again.hiddenByStack], [[54, 52]]);
+    const land = { ...touch, name: 'Wastes', type_line: 'Basic Land', is_land: true, is_token: false };
+    const lands = computeAutoStackGroups(objects.slice(0, 2), new Map([[9, land], [10, land]]), 0, true, new Set());
+    assert.deepEqual(lands.stackSizeForRep.get(51), { count: 2, key: '0:Wastes' });
+  });
+
+  it('confirms a voluntary mana sacrifice and leaves ordinary one-click casts alone', () => {
+    const name = 'Eldrazi Spawn Token';
+    const choice = (card_name: string): RulesLegalChoice => ({
+      index: 4, kind: ['Cast_spell', { card_id: 51, card_name, target: null,
+        effective_mana_value: 0, from_command_zone: false }], description: card_name,
+    });
+    const ability = choice(`Activate: ${name} — Sacrifice: Add {C}`);
+    assert.equal(needsTargetOrChoiceConfirmation([ability]), true);
+    assert.equal(needsTargetOrChoiceConfirmation([choice('Sol Ring')]), false);
+    assert.equal(rulesPlayLabels([ability], objects).get(51), 'ACT');
+    let selected: number | null = null;
+    let confirmed = false;
+    const show = () => render(<TargetPickerOverlay view={view} catalog={catalog} compact
+      mySeat={0} cardName={name} choices={[ability]} selectedIndex={selected}
+      onSelectIndex={i => { selected = i; }} onCancel={() => { selected = null; }}
+      onConfirm={() => { confirmed = true; }} />);
+    show();
+    assert.equal(button('.target-confirm-btn').disabled, true);
+    act(() => button('.target-picker-grid button').click());
+    assert.equal(selected, 4);
+    show();
+    assert.match(button('.target-confirm-btn').textContent!, /Confirm Activation/);
+    act(() => button('[data-target-cancel]').click());
+    assert.equal(confirmed, false);
+    assert.equal(selected, null);
+    act(() => button('.target-picker-grid button').click());
+    show();
+    act(() => button('.target-confirm-btn').click());
+    assert.equal(confirmed, true);
+  });
+
+  it('distinguishes the Wurms in combat, target and sacrifice choices without changing the action', () => {
+    const board = { ...view, players: [{ ...view.players[0], battlefield: objects }, view.players[1]] };
+    const actions: RulesAction[] = [];
+    const show = (prompt: RulesPrompt) => render(
+      <RulesPromptOverlay prompt={prompt} view={board} catalog={catalog} mySeat={0} formFactor="compact-portrait"
+        onRulesAction={(a) => actions.push(a)} />,
+    );
+    const target = resolveRulesTargetDisplay(['Permanent', 51], '', board, catalog, 0);
+    assert.match(target.sub, /3\/3 · Deathtouch/);
+    show(['Declare_attackers', { eligible_attackers: [51, 52], legal_defenders: [1] }]);
+    assert.match(document.body.textContent!, /3\/3 · Deathtouch/);
+    assert.match(document.body.textContent!, /3\/3 · Lifelink/);
+    show(['Declare_blockers', { incoming_attackers: [51], eligible_blockers: [52] }]);
+    assert.match(document.querySelector('.combat-block-bar')!.textContent!, /3\/3 · Deathtouch/);
+    assert.match(document.querySelector('.combat-block-bar')!.textContent!, /3\/3 · Lifelink/);
+    show(['Choose_options', {
+      header: 'Sacrifice a creature', min_choices: 1, max_choices: 1,
+      options: [touch.name + ' (#51)', life.name + ' (#52)', 'Hidden (#53)'],
+    }]);
+    assert.deepEqual(Array.from(document.querySelectorAll('.rules-option-text'), el => el.textContent), [
+      'Phyrexian Wurm Token (#51) — 3/3 · Deathtouch',
+      'Phyrexian Wurm Token (#52) — 3/3 · Lifelink',
+      'Hidden (#53)',
+    ]);
+    act(() => button('.rules-option-btn:nth-child(2)').click());
+    act(() => button('.rules-choice-modal .modal-footer button').click());
+    assert.deepEqual(actions, [['Choose_option_indices', { indices: [1] }]]);
   });
 });
 
@@ -215,6 +315,38 @@ describe('rules prompt layers', () => {
     for (const n of [3, 1, 2]) act(() => button(`.rules-option-btn:nth-child(${n})`).click());
     act(() => confirm.click());
     assert.deepEqual(actions, [['Choose_option_indices', { indices: [2, 0, 1] }]]);
+  });
+
+  it('supports no casualty payment, a single sacrifice, and two independent cascade decisions', () => {
+    const actions: RulesAction[] = [];
+    const show = (viewVersion: number, header: string, min_choices: number, options: string[]) =>
+      render(<RulesPromptOverlay {...promptProps} viewVersion={viewVersion}
+        prompt={['Choose_options', { header, min_choices, max_choices: 1, options }]}
+        onRulesAction={a => actions.push(a)} />);
+    const confirm = () => button('.rules-choice-modal .modal-footer button');
+    const pick = (index: number) => act(() => button(`.rules-option-btn:nth-child(${index + 1})`).click());
+    const casualty = (version: number) =>
+      show(version, 'Casualty 1 — sacrifice a creature to copy Raise the Alarm, or choose none', 0,
+        ['Silverquill, the Disputant (#51)', 'Soldier Token (#54)']);
+    casualty(1);
+    assert.equal(confirm().disabled, false);
+    act(() => confirm().click());
+    casualty(2);
+    pick(0);
+    pick(1);
+    act(() => confirm().click());
+
+    const cascade = (version: number) =>
+      show(version, 'Cast without paying its mana cost?', 1, ['Decline', 'Cast Sol Ring (#88)']);
+    cascade(3);
+    assert.equal(confirm().disabled, true);
+    pick(1);
+    act(() => confirm().click());
+    cascade(4);
+    assert.equal(confirm().disabled, true);
+    pick(0);
+    act(() => confirm().click());
+    assert.deepEqual(actions, [[], [1], [1], [0]].map(indices => ['Choose_option_indices', { indices }]));
   });
 
   it('retains the compact opening hand layout and lets cards preview over it', () => {

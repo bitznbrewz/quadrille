@@ -68,8 +68,8 @@ let parse_cr_mana_cost_str (s : string) : (Quadrille_rules.Cr_types.Cr_mana_cost
     | Ok c
       when c.snow > 0
            || List.exists c.special_pips ~f:(function
-             | Two_brid _ | Colorless_hybrid _ | Hybrid_phyrexian _ -> true
-             | Hybrid _ | Phyrexian _ -> false) ->
+             | Two_brid _ | Hybrid_phyrexian _ -> true
+             | Hybrid _ | Colorless_hybrid _ | Phyrexian _ -> false) ->
       Error (sprintf "Unsupported mana cost %S" trimmed)
     | Ok c -> Ok (Quadrille_rules.Cr_types.Cr_mana_cost.of_core c)
     | Error err ->

@@ -1233,8 +1233,15 @@ let visible_object_of_cr
   let card_id =
     if can_see
     then (
-      let base_ref = object_card_ref t obj in
-      let card_ref = apply_evaluated_characteristics base_ref obj eval_opt in
+      let native_token =
+        if obj.is_token && not obj.face_down
+        then Option.bind eval_opt ~f:Rules_token.card_ref
+        else None
+      in
+      let card_ref =
+        Option.value_or_thunk native_token ~default:(fun () ->
+          apply_evaluated_characteristics (object_card_ref t obj) obj eval_opt)
+      in
       Some (record_card card_ref))
     else None
   in

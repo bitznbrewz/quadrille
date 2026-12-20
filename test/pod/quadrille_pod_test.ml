@@ -40,6 +40,39 @@ let%test_unit "model requests select TLS before building headers and redact key 
   assert (not (String.is_substring agent.name ~substring:tier_1.host))
 ;;
 
+let%test_unit "Heuristic seats leave voluntary token mana to automatic payment" =
+  let engine =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 72)
+      ~seed:123
+      ~decks:Sample_decks.default_pod
+      ()
+    |> Result.ok_or_failwith
+  in
+  Cr_engine.set_check_invariants engine true;
+  let view = Cr_engine.project_for_seat engine Seat_0 in
+  let mana id token =
+    Action.Legal_choice.Cast_spell
+      { card_id = Ids.Card_instance_id.of_int id
+      ; card_name = sprintf "Activate: Eldrazi %s Token — Sacrifice: Add {C}" token
+      ; from_command_zone = false
+      ; effective_mana_value = 0
+      ; target = None
+      }
+  in
+  let prompt = Action.Prompt_kind.Priority [ Pass; mana 401 "Spawn"; mana 402 "Scion" ] in
+  List.iter Heuristic_agent.Persona.all ~f:(fun persona ->
+    let agent = Heuristic_agent.create ~persona () in
+    let choice, _ =
+      Async.Thread_safe.block_on_async_exn (fun () ->
+        agent.decide ~decision_id:(Ids.Decision_id.of_int 1) ~tier:Tier_1_routine
+          ~view ~prompt ~retry_error:None)
+    in
+    match choice with
+    | Pass _ -> ()
+    | _ -> raise_s [%message "Wasted a token" (choice : Action.t)])
+;;
+
 let%expect_test "hidden-information firewall strictly isolates hands and supports private reveals" =
   let engine =
     Cr_engine.create

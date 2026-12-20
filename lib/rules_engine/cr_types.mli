@@ -84,6 +84,8 @@ module Cr_keyword : sig
     | Extort
     | Storm
     | Gravestorm
+    | Cascade
+    | Casualty of int
     | Affinity_for_artifacts
     | Improvise
     | Delve
@@ -91,6 +93,7 @@ module Cr_keyword : sig
     | Retrace
     | Soulbond
     | Changeling
+    | Devoid
     | Horsemanship
     | Protection_from_creature_type of string
     | Crew_power_plus_two
@@ -131,6 +134,7 @@ module Cr_mana_cost : sig
     ; colorless : int
     ; phyrexian : Card.Color.t list
     ; hybrid : (Card.Color.t * Card.Color.t) list
+    ; colorless_hybrid : Card.Color.t list [@default []] [@sexp_drop_default.equal]
     ; x_count : int
     }
   [@@deriving sexp, compare, equal, hash]
@@ -145,6 +149,7 @@ module Cr_mana_cost : sig
     -> ?colorless:int
     -> ?phyrexian:Card.Color.t list
     -> ?hybrid:(Card.Color.t * Card.Color.t) list
+    -> ?colorless_hybrid:Card.Color.t list
     -> ?x_count:int
     -> Card.Color.t list
     -> t
@@ -507,6 +512,7 @@ end
 module Token_ability : sig
   type t =
     | Treasure_mana
+    | Sacrifice_for_mana of Mana_symbol.t
     | Food_life
     | Clue_draw
     | Blood_filter

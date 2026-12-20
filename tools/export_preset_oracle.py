@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate the server's offline preset metadata from the catalog audit snapshot."""
+"""Regenerate offline metadata for presets and import examples from the catalog audit snapshot."""
 
 import argparse
 import gzip
@@ -8,7 +8,15 @@ from pathlib import Path
 
 from export_playgroup_pod import ORACLE_GZ, REPO_ROOT, parse_decklist
 
-PRESETS = ["lesbian_mukbang", "codie_ravenous_codex", "circus_of_value"]
+OFFLINE_DECKS = [
+    "examples/lesbian_mukbang",
+    "examples/codie_ravenous_codex",
+    "examples/circus_of_value",
+    "ulalek_fused_atrocity",
+    "zhulodok_void_gorger",
+    "silverquill_the_disputant",
+    "slimefoot_the_stowaway",
+]
 OUTPUT = REPO_ROOT / "data" / "preset_oracle.json"
 ATTRACTIONS = REPO_ROOT / "data" / "preset_attractions.json"
 FIELDS = "id layout name type_line mana_cost oracle_text cmc power toughness loyalty".split()
@@ -37,16 +45,16 @@ def project(card: dict) -> dict:
 def generate(oracle: Path) -> str:
     needed = set()
     attractions = set()
-    for preset in PRESETS:
+    for deck in OFFLINE_DECKS:
         extra = {}
-        commanders, board = parse_decklist(REPO_ROOT / "decks" / f"{preset}.txt", auxiliary=extra)
+        commanders, board = parse_decklist(REPO_ROOT / "decks" / f"{deck}.txt", auxiliary=extra)
         rides = [name for count, name in extra.get("attractions", []) for _ in range(count)]
         if rides and (len(rides) < 10 or len(set(rides)) != len(rides)):
-            raise ValueError(f"{preset} needs at least ten distinct singleton Attractions")
+            raise ValueError(f"{deck} needs at least ten distinct singleton Attractions")
         attractions.update(rides)
         needed.update(name for entries in extra.values() for _, name in entries)
         if len(commanders) + sum(n for n, _ in board) != 100:
-            raise ValueError(f"{preset} must contain exactly 100 cards")
+            raise ValueError(f"{deck} must contain exactly 100 cards")
         needed.update(name.partition(" // ")[0] for name in commanders + [name for _, name in board])
     # The Oracle dump normally selects one printing per name, but the
     # printing is part of the rules for an Attraction. Refuse drift on a
@@ -54,7 +62,7 @@ def generate(oracle: Path) -> str:
     rows = json.loads(ATTRACTIONS.read_text(encoding="utf-8"))
     pinned = {row["name"]: row for row in rows}
     if len(pinned) != len(rows) or pinned.keys() != attractions:
-        raise ValueError("Pinned Attraction printings must match the preset decks")
+        raise ValueError("Pinned Attraction printings must match the bundled decks")
     cards = {}
     with gzip.open(oracle, "rt", encoding="utf-8") as bulk:
         for line in bulk:

@@ -1,4 +1,5 @@
-(** Multiplayer preset decks from [data/playgroup_pod.json] and [decks/*.txt]. *)
+(** Multiplayer presets come from [data/playgroup_pod.json] and top-level
+    [decks/*.txt] files. Lists under [decks/examples/] require manual import. *)
 
 open! Core
 open Async
