@@ -39,6 +39,9 @@ let gen_special_pip_shared : Core_mana.Special_pip.t Quickcheck.Generator.t =
         Core_mana.Special_pip.Hybrid (a, b) )
     ; ( 1.0
       , let%map c = gen_core_color in
+        Core_mana.Special_pip.Colorless_hybrid c )
+    ; ( 1.0
+      , let%map c = gen_core_color in
         Core_mana.Special_pip.Phyrexian c )
     ]
 ;;
@@ -147,12 +150,14 @@ let gen_cr_mana_cost : Cr_mana_cost.t Quickcheck.Generator.t =
   let%bind colorless = Int.gen_incl 0 2 in
   let%bind n_phy = Int.gen_incl 0 3 in
   let%bind phyrexian = Quickcheck.Generator.list_with_length n_phy gen_proto_color in
+  let%bind n_ch = Int.gen_incl 0 2 in
+  let%bind colorless_hybrid = Quickcheck.Generator.list_with_length n_ch gen_proto_color in
   let%bind n_hyb = Int.gen_incl 0 3 in
   let%bind hybrid =
     Quickcheck.Generator.list_with_length n_hyb gen_distinct_proto_color_pair
   in
   let%map x_count = Int.gen_incl 0 2 in
-  { Cr_mana_cost.generic; colored; colorless; phyrexian; hybrid; x_count }
+  { Cr_mana_cost.generic; colored; colorless; phyrexian; hybrid; colorless_hybrid; x_count }
 ;;
 
 let shrink_nonneg n =
@@ -180,6 +185,7 @@ let shrink_cr_mana_cost : Cr_mana_cost.t Quickcheck.Shrinker.t =
          ; Sequence.map (shrink_list c.colored) ~f:(fun colored -> { c with colored })
          ; Sequence.map (shrink_list c.phyrexian) ~f:(fun phyrexian ->
              { c with phyrexian })
+         ; Sequence.map (shrink_list c.colorless_hybrid) ~f:(fun colorless_hybrid -> { c with colorless_hybrid })
          ; Sequence.map (shrink_list c.hybrid) ~f:(fun hybrid -> { c with hybrid })
          ]))
 ;;
@@ -349,7 +355,7 @@ end
 let cr_cost_colors (c : Cr_mana_cost.t) : Card.Color.t list =
   let hybrid_colors = List.concat_map c.hybrid ~f:(fun (a, b) -> [ a; b ]) in
   List.dedup_and_sort
-    (c.colored @ c.phyrexian @ hybrid_colors)
+    (c.colored @ c.phyrexian @ c.colorless_hybrid @ hybrid_colors)
     ~compare:Card.Color.compare
 ;;
 
@@ -365,6 +371,7 @@ let canonicalize_cr_cost (c : Cr_mana_cost.t) : Cr_mana_cost.t =
   ; colorless = Int.max 0 c.colorless
   ; phyrexian = c.phyrexian
   ; hybrid = c.hybrid
+  ; colorless_hybrid = c.colorless_hybrid
   ; x_count = Int.max 0 c.x_count
   }
 ;;
@@ -375,7 +382,12 @@ let canonicalize_shared_core_cost (c : Core_mana.Cost.t) : Core_mana.Cost.t =
       | Hybrid _ -> true
       | _ -> false)
   in
-  { c with special_pips = hybrids @ phyrexians }
+  let colorless_hybrids, phyrexians =
+    List.partition_tf phyrexians ~f:(function
+      | Colorless_hybrid _ -> true
+      | Hybrid _ | Two_brid _ | Phyrexian _ | Hybrid_phyrexian _ -> false)
+  in
+  { c with special_pips = hybrids @ colorless_hybrids @ phyrexians }
 ;;
 
 let assert_diff_case (tc : Diff_case.t) =
@@ -726,12 +738,14 @@ let gen_tight_adversarial_case : Diff_case.t Quickcheck.Generator.t =
   let%bind colorless = Int.gen_incl 0 2 in
   let%bind n_phy = Int.gen_incl 0 3 in
   let%bind phyrexian = Quickcheck.Generator.list_with_length n_phy gen_proto_color in
+  let%bind n_ch = Int.gen_incl 0 2 in
+  let%bind colorless_hybrid = Quickcheck.Generator.list_with_length n_ch gen_proto_color in
   let%bind n_hyb = Int.gen_incl 0 3 in
   let%bind hybrid =
     Quickcheck.Generator.list_with_length n_hyb gen_distinct_proto_color_pair
   in
   let%bind x_count = Int.gen_incl 0 2 in
-  let cost = { Cr_mana_cost.generic; colored; colorless; phyrexian; hybrid; x_count } in
+  let cost = { Cr_mana_cost.generic; colored; colorless; phyrexian; hybrid; colorless_hybrid; x_count } in
   let%bind x = if x_count > 0 then Int.gen_incl 0 2 else return 0 in
   let%map life_budget = Int.gen_incl 0 6 in
   { Diff_case.pool_w

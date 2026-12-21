@@ -445,6 +445,15 @@ export function isPreparedCast(kind: RulesLegalChoice['kind'], spell?: string | 
     && (kind[1].card_name === spell || kind[1].card_name.startsWith(`${spell} [`));
 }
 
+// A mana sacrifice resolves immediately. Give the player a chance to
+// cancel before submitting a one-option activation from the board.
+export function needsTargetOrChoiceConfirmation(choices: readonly RulesLegalChoice[]): boolean {
+  if (choices.length !== 1) return choices.length > 1;
+  const { kind } = choices[0];
+  return kind[0] === 'Special_action' || (kind[0] === 'Cast_spell' &&
+    (kind[1].target !== null || kind[1].card_name.includes(' — Sacrifice: Add ')));
+}
+
 // A single permanent may offer both a prepared spell and one or more
 // activations. Keep all choices in the picker, with CAST taking precedence.
 export function rulesPlayLabels(

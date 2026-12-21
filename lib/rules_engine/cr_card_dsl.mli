@@ -518,7 +518,7 @@ module Core_effect : sig
         ; retention : Mana_pool.retention
         }
     | Copy_spell of
-        { spell : [ `Event_spell | Target_spec.spell ]
+        { spell : [ `Event_spell | `Controlled_stack | Target_spec.spell ]
         ; count : Quantity.t
         }
     | Prevent of [ `All_combat | `Life_gain of Player_rel.t ]
@@ -549,6 +549,7 @@ module Core_effect : sig
             | `Copies_of_previous
             | `Copies_of_linked
             | `Last_exiled
+            | `Last_exiled_bottom_rest
             ]
         ; filter : Object_filter.t
         ; cost : Cr_mana_cost.t
@@ -559,7 +560,7 @@ module Core_effect : sig
     | Pair of [ `Another | `Event_subject ]
   [@@deriving sexp, compare, equal]
 
-  val triggered_mana : t -> (Mana_symbol.t * int) option
+  val fixed_mana_output : t -> (Mana_symbol.t * int) option
 end
 
 module Special_effect : sig
@@ -623,9 +624,8 @@ module Trigger_payment : sig
   type t =
     | Affected_player_may_pay_to_prevent of int
     | Affected_player_may_pay_life_to_prevent of int
-    | Controller_may_pay_to_resolve of int
+    | Controller_may_pay_mana_to_resolve of Cr_mana_cost.t
     | Controller_may_pay_life_to_resolve of Quantity.t
-    | Controller_may_pay_hybrid_to_resolve of Card.Color.t * Card.Color.t
   [@@deriving sexp, compare, equal]
 end
 
@@ -723,6 +723,9 @@ module Activated_ability_def : sig
     ; body : Effect.t
     }
   [@@deriving sexp, compare, equal]
+
+  (** The same ability may be activated at priority or used during payment. *)
+  val sacrifice_mana : t -> (Mana_symbol.t * int) option
 end
 
 module Special_static : sig
@@ -759,7 +762,7 @@ module Static_def : sig
         }
     | Grant_cast_keyword of
         { filter : Object_filter.t
-        ; keyword : [ `Flash | `Affinity | `Improvise | `Storm ]
+        ; keyword : [ `Flash | `Affinity | `Improvise | `Storm | `Cascade of Zone.t option | `Casualty of int ]
         ; applies_to : Player_rel.t
         }
     | Entry of entry

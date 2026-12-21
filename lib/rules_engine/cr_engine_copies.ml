@@ -96,7 +96,10 @@ let put t (state : S.copying) =
              && same_target_object t original target
              && List.mem (targets original) target ~equal:Action.Target.equal)
     then check_ward_trigger t ~caster:copy.controller ~target:(Some target) ~stack_id);
-  if not replacing then ignore (fire_spell t ~item:copy ~spent:0 : int)
+  if not replacing then
+    match copy.kind with
+    | Spell _ -> ignore (fire_spell t ~item:copy ~spent:0 : int)
+    | Triggered _ | Activated _ -> ()
 ;;
 
 let rec advance t (state : S.copying) =
@@ -186,10 +189,13 @@ let start t ~controller ~storm (original : stack_item) count =
   then 0
   else (
     let total = ref count in
-    iter_statics t ~eval:(evaluate_battlefield t) ~f:(fun ctx -> function
-      | Replace (`Additional_copies n) when Seat.equal ctx.controller controller ->
-        total := !total + n
-      | _ -> ());
+    (match original.kind with
+     | Activated _ | Triggered _ -> ()
+     | Spell _ ->
+       iter_statics t ~eval:(evaluate_battlefield t) ~f:(fun ctx -> function
+         | Replace (`Additional_copies n) when Seat.equal ctx.controller controller ->
+           total := !total + n
+         | _ -> ()));
     let label = original.card_name ^ if storm then " (Storm copy)" else " (copy)" in
     advance
       t
@@ -200,6 +206,40 @@ let start t ~controller ~storm (original : stack_item) count =
       ; chosen_rev = []
       };
     !total)
+;;
+
+(* The player places each group bottom first. A target or order decision
+   can suspend it, including between the spell and ability groups. *)
+let rec copy_group t phase items count =
+  match items with
+  | [] -> ()
+  | (head : stack_item) :: rest ->
+    if not (defer_if_suspended t (Stack_step (Copy_group (phase, items, count)))) then
+      match phase, rest with
+      | `Order, _ :: _ ->
+        let kind = match head.kind with Spell _ -> "spell" | Activated _ | Triggered _ -> "ability" in
+        choose_order t head.controller
+          (sprintf "Order the %s copies from bottom to top. The last resolves first." kind)
+          items
+          ~describe:(fun (item : stack_item) ->
+            sprintf "%s (stack #%d)" item.card_name (Ids.Stack_item_id.to_int item.stack_id))
+          (Stack_choice (Order_copies (items, count)))
+      | `Order, [] | `Copy, _ ->
+        ignore (start t ~controller:head.controller ~storm:false head count : int);
+        copy_group t `Copy rest count
+;;
+
+let copy_controlled_stack t ~controller count =
+  (* Freeze both lists before creating copies. The currently resolving
+     ability has already left the stack. Other players' items are untouched. *)
+  if count > 0 then (
+    let spells, abilities =
+      List.rev_filter t.stack ~f:(fun item -> Seat.equal item.controller controller)
+      |> List.partition_tf ~f:(fun item ->
+           match item.kind with Spell _ -> true | Activated _ | Triggered _ -> false)
+    in
+    copy_group t `Order spells count;
+    copy_group t `Order abilities count)
 ;;
 
 let choose_new_targets t ~controller (original : stack_item) =

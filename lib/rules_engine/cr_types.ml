@@ -109,6 +109,8 @@ module Cr_keyword = struct
     | Extort
     | Storm
     | Gravestorm
+    | Cascade
+    | Casualty of int
     | Affinity_for_artifacts
     | Improvise
     | Delve
@@ -116,6 +118,7 @@ module Cr_keyword = struct
     | Retrace
     | Soulbond
     | Changeling
+    | Devoid
     | Horsemanship
     | Protection_from_creature_type of string
     | Crew_power_plus_two
@@ -158,6 +161,8 @@ module Cr_keyword = struct
     | Extort
     | Storm
     | Gravestorm
+    | Cascade
+    | Casualty _
     | Affinity_for_artifacts
     | Improvise
     | Delve
@@ -165,6 +170,7 @@ module Cr_keyword = struct
     | Retrace
     | Soulbond
     | Changeling
+    | Devoid
     | Horsemanship
     | Protection_from_creature_type _
     | Crew_power_plus_two -> None
@@ -205,6 +211,7 @@ module Cr_mana_cost = struct
     ; colorless : int
     ; phyrexian : Card.Color.t list
     ; hybrid : (Card.Color.t * Card.Color.t) list
+    ; colorless_hybrid : Card.Color.t list [@default []] [@sexp_drop_default.equal]
     ; x_count : int
     }
   [@@deriving sexp, compare, equal, hash]
@@ -215,6 +222,7 @@ module Cr_mana_cost = struct
     ; colorless = 0
     ; phyrexian = []
     ; hybrid = []
+    ; colorless_hybrid = []
     ; x_count = 0
     }
   ;;
@@ -225,6 +233,7 @@ module Cr_mana_cost = struct
     ; colorless = 0
     ; phyrexian = []
     ; hybrid = []
+    ; colorless_hybrid = []
     ; x_count = 0
     }
   ;;
@@ -232,13 +241,13 @@ module Cr_mana_cost = struct
   let of_core (c : Quadrille_core.Mana.Cost.t) : t =
     let repeat col n = List.init (Int.max 0 n) ~f:(fun _ -> col) in
     let extra_generic = ref (Int.max 0 c.generic + Int.max 0 c.snow) in
-    let extra_colored = Queue.create () in
+    let colorless_hybrid = Queue.create () in
     let hybrid = Queue.create () in
     let phyrexian = Queue.create () in
     List.iter c.special_pips ~f:(function
       | Hybrid (a, b) -> Queue.enqueue hybrid (Card.Color.of_core a, Card.Color.of_core b)
       | Two_brid _ -> extra_generic := !extra_generic + 2
-      | Colorless_hybrid a -> Queue.enqueue extra_colored (Card.Color.of_core a)
+      | Colorless_hybrid a -> Queue.enqueue colorless_hybrid (Card.Color.of_core a)
       | Phyrexian a -> Queue.enqueue phyrexian (Card.Color.of_core a)
       | Hybrid_phyrexian (a, _) -> Queue.enqueue phyrexian (Card.Color.of_core a));
     let colored =
@@ -247,13 +256,13 @@ module Cr_mana_cost = struct
       @ repeat Card.Color.B c.black
       @ repeat Card.Color.R c.red
       @ repeat Card.Color.G c.green
-      @ Queue.to_list extra_colored
     in
     { generic = !extra_generic
     ; colored
     ; colorless = Int.max 0 c.colorless
     ; phyrexian = Queue.to_list phyrexian
     ; hybrid = Queue.to_list hybrid
+    ; colorless_hybrid = Queue.to_list colorless_hybrid
     ; x_count = Int.max 0 c.x_count
     }
   ;;
@@ -267,6 +276,8 @@ module Cr_mana_cost = struct
     let special_pips =
       List.map t.hybrid ~f:(fun (a, b) ->
         Quadrille_core.Mana.Special_pip.Hybrid (Card.Color.to_core a, Card.Color.to_core b))
+      @ List.map t.colorless_hybrid ~f:(fun c ->
+        Quadrille_core.Mana.Special_pip.Colorless_hybrid (Card.Color.to_core c))
       @ List.map t.phyrexian ~f:(fun c ->
         Quadrille_core.Mana.Special_pip.Phyrexian (Card.Color.to_core c))
     in
@@ -288,10 +299,11 @@ module Cr_mana_cost = struct
     ?(colorless = 0)
     ?(phyrexian = [])
     ?(hybrid = [])
+    ?(colorless_hybrid = [])
     ?(x_count = 0)
     colored
     =
-    { generic; colored; colorless; phyrexian; hybrid; x_count }
+    { generic; colored; colorless; phyrexian; hybrid; colorless_hybrid; x_count }
   ;;
 
   let mana_value ?(x = 0) t =
@@ -300,6 +312,7 @@ module Cr_mana_cost = struct
     + t.colorless
     + List.length t.phyrexian
     + List.length t.hybrid
+    + List.length t.colorless_hybrid
     + (t.x_count * Int.max 0 x)
   ;;
 
@@ -307,6 +320,7 @@ module Cr_mana_cost = struct
     let matches = Card.Color.equal color in
     List.exists t.colored ~f:matches
     || List.exists t.phyrexian ~f:matches
+    || List.exists t.colorless_hybrid ~f:matches
     || List.exists t.hybrid ~f:(fun (a, b) -> matches a || matches b)
   ;;
 
@@ -316,6 +330,7 @@ module Cr_mana_cost = struct
     ; colored = a.colored @ b.colored
     ; phyrexian = a.phyrexian @ b.phyrexian
     ; hybrid = a.hybrid @ b.hybrid
+    ; colorless_hybrid = a.colorless_hybrid @ b.colorless_hybrid
     ; x_count = a.x_count + b.x_count
     }
   ;;
@@ -345,7 +360,11 @@ module Cr_mana_cost = struct
         sprintf "{%s/%s}" (Card.Color.to_symbol a) (Card.Color.to_symbol b))
       |> String.concat
     in
-    let s = xs ^ gen ^ colless ^ cols ^ phy ^ hyb in
+    let colorless_hybrid =
+      List.map t.colorless_hybrid ~f:(fun c -> sprintf "{C/%s}" (Card.Color.to_symbol c))
+      |> String.concat
+    in
+    let s = xs ^ gen ^ colless ^ cols ^ phy ^ hyb ^ colorless_hybrid in
     if String.is_empty s then "{0}" else s
   ;;
 end
@@ -878,6 +897,7 @@ end
 module Token_ability = struct
   type t =
     | Treasure_mana
+    | Sacrifice_for_mana of Mana_symbol.t
     | Food_life
     | Clue_draw
     | Blood_filter

@@ -24,6 +24,7 @@ import {
   VisibleObject,
   cmd,
   isPreparedCast,
+  needsTargetOrChoiceConfirmation,
   rulesPlayLabels,
   viewerSeat,
 } from './protocol';
@@ -1112,15 +1113,6 @@ export const App: React.FC = () => {
     setPendingCardChoices(null);
   }, [pendingPromptKey, rulesState?.decision_id]);
 
-  const needsTargetOrChoiceConfirmation = useCallback((choices: RulesLegalChoice[]): boolean => {
-    if (choices.length > 1) return true;
-    if (choices.length === 1) {
-      const only = choices[0];
-      return only.kind[0] === 'Special_action' || (only.kind[0] === 'Cast_spell' && only.kind[1].target !== null);
-    }
-    return false;
-  }, []);
-
   const rulesLegalTargets = useMemo(() => {
     if (!isRulesActive || !pendingCardChoices) return null;
     const legalObjectIds = new Set<number>();
@@ -1189,7 +1181,7 @@ export const App: React.FC = () => {
         sendRulesAction(['Choose_legal_index', { index: choices[0].index }]);
       }
     },
-    [needsTargetOrChoiceConfirmation, sendRulesAction, showToast],
+    [sendRulesAction, showToast],
   );
 
   const choicesForCard = useCallback(
@@ -1216,7 +1208,7 @@ export const App: React.FC = () => {
       onPlay: () => triggerCardChoices(id, libraryTop.name, choices),
     };
   }, [libraryTop, rulesState?.playable_library_top_id, castableSet, playableCardSet,
-      choicesForCard, needsTargetOrChoiceConfirmation, triggerCardChoices]);
+      choicesForCard, triggerCardChoices]);
 
   const handleRulesCardClick = useCallback(
     (obj: VisibleObject, card: CardRef | null, isPlayable: boolean) => {

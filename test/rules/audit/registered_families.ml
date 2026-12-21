@@ -26,6 +26,7 @@ let index ~observe (def : D.Card_def.t) =
     flag (cost.colorless > 0) "colorless";
     flag (not (List.is_empty cost.colored)) "colored";
     flag (not (List.is_empty cost.hybrid)) "hybrid";
+    flag (not (List.is_empty cost.colorless_hybrid)) "colorless_hybrid";
     flag (not (List.is_empty cost.phyrexian)) "phyrexian";
     flag (cost.x_count > 0) "x"
   in
@@ -231,7 +232,7 @@ let index ~observe (def : D.Card_def.t) =
           filter path f;
           mana path cost
         | Triggered ((`Attacks | `Dies), _)
-        | Treasure_mana | Food_life | Clue_draw | Blood_filter | Dies_create _ -> ()
+        | Treasure_mana | Sacrifice_for_mana _ | Food_life | Clue_draw | Blood_filter | Dies_create _ -> ()
         | Continuous_grant { cond; filter = f; mods } ->
           condition path cond;
           filter path f;
@@ -393,10 +394,9 @@ let index ~observe (def : D.Card_def.t) =
       row path "payment" (tag D.Trigger_payment.sexp_of_t payment);
       match payment with
       | Controller_may_pay_life_to_resolve q -> quantity path q
+      | Controller_may_pay_mana_to_resolve cost -> mana path cost
       | Affected_player_may_pay_life_to_prevent _
-      | Affected_player_may_pay_to_prevent _
-      | Controller_may_pay_to_resolve _
-      | Controller_may_pay_hybrid_to_resolve _ -> ());
+      | Affected_player_may_pay_to_prevent _ -> ());
     visit_effect path trigger.body
   in
   List.iteri def.triggers ~f:(trigger "trigger");

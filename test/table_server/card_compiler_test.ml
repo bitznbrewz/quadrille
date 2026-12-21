@@ -109,7 +109,10 @@ let%test_unit "Optional payments retain their payer, amount and mana requirement
     (Some (Affected_player_may_pay_to_prevent 0))
     (payment prevent {|"amount":0|});
   [%test_eq: Dsl.Trigger_payment.t option]
-    (Some (Controller_may_pay_hybrid_to_resolve (W, B)))
+    (Some (Controller_may_pay_mana_to_resolve (Quadrille_rules.Cr_types.Cr_mana_cost.make ~colorless:2 [])))
+    (payment "controller_may_pay_mana_to_resolve" {|"mana":"{C}{C}"|});
+  [%test_eq: Dsl.Trigger_payment.t option]
+    (Some (Controller_may_pay_mana_to_resolve (Quadrille_rules.Cr_types.Cr_mana_cost.make ~hybrid:[ W, B ] [])))
     (payment hybrid {|"c1":"W","c2":"B"|});
   List.iter
     [ prevent, {|"amount":"{B}"|}
@@ -145,17 +148,16 @@ let%test_unit "Compiled costs reject unsupported mana symbols instead of changin
     |> Card_compiler.lower_cr_dsl_json ~card
   in
   let def, _ =
-    lower {|"alt_costs":[{"kind":"flashback","cost":"{W/B}{C}{U/P}"}],"cycling":"{0}"|} |> Result.ok_or_failwith
+    lower {|"alt_costs":[{"kind":"flashback","cost":"{W/B}{C}{U/P}{C/G}"}],"cycling":"{0}"|} |> Result.ok_or_failwith
   in
   let open Quadrille_rules.Cr_types in
   [%test_eq: Dsl.Alt_cost.t list]
-    [ Flashback (Cr_mana_cost.make ~colorless:1 ~hybrid:[ W, B ] ~phyrexian:[ U ] []) ]
+    [ Flashback (Cr_mana_cost.make ~colorless:1 ~hybrid:[ W, B ] ~phyrexian:[ U ] ~colorless_hybrid:[ G ] []) ]
     def.alt_costs;
   [%test_eq: Cr_mana_cost.t option] (Some Cr_mana_cost.zero) def.cycling;
   List.iter
     [ {|"alt_costs":[{"kind":"flashback","cost":"{S}"}]|}
     ; {|"cycling":"{2/R}"|}
-    ; {|"alt_costs":[{"kind":"flashback","cost":"{C/G}"}]|}
     ; {|"cycling":"{U/B/P}"|}
     ; {|"alt_costs":[{"kind":"flashback","cost":2}]|}
     ; {|"additional_costs":[{"kind":"pay_life_or_discard","life":"{B}"}]|}
@@ -2151,13 +2153,13 @@ let%test_unit "Generic mana overflow is rejected across explicit cost routes" =
   check (sprintf "{%d}{%d}{2}" Int.max_value Int.max_value) ~accepted:false
 ;;
 
-let%test_unit "Compiled overlays require schema 8 on disk and in session JSON" =
+let%test_unit "Compiled overlays require schema 9 on disk and in session JSON" =
   let module Def = Dsl.Card_def in
   let def = Def.default ~name:"Test overlay" ~coverage:Full in
   let body =
     match Def.sexp_of_t def with
-    | List [ List [ Atom "schema_version"; Atom "8" ]; List [ Atom "definition"; body ] ] -> body
-    | _ -> failwith "Expected a v8 envelope"
+    | List [ List [ Atom "schema_version"; Atom "9" ]; List [ Atom "definition"; body ] ] -> body
+    | _ -> failwith "Expected a v9 envelope"
   in
   let rejects f =
     match Result.try_with f with
@@ -2172,7 +2174,7 @@ let%test_unit "Compiled overlays require schema 8 on disk and in session JSON" =
   let card = mk_card ~type_line:"Artifact" def.name in
   assert (Result.is_error (Card_compiler.lower_cr_dsl_json ~card (Def.yojson_of_t def)));
   rejects (fun () -> Def.t_of_yojson encoded);
-  List.iter [ 2; 3; 4; 5; 6; 7; 9 ] ~f:(fun version ->
+  List.iter [ 2; 3; 4; 5; 6; 7; 8; 10 ] ~f:(fun version ->
     rejects (fun () ->
       Def.t_of_yojson (`Assoc [ "schema_version", `Int version; "definition", encoded ])));
   rejects (fun () ->
@@ -2191,6 +2193,7 @@ let%test_unit "Compiled overlays require schema 8 on disk and in session JSON" =
     ; Sexp.List [ List [ Atom "schema_version"; Atom "5" ]; List [ Atom "definition"; body ] ]
     ; Sexp.List [ List [ Atom "schema_version"; Atom "6" ]; List [ Atom "definition"; body ] ]
     ; Sexp.List [ List [ Atom "schema_version"; Atom "7" ]; List [ Atom "definition"; body ] ]
+    ; Sexp.List [ List [ Atom "schema_version"; Atom "8" ]; List [ Atom "definition"; body ] ]
     ]
     ~f:(fun sexp ->
       Out_channel.write_all path ~data:(Sexp.to_string_mach sexp);

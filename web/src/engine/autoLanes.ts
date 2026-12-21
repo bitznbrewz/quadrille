@@ -5,6 +5,7 @@ import {
   Position,
   Seat,
   VisibleObject,
+  activeFace,
   resolveCard,
 } from '../protocol';
 
@@ -15,13 +16,25 @@ export function isAutoStackable(
 ): boolean {
   if (!card) return false;
   if (obj.tapped || obj.face_down || obj.is_commander || obj.attached_to !== null) return false;
-  if (hasAttachments || obj.prepared_spell) return false;
+  if (hasAttachments || obj.prepared_spell || obj.rules_status || obj.flipped || obj.does_not_untap) return false;
   if (obj.note.trim().length > 0) return false;
   if (Object.keys(obj.counters).length > 0) return false;
   if ((obj.stack_count ?? 1) > 1) return false;
   if (card.is_token) return true;
   const tl = card.type_line.toLowerCase();
   return card.is_land && tl.includes('basic');
+}
+
+// Catalog IDs can change on reconnect. Same-name tokens (e.g. Wurmcoil
+// Engine's two Wurms) are interchangeable only when their faces match.
+function stackKey(seat: Seat, obj: VisibleObject, card: CardRef): string {
+  if (!card.is_token) return `${seat}:${card.name}`;
+  const face = activeFace(card, obj.active_face);
+  const traits = [
+    obj.owner, card.name, card.is_land, face.name, face.type_line, face.oracle_text,
+    face.mana_cost, face.power, face.toughness, face.loyalty, face.image_uri,
+  ];
+  return `${seat}:token:${JSON.stringify(traits)}`;
 }
 
 export function computeAutoStackGroups(
@@ -31,10 +44,10 @@ export function computeAutoStackGroups(
   autoStackIdentical: boolean,
   expandedStacks: ReadonlySet<string>,
 ): {
-  hiddenByStack: Set<number>;
+  hiddenByStack: Map<number, number>;
   stackSizeForRep: Map<number, { count: number; key: string }>;
 } {
-  const hiddenByStack = new Set<number>();
+  const hiddenByStack = new Map<number, number>();
   const stackSizeForRep = new Map<number, { count: number; key: string }>();
   if (!autoStackIdentical) return { hiddenByStack, stackSizeForRep };
 
@@ -50,8 +63,8 @@ export function computeAutoStackGroups(
   const buckets = new Map<string, VisibleObject[]>();
   for (const o of objects) {
     const card = resolveCard(o, catalog);
-    if (isAutoStackable(o, card, hostsWithKids.has(o.id))) {
-      const gKey = `${seat}:${card!.name}`;
+    if (card && isAutoStackable(o, card, hostsWithKids.has(o.id))) {
+      const gKey = stackKey(seat, o, card);
       const arr = buckets.get(gKey) ?? [];
       arr.push(o);
       buckets.set(gKey, arr);
@@ -63,7 +76,7 @@ export function computeAutoStackGroups(
       const rep = group[0];
       stackSizeForRep.set(rep.id, { count: group.length, key: gKey });
       for (let i = 1; i < group.length; i++) {
-        hiddenByStack.add(group[i].id);
+        hiddenByStack.set(group[i].id, rep.id);
       }
     }
   });
@@ -95,13 +108,13 @@ function classifyPermanent(obj: VisibleObject, card: CardRef | null): Lane {
 export function computeAutoLaneMoves(
   battlefield: VisibleObject[],
   catalog: ReadonlyMap<number, CardRef>,
-  options?: { stackedRepresentativeIds?: ReadonlySet<number>; stackedHiddenIds?: ReadonlySet<number> },
+  hiddenByStack: ReadonlyMap<number, number> = new Map(),
 ): Array<[number, Position]> {
   const hostIds = new Set(battlefield.map((o) => o.id));
   const topLevel = battlefield.filter(
     (o) =>
       (o.attached_to === null || !hostIds.has(o.attached_to)) &&
-      !(options?.stackedHiddenIds?.has(o.id) ?? false),
+      !hiddenByStack.has(o.id),
   );
 
   const creatures: VisibleObject[] = [];
@@ -159,25 +172,11 @@ export function computeAutoLaneMoves(
     layoutRow(lands, 2.76, 0.95);
   }
 
-  // Keep any hidden stacked identical cards co-located with their representative if possible
-  if (options?.stackedHiddenIds && options.stackedHiddenIds.size > 0) {
-    const byName = new Map<string, Position>();
-    for (const [id, pos] of placedPos.entries()) {
-      const obj = battlefield.find((o) => o.id === id);
-      if (obj) {
-        const key = `${resolveCard(obj, catalog)?.name ?? ''}::${obj.tapped ? 'T' : 'U'}`;
-        if (!byName.has(key)) byName.set(key, pos);
-      }
-    }
-    for (const hiddenId of options.stackedHiddenIds) {
-      const obj = battlefield.find((o) => o.id === hiddenId);
-      if (!obj) continue;
-      const key = `${resolveCard(obj, catalog)?.name ?? ''}::${obj.tapped ? 'T' : 'U'}`;
-      const targetPos = byName.get(key);
-      if (targetPos) {
-        moves.push([hiddenId, targetPos]);
-      }
-    }
+  // Reuse the exact representative selected above, even when a different
+  // stack or an unstacked, counter-bearing token has the same name.
+  for (const [hiddenId, repId] of hiddenByStack) {
+    const pos = placedPos.get(repId);
+    if (pos) moves.push([hiddenId, pos]);
   }
 
   return moves;

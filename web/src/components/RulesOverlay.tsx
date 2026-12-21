@@ -57,11 +57,35 @@ function findObjectInView(
   return null;
 }
 
-function formatObjectPT(obj: VisibleObject, card: CardRef | null): string | null {
+function formatObjectTraits(obj: VisibleObject, card: CardRef | null): string | null {
   if (!card) return null;
   const face = activeFace(card, obj.active_face);
   if (face.power === null || face.toughness === null) return null;
-  return `${face.power}/${face.toughness}`;
+  const pt = `${face.power}/${face.toughness}`;
+  if (obj.face_down || !card.is_token || card.layout !== 'token') return pt;
+  const trait = face.oracle_text.split('\n', 1)[0].trim();
+  return trait && trait !== card.name ? `${pt} · ${trait}` : pt;
+}
+
+// The engine supplies stable "Name (#id)" option labels. Only augment
+// exact matches to public tokens, preserving order and submitted indices.
+function visibleTokenOptions(
+  options: string[], view: TableView, catalog: ReadonlyMap<number, CardRef>,
+): string[] {
+  const labels = new Map<string, string>();
+  for (const player of view.players) {
+    for (const obj of player.battlefield) {
+      if (obj.face_down) continue;
+      const card = resolveCard(obj, catalog);
+      if (!card?.is_token) continue;
+      const traits = formatObjectTraits(obj, card);
+      if (traits) labels.set(`${card.name} (#${obj.id})`, traits);
+    }
+  }
+  return options.map((opt) => {
+    const traits = labels.get(opt);
+    return traits ? `${opt} — ${traits}` : opt;
+  });
 }
 
 export interface ResolvedTargetDisplay {
@@ -103,7 +127,7 @@ export function resolveRulesTargetDisplay(
     const oid = target[1];
     const resolved = findObjectInView(oid, view, catalog);
     if (resolved) {
-      const pt = formatObjectPT(resolved.obj, resolved.card);
+      const pt = formatObjectTraits(resolved.obj, resolved.card);
       const parts: string[] = [resolved.player.name];
       if (pt) parts.push(pt);
       if (resolved.obj.tapped) parts.push('Tapped');
@@ -724,7 +748,9 @@ export const TargetPickerOverlay: React.FC<TargetPickerOverlayProps> = ({
   const selectedDisplay = selectedChoice && displayFor(selectedChoice);
   const action = selectedChoice?.kind[0] === 'Special_action'
     ? selectedChoice.kind[1].action[0]
-    : selectedChoice?.kind[0] === 'Play_land' ? 'Land' : 'Cast';
+    : selectedChoice?.kind[0] === 'Play_land' ? 'Land'
+    : selectedChoice?.kind[0] === 'Cast_spell' && selectedChoice.kind[1].card_name.startsWith('Activate: ')
+      ? 'Activation' : 'Cast';
   const confirmLabel = includesSpecial && !selectedChoice ? 'Confirm' : `✓ Confirm ${action}`;
 
   return (
@@ -938,7 +964,7 @@ const DeclareAttackersBar: React.FC<DeclareAttackersBarProps> = ({
           const card = resolved?.card ?? null;
           const face = card ? activeFace(card, resolved?.obj.active_face ?? 0) : null;
           const thumb = faceImageUrl(face, 'small');
-          const pt = resolved ? formatObjectPT(resolved.obj, card) : null;
+          const pt = resolved ? formatObjectTraits(resolved.obj, card) : null;
           const assignedDefender = assignments[oid];
 
           return (
@@ -1095,7 +1121,7 @@ const DeclareBlockersBar: React.FC<DeclareBlockersBarProps> = ({
           const atkCard = resolvedAtk?.card ?? null;
           const atkFace = atkCard ? activeFace(atkCard, resolvedAtk?.obj.active_face ?? 0) : null;
           const atkThumb = faceImageUrl(atkFace, 'small');
-          const atkPt = resolvedAtk ? formatObjectPT(resolvedAtk.obj, atkCard) : null;
+          const atkPt = resolvedAtk ? formatObjectTraits(resolvedAtk.obj, atkCard) : null;
           const assignedBlockersHere = eligibleBlockers.filter((bId) => blocks[bId] === atkId);
 
           return (
@@ -1148,7 +1174,7 @@ const DeclareBlockersBar: React.FC<DeclareBlockersBarProps> = ({
                   eligibleBlockers.map((blkId) => {
                     const resolvedBlk = findObjectInView(blkId, view, catalog);
                     const blkCard = resolvedBlk?.card ?? null;
-                    const blkPt = resolvedBlk ? formatObjectPT(resolvedBlk.obj, blkCard) : null;
+                    const blkPt = resolvedBlk ? formatObjectTraits(resolvedBlk.obj, blkCard) : null;
                     const assignedTo = blocks[blkId];
                     const isBlockingThis = assignedTo === atkId;
                     const isBlockingOther = assignedTo !== undefined && assignedTo !== atkId;
@@ -1851,7 +1877,7 @@ export const RulesPromptOverlay: React.FC<RulesPromptOverlayProps> = ({
         libraryTop={player && top && <LibraryTop player={player} card={top} isSelf compact />}
         minChoices={prompt[1].min_choices}
         maxChoices={prompt[1].max_choices}
-        options={prompt[1].options}
+        options={visibleTokenOptions(prompt[1].options, view, catalog)}
         promptInstanceKey={viewVersion}
         onSubmit={(indices) => onRulesAction(['Choose_option_indices', { indices }])}
       />

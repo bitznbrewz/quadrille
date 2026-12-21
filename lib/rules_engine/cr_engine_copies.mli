@@ -5,6 +5,9 @@ open Cr_engine_state
 (** Copy one spell as a single event, including replacements and target choices. *)
 val start : t -> controller:Seat.t -> storm:bool -> stack_item -> int -> int
 
+val copy_controlled_stack : t -> controller:Seat.t -> int -> unit
+val copy_group : t -> [ `Order | `Copy ] -> stack_item list -> int -> unit
+
 val describe : t -> Action.Target.t -> string
 val choose_new_targets : t -> controller:Seat.t -> stack_item -> unit
 val resume : t -> Stack_frame.copying -> Action.Target.t option -> unit

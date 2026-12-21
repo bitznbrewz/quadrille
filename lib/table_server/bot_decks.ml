@@ -127,8 +127,7 @@ let load_text_deck_presets ~repo_root : Preset.t list =
               | cards -> List.map cards ~f:(fun c -> c.name) |> String.concat ~sep:" & "
             in
             let pretty_name =
-              if String.equal fname "circus_of_value.txt" then "IT'S A CIRCUS OF VALUE"
-              else Filename.chop_extension fname
+              Filename.chop_extension fname
               |> String.tr ~target:'_' ~replacement:' '
               |> String.split ~on:' '
               |> List.map ~f:String.capitalize

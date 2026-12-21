@@ -1064,7 +1064,7 @@ let%expect_test "Dec 14, 2026 Brackets: PFM GC cap, B3 no 2-card combos, B4 no M
 
 let%test_unit "Circus revisions retain both auxiliary decks and their coverage" =
   let catalog = load_catalog () in
-  let deck = Decklist.of_file "../../decks/circus_of_value.txt" |> Or_error.ok_exn in
+  let deck = Decklist.of_file "../../decks/examples/circus_of_value.txt" |> Or_error.ok_exn in
   let apply add =
     Refine.Deck_patch.apply_swaps ~locked_cards:[] deck [ "Snap", add ]
   in

@@ -255,6 +255,7 @@ module Stack_frame = struct
     ; discard : card_id option
     ; additional_life : int
     ; sacrifices : card_id list
+    ; casualty_paid : int
     }
   [@@deriving sexp]
 
@@ -288,11 +289,13 @@ module Stack_frame = struct
     | Activation_target of activation_plan * Target_spec.t * card_id list
     | Divide of stack_item * Target_spec.t * Action.Target.t list
     | Sacrifice_for_cost of Dsl.Cast_plan.t * Card.Color.t list * card_id list
+    | Pay_casualty of cast * int list * card_id list
     | Delve of cast * card_id list
     | Improvise of cast * card_id list
     | Retrace of cast * card_id list
     | Life_or_discard of cast * card_id list * Cr_mana.Payment_plan.t option
     | Copy_target of copying * Action.Target.t option list
+    | Order_copies of stack_item list * int
     | Cast_during_resolution of Dsl.Cast_plan.t list
     | Choose_copy_to_cast of Dsl.Cast_plan.t list * ability_source list
     | Pay_trigger_life of stack_item * int * [ `Prevent | `Resolve ]
@@ -303,7 +306,8 @@ module Stack_frame = struct
     | Commit_cast of cast * graveyard_orders
     | Announce_cast of cast
     | Pay_activation of activation * graveyard_orders
-    | Permanent_entered of Seat.t * Dsl.Cast_plan.t
+    | Permanent_entered of Seat.t * card_id * Dsl.Cast_plan.t
+    | Copy_group of [ `Order | `Copy ] * stack_item list * int
     | Offer_copies of Seat.t * ability_source list
     | Leave_stack of card_id * Seat.t option
   [@@deriving sexp]
@@ -315,6 +319,7 @@ module Zone_frame = struct
     ; controller : Seat.t
     ; attach_to : card_id option
     ; force_tapped : bool
+    ; was_cast : bool
     ; back_land : Dsl.Face_def.land_face option
     }
   [@@deriving sexp]
@@ -324,7 +329,6 @@ module Zone_frame = struct
     ; entering_controller : Seat.t
     ; untap_replacement : bool
     ; back_face : Printed_characteristics.t option
-    ; was_cast : bool
     ; tapped : bool
     ; extra_counters : (Counter_kind.t * int) list
     ; chosen_mode : int option
@@ -467,7 +471,7 @@ module Zone_frame = struct
     | Draw_replacement
     | Transfer_damage of transfers * card_id * Seat.t list
     | Trigger_permanents of Ids.Stack_item_id.t * Target_spec.t * card_id list * bool
-    | Trigger_mode of pending_trigger * (string * Dsl.Core_effect.t) list
+    | Trigger_mode of pending_trigger * (string * Dsl.Core_effect.t) list * int list
     | Per_opponent of Ids.Stack_item_id.t * card_id list * Seat.t list * card_id list
     | Trigger_order of pending_trigger list
   [@@deriving sexp]
@@ -660,6 +664,7 @@ module Effect_frame = struct
     | Return_at_end_step of card_id list
     | Refresh_card of card_id
     | Record_cards of card_id list
+    | Bottom_exiled_randomly of ability_source list
     | Remove_spell of Ids.Stack_item_id.t
     | Collect_players of player_task collection
     | Shuffle_search of Seat.t * card_id list * [ `Top | `Bottom | `None ]

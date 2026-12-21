@@ -75,6 +75,7 @@ val enter_battlefield_object
   -> controller:Seat.t
   -> ?attach_to:Ids.Card_instance_id.t
   -> ?force_tapped:bool
+  -> ?was_cast:bool
   -> ?back_land:Cr_card_dsl.Face_def.land_face
   -> unit
   -> unit
@@ -125,6 +126,7 @@ val move_object_to_zone
 
 val create_token : t -> controller:Seat.t -> Cr_card_dsl.Token_spec.t -> Cr_object.t
 val token_face : Cr_card_dsl.Token_spec.t -> Effect_frame.token
+val permanent_copy : t -> controller:Seat.t -> Card.Oracle_card.t -> Cr_object.t
 val enter_tokens : t -> controller:Seat.t -> Effect_frame.token list -> Cr_object.t list
 val gain_life : t -> Seat.t -> int -> reason:string -> unit
 

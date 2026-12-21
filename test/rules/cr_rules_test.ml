@@ -6350,9 +6350,9 @@ module Card_mechanic_test = struct
     I.set_phase t ~active:Seat_0 Draw;
     advance_to t Precombat_main;
     let before = List.length (I.hand t Seat_0) in
-    I.set_phase t ~active:Seat_0 Precombat_main;
-    I.resolve_all_stack t;
     choose t [ "Hire"; "Sell" ];
+    assert (I.life t Seat_0 = 40);
+    I.resolve_all_stack t;
     assert (I.life t Seat_0 = 36 && List.length (I.hand t Seat_0) = before);
     assert (List.count (I.battlefield t) ~f:(fun o -> o.is_token) = 2);
     let mercenary = List.find_exn (I.battlefield t) ~f:(fun o ->

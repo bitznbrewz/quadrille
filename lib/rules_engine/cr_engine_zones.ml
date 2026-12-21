@@ -1114,7 +1114,7 @@ let place_entries t entries =
     List.iter entry.extra_counters ~f:(fun (k, n) -> Cr_object.add_counters obj k n);
     t.battlefield <- obj.id :: t.battlefield);
   List.iter entries ~f:(fun entry -> apply_entry_control t (object_of entry));
-  entered_together t (List.map entries ~f:(fun entry -> object_of entry, entry.was_cast))
+  entered_together t (List.map entries ~f:(fun entry -> object_of entry, entry.request.was_cast))
 ;;
 
 let describe_entry t (entry : Z.entry) =
@@ -1192,7 +1192,7 @@ and rolled_entry t (r : Z.roll) result batch (entry : Z.entry) first =
     finish_entry t batch { entry with back_face }
 
 and prepare_entry t batch (request : Z.entrant) ~controller_chosen =
-  let { Z.card; controller; attach_to; force_tapped; back_land } = request in
+  let { Z.card; controller; attach_to; force_tapped; back_land; was_cast = _ } = request in
   let obj = obj_exn t card in
   (* CR 712.9. Choose the face before applying entry replacements. The actual card still
      has its front face in the source zone. *)
@@ -1270,7 +1270,6 @@ and prepare_entry t batch (request : Z.entrant) ~controller_chosen =
         Seat.equal ev.controller controller && Eval_filter.matches ctx filter (obj_exn t id) ev)
       < minimum
   in
-  let was_cast = Zone.equal obj.zone Stack in
   (* A payment or reveal only avoids this land's own tap instruction. Keep any independent
      tap from the putting effect or a replacement. *)
   let rules = collect_replacement_rules t ~entrant:(obj.id, entrant) () in
@@ -1294,7 +1293,6 @@ and prepare_entry t batch (request : Z.entrant) ~controller_chosen =
     ; entering_controller = final_ctrl
     ; untap_replacement = !untap
     ; back_face = Option.some_if (Option.is_some back_land) face
-    ; was_cast
     ; tapped = tapped_for_other_reason
     ; extra_counters
     ; chosen_mode = None
@@ -1418,15 +1416,16 @@ and land_entry t batch (entry : Z.entry) (cond : Dsl.Land_etb_condition.t) name 
   | _ -> finish_entry t batch entry
 ;;
 
-let enter_battlefield_object t (obj : Cr_object.t) ~controller ?attach_to ?(force_tapped = false) ?back_land () =
-  let request : Z.entrant = { card = obj.id; controller; attach_to; force_tapped; back_land } in
+let enter_battlefield_object t (obj : Cr_object.t) ~controller ?attach_to ?(force_tapped = false)
+    ?(was_cast = Zone.equal obj.zone Stack) ?back_land () =
+  let request : Z.entrant = { card = obj.id; controller; attach_to; force_tapped; was_cast; back_land } in
   prepare_entries t { prepared_rev = []; remaining = [ request ] }
 ;;
 
 let enter_battlefield_batch t ?(force_tapped = false) objects =
   let remaining =
     List.map objects ~f:(fun ((obj : Cr_object.t), controller, attach_to) ->
-      { Z.card = obj.id; controller; attach_to; force_tapped; back_land = None })
+      { Z.card = obj.id; controller; attach_to; force_tapped; was_cast = Zone.equal obj.zone Stack; back_land = None })
   in
   prepare_entries t { prepared_rev = []; remaining }
 ;;
@@ -2155,7 +2154,7 @@ let roll_die t ~roller ~visit ~sides =
   Option.iter (Cr_engine_dice.start t ~roller ~sides purpose) ~f:(complete_roll t)
 ;;
 
-let prepare_token t ~controller (printed, tapped) =
+let allocate_token t ~zone ~controller (printed, tapped) =
   let id = t.next_card_id in
   t.next_card_id <- Ids.Card_instance_id.succ id;
   let obj : Cr_object.t =
@@ -2164,7 +2163,7 @@ let prepare_token t ~controller (printed, tapped) =
     ; owner = controller
     ; controller
     ; control_origin = None
-    ; zone = Battlefield
+    ; zone
     ; timestamp = next_ts t
     ; refreshed_timestamp = None
     ; is_commander = false
@@ -2201,6 +2200,18 @@ let prepare_token t ~controller (printed, tapped) =
     }
   in
   Hashtbl.set t.objects ~key:id ~data:obj;
+  obj
+;;
+
+(* CR 707.10f. A permanent spell copy becomes a token as it resolves.
+   It bypasses token creation but uses ordinary battlefield entry. *)
+let permanent_copy t ~controller oracle =
+  allocate_token t ~zone:Outside_game ~controller (Printed_characteristics.of_oracle oracle, false)
+;;
+
+let prepare_token t ~controller ((_, tapped) as token) =
+  let obj = allocate_token t ~zone:Battlefield ~controller token in
+  let id = obj.id in
   (* Apply ETB replacement effects (e.g., Authority of the Consuls / Blind Obedience) *)
   let entrant = evaluate_entry t obj in
   let rules = collect_replacement_rules t ~entrant:(id, entrant) () in
@@ -3659,11 +3670,11 @@ let optional_target (tr : pending_trigger) =
   | eff -> group_targets eff
 ;;
 
-let trigger_item t (tr : pending_trigger) : stack_item =
+let trigger_item ?(announcements = []) t (tr : pending_trigger) : stack_item =
   let stack_id = t.next_stack_id in
   { stack_id
   ; origin_stack_id = stack_id
-  ; announcements = []
+  ; announcements
   ; controller = tr.controller
   ; card_name = tr.label
   ; oracle_text = tr.label
@@ -3676,8 +3687,8 @@ let trigger_item t (tr : pending_trigger) : stack_item =
   }
 ;;
 
-let place_trigger t (tr : pending_trigger) =
-  let item = trigger_item t tr in
+let place_trigger ?(announcements = []) t (tr : pending_trigger) =
+  let item = trigger_item ~announcements t tr in
   let stack_id = item.stack_id in
   t.next_stack_id <- Ids.Stack_item_id.succ stack_id;
   let push item =
@@ -3703,23 +3714,26 @@ let place_trigger t (tr : pending_trigger) =
       in
       (* No target is announced until the choice is actually made. *)
       push item;
-      t.pending_target_choices <- t.pending_target_choices @ [ stack_id, chooser, tr.label, candidates ])
+      let label = String.concat ~sep:" — " (tr.label :: announcements) in
+      t.pending_target_choices <- t.pending_target_choices @ [ stack_id, chooser, label, candidates ])
 ;;
 
-(* CR 603.3c–d. For a modal trigger with targets, announce a legal
-   mode first, then its targets before anyone receives priority. *)
+(* CR 603.3c–d, 700.2b. Announce modes before priority, even for a
+   trigger without targets. Keep printed order separate from UI order. *)
 let stack_trigger t (tr : pending_trigger) =
   match tr.eff with
-  | Core (Modal { header; modes; presentation; min_choices = 1; max_choices = 1 })
-    when Dsl.Effect.has_chosen_target tr.eff ->
-    let modes = List.filter modes ~f:(fun (_, body) ->
+  | Core (Modal { header; modes; presentation; min_choices; max_choices }) ->
+    let legal = List.filter modes ~f:(fun (_, body) ->
       let item = trigger_item t { tr with eff = Core body } in
       Target_spec.equal item.target_rule `No_target
       || not (List.is_empty (Cr_engine_targeting.primary_candidates t item))) in
-    let modes = match presentation with `Printed -> modes | `Reversed -> List.rev modes in
-    choose_one ~suspend_sbas:true t tr.controller header (List.map modes ~f:fst)
-      (Zone_choice (Trigger_mode (tr, modes)))
-  | _ -> place_trigger t tr
+    if List.length legal >= min_choices then (
+      let indexed = List.mapi legal ~f:(fun i (label, _) -> i, label) in
+      let presented = match presentation with `Printed -> indexed | `Reversed -> List.rev indexed in
+      choose ~suspend_sbas:true t tr.controller header ~min:min_choices ~max:max_choices
+        (List.map presented ~f:snd)
+        (Zone_choice (Trigger_mode (tr, legal, List.map presented ~f:fst))))
+  | Core _ | Special _ -> place_trigger t tr
 ;;
 
 (* CR 603.3b. The second pass is for abilities triggered by an ability
@@ -3751,7 +3765,8 @@ let trigger_description (tr : pending_trigger) =
      controller. Make a modal draw distinguishable from a fixed draw. *)
   let modes =
     match tr.eff with
-    | Core (Modal { modes; _ }) -> String.concat ~sep:" / " (List.map modes ~f:fst)
+    | Core (Modal { modes; _ } | Choose_in_turn { choices = modes; _ }) ->
+      String.concat ~sep:" / " (List.map modes ~f:fst)
     | _ -> ""
   in
   let details = List.filter ~f:(Fn.non String.is_empty)
@@ -3909,9 +3924,11 @@ let resume_zone_choice t seat (choice : Z.choice) indices =
         announced = notice :: round.announced
       ; selected = (seat, id, recipient) :: round.selected
       }
-  | Trigger_mode (tr, modes) ->
-    let mode, body = List.nth_exn modes (List.hd_exn indices) in
-    place_trigger t { tr with label = tr.label ^ " — " ^ mode; eff = Core body }
+  | Trigger_mode (tr, modes, presented) ->
+    let positions = select presented indices |> List.sort ~compare:Int.compare in
+    let announcements, bodies = List.unzip (select modes positions) in
+    let body = match bodies with [ body ] -> body | _ -> Dsl.Core_effect.Sequence bodies in
+    place_trigger ~announcements t { tr with eff = Core body }
   | Trigger_permanents (stack_id, rule, ids, primary) ->
     announce_trigger_targets t seat stack_id ~primary rule (select ids indices)
   | Per_opponent (stack_id, ids, rest, cards) ->

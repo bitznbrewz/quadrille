@@ -4,7 +4,8 @@
   (deps
    ../../catalogs/edh_staples.sexp
    ../../data/playgroup_pod.json
-   (glob_files ../../decks/*.txt)))
+   (glob_files ../../decks/*.txt)
+   (glob_files ../../decks/examples/*.txt)))
  (libraries
   bin_prot
   core

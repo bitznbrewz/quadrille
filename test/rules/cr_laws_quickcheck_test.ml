@@ -1011,3 +1011,103 @@ let%test_unit "Law 4. Hidden hand and library permutations preserve public views
       Hidden.check spec ~hold:true;
       Hidden.check spec ~hold:false)
 ;;
+
+(* CR 702.85. Every cascade consumes one prefix, with the uncast cards
+   returning hidden on the bottom. Vary both hit positions and decisions,
+   including the entire library missing twice. *)
+module Cascade = struct
+  type t =
+    { seed : int
+    ; before_first : int
+    ; between : int
+    ; decisions : int
+    }
+  [@@deriving sexp]
+
+  let generator =
+    let open G.Let_syntax in
+    let%map seed = Int.gen_incl 0 10000
+    and before_first = Int.gen_incl 0 6
+    and between = Int.gen_incl 0 6
+    and decisions = Int.gen_incl 0 4 in
+    { seed; before_first; between; decisions }
+  ;;
+
+  let shrinker =
+    S.create (fun t ->
+      Sequence.of_list
+        (List.map (smaller t.seed ~min:0) ~f:(fun seed -> { t with seed })
+         @ List.map (smaller t.before_first ~min:0) ~f:(fun before_first ->
+           { t with before_first })
+         @ List.map (smaller t.between ~min:0) ~f:(fun between -> { t with between })
+         @ List.map (smaller t.decisions ~min:0) ~f:(fun decisions -> { t with decisions })))
+  ;;
+
+  let ids cards = List.map cards ~f:(fun (card : Cr_object.t) -> card.id)
+  let sorted = List.sort ~compare:Ids.Card_instance_id.compare
+
+  let check { seed; before_first; between; decisions } =
+    let t = make seed in
+    let named name = from_catalog name in
+    ignore (I.put_on_battlefield t ~owner:Seat_0 (named "Zhulodok, Void Gorger") : Cr_object.t);
+    let untouched = ids (I.library t Seat_0) in
+    let top name = I.put_on_top_of_library t ~owner:Seat_0 (named name) in
+    let skip n =
+      for i = 1 to n do
+        ignore (top (if i mod 2 = 0 then "Wastes" else "Sire of Seven Deaths") : Cr_object.t)
+      done
+    in
+    let hits =
+      if decisions = 4 then []
+      else (
+        let last = top "Mind Stone" in
+        skip between;
+        let first = top "Sol Ring" in
+        [ first; last ])
+    in
+    skip before_first;
+    let initial = ids (I.library t Seat_0) in
+    let spell = I.put_in_hand t ~owner:Seat_0 (named "Sire of Seven Deaths") in
+    I.add_mana t Seat_0 Colorless 7;
+    cast t Seat_0 spell;
+    Cr_rules_test.order_triggers t Seat_0 2;
+    let accepted =
+      List.filter_mapi hits ~f:(fun i card ->
+        let seat, prompt = until t (Fn.const false) in
+        [%test_eq: Seat.t] Seat_0 seat;
+        [%test_eq: Zone.t] Exile card.zone;
+        [%test_eq: Card.Visibility.t] Public card.visibility;
+        let choice = decisions lsr i land 1 in
+        (match prompt with
+         | Choose_options { options = [ "Decline"; option ]; _ } ->
+           assert (String.is_substring option ~substring:(Cr_object.physical_name card))
+         | _ -> raise_s [%message "Expected cascade" (prompt : Action.Prompt_kind.t)]);
+        round_trip t;
+        reject t Seat_0 (Choose_option_indices [ 2 ]);
+        choose t [ choice ];
+        Option.some_if (choice = 1) card.id)
+    in
+    settle t;
+    [%test_eq: Zone.t] Battlefield spell.zone;
+    [%test_eq: int] 0 (List.length (I.exile t Seat_0));
+    let remaining = I.library t Seat_0 in
+    List.iter remaining ~f:(fun card ->
+      [%test_eq: Card.Visibility.t] Hidden_from_all card.visibility);
+    let library = ids remaining in
+    [%test_eq: Ids.Card_instance_id.t list] (sorted initial) (sorted (accepted @ library));
+    if not (List.is_empty hits)
+    then [%test_eq: Ids.Card_instance_id.t list] untouched (List.take library (List.length untouched));
+    library
+  ;;
+end
+
+let%test_unit "Law 5. Cascade preserves card identity, hidden remainders and deterministic bottom order" =
+  Quickcheck.test
+    ~seed:(`Deterministic "cascade across replay and rollback")
+    ~trials:32
+    ~shrinker:Cascade.shrinker
+    ~sexp_of:Cascade.sexp_of_t
+    Cascade.generator
+    ~f:(fun spec ->
+      [%test_eq: Ids.Card_instance_id.t list] (Cascade.check spec) (Cascade.check spec))
+;;

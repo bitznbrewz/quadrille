@@ -32,6 +32,21 @@ let classify_tier t seat choices =
   else Rpc_protocol.Decision_tier.Tier_1_routine
 ;;
 
+(* A self-sacrificing mana source alone need not stop every empty
+   priority window. Preserve main-phase use, responses, blocks and the
+   player's explicit hold-priority override. *)
+let only_idle_mana t seat actions =
+  List.is_empty t.stack
+  && not (Seat.equal seat t.active_seat && Phase.is_main t.phase)
+  && not (Phase.equal t.phase Declare_blockers && not (List.is_empty t.combat.blocks))
+  && List.for_all actions ~f:(function
+    | Int_pass -> true
+    | Int_activate_ability { ability; kind = (Printed _ | Granted); _ } ->
+      Option.is_some (Dsl.Activated_ability_def.sacrifice_mana ability)
+    | Int_activate_ability { kind = (Cycling | Channel | Turn_face_up); _ }
+    | Int_play_land _ | Int_exile_from_hand _ | Int_cast_spell _ -> false)
+;;
+
 let standing_yield_allows_pass t seat =
   match (player t seat).standing_yield with
   | None -> false
@@ -290,6 +305,8 @@ and run_priority_step t =
       then None
       else if List.length choices <= 1
       then Some "no_legal_non_pass_actions"
+      else if only_idle_mana t seat internals
+      then Some "only_sacrifice_mana"
       else if standing_yield_allows_pass t seat
       then Some "standing_yield_policy"
       else None
@@ -1149,10 +1166,9 @@ let smoke_test_card_def ~(oracle : Card.Oracle_card.t) (def : Dsl.Card_def.t)
                    | Some idx ->
                      Action.Choose_legal_index { index = idx; mana_constraint = None }
                    | None -> Action.Pass { standing_yield = None })
-                | Choose_options { min_choices; _ } ->
-                  Action.Choose_option_indices (List.init min_choices ~f:Fn.id)
-                | Declare_attackers _ -> Action.Declare_attackers []
-                | Declare_blockers _ -> Action.Declare_blockers []
+                | Choose_options _ | Declare_attackers _ | Declare_blockers _ ->
+                  (* Legal witnesses include mandatory combat and reserved payments. *)
+                  fallback_action engine prompt
               in
               (match apply_action engine seat action with
                | Ok () -> loop (step + 1)

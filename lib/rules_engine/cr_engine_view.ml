@@ -391,7 +391,8 @@ let casting_from_library t seat =
   in
   match t.pending_continuation with
   | Some (Await_choice { decision = Stack_choice
-           (Delve (cast, _) | Retrace (cast, _) | Life_or_discard (cast, _, _)); _ }) ->
+           (Pay_casualty (cast, _, _) | Delve (cast, _) | Improvise (cast, _)
+           | Retrace (cast, _) | Life_or_discard (cast, _, _)); _ }) ->
     during cast
   | _ ->
     List.exists t.pending_steps ~f:(function

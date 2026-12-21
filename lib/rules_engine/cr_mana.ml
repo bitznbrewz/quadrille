@@ -642,7 +642,9 @@ let has_black (a, b) = Card.Color.equal a B || Card.Color.equal b B
 let life_symbol_count (cost : Cr_mana_cost.t) ~krrik_active =
   List.length cost.phyrexian
   + if krrik_active
-    then List.count cost.colored ~f:(Card.Color.equal B) + List.count cost.hybrid ~f:has_black
+    then List.count cost.colored ~f:(Card.Color.equal B)
+         + List.count cost.hybrid ~f:has_black
+         + List.count cost.colorless_hybrid ~f:(Card.Color.equal B)
     else 0
 ;;
 
@@ -732,15 +734,21 @@ let solve_network
       total_demand := !total_demand + req_counts.(s))
   done;
   (* Hybrid sinks (directly in network — zero 2^H branching!) *)
+  let hybrid_sink first second =
+    let node = Mcmf.add_node g in
+    let index = color_idx first in
+    spend_colored index ~to_:node ~cap:1;
+    if not (budget.as_any_color || index = sym_idx second)
+    then spend (sym_idx second) ~to_:node ~cap:1 ~cost:0;
+    ignore (Mcmf.add_edge g ~from:node ~to_:sink_n ~cap:1 ~cost:0 : Mcmf.edge);
+    total_demand := !total_demand + 1;
+    (* Convoke and K'rrik can use only the colored halves. *)
+    let colors = match second with Colorless -> [ first ] | Color c -> [ first; c ] in
+    colors, node
+  in
   let hybrid_sinks =
-    List.map cost.hybrid ~f:(fun (c1, c2) ->
-      let hnode = Mcmf.add_node g in
-      spend_colored (color_idx c1) ~to_:hnode ~cap:1;
-      if not (budget.as_any_color || Card.Color.equal c1 c2)
-      then spend (color_idx c2) ~to_:hnode ~cap:1 ~cost:0;
-      ignore (Mcmf.add_edge g ~from:hnode ~to_:sink_n ~cap:1 ~cost:0 : Mcmf.edge);
-      total_demand := !total_demand + 1;
-      c1, c2, hnode)
+    List.map cost.hybrid ~f:(fun (a, b) -> hybrid_sink a (Color b))
+    @ List.map cost.colorless_hybrid ~f:(fun c -> hybrid_sink c Colorless)
   in
   (* Phyrexian + K'rrik sinks (directly in network — zero 2^P branching!) *)
   let phy_life_cap = Int.max 0 (Int.min max_phy_life_pips (budget.available / 2)) in
@@ -757,8 +765,8 @@ let solve_network
   (* The same one-unit hybrid sink accepts either color or a life payment.
      Only the two mana edges above contribute to colors spent. *)
   if krrik_active
-  then List.iter hybrid_sinks ~f:(fun (a, b, node) ->
-    if has_black (a, b) then add_life_option node);
+  then List.iter hybrid_sinks ~f:(fun (colors, node) ->
+    if List.mem colors B ~equal:Card.Color.equal then add_life_option node);
   let phy_sinks =
     List.map !phy_cols ~f:(fun col ->
       let pnode = Mcmf.add_node g in
@@ -927,8 +935,8 @@ let solve_network
         let ci = color_idx col in
         if req_counts.(ci) > 0
         then ignore (Mcmf.add_edge g ~from:cnode ~to_:spell_sym_sinks.(ci) ~cap:1 ~cost:0 : Mcmf.edge));
-      List.iter hybrid_sinks ~f:(fun (c1, c2, hnode) ->
-        if List.mem cols c1 ~equal:Card.Color.equal || List.mem cols c2 ~equal:Card.Color.equal
+      List.iter hybrid_sinks ~f:(fun (colors, hnode) ->
+        if List.exists colors ~f:(List.mem cols ~equal:Card.Color.equal)
         then ignore (Mcmf.add_edge g ~from:cnode ~to_:hnode ~cap:1 ~cost:0 : Mcmf.edge));
       List.iter phy_sinks ~f:(fun (pcol, pnode) ->
         if List.mem cols pcol ~equal:Card.Color.equal
@@ -1212,6 +1220,7 @@ let solve_with_life_budget
        printed one-mana mode. *)
     let pays_only_spell =
       (cost : Cr_mana_cost.t).colorless = 0
+      && List.is_empty cost.colorless_hybrid
       && List.is_empty leave_open
       && List.is_empty active_signets
       && List.is_empty active_filters
@@ -1221,6 +1230,7 @@ let solve_with_life_budget
       lazy
         (cost.colored
          @ cost.phyrexian
+         @ cost.colorless_hybrid
          @ List.concat_map cost.hybrid ~f:(fun (a, b) -> [ a; b ]))
     in
     List.map sources ~f:(fun (src : Mana_source.t) ->
@@ -1240,7 +1250,7 @@ let solve_with_life_budget
         let requested =
           List.filter options ~f:(function
             | Mana_symbol.Color c -> List.mem (force colors) c ~equal:Card.Color.equal
-            | Colorless -> false)
+            | Colorless -> cost.colorless > 0 || not (List.is_empty cost.colorless_hybrid))
         in
         let options =
           if budget.as_any_color || List.is_empty requested
@@ -1565,6 +1575,7 @@ let quick_mana_upper_bound
     List.length cost.colored
     + cost.colorless
     + List.length cost.hybrid
+    + List.length cost.colorless_hybrid
     + List.length cost.phyrexian
     + generic_needed
     + List.length leave_open

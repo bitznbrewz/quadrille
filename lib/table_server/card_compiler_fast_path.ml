@@ -192,6 +192,7 @@ let parse_keyword_token (raw : string) : Cr_types.Cr_keyword.t option =
   | "horsemanship" -> Some Horsemanship
   | s when String.is_prefix s ~prefix:"protection_from_creature_type_" ->
     Some (Protection_from_creature_type (String.chop_prefix_exn s ~prefix:"protection_from_creature_type_"))
+  | "devoid" -> Some Devoid
   | "flying" -> Some Flying
   | "first strike" | "first_strike" -> Some First_strike
   | "double strike" | "double_strike" -> Some Double_strike
@@ -212,6 +213,10 @@ let parse_keyword_token (raw : string) : Cr_types.Cr_keyword.t option =
   | "extort" -> Some Extort
   | "storm" -> Some Storm
   | "gravestorm" -> Some Gravestorm
+  | "cascade" -> Some Cascade
+  | value when String.is_prefix value ~prefix:"casualty " ->
+    Option.bind (Int.of_string_opt (String.drop_prefix value 9)) ~f:(fun n ->
+      Option.some_if (n >= 0) (Cr_types.Cr_keyword.Casualty n))
   | "affinity for artifacts" | "affinity_for_artifacts" -> Some Affinity_for_artifacts
   | "improvise" -> Some Improvise
   | "delve" -> Some Delve
