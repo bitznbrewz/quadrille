@@ -19,6 +19,7 @@ let server_msg_tag : Protocol.Server_msg.t -> string = function
   | Error _ -> "Error"
   | Pong _ -> "Pong"
   | Rules_state _ -> "Rules_state"
+  | Payment_preview _ -> "Payment_preview"
 ;;
 
 let client_msg_tag : Protocol.Client_msg.t -> string = function
@@ -35,6 +36,7 @@ let client_msg_tag : Protocol.Client_msg.t -> string = function
   | Fill_bots_and_start_rules _ -> "Fill_bots_and_start_rules"
   | Start_rules_game _ -> "Start_rules_game"
   | Rules_action _ -> "Rules_action"
+  | Preview_payment _ -> "Preview_payment"
   | Set_rules_standing_yield _ -> "Set_rules_standing_yield"
   | Set_rules_hold_priority _ -> "Set_rules_hold_priority"
   | Set_max_seats _ -> "Set_max_seats"
@@ -136,6 +138,7 @@ let rules_prompt_tag : Protocol.Rules_prompt.t -> string = function
 let rules_action_tag : Protocol.Rules_action.t -> string = function
   | Pass _ -> "Pass"
   | Choose_legal_index _ -> "Choose_legal_index"
+  | Choose_with_mana _ -> "Choose_with_mana"
   | Declare_attackers _ -> "Declare_attackers"
   | Declare_blockers _ -> "Declare_blockers"
   | Choose_option_indices _ -> "Choose_option_indices"
@@ -1009,6 +1012,7 @@ let rules_action_fixtures : Protocol.Rules_action.t list =
   ; Pass { standing_yield = Some Protocol.Rules_standing_yield.Until_combat }
   ; Pass { standing_yield = Some Protocol.Rules_standing_yield.Wake_on_high_leverage }
   ; Choose_legal_index { index = 2 }
+  ; Choose_with_mana { index = 2; leave_open = [ U; U ] }
   ; Declare_attackers { assignments = [ { attacker = 21; defender = 1 } ] }
   ; Declare_blockers { assignments = [ { blocker = 31; attacker = 21 } ] }
   ; Choose_option_indices { indices = [ 0; 3 ] }
@@ -1365,6 +1369,18 @@ let server_msg_fixtures : Protocol.Server_msg.t list =
   ; Error { seq = Some 8; message = "Seat is full" }
   ; Error { seq = None; message = "Invalid JSON" }
   ; Pong { ts = 1700000000 }
+  ; Payment_preview
+      { seq = 28
+      ; decision_id = 12
+      ; preview =
+          { tapped = [ 41; 42 ]
+          ; spent = []
+          ; life_paid = 0
+          ; open_sources = 2
+          ; needs_choice = false
+          ; is_activation = false
+          }
+      }
   ; Rules_state sample_rules_state_active
   ; Rules_state sample_rules_state_finished
   ; Rules_state sample_rules_state_draw
@@ -1444,6 +1460,8 @@ let client_msg_fixtures : Protocol.Client_msg.t list =
       ; decision_id = 12
       ; action = Pass { standing_yield = Some Protocol.Rules_standing_yield.Until_combat }
       }
+  ; Preview_payment
+      { seq = 28; decision_id = 12; payment = { index = 2; leave_open = [ U; U ] } }
   ; Rules_action { seq = 17; decision_id = 12; action = Choose_legal_index { index = 1 } }
   ; Set_rules_standing_yield { seq = 18; standing_yield = None }
   ; Set_rules_standing_yield
@@ -1478,12 +1496,12 @@ let assert_unique_tag_count ~label ~expected ~tag_of items =
 let verify_self_consistency () =
   assert_unique_tag_count
     ~label:"Server_msg"
-    ~expected:10
+    ~expected:11
     ~tag_of:server_msg_tag
     server_msg_fixtures;
   assert_unique_tag_count
     ~label:"Client_msg"
-    ~expected:18
+    ~expected:19
     ~tag_of:client_msg_tag
     client_msg_fixtures;
   assert_unique_tag_count
@@ -1513,7 +1531,7 @@ let verify_self_consistency () =
     emitted_opening_stages;
   assert_unique_tag_count
     ~label:"Rules_action"
-    ~expected:5
+    ~expected:6
     ~tag_of:rules_action_tag
     rules_action_fixtures;
   assert_unique_tag_count
@@ -1540,6 +1558,7 @@ let verify_self_consistency () =
       | Compile_missing_result _
       | Error _
       | Pong _
+      | Payment_preview _
       | Rules_state _ -> None)
   in
   assert_unique_tag_count ~label:"Viewer" ~expected:2 ~tag_of:viewer_tag emitted_viewers;
@@ -1554,6 +1573,7 @@ let verify_self_consistency () =
       | Compile_missing_result _
       | Error _
       | Pong _
+      | Payment_preview _
       | Rules_state _ -> [])
   in
   assert_unique_tag_count
@@ -1598,6 +1618,7 @@ let verify_self_consistency () =
       | Compile_missing_result _
       | Error _
       | Pong _
+      | Payment_preview _
       | Rules_state _ -> [])
   in
   assert_unique_tag_count
@@ -1618,6 +1639,7 @@ let verify_self_consistency () =
       | Compile_missing_result _
       | Error _
       | Pong _
+      | Payment_preview _
       | Rules_state _ -> [])
     @ List.concat_map command_fixtures ~f:(function
       | Cast { targets; _ } | Add_stack_placeholder { targets; _ } -> targets
@@ -1636,6 +1658,7 @@ let verify_self_consistency () =
       | Compile_missing_result _
       | Error _
       | Pong _
+      | Payment_preview _
       | Rules_state _ -> [])
     @ List.filter_map command_fixtures ~f:(function
       | Add_target_arrow { source; _ } | Remove_target_arrow { source; _ } -> Some source
@@ -1657,6 +1680,7 @@ let verify_self_consistency () =
       | Compile_missing_result _
       | Error _
       | Pong _
+      | Payment_preview _
       | Rules_state _ -> [])
   in
   assert_unique_tag_count
@@ -1675,6 +1699,7 @@ let verify_self_consistency () =
       | Compile_missing_result _
       | Error _
       | Pong _
+      | Payment_preview _
       | Rules_state _ -> [])
   in
   assert_unique_tag_count
@@ -1703,6 +1728,7 @@ let verify_self_consistency () =
       | Compile_missing_result _
       | Error _
       | Pong _
+      | Payment_preview _
       | Rules_state _ -> [])
     @ List.filter_map client_msg_fixtures ~f:(function
       | Add_bot { engine; _ } | Fill_bots_and_start_rules { engine; _ } -> Some engine
@@ -1736,6 +1762,7 @@ let verify_self_consistency () =
   let emitted_rules_modes =
     List.filter_map server_msg_fixtures ~f:(function
       | Rules_state s -> Some s.mode
+      | Payment_preview _
       | Welcome _
       | View _
       | Log _
@@ -1754,6 +1781,7 @@ let verify_self_consistency () =
   let emitted_rules_game_phases =
     List.filter_map server_msg_fixtures ~f:(function
       | Rules_state s -> Some s.phase
+      | Payment_preview _
       | Welcome _
       | View _
       | Log _
@@ -1772,6 +1800,7 @@ let verify_self_consistency () =
   let emitted_standing_yields =
     List.filter_map rules_action_fixtures ~f:(function
       | Pass { standing_yield } -> standing_yield
+      | Choose_with_mana _
       | Choose_legal_index _
       | Declare_attackers _
       | Declare_blockers _
@@ -1804,6 +1833,7 @@ let verify_self_consistency () =
       | Compile_missing_result _
       | Error _
       | Pong _
+      | Payment_preview _
       | Rules_state _ -> None)
   in
   assert_unique_tag_count
@@ -1823,6 +1853,7 @@ let verify_self_consistency () =
       | Compile_missing_progress _
       | Error _
       | Pong _
+      | Payment_preview _
       | Rules_state _ -> [])
   in
   assert_unique_tag_count

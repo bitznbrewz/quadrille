@@ -508,9 +508,26 @@ export interface RulesBlockAssignment {
   attacker: number;
 }
 
+export type ManaColor = 'W' | 'U' | 'B' | 'R' | 'G';
+
+export interface PaymentRequest {
+  index: number;
+  leave_open: [ManaColor][];
+}
+
+export interface PaymentPreview {
+  tapped: number[];
+  spent: number[];
+  life_paid: number;
+  open_sources: number;
+  needs_choice: boolean;
+  is_activation: boolean;
+}
+
 export type RulesAction =
   | ['Pass', { standing_yield?: RulesStandingYield | null }]
   | ['Choose_legal_index', { index: number }]
+  | ['Choose_with_mana', PaymentRequest]
   | ['Declare_attackers', { assignments: RulesAttackAssignment[] }]
   | ['Declare_blockers', { assignments: RulesBlockAssignment[] }]
   | ['Choose_option_indices', { indices: number[] }];
@@ -613,6 +630,7 @@ export type ClientMsg =
   | ['Fill_bots_and_start_rules', { seq: number; engine: BotEngine }]
   | ['Start_rules_game', { seq: number; seed?: number | null }]
   | ['Rules_action', { seq: number; decision_id: number; action: RulesAction }]
+  | ['Preview_payment', { seq: number; decision_id: number; payment: PaymentRequest }]
   | ['Set_rules_standing_yield', { seq: number; standing_yield?: RulesStandingYield | null }]
   | ['Set_rules_hold_priority', { seq: number; hold_priority: boolean }]
   | ['Set_max_seats', { seq: number; max_seats: number }]
@@ -752,6 +770,7 @@ export type ServerMsg =
       },
     ]
   | ['Rules_state', RulesStateView]
+  | ['Payment_preview', { seq: number; decision_id: number; preview: PaymentPreview }]
   | [
       'Import_result',
       {

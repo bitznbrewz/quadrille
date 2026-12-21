@@ -62,6 +62,11 @@ let serve_command =
          ~doc:
            "ORIGIN allowed HTTPS browser origin for WebSocket and refinement (repeatable, e.g. \
             https://table.example.com)"
+     and playtest_invite_file =
+       flag
+         "-playtest-invite-file"
+         (optional string)
+         ~doc:"FILE private 64-hex invite for the whole site (one HTTPS -allowed-origin required)"
      and refine_token_file =
        flag
          "-refine-token-file"
@@ -118,13 +123,16 @@ let serve_command =
            ~data_dir
            ~allowed_origins
            ?refine_token
+           ?playtest_invite_file
            ~sparky_config
            ~allow_spark_host_override
            ()
        in
        let actual_port = Quadrille_table_server.listening_port server in
        printf "Quadrille Table listening at http://%s:%d/\n%!" host actual_port;
-       printf
+       if Option.is_some playtest_invite_file
+       then printf "Private playtest. Invitation required for Table and /ws. Refinement disabled.\n%!"
+       else printf
          "Deck refinement: %s. Protect the entire tunnel hostname with access control, \
           including /ws. An allowed origin does not authenticate players.\n%!"
          (if Option.is_some refine_token then "owner token required" else "disabled");

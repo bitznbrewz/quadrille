@@ -1391,6 +1391,8 @@ let handle_connection (t : manager_state) ~(callbacks : Callbacks.t) ~reader ~wr
               ~engine
           | Ok (Protocol.Client_msg.Start_rules_game { seq; seed }) ->
             handle_start_rules_game t ~joined:!joined ~conn_id ~writer ~seq ~seed
+          | Ok (Protocol.Client_msg.Preview_payment { seq; decision_id; payment }) ->
+            handle_preview_payment ~joined:!joined ~writer ~seq ~decision_id ~payment
           | Ok (Protocol.Client_msg.Rules_action { seq; decision_id; action }) ->
             handle_rules_action ~joined:!joined ~conn_id ~writer ~seq ~decision_id ~action
           | Ok (Protocol.Client_msg.Set_rules_standing_yield { seq; standing_yield }) ->

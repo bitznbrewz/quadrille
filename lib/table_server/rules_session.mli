@@ -191,6 +191,14 @@ val advance_until_human_or_done : t -> unit Deferred.t
 (** Trigger [advance_until_human_or_done] asynchronously without blocking the caller. *)
 val schedule_advance : t -> unit
 
+(** Read-only payment estimate for the acting seat's current priority choice. *)
+val preview_payment
+  :  t
+  -> seat:Seat.t
+  -> decision_id:int
+  -> Protocol.Payment_request.t
+  -> (Protocol.Payment_preview.t, string) Result.t
+
 (** Apply a response to the [decision_id] from this seat's pending rules
     prompt. Repeated or stale submissions are rejected before interpreting
     any indices, writing replay steps or advancing the game. *)

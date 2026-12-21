@@ -1148,6 +1148,25 @@ let handle_start_rules_game (t : manager_state) ~joined ~conn_id ~writer ~seq ~s
               send_err msg))
 ;;
 
+let handle_preview_payment ~joined ~writer ~seq ~decision_id ~payment =
+  let result =
+    match joined with
+    | None -> Error "Must send Hello before previewing a payment"
+    | Some (_, { viewer = Viewer.Spectator; _ }) ->
+      Error "Spectators cannot preview payments"
+    | Some ({ rules_session = None; _ }, _) -> Error "No active rules game in this room"
+    | Some ({ rules_session = Some session; _ }, { viewer = Viewer.Seat seat; _ }) ->
+      Rules_session.preview_payment session ~seat ~decision_id payment
+  in
+  let response : Protocol.Server_msg.t =
+    match result with
+    | Ok preview -> Payment_preview { seq; decision_id; preview }
+    | Error message -> Error { seq = Some seq; message }
+  in
+  ignore (send_msg_bounded writer response);
+  return ()
+;;
+
 let handle_rules_action ~joined ~conn_id ~writer ~seq ~decision_id ~action =
   match joined with
   | None ->

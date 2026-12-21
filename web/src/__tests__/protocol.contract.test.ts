@@ -62,12 +62,12 @@ function uniqueTags(items: ReadonlyArray<readonly [string, ...unknown[]]>): Set<
 
 describe('OCaml-generated wire fixture coverage', () => {
   it('covers every ServerMsg, ClientMsg, Command, WireTableEvent, RulesPrompt, and RulesAction constructor', () => {
-    assert.equal(uniqueTags(OCAML_SERVER_MSG_FIXTURES).size, 10);
-    assert.equal(uniqueTags(OCAML_CLIENT_MSG_FIXTURES).size, 18);
+    assert.equal(uniqueTags(OCAML_SERVER_MSG_FIXTURES).size, 11);
+    assert.equal(uniqueTags(OCAML_CLIENT_MSG_FIXTURES).size, 19);
     assert.equal(uniqueTags(OCAML_COMMAND_FIXTURES).size, 59);
     assert.equal(uniqueTags(OCAML_TABLE_EVENT_FIXTURES).size, 13);
     assert.equal(uniqueTags(OCAML_RULES_PROMPT_FIXTURES).size, 5);
-    assert.equal(uniqueTags(OCAML_RULES_ACTION_FIXTURES).size, 5);
+    assert.equal(uniqueTags(OCAML_RULES_ACTION_FIXTURES).size, 6);
 
     const recoveryKinds = new Set(
       OCAML_SERVER_MSG_FIXTURES.flatMap((m) =>
@@ -520,6 +520,7 @@ describe('Bidirectional TS -> OCaml ClientMsg decoding', () => {
       ['Pass', { standing_yield: null }],
       ...allStandingYields.map((standing_yield): RulesAction => ['Pass', { standing_yield }]),
       ['Choose_legal_index', { index: 0 }],
+      ['Choose_with_mana', { index: 0, leave_open: [['U'], ['U']] }],
       ['Declare_attackers', { assignments: [{ attacker: 21, defender: 1 }] }],
       ['Declare_blockers', { assignments: [{ blocker: 31, attacker: 21 }] }],
       ['Choose_option_indices', { indices: [0, 2] }],
@@ -578,6 +579,7 @@ describe('Bidirectional TS -> OCaml ClientMsg decoding', () => {
       ['Start_rules_game', { seq: nextSeq() }],
       ['Start_rules_game', { seq: nextSeq(), seed: null }],
       ['Start_rules_game', { seq: nextSeq(), seed: 42 }],
+      ['Preview_payment', { seq: nextSeq(), decision_id: 12, payment: { index: 0, leave_open: [['G']] } }],
       ...allRulesActions.map(
         (action): ClientMsg => ['Rules_action', { seq: nextSeq(), decision_id: 12, action }],
       ),
@@ -604,7 +606,7 @@ describe('Bidirectional TS -> OCaml ClientMsg decoding', () => {
     ];
 
     messages.push(...extraClientMsgs);
-    assert.equal(uniqueTags(messages).size, 18, 'expected all 18 ClientMsg variants');
+    assert.equal(uniqueTags(messages).size, 19, 'expected all 19 ClientMsg variants');
 
     const ndjson = messages.map((m) => JSON.stringify(m)).join('\n') + '\n';
 

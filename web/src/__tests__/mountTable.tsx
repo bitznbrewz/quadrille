@@ -4,7 +4,7 @@ import type { ServerMsg } from '../protocol';
 
 // Mount the real table with an in-memory WebSocket, including the room join
 // and the same OCaml wire messages used by the production app.
-export async function mountTable() {
+export async function mountTable(board: 'classic' | 'observatory' = 'observatory') {
   const { window } = new JSDOM('<div id="root"></div>', {
     url: 'http://localhost/?room=pod-42', pretendToBeVisual: true,
   });
@@ -33,6 +33,7 @@ export async function mountTable() {
   });
   Object.defineProperty(globalThis, 'localStorage', { value: localStorage, configurable: true });
   Object.defineProperty(window.HTMLCanvasElement.prototype, 'getContext', { value: () => null });
+  if (board === 'classic') localStorage.setItem('quadrille-table:rules-board', board);
   localStorage.setItem('quadrille-table:name', 'Alice');
   localStorage.setItem('quadrille-table:token:pod-42', 'tok_abc123');
   // React checks input-event support when the renderer first loads.

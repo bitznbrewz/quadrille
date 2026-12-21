@@ -83,6 +83,14 @@ val handle_start_rules_game
   -> seed:int option
   -> unit Deferred.t
 
+val handle_preview_payment
+  :  joined:(Room_types.room * Room_types.client_conn) option
+  -> writer:string Pipe.Writer.t
+  -> seq:int
+  -> decision_id:int
+  -> payment:Protocol.Payment_request.t
+  -> unit Deferred.t
+
 val handle_rules_action
   :  joined:(Room_types.room * Room_types.client_conn) option
   -> conn_id:int

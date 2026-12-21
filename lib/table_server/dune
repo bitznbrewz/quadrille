@@ -3,6 +3,8 @@
  (public_name quadrille.table_server)
  (private_modules
   browser_origin
+  private_token
+  playtest_access
   card_compiler_fast_path
   card_compiler_ir
   room_types

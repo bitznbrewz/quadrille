@@ -1,0 +1,647 @@
+/* Rules board chrome. Keep all of its resets out of the manual table and lobby. */
+@import './board.css';
+
+.has-arena .arena-shell {
+  color-scheme: dark;
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  container-type: size;
+  display: flex;
+  flex-direction: column;
+  color: #f5eacf;
+  background: #0a1921;
+  font:
+    14px/1.3 -apple-system,
+    BlinkMacSystemFont,
+    system-ui,
+    sans-serif;
+}
+
+.has-arena .arena-shell #arena {
+  flex: 1;
+  min-height: 0;
+  font-size: clamp(10px, min(1.31cqw, 1.64cqh), 24px);
+  border-radius: 0;
+}
+.has-arena .side-panel {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  z-index: 80;
+  width: min(88vw, 355px);
+  box-shadow: -18px 0 48px #0006;
+}
+.has-arena .arena-tools {
+  height: clamp(40px, 4.7cqh, 56px);
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: clamp(4px, 1.25cqw, 20px);
+  padding: 0 clamp(8px, 1.3cqw, 22px);
+  padding-top: env(safe-area-inset-top);
+  border-bottom: 1px solid #bc965264;
+  background: linear-gradient(180deg, #112630, #0a1a24);
+  font-size: clamp(12px, 1cqw, 15px);
+}
+.has-arena .arena-tools :is(button, .angleControl, .arena-wordmark, .scenery) {
+  display: flex;
+  align-items: center;
+  gap: 0.45em;
+  white-space: nowrap;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+.has-arena .arena-tools .arena-wordmark {
+  text-transform: uppercase;
+  font:
+    650 1.06em Georgia,
+    serif;
+  letter-spacing: 0.12em;
+  color: #efd49c;
+}
+.has-arena .arena-tools .arena-wordmark svg {
+  font-size: 1.58em;
+  stroke-width: 1.35;
+}
+.has-arena .arena-shell .arena-tools button {
+  min-height: 32px;
+  color: #c1d5d8;
+  padding: 0 0.6em;
+  border-radius: 6px;
+}
+.has-arena .arena-tools button:is(:hover, [aria-pressed='true'], [aria-expanded='true']) {
+  color: #fff6df;
+  background: #203840;
+  box-shadow: inset 0 0 0 1px #aacce730;
+}
+.has-arena .arena-tools .room-link {
+  min-width: 0;
+}
+.has-arena .arena-tools .room-link span {
+  max-width: 18ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.has-arena .arena-tools button svg {
+  font-size: 1.25em;
+  flex: none;
+}
+.has-arena .arena-tools #flameToggle[aria-pressed='true'] svg {
+  color: #ffa65b;
+  fill: #ff5e3826;
+}
+.has-arena .arena-tools .scenery {
+  margin-left: auto;
+  gap: 0.6em;
+}
+.has-arena .angleControl {
+  color: #d2e0df;
+  padding-inline: 0.6em;
+}
+.has-arena #pitch {
+  width: clamp(75px, 9cqw, 155px);
+  accent-color: #ebc679;
+  cursor: ew-resize;
+  height: 25px;
+}
+.has-arena #degrees {
+  width: 2.2em;
+  text-align: right;
+}
+.has-arena .arena-shell #roster {
+  max-height: 65%;
+}
+.has-arena .arena-shell .seat-info {
+  overflow: hidden;
+}
+.has-arena .arena-shell .seat-info :is(.player, .cmd) {
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+  max-width: 6.8em;
+}
+.has-arena .arena-shell .seat-info .cmd {
+  max-width: 8.25em;
+}
+.has-arena .arena-shell .seat.isFocus .seat-info {
+  padding-right: 1em;
+}
+@container (min-width: 890px) {
+  .has-arena .arena-shell #you {
+    width: 13.5em;
+  }
+  .has-arena .arena-shell #roster {
+    width: 12.35em;
+  }
+}
+.has-arena .arena-shell .life-delta {
+  position: absolute;
+  top: -0.36em;
+  left: 0;
+  z-index: 5;
+  pointer-events: none;
+  background: #4c1316;
+  border: 1px solid #f59476;
+  color: #ffe8de;
+  min-width: 1.66em;
+  text-align: center;
+  font: bold 1.36em/1.26 var(--serif);
+  border-radius: 1em;
+  box-shadow: 0 2px 5px #0009;
+  animation: arena-life 1.04s ease-out forwards;
+}
+.has-arena .arena-shell .life-delta.gained {
+  background: #133730;
+  border-color: #79e7c0;
+  color: #ddfff1;
+}
+@keyframes arena-life {
+  0% {
+    transform: scale(0.8);
+  }
+  15% {
+    transform: scale(1.16);
+  }
+  75% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(-0.84em);
+    opacity: 0;
+  }
+}
+.has-arena .arena-shell #tablePlane .piece.in-flight {
+  transform: translateZ(0.8em) rotateX(var(--unpitch)) rotateZ(4deg);
+}
+.has-arena .arena-shell #opField .piece.in-flight:not(:first-child) {
+  margin-left: calc(var(--size) * 0.1 - var(--lap));
+}
+.has-arena .arena-shell .stack-label {
+  position: absolute;
+  top: -0.52em;
+  left: 50%;
+  transform: translate3d(-50%, 0, 0.35em);
+  background: #482516;
+  color: #ffddaa;
+  line-height: 1.45;
+  font-weight: 650;
+  white-space: nowrap;
+  text-transform: uppercase;
+  font-size: 0.74em;
+  letter-spacing: 0.064em;
+  box-shadow: 0 0 0 1px #ffcd8e88;
+  border-radius: 0.33em;
+  padding: 0 0.5em;
+}
+.has-arena .seat-aim {
+  position: absolute;
+  right: -0.4em;
+  top: 0;
+  color: #bff9ff;
+  text-shadow: 0 0 5px #18b5f7;
+}
+.has-arena .seat-aim.hint {
+  top: auto;
+  bottom: -0.35em;
+  right: 0;
+  padding: 0.15em 0.48em;
+  border-radius: 0.3em;
+  background: #073344;
+  font-size: 0.78em;
+  font-weight: 650;
+}
+.has-arena .arena-shell .initiative :is(.headline, .small) {
+  justify-content: center;
+  margin: 0.16em auto 0;
+}
+.has-arena .arena-shell .initiative .headline {
+  max-width: 13em;
+  overflow-wrap: anywhere;
+}
+.has-arena .arena-shell .review .headline {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.has-arena .arena-shell .review .link {
+  text-align: left;
+}
+.has-arena .arena-shell .review .desc .link {
+  color: #f9ecd0;
+}
+.has-arena .arena-shell .assigned {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.has-arena .arena-status {
+  position: absolute;
+  bottom: -0.7em;
+  left: 0;
+  background: #0d1723;
+  color: #f4d597;
+  max-width: 85%;
+  font-size: 0.72em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0.15em 0.32em;
+  white-space: nowrap;
+  transform: translateZ(0.3em) rotateX(var(--unpitch));
+}
+.has-arena #tempo > div {
+  animation: arena-impact 3s linear forwards;
+}
+@keyframes arena-impact {
+  to {
+    transform: scaleX(0);
+  }
+}
+.has-arena .arena-shell .drawer .ready {
+  color: #b0faff;
+  box-shadow:
+    0 0 0 1px #a9eeff,
+    0 0 12px #26b5e188;
+}
+.has-arena .arena-shell .drawer .pile.ready {
+  padding: 0.5em;
+  border-radius: 0.35em;
+}
+.has-arena .arena-shell .drawer .pile-image {
+  overflow: hidden;
+}
+.has-arena .arena-shell .arena-library {
+  position: absolute;
+  right: 0;
+  top: 100%;
+  margin-top: 0.5em;
+}
+.has-arena .arena-shell .arena-library .library-pile {
+  width: 3.35em;
+  height: 4.3em;
+  overflow: hidden;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: end;
+  border-radius: 0.26em;
+  box-shadow: 0 0 0 1px #f4cd89;
+}
+.has-arena .arena-library .library-top-art {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  position: absolute;
+}
+.has-arena .arena-library .zone-pile-title {
+  font-size: 0.78em;
+  background: #101f2ddb;
+  width: 100%;
+  z-index: 1;
+  display: flex;
+  justify-content: space-around;
+}
+.has-arena .arena-shell .arena-library .library-pile.is-rules-playable {
+  box-shadow:
+    0 0 0 2px #99edf8,
+    0 0 0.85em #39dffa;
+}
+.has-arena .arena-shell .zonehelp {
+  margin: auto;
+  line-height: 1.36;
+  color: #f8edd9;
+  font-size: clamp(14px, 1cqw, 17px);
+  width: min(33em, 95vw);
+  max-height: min(90dvh, 63em);
+}
+.has-arena .arena-shell .zonehelp:not([open]) {
+  display: none;
+}
+.has-arena .zonehelp::backdrop {
+  background: #020a11a8;
+  backdrop-filter: blur(3px);
+}
+.has-arena .arena-shell .zonehelp .scroll {
+  padding: 0.18em 0.36em;
+}
+.has-arena .zonehelp :is(button:not(.item, .close), select) {
+  background: #28404b;
+  box-shadow: 0 0 0 1px #8fb6bd4d;
+  border-radius: 0.4em;
+  padding: 0.55em 0.68em;
+  font-size: 0.95em;
+  color: #d8ecee;
+  border: 0;
+}
+.has-arena .arena-shell .zonehelp footer {
+  flex-wrap: wrap;
+}
+.has-arena .arena-shell .zonehelp button.commit {
+  background: #f4c77b;
+  color: #331c09;
+}
+.has-arena .arena-shell .zonehelp button:hover:not(:disabled) {
+  filter: brightness(1.23);
+}
+.has-arena .arena-shell .zonehelp :is(.menu-options, .menu-player, .extra-pips, .mana-buttons, .pile-option) {
+  display: flex;
+  gap: 0.52em;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0.8em 0;
+}
+.has-arena .zonehelp .mana-buttons button {
+  font-size: 1.25em;
+}
+.has-arena .zonehelp .extra-pips .mana {
+  font-size: 1.3em;
+}
+.has-arena .arena-shell .zonehelp .pile-option .item {
+  flex: 1;
+  min-width: 55%;
+  margin: 0;
+}
+.has-arena .zonehelp .table-options h3 {
+  margin: 0.65em 0;
+  color: #f1ce91;
+  font: 650 1.21em var(--serif);
+}
+.has-arena .table-options p {
+  color: #bfced0;
+  line-height: 1.48;
+}
+.has-arena .table-options section + section {
+  border-top: 1px solid #ac935e55;
+  padding-block: 0.45em;
+}
+.has-arena .table-options label {
+  display: flex;
+  align-items: center;
+  gap: 0.8em;
+  margin: 0.5em 0;
+}
+.has-arena .arena-shell .arena-card > img {
+  display: block;
+  margin: 0 auto 0.8em;
+  object-fit: contain;
+  width: 100%;
+  max-height: 49dvh;
+  filter: drop-shadow(0 4px 8px #0009);
+}
+.has-arena .arena-card .card-zoom-meta {
+  color: #e8e8db;
+  max-height: 18dvh;
+  overflow: auto;
+}
+.has-arena .arena-card :is(.card-zoom-type, .card-zoom-oracle, .card-zoom-stats, .card-zoom-cost) {
+  color: #dce1dc;
+  max-height: none;
+}
+.has-arena .arena-card .card-zoom-title-row {
+  color: #ffe1ae;
+}
+.has-arena .arena-inspect footer {
+  position: sticky;
+  bottom: 0;
+  background: #0f1c22;
+}
+.has-arena .arena-shell .zonehelp .words {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.has-arena .arena-shell .zonehelp header .headline {
+  overflow-wrap: anywhere;
+}
+
+@container (max-width: 890px) {
+  .has-arena .arena-tools :is(.arena-wordmark, button:not(.room-link)) span {
+    display: none;
+  }
+  .has-arena .arena-tools .room-link span {
+    max-width: 12ch;
+  }
+  .has-arena .arena-tools {
+    gap: 0.3em;
+  }
+}
+@container (max-width: 610px) {
+  .has-arena .arena-shell .arena-tools {
+    gap: 3px;
+    font-size: 12px;
+    height: 42px;
+  }
+  .has-arena .arena-shell .arena-tools button {
+    min-width: 30px;
+    justify-content: center;
+    padding: 0 0.4em;
+  }
+  .has-arena .arena-tools .room-link span {
+    display: none;
+  }
+  .has-arena .arena-tools .scenery {
+    gap: 0.28em;
+    margin-inline: auto;
+  }
+  .has-arena .arena-shell .angleControl {
+    gap: 0.26em;
+    padding: 0;
+    font-size: 0;
+  }
+  .has-arena #degrees {
+    font-size: 12px;
+  }
+  .has-arena #pitch {
+    width: clamp(40px, 15cqw, 85px);
+  }
+  .has-arena .arena-shell .arena-tools .arena-wordmark {
+    display: none;
+  }
+}
+@container (max-width: 515px) {
+  .has-arena .arena-shell #arena {
+    font-size: clamp(9px, min(2.92cqw, 1.54cqh), 14px);
+  }
+  .has-arena .arena-shell .drawer .shelf {
+    gap: 0.65em;
+    padding: 0.8em;
+  }
+  .has-arena .arena-shell .drawer .pile small {
+    font-size: 0.82em;
+  }
+  .has-arena .arena-shell .arena-library .library-pile {
+    font-size: 10px;
+  }
+  .has-arena .arena-shell .zonehelp {
+    padding: 0.92em;
+  }
+  .has-arena .arena-shell .zonehelp footer button {
+    padding: 0.7em 0.9em;
+  }
+}
+@container (max-height: 540px) and (min-width:516px) {
+  .has-arena .arena-shell .arena-tools {
+    height: 33px;
+  }
+  .has-arena .arena-shell .arena-tools button {
+    min-height: 27px;
+  }
+  .has-arena .arena-shell #arena {
+    font-size: clamp(7px, 1.99cqh, 10px);
+  }
+  .has-arena .arena-shell #middle {
+    font-size: 1.15em;
+  }
+  .has-arena .arena-shell #action {
+    font-size: 1.2em;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .has-arena .arena-shell #arena * {
+    transition: none;
+  }
+  .has-arena #tempo {
+    display: none;
+  }
+}
+
+/* Opening hands and follow-up decisions are shared React portals on document.body. */
+.has-arena :is(.game-over-banner, .game-over-mini-bar),
+body:has(.table-shell.has-arena) > .modal-backdrop:has(> :is(.opening-hand-sheet, .rules-choice-modal)) {
+  --bg-panel: #10222b;
+  --bg-lacquer: #0b1a23;
+  --hairline: #a0b6bf3b;
+  --hairline-soft: #9ab9ca22;
+  --sig-brass: #e9be78;
+  --sig-brass-border: #c8a2608c;
+  --sig-brass-ink: #f3d39c;
+  --sig-brass-soft: #f6b35518;
+  --sig-celadon-soft: #15434b;
+  --sig-celadon-border: #77ced0aa;
+  --sig-celadon-ink: #b5f3e5;
+  --ink-main: #fff4e0;
+  --ink-sub: #dfebe9;
+  --ink-muted: #afc4cb;
+  --font-mono: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  background: radial-gradient(ellipse at center, #05161e57, #010b13b0);
+}
+body:has(.table-shell.has-arena) :is(.opening-hand-sheet, .rules-choice-modal) {
+  border: 1px solid #b8955f;
+  box-shadow:
+    0 1.25rem 4rem #000a,
+    inset 0 0 0 3px #081319;
+  background: linear-gradient(150deg, #1a333cfa, #0d1b23fc);
+}
+body:has(.table-shell.has-arena) :is(.opening-hand-sheet, .rules-choice-modal) button.primary {
+  background: linear-gradient(162deg, #ffecb9, #efab4d);
+  border: 1px solid #fee4a2;
+  box-shadow:
+    inset 0 1px 0 #ffffc7,
+    0 2px 0 #8b602c,
+    0 3px 9px #0005;
+  color: #30220b;
+}
+body:has(.table-shell.has-arena)
+  :is(.opening-hand-sheet, .rules-choice-modal)
+  button.primary:hover:not(:disabled) {
+  filter: brightness(1.11);
+}
+body:has(.table-shell.has-arena) .opening-hand-eyebrow {
+  font:
+    600 15px Georgia,
+    serif;
+  letter-spacing: 0.09em;
+}
+body:has(.table-shell.has-arena) :is(.opening-hand-badge, .opening-seat-chip) {
+  font-size: 12px;
+  padding: 3px 8px;
+}
+body:has(.table-shell.has-arena) .opening-hand-card-slot .card-tile {
+  border-radius: 6% / 4.5%;
+}
+@media (min-width: 1100px) {
+  body:has(.table-shell.has-arena) .ff-desktop .opening-hand-sheet {
+    width: min(1360px, 91vw);
+  }
+  body:has(.table-shell.has-arena) .opening-hand-sheet :is(.opening-hand-head, .opening-hand-footer) {
+    padding: 17px 22px;
+  }
+  body:has(.table-shell.has-arena) .opening-hand-body {
+    padding: 18px 22px 26px;
+  }
+  body:has(.table-shell.has-arena) .opening-hand-summary {
+    font-size: 14px;
+    padding: 13px 23px;
+  }
+  body:has(.table-shell.has-arena) .opening-hand-footer button {
+    font-size: 15px;
+    padding: 11px 26px;
+  }
+}
+body:has(.table-shell.has-arena) .ff-compact-portrait {
+  & .opening-hand-sheet {
+    height: auto;
+    max-height: 97dvh;
+    width: 97vw;
+    border-radius: 12px;
+  }
+  & .opening-hand-cards {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    flex: none;
+    gap: 6px;
+  }
+  & .opening-hand-card-slot {
+    flex: none;
+    margin: 0;
+    width: calc((100% - 18px) / 4);
+  }
+  & .opening-hand-eyebrow {
+    font-size: 12px;
+  }
+  & :is(.opening-hand-badge, .opening-seat-chip) {
+    font-size: 10px;
+  }
+  & .opening-kbd-hint {
+    display: none;
+  }
+  & .opening-hand-footer button {
+    min-height: 44px;
+  }
+  @media (min-aspect-ratio: 1/3) and (min-height: 765px) {
+    & .opening-hand-card-slot {
+      width: min(14dvh, calc((100% - 12px) / 3));
+    }
+  }
+}
+
+.has-arena :is(.game-over-banner, .game-over-mini-bar) {
+  background: linear-gradient(155deg, #1a323b, #0e2029);
+  border-radius: 0;
+  margin: 0;
+  color: #fff4e0;
+}
+.has-arena .game-over-banner button {
+  font-size: 13px;
+  background: #15343e;
+  color: #e7f4f6;
+  border: 1px solid #8fb5c674;
+}
+.has-arena .game-over-banner button.primary {
+  background: #edc480;
+  color: #32230c;
+  border-color: #ffe2b1;
+}
+.has-arena .game-over-banner button:hover {
+  filter: brightness(1.1);
+}
+.has-arena .game-over-title {
+  font:
+    600 1.18rem Georgia,
+    serif;
+}
