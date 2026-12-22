@@ -66,6 +66,11 @@ module Inspect : sig
   val play_permission_count : t -> int
   val mana_pool : t -> Seat.t -> Mana_pool.t
   val open_mana_sources : t -> Seat.t -> int
+
+  (** Distinguish spells from activations in a priority prompt, without
+      interpreting presentation labels or exposing the underlying plan. *)
+  val payment_kind : t -> index:int -> [ `Spell | `Ability | `Special ] option
+
   val hand : t -> Seat.t -> Cr_object.t list
   (** The library owner's view, including private and public looks. *)
   val visible_library_top : t -> Seat.t -> Cr_object.t option

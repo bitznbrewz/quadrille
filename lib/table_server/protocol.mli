@@ -198,10 +198,31 @@ module Rules_block_assignment : sig
   [@@deriving sexp, compare, equal, yojson]
 end
 
+module Payment_request : sig
+  type t =
+    { index : int
+    ; leave_open : Quadrille_protocol.Card.Color.t list
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
+module Payment_preview : sig
+  type t =
+    { tapped : int list
+    ; spent : int list
+    ; life_paid : int
+    ; open_sources : int
+    ; needs_choice : bool
+    ; is_activation : bool
+    }
+  [@@deriving sexp, compare, equal, yojson]
+end
+
 module Rules_action : sig
   type t =
     | Pass of { standing_yield : Rules_standing_yield.t option }
     | Choose_legal_index of { index : int }
+    | Choose_with_mana of Payment_request.t
     | Declare_attackers of { assignments : Rules_attack_assignment.t list }
     | Declare_blockers of { assignments : Rules_block_assignment.t list }
     | Choose_option_indices of { indices : int list }
@@ -400,6 +421,11 @@ module Client_msg : sig
         ; decision_id : int [@yojson.default (-1)]
         ; action : Rules_action.t
         }
+    | Preview_payment of
+        { seq : int
+        ; decision_id : int
+        ; payment : Payment_request.t
+        }
     | Set_rules_standing_yield of
         { seq : int
         ; standing_yield : Rules_standing_yield.t option
@@ -501,6 +527,11 @@ module Server_msg : sig
         }
     | Pong of { ts : int }
     | Rules_state of Rules_state_view.t
+    | Payment_preview of
+        { seq : int
+        ; decision_id : int
+        ; preview : Payment_preview.t
+        }
   [@@deriving sexp, compare, equal, yojson]
 end
 

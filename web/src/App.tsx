@@ -69,6 +69,8 @@ import {
   CompactStackSheet,
   TurnSkeletonBar,
 } from './components/TurnSkeletonBar';
+import { ArenaTable, boardPreference } from './arena/ArenaTable';
+import { usePaymentChannel } from './arena/usePaymentChannel';
 import { VfxCanvas } from './components/VfxCanvas';
 
 const StressHud = React.lazy(() =>
@@ -486,6 +488,9 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const { previewPayment, handlePaymentReply, resetPayments } =
+    usePaymentChannel(seqRef, rulesStateRef, sendMsg);
+
   const sendCommand = useCallback(
     (command: Command): number => {
       const seq = seqRef.current++;
@@ -687,6 +692,7 @@ export const App: React.FC = () => {
   // Every connection starts without a seat. A reconnect may join as a
   // spectator, even in the same room, so discard the previous projection.
   const clearViewer = useCallback(() => {
+    resetPayments();
     tableStore.resetSession();
     rulesStateRef.current = null;
     setSubmitted(null);
@@ -697,7 +703,7 @@ export const App: React.FC = () => {
     setPendingAttachSource(null);
     setPendingArrow(null);
     setToast(null);
-  }, []);
+  }, [resetPayments]);
 
   const connectToRoom = useCallback(
     (roomCode: string, displayName: string, maxSeats: number, asSpectator: boolean) => {
@@ -764,6 +770,7 @@ export const App: React.FC = () => {
           if (wsRef.current !== ws) return;
           try {
             const msg = JSON.parse(ev.data) as ServerMsg;
+            if (handlePaymentReply(msg)) return;
             if (msg[0] === 'Welcome') {
               const w = msg[1];
               clearViewer();
@@ -983,7 +990,7 @@ export const App: React.FC = () => {
       stopNetwork();
       openWs();
     },
-    [showToast, stopNetwork, resetCompileState, clearViewer],
+    [showToast, stopNetwork, resetCompileState, clearViewer, handlePaymentReply],
   );
 
   // Auto-launch ?stress=6p OR auto-rejoin ?room= with saved token
@@ -1056,6 +1063,17 @@ export const App: React.FC = () => {
   const isRulesActive = Boolean(isRulesEnforced && rulesState?.phase[0] === 'Active');
   const isRulesFinished = Boolean(isRulesEnforced && rulesState?.phase[0] === 'Finished');
   const isRulesLocked = isRulesActive || isRulesFinished;
+  const [classic, setClassic] = useState(() => localStorage.getItem(boardPreference) === 'classic');
+  const [arenaChat, setArenaChat] = useState(false);
+  const usingArena = Boolean(isRulesLocked && view?.players.length && !classic && !ui.stressMode);
+  const changeBoard = (useClassic: boolean) => {
+    tableStore.setHovered(null);
+    setPendingCardChoices(null);
+    setCompactMenuOpen(false);
+    setClassic(useClassic);
+    localStorage.setItem(boardPreference, useClassic ? 'classic' : 'observatory');
+  };
+  useEffect(() => { if (!usingArena) setArenaChat(false); }, [usingArena]);
 
   const playableCardSet = useMemo(
     () => new Set(rulesState?.playable_card_ids ?? []),
@@ -1454,7 +1472,7 @@ export const App: React.FC = () => {
 
   // Keyboard shortcuts (reads hovered & selectedIds imperatively from tableStore!)
   useEffect(() => {
-    if (!joinedRoom || !view) return;
+    if (!joinedRoom || !view || usingArena) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
@@ -1604,6 +1622,7 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     joinedRoom,
+    usingArena,
     view,
     mySeat,
     isRulesEnforced,
@@ -1999,7 +2018,18 @@ export const App: React.FC = () => {
       : 0;
   const totalOpponentSlots = opponents.length + emptySeatCount;
   const isTableActive = Boolean(view && !isRulesLobby);
-  const showDesktopTopbar = !isCompact || !isTableActive;
+  const showDesktopTopbar = !usingArena && (!isCompact || !isTableActive);
+  const closeChat = () => usingArena ? setArenaChat(false) : tableStore.setChatDrawerOpen(false);
+  const copyRoomLink = async () => {
+    const url = new URL(window.location.pathname, window.location.origin);
+    url.searchParams.set('room', joinedRoom);
+    try {
+      await navigator.clipboard.writeText(url.toString());
+      showToast('Room link copied');
+    } catch {
+      showToast('Copy the room link from the address bar.');
+    }
+  };
 
   const activePlayerName = view
     ? view.players.find((p) => p.seat === view.active_player)?.name ?? '—'
@@ -2009,7 +2039,7 @@ export const App: React.FC = () => {
     : '';
 
   const alerts = (view?.alerts ?? []).filter((message) => {
-    if (!isCompact || !isRulesLocked) return true;
+    if ((!isCompact && !usingArena) || !isRulesLocked) return true;
     if (rulesState?.phase[0] === 'Finished' && message === rulesState.phase[1].reason) return false;
     return !view?.players.some((p) =>
       rulesPlayerMetaBySeat.get(p.seat)?.alive === false && message === `${p.name} is at ${p.life} life.`,
@@ -2056,7 +2086,7 @@ export const App: React.FC = () => {
     );
 
   return (
-    <div className={`table-shell ff-${formFactor}`}>
+    <div className={`table-shell ff-${formFactor}${usingArena ? ' has-arena' : ''}`}>
       {showDesktopTopbar && (
         <header className="topbar">
         <div className="brand-pill">
@@ -2087,14 +2117,7 @@ export const App: React.FC = () => {
           )
         )}
         {!ui.stressMode && (
-          <button
-            onClick={() => {
-              navigator.clipboard?.writeText(window.location.href);
-              showToast('Invite link copied to clipboard!');
-            }}
-          >
-            Copy Invite
-          </button>
+          <button onClick={copyRoomLink}>Copy Room Link</button>
         )}
 
         {mySeat !== null && !isRulesLocked && (
@@ -2163,6 +2186,7 @@ export const App: React.FC = () => {
           </div>
         )}
 
+        {isRulesLocked && <button onClick={() => changeBoard(false)}>Observatory</button>}
         <div className="topbar-spacer" />
 
         <div className="topbar-group">
@@ -2319,7 +2343,7 @@ export const App: React.FC = () => {
       )}
 
       <div className="workspace">
-        <div className={`table-main ${isTableActive ? 'is-table-active' : ''}`}>
+        <div className={`table-main ${isTableActive && !usingArena ? 'is-table-active' : ''}`}>
           {!view ? (
             <div style={{ padding: 32, color: 'var(--ink-muted)' }}>
               Connecting to room {joinedRoom}…
@@ -2365,7 +2389,34 @@ export const App: React.FC = () => {
                 />
               )}
 
-              {(() => {
+              {usingArena && rulesState ? (
+                <ArenaTable
+                  view={view}
+                  rules={rulesState}
+                  catalog={catalog}
+                  room={joinedRoom}
+                  seat={mySeat}
+                  chat={arenaChat}
+                  sound={sfxEnabled}
+                  bots={botSeats}
+                  onAction={sendRulesAction}
+                  previewPayment={previewPayment}
+                  onStandingYield={sendSetStandingYield}
+                  onHold={sendSetHoldPriority}
+                  onControlBot={canManageBots ? sendControlBot : undefined}
+                  onDetails={setDetailsSeat}
+                  onChat={() => setArenaChat(v => !v)}
+                  onInvite={copyRoomLink}
+                  onClassic={() => changeBoard(true)}
+                  onLobby={canManageBots ? () => sendSetRulesMode(['Rules_enforced']) : undefined}
+                  onLeave={() => {
+                    stopNetwork();
+                    clearViewer();
+                    setJoinedRoom(null);
+                    setConnected(false);
+                  }}
+                />
+              ) : (() => {
                 const turnEpoch = view.turn_number;
                 const renderOpponent = (
                   opp: (typeof opponents)[number],
@@ -3047,7 +3098,7 @@ export const App: React.FC = () => {
 
               {/* Float above the turn ribbon and hand in every layout. Keep these out of
                   the board slots, which isolate their own card stacking order. */}
-              {selfPlayer && isRulesActive && pendingCardChoices && (
+              {!usingArena && selfPlayer && isRulesActive && pendingCardChoices && (
                 <TargetPickerOverlay
                   key={pendingCardChoices.cardId}
                   compact={isCompact}
@@ -3063,6 +3114,9 @@ export const App: React.FC = () => {
                 />
               )}
               {selfPlayer && isRulesActive && rulesState &&
+                (!usingArena || !rulesState.pending_prompt ||
+                  rulesState.pending_prompt[0] === 'Opening_hand' ||
+                  rulesState.pending_prompt[0] === 'Choose_options') &&
                 (rulesState.pending_prompt || (rulesState.mulligan_status?.length ?? 0) > 0) && (
                   <RulesPromptOverlay
                     formFactor={formFactor}
@@ -3077,7 +3131,7 @@ export const App: React.FC = () => {
                 )}
 
               {/* Phase 5 Click-to-Focus Opponent Inspection Overlay */}
-              {focusedOpponent && (
+              {!usingArena && focusedOpponent && (
                 <OpponentFocusDrawer
                   opponent={focusedOpponent}
                   allPlayers={view.players}
@@ -3100,18 +3154,18 @@ export const App: React.FC = () => {
           )}
         </div>
 
-        {ui.chatDrawerOpen && (
+        {(usingArena ? arenaChat : ui.chatDrawerOpen) && (
           <>
-            {isCompact && (
+            {(isCompact || usingArena) && (
               <div
                 className="compact-chat-backdrop"
-                onClick={() => tableStore.setChatDrawerOpen(false)}
+                onClick={closeChat}
               />
             )}
             <ChatLogPanel
               mySeat={mySeat}
               onCommand={sendCommand}
-              onClose={isCompact ? () => tableStore.setChatDrawerOpen(false) : undefined}
+              onClose={isCompact || usingArena ? closeChat : undefined}
             />
           </>
         )}
@@ -3158,12 +3212,11 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => {
-                    navigator.clipboard?.writeText(window.location.href);
-                    showToast('Invite link copied to clipboard!');
+                    void copyRoomLink();
                     setCompactMenuOpen(false);
                   }}
                 >
-                  Copy Invite Link
+                  Copy Room Link
                 </button>
               )}
             </div>
@@ -3378,6 +3431,7 @@ export const App: React.FC = () => {
                   Switch to CR Rules
                 </button>
               )}
+              {isRulesLocked && !usingArena && <button onClick={() => changeBoard(false)}>Observatory</button>}
               {isRulesLocked && canManageBots && (
                 <button
                   type="button"
@@ -3410,7 +3464,7 @@ export const App: React.FC = () => {
       )}
 
       {/* Single lightweight <canvas> VFX overlay (luminous targeting beams + particles, sleeps at idle) */}
-      {view && (
+      {view && !usingArena && (
         <VfxCanvas
           arrows={view.arrows}
           version={version}

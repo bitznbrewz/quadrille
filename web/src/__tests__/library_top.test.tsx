@@ -30,7 +30,7 @@ const opponent = '.player-area:not(.is-self) .library-pile';
 const inspector = '.library-inspector[open]';
 
 async function start(t: TestContext) {
-  const { sockets, window, document, cleanup } = await mountTable();
+  const { sockets, window, document, cleanup } = await mountTable('classic');
   t.after(cleanup);
   const socket = sockets[0];
   const resize = (width: number, height: number) => act(() => {

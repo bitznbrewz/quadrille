@@ -99,9 +99,10 @@ let is_hashed_asset relative_path =
     Char.is_alphanum c || Char.equal c '-' || Char.equal c '_')
 ;;
 
-let static_headers relative_path =
+let static_headers ~playtest relative_path =
   let cache_control =
-    if is_hashed_asset relative_path
+    if playtest then "private, no-store"
+    else if is_hashed_asset relative_path
     then "public, max-age=31536000, immutable"
     else "no-cache"
   in
@@ -115,12 +116,18 @@ let static_headers relative_path =
     ]
 ;;
 
-let serve_static ~static_dir ~room_manager req =
+let serve_static ~static_dir ~room_manager ~playtest req =
+  let static_headers = static_headers ~playtest in
+  let json_headers =
+    Cohttp.Header.of_list
+      [ "content-type", "application/json; charset=utf-8"
+      ; "cache-control", "private, no-store"
+      ]
+  in
   let url_path = Cohttp.Request.uri req |> Uri.path in
   if String.equal url_path "/api/health"
   then (
-    let headers = Cohttp.Header.init_with "content-type" "application/json; charset=utf-8" in
-    Cohttp_async.Server.respond_string ~headers ~status:`OK {|{"status":"ok"}|})
+    Cohttp_async.Server.respond_string ~headers:json_headers ~status:`OK {|{"status":"ok"}|})
   else if String.equal url_path "/api/bot-presets"
   then (
     let payload =
@@ -130,8 +137,7 @@ let serve_static ~static_dir ~room_manager req =
       |> yojson_of_bot_presets_response
       |> Yojson.Safe.to_string
     in
-    let headers = Cohttp.Header.init_with "content-type" "application/json; charset=utf-8" in
-    Cohttp_async.Server.respond_string ~headers ~status:`OK payload)
+    Cohttp_async.Server.respond_string ~headers:json_headers ~status:`OK payload)
   else (
     let relative_path = static_relative_path url_path in
     let candidate = Filename.concat static_dir relative_path in
@@ -163,6 +169,7 @@ let start
       ~data_dir
       ?(allowed_origins = [])
       ?refine_token
+      ?playtest_invite_file
       ?max_rooms
       ?snapshot_interval
       ?scryfall_resolver
@@ -174,6 +181,12 @@ let start
       ?custom_card_compiler
       ()
   =
+  let access =
+    Option.map playtest_invite_file ~f:(fun file ->
+      if Option.is_some refine_token || allow_spark_host_override
+      then failwith "Playtests require refinement and bot host overrides to be disabled";
+      Playtest_access.load ~allowed_origins file |> Or_error.ok_exn)
+  in
   let cache_dir = Filename.concat data_dir "scryfall_cache" in
   let scryfall = Scryfall.create ~cache_dir ?custom_resolver:scryfall_resolver () in
   let resolved_presets =
@@ -229,21 +242,26 @@ let start
     let reject status =
       respond (Cohttp_async.Server.respond_string ~status "Request rejected")
     in
-    (* Route refinement first, even on apparent WebSocket upgrades. A proxy
-       policy scoped to /ws must cover every way to open a game socket. *)
-    if Refine_api.handles_path path
-    then respond (Refine_api.handle_request refine_api ~body req)
-    else if Cohttp.Header.mem headers "sec-websocket-key"
-    then (
+    (* Authenticate the entire origin before routing an upgrade, API or asset.
+       Never pass rejected credentials to the WebSocket library. *)
+    let admission =
+      Option.value_map access ~default:`Allow ~f:(fun gate -> Playtest_access.check gate req)
+    in
+    match admission with
+    | `Respond response -> respond response
+    | `Allow when Refine_api.handles_path path ->
+      respond (Refine_api.handle_request refine_api ~body req)
+    | `Allow when Cohttp.Header.mem headers "sec-websocket-key" -> (
       match Cohttp.Request.meth req, path, Cohttp.Header.get_multi headers "upgrade" with
       | `GET, "/ws", [ upgrade ] when String.Caseless.equal upgrade "websocket" ->
         (match check_origin ~allowed_origins headers with
          | Error _ -> reject `Forbidden
          | Ok () -> ws_handler ~body inet req)
       | _ -> reject `Bad_request)
-    else (
+    | `Allow -> (
       match Cohttp.Request.meth req with
-      | `GET | `HEAD -> respond (serve_static ~static_dir ~room_manager req)
+      | `GET | `HEAD ->
+        respond (serve_static ~static_dir ~room_manager ~playtest:(Option.is_some access) req)
       | _ -> reject `Method_not_allowed)
   in
   let bind_addr = bind_address_of_host host in

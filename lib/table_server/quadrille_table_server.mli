@@ -36,6 +36,9 @@ val start
   -> data_dir:string
   -> ?allowed_origins:string list
   -> ?refine_token:Refine_api.Owner_token.t (** Default: refinement disabled *)
+  -> ?playtest_invite_file:string
+  (** Require an invitation and a single HTTPS [allowed_origins] entry for the
+      entire host. Browser sessions expire after 24 hours or a server restart. *)
   -> ?max_rooms:int
   -> ?snapshot_interval:int
   -> ?scryfall_resolver:Scryfall.resolver

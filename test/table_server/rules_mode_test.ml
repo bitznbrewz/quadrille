@@ -149,6 +149,7 @@ let apply_server_msg (c : test_client) (msg : Protocol.Server_msg.t) =
   | Protocol.Server_msg.Compile_missing_progress _
   | Protocol.Server_msg.Compile_missing_result _ -> ()
   | Protocol.Server_msg.Log { entries } -> c.log <- c.log @ entries
+  | Protocol.Server_msg.Payment_preview _
   | Protocol.Server_msg.Pong _ -> ()
 ;;
 

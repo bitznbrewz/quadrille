@@ -1720,7 +1720,7 @@ let project_rules_state
   }
 ;;
 
-let apply_human_action t ~seat ~decision_id (action : Protocol.Rules_action.t) : (unit, string) Result.t =
+let checked_action t ~seat ~decision_id (action : Protocol.Rules_action.t) =
   if t.closed
   then Error "Rules session is closed"
   else if not (Protocol.Rules_game_phase.equal t.phase Protocol.Rules_game_phase.Active)
@@ -1736,27 +1736,86 @@ let apply_human_action t ~seat ~decision_id (action : Protocol.Rules_action.t) :
        | _, Some _, _ when decision_id <> current_decision_id t seat ->
          Error "Stale rules decision. Use the current prompt or reload the table."
        | _, Some _, _ ->
+         let open Result.Let_syntax in
+         let%bind () =
+           match action with
+           | Choose_with_mana { index; leave_open } ->
+             (match Cr_engine.Inspect.payment_kind t.engine ~index with
+              | None -> Error "Select a spell, special action or ability to preview"
+              | Some `Ability when not (List.is_empty leave_open) ->
+                Error "Mana holds are unavailable for activated abilities"
+              | Some (`Ability | `Spell | `Special) -> Ok ())
+           | Pass _ | Choose_legal_index _ | Declare_attackers _
+           | Declare_blockers _ | Choose_option_indices _ -> Ok ()
+         in
          (match Protocol.Rules_action.to_protocol_or_error action with
           | Error err -> Error (Error.to_string_hum err)
-          | Ok proto_action ->
-            let res = Cr_engine.apply_action t.engine proto_seat proto_action in
-            if Result.is_ok res then t.version <- t.version + 1;
-            record_step
-              ~version:t.version
-              t
-              (Quadrille_pod.Replay_journal.Recorded_step.Action_step
-                 { seat = proto_seat
-                 ; action = proto_action
-                 ; expected_ok = Result.is_ok res
-                 });
-            (match res with
-             | Error msg -> Error msg
-             | Ok () ->
-               let new_logs = flush_events t in
-               notify_current_version t ~new_logs;
-               schedule_advance t;
-               Ok ())))
+          | Ok proto_action -> Ok (proto_seat, proto_action)))
     | _ -> Error (sprintf "Invalid seat %d" seat))
+;;
+
+let preview_payment t ~seat ~decision_id (payment : Protocol.Payment_request.t)
+  : (Protocol.Payment_preview.t, string) Result.t
+  =
+  let module I = Cr_engine.Inspect in
+  let open Result.Let_syntax in
+  let%bind actor, action =
+    checked_action t ~seat ~decision_id (Choose_with_mana payment)
+  in
+  (* Synchronous, with no advance, event flush, journal, or broadcast. Return
+     only the costs to the requesting player, never the speculative view. *)
+  I.with_saved_state t.engine ~f:(fun engine ->
+    let is_activation =
+      match I.payment_kind engine ~index:payment.index with
+      | Some `Ability -> true
+      | None | Some (`Spell | `Special) -> false
+    in
+    let life = I.life engine actor in
+    let controlled =
+      I.evaluated_battlefield engine
+      |> Map.to_alist
+      |> List.filter_map ~f:(fun (id, (ev : Cr_types.Evaluated_characteristics.t)) ->
+        if P_seat.equal ev.controller actor
+        then Option.map (I.find_object engine id) ~f:(fun obj -> id, obj.tapped)
+        else None)
+    in
+    let%map () = Cr_engine.apply_action engine actor action in
+    let after = I.evaluated_battlefield engine in
+    let tapped, spent =
+      List.partition_map controlled ~f:(fun (id, was_tapped) ->
+        let number = P_ids.Card_instance_id.to_int id in
+        if not (Map.mem after id)
+        then Second number
+        else
+          First
+            (Option.some_if
+               (not was_tapped
+                && Option.exists (I.find_object engine id) ~f:(fun obj -> obj.tapped))
+               number))
+    in
+    { Protocol.Payment_preview.tapped = List.filter_opt tapped
+    ; spent
+    ; life_paid = Int.max 0 (life - I.life engine actor)
+    ; open_sources = I.open_mana_sources engine actor
+    ; needs_choice = Option.is_some (I.pending_prompt engine)
+    ; is_activation
+    })
+;;
+
+let apply_human_action t ~seat ~decision_id action : (unit, string) Result.t =
+  let open Result.Let_syntax in
+  let%bind proto_seat, proto_action = checked_action t ~seat ~decision_id action in
+  let res = Cr_engine.apply_action t.engine proto_seat proto_action in
+  if Result.is_ok res then t.version <- t.version + 1;
+  record_step
+    ~version:t.version
+    t
+    (Quadrille_pod.Replay_journal.Recorded_step.Action_step
+       { seat = proto_seat; action = proto_action; expected_ok = Result.is_ok res });
+  let%map () = res in
+  let new_logs = flush_events t in
+  notify_current_version t ~new_logs;
+  schedule_advance t
 ;;
 
 let set_standing_yield

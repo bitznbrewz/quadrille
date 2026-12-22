@@ -253,6 +253,31 @@ A seated owner can select **Refine Deck** in the desktop lobby and enter the 64 
 
 Table itself lets reachable clients join rooms and request game actions, including bot and card compilation work. Keep the edge policy in place. Browser origins must match the local loopback host and port or an explicit `-allowed-origin`. A non-browser client can omit or forge Origin. A room code identifies a game and provides no access control.
 
+#### Optional private playtest
+
+For a games-only instance, Table can also require a shared invitation before serving the client, API, or WebSocket. Use a separate data directory and exactly one public HTTPS origin. This mode disables deck refinement and bot host overrides. Create a dedicated invitation file outside the repository and static directory. Never reuse an owner token.
+
+```bash
+invite_file="$HOME/.config/quadrille/playtest.token"
+(umask 077 && mkdir -p "$HOME/.config/quadrille" && set -C && openssl rand -hex 32 > "$invite_file")
+opam exec --switch=oxcaml -- dune exec quadrille -- table serve \
+  -host 127.0.0.1 -port 8080 -static-dir web/dist \
+  -data-dir "$HOME/.local/share/quadrille-playtest/table" \
+  -allowed-origin https://table.example.com -playtest-invite-file "$invite_file"
+```
+
+Open `https://table.example.com/?room=friday` and paste the invitation code, or share `https://table.example.com/join?room=friday#<invitation-code>` privately. The browser removes the fragment and exchanges it for a secure, HTTP-only cookie. An invitation admits anyone who has it to the whole instance. **Copy room link** only shares the room address. Sessions expire after 24 hours or a server restart. Rotate the file and restart to revoke the invitation. With the gate enabled, anonymous checks of `/api/health` and WebSocket upgrades should both return **403**.
+
+#### Playing on the Observatory board
+
+Rules-Enforced games open on the tilted board. Your cards stay below the center line. Select an opponent's portrait to view their battlefield and **Back to action** to resume automatic focus. Hover over a card or tap it to read it. The right-hand tabs open the library, graveyard, exile, and command zones. Use **All plays** for the complete list of legal actions.
+
+- Select a spell, choose any highlighted target, and review the suggested sources. **Cast spell** confirms payment. A land play takes effect immediately. Spells with further choices continue to the next decision.
+- If a spell can target both an opponent and their permanents, select **View** on their portrait to see their board. Choose a permanent or select **Target** on the portrait to target the player. You can inspect a face-down card when the game lets you see its identity.
+- Right-click a card in hand or tap it and choose **Keep mana available** to reserve its unambiguous colored mana symbols. **Adjust mana** lets you request additional colors. Select a highlighted source to try another legal payment. If the hold conflicts, cancel to keep it or confirm its release explicitly. Activated abilities can spend reserved mana. Your hold stays selected for later casts.
+- Choose an attacker and then a defending portrait. For blocks, pair a blocker and an incoming creature in either order. Select an assigned creature to undo. Confirm the assignments on the right.
+- **Impact 3s** replays a spell targeting you or your permanents when it leaves the stack without a response prompt. **Skip** dismisses it. A live decision always takes precedence. Tilt, flames, and replay preferences are local to the browser. Table settings also offer the **Classic layout**.
+
 In Rules-Enforced games, hover over a face-up **Lib** pile or tap it to inspect the card. **PLAY** appears when you can legally use that card. Open the pile to play the land, cast the spell, or choose among available actions. The Reality Chip lets you look while unattached and play while attached. Sensei's Divining Top shows the card during its look and reorder decision.
 
 **Fourtop AI Bot Seats** — In the Rules-Enforced lobby, choose your deck, select **Heuristic** or **Sparky LLM**, then click **Fill Bots & Start**. Each open seat gets a random deck and personality, and the game starts immediately. Bots draw from a single shuffled pool of decks from `data/playgroup_pod.json` and top-level `decks/*.txt` files, avoiding duplicate commanders whenever possible. To pick a particular deck and personality, use **Customize bot…** on an open seat. With two or more players seated, **Start Rules Game** starts with just those players.

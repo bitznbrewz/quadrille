@@ -6,6 +6,7 @@
   circus_session_test
   clash_session_test
   library_top_test
+  playtest_access_test
   oracle_colors_test
   refine_api_test
   restart_rejoin_test

@@ -994,6 +994,15 @@ let set_check_invariants = Cr_engine_view.set_check_invariants
 
 module Inspect = struct
   include Cr_engine_view.Inspect
+
+  let payment_kind t ~index =
+    match List.nth t.pending_internal_choices index with
+    | Some (Int_cast_spell _) -> Some `Spell
+    | Some (Int_activate_ability _) -> Some `Ability
+    | Some (Int_exile_from_hand _) -> Some `Special
+    | None | Some Int_pass | Some (Int_play_land _) -> None
+  ;;
+
   let prepared_spell_name = Cr_engine_eval.prepared_spell_name
   module Validator = Cr_card_validator
 end

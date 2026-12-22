@@ -329,7 +329,19 @@ let on_update ~new_logs:_ = ()
 let on_bots_changed () = ()
 let apply t seat action = submit t seat (frame t seat 1 action) |> Result.ok_or_failwith
 
-let reach_action t label =
+let ready_game ?extra_defs ~room_code seats =
+  let open Async in
+  let%map t =
+    S.create ~room_code ~seed:15 ~seats ?extra_defs ~on_update ~on_bots_changed ()
+    >>| Result.ok_or_failwith
+  in
+  List.iter [ 0; 1; 2 ] ~f:(fun seat ->
+    S.set_hold_priority t ~seat true |> Result.ok_or_failwith;
+    apply t seat (Choose_option_indices { indices = [ 0 ] }));
+  t
+;;
+
+let seek_choice t label ~matches =
   let open Async in
   let rec seek fuel =
     if fuel = 0 then failwith ("Could not reach " ^ label);
@@ -344,15 +356,8 @@ let reach_action t label =
       let find f =
         List.find choices ~f:(fun c -> seat = 0 && (view t).active_player = 0 && f c.kind)
       in
-      (match
-         find (function
-           | Cast_spell { card_name; _ } ->
-             String.equal card_name label
-           | _ -> false)
-       with
-       | Some c ->
-         apply t seat (Choose_legal_index { index = c.index });
-         return t
+      (match find matches with
+       | Some c -> return c
        | None ->
          (match
             find (function
@@ -370,22 +375,146 @@ let reach_action t label =
   seek 500
 ;;
 
+let seek_spell ?(min_lands = 0) t label =
+  let open Async in
+  let%map choice =
+    seek_choice t label ~matches:(function
+      | Cast_spell { card_name; _ } ->
+        String.equal card_name label
+        && List.length (List.hd_exn (view t).players).battlefield >= min_lands
+      | Pass | Play_land _ | Special_action _ -> false)
+  in
+  choice.index
+;;
+
+let reach_action t label =
+  let open Async in
+  let%map index = seek_spell t label in
+  apply t 0 (Choose_legal_index { index });
+  t
+;;
+
+let%test_unit "A private payment estimate leaves no action or event, and matches the cast" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let%bind t = ready_game ~room_code:"payment-preview" (seats_with "Sol Ring") in
+    let%map index = seek_spell ~min_lands:2 t "Sol Ring" in
+    let before = state t (Seat 0) in
+    let decision_id = Option.value_exn before.decision_id in
+    let version = S.version t in
+    let journal = S.export_replay_journal t in
+    let preview ?(seat = 0) ?(id = decision_id) ?(choice = index) leave_open =
+      S.preview_payment t ~seat ~decision_id:id { index = choice; leave_open }
+    in
+    assert (Result.is_error (preview ~seat:1 []));
+    assert (Result.is_error (preview ~id:(decision_id - 1) []));
+    assert (Result.is_error (preview ~choice:(-1) []));
+    assert (Result.is_error (preview ~choice:9999 []));
+    assert (Result.is_error (preview [ G ]));
+    assert (Result.is_error (preview (List.init 17 ~f:(fun _ -> Quadrille_protocol.Card.Color.U))));
+    let color : Quadrille_protocol.Card.Color.t =
+      if Result.is_ok (preview [ U ]) then U else R
+    in
+    let estimate = preview [ color ] |> Result.ok_or_failwith in
+    [%test_eq: int] 1 (List.length estimate.tapped);
+    assert (estimate.open_sources >= 1 && List.is_empty estimate.spent);
+    [%test_eq: int] version (S.version t);
+    [%test_eq: P.Rules_state_view.t] before (state t (Seat 0));
+    let after = S.export_replay_journal t in
+    [%test_eq: int] (List.length journal.steps) (List.length after.steps);
+    [%test_eq: string] journal.final_event_digest after.final_event_digest;
+    let permanents () = (List.hd_exn (view t).players).battlefield in
+    assert (not (List.exists (permanents ()) ~f:(fun obj -> obj.tapped)));
+    apply t 0 (Choose_with_mana { index; leave_open = [ color ] });
+    assert (Result.is_error (preview []));
+    [%test_eq: int list]
+      estimate.tapped
+      (List.filter_map (permanents ()) ~f:(fun obj -> Option.some_if obj.tapped obj.id));
+    let journal = S.export_replay_journal t in
+    let report =
+      S.verify_replay_journal ~check_invariants:true journal |> Result.ok_or_failwith
+    in
+    [%test_eq: string] journal.final_event_digest report.digest;
+    S.close t)
+;;
+
+let%test_unit "Preview distinguishes land and pass from a fetch activation, with life and sacrifice costs" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let name = "Scalding Tarn" in
+    let%bind t = ready_game ~room_code:"activation-preview" (seats_with name) in
+    let%bind play =
+      seek_choice t name ~matches:(function
+        | Play_land { card_name; _ } -> String.equal name card_name
+        | Pass | Cast_spell _ | Special_action _ -> false)
+    in
+    let id =
+      match play.kind with
+      | Play_land { card_id; _ } -> card_id
+      | Pass | Cast_spell _ | Special_action _ -> failwith "Expected a land"
+    in
+    let preview index leave_open =
+      let decision_id = Option.value_exn (state t (Seat 0)).decision_id in
+      S.preview_payment t ~seat:0 ~decision_id { index; leave_open }
+    in
+    let pass =
+      match (state t (Seat 0)).pending_prompt with
+      | Some (Priority { choices }) ->
+        List.find_exn choices ~f:(fun c -> P.Rules_legal_choice.equal_kind c.kind Pass)
+      | prompt -> raise_s [%message "Expected priority" (prompt : P.Rules_prompt.t option)]
+    in
+    assert (Result.is_error (preview pass.index []));
+    assert (Result.is_error (preview play.index []));
+    apply t 0 (Choose_legal_index { index = play.index });
+    let%map ability =
+      seek_choice t name ~matches:(function
+        | Cast_spell { card_id; _ } -> id = card_id
+        | Pass | Play_land _ | Special_action _ -> false)
+    in
+    let player () = List.hd_exn (view t).players in
+    let before = player () in
+    let journal = S.export_replay_journal t in
+    assert (Result.is_error (preview ability.index [ U ]));
+    let unsupported = P.Rules_action.Choose_with_mana { index = ability.index; leave_open = [ U ] } in
+    assert (Result.is_error (submit t 0 (frame t 0 1 unsupported)));
+    let estimate = preview ability.index [] |> Result.ok_or_failwith in
+    assert (estimate.is_activation && not estimate.needs_choice);
+    [%test_eq: int list] [ id ] estimate.spent;
+    [%test_eq: int list] [] estimate.tapped;
+    [%test_eq: int] 1 estimate.life_paid;
+    [%test_eq: View.Player_view.t] before (player ());
+    [%test_eq: string] journal.final_event_digest (S.export_replay_journal t).final_event_digest;
+    apply t 0 (Choose_legal_index { index = ability.index });
+    [%test_eq: int] (before.life - estimate.life_paid) (player ()).life;
+    assert (List.exists (player ()).graveyard ~f:(fun obj -> obj.id = id));
+    S.close t)
+;;
+
+let%test_unit "An X-spell preview reports the pending choice without entering it" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let name = "Prosperity" in
+    let%bind t = ready_game ~room_code:"x-preview" (seats_with name) in
+    let%map index = seek_spell ~min_lands:2 t name in
+    let before = state t (Seat 0) in
+    let decision_id = Option.value_exn before.decision_id in
+    let estimate =
+      S.preview_payment t ~seat:0 ~decision_id { index; leave_open = [] }
+      |> Result.ok_or_failwith
+    in
+    assert (estimate.needs_choice && not estimate.is_activation);
+    [%test_eq: P.Rules_state_view.t] before (state t (Seat 0));
+    apply t 0 (Choose_legal_index { index });
+    (match (state t (Seat 0)).pending_prompt with
+     | Some (Choose_options { options; _ }) -> assert (List.length options > 1)
+     | prompt -> raise_s [%message "Expected X choice" (prompt : P.Rules_prompt.t option)]);
+    S.close t)
+;;
+
 let reach_spell ?card_art ?label ?seats ?extra_defs ~room_code spell =
   let open Async in
-  let%bind t =
-    S.create
-      ~room_code
-      ~seed:15
-      ~seats:(Option.value_or_thunk seats ~default:(fun () -> seats_with ?card_art spell))
-      ?extra_defs
-      ~on_update
-      ~on_bots_changed
-      ()
-    >>| Result.ok_or_failwith
-  in
-  List.iter [ 0; 1; 2 ] ~f:(fun seat ->
-    S.set_hold_priority t ~seat true |> Result.ok_or_failwith;
-    apply t seat (Choose_option_indices { indices = [ 0 ] }));
+  let seats = Option.value_or_thunk seats ~default:(fun () -> seats_with ?card_art spell) in
+  let%bind t = ready_game ?extra_defs ~room_code seats in
   reach_action t (Option.value label ~default:spell)
 ;;
 
