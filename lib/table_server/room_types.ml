@@ -40,7 +40,7 @@ module Persisted_rules_lobby_bot = struct
     ; deck : Rules_session.Persisted_state.Deck_wire.t
     ; sparky_config : Rules_session.Persisted_state.Sparky_config_wire.t
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Persisted_manual_bot = struct
@@ -58,7 +58,7 @@ module Persisted_manual_bot = struct
     ; turn_bookkeeping : Bot_seat.Turn_bookkeeping.t
         [@yojson.default Bot_seat.Turn_bookkeeping.empty]
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Journal_event = struct
@@ -97,13 +97,13 @@ module Journal_event = struct
         { outcome : Quadrille_protocol.Event.Game_outcome.t
         ; version : int option [@yojson.default None]
         }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   type t =
     { seq : int
     ; payload : payload
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Room_snapshot = struct
@@ -129,7 +129,7 @@ module Room_snapshot = struct
     ; rules_session : Rules_session.Persisted_state.t option [@yojson.default None]
     ; version_offset : int [@yojson.default 0]
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 let snapshot_format_version = 2

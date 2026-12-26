@@ -14,7 +14,7 @@ module Engine_stats = struct
     ; illegal_actions_rejected : int
     ; turns_elapsed : int
     }
-  [@@deriving sexp, bin_io, compare, equal, yojson]
+  [@@deriving sexp, compare, equal, yojson]
 
   let compression_ratio t =
     if t.raw_priority_checks = 0

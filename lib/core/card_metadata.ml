@@ -353,8 +353,6 @@ let front_face_name name =
   | Some idx -> String.strip (String.prefix s idx)
 ;;
 
-let split_face_names name = Type_line.split_on_double_slash name
-
 let names_match a b =
   let a = String.strip a in
   let b = String.strip b in
@@ -492,7 +490,6 @@ let is_enchantment t = List.mem t.card_types Card_type.Enchantment ~equal:Card_t
 let is_instant t = List.mem t.card_types Card_type.Instant ~equal:Card_type.equal
 let is_sorcery t = List.mem t.card_types Card_type.Sorcery ~equal:Card_type.equal
 let is_planeswalker t = List.mem t.card_types Card_type.Planeswalker ~equal:Card_type.equal
-let is_battle t = List.mem t.card_types Card_type.Battle ~equal:Card_type.equal
 let is_permanent t = List.exists t.card_types ~f:Card_type.is_permanent
 
 let is_instant_speed t =
@@ -500,17 +497,8 @@ let is_instant_speed t =
 ;;
 
 let is_mdfc t = Layout.equal t.layout Modal_dfc
-let is_split t = Layout.equal t.layout Split || Layout.equal t.layout Room
 let is_adventure t = Layout.equal t.layout Adventure
 let is_transform t = Layout.equal t.layout Transform
-
-let is_double_faced t =
-  List.length t.faces >= 2
-  || is_mdfc t
-  || is_split t
-  || is_adventure t
-  || is_transform t
-;;
 
 let front_face t = List.hd t.faces
 

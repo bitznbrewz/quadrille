@@ -10,7 +10,7 @@ module Mana_source = struct
     ; is_creature : bool
     ; keep_priority : int
     }
-  [@@deriving sexp, compare, equal]
+  [@@deriving sexp_of, compare, equal]
 end
 
 module Attack_assignment = struct
@@ -23,7 +23,7 @@ module Attack_assignment = struct
     ; defender_seat : Seat.t
     ; defender_name : string
     }
-  [@@deriving sexp, compare, equal]
+  [@@deriving sexp_of, compare, equal]
 end
 
 module Macro = struct
@@ -47,7 +47,7 @@ module Macro = struct
     | Pass_priority
     | Set_auto_pass of { mode : Auto_pass.t }
     | Table_talk of { message : string }
-  [@@deriving sexp, compare, equal]
+  [@@deriving sexp_of, compare, equal]
 
   let describe = function
     | Play_land { card_name; _ } -> sprintf "Play land %s" card_name

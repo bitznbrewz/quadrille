@@ -177,19 +177,6 @@ module Mana_source = struct
   let nontapping_output t =
     match nontapping t with None -> 0 | Some (_, amount, uses) -> amount * uses
   ;;
-
-  let max_mana_output t =
-    nontapping_output t
-    + List.fold t.modes ~init:0 ~f:(fun acc -> function
-      | Nontapping _ -> acc
-      | Produce_bundle { symbols; choice; _ } -> Int.max acc (Mana_mode.bundle_size symbols choice)
-      | Convert { activation_generic; output } ->
-        Int.max acc ((match output with `All xs -> List.length xs | `One _ -> 1) - activation_generic)
-      | Produce_choice { amount; _ } -> Int.max acc amount
-      | Produce_pair { activation_generic; _ } -> Int.max acc (2 - activation_generic)
-      | Conditional { spend = `Spell (amount, _); _ } -> Int.max acc amount
-      | Filter_pair _ | Conditional _ | Tap_without_symbol _ -> Int.max acc 1)
-  ;;
 end
 
 module Source_activation = struct

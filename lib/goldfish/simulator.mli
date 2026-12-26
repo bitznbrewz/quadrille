@@ -38,7 +38,6 @@ val default_config : config
 val goal_commander_cast : goal_predicate
 val goal_mana_threshold : int -> goal_predicate @@ portable
 val goal_lands_threshold : int -> goal_predicate @@ portable
-val goal_hand_size : int -> goal_predicate @@ portable
 val goal_permanents : int -> goal_predicate @@ portable
 
 (** Construct a combo-assembly predicate where each inner list represents an OR-group of

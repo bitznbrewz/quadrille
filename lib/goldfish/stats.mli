@@ -19,7 +19,6 @@ module Distribution : sig
   [@@deriving sexp, compare, equal]
 
   val empty : t
-  val of_floats : float list -> t
   val of_ints : int list -> t
   val to_string : t -> string
 end

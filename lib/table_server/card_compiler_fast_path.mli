@@ -22,7 +22,6 @@ val extract_back_land
   :  Card_ref.t
   -> Quadrille_rules.Cr_card_dsl.Face_def.land_face option
 
-val is_pure_mana_only_land_face : Card_face.t -> bool
 val multi_face_omission_reason : Card_ref.t -> string option
 
 (** Sanitize catalog abilities against deterministic card metadata. *)

@@ -93,7 +93,6 @@ module Telemetry = struct
   let fallbacks t = t.fallbacks
   let salvaged t = t.salvaged
   let prompt_tokens t = t.prompt_tokens
-  let cached_prompt_tokens t = t.cached_prompt_tokens
 
   let classify_err s =
     if String.is_substring s ~substring:"timed out"

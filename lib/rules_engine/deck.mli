@@ -8,7 +8,7 @@ type partner =
   ; primary_subtypes : string list
   ; subtypes : string list
   }
-[@@deriving sexp, bin_io, compare, equal, yojson]
+[@@deriving sexp, compare, equal, yojson]
 
 type t =
   { name : string
@@ -19,7 +19,7 @@ type t =
   ; wishboard : Card.Oracle_card.t list [@sexp.default []] [@yojson.default []]
   ; primer : string
   }
-[@@deriving sexp, bin_io, compare, equal, yojson]
+[@@deriving sexp, compare, equal, yojson]
 
 val commanders : t -> Card.Oracle_card.t list
 

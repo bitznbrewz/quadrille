@@ -3,7 +3,7 @@
 open! Core
 
 module Seat : sig
-  type t = int [@@deriving sexp, compare, equal, yojson]
+  type t = int [@@deriving sexp_of, compare, equal, yojson]
 
   val min_seats : int
   val max_seats : int
@@ -14,11 +14,11 @@ module Viewer : sig
   type t =
     | Seat of Seat.t
     | Spectator
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Counter_map : sig
-  type t [@@deriving sexp, compare, equal, yojson]
+  type t [@@deriving sexp_of, compare, equal, yojson]
 
   val empty : t
   val get : t -> string -> int
@@ -35,13 +35,10 @@ module Position : sig
     { x : float
     ; y : float
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   val origin : t
-  val min_x : float
   val max_x : float
-  val min_y : float
-  val max_y : float
   val clamp : t -> t
 end
 
@@ -59,7 +56,7 @@ module Card_face : sig
     ; toughness : string option
     ; loyalty : string option
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Card_ref : sig
@@ -79,7 +76,7 @@ module Card_ref : sig
     ; is_token : bool
     ; layout : string
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   val simple
     :  ?scryfall_id:string
@@ -117,7 +114,7 @@ module Card_catalog_entry : sig
     { card_id : int
     ; card : Card_ref.t
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Zone : sig
@@ -129,7 +126,7 @@ module Zone : sig
     | Exile of Seat.t
     | Command of Seat.t
     | Stack
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   val is_hidden : t -> bool
   val owner_opt : t -> Seat.t option
@@ -153,7 +150,7 @@ module Zone_destination : sig
     | Exile of Seat.t
     | Command of Seat.t
     | Stack
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   val to_zone : t -> Zone.t
 end
@@ -163,14 +160,14 @@ module Target : sig
     | Object of int
     | Player of Seat.t
     | Stack_item of int
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Arrow_source : sig
   type t =
     | Stack_item of int
     | Object of int
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Arrow : sig
@@ -178,14 +175,14 @@ module Arrow : sig
     { source : Arrow_source.t
     ; target : Target.t
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Reveal_audience : sig
   type t =
     | Everyone
     | Seats of Seat.t list
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   val includes : t -> Viewer.t -> bool
 end
@@ -196,7 +193,7 @@ module Auto_pass : sig
     | Until_stack_changes
     | Until_end_of_turn
     | Until_my_next_turn
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   val to_string : t -> string
 end
@@ -215,7 +212,7 @@ module Step : sig
     | Second_main
     | End_step
     | Cleanup
-  [@@deriving sexp, compare, equal, enumerate, yojson]
+  [@@deriving sexp_of, compare, equal, enumerate, yojson]
 
   val next : t -> t * [ `Same_turn | `New_turn ]
   val has_priority : t -> bool
@@ -245,7 +242,7 @@ module Table_object : sig
     ; revealed_to_all : bool
     ; revealed_to_seats : Seat.t list
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   val is_revealed_to : t -> Viewer.t -> bool
   val active_face_name : t -> string
@@ -258,7 +255,7 @@ module Stack_item_kind : sig
         { label : string
         ; source_object_id : int option
         }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Stack_item : sig
@@ -268,7 +265,7 @@ module Stack_item : sig
     ; kind : Stack_item_kind.t
     ; targets : Target.t list
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Commander_damage_entry : sig
@@ -277,7 +274,7 @@ module Commander_damage_entry : sig
     ; commander_name : string
     ; damage : int
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Commander_cast_entry : sig
@@ -285,7 +282,7 @@ module Commander_cast_entry : sig
     { commander_name : string
     ; count : int
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Player : sig
@@ -299,7 +296,7 @@ module Player : sig
     ; auto_pass : Auto_pass.t
     ; mulligan_count : int
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   val create : seat:Seat.t -> name:string -> t
 end
@@ -309,7 +306,7 @@ module Library_view_spec : sig
     { seat : Seat.t
     ; count : int option (** [None] means full library search *)
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Log_kind : sig
@@ -319,7 +316,7 @@ module Log_kind : sig
     | Turn
     | Undo
     | System
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Visible_log_entry : sig
@@ -329,7 +326,7 @@ module Visible_log_entry : sig
     ; kind : Log_kind.t
     ; text : string
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Log_entry : sig
@@ -341,7 +338,7 @@ module Log_entry : sig
     ; private_texts : (Seat.t * string) list
     ; revealed_hidden_info_to : Seat.t list
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   val make
     :  id:int
@@ -417,7 +414,7 @@ module Table_event : sig
         { seat : Seat.t
         ; message : string
         }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   val for_viewer : t -> Viewer.t -> t
 end
@@ -584,7 +581,7 @@ module Command : sig
     | Flip_coin
     | Chat of { message : string }
     | Undo
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   val short_description : t -> string
 end

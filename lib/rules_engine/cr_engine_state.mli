@@ -154,7 +154,7 @@ module Delayed_trigger : sig
     ; source_zone : Zone.t option
     ; trigger : pending_trigger
     }
-  [@@deriving sexp]
+  [@@deriving sexp_of]
 end
 
 (* A grant to one object is tied to its visit to the zone (CR 400.7).
@@ -165,7 +165,7 @@ module Play_permission : sig
     | On_adventure
     | Flashback of Cr_mana_cost.t
     | Foretold of Cr_mana_cost.t
-  [@@deriving sexp, compare, equal]
+  [@@deriving sexp_of, compare, equal]
 
   type scope =
     | One of Ids.Card_instance_id.t * Timestamp.t
@@ -176,7 +176,7 @@ module Play_permission : sig
         ; x : int option
         ; trigger_amount : int
         }
-  [@@deriving sexp]
+  [@@deriving sexp_of]
 
   type t =
     { player : Seat.t
@@ -188,7 +188,7 @@ module Play_permission : sig
     ; free_cast : bool
     ; stack_exit : Cr_object.stack_exit
     }
-  [@@deriving sexp]
+  [@@deriving sexp_of]
 end
 
 (* Keep unplaced triggers separate from triggers created by announcing
@@ -196,7 +196,7 @@ end
 type trigger_batch =
   | Order_triggers of pending_trigger list
   | Place_triggers of pending_trigger list
-[@@deriving sexp]
+[@@deriving sexp_of]
 
 type payment_option =
   | Choose_recipient of Seat.t
@@ -804,7 +804,7 @@ end
 (* CR 702.26g-i. Only a direct return is scheduled. Its indirect
    attachments follow it if that same object actually phases in. *)
 type phase_return = Phase_in of Ids.Card_instance_id.t * Timestamp.t * phase_return list
-[@@deriving sexp]
+[@@deriving sexp_of]
 
 type player_state =
   { deck_name : string
@@ -859,19 +859,19 @@ type player_state =
   ; mutable phase_in_on_visit : (int * phase_return list) list
   ; mutable ignore_next_roll : Seat.t list
   }
-[@@deriving sexp]
+[@@deriving sexp_of]
 
 type combat_damage_stage =
   | Pending_first_strike
   | In_first_strike_priority
   | Pending_regular
   | In_regular_priority
-[@@deriving sexp, equal]
+[@@deriving sexp_of, equal]
 
 type walker_target =
   | Attacked of Ids.Card_instance_id.t
   | Removed_from_combat
-[@@deriving sexp]
+[@@deriving sexp_of]
 
 type combat_state =
   { mutable attackers_declared : bool
@@ -886,7 +886,7 @@ type combat_state =
   ; mutable damage_stage : combat_damage_stage
   ; mutable prevent_all_combat_damage : bool
   }
-[@@deriving sexp]
+[@@deriving sexp_of]
 
 type eval_obj_key =
   { id : Ids.Card_instance_id.t
@@ -905,7 +905,7 @@ type eval_obj_key =
   ; attacking : bool
   ; dealt_damage : bool
   }
-[@@deriving sexp, equal]
+[@@deriving sexp_of, equal]
 
 type eval_player_key =
   { alive : bool
@@ -925,7 +925,7 @@ type eval_player_key =
   ; bearer : (card_id * Timestamp.t) option
   ; rad : int
   }
-[@@deriving sexp, equal]
+[@@deriving sexp_of, equal]
 
 (* Compare recurrences by value. A hash is needed only for the public
    draw event, never to decide whether two game positions are alike. *)
@@ -945,21 +945,21 @@ module Loop : sig
           list
     ; tokens : (Evaluated_characteristics.t * bool) list
     }
-  [@@deriving sexp, equal]
+  [@@deriving sexp_of, equal]
 
   type progress =
     { repetitions : int
     ; minima : int list
     }
-  [@@deriving sexp]
+  [@@deriving sexp_of]
 
-  type guard = card_id * Static_condition.t [@@deriving sexp, equal]
+  type guard = card_id * Static_condition.t [@@deriving sexp_of, equal]
 
   type history =
     { positions : (key * progress) list
     ; closest : (guard * int) list
     }
-  [@@deriving sexp]
+  [@@deriving sexp_of]
 
   val empty : history
 end
@@ -973,7 +973,7 @@ type eval_cache_key =
   ; effect_states : (int * int * bool) list
   ; objects : eval_obj_key list
   }
-[@@deriving sexp, equal]
+[@@deriving sexp_of, equal]
 
 type t =
   { game_id : Ids.Game_id.t
@@ -1088,7 +1088,6 @@ val same_target_object : t -> stack_item -> Action.Target.t -> bool
 val retarget : t -> stack_item -> Action.Target.t option -> stack_item
 val find_obj : t -> Ids.Card_instance_id.t -> Cr_object.t option
 val lookup_def : t -> Card.Oracle_card.t -> Dsl.Card_def.t
-val face_has_type : t -> Card.Oracle_card.t -> Card.Card_type.t -> bool
 val prune_effect_provenance : t -> unit
 val emit : t -> Event.Payload.t -> Ids.Event_seq.t
 val record_rejection : t -> Seat.t -> string -> unit

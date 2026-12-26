@@ -37,7 +37,6 @@ module Token_spec : sig
   val clue : t
   val blood : t
   val predefined : Predefined_token.t -> t
-  val stoneforged_blade : t
   val bird_2_2 : t
   val elephant_3_3 : t
   val ape_3_3 : t

@@ -24,7 +24,6 @@ module Seat_mapping : sig
     -> t
 
   val to_proto : t -> Seat.t -> Quadrille_protocol.Seat.t option
-  val of_proto : t -> Quadrille_protocol.Seat.t -> Seat.t option
   val my_proto_seat : t -> Quadrille_protocol.Seat.t
 
   (** Deterministic fallback opponent slot (never [my_proto_seat]) for representing
@@ -38,7 +37,6 @@ val card_ref_to_oracle
   -> Card_ref.t
   -> Quadrille_protocol.Card.Oracle_card.t
 
-val step_to_phase : Step.t -> Quadrille_protocol.Phase.t
 
 val build_seat_view
   :  game_id:Quadrille_protocol.Ids.Game_id.t

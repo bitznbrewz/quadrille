@@ -88,7 +88,6 @@ val format_user_prompt : card:Card_ref.t -> rulings:string list -> string
 
 (** Compile a single card (deduplicating concurrent in-flight compilations of the same
     card + flags). *)
-val compile_one : t -> compile_request -> compile_outcome Deferred.t
 
 (** Compile a batch of cards with server-wide bounded concurrency and optional progress
     callbacks. Failures on individual cards never abort sibling cards. *)

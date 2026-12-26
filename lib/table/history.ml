@@ -9,7 +9,7 @@ module Undo_frame = struct
     ; command : Command.t
     ; revealed_hidden_info_to : Seat.t list
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 type t =
@@ -19,7 +19,7 @@ type t =
   ; version : int
   ; next_log_id : int
   }
-[@@deriving sexp, compare, equal, yojson]
+[@@deriving sexp_of, compare, equal, yojson]
 
 let max_undo_depth = 200
 
@@ -46,14 +46,6 @@ let version t = t.version
 let can_undo t = not (List.is_empty t.undo_stack)
 let undo_depth t = List.length t.undo_stack
 let full_log t = t.log
-
-let update_state t new_state =
-  { t with
-    current = new_state
-  ; version = t.version + 1
-  ; next_log_id = Int.max t.next_log_id new_state.next_log_id
-  }
-;;
 
 let splice_player_into_state (st : State.t) (player : Player.t) : State.t =
   if List.exists st.players ~f:(fun p -> p.seat = player.seat)
@@ -296,5 +288,4 @@ let apply t ~actor cmd =
   | Ok (t', logs, _events) -> Ok (t', logs)
 ;;
 
-let view_for_viewer t viewer = View.for_viewer t.current viewer
 let log_for_viewer t viewer = List.map t.log ~f:(fun e -> Log_entry.for_viewer e viewer)

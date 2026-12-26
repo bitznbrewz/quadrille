@@ -176,7 +176,6 @@ val make
 val front_face_name : string -> string
 
 (** Split a potentially multi-face card name into individual face names. *)
-val split_face_names : string -> string list
 
 (** Case-insensitive match checking either full card name or front-face name. *)
 val names_match : string -> string -> bool
@@ -201,14 +200,11 @@ val is_enchantment : t -> bool
 val is_instant : t -> bool
 val is_sorcery : t -> bool
 val is_planeswalker : t -> bool
-val is_battle : t -> bool
 val is_permanent : t -> bool
 val is_instant_speed : t -> bool
 val is_mdfc : t -> bool
-val is_split : t -> bool
 val is_adventure : t -> bool
 val is_transform : t -> bool
-val is_double_faced : t -> bool
 val front_face : t -> Face.t option
 val back_face : t -> Face.t option
 

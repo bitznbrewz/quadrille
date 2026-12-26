@@ -42,7 +42,7 @@ module Persisted_rules_lobby_bot : sig
     ; deck : Rules_session.Persisted_state.Deck_wire.t
     ; sparky_config : Rules_session.Persisted_state.Sparky_config_wire.t
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Persisted_manual_bot : sig
@@ -59,7 +59,7 @@ module Persisted_manual_bot : sig
     ; paused : bool
     ; turn_bookkeeping : Bot_seat.Turn_bookkeeping.t
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Journal_event : sig
@@ -98,13 +98,13 @@ module Journal_event : sig
         { outcome : Quadrille_protocol.Event.Game_outcome.t
         ; version : int option
         }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   type t =
     { seq : int
     ; payload : payload
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Room_snapshot : sig
@@ -127,7 +127,7 @@ module Room_snapshot : sig
     ; rules_session : Rules_session.Persisted_state.t option
     ; version_offset : int
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 val snapshot_format_version : int
@@ -218,7 +218,6 @@ type manager_state =
   ; seed_generator : unit -> int
   }
 
-val has_non_bot_local_seat : room -> bool
 val is_room_idle : room -> bool
 val maybe_pause_abandoned_bots : room -> unit
 val has_non_bot_seated_player : room -> bool
@@ -227,7 +226,6 @@ val close_room : room -> unit
 val is_active_room : manager_state -> room -> bool
 val cleanup_room_if_unused : manager_state -> room -> unit
 val ensure_dir : string -> unit
-val random_bytes : int -> bytes
 val generate_token : unit -> string
 val generate_seed : unit -> int
 val sanitize_room_code : string -> string

@@ -8,7 +8,6 @@ let empty = []
 let of_list = normalize
 let to_list t = t
 let of_set set = Set.to_list set |> normalize
-let to_set t = Color.Set.of_list t
 let is_colorless t = List.is_empty t
 let mem t c = List.mem t c ~equal:Color.equal
 let add t c = normalize (c :: t)

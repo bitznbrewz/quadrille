@@ -882,14 +882,6 @@ module Pod = struct
     List.find pod ~f:(fun (s : Pod_seat.t) -> Int.equal s.seat_index seat_idx)
   ;;
 
-  let find_by_seat_name pod query =
-    let q = String.strip query in
-    match Int.of_string_opt q with
-    | Some idx -> find_by_seat pod idx
-    | None ->
-      List.find pod ~f:(fun (s : Pod_seat.t) -> String.Caseless.equal s.seat_name q)
-  ;;
-
   let seat_query_match (s : Pod_seat.t) query =
     let q = String.strip query in
     if String.is_empty q

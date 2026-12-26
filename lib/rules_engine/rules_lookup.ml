@@ -116,22 +116,6 @@ let builtin_entries =
 
 let default () = { entries = builtin_entries }
 
-let of_comp_rules_text raw =
-  let lines = String.split_lines raw in
-  let parsed =
-    List.filter_map lines ~f:(fun line ->
-      let trimmed = String.strip line in
-      match String.lsplit2 trimmed ~on:' ' with
-      | Some (prefix, rest)
-        when String.length prefix >= 3
-             && Char.is_digit prefix.[0]
-             && String.contains prefix '.' ->
-        Some (make_entry ~rule_id:("CR " ^ prefix) ~title:prefix ~text:rest)
-      | _ -> None)
-  in
-  { entries = builtin_entries @ parsed }
-;;
-
 let search t ?(limit = 4) query =
   let q_tokens = tokenize query in
   if Set.is_empty q_tokens

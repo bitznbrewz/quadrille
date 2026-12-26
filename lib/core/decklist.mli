@@ -88,8 +88,6 @@ module Pod : sig
 
   val of_json : Yojson.Safe.t -> t Or_error.t
   val of_file : string -> t Or_error.t
-  val find_by_seat : t -> int -> Pod_seat.t option
-  val find_by_seat_name : t -> string -> Pod_seat.t option
 
   (** Case-insensitive match against commander name (exact, front-face, or substring)
       or deck name. Returns [None] if no seat matches or if the query is ambiguous. *)
@@ -97,7 +95,6 @@ module Pod : sig
 
   (** All seats matching a commander or deck-name query (exact matches preferred
       over substring matches). *)
-  val find_all_by_commander : t -> string -> Pod_seat.t list
 
   (** Select a single seat by [~seat] index (0..3) and/or [~commander] name query.
       Returns an error on unknown seat, ambiguous commander query, or mismatched

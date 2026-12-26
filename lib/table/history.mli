@@ -10,7 +10,7 @@ module Undo_frame : sig
     ; command : Command.t
     ; revealed_hidden_info_to : Seat.t list
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 type t =
@@ -20,7 +20,7 @@ type t =
   ; version : int
   ; next_log_id : int
   }
-[@@deriving sexp, compare, equal, yojson]
+[@@deriving sexp_of, compare, equal, yojson]
 
 val create : State.t -> t
 
@@ -57,10 +57,8 @@ val apply_with_events
     including its RNG state, while appending a public undo log entry (noting if
     the undone command had exposed hidden information). *)
 val undo : t -> actor:Seat.t -> (t * Log_entry.t list, Error.t) Result.t
-val undo_with_events : t -> actor:Seat.t -> (t * Log_entry.t list * Table_event.t list, Error.t) Result.t
 
 (** Replace current state directly for seat registration / room setup (clears no log). *)
-val update_state : t -> State.t -> t
 
 (** Register a new player and splice them into every [undo_stack] frame so Undo never
     deletes newly joined players or creates seat-token collisions. *)
@@ -70,5 +68,4 @@ val add_player : t -> name:string -> (t * Seat.t, Error.t) Result.t
     preserves player display names consistently. *)
 val rename_player : t -> seat:Seat.t -> name:string -> (t, Error.t) Result.t
 
-val view_for_viewer : t -> Viewer.t -> View.t
 val log_for_viewer : t -> Viewer.t -> Visible_log_entry.t list
