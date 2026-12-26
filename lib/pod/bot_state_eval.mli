@@ -65,11 +65,6 @@ val stack_item_threat_value : View.Seat_view.t -> View.Stack_entry_view.t -> flo
     enchantment-count taxes like Sphere of Safety). *)
 val attack_tax_per_attacker : View.Seat_view.t -> defender:Seat.t -> int
 
-(** Raw scalar strength estimate for a single seat (board + hand + life curve
-    + commander-damage pressure + open mana development). Dead seats return
-      [Float.neg_infinity]. *)
-val seat_strength : View.Seat_view.t -> Seat.t -> float
-
 (** 4-player [Max^n] win-probability vector across all seats (sums to [1.0] over alive
     seats; dead seats receive [0.0]). Serves as both the anti- kingmaking leader detector
     in Phase 1 and the raw leaf evaluator for Phase 3 truncated SO-ISMCTS. *)
@@ -86,7 +81,3 @@ val commander_damage_taken
   -> commander_owner:Seat.t
   -> commander_name:string
   -> int
-
-(** Maximum commander combat damage taken by [seat] from any single commander (proximity
-    to the 21-damage lethal threshold). *)
-val max_commander_damage_on : View.Seat_view.t -> Seat.t -> int

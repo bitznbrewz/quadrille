@@ -10,7 +10,7 @@ type partner =
   ; primary_subtypes : string list
   ; subtypes : string list
   }
-[@@deriving sexp, bin_io, compare, equal, yojson]
+[@@deriving sexp, compare, equal, yojson]
 
 type t =
   { name : string
@@ -21,7 +21,7 @@ type t =
   ; wishboard : Card.Oracle_card.t list [@sexp.default []] [@yojson.default []]
   ; primer : string
   }
-[@@deriving sexp, bin_io, compare, equal, yojson]
+[@@deriving sexp, compare, equal, yojson]
 
 let commanders t = t.commander :: List.map (Option.to_list t.partner) ~f:(fun p -> p.card)
 let starting_deck t = commanders t @ t.mainboard

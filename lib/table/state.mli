@@ -9,7 +9,7 @@ module Reopen_snapshot : sig
     ; active_player : Seat.t
     ; step : Step.t
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 type t =
@@ -30,7 +30,7 @@ type t =
   ; next_log_id : int
   ; next_z_index : int
   }
-[@@deriving sexp, compare, equal, yojson]
+[@@deriving sexp_of, compare, equal, yojson]
 
 include Invariant.S with type t := t
 

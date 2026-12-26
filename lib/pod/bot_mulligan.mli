@@ -97,4 +97,15 @@ module For_testing : sig
     -> Card.Oracle_card.t list
     -> Card.Mana_cost.t
     -> bool
+
+  (** Compare [Bot_mulligan]'s internal payment solver against direct
+      [Cr_mana.solve_payment]: returns [(fast_ids, ref_ids, fast_followup, ref_followup)]
+      for paying [cost] and optionally checking whether [followup] remains payable from
+      the untapped sources and leftover pool. *)
+  val check_payment_equivalence
+    :  ?commander_identity:Card.Color.Set.t
+    -> ?followup:Card.Mana_cost.t
+    -> Card.Oracle_card.t list
+    -> Card.Mana_cost.t
+    -> int list option * int list option * bool * bool
 end

@@ -30,7 +30,6 @@ module Special_pip : sig
 
   val cmc : t -> int @@ portable
   val colors : t -> Color.t list @@ portable
-  val is_phyrexian : t -> bool @@ portable
   val to_string : t -> string
 end
 
@@ -75,8 +74,6 @@ module Cost : sig
   val mana_value : ?x:int -> t -> int @@ portable
 
   val has_x : t -> bool @@ portable
-  val has_phyrexian : t -> bool @@ portable
-  val phyrexian_count : t -> int @@ portable
 
   (** Distinct colors present in this cost in canonical WUBRG order. *)
   val colors : t -> Color.t list @@ portable

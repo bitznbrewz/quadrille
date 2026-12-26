@@ -1,5 +1,4 @@
 open! Core
-open Quadrille_protocol
 
 (** Remote endpoints and requests with [api_key] always use verified HTTPS.
     Only keyless loopback model servers use HTTP. Supply a bare [host].
@@ -49,16 +48,11 @@ module Telemetry : sig
   val fallbacks : t -> int
   val salvaged : t -> int
   val prompt_tokens : t -> int
-  val cached_prompt_tokens : t -> int
 end
 
 (** Salvage ["speak"] and ["text"] from a partially truncated JSON talk response
     (exposed for unit/expect testing). *)
 val salvage_talk_json : string -> (bool * string * string option) option
-
-(** Parse optional main-phase follow-up turn-plan steps from structured JSON
-    (exposed for unit/expect testing). *)
-val parse_turn_plan_json : Yojson.Safe.t -> Action.Turn_plan_step.t list
 
 (** Creates an OpenAI-compatible LLM seat agent with:
     - Tier-1 / Tier-2 endpoint routing (defaults Tier-2 to Tier-1 if unset)

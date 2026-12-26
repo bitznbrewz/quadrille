@@ -5,7 +5,7 @@ type t =
   { seed : int
   ; counter : int
   }
-[@@deriving sexp, compare, equal, yojson]
+[@@deriving sexp_of, compare, equal, yojson]
 
 let create ~seed = { seed; counter = 0 }
 

@@ -4,6 +4,7 @@
  (libraries
   bin_prot
   core
+  parsexp
   ppx_yojson_conv_lib
   yojson)
  (preprocess

@@ -102,7 +102,6 @@ module Scenario = struct
   let category t = t.category
   let description t = t.description
   let acting_seat t = t.acting_seat
-  let has_active_pact t = t.has_active_pact
 
   let validate t =
     try

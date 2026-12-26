@@ -32,7 +32,7 @@ module Recorded_step = struct
         ; hold_priority : bool
         ; at_prompt : bool
         }
-  [@@deriving sexp, bin_io, compare, equal, yojson]
+  [@@deriving sexp, compare, equal, yojson]
 end
 
 let is_engine_gameplay_payload : Event.Payload.t -> bool = function

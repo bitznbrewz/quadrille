@@ -4,6 +4,10 @@ open! Core
 open Expect_test_helpers_core
 open Quadrille_goldfish
 
+let edh_staples_catalog =
+  lazy (Card_db.load_sexp_catalog "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn)
+;;
+
 let%expect_test "mana cost parsing and flexible pool payment" =
   let c1 = Mana.Cost.of_string_exn "{4}{G}{U}" in
   let c2 = Mana.Cost.of_string_exn "2UG" in
@@ -771,9 +775,7 @@ let%expect_test "cumulative reached_by_turn calculation and format_summary table
     |}]
 
 let%expect_test "loading, validating, and goldfishing all 4 Bracket 3 playgroup pod decks" =
-  let catalog =
-    Card_db.load_sexp_catalog "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
-  in
+  let catalog = force edh_staples_catalog in
   let pod_decks =
     Deck.all_of_pod_file ~catalog "../../data/playgroup_pod.json" |> Or_error.ok_exn
   in
@@ -885,9 +887,7 @@ let%expect_test "regressions: partner surplus to mainboard, tight Creature-Elf i
         String.is_substring w ~substring:"not found in catalog")
   in
   (* 4. Multi-color hold-interaction pins Choice-before-Any pool preservation *)
-  let catalog =
-    Card_db.load_sexp_catalog "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
-  in
+  let catalog = force edh_staples_catalog in
   let zedruu =
     Deck.of_pod_file ~catalog ~commander:"Zedruu" "../../data/playgroup_pod.json"
     |> Or_error.ok_exn
@@ -934,9 +934,7 @@ let%expect_test "regressions: partner surplus to mainboard, tight Creature-Elf i
     |}]
 
 let%expect_test "catalog mana sources contribute only their spendable output" =
-  let catalog =
-    Card_db.load_sexp_catalog "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
-  in
+  let catalog = force edh_staples_catalog in
   let deck =
     Deck.of_pod_file ~catalog ~seat:0 "../../data/playgroup_pod.json" |> Or_error.ok_exn
   in
@@ -967,7 +965,7 @@ let%expect_test "catalog mana sources contribute only their spendable output" =
 ;;
 
 let%expect_test "Bracket_eval: goldfish velocity tie-in populates mana & combo clocks" =
-  let cat = Card_db.load_sexp_catalog "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn in
+  let cat = force edh_staples_catalog in
   let pod = Quadrille_core.Decklist.Pod.of_file "../../data/playgroup_pod.json" |> Or_error.ok_exn in
   let liesa_seat =
     Quadrille_core.Decklist.Pod.select pod ~commander:"Liesa" () |> Or_error.ok_exn
@@ -1052,9 +1050,7 @@ let%expect_test "Bracket_eval: goldfish velocity tie-in populates mana & combo c
     |}]
 
 let%expect_test "multidomain Simulator.run_games bit-identity (domains:4 vs domains:1) with combo goals and Catalog.Snapshot" =
-  let catalog =
-    Card_db.load_sexp_catalog "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
-  in
+  let catalog = force edh_staples_catalog in
   let liesa =
     Deck.of_pod_file ~catalog ~commander:"Liesa" "../../data/playgroup_pod.json"
     |> Or_error.ok_exn
@@ -1238,9 +1234,7 @@ let%test_unit "all ten color pairs in each dual land cycle match the built-in ca
 ;;
 
 let check_land_catalogs test =
-  let overlay =
-    Card_db.load_sexp_catalog "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
-  in
+  let overlay = force edh_staples_catalog in
   let compiled = Card_db.load_sexp_catalog "land_catalog.sexp" |> Or_error.ok_exn in
   List.iter [ Card_db.default_catalog; overlay; compiled ] ~f:(fun catalog ->
     let find name = Card_db.find ~catalog name |> Option.value_exn in
@@ -1342,4 +1336,40 @@ let%test_unit "Boilerworks returns the tapped land and cannot float mana from it
     let pool = Game_state.potential_mana_pool st 0 in
     assert (Mana.Pool.can_pay pool (Mana.Cost.of_string_exn "{U}"));
     assert (not (Mana.Pool.can_pay pool (Mana.Cost.of_string_exn "{R}"))))
+;;
+
+let%test_unit "goldfish choice-mana tapping preserves pool precedence for follow-up spells" =
+  let ub_dual =
+    Card.make ~name:"UB Dual" ~card_types:[ Land ]
+      ~abilities:[ Mana_producer { produces = Choice [ Blue; Black ]; amount = 1 } ] ()
+  in
+  let ur_dual_2 =
+    Card.make ~name:"UR Double" ~card_types:[ Land ]
+      ~abilities:[ Mana_producer { produces = Choice [ Blue; Red ]; amount = 2 } ] ()
+  in
+  let spell_1u =
+    Card.make ~name:"Spell 1U" ~mana_cost:(Mana.Cost.of_string_exn "{1}{U}")
+      ~card_types:[ Sorcery ] ()
+  in
+  let spell_r =
+    Card.make ~name:"Spell R" ~mana_cost:(Mana.Cost.of_string_exn "{R}")
+      ~card_types:[ Sorcery ] ()
+  in
+  let deck : Deck.t =
+    { name = "Choice precedence"
+    ; commander = Card.make ~name:"Cmdr" ~card_types:[ Creature ] ()
+    ; mainboard = [ ub_dual; ur_dual_2; spell_1u; spell_r ]
+    ; warnings = []
+    }
+  in
+  let st = Game_state.init_solitaire ~seed:1 deck in
+  let st = Game_state.enter_battlefield ~tapped_override:false st 0 ub_dual in
+  let st = Game_state.enter_battlefield ~tapped_override:false st 0 ur_dual_2 in
+  let st =
+    Game_state.update_player st 0 ~f:(fun p -> { p with hand = [ spell_1u; spell_r ] })
+  in
+  let st = Game_state.cast_from_hand st 0 0 |> Option.value_exn in
+  (* Paying {1}{U} must spend the earlier UB dual + one UR mana, leaving one {U}/{R} floating
+     so the follow-up {R} spell remains castable. *)
+  assert (Option.is_some (Game_state.cast_from_hand st 0 0))
 ;;

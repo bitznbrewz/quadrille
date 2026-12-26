@@ -5,7 +5,9 @@
 (rule
  (alias runtest)
  (deps
+  ../../../lib/rules_engine/cr_dsl_types.ml
   ../../../lib/rules_engine/cr_card_dsl.ml
+  (glob_files ../../../lib/rules_engine/cr_cards_*.ml)
   ../../../lib/rules_engine/cr_types.ml
   ../../../lib/rules_engine/cr_card_validator.ml
   ../../../lib/table_server/card_compiler_ir.ml

@@ -63,7 +63,7 @@ module Persisted_state = struct
       ; http_timeout_ms : float
       ; cooldown_ms : float
       }
-    [@@deriving sexp, compare, equal, yojson]
+    [@@deriving sexp_of, compare, equal, yojson]
 
     let of_config (c : Bot_seat.Sparky_config.t) : t =
       { host = c.host
@@ -91,7 +91,7 @@ module Persisted_state = struct
       ; commander_name : string
       ; deck_name : string
       }
-    [@@deriving sexp, compare, equal, yojson]
+    [@@deriving sexp_of, compare, equal, yojson]
 
     let of_prepared (d : Rules_deck.prepared_deck) : t =
       { deck = d.deck
@@ -121,7 +121,7 @@ module Persisted_state = struct
       ; sparky_config : Sparky_config_wire.t
       ; paused : bool [@yojson.default false]
       }
-    [@@deriving sexp, compare, equal, yojson]
+    [@@deriving sexp_of, compare, equal, yojson]
   end
 
   module Seat_wire = struct
@@ -131,7 +131,7 @@ module Persisted_state = struct
       ; deck : Deck_wire.t
       ; bot : Bot_wire.t option [@yojson.default None]
       }
-    [@@deriving sexp, compare, equal, yojson]
+    [@@deriving sexp_of, compare, equal, yojson]
   end
 
   module Chat_message = struct
@@ -141,7 +141,7 @@ module Persisted_state = struct
       ; seat : Seat.t
       ; message : string
       }
-    [@@deriving sexp, compare, equal, yojson]
+    [@@deriving sexp_of, compare, equal, yojson]
   end
 
   type t =
@@ -162,7 +162,7 @@ module Persisted_state = struct
     ; snapshot_engine_event_count : int option [@yojson.default None]
     ; snapshot_event_digest : string option [@yojson.default None]
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 type bot_seat_state =

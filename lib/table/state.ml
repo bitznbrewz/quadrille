@@ -8,7 +8,7 @@ module Reopen_snapshot = struct
     ; active_player : Seat.t
     ; step : Step.t
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 type t =
@@ -29,7 +29,7 @@ type t =
   ; next_log_id : int
   ; next_z_index : int [@yojson.default 1]
   }
-[@@deriving sexp, compare, equal, yojson]
+[@@deriving sexp_of, compare, equal, yojson]
 
 let sanitize_player_name ~seat raw =
   let cleaned =

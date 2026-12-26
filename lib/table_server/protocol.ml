@@ -8,7 +8,7 @@ module Bot_persona = struct
     | Archenemy
     | Timmy
     | Control
-  [@@deriving sexp, compare, equal, enumerate, yojson]
+  [@@deriving sexp_of, compare, equal, enumerate, yojson]
 
   let to_label = function
     | Politician -> "Politician"
@@ -40,7 +40,7 @@ module Bot_engine = struct
   type t =
     | Heuristic
     | Sparky_llm
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   let to_label = function
     | Heuristic -> "Heuristic"
@@ -52,7 +52,7 @@ module Bot_deck_source = struct
   type t =
     | Preset of { preset_id : string }
     | Custom_decklist of { decklist_text : string }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Bot_control_action = struct
@@ -60,7 +60,7 @@ module Bot_control_action = struct
     | Pause
     | Resume
     | Remove
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Bot_preset_deck = struct
@@ -70,7 +70,7 @@ module Bot_preset_deck = struct
     ; commander : string
     ; source_label : string
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Bot_seat_info = struct
@@ -83,14 +83,14 @@ module Bot_seat_info = struct
     ; paused : bool
     ; status : string
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_mode = struct
   type t =
     | Manual
     | Rules_enforced
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_game_phase = struct
@@ -101,7 +101,7 @@ module Rules_game_phase = struct
         { winner : Seat.t option
         ; reason : string
         }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_standing_yield = struct
@@ -109,7 +109,7 @@ module Rules_standing_yield = struct
     | Until_my_turn
     | Until_combat
     | Wake_on_high_leverage
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   let to_protocol = function
     | Until_my_turn -> Quadrille_protocol.Action.Standing_yield.Until_my_turn
@@ -130,7 +130,7 @@ module Rules_target = struct
     | Player of Seat.t
     | Permanent of int
     | Stack_item of int
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   let of_protocol = function
     | Quadrille_protocol.Action.Target.Player seat ->
@@ -181,14 +181,14 @@ module Rules_legal_choice = struct
         ; action : [ `Foretell | `Suspend of int ]
         ; cost : string
         }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   type t =
     { index : int
     ; kind : kind
     ; description : string
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   let of_protocol ~index (choice : Quadrille_protocol.Action.Legal_choice.t) : t =
     let kind =
@@ -225,7 +225,7 @@ module Opening_hand_stage = struct
   type t =
     | Decide
     | Bottom
-  [@@deriving sexp, compare, equal, enumerate, yojson]
+  [@@deriving sexp_of, compare, equal, enumerate, yojson]
 end
 
 module Mulligan_seat_status = struct
@@ -234,7 +234,7 @@ module Mulligan_seat_status = struct
     ; mulligans_taken : int
     ; kept : bool
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_prompt = struct
@@ -262,7 +262,7 @@ module Rules_prompt = struct
         ; bottom_count : int
         ; hand_card_ids : int list
         }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   let of_protocol (prompt : Quadrille_protocol.Action.Prompt_kind.t) : t =
     match prompt with
@@ -295,7 +295,7 @@ module Rules_attack_assignment = struct
     { attacker : int
     ; defender : Seat.t
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_block_assignment = struct
@@ -303,7 +303,7 @@ module Rules_block_assignment = struct
     { blocker : int
     ; attacker : int
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Payment_request = struct
@@ -311,7 +311,7 @@ module Payment_request = struct
     { index : int
     ; leave_open : Quadrille_protocol.Card.Color.t list
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Payment_preview = struct
@@ -323,7 +323,7 @@ module Payment_preview = struct
     ; needs_choice : bool
     ; is_activation : bool
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_action = struct
@@ -336,7 +336,7 @@ module Rules_action = struct
     | Declare_attackers of { assignments : Rules_attack_assignment.t list }
     | Declare_blockers of { assignments : Rules_block_assignment.t list }
     | Choose_option_indices of { indices : int list }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   let to_protocol_or_error = function
     | Pass { standing_yield } ->
@@ -397,7 +397,7 @@ module Deck_coverage_summary = struct
     ; partial_rules_cards : (string * string) list
     ; sparky_configured : bool
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Compiled_rules_status = struct
@@ -407,7 +407,7 @@ module Compiled_rules_status = struct
     | Partial
     | Failed
     | Skipped
-  [@@deriving sexp, compare, equal, enumerate, yojson]
+  [@@deriving sexp_of, compare, equal, enumerate, yojson]
 end
 
 module Compile_stage = struct
@@ -418,7 +418,7 @@ module Compile_stage = struct
     | Validating
     | Persisting
     | Complete
-  [@@deriving sexp, compare, equal, enumerate, yojson]
+  [@@deriving sexp_of, compare, equal, enumerate, yojson]
 end
 
 module Compiled_card_report = struct
@@ -432,7 +432,7 @@ module Compiled_card_report = struct
     ; sexp_preview : string option [@yojson.default None]
     ; warnings : string list
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_seat_readiness = struct
@@ -446,7 +446,7 @@ module Rules_seat_readiness = struct
     ; deck_error : string option
     ; coverage : Deck_coverage_summary.t option [@yojson.default None]
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_player_meta = struct
@@ -455,11 +455,11 @@ module Rules_player_meta = struct
     ; alive : bool
     ; open_mana_sources : int
     ; mana_pool : (string * int) list
-    ; wishboard : string list [@yojson.default []] [@sexp.default []]
+    ; wishboard : string list [@yojson.default []]
     ; standing_yield : Rules_standing_yield.t option
     ; hold_priority : bool
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_combat_state = struct
@@ -467,7 +467,7 @@ module Rules_combat_state = struct
     { attackers : Rules_attack_assignment.t list
     ; blockers : Rules_block_assignment.t list
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Room_recovery_kind = struct
@@ -475,7 +475,7 @@ module Room_recovery_kind = struct
     | Legacy_disconnected_seats
     | Rules_replay_failed
     | Manual_bots_unavailable
-  [@@deriving sexp, compare, equal, enumerate, yojson]
+  [@@deriving sexp_of, compare, equal, enumerate, yojson]
 end
 
 module Room_recovery_notice = struct
@@ -485,7 +485,7 @@ module Room_recovery_notice = struct
     ; disconnected_seats : Seat.t list [@yojson.default []]
     ; can_reset_to_rules_lobby : bool [@yojson.default false]
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_state_view = struct
@@ -508,7 +508,7 @@ module Rules_state_view = struct
     ; mulligan_status : Mulligan_seat_status.t list [@yojson.default []]
     ; recovery_notice : Room_recovery_notice.t option [@yojson.default None]
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Client_msg = struct
@@ -593,7 +593,7 @@ module Client_msg = struct
         ; target_seat : Seat.t option [@yojson.default None]
         }
     | Reset_to_rules_lobby of { seq : int }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Deck_bracket_summary = struct
@@ -613,7 +613,7 @@ module Deck_bracket_summary = struct
     ; downgrade_suggestions : string list
     ; summary : string
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   let of_report (r : Quadrille_core.Bracket.Report.t) : t =
     let module B = Quadrille_core.Bracket in
@@ -697,7 +697,7 @@ module Server_msg = struct
         ; decision_id : int
         ; preview : Payment_preview.t
         }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 let encode_server_msg msg = Server_msg.yojson_of_t msg |> Yojson.Safe.to_string

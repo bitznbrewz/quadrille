@@ -226,21 +226,36 @@ let put_hand_indices_on_bottom state pid indices =
 
 (* === Mana source modeling === *)
 
-let permanent_can_tap_for_mana (perm : Permanent.t) =
+let permanent_can_tap_now (perm : Permanent.t) =
   (not perm.tapped)
-  && Card.is_mana_producer perm.card
-  && ((not (Card.is_creature perm.card))
-     || (not perm.summoning_sick)
+  && ((not perm.summoning_sick)
+     || (not (Card.is_creature perm.card))
      || Card.has_haste perm.card)
 
-let untapped_mana_sources state pid =
-  player_permanents state pid |> List.filter ~f:permanent_can_tap_for_mana
+let permanent_can_tap_for_mana (perm : Permanent.t) =
+  permanent_can_tap_now perm && Card.is_mana_producer perm.card
 
-let mana_of_permanent (perm : Permanent.t) =
-  List.fold perm.card.abilities ~init:Mana.Pool.empty ~f:(fun pool -> function
-      | Card.Ability.Mana_producer { produces; amount } ->
-          Mana.Pool.add ~amount produces pool
-      | _ -> pool)
+let perm_has_choice_mana (perm : Permanent.t) =
+  List.exists perm.card.abilities ~f:(function
+      | Card.Ability.Mana_producer { produces = Mana.Production.Choice _; amount }
+        when amount > 0 ->
+          true
+      | _ -> false)
+
+let add_permanent_mana pool (perm : Permanent.t) =
+  if perm_has_choice_mana perm then
+    let perm_pool =
+      List.fold perm.card.abilities ~init:Mana.Pool.empty ~f:(fun acc -> function
+          | Card.Ability.Mana_producer { produces; amount } ->
+              Mana.Pool.add ~amount produces acc
+          | _ -> acc)
+    in
+    Mana.Pool.merge pool perm_pool
+  else
+    List.fold perm.card.abilities ~init:pool ~f:(fun pool -> function
+        | Card.Ability.Mana_producer { produces; amount } ->
+            Mana.Pool.add ~amount produces pool
+        | _ -> pool)
 
 let potential_mana_pool state pid =
   let p = player state pid in
@@ -285,7 +300,7 @@ let potential_mana_pool state pid =
     | _ :: tl -> scan_abilities perm_choices tl
   in
   List.iter state.battlefield ~f:(fun perm ->
-      if Player_id.equal perm.controller pid && permanent_can_tap_for_mana perm
+      if Player_id.equal perm.controller pid && permanent_can_tap_now perm
       then
         match scan_abilities [] perm.card.abilities with
         | [] -> ()
@@ -321,8 +336,8 @@ let total_mana_capacity state pid =
     | (perm : Permanent.t) :: tl ->
         if
           Player_id.equal perm.controller pid
-          && ((not (Card.is_creature perm.card))
-             || (not perm.summoning_sick)
+          && ((not perm.summoning_sick)
+             || (not (Card.is_creature perm.card))
              || Card.has_haste perm.card)
         then loop (sum_abilities acc perm.card.abilities) tl
         else loop acc tl
@@ -354,26 +369,6 @@ let cost_needed_colors_mask (cost : Mana.Cost.t) =
   in
   add_special m cost.special_pips
 
-let source_flexibility_score ~spell_cmc (perm : Permanent.t) =
-  let rec sum_flex flex total_amt = function
-    | [] ->
-        let waste_penalty =
-          if total_amt > spell_cmc then (total_amt - spell_cmc) * 25 else 0
-        in
-        flex + waste_penalty
-    | Card.Ability.Mana_producer { produces; amount } :: tl ->
-        let w =
-          match produces with
-          | Mana.Production.Colorless -> 1
-          | Fixed _ -> 10
-          | Choice cs -> 20 + List.length cs
-          | Any_color -> 40
-        in
-        sum_flex (flex + (w * amount)) (total_amt + amount) tl
-    | _ :: tl -> sum_flex flex total_amt tl
-  in
-  sum_flex 0 0 perm.card.abilities
-
 let tap_permanent_ids state (tapped_ids : int array @ local) ~count =
   let rec is_tapped id i =
     if i >= count then false
@@ -396,30 +391,42 @@ let pay_cost state pid (cost : Mana.Cost.t) =
       let full_potential = potential_mana_pool state pid in
       if not (Mana.Pool.can_pay full_potential cost) then None
       else
-        let sources = untapped_mana_sources state pid in
         let spell_cmc = Mana.Cost.cmc cost in
         let needed_mask = cost_needed_colors_mask cost in
         let needs_colorless = cost.colorless > 0 in
-        let provides_needed (perm : Permanent.t) =
-          let rec check = function
-            | [] -> false
-            | Card.Ability.Mana_producer { produces; _ } :: tl ->
-                let ok =
+        let score_perm (perm : Permanent.t) =
+          let rec scan has_mana pn flex total_amt = function
+            | [] ->
+                if not has_mana then None
+                else
+                  let waste_penalty =
+                    if total_amt > spell_cmc then (total_amt - spell_cmc) * 25
+                    else 0
+                  in
+                  Some (perm, pn, flex + waste_penalty)
+            | Card.Ability.Mana_producer { produces; amount } :: tl ->
+                let ok, w =
                   match produces with
-                  | Mana.Production.Fixed c -> needed_mask land color_bit c <> 0
+                  | Mana.Production.Colorless -> (needs_colorless, 1)
+                  | Fixed c -> (needed_mask land color_bit c <> 0, 10)
                   | Choice cs ->
-                      List.exists cs ~f:(fun c -> needed_mask land color_bit c <> 0)
-                  | Any_color -> needed_mask <> 0
-                  | Colorless -> needs_colorless
+                      ( List.exists cs ~f:(fun c ->
+                            needed_mask land color_bit c <> 0),
+                        20 + List.length cs )
+                  | Any_color -> (needed_mask <> 0, 40)
                 in
-                ok || check tl
-            | _ :: tl -> check tl
+                scan true (pn || ok)
+                  (flex + (w * amount))
+                  (total_amt + amount) tl
+            | _ :: tl -> scan has_mana pn flex total_amt tl
           in
-          check perm.card.abilities
+          scan false false 0 0 perm.card.abilities
         in
         let scored =
-          List.map sources ~f:(fun perm ->
-              (perm, provides_needed perm, source_flexibility_score ~spell_cmc perm))
+          List.filter_map state.battlefield ~f:(fun perm ->
+              if Player_id.equal perm.controller pid && permanent_can_tap_now perm
+              then score_perm perm
+              else None)
         in
         let sorted =
           List.sort scored ~compare:(fun (_, pn_a, f_a) (_, pn_b, f_b) ->
@@ -433,7 +440,7 @@ let pay_cost state pid (cost : Mana.Cost.t) =
         let rec tap_until pool count = function
           | [] -> None
           | (perm, _, _) :: rest -> (
-              let next_pool = Mana.Pool.merge pool (mana_of_permanent perm) in
+              let next_pool = add_permanent_mana pool perm in
               tapped_ids.(count) <- perm.instance_id;
               let next_count = count + 1 in
               match Mana.Pool.pay next_pool cost with
@@ -481,7 +488,7 @@ let return_land state pid (entering : Permanent.t) =
   let state =
     if permanent_can_tap_for_mana returned then
       update_player state pid ~f:(fun p ->
-        { p with mana_pool = Mana.Pool.merge p.mana_pool (mana_of_permanent returned) })
+        { p with mana_pool = add_permanent_mana p.mana_pool returned })
     else state
   in
   update_player state returned.owner ~f:(fun p -> { p with hand = returned.card :: p.hand })

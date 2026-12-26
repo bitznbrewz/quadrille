@@ -9,7 +9,7 @@ module Bot_persona : sig
     | Archenemy
     | Timmy
     | Control
-  [@@deriving sexp, compare, equal, enumerate, yojson]
+  [@@deriving sexp_of, compare, equal, enumerate, yojson]
 
   val to_label : t -> string
   val to_pod_persona : t -> Quadrille_pod.Heuristic_agent.Persona.t
@@ -20,7 +20,7 @@ module Bot_engine : sig
   type t =
     | Heuristic
     | Sparky_llm
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   val to_label : t -> string
 end
@@ -29,7 +29,7 @@ module Bot_deck_source : sig
   type t =
     | Preset of { preset_id : string }
     | Custom_decklist of { decklist_text : string }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Bot_control_action : sig
@@ -37,7 +37,7 @@ module Bot_control_action : sig
     | Pause
     | Resume
     | Remove
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Bot_preset_deck : sig
@@ -47,7 +47,7 @@ module Bot_preset_deck : sig
     ; commander : string
     ; source_label : string
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Bot_seat_info : sig
@@ -60,14 +60,14 @@ module Bot_seat_info : sig
     ; paused : bool
     ; status : string
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_mode : sig
   type t =
     | Manual
     | Rules_enforced
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_game_phase : sig
@@ -78,7 +78,7 @@ module Rules_game_phase : sig
         { winner : Seat.t option
         ; reason : string
         }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_standing_yield : sig
@@ -86,7 +86,7 @@ module Rules_standing_yield : sig
     | Until_my_turn
     | Until_combat
     | Wake_on_high_leverage
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   val to_protocol : t -> Quadrille_protocol.Action.Standing_yield.t
   val of_protocol : Quadrille_protocol.Action.Standing_yield.t -> t
@@ -97,7 +97,7 @@ module Rules_target : sig
     | Player of Seat.t
     | Permanent of int
     | Stack_item of int
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   val of_protocol : Quadrille_protocol.Action.Target.t -> t
   val to_protocol : t -> Quadrille_protocol.Action.Target.t
@@ -124,14 +124,14 @@ module Rules_legal_choice : sig
         ; action : [ `Foretell | `Suspend of int ]
         ; cost : string
         }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   type t =
     { index : int
     ; kind : kind
     ; description : string
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   val of_protocol : index:int -> Quadrille_protocol.Action.Legal_choice.t -> t
 end
@@ -140,7 +140,7 @@ module Opening_hand_stage : sig
   type t =
     | Decide
     | Bottom
-  [@@deriving sexp, compare, equal, enumerate, yojson]
+  [@@deriving sexp_of, compare, equal, enumerate, yojson]
 end
 
 module Mulligan_seat_status : sig
@@ -149,7 +149,7 @@ module Mulligan_seat_status : sig
     ; mulligans_taken : int
     ; kept : bool
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_prompt : sig
@@ -177,7 +177,7 @@ module Rules_prompt : sig
         ; bottom_count : int
         ; hand_card_ids : int list
         }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   val of_protocol : Quadrille_protocol.Action.Prompt_kind.t -> t
 end
@@ -187,7 +187,7 @@ module Rules_attack_assignment : sig
     { attacker : int
     ; defender : Seat.t
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_block_assignment : sig
@@ -195,7 +195,7 @@ module Rules_block_assignment : sig
     { blocker : int
     ; attacker : int
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Payment_request : sig
@@ -203,7 +203,7 @@ module Payment_request : sig
     { index : int
     ; leave_open : Quadrille_protocol.Card.Color.t list
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Payment_preview : sig
@@ -215,7 +215,7 @@ module Payment_preview : sig
     ; needs_choice : bool
     ; is_activation : bool
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_action : sig
@@ -226,7 +226,7 @@ module Rules_action : sig
     | Declare_attackers of { assignments : Rules_attack_assignment.t list }
     | Declare_blockers of { assignments : Rules_block_assignment.t list }
     | Choose_option_indices of { indices : int list }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   val to_protocol : t -> Quadrille_protocol.Action.t
   val to_protocol_or_error : t -> Quadrille_protocol.Action.t Or_error.t
@@ -245,7 +245,7 @@ module Deck_coverage_summary : sig
     ; partial_rules_cards : (string * string) list
     ; sparky_configured : bool
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Compiled_rules_status : sig
@@ -255,7 +255,7 @@ module Compiled_rules_status : sig
     | Partial
     | Failed
     | Skipped
-  [@@deriving sexp, compare, equal, enumerate, yojson]
+  [@@deriving sexp_of, compare, equal, enumerate, yojson]
 end
 
 module Compile_stage : sig
@@ -266,7 +266,7 @@ module Compile_stage : sig
     | Validating
     | Persisting
     | Complete
-  [@@deriving sexp, compare, equal, enumerate, yojson]
+  [@@deriving sexp_of, compare, equal, enumerate, yojson]
 end
 
 module Compiled_card_report : sig
@@ -280,7 +280,7 @@ module Compiled_card_report : sig
     ; sexp_preview : string option
     ; warnings : string list
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_seat_readiness : sig
@@ -294,7 +294,7 @@ module Rules_seat_readiness : sig
     ; deck_error : string option
     ; coverage : Deck_coverage_summary.t option
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_player_meta : sig
@@ -303,11 +303,11 @@ module Rules_player_meta : sig
     ; alive : bool
     ; open_mana_sources : int
     ; mana_pool : (string * int) list
-    ; wishboard : string list [@yojson.default []] [@sexp.default []]
+    ; wishboard : string list [@yojson.default []]
     ; standing_yield : Rules_standing_yield.t option
     ; hold_priority : bool
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_combat_state : sig
@@ -315,7 +315,7 @@ module Rules_combat_state : sig
     { attackers : Rules_attack_assignment.t list
     ; blockers : Rules_block_assignment.t list
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Room_recovery_kind : sig
@@ -323,7 +323,7 @@ module Room_recovery_kind : sig
     | Legacy_disconnected_seats
     | Rules_replay_failed
     | Manual_bots_unavailable
-  [@@deriving sexp, compare, equal, enumerate, yojson]
+  [@@deriving sexp_of, compare, equal, enumerate, yojson]
 end
 
 module Room_recovery_notice : sig
@@ -333,7 +333,7 @@ module Room_recovery_notice : sig
     ; disconnected_seats : Seat.t list
     ; can_reset_to_rules_lobby : bool
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Rules_state_view : sig
@@ -360,7 +360,7 @@ module Rules_state_view : sig
     ; mulligan_status : Mulligan_seat_status.t list
     ; recovery_notice : Room_recovery_notice.t option
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Client_msg : sig
@@ -445,7 +445,7 @@ module Client_msg : sig
         ; target_seat : Seat.t option
         }
     | Reset_to_rules_lobby of { seq : int }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Deck_bracket_summary : sig
@@ -465,7 +465,7 @@ module Deck_bracket_summary : sig
     ; downgrade_suggestions : string list
     ; summary : string
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   val of_report : Quadrille_core.Bracket.Report.t -> t
 end
@@ -532,7 +532,7 @@ module Server_msg : sig
         ; decision_id : int
         ; preview : Payment_preview.t
         }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 val encode_server_msg : Server_msg.t -> string

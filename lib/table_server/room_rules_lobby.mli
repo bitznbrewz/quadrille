@@ -11,7 +11,6 @@ val evaluate_imported_deck_bracket
   -> mainboard:Card_ref.t list
   -> Protocol.Deck_bracket_summary.t
 
-val close_active_rules_session : Room_types.room -> unit
 
 val rebuild_clean_lobby_history
   :  Room_types.manager_state

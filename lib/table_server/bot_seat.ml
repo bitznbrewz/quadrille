@@ -15,7 +15,7 @@ module Sparky_config = struct
     ; http_timeout : Time_ns.Span.t
     ; cooldown : Time_ns.Span.t
     }
-  [@@deriving sexp]
+  [@@deriving sexp_of]
 
   let default
         ?(host = "127.0.0.1")
@@ -221,7 +221,7 @@ module Turn_bookkeeping = struct
     ; attacked_this_turn : bool [@yojson.default false]
     ; summoning_sick_ids : int list [@yojson.default []]
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   let empty =
     { last_turn_key = None

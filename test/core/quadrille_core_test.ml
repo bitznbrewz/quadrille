@@ -10,6 +10,10 @@ open! Core
 open Expect_test_helpers_core
 open Quadrille_core
 
+let edh_staples_catalog =
+  lazy (Catalog.load_sexp_file "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn)
+;;
+
 let%expect_test "Color and Color_identity canonical ordering and serialization" =
   let ci = Color_identity.of_string "R, W / U W" |> Or_error.ok_exn in
   let subset_ok =
@@ -449,9 +453,7 @@ let%expect_test "Decklist parser handles Moxfield, Archidekt, partners, sideboar
 ;;
 
 let%expect_test "Catalog loads Commander snapshot, extracts traits, and audits all 400 playgroup pod cards" =
-  let catalog =
-    Catalog.load_sexp_file "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
-  in
+  let catalog = force edh_staples_catalog in
   let lookup name = Catalog.find catalog name |> Option.value_exn in
   let discovery = lookup "Discovery // Dispersal" in
   require_equal (module Int) 7 discovery.cmc;
@@ -517,9 +519,7 @@ let check_catalog_abilities catalog expected names =
 ;;
 
 let%expect_test "Reviewed catalog abilities exclude all 38 confirmed false positives" =
-  let catalog =
-    Catalog.load_sexp_file "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
-  in
+  let catalog = force edh_staples_catalog in
   let check = check_catalog_abilities catalog in
   (* Energy, tickets, upkeep costs and changing another land's output produce no mana. *)
   check
@@ -571,9 +571,7 @@ let%expect_test "Reviewed catalog abilities exclude all 38 confirmed false posit
 ;;
 
 let%expect_test "Audit checks amounts, recipients and implicit effects in both catalog groups" =
-  let catalog =
-    Catalog.load_sexp_file "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
-  in
+  let catalog = force edh_staples_catalog in
   let check = check_catalog_abilities catalog in
   let mana produces amount = Catalog.Ability.Mana_producer { produces; amount } in
   let entry name = Catalog.find catalog name |> Option.value_exn in
@@ -1447,6 +1445,41 @@ Commander: Aesi, Tyrant of Gyre Strait
       (total     100)
       (sideboard 1))
     |}]
+;;
+
+let%test_unit "Catalog.load_sexp_file rejects invalid Parsexp escapes and preserves conversion error locations" =
+  let valid_entry =
+    Catalog.Entry.make ~name:"Valid Escape Probe" ~card_types:[ Creature ] ()
+  in
+  let valid_sexp = Sexp.to_string (Catalog.Entry.sexp_of_t valid_entry) in
+  let with_temp_file data f =
+    let path = Stdlib.Filename.temp_file "quadrille_cat_" ".sexp" in
+    Exn.protect
+      ~finally:(fun () -> Stdlib.Sys.remove path)
+      ~f:(fun () ->
+        Out_channel.write_all path ~data;
+        f path)
+  in
+  (* Baseline: valid complete serialized entry loads cleanly *)
+  with_temp_file valid_sexp (fun path ->
+    let cat = Catalog.load_sexp_file path |> Or_error.ok_exn in
+    assert (Catalog.mem cat "Valid Escape Probe"));
+  (* Inject malformed escapes into the otherwise valid complete record *)
+  List.iter [ {|Test\xQZ|}; {|Test\12|} ] ~f:(fun bad_name ->
+    let bad_sexp =
+      String.substr_replace_first valid_sexp ~pattern:"Valid Escape Probe" ~with_:bad_name
+    in
+    assert (not (String.equal bad_sexp valid_sexp));
+    with_temp_file bad_sexp (fun path ->
+      assert (Or_error.is_error (Catalog.load_sexp_file path))));
+  (* Syntactically valid sexp with invalid schema retains line/column diagnostic location *)
+  let bad_conv = valid_sexp ^ "\n((name \"Broken Entry\") (card_types (NotACardType)))\n" in
+  with_temp_file bad_conv (fun path ->
+    match Catalog.load_sexp_file path with
+    | Ok _ -> failwith "Expected conversion error"
+    | Error err ->
+      let msg = Error.to_string_hum err in
+      assert (String.is_substring msg ~substring:":2:"))
 ;;
 
 let%expect_test "Mana review2 regressions: Choice normalization, parser nits, and expanded property/differential tests" =
@@ -2509,7 +2542,7 @@ let%expect_test "Bracket: Dec 14, 2026 floor thresholds (PFM GC, GC 4-6 / 7+, 2-
 ;;
 
 let%expect_test "Bracket: real repo playgroup_pod.json evaluates cleanly across all 4 seats" =
-  let catalog = Catalog.load_sexp_file "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn in
+  let catalog = force edh_staples_catalog in
   let pod = Decklist.Pod.of_file "../../data/playgroup_pod.json" |> Or_error.ok_exn in
   List.iter pod ~f:(fun seat ->
     let r = Bracket.evaluate_decklist ~catalog seat.deck in

@@ -2,7 +2,7 @@ open! Core
 open Ppx_yojson_conv_lib.Yojson_conv.Primitives
 
 module Seat = struct
-  type t = int [@@deriving sexp, compare, equal, yojson]
+  type t = int [@@deriving sexp_of, compare, equal, yojson]
 
   let min_seats = 2
   let max_seats = 6
@@ -13,11 +13,11 @@ module Viewer = struct
   type t =
     | Seat of Seat.t
     | Spectator
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Counter_map = struct
-  type t = int String.Map.t [@@deriving sexp, compare, equal]
+  type t = int String.Map.t [@@deriving sexp_of, compare, equal]
 
   let empty = String.Map.empty
   let get t key = Map.find t key |> Option.value ~default:0
@@ -55,7 +55,7 @@ module Position = struct
     { x : float
     ; y : float
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   let origin = { x = 0.0; y = 0.0 }
   let min_x = 0.0
@@ -84,7 +84,7 @@ module Card_face = struct
     ; toughness : string option
     ; loyalty : string option
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Card_ref = struct
@@ -104,7 +104,7 @@ module Card_ref = struct
     ; is_token : bool
     ; layout : string
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   let infer_is_land type_line =
     String.is_substring (String.lowercase type_line) ~substring:"land"
@@ -200,7 +200,7 @@ module Card_catalog_entry = struct
     { card_id : int
     ; card : Card_ref.t
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Zone = struct
@@ -212,7 +212,7 @@ module Zone = struct
     | Exile of Seat.t
     | Command of Seat.t
     | Stack
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   let is_hidden = function
     | Library _ | Hand _ -> true
@@ -252,7 +252,7 @@ module Zone_destination = struct
     | Exile of Seat.t
     | Command of Seat.t
     | Stack
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   let to_zone = function
     | Library_top s | Library_bottom s | Library_index { seat = s; _ } -> Zone.Library s
@@ -270,14 +270,14 @@ module Target = struct
     | Object of int
     | Player of Seat.t
     | Stack_item of int
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Arrow_source = struct
   type t =
     | Stack_item of int
     | Object of int
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Arrow = struct
@@ -285,14 +285,14 @@ module Arrow = struct
     { source : Arrow_source.t
     ; target : Target.t
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Reveal_audience = struct
   type t =
     | Everyone
     | Seats of Seat.t list
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   let includes t viewer =
     match t with
@@ -310,7 +310,7 @@ module Auto_pass = struct
     | Until_stack_changes
     | Until_end_of_turn
     | Until_my_next_turn
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   let to_string = function
     | Off -> "Off"
@@ -334,7 +334,7 @@ module Step = struct
     | Second_main
     | End_step
     | Cleanup
-  [@@deriving sexp, compare, equal, enumerate, yojson]
+  [@@deriving sexp_of, compare, equal, enumerate, yojson]
 
   let next = function
     | Untap -> Upkeep, `Same_turn
@@ -404,7 +404,7 @@ module Table_object = struct
     ; revealed_to_all : bool
     ; revealed_to_seats : Seat.t list
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   let is_revealed_to t viewer =
     if t.revealed_to_all
@@ -429,7 +429,7 @@ module Stack_item_kind = struct
         { label : string
         ; source_object_id : int option
         }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Stack_item = struct
@@ -439,7 +439,7 @@ module Stack_item = struct
     ; kind : Stack_item_kind.t
     ; targets : Target.t list
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Commander_damage_entry = struct
@@ -448,7 +448,7 @@ module Commander_damage_entry = struct
     ; commander_name : string
     ; damage : int
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Commander_cast_entry = struct
@@ -456,7 +456,7 @@ module Commander_cast_entry = struct
     { commander_name : string
     ; count : int
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Player = struct
@@ -470,7 +470,7 @@ module Player = struct
     ; auto_pass : Auto_pass.t
     ; mulligan_count : int
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   let create ~seat ~name =
     { seat
@@ -490,7 +490,7 @@ module Library_view_spec = struct
     { seat : Seat.t
     ; count : int option
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Log_kind = struct
@@ -500,7 +500,7 @@ module Log_kind = struct
     | Turn
     | Undo
     | System
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Visible_log_entry = struct
@@ -510,7 +510,7 @@ module Visible_log_entry = struct
     ; kind : Log_kind.t
     ; text : string
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Log_entry = struct
@@ -522,7 +522,7 @@ module Log_entry = struct
     ; private_texts : (Seat.t * string) list
     ; revealed_hidden_info_to : Seat.t list
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   let make
     ~id
@@ -610,7 +610,7 @@ module Table_event = struct
         { seat : Seat.t
         ; message : string
         }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   let zone_id_visible_to (zone : Zone.t) (viewer : Viewer.t) =
     match zone with
@@ -802,7 +802,7 @@ module Command = struct
     | Flip_coin
     | Chat of { message : string }
     | Undo
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   let short_description = function
     | Load_deck _ -> "load deck"

@@ -13,7 +13,7 @@ module Mana_source : sig
     ; is_creature : bool
     ; keep_priority : int
     }
-  [@@deriving sexp, compare, equal]
+  [@@deriving sexp_of, compare, equal]
 end
 
 module Attack_assignment : sig
@@ -26,7 +26,7 @@ module Attack_assignment : sig
     ; defender_seat : Seat.t
     ; defender_name : string
     }
-  [@@deriving sexp, compare, equal]
+  [@@deriving sexp_of, compare, equal]
 end
 
 module Macro : sig
@@ -50,7 +50,7 @@ module Macro : sig
     | Pass_priority
     | Set_auto_pass of { mode : Auto_pass.t }
     | Table_talk of { message : string }
-  [@@deriving sexp, compare, equal]
+  [@@deriving sexp_of, compare, equal]
 
   val describe : t -> string
 end

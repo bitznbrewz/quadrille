@@ -37,7 +37,7 @@ module Recorded_step : sig
         ; hold_priority : bool
         ; at_prompt : bool
         }
-  [@@deriving sexp, bin_io, compare, equal, yojson]
+  [@@deriving sexp, compare, equal, yojson]
 end
 
 (** Check the recorded inputs as well as the emitted events. Two different

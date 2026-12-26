@@ -13,7 +13,7 @@ module Engine_stats : sig
     ; illegal_actions_rejected : int
     ; turns_elapsed : int
     }
-  [@@deriving sexp, bin_io, compare, equal, yojson]
+  [@@deriving sexp, compare, equal, yojson]
 
   val compression_ratio : t -> float
 end

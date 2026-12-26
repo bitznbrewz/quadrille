@@ -12,8 +12,6 @@ type loaded_room =
   ; manual_recovery_error : string option
   }
 
-val snapshot_file_path : Room_types.manager_state -> string -> string
-val events_file_path : Room_types.manager_state -> string -> string
 
 val archive_failed_room_files
   :  Room_types.manager_state
@@ -34,14 +32,12 @@ val resolve_restored_sparky_config
   :  Room_types.manager_state
   -> Rules_session.Persisted_state.Sparky_config_wire.t
   -> Bot_seat.Sparky_config.t
-val capture_snapshot : Room_types.room -> last_event_seq:int -> Room_types.Room_snapshot.t
 
 val write_snapshot_atomic
   :  snap_path:string
   -> Room_types.Room_snapshot.t
   -> unit Deferred.t
 
-val truncate_events_atomic : events_path:string -> unit Deferred.t
 
 val append_event_line
   :  events_path:string
@@ -50,7 +46,6 @@ val append_event_line
 
 val ensure_persisted_initialized : Room_types.manager_state -> Room_types.room -> unit
 val persist_room_snapshot : Room_types.manager_state -> Room_types.room -> unit
-val schedule_debounced_snapshot : Room_types.manager_state -> Room_types.room -> unit
 
 val record_journal_event
   :  Room_types.manager_state
@@ -58,8 +53,6 @@ val record_journal_event
   -> Room_types.Journal_event.payload
   -> unit
 
-val replay_journal_event : Room_types.room -> Room_types.Journal_event.t -> unit
-val quarantine_if_exists : string -> unit Deferred.t
 
 val try_load_room
   :  Room_types.manager_state

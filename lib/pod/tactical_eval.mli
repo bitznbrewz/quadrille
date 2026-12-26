@@ -33,8 +33,6 @@ module Grade : sig
 
   val to_string : t -> string
   val is_legal : t -> bool
-  val is_optimal : t -> bool
-  val is_acceptable_or_better : t -> bool
 end
 
 module Scenario : sig
@@ -45,7 +43,6 @@ module Scenario : sig
   val category : t -> Category.t
   val description : t -> string
   val acting_seat : t -> Seat.t
-  val has_active_pact : t -> bool
 
   (** Build a fresh [Cr_engine.t] for [t], run [Cr_engine.invariant], verify the engine is
       paused at [Needs_decision] for [acting_seat], and verify that at least one legal

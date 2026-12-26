@@ -859,19 +859,19 @@ type player_state =
   ; mutable phase_in_on_visit : (int * phase_return list) list
   ; mutable ignore_next_roll : Seat.t list
   }
-[@@deriving sexp]
+[@@deriving sexp_of]
 
 type combat_damage_stage =
   | Pending_first_strike
   | In_first_strike_priority
   | Pending_regular
   | In_regular_priority
-[@@deriving sexp, equal]
+[@@deriving sexp_of, equal]
 
 type walker_target =
   | Attacked of Ids.Card_instance_id.t
   | Removed_from_combat
-[@@deriving sexp]
+[@@deriving sexp_of]
 
 type combat_state =
   { mutable attackers_declared : bool
@@ -886,7 +886,7 @@ type combat_state =
   ; mutable damage_stage : combat_damage_stage
   ; mutable prevent_all_combat_damage : bool
   }
-[@@deriving sexp]
+[@@deriving sexp_of]
 
 type eval_obj_key =
   { id : Ids.Card_instance_id.t
@@ -905,14 +905,22 @@ type eval_obj_key =
   ; attacking : bool
   ; dealt_damage : bool
   }
-[@@deriving sexp, equal]
+[@@deriving sexp_of, equal]
+
+type eval_gy_card_key =
+  { gy_id : card_id
+  ; gy_timestamp : int
+  ; gy_counters : int Counter_kind.Map.t
+  }
+[@@deriving sexp_of, equal]
 
 type eval_player_key =
   { alive : bool
   ; life : int
   ; hand_size : int
   ; library_size : int
-  ; graveyard_size : int
+  ; graveyard_cards : eval_gy_card_key list
+  ; commander_cast_total : int
   ; dealt_damage : bool
   ; noncombat_damage : int
   ; lost : int
@@ -925,7 +933,7 @@ type eval_player_key =
   ; bearer : (card_id * Timestamp.t) option
   ; rad : int
   }
-[@@deriving sexp, equal]
+[@@deriving sexp_of, equal]
 
 (* Compare recurrences by value. A hash is needed only for the public
    draw event, never to decide whether two game positions are alike. *)
@@ -945,27 +953,28 @@ module Loop : sig
           list
     ; tokens : (Evaluated_characteristics.t * bool) list
     }
-  [@@deriving sexp, equal]
+  [@@deriving sexp_of, equal]
 
   type progress =
     { repetitions : int
     ; minima : int list
     }
-  [@@deriving sexp]
+  [@@deriving sexp_of]
 
-  type guard = card_id * Static_condition.t [@@deriving sexp, equal]
+  type guard = card_id * Static_condition.t [@@deriving sexp_of, equal]
 
   type history =
     { positions : (key * progress) list
     ; closest : (guard * int) list
     }
-  [@@deriving sexp]
+  [@@deriving sexp_of]
 
   val empty : history
 end
 
 type eval_cache_key =
   { active_seat : Seat.t
+  ; creatures_died : int
   ; player_filter_state : eval_player_key list
   ; levels : int Int.Map.t
   ; phase_history : Int.Set.t Int.Map.t
@@ -973,7 +982,28 @@ type eval_cache_key =
   ; effect_states : (int * int * bool) list
   ; objects : eval_obj_key list
   }
-[@@deriving sexp, equal]
+[@@deriving sexp_of, equal]
+
+type eval_cache_entry =
+  { key : eval_cache_key
+  ; map : Evaluated_characteristics.t Ids.Card_instance_id.Map.t
+  ; battlefield_ref : Ids.Card_instance_id.t list
+  ; active_effects_ref : Cr_layers.Continuous_effect.t list
+  ; attacks_ref : Action.Attack_assignment.t list
+  ; in_combat_phase : bool
+  ; seat_indices : int array
+  ; player_hands : Ids.Card_instance_id.t list array
+  ; player_libs : Ids.Card_instance_id.t list array
+  ; player_gys : Ids.Card_instance_id.t list array
+  ; player_gy_objs : (Cr_object.t * eval_gy_card_key) array array
+  ; player_cmd_casts : int Ids.Card_instance_id.Map.t array
+  ; player_keys : eval_player_key array
+  ; obj_refs : Cr_object.t array
+  ; obj_keys : eval_obj_key array
+  ; effect_states : (int * int * bool) array
+  }
+
+val sexp_of_eval_cache_entry : eval_cache_entry -> Sexp.t
 
 type t =
   { game_id : Ids.Game_id.t
@@ -1037,8 +1067,7 @@ type t =
   ; mutable temporary_reveals : (Ids.Card_instance_id.t * Timestamp.t * Card.Visibility.t) list
   ; mutable loop_history : Loop.history
   ; mutable outcome : Event.Game_outcome.t option
-  ; mutable eval_cache :
-      (eval_cache_key * Evaluated_characteristics.t Ids.Card_instance_id.Map.t) option
+  ; mutable eval_cache : eval_cache_entry option
   ; mutable raw_priority_checks : int
   ; mutable auto_passes_compressed : int
   ; mutable prompt_reported : bool
@@ -1088,7 +1117,6 @@ val same_target_object : t -> stack_item -> Action.Target.t -> bool
 val retarget : t -> stack_item -> Action.Target.t option -> stack_item
 val find_obj : t -> Ids.Card_instance_id.t -> Cr_object.t option
 val lookup_def : t -> Card.Oracle_card.t -> Dsl.Card_def.t
-val face_has_type : t -> Card.Oracle_card.t -> Card.Card_type.t -> bool
 val prune_effect_provenance : t -> unit
 val emit : t -> Event.Payload.t -> Ids.Event_seq.t
 val record_rejection : t -> Seat.t -> string -> unit

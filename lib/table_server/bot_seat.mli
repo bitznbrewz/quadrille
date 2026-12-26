@@ -19,7 +19,7 @@ module Sparky_config : sig
     ; http_timeout : Time_ns.Span.t
     ; cooldown : Time_ns.Span.t
     }
-  [@@deriving sexp]
+  [@@deriving sexp_of]
 
   val default
     :  ?host:string
@@ -87,7 +87,7 @@ module Turn_bookkeeping : sig
     ; attacked_this_turn : bool
     ; summoning_sick_ids : int list
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 
   val empty : t
 end

@@ -121,11 +121,6 @@ module Special_pip = struct
     | Two_brid c | Colorless_hybrid c | Phyrexian c -> [ c ]
   ;;
 
-  let is_phyrexian = function
-    | Phyrexian _ | Hybrid_phyrexian _ -> true
-    | Hybrid _ | Two_brid _ | Colorless_hybrid _ -> false
-  ;;
-
   let to_string = function
     | Hybrid (a, b) ->
       if Color.equal a b
@@ -227,8 +222,6 @@ module Cost = struct
 
   let mana_value ?(x = 0) t = cmc t + (Int.max 0 x * Int.max 0 t.x_count)
   let has_x t = t.x_count > 0
-  let phyrexian_count t = List.count t.special_pips ~f:Special_pip.is_phyrexian
-  let has_phyrexian t = phyrexian_count t > 0
 
   let colors t =
     let base =

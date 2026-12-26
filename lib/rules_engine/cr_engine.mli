@@ -192,6 +192,17 @@ module Inspect : sig
   val put_in_hand : t -> owner:Seat.t -> Card.Oracle_card.t -> Cr_object.t
   val put_on_top_of_library : t -> owner:Seat.t -> Card.Oracle_card.t -> Cr_object.t
   val put_in_graveyard : t -> owner:Seat.t -> Card.Oracle_card.t -> Cr_object.t
+
+  (** Atomically replace a graveyard card in place without running intermediate
+      zone-change triggers or replacement rules. *)
+  val replace_in_graveyard
+    :  t
+    -> owner:Seat.t
+    -> remove:Ids.Card_instance_id.t
+    -> Card.Oracle_card.t
+    -> Cr_object.t
+
+  val set_commander_casts : t -> Seat.t -> Ids.Card_instance_id.t -> int -> unit
   val attach_to : t -> attachment_id:Ids.Card_instance_id.t -> target_id:Ids.Card_instance_id.t -> unit
   val add_continuous_effect : t -> Cr_layers.Continuous_effect.t -> unit
   val grant_extra_turn : t -> Seat.t -> unit

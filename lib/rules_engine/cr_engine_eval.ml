@@ -16,10 +16,14 @@ let summoning_sick (obj : Cr_object.t) ev =
   && not (Evaluated_characteristics.has_keyword ev Haste)
 ;;
 
+let is_combat_attack_phase (phase : Phase.t) =
+  match phase with
+  | Declare_attackers | Declare_blockers | Combat_damage | End_combat -> true
+  | _ -> false
+;;
+
 let attacking t id =
-  (match t.phase with
-   | Declare_attackers | Declare_blockers | Combat_damage | End_combat -> true
-   | _ -> false)
+  is_combat_attack_phase t.phase
   && List.exists t.combat.attacks ~f:(fun attack -> Ids.Card_instance_id.equal id attack.attacker)
 ;;
 
@@ -267,6 +271,10 @@ let is_effect_currently_active t (eff : Cr_layers.Continuous_effect.t) =
   | Until_end_of_turn | Until_end_of_turn_or_roll _ | Until_controllers_next_turn -> true
 ;;
 
+let eval_gy_card_key_of_obj (o : Cr_object.t) : eval_gy_card_key =
+  { gy_id = o.id; gy_timestamp = o.timestamp; gy_counters = o.counters }
+;;
+
 let eval_cache_key_now t : eval_cache_key =
   let effect_states =
     List.map t.active_effects ~f:(fun e ->
@@ -296,11 +304,16 @@ let eval_cache_key_now t : eval_cache_key =
           })
   in
   { active_seat = t.active_seat
+  ; creatures_died = t.creatures_died_this_turn
   ; player_filter_state = List.map t.seats ~f:(fun seat ->
       let p = player t seat in
       { alive = p.alive; life = p.life; hand_size = List.length p.hand
       ; library_size = List.length p.library
-      ; graveyard_size = List.length p.graveyard; dealt_damage = p.dealt_damage_this_turn
+      ; graveyard_cards =
+          List.filter_map p.graveyard ~f:(fun id ->
+            Option.map (find_obj t id) ~f:eval_gy_card_key_of_obj)
+      ; commander_cast_total = Map.fold p.commander_casts ~init:0 ~f:(fun ~key:_ ~data n -> n + data)
+      ; dealt_damage = p.dealt_damage_this_turn
       ; noncombat_damage = p.noncombat_damage_dealt_to_opps_this_turn
       ; lost = p.life_lost_this_turn; gained = p.life_gained_this_turn
       ; draws = p.cards_drawn_this_turn; casts = p.spells_cast_this_turn
@@ -340,14 +353,283 @@ let evaluate_objects t objects =
     ~static_effects_for:static_effects_for_object
 ;;
 
+let equal_bearer a b =
+  phys_equal a b
+  ||
+  match a, b with
+  | None, None -> true
+  | Some (id1, ts1), Some (id2, ts2) ->
+    Ids.Card_instance_id.equal id1 id2 && Timestamp.equal ts1 ts2
+  | None, Some _ | Some _, None -> false
+;;
+
+let equal_card_id_opt a b =
+  phys_equal a b
+  ||
+  match a, b with
+  | None, None -> true
+  | Some id1, Some id2 -> Ids.Card_instance_id.equal id1 id2
+  | None, Some _ | Some _, None -> false
+;;
+
+let gy_obj_matches (o : Cr_object.t) (gk : eval_gy_card_key) =
+  Zone.equal o.zone Graveyard
+  && o.timestamp = gk.gy_timestamp
+  && (phys_equal o.counters gk.gy_counters
+      || Counter_kind.Map.equal Int.equal o.counters gk.gy_counters)
+;;
+
+let gy_matches t (p : player_state) (cached_list : Ids.Card_instance_id.t list)
+    (cached_objs : (Cr_object.t * eval_gy_card_key) array)
+  =
+  if phys_equal p.graveyard cached_list
+  then (
+    let n = Array.length cached_objs in
+    let rec loop j =
+      if j >= n
+      then true
+      else (
+        let o, gk = cached_objs.(j) in
+        if gy_obj_matches o gk then loop (j + 1) else false)
+    in
+    loop 0)
+  else (
+    let n = Array.length cached_objs in
+    let rec loop j ids =
+      match ids with
+      | [] -> j = n
+      | id :: rest ->
+        if j >= n
+        then false
+        else (
+          let _, gk = cached_objs.(j) in
+          if not (Ids.Card_instance_id.equal id gk.gy_id)
+          then false
+          else (
+            match find_obj t id with
+            | Some o when gy_obj_matches o gk -> loop (j + 1) rest
+            | _ -> false))
+    in
+    loop 0 p.graveyard)
+;;
+
+let total_commander_casts (p : player_state) =
+  Map.fold p.commander_casts ~init:0 ~f:(fun ~key:_ ~data n -> n + data)
+;;
+
+let eval_cache_matches t (entry : eval_cache_entry) =
+  if not (Seat.equal t.active_seat entry.key.active_seat)
+  then false
+  else if t.creatures_died_this_turn <> entry.key.creatures_died
+  then false
+  else if not (phys_equal t.battlefield entry.battlefield_ref)
+  then false
+  else if not
+            (phys_equal t.permanent_levels entry.key.levels
+             || Int.Map.equal Int.equal t.permanent_levels entry.key.levels)
+  then false
+  else if not
+            (phys_equal t.phased_pairs entry.key.phase_history
+             || Int.Map.equal Int.Set.equal t.phased_pairs entry.key.phase_history)
+  then false
+  else if not
+            (phys_equal t.damage_pairs_this_turn entry.key.damage_history
+             || Int.Map.equal Int.Set.equal t.damage_pairs_this_turn entry.key.damage_history)
+  then false
+  else (
+    (* Check players in-place with zero allocations *)
+    let n_players = Array.length entry.seat_indices in
+    let rec check_players i =
+      if i >= n_players
+      then true
+      else (
+        let p = t.players.(entry.seat_indices.(i)) in
+        let pk = entry.player_keys.(i) in
+        if Bool.equal p.alive pk.alive
+           && p.life = pk.life
+           && Bool.equal p.dealt_damage_this_turn pk.dealt_damage
+           && p.noncombat_damage_dealt_to_opps_this_turn = pk.noncombat_damage
+           && p.life_lost_this_turn = pk.lost
+           && p.life_gained_this_turn = pk.gained
+           && p.cards_drawn_this_turn = pk.draws
+           && p.spells_cast_this_turn = pk.casts
+           && p.instants_sorceries_cast = pk.instants
+           && p.experience_counters = pk.experience
+           && p.visits_this_turn = pk.visits
+           && p.rad_counters = pk.rad
+           && equal_bearer p.ring_bearer pk.bearer
+           && (phys_equal p.hand entry.player_hands.(i) || List.length p.hand = pk.hand_size)
+           && (phys_equal p.library entry.player_libs.(i)
+               || List.length p.library = pk.library_size)
+           && gy_matches t p entry.player_gys.(i) entry.player_gy_objs.(i)
+           && (phys_equal p.commander_casts entry.player_cmd_casts.(i)
+               || total_commander_casts p = pk.commander_cast_total)
+        then check_players (i + 1)
+        else false)
+    in
+    if not (check_players 0)
+    then false
+    else (
+      (* Check active_effects in-place *)
+      let n_eff = Array.length entry.effect_states in
+      let rec check_effects i effs =
+        match effs with
+        | [] -> i = n_eff
+        | e :: rest ->
+          if i >= n_eff
+          then false
+          else (
+            let eid, ets, eact = entry.effect_states.(i) in
+            if e.Cr_layers.Continuous_effect.id = eid
+               && e.timestamp = ets
+               && Bool.equal (is_effect_currently_active t e) eact
+            then check_effects (i + 1) rest
+            else false)
+      in
+      if not (check_effects 0 t.active_effects)
+      then false
+      else (
+        let in_combat = is_combat_attack_phase t.phase in
+        let attacks_same =
+          Bool.equal in_combat entry.in_combat_phase
+          && phys_equal t.combat.attacks entry.attacks_ref
+        in
+        let has_attacks = in_combat && not (List.is_empty t.combat.attacks) in
+        let n_objs = Array.length entry.obj_refs in
+        let rec check_objs i =
+          if i >= n_objs
+          then true
+          else (
+            let o = entry.obj_refs.(i) in
+            let ok = entry.obj_keys.(i) in
+            if Zone.equal o.zone Battlefield
+               && Seat.equal (Cr_object.base_controller o) ok.controller
+               && Seat.equal o.owner ok.owner
+               && Cr_object.layer_timestamp o = ok.timestamp
+               && Bool.equal o.tapped ok.tapped
+               && Bool.equal o.phased_out ok.phased_out
+               && Bool.equal o.suspected ok.suspected
+               && Bool.equal o.prepared ok.prepared
+               && Bool.equal o.attacked_this_turn ok.attacked_this_turn
+               && Bool.equal o.dealt_damage_this_turn ok.dealt_damage
+               && equal_card_id_opt o.attached_to ok.attached_to
+               && equal_card_id_opt o.paired_with ok.paired_with
+               && (phys_equal o.copy_of ok.copy_of
+                   || Option.equal Printed_characteristics.equal o.copy_of ok.copy_of)
+               && (phys_equal o.counters ok.counter_state
+                   || Counter_kind.Map.equal Int.equal o.counters ok.counter_state)
+               && (attacks_same
+                   || Bool.equal
+                        (if has_attacks then attacking t ok.id else false)
+                        ok.attacking)
+            then check_objs (i + 1)
+            else false)
+        in
+        check_objs 0)))
+;;
+
+let build_eval_cache_entry t objects map : eval_cache_entry =
+  let in_combat = is_combat_attack_phase t.phase in
+  let has_attacks = in_combat && not (List.is_empty t.combat.attacks) in
+  let effect_states_list =
+    List.map t.active_effects ~f:(fun e ->
+      e.id, e.timestamp, is_effect_currently_active t e)
+  in
+  let obj_refs = Array.of_list objects in
+  let obj_keys =
+    Array.map obj_refs ~f:(fun (o : Cr_object.t) ->
+      { id = o.id
+      ; controller = Cr_object.base_controller o
+      ; owner = o.owner
+      ; timestamp = Cr_object.layer_timestamp o
+      ; tapped = o.tapped
+      ; phased_out = o.phased_out
+      ; suspected = o.suspected
+      ; prepared = o.prepared
+      ; attacked_this_turn = o.attacked_this_turn
+      ; attached_to = o.attached_to
+      ; copy_of = o.copy_of
+      ; paired_with = o.paired_with
+      ; counter_state = o.counters
+      ; attacking = (if has_attacks then attacking t o.id else false)
+      ; dealt_damage = o.dealt_damage_this_turn
+      })
+  in
+  let seat_indices = Array.of_list_map t.seats ~f:Seat.to_int in
+  let n_seats = Array.length seat_indices in
+  let player_hands = Array.create ~len:n_seats [] in
+  let player_libs = Array.create ~len:n_seats [] in
+  let player_gys = Array.create ~len:n_seats [] in
+  let player_gy_objs = Array.create ~len:n_seats [||] in
+  let player_cmd_casts = Array.create ~len:n_seats Ids.Card_instance_id.Map.empty in
+  let player_keys =
+    Array.init n_seats ~f:(fun i ->
+      let p = t.players.(seat_indices.(i)) in
+      player_hands.(i) <- p.hand;
+      player_libs.(i) <- p.library;
+      player_gys.(i) <- p.graveyard;
+      let gy_pairs =
+        List.filter_map p.graveyard ~f:(fun id ->
+          Option.map (find_obj t id) ~f:(fun o -> o, eval_gy_card_key_of_obj o))
+      in
+      player_gy_objs.(i) <- Array.of_list gy_pairs;
+      player_cmd_casts.(i) <- p.commander_casts;
+      { alive = p.alive
+      ; life = p.life
+      ; hand_size = List.length p.hand
+      ; library_size = List.length p.library
+      ; graveyard_cards = List.map gy_pairs ~f:snd
+      ; commander_cast_total = total_commander_casts p
+      ; dealt_damage = p.dealt_damage_this_turn
+      ; noncombat_damage = p.noncombat_damage_dealt_to_opps_this_turn
+      ; lost = p.life_lost_this_turn
+      ; gained = p.life_gained_this_turn
+      ; draws = p.cards_drawn_this_turn
+      ; casts = p.spells_cast_this_turn
+      ; instants = p.instants_sorceries_cast
+      ; experience = p.experience_counters
+      ; bearer = p.ring_bearer
+      ; visits = p.visits_this_turn
+      ; rad = p.rad_counters
+      })
+  in
+  let key : eval_cache_key =
+    { active_seat = t.active_seat
+    ; creatures_died = t.creatures_died_this_turn
+    ; player_filter_state = Array.to_list player_keys
+    ; levels = t.permanent_levels
+    ; phase_history = t.phased_pairs
+    ; damage_history = t.damage_pairs_this_turn
+    ; effect_states = effect_states_list
+    ; objects = Array.to_list obj_keys
+    }
+  in
+  { key
+  ; map
+  ; battlefield_ref = t.battlefield
+  ; active_effects_ref = t.active_effects
+  ; attacks_ref = t.combat.attacks
+  ; in_combat_phase = in_combat
+  ; seat_indices
+  ; player_hands
+  ; player_libs
+  ; player_gys
+  ; player_gy_objs
+  ; player_cmd_casts
+  ; player_keys
+  ; obj_refs
+  ; obj_keys
+  ; effect_states = Array.of_list effect_states_list
+  }
+;;
+
 let evaluate_battlefield t =
-  let key_now = eval_cache_key_now t in
   match t.eval_cache with
-  | Some (cached_key, cached_map) when equal_eval_cache_key cached_key key_now ->
-    cached_map
+  | Some entry when eval_cache_matches t entry -> entry.map
   | _ ->
-    let result = evaluate_objects t (List.filter_map t.battlefield ~f:(find_obj t)) in
-    t.eval_cache <- Some (key_now, result);
+    let objects = List.filter_map t.battlefield ~f:(find_obj t) in
+    let result = evaluate_objects t objects in
+    t.eval_cache <- Some (build_eval_cache_entry t objects result);
     result
 ;;
 
@@ -449,8 +731,8 @@ let evaluate_entry t (obj : Cr_object.t) =
   Map.find_exn (evaluate_objects t objects) obj.id
 ;;
 
-let has_active_static t ?controller (pred : Dsl.Static_def.t -> bool) =
-  let eval = evaluate_battlefield t in
+let has_active_static t ?eval ?controller (pred : Dsl.Static_def.t -> bool) =
+  let eval = match eval with Some e -> e | None -> evaluate_battlefield t in
   List.exists t.battlefield ~f:(fun id ->
     match find_obj t id, Map.find eval id with
     | Some obj, Some ev when (not obj.phased_out) && not ev.abilities_removed ->
@@ -530,8 +812,8 @@ let has_play_permission t seat obj =
 (* CR 614–616 Replacement Effect Collection *)
 (* ========================================================================= *)
 
-let collect_replacement_rules t ?entrant ?(return_commander = false) () : Cr_replacement.Rule.t list =
-  let eval = evaluate_battlefield t in
+let collect_replacement_rules t ?eval ?entrant ?(return_commander = false) () : Cr_replacement.Rule.t list =
+  let eval = match eval with Some e -> e | None -> evaluate_battlefield t in
   let rules = ref [] in
   let rid = ref 1 in
   let add label kind =
@@ -664,8 +946,7 @@ let chosen_color (obj : Cr_object.t) =
   Option.bind obj.chosen_mode ~f:(List.nth Card.Color.all)
 ;;
 
-let opponent_land_colors t seat =
-  let eval = evaluate_battlefield t in
+let opponent_land_colors t ~eval seat =
   let own = ref [] and opposing = ref [] and mirrors_own = ref false in
   List.iter t.battlefield ~f:(fun id ->
     match find_obj t id, Map.find eval id with
@@ -740,26 +1021,27 @@ let counter_mana_ability ?(tap = false) (def : Dsl.Card_def.t) =
     | _ -> None)
 ;;
 
-let adjusted_life_gain t seat amount =
+let adjusted_life_gain ?eval t seat amount =
   let p = player t seat in
   if not p.alive || amount <= 0 || p.cant_gain_life_this_turn then 0
   else (
-    let rules = collect_replacement_rules t () in
+    let rules = collect_replacement_rules t ?eval () in
     match Cr_replacement.apply ~rules (Gain_life { seat; amount }) with
     | Proceed { event = Gain_life { amount; _ }; _ } -> Int.max 0 amount
     | _ -> 0)
 ;;
 
-let mana_source_has_lifelink t id =
-  Option.exists (Map.find (evaluate_battlefield t) id) ~f:(fun ev ->
+let mana_source_has_lifelink ?eval t id =
+  let eval = match eval with Some e -> e | None -> evaluate_battlefield t in
+  Option.exists (Map.find eval id) ~f:(fun ev ->
     Evaluated_characteristics.has_keyword ev Lifelink)
 ;;
 
 (* CR 120.3f, 614. Mana damage can cause a net gain or loss before
    costs are paid. Use the same replacements as the actual life event. *)
-let mana_damage_loss t seat id amount =
+let mana_damage_loss ?eval t seat id amount =
   if (player t seat).protected_until_next_turn then 0
-  else if mana_source_has_lifelink t id then amount - adjusted_life_gain t seat amount
+  else if mana_source_has_lifelink ?eval t id then amount - adjusted_life_gain ?eval t seat amount
   else amount
 ;;
 
@@ -881,7 +1163,16 @@ let with_triggered_mana modes bonus =
       | mode -> [ mode ])
 ;;
 
+let basic_land_bit = function
+  | Basic_land_type.Plains -> 1 lsl 0
+  | Island -> 1 lsl 1
+  | Swamp -> 1 lsl 2
+  | Mountain -> 1 lsl 3
+  | Forest -> 1 lsl 4
+;;
+
 let untapped_mana_sources
+  ?eval
   ?paying_for
   ?(exclude_ids = Ids.Card_instance_id.Set.empty)
   ?(assume_tapped = Ids.Card_instance_id.Set.empty)
@@ -890,29 +1181,33 @@ let untapped_mana_sources
   seat
   : Cr_mana.Mana_source.t list
   =
-  let eval = evaluate_battlefield t in
+  let eval = match eval with Some e -> e | None -> evaluate_battlefield t in
   let p = player t seat in
-  let has_urza =
-    has_active_static t ~controller:seat (function
-      | Special Urza_artifacts_tap_for_blue -> true
-      | _ -> false)
-  in
-  let own_basic_types =
-    Map.fold eval ~init:[] ~f:(fun ~key:_ ~data:ev acc ->
-      if Seat.equal ev.controller seat
-      then
-        List.filter_map ev.subtypes ~f:(function
-          | Subtype.Basic blt -> Some blt
-          | _ -> None)
-        @ acc
-      else acc)
-  in
-  let controls_basic blt = List.mem own_basic_types blt ~equal:Basic_land_type.equal in
-  let controls_artifact =
-    Map.exists eval ~f:(fun ev ->
-      Seat.equal ev.controller seat && Evaluated_characteristics.is_artifact ev)
-  in
-  let opp_colors = lazy (opponent_land_colors t seat) in
+  let has_urza = ref false in
+  let controls_artifact = ref false in
+  let own_basic_mask = ref 0 in
+  List.iter t.battlefield ~f:(fun id ->
+    match find_obj t id, Map.find eval id with
+    | Some obj, Some ev when (not obj.phased_out) && Seat.equal ev.controller seat ->
+      if Evaluated_characteristics.is_artifact ev then controls_artifact := true;
+      List.iter ev.subtypes ~f:(function
+        | Subtype.Basic blt -> own_basic_mask := !own_basic_mask lor basic_land_bit blt
+        | _ -> ());
+      if (not !has_urza) && not ev.abilities_removed
+      then (
+        match (active_rules t ev).statics with
+        | [] -> ()
+        | statics ->
+          if List.exists statics ~f:(function
+               | Special Urza_artifacts_tap_for_blue -> true
+               | _ -> false)
+          then has_urza := true)
+    | _ -> ());
+  let has_urza = !has_urza in
+  let controls_artifact = !controls_artifact in
+  let own_basic_mask = !own_basic_mask in
+  let controls_basic blt = own_basic_mask land basic_land_bit blt <> 0 in
+  let opp_colors = lazy (opponent_land_colors t ~eval seat) in
   List.filter_map t.battlefield ~f:(fun id ->
     if Set.mem exclude_ids id
     then None
@@ -1304,8 +1599,9 @@ let protection_allows t ~eval source (ev : Evaluated_characteristics.t) =
 ;;
 
 let matches_permanent t ~caster ?source spec obj ev =
-  let ctx = filter_context t ~eval:(evaluate_battlefield t) ~controller:caster ?source in
-  protection_allows t ~eval:(evaluate_battlefield t) source ev
+  let eval = evaluate_battlefield t in
+  let ctx = filter_context t ~eval ~controller:caster ?source in
+  protection_allows t ~eval source ev
   && Eval_filter.matches ctx (permanent_filter spec) obj ev
 ;;
 

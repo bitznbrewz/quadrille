@@ -87,15 +87,12 @@ val init_solitaire
 val player : t -> Player_id.t -> Player.t @@ portable
 val active_player_state : t -> Player.t @@ portable
 val update_player : t -> Player_id.t -> f:(Player.t -> Player.t) @ local -> t @@ portable
-val player_permanents : t -> Player_id.t -> Permanent.t list @@ portable
 val player_lands : t -> Player_id.t -> Permanent.t list @@ portable
-val max_lands_per_turn : t -> Player_id.t -> int @@ portable
 val can_play_land : t -> Player_id.t -> bool @@ portable
 val commander_on_battlefield : t -> Player_id.t -> bool @@ portable
 
 (** {2 Library and hand operations} *)
 
-val shuffle_library : t -> Player_id.t -> t @@ portable
 val draw_one : t -> Player_id.t -> t @@ portable
 val draw_cards : t -> Player_id.t -> int -> t @@ portable
 val return_hand_to_library_and_shuffle : t -> Player_id.t -> t @@ portable

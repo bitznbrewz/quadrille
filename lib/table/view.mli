@@ -21,7 +21,7 @@ module Visible_object : sig
     ; zone : Zone.t
     ; tapped : bool
     ; prepared_spell : string option
-    ; rules_status : Quadrille_core.Rules_view.object_status option [@yojson.default None] [@sexp.default None]
+    ; rules_status : Quadrille_core.Rules_view.object_status option [@yojson.default None]
     ; does_not_untap : bool
     ; face_down : bool
     ; active_face : int
@@ -37,7 +37,7 @@ module Visible_object : sig
     ; revealed_to_all : bool
     ; revealed_to_seats : Seat.t list
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Visible_stack_item : sig
@@ -50,7 +50,7 @@ module Visible_stack_item : sig
     ; label : string
     ; targets : Target.t list
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Library_peek_card : sig
@@ -58,7 +58,7 @@ module Library_peek_card : sig
     { index : int
     ; card : Card_ref.t
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Library_view : sig
@@ -68,7 +68,7 @@ module Library_view : sig
     ; is_full_search : bool
     ; cards : Library_peek_card.t list
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 module Player_view : sig
@@ -79,8 +79,8 @@ module Player_view : sig
     ; commander_damage : Commander_damage_entry.t list
     ; counters : Counter_map.t
     ; commander_casts : Commander_cast_entry.t list
-    ; emblems : string list [@default []] [@sexp.default []]
-    ; rules_status : Quadrille_core.Rules_view.player_status option [@yojson.default None] [@sexp.default None]
+    ; emblems : string list [@yojson.default []]
+    ; rules_status : Quadrille_core.Rules_view.player_status option [@yojson.default None]
     ; auto_pass : Auto_pass.t
     ; mulligan_count : int
     ; library_count : int
@@ -94,7 +94,7 @@ module Player_view : sig
     ; exile : Visible_object.t list
     ; command : Visible_object.t list
     }
-  [@@deriving sexp, compare, equal, yojson]
+  [@@deriving sexp_of, compare, equal, yojson]
 end
 
 type t =
@@ -112,7 +112,7 @@ type t =
   ; castable_ids : int list
   ; alerts : string list
   }
-[@@deriving sexp, compare, equal, yojson]
+[@@deriving sexp_of, compare, equal, yojson]
 
 module Card_catalog : sig
   (** Per-room monotonic card interning table mapping canonical [Card_ref.t] values

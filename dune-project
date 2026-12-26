@@ -36,6 +36,7 @@
   core
   core_unix
   cryptokit
+  parsexp
   ppx_jane
   ppx_yojson_conv
   ppx_yojson_conv_lib

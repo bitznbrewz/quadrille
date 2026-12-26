@@ -71,7 +71,6 @@ module Mana_source : sig
   val treasure_source : Ids.Card_instance_id.t -> t
   val signet_source : Ids.Card_instance_id.t -> name:string -> Card.Color.t -> Card.Color.t -> t
   val filter_land_source : Ids.Card_instance_id.t -> name:string -> Card.Color.t -> Card.Color.t -> t
-  val max_mana_output : t -> int
 end
 
 module Source_activation : sig

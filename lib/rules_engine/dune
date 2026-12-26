@@ -4,6 +4,15 @@
  (private_modules
   printed_land_types
   partner_abilities
+  cr_dsl_types
+  cr_cards_permanents
+  cr_cards_creatures
+  cr_cards_spells
+  cr_cards_guilds
+  cr_cards_investigation
+  cr_cards_spellcraft
+  cr_cards_circus
+  cr_cards_clash
   cr_engine_state
   cr_engine_eval
   cr_engine_zones
