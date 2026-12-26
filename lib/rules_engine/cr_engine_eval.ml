@@ -300,11 +300,14 @@ let eval_cache_key_now t : eval_cache_key =
           })
   in
   { active_seat = t.active_seat
+  ; creatures_died = t.creatures_died_this_turn
   ; player_filter_state = List.map t.seats ~f:(fun seat ->
       let p = player t seat in
       { alive = p.alive; life = p.life; hand_size = List.length p.hand
       ; library_size = List.length p.library
-      ; graveyard_size = List.length p.graveyard; dealt_damage = p.dealt_damage_this_turn
+      ; graveyard_cards = p.graveyard
+      ; commander_cast_total = Map.fold p.commander_casts ~init:0 ~f:(fun ~key:_ ~data n -> n + data)
+      ; dealt_damage = p.dealt_damage_this_turn
       ; noncombat_damage = p.noncombat_damage_dealt_to_opps_this_turn
       ; lost = p.life_lost_this_turn; gained = p.life_gained_this_turn
       ; draws = p.cards_drawn_this_turn; casts = p.spells_cast_this_turn
@@ -363,8 +366,14 @@ let equal_card_id_opt a b =
   | None, Some _ | Some _, None -> false
 ;;
 
+let total_commander_casts (p : player_state) =
+  Map.fold p.commander_casts ~init:0 ~f:(fun ~key:_ ~data n -> n + data)
+;;
+
 let eval_cache_matches t (entry : eval_cache_entry) =
   if not (Seat.equal t.active_seat entry.key.active_seat)
+  then false
+  else if t.creatures_died_this_turn <> entry.key.creatures_died
   then false
   else if not (phys_equal t.battlefield entry.battlefield_ref)
   then false
@@ -406,7 +415,9 @@ let eval_cache_matches t (entry : eval_cache_entry) =
            && (phys_equal p.library entry.player_libs.(i)
                || List.length p.library = pk.library_size)
            && (phys_equal p.graveyard entry.player_gys.(i)
-               || List.length p.graveyard = pk.graveyard_size)
+               || List.equal Ids.Card_instance_id.equal p.graveyard pk.graveyard_cards)
+           && (phys_equal p.commander_casts entry.player_cmd_casts.(i)
+               || total_commander_casts p = pk.commander_cast_total)
         then check_players (i + 1)
         else false)
     in
@@ -503,17 +514,20 @@ let build_eval_cache_entry t objects map : eval_cache_entry =
   let player_hands = Array.create ~len:n_seats [] in
   let player_libs = Array.create ~len:n_seats [] in
   let player_gys = Array.create ~len:n_seats [] in
+  let player_cmd_casts = Array.create ~len:n_seats Ids.Card_instance_id.Map.empty in
   let player_keys =
     Array.init n_seats ~f:(fun i ->
       let p = t.players.(seat_indices.(i)) in
       player_hands.(i) <- p.hand;
       player_libs.(i) <- p.library;
       player_gys.(i) <- p.graveyard;
+      player_cmd_casts.(i) <- p.commander_casts;
       { alive = p.alive
       ; life = p.life
       ; hand_size = List.length p.hand
       ; library_size = List.length p.library
-      ; graveyard_size = List.length p.graveyard
+      ; graveyard_cards = p.graveyard
+      ; commander_cast_total = total_commander_casts p
       ; dealt_damage = p.dealt_damage_this_turn
       ; noncombat_damage = p.noncombat_damage_dealt_to_opps_this_turn
       ; lost = p.life_lost_this_turn
@@ -529,6 +543,7 @@ let build_eval_cache_entry t objects map : eval_cache_entry =
   in
   let key : eval_cache_key =
     { active_seat = t.active_seat
+    ; creatures_died = t.creatures_died_this_turn
     ; player_filter_state = Array.to_list player_keys
     ; levels = t.permanent_levels
     ; phase_history = t.phased_pairs
@@ -547,6 +562,7 @@ let build_eval_cache_entry t objects map : eval_cache_entry =
   ; player_hands
   ; player_libs
   ; player_gys
+  ; player_cmd_casts
   ; player_keys
   ; obj_refs
   ; obj_keys

@@ -55,8 +55,9 @@ let _ = Cr_card_dsl.Static_def.Replace_tokens
 let read_object (o : Cr_object.t) : Printed_characteristics.t = o.printed
 let read_evaluated (e : Evaluated_characteristics.t) = e.types, e.subtypes, e.power, e.keywords
 """)
-    # Require working encoders AND decoders, including nested frames. A sexp_of
-    # annotation by itself would not guarantee a resumable representation.
+    # Require working encoders AND decoders, including nested frames and
+    # generic suspended-state containers. A sexp_of annotation by itself
+    # would not guarantee a resumable representation.
     check(path, """
 module State = Quadrille_rules__Cr_engine_state
 let resume (c : State.choice_continuation) : State.choice_continuation =
@@ -65,6 +66,14 @@ let step (s : State.step_frame) : State.step_frame =
   State.step_frame_of_sexp (State.sexp_of_step_frame s)
 let context (r : State.resolution_context) : State.resolution_context =
   State.resolution_context_of_sexp (State.sexp_of_resolution_context r)
+let delayed (d : State.Delayed_trigger.t) : State.Delayed_trigger.t =
+  State.Delayed_trigger.t_of_sexp (State.Delayed_trigger.sexp_of_t d)
+let perm (p : State.Play_permission.t) : State.Play_permission.t =
+  State.Play_permission.t_of_sexp (State.Play_permission.sexp_of_t p)
+let batch (b : State.trigger_batch) : State.trigger_batch =
+  State.trigger_batch_of_sexp (State.sexp_of_trigger_batch b)
+let phase (pr : State.phase_return) : State.phase_return =
+  State.phase_return_of_sexp (State.sexp_of_phase_return pr)
 let pending (s : State.t) : State.step_frame list = s.pending_steps
 """)
     check(path, "let _ = Quadrille_rules__Cr_engine_state.after_choice", "Unbound value")

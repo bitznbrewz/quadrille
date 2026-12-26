@@ -94,11 +94,11 @@ let lookup_in_extra (extra_defs : Card_def.t String.Map.t) (name : string)
   if Map.is_empty extra_defs
   then None
   else (
-    match Map.find extra_defs name with
+    let norm = normalize_name name in
+    match Map.find extra_defs norm with
     | Some _ as hit -> hit
     | None ->
-      let norm = normalize_name name in
-      (match Map.find extra_defs norm with
+      (match Map.find extra_defs name with
        | Some _ as hit -> hit
        | None ->
          let front = front_face_name name in

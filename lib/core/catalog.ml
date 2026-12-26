@@ -643,8 +643,18 @@ let load_sexp_file ?base path =
         }
     in
     In_channel.with_file path ~f:(fun ic ->
-      let lexbuf = Lexing.from_channel ic in
-      Sexp.scan_iter_sexps lexbuf ~f:(fun sexp -> add tbl (Entry.t_of_sexp sexp)));
+      let state =
+        Parsexp.Eager.State.create ~no_sexp_is_error:false (fun _state sexp ->
+          add tbl (Entry.t_of_sexp sexp))
+      in
+      let buf = Bytes.create 65536 in
+      let rec loop stack =
+        let n = In_channel.input ic ~buf ~pos:0 ~len:(Bytes.length buf) in
+        if n = 0
+        then Parsexp.Eager.feed_eoi state stack
+        else loop (Parsexp.Eager.feed_subbytes state buf ~pos:0 ~len:n stack)
+      in
+      loop Parsexp.Eager.Stack.empty);
     tbl)
   |> Or_error.tag_s ~tag:[%message "loading sexp catalog" (path : string)]
 ;;

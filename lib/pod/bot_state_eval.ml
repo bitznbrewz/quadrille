@@ -212,8 +212,10 @@ let empty_oracle_text_info : oracle_text_info =
   }
 ;;
 
-(* Bounded deterministic memo table for pure static oracle-text analysis. *)
-let oracle_text_cache : oracle_text_info String.Table.t = String.Table.create ~size:512 ()
+(* Lock-free, bounded, multicore-safe memo table for pure static oracle-text analysis. *)
+let oracle_text_cache : oracle_text_info String.Map.t Atomic.t =
+  Atomic.make String.Map.empty
+;;
 
 let compute_oracle_text_info (raw : string) : oracle_text_info =
   if String.is_empty raw
@@ -268,12 +270,19 @@ let analyze_oracle_text (raw : string) : oracle_text_info =
   if String.is_empty raw
   then empty_oracle_text_info
   else (
-    match Hashtbl.find oracle_text_cache raw with
+    let cur = Atomic.get oracle_text_cache in
+    match Map.find cur raw with
     | Some info -> info
     | None ->
-      if Hashtbl.length oracle_text_cache >= 4096 then Hashtbl.clear oracle_text_cache;
       let info = compute_oracle_text_info raw in
-      Hashtbl.set oracle_text_cache ~key:raw ~data:info;
+      let next =
+        if Map.length cur >= 4096
+        then String.Map.singleton raw info
+        else Map.set cur ~key:raw ~data:info
+      in
+      let _ =
+        Atomic.compare_and_set oracle_text_cache ~if_phys_equal_to:cur ~replace_with:next
+      in
       info)
 ;;
 

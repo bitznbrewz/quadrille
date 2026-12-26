@@ -2057,3 +2057,88 @@ let%expect_test "Playtest recheck regressions: conditional evaluated_mana never 
   [%expect
     {| recheck_regressions: no_swamp_ok=true with_swamp_ok=true eval_exact=true keep_exact=true bot_exact=true stepped_multi=true batch_fast=true |}]
 ;;
+
+let%expect_test "Bot_mulligan payment equivalence, source order, and playgroup bottoming regression" =
+  let mk_dual name c1 c2 : Card.Oracle_card.t =
+    { name
+    ; mana_cost = Card.Mana_cost.zero
+    ; types = [ Land ]
+    ; is_legendary = false
+    ; color_identity = [ c1; c2 ]
+    ; oracle_text =
+        sprintf "{T}: Add {%s} or {%s}." (Card.Color.to_symbol c1) (Card.Color.to_symbol c2)
+    ; power = None
+    ; toughness = None
+    ; keywords = []
+    ; effect_spec = Basic_or_dual_land [ c1; c2 ]
+    }
+  in
+  let ur = mk_dual "Volcanic Island" U R in
+  let forest = make_land ~col:G "Forest" in
+  let island = make_land ~col:U "Island" in
+  let mountain = make_land ~col:R "Mountain" in
+  let check label sources cost followup =
+    let fast_ids, ref_ids, fast_fu, ref_fu =
+      Bot_mulligan.For_testing.check_payment_equivalence ~followup sources cost
+    in
+    assert ([%equal: int list option] fast_ids ref_ids);
+    assert (Bool.equal fast_fu ref_fu);
+    printf
+      "%s: ids_match=%b fu_match=%b fu=%b\n"
+      label
+      ([%equal: int list option] fast_ids ref_ids)
+      (Bool.equal fast_fu ref_fu)
+      fast_fu
+  in
+  (* Ambiguous generic tie: [UR, G, U] paying {1}{R} must match Cr_mana.solve_payment *)
+  check "ur_g_u_for_1R_then_U" [ ur; forest; island ] (Card.Mana_cost.make ~generic:1 [ R ]) (Card.Mana_cost.make [ U ]);
+  check "ur_g_u_for_1R_then_G" [ ur; forest; island ] (Card.Mana_cost.make ~generic:1 [ R ]) (Card.Mana_cost.make [ G ]);
+  check "ur_u_g_for_1R_then_U" [ ur; island; forest ] (Card.Mana_cost.make ~generic:1 [ R ]) (Card.Mana_cost.make [ U ]);
+  (* On-curve all-sources-tapped fast path *)
+  check "on_curve_UR" [ mountain; island ] (Card.Mana_cost.make ~generic:1 [ R ]) (Card.Mana_cost.make [ U ]);
+  (* Strict gap: mono [R] + mono [G] beats [UR] for {1}{R} *)
+  check "strict_gap_1R" [ ur; mountain; forest ] (Card.Mana_cost.make ~generic:1 [ R ]) (Card.Mana_cost.make [ U ]);
+  (* Playgroup game 952 / seed 7 / seat 2 / 2 mulligans / 4 keep rollouts regression *)
+  let pod = Deck.load_pod_json "../../data/playgroup_pod.json" |> Result.ok_or_failwith in
+  let _, seat2_deck = List.nth_exn pod 2 in
+  let eng =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 952)
+      ~seed:7
+      ~opening_mulligans:true
+      ~decks:pod
+      ()
+    |> Result.ok_or_failwith
+  in
+  let _ = advance_to_decision eng in
+  let view = Cr_engine.project_for_seat eng Seat_2 in
+  let hand_card_ids = List.map view.my_hand ~f:(fun c -> c.instance_id) in
+  let cfg = { Bot_mulligan.Config.default with keep_rollouts = 4 } in
+  let eval =
+    Bot_mulligan.evaluate_opening_hand
+      ~config:cfg
+      ~known_deck:seat2_deck.mainboard
+      ~next_mulligan_free:false
+      view
+      ~mulligans_taken:2
+      ~bottom_if_keep:1
+      ~can_mulligan:false
+      ~hand_card_ids
+  in
+  let bottomed_names =
+    List.map eval.best_bottom_indices ~f:(fun i -> (List.nth_exn view.my_hand i).oracle.name)
+  in
+  printf
+    "playgroup_952_s7_seat2: bottom_indices=%s bottomed=%s\n"
+    (Sexp.to_string [%sexp (eval.best_bottom_indices : int list)])
+    (String.concat ~sep:"," bottomed_names);
+  [%expect
+    {|
+    ur_g_u_for_1R_then_U: ids_match=true fu_match=true fu=false
+    ur_g_u_for_1R_then_G: ids_match=true fu_match=true fu=true
+    ur_u_g_for_1R_then_U: ids_match=true fu_match=true fu=false
+    on_curve_UR: ids_match=true fu_match=true fu=false
+    strict_gap_1R: ids_match=true fu_match=true fu=true
+    playgroup_952_s7_seat2: bottom_indices=(5) bottomed=Island
+    |}]
+;;

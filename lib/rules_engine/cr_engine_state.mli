@@ -154,7 +154,7 @@ module Delayed_trigger : sig
     ; source_zone : Zone.t option
     ; trigger : pending_trigger
     }
-  [@@deriving sexp_of]
+  [@@deriving sexp]
 end
 
 (* A grant to one object is tied to its visit to the zone (CR 400.7).
@@ -165,7 +165,7 @@ module Play_permission : sig
     | On_adventure
     | Flashback of Cr_mana_cost.t
     | Foretold of Cr_mana_cost.t
-  [@@deriving sexp_of, compare, equal]
+  [@@deriving sexp, compare, equal]
 
   type scope =
     | One of Ids.Card_instance_id.t * Timestamp.t
@@ -176,7 +176,7 @@ module Play_permission : sig
         ; x : int option
         ; trigger_amount : int
         }
-  [@@deriving sexp_of]
+  [@@deriving sexp]
 
   type t =
     { player : Seat.t
@@ -188,7 +188,7 @@ module Play_permission : sig
     ; free_cast : bool
     ; stack_exit : Cr_object.stack_exit
     }
-  [@@deriving sexp_of]
+  [@@deriving sexp]
 end
 
 (* Keep unplaced triggers separate from triggers created by announcing
@@ -196,7 +196,7 @@ end
 type trigger_batch =
   | Order_triggers of pending_trigger list
   | Place_triggers of pending_trigger list
-[@@deriving sexp_of]
+[@@deriving sexp]
 
 type payment_option =
   | Choose_recipient of Seat.t
@@ -804,7 +804,7 @@ end
 (* CR 702.26g-i. Only a direct return is scheduled. Its indirect
    attachments follow it if that same object actually phases in. *)
 type phase_return = Phase_in of Ids.Card_instance_id.t * Timestamp.t * phase_return list
-[@@deriving sexp_of]
+[@@deriving sexp]
 
 type player_state =
   { deck_name : string
@@ -912,7 +912,8 @@ type eval_player_key =
   ; life : int
   ; hand_size : int
   ; library_size : int
-  ; graveyard_size : int
+  ; graveyard_cards : card_id list
+  ; commander_cast_total : int
   ; dealt_damage : bool
   ; noncombat_damage : int
   ; lost : int
@@ -966,6 +967,7 @@ end
 
 type eval_cache_key =
   { active_seat : Seat.t
+  ; creatures_died : int
   ; player_filter_state : eval_player_key list
   ; levels : int Int.Map.t
   ; phase_history : Int.Set.t Int.Map.t
@@ -986,6 +988,7 @@ type eval_cache_entry =
   ; player_hands : Ids.Card_instance_id.t list array
   ; player_libs : Ids.Card_instance_id.t list array
   ; player_gys : Ids.Card_instance_id.t list array
+  ; player_cmd_casts : int Ids.Card_instance_id.Map.t array
   ; player_keys : eval_player_key array
   ; obj_refs : Cr_object.t array
   ; obj_keys : eval_obj_key array

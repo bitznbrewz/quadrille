@@ -538,7 +538,14 @@ let object_status_with_eval
   else Some { attraction_lights; midway; ring_bearer; class_level; foretold; suspended }
 ;;
 
-let object_status t obj = object_status_with_eval t ~eval:(evaluate_battlefield t) obj
+let object_status t (obj : Cr_object.t) =
+  let eval =
+    if Zone.equal obj.zone Battlefield
+    then evaluate_battlefield t
+    else Ids.Card_instance_id.Map.empty
+  in
+  object_status_with_eval t ~eval obj
+;;
 
 let player_status_with_eval t ~eval seat : Quadrille_core.Rules_view.player_status option =
   let p = player t seat in

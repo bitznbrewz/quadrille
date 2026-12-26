@@ -235,11 +235,27 @@ let permanent_can_tap_now (perm : Permanent.t) =
 let permanent_can_tap_for_mana (perm : Permanent.t) =
   permanent_can_tap_now perm && Card.is_mana_producer perm.card
 
+let perm_has_choice_mana (perm : Permanent.t) =
+  List.exists perm.card.abilities ~f:(function
+      | Card.Ability.Mana_producer { produces = Mana.Production.Choice _; amount }
+        when amount > 0 ->
+          true
+      | _ -> false)
+
 let add_permanent_mana pool (perm : Permanent.t) =
-  List.fold perm.card.abilities ~init:pool ~f:(fun pool -> function
-      | Card.Ability.Mana_producer { produces; amount } ->
-          Mana.Pool.add ~amount produces pool
-      | _ -> pool)
+  if perm_has_choice_mana perm then
+    let perm_pool =
+      List.fold perm.card.abilities ~init:Mana.Pool.empty ~f:(fun acc -> function
+          | Card.Ability.Mana_producer { produces; amount } ->
+              Mana.Pool.add ~amount produces acc
+          | _ -> acc)
+    in
+    Mana.Pool.merge pool perm_pool
+  else
+    List.fold perm.card.abilities ~init:pool ~f:(fun pool -> function
+        | Card.Ability.Mana_producer { produces; amount } ->
+            Mana.Pool.add ~amount produces pool
+        | _ -> pool)
 
 let potential_mana_pool state pid =
   let p = player state pid in

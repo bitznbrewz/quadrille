@@ -1337,3 +1337,39 @@ let%test_unit "Boilerworks returns the tapped land and cannot float mana from it
     assert (Mana.Pool.can_pay pool (Mana.Cost.of_string_exn "{U}"));
     assert (not (Mana.Pool.can_pay pool (Mana.Cost.of_string_exn "{R}"))))
 ;;
+
+let%test_unit "goldfish choice-mana tapping preserves pool precedence for follow-up spells" =
+  let ub_dual =
+    Card.make ~name:"UB Dual" ~card_types:[ Land ]
+      ~abilities:[ Mana_producer { produces = Choice [ Blue; Black ]; amount = 1 } ] ()
+  in
+  let ur_dual_2 =
+    Card.make ~name:"UR Double" ~card_types:[ Land ]
+      ~abilities:[ Mana_producer { produces = Choice [ Blue; Red ]; amount = 2 } ] ()
+  in
+  let spell_1u =
+    Card.make ~name:"Spell 1U" ~mana_cost:(Mana.Cost.of_string_exn "{1}{U}")
+      ~card_types:[ Sorcery ] ()
+  in
+  let spell_r =
+    Card.make ~name:"Spell R" ~mana_cost:(Mana.Cost.of_string_exn "{R}")
+      ~card_types:[ Sorcery ] ()
+  in
+  let deck : Deck.t =
+    { name = "Choice precedence"
+    ; commander = Card.make ~name:"Cmdr" ~card_types:[ Creature ] ()
+    ; mainboard = [ ub_dual; ur_dual_2; spell_1u; spell_r ]
+    ; warnings = []
+    }
+  in
+  let st = Game_state.init_solitaire ~seed:1 deck in
+  let st = Game_state.enter_battlefield ~tapped_override:false st 0 ub_dual in
+  let st = Game_state.enter_battlefield ~tapped_override:false st 0 ur_dual_2 in
+  let st =
+    Game_state.update_player st 0 ~f:(fun p -> { p with hand = [ spell_1u; spell_r ] })
+  in
+  let st = Game_state.cast_from_hand st 0 0 |> Option.value_exn in
+  (* Paying {1}{U} must spend the earlier UB dual + one UR mana, leaving one {U}/{R} floating
+     so the follow-up {R} spell remains castable. *)
+  assert (Option.is_some (Game_state.cast_from_hand st 0 0))
+;;

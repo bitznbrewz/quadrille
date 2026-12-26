@@ -1447,6 +1447,19 @@ Commander: Aesi, Tyrant of Gyre Strait
     |}]
 ;;
 
+let%test_unit "Catalog.load_sexp_file rejects invalid Parsexp string escapes" =
+  let check_invalid payload =
+    let path = Stdlib.Filename.temp_file "quadrille_bad_cat_" ".sexp" in
+    Exn.protect
+      ~finally:(fun () -> Stdlib.Sys.remove path)
+      ~f:(fun () ->
+        Out_channel.write_all path ~data:payload;
+        assert (Or_error.is_error (Catalog.load_sexp_file path)))
+  in
+  check_invalid {|((name "Test\xQZ") (card_types (Creature)))|};
+  check_invalid {|((name "Test\12") (card_types (Creature)))|}
+;;
+
 let%expect_test "Mana review2 regressions: Choice normalization, parser nits, and expanded property/differential tests" =
   let open Mana in
   (* 1. Exact duplicate-colour Choice counterexample from review *)
