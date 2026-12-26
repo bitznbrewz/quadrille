@@ -576,18 +576,24 @@ let empty () =
 ;;
 
 let add t (entry : Entry.t) =
-  let entry = { entry with subtypes = Card_metadata.Type_line.normalize_subtypes entry.subtypes } in
+  let entry =
+    if List.is_empty entry.subtypes
+    then entry
+    else { entry with subtypes = Card_metadata.Type_line.normalize_subtypes entry.subtypes }
+  in
   let exact = String.strip entry.name in
-  let front = Card_metadata.front_face_name exact in
   Hashtbl.set t.by_exact ~key:exact ~data:entry;
-  Hashtbl.set t.by_front ~key:front ~data:entry
+  if String.contains exact '/'
+  then (
+    let front = Card_metadata.front_face_name exact in
+    if not (String.equal front exact) then Hashtbl.set t.by_front ~key:front ~data:entry)
 ;;
 
 let of_entries entries =
   let size = Int.max 64 (List.length entries) in
   let t =
     { by_exact = String.Caseless.Table.create ~size ()
-    ; by_front = String.Caseless.Table.create ~size ()
+    ; by_front = String.Caseless.Table.create ~size:(Int.min size 256) ()
     }
   in
   List.iter entries ~f:(add t);
@@ -628,17 +634,17 @@ let all_entries t =
 
 let load_sexp_file ?base path =
   Or_error.try_with (fun () ->
-    let entries = Sexp.load_sexps_conv_exn path Entry.t_of_sexp in
     let tbl =
       match base with
       | Some b -> copy b
       | None ->
-        let sz = Int.max 256 (List.length entries) in
-        { by_exact = String.Caseless.Table.create ~size:sz ()
-        ; by_front = String.Caseless.Table.create ~size:sz ()
+        { by_exact = String.Caseless.Table.create ~size:16384 ()
+        ; by_front = String.Caseless.Table.create ~size:512 ()
         }
     in
-    List.iter entries ~f:(add tbl);
+    In_channel.with_file path ~f:(fun ic ->
+      let lexbuf = Lexing.from_channel ic in
+      Sexp.scan_iter_sexps lexbuf ~f:(fun sexp -> add tbl (Entry.t_of_sexp sexp)));
     tbl)
   |> Or_error.tag_s ~tag:[%message "loading sexp catalog" (path : string)]
 ;;
