@@ -64,16 +64,16 @@ let%test_unit "CR 613.7. Removing abilities from only the recipient still uses t
     [%test_eq: bool] grant_last (E.has_keyword (eval t bear) Trample))
 ;;
 
-let%test_unit "eval_cache invalidates on same-size graveyard exchange, commander casts, and creatures died reset" =
-  let make_probe_oracle name : Card.Oracle_card.t =
+let%test_unit "eval_cache invalidates on isolated graveyard exchange, graveyard counters, commander casts, and creatures died reset" =
+  let make_probe_oracle ?(power = 1) ?(toughness = 1) name : Card.Oracle_card.t =
     { name
     ; mana_cost = Card.Mana_cost.make ~generic:1 []
     ; types = [ Creature ]
     ; is_legendary = false
     ; color_identity = []
     ; oracle_text = ""
-    ; power = Some 1
-    ; toughness = Some 1
+    ; power = Some power
+    ; toughness = Some toughness
     ; keywords = []
     ; effect_spec = Vanilla_creature
     }
@@ -92,52 +92,139 @@ let%test_unit "eval_cache invalidates on same-size graveyard exchange, commander
     in
     String.Map.singleton (Cr_card_dsl.normalize_name name) def
   in
-  (* 1. Same-size graveyard exchange (Count_graveyard Instant):
-     Start with 1 Instant in graveyard (length 1 -> power 2), then cast a Sorcery that
-     returns that Instant to hand and enters the graveyard itself (still length 1, 0 Instants -> power 1). *)
+  (* 1. Isolated same-size graveyard exchange (Count_graveyard Instant):
+     Cast a Sorcery that exiles the Instant in graveyard. Warm eval_cache WHILE that
+     Sorcery is already on the stack (casts=1, instants_sorceries=1, hand_size fixed,
+     gy_len=1). Resolving it replaces [Bolt] with [Exile Instant] (still gy_len=1) while
+     leaving every other tracked cache field identical. *)
   let gy_probe_name = "Graveyard Cache Probe" in
-  let recover_name = "Recover Instant" in
-  let recover_oracle : Card.Oracle_card.t =
-    { name = recover_name
-    ; mana_cost = Card.Mana_cost.make ~generic:1 []
+  let exile_name = "Exile Instant" in
+  let exile_oracle : Card.Oracle_card.t =
+    { name = exile_name
+    ; mana_cost = Card.Mana_cost.zero
     ; types = [ Sorcery ]
     ; is_legendary = false
     ; color_identity = []
-    ; oracle_text = "Return target instant card from your graveyard to your hand."
+    ; oracle_text = "Exile target instant card from a graveyard."
     ; power = None
     ; toughness = None
     ; keywords = []
     ; effect_spec = External
     }
   in
-  let recover_def : Cr_card_dsl.Card_def.t =
-    { (Cr_card_dsl.Card_def.default ~name:recover_name ~coverage:Full) with
-      spell =
-        Resolve
-          (Core
-             (Move_object
-                (From_graveyard (`Own_gy_card (Has_type Instant), `Hand))))
+  let exile_def : Cr_card_dsl.Card_def.t =
+    { (Cr_card_dsl.Card_def.default ~name:exile_name ~coverage:Full) with
+      spell = Resolve (Core (Move_object (Exile_card (`Gy_card (Has_type Instant)))))
     }
   in
   let gy_defs =
     Map.set
       (make_probe_defs gy_probe_name (Count_graveyard (Has_type Instant)))
-      ~key:(Cr_card_dsl.normalize_name recover_name)
-      ~data:recover_def
+      ~key:(Cr_card_dsl.normalize_name exile_name)
+      ~data:exile_def
   in
   let t1 = engine ~extra_defs:gy_defs () in
   let probe1 = I.put_on_battlefield t1 ~owner:Seat_0 (make_probe_oracle gy_probe_name) in
   let bolt = I.put_in_graveyard t1 ~owner:Seat_0 (from_catalog "Lightning Bolt") in
-  let recover = I.put_in_hand t1 ~owner:Seat_0 recover_oracle in
-  (* Warm eval_cache with 1 Instant in graveyard -> power = 1 + 1 = 2 *)
+  let exile_spell = I.put_in_hand t1 ~owner:Seat_0 exile_oracle in
+  cast t1 Seat_0 exile_spell ~target:(Permanent bolt.id);
+  (* Warm cache with Exile Instant already on stack: only graveyard contents change on settle *)
   [%test_eq: int] 2 (E.effective_power (eval t1 probe1));
-  I.add_mana t1 Seat_0 Colorless 1;
-  cast t1 Seat_0 recover ~target:(Permanent bolt.id);
   settle t1;
   [%test_eq: int] 1 (List.length (I.graveyard t1 Seat_0));
   [%test_eq: int] 1 (E.effective_power (eval t1 probe1));
 
-  (* 2. Commander_casts invalidation *)
+  (* 2. Isolated graveyard counter mutation via delayed trigger (Count_graveyard Has_counter):
+     Sacrifice a creature whose Dies trigger schedules a delayed trigger at End_step that
+     puts a counter on itself in the graveyard. Warm cache while that delayed trigger is on
+     the stack: resolving it changes ONLY obj.counters on the graveyard card (same graveyard list!). *)
+  let gy_ctr_probe_name = "Graveyard Counter Probe" in
+  let fuel_name = "Delayed Fuel Creature" in
+  let fuel_kind = Counter_kind.Generic "fuel" in
+  let fuel_oracle : Card.Oracle_card.t =
+    { name = fuel_name
+    ; mana_cost = Card.Mana_cost.zero
+    ; types = [ Creature ]
+    ; is_legendary = false
+    ; color_identity = []
+    ; oracle_text =
+        "Sacrifice Delayed Fuel Creature: Do nothing. When Delayed Fuel Creature dies, at \
+         the beginning of the next end step, put a fuel counter on this card in your \
+         graveyard."
+    ; power = Some 1
+    ; toughness = Some 1
+    ; keywords = []
+    ; effect_spec = External
+    }
+  in
+  let fuel_def : Cr_card_dsl.Card_def.t =
+    { (Cr_card_dsl.Card_def.default ~name:fuel_name ~coverage:Full) with
+      activated =
+        [ { label = "Sacrifice Delayed Fuel Creature"
+          ; resolution_text = None
+          ; cost = { Cr_card_dsl.Activation_cost.empty with sacrifice_self = true }
+          ; timing = Instant_speed
+          ; once_per_turn = false
+          ; from_zone = Battlefield
+          ; body = Core Nop
+          }
+        ]
+    ; triggers =
+        [ { event = Dies Self
+          ; label = "Schedule graveyard fuel counter"
+          ; body =
+              Core
+                (Schedule_delayed_trigger
+                   { event = Step End_step
+                   ; whose = Any
+                   ; controller = Controller
+                   ; source_zone = Some Graveyard
+                   ; label = "Add fuel counter in graveyard"
+                   ; body = Counters (On_source (Graveyard, fuel_kind), Const 1)
+                   })
+          ; once_per_turn = false
+          ; requires_untapped = false
+          ; condition = Always
+          ; optional_payment = None
+          }
+        ]
+    }
+  in
+  let gy_ctr_defs =
+    Map.set
+      (make_probe_defs gy_ctr_probe_name (Count_graveyard (Has_counter fuel_kind)))
+      ~key:(Cr_card_dsl.normalize_name fuel_name)
+      ~data:fuel_def
+  in
+  let t1b = engine ~extra_defs:gy_ctr_defs () in
+  let probe1b =
+    I.put_on_battlefield t1b ~owner:Seat_0 (make_probe_oracle gy_ctr_probe_name)
+  in
+  let fuel = I.put_on_battlefield t1b ~owner:Seat_0 fuel_oracle in
+  let fuel_idx =
+    Cr_rules_test.find_choice_idx (priority t1b Seat_0) ~f:(function
+      | Action.Legal_choice.Cast_spell { card_id; _ } ->
+        Ids.Card_instance_id.equal card_id fuel.id
+      | _ -> false)
+    |> Option.value_exn
+  in
+  act t1b Seat_0 (Choose_legal_index { index = fuel_idx; mana_constraint = None });
+  settle t1b;
+  I.set_phase t1b ~active:Seat_0 Postcombat_main;
+  ignore
+    (until t1b (fun () ->
+       Phase.equal End_step (I.phase t1b) && not (List.is_empty (I.stack_entries t1b)))
+     : Seat.t * Action.Prompt_kind.t);
+  [%test_eq: Phase.t] End_step (I.phase t1b);
+  assert (not (List.is_empty (I.stack_entries t1b)));
+  (* Warm eval_cache while delayed trigger is on the stack: resolving mutates only fuel.counters *)
+  [%test_eq: int] 0 (Cr_object.counter_count fuel fuel_kind);
+  [%test_eq: int] 1 (E.effective_power (eval t1b probe1b));
+  settle t1b;
+  [%test_eq: int] 1 (Cr_object.counter_count fuel fuel_kind);
+  [%test_eq: int] 2 (E.effective_power (eval t1b probe1b));
+
+  (* 3. Commander_casts invalidation *)
   let cmd_probe_name = "Commander Cache Probe" in
   let t2 = engine ~extra_defs:(make_probe_defs cmd_probe_name Commander_casts) () in
   let probe2 = I.put_on_battlefield t2 ~owner:Seat_0 (make_probe_oracle cmd_probe_name) in
@@ -151,21 +238,24 @@ let%test_unit "eval_cache invalidates on same-size graveyard exchange, commander
   [%test_eq: int] 1 (I.commander_casts t2 Seat_0);
   [%test_eq: int] 2 (E.effective_power (eval t2 probe2));
 
-  (* 3. Creatures_died_this_turn invalidation across cleanup into an extra turn *)
+  (* 4. Isolated Creatures_died_this_turn invalidation across cleanup into an extra turn:
+     Kill a 0/0 creature via SBA (no spells cast, no damage dealt, no life/hand change),
+     warm eval_cache at End_step (power=2), then cross cleanup into Seat_0's extra turn
+     Upkeep where every other tracked cache field is identical and only creatures_died drops 1->0. *)
   let died_probe_name = "Died Cache Probe" in
   let t3 =
     engine ~extra_defs:(make_probe_defs died_probe_name Creatures_died_this_turn) ()
   in
   let probe3 = I.put_on_battlefield t3 ~owner:Seat_0 (make_probe_oracle died_probe_name) in
-  let victim = I.put_on_battlefield t3 ~owner:Seat_0 (from_catalog "Grizzly Bears") in
-  [%test_eq: int] 1 (E.effective_power (eval t3 probe3));
-  let bolt3 = hand t3 "Lightning Bolt" in
-  I.add_mana t3 Seat_0 (Color R) 1;
-  cast t3 Seat_0 bolt3 ~target:(Permanent victim.id);
-  settle t3;
-  [%test_eq: int] 2 (E.effective_power (eval t3 probe3));
+  let zero_toughness =
+    I.put_on_battlefield t3 ~owner:Seat_0 (make_probe_oracle ~power:0 ~toughness:0 "Zero Toughness")
+  in
+  let _ = zero_toughness in
+  I.run_sbas_and_flush_triggers t3;
   I.grant_extra_turn t3 Seat_0;
   I.set_phase t3 ~active:Seat_0 End_step;
+  (* Warm cache at End_step with creatures_died = 1 and casts = 0 *)
+  [%test_eq: int] 2 (E.effective_power (eval t3 probe3));
   ignore (until t3 (fun () -> Phase.equal Upkeep (I.phase t3)) : Seat.t * Action.Prompt_kind.t);
   [%test_eq: Phase.t] Upkeep (I.phase t3);
   [%test_eq: Seat.t] Seat_0 (I.active_seat t3);

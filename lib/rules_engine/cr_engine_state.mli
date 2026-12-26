@@ -907,12 +907,19 @@ type eval_obj_key =
   }
 [@@deriving sexp_of, equal]
 
+type eval_gy_card_key =
+  { gy_id : card_id
+  ; gy_timestamp : int
+  ; gy_counters : int Counter_kind.Map.t
+  }
+[@@deriving sexp_of, equal]
+
 type eval_player_key =
   { alive : bool
   ; life : int
   ; hand_size : int
   ; library_size : int
-  ; graveyard_cards : card_id list
+  ; graveyard_cards : eval_gy_card_key list
   ; commander_cast_total : int
   ; dealt_damage : bool
   ; noncombat_damage : int
@@ -988,6 +995,7 @@ type eval_cache_entry =
   ; player_hands : Ids.Card_instance_id.t list array
   ; player_libs : Ids.Card_instance_id.t list array
   ; player_gys : Ids.Card_instance_id.t list array
+  ; player_gy_objs : (Cr_object.t * eval_gy_card_key) array array
   ; player_cmd_casts : int Ids.Card_instance_id.Map.t array
   ; player_keys : eval_player_key array
   ; obj_refs : Cr_object.t array

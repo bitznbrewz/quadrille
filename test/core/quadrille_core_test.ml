@@ -1447,17 +1447,39 @@ Commander: Aesi, Tyrant of Gyre Strait
     |}]
 ;;
 
-let%test_unit "Catalog.load_sexp_file rejects invalid Parsexp string escapes" =
-  let check_invalid payload =
-    let path = Stdlib.Filename.temp_file "quadrille_bad_cat_" ".sexp" in
+let%test_unit "Catalog.load_sexp_file rejects invalid Parsexp escapes and preserves conversion error locations" =
+  let valid_entry =
+    Catalog.Entry.make ~name:"Valid Escape Probe" ~card_types:[ Creature ] ()
+  in
+  let valid_sexp = Sexp.to_string (Catalog.Entry.sexp_of_t valid_entry) in
+  let with_temp_file data f =
+    let path = Stdlib.Filename.temp_file "quadrille_cat_" ".sexp" in
     Exn.protect
       ~finally:(fun () -> Stdlib.Sys.remove path)
       ~f:(fun () ->
-        Out_channel.write_all path ~data:payload;
-        assert (Or_error.is_error (Catalog.load_sexp_file path)))
+        Out_channel.write_all path ~data;
+        f path)
   in
-  check_invalid {|((name "Test\xQZ") (card_types (Creature)))|};
-  check_invalid {|((name "Test\12") (card_types (Creature)))|}
+  (* Baseline: valid complete serialized entry loads cleanly *)
+  with_temp_file valid_sexp (fun path ->
+    let cat = Catalog.load_sexp_file path |> Or_error.ok_exn in
+    assert (Catalog.mem cat "Valid Escape Probe"));
+  (* Inject malformed escapes into the otherwise valid complete record *)
+  List.iter [ {|Test\xQZ|}; {|Test\12|} ] ~f:(fun bad_name ->
+    let bad_sexp =
+      String.substr_replace_first valid_sexp ~pattern:"Valid Escape Probe" ~with_:bad_name
+    in
+    assert (not (String.equal bad_sexp valid_sexp));
+    with_temp_file bad_sexp (fun path ->
+      assert (Or_error.is_error (Catalog.load_sexp_file path))));
+  (* Syntactically valid sexp with invalid schema retains line/column diagnostic location *)
+  let bad_conv = valid_sexp ^ "\n((name \"Broken Entry\") (card_types (NotACardType)))\n" in
+  with_temp_file bad_conv (fun path ->
+    match Catalog.load_sexp_file path with
+    | Ok _ -> failwith "Expected conversion error"
+    | Error err ->
+      let msg = Error.to_string_hum err in
+      assert (String.is_substring msg ~substring:":2:"))
 ;;
 
 let%expect_test "Mana review2 regressions: Choice normalization, parser nits, and expanded property/differential tests" =

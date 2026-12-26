@@ -271,6 +271,10 @@ let is_effect_currently_active t (eff : Cr_layers.Continuous_effect.t) =
   | Until_end_of_turn | Until_end_of_turn_or_roll _ | Until_controllers_next_turn -> true
 ;;
 
+let eval_gy_card_key_of_obj (o : Cr_object.t) : eval_gy_card_key =
+  { gy_id = o.id; gy_timestamp = o.timestamp; gy_counters = o.counters }
+;;
+
 let eval_cache_key_now t : eval_cache_key =
   let effect_states =
     List.map t.active_effects ~f:(fun e ->
@@ -305,7 +309,9 @@ let eval_cache_key_now t : eval_cache_key =
       let p = player t seat in
       { alive = p.alive; life = p.life; hand_size = List.length p.hand
       ; library_size = List.length p.library
-      ; graveyard_cards = p.graveyard
+      ; graveyard_cards =
+          List.filter_map p.graveyard ~f:(fun id ->
+            Option.map (find_obj t id) ~f:eval_gy_card_key_of_obj)
       ; commander_cast_total = Map.fold p.commander_casts ~init:0 ~f:(fun ~key:_ ~data n -> n + data)
       ; dealt_damage = p.dealt_damage_this_turn
       ; noncombat_damage = p.noncombat_damage_dealt_to_opps_this_turn
@@ -366,6 +372,47 @@ let equal_card_id_opt a b =
   | None, Some _ | Some _, None -> false
 ;;
 
+let gy_obj_matches (o : Cr_object.t) (gk : eval_gy_card_key) =
+  Zone.equal o.zone Graveyard
+  && o.timestamp = gk.gy_timestamp
+  && (phys_equal o.counters gk.gy_counters
+      || Counter_kind.Map.equal Int.equal o.counters gk.gy_counters)
+;;
+
+let gy_matches t (p : player_state) (cached_list : Ids.Card_instance_id.t list)
+    (cached_objs : (Cr_object.t * eval_gy_card_key) array)
+  =
+  if phys_equal p.graveyard cached_list
+  then (
+    let n = Array.length cached_objs in
+    let rec loop j =
+      if j >= n
+      then true
+      else (
+        let o, gk = cached_objs.(j) in
+        if gy_obj_matches o gk then loop (j + 1) else false)
+    in
+    loop 0)
+  else (
+    let n = Array.length cached_objs in
+    let rec loop j ids =
+      match ids with
+      | [] -> j = n
+      | id :: rest ->
+        if j >= n
+        then false
+        else (
+          let _, gk = cached_objs.(j) in
+          if not (Ids.Card_instance_id.equal id gk.gy_id)
+          then false
+          else (
+            match find_obj t id with
+            | Some o when gy_obj_matches o gk -> loop (j + 1) rest
+            | _ -> false))
+    in
+    loop 0 p.graveyard)
+;;
+
 let total_commander_casts (p : player_state) =
   Map.fold p.commander_casts ~init:0 ~f:(fun ~key:_ ~data n -> n + data)
 ;;
@@ -414,8 +461,7 @@ let eval_cache_matches t (entry : eval_cache_entry) =
            && (phys_equal p.hand entry.player_hands.(i) || List.length p.hand = pk.hand_size)
            && (phys_equal p.library entry.player_libs.(i)
                || List.length p.library = pk.library_size)
-           && (phys_equal p.graveyard entry.player_gys.(i)
-               || List.equal Ids.Card_instance_id.equal p.graveyard pk.graveyard_cards)
+           && gy_matches t p entry.player_gys.(i) entry.player_gy_objs.(i)
            && (phys_equal p.commander_casts entry.player_cmd_casts.(i)
                || total_commander_casts p = pk.commander_cast_total)
         then check_players (i + 1)
@@ -514,6 +560,7 @@ let build_eval_cache_entry t objects map : eval_cache_entry =
   let player_hands = Array.create ~len:n_seats [] in
   let player_libs = Array.create ~len:n_seats [] in
   let player_gys = Array.create ~len:n_seats [] in
+  let player_gy_objs = Array.create ~len:n_seats [||] in
   let player_cmd_casts = Array.create ~len:n_seats Ids.Card_instance_id.Map.empty in
   let player_keys =
     Array.init n_seats ~f:(fun i ->
@@ -521,12 +568,17 @@ let build_eval_cache_entry t objects map : eval_cache_entry =
       player_hands.(i) <- p.hand;
       player_libs.(i) <- p.library;
       player_gys.(i) <- p.graveyard;
+      let gy_pairs =
+        List.filter_map p.graveyard ~f:(fun id ->
+          Option.map (find_obj t id) ~f:(fun o -> o, eval_gy_card_key_of_obj o))
+      in
+      player_gy_objs.(i) <- Array.of_list gy_pairs;
       player_cmd_casts.(i) <- p.commander_casts;
       { alive = p.alive
       ; life = p.life
       ; hand_size = List.length p.hand
       ; library_size = List.length p.library
-      ; graveyard_cards = p.graveyard
+      ; graveyard_cards = List.map gy_pairs ~f:snd
       ; commander_cast_total = total_commander_casts p
       ; dealt_damage = p.dealt_damage_this_turn
       ; noncombat_damage = p.noncombat_damage_dealt_to_opps_this_turn
@@ -562,6 +614,7 @@ let build_eval_cache_entry t objects map : eval_cache_entry =
   ; player_hands
   ; player_libs
   ; player_gys
+  ; player_gy_objs
   ; player_cmd_casts
   ; player_keys
   ; obj_refs
@@ -759,8 +812,8 @@ let has_play_permission t seat obj =
 (* CR 614–616 Replacement Effect Collection *)
 (* ========================================================================= *)
 
-let collect_replacement_rules t ?entrant ?(return_commander = false) () : Cr_replacement.Rule.t list =
-  let eval = evaluate_battlefield t in
+let collect_replacement_rules t ?eval ?entrant ?(return_commander = false) () : Cr_replacement.Rule.t list =
+  let eval = match eval with Some e -> e | None -> evaluate_battlefield t in
   let rules = ref [] in
   let rid = ref 1 in
   let add label kind =
@@ -968,26 +1021,27 @@ let counter_mana_ability ?(tap = false) (def : Dsl.Card_def.t) =
     | _ -> None)
 ;;
 
-let adjusted_life_gain t seat amount =
+let adjusted_life_gain ?eval t seat amount =
   let p = player t seat in
   if not p.alive || amount <= 0 || p.cant_gain_life_this_turn then 0
   else (
-    let rules = collect_replacement_rules t () in
+    let rules = collect_replacement_rules t ?eval () in
     match Cr_replacement.apply ~rules (Gain_life { seat; amount }) with
     | Proceed { event = Gain_life { amount; _ }; _ } -> Int.max 0 amount
     | _ -> 0)
 ;;
 
-let mana_source_has_lifelink t id =
-  Option.exists (Map.find (evaluate_battlefield t) id) ~f:(fun ev ->
+let mana_source_has_lifelink ?eval t id =
+  let eval = match eval with Some e -> e | None -> evaluate_battlefield t in
+  Option.exists (Map.find eval id) ~f:(fun ev ->
     Evaluated_characteristics.has_keyword ev Lifelink)
 ;;
 
 (* CR 120.3f, 614. Mana damage can cause a net gain or loss before
    costs are paid. Use the same replacements as the actual life event. *)
-let mana_damage_loss t seat id amount =
+let mana_damage_loss ?eval t seat id amount =
   if (player t seat).protected_until_next_turn then 0
-  else if mana_source_has_lifelink t id then amount - adjusted_life_gain t seat amount
+  else if mana_source_has_lifelink ?eval t id then amount - adjusted_life_gain ?eval t seat amount
   else amount
 ;;
 

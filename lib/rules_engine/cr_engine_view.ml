@@ -460,7 +460,7 @@ let open_mana_sources_with_eval t ~eval seat =
   then Cr_mana.total_available_mana ~pool ~sources
   else
     Cr_mana.max_affordable_x
-      ~pool ~sources ~life_available ~damage_loss:(mana_damage_loss t seat)
+      ~pool ~sources ~life_available ~damage_loss:(mana_damage_loss ~eval t seat)
       ~cost:(Cr_mana_cost.make ~x_count:1 []) ()
 ;;
 

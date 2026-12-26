@@ -284,27 +284,19 @@ let net_mana_of_sources ~(pool : Cr_types.Mana_pool.t) (sources : sim_source lis
     Cr_mana.total_available_mana ~pool ~sources:active)
 ;;
 
+(* Narrow internal payment result for 4-turn mulligan rollouts: strictly unambiguous
+   simple-source payments record only the sources to tap without fabricating synthetic
+   [Cr_mana.Payment_plan.t] metadata; all other payments defer to [Cr_mana.solve_payment]. *)
+type sim_payment =
+  | Tap_simple of sim_source list
+  | Full_plan of Cr_mana.Payment_plan.t
+
 let try_pay_simple_sources (avail : sim_source list) (c : card_info)
-  : Cr_mana.Payment_plan.t option option
+  : sim_source list option option
   =
   let mv = c.mv in
   if mv = 0
-  then
-    Some
-      (Some
-         { Cr_mana.Payment_plan.pool_spent = []
-         ; activations = []
-         ; delve_exile = []
-         ; improvise_tap = []
-         ; convoke_tap = []
-         ; life_paid = 0
-         ; self_damage_taken = 0
-         ; colors_spent = []
-         ; total_mana_spent = 0
-         ; leftover_to_pool = []
-         ; restricted_spent = []
-         ; restricted_leftover = []
-         })
+  then Some (Some [])
   else if List.length avail < mv
   then Some None
   else (
@@ -313,48 +305,8 @@ let try_pay_simple_sources (avail : sim_source list) (c : card_info)
     if generic + List.length colored <> mv
     then None
     else (
-      let mk_act (s : sim_source) (sym : Cr_types.Mana_symbol.t)
-        : Cr_mana.Source_activation.t
-        =
-        { source_id = s.mana_source.source_id
-        ; produced = [ sym ]
-        ; life_cost = 0
-        ; self_damage = 0
-        ; sacrifice_self = false
-        ; tap_cost = Tap_symbol
-        ; scry_on_spend = 0
-        }
-      in
-      let finish acts =
-        let colors_spent =
-          List.filter_map acts ~f:(fun (act : Cr_mana.Source_activation.t) ->
-            match act.produced with
-            | [ Cr_types.Mana_symbol.Color col ] -> Some col
-            | _ -> None)
-        in
-        Some
-          (Some
-             { Cr_mana.Payment_plan.pool_spent = []
-             ; activations = acts
-             ; delve_exile = []
-             ; improvise_tap = []
-             ; convoke_tap = []
-             ; life_paid = 0
-             ; self_damage_taken = 0
-             ; colors_spent
-             ; total_mana_spent = mv
-             ; leftover_to_pool = []
-             ; restricted_spent = []
-             ; restricted_leftover = []
-             })
-      in
       let source_len (s : sim_source) =
         Option.value_map s.simple_opts ~default:99 ~f:List.length
-      in
-      let first_sym (s : sim_source) =
-        match s.simple_opts with
-        | Some (hd :: _) -> hd
-        | _ -> Cr_types.Mana_symbol.Colorless
       in
       let is_used used (s : sim_source) =
         List.exists used ~f:(fun u ->
@@ -373,7 +325,7 @@ let try_pay_simple_sources (avail : sim_source list) (c : card_info)
           if n_unused < need
           then None
           else if n_unused = need
-          then Some (List.map unused ~f:(fun s -> mk_act s (first_sym s)))
+          then Some unused
           else (
             let sorted =
               List.sort unused ~compare:(fun a b -> Int.compare (source_len a) (source_len b))
@@ -381,17 +333,14 @@ let try_pay_simple_sources (avail : sim_source list) (c : card_info)
             let last_picked = List.nth_exn sorted (need - 1) in
             let first_unpicked = List.nth_exn sorted need in
             if source_len last_picked < source_len first_unpicked
-            then
-              Some
-                (List.take sorted need
-                 |> List.map ~f:(fun s -> mk_act s (first_sym s)))
+            then Some (List.take sorted need)
             else None))
       in
       let n_avail = List.length avail in
       match colored with
       | [] ->
         (match pick_generic_unique ~used:[] ~need:generic with
-         | Some acts -> finish acts
+         | Some tapped -> Some (Some tapped)
          | None -> None)
       | [ col ] ->
         let target = Cr_types.Mana_symbol.Color col in
@@ -412,20 +361,10 @@ let try_pay_simple_sources (avail : sim_source list) (c : card_info)
           | _ -> ());
         (match !best_src with
          | None -> Some None
-         | Some s when n_avail = mv ->
-           (* Every available source must be tapped: no choice ambiguity. *)
-           let rest_acts =
-             List.filter_map avail ~f:(fun u ->
-               if Ids.Card_instance_id.equal
-                    u.mana_source.source_id
-                    s.mana_source.source_id
-               then None
-               else Some (mk_act u (first_sym u)))
-           in
-           finish (mk_act s target :: rest_acts)
+         | Some _ when n_avail = mv -> Some (Some avail)
          | Some s when !best_count = 1 ->
            (match pick_generic_unique ~used:[ s ] ~need:generic with
-            | Some gen_acts -> finish (mk_act s target :: gen_acts)
+            | Some gen_tapped -> Some (Some (s :: gen_tapped))
             | None -> None)
          | Some _ -> None)
       | _ ->
@@ -443,8 +382,8 @@ let try_pay_simple_sources (avail : sim_source list) (c : card_info)
         then Some None
         else (
           (* Try exact mono-color match first; defer to MCMF on any ambiguity *)
-          let rec match_monos used acts = function
-            | [] -> Some (used, acts)
+          let rec match_monos used = function
+            | [] -> Some used
             | col :: rest ->
               let target = Cr_types.Mana_symbol.Color col in
               let mono_opt =
@@ -457,18 +396,13 @@ let try_pay_simple_sources (avail : sim_source list) (c : card_info)
               in
               (match mono_opt with
                | None -> None
-               | Some s -> match_monos (s :: used) (mk_act s target :: acts) rest)
+               | Some s -> match_monos (s :: used) rest)
           in
-          match match_monos [] [] colored with
+          match match_monos [] colored with
           | None -> None
-          | Some (used, col_acts) ->
+          | Some used ->
             if n_avail = mv
-            then (
-              let rest_acts =
-                List.filter_map avail ~f:(fun u ->
-                  if is_used used u then None else Some (mk_act u (first_sym u)))
-              in
-              finish (col_acts @ rest_acts))
+            then Some (Some avail)
             else (
               let has_tied_unused_mono =
                 List.exists avail ~f:(fun s ->
@@ -483,12 +417,12 @@ let try_pay_simple_sources (avail : sim_source list) (c : card_info)
               then None
               else (
                 match pick_generic_unique ~used ~need:generic with
-                | Some gen_acts -> finish (col_acts @ gen_acts)
+                | Some gen_tapped -> Some (Some (used @ gen_tapped))
                 | None -> None)))))
 ;;
 
 let try_pay_cost ~(pool : Cr_types.Mana_pool.t) (sources : sim_source list) (c : card_info)
-  : Cr_mana.Payment_plan.t option
+  : sim_payment option
   =
   let pool_total = Cr_types.Mana_pool.total pool in
   let upper = ref pool_total in
@@ -507,32 +441,40 @@ let try_pay_cost ~(pool : Cr_types.Mana_pool.t) (sources : sim_source list) (c :
     if !all_simple
     then (
       match try_pay_simple_sources avail_sim c with
-      | Some res -> res
+      | Some (Some tapped) -> Some (Tap_simple tapped)
+      | Some None -> None
       | None ->
         let avail = List.map avail_sim ~f:(fun s -> s.mana_source) in
-        Cr_mana.solve_payment ~pool ~sources:avail ~cost:c.cr_cost ())
+        Option.map
+          (Cr_mana.solve_payment ~pool ~sources:avail ~cost:c.cr_cost ())
+          ~f:(fun plan -> Full_plan plan))
     else (
       let avail = List.map avail_sim ~f:(fun s -> s.mana_source) in
-      Cr_mana.solve_payment ~pool ~sources:avail ~cost:c.cr_cost ()))
+      Option.map
+        (Cr_mana.solve_payment ~pool ~sources:avail ~cost:c.cr_cost ())
+        ~f:(fun plan -> Full_plan plan)))
 ;;
 
 let apply_payment_plan
   ~(pool : Cr_types.Mana_pool.t)
   (sources : sim_source list)
-  (plan : Cr_mana.Payment_plan.t)
+  (payment : sim_payment)
   =
-  List.iter plan.pool_spent ~f:(fun sym ->
-    ignore (Cr_types.Mana_pool.spend pool sym 1 : bool));
-  List.iter plan.activations ~f:(fun act ->
-    Option.iter
-      (List.find sources ~f:(fun s ->
-         Ids.Card_instance_id.equal s.mana_source.source_id act.source_id))
-      ~f:(fun s ->
-        (match act.tap_cost with
-         | Tap_symbol | Tap_and_remove _ | Tap_without_symbol -> s.tapped <- true
-         | No_tap -> ());
-        if act.sacrifice_self then s.sacrificed <- true));
-  List.iter plan.leftover_to_pool ~f:(fun sym -> Cr_types.Mana_pool.add pool sym 1)
+  match payment with
+  | Tap_simple tapped -> List.iter tapped ~f:(fun s -> s.tapped <- true)
+  | Full_plan plan ->
+    List.iter plan.pool_spent ~f:(fun sym ->
+      ignore (Cr_types.Mana_pool.spend pool sym 1 : bool));
+    List.iter plan.activations ~f:(fun act ->
+      Option.iter
+        (List.find sources ~f:(fun s ->
+           Ids.Card_instance_id.equal s.mana_source.source_id act.source_id))
+        ~f:(fun s ->
+          (match act.tap_cost with
+           | Tap_symbol | Tap_and_remove _ | Tap_without_symbol -> s.tapped <- true
+           | No_tap -> ());
+          if act.sacrifice_self then s.sacrificed <- true));
+    List.iter plan.leftover_to_pool ~f:(fun sym -> Cr_types.Mana_pool.add pool sym 1)
 ;;
 
 let simulate_hand_4_turns
@@ -1470,6 +1412,15 @@ module For_testing = struct
       in
       build_card_info ~commander_identity ~has_commander o
     in
+    let ids_of_sim_payment =
+      Option.map ~f:(function
+        | Tap_simple tapped ->
+          List.map tapped ~f:(fun s -> Ids.Card_instance_id.to_int s.mana_source.source_id)
+          |> List.sort ~compare:Int.compare
+        | Full_plan p ->
+          List.map p.activations ~f:(fun a -> Ids.Card_instance_id.to_int a.source_id)
+          |> List.sort ~compare:Int.compare)
+    in
     let ids_of_plan =
       Option.map ~f:(fun (p : Cr_mana.Payment_plan.t) ->
         List.map p.activations ~f:(fun a -> Ids.Card_instance_id.to_int a.source_id)
@@ -1499,7 +1450,7 @@ module For_testing = struct
     let ref_followup =
       match ref_plan, followup with
       | Some p, Some fu ->
-        apply_payment_plan ~pool:ref_pool ref_sources p;
+        apply_payment_plan ~pool:ref_pool ref_sources (Full_plan p);
         let rem =
           List.filter_map ref_sources ~f:(fun s ->
             Option.some_if (source_available s) s.mana_source)
@@ -1513,6 +1464,6 @@ module For_testing = struct
       | Some _, None -> true
       | None, _ -> false
     in
-    ids_of_plan fast_plan, ids_of_plan ref_plan, fast_followup, ref_followup
+    ids_of_sim_payment fast_plan, ids_of_plan ref_plan, fast_followup, ref_followup
   ;;
 end

@@ -642,19 +642,30 @@ let load_sexp_file ?base path =
         ; by_front = String.Caseless.Table.create ~size:512 ()
         }
     in
-    In_channel.with_file path ~f:(fun ic ->
-      let state =
-        Parsexp.Eager.State.create ~no_sexp_is_error:false (fun _state sexp ->
-          add tbl (Entry.t_of_sexp sexp))
-      in
-      let buf = Bytes.create 65536 in
-      let rec loop stack =
-        let n = In_channel.input ic ~buf ~pos:0 ~len:(Bytes.length buf) in
-        if n = 0
-        then Parsexp.Eager.feed_eoi state stack
-        else loop (Parsexp.Eager.feed_subbytes state buf ~pos:0 ~len:n stack)
-      in
-      loop Parsexp.Eager.Stack.empty);
+    let conv_failed = ref false in
+    (try
+       In_channel.with_file path ~f:(fun ic ->
+         let state =
+           Parsexp.Eager.State.create ~no_sexp_is_error:false (fun _state sexp ->
+             let entry =
+               try Entry.t_of_sexp sexp with
+               | exn ->
+                 conv_failed := true;
+                 raise exn
+             in
+             add tbl entry)
+         in
+         let buf = Bytes.create 65536 in
+         let rec loop stack =
+           let n = In_channel.input ic ~buf ~pos:0 ~len:(Bytes.length buf) in
+           if n = 0
+           then Parsexp.Eager.feed_eoi state stack
+           else loop (Parsexp.Eager.feed_subbytes state buf ~pos:0 ~len:n stack)
+         in
+         loop Parsexp.Eager.Stack.empty)
+     with
+     | _ when !conv_failed ->
+       ignore (Sexp.load_sexps_conv_exn path Entry.t_of_sexp : Entry.t list));
     tbl)
   |> Or_error.tag_s ~tag:[%message "loading sexp catalog" (path : string)]
 ;;
