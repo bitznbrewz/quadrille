@@ -1234,7 +1234,14 @@ let%test_unit "The Temur partner import preserves both commanders and alternate 
         })
     in
     let%bind session =
-      Rules_session.create ~room_code ~seed:2026 ~seats ~on_update ~on_bots_changed ()
+      Rules_session.create
+        ~room_code
+        ~seed:2026
+        ~seats
+        ~bot_think_delay:Time_ns.Span.zero
+        ~on_update
+        ~on_bots_changed
+        ()
       >>| Result.ok_or_failwith
     in
     let%bind () = Rules_session.advance_until_human_or_done session in
@@ -1420,7 +1427,14 @@ let%test_unit "Rules_session.restore preserves bot opening_bottomed_cards betwee
       then failwith "No seed triggered a Round-0 bot mulligan + Bottom 1"
       else (
         let%bind session =
-          Rules_session.create ~room_code ~seed ~seats ~on_update ~on_bots_changed ()
+          Rules_session.create
+            ~room_code
+            ~seed
+            ~seats
+            ~bot_think_delay:Time_ns.Span.zero
+            ~on_update
+            ~on_bots_changed
+            ()
           >>| Result.ok_or_failwith
         in
         let%bind () = Rules_session.advance_until_human_or_done session in
@@ -1505,6 +1519,7 @@ let%test_unit "Rules_session restore preserves negotiated bot deals with identic
         ~seed:7
         ~max_turns:8
         ~seats
+        ~bot_think_delay:Time_ns.Span.zero
         ~on_update
         ~on_bots_changed
         ()

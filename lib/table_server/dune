@@ -15,7 +15,6 @@
   room_ws_dispatch)
  (libraries
   async
-  async_ssl
   async_websocket
   cohttp
   cohttp-async

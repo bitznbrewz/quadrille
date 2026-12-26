@@ -10,6 +10,10 @@ open! Core
 open Expect_test_helpers_core
 open Quadrille_core
 
+let edh_staples_catalog =
+  lazy (Catalog.load_sexp_file "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn)
+;;
+
 let%expect_test "Color and Color_identity canonical ordering and serialization" =
   let ci = Color_identity.of_string "R, W / U W" |> Or_error.ok_exn in
   let subset_ok =
@@ -449,9 +453,7 @@ let%expect_test "Decklist parser handles Moxfield, Archidekt, partners, sideboar
 ;;
 
 let%expect_test "Catalog loads Commander snapshot, extracts traits, and audits all 400 playgroup pod cards" =
-  let catalog =
-    Catalog.load_sexp_file "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
-  in
+  let catalog = force edh_staples_catalog in
   let lookup name = Catalog.find catalog name |> Option.value_exn in
   let discovery = lookup "Discovery // Dispersal" in
   require_equal (module Int) 7 discovery.cmc;
@@ -517,9 +519,7 @@ let check_catalog_abilities catalog expected names =
 ;;
 
 let%expect_test "Reviewed catalog abilities exclude all 38 confirmed false positives" =
-  let catalog =
-    Catalog.load_sexp_file "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
-  in
+  let catalog = force edh_staples_catalog in
   let check = check_catalog_abilities catalog in
   (* Energy, tickets, upkeep costs and changing another land's output produce no mana. *)
   check
@@ -571,9 +571,7 @@ let%expect_test "Reviewed catalog abilities exclude all 38 confirmed false posit
 ;;
 
 let%expect_test "Audit checks amounts, recipients and implicit effects in both catalog groups" =
-  let catalog =
-    Catalog.load_sexp_file "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn
-  in
+  let catalog = force edh_staples_catalog in
   let check = check_catalog_abilities catalog in
   let mana produces amount = Catalog.Ability.Mana_producer { produces; amount } in
   let entry name = Catalog.find catalog name |> Option.value_exn in
@@ -2509,7 +2507,7 @@ let%expect_test "Bracket: Dec 14, 2026 floor thresholds (PFM GC, GC 4-6 / 7+, 2-
 ;;
 
 let%expect_test "Bracket: real repo playgroup_pod.json evaluates cleanly across all 4 seats" =
-  let catalog = Catalog.load_sexp_file "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn in
+  let catalog = force edh_staples_catalog in
   let pod = Decklist.Pod.of_file "../../data/playgroup_pod.json" |> Or_error.ok_exn in
   List.iter pod ~f:(fun seat ->
     let r = Bracket.evaluate_decklist ~catalog seat.deck in
