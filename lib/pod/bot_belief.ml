@@ -33,7 +33,19 @@ module Table_belief = struct
   [@@deriving sexp, compare, equal]
 end
 
-let contains_sub ~sub text = String.is_substring text ~substring:sub
+let pat s = String.Search_pattern.create s
+let has_pat p text = String.Search_pattern.matches p text
+
+let p_add_space = pat "add "
+let p_cmdr_color_ascii = pat "commander's color"
+let p_cmdr_color_utf8 = pat "commander\xE2\x80\x99s color"
+let p_enters_tapped = pat "enters tapped"
+let p_enters_bf_tapped = pat "enters the battlefield tapped"
+let p_comma_tap_add = pat ", {t}: add"
+let p_two_tap = pat "{2}, {t}:"
+let p_any_color = pat "any color"
+let p_tap_add = pat "{t}: add"
+let p_add_cc = pat "add {c}{c}"
 
 let hypergeometric_at_least_one ~population ~successes ~draws =
   if population <= 0 || successes <= 0 || draws <= 0
@@ -66,7 +78,7 @@ let bayes_update ~prior ~likelihood_ratio =
 let parse_added_color_symbols (text : string) : Card.Color.t list =
   let lower = String.lowercase text in
   let clause =
-    match String.substr_index lower ~pattern:"add " with
+    match String.Search_pattern.index p_add_space ~in_:lower with
     | None -> lower
     | Some idx -> String.drop_prefix lower (idx + 4)
   in
@@ -99,8 +111,7 @@ let parse_added_color_symbols (text : string) : Card.Color.t list =
 
 let is_commander_identity_mana (o : Card.Oracle_card.t) =
   let txt = String.lowercase o.oracle_text in
-  contains_sub txt ~sub:"commander's color"
-  || contains_sub txt ~sub:"commander\xE2\x80\x99s color"
+  has_pat p_cmdr_color_ascii txt || has_pat p_cmdr_color_utf8 txt
 ;;
 
 let basic_land_types_of_oracle (o : Card.Oracle_card.t) : Cr_types.Basic_land_type.t list =
@@ -154,8 +165,7 @@ let enters_tapped_in_context
      | Untapped_if_control _ -> true)
   | None ->
     let txt = String.lowercase o.oracle_text in
-    contains_sub txt ~sub:"enters tapped"
-    || contains_sub txt ~sub:"enters the battlefield tapped"
+    has_pat p_enters_tapped txt || has_pat p_enters_bf_tapped txt
 ;;
 
 let mana_modes_of_dsl_spec
@@ -293,7 +303,7 @@ let mana_source_of_oracle
       let txt = String.lowercase o.oracle_text in
       if is_commander_identity_mana o && has_commander && List.is_empty commander_colors
       then []
-      else if contains_sub txt ~sub:", {t}: add"
+      else if has_pat p_comma_tap_add txt
       then (
         let parsed_bundle = parse_added_color_symbols txt in
         let bundle =
@@ -304,7 +314,7 @@ let mana_source_of_oracle
             | Mana_rock { produces; _ } -> produces
             | _ -> [])
         in
-        let activation_generic = if contains_sub txt ~sub:"{2}, {t}:" then 2 else 1 in
+        let activation_generic = if has_pat p_two_tap txt then 2 else 1 in
         match bundle with
         | [ first; second ] ->
           [ Produce_pair { first; second; activation_generic; tap_self = true } ]
@@ -336,20 +346,20 @@ let mana_source_of_oracle
             let cols =
               if is_commander_identity_mana o
               then if has_commander then commander_colors else Card.Color.all
-              else if contains_sub txt ~sub:"any color"
+              else if has_pat p_any_color txt
               then Card.Color.all
               else (
                 let parsed = parse_added_color_symbols txt in
                 if List.is_empty parsed then o.color_identity else parsed)
             in
             modes_of_cols ~amount:1 cols)
-          else if contains_sub txt ~sub:"{t}: add"
+          else if has_pat p_tap_add txt
           then (
-            let amt = if contains_sub txt ~sub:"add {c}{c}" then 2 else 1 in
+            let amt = if has_pat p_add_cc txt then 2 else 1 in
             let cols =
               if is_commander_identity_mana o
               then if has_commander then commander_colors else Card.Color.all
-              else if contains_sub txt ~sub:"any color"
+              else if has_pat p_any_color txt
               then Card.Color.all
               else parse_added_color_symbols txt
             in
