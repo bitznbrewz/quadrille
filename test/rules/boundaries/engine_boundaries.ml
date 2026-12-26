@@ -6,7 +6,7 @@ module Names = Set.Make (String)
 
 (* Include alternate faces and generated tokens. The deck registry excludes them, but
    their literal names appear in the DSL's printed records. *)
-let identities filename =
+let identities filenames =
   let names = ref Names.empty in
   let add name = names := Names.add (Dsl.normalize_name name) !names in
   List.iter
@@ -34,10 +34,13 @@ let identities filename =
     base.expr self expression
   in
   let visitor = { base with expr } in
-  In_channel.with_open_text filename (fun ic ->
-    let input = Lexing.from_channel ic in
-    Location.init input filename;
-    visitor.structure visitor (Parse.implementation input));
+  List.iter
+    (fun filename ->
+      In_channel.with_open_text filename (fun ic ->
+        let input = Lexing.from_channel ic in
+        Location.init input filename;
+        visitor.structure visitor (Parse.implementation input)))
+    filenames;
   (* Public redaction of a hidden card, never a card identity. *)
   Names.remove (Dsl.normalize_name "Face-down creature") !names
 ;;
@@ -320,11 +323,20 @@ let check_validator tree =
   visitor.structure visitor tree
 ;;
 
+let is_dsl_card_source filename =
+  let base = Filename.basename filename in
+  base = "cr_dsl_types.ml"
+  || base = "cr_card_dsl.ml"
+  || String.starts_with ~prefix:"cr_cards_" base
+;;
+
 let parse identities ~portable ~constructed filename input =
   Location.init input filename;
   let tree = Parse.implementation input in
   match Filename.basename filename with
-  | "cr_card_dsl.ml" -> check_language ~portable tree
+  | "cr_dsl_types.ml" -> check_language ~portable tree
+  | "cr_card_dsl.ml" -> ()
+  | name when String.starts_with ~prefix:"cr_cards_" name -> ()
   | "cr_types.ml" -> check_state tree
   | "cr_card_validator.ml" -> check_validator tree
   | "card_compiler_ir.ml" -> check_compiler ~constructed tree
@@ -340,7 +352,16 @@ let () =
   (* Fail closed if a future parser change makes these regressions invisible. *)
   let portable = ref Names.empty
   and constructed = ref Names.empty in
-  let parse = parse (identities Sys.argv.(1)) ~portable ~constructed in
+  (* Dune includes generated binary .pp.ml files in the glob. *)
+  let sources =
+    Array.to_list Sys.argv
+    |> List.tl
+    |> List.filter (fun filename -> not (Filename.check_suffix filename ".pp.ml"))
+  in
+  if sources = [] then failwith "Missing engine sources";
+  let dsl_sources = List.filter is_dsl_card_source sources in
+  if dsl_sources = [] then failwith "Missing DSL card sources";
+  let parse = parse (identities dsl_sources) ~portable ~constructed in
   let probe = parse "cr_engine_effects.ml" in
   probe (Lexing.from_string "(* \"Wedding Ring\" *) let display ev = ev.name");
   List.iter
@@ -381,13 +402,6 @@ let () =
     ; "cr_card_validator.ml", "let ignores_future_effects = function _ -> ()"
     ];
   constructed := Names.empty;
-  (* Dune includes generated binary .pp.ml files in the glob. *)
-  let sources =
-    Array.to_list Sys.argv
-    |> List.tl
-    |> List.filter (fun filename -> not (Filename.check_suffix filename ".pp.ml"))
-  in
-  if sources = [] then failwith "Missing engine sources";
   List.iter
     (fun filename ->
       try
