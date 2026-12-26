@@ -37,15 +37,19 @@ let attraction_printings =
      |> List.filter_map ~f:(fun card ->
        match member "attraction_lights" card with
        | `List lights ->
-         Some
-           (String.lowercase (member "name" card |> to_string), List.map lights ~f:to_int)
+         let raw_name = member "name" card |> to_string in
+         Some (String.lowercase raw_name, (raw_name, List.map lights ~f:to_int))
        | _ -> None)
      |> String.Map.of_alist_exn)
 ;;
 
 let attraction_lights name =
   Map.find (force attraction_printings) (String.lowercase (String.strip name))
-  |> Option.value ~default:[]
+  |> Option.value_map ~default:[] ~f:snd
+;;
+
+let canonical_attraction_name () =
+  Map.min_elt_exn (force attraction_printings) |> snd |> fst
 ;;
 
 let commander_name t =
@@ -327,6 +331,10 @@ let keyword_of_string = function
   | "Reach" -> Card.Keyword.Reach
   | "Flash" -> Card.Keyword.Flash
   | "Indestructible" -> Card.Keyword.Indestructible
+  | "Double_strike" -> Card.Keyword.Double_strike
+  | "Menace" -> Card.Keyword.Menace
+  | "Horsemanship" -> Card.Keyword.Horsemanship
+  | "Cant_be_blocked" -> Card.Keyword.Cant_be_blocked
   | s -> failwithf "Unknown keyword: %s" s ()
 ;;
 
@@ -493,7 +501,8 @@ let proto_keywords_of_metadata (meta : Quadrille_core.Card_metadata.t)
   =
   List.filter_map meta.keywords ~f:(function
     | Flying -> Some Card.Keyword.Flying
-    | First_strike | Double_strike -> Some Card.Keyword.First_strike
+    | First_strike -> Some Card.Keyword.First_strike
+    | Double_strike -> Some Card.Keyword.Double_strike
     | Deathtouch -> Some Card.Keyword.Deathtouch
     | Trample -> Some Card.Keyword.Trample
     | Lifelink -> Some Card.Keyword.Lifelink
@@ -502,6 +511,7 @@ let proto_keywords_of_metadata (meta : Quadrille_core.Card_metadata.t)
     | Reach -> Some Card.Keyword.Reach
     | Flash -> Some Card.Keyword.Flash
     | Indestructible -> Some Card.Keyword.Indestructible
+    | Menace -> Some Card.Keyword.Menace
     | _ -> None)
   |> List.dedup_and_sort ~compare:Card.Keyword.compare
 ;;

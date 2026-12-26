@@ -44,6 +44,10 @@ module Keyword : sig
     | Reach
     | Flash
     | Indestructible
+    | Double_strike
+    | Menace
+    | Horsemanship
+    | Cant_be_blocked
   [@@deriving sexp, bin_io, compare, equal, hash, enumerate, yojson]
 end
 
@@ -125,6 +129,33 @@ module Visibility : sig
   val is_visible_to : t -> Seat.t -> bool
 end
 
+module Mana_capability : sig
+  type t =
+    | Choice of
+        { colors : Color.t list
+        ; colorless : bool
+        ; amount : int
+        ; activation_generic : int
+        ; life_cost : int
+        ; sacrifice_self : bool
+        }
+    | Pair of
+        { first : Color.t
+        ; second : Color.t
+        ; activation_generic : int
+        }
+    | Filter of
+        { color_a : Color.t
+        ; color_b : Color.t
+        }
+    | Bundle of
+        { colors : Color.t list
+        ; colorless_count : int
+        ; activation_generic : int
+        }
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+end
+
 module Permanent_view : sig
   type t =
     { instance_id : Ids.Card_instance_id.t
@@ -132,9 +163,11 @@ module Permanent_view : sig
     ; owner : Seat.t
     ; controller : Seat.t
     ; is_commander : bool
+    ; is_token : bool [@yojson.default false] [@sexp.default false]
     ; tapped : bool
     ; prepared_spell : string option [@yojson.default None] [@sexp.default None]
     ; rules_status : Quadrille_core.Rules_view.object_status option [@yojson.default None] [@sexp.default None]
+    ; evaluated_mana : Mana_capability.t list option [@yojson.default None] [@sexp.default None]
     ; summoning_sick : bool
     ; plus_one_counters : int
     ; damage_marked : int

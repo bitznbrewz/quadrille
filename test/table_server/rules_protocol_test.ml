@@ -1332,3 +1332,207 @@ let%test_unit "Codie import admits 100 cards and previews inset spells entirely 
       (List.map [ "prepare"; "adventure"; "modal_dfc" ] ~f:(fun layout ->
          List.count formats ~f:(String.equal layout))))
 ;;
+
+let%test_unit "Rules_session.restore preserves bot opening_bottomed_cards between Bottom and Keep_or_mull" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let island : P_card.Oracle_card.t =
+      { name = "Island"
+      ; mana_cost = P_card.Mana_cost.zero
+      ; types = [ Land ]
+      ; is_legendary = false
+      ; color_identity = [ U ]
+      ; oracle_text = "{T}: Add {U}."
+      ; power = None
+      ; toughness = None
+      ; keywords = []
+      ; effect_spec = Basic_or_dual_land [ U ]
+      }
+    in
+    let u_2drop : P_card.Oracle_card.t =
+      { name = "Sea Sprite"
+      ; mana_cost = P_card.Mana_cost.make ~generic:1 [ U ]
+      ; types = [ Creature ]
+      ; is_legendary = false
+      ; color_identity = [ U ]
+      ; oracle_text = ""
+      ; power = Some 2
+      ; toughness = Some 2
+      ; keywords = []
+      ; effect_spec = Vanilla_creature
+      }
+    in
+    let cmd : P_card.Oracle_card.t =
+      { name = "Blue Arbiter"
+      ; mana_cost = P_card.Mana_cost.make ~generic:2 [ U; U ]
+      ; types = [ Creature ]
+      ; is_legendary = true
+      ; color_identity = [ U ]
+      ; oracle_text = ""
+      ; power = Some 3
+      ; toughness = Some 4
+      ; keywords = []
+      ; effect_spec = Vanilla_creature
+      }
+    in
+    (* Standard 38-land mono-U deck: average 6-card hands are strong, so 0-1 land or
+       6-7 land opening hands reliably trigger a paid mulligan -> Bottom 1 in 2-seat mode. *)
+    let test_deck : Rules_deck.prepared_deck =
+      { deck =
+          { Quadrille_rules.Deck.name = "MonoUDeck"
+          ; commander = cmd
+          ; partner = None
+          ; mainboard =
+              List.init 38 ~f:(fun _ -> island) @ List.init 61 ~f:(fun _ -> u_2drop)
+          ; attractions = []
+          ; wishboard = []
+          ; primer = ""
+          }
+      ; card_art = String.Map.empty
+      ; commander_name = cmd.name
+      ; deck_name = "MonoUDeck"
+      }
+    in
+    let bot_spec : Rules_session.Bot_spec.t =
+      { persona = Protocol.Bot_persona.Timmy
+      ; engine = Protocol.Bot_engine.Heuristic
+      ; sparky_config = Bot_seat.Sparky_config.default ()
+      }
+    in
+    let seats =
+      [ { Rules_session.Seat_setup.seat = 0
+        ; deck = test_deck
+        ; name = "Human"
+        ; bot = None
+        }
+      ; { Rules_session.Seat_setup.seat = 1
+        ; deck = test_deck
+        ; name = "Bot"
+        ; bot = Some bot_spec
+        }
+      ]
+    in
+    let room_code = "mull-bottom-restore" in
+    let on_update ~new_logs:_ = ()
+    and on_bots_changed () = () in
+    let rec find_bottomed_session seed =
+      if seed > 60
+      then failwith "No seed triggered a Round-0 bot mulligan + Bottom 1"
+      else (
+        let%bind session =
+          Rules_session.create ~room_code ~seed ~seats ~on_update ~on_bots_changed ()
+          >>| Result.ok_or_failwith
+        in
+        let%bind () = Rules_session.advance_until_human_or_done session in
+        let st0 =
+          Rules_session.project_rules_state
+            ~viewer:(Viewer.Seat 0)
+            ~seats_readiness:[]
+            session
+        in
+        let decision_id = Option.value_exn st0.decision_id in
+        (* Human submits Round-0 Mulligan first so turn-order Decide advances to Bot Seat 1.
+           When Bot also mulligans, both enter Bottom 1 and advance_until_human_or_done
+           executes Bot's Bottom 1 immediately while pausing for Human's Bottom 1! *)
+        Rules_session.apply_human_action
+          session
+          ~seat:0
+          ~decision_id
+          (Protocol.Rules_action.Choose_option_indices { indices = [ 1 ] })
+        |> Result.ok_or_failwith;
+        let%bind () = Rules_session.advance_until_human_or_done session in
+        let live_bottomed =
+          Rules_session.For_testing.bot_opening_bottomed_cards session 1
+        in
+        if List.length live_bottomed = 1
+        then return (session, live_bottomed)
+        else (
+          Rules_session.close session;
+          find_bottomed_session (seed + 1)))
+    in
+    let%bind session, live_bottomed = find_bottomed_session 1 in
+    [%test_eq: int] 1 (List.length live_bottomed);
+    let persisted =
+      Rules_session.export_persisted_state session
+      |> Rules_session.Persisted_state.yojson_of_t
+      |> Rules_session.Persisted_state.t_of_yojson
+    in
+    Rules_session.close session;
+    let%map restored =
+      Rules_session.restore ~room_code ~persisted ~on_update ~on_bots_changed ()
+      >>| Result.ok_or_failwith
+    in
+    let restored_bottomed =
+      Rules_session.For_testing.bot_opening_bottomed_cards restored 1
+    in
+    [%test_eq: P_card.Oracle_card.t list] live_bottomed restored_bottomed;
+    Rules_session.close restored)
+;;
+
+let%test_unit "Rules_session restore preserves negotiated bot deals with identical \
+               created_seq"
+  =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let prepared_of_deck (deck : Quadrille_rules.Deck.t) : Rules_deck.prepared_deck =
+      { deck
+      ; card_art = String.Map.empty
+      ; commander_name = deck.commander.name
+      ; deck_name = deck.name
+      }
+    in
+    let bot_spec : Rules_session.Bot_spec.t =
+      { persona = Protocol.Bot_persona.Politician
+      ; engine = Protocol.Bot_engine.Heuristic
+      ; sparky_config = Bot_seat.Sparky_config.default ()
+      }
+    in
+    let seats =
+      List.map Quadrille_rules.Sample_decks.default_pod ~f:(fun (s, deck) ->
+        let idx = P_seat.to_int s in
+        { Rules_session.Seat_setup.seat = idx
+        ; deck = prepared_of_deck deck
+        ; name = sprintf "Bot_%d" idx
+        ; bot = Some bot_spec
+        })
+    in
+    let room_code = "deal-restore-seq" in
+    let on_update ~new_logs:_ = ()
+    and on_bots_changed () = () in
+    let%bind session =
+      Rules_session.create
+        ~room_code
+        ~seed:7
+        ~max_turns:8
+        ~seats
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let%bind () = Rules_session.advance_until_human_or_done session in
+    let live_ledgers =
+      List.init 4 ~f:(fun idx ->
+        idx, Rules_session.For_testing.bot_social_ledger session idx)
+    in
+    let any_deals_recorded =
+      List.exists live_ledgers ~f:(fun (_, ledger_opt) ->
+        Option.exists ledger_opt ~f:(fun l ->
+          not (List.is_empty l.active_deals && List.is_empty l.past_deals)))
+    in
+    assert any_deals_recorded;
+    let persisted =
+      Rules_session.export_persisted_state session
+      |> Rules_session.Persisted_state.yojson_of_t
+      |> Rules_session.Persisted_state.t_of_yojson
+    in
+    Rules_session.close session;
+    let%map restored =
+      Rules_session.restore ~room_code ~persisted ~on_update ~on_bots_changed ()
+      >>| Result.ok_or_failwith
+    in
+    List.iter live_ledgers ~f:(fun (idx, live_opt) ->
+      let restored_opt = Rules_session.For_testing.bot_social_ledger restored idx in
+      [%test_eq: P_talk.Social_ledger.t option] live_opt restored_opt);
+    Rules_session.close restored)
+;;

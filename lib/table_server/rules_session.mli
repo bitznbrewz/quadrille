@@ -245,3 +245,11 @@ val verify_replay_journal
   -> (Quadrille_pod.Replay_journal.Verify_report.t, string) Result.t
 
 val close : t -> unit
+
+module For_testing : sig
+  (** Read-only accessor for a bot seat's tracked London-bottomed opening cards. *)
+  val bot_opening_bottomed_cards : t -> Seat.t -> Quadrille_protocol.Card.Oracle_card.t list
+
+  (** Read-only accessor for a bot seat's active [Social_ledger.t]. *)
+  val bot_social_ledger : t -> Seat.t -> Quadrille_protocol.Table_talk.Social_ledger.t option
+end

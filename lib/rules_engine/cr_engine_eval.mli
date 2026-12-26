@@ -95,6 +95,7 @@ val untapped_mana_sources
   :  ?paying_for:(Cr_object.t * Evaluated_characteristics.t)
   -> ?exclude_ids:Ids.Card_instance_id.Set.t
   -> ?assume_tapped:Ids.Card_instance_id.Set.t
+  -> ?ignore_tapped_and_sick:bool
   -> t
   -> Seat.t
   -> Cr_mana.Mana_source.t list

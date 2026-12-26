@@ -12,6 +12,19 @@ val record_speech : t -> Seat.t -> Table_talk.Trigger.t -> Table_talk.Submission
 val record_audit_event : t -> Event.Payload.t -> unit
 val reveal_card_to_seat : t -> card_id:Ids.Card_instance_id.t -> viewer:Seat.t -> unit
 val project_for_seat : t -> Seat.t -> View.Seat_view.t
+
+val determinize_for_seat
+  :  t
+  -> observer:Seat.t
+  -> seed:int
+  -> sample_opponent_cards:
+       (seat:Seat.t
+        -> unknown_hand_count:int
+        -> unknown_library_count:int
+        -> rng:Splittable_random.t
+        -> Card.Oracle_card.t list * Card.Oracle_card.t list)
+  -> t
+
 val events : t -> Event.t list
 val stats : t -> Engine_intf.Engine_stats.t
 

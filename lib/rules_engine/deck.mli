@@ -28,6 +28,10 @@ val cards : t -> Card.Oracle_card.t list
 
 (** The lights of the pinned printing, or [] for a non-Attraction. *)
 val attraction_lights : string -> int list
+
+(** Deterministic canonical Attraction name from the pinned Oracle table, used when
+    scrubbing unrevealed opponent Attraction decks during determinization. *)
+val canonical_attraction_name : unit -> string
 val commander_name : t -> string
 val color_identity : t -> Card.Color.t list
 

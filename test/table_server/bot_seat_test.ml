@@ -2682,3 +2682,260 @@ let%expect_test "Round 2 regression: spectator-hosted all-bot room stays control
     spec_all_bot: init_humans=false after_remove_humans=false paused_ok=true resumed_ok=true replacement_ok=true after_replace_humans=false after_human_join=true locked_out=true
     |}]
 ;;
+
+let%expect_test "Bot_bridge: preserves Target.Stack_item, lethal player burn, cross-seat removal slots, and leave_open mana"
+  =
+  let island_1 = make_bf_obj ~id:1 ~name:"Island" ~type_line:"Basic Land — Island" ~is_land:true () in
+  let island_2 = make_bf_obj ~id:2 ~name:"Island" ~type_line:"Basic Land — Island" ~is_land:true () in
+  let mountain_1 =
+    make_bf_obj ~id:3 ~name:"Mountain" ~type_line:"Basic Land — Mountain" ~is_land:true ()
+  in
+  let mountain_2 =
+    make_bf_obj ~id:4 ~name:"Mountain" ~type_line:"Basic Land — Mountain" ~is_land:true ()
+  in
+  let tap_leave_uu =
+    Bot_macros.solve_mana_payment_with_reservation
+      ~leave_open:[ Quadrille_core.Color.Blue; Quadrille_core.Color.Blue ]
+      ~battlefield:[ island_1; island_2; mountain_1; mountain_2 ]
+      ~summoning_sick_ids:Int.Set.empty
+      ~mana_cost:"{1}{R}"
+      ~extra_generic:0
+  in
+  (* Counterexample #6: 2 Islands + 1 Mountain, pay {1} while reserving {U}{R} ->
+     must tap one Island and keep the other Island + sole Mountain untapped! *)
+  let tap_joint_ur =
+    Bot_macros.solve_mana_payment_with_reservation
+      ~leave_open:[ Quadrille_core.Color.Blue; Quadrille_core.Color.Red ]
+      ~battlefield:[ island_1; island_2; mountain_1 ]
+      ~summoning_sick_ids:Int.Set.empty
+      ~mana_cost:"{1}"
+      ~extra_generic:0
+  in
+  printf
+    "leave_uu_taps=%s joint_ur_taps=%s\n"
+    (Sexp.to_string ([%sexp_of: int list option] tap_leave_uu))
+    (Sexp.to_string ([%sexp_of: int list option] tap_joint_ur));
+  let make_hand_obj ~id ~name ~type_line ~mana_cost ~oracle_text =
+    let base = make_bf_obj ~id ~name ~type_line ~mana_cost ~oracle_text () in
+    { base with zone = Zone.Hand 0 }
+  in
+  let bolt =
+    make_hand_obj
+      ~id:50
+      ~name:"Lightning Bolt"
+      ~type_line:"Instant"
+      ~mana_cost:"{R}"
+      ~oracle_text:"Lightning Bolt deals 3 damage to any target."
+  in
+  let cs =
+    make_hand_obj
+      ~id:51
+      ~name:"Counterspell"
+      ~type_line:"Instant"
+      ~mana_cost:"{U}{U}"
+      ~oracle_text:"Counter target spell."
+  in
+  let vindicate =
+    make_hand_obj
+      ~id:52
+      ~name:"Generous Gift"
+      ~type_line:"Instant"
+      ~mana_cost:"{2}{W}"
+      ~oracle_text:"Destroy target permanent."
+  in
+  let plains = make_bf_obj ~id:5 ~name:"Plains" ~type_line:"Basic Land — Plains" ~is_land:true () in
+  (* Seat 1 has 7 huge 8/8 creatures; Seat 2 has 1 modest 2/2 and is at 3 life *)
+  let s1_creatures =
+    List.init 7 ~f:(fun i ->
+      let o =
+        make_bf_obj
+          ~id:(100 + i)
+          ~name:(sprintf "Seat1 Giant %d" i)
+          ~type_line:"Creature — Giant"
+          ~power:(Some "8")
+          ~toughness:(Some "8")
+          ()
+      in
+      { o with owner = 1; controller = 1; zone = Zone.Battlefield 1 })
+  in
+  let s2_bear =
+    let o =
+      make_bf_obj
+        ~id:200
+        ~name:"Seat2 Bear"
+        ~type_line:"Creature — Bear"
+        ~power:(Some "2")
+        ~toughness:(Some "2")
+        ()
+    in
+    { o with owner = 2; controller = 2; zone = Zone.Battlefield 2 }
+  in
+  let mk_player ~seat ~life ~hand ~battlefield : View.Player_view.t =
+    { seat
+    ; name = sprintf "P%d" seat
+    ; life
+    ; commander_damage = []
+    ; counters = Counter_map.empty
+    ; commander_casts = []
+    ; emblems = []
+    ; rules_status = None
+    ; auto_pass = Auto_pass.Off
+    ; mulligan_count = 0
+    ; library_count = 60
+    ; revealed_library_top = None
+    ; hand_count = List.length hand
+    ; hand
+    ; revealed_hand_cards = []
+    ; battlefield
+    ; graveyard = []
+    ; exile = []
+    ; command = []
+    }
+  in
+  let view : View.t =
+    { viewer = Viewer.Seat 0
+    ; turn_number = 4
+    ; active_player = 0
+    ; step = Step.First_main
+    ; priority = Some 0
+    ; passed_seats = []
+    ; can_reopen_priority = true
+    ; players =
+        [ mk_player
+            ~seat:0
+            ~life:40
+            ~hand:[ bolt; cs; vindicate ]
+            ~battlefield:[ island_1; island_2; mountain_1; mountain_2; plains ]
+        ; mk_player ~seat:1 ~life:40 ~hand:[] ~battlefield:s1_creatures
+        ; mk_player ~seat:2 ~life:3 ~hand:[] ~battlefield:[ s2_bear ]
+        ]
+    ; stack =
+        [ { id = 900
+          ; card_id = None
+          ; kind = Stack_item_kind.Card 901
+          ; card =
+              Some
+                (Card_ref.simple
+                   ~type_line:"Sorcery"
+                   ~mana_cost:"{2}{B}{B}"
+                   ~oracle_text:"Destroy all creatures."
+                   ~is_land:false
+                   ~is_permanent:false
+                   "Damnation")
+          ; controller = 1
+          ; label = "Damnation"
+          ; targets = []
+          }
+        ]
+    ; arrows = []
+    ; library_view = None
+    ; castable_ids = []
+    ; alerts = []
+    }
+  in
+  let mapping = Bot_bridge.Seat_mapping.create ~my_seat:0 ~players:view.players () in
+  let choices =
+    Bot_bridge.legal_priority_choices
+      ~mapping
+      ~my_seat:0
+      ~land_played_this_turn:true
+      ~summoning_sick_ids:Int.Set.empty
+      view
+  in
+  let has_stack_item_target =
+    List.exists choices ~f:(fun (_, m) ->
+      match m with
+      | Bot_macros.Macro.Cast_from_hand { card_name = "Counterspell"; targets = [ Target.Stack_item 900 ]; _ } ->
+        true
+      | _ -> false)
+  in
+  let has_lethal_player_bolt =
+    List.exists choices ~f:(fun (_, m) ->
+      match m with
+      | Bot_macros.Macro.Cast_from_hand { card_name = "Lightning Bolt"; targets = [ Target.Player 2 ]; _ } ->
+        true
+      | _ -> false)
+  in
+  let has_seat2_removal =
+    List.exists choices ~f:(fun (_, m) ->
+      match m with
+      | Bot_macros.Macro.Cast_from_hand { card_name = "Generous Gift"; targets = [ Target.Object 200 ]; _ } ->
+        true
+      | _ -> false)
+  in
+  printf
+    "stack_item_preserved=%b lethal_player_bolt=%b cross_seat_slot=%b\n"
+    has_stack_item_target
+    has_lethal_player_bolt
+    has_seat2_removal;
+  (* Verify Sandbox bridge preserves revealed_hand_cards into privately_revealed_to_me +
+     revealed_card_zones so Bot_belief recognizes revealed Counterspells/Wraths! *)
+  let counterspell_ref =
+    Card_ref.simple
+      ~type_line:"Instant"
+      ~mana_cost:"{U}{U}"
+      ~oracle_text:"Counter target spell."
+      ~is_land:false
+      ~is_permanent:false
+      "Counterspell"
+  in
+  let view_with_reveal =
+    { view with
+      players =
+        List.map view.players ~f:(fun p ->
+          if p.seat = 1
+          then
+            { p with
+              hand_count = 3
+            ; revealed_hand_cards = [ counterspell_ref ]
+            ; battlefield =
+                [ { island_1 with owner = 1; controller = 1 }
+                ; { island_2 with owner = 1; controller = 1 }
+                ]
+            }
+          else p)
+    }
+  in
+  let proto_view =
+    Bot_bridge.build_seat_view
+      ~game_id:(Quadrille_protocol.Ids.Game_id.of_int 77)
+      ~mapping
+      ~my_seat:0
+      ~deck_name:"Test"
+      ~summoning_sick_ids:Int.Set.empty
+      ~log:[]
+      view_with_reveal
+  in
+  let belief = Quadrille_pod.Bot_belief.infer proto_view in
+  let opp_cs_prob = belief.max_counterspell_prob in
+  printf
+    "sandbox_revealed_hand: count=%d zone_count=%d cs_prob=%.2f\n"
+    (List.length proto_view.privately_revealed_to_me)
+    (List.length proto_view.revealed_card_zones)
+    opp_cs_prob;
+  (* Verify imperative "Deal 4 damage to any target." (Lightning Helix) parses as
+     Direct_damage { amount = 4; can_target_player = true } and generates targeted choices. *)
+  let helix_ref =
+    Card_ref.simple
+      ~type_line:"Instant"
+      ~mana_cost:"{R}{W}"
+      ~oracle_text:"Deal 4 damage to any target. You gain 4 life."
+      ~is_land:false
+      ~is_permanent:false
+      "Lightning Helix"
+  in
+  let helix_oracle = Bot_bridge.card_ref_to_oracle helix_ref in
+  let helix_direct_4 =
+    match helix_oracle.effect_spec with
+    | Direct_damage { amount = 4; can_target_player = true } -> true
+    | _ -> false
+  in
+  printf "helix_direct_4=%b\n" helix_direct_4;
+  [%expect
+    {|
+    leave_uu_taps=((3 4)) joint_ur_taps=((2))
+    stack_item_preserved=true lethal_player_bolt=true cross_seat_slot=true
+    sandbox_revealed_hand: count=1 zone_count=1 cs_prob=1.00
+    helix_direct_4=true
+    |}]
+;;

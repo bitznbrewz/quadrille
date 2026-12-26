@@ -987,6 +987,7 @@ let record_speech = Cr_engine_view.record_speech
 let record_audit_event = Cr_engine_view.record_audit_event
 let reveal_card_to_seat = Cr_engine_view.reveal_card_to_seat
 let project_for_seat = Cr_engine_view.project_for_seat
+let determinize_for_seat = Cr_engine_view.determinize_for_seat
 let events = Cr_engine_view.events
 let stats = Cr_engine_view.stats
 let invariant = Cr_engine_view.invariant

@@ -135,6 +135,10 @@ module Cr_keyword = struct
     | Reach -> Reach
     | Flash -> Flash
     | Indestructible -> Indestructible
+    | Double_strike -> Double_strike
+    | Menace -> Menace
+    | Horsemanship -> Horsemanship
+    | Cant_be_blocked -> Cant_be_blocked
   ;;
 
   let to_protocol_keyword : t -> Card.Keyword.t option = function
@@ -148,14 +152,15 @@ module Cr_keyword = struct
     | Reach -> Some Reach
     | Flash -> Some Flash
     | Indestructible -> Some Indestructible
-    | Double_strike
+    | Double_strike -> Some Double_strike
+    | Menace -> Some Menace
+    | Horsemanship -> Some Horsemanship
+    | Cant_be_blocked -> Some Cant_be_blocked
     | Attack_haste
     | Shroud
     | Hexproof
     | Hexproof_from_instants
-    | Menace
     | Defender
-    | Cant_be_blocked
     | Ward _ | Ward_life _
     | Prowess
     | Extort
@@ -171,7 +176,6 @@ module Cr_keyword = struct
     | Soulbond
     | Changeling
     | Devoid
-    | Horsemanship
     | Protection_from_creature_type _
     | Crew_power_plus_two -> None
   ;;

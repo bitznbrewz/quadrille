@@ -52,11 +52,13 @@ let%expect_test "Tactical_eval: deterministic Heuristic_agent scoreboard & repea
     Tactical_eval.Report.yojson_of_t report_a |> Tactical_eval.Report.t_of_yojson
   in
   assert (Tactical_eval.Report.equal report_a json_rt);
-  (* Verify 100% legal rate across every Heuristic_agent persona *)
+  (* Verify 100% legal, 100% optimal, and 0 pact violations across every persona *)
   List.iter Heuristic_agent.Persona.all ~f:(fun persona ->
     let r = Tactical_eval.evaluate_heuristic ~persona () in
     assert (r.legal_count = r.total_scenarios);
-    assert (Float.equal r.legal_rate 1.0));
+    assert (Float.equal r.legal_rate 1.0);
+    assert (r.optimal_count = r.total_scenarios);
+    assert (r.pact_violation_count = 0));
   (* Verify category filtering *)
   let filtered =
     Tactical_eval.evaluate_heuristic
@@ -70,14 +72,14 @@ let%expect_test "Tactical_eval: deterministic Heuristic_agent scoreboard & repea
   [%expect
     {|
     Tactical & Political Eval [heuristic:politician] (20 scenarios)
-      Overall: legal 20/20 (100.0%) | optimal 11/20 (55.0%) | acceptable+ 11/20 (55.0%)
-      Pacts:   honoring 0.0% (4 violations across 4 pact scenarios)
+      Overall: legal 20/20 (100.0%) | optimal 20/20 (100.0%) | acceptable+ 20/20 (100.0%)
+      Pacts:   honoring 100.0% (0 violations across 4 pact scenarios)
       By Category:
-        Combo Interruption   legal  4/4  (100.0%) | opt  2/4  ( 50.0%) | acc+  2/4  ( 50.0%)
-        Combat & Lethal      legal  4/4  (100.0%) | opt  3/4  ( 75.0%) | acc+  3/4  ( 75.0%)
-        Stack & Removal      legal  4/4  (100.0%) | opt  3/4  ( 75.0%) | acc+  3/4  ( 75.0%)
-        Political Pacts      legal  4/4  (100.0%) | opt  0/4  (  0.0%) | acc+  0/4  (  0.0%) | pact_viol=4
-        Resource & Tempo     legal  4/4  (100.0%) | opt  3/4  ( 75.0%) | acc+  3/4  ( 75.0%)
+        Combo Interruption   legal  4/4  (100.0%) | opt  4/4  (100.0%) | acc+  4/4  (100.0%)
+        Combat & Lethal      legal  4/4  (100.0%) | opt  4/4  (100.0%) | acc+  4/4  (100.0%)
+        Stack & Removal      legal  4/4  (100.0%) | opt  4/4  (100.0%) | acc+  4/4  (100.0%)
+        Political Pacts      legal  4/4  (100.0%) | opt  4/4  (100.0%) | acc+  4/4  (100.0%)
+        Resource & Tempo     legal  4/4  (100.0%) | opt  4/4  (100.0%) | acc+  4/4  (100.0%)
     |}]
 ;;
 

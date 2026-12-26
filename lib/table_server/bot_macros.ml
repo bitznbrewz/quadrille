@@ -217,7 +217,12 @@ let pool_of_sources (sources : Mana_source.t list) =
       Quadrille_core.Mana.Pool.add ~amount ~snow prod p))
 ;;
 
-let solve_mana_payment ~battlefield ~summoning_sick_ids ~mana_cost ~extra_generic
+let solve_mana_payment_with_reservation
+      ~leave_open
+      ~battlefield
+      ~summoning_sick_ids
+      ~mana_cost
+      ~extra_generic
   : int list option
   =
   let clean_cost = String.strip mana_cost in
@@ -231,6 +236,17 @@ let solve_mana_payment ~battlefield ~summoning_sick_ids ~mana_cost ~extra_generi
         if extra_generic > 0
         then Quadrille_core.Mana.Cost.add_generic base_cost extra_generic
         else base_cost
+      in
+      let leave_cost_opt =
+        if List.is_empty leave_open
+        then None
+        else
+          let syms =
+            List.map leave_open ~f:(fun c ->
+              sprintf "{%c}" (Quadrille_core.Color.to_char c))
+            |> String.concat
+          in
+          Quadrille_core.Mana.Cost.of_string syms |> Result.ok
       in
       let sources = infer_mana_sources ~battlefield ~summoning_sick_ids in
       let full_pool = pool_of_sources sources in
@@ -248,8 +264,6 @@ let solve_mana_payment ~battlefield ~summoning_sick_ids ~mana_cost ~extra_generi
         if not (Quadrille_core.Mana.Pool.can_pay ~x full_pool cost)
         then None
         else (
-          (* Order sources from highest keep-priority to lowest, then try dropping each
-             source from the selected tap set while preserving exact payment validity. *)
           let ordered =
             List.sort sources ~compare:(fun a b ->
               let c = Int.compare b.keep_priority a.keep_priority in
@@ -267,10 +281,88 @@ let solve_mana_payment ~battlefield ~summoning_sick_ids ~mana_cost ~extra_generi
               then prune rest candidate
               else prune rest kept
           in
-          let minimal_sources = prune ordered ordered in
-          Some
-            (List.map minimal_sources ~f:(fun s -> s.object_id)
-             |> List.sort ~compare:Int.compare)))
+          match leave_cost_opt with
+          | None ->
+            let minimal_sources = prune ordered ordered in
+            Some
+              (List.map minimal_sources ~f:(fun s -> s.object_id)
+               |> List.sort ~compare:Int.compare)
+          | Some leave_cost ->
+            (* Jointly partition [sources = reserved ⊔ tap_pool] so that [reserved]
+               satisfies [leave_cost] AND [tap_pool] satisfies [cost]. Deduplicate
+               identical production profiles at each recursion depth for speed. *)
+            let produces_any_reserved (s : Mana_source.t) =
+              List.exists s.productions ~f:(fun (prod, _, _) ->
+                match prod with
+                | Quadrille_core.Mana.Production.Any_color -> true
+                | Fixed c -> List.mem leave_open c ~equal:Quadrille_core.Color.equal
+                | Choice cs ->
+                  List.exists cs ~f:(fun c ->
+                    List.mem leave_open c ~equal:Quadrille_core.Color.equal)
+                | Colorless -> false)
+            in
+            let res_candidates =
+              List.filter ordered ~f:produces_any_reserved
+            in
+            let max_res_size = Int.min (List.length leave_open) (List.length res_candidates) in
+            let can_pay_without reserved_ids =
+              let tap_pool =
+                List.filter sources ~f:(fun s -> not (Set.mem reserved_ids s.object_id))
+              in
+              Quadrille_core.Mana.Pool.can_pay ~x (pool_of_sources tap_pool) cost
+            in
+            let rec find_reserved ~k ~picked ~picked_ids ~rem =
+              if Quadrille_core.Mana.Pool.can_pay ~x:0 (pool_of_sources picked) leave_cost
+              then if can_pay_without picked_ids then Some picked_ids else None
+              else if k <= 0
+              then None
+              else (
+                let rec try_list seen_prods = function
+                  | [] -> None
+                  | (src : Mana_source.t) :: rest ->
+                    if List.mem
+                         seen_prods
+                         src.productions
+                         ~equal:[%equal: (Quadrille_core.Mana.Production.t * int * bool) list]
+                    then try_list seen_prods rest
+                    else (
+                      match
+                        find_reserved
+                          ~k:(k - 1)
+                          ~picked:(src :: picked)
+                          ~picked_ids:(Set.add picked_ids src.object_id)
+                          ~rem:rest
+                      with
+                      | Some _ as ok -> ok
+                      | None -> try_list (src.productions :: seen_prods) rest)
+                in
+                try_list [] rem)
+            in
+            (match
+               find_reserved
+                 ~k:max_res_size
+                 ~picked:[]
+                 ~picked_ids:Int.Set.empty
+                 ~rem:res_candidates
+             with
+             | None -> None
+             | Some reserved_ids ->
+               let tap_pool =
+                 List.filter ordered ~f:(fun s -> not (Set.mem reserved_ids s.object_id))
+               in
+               let minimal_sources = prune tap_pool tap_pool in
+               Some
+                 (List.map minimal_sources ~f:(fun s -> s.object_id)
+                  |> List.sort ~compare:Int.compare))))
+;;
+
+let solve_mana_payment ~battlefield ~summoning_sick_ids ~mana_cost ~extra_generic =
+  solve_mana_payment_with_reservation
+    ~leave_open:[]
+    ~battlefield
+    ~summoning_sick_ids
+    ~mana_cost
+    ~extra_generic
 ;;
 
 let format_combat_summary (assignments : Attack_assignment.t list) =

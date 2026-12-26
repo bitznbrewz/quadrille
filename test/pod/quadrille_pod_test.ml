@@ -780,6 +780,7 @@ let%expect_test "turn-plan aborts on illegal step, targeted spells, opponent act
           ; stack = []
           ; my_hand = []
           ; privately_revealed_to_me = []
+          ; revealed_card_zones = []
           ; recent_talk = []
           ; recent_public_log = []
           }
@@ -2612,7 +2613,7 @@ let%expect_test "RPC intent & verdicts, v1–v4 join rejection, NDJSON structure
   [%expect
     {|
     bin_io tags: Decision_source=0,1,2,3,4 Payload(start/end/agreed/status)=0,18,19,20
-    RPC versions: join_seat=6 submit_speech=2
+    RPC versions: join_seat=7 submit_speech=2
     Old v1 Async_rpc client rejected cleanly=true
     Old v2 Async_rpc client rejected cleanly=true
     Old v3 Async_rpc client rejected cleanly=true

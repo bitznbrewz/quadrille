@@ -329,6 +329,47 @@ let is_deal_message ~bot_name (text : string) =
   mentions_me || has_deal_kw
 ;;
 
+let apply_mana_constraint_to_macro
+      ~(my_player_opt : View.Player_view.t option)
+      ~summoning_sick_ids
+      ~(mana_constraint : P_action.Mana_constraint.t option)
+      (macro : Bot_macros.Macro.t)
+  =
+  match mana_constraint, macro, my_player_opt with
+  | ( Some { leave_open }
+    , Bot_macros.Macro.Cast_from_hand
+        ({ object_id; card_name; from_command_zone; _ } as cast)
+    , Some me )
+    when not (List.is_empty leave_open) ->
+    let zone = if from_command_zone then me.command else me.hand in
+    (match List.find zone ~f:(fun o -> o.id = object_id) with
+     | Some obj ->
+       (match Bot_macros.active_face_opt obj with
+        | Some face ->
+          let tax =
+            if from_command_zone && obj.is_commander
+            then
+              List.find me.commander_casts ~f:(fun c ->
+                String.equal c.commander_name card_name)
+              |> Option.value_map ~default:0 ~f:(fun c -> c.count * 2)
+            else 0
+          in
+          let core_leave = List.map leave_open ~f:Quadrille_protocol.Card.Color.to_core in
+          (match
+             Bot_macros.solve_mana_payment_with_reservation
+               ~leave_open:core_leave
+               ~battlefield:me.battlefield
+               ~summoning_sick_ids
+               ~mana_cost:face.mana_cost
+               ~extra_generic:tax
+           with
+           | Some tap_ids -> Bot_macros.Macro.Cast_from_hand { cast with tap_ids }
+           | None -> macro)
+        | None -> macro)
+     | None -> macro)
+  | _ -> macro
+;;
+
 let is_own_strategic_step = function
   | Step.First_main | Step.Second_main | Step.Declare_attackers -> true
   | _ -> false
@@ -1057,9 +1098,14 @@ let spawn_with_transport
                             talked_stack_ids := Set.add !talked_stack_ids top.id);
                           let chosen_macro =
                             match action with
-                            | P_action.Choose_legal_index { index; _ } ->
+                            | P_action.Choose_legal_index { index; mana_constraint } ->
                               (match List.nth choices index with
-                               | Some (_, m) -> m
+                               | Some (_, m) ->
+                                 apply_mana_constraint_to_macro
+                                   ~my_player_opt
+                                   ~summoning_sick_ids:!summoning_sick_ids
+                                   ~mana_constraint
+                                   m
                                | None -> Bot_macros.Macro.Pass_priority)
                             | P_action.Pass _ | _ -> Bot_macros.Macro.Pass_priority
                           in
@@ -1264,9 +1310,14 @@ let spawn_with_transport
                               if should_talk_turn then talked_turn_key := Some turn_key;
                               let chosen_macro =
                                 match action with
-                                | P_action.Choose_legal_index { index; _ } ->
+                                | P_action.Choose_legal_index { index; mana_constraint } ->
                                   (match List.nth choices index with
-                                   | Some (_, m) -> m
+                                   | Some (_, m) ->
+                                     apply_mana_constraint_to_macro
+                                       ~my_player_opt
+                                       ~summoning_sick_ids:!summoning_sick_ids
+                                       ~mana_constraint
+                                       m
                                    | None -> Bot_macros.Macro.Pass_priority)
                                 | P_action.Pass _ | _ -> Bot_macros.Macro.Pass_priority
                               in

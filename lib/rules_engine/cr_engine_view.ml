@@ -36,10 +36,22 @@ let visible_stack t =
 
 (* Keep seat prompts, observers and the live table on the same public
    projection. Do not reconstruct a choice from a possibly hidden source. *)
-let stack_entry_view (s : stack_item) : View.Stack_entry_view.t =
+let stack_entry_view t (s : stack_item) : View.Stack_entry_view.t =
+  let owner, is_copy, is_commander =
+    match s.kind with
+    | Spell { plan; origin = Cast_card } ->
+      (match find_obj t plan.obj_id with
+       | Some obj -> Some obj.owner, obj.is_token, obj.is_commander
+       | None -> None, false, false)
+    | Spell { origin = Cast_copy _ | Spell_copy; _ } -> None, true, false
+    | Activated _ | Triggered _ -> None, true, false
+  in
   { stack_id = s.stack_id
   ; source_card_id = s.source_card_id
   ; controller = s.controller
+  ; owner
+  ; is_copy
+  ; is_commander
   ; card_name = s.card_name
   ; oracle_text = s.oracle_text
   ; target = s.target
@@ -577,22 +589,127 @@ let project_for_seat t for_seat : View.Seat_view.t =
           List.map (player t src).commanders ~f:(fun (id, printed) ->
             src, Printed_characteristics.name printed, damage_from_commander p id))
       in
+      let graveyard_top_objs = List.take p.graveyard 5 |> List.map ~f:(obj_exn t) in
+      let floating_mana =
+        let colored =
+          List.filter_map Card.Color.all ~f:(fun c ->
+            let n = Mana_pool.get p.mana_pool (Mana_symbol.Color c) in
+            Option.some_if (n > 0) (Some c, n))
+        in
+        let colorless =
+          let n = Mana_pool.get p.mana_pool Mana_symbol.Colorless in
+          if n > 0 then [ None, n ] else []
+        in
+        colored @ colorless
+      in
       ({ seat = s
        ; deck_name = p.deck_name
        ; alive = p.alive
        ; life = p.life
        ; hand_count = List.length p.hand
        ; library_count = List.length p.library
-       ; graveyard_top =
-           List.take p.graveyard 5 |> List.map ~f:(fun id -> Cr_object.physical_name (obj_exn t id))
+       ; graveyard_top = List.map graveyard_top_objs ~f:Cr_object.physical_name
+       ; graveyard_top_cards =
+           List.filter_map graveyard_top_objs ~f:(fun o ->
+             Option.some_if (not o.is_token) (Cr_object.For_view.oracle o))
        ; command_zone
+       ; commander_color_identity = p.commander_colors
+       ; has_commander_identity = true
        ; commander_casts
        ; emblems = emblems t s
        ; rules_status = player_status_with_eval t ~eval s
        ; commander_damage_taken
        ; open_mana_sources
+       ; floating_mana
        }
        : View.Public_player_summary.t))
+  in
+  let mana_capabilities_of_modes (modes : Cr_mana.Mana_mode.t list)
+    : Card.Mana_capability.t list
+    =
+    let split_syms syms =
+      List.fold syms ~init:([], 0) ~f:(fun (cols, c_cnt) -> function
+        | Mana_symbol.Color c -> c :: cols, c_cnt
+        | Colorless -> cols, c_cnt + 1)
+      |> fun (cols, c_cnt) -> List.rev cols, c_cnt
+    in
+    List.filter_map modes ~f:(function
+      | Produce_choice { options; amount; life_cost; sacrifice_self; _ } ->
+        let cols, c_cnt = split_syms options in
+        Some
+          (Card.Mana_capability.Choice
+             { colors = cols
+             ; colorless = c_cnt > 0
+             ; amount
+             ; activation_generic = 0
+             ; life_cost
+             ; sacrifice_self
+             })
+      | Produce_pair { first; second; activation_generic; _ } ->
+        Some (Pair { first; second; activation_generic })
+      | Filter_pair { color_a; color_b; _ } -> Some (Filter { color_a; color_b })
+      | Produce_bundle { symbols; _ } ->
+        let cols, c_cnt = split_syms symbols in
+        Some (Bundle { colors = cols; colorless_count = c_cnt; activation_generic = 0 })
+      | Convert { activation_generic; output = `All syms } ->
+        let cols, c_cnt = split_syms syms in
+        Some (Bundle { colors = cols; colorless_count = c_cnt; activation_generic })
+      | Convert { activation_generic; output = `One syms } ->
+        let cols, c_cnt = split_syms syms in
+        Some
+          (Choice
+             { colors = cols
+             ; colorless = c_cnt > 0
+             ; amount = 1
+             ; activation_generic
+             ; life_cost = 0
+             ; sacrifice_self = false
+             })
+      | Tap_without_symbol sym ->
+        let cols, c_cnt = split_syms [ sym ] in
+        Some
+          (Choice
+             { colors = cols
+             ; colorless = c_cnt > 0
+             ; amount = 1
+             ; activation_generic = 0
+             ; life_cost = 0
+             ; sacrifice_self = false
+             })
+      | Nontapping { options; amount; uses } ->
+        let cols, c_cnt = split_syms options in
+        Some
+          (Choice
+             { colors = cols
+             ; colorless = c_cnt > 0
+             ; amount = amount * uses
+             ; activation_generic = 0
+             ; life_cost = 0
+             ; sacrifice_self = false
+             })
+      | Conditional { options; spend = `Scry _; _ } ->
+        let cols, c_cnt = split_syms options in
+        Some
+          (Choice
+             { colors = cols
+             ; colorless = c_cnt > 0
+             ; amount = 1
+             ; activation_generic = 0
+             ; life_cost = 0
+             ; sacrifice_self = false
+             })
+      | Conditional _ -> None)
+  in
+  let eval_mana_by_id =
+    List.fold (all_seats t) ~init:Ids.Card_instance_id.Map.empty ~f:(fun acc s ->
+      if not (player t s).alive
+      then acc
+      else
+        List.fold
+          (untapped_mana_sources ~ignore_tapped_and_sick:true t s)
+          ~init:acc
+          ~f:(fun m src ->
+            Map.set m ~key:src.source_id ~data:(mana_capabilities_of_modes src.modes)))
   in
   let battlefield =
     List.filter_map t.battlefield ~f:(fun id ->
@@ -614,9 +731,11 @@ let project_for_seat t for_seat : View.Seat_view.t =
            ; owner = obj.owner
            ; controller = ev.controller
            ; is_commander = obj.is_commander
+           ; is_token = obj.is_token
            ; tapped = obj.tapped
            ; prepared_spell = prepared_spell_name t obj
            ; rules_status = object_status t obj
+           ; evaluated_mana = Some (Map.find eval_mana_by_id id |> Option.value ~default:[])
            ; summoning_sick = summoning_sick obj ev
            ; plus_one_counters = plus_one
            ; damage_marked = obj.damage_marked
@@ -624,15 +743,17 @@ let project_for_seat t for_seat : View.Seat_view.t =
            : Card.Permanent_view.t)
       | _ -> None)
   in
-  let stack = List.map (visible_stack t) ~f:stack_entry_view in
+  let stack = List.map (visible_stack t) ~f:(stack_entry_view t) in
   let my_hand =
     List.map (player t for_seat).hand ~f:(fun id ->
       let c = obj_exn t id in
       ({ instance_id = id; oracle = Cr_object.For_view.oracle c } : View.Hand_card_view.t))
   in
-  let privately_revealed_to_me =
-    let show owner (obj : Cr_object.t) =
-      owner, ({ instance_id = obj.id; oracle = Cr_object.For_view.oracle obj } : View.Hand_card_view.t)
+  let privately_revealed_entries =
+    let show owner zone (obj : Cr_object.t) =
+      ( owner
+      , ({ instance_id = obj.id; oracle = Cr_object.For_view.oracle obj } : View.Hand_card_view.t)
+      , (obj.id, zone) )
     in
     let library owner =
       let top = library_top t ~eval ~public_only:(not (Seat.equal owner for_seat)) owner in
@@ -643,16 +764,24 @@ let project_for_seat t for_seat : View.Seat_view.t =
           Card.Visibility.is_visible_to (obj_exn t id).visibility for_seat
           && not (Option.exists top ~f:(fun obj -> Ids.Card_instance_id.equal id obj.id)))
         |> List.sort ~compare:Ids.Card_instance_id.compare
-        |> List.map ~f:(fun id -> show owner (obj_exn t id))
+        |> List.map ~f:(fun id -> show owner View.Revealed_zone.Library_other (obj_exn t id))
       in
-      List.map (Option.to_list top) ~f:(show owner) @ others
+      List.map (Option.to_list top) ~f:(show owner View.Revealed_zone.Library_top) @ others
     in
     library for_seat @
     List.concat_map (opponents_in_game t for_seat) ~f:(fun opp ->
       List.filter_map (player t opp).hand ~f:(fun id ->
         let c = obj_exn t id in
-        Option.some_if (Card.Visibility.is_visible_to c.visibility for_seat) (show opp c))
+        Option.some_if
+          (Card.Visibility.is_visible_to c.visibility for_seat)
+          (show opp View.Revealed_zone.Hand c))
       @ library opp)
+  in
+  let privately_revealed_to_me =
+    List.map privately_revealed_entries ~f:(fun (owner, card, _) -> owner, card)
+  in
+  let revealed_card_zones =
+    List.map privately_revealed_entries ~f:(fun (_, _, z) -> z)
   in
   { game_id = t.game_id
   ; for_seat
@@ -665,12 +794,603 @@ let project_for_seat t for_seat : View.Seat_view.t =
   ; stack
   ; my_hand
   ; privately_revealed_to_me
+  ; revealed_card_zones
   ; recent_talk = List.rev t.recent_talk_rev
   ; recent_public_log = List.rev t.recent_log_rev
   }
 ;;
 
 let events t = List.rev t.events_rev
+
+let neutral_hidden_oracle : Card.Oracle_card.t =
+  { name = "Hidden Card"
+  ; mana_cost = Card.Mana_cost.make ~generic:3 []
+  ; types = [ Card.Card_type.Creature ]
+  ; is_legendary = false
+  ; color_identity = []
+  ; oracle_text = ""
+  ; power = Some 2
+  ; toughness = Some 2
+  ; keywords = []
+  ; effect_spec = Card.Effect_spec.Vanilla_creature
+  }
+;;
+
+let neutral_attraction_oracle () : Card.Oracle_card.t =
+  { name = Deck.canonical_attraction_name ()
+  ; mana_cost = Card.Mana_cost.zero
+  ; types = [ Card.Card_type.Artifact ]
+  ; is_legendary = false
+  ; color_identity = []
+  ; oracle_text = ""
+  ; power = None
+  ; toughness = None
+  ; keywords = []
+  ; effect_spec = Card.Effect_spec.Vanilla_creature
+  }
+;;
+
+let clone_detached t ~seed =
+  let players =
+    Array.map t.players ~f:(fun p ->
+      { p with mana_pool = Mana_pool.copy p.mana_pool })
+  in
+  let opening =
+    Option.map t.opening ~f:(fun op ->
+      { op with stage = Array.copy op.stage; mulls = Array.copy op.mulls })
+  in
+  let objects = Ids.Card_instance_id.Table.create ~size:(Hashtbl.length t.objects) () in
+  (* @deterministic-order-ok: independent table copy indexed by unique immutable Card_instance_id. *)
+  Hashtbl.iteri t.objects ~f:(fun ~key ~data:card ->
+    Hashtbl.set objects ~key ~data:{ card with id = card.id });
+  { t with
+    rng = Splittable_random.of_int seed
+  ; players
+  ; objects
+  ; opening
+  ; combat = { t.combat with attacks = t.combat.attacks }
+  ; events_rev = []
+  ; recent_log_rev = []
+  ; eval_cache = None
+  ; check_invariants = false
+  }
+;;
+
+let determinize_for_seat
+  t
+  ~observer
+  ~seed
+  ~sample_opponent_cards
+  : t
+  =
+  let det_rng = Splittable_random.of_int seed in
+  let det = clone_detached t ~seed in
+  det.rng <- Splittable_random.split det_rng;
+  let eval = evaluate_battlefield det in
+  let replace_with_oracle
+    ?(preserve_face_down = false)
+    ?zone
+    ?visibility
+    ?timestamp
+    id
+    (oracle : Card.Oracle_card.t)
+    =
+    let orig = obj_exn det id in
+    let def = lookup_def det oracle in
+    let printed = Printed_characteristics.of_oracle ~subtypes:def.subtypes oracle in
+    Hashtbl.set
+      det.objects
+      ~key:id
+      ~data:
+        { orig with
+          printed
+        ; zone = Option.value zone ~default:orig.zone
+        ; visibility = Option.value visibility ~default:orig.visibility
+        ; timestamp = Option.value timestamp ~default:orig.timestamp
+        ; refreshed_timestamp =
+            (if Option.is_some timestamp then None else orig.refreshed_timestamp)
+        ; copy_of = (if preserve_face_down then orig.copy_of else None)
+        ; face_down = (if preserve_face_down then orig.face_down else false)
+        ; prepared = false
+        ; prepared_from = None
+        ; chosen_mode = None
+        ; entered_this_turn =
+            (if Option.is_some zone then false else orig.entered_this_turn)
+        ; cast_from_hand = (if Option.is_some zone then false else orig.cast_from_hand)
+        }
+  in
+  let shuffle_with_rng rng xs =
+    let arr = Array.of_list xs in
+    let n = Array.length arr in
+    for i = n - 1 downto 1 do
+      let j = Splittable_random.int rng ~lo:0 ~hi:i in
+      let tmp = arr.(i) in
+      arr.(i) <- arr.(j);
+      arr.(j) <- tmp
+    done;
+    Array.to_list arr
+  in
+  let compare_by_oracle_and_id a b =
+    let c =
+      Card.Oracle_card.compare
+        (Cr_object.For_view.oracle (obj_exn det a))
+        (Cr_object.For_view.oracle (obj_exn det b))
+    in
+    if c <> 0 then c else Ids.Card_instance_id.compare a b
+  in
+  let canonical_shuffle ids =
+    List.sort ids ~compare:compare_by_oracle_and_id
+    |> shuffle_with_rng (Splittable_random.split det_rng)
+  in
+  let split_list xs n = List.take xs n, List.drop xs n in
+  let scrubbed_exile_ids = ref Ids.Card_instance_id.Set.empty in
+  let scrub_unrevealed_zone ~record_exile ids =
+    List.iter ids ~f:(fun id ->
+      let o = obj_exn det id in
+      if (not o.is_commander)
+         && (not (Cr_object.is_attraction_card o))
+         && not (Card.Visibility.is_visible_to o.visibility observer)
+      then (
+        if record_exile then scrubbed_exile_ids := Set.add !scrubbed_exile_ids id;
+        replace_with_oracle ~preserve_face_down:true id neutral_hidden_oracle))
+  in
+  (* Scrub unrevealed face-down permanents on the battlefield AND face-down spells on the
+     stack so their real printed face and morph/disguise/manifest turn-up eligibility never
+     leak before or after resolution. *)
+  let scrub_face_down_obj id =
+    let o = obj_exn det id in
+    if o.face_down
+       && (not o.is_commander)
+       && not (Card.Visibility.is_visible_to o.visibility observer)
+    then replace_with_oracle ~preserve_face_down:true id neutral_hidden_oracle
+  in
+  List.iter det.battlefield ~f:scrub_face_down_obj;
+  List.iter (visible_stack det) ~f:(fun item ->
+    match item.kind with
+    | Spell { plan = { obj_id; _ }; origin = Cast_card } -> scrub_face_down_obj obj_id
+    | Spell { origin = Cast_copy _ | Spell_copy; _ } | Triggered _ | Activated _ -> ());
+  (* Collect any library cards that [observer] is actively inspecting in a suspended
+     continuation so those exact cards stay at the top of [observer]'s library while the
+     remaining hidden tail is canonically shuffled. *)
+  let observer_pinned_lib_ids =
+    match det.pending_prompt, det.pending_continuation with
+    | Some (prompt_seat, _), Some (Await_choice { decision; _ })
+      when Seat.equal prompt_seat observer ->
+      (match decision with
+       | Effect_choice (_, Scry (_, top, _))
+       | Effect_choice (_, Take_cards (top, _, _))
+       | Effect_choice (_, Order_top (top, _, _))
+       | Effect_choice (_, Order_bottom (top, _))
+       | Effect_choice (_, Iteration_hand top)
+       | Effect_choice (_, Iteration_bottom top) -> top
+       | Effect_choice (_, Order_kept (_, picks, keep, _)) -> picks @ keep
+       | Effect_choice (_, Top_permutation (orders, _)) ->
+         List.hd orders |> Option.value ~default:[]
+       | _ -> [])
+    | _ -> []
+  in
+  let sorted_seats = List.sort det.seats ~compare:Seat.compare in
+  List.iter sorted_seats ~f:(fun s ->
+    let p = player det s in
+    if p.alive
+    then (
+      scrub_unrevealed_zone ~record_exile:true p.exile;
+      scrub_unrevealed_zone ~record_exile:false p.wishboard;
+      if Seat.equal s observer
+      then (
+        (* Observer knows their own attraction deck contents, only order is hidden. *)
+        if not (List.is_empty p.attraction_deck)
+        then p.attraction_deck <- canonical_shuffle p.attraction_deck;
+        (* Preserve ONLY the explicitly known library top slot (if visible to observer)
+           and any cards actively pinned by [observer]'s own suspended library choice.
+           All other library slots — including [Library_other] cards whose positions are
+           not revealed by [Seat_view] — are canonically sorted and shuffled. *)
+        if not (List.is_empty observer_pinned_lib_ids)
+        then (
+          let pinned_set = Ids.Card_instance_id.Set.of_list observer_pinned_lib_ids in
+          let pinned_in_lib =
+            List.filter observer_pinned_lib_ids ~f:(fun id ->
+              List.mem p.library id ~equal:Ids.Card_instance_id.equal)
+          in
+          let rest_ids =
+            List.filter p.library ~f:(fun id -> not (Set.mem pinned_set id))
+          in
+          p.library <- pinned_in_lib @ canonical_shuffle rest_ids)
+        else (
+          let top_opt = library_top det ~eval ~public_only:false observer in
+          let known_top, rest_ids =
+            match p.library, top_opt with
+            | hd :: tl, Some top when Ids.Card_instance_id.equal hd top.id -> [ hd ], tl
+            | xs, _ -> [], xs
+          in
+          p.library <- known_top @ canonical_shuffle rest_ids))
+      else (
+        (* Opponent attraction deck: scrub unrevealed identities to a canonical neutral
+           Attraction so different opponent attraction decks with identical counts yield
+           bit-identical determinizations while satisfying [Cr_object.is_attraction_card]. *)
+        if not (List.is_empty p.attraction_deck)
+        then (
+          let sorted_attr_ids =
+            List.sort p.attraction_deck ~compare:Ids.Card_instance_id.compare
+          in
+          let sorted_attr_ts =
+            List.map sorted_attr_ids ~f:(fun id -> (obj_exn det id).timestamp)
+            |> List.sort ~compare:Int.compare
+          in
+          List.iter2_exn sorted_attr_ids sorted_attr_ts ~f:(fun id ts ->
+            let o = obj_exn det id in
+            if not (Card.Visibility.is_visible_to o.visibility observer)
+            then
+              replace_with_oracle
+                ~visibility:Hidden_from_all
+                ~timestamp:ts
+                id
+                (neutral_attraction_oracle ()));
+          p.attraction_deck <- canonical_shuffle sorted_attr_ids);
+        (* Opponent hidden hand + library: canonicalize the COMBINED unknown ID pool and
+           normalize hidden-zone timestamps before partitioning into hand and library.
+           This erases private mulligan bottom choices and guarantees bit-identical IDs
+           and snapshots whenever [Seat_view] matches. *)
+        let top_opt = library_top det ~eval ~public_only:true s in
+        let known_top, rest_lib_ids =
+          match p.library, top_opt with
+          | hd :: tl, Some top when Ids.Card_instance_id.equal hd top.id -> [ hd ], tl
+          | xs, _ -> [], xs
+        in
+        let is_known id =
+          let o = obj_exn det id in
+          o.is_commander || Card.Visibility.is_visible_to o.visibility observer
+        in
+        let revealed_hand_ids, hidden_hand_ids = List.partition_tf p.hand ~f:is_known in
+        let revealed_rest_lib_ids, hidden_lib_ids =
+          List.partition_tf rest_lib_ids ~f:is_known
+        in
+        let hidden_hand_count = List.length hidden_hand_ids in
+        let hidden_lib_count = List.length hidden_lib_ids in
+        let all_hidden_ids =
+          List.sort (hidden_hand_ids @ hidden_lib_ids) ~compare:Ids.Card_instance_id.compare
+        in
+        let sorted_hidden_ts =
+          List.map all_hidden_ids ~f:(fun id -> (obj_exn det id).timestamp)
+          |> List.sort ~compare:Int.compare
+        in
+        let hidden_with_ts = List.zip_exn all_hidden_ids sorted_hidden_ts in
+        let canon_hand_with_ts, canon_lib_with_ts =
+          split_list hidden_with_ts hidden_hand_count
+        in
+        let sampled_hand, sampled_lib =
+          sample_opponent_cards
+            ~seat:s
+            ~unknown_hand_count:hidden_hand_count
+            ~unknown_library_count:hidden_lib_count
+            ~rng:(Splittable_random.split det_rng)
+        in
+        let assign_samples ~zone ~visibility id_ts_list samples =
+          let rem = ref samples in
+          List.iter id_ts_list ~f:(fun (id, ts) ->
+            let oracle =
+              match !rem with
+              | o :: rest ->
+                rem := rest;
+                o
+              | [] -> neutral_hidden_oracle
+            in
+            replace_with_oracle ~zone ~visibility ~timestamp:ts id oracle)
+        in
+        assign_samples ~zone:Hand ~visibility:(Only [ s ]) canon_hand_with_ts sampled_hand;
+        assign_samples ~zone:Library ~visibility:Hidden_from_all canon_lib_with_ts sampled_lib;
+        let canon_hand_hidden = List.map canon_hand_with_ts ~f:fst in
+        let canon_lib_hidden = List.map canon_lib_with_ts ~f:fst in
+        p.hand
+        <- List.sort
+             (revealed_hand_ids @ canon_hand_hidden)
+             ~compare:Ids.Card_instance_id.compare;
+        p.library <- known_top @ canonical_shuffle (revealed_rest_lib_ids @ canon_lib_hidden);
+        (* Synchronize any active opening-hand stage references with the determinized hand
+           so [invariant] holds and opponent simultaneous bottom picks cannot leak. *)
+        Option.iter det.opening ~f:(fun op ->
+          let sidx = Seat.to_int s in
+          match op.stage.(sidx) with
+          | Bottom { count; _ } -> op.stage.(sidx) <- Bottom { hand = p.hand; count }
+          | Chosen ids ->
+            op.stage.(sidx) <- Chosen (List.take p.hand (List.length ids))
+          | Decide | Redraw | Kept -> ())));
+  );
+  (* Remove per-card play permissions (e.g. Foretell costs) attached to scrubbed unrevealed
+     exiled cards so hidden cast costs cannot leak and foretold state stays consistent. *)
+  if not (Set.is_empty !scrubbed_exile_ids)
+  then
+    det.play_permissions
+    <- List.filter det.play_permissions ~f:(fun perm ->
+         match perm.scope with
+         | One (id, _) -> not (Set.mem !scrubbed_exile_ids id)
+         | Matching _ -> true);
+  (* Rebuild suspended continuations and prompts cleanly against the determinized zones
+     for BOTH observer (updating hidden library tails so resolving Preordain never
+     restores the unshuffled library!) and opponents (scrubbing secret card names and
+     preserving exact Search_cards / Select_cards predicates and "Fail to find"). *)
+  let card_option_label id =
+    sprintf
+      "%s (#%d)"
+      (Cr_object.name (obj_exn det id))
+      (Ids.Card_instance_id.to_int id)
+  in
+  let update_choose_options seat ~header ~min ~max options =
+    let max_choices = Int.min max (List.length options) in
+    let min_choices = Int.min min max_choices in
+    det.pending_prompt
+    <- Some (seat, Choose_options { header; min_choices; max_choices; options })
+  in
+  let matches_for_ctx (ctx : Effect_frame.context) =
+    let det_eval = evaluate_battlefield det in
+    let fctx =
+      filter_context
+        det
+        ~eval:det_eval
+        ~controller:ctx.controller
+        ?source:(find_obj det ctx.source_id)
+    in
+    fun filter id ->
+      let obj = obj_exn det id in
+      Eval_filter.matches fctx filter obj (characteristics det obj)
+  in
+  (match det.opening, det.pending_prompt with
+   | Some op, _ -> det.pending_prompt <- first_opening_prompt det op
+   | None, Some (prompt_seat, _prompt) when Seat.equal prompt_seat observer ->
+     (* Observer's own suspended library choices keep their visible top cards intact, but
+        MUST update stored hidden library tails to the newly shuffled [p.library] tail! *)
+     let p_obs = player det observer in
+     let tail_excluding ids =
+       let s = Ids.Card_instance_id.Set.of_list ids in
+       List.filter p_obs.library ~f:(fun id -> not (Set.mem s id))
+     in
+     (match det.pending_continuation with
+      | Some (Await_choice { origin; decision = Effect_choice (ctx, eff) }) ->
+        let updated : Effect_frame.choice option =
+          match eff with
+          | Scry (surveil, top, _) -> Some (Scry (surveil, top, tail_excluding top))
+          | Order_kept (surveil, picks, keep, _) ->
+            Some (Order_kept (surveil, picks, keep, tail_excluding (picks @ keep)))
+          | Take_cards (top, _, dest) ->
+            Some (Take_cards (top, tail_excluding top, dest))
+          | Order_top (top, _, may_shuffle) ->
+            Some (Order_top (top, tail_excluding top, may_shuffle))
+          | Order_bottom (top, _) -> Some (Order_bottom (top, tail_excluding top))
+          | Top_permutation (orders, _) ->
+            let top = List.hd orders |> Option.value ~default:[] in
+            Some (Top_permutation (orders, tail_excluding top))
+          | _ -> None
+        in
+        Option.iter updated ~f:(fun eff' ->
+          det.pending_continuation
+          <- Some (Await_choice { origin; decision = Effect_choice (ctx, eff') }))
+      | _ -> ())
+   | None, Some (prompt_seat, prompt) when not (Seat.equal prompt_seat observer) ->
+     (match det.pending_continuation with
+      | None ->
+        det.pending_prompt <- None;
+        det.pending_internal_choices <- [];
+        det.prompt_reported <- false
+      | Some (Await_choice { origin; decision }) ->
+        let header, min_c, max_c =
+          match prompt with
+          | Choose_options { header; min_choices; max_choices; _ } ->
+            header, min_choices, max_choices
+          | _ -> "", 0, 0
+        in
+        let p_prompt = player det prompt_seat in
+        (match decision with
+         | Effect_choice (ctx, Scry (surveil, top, _rest)) ->
+           let new_top, new_rest = split_list p_prompt.library (List.length top) in
+           det.pending_continuation
+           <- Some
+                (Await_choice
+                   { origin
+                   ; decision = Effect_choice (ctx, Scry (surveil, new_top, new_rest))
+                   });
+           update_choose_options
+             prompt_seat
+             ~header
+             ~min:min_c
+             ~max:max_c
+             (List.map new_top ~f:card_option_label)
+         | Effect_choice (ctx, Order_kept (surveil, picks, keep, _rest)) ->
+           let n_picks = List.length picks in
+           let n_keep = List.length keep in
+           let new_top, new_rest = split_list p_prompt.library (n_picks + n_keep) in
+           let new_picks, new_keep = split_list new_top n_picks in
+           det.pending_continuation
+           <- Some
+                (Await_choice
+                   { origin
+                   ; decision =
+                       Effect_choice
+                         (ctx, Order_kept (surveil, new_picks, new_keep, new_rest))
+                   });
+           update_choose_options
+             prompt_seat
+             ~header
+             ~min:n_keep
+             ~max:n_keep
+             (List.map new_keep ~f:card_option_label)
+         | Effect_choice (ctx, Iteration_hand top) ->
+           let new_top = List.take p_prompt.library (List.length top) in
+           det.pending_continuation
+           <- Some
+                (Await_choice
+                   { origin; decision = Effect_choice (ctx, Iteration_hand new_top) });
+           update_choose_options
+             prompt_seat
+             ~header
+             ~min:min_c
+             ~max:max_c
+             (List.map new_top ~f:card_option_label)
+         | Effect_choice (ctx, Iteration_bottom rest) ->
+           let new_rest = List.take p_prompt.library (List.length rest) in
+           det.pending_continuation
+           <- Some
+                (Await_choice
+                   { origin; decision = Effect_choice (ctx, Iteration_bottom new_rest) });
+           update_choose_options
+             prompt_seat
+             ~header
+             ~min:min_c
+             ~max:max_c
+             (List.map new_rest ~f:card_option_label)
+         | Effect_choice (ctx, Take_cards (top, _rest, dest)) ->
+           let new_top, new_rest = split_list p_prompt.library (List.length top) in
+           det.pending_continuation
+           <- Some
+                (Await_choice
+                   { origin
+                   ; decision = Effect_choice (ctx, Take_cards (new_top, new_rest, dest))
+                   });
+           let opts =
+             if min_c = 1 && max_c = 1
+             then
+               List.map new_top ~f:(fun id -> Cr_object.physical_name (obj_exn det id))
+             else List.map new_top ~f:card_option_label
+           in
+           update_choose_options prompt_seat ~header ~min:min_c ~max:max_c opts
+         | Effect_choice (ctx, Order_top (top, _rest, may_shuffle)) ->
+           let new_top, new_rest = split_list p_prompt.library (List.length top) in
+           det.pending_continuation
+           <- Some
+                (Await_choice
+                   { origin
+                   ; decision =
+                       Effect_choice (ctx, Order_top (new_top, new_rest, may_shuffle))
+                   });
+           update_choose_options
+             prompt_seat
+             ~header
+             ~min:min_c
+             ~max:max_c
+             (List.map new_top ~f:card_option_label)
+         | Effect_choice (ctx, Order_bottom (top, _rest)) ->
+           let new_top, new_rest = split_list p_prompt.library (List.length top) in
+           det.pending_continuation
+           <- Some
+                (Await_choice
+                   { origin
+                   ; decision = Effect_choice (ctx, Order_bottom (new_top, new_rest))
+                   });
+           update_choose_options
+             prompt_seat
+             ~header
+             ~min:min_c
+             ~max:max_c
+             (List.map new_top ~f:card_option_label)
+         | Effect_choice (ctx, Top_permutation (orders, _rest)) ->
+           let count =
+             List.hd orders |> Option.value_map ~default:0 ~f:List.length
+           in
+           let new_top, new_rest = split_list p_prompt.library count in
+           let new_orders =
+             match new_top with
+             | [ a; b; c ] ->
+               [ [ a; b; c ]; [ a; c; b ]; [ b; a; c ]; [ b; c; a ]; [ c; a; b ]; [ c; b; a ] ]
+             | [ a; b ] -> [ [ a; b ]; [ b; a ] ]
+             | [ a ] -> [ [ a ] ]
+             | _ -> []
+           in
+           det.pending_continuation
+           <- Some
+                (Await_choice
+                   { origin
+                   ; decision = Effect_choice (ctx, Top_permutation (new_orders, new_rest))
+                   });
+           let opts =
+             List.map new_orders ~f:(fun ids ->
+               List.map ids ~f:(fun id -> Cr_object.physical_name (obj_exn det id))
+               |> String.concat ~sep:" → ")
+           in
+           update_choose_options prompt_seat ~header ~min:min_c ~max:max_c opts
+         | Combat_choice (Cleanup_discard _cards) ->
+           let new_hand = p_prompt.hand in
+           det.pending_continuation
+           <- Some (Await_choice { origin; decision = Combat_choice (Cleanup_discard new_hand) });
+           update_choose_options
+             prompt_seat
+             ~header
+             ~min:min_c
+             ~max:max_c
+             (List.map new_hand ~f:card_option_label)
+         | Effect_choice (ctx, Discard (_cards, chosen, rest)) ->
+           let new_hand = p_prompt.hand in
+           det.pending_continuation
+           <- Some
+                (Await_choice
+                   { origin; decision = Effect_choice (ctx, Discard (new_hand, chosen, rest)) });
+           update_choose_options
+             prompt_seat
+             ~header
+             ~min:min_c
+             ~max:max_c
+             (List.map new_hand ~f:card_option_label)
+         | Effect_choice (ctx, Select_cards (coll, cands)) ->
+           let matches_card = matches_for_ctx ctx in
+           let new_cands =
+             match coll.task.from_zone with
+             | `Hand -> List.filter p_prompt.hand ~f:(matches_card coll.task.filter)
+             | `Battlefield | `Hand_or_graveyard | `Wishboard -> cands
+           in
+           det.pending_continuation
+           <- Some
+                (Await_choice
+                   { origin; decision = Effect_choice (ctx, Select_cards (coll, new_cands)) });
+           let opts =
+             List.map new_cands ~f:card_option_label
+             @ Option.to_list coll.task.decline
+           in
+           if not (List.is_empty opts)
+           then update_choose_options prompt_seat ~header ~min:min_c ~max:max_c opts
+         | Effect_choice (ctx, Search_cards (seat, coll, _cands)) ->
+           let { Effect_frame.filter; count; to_zone; _ } = coll.task in
+           let matches_card = matches_for_ctx ctx in
+           let new_cands =
+             List.filter (player det seat).library ~f:(fun id ->
+               matches_card filter id
+               && (not (Zone.equal to_zone Battlefield) || matches_card Permanent id))
+           in
+           let land_search =
+             match filter with
+             | Has_type Land -> true
+             | And fs -> List.mem fs (Has_type Land) ~equal:Object_filter.equal
+             | _ -> false
+           in
+           det.pending_continuation
+           <- Some
+                (Await_choice
+                   { origin
+                   ; decision = Effect_choice (ctx, Search_cards (seat, coll, new_cands))
+                   });
+           if count = 1 && (land_search || Zone.equal to_zone Battlefield)
+           then (
+             let base_opts =
+               List.map new_cands ~f:(fun id -> Cr_object.physical_name (obj_exn det id))
+             in
+             let opts =
+               if Object_filter.equal filter Any
+               then base_opts
+               else base_opts @ [ "Fail to find" ]
+             in
+             update_choose_options prompt_seat ~header ~min:1 ~max:1 opts)
+           else (
+             let min_s = if Object_filter.equal filter Any then count else 0 in
+             let opts = List.map new_cands ~f:card_option_label in
+             let opts =
+               if List.is_empty opts && not (Object_filter.equal filter Any)
+               then [ "Fail to find" ]
+               else opts
+             in
+             update_choose_options prompt_seat ~header ~min:min_s ~max:count opts)
+         | _ -> ())
+      | Some _ -> ())
+   | _ -> ());
+  det.eval_cache <- None;
+  det
+;;
 
 let stats t : Engine_intf.Engine_stats.t =
   { raw_priority_checks = t.raw_priority_checks
@@ -1145,7 +1865,7 @@ module Inspect = struct
 
   let stack_labels t = List.map (visible_stack t) ~f:(fun s -> s.card_name)
 
-  let stack_entries t = List.map (visible_stack t) ~f:stack_entry_view
+  let stack_entries t = List.map (visible_stack t) ~f:(stack_entry_view t)
 
   let stack_cast_plan t id =
     List.find_map (visible_stack t) ~f:(fun item ->
@@ -1168,7 +1888,7 @@ module Inspect = struct
         | Activated { source; _ } | Triggered { source; _ } ->
           `Ability, Option.map source.public_face ~f:Printed_characteristics.For_layers_and_view.to_oracle
       in
-      f (stack_entry_view item) ~kind ~face)
+      f (stack_entry_view t item) ~kind ~face)
   ;;
 
   let stack_entries_with_faces t =

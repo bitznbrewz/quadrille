@@ -177,6 +177,7 @@ type bot_seat_state =
   ; llm_agent : Quadrille_pod.Seat_agent.t option
   ; telemetry : Quadrille_pod.Openai_agent.Telemetry.t
   ; mutable social_ledger : P_talk.Social_ledger.t
+  ; mutable opening_bottomed_cards : P_card.Oracle_card.t list
   ; mutable sparky_backoff_until : Time_ns.t option
   ; mutable paused : bool
   ; mutable auto_paused : bool
@@ -361,29 +362,37 @@ let flush_events ?on_after_event_seq t : Log_entry.t list =
       Option.iter on_after_event_seq ~f:(fun f -> f ev_seq);
       entry_opt)
   in
-  (* Reconcile any tracked social deeds for bot agents *)
-  let max_seq, deeds = P_event.Deed_tracker.advance t.deed_tracker all_events in
-  if not (List.is_empty deeds)
-  then (
-    let current_turn = Cr_engine.Inspect.turn t.engine in
-    Array.iter t.bot_configs ~f:(function
-      | None -> ()
-      | Some bot ->
-        if not (List.is_empty bot.social_ledger.active_deals)
-        then (
-          let updated, verdicts =
-            P_talk.Social_ledger.reconcile_with_deeds
-              bot.social_ledger
-              ~self:bot.proto_seat
-              ~current_turn
-              ~max_seq
-              ~deeds
-          in
-          bot.social_ledger <- updated;
-          List.iter verdicts ~f:(fun (deal, culprit, reason) ->
-            bot.heuristic_agent.on_deal_status_changed ~deal ~culprit ~reason;
-            Option.iter bot.llm_agent ~f:(fun llm ->
-              llm.on_deal_status_changed ~deal ~culprit ~reason)))));
+  (* Reconcile tracked social deeds and turn-expired deals for bot agents.
+     Track [deed_max_seq] strictly from actual deed sequence numbers so live vs restored
+     [last_reconciled_seq] never depends on how events were batched into [flush_events]. *)
+  let _tracker_max_seq, deeds = P_event.Deed_tracker.advance t.deed_tracker all_events in
+  let deed_max_seq =
+    List.fold deeds ~init:0 ~f:(fun acc d -> Int.max acc (P_talk.Public_deed.seq d))
+  in
+  let current_turn = Cr_engine.Inspect.turn t.engine in
+  Array.iter t.bot_configs ~f:(function
+    | None -> ()
+    | Some bot ->
+      let has_expired =
+        List.exists bot.social_ledger.active_deals ~f:(fun d ->
+          current_turn > d.expires_turn)
+      in
+      if (not (List.is_empty bot.social_ledger.active_deals))
+         && ((not (List.is_empty deeds)) || has_expired)
+      then (
+        let updated, verdicts =
+          P_talk.Social_ledger.reconcile_with_deeds
+            bot.social_ledger
+            ~self:bot.proto_seat
+            ~current_turn
+            ~max_seq:deed_max_seq
+            ~deeds
+        in
+        bot.social_ledger <- updated;
+        List.iter verdicts ~f:(fun (deal, culprit, reason) ->
+          bot.heuristic_agent.on_deal_status_changed ~deal ~culprit ~reason;
+          Option.iter bot.llm_agent ~f:(fun llm ->
+            llm.on_deal_status_changed ~deal ~culprit ~reason))));
   new_logs
 ;;
 
@@ -507,13 +516,40 @@ let bot_decide t (bot : bot_seat_state) ~tier ~prompt ~retry_error =
     action
   | None ->
     set_bot_status t bot "Ready (Heuristic)";
-    let%map action, _meta =
-      bot.heuristic_agent.decide ~decision_id ~tier ~view ~prompt ~retry_error
-    in
-    action
+    (match tier, retry_error with
+     | Quadrille_protocol.Rpc_protocol.Decision_tier.Tier_2_strategic, None ->
+       let pod_persona = Protocol.Bot_persona.to_pod_persona bot.persona in
+       let seat_idx = P_seat.to_int bot.proto_seat in
+       let start_serial = t.decision_serials.(seat_idx) in
+       let session =
+         Quadrille_pod.Bot_ismcts.Session.create
+           ~config:Quadrille_pod.Bot_ismcts.Config.vtt_default
+           ~engine:t.engine
+           ~observer:bot.proto_seat
+           ~persona:pod_persona
+           ~ledger:bot.social_ledger
+           ~prompt
+           ()
+       in
+       let rec step_loop () =
+         if t.closed || bot.paused || t.decision_serials.(seat_idx) <> start_serial
+         then return (P_action.Pass { standing_yield = None })
+         else if Quadrille_pod.Bot_ismcts.Session.is_done session
+         then return (Quadrille_pod.Bot_ismcts.Session.finish session).action
+         else (
+           Quadrille_pod.Bot_ismcts.Session.step_batch session ~max_iters:1;
+           let%bind () = Scheduler.yield () in
+           step_loop ())
+       in
+       step_loop ()
+     | _ ->
+       let%map action, _meta =
+         bot.heuristic_agent.decide ~decision_id ~tier ~view ~prompt ~retry_error
+       in
+       action)
 ;;
 
-let bot_speak t (bot : bot_seat_state) ~trigger =
+let bot_speak t (bot : bot_seat_state) ~trigger : Quadrille_pod.Seat_agent.Speak_result.t Deferred.t =
   let window_id = t.next_talk_id in
   t.next_talk_id <- P_ids.Talk_window_id.succ window_id;
   let view = Cr_engine.project_for_seat t.engine bot.proto_seat in
@@ -535,20 +571,13 @@ let bot_speak t (bot : bot_seat_state) ~trigger =
          <- Some (Time_ns.add (Time_ns.now ()) bot.sparky_config.cooldown);
          set_bot_status t bot "Heuristic fallback (Sparky asleep)")
        else bot.sparky_backoff_until <- None;
-       return res.submission
+       return res
      | `Timeout | `Result (Error _) ->
        bot.sparky_backoff_until
        <- Some (Time_ns.add (Time_ns.now ()) bot.sparky_config.cooldown);
        set_bot_status t bot "Heuristic fallback (Sparky asleep)";
-       let%map res =
-         bot.heuristic_agent.speak ~window_id ~trigger ~view ~max_chars:160
-       in
-       res.submission)
-  | _ ->
-    let%map res =
-      bot.heuristic_agent.speak ~window_id ~trigger ~view ~max_chars:160
-    in
-    res.submission
+       bot.heuristic_agent.speak ~window_id ~trigger ~view ~max_chars:160)
+  | _ -> bot.heuristic_agent.speak ~window_id ~trigger ~view ~max_chars:160
 ;;
 
 let outcome_to_phase t (outcome : P_event.Game_outcome.t) : Protocol.Rules_game_phase.t =
@@ -599,39 +628,98 @@ let next_opening_bot t =
     | _ -> None)
 ;;
 
-let apply_bot_opening t (bot : bot_seat_state) (info : Cr_engine.Inspect.Opening_prompt.t)
+let apply_bot_opening_async
+  t
+  (bot : bot_seat_state)
+  (info : Cr_engine.Inspect.Opening_prompt.t)
+  : unit Deferred.t
   =
   let seat = bot.proto_seat in
   let view = Cr_engine.project_for_seat t.engine seat in
-  let decide = Quadrille_pod.Heuristic_agent.decide_opening_hand view in
-  let action =
-    match info with
-    | Keep_or_mull { mulligans_taken; bottom_if_keep; can_mulligan; hand_card_ids; _ } ->
-      decide ~mulligans_taken ~bottom_if_keep ~can_mulligan ~hand_card_ids `Keep_or_mull
-    | Bottom { mulligans_taken; bottom_count; hand_card_ids } ->
-      decide
-        ~mulligans_taken
-        ~bottom_if_keep:bottom_count
-        ~can_mulligan:false
-        ~hand_card_ids
-        (`Bottom bottom_count)
+  let known_deck =
+    Option.map t.seat_decks.(P_seat.to_int seat) ~f:(fun d -> d.deck.mainboard)
   in
-  let result = Cr_engine.apply_action t.engine seat action in
-  t.version <- t.version + 1;
-  record_step
-    ~version:t.version
-    t
-    (Quadrille_pod.Replay_journal.Recorded_step.Action_step
-       { seat; action; expected_ok = Result.is_ok result });
-  if Result.is_error result
-  then (
-    (* The generic pending prompt may belong to a player at a different stage. *)
-    let count =
-      match info with
-      | Keep_or_mull _ -> 1
-      | Bottom { bottom_count; _ } -> bottom_count
-    in
-    apply_bot_fallback t bot (Choose_option_indices (List.init count ~f:Fn.id)))
+  let mode, mulligans_taken, next_mulligan_free, bottom_if_keep, can_mulligan, hand_card_ids
+    =
+    match info with
+    | Keep_or_mull
+        { mulligans_taken
+        ; next_mulligan_free
+        ; bottom_if_keep
+        ; can_mulligan
+        ; hand_card_ids
+        } ->
+      ( `Keep_or_mull
+      , mulligans_taken
+      , next_mulligan_free
+      , bottom_if_keep
+      , can_mulligan
+      , hand_card_ids )
+    | Bottom { mulligans_taken; bottom_count; hand_card_ids } ->
+      `Bottom bottom_count, mulligans_taken, false, bottom_count, false, hand_card_ids
+  in
+  let session =
+    Quadrille_pod.Bot_mulligan.Session.create
+      ?known_deck
+      ~bottomed_cards:bot.opening_bottomed_cards
+      ~next_mulligan_free
+      view
+      ~mulligans_taken
+      ~bottom_if_keep
+      ~can_mulligan
+      ~hand_card_ids
+  in
+  let rec step_loop () =
+    if t.closed || bot.paused
+    then return None
+    else if Quadrille_pod.Bot_mulligan.Session.is_done session
+    then return (Some (Quadrille_pod.Bot_mulligan.Session.finish_action session mode))
+    else (
+      (* Step a small deterministic batch of Monte Carlo mulligan samples per turn of the
+         Async scheduler so paid mulligans never stall unrelated rooms. *)
+      Quadrille_pod.Bot_mulligan.Session.step_batch session ~max_samples:2;
+      let%bind () = Scheduler.yield () in
+      step_loop ())
+  in
+  let%map action_opt = step_loop () in
+  match action_opt with
+  | None -> ()
+  | Some action ->
+    if (not t.closed)
+       && (not bot.paused)
+       && Option.is_some (Cr_engine.Inspect.opening_prompt t.engine seat)
+    then (
+      let result = Cr_engine.apply_action t.engine seat action in
+      if Result.is_ok result
+      then (
+        match info, action with
+        | Bottom { hand_card_ids; _ }, Choose_option_indices idxs ->
+          let id_set =
+            List.filter_map idxs ~f:(List.nth hand_card_ids)
+            |> P_ids.Card_instance_id.Set.of_list
+          in
+          let chosen_oracles =
+            List.filter_map view.my_hand ~f:(fun c ->
+              Option.some_if (Set.mem id_set c.instance_id) c.oracle)
+          in
+          bot.opening_bottomed_cards <- chosen_oracles
+        | Keep_or_mull _, _ -> bot.opening_bottomed_cards <- []
+        | _ -> ());
+      t.version <- t.version + 1;
+      record_step
+        ~version:t.version
+        t
+        (Quadrille_pod.Replay_journal.Recorded_step.Action_step
+           { seat; action; expected_ok = Result.is_ok result });
+      if Result.is_error result
+      then (
+        (* The generic pending prompt may belong to a player at a different stage. *)
+        let count =
+          match info with
+          | Keep_or_mull _ -> 1
+          | Bottom { bottom_count; _ } -> bottom_count
+        in
+        apply_bot_fallback t bot (Choose_option_indices (List.init count ~f:Fn.id))))
 ;;
 
 let rec advance_loop t : unit Deferred.t =
@@ -708,14 +796,159 @@ let rec advance_loop t : unit Deferred.t =
                          :: !talk_steps_rev;
                       return ())
                     else (
-                      let%map submission = bot_speak t bot ~trigger in
-                      if not t.closed
-                      then (
+                      let register_agreed_deal
+                        ~proposer
+                        ~counterparty
+                        ~kind
+                        ~summary
+                        ~duration_turns
+                        =
+                        (* Flush events through the accepting speech step first so
+                           [created_seq] matches restore's post-step sequence boundary. *)
+                        let step_logs = flush_events t in
+                        if not (List.is_empty step_logs)
+                        then bump_and_notify t ~new_logs:step_logs;
+                        let turn = Cr_engine.Inspect.turn t.engine in
+                        let deal : P_talk.Deal_entry.t =
+                          { proposer
+                          ; counterparty
+                          ; kind
+                          ; summary
+                          ; turn_made = turn
+                          ; expires_turn = turn + Int.max 1 duration_turns
+                          ; status = P_talk.Deal_status.Active
+                          ; created_seq = t.last_event_seq
+                          }
+                        in
+                        let register_for_seat target_seat =
+                          let sidx = P_seat.to_int target_seat in
+                          Option.iter t.bot_configs.(sidx) ~f:(fun b ->
+                            b.social_ledger
+                            <- P_talk.Social_ledger.record_deal b.social_ledger deal;
+                            b.heuristic_agent.on_deal_agreed ~deal;
+                            Option.iter b.llm_agent ~f:(fun llm ->
+                              llm.on_deal_agreed ~deal))
+                        in
+                        register_for_seat proposer;
+                        register_for_seat counterparty
+                      in
+                      let%bind speak_res = bot_speak t bot ~trigger in
+                      if t.closed
+                      then return ()
+                      else (
+                        let submission = speak_res.submission in
+                        let intent = speak_res.intent in
                         Cr_engine.record_speech t.engine seat trigger submission;
                         talk_steps_rev
                         := Quadrille_pod.Replay_journal.Recorded_step.Talk_step
-                             { seat; trigger; submission; intent = None }
-                           :: !talk_steps_rev))))
+                             { seat; trigger; submission; intent }
+                           :: !talk_steps_rev;
+                        (* Execute proposal -> Deal_reply -> Accept/Counteroffer flow
+                           so negotiated terms are preserved and registered live. *)
+                        match submission, intent with
+                        | ( P_talk.Submission.Speak { text = offer_text; _ }
+                          , Some
+                              (P_talk.Deal_intent.Propose
+                                 { to_seat; kind; summary; duration_turns }) ) ->
+                          let candidate_targets =
+                            match to_seat with
+                            | Some target -> [ target ]
+                            | None ->
+                              List.filter t.seats ~f:(fun s ->
+                                (not (P_seat.equal s seat))
+                                && Cr_engine.Inspect.is_alive t.engine s)
+                          in
+                          let responder_opt =
+                            List.find_map candidate_targets ~f:(fun target ->
+                              if P_seat.equal target seat
+                                 || not (Cr_engine.Inspect.is_alive t.engine target)
+                              then None
+                              else (
+                                match t.bot_configs.(P_seat.to_int target) with
+                                | Some rb when not rb.paused -> Some (target, rb)
+                                | _ -> None))
+                          in
+                          (match responder_opt with
+                           | None -> return ()
+                           | Some (responder, responder_bot) ->
+                             let reply_trigger =
+                               P_talk.Trigger.Deal_reply
+                                 { proposer = seat; offer_text; allow_counter = true }
+                             in
+                             let%bind reply_res =
+                               bot_speak t responder_bot ~trigger:reply_trigger
+                             in
+                             if t.closed
+                             then return ()
+                             else (
+                               Cr_engine.record_speech
+                                 t.engine
+                                 responder
+                                 reply_trigger
+                                 reply_res.submission;
+                               talk_steps_rev
+                               := Quadrille_pod.Replay_journal.Recorded_step.Talk_step
+                                    { seat = responder
+                                    ; trigger = reply_trigger
+                                    ; submission = reply_res.submission
+                                    ; intent = reply_res.intent
+                                    }
+                                  :: !talk_steps_rev;
+                               match reply_res.submission, reply_res.intent with
+                               | _, Some (P_talk.Deal_intent.Accept { proposer })
+                                 when P_seat.equal proposer seat ->
+                                 register_agreed_deal
+                                   ~proposer:seat
+                                   ~counterparty:responder
+                                   ~kind
+                                   ~summary
+                                   ~duration_turns;
+                                 return ()
+                               | ( P_talk.Submission.Speak { text = counter_text; _ }
+                                 , Some
+                                     (P_talk.Deal_intent.Counteroffer
+                                        { kind = c_kind
+                                        ; summary = c_summary
+                                        ; duration_turns = c_dur
+                                        ; _
+                                        }) ) ->
+                                 let close_trigger =
+                                   P_talk.Trigger.Deal_reply
+                                     { proposer = responder
+                                     ; offer_text = counter_text
+                                     ; allow_counter = false
+                                     }
+                                 in
+                                 let%map close_res =
+                                   bot_speak t bot ~trigger:close_trigger
+                                 in
+                                 if not t.closed
+                                 then (
+                                   Cr_engine.record_speech
+                                     t.engine
+                                     seat
+                                     close_trigger
+                                     close_res.submission;
+                                   talk_steps_rev
+                                   := Quadrille_pod.Replay_journal.Recorded_step.Talk_step
+                                        { seat
+                                        ; trigger = close_trigger
+                                        ; submission = close_res.submission
+                                        ; intent = close_res.intent
+                                        }
+                                      :: !talk_steps_rev;
+                                   match close_res.intent with
+                                   | Some (P_talk.Deal_intent.Accept { proposer })
+                                     when P_seat.equal proposer responder ->
+                                     register_agreed_deal
+                                       ~proposer:responder
+                                       ~counterparty:seat
+                                       ~kind:c_kind
+                                       ~summary:c_summary
+                                       ~duration_turns:c_dur
+                                   | _ -> ())
+                               | _ -> return ()))
+                        | _ -> return ()))))
             in
             let new_logs = flush_events t in
             if not (List.is_empty new_logs) then bump_and_notify t ~new_logs;
@@ -726,10 +959,22 @@ let rec advance_loop t : unit Deferred.t =
     | Step_result.Needs_decision { seat; _ }
       when Option.is_some (Cr_engine.Inspect.opening_prompt t.engine seat) ->
       (match next_opening_bot t with
-       | Some (bot, info) ->
-         apply_bot_opening t bot info;
-         notify_current_version t ~new_logs:(flush_events t);
-         advance_loop t
+       | Some (bot, _info) ->
+         (* Yield before each opening mulligan/bottom decision so multi-seat Monte Carlo
+            mulligan evaluations never chain synchronously and stall unrelated rooms. *)
+         let%bind () = Scheduler.yield () in
+         if t.closed || bot.paused
+         then return ()
+         else (
+           match Cr_engine.Inspect.opening_prompt t.engine bot.proto_seat with
+           | None -> advance_loop t
+           | Some current_info ->
+             let%bind () = apply_bot_opening_async t bot current_info in
+             if t.closed
+             then return ()
+             else (
+               notify_current_version t ~new_logs:(flush_events t);
+               advance_loop t))
        | None ->
          bump_and_notify t ~new_logs:(flush_events t);
          return ())
@@ -975,6 +1220,7 @@ let create
                    ; telemetry
                    ; social_ledger =
                        P_talk.Social_ledger.empty_for_seats ~seats:seats_list ~self:proto_seat
+                   ; opening_bottomed_cards = []
                    ; sparky_backoff_until = None
                    ; paused = false
                    ; auto_paused = false
@@ -2124,6 +2370,60 @@ let replay_recorded_steps_into_session
   emit_chats_up_to_event_seq t.last_event_seq;
   emit_chats_at_step 0;
   let in_talk_window = ref false in
+  (* Track open deal proposals while replaying persisted Talk_steps so restored
+     Rules sessions recover live negotiated deals identically to live play. *)
+  let pending_proposals
+    : (P_seat.t * P_talk.Deal_kind.t * string * int) list ref
+    =
+    ref []
+  in
+  let replay_talk_deal_state step =
+    match step with
+    | Quadrille_pod.Replay_journal.Recorded_step.Talk_step
+        { seat; trigger; intent = Some intent; _ } ->
+      (match intent, trigger with
+       | P_talk.Deal_intent.Propose { kind; summary; duration_turns; _ }, _
+       | P_talk.Deal_intent.Counteroffer { kind; summary; duration_turns; _ }, _ ->
+         pending_proposals
+         := (seat, kind, summary, duration_turns)
+            :: List.filter !pending_proposals ~f:(fun (p, _, _, _) ->
+              not (P_seat.equal p seat))
+       | P_talk.Deal_intent.Accept { proposer }, P_talk.Trigger.Deal_reply _
+         when not (P_seat.equal proposer seat) ->
+         (match
+            List.find !pending_proposals ~f:(fun (p, _, _, _) ->
+              P_seat.equal p proposer)
+          with
+          | None -> ()
+          | Some (_, kind, summary, duration_turns) ->
+            pending_proposals
+            := List.filter !pending_proposals ~f:(fun (p, _, _, _) ->
+              not (P_seat.equal p proposer));
+            let turn = Cr_engine.Inspect.turn t.engine in
+            let deal : P_talk.Deal_entry.t =
+              { proposer
+              ; counterparty = seat
+              ; kind
+              ; summary
+              ; turn_made = turn
+              ; expires_turn = turn + Int.max 1 duration_turns
+              ; status = P_talk.Deal_status.Active
+              ; created_seq = t.last_event_seq
+              }
+            in
+            let register_for_seat target_seat =
+              let sidx = P_seat.to_int target_seat in
+              Option.iter t.bot_configs.(sidx) ~f:(fun b ->
+                b.social_ledger
+                <- P_talk.Social_ledger.record_deal b.social_ledger deal;
+                b.heuristic_agent.on_deal_agreed ~deal;
+                Option.iter b.llm_agent ~f:(fun llm -> llm.on_deal_agreed ~deal))
+            in
+            register_for_seat proposer;
+            register_for_seat seat)
+       | _ -> ())
+    | _ -> ()
+  in
   let rec loop idx remaining =
     (* A snapshot may include an advance after its last recorded input.
        It cannot have fewer events than those inputs already produced.
@@ -2145,12 +2445,40 @@ let replay_recorded_steps_into_session
       let%bind () =
         if idx > 0 && idx mod 100 = 0 then Scheduler.yield () else return ()
       in
+      let pre_opening_info =
+        match step with
+        | Quadrille_pod.Replay_journal.Recorded_step.Action_step { seat; _ } ->
+          Option.map
+            (Cr_engine.Inspect.opening_prompt t.engine seat)
+            ~f:(fun prompt ->
+              seat, prompt, (Cr_engine.project_for_seat t.engine seat).my_hand)
+        | _ -> None
+      in
       (match Quadrille_pod.Replay_journal.apply_recorded_step
                ~round_mulligans t.engine ~in_talk_window ~idx step with
        | Error _ as err -> return err
        | Ok () ->
-         record_step t step;
+         (match pre_opening_info, step with
+          | ( Some (seat, Bottom { hand_card_ids; _ }, my_hand)
+            , Quadrille_pod.Replay_journal.Recorded_step.Action_step
+                { action = Choose_option_indices idxs; expected_ok = true; _ } ) ->
+            Option.iter t.bot_configs.(P_seat.to_int seat) ~f:(fun bot ->
+              let id_set =
+                List.filter_map idxs ~f:(List.nth hand_card_ids)
+                |> P_ids.Card_instance_id.Set.of_list
+              in
+              bot.opening_bottomed_cards
+              <- List.filter_map my_hand ~f:(fun c ->
+                   Option.some_if (Set.mem id_set c.instance_id) c.oracle))
+          | ( Some (seat, Keep_or_mull _, _)
+            , Quadrille_pod.Replay_journal.Recorded_step.Action_step
+                { expected_ok = true; _ } ) ->
+            Option.iter t.bot_configs.(P_seat.to_int seat) ~f:(fun bot ->
+              bot.opening_bottomed_cards <- [])
+          | _ -> ());
          ignore (flush_events ~on_after_event_seq t : Log_entry.t list);
+         replay_talk_deal_state step;
+         record_step t step;
          emit_chats_at_step (idx + 1);
          loop (idx + 1) rest)
   in
@@ -2408,3 +2736,19 @@ let close t =
         bot.paused <- true;
         bot.status <- "Removed"))
 ;;
+
+module For_testing = struct
+  let bot_opening_bottomed_cards t seat =
+    if seat >= 0 && seat < Array.length t.bot_configs
+    then
+      Option.value_map t.bot_configs.(seat) ~default:[] ~f:(fun b ->
+        b.opening_bottomed_cards)
+    else []
+  ;;
+
+  let bot_social_ledger t seat =
+    if seat >= 0 && seat < Array.length t.bot_configs
+    then Option.map t.bot_configs.(seat) ~f:(fun b -> b.social_ledger)
+    else None
+  ;;
+end

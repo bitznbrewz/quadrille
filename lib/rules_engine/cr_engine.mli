@@ -15,6 +15,24 @@ include Invariant.S with type t := t
     (off by default for batch benchmark throughput; enable in tests/dev). *)
 val set_check_invariants : t -> bool -> unit
 
+(** Firewall-safe hidden-information determinization for [observer]. Returns a
+    fresh detached clone of [t] where every opponent's unrevealed hand, library,
+    exile, and wishboard cards are overwritten strictly using [sample_opponent_cards]
+    (never peeking at real hidden cards), [observer]'s own hidden library is
+    canonically reshuffled independent of its real order, and RNG/event history
+    are scrubbed using [seed]. Preserves [invariant] and exact public/observer state. *)
+val determinize_for_seat
+  :  t
+  -> observer:Seat.t
+  -> seed:int
+  -> sample_opponent_cards:
+       (seat:Seat.t
+        -> unknown_hand_count:int
+        -> unknown_library_count:int
+        -> rng:Splittable_random.t
+        -> Card.Oracle_card.t list * Card.Oracle_card.t list)
+  -> t
+
 (** Deterministic two-stage validator for runtime-compiled [Cr_card_dsl.Card_def.t]
     definitions: Stage 1 runs static semantic/bound/honesty linting (auto-downgrading
     [Full] to [Partial] when the engine fixes a meaningful choice); Stage 2
