@@ -445,10 +445,10 @@ let library_top t ~eval ~public_only seat =
 (* CR 119.4, 119.8. Mana abilities may cost life. Unless the available
    life could bind, avoid running a solver on each view. Taking damage
    alone never prevents activating a mana ability. *)
-let open_mana_sources t seat =
+let open_mana_sources_with_eval t ~eval seat =
   let p = player t seat in
   let pool = p.mana_pool in
-  let sources = untapped_mana_sources t seat in
+  let sources = untapped_mana_sources ~eval t seat in
   let life_available = Cr_engine_targeting.payable_life p in
   let life_cost_bound =
     List.sum (module Int) sources ~f:(fun src ->
@@ -463,6 +463,8 @@ let open_mana_sources t seat =
       ~pool ~sources ~life_available ~damage_loss:(mana_damage_loss t seat)
       ~cost:(Cr_mana_cost.make ~x_count:1 []) ()
 ;;
+
+let open_mana_sources t seat = open_mana_sources_with_eval t ~eval:(evaluate_battlefield t) seat
 
 let emblems t seat =
   let level = (player t seat).ring_level in
@@ -490,10 +492,15 @@ let visit_links t (obj : Cr_object.t) =
     | _ -> [])
 ;;
 
-let object_status t (obj : Cr_object.t) : Quadrille_core.Rules_view.object_status option =
+let object_status_with_eval
+  t
+  ~(eval : Evaluated_characteristics.t Ids.Card_instance_id.Map.t)
+  (obj : Cr_object.t)
+  : Quadrille_core.Rules_view.object_status option
+  =
   let on_field = Zone.equal obj.zone Battlefield in
   let in_exile = Zone.equal obj.zone Exile in
-  let ev = if on_field then Map.find (evaluate_battlefield t) obj.id else None in
+  let ev = if on_field then Map.find eval obj.id else None in
   let has ty =
     Option.exists ev ~f:(fun card -> List.mem card.subtypes ty ~equal:Subtype.equal)
   in
@@ -530,6 +537,8 @@ let object_status t (obj : Cr_object.t) : Quadrille_core.Rules_view.object_statu
   then None
   else Some { attraction_lights; midway; ring_bearer; class_level; foretold; suspended }
 ;;
+
+let object_status t obj = object_status_with_eval t ~eval:(evaluate_battlefield t) obj
 
 let player_status_with_eval t ~eval seat : Quadrille_core.Rules_view.player_status option =
   let p = player t seat in
@@ -574,7 +583,7 @@ let project_for_seat t for_seat : View.Seat_view.t =
   let players =
     List.map (all_seats t) ~f:(fun s ->
       let p = player t s in
-      let open_mana_sources = open_mana_sources t s in
+      let open_mana_sources = open_mana_sources_with_eval t ~eval s in
       let command_zone =
         List.map p.command_zone ~f:(fun id ->
           let c = obj_exn t id in
@@ -706,7 +715,7 @@ let project_for_seat t for_seat : View.Seat_view.t =
       then acc
       else
         List.fold
-          (untapped_mana_sources ~ignore_tapped_and_sick:true t s)
+          (untapped_mana_sources ~eval ~ignore_tapped_and_sick:true t s)
           ~init:acc
           ~f:(fun m src ->
             Map.set m ~key:src.source_id ~data:(mana_capabilities_of_modes src.modes)))
@@ -734,7 +743,7 @@ let project_for_seat t for_seat : View.Seat_view.t =
            ; is_token = obj.is_token
            ; tapped = obj.tapped
            ; prepared_spell = prepared_spell_name t obj
-           ; rules_status = object_status t obj
+           ; rules_status = object_status_with_eval t ~eval obj
            ; evaluated_mana = Some (Map.find eval_mana_by_id id |> Option.value ~default:[])
            ; summoning_sick = summoning_sick obj ev
            ; plus_one_counters = plus_one

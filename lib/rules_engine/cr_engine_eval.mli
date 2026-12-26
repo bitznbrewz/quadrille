@@ -43,6 +43,7 @@ val evaluate_entry : t -> Cr_object.t -> Evaluated_characteristics.t
 
 val has_active_static
   :  t
+  -> ?eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t
   -> ?controller:Seat.t
   -> (Cr_card_dsl.Static_def.t -> bool)
   -> bool
@@ -92,7 +93,8 @@ val mana_on_tap
   -> Cr_object.t -> Evaluated_characteristics.t -> Mana_symbol.t list
 
 val untapped_mana_sources
-  :  ?paying_for:(Cr_object.t * Evaluated_characteristics.t)
+  :  ?eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t
+  -> ?paying_for:(Cr_object.t * Evaluated_characteristics.t)
   -> ?exclude_ids:Ids.Card_instance_id.Set.t
   -> ?assume_tapped:Ids.Card_instance_id.Set.t
   -> ?ignore_tapped_and_sick:bool

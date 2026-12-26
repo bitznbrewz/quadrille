@@ -975,6 +975,25 @@ type eval_cache_key =
   }
 [@@deriving sexp_of, equal]
 
+type eval_cache_entry =
+  { key : eval_cache_key
+  ; map : Evaluated_characteristics.t Ids.Card_instance_id.Map.t
+  ; battlefield_ref : Ids.Card_instance_id.t list
+  ; active_effects_ref : Cr_layers.Continuous_effect.t list
+  ; attacks_ref : Action.Attack_assignment.t list
+  ; in_combat_phase : bool
+  ; seat_indices : int array
+  ; player_hands : Ids.Card_instance_id.t list array
+  ; player_libs : Ids.Card_instance_id.t list array
+  ; player_gys : Ids.Card_instance_id.t list array
+  ; player_keys : eval_player_key array
+  ; obj_refs : Cr_object.t array
+  ; obj_keys : eval_obj_key array
+  ; effect_states : (int * int * bool) array
+  }
+
+val sexp_of_eval_cache_entry : eval_cache_entry -> Sexp.t
+
 type t =
   { game_id : Ids.Game_id.t
   ; max_turns : int
@@ -1037,8 +1056,7 @@ type t =
   ; mutable temporary_reveals : (Ids.Card_instance_id.t * Timestamp.t * Card.Visibility.t) list
   ; mutable loop_history : Loop.history
   ; mutable outcome : Event.Game_outcome.t option
-  ; mutable eval_cache :
-      (eval_cache_key * Evaluated_characteristics.t Ids.Card_instance_id.Map.t) option
+  ; mutable eval_cache : eval_cache_entry option
   ; mutable raw_priority_checks : int
   ; mutable auto_passes_compressed : int
   ; mutable prompt_reported : bool
