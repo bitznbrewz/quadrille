@@ -885,6 +885,7 @@ let untapped_mana_sources
   ?paying_for
   ?(exclude_ids = Ids.Card_instance_id.Set.empty)
   ?(assume_tapped = Ids.Card_instance_id.Set.empty)
+  ?(ignore_tapped_and_sick = false)
   t
   seat
   : Cr_mana.Mana_source.t list
@@ -920,9 +921,10 @@ let untapped_mana_sources
     | Some obj, Some ev
       when (not obj.phased_out) && Seat.equal ev.controller seat
            && not (Evaluated_characteristics.restricted ev Activate) ->
-      let tapped = obj.tapped || Set.mem assume_tapped id in
+      let tapped = (not ignore_tapped_and_sick) && (obj.tapped || Set.mem assume_tapped id) in
+      let sick = (not ignore_tapped_and_sick) && summoning_sick obj ev in
       let modes = ref [] in
-      if not tapped && not (summoning_sick obj ev)
+      if not tapped && not sick
       then (
         let basic_cols =
           List.map (basic_land_mana_colors ev) ~f:(fun c -> Mana_symbol.Color c)
@@ -969,7 +971,7 @@ let untapped_mana_sources
             modes := Produce_choice
               { options = [ symbol ]; amount; life_cost = 0; self_damage = 0
               ; sacrifice_self = true; tap_self = false } :: !modes));
-        if not tapped && not (summoning_sick obj ev) then
+        if not tapped && not sick then
           Option.iter (counter_mana_ability ~tap:true def) ~f:(fun (kind, count, symbol, amount) ->
             if Cr_object.counter_count obj kind >= count then
               modes := Produce_bundle { symbols = List.init amount ~f:(fun _ -> symbol)
@@ -988,7 +990,7 @@ let untapped_mana_sources
             then
               modes := Nontapping { options = [ Color U; Color R ]; amount = pow; uses = 1 }
                        :: !modes
-          | _ when tapped || summoning_sick obj ev -> ()
+          | _ when tapped || sick -> ()
           | Chosen_color ->
             Option.iter (chosen_color obj) ~f:(fun color ->
               modes := Produce_choice { options = [ Color color ]; amount = 1; life_cost = 0
@@ -1241,7 +1243,7 @@ let untapped_mana_sources
       if (not tapped) && has_urza && Evaluated_characteristics.is_artifact ev
       then modes := Cr_mana.Mana_mode.Tap_without_symbol (Color U) :: !modes;
       let final_modes =
-        if not (summoning_sick obj ev)
+        if not sick
         then !modes
         else
           List.filter !modes ~f:(function

@@ -42,236 +42,124 @@ module Persona = struct
   ;;
 end
 
-let threat_score (view : View.Seat_view.t) seat =
-  match List.find view.players ~f:(fun p -> Seat.equal p.seat seat) with
-  | None -> -1000
-  | Some p ->
-    if not p.alive
-    then -1000
-    else (
-      let board_power =
-        List.sum (module Int) view.battlefield ~f:(fun perm ->
-          if Seat.equal perm.controller seat && Card.Oracle_card.is_creature perm.oracle
-          then Card.Permanent_view.effective_power perm * 2
-          else if Seat.equal perm.controller seat
-          then 1
-          else 0)
-      in
-      board_power + (p.hand_count * 2) + (p.life / 4))
+let policy_params_of_persona (persona : Persona.t) : Bot_planner.Policy_params.t =
+  match persona with
+  | Politician ->
+    { counterspell_threshold = 34.0
+    ; hold_interaction_weight = 0.85
+    ; commander_priority_bonus = 22.0
+    ; ramp_priority_bonus = 10.0
+    ; aggression = 0.95
+    ; crackback_caution = 1.15
+    ; use_analytical_risk = true
+    }
+  | Aggro_police ->
+    { counterspell_threshold = 38.0
+    ; hold_interaction_weight = 0.5
+    ; commander_priority_bonus = 28.0
+    ; ramp_priority_bonus = 8.0
+    ; aggression = 1.25
+    ; crackback_caution = 0.85
+    ; use_analytical_risk = true
+    }
+  | Stack_watcher ->
+    { counterspell_threshold = 28.0
+    ; hold_interaction_weight = 1.45
+    ; commander_priority_bonus = 20.0
+    ; ramp_priority_bonus = 10.0
+    ; aggression = 0.85
+    ; crackback_caution = 1.3
+    ; use_analytical_risk = true
+    }
+  | Ramp_value ->
+    { counterspell_threshold = 35.0
+    ; hold_interaction_weight = 0.8
+    ; commander_priority_bonus = 24.0
+    ; ramp_priority_bonus = 18.0
+    ; aggression = 0.95
+    ; crackback_caution = 1.1
+    ; use_analytical_risk = true
+    }
 ;;
 
 let highest_threat_opponent (view : View.Seat_view.t) =
-  Seat.opponents view.for_seat
-  |> List.filter ~f:(fun s ->
-       List.exists view.players ~f:(fun p -> Seat.equal p.seat s && p.alive))
-  |> List.max_elt ~compare:(fun a b ->
-       Int.compare (threat_score view a) (threat_score view b))
+  Bot_state_eval.leader_opponent view
 ;;
 
-let score_choice (view : View.Seat_view.t) (persona : Persona.t) (choice : Action.Legal_choice.t) =
-  match choice with
-  | Pass -> 0
-  | Play_land _ -> 100
-  | Special_action { action = `Suspend _; _ } -> 55
-  | Special_action { action = `Foretell; _ } -> 30
-  | Cast_spell { card_name; from_command_zone; effective_mana_value; target; _ } ->
-    let my_creatures =
-      List.count view.battlefield ~f:(fun p ->
-        Seat.equal p.controller view.for_seat && Card.Oracle_card.is_creature p.oracle)
-    in
-    let opp_creatures =
-      List.count view.battlefield ~f:(fun p ->
-        (not (Seat.equal p.controller view.for_seat))
-        && Card.Oracle_card.is_creature p.oracle)
-    in
-    if String.equal card_name "Sol Ring"
-       || String.equal card_name "Arcane Signet"
-       || String.equal card_name "Mind Stone"
-       || String.equal card_name "Gruul Signet"
-    then 95
-    else if String.equal card_name "Counterspell"
-    then (
-      match target with
-      | Some (Stack_item sid) ->
-        (match
-           List.find view.stack ~f:(fun s -> Ids.Stack_item_id.equal s.stack_id sid)
-         with
-         | Some s
-           when String.equal s.card_name "Supreme Verdict"
-                || String.equal s.card_name "Damnation"
-                || String.equal s.card_name "Overrun" -> 92
-         | Some _ -> if Persona.equal persona Stack_watcher then 65 else 45
-         | None -> -10)
-      | _ -> -10)
-    else if String.equal card_name "Supreme Verdict" || String.equal card_name "Damnation"
-    then if opp_creatures >= my_creatures + 2 then 88 else -20
-    else if String.is_prefix card_name ~prefix:"Activate:"
-            && List.exists
-                 [ "Vivi Ornitier"; "Tap an artifact: Add"; "Choose a player to add"
-                 ; "Sacrifice: Add "; "Equip {0}"; "Switch power and toughness"; "Remove from combat"
-                 ; "Ghost Town"; "Tap another artifact or creature"; "Tap a creature: Add"
-                 ]
-                 ~f:(fun substring -> String.is_substring card_name ~substring)
-    then -10
-    else if String.equal card_name "Overrun" || String.equal card_name "Heroic Charge"
-    then if my_creatures >= 2 && Phase.is_main view.phase then 84 else -10
+let decide_sync
+  ?(use_analytical_risk = true)
+  ?(fast_combat = false)
+  ~persona
+  ~(ledger : Table_talk.Social_ledger.t)
+  ~(view : View.Seat_view.t)
+  ~(prompt : Action.Prompt_kind.t)
+  ~retry_error
+  ()
+  : Action.t
+  =
+  let params =
+    { (policy_params_of_persona persona) with use_analytical_risk }
+  in
+  match prompt with
+  | Priority choices ->
+    let chosen = Bot_planner.choose_priority_action ~params view ~ledger ~choices in
+    (* If a previous attempt failed due to leave_open mana constraint, retry cleanly without it *)
+    (match retry_error, chosen with
+     | Some _, Choose_legal_index { index; mana_constraint = Some _ } ->
+       Action.Choose_legal_index { index; mana_constraint = None }
+     | Some _, _ -> Action.Pass { standing_yield = None }
+     | None, _ -> chosen)
+  | Declare_attackers { eligible_attackers; legal_defenders } ->
+    if Option.is_some retry_error
+    then Action.Declare_attackers []
     else (
-      let target_bonus =
-        match target with
-        | Some (Permanent pid) ->
-          (match
-             List.find view.battlefield ~f:(fun p ->
-               Ids.Card_instance_id.equal p.instance_id pid)
-           with
-           | Some p ->
-             let cmd_bonus = if p.is_commander then 18 else 0 in
-             let pt = Card.Permanent_view.effective_power p * 3 in
-             if Card.Oracle_card.is_creature p.oracle then 25 + pt + cmd_bonus else 12
-           | None -> 0)
-        | Some (Player opp) ->
-          (match List.find view.players ~f:(fun p -> Seat.equal p.seat opp) with
-           | Some p when p.life <= 8 -> 70
-           | _ -> 18)
-        | _ -> 0
+      let hold_mana, _ = Bot_planner.reactive_mana_reservation view in
+      let config : Bot_combat.Config.t =
+        { Bot_combat.Config.default with
+          aggression = params.aggression
+        ; crackback_caution = params.crackback_caution
+        ; hold_mana_for_interaction = hold_mana
+        ; lookahead_blocker_node_budget =
+            (if fast_combat
+             then 60
+             else Bot_combat.Config.default.lookahead_blocker_node_budget)
+        }
       in
-      let cmd_bonus = if from_command_zone then 22 else 0 in
-      let persona_bonus =
-        match persona with
-        | Aggro_police -> if from_command_zone then 10 else 4
-        | Ramp_value -> effective_mana_value * 2
-        | Stack_watcher -> if List.is_empty view.stack then 0 else 8
-        | Politician -> 3
-      in
-      20 + (effective_mana_value * 5) + cmd_bonus + target_bonus + persona_bonus)
-;;
-
-let choose_priority_action (view : View.Seat_view.t) persona choices =
-  let indexed = List.mapi choices ~f:(fun i c -> i, c, score_choice view persona c) in
-  let best_idx, best_choice, best_score =
-    List.fold indexed ~init:(0, Action.Legal_choice.Pass, 0) ~f:(fun acc ((_, _, s) as cur) ->
-      let _, _, acc_s = acc in
-      if s > acc_s then cur else acc)
-  in
-  match best_choice with
-  | Pass when best_score <= 0 ->
-    let has_instant_in_hand =
-      List.exists view.my_hand ~f:(fun c -> Card.Oracle_card.is_instant_speed c.oracle)
-    in
-    let standing_yield =
-      if (not (Seat.equal view.active_seat view.for_seat)) && not has_instant_in_hand
-      then Some Action.Standing_yield.Until_my_turn
-      else if not (Seat.equal view.active_seat view.for_seat)
-      then Some Action.Standing_yield.Wake_on_high_leverage
-      else None
-    in
-    Action.Pass { standing_yield }
-  | _ ->
-    let mana_constraint =
-      if Persona.equal persona Stack_watcher
-         && List.exists view.my_hand ~f:(fun c -> String.equal c.oracle.name "Counterspell")
-         && not (match best_choice with
-                 | Cast_spell { card_name; _ } -> String.equal card_name "Counterspell"
-                 | _ -> false)
-      then Some ({ leave_open = [ Card.Color.U; Card.Color.U ] } : Action.Mana_constraint.t)
-      else None
-    in
-    let _ = best_idx in
-    (* Only apply leave_open if we actually have enough mana; if engine rejects, retry drops it *)
-    Action.Choose_legal_index { index = best_idx; mana_constraint }
-;;
-
-let choose_attackers (view : View.Seat_view.t) eligible_attackers legal_defenders =
-  let best_def =
-    List.max_elt legal_defenders ~compare:(fun a b ->
-      Int.compare (threat_score view a) (threat_score view b))
-  in
-  match best_def with
-  | None -> Action.Declare_attackers []
-  | Some defender ->
-    let def_blockers =
-      List.filter view.battlefield ~f:(fun p ->
-        Seat.equal p.controller defender
-        && Card.Oracle_card.is_creature p.oracle
-        && not p.tapped)
-    in
-    let max_ground_blocker_pow =
-      List.fold def_blockers ~init:0 ~f:(fun acc b ->
-        Int.max acc (Card.Permanent_view.effective_power b))
-    in
-    let attacks =
-      List.filter_map eligible_attackers ~f:(fun aid ->
-        match
-          List.find view.battlefield ~f:(fun p ->
-            Ids.Card_instance_id.equal p.instance_id aid)
-        with
-        | None -> None
-        | Some atk ->
-          let is_evasive =
-            List.mem atk.oracle.keywords Flying ~equal:Card.Keyword.equal
-            && not
-                 (List.exists def_blockers ~f:(fun b ->
-                    List.mem b.oracle.keywords Flying ~equal:Card.Keyword.equal
-                    || List.mem b.oracle.keywords Reach ~equal:Card.Keyword.equal))
-          in
-          let is_favorable =
-            is_evasive
-            || List.is_empty def_blockers
-            || Card.Permanent_view.effective_toughness atk > max_ground_blocker_pow
-            || List.mem atk.oracle.keywords First_strike ~equal:Card.Keyword.equal
-            || List.mem atk.oracle.keywords Trample ~equal:Card.Keyword.equal
-            || List.length eligible_attackers >= List.length def_blockers + 1
-          in
-          if is_favorable
-          then Some ({ attacker = aid; defender } : Action.Attack_assignment.t)
-          else None)
-    in
-    Action.Declare_attackers attacks
-;;
-
-let choose_blockers (view : View.Seat_view.t) incoming_attackers eligible_blockers =
-  let attackers =
-    List.filter_map incoming_attackers ~f:(fun aid ->
-      List.find view.battlefield ~f:(fun p ->
-        Ids.Card_instance_id.equal p.instance_id aid))
-    |> List.sort ~compare:(fun a b ->
-         Int.descending
-           (Card.Permanent_view.effective_power a + if a.is_commander then 4 else 0)
-           (Card.Permanent_view.effective_power b + if b.is_commander then 4 else 0))
-  in
-  let avail = ref eligible_blockers in
-  let blocks =
-    List.filter_map attackers ~f:(fun atk ->
-      let atk_flying = List.mem atk.oracle.keywords Flying ~equal:Card.Keyword.equal in
-      let candidate =
-        List.find !avail ~f:(fun bid ->
-          match
-            List.find view.battlefield ~f:(fun p ->
-              Ids.Card_instance_id.equal p.instance_id bid)
-          with
-          | None -> false
-          | Some blk ->
-            let can_reach =
-              (not atk_flying)
-              || List.mem blk.oracle.keywords Flying ~equal:Card.Keyword.equal
-              || List.mem blk.oracle.keywords Reach ~equal:Card.Keyword.equal
-            in
-            let good_block =
-              Card.Permanent_view.effective_power blk
-              >= Card.Permanent_view.effective_toughness atk
-              || List.mem blk.oracle.keywords Deathtouch ~equal:Card.Keyword.equal
-              || atk.is_commander
-              || Card.Permanent_view.effective_power atk >= 5
-            in
-            can_reach && good_block)
-      in
-      match candidate with
-      | None -> None
-      | Some bid ->
-        avail
-        := List.filter !avail ~f:(fun id -> not (Ids.Card_instance_id.equal id bid));
-        Some ({ blocker = bid; attacker = atk.instance_id } : Action.Block_assignment.t))
-  in
-  Action.Declare_blockers blocks
+      let max_exact_attackers = if fast_combat then 5 else 8 in
+      let total_blocker_budget = if fast_combat then 1_000 else 40_000 in
+      Action.Declare_attackers
+        (Bot_combat.solve_attackers
+           ~config
+           ~max_exact_attackers
+           ~total_blocker_budget
+           view
+           ~ledger
+           ~eligible_attackers
+           ~legal_defenders))
+  | Declare_blockers { incoming_attackers; eligible_blockers } ->
+    if Option.is_some retry_error
+    then Action.Declare_blockers []
+    else if fast_combat
+    then
+      Action.Declare_blockers
+        (Bot_combat.solve_blockers_detailed
+           ~node_budget:250
+           view
+           ~defender:view.for_seat
+           ~incoming_attackers
+           ~eligible_blockers)
+          .assignments
+    else
+      Action.Declare_blockers
+        (Bot_combat.solve_blockers view ~incoming_attackers ~eligible_blockers)
+  | Choose_options { header; min_choices; max_choices; options } ->
+    if Option.is_some retry_error
+    then (
+      let n = Int.min min_choices (List.length options) in
+      Action.Choose_option_indices (List.init n ~f:Fn.id))
+    else
+      Action.Choose_option_indices
+        (Bot_planner.choose_options view ~header ~min_choices ~max_choices ~options)
 ;;
 
 let normalize_ledger_for_seat (l : Table_talk.Social_ledger.t) ~seat =
@@ -326,36 +214,19 @@ let create_with_ledger_inspector ?name ?initial_ledger ~persona ()
            ~culprit
            ~reason)
   in
-  let decide ~decision_id:_ ~tier:_ ~view ~(prompt : Action.Prompt_kind.t) ~retry_error =
-    let action =
-      match prompt with
-      | Priority choices ->
-        let chosen = choose_priority_action view persona choices in
-        (* If a previous attempt failed due to leave_open mana constraint, retry cleanly without it *)
-        (match retry_error, chosen with
-         | Some _, Choose_legal_index { index; mana_constraint = Some _ } ->
-           Action.Choose_legal_index { index; mana_constraint = None }
-         | Some _, _ -> Action.Pass { standing_yield = None }
-         | None, _ -> chosen)
-      | Declare_attackers { eligible_attackers; legal_defenders } ->
-        if Option.is_some retry_error
-        then Action.Declare_attackers []
-        else choose_attackers view eligible_attackers legal_defenders
-      | Declare_blockers { incoming_attackers; eligible_blockers } ->
-        if Option.is_some retry_error
-        then Action.Declare_blockers []
-        else choose_blockers view incoming_attackers eligible_blockers
-      | Choose_options { header; min_choices; max_choices; options } ->
-        (* Take the first available matches even though failing to find is legal. *)
-        let count =
-          if min_choices = 0 && String.equal header Action.Prompt_kind.multi_card_search_header
-          then max_choices
-          else min_choices
-        in
-        let n = Int.min count (List.length options) in
-        let suggested = Action.Prompt_kind.suggested_options ~min_choices ~max_choices options in
-        Action.Choose_option_indices (Option.value suggested ~default:(List.init n ~f:Fn.id))
+  let decide
+    ~decision_id:_
+    ~tier:_
+    ~(view : View.Seat_view.t)
+    ~(prompt : Action.Prompt_kind.t)
+    ~retry_error
+    =
+    let ledger =
+      match !ledger_ref with
+      | Some l -> l
+      | None -> Table_talk.Social_ledger.empty ~self:view.for_seat
     in
+    let action = decide_sync ~persona ~ledger ~view ~prompt ~retry_error () in
     return (action, Seat_agent.Decision_meta.heuristic ())
   in
   let speak ~window_id:_ ~(trigger : Table_talk.Trigger.t) ~(view : View.Seat_view.t) ~max_chars =
@@ -443,7 +314,10 @@ let create_with_ledger_inspector ?name ?initial_ledger ~persona ()
           Option.value_map my_summary ~default:0 ~f:(fun p -> p.open_mana_sources)
         in
         let has_counter =
-          List.exists view.my_hand ~f:(fun c -> String.equal c.oracle.name "Counterspell")
+          List.exists view.my_hand ~f:(fun c ->
+            Bot_state_eval.Card_role.equal
+              (Bot_state_eval.Card_role.classify_oracle c.oracle)
+              Counterspell)
         in
         if Persona.equal persona Stack_watcher && open_mana >= 2 && not has_counter
         then
@@ -497,70 +371,27 @@ let create ?name ?initial_ledger ~persona () : Seat_agent.t =
 ;;
 
 let decide_opening_hand
+  ?known_deck
+  ?bottomed_cards
+  ?next_mulligan_free
   (view : View.Seat_view.t)
   ~mulligans_taken
-  ~bottom_if_keep:_
+  ~bottom_if_keep
   ~can_mulligan
   ~hand_card_ids
   stage
   : Action.t
   =
-  let oracle_by_id =
-    List.fold
-      view.my_hand
-      ~init:Ids.Card_instance_id.Map.empty
-      ~f:(fun acc (c : View.Hand_card_view.t) ->
-        Map.set acc ~key:c.instance_id ~data:c.oracle)
-  in
-  let indexed =
-    List.mapi hand_card_ids ~f:(fun idx card_id ->
-      idx, card_id, Map.find oracle_by_id card_id)
-  in
-  match stage with
-  | `Keep_or_mull ->
-    let land_count =
-      List.count indexed ~f:(fun (_, _, oracle_opt) ->
-        Option.value_map oracle_opt ~default:false ~f:Card.Oracle_card.is_land)
-    in
-    let has_early_play =
-      List.exists indexed ~f:(fun (_, _, oracle_opt) ->
-        match oracle_opt with
-        | None -> false
-        | Some o -> (not (Card.Oracle_card.is_land o)) && Card.Oracle_card.mana_value o <= 3)
-    in
-    let should_keep =
-      (land_count >= 2 && land_count <= 5 && has_early_play)
-      || mulligans_taken >= 2
-      || not can_mulligan
-    in
-    Action.Choose_option_indices [ (if should_keep then 0 else 1) ]
-  | `Bottom n ->
-    let lands, nonlands =
-      List.partition_map indexed ~f:(fun (idx, card_id, oracle_opt) ->
-        match oracle_opt with
-        | Some o when Card.Oracle_card.is_land o -> First (idx, card_id)
-        | Some o -> Second (idx, card_id, Card.Oracle_card.mana_value o)
-        | None -> Second (idx, card_id, 0))
-    in
-    let sorted_lands =
-      List.sort lands ~compare:(fun (_, a) (_, b) -> Ids.Card_instance_id.compare a b)
-    in
-    let excess_land_count = Int.max 0 (List.length sorted_lands - 3) in
-    let excess_lands = List.take sorted_lands excess_land_count in
-    let kept_lands = List.drop sorted_lands excess_land_count in
-    let sorted_nonlands =
-      List.sort nonlands ~compare:(fun (_, id_a, mv_a) (_, id_b, mv_b) ->
-        match Int.descending mv_a mv_b with
-        | 0 -> Ids.Card_instance_id.compare id_a id_b
-        | cmp -> cmp)
-    in
-    let candidates =
-      List.map excess_lands ~f:fst
-      @ List.map sorted_nonlands ~f:(fun (idx, _, _) -> idx)
-      @ List.map kept_lands ~f:fst
-    in
-    let chosen = List.take candidates (Int.min n (List.length candidates)) in
-    Action.Choose_option_indices chosen
+  Bot_mulligan.decide_opening_hand
+    ?known_deck
+    ?bottomed_cards
+    ?next_mulligan_free
+    view
+    ~mulligans_taken
+    ~bottom_if_keep
+    ~can_mulligan
+    ~hand_card_ids
+    stage
 ;;
 
 module For_testing = struct

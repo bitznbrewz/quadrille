@@ -6,6 +6,9 @@ module Stack_entry_view = struct
     { stack_id : Ids.Stack_item_id.t
     ; source_card_id : Ids.Card_instance_id.t
     ; controller : Seat.t
+    ; owner : Seat.t option [@sexp.default None] [@yojson.default None]
+    ; is_copy : bool [@sexp.default false] [@yojson.default false]
+    ; is_commander : bool [@sexp.default false] [@yojson.default false]
     ; card_name : string
     ; oracle_text : string
     ; target : Action.Target.t option
@@ -35,14 +38,29 @@ module Public_player_summary = struct
     ; hand_count : int
     ; library_count : int
     ; graveyard_top : string list
+    ; graveyard_top_cards : Card.Oracle_card.t list
+         [@sexp.default []] [@yojson.default []]
     ; command_zone : Hand_card_view.t list
+    ; commander_color_identity : Card.Color.t list
+         [@sexp.default []] [@yojson.default []]
+    ; has_commander_identity : bool [@sexp.default false] [@yojson.default false]
     ; commander_casts : (string * int) list
     ; emblems : string list
     ; rules_status : Quadrille_core.Rules_view.player_status option
          [@yojson.default None] [@sexp.default None]
     ; commander_damage_taken : (Seat.t * string * int) list
     ; open_mana_sources : int
+    ; floating_mana : (Card.Color.t option * int) list
+         [@sexp.default []] [@yojson.default []]
     }
+  [@@deriving sexp, bin_io, compare, equal, hash, yojson]
+end
+
+module Revealed_zone = struct
+  type t =
+    | Hand
+    | Library_top
+    | Library_other
   [@@deriving sexp, bin_io, compare, equal, hash, yojson]
 end
 
@@ -59,6 +77,8 @@ module Seat_view = struct
     ; stack : Stack_entry_view.t list
     ; my_hand : Hand_card_view.t list
     ; privately_revealed_to_me : (Seat.t * Hand_card_view.t) list
+    ; revealed_card_zones : (Ids.Card_instance_id.t * Revealed_zone.t) list
+         [@sexp.default []] [@yojson.default []]
     ; recent_talk : Table_talk.Public_utterance.t list
     ; recent_public_log : string list
     }

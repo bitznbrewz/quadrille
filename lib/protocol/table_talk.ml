@@ -509,11 +509,34 @@ module Social_ledger = struct
   let evaluate_deal (d : Deal_entry.t) ~current_turn ~(deeds : Public_deed.t list)
     : (Deal_status.t * Seat.t option * string) option
     =
-    (* Never attribute a deed that occurred at or before the deal was agreed. *)
-    let relevant_deeds =
-      List.filter deeds ~f:(fun deed -> Public_deed.seq deed > d.created_seq)
-    in
-    let deed_outcome =
+    (* Finalize already-expired deals BEFORE evaluating deeds on a later turn so a
+       post-expiration attack never falsely marks an expired truce as Broken. *)
+    if current_turn > d.expires_turn
+    then (
+      match d.kind with
+      | Truce | Dont_attack_me | Spare_board ->
+        Some
+          ( Deal_status.Honored
+          , None
+          , sprintf
+              "T%d %s held through T%d"
+              d.turn_made
+              (Deal_kind.to_short_string d.kind)
+              d.expires_turn )
+      | Attack_seat _ | Help_stop _ | Custom ->
+        Some
+          ( Deal_status.Expired
+          , None
+          , sprintf
+              "T%d %s expired at T%d"
+              d.turn_made
+              (Deal_kind.to_short_string d.kind)
+              d.expires_turn ))
+    else (
+      (* Never attribute a deed that occurred at or before the deal was agreed. *)
+      let relevant_deeds =
+        List.filter deeds ~f:(fun deed -> Public_deed.seq deed > d.created_seq)
+      in
       List.find_map relevant_deeds ~f:(fun deed ->
         let actor, victim, desc = Public_deed.actor_victim_desc deed in
         match d.kind with
@@ -548,33 +571,7 @@ module Social_ledger = struct
         | Custom ->
           if involves_pair d actor victim
           then Some (Deal_status.Broken, Some actor, desc)
-          else None)
-    in
-    match deed_outcome with
-    | Some _ as res -> res
-    | None ->
-      if current_turn > d.expires_turn
-      then (
-        match d.kind with
-        | Truce | Dont_attack_me | Spare_board ->
-          Some
-            ( Deal_status.Honored
-            , None
-            , sprintf
-                "T%d %s held through T%d"
-                d.turn_made
-                (Deal_kind.to_short_string d.kind)
-                d.expires_turn )
-        | Attack_seat _ | Help_stop _ | Custom ->
-          Some
-            ( Deal_status.Expired
-            , None
-            , sprintf
-                "T%d %s expired at T%d"
-                d.turn_made
-                (Deal_kind.to_short_string d.kind)
-                d.expires_turn ))
-      else None
+          else None))
   ;;
 
   let reconcile_with_deeds t ~self ~current_turn ~max_seq ~(deeds : Public_deed.t list) =

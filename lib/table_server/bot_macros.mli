@@ -75,6 +75,16 @@ val solve_mana_payment
   -> extra_generic:int
   -> int list option
 
+(** Like [solve_mana_payment], but additionally requires the remaining untapped
+    sources to still cover every color in [leave_open]. *)
+val solve_mana_payment_with_reservation
+  :  leave_open:Quadrille_core.Color.t list
+  -> battlefield:View.Visible_object.t list
+  -> summoning_sick_ids:Int.Set.t
+  -> mana_cost:string
+  -> extra_generic:int
+  -> int list option
+
 (** Format a concise human-readable combat math line for room chat. *)
 val format_combat_summary : Attack_assignment.t list -> string
 

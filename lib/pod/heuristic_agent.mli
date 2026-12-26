@@ -14,6 +14,25 @@ module Persona : sig
   val system_prompt_blurb : t -> string
 end
 
+(** Map a persona to its typed heuristic policy parameters. *)
+val policy_params_of_persona : Persona.t -> Bot_planner.Policy_params.t
+
+(** Pure, synchronous, deterministic tactical decision function.
+    Exposed directly so Phase 3 SO-ISMCTS rollouts can step [Cr_engine] at
+    full speed without [Async.Deferred] overhead. Pass
+    [~use_analytical_risk:false] inside MCTS rollouts to prevent double-counting
+    opponent interaction risk already modeled by determinized hands. *)
+val decide_sync
+  :  ?use_analytical_risk:bool
+  -> ?fast_combat:bool
+  -> persona:Persona.t
+  -> ledger:Table_talk.Social_ledger.t
+  -> view:View.Seat_view.t
+  -> prompt:Action.Prompt_kind.t
+  -> retry_error:string option
+  -> unit
+  -> Action.t
+
 (** Fast deterministic Commander baseline pilot with table-talk persona and
     private social/threat tracking. *)
 val create
@@ -23,13 +42,14 @@ val create
   -> unit
   -> Seat_agent.t
 
-(** Deterministic Commander London Mulligan decision (CR 103.4–103.5c):
-    - Keeps if [2 <= lands <= 5] with at least one nonland of mana value [<= 3],
-      or if [mulligans_taken >= 2], or if [not can_mulligan].
-    - When bottoming [n] cards, bottoms excess lands above 3 first, then
-      highest-mana-value nonlands, tie-breaking deterministically by card instance id. *)
+(** Deterministic Commander London Mulligan decision (CR 103.4–103.5c) backed by
+    [Bot_mulligan] Monte Carlo 4-turn goldfish rollouts (evaluating color fixing,
+    fast mana, curve development, and optimal bottom subsets via Common Random Numbers). *)
 val decide_opening_hand
-  :  View.Seat_view.t
+  :  ?known_deck:Card.Oracle_card.t list
+  -> ?bottomed_cards:Card.Oracle_card.t list
+  -> ?next_mulligan_free:bool
+  -> View.Seat_view.t
   -> mulligans_taken:int
   -> bottom_if_keep:int
   -> can_mulligan:bool

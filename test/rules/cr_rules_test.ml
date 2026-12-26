@@ -1913,12 +1913,12 @@ let%expect_test "Headless 4-player Commander game on data/playgroup_pod.json wit
     Events recorded > 50: true
     Turns elapsed >= 4: true
     Tier-0 compression > 30%: true
-    Game 1001: outcome=(Winner Seat_1) | has_winner=true | turns=11 | elims=[Seat_3 -> Seat_0 -> Seat_2]
+    Game 1001: outcome=(Winner Seat_2) | has_winner=true | turns=10 | elims=[Seat_1 -> Seat_3 -> Seat_0]
     Batch games played=4 failed=0 finished_with_winner=4
-      Batch[0]: (Winner Seat_1) in 14 turns | elims=[Seat_2 -> Seat_0 -> Seat_3]
-      Batch[1]: (Winner Seat_3) in 8 turns | elims=[Seat_0 -> Seat_1 -> Seat_2]
-      Batch[2]: (Winner Seat_2) in 16 turns | elims=[Seat_1 -> Seat_0 -> Seat_3]
-      Batch[3]: (Winner Seat_1) in 15 turns | elims=[Seat_0 -> Seat_2 -> Seat_3]
+      Batch[0]: (Winner Seat_1) in 10 turns | elims=[Seat_3 -> Seat_0 -> Seat_2]
+      Batch[1]: (Winner Seat_3) in 9 turns | elims=[Seat_2 -> Seat_0 -> Seat_1]
+      Batch[2]: (Winner Seat_3) in 9 turns | elims=[Seat_2 -> Seat_1 -> Seat_0]
+      Batch[3]: (Winner Seat_1) in 17 turns | elims=[Seat_0 -> Seat_2 -> Seat_3]
     |}]
 ;;
 
@@ -4548,20 +4548,20 @@ let%expect_test "Cr_engine.invariant and Inspect.check_hidden_info_invariant hol
   printf "decisions_checked=%d turns=%d invariants_ok=true\n" decisions_checked turns;
   [%expect
     {|
-    Seat_3 Move Golbez, Crystal Collector from graveyard to the command zone?
-    Seat_1 orders 8 graveyard cards
-    Seat_2 orders 5 graveyard cards
-    Seat_3 orders 4 graveyard cards
-    Seat_1 orders 3 triggers
-    Seat_0 orders 3 graveyard cards
+    Seat_1 orders 2 triggers
+    Seat_1 orders 2 triggers
+    Seat_2 orders 3 triggers
+    Seat_2 orders 3 triggers
+    Seat_2 orders 2 triggers
+    Seat_2 orders 3 triggers
+    Seat_0 Move Zedruu the Greathearted from graveyard to the command zone?
+    Seat_3 orders 2 triggers
     Seat_1 orders 10 graveyard cards
-    Seat_2 orders 7 graveyard cards
-    Seat_1 orders 3 triggers
-    Seat_2 Move Ghyrson Starn, Kelermorph from exile to the command zone?
-    Seat_2 orders 2 triggers
-    Seat_2 Move Ghyrson Starn, Kelermorph from graveyard to the command zone?
-    Seat_2 orders 2 triggers
-    decisions_checked=108 turns=9 invariants_ok=true
+    Seat_2 orders 5 graveyard cards
+    Seat_3 orders 8 graveyard cards
+    Seat_2 orders 3 triggers
+    Seat_3 orders 2 triggers
+    decisions_checked=149 turns=9 invariants_ok=true
     |}]
 ;;
 

@@ -156,19 +156,29 @@ let extract_keywords (oracle : string) : P_card.Keyword.t list =
         then []
         else String.split_on_chars line ~on:[ ','; ';' ] |> List.map ~f:String.strip))
   in
-  [ "flying", P_card.Keyword.Flying
-  ; "first strike", P_card.Keyword.First_strike
-  ; "deathtouch", P_card.Keyword.Deathtouch
-  ; "trample", P_card.Keyword.Trample
-  ; "lifelink", P_card.Keyword.Lifelink
-  ; "vigilance", P_card.Keyword.Vigilance
-  ; "haste", P_card.Keyword.Haste
-  ; "reach", P_card.Keyword.Reach
-  ; "flash", P_card.Keyword.Flash
-  ; "indestructible", P_card.Keyword.Indestructible
-  ]
-  |> List.filter_map ~f:(fun (kw, v) ->
-    Option.some_if (List.mem entries kw ~equal:String.equal) v)
+  let base =
+    [ "flying", P_card.Keyword.Flying
+    ; "first strike", P_card.Keyword.First_strike
+    ; "double strike", P_card.Keyword.Double_strike
+    ; "deathtouch", P_card.Keyword.Deathtouch
+    ; "trample", P_card.Keyword.Trample
+    ; "lifelink", P_card.Keyword.Lifelink
+    ; "vigilance", P_card.Keyword.Vigilance
+    ; "haste", P_card.Keyword.Haste
+    ; "reach", P_card.Keyword.Reach
+    ; "flash", P_card.Keyword.Flash
+    ; "indestructible", P_card.Keyword.Indestructible
+    ; "menace", P_card.Keyword.Menace
+    ; "horsemanship", P_card.Keyword.Horsemanship
+    ]
+    |> List.filter_map ~f:(fun (kw, v) ->
+      Option.some_if (List.mem entries kw ~equal:String.equal) v)
+  in
+  let lower = String.lowercase oracle in
+  if String.is_substring lower ~substring:"can't be blocked."
+     || String.is_substring lower ~substring:"is unblockable"
+  then P_card.Keyword.Cant_be_blocked :: base
+  else base
 ;;
 
 let infer_effect_spec ~is_land ~is_creature ~type_line ~oracle_text : P_card.Effect_spec.t =
@@ -238,15 +248,33 @@ let infer_effect_spec ~is_land ~is_creature ~type_line ~oracle_text : P_card.Eff
           if String.is_substring o ~substring:sym then Some c else None)
     in
     P_card.Effect_spec.Mana_rock { produces; amount })
-  else if String.is_substring o ~substring:"deals "
+  else if (String.is_substring o ~substring:"deals "
+           || String.is_substring o ~substring:"deal ")
           && String.is_substring o ~substring:" damage to "
   then (
+    let amount =
+      let start_opt =
+        match String.substr_index o ~pattern:"deals " with
+        | Some idx -> Some (idx + String.length "deals ")
+        | None ->
+          Option.map (String.substr_index o ~pattern:"deal ") ~f:(fun idx ->
+            idx + String.length "deal ")
+      in
+      match start_opt with
+      | None -> 3
+      | Some start ->
+        let rest = String.sub o ~pos:start ~len:(String.length o - start) in
+        (match String.lsplit2 rest ~on:' ' with
+         | Some (num_str, _) ->
+           Int.of_string_opt (String.strip num_str) |> Option.value ~default:3
+         | None -> 3)
+    in
     let can_target_player =
       String.is_substring o ~substring:"any target"
       || String.is_substring o ~substring:"target player"
       || String.is_substring o ~substring:"target opponent"
     in
-    P_card.Effect_spec.Direct_damage { amount = 3; can_target_player })
+    P_card.Effect_spec.Direct_damage { amount; can_target_player })
   else if String.is_substring o ~substring:"draw two cards"
           || String.is_substring o ~substring:"draw 2 cards"
   then P_card.Effect_spec.Draw_cards 2
@@ -379,9 +407,11 @@ let visible_obj_to_permanent
     ; owner
     ; controller
     ; is_commander = obj.is_commander
+    ; is_token = Option.exists obj.card ~f:(fun c -> c.is_token)
     ; tapped = obj.tapped
     ; prepared_spell = obj.prepared_spell
     ; rules_status = obj.rules_status
+    ; evaluated_mana = None
     ; summoning_sick = Set.mem summoning_sick_ids obj.id
     ; plus_one_counters = plus_one - minus_one
     ; damage_marked = 0
@@ -440,12 +470,16 @@ let build_seat_view
         ; hand_count = 0
         ; library_count = 0
         ; graveyard_top = []
+        ; graveyard_top_cards = []
         ; command_zone = []
+        ; commander_color_identity = []
+        ; has_commander_identity = false
         ; commander_casts = []
         ; emblems = []
         ; rules_status = None
         ; commander_damage_taken = []
         ; open_mana_sources = 0
+        ; floating_mana = []
         }
       | Some p ->
         let open_mana_sources =
@@ -464,6 +498,14 @@ let build_seat_view
           List.take p.graveyard 5
           |> List.filter_map ~f:(fun o -> Option.map o.card ~f:(fun c -> c.name))
         in
+        let graveyard_top_cards =
+          List.take p.graveyard 5
+          |> List.filter_map ~f:(fun o ->
+            Option.bind o.card ~f:(fun c ->
+              Option.some_if
+                (not c.is_token)
+                (card_ref_to_oracle ~active_face:o.active_face c)))
+        in
         let command_zone = List.filter_map p.command ~f:visible_obj_to_hand_card in
         let p_deck_name =
           if p.seat = my_seat
@@ -480,12 +522,18 @@ let build_seat_view
         ; hand_count = p.hand_count
         ; library_count = p.library_count
         ; graveyard_top
+        ; graveyard_top_cards
         ; command_zone
+        ; commander_color_identity =
+            List.concat_map command_zone ~f:(fun c -> c.oracle.color_identity)
+            |> List.dedup_and_sort ~compare:P_card.Color.compare
+        ; has_commander_identity = not (List.is_empty command_zone)
         ; commander_casts
         ; emblems = p.emblems
         ; rules_status = p.rules_status
         ; commander_damage_taken
         ; open_mana_sources
+        ; floating_mana = []
         })
   in
   let battlefield =
@@ -518,10 +566,18 @@ let build_seat_view
           | Target.Stack_item sid ->
             Some (P_action.Target.Stack_item (P_ids.Stack_item_id.of_int sid)))
       in
+      let is_copy =
+        match item.kind with
+        | Stack_item_kind.Card _ -> false
+        | Stack_item_kind.Placeholder _ -> true
+      in
       Some
         { P_view.Stack_entry_view.stack_id = P_ids.Stack_item_id.of_int item.id
         ; source_card_id
         ; controller
+        ; owner = if is_copy then None else Some controller
+        ; is_copy
+        ; is_commander = false
         ; card_name = item.label
         ; oracle_text
         ; target = List.hd targets
@@ -554,6 +610,24 @@ let build_seat_view
       | Log_kind.Chat -> None
       | _ -> Some (sprintf "#%d %s" entry.id entry.text))
   in
+  let revealed_entries =
+    List.concat_map view.players ~f:(fun p ->
+      if p.seat = my_seat
+      then []
+      else (
+        match Seat_mapping.to_proto mapping p.seat with
+        | None -> []
+        | Some opp_ps ->
+          let base_id = -(((P_seat.to_int opp_ps + 1) * 1000) + 1) in
+          List.mapi p.revealed_hand_cards ~f:(fun i card ->
+            let iid = P_ids.Card_instance_id.of_int (base_id - i) in
+            let hc : P_view.Hand_card_view.t =
+              { instance_id = iid; oracle = card_ref_to_oracle ~active_face:0 card }
+            in
+            (opp_ps, hc), (iid, P_view.Revealed_zone.Hand))))
+  in
+  let privately_revealed_to_me = List.map revealed_entries ~f:fst in
+  let revealed_card_zones = List.map revealed_entries ~f:snd in
   { P_view.Seat_view.game_id
   ; for_seat
   ; turn = view.turn_number
@@ -564,7 +638,8 @@ let build_seat_view
   ; battlefield
   ; stack
   ; my_hand
-  ; privately_revealed_to_me = []
+  ; privately_revealed_to_me
+  ; revealed_card_zones
   ; recent_talk
   ; recent_public_log
   }
@@ -587,6 +662,22 @@ let opponent_threat_object_score (obj : View.Visible_object.t) =
     let p = parse_pt_opt face.power |> Option.value ~default:0 in
     let cmd = if obj.is_commander then 20 else 0 in
     let tl = String.lowercase face.type_line in
+    let o = String.lowercase face.oracle_text in
+    let engine_bonus =
+      let b = ref 0 in
+      if String.is_substring o ~substring:"you win the game"
+         || String.is_substring o ~substring:"pay 50 life"
+         || String.is_substring o ~substring:"50 damage"
+      then b := !b + 60;
+      if String.is_substring o ~substring:"opponent loses life"
+         || String.is_substring o ~substring:"you gain life"
+      then b := !b + 25;
+      if String.is_substring o ~substring:"whenever an opponent draws"
+         || String.is_substring o ~substring:"whenever an opponent casts"
+         || String.is_substring o ~substring:"treasure token"
+      then b := !b + 22;
+      !b
+    in
     let ty =
       if String.is_substring tl ~substring:"creature"
       then 15 + (p * 3)
@@ -594,25 +685,73 @@ let opponent_threat_object_score (obj : View.Visible_object.t) =
       then 22
       else if String.is_substring tl ~substring:"artifact"
               || String.is_substring tl ~substring:"enchantment"
-      then 12
+      then 14
       else 1
     in
-    cmd + ty
+    cmd + ty + engine_bonus
 ;;
 
-let choose_spell_target ~mapping ~my_seat ~(view : View.t) (oracle : P_card.Oracle_card.t)
-  : [ `No_target | `Target of P_action.Target.t * Target.t | `No_valid_target ]
+let candidate_spell_targets
+  ?(max_targets = 8)
+  ~mapping
+  ~my_seat
+  ~(view : View.t)
+  (oracle : P_card.Oracle_card.t)
+  : [ `No_target | `Targets of (P_action.Target.t * Target.t) list | `No_valid_target ]
   =
-  let opponent_permanents ~filter =
-    List.concat_map view.players ~f:(fun p ->
-      if p.seat = my_seat then [] else List.filter p.battlefield ~f:filter)
-    |> List.max_elt ~compare:(fun a b ->
-      Int.compare (opponent_threat_object_score a) (opponent_threat_object_score b))
+  (* Allocate up to 2 top slots per opponent seat first so a pact-protected ally
+     with many permanents can never crowd out unprotected seats, then fill any
+     remaining budget up to [max_targets] by global threat score. *)
+  let top_opponent_permanents ~filter =
+    let by_seat =
+      List.filter_map view.players ~f:(fun p ->
+        if p.seat = my_seat
+        then None
+        else (
+          let sorted =
+            List.filter p.battlefield ~f:filter
+            |> List.sort ~compare:(fun a b ->
+              match
+                Int.compare
+                  (opponent_threat_object_score b)
+                  (opponent_threat_object_score a)
+              with
+              | 0 -> Int.compare a.id b.id
+              | c -> c)
+          in
+          if List.is_empty sorted then None else Some sorted))
+    in
+    let per_seat_reserved =
+      List.concat_map by_seat ~f:(fun objs -> List.take objs 2)
+    in
+    let reserved_ids =
+      List.map per_seat_reserved ~f:(fun o -> o.id) |> Int.Set.of_list
+    in
+    let extras =
+      List.concat by_seat
+      |> List.filter ~f:(fun o -> not (Set.mem reserved_ids o.id))
+      |> List.sort ~compare:(fun a b ->
+        match
+          Int.compare (opponent_threat_object_score b) (opponent_threat_object_score a)
+        with
+        | 0 -> Int.compare a.id b.id
+        | c -> c)
+    in
+    let combined =
+      (List.sort per_seat_reserved ~compare:(fun a b ->
+         match
+           Int.compare (opponent_threat_object_score b) (opponent_threat_object_score a)
+         with
+         | 0 -> Int.compare a.id b.id
+         | c -> c))
+      @ extras
+    in
+    List.take combined max_targets
   in
   match oracle.effect_spec with
   | P_card.Effect_spec.Counter_target_spell { noncreature_only } ->
-    let candidate =
-      List.find view.stack ~f:(fun item ->
+    let candidates =
+      List.filter view.stack ~f:(fun item ->
         item.controller <> my_seat
         &&
         if not noncreature_only
@@ -620,19 +759,19 @@ let choose_spell_target ~mapping ~my_seat ~(view : View.t) (oracle : P_card.Orac
         else
           Option.value_map item.card ~default:true ~f:(fun c ->
             not (String.is_substring (String.lowercase c.type_line) ~substring:"creature")))
+      |> fun l -> List.take l max_targets
     in
-    (match candidate with
-     | None -> `No_valid_target
-     | Some item ->
-       let proto_t = P_action.Target.Stack_item (P_ids.Stack_item_id.of_int item.id) in
-       let table_t =
-         match item.kind with
-         | Stack_item_kind.Card oid -> Target.Object oid
-         | Stack_item_kind.Placeholder { source_object_id = Some oid; _ } -> Target.Object oid
-         | Stack_item_kind.Placeholder { source_object_id = None; _ } ->
-           Target.Player item.controller
+    (match candidates with
+     | [] -> `No_valid_target
+     | items ->
+       let mapped =
+         List.map items ~f:(fun item ->
+           let proto_t = P_action.Target.Stack_item (P_ids.Stack_item_id.of_int item.id) in
+           (* Preserve exact stack-item identity instead of coercing to Object/Player *)
+           let table_t = Target.Stack_item item.id in
+           proto_t, table_t)
        in
-       `Target (proto_t, table_t))
+       `Targets mapped)
   | P_card.Effect_spec.Destroy_target_permanent { nonland_only; creatures_only } ->
     let filter (obj : View.Visible_object.t) =
       match obj.card with
@@ -646,37 +785,52 @@ let choose_spell_target ~mapping ~my_seat ~(view : View.t) (oracle : P_card.Orac
         then not c.is_land
         else true
     in
-    (match opponent_permanents ~filter with
-     | None -> `No_valid_target
-     | Some obj ->
-       `Target
-         ( P_action.Target.Permanent (P_ids.Card_instance_id.of_int obj.id)
-         , Target.Object obj.id ))
-  | P_card.Effect_spec.Direct_damage { can_target_player; _ } ->
+    (match top_opponent_permanents ~filter with
+     | [] -> `No_valid_target
+     | objs ->
+       `Targets
+         (List.map objs ~f:(fun obj ->
+            ( P_action.Target.Permanent (P_ids.Card_instance_id.of_int obj.id)
+            , Target.Object obj.id ))))
+  | P_card.Effect_spec.Direct_damage { amount; can_target_player } ->
     let creature_filter (obj : View.Visible_object.t) =
       Option.value_map obj.card ~default:false ~f:(fun c ->
         String.is_substring (String.lowercase c.type_line) ~substring:"creature")
     in
-    (match opponent_permanents ~filter:creature_filter with
-     | Some obj ->
-       `Target
-         ( P_action.Target.Permanent (P_ids.Card_instance_id.of_int obj.id)
-         , Target.Object obj.id )
-     | None when can_target_player ->
-       let best_opp =
-         List.filter view.players ~f:(fun p ->
-           p.seat <> my_seat
-           && p.life > 0
-           && Option.is_some (Seat_mapping.to_proto mapping p.seat))
-         |> List.max_elt ~compare:(fun a b -> Int.compare a.life b.life)
-       in
-       (match best_opp with
-        | Some opp ->
-          (match Seat_mapping.to_proto mapping opp.seat with
-           | Some ps -> `Target (P_action.Target.Player ps, Target.Player opp.seat)
-           | None -> `No_target)
-        | None -> `No_valid_target)
-     | None -> `No_valid_target)
+    let alive_opps =
+      if not can_target_player
+      then []
+      else
+        List.filter view.players ~f:(fun p ->
+          p.seat <> my_seat
+          && p.life > 0
+          && Option.is_some (Seat_mapping.to_proto mapping p.seat))
+        |> List.sort ~compare:(fun a b -> Int.compare a.life b.life)
+    in
+    let to_player_target (opp : View.Player_view.t) =
+      Option.map (Seat_mapping.to_proto mapping opp.seat) ~f:(fun ps ->
+        P_action.Target.Player ps, Target.Player opp.seat)
+    in
+    (* Always reserve priority slots for lethal player targets + lowest-life opponent *)
+    let lethal_players, other_players =
+      List.partition_tf alive_opps ~f:(fun p -> p.life <= amount)
+    in
+    let guaranteed_players =
+      (lethal_players @ List.take other_players 1) |> List.filter_map ~f:to_player_target
+    in
+    let extra_players =
+      List.drop other_players 1 |> List.filter_map ~f:to_player_target
+    in
+    let creature_slots = Int.max 0 (max_targets - List.length guaranteed_players) in
+    let perm_targets =
+      top_opponent_permanents ~filter:creature_filter
+      |> (fun l -> List.take l creature_slots)
+      |> List.map ~f:(fun obj ->
+           ( P_action.Target.Permanent (P_ids.Card_instance_id.of_int obj.id)
+           , Target.Object obj.id ))
+    in
+    let all = List.take (guaranteed_players @ perm_targets @ extra_players) max_targets in
+    if List.is_empty all then `No_valid_target else `Targets all
   | _ -> `No_target
 ;;
 
@@ -717,13 +871,13 @@ let legal_priority_choices
           | _ -> None)
     in
     let cast_from_zone ~from_command_zone (objs : View.Visible_object.t list) =
-      List.filter_map objs ~f:(fun obj ->
+      List.concat_map objs ~f:(fun obj ->
         match obj.card, Bot_macros.active_face_opt obj with
         | Some card, Some face when not card.is_land ->
           let oracle = card_ref_to_oracle ~active_face:obj.active_face card in
           let is_instant = P_card.Oracle_card.is_instant_speed oracle in
           if (not is_instant) && not sorcery_window
-          then None
+          then []
           else (
             let tax =
               if from_command_zone && obj.is_commander
@@ -737,11 +891,11 @@ let legal_priority_choices
                 ~mana_cost:face.mana_cost
                 ~extra_generic:tax
             with
-            | None -> None
+            | None -> []
             | Some tap_ids ->
-              let target_res = choose_spell_target ~mapping ~my_seat ~view oracle in
+              let target_res = candidate_spell_targets ~mapping ~my_seat ~view oracle in
               (match target_res with
-               | `No_valid_target -> None
+               | `No_valid_target -> []
                | `No_target ->
                  let choice =
                    P_action.Legal_choice.Cast_spell
@@ -761,28 +915,29 @@ let legal_priority_choices
                      ; targets = []
                      }
                  in
-                 Some (choice, macro)
-               | `Target (proto_t, table_t) ->
-                 let choice =
-                   P_action.Legal_choice.Cast_spell
-                     { card_id = P_ids.Card_instance_id.of_int obj.id
-                     ; card_name = face.name
-                     ; from_command_zone
-                     ; effective_mana_value = card.cmc + tax
-                     ; target = Some proto_t
-                     }
-                 in
-                 let macro =
-                   Bot_macros.Macro.Cast_from_hand
-                     { object_id = obj.id
-                     ; card_name = face.name
-                     ; from_command_zone
-                     ; tap_ids
-                     ; targets = [ table_t ]
-                     }
-                 in
-                 Some (choice, macro)))
-        | _ -> None)
+                 [ choice, macro ]
+               | `Targets pairs ->
+                 List.map pairs ~f:(fun (proto_t, table_t) ->
+                   let choice =
+                     P_action.Legal_choice.Cast_spell
+                       { card_id = P_ids.Card_instance_id.of_int obj.id
+                       ; card_name = face.name
+                       ; from_command_zone
+                       ; effective_mana_value = card.cmc + tax
+                       ; target = Some proto_t
+                       }
+                   in
+                   let macro =
+                     Bot_macros.Macro.Cast_from_hand
+                       { object_id = obj.id
+                       ; card_name = face.name
+                       ; from_command_zone
+                       ; tap_ids
+                       ; targets = [ table_t ]
+                       }
+                   in
+                   choice, macro)))
+        | _ -> [])
     in
     let hand_casts = cast_from_zone ~from_command_zone:false me.hand in
     let cmd_casts = cast_from_zone ~from_command_zone:true me.command in
@@ -815,9 +970,9 @@ let has_castable_instant_response ~mapping ~my_seat ~summoning_sick_ids (view : 
             with
             | None -> false
             | Some _ ->
-              (match choose_spell_target ~mapping ~my_seat ~view oracle with
+              (match candidate_spell_targets ~max_targets:1 ~mapping ~my_seat ~view oracle with
                | `No_valid_target -> false
-               | `No_target | `Target _ -> true))
+               | `No_target | `Targets _ -> true))
         | _ -> false)
     in
     check_zone ~from_command_zone:false me.hand
@@ -1003,6 +1158,13 @@ module Deed_extractor = struct
                       ; card_name = card_name_of_object oid
                       ; spell_name = label
                       })
+                | _ -> None)
+             | Target.Stack_item sid ->
+               (match List.find view.stack ~f:(fun s -> s.id = sid) with
+                | Some item when item.controller <> seat ->
+                  Option.map (Seat_mapping.to_proto mapping item.controller) ~f:(fun victim ->
+                    P_talk.Public_deed.Countered_spell
+                      { seq; actor; victim; card_name = item.label })
                 | _ -> None)
              | _ -> None))
       | Table_event.Stack_countered { stack_item_id = _; label } ->
