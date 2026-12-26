@@ -664,8 +664,9 @@ let load_sexp_file ?base path =
          in
          loop Parsexp.Eager.Stack.empty)
      with
-     | _ when !conv_failed ->
-       ignore (Sexp.load_sexps_conv_exn path Entry.t_of_sexp : Entry.t list));
+     | exn when !conv_failed ->
+       ignore (Sexp.load_sexps_conv_exn path Entry.t_of_sexp : Entry.t list);
+       raise exn);
     tbl)
   |> Or_error.tag_s ~tag:[%message "loading sexp catalog" (path : string)]
 ;;

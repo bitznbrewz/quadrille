@@ -54,9 +54,6 @@ end
     (exposed for unit/expect testing). *)
 val salvage_talk_json : string -> (bool * string * string option) option
 
-(** Parse optional main-phase follow-up turn-plan steps from structured JSON
-    (exposed for unit/expect testing). *)
-
 (** Creates an OpenAI-compatible LLM seat agent with:
     - Tier-1 / Tier-2 endpoint routing (defaults Tier-2 to Tier-1 if unset)
     - Flare / llama.cpp strict [json_schema] or optional [json_object] mode

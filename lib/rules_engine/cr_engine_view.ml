@@ -2175,6 +2175,23 @@ module Inspect = struct
     obj
   ;;
 
+  let replace_in_graveyard t ~owner ~remove oracle =
+    let p = player t owner in
+    let removed = obj_exn t remove in
+    removed.zone <- Exile;
+    p.exile <- remove :: p.exile;
+    let obj = alloc_fresh t ~owner ~zone:Graveyard ~visibility:Public oracle in
+    p.graveyard <-
+      List.map p.graveyard ~f:(fun id ->
+        if Ids.Card_instance_id.equal id remove then obj.id else id);
+    obj
+  ;;
+
+  let set_commander_casts t seat cmd_id count =
+    let p = player t seat in
+    p.commander_casts <- Map.set p.commander_casts ~key:cmd_id ~data:count
+  ;;
+
   let attach_to t ~attachment_id ~target_id =
     attach_equipment t (obj_exn t attachment_id) (Some target_id)
   ;;

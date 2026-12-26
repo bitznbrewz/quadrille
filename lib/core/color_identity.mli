@@ -30,5 +30,3 @@ val of_string : string -> t Or_error.t
 
 (** Format as compact WUBRG symbols (e.g. ["WUR"]), or ["Colorless"] when empty. *)
 val to_string : t -> string
-
-(** Format as compact symbols (e.g. ["WUR"]), or [""] when empty. *)

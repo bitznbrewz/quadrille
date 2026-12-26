@@ -58,8 +58,6 @@ val apply_with_events
     the undone command had exposed hidden information). *)
 val undo : t -> actor:Seat.t -> (t * Log_entry.t list, Error.t) Result.t
 
-(** Replace current state directly for seat registration / room setup (clears no log). *)
-
 (** Register a new player and splice them into every [undo_stack] frame so Undo never
     deletes newly joined players or creates seat-token collisions. *)
 val add_player : t -> name:string -> (t * Seat.t, Error.t) Result.t

@@ -92,45 +92,20 @@ let%test_unit "eval_cache invalidates on isolated graveyard exchange, graveyard 
     in
     String.Map.singleton (Cr_card_dsl.normalize_name name) def
   in
-  (* 1. Isolated same-size graveyard exchange (Count_graveyard Instant):
-     Cast a Sorcery that exiles the Instant in graveyard. Warm eval_cache WHILE that
-     Sorcery is already on the stack (casts=1, instants_sorceries=1, hand_size fixed,
-     gy_len=1). Resolving it replaces [Bolt] with [Exile Instant] (still gy_len=1) while
-     leaving every other tracked cache field identical. *)
+  (* 1. Isolated atomic same-size graveyard exchange (Count_graveyard Instant):
+     Warm eval_cache with 1 Instant in graveyard (length 1 -> power 2), then atomically
+     replace it with a Creature (length remains 1 with zero intermediate cache refresh ->
+     power drops to 1). *)
   let gy_probe_name = "Graveyard Cache Probe" in
-  let exile_name = "Exile Instant" in
-  let exile_oracle : Card.Oracle_card.t =
-    { name = exile_name
-    ; mana_cost = Card.Mana_cost.zero
-    ; types = [ Sorcery ]
-    ; is_legendary = false
-    ; color_identity = []
-    ; oracle_text = "Exile target instant card from a graveyard."
-    ; power = None
-    ; toughness = None
-    ; keywords = []
-    ; effect_spec = External
-    }
+  let t1 =
+    engine ~extra_defs:(make_probe_defs gy_probe_name (Count_graveyard (Has_type Instant))) ()
   in
-  let exile_def : Cr_card_dsl.Card_def.t =
-    { (Cr_card_dsl.Card_def.default ~name:exile_name ~coverage:Full) with
-      spell = Resolve (Core (Move_object (Exile_card (`Gy_card (Has_type Instant)))))
-    }
-  in
-  let gy_defs =
-    Map.set
-      (make_probe_defs gy_probe_name (Count_graveyard (Has_type Instant)))
-      ~key:(Cr_card_dsl.normalize_name exile_name)
-      ~data:exile_def
-  in
-  let t1 = engine ~extra_defs:gy_defs () in
   let probe1 = I.put_on_battlefield t1 ~owner:Seat_0 (make_probe_oracle gy_probe_name) in
   let bolt = I.put_in_graveyard t1 ~owner:Seat_0 (from_catalog "Lightning Bolt") in
-  let exile_spell = I.put_in_hand t1 ~owner:Seat_0 exile_oracle in
-  cast t1 Seat_0 exile_spell ~target:(Permanent bolt.id);
-  (* Warm cache with Exile Instant already on stack: only graveyard contents change on settle *)
   [%test_eq: int] 2 (E.effective_power (eval t1 probe1));
-  settle t1;
+  let _ =
+    I.replace_in_graveyard t1 ~owner:Seat_0 ~remove:bolt.id (from_catalog "Grizzly Bears")
+  in
   [%test_eq: int] 1 (List.length (I.graveyard t1 Seat_0));
   [%test_eq: int] 1 (E.effective_power (eval t1 probe1));
 
@@ -224,17 +199,15 @@ let%test_unit "eval_cache invalidates on isolated graveyard exchange, graveyard 
   [%test_eq: int] 1 (Cr_object.counter_count fuel fuel_kind);
   [%test_eq: int] 2 (E.effective_power (eval t1b probe1b));
 
-  (* 3. Commander_casts invalidation *)
+  (* 3. Isolated Commander_casts invalidation:
+     Warm eval_cache at 0 commander casts (power 1), then mutate ONLY p.commander_casts
+     with zero spell cast or battlefield change -> power must become 2. *)
   let cmd_probe_name = "Commander Cache Probe" in
   let t2 = engine ~extra_defs:(make_probe_defs cmd_probe_name Commander_casts) () in
   let probe2 = I.put_on_battlefield t2 ~owner:Seat_0 (make_probe_oracle cmd_probe_name) in
   [%test_eq: int] 1 (E.effective_power (eval t2 probe2));
   let cmdr = List.hd_exn (I.commanders t2 Seat_0) in
-  I.add_mana t2 Seat_0 (Color W) 2;
-  I.add_mana t2 Seat_0 (Color U) 2;
-  I.add_mana t2 Seat_0 (Color R) 2;
-  cast t2 Seat_0 cmdr;
-  settle t2;
+  I.set_commander_casts t2 Seat_0 cmdr.id 1;
   [%test_eq: int] 1 (I.commander_casts t2 Seat_0);
   [%test_eq: int] 2 (E.effective_power (eval t2 probe2));
 

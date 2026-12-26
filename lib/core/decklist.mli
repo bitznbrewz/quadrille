@@ -93,9 +93,6 @@ module Pod : sig
       or deck name. Returns [None] if no seat matches or if the query is ambiguous. *)
   val find_by_commander : t -> string -> Pod_seat.t option
 
-  (** All seats matching a commander or deck-name query (exact matches preferred
-      over substring matches). *)
-
   (** Select a single seat by [~seat] index (0..3) and/or [~commander] name query.
       Returns an error on unknown seat, ambiguous commander query, or mismatched
       [~seat]/[~commander]. *)

@@ -175,8 +175,6 @@ val make
 (** Extract the front-face name before ["//"], stripped. *)
 val front_face_name : string -> string
 
-(** Split a potentially multi-face card name into individual face names. *)
-
 (** Case-insensitive match checking either full card name or front-face name. *)
 val names_match : string -> string -> bool
 

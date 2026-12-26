@@ -178,6 +178,13 @@ module Inspect : sig
   val put_in_hand : t -> owner:Seat.t -> Card.Oracle_card.t -> Cr_object.t
   val put_on_top_of_library : t -> owner:Seat.t -> Card.Oracle_card.t -> Cr_object.t
   val put_in_graveyard : t -> owner:Seat.t -> Card.Oracle_card.t -> Cr_object.t
+  val replace_in_graveyard
+    :  t
+    -> owner:Seat.t
+    -> remove:Ids.Card_instance_id.t
+    -> Card.Oracle_card.t
+    -> Cr_object.t
+  val set_commander_casts : t -> Seat.t -> Ids.Card_instance_id.t -> int -> unit
 
   val attach_to
     :  t
