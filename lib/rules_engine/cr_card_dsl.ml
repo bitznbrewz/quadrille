@@ -11076,17 +11076,26 @@ let all_card_defs : Card_def.t list =
   @ clash_deck_defs
 ;;
 
+let curly_apostrophe_pattern = String.Search_pattern.create "\xe2\x80\x99"
+let double_slash_pattern = String.Search_pattern.create "//"
+
 let normalize_name (name : string) : string =
-  name
-  |> String.substr_replace_all ~pattern:"\xe2\x80\x99" ~with_:"'"
-  |> String.strip
-  |> String.lowercase
+  let name =
+    if String.contains name '\xe2'
+    then String.Search_pattern.replace_all curly_apostrophe_pattern ~in_:name ~with_:"'"
+    else name
+  in
+  let stripped = String.strip name in
+  String.lowercase stripped
 ;;
 
 let front_face_name (name : string) : string =
-  match String.substr_index name ~pattern:"//" with
-  | Some idx -> String.prefix name idx |> String.strip
-  | None -> String.strip name
+  if not (String.contains name '/')
+  then String.strip name
+  else (
+    match String.Search_pattern.index double_slash_pattern ~in_:name with
+    | Some idx -> String.prefix name idx |> String.strip
+    | None -> String.strip name)
 ;;
 
 let normalize_extra_defs (defs : Card_def.t String.Map.t) : Card_def.t String.Map.t =
@@ -11106,48 +11115,57 @@ let normalize_extra_defs (defs : Card_def.t String.Map.t) : Card_def.t String.Ma
     if String.is_empty nd then acc else Map.set acc ~key:nd ~data:def)
 ;;
 
-let registry : Card_def.t String.Map.t =
-  List.map all_card_defs ~f:(fun d -> d.name, d)
-  |> String.Map.of_alist_exn
-;;
-
-let normalized_registry : Card_def.t String.Map.t =
-  List.map all_card_defs ~f:(fun d -> normalize_name d.name, d)
-  |> String.Map.of_alist_exn
-;;
-
-let front_face_registry : Card_def.t String.Map.t =
-  List.fold all_card_defs ~init:String.Map.empty ~f:(fun acc d ->
+let exact_registry, normalized_registry, front_face_registry, registered_names =
+  let n = List.length all_card_defs in
+  let exact = String.Table.create ~size:(n * 2) () in
+  let norm = String.Table.create ~size:(n * 2) () in
+  let front = String.Table.create ~size:(n * 2) () in
+  List.iter all_card_defs ~f:(fun d ->
+    Hashtbl.add_exn exact ~key:d.name ~data:d;
+    Hashtbl.add_exn norm ~key:(normalize_name d.name) ~data:d;
     let ff = normalize_name (front_face_name d.name) in
-    if Map.mem acc ff then acc else Map.set acc ~key:ff ~data:d)
+    if not (Hashtbl.mem front ff) then Hashtbl.set front ~key:ff ~data:d);
+  let names =
+    List.map all_card_defs ~f:(fun d -> d.name) |> List.sort ~compare:String.compare
+  in
+  exact, norm, front, names
 ;;
 
 let lookup_builtin_by_name (name : string) : Card_def.t option =
-  let norm = normalize_name name in
-  match Map.find normalized_registry norm with
+  match Hashtbl.find exact_registry name with
   | Some _ as hit -> hit
   | None ->
-    let norm_front = normalize_name (front_face_name name) in
-    (match Map.find normalized_registry norm_front with
+    let norm = normalize_name name in
+    (match Hashtbl.find normalized_registry norm with
      | Some _ as hit -> hit
-     | None -> Map.find front_face_registry norm_front)
+     | None ->
+       if String.contains name '/'
+       then (
+         let norm_front = normalize_name (front_face_name name) in
+         match Hashtbl.find normalized_registry norm_front with
+         | Some _ as hit -> hit
+         | None -> Hashtbl.find front_face_registry norm_front)
+       else Hashtbl.find front_face_registry norm)
 ;;
 
 let lookup_in_extra (extra_defs : Card_def.t String.Map.t) (name : string)
   : Card_def.t option
   =
-  let norm = normalize_name name in
-  match Map.find extra_defs norm with
-  | Some _ as hit -> hit
-  | None ->
-    (match Map.find extra_defs name with
-     | Some _ as hit -> hit
-     | None ->
-       let front = front_face_name name in
-       let norm_front = normalize_name front in
-       (match Map.find extra_defs norm_front with
-        | Some _ as hit -> hit
-        | None -> Map.find extra_defs front))
+  if Map.is_empty extra_defs
+  then None
+  else (
+    match Map.find extra_defs name with
+    | Some _ as hit -> hit
+    | None ->
+      let norm = normalize_name name in
+      (match Map.find extra_defs norm with
+       | Some _ as hit -> hit
+       | None ->
+         let front = front_face_name name in
+         let norm_front = normalize_name front in
+         (match Map.find extra_defs norm_front with
+          | Some _ as hit -> hit
+          | None -> Map.find extra_defs front)))
 ;;
 
 let lookup_by_name ?extra_defs (name : string) : Card_def.t option =
@@ -11183,7 +11201,7 @@ let has_compiled ?extra_defs (name : string) : bool =
   | None -> false
 ;;
 
-let registered_card_names () = Map.keys registry
+let registered_card_names () = registered_names
 
 let inferred_def (oracle : Card.Oracle_card.t) : Card_def.t =
   match oracle.effect_spec with
