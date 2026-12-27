@@ -9,6 +9,7 @@
   cohttp-async
   conduit-async
   core
+  ipaddr
   ppx_yojson_conv_lib
   quadrille_protocol
   quadrille_rules

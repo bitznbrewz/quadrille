@@ -316,6 +316,12 @@ let with_validated_id raw_id f =
   | Ok clean_id -> f clean_id
 ;;
 
+let server_creds_for_endpoint t ~host ~port =
+  if String.equal host t.sparky_config.host && Int.equal port t.sparky_config.port
+  then t.sparky_config.api_key, t.sparky_config.allow_lan_http
+  else None, false
+;;
+
 let resolve_sparky_endpoint t fields
   : [ `Ok of string * int * string | `Bad_request of string | `Forbidden of string ]
   =
@@ -651,6 +657,11 @@ let handle_run_stage t ~id body =
                     let num_games =
                       Option.value num_games_opt ~default:4 |> Int.clamp_exn ~min:1 ~max:8
                     in
+                    let api_key, allow_lan_http =
+                      match spark_host with
+                      | None -> None, false
+                      | Some host -> server_creds_for_endpoint t ~host ~port:spark_port
+                    in
                     (match%bind
                        Refine.Evaluator.run_stage_3
                          ~catalog
@@ -660,6 +671,8 @@ let handle_run_stage t ~id body =
                          ?spark_host
                          ~spark_port
                          ~model
+                         ?api_key
+                         ~allow_lan_http
                          ?benchmark_pod_path:session.benchmark_pod_path
                          ~num_games
                          ~max_turns
@@ -748,6 +761,9 @@ let handle_propose t ~id body =
                   if not with_llm
                   then return (None, [], None)
                   else (
+                    let api_key, allow_lan_http =
+                      server_creds_for_endpoint t ~host ~port
+                    in
                     match%map
                       Refine.Proposer.critique_with_llm
                         ~catalog
@@ -756,6 +772,8 @@ let handle_propose t ~id body =
                         ~host
                         ~port
                         ~model
+                        ?api_key
+                        ~allow_lan_http
                         ?stage_0:rev.stage_0
                         ?stage_1:rev.stage_1
                         ?stage_2:rev.stage_2

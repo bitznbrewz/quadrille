@@ -108,6 +108,8 @@ val run_stage_3
   -> ?spark_host:string
   -> ?spark_port:int
   -> ?model:string
+  -> ?api_key:string
+  -> ?allow_lan_http:bool
   -> ?thinking_t1:int
   -> ?thinking_t2:int
   -> ?use_json_object:bool

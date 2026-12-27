@@ -93,23 +93,13 @@ let make_pod_agents
       match spark_host with
       | None -> Heuristic_agent.create ~persona ()
       | Some host ->
-        let tier_1 =
-          Openai_agent.Endpoint_config.sparky_flare_default
+        let tier_1, tier_2 =
+          Openai_agent.Endpoint_config.sparky_flare_tier_pair
             ~host
             ~port:spark_port
             ~model
-            ~thinking_token_budget:thinking_t1
-            ~max_tokens:(thinking_t1 + 320)
-            ~use_json_object
-            ()
-        in
-        let tier_2 =
-          Openai_agent.Endpoint_config.sparky_flare_default
-            ~host
-            ~port:spark_port
-            ~model
-            ~thinking_token_budget:thinking_t2
-            ~max_tokens:(thinking_t2 + 384)
+            ?thinking_t1
+            ?thinking_t2
             ~use_json_object
             ()
         in
@@ -179,27 +169,33 @@ let sim_command =
        flag
          "-spark-host"
          (optional string)
-         ~doc:"HOST Sparky Flare / llama-server host (HTTPS for remote hosts)"
+         ~doc:"HOST TensorFold / OpenAI model host (HTTPS for remote hosts)"
      and spark_port =
        flag
          "-spark-port"
-         (optional_with_default 8000 int)
-         ~doc:"PORT Flare / OpenAI port (default: 8000)"
+         (optional_with_default Openai_agent.Endpoint_config.default_port int)
+         ~doc:
+           (sprintf
+              "PORT TensorFold / OpenAI port (default: %d)"
+              Openai_agent.Endpoint_config.default_port)
      and model =
        flag
          "-model"
-         (optional_with_default "inkling-2-mini" string)
-         ~doc:"NAME OpenAI model ID (default: inkling-2-mini)"
+         (optional_with_default Openai_agent.Endpoint_config.default_model string)
+         ~doc:
+           (sprintf
+              "NAME OpenAI model ID (default: %s)"
+              Openai_agent.Endpoint_config.default_model)
      and thinking_t1 =
        flag
          "-thinking-t1"
-         (optional_with_default 48 int)
-         ~doc:"INT Flare thinking_token_budget for Tier-1 routine plays (default: 48)"
+         (optional int)
+         ~doc:"INT optional legacy Flare thinking_token_budget for Tier-1 routine plays (overrides reasoning_effort)"
      and thinking_t2 =
        flag
          "-thinking-t2"
-         (optional_with_default 128 int)
-         ~doc:"INT Flare thinking_token_budget for Tier-2 strategic/talk plays (default: 128)"
+         (optional int)
+         ~doc:"INT optional legacy Flare thinking_token_budget for Tier-2 strategic/talk plays (overrides reasoning_effort)"
      and use_json_object =
        flag
          "-use-json-object"
@@ -373,23 +369,29 @@ let serve_command =
      and spark_port =
        flag
          "-spark-port"
-         (optional_with_default 8000 int)
-         ~doc:"PORT Flare port for fallback seats (default: 8000)"
+         (optional_with_default Openai_agent.Endpoint_config.default_port int)
+         ~doc:
+           (sprintf
+              "PORT TensorFold / OpenAI port for fallback seats (default: %d)"
+              Openai_agent.Endpoint_config.default_port)
      and model =
        flag
          "-model"
-         (optional_with_default "inkling-2-mini" string)
-         ~doc:"NAME OpenAI model ID for fallback seats (default: inkling-2-mini)"
+         (optional_with_default Openai_agent.Endpoint_config.default_model string)
+         ~doc:
+           (sprintf
+              "NAME OpenAI model ID for fallback seats (default: %s)"
+              Openai_agent.Endpoint_config.default_model)
      and thinking_t1 =
        flag
          "-thinking-t1"
-         (optional_with_default 48 int)
-         ~doc:"INT Flare thinking_token_budget for Tier-1 fallback plays (default: 48)"
+         (optional int)
+         ~doc:"INT optional legacy Flare thinking_token_budget for Tier-1 fallback plays (overrides reasoning_effort)"
      and thinking_t2 =
        flag
          "-thinking-t2"
-         (optional_with_default 128 int)
-         ~doc:"INT Flare thinking_token_budget for Tier-2 fallback plays (default: 128)"
+         (optional int)
+         ~doc:"INT optional legacy Flare thinking_token_budget for Tier-2 fallback plays (overrides reasoning_effort)"
      and use_json_object =
        flag
          "-use-json-object"
@@ -519,10 +521,17 @@ let agent_command =
      and spark_port =
        flag
          "-spark-port"
-         (optional_with_default 8000 int)
-         ~doc:"PORT Flare port (default: 8000)"
+         (optional_with_default Openai_agent.Endpoint_config.default_port int)
+         ~doc:
+           (sprintf
+              "PORT TensorFold / OpenAI port (default: %d)"
+              Openai_agent.Endpoint_config.default_port)
      and model =
-       flag "-model" (optional_with_default "inkling-2-mini" string) ~doc:"NAME model ID"
+       flag
+         "-model"
+         (optional_with_default Openai_agent.Endpoint_config.default_model string)
+         ~doc:
+           (sprintf "NAME model ID (default: %s)" Openai_agent.Endpoint_config.default_model)
      and use_json_object =
        flag
          "-use-json-object"
@@ -539,15 +548,15 @@ let agent_command =
          match spark_host with
          | None -> Heuristic_agent.create ~persona ()
          | Some sh ->
-           let tier_1 =
-             Openai_agent.Endpoint_config.sparky_flare_default
+           let tier_1, tier_2 =
+             Openai_agent.Endpoint_config.sparky_flare_tier_pair
                ~host:sh
                ~port:spark_port
                ~model
                ~use_json_object
                ()
            in
-           Openai_agent.create ~persona ~tier_1 ()
+           Openai_agent.create ~persona ~tier_1 ~tier_2 ()
        in
        match%bind
          Rpc_server.run_async_rpc_seat_client ~host ~port ?preferred_seat ~agent ()

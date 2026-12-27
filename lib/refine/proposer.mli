@@ -43,11 +43,13 @@ val build_validated_proposal
   -> unit
   -> (Types.Swap_proposal.t, string) Result.t
 
-(** Uses verified HTTPS for remote hosts or when [api_key] is supplied.
-    Ask an OpenAI-compatible LLM endpoint (defaulting to Sparky Flare
-    [inkling-2-mini]) to review the current stage telemetry and suggest swaps
-    grounded in legal shortlisted catalog candidates. Every returned swap is
-    validated against [Deck_patch.validate_swap] before being returned. *)
+(** Uses verified HTTPS for remote hosts or when [api_key] is supplied unless
+    [allow_lan_http] is enabled for a literal private LAN IP.
+    Ask an OpenAI-compatible LLM endpoint (defaulting to TensorFold
+    [NemoChonk-Nano-95B-A7B-Preview]) to review the current stage telemetry and
+    suggest swaps grounded in legal shortlisted catalog candidates. Every
+    returned swap is validated against [Deck_patch.validate_swap] before being
+    returned. *)
 val critique_with_llm
   :  catalog:Catalog.t
   -> target_bracket:Bracket.Tier.t
@@ -56,6 +58,7 @@ val critique_with_llm
   -> ?port:int
   -> ?model:string
   -> ?api_key:string
+  -> ?allow_lan_http:bool
   -> ?thinking_token_budget:int
   -> ?timeout:Time_ns.Span.t
   -> ?stage_0:Types.Stage_0_report.t

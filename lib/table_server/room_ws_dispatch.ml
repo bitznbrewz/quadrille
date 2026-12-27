@@ -37,12 +37,15 @@ end
    continue to use only the starting Commander deck. *)
 let coverage_cards (room : room) seat commanders mainboard =
   let auxiliary =
-    match Array.get room.rules_lobby_decks seat with
-    | None -> []
-    | Some prepared ->
-      List.map
-        (prepared.deck.attractions @ prepared.deck.wishboard)
-        ~f:(Rules_deck.lookup_card_ref ~art_by_name:prepared.card_art)
+    if seat < 0 || seat >= Array.length room.rules_lobby_decks
+    then []
+    else (
+      match Array.get room.rules_lobby_decks seat with
+      | None -> []
+      | Some prepared ->
+        List.map
+          (prepared.deck.attractions @ prepared.deck.wishboard)
+          ~f:(Rules_deck.lookup_card_ref ~art_by_name:prepared.card_art))
   in
   commanders @ mainboard @ auxiliary
 ;;
@@ -351,7 +354,16 @@ let handle_add_bot
            | Error _ as err -> err
            | Ok valid_host ->
              if t.allow_spark_host_override
-             then Ok { t.sparky_config with host = valid_host }
+             then
+               if String.equal valid_host t.sparky_config.host
+               then Ok t.sparky_config
+               else
+                 Ok
+                   { t.sparky_config with
+                     host = valid_host
+                   ; api_key = None
+                   ; allow_lan_http = false
+                   }
              else
                Or_error.error_string
                  "Client-supplied spark_host overrides are disabled on this server")
@@ -955,11 +967,73 @@ let handle_set_max_seats (t : manager_state) ~joined ~conn_id ~writer ~seq ~max_
           return ())))
 ;;
 
-let max_compile_batch_size = 50
+let max_compile_failure_entries = 512
 
-let is_bot_seat_in_room (room : room) (seat : Seat.t) : bool =
-  Hashtbl.mem room.bots seat
-  || (seat >= 0 && seat < 4 && Option.is_some room.rules_lobby_bots.(seat))
+let classify_compile_failure_diagnostic (err_msg : string) : Engine_upgrade.Diagnostic.t =
+  let lower = String.lowercase err_msg in
+  if String.is_substring lower ~substring:"unreachable"
+     || String.is_substring lower ~substring:"timed out"
+     || String.is_substring lower ~substring:"connection failed"
+     || String.is_substring lower ~substring:"http "
+  then Engine_upgrade.Diagnostic.Model_unavailable
+  else if String.is_substring lower ~substring:"json"
+          || String.is_substring lower ~substring:"missing choices"
+  then Engine_upgrade.Diagnostic.Invalid_model_output
+  else Engine_upgrade.Diagnostic.Validation_failed
+;;
+
+let record_compile_failure (t : manager_state) ~key (diag : Engine_upgrade.Diagnostic.t) =
+  let module Dsl = Quadrille_rules.Cr_card_dsl in
+  if not (String.is_empty key)
+  then (
+    let is_new = not (Hashtbl.mem t.last_compile_failures key) in
+    Hashtbl.set t.last_compile_failures ~key ~data:(Dsl.Card_def.schema_version, diag);
+    if is_new
+    then (
+      Queue.enqueue t.last_compile_failure_order key;
+      while Queue.length t.last_compile_failure_order > max_compile_failure_entries do
+        match Queue.dequeue t.last_compile_failure_order with
+        | Some oldest -> Hashtbl.remove t.last_compile_failures oldest
+        | None -> ()
+      done))
+;;
+
+let max_compile_batch_size = 150
+
+let card_face_gameplay_equal (a : Card_face.t) (b : Card_face.t) =
+  String.equal a.name b.name
+  && String.equal a.type_line b.type_line
+  && String.equal a.mana_cost b.mana_cost
+  && String.equal a.oracle_text b.oracle_text
+  && Option.equal String.equal a.power b.power
+  && Option.equal String.equal a.toughness b.toughness
+  && Option.equal String.equal a.loyalty b.loyalty
+;;
+
+let canonical_card_matches_gameplay_fields ~(submitted : Card_ref.t) ~(canonical : Card_ref.t)
+  =
+  let module Dsl = Quadrille_rules.Cr_card_dsl in
+  String.equal (Dsl.normalize_name submitted.name) (Dsl.normalize_name canonical.name)
+  && String.equal submitted.type_line canonical.type_line
+  && String.equal submitted.mana_cost canonical.mana_cost
+  && String.equal submitted.oracle_text canonical.oracle_text
+  && Option.equal String.equal submitted.power canonical.power
+  && Option.equal String.equal submitted.toughness canonical.toughness
+  && Option.equal String.equal submitted.loyalty canonical.loyalty
+  && Int.equal submitted.cmc canonical.cmc
+  && List.equal card_face_gameplay_equal submitted.faces canonical.faces
+;;
+
+let seat_deck_fingerprint (room : room) (seat : Seat.t) : string option =
+  match seat_deck_cards room seat with
+  | None -> None
+  | Some (commanders, mainboard) ->
+    let all_cards = coverage_cards room seat commanders mainboard in
+    let raw =
+      List.map all_cards ~f:(fun c -> Card_ref.yojson_of_t c |> Yojson.Safe.to_string)
+      |> String.concat ~sep:"\n"
+    in
+    Some (Md5.digest_string raw |> Md5.to_hex)
 ;;
 
 let report_of_compile_outcome (outcome : Card_compiler.compile_outcome)
@@ -1077,20 +1151,7 @@ let handle_compile_missing_cards
                  in
                  if need_cat || need_rul then Some (card, need_cat, need_rul) else None))
            in
-           let total_missing = List.length candidates in
-           let batch_candidates, batch_warnings =
-             if total_missing > max_compile_batch_size
-             then
-               ( List.take candidates max_compile_batch_size
-               , [ sprintf
-                     "Batch capped at %d cards (%d additional missing cards remain — run \
-                      again to continue)."
-                     max_compile_batch_size
-                     (total_missing - max_compile_batch_size)
-                 ] )
-             else candidates, []
-           in
-           if List.is_empty batch_candidates
+           if List.is_empty candidates
            then (
              let updated_bracket =
                Some (evaluate_imported_deck_bracket t ~commanders ~mainboard)
@@ -1110,7 +1171,7 @@ let handle_compile_missing_cards
                      ; results = []
                      ; updated_bracket
                      ; updated_coverage
-                     ; warnings = batch_warnings
+                     ; warnings = []
                      }));
              return ())
            else (
@@ -1151,16 +1212,123 @@ let handle_compile_missing_cards
                              (Protocol.Server_msg.Compile_missing_progress
                                 { seq; completed; total; current_card; stage })))
                     in
-                    let total = List.length batch_candidates in
                     send_progress
                       ~completed:0
-                      ~total
+                      ~total:(Int.min (List.length candidates) max_compile_batch_size)
                       ~current_card:None
                       ~stage:Protocol.Compile_stage.Fetching_rulings;
+                    (* Verify candidates in bounded Scryfall windows BEFORE capping to
+                       [max_compile_batch_size] so forged/unverified Load_deck cards can
+                       never starve later valid cards or pollute the global cache. *)
+                    let rec verify_compile_windows ~verified ~unverified ~warns ~remaining =
+                      if List.length verified >= max_compile_batch_size
+                         || List.is_empty remaining
+                      then
+                        return
+                          ( List.rev verified
+                          , List.rev unverified
+                          , List.rev warns
+                          , List.length remaining )
+                      else (
+                        let chunk = List.take remaining max_compile_batch_size in
+                        let rest = List.drop remaining max_compile_batch_size in
+                        let chunk_names =
+                          List.map chunk ~f:(fun ((card : Card_ref.t), _, _) -> card.name)
+                        in
+                        let%bind resolved_map, _ =
+                          Scryfall.resolve_names t.scryfall chunk_names
+                        in
+                        let v_chunk, u_chunk, w_chunk =
+                          List.fold
+                            chunk
+                            ~init:([], [], [])
+                            ~f:(fun
+                                 (v_acc, u_acc, w_acc)
+                                 ((card : Card_ref.t), need_catalog, need_rules) ->
+                              let lookup_key = String.lowercase (String.strip card.name) in
+                              let canonical_opt =
+                                match Map.find resolved_map lookup_key with
+                                | Some canonical
+                                  when canonical_card_matches_gameplay_fields
+                                         ~submitted:card
+                                         ~canonical -> Some canonical
+                                | _ -> None
+                              in
+                              match canonical_opt with
+                              | Some canonical ->
+                                (canonical, need_catalog, need_rules) :: v_acc, u_acc, w_acc
+                              | None ->
+                                let msg =
+                                  sprintf
+                                    "Skipped global compilation for unverified custom \
+                                     card %S"
+                                    card.name
+                                in
+                                let outcome : Card_compiler.compile_outcome =
+                                  { card_name = card.name
+                                  ; source_card = card
+                                  ; catalog_entry = None
+                                  ; rules_def = None
+                                  ; rules_status =
+                                      (if need_rules
+                                       then `Failed "Unverified custom card metadata"
+                                       else `Skipped)
+                                  ; summary =
+                                      "Unverified custom card (not promoted globally)"
+                                  ; sexp_preview = None
+                                  ; ir_source = None
+                                  ; warnings = [ msg ]
+                                  }
+                                in
+                                v_acc, outcome :: u_acc, msg :: w_acc)
+                        in
+                        let v_chunk = List.rev v_chunk in
+                        let slots_left = max_compile_batch_size - List.length verified in
+                        let take_now = List.take v_chunk slots_left in
+                        let overflow = List.drop v_chunk slots_left in
+                        let verified = List.rev_append take_now verified in
+                        let unverified = List.rev_append (List.rev u_chunk) unverified in
+                        let warns = List.rev_append (List.rev w_chunk) warns in
+                        if List.length verified >= max_compile_batch_size
+                        then
+                          return
+                            ( List.rev verified
+                            , List.rev unverified
+                            , List.rev warns
+                            , List.length overflow + List.length rest )
+                        else
+                          verify_compile_windows
+                            ~verified
+                            ~unverified
+                            ~warns
+                            ~remaining:rest)
+                    in
+                    let%bind ( verified_candidates
+                             , unverified_outcomes
+                             , unverified_warnings
+                             , remaining_after_batch )
+                      =
+                      verify_compile_windows
+                        ~verified:[]
+                        ~unverified:[]
+                        ~warns:[]
+                        ~remaining:candidates
+                    in
+                    let batch_warnings =
+                      if remaining_after_batch > 0
+                      then
+                        [ sprintf
+                            "Batch capped at %d verified cards (%d additional missing \
+                             cards remain — run again to continue)."
+                            max_compile_batch_size
+                            remaining_after_batch
+                        ]
+                      else []
+                    in
                     let%bind requests =
                       Deferred.List.map
                         ~how:`Sequential
-                        batch_candidates
+                        verified_candidates
                         ~f:(fun (card, need_catalog, need_rules) ->
                           let%map rulings =
                             if need_rules
@@ -1174,17 +1342,18 @@ let handle_compile_missing_cards
                           in
                           { Card_compiler.card; need_catalog; need_rules; rulings })
                     in
-                    let%bind outcomes =
+                    let%bind compiled_outcomes =
                       Card_compiler.compile_batch
                         t.card_compiler
                         ~on_progress:(fun ~completed ~total ~current_card ~stage ->
                           send_progress ~completed ~total ~current_card ~stage)
                         requests
                     in
+                    let outcomes = compiled_outcomes @ unverified_outcomes in
                     let catalog_added = ref 0 in
                     let rules_compiled = ref 0 in
                     let rules_failed = ref 0 in
-                    List.iter outcomes ~f:(fun outcome ->
+                    List.iter compiled_outcomes ~f:(fun outcome ->
                       Option.iter outcome.catalog_entry ~f:(fun entry ->
                         Quadrille_core.Catalog.add t.bracket_catalog entry;
                         let key = String.lowercase (String.strip entry.name) in
@@ -1194,19 +1363,47 @@ let handle_compile_missing_cards
                       Option.iter outcome.rules_def ~f:(fun def ->
                         let key = Dsl.normalize_name def.name in
                         if not (String.is_empty key)
-                        then t.cr_dsl_overlay <- Map.set t.cr_dsl_overlay ~key ~data:def;
-                        let card_key = Dsl.normalize_name outcome.card_name in
+                        then (
+                          t.cr_dsl_overlay <- Map.set t.cr_dsl_overlay ~key ~data:def;
+                          Hashtbl.remove t.last_compile_failures key);
+                        let card_key = Dsl.normalize_name outcome.source_card.name in
                         if not (String.is_empty card_key)
-                        then
+                        then (
                           t.cr_dsl_overlay
                           <- Map.set t.cr_dsl_overlay ~key:card_key ~data:def;
+                          Hashtbl.remove t.last_compile_failures card_key);
+                        (match outcome.ir_source with
+                         | Some source ->
+                           t.cr_dsl_ir_cache
+                           <- Map.set
+                                t.cr_dsl_ir_cache
+                                ~key:card_key
+                                ~data:
+                                  { card = outcome.source_card
+                                  ; source
+                                  ; effective_coverage = Some def.coverage
+                                  }
+                         | None ->
+                           (* Drop any stale IR source if a definition was replaced without
+                              a reproducible source. *)
+                           t.cr_dsl_ir_cache <- Map.remove t.cr_dsl_ir_cache card_key);
                         incr rules_compiled);
                       match outcome.rules_status with
-                      | `Failed _ -> incr rules_failed
+                      | `Failed err ->
+                        incr rules_failed;
+                        let card_key = Dsl.normalize_name outcome.source_card.name in
+                        record_compile_failure
+                          t
+                          ~key:card_key
+                          (classify_compile_failure_diagnostic err)
                       | `Already_builtin
                       | `Compiled_full
                       | `Compiled_partial _
                       | `Skipped -> ());
+                    List.iter unverified_outcomes ~f:(fun outcome ->
+                      match outcome.rules_status with
+                      | `Failed _ -> incr rules_failed
+                      | _ -> ());
                     if !rules_compiled > 0
                     then t.cr_dsl_overlay <- Dsl.normalize_extra_defs t.cr_dsl_overlay;
                     let%bind () =
@@ -1214,25 +1411,47 @@ let handle_compile_missing_cards
                       then persist_catalog_overlay t
                       else return ()
                     in
-                    let%map () =
+                    let%map persist_warnings =
                       if !rules_compiled > 0
-                      then persist_cr_dsl_overlay t
-                      else return ()
+                      then (
+                        match%map persist_cr_dsl_state t with
+                        | Ok () -> []
+                        | Error err ->
+                          [ sprintf
+                              "Warning: compiled rules could not be saved to disk (%s)"
+                              (Error.to_string_hum err)
+                          ])
+                      else return []
+                    in
+                    let all_warnings =
+                      batch_warnings @ unverified_warnings @ persist_warnings
                     in
                     if is_active_room t room
                     then (
                       let updated_bracket, updated_coverage =
                         match seat_deck_cards room seat with
                         | Some (cur_cmd, cur_main) ->
+                          let cov =
+                            compute_deck_coverage
+                              t
+                              (coverage_cards room seat cur_cmd cur_main)
+                          in
+                          let cov =
+                            { cov with
+                              upgrade_webhook_configured =
+                                can_viewer_request_engine_upgrade
+                                  t
+                                  room
+                                  ~viewer:client.viewer
+                                  ~target_seat:seat
+                            }
+                          in
                           ( Some
                               (evaluate_imported_deck_bracket
                                  t
                                  ~commanders:cur_cmd
                                  ~mainboard:cur_main)
-                          , Some
-                              (compute_deck_coverage
-                                 t
-                                 (coverage_cards room seat cur_cmd cur_main)) )
+                          , Some cov )
                         | None -> None, None
                       in
                       let results = List.map outcomes ~f:report_of_compile_outcome in
@@ -1249,9 +1468,383 @@ let handle_compile_missing_cards
                                 ; results
                                 ; updated_bracket
                                 ; updated_coverage
-                                ; warnings = batch_warnings
+                                ; warnings = all_warnings
                                 })))));
              return ())))
+;;
+
+let handle_request_engine_upgrade
+  (t : manager_state)
+  ~joined
+  ~writer
+  ~seq
+  ~target_seat
+  =
+  let send_err msg =
+    if not (Pipe.is_closed writer)
+    then
+      ignore
+        (send_msg_bounded
+           writer
+           (Protocol.Server_msg.Error { seq = Some seq; message = msg }))
+  in
+  match joined with
+  | None ->
+    send_err "Must send Hello before requesting an engine upgrade";
+    return ()
+  | Some (room, client) ->
+    if not (is_active_room t room)
+    then (
+      send_err "Room has been closed";
+      return ())
+    else if not (Engine_upgrade.is_configured t.engine_upgrade)
+    then (
+      send_err "Engine upgrade webhook is not configured on this server";
+      return ())
+    else if not t.allow_seated_engine_upgrade
+    then (
+      send_err "Engine upgrade requests are not enabled for room clients on this server";
+      return ())
+    else if Option.is_some room.rules_session || room.rules_starting
+    then (
+      send_err
+        "Cannot request an engine upgrade while a rules game is starting or in progress";
+      return ())
+    else (
+      (* Spectators can never submit engine upgrades, even in rooms with no human seats. *)
+      let resolved_seat : (Seat.t, string) Result.t =
+        match client.viewer, target_seat with
+        | Viewer.Spectator, _ ->
+          Error "Only seated players can request engine upgrades"
+        | Viewer.Seat actor, None ->
+          if can_viewer_request_engine_upgrade t room ~viewer:client.viewer ~target_seat:actor
+          then Ok actor
+          else Error "Not authorized to request engine upgrades"
+        | Viewer.Seat _actor, Some s ->
+          if s < 0 || s >= Array.length room.last_imported_decks
+          then Error "Invalid target seat"
+          else if can_viewer_request_engine_upgrade t room ~viewer:client.viewer ~target_seat:s
+          then Ok s
+          else Error "Can only request engine upgrades for your own seat or a bot seat"
+      in
+      match resolved_seat with
+      | Error msg ->
+        send_err msg;
+        return ()
+      | Ok seat ->
+        (match seat_deck_cards room seat, seat_deck_fingerprint room seat with
+         | None, _ | _, None ->
+           send_err "No deck is currently loaded for that seat";
+           return ()
+         | Some (commanders, mainboard), Some initial_deck_fp ->
+           let module Dsl = Quadrille_rules.Cr_card_dsl in
+           let conn_id = client.id in
+           let expected_viewer = client.viewer in
+           let validate_still_valid () =
+             if not (is_active_room t room)
+             then Error "Room has been closed"
+             else if Option.is_some room.rules_session || room.rules_starting
+             then
+               Error
+                 "Cannot request an engine upgrade while a rules game is starting or in \
+                  progress"
+             else (
+               match Hashtbl.find room.clients conn_id with
+               | None -> Error "Client disconnected before engine upgrade completed"
+               | Some cur_client
+                 when not (Viewer.equal cur_client.viewer expected_viewer) ->
+                 Error "Client seat changed while engine upgrade was preparing"
+               | Some cur_client ->
+                 if not
+                      (can_viewer_request_engine_upgrade
+                         t
+                         room
+                         ~viewer:cur_client.viewer
+                         ~target_seat:seat)
+                 then Error "No longer authorized to request engine upgrades for this seat"
+                 else (
+                   match seat_deck_fingerprint room seat with
+                   | Some fp when String.equal fp initial_deck_fp -> Ok ()
+                   | _ ->
+                     Error "Deck changed while preparing engine upgrade; please retry"))
+           in
+           let diagnostic_if_still_needed (canonical : Card_ref.t) =
+             let key = Dsl.normalize_name canonical.name in
+             let oracle = Rules_deck.card_ref_to_enriched_oracle canonical in
+             match
+               Quadrille_rules.Deck_support.resolve ~extra_defs:t.cr_dsl_overlay oracle
+             with
+             | Fallback _ ->
+               let stored =
+                 match Hashtbl.find t.last_compile_failures key with
+                 | Some (sv, diag) when Int.equal sv Dsl.Card_def.schema_version -> diag
+                 | _ -> Engine_upgrade.Diagnostic.Uncompiled_fallback
+               in
+               Some stored
+             | Builtin def | Compiled def ->
+               (match def.coverage with
+                | Full -> None
+                | Partial _ -> Some Engine_upgrade.Diagnostic.Partial_rules_omission
+                | Fallback -> Some Engine_upgrade.Diagnostic.Uncompiled_fallback)
+           in
+           let collect_candidates cards =
+             let seen = String.Hash_set.create () in
+             List.filter_map cards ~f:(fun (card : Card_ref.t) ->
+               let key = Dsl.normalize_name card.name in
+               if String.is_empty key || Hash_set.mem seen key
+               then None
+               else (
+                 Hash_set.add seen key;
+                 Option.map (diagnostic_if_still_needed card) ~f:(fun _ -> card)))
+           in
+           let initial_candidates =
+             collect_candidates (coverage_cards room seat commanders mainboard)
+           in
+           let already_names =
+             Engine_upgrade.requested_cards_in
+               t.engine_upgrade
+               (List.map initial_candidates ~f:(fun c -> c.name))
+             |> String.Set.of_list
+           in
+           let unsubmitted_candidates =
+             List.filter initial_candidates ~f:(fun c -> not (Set.mem already_names c.name))
+           in
+           let capped_already = Set.to_list already_names in
+           (* Run admission throttle, Scryfall verification, rulings fetch, and webhook
+              POST off the WS read loop so the connection stays responsive and bounded. *)
+           don't_wait_for
+             (match%map
+                Monitor.try_with (fun () ->
+                  if List.is_empty unsubmitted_candidates
+                  then (
+                    let message =
+                      if List.is_empty capped_already
+                      then "No unsupported cards need an engine upgrade"
+                      else
+                        sprintf
+                          "Already requested engine upgrade for %d %s"
+                          (List.length capped_already)
+                          (if List.length capped_already = 1 then "card" else "cards")
+                    in
+                    return
+                      (Ok
+                         { Engine_upgrade.Submit_result.submitted_cards = []
+                         ; already_requested_cards = capped_already
+                         ; message
+                         }))
+                  else (
+                    match%bind
+                      Engine_upgrade.try_acquire_job t.engine_upgrade (fun () ->
+                        (* Scan all unsubmitted candidates in bounded 25-card verification
+                           windows until [max_batch_size] verified eligible cards are
+                           collected, so unverifiable cards can never starve later valid
+                           cards regardless of deck size. *)
+                        let rec verify_windows ~collected ~rejected ~remaining =
+                          if List.length collected >= Engine_upgrade.max_batch_size
+                             || List.is_empty remaining
+                          then
+                            return
+                              ( List.rev collected
+                              , List.rev rejected
+                              , List.length remaining )
+                          else (
+                            let chunk = List.take remaining Engine_upgrade.max_batch_size in
+                            let rest = List.drop remaining Engine_upgrade.max_batch_size in
+                            let%bind v_chunk, r_chunk =
+                              Engine_upgrade.Verified_card.verify_batch
+                                ~scryfall:t.scryfall
+                                chunk
+                            in
+                            let eligible_chunk =
+                              List.filter_map v_chunk ~f:(fun vcard ->
+                                let canonical =
+                                  Engine_upgrade.Verified_card.card_ref vcard
+                                in
+                                Option.map
+                                  (diagnostic_if_still_needed canonical)
+                                  ~f:(fun diag -> vcard, diag))
+                            in
+                            let slots_left =
+                              Engine_upgrade.max_batch_size - List.length collected
+                            in
+                            let take_now = List.take eligible_chunk slots_left in
+                            let overflow = List.drop eligible_chunk slots_left in
+                            let collected = List.rev_append take_now collected in
+                            let rejected = List.rev_append r_chunk rejected in
+                            if List.length collected >= Engine_upgrade.max_batch_size
+                            then
+                              return
+                                ( List.rev collected
+                                , List.rev rejected
+                                , List.length overflow + List.length rest )
+                            else verify_windows ~collected ~rejected ~remaining:rest)
+                        in
+                        let%bind verified_batch, rejected_names, remaining_after_batch =
+                          verify_windows
+                            ~collected:[]
+                            ~rejected:[]
+                            ~remaining:unsubmitted_candidates
+                        in
+                        if List.is_empty verified_batch && not (List.is_empty rejected_names)
+                        then
+                          return
+                            (Error
+                               (sprintf
+                                  "Could not verify %d card(s) against Scryfall (%s)"
+                                  (List.length rejected_names)
+                                  (String.concat ~sep:", " (List.take rejected_names 3))))
+                        else (
+                          let%bind gaps_precheck =
+                            Deferred.List.map
+                              ~how:`Sequential
+                              verified_batch
+                              ~f:(fun (card, diagnostic) ->
+                                let sid =
+                                  Some (Engine_upgrade.Verified_card.scryfall_id card)
+                                in
+                                let%map rulings =
+                                  Scryfall.fetch_rulings t.scryfall ~scryfall_id:sid
+                                in
+                                { Engine_upgrade.Card_gap.card; diagnostic; rulings })
+                          in
+                          (* Revalidate room, viewer, authorization, deck fingerprint, AND
+                             current coverage immediately before submitting the webhook. *)
+                          match validate_still_valid () with
+                          | Error _ as err -> return err
+                          | Ok () ->
+                            let fresh_gaps =
+                              List.filter_map gaps_precheck ~f:(fun gap ->
+                                let canonical =
+                                  Engine_upgrade.Verified_card.card_ref gap.card
+                                in
+                                Option.map
+                                  (diagnostic_if_still_needed canonical)
+                                  ~f:(fun diagnostic -> { gap with diagnostic }))
+                            in
+                            if List.is_empty fresh_gaps
+                            then (
+                              let message =
+                                if List.is_empty capped_already
+                                then "All selected cards are now supported"
+                                else
+                                  sprintf
+                                    "Already requested engine upgrade for %d %s"
+                                    (List.length capped_already)
+                                    (if List.length capped_already = 1
+                                     then "card"
+                                     else "cards")
+                              in
+                              return
+                                (Ok
+                                   { Engine_upgrade.Submit_result.submitted_cards = []
+                                   ; already_requested_cards = capped_already
+                                   ; message
+                                   }))
+                            else (
+                              match%map
+                                Engine_upgrade.submit t.engine_upgrade fresh_gaps
+                              with
+                              | Error _ as err -> err
+                              | Ok res ->
+                                let all_already =
+                                  capped_already @ res.already_requested_cards
+                                  |> List.dedup_and_sort ~compare:String.compare
+                                in
+                                let notes =
+                                  List.filter_opt
+                                    [ (if remaining_after_batch > 0
+                                       then
+                                         Some
+                                           (sprintf
+                                              "%d more remaining"
+                                              remaining_after_batch)
+                                       else None)
+                                    ; (if not (List.is_empty rejected_names)
+                                       then
+                                         Some
+                                           (sprintf
+                                              "%d unverified skipped"
+                                              (List.length rejected_names))
+                                       else None)
+                                    ]
+                                in
+                                let suffix =
+                                  match notes with
+                                  | [] -> ""
+                                  | parts -> sprintf " (%s)" (String.concat ~sep:", " parts)
+                                in
+                                Ok
+                                  { res with
+                                    already_requested_cards = all_already
+                                  ; message = res.message ^ suffix
+                                  })))
+                    with
+                    | Error busy_msg -> return (Error busy_msg)
+                    | Ok res -> return res))
+              with
+              | Error exn ->
+                Log.Global.error
+                  "Unhandled exception in engine upgrade request: %s"
+                  (Exn.to_string exn);
+                send_err "Engine upgrade request failed unexpectedly"
+              | Ok (Error msg) -> send_err msg
+              | Ok (Ok { submitted_cards; already_requested_cards; message }) ->
+                (match validate_still_valid () with
+                 | Error reason ->
+                   (* Always deliver a sequence-correlated terminal acknowledgement without
+                      stale coverage or card details so the requester's UI never locks. *)
+                   if not (Pipe.is_closed writer)
+                   then
+                     ignore
+                       (send_msg_bounded
+                          writer
+                          (Protocol.Server_msg.Engine_upgrade_result
+                             { seq
+                             ; submitted_cards = []
+                             ; already_requested_cards = []
+                             ; message =
+                                 sprintf
+                                   "Engine upgrade completed, but room state changed (%s)"
+                                   reason
+                             ; updated_coverage = None
+                             }))
+                 | Ok () ->
+                   let updated_coverage =
+                     match seat_deck_cards room seat with
+                     | Some (cur_cmd, cur_main) ->
+                       let cov =
+                         compute_deck_coverage
+                           t
+                           (coverage_cards room seat cur_cmd cur_main)
+                       in
+                       Some
+                         { cov with
+                           upgrade_webhook_configured =
+                             can_viewer_request_engine_upgrade
+                               t
+                               room
+                               ~viewer:expected_viewer
+                               ~target_seat:seat
+                         }
+                     | None -> None
+                   in
+                   if Protocol.Rules_mode.equal
+                        room.rules_mode
+                        Protocol.Rules_mode.Rules_enforced
+                   then broadcast_rules_state t room;
+                   if not (Pipe.is_closed writer)
+                   then
+                     ignore
+                       (send_msg_bounded
+                          writer
+                          (Protocol.Server_msg.Engine_upgrade_result
+                             { seq
+                             ; submitted_cards
+                             ; already_requested_cards
+                             ; message
+                             ; updated_coverage
+                             }))));
+           return ()))
 ;;
 
 let handle_connection (t : manager_state) ~(callbacks : Callbacks.t) ~reader ~writer =
@@ -1422,6 +2015,8 @@ let handle_connection (t : manager_state) ~(callbacks : Callbacks.t) ~reader ~wr
               ~compile_catalog
               ~compile_rules
               ~target_seat
+          | Ok (Protocol.Client_msg.Request_engine_upgrade { seq; target_seat }) ->
+            handle_request_engine_upgrade t ~joined:!joined ~writer ~seq ~target_seat
           | Ok (Protocol.Client_msg.Reset_to_rules_lobby { seq }) ->
             handle_reset_to_rules_lobby t ~joined:!joined ~conn_id ~writer ~seq)))
 ;;

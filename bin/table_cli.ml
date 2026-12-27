@@ -19,14 +19,47 @@ let default_spark_host () =
 let default_spark_port () =
   match Sys.getenv "SPARK_PORT" |> Option.bind ~f:Int.of_string_opt with
   | Some p -> p
-  | None -> 8000
+  | None -> Quadrille_pod.Openai_agent.Endpoint_config.default_port
 ;;
 
 let default_spark_model () =
   match Sys.getenv "SPARK_MODEL" with
   | Some m when not (String.is_empty (String.strip m)) -> String.strip m
-  | _ -> "inkling-2-mini"
+  | _ -> Quadrille_pod.Openai_agent.Endpoint_config.default_model
 ;;
+
+let default_spark_api_key_file () =
+  match Sys.getenv "SPARK_API_KEY_FILE" with
+  | Some p when not (String.is_empty (String.strip p)) -> Some (String.strip p)
+  | _ -> None
+;;
+
+let default_env_path name =
+  match Sys.getenv name with
+  | Some p when not (String.is_empty (String.strip p)) -> Some (String.strip p)
+  | _ -> None
+;;
+
+let read_private_file ~label ~max_bytes path =
+  In_channel.with_file path ~f:(fun input ->
+    let stat = Core_unix.fstat (Core_unix.descr_of_in_channel input) in
+    if (not (Poly.equal stat.st_kind Core_unix.S_REG))
+       || stat.st_uid <> Core_unix.geteuid ()
+       || stat.st_perm land 0o077 <> 0
+    then
+      failwithf
+        "%s file %s must be a private regular file owned by the server user (chmod 600)"
+        label
+        path
+        ()
+    else if Int64.(stat.st_size > Int64.of_int max_bytes)
+    then failwithf "%s file %s exceeds maximum size (%d bytes)" label path max_bytes ()
+    else (
+      let raw = In_channel.input_all input |> String.strip in
+      if String.is_empty raw then failwithf "%s file %s is empty" label path () else raw))
+;;
+
+let read_api_key_file path = read_private_file ~label:"Model API key" ~max_bytes:4096 path
 
 let serve_command =
   Command.async
@@ -77,25 +110,74 @@ let serve_command =
          "-spark-host"
          (optional string)
          ~doc:
-           "HOST default Sparky Flare / OpenAI-compatible host for LLM bots (default: \
-            $SPARK_HOST or 127.0.0.1)"
+           "HOST default TensorFold / OpenAI-compatible host for card compilation and LLM \
+            bots (default: $SPARK_HOST or 127.0.0.1)"
      and spark_port =
        flag
          "-spark-port"
          (optional int)
-         ~doc:"PORT default Sparky Flare port (default: $SPARK_PORT or 8000)"
+         ~doc:
+           (sprintf
+              "PORT default TensorFold / OpenAI port (default: $SPARK_PORT or %d)"
+              Quadrille_pod.Openai_agent.Endpoint_config.default_port)
      and spark_model =
        flag
          "-model"
          (optional string)
-         ~doc:"NAME default Sparky Flare model (default: $SPARK_MODEL or inkling-2-mini)"
+         ~doc:
+           (sprintf
+              "NAME default model ID (default: $SPARK_MODEL or %s)"
+              Quadrille_pod.Openai_agent.Endpoint_config.default_model)
+     and spark_api_key_file =
+       flag
+         "-spark-api-key-file"
+         (optional string)
+         ~doc:
+           "FILE private chmod-600 file containing the model server Bearer API key \
+            (default: $SPARK_API_KEY_FILE)"
+     and allow_lan_http =
+       flag
+         "-allow-lan-http"
+         no_arg
+         ~doc:
+           " CLI-only opt-in to allow HTTP (instead of HTTPS) when connecting to literal \
+            private LAN IPs (RFC 1918 / Tailscale CGNAT / loopback) for the model server"
      and allow_spark_host_override =
        flag
          "-allow-spark-host-override"
          no_arg
          ~doc:
-           " Allow clients to override the Sparky Flare host when adding bots (default: \
-            false; disabled to prevent SSRF)"
+           " Allow clients to override the model host when adding bots (default: false; \
+            disabled to prevent SSRF)"
+     and t3_webhook_url_file =
+       flag
+         "-t3-webhook-url-file"
+         (optional string)
+         ~doc:
+           "FILE private chmod-600 file containing the HTTPS T3 Code webhook URL for \
+            'Request Engine Upgrade' (requires -t3-webhook-secret-file)"
+     and t3_webhook_secret_file =
+       flag
+         "-t3-webhook-secret-file"
+         (optional string)
+         ~doc:
+           "FILE private chmod-600 file containing the HMAC-SHA256 signing secret for the \
+            T3 Code webhook (required whenever -t3-webhook-url-file is set)"
+     and allow_seated_engine_upgrade =
+       flag
+         "-allow-seated-engine-upgrade"
+         no_arg
+         ~doc:
+           " Explicitly allow seated room players (non-playtest mode) to trigger \
+            'Request Engine Upgrade' (required when configuring a T3 webhook outside \
+            playtest mode)"
+     and allow_playtest_engine_upgrade =
+       flag
+         "-allow-playtest-engine-upgrade"
+         no_arg
+         ~doc:
+           " Explicitly allow invited playtest guests to trigger 'Request Engine Upgrade' \
+            (disabled by default in playtest mode)"
      in
      fun () ->
        let data_dir = Option.value data_dir ~default:(default_data_dir ()) in
@@ -108,12 +190,52 @@ let serve_command =
          |> Quadrille_table_server.Bot_seat.Sparky_config.validate_host
          |> Or_error.ok_exn
        in
+       let api_key =
+         Option.first_some spark_api_key_file (default_spark_api_key_file ())
+         |> Option.map ~f:read_api_key_file
+       in
        let sparky_config =
          Quadrille_table_server.Bot_seat.Sparky_config.default
            ~host:valid_spark_host
            ~port:(Option.value spark_port ~default:(default_spark_port ()))
            ~model:(Option.value spark_model ~default:(default_spark_model ()))
+           ?api_key
+           ~allow_lan_http
            ()
+       in
+       let engine_upgrade_config =
+         let url_file =
+           Option.first_some t3_webhook_url_file (default_env_path "T3_WEBHOOK_URL_FILE")
+         in
+         let secret_file =
+           Option.first_some
+             t3_webhook_secret_file
+             (default_env_path "T3_WEBHOOK_SECRET_FILE")
+         in
+         match url_file, secret_file with
+         | None, None -> None
+         | None, Some _ ->
+           failwith
+             "-t3-webhook-secret-file was supplied without -t3-webhook-url-file"
+         | Some _, None ->
+           failwith
+             "-t3-webhook-url-file requires -t3-webhook-secret-file (unsigned webhooks \
+              are disabled)"
+         | Some ufile, Some sfile ->
+           let webhook_url =
+             Quadrille_table_server.Engine_upgrade.Config.load_url_file ufile
+             |> Or_error.ok_exn
+           in
+           let hmac_secret =
+             Quadrille_table_server.Engine_upgrade.Config.load_secret_file sfile
+             |> Or_error.ok_exn
+           in
+           Some
+             (Quadrille_table_server.Engine_upgrade.Config.create
+                ~webhook_url
+                ~hmac_secret
+                ()
+              |> Or_error.ok_exn)
        in
        let%bind server =
          Quadrille_table_server.start
@@ -126,6 +248,9 @@ let serve_command =
            ?playtest_invite_file
            ~sparky_config
            ~allow_spark_host_override
+           ?engine_upgrade_config
+           ~allow_seated_engine_upgrade
+           ~allow_playtest_engine_upgrade
            ()
        in
        let actual_port = Quadrille_table_server.listening_port server in

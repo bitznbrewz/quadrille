@@ -193,14 +193,23 @@ type room =
   ; mutable pending_archive_before_compaction : bool
   }
 
+type cr_dsl_ir_entry =
+  { card : Card_ref.t
+  ; source : Card_compiler.ir_source
+  ; effective_coverage : Quadrille_rules.Cr_card_dsl.Coverage_tier.t option
+  }
+
 type manager_state =
   { data_dir : string
   ; rooms_dir : string
   ; catalog_overlay_path : string
   ; cr_dsl_overlay_path : string
+  ; cr_dsl_overlay_meta_path : string
+  ; cr_dsl_ir_cache_path : string
   ; scryfall : Scryfall.t
   ; sparky_config : Bot_seat.Sparky_config.t
   ; allow_spark_host_override : bool
+  ; allow_seated_engine_upgrade : bool
   ; bot_think_delay : Time_ns.Span.t
   ; presets : Bot_decks.Preset.t list
   ; preset_summaries : Protocol.Bot_preset_deck.t list
@@ -213,7 +222,12 @@ type manager_state =
   ; bracket_catalog : Quadrille_core.Catalog.t
   ; mutable catalog_overlay_entries : Quadrille_core.Catalog.Entry.t String.Map.t
   ; mutable cr_dsl_overlay : Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t
+  ; mutable cr_dsl_ir_cache : cr_dsl_ir_entry String.Map.t
+  ; mutable cr_dsl_ir_generation : int
+  ; last_compile_failures : (int * Engine_upgrade.Diagnostic.t) String.Table.t
+  ; last_compile_failure_order : string Queue.t
   ; card_compiler : Card_compiler.t
+  ; engine_upgrade : Engine_upgrade.t
   ; overlay_save_sequencer : unit Throttle.Sequencer.t
   ; seed_generator : unit -> int
   }
@@ -222,6 +236,13 @@ val is_room_idle : room -> bool
 val maybe_pause_abandoned_bots : room -> unit
 val has_non_bot_seated_player : room -> bool
 val can_manage_bots : room -> client_conn -> bool
+val is_bot_seat_in_room : room -> Seat.t -> bool
+val can_viewer_request_engine_upgrade
+  :  manager_state
+  -> room
+  -> viewer:Viewer.t
+  -> target_seat:Seat.t
+  -> bool
 val close_room : room -> unit
 val is_active_room : manager_state -> room -> bool
 val cleanup_room_if_unused : manager_state -> room -> unit

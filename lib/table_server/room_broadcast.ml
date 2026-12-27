@@ -91,6 +91,9 @@ let compute_oracle_coverage
     | Fallback ->
       incr rules_fallback;
       Queue.enqueue missing_rules c.name);
+  let missing_rules_cards = Queue.to_list missing_rules in
+  let partial_rules_cards = Queue.to_list partial_rules in
+  let gap_names = missing_rules_cards @ List.map partial_rules_cards ~f:fst in
   { Protocol.Deck_coverage_summary.total_unique = List.length unique_cards
   ; catalog_covered = !catalog_covered
   ; missing_catalog_cards = Queue.to_list missing_catalog
@@ -98,9 +101,12 @@ let compute_oracle_coverage
   ; rules_partial = !rules_partial
   ; rules_fallback = !rules_fallback
   ; rules_runtime_compiled = !rules_runtime_compiled
-  ; missing_rules_cards = Queue.to_list missing_rules
-  ; partial_rules_cards = Queue.to_list partial_rules
+  ; missing_rules_cards
+  ; partial_rules_cards
   ; sparky_configured = Card_compiler.sparky_configured t.card_compiler
+  ; upgrade_webhook_configured =
+      Engine_upgrade.is_configured t.engine_upgrade && t.allow_seated_engine_upgrade
+  ; upgrade_requested_cards = Engine_upgrade.requested_cards_in t.engine_upgrade gap_names
   }
 ;;
 
@@ -223,10 +229,30 @@ let effective_recovery_notice (room : room) : Protocol.Room_recovery_notice.t op
     else None
 ;;
 
+let filter_readiness_for_viewer
+  (t : manager_state)
+  (room : room)
+  ~(viewer : Viewer.t)
+  (seats : Protocol.Rules_seat_readiness.t list)
+  : Protocol.Rules_seat_readiness.t list
+  =
+  List.map seats ~f:(fun r ->
+    let can_request_for_seat =
+      can_viewer_request_engine_upgrade t room ~viewer ~target_seat:r.seat
+    in
+    let coverage =
+      Option.map r.coverage ~f:(fun cov ->
+        { cov with upgrade_webhook_configured = can_request_for_seat })
+    in
+    { r with coverage })
+;;
+
 let project_room_rules_state (t : manager_state) (room : room) ~(viewer : Viewer.t)
   : Protocol.Rules_state_view.t
   =
-  let seats_readiness = compute_seats_readiness t room in
+  let seats_readiness =
+    compute_seats_readiness t room |> filter_readiness_for_viewer t room ~viewer
+  in
   let recovery_notice = effective_recovery_notice room in
   match room.rules_session with
   | Some sess ->

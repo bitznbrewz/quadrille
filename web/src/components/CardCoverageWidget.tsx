@@ -46,6 +46,8 @@ export interface CardCoverageWidgetProps {
     compileRules: boolean;
     targetSeat?: Seat | null;
   }) => void;
+  onRequestEngineUpgrade?: (opts: { targetSeat?: Seat | null }) => void;
+  upgradeRequesting?: boolean;
   targetSeat?: Seat | null;
   seatLabel?: string | null;
   compact?: boolean;
@@ -126,6 +128,8 @@ export const CardCoverageWidget: React.FC<CardCoverageWidgetProps> = ({
   coverage,
   compileState,
   onCompileMissing,
+  onRequestEngineUpgrade,
+  upgradeRequesting = false,
   targetSeat = null,
   seatLabel = null,
   compact = false,
@@ -205,6 +209,40 @@ export const CardCoverageWidget: React.FC<CardCoverageWidgetProps> = ({
     selectedCompileCount > 0 &&
     (effectiveCatalog || effectiveRules);
 
+  const requestedUpgradeSet = useMemo(
+    () => new Set(coverage.upgrade_requested_cards ?? []),
+    [coverage.upgrade_requested_cards],
+  );
+
+  const upgradeGapCards = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const name of coverage.missing_rules_cards) {
+      if (!seen.has(name)) {
+        seen.add(name);
+        out.push(name);
+      }
+    }
+    for (const [name] of coverage.partial_rules_cards) {
+      if (!seen.has(name)) {
+        seen.add(name);
+        out.push(name);
+      }
+    }
+    return out;
+  }, [coverage.missing_rules_cards, coverage.partial_rules_cards]);
+
+  const unrequestedUpgradeCount = useMemo(
+    () => upgradeGapCards.filter((name) => !requestedUpgradeSet.has(name)).length,
+    [upgradeGapCards, requestedUpgradeSet],
+  );
+
+  const showUpgradeButton =
+    Boolean(coverage.upgrade_webhook_configured) &&
+    Boolean(onRequestEngineUpgrade) &&
+    upgradeGapCards.length > 0 &&
+    !isThisJobActive;
+
   const showResultSection = isMatchingJob && compileState.result !== null;
   const showErrorBanner = isMatchingJob && Boolean(compileState.error);
 
@@ -277,6 +315,31 @@ export const CardCoverageWidget: React.FC<CardCoverageWidgetProps> = ({
                 +{coverage.rules_runtime_compiled} learned
               </span>
             )
+          )}
+
+          {showUpgradeButton && unrequestedUpgradeCount > 0 && (
+            <button
+              type="button"
+              className="forge-cta-btn"
+              disabled={Boolean(disabledReason) || compileState.active || upgradeRequesting}
+              title="Send these unsupported cards to T3 Code to add full engine support"
+              onClick={() => onRequestEngineUpgrade?.({ targetSeat: normalizedTarget })}
+            >
+              {upgradeRequesting
+                ? 'Requesting…'
+                : unrequestedUpgradeCount > 25
+                  ? `Request Engine Upgrade (25 of ${unrequestedUpgradeCount})`
+                  : `Request Engine Upgrade (${unrequestedUpgradeCount})`}
+            </button>
+          )}
+
+          {showUpgradeButton && unrequestedUpgradeCount === 0 && (
+            <span
+              className="forge-ready-pill"
+              title="An engine upgrade has been requested in T3 Code for these cards"
+            >
+              Upgrade requested ({requestedUpgradeSet.size})
+            </span>
           )}
 
           <button

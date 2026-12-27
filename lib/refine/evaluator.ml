@@ -752,10 +752,12 @@ let run_stage_3
       ~engine
       ?(extra_defs = String.Map.empty)
       ?spark_host
-      ?(spark_port = 8000)
-      ?(model = "inkling-2-mini")
-      ?(thinking_t1 = 48)
-      ?(thinking_t2 = 128)
+      ?(spark_port = Openai_agent.Endpoint_config.default_port)
+      ?(model = Openai_agent.Endpoint_config.default_model)
+      ?api_key
+      ?(allow_lan_http = false)
+      ?thinking_t1
+      ?thinking_t2
       ?(use_json_object = false)
       ?pilot_mode
       ?make_seat_0_agent
@@ -775,7 +777,7 @@ let run_stage_3
     let cand_name = unique_candidate_name ~pod:base_pod raw_candidate.name in
     let candidate = { raw_candidate with name = cand_name } in
     let decks = R_deck.replace_seat base_pod ~seat:P_seat.Seat_0 ~deck:candidate in
-    (* Sparky Flare has max_concurrency = 16 (4 seats/pod => max 4 pods concurrently) *)
+    (* Bound concurrency (4 seats/pod => max 4 pods concurrently) *)
     let safe_concurrency = Int.clamp_exn concurrency ~min:1 ~max:4 in
     let resolved_pilot_mode =
       match pilot_mode with
@@ -794,23 +796,15 @@ let run_stage_3
         (match spark_host with
          | None -> Heuristic_agent.create ~persona ()
          | Some host ->
-           let tier_1 =
-             Openai_agent.Endpoint_config.sparky_flare_default
+           let tier_1, tier_2 =
+             Openai_agent.Endpoint_config.sparky_flare_tier_pair
                ~host
                ~port:spark_port
                ~model
-               ~thinking_token_budget:thinking_t1
-               ~max_tokens:(thinking_t1 + 320)
-               ~use_json_object
-               ()
-           in
-           let tier_2 =
-             Openai_agent.Endpoint_config.sparky_flare_default
-               ~host
-               ~port:spark_port
-               ~model
-               ~thinking_token_budget:thinking_t2
-               ~max_tokens:(thinking_t2 + 384)
+               ?api_key
+               ~allow_lan_http
+               ?thinking_t1
+               ?thinking_t2
                ~use_json_object
                ()
            in

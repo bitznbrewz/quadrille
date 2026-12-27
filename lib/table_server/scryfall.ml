@@ -15,14 +15,23 @@ type t =
   ; custom_resolver : resolver option
   }
 
-let normalize_key name =
-  String.strip name
-  |> String.lowercase
-  |> String.map ~f:(fun c ->
-    if Char.is_alphanum c then c else '_')
+let cache_key name = String.strip name |> String.lowercase
+
+let cache_filename_v2 name =
+  let key = cache_key name in
+  sprintf "v2_%s.json" (Md5.digest_string key |> Md5.to_hex)
 ;;
 
-let cache_key name = String.strip name |> String.lowercase
+let cached_card_matches_name ~(requested : string) (card : Card_ref.t) =
+  let req_k = cache_key requested in
+  let req_front = cache_key (Quadrille_core.Card_metadata.front_face_name requested) in
+  let card_k = cache_key card.name in
+  let card_front = cache_key (Quadrille_core.Card_metadata.front_face_name card.name) in
+  String.equal req_k card_k
+  || String.equal req_k card_front
+  || String.equal req_front card_k
+  || String.equal req_front card_front
+;;
 
 let ensure_dir dir =
   let rec loop d =
@@ -190,7 +199,7 @@ let preset_oracle =
 ;;
 
 let cache_path t name =
-  Filename.concat t.cache_dir (normalize_key name ^ ".json")
+  Filename.concat t.cache_dir (cache_filename_v2 name)
 ;;
 
 let try_read_cache t name =
@@ -206,10 +215,10 @@ let try_read_cache t name =
             let%map content = Reader.file_contents path in
             Yojson.Safe.from_string content |> Card_ref.t_of_yojson)
         with
-        | Ok card ->
+        | Ok card when cached_card_matches_name ~requested:name card ->
           Hashtbl.set t.mem_cache ~key ~data:card;
           Some card
-        | Error _ -> None)
+        | Ok _ | Error _ -> None)
      | `No | `Unknown -> return None)
 ;;
 
@@ -252,30 +261,26 @@ let fetch_batch_from_scryfall t batch =
       `Assoc [ "identifiers", `List identifiers ] |> Yojson.Safe.to_string
     in
     let headers =
-      Cohttp.Header.of_list
-        [ "User-Agent", "quadrille-table/0.1"
-        ; "Accept", "application/json"
-        ; "Content-Type", "application/json"
-        ]
+      [ "User-Agent", "quadrille-table/0.1"
+      ; "Accept", "application/json"
+      ; "Content-Type", "application/json"
+      ]
     in
     let uri = Uri.of_string "https://api.scryfall.com/cards/collection" in
     match%bind
-      Monitor.try_with (fun () ->
-        let%bind resp, resp_body =
-          Cohttp_async.Client.post
-            ~headers
-            ~body:(Cohttp_async.Body.of_string body_str)
-            uri
-        in
-        let status = Cohttp.Response.status resp |> Cohttp.Code.code_of_status in
-        let%map text = Cohttp_async.Body.to_string resp_body in
-        status, text)
+      Quadrille_pod.Llm_http.request_https
+        ~meth:`POST
+        ~uri
+        ~headers
+        ~body_string:body_str
+        ~max_response_bytes:(4 * 1024 * 1024)
+        ~timeout:(Time_ns.Span.of_sec 10.0)
+        ()
     with
-    | Error exn ->
+    | Error err ->
       return
         ( String.Map.empty
-        , [ sprintf "Scryfall lookup failed (%s); using plain-text cards." (Exn.to_string exn) ]
-        )
+        , [ sprintf "Scryfall lookup failed (%s); using plain-text cards." err ] )
     | Ok (429, _) ->
       return
         ( String.Map.empty
@@ -510,7 +515,7 @@ let sanitize_scryfall_id raw =
 let rulings_cache_path t sanitized_id =
   let dir = Filename.concat t.cache_dir "rulings" in
   ensure_dir dir;
-  Filename.concat dir (sanitized_id ^ ".json")
+  Filename.concat dir ("v2_" ^ sanitized_id ^ ".json")
 ;;
 
 let cap_rulings (items : (string * string) list) : string list =
@@ -621,32 +626,28 @@ let fetch_rulings t ~scryfall_id =
               in
               t.last_rulings_request_at := Time_ns.now ();
               let headers =
-                Cohttp.Header.of_list
-                  [ "User-Agent", "quadrille-table/0.1"
-                  ; "Accept", "application/json"
-                  ]
+                [ "User-Agent", "quadrille-table/0.1"
+                ; "Accept", "application/json"
+                ]
               in
               let uri =
                 Uri.of_string (sprintf "https://api.scryfall.com/cards/%s/rulings" sid)
               in
-              let%bind result =
-                Clock_ns.with_timeout
-                  (Time_ns.Span.of_sec 2.5)
-                  (Monitor.try_with (fun () ->
-                     let%bind resp, resp_body = Cohttp_async.Client.get ~headers uri in
-                     let status =
-                       Cohttp.Response.status resp |> Cohttp.Code.code_of_status
-                     in
-                     let%map text = Cohttp_async.Body.to_string resp_body in
-                     status, text))
-              in
-              (match result with
-               | `Timeout | `Result (Error _) -> return []
-               | `Result (Ok (status, text)) when status >= 200 && status < 300 ->
-                 (match parse_rulings_json text with
-                  | None -> return []
-                  | Some rulings ->
-                    let%map () = write_rulings_cache t sid rulings in
-                    rulings)
-               | `Result (Ok _) -> return []))))
+              match%bind
+                Quadrille_pod.Llm_http.request_https
+                  ~meth:`GET
+                  ~uri
+                  ~headers
+                  ~max_response_bytes:(512 * 1024)
+                  ~timeout:(Time_ns.Span.of_sec 2.5)
+                  ()
+              with
+              | Error _ -> return []
+              | Ok (status, text) when status >= 200 && status < 300 ->
+                (match parse_rulings_json text with
+                 | None -> return []
+                 | Some rulings ->
+                   let%map () = write_rulings_cache t sid rulings in
+                   rulings)
+              | Ok _ -> return [])))
 ;;

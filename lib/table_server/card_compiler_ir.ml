@@ -171,6 +171,23 @@ let parse_one_catalog_ability (ab : Yojson.Safe.t) : Catalog.Ability.t option =
   | _ -> None
 ;;
 
+let has_valid_catalog_abilities_field (json : Yojson.Safe.t) : bool =
+  let list_opt =
+    match json_field json "catalog_abilities" with
+    | Some (`List items) -> Some items
+    | Some _ -> None
+    | None ->
+      (match json_field json "abilities" with
+       | Some (`List items) -> Some items
+       | _ -> None)
+  in
+  match list_opt with
+  | None -> false
+  | Some [] -> true
+  | Some items ->
+    List.for_all items ~f:(fun item -> Option.is_some (parse_one_catalog_ability item))
+;;
+
 let lower_catalog_abilities_json ~(card : Card_ref.t) (json : Yojson.Safe.t)
   : Catalog.Ability.t list
   =
@@ -2786,18 +2803,38 @@ let lower_cr_dsl_json ~(card : Card_ref.t) (json : Yojson.Safe.t)
   let%bind mana_cost_override = Rules_deck.printed_cost_override card in
   let%bind faces = parse_faces card json in
   let list key parse = parse_list json key parse in
-  let base_coverage : Dsl.Coverage_tier.t =
-    match json_string_opt json "coverage" |> Option.map ~f:String.lowercase with
-    | Some "partial" ->
-      let note =
-        json_string_opt json "omissions"
-        |> Option.value ~default:"simplified or omitted card text"
-      in
-      Partial note
-    | _ ->
-      (match json_string_opt json "omissions" with
-       | Some note -> Partial note
-       | None -> Full)
+  let%bind explicit_omissions =
+    match json_field json "omissions" with
+    | None | Some `Null -> Ok None
+    | Some (`String s) ->
+      let trimmed = String.strip s in
+      Ok (if String.is_empty trimmed then None else Some trimmed)
+    | Some _ -> Error "Invalid \"omissions\" field; expected string or null"
+  in
+  let%bind base_coverage =
+    match json_field json "coverage" with
+    | Some (`String s) ->
+      (match String.lowercase (String.strip s) with
+       | "partial" ->
+         let note =
+           Option.value explicit_omissions ~default:"simplified or omitted card text"
+         in
+         Ok (Dsl.Coverage_tier.Partial note)
+       | "full" ->
+         (match explicit_omissions with
+          | Some note -> Ok (Dsl.Coverage_tier.Partial note)
+          | None -> Ok Dsl.Coverage_tier.Full)
+       | other ->
+         Error
+           (sprintf
+              "Invalid \"coverage\" value %S; expected \"full\" or \"partial\""
+              other))
+    | Some _ ->
+      Error "Invalid \"coverage\" field; expected string \"full\" or \"partial\""
+    | None ->
+      (match explicit_omissions with
+       | Some note -> Ok (Dsl.Coverage_tier.Partial note)
+       | None -> Ok Dsl.Coverage_tier.Full)
   in
   let coverage : Dsl.Coverage_tier.t =
     let omission =
@@ -3169,10 +3206,10 @@ let combined_cr_dsl_system_prompt =
   {|You compile Magic: The Gathering Commander cards into Quadrille's OCaml CR DSL JSON IR and goldfish catalog abilities.
 Return ONLY one valid JSON object with no markdown fences and no commentary.
 
-Top-level keys:
+Top-level keys (NEVER echo printed card metadata keys like "name", "mana_cost", "type", "subtypes", "power", or "toughness" at the top level):
 - "coverage": "full" | "partial" (MUST be "partial" if any card mechanic is omitted or simplified)
 - "omissions": null | "<brief explanation of any omitted/simplified mechanic>"
-- "extra_keywords": ["flying"|"first_strike"|"double_strike"|"deathtouch"|"trample"|"lifelink"|"vigilance"|"haste"|"reach"|"flash"|"indestructible"|"hexproof"|"menace"|"defender"|"ward_1"|"ward_2"|...]
+- "extra_keywords": ["flying"|"first_strike"|"double_strike"|"deathtouch"|"trample"|"lifelink"|"vigilance"|"haste"|"reach"|"flash"|"indestructible"|"hexproof"|"menace"|"defender"|"ward_1"|"ward_2"|...] — ONLY keywords printed on this card itself; NEVER copy keywords granted to equipped/enchanted permanents or created tokens into top-level "extra_keywords".
 - "land_etb": "always_untapped"|"always_tapped"|"shock_pay_2_life"|"bolt_pay_3_life"|"untapped_if_two_or_more_opponents"|"untapped_if_two_or_more_other_lands"|"untapped_if_two_or_fewer_other_lands"|{"kind":"untapped_if_controls_basic_type","types":["Plains","Island"]}
 - "mana_abilities": [{"kind":"simple_colors","colors":["G"]}|{"kind":"colorless","amount":2,"self_damage":0}|{"kind":"any_color"}|{"kind":"pain","colors":["W","U"]}|{"kind":"command_tower"}|{"kind":"colored_amount","colors":["B"],"amount":3,"any_color":false,"life_cost":0,"sacrifice_self":false}]
 - "spell" is a single effect object for instants and sorceries. For an Aura use {"kind":"permanent_aura","enchant":{"domain":"creature"}} with its exact permanent filter. Omit spell for other permanents.
@@ -3202,7 +3239,7 @@ Put each target on the consuming instruction in its "target" or "who" field. Omi
 - Use {"kind":"deals_damage","source":"self","damage_kind":"combat","target":{"player":"any"}}. Damage kinds are either, combat and noncombat. exact_amount is optional. Use "one_or_more_creatures" for a single trigger per source regardless of how many creatures it damaged simultaneously. The event target is "any" to bind the damageable subject, {"creature":"any"} to bind the damaged creature and its controller, {"affected":"opponent"} to bind a player or {"player":"any"} for a player restriction alone. For a creature being dealt damage, omit source to observe the combined amount. Set source to a filter, including "any", to observe each source separately.
 - Use {"kind":"attacks","player":"you","attacker":"self"} per matching attacker. Omit attacker for one trigger per declaration. Optional fields are minimum, defending and first_time. Use {"kind":"step_begins","step":"upkeep","player":"any"} with upkeep, draw, first_main, postcombat_main, begin_combat or end_step. final_chapter takes player.
 - A "grant_cast_keyword" static can grant "casualty" with a minimum "power", or "cascade" with an optional "from_zone" such as "hand". Repeat the static for multiple instances. A "cast_now" from "last_exiled_bottom_rest" returns all uncast exiled cards from that instruction to the bottom in random order.
-- For an optional fixed mana payment by a trigger's controller, use "optional_payment":{"kind":"controller_may_pay_mana_to_resolve","mana":"{C}{C}"}. For a generated token's nontapping mana sacrifice, use "abilities":[{"kind":"sacrifice_for_mana","symbol":"C"}] in its token spec. For a card with that ability use "activated":[{"cost":{"sacrifice_self":true},"effect":{"kind":"add_mana","mana":"C","amount":1}}].
+- For an optional payment by an affected player/opponent to prevent a trigger (e.g., Rhystic Study, Smothering Tithe), use "optional_payment":{"kind":"affected_player_may_pay_to_prevent","amount":2} or {"kind":"affected_player_may_pay_life_to_prevent","amount":4}. For an optional fixed mana payment by the trigger's own controller, use "optional_payment":{"kind":"controller_may_pay_mana_to_resolve","mana":"{C}{C}"}. For a generated token's nontapping mana sacrifice, use "abilities":[{"kind":"sacrifice_for_mana","symbol":"C"}] in its token spec. For a card with that ability use "activated":[{"cost":{"sacrifice_self":true},"effect":{"kind":"add_mana","mana":"C","amount":1}}].
 - Use "treasure", "food", "clue", "blood" or "urza_construct" token presets for their abilities. A custom token gets only its listed abilities. Use "treasure_mana", "food_life", "clue_draw", "blood_filter" or a continuous_grant object in its "abilities" array. The grant uses the same filter, condition and modifications as a card static. An activation cost can use "sacrifice_matching":{"filter":FILTER,"count":3,"different_names":true}. Use "x" as count for any number.
 - Mana abilities also include {"kind":"counted","symbol":"U","amount":{"count_objects":{"subtype":"Clue"}}}, {"kind":"restricted","symbol":"C","filter":{"type":"Artifact"}} and {"kind":"commander_color_scry","count":1}.
 Write only Core_effect instructions. Each object has a lower-case "kind". Omit unsupported mechanics and describe them under "omissions". Never use card names as operations or output serialized Card_def, runtime identities or private built-in operations.
@@ -3218,7 +3255,7 @@ Use a Quantity for amounts, counts and P/T. Besides the values above, use {"scal
 - Use {"kind":"if","cond":{"compare":["controller_life","ge",30]},"then":...,"else":...}, {"kind":"may","effect":...} or {"kind":"modal","header":"Choose one","min_choices":1,"max_choices":1,"modes":[{"label":"Draw","effect":{"kind":"draw"}},...]}. The condition {"hand_contains":{"type":"Artifact"}} checks your hand at resolution. Announce targeted modes on a top-level spell or a top-level trigger. A trigger with targeted modes must choose a single mode. Spells can announce two independent targets across two modes. To do nothing use nop.
 - move_object takes "target" and "destination". Use destroy (optional cant_regenerate), exile, hand, sacrifice, flicker, tuck, bounce (also accepts spells) or reanimate (optional tapped). "source" and "source_in_graveyard" are untargeted sources. Use move_matching with "filter" and "destination" (destroy, exile, hand or sacrifice) for a group. Its "from_zone" defaults to "battlefield" or can be {"graveyards":{"each":"any"}}. Use counter_spell with "target":{"domain":"spell"} and optional "unless_pay".
 - create_token takes "who", "token", "count". For simultaneous tokens use {"kind":"create_tokens","tokens":["food","clue"]}. Use {"kind":"investigate","count":1} for investigate. create_copy copies the source or a permanent "target" with optional "base_pt":[1,1], "tapped" and "nonlegendary". search_library takes "who", "filter", "to_zone", integer "count", and booleans "reveal", "optional", "tapped", "to_top". Use look_at with "action":"scry" or "surveil" and integer "count", or "action":"choose_from_top", "look":3,"take":1,"rest":"bottom" or "graveyard". Use choose_cards with "who", "from_zone":"hand", "filter", "min", "max", "destination":"library_top" or "library_bottom" and a clear "prompt". For min 0 and max 1 optionally name the "decline" choice.
-- For add_counters, tap_or_untap and apply_continuous use a "target" domain object, {"matching":"self"} or {"matching":FILTER}. Supply "counter" and "count", "action":"tap" or "untap" with optional "up_to", or "mods" and "duration":"until_end_of_turn" respectively. attach_self takes "action":"equip" or "reconfigure". change_control accepts "action":"take", a permanent "target" and "duration":"permanent" or "until_end_of_turn".
+- For add_counters, tap_or_untap and apply_continuous use a "target" domain object, {"matching":"self"} or {"matching":FILTER}. Supply "counter" and "count", "action":"tap" or "untap" with optional "up_to", or "mods" and "duration":"until_end_of_turn" respectively. attach_self takes "action":"equip" or "reconfigure"; standard Equip activations MUST use "timing":"sorcery_speed". change_control accepts "action":"take", a permanent "target" and "duration":"permanent" or "until_end_of_turn".
 - For spell and trigger mana use {"kind":"add_mana","mana":"R","amount":2,"retention":"until_step_end"} or "until_turn_end". Use mana_abilities for mana rocks and mana dorks. additional_land_drops takes an integer "count". As an effect it applies this turn. As a static it applies each turn.
 - Optional life payments on triggers use "optional_payment":{"kind":"controller_may_pay_life_to_resolve","amount":"trigger_amount"} with a bound amount, or a fixed amount.
 - {"kind":"schedule_delayed_trigger","step":"upkeep","whose":"any","controller":"controller","label":"Delayed draw","body":{"kind":"draw"}}. Optionally require "source_zone":"graveyard" or "battlefield". To track previously moved cards, use "link_zone" and optionally "if_links_remain":true to trigger only if at least one is still there. exile_impulse takes "count", optional "free_cast" and "duration" ("until_end_of_turn", "until_end_of_next_turn", "starting_next_turn" or "while_in_zone"). Omit duration to exile without permission. grant_play_permission takes "cards" (own_gy_card domain, "exiled_source" after moving the source, or {"from_graveyards":FILTER}), "duration", "lands" (true to also permit land plays), "free_cast" and "stack_exit" (normal, exile_on_exit or exile_instead_of_graveyard).

@@ -419,7 +419,7 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
-  const model = index.sparky_default_model ?? 'inkling-2-mini';
+  const model = index.sparky_default_model ?? 'NemoChonk-Nano-95B-A7B-Preview';
 
   // New session form
   const [newSource, setNewSource] = useState<'preset' | 'paste'>(presets.length > 0 ? 'preset' : 'paste');
@@ -613,7 +613,7 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
     setInfoMsg(null);
     setBusyLabel(
       withLlm
-        ? `Generating programmatic swaps + querying Sparky Flare (${model})…`
+        ? `Generating programmatic swaps + querying TensorFold (${model})…`
         : 'Generating catalog-grounded swap proposals & CRN goldfish deltas…',
     );
     try {
@@ -626,7 +626,7 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
       );
       upsertSession(resp.session);
       if (resp.llm_warning) {
-        setErrorMsg(`Sparky LLM critique unavailable (${resp.llm_warning}); showing programmatic proposals.`);
+        setErrorMsg(`TensorFold LLM critique unavailable (${resp.llm_warning}); showing programmatic proposals.`);
       } else {
         setInfoMsg('Generated grounded swap proposals with Common-Random-Numbers deltas.');
       }
@@ -703,7 +703,7 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
           <div>
             <h2 style={{ margin: 0 }}>Deck Refinement Workbench</h2>
             <div className="refine-subtitle">
-              Multi-stage bracket targeting · Goldfish Monte Carlo → Fourtop Cr_engine → Sparky Flare ({model})
+              Multi-stage bracket targeting · Goldfish Monte Carlo → Fourtop Cr_engine → TensorFold ({model})
             </div>
           </div>
           <button aria-label="Close and lock workbench" onClick={onClose}>✕</button>
@@ -1203,7 +1203,7 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
                       </div>
                     ) : (
                       <div className="refine-empty-hint">
-                        Playtest with 4 distinct LLM personas ({model} on Sparky Flare).
+                        Playtest with 4 distinct LLM personas ({model} on TensorFold).
                       </div>
                     )}
                     <div className="refine-stage-actions">

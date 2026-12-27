@@ -882,10 +882,11 @@ let critique_with_llm
       ~(target_bracket : Bracket.Tier.t)
       ~locked_cards
       ~host
-      ?(port = 8000)
-      ?(model = "inkling-2-mini")
+      ?(port = Quadrille_pod.Openai_agent.Endpoint_config.default_port)
+      ?(model = Quadrille_pod.Openai_agent.Endpoint_config.default_model)
       ?api_key
-      ?(thinking_token_budget = 192)
+      ?(allow_lan_http = false)
+      ?thinking_token_budget
       ?(timeout = Time_ns.Span.of_sec 60.0)
       ?(stage_0 : Types.Stage_0_report.t option)
       ?(stage_1 : Types.Stage_1_report.t option)
@@ -1026,8 +1027,10 @@ let critique_with_llm
                 ]
             ] )
       ; "temperature", `Float 0.2
-      ; "max_tokens", `Int (thinking_token_budget + 512)
-      ; "thinking_token_budget", `Int thinking_token_budget
+      ; "max_tokens", `Int (Option.value thinking_token_budget ~default:512 + 1024)
+      ; (match thinking_token_budget with
+         | Some b -> "thinking_token_budget", `Int b
+         | None -> "reasoning_effort", `String "low")
       ; ( "response_format"
         , `Assoc
             [ "type", `String "json_schema"
@@ -1046,6 +1049,7 @@ let critique_with_llm
       ~port
       ~path:"/v1/chat/completions"
       ?api_key
+      ~allow_lan_http
       ~timeout
       ~body_json
       ()

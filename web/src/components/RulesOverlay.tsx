@@ -179,6 +179,7 @@ export interface RulesLobbyPanelProps {
   canManageBots: boolean;
   addingBot: boolean;
   starting: boolean;
+  deckImporting?: boolean;
   onLoadPresetDeck: (presetId: string) => void;
   onOpenDeckImport: () => void;
   onAddBotSeat: (seatNumber: number) => void;
@@ -193,6 +194,8 @@ export interface RulesLobbyPanelProps {
     compileRules: boolean;
     targetSeat?: Seat | null;
   }) => void;
+  onRequestEngineUpgrade?: (opts: { targetSeat?: Seat | null }) => void;
+  upgradeRequestingTarget?: Seat | 'self' | null;
 }
 
 export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
@@ -203,6 +206,7 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
   canManageBots,
   addingBot,
   starting,
+  deckImporting = false,
   onLoadPresetDeck,
   onOpenDeckImport,
   onAddBotSeat,
@@ -213,6 +217,8 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
   onSetMaxSeats,
   compileState,
   onCompileMissing,
+  onRequestEngineUpgrade,
+  upgradeRequestingTarget = null,
 }) => {
   const [fillEngine, setFillEngine] = useState<BotEngineName>('Heuristic');
   const [selectedPresetId, setSelectedPresetId] = useState<string>(presets[0]?.id ?? '');
@@ -264,8 +270,16 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
   const launchBlocker = getLaunchBlocker();
   const quickPresets = presets.slice(0, 6);
 
-  const countMissing = (cov: NonNullable<RulesSeatReadiness['coverage']>): number =>
-    new Set([...cov.missing_catalog_cards, ...cov.missing_rules_cards]).size;
+  const countMissing = (cov: NonNullable<RulesSeatReadiness['coverage']>): number => {
+    const partialNames = cov.upgrade_webhook_configured
+      ? cov.partial_rules_cards.map(([name]) => name)
+      : [];
+    return new Set([
+      ...cov.missing_catalog_cards,
+      ...cov.missing_rules_cards,
+      ...partialNames,
+    ]).size;
+  };
 
   const forgeCandidateSeats = useMemo(() => {
     const hasRecentJobFor = (seat: Seat): boolean => {
@@ -279,7 +293,10 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
       const canEditSeat = (mySeat !== null && s.seat === mySeat) || (canManageBots && s.is_bot);
       if (!canEditSeat) return false;
       const missing =
-        s.coverage.missing_catalog_cards.length > 0 || s.coverage.missing_rules_cards.length > 0;
+        s.coverage.missing_catalog_cards.length > 0 ||
+        s.coverage.missing_rules_cards.length > 0 ||
+        (Boolean(s.coverage.upgrade_webhook_configured) &&
+          s.coverage.partial_rules_cards.length > 0);
       return missing || hasRecentJobFor(s.seat);
     });
 
@@ -581,8 +598,12 @@ export const RulesLobbyPanel: React.FC<RulesLobbyPanelProps> = ({
               compact
               coverage={activeForgeSeat.coverage}
               compileState={compileState}
-              disabledReason={starting ? 'Game starting…' : null}
+              disabledReason={
+                starting ? 'Game starting…' : deckImporting ? 'Loading deck…' : null
+              }
               onCompileMissing={onCompileMissing}
+              onRequestEngineUpgrade={onRequestEngineUpgrade}
+              upgradeRequesting={upgradeRequestingTarget !== null}
               targetSeat={
                 mySeat !== null && activeForgeSeat.seat === mySeat ? null : activeForgeSeat.seat
               }

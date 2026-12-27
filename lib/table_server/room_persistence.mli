@@ -62,11 +62,26 @@ val try_load_room
 val flush_room : Room_types.room -> unit Deferred.t
 val flush_all : Room_types.manager_state -> unit Deferred.t
 
-(** Skip corrupt catalog entries. Incompatible compiled overlays raise with a recompile diagnostic. *)
+(** Skip corrupt catalog entries. Incompatible compiled overlays automatically
+    re-lower from [ir_cache] when available; otherwise raise with a recompile
+    diagnostic. *)
 val load_catalog_overlay : string -> Quadrille_core.Catalog.Entry.t String.Map.t
-val load_cr_dsl_overlay : string -> Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t
+
+val load_cr_dsl_ir_cache
+  :  string
+  -> int * Room_types.cr_dsl_ir_entry String.Map.t * string list
+
+val load_cr_dsl_overlay
+  :  ?ir_cache:Room_types.cr_dsl_ir_entry String.Map.t
+  -> ?ir_generation:int
+  -> ?quarantined_ir_keys:string list
+  -> ?meta_path:string
+  -> string
+  -> Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t
 
 (** Atomically persist overlay maps to [<data_dir>/catalog_overlay.sexp] and
-    [<data_dir>/cr_dsl_overlay.sexp] inside [overlay_save_sequencer]. *)
+    consistently persist [<data_dir>/cr_dsl_ir_cache.json],
+    [<data_dir>/cr_dsl_overlay.sexp], and [<data_dir>/cr_dsl_overlay.meta.json]
+    inside [overlay_save_sequencer]. *)
 val persist_catalog_overlay : Room_types.manager_state -> unit Deferred.t
-val persist_cr_dsl_overlay : Room_types.manager_state -> unit Deferred.t
+val persist_cr_dsl_state : Room_types.manager_state -> unit Or_error.t Deferred.t

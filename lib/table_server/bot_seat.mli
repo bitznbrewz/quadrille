@@ -4,8 +4,8 @@
 
     Combines smart [Auto_pass] defaults (so humans never wait on LLM latency at trivial
     priority windows), a deterministic Tier-0 fast path, [Quadrille_pod.Openai_agent]
-    (Sparky Flare [inkling-2-mini]) + [Social_ledger] table talk, and automatic fast
-    [Heuristic_agent] fallback whenever Sparky is unreachable. *)
+    (TensorFold [NemoChonk-Nano-95B-A7B-Preview]) + [Social_ledger] table talk, and
+    automatic fast [Heuristic_agent] fallback whenever the model server is unreachable. *)
 
 open! Core
 open Async
@@ -16,6 +16,8 @@ module Sparky_config : sig
     { host : string
     ; port : int
     ; model : string
+    ; api_key : string option
+    ; allow_lan_http : bool
     ; http_timeout : Time_ns.Span.t
     ; cooldown : Time_ns.Span.t
     }
@@ -25,12 +27,14 @@ module Sparky_config : sig
     :  ?host:string
     -> ?port:int
     -> ?model:string
+    -> ?api_key:string
+    -> ?allow_lan_http:bool
     -> ?http_timeout:Time_ns.Span.t
     -> ?cooldown:Time_ns.Span.t
     -> unit
     -> t
 
-  (** Strictly validate a Sparky Flare host string (length <= 253, RFC 1123 hostname
+  (** Strictly validate a model host string (length <= 253, RFC 1123 hostname
       or valid IPv4/IPv6; rejects CR/LF, whitespace, ports, paths, userinfo, etc.). *)
   val validate_host : string -> string Or_error.t
 end

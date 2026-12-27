@@ -37,7 +37,158 @@ let%test_unit "model requests select TLS before building headers and redact key 
   assert (String.equal parsed.model cfg.model);
   let tier_1 = { cfg with host = "models.example.com" } in
   let agent = Openai_agent.create ~persona:Politician ~tier_1 () in
-  assert (not (String.is_substring agent.name ~substring:tier_1.host))
+  assert (not (String.is_substring agent.name ~substring:tier_1.host));
+  (* Explicit LAN HTTP opt-in allows HTTP only for literal private LAN / loopback IPs;
+     public IPs and DNS hostnames remain strictly HTTPS even with allow_lan_http=true. *)
+  let lan_endpoint ?api_key host =
+    Llm_http.endpoint_for_transport
+      ~allow_lan_http:true
+      ~host
+      ~port:18655
+      ~path:"/v1/chat/completions"
+      ~api_key
+  in
+  List.iter [ "127.0.0.1"; "::1"; "10.0.0.5"; "172.16.4.2"; "192.168.1.245"; "100.64.1.2" ] ~f:(fun host ->
+    assert (Llm_http.is_private_lan_ip host);
+    assert (String.equal (scheme (lan_endpoint ~api_key:key host)) "http"));
+  List.iter
+    [ "models.example.com"
+    ; "192.0.2.1"
+    ; "8.8.8.8"
+    ; "169.254.169.254"
+    ; "localhost"
+    ; "localhost.example"
+    ]
+    ~f:(fun host ->
+      assert (not (Llm_http.is_private_lan_ip host));
+      assert (String.equal (scheme (lan_endpoint ~api_key:key host)) "https"));
+  (* TensorFold default reasoning_effort vs explicit legacy thinking_token_budget mutual exclusion *)
+  let default_cfg = Openai_agent.Endpoint_config.sparky_flare_default () in
+  assert (Option.equal String.equal default_cfg.reasoning_effort (Some "none"));
+  assert (Option.is_none default_cfg.thinking_token_budget);
+  let t1, t2 = Openai_agent.Endpoint_config.sparky_flare_tier_pair () in
+  assert (Option.equal String.equal t1.reasoning_effort (Some "none"));
+  assert (Int.equal t1.max_tokens 384);
+  assert (Option.is_none t1.thinking_token_budget);
+  assert (Option.equal String.equal t2.reasoning_effort (Some "low"));
+  assert (Int.equal t2.max_tokens 768);
+  assert (Option.is_none t2.thinking_token_budget);
+  let legacy_cfg =
+    Openai_agent.Endpoint_config.sparky_flare_default
+      ~reasoning_effort:"low"
+      ~thinking_token_budget:48
+      ()
+  in
+  assert (Option.is_none legacy_cfg.reasoning_effort);
+  assert (Option.equal Int.equal legacy_cfg.thinking_token_budget (Some 48))
+;;
+
+let%test_unit "Llm_http supports IPv6 ::1 transport, cancels stalled TLS handshakes, \
+               and sanitizes malformed HTTP status lines"
+  =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    (* 1. Actual IPv6 loopback (::1) HTTP transport test *)
+    let v6_sock = Core_unix.socket ~domain:PF_INET6 ~kind:SOCK_STREAM ~protocol:0 () in
+    Core_unix.setsockopt v6_sock Core_unix.SO_REUSEADDR true;
+    Core_unix.bind
+      v6_sock
+      ~addr:(Core_unix.ADDR_INET (Core_unix.Inet_addr.of_string "::1", 0));
+    let v6_port =
+      match Core_unix.getsockname v6_sock with
+      | Core_unix.ADDR_INET (_, p) -> p
+      | _ -> assert false
+    in
+    Core_unix.listen v6_sock ~backlog:4;
+    let v6_seen_req = ref "" in
+    let accept_v6 =
+      In_thread.run (fun () ->
+        let client_fd, _ = Core_unix.accept v6_sock in
+        Exn.protect
+          ~finally:(fun () -> Core_unix.close client_fd)
+          ~f:(fun () ->
+            let buf = Bytes.create 1024 in
+            let n = Core_unix.read client_fd ~buf ~pos:0 ~len:1024 in
+            v6_seen_req := Bytes.To_string.sub buf ~pos:0 ~len:n;
+            let resp =
+              "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nb\r\n{\"ok\":true}\r\n0\r\n\r\n"
+            in
+            ignore
+              (Core_unix.single_write_substring
+                 client_fd
+                 ~buf:resp
+                 ~pos:0
+                 ~len:(String.length resp))))
+    in
+    let%bind v6_res =
+      Llm_http.post_json
+        ~host:"::1"
+        ~port:v6_port
+        ~path:"/v1/chat/completions"
+        ~api_key:"secret-v6-key"
+        ~allow_lan_http:true
+        ~timeout:(Time_ns.Span.of_sec 5.0)
+        ~body_json:(`Assoc [ "ping", `Bool true ])
+        ()
+    in
+    let%bind () = accept_v6 in
+    Core_unix.close v6_sock;
+    assert (Result.is_ok v6_res);
+    assert (
+      String.is_substring
+        (String.lowercase !v6_seen_req)
+        ~substring:(sprintf "host: [::1]:%d" v6_port));
+    (* 2. Stalled TLS handshake must abort at timeout without hanging *)
+    let stall_close = Ivar.create () in
+    let%bind stall_server =
+      Tcp.Server.create
+        ~on_handler_error:`Ignore
+        Tcp.Where_to_listen.of_port_chosen_by_os
+        (fun _addr _r _w -> Ivar.read stall_close)
+    in
+    let stall_port = Tcp.Server.listening_on stall_server in
+    let t0 = Time_ns.now () in
+    let%bind tls_res =
+      Llm_http.post_json
+        ~host:"127.0.0.1"
+        ~port:stall_port
+        ~path:"/v1/chat/completions"
+        ~api_key:"secret-tls-key"
+        ~allow_lan_http:false
+        ~timeout:(Time_ns.Span.of_ms 200.0)
+        ~body_json:(`Assoc [])
+        ()
+    in
+    let elapsed = Time_ns.diff (Time_ns.now ()) t0 in
+    Ivar.fill_if_empty stall_close ();
+    let%bind () = Tcp.Server.close stall_server in
+    assert (Result.is_error tls_res);
+    assert (Time_ns.Span.(elapsed < Time_ns.Span.of_sec 2.0));
+    (* 3. Malformed status line must never echo raw untrusted content or credentials *)
+    let%bind bad_server =
+      Tcp.Server.create
+        ~on_handler_error:`Ignore
+        Tcp.Where_to_listen.of_port_chosen_by_os
+        (fun _addr _r w ->
+          Writer.write w "GARBAGE-SECRET-MARKER-99999 NOT_HTTP\r\n\r\n";
+          Writer.flushed w)
+    in
+    let bad_port = Tcp.Server.listening_on bad_server in
+    let%bind bad_res =
+      Llm_http.post_json
+        ~host:"127.0.0.1"
+        ~port:bad_port
+        ~path:"/v1/chat/completions"
+        ~timeout:(Time_ns.Span.of_sec 3.0)
+        ~body_json:(`Assoc [])
+        ()
+    in
+    let%bind () = Tcp.Server.close bad_server in
+    match bad_res with
+    | Ok _ -> failwith "expected malformed HTTP response error"
+    | Error msg ->
+      assert (not (String.is_substring msg ~substring:"GARBAGE-SECRET-MARKER-99999"));
+      return ())
 ;;
 
 let%test_unit "Heuristic seats leave voluntary token mana to automatic payment" =

@@ -1,29 +1,30 @@
 #!/usr/bin/env python3
-"""Scryfall -> edh-sim Card.t S-expression compiler & RTX Spark (Flare) benchmark.
+"""Scryfall -> edh-sim Card.t S-expression compiler & TensorFold benchmark.
 
-Zero external Python dependencies (stdlib only). Defaults to keyless Flare on
-http://127.0.0.1:8000/v1. Remote or authenticated endpoints require HTTPS.
+Zero external Python dependencies (stdlib only). Defaults to TensorFold on
+http://127.0.0.1:18655/v1 serving NemoChonk-Nano-95B-A7B-Preview. Remote or
+authenticated endpoints require HTTPS.
 
 Key design:
   1. Deterministic extraction from Scryfall JSON handles mana_cost, cmc,
      supertypes, card_types, subtypes, power/toughness, and obvious land/haste
      keywords so the LLM never hallucinates card stats.
-  2. Local LLM on `sparky` only classifies oracle_text into edh-sim's tagged
+  2. Local TensorFold LLM only classifies oracle_text into edh-sim's tagged
      Ability DSL, returning strict JSON (`response_format: json_object`) with a
-     constant system prompt to maximize Flare's built-in prefix caching.
+     constant system prompt to maximize built-in prefix caching.
   3. Emits canonical S-expressions parseable directly by OCaml's Card.t_of_sexp
      and verifiable with `dune exec quadrille -- goldfish validate-catalog <out.sexp>`.
 
 Examples:
-  # 1. Benchmark inkling-2-mini on sparky across 12 Commander cards
-  python3 tools/compile_catalog.py --benchmark --out /tmp/bench_inkling.sexp
+  # 1. Benchmark NemoChonk-Nano-95B-A7B-Preview across 12 Commander cards
+  python3 tools/compile_catalog.py --benchmark --out /tmp/bench_tensorfold.sexp
 
-  # 2. Compile unknown cards from a decklist via Scryfall API + sparky
+  # 2. Compile unknown cards from a decklist via Scryfall API + TensorFold
   python3 tools/compile_catalog.py --deck decks/my_deck.txt --out custom_catalog.sexp
 
   # 3. Batch-compile a Scryfall oracle-cards.json bulk file (Commander-legal)
   python3 tools/compile_catalog.py --scryfall-bulk oracle-cards.json \
-    --limit 500 --concurrency 16 --out scryfall_500.sexp
+    --limit 500 --concurrency 12 --out scryfall_500.sexp
 """
 
 from __future__ import annotations
@@ -1241,13 +1242,13 @@ def main() -> int:
     parser.add_argument("--rules-only", action="store_true", help="Skip LLM; run deterministic fast-path only")
     parser.add_argument(
         "--base-url",
-        default="http://127.0.0.1:8000/v1",
-        help="OpenAI-compatible HTTPS base URL (default: keyless http://127.0.0.1:8000/v1)",
+        default="http://127.0.0.1:18655/v1",
+        help="OpenAI-compatible HTTPS base URL (default: keyless http://127.0.0.1:18655/v1)",
     )
     parser.add_argument(
         "--model",
-        default="inkling-2-mini",
-        help="Model ID served by Flare / OpenAI-compatible server (default: inkling-2-mini)",
+        default="NemoChonk-Nano-95B-A7B-Preview",
+        help="Model ID served by TensorFold / OpenAI-compatible server (default: NemoChonk-Nano-95B-A7B-Preview)",
     )
     parser.add_argument("--api-key-env", metavar="NAME", help="Read an optional API key from this environment variable (HTTPS only)")
     parser.add_argument(

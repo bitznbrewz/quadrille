@@ -21,6 +21,8 @@ let%test_unit "playtest access covers the whole host and requires the invited br
       ?(allowed_origins = [ "https://PlayTest.Example" ])
       ?refine_token
       ?(allow_spark_host_override = false)
+      ?engine_upgrade_config
+      ?(allow_playtest_engine_upgrade = false)
       ()
       =
       Quadrille_table_server.start
@@ -31,6 +33,8 @@ let%test_unit "playtest access covers the whole host and requires the invited br
         ~allowed_origins
         ?refine_token
         ~allow_spark_host_override
+        ?engine_upgrade_config
+        ~allow_playtest_engine_upgrade
         ~playtest_invite_file:file
         ()
     in
@@ -101,6 +105,27 @@ let%test_unit "playtest access covers the whole host and requires the invited br
     in
     let%bind () = rejected ~reason (fun () -> start ~refine_token ()) in
     let%bind () = rejected ~reason (fun () -> start ~allow_spark_host_override:true ()) in
+    let upgrade_cfg =
+      Quadrille_table_server.Engine_upgrade.Config.create
+        ~webhook_url:"https://hooks.example.com/t3"
+        ~hmac_secret:"0123456789abcdef0123456789abcdef"
+        ()
+      |> Or_error.ok_exn
+    in
+    let%bind () =
+      rejected ~reason:"disable engine upgrade webhooks by default" (fun () ->
+        start ~engine_upgrade_config:upgrade_cfg ())
+    in
+    let%bind () =
+      rejected ~reason:"requires explicit client authorization" (fun () ->
+        Quadrille_table_server.start
+          ~port:0
+          ~static_dir:dir
+          ~data_dir:dir
+          ~presets:[]
+          ~engine_upgrade_config:upgrade_cfg
+          ())
+    in
     let%bind () =
       Deferred.List.iter
         ~how:`Sequential

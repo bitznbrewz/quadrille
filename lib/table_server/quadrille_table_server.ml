@@ -12,6 +12,7 @@ module Rules_deck = Rules_deck
 module Rules_log = Rules_log
 module Rules_session = Rules_session
 module Card_compiler = Card_compiler
+module Engine_upgrade = Engine_upgrade
 module Refine_api = Refine_api
 module Room = Room
 
@@ -179,13 +180,33 @@ let start
       ?presets
       ?catalog_path
       ?custom_card_compiler
+      ?engine_upgrade_config
+      ?(allow_seated_engine_upgrade = false)
+      ?(allow_playtest_engine_upgrade = false)
       ()
   =
   let access =
     Option.map playtest_invite_file ~f:(fun file ->
       if Option.is_some refine_token || allow_spark_host_override
       then failwith "Playtests require refinement and bot host overrides to be disabled";
+      if Option.is_some engine_upgrade_config && not allow_playtest_engine_upgrade
+      then
+        failwith
+          "Playtests disable engine upgrade webhooks by default (pass \
+           -allow-playtest-engine-upgrade to opt in)";
       Playtest_access.load ~allowed_origins file |> Or_error.ok_exn)
+  in
+  if Option.is_none playtest_invite_file
+     && Option.is_some engine_upgrade_config
+     && not allow_seated_engine_upgrade
+  then
+    failwith
+      "Engine upgrade webhook requires explicit client authorization (pass \
+       -allow-seated-engine-upgrade to allow seated room players to submit requests)";
+  let effective_allow_seated_upgrade =
+    if Option.is_some playtest_invite_file
+    then allow_playtest_engine_upgrade
+    else allow_seated_engine_upgrade
   in
   let cache_dir = Filename.concat data_dir "scryfall_cache" in
   let scryfall = Scryfall.create ~cache_dir ?custom_resolver:scryfall_resolver () in
@@ -206,6 +227,8 @@ let start
       ~presets:resolved_presets
       ?catalog_path
       ?custom_card_compiler
+      ?engine_upgrade_config
+      ~allow_seated_engine_upgrade:effective_allow_seated_upgrade
       ()
   in
   let refine_api =

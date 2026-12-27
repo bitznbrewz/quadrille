@@ -147,6 +147,8 @@ val restore
   :  room_code:string
   -> ?bot_think_delay:Time_ns.Span.t
   -> ?start_bots_auto_paused:bool
+  -> ?resolve_sparky_config:
+       (Persisted_state.Sparky_config_wire.t -> Bot_seat.Sparky_config.t)
   -> persisted:Persisted_state.t
   -> on_update:(new_logs:Log_entry.t list -> unit)
   -> on_bots_changed:(unit -> unit)

@@ -38,6 +38,8 @@ interface DeckImportModalProps {
     compileRules: boolean;
     targetSeat?: Seat | null;
   }) => void;
+  onRequestEngineUpgrade?: (opts: { targetSeat?: Seat | null }) => void;
+  upgradeRequesting?: boolean;
   compileDisabledReason?: string | null;
 }
 
@@ -47,6 +49,8 @@ export const DeckImportModal: React.FC<DeckImportModalProps> = ({
   importStatus,
   compileState,
   onCompileMissing,
+  onRequestEngineUpgrade,
+  upgradeRequesting = false,
   compileDisabledReason,
 }) => {
   const [text, setText] = useState('');
@@ -146,8 +150,10 @@ export const DeckImportModal: React.FC<DeckImportModalProps> = ({
               coverage={importStatus.coverage}
               compileState={compileState}
               onCompileMissing={onCompileMissing}
+              onRequestEngineUpgrade={onRequestEngineUpgrade}
+              upgradeRequesting={upgradeRequesting}
               targetSeat={null}
-              disabledReason={compileDisabledReason}
+              disabledReason={importStatus.loading ? 'Importing deck…' : compileDisabledReason}
             />
           )}
           {importStatus.warnings && importStatus.warnings.length > 0 && (
@@ -969,8 +975,8 @@ export const AddBotModal: React.FC<AddBotModalProps> = ({
                 className={`bot-choice-card ${engine === 'Sparky_llm' ? 'selected' : ''}`}
                 onClick={() => setEngine('Sparky_llm')}
               >
-                <strong>Sparky LLM (inkling-2-mini)</strong>
-                <span>Uses Sparky Flare + Social Ledger chat; auto-falls back to fast Heuristic if Sparky is asleep.</span>
+                <strong>TensorFold LLM (NemoChonk-Nano-95B-A7B-Preview)</strong>
+                <span>Uses the configured TensorFold / OpenAI-compatible server + Social Ledger chat; auto-falls back to fast Heuristic if unreachable.</span>
               </button>
               <button
                 type="button"
@@ -985,7 +991,7 @@ export const AddBotModal: React.FC<AddBotModalProps> = ({
 
           {engine === 'Sparky_llm' && (
             <div className="form-field">
-              <label>Sparky Flare Host</label>
+              <label>TensorFold / Model Server Host</label>
               {sparkyDefaultHost ? (
                 <input
                   value={sparkHost}
@@ -997,7 +1003,7 @@ export const AddBotModal: React.FC<AddBotModalProps> = ({
                 />
               ) : (
                 <div className="modal-muted-note" style={{ padding: '6px 2px' }}>
-                  Server default (Sparky Flare) — using server&apos;s configured Sparky Flare endpoint
+                  Server default (TensorFold) — using server&apos;s configured model endpoint
                 </div>
               )}
             </div>

@@ -11,6 +11,12 @@ val extract_json_object : string -> Yojson.Safe.t Or_error.t
 val json_field : Yojson.Safe.t -> string -> Yojson.Safe.t option
 val json_string_opt : Yojson.Safe.t -> string -> string option
 
+(** Return [true] iff [json] supplies a well-formed ["catalog_abilities"] or
+    ["abilities"] list where every item parses as a valid catalog ability (or the list
+    is explicitly empty [[]]). Evaluated before printed-keyword sanitization so printed
+    Haste cannot mask malformed entries such as [[null]] or [[{"kind":"bogus"}]]. *)
+val has_valid_catalog_abilities_field : Yojson.Safe.t -> bool
+
 (** Lower the ["catalog_abilities"] / ["abilities"] array of a JSON response into
     sanitized [Quadrille_core.Catalog.Ability.t] values. *)
 val lower_catalog_abilities_json

@@ -244,6 +244,8 @@ module Deck_coverage_summary : sig
     ; missing_rules_cards : string list
     ; partial_rules_cards : (string * string) list
     ; sparky_configured : bool
+    ; upgrade_webhook_configured : bool
+    ; upgrade_requested_cards : string list
     }
   [@@deriving sexp_of, compare, equal, yojson]
 end
@@ -444,6 +446,10 @@ module Client_msg : sig
         ; compile_rules : bool
         ; target_seat : Seat.t option
         }
+    | Request_engine_upgrade of
+        { seq : int
+        ; target_seat : Seat.t option
+        }
     | Reset_to_rules_lobby of { seq : int }
   [@@deriving sexp_of, compare, equal, yojson]
 end
@@ -520,6 +526,13 @@ module Server_msg : sig
         ; updated_bracket : Deck_bracket_summary.t option
         ; updated_coverage : Deck_coverage_summary.t option
         ; warnings : string list
+        }
+    | Engine_upgrade_result of
+        { seq : int
+        ; submitted_cards : string list
+        ; already_requested_cards : string list
+        ; message : string
+        ; updated_coverage : Deck_coverage_summary.t option
         }
     | Error of
         { seq : int option

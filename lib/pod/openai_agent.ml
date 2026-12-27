@@ -9,6 +9,7 @@ module Endpoint_config = struct
     ; path : string
     ; model : string
     ; api_key : string option [@default None] [@sexp_drop_if fun _ -> true]
+    ; allow_lan_http : bool [@default false] [@sexp_drop_default.equal]
     ; reasoning_effort : string option
     ; thinking_token_budget : int option
     ; use_json_object : bool
@@ -18,12 +19,23 @@ module Endpoint_config = struct
     }
   [@@deriving sexp]
 
-  let rtx_spark_default ~host ?(port = 8080) ?(model = "local") ?api_key () =
+  let default_model = "NemoChonk-Nano-95B-A7B-Preview"
+  let default_port = 18655
+
+  let rtx_spark_default
+        ~host
+        ?(port = 8080)
+        ?(model = "local")
+        ?api_key
+        ?(allow_lan_http = false)
+        ()
+    =
     { host
     ; port
     ; path = "/v1/chat/completions"
     ; model
     ; api_key
+    ; allow_lan_http
     ; reasoning_effort = Some "off"
     ; thinking_token_budget = None
     ; use_json_object = false
@@ -35,26 +47,77 @@ module Endpoint_config = struct
 
   let sparky_flare_default
         ?(host = "127.0.0.1")
-        ?(port = 8000)
-        ?(model = "inkling-2-mini")
+        ?(port = default_port)
+        ?(model = default_model)
         ?api_key
-        ?(thinking_token_budget = 48)
+        ?(allow_lan_http = false)
+        ?reasoning_effort
+        ?thinking_token_budget
         ?(max_tokens = 384)
         ?(use_json_object = false)
         ()
     =
+    (* Enforce mutual exclusion: an explicit legacy token budget overrides effort;
+       otherwise default to TensorFold reasoning_effort ("none"). *)
+    let reasoning_effort, thinking_token_budget =
+      match thinking_token_budget, reasoning_effort with
+      | Some b, _ -> None, Some b
+      | None, Some e -> Some e, None
+      | None, None -> Some "none", None
+    in
     { host
     ; port
     ; path = "/v1/chat/completions"
     ; model
     ; api_key
-    ; reasoning_effort = None
-    ; thinking_token_budget = Some thinking_token_budget
+    ; allow_lan_http
+    ; reasoning_effort
+    ; thinking_token_budget
     ; use_json_object
     ; temperature = 0.15
     ; talk_temperature = 0.65
     ; max_tokens
     }
+  ;;
+
+  let sparky_flare_tier_pair
+        ?(host = "127.0.0.1")
+        ?(port = default_port)
+        ?(model = default_model)
+        ?api_key
+        ?(allow_lan_http = false)
+        ?thinking_t1
+        ?thinking_t2
+        ?(use_json_object = false)
+        ()
+    =
+    let tier_1 =
+      sparky_flare_default
+        ~host
+        ~port
+        ~model
+        ?api_key
+        ~allow_lan_http
+        ~reasoning_effort:"none"
+        ?thinking_token_budget:thinking_t1
+        ~max_tokens:(Option.value thinking_t1 ~default:64 + 320)
+        ~use_json_object
+        ()
+    in
+    let tier_2 =
+      sparky_flare_default
+        ~host
+        ~port
+        ~model
+        ?api_key
+        ~allow_lan_http
+        ~reasoning_effort:"low"
+        ?thinking_token_budget:thinking_t2
+        ~max_tokens:(Option.value thinking_t2 ~default:384 + 384)
+        ~use_json_object
+        ()
+    in
+    tier_1, tier_2
   ;;
 end
 
@@ -595,6 +658,7 @@ let call_structured_chat
       ~port:cfg.port
       ~path:cfg.path
       ?api_key:cfg.api_key
+      ~allow_lan_http:cfg.allow_lan_http
       ~timeout
       ~body_json
       ()

@@ -78,6 +78,8 @@ module Persisted_state = struct
       { host = t.host
       ; port = t.port
       ; model = t.model
+      ; api_key = None
+      ; allow_lan_http = false
       ; http_timeout = Time_ns.Span.of_ms t.http_timeout_ms
       ; cooldown = Time_ns.Span.of_ms t.cooldown_ms
       }
@@ -1164,8 +1166,10 @@ let create
                          ~host:spec.sparky_config.host
                          ~port:spec.sparky_config.port
                          ~model:spec.sparky_config.model
-                         ~thinking_token_budget:48
-                         ~max_tokens:368
+                         ?api_key:spec.sparky_config.api_key
+                         ~allow_lan_http:spec.sparky_config.allow_lan_http
+                         ~reasoning_effort:"none"
+                         ~max_tokens:384
                          ()
                      in
                      let tier_2 =
@@ -1173,8 +1177,10 @@ let create
                          ~host:spec.sparky_config.host
                          ~port:spec.sparky_config.port
                          ~model:spec.sparky_config.model
-                         ~thinking_token_budget:128
-                         ~max_tokens:512
+                         ?api_key:spec.sparky_config.api_key
+                         ~allow_lan_http:spec.sparky_config.allow_lan_http
+                         ~reasoning_effort:"low"
+                         ~max_tokens:768
                          ()
                      in
                      Some
@@ -2630,6 +2636,7 @@ let restore
       ~room_code
       ?(bot_think_delay = Time_ns.Span.of_ms 400.0)
       ?(start_bots_auto_paused = true)
+      ?(resolve_sparky_config = Persisted_state.Sparky_config_wire.to_config)
       ~(persisted : Persisted_state.t)
       ~on_update
       ~on_bots_changed
@@ -2647,7 +2654,7 @@ let restore
         Option.map s.bot ~f:(fun b ->
           { Bot_spec.persona = b.persona
           ; engine = b.engine
-          ; sparky_config = Persisted_state.Sparky_config_wire.to_config b.sparky_config
+          ; sparky_config = resolve_sparky_config b.sparky_config
           })
       in
       { Seat_setup.seat = s.seat

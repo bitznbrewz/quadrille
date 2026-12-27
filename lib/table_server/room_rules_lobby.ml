@@ -199,26 +199,6 @@ let make_rules_session_callbacks
   on_update, on_bots_changed, on_persist_event
 ;;
 
-let sanitize_persisted_session_sparky
-  (t : manager_state)
-  (persisted : Rules_session.Persisted_state.t)
-  : Rules_session.Persisted_state.t
-  =
-  let seats =
-    List.map persisted.seats ~f:(fun s ->
-      let bot =
-        Option.map s.bot ~f:(fun b ->
-          let sparky_config =
-            resolve_restored_sparky_config t b.sparky_config
-            |> Rules_session.Persisted_state.Sparky_config_wire.of_config
-          in
-          { b with sparky_config })
-      in
-      { s with bot })
-  in
-  { persisted with seats }
-;;
-
 let restore_rules_session_in_room
   (t : manager_state)
   ~(room : room)
@@ -229,13 +209,13 @@ let restore_rules_session_in_room
   let on_update, on_bots_changed, on_persist_event =
     make_rules_session_callbacks t room session_ref
   in
-  let sanitized = sanitize_persisted_session_sparky t persisted in
   match%map
     Rules_session.restore
       ~room_code:room.room_code
       ~bot_think_delay:t.bot_think_delay
       ~start_bots_auto_paused:true
-      ~persisted:sanitized
+      ~resolve_sparky_config:(resolve_restored_sparky_config t)
+      ~persisted
       ~on_update
       ~on_bots_changed
       ~on_persist_event

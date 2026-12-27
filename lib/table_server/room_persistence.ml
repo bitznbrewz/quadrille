@@ -94,7 +94,9 @@ let resolve_restored_sparky_config
       | Error _ -> base.host)
     else base.host
   in
-  { base with host }
+  if String.equal host base.host
+  then base
+  else { base with host; api_key = None; allow_lan_http = false }
 ;;
 
 let capture_snapshot (room : room) ~last_event_seq : Room_snapshot.t =
@@ -885,34 +887,478 @@ let load_catalog_overlay (path : string) : Quadrille_core.Catalog.Entry.t String
       if String.is_empty key then acc else Map.set acc ~key ~data:entry)
 ;;
 
-let load_cr_dsl_overlay (path : string)
-  : Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t
+let ir_cache_format_version = 1
+
+let parse_effective_coverage (ef : (string * Yojson.Safe.t) list)
+  : (Quadrille_rules.Cr_card_dsl.Coverage_tier.t option, string) Result.t
+  =
+  match List.Assoc.find ef ~equal:String.equal "effective_coverage" with
+  | None -> Ok None
+  | Some (`String "full") -> Ok (Some Quadrille_rules.Cr_card_dsl.Coverage_tier.Full)
+  | Some (`String "partial") ->
+    let note =
+      match List.Assoc.find ef ~equal:String.equal "effective_omission" with
+      | Some (`String s) when not (String.is_empty (String.strip s)) -> s
+      | _ -> "persisted partial coverage"
+    in
+    Ok (Some (Quadrille_rules.Cr_card_dsl.Coverage_tier.Partial note))
+  | Some (`String "fallback") ->
+    Ok (Some Quadrille_rules.Cr_card_dsl.Coverage_tier.Fallback)
+  | Some _ -> Error "invalid effective_coverage metadata"
+;;
+
+let extract_malformed_entry_keys (ef : (string * Yojson.Safe.t) list) : string list =
+  let module Dsl = Quadrille_rules.Cr_card_dsl in
+  let from_key =
+    match List.Assoc.find ef ~equal:String.equal "key" with
+    | Some (`String s) ->
+      let k = Dsl.normalize_name s in
+      if String.is_empty k then [] else [ k ]
+    | _ -> []
+  in
+  let from_card =
+    match List.Assoc.find ef ~equal:String.equal "card" with
+    | Some (`Assoc cf) ->
+      (match List.Assoc.find cf ~equal:String.equal "name" with
+       | Some (`String name) ->
+         let full = Dsl.normalize_name name in
+         let front =
+           Dsl.normalize_name (Quadrille_core.Card_metadata.front_face_name name)
+         in
+         List.filter [ full; front ] ~f:(fun k -> not (String.is_empty k))
+       | _ -> [])
+    | _ -> []
+  in
+  List.dedup_and_sort ~compare:String.compare (from_key @ from_card)
+;;
+
+let load_cr_dsl_ir_cache (path : string)
+  : int * cr_dsl_ir_entry String.Map.t * string list
   =
   let module Dsl = Quadrille_rules.Cr_card_dsl in
   match Sys_unix.file_exists path with
-  | `No -> String.Map.empty
+  | `No -> 0, String.Map.empty, []
   | `Yes | `Unknown ->
-    (try
-       Sexp.load_sexps path
-       |> List.map ~f:(fun sexp ->
-         let def = Dsl.Card_def.t_of_sexp sexp in
-         Dsl.normalize_name def.name, def)
-       |> String.Map.of_alist_exn
-       |> Dsl.normalize_extra_defs
-     with exn ->
-       failwithf "Cannot load %s. Recompile the card overlay. %s" path (Exn.to_string exn) ())
+    (match Or_error.try_with (fun () -> Yojson.Safe.from_file path) with
+     | Error err ->
+       failwithf "Cannot load %s: invalid JSON (%s)" path (Error.to_string_hum err) ()
+     | Ok (`Assoc fields) ->
+       (match List.Assoc.find fields ~equal:String.equal "version" with
+        | Some (`Int v) when Int.equal v ir_cache_format_version ->
+          let generation =
+            match List.Assoc.find fields ~equal:String.equal "generation" with
+            | Some (`Int g) when g >= 0 -> g
+            | _ -> 0
+          in
+          (match List.Assoc.find fields ~equal:String.equal "entries" with
+           | Some (`List entries) ->
+             let map, quarantined, unidentifiable_bad =
+               List.foldi
+                 entries
+                 ~init:(String.Map.empty, [], 0)
+                 ~f:(fun idx (acc, q_keys, unid_bad) item ->
+                   let record_malformed ~reason ef_opt =
+                     Log.Global.error
+                       "Malformed IR cache entry #%d in %s: %s"
+                       idx
+                       path
+                       reason;
+                     let keys =
+                       Option.value_map ef_opt ~default:[] ~f:extract_malformed_entry_keys
+                     in
+                     if List.is_empty keys
+                     then acc, q_keys, unid_bad + 1
+                     else acc, List.rev_append keys q_keys, unid_bad
+                   in
+                   match item with
+                   | `Assoc ef ->
+                     (match List.Assoc.find ef ~equal:String.equal "card" with
+                      | None -> record_malformed ~reason:"missing card object" (Some ef)
+                      | Some card_json ->
+                        (try
+                           let card = Card_ref.t_of_yojson card_json in
+                           let key = Dsl.normalize_name card.name in
+                           if String.is_empty key
+                           then record_malformed ~reason:"empty card name" (Some ef)
+                           else (
+                             let source_opt =
+                               match
+                                 List.Assoc.find ef ~equal:String.equal "kind"
+                                 , List.Assoc.find ef ~equal:String.equal "ir"
+                               with
+                               | Some (`String "fast_path"), _ ->
+                                 Some Card_compiler.Fast_path
+                               | Some (`String "llm_ir"), Some ir | None, Some ir ->
+                                 Some (Card_compiler.Llm_ir ir)
+                               | _ -> None
+                             in
+                             match source_opt, parse_effective_coverage ef with
+                             | None, _ ->
+                               record_malformed
+                                 ~reason:(sprintf "%s: missing/invalid source" card.name)
+                                 (Some ef)
+                             | _, Error cov_err ->
+                               record_malformed
+                                 ~reason:(sprintf "%s: %s" card.name cov_err)
+                                 (Some ef)
+                             | Some source, Ok effective_coverage ->
+                               ( Map.set
+                                   acc
+                                   ~key
+                                   ~data:{ card; source; effective_coverage }
+                               , q_keys
+                               , unid_bad ))
+                         with
+                         | exn ->
+                           record_malformed ~reason:(Exn.to_string exn) (Some ef)))
+                   | _ -> record_malformed ~reason:"expected JSON object" None)
+             in
+             let quarantined = List.dedup_and_sort ~compare:String.compare quarantined in
+             if unidentifiable_bad > 0
+             then
+               failwithf
+                 "Cannot load %s: %d malformed IR cache entry/entries could not be \
+                  identified for quarantine"
+                 path
+                 unidentifiable_bad
+                 ()
+             else if (not (List.is_empty quarantined))
+                     && Map.is_empty map
+                     && not (List.is_empty entries)
+             then
+               failwithf
+                 "Cannot load %s: all %d IR cache entries were malformed"
+                 path
+                 (List.length entries)
+                 ()
+             else generation, map, quarantined
+           | _ -> failwithf "Cannot load %s: missing entries array" path ())
+        | Some (`Int v) ->
+          failwithf
+            "Cannot load %s: unsupported IR cache version %d (expected %d)"
+            path
+            v
+            ir_cache_format_version
+            ()
+        | _ -> failwithf "Cannot load %s: missing integer version field" path ())
+     | Ok _ -> failwithf "Cannot load %s: expected top-level JSON object" path ())
+;;
+
+let apply_effective_coverage
+      ~(effective_coverage : Quadrille_rules.Cr_card_dsl.Coverage_tier.t option)
+      (def : Quadrille_rules.Cr_card_dsl.Card_def.t)
+  : Quadrille_rules.Cr_card_dsl.Card_def.t
+  =
+  match effective_coverage, def.coverage with
+  (* Never let schema recovery promote a previously downgraded Partial/Fallback
+     card back to Full. *)
+  | Some (Partial note), Full -> { def with coverage = Partial note }
+  | Some Fallback, Full -> { def with coverage = Fallback }
+  | _ -> def
+;;
+
+let relower_ir_cache (ir_cache : cr_dsl_ir_entry String.Map.t)
+  : Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t * string list
+  =
+  let module Dsl = Quadrille_rules.Cr_card_dsl in
+  let defs, failed =
+    Map.fold
+      ir_cache
+      ~init:(String.Map.empty, [])
+      ~f:(fun ~key ~data:{ card; source; effective_coverage } (acc, failed) ->
+        let lowered =
+          match source with
+          | Card_compiler.Fast_path ->
+            (match Card_compiler.try_fast_path_rules card with
+             | Some (def, _warns) -> Ok (apply_effective_coverage ~effective_coverage def)
+             | None -> Error "fast-path no longer matches")
+          | Card_compiler.Llm_ir ir ->
+            Result.map
+              (Card_compiler.lower_cr_dsl_json ~card ir)
+              ~f:(fun (def, _warns) -> apply_effective_coverage ~effective_coverage def)
+        in
+        match lowered with
+        | Error _ -> acc, key :: failed
+        | Ok def ->
+          let def_key = Dsl.normalize_name def.name in
+          let acc =
+            if String.is_empty def_key then acc else Map.set acc ~key:def_key ~data:def
+          in
+          let card_key = Dsl.normalize_name card.name in
+          let acc =
+            if String.is_empty card_key then acc else Map.set acc ~key:card_key ~data:def
+          in
+          acc, failed)
+  in
+  Dsl.normalize_extra_defs defs, List.rev failed
+;;
+
+let write_overlay_meta_sync ~meta_path ~generation =
+  ensure_dir (Filename.dirname meta_path);
+  let contents =
+    `Assoc [ "version", `Int 1; "generation", `Int generation ]
+    |> Yojson.Safe.to_string
+    |> fun s -> s ^ "\n"
+  in
+  let tmp = meta_path ^ ".tmp" in
+  Out_channel.write_all tmp ~data:contents;
+  Core_unix.rename ~src:tmp ~dst:meta_path
+;;
+
+let read_overlay_meta_generation meta_path =
+  match Sys_unix.file_exists meta_path with
+  | `No -> None
+  | `Yes | `Unknown ->
+    (match Or_error.try_with (fun () -> Yojson.Safe.from_file meta_path) with
+     | Ok (`Assoc fields) ->
+       (match List.Assoc.find fields ~equal:String.equal "generation" with
+        | Some (`Int g) -> Some g
+        | _ -> None)
+     | _ -> None)
+;;
+
+let archive_incompatible_contents_exn ~path ~orig_contents =
+  let stamp =
+    Int64.to_string
+      (Time_ns.to_int63_ns_since_epoch (Time_ns.now ()) |> Int63.to_int64)
+  in
+  let archive_path = sprintf "%s.incompatible.%s" path stamp in
+  let archive_tmp = archive_path ^ ".tmp" in
+  (* Atomically stage the archive copy while leaving the live overlay file untouched
+     until the replacement is staged and ready for atomic rename. *)
+  Out_channel.write_all archive_tmp ~data:orig_contents;
+  Core_unix.rename ~src:archive_tmp ~dst:archive_path;
+  archive_path
+;;
+
+let dedup_overlay_sexps (defs : Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t) =
+  let module Dsl = Quadrille_rules.Cr_card_dsl in
+  Map.data defs
+  |> List.fold ~init:String.Map.empty ~f:(fun acc (d : Dsl.Card_def.t) ->
+    let key = Dsl.normalize_name d.name in
+    if String.is_empty key then acc else Map.set acc ~key ~data:d)
+  |> Map.to_alist ~key_order:`Increasing
+  |> List.map ~f:(fun (_, d) -> Dsl.Card_def.sexp_of_t d)
+;;
+
+let salvage_overlay_lines (contents : string) =
+  let module Dsl = Quadrille_rules.Cr_card_dsl in
+  String.split_lines contents
+  |> List.fold ~init:(String.Map.empty, []) ~f:(fun (acc, errs) line ->
+    let trimmed = String.strip line in
+    if String.is_empty trimmed
+    then acc, errs
+    else (
+      match Or_error.try_with (fun () -> Sexp.of_string trimmed |> Dsl.Card_def.t_of_sexp) with
+      | Ok def ->
+        let key = Dsl.normalize_name def.name in
+        let acc = if String.is_empty key then acc else Map.set acc ~key ~data:def in
+        acc, errs
+      | Error err -> acc, Error.to_string_hum err :: errs))
+;;
+
+let load_cr_dsl_overlay
+      ?(ir_cache = String.Map.empty)
+      ?(ir_generation = 0)
+      ?(quarantined_ir_keys = [])
+      ?meta_path
+      (path : string)
+  : Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t
+  =
+  let module Dsl = Quadrille_rules.Cr_card_dsl in
+  let merge_and_write
+        ~archive_orig_contents
+        ~allow_empty_after_quarantine
+        ~preserved_defs
+        ~rebuilt_defs
+        ~failed_ir_keys
+        ~orig_err
+    =
+    let all_quarantined =
+      List.dedup_and_sort ~compare:String.compare (failed_ir_keys @ quarantined_ir_keys)
+    in
+    let quarantined_preserved =
+      (* Quarantine any key whose newer IR entry was malformed or failed to re-lower so
+         a stale Full definition cannot silently survive crash reconciliation while
+         unrelated healthy legacy definitions without IR remain preserved. *)
+      List.fold all_quarantined ~init:preserved_defs ~f:(fun acc key ->
+        let acc = Map.remove acc key in
+        match Map.find ir_cache key with
+        | Some { card; _ } ->
+          let front =
+            Dsl.normalize_name (Quadrille_core.Card_metadata.front_face_name card.name)
+          in
+          Map.remove acc front
+        | None -> acc)
+    in
+    let merged =
+      Map.fold rebuilt_defs ~init:quarantined_preserved ~f:(fun ~key ~data acc ->
+        Map.set acc ~key ~data)
+      |> Dsl.normalize_extra_defs
+    in
+    let deduped = dedup_overlay_sexps merged in
+    if List.is_empty deduped && not allow_empty_after_quarantine
+    then
+      failwithf
+        "Cannot load %s and IR cache recovery recovered 0/%d cards (original error: %s)"
+        path
+        (Map.length ir_cache)
+        orig_err
+        ()
+    else (
+      (* Stage replacement first, archive original copy before swapping, then atomically
+         replace [path] so a crash at any point never leaves the live overlay absent. *)
+      ensure_dir (Filename.dirname path);
+      let contents =
+        List.map deduped ~f:Sexp.to_string_mach
+        |> String.concat ~sep:"\n"
+        |> fun body -> if String.is_empty body then "" else body ^ "\n"
+      in
+      let tmp = path ^ ".tmp" in
+      Out_channel.write_all tmp ~data:contents;
+      Option.iter archive_orig_contents ~f:(fun orig_contents ->
+        ignore (archive_incompatible_contents_exn ~path ~orig_contents));
+      Core_unix.rename ~src:tmp ~dst:path;
+      Option.iter meta_path ~f:(fun mp ->
+        write_overlay_meta_sync ~meta_path:mp ~generation:ir_generation);
+      if not (List.is_empty all_quarantined)
+      then
+        Log.Global.error
+          "CR DSL recovery quarantined %d unrecoverable/malformed IR cache card(s) for \
+           %s: %s"
+          (List.length all_quarantined)
+          path
+          (String.concat ~sep:", " all_quarantined);
+      merged)
+  in
+  match Sys_unix.file_exists path with
+  | `No ->
+    if Map.is_empty ir_cache
+    then String.Map.empty
+    else (
+      let rebuilt, failed = relower_ir_cache ir_cache in
+      merge_and_write
+        ~archive_orig_contents:None
+        ~allow_empty_after_quarantine:false
+        ~preserved_defs:String.Map.empty
+        ~rebuilt_defs:rebuilt
+        ~failed_ir_keys:failed
+        ~orig_err:"overlay missing")
+  | `Yes | `Unknown ->
+    (* Read file contents first so filesystem/permission errors propagate immediately
+       instead of being misclassified as schema incompatibility. *)
+    let contents = In_channel.read_all path in
+    let parse_result =
+      try Ok (Sexp.of_string_many contents) with
+      | exn -> Error (Exn.to_string exn)
+    in
+    (match parse_result with
+     | Error syntax_err ->
+       (* Even when one line is syntactically corrupt, salvage every individually valid
+          serialized entry per line so healthy legacy definitions lacking cached IR are
+          preserved rather than discarded. *)
+       let salvaged, _line_errs = salvage_overlay_lines contents in
+       let salvaged = Dsl.normalize_extra_defs salvaged in
+       if Map.is_empty ir_cache && Map.is_empty salvaged
+       then
+         failwithf "Cannot load %s. Recompile the card overlay. %s" path syntax_err ()
+       else if Map.is_empty ir_cache
+       then
+         failwithf
+           "Cannot load %s (syntax error with no IR cache). Recompile the card overlay. \
+            %s"
+           path
+           syntax_err
+           ()
+       else (
+         let rebuilt, failed = relower_ir_cache ir_cache in
+         merge_and_write
+           ~archive_orig_contents:(Some contents)
+           ~allow_empty_after_quarantine:false
+           ~preserved_defs:salvaged
+           ~rebuilt_defs:rebuilt
+           ~failed_ir_keys:failed
+           ~orig_err:syntax_err)
+     | Ok sexps ->
+       (* Parse each entry individually so one incompatible card never discards healthy
+          compatible legacy definitions that lack cached IR. *)
+       let compatible, incompatible_errs =
+         List.fold sexps ~init:(String.Map.empty, []) ~f:(fun (acc, errs) sexp ->
+           match Or_error.try_with (fun () -> Dsl.Card_def.t_of_sexp sexp) with
+           | Ok def ->
+             let key = Dsl.normalize_name def.name in
+             let acc = if String.is_empty key then acc else Map.set acc ~key ~data:def in
+             acc, errs
+           | Error err -> acc, Error.to_string_hum err :: errs)
+       in
+       let compatible = Dsl.normalize_extra_defs compatible in
+       let incompatible_errs = List.rev incompatible_errs in
+       if not (List.is_empty incompatible_errs)
+       then (
+         let first_err = List.hd_exn incompatible_errs in
+         if Map.is_empty ir_cache
+         then
+           failwithf
+             "Cannot load %s (%d incompatible entry/entries). Recompile the card \
+              overlay. %s"
+             path
+             (List.length incompatible_errs)
+             first_err
+             ()
+         else (
+           let rebuilt, failed = relower_ir_cache ir_cache in
+           merge_and_write
+             ~archive_orig_contents:(Some contents)
+             ~allow_empty_after_quarantine:false
+             ~preserved_defs:compatible
+             ~rebuilt_defs:rebuilt
+             ~failed_ir_keys:failed
+             ~orig_err:first_err))
+       else if Map.is_empty ir_cache && List.is_empty quarantined_ir_keys
+       then compatible
+       else (
+         (* Reconcile interrupted persistence and quarantine any malformed/failed IR
+            entries—even when every loaded IR entry failed to re-lower—so stale Full
+            definitions never survive restart. *)
+         let overlay_meta_gen = Option.bind meta_path ~f:read_overlay_meta_generation in
+         let stale_generation =
+           match overlay_meta_gen with
+           | Some g -> ir_generation > g
+           | None -> ir_generation > 0
+         in
+         let missing_keys =
+           Map.keys ir_cache |> List.exists ~f:(fun k -> not (Map.mem compatible k))
+         in
+         let has_quarantined_present =
+           List.exists quarantined_ir_keys ~f:(fun k -> Map.mem compatible k)
+         in
+         if stale_generation || missing_keys || has_quarantined_present
+         then (
+           let rebuilt, failed = relower_ir_cache ir_cache in
+           merge_and_write
+             ~archive_orig_contents:None
+             ~allow_empty_after_quarantine:true
+             ~preserved_defs:compatible
+             ~rebuilt_defs:rebuilt
+             ~failed_ir_keys:failed
+             ~orig_err:"interrupted persistence reconciliation")
+         else compatible))
+;;
+
+let write_string_atomic ~path ~contents : unit Deferred.t =
+  ensure_dir (Filename.dirname path);
+  let tmp = path ^ ".tmp" in
+  let%bind () = Writer.save tmp ~contents in
+  Unix.rename ~src:tmp ~dst:path
 ;;
 
 let write_sexp_lines_atomic ~path (sexps : Sexp.t list) : unit Deferred.t =
-  ensure_dir (Filename.dirname path);
   let contents =
     List.map sexps ~f:Sexp.to_string_mach
     |> String.concat ~sep:"\n"
     |> fun body -> if String.is_empty body then "" else body ^ "\n"
   in
-  let tmp = path ^ ".tmp" in
-  let%bind () = Writer.save tmp ~contents in
-  Unix.rename ~src:tmp ~dst:path
+  write_string_atomic ~path ~contents
 ;;
 
 let persist_catalog_overlay (t : manager_state) : unit Deferred.t =
@@ -927,20 +1373,88 @@ let persist_catalog_overlay (t : manager_state) : unit Deferred.t =
     >>| ignore)
 ;;
 
-let persist_cr_dsl_overlay (t : manager_state) : unit Deferred.t =
+let serialize_ir_cache ~generation (ir_cache : cr_dsl_ir_entry String.Map.t) : string =
+  let entries =
+    Map.to_alist ~key_order:`Increasing ir_cache
+    |> List.map ~f:(fun (key, { card; source; effective_coverage }) ->
+      let source_fields =
+        match source with
+        | Card_compiler.Fast_path -> [ "kind", `String "fast_path" ]
+        | Card_compiler.Llm_ir ir -> [ "kind", `String "llm_ir"; "ir", ir ]
+      in
+      let cov_fields =
+        match effective_coverage with
+        | None -> []
+        | Some Full -> [ "effective_coverage", `String "full" ]
+        | Some (Partial note) ->
+          [ "effective_coverage", `String "partial"; "effective_omission", `String note ]
+        | Some Fallback -> [ "effective_coverage", `String "fallback" ]
+      in
+      `Assoc
+        ([ "key", `String key; "card", Card_ref.yojson_of_t card ]
+         @ source_fields
+         @ cov_fields))
+  in
+  let payload : Yojson.Safe.t =
+    `Assoc
+      [ "version", `Int ir_cache_format_version
+      ; "generation", `Int generation
+      ; "entries", `List entries
+      ]
+  in
+  Yojson.Safe.pretty_to_string payload ^ "\n"
+;;
+
+let serialize_cr_dsl_overlay (overlay : Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t)
+  : string
+  =
   let module Dsl = Quadrille_rules.Cr_card_dsl in
   let deduped =
-    Map.data t.cr_dsl_overlay
+    Map.data overlay
     |> List.fold ~init:String.Map.empty ~f:(fun acc (d : Dsl.Card_def.t) ->
       let key = Dsl.normalize_name d.name in
       if String.is_empty key then acc else Map.set acc ~key ~data:d)
   in
-  let defs =
-    Map.to_alist ~key_order:`Increasing deduped
-    |> List.map ~f:(fun (_, d) -> Dsl.Card_def.sexp_of_t d)
-  in
+  Map.to_alist ~key_order:`Increasing deduped
+  |> List.map ~f:(fun (_, d) -> Dsl.Card_def.sexp_of_t d |> Sexp.to_string_mach)
+  |> String.concat ~sep:"\n"
+  |> fun body -> if String.is_empty body then "" else body ^ "\n"
+;;
+
+let persist_cr_dsl_state (t : manager_state) : unit Or_error.t Deferred.t =
+  t.cr_dsl_ir_generation <- t.cr_dsl_ir_generation + 1;
+  let generation = t.cr_dsl_ir_generation in
+  let ir_snapshot = t.cr_dsl_ir_cache in
+  let overlay_snapshot = t.cr_dsl_overlay in
   Throttle.enqueue t.overlay_save_sequencer (fun () ->
-    Monitor.try_with (fun () ->
-      write_sexp_lines_atomic ~path:t.cr_dsl_overlay_path defs)
-    >>| ignore)
+    match%map
+      Monitor.try_with (fun () ->
+        let%bind ir_contents, overlay_contents, meta_contents =
+          In_thread.run (fun () ->
+            let meta =
+              `Assoc [ "version", `Int 1; "generation", `Int generation ]
+              |> Yojson.Safe.to_string
+              |> fun s -> s ^ "\n"
+            in
+            ( serialize_ir_cache ~generation ir_snapshot
+            , serialize_cr_dsl_overlay overlay_snapshot
+            , meta ))
+        in
+        (* Persist recoverable IR source first, then compiled overlay sexps, then
+           the generation marker, so any crash between writes is detected and
+           reconciled cleanly on startup. *)
+        let%bind () =
+          write_string_atomic ~path:t.cr_dsl_ir_cache_path ~contents:ir_contents
+        in
+        let%bind () =
+          write_string_atomic ~path:t.cr_dsl_overlay_path ~contents:overlay_contents
+        in
+        write_string_atomic ~path:t.cr_dsl_overlay_meta_path ~contents:meta_contents)
+    with
+    | Ok () -> Ok ()
+    | Error exn ->
+      Log.Global.error
+        "Failed to persist CR DSL overlay/IR cache: %s"
+        (Exn.to_string exn);
+      Or_error.of_exn exn)
 ;;

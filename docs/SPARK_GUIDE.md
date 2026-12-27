@@ -1,40 +1,22 @@
-# `sparky` (Windows 11 ARM64 RTX Spark N1X) Runbook for `edh-sim`
+# TensorFold / Local Model Server Runbook for Quadrille
 
-This runbook documents our native Windows 11 ARM64 **NVIDIA Flare `v0.7.3`** (`NVIDIA/hyperflare-inference`) setup on `sparky` for batch-compiling Scryfall Commander cards into validated `Card.t` S-expressions (`cards.sexp`) for `edh-sim`.
-
-Running Flare natively on Windows avoids carving out RAM for WSL2 and uses Blackwell's native NVFP4/MXFP8 kernels + 7-token DSpark speculative decoding directly on the 64GB unified memory pool.
+This runbook documents the local OpenAI-compatible **TensorFold** (`NemoChonk-Nano-95B-A7B-Preview`) setup for batch-compiling Scryfall Commander cards into validated `Card.t` S-expressions (`cards.sexp`) and powering live Fourtop pod bots & runtime CR rules compilation.
 
 ---
 
-## Local Flare endpoint and configuration
+## Default TensorFold endpoint and configuration
 
-- **Host / Base URL**: `http://127.0.0.1:8000/v1` (no API key required)
-- **Served Model ID**: `inkling-2-mini` (`local-inference-lab/Inkling-2-Mini-FLARE`, revision `gb10` / `gb10-tp1`, NVFP4/MXFP8 + 7-token DSpark speculative decoding)
-- **Concurrency & Cache**:
-  - `max_concurrency: 16` (**hard static limit** — requests above 16 in flight are rejected; `tools/compile_catalog.py` defaults to `--concurrency 12` to leave headroom)
-  - `733,184`-token live FP8 KV cache
-  - Built-in prefix caching (our constant `SYSTEM_PROMPT` hits the prefix cache across every card in a batch)
-- **Verified OpenAI API Behavior on Flare `v0.7.3`**:
-  - `reasoning_effort: "low"`, `response_format: {"type": "json_object"}`, strict `response_format: {"type": "json_schema", ...}`, and `temperature: 0.0` all work cleanly
-  - `quadrille pod sim` defaults to strict `json_schema` mode with `-thinking-t1 48` (Tier-1 routine plays) and `-thinking-t2 128` (Tier-2 strategic plays; table talk capped at 48), plus multi-turn per-seat priority threads for Flare KV-cache reuse; both `pod sim` and `pod agent` accept `-use-json-object` to fall back to unconstrained `json_object` mode
-  - Thinking tokens are returned in `choices[0].message.reasoning_content` and clean JSON in `choices[0].message.content`
-  - Even at `reasoning_effort: "low"`, reasoning consumes ~85–110 tokens and counts toward `max_tokens`, so use `--max-tokens >= 1024` (the script defaults to 2048)
-
-### Launch Command on `sparky` (Native Windows 11 ARM64)
-
-```powershell
-flare run Inkling-2-Mini --gpus 0 --host 127.0.0.1 --port 8000 --max-concurrency 16 --mtp-draft-tokens 7 --memory-limit -6G
-```
+- **Host / Base URL**: `http://127.0.0.1:18655/v1` (or a private LAN IP with CLI-only `-allow-lan-http` + `-spark-api-key-file` on `quadrille table serve`)
+- **Served Model ID**: `NemoChonk-Nano-95B-A7B-Preview`
+- **Reasoning Defaults**:
+  - `quadrille pod sim`, `quadrille pod agent`, and `Evaluator` default to strict `json_schema` mode with `reasoning_effort: "none"` (Tier-1 routine plays, 384 max tokens) and `reasoning_effort: "low"` (Tier-2 strategic plays & table talk, 768 max tokens); legacy `-thinking-t1`/`-thinking-t2` flags remain optional overrides.
+  - Runtime card compilation (`Card_compiler`) and offline `tools/compile_catalog.py` default to `reasoning_effort: "low"` with prefix-cached prompts.
 
 ### Connect from another computer
 
-Keep the keyless inference port on loopback. With an existing trusted SSH login, verify the server host key and leave this forward running on the Quadrille computer. Replace the example login and hostname.
+For remote access over the wider internet, use a server with a trusted HTTPS certificate for the configured hostname, e.g. `-spark-host models.example.com -spark-port 443`. The OCaml model clients select verified HTTPS automatically for remote or keyed requests and never follow redirects or retry over cleartext.
 
-```bash
-ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8000:127.0.0.1:8000 user@spark.example.com
-```
-
-Use `-spark-host 127.0.0.1 -spark-port 8000` for the local end of the forward. No inbound firewall rule for Flare is needed. For direct remote access, use a server with a trusted HTTPS certificate for the configured hostname, e.g. `-spark-host models.example.com -spark-port 443`. The OCaml model clients select HTTPS automatically for remote or keyed requests. They never follow redirects or retry over cleartext.
+For a trusted private LAN TensorFold host (literal RFC 1918, Tailscale CGNAT `100.64.0.0/10`, or loopback IP only — never public IPs, link-local `169.254.0.0/16`, or DNS hostnames), you may explicitly pass `-allow-lan-http` on the CLI alongside a private `chmod 600` `-spark-api-key-file`.
 
 For a keyed Python endpoint, have a secret manager populate a process environment variable, then pass its name only. Keep the value out of command arguments, URLs and shell history. The default uses no credentials.
 
@@ -47,17 +29,17 @@ python3 tools/compile_catalog.py --benchmark --base-url https://models.example.c
 
 ## Quick verification and workflow
 
-`tools/compile_catalog.py` defaults to `http://127.0.0.1:8000/v1`, `--model inkling-2-mini`, `--reasoning-effort low`, `--concurrency 12`, and `--max-tokens 2048`.
+`tools/compile_catalog.py` defaults to `http://127.0.0.1:18655/v1`, `--model NemoChonk-Nano-95B-A7B-Preview`, `--reasoning-effort low`, `--concurrency 12`, and `--max-tokens 2048`.
 
-### 1. Check `sparky` Health / Models
+### 1. Check TensorFold Health / Models
 ```bash
-curl -q --noproxy '*' -fsS http://127.0.0.1:8000/v1/models
+curl -q --noproxy '*' -fsS http://127.0.0.1:18655/v1/models
 ```
 
 ### 2. Run the 12-Card Commander Benchmark & Validate OCaml Sexps
 ```bash
-python3 tools/compile_catalog.py --benchmark --out /tmp/bench_inkling.sexp
-opam exec --switch=oxcaml -- dune exec quadrille -- goldfish validate-catalog /tmp/bench_inkling.sexp
+python3 tools/compile_catalog.py --benchmark --out /tmp/bench_tensorfold.sexp
+opam exec --switch=oxcaml -- dune exec quadrille -- goldfish validate-catalog /tmp/bench_tensorfold.sexp
 ```
 
 ### 3. Compile a Playgroup Decklist into a Validated Catalog
@@ -71,12 +53,12 @@ opam exec --switch=oxcaml -- dune exec quadrille -- goldfish validate-catalog my
 
 ### 4. Batch-Compile Scryfall Bulk `oracle-cards.json`
 1. Download "Oracle Cards" (~160 MB JSON) from <https://scryfall.com/docs/api/bulk-data>.
-2. Run up to `--concurrency 16` (do not exceed `sparky`'s hard limit of 16):
+2. Run with `--concurrency 12`:
 ```bash
 python3 tools/compile_catalog.py \
   --scryfall-bulk oracle-cards.json \
   --limit 1000 \
-  --concurrency 16 \
+  --concurrency 12 \
   --out scryfall_1000.sexp
 
 opam exec --switch=oxcaml -- dune exec quadrille -- goldfish validate-catalog scryfall_1000.sexp
@@ -92,7 +74,7 @@ opam exec --switch=oxcaml -- dune exec quadrille -- goldfish simulate path/to/yo
 
 ---
 
-## Notes on Qwen4-35B-A3B vs. Inkling 2 Mini
+## Model Notes
 
-- **Inkling 2 Mini** (currently live on `sparky` via Flare) is the ideal primary card-tagging compiler: ~20GB footprint leaves room for a 733k-token FP8 KV cache, 16 concurrent slots, and fast DSpark speculative decoding.
-- **Qwen4-35B-A3B** (optional swap-in for long-context strategy/deck audits) uses ~22–25GB in 4-bit (or ~42GB in FP8/Q6_K) and can be pointed at `tools/compile_catalog.py` anytime with `--model <served-id>`.
+- **NemoChonk-Nano-95B-A7B-Preview** (default via TensorFold on port `18655`) is the primary model for both live Fourtop bot pilots (`reasoning_effort: "none"` for routine plays, `"low"` for strategic/talk plays) and runtime/offline card compilation (`reasoning_effort: "low"` with prompt prefix caching).
+- Alternative OpenAI-compatible models can be selected anytime with `-model <served-id>` (OCaml CLI) or `--model <served-id>` (`tools/compile_catalog.py`).

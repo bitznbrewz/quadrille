@@ -62,8 +62,8 @@ function uniqueTags(items: ReadonlyArray<readonly [string, ...unknown[]]>): Set<
 
 describe('OCaml-generated wire fixture coverage', () => {
   it('covers every ServerMsg, ClientMsg, Command, WireTableEvent, RulesPrompt, and RulesAction constructor', () => {
-    assert.equal(uniqueTags(OCAML_SERVER_MSG_FIXTURES).size, 11);
-    assert.equal(uniqueTags(OCAML_CLIENT_MSG_FIXTURES).size, 19);
+    assert.equal(uniqueTags(OCAML_SERVER_MSG_FIXTURES).size, 12);
+    assert.equal(uniqueTags(OCAML_CLIENT_MSG_FIXTURES).size, 20);
     assert.equal(uniqueTags(OCAML_COMMAND_FIXTURES).size, 59);
     assert.equal(uniqueTags(OCAML_TABLE_EVENT_FIXTURES).size, 13);
     assert.equal(uniqueTags(OCAML_RULES_PROMPT_FIXTURES).size, 5);
@@ -177,6 +177,8 @@ describe('OCaml-generated wire fixture coverage', () => {
     assert.ok(Array.isArray(cov.partial_rules_cards));
     assert.equal(typeof cov.rules_runtime_compiled, 'number');
     assert.equal(typeof cov.sparky_configured, 'boolean');
+    assert.equal(typeof cov.upgrade_webhook_configured, 'boolean');
+    assert.ok(Array.isArray(cov.upgrade_requested_cards));
     assert.ok(Array.isArray(importWithCov[1].bracket?.permanent_fast_mana_game_changers));
 
     const rulesWithCov = OCAML_SERVER_MSG_FIXTURES.find(
@@ -229,6 +231,14 @@ describe('OCaml-generated wire fixture coverage', () => {
     );
     assert.ok(resultMsg[1].updated_coverage !== null && resultMsg[1].updated_coverage !== undefined);
     assert.ok(Array.isArray(resultMsg[1].updated_bracket?.permanent_fast_mana_game_changers));
+
+    const upgradeMsg = OCAML_SERVER_MSG_FIXTURES.find((m) => m[0] === 'Engine_upgrade_result');
+    if (!upgradeMsg || upgradeMsg[0] !== 'Engine_upgrade_result') {
+      throw new Error('expected Engine_upgrade_result fixture');
+    }
+    assert.ok(Array.isArray(upgradeMsg[1].submitted_cards));
+    assert.ok(Array.isArray(upgradeMsg[1].already_requested_cards));
+    assert.equal(typeof upgradeMsg[1].message, 'string');
   });
 });
 
@@ -601,12 +611,14 @@ describe('Bidirectional TS -> OCaml ClientMsg decoding', () => {
         'Compile_missing_cards',
         { seq: nextSeq(), compile_catalog: true, compile_rules: false, target_seat: 0 },
       ],
+      ['Request_engine_upgrade', { seq: nextSeq(), target_seat: null }],
+      ['Request_engine_upgrade', { seq: nextSeq(), target_seat: 0 }],
       ['Reset_to_rules_lobby', { seq: nextSeq() }],
       ['Ping', { ts: 1700000000 }],
     ];
 
     messages.push(...extraClientMsgs);
-    assert.equal(uniqueTags(messages).size, 19, 'expected all 19 ClientMsg variants');
+    assert.equal(uniqueTags(messages).size, 20, 'expected all 20 ClientMsg variants');
 
     const ndjson = messages.map((m) => JSON.stringify(m)).join('\n') + '\n';
 

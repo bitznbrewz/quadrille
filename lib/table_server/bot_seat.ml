@@ -12,6 +12,8 @@ module Sparky_config = struct
     { host : string
     ; port : int
     ; model : string
+    ; api_key : string option [@sexp_drop_if fun _ -> true]
+    ; allow_lan_http : bool
     ; http_timeout : Time_ns.Span.t
     ; cooldown : Time_ns.Span.t
     }
@@ -19,13 +21,15 @@ module Sparky_config = struct
 
   let default
         ?(host = "127.0.0.1")
-        ?(port = 8000)
-        ?(model = "inkling-2-mini")
+        ?(port = Quadrille_pod.Openai_agent.Endpoint_config.default_port)
+        ?(model = Quadrille_pod.Openai_agent.Endpoint_config.default_model)
+        ?api_key
+        ?(allow_lan_http = false)
         ?(http_timeout = Time_ns.Span.of_sec 8.0)
         ?(cooldown = Time_ns.Span.of_sec 30.0)
         ()
     =
-    { host; port; model; http_timeout; cooldown }
+    { host; port; model; api_key; allow_lan_http; http_timeout; cooldown }
   ;;
 
   let validate_host = Quadrille_pod.Llm_http.validate_host
@@ -438,8 +442,10 @@ let spawn_with_transport
           ~host:sparky_config.host
           ~port:sparky_config.port
           ~model:sparky_config.model
-          ~thinking_token_budget:48
-          ~max_tokens:368
+          ?api_key:sparky_config.api_key
+          ~allow_lan_http:sparky_config.allow_lan_http
+          ~reasoning_effort:"none"
+          ~max_tokens:384
           ()
       in
       let tier_2 =
@@ -447,8 +453,10 @@ let spawn_with_transport
           ~host:sparky_config.host
           ~port:sparky_config.port
           ~model:sparky_config.model
-          ~thinking_token_budget:128
-          ~max_tokens:512
+          ?api_key:sparky_config.api_key
+          ~allow_lan_http:sparky_config.allow_lan_http
+          ~reasoning_effort:"low"
+          ~max_tokens:768
           ()
       in
       Some

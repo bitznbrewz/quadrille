@@ -252,6 +252,51 @@ describe('rules lobby launch', () => {
     assert.ok(button('.rules-quickstart-btn').disabled);
   });
 
+  it('shows Request Engine Upgrade in the lobby for a partial-only deck when webhook is configured', () => {
+    const host = rules.seats_readiness[0];
+    let requestedSeat: number | null | undefined = undefined;
+    const coverage = {
+      ...host.coverage!,
+      missing_catalog_cards: [],
+      rules_fallback: 0,
+      missing_rules_cards: [],
+      rules_partial: 1,
+      partial_rules_cards: [['Court of Grace', 'Monarch not modeled'] as [string, string]],
+      upgrade_webhook_configured: true,
+      upgrade_requested_cards: [],
+    };
+    const seat = { ...host, coverage, deck_valid: true, deck_error: null };
+    lobby(1, {
+      rulesState: { ...rules, phase: ['Lobby'], seats_readiness: [seat], can_start: false },
+      onRequestEngineUpgrade: ({ targetSeat }) => { requestedSeat = targetSeat ?? null; },
+    });
+    const upgradeBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Request Engine Upgrade (1)'),
+    );
+    assert.ok(upgradeBtn, 'expected Request Engine Upgrade button for partial-only deck');
+    act(() => upgradeBtn.click());
+    assert.equal(requestedSeat, null);
+    // Disables upgrade button while a deck import/preset load is in flight or any upgrade request is active
+    lobby(1, {
+      rulesState: { ...rules, phase: ['Lobby'], seats_readiness: [seat], can_start: false },
+      deckImporting: true,
+      onRequestEngineUpgrade: () => {},
+    });
+    const importingBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Request Engine Upgrade'),
+    );
+    assert.ok(importingBtn?.disabled, 'expected upgrade button disabled while deckImporting');
+    lobby(1, {
+      rulesState: { ...rules, phase: ['Lobby'], seats_readiness: [seat], can_start: false },
+      upgradeRequestingTarget: 1,
+      onRequestEngineUpgrade: () => {},
+    });
+    const busyBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Requesting'),
+    );
+    assert.ok(busyBtn?.disabled, 'expected upgrade button disabled while another seat upgrade is in flight');
+  });
+
   it('keeps the launch guards for missing decks, compilation and spectators', () => {
     lobby(1, { rulesState: { ...rules, seats_readiness: [{ ...rules.seats_readiness[0], deck_valid: false }] } });
     assert.ok(button('.rules-quickstart-btn').disabled);

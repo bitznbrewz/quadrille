@@ -263,17 +263,23 @@ let run_command =
        flag
          "--spark-host"
          (optional string)
-         ~doc:"HOST Sparky Flare host for Stage 3 LLM pilots (HTTPS for remote hosts)"
+         ~doc:"HOST TensorFold / OpenAI model host for Stage 3 LLM pilots (HTTPS for remote hosts)"
      and spark_port =
        flag
          "--spark-port"
-         (optional_with_default 8000 int)
-         ~doc:"PORT Flare port (default: 8000)"
+         (optional_with_default Quadrille_pod.Openai_agent.Endpoint_config.default_port int)
+         ~doc:
+           (sprintf
+              "PORT TensorFold / OpenAI port (default: %d)"
+              Quadrille_pod.Openai_agent.Endpoint_config.default_port)
      and model =
        flag
          "--model"
-         (optional_with_default "inkling-2-mini" string)
-         ~doc:"MODEL model ID for Stage 3 (default: inkling-2-mini)"
+         (optional_with_default Quadrille_pod.Openai_agent.Endpoint_config.default_model string)
+         ~doc:
+           (sprintf
+              "MODEL model ID for Stage 3 (default: %s)"
+              Quadrille_pod.Openai_agent.Endpoint_config.default_model)
      and pilot_prog =
        flag
          "--pilot-prog"
@@ -497,22 +503,28 @@ let propose_command =
          no_arg
          ~doc:" replace existing manual/agent proposals instead of preserving them"
      and with_llm =
-       flag "--with-llm" no_arg ~doc:" also query Sparky Flare LLM for critique and swaps"
+       flag "--with-llm" no_arg ~doc:" also query TensorFold LLM for critique and swaps"
      and spark_host =
        flag
          "--spark-host"
          (optional_with_default "127.0.0.1" string)
-         ~doc:"HOST Sparky Flare host for --with-llm (default 127.0.0.1, HTTPS for remote hosts)"
+         ~doc:"HOST TensorFold / OpenAI model host for --with-llm (default 127.0.0.1, HTTPS for remote hosts)"
      and spark_port =
        flag
          "--spark-port"
-         (optional_with_default 8000 int)
-         ~doc:"PORT Flare port (default: 8000)"
+         (optional_with_default Quadrille_pod.Openai_agent.Endpoint_config.default_port int)
+         ~doc:
+           (sprintf
+              "PORT TensorFold / OpenAI port (default: %d)"
+              Quadrille_pod.Openai_agent.Endpoint_config.default_port)
      and model =
        flag
          "--model"
-         (optional_with_default "inkling-2-mini" string)
-         ~doc:"MODEL model ID for --with-llm (default: inkling-2-mini)"
+         (optional_with_default Quadrille_pod.Openai_agent.Endpoint_config.default_model string)
+         ~doc:
+           (sprintf
+              "MODEL model ID for --with-llm (default: %s)"
+              Quadrille_pod.Openai_agent.Endpoint_config.default_model)
      and catalog_path =
        flag "--catalog" (optional Filename_unix.arg_type) ~doc:"FILE Sexp card catalog"
      and store_dir =
@@ -837,12 +849,21 @@ let pilot_command =
          (optional string)
          ~doc:"HOST Sparky Flare host for opponent Seats 1-3 (optional; heuristic fallback if unset)"
      and spark_port =
-       flag "--spark-port" (optional_with_default 8000 int) ~doc:"PORT Flare port (default: 8000)"
+       flag
+         "--spark-port"
+         (optional_with_default Quadrille_pod.Openai_agent.Endpoint_config.default_port int)
+         ~doc:
+           (sprintf
+              "PORT TensorFold / OpenAI port (default: %d)"
+              Quadrille_pod.Openai_agent.Endpoint_config.default_port)
      and model =
        flag
          "--model"
-         (optional_with_default "inkling-2-mini" string)
-         ~doc:"MODEL Sparky model ID for Seats 1-3 (default: inkling-2-mini)"
+         (optional_with_default Quadrille_pod.Openai_agent.Endpoint_config.default_model string)
+         ~doc:
+           (sprintf
+              "MODEL model ID for Seats 1-3 (default: %s)"
+              Quadrille_pod.Openai_agent.Endpoint_config.default_model)
      and catalog_path =
        flag "--catalog" (optional Filename_unix.arg_type) ~doc:"FILE Sexp card catalog"
      and store_dir =
@@ -889,7 +910,7 @@ let pilot_command =
               (Option.value_map
                  spark_host
                  ~default:"Fast Heuristic bots"
-                 ~f:(fun _ -> sprintf "Sparky Flare (%s)" model)));
+                 ~f:(fun _ -> sprintf "TensorFold LLM (%s)" model)));
          Out_channel.flush ch
        in
        match%bind

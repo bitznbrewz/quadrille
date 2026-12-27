@@ -369,3 +369,85 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
     delete_csrf=403 delete_code=200 get_after_delete_code=404
     |}]
 ;;
+
+let%expect_test "Refine_api strips server api_key and allow_lan_http on same-host \
+                 different-port overrides"
+  =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let secret = "top-secret-refine-bearer-key-987654" in
+    let decoy_saw_request = ref false in
+    let got_auth_header = ref None in
+    let%bind decoy_server =
+      Cohttp_async.Server.create
+        ~on_handler_error:`Ignore
+        (Tcp.Where_to_listen.of_port 0)
+        (fun ~body:_ _sock req ->
+          decoy_saw_request := true;
+          got_auth_header := Cohttp.Header.get (Cohttp.Request.headers req) "authorization";
+          Cohttp_async.Server.respond_string {|{"choices":[]}|})
+    in
+    let decoy_port = Cohttp_async.Server.listening_on decoy_server in
+    let data_dir = Filename_unix.temp_dir "quadrille_refine_port_cred_test" "" in
+    let token_str = String.make 64 'b' in
+    let owner_token = Owner_token.of_string token_str |> Or_error.ok_exn in
+    let sparky_config =
+      Quadrille_table_server.Bot_seat.Sparky_config.default
+        ~host:"127.0.0.1"
+        ~port:(decoy_port + 1)
+        ~api_key:secret
+        ~allow_lan_http:true
+        ()
+    in
+    let presets = Quadrille_table_server.Bot_decks.load_presets () in
+    let preset_id = (List.hd_exn presets).id in
+    let%bind server =
+      Quadrille_table_server.start
+        ~port:0
+        ~static_dir:data_dir
+        ~data_dir
+        ~refine_token:owner_token
+        ~sparky_config
+        ~allow_spark_host_override:true
+        ~presets
+        ()
+    in
+    Monitor.protect
+      ~finally:(fun () ->
+        let%bind () = Quadrille_table_server.close server in
+        Cohttp_async.Server.close decoy_server)
+      (fun () ->
+        let port = Quadrille_table_server.listening_port server in
+        let hdrs = [ "authorization", "Bearer " ^ token_str ] in
+        let%bind c_create, _ =
+          http_req
+            ~meth:`POST
+            ~port
+            ~path:"/api/refine/sessions"
+            ~headers:hdrs
+            ~body:
+              (sprintf
+                 {|{"id":"port_cred_test","preset_id":%S,"target_bracket":3}|}
+                 preset_id)
+            ()
+        in
+        let%map c_prop, _j_prop =
+          http_req
+            ~meth:`POST
+            ~port
+            ~path:"/api/refine/sessions/port_cred_test/propose"
+            ~headers:hdrs
+            ~body:
+              (sprintf
+                 {|{"max_swaps":1,"evaluate_deltas":false,"with_llm":true,"spark_host":"127.0.0.1","spark_port":%d}|}
+                 decoy_port)
+            ()
+        in
+        printf
+          "create_code=%d propose_code=%d decoy_saw_request=%b decoy_saw_auth=%b\n"
+          c_create
+          c_prop
+          !decoy_saw_request
+          (Option.is_some !got_auth_header)));
+  [%expect {| create_code=201 propose_code=200 decoy_saw_request=true decoy_saw_auth=false |}]
+;;

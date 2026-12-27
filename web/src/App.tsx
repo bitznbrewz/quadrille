@@ -398,6 +398,10 @@ export const App: React.FC = () => {
     loading: false,
   });
   const [compileState, setCompileState] = useState<CompileJobState>(INITIAL_COMPILE_JOB_STATE);
+  const [upgradeRequestingTarget, setUpgradeRequestingTarget] = useState<Seat | 'self' | null>(null);
+  const upgradeSeqRef = useRef<number | null>(null);
+  const upgradeTargetSeatRef = useRef<Seat | null>(null);
+  const importSeqRef = useRef<number | null>(null);
   const [myDeckBracket, setMyDeckBracket] = useState<DeckBracketSummary | null>(null);
   const [showTokenCreator, setShowTokenCreator] = useState(false);
   const [showStackModal, setShowStackModal] = useState(false);
@@ -463,6 +467,12 @@ export const App: React.FC = () => {
     setCompileState(INITIAL_COMPILE_JOB_STATE);
   }, []);
 
+  const resetUpgradeState = useCallback(() => {
+    upgradeSeqRef.current = null;
+    upgradeTargetSeatRef.current = null;
+    setUpgradeRequestingTarget(null);
+  }, []);
+
   const stopNetwork = useCallback(() => {
     if (reconnectTimerRef.current !== null) {
       clearTimeout(reconnectTimerRef.current);
@@ -473,13 +483,16 @@ export const App: React.FC = () => {
       keepaliveTimerRef.current = null;
     }
     pendingInitModeSeqRef.current = null;
+    importSeqRef.current = null;
     setPendingStartSeq(null);
+    resetCompileState();
+    resetUpgradeState();
     if (wsRef.current) {
       const ws = wsRef.current;
       wsRef.current = null;
       ws.close();
     }
-  }, []);
+  }, [resetCompileState, resetUpgradeState]);
 
   const sendMsg = useCallback((msg: ClientMsg) => {
     const ws = wsRef.current;
@@ -598,10 +611,15 @@ export const App: React.FC = () => {
   const sendLoadPresetDeck = useCallback(
     (preset_id: string) => {
       resetCompileState();
+      if (upgradeTargetSeatRef.current === null) {
+        resetUpgradeState();
+      }
       const seq = seqRef.current++;
+      importSeqRef.current = seq;
+      setImportStatus((prev) => ({ ...prev, loading: true }));
       sendMsg(['Load_preset_deck', { seq, preset_id }]);
     },
-    [sendMsg, resetCompileState],
+    [sendMsg, resetCompileState, resetUpgradeState],
   );
 
   const startRulesGame = useCallback(
@@ -774,6 +792,7 @@ export const App: React.FC = () => {
             if (msg[0] === 'Welcome') {
               const w = msg[1];
               clearViewer();
+              resetUpgradeState();
               tableStore.setViewer(w.viewer);
               setMaxSeats(w.max_seats);
               if (w.token) {
@@ -870,9 +889,16 @@ export const App: React.FC = () => {
             } else if (msg[0] === 'Log') {
               tableStore.mergeLogs(msg[1].entries, false);
             } else if (msg[0] === 'Import_result') {
+              if (importSeqRef.current !== null && importSeqRef.current !== msg[1].seq) {
+                return;
+              }
               const bracket = msg[1].bracket ?? null;
               const coverage = msg[1].coverage ?? null;
               resetCompileState();
+              if (upgradeTargetSeatRef.current === null) {
+                resetUpgradeState();
+              }
+              importSeqRef.current = null;
               setImportStatus({
                 loading: false,
                 importedCards: msg[1].imported_cards,
@@ -935,6 +961,21 @@ export const App: React.FC = () => {
                   `✦ Forged ${r.catalog_added} catalog · ${r.rules_compiled} CR rules${failedNote}`,
                 );
               }
+            } else if (msg[0] === 'Engine_upgrade_result') {
+              const r = msg[1];
+              if (upgradeSeqRef.current === r.seq) {
+                upgradeSeqRef.current = null;
+                const jobTargetSeat = upgradeTargetSeatRef.current;
+                upgradeTargetSeatRef.current = null;
+                setUpgradeRequestingTarget(null);
+                if (jobTargetSeat === null && r.updated_coverage) {
+                  setImportStatus((prev) => ({
+                    ...prev,
+                    coverage: r.updated_coverage ?? prev.coverage,
+                  }));
+                }
+                showToast(r.message);
+              }
             } else if (msg[0] === 'Error') {
               const failedSeq = msg[1].seq;
               setSubmitted(prev => prev?.seq === failedSeq ? null : prev);
@@ -954,11 +995,21 @@ export const App: React.FC = () => {
                     error: msg[1].message,
                   }));
                 }
-              } else if (pendingAddBotRef.current) {
-                pendingAddBotRef.current = null;
-                setAddingBot(false);
+                if (upgradeSeqRef.current === msg[1].seq) {
+                  resetUpgradeState();
+                }
+                if (importSeqRef.current === msg[1].seq) {
+                  importSeqRef.current = null;
+                  setImportStatus((prev) => (prev.loading ? { ...prev, loading: false } : prev));
+                }
+              } else {
+                if (pendingAddBotRef.current) {
+                  pendingAddBotRef.current = null;
+                  setAddingBot(false);
+                }
+                importSeqRef.current = null;
+                setImportStatus((prev) => (prev.loading ? { ...prev, loading: false } : prev));
               }
-              setImportStatus((prev) => (prev.loading ? { ...prev, loading: false } : prev));
               showToast(`Server: ${msg[1].message}`);
             }
           } catch {
@@ -974,8 +1025,10 @@ export const App: React.FC = () => {
           setPendingStartSeq(null);
           pendingAddBotRef.current = null;
           setAddingBot(false);
+          importSeqRef.current = null;
           setImportStatus((prev) => (prev.loading ? { ...prev, loading: false } : prev));
           resetCompileState();
+          resetUpgradeState();
           if (keepaliveTimerRef.current !== null) {
             clearInterval(keepaliveTimerRef.current);
             keepaliveTimerRef.current = null;
@@ -990,7 +1043,7 @@ export const App: React.FC = () => {
       stopNetwork();
       openWs();
     },
-    [showToast, stopNetwork, resetCompileState, clearViewer, handlePaymentReply],
+    [showToast, stopNetwork, resetCompileState, resetUpgradeState, clearViewer, handlePaymentReply],
   );
 
   // Auto-launch ?stress=6p OR auto-rejoin ?room= with saved token
@@ -1643,15 +1696,19 @@ export const App: React.FC = () => {
         return;
       }
       resetCompileState();
+      if (upgradeTargetSeatRef.current === null) {
+        resetUpgradeState();
+      }
       setImportStatus((prev) => ({
         loading: true,
         bracket: prev.bracket,
         coverage: prev.coverage,
       }));
       const seq = seqRef.current++;
+      importSeqRef.current = seq;
       sendMsg(['Import_deck', { seq, decklist_text, shuffle_and_draw_opening }]);
     },
-    [sendMsg, showToast, resetCompileState],
+    [sendMsg, showToast, resetCompileState, resetUpgradeState],
   );
 
   const handleCompileMissing = useCallback(
@@ -1689,6 +1746,34 @@ export const App: React.FC = () => {
           target_seat: targetSeat,
         },
       ]);
+    },
+    [sendMsg, showToast],
+  );
+
+  const handleRequestEngineUpgrade = useCallback(
+    (opts: { targetSeat?: Seat | null }) => {
+      if (stressCtrlRef.current) {
+        showToast('Engine upgrade requests require a live server room.');
+        return;
+      }
+      if (importSeqRef.current !== null) {
+        showToast('Wait for the deck load to finish before requesting an engine upgrade.');
+        return;
+      }
+      if (upgradeSeqRef.current !== null) {
+        return;
+      }
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        showToast('Cannot request engine upgrade: not connected to server.');
+        return;
+      }
+      const seq = seqRef.current++;
+      const targetSeat = opts.targetSeat ?? null;
+      upgradeSeqRef.current = seq;
+      upgradeTargetSeatRef.current = targetSeat;
+      setUpgradeRequestingTarget(targetSeat === null ? 'self' : targetSeat);
+      sendMsg(['Request_engine_upgrade', { seq, target_seat: targetSeat }]);
     },
     [sendMsg, showToast],
   );
@@ -2357,6 +2442,7 @@ export const App: React.FC = () => {
               canManageBots={canManageBots}
               addingBot={addingBot}
               starting={pendingStartSeq !== null}
+              deckImporting={importStatus.loading}
               onLoadPresetDeck={sendLoadPresetDeck}
               onOpenDeckImport={() => setShowDeckImport(true)}
               onAddBotSeat={(seatNumber) =>
@@ -2371,6 +2457,8 @@ export const App: React.FC = () => {
               onSetMaxSeats={canManageBots ? sendSetMaxSeats : undefined}
               compileState={compileState}
               onCompileMissing={handleCompileMissing}
+              onRequestEngineUpgrade={handleRequestEngineUpgrade}
+              upgradeRequestingTarget={upgradeRequestingTarget}
             />
           ) : (
             <>
@@ -3502,6 +3590,8 @@ export const App: React.FC = () => {
           importStatus={importStatus}
           compileState={compileState}
           onCompileMissing={handleCompileMissing}
+          onRequestEngineUpgrade={handleRequestEngineUpgrade}
+          upgradeRequesting={upgradeRequestingTarget !== null}
           compileDisabledReason={isRulesLocked ? 'Unavailable while a CR game is in progress' : null}
         />
       )}

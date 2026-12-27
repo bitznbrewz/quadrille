@@ -16,6 +16,7 @@ let server_msg_tag : Protocol.Server_msg.t -> string = function
   | Import_result _ -> "Import_result"
   | Compile_missing_progress _ -> "Compile_missing_progress"
   | Compile_missing_result _ -> "Compile_missing_result"
+  | Engine_upgrade_result _ -> "Engine_upgrade_result"
   | Error _ -> "Error"
   | Pong _ -> "Pong"
   | Rules_state _ -> "Rules_state"
@@ -41,6 +42,7 @@ let client_msg_tag : Protocol.Client_msg.t -> string = function
   | Set_rules_hold_priority _ -> "Set_rules_hold_priority"
   | Set_max_seats _ -> "Set_max_seats"
   | Compile_missing_cards _ -> "Compile_missing_cards"
+  | Request_engine_upgrade _ -> "Request_engine_upgrade"
   | Reset_to_rules_lobby _ -> "Reset_to_rules_lobby"
 ;;
 
@@ -1031,6 +1033,8 @@ let sample_coverage_summary : Protocol.Deck_coverage_summary.t =
   ; partial_rules_cards =
       [ "Cultivate", "auto-picked choice(s): Search_library" ]
   ; sparky_configured = true
+  ; upgrade_webhook_configured = true
+  ; upgrade_requested_cards = [ "Warp World" ]
   }
 ;;
 
@@ -1366,6 +1370,13 @@ let server_msg_fixtures : Protocol.Server_msg.t list =
       ; updated_coverage = Some sample_coverage_summary
       ; warnings = []
       }
+  ; Engine_upgrade_result
+      { seq = 31
+      ; submitted_cards = [ "Warp World" ]
+      ; already_requested_cards = []
+      ; message = "Requested engine upgrade in T3 Code for 1 card"
+      ; updated_coverage = Some sample_coverage_summary
+      }
   ; Error { seq = Some 8; message = "Seat is full" }
   ; Error { seq = None; message = "Invalid JSON" }
   ; Pong { ts = 1700000000 }
@@ -1472,6 +1483,8 @@ let client_msg_fixtures : Protocol.Client_msg.t list =
       { seq = 24; compile_catalog = true; compile_rules = true; target_seat = None }
   ; Compile_missing_cards
       { seq = 25; compile_catalog = true; compile_rules = false; target_seat = Some 1 }
+  ; Request_engine_upgrade { seq = 27; target_seat = None }
+  ; Request_engine_upgrade { seq = 28; target_seat = Some 1 }
   ; Reset_to_rules_lobby { seq = 26 }
   ]
 ;;
@@ -1496,12 +1509,12 @@ let assert_unique_tag_count ~label ~expected ~tag_of items =
 let verify_self_consistency () =
   assert_unique_tag_count
     ~label:"Server_msg"
-    ~expected:11
+    ~expected:12
     ~tag_of:server_msg_tag
     server_msg_fixtures;
   assert_unique_tag_count
     ~label:"Client_msg"
-    ~expected:19
+    ~expected:20
     ~tag_of:client_msg_tag
     client_msg_fixtures;
   assert_unique_tag_count
@@ -1556,6 +1569,7 @@ let verify_self_consistency () =
       | Import_result _
       | Compile_missing_progress _
       | Compile_missing_result _
+      | Engine_upgrade_result _
       | Error _
       | Pong _
       | Payment_preview _
@@ -1571,6 +1585,7 @@ let verify_self_consistency () =
       | Import_result _
       | Compile_missing_progress _
       | Compile_missing_result _
+      | Engine_upgrade_result _
       | Error _
       | Pong _
       | Payment_preview _
@@ -1616,6 +1631,7 @@ let verify_self_consistency () =
       | Import_result _
       | Compile_missing_progress _
       | Compile_missing_result _
+      | Engine_upgrade_result _
       | Error _
       | Pong _
       | Payment_preview _
@@ -1637,6 +1653,7 @@ let verify_self_consistency () =
       | Import_result _
       | Compile_missing_progress _
       | Compile_missing_result _
+      | Engine_upgrade_result _
       | Error _
       | Pong _
       | Payment_preview _
@@ -1656,6 +1673,7 @@ let verify_self_consistency () =
       | Import_result _
       | Compile_missing_progress _
       | Compile_missing_result _
+      | Engine_upgrade_result _
       | Error _
       | Pong _
       | Payment_preview _
@@ -1678,6 +1696,7 @@ let verify_self_consistency () =
       | Import_result _
       | Compile_missing_progress _
       | Compile_missing_result _
+      | Engine_upgrade_result _
       | Error _
       | Pong _
       | Payment_preview _
@@ -1697,6 +1716,7 @@ let verify_self_consistency () =
       | Import_result _
       | Compile_missing_progress _
       | Compile_missing_result _
+      | Engine_upgrade_result _
       | Error _
       | Pong _
       | Payment_preview _
@@ -1726,6 +1746,7 @@ let verify_self_consistency () =
       | Import_result _
       | Compile_missing_progress _
       | Compile_missing_result _
+      | Engine_upgrade_result _
       | Error _
       | Pong _
       | Payment_preview _
@@ -1770,6 +1791,7 @@ let verify_self_consistency () =
       | Import_result _
       | Compile_missing_progress _
       | Compile_missing_result _
+      | Engine_upgrade_result _
       | Error _
       | Pong _ -> None)
   in
@@ -1789,6 +1811,7 @@ let verify_self_consistency () =
       | Import_result _
       | Compile_missing_progress _
       | Compile_missing_result _
+      | Engine_upgrade_result _
       | Error _
       | Pong _ -> None)
   in
@@ -1831,6 +1854,7 @@ let verify_self_consistency () =
       | Bots _
       | Import_result _
       | Compile_missing_result _
+      | Engine_upgrade_result _
       | Error _
       | Pong _
       | Payment_preview _
@@ -1851,6 +1875,7 @@ let verify_self_consistency () =
       | Bots _
       | Import_result _
       | Compile_missing_progress _
+      | Engine_upgrade_result _
       | Error _
       | Pong _
       | Payment_preview _

@@ -46,6 +46,8 @@ module Manager : sig
     -> ?presets:Bot_decks.Preset.t list
     -> ?catalog_path:string
     -> ?custom_card_compiler:Card_compiler.custom_compiler
+    -> ?engine_upgrade_config:Engine_upgrade.Config.t
+    -> ?allow_seated_engine_upgrade:bool
     -> ?seed_generator:(unit -> int)
     -> unit
     -> t

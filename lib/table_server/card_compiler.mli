@@ -13,8 +13,13 @@ type compile_request =
   ; rulings : string list
   }
 
+type ir_source =
+  | Fast_path
+  | Llm_ir of Yojson.Safe.t
+
 type compile_outcome =
   { card_name : string
+  ; source_card : Card_ref.t
   ; catalog_entry : Quadrille_core.Catalog.Entry.t option
   ; rules_def : Quadrille_rules.Cr_card_dsl.Card_def.t option
   ; rules_status :
@@ -26,6 +31,7 @@ type compile_outcome =
       ]
   ; summary : string
   ; sexp_preview : string option
+  ; ir_source : ir_source option
   ; warnings : string list
   }
 

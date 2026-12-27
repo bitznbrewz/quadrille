@@ -575,10 +575,10 @@ let run_hybrid_remote_stage_3
       ?(max_turns = 16)
       ?(decision_timeout = Time_ns.Span.of_sec 120.0)
       ?spark_host
-      ?(spark_port = 8000)
-      ?(model = "inkling-2-mini")
-      ?(thinking_t1 = 48)
-      ?(thinking_t2 = 128)
+      ?(spark_port = Openai_agent.Endpoint_config.default_port)
+      ?(model = Openai_agent.Endpoint_config.default_model)
+      ?thinking_t1
+      ?thinking_t2
       ?(use_json_object = false)
       ?benchmark_pod_path
       ?on_listening
@@ -611,23 +611,13 @@ let run_hybrid_remote_stage_3
           match spark_host with
           | None -> Heuristic_agent.create ~persona ()
           | Some host ->
-            let tier_1 =
-              Openai_agent.Endpoint_config.sparky_flare_default
+            let tier_1, tier_2 =
+              Openai_agent.Endpoint_config.sparky_flare_tier_pair
                 ~host
                 ~port:spark_port
                 ~model
-                ~thinking_token_budget:thinking_t1
-                ~max_tokens:(thinking_t1 + 320)
-                ~use_json_object
-                ()
-            in
-            let tier_2 =
-              Openai_agent.Endpoint_config.sparky_flare_default
-                ~host
-                ~port:spark_port
-                ~model
-                ~thinking_token_budget:thinking_t2
-                ~max_tokens:(thinking_t2 + 384)
+                ?thinking_t1
+                ?thinking_t2
                 ~use_json_object
                 ()
             in

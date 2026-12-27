@@ -61,19 +61,19 @@ python3 tools/verify_guild_decks.py --write-pod /tmp/quadrille-guilds.json
 opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
   -pod-file /tmp/quadrille-guilds.json -n 4 -max-turns 50 -verify-replays
 
-# Run a live 4-player Commander game with local LLM pilots (e.g., Sparky Flare)
-# Defaults: strict json_schema mode, -thinking-t1 48, -thinking-t2 128 (pass -use-json-object to opt out)
+# Run a live 4-player Commander game with local TensorFold LLM pilots
+# Defaults: strict json_schema mode, reasoning_effort "none" (T1) / "low" (T2) (pass -use-json-object to opt out)
 opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
   -n 1 -seed 2026 -max-turns 14 \
   -pod-file data/playgroup_pod.json \
-  -spark-host 127.0.0.1 -spark-port 8000 -model inkling-2-mini \
+  -spark-host 127.0.0.1 -spark-port 18655 -model NemoChonk-Nano-95B-A7B-Preview \
   -live -save-replay game.replay.sexp
 
-# Run 4 concurrent pods in parallel against Sparky Flare (max_concurrency: 16)
+# Run 4 concurrent pods in parallel against TensorFold
 opam exec --switch=oxcaml -- dune exec quadrille -- pod sim \
   -n 4 -concurrency 4 -seed 2026 -max-turns 14 \
   -pod-file data/playgroup_pod.json \
-  -spark-host 127.0.0.1 -spark-port 8000 -model inkling-2-mini
+  -spark-host 127.0.0.1 -spark-port 18655 -model NemoChonk-Nano-95B-A7B-Preview
 
 # Replay a saved deterministic Sexp event log (with hidden draws & private bluff plans revealed)
 opam exec --switch=oxcaml -- dune exec quadrille -- pod replay game.replay.sexp -reveal-private
@@ -116,9 +116,9 @@ Card coverage measures which definitions are implemented. It cannot establish th
 
 #### Connecting to a model
 
-Table and the optional Flare preset default to `127.0.0.1:8000`. Pod simulations use heuristics unless a model host is supplied. Use plain HTTP only for keyless Flare on loopback. On a separate machine, keep Flare bound to loopback and use [SSH forwarding](docs/SPARK_GUIDE.md) or a trusted HTTPS endpoint. Remove stale LAN overrides from startup scripts. For remote TLS use a bare host and port such as `-spark-host models.example.com -spark-port 443` (`SPARK_HOST` and `SPARK_PORT` also work for Table). Choose a provider you trust with deck and game data.
+Table and the default OpenAI-compatible preset target `127.0.0.1:18655` with model `NemoChonk-Nano-95B-A7B-Preview` (TensorFold). Pod simulations use heuristics unless a model host is supplied. The OCaml clients require verified HTTPS off loopback and whenever an API key is supplied; for a trusted home LAN model server (literal RFC 1918, Tailscale CGNAT `100.64.0.0/10`, or loopback IPs only—never DNS hostnames, link-local `169.254.0.0/16`, or public IPs), pass the CLI-only `-allow-lan-http` flag alongside `-spark-api-key-file` (a `chmod 600` file). For remote TLS use a bare host and port such as `-spark-host models.example.com -spark-port 443` (`SPARK_HOST` and `SPARK_PORT` also work for Table). Choose a provider you trust with deck and game data.
 
-The OCaml clients require verified HTTPS off loopback and whenever the caller supplies an API key. The Table server does not automatically read model keys from the environment. For the Python compiler, supply the **name** of a secret-manager-provided environment variable when a key is needed, for example `--base-url https://models.example.com/v1 --api-key-env QUADRILLE_MODEL_KEY`. Inline `--api-key`, URL credentials, redirects and remote HTTP are rejected. Fix trust-chain or hostname failures at the endpoint.
+To enable the lobby's **"Request Engine Upgrade"** button (escalating Scryfall-verified unsupported cards to a T3 Code webhook), pass both `-t3-webhook-url-file` (HTTPS URL) and `-t3-webhook-secret-file` (HMAC-SHA256 signing secret, both `chmod 600`), plus an explicit client-authorization flag: `-allow-seated-engine-upgrade` in standard mode, or `-allow-playtest-engine-upgrade` in `-playtest-invite-file` mode. For the Python compiler, supply the **name** of a secret-manager-provided environment variable when a key is needed, for example `--base-url https://models.example.com/v1 --api-key-env QUADRILLE_MODEL_KEY`. Inline `--api-key`, URL credentials, redirects and remote HTTP are rejected. Fix trust-chain or hostname failures at the endpoint.
 
 ### Monte Carlo Goldfish Simulator (`quadrille goldfish`)
 

@@ -13,6 +13,7 @@ module Rules_deck = Rules_deck
 module Rules_log = Rules_log
 module Rules_session = Rules_session
 module Card_compiler = Card_compiler
+module Engine_upgrade = Engine_upgrade
 module Refine_api = Refine_api
 module Room = Room
 
@@ -48,6 +49,9 @@ val start
   -> ?presets:Bot_decks.Preset.t list
   -> ?catalog_path:string
   -> ?custom_card_compiler:Card_compiler.custom_compiler
+  -> ?engine_upgrade_config:Engine_upgrade.Config.t
+  -> ?allow_seated_engine_upgrade:bool
+  -> ?allow_playtest_engine_upgrade:bool
   -> unit
   -> t Deferred.t
 

@@ -52,6 +52,8 @@ module Manager = struct
     ?presets
     ?catalog_path
     ?custom_card_compiler
+    ?engine_upgrade_config
+    ?(allow_seated_engine_upgrade = false)
     ?(seed_generator = generate_seed)
     ()
     =
@@ -59,6 +61,8 @@ module Manager = struct
     ensure_dir rooms_dir;
     let catalog_overlay_path = Filename.concat data_dir "catalog_overlay.sexp" in
     let cr_dsl_overlay_path = Filename.concat data_dir "cr_dsl_overlay.sexp" in
+    let cr_dsl_overlay_meta_path = Filename.concat data_dir "cr_dsl_overlay.meta.json" in
+    let cr_dsl_ir_cache_path = Filename.concat data_dir "cr_dsl_ir_cache.json" in
     let presets =
       Option.value_or_thunk presets ~default:(fun () -> Bot_decks.load_presets ())
     in
@@ -74,17 +78,31 @@ module Manager = struct
     let catalog_overlay_entries = load_catalog_overlay catalog_overlay_path in
     Map.iter catalog_overlay_entries ~f:(fun entry ->
       Quadrille_core.Catalog.add bracket_catalog entry);
-    let cr_dsl_overlay = load_cr_dsl_overlay cr_dsl_overlay_path in
+    let cr_dsl_ir_generation, cr_dsl_ir_cache, quarantined_ir_keys =
+      load_cr_dsl_ir_cache cr_dsl_ir_cache_path
+    in
+    let cr_dsl_overlay =
+      load_cr_dsl_overlay
+        ~ir_cache:cr_dsl_ir_cache
+        ~ir_generation:cr_dsl_ir_generation
+        ~quarantined_ir_keys
+        ~meta_path:cr_dsl_overlay_meta_path
+        cr_dsl_overlay_path
+    in
     let card_compiler =
       Card_compiler.create ~sparky_config ?custom_compiler:custom_card_compiler ()
     in
+    let engine_upgrade = Engine_upgrade.create ?config:engine_upgrade_config () in
     { data_dir
     ; rooms_dir
     ; catalog_overlay_path
     ; cr_dsl_overlay_path
+    ; cr_dsl_overlay_meta_path
+    ; cr_dsl_ir_cache_path
     ; scryfall
     ; sparky_config
     ; allow_spark_host_override
+    ; allow_seated_engine_upgrade
     ; bot_think_delay
     ; presets
     ; preset_summaries
@@ -97,7 +115,12 @@ module Manager = struct
     ; bracket_catalog
     ; catalog_overlay_entries
     ; cr_dsl_overlay
+    ; cr_dsl_ir_cache
+    ; cr_dsl_ir_generation
+    ; last_compile_failures = String.Table.create ()
+    ; last_compile_failure_order = Queue.create ()
     ; card_compiler
+    ; engine_upgrade
     ; overlay_save_sequencer = Throttle.Sequencer.create ~continue_on_error:true ()
     ; seed_generator
     }

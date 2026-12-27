@@ -195,14 +195,23 @@ type room =
   ; mutable pending_archive_before_compaction : bool
   }
 
+type cr_dsl_ir_entry =
+  { card : Card_ref.t
+  ; source : Card_compiler.ir_source
+  ; effective_coverage : Quadrille_rules.Cr_card_dsl.Coverage_tier.t option
+  }
+
 type manager_state =
   { data_dir : string
   ; rooms_dir : string
   ; catalog_overlay_path : string
   ; cr_dsl_overlay_path : string
+  ; cr_dsl_overlay_meta_path : string
+  ; cr_dsl_ir_cache_path : string
   ; scryfall : Scryfall.t
   ; sparky_config : Bot_seat.Sparky_config.t
   ; allow_spark_host_override : bool
+  ; allow_seated_engine_upgrade : bool
   ; bot_think_delay : Time_ns.Span.t
   ; presets : Bot_decks.Preset.t list
   ; preset_summaries : Protocol.Bot_preset_deck.t list
@@ -215,7 +224,12 @@ type manager_state =
   ; bracket_catalog : Quadrille_core.Catalog.t
   ; mutable catalog_overlay_entries : Quadrille_core.Catalog.Entry.t String.Map.t
   ; mutable cr_dsl_overlay : Quadrille_rules.Cr_card_dsl.Card_def.t String.Map.t
+  ; mutable cr_dsl_ir_cache : cr_dsl_ir_entry String.Map.t
+  ; mutable cr_dsl_ir_generation : int
+  ; last_compile_failures : (int * Engine_upgrade.Diagnostic.t) String.Table.t
+  ; last_compile_failure_order : string Queue.t
   ; card_compiler : Card_compiler.t
+  ; engine_upgrade : Engine_upgrade.t
   ; overlay_save_sequencer : unit Throttle.Sequencer.t
   ; seed_generator : unit -> int
   }
@@ -241,6 +255,29 @@ let can_manage_bots (room : room) (client : client_conn) =
   match client.viewer with
   | Viewer.Seat _ -> true
   | Viewer.Spectator -> not (has_non_bot_seated_player room)
+;;
+
+let is_bot_seat_in_room (room : room) (seat : Seat.t) : bool =
+  Hashtbl.mem room.bots seat
+  || (seat >= 0 && seat < 4 && Option.is_some room.rules_lobby_bots.(seat))
+;;
+
+let can_viewer_request_engine_upgrade
+      (t : manager_state)
+      (room : room)
+      ~(viewer : Viewer.t)
+      ~(target_seat : Seat.t)
+  : bool
+  =
+  Engine_upgrade.is_configured t.engine_upgrade
+  && t.allow_seated_engine_upgrade
+  && target_seat >= 0
+  && target_seat < Array.length room.last_imported_decks
+  &&
+  match viewer with
+  | Viewer.Spectator -> false
+  | Viewer.Seat actor ->
+    Int.equal target_seat actor || is_bot_seat_in_room room target_seat
 ;;
 
 let close_room (room : room) =

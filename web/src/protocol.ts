@@ -652,6 +652,13 @@ export type ClientMsg =
         target_seat?: Seat | null;
       },
     ]
+  | [
+      'Request_engine_upgrade',
+      {
+        seq: number;
+        target_seat?: Seat | null;
+      },
+    ]
   | ['Reset_to_rules_lobby', { seq: number }]
   | ['Ping', { ts: number }];
 
@@ -695,6 +702,8 @@ export interface DeckCoverageSummary {
   missing_rules_cards: string[];
   partial_rules_cards: [string, string][];
   sparky_configured: boolean;
+  upgrade_webhook_configured?: boolean;
+  upgrade_requested_cards?: string[];
 }
 
 export type CompiledRulesStatus =
@@ -811,6 +820,16 @@ export type ServerMsg =
         updated_bracket?: DeckBracketSummary | null;
         updated_coverage?: DeckCoverageSummary | null;
         warnings: string[];
+      },
+    ]
+  | [
+      'Engine_upgrade_result',
+      {
+        seq: number;
+        submitted_cards: string[];
+        already_requested_cards: string[];
+        message: string;
+        updated_coverage?: DeckCoverageSummary | null;
       },
     ]
   | ['Error', { seq: number | null; message: string }]
