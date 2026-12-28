@@ -2846,6 +2846,7 @@ let restore
       })
   in
   let restore_with_encoding
+        ?(legacy_pre_track_b = false)
         (encoding : Quadrille_pod.Replay_journal.Face_down_id_encoding.t)
     =
     match%bind
@@ -2882,6 +2883,7 @@ let restore
            Some `Pre_redacted
          | Disjoint_public_ids -> Some `Ba0d59a
          | Disjoint_public_ids_v2 -> None);
+      Cr_engine.Inspect.set_legacy_pre_track_b_rules session.engine legacy_pre_track_b;
       let public_face_down_ids =
         match encoding with
         | Physical_legacy -> false
@@ -2959,12 +2961,17 @@ let restore
        (match%bind restore_with_encoding Disjoint_public_ids_v1 with
         | Ok _ as ok -> return ok
         | Error _ ->
-          (match%bind restore_with_encoding Physical_legacy with
-           | Ok _ as ok -> return ok
-           | Error _ ->
-             (match%map restore_with_encoding Shared_card_allocator with
-              | Ok _ as ok -> ok
-              | Error _ -> Error first_err))))
+           (match%bind restore_with_encoding Physical_legacy with
+            | Ok _ as ok -> return ok
+            | Error _ ->
+              (match%bind restore_with_encoding Shared_card_allocator with
+               | Ok _ as ok -> return ok
+               | Error _ ->
+                 (match%map
+                    restore_with_encoding ~legacy_pre_track_b:true Physical_legacy
+                  with
+                  | Ok _ as ok -> ok
+                  | Error _ -> Error first_err)))))
 ;;
 
 let verify_replay_journal ?check_invariants journal =

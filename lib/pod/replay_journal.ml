@@ -570,6 +570,7 @@ let apply_recorded_step
 
 let verify_with_encoding
       ?(check_invariants = true)
+      ?(legacy_pre_track_b = false)
       (encoding : Face_down_id_encoding.t)
       (journal : t)
   : (Verify_report.t, string) Result.t
@@ -605,6 +606,7 @@ let verify_with_encoding
       | Disjoint_public_ids_v2 -> None
     in
     Cr_engine.Inspect.set_record_legacy_summaries engine legacy_summary_mode;
+    Cr_engine.Inspect.set_legacy_pre_track_b_rules engine legacy_pre_track_b;
     let public_face_down_ids =
       match encoding with
       | Physical_legacy -> false
@@ -774,15 +776,26 @@ let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) 
     if journal.public_face_down_ids
     then verify_with_encoding ~check_invariants Disjoint_public_ids_v1 journal
     else (
-      (* Unversioned journals may come from pre-#09 physical combat IDs OR from the
-         intermediate shared next_card_id public-alias allocator. Try physical-legacy
-         first, and fall back to Shared_card_allocator if needed. *)
+      (* Unversioned journals may come from pre-#09 physical combat IDs (either with
+         current card defs or pre-Track-B historical card defs) OR from the intermediate
+         shared next_card_id public-alias allocator. Try physical-legacy first, then
+         Shared_card_allocator, then pre-Track-B historical card defs (Review #11 P1 #1,
+         P2 #5). *)
       match verify_with_encoding ~check_invariants Physical_legacy journal with
       | Ok _ as ok -> ok
       | Error first_err ->
         (match verify_with_encoding ~check_invariants Shared_card_allocator journal with
          | Ok _ as ok -> ok
-         | Error _ -> Error first_err))
+         | Error _ ->
+           (match
+              verify_with_encoding
+                ~check_invariants
+                ~legacy_pre_track_b:true
+                Physical_legacy
+                journal
+            with
+            | Ok _ as ok -> ok
+            | Error _ -> Error first_err)))
 ;;
 
 module Loaded_file = struct

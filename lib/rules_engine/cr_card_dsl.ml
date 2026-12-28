@@ -114,13 +114,88 @@ let lookup_in_extra (extra_defs : Card_def.t String.Map.t) (name : string)
           | None -> Map.find extra_defs front)))
 ;;
 
-let lookup_by_name ?extra_defs (name : string) : Card_def.t option =
-  match lookup_builtin_by_name name with
+let legacy_pre_track_b_map : Card_def.t String.Map.t Lazy.t =
+  lazy
+    (let patch name ~f acc =
+       match lookup_builtin_by_name name with
+       | None -> acc
+       | Some def -> Map.set acc ~key:(normalize_name name) ~data:(f def)
+     in
+     String.Map.empty
+     |> patch "Exemplar of Light" ~f:(fun def ->
+          { def with
+            triggers =
+              List.map def.triggers ~f:(fun tr ->
+                match tr.event with
+                | Trigger_event.Counter_added (Self, Some Plus_one) ->
+                  { tr with event = Trigger_event.Counter_added (Self, None) }
+                | _ -> tr)
+          })
+     |> patch "Kambal, Consul of Allocation" ~f:(fun def ->
+          { def with
+            triggers =
+              List.map def.triggers ~f:(fun tr ->
+                match tr.body with
+                | Effect.Core
+                    (Core_effect.Sequence
+                       [ Core_effect.Lose_life (Each Affected_player, Const 2)
+                       ; Core_effect.Gain_life (Controller, Const 2)
+                       ]) ->
+                  { tr with
+                    body =
+                      Effect.Core
+                        (Core_effect.Sequence
+                           [ Core_effect.Lose_life (Each Affected_player, Const 2)
+                           ; Core_effect.Gain_life (Controller, Previous_count)
+                           ])
+                  }
+                | _ -> tr)
+          })
+     |> patch "The Council of Four" ~f:(fun def ->
+          { def with
+            triggers =
+              List.map def.triggers ~f:(fun tr ->
+                match tr.event with
+                | Trigger_event.Cast_spell
+                    ({ caster = Active_player; nth_this_turn = Some 2; _ } as cs) ->
+                  { tr with event = Trigger_event.Cast_spell { cs with caster = Any } }
+                | _ -> tr)
+          })
+     |> patch "Sink into Stupor" ~f:(fun def ->
+          { def with
+            spell =
+              (match def.spell with
+               | Spell.Resolve
+                   (Effect.Core
+                      (Core_effect.Move_object
+                         (Bounce
+                            (`Spell_or_permanent (Controlled_by Opponent, perm_filter)))))
+                 ->
+                 Spell.Resolve
+                   (Effect.Core
+                      (Core_effect.Move_object
+                         (Bounce (`Spell_or_permanent (Any, perm_filter)))))
+               | other -> other)
+          }))
+;;
+
+let lookup_by_name ?(legacy_pre_track_b = false) ?extra_defs (name : string)
+  : Card_def.t option
+  =
+  let legacy_hit =
+    if legacy_pre_track_b
+    then lookup_in_extra (Lazy.force legacy_pre_track_b_map) name
+    else None
+  in
+  match legacy_hit with
   | Some _ as hit -> hit
   | None ->
-    (match extra_defs with
-     | None -> None
-     | Some extra -> lookup_in_extra extra name)
+    (match lookup_builtin_by_name name with
+     | Some _ as hit -> hit
+     | None ->
+       (match extra_defs with
+        | None -> None
+        | Some extra -> lookup_in_extra extra name))
 ;;
 
 let lookup_modal_land_face (name : string) : Face_def.land_face option =
@@ -293,8 +368,8 @@ let resolve ?extra_defs (oracle : Card.Oracle_card.t) : Resolution.t =
 
 (* Gameplay also looks up generated objects and alternate faces. These are
    deliberately not registered as independent cards for deck admission. *)
-let lookup ?extra_defs (oracle : Card.Oracle_card.t) =
-  match lookup_by_name ?extra_defs oracle.name with
+let lookup ?(legacy_pre_track_b = false) ?extra_defs (oracle : Card.Oracle_card.t) =
+  match lookup_by_name ~legacy_pre_track_b ?extra_defs oracle.name with
   | Some def -> Card_def.with_spell_subtypes def
   | None ->
     (match List.find companion_faces ~f:(fun def -> String.equal def.name oracle.name) with
@@ -310,14 +385,14 @@ let lookup ?extra_defs (oracle : Card.Oracle_card.t) =
        Option.value_or_thunk compiled_face ~default:(fun () -> fallback_def oracle))
 ;;
 
-let rules_for_face ~extra_defs face =
+let rules_for_face ?(legacy_pre_track_b = false) ~extra_defs face =
   let module Printed = Printed_characteristics.For_layers_and_view in
   match Printed.reverse_of face, Printed.token_text face with
   | Some front, _ ->
-    (match lookup_by_name ~extra_defs front with
+    (match lookup_by_name ~legacy_pre_track_b ~extra_defs front with
      | Some { faces = Transforming back; coverage; _ } -> Card_def.transformed_side ~coverage back
      | _ -> invalid_arg "Missing rules for the front of a transformed card")
-  | None, None -> lookup ~extra_defs (Printed.to_oracle face)
+  | None, None -> lookup ~legacy_pre_track_b ~extra_defs (Printed.to_oracle face)
   | None, Some (keywords, abilities) ->
     let def =
       base_def

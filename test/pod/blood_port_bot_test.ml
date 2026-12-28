@@ -1861,5 +1861,166 @@ let%test_unit "Astra Review #3 bot & replay regressions: P1 #5 (Shared_card_allo
     }
   in
   assert (Result.is_ok (Replay_journal.verify ~check_invariants:true j_pong_v1));
-  assert (Result.is_ok (Replay_journal.verify ~check_invariants:true j_pong_ba0d59a))
+  assert (Result.is_ok (Replay_journal.verify ~check_invariants:true j_pong_ba0d59a));
+  (* Review #11 P1 #1 & P2 #5: Unversioned pre-Track-B journals using historical Kambal
+     ("Drained Seat_X for 2") and historical Sink into Stupor (targeting own spell) verify
+     cleanly via legacy_pre_track_b_defs, while versioned Disjoint_public_ids_v2 journals
+     strictly enforce current Track B rules. *)
+  let legacy_decks =
+    let scrubland : Card.Oracle_card.t =
+      { name = "Command Tower"
+      ; mana_cost = Card.Mana_cost.zero
+      ; types = [ Land ]
+      ; is_legendary = false
+      ; color_identity = []
+      ; oracle_text = "{T}: Add one mana of any color in your commander's color identity."
+      ; power = None
+      ; toughness = None
+      ; keywords = []
+      ; effect_spec = Basic_or_dual_land [ W; B ]
+      }
+    in
+    let opt_card : Card.Oracle_card.t =
+      { name = "Opt"
+      ; mana_cost = Card.Mana_cost.make [ U ]
+      ; types = [ Instant ]
+      ; is_legendary = false
+      ; color_identity = [ U ]
+      ; oracle_text = "Scry 1. Draw a card."
+      ; power = None
+      ; toughness = None
+      ; keywords = []
+      ; effect_spec = External
+      }
+    in
+    let kambal_card : Card.Oracle_card.t =
+      { name = "Kambal, Consul of Allocation"
+      ; mana_cost = Card.Mana_cost.make ~generic:1 [ W; B ]
+      ; types = [ Creature ]
+      ; is_legendary = true
+      ; color_identity = [ W; B ]
+      ; oracle_text =
+          "Whenever an opponent casts a noncreature spell, that player loses 2 life and \
+           you gain 2 life."
+      ; power = Some 2
+      ; toughness = Some 3
+      ; keywords = []
+      ; effect_spec = External
+      }
+    in
+    let d0 : Deck.t =
+      { name = "OptCaster"
+      ; commander = zedruu_cmd
+      ; partner = None
+      ; mainboard =
+          List.init 50 ~f:(fun _ -> island) @ List.init 49 ~f:(fun _ -> opt_card)
+      ; attractions = []
+      ; wishboard = []
+      ; primer = ""
+      }
+    in
+    let d1 : Deck.t =
+      { name = "KambalPlayer"
+      ; commander = kambal_card
+      ; partner = None
+      ; mainboard = List.init 99 ~f:(fun _ -> scrubland)
+      ; attractions = []
+      ; wishboard = []
+      ; primer = ""
+      }
+    in
+    [ Seat.Seat_0, d0; Seat.Seat_1, d1 ]
+  in
+  let leg_eng =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 79155)
+      ~seed:79155
+      ~max_turns:8
+      ~enable_talk:false
+      ~opening_mulligans:false
+      ~decks:legacy_decks
+      ()
+    |> Result.ok_or_failwith
+  in
+  Cr_engine.Inspect.set_legacy_pre_track_b_rules leg_eng true;
+  let leg_rec =
+    Replay_journal.Recorder.create
+      ~game_id:(Ids.Game_id.of_int 79155)
+      ~seed:79155
+      ~max_turns:8
+      ~enable_talk:false
+      ~opening_mulligans:false
+      ~decks:legacy_decks
+      ()
+  in
+  (* Play enough turns for Seat_1 to cast Kambal and Seat_0 to cast Opt -> triggers
+     historical "Drained Seat_0 for 2" summary. *)
+  let saw_legacy_drain = ref false in
+  let rec run_leg steps =
+    if steps >= 800 || !saw_legacy_drain
+    then ()
+    else (
+      match Cr_engine.advance leg_eng with
+      | Finished _ | Needs_talk _ -> ()
+      | Needs_decision { seat; prompt; _ } ->
+        let action =
+          match prompt with
+          | Priority legal_choices ->
+            let find_idx pred =
+              List.find_mapi legal_choices ~f:(fun i c -> Option.some_if (pred c) i)
+            in
+            let kambal_on_board =
+              List.exists (Cr_engine.Inspect.battlefield leg_eng) ~f:(fun o ->
+                Seat.equal o.controller Seat_1
+                && String.is_substring
+                     (Cr_types.Cr_object.physical_name o)
+                     ~substring:"Kambal")
+            in
+            (match
+               find_idx (function
+                 | Action.Legal_choice.Play_land _ -> true
+                 | _ -> false)
+             with
+             | Some i -> Action.Choose_legal_index { index = i; mana_constraint = None }
+             | None ->
+               (match
+                  find_idx (function
+                    | Cast_spell { card_name; _ } ->
+                      String.is_substring card_name ~substring:"Kambal"
+                      || (kambal_on_board
+                          && String.is_substring card_name ~substring:"Opt")
+                    | _ -> false)
+                with
+                | Some i -> Choose_legal_index { index = i; mana_constraint = None }
+                | None -> Pass { standing_yield = None }))
+          | _ -> Cr_engine.fallback_action leg_eng prompt
+        in
+        let ok = Result.is_ok (Cr_engine.apply_action leg_eng seat action) in
+        Replay_journal.Recorder.record_action leg_rec ~seat ~action ~expected_ok:ok;
+        assert ok;
+        if List.exists (Cr_engine.events leg_eng) ~f:(fun (ev : Event.t) ->
+             match ev.payload with
+             | Stack_resolved { effect_summary; _ } ->
+               String.is_prefix effect_summary ~prefix:"Drained Seat_"
+             | _ -> false)
+        then saw_legacy_drain := true;
+        run_leg (steps + 1))
+  in
+  run_leg 0;
+  assert !saw_legacy_drain;
+  let leg_j_base =
+    Replay_journal.Recorder.finalize ~events:(Cr_engine.events leg_eng) leg_rec
+  in
+  let j_pre_track_b =
+    { leg_j_base with public_face_down_ids = false; face_down_id_encoding = None }
+  in
+  let j_v2_strict =
+    { leg_j_base with
+      public_face_down_ids = true
+    ; face_down_id_encoding =
+        Some Replay_journal.Face_down_id_encoding.Disjoint_public_ids_v2
+    }
+  in
+  assert (Result.is_ok (Replay_journal.verify ~check_invariants:true j_pre_track_b));
+  assert (Result.is_error (Replay_journal.verify ~check_invariants:true j_v2_strict))
 ;;

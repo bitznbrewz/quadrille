@@ -124,6 +124,7 @@ module Inspect : sig
     -> unit
 
   val set_record_legacy_summaries : t -> [ `Pre_redacted | `Ba0d59a ] option -> unit
+  val set_legacy_pre_track_b_rules : t -> bool -> unit
   val legacy_summary_overrides : t -> string Ids.Event_seq.Map.t
 
   val combat_attackers : t -> (Ids.Card_instance_id.t * Seat.t) list

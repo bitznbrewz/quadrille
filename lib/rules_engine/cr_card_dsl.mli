@@ -1073,12 +1073,24 @@ end
     [Deck_support] to run the engine validator before admission. *)
 val resolve : ?extra_defs:Card_def.t String.Map.t -> Card.Oracle_card.t -> Resolution.t
 
-val lookup : ?extra_defs:Card_def.t String.Map.t -> Card.Oracle_card.t -> Card_def.t
+val lookup
+  :  ?legacy_pre_track_b:bool
+  -> ?extra_defs:Card_def.t String.Map.t
+  -> Card.Oracle_card.t
+  -> Card_def.t
 
 (** Includes the intrinsic text of a generated token, independent of its name. *)
-val rules_for_face : extra_defs:Card_def.t String.Map.t -> Printed_characteristics.t -> Card_def.t
+val rules_for_face
+  :  ?legacy_pre_track_b:bool
+  -> extra_defs:Card_def.t String.Map.t
+  -> Printed_characteristics.t
+  -> Card_def.t
 
-val lookup_by_name : ?extra_defs:Card_def.t String.Map.t -> string -> Card_def.t option
+val lookup_by_name
+  :  ?legacy_pre_track_b:bool
+  -> ?extra_defs:Card_def.t String.Map.t
+  -> string
+  -> Card_def.t option
 val lookup_modal_land_face : string -> Face_def.land_face option
 val uses_wishboard : string -> bool
 val has_builtin : string -> bool

@@ -1104,6 +1104,7 @@ type t =
       [@sexp_drop_if Option.is_none]
   ; mutable legacy_summary_overrides : string Ids.Event_seq.Map.t
       [@sexp_drop_if Map.is_empty]
+  ; mutable legacy_pre_track_b_rules : bool [@sexp_drop_if not]
   ; mutable extra_turns : Seat.t list
   ; mutable combats_started : int
   ; mutable extra_combats : pending_trigger option list
@@ -1354,7 +1355,9 @@ let is_bearer t (obj : Cr_object.t) =
   Option.exists (player t obj.controller).ring_bearer ~f:(fun (id, timestamp) ->
     Ids.Card_instance_id.equal obj.id id && Timestamp.equal obj.timestamp timestamp)
 ;;
-let lookup_def t oracle = Dsl.lookup ~extra_defs:t.extra_defs oracle
+let lookup_def t oracle =
+  Dsl.lookup ~legacy_pre_track_b:t.legacy_pre_track_b_rules ~extra_defs:t.extra_defs oracle
+;;
 
 (* Protocol cards encode a planeswalker as an artifact or enchantment. *)
 let track_source (obj : Cr_object.t) =

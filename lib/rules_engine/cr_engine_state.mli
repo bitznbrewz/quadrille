@@ -1047,6 +1047,7 @@ type t =
       [ `Disjoint_all | `Disjoint_no_foretell | `Shared_card_no_foretell ]
   ; mutable record_legacy_summaries : [ `Pre_redacted | `Ba0d59a ] option
   ; mutable legacy_summary_overrides : string Ids.Event_seq.Map.t
+  ; mutable legacy_pre_track_b_rules : bool
   ; mutable extra_turns : Seat.t list
   ; mutable combats_started : int
   ; mutable extra_combats : pending_trigger option list

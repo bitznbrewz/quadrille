@@ -914,7 +914,7 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
           | Scale (_, X), Some x -> sprintf "%s (X=%d): drained %d total life" source_name x lost
           | _ -> sprintf "Drained %d total life" lost)
        | ( Lose_life (Each Affected_player, Const n)
-         , [ Gain_life (Controller, (Previous_count | Const _)) ] ) ->
+         , [ Gain_life (Controller, Previous_count) ] ) ->
          set_returned_legacy_summary t None;
          Option.value_map affected_seat ~default:source_name ~f:(fun seat ->
            sprintf "Drained %s for %d" (Seat.to_string seat) n)
@@ -2515,10 +2515,23 @@ and effect_step t (ctx : F.context) (step : F.step) =
       in
       moves t ~top:false Library (shuffle_ids t.rng remaining)
     | Record_cards ids ->
+      let gy_world = lazy (filter_world t (evaluate_battlefield t)) in
+      let eval_obj (obj : Cr_object.t) =
+        if Zone.equal obj.zone Graveyard
+        then (
+          let raw_ev = Cr_layers.outside_battlefield ~extra_defs:t.extra_defs obj in
+          match Dsl.Static_def.self_cda_pt (active_rules t raw_ev).statics with
+          | None -> raw_ev
+          | Some _ ->
+            (match (Lazy.force gy_world).graveyard_entry obj.owner obj.id with
+             | Some (_, resolved_ev) -> resolved_ev
+             | None -> raw_ev))
+        else characteristics t obj
+      in
       let objects =
         List.map ids ~f:(fun id ->
           let obj = obj_exn t id in
-          obj, characteristics t obj)
+          obj, eval_obj obj)
       in
       let mana_value = List.sum (module Int) objects ~f:(fun (_, ev) -> ev.mana_value) in
       record t ~objects ~mana_value (List.length ids)
@@ -2529,8 +2542,21 @@ and effect_step t (ctx : F.context) (step : F.step) =
     | Collect_players { remaining = []; picks; count; task = Select task } ->
       let decliners = List.filter_map (List.rev picks) ~f:(fun (s, ids) ->
         Option.some_if (List.is_empty ids) s) in
+      let gy_world = lazy (filter_world t (evaluate_battlefield t)) in
+      let eval_obj (obj : Cr_object.t) =
+        if Zone.equal obj.zone Graveyard
+        then (
+          let raw_ev = Cr_layers.outside_battlefield ~extra_defs:t.extra_defs obj in
+          match Dsl.Static_def.self_cda_pt (active_rules t raw_ev).statics with
+          | None -> raw_ev
+          | Some _ ->
+            (match (Lazy.force gy_world).graveyard_entry obj.owner obj.id with
+             | Some (_, resolved_ev) -> resolved_ev
+             | None -> raw_ev))
+        else characteristics t obj
+      in
       let objects = List.concat_map (List.rev picks) ~f:(fun (_, ids) ->
-        List.map ids ~f:(fun id -> let obj = obj_exn t id in obj, characteristics t obj)) in
+        List.map ids ~f:(fun id -> let obj = obj_exn t id in obj, eval_obj obj)) in
       record t ~decliners ~objects count;
       (* CR 101.4. Don't expose a private discard until every player
          has decided. Sacrifices are simultaneous too. *)

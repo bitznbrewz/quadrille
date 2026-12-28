@@ -143,7 +143,12 @@ let rec filter_world_for_bf t ~bf_lazy : Eval_filter.world =
       entries
       ~init:String.Set.empty
       ~f:(fun acc (_, (ev : Evaluated_characteristics.t)) ->
-        let def = Dsl.rules_for_face ~extra_defs:t.extra_defs ev.face in
+        let def =
+          Dsl.rules_for_face
+            ~legacy_pre_track_b:t.legacy_pre_track_b_rules
+            ~extra_defs:t.extra_defs
+            ev.face
+        in
         match Dsl.Static_def.self_cda_pt def.statics with
         | Some _ -> Set.add acc ev.name
         | None -> acc)
@@ -153,7 +158,12 @@ let rec filter_world_for_bf t ~bf_lazy : Eval_filter.world =
     let seat_changed = ref false in
     let next_entries =
       List.map entries ~f:(fun ((obj : Cr_object.t), (ev : Evaluated_characteristics.t)) ->
-        let def = Dsl.rules_for_face ~extra_defs:t.extra_defs ev.face in
+        let def =
+          Dsl.rules_for_face
+            ~legacy_pre_track_b:t.legacy_pre_track_b_rules
+            ~extra_defs:t.extra_defs
+            ev.face
+        in
         let updated =
           List.fold def.statics ~init:ev ~f:(fun acc static_def ->
             match continuous_grant_of_static static_def with
@@ -244,16 +254,53 @@ let rec filter_world_for_bf t ~bf_lazy : Eval_filter.world =
          if not !changed
          then !cur
          else (
-           (* Non-convergent cycle present: keep stabilized seats at their converged
-              values and evaluate each oscillating seat under its own deterministic
-              seat-local budget [per_seat_distinct.(idx) + 1]. *)
-           let converged = !cur in
-           Array.mapi raw_arr ~f:(fun idx raw_entries ->
-             if not last_seat_changed.(idx)
-             then converged.(idx)
+           (* Non-convergent cycle present: run an observation window to distinguish
+              provably stabilized cards (including cross-seat acyclic chains such as
+              A0 -> B1 -> C0) from truly oscillating cards. Keep every stabilized card
+              at its converged value, and evaluate only the oscillating cards of each
+              seat under that seat's own deterministic budget
+              [unstable_distinct + 1] (Review #11 P2 #3). *)
+           let unstable = ref Ids.Card_instance_id.Set.empty in
+           let obs_cur = ref !cur in
+           for _ = 1 to max_iters do
+             let prev_arr = !obs_cur in
+             let prev_world = make_world ~graveyard:(fun s -> prev_arr.(Seat.to_int s)) in
+             let next_arr =
+               Array.mapi prev_arr ~f:(fun idx entries ->
+                 if per_seat_distinct.(idx) = 0
+                 then entries
+                 else (
+                   let next_entries, _ = step_entries ~world:prev_world entries in
+                   List.iter2_exn entries next_entries ~f:(fun (obj, ev1) (_, ev2) ->
+                     if not
+                          (Option.equal Int.equal ev1.power ev2.power
+                           && Option.equal Int.equal ev1.toughness ev2.toughness)
+                     then unstable := Set.add !unstable obj.id);
+                   next_entries))
+             in
+             obs_cur := next_arr
+           done;
+           let unstable_ids = !unstable in
+           let converged = !obs_cur in
+           let seed_for_seat idx =
+             List.map2_exn raw_arr.(idx) converged.(idx) ~f:(fun raw_e conv_e ->
+               if Set.mem unstable_ids (fst raw_e).id then raw_e else conv_e)
+           in
+           let seeded_arr = Array.init n_players ~f:seed_for_seat in
+           Array.mapi converged ~f:(fun idx conv_entries ->
+             let unstable_distinct =
+               List.fold
+                 raw_arr.(idx)
+                 ~init:String.Set.empty
+                 ~f:(fun acc (obj, ev) ->
+                   if Set.mem unstable_ids obj.id then Set.add acc ev.name else acc)
+               |> Set.length
+             in
+             if unstable_distinct = 0
+             then conv_entries
              else (
-               let seat_max = per_seat_distinct.(idx) + 1 in
-               let s_cur = ref raw_entries in
+               let seat_max = unstable_distinct + 1 in
+               let s_cur = ref seeded_arr.(idx) in
                let s_iter = ref 0 in
                let s_changed = ref true in
                while !s_changed && !s_iter < seat_max do
@@ -261,13 +308,24 @@ let rec filter_world_for_bf t ~bf_lazy : Eval_filter.world =
                  let world =
                    make_world ~graveyard:(fun s ->
                      let s_idx = Seat.to_int s in
-                     if s_idx = idx
-                     then prev_entries
-                     else if not last_seat_changed.(s_idx)
-                     then converged.(s_idx)
-                     else raw_arr.(s_idx))
+                     if s_idx = idx then prev_entries else seeded_arr.(s_idx))
                  in
-                 let next_entries, sc = step_entries ~world prev_entries in
+                 let stepped, _ = step_entries ~world prev_entries in
+                 let next_entries, sc =
+                   List.fold_right
+                     (List.zip_exn prev_entries stepped)
+                     ~init:([], false)
+                     ~f:(fun ((obj, prev_ev), (_, step_ev)) (acc, chg) ->
+                       if not (Set.mem unstable_ids obj.id)
+                       then (obj, prev_ev) :: acc, chg
+                       else (
+                         let diff =
+                           not
+                             (Option.equal Int.equal prev_ev.power step_ev.power
+                              && Option.equal Int.equal prev_ev.toughness step_ev.toughness)
+                         in
+                         (obj, step_ev) :: acc, chg || diff))
+                 in
                  s_cur := next_entries;
                  s_changed := sc;
                  incr s_iter
@@ -330,7 +388,7 @@ let eval_context t eval : Cr_layers.Eval_context.t =
 let active_rules t (ev : Evaluated_characteristics.t) =
   if ev.abilities_removed
   then Dsl.Card_def.default ~name:ev.name ~coverage:Full
-  else Dsl.rules_for_face ~extra_defs:t.extra_defs ev.face
+  else Dsl.rules_for_face ~legacy_pre_track_b:t.legacy_pre_track_b_rules ~extra_defs:t.extra_defs ev.face
 ;;
 
 let has_static t ev ability =
@@ -913,33 +971,36 @@ let set_prepared t (obj : Cr_object.t) prepared =
    Death's Shadow) do not. A proposed spell has already left the hand for
    the purposes of calculating its cost under CR 601.2a,f. *)
 let outside_characteristics ?casting_from t (obj : Cr_object.t) =
-  match casting_from with
-  | None when Zone.equal obj.zone Graveyard ->
-    let world = filter_world t (evaluate_battlefield t) in
-    (match world.graveyard_entry obj.owner obj.id with
-     | Some (_, resolved_ev) -> resolved_ev
-     | None -> Cr_layers.outside_battlefield ~extra_defs:t.extra_defs obj)
-  | _ ->
-    let ev = Cr_layers.outside_battlefield ~extra_defs:t.extra_defs obj in
-    let controller = ev.controller in
-    List.fold (active_rules t ev).statics ~init:ev ~f:(fun ev -> function
-      | Continuous_grant { cond; filter = Self; mods } ->
-        let ctx = filter_context t ~eval:(evaluate_battlefield t) ~controller ~source:obj in
-        let ctx =
-          Option.value_map casting_from ~default:ctx ~f:(fun from_zone ->
-            Eval_filter.when_casting ctx ~from_zone ~owner:obj.owner)
-        in
-        let value q = Eval_filter.quantity ctx ~controller q in
-        if not (static_condition ctx ~value cond)
-        then ev
-        else
-          List.fold mods ~init:ev ~f:(fun ev -> function
-            | Set_cda_pt (power, toughness) ->
-              let power = Some (value power)
-              and toughness = Some (value toughness) in
-              { ev with power; toughness; base_power = power; base_toughness = toughness }
-            | _ -> ev)
-      | _ -> ev)
+  let raw_ev = Cr_layers.outside_battlefield ~extra_defs:t.extra_defs obj in
+  match Dsl.Static_def.self_cda_pt (active_rules t raw_ev).statics with
+  | None -> raw_ev
+  | Some _ ->
+    (match casting_from with
+     | None when Zone.equal obj.zone Graveyard ->
+       let world = filter_world t (evaluate_battlefield t) in
+       (match world.graveyard_entry obj.owner obj.id with
+        | Some (_, resolved_ev) -> resolved_ev
+        | None -> raw_ev)
+     | _ ->
+       let controller = raw_ev.controller in
+       List.fold (active_rules t raw_ev).statics ~init:raw_ev ~f:(fun ev -> function
+         | Continuous_grant { cond; filter = Self; mods } ->
+           let ctx = filter_context t ~eval:(evaluate_battlefield t) ~controller ~source:obj in
+           let ctx =
+             Option.value_map casting_from ~default:ctx ~f:(fun from_zone ->
+               Eval_filter.when_casting ctx ~from_zone ~owner:obj.owner)
+           in
+           let value q = Eval_filter.quantity ctx ~controller q in
+           if not (static_condition ctx ~value cond)
+           then ev
+           else
+             List.fold mods ~init:ev ~f:(fun ev -> function
+               | Set_cda_pt (power, toughness) ->
+                 let power = Some (value power)
+                 and toughness = Some (value toughness) in
+                 { ev with power; toughness; base_power = power; base_toughness = toughness }
+               | _ -> ev)
+         | _ -> ev))
 ;;
 
 (* The proposed face and casting player determine characteristics for
