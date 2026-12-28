@@ -1642,5 +1642,224 @@ let%test_unit "Astra Review #3 bot & replay regressions: P1 #5 (Shared_card_allo
       ~can_mulligan:false
       ~hand_card_ids:ids7
   in
-  assert (Float.(eval_two_fetches.keep_ev < eval_two_actual_islands.keep_ev))
+  assert (Float.(eval_two_fetches.keep_ev < eval_two_actual_islands.keep_ev));
+  (* Review #6 P2 #1: Fetch depletion MUST also remove the fetched land from the
+     pre-sampled rollout draw pile so a 1-rollout simulation cannot fetch the sole Island
+     AND draw that same Island later! *)
+  let one_rollout_cfg =
+    { Bot_mulligan.Config.keep_rollouts = 1
+    ; mull_samples = 0
+    ; rollouts_per_mull_sample = 0
+    ; max_mulligans = 0
+    }
+  in
+  let make_mull_view_gid gid hand =
+    { (make_mull_view hand) with game_id = Ids.Game_id.of_int gid }
+  in
+  let hand_one_tarn =
+    [ tarn
+    ; counterspell
+    ; counterspell
+    ; counterspell
+    ; counterspell
+    ; counterspell
+    ; counterspell
+    ]
+  in
+  let deck_tarn_one_island = [ tarn; island ] @ List.init 97 ~f:(fun _ -> counterspell) in
+  let eval_tarn_r1 =
+    Bot_mulligan.evaluate_opening_hand
+      ~config:one_rollout_cfg
+      ~known_deck:deck_tarn_one_island
+      (make_mull_view_gid 154 hand_one_tarn)
+      ~mulligans_taken:0
+      ~bottom_if_keep:0
+      ~can_mulligan:false
+      ~hand_card_ids:ids7
+  in
+  let eval_two_islands_r1 =
+    Bot_mulligan.evaluate_opening_hand
+      ~config:one_rollout_cfg
+      ~known_deck:known_deck_two_islands
+      (make_mull_view_gid 154 hand_two_islands)
+      ~mulligans_taken:0
+      ~bottom_if_keep:0
+      ~can_mulligan:false
+      ~hand_card_ids:ids7
+  in
+  assert (Float.(eval_tarn_r1.keep_ev < eval_two_islands_r1.keep_ev));
+  (* Review #6 P1 #1: Historical Pongify-vs-disguised-Falcon journal (pre-redacted summary
+     "Destroyed Coveted Falcon; Seat_0 creates a 3/3 Ape token") verifies cleanly under
+     Physical_legacy, Shared_card_allocator, Disjoint_public_ids_v1, AND
+     Disjoint_public_ids! *)
+  let pongify : Card.Oracle_card.t =
+    { name = "Pongify"
+    ; mana_cost = Card.Mana_cost.make [ U ]
+    ; types = [ Instant ]
+    ; is_legendary = false
+    ; color_identity = [ U ]
+    ; oracle_text =
+        "Destroy target creature. It can't be regenerated. Its controller creates a 3/3 \
+         green Ape creature token."
+    ; power = None
+    ; toughness = None
+    ; keywords = []
+    ; effect_spec = External
+    }
+  in
+  let pongify_decks =
+    let d0 : Deck.t =
+      { name = "PongifyVictim"
+      ; commander = zedruu_cmd
+      ; partner = None
+      ; mainboard =
+          List.init 33 ~f:(fun _ -> island)
+          @ List.init 33 ~f:(fun _ -> sol_ring)
+          @ List.init 33 ~f:(fun _ -> falcon)
+      ; attractions = []
+      ; wishboard = []
+      ; primer = ""
+      }
+    in
+    let d1 : Deck.t =
+      { name = "PongifyCaster"
+      ; commander = zedruu_cmd
+      ; partner = None
+      ; mainboard =
+          List.init 33 ~f:(fun _ -> island)
+          @ List.init 33 ~f:(fun _ -> sol_ring)
+          @ List.init 33 ~f:(fun _ -> pongify)
+      ; attractions = []
+      ; wishboard = []
+      ; primer = ""
+      }
+    in
+    [ Seat.Seat_0, d0; Seat.Seat_1, d1 ]
+  in
+  let eng_pong =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 806)
+      ~seed:11
+      ~max_turns:8
+      ~enable_talk:false
+      ~opening_mulligans:false
+      ~decks:pongify_decks
+      ()
+    |> Result.ok_or_failwith
+  in
+  Cr_engine.Inspect.set_record_legacy_summaries eng_pong (Some `Pre_redacted);
+  let rec_pong =
+    Replay_journal.Recorder.create
+      ~game_id:(Ids.Game_id.of_int 806)
+      ~seed:11
+      ~max_turns:8
+      ~enable_talk:false
+      ~opening_mulligans:false
+      ~decks:pongify_decks
+      ()
+  in
+  let saw_pong = ref false in
+  let rec drive_pong steps =
+    if steps >= 180 || !saw_pong
+    then ()
+    else (
+      match Cr_engine.advance eng_pong with
+      | Finished _ | Needs_talk _ -> ()
+      | Needs_decision { seat; prompt; _ } ->
+        let action =
+          match prompt with
+          | Priority choices ->
+            let find_idx f =
+              List.find_mapi choices ~f:(fun i c -> Option.some_if (f c) i)
+            in
+            (match
+               find_idx (function
+                 | Play_land _ -> true
+                 | _ -> false)
+             with
+             | Some i -> Action.Choose_legal_index { index = i; mana_constraint = None }
+             | None ->
+               (match
+                  find_idx (function
+                    | Cast_spell { card_name; target = Some (Permanent tid); _ }
+                      when Cr_engine.Inspect.turn eng_pong >= 3 ->
+                      String.is_substring card_name ~substring:"Pongify"
+                      && Ids.Card_instance_id.to_int tid >= 1_000_000
+                    | _ -> false)
+                with
+                | Some i ->
+                  saw_pong := true;
+                  Choose_legal_index { index = i; mana_constraint = None }
+                | None ->
+                  (match
+                     find_idx (function
+                       | Cast_spell { card_name; _ } ->
+                         String.is_substring card_name ~substring:"Sol Ring"
+                         || String.is_substring card_name ~substring:"Disguise"
+                       | _ -> false)
+                   with
+                   | Some i -> Choose_legal_index { index = i; mana_constraint = None }
+                   | None -> Pass { standing_yield = None })))
+          | Choose_options { options; _ } ->
+            let idx =
+              List.find_mapi options ~f:(fun i o ->
+                Option.some_if (String.is_prefix (String.lowercase o) ~prefix:"pay ") i)
+              |> Option.value ~default:0
+            in
+            Action.Choose_option_indices [ idx ]
+          | _ -> Cr_engine.fallback_action eng_pong prompt
+        in
+        let ok = Result.is_ok (Cr_engine.apply_action eng_pong seat action) in
+        Replay_journal.Recorder.record_action rec_pong ~seat ~action ~expected_ok:ok;
+        assert ok;
+        drive_pong (steps + 1))
+  in
+  drive_pong 0;
+  (* Advance a few more steps so Pongify resolves and puts Ape token on board. *)
+  let rec finish_pong steps =
+    if steps <= 0
+    then ()
+    else (
+      match Cr_engine.advance eng_pong with
+      | Finished _ | Needs_talk _ -> ()
+      | Needs_decision { seat; prompt; _ } ->
+        let action =
+          match prompt with
+          | Choose_options { options; _ } ->
+            let idx =
+              List.find_mapi options ~f:(fun i o ->
+                Option.some_if (String.is_prefix (String.lowercase o) ~prefix:"pay ") i)
+              |> Option.value ~default:0
+            in
+            Action.Choose_option_indices [ idx ]
+          | _ -> Cr_engine.fallback_action eng_pong prompt
+        in
+        let ok = Result.is_ok (Cr_engine.apply_action eng_pong seat action) in
+        Replay_journal.Recorder.record_action rec_pong ~seat ~action ~expected_ok:ok;
+        assert ok;
+        finish_pong (steps - 1))
+  in
+  finish_pong 12;
+  assert !saw_pong;
+  let overrides = Cr_engine.Inspect.legacy_summary_overrides eng_pong in
+  assert (not (Map.is_empty overrides));
+  let legacy_pong_events =
+    List.map (Cr_engine.events eng_pong) ~f:(fun ev ->
+      match ev.payload, Map.find overrides ev.seq with
+      | Stack_resolved sr, Some s ->
+        { ev with payload = Stack_resolved { sr with effect_summary = s } }
+      | _ -> ev)
+  in
+  let j_pong_v1 =
+    let base = Replay_journal.Recorder.finalize ~events:legacy_pong_events rec_pong in
+    { base with public_face_down_ids = true; face_down_id_encoding = None }
+  in
+  let j_pong_ba0d59a =
+    { j_pong_v1 with
+      face_down_id_encoding =
+        Some Replay_journal.Face_down_id_encoding.Disjoint_public_ids
+    }
+  in
+  assert (Result.is_ok (Replay_journal.verify ~check_invariants:true j_pong_v1));
+  assert (Result.is_ok (Replay_journal.verify ~check_invariants:true j_pong_ba0d59a))
 ;;

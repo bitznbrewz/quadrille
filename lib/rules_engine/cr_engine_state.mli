@@ -1037,7 +1037,9 @@ type t =
   ; mutable next_foretell_public_id : int
   ; mutable public_id_allocator :
       [ `Disjoint_all | `Disjoint_no_foretell | `Shared_card_no_foretell ]
-  ; mutable legacy_nelly_mode : [ `Current | `Pre_redacted | `Ba0d59a_suffixed ]
+  ; mutable record_legacy_summaries : [ `Pre_redacted | `Ba0d59a ] option
+  ; mutable pending_legacy_summary_rewrites : (string * string) list
+  ; mutable legacy_summary_overrides : string Ids.Event_seq.Map.t
   ; mutable extra_turns : Seat.t list
   ; mutable combats_started : int
   ; mutable extra_combats : pending_trigger option list
@@ -1219,3 +1221,4 @@ val defer_if_suspended : t -> step_frame -> bool
 val start_resolution : t -> stack_item -> unit
 val report_resolution : t -> string -> unit
 val finish_resolution : t -> string -> unit
+val record_legacy_summary_rewrite : t -> live:string -> legacy:string -> unit

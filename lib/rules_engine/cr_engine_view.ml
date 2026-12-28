@@ -2023,6 +2023,28 @@ let determinize_for_seat
          match perm.scope with
          | One (id, _) -> not (Set.mem !scrubbed_exile_ids id)
          | Matching _ -> true);
+  (* Unconditionally canonicalize [det.loop_history] ordering (even when no ID remap was
+     needed) so hidden deck-slot insertion order can never leak through [permanents],
+     [permanent_minima], or [closest] (#09 / Review #6 P1 #5). *)
+  let cmp_id_desc a b = Ids.Card_instance_id.compare b a in
+  det.loop_history
+  <- { positions =
+         List.map det.loop_history.positions ~f:(fun (k, prog) ->
+           let permanents =
+             List.sort k.permanents ~compare:(fun (id1, _, _, _, _) (id2, _, _, _, _) ->
+               cmp_id_desc id1 id2)
+           in
+           let permanent_minima =
+             List.sort prog.permanent_minima ~compare:(fun (id1, _) (id2, _) ->
+               cmp_id_desc id1 id2)
+           in
+           { k with permanents }, { prog with permanent_minima })
+     ; closest =
+         List.sort det.loop_history.closest ~compare:(fun ((id1, c1), _) ((id2, c2), _) ->
+           match Ids.Card_instance_id.compare id1 id2 with
+           | 0 -> Static_condition.compare c1 c2
+           | cmp -> cmp)
+     };
   (* Rebuild suspended continuations and prompts cleanly against the determinized zones
      for BOTH observer (updating hidden library tails so resolving Preordain never
      restores the unshuffled library!) and opponents (scrubbing secret card names and
@@ -2303,6 +2325,55 @@ let determinize_for_seat
                else opts
              in
              update_choose_options prompt_seat ~header ~min:min_s ~max:count opts)
+         | Stack_choice (Retrace (cast, _ids)) ->
+           det.eval_cache <- None;
+           let new_ids =
+             List.filter p_prompt.hand ~f:(fun id ->
+               (not (Ids.Card_instance_id.equal id cast.plan.obj_id))
+               && Evaluated_characteristics.is_land (characteristics det (obj_exn det id)))
+           in
+           let cast' =
+             { cast with extra = { cast.extra with retrace_lands = Some new_ids } }
+           in
+           let opts =
+             List.map new_ids ~f:(fun id ->
+               sprintf
+                 "Discard %s (#%d)"
+                 (Cr_object.physical_name (obj_exn det id))
+                 (Ids.Card_instance_id.to_int id))
+           in
+           det.pending_continuation
+           <- Some
+                (Await_choice { origin; decision = Stack_choice (Retrace (cast', new_ids)) });
+           if not (List.is_empty opts)
+           then update_choose_options prompt_seat ~header ~min:min_c ~max:max_c opts
+         | Stack_choice (Life_or_discard (cast, _ids, pay_opt)) ->
+           let new_ids =
+             List.filter p_prompt.hand ~f:(fun id ->
+               (not (Ids.Card_instance_id.equal id cast.plan.obj_id))
+               && not (Option.exists cast.retrace_land ~f:(Ids.Card_instance_id.equal id)))
+           in
+           let cast' = { cast with extra = { cast.extra with discardable = new_ids } } in
+           let discard_opts =
+             List.map new_ids ~f:(fun id ->
+               sprintf
+                 "Discard %s (#%d)"
+                 (Cr_object.physical_name (obj_exn det id))
+                 (Ids.Card_instance_id.to_int id))
+           in
+           let opts =
+             match cast.extra.life_or_discard, pay_opt with
+             | Some life, Some _ -> discard_opts @ [ sprintf "Pay %d life" life ]
+             | _ -> discard_opts
+           in
+           det.pending_continuation
+           <- Some
+                (Await_choice
+                   { origin
+                   ; decision = Stack_choice (Life_or_discard (cast', new_ids, pay_opt))
+                   });
+           if not (List.is_empty opts)
+           then update_choose_options prompt_seat ~header ~min:min_c ~max:max_c opts
          | _ -> ())
       | Some (Choose_activation_payment { plan; candidates = _ }) ->
         let header =
@@ -2678,7 +2749,9 @@ let create
           ; next_public_id = 1_000_000
           ; next_foretell_public_id = 2_000_000
           ; public_id_allocator = `Disjoint_all
-          ; legacy_nelly_mode = `Current
+          ; record_legacy_summaries = None
+          ; pending_legacy_summary_rewrites = []
+          ; legacy_summary_overrides = Ids.Event_seq.Map.empty
           ; extra_turns = []
           ; combats_started = 0
           ; extra_combats = []
@@ -2898,7 +2971,16 @@ module Inspect = struct
   let event_revision t = Ids.Event_seq.to_int t.next_seq
 
   let set_public_id_allocator t allocator = t.public_id_allocator <- allocator
-  let set_legacy_nelly_mode t mode = t.legacy_nelly_mode <- mode
+
+  let set_record_legacy_summaries t mode =
+    t.record_legacy_summaries <- mode;
+    if Option.is_none mode
+    then (
+      t.pending_legacy_summary_rewrites <- [];
+      t.legacy_summary_overrides <- Ids.Event_seq.Map.empty)
+  ;;
+
+  let legacy_summary_overrides t = t.legacy_summary_overrides
 
   let combat_attackers t =
     if not (in_combat_phase t.phase)

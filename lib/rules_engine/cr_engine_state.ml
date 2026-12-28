@@ -1092,12 +1092,12 @@ type t =
         function
         | `Disjoint_all -> true
         | `Disjoint_no_foretell | `Shared_card_no_foretell -> false]
-  ; mutable legacy_nelly_mode :
-      [ `Current | `Pre_redacted | `Ba0d59a_suffixed ]
-      [@sexp_drop_if
-        function
-        | `Current -> true
-        | `Pre_redacted | `Ba0d59a_suffixed -> false]
+  ; mutable record_legacy_summaries : [ `Pre_redacted | `Ba0d59a ] option
+      [@sexp_drop_if Option.is_none]
+  ; mutable pending_legacy_summary_rewrites : (string * string) list
+      [@sexp_drop_if List.is_empty]
+  ; mutable legacy_summary_overrides : string Ids.Event_seq.Map.t
+      [@sexp_drop_if Map.is_empty]
   ; mutable extra_turns : Seat.t list
   ; mutable combats_started : int
   ; mutable extra_combats : pending_trigger option list
@@ -1715,8 +1715,14 @@ let defer_if_suspended t frame =
     true)
 ;;
 
+let record_legacy_summary_rewrite t ~live ~legacy =
+  if Option.is_some t.record_legacy_summaries
+  then t.pending_legacy_summary_rewrites <- (live, legacy) :: t.pending_legacy_summary_rewrites
+;;
+
 let start_resolution t resolving =
   assert (Option.is_none t.resolving_stack_context);
+  t.pending_legacy_summary_rewrites <- [];
   t.resolving_stack_context
   <- Some { resolving; deeds_rev = []; final_summary = None
           ; previous = (match resolving.kind with Activated { paid; _ } -> paid | _ -> None) }
@@ -1733,14 +1739,28 @@ let finish_resolution t summary =
     let context = Option.value_exn t.resolving_stack_context in
     t.resolving_stack_context <- None;
     let item = context.resolving in
-    ignore
-      (emit t
-         (Stack_resolved
-            { stack_id = item.origin_stack_id
-            ; card_name = item.card_name
-            ; controller = item.controller
-            ; effect_summary = Option.value context.final_summary ~default:summary
-            ; deeds = List.rev context.deeds_rev
-            })
-       : Ids.Event_seq.t))
+    let live_summary = Option.value context.final_summary ~default:summary in
+    let seq =
+      emit t
+        (Stack_resolved
+           { stack_id = item.origin_stack_id
+           ; card_name = item.card_name
+           ; controller = item.controller
+           ; effect_summary = live_summary
+           ; deeds = List.rev context.deeds_rev
+           })
+    in
+    if Option.is_some t.record_legacy_summaries
+       && not (List.is_empty t.pending_legacy_summary_rewrites)
+    then (
+      let legacy_summary =
+        List.fold
+          (List.rev t.pending_legacy_summary_rewrites)
+          ~init:live_summary
+          ~f:(fun acc (live_sub, legacy_sub) ->
+            String.substr_replace_all acc ~pattern:live_sub ~with_:legacy_sub)
+      in
+      t.legacy_summary_overrides
+      <- Map.set t.legacy_summary_overrides ~key:seq ~data:legacy_summary);
+    t.pending_legacy_summary_rewrites <- [])
 ;;

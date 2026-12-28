@@ -2753,21 +2753,54 @@ let replay_recorded_steps_into_session
                   actual_len
                   snap_ev_cnt)
            else (
+             let legacy_counters = not (String.is_prefix expected_digest ~prefix:"v2:") in
              let actual_digest =
                Quadrille_pod.Replay_journal.snapshot_digest
-                 ~legacy_counters:(not (String.is_prefix expected_digest ~prefix:"v2:"))
+                 ~legacy_counters
                  (List.take trace snap_ev_cnt)
              in
              if String.equal actual_digest expected_digest
              then Ok ()
-             else
-               Error
-                 (sprintf
-                    "Replayed engine event digest mismatch at %d events (expected %s, got \
-                     %s)"
-                    snap_ev_cnt
-                    expected_digest
-                    actual_digest))
+             else (
+               let overrides = Cr_engine.Inspect.legacy_summary_overrides t.engine in
+               if not (Map.is_empty overrides)
+               then (
+                 let legacy_events =
+                   List.map (Cr_engine.events t.engine) ~f:(fun ev ->
+                     match ev.payload, Map.find overrides ev.seq with
+                     | Stack_resolved sr, Some legacy_summary ->
+                       { ev with
+                         payload =
+                           Stack_resolved { sr with effect_summary = legacy_summary }
+                       }
+                     | _ -> ev)
+                 in
+                 let legacy_trace =
+                   Quadrille_pod.Replay_journal.engine_event_trace legacy_events
+                 in
+                 let legacy_digest =
+                   Quadrille_pod.Replay_journal.snapshot_digest
+                     ~legacy_counters
+                     (List.take legacy_trace snap_ev_cnt)
+                 in
+                 if String.equal legacy_digest expected_digest
+                 then Ok ()
+                 else
+                   Error
+                     (sprintf
+                        "Replayed engine event digest mismatch at %d events (expected %s, \
+                         got %s)"
+                        snap_ev_cnt
+                        expected_digest
+                        actual_digest))
+               else
+                 Error
+                   (sprintf
+                      "Replayed engine event digest mismatch at %d events (expected %s, \
+                       got %s)"
+                      snap_ev_cnt
+                      expected_digest
+                      actual_digest)))
          | _ -> Ok ()
        in
        (match digest_res with
@@ -2842,13 +2875,13 @@ let restore
          | Shared_card_allocator -> `Shared_card_no_foretell
          | Physical_legacy | Disjoint_public_ids_v1 -> `Disjoint_no_foretell
          | Disjoint_public_ids | Disjoint_public_ids_v2 -> `Disjoint_all);
-      Cr_engine.Inspect.set_legacy_nelly_mode
+      Cr_engine.Inspect.set_record_legacy_summaries
         session.engine
         (match encoding with
          | Physical_legacy | Shared_card_allocator | Disjoint_public_ids_v1 ->
-           `Pre_redacted
-         | Disjoint_public_ids -> `Ba0d59a_suffixed
-         | Disjoint_public_ids_v2 -> `Current);
+           Some `Pre_redacted
+         | Disjoint_public_ids -> Some `Ba0d59a
+         | Disjoint_public_ids_v2 -> None);
       let public_face_down_ids =
         match encoding with
         | Physical_legacy -> false
@@ -2874,9 +2907,10 @@ let restore
          session.closed <- true;
          err
        | Ok () ->
-         (* Replay of historical steps is complete: always restore live redaction so new
-            turns played after restore never emit unredacted face-down names. *)
-         Cr_engine.Inspect.set_legacy_nelly_mode session.engine `Current;
+         (* Replay verification is complete: clear the verification-only legacy summary
+            override buffer. Live [events_rev] and [Rules_log] already contain strictly
+            redacted events from step 0 onward, so continued play re-exports cleanly. *)
+         Cr_engine.Inspect.set_record_legacy_summaries session.engine None;
          let floor_version =
            persisted.initial_version
            + List.length persisted.steps

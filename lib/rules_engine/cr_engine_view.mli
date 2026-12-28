@@ -123,10 +123,8 @@ module Inspect : sig
     -> [ `Disjoint_all | `Disjoint_no_foretell | `Shared_card_no_foretell ]
     -> unit
 
-  val set_legacy_nelly_mode
-    :  t
-    -> [ `Current | `Pre_redacted | `Ba0d59a_suffixed ]
-    -> unit
+  val set_record_legacy_summaries : t -> [ `Pre_redacted | `Ba0d59a ] option -> unit
+  val legacy_summary_overrides : t -> string Ids.Event_seq.Map.t
 
   val combat_attackers : t -> (Ids.Card_instance_id.t * Seat.t) list
   val combat_blockers : t -> (Ids.Card_instance_id.t * Ids.Card_instance_id.t) list

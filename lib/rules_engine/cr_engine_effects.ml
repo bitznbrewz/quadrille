@@ -115,13 +115,37 @@ let public_permanent t id =
 ;;
 
 (* Preserve exact historical resolution text for face-up permanents while redacting
-   face-down permanents behind their public alias (#09 / Review #4 P1 #1 & P1 #3). *)
-let public_object_label t (obj : Cr_object.t) =
-  if obj.face_down then public_permanent t obj.id else Cr_object.physical_name obj
+   face-down permanents behind their public alias (#09 / Review #4-6 P1 #1-#3). When
+   [t.record_legacy_summaries] is enabled during historical digest verification, also
+   record the historical string in [t.pending_legacy_summary_rewrites] without ever
+   emitting unredacted names into [t.events_rev] or [Rules_log]. *)
+let public_object_label ?(in_nelly = false) t (obj : Cr_object.t) =
+  let live =
+    if obj.face_down then public_permanent t obj.id else Cr_object.physical_name obj
+  in
+  (match t.record_legacy_summaries with
+   | None -> ()
+   | Some `Pre_redacted ->
+     if obj.face_down
+     then record_legacy_summary_rewrite t ~live ~legacy:(Cr_object.physical_name obj)
+   | Some `Ba0d59a ->
+     if in_nelly
+     then (
+       if not obj.face_down
+       then record_legacy_summary_rewrite t ~live ~legacy:(public_permanent t obj.id))
+     else if obj.face_down
+     then record_legacy_summary_rewrite t ~live ~legacy:(Cr_object.physical_name obj));
+  live
 ;;
 
 let public_object_name t (obj : Cr_object.t) =
-  if obj.face_down then public_permanent t obj.id else Cr_object.name obj
+  let live = if obj.face_down then public_permanent t obj.id else Cr_object.name obj in
+  (match t.record_legacy_summaries with
+   | None -> ()
+   | Some (`Pre_redacted | `Ba0d59a) ->
+     if obj.face_down
+     then record_legacy_summary_rewrite t ~live ~legacy:(Cr_object.name obj));
+  live
 ;;
 
 let moves t ?(top = true) zone ids =
@@ -2324,13 +2348,7 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
                  && (not suspected.phased_out)
                  && Option.exists (Map.find eval id) ~f:Evaluated_characteristics.is_creature
               then suspected.goaded_by <- Set.add suspected.goaded_by controller);
-            let summary_target =
-              match t.legacy_nelly_mode with
-              | `Current -> public_object_label t o
-              | `Pre_redacted -> Cr_object.physical_name o
-              | `Ba0d59a_suffixed -> public_permanent t o.id
-            in
-            sprintf "Suspected and goaded %s" summary_target
+            sprintf "Suspected and goaded %s" (public_object_label ~in_nelly:true t o)
           | None -> "Target gone")
        | _ -> "No target")
     | Torrential_gearhulk_etb -> failwith "Gearhulk casts through the stack"

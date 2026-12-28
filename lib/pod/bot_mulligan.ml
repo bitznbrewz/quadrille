@@ -953,6 +953,20 @@ let simulate_hand_4_turns
            }
          | Some _, Some ft ->
            decrement_lib_land ft.name;
+           let left_in_lib = Map.find !lib_land_counts ft.name |> Option.value ~default:0 in
+           let in_pile =
+             List.count !draw_pile ~f:(fun c -> String.equal c.oracle.name ft.name)
+           in
+           if in_pile > left_in_lib
+           then (
+             let dropped = ref false in
+             draw_pile
+             := List.filter !draw_pile ~f:(fun c ->
+                  if (not !dropped) && String.equal c.oracle.name ft.name
+                  then (
+                    dropped := true;
+                    false)
+                  else true));
            let modes =
              if List.is_empty ft.colors
              then []

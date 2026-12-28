@@ -1437,7 +1437,10 @@ let%test_unit "Astra Review #3 regressions: P1 #1 (Abrade/Gearhulk/Nelly disclos
     I.add_mana eng Seat_0 Colorless 3;
     A.activate eng f_obj "Disguise";
     settle eng;
-    I.set_phase eng ~active:Seat_0 Upkeep;
+    (* Start at Untap with hold_priority so Phyrexian Arena actually fires and records a
+       real entry in [loop_history.positions]! *)
+    I.set_hold_priority eng Seat_0 true;
+    I.set_phase eng ~active:Seat_0 Untap;
     ignore (decision eng : Seat.t * Action.Prompt_kind.t);
     let det =
       Cr_engine.determinize_for_seat
@@ -1521,5 +1524,191 @@ let%test_unit "Astra Review #3 regressions: P1 #1 (Abrade/Gearhulk/Nelly disclos
   done;
   [%test_eq: int]
     131
-    (I.evaluated_object t_acyc acyc_reader.id |> Option.value_exn |> E.effective_power)
+    (I.evaluated_object t_acyc acyc_reader.id |> Option.value_exn |> E.effective_power);
+  (* Review #6 P2 #2 & #3:
+     1) Acyclic chain A -> B -> Reader: A counts [Has_type Creature], B counts
+        [And [Named "GY Chain A"; Power (Ge, Const 1)]], Reader counts
+        [And [Named "GY Chain B"; Power (Ge, Const 1)]] => Reader evaluates to 1!
+     2) 256 copies of [Count_graveyard (And [Has_type Creature; Not Self])] evaluate in
+        O(N) without quadratic blowup! *)
+  let chain_a_oracle = { gy_cda_oracle with name = "GY Chain A" } in
+  let chain_a_def =
+    { (Dsl.Card_def.default ~name:"GY Chain A" ~coverage:Full) with
+      statics =
+        [ Dsl.Static_def.Continuous_grant
+            { cond = Always
+            ; filter = Self
+            ; mods = [ Set_cda_pt (Count_graveyard (Has_type Creature), Const 1) ]
+            }
+        ]
+    }
+  in
+  let chain_b_oracle = { gy_cda_oracle with name = "GY Chain B" } in
+  let chain_b_def =
+    { (Dsl.Card_def.default ~name:"GY Chain B" ~coverage:Full) with
+      statics =
+        [ Dsl.Static_def.Continuous_grant
+            { cond = Always
+            ; filter = Self
+            ; mods =
+                [ Set_cda_pt
+                    ( Count_graveyard (And [ Named "GY Chain A"; Power (Ge, Const 1) ])
+                    , Const 1 )
+                ]
+            }
+        ]
+    }
+  in
+  let chain_reader_oracle =
+    { reader_oracle with name = "GY Chain Reader"; power = Some 0 }
+  in
+  let chain_reader_def =
+    { (Dsl.Card_def.default ~name:"GY Chain Reader" ~coverage:Full) with
+      statics =
+        [ Dsl.Static_def.Continuous_grant
+            { cond = Always
+            ; filter = Self
+            ; mods =
+                [ Modify_pt
+                    ( Count_graveyard (And [ Named "GY Chain B"; Power (Ge, Const 1) ])
+                    , Const 0 )
+                ]
+            }
+        ]
+    }
+  in
+  let not_self_oracle = { gy_cda_oracle with name = "GY Not Self" } in
+  let not_self_def =
+    { (Dsl.Card_def.default ~name:"GY Not Self" ~coverage:Full) with
+      statics =
+        [ Dsl.Static_def.Continuous_grant
+            { cond = Always
+            ; filter = Self
+            ; mods =
+                [ Set_cda_pt
+                    (Count_graveyard (And [ Has_type Creature; Not Self ]), Const 1)
+                ]
+            }
+        ]
+    }
+  in
+  let t_chain =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 710)
+      ~seed:1
+      ~opening_mulligans:false
+      ~extra_defs:
+        (String.Map.of_alist_exn
+           [ "GY Chain A", chain_a_def
+           ; "GY Chain B", chain_b_def
+           ; "GY Chain Reader", chain_reader_def
+           ; "GY Not Self", not_self_def
+           ])
+      ~decks:Sample_decks.default_pod
+      ()
+    |> Result.ok_or_failwith
+  in
+  ignore (I.put_in_graveyard t_chain ~owner:Seat_0 chain_a_oracle : Cr_object.t);
+  ignore (I.put_in_graveyard t_chain ~owner:Seat_0 chain_b_oracle : Cr_object.t);
+  let chain_r = I.put_on_battlefield t_chain ~owner:Seat_0 chain_reader_oracle in
+  [%test_eq: int]
+    1
+    (I.evaluated_object t_chain chain_r.id |> Option.value_exn |> E.effective_power);
+  let t_ns =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 711)
+      ~seed:1
+      ~opening_mulligans:false
+      ~extra_defs:
+        (String.Map.of_alist_exn
+           [ "GY Not Self", not_self_def; "GY Nested Reader", reader_def ])
+      ~decks:Sample_decks.default_pod
+      ()
+    |> Result.ok_or_failwith
+  in
+  for _ = 1 to 256 do
+    ignore (I.put_in_graveyard t_ns ~owner:Seat_0 not_self_oracle : Cr_object.t)
+  done;
+  let ns_reader = I.put_on_battlefield t_ns ~owner:Seat_0 reader_oracle in
+  [%test_eq: int]
+    257
+    (I.evaluated_object t_ns ns_reader.id |> Option.value_exn |> E.effective_power);
+  (* Review #6 P1 #4: Suspended Life_or_discard casting cost MUST rebuild discard
+     candidates & labels from sampled hand during determinization so choosing index 0
+     discards from hand and NEVER moves a battlefield disguised permanent to graveyard! *)
+  let discard_spell_oracle : Card.Oracle_card.t =
+    { name = "Synthetic Discard Draw"
+    ; mana_cost = Card.Mana_cost.make ~generic:1 []
+    ; types = [ Sorcery ]
+    ; is_legendary = false
+    ; color_identity = []
+    ; oracle_text =
+        "As an additional cost to cast this spell, discard a card. Draw a card."
+    ; power = None
+    ; toughness = None
+    ; keywords = []
+    ; effect_spec = External
+    }
+  in
+  let discard_spell_def =
+    { (Dsl.Card_def.default ~name:"Synthetic Discard Draw" ~coverage:Full) with
+      additional_costs = [ Discard_card ]
+    }
+  in
+  let t_lod =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 712)
+      ~seed:285
+      ~opening_mulligans:false
+      ~extra_defs:
+        (String.Map.of_alist_exn [ "Synthetic Discard Draw", discard_spell_def ])
+      ~decks:dl62
+      ()
+    |> Result.ok_or_failwith
+  in
+  Cr_engine.set_check_invariants t_lod true;
+  let f_lod =
+    List.find_exn
+      (I.hand t_lod Seat_0 @ I.library t_lod Seat_0)
+      ~f:(fun o -> String.equal (Cr_object.physical_name o) "Coveted Falcon")
+  in
+  let f_lod =
+    if Zone.equal f_lod.zone Hand
+    then f_lod
+    else I.put_in_hand t_lod ~owner:Seat_0 (find_playgroup "Coveted Falcon")
+  in
+  I.set_phase t_lod ~active:Seat_0 Precombat_main;
+  I.add_mana t_lod Seat_0 Colorless 3;
+  A.activate t_lod f_lod "Disguise";
+  settle t_lod;
+  I.set_phase t_lod ~active:Seat_0 Precombat_main;
+  I.add_mana t_lod Seat_0 Colorless 1;
+  let dspell = I.put_in_hand t_lod ~owner:Seat_0 discard_spell_oracle in
+  let c_lod = priority t_lod Seat_0 in
+  let dspell_idx =
+    Cr_rules_test.find_choice_idx c_lod ~f:(function
+      | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id dspell.id
+      | _ -> false)
+    |> Option.value_exn
+  in
+  act t_lod Seat_0 (Choose_legal_index { index = dspell_idx; mana_constraint = None });
+  ignore (decision t_lod : Seat.t * Action.Prompt_kind.t);
+  let det_lod =
+    Cr_engine.determinize_for_seat
+      t_lod
+      ~observer:Seat_1
+      ~seed:285
+      ~sample_opponent_cards:
+        (fun
+          ~seat:_ ~unknown_hand_count ~unknown_library_count ~rng:_ ->
+        ( List.init unknown_hand_count ~f:(fun _ -> card "Plains")
+        , List.init unknown_library_count ~f:(fun _ -> card "Plains") ))
+  in
+  Cr_engine.invariant det_lod;
+  let bf_before = List.length (I.battlefield det_lod) in
+  let hand_before = List.length (I.hand det_lod Seat_0) in
+  act det_lod Seat_0 (Choose_option_indices [ 0 ]);
+  Cr_engine.invariant det_lod;
+  [%test_eq: int] bf_before (List.length (I.battlefield det_lod));
+  [%test_eq: int] (hand_before - 1) (List.length (I.hand det_lod Seat_0))
 ;;

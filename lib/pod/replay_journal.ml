@@ -597,12 +597,14 @@ let verify_with_encoding
        | Shared_card_allocator -> `Shared_card_no_foretell
        | Physical_legacy | Disjoint_public_ids_v1 -> `Disjoint_no_foretell
        | Disjoint_public_ids | Disjoint_public_ids_v2 -> `Disjoint_all);
-    Cr_engine.Inspect.set_legacy_nelly_mode
-      engine
-      (match encoding with
-       | Physical_legacy | Shared_card_allocator | Disjoint_public_ids_v1 -> `Pre_redacted
-       | Disjoint_public_ids -> `Ba0d59a_suffixed
-       | Disjoint_public_ids_v2 -> `Current);
+    let legacy_summary_mode =
+      match encoding with
+      | Physical_legacy | Shared_card_allocator | Disjoint_public_ids_v1 ->
+        Some `Pre_redacted
+      | Disjoint_public_ids -> Some `Ba0d59a
+      | Disjoint_public_ids_v2 -> None
+    in
+    Cr_engine.Inspect.set_record_legacy_summaries engine legacy_summary_mode;
     let public_face_down_ids =
       match encoding with
       | Physical_legacy -> false
@@ -679,54 +681,83 @@ let verify_with_encoding
         | Error _ as err -> err
         | Ok () ->
           let replayed_events = Cr_engine.events engine in
-          let replayed_trace = engine_event_trace replayed_events in
           let expected_trace = engine_event_trace journal.events in
-          let replayed_trace =
-            if List.exists expected_trace ~f:(function _, Stack_countered _ -> true | _ -> false)
-               && not (List.exists expected_trace ~f:(function
-                 | _, Stack_countered_with_source _ -> true
-                 | _ -> false))
-            then legacy_counter_trace replayed_trace
-            else replayed_trace
+          let use_legacy_counters =
+            List.exists expected_trace ~f:(function _, Stack_countered _ -> true | _ -> false)
+            && not
+                 (List.exists expected_trace ~f:(function
+                   | _, Stack_countered_with_source _ -> true
+                   | _ -> false))
           in
-          (match find_first_trace_divergence expected_trace replayed_trace with
-           | Some diff_msg -> Error diff_msg
-           | None ->
-             let actual_count = List.length replayed_trace in
-             let actual_digest = digest_trace replayed_trace in
-             if actual_count <> journal.engine_event_count
-             then
-               Error
-                 (sprintf
-                    "Engine event count mismatch: journal header has %d, replayed %d"
-                    journal.engine_event_count
-                    actual_count)
-             else if not (String.equal journal.final_event_digest actual_digest)
-             then
-               Error
-                 (sprintf
-                    "Event digest mismatch: journal header has %s, replayed %s"
-                    journal.final_event_digest
-                    actual_digest)
-             else if Option.exists journal.step_digest ~f:(fun expected ->
-               not (String.equal expected (compute_step_digest journal.steps)))
-             then Error "Recorded step digest mismatch"
-             else (
-               try
-                 if check_invariants then Cr_engine.invariant engine;
-                 Ok
-                   { Verify_report.game_id = journal.game_id
-                   ; seed = journal.seed
-                   ; steps_replayed = List.length journal.steps
-                   ; engine_event_count = actual_count
-                   ; digest = actual_digest
-                   ; outcome = journal.expected_outcome
-                   ; stats = Cr_engine.stats engine
-                   }
-               with
-               | exn ->
-                 Error
-                   (sprintf "Final Cr_engine invariant failed: %s" (Exn.to_string exn))))))
+          let make_trace evs =
+            let tr = engine_event_trace evs in
+            if use_legacy_counters then legacy_counter_trace tr else tr
+          in
+          let check_trace replayed_trace =
+            match find_first_trace_divergence expected_trace replayed_trace with
+            | Some diff_msg -> Error diff_msg
+            | None ->
+              let actual_count = List.length replayed_trace in
+              let actual_digest = digest_trace replayed_trace in
+              if actual_count <> journal.engine_event_count
+              then
+                Error
+                  (sprintf
+                     "Engine event count mismatch: journal header has %d, replayed %d"
+                     journal.engine_event_count
+                     actual_count)
+              else if not (String.equal journal.final_event_digest actual_digest)
+              then
+                Error
+                  (sprintf
+                     "Event digest mismatch: journal header has %s, replayed %s"
+                     journal.final_event_digest
+                     actual_digest)
+              else if Option.exists journal.step_digest ~f:(fun expected ->
+                not (String.equal expected (compute_step_digest journal.steps)))
+              then Error "Recorded step digest mismatch"
+              else Ok (actual_count, actual_digest)
+          in
+          let verify_res =
+            match check_trace (make_trace replayed_events) with
+            | Ok _ as ok -> ok
+            | Error first_err ->
+              let overrides = Cr_engine.Inspect.legacy_summary_overrides engine in
+              if Option.is_some legacy_summary_mode && not (Map.is_empty overrides)
+              then (
+                let legacy_events =
+                  List.map replayed_events ~f:(fun ev ->
+                    match ev.payload, Map.find overrides ev.seq with
+                    | Stack_resolved sr, Some legacy_summary ->
+                      { ev with
+                        payload =
+                          Stack_resolved { sr with effect_summary = legacy_summary }
+                      }
+                    | _ -> ev)
+                in
+                match check_trace (make_trace legacy_events) with
+                | Ok _ as ok -> ok
+                | Error _ -> Error first_err)
+              else Error first_err
+          in
+          (match verify_res with
+           | Error _ as err -> err
+           | Ok (actual_count, actual_digest) ->
+             (try
+                if check_invariants then Cr_engine.invariant engine;
+                Ok
+                  { Verify_report.game_id = journal.game_id
+                  ; seed = journal.seed
+                  ; steps_replayed = List.length journal.steps
+                  ; engine_event_count = actual_count
+                  ; digest = actual_digest
+                  ; outcome = journal.expected_outcome
+                  ; stats = Cr_engine.stats engine
+                  }
+              with
+              | exn ->
+                Error
+                  (sprintf "Final Cr_engine invariant failed: %s" (Exn.to_string exn))))))
 ;;
 
 let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) Result.t =
