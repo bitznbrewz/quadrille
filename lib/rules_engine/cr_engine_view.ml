@@ -1228,7 +1228,9 @@ let determinize_for_seat
          let o = obj_exn det id in
          if Seat.equal o.owner observer
          then [ id ], None, None, None, None
-         else [], Some (o.owner, Cr_object.For_view.oracle o), None, None, None
+         else if o.is_commander
+         then [], Some (o.owner, `Commander id), None, None, None
+         else [], Some (o.owner, `Oracle (Cr_object.For_view.oracle o)), None, None, None
        | Effect_choice (ctx, Acknowledge) ->
          let opp_hand =
            match ctx.target with
@@ -2197,23 +2199,47 @@ let determinize_for_seat
            revealed either by static effects (Future Sight) OR temporary reveal (Jadzi). *)
         let top_opt = library_top det ~eval ~public_only:true s in
         let known_top, rest_lib_ids =
-          match p.library, top_opt with
-          | hd :: tl, Some top when Ids.Card_instance_id.equal hd top.id -> [ hd ], tl
-          | hd :: tl, _ when is_temporarily_revealed hd -> [ hd ], tl
-          | xs, _ -> [], xs
+          match p.library, top_opt, observer_pinned_opp_top_oracle with
+          | hd :: tl, Some top, _ when Ids.Card_instance_id.equal hd top.id -> [ hd ], tl
+          | hd :: tl, _, Some (ps, `Commander cid)
+            when Seat.equal ps s && Ids.Card_instance_id.equal hd cid -> [ hd ], tl
+          | hd :: tl, _, _ when is_temporarily_revealed hd -> [ hd ], tl
+          | xs, _, _ -> [], xs
         in
-        let has_obs_pinned_hand_or_search =
-          (match observer_pinned_opp_hand_oracles with
-           | Some (ps, _) when Seat.equal ps s -> true
-           | _ -> false)
-          ||
+        let has_obs_pinned_hand =
+          match observer_pinned_opp_hand_oracles with
+          | Some (ps, _) when Seat.equal ps s -> true
+          | _ -> false
+        in
+        (* During an observer-active filtered opponent search (e.g. Inevitable Betrayal),
+           a hidden commander's Hand-vs-Library location is observable ONLY if the
+           commander matches the search filter (so its presence/absence in the search
+           prompt reveals its zone). Ineligible commanders (e.g. Shorikai) stay hidden
+           and are shuffled across Hand ∪ Library (Review #16 P1 #4). *)
+        let search_cmd_location_known (o : Cr_object.t) =
           match observer_pinned_opp_search with
-          | Some (ps, _, _, _) when Seat.equal ps s -> true
+          | Some (ps, search_ctx, search_filter, _) when Seat.equal ps s ->
+            let source =
+              match Option.bind search_ctx.item ~f:ability_source with
+              | Some ability -> Some (filter_source det ability)
+              | None -> find_obj det search_ctx.source_id
+            in
+            let fctx =
+              filter_context
+                det
+                ~eval
+                ~controller:search_ctx.controller
+                ?source
+                ?affected:search_ctx.affected_seat
+                ?x:search_ctx.chosen_x
+                ~trigger_amount:search_ctx.trigger_amount
+            in
+            Eval_filter.matches fctx search_filter o (characteristics det o)
           | _ -> false
         in
         let is_location_known id =
           let o = obj_exn det id in
-          (has_obs_pinned_hand_or_search && o.is_commander)
+          (o.is_commander && (has_obs_pinned_hand || search_cmd_location_known o))
           || Card.Visibility.is_visible_to o.visibility observer
           || Set.mem entering_card_ids id
           || Set.mem announced_gy_order_ids id
@@ -2340,9 +2366,9 @@ let determinize_for_seat
               ~unknown_library_count:req_lib
               ~rng:(Splittable_random.split det_rng)
           in
-          let pinned_top_ids, non_cmd_for_mix =
+          let pinned_top_ids, non_cmd_after_top =
             match observer_pinned_opp_top_oracle, known_top, all_hidden_ids with
-            | Some (pinned_seat, top_oracle), [], top_id :: rest_non_cmd
+            | Some (pinned_seat, `Oracle top_oracle), [], top_id :: rest_non_cmd
               when Seat.equal pinned_seat s ->
               replace_with_oracle
                 ~zone:Library
@@ -2353,6 +2379,30 @@ let determinize_for_seat
               rebuilt_obs_top_id := Some top_id;
               [ top_id ], rest_non_cmd
             | _ -> [], all_hidden_ids
+          in
+          let pinned_search_ids, non_cmd_for_mix =
+            match observer_pinned_opp_search with
+            | Some (pinned_seat, _, _, pinned_oracles) when Seat.equal pinned_seat s ->
+              let pinned_slots, rest_slots =
+                split_list non_cmd_after_top (List.length pinned_oracles)
+              in
+              let rem_p = ref pinned_oracles in
+              List.iter pinned_slots ~f:(fun id ->
+                let oracle =
+                  match !rem_p with
+                  | o :: tl ->
+                    rem_p := tl;
+                    o
+                  | [] -> neutral_hidden_oracle
+                in
+                replace_with_oracle
+                  ~zone:Library
+                  ~visibility:Hidden_from_all
+                  ~timestamp:(Ids.Card_instance_id.to_int id)
+                  id
+                  oracle);
+              pinned_slots, rest_slots
+            | _ -> [], non_cmd_after_top
           in
           let all_samples = ref (sampled_hand @ sampled_lib) in
           List.iter non_cmd_for_mix ~f:(fun id ->
@@ -2370,7 +2420,7 @@ let determinize_for_seat
               id
               oracle);
           let mixed_pool = canonical_shuffle (hidden_cmd_ids @ non_cmd_for_mix) in
-          let new_hand_ids, new_lib_ids =
+          let new_hand_ids, new_rest_lib_ids =
             split_list mixed_pool total_hidden_hand_count
           in
           let place_hidden ~zone ~visibility ids =
@@ -2383,7 +2433,49 @@ let determinize_for_seat
               o.visibility <- visibility)
           in
           place_hidden ~zone:Hand ~visibility:(Only [ s ]) new_hand_ids;
-          place_hidden ~zone:Library ~visibility:Hidden_from_all new_lib_ids;
+          place_hidden ~zone:Library ~visibility:Hidden_from_all new_rest_lib_ids;
+          (match observer_pinned_opp_search with
+           | Some (pinned_seat, search_ctx, search_filter, _)
+             when Seat.equal pinned_seat s ->
+             let det_eval = evaluate_battlefield det in
+             let source =
+               match Option.bind search_ctx.item ~f:ability_source with
+               | Some ability -> Some (filter_source det ability)
+               | None -> find_obj det search_ctx.source_id
+             in
+             let fctx =
+               filter_context
+                 det
+                 ~eval:det_eval
+                 ~controller:search_ctx.controller
+                 ?source
+                 ?affected:search_ctx.affected_seat
+                 ?x:search_ctx.chosen_x
+                 ~trigger_amount:search_ctx.trigger_amount
+             in
+             List.iter new_rest_lib_ids ~f:(fun id ->
+               let obj = obj_exn det id in
+               if (not obj.is_commander)
+                  && Eval_filter.matches fctx search_filter obj (characteristics det obj)
+               then (
+                 let ts = Ids.Card_instance_id.to_int id in
+                 replace_with_oracle
+                   ~zone:Library
+                   ~visibility:Hidden_from_all
+                   ~timestamp:ts
+                   id
+                   fallback_land;
+                 let obj2 = obj_exn det id in
+                 if Eval_filter.matches fctx search_filter obj2 (characteristics det obj2)
+                 then
+                   replace_with_oracle
+                     ~zone:Library
+                     ~visibility:Hidden_from_all
+                     ~timestamp:ts
+                     id
+                     neutral_hidden_oracle))
+           | _ -> ());
+          let new_lib_ids = pinned_search_ids @ new_rest_lib_ids in
           p.hand
           <- List.sort
                (revealed_hand_ids @ new_hand_ids)
@@ -2426,7 +2518,7 @@ let determinize_for_seat
           assign_samples ~zone:Hand ~visibility:(Only [ s ]) canon_hand_with_ts hand_samples;
           let pinned_top_ids, rest_canon_lib_ids =
             match observer_pinned_opp_top_oracle, known_top, canon_lib_with_ts with
-            | Some (pinned_seat, top_oracle), [], (top_id, top_ts) :: rest_lib
+            | Some (pinned_seat, `Oracle top_oracle), [], (top_id, top_ts) :: rest_lib
               when Seat.equal pinned_seat s ->
               replace_with_oracle
                 ~zone:Library
@@ -2661,11 +2753,22 @@ let determinize_for_seat
           in
           if matching_count < min_needed
           then (
-            let non_match_in_hand =
+            let non_cmd_non_match_in_hand =
               List.find p.hand ~f:(fun id ->
+                let o = obj_exn det id in
                 not_excluded id
+                && (not o.is_commander)
                 && (not (matches id))
-                && not (Card.Visibility.is_visible_to (obj_exn det id).visibility observer))
+                && not (Card.Visibility.is_visible_to o.visibility observer))
+            in
+            let non_match_in_hand =
+              match non_cmd_non_match_in_hand with
+              | Some _ as hit -> hit
+              | None ->
+                List.find p.hand ~f:(fun id ->
+                  not_excluded id
+                  && (not (matches id))
+                  && not (Card.Visibility.is_visible_to (obj_exn det id).visibility observer))
             in
             let match_in_lib =
               List.find p.library ~f:(fun id ->
@@ -2692,9 +2795,11 @@ let determinize_for_seat
                    if Ids.Card_instance_id.equal id lid then hid else id);
               det.eval_cache <- None;
               repair (remaining_attempts - 1)
-            | Some hid, None ->
-              (match fallback_oracle with
-               | Some oracle ->
+            | Some _, None ->
+              (* Never overwrite a commander's printed characteristics with a synthetic
+                 fallback oracle (Review #16 P1 #2). *)
+              (match non_cmd_non_match_in_hand, fallback_oracle with
+               | Some hid, Some oracle ->
                  let h_obj = obj_exn det hid in
                  Hashtbl.set
                    det.objects
@@ -2702,7 +2807,7 @@ let determinize_for_seat
                    ~data:{ h_obj with printed = Printed_characteristics.of_oracle oracle };
                  det.eval_cache <- None;
                  repair (remaining_attempts - 1)
-               | None -> ())
+               | _ -> ())
             | None, _ -> ()))
       in
       repair min_needed)
@@ -2827,10 +2932,10 @@ let determinize_for_seat
   in
   let rebuild_select_picks ctx (coll : Effect_frame.selection Effect_frame.collection) =
     match coll.task.from_zone, coll.task.destination with
-    | `Hand, `Discard ->
+    | `Hand, (`Discard | `Library_top | `Library_bottom) ->
       (* Never inspect private [List.length old_picks] for non-observer seats (CR 101.4,
-         e.g. Professor Onyx's ultimate): derive canonical count strictly from public
-         [coll.task.min] (Review #10 P1 #5). *)
+         e.g. Professor Onyx's ultimate, Brainstorm, Valakut Awakening): derive canonical
+         count strictly from public [coll.task.min] (Review #10 P1 #5, Review #16 P1 #3). *)
       let new_picks =
         List.map coll.picks ~f:(fun (s, old_picks) ->
           if Seat.equal s observer
@@ -3031,7 +3136,43 @@ let determinize_for_seat
            ; decision = Zone_choice (Commander (round, cid, dest_zone, hidden))
            }
          when not (Map.is_empty orig_gy_move_hidden) ->
-         let _id_map, new_cards = remap_move_entries round.moves.cards in
+         (* If this Commander move came from a deferred Hand -> Library_top/Library_bottom
+            [Collect_players (Select ...)] (e.g. Brainstorm, Valakut Awakening), derive
+            [new_cards] from the exact canonical [rebuild_select_picks] selection so move
+            batch and deferred collection share one consistent count and IDs
+            (Review #16 P1 #3). *)
+         let new_cards =
+           match det.pending_steps with
+           | Effect_step
+               ( ctx
+               , Collect_players
+                   ({ task =
+                        Select
+                          ({ from_zone = `Hand
+                           ; destination = (`Library_top | `Library_bottom) as dest_kind
+                           ; _
+                           } as task)
+                    ; picks = (mover_seat, _) :: _
+                    ; _
+                    } as coll) )
+             :: _
+             when not (Seat.equal mover_seat observer) ->
+             let rebuilt = rebuild_select_picks ctx { coll with task } in
+             let chosen =
+               List.Assoc.find rebuilt.picks mover_seat ~equal:Seat.equal
+               |> Option.value ~default:[]
+             in
+             let ordered =
+               match dest_kind with
+               | `Library_top -> List.rev chosen
+               | `Library_bottom -> chosen
+             in
+             gy_move_new_ids := Ids.Card_instance_id.Set.of_list ordered;
+             List.map ordered ~f:(fun id -> id, Zone.Library)
+           | _ ->
+             let _id_map, cards = remap_move_entries round.moves.cards in
+             cards
+         in
          (* When the commander choice is unannounced ([hidden = true]) for a non-observer,
             also clear [round.selected] so private earlier partner-commander answers do
             not leak into opponent samples (Review #15 P1 #3). *)
@@ -3552,27 +3693,12 @@ let determinize_for_seat
                 ~min:coll.task.min
                 ~max:new_max
                 opts)
-         | Effect_choice (ctx, Gifts_pick (opp, chosen, _ids)) ->
-           let new_chosen =
-             let rec take_distinct acc seen = function
-               | _ when List.length acc >= List.length chosen -> List.rev acc
-               | [] -> List.rev acc
-               | id :: rest ->
-                 let nm = Cr_object.physical_name (obj_exn det id) in
-                 if Set.mem seen nm
-                 then take_distinct acc seen rest
-                 else take_distinct (id :: acc) (Set.add seen nm) rest
-             in
-             take_distinct [] String.Set.empty p_prompt.library
-           in
-           let chosen_names =
-             List.map new_chosen ~f:(fun id -> Cr_object.physical_name (obj_exn det id))
-             |> String.Set.of_list
-           in
-           let new_ids =
-             List.filter p_prompt.library ~f:(fun id ->
-               not (Set.mem chosen_names (Cr_object.physical_name (obj_exn det id))))
-           in
+         | Effect_choice (ctx, Gifts_pick (opp, _chosen, _ids)) ->
+           (* Gifts Ungiven picks stay private until all cards are revealed (CR 701.20),
+              so never inspect private [List.length chosen] when rebuilding an opponent's
+              suspended search prompt (Review #16 P2). *)
+           let new_chosen = [] in
+           let new_ids = p_prompt.library in
            det.pending_continuation
            <- Some
                 (Await_choice

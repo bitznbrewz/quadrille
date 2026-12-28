@@ -647,10 +647,17 @@ let verify_with_encoding_once
           Option.exists legacy_cutoff ~f:(fun cutoff -> idx < cutoff)
         in
         Cr_engine.Inspect.set_legacy_pre_track_b_rules engine legacy_now;
+        (* Only translate pre-#09 physical combat IDs for historical steps strictly before
+           [legacy_cutoff]; post-migration live steps use opaque public IDs strictly
+           (Review #16 P1 #1). *)
+        let step_public_face_down_ids =
+          public_face_down_ids
+          || Option.exists legacy_cutoff ~f:(fun cutoff -> idx >= cutoff)
+        in
         (match
            apply_recorded_step
              ~round_mulligans:journal.round_mulligans
-             ~public_face_down_ids
+             ~public_face_down_ids:step_public_face_down_ids
              engine
              ~in_talk_window
              ~idx

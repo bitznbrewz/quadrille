@@ -5947,3 +5947,368 @@ let%test_unit "Review #15: Stock Up/Tutor deferred steps, partner Commander sele
   [%test_eq: String.Set.t Seat.Map.t] seen_hc1 seen_hc2;
   [%test_eq: Sexp.t] snap_hc1 snap_hc2
 ;;
+
+let%test_unit "Review #16: commander preserved under fallback discard repair, \
+               Brainstorm/Valakut Awakening hand-to-library selection erasure, filtered \
+               search ineligible commander location erasure, Mishra's Bauble commander \
+               dedup, and Gifts Ungiven search progress erasure"
+  =
+  let card = from_catalog in
+  let rec resolve_until_choose t =
+    match decision t with
+    | _, Choose_options _ -> ()
+    | seat, Priority _ ->
+      act t seat (Pass { standing_yield = None });
+      resolve_until_choose t
+    | _, other -> raise_s [%message "Unexpected prompt" (other : Action.Prompt_kind.t)]
+  in
+  let rec resolve_stack t =
+    match decision t with
+    | _, Priority _ when List.is_empty (I.stack_labels t) -> ()
+    | s, Priority _ ->
+      pass t s;
+      resolve_stack t
+    | s, Choose_options { options = "Draw normally" :: _; _ } ->
+      act t s (Choose_option_indices [ 0 ]);
+      resolve_stack t
+    | _, other ->
+      failwithf
+        "Expected Priority while resolving stack, got %s"
+        (Sexp.to_string (Action.Prompt_kind.sexp_of_t other))
+        ()
+  in
+  let sample_all_plains ~seat:_ ~unknown_hand_count ~unknown_library_count ~rng:_ =
+    ( List.init unknown_hand_count ~f:(fun _ -> card "Plains")
+    , List.init unknown_library_count ~f:(fun _ -> card "Plains") )
+  in
+  let tuck_commander t ~on_top seat cmd =
+    let proto = I.put_in_hand t ~owner:seat (card "Moonsnare Prototype") in
+    I.add_mana t seat (Color W) 2;
+    I.add_mana t seat (Color U) 2;
+    I.add_mana t seat (Color B) 2;
+    I.add_mana t seat (Color R) 2;
+    I.add_mana t seat (Color G) 2;
+    I.add_mana t seat Colorless 5;
+    I.set_phase t ~active:seat Precombat_main;
+    let cast_idx =
+      List.find_mapi (priority t seat) ~f:(fun i c ->
+        match c with
+        | Action.Legal_choice.Cast_spell { card_name; _ }
+          when String.is_substring card_name ~substring:(Cr_object.physical_name cmd) ->
+          Some i
+        | _ -> None)
+      |> Option.value_exn
+    in
+    act t seat (Choose_legal_index { index = cast_idx; mana_constraint = None });
+    resolve_stack t;
+    I.add_mana t seat (Color U) 1;
+    I.add_mana t seat Colorless 4;
+    I.set_phase t ~active:seat Precombat_main;
+    let ch_idx =
+      List.find_mapi (priority t seat) ~f:(fun i c ->
+        match c with
+        | Action.Legal_choice.Cast_spell { card_name; target; _ }
+          when String.is_substring card_name ~substring:"Channel"
+               && Option.equal Action.Target.equal target (Some (Permanent cmd.id)) ->
+          Some i
+        | _ -> None)
+      |> Option.value_exn
+    in
+    ignore proto;
+    act t seat (Choose_legal_index { index = ch_idx; mana_constraint = None });
+    resolve_until_choose t;
+    act t seat (Choose_option_indices [ (if on_top then 0 else 1) ]);
+    act t seat (Choose_option_indices [ 1 ])
+  in
+  (* P1 #2: Tuck Zedruu, resolve Thirst for Knowledge, choose artifact discard, then
+     determinize across seeds 0..30 with all-Plains sampler: Zedruu MUST keep its true
+     identity (never overwritten with "Hidden Artifact"). *)
+  let t_tfk = engine () in
+  Cr_engine.set_check_invariants t_tfk true;
+  let zed_tfk = List.hd_exn (I.command_zone t_tfk Seat_0) in
+  tuck_commander t_tfk ~on_top:true Seat_0 zed_tfk;
+  ignore (I.put_in_hand t_tfk ~owner:Seat_0 (find_playgroup "Sol Ring") : Cr_object.t);
+  let tfk = I.put_in_hand t_tfk ~owner:Seat_0 (card "Thirst for Knowledge") in
+  I.add_mana t_tfk Seat_0 (Color U) 1;
+  I.add_mana t_tfk Seat_0 Colorless 2;
+  I.set_phase t_tfk ~active:Seat_0 Precombat_main;
+  A.activate t_tfk tfk "Thirst for Knowledge";
+  let rec until_mode () =
+    match decision t_tfk with
+    | Seat_0, Choose_options { options = "Draw normally" :: _; _ } ->
+      act t_tfk Seat_0 (Choose_option_indices [ 0 ]);
+      until_mode ()
+    | Seat_0, Choose_options _ -> ()
+    | s, Priority _ ->
+      pass t_tfk s;
+      until_mode ()
+    | _, other ->
+      raise_s [%message "Unexpected TFK prompt" (other : Action.Prompt_kind.t)]
+  in
+  until_mode ();
+  (* Choose mode 0: "Discard an artifact". *)
+  act t_tfk Seat_0 (Choose_option_indices [ 0 ]);
+  for seed = 0 to 30 do
+    let det =
+      Cr_engine.determinize_for_seat
+        t_tfk
+        ~observer:Seat_1
+        ~seed
+        ~sample_opponent_cards:sample_all_plains
+    in
+    Cr_engine.invariant det;
+    let z = I.find_object det zed_tfk.id |> Option.value_exn in
+    assert z.is_commander;
+    [%test_eq: string] "Zedruu the Greathearted" (Cr_object.physical_name z)
+  done;
+  (* P1 #3a: Brainstorm + tucked Zedruu -> varying the 2 cards put back produces
+     bit-identical Seat_1 views and determinized snapshots! *)
+  let make_brainstorm_world idxs =
+    let t = engine () in
+    Cr_engine.set_check_invariants t true;
+    tuck_commander t ~on_top:false Seat_0 (List.hd_exn (I.command_zone t Seat_0));
+    let bs = I.put_in_hand t ~owner:Seat_0 (card "Brainstorm") in
+    I.add_mana t Seat_0 (Color U) 1;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t bs "Brainstorm";
+    let rec until_put () =
+      match decision t with
+      | Seat_0, Choose_options { options = "Draw normally" :: _; _ } ->
+        act t Seat_0 (Choose_option_indices [ 0 ]);
+        until_put ()
+      | Seat_0, Choose_options _ -> ()
+      | s, Priority _ ->
+        pass t s;
+        until_put ()
+      | _, other ->
+        raise_s [%message "Unexpected BS prompt" (other : Action.Prompt_kind.t)]
+    in
+    until_put ();
+    act t Seat_0 (Choose_option_indices idxs);
+    let view = Cr_engine.project_for_seat t Seat_1 in
+    let det =
+      Cr_engine.determinize_for_seat
+        t
+        ~observer:Seat_1
+        ~seed:37
+        ~sample_opponent_cards:sample_all_plains
+    in
+    Cr_engine.invariant det;
+    view, I.gameplay_snapshot det
+  in
+  let v_bs1, snap_bs1 = make_brainstorm_world [ 0; 1 ] in
+  let v_bs2, snap_bs2 = make_brainstorm_world [ 2; 3 ] in
+  [%test_eq: View.Seat_view.t] v_bs1 v_bs2;
+  [%test_eq: Sexp.t] snap_bs1 snap_bs2;
+  (* P1 #3b: Valakut Awakening + tucked Zedruu -> picking 1 card vs 4 cards produces
+     bit-identical Seat_1 views, snapshots, and identical draw counts! *)
+  let make_valakut_world idxs =
+    let t = engine () in
+    Cr_engine.set_check_invariants t true;
+    tuck_commander t ~on_top:false Seat_0 (List.hd_exn (I.command_zone t Seat_0));
+    let va = I.put_in_hand t ~owner:Seat_0 (card "Valakut Awakening") in
+    I.add_mana t Seat_0 (Color R) 1;
+    I.add_mana t Seat_0 Colorless 2;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t va "Valakut Awakening";
+    resolve_until_choose t;
+    act t Seat_0 (Choose_option_indices idxs);
+    let view = Cr_engine.project_for_seat t Seat_1 in
+    let det =
+      Cr_engine.determinize_for_seat
+        t
+        ~observer:Seat_1
+        ~seed:37
+        ~sample_opponent_cards:sample_all_plains
+    in
+    Cr_engine.invariant det;
+    let snap = I.gameplay_snapshot det in
+    (* Decline Commander replacement -> Valakut draws canonical count. *)
+    act det Seat_0 (Choose_option_indices [ 1 ]);
+    resolve_stack det;
+    Cr_engine.invariant det;
+    view, snap, List.length (I.hand det Seat_0)
+  in
+  let v_va1, snap_va1, hand_va1 = make_valakut_world [ 0 ] in
+  let v_va2, snap_va2, hand_va2 = make_valakut_world [ 0; 1; 2; 3 ] in
+  [%test_eq: View.Seat_view.t] v_va1 v_va2;
+  [%test_eq: Sexp.t] snap_va1 snap_va2;
+  [%test_eq: int] hand_va1 hand_va2;
+  (* P1 #4: Inevitable Betrayal searching Seat_1's library for a Creature while Shorikai
+     (non-creature commander!) is tucked in Hand vs Library -> bit-identical Seat_0 views,
+     exclusions, and determinized snapshots! *)
+  let make_betrayal_shorikai_world on_top =
+    let base_pod = Sample_decks.default_pod in
+    let shorikai_oracle =
+      { (card "Shorikai, Genesis Engine") with
+        oracle_text = "Shorikai, Genesis Engine can be your commander."
+      }
+    in
+    let search_cre_oracle =
+      Cr_rules_test.mk_card ~types:[ Sorcery ] ~colored:[ U ] "Test Steal Creature R16"
+    in
+    let search_cre_def =
+      { (Dsl.Card_def.default ~name:"Test Steal Creature R16" ~coverage:Full) with
+        spell =
+          Resolve
+            (Core
+               (Search_library
+                  { who = Target (`Player Opponent)
+                  ; filter = Has_type Creature
+                  ; to_zone = Battlefield
+                  ; to_top = false
+                  ; tapped = false
+                  ; count = 1
+                  ; reveal = false
+                  ; optional = false
+                  ; shuffle = true
+                  ; by_controller = true
+                  }))
+      }
+    in
+    let decks =
+      List.map base_pod ~f:(fun (s, d) ->
+        if Seat.equal s Seat_1
+        then
+          ( s
+          , { d with
+              Deck.commander = shorikai_oracle
+            ; partner = None
+            ; mainboard =
+                List.init 98 ~f:(fun _ -> card "Island") @ [ card "Mulldrifter" ]
+            } )
+        else s, d)
+    in
+    let t =
+      Cr_engine.create
+        ~game_id:(Ids.Game_id.of_int 9916)
+        ~seed:1
+        ~enable_talk:false
+        ~opening_mulligans:false
+        ~extra_defs:
+          (String.Map.of_alist_exn [ "Test Steal Creature R16", search_cre_def ])
+        ~decks
+        ()
+      |> Result.ok_or_failwith
+    in
+    Cr_engine.set_check_invariants t true;
+    let shorikai = List.hd_exn (I.command_zone t Seat_1) in
+    tuck_commander t ~on_top Seat_1 shorikai;
+    let nw = I.put_in_hand t ~owner:Seat_1 (card "Night's Whisper") in
+    I.add_mana t Seat_1 (Color B) 1;
+    I.add_mana t Seat_1 Colorless 1;
+    I.set_phase t ~active:Seat_1 Precombat_main;
+    let nw_idx =
+      List.find_mapi (priority t Seat_1) ~f:(fun i c ->
+        match c with
+        | Action.Legal_choice.Cast_spell { card_name; _ }
+          when String.is_substring card_name ~substring:"Night's Whisper" -> Some i
+        | _ -> None)
+      |> Option.value_exn
+    in
+    ignore nw;
+    act t Seat_1 (Choose_legal_index { index = nw_idx; mana_constraint = None });
+    resolve_stack t;
+    [%test_eq: Zone.t] (if on_top then Hand else Library) shorikai.zone;
+    let ib = I.put_in_hand t ~owner:Seat_0 search_cre_oracle in
+    I.add_mana t Seat_0 (Color U) 1;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t ~target:(Action.Target.Player Seat_1) ib "Test Steal Creature R16";
+    resolve_until_choose t;
+    let view = Cr_engine.project_for_seat t Seat_0 in
+    let seen = I.public_seen_card_names t ~observer:Seat_0 in
+    let det =
+      Cr_engine.determinize_for_seat
+        t
+        ~observer:Seat_0
+        ~seed:37
+        ~sample_opponent_cards:sample_all_plains
+    in
+    Cr_engine.invariant det;
+    view, seen, I.gameplay_snapshot det
+  in
+  let v_ib1, seen_ib1, snap_ib1 = make_betrayal_shorikai_world true in
+  let v_ib2, seen_ib2, snap_ib2 = make_betrayal_shorikai_world false in
+  [%test_eq: View.Seat_view.t] v_ib1 v_ib2;
+  [%test_eq: String.Set.t Seat.Map.t] seen_ib1 seen_ib2;
+  [%test_eq: Sexp.t] snap_ib1 snap_ib2;
+  (* P2 #1: Mishra's Bauble peeking at Seat_1's tucked commander on top of library does
+     NOT duplicate the commander as a second non-commander object! *)
+  let t_mb = engine () in
+  Cr_engine.set_check_invariants t_mb true;
+  let cmd1 = List.hd_exn (I.command_zone t_mb Seat_1) in
+  let cmd1_name = Cr_object.physical_name cmd1 in
+  tuck_commander t_mb ~on_top:true Seat_1 cmd1;
+  let bauble = I.put_on_battlefield t_mb ~owner:Seat_0 (card "Mishra's Bauble") in
+  I.set_phase t_mb ~active:Seat_0 Precombat_main;
+  A.activate t_mb ~target:(Action.Target.Player Seat_1) bauble "Look";
+  resolve_until_choose t_mb;
+  let det_mb =
+    Cr_engine.determinize_for_seat
+      t_mb
+      ~observer:Seat_0
+      ~seed:37
+      ~sample_opponent_cards:sample_all_plains
+  in
+  Cr_engine.invariant det_mb;
+  let top_mb = I.library det_mb Seat_1 |> List.hd_exn in
+  assert top_mb.is_commander;
+  [%test_eq: Ids.Card_instance_id.t] cmd1.id top_mb.id;
+  let cmd_copies =
+    List.count
+      (I.library det_mb Seat_1 @ I.hand det_mb Seat_1)
+      ~f:(fun o -> String.equal (Cr_object.physical_name o) cmd1_name)
+  in
+  [%test_eq: int] 1 cmd_copies;
+  (* P2 #2: Gifts Ungiven private search progress (1 pick vs 3 picks) produces
+     bit-identical Seat_1 views and determinized snapshots! *)
+  let make_gifts_prog_world n_picks =
+    let t = engine () in
+    Cr_engine.set_check_invariants t true;
+    let picks =
+      [ I.put_on_top_of_library t ~owner:Seat_0 (card "Opt")
+      ; I.put_on_top_of_library t ~owner:Seat_0 (card "Ponder")
+      ; I.put_on_top_of_library t ~owner:Seat_0 (card "Grizzly Bears")
+      ]
+    in
+    let gifts = I.put_in_hand t ~owner:Seat_0 (card "Gifts Ungiven") in
+    I.add_mana t Seat_0 (Color U) 1;
+    I.add_mana t Seat_0 Colorless 3;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t ~target:(Action.Target.Player Seat_1) gifts "Gifts Ungiven";
+    resolve_until_choose t;
+    List.iter (List.take picks n_picks) ~f:(fun obj ->
+      match decision t with
+      | Seat_0, Choose_options { options; _ } ->
+        let idx =
+          List.findi_exn options ~f:(fun _ o ->
+            String.is_substring
+              o
+              ~substring:(sprintf "#%d" (Ids.Card_instance_id.to_int obj.id)))
+          |> fst
+        in
+        act t Seat_0 (Choose_option_indices [ idx ])
+      | _ -> failwith "Expected Gifts pick prompt");
+    let view = Cr_engine.project_for_seat t Seat_1 in
+    let det =
+      Cr_engine.determinize_for_seat
+        t
+        ~observer:Seat_1
+        ~seed:37
+        ~sample_opponent_cards:sample_all_plains
+    in
+    Cr_engine.invariant det;
+    let prompt_det = I.pending_prompt det in
+    (* With all-Plains sampler, picking 1 card immediately exhausts distinct names and
+       moves to Seat_1's split prompt identically in BOTH worlds! *)
+    act det Seat_0 (Choose_option_indices [ 0 ]);
+    Cr_engine.invariant det;
+    let split_prompt = I.pending_prompt det in
+    view, prompt_det, split_prompt
+  in
+  let v_gp1, pr_gp1, sp_gp1 = make_gifts_prog_world 1 in
+  let v_gp3, pr_gp3, sp_gp3 = make_gifts_prog_world 3 in
+  [%test_eq: View.Seat_view.t] v_gp1 v_gp3;
+  [%test_eq: (Seat.t * Action.Prompt_kind.t) option] pr_gp1 pr_gp3;
+  [%test_eq: (Seat.t * Action.Prompt_kind.t) option] sp_gp1 sp_gp3
+;;

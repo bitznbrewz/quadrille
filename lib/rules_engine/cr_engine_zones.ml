@@ -1916,7 +1916,7 @@ let move_group t ~before ?on_departures ?(graveyard_orders = []) moves ~f =
     if Zone.equal obj.zone Battlefield then fire_departure_triggers t ~before obj);
   (* Bulk-unlink batched Library cards in one O(L) pass per owner so committing N milled
      cards in any order (including canonically sorted IDs after graveyard announcement)
-     stays strictly O(N + L) instead of O(N * L) (Review #15 P2). *)
+     avoids O(N * L) repeated library scans (Review #15 P2). *)
   let bulk_lib_unlinked =
     let by_owner = Seat.Table.create () in
     List.iter moves ~f:(fun ((obj : Cr_object.t), _) ->

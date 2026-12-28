@@ -2605,6 +2605,13 @@ let replay_recorded_steps_into_session
         Option.exists legacy_pre_track_b_until_step ~f:(fun cutoff -> idx < cutoff)
       in
       Cr_engine.Inspect.set_legacy_pre_track_b_rules t.engine legacy_now;
+      (* Only translate pre-#09 physical combat IDs for historical steps strictly before
+         [legacy_pre_track_b_until_step]; live post-migration steps use opaque public IDs
+         strictly (Review #16 P1 #1). *)
+      let step_public_face_down_ids =
+        public_face_down_ids
+        || Option.exists legacy_pre_track_b_until_step ~f:(fun cutoff -> idx >= cutoff)
+      in
       let pre_opening_info =
         match step with
         | Quadrille_pod.Replay_journal.Recorded_step.Action_step { seat; _ } ->
@@ -2616,7 +2623,7 @@ let replay_recorded_steps_into_session
       in
       (match Quadrille_pod.Replay_journal.apply_recorded_step
                ~round_mulligans
-               ~public_face_down_ids
+               ~public_face_down_ids:step_public_face_down_ids
                t.engine
                ~in_talk_window
                ~idx
