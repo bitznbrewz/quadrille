@@ -145,6 +145,19 @@ module Inspect : sig
       checkpoint, including object identities and the random stream. *)
   val with_saved_state : t -> f:(t -> 'a) -> 'a
 
+  (** Test whether [action] would be accepted for [seat] using a single
+      checkpoint and unconditional restore (including on exceptions), without
+      recording rejection audit events or mutating [t]. *)
+  val probe_action_legal : t -> Seat.t -> Action.t -> bool
+
+  (** Check whether [attacker] can pay the minimum required post-tap attack
+      taxes for [assignments] without taking a state checkpoint. *)
+  val can_afford_attack_tax
+    :  t
+    -> attacker:Seat.t
+    -> Action.Attack_assignment.t list
+    -> bool
+
   (** Replace a live suspension by the decoded form of its S-expression.
       Tests can resume it through the normal action API. *)
   val round_trip_suspension : t -> unit

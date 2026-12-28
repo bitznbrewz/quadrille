@@ -173,6 +173,15 @@ val project_view_interned
   -> t
   -> View.t * Card_catalog_entry.t list
 
+(** Broadcast-local snapshot of viewer-independent public rules metadata
+    (per-seat open mana, mana pools, alive flags, combat, mulligan status) so
+    multi-client room broadcasts compute public totals once per revision. *)
+module Public_rules_snapshot : sig
+  type t
+end
+
+val public_rules_snapshot : t -> Public_rules_snapshot.t
+
 (** Project the Rules-Enforced prompt, priority, mana, and combat metadata for [viewer].
     Each undecided seat receives its own opening prompt. After mulligans only
     the currently awaiting seat receives a prompt and playable card IDs. *)
@@ -180,6 +189,7 @@ val project_rules_state
   :  viewer:Viewer.t
   -> seats_readiness:Protocol.Rules_seat_readiness.t list
   -> ?recovery_notice:Protocol.Room_recovery_notice.t
+  -> ?public_snapshot:Public_rules_snapshot.t
   -> t
   -> Protocol.Rules_state_view.t
 

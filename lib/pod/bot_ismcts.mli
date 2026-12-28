@@ -67,6 +67,7 @@ module Session : sig
 
   val create
     :  ?config:Config.t
+    -> ?observer_view:View.Seat_view.t
     -> engine:Cr_engine.t
     -> observer:Seat.t
     -> persona:Heuristic_agent.Persona.t
@@ -86,6 +87,7 @@ end
     [Declare_blockers]). Does not mutate [engine]. *)
 val search
   :  ?config:Config.t
+  -> ?observer_view:View.Seat_view.t
   -> engine:Cr_engine.t
   -> observer:Seat.t
   -> persona:Heuristic_agent.Persona.t

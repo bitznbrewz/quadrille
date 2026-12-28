@@ -595,12 +595,12 @@ let validate_root_moves
   ~(ledger : Table_talk.Social_ledger.t)
   ~(view : View.Seat_view.t)
   ~(prompt : Action.Prompt_kind.t)
+  ~(max_legal : int)
   (moves : candidate_move list)
   : candidate_move list
   =
   let is_legal (action : Action.t) =
-    Cr_engine.Inspect.with_saved_state det_check ~f:(fun d ->
-      Result.is_ok (Cr_engine.apply_action d observer action))
+    Cr_engine.Inspect.probe_action_legal det_check observer action
   in
   let extra_moves =
     match prompt with
@@ -613,19 +613,28 @@ let validate_root_moves
           (Cr_engine.fallback_action det_check prompt)
       in
       let single_def_moves =
-        List.map legal_defenders ~f:(fun def ->
+        List.filter_map legal_defenders ~f:(fun def ->
           let canon =
             List.map eligible_attackers ~f:(fun id -> id, def)
             |> List.sort ~compare:(fun (a1, s1) (a2, s2) ->
               let c = Ids.Card_instance_id.compare a1 a2 in
               if c <> 0 then c else Seat.compare s1 s2)
           in
-          { key = Action_key.Declare_attackers canon
-          ; action = Action.Declare_attackers (attack_assignments_of_canon canon)
-          ; label = sprintf "Attack (%d) -> %s" (List.length canon) (Seat.to_string def)
-          ; prior_score = 2.0
-          ; policy_bias = pact_policy_bias_for_attack ~ledger ~view ~seat:observer canon
-          })
+          let assignments = attack_assignments_of_canon canon in
+          if not
+               (Cr_engine.Inspect.can_afford_attack_tax
+                  det_check
+                  ~attacker:observer
+                  assignments)
+          then None
+          else
+            Some
+              { key = Action_key.Declare_attackers canon
+              ; action = Action.Declare_attackers assignments
+              ; label = sprintf "Attack (%d) -> %s" (List.length canon) (Seat.to_string def)
+              ; prior_score = 2.0
+              ; policy_bias = pact_policy_bias_for_attack ~ledger ~view ~seat:observer canon
+              })
       in
       fb :: single_def_moves
     | Priority _ | Declare_blockers _ | Choose_options _ -> []
@@ -640,7 +649,15 @@ let validate_root_moves
       let c = Float.compare b.prior_score a.prior_score in
       if c <> 0 then c else Action_key.compare a.key b.key)
   in
-  let legal = List.filter combined ~f:(fun m -> is_legal m.action) in
+  let rec take_legal acc count = function
+    | [] -> List.rev acc
+    | _ when count >= max_legal -> List.rev acc
+    | m :: rest ->
+      if is_legal m.action
+      then take_legal (m :: acc) (count + 1) rest
+      else take_legal acc count rest
+  in
+  let legal = take_legal [] 0 combined in
   if not (List.is_empty legal)
   then legal
   else
@@ -820,10 +837,7 @@ module Session = struct
         ~retry_error:None
         ()
     in
-    let ok =
-      Cr_engine.Inspect.with_saved_state validator_engine ~f:(fun e ->
-        Result.is_ok (Cr_engine.apply_action e observer raw_action))
-    in
+    let ok = Cr_engine.Inspect.probe_action_legal validator_engine observer raw_action in
     let action =
       if ok then raw_action else Cr_engine.fallback_action validator_engine prompt
     in
@@ -832,6 +846,7 @@ module Session = struct
 
   let create
     ?(config = Config.default)
+    ?observer_view
     ~(engine : Cr_engine.t)
     ~(observer : Seat.t)
     ~(persona : Heuristic_agent.Persona.t)
@@ -840,7 +855,19 @@ module Session = struct
     ()
     : t
     =
-    let root_view = Cr_engine.project_for_seat engine observer in
+    let root_view =
+      match observer_view with
+      | Some view ->
+        if not (Seat.equal view.View.Seat_view.for_seat observer)
+        then
+          invalid_argf
+            "Bot_ismcts.Session.create: observer_view belongs to %s, expected %s"
+            (Seat.to_string view.for_seat)
+            (Seat.to_string observer)
+            ();
+        view
+      | None -> Cr_engine.project_for_seat engine observer
+    in
     if config.iterations <= 0
     then
       { state =
@@ -921,8 +948,8 @@ module Session = struct
             ~ledger
             ~view:root_view
             ~prompt
+            ~max_legal:config.max_root_actions
             raw_moves
-          |> fun ms -> List.take ms config.max_root_actions
         in
         (* Only take the zero-iteration lethal shortcut for pact-compliant attacks; any
            pact-restricted attack must prove an actual engine-confirmed terminal victory
@@ -1294,6 +1321,7 @@ end
 
 let search
   ?(config = Config.default)
+  ?observer_view
   ~(engine : Cr_engine.t)
   ~(observer : Seat.t)
   ~(persona : Heuristic_agent.Persona.t)
@@ -1302,7 +1330,9 @@ let search
   ()
   : Search_result.t
   =
-  let session = Session.create ~config ~engine ~observer ~persona ~ledger ~prompt () in
+  let session =
+    Session.create ~config ?observer_view ~engine ~observer ~persona ~ledger ~prompt ()
+  in
   Session.step_batch session ~max_iters:config.iterations;
   Session.finish session
 ;;

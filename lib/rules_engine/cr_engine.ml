@@ -996,6 +996,60 @@ let set_check_invariants = Cr_engine_view.set_check_invariants
 module Inspect = struct
   include Cr_engine_view.Inspect
 
+  let probe_action_legal t seat action =
+    match t.outcome with
+    | Some _ -> false
+    | None ->
+      let before = checkpoint t in
+      Exn.protect
+        ~f:(fun () ->
+          clear_temporary_reveals t;
+          let result =
+            match t.opening with
+            | Some op -> apply_opening_action t op seat action
+            | None -> apply_action_inner t seat action
+          in
+          Result.is_ok result)
+        ~finally:(fun () -> rollback t before)
+  ;;
+
+  let can_afford_attack_tax t ~attacker (assignments : Action.Attack_assignment.t list) =
+    if List.is_empty assignments
+    then true
+    else (
+      let eval = evaluate_battlefield t in
+      let taps =
+        List.fold
+          assignments
+          ~init:Ids.Card_instance_id.Set.empty
+          ~f:(fun acc a ->
+            match Map.find eval a.attacker with
+            | Some ev when not (Evaluated_characteristics.has_keyword ev Vigilance) ->
+              Set.add acc a.attacker
+            | _ -> acc)
+      in
+      let min_tax_for_defender def =
+        let player_tax = attack_tax_against t ~defender:def ~num_attackers:1 in
+        match defending_planeswalkers t ~eval def with
+        | [] -> player_tax
+        | _ ->
+          Int.min player_tax (attack_tax_against_planeswalker t ~defender:def ~num_attackers:1)
+      in
+      let total_min_tax =
+        List.sum (module Int) assignments ~f:(fun a -> min_tax_for_defender a.defender)
+      in
+      if total_min_tax <= 0
+      then true
+      else (
+        let sources = untapped_mana_sources ~assume_tapped:taps t attacker in
+        Option.is_some
+          (Cr_engine_targeting.solve_mana_cost
+             ~sources
+             t
+             attacker
+             (Cr_mana_cost.make ~generic:total_min_tax []))))
+  ;;
+
   let payment_kind t ~index =
     match List.nth t.pending_internal_choices index with
     | Some (Int_cast_spell _) -> Some `Spell

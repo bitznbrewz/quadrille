@@ -479,9 +479,9 @@ let sparky_available (bot : bot_seat_state) =
 let bot_decide t (bot : bot_seat_state) ~tier ~prompt ~retry_error =
   let decision_id = t.next_decision_id in
   t.next_decision_id <- P_ids.Decision_id.succ decision_id;
-  let view = Cr_engine.project_for_seat t.engine bot.proto_seat in
   match bot.llm_agent with
   | Some llm when sparky_available bot ->
+    let view = Cr_engine.project_for_seat t.engine bot.proto_seat in
     set_bot_status t bot "Thinking (Sparky)…";
     let before_fb = Quadrille_pod.Openai_agent.Telemetry.fallbacks bot.telemetry in
     let%bind result =
@@ -511,6 +511,7 @@ let bot_decide t (bot : bot_seat_state) ~tier ~prompt ~retry_error =
        in
        action)
   | Some _ ->
+    let view = Cr_engine.project_for_seat t.engine bot.proto_seat in
     set_bot_status t bot "Heuristic fallback (Sparky asleep)";
     let%map action, _meta =
       bot.heuristic_agent.decide ~decision_id ~tier ~view ~prompt ~retry_error
@@ -545,6 +546,7 @@ let bot_decide t (bot : bot_seat_state) ~tier ~prompt ~retry_error =
        in
        step_loop ()
      | _ ->
+       let view = Cr_engine.project_for_seat t.engine bot.proto_seat in
        let%map action, _meta =
          bot.heuristic_agent.decide ~decision_id ~tier ~view ~prompt ~retry_error
        in
@@ -1845,13 +1847,74 @@ let current_decision_id t seat =
   (t.decision_serials.(seat) * Array.length t.decision_serials) + seat
 ;;
 
+module Public_rules_snapshot = struct
+  type player_public =
+    { proto_seat : P_seat.t
+    ; seat_idx : int
+    ; alive : bool
+    ; open_mana_sources : int
+    ; mana_pool : (string * int) list
+    }
+
+  type t =
+    { players : player_public list
+    ; combat : Protocol.Rules_combat_state.t
+    ; auto_passes_compressed : int
+    ; mulligan_status : Protocol.Mulligan_seat_status.t list
+    }
+end
+
+let public_rules_snapshot t : Public_rules_snapshot.t =
+  let players =
+    List.map t.seats ~f:(fun ps ->
+      { Public_rules_snapshot.proto_seat = ps
+      ; seat_idx = P_seat.to_int ps
+      ; alive = Cr_engine.Inspect.is_alive t.engine ps
+      ; open_mana_sources = Cr_engine.Inspect.open_mana_sources t.engine ps
+      ; mana_pool = mana_pool_to_alist (Cr_engine.Inspect.mana_pool t.engine ps)
+      })
+  in
+  let combat : Protocol.Rules_combat_state.t =
+    { attackers =
+        Cr_engine.Inspect.combat_attackers t.engine
+        |> List.map ~f:(fun (attacker, defender) ->
+          { Protocol.Rules_attack_assignment.attacker =
+              P_ids.Card_instance_id.to_int attacker
+          ; defender = P_seat.to_int defender
+          })
+    ; blockers =
+        Cr_engine.Inspect.combat_blockers t.engine
+        |> List.map ~f:(fun (blocker, attacker) ->
+          { Protocol.Rules_block_assignment.blocker = P_ids.Card_instance_id.to_int blocker
+          ; attacker = P_ids.Card_instance_id.to_int attacker
+          })
+    }
+  in
+  let mulligan_status =
+    Cr_engine.Inspect.mulligan_status t.engine
+    |> List.map ~f:(fun (ps, mulligans_taken, kept) ->
+      { Protocol.Mulligan_seat_status.seat = P_seat.to_int ps; mulligans_taken; kept })
+  in
+  { players
+  ; combat
+  ; auto_passes_compressed = (Cr_engine.stats t.engine).auto_passes_compressed
+  ; mulligan_status
+  }
+;;
+
 let project_rules_state
       ~(viewer : Viewer.t)
       ~(seats_readiness : Protocol.Rules_seat_readiness.t list)
       ?recovery_notice
+      ?public_snapshot
       t
   : Protocol.Rules_state_view.t
   =
+  let pub =
+    match public_snapshot with
+    | Some s -> s
+    | None -> public_rules_snapshot t
+  in
   let awaiting_seat, decision, playable_card_ids = decision_for_viewer t viewer in
   let playable_library_top_id =
     match viewer, playable_card_ids with
@@ -1903,17 +1966,18 @@ let project_rules_state
     | Viewer.Spectator -> None, false
   in
   let players_meta =
-    List.map t.seats ~f:(fun ps ->
-      let seat_idx = P_seat.to_int ps in
+    List.map pub.players ~f:(fun pp ->
+      let ps = pp.proto_seat in
+      let seat_idx = pp.seat_idx in
       let is_owner =
         match viewer with
         | Viewer.Seat v -> v = seat_idx
         | Viewer.Spectator -> false
       in
       { Protocol.Rules_player_meta.seat = seat_idx
-      ; alive = Cr_engine.Inspect.is_alive t.engine ps
-      ; open_mana_sources = Cr_engine.Inspect.open_mana_sources t.engine ps
-      ; mana_pool = mana_pool_to_alist (Cr_engine.Inspect.mana_pool t.engine ps)
+      ; alive = pp.alive
+      ; open_mana_sources = pp.open_mana_sources
+      ; mana_pool = pp.mana_pool
       ; wishboard =
           if is_owner then
             List.map (Cr_engine.Inspect.wishboard t.engine ps) ~f:Cr_types.Cr_object.physical_name
@@ -1927,27 +1991,6 @@ let project_rules_state
           else None
       ; hold_priority = if is_owner then Cr_engine.Inspect.hold_priority t.engine ps else false
       })
-  in
-  let combat : Protocol.Rules_combat_state.t =
-    { attackers =
-        Cr_engine.Inspect.combat_attackers t.engine
-        |> List.map ~f:(fun (attacker, defender) ->
-          { Protocol.Rules_attack_assignment.attacker =
-              P_ids.Card_instance_id.to_int attacker
-          ; defender = P_seat.to_int defender
-          })
-    ; blockers =
-        Cr_engine.Inspect.combat_blockers t.engine
-        |> List.map ~f:(fun (blocker, attacker) ->
-          { Protocol.Rules_block_assignment.blocker = P_ids.Card_instance_id.to_int blocker
-          ; attacker = P_ids.Card_instance_id.to_int attacker
-          })
-    }
-  in
-  let mulligan_status =
-    Cr_engine.Inspect.mulligan_status t.engine
-    |> List.map ~f:(fun (ps, mulligans_taken, kept) ->
-      { Protocol.Mulligan_seat_status.seat = P_seat.to_int ps; mulligans_taken; kept })
   in
   { Protocol.Rules_state_view.mode = Protocol.Rules_mode.Rules_enforced
   ; phase = t.phase
@@ -1965,9 +2008,9 @@ let project_rules_state
   ; my_standing_yield
   ; my_hold_priority
   ; players_meta
-  ; combat
-  ; auto_passes_compressed = (Cr_engine.stats t.engine).auto_passes_compressed
-  ; mulligan_status
+  ; combat = pub.combat
+  ; auto_passes_compressed = pub.auto_passes_compressed
+  ; mulligan_status = pub.mulligan_status
   ; recovery_notice
   }
 ;;

@@ -312,10 +312,18 @@ let try_pay_simple_sources (avail : sim_source list) (c : card_info)
         List.exists used ~f:(fun u ->
           Ids.Card_instance_id.equal s.mana_source.source_id u.mana_source.source_id)
       in
+      let same_simple_opts (a : sim_source) (b : sim_source) =
+        Option.equal
+          (List.equal Cr_types.Mana_symbol.equal)
+          a.simple_opts
+          b.simple_opts
+      in
       (* Pick [need] least-flexible unused sources ONLY when the choice is strictly
-         unambiguous (all unused sources are needed, or there is a strict flexibility gap
-         between the picked and unpicked sources). Any tie defers to Cr_mana.solve_payment
-         so tie-breaking and remaining mana colors remain 100% identical. *)
+         unambiguous (all unused sources are needed, there is a strict flexibility gap
+         between the picked and unpicked sources, or all unused sources at the boundary
+         flexibility tier produce the exact same mana options). Any remaining ambiguity
+         defers to Cr_mana.solve_payment so tie-breaking and remaining mana colors remain
+         100% identical. *)
       let pick_generic_unique ~used ~need =
         if need = 0
         then Some []
@@ -332,7 +340,10 @@ let try_pay_simple_sources (avail : sim_source list) (c : card_info)
             in
             let last_picked = List.nth_exn sorted (need - 1) in
             let first_unpicked = List.nth_exn sorted need in
-            if source_len last_picked < source_len first_unpicked
+            let boundary_len = source_len last_picked in
+            if boundary_len < source_len first_unpicked
+               || List.for_all sorted ~f:(fun s ->
+                    source_len s <> boundary_len || same_simple_opts s last_picked)
             then Some (List.take sorted need)
             else None))
       in
@@ -347,6 +358,7 @@ let try_pay_simple_sources (avail : sim_source list) (c : card_info)
         let best_src = ref None in
         let best_len = ref Int.max_value in
         let best_count = ref 0 in
+        let all_best_same = ref true in
         List.iter avail ~f:(fun s ->
           match s.simple_opts with
           | Some opts when List.mem opts target ~equal:Cr_types.Mana_symbol.equal ->
@@ -355,14 +367,20 @@ let try_pay_simple_sources (avail : sim_source list) (c : card_info)
             then (
               best_len := len;
               best_src := Some s;
-              best_count := 1)
+              best_count := 1;
+              all_best_same := true)
             else if len = !best_len
-            then incr best_count
+            then (
+              incr best_count;
+              match !best_src with
+              | Some first ->
+                if not (same_simple_opts s first) then all_best_same := false
+              | None -> ())
           | _ -> ());
         (match !best_src with
          | None -> Some None
          | Some _ when n_avail = mv -> Some (Some avail)
-         | Some s when !best_count = 1 ->
+         | Some s when !best_count = 1 || !all_best_same ->
            (match pick_generic_unique ~used:[ s ] ~need:generic with
             | Some gen_tapped -> Some (Some (s :: gen_tapped))
             | None -> None)
@@ -404,25 +422,20 @@ let try_pay_simple_sources (avail : sim_source list) (c : card_info)
             if n_avail = mv
             then Some (Some avail)
             else (
-              let has_tied_unused_mono =
-                List.exists avail ~f:(fun s ->
-                  (not (is_used used s))
-                  &&
-                  match s.simple_opts with
-                  | Some [ Cr_types.Mana_symbol.Color c ] ->
-                    List.mem colored c ~equal:Card.Color.equal
-                  | _ -> false)
-              in
-              if has_tied_unused_mono
-              then None
-              else (
-                match pick_generic_unique ~used ~need:generic with
-                | Some gen_tapped -> Some (Some (used @ gen_tapped))
-                | None -> None)))))
+              match pick_generic_unique ~used ~need:generic with
+              | Some gen_tapped -> Some (Some (used @ gen_tapped))
+              | None -> None))))
 ;;
 
-let try_pay_cost ~(pool : Cr_types.Mana_pool.t) (sources : sim_source list) (c : card_info)
-  : sim_payment option
+type avail_snapshot =
+  { upper : int
+  ; all_simple : bool
+  ; avail_sim : sim_source list
+  ; avail_mana_sources : Cr_mana.Mana_source.t list Lazy.t
+  }
+
+let snapshot_available ~(pool : Cr_types.Mana_pool.t) (sources : sim_source list)
+  : avail_snapshot
   =
   let pool_total = Cr_types.Mana_pool.total pool in
   let upper = ref pool_total in
@@ -434,25 +447,46 @@ let try_pay_cost ~(pool : Cr_types.Mana_pool.t) (sources : sim_source list) (c :
       upper := !upper + s.max_mana_out;
       if Option.is_none s.simple_opts then all_simple := false;
       avail_sim_rev := s :: !avail_sim_rev));
-  if !upper < c.mv
+  let avail_sim = List.rev !avail_sim_rev in
+  let avail_mana_sources = lazy (List.map avail_sim ~f:(fun s -> s.mana_source)) in
+  { upper = !upper; all_simple = !all_simple; avail_sim; avail_mana_sources }
+;;
+
+let try_pay_cost_with_avail
+  ~(pool : Cr_types.Mana_pool.t)
+  (avail : avail_snapshot)
+  (c : card_info)
+  : sim_payment option
+  =
+  if avail.upper < c.mv
   then None
-  else (
-    let avail_sim = List.rev !avail_sim_rev in
-    if !all_simple
-    then (
-      match try_pay_simple_sources avail_sim c with
-      | Some (Some tapped) -> Some (Tap_simple tapped)
-      | Some None -> None
-      | None ->
-        let avail = List.map avail_sim ~f:(fun s -> s.mana_source) in
-        Option.map
-          (Cr_mana.solve_payment ~pool ~sources:avail ~cost:c.cr_cost ())
-          ~f:(fun plan -> Full_plan plan))
-    else (
-      let avail = List.map avail_sim ~f:(fun s -> s.mana_source) in
+  else if avail.all_simple
+  then (
+    match try_pay_simple_sources avail.avail_sim c with
+    | Some (Some tapped) -> Some (Tap_simple tapped)
+    | Some None -> None
+    | None ->
       Option.map
-        (Cr_mana.solve_payment ~pool ~sources:avail ~cost:c.cr_cost ())
-        ~f:(fun plan -> Full_plan plan)))
+        (Cr_mana.solve_payment
+           ~pool
+           ~sources:(Lazy.force avail.avail_mana_sources)
+           ~cost:c.cr_cost
+           ())
+        ~f:(fun plan -> Full_plan plan))
+  else
+    Option.map
+      (Cr_mana.solve_payment
+         ~pool
+         ~sources:(Lazy.force avail.avail_mana_sources)
+         ~cost:c.cr_cost
+         ())
+      ~f:(fun plan -> Full_plan plan)
+;;
+
+let try_pay_cost ~(pool : Cr_types.Mana_pool.t) (sources : sim_source list) (c : card_info)
+  : sim_payment option
+  =
+  try_pay_cost_with_avail ~pool (snapshot_available ~pool sources) c
 ;;
 
 let apply_payment_plan
@@ -603,27 +637,33 @@ let simulate_hand_4_turns
        Option.iter (sim_source_of_info ~next_id ~enters_tapped:et best_land) ~f:(fun s ->
          sources := s :: !sources));
     (* 2. Greedily cast playable spells in priority order (ramp -> draw -> commander ->
-       threats), preserving leftover floating mana within the turn. *)
+       threats), preserving leftover floating mana within the turn. Check candidates in
+       descending priority order (breaking ties identically to [List.max_elt] on
+       [hand @ cmd_zone]) so we never invoke the mana solver for spells that cannot
+       outscore an already-affordable play. *)
     let rec cast_loop () =
-      let hand_cands =
-        List.filter_mapi !hand ~f:(fun i c ->
-          if c.is_land
-          then None
-          else (
-            match c.role with
-            | Counterspell | Board_wipe -> None
-            | _ ->
-              Option.map (try_pay_cost ~pool:turn_pool !sources c) ~f:(fun plan ->
-                `Hand i, c, plan, c.prio_hand)))
-      in
-      let cmd_cands =
-        List.filter_mapi !cmd_zone ~f:(fun i c ->
-          Option.map (try_pay_cost ~pool:turn_pool !sources c) ~f:(fun plan ->
-            `Cmd i, c, plan, c.prio_cmd))
+      let avail = snapshot_available ~pool:turn_pool !sources in
+      let candidates = ref [] in
+      let hand_len = List.length !hand in
+      List.iteri !hand ~f:(fun i c ->
+        if (not c.is_land) && c.mv <= avail.upper
+        then (
+          match c.role with
+          | Counterspell | Board_wipe -> ()
+          | _ -> candidates := (`Hand i, c, c.prio_hand, i) :: !candidates));
+      List.iteri !cmd_zone ~f:(fun i c ->
+        if c.mv <= avail.upper
+        then candidates := (`Cmd i, c, c.prio_cmd, hand_len + i) :: !candidates);
+      let sorted =
+        List.sort !candidates ~compare:(fun (_, _, p1, idx1) (_, _, p2, idx2) ->
+          match Int.compare p2 p1 with
+          | 0 -> Int.compare idx1 idx2
+          | c -> c)
       in
       let best =
-        List.max_elt (hand_cands @ cmd_cands) ~compare:(fun (_, _, _, p1) (_, _, _, p2) ->
-          Int.compare p1 p2)
+        List.find_map sorted ~f:(fun (loc, c, prio, _) ->
+          Option.map (try_pay_cost_with_avail ~pool:turn_pool avail c) ~f:(fun plan ->
+            loc, c, plan, prio))
       in
       match best with
       | None -> ()
@@ -665,11 +705,12 @@ let simulate_hand_4_turns
   List.iter !sources ~f:(fun s ->
     s.tapped <- false;
     s.summoning_sick <- false);
+  let final_avail = snapshot_available ~pool:empty_pool !sources in
   let castable_interaction_in_hand =
     List.count !hand ~f:(fun c ->
       match c.role with
       | Counterspell | Spot_removal | Board_wipe ->
-        Option.is_some (try_pay_cost ~pool:empty_pool !sources c)
+        Option.is_some (try_pay_cost_with_avail ~pool:empty_pool final_avail c)
       | _ -> false)
   in
   let interaction_bonus = Float.of_int (Int.min castable_interaction_in_hand 2) *. 4.5 in

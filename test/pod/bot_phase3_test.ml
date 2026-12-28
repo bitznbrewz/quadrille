@@ -2142,3 +2142,92 @@ let%expect_test "Bot_mulligan payment equivalence, source order, and playgroup b
     playgroup_952_s7_seat2: bottom_indices=(5) bottomed=Island
     |}]
 ;;
+
+let%test_unit "Track A perf invariants (#04, #16, #27): probe_action_legal, \
+               can_afford_attack_tax, and observer_view reuse"
+  =
+  let eng =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 960)
+      ~seed:79000
+      ~opening_mulligans:false
+      ~decks:Sample_decks.default_pod
+      ()
+    |> Result.ok_or_failwith
+  in
+  Cr_engine.set_check_invariants eng true;
+  Cr_engine.Inspect.set_phase eng ~active:Seat_0 Declare_attackers;
+  let prop =
+    List.concat_map
+      (Deck.load_pod_json "../../data/playgroup_pod.json" |> Result.ok_or_failwith)
+      ~f:(fun (_, d) -> d.mainboard)
+    |> List.find_exn ~f:(fun c -> String.equal c.name "Propaganda")
+  in
+  let island = make_land ~col:U "Island" in
+  let c1 = make_creature ~generic:1 ~colored:[ R ] ~p:2 ~t:2 "Attacker A" in
+  let c2 = make_creature ~generic:1 ~colored:[ R ] ~p:2 ~t:2 "Attacker B" in
+  ignore (Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_1 prop : Cr_types.Cr_object.t);
+  ignore (Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 island : Cr_types.Cr_object.t);
+  ignore (Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 island : Cr_types.Cr_object.t);
+  let a1 = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 ~summoning_sick:false c1 in
+  let a2 = Cr_engine.Inspect.put_on_battlefield eng ~owner:Seat_0 ~summoning_sick:false c2 in
+  let seat, prompt = advance_to_decision eng in
+  [%test_eq: Seat.t] Seat_0 seat;
+  (* #16: 1 attacker vs Propaganda costs 2 (affordable with 2 Islands); 2 costs 4 (unaffordable) *)
+  let atk_one = [ { Action.Attack_assignment.attacker = a1.id; defender = Seat_1 } ] in
+  let atk_two =
+    [ { Action.Attack_assignment.attacker = a1.id; defender = Seat_1 }
+    ; { Action.Attack_assignment.attacker = a2.id; defender = Seat_1 }
+    ]
+  in
+  assert (Cr_engine.Inspect.can_afford_attack_tax eng ~attacker:Seat_0 atk_one);
+  assert (not (Cr_engine.Inspect.can_afford_attack_tax eng ~attacker:Seat_0 atk_two));
+  (* #04: probe_action_legal matches apply_action without changing snapshot or rejection count *)
+  let snap_before = Cr_engine.Inspect.gameplay_snapshot eng in
+  let rej_before = (Cr_engine.stats eng).illegal_actions_rejected in
+  assert (Cr_engine.Inspect.probe_action_legal eng Seat_0 (Action.Declare_attackers atk_one));
+  assert (
+    not (Cr_engine.Inspect.probe_action_legal eng Seat_0 (Action.Declare_attackers atk_two)));
+  assert (Sexp.equal snap_before (Cr_engine.Inspect.gameplay_snapshot eng));
+  [%test_eq: int] rej_before (Cr_engine.stats eng).illegal_actions_rejected;
+  (* #27: Session.create ~observer_view matches fresh projection and rejects wrong seat *)
+  let ledger = Table_talk.Social_ledger.empty ~self:Seat_0 in
+  let cfg = { Bot_ismcts.Config.vtt_default with iterations = 4 } in
+  let view0 = Cr_engine.project_for_seat eng Seat_0 in
+  let r_default =
+    Bot_ismcts.search
+      ~config:cfg
+      ~engine:eng
+      ~observer:Seat_0
+      ~persona:Politician
+      ~ledger
+      ~prompt
+      ()
+  in
+  let r_reused =
+    Bot_ismcts.search
+      ~config:cfg
+      ~observer_view:view0
+      ~engine:eng
+      ~observer:Seat_0
+      ~persona:Politician
+      ~ledger
+      ~prompt
+      ()
+  in
+  [%test_eq: Bot_ismcts.Search_result.t] r_default r_reused;
+  let view1 = Cr_engine.project_for_seat eng Seat_1 in
+  assert (
+    Exn.does_raise (fun () ->
+      ignore
+        (Bot_ismcts.Session.create
+           ~config:cfg
+           ~observer_view:view1
+           ~engine:eng
+           ~observer:Seat_0
+           ~persona:Politician
+           ~ledger
+           ~prompt
+           ()
+         : Bot_ismcts.Session.t)))
+;;

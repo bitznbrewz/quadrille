@@ -1551,3 +1551,69 @@ let%test_unit "Rules_session restore preserves negotiated bot deals with identic
       [%test_eq: P_talk.Social_ledger.t option] live_opt restored_opt);
     Rules_session.close restored)
 ;;
+
+let%test_unit "Shared public_rules_snapshot matches independent projections across \
+               all seats and spectator (#22)"
+  =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let prepared_of_deck (deck : Quadrille_rules.Deck.t) : Rules_deck.prepared_deck =
+      { deck
+      ; card_art = String.Map.empty
+      ; commander_name = deck.commander.name
+      ; deck_name = deck.name
+      }
+    in
+    let bot_spec : Rules_session.Bot_spec.t =
+      { persona = Protocol.Bot_persona.Politician
+      ; engine = Protocol.Bot_engine.Heuristic
+      ; sparky_config = Bot_seat.Sparky_config.default ()
+      }
+    in
+    let seats =
+      List.map Quadrille_rules.Sample_decks.default_pod ~f:(fun (s, deck) ->
+        let idx = P_seat.to_int s in
+        { Rules_session.Seat_setup.seat = idx
+        ; deck = prepared_of_deck deck
+        ; name = sprintf "Seat_%d" idx
+        ; bot = if idx = 0 then None else Some bot_spec
+        })
+    in
+    let on_update ~new_logs:_ = ()
+    and on_bots_changed () = () in
+    let%bind session =
+      Rules_session.create
+        ~room_code:"shared-public-snapshot"
+        ~seed:79000
+        ~max_turns:4
+        ~seats
+        ~bot_think_delay:Time_ns.Span.zero
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let viewers =
+      [ Viewer.Seat 0; Viewer.Seat 1; Viewer.Seat 2; Viewer.Seat 3; Viewer.Spectator ]
+    in
+    let assert_matches () =
+      let snap = Rules_session.public_rules_snapshot session in
+      List.iter viewers ~f:(fun viewer ->
+        let direct =
+          Rules_session.project_rules_state ~viewer ~seats_readiness:[] session
+        in
+        let shared =
+          Rules_session.project_rules_state
+            ~viewer
+            ~seats_readiness:[]
+            ~public_snapshot:snap
+            session
+        in
+        [%test_eq: Protocol.Rules_state_view.t] direct shared)
+    in
+    assert_matches ();
+    let%bind () = Rules_session.advance_until_human_or_done session in
+    assert_matches ();
+    Rules_session.close session;
+    return ())
+;;
