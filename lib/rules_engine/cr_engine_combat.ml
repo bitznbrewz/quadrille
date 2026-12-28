@@ -721,6 +721,7 @@ let next_turn t =
     returns
   in
   let start returns seat =
+    t.turn_id <- t.turn_id + 1;
     let p = player t seat in
     p.phase_in_at_untap <- returns @ p.phase_in_at_untap;
     seat

@@ -1035,6 +1035,7 @@ type t =
   ; mutable extra_combats : pending_trigger option list
   ; mutable resume_turn : Seat.t option
   ; mutable turn : int
+  ; mutable turn_id : int
   ; mutable active_seat : Seat.t
   ; mutable priority_seat : Seat.t
   ; mutable phase : Phase.t

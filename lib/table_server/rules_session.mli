@@ -263,4 +263,7 @@ module For_testing : sig
 
   (** Read-only accessor for a bot seat's active [Social_ledger.t]. *)
   val bot_social_ledger : t -> Seat.t -> Quadrille_protocol.Table_talk.Social_ledger.t option
+
+  (** Record a public deal across all seated bot ledgers via the live session dispatcher. *)
+  val record_public_deal : t -> Quadrille_protocol.Table_talk.Deal_entry.t -> unit
 end

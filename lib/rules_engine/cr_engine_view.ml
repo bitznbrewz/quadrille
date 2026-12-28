@@ -1739,6 +1739,7 @@ let create
           ; extra_combats = []
           ; resume_turn = None
           ; turn = 1
+          ; turn_id = 1
           ; active_seat = first_seat
           ; priority_seat = first_seat
           ; phase = Untap
@@ -1846,6 +1847,7 @@ module Inspect = struct
 
   let seats t = t.seats
   let turn t = t.turn
+  let turn_id t = t.turn_id
   let phase t = t.phase
   let active_seat t = t.active_seat
   let priority_seat t = t.priority_seat
@@ -1886,6 +1888,26 @@ module Inspect = struct
   let command_zone t s = List.map (player t s).command_zone ~f:(obj_exn t)
   let battlefield t = List.map t.battlefield ~f:(obj_exn t)
   let public_id_for_viewer t ~viewer id = projected_id t ~viewer id
+
+  let public_seen_card_names t ~observer =
+    List.fold t.seats ~init:Seat.Map.empty ~f:(fun acc seat ->
+      let p = player t seat in
+      let gy_names =
+        List.filter_map p.graveyard ~f:(fun id ->
+          let o = obj_exn t id in
+          Option.some_if (not o.is_token) (Cr_object.physical_name o))
+      in
+      let exile_names =
+        List.filter_map p.exile ~f:(fun id ->
+          let o = obj_exn t id in
+          Option.some_if
+            ((not o.is_token)
+             && (not o.face_down)
+             && Card.Visibility.is_visible_to o.visibility observer)
+            (Cr_object.physical_name o))
+      in
+      Map.set acc ~key:seat ~data:(String.Set.of_list (gy_names @ exile_names)))
+  ;;
   let find_object t id = find_obj t id
 
   let all_objects t =

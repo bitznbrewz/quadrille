@@ -61,6 +61,7 @@ module Inspect : sig
 
   val seats : t -> Seat.t list
   val turn : t -> int
+  val turn_id : t -> int
   val phase : t -> Phase.t
   val active_seat : t -> Seat.t
   val priority_seat : t -> Seat.t
@@ -96,6 +97,7 @@ module Inspect : sig
     -> viewer:Seat.t option
     -> Ids.Card_instance_id.t
     -> Ids.Card_instance_id.t
+  val public_seen_card_names : t -> observer:Seat.t -> String.Set.t Seat.Map.t
   val find_object : t -> Ids.Card_instance_id.t -> Cr_object.t option
   val all_objects : t -> Cr_object.t Ids.Card_instance_id.Map.t
   val stack_labels : t -> string list

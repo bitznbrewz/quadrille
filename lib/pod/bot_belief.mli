@@ -93,3 +93,10 @@ val play_around_adjustment
   -> choices:Action.Legal_choice.t list
   -> Action.Legal_choice.t
   -> float
+
+module For_testing : sig
+  val role_of_stack_spell
+    :  ?overloaded:bool
+    -> Quadrille_rules.Cr_card_dsl.Card_def.t
+    -> Bot_state_eval.Card_role.t
+end

@@ -1542,14 +1542,104 @@ let%test_unit "Rules_session restore preserves negotiated bot deals with identic
       |> Rules_session.Persisted_state.t_of_yojson
     in
     Rules_session.close session;
-    let%map restored =
+    let%bind restored =
       Rules_session.restore ~room_code ~persisted ~on_update ~on_bots_changed ()
       >>| Result.ok_or_failwith
     in
     List.iter live_ledgers ~f:(fun (idx, live_opt) ->
       let restored_opt = Rules_session.For_testing.bot_social_ledger restored idx in
       [%test_eq: P_talk.Social_ledger.t option] live_opt restored_opt);
-    Rules_session.close restored)
+    (* #24: Every seated bot (including witnesses) receives public deals in both live
+       play and restore replay! *)
+    let all_deals_of (l : P_talk.Social_ledger.t) =
+      List.map (l.active_deals @ l.past_deals) ~f:(fun d ->
+        d.proposer, d.counterparty, d.created_seq)
+      |> List.sort ~compare:[%compare: P_seat.t * P_seat.t * int]
+    in
+    let ref_deals =
+      List.hd_exn live_ledgers |> snd |> Option.value_exn |> all_deals_of
+    in
+    List.iter live_ledgers ~f:(fun (_, l_opt) ->
+      [%test_eq: (P_seat.t * P_seat.t * int) list]
+        ref_deals
+        (all_deals_of (Option.value_exn l_opt)));
+    (* #24: Witness betrayal (-0.15 trust) and 7th-deal eviction across all 4 seated bots. *)
+    let%bind fresh =
+      Rules_session.create
+        ~room_code:"deal-witness-evict"
+        ~seed:9
+        ~max_turns:4
+        ~seats
+        ~bot_think_delay:Time_ns.Span.zero
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let mk_deal i ~proposer ~counterparty : P_talk.Deal_entry.t =
+      { proposer
+      ; counterparty
+      ; kind = P_talk.Deal_kind.Truce
+      ; summary = sprintf "Truce #%d" i
+      ; turn_made = 1
+      ; expires_turn = 10
+      ; status = P_talk.Deal_status.Active
+      ; created_seq = i
+      }
+    in
+    let d1 = mk_deal 1 ~proposer:P_seat.Seat_1 ~counterparty:P_seat.Seat_2 in
+    Rules_session.For_testing.record_public_deal fresh d1;
+    (* Witness Seat 0 must hold the Seat_1 <-> Seat_2 deal and apply -0.15 trust penalty
+       when Seat_2 attacks Seat_1. *)
+    let witness_before =
+      Rules_session.For_testing.bot_social_ledger fresh 0 |> Option.value_exn
+    in
+    [%test_eq: int] 1 (List.length witness_before.active_deals);
+    let trust_before =
+      P_talk.Social_ledger.trust_of witness_before P_seat.Seat_2
+    in
+    let betrayal_deed =
+      P_talk.Public_deed.Combat_damage
+        { seq = 2; attacker = P_seat.Seat_2; victim = P_seat.Seat_1; amount = 3 }
+    in
+    let witness_after, verdicts =
+      P_talk.Social_ledger.reconcile_with_deeds
+        witness_before
+        ~self:P_seat.Seat_0
+        ~current_turn:2
+        ~max_seq:2
+        ~deeds:[ betrayal_deed ]
+    in
+    [%test_eq: int] 1 (List.length verdicts);
+    let trust_after =
+      P_talk.Social_ledger.trust_of witness_after P_seat.Seat_2
+    in
+    assert Float.(abs ((trust_before -. trust_after) -. 0.15) < 1e-6);
+    (* Recording 6 more distinct deals (7 total) enforces the 6-active-deal cap across
+       ALL 4 seats, evicting the oldest deal into past_deals. *)
+    let extra_deals =
+      [ 2, P_seat.Seat_0, P_seat.Seat_1, P_talk.Deal_kind.Truce
+      ; 3, P_seat.Seat_0, P_seat.Seat_2, P_talk.Deal_kind.Truce
+      ; 4, P_seat.Seat_0, P_seat.Seat_3, P_talk.Deal_kind.Truce
+      ; 5, P_seat.Seat_1, P_seat.Seat_3, P_talk.Deal_kind.Truce
+      ; 6, P_seat.Seat_2, P_seat.Seat_3, P_talk.Deal_kind.Truce
+      ; 7, P_seat.Seat_0, P_seat.Seat_1, P_talk.Deal_kind.Spare_board
+      ]
+    in
+    List.iter extra_deals ~f:(fun (i, proposer, counterparty, kind) ->
+      Rules_session.For_testing.record_public_deal
+        fresh
+        { (mk_deal i ~proposer ~counterparty) with kind });
+    for seat_idx = 0 to 3 do
+      let l =
+        Rules_session.For_testing.bot_social_ledger fresh seat_idx |> Option.value_exn
+      in
+      [%test_eq: int] 6 (List.length l.active_deals);
+      assert (not (List.is_empty l.past_deals))
+    done;
+    Rules_session.close fresh;
+    Rules_session.close restored;
+    return ())
 ;;
 
 let%test_unit "Shared public_rules_snapshot matches independent projections across \

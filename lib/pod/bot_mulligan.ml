@@ -117,7 +117,135 @@ type card_info =
   ; land_etb_rule : Cr_card_dsl.Land_etb_condition.t option
   }
 
-let build_card_info ~commander_identity ~has_commander (o : Card.Oracle_card.t)
+(* Explicit fetch-land heuristic (#15): inspect registered activated abilities for
+   sacrifice-to-search land abilities and restrict produced colors strictly to eligible
+   targets actually present in [deck_lands] (never inventing 5-color immediate sources). *)
+let rec filter_matches_deck_land
+  ~(basic_types : Cr_types.Basic_land_type.t list)
+  ~(is_basic : bool)
+  (filter : Cr_types.Object_filter.t)
+  : bool
+  =
+  match filter with
+  | Any | Has_type Land -> true
+  | Basic -> is_basic
+  | Has_basic_land_type blt ->
+    List.mem basic_types blt ~equal:Cr_types.Basic_land_type.equal
+  | And fs ->
+    List.for_all fs ~f:(filter_matches_deck_land ~basic_types ~is_basic)
+  | Or fs ->
+    List.exists fs ~f:(filter_matches_deck_land ~basic_types ~is_basic)
+  | Not f -> not (filter_matches_deck_land ~basic_types ~is_basic f)
+  | _ -> false
+;;
+
+let fetch_land_modes_from_deck
+  ~commander_identity
+  ~has_commander
+  ~(deck_lands : Card.Oracle_card.t list)
+  (def : Cr_card_dsl.Card_def.t)
+  : (Cr_mana.Mana_mode.t list * Cr_types.Basic_land_type.t list * bool) option
+  =
+  let fetch_spec =
+    List.find_map def.activated ~f:(fun ab ->
+      if not ab.cost.sacrifice_self
+      then None
+      else (
+        let rec find_search (ce : Cr_card_dsl.Core_effect.t) =
+          match ce with
+          | Search_library { to_zone = Battlefield; filter; tapped; _ } ->
+            Some (filter, tapped)
+          | Sequence xs -> List.find_map xs ~f:find_search
+          | May e -> find_search e
+          | _ -> None
+        in
+        match ab.body with
+        | Core ce -> find_search ce
+        | Special _ -> None))
+  in
+  Option.map fetch_spec ~f:(fun (filter, search_tapped) ->
+    let eligible =
+      List.filter_map deck_lands ~f:(fun land_o ->
+        if not (Card.Oracle_card.is_land land_o)
+        then None
+        else (
+          let dsl_opt = Cr_card_dsl.lookup_by_name land_o.name in
+          let basic_types =
+            match dsl_opt with
+            | Some d ->
+              List.filter_map d.subtypes ~f:(function
+                | Cr_types.Subtype.Basic blt -> Some blt
+                | _ -> None)
+            | None ->
+              (match String.lowercase land_o.name with
+               | "plains" -> [ Plains ]
+               | "island" -> [ Island ]
+               | "swamp" -> [ Swamp ]
+               | "mountain" -> [ Mountain ]
+               | "forest" -> [ Forest ]
+               | _ -> [])
+          in
+          let is_basic =
+            match String.lowercase land_o.name with
+            | "plains" | "island" | "swamp" | "mountain" | "forest" | "wastes" -> true
+            | _ -> false
+          in
+          if not (filter_matches_deck_land ~basic_types ~is_basic filter)
+          then None
+          else (
+            let dummy_id = Ids.Card_instance_id.of_int 0 in
+            match
+              Bot_belief.mana_source_of_oracle
+                ~source_id:dummy_id
+                ~commander_identity
+                ~has_commander
+                land_o
+            with
+            | None -> None
+            | Some src ->
+              let always_tapped =
+                match dsl_opt with
+                | Some { land_etb = Always_tapped; _ } -> true
+                | _ -> false
+              in
+              Some (colors_of_mana_modes src.modes, basic_types, always_tapped))))
+    in
+    if List.is_empty eligible
+    then [], [], true
+    else (
+      let cols =
+        List.concat_map eligible ~f:(fun (cs, _, _) -> cs)
+        |> List.dedup_and_sort ~compare:Card.Color.compare
+      in
+      let fetched_basics =
+        List.concat_map eligible ~f:(fun (_, bs, _) -> bs)
+        |> List.dedup_and_sort ~compare:Cr_types.Basic_land_type.compare
+      in
+      let all_tapped =
+        search_tapped || List.for_all eligible ~f:(fun (_, _, t) -> t)
+      in
+      let modes =
+        if List.is_empty cols
+        then []
+        else
+          [ Cr_mana.Mana_mode.Produce_choice
+              { options = List.map cols ~f:(fun c -> Cr_types.Mana_symbol.Color c)
+              ; amount = 1
+              ; life_cost = 0
+              ; self_damage = 0
+              ; sacrifice_self = false
+              ; tap_self = true
+              }
+          ]
+      in
+      modes, fetched_basics, all_tapped))
+;;
+
+let build_card_info
+  ~commander_identity
+  ~has_commander
+  ?(deck_lands = [])
+  (o : Card.Oracle_card.t)
   : card_info
   =
   let is_land = Card.Oracle_card.is_land o in
@@ -127,7 +255,8 @@ let build_card_info ~commander_identity ~has_commander (o : Card.Oracle_card.t)
   let cr_cost = Cr_types.Cr_mana_cost.of_protocol o.mana_cost in
   let role = Bot_state_eval.Card_role.classify_oracle o in
   let dummy_id = Ids.Card_instance_id.of_int 0 in
-  let mana_modes =
+  let dsl_opt = Cr_card_dsl.lookup_by_name o.name in
+  let direct_modes =
     match
       Bot_belief.mana_source_of_oracle
         ~source_id:dummy_id
@@ -137,6 +266,19 @@ let build_card_info ~commander_identity ~has_commander (o : Card.Oracle_card.t)
     with
     | Some src -> src.modes
     | None -> []
+  in
+  let fetch_opt =
+    if is_land && List.is_empty direct_modes
+    then
+      Option.bind
+        dsl_opt
+        ~f:(fetch_land_modes_from_deck ~commander_identity ~has_commander ~deck_lands)
+    else None
+  in
+  let mana_modes =
+    match fetch_opt with
+    | Some (modes, _, _) -> modes
+    | None -> direct_modes
   in
   let has_mana_ability = not (List.is_empty mana_modes) in
   let mana_colors = colors_of_mana_modes mana_modes in
@@ -173,28 +315,38 @@ let build_card_info ~commander_identity ~has_commander (o : Card.Oracle_card.t)
     let txt = force lower_txt in
     has_pat p_enters_tapped txt || has_pat p_enters_bf_tapped txt
   in
-  let dsl_opt = Cr_card_dsl.lookup_by_name o.name in
   let basic_land_types =
-    match dsl_opt with
-    | Some def ->
-      List.filter_map def.subtypes ~f:(function
-        | Cr_types.Subtype.Basic blt -> Some blt
-        | _ -> None)
+    match fetch_opt with
+    | Some (_, fetched_basics, _) -> List.take fetched_basics 1
     | None ->
-      (match String.lowercase o.name with
-       | "plains" -> [ Plains ]
-       | "island" -> [ Island ]
-       | "swamp" -> [ Swamp ]
-       | "mountain" -> [ Mountain ]
-       | "forest" -> [ Forest ]
-       | _ -> [])
+      (match dsl_opt with
+       | Some def ->
+         List.filter_map def.subtypes ~f:(function
+           | Cr_types.Subtype.Basic blt -> Some blt
+           | _ -> None)
+       | None ->
+         (match String.lowercase o.name with
+          | "plains" -> [ Plains ]
+          | "island" -> [ Island ]
+          | "swamp" -> [ Swamp ]
+          | "mountain" -> [ Mountain ]
+          | "forest" -> [ Forest ]
+          | _ -> []))
   in
   let is_basic_land =
     match String.lowercase o.name with
     | "plains" | "island" | "swamp" | "mountain" | "forest" | "wastes" -> true
     | _ -> false
   in
-  let land_etb_rule = Option.map dsl_opt ~f:(fun def -> def.land_etb) in
+  let land_etb_rule =
+    match fetch_opt with
+    | Some (_, _, fetch_tapped) ->
+      Some
+        (if fetch_tapped
+         then Cr_card_dsl.Land_etb_condition.Always_tapped
+         else Always_untapped)
+    | None -> Option.map dsl_opt ~f:(fun def -> def.land_etb)
+  in
   { oracle = o
   ; is_land
   ; is_creature
@@ -237,7 +389,11 @@ let land_enters_tapped_fast
     not
       (List.exists reqs ~f:(fun req ->
          List.mem controlled_basic_types req ~equal:Cr_types.Basic_land_type.equal))
-  | Some (Untapped_if_reveal _ | Untapped_if_control _) -> true
+  | Some (Untapped_if_reveal _) -> true
+  | Some (Untapped_if_control (Has_basic_land_type req, n)) ->
+    List.count controlled_basic_types ~f:(Cr_types.Basic_land_type.equal req) < n
+  | Some (Untapped_if_control (Has_type Land, n)) -> controlled_lands < n
+  | Some (Untapped_if_control _) -> true
   | Some Untapped_if_two_or_more_basic_lands -> controlled_basic_land_count < 2
   | None -> c.perm_enters_tapped
 ;;
@@ -1173,13 +1329,14 @@ module Session = struct
         let rem = subtract_cards_by_role_for_synthetic full excluded_from_keep_draws in
         full, rem
     in
+    let deck_lands = List.filter full_deck_raw ~f:Card.Oracle_card.is_land in
     (* Precompute card_info once per distinct oracle card in this mulligan session. *)
     let info_cache = Hashtbl.Poly.create ~size:128 () in
     let info_of (o : Card.Oracle_card.t) : card_info =
       match Hashtbl.find info_cache o with
       | Some ci -> ci
       | None ->
-        let ci = build_card_info ~commander_identity ~has_commander o in
+        let ci = build_card_info ~commander_identity ~has_commander ~deck_lands o in
         Hashtbl.set info_cache ~key:o ~data:ci;
         ci
     in
@@ -1506,5 +1663,40 @@ module For_testing = struct
       | None, _ -> false
     in
     ids_of_sim_payment fast_plan, ids_of_plan ref_plan, fast_followup, ref_followup
+  ;;
+
+  let card_info_summary
+    ?(commander_identity = Card.Color.Set.empty)
+    ?(deck_lands = [])
+    (o : Card.Oracle_card.t)
+    =
+    let has_commander = not (Set.is_empty commander_identity) in
+    let ci = build_card_info ~commander_identity ~has_commander ~deck_lands o in
+    ci.prio_hand, ci.mana_colors, not (List.is_empty ci.mana_modes)
+  ;;
+
+  let land_enters_tapped
+    ~controlled_lands
+    ~controlled_basic_types
+    ~controlled_basic_land_count
+    ~num_alive_opponents
+    ~turn
+    ?(deck_lands = [])
+    (o : Card.Oracle_card.t)
+    =
+    let ci =
+      build_card_info
+        ~commander_identity:Card.Color.Set.empty
+        ~has_commander:false
+        ~deck_lands
+        o
+    in
+    land_enters_tapped_fast
+      ~controlled_lands
+      ~controlled_basic_types
+      ~controlled_basic_land_count
+      ~num_alive_opponents
+      ~turn
+      ci
   ;;
 end

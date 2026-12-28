@@ -149,16 +149,17 @@ let outcome_value_vec (outcome : Event.Game_outcome.t) : float Seat.Map.t =
 ;;
 
 let outcome_value_and_winner
-  ~start_turn
+  ~start_turn_id
   (det : Cr_engine.t)
   (outcome : Event.Game_outcome.t)
   : float Seat.Map.t * Seat.t option
   =
-  (* Only count a terminal victory achieved on [start_turn] as an immediate game-winning
-     exemption so breaking a truce today isn't excused by winning on a later turn. *)
+  (* Only count a terminal victory achieved on the exact same real turn ([start_turn_id])
+     as an immediate game-winning exemption so breaking a truce today isn't excused by
+     winning on the next player's turn within the same round or on an extra turn. *)
   let winner =
     match outcome with
-    | Winner w when Cr_engine.Inspect.turn det <= start_turn -> Some w
+    | Winner w when Cr_engine.Inspect.turn_id det = start_turn_id -> Some w
     | Winner _ | Draw_loop_detected _ | Draw_turn_limit _ -> None
   in
   outcome_value_vec outcome, winner
@@ -167,12 +168,12 @@ let outcome_value_and_winner
 (* Raw 4-seat Max^n leaf evaluator — uses ONLY [Bot_state_eval.win_probabilities] on
    non-terminal states (zero double-counting of combat or political scores!). Explicitly
    tags immediate same-turn terminal winners ([Some w]) so nonterminal softmax scores near
-   1.0 and next-turn wins never excuse breaking an active truce today. *)
-let evaluate_leaf (det : Cr_engine.t) ~(observer : Seat.t) ~start_turn
+   1.0 and later-turn wins never excuse breaking an active truce today. *)
+let evaluate_leaf (det : Cr_engine.t) ~(observer : Seat.t) ~start_turn_id
   : float Seat.Map.t * Seat.t option
   =
   match Cr_engine.Inspect.outcome det with
-  | Some outcome -> outcome_value_and_winner ~start_turn det outcome
+  | Some outcome -> outcome_value_and_winner ~start_turn_id det outcome
   | None ->
     let leaf_view = Cr_engine.project_for_seat det observer in
     Bot_state_eval.win_probabilities leaf_view, None
@@ -711,16 +712,17 @@ let run_rollout
   ~(persona : Heuristic_agent.Persona.t)
   ~(ledger : Table_talk.Social_ledger.t)
   ~start_turn
+  ~start_turn_id
   ~max_plies
   : float Seat.Map.t * Seat.t option
   =
   let rec loop plies =
     if plies >= max_plies || Cr_engine.Inspect.turn det >= start_turn + 2
-    then evaluate_leaf det ~observer ~start_turn
+    then evaluate_leaf det ~observer ~start_turn_id
     else (
       match advance_past_talk det ~guard:32 with
-      | `Finished outcome -> outcome_value_and_winner ~start_turn det outcome
-      | `Halted -> evaluate_leaf det ~observer ~start_turn
+      | `Finished outcome -> outcome_value_and_winner ~start_turn_id det outcome
+      | `Halted -> evaluate_leaf det ~observer ~start_turn_id
       | `Decision (seat, prompt) ->
         let view = Cr_engine.project_for_seat det seat in
         let seat_ledger =
@@ -741,7 +743,7 @@ let run_rollout
         in
         if apply_rollout_action det ~seat ~prompt act
         then loop (plies + 1)
-        else evaluate_leaf det ~observer ~start_turn)
+        else evaluate_leaf det ~observer ~start_turn_id)
   in
   loop 0
 ;;
@@ -808,8 +810,10 @@ module Session = struct
     ; prompt : Action.Prompt_kind.t
     ; root_view : View.Seat_view.t
     ; root_belief : Bot_belief.Table_belief.t
+    ; root_public_seen_names : String.Set.t Seat.Map.t
     ; root_rng : Splittable_random.t
     ; start_turn : int
+    ; start_turn_id : int
     ; root_moves : candidate_move list
     ; root_node : node
     ; mutable iters_done : int
@@ -957,6 +961,9 @@ module Session = struct
         }
       | Some raw_moves ->
         let root_belief = Bot_belief.infer root_view in
+        let root_public_seen_names =
+          Cr_engine.Inspect.public_seen_card_names engine ~observer
+        in
         let base_seed = deterministic_root_seed root_view prompt in
         let root_rng = Splittable_random.of_int base_seed in
         let check_seed = Splittable_random.int root_rng ~lo:1 ~hi:1_000_000_000 in
@@ -967,6 +974,7 @@ module Session = struct
             ~seed:check_seed
             ~view:root_view
             ~belief:root_belief
+            ~public_seen_names:root_public_seen_names
             ()
         in
         let validated_moves =
@@ -1050,8 +1058,10 @@ module Session = struct
                  ; prompt
                  ; root_view
                  ; root_belief
+                 ; root_public_seen_names
                  ; root_rng
                  ; start_turn = root_view.turn
+                 ; start_turn_id = Cr_engine.Inspect.turn_id engine
                  ; root_moves
                  ; root_node
                  ; iters_done = 0
@@ -1136,6 +1146,7 @@ module Session = struct
             ~persona:r.persona
             ~ledger:r.ledger
             ~start_turn:r.start_turn
+            ~start_turn_id:r.start_turn_id
             ~max_plies:r.config.max_rollout_plies
         in
         leaf_vec, winner, chosen_edge :: path_edges
@@ -1172,7 +1183,7 @@ module Session = struct
            in
            let leaf_vec, winner =
              if not ok
-             then evaluate_leaf det ~observer:r.observer ~start_turn:r.start_turn
+             then evaluate_leaf det ~observer:r.observer ~start_turn_id:r.start_turn_id
              else
                run_rollout
                  det
@@ -1180,6 +1191,7 @@ module Session = struct
                  ~persona:r.persona
                  ~ledger:r.ledger
                  ~start_turn:r.start_turn
+                 ~start_turn_id:r.start_turn_id
                  ~max_plies:r.config.max_rollout_plies
            in
            leaf_vec, winner, path_edges
@@ -1194,17 +1206,20 @@ module Session = struct
                  ~persona:r.persona
                  ~ledger:r.ledger
                  ~start_turn:r.start_turn
+                 ~start_turn_id:r.start_turn_id
                  ~max_plies:r.config.max_rollout_plies
              in
              leaf_vec, winner, path')
            else (
              match advance_past_talk det ~guard:32 with
              | `Finished outcome ->
-               let v, w = outcome_value_and_winner ~start_turn:r.start_turn det outcome in
+               let v, w =
+                 outcome_value_and_winner ~start_turn_id:r.start_turn_id det outcome
+               in
                v, w, path'
              | `Halted ->
                let v, w =
-                 evaluate_leaf det ~observer:r.observer ~start_turn:r.start_turn
+                 evaluate_leaf det ~observer:r.observer ~start_turn_id:r.start_turn_id
                in
                v, w, path'
              | `Decision (next_seat, next_prompt) ->
@@ -1234,6 +1249,7 @@ module Session = struct
         ~seed:det_seed
         ~view:r.root_view
         ~belief:r.root_belief
+        ~public_seen_names:r.root_public_seen_names
         ()
     in
     let leaf_vec, winner, visited_edges =
@@ -1364,3 +1380,7 @@ let search
   Session.step_batch session ~max_iters:config.iterations;
   Session.finish session
 ;;
+
+module For_testing = struct
+  let outcome_value_and_winner = outcome_value_and_winner
+end

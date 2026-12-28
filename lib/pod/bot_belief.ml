@@ -162,6 +162,9 @@ let enters_tapped_in_context
             List.mem controlled_basic_types req ~equal:Cr_types.Basic_land_type.equal))
      | Untapped_if_reveal _ -> true
      | Untapped_if_two_or_more_basic_lands -> controlled_basic_land_count < 2
+     | Untapped_if_control (Has_basic_land_type req, n) ->
+       List.count controlled_basic_types ~f:(Cr_types.Basic_land_type.equal req) < n
+     | Untapped_if_control (Has_type Land, n) -> controlled_lands < n
      | Untapped_if_control _ -> true)
   | None ->
     let txt = String.lowercase o.oracle_text in
@@ -295,11 +298,14 @@ let mana_source_of_oracle
   in
   let modes =
     match Cr_card_dsl.lookup_by_name o.name with
-    | Some def when not (List.is_empty def.mana_abilities) ->
+    | Some def ->
+      (* Distinguish registered cards with zero mana abilities (e.g. Imprisoned in the
+         Moon, Scalding Tarn) from unregistered cards so quoted tap abilities or exported
+         tags never invent fake immediate mana sources (#15). *)
       List.concat_map
         def.mana_abilities
         ~f:(mana_modes_of_dsl_spec ~commander_colors ~has_commander)
-    | _ ->
+    | None ->
       let txt = String.lowercase o.oracle_text in
       if is_commander_identity_mana o && has_commander && List.is_empty commander_colors
       then []
@@ -468,26 +474,44 @@ let mana_pool_of_floating (floating : (Card.Color.t option * int) list)
   pool
 ;;
 
-let can_pay_cost_authoritative ~max_mana ~pool ~sources (cost : Card.Mana_cost.t) : bool =
-  let mv = Card.Mana_cost.mana_value cost in
+let can_pay_cr_cost_authoritative
+  ~max_mana
+  ~life_available
+  ~pool
+  ~sources
+  (cost : Cr_types.Cr_mana_cost.t)
+  : bool
+  =
+  let mv = Cr_types.Cr_mana_cost.mana_value cost in
   if mv > max_mana
   then false
   else if mv = 0
   then true
   else
-    Option.is_some
-      (Cr_mana.solve_payment
-         ~pool
-         ~sources
-         ~cost:(Cr_types.Cr_mana_cost.of_protocol cost)
-         ())
+    Option.is_some (Cr_mana.solve_payment ~pool ~sources ~cost ~life_available ())
+;;
+
+let can_pay_cost_authoritative
+  ~max_mana
+  ~life_available
+  ~pool
+  ~sources
+  (cost : Card.Mana_cost.t)
+  : bool
+  =
+  can_pay_cr_cost_authoritative
+    ~max_mana
+    ~life_available
+    ~pool
+    ~sources
+    (Cr_types.Cr_mana_cost.of_protocol cost)
 ;;
 
 (* Count how many simultaneous [{U}] pips are payable from [pool] + [sources], capped by
    [open_mana] and 3 (sufficient for all counterspell pips). Handles floating [{U}],
-   chained Signets, Filter lands, and Command Tower restrictions identically to
-   [Cr_engine]. *)
-let count_open_blue_pips ~open_mana ~pool ~sources =
+   chained Signets, Filter lands, Command Tower restrictions, and opponent life limits
+   identically to [Cr_engine]. *)
+let count_open_blue_pips ~open_mana ~life_available ~pool ~sources =
   if open_mana <= 0
   then 0
   else (
@@ -500,7 +524,7 @@ let count_open_blue_pips ~open_mana ~pool ~sources =
           Cr_types.Cr_mana_cost.of_protocol
             (Card.Mana_cost.make (List.init k ~f:(fun _ -> Card.Color.U)))
         in
-        match Cr_mana.solve_payment ~pool ~sources ~cost () with
+        match Cr_mana.solve_payment ~pool ~sources ~cost ~life_available () with
         | Some _ -> loop (k + 1)
         | None -> k - 1)
     in
@@ -588,33 +612,31 @@ let classify_role_bucket (o : Card.Oracle_card.t) : Bot_state_eval.Card_role.t =
   | r -> r
 ;;
 
-let role_of_stack_spell (def : Cr_card_dsl.Card_def.t) : Bot_state_eval.Card_role.t =
-  let rec core_role (ce : Cr_card_dsl.Core_effect.t) =
-    match ce with
-    | Counter_spell _ -> Some Bot_state_eval.Card_role.Counterspell
-    | Move_matching { from_zone = `Battlefield; _ }
-    | Deal_damage_each { objects = Some _; _ } -> Some Board_wipe
-    | Move_object _ | Deal_damage _ -> Some Spot_removal
-    | Draw _ -> Some Card_draw
-    | Search_library { to_zone = Battlefield; _ } | Add_mana _ -> Some Mana_ramp
-    | Sequence xs -> List.find_map xs ~f:core_role
-    | May e -> core_role e
-    | If { then_; else_; _ } -> Option.first_some (core_role then_) (core_role else_)
-    | Modal { modes; _ } -> List.find_map modes ~f:(fun (_, e) -> core_role e)
-    | _ -> None
+let role_of_stack_spell ?(overloaded = false) (def : Cr_card_dsl.Card_def.t)
+  : Bot_state_eval.Card_role.t
+  =
+  let is_permanent =
+    match def.spell with
+    | Permanent_aura _ -> true
+    | Resolve (Core Nop) ->
+      (not (List.is_empty def.triggers))
+      || (not (List.is_empty def.statics))
+      || (not (List.is_empty def.activated))
+      || not (List.is_empty def.mana_abilities)
+    | Resolve _ -> false
   in
-  match def.spell with
-  | Resolve (Core ce) ->
-    (match core_role ce with
-     | Some r -> r
-     | None ->
-       if not (List.is_empty def.mana_abilities)
-       then Mana_ramp
-       else if not (List.is_empty def.triggers && List.is_empty def.statics)
-       then Noncreature_engine
-       else Creature_threat)
-  | Resolve (Special _) -> Creature_threat
-  | Permanent_aura _ -> Noncreature_engine
+  let role =
+    Bot_state_eval.Card_role.classify_card_def
+      ~overloaded
+      ~is_creature:false
+      ~is_land:false
+      ~is_permanent
+      def
+  in
+  match role with
+  | Direct_burn -> Spot_removal
+  | Combat_pump | Utility -> Creature_threat
+  | r -> r
 ;;
 
 let split_revealed_by_zone (view : View.Seat_view.t) (seat : Seat.t) =
@@ -704,8 +726,13 @@ let infer_opponent (view : View.Seat_view.t) (player : View.Public_player_summar
     let total_mana_sources =
       Cr_mana.total_available_mana ~pool:empty_pool ~sources:all_mana_sources
     in
+    let life_available = Int.max 0 player.life in
     let open_blue_sources =
-      count_open_blue_pips ~open_mana ~pool:floating_pool ~sources:untapped_sources
+      count_open_blue_pips
+        ~open_mana
+        ~life_available
+        ~pool:floating_pool
+        ~sources:untapped_sources
     in
     let unknown_hand_count =
       Int.max 0 (player.hand_count - List.length revealed_hand_cards)
@@ -747,7 +774,15 @@ let infer_opponent (view : View.Seat_view.t) (player : View.Public_player_summar
       List.filter_map view.stack ~f:(fun s ->
         let owned_by_seat = Option.exists s.owner ~f:(Seat.equal seat) in
         if owned_by_seat && (not s.is_copy) && not s.is_commander
-        then Option.map (Cr_card_dsl.lookup_by_name s.card_name) ~f:role_of_stack_spell
+        then (
+          let overloaded =
+            String.is_substring
+              (String.lowercase (View.Stack_entry_view.label s))
+              ~substring:"overload"
+          in
+          Option.map
+            (Cr_card_dsl.lookup_by_name s.card_name)
+            ~f:(role_of_stack_spell ~overloaded))
         else None)
     in
     let all_seen_roles =
@@ -791,6 +826,7 @@ let infer_opponent (view : View.Seat_view.t) (player : View.Public_player_summar
           Counterspell
         && can_pay_cost_authoritative
              ~max_mana:open_mana
+             ~life_available
              ~pool:floating_pool
              ~sources:untapped_sources
              c.oracle.mana_cost)
@@ -831,6 +867,7 @@ let infer_opponent (view : View.Seat_view.t) (player : View.Public_player_summar
                  Direct_burn)
         && can_pay_cost_authoritative
              ~max_mana:open_mana
+             ~life_available
              ~pool:floating_pool
              ~sources:untapped_sources
              c.oracle.mana_cost)
@@ -919,67 +956,75 @@ let infer_opponent (view : View.Seat_view.t) (player : View.Public_player_summar
     let synthetic_land_id = Ids.Card_instance_id.of_int (-9999) in
     let p_known_wipe =
       List.fold known_next_turn_cards ~init:0.0 ~f:(fun acc o ->
-        if not
-             (Bot_state_eval.Card_role.equal
-                (Bot_state_eval.Card_role.classify_oracle o)
-                Board_wipe)
-        then acc
-        else if can_pay_cost_authoritative
-                  ~max_mana:total_mana_sources
-                  ~pool:empty_pool
-                  ~sources:all_mana_sources
-                  o.mana_cost
-        then 1.0
-        else if List.exists known_untapped_land_sources ~f:(fun land_src ->
-                  let sources' = land_src :: all_mana_sources in
-                  let total' =
-                    Cr_mana.total_available_mana ~pool:empty_pool ~sources:sources'
-                  in
-                  can_pay_cost_authoritative
-                    ~max_mana:total'
-                    ~pool:empty_pool
-                    ~sources:sources'
-                    o.mana_cost)
-        then 1.0
-        else if next_turn_unknown_draws <= 0
-        then acc
-        else (
-          (* Only unknown draws can supply an unrevealed untapped land of a color in
-             [inferred_colors] (or colorless if colorless identity). *)
-          let candidate_lands =
-            if List.is_empty inferred_col_list
-            then
-              [ Cr_mana.Mana_source.colorless_source
-                  synthetic_land_id
-                  ~name:"Wastes"
-                  ~amount:1
-                  ()
-              ]
-            else
-              List.map inferred_col_list ~f:(fun c ->
-                Cr_mana.Mana_source.simple_land synthetic_land_id ~name:"Land" [ c ])
-          in
-          let n_matching =
-            List.count candidate_lands ~f:(fun land_src ->
-              let sources' = land_src :: all_mana_sources in
-              let total' =
-                Cr_mana.total_available_mana ~pool:empty_pool ~sources:sources'
-              in
-              can_pay_cost_authoritative
-                ~max_mana:total'
-                ~pool:empty_pool
-                ~sources:sources'
-                o.mana_cost)
-          in
-          if n_matching = 0
+        let wipe_cost_opt =
+          if Bot_state_eval.Card_role.equal
+               (Bot_state_eval.Card_role.classify_oracle o)
+               Board_wipe
+          then Some (Cr_types.Cr_mana_cost.of_protocol o.mana_cost)
+          else Bot_state_eval.Card_role.overload_wipe_cost o
+        in
+        match wipe_cost_opt with
+        | None -> acc
+        | Some wipe_cost ->
+          if can_pay_cr_cost_authoritative
+               ~max_mana:total_mana_sources
+               ~life_available
+               ~pool:empty_pool
+               ~sources:all_mana_sources
+               wipe_cost
+          then 1.0
+          else if List.exists known_untapped_land_sources ~f:(fun land_src ->
+                    let sources' = land_src :: all_mana_sources in
+                    let total' =
+                      Cr_mana.total_available_mana ~pool:empty_pool ~sources:sources'
+                    in
+                    can_pay_cr_cost_authoritative
+                      ~max_mana:total'
+                      ~life_available
+                      ~pool:empty_pool
+                      ~sources:sources'
+                      wipe_cost)
+          then 1.0
+          else if next_turn_unknown_draws <= 0
           then acc
           else (
-            let frac =
-              Float.of_int n_matching /. Float.of_int (List.length candidate_lands)
+            (* Only unknown draws can supply an unrevealed untapped land of a color in
+               [inferred_colors] (or colorless if colorless identity). *)
+            let candidate_lands =
+              if List.is_empty inferred_col_list
+              then
+                [ Cr_mana.Mana_source.colorless_source
+                    synthetic_land_id
+                    ~name:"Wastes"
+                    ~amount:1
+                    ()
+                ]
+              else
+                List.map inferred_col_list ~f:(fun c ->
+                  Cr_mana.Mana_source.simple_land synthetic_land_id ~name:"Land" [ c ])
             in
-            Float.max
-              acc
-              (p_hit_unknown_land ~draws:next_turn_unknown_draws ~color_fraction:frac))))
+            let n_matching =
+              List.count candidate_lands ~f:(fun land_src ->
+                let sources' = land_src :: all_mana_sources in
+                let total' =
+                  Cr_mana.total_available_mana ~pool:empty_pool ~sources:sources'
+                in
+                can_pay_cr_cost_authoritative
+                  ~max_mana:total'
+                  ~life_available
+                  ~pool:empty_pool
+                  ~sources:sources'
+                  wipe_cost)
+            in
+            if n_matching = 0
+            then acc
+            else (
+              let frac =
+                Float.of_int n_matching /. Float.of_int (List.length candidate_lands)
+              in
+              Float.max
+                acc
+                (p_hit_unknown_land ~draws:next_turn_unknown_draws ~color_fraction:frac))))
     in
     let max_total_with_known_land =
       List.fold known_untapped_land_sources ~init:total_mana_sources ~f:(fun acc src ->
@@ -1193,3 +1238,7 @@ let play_around_adjustment
        in
        -.(wipe_penalty +. counter_bait_penalty))
 ;;
+
+module For_testing = struct
+  let role_of_stack_spell = role_of_stack_spell
+end

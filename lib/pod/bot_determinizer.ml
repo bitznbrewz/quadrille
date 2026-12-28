@@ -741,29 +741,14 @@ let seen_names_for_opponent (view : View.Seat_view.t) (seat : Seat.t) : String.S
   String.Set.of_list (bf @ stack @ gy @ cmd @ rev)
 ;;
 
-let public_engine_seen_names ~(engine : Cr_engine.t) ~(observer : Seat.t) (seat : Seat.t)
-  : String.Set.t
-  =
-  (* Graveyard and face-up exile are 100% public zones (CR 404.2, 406.3); reading the full
-     public graveyard prevents re-sampling singleton cards buried below the top 5. *)
-  let gy_all =
-    Cr_engine.Inspect.graveyard engine seat
-    |> List.filter_map ~f:(fun o ->
-      Option.some_if (not o.is_token) (Cr_types.Cr_object.physical_name o))
-  in
-  let public_exile =
-    Cr_engine.Inspect.exile engine seat
-    |> List.filter_map ~f:(fun o ->
-      Option.some_if
-        ((not o.is_token)
-         && (not o.face_down)
-         && Card.Visibility.is_visible_to o.visibility observer)
-        (Cr_types.Cr_object.physical_name o))
-  in
-  String.Set.of_list (gy_all @ public_exile)
-;;
-
-let determinize ~(engine : Cr_engine.t) ~(observer : Seat.t) ~seed ?view ?belief ()
+let determinize
+  ~(engine : Cr_engine.t)
+  ~(observer : Seat.t)
+  ~seed
+  ?view
+  ?belief
+  ?public_seen_names
+  ()
   : Cr_engine.t
   =
   let view =
@@ -776,11 +761,17 @@ let determinize ~(engine : Cr_engine.t) ~(observer : Seat.t) ~seed ?view ?belief
     | Some b -> b
     | None -> Bot_belief.infer view
   in
+  let engine_public_seen =
+    match public_seen_names with
+    | Some m -> m
+    | None -> Cr_engine.Inspect.public_seen_card_names engine ~observer
+  in
   let seen_by_seat =
     Map.mapi table_belief.opponents ~f:(fun ~key:seat ~data:_ ->
-      Set.union
-        (seen_names_for_opponent view seat)
-        (public_engine_seen_names ~engine ~observer seat))
+      let extra =
+        Map.find engine_public_seen seat |> Option.value ~default:String.Set.empty
+      in
+      Set.union (seen_names_for_opponent view seat) extra)
   in
   Cr_engine.determinize_for_seat
     engine

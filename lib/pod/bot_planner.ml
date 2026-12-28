@@ -301,10 +301,7 @@ let is_dominated_priority_choice
     else (
       let oracle_opt = oracle_for_choice view card_id in
       let role =
-        Option.value_map
-          oracle_opt
-          ~default:Bot_state_eval.Card_role.Utility
-          ~f:Bot_state_eval.Card_role.classify_oracle
+        Bot_state_eval.Card_role.classify_cast_choice ~oracle:oracle_opt ~card_name
       in
       let is_self_stack_counter =
         match target with
@@ -441,10 +438,7 @@ let score_single_choice
     else (
       let oracle_opt = oracle_for_choice view card_id in
       let role =
-        Option.value_map
-          oracle_opt
-          ~default:Bot_state_eval.Card_role.Utility
-          ~f:Bot_state_eval.Card_role.classify_oracle
+        Bot_state_eval.Card_role.classify_cast_choice ~oracle:oracle_opt ~card_name
       in
       let seat_leader_mult s =
         let wp = Map.find ctx.win_probs s |> Option.value ~default:0.25 in
@@ -829,7 +823,9 @@ let best_main_phase_plan_first_action
         && List.is_empty view.stack)
   then None
   else (
-    (* Always play a land drop first if one is legal before committing main-phase spells *)
+    (* Defer multi-spell sequence planning while a land play remains so single-action
+       scoring decides between playing a land and casting a higher-priority spell (e.g.
+       turn-1/2 Sol Ring). *)
     let has_land =
       List.exists scored_choices ~f:(fun (_, c, s) ->
         match c with
@@ -958,14 +954,15 @@ let choose_priority_action
         then 0.0
         else (
           match choice with
-          | Cast_spell { card_id; effective_mana_value; _ } ->
+          | Cast_spell { card_id; card_name; effective_mana_value; _ } ->
             let is_reactive_itself =
-              match oracle_for_choice view card_id with
-              | Some o ->
-                (match Bot_state_eval.Card_role.classify_oracle o with
-                 | Counterspell | Spot_removal -> true
-                 | _ -> false)
-              | None -> false
+              match
+                Bot_state_eval.Card_role.classify_cast_choice
+                  ~oracle:(oracle_for_choice view card_id)
+                  ~card_name
+              with
+              | Counterspell | Spot_removal -> true
+              | _ -> false
             in
             if is_reactive_itself || open_mana - effective_mana_value >= reserve_mv
             then 0.0
@@ -974,6 +971,8 @@ let choose_priority_action
       in
       i, choice, base +. belief_adj -. reserve_penalty)
   in
+  (* Strict [>] comparison pins first-in-menu order as a stable tie-breaker among
+     equal-score choices (notably equal-score land drops). *)
   let best_single_idx, best_single_choice, best_single_score =
     List.fold
       scored
@@ -1009,11 +1008,13 @@ let choose_priority_action
       if should_consider_reservation && not (List.is_empty reserve_colors)
       then (
         match best_choice with
-        | Cast_spell { card_id; effective_mana_value; _ } ->
+        | Cast_spell { card_id; card_name; effective_mana_value; _ } ->
           (match oracle_for_choice view card_id with
            | Some o ->
              let is_reactive =
-               match Bot_state_eval.Card_role.classify_oracle o with
+               match
+                 Bot_state_eval.Card_role.classify_cast_choice ~oracle:(Some o) ~card_name
+               with
                | Counterspell | Spot_removal -> true
                | _ -> false
              in
@@ -1162,6 +1163,134 @@ let score_card_keep_value (view : View.Seat_view.t) (o : Card.Oracle_card.t) =
     role_val -. curve_penalty)
 ;;
 
+let dawns_truce_needs_indestructible (view : View.Seat_view.t) : bool =
+  let my_bf =
+    List.filter view.battlefield ~f:(fun p -> Seat.equal p.controller view.for_seat)
+  in
+  let my_vulnerable_creatures =
+    List.exists my_bf ~f:(fun p ->
+      Card.Oracle_card.is_creature p.oracle
+      && not (Bot_state_eval.Combat_abilities.of_permanent p).indestructible)
+  in
+  let my_vulnerable_nonlands =
+    List.exists my_bf ~f:(fun p ->
+      (not (Card.Oracle_card.is_land p.oracle))
+      && not (Bot_state_eval.Combat_abilities.of_permanent p).indestructible)
+  in
+  if not my_vulnerable_nonlands
+  then false
+  else (
+    let filter_hits_my_board (f : Quadrille_rules.Cr_types.Object_filter.t) =
+      match f with
+      | Has_type Creature -> my_vulnerable_creatures
+      | And fs
+        when List.exists fs ~f:(function
+               | Quadrille_rules.Cr_types.Object_filter.Has_type Creature -> true
+               | _ -> false) -> my_vulnerable_creatures
+      | _ -> my_vulnerable_nonlands
+    in
+    let rec core_saved_by_indestructible (ce : Quadrille_rules.Cr_card_dsl.Core_effect.t) =
+      match ce with
+      | Move_matching { from_zone = `Battlefield; destination = Destroy _; filter } ->
+        filter_hits_my_board filter
+      | Deal_damage_each { objects = Some filter; _ } -> filter_hits_my_board filter
+      | Sequence xs -> List.exists xs ~f:core_saved_by_indestructible
+      | May e -> core_saved_by_indestructible e
+      | If { then_; else_; _ } ->
+        core_saved_by_indestructible then_ || core_saved_by_indestructible else_
+      | Modal { modes; _ } ->
+        List.exists modes ~f:(fun (_, e) -> core_saved_by_indestructible e)
+      | Choose_in_turn { choices; _ } ->
+        List.exists choices ~f:(fun (_, e) -> core_saved_by_indestructible e)
+      | _ -> false
+    in
+    let effect_saved_by_indestructible (eff : Quadrille_rules.Cr_card_dsl.Effect.t) =
+      match eff with
+      | Core ce -> core_saved_by_indestructible ce
+      | Special Starfall_invocation -> my_vulnerable_creatures
+      | Special Promise_of_loyalty -> false
+      | Special _ -> false
+    in
+    let underneath =
+      match view.stack with
+      | top :: rest when String.equal top.card_name "Dawn's Truce" -> rest
+      | items -> items
+    in
+    List.exists underneath ~f:(fun (item : View.Stack_entry_view.t) ->
+      let overloaded =
+        contains_sub
+          (String.lowercase (View.Stack_entry_view.label item))
+          ~sub:"overload"
+      in
+      match Quadrille_rules.Cr_card_dsl.lookup_by_name item.card_name with
+      | Some def ->
+        if overloaded
+        then
+          List.exists def.alt_costs ~f:(function
+            | Quadrille_rules.Cr_card_dsl.Alt_cost.Overload { body; _ } ->
+              effect_saved_by_indestructible
+                (Quadrille_rules.Cr_card_dsl.Untargeted_effect.body body)
+            | _ -> false)
+        else (
+          match def.spell with
+          | Resolve eff -> effect_saved_by_indestructible eff
+          | Permanent_aura _ -> false)
+      | None ->
+        let txt = String.lowercase item.oracle_text in
+        contains_sub txt ~sub:"destroy all"))
+;;
+
+let parse_seat_from_option (ol : string) : Seat.t option =
+  List.find Seat.all ~f:(fun s ->
+    let s_str = String.lowercase (Seat.to_string s) in
+    let idx = Seat.to_int s in
+    contains_sub ol ~sub:s_str
+    || contains_sub ol ~sub:(sprintf "seat %d" idx)
+    || contains_sub ol ~sub:(sprintf "player %d" (idx + 1)))
+;;
+
+let has_immediate_play_for_extra_mana (view : View.Seat_view.t) : bool =
+  let open_mana = my_open_mana view in
+  let target_mana = open_mana + 1 in
+  let is_my_main =
+    Seat.equal view.active_seat view.for_seat && Phase.is_main view.phase
+  in
+  let hand_mvs =
+    List.filter_map view.my_hand ~f:(fun c ->
+      let o = c.oracle in
+      if Card.Oracle_card.is_land o
+      then None
+      else if is_my_main || Card.Oracle_card.is_instant_speed o
+      then Some (Card.Oracle_card.mana_value o)
+      else None)
+  in
+  let cmd_mvs =
+    if not is_my_main
+    then []
+    else (
+      match find_player view view.for_seat with
+      | None -> []
+      | Some me ->
+        List.map me.command_zone ~f:(fun c ->
+          let casts =
+            List.Assoc.find me.commander_casts c.oracle.name ~equal:String.equal
+            |> Option.value ~default:0
+          in
+          Card.Oracle_card.mana_value c.oracle + (casts * 2)))
+  in
+  let all_mvs = hand_mvs @ cmd_mvs in
+  let single_hit = List.exists all_mvs ~f:(fun mv -> mv = target_mana) in
+  let pair_hit =
+    let rec check_pairs = function
+      | [] -> false
+      | a :: rest ->
+        List.exists rest ~f:(fun b -> a + b = target_mana) || check_pairs rest
+    in
+    check_pairs all_mvs
+  in
+  single_hit || pair_hit
+;;
+
 let choose_options (view : View.Seat_view.t) ~header ~min_choices ~max_choices ~options
   : int list
   =
@@ -1174,54 +1303,125 @@ let choose_options (view : View.Seat_view.t) ~header ~min_choices ~max_choices ~
     | None ->
       let h = String.lowercase header in
       let indexed = List.mapi options ~f:(fun i opt -> i, opt, String.lowercase opt) in
-      (* 1. Optional payment prompts: explicitly separate LIFE payments from MANA taxes! *)
-      let pay_cand =
-        List.find indexed ~f:(fun (_, _, ol) -> String.is_prefix ol ~prefix:"pay ")
+      (* 0. Gift prompts for Dawn's Truce (#20): promise gift to least-threatening
+         opponent iff indestructibility saves our permanents from a threat underneath
+         on the stack, independent of option order or button labels. *)
+      let is_dawns_truce_gift =
+        min_choices = 1
+        && max_choices = 1
+        && contains_sub h ~sub:"gift"
+        &&
+        match view.stack with
+        | top :: _ -> String.equal top.card_name "Dawn's Truce"
+        | [] -> false
       in
-      let decline_cand =
-        List.find indexed ~f:(fun (_, _, ol) ->
-          String.is_prefix ol ~prefix:"decline"
-          || contains_sub ol ~sub:"don't pay"
-          || contains_sub ol ~sub:"do not pay")
+      let dawns_truce_choice =
+        if not is_dawns_truce_gift
+        then None
+        else (
+          let seat_opts, non_seat_opts =
+            List.partition_map indexed ~f:(fun (i, _, ol) ->
+              if contains_sub ol ~sub:"no gift" || contains_sub ol ~sub:"decline"
+              then Second i
+              else (
+                match parse_seat_from_option ol with
+                | Some s -> First (i, s)
+                | None -> Second i))
+          in
+          match non_seat_opts, seat_opts with
+          | no_gift_i :: _, _ :: _ ->
+            if dawns_truce_needs_indestructible view
+            then (
+              let wps = Bot_state_eval.win_probabilities view in
+              let best_recipient =
+                List.min_elt seat_opts ~compare:(fun (_, s1) (_, s2) ->
+                  let w1 = Map.find wps s1 |> Option.value ~default:0.25 in
+                  let w2 = Map.find wps s2 |> Option.value ~default:0.25 in
+                  match Float.compare w1 w2 with
+                  | 0 -> Seat.compare s1 s2
+                  | c -> c)
+                |> Option.value_exn
+                |> fst
+              in
+              Some [ best_recipient ])
+            else Some [ no_gift_i ]
+          | _ -> None)
       in
-      (match min_choices, max_choices, pay_cand, decline_cand with
-       | 1, 1, Some (pay_i, pay_text, _), Some (dec_i, dec_text, _) ->
-         (match parse_life_payment pay_text, parse_mana_cost_mv pay_text with
-          | Some life_cost, _ ->
-            (* Life payment (e.g., Ward — Pay 5 life): NEVER pay lethal or suicidal life! *)
-            let life = my_life view in
-            let remaining = life - life_cost in
-            if life_cost <= 0
-            then [ pay_i ]
-            else if remaining <= 3 || life_cost >= life
-            then [ dec_i ]
-            else if life_cost <= 3 && remaining >= 12
-            then [ pay_i ]
-            else [ dec_i ]
-          | None, Some tax_mv ->
-            let open_mana = my_open_mana view in
-            let high_value_denial =
-              contains_sub h ~sub:"tithe"
-              || contains_sub h ~sub:"rhystic"
-              || contains_sub h ~sub:"treasure"
-              || contains_sub h ~sub:"draw"
-              || contains_sub dec_text ~sub:"tithe"
-              || contains_sub dec_text ~sub:"rhystic"
-              || contains_sub dec_text ~sub:"treasure"
-              || contains_sub dec_text ~sub:"draw"
-              || tax_mv <= 2
-            in
-            let reserve_mv, _ = reactive_mana_reservation view in
-            let can_comfortably_pay =
-              open_mana >= tax_mv
-              && (open_mana - tax_mv >= reserve_mv
-                  || (high_value_denial && open_mana >= tax_mv + 1))
-            in
-            if can_comfortably_pay && high_value_denial then [ pay_i ] else [ dec_i ]
-          | None, None ->
-            (* Unrecognized optional payment cost: default conservatively to Decline *)
-            [ dec_i ])
-       | _ ->
+      match dawns_truce_choice with
+      | Some chosen -> chosen
+      | None ->
+        (* 1. Optional payment prompts (#25): explicitly separate LIFE payments from MANA
+           taxes, handling both "Decline"/"Don't pay" and "Enter tapped" labels
+           regardless of option ordering. *)
+        let pay_cand =
+          List.find indexed ~f:(fun (_, _, ol) -> String.is_prefix ol ~prefix:"pay ")
+        in
+        let decline_cand =
+          List.find indexed ~f:(fun (i, _, ol) ->
+            (match pay_cand with
+             | Some (pi, _, _) when pi = i -> false
+             | _ -> true)
+            && (String.is_prefix ol ~prefix:"decline"
+                || contains_sub ol ~sub:"don't pay"
+                || contains_sub ol ~sub:"do not pay"
+                || contains_sub ol ~sub:"enter tapped"
+                || contains_sub ol ~sub:"enters tapped"))
+        in
+        (match min_choices, max_choices, pay_cand, decline_cand with
+         | 1, 1, Some (pay_i, pay_text, pay_l), Some (dec_i, dec_text, dec_l) ->
+           (match parse_life_payment pay_text, parse_mana_cost_mv pay_text with
+            | Some life_cost, _ ->
+              (* Life payment (shockland / boltland / Ward): NEVER pay when forced tapped
+                 or at suicidal life; for land-entry life payments only pay when healthy
+                 AND an immediately castable play benefits from +1 mana this turn. *)
+              let life = my_life view in
+              let remaining = life - life_cost in
+              let forced_tapped = contains_sub pay_l ~sub:"still enters tapped" in
+              let is_land_entry =
+                forced_tapped
+                || contains_sub pay_l ~sub:"untapped"
+                || contains_sub dec_l ~sub:"tapped"
+              in
+              if forced_tapped
+              then [ dec_i ]
+              else if life_cost <= 0
+              then [ pay_i ]
+              else if remaining <= 3 || life_cost >= life
+              then [ dec_i ]
+              else if is_land_entry
+              then
+                if life_cost <= 3
+                   && remaining >= 12
+                   && has_immediate_play_for_extra_mana view
+                then [ pay_i ]
+                else [ dec_i ]
+              else if life_cost <= 3 && remaining >= 12
+              then [ pay_i ]
+              else [ dec_i ]
+            | None, Some tax_mv ->
+              let open_mana = my_open_mana view in
+              let high_value_denial =
+                contains_sub h ~sub:"tithe"
+                || contains_sub h ~sub:"rhystic"
+                || contains_sub h ~sub:"treasure"
+                || contains_sub h ~sub:"draw"
+                || contains_sub dec_text ~sub:"tithe"
+                || contains_sub dec_text ~sub:"rhystic"
+                || contains_sub dec_text ~sub:"treasure"
+                || contains_sub dec_text ~sub:"draw"
+                || tax_mv <= 2
+              in
+              let reserve_mv, _ = reactive_mana_reservation view in
+              let can_comfortably_pay =
+                open_mana >= tax_mv
+                && (open_mana - tax_mv >= reserve_mv
+                    || (high_value_denial && open_mana >= tax_mv + 1))
+              in
+              if can_comfortably_pay && high_value_denial then [ pay_i ] else [ dec_i ]
+            | None, None ->
+              (* Unrecognized optional payment cost: default conservatively to Decline *)
+              [ dec_i ])
+         | _ ->
          (* 2. Discard prompts: drop lowest keep-value cards *)
          if contains_sub h ~sub:"discard"
          then (

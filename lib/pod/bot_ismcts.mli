@@ -10,8 +10,9 @@ open Quadrille_rules
       determinization via [Bot_determinizer.determinize] (which scrubs all unrevealed
       opponent zones, face-down permanents, foretell permissions, and attraction decks and
       canonically reshuffles hidden libraries from [seed]). Two engine states with
-      identical [Cr_engine.project_for_seat engine observer] yield bit-identical search
-      trees and chosen actions.
+      identical authorized observations ([Cr_engine.project_for_seat engine observer] and
+      [Cr_engine.Inspect.public_seen_card_names engine ~observer]) yield bit-identical
+      search trees and chosen actions.
     - **Legality & reservation integrity:** Root moves are pre-validated on a detached
       determinization (rejecting goad/tax violations before search), illegal internal
       edges are never credited during backpropagation, rollout fallbacks use
@@ -99,3 +100,11 @@ val search
   -> prompt:Action.Prompt_kind.t
   -> unit
   -> Search_result.t
+
+module For_testing : sig
+  val outcome_value_and_winner
+    :  start_turn_id:int
+    -> Cr_engine.t
+    -> Event.Game_outcome.t
+    -> float Seat.Map.t * Seat.t option
+end

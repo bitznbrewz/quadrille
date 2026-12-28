@@ -392,6 +392,31 @@ let flush_events ?on_after_event_seq t : Log_entry.t list =
   new_logs
 ;;
 
+(* #24: Register public agreements consistently across ALL seated bot ledgers (including
+   witnesses so betrayal penalties apply identically to [Match_runner]) and propagate
+   evictions from the 6-deal cap in both live play and replay. *)
+let record_public_deal_in_session (t : t) (deal : P_talk.Deal_entry.t) =
+  List.iter t.seats ~f:(fun target_seat ->
+    let sidx = P_seat.to_int target_seat in
+    Option.iter t.bot_configs.(sidx) ~f:(fun b ->
+      let updated, evicted =
+        P_talk.Social_ledger.record_deal_with_evicted b.social_ledger deal
+      in
+      b.social_ledger <- updated;
+      List.iter evicted ~f:(fun ev_deal ->
+        b.heuristic_agent.on_deal_status_changed
+          ~deal:ev_deal
+          ~culprit:None
+          ~reason:"Evicted by active-deal cap";
+        Option.iter b.llm_agent ~f:(fun llm ->
+          llm.on_deal_status_changed
+            ~deal:ev_deal
+            ~culprit:None
+            ~reason:"Evicted by active-deal cap"));
+      b.heuristic_agent.on_deal_agreed ~deal;
+      Option.iter b.llm_agent ~f:(fun llm -> llm.on_deal_agreed ~deal)))
+;;
+
 let notify_current_version t ~new_logs = if not t.closed then t.on_update ~new_logs
 
 let bump_and_notify t ~new_logs =
@@ -818,17 +843,7 @@ let rec advance_loop t : unit Deferred.t =
                           ; created_seq = t.last_event_seq
                           }
                         in
-                        let register_for_seat target_seat =
-                          let sidx = P_seat.to_int target_seat in
-                          Option.iter t.bot_configs.(sidx) ~f:(fun b ->
-                            b.social_ledger
-                            <- P_talk.Social_ledger.record_deal b.social_ledger deal;
-                            b.heuristic_agent.on_deal_agreed ~deal;
-                            Option.iter b.llm_agent ~f:(fun llm ->
-                              llm.on_deal_agreed ~deal))
-                        in
-                        register_for_seat proposer;
-                        register_for_seat counterparty
+                        record_public_deal_in_session t deal
                       in
                       let%bind speak_res = bot_speak t bot ~trigger in
                       if t.closed
@@ -2504,16 +2519,7 @@ let replay_recorded_steps_into_session
               ; created_seq = t.last_event_seq
               }
             in
-            let register_for_seat target_seat =
-              let sidx = P_seat.to_int target_seat in
-              Option.iter t.bot_configs.(sidx) ~f:(fun b ->
-                b.social_ledger
-                <- P_talk.Social_ledger.record_deal b.social_ledger deal;
-                b.heuristic_agent.on_deal_agreed ~deal;
-                Option.iter b.llm_agent ~f:(fun llm -> llm.on_deal_agreed ~deal))
-            in
-            register_for_seat proposer;
-            register_for_seat seat)
+            record_public_deal_in_session t deal)
        | _ -> ())
     | _ -> ()
   in
@@ -2845,4 +2851,6 @@ module For_testing = struct
     then Option.map t.bot_configs.(seat) ~f:(fun b -> b.social_ledger)
     else None
   ;;
+
+  let record_public_deal = record_public_deal_in_session
 end

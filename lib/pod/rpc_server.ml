@@ -388,29 +388,41 @@ let run_async_rpc_seat_client ~host ~port ?preferred_seat ~(agent : Seat_agent.t
               assigned_seat := Some seat;
               agent.on_seat_assigned ~game_id ~seat ~deck_name ~deck_primer
             | Decision_request { decision_id; tier; view; prompt; retry_error } ->
-              let%bind action, _meta =
-                agent.decide ~decision_id ~tier ~view ~prompt ~retry_error
-              in
-              let seat = Option.value !assigned_seat ~default:view.for_seat in
-              let%map _ =
-                Rpc.Rpc.dispatch
-                  Rpc_protocol.submit_action_rpc
-                  conn
-                  (seat, decision_id, action)
-              in
-              ()
+              (* Do not block the pipe reader on a slow or timed-out agent decision so
+                 subsequent requests and [Game_over] remain deliverable. *)
+              don't_wait_for
+                (let%bind action, _meta =
+                   agent.decide ~decision_id ~tier ~view ~prompt ~retry_error
+                 in
+                 if Rpc.Connection.is_closed conn
+                 then return ()
+                 else (
+                   let seat = Option.value !assigned_seat ~default:view.for_seat in
+                   let%map _ =
+                     Rpc.Rpc.dispatch
+                       Rpc_protocol.submit_action_rpc
+                       conn
+                       (seat, decision_id, action)
+                   in
+                   ()));
+              return ()
             | Talk_request { window_id; trigger; view; max_chars } ->
-              let%bind { submission; intent } =
-                agent.speak ~window_id ~trigger ~view ~max_chars
-              in
-              let seat = Option.value !assigned_seat ~default:view.for_seat in
-              let%map _ =
-                Rpc.Rpc.dispatch
-                  Rpc_protocol.submit_speech_rpc
-                  conn
-                  (seat, window_id, submission, intent)
-              in
-              ()
+              don't_wait_for
+                (let%bind { submission; intent } =
+                   agent.speak ~window_id ~trigger ~view ~max_chars
+                 in
+                 if Rpc.Connection.is_closed conn
+                 then return ()
+                 else (
+                   let seat = Option.value !assigned_seat ~default:view.for_seat in
+                   let%map _ =
+                     Rpc.Rpc.dispatch
+                       Rpc_protocol.submit_speech_rpc
+                       conn
+                       (seat, window_id, submission, intent)
+                   in
+                   ()));
+              return ()
             | Deal_agreed { deal } ->
               agent.on_deal_agreed ~deal;
               return ()
