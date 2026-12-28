@@ -217,7 +217,7 @@ def classify_effect(card: dict, types: list[str], oracle_text: str) -> list | st
             return "Etb_destroy_target_creature"
         return "Vanilla_creature"
 
-    return "Vanilla_creature"
+    return "External"
 
 
 def to_oracle_card(scry: dict, force_land: bool = False) -> dict:
@@ -239,9 +239,12 @@ def to_oracle_card(scry: dict, force_land: bool = False) -> dict:
     if not types:
         types = ["Artifact"]
     oracle_text = (face.get("oracle_text") or scry.get("oracle_text") or "").replace("\n", " ").strip()
-    # Keep oracle text crisp for LLM context
-    if len(oracle_text) > 260:
-        oracle_text = oracle_text[:257] + "..."
+    if not oracle_text and "card_faces" in scry and scry["card_faces"]:
+        # Split/adventure/DFC cards can store face text on card_faces[0] even when top-level
+        # mana_cost is populated (e.g. Revival // Revenge).
+        oracle_text = (scry["card_faces"][0].get("oracle_text") or "").replace("\n", " ").strip()
+    if not oracle_text and "Land" not in types and "Creature" not in types:
+        print(f"WARNING: empty oracle_text for nonland noncreature {name!r}", file=sys.stderr)
     mana_cost = parse_mana_cost(face.get("mana_cost", ""))
     color_identity = [COLOR_MAP[c] for c in scry.get("color_identity", []) if c in COLOR_MAP]
     kws = []
@@ -251,6 +254,8 @@ def to_oracle_card(scry: dict, force_land: bool = False) -> dict:
             kws.append(mapped)
     power = parse_pt(face.get("power") if "Creature" in types else None)
     toughness = parse_pt(face.get("toughness") if "Creature" in types else None)
+    # Classify against full oracle text (never clip before classification or drop offline text;
+    # presentation boundaries shorten text individually when needed).
     effect_spec = classify_effect(scry, types, oracle_text)
     return {
         "name": name,

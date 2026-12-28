@@ -36,7 +36,7 @@ let visible_stack t =
 
 (* Keep seat prompts, observers and the live table on the same public
    projection. Do not reconstruct a choice from a possibly hidden source. *)
-let stack_entry_view t (s : stack_item) : View.Stack_entry_view.t =
+let stack_entry_view ?(viewer = None) t (s : stack_item) : View.Stack_entry_view.t =
   let owner, is_copy, is_commander =
     match s.kind with
     | Spell { plan; origin = Cast_card } ->
@@ -47,15 +47,16 @@ let stack_entry_view t (s : stack_item) : View.Stack_entry_view.t =
     | Activated _ | Triggered _ -> None, true, false
   in
   { stack_id = s.stack_id
-  ; source_card_id = s.source_card_id
+  ; source_card_id = projected_id t ~viewer s.source_card_id
   ; controller = s.controller
   ; owner
   ; is_copy
   ; is_commander
   ; card_name = s.card_name
   ; oracle_text = s.oracle_text
-  ; target = s.target
-  ; additional_targets = additional_targets s.choice
+  ; target = Option.map s.target ~f:(projected_target t ~viewer)
+  ; additional_targets =
+      List.map (additional_targets s.choice) ~f:(projected_target t ~viewer)
   ; announcements = s.announcements
   }
 ;;
@@ -750,7 +751,7 @@ let project_for_seat t for_seat : View.Seat_view.t =
           }
         in
         Some
-          ({ instance_id = id
+          ({ instance_id = Cr_object.public_id_for_viewer ~viewer:(Some for_seat) obj
            ; oracle = proj_oracle
            ; owner = obj.owner
            ; controller = ev.controller
@@ -767,7 +768,9 @@ let project_for_seat t for_seat : View.Seat_view.t =
            : Card.Permanent_view.t)
       | _ -> None)
   in
-  let stack = List.map (visible_stack t) ~f:(stack_entry_view t) in
+  let stack =
+    List.map (visible_stack t) ~f:(stack_entry_view ~viewer:(Some for_seat) t)
+  in
   let my_hand =
     List.map (player t for_seat).hand ~f:(fun id ->
       let c = obj_exn t id in
@@ -1471,6 +1474,7 @@ let alloc_object
     ; summoning_sick = false
     ; phased_out = false
     ; face_down = false
+    ; public_id = None
     ; prepared = false
     ; prepared_from = None
     ; counters = Counter_kind.Map.empty
@@ -1729,6 +1733,7 @@ let create
           ; effect_provenance = Int.Map.empty
           ; commanders_pending_cz_sba = []
           ; departed_tokens = []
+          ; public_id_aliases = Ids.Card_instance_id.Map.empty
           ; extra_turns = []
           ; combats_started = 0
           ; extra_combats = []
@@ -1880,6 +1885,7 @@ module Inspect = struct
   let exile t s = List.map (player t s).exile ~f:(obj_exn t)
   let command_zone t s = List.map (player t s).command_zone ~f:(obj_exn t)
   let battlefield t = List.map t.battlefield ~f:(obj_exn t)
+  let public_id_for_viewer t ~viewer id = projected_id t ~viewer id
   let find_object t id = find_obj t id
 
   let all_objects t =
@@ -2114,6 +2120,7 @@ module Inspect = struct
       ; summoning_sick = false
       ; phased_out = false
       ; face_down = false
+      ; public_id = None
       ; prepared = false
       ; prepared_from = None
       ; counters = Counter_kind.Map.empty

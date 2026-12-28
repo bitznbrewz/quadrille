@@ -649,24 +649,27 @@ let validate_root_moves
       let c = Float.compare b.prior_score a.prior_score in
       if c <> 0 then c else Action_key.compare a.key b.key)
   in
-  let rec take_legal acc count = function
-    | [] -> List.rev acc
-    | _ when count >= max_legal -> List.rev acc
-    | m :: rest ->
-      if is_legal m.action
-      then take_legal (m :: acc) (count + 1) rest
-      else take_legal acc count rest
-  in
-  let legal = take_legal [] 0 combined in
-  if not (List.is_empty legal)
-  then legal
-  else
-    [ candidate_move_of_fallback
-        ~ledger
-        ~view
-        ~observer
-        (Cr_engine.fallback_action det_check prompt)
-    ]
+  if max_legal <= 0
+  then []
+  else (
+    let rec take_legal acc count = function
+      | [] -> List.rev acc
+      | _ when count >= max_legal -> List.rev acc
+      | m :: rest ->
+        if is_legal m.action
+        then take_legal (m :: acc) (count + 1) rest
+        else take_legal acc count rest
+    in
+    let legal = take_legal [] 0 combined in
+    if not (List.is_empty legal)
+    then legal
+    else
+      [ candidate_move_of_fallback
+          ~ledger
+          ~view
+          ~observer
+          (Cr_engine.fallback_action det_check prompt)
+      ])
 ;;
 
 (* Apply a rollout action on a determinized clone; fall back to
@@ -858,12 +861,37 @@ module Session = struct
     let root_view =
       match observer_view with
       | Some view ->
-        if not (Seat.equal view.View.Seat_view.for_seat observer)
+        if not (Ids.Game_id.equal view.View.Seat_view.game_id (Cr_engine.game_id engine))
+        then
+          invalid_argf
+            "Bot_ismcts.Session.create: observer_view game_id (%s) does not match engine \
+             (%s)"
+            (Ids.Game_id.to_string view.game_id)
+            (Ids.Game_id.to_string (Cr_engine.game_id engine))
+            ();
+        if not (Seat.equal view.for_seat observer)
         then
           invalid_argf
             "Bot_ismcts.Session.create: observer_view belongs to %s, expected %s"
             (Seat.to_string view.for_seat)
             (Seat.to_string observer)
+            ();
+        let eng_turn = Cr_engine.Inspect.turn engine in
+        let eng_phase = Cr_engine.Inspect.phase engine in
+        let eng_active = Cr_engine.Inspect.active_seat engine in
+        if view.turn <> eng_turn
+           || (not (Phase.equal view.phase eng_phase))
+           || not (Seat.equal view.active_seat eng_active)
+        then
+          invalid_argf
+            "Bot_ismcts.Session.create: stale observer_view (turn=%d phase=%s \
+             active=%s) for engine state (turn=%d phase=%s active=%s)"
+            view.turn
+            (Sexp.to_string (Phase.sexp_of_t view.phase))
+            (Seat.to_string view.active_seat)
+            eng_turn
+            (Sexp.to_string (Phase.sexp_of_t eng_phase))
+            (Seat.to_string eng_active)
             ();
         view
       | None -> Cr_engine.project_for_seat engine observer

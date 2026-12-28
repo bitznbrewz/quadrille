@@ -1,0 +1,417 @@
+open! Core
+open Quadrille_protocol
+open Quadrille_rules
+open Cr_types
+open Audit_scenario
+module A = Cr_rules_test.Activation_test
+module Dsl = Cr_card_dsl
+module E = Evaluated_characteristics
+
+let playgroup_pod () =
+  Deck.load_pod_json "../../data/playgroup_pod.json" |> Result.ok_or_failwith
+;;
+
+let find_playgroup name =
+  playgroup_pod ()
+  |> List.concat_map ~f:(fun (_, (d : Deck.t)) -> d.commander :: d.mainboard)
+  |> List.find_exn ~f:(fun c -> String.equal c.name name)
+;;
+
+let%test_unit "#10 CR 208.2a: */* CDA creatures become 0/0 under Dress Down and die to \
+               SBA, while Darksteel Mutation sets 0/1"
+  =
+  let t = engine () in
+  Cr_engine.set_check_invariants t true;
+  let crawler =
+    I.put_on_battlefield t ~owner:Seat_0 (find_playgroup "Psychosis Crawler")
+  in
+  let master =
+    I.put_on_battlefield t ~owner:Seat_0 (find_playgroup "Master of Etherium")
+  in
+  ignore (I.put_on_battlefield t ~owner:Seat_0 (find_playgroup "Sol Ring") : Cr_object.t);
+  let ev_c = I.evaluated_object t crawler.id |> Option.value_exn in
+  let ev_m = I.evaluated_object t master.id |> Option.value_exn in
+  (* Master of Etherium gives +1/+1 to other artifact creatures (including Psychosis
+     Crawler). *)
+  [%test_eq: int] (List.length (I.hand t Seat_0) + 1) (E.effective_toughness ev_c);
+  assert (E.effective_toughness ev_m >= 3);
+  (* Without a Layer 7b override, Dress Down suppresses Layer 7a so * evaluates to 0. *)
+  let dress_down = I.put_on_battlefield t ~owner:Seat_1 (from_catalog "Dress Down") in
+  let ev_c_stripped = I.evaluated_object t crawler.id |> Option.value_exn in
+  let ev_m_stripped = I.evaluated_object t master.id |> Option.value_exn in
+  assert ev_c_stripped.abilities_removed;
+  assert ev_m_stripped.abilities_removed;
+  [%test_eq: int * int]
+    (0, 0)
+    (E.effective_power ev_c_stripped, E.effective_toughness ev_c_stripped);
+  [%test_eq: int * int]
+    (0, 0)
+    (E.effective_power ev_m_stripped, E.effective_toughness ev_m_stripped);
+  I.run_sbas_and_flush_triggers t;
+  (* Simultaneous deaths prompt owner for graveyard order before moving to graveyard. *)
+  (match I.pending_prompt t with
+   | Some (Seat_0, Choose_options _) ->
+     act t Seat_0 (Choose_option_indices [ 0; 1 ]);
+     settle t
+   | _ -> ());
+  [%test_eq: Zone.t] Graveyard crawler.zone;
+  [%test_eq: Zone.t] Graveyard master.zone;
+  ignore (dress_down : Cr_object.t);
+  (* With Darksteel Mutation (Layer 7b 0/1 override), Crawler survives as 0/1. *)
+  let t2 = engine () in
+  Cr_engine.set_check_invariants t2 true;
+  let crawler2 =
+    I.put_on_battlefield t2 ~owner:Seat_0 (find_playgroup "Psychosis Crawler")
+  in
+  let mutation =
+    I.put_on_battlefield t2 ~owner:Seat_1 (from_catalog "Darksteel Mutation")
+  in
+  I.attach_to t2 ~attachment_id:mutation.id ~target_id:crawler2.id;
+  I.run_sbas_and_flush_triggers t2;
+  let ev2 = I.evaluated_object t2 crawler2.id |> Option.value_exn in
+  [%test_eq: Zone.t] Battlefield crawler2.zone;
+  [%test_eq: int * int] (0, 1) (E.effective_power ev2, E.effective_toughness ev2)
+;;
+
+let%test_unit "#11: Sample Boros Swiftblade text and printed keywords match effective \
+               Layer-6 keywords"
+  =
+  let swiftblade =
+    Sample_decks.default_pod
+    |> List.concat_map ~f:(fun (_, (d : Deck.t)) -> d.mainboard)
+    |> List.find_exn ~f:(fun c -> String.equal c.name "Boros Swiftblade")
+  in
+  assert (
+    String.is_substring
+      (String.lowercase swiftblade.oracle_text)
+      ~substring:"double strike");
+  assert (
+    List.mem swiftblade.keywords Card.Keyword.Double_strike ~equal:Card.Keyword.equal);
+  let t = engine () in
+  let obj = I.put_on_battlefield t ~owner:Seat_0 swiftblade in
+  let ev = I.evaluated_object t obj.id |> Option.value_exn in
+  assert (E.has_keyword ev First_strike);
+  assert (E.has_keyword ev Double_strike);
+  assert (E.has_keyword ev Haste)
+;;
+
+let%test_unit "#13: Sink into Stupor cannot target your own spell, only an opponent's" =
+  let t = engine () in
+  Cr_engine.set_check_invariants t true;
+  I.set_hold_priority t Seat_0 true;
+  I.set_hold_priority t Seat_1 true;
+  let div0 = I.put_in_hand t ~owner:Seat_0 (from_catalog "Divination") in
+  let sink0 = I.put_in_hand t ~owner:Seat_0 (find_playgroup "Sink into Stupor") in
+  let sink1 = I.put_in_hand t ~owner:Seat_1 (find_playgroup "Sink into Stupor") in
+  I.add_mana t Seat_0 (Color U) 4;
+  I.add_mana t Seat_0 Colorless 2;
+  I.add_mana t Seat_1 (Color U) 2;
+  I.add_mana t Seat_1 Colorless 1;
+  A.activate t div0 "Divination";
+  (* Seat_0 holds priority with own Divination on stack: Sink into Stupor has no legal
+     target. *)
+  let choices0 = priority t Seat_0 in
+  let own_sink =
+    List.exists choices0 ~f:(function
+      | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id sink0.id
+      | _ -> false)
+  in
+  assert (not own_sink);
+  act t Seat_0 (Pass { standing_yield = None });
+  (* Seat_1 (opponent) CAN cast Sink into Stupor targeting Seat_0's Divination. *)
+  let choices1 = priority t Seat_1 in
+  let opp_sink_idx =
+    Cr_rules_test.find_choice_idx choices1 ~f:(function
+      | Cast_spell { card_id; target = Some (Stack_item _); _ } ->
+        Ids.Card_instance_id.equal card_id sink1.id
+      | _ -> false)
+  in
+  assert (Option.is_some opp_sink_idx);
+  act
+    t
+    Seat_1
+    (Choose_legal_index { index = Option.value_exn opp_sink_idx; mana_constraint = None });
+  settle t;
+  [%test_eq: Zone.t] Hand div0.zone
+;;
+
+let%test_unit "#14: Exemplar of Light draws only on +1/+1 counters, Council of Four \
+               checks active player, and Kambal gains fixed 2 life"
+  =
+  (* 1. Exemplar of Light: a vow counter from Promise of Loyalty must not trigger or
+        consume the once-per-turn draw; a subsequent +1/+1 counter draws once, and a
+        second +1/+1 counter on the same turn does not draw again. *)
+  let t1 = engine () in
+  Cr_engine.set_check_invariants t1 true;
+  let ex = I.put_on_battlefield t1 ~owner:Seat_0 (find_playgroup "Exemplar of Light") in
+  let promise = I.put_in_hand t1 ~owner:Seat_0 (find_playgroup "Promise of Loyalty") in
+  let stp1 = I.put_in_hand t1 ~owner:Seat_0 (find_playgroup "Swords to Plowshares") in
+  let stp2 = I.put_in_hand t1 ~owner:Seat_0 (find_playgroup "Swords to Plowshares") in
+  I.add_mana t1 Seat_0 (Color W) 3;
+  I.add_mana t1 Seat_0 Colorless 4;
+  A.activate t1 promise "Promise of Loyalty";
+  let rec resolve_promise () =
+    match decision t1 with
+    | seat, Priority _ ->
+      act t1 seat (Pass { standing_yield = None });
+      resolve_promise ()
+    | Seat_0, Choose_options { options; _ } ->
+      let idx =
+        List.findi_exn options ~f:(fun _ s ->
+          String.is_substring s ~substring:"Exemplar of Light")
+        |> fst
+      in
+      act t1 Seat_0 (Choose_option_indices [ idx ])
+    | _, prompt ->
+      raise_s
+        [%message "Expected Promise of Loyalty choice" (prompt : Action.Prompt_kind.t)]
+  in
+  resolve_promise ();
+  settle t1;
+  [%test_eq: int] 1 (Cr_object.counter_count ex Vow);
+  let bear1 = I.put_on_battlefield t1 ~owner:Seat_0 (from_catalog "Grizzly Bears") in
+  let bear2 = I.put_on_battlefield t1 ~owner:Seat_0 (from_catalog "Grizzly Bears") in
+  I.set_phase t1 ~active:Seat_0 Precombat_main;
+  let hand_after_vow = List.length (I.hand t1 Seat_0) in
+  (* First Swords on own bear: -1 cast + 1 Exemplar draw = 0 net cards *)
+  A.activate t1 ~target:(Permanent bear1.id) stp1 "Swords to Plowshares";
+  settle t1;
+  [%test_eq: int] 1 (Cr_object.counter_count ex Plus_one);
+  [%test_eq: int] hand_after_vow (List.length (I.hand t1 Seat_0));
+  (* Second Swords on own bear same turn: -1 cast + 0 draw (once per turn!) *)
+  A.activate t1 ~target:(Permanent bear2.id) stp2 "Swords to Plowshares";
+  settle t1;
+  [%test_eq: int] 2 (Cr_object.counter_count ex Plus_one);
+  [%test_eq: int] (hand_after_vow - 1) (List.length (I.hand t1 Seat_0));
+  (* 2. The Council of Four: nonactive player casting 2 instants on opponent's turn must
+     NOT create a Knight token; active player casting 2 spells on their own turn MUST. *)
+  let t2 = engine () in
+  Cr_engine.set_check_invariants t2 true;
+  I.set_hold_priority t2 Seat_1 true;
+  ignore
+    (I.put_on_battlefield t2 ~owner:Seat_0 (find_playgroup "The Council of Four")
+     : Cr_object.t);
+  let opt1 = I.put_in_hand t2 ~owner:Seat_1 (from_catalog "Opt") in
+  let opt2 = I.put_in_hand t2 ~owner:Seat_1 (from_catalog "Opt") in
+  I.add_mana t2 Seat_1 (Color U) 2;
+  ignore (priority t2 Seat_0 : Action.Legal_choice.t list);
+  act t2 Seat_0 (Pass { standing_yield = None });
+  let rec settle_scry t =
+    if not (List.is_empty (I.stack_entries t))
+    then (
+      match decision t with
+      | seat, Priority _ ->
+        act t seat (Pass { standing_yield = None });
+        settle_scry t
+      | seat, Choose_options _ ->
+        act t seat (Choose_option_indices []);
+        settle_scry t
+      | _, prompt ->
+        raise_s [%message "Unexpected prompt during Opt" (prompt : Action.Prompt_kind.t)])
+  in
+  let cast_in_priority seat obj =
+    let choices = priority t2 seat in
+    let idx =
+      Cr_rules_test.find_choice_idx choices ~f:(function
+        | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id obj.Cr_object.id
+        | _ -> false)
+      |> Option.value_exn
+    in
+    act t2 seat (Choose_legal_index { index = idx; mana_constraint = None });
+    settle_scry t2
+  in
+  cast_in_priority Seat_1 opt1;
+  ignore (priority t2 Seat_0 : Action.Legal_choice.t list);
+  act t2 Seat_0 (Pass { standing_yield = None });
+  cast_in_priority Seat_1 opt2;
+  let knights_after_nonactive =
+    List.count (I.battlefield t2) ~f:(fun o ->
+      o.is_token && String.is_substring (Cr_object.physical_name o) ~substring:"Knight")
+  in
+  [%test_eq: int] 0 knights_after_nonactive;
+  let opt0a = I.put_in_hand t2 ~owner:Seat_0 (from_catalog "Opt") in
+  let opt0b = I.put_in_hand t2 ~owner:Seat_0 (from_catalog "Opt") in
+  I.add_mana t2 Seat_0 (Color U) 2;
+  I.set_hold_priority t2 Seat_1 false;
+  cast_in_priority Seat_0 opt0a;
+  cast_in_priority Seat_0 opt0b;
+  let knights_after_active =
+    List.count (I.battlefield t2) ~f:(fun o ->
+      o.is_token && String.is_substring (Cr_object.physical_name o) ~substring:"Knight")
+  in
+  [%test_eq: int] 1 knights_after_active;
+  (* 3. Kambal, Consul of Allocation: gains fixed 2 life even if opponent's life total
+     cannot change (e.g. Teferi's Protection). *)
+  let t3 = engine () in
+  Cr_engine.set_check_invariants t3 true;
+  ignore
+    (I.put_on_battlefield t3 ~owner:Seat_0 (find_playgroup "Kambal, Consul of Allocation")
+     : Cr_object.t);
+  let tp = I.put_in_hand t3 ~owner:Seat_1 (find_playgroup "Teferi's Protection") in
+  let sol = I.put_in_hand t3 ~owner:Seat_1 (find_playgroup "Sol Ring") in
+  I.add_mana t3 Seat_1 (Color W) 1;
+  I.add_mana t3 Seat_1 Colorless 3;
+  I.set_phase t3 ~active:Seat_1 Precombat_main;
+  let life0_before = I.life t3 Seat_0 in
+  let cast_t3 obj =
+    let choices = priority t3 Seat_1 in
+    let idx =
+      Cr_rules_test.find_choice_idx choices ~f:(function
+        | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id obj.Cr_object.id
+        | _ -> false)
+      |> Option.value_exn
+    in
+    act t3 Seat_1 (Choose_legal_index { index = idx; mana_constraint = None });
+    settle t3
+  in
+  cast_t3 tp;
+  let life0_after_tp = I.life t3 Seat_0 in
+  [%test_eq: int] (life0_before + 2) life0_after_tp;
+  let life1_protected = I.life t3 Seat_1 in
+  cast_t3 sol;
+  [%test_eq: int] life1_protected (I.life t3 Seat_1);
+  [%test_eq: int] (life0_after_tp + 2) (I.life t3 Seat_0)
+;;
+
+let%test_unit "#09: Face-down Disguise hides deck-order ID from opponents, preserves \
+               identity through reveal, and rejects guessed physical IDs"
+  =
+  let run_disguise ~reverse_mainboard ~seed =
+    let pod = playgroup_pod () in
+    let decks =
+      List.map pod ~f:(fun (s, (d : Deck.t)) ->
+        if reverse_mainboard && Seat.equal s Seat_0
+        then s, { d with mainboard = List.rev d.mainboard }
+        else s, d)
+    in
+    let t =
+      Cr_engine.create
+        ~game_id:(Ids.Game_id.of_int 1)
+        ~seed
+        ~opening_mulligans:false
+        ~decks
+        ()
+      |> Result.ok_or_failwith
+    in
+    Cr_engine.set_check_invariants t true;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    I.set_hold_priority t Seat_0 true;
+    I.set_hold_priority t Seat_1 true;
+    let falcon =
+      match
+        List.find (I.hand t Seat_0) ~f:(fun o ->
+          String.equal (Cr_object.physical_name o) "Coveted Falcon")
+      with
+      | Some o -> o
+      | None -> I.put_in_hand t ~owner:Seat_0 (find_playgroup "Coveted Falcon")
+    in
+    I.add_mana t Seat_0 Colorless 3;
+    A.activate t falcon "Disguise";
+    let stack_view = Cr_engine.project_for_seat t Seat_1 in
+    let stack_src = (List.hd_exn stack_view.stack).source_card_id in
+    I.resolve_all_stack t;
+    let bf_view = Cr_engine.project_for_seat t Seat_1 in
+    let bf_perm =
+      List.find_exn bf_view.battlefield ~f:(fun p ->
+        String.equal p.oracle.name "Face-down creature")
+    in
+    t, falcon, stack_src, bf_perm.instance_id
+  in
+  let t1, f1, stack1, bf1 = run_disguise ~reverse_mainboard:false ~seed:79012 in
+  let _t2, f2, stack2, bf2 = run_disguise ~reverse_mainboard:true ~seed:79000 in
+  assert (not (Ids.Card_instance_id.equal f1.id f2.id));
+  assert (not (Ids.Card_instance_id.equal stack1 f1.id));
+  [%test_eq: Ids.Card_instance_id.t] stack1 bf1;
+  [%test_eq: Ids.Card_instance_id.t] stack1 stack2;
+  [%test_eq: Ids.Card_instance_id.t] bf1 bf2;
+  I.add_mana t1 Seat_0 Colorless 1;
+  I.add_mana t1 Seat_0 (Color U) 1;
+  A.activate t1 f1 "Turn face up";
+  let bf_revealed = Cr_engine.project_for_seat t1 Seat_1 in
+  assert (
+    List.exists bf_revealed.battlefield ~f:(fun p ->
+      Ids.Card_instance_id.equal p.instance_id bf1
+      && String.equal p.oracle.name "Coveted Falcon"));
+  (* Attacking with disguised Falcon: Seat_1's Declare_blockers uses opaque ID and rejects
+     guessed physical ID. *)
+  let t3, f3, _, bf3 = run_disguise ~reverse_mainboard:false ~seed:79012 in
+  f3.summoning_sick <- false;
+  let blocker =
+    I.put_on_battlefield
+      t3
+      ~owner:Seat_1
+      ~summoning_sick:false
+      (from_catalog "Grizzly Bears")
+  in
+  I.set_hold_priority t3 Seat_0 false;
+  I.set_hold_priority t3 Seat_1 false;
+  I.set_phase t3 ~active:Seat_0 Declare_attackers;
+  let _, atk_prompt = decision t3 in
+  (match atk_prompt with
+   | Declare_attackers _ ->
+     act t3 Seat_0 (Declare_attackers [ { attacker = f3.id; defender = Seat_1 } ])
+   | prompt ->
+     raise_s [%message "Expected Declare_attackers" (prompt : Action.Prompt_kind.t)]);
+  let blk_seat, blk_prompt = decision t3 in
+  [%test_eq: Seat.t] Seat_1 blk_seat;
+  match blk_prompt with
+  | Declare_blockers { incoming_attackers; _ } ->
+    [%test_eq: Ids.Card_instance_id.t list] [ bf3 ] incoming_attackers;
+    assert (
+      Result.is_error
+        (Cr_engine.apply_action
+           t3
+           Seat_1
+           (Declare_blockers [ { blocker = blocker.id; attacker = f3.id } ])));
+    assert (
+      Result.is_ok
+        (Cr_engine.apply_action
+           t3
+           Seat_1
+           (Declare_blockers [ { blocker = blocker.id; attacker = bf3 } ])))
+  | prompt ->
+    raise_s [%message "Expected Declare_blockers" (prompt : Action.Prompt_kind.t)]
+;;
+
+let%test_unit "#23: Turn face up reports `Special payment kind, supports leave_open, and \
+               respects ability-loss Auras"
+  =
+  let t = engine () in
+  Cr_engine.set_check_invariants t true;
+  let falcon = I.put_in_hand t ~owner:Seat_0 (find_playgroup "Coveted Falcon") in
+  let island1 = I.put_on_battlefield t ~owner:Seat_0 (card "Island") in
+  let island2 = I.put_on_battlefield t ~owner:Seat_0 (card "Island") in
+  let plains = I.put_on_battlefield t ~owner:Seat_0 (card "Plains") in
+  I.add_mana t Seat_0 Colorless 3;
+  A.activate t falcon "Disguise";
+  settle t;
+  let find_turn_up () =
+    let choices = priority t Seat_0 in
+    Cr_rules_test.find_choice_idx choices ~f:(function
+      | Cast_spell { card_id; card_name; _ } ->
+        Ids.Card_instance_id.equal card_id falcon.id
+        && String.is_substring card_name ~substring:"Turn face up"
+      | _ -> false)
+  in
+  let idx = find_turn_up () |> Option.value_exn in
+  [%test_eq: [ `Spell | `Ability | `Special ] option]
+    (Some `Special)
+    (I.payment_kind t ~index:idx);
+  I.with_saved_state t ~f:(fun t ->
+    act
+      t
+      Seat_0
+      (Choose_legal_index { index = idx; mana_constraint = Some { leave_open = [ U ] } });
+    assert (not falcon.face_down);
+    assert ((not island1.tapped) || not island2.tapped);
+    assert plains.tapped);
+  let moon =
+    I.put_on_battlefield t ~owner:Seat_1 (find_playgroup "Imprisoned in the Moon")
+  in
+  I.attach_to t ~attachment_id:moon.id ~target_id:falcon.id;
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  assert (Option.is_none (find_turn_up ()));
+  moon.attached_to <- None;
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  assert (Option.is_some (find_turn_up ()))
+;;

@@ -1614,6 +1614,30 @@ let%test_unit "Shared public_rules_snapshot matches independent projections acro
     assert_matches ();
     let%bind () = Rules_session.advance_until_human_or_done session in
     assert_matches ();
+    (* Cross-session snapshot reuse must raise invalid_arg. *)
+    let%bind other_session =
+      Rules_session.create
+        ~room_code:"other-public-snapshot"
+        ~seed:79001
+        ~max_turns:4
+        ~seats:(List.take seats 2)
+        ~bot_think_delay:Time_ns.Span.zero
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let other_snap = Rules_session.public_rules_snapshot other_session in
+    assert (
+      Exn.does_raise (fun () ->
+        ignore
+          (Rules_session.project_rules_state
+             ~viewer:(Viewer.Seat 0)
+             ~seats_readiness:[]
+             ~public_snapshot:other_snap
+             session
+           : Protocol.Rules_state_view.t)));
+    Rules_session.close other_session;
     Rules_session.close session;
     return ())
 ;;

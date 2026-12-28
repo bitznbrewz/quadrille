@@ -436,9 +436,10 @@ let%test_unit "CR 708.9. A prior graveyard order names only the visible face unt
   [%test_eq: Zone.t] Battlefield falcon.zone;
   assert falcon.face_down;
   let view = Cr_engine.project_for_seat t Seat_1 in
+  let shown_falcon_id = I.public_id_for_viewer t ~viewer:(Some Seat_1) falcon.id in
   let face =
     List.find_exn view.battlefield ~f:(fun o ->
-      Ids.Card_instance_id.equal o.instance_id falcon.id)
+      Ids.Card_instance_id.equal o.instance_id shown_falcon_id)
   in
   [%test_eq: string] "Face-down creature" face.oracle.name;
   assert (String.is_substring header ~substring:face.oracle.name);

@@ -170,7 +170,7 @@ let apply game seat action =
       ()
 ;;
 
-let verify game seed fixed result actions =
+let verify game seed fixed result actions search_actions =
   let replay = create seed fixed in
   List.iter actions ~f:(fun (expected, action) ->
     match next replay with
@@ -183,10 +183,16 @@ let verify game seed fixed result actions =
   let events = E.events game in
   if not (List.equal Event.equal events (E.events replay))
   then failwith "event mismatch on replay";
-  if not (Sexp.equal (I.gameplay_snapshot game) (I.gameplay_snapshot replay))
+  let snap = I.gameplay_snapshot game in
+  if not (Sexp.equal snap (I.gameplay_snapshot replay))
   then failwith "snapshot mismatch on replay";
   let input (seat, a) = Sexp.List [ Seat.sexp_of_t seat; Action.sexp_of_t a ] in
-  printf "DIGEST\t%s\t%s\n" (digest input actions) (digest Event.sexp_of_t events)
+  printf
+    "DIGEST\t%s\t%s\t%s\t%s\n"
+    (digest input actions)
+    (digest Event.sexp_of_t events)
+    (digest Fn.id [ snap ])
+    (digest input search_actions)
 ;;
 
 let scripted n (p : Action.Prompt_kind.t) =
@@ -218,7 +224,7 @@ let run seed trace mode =
     Array.of_list_map Seat.all ~f:(fun self -> Table_talk.Social_ledger.empty ~self)
   in
   let counts = empty () in
-  let rec loop actions =
+  let rec loop actions search_actions =
     match next game with
     | Step.Finished result ->
       let elapsed_ns = now_ns () - start in
@@ -233,32 +239,38 @@ let run seed trace mode =
         (outcome result)
         (List.length (E.events game))
         alloc_bytes;
-      if trace then verify game seed fixed result (List.rev actions)
+      if trace
+      then verify game seed fixed result (List.rev actions) (List.rev search_actions)
     | Needs_talk _ -> failwith "table talk was disabled"
     | Needs_decision { seat; tier; prompt } ->
       if counts.decisions >= 30000 then failwith "decision watchdog";
-      let action =
+      let action, search_actions =
         if not fixed
-        then select game bottomed ledger counts seat tier prompt
+        then select game bottomed ledger counts seat tier prompt, search_actions
         else (
           let a = scripted counts.decisions prompt in
-          if stress
-          then (
-            let tier =
-              match prompt with
-              | Priority _ -> Rpc_protocol.Decision_tier.Tier_2_strategic
-              | Declare_attackers _ | Declare_blockers _ | Choose_options _ -> tier
-            in
-            let chosen = select game bottomed ledger counts seat tier prompt in
-            if Option.is_some (I.opening_prompt game seat) && not (Action.equal chosen a)
-            then failwith "fixed opening changed");
-          a)
+          let search_actions =
+            if stress
+            then (
+              let tier =
+                match prompt with
+                | Priority _ -> Rpc_protocol.Decision_tier.Tier_2_strategic
+                | Declare_attackers _ | Declare_blockers _ | Choose_options _ -> tier
+              in
+              let chosen = select game bottomed ledger counts seat tier prompt in
+              if Option.is_some (I.opening_prompt game seat)
+                 && not (Action.equal chosen a)
+              then failwith "fixed opening changed";
+              (seat, chosen) :: search_actions)
+            else search_actions
+          in
+          a, search_actions)
       in
       apply game seat action;
       counts.decisions <- counts.decisions + 1;
-      loop ((seat, action) :: actions)
+      loop ((seat, action) :: actions) search_actions
   in
-  loop []
+  loop [] []
 ;;
 
 let env name fallback = Option.value (Stdlib.Sys.getenv_opt name) ~default:fallback

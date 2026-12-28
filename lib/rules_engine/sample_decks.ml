@@ -265,8 +265,8 @@ let boros_aggro : Deck.t =
              ~colored:[ R; W ]
              ~p:3
              ~t:2
-             ~keywords:[ First_strike; Haste ]
-             "First strike, haste.")
+             ~keywords:[ First_strike; Double_strike; Haste ]
+             "First strike, double strike, haste.")
       ; repeat
           10
           (creature

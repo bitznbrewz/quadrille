@@ -1107,6 +1107,7 @@ let place_entries t entries =
     obj.controller <- entry.entering_controller;
     obj.visibility <- (if obj.face_down then Only [ obj.controller ] else Public);
     obj.timestamp <- next_ts t;
+    refresh_public_id_timestamp t obj;
     obj.tapped <- entry.tapped;
     obj.entered_this_turn <- true;
     obj.summoning_sick <- true;
@@ -1643,6 +1644,7 @@ let move_one
     remember_source t obj ~characteristics:(Map.find before obj.id) ~was_attached_to
       ~became:new_timestamp ~activating);
   (* CR 712.6a and 708. Face-down and alternate faces revert on leaving play. *)
+  retire_public_id t obj;
   Cr_object.reset_for_zone_change obj ~new_zone:final_to_zone ~new_timestamp;
   let owner_p = player t obj.owner in
   (match final_to_zone with
@@ -1808,8 +1810,12 @@ let graveyard_order t seat cards indices =
   let chosen = select (List.rev cards) indices in
   (* CR 400.6, 708.9. Other players see a departing face only on the move. *)
   let public_label id =
-    if (obj_exn t id).face_down
-    then sprintf "Face-down creature (#%d)" (Ids.Card_instance_id.to_int id)
+    let obj = obj_exn t id in
+    if obj.face_down
+    then
+      sprintf
+        "Face-down creature (#%d)"
+        (Ids.Card_instance_id.to_int (Option.value obj.public_id ~default:id))
     else graveyard_label t id
   in
   let notice =
@@ -2182,6 +2188,7 @@ let allocate_token t ~zone ~controller (printed, tapped) =
     ; summoning_sick = true
     ; phased_out = false
     ; face_down = false
+    ; public_id = None
     ; prepared = false
     ; prepared_from = None
     ; counters = Counter_kind.Map.empty
@@ -2882,7 +2889,7 @@ let eliminate_players t losses ~before ~departures =
         if (not (player t controller).alive) || not (player t payer).alive
         then clear_pending_prompt ()
       | Some
-          ( Choose_x { action = Cast ({ obj_id; _ }, _) | Activate { obj_id; _ }; _ }
+          ( Choose_x { action = Cast ({ obj_id; _ }, _) | Activate ({ obj_id; _ }, _); _ }
           | Choose_activation_payment { plan = { obj_id; _ }; _ }
           ) ->
         let obj_removed =
@@ -3055,7 +3062,9 @@ let prepare_sacrifice_cost t ~source_name (cost : Zone_frame.cost) victims =
       (* CR 101.4b, 708.9. Announce public sacrifices, never hidden discards. *)
       let cards =
         List.map victims ~f:(fun card ->
-          card.id, if card.face_down then "Face-down creature" else Cr_object.name card)
+          if card.face_down
+          then Option.value card.public_id ~default:card.id, "Face-down creature"
+          else card.id, Cr_object.name card)
       in
       ignore
         (emit t (Sacrifice_cost_announced { seat; source_name; cards }) : Ids.Event_seq.t);

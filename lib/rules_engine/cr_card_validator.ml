@@ -1473,7 +1473,11 @@ let lint_face ~reverse ~entry_mode_count ~(oracle : Card.Oracle_card.t) (def : D
       if Dsl.Coverage_tier.is_full def.coverage && not (List.is_empty unique_auto_picks)
       then (
         let note = sprintf "auto-picked choice(s): %s" (String.concat ~sep:", " unique_auto_picks) in
-        add_warning (sprintf "Downgraded coverage from Full to Partial (%s)" note);
+        add_warning
+          (sprintf
+             "Restricted authoring lint downgraded coverage from Full to Partial (%s); \
+              built-in card definitions with bespoke prompts are verified via engine tests"
+             note);
         { def with coverage = Partial note })
       else def
     in

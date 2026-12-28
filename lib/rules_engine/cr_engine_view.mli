@@ -91,6 +91,11 @@ module Inspect : sig
   val exile : t -> Seat.t -> Cr_object.t list
   val command_zone : t -> Seat.t -> Cr_object.t list
   val battlefield : t -> Cr_object.t list
+  val public_id_for_viewer
+    :  t
+    -> viewer:Seat.t option
+    -> Ids.Card_instance_id.t
+    -> Ids.Card_instance_id.t
   val find_object : t -> Ids.Card_instance_id.t -> Cr_object.t option
   val all_objects : t -> Cr_object.t Ids.Card_instance_id.Map.t
   val stack_labels : t -> string list

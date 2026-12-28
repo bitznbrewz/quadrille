@@ -287,12 +287,6 @@ let counters_of_cr_object (obj : Cr_types.Cr_object.t) : Counter_map.t =
     if data > 0 then Counter_map.set acc ~key:(counter_kind_to_string key) ~data else acc)
 ;;
 
-let action_target_to_table_target : P_action.Target.t -> Target.t = function
-  | P_action.Target.Player s -> Target.Player (P_seat.to_int s)
-  | Permanent cid -> Target.Object (P_ids.Card_instance_id.to_int cid)
-  | Stack_item sid -> Target.Stack_item (P_ids.Stack_item_id.to_int sid)
-;;
-
 let playable_card_ids_of_prompt (prompt : P_action.Prompt_kind.t) : int list =
   match prompt with
   | Priority choices ->
@@ -1511,7 +1505,16 @@ let visible_object_of_cr
       in
       false, extra
   in
-  { View.Visible_object.id = P_ids.Card_instance_id.to_int obj.id
+  let viewer_seat =
+    match viewer with
+    | Viewer.Seat v -> proto_seat_of_int v
+    | Viewer.Spectator -> None
+  in
+  let shown_id id =
+    P_ids.Card_instance_id.to_int
+      (Cr_engine.Inspect.public_id_for_viewer t.engine ~viewer:viewer_seat id)
+  in
+  { View.Visible_object.id = shown_id obj.id
   ; card_id
   ; card = None
   ; owner = P_seat.to_int obj.owner
@@ -1527,7 +1530,7 @@ let visible_object_of_cr
   ; active_face = 0
   ; flipped = false
   ; counters = counters_of_cr_object obj
-  ; attached_to = Option.map obj.attached_to ~f:P_ids.Card_instance_id.to_int
+  ; attached_to = Option.map obj.attached_to ~f:shown_id
   ; note = note_of_cr_object t obj
   ; position
   ; z_index
@@ -1705,6 +1708,15 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
             (Cr_engine.Inspect.command_zone t.engine ps)
       })
   in
+  let viewer_seat =
+    match viewer with
+    | Viewer.Seat v -> proto_seat_of_int v
+    | Viewer.Spectator -> None
+  in
+  let project_id id =
+    Cr_engine.Inspect.public_id_for_viewer t.engine ~viewer:viewer_seat id
+    |> P_ids.Card_instance_id.to_int
+  in
   let stack =
     Cr_engine.Inspect.map_stack_entries t.engine ~f:(fun item ~kind ~face:public_face ->
       let label = P_stack.label item in
@@ -1716,7 +1728,7 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
         | _ -> Card_ref.simple ~oracle_text:item.oracle_text item.card_name
       in
       let cid = record_card card_ref in
-      let src_id_int = P_ids.Card_instance_id.to_int item.source_card_id in
+      let src_id_int = project_id item.source_card_id in
       let kind =
         match kind with
         | `Spell -> Stack_item_kind.Card src_id_int
@@ -1725,7 +1737,10 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
             { label; source_object_id = Some src_id_int }
       in
       let targets =
-        List.map (P_stack.targets item) ~f:action_target_to_table_target
+        List.map (P_stack.targets item) ~f:(function
+          | P_action.Target.Player s -> Target.Player (P_seat.to_int s)
+          | Permanent cid -> Target.Object (project_id cid)
+          | Stack_item sid -> Target.Stack_item (P_ids.Stack_item_id.to_int sid))
       in
       { View.Visible_stack_item.id = P_ids.Stack_item_id.to_int item.stack_id
       ; controller = P_seat.to_int item.controller
@@ -1744,15 +1759,15 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
   let attack_arrows =
     Cr_engine.Inspect.combat_attackers t.engine
     |> List.map ~f:(fun (attacker, defender) ->
-      { Arrow.source = Arrow_source.Object (P_ids.Card_instance_id.to_int attacker)
+      { Arrow.source = Arrow_source.Object (project_id attacker)
       ; target = Target.Player (P_seat.to_int defender)
       })
   in
   let block_arrows =
     Cr_engine.Inspect.combat_blockers t.engine
     |> List.map ~f:(fun (blocker, attacker) ->
-      { Arrow.source = Arrow_source.Object (P_ids.Card_instance_id.to_int blocker)
-      ; target = Target.Object (P_ids.Card_instance_id.to_int attacker)
+      { Arrow.source = Arrow_source.Object (project_id blocker)
+      ; target = Target.Object (project_id attacker)
       })
   in
   let arrows = stack_arrows @ attack_arrows @ block_arrows in
@@ -1856,12 +1871,19 @@ module Public_rules_snapshot = struct
     ; mana_pool : (string * int) list
     }
 
-  type t =
-    { players : player_public list
-    ; combat : Protocol.Rules_combat_state.t
+  type snapshot =
+    { owner_session : t
+    ; version : int
+    ; last_event_seq : int
+    ; engine_events_len : int
+    ; players : player_public list
+    ; raw_attackers : (P_ids.Card_instance_id.t * P_seat.t) list
+    ; raw_blockers : (P_ids.Card_instance_id.t * P_ids.Card_instance_id.t) list
     ; auto_passes_compressed : int
     ; mulligan_status : Protocol.Mulligan_seat_status.t list
     }
+
+  type t = snapshot
 end
 
 let public_rules_snapshot t : Public_rules_snapshot.t =
@@ -1874,29 +1896,20 @@ let public_rules_snapshot t : Public_rules_snapshot.t =
       ; mana_pool = mana_pool_to_alist (Cr_engine.Inspect.mana_pool t.engine ps)
       })
   in
-  let combat : Protocol.Rules_combat_state.t =
-    { attackers =
-        Cr_engine.Inspect.combat_attackers t.engine
-        |> List.map ~f:(fun (attacker, defender) ->
-          { Protocol.Rules_attack_assignment.attacker =
-              P_ids.Card_instance_id.to_int attacker
-          ; defender = P_seat.to_int defender
-          })
-    ; blockers =
-        Cr_engine.Inspect.combat_blockers t.engine
-        |> List.map ~f:(fun (blocker, attacker) ->
-          { Protocol.Rules_block_assignment.blocker = P_ids.Card_instance_id.to_int blocker
-          ; attacker = P_ids.Card_instance_id.to_int attacker
-          })
-    }
-  in
+  let raw_attackers = Cr_engine.Inspect.combat_attackers t.engine in
+  let raw_blockers = Cr_engine.Inspect.combat_blockers t.engine in
   let mulligan_status =
     Cr_engine.Inspect.mulligan_status t.engine
     |> List.map ~f:(fun (ps, mulligans_taken, kept) ->
       { Protocol.Mulligan_seat_status.seat = P_seat.to_int ps; mulligans_taken; kept })
   in
-  { players
-  ; combat
+  { owner_session = t
+  ; version = t.version
+  ; last_event_seq = t.last_event_seq
+  ; engine_events_len = List.length (Cr_engine.events t.engine)
+  ; players
+  ; raw_attackers
+  ; raw_blockers
   ; auto_passes_compressed = (Cr_engine.stats t.engine).auto_passes_compressed
   ; mulligan_status
   }
@@ -1912,8 +1925,39 @@ let project_rules_state
   =
   let pub =
     match public_snapshot with
-    | Some s -> s
+    | Some (s : Public_rules_snapshot.t) ->
+      if (not (phys_equal s.owner_session t))
+         || s.version <> t.version
+         || s.last_event_seq <> t.last_event_seq
+         || s.engine_events_len <> List.length (Cr_engine.events t.engine)
+      then
+        invalid_arg
+          "Rules_session.project_rules_state: public_snapshot does not match this \
+           session's current state";
+      s
     | None -> public_rules_snapshot t
+  in
+  let viewer_seat =
+    match viewer with
+    | Viewer.Seat v -> proto_seat_of_int v
+    | Viewer.Spectator -> None
+  in
+  let project_id id =
+    Cr_engine.Inspect.public_id_for_viewer t.engine ~viewer:viewer_seat id
+    |> P_ids.Card_instance_id.to_int
+  in
+  let combat : Protocol.Rules_combat_state.t =
+    { attackers =
+        List.map pub.raw_attackers ~f:(fun (attacker, defender) ->
+          { Protocol.Rules_attack_assignment.attacker = project_id attacker
+          ; defender = P_seat.to_int defender
+          })
+    ; blockers =
+        List.map pub.raw_blockers ~f:(fun (blocker, attacker) ->
+          { Protocol.Rules_block_assignment.blocker = project_id blocker
+          ; attacker = project_id attacker
+          })
+    }
   in
   let awaiting_seat, decision, playable_card_ids = decision_for_viewer t viewer in
   let playable_library_top_id =
@@ -2008,7 +2052,7 @@ let project_rules_state
   ; my_standing_yield
   ; my_hold_priority
   ; players_meta
-  ; combat = pub.combat
+  ; combat
   ; auto_passes_compressed = pub.auto_passes_compressed
   ; mulligan_status = pub.mulligan_status
   ; recovery_notice

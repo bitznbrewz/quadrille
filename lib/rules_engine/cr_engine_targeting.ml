@@ -588,17 +588,17 @@ let activation_resources_available (obj : Cr_object.t) (ab : Dsl.Activated_abili
     Cr_object.counter_count obj ck >= n)
 ;;
 
-let solve_with_sources t seat ~sources (ab : Dsl.Activated_ability_def.t) ~chosen_x =
+let solve_with_sources ?(leave_open = []) t seat ~sources (ab : Dsl.Activated_ability_def.t) ~chosen_x =
   let p = player t seat in
   let life_due = activation_life_cost p ab in
   Cr_mana.solve_payment ~as_any_color:(spend_as_any_color t seat) ~pool:p.mana_pool ~sources
-    ~cost:(mana_at ab.cost.mana ~chosen_x ~reduction:0) ~life_available:(payable_life p) ~life_due ~damage_loss:(mana_damage_loss t seat)
+    ~cost:(mana_at ab.cost.mana ~chosen_x ~reduction:0) ~leave_open ~life_available:(payable_life p) ~life_due ~damage_loss:(mana_damage_loss t seat)
     ~krrik_active:(has_active_static t ~controller:seat (function Special Krrik_phyrexian_black -> true | _ -> false))
     ()
 ;;
 
-let solve_activation ?reserved t seat obj ab ~chosen_x =
-  solve_with_sources t seat ~sources:(activation_sources ?reserved t seat obj ab) ab ~chosen_x
+let solve_activation ?reserved ?(leave_open = []) t seat obj ab ~chosen_x =
+  solve_with_sources ~leave_open t seat ~sources:(activation_sources ?reserved t seat obj ab) ab ~chosen_x
 ;;
 
 let activation_payments t seat obj (ab : Dsl.Activated_ability_def.t) =
@@ -985,7 +985,16 @@ let legal_priority_choices_with_internal t seat
       | _ -> false)
   in
   let out = ref [] in
-  let push choice internal = out := (choice, internal) :: !out in
+  let viewer = Some seat in
+  let push (choice : Action.Legal_choice.t) internal =
+    let choice =
+      match choice with
+      | Cast_spell ({ target = Some tgt; _ } as c) ->
+        Action.Legal_choice.Cast_spell { c with target = Some (projected_target t ~viewer tgt) }
+      | Pass | Play_land _ | Special_action _ | Cast_spell { target = None; _ } -> choice
+    in
+    out := (choice, internal) :: !out
+  in
   let top_access = lazy (snd (library_top_access t ~eval seat)) in
   let top_permits ~is_land ~life obj ev =
     List.exists (Lazy.force top_access) ~f:(fun (ctx, filter, lands, pay_life) ->

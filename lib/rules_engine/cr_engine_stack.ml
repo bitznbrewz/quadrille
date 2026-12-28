@@ -634,7 +634,8 @@ let finish_cast_spell t ~seat ~(plan : Dsl.Cast_plan.t) ~leave_open ~sacrifices 
          obj.copy_of <- Some (Printed_characteristics.of_oracle face));
       obj.visibility <- (if obj.face_down then Only [ seat ] else Public);
       obj.controller <- seat;
-      obj.timestamp <- next_ts t);
+      obj.timestamp <- next_ts t;
+      if obj.face_down then assign_public_id t obj);
     let stack_id = t.next_stack_id in
     t.next_stack_id <- Ids.Stack_item_id.succ stack_id;
     (* CR 202.3d–e, 707.10. Preserve the chosen face and X for copies,
@@ -973,7 +974,7 @@ let commit_activation t (activation : S.activation) orders =
     run_sbas_and_flush t
 ;;
 
-let finish_activate_ability t ~seat ~(plan : activation_plan) ~payment =
+let finish_activate_ability ?(leave_open = []) t ~seat ~(plan : activation_plan) ~payment =
   let obj = obj_exn t plan.obj_id in
   let ab = plan.ability in
   let cards, permanents, discards, exiles = activation_cards t payment in
@@ -1011,9 +1012,11 @@ let finish_activate_ability t ~seat ~(plan : activation_plan) ~payment =
   | Some required when List.sum (module Int) cards ~f:(crew_power t) < required ->
     Error "Selected creatures have insufficient power to crew"
   | _ ->
-    (match solve_activation ~reserved:cards t seat obj ab ~chosen_x:plan.chosen_x with
+    (match solve_activation ~reserved:cards ~leave_open t seat obj ab ~chosen_x:plan.chosen_x with
      | None ->
-       Error ("Cannot pay mana cost for " ^ Cr_object.physical_name obj ^ " — " ^ ab.label)
+       if not (List.is_empty leave_open)
+       then Error "Cannot pay mana cost while satisfying leave_open constraint"
+       else Error ("Cannot pay mana cost for " ^ Cr_object.physical_name obj ^ " — " ^ ab.label)
      | Some mana ->
        let activation : S.activation = { seat; plan; payment; mana } in
        let victims =
@@ -1029,13 +1032,13 @@ let finish_activate_ability t ~seat ~(plan : activation_plan) ~payment =
        Ok ())
 ;;
 
-let prepare_activation_payment t seat (plan : activation_plan) =
+let prepare_activation_payment ?(leave_open = []) t seat (plan : activation_plan) =
   let obj = obj_exn t plan.obj_id in
   match activation_options t seat obj plan.ability with
   | Some options ->
     offer_activation_payment t seat obj plan options;
     Ok ()
-  | None -> finish_activate_ability t ~seat ~plan ~payment:[]
+  | None -> finish_activate_ability ~leave_open t ~seat ~plan ~payment:[]
 ;;
 
 let finish_x_action t ~seat action chosen_x =
@@ -1060,11 +1063,11 @@ let finish_x_action t ~seat action chosen_x =
        choose_cards t seat (sprintf "Sacrifice permanents to reduce the cost by {%d} each. If you own all of them, choose in graveyard order, bottom first." generic)
          ~min ~max cards (Stack_choice (Sacrifice_for_cost (plan, leave_open, cards)));
        Ok ())
-  | Activate plan ->
+  | Activate (plan, leave_open) ->
     let obj = obj_exn t plan.obj_id in
     let plan = { plan with chosen_x } in
     (match Dsl.Effect.secondary_target plan.ability.body with
-     | None -> prepare_activation_payment t seat plan
+     | None -> prepare_activation_payment ~leave_open t seat plan
      | Some rule ->
        let primary = Dsl.Bound_targets.primary plan.targets in
        let ids =
@@ -1093,7 +1096,7 @@ let start_x_action t ~seat action =
         && (effective_spell_cost t seat obj plan).mana.x_count = 0
       in
       Option.map (spell_x_choices t seat plan ~leave_open) ~f:fst, plan.face.oracle.name, life_only
-    | Activate plan ->
+    | Activate (plan, _) ->
       let obj = obj_exn t plan.obj_id in
       activation_x_choices t seat plan,
       sprintf "%s (%s)" (Cr_object.name obj) plan.ability.label, false

@@ -36,7 +36,7 @@ type internal_action =
 
 type x_action =
   | Cast of Dsl.Cast_plan.t * Card.Color.t list
-  | Activate of activation_plan
+  | Activate of activation_plan * Card.Color.t list
 [@@deriving sexp]
 
 (* CR 113.7a, 608.2h. An ability outlives its source. Record only
@@ -1076,7 +1076,10 @@ type t =
   ; mutable phased_static_grants : Int.Set.t Ids.Card_instance_id.Map.t
   ; mutable effect_provenance : (Seat.t * string * Ids.Stack_item_id.t option) Int.Map.t
   ; mutable commanders_pending_cz_sba : Ids.Card_instance_id.t list
-  ; mutable departed_tokens : Ids.Card_instance_id.t list
+  ; mutable departed_tokens : Ids.Card_instance_id.t list [@sexp_drop_if List.is_empty]
+  ; mutable public_id_aliases :
+      (Ids.Card_instance_id.t * Timestamp.t) Ids.Card_instance_id.Map.t
+      [@sexp_drop_if Map.is_empty]
   ; mutable extra_turns : Seat.t list
   ; mutable combats_started : int
   ; mutable extra_combats : pending_trigger option list
@@ -1224,6 +1227,60 @@ let next_eff_id t =
 
 let obj_exn t id = Hashtbl.find_exn t.objects id
 let find_obj t id = Hashtbl.find t.objects id
+
+let assign_public_id t (obj : Cr_object.t) =
+  let pid = t.next_card_id in
+  t.next_card_id <- Ids.Card_instance_id.succ pid;
+  obj.public_id <- Some pid;
+  t.public_id_aliases <- Map.set t.public_id_aliases ~key:pid ~data:(obj.id, obj.timestamp)
+;;
+
+let refresh_public_id_timestamp t (obj : Cr_object.t) =
+  Option.iter obj.public_id ~f:(fun pid ->
+    t.public_id_aliases <- Map.set t.public_id_aliases ~key:pid ~data:(obj.id, obj.timestamp))
+;;
+
+let retire_public_id t (obj : Cr_object.t) =
+  Option.iter obj.public_id ~f:(fun pid ->
+    t.public_id_aliases <- Map.remove t.public_id_aliases pid;
+    obj.public_id <- None)
+;;
+
+let projected_id t ~viewer id =
+  match find_obj t id with
+  | Some obj -> Cr_object.public_id_for_viewer ~viewer obj
+  | None -> id
+;;
+
+let projected_target t ~viewer (target : Action.Target.t) : Action.Target.t =
+  match target with
+  | Permanent id -> Permanent (projected_id t ~viewer id)
+  | (Player _ | Stack_item _) as other -> other
+;;
+
+let resolve_viewer_card_id t ~viewer id =
+  match Map.find t.public_id_aliases id with
+  | Some (phys_id, ts) ->
+    (match find_obj t phys_id with
+     | Some obj
+       when Timestamp.equal obj.timestamp ts
+            && Option.equal Ids.Card_instance_id.equal obj.public_id (Some id) ->
+       Ok phys_id
+     | _ -> Error "Stale or invalid face-down permanent reference")
+  | None ->
+    (match find_obj t id with
+     | Some obj
+       when Option.is_some obj.public_id
+            && not (Option.exists viewer ~f:(Seat.equal obj.owner)) ->
+       Error "Cannot reference a face-down permanent by its hidden deck identifier"
+     | _ -> Ok id)
+;;
+
+let resolve_any_public_id t id =
+  match Map.find t.public_id_aliases id with
+  | Some (phys_id, _) -> phys_id
+  | None -> id
+;;
 
 let is_bearer t (obj : Cr_object.t) =
   Option.exists (player t obj.controller).ring_bearer ~f:(fun (id, timestamp) ->

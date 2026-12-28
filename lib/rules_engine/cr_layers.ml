@@ -142,6 +142,19 @@ let base_characteristics_with_def
       extra @ List.map proto ~f:Cr_keyword.of_protocol_keyword
       |> List.dedup_and_sort ~compare:Cr_keyword.compare
   in
+  (* CR 208.2a: If a creature's printed P/T is defined by a [*/*] characteristic-defining
+     ability (Layer 7a), an undefined [*] evaluates to 0 when the CDA is suppressed in
+     Layer 6 — never to a placeholder estimate from a deck export. *)
+  let has_self_cda_pt =
+    List.exists def.statics ~f:(function
+      | Cr_card_dsl.Static_def.Continuous_grant { filter = Self; mods; _ } ->
+        List.exists mods ~f:(function
+          | Set_cda_pt _ -> true
+          | _ -> false)
+      | _ -> false)
+  in
+  let base_power = if has_self_cda_pt then Some 0 else oracle.power in
+  let base_toughness = if has_self_cda_pt then Some 0 else oracle.toughness in
   { name = oracle.name
   ; face
   ; controller = Cr_object.base_controller obj
@@ -156,10 +169,10 @@ let base_characteristics_with_def
       && List.mem keywords Changeling ~equal:Cr_keyword.equal
   ; colors
   ; keywords
-  ; base_power = oracle.power
-  ; base_toughness = oracle.toughness
-  ; power = oracle.power
-  ; toughness = oracle.toughness
+  ; base_power
+  ; base_toughness
+  ; power = base_power
+  ; toughness = base_toughness
   ; abilities_removed = false
   ; basic_land_mana_removed = false
   ; is_basic = Printed.is_basic face

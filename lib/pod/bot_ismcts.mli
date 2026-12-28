@@ -65,6 +65,10 @@ end
 module Session : sig
   type t
 
+  (** Create a steppable search session for [observer]. If [observer_view] is supplied to
+      avoid re-projecting [engine], it MUST be a fresh projection of the exact current
+      state of [engine] for [observer] (same [game_id], [for_seat], [turn], [phase], and
+      [active_seat], with no intervening mutations). *)
   val create
     :  ?config:Config.t
     -> ?observer_view:View.Seat_view.t

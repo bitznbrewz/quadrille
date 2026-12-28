@@ -84,7 +84,8 @@ let prompt_for_target t (stack_id, seat, label, offered) : Engine_intf.Step_resu
       let describe = function
         | Action.Target.Player s -> Seat.to_string s
         | Permanent id ->
-          sprintf "%s (#%d)" (Cr_object.name (obj_exn t id)) (Ids.Card_instance_id.to_int id)
+          let shown_id = projected_id t ~viewer:(Some seat) id in
+          sprintf "%s (#%d)" (Cr_object.name (obj_exn t id)) (Ids.Card_instance_id.to_int shown_id)
         | Stack_item id -> sprintf "Stack #%d" (Ids.Stack_item_id.to_int id)
       in
       let header, min_choices, options =
@@ -256,7 +257,10 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                  else (
                    let prompt =
                      Action.Prompt_kind.Declare_blockers
-                       { incoming_attackers = incoming; eligible_blockers }
+                       { incoming_attackers =
+                           List.map incoming ~f:(projected_id t ~viewer:(Some def_seat))
+                       ; eligible_blockers
+                       }
                    in
                    t.pending_prompt <- Some (def_seat, prompt);
                    Needs_decision { seat = def_seat; tier = Tier_2_strategic; prompt }))
@@ -336,8 +340,10 @@ and run_priority_step t =
 let advance t =
   let res = advance_inner t in
   (* Count a decision once when delivered, including prompts created during
-     resolution. Opening decisions are offered to all seats when their hands
-     change, independently of how often a sequential driver calls [advance]. *)
+     resolution. Opening decisions are initialized once for the full opening
+     round: declarations follow turn order, while simultaneous bottom selections
+     allow each eligible seat with an [opening_prompt] to act independently of
+     how often a sequential driver calls [advance]. *)
   (match res with
    | Needs_decision { tier; _ } when Option.is_none t.opening && not t.prompt_reported ->
      t.prompt_reported <- true;
@@ -533,7 +539,18 @@ let fallback_action t (prompt : Action.Prompt_kind.t) : Action.t =
   | Declare_attackers { eligible_attackers; legal_defenders } ->
     Declare_attackers (mandatory_attacks t ~eligible_attackers ~legal_defenders)
   | Declare_blockers { incoming_attackers; eligible_blockers } ->
-    Declare_blockers (snd (block_requirements t ~incoming_attackers ~eligible_blockers))
+    let viewer =
+      match t.pending_prompt with
+      | Some (seat, Declare_blockers _) -> Some seat
+      | _ -> None
+    in
+    let physical_incoming = List.map incoming_attackers ~f:(resolve_any_public_id t) in
+    let raw_blocks =
+      snd (block_requirements t ~incoming_attackers:physical_incoming ~eligible_blockers)
+    in
+    Declare_blockers
+      (List.map raw_blocks ~f:(fun (b : Action.Block_assignment.t) ->
+         { b with attacker = projected_id t ~viewer b.attacker }))
   | Choose_options { min_choices; max_choices; options; _ } ->
     let suggested = Action.Prompt_kind.suggested_options ~min_choices ~max_choices options in
     Choose_option_indices
@@ -803,7 +820,12 @@ let apply_action_inner t seat (action : Action.t) =
              Option.value_map mana_constraint ~default:[] ~f:(fun m -> m.leave_open)
            in
            start_x_action t ~seat (Cast (plan, leave_open))
-         | Some (Int_activate_ability plan) -> start_x_action t ~seat (Activate plan))
+         | Some (Int_activate_ability ({ kind = Turn_face_up; _ } as plan)) ->
+           let leave_open =
+             Option.value_map mana_constraint ~default:[] ~f:(fun m -> m.leave_open)
+           in
+           start_x_action t ~seat (Activate (plan, leave_open))
+         | Some (Int_activate_ability plan) -> start_x_action t ~seat (Activate (plan, [])))
       | Declare_attackers { eligible_attackers; legal_defenders }, Declare_attackers attacks ->
         (* CR 734.1. Reject the same invalid declaration on every retry.
            A driver can separately request and submit [fallback_action]. *)
@@ -855,7 +877,16 @@ let apply_action_inner t seat (action : Action.t) =
            choose_attack_targets t seat ~eval ~requirements attacks)
       | Declare_blockers { incoming_attackers; eligible_blockers }, Declare_blockers blocks ->
         let eval = evaluate_battlefield t in
+        let viewer = Some seat in
+        let resolve_id id = resolve_viewer_card_id t ~viewer id in
+        let resolved_incoming =
+          List.map incoming_attackers ~f:(fun id ->
+            match resolve_id id with
+            | Ok phys -> phys
+            | Error _ -> resolve_any_public_id t id)
+        in
         let seen = Ids.Card_instance_id.Hash_set.create () in
+        let resolved_blocks = ref [] in
         let invalid =
           List.find_map blocks ~f:(fun { blocker; attacker } ->
             if Hash_set.mem seen blocker
@@ -863,23 +894,42 @@ let apply_action_inner t seat (action : Action.t) =
             else if not (List.mem eligible_blockers blocker ~equal:Ids.Card_instance_id.equal)
             then Some "Declared blocker is not eligible"
             else if not (List.mem incoming_attackers attacker ~equal:Ids.Card_instance_id.equal)
-            then Some "Blocked attacker is not attacking this seat"
+            then (
+              match resolve_id attacker with
+              | Error err -> Some err
+              | Ok _ -> Some "Blocked attacker is not attacking this seat")
             else (
-              match find_obj t blocker, Map.find eval blocker, Map.find eval attacker with
-              | Some blk, Some bev, Some aev
-                when can_block t ~attacker ~blocker:blk ~blocker_ev:bev ~attacker_ev:aev
-                ->
-                Hash_set.add seen blocker;
-                None
-              | _ -> Some "Illegal block (Flying / Reach / Unblockable / Cant_block)"))
+              match resolve_id attacker with
+              | Error err -> Some err
+              | Ok phys_attacker ->
+                (match find_obj t blocker, Map.find eval blocker, Map.find eval phys_attacker with
+                 | Some blk, Some bev, Some aev
+                   when can_block
+                          t
+                          ~attacker:phys_attacker
+                          ~blocker:blk
+                          ~blocker_ev:bev
+                          ~attacker_ev:aev ->
+                   Hash_set.add seen blocker;
+                   resolved_blocks
+                   := { Action.Block_assignment.blocker; attacker = phys_attacker }
+                      :: !resolved_blocks;
+                   None
+                 | _ -> Some "Illegal block (Flying / Reach / Unblockable / Cant_block)")))
         in
+        let resolved_blocks = List.rev !resolved_blocks in
         let invalid =
           match invalid with
           | Some _ -> invalid
           | None ->
-            let required, _ = block_requirements t ~incoming_attackers ~eligible_blockers in
+            let required, _ =
+              block_requirements
+                t
+                ~incoming_attackers:resolved_incoming
+                ~eligible_blockers
+            in
             Option.some_if
-              (block_score t eval blocks < required)
+              (block_score t eval resolved_blocks < required)
               "The declaration must satisfy as many blocking requirements as possible"
         in
         (* Menace check (CR 702.111b): attacker with Menace cannot be blocked by exactly 1 creature *)
@@ -887,11 +937,12 @@ let apply_action_inner t seat (action : Action.t) =
           if Option.is_some invalid
           then invalid
           else
-            List.find_map incoming_attackers ~f:(fun aid ->
+            List.find_map resolved_incoming ~f:(fun aid ->
               match Map.find eval aid with
               | Some aev when Evaluated_characteristics.has_keyword aev Menace ->
                 let n_blk =
-                  List.count blocks ~f:(fun b -> Ids.Card_instance_id.equal b.attacker aid)
+                  List.count resolved_blocks ~f:(fun b ->
+                    Ids.Card_instance_id.equal b.attacker aid)
                 in
                 if n_blk = 1
                 then Some "Menace creature must be blocked by two or more creatures"
@@ -902,13 +953,14 @@ let apply_action_inner t seat (action : Action.t) =
          | Some err -> Error err
          | None ->
            t.pending_prompt <- None;
-           t.combat.blocks <- blocks @ t.combat.blocks;
-           fire_blocks t blocks;
-           List.iter blocks ~f:(fun b ->
+           t.combat.blocks <- resolved_blocks @ t.combat.blocks;
+           fire_blocks t resolved_blocks;
+           List.iter resolved_blocks ~f:(fun b ->
              t.combat.blocking_creatures <- Set.add t.combat.blocking_creatures b.blocker;
              t.combat.blocked_attackers <- Set.add t.combat.blocked_attackers b.attacker);
            ignore
-             (emit t (Blockers_declared { defender_seat = seat; blocks }) : Ids.Event_seq.t);
+             (emit t (Blockers_declared { defender_seat = seat; blocks = resolved_blocks })
+              : Ids.Event_seq.t);
            Ok ())
       | Choose_options { min_choices; max_choices; options; _ }, Choose_option_indices indices ->
         if not
@@ -1009,7 +1061,11 @@ module Inspect = struct
             | Some op -> apply_opening_action t op seat action
             | None -> apply_action_inner t seat action
           in
-          Result.is_ok result)
+          match result with
+          | Ok () ->
+            if t.check_invariants then invariant { t with eval_cache = t.eval_cache };
+            true
+          | Error _ -> false)
         ~finally:(fun () -> rollback t before)
   ;;
 
@@ -1028,15 +1084,37 @@ module Inspect = struct
               Set.add acc a.attacker
             | _ -> acc)
       in
-      let min_tax_for_defender def =
-        let player_tax = attack_tax_against t ~defender:def ~num_attackers:1 in
-        match defending_planeswalkers t ~eval def with
-        | [] -> player_tax
-        | _ ->
-          Int.min player_tax (attack_tax_against_planeswalker t ~defender:def ~num_attackers:1)
+      let legal_defenders =
+        match t.pending_prompt with
+        | Some (s, Declare_attackers { legal_defenders; _ }) when Seat.equal s attacker ->
+          legal_defenders
+        | _ -> List.filter (alive_seats t) ~f:(fun s -> not (Seat.equal s attacker))
+      in
+      let defender_prices =
+        List.map (all_seats t) ~f:(fun def ->
+          ( def
+          , lazy
+              (let player_tax = attack_tax_against t ~defender:def ~num_attackers:1 in
+               match defending_planeswalkers t ~eval def with
+               | [] -> player_tax, player_tax
+               | _ ->
+                 let walker_tax =
+                   attack_tax_against_planeswalker t ~defender:def ~num_attackers:1
+                 in
+                 player_tax, Int.min player_tax walker_tax) ))
       in
       let total_min_tax =
-        List.sum (module Int) assignments ~f:(fun a -> min_tax_for_defender a.defender)
+        List.sum (module Int) assignments ~f:(fun a ->
+          let player_tax, cheapest =
+            force (List.Assoc.find_exn defender_prices a.defender ~equal:Seat.equal)
+          in
+          let best_goad =
+            match find_obj t a.attacker, Map.find eval a.attacker with
+            | Some o, Some _ when not (Set.is_empty o.goaded_by) ->
+              snd (attack_requirements t ~eval ~legal_defenders a.attacker)
+            | _ -> 0
+          in
+          if best_goad = 0 then cheapest else player_tax)
       in
       if total_min_tax <= 0
       then true
@@ -1053,6 +1131,7 @@ module Inspect = struct
   let payment_kind t ~index =
     match List.nth t.pending_internal_choices index with
     | Some (Int_cast_spell _) -> Some `Spell
+    | Some (Int_activate_ability { kind = Turn_face_up; _ }) -> Some `Special
     | Some (Int_activate_ability _) -> Some `Ability
     | Some (Int_exile_from_hand _) -> Some `Special
     | None | Some Int_pass | Some (Int_play_land _) -> None

@@ -208,12 +208,42 @@ let static_mod_layer (modification : Dsl.Static_mod.t) : Cr_layers.Layer.t =
   | Switch_pt -> L7d_switch_pt
 ;;
 
+let continuous_grant_of_static = function
+  | Dsl.Static_def.Continuous_grant g -> Some g
+  | Cost_modifier _
+  | Grant_cast_keyword _
+  | Entry _
+  | Additional_spell_triggers _
+  | Mana_rule _
+  | Opening_hand_battlefield
+  | Max_hand_size _
+  | Look_at_library_top _
+  | Play_from_top _
+  | Attack_tax _
+  | Cant_be_countered _
+  | Channel_reduction _
+  | Untap_on_others_steps _
+  | Combat_requirement _
+  | Replace_tokens _
+  | Activation_cost_modifier _
+  | Sacrifice_when_unattached
+  | Extra_modes_with_commander
+  | Replace _
+  | Skip_opp_extra_turns
+  | Doesnt_untap_in_untap_step
+  | Replace_graveyard_with_exile
+  | Additional_land_drops _
+  | Saga_chapters _
+  | Special _ -> None
+;;
+
 let static_layer_mask ~(obj : Cr_object.t) ~(def : Dsl.Card_def.t) : int =
   let mask = ref 0 in
-  List.iter def.statics ~f:(function
-    | Dsl.Static_def.Continuous_grant { mods; _ } ->
+  List.iter def.statics ~f:(fun st ->
+    match continuous_grant_of_static st with
+    | Some { mods; _ } ->
       List.iter mods ~f:(fun m -> mask := !mask lor Cr_layers.Layer.bit (static_mod_layer m))
-    | _ -> ());
+    | None -> ());
   if Option.is_some obj.attached_to && has_reconfigure def
   then mask := !mask lor Cr_layers.Layer.bit L4_type;
   if obj.suspected then mask := !mask lor Cr_layers.Layer.bit L6_ability;
@@ -252,14 +282,15 @@ let static_effects_for_layer
     }
   in
   let acc = ref [] in
-  List.iteri def.statics ~f:(fun idx -> function
-    | Dsl.Static_def.Continuous_grant { cond; filter; mods }
+  List.iteri def.statics ~f:(fun idx st ->
+    match continuous_grant_of_static st with
+    | Some { cond; filter; mods }
       when List.exists mods ~f:(fun m -> Cr_layers.Layer.equal (static_mod_layer m) layer)
            && static_condition selector ~value cond ->
       List.iteri mods ~f:(fun i m ->
         if Cr_layers.Layer.equal (static_mod_layer m) layer
         then acc := mk (40 + (idx * 20) + i) filter (concrete_mod ~value m) :: !acc)
-    | _ -> ());
+    | Some _ | None -> ());
   (* CR 701.60c. The designation persists through ability loss, but both abilities it grants can be
      removed in layer six. *)
   if Cr_layers.Layer.equal layer L6_ability && obj.suspected
